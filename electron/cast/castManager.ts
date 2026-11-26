@@ -1,0 +1,641 @@
+import { rm } from 'node:fs/promises'
+import path from 'node:path'
+import type { BufferRoleSnapshot } from '../bufferManager'
+import {
+  evaluateAnchorDrift,
+  planCastAlignment,
+  type CastAlignmentPlan,
+  type CastRoleAnchor,
+} from './castAnchor'
+import { CastMuxer, type CastBufferSource, type CastRebuildReason } from './castMuxer'
+import type { CastCompatibility } from './castProbe'
+import { CastServer, type CastServerEndpoints, type CastServerStats } from './castServer'
+import {
+  dlnaSetUriAndPlay,
+  dlnaStop,
+  fetchDlnaDevice,
+  type DlnaDevice,
+} from './dlnaClient'
+import { listLanInterfaces, type LanInterface } from './networkInterfaces'
+import { discoverSsdpRenderers } from './ssdp'
+
+export type CastPhase = 'idle' | 'starting' | 'active' | 'rebuilding' | 'error'
+export type CastStreamFormat = 'hls' | 'mpegts'
+
+export interface CastAnchorsInput {
+  official?: CastRoleAnchor
+  commentary?: CastRoleAnchor
+}
+
+export interface CastStartInput {
+  bindAddress?: string
+  videoRole: 'official' | 'commentary'
+  audioRole: 'official' | 'commentary'
+  format?: CastStreamFormat
+  deviceId?: string | null
+  anchors?: CastAnchorsInput
+}
+
+export interface CastState {
+  phase: CastPhase
+  interfaces: LanInterface[]
+  selectedInterface: string | null
+  scanning: boolean
+  devices: DlnaDevice[]
+  activeDevice: DlnaDevice | null
+  videoRole: 'official' | 'commentary'
+  audioRole: 'official' | 'commentary'
+  format: CastStreamFormat
+  endpoints: CastServerEndpoints | null
+  compatibility: CastCompatibility | null
+  stats: CastServerStats
+  noClientWarning: boolean
+  notice: string | null
+  error: string | null
+}
+
+export interface CastManagerOptions {
+  userDataDir: string
+  bufferSource: CastBufferSource
+  ffmpegPath: () => Promise<string>
+  ffprobePath: () => Promise<string>
+  listInterfaces?: () => LanInterface[]
+  discoverSsdp?: typeof discoverSsdpRenderers
+  fetchDevice?: typeof fetchDlnaDevice
+  dlnaPlay?: typeof dlnaSetUriAndPlay
+  dlnaStop?: typeof dlnaStop
+  createMuxer?: (options: ConstructorParameters<typeof CastMuxer>[0]) => CastMuxer
+  createServer?: (options: ConstructorParameters<typeof CastServer>[0]) => CastServer
+  driftThresholdSeconds?: number
+  driftDebounceMs?: number
+  noClientWarningMs?: number
+  firstSegmentTimeoutMs?: number
+}
+
+const EMPTY_STATS: CastServerStats = {
+  activeClients: 0,
+  totalRequests: 0,
+  lastClientAddress: null,
+  lastClientAt: null,
+}
+
+const DEFAULT_DRIFT_THRESHOLD_S = 0.25
+const DEFAULT_DRIFT_DEBOUNCE_MS = 1_200
+const DEFAULT_NO_CLIENT_WARNING_MS = 10_000
+const DEFAULT_FIRST_SEGMENT_TIMEOUT_MS = 12_000
+
+function fallbackAnchorFromTail(snapshot: BufferRoleSnapshot): CastRoleAnchor | null {
+  if (snapshot.segments.length === 0) return null
+  // Pick a recent sealed segment (up to 2 behind live tail) to give immediate pipe buffer.
+  const index = Math.max(0, snapshot.segments.length - 2)
+  const seg = snapshot.segments[index]!
+  return {
+    generation: snapshot.generation,
+    sequence: seg.sequence,
+    inSegmentOffset: 0,
+    cc: 0,
+  }
+}
+
+export class CastManager {
+  private readonly castRootDir: string
+  private readonly listeners = new Set<(state: CastState) => void>()
+  private readonly driftThresholdSeconds: number
+  private readonly driftDebounceMs: number
+  private readonly noClientWarningMs: number
+  private readonly firstSegmentTimeoutMs: number
+  private server: CastServer | null = null
+  private muxer: CastMuxer | null = null
+  private activePlan: CastAlignmentPlan | null = null
+  private latestAnchors: CastAnchorsInput = {}
+  private scanAbort: AbortController | null = null
+  private driftTimer: ReturnType<typeof setTimeout> | undefined
+  private noClientTimer: ReturnType<typeof setTimeout> | undefined
+  private rebuildInFlight = false
+  private sessionSeq = 0
+  private disposed = false
+  private stateValue: CastState
+
+  constructor(private readonly options: CastManagerOptions) {
+    this.castRootDir = path.resolve(options.userDataDir, 'cast')
+    this.driftThresholdSeconds = options.driftThresholdSeconds ?? DEFAULT_DRIFT_THRESHOLD_S
+    this.driftDebounceMs = options.driftDebounceMs ?? DEFAULT_DRIFT_DEBOUNCE_MS
+    this.noClientWarningMs = options.noClientWarningMs ?? DEFAULT_NO_CLIENT_WARNING_MS
+    this.firstSegmentTimeoutMs = options.firstSegmentTimeoutMs ?? DEFAULT_FIRST_SEGMENT_TIMEOUT_MS
+
+    const interfaces = this.readInterfaces()
+    this.stateValue = {
+      phase: 'idle',
+      interfaces,
+      selectedInterface: interfaces[0]?.address ?? null,
+      scanning: false,
+      devices: [],
+      activeDevice: null,
+      videoRole: 'official',
+      audioRole: 'commentary',
+      format: 'hls',
+      endpoints: null,
+      compatibility: null,
+      stats: { ...EMPTY_STATS },
+      noClientWarning: false,
+      notice: null,
+      error: null,
+    }
+  }
+
+  state(): CastState {
+    return structuredClone(this.stateValue)
+  }
+
+  subscribe(listener: (state: CastState) => void): () => void {
+    this.listeners.add(listener)
+    try { listener(this.state()) } catch { /* Isolate listeners. */ }
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private emit(patch: Partial<CastState>): void {
+    this.stateValue = { ...this.stateValue, ...patch }
+    const snapshot = this.state()
+    for (const listener of this.listeners) {
+      try { listener(snapshot) } catch { /* Isolate listeners. */ }
+    }
+  }
+
+  private readInterfaces(): LanInterface[] {
+    return (this.options.listInterfaces ?? listLanInterfaces)()
+  }
+
+  refreshInterfaces(): LanInterface[] {
+    const interfaces = this.readInterfaces()
+    const current = this.stateValue.selectedInterface
+    const selected = interfaces.some(item => item.address === current)
+      ? current
+      : (interfaces[0]?.address ?? null)
+    this.emit({ interfaces, selectedInterface: selected })
+    return interfaces
+  }
+
+  async scanDevices(bindAddress?: string): Promise<CastState> {
+    if (this.disposed) return this.state()
+    const interfaces = this.readInterfaces()
+    const targetInterface = bindAddress
+      ? interfaces.find(item => item.address === bindAddress)
+      : interfaces.find(item => item.address === this.stateValue.selectedInterface) ?? interfaces[0]
+    if (!targetInterface) {
+      this.emit({
+        interfaces,
+        selectedInterface: null,
+        scanning: false,
+        devices: [],
+        error: '未找到可用的局域网 IPv4 网卡',
+      })
+      return this.state()
+    }
+
+    this.scanAbort?.abort()
+    const abort = new AbortController()
+    this.scanAbort = abort
+    this.emit({
+      interfaces,
+      selectedInterface: targetInterface.address,
+      scanning: true,
+      error: this.stateValue.phase === 'error' ? this.stateValue.error : null,
+    })
+
+    try {
+      const hits = await (this.options.discoverSsdp ?? discoverSsdpRenderers)({
+        bindAddress: targetInterface.address,
+        timeoutMs: 2_800,
+        signal: abort.signal,
+      })
+      if (abort.signal.aborted || this.disposed) return this.state()
+      const fetchFn = this.options.fetchDevice ?? fetchDlnaDevice
+      const settled = await Promise.allSettled(
+        hits.map(hit => fetchFn(hit.location, { signal: abort.signal, timeoutMs: 2_500 })),
+      )
+      if (abort.signal.aborted || this.disposed) return this.state()
+      const devicesMap = new Map<string, DlnaDevice>()
+      for (const item of settled) {
+        if (item.status === 'fulfilled' && item.value) {
+          devicesMap.set(item.value.id, item.value)
+        }
+      }
+      const devices = [...devicesMap.values()].sort((a, b) => a.friendlyName.localeCompare(b.friendlyName))
+      this.emit({ scanning: false, devices })
+    } catch (error) {
+      if (!abort.signal.aborted && !this.disposed) {
+        this.emit({
+          scanning: false,
+          error: error instanceof Error ? error.message : '局域网设备扫描失败',
+        })
+      }
+    } finally {
+      if (this.scanAbort === abort) this.scanAbort = null
+    }
+    return this.state()
+  }
+
+  async start(input: CastStartInput): Promise<CastState> {
+    if (this.disposed) throw new Error('投屏服务已关闭')
+    await this.stopInternal(false)
+    const seq = ++this.sessionSeq
+
+    const interfaces = this.readInterfaces()
+    const iface = (input.bindAddress
+      ? interfaces.find(item => item.address === input.bindAddress)
+      : interfaces.find(item => item.address === this.stateValue.selectedInterface) ?? interfaces[0])
+    if (!iface) {
+      this.emit({
+        phase: 'error',
+        interfaces,
+        selectedInterface: null,
+        error: '未检测到可用的局域网私网 IPv4 网卡，请先连接 Wi-Fi 或有线局域网',
+      })
+      return this.state()
+    }
+
+    const format: CastStreamFormat = input.format === 'mpegts' ? 'mpegts' : 'hls'
+    const targetDevice = input.deviceId
+      ? this.stateValue.devices.find(device => device.id === input.deviceId) ?? null
+      : null
+    if (input.deviceId && !targetDevice) {
+      this.emit({ phase: 'error', error: '所选 DLNA 设备已失效，请重新扫描后重试' })
+      return this.state()
+    }
+
+    this.latestAnchors = input.anchors ? { ...input.anchors } : {}
+    this.emit({
+      phase: 'starting',
+      interfaces,
+      selectedInterface: iface.address,
+      videoRole: input.videoRole,
+      audioRole: input.audioRole,
+      format,
+      activeDevice: targetDevice,
+      endpoints: null,
+      compatibility: null,
+      stats: { ...EMPTY_STATS },
+      noClientWarning: false,
+      notice: null,
+      error: null,
+    })
+
+    try {
+      const { muxer, plan, compatibility, usedFallbackAnchor } = await this.launchMuxer(
+        input.videoRole,
+        input.audioRole,
+        this.latestAnchors,
+        seq,
+      )
+      if (seq !== this.sessionSeq || this.disposed) {
+        await muxer.stop()
+        return this.state()
+      }
+      this.muxer = muxer
+      this.activePlan = plan
+
+      const server = (this.options.createServer ?? (opts => new CastServer(opts)))({
+        bindAddress: iface.address,
+        netmask: iface.netmask,
+        getMuxer: () => this.muxer,
+        onStatsChange: stats => {
+          if (seq !== this.sessionSeq || this.disposed) return
+          if (stats.totalRequests > 0 && this.noClientTimer) {
+            clearTimeout(this.noClientTimer)
+            this.noClientTimer = undefined
+          }
+          this.emit({
+            stats,
+            noClientWarning: stats.totalRequests > 0 ? false : this.stateValue.noClientWarning,
+          })
+        },
+      })
+      this.server = server
+      await server.start()
+      if (seq !== this.sessionSeq || this.disposed) {
+        await server.close()
+        return this.state()
+      }
+
+      const endpoints = server.endpoints(compatibility.supportsTsOutput)
+      const effectiveFormat: CastStreamFormat = format === 'mpegts' && endpoints.tsUrl ? 'mpegts' : 'hls'
+      const notice = usedFallbackAnchor
+        ? '当前以最新缓冲启动；两路恢复 1.0x 播放后将按画面锚点自动校准'
+        : format === 'mpegts' && !endpoints.tsUrl
+          ? `当前视频编码 (${compatibility.videoCodec ?? '未知'}) 不支持 MPEG-TS，已自动切换为 fMP4 HLS`
+          : null
+
+      this.emit({
+        phase: 'active',
+        format: effectiveFormat,
+        endpoints,
+        compatibility,
+        notice,
+        error: null,
+      })
+      this.armNoClientTimer(seq)
+
+      if (targetDevice) {
+        await this.pushActiveToDevice(targetDevice, effectiveFormat, seq)
+      }
+    } catch (error) {
+      if (seq === this.sessionSeq && !this.disposed) {
+        await this.stopInternal(false)
+        this.emit({
+          phase: 'error',
+          error: error instanceof Error ? error.message : '开启局域网投屏失败',
+        })
+      }
+    }
+    return this.state()
+  }
+
+  async pushToDevice(deviceId: string, format?: CastStreamFormat): Promise<CastState> {
+    if (this.stateValue.phase !== 'active' || !this.stateValue.endpoints) {
+      this.emit({ error: '请先开启局域网投屏流后再推送至设备' })
+      return this.state()
+    }
+    const device = this.stateValue.devices.find(item => item.id === deviceId)
+    if (!device) {
+      this.emit({ error: '未找到目标 DLNA 设备，请重新扫描' })
+      return this.state()
+    }
+    const desired: CastStreamFormat = format === 'mpegts' && this.stateValue.endpoints.tsUrl ? 'mpegts' : 'hls'
+    const seq = this.sessionSeq
+    try {
+      await this.pushActiveToDevice(device, desired, seq)
+    } catch (error) {
+      if (seq === this.sessionSeq) {
+        this.emit({ error: error instanceof Error ? error.message : '推送到 DLNA 设备失败' })
+      }
+    }
+    return this.state()
+  }
+
+  reportAnchor(anchors: CastAnchorsInput): void {
+    this.latestAnchors = { ...this.latestAnchors, ...anchors }
+    if (this.disposed) return
+    const { phase, videoRole, audioRole } = this.stateValue
+    if (phase === 'rebuilding' && !this.rebuildInFlight) {
+      void this.rebuildMuxer('新锚点已就绪，正在重建对齐流…')
+      return
+    }
+    if (phase !== 'active' || !this.activePlan || videoRole === audioRole) return
+    const vAnchor = this.latestAnchors[videoRole]
+    const aAnchor = this.latestAnchors[audioRole]
+    if (!vAnchor || !aAnchor) return
+
+    const vSnap = this.options.bufferSource.snapshot(videoRole)
+    const aSnap = this.options.bufferSource.snapshot(audioRole)
+    const decision = evaluateAnchorDrift(
+      this.activePlan,
+      vSnap,
+      aSnap,
+      vAnchor,
+      aAnchor,
+      this.driftThresholdSeconds,
+    )
+    if (!decision.rebuild) return
+
+    if (this.driftTimer !== undefined) clearTimeout(this.driftTimer)
+    this.driftTimer = setTimeout(() => {
+      this.driftTimer = undefined
+      if (this.stateValue.phase !== 'active' || this.disposed) return
+      const label = decision.reason === 'anchor-drift'
+        ? '偏移已变化，正在按新锚点重新同步投屏画面…'
+        : '片源已切换或断流重连，正在重新对齐投屏画面…'
+      void this.rebuildMuxer(label)
+    }, this.driftDebounceMs)
+  }
+
+  async stop(): Promise<CastState> {
+    await this.stopInternal(true)
+    return this.state()
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    this.scanAbort?.abort()
+    this.scanAbort = null
+    await this.stopInternal(false)
+    this.listeners.clear()
+    await rm(this.castRootDir, { recursive: true, force: true }).catch(() => {})
+  }
+
+  private async pushActiveToDevice(device: DlnaDevice, format: CastStreamFormat, seq: number): Promise<void> {
+    const endpoints = this.stateValue.endpoints
+    if (!endpoints) throw new Error('投屏地址尚未就绪')
+    const mediaUrl = format === 'mpegts' && endpoints.tsUrl ? endpoints.tsUrl : endpoints.hlsUrl
+    const mimeType = format === 'mpegts' && endpoints.tsUrl ? 'video/mp2t' : 'application/vnd.apple.mpegurl'
+    await (this.options.dlnaPlay ?? dlnaSetUriAndPlay)(device, {
+      mediaUrl,
+      title: 'Fy1Sync 局域网投屏',
+      mimeType,
+    })
+    if (seq === this.sessionSeq && !this.disposed) {
+      this.emit({
+        activeDevice: device,
+        format,
+        notice: `已推送至 ${device.friendlyName}（${format === 'mpegts' ? 'MPEG-TS 兼容模式' : 'HLS 模式'}）`,
+        error: null,
+      })
+    }
+  }
+
+  private async launchMuxer(
+    videoRole: 'official' | 'commentary',
+    audioRole: 'official' | 'commentary',
+    anchors: CastAnchorsInput,
+    seq: number,
+  ): Promise<{
+    muxer: CastMuxer
+    plan: CastAlignmentPlan
+    compatibility: CastCompatibility
+    usedFallbackAnchor: boolean
+  }> {
+    const vSnap = this.options.bufferSource.snapshot(videoRole)
+    const aSnap = this.options.bufferSource.snapshot(audioRole)
+    if (!vSnap || vSnap.segments.length === 0) {
+      throw new Error(`画面来源（${videoRole === 'official' ? '官方' : '解说'}）尚未生成本地缓冲，请先载入并开始播放`)
+    }
+    if (!aSnap || aSnap.segments.length === 0) {
+      throw new Error(`声音来源（${audioRole === 'official' ? '官方' : '解说'}）尚未生成本地缓冲，请先载入并开始播放`)
+    }
+
+    let usedFallbackAnchor = false
+    let plan: CastAlignmentPlan
+    if (videoRole === audioRole) {
+      const anchor = anchors[videoRole] && anchors[videoRole]!.generation === vSnap.generation
+        && vSnap.segments.some(seg => seg.sequence === anchors[videoRole]!.sequence)
+        ? anchors[videoRole]!
+        : fallbackAnchorFromTail(vSnap)!
+      plan = {
+        videoGeneration: vSnap.generation,
+        audioGeneration: vSnap.generation,
+        videoStartSequence: anchor.sequence,
+        audioStartSequence: anchor.sequence,
+        audioItsoffsetSeconds: 0,
+        expectedDeltaSeconds: 0,
+        strategyUsed: 'direct',
+      }
+    } else {
+      const vAnchor = anchors[videoRole]
+      const aAnchor = anchors[audioRole]
+      let planned = vAnchor && aAnchor ? planCastAlignment(vSnap, aSnap, vAnchor, aAnchor) : { ok: false as const, reason: 'invalid-anchor' as const }
+      if (!planned.ok) {
+        const fbV = fallbackAnchorFromTail(vSnap)
+        const fbA = fallbackAnchorFromTail(aSnap)
+        if (!fbV || !fbA) throw new Error('本地缓冲分片不足，暂无法开启投屏')
+        planned = planCastAlignment(vSnap, aSnap, fbV, fbA)
+        usedFallbackAnchor = true
+      }
+      if (!planned.ok) throw new Error(`投屏对齐锚点不可用 (${planned.reason})`)
+      plan = planned.plan
+    }
+
+    let resolveFirstOutput: (() => void) | undefined
+    const firstOutput = new Promise<void>(resolve => { resolveFirstOutput = resolve })
+    const muxer = (this.options.createMuxer ?? (opts => new CastMuxer(opts)))({
+      bufferSource: this.options.bufferSource,
+      castRootDir: this.castRootDir,
+      videoRole,
+      audioRole,
+      plan,
+      ffmpegPath: this.options.ffmpegPath,
+      ffprobePath: this.options.ffprobePath,
+      onOutput: snapshot => {
+        if (snapshot.segments.length > 0) resolveFirstOutput?.()
+      },
+      onRebuildNeeded: (reason: CastRebuildReason) => {
+        if (seq !== this.sessionSeq || this.disposed) return
+        if (this.muxer !== muxer) return
+        void this.handleMuxerRebuildSignal(reason)
+      },
+    })
+
+    const compatibility = await muxer.start()
+    if (muxer.outputSnapshot()?.segments.length) {
+      resolveFirstOutput?.()
+    } else {
+      await Promise.race([
+        firstOutput,
+        new Promise<void>((_resolve, reject) => {
+          setTimeout(() => reject(new Error('投屏合流首片生成超时，请检查两路片源是否正常播放')), this.firstSegmentTimeoutMs)
+        }),
+      ]).catch(async error => {
+        await muxer.stop()
+        throw error
+      })
+    }
+
+    return { muxer, plan, compatibility, usedFallbackAnchor }
+  }
+
+  private async handleMuxerRebuildSignal(reason: CastRebuildReason): Promise<void> {
+    if (this.stateValue.phase !== 'active' && this.stateValue.phase !== 'rebuilding') return
+    const label = reason === 'discontinuity'
+      ? '检测到上游断流重连，等待稳定后重新对齐投屏…'
+      : reason === 'generation-changed'
+        ? '检测到清晰度或片源切换，等待新缓冲就绪后重新对齐…'
+        : '投屏合流中断，正在重新对齐…'
+    this.emit({ phase: 'rebuilding', notice: label })
+    await this.rebuildMuxer(label)
+  }
+
+  private async rebuildMuxer(notice: string): Promise<void> {
+    if (this.rebuildInFlight || this.disposed || !this.server) return
+    const seq = this.sessionSeq
+    this.rebuildInFlight = true
+    this.emit({ phase: 'rebuilding', notice })
+
+    const oldMuxer = this.muxer
+    this.muxer = null
+    this.activePlan = null
+    if (oldMuxer) await oldMuxer.stop().catch(() => {})
+
+    try {
+      const { videoRole, audioRole, format, activeDevice } = this.stateValue
+      const vSnap = this.options.bufferSource.snapshot(videoRole)
+      const aSnap = this.options.bufferSource.snapshot(audioRole)
+      if (!vSnap || vSnap.segments.length === 0 || !aSnap || aSnap.segments.length === 0) {
+        // Stay in 'rebuilding'; next reportAnchor() or buffer update will retry once ready.
+        return
+      }
+      const { muxer, plan, compatibility } = await this.launchMuxer(videoRole, audioRole, this.latestAnchors, seq)
+      if (seq !== this.sessionSeq || this.disposed) {
+        await muxer.stop()
+        return
+      }
+      this.muxer = muxer
+      this.activePlan = plan
+      const endpoints = this.server.endpoints(compatibility.supportsTsOutput)
+      const effectiveFormat: CastStreamFormat = format === 'mpegts' && endpoints.tsUrl ? 'mpegts' : 'hls'
+      this.emit({
+        phase: 'active',
+        endpoints,
+        compatibility,
+        format: effectiveFormat,
+        notice: '已按最新缓冲重新同步投屏流',
+        error: null,
+      })
+      if (activeDevice) {
+        // Re-notify DLNA renderer so players that stopped on discontinuity/rebuild resume cleanly.
+        await this.pushActiveToDevice(activeDevice, effectiveFormat, seq).catch(() => {})
+      }
+    } catch (error) {
+      if (seq === this.sessionSeq && !this.disposed) {
+        this.emit({
+          phase: 'rebuilding',
+          notice: `等待源缓冲恢复后重试：${error instanceof Error ? error.message : '重建失败'}`,
+        })
+      }
+    } finally {
+      this.rebuildInFlight = false
+    }
+  }
+
+  private armNoClientTimer(seq: number): void {
+    if (this.noClientTimer !== undefined) clearTimeout(this.noClientTimer)
+    this.noClientTimer = setTimeout(() => {
+      this.noClientTimer = undefined
+      if (seq !== this.sessionSeq || this.disposed) return
+      if (this.stateValue.phase === 'active' && this.stateValue.stats.totalRequests === 0) {
+        this.emit({ noClientWarning: true })
+      }
+    }, this.noClientWarningMs)
+  }
+
+  private async stopInternal(emitIdle: boolean): Promise<void> {
+    this.sessionSeq += 1
+    if (this.driftTimer !== undefined) { clearTimeout(this.driftTimer); this.driftTimer = undefined }
+    if (this.noClientTimer !== undefined) { clearTimeout(this.noClientTimer); this.noClientTimer = undefined }
+    const device = this.stateValue.activeDevice
+    const muxer = this.muxer
+    const server = this.server
+    this.muxer = null
+    this.server = null
+    this.activePlan = null
+    this.rebuildInFlight = false
+
+    if (device) {
+      await (this.options.dlnaStop ?? dlnaStop)(device, { timeoutMs: 1_500 }).catch(() => {})
+    }
+    await Promise.all([
+      muxer?.stop().catch(() => {}),
+      server?.close().catch(() => {}),
+    ])
+    if (emitIdle && !this.disposed) {
+      this.emit({
+        phase: 'idle',
+        activeDevice: null,
+        endpoints: null,
+        compatibility: null,
+        stats: { ...EMPTY_STATS },
+        noClientWarning: false,
+        notice: null,
+        error: null,
+      })
+    }
+  }
+}

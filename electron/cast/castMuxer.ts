@@ -76,7 +76,8 @@ export interface CastFfmpegArgsSpec {
   videoContainer: CastInputContainer
   audioContainer: CastInputContainer
   videoCodec: string
-  audioInput: string
+  /** Omit when videoRole === audioRole (single-input passthrough on pipe:0). */
+  audioInput?: string
   audioItsoffsetSeconds: number
   outputContainer: CastInputContainer
   outputDir: string
@@ -88,7 +89,8 @@ const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 const PUBLISH_RETRY_MS = [10, 25, 50, 100] as const
 
 export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
-  if (spec.audioInput !== 'pipe:3' && !/^\\\\\.\\pipe\\stream-syncer-[a-f0-9-]+$/.test(spec.audioInput)) {
+  const dual = spec.audioInput !== undefined
+  if (dual && spec.audioInput !== 'pipe:3' && !/^\\\\\.\\pipe\\stream-syncer-[a-f0-9-]+$/.test(spec.audioInput!)) {
     throw new Error('invalid cast audio pipe')
   }
   const dir = process.platform === 'win32' ? spec.outputDir.replace(/\\/g, '/') : spec.outputDir
@@ -99,15 +101,21 @@ export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
     '-f', spec.videoContainer === 'fmp4' ? 'mov' : 'mpegts',
     '-i', 'pipe:0',
   ]
-  if (Number.isFinite(spec.audioItsoffsetSeconds) && Math.abs(spec.audioItsoffsetSeconds) >= 1e-6) {
-    args.push('-itsoffset', spec.audioItsoffsetSeconds.toFixed(6))
+  if (dual) {
+    if (Number.isFinite(spec.audioItsoffsetSeconds) && Math.abs(spec.audioItsoffsetSeconds) >= 1e-6) {
+      args.push('-itsoffset', spec.audioItsoffsetSeconds.toFixed(6))
+    }
+    args.push(
+      '-protocol_whitelist', spec.audioInput === 'pipe:3' ? 'pipe' : 'file',
+      '-analyzeduration', '2000000', '-probesize', '4194304',
+      '-f', spec.audioContainer === 'fmp4' ? 'mov' : 'mpegts',
+      '-i', spec.audioInput!,
+      '-map', '0:v:0', '-map', '1:a:0',
+    )
+  } else {
+    args.push('-map', '0:v:0', '-map', '0:a:0?')
   }
   args.push(
-    '-protocol_whitelist', spec.audioInput === 'pipe:3' ? 'pipe' : 'file',
-    '-analyzeduration', '2000000', '-probesize', '4194304',
-    '-f', spec.audioContainer === 'fmp4' ? 'mov' : 'mpegts',
-    '-i', spec.audioInput,
-    '-map', '0:v:0', '-map', '1:a:0',
     '-c', 'copy', '-sn', '-dn',
     '-thread_queue_size', '512',
   )
@@ -237,11 +245,17 @@ export class CastMuxer {
     const audioStartSeg = audioSnap.segments.find(segment => segment.sequence === this.options.plan.audioStartSequence)
     if (!videoStartSeg || !audioStartSeg) throw new Error('anchor starting segment not found in buffer')
 
+    const dual = this.videoRole !== this.audioRole
     const probeFn = this.options.probe ?? probeBufferedSegment
-    const [videoProbe, audioProbe] = await Promise.all([
-      probeFn(videoSnap, videoStartSeg, { ffprobePath: this.options.ffprobePath }),
-      probeFn(audioSnap, audioStartSeg, { ffprobePath: this.options.ffprobePath }),
-    ])
+    const [videoProbe, audioProbe] = dual
+      ? await Promise.all([
+        probeFn(videoSnap, videoStartSeg, { ffprobePath: this.options.ffprobePath }),
+        probeFn(audioSnap, audioStartSeg, { ffprobePath: this.options.ffprobePath }),
+      ])
+      : await (async () => {
+        const single = await probeFn(videoSnap, videoStartSeg, { ffprobePath: this.options.ffprobePath })
+        return [single, single] as const
+      })()
     const compatibility = classifyCastCodecs(videoProbe, audioProbe)
     this.compatibilityValue = compatibility
     if (!compatibility.recommendedOutput || compatibility.unsupportedReason) {
@@ -257,14 +271,16 @@ export class CastMuxer {
     const tool = typeof this.options.ffmpegPath === 'function'
       ? await this.options.ffmpegPath()
       : this.options.ffmpegPath ?? await locateTool('ffmpeg')
-    this.transportHandle = await (this.options.transport ?? adaptiveTransport)(this.abort.signal)
+    if (dual) {
+      this.transportHandle = await (this.options.transport ?? adaptiveTransport)(this.abort.signal)
+    }
 
     const args = buildCastFfmpegArgs({
       videoContainer: segmentContainer(videoStartSeg),
       audioContainer: segmentContainer(audioStartSeg),
       videoCodec: compatibility.videoCodec!,
-      audioInput: this.transportHandle.audioInput,
-      audioItsoffsetSeconds: this.options.plan.audioItsoffsetSeconds,
+      ...(dual ? { audioInput: this.transportHandle!.audioInput } : {}),
+      audioItsoffsetSeconds: dual ? this.options.plan.audioItsoffsetSeconds : 0,
       outputContainer: this.outputContainerValue,
       outputDir: this.directory,
       runId: 0,
@@ -275,7 +291,7 @@ export class CastMuxer {
       windowsHide: true,
       detached: process.platform !== 'win32',
       env: cleanProxyEnvironment(process.env),
-      stdio: ['pipe', 'ignore', 'pipe', ...(this.transportHandle.extraPipe ? ['pipe' as const] : [])],
+      stdio: ['pipe', 'ignore', 'pipe', ...(dual && this.transportHandle?.extraPipe ? ['pipe' as const] : [])],
     })
     this.child = child
     let stderrTail = ''
@@ -292,32 +308,41 @@ export class CastMuxer {
     })
 
     const videoPipe = child.stdin
-    const audioPipe = this.transportHandle.audio ?? (child.stdio?.[3] as Writable | undefined)
-    if (!videoPipe || !audioPipe) {
+    const audioPipe = dual ? (this.transportHandle?.audio ?? (child.stdio?.[3] as Writable | undefined)) : undefined
+    if (!videoPipe || (dual && !audioPipe)) {
       await this.stop()
       throw new Error('cast muxer pipes unavailable')
     }
     videoPipe.on('error', () => {})
-    audioPipe.on('error', () => {})
+    audioPipe?.on('error', () => {})
 
     this.unsubscribeSnapshots = this.options.bufferSource.subscribeSnapshots(() => {
       this.wakeSegmentWaiters()
     })
 
-    this.feedTasks = [
-      this.feedRole(
-        this.videoRole,
-        this.options.plan.videoGeneration,
-        this.options.plan.videoStartSequence,
-        videoPipe,
-      ),
-      this.feedRole(
-        this.audioRole,
-        this.options.plan.audioGeneration,
-        this.options.plan.audioStartSequence,
-        audioPipe,
-      ),
-    ]
+    this.feedTasks = dual
+      ? [
+        this.feedRole(
+          this.videoRole,
+          this.options.plan.videoGeneration,
+          this.options.plan.videoStartSequence,
+          videoPipe,
+        ),
+        this.feedRole(
+          this.audioRole,
+          this.options.plan.audioGeneration,
+          this.options.plan.audioStartSequence,
+          audioPipe!,
+        ),
+      ]
+      : [
+        this.feedRole(
+          this.videoRole,
+          this.options.plan.videoGeneration,
+          this.options.plan.videoStartSequence,
+          videoPipe,
+        ),
+      ]
     this.schedulePoll()
     return compatibility
   }

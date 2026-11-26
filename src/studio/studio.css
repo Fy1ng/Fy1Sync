@@ -3057,6 +3057,200 @@ body,
   padding: 6px;
 }
 
+.studio .cast-control {
+  position: relative;
+}
+
+.studio .cast-menu {
+  margin: 10px 0;
+  width: 340px;
+  max-height: min(76vh, 620px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+}
+
+.studio .cast-head,
+.studio .cast-section-head,
+.studio .cast-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.studio .cast-phase,
+.studio .cast-meta,
+.studio .cast-clients,
+.studio .cast-empty {
+  font-size: 12px;
+  color: var(--ash-2);
+  margin: 0;
+}
+
+.studio .cast-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ash-2);
+}
+
+.studio .cast-field select {
+  background: rgb(255 255 255 / 6%);
+  border: 1px solid rgb(255 255 255 / 12%);
+  border-radius: 6px;
+  color: var(--ink);
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.studio .cast-tracks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.studio .cast-row > span {
+  font-size: 12px;
+  color: var(--ash-2);
+}
+
+.studio .cast-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.studio .cast-primary {
+  background: rgb(61 126 255 / 20%);
+  border-radius: 6px;
+  text-align: center;
+}
+
+.studio .cast-section {
+  border-top: 1px solid rgb(255 255 255 / 8%);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.studio .cast-section-head > span:first-child {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.studio .cast-link-btn,
+.studio .cast-push-btn,
+.studio .cast-copy-btn {
+  background: rgb(255 255 255 / 8%);
+  border: 1px solid rgb(255 255 255 / 12%);
+  border-radius: 6px;
+  color: var(--ink);
+  font-size: 12px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.studio .cast-link-btn:hover,
+.studio .cast-push-btn:hover,
+.studio .cast-copy-btn:hover {
+  background: rgb(255 255 255 / 15%);
+}
+
+.studio .cast-device-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.studio .cast-device-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 4%);
+}
+
+.studio .cast-device-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.studio .cast-device-info strong {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio .cast-device-info small {
+  font-size: 11px;
+  color: var(--ash-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio .cast-qr-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.studio .cast-qr {
+  width: 116px;
+  height: 116px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  display: block;
+}
+
+.studio .cast-qr-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ash-2);
+}
+
+.studio .cast-copy-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.studio .cast-notice {
+  margin: 0;
+  font-size: 12px;
+  color: #8cc4ff;
+  line-height: 1.45;
+}
+
+.studio .cast-warn {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgb(245 158 11 / 12%);
+  border: 1px solid rgb(245 158 11 / 30%);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.studio .cast-warn ol {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
 .studio .menu-item:disabled {
   color: var(--ash-2);
   cursor: default;

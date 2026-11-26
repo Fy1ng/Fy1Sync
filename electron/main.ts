@@ -728,6 +728,8 @@ async function start(): Promise<void> {
     } : undefined,
     esportsResolve: offlineE2e ? async () => ['93.184.216.34'] : undefined,
     ffmpegPath: () => locateTool('ffmpeg', toolSettings, process.env, toolContext),
+    ffprobePath: () => locateTool('ffprobe', toolSettings, process.env, toolContext),
+    buffer,
     validatePng: bytes => { const value = nativeImage.createFromBuffer(bytes); return !value.isEmpty() },
     chooseCaptureDestination: async kind => {
       const result = await dialog.showSaveDialog({ title: kind === 'png' ? '保存播放截图' : '保存 GIF',

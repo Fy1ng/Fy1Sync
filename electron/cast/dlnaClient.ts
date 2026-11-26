@@ -1,0 +1,281 @@
+import { isPrivateLanIpv4, normalizeIpv4 } from './networkInterfaces'
+
+export interface DlnaDevice {
+  id: string
+  friendlyName: string
+  manufacturer?: string
+  modelName?: string
+  address: string
+  location: string
+  avTransportControlUrl: string
+  connectionManagerControlUrl?: string
+  supportsHlsHint?: boolean
+  supportsMpegTsHint?: boolean
+}
+
+export interface DlnaFetchOptions {
+  signal?: AbortSignal
+  timeoutMs?: number
+  allowLoopback?: boolean
+  fetchImpl?: typeof fetch
+}
+
+const MAX_XML_BYTES = 256 * 1024
+const AV_TRANSPORT_SERVICE = 'urn:schemas-upnp-org:service:AVTransport:1'
+const CONNECTION_MANAGER_SERVICE = 'urn:schemas-upnp-org:service:ConnectionManager:1'
+
+export function validateDlnaUrl(rawUrl: string, allowLoopback = false): URL {
+  if (!rawUrl || rawUrl.length > 2048 || /[\r\n\0]/.test(rawUrl)) {
+    throw new Error('invalid DLNA URL')
+  }
+  const parsed = new URL(rawUrl)
+  if (parsed.protocol !== 'http:' || parsed.username || parsed.password || parsed.hash) {
+    throw new Error('DLNA URL must use plain HTTP without credentials')
+  }
+  const host = normalizeIpv4(parsed.hostname)
+  if (!host) throw new Error('DLNA URL must use a literal IPv4 address')
+  if (allowLoopback && host === '127.0.0.1') return parsed
+  if (!isPrivateLanIpv4(host)) throw new Error('DLNA URL must point to a private LAN IPv4 address')
+  return parsed
+}
+
+export function escapeXml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+}
+
+function unescapeXml(text: string): string {
+  return text
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&amp;', '&')
+}
+
+function readXmlTag(xml: string, tagName: string): string | undefined {
+  const re = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[a-zA-Z0-9_-]+:)?${tagName}>`, 'i')
+  const match = re.exec(xml)
+  return match ? unescapeXml(match[1]!.trim()) : undefined
+}
+
+function resolveSameOriginControlUrl(baseUrl: URL, rawControlUrl: string | undefined, allowLoopback: boolean): string | null {
+  if (!rawControlUrl) return null
+  let resolved: URL
+  try {
+    resolved = new URL(rawControlUrl, baseUrl)
+  } catch {
+    return null
+  }
+  try {
+    validateDlnaUrl(resolved.href, allowLoopback)
+  } catch {
+    return null
+  }
+  if (resolved.origin !== baseUrl.origin) return null
+  return resolved.href
+}
+
+export function parseDlnaDeviceXml(xml: string, locationUrl: string, allowLoopback = false): DlnaDevice | null {
+  const baseUrl = validateDlnaUrl(locationUrl, allowLoopback)
+  const serviceBlocks = xml.match(/<(?:[a-zA-Z0-9_-]+:)?service(?:\s[^>]*)?>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?service>/gi) ?? []
+  let avControlRaw: string | undefined
+  let cmControlRaw: string | undefined
+  for (const block of serviceBlocks) {
+    const serviceType = readXmlTag(block, 'serviceType') ?? ''
+    const controlUrl = readXmlTag(block, 'controlURL')
+    if (serviceType.toLowerCase() === AV_TRANSPORT_SERVICE.toLowerCase() && controlUrl) {
+      avControlRaw = controlUrl
+    } else if (serviceType.toLowerCase() === CONNECTION_MANAGER_SERVICE.toLowerCase() && controlUrl) {
+      cmControlRaw = controlUrl
+    }
+  }
+  const avTransportControlUrl = resolveSameOriginControlUrl(baseUrl, avControlRaw, allowLoopback)
+  if (!avTransportControlUrl) return null
+
+  const connectionManagerControlUrl = resolveSameOriginControlUrl(baseUrl, cmControlRaw, allowLoopback) ?? undefined
+  const friendlyName = readXmlTag(xml, 'friendlyName') || `DLNA 设备 (${baseUrl.hostname})`
+  const manufacturer = readXmlTag(xml, 'manufacturer')
+  const modelName = readXmlTag(xml, 'modelName')
+  const udn = readXmlTag(xml, 'UDN') || `${baseUrl.origin}${avTransportControlUrl}`
+  return {
+    id: udn,
+    friendlyName,
+    ...(manufacturer ? { manufacturer } : {}),
+    ...(modelName ? { modelName } : {}),
+    address: baseUrl.hostname,
+    location: baseUrl.href,
+    avTransportControlUrl,
+    ...(connectionManagerControlUrl ? { connectionManagerControlUrl } : {}),
+  }
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  const lengthHeader = Number(response.headers.get('content-length'))
+  if (Number.isFinite(lengthHeader) && lengthHeader > maxBytes) {
+    throw new Error('DLNA response exceeded size limit')
+  }
+  const buffer = Buffer.from(await response.arrayBuffer())
+  if (buffer.byteLength > maxBytes) throw new Error('DLNA response exceeded size limit')
+  return buffer.toString('utf8')
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  options: DlnaFetchOptions,
+): Promise<Response> {
+  const controller = new AbortController()
+  const timeoutMs = options.timeoutMs ?? 3_000
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const onAbort = () => controller.abort()
+  options.signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    return await (options.fetchImpl ?? fetch)(url, {
+      ...init,
+      redirect: 'error',
+      signal: controller.signal,
+    })
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+/**
+ * Safely fetch and parse a UPnP device description XML from a LAN IPv4 address.
+ * Blocks redirects, non-LAN targets, and oversized payloads.
+ */
+export async function fetchDlnaDevice(
+  locationUrl: string,
+  options: DlnaFetchOptions = {},
+): Promise<DlnaDevice | null> {
+  const validated = validateDlnaUrl(locationUrl, options.allowLoopback)
+  const response = await fetchWithTimeout(validated.href, { method: 'GET' }, options)
+  if (!response.ok) return null
+  const xml = await readBoundedText(response, MAX_XML_BYTES)
+  const device = parseDlnaDeviceXml(xml, validated.href, options.allowLoopback)
+  if (!device) return null
+
+  if (device.connectionManagerControlUrl) {
+    try {
+      const sinkInfo = await querySinkProtocolInfo(device.connectionManagerControlUrl, options)
+      if (sinkInfo) {
+        const lower = sinkInfo.toLowerCase()
+        device.supportsHlsHint = lower.includes('mpegurl') || lower.includes('m3u8')
+        device.supportsMpegTsHint = lower.includes('video/mp2t') || lower.includes('mpeg_ts')
+      }
+    } catch {
+      /* ConnectionManager GetProtocolInfo is best-effort only. */
+    }
+  }
+  return device
+}
+
+async function soapRequest(
+  controlUrl: string,
+  serviceType: string,
+  action: string,
+  bodyXml: string,
+  options: DlnaFetchOptions = {},
+): Promise<string> {
+  const validated = validateDlnaUrl(controlUrl, options.allowLoopback)
+  const envelope =
+    '<?xml version="1.0" encoding="utf-8"?>'
+    + '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+    + '<s:Body>'
+    + `<u:${action} xmlns:u="${escapeXml(serviceType)}">${bodyXml}</u:${action}>`
+    + '</s:Body>'
+    + '</s:Envelope>'
+
+  const response = await fetchWithTimeout(validated.href, {
+    method: 'POST',
+    headers: {
+      'content-type': 'text/xml; charset="utf-8"',
+      soapaction: `"${serviceType}#${action}"`,
+    },
+    body: envelope,
+  }, options)
+  const text = await readBoundedText(response, MAX_XML_BYTES)
+  if (!response.ok) {
+    const upnpCode = readXmlTag(text, 'errorCode')
+    const upnpDesc = readXmlTag(text, 'errorDescription')
+    throw new Error(
+      upnpCode
+        ? `DLNA ${action} 失败 (UPnP ${upnpCode}${upnpDesc ? `: ${upnpDesc}` : ''})`
+        : `DLNA ${action} 失败 (HTTP ${response.status})`,
+    )
+  }
+  return text
+}
+
+async function querySinkProtocolInfo(controlUrl: string, options: DlnaFetchOptions): Promise<string | null> {
+  const xml = await soapRequest(controlUrl, CONNECTION_MANAGER_SERVICE, 'GetProtocolInfo', '', {
+    ...options,
+    timeoutMs: Math.min(options.timeoutMs ?? 2_000, 2_000),
+  })
+  return readXmlTag(xml, 'Sink') ?? null
+}
+
+export function buildDidlLite(params: { url: string; title: string; mimeType: string }): string {
+  const dlnaFlags = 'DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000'
+  const protocolInfo = `http-get:*:${params.mimeType}:${dlnaFlags}`
+  return (
+    '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+    + 'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+    + 'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
+    + '<item id="0" parentID="-1" restricted="1">'
+    + `<dc:title>${escapeXml(params.title)}</dc:title>`
+    + '<upnp:class>object.item.videoItem.videoBroadcast</upnp:class>'
+    + `<res protocolInfo="${escapeXml(protocolInfo)}">${escapeXml(params.url)}</res>`
+    + '</item>'
+    + '</DIDL-Lite>'
+  )
+}
+
+export async function dlnaSetUriAndPlay(
+  device: DlnaDevice,
+  params: { mediaUrl: string; title: string; mimeType: string },
+  options: DlnaFetchOptions = {},
+): Promise<void> {
+  const didl = buildDidlLite({ url: params.mediaUrl, title: params.title, mimeType: params.mimeType })
+  await soapRequest(
+    device.avTransportControlUrl,
+    AV_TRANSPORT_SERVICE,
+    'SetAVTransportURI',
+    `<InstanceID>0</InstanceID><CurrentURI>${escapeXml(params.mediaUrl)}</CurrentURI><CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>`,
+    options,
+  )
+  await soapRequest(
+    device.avTransportControlUrl,
+    AV_TRANSPORT_SERVICE,
+    'Play',
+    '<InstanceID>0</InstanceID><Speed>1</Speed>',
+    options,
+  )
+}
+
+export async function dlnaStop(device: DlnaDevice, options: DlnaFetchOptions = {}): Promise<void> {
+  await soapRequest(
+    device.avTransportControlUrl,
+    AV_TRANSPORT_SERVICE,
+    'Stop',
+    '<InstanceID>0</InstanceID>',
+    { ...options, timeoutMs: options.timeoutMs ?? 1_500 },
+  )
+}
+
+export async function dlnaGetTransportState(device: DlnaDevice, options: DlnaFetchOptions = {}): Promise<string | null> {
+  const xml = await soapRequest(
+    device.avTransportControlUrl,
+    AV_TRANSPORT_SERVICE,
+    'GetTransportInfo',
+    '<InstanceID>0</InstanceID>',
+    options,
+  )
+  return readXmlTag(xml, 'CurrentTransportState') ?? null
+}

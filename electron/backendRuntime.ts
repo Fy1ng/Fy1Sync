@@ -44,6 +44,9 @@ import { DouyuWatchService, type DouyuWatchContext } from '../server/douyu/watch
 import { DouyuWatchGateway } from '../server/douyu/watchGateway'
 import type { DouyuWatchPlaybackReport } from '../server/douyu/watchTypes'
 import { DouyuLotteryReader, DouyuLotteryService } from '../server/douyu/douyuLottery'
+import { CastManager, type CastAnchorsInput, type CastStartInput, type CastStreamFormat } from './cast/castManager'
+import type { CastBufferSource } from './cast/castMuxer'
+import type { CastRoleAnchor } from './cast/castAnchor'
 import { types as utilTypes } from 'node:util'
 
 export interface BackendRuntimeOptions {
@@ -71,6 +74,8 @@ export interface BackendRuntimeOptions {
   chooseCaptureDestination: (kind: 'png' | 'gif') => Promise<string | null>
   validatePng: (bytes: Buffer) => boolean
   ffmpegPath: () => Promise<string>
+  ffprobePath?: () => Promise<string>
+  buffer?: CastBufferSource
   openExternal: (url: string) => Promise<void>
   notifyLive: (event: DouyuLiveNotification) => void
   roomMetadataCollector?: RoomMetadataCollector
@@ -117,6 +122,14 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const withAccount = options.accounts ? createFeatureAccountGuard(options.accounts, lifetime.signal)
     : async <T>(_id: string, _run: (signal: AbortSignal) => T | Promise<T>): Promise<T> => { throw new FeatureApiError('not-available') }
   const streams = new StreamSessions(options.acquisition, options.maxExtraStreams)
+  const cast = options.buffer
+    ? new CastManager({
+      userDataDir: options.userDataDir,
+      bufferSource: options.buffer,
+      ffmpegPath: options.ffmpegPath,
+      ffprobePath: options.ffprobePath ?? options.ffmpegPath,
+    })
+    : undefined
   let verifiedAccountId: string | null = null
   const pip = new PipManager({ createWindow: options.createPipWindow, source: id => streams.describe(id), sendContext: room => {
     const state = options.tasks?.snapshot()
@@ -411,8 +424,52 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     },
     executeDouyuGiftPlan: args => required(gifts).execute(string(fields(args, ['planId']).planId, 128)),
     cancelDouyuGiftPlan: args => required(gifts).cancel(string(fields(args, ['planId']).planId, 128)),
+    getCastState: args => {
+      noArgs(args)
+      const manager = required(cast)
+      manager.refreshInterfaces()
+      return manager.state()
+    },
+    scanCastDevices: args => {
+      let bindAddress: string | undefined
+      if (args !== undefined) {
+        const value = fields(args, [], ['bindAddress'])
+        if (value.bindAddress !== undefined) bindAddress = string(value.bindAddress, 64)
+      }
+      return required(cast).scanDevices(bindAddress)
+    },
+    startCast: args => {
+      const value = fields(args, ['videoRole', 'audioRole'], ['bindAddress', 'format', 'deviceId', 'anchors'])
+      const videoRole = castRole(value.videoRole)
+      const audioRole = castRole(value.audioRole)
+      const bindAddress = value.bindAddress === undefined ? undefined : string(value.bindAddress, 64)
+      const format = value.format === undefined ? undefined : castFormat(value.format)
+      const deviceId = value.deviceId === undefined || value.deviceId === null ? null : string(value.deviceId, 256)
+      const anchors = value.anchors === undefined ? undefined : castAnchors(value.anchors)
+      const input: CastStartInput = {
+        videoRole,
+        audioRole,
+        ...(bindAddress ? { bindAddress } : {}),
+        ...(format ? { format } : {}),
+        ...(deviceId !== null ? { deviceId } : {}),
+        ...(anchors ? { anchors } : {}),
+      }
+      return required(cast).start(input)
+    },
+    pushCastDevice: args => {
+      const value = fields(args, ['deviceId'], ['format'])
+      const deviceId = string(value.deviceId, 256)
+      const format = value.format === undefined ? undefined : castFormat(value.format)
+      return required(cast).pushToDevice(deviceId, format)
+    },
+    reportCastAnchor: args => {
+      required(cast).reportAnchor(castAnchors(args))
+      return { accepted: true }
+    },
+    stopCast: args => { noArgs(args); return required(cast).stop() },
   }
   api.register(operations)
+  if (cast) releases.push(cast.subscribe(data => api.publish({ topic: 'cast', data })))
   releases.push(streams.subscribe(data => api.publish({ topic: 'streams', data })), pip.subscribe(data => api.publish({ topic: 'pip', data })),
     options.danmaku.subscribe(data => api.publish({ topic: 'danmaku-preferences', data })),
     insights.subscribe(data => api.publish({ topic: 'insights', data })),
@@ -502,8 +559,44 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       for (const release of releases) release()
       pip.dispose(); automations?.dispose(); gifts?.dispose(); inventory?.dispose(); insights.dispose(); update.dispose()
       api.dispose()
-      await Promise.all([capture.dispose(), streams.dispose(), esports.dispose(), huyaOfficial.dispose()])
+      await Promise.all([capture.dispose(), streams.dispose(), esports.dispose(), huyaOfficial.dispose(), cast?.dispose() ?? Promise.resolve()])
     },
+  }
+}
+
+function castRole(raw: unknown): 'official' | 'commentary' {
+  if (raw !== 'official' && raw !== 'commentary') throw new FeatureApiError('invalid-arguments')
+  return raw
+}
+
+function castFormat(raw: unknown): CastStreamFormat {
+  if (raw !== 'hls' && raw !== 'mpegts') throw new FeatureApiError('invalid-arguments')
+  return raw
+}
+
+function castAnchor(raw: unknown): CastRoleAnchor {
+  const value = fields(raw, ['generation', 'sequence', 'inSegmentOffset', 'cc'], ['role', 'fragmentStart', 'fragmentDuration'])
+  if (
+    typeof value.generation !== 'string' || value.generation.length === 0 || value.generation.length > 128
+    || typeof value.sequence !== 'number' || !Number.isSafeInteger(value.sequence) || value.sequence < 0
+    || typeof value.inSegmentOffset !== 'number' || !Number.isFinite(value.inSegmentOffset) || value.inSegmentOffset < 0
+    || typeof value.cc !== 'number' || !Number.isSafeInteger(value.cc) || value.cc < 0
+  ) {
+    throw new FeatureApiError('invalid-arguments')
+  }
+  return {
+    generation: value.generation,
+    sequence: value.sequence,
+    inSegmentOffset: value.inSegmentOffset,
+    cc: value.cc,
+  }
+}
+
+function castAnchors(raw: unknown): CastAnchorsInput {
+  const value = fields(raw, [], ['official', 'commentary'])
+  return {
+    ...(value.official !== undefined ? { official: castAnchor(value.official) } : {}),
+    ...(value.commentary !== undefined ? { commentary: castAnchor(value.commentary) } : {}),
   }
 }
 

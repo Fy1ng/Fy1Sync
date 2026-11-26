@@ -31,6 +31,9 @@ module.exports = {
     target: ['dmg', 'zip'],
     artifactName: 'Fy1Sync-${version}-mac-${arch}.${ext}',
     icon: 'packaging/icon-source.png', category: 'public.app-category.entertainment',
+    extendInfo: {
+      NSLocalNetworkUsageDescription: 'Fy1Sync 需要访问局域网以发现并向同一局域网内的电视/DLNA 播放设备投屏。',
+    },
     // Fall back to offline ad-hoc bundle signing so modified Electron bundles never keep a broken seal,
     // while preserving normal Developer ID + Hardened Runtime signing when CSC_* credentials are supplied.
     ...(hasMacSigningCertificate ? { hardenedRuntime: true } : { identity: '-', hardenedRuntime: false, timestamp: 'none' }),
