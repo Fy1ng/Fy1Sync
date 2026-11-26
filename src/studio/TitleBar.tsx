@@ -42,6 +42,9 @@ export function TitleBar({ detail }: { detail?: string }): React.ReactNode {
   useEffect(() => {
     document.documentElement.dataset.titlebar = drawn ? 'custom' : 'native'
   }, [drawn])
+  useEffect(() => {
+    document.title = state.titleTag ? `Fy1Sync [${state.titleTag}]` : 'Fy1Sync'
+  }, [state.titleTag])
   if (!drawn) return null
 
   const act = (action: Action): void => {
@@ -52,6 +55,7 @@ export function TitleBar({ detail }: { detail?: string }): React.ReactNode {
     <header className="titlebar" data-focused={state.focused} data-platform={mac ? 'mac' : 'other'}>
       <span className="titlebar-mark" aria-hidden="true" />
       <span className="titlebar-name">Fy1Sync</span>
+      {state.titleTag && <span className="titlebar-tag">{state.titleTag}</span>}
       {detail && <span className="titlebar-detail">{detail}</span>}
       {!mac && <div className="titlebar-controls">
         <button type="button" className="titlebar-btn" aria-label="最小化" title="最小化" onClick={() => act('minimize')}>

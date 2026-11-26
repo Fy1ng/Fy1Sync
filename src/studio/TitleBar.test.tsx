@@ -40,4 +40,14 @@ describe('desktop title bar', () => {
     expect(screen.getByRole('button', { name: '最大化' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '关闭' })).toBeInTheDocument()
   })
+
+  it('displays runtime test tag in the titlebar and document title when provided', async () => {
+    const state: WindowState = { maximized: false, fullscreen: false, focused: true, titleTag: '测试 · 局域网投屏' }
+    vi.stubGlobal('streamSyncer', { platform: 'win32' })
+    vi.spyOn(apiClient, 'getWindowState').mockResolvedValue({ ok: true, value: state })
+    vi.spyOn(apiClient, 'subscribeWindowState').mockImplementation(() => () => {})
+    render(<TitleBar />)
+    expect(await screen.findByText('测试 · 局域网投屏')).toBeInTheDocument()
+    expect(document.title).toBe('Fy1Sync [测试 · 局域网投屏]')
+  })
 })

@@ -3,8 +3,30 @@ import type { ApiResult } from '../src/app/apiClient'
 import type { WindowState } from './contracts'
 import { isAppDocument } from './security'
 
+const windowTitleTags = new WeakMap<BrowserWindow, string>()
+
+export function resolveWindowTitleTag(
+  env: NodeJS.ProcessEnv = process.env,
+  isPackaged = false,
+): string | undefined {
+  if (isPackaged) return undefined
+  const raw = env.STREAM_SYNC_WINDOW_TAG?.trim()
+  return raw ? raw.slice(0, 48) : undefined
+}
+
+export function setWindowTitleTag(win: BrowserWindow, tag: string | undefined): void {
+  if (tag) windowTitleTags.set(win, tag)
+  else windowTitleTags.delete(win)
+}
+
 export function getWindowState(win: BrowserWindow): WindowState {
-  return { maximized: win.isMaximized(), fullscreen: win.isFullScreen(), focused: win.isFocused() }
+  const titleTag = windowTitleTags.get(win)
+  return {
+    maximized: win.isMaximized(),
+    fullscreen: win.isFullScreen(),
+    focused: win.isFocused(),
+    ...(titleTag ? { titleTag } : {}),
+  }
 }
 
 export function invokeWindowMethod(win: BrowserWindow | null, method: 'windowControl' | 'getWindowState',

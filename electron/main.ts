@@ -20,7 +20,7 @@ import { MediaRegistry } from '../server/mediaProxy'
 import { serveStatic, missingClientResponse } from '../server/static'
 import { APP_URL, CONTENT_SECURITY_POLICY, allowsAppPermission, isAppOrigin } from './security'
 import { installIpcHandlers } from './ipc'
-import { getWindowState, subscribeWindowState } from './windowControls'
+import { getWindowState, resolveWindowTitleTag, setWindowTitleTag, subscribeWindowState } from './windowControls'
 import { applicationMenu, mainWindowChrome } from './applicationMenu'
 import { ApplicationLifecycle, createStartupFailureReporter } from './applicationLifecycle'
 import { BufferManager } from './bufferManager'
@@ -99,6 +99,9 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: {
   standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true,
 } }])
 app.setName('Fy1Sync')
+const windowTitleTag = resolveWindowTitleTag(process.env, app.isPackaged)
+const mainWindowTitle = windowTitleTag ? `Fy1Sync [${windowTitleTag}]` : 'Fy1Sync'
+const pipWindowTitle = windowTitleTag ? `Fy1Sync [${windowTitleTag}] - 画中画` : 'Fy1Sync - 画中画'
 const hiddenTestWindows = process.env.STREAM_SYNC_E2E === '1' && process.env.STREAM_SYNC_E2E_VISIBLE !== '1'
 if (hiddenTestWindows) {
   for (const name of ['disable-background-timer-throttling', 'disable-renderer-backgrounding', 'disable-backgrounding-occluded-windows']) app.commandLine.appendSwitch(name)
@@ -742,7 +745,7 @@ async function start(): Promise<void> {
     },
     createPipWindow: () => {
       const created = new BrowserWindow({ show: false, width: 480, height: 270, minWidth: 240, minHeight: 135,
-        autoHideMenuBar: true, alwaysOnTop: !hiddenTestWindows, title: 'Fy1Sync - 画中画',
+        autoHideMenuBar: true, alwaysOnTop: !hiddenTestWindows, title: pipWindowTitle,
         ...(hiddenTestWindows ? { skipTaskbar: true, focusable: false, fullscreenable: false } : {}),
         icon: join(__dirname, 'icon.png'),
         webPreferences: { preload: join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true,
@@ -900,7 +903,7 @@ async function start(): Promise<void> {
     show: false,
     ...(hiddenTestWindows ? { skipTaskbar: true, focusable: false, fullscreenable: false } : {}),
     width: 1440, height: 900, minWidth: 800, minHeight: 600,
-    title: 'Fy1Sync', ...mainWindowChrome(process.platform),
+    title: mainWindowTitle, ...mainWindowChrome(process.platform),
     icon: join(__dirname, 'icon.png'),
     backgroundColor: '#0d0d0f',
     webPreferences: {
@@ -908,6 +911,10 @@ async function start(): Promise<void> {
       nodeIntegration: false, webSecurity: true, backgroundThrottling: false, offscreen: hiddenTestWindows,
     },
   })
+  if (windowTitleTag) {
+    setWindowTitleTag(window, windowTitleTag)
+    window.on('page-title-updated', (event) => { event.preventDefault() })
+  }
   startupGuard?.markWindowCreated()
   const contents = window.webContents
   const mainWindow = window
