@@ -39,7 +39,7 @@ import type { FeatureCallContext, FeatureEvent } from '../electron/featureContra
 import type { DouyinMessageSender } from './douyin/messageSender'
 import { douyinMessageRoom, douyinMessageText } from '../src/core/douyinMessage'
 import type { BilibiliMessageSender } from './bilibili/messageSender'
-import { bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../src/core/bilibiliMessage'
+import { bilibiliEmoteUnique, bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../src/core/bilibiliMessage'
 
 export interface AcquisitionService {
   resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions): Promise<ResolveResult>
@@ -236,13 +236,18 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             return fail('invalid-arguments', '暂不支持该平台发送弹幕')
           }
           case 'sendPlatformMessage': {
-            if (!fields(args, ['room', 'text', 'expectedUid'], ['reply']) || typeof args.room !== 'string') {
+            if (!fields(args, ['room', 'text', 'expectedUid'], ['reply', 'dmType']) || typeof args.room !== 'string') {
               return fail('invalid-arguments', '弹幕发送参数无效')
             }
             if (bilibiliMessageRoom(args.room)) {
-              const text = bilibiliMessageText(args.text)
+              const isEmote = args.dmType === 1
+              if (args.dmType !== undefined && args.dmType !== 1) {
+                return fail('invalid-arguments', '哔哩哔哩弹幕类型无效')
+              }
+              const text = isEmote ? bilibiliEmoteUnique(args.text) : bilibiliMessageText(args.text)
               const reply = bilibiliMessageReply(args.reply)
-              if (!text || reply === null || typeof args.expectedUid !== 'string' || !/^[1-9]\d{0,19}$/.test(args.expectedUid)) {
+              if (!text || reply === null || (isEmote && reply !== undefined)
+                || typeof args.expectedUid !== 'string' || !/^[1-9]\d{0,19}$/.test(args.expectedUid)) {
                 return fail('invalid-arguments', '哔哩哔哩发送参数无效')
               }
               if (!context?.isCurrent?.()) return fail('room-changed', '请先在当前窗口连接目标直播间')
@@ -250,7 +255,13 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               return {
                 ok: true,
                 value: await deps.bilibiliMessages.send(
-                  { room: args.room, text, expectedUid: args.expectedUid, ...(reply ? { reply } : {}) },
+                  {
+                    room: args.room,
+                    text,
+                    expectedUid: args.expectedUid,
+                    ...(isEmote ? { dmType: 1 as const } : {}),
+                    ...(reply ? { reply } : {}),
+                  },
                   undefined,
                   context.isCurrent,
                 ),

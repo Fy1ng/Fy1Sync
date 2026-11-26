@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { ErrorText } from '../ui/ErrorDetails'
+import { BilibiliEmotePicker } from './BilibiliEmotePicker'
 import { usePlatformComposer } from './platformComposerContext'
 
 /** Independent Bilibili composer wired to Studio's PlatformComposerProvider. */
@@ -17,15 +18,31 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
   }, [composer?.focusRequest])
 
   if (!composer || !composer.room) return null
-  const { account, accountFailure, connected, canEdit, draft, draftLength, draftProblem, canSendDraft, notice, remaining, replyTarget } = composer
+  const { account, accountFailure, connected, canEdit, draft, draftLength, draftProblem, canSendDraft, notice, remaining, replyTarget, pending } = composer
   const missingCsrf = account?.loggedIn === true && account.canSend === false
     && (account.missingCredentialFields?.includes('bili_jct') || account.detail?.code === 'bilibili-csrf-missing')
   const needsLoginButton = Boolean(account && !missingCsrf && !account.loggedIn
     && account.loginState !== 'unavailable' && account.loginState !== 'authenticating')
+  const canSendEmote = canEdit && !pending && remaining === 0
+
+  const insertEmoteText = (emoteText: string): void => {
+    const node = box.current
+    const start = node?.selectionStart ?? draft.length
+    const end = node?.selectionEnd ?? draft.length
+    const next = `${draft.slice(0, start)}${emoteText}${draft.slice(end)}`
+    composer.setDraft(next)
+    const caret = start + emoteText.length
+    requestAnimationFrame(() => {
+      const target = box.current
+      if (!target) return
+      target.focus()
+      target.setSelectionRange(caret, caret)
+    })
+  }
 
   return (
     <form
-      className="say"
+      className="say has-emote"
       aria-label="哔哩哔哩弹幕发送"
       onSubmit={event => {
         event.preventDefault()
@@ -60,6 +77,13 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
           event.preventDefault()
           void composer.sendDraft()
         }}
+      />
+      <BilibiliEmotePicker
+        room={composer.room}
+        canEdit={canEdit}
+        canSendEmote={canSendEmote}
+        onInsertText={insertEmoteText}
+        onSendEmote={unique => { void composer.sendEmote(unique) }}
       />
       <button type="submit" className="say-send" disabled={!canSendDraft}>发送</button>
       <p className="say-meta">

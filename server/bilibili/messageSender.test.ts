@@ -182,6 +182,15 @@ describe('BilibiliMessageSender', () => {
     const cooled = await sender.send({ room: 'bilibili:600001', text: '第二条', expectedUid: '42001' })
     expect(cooled.status).toBe('waiting-user')
     expect(cooled.nextAllowedAt).toBe(1_700_000_005_000)
+
+    // Sends whole-image sticker emote (`dm_type=1`) once cooldown expires.
+    now += 4_000
+    const sticker = await sender.send({ room: 'bilibili:600001', text: 'room_600001_88', expectedUid: '42001', dmType: 1 })
+    expect(sticker.status).toBe('accepted')
+    const stickerParams = new URLSearchParams(capturedBody)
+    expect(stickerParams.get('msg')).toBe('room_600001_88')
+    expect(stickerParams.get('dm_type')).toBe('1')
+    expect(stickerParams.get('reply_mid')).toBeNull()
   })
 
   it('treats code=0 with non-empty message/msg as not accepted and never retries', async () => {

@@ -11,6 +11,7 @@ import {
   BILIBILI_MESSAGE_HARD_LIMIT,
   BILIBILI_SEND_COOLDOWN_MS,
   bilibiliCredentialStatus,
+  bilibiliEmoteUnique,
   bilibiliMessageCodePointLength,
   bilibiliMessageReply,
   bilibiliMessageRoom,
@@ -477,9 +478,13 @@ export class BilibiliMessageSender {
     parent?: AbortSignal,
     current: () => boolean = () => true,
   ): Promise<PlatformMessageOutcome> {
-    const text = bilibiliMessageText(input?.text)
+    const isEmote = input?.dmType === 1
+    if (input?.dmType !== undefined && input.dmType !== 1) {
+      return outcome('failed', '哔哩哔哩弹幕类型无效，未发送弹幕。')
+    }
+    const text = isEmote ? bilibiliEmoteUnique(input?.text) : bilibiliMessageText(input?.text)
     const reply = bilibiliMessageReply(input?.reply)
-    if (!text || !bilibiliMessageRoom(input?.room) || !bilibiliId(input?.expectedUid) || reply === null) {
+    if (!text || !bilibiliMessageRoom(input?.room) || !bilibiliId(input?.expectedUid) || reply === null || (isEmote && reply !== undefined)) {
       return outcome('failed', '弹幕内容、回复目标或哔哩哔哩房间无效，未发送弹幕。')
     }
     if (this.deps.isLoginBusy?.()) return outcome('waiting-user', '哔哩哔哩正在重新登录，请等待登录完成。未发送弹幕。')
@@ -515,7 +520,7 @@ export class BilibiliMessageSender {
       }
       const authKey = authentication(sendHeader)
       const cachedLimit = this.roomLimits.get(roomId)
-      if (cachedLimit && cachedLimit.revision === revision && cachedLimit.authentication === authKey
+      if (!isEmote && cachedLimit && cachedLimit.revision === revision && cachedLimit.authentication === authKey
         && this.now() < cachedLimit.expiresAt && bilibiliMessageCodePointLength(text) > cachedLimit.length) {
         return outcome('failed', `弹幕超过当前直播间字数上限（最多 ${cachedLimit.length} 字），未发送弹幕。`)
       }
@@ -557,7 +562,9 @@ export class BilibiliMessageSender {
         csrf,
         csrf_token: csrf,
       })
-      if (reply) {
+      if (isEmote) {
+        form.set('dm_type', '1')
+      } else if (reply) {
         form.set('reply_mid', reply.mid)
         form.set('reply_attr', '0')
         form.set('replay_dmid', reply.dmid)

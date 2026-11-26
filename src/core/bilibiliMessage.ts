@@ -38,6 +38,8 @@ export interface PlatformMessageInput {
   text: string
   expectedUid: string
   reply?: BilibiliMessageReply
+  /** `1` for Bilibili whole-image emote (`msg` holds `emoticon_unique`). */
+  dmType?: 1
 }
 
 export interface PlatformMessageOutcome {
@@ -79,6 +81,12 @@ export function bilibiliMessageText(value: unknown, maxLength?: number): string 
   if (count === 0 || count > BILIBILI_MESSAGE_HARD_LIMIT) return null
   if (maxLength !== undefined && Number.isSafeInteger(maxLength) && maxLength > 0 && count > maxLength) return null
   return text
+}
+
+export function bilibiliEmoteUnique(value: unknown): string | null {
+  if (typeof value !== 'string' || /[\x00-\x1f\x7f\ud800-\udfff]/u.test(value)) return null
+  const text = value.trim()
+  return text.length > 0 && text.length <= 128 ? text : null
 }
 
 export function bilibiliMessageRoom(value: unknown): value is string {

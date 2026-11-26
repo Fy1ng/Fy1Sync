@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { apiClient } from '../app/apiClient'
 import { useSessionSnapshot } from '../app/SessionContext'
 import {
+  bilibiliEmoteUnique,
   bilibiliMessageCodePointLength,
   bilibiliMessageText,
   type BilibiliReplyTarget,
@@ -39,6 +40,7 @@ export interface PlatformComposerState {
   refresh: (force?: boolean) => Promise<void>
   sendDraft: () => Promise<void>
   repeat: (text: string) => Promise<void>
+  sendEmote: (unique: string) => Promise<void>
 }
 
 const PlatformComposerContext = createContext<PlatformComposerState | null>(null)
@@ -166,10 +168,11 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     return () => window.clearInterval(timer)
   }, [notice])
 
-  const sendMessage = useCallback(async (textInput: string, options: { fromDraft: boolean; reply?: BilibiliReplyTarget | null }) => {
+  const sendMessage = useCallback(async (textInput: string, options: { fromDraft: boolean; reply?: BilibiliReplyTarget | null; dmType?: 1 }) => {
     const current = latest.current
+    const isEmote = options.dmType === 1
     const maxLength = current.account?.maxLength
-    const text = bilibiliMessageText(textInput, maxLength)
+    const text = isEmote ? bilibiliEmoteUnique(textInput) : bilibiliMessageText(textInput, maxLength)
     if (!mounted.current || inFlight.current || !current.room || !current.connected
       || !current.account?.canSend || !current.account.uid || !text || Date.now() < deadline.current) {
       return
@@ -179,12 +182,13 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     setNotice(null)
     const operation = context.current
     const draftVersion = version.current
-    const reply = options.reply ? { mid: options.reply.mid, dmid: options.reply.dmid } : undefined
+    const reply = !isEmote && options.reply ? { mid: options.reply.mid, dmid: options.reply.dmid } : undefined
     try {
       const result = await apiClient.sendPlatformMessage({
         room: current.room,
         expectedUid: current.account.uid,
         text,
+        ...(isEmote ? { dmType: 1 as const } : {}),
         ...(reply ? { reply } : {}),
       })
       if (!mounted.current || context.current !== operation || latest.current.room !== current.room) return
@@ -228,6 +232,10 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
 
   const repeat = useCallback(async (text: string) => {
     await sendMessage(text, { fromDraft: false, reply: null })
+  }, [sendMessage])
+
+  const sendEmote = useCallback(async (unique: string) => {
+    await sendMessage(unique, { fromDraft: false, reply: null, dmType: 1 })
   }, [sendMessage])
 
   const canEdit = connected && account?.loggedIn === true && account?.canSend === true
@@ -280,10 +288,11 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     refresh,
     sendDraft,
     repeat,
+    sendEmote,
   }), [
     room, connected, account, accountFailure, draft, setDraft, replyTarget, startReply, clearReply,
     pending, notice, remaining, focusRequest, canEdit, draftLength, draftProblem, canSendDraft,
-    canSendText, repeatProblem, refresh, sendDraft, repeat,
+    canSendText, repeatProblem, refresh, sendDraft, repeat, sendEmote,
   ])
 
   return <PlatformComposerContext.Provider value={value}>{children}</PlatformComposerContext.Provider>

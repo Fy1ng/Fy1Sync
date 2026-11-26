@@ -191,4 +191,71 @@ describe('PlatformComposer (Bilibili)', () => {
     await act(async () => { fireEvent.click(sendBtn) })
     expect(apiClient.sendPlatformMessage).toHaveBeenCalledOnce()
   })
+
+  it('shows image-only emote picker with hover names, inserts inline emotes and sends unlocked stickers', async () => {
+    vi.spyOn(apiClient, 'feature').mockResolvedValue({
+      ok: true,
+      value: {
+        platform: 'bilibili',
+        room: '600001',
+        accountRef: 'bilibili-1',
+        checkedAt: Date.now(),
+        sendPermission: 'unverified',
+        packages: [
+          {
+            name: '通用表情',
+            pkgType: 3,
+            emotes: [{ id: '1', text: '[dog]', url: 'https://i0.hdslb.com/bfs/emote/dog.png', unlocked: true }],
+          },
+          {
+            name: '主播表情',
+            pkgType: 2,
+            emotes: [
+              { id: '2', text: '打call', url: 'https://i0.hdslb.com/bfs/emote/call.png', unique: 'room_600001_2', unlocked: true },
+              { id: '3', text: '锁定表情', url: 'https://i0.hdslb.com/bfs/emote/lock.png', unique: 'room_600001_3', unlocked: false, requiredMedalLevel: 5 },
+            ],
+          },
+        ],
+      },
+    } as never)
+
+    const session = await createBilibiliSession()
+    render(
+      <SessionProvider session={session}>
+        <PlatformComposerProvider>
+          <ActionHarness />
+        </PlatformComposerProvider>
+      </SessionProvider>,
+    )
+
+    const input = screen.getByRole('textbox', { name: '哔哩哔哩弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    fireEvent.click(screen.getByRole('button', { name: '选择表情' }))
+    const inlineBtn = await screen.findByRole('button', { name: '[dog]' })
+    // Default renders image only without visible label text.
+    expect(inlineBtn.textContent).toBe('')
+    expect(inlineBtn).toHaveAttribute('title', '[dog]')
+    fireEvent.pointerEnter(inlineBtn)
+    expect(screen.getByText('[dog]')).toBeInTheDocument()
+
+    // Clicking an inline emote inserts its text into the draft.
+    fireEvent.click(inlineBtn)
+    expect(input).toHaveValue('[dog]')
+    expect(apiClient.sendPlatformMessage).not.toHaveBeenCalled()
+
+    // Switch to sticker tab: locked emote disabled, unlocked emote sends dmType=1 directly.
+    fireEvent.click(screen.getByRole('tab', { name: '主播表情' }))
+    const lockedBtn = screen.getByRole('button', { name: '锁定表情（需粉丝勋章 5 级）' })
+    expect(lockedBtn).toBeDisabled()
+    const stickerBtn = screen.getByRole('button', { name: '打call' })
+    expect(stickerBtn.textContent).toBe('')
+    fireEvent.click(stickerBtn)
+    await waitFor(() => expect(apiClient.sendPlatformMessage).toHaveBeenCalledWith({
+      room: 'bilibili:600001',
+      expectedUid: '42001',
+      text: 'room_600001_2',
+      dmType: 1,
+    }))
+  })
 })

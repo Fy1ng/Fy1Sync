@@ -36,7 +36,7 @@ import { BilibiliGiftLabel, BilibiliMessage, BilibiliSenderBadges, BilibiliSuper
 import { DouyinDanmakuIdentity, DouyinDanmakuText } from './DouyinDanmakuContent'
 import { huyaChatColorHex } from '../core/huyaChat'
 import type { SourceRole } from '../core/types'
-import { BilibiliEmoteDirectory, RestrictedChatStatus } from './insights/PlatformRoomInsights'
+import { RestrictedChatStatus } from './insights/PlatformRoomInsights'
 
 /** A one-line row; longer messages wrap and are measured. */
 const ROW = 30
@@ -172,10 +172,9 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
 
       {douyuLottery && <DouyuLotteryCard view={douyuLottery} />}
       {platformActivities}
-      {danmaku.room?.startsWith('bilibili:') && <>
-        <BilibiliEmoteDirectory key={danmaku.room} room={danmaku.room} />
-        {danmaku.bilibiliSuperChats && <BilibiliSuperChatFeed room={danmaku.room} state={danmaku.bilibiliSuperChats} />}
-      </>}
+      {danmaku.room?.startsWith('bilibili:') && danmaku.bilibiliSuperChats && (
+        <BilibiliSuperChatFeed room={danmaku.room} state={danmaku.bilibiliSuperChats} />
+      )}
       {restrictedChatSources.map(role => <RestrictedChatStatus key={role} role={role} />)}
 
       <div className="drawer-feed">

@@ -114,6 +114,8 @@ test('哔哩哔哩支持 +1 复读、整图表情排除与原生回复', async (
   })
 
   const drawer = page.getByRole('complementary', { name: '弹幕', exact: true })
+  await expect(drawer.getByText('哔哩哔哩表情目录')).toHaveCount(0)
+  await expect(composer.getByRole('button', { name: '选择表情', exact: true })).toBeVisible()
   await expect(drawer.getByText('打得好啊')).toBeVisible()
   await expect(drawer.getByText('表情观众')).toBeVisible()
 
