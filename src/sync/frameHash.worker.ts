@@ -9,6 +9,9 @@ const epochs = { official: '', commentary: '' }
 let since = -Infinity
 function send(message: HashResponse): void { postMessage(message) }
 function reset(role: SourceRole): void { buffers[role] = []; history[role] = []; epochs[role] = '' }
+function spanOf(frames: readonly HashFrame[]): number {
+  return frames.length >= 2 ? Math.max(0, frames.at(-1)!.pts - frames[0]!.pts) : 0
+}
 
 self.onmessage = (event: MessageEvent<HashRequest>) => {
   const request = event.data
@@ -34,6 +37,32 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
       if (!history[role].length || pts - history[role].at(-1)!.pts >= 0.19) history[role].push(frame)
       while (history[role].length > 400 || pts - history[role][0]!.pts > 75) history[role].shift()
       send({ type: 'ack', role })
+    } else if (request.type === 'export-peer-window') {
+      const list = history[request.role]
+      if (!list.length) {
+        send({ type: 'peer-window', id: request.id, role: request.role, frames: [] })
+        return
+      }
+      const latestPts = list.at(-1)!.pts
+      const cutoff = latestPts - Math.max(5, Math.min(75, request.maxSeconds))
+      const slice = list
+        .filter(f => f.pts >= cutoff)
+        .map(f => ({
+          pts: f.pts,
+          fp: {
+            hashes: [...f.fp.hashes],
+            detail: new Float32Array(f.fp.detail),
+            valid: new Uint8Array(f.fp.valid),
+          },
+        }))
+      send({ type: 'peer-window', id: request.id, role: request.role, frames: slice })
+    } else if (request.type === 'match-peer') {
+      const local = history[request.role]
+      const remote = request.remoteFrames
+      const result = local.length >= 8 && remote.length >= 8
+        ? matchFrames(local, remote, { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3 })
+        : { status: 'rejected' as const, reason: 'short-window' }
+      send({ type: 'peer-match', id: request.id, match: result, localSpan: spanOf(local) })
     } else {
       const a = buffers.official.filter(f => !request.fresh || f.wall >= since)
       const b = buffers.commentary.filter(f => !request.fresh || f.wall >= since)
@@ -46,7 +75,6 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
           { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3 })
         if (found.status === 'ok') { result = found; coarse = true }
       }
-      const spanOf = (frames: Frame[]): number => frames.length >= 2 ? Math.max(0, frames.at(-1)!.pts - frames[0]!.pts) : 0
       send({ type: 'result', id: request.id, match: result,
         counts: { official: a.length, commentary: b.length },
         historySpan: { official: spanOf(history.official), commentary: spanOf(history.commentary) },

@@ -1,6 +1,7 @@
 import { FrameGrabber, FULL_FRAME_ROI, startFrameLoop } from '../recognition/frameGrabber'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import type { FrameHashConfig, HashRequest, HashResponse } from './frameHashProtocol'
+import type { HashFrame, HashMatch } from './frameHashCore.mjs'
 import type { OffsetEstimate } from '../core/offsetEstimator'
 
 export interface FrameMeasurement {
@@ -14,6 +15,8 @@ interface SamplerOptions {
   video(role: SourceRole): HTMLVideoElement
   revision(role: SourceRole): string
   config(): FrameHashConfig
+  /** Roles that should be sampled; defaults to both roles for dual-stream local matching. */
+  activeRoles?(): readonly SourceRole[]
   paused?(): boolean
   onStatus(status: string): void
 }
@@ -37,7 +40,11 @@ function describeRejection(reason: string | undefined, historySpan: Record<Sourc
   return REASONS[reason ?? ''] ?? '暂未对上，若两路差几十秒请多播一会儿再试'
 }
 
-/** Reuses the player's video surfaces; retains only bounded signatures in a worker. */
+/**
+ * Shared single-grabber frame hub feeding both local dual-stream matching and
+ * on-demand cross-peer fingerprint export/matching without contending for the
+ * per-video `FrameGrabber` readback slot.
+ */
 export class FrameHashSampler {
   private worker: Worker | null = null
   private readonly grabbers: Record<SourceRole, FrameGrabber> = {
@@ -48,7 +55,7 @@ export class FrameHashSampler {
   private readonly inFlight = { official: false, commentary: false }
   private readonly lastCapture = { official: -Infinity, commentary: -Infinity }
   private readonly anchors: Partial<Record<SourceRole, Anchor>> = {}
-  private pending: { id: number; resolve(value: Extract<HashResponse, { type: 'result' }> | null): void } | null = null
+  private readonly pending = new Map<number, (response: HashResponse | null) => void>()
   private id = 0
   private active = false
   private disposed = false
@@ -59,19 +66,37 @@ export class FrameHashSampler {
     this.worker.onmessage = (event: MessageEvent<HashResponse>) => {
       if (this.disposed) return
       const result = event.data
-      if (result.type === 'ack') this.inFlight[result.role] = false
-      else if (result.type === 'error') { this.error = result.message; this.options.onStatus(result.message); this.pending?.resolve(null) }
-      else if (this.pending?.id === result.id) this.pending.resolve(result)
+      if (result.type === 'ack') {
+        this.inFlight[result.role] = false
+      } else if (result.type === 'error') {
+        this.error = result.message
+        this.options.onStatus(result.message)
+        for (const resolve of this.pending.values()) resolve(null)
+        this.pending.clear()
+      } else {
+        const resolve = this.pending.get(result.id)
+        if (resolve) {
+          this.pending.delete(result.id)
+          resolve(result)
+        }
+      }
     }
-    this.worker.onerror = () => { this.error = '画面匹配失败，请重新载入后重试'; this.pending?.resolve(null); this.options.onStatus(this.error) }
+    this.worker.onerror = () => {
+      this.error = '画面匹配失败，请重新载入后重试'
+      for (const resolve of this.pending.values()) resolve(null)
+      this.pending.clear()
+      this.options.onStatus(this.error)
+    }
     for (const role of SOURCE_ROLES) {
       const video = options.video(role)
       this.stops.push(startFrameLoop(video, 60, (media, timing) => {
         if (this.disposed || this.error || options.paused?.()) return
+        const allowed = options.activeRoles ? options.activeRoles() : SOURCE_ROLES
+        if (!allowed.includes(role)) return
         const revision = options.revision(role)
         const epoch = `${revision}:${video.videoWidth}x${video.videoHeight}`
         if (epoch !== this.epoch[role]) this.invalidate(role, epoch)
-        if (!this.playable()) return
+        if (!this.rolePlayable(role)) return
         const wall = performance.now()
         const presented = timing ? wall + timing.expectedDisplayTime - timing.callbackTime : wall
         this.anchors[role] = { media, wall: presented, rate: video.playbackRate, epoch }
@@ -101,24 +126,59 @@ export class FrameHashSampler {
     this.post({ type: 'reset', role })
     this.options.onStatus('正在重新寻找共同画面')
   }
-  private playable(): boolean {
-    return SOURCE_ROLES.every(role => {
-      const video = this.options.video(role)
-      return !video.paused && !video.seeking && !video.ended && video.readyState >= 3
-    })
+  private rolePlayable(role: SourceRole): boolean {
+    const video = this.options.video(role)
+    return !video.paused && !video.seeking && !video.ended && video.readyState >= 3
   }
-  private query(fresh: boolean): Promise<Extract<HashResponse, { type: 'result' }> | null> {
+  private playable(): boolean {
+    return SOURCE_ROLES.every(role => this.rolePlayable(role))
+  }
+  private requestWorker<T extends HashResponse>(
+    build: (id: number) => HashRequest,
+    guard: (response: HashResponse) => response is T,
+    timeoutMs = 5000,
+  ): Promise<T | null> {
+    if (this.disposed || this.error || !this.worker) return Promise.resolve(null)
     return new Promise(resolve => {
       const id = ++this.id
-      const timer = setTimeout(() => finish(null), 5000)
-      const finish = (value: Extract<HashResponse, { type: 'result' }> | null): void => {
+      const timer = setTimeout(() => finish(null), timeoutMs)
+      const finish = (value: T | null): void => {
         clearTimeout(timer)
-        if (this.pending?.id === id) this.pending = null
+        this.pending.delete(id)
         resolve(value)
       }
-      this.pending = { id, resolve: finish }
-      this.post({ type: 'match', id, fresh })
+      this.pending.set(id, response => finish(response && guard(response) ? response : null))
+      this.post(build(id))
     })
+  }
+
+  private query(fresh: boolean): Promise<Extract<HashResponse, { type: 'result' }> | null> {
+    return this.requestWorker(
+      id => ({ type: 'match', id, fresh }),
+      (response): response is Extract<HashResponse, { type: 'result' }> => response.type === 'result',
+    )
+  }
+
+  /** Export a bounded ~5fps history window for the given reference role (on-demand for peer sync). */
+  async exportPeerWindow(role: SourceRole, maxSeconds = 25): Promise<HashFrame[]> {
+    const response = await this.requestWorker(
+      id => ({ type: 'export-peer-window', id, role, maxSeconds }),
+      (res): res is Extract<HashResponse, { type: 'peer-window' }> => res.type === 'peer-window',
+    )
+    return response?.frames ?? []
+  }
+
+  /** Match local ~5fps history for `role` against a remote peer's fingerprint window inside the worker. */
+  async matchPeerFrames(
+    role: SourceRole,
+    remoteFrames: HashFrame[],
+  ): Promise<{ match: HashMatch; localSpan: number } | null> {
+    const response = await this.requestWorker(
+      id => ({ type: 'match-peer', id, role, remoteFrames }),
+      (res): res is Extract<HashResponse, { type: 'peer-match' }> => res.type === 'peer-match',
+      8000,
+    )
+    return response ? { match: response.match, localSpan: response.localSpan } : null
   }
 
   async measure(request: FrameMeasureRequest): Promise<FrameMeasurement> {
@@ -183,7 +243,8 @@ export class FrameHashSampler {
     this.disposed = true
     for (const stop of this.stops) stop()
     for (const role of SOURCE_ROLES) this.grabbers[role].dispose()
-    this.pending?.resolve(null)
+    for (const resolve of this.pending.values()) resolve(null)
+    this.pending.clear()
     this.worker?.terminate()
     this.worker = null
   }

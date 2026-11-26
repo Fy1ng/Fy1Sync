@@ -1,0 +1,126 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { MediaEngine } from '../media/mediaEngine'
+import { primeMediaElement } from '../test/setup'
+import type { MediaDescriptor } from '../core/types'
+import type { SettingsStorage } from './settings'
+import { Session } from './session'
+
+function descriptor(overrides: Partial<MediaDescriptor> = {}): MediaDescriptor {
+  return {
+    kind: 'progressive',
+    url: 'https://example.test/stream.mp4',
+    input: 'https://example.test/stream.mp4',
+    label: '官方直播',
+    loop: false,
+    viaProxy: false,
+    ...overrides,
+  }
+}
+
+function memoryStorage(): SettingsStorage {
+  const entries = new Map<string, string>()
+  return {
+    getItem: key => entries.get(key) ?? null,
+    setItem: (key, value) => void entries.set(key, value),
+  }
+}
+
+const sessions: Session[] = []
+
+afterEach(() => {
+  vi.useRealTimers()
+  while (sessions.length) sessions.pop()!.dispose()
+})
+
+describe('Session peer-sync primitives', () => {
+  it('keeps peerReferenceRole fixed to official when loaded, independent of mainRole swaps, and falls back to commentary when solo', async () => {
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage() })
+    sessions.push(session)
+
+    await session.loadSource('commentary', descriptor({ label: '解说直播' }))
+    primeMediaElement(engine.element('commentary'), { duration: 600, currentTime: 100, seekableStart: 0, seekableEnd: 600 })
+    expect(session.peerReferenceRole()).toBe('commentary')
+
+    await session.loadSource('official', descriptor({ label: '官方直播' }))
+    primeMediaElement(engine.element('official'), { duration: 600, currentTime: 120, seekableStart: 0, seekableEnd: 600 })
+    expect(session.peerReferenceRole()).toBe('official')
+
+    session.swapRoles()
+    expect(session.flush().mainRole).toBe('commentary')
+    expect(session.peerReferenceRole()).toBe('official')
+  })
+
+  it('preserves mediaTimelineEpoch across shiftPlaybackGroup seeks and returns structured displacement', async () => {
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage() })
+    sessions.push(session)
+
+    await session.loadSource('official', descriptor())
+    await session.loadSource('commentary', descriptor({ label: '解说直播' }))
+    primeMediaElement(engine.element('official'), { duration: 600, currentTime: 100, seekableStart: 0, seekableEnd: 600 })
+    primeMediaElement(engine.element('commentary'), { duration: 600, currentTime: 90, seekableStart: 0, seekableEnd: 600 })
+    await session.setPlaying(true)
+
+    const before = session.peerPlaybackReading()
+    expect(before?.role).toBe('official')
+    expect(before?.backMarginSec).toBeCloseTo(90, 2)
+
+    const shifted = await session.shiftPlaybackGroup(-8)
+    expect(shifted.ok).toBe(true)
+    expect(shifted.requestedDelta).toBe(-8)
+    expect(shifted.actualDelta).toBeCloseTo(-8, 2)
+    expect(Math.abs(shifted.shortfall)).toBeLessThan(0.05)
+    expect(Math.abs(shifted.interStreamDrift)).toBeLessThan(0.05)
+
+    const after = session.peerPlaybackReading()
+    // mediaTimelineEpoch must NOT change on a normal seek (excludes observationRevision).
+    expect(after?.mediaTimelineEpoch).toBe(before?.mediaTimelineEpoch)
+    expect(after?.mediaTime).toBeCloseTo(92, 2)
+  })
+
+  it('holds commentary danmaku queued during anti-spoiler peerSyncWait instead of releasing early', async () => {
+    vi.useFakeTimers()
+    const engine = new MediaEngine()
+    let clock = 10_000
+    const session = new Session({ engine, storage: memoryStorage(), now: () => clock })
+    sessions.push(session)
+
+    await session.loadSource('commentary', descriptor({ label: '解说直播' }))
+    const commentaryEl = engine.element('commentary')
+    primeMediaElement(commentaryEl, { duration: 600, currentTime: 100, seekableStart: 0, seekableEnd: 120 })
+    await session.setPlaying(true)
+
+    // Queue a future danmaku belonging to commentary mediaTime = 105s (5s ahead of current 100s).
+    session.timeline.push({
+      id: 'spoiler-1',
+      text: '翻盘了！',
+      user: '观众',
+      color: '#ffffff',
+      scheduleTime: 105,
+      receivedAt: clock,
+    })
+
+    // Start a 3-second anti-spoiler peer wait hold.
+    const waitPromise = session.beginPeerSyncWait(3)
+    await Promise.resolve()
+    expect(engine.getState().commentary.paused).toBe(true)
+
+    // Draining danmaku while paused inside peerWaitHold must NOT release the future spoiler.
+    expect(session.drainDanmaku()).toEqual([])
+    expect(session.timeline.stats().pending).toBe(1)
+
+    // Finish the 3-second wait -> playback resumes.
+    clock += 3_100
+    await vi.advanceTimersByTimeAsync(3_100)
+    const completed = await waitPromise
+    expect(completed).toBe(true)
+    expect(session.snapshot.peerWait).toBeNull()
+
+    // Still at 100s -> spoiler at 105s stays parked until mediaTime actually reaches 105s.
+    expect(session.drainDanmaku()).toEqual([])
+    primeMediaElement(commentaryEl, { currentTime: 105.2 })
+    const released = session.drainDanmaku()
+    expect(released.map(m => m.text)).toEqual(['翻盘了！'])
+  })
+})
