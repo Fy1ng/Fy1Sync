@@ -5,7 +5,8 @@ import { apiClient } from '../app/apiClient'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { Intake } from './Intake'
-import { SourceLoaderProvider } from './sources'
+import { deriveProblemActions, SourceLoaderProvider } from './sources'
+import { translateHlsError } from '../media/hlsController'
 
 const sessions: Session[] = []
 beforeEach(() => {
@@ -161,5 +162,16 @@ describe('source failure explanations', () => {
     const decodeBtn = await screen.findByRole('button', { name: '解码设置' })
     fireEvent.click(decodeBtn)
     expect(onOpenSettings).toHaveBeenCalledWith({ section: 'general', general: 'decoding' })
+  })
+
+  it('distinguishes HLS buffer stalls from decode errors when offering decoding settings', () => {
+    const fakeHls = { ErrorTypes: { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' } } as unknown as Parameters<typeof translateHlsError>[0]
+    const idleLoad = { busy: false, problem: null, notes: [], login: null, signedIn: false, loggingIn: false, updatingTool: false }
+
+    const stallError = translateHlsError(fakeHls, { fatal: true, type: 'mediaError', details: 'bufferStalledError' })
+    expect(deriveProblemActions(null, stallError, idleLoad)).toMatchObject({ canOpenDecoding: false, canRetryPlain: true })
+
+    const decodeError = translateHlsError(fakeHls, { fatal: true, type: 'mediaError', details: 'bufferAppendError' })
+    expect(deriveProblemActions(null, decodeError, idleLoad)).toMatchObject({ canOpenDecoding: true, canRetryPlain: true })
   })
 })

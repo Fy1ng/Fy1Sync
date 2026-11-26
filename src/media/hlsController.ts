@@ -370,6 +370,20 @@ interface HlsErrorData {
   error?: unknown
 }
 
+/**
+ * hls.js reports buffer starvation and stall-recovery nudges under MEDIA_ERROR, even
+ * though the decoder itself has not failed. Keep them distinct from codec/decode failures.
+ */
+const HLS_BUFFER_STALL_DETAILS = new Set([
+  'bufferStalledError',
+  'bufferNudgeOnStall',
+  'bufferSeekOverHole',
+])
+
+export function isHlsBufferStallError(details: string | undefined): boolean {
+  return typeof details === 'string' && HLS_BUFFER_STALL_DETAILS.has(details)
+}
+
 export function translateHlsError(
   Hls: HlsModule['default'],
   data: HlsErrorData,
@@ -399,6 +413,13 @@ export function translateHlsError(
     }
   }
   if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+    if (isHlsBufferStallError(data.details)) {
+      return {
+        fatal: data.fatal, detail,
+        message: data.fatal ? '缓冲停滞，播放中断' : '缓冲不足',
+        hint: data.fatal ? '正在尝试恢复缓冲' : '正在等待新分片或重新取流',
+      }
+    }
     return {
       fatal: data.fatal, detail,
       message: '视频解码失败',

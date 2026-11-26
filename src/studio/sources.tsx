@@ -19,6 +19,7 @@ import type { LoginPlatform } from '../../electron/login'
 import { streamFailureHint } from '../../server/networkFailure'
 import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
 import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
+import { isHlsBufferStallError, type MediaError } from '../media/hlsController'
 import { ErrorActionRow } from '../ui/ErrorDetails'
 import { refreshLoginStatus } from './login/status'
 import type { SettingsTarget } from './SettingsSheet'
@@ -553,11 +554,22 @@ export function useOptionalSourceLoader(): Loader | null {
   return useContext(LoaderContext)
 }
 
-export function deriveProblemActions(problem: RoleProblem | null, mediaError: boolean, load: RoleLoad) {
+function isDecodingMediaError(mediaError: MediaError | boolean | null): boolean {
+  if (!mediaError) return false
+  if (mediaError === true) return true
+  const type = typeof mediaError.detail?.type === 'string' ? mediaError.detail.type : ''
+  const details = typeof mediaError.detail?.details === 'string' ? mediaError.detail.details : ''
+  if (type === 'networkError') return false
+  if (type === 'mediaError' && isHlsBufferStallError(details)) return false
+  return true
+}
+
+export function deriveProblemActions(problem: RoleProblem | null, mediaError: MediaError | boolean | null, load: RoleLoad) {
   const code = problem?.code ?? ''
   const reason = problem?.reason ?? ''
   const stage = problem?.stage ?? ''
   const platform = problem?.platform
+  const hasMediaError = Boolean(mediaError)
 
   const canLoginRetry = Boolean(load.login && !load.busy && !load.loggingIn)
   const isYtDlpToolFailure = TOOL_ERROR_CODES.has(code) && (problem?.tool === 'yt-dlp' || /yt-dlp/i.test(problem?.message ?? ''))
@@ -576,10 +588,10 @@ export function deriveProblemActions(problem: RoleProblem | null, mediaError: bo
     || NETWORK_SETTING_CODES.has(code)
   )
 
-  const canOpenDecoding = mediaError || DECODE_SETTING_CODES.has(reason) || DECODE_SETTING_CODES.has(code)
+  const canOpenDecoding = isDecodingMediaError(mediaError) || DECODE_SETTING_CODES.has(reason) || DECODE_SETTING_CODES.has(code)
 
   const canRetryPlain = !canLoginRetry && !canUpdateYtDlp && !isFfmpegToolFailure && (
-    mediaError
+    hasMediaError
     || reason === 'geo-restricted'
     || (code === 'needs-manual-url' && platform !== 'youtube')
     || (code === 'upstream-error' && !NON_RETRYABLE_UPSTREAM_REASONS.has(reason))
@@ -633,7 +645,7 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
     ? `${problem.message}${problem.hint ? `，${problem.hint}` : ''}`
     : (errorMessage(mediaError) || '播放异常')
   const rawError = problem ?? mediaError
-  const actions = deriveProblemActions(problem, Boolean(mediaError), load)
+  const actions = deriveProblemActions(problem, mediaError, load)
   const busy = load.busy || load.loggingIn || load.updatingTool
   const loginName = load.login ? spaced(LOGIN_LABEL[load.login]) : ''
 
