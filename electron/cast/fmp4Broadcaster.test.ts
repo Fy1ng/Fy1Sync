@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { buildCastFfmpegArgs } from './castMuxer'
 import { Fmp4Broadcaster } from './fmp4Broadcaster'
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url))
@@ -40,7 +41,7 @@ describe.skipIf(!hasTools)('Fmp4Broadcaster with real bundled FFmpeg', () => {
         '-hide_banner', '-loglevel', 'error', '-y',
         '-f', 'mpegts', '-i', inTs,
         '-c', 'copy', '-bsf:a', 'aac_adtstoasc',
-        '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+        '-f', 'mp4', '-movflags', 'frag_keyframe+delay_moov+default_base_moof+skip_trailer',
         '-frag_duration', '500000', 'pipe:1',
       ], { cwd: dir, windowsHide: true, timeout: 30_000, maxBuffer: 32 * 1024 * 1024 })
       expect(res.status).toBe(0)
@@ -55,6 +56,7 @@ describe.skipIf(!hasTools)('Fmp4Broadcaster with real bundled FFmpeg', () => {
 
       expect(broadcaster.ready).toBe(true)
       expect(broadcaster.mimeType).toMatch(/^video\/mp4; codecs="avc1\.[0-9a-f]{6}, mp4a\.40\.2"$/)
+      expect(broadcaster.firstVideoSeconds).not.toBeNull()
       expect(broadcaster.latestVideoSeconds).not.toBeNull()
       expect(broadcaster.latestVideoSeconds!).toBeGreaterThan(0)
 
@@ -69,6 +71,14 @@ describe.skipIf(!hasTools)('Fmp4Broadcaster with real bundled FFmpeg', () => {
       expect(initialJoined.subarray(4, 8).toString('ascii')).toBe('ftyp')
       expect(initialJoined.includes(Buffer.from('moov'))).toBe(true)
       expect(initialJoined.includes(Buffer.from('moof'))).toBe(true)
+      // Guard against empty_moov + aac_adtstoasc writing an empty esds DecoderSpecificInfo (causes MSE code=4).
+      const esdsIdx = initialJoined.indexOf(Buffer.from('esds'))
+      expect(esdsIdx).toBeGreaterThan(0)
+      const esdsSize = initialJoined.readUInt32BE(esdsIdx - 4)
+      const esdsPayload = initialJoined.subarray(esdsIdx + 8, esdsIdx - 4 + esdsSize)
+      // Tag 0x05 is DecoderSpecificInfo (AudioSpecificConfig >= 2 bytes for AAC-LC).
+      expect(esdsPayload.includes(0x05)).toBe(true)
+      expect(esdsPayload.length).toBeGreaterThanOrEqual(26)
 
       broadcaster.push(streamBytes.subarray(mid))
       expect(Buffer.concat(received).length).toBeGreaterThan(initialJoined.length)
@@ -80,4 +90,25 @@ describe.skipIf(!hasTools)('Fmp4Broadcaster with real bundled FFmpeg', () => {
       await rm(dir, { recursive: true, force: true })
     }
   }, 30_000)
+
+  it('configures delay_moov+skip_trailer (never empty_moov) and hvc1 tag for HEVC fMP4 stream output', () => {
+    const args = buildCastFfmpegArgs({
+      videoContainer: 'mpegts',
+      audioContainer: 'mpegts',
+      videoCodec: 'hevc',
+      audioItsoffsetSeconds: 0,
+      outputContainer: 'mpegts',
+      outputDir: '/tmp/cast',
+      runId: 0,
+      enableFmp4Stream: true,
+    })
+    const movflagsIdx = args.indexOf('-movflags')
+    expect(movflagsIdx).toBeGreaterThan(-1)
+    expect(args[movflagsIdx + 1]).toContain('delay_moov')
+    expect(args[movflagsIdx + 1]).toContain('skip_trailer')
+    expect(args[movflagsIdx + 1]).not.toContain('empty_moov')
+    const tagIdx = args.indexOf('-tag:v')
+    expect(tagIdx).toBeGreaterThan(-1)
+    expect(args[tagIdx + 1]).toBe('hvc1')
+  })
 })

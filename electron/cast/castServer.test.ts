@@ -92,10 +92,11 @@ describe('CastServer security and endpoints', () => {
     const badRange = await fetch(`${endpoints.baseUrl}/segment_0_000000000.ts`, { headers: { range: 'bytes=999-1000' } })
     expect(badRange.status).toBe(416)
 
-    // Serves Safari /watch relay page with AirPlay picker hook & strict CSP
+    // Serves Safari /watch relay page with AirPlay picker hook & strict CSP allowing MSE blob URLs
     const watchRes = await fetch(endpoints.watchUrl)
     expect(watchRes.status).toBe(200)
     expect(watchRes.headers.get('content-security-policy')).toContain("default-src 'self'")
+    expect(watchRes.headers.get('content-security-policy')).toContain("media-src 'self' blob:")
     const html = await watchRes.text()
     expect(html).toContain('x-webkit-airplay="allow"')
     expect(html).toContain('webkitShowPlaybackTargetPicker')
@@ -106,11 +107,12 @@ describe('CastServer security and endpoints', () => {
     expect(tsRes.headers.get('content-type')).toBe('video/mp2t')
     expect(await tsRes.text()).toBe('TS-SEG-1TS-SEG-2')
 
-    // Streams low-latency fragmented MP4 /live.mp4 with exact MSE MIME header
+    // Streams low-latency fragmented MP4 /live.mp4 with exact MSE MIME & source segment duration headers
     const mp4Res = await fetch(endpoints.mp4Url)
     expect(mp4Res.status).toBe(200)
     expect(mp4Res.headers.get('content-type')).toBe('video/mp4')
     expect(mp4Res.headers.get('x-cast-mime')).toBe('video/mp4; codecs="avc1.64002a, mp4a.40.2"')
+    expect(mp4Res.headers.get('x-cast-seg-duration')).toBe('2.00')
     expect(await mp4Res.text()).toBe('FMP4-INITFMP4-FRAG')
 
     // Real-time SSE /events + /telemetry progress and instant bye disconnect

@@ -159,4 +159,180 @@ describe('CastManager lifecycle', () => {
       await manager.dispose()
     }
   })
+
+  it('keeps fMP4 pcAheadSeconds rock-steady across 3s segment bursts and staggered 1s anchor/telemetry updates', async () => {
+    vi.useFakeTimers()
+    try {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-sync-'))
+      dirs.push(root)
+
+      const segments = Array.from({ length: 12 }, (_, i) => ({
+        sequence: i,
+        uri: `segment_0_${String(i).padStart(9, '0')}.ts`,
+        duration: 3,
+      }))
+      const vSnap: BufferRoleSnapshot = {
+        role: 'official',
+        generation: 'gen-v',
+        directory: path.join(root, 'v'),
+        nextSequence: segments.length,
+        removedDiscontinuities: 0,
+        segments,
+      }
+      const bufferSource: CastBufferSource = {
+        snapshot: () => vSnap,
+        subscribeSnapshots: () => () => {},
+      }
+
+      let serverLatestVideoSeconds = 3
+      let telemetrySink: ((t: {
+        clientIp: string
+        edgeLagSeconds: number
+        mediaTimeSeconds?: number | null
+        mode: 'fmp4' | 'hls'
+        state: 'playing' | 'paused' | 'buffering'
+        receivedAt: number
+      } | null) => void) | undefined
+
+      const manager = new CastManager({
+        userDataDir: root,
+        bufferSource,
+        ffmpegPath: async () => 'ffmpeg',
+        ffprobePath: async () => 'ffprobe',
+        listInterfaces: () => [{
+          name: 'LoopbackTest',
+          address: '127.0.0.1',
+          netmask: '255.0.0.0',
+          cidr: '127.0.0.1/8',
+          isVirtual: false,
+          priority: 1,
+        }],
+        createServer: opts => {
+          telemetrySink = opts.onClientTelemetry
+          return {
+            start: async () => ({
+              baseUrl: 'http://127.0.0.1:45000/cast/test',
+              hlsUrl: 'http://127.0.0.1:45000/cast/test/index.m3u8',
+              tsUrl: 'http://127.0.0.1:45000/cast/test/live.ts',
+              mp4Url: 'http://127.0.0.1:45000/cast/test/live.mp4',
+              watchUrl: 'http://127.0.0.1:45000/cast/test/watch',
+              bindAddress: '127.0.0.1',
+              port: 45000,
+            }),
+            endpoints: () => ({
+              baseUrl: 'http://127.0.0.1:45000/cast/test',
+              hlsUrl: 'http://127.0.0.1:45000/cast/test/index.m3u8',
+              tsUrl: 'http://127.0.0.1:45000/cast/test/live.ts',
+              mp4Url: 'http://127.0.0.1:45000/cast/test/live.mp4',
+              watchUrl: 'http://127.0.0.1:45000/cast/test/watch',
+              bindAddress: '127.0.0.1',
+              port: 45000,
+            }),
+            notifyReload: () => {},
+            close: async () => {},
+          } as never
+        },
+        createMuxer: opts => {
+          const compat = {
+            videoCodec: 'h264',
+            audioCodec: 'aac',
+            videoContainer: 'mpegts' as const,
+            audioContainer: 'mpegts' as const,
+            supportsTsOutput: true,
+            supportsFmp4Output: true,
+            recommendedOutput: 'mpegts' as const,
+          }
+          const fake = {
+            muxId: 'fake-mux',
+            directory: root,
+            fmp4: {
+              get firstVideoSeconds() { return 0 },
+              get latestVideoSeconds() { return serverLatestVideoSeconds },
+            },
+            start: async () => {
+              const initialSegments = segments.slice(0, 3).map(seg => ({
+                ...seg,
+                filePath: path.join(root, seg.uri),
+              }))
+              opts.onOutput?.({
+                muxId: 'fake-mux',
+                directory: root,
+                outputContainer: 'mpegts',
+                compatibility: compat,
+                playlistPath: path.join(root, 'index.m3u8'),
+                segments: initialSegments,
+                nextSequence: 3,
+                removedDiscontinuities: 0,
+                totalEmittedDurationSeconds: 9,
+                lastSegmentEndPdtMs: null,
+              })
+              return compat
+            },
+            outputSnapshot: () => ({
+              muxId: 'fake-mux',
+              directory: root,
+              outputContainer: 'mpegts' as const,
+              compatibility: compat,
+              playlistPath: path.join(root, 'index.m3u8'),
+              segments: [{ sequence: 0, uri: 'segment_0_000000000.ts', duration: 3, filePath: path.join(root, 's.ts') }],
+              nextSequence: 1,
+              removedDiscontinuities: 0,
+              totalEmittedDurationSeconds: serverLatestVideoSeconds,
+              lastSegmentEndPdtMs: null,
+            }),
+            stop: async () => {},
+          }
+          return fake as unknown as CastMuxer
+        },
+      })
+
+      try {
+        await manager.start({
+          bindAddress: '127.0.0.1',
+          videoRole: 'official',
+          audioRole: 'official',
+          format: 'hls',
+          anchors: { official: { generation: 'gen-v', sequence: 0, inSegmentOffset: 0, cc: 0 } },
+        })
+
+        const observedDiffs: number[] = []
+        // Simulate 15 seconds of perfectly synchronized 1.0x playback while server tail jumps in 3s bursts
+        // and PC anchors (t = n.0s) are staggered by 400ms from iPad telemetry (t = n.4s).
+        for (let step = 0; step < 150; step++) {
+          const tSec = step * 0.1
+          if (step > 0 && step % 30 === 0) serverLatestVideoSeconds += 3
+          if (step % 10 === 0) {
+            const seq = Math.floor(tSec / 3)
+            manager.reportAnchor({
+              official: { generation: 'gen-v', sequence: seq, inSegmentOffset: tSec - seq * 3, cc: 0 },
+            })
+            const ahead = manager.state().syncStatus.pcAheadSeconds
+            if (ahead !== null) observedDiffs.push(ahead)
+          }
+          if (step % 10 === 4) {
+            telemetrySink?.({
+              clientIp: '127.0.0.1',
+              edgeLagSeconds: Math.max(0.5, serverLatestVideoSeconds - tSec),
+              mediaTimeSeconds: tSec,
+              mode: 'fmp4',
+              state: 'playing',
+              receivedAt: Date.now(),
+            })
+            const ahead = manager.state().syncStatus.pcAheadSeconds
+            if (ahead !== null) observedDiffs.push(ahead)
+          }
+          vi.advanceTimersByTime(100)
+        }
+
+        expect(observedDiffs.length).toBeGreaterThanOrEqual(25)
+        for (const diff of observedDiffs) {
+          expect(Math.abs(diff)).toBeLessThanOrEqual(0.1)
+        }
+      } finally {
+        await manager.dispose()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
