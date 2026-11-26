@@ -234,18 +234,13 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     }
 
     attachingMse = true;
-    try {
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
-    } catch {}
+    try { video.pause(); } catch {}
 
     const ms = new mseImpl.ctor();
     video.disableRemotePlayback = true;
     video.removeAttribute('x-webkit-airplay');
     mseObjectUrl = URL.createObjectURL(ms);
     video.src = mseObjectUrl;
-    video.load();
 
     const opened = await new Promise(resolve => {
       if (ms.readyState === 'open') { resolve(true); return; }

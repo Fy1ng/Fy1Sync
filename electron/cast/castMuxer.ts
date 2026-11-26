@@ -164,7 +164,7 @@ export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
       ...(spec.videoCodec === 'hevc' ? ['-tag:v', 'hvc1'] : []),
       ...(spec.audioContainer === 'mpegts' ? ['-bsf:a', 'aac_adtstoasc'] : []),
       '-f', 'mp4',
-      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-movflags', 'frag_keyframe+delay_moov+default_base_moof+skip_trailer',
       '-frag_duration', '500000',
       'pipe:1',
     )
