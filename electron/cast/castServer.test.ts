@@ -60,12 +60,14 @@ describe('CastServer security and endpoints', () => {
     expect((await fetch(`${endpoints.baseUrl}/../secret.txt`)).status).toBe(404)
     expect((await fetch(endpoints.hlsUrl, { method: 'POST' })).status).toBe(405)
 
-    // Serves HLS playlist without wildcard CORS
+    // Serves HLS playlist without wildcard CORS and counts the polling client as connected
     const hlsRes = await fetch(endpoints.hlsUrl)
     expect(hlsRes.status).toBe(200)
     expect(hlsRes.headers.get('access-control-allow-origin')).toBeNull()
     expect(hlsRes.headers.get('cache-control')).toBe('no-store')
     expect(await hlsRes.text()).toContain('segment_0_000000000.ts')
+    expect(server.stats.activeClients).toBe(1)
+    expect(server.stats.connectedAddresses).toEqual(['127.0.0.1'])
 
     // Serves segment with Range 206 and rejects invalid Range 416
     const rangeRes = await fetch(`${endpoints.baseUrl}/segment_0_000000000.ts`, { headers: { range: 'bytes=2-5' } })

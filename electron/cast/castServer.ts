@@ -18,6 +18,7 @@ export interface CastServerEndpoints {
 
 export interface CastServerStats {
   activeClients: number
+  connectedAddresses: string[]
   totalRequests: number
   lastClientAddress: string | null
   lastClientAt: number | null
@@ -26,13 +27,22 @@ export interface CastServerStats {
 export interface CastServerOptions {
   bindAddress: string
   netmask: string
+  /** Max distinct LAN client IP addresses allowed concurrently (default 4). */
   maxClients?: number
+  /** Max concurrent in-flight HTTP requests across all clients (default 24). */
+  maxConcurrentRequests?: number
+  /** Sliding TTL in ms for counting an HLS polling client as connected (default 15000). */
+  clientActiveTtlMs?: number
   getMuxer: () => CastMuxer | null
+  /** Optional directories from recently retired muxers kept readable briefly across rebuilds. */
+  getFallbackDirectories?: () => readonly string[]
   onStatsChange?: (stats: CastServerStats) => void
 }
 
 const SEGMENT_FILE = /^(?:segment_\d+_\d{9}\.(?:ts|m4s)|init_\d+\.mp4)$/
 const MAX_CLIENTS_DEFAULT = 4
+const MAX_CONCURRENT_REQUESTS_DEFAULT = 24
+const CLIENT_ACTIVE_TTL_MS_DEFAULT = 15_000
 
 function inside(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate)
@@ -141,9 +151,14 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
 export class CastServer {
   readonly token = randomBytes(16).toString('hex')
   private readonly maxClients: number
+  private readonly maxConcurrentRequests: number
+  private readonly clientActiveTtlMs: number
   private server?: Server
   private boundPort = 0
-  private activeClients = 0
+  private inFlightRequests = 0
+  private readonly recentClientSeen = new Map<string, number>()
+  private readonly streamingClients = new Map<string, number>()
+  private pruneTimer?: ReturnType<typeof setInterval>
   private totalRequests = 0
   private lastClientAddress: string | null = null
   private lastClientAt: number | null = null
@@ -151,11 +166,36 @@ export class CastServer {
 
   constructor(private readonly options: CastServerOptions) {
     this.maxClients = options.maxClients ?? MAX_CLIENTS_DEFAULT
+    this.maxConcurrentRequests = options.maxConcurrentRequests ?? MAX_CONCURRENT_REQUESTS_DEFAULT
+    this.clientActiveTtlMs = options.clientActiveTtlMs ?? CLIENT_ACTIVE_TTL_MS_DEFAULT
+  }
+
+  private pruneExpiredClients(now = Date.now()): boolean {
+    let changed = false
+    for (const [ip, seenAt] of this.recentClientSeen) {
+      if ((this.streamingClients.get(ip) ?? 0) > 0) continue
+      if (now - seenAt > this.clientActiveTtlMs) {
+        this.recentClientSeen.delete(ip)
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  private connectedClientList(now = Date.now()): string[] {
+    this.pruneExpiredClients(now)
+    const ips = new Set<string>(this.recentClientSeen.keys())
+    for (const [ip, count] of this.streamingClients) {
+      if (count > 0) ips.add(ip)
+    }
+    return [...ips].sort()
   }
 
   get stats(): CastServerStats {
+    const connectedAddresses = this.connectedClientList()
     return {
-      activeClients: this.activeClients,
+      activeClients: connectedAddresses.length,
+      connectedAddresses,
       totalRequests: this.totalRequests,
       lastClientAddress: this.lastClientAddress,
       lastClientAt: this.lastClientAt,
@@ -200,12 +240,22 @@ export class CastServer {
         resolve()
       })
     })
+    this.pruneTimer = setInterval(() => {
+      if (!this.closed && this.pruneExpiredClients()) this.emitStats()
+    }, 3_000)
+    this.pruneTimer.unref?.()
     return this.endpoints(true)
   }
 
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    if (this.pruneTimer !== undefined) {
+      clearInterval(this.pruneTimer)
+      this.pruneTimer = undefined
+    }
+    this.recentClientSeen.clear()
+    this.streamingClients.clear()
     const server = this.server
     this.server = undefined
     if (!server) return
@@ -260,23 +310,38 @@ export class CastServer {
       return
     }
 
-    if (this.activeClients >= this.maxClients) {
-      res.writeHead(503, { ...commonHeaders, 'retry-after': '2' })
+    const clientIp = normalizeIpv4(remote) ?? remote ?? 'unknown'
+    const now = Date.now()
+    const knownClients = this.connectedClientList(now)
+    const isKnownClient = knownClients.includes(clientIp)
+    if (
+      this.inFlightRequests >= this.maxConcurrentRequests
+      || (!isKnownClient && knownClients.length >= this.maxClients)
+    ) {
+      res.writeHead(503, { ...commonHeaders, 'retry-after': '1' })
       res.end()
       return
     }
 
-    this.activeClients += 1
+    this.inFlightRequests += 1
     this.totalRequests += 1
-    this.lastClientAddress = normalizeIpv4(remote) ?? remote ?? null
-    this.lastClientAt = Date.now()
+    this.recentClientSeen.set(clientIp, now)
+    this.lastClientAddress = clientIp
+    this.lastClientAt = now
     this.emitStats()
 
     let released = false
+    let trackedStream = false
     const release = () => {
       if (released) return
       released = true
-      this.activeClients = Math.max(0, this.activeClients - 1)
+      this.inFlightRequests = Math.max(0, this.inFlightRequests - 1)
+      if (trackedStream) {
+        const remaining = Math.max(0, (this.streamingClients.get(clientIp) ?? 1) - 1)
+        if (remaining === 0) this.streamingClients.delete(clientIp)
+        else this.streamingClients.set(clientIp, remaining)
+      }
+      this.recentClientSeen.set(clientIp, Date.now())
       this.emitStats()
     }
     res.once('close', release)
@@ -337,6 +402,8 @@ export class CastServer {
         res.end()
         return
       }
+      trackedStream = true
+      this.streamingClients.set(clientIp, (this.streamingClients.get(clientIp) ?? 0) + 1)
       const abort = new AbortController()
       req.once('close', () => abort.abort())
       res.once('close', () => abort.abort())
@@ -368,53 +435,54 @@ export class CastServer {
       return
     }
 
-    const candidate = path.resolve(snapshot.directory, resource)
-    if (!inside(snapshot.directory, candidate)) {
-      res.writeHead(403, commonHeaders)
-      res.end()
-      return
+    const candidateDirs = [snapshot.directory, ...(this.options.getFallbackDirectories?.() ?? [])]
+    for (const dir of candidateDirs) {
+      const candidate = path.resolve(dir, resource)
+      if (!inside(dir, candidate)) continue
+      try {
+        const [baseReal, fileReal, fileLstat, fileStat] = await Promise.all([
+          realpath(dir),
+          realpath(candidate),
+          lstat(candidate),
+          stat(candidate),
+        ])
+        if (fileLstat.isSymbolicLink() || !inside(baseReal, fileReal) || !fileStat.isFile()) {
+          res.writeHead(403, commonHeaders)
+          res.end()
+          return
+        }
+        const range = parseByteRange(req.headers.range, fileStat.size)
+        if (range === false) {
+          res.writeHead(416, { ...commonHeaders, 'content-range': `bytes */${fileStat.size}` })
+          res.end()
+          return
+        }
+        const start = range?.start ?? 0
+        const end = range?.end ?? Math.max(0, fileStat.size - 1)
+        const contentLength = fileStat.size === 0 ? 0 : end - start + 1
+        res.writeHead(range ? 206 : 200, {
+          ...commonHeaders,
+          'content-type': resource.endsWith('.ts') ? 'video/mp2t' : 'video/mp4',
+          'accept-ranges': 'bytes',
+          'content-length': String(contentLength),
+          ...(range ? { 'content-range': `bytes ${start}-${end}/${fileStat.size}` } : {}),
+          'transfermode.dlna.org': 'Streaming',
+        })
+        if (req.method === 'HEAD' || contentLength === 0) {
+          res.end()
+          return
+        }
+        const stream = createReadStream(fileReal, { start, end, autoClose: true })
+        const destroyStream = () => stream.destroy()
+        req.once('close', destroyStream)
+        stream.once('error', () => { if (!res.writableEnded) res.end() })
+        stream.pipe(res)
+        return
+      } catch {
+        // Try next candidate directory (e.g. recently retired muxer during rebuild).
+      }
     }
-    try {
-      const [baseReal, fileReal, fileLstat, fileStat] = await Promise.all([
-        realpath(snapshot.directory),
-        realpath(candidate),
-        lstat(candidate),
-        stat(candidate),
-      ])
-      if (fileLstat.isSymbolicLink() || !inside(baseReal, fileReal) || !fileStat.isFile()) {
-        res.writeHead(403, commonHeaders)
-        res.end()
-        return
-      }
-      const range = parseByteRange(req.headers.range, fileStat.size)
-      if (range === false) {
-        res.writeHead(416, { ...commonHeaders, 'content-range': `bytes */${fileStat.size}` })
-        res.end()
-        return
-      }
-      const start = range?.start ?? 0
-      const end = range?.end ?? Math.max(0, fileStat.size - 1)
-      const contentLength = fileStat.size === 0 ? 0 : end - start + 1
-      res.writeHead(range ? 206 : 200, {
-        ...commonHeaders,
-        'content-type': resource.endsWith('.ts') ? 'video/mp2t' : 'video/mp4',
-        'accept-ranges': 'bytes',
-        'content-length': String(contentLength),
-        ...(range ? { 'content-range': `bytes ${start}-${end}/${fileStat.size}` } : {}),
-        'transfermode.dlna.org': 'Streaming',
-      })
-      if (req.method === 'HEAD' || contentLength === 0) {
-        res.end()
-        return
-      }
-      const stream = createReadStream(fileReal, { start, end, autoClose: true })
-      const destroyStream = () => stream.destroy()
-      req.once('close', destroyStream)
-      stream.once('error', () => { if (!res.writableEnded) res.end() })
-      stream.pipe(res)
-    } catch {
-      res.writeHead(404, commonHeaders)
-      res.end()
-    }
+    res.writeHead(404, commonHeaders)
+    res.end()
   }
 }

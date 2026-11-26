@@ -253,7 +253,7 @@ export function CastButton(): React.ReactNode {
       <Popover {...menu.popover} className="cast-menu" label="局域网投屏">
         <div className="cast-head">
           <strong>局域网投屏</strong>
-          <span className="cast-phase">
+          <span className={`cast-phase ${cast?.phase === 'active' ? 'is-live' : ''}`.trim()}>
             {cast?.phase === 'active'
               ? cast.activeDevice ? `已推送 · ${cast.activeDevice.friendlyName}` : '局域网流已开启'
               : cast?.phase === 'starting'
@@ -403,7 +403,11 @@ export function CastButton(): React.ReactNode {
           <div className="cast-section cast-share">
             <div className="cast-section-head">
               <span>扫码播放（iPad / iPhone Safari）与局域网地址</span>
-              <span className="cast-clients">已连接 {cast?.stats.activeClients ?? 0}</span>
+              <span className={`cast-clients ${(cast?.stats.activeClients ?? 0) > 0 ? 'is-connected' : ''}`.trim()}>
+                {(cast?.stats.activeClients ?? 0) > 0
+                  ? `已连接 ${cast!.stats.activeClients}`
+                  : '等待连接'}
+              </span>
             </div>
             {qrSvg && (
               <div className="cast-qr-wrap">

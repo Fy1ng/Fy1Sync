@@ -59,6 +59,16 @@ export interface CastMuxerOptions {
   plan: CastAlignmentPlan
   /** Optional container override; defaults to compatibility.recommendedOutput. */
   outputContainer?: CastInputContainer
+  /** Monotonic run ID across rebuilds so segment filenames never collide in player caches. */
+  runId?: number
+  /** Starting EXT-X-MEDIA-SEQUENCE for monotonic playlist continuity across rebuilds. */
+  initialMediaSequence?: number
+  /** Starting EXT-X-DISCONTINUITY-SEQUENCE across rebuilds. */
+  initialDiscontinuitySequence?: number
+  /** Mark the first published segment with EXT-X-DISCONTINUITY (true on rebuilds). */
+  startWithDiscontinuity?: boolean
+  /** Retain directory on stop (caller deletes after grace period so in-flight HTTP fetches finish). */
+  keepDirectoryOnStop?: boolean
   retainSeconds?: number
   deleteGraceMs?: number
   pollIntervalMs?: number
@@ -131,8 +141,10 @@ export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
     '-f', 'hls',
     '-hls_time', '2',
     '-hls_list_size', String(RAW_MANIFEST_SEGMENTS),
-    '-hls_flags', 'temp_file+program_date_time+omit_endlist',
-    ...(fmp4Out ? ['-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', `init_${spec.runId}.mp4`] : []),
+    '-hls_flags', 'temp_file+program_date_time+omit_endlist+independent_segments',
+    ...(fmp4Out
+      ? ['-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', `init_${spec.runId}.mp4`]
+      : ['-hls_segment_options', 'mpegts_flags=+resend_headers']),
     '-hls_segment_filename', path.posix.join(dir, `segment_${spec.runId}_%09d.${fmp4Out ? 'm4s' : 'ts'}`),
     path.posix.join(dir, `raw_${spec.runId}.m3u8`),
   )
@@ -182,6 +194,8 @@ export class CastMuxer {
   readonly directory: string
   private readonly videoRole: Role
   private readonly audioRole: Role
+  private readonly runId: number
+  private readonly startWithDiscontinuity: boolean
   private readonly retainSeconds: number
   private readonly deleteGraceMs: number
   private readonly pollIntervalMs: number
@@ -201,8 +215,8 @@ export class CastMuxer {
   private compatibilityValue?: CastCompatibility
   private outputContainerValue: CastInputContainer = 'mpegts'
   private lastRawSequence = -1
-  private nextSequence = 0
-  private removedDiscontinuities = 0
+  private nextSequence: number
+  private removedDiscontinuities: number
   private segments: CastPublishedSegment[] = []
   private discarded: { uri: string; deleteAfter: number }[] = []
 
@@ -210,9 +224,13 @@ export class CastMuxer {
     this.directory = path.resolve(options.castRootDir, this.muxId)
     this.videoRole = options.videoRole ?? 'official'
     this.audioRole = options.audioRole ?? 'commentary'
-    this.retainSeconds = options.retainSeconds ?? 24
+    this.runId = options.runId ?? 0
+    this.startWithDiscontinuity = options.startWithDiscontinuity ?? false
+    this.nextSequence = options.initialMediaSequence ?? 0
+    this.removedDiscontinuities = options.initialDiscontinuitySequence ?? 0
+    this.retainSeconds = options.retainSeconds ?? 12
     this.deleteGraceMs = options.deleteGraceMs ?? 8_000
-    this.pollIntervalMs = options.pollIntervalMs ?? 200
+    this.pollIntervalMs = options.pollIntervalMs ?? 80
   }
 
   get compatibility(): CastCompatibility | undefined {
@@ -283,7 +301,7 @@ export class CastMuxer {
       audioItsoffsetSeconds: dual ? this.options.plan.audioItsoffsetSeconds : 0,
       outputContainer: this.outputContainerValue,
       outputDir: this.directory,
-      runId: 0,
+      runId: this.runId,
     })
 
     const child: BufferChild = (this.options.spawn ?? spawn)(tool, args, {
@@ -425,7 +443,9 @@ export class CastMuxer {
       }
       await Promise.allSettled(this.feedTasks)
       await this.refreshPromise?.catch(() => {})
-      await rm(this.directory, { recursive: true, force: true }).catch(() => {})
+      if (!this.options.keepDirectoryOnStop) {
+        await rm(this.directory, { recursive: true, force: true }).catch(() => {})
+      }
     })()
     return this.stopPromise
   }
@@ -549,7 +569,7 @@ export class CastMuxer {
   }
 
   private async readAndPublishOutput(): Promise<void> {
-    const manifestPath = path.join(this.directory, 'raw_0.m3u8')
+    const manifestPath = path.join(this.directory, `raw_${this.runId}.m3u8`)
     let raw: string
     try {
       if ((await stat(manifestPath)).size > MAX_MANIFEST_BYTES) return
@@ -576,7 +596,13 @@ export class CastMuxer {
       } catch {
         continue
       }
-      this.segments.push({ ...segment, sequence: this.nextSequence++, filePath })
+      const isFirstSegmentOfRun = this.lastRawSequence < 0
+      this.segments.push({
+        ...segment,
+        discontinuity: Boolean(segment.discontinuity || (isFirstSegmentOfRun && this.startWithDiscontinuity)),
+        sequence: this.nextSequence++,
+        filePath,
+      })
       this.lastRawSequence = rawSeq
       added = true
     }
@@ -584,7 +610,7 @@ export class CastMuxer {
     const now = Date.now()
     if (added) {
       let total = this.segments.reduce((sum, item) => sum + item.duration, 0)
-      while (this.segments.length > 2 && total - this.segments[0]!.duration >= this.retainSeconds) {
+      while (this.segments.length > 3 && total - this.segments[0]!.duration >= this.retainSeconds) {
         const removed = this.segments.shift()!
         total -= removed.duration
         if (removed.discontinuity) this.removedDiscontinuities++
@@ -616,6 +642,7 @@ export class CastMuxer {
     const lines = [
       '#EXTM3U',
       `#EXT-X-VERSION:${isFmp4 ? 7 : 3}`,
+      '#EXT-X-INDEPENDENT-SEGMENTS',
       `#EXT-X-TARGETDURATION:${target}`,
       `#EXT-X-MEDIA-SEQUENCE:${this.segments[0]?.sequence ?? this.nextSequence}`,
       `#EXT-X-DISCONTINUITY-SEQUENCE:${this.removedDiscontinuities}`,

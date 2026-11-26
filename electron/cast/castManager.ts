@@ -74,20 +74,24 @@ export interface CastManagerOptions {
 
 const EMPTY_STATS: CastServerStats = {
   activeClients: 0,
+  connectedAddresses: [],
   totalRequests: 0,
   lastClientAddress: null,
   lastClientAt: null,
 }
 
-const DEFAULT_DRIFT_THRESHOLD_S = 0.25
+const DEFAULT_DRIFT_THRESHOLD_S = 0.35
 const DEFAULT_DRIFT_DEBOUNCE_MS = 1_200
 const DEFAULT_NO_CLIENT_WARNING_MS = 10_000
 const DEFAULT_FIRST_SEGMENT_TIMEOUT_MS = 12_000
+const RETIRED_DIR_GRACE_MS = 12_000
 
 function fallbackAnchorFromTail(snapshot: BufferRoleSnapshot): CastRoleAnchor | null {
   if (snapshot.segments.length === 0) return null
-  // Pick a recent sealed segment (up to 2 behind live tail) to give immediate pipe buffer.
-  const index = Math.max(0, snapshot.segments.length - 2)
+  // Start up to 4 sealed segments behind live tail so FFmpeg immediately produces
+  // a healthy 3-segment HLS playlist (RFC 8216 / Apple AVPlayer minimum) without
+  // starving Safari on startup, while keeping overall latency compact.
+  const index = Math.max(0, snapshot.segments.length - 4)
   const seg = snapshot.segments[index]!
   return {
     generation: snapshot.generation,
@@ -107,6 +111,10 @@ export class CastManager {
   private server: CastServer | null = null
   private muxer: CastMuxer | null = null
   private activePlan: CastAlignmentPlan | null = null
+  private nextMuxRunId = 0
+  private nextMediaSequence = 0
+  private nextDiscontinuitySequence = 0
+  private readonly retiredMuxDirs = new Map<string, ReturnType<typeof setTimeout>>()
   private latestAnchors: CastAnchorsInput = {}
   private scanAbort: AbortController | null = null
   private driftTimer: ReturnType<typeof setTimeout> | undefined
@@ -298,6 +306,7 @@ export class CastManager {
         bindAddress: iface.address,
         netmask: iface.netmask,
         getMuxer: () => this.muxer,
+        getFallbackDirectories: () => [...this.retiredMuxDirs.keys()],
         onStatsChange: stats => {
           if (seq !== this.sessionSeq || this.disposed) return
           if (stats.totalRequests > 0 && this.noClientTimer) {
@@ -397,6 +406,19 @@ export class CastManager {
     )
     if (!decision.rebuild) return
 
+    // If the original anchor segment aged out of BufferManager's 180s window while
+    // generation and continuity remain intact, roll the reference anchor forward
+    // without tearing down a healthy, synchronized muxer.
+    if (decision.reason === 'segment-unavailable' && vSnap && aSnap
+      && vSnap.generation === this.activePlan.videoGeneration
+      && aSnap.generation === this.activePlan.audioGeneration) {
+      const rolled = planCastAlignment(vSnap, aSnap, vAnchor, aAnchor)
+      if (rolled.ok) {
+        this.activePlan = rolled.plan
+        return
+      }
+    }
+
     if (this.driftTimer !== undefined) clearTimeout(this.driftTimer)
     this.driftTimer = setTimeout(() => {
       this.driftTimer = undefined
@@ -448,6 +470,7 @@ export class CastManager {
     audioRole: 'official' | 'commentary',
     anchors: CastAnchorsInput,
     seq: number,
+    isRebuild = false,
   ): Promise<{
     muxer: CastMuxer
     plan: CastAlignmentPlan
@@ -494,18 +517,39 @@ export class CastManager {
       plan = planned.plan
     }
 
-    let resolveFirstOutput: (() => void) | undefined
-    const firstOutput = new Promise<void>(resolve => { resolveFirstOutput = resolve })
+    // Require at least 3 segments when enough buffered input is already sealed (matching
+    // Apple HLS / RFC 8216 live startup recommendation) so Safari never starves on segment 1.
+    const availableBacklog = Math.min(
+      vSnap.segments.filter(seg => seg.sequence >= plan.videoStartSequence).length,
+      aSnap.segments.filter(seg => seg.sequence >= plan.audioStartSequence).length,
+    )
+    const targetInitialSegments = availableBacklog >= 4 ? 3 : availableBacklog >= 2 ? 2 : 1
+
+    let resolveInitialOutput: (() => void) | undefined
+    let graceTimer: ReturnType<typeof setTimeout> | undefined
+    const initialOutput = new Promise<void>(resolve => { resolveInitialOutput = resolve })
+    const runId = this.nextMuxRunId++
     const muxer = (this.options.createMuxer ?? (opts => new CastMuxer(opts)))({
       bufferSource: this.options.bufferSource,
       castRootDir: this.castRootDir,
       videoRole,
       audioRole,
       plan,
+      runId,
+      initialMediaSequence: this.nextMediaSequence,
+      initialDiscontinuitySequence: this.nextDiscontinuitySequence,
+      startWithDiscontinuity: isRebuild,
+      keepDirectoryOnStop: true,
       ffmpegPath: this.options.ffmpegPath,
       ffprobePath: this.options.ffprobePath,
       onOutput: snapshot => {
-        if (snapshot.segments.length > 0) resolveFirstOutput?.()
+        if (snapshot.segments.length >= targetInitialSegments) {
+          if (graceTimer) clearTimeout(graceTimer)
+          resolveInitialOutput?.()
+        } else if (snapshot.segments.length >= 1 && !graceTimer) {
+          // Bound startup wait if upstream GOPs are slower than 2s.
+          graceTimer = setTimeout(() => resolveInitialOutput?.(), 3_500)
+        }
       },
       onRebuildNeeded: (reason: CastRebuildReason) => {
         if (seq !== this.sessionSeq || this.disposed) return
@@ -515,19 +559,23 @@ export class CastManager {
     })
 
     const compatibility = await muxer.start()
-    if (muxer.outputSnapshot()?.segments.length) {
-      resolveFirstOutput?.()
+    const currentCount = muxer.outputSnapshot()?.segments.length ?? 0
+    if (currentCount >= targetInitialSegments) {
+      resolveInitialOutput?.()
     } else {
       await Promise.race([
-        firstOutput,
+        initialOutput,
         new Promise<void>((_resolve, reject) => {
           setTimeout(() => reject(new Error('投屏合流首片生成超时，请检查两路片源是否正常播放')), this.firstSegmentTimeoutMs)
         }),
       ]).catch(async error => {
+        if (graceTimer) clearTimeout(graceTimer)
         await muxer.stop()
+        await rm(muxer.directory, { recursive: true, force: true }).catch(() => {})
         throw error
       })
     }
+    if (graceTimer) clearTimeout(graceTimer)
 
     return { muxer, plan, compatibility, usedFallbackAnchor }
   }
@@ -550,9 +598,20 @@ export class CastManager {
     this.emit({ phase: 'rebuilding', notice })
 
     const oldMuxer = this.muxer
+    const oldOut = oldMuxer?.outputSnapshot()
+    if (oldOut) {
+      this.nextMediaSequence = Math.max(this.nextMediaSequence, oldOut.nextSequence)
+      this.nextDiscontinuitySequence = Math.max(
+        this.nextDiscontinuitySequence,
+        oldOut.removedDiscontinuities + oldOut.segments.filter(seg => seg.discontinuity).length,
+      )
+    }
     this.muxer = null
     this.activePlan = null
-    if (oldMuxer) await oldMuxer.stop().catch(() => {})
+    if (oldMuxer) {
+      await oldMuxer.stop().catch(() => {})
+      this.retireMuxDirectory(oldMuxer.directory)
+    }
 
     try {
       const { videoRole, audioRole, format, activeDevice } = this.stateValue
@@ -562,7 +621,7 @@ export class CastManager {
         // Stay in 'rebuilding'; next reportAnchor() or buffer update will retry once ready.
         return
       }
-      const { muxer, plan, compatibility } = await this.launchMuxer(videoRole, audioRole, this.latestAnchors, seq)
+      const { muxer, plan, compatibility } = await this.launchMuxer(videoRole, audioRole, this.latestAnchors, seq, true)
       if (seq !== this.sessionSeq || this.disposed) {
         await muxer.stop()
         return
@@ -606,6 +665,24 @@ export class CastManager {
     }, this.noClientWarningMs)
   }
 
+  private retireMuxDirectory(directory: string): void {
+    const existing = this.retiredMuxDirs.get(directory)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      this.retiredMuxDirs.delete(directory)
+      void rm(directory, { recursive: true, force: true }).catch(() => {})
+    }, RETIRED_DIR_GRACE_MS)
+    timer.unref?.()
+    this.retiredMuxDirs.set(directory, timer)
+  }
+
+  private async cleanupRetiredDirectories(): Promise<void> {
+    const dirs = [...this.retiredMuxDirs.keys()]
+    for (const timer of this.retiredMuxDirs.values()) clearTimeout(timer)
+    this.retiredMuxDirs.clear()
+    await Promise.all(dirs.map(dir => rm(dir, { recursive: true, force: true }).catch(() => {})))
+  }
+
   private async stopInternal(emitIdle: boolean): Promise<void> {
     this.sessionSeq += 1
     if (this.driftTimer !== undefined) { clearTimeout(this.driftTimer); this.driftTimer = undefined }
@@ -616,6 +693,9 @@ export class CastManager {
     this.muxer = null
     this.server = null
     this.activePlan = null
+    this.nextMuxRunId = 0
+    this.nextMediaSequence = 0
+    this.nextDiscontinuitySequence = 0
     this.rebuildInFlight = false
 
     if (device) {
@@ -625,6 +705,10 @@ export class CastManager {
       muxer?.stop().catch(() => {}),
       server?.close().catch(() => {}),
     ])
+    if (muxer) {
+      await rm(muxer.directory, { recursive: true, force: true }).catch(() => {})
+    }
+    await this.cleanupRetiredDirectories()
     if (emitIdle && !this.disposed) {
       this.emit({
         phase: 'idle',

@@ -20,7 +20,7 @@ function idleCastState(overrides: Partial<CastState> = {}): CastState {
     format: 'hls',
     endpoints: null,
     compatibility: null,
-    stats: { activeClients: 0, totalRequests: 0, lastClientAddress: null, lastClientAt: null },
+    stats: { activeClients: 0, connectedAddresses: [], totalRequests: 0, lastClientAddress: null, lastClientAt: null },
     noClientWarning: false,
     notice: null,
     error: null,

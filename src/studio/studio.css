@@ -3086,8 +3086,14 @@ body,
 .studio .cast-clients,
 .studio .cast-empty {
   font-size: 12px;
-  color: var(--ash-2);
+  color: var(--ash);
   margin: 0;
+}
+
+.studio .cast-phase.is-live,
+.studio .cast-clients.is-connected {
+  color: var(--lock);
+  font-weight: 500;
 }
 
 .studio .cast-field {
@@ -3095,16 +3101,26 @@ body,
   flex-direction: column;
   gap: 4px;
   font-size: 12px;
-  color: var(--ash-2);
+  color: var(--ash);
 }
 
 .studio .cast-field select {
-  background: rgb(255 255 255 / 6%);
-  border: 1px solid rgb(255 255 255 / 12%);
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
   border-radius: 6px;
-  color: var(--ink);
+  color: var(--chalk);
   padding: 6px 8px;
   font-size: 12px;
+}
+
+.studio .cast-field select:disabled {
+  color: var(--chalk);
+  opacity: 0.72;
+}
+
+.studio .cast-field select option {
+  background: var(--panel);
+  color: var(--chalk);
 }
 
 .studio .cast-tracks {
@@ -3115,7 +3131,7 @@ body,
 
 .studio .cast-row > span {
   font-size: 12px;
-  color: var(--ash-2);
+  color: var(--ash);
 }
 
 .studio .cast-actions {
@@ -3125,13 +3141,33 @@ body,
 }
 
 .studio .cast-primary {
-  background: rgb(61 126 255 / 20%);
-  border-radius: 6px;
+  background: rgb(61 126 255 / 26%);
+  border: 1px solid rgb(96 165 250 / 45%);
+  border-radius: 7px;
+  color: var(--chalk);
+  font-weight: 500;
   text-align: center;
 }
 
+.studio .cast-primary:hover:not(:disabled) {
+  background: rgb(61 126 255 / 38%);
+}
+
+.studio .cast-actions .menu-item.is-danger {
+  background: rgb(255 77 77 / 14%);
+  border: 1px solid rgb(255 77 77 / 36%);
+  border-radius: 7px;
+  color: #ff9b93;
+  font-weight: 500;
+  text-align: center;
+}
+
+.studio .cast-actions .menu-item.is-danger:hover:not(:disabled) {
+  background: rgb(255 77 77 / 24%);
+}
+
 .studio .cast-section {
-  border-top: 1px solid rgb(255 255 255 / 8%);
+  border-top: 1px solid var(--line);
   padding-top: 8px;
   display: flex;
   flex-direction: column;
@@ -3141,24 +3177,33 @@ body,
 .studio .cast-section-head > span:first-child {
   font-size: 12px;
   font-weight: 600;
+  color: var(--chalk);
 }
 
 .studio .cast-link-btn,
 .studio .cast-push-btn,
 .studio .cast-copy-btn {
-  background: rgb(255 255 255 / 8%);
-  border: 1px solid rgb(255 255 255 / 12%);
+  background: rgb(255 255 255 / 11%);
+  border: 1px solid var(--line-2);
   border-radius: 6px;
-  color: var(--ink);
+  color: var(--chalk);
   font-size: 12px;
-  padding: 4px 8px;
+  padding: 5px 10px;
   cursor: pointer;
 }
 
-.studio .cast-link-btn:hover,
-.studio .cast-push-btn:hover,
-.studio .cast-copy-btn:hover {
-  background: rgb(255 255 255 / 15%);
+.studio .cast-link-btn:hover:not(:disabled),
+.studio .cast-push-btn:hover:not(:disabled),
+.studio .cast-copy-btn:hover:not(:disabled) {
+  background: rgb(255 255 255 / 20%);
+}
+
+.studio .cast-link-btn:disabled,
+.studio .cast-push-btn:disabled,
+.studio .cast-copy-btn:disabled {
+  color: var(--ash);
+  opacity: 0.6;
+  cursor: default;
 }
 
 .studio .cast-device-list {
@@ -3177,7 +3222,7 @@ body,
   gap: 8px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: rgb(255 255 255 / 4%);
+  background: rgb(255 255 255 / 6%);
 }
 
 .studio .cast-device-info {
@@ -3188,6 +3233,7 @@ body,
 
 .studio .cast-device-info strong {
   font-size: 13px;
+  color: var(--chalk);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3195,7 +3241,7 @@ body,
 
 .studio .cast-device-info small {
   font-size: 11px;
-  color: var(--ash-2);
+  color: var(--ash);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3219,7 +3265,7 @@ body,
   margin: 0;
   font-size: 12px;
   line-height: 1.45;
-  color: var(--ash-2);
+  color: var(--ash);
 }
 
 .studio .cast-copy-row {
