@@ -3274,6 +3274,28 @@ body,
   gap: 6px;
 }
 
+.studio .cast-sync-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 7px;
+  background: rgb(255 255 255 / 5%);
+  border: 1px solid var(--line);
+}
+
+.studio .cast-sync-ok {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--lock);
+}
+
+.studio .cast-sync-lag {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--drift);
+}
+
 .studio .cast-notice {
   margin: 0;
   font-size: 12px;

@@ -40,6 +40,8 @@ describe('CastServer security and endpoints', () => {
         segments: [{ sequence: 0, uri: 'segment_0_000000000.ts', duration: 2, filePath: segPath }],
         nextSequence: 1,
         removedDiscontinuities: 0,
+        totalEmittedDurationSeconds: 10,
+        lastSegmentEndPdtMs: 1_700_000_010_000,
       }),
       async *streamCompleteTsSegments() {
         yield Buffer.from('TS-SEG-1')
@@ -91,6 +93,42 @@ describe('CastServer security and endpoints', () => {
     expect(tsRes.status).toBe(200)
     expect(tsRes.headers.get('content-type')).toBe('video/mp2t')
     expect(await tsRes.text()).toBe('TS-SEG-1TS-SEG-2')
+
+    // Real-time SSE /events + /telemetry progress and instant bye disconnect
+    const telemetries: Array<{ edgeLagSeconds: number; state: string } | null> = []
+    const server2 = new CastServer({
+      bindAddress: '127.0.0.1',
+      netmask: '255.0.0.0',
+      getMuxer: () => fakeMuxer,
+      onClientTelemetry: t => telemetries.push(t ? { edgeLagSeconds: t.edgeLagSeconds, state: t.state } : null),
+    })
+    servers.push(server2)
+    const ep2 = await server2.start()
+
+    const sseAbort = new AbortController()
+    const sseRes = await fetch(`${ep2.baseUrl}/events`, { signal: sseAbort.signal })
+    expect(sseRes.status).toBe(200)
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream')
+    expect(server2.stats.activeClients).toBe(1)
+
+    const telRes = await fetch(`${ep2.baseUrl}/telemetry`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ state: 'playing', pdtMs: 1_700_000_005_500 }),
+    })
+    expect(telRes.status).toBe(204)
+    expect(telemetries.at(-1)).toEqual({ edgeLagSeconds: 4.5, state: 'playing' })
+
+    // Sending bye beacon drops presence and telemetry immediately without waiting for TTL
+    const byeRes = await fetch(`${ep2.baseUrl}/telemetry`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ event: 'bye' }),
+    })
+    expect(byeRes.status).toBe(204)
+    expect(server2.stats.activeClients).toBe(0)
+    expect(telemetries.at(-1)).toBeNull()
+    sseAbort.abort()
 
     // Closes cleanly and immediately refuses new connections
     await server.close()

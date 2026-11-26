@@ -16,6 +16,14 @@ export interface CastServerEndpoints {
   port: number
 }
 
+export interface CastClientTelemetry {
+  clientIp: string
+  /** Seconds behind CastMuxer's published live tail that the client is currently playing. */
+  edgeLagSeconds: number
+  state: 'playing' | 'paused' | 'buffering'
+  receivedAt: number
+}
+
 export interface CastServerStats {
   activeClients: number
   connectedAddresses: string[]
@@ -31,18 +39,20 @@ export interface CastServerOptions {
   maxClients?: number
   /** Max concurrent in-flight HTTP requests across all clients (default 24). */
   maxConcurrentRequests?: number
-  /** Sliding TTL in ms for counting an HLS polling client as connected (default 15000). */
+  /** Sliding TTL in ms for polling-only HLS players that do not hold an SSE connection (default 8000). */
   clientActiveTtlMs?: number
   getMuxer: () => CastMuxer | null
   /** Optional directories from recently retired muxers kept readable briefly across rebuilds. */
   getFallbackDirectories?: () => readonly string[]
   onStatsChange?: (stats: CastServerStats) => void
+  onClientTelemetry?: (telemetry: CastClientTelemetry | null) => void
 }
 
 const SEGMENT_FILE = /^(?:segment_\d+_\d{9}\.(?:ts|m4s)|init_\d+\.mp4)$/
 const MAX_CLIENTS_DEFAULT = 4
 const MAX_CONCURRENT_REQUESTS_DEFAULT = 24
-const CLIENT_ACTIVE_TTL_MS_DEFAULT = 15_000
+const CLIENT_ACTIVE_TTL_MS_DEFAULT = 8_000
+const MAX_TELEMETRY_BYTES = 1024
 
 function inside(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate)
@@ -95,14 +105,14 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   <span class="badge">仅当前局域网会话有效</span>
 </header>
 <main>
-  <video id="player" controls playsinline webkit-playsinline x-webkit-airplay="allow" autoplay src="${hlsRelativePath}"></video>
+  <video id="player" controls playsinline webkit-playsinline x-webkit-airplay="allow" autoplay preload="auto" src="${hlsRelativePath}"></video>
   <div class="actions">
     <button id="airplay" class="primary" type="button" hidden>隔空播放 (AirPlay)</button>
-    <button id="reload" type="button">重新加载直播</button>
+    <button id="reload" type="button">追回最新直播</button>
     <button id="copy" type="button">复制 HLS 地址</button>
   </div>
   <div id="status" class="status"></div>
-  <p class="hint">在 iPhone / iPad 的 Safari 中可直接播放，并可通过播放器或上方「隔空播放」尝试投送到 Apple TV（AirPlay 接力效果需以实际 tvOS 设备为准）。如播放卡住，可点「重新加载直播」。</p>
+  <p class="hint">在 iPhone / iPad 的 Safari 中可直接播放，并可通过播放器或上方「隔空播放」尝试投送到 Apple TV（AirPlay 接力效果需以实际 tvOS 设备为准）。页面会实时向电脑汇报在线状态与播放进度，方便电脑端同步画面与弹幕。</p>
 </main>
 <script>
 (() => {
@@ -112,6 +122,70 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   const copyBtn = document.getElementById('copy');
   const statusEl = document.getElementById('status');
   const hlsUrl = new URL('${hlsRelativePath}', location.href).href;
+  const telemetryUrl = new URL('./telemetry', location.href).href;
+  const eventsUrl = new URL('./events', location.href).href;
+  let es = null;
+
+  function connectEvents() {
+    if (typeof EventSource !== 'function') return;
+    try {
+      es = new EventSource(eventsUrl);
+    } catch {}
+  }
+  connectEvents();
+
+  function readTelemetry() {
+    let pdtMs = null;
+    if (typeof video.getStartDate === 'function') {
+      try {
+        const start = video.getStartDate();
+        if (start && Number.isFinite(start.getTime()) && Number.isFinite(video.currentTime)) {
+          pdtMs = start.getTime() + video.currentTime * 1000;
+        }
+      } catch {}
+    }
+    let seekableLagSeconds = null;
+    try {
+      if (video.seekable && video.seekable.length > 0 && Number.isFinite(video.currentTime)) {
+        const end = video.seekable.end(video.seekable.length - 1);
+        if (Number.isFinite(end)) seekableLagSeconds = Math.max(0, end - video.currentTime);
+      }
+    } catch {}
+    const state = video.paused ? 'paused' : (video.readyState < 3 ? 'buffering' : 'playing');
+    return { state, pdtMs, seekableLagSeconds };
+  }
+
+  function sendTelemetry() {
+    const payload = readTelemetry();
+    if (payload.pdtMs === null && payload.seekableLagSeconds === null) return;
+    fetch(telemetryUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  function sendBye() {
+    try { if (es) { es.close(); es = null; } } catch {}
+    try {
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(telemetryUrl, new Blob([JSON.stringify({ event: 'bye' })], { type: 'application/json' }));
+      }
+    } catch {}
+  }
+
+  window.addEventListener('pagehide', sendBye);
+  window.addEventListener('beforeunload', sendBye);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && !es) connectEvents();
+  });
+
+  setInterval(sendTelemetry, 1000);
+  video.addEventListener('playing', () => { statusEl.textContent = '正在播放'; sendTelemetry(); });
+  video.addEventListener('pause', () => { statusEl.textContent = '已暂停'; sendTelemetry(); });
+  video.addEventListener('waiting', () => { statusEl.textContent = '正在缓冲…'; sendTelemetry(); });
+  video.addEventListener('seeked', sendTelemetry);
 
   if (typeof video.webkitShowPlaybackTargetPicker === 'function') {
     airplayBtn.hidden = false;
@@ -120,6 +194,18 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     });
   }
   reloadBtn.addEventListener('click', () => {
+    try {
+      if (video.seekable && video.seekable.length > 0) {
+        const liveEnd = video.seekable.end(video.seekable.length - 1);
+        if (Number.isFinite(liveEnd) && liveEnd - video.currentTime > 3) {
+          video.currentTime = Math.max(video.seekable.start(0), liveEnd - 2.5);
+          video.play().catch(() => {});
+          statusEl.textContent = '已跳至最新直播';
+          sendTelemetry();
+          return;
+        }
+      }
+    } catch {}
     video.src = hlsUrl + '?r=' + Date.now();
     video.load();
     video.play().catch(() => {});
@@ -133,8 +219,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
       prompt('请手动复制 HLS 地址：', hlsUrl);
     }
   });
-  video.addEventListener('playing', () => { statusEl.textContent = '正在播放'; });
-  video.addEventListener('error', () => { statusEl.textContent = '播放受阻，可点击「重新加载直播」或复制地址到支持 HLS 的播放器。'; });
+  video.addEventListener('error', () => { statusEl.textContent = '播放受阻，可点击「追回最新直播」或复制地址到支持 HLS 的播放器。'; });
 })();
 </script>
 </body>
@@ -158,7 +243,11 @@ export class CastServer {
   private inFlightRequests = 0
   private readonly recentClientSeen = new Map<string, number>()
   private readonly streamingClients = new Map<string, number>()
+  private readonly sseClients = new Map<string, Set<ServerResponse>>()
+  private readonly sseClientIps = new Set<string>()
+  private lastTelemetryClientIp: string | null = null
   private pruneTimer?: ReturnType<typeof setInterval>
+  private ssePingTimer?: ReturnType<typeof setInterval>
   private totalRequests = 0
   private lastClientAddress: string | null = null
   private lastClientAt: number | null = null
@@ -173,7 +262,7 @@ export class CastServer {
   private pruneExpiredClients(now = Date.now()): boolean {
     let changed = false
     for (const [ip, seenAt] of this.recentClientSeen) {
-      if ((this.streamingClients.get(ip) ?? 0) > 0) continue
+      if ((this.streamingClients.get(ip) ?? 0) > 0 || (this.sseClients.get(ip)?.size ?? 0) > 0) continue
       if (now - seenAt > this.clientActiveTtlMs) {
         this.recentClientSeen.delete(ip)
         changed = true
@@ -187,6 +276,9 @@ export class CastServer {
     const ips = new Set<string>(this.recentClientSeen.keys())
     for (const [ip, count] of this.streamingClients) {
       if (count > 0) ips.add(ip)
+    }
+    for (const [ip, sockets] of this.sseClients) {
+      if (sockets.size > 0) ips.add(ip)
     }
     return [...ips].sort()
   }
@@ -242,8 +334,17 @@ export class CastServer {
     })
     this.pruneTimer = setInterval(() => {
       if (!this.closed && this.pruneExpiredClients()) this.emitStats()
-    }, 3_000)
+    }, 2_000)
     this.pruneTimer.unref?.()
+    this.ssePingTimer = setInterval(() => {
+      if (this.closed) return
+      for (const sockets of this.sseClients.values()) {
+        for (const res of sockets) {
+          if (!res.destroyed && !res.writableEnded) res.write(': ping\n\n')
+        }
+      }
+    }, 10_000)
+    this.ssePingTimer.unref?.()
     return this.endpoints(true)
   }
 
@@ -254,8 +355,20 @@ export class CastServer {
       clearInterval(this.pruneTimer)
       this.pruneTimer = undefined
     }
+    if (this.ssePingTimer !== undefined) {
+      clearInterval(this.ssePingTimer)
+      this.ssePingTimer = undefined
+    }
+    for (const sockets of this.sseClients.values()) {
+      for (const res of sockets) {
+        try { res.end() } catch {}
+      }
+    }
+    this.sseClients.clear()
+    this.sseClientIps.clear()
     this.recentClientSeen.clear()
     this.streamingClients.clear()
+    this.lastTelemetryClientIp = null
     const server = this.server
     this.server = undefined
     if (!server) return
@@ -277,11 +390,6 @@ export class CastServer {
     const commonHeaders: Record<string, string> = {
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
-    }
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      res.writeHead(405, { ...commonHeaders, allow: 'GET, HEAD' })
-      res.end()
-      return
     }
     const remote = req.socket.remoteAddress
     if (!isAllowedCastClient(remote, this.options.bindAddress, this.options.netmask)) {
@@ -309,6 +417,20 @@ export class CastServer {
       res.end()
       return
     }
+    if (resource === 'telemetry') {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { ...commonHeaders, allow: 'POST' })
+        res.end()
+        return
+      }
+      await this.handleTelemetry(req, res, normalizeIpv4(remote) ?? remote ?? 'unknown', commonHeaders)
+      return
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405, { ...commonHeaders, allow: 'GET, HEAD' })
+      res.end()
+      return
+    }
 
     const clientIp = normalizeIpv4(remote) ?? remote ?? 'unknown'
     const now = Date.now()
@@ -323,9 +445,18 @@ export class CastServer {
       return
     }
 
+    if (resource === 'events') {
+      this.handleEvents(req, res, clientIp, commonHeaders)
+      return
+    }
+
     this.inFlightRequests += 1
     this.totalRequests += 1
-    this.recentClientSeen.set(clientIp, now)
+    // If this IP uses an SSE /watch session, SSE owns its instant online/offline presence;
+    // otherwise track via short sliding window for external HLS players.
+    if (!this.sseClientIps.has(clientIp)) {
+      this.recentClientSeen.set(clientIp, now)
+    }
     this.lastClientAddress = clientIp
     this.lastClientAt = now
     this.emitStats()
@@ -341,7 +472,9 @@ export class CastServer {
         if (remaining === 0) this.streamingClients.delete(clientIp)
         else this.streamingClients.set(clientIp, remaining)
       }
-      this.recentClientSeen.set(clientIp, Date.now())
+      if (!this.sseClientIps.has(clientIp)) {
+        this.recentClientSeen.set(clientIp, Date.now())
+      }
       this.emitStats()
     }
     res.once('close', release)
@@ -483,6 +616,137 @@ export class CastServer {
       }
     }
     res.writeHead(404, commonHeaders)
+    res.end()
+  }
+
+  private handleEvents(
+    req: IncomingMessage,
+    res: ServerResponse,
+    clientIp: string,
+    commonHeaders: Record<string, string>,
+  ): void {
+    res.writeHead(200, {
+      ...commonHeaders,
+      'content-type': 'text/event-stream; charset=utf-8',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    res.flushHeaders?.()
+    res.write('event: ready\ndata: {"ok":true}\n\n')
+
+    let set = this.sseClients.get(clientIp)
+    if (!set) {
+      set = new Set()
+      this.sseClients.set(clientIp, set)
+    }
+    set.add(res)
+    this.sseClientIps.add(clientIp)
+    this.recentClientSeen.delete(clientIp)
+    this.totalRequests += 1
+    this.lastClientAddress = clientIp
+    this.lastClientAt = Date.now()
+    this.emitStats()
+
+    let closed = false
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      const current = this.sseClients.get(clientIp)
+      if (current) {
+        current.delete(res)
+        if (current.size === 0) {
+          this.sseClients.delete(clientIp)
+          this.recentClientSeen.delete(clientIp)
+          if (this.lastTelemetryClientIp === clientIp) {
+            this.lastTelemetryClientIp = null
+            try { this.options.onClientTelemetry?.(null) } catch {}
+          }
+        }
+      }
+      this.emitStats()
+    }
+    req.once('close', cleanup)
+    res.once('close', cleanup)
+  }
+
+  private async handleTelemetry(
+    req: IncomingMessage,
+    res: ServerResponse,
+    clientIp: string,
+    commonHeaders: Record<string, string>,
+  ): Promise<void> {
+    const chunks: Buffer[] = []
+    let bytes = 0
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      bytes += buf.byteLength
+      if (bytes > MAX_TELEMETRY_BYTES) {
+        res.writeHead(413, commonHeaders)
+        res.end()
+        return
+      }
+      chunks.push(buf)
+    }
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+    } catch {
+      res.writeHead(400, commonHeaders)
+      res.end()
+      return
+    }
+    if (parsed.event === 'bye') {
+      const sockets = this.sseClients.get(clientIp)
+      if (sockets) {
+        for (const sock of sockets) {
+          try { sock.end() } catch {}
+        }
+        this.sseClients.delete(clientIp)
+      }
+      this.recentClientSeen.delete(clientIp)
+      if (this.lastTelemetryClientIp === clientIp) {
+        this.lastTelemetryClientIp = null
+        try { this.options.onClientTelemetry?.(null) } catch {}
+      }
+      this.emitStats()
+      res.writeHead(204, commonHeaders)
+      res.end()
+      return
+    }
+
+    const state = parsed.state === 'playing' || parsed.state === 'paused' || parsed.state === 'buffering'
+      ? parsed.state
+      : 'playing'
+    const pdtMs = typeof parsed.pdtMs === 'number' && Number.isFinite(parsed.pdtMs) ? parsed.pdtMs : null
+    const seekableLag = typeof parsed.seekableLagSeconds === 'number' && Number.isFinite(parsed.seekableLagSeconds)
+      ? parsed.seekableLagSeconds
+      : null
+
+    const snapshot = this.options.getMuxer()?.outputSnapshot()
+    let edgeLagSeconds: number | null = null
+    if (pdtMs !== null && snapshot?.lastSegmentEndPdtMs != null) {
+      const candidate = (snapshot.lastSegmentEndPdtMs - pdtMs) / 1_000
+      if (Number.isFinite(candidate) && candidate >= -2 && candidate <= 120) {
+        edgeLagSeconds = Math.max(0, candidate)
+      }
+    }
+    if (edgeLagSeconds === null && seekableLag !== null && seekableLag >= 0 && seekableLag <= 120) {
+      edgeLagSeconds = seekableLag
+    }
+
+    if (edgeLagSeconds !== null) {
+      this.lastTelemetryClientIp = clientIp
+      try {
+        this.options.onClientTelemetry?.({
+          clientIp,
+          edgeLagSeconds: Math.round(edgeLagSeconds * 100) / 100,
+          state,
+          receivedAt: Date.now(),
+        })
+      } catch {}
+    }
+
+    res.writeHead(204, commonHeaders)
     res.end()
   }
 }

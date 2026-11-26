@@ -99,6 +99,8 @@ describe('CastManager lifecycle', () => {
               segments: [{ sequence: 0, uri: 'segment_0_000000000.ts', duration: 2, filePath: path.join(root, 's.ts') }],
               nextSequence: 1,
               removedDiscontinuities: 0,
+              totalEmittedDurationSeconds: 10,
+              lastSegmentEndPdtMs: null,
             })
             return compat
           },

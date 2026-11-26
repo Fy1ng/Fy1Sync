@@ -21,6 +21,7 @@ function idleCastState(overrides: Partial<CastState> = {}): CastState {
     endpoints: null,
     compatibility: null,
     stats: { activeClients: 0, connectedAddresses: [], totalRequests: 0, lastClientAddress: null, lastClientAt: null },
+    syncStatus: { pcAheadSeconds: null, castEdgeLagSeconds: null, clientState: null, updatedAt: null },
     noClientWarning: false,
     notice: null,
     error: null,
@@ -81,6 +82,7 @@ describe('CastButton', () => {
 
     featureSpy.mockImplementation(async (method) => {
       if (method === 'getCastState') return { ok: true, value: baseState } as never
+      if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: true, ruleExists: false, programMatches: false } } as never
       if (method === 'scanCastDevices') return { ok: true, value: scannedState } as never
       if (method === 'startCast') return { ok: true, value: activeState } as never
       if (method === 'stopCast') return { ok: true, value: baseState } as never

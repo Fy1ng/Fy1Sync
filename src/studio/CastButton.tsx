@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CastAnchorsInput, CastState, CastStreamFormat } from '../../electron/cast/castManager'
+import type { CastFirewallStatus } from '../../electron/cast/windowsFirewall'
 import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import type { SourceRole } from '../core/types'
@@ -23,11 +24,15 @@ export function CastButton(): React.ReactNode {
   const [audioRole, setAudioRole] = useState<SourceRole>('commentary')
   const [format, setFormat] = useState<CastStreamFormat>('hls')
   const [muteLocalOnCast, setMuteLocalOnCast] = useState(true)
+  const [followCastProgress, setFollowCastProgress] = useState(false)
+  const [firewall, setFirewall] = useState<CastFirewallStatus | null>(null)
+  const [firewallBusy, setFirewallBusy] = useState(false)
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [problem, setProblem, problemDetail] = useErrorState()
   const savedMuteRef = useRef<{ official: boolean; commentary: boolean } | null>(null)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastAutoFollowAtRef = useRef(0)
 
   const officialLoaded = media.official.status !== 'empty'
   const commentaryLoaded = media.commentary.status !== 'empty'
@@ -64,11 +69,15 @@ export function CastButton(): React.ReactNode {
     return () => { live = false; off() }
   }, [])
 
-  // Decision 3 (Option B): automatically scan LAN DLNA devices when opening the popover.
+  // Decision 3 (Option B): automatically scan LAN DLNA devices when opening the popover,
+  // and query read-only Windows firewall status (no UAC).
   useEffect(() => {
     if (!menu.open) return
     let cancelled = false
     setProblem(null)
+    void apiClient.feature('getCastFirewallStatus', undefined).then(res => {
+      if (!cancelled && res.ok) setFirewall(res.value)
+    }).catch(() => {})
     void apiClient.feature('getCastState', undefined).then(result => {
       if (cancelled || !result.ok) return
       setCast(result.value)
@@ -123,6 +132,18 @@ export function CastButton(): React.ReactNode {
       restoreLocalMute()
     }
   }, [cast?.phase, restoreLocalMute])
+
+  // Optional auto-follow: keep PC video + danmaku aligned with the cast client's reported playhead.
+  useEffect(() => {
+    if (!followCastProgress || cast?.phase !== 'active') return
+    const sync = cast.syncStatus
+    if (sync.clientState !== 'playing' || sync.pcAheadSeconds === null) return
+    if (Math.abs(sync.pcAheadSeconds) <= 0.8) return
+    const now = Date.now()
+    if (now - lastAutoFollowAtRef.current < 5_000) return
+    lastAutoFollowAtRef.current = now
+    void session.seekLinkedPlayback(-sync.pcAheadSeconds)
+  }, [followCastProgress, cast?.phase, cast?.syncStatus.updatedAt, cast?.syncStatus.pcAheadSeconds, cast?.syncStatus.clientState, session])
 
   useEffect(() => () => {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
@@ -207,6 +228,27 @@ export function CastButton(): React.ReactNode {
       setCast(res.value)
     } catch (caught) {
       setProblem(displayError(caught, '扫描局域网设备失败'))
+    }
+  }
+
+  const syncPcToCast = async () => {
+    const ahead = cast?.syncStatus.pcAheadSeconds
+    if (ahead === null || ahead === undefined || Math.abs(ahead) < 0.05) return
+    lastAutoFollowAtRef.current = Date.now()
+    await session.seekLinkedPlayback(-ahead)
+  }
+
+  const updateFirewall = async (action: 'allow' | 'remove') => {
+    setFirewallBusy(true)
+    setProblem(null)
+    try {
+      const res = await apiClient.feature(action === 'allow' ? 'allowCastFirewall' : 'removeCastFirewall', undefined)
+      if (!res.ok) { setProblem(res); return }
+      setFirewall(res.value)
+    } catch (caught) {
+      setProblem(displayError(caught, '防火墙规则操作失败'))
+    } finally {
+      setFirewallBusy(false)
     }
   }
 
@@ -431,6 +473,59 @@ export function CastButton(): React.ReactNode {
               )}
               <button type="button" className="cast-copy-btn" onClick={() => void copyText('watch', endpoints.watchUrl)}>
                 {copiedLabel === 'watch' ? '已复制网页' : '复制扫码页'}
+              </button>
+            </div>
+            {cast?.syncStatus.pcAheadSeconds !== null && cast?.syncStatus.pcAheadSeconds !== undefined && (
+              <div className="cast-sync-box">
+                <div className="cast-section-head">
+                  <span className={Math.abs(cast.syncStatus.pcAheadSeconds) <= 0.6 ? 'cast-sync-ok' : 'cast-sync-lag'}>
+                    {Math.abs(cast.syncStatus.pcAheadSeconds) <= 0.6
+                      ? '本机与投屏端已基本同步'
+                      : cast.syncStatus.pcAheadSeconds > 0
+                        ? `投屏端落后本机 ${cast.syncStatus.pcAheadSeconds.toFixed(1)}s`
+                        : `本机落后投屏端 ${Math.abs(cast.syncStatus.pcAheadSeconds).toFixed(1)}s`}
+                  </span>
+                  <button
+                    type="button"
+                    className="cast-push-btn"
+                    disabled={Math.abs(cast.syncStatus.pcAheadSeconds) < 0.2}
+                    onClick={() => void syncPcToCast()}
+                  >
+                    本机对齐投屏进度
+                  </button>
+                </div>
+                <Switch
+                  label="自动跟随投屏进度"
+                  detail="自动调整本机画面与弹幕，贴近投屏端播放位置"
+                  checked={followCastProgress}
+                  onChange={setFollowCastProgress}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {firewall?.supported && (
+          <div className="cast-section">
+            <div className="cast-section-head">
+              <span>Windows 防火墙</span>
+              <span className={`cast-clients ${firewall.ruleExists && firewall.programMatches ? 'is-connected' : ''}`.trim()}>
+                {firewall.ruleExists
+                  ? firewall.programMatches ? '已放行（专用/公用）' : '规则路径需更新'
+                  : '未配置专用放行规则'}
+              </span>
+            </div>
+            <div className="cast-copy-row">
+              <button type="button" className="cast-copy-btn" disabled={firewallBusy} onClick={() => void updateFirewall('allow')}>
+                {firewallBusy ? '处理中…' : '配置放行（管理员）'}
+              </button>
+              <button
+                type="button"
+                className="cast-copy-btn"
+                disabled={firewallBusy || !firewall.ruleExists}
+                onClick={() => void updateFirewall('remove')}
+              >
+                清理规则（管理员）
               </button>
             </div>
           </div>

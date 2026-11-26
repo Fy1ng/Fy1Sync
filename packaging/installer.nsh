@@ -76,10 +76,18 @@ FunctionEnd
 !macroend
 
 ; The desktop shortcut exists only if chosen, so remove it on uninstall (not on an update,
-; which keeps what the user chose).
+; which keeps what the user chose). Also remove the optional LAN Cast firewall rule only if
+; it actually exists (avoiding UAC prompts for users who never enabled firewall allowance).
 !macro customUnInstall
   ${ifNot} ${isUpdated}
     WinShell::UninstShortcut "$oldDesktopLink"
     Delete "$oldDesktopLink"
+    ${IfNot} ${Silent}
+      nsExec::Exec '"$SYSDIR\netsh.exe" advfirewall firewall show rule name="Fy1Sync LAN Cast"'
+      Pop $0
+      ${If} $0 == 0
+        ExecShell "runas" "$SYSDIR\netsh.exe" 'advfirewall firewall delete rule name="Fy1Sync LAN Cast"' SW_HIDE
+      ${EndIf}
+    ${EndIf}
   ${endIf}
 !macroend

@@ -9,7 +9,7 @@ import {
 } from './castAnchor'
 import { CastMuxer, type CastBufferSource, type CastRebuildReason } from './castMuxer'
 import type { CastCompatibility } from './castProbe'
-import { CastServer, type CastServerEndpoints, type CastServerStats } from './castServer'
+import { CastServer, type CastClientTelemetry, type CastServerEndpoints, type CastServerStats } from './castServer'
 import {
   dlnaSetUriAndPlay,
   dlnaStop,
@@ -36,6 +36,15 @@ export interface CastStartInput {
   anchors?: CastAnchorsInput
 }
 
+export interface CastSyncStatus {
+  /** Positive means PC playback is ahead of the cast client (PC can rewind by this amount to match). */
+  pcAheadSeconds: number | null
+  /** Seconds behind CastMuxer's published live tail that the cast client is playing. */
+  castEdgeLagSeconds: number | null
+  clientState: 'playing' | 'paused' | 'buffering' | null
+  updatedAt: number | null
+}
+
 export interface CastState {
   phase: CastPhase
   interfaces: LanInterface[]
@@ -49,6 +58,7 @@ export interface CastState {
   endpoints: CastServerEndpoints | null
   compatibility: CastCompatibility | null
   stats: CastServerStats
+  syncStatus: CastSyncStatus
   noClientWarning: boolean
   notice: string | null
   error: string | null
@@ -78,6 +88,13 @@ const EMPTY_STATS: CastServerStats = {
   totalRequests: 0,
   lastClientAddress: null,
   lastClientAt: null,
+}
+
+const EMPTY_SYNC: CastSyncStatus = {
+  pcAheadSeconds: null,
+  castEdgeLagSeconds: null,
+  clientState: null,
+  updatedAt: null,
 }
 
 const DEFAULT_DRIFT_THRESHOLD_S = 0.35
@@ -116,6 +133,7 @@ export class CastManager {
   private nextDiscontinuitySequence = 0
   private readonly retiredMuxDirs = new Map<string, ReturnType<typeof setTimeout>>()
   private latestAnchors: CastAnchorsInput = {}
+  private latestClientTelemetry: CastClientTelemetry | null = null
   private scanAbort: AbortController | null = null
   private driftTimer: ReturnType<typeof setTimeout> | undefined
   private noClientTimer: ReturnType<typeof setTimeout> | undefined
@@ -145,6 +163,7 @@ export class CastManager {
       endpoints: null,
       compatibility: null,
       stats: { ...EMPTY_STATS },
+      syncStatus: { ...EMPTY_SYNC },
       noClientWarning: false,
       notice: null,
       error: null,
@@ -283,6 +302,7 @@ export class CastManager {
       endpoints: null,
       compatibility: null,
       stats: { ...EMPTY_STATS },
+      syncStatus: { ...EMPTY_SYNC },
       noClientWarning: false,
       notice: null,
       error: null,
@@ -317,6 +337,11 @@ export class CastManager {
             stats,
             noClientWarning: stats.totalRequests > 0 ? false : this.stateValue.noClientWarning,
           })
+        },
+        onClientTelemetry: telemetry => {
+          if (seq !== this.sessionSeq || this.disposed) return
+          this.latestClientTelemetry = telemetry
+          this.refreshSyncStatus()
         },
       })
       this.server = server
@@ -384,6 +409,7 @@ export class CastManager {
   reportAnchor(anchors: CastAnchorsInput): void {
     this.latestAnchors = { ...this.latestAnchors, ...anchors }
     if (this.disposed) return
+    this.refreshSyncStatus()
     const { phase, videoRole, audioRole } = this.stateValue
     if (phase === 'rebuilding' && !this.rebuildInFlight) {
       void this.rebuildMuxer('新锚点已就绪，正在重建对齐流…')
@@ -654,6 +680,49 @@ export class CastManager {
     }
   }
 
+  private refreshSyncStatus(): void {
+    const telemetry = this.latestClientTelemetry
+    if (!telemetry || this.stateValue.phase !== 'active' || !this.activePlan || !this.muxer) {
+      if (this.stateValue.syncStatus.updatedAt !== null) {
+        this.emit({ syncStatus: { ...EMPTY_SYNC } })
+      }
+      return
+    }
+    const outSnap = this.muxer.outputSnapshot()
+    const videoRole = this.stateValue.videoRole
+    const vSnap = this.options.bufferSource.snapshot(videoRole)
+    const vAnchor = this.latestAnchors[videoRole]
+    let pcAheadSeconds: number | null = null
+
+    if (outSnap && vSnap && vAnchor && vAnchor.generation === this.activePlan.videoGeneration) {
+      const startIdx = vSnap.segments.findIndex(seg => seg.sequence === this.activePlan!.videoStartSequence)
+      const anchorIdx = vSnap.segments.findIndex(seg => seg.sequence === vAnchor.sequence)
+      if (startIdx >= 0 && anchorIdx >= 0) {
+        let pcElapsed = 0
+        if (anchorIdx >= startIdx) {
+          for (let i = startIdx; i < anchorIdx; i++) pcElapsed += vSnap.segments[i]!.duration
+        } else {
+          for (let i = anchorIdx; i < startIdx; i++) pcElapsed -= vSnap.segments[i]!.duration
+        }
+        pcElapsed += vAnchor.inSegmentOffset
+        const castPlayhead = outSnap.totalEmittedDurationSeconds - telemetry.edgeLagSeconds
+        const diff = pcElapsed - castPlayhead
+        if (Number.isFinite(diff) && Math.abs(diff) <= 120) {
+          pcAheadSeconds = (Math.round(diff * 10) / 10) || 0
+        }
+      }
+    }
+
+    this.emit({
+      syncStatus: {
+        pcAheadSeconds,
+        castEdgeLagSeconds: Math.round(telemetry.edgeLagSeconds * 10) / 10,
+        clientState: telemetry.state,
+        updatedAt: telemetry.receivedAt,
+      },
+    })
+  }
+
   private armNoClientTimer(seq: number): void {
     if (this.noClientTimer !== undefined) clearTimeout(this.noClientTimer)
     this.noClientTimer = setTimeout(() => {
@@ -693,6 +762,7 @@ export class CastManager {
     this.muxer = null
     this.server = null
     this.activePlan = null
+    this.latestClientTelemetry = null
     this.nextMuxRunId = 0
     this.nextMediaSequence = 0
     this.nextDiscontinuitySequence = 0
@@ -716,6 +786,7 @@ export class CastManager {
         endpoints: null,
         compatibility: null,
         stats: { ...EMPTY_STATS },
+        syncStatus: { ...EMPTY_SYNC },
         noClientWarning: false,
         notice: null,
         error: null,

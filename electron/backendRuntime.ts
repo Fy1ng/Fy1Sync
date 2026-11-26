@@ -47,6 +47,7 @@ import { DouyuLotteryReader, DouyuLotteryService } from '../server/douyu/douyuLo
 import { CastManager, type CastAnchorsInput, type CastStartInput, type CastStreamFormat } from './cast/castManager'
 import type { CastBufferSource } from './cast/castMuxer'
 import type { CastRoleAnchor } from './cast/castAnchor'
+import { allowCastFirewall, getCastFirewallStatus, removeCastFirewall } from './cast/windowsFirewall'
 import { types as utilTypes } from 'node:util'
 
 export interface BackendRuntimeOptions {
@@ -467,6 +468,9 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       return { accepted: true }
     },
     stopCast: args => { noArgs(args); return required(cast).stop() },
+    getCastFirewallStatus: args => { noArgs(args); return getCastFirewallStatus() },
+    allowCastFirewall: args => { noArgs(args); return allowCastFirewall() },
+    removeCastFirewall: args => { noArgs(args); return removeCastFirewall() },
   }
   api.register(operations)
   if (cast) releases.push(cast.subscribe(data => api.publish({ topic: 'cast', data })))

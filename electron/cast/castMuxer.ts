@@ -49,6 +49,10 @@ export interface CastOutputSnapshot {
   segments: readonly CastPublishedSegment[]
   nextSequence: number
   removedDiscontinuities: number
+  /** Cumulative emitted media duration (seconds) since this muxer started at plan.videoStartSequence. */
+  totalEmittedDurationSeconds: number
+  /** Program-Date-Time (Unix ms) at the end of the newest published segment, if available. */
+  lastSegmentEndPdtMs: number | null
 }
 
 export interface CastMuxerOptions {
@@ -217,6 +221,8 @@ export class CastMuxer {
   private lastRawSequence = -1
   private nextSequence: number
   private removedDiscontinuities: number
+  private totalEmittedDurationSeconds = 0
+  private lastSegmentEndPdtMs: number | null = null
   private segments: CastPublishedSegment[] = []
   private discarded: { uri: string; deleteAfter: number }[] = []
 
@@ -248,6 +254,8 @@ export class CastMuxer {
       segments: this.segments.map(segment => ({ ...segment })),
       nextSequence: this.nextSequence,
       removedDiscontinuities: this.removedDiscontinuities,
+      totalEmittedDurationSeconds: this.totalEmittedDurationSeconds,
+      lastSegmentEndPdtMs: this.lastSegmentEndPdtMs,
     }
   }
 
@@ -603,6 +611,13 @@ export class CastMuxer {
         sequence: this.nextSequence++,
         filePath,
       })
+      this.totalEmittedDurationSeconds += segment.duration
+      if (segment.programDateTime) {
+        const pdtStart = Date.parse(segment.programDateTime)
+        if (Number.isFinite(pdtStart)) {
+          this.lastSegmentEndPdtMs = pdtStart + segment.duration * 1_000
+        }
+      }
       this.lastRawSequence = rawSeq
       added = true
     }
@@ -643,6 +658,7 @@ export class CastMuxer {
       '#EXTM3U',
       `#EXT-X-VERSION:${isFmp4 ? 7 : 3}`,
       '#EXT-X-INDEPENDENT-SEGMENTS',
+      ...(this.segments.length >= 3 ? ['#EXT-X-START:TIME-OFFSET=-4.0,PRECISE=YES'] : []),
       `#EXT-X-TARGETDURATION:${target}`,
       `#EXT-X-MEDIA-SEQUENCE:${this.segments[0]?.sequence ?? this.nextSequence}`,
       `#EXT-X-DISCONTINUITY-SEQUENCE:${this.removedDiscontinuities}`,
