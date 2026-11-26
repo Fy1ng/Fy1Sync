@@ -745,4 +745,20 @@ describe('settings account navigation', () => {
       await act(async () => resolveLogin({ ok: false, code: 'login-cancelled', message: '已取消登录' }))
     }
   })
+
+  it('exposes the manual cookie import entry across all six platforms in account settings', async () => {
+    mount()
+    section('账号')
+    for (const name of ['斗鱼', '哔哩哔哩', '虎牙', '抖音', 'YouTube', 'Twitch'] as const) {
+      platform(name)
+      const manualButtons = await screen.findAllByRole('button', { name: '导入 Cookie' })
+      expect(manualButtons.length).toBeGreaterThan(0)
+      await waitFor(() => expect(manualButtons[0]!).toBeEnabled())
+      fireEvent.click(manualButtons[0]!)
+      const dialog = await screen.findByRole('dialog', { name: `导入 ${name} Cookie` })
+      expect(within(dialog).getByLabelText('Cookie 内容')).toBeInTheDocument()
+      fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: `导入 ${name} Cookie` })).toBeNull())
+    }
+  })
 })
