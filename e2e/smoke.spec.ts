@@ -291,4 +291,33 @@ test.describe('主进程接口与安全边界', () => {
       await running.close()
     }
   })
+
+  test('旧 userData/cookies 目录在启动前自动无损迁移至 login-cookies 且不与 Chromium Cookies 冲突', async () => {
+    let seededUserData = ''
+    const legacyCookie = '# Netscape HTTP Cookie File\n.douyu.com\tTRUE\t/\tTRUE\t0\tacf_uid\t1001\n.douyu.com\tTRUE\t/\tTRUE\t0\tacf_auth\tsynthetic-legacy\n'
+    const legacySigning = '{"schemaVersion":1,"ciphertext":"AQ=="}'
+    const running = await launchApplication('legacy-cookie-migration', {
+      async seedUserData(userDataDir) {
+        seededUserData = userDataDir
+        await mkdir(path.join(userDataDir, 'cookies'), { recursive: true })
+        await writeFile(path.join(userDataDir, 'cookies', 'douyu.txt'), legacyCookie)
+        await writeFile(path.join(userDataDir, 'cookies', 'douyin-signing.json'), legacySigning)
+      },
+    })
+    try {
+      await expect(running.page.locator('.studio')).toBeVisible()
+      // Legacy `<userData>/cookies/` directory was migrated and removed before Chromium initialized.
+      expect(await readFile(path.join(seededUserData, 'login-cookies', 'douyu.txt'), 'utf8')).toBe(legacyCookie)
+      expect(await readFile(path.join(seededUserData, 'login-cookies', 'douyin-signing.json'), 'utf8')).toBe(legacySigning)
+      const legacyEntry = await stat(path.join(seededUserData, 'cookies')).catch(() => null)
+      // On Windows NTFS, Chromium may create a regular `Cookies` file at that case-insensitive name,
+      // but it must never remain a directory.
+      expect(legacyEntry?.isDirectory() ?? false).toBe(false)
+
+      const startupLog = await readFile(path.join(seededUserData, 'logs', 'startup.log'), 'utf8')
+      expect(startupLog).toContain('legacy-cookie-dir-migrated')
+    } finally {
+      await running.close()
+    }
+  })
 })

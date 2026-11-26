@@ -7,6 +7,7 @@ import {
   StartupGuard,
   TRANSIENT_CHROMIUM_CACHES,
   WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
+  WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED,
   buildNoSandboxRelaunchArgs,
   isWindowsSandboxInitCrash,
   purgeTransientChromiumCaches,
@@ -288,6 +289,51 @@ describe('StartupGuard and transient cache self-healing', () => {
     expect(next.beginBoot()).toMatchObject({
       disableHardwareAcceleration: true,
       disableSandboxFallback: true,
+    })
+  })
+
+  it('recognizes unsigned 0x80000003 exit codes, strips parameterized sandbox flags, and allows a fresh fallback after --enable-sandbox reset', () => {
+    expect(isWindowsSandboxInitCrash({
+      platform: 'win32',
+      reason: 'crashed',
+      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED,
+    })).toBe(true)
+    expect(buildNoSandboxRelaunchArgs([
+      'Fy1Sync.exe',
+      '--enable-sandbox=1',
+      '--no-sandbox=true',
+      '--foo=bar',
+    ])).toEqual(['--foo=bar', '--no-sandbox'])
+
+    const root = makeTempRoot()
+    const first = new StartupGuard(root, { now: () => 1_000 })
+    first.beginBoot()
+    expect(first.requestSandboxFallbackRelaunch({
+      platform: 'win32',
+      reason: 'crashed',
+      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
+      bootCompleted: false,
+    })).toBe(true)
+
+    const reset = new StartupGuard(root, { forceSandbox: true, now: () => 2_000 })
+    expect(reset.beginBoot()).toMatchObject({
+      disableSandboxFallback: false,
+      state: { disableSandboxFallback: false, sandboxFallbackAttempts: 0 },
+    })
+    reset.markCleanExit()
+
+    // After explicit reset, a future normal launch may arm one automatic fallback again if conflict returns.
+    const next = new StartupGuard(root, { now: () => 3_000 })
+    expect(next.beginBoot().disableSandboxFallback).toBe(false)
+    expect(next.requestSandboxFallbackRelaunch({
+      platform: 'win32',
+      reason: 'crashed',
+      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED,
+      bootCompleted: false,
+    })).toBe(true)
+    expect(next.snapshot()).toMatchObject({
+      disableSandboxFallback: true,
+      sandboxFallbackAttempts: 1,
     })
   })
 })

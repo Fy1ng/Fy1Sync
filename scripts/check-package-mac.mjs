@@ -13,7 +13,7 @@ const packagingRequire = createRequire(require.resolve('app-builder-lib/package.
 const unzipper = packagingRequire('unzipper')
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
-const forbidden = /(?:^|\/)(?:test-sources|cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i
+const forbidden = /(?:^|\/)(?:test-sources|cookies|login-cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i
 function forbiddenPath(name) {
   if (/(?:^|\/)provider\/server\/node_modules\/undici\/lib\/web\/cookies(?:\/|$)/.test(name)) return false
   return forbidden.test(name)

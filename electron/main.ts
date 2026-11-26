@@ -130,6 +130,13 @@ if (primaryInstance) {
 }
 const forceSandbox = app.commandLine.hasSwitch('enable-sandbox')
 const forceNoSandbox = !forceSandbox && (app.commandLine.hasSwitch('no-sandbox') || process.env.STREAM_SYNC_NO_SANDBOX === '1')
+function relaunchWithLockRelease(options?: Electron.RelaunchOptions): boolean {
+  // Release the single-instance lock before spawning the relauncher so the new instance
+  // never races an antivirus-delayed or asynchronous exit on Windows.
+  app.releaseSingleInstanceLock()
+  const relaunch = app.relaunch as (opts?: Electron.RelaunchOptions) => boolean | void
+  return (options ? relaunch(options) : relaunch()) !== false
+}
 const startupGuard = primaryInstance
   ? new StartupGuard(app.getPath('userData'), {
     forceHardwareAcceleration: app.commandLine.hasSwitch('enable-hardware-acceleration'),
@@ -139,6 +146,7 @@ const startupGuard = primaryInstance
   })
   : null
 let sandboxFallbackActive = forceNoSandbox
+let bootTerminating = false
 if (startupGuard) {
   const bootDecision = startupGuard.beginBoot()
   if (bootDecision.disableHardwareAcceleration) {
@@ -159,41 +167,49 @@ if (startupGuard) {
       crashLogger.warn('boot-sandbox-fallback-relaunch-cli', undefined, {
         sandboxFallbackAttempts: bootDecision.state.sandboxFallbackAttempts,
       })
-      app.relaunch({ args: buildNoSandboxRelaunchArgs(process.argv) })
-      app.exit(0)
+      if (relaunchWithLockRelease({ args: buildNoSandboxRelaunchArgs(process.argv) })) {
+        bootTerminating = true
+        app.exit(0)
+      } else {
+        crashLogger.error('boot-sandbox-fallback-relaunch-failed')
+        app.requestSingleInstanceLock()
+      }
     }
   }
-  crashLogger.info('boot-begin', {
-    version: appPackage.version,
-    electron: process.versions.electron,
-    platform: process.platform,
-    arch: process.arch,
-    packaged: app.isPackaged,
-    disableHardwareAcceleration: bootDecision.disableHardwareAcceleration,
-    disableSandboxFallback: bootDecision.disableSandboxFallback,
-    sandboxFallbackAttempts: bootDecision.state.sandboxFallbackAttempts,
-    selfHealed: bootDecision.selfHealed,
-    cachesPurged: bootDecision.cachesPurged,
-    uncleanBoots: bootDecision.state.uncleanBoots,
-    gpuCrashCount: bootDecision.state.gpuCrashCount,
-    rendererCrashCount: bootDecision.state.rendererCrashCount,
-  })
-  if (bootDecision.selfHealed) {
-    crashLogger.warn('boot-self-healed', undefined, {
-      cachesPurged: bootDecision.cachesPurged,
+  if (!bootTerminating) {
+    crashLogger.info('boot-begin', {
+      version: appPackage.version,
+      electron: process.versions.electron,
+      platform: process.platform,
+      arch: process.arch,
+      packaged: app.isPackaged,
       disableHardwareAcceleration: bootDecision.disableHardwareAcceleration,
-    })
-  }
-  if (bootDecision.disableSandboxFallback) {
-    crashLogger.warn('boot-sandbox-fallback-active', undefined, {
-      persisted: bootDecision.state.disableSandboxFallback,
-      cliFlag: forceNoSandbox,
+      disableSandboxFallback: bootDecision.disableSandboxFallback,
       sandboxFallbackAttempts: bootDecision.state.sandboxFallbackAttempts,
+      selfHealed: bootDecision.selfHealed,
+      cachesPurged: bootDecision.cachesPurged,
+      uncleanBoots: bootDecision.state.uncleanBoots,
+      gpuCrashCount: bootDecision.state.gpuCrashCount,
+      rendererCrashCount: bootDecision.state.rendererCrashCount,
     })
+    if (bootDecision.selfHealed) {
+      crashLogger.warn('boot-self-healed', undefined, {
+        cachesPurged: bootDecision.cachesPurged,
+        disableHardwareAcceleration: bootDecision.disableHardwareAcceleration,
+      })
+    }
+    if (bootDecision.disableSandboxFallback) {
+      crashLogger.warn('boot-sandbox-fallback-active', undefined, {
+        persisted: bootDecision.state.disableSandboxFallback,
+        cliFlag: forceNoSandbox,
+        sandboxFallbackAttempts: bootDecision.state.sandboxFallbackAttempts,
+      })
+    }
   }
 }
+const shouldBoot = primaryInstance && !bootTerminating
 let decoderPreferences!: DecoderPreferences
-if (primaryInstance) {
+if (shouldBoot) {
   app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
   decoderPreferences = new DecoderPreferences(app.getPath('userData'),
     app.commandLine.hasSwitch('disable-accelerated-video-decode'))
@@ -250,9 +266,9 @@ const reportStartupFailure = createStartupFailureReporter({
       disableSandboxFallback: nextDisableSandbox,
     })
     if (nextDisableSandbox && process.platform === 'win32') {
-      app.relaunch({ args: buildNoSandboxRelaunchArgs(process.argv) })
+      relaunchWithLockRelease({ args: buildNoSandboxRelaunchArgs(process.argv) })
     } else {
-      app.relaunch()
+      relaunchWithLockRelease()
     }
   },
   onOpenLogs: () => {
@@ -262,10 +278,10 @@ const reportStartupFailure = createStartupFailureReporter({
   exit: code => app.exit(code),
 })
 const showMainWindow = () => {
-  if (!primaryInstance || !app.isReady()) return
+  if (!shouldBoot || !app.isReady()) return
   void lifecycle.activate().catch(reportStartupFailure)
 }
-if (primaryInstance) {
+if (shouldBoot) {
   app.on('second-instance', () => {
     if (quitting) {
       relaunchAfterQuit = true
@@ -1225,12 +1241,24 @@ async function start(): Promise<void> {
         sandboxFallbackAttempts: startupGuard.snapshot().sandboxFallbackAttempts,
       })
       if (!mainWindow.isDestroyed()) mainWindow.hide()
-      app.relaunch({ args: buildNoSandboxRelaunchArgs(process.argv) })
-      app.exit(0)
-      return
+      if (relaunchWithLockRelease({ args: buildNoSandboxRelaunchArgs(process.argv) })) {
+        app.exit(0)
+        return
+      }
+      relaunchingForSandboxFallback = false
+      crashLogger.error('renderer-sandbox-fallback-relaunch-failed')
+      app.requestSingleInstanceLock()
     }
     startupGuard?.recordRendererCrash()
-    if (!bootCompleted) return
+    if (!bootCompleted) {
+      if (sandboxCrash) {
+        // Early Windows sandbox crashes can leave mainWindow.loadURL() stalled on a blank
+        // window without rejecting; surface the recovery dialog immediately instead of hanging.
+        if (!mainWindow.isDestroyed()) mainWindow.hide()
+        reportStartupFailure(new Error(`渲染进程异常退出 (${details.reason}, exitCode ${details.exitCode})`))
+      }
+      return
+    }
     const recovery = recoverFrontend()
     if (!recovery) {
       if (!mainWindow.isDestroyed()) mainWindow.hide()
@@ -1316,7 +1344,7 @@ async function start(): Promise<void> {
   }, 3_000)
   healthyBootTimer.unref?.()
 }
-if (primaryInstance) {
+if (shouldBoot) {
   void app.whenReady().then(() => {
     if (hiddenTestWindows && process.platform === 'darwin') app.setActivationPolicy('prohibited')
     const template = applicationMenu(process.platform, showMainWindow)

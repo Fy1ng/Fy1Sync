@@ -189,12 +189,12 @@ export function migrateLegacyCookieDirectory(rootDirectory: string): LegacyCooki
       }
 
       if (targetStat) {
-        if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+        if (targetStat.isSymbolicLink() || !targetStat.isFile() || targetStat.nlink !== 1) {
           skipped.push(name)
           continue
         }
-        // Keep the newer non-empty copy when both exist; remove the older legacy duplicate without losing credentials.
-        const preferSource = (targetStat.size === 0 && sourceStat.size > 0) || sourceStat.mtimeMs > targetStat.mtimeMs
+        // Keep the newer non-empty copy when both exist; never overwrite valid credentials with an empty legacy file.
+        const preferSource = sourceStat.size > 0 && (targetStat.size === 0 || sourceStat.mtimeMs > targetStat.mtimeMs)
         if (preferSource) {
           try {
             fs.renameSync(source, target)
@@ -204,6 +204,7 @@ export function migrateLegacyCookieDirectory(rootDirectory: string): LegacyCooki
           }
         } else {
           try {
+            assertRegularPath(source, false)
             fs.unlinkSync(source)
             skipped.push(name)
           } catch {

@@ -34,9 +34,11 @@ export interface StartupGuardOptions {
 
 export const STARTUP_STATE_FILE = 'startup-state.json'
 export const WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE = -2147483645 // 0x80000003 (STATUS_BREAKPOINT)
+export const WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED = 0x80000003
 const MAX_STATE_BYTES = 4096
 const CRASH_THRESHOLD = 2
 const MAX_SANDBOX_FALLBACK_ATTEMPTS = 1
+const SANDBOX_RELAUNCH_FLAG_RE = /^--(?:enable|no)-sandbox(?:=|$)/
 
 export interface RendererGoneSignal {
   platform: NodeJS.Platform
@@ -48,12 +50,13 @@ export interface RendererGoneSignal {
 export function isWindowsSandboxInitCrash(signal: RendererGoneSignal): boolean {
   return signal.platform === 'win32'
     && signal.reason === 'crashed'
-    && signal.exitCode === WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE
+    && (signal.exitCode === WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE
+      || signal.exitCode === WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED)
 }
 
 /** Build relaunch args with `--no-sandbox` appended once while dropping conflicting `--enable-sandbox`. */
 export function buildNoSandboxRelaunchArgs(argv: readonly string[]): string[] {
-  const args = argv.slice(1).filter(arg => arg !== '--enable-sandbox' && arg !== '--no-sandbox')
+  const args = argv.slice(1).filter(arg => !SANDBOX_RELAUNCH_FLAG_RE.test(arg))
   args.push('--no-sandbox')
   return args
 }

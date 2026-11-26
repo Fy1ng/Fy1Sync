@@ -11,7 +11,7 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const require = createRequire(import.meta.url), { extractFile, listPackage, statFile } = require('@electron/asar')
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
 const forbiddenPath = name => !/(?:^|\/)provider\/server\/node_modules\/undici\/lib\/web\/cookies(?:\/|$)/.test(name)
-  && /(?:^|\/)(?:test-sources|cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i.test(name)
+  && /(?:^|\/)(?:test-sources|cookies|login-cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i.test(name)
 
 const debProfile = 'resources/apparmor-profile'
 

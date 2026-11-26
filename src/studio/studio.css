@@ -1589,6 +1589,10 @@ body,
   animation: pop-in 180ms var(--ease);
 }
 
+.studio .toast > span {
+  min-width: 0;
+}
+
 .studio .toast::before {
   content: '';
   flex: none;

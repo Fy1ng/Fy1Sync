@@ -16,12 +16,12 @@ test('失效抖音票据重新登录使用干净会话, 输入不被后台轮询
   await openPlayer(page)
   await connectDanmaku(page,'douyin:100')
   const composer=page.getByRole('form',{name:'抖音弹幕发送'}),input=composer.getByRole('textbox',{name:'抖音弹幕内容'})
-  await expect(composer).toContainText('HTTP 会话未通过验证')
+  await expect(composer).toContainText('暂时无法确认登录，请刷新账号状态')
   await expect(input).toBeDisabled()
   await composer.getByRole('button',{name:'重新登录抖音',exact:true}).click()
   const settings=page.getByRole('dialog',{name:'设置',exact:true})
   const account=settings.getByRole('region',{name:'抖音',exact:true})
-  await expect(account.getByText('本地会话未通过验证',{exact:true})).toBeVisible()
+  await expect(account.getByText('登录已失效',{exact:true})).toBeVisible()
   await account.getByRole('button',{name:'重新登录',exact:true}).click()
   const overlay=page.getByRole('dialog',{name:'抖音登录',exact:true})
   await expect(overlay).toBeVisible()
@@ -68,7 +68,7 @@ test('失效抖音票据重新登录使用干净会话, 输入不被后台轮询
   // The complete real main-process flow uses only the explicitly enabled offline transport.
   await input.fill('完整本地票据签名验证')
   await composer.getByRole('button',{name:'发送',exact:true}).click()
-  await expect(composer.getByRole('status')).toContainText('抖音已返回消息回执')
+  await expect(composer.getByRole('status')).toContainText('抖音已接收，等待直播间确认')
   const sent=await electronApp.evaluate(()=>{
     const runtime=globalThis as typeof globalThis & {__streamSyncerTest:{getDouyinSendFixture():{sent:Array<{signed:boolean;ticketSigned:boolean;pageGuard:boolean}>}}}
     return runtime.__streamSyncerTest.getDouyinSendFixture().sent

@@ -236,4 +236,41 @@ describe('legacy cookies directory migration', () => {
     expect(fs.existsSync(path.join(legacyDir, staleTemp))).toBe(false)
     expect(fs.existsSync(outsideAlias)).toBe(true)
   })
+
+  it('never overwrites a non-empty target file with a newer 0-byte legacy duplicate', () => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    const targetDir = path.join(root, LOGIN_COOKIES_DIR)
+    fs.mkdirSync(legacyDir, { mode: 0o700 })
+    fs.mkdirSync(targetDir, { mode: 0o700 })
+
+    const legacyEmpty = path.join(legacyDir, 'douyu.txt')
+    const targetValid = path.join(targetDir, 'douyu.txt')
+    fs.writeFileSync(targetValid, netscapeCookie('douyu.com', 'acf_auth', 'valid-token'))
+    fs.writeFileSync(legacyEmpty, '')
+    fs.utimesSync(targetValid, new Date(1_700_000_000_000), new Date(1_700_000_000_000))
+    fs.utimesSync(legacyEmpty, new Date(1_900_000_000_000), new Date(1_900_000_000_000))
+
+    const result = migrateLegacyCookieDirectory(root)
+    expect(result.migrated).toEqual([])
+    expect(result.skipped).toEqual(['douyu.txt'])
+    expect(result.removedLegacyDir).toBe(true)
+    expect(fs.existsSync(legacyDir)).toBe(false)
+    expect(fs.readFileSync(targetValid, 'utf8')).toContain('valid-token')
+  })
+
+  it('auto-migrates legacy cookies inside Douyu multi-account subdirectories via CookieStore', async () => {
+    const accountRoot = path.join(root, 'douyu', 'account-data', '11111111-1111-4111-8111-111111111111')
+    const legacyDir = path.join(accountRoot, LEGACY_COOKIES_DIR)
+    fs.mkdirSync(legacyDir, { recursive: true, mode: 0o700 })
+    fs.writeFileSync(
+      path.join(legacyDir, 'douyu.txt'),
+      '# Netscape HTTP Cookie File\n.douyu.com\tTRUE\t/\tTRUE\t0\tacf_uid\t2002\n.douyu.com\tTRUE\t/\tTRUE\t0\tacf_auth\tsub-account-token\n',
+    )
+
+    const store = new CookieStore(accountRoot)
+    expect(fs.existsSync(legacyDir)).toBe(false)
+    expect(fs.existsSync(path.join(accountRoot, LOGIN_COOKIES_DIR, 'douyu.txt'))).toBe(true)
+    expect(await store.cookieHeader('douyu')).toBe('acf_uid=2002; acf_auth=sub-account-token')
+    expect((await store.status()).douyu.loggedIn).toBe(true)
+  })
 })

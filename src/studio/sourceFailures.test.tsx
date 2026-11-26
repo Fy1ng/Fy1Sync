@@ -168,8 +168,16 @@ describe('source failure explanations', () => {
     const fakeHls = { ErrorTypes: { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' } } as unknown as Parameters<typeof translateHlsError>[0]
     const idleLoad = { busy: false, problem: null, notes: [], login: null, signedIn: false, loggingIn: false, updatingTool: false }
 
-    const stallError = translateHlsError(fakeHls, { fatal: true, type: 'mediaError', details: 'bufferStalledError' })
-    expect(deriveProblemActions(null, stallError, idleLoad)).toMatchObject({ canOpenDecoding: false, canRetryPlain: true })
+    for (const details of ['bufferStalledError', 'bufferNudgeOnStall', 'bufferSeekOverHole']) {
+      const nonFatalStall = translateHlsError(fakeHls, { fatal: false, type: 'mediaError', details })
+      expect(deriveProblemActions(null, nonFatalStall, idleLoad)).toMatchObject({ canOpenDecoding: false, canRetryPlain: true })
+
+      const fatalStall = translateHlsError(fakeHls, { fatal: true, type: 'mediaError', details })
+      expect(deriveProblemActions(null, fatalStall, idleLoad)).toMatchObject({ canOpenDecoding: false, canRetryPlain: true })
+    }
+
+    const networkError = translateHlsError(fakeHls, { fatal: true, type: 'networkError', details: 'fragLoadError' })
+    expect(deriveProblemActions(null, networkError, idleLoad)).toMatchObject({ canOpenDecoding: false, canRetryPlain: true })
 
     const decodeError = translateHlsError(fakeHls, { fatal: true, type: 'mediaError', details: 'bufferAppendError' })
     expect(deriveProblemActions(null, decodeError, idleLoad)).toMatchObject({ canOpenDecoding: true, canRetryPlain: true })
