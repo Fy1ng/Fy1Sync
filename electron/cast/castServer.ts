@@ -140,6 +140,28 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   let mseStarted = false;
   let userPaused = false;
   let reconnectTimer = null;
+  let segDur = 2.5;
+  let headroom = 0.65;
+  let lastBufEnd = null;
+  let lagSamples = [];
+
+  function safeTargetLag() {
+    return Math.max(1.4, segDur * 0.78 + headroom);
+  }
+
+  function jumpAcrossSmallGap() {
+    if (video.buffered.length === 0) return false;
+    const t = video.currentTime;
+    for (let i = 0; i < video.buffered.length; i++) {
+      const s = video.buffered.start(i);
+      const e = video.buffered.end(i);
+      if (t >= s - 0.05 && t <= e + 0.05) return false;
+      if (s > t && s - t <= 0.4) {
+        try { video.currentTime = s + 0.02; return true; } catch {}
+      }
+    }
+    return false;
+  }
 
   function canUseMse(mime) {
     const candidates = [mime, 'video/mp4; codecs="avc1.64002a, mp4a.40.2"', 'video/mp4'];
@@ -164,6 +186,8 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     try { video.srcObject = null; } catch {}
     if (mseObjectUrl) { try { URL.revokeObjectURL(mseObjectUrl); } catch {} mseObjectUrl = null; }
     mseStarted = false;
+    lastBufEnd = null;
+    lagSamples = [];
     video.playbackRate = 1;
   }
 
@@ -226,6 +250,11 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
       return;
     }
     const serverMime = response.headers.get('x-cast-mime') || 'video/mp4; codecs="avc1.64002a, mp4a.40.2"';
+    const rawSegDur = Number.parseFloat(response.headers.get('x-cast-seg-duration') || '');
+    segDur = Number.isFinite(rawSegDur) ? Math.min(5.0, Math.max(1.5, rawSegDur)) : 2.5;
+    headroom = 0.65;
+    lastBufEnd = null;
+    lagSamples = [];
     const mseImpl = canUseMse(serverMime);
     if (!mseImpl) {
       try { abort.abort(); } catch {}
@@ -313,13 +342,24 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
 
     sb.addEventListener('updateend', () => {
       trimming = false;
-      if (!mseStarted && video.buffered.length > 0) {
+      if (video.buffered.length > 0) {
         const start = video.buffered.start(0);
         const end = video.buffered.end(video.buffered.length - 1);
-        if (end - start >= 0.25) {
-          mseStarted = true;
-          try { video.currentTime = Math.max(start, end - 0.45); } catch {}
-          if (!userPaused) video.play().catch(() => { statusEl.textContent = '低延迟流已就绪，请点画面播放'; });
+        if (lastBufEnd !== null) {
+          const step = end - lastBufEnd;
+          if (step > segDur + 0.35 && step <= 6.0) {
+            segDur = Math.min(5.0, step);
+          }
+        }
+        lastBufEnd = end;
+        if (!mseStarted) {
+          if (end - start >= Math.min(1.0, segDur * 0.45)) {
+            mseStarted = true;
+            try { video.currentTime = Math.max(start, end - safeTargetLag()); } catch {}
+            if (!userPaused) video.play().catch(() => { statusEl.textContent = '低延迟流已就绪，请点画面播放'; });
+          }
+        } else if (!userPaused && video.readyState < 3) {
+          if (jumpAcrossSmallGap()) video.play().catch(() => {});
         }
       }
       drain();
@@ -358,22 +398,48 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   }
   connectEvents();
 
-  // Low-latency live-edge pacer for fMP4 MSE mode.
+  // Burst-aware low-latency live-edge pacer for fMP4 MSE mode:
+  // tracks the trough (minimum remaining buffer across a full segment period) so normal
+  // 2-3s segment bursts never trigger false seeks or drain the buffer into a stall.
   setInterval(() => {
     if (activeMode !== 'fmp4' || video.paused || video.buffered.length === 0) return;
     const start = video.buffered.start(0);
     const end = video.buffered.end(video.buffered.length - 1);
+    if (video.currentTime < start - 0.05) {
+      try { video.currentTime = start + 0.02; } catch {}
+    } else {
+      jumpAcrossSmallGap();
+    }
     const lag = end - video.currentTime;
     if (!Number.isFinite(lag)) return;
-    if (lag > 2.8) {
-      try { video.currentTime = Math.max(start, end - 0.55); } catch {}
+    const now = Date.now();
+    const windowMs = Math.max(4200, (segDur + 1.5) * 1000);
+    lagSamples.push({ t: now, lag });
+    while (lagSamples.length > 1 && now - lagSamples[0].t > windowMs) lagSamples.shift();
+
+    const spanMs = lagSamples.length > 1 ? now - lagSamples[0].t : 0;
+    let minLag = lag;
+    for (const s of lagSamples) if (s.lag < minLag) minLag = s.lag;
+
+    if (spanMs >= Math.max(2400, segDur * 900)) {
+      if (minLag > headroom + 2.4) {
+        try { video.currentTime = Math.max(start, end - safeTargetLag()); } catch {}
+        video.playbackRate = 1;
+        lagSamples = [];
+      } else if (minLag > headroom + 0.6 && lag > headroom + 0.8) {
+        video.playbackRate = 1.04;
+      } else if (minLag <= headroom + 0.25 || lag < headroom + 0.4) {
+        video.playbackRate = 1;
+      }
+    } else if (lag > segDur + headroom + 3.0) {
+      try { video.currentTime = Math.max(start, end - safeTargetLag()); } catch {}
       video.playbackRate = 1;
-    } else if (lag > 1.2) {
-      video.playbackRate = 1.06;
-    } else if (lag < 0.7) {
+      lagSamples = [];
+    } else if (lag < headroom + 0.35) {
       video.playbackRate = 1;
     }
-    statusEl.textContent = '低延迟播放中 · 缓冲 ' + Math.max(0, lag).toFixed(1) + 's';
+    const suffix = video.playbackRate > 1.01 ? '（平滑追赶）' : '';
+    statusEl.textContent = '低延迟播放中 · 缓冲 ' + Math.max(0, lag).toFixed(1) + 's' + suffix;
   }, 400);
 
   function readTelemetry() {
@@ -426,8 +492,9 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
       if (!es) connectEvents();
       if (activeMode === 'fmp4' && video.buffered.length > 0) {
         const end = video.buffered.end(video.buffered.length - 1);
-        if (end - video.currentTime > 2.5) {
-          try { video.currentTime = Math.max(video.buffered.start(0), end - 0.55); } catch {}
+        if (end - video.currentTime > segDur + headroom + 2.0) {
+          try { video.currentTime = Math.max(video.buffered.start(0), end - safeTargetLag()); } catch {}
+          lagSamples = [];
         }
       }
     }
@@ -438,8 +505,9 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     userPaused = false;
     if (activeMode === 'fmp4' && video.buffered.length > 0) {
       const end = video.buffered.end(video.buffered.length - 1);
-      if (Number.isFinite(end) && end - video.currentTime > 1.5) {
-        try { video.currentTime = Math.max(video.buffered.start(0), end - 0.45); } catch {}
+      if (Number.isFinite(end) && end - video.currentTime > segDur + headroom + 2.5) {
+        try { video.currentTime = Math.max(video.buffered.start(0), end - safeTargetLag()); } catch {}
+        lagSamples = [];
       }
     } else if (activeMode === 'hls') {
       statusEl.textContent = lastFallbackDetail ? ('HLS 播放中（低延迟回退：' + lastFallbackDetail + '）') : 'HLS 播放中';
@@ -447,7 +515,16 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     sendTelemetry();
   });
   video.addEventListener('pause', () => { userPaused = true; statusEl.textContent = '已暂停'; sendTelemetry(); });
-  video.addEventListener('waiting', () => { statusEl.textContent = '正在缓冲…'; sendTelemetry(); });
+  video.addEventListener('waiting', () => {
+    if (activeMode === 'fmp4' && mseStarted && !userPaused) {
+      if (!jumpAcrossSmallGap()) {
+        video.playbackRate = 1;
+        headroom = Math.min(1.8, headroom + 0.35);
+      }
+    }
+    statusEl.textContent = '正在缓冲…';
+    sendTelemetry();
+  });
   video.addEventListener('seeked', sendTelemetry);
 
   modeBtn.addEventListener('click', () => {
@@ -467,8 +544,9 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     if (activeMode === 'fmp4') {
       if (video.buffered.length > 0) {
         const end = video.buffered.end(video.buffered.length - 1);
-        if (Number.isFinite(end) && end - video.currentTime > 1.2) {
-          try { video.currentTime = Math.max(video.buffered.start(0), end - 0.45); } catch {}
+        if (Number.isFinite(end) && end - video.currentTime > safeTargetLag() + 0.6) {
+          try { video.currentTime = Math.max(video.buffered.start(0), end - safeTargetLag()); } catch {}
+          lagSamples = [];
           video.play().catch(() => {});
           sendTelemetry();
           return;
@@ -835,10 +913,15 @@ export class CastServer {
         }
         return
       }
+      const recentDurations = snapshot.segments.slice(-3).map(s => s.duration).filter(d => Number.isFinite(d) && d > 0)
+      const segDuration = recentDurations.length > 0
+        ? Math.min(5, Math.max(1.5, Math.max(...recentDurations)))
+        : 2.5
       res.writeHead(200, {
         ...commonHeaders,
         'content-type': 'video/mp4',
         'x-cast-mime': fmp4.mimeType,
+        'x-cast-seg-duration': segDuration.toFixed(2),
       })
       if (req.method === 'HEAD') {
         res.end()
