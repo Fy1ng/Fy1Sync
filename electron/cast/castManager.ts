@@ -133,6 +133,7 @@ export class CastManager {
   private nextDiscontinuitySequence = 0
   private readonly retiredMuxDirs = new Map<string, ReturnType<typeof setTimeout>>()
   private latestAnchors: CastAnchorsInput = {}
+  private latestAnchorReceivedAt = 0
   private latestClientTelemetry: CastClientTelemetry | null = null
   private scanAbort: AbortController | null = null
   private driftTimer: ReturnType<typeof setTimeout> | undefined
@@ -408,6 +409,7 @@ export class CastManager {
 
   reportAnchor(anchors: CastAnchorsInput): void {
     this.latestAnchors = { ...this.latestAnchors, ...anchors }
+    this.latestAnchorReceivedAt = Date.now()
     if (this.disposed) return
     this.refreshSyncStatus()
     const { phase, videoRole, audioRole } = this.stateValue
@@ -706,10 +708,24 @@ export class CastManager {
           for (let i = anchorIdx; i < startIdx; i++) pcElapsed -= vSnap.segments[i]!.duration
         }
         pcElapsed += vAnchor.inSegmentOffset
-        const castTail = telemetry.mode === 'fmp4' && this.muxer.fmp4?.latestVideoSeconds != null
-          ? this.muxer.fmp4.latestVideoSeconds
-          : outSnap.totalEmittedDurationSeconds
-        const castPlayhead = castTail - telemetry.edgeLagSeconds
+        const now = Date.now()
+        const pcElapsedSinceAnchor = this.latestAnchorReceivedAt > 0
+          ? Math.min(2, Math.max(0, (now - this.latestAnchorReceivedAt) / 1_000))
+          : 0
+        let castPlayhead: number
+        if (telemetry.mode === 'fmp4' && typeof telemetry.mediaTimeSeconds === 'number' && Number.isFinite(telemetry.mediaTimeSeconds)) {
+          const baseSeconds = this.muxer.fmp4?.firstVideoSeconds ?? 0
+          const elapsedSinceReport = telemetry.state === 'playing'
+            ? Math.min(2, Math.max(0, (now - telemetry.receivedAt) / 1_000))
+            : 0
+          castPlayhead = (telemetry.mediaTimeSeconds - baseSeconds) + elapsedSinceReport
+          pcElapsed += pcElapsedSinceAnchor
+        } else {
+          const castTail = telemetry.mode === 'fmp4' && this.muxer.fmp4?.latestVideoSeconds != null
+            ? this.muxer.fmp4.latestVideoSeconds
+            : outSnap.totalEmittedDurationSeconds
+          castPlayhead = castTail - telemetry.edgeLagSeconds
+        }
         const diff = pcElapsed - castPlayhead
         if (Number.isFinite(diff) && Math.abs(diff) <= 120) {
           pcAheadSeconds = (Math.round(diff * 10) / 10) || 0

@@ -181,6 +181,7 @@ export class Fmp4Broadcaster {
   private videoTrackId = 1
   private videoTimescale = 90_000
   private mimeTypeValue = 'video/mp4; codecs="avc1.64002a, mp4a.40.2"'
+  private firstVideoSecondsValue: number | null = null
   private latestVideoSecondsValue: number | null = null
   private readonly subscribers = new Set<Fmp4Subscriber>()
   private readonly readyWaiters = new Set<() => void>()
@@ -192,6 +193,10 @@ export class Fmp4Broadcaster {
 
   get ready(): boolean {
     return this.initSegment !== null && this.latestGop.length > 0
+  }
+
+  get firstVideoSeconds(): number | null {
+    return this.firstVideoSecondsValue
   }
 
   get latestVideoSeconds(): number | null {
@@ -313,6 +318,9 @@ export class Fmp4Broadcaster {
       const fragment = Buffer.concat([this.pendingMoof.data, box.data])
       const isKeyframe = this.pendingMoof.isKeyframe
       if (this.pendingMoof.decodeTimeSeconds !== null) {
+        if (this.firstVideoSecondsValue === null) {
+          this.firstVideoSecondsValue = this.pendingMoof.decodeTimeSeconds
+        }
         this.latestVideoSecondsValue = this.pendingMoof.decodeTimeSeconds
       }
       this.pendingMoof = null

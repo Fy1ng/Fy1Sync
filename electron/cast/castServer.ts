@@ -21,6 +21,8 @@ export interface CastClientTelemetry {
   clientIp: string
   /** Seconds behind the active stream's live tail that the client is currently playing. */
   edgeLagSeconds: number
+  /** Continuous media playhead (`video.currentTime`) on the fMP4 timeline when in `fmp4` mode. */
+  mediaTimeSeconds?: number | null
   mode: 'fmp4' | 'hls'
   state: 'playing' | 'paused' | 'buffering'
   receivedAt: number
@@ -141,7 +143,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   let userPaused = false;
   let reconnectTimer = null;
   let segDur = 2.5;
-  let headroom = 0.65;
+  let headroom = 0.9;
   let lastBufEnd = null;
   let lagSamples = [];
 
@@ -252,7 +254,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     const serverMime = response.headers.get('x-cast-mime') || 'video/mp4; codecs="avc1.64002a, mp4a.40.2"';
     const rawSegDur = Number.parseFloat(response.headers.get('x-cast-seg-duration') || '');
     segDur = Number.isFinite(rawSegDur) ? Math.min(5.0, Math.max(1.5, rawSegDur)) : 2.5;
-    headroom = 0.65;
+    headroom = 0.9;
     lastBufEnd = null;
     lagSamples = [];
     const mseImpl = canUseMse(serverMime);
@@ -300,18 +302,20 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     let trimming = false;
     const drain = () => {
       if (abort.signal.aborted || sb.updating || ms.readyState !== 'open') return;
-      if (video.buffered.length > 0 && !trimming) {
-        const start = video.buffered.start(0);
-        const end = video.buffered.end(video.buffered.length - 1);
-        if (video.currentTime - start > 14 && end - start > 18) {
-          try {
-            trimming = true;
-            sb.remove(start, Math.max(start + 0.5, video.currentTime - 6));
-            return;
-          } catch { trimming = false; }
+      if (queue.length === 0) {
+        // Only trim old history when idle and safely buffered so remove() never stalls an incoming burst.
+        if (video.buffered.length > 0 && !trimming) {
+          const start = video.buffered.start(0);
+          const end = video.buffered.end(video.buffered.length - 1);
+          if (video.currentTime - start > 50 && end - video.currentTime > 1.8) {
+            try {
+              trimming = true;
+              sb.remove(start, Math.max(start + 1, video.currentTime - 25));
+            } catch { trimming = false; }
+          }
         }
+        return;
       }
-      if (queue.length === 0) return;
       // Merge small pending chunks to minimize appendBuffer calls.
       let chunk = queue.shift();
       if (queue.length > 0) {
@@ -413,7 +417,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     const lag = end - video.currentTime;
     if (!Number.isFinite(lag)) return;
     const now = Date.now();
-    const windowMs = Math.max(4200, (segDur + 1.5) * 1000);
+    const windowMs = Math.max(6000, (segDur * 2 + 1.5) * 1000);
     lagSamples.push({ t: now, lag });
     while (lagSamples.length > 1 && now - lagSamples[0].t > windowMs) lagSamples.shift();
 
@@ -421,21 +425,21 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     let minLag = lag;
     for (const s of lagSamples) if (s.lag < minLag) minLag = s.lag;
 
-    if (spanMs >= Math.max(2400, segDur * 900)) {
-      if (minLag > headroom + 2.4) {
+    if (spanMs >= Math.max(4500, segDur * 1600)) {
+      if (minLag > headroom + 3.5) {
         try { video.currentTime = Math.max(start, end - safeTargetLag()); } catch {}
         video.playbackRate = 1;
         lagSamples = [];
-      } else if (minLag > headroom + 0.6 && lag > headroom + 0.8) {
-        video.playbackRate = 1.04;
-      } else if (minLag <= headroom + 0.25 || lag < headroom + 0.4) {
+      } else if (minLag > headroom + 1.2 && lag > headroom + 1.4) {
+        video.playbackRate = 1.03;
+      } else if (minLag <= headroom + 0.5 || lag < headroom + 0.6) {
         video.playbackRate = 1;
       }
-    } else if (lag > segDur + headroom + 3.0) {
+    } else if (lag > segDur + headroom + 4.0) {
       try { video.currentTime = Math.max(start, end - safeTargetLag()); } catch {}
       video.playbackRate = 1;
       lagSamples = [];
-    } else if (lag < headroom + 0.35) {
+    } else if (lag < headroom + 0.5) {
       video.playbackRate = 1;
     }
     const suffix = video.playbackRate > 1.01 ? '（平滑追赶）' : '';
@@ -461,7 +465,8 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
       }
     } catch {}
     const state = video.paused ? 'paused' : (video.readyState < 3 ? 'buffering' : 'playing');
-    return { mode: activeMode, state, pdtMs, seekableLagSeconds };
+    const mediaTimeSeconds = activeMode === 'fmp4' && Number.isFinite(video.currentTime) ? video.currentTime : null;
+    return { mode: activeMode, state, pdtMs, seekableLagSeconds, mediaTimeSeconds };
   }
 
   function sendTelemetry() {
@@ -1156,6 +1161,12 @@ export class CastServer {
     const seekableLag = typeof parsed.seekableLagSeconds === 'number' && Number.isFinite(parsed.seekableLagSeconds)
       ? parsed.seekableLagSeconds
       : null
+    const mediaTimeSeconds = mode === 'fmp4'
+      && typeof parsed.mediaTimeSeconds === 'number'
+      && Number.isFinite(parsed.mediaTimeSeconds)
+      && parsed.mediaTimeSeconds >= 0
+      ? parsed.mediaTimeSeconds
+      : null
 
     const snapshot = this.options.getMuxer()?.outputSnapshot()
     let edgeLagSeconds: number | null = null
@@ -1175,6 +1186,7 @@ export class CastServer {
         this.options.onClientTelemetry?.({
           clientIp,
           edgeLagSeconds: Math.round(edgeLagSeconds * 100) / 100,
+          mediaTimeSeconds,
           mode,
           state,
           receivedAt: Date.now(),
