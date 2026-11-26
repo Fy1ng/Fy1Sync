@@ -7,9 +7,7 @@
  * - Room content clock mappings (`composePeerMappingFromPairs` / `composePeerMappingFromManualMark`)
  * - On-demand ~5fps 64x36 fingerprint exchange and periodic low-frequency drift recheck
  * - Manual alignment, slowest-member alignment, collective advance-to-live, anti-spoiler pause-wait,
- *   and manual tap-mark fallback
- *
- * MVP intentionally excludes automatic continuous playback-rate following (deferred to Phase 3).
+ *   manual tap-mark fallback, and optional gentle auto-follow mediated via `PlaybackRateArbiter`.
  */
 
 import type { Session, GroupShiftResult } from '../app/session'
@@ -30,6 +28,7 @@ import {
   adjustMappingOffset,
   composePeerMappingFromManualMark,
   composePeerMappingFromPairs,
+  computePeerFollowDecision,
   contentDeltaToMediaDelta,
   createRootMapping,
   evaluateRoomSync,
@@ -72,6 +71,9 @@ export interface PeerSyncControllerSnapshot {
   localHasSource: boolean
   dualStreamNotAlignedHint: boolean
   recentRemoteMarkAt: number | null
+  autoFollowEnabled: boolean
+  autoFollowPausedByUser: boolean
+  activeFollowRate: number
 }
 
 function defaultTransport(): PeerSyncApiTransport {
@@ -126,6 +128,9 @@ export class PeerSyncController {
   private statusText: string | null = null
   private error: string | null = null
   private pendingWaitSeconds: number | null = null
+  private autoFollowEnabled = false
+  private autoFollowPausedByUser = false
+  private activeFollowRate = 1
 
   private pingSeq = 0
   private readonly pendingPings = new Map<number, number>()
@@ -143,6 +148,7 @@ export class PeerSyncController {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private releaseTransport: (() => void) | null = null
   private releaseSession: (() => void) | null = null
+  private releaseManualIntervention: (() => void) | null = null
   private disposed = false
   private snapshotValue: PeerSyncControllerSnapshot
 
@@ -159,6 +165,9 @@ export class PeerSyncController {
     })
     this.releaseSession = this.session.subscribe(() => {
       this.onSessionUpdate()
+    })
+    this.releaseManualIntervention = this.session.subscribeManualIntervention(() => {
+      this.onManualIntervention()
     })
     this.snapshotValue = this.buildSnapshot()
   }
@@ -239,6 +248,9 @@ export class PeerSyncController {
     this.clearPendingRequests()
     this.session.setPeerSyncActive(false)
     this.session.cancelPeerSyncWait(false)
+    this.clearFollowRate()
+    this.autoFollowEnabled = false
+    this.autoFollowPausedByUser = false
     if (this.roomCode && this.connectionState === 'connected') {
       await this.send({ type: 'leave_room' })
     }
@@ -386,6 +398,27 @@ export class PeerSyncController {
     this.notify()
   }
 
+  setAutoFollowEnabled(enabled: boolean): void {
+    this.autoFollowEnabled = enabled
+    this.autoFollowPausedByUser = false
+    if (!enabled) {
+      this.clearFollowRate()
+      this.statusText = '已关闭自动跟随'
+    } else {
+      this.statusText = '已开启自动跟随（轻微误差自动微调速率）'
+      this.evaluateAutoFollow()
+    }
+    this.notify()
+  }
+
+  resumeAutoFollow(): void {
+    if (!this.autoFollowEnabled) return
+    this.autoFollowPausedByUser = false
+    this.statusText = '已恢复自动跟随'
+    this.evaluateAutoFollow()
+    this.notify()
+  }
+
   /** Trigger an explicit cross-peer fingerprint match / recheck. */
   async recheckFingerprint(): Promise<void> {
     if (!this.roomCode || !this.memberId) return
@@ -399,8 +432,10 @@ export class PeerSyncController {
     this.stopLoops()
     this.clearPendingRequests()
     this.session.setPeerSyncActive(false)
+    this.clearFollowRate()
     this.releaseTransport?.()
     this.releaseSession?.()
+    this.releaseManualIntervention?.()
     this.listeners.clear()
   }
 
@@ -467,7 +502,9 @@ export class PeerSyncController {
         // Stop reconnecting on protocol version mismatch.
         this.clearReconnect()
         this.stopLoops()
+        this.clearFollowRate()
       } else if (event.status.state === 'error' && this.roomCode && prev === 'connected') {
+        this.clearFollowRate()
         this.scheduleReconnect()
       }
       this.notify()
@@ -516,6 +553,7 @@ export class PeerSyncController {
         if (!this.mapping && this.hasCalibratedRemotePeer()) {
           void this.requestPeerFingerprint(true)
         }
+        this.evaluateAutoFollow()
         this.notify()
         return
       }
@@ -869,9 +907,65 @@ export class PeerSyncController {
     await this.transport.send({ type: 'anchor_update', anchor })
   }
 
+  private onManualIntervention(): void {
+    if (!this.autoFollowEnabled || this.autoFollowPausedByUser) return
+    this.autoFollowPausedByUser = true
+    this.clearFollowRate()
+    this.statusText = '已手动调整播放，自动跟随已暂停'
+    this.notify()
+  }
+
+  private clearFollowRate(): void {
+    this.activeFollowRate = 1
+    this.session.clearPeerFollowRate()
+  }
+
+  evaluateAutoFollow(): void {
+    const prevRate = this.activeFollowRate
+    const prevStatus = this.statusText
+    if (!this.roomCode || !this.memberId || !this.autoFollowEnabled || this.autoFollowPausedByUser) {
+      this.clearFollowRate()
+      if (this.activeFollowRate !== prevRate) this.notify()
+      return
+    }
+    if (this.connectionState !== 'connected' || !this.mapping || this.session.snapshot.peerWait) {
+      this.clearFollowRate()
+      if (this.activeFollowRate !== prevRate) this.notify()
+      return
+    }
+    const reading = this.session.peerPlaybackReading()
+    if (!reading || !reading.playing || reading.mediaTimelineEpoch !== this.mapping.mediaTimelineEpoch) {
+      this.clearFollowRate()
+      if (this.activeFollowRate !== prevRate) this.notify()
+      return
+    }
+    const summary = evaluateRoomSync(this.members, this.hostId ?? '', this.memberId, this.nowServerMs())
+    if (!summary.referenceMemberId || summary.referenceMemberId === this.memberId || summary.referenceContentTime === null) {
+      this.clearFollowRate()
+      if (this.activeFollowRate !== prevRate) this.notify()
+      return
+    }
+    const selfContentTime = mediaTimeToContentTime(reading.mediaTime, this.mapping)
+    const leadSeconds = selfContentTime - summary.referenceContentTime
+    const decision = computePeerFollowDecision(leadSeconds, reading.forwardMarginSec)
+    if (decision.kind === 'nudge') {
+      this.activeFollowRate = decision.rate
+      this.session.setPeerFollowRate(decision.rate)
+    } else {
+      this.clearFollowRate()
+      if (decision.kind === 'too-far') {
+        this.statusText = `与基准相差 ${Math.abs(decision.leadSeconds).toFixed(1)} 秒，可点击「立即对齐」`
+      }
+    }
+    if (this.activeFollowRate !== prevRate || this.statusText !== prevStatus) {
+      this.notify()
+    }
+  }
+
   private startLoops(): void {
     this.stopLoops()
     this.heartbeatTimer = setInterval(() => {
+      this.evaluateAutoFollow()
       void this.publishAnchorNow()
       this.notify()
     }, HEARTBEAT_INTERVAL_MS)
@@ -959,6 +1053,9 @@ export class PeerSyncController {
       localHasSource: this.session.peerReferenceRole() !== null,
       dualStreamNotAlignedHint: dualNotAligned,
       recentRemoteMarkAt,
+      autoFollowEnabled: this.autoFollowEnabled,
+      autoFollowPausedByUser: this.autoFollowPausedByUser,
+      activeFollowRate: this.activeFollowRate,
     }
   }
 

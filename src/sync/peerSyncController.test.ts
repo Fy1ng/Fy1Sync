@@ -264,4 +264,62 @@ describe('PeerSyncController two-peer workflow', () => {
     expect(movedA).toBeGreaterThan(5)
     expect(Math.abs(movedA - movedB)).toBeLessThan(0.2)
   })
+
+  it('auto-follows gently via PlaybackRateArbiter without clobbering local nudge, guards forward buffer, and pauses on manual seek', async () => {
+    const hub = new InMemoryRelayHub()
+    const engineA = new MediaEngine()
+    const engineB = new MediaEngine()
+    const sessionA = new Session({ engine: engineA, storage: memoryStorage(), now: () => hub.now() })
+    const sessionB = new Session({ engine: engineB, storage: memoryStorage(), now: () => hub.now() })
+    cleanup.push(() => sessionA.dispose(), () => sessionB.dispose())
+
+    await sessionA.loadSource('official', descriptor('官方A'))
+    await sessionB.loadSource('official', descriptor('官方B'))
+    await sessionB.loadSource('commentary', descriptor('解说B'))
+    primeMediaElement(engineA.element('official'), { duration: 600, currentTime: 100, seekableStart: 0, seekableEnd: 600 })
+    primeMediaElement(engineB.element('official'), { duration: 600, currentTime: 200, seekableStart: 0, seekableEnd: 600 })
+    primeMediaElement(engineB.element('commentary'), { duration: 600, currentTime: 190, seekableStart: 0, seekableEnd: 600 })
+    await sessionA.setPlaying(true)
+    await sessionB.setPlaying(true)
+
+    const ctrlA = new PeerSyncController(sessionA, { transport: hub.createTransport('A2'), perfNow: () => 1_000 })
+    const ctrlB = new PeerSyncController(sessionB, { transport: hub.createTransport('B2'), perfNow: () => 2_000 })
+    cleanup.push(() => ctrlA.dispose(), () => ctrlB.dispose())
+
+    await ctrlA.createRoom('房主')
+    await ctrlB.joinRoom(ctrlA.snapshot.roomCode!, '队友')
+    await ctrlA.sendManualMark()
+    await ctrlB.sendManualMark()
+
+    // B is 1.5s ahead of A (official=201.5 vs A=100) -> enable auto-follow -> uniform 0.97x across both roles.
+    primeMediaElement(engineB.element('official'), { duration: 600, currentTime: 201.5, seekableStart: 0, seekableEnd: 600 })
+    await ctrlB.publishAnchorNow()
+    ctrlB.setAutoFollowEnabled(true)
+    expect(ctrlB.snapshot.activeFollowRate).toBeCloseTo(0.97, 3)
+    expect(engineB.element('official').playbackRate).toBeCloseTo(0.97, 3)
+    expect(engineB.element('commentary').playbackRate).toBeCloseTo(0.97, 3)
+
+    // Local AutoSync nudges commentary to 1.03x and then releases to 1.0x: peer follow 0.97x must stay intact!
+    sessionB.rateArbiter.setLocalNudge('commentary', 1.03)
+    expect(engineB.element('commentary').playbackRate).toBeCloseTo(0.97 * 1.03, 3)
+    sessionB.rateArbiter.setLocalNudge('commentary', 1)
+    expect(engineB.element('commentary').playbackRate).toBeCloseTo(0.97, 3)
+
+    // B falls 1.5s behind A WITH zero forward margin -> must NOT speed up into live edge.
+    primeMediaElement(engineB.element('official'), { duration: 198.5, currentTime: 198.5, seekableStart: 0, seekableEnd: 198.5 })
+    ctrlB.evaluateAutoFollow()
+    expect(ctrlB.snapshot.activeFollowRate).toBe(1)
+    expect(engineB.element('official').playbackRate).toBe(1)
+
+    // B is 1.5s ahead again -> auto-follow resumes 0.97x, then manual seek pauses auto-follow & resets rate to 1.0x.
+    primeMediaElement(engineB.element('official'), { duration: 600, currentTime: 201.5, seekableStart: 0, seekableEnd: 600 })
+    ctrlB.evaluateAutoFollow()
+    expect(ctrlB.snapshot.activeFollowRate).toBeCloseTo(0.97, 3)
+
+    await sessionB.seekPlayback('official', -2)
+    expect(ctrlB.snapshot.autoFollowPausedByUser).toBe(true)
+    expect(ctrlB.snapshot.activeFollowRate).toBe(1)
+    expect(engineB.element('official').playbackRate).toBe(1)
+    expect(engineB.element('commentary').playbackRate).toBe(1)
+  })
 })

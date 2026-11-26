@@ -18,6 +18,48 @@ export const PEER_ANCHOR_STALE_MS = 10_000
 export const PEER_MIN_ADVANCE_ALL_SECONDS = 1.5
 export const PEER_MAX_PAUSE_WAIT_SECONDS = 45
 export const PEER_DRIFT_RECHECK_THRESHOLD_SECONDS = 0.4
+export const PEER_FOLLOW_MAX_RATE_ERROR_SECONDS = 3.0
+export const PEER_FOLLOW_MIN_FORWARD_BUFFER_SECONDS = 0.6
+
+export type PeerFollowDecision =
+  | { kind: 'idle'; rate: 1 }
+  | { kind: 'nudge'; rate: number; direction: 'slow-down' | 'speed-up' }
+  | { kind: 'insufficient-forward-buffer'; rate: 1 }
+  | { kind: 'too-far'; rate: 1; leadSeconds: number }
+
+/**
+ * Pure controller for optional gentle auto-follow (Phase 3).
+ * Uses bounded uniform group rate adjustments [0.96, 1.04] inside (0.5s, 3.0s],
+ * protects live edge headroom on catch-up, and never forces disruptive jumps > 3s.
+ */
+export function computePeerFollowDecision(
+  leadSeconds: number,
+  forwardMarginSec: number,
+  options: { deadbandSec?: number; maxRateErrorSec?: number; minForwardBufferSec?: number } = {},
+): PeerFollowDecision {
+  const deadband = options.deadbandSec ?? PEER_ALIGNED_THRESHOLD_SECONDS
+  const maxErr = options.maxRateErrorSec ?? PEER_FOLLOW_MAX_RATE_ERROR_SECONDS
+  const minFwd = options.minForwardBufferSec ?? PEER_FOLLOW_MIN_FORWARD_BUFFER_SECONDS
+  if (!Number.isFinite(leadSeconds) || Math.abs(leadSeconds) <= deadband) {
+    return { kind: 'idle', rate: 1 }
+  }
+  if (Math.abs(leadSeconds) > maxErr) {
+    return { kind: 'too-far', rate: 1, leadSeconds }
+  }
+  if (leadSeconds > 0) {
+    // Ahead of reference: slow down gently [0.96, 0.99].
+    const delta = Math.max(0.01, Math.min(0.04, leadSeconds * 0.02))
+    const rate = Math.round((1 - delta) * 1000) / 1000
+    return { kind: 'nudge', rate, direction: 'slow-down' }
+  }
+  // Behind reference: speed up only if forward buffer headroom exists.
+  if (forwardMarginSec < minFwd) {
+    return { kind: 'insufficient-forward-buffer', rate: 1 }
+  }
+  const delta = Math.max(0.01, Math.min(0.04, Math.abs(leadSeconds) * 0.02))
+  const rate = Math.round((1 + delta) * 1000) / 1000
+  return { kind: 'nudge', rate, direction: 'speed-up' }
+}
 
 export interface LocalPeerMapping extends PeerRoomMappingPayload {
   mediaTimelineEpoch: string

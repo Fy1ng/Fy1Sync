@@ -43,9 +43,8 @@ describe('PeerSyncControl UI', () => {
 
     expect(screen.getByRole('button', { name: '创建对时房间' })).toBeInTheDocument()
     expect(screen.getByLabelText('房间码')).toBeInTheDocument()
-    // MVP explicitly excludes custom relay address UI and continuous auto-follow toggle.
+    // MVP explicitly excludes custom relay address UI.
     expect(screen.queryByText(/自定义中转/)).toBeNull()
-    expect(screen.queryByText(/自动跟随/)).toBeNull()
 
     controller.dispose()
     session.dispose()

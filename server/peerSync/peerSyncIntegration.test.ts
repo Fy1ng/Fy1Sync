@@ -1,0 +1,194 @@
+/**
+ * Full loopback WebSocket integration test:
+ * real SyncRelayServer + two real PeerSyncService (Undici WS under offlineE2e) +
+ * RendererClockSync + quantized 64x36 fingerprint wire exchange + frameHashCore.matchFrames +
+ * room content clock mapping composition + host disconnect handover.
+ */
+
+import { afterEach, describe, expect, it } from 'vitest'
+import { SyncRelayServer } from '../../sync-relay/server'
+import { SYNC_WS_PATH, type ServerToClientMessage } from '../../sync-relay/protocol'
+import { PeerSyncService, type PeerSyncFeatureEventData } from '../../electron/peerSyncService'
+import { fingerprint, HEIGHT, matchFrames, WIDTH, type HashFrame } from '../../src/sync/frameHashCore.mjs'
+import { decodePeerWindow, encodePeerWindow } from '../../src/sync/peerFingerprintCodec'
+import { RendererClockSync } from '../../src/sync/clockSync'
+import {
+  composePeerMappingFromPairs,
+  createRootMapping,
+  evaluateRoomSync,
+  mediaTimeToContentTime,
+} from '../../src/sync/peerSyncModel'
+
+function syntheticGray(t: number): Uint8Array {
+  const gray = new Uint8Array(WIDTH * HEIGHT)
+  const cx = WIDTH * 0.25 + ((t * 19) % (WIDTH * 0.5))
+  const cy = HEIGHT * 0.25 + ((t * 13) % (HEIGHT * 0.5))
+  for (let y = 0; y < HEIGHT; y++) {
+    for (let x = 0; x < WIDTH; x++) {
+      const base = 115 + 48 * Math.sin(x * 0.13 + t * 1.7) + 42 * Math.cos(y * 0.15 - t * 1.4)
+      const dx = x - cx
+      const dy = y - cy
+      const spot = dx * dx + dy * dy < 120 ? 55 : 0
+      gray[y * WIDTH + x] = Math.max(0, Math.min(255, Math.round(base + spot)))
+    }
+  }
+  return gray
+}
+
+function waitForMessage<T extends ServerToClientMessage['type']>(
+  events: PeerSyncFeatureEventData[],
+  type: T,
+  predicate?: (msg: Extract<ServerToClientMessage, { type: T }>) => boolean,
+  timeoutMs = 3_000,
+): Promise<Extract<ServerToClientMessage, { type: T }>> {
+  const started = Date.now()
+  return new Promise((resolve, reject) => {
+    const check = () => {
+      for (const item of events) {
+        if (item.kind === 'message' && item.message.type === type) {
+          const typed = item.message as Extract<ServerToClientMessage, { type: T }>
+          if (!predicate || predicate(typed)) {
+            resolve(typed)
+            return
+          }
+        }
+      }
+      if (Date.now() - started > timeoutMs) {
+        reject(new Error(`Timed out waiting for WS message: ${type}`))
+        return
+      }
+      setTimeout(check, 15)
+    }
+    check()
+  })
+}
+
+describe('PeerSync full loopback WebSocket integration', () => {
+  const servers: SyncRelayServer[] = []
+  const services: PeerSyncService[] = []
+
+  afterEach(async () => {
+    while (services.length) services.pop()!.dispose()
+    while (servers.length) await servers.pop()!.dispose()
+  })
+
+  it('completes real WS room join, NTP clock calibration, fingerprint transfer, mapping, and host handover', async () => {
+    let serverClock = 500_000
+    const server = new SyncRelayServer({ now: () => serverClock, disconnectGraceMs: 2_000 })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const endpoint = `ws://127.0.0.1:${port}${SYNC_WS_PATH}`
+
+    const eventsA: PeerSyncFeatureEventData[] = []
+    const eventsB: PeerSyncFeatureEventData[] = []
+    const svcA = new PeerSyncService({ appVersion: '0.6.1', endpoint, offlineE2e: true, onEvent: e => eventsA.push(e) })
+    const svcB = new PeerSyncService({ appVersion: '0.6.1', endpoint, offlineE2e: true, onEvent: e => eventsB.push(e) })
+    services.push(svcA, svcB)
+
+    expect((await svcA.connect()).state).toBe('connected')
+    expect((await svcB.connect()).state).toBe('connected')
+
+    // Renderer-driven NTP round-trip clock calibration on B.
+    const clockB = new RendererClockSync()
+    const t0 = 1_200
+    svcB.send({ type: 'clock_ping', seq: 1 })
+    const pong = await waitForMessage(eventsB, 'clock_pong', m => m.seq === 1)
+    clockB.record(t0, t0 + 14, pong.serverNowMs)
+    expect(clockB.state().calibrated).toBe(true)
+
+    // Host A creates room; Guest B joins room.
+    svcA.send({ type: 'create_room', nickname: 'HostA' })
+    const joinedA = await waitForMessage(eventsA, 'room_joined')
+    svcB.send({ type: 'join_room', roomCode: joinedA.roomCode, nickname: 'GuestB' })
+    const joinedB = await waitForMessage(eventsB, 'room_joined')
+
+    // Host A publishes its root mapping anchor at mediaTime = 120s.
+    const rootA = createRootMapping('official:1:0', serverClock)
+    svcA.send({
+      type: 'anchor_update',
+      anchor: {
+        mediaTimelineEpoch: 'official:1:0',
+        mediaTime: 120,
+        srvWallMs: serverClock,
+        rate: 1,
+        playing: true,
+        backMarginSec: 50,
+        forwardMarginSec: 10,
+        calibrated: true,
+        referenceRole: 'official',
+        mapping: { originM: rootA.originM, originC: rootA.originC, slope: rootA.slope, mappingRevision: rootA.mappingRevision },
+      },
+    })
+    await waitForMessage(eventsB, 'room_state', s => Boolean(s.members.find(m => m.memberId === joinedA.memberId)?.anchor?.calibrated))
+
+    // Guest B requests fingerprints from Host A over real loopback WS.
+    svcB.send({ type: 'request_fingerprint', requestId: 'fp-e2e-1', targetMemberId: joinedA.memberId, maxSeconds: 15 })
+    const reqAtA = await waitForMessage(eventsA, 'fingerprint_request', m => m.requestId === 'fp-e2e-1')
+
+    // Host A generates 10s @ 5fps frames (pts 110..120) and sends compressed quantized window over WS.
+    const framesA: HashFrame[] = []
+    const framesB: HashFrame[] = []
+    for (let k = 0; k < 50; k++) {
+      const contentT = k * 0.2
+      framesA.push({ pts: 110 + contentT, fp: fingerprint(syntheticGray(contentT)) })
+      // Guest B is watching a stream whose local media timeline is +200s relative to A, currently 6s ahead of A.
+      framesB.push({ pts: 310 + contentT, fp: fingerprint(syntheticGray(contentT)) })
+    }
+    const encoded = await encodePeerWindow(framesA)
+    svcA.send({
+      type: 'fingerprint_response',
+      requestId: reqAtA.requestId,
+      toMemberId: reqAtA.fromMemberId,
+      ok: true,
+      mediaTimelineEpoch: 'official:1:0',
+      encoding: encoded.encoding,
+      payloadBase64: encoded.payloadBase64,
+      frameCount: encoded.frameCount,
+    })
+
+    const resAtB = await waitForMessage(eventsB, 'fingerprint_response', m => m.requestId === 'fp-e2e-1')
+    expect(resAtB.ok).toBe(true)
+    const decodedA = await decodePeerWindow(resAtB.encoding!, resAtB.payloadBase64!)
+    const match = matchFrames(framesB, decodedA, { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3 })
+    expect(match.status).toBe('ok')
+
+    // Compose B's room content clock mapping via fitMapping.
+    const mappingB = composePeerMappingFromPairs(match.pairs!, 'commentary:1:0', rootA, serverClock, 1)
+    expect(Math.abs(mediaTimeToContentTime(320, mappingB) - 120)).toBeLessThan(0.05)
+
+    // B is playing at mediaTime = 326s -> C_B = 126s -> 6s ahead of Host A (120s).
+    svcB.send({
+      type: 'anchor_update',
+      anchor: {
+        mediaTimelineEpoch: 'commentary:1:0',
+        mediaTime: 326,
+        srvWallMs: serverClock,
+        rate: 1,
+        playing: true,
+        backMarginSec: 40,
+        forwardMarginSec: 12,
+        calibrated: true,
+        referenceRole: 'commentary',
+        mapping: { originM: mappingB.originM, originC: mappingB.originC, slope: mappingB.slope, mappingRevision: mappingB.mappingRevision },
+      },
+    })
+    const stateWithBoth = await waitForMessage(
+      eventsB,
+      'room_state',
+      s => Boolean(s.members.find(m => m.memberId === joinedB.memberId)?.anchor?.calibrated),
+    )
+    const summary = evaluateRoomSync(stateWithBoth.members, stateWithBoth.hostId, joinedB.memberId, serverClock)
+    const selfEval = summary.members.find(m => m.isSelf)
+    expect(selfEval?.status).toBe('ahead')
+    expect(selfEval?.leadSeconds).toBeCloseTo(6, 1)
+
+    // Host A drops unexpectedly -> grace period expires -> B inherits host and keeps its existing room mapping!
+    svcA.dispose()
+    await waitForMessage(eventsB, 'room_state', s => s.members.find(m => m.memberId === joinedA.memberId)?.connected === false)
+    serverClock += 2_500
+    server.sweepNow()
+    const afterHandover = await waitForMessage(eventsB, 'room_state', s => s.hostId === joinedB.memberId)
+    expect(afterHandover.hostId).toBe(joinedB.memberId)
+    expect(afterHandover.members.find(m => m.memberId === joinedB.memberId)?.anchor?.calibrated).toBe(true)
+  })
+})
