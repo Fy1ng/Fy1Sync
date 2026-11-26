@@ -526,6 +526,26 @@ export class Session {
   }
 
   /**
+   * Safe forward/backward bounds for peer sync.
+   * For live streams, keeps a 3.0s safety headroom behind the live edge (matching typical
+   * 2-4s keyframe HLS segment sealing intervals in `BufferManager`) so collective advance
+   * and auto-follow never starve the decoder and stall back by ~4s repeatedly.
+   */
+  private peerRoleSeekBounds(role: SourceRole, snap: NonNullable<ReturnType<MediaEngine['snapshot']>>): { start: number; end: number } {
+    const base = this.roleSeekBounds(role, snap)
+    if (snap.timebase.kind !== 'live') return base
+    const video = this.engine.element(role)
+    const bufferedEnd = currentBufferedEnd(video)
+    const liveSafeCeiling = snap.timebase.seekableEnd - 3.0
+    const bufferedSafeCeiling = bufferedEnd !== null && Number.isFinite(bufferedEnd)
+      ? Math.min(liveSafeCeiling, bufferedEnd - 1.0)
+      : liveSafeCeiling
+    // Never move the safe end backwards behind the current playhead.
+    const safeEnd = Math.max(snap.currentTime, Math.min(base.end, bufferedSafeCeiling))
+    return { start: base.start, end: safeEnd }
+  }
+
+  /**
    * Snapshot of the fixed peer reference stream plus safe group buffer margins.
    * `mediaTimelineEpoch` deliberately excludes `observationRevision` so seeks do not invalidate mappings.
    */
@@ -544,12 +564,12 @@ export class Session {
     if (bothReady) {
       const snapO = this.engine.snapshot('official')!
       const snapC = this.engine.snapshot('commentary')!
-      const rangeO = this.roleSeekBounds('official', snapO)
-      const rangeC = this.roleSeekBounds('commentary', snapC)
+      const rangeO = this.peerRoleSeekBounds('official', snapO)
+      const rangeC = this.peerRoleSeekBounds('commentary', snapC)
       backMarginSec = Math.min(Math.max(0, snapO.currentTime - rangeO.start), Math.max(0, snapC.currentTime - rangeC.start))
       forwardMarginSec = Math.min(Math.max(0, rangeO.end - snapO.currentTime), Math.max(0, rangeC.end - snapC.currentTime))
     } else {
-      const range = this.roleSeekBounds(refRole, refSnap)
+      const range = this.peerRoleSeekBounds(refRole, refSnap)
       backMarginSec = Math.max(0, refSnap.currentTime - range.start)
       forwardMarginSec = Math.max(0, range.end - refSnap.currentTime)
     }

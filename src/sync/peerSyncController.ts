@@ -42,6 +42,7 @@ import {
 
 const NICKNAME_STORAGE_KEY = 'fy1sync.peerSync.nickname.v1'
 const HEARTBEAT_INTERVAL_MS = 4_000
+const FAST_HEARTBEAT_INTERVAL_MS = 1_000
 const RECHECK_INTERVAL_MS = 180_000
 const CLOCK_RECALIBRATE_INTERVAL_MS = 60_000
 const MANUAL_MARK_WINDOW_MS = 15_000
@@ -141,7 +142,9 @@ export class PeerSyncController {
   private lastRemoteMark: PendingMark | null = null
   private lastSeenEpoch: string | null = null
   private lastPublishedPlaying: boolean | null = null
+  private lastPublishedRate: number | null = null
   private lastPublishedMedia: { mediaTime: number; perfMs: number } | null = null
+  private postShiftAnchorTimer: ReturnType<typeof setTimeout> | null = null
   private lastSessionUiKey = ''
   private encodedWindowCache: { epoch: string; maxSeconds: number; createdAtPerfMs: number; encoded: EncodedPeerWindow } | null = null
   private lastFingerprintAttemptAt = -Infinity
@@ -311,21 +314,23 @@ export class PeerSyncController {
     })
   }
 
-  /** Host action: collectively advance all calibrated active members by their minimum forward margin. */
+  /** Host action: collectively advance all calibrated active members to a shared safe content time. */
   async advanceAllToLatest(): Promise<void> {
     if (!this.roomCode || !this.isHost) return
     const summary = this.snapshotValue.summary
-    if (!summary.canAdvanceAll || summary.commonForwardMarginSec < 1.5) {
-      this.statusText = '当前已接近全员最新缓冲位置'
+    if (!summary.canAdvanceAll || summary.commonForwardMarginSec < 1.5 || summary.referenceContentTime === null) {
+      this.statusText = '当前已接近全员流畅最新位置（已保留防卡顿缓冲）'
       this.notify()
       return
     }
     const safeDelta = Math.max(0.5, Math.floor((summary.commonForwardMarginSec - 0.3) * 10) / 10)
+    // Broadcast an absolute room content target so all peers land on the same moment despite seek latency.
+    const targetContentTime = summary.referenceContentTime + safeDelta
     await this.send({
       type: 'room_command',
       commandId: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      kind: 'advance-all',
-      deltaSeconds: safeDelta,
+      kind: 'align-to-content',
+      targetContentTime,
     })
   }
 
@@ -633,10 +638,13 @@ export class PeerSyncController {
     } else if (reading) {
       if (this.lastPublishedPlaying !== null && this.lastPublishedPlaying !== reading.playing) {
         shouldPublish = true
+      } else if (this.lastPublishedRate !== null && Math.abs(this.lastPublishedRate - reading.rate) > 0.005) {
+        shouldPublish = true
       } else if (this.lastPublishedMedia) {
         const elapsedSec = Math.max(0, (this.perfNow() - this.lastPublishedMedia.perfMs) / 1000)
+        const expectedRate = this.lastPublishedRate ?? reading.rate
         const expected = this.lastPublishedPlaying
-          ? this.lastPublishedMedia.mediaTime + elapsedSec * reading.rate
+          ? this.lastPublishedMedia.mediaTime + elapsedSec * expectedRate
           : this.lastPublishedMedia.mediaTime
         if (Math.abs(reading.mediaTime - expected) > 0.6) shouldPublish = true
       }
@@ -899,6 +907,7 @@ export class PeerSyncController {
     if (plan.kind === 'shift') {
       const res = await this.session.shiftPlaybackGroup(plan.deltaSeconds, { silentAtEdge: true })
       await this.publishAnchorNow()
+      this.schedulePostShiftAnchorConfirm()
       this.statusText = res.ok
         ? `已${plan.deltaSeconds < 0 ? '后退' : '前进'} ${Math.abs(res.actualDelta).toFixed(1)} 秒`
         : '缓冲边界限制，未完全对齐'
@@ -931,6 +940,7 @@ export class PeerSyncController {
     const reading = this.session.peerPlaybackReading()
     if (!reading) return
     this.lastPublishedPlaying = reading.playing
+    this.lastPublishedRate = reading.rate
     this.lastPublishedMedia = { mediaTime: reading.mediaTime, perfMs: this.perfNow() }
     const calibrated = Boolean(this.mapping && this.mapping.mediaTimelineEpoch === reading.mediaTimelineEpoch)
     const anchor: PeerAnchorPayload = {
@@ -1024,9 +1034,15 @@ export class PeerSyncController {
     this.stopLoops()
     this.heartbeatTimer = setInterval(() => {
       this.evaluateAutoFollow()
-      void this.publishAnchorNow()
-      this.notify()
-    }, HEARTBEAT_INTERVAL_MS)
+      const reading = this.session.peerPlaybackReading()
+      const transient = Boolean(reading && (!reading.playing || Math.abs(reading.rate - 1) > 0.005))
+      const elapsed = this.lastPublishedMedia ? this.perfNow() - this.lastPublishedMedia.perfMs : Infinity
+      if (transient || elapsed >= HEARTBEAT_INTERVAL_MS - 100) {
+        void this.publishAnchorNow()
+      } else {
+        this.notify()
+      }
+    }, FAST_HEARTBEAT_INTERVAL_MS)
     this.recheckTimer = setInterval(() => {
       if (this.roomCode && this.hasCalibratedRemotePeer()) {
         void this.requestPeerFingerprint(true)
@@ -1041,7 +1057,21 @@ export class PeerSyncController {
     }, CLOCK_RECALIBRATE_INTERVAL_MS)
   }
 
+  private schedulePostShiftAnchorConfirm(): void {
+    if (this.postShiftAnchorTimer) clearTimeout(this.postShiftAnchorTimer)
+    // After a seek lands, HLS decoders may briefly report readyState < 3 (playing: false)
+    // before resuming smoothly; confirm the live playing anchor shortly after so peers do
+    // not freeze extrapolation until the next 4s heartbeat.
+    this.postShiftAnchorTimer = setTimeout(() => {
+      this.postShiftAnchorTimer = null
+      if (!this.disposed && this.roomCode && this.connectionState === 'connected') {
+        void this.publishAnchorNow()
+      }
+    }, 500)
+  }
+
   private stopLoops(): void {
+    if (this.postShiftAnchorTimer) { clearTimeout(this.postShiftAnchorTimer); this.postShiftAnchorTimer = null }
     if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null }
     if (this.recheckTimer) { clearInterval(this.recheckTimer); this.recheckTimer = null }
     if (this.clockTimer) { clearInterval(this.clockTimer); this.clockTimer = null }

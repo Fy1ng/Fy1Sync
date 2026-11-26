@@ -123,4 +123,21 @@ describe('Session peer-sync primitives', () => {
     const released = session.drainDanmaku()
     expect(released.map(m => m.text)).toEqual(['翻盘了！'])
   })
+
+  it('keeps a 3.0s safety headroom on live forwardMarginSec so collective advance does not starve HLS segments', async () => {
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage() })
+    sessions.push(session)
+
+    await session.loadSource('official', descriptor({ url: 'app://app/buffer/official/playlist.m3u8' }))
+    // Live timebase (duration = Infinity): seekable [0, 120], currentTime = 110 -> raw gap 10s, safe headroom keeps 3s -> 7s.
+    primeMediaElement(engine.element('official'), { duration: Number.POSITIVE_INFINITY, currentTime: 110, seekableStart: 0, seekableEnd: 120 })
+    const reading = session.peerPlaybackReading()
+    expect(reading?.forwardMarginSec).toBeCloseTo(7, 1)
+
+    // When already within 2.5s of seekableEnd, safe forwardMarginSec drops to 0 so advance-all does not stall the decoder.
+    primeMediaElement(engine.element('official'), { duration: Number.POSITIVE_INFINITY, currentTime: 117.5, seekableStart: 0, seekableEnd: 120 })
+    const nearEdge = session.peerPlaybackReading()
+    expect(nearEdge?.forwardMarginSec).toBe(0)
+  })
 })
