@@ -10,12 +10,15 @@ export interface StartupState {
   gpuCrashCount: number
   rendererCrashCount: number
   disableHardwareAcceleration: boolean
+  disableSandboxFallback: boolean
+  sandboxFallbackAttempts: number
   lastStage: StartupStage
   updatedAt: number
 }
 
 export interface BootDecision {
   disableHardwareAcceleration: boolean
+  disableSandboxFallback: boolean
   selfHealed: boolean
   cachesPurged: string[]
   state: StartupState
@@ -24,12 +27,36 @@ export interface BootDecision {
 export interface StartupGuardOptions {
   forceHardwareAcceleration?: boolean
   forceDisableGpu?: boolean
+  forceSandbox?: boolean
+  forceNoSandbox?: boolean
   now?: () => number
 }
 
 export const STARTUP_STATE_FILE = 'startup-state.json'
+export const WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE = -2147483645 // 0x80000003 (STATUS_BREAKPOINT)
 const MAX_STATE_BYTES = 4096
 const CRASH_THRESHOLD = 2
+const MAX_SANDBOX_FALLBACK_ATTEMPTS = 1
+
+export interface RendererGoneSignal {
+  platform: NodeJS.Platform
+  reason: string
+  exitCode: number
+}
+
+/** Detect Windows renderer sandbox initialization breakpoint crashes (0x80000003 / -2147483645). */
+export function isWindowsSandboxInitCrash(signal: RendererGoneSignal): boolean {
+  return signal.platform === 'win32'
+    && signal.reason === 'crashed'
+    && signal.exitCode === WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE
+}
+
+/** Build relaunch args with `--no-sandbox` appended once while dropping conflicting `--enable-sandbox`. */
+export function buildNoSandboxRelaunchArgs(argv: readonly string[]): string[] {
+  const args = argv.slice(1).filter(arg => arg !== '--enable-sandbox' && arg !== '--no-sandbox')
+  args.push('--no-sandbox')
+  return args
+}
 
 /** Pure transient Chromium cache directories safe to purge without affecting user credentials or settings. */
 export const TRANSIENT_CHROMIUM_CACHES = [
@@ -51,6 +78,8 @@ function defaultState(now: number): StartupState {
     gpuCrashCount: 0,
     rendererCrashCount: 0,
     disableHardwareAcceleration: false,
+    disableSandboxFallback: false,
+    sandboxFallbackAttempts: 0,
     lastStage: 'clean-exit',
     updatedAt: now,
   }
@@ -86,6 +115,8 @@ function readState(file: string, now: number): StartupState {
       gpuCrashCount: clampCounter(record.gpuCrashCount),
       rendererCrashCount: clampCounter(record.rendererCrashCount),
       disableHardwareAcceleration: record.disableHardwareAcceleration === true,
+      disableSandboxFallback: record.disableSandboxFallback === true,
+      sandboxFallbackAttempts: clampCounter(record.sandboxFallbackAttempts),
       lastStage: typeof record.lastStage === 'string' && STAGES.has(record.lastStage)
         ? record.lastStage as StartupStage
         : 'clean-exit',
@@ -184,10 +215,16 @@ export class StartupGuard {
     return { ...this.state }
   }
 
+  private effectiveSandboxFallback(state: StartupState): boolean {
+    if (this.options.forceSandbox) return false
+    return Boolean(this.options.forceNoSandbox || state.disableSandboxFallback)
+  }
+
   beginBoot(): BootDecision {
     if (this.booted) {
       return {
         disableHardwareAcceleration: Boolean(this.options.forceDisableGpu || (!this.options.forceHardwareAcceleration && this.state.disableHardwareAcceleration)),
+        disableSandboxFallback: this.effectiveSandboxFallback(this.state),
         selfHealed: false,
         cachesPurged: [],
         state: this.snapshot(),
@@ -196,6 +233,11 @@ export class StartupGuard {
     this.booted = true
     const timestamp = this.now()
     const previous = this.state
+    const persistedSandboxFallback = this.options.forceSandbox ? false : previous.disableSandboxFallback
+    const sandboxFallbackAttempts = this.options.forceSandbox ? 0 : previous.sandboxFallbackAttempts
+    const disableSandboxFallback = this.options.forceSandbox
+      ? false
+      : Boolean(this.options.forceNoSandbox || persistedSandboxFallback)
 
     if (this.options.forceHardwareAcceleration) {
       this.state = {
@@ -204,11 +246,19 @@ export class StartupGuard {
         gpuCrashCount: 0,
         rendererCrashCount: 0,
         disableHardwareAcceleration: false,
+        disableSandboxFallback: persistedSandboxFallback,
+        sandboxFallbackAttempts,
         lastStage: 'booting',
         updatedAt: timestamp,
       }
       writeState(this.root, this.file, this.state)
-      return { disableHardwareAcceleration: false, selfHealed: false, cachesPurged: [], state: this.snapshot() }
+      return {
+        disableHardwareAcceleration: false,
+        disableSandboxFallback,
+        selfHealed: false,
+        cachesPurged: [],
+        state: this.snapshot(),
+      }
     }
 
     const interrupted = previous.lastStage === 'booting' || previous.lastStage === 'window-created'
@@ -226,6 +276,8 @@ export class StartupGuard {
       gpuCrashCount: previous.gpuCrashCount,
       rendererCrashCount: previous.rendererCrashCount,
       disableHardwareAcceleration,
+      disableSandboxFallback: persistedSandboxFallback,
+      sandboxFallbackAttempts,
       lastStage: 'booting',
       updatedAt: timestamp,
     }
@@ -233,6 +285,7 @@ export class StartupGuard {
 
     return {
       disableHardwareAcceleration,
+      disableSandboxFallback,
       selfHealed,
       cachesPurged,
       state: this.snapshot(),
@@ -271,6 +324,42 @@ export class StartupGuard {
     return this.snapshot()
   }
 
+  /**
+   * Arm at most one automatic `--no-sandbox` fallback relaunch when Windows renderer
+   * sandbox initialization crashes with `0x80000003` before boot completes.
+   */
+  requestSandboxFallbackRelaunch(signal: RendererGoneSignal & { bootCompleted: boolean }): boolean {
+    if (signal.bootCompleted || !isWindowsSandboxInitCrash(signal)) return false
+    if (this.options.forceSandbox || this.options.forceNoSandbox) return false
+    if (this.state.disableSandboxFallback || this.state.sandboxFallbackAttempts >= MAX_SANDBOX_FALLBACK_ATTEMPTS) {
+      return false
+    }
+    this.state = {
+      ...this.state,
+      disableSandboxFallback: true,
+      sandboxFallbackAttempts: Math.min(10, this.state.sandboxFallbackAttempts + 1),
+      lastStage: 'clean-exit',
+      updatedAt: this.now(),
+    }
+    writeState(this.root, this.file, this.state)
+    return true
+  }
+
+  /**
+   * Decide whether a persisted Windows sandbox fallback requires a single process relaunch
+   * with `--no-sandbox` on `process.argv` before Chromium starts child processes.
+   */
+  shouldRelaunchForPersistedSandboxFallback(context: {
+    platform: NodeJS.Platform
+    argv: readonly string[]
+    e2e?: boolean
+  }): boolean {
+    if (context.platform !== 'win32' || context.e2e) return false
+    if (this.options.forceSandbox || this.options.forceNoSandbox) return false
+    if (!this.state.disableSandboxFallback) return false
+    return !context.argv.includes('--no-sandbox')
+  }
+
   markHealthy(): StartupState {
     this.state = {
       ...this.state,
@@ -296,14 +385,19 @@ export class StartupGuard {
   }
 
   /** Used by manual recovery actions before relaunching into software-rendered safe mode. */
-  prepareSafeRestart(): string[] {
+  prepareSafeRestart(options: { disableSandboxFallback?: boolean } = {}): string[] {
     const purged = purgeTransientChromiumCaches(this.root)
+    const disableSandboxFallback = this.options.forceSandbox
+      ? false
+      : Boolean(options.disableSandboxFallback || this.state.disableSandboxFallback)
     this.state = {
       version: 1,
       uncleanBoots: 0,
       gpuCrashCount: 0,
       rendererCrashCount: 0,
       disableHardwareAcceleration: true,
+      disableSandboxFallback,
+      sandboxFallbackAttempts: disableSandboxFallback ? Math.max(1, this.state.sandboxFallbackAttempts) : this.state.sandboxFallbackAttempts,
       lastStage: 'clean-exit',
       updatedAt: this.now(),
     }

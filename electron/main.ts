@@ -86,7 +86,7 @@ import { OnlineUpdateService } from './onlineUpdateService'
 import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
 import { launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
 import { createCrashLogger, type CrashLogger } from './crashLogger'
-import { StartupGuard, purgeTransientChromiumCaches } from './startupGuard'
+import { StartupGuard, buildNoSandboxRelaunchArgs, isWindowsSandboxInitCrash, purgeTransientChromiumCaches } from './startupGuard'
 import onlineUpdateSource from '../packaging/online-update-source.json'
 import frontendBuild from '../packaging/frontend-build.json'
 import appPackage from '../package.json'
@@ -128,17 +128,40 @@ if (primaryInstance) {
     })
   }
 }
+const forceSandbox = app.commandLine.hasSwitch('enable-sandbox')
+const forceNoSandbox = !forceSandbox && (app.commandLine.hasSwitch('no-sandbox') || process.env.STREAM_SYNC_NO_SANDBOX === '1')
 const startupGuard = primaryInstance
   ? new StartupGuard(app.getPath('userData'), {
     forceHardwareAcceleration: app.commandLine.hasSwitch('enable-hardware-acceleration'),
     forceDisableGpu: app.commandLine.hasSwitch('disable-gpu') || process.env.STREAM_SYNC_DISABLE_GPU === '1',
+    forceSandbox,
+    forceNoSandbox,
   })
   : null
+let sandboxFallbackActive = forceNoSandbox
 if (startupGuard) {
   const bootDecision = startupGuard.beginBoot()
   if (bootDecision.disableHardwareAcceleration) {
     app.disableHardwareAcceleration()
     app.commandLine.appendSwitch('disable-accelerated-video-decode')
+  }
+  if (bootDecision.disableSandboxFallback) {
+    sandboxFallbackActive = true
+    app.commandLine.appendSwitch('no-sandbox')
+    // Electron ignores late `--no-sandbox` switches on some platforms unless present in process argv;
+    // when persisted fallback is armed on Windows and argv lacks `--no-sandbox`, relaunch once with it.
+    if (startupGuard.shouldRelaunchForPersistedSandboxFallback({
+      platform: process.platform,
+      argv: process.argv,
+      e2e: process.env.STREAM_SYNC_E2E === '1',
+    })) {
+      startupGuard.markCleanExit()
+      crashLogger.warn('boot-sandbox-fallback-relaunch-cli', undefined, {
+        sandboxFallbackAttempts: bootDecision.state.sandboxFallbackAttempts,
+      })
+      app.relaunch({ args: buildNoSandboxRelaunchArgs(process.argv) })
+      app.exit(0)
+    }
   }
   crashLogger.info('boot-begin', {
     version: appPackage.version,
@@ -147,6 +170,8 @@ if (startupGuard) {
     arch: process.arch,
     packaged: app.isPackaged,
     disableHardwareAcceleration: bootDecision.disableHardwareAcceleration,
+    disableSandboxFallback: bootDecision.disableSandboxFallback,
+    sandboxFallbackAttempts: bootDecision.state.sandboxFallbackAttempts,
     selfHealed: bootDecision.selfHealed,
     cachesPurged: bootDecision.cachesPurged,
     uncleanBoots: bootDecision.state.uncleanBoots,
@@ -157,6 +182,13 @@ if (startupGuard) {
     crashLogger.warn('boot-self-healed', undefined, {
       cachesPurged: bootDecision.cachesPurged,
       disableHardwareAcceleration: bootDecision.disableHardwareAcceleration,
+    })
+  }
+  if (bootDecision.disableSandboxFallback) {
+    crashLogger.warn('boot-sandbox-fallback-active', undefined, {
+      persisted: bootDecision.state.disableSandboxFallback,
+      cliFlag: forceNoSandbox,
+      sandboxFallbackAttempts: bootDecision.state.sandboxFallbackAttempts,
     })
   }
 }
@@ -176,6 +208,8 @@ let quitting = false
 let shutdownComplete = false
 let relaunchAfterQuit = false
 let fatalSessionCrash = false
+let sandboxInitCrashDetected = false
+let relaunchingForSandboxFallback = false
 const lifecycle = new ApplicationLifecycle({
   window: () => window,
   start,
@@ -187,6 +221,7 @@ const lifecycle = new ApplicationLifecycle({
 const reportStartupFailure = createStartupFailureReporter({
   e2e: process.env.STREAM_SYNC_E2E === '1',
   logFilePath: crashLogger.logFilePath || undefined,
+  sandboxCrashDetected: () => sandboxInitCrashDetected || Boolean(startupGuard?.snapshot().disableSandboxFallback),
   logError: error => {
     fatalSessionCrash = true
     crashLogger.error('startup-failure', error)
@@ -207,9 +242,18 @@ const reportStartupFailure = createStartupFailureReporter({
     return response === 0 ? 'safe-restart' : response === 1 ? 'open-logs' : 'exit'
   },
   onSafeRestart: () => {
-    const purged = startupGuard?.prepareSafeRestart() ?? []
-    crashLogger.warn('manual-safe-restart', undefined, { cachesPurged: purged })
-    app.relaunch()
+    const includeSandboxFallback = sandboxInitCrashDetected && !forceSandbox
+    const purged = startupGuard?.prepareSafeRestart({ disableSandboxFallback: includeSandboxFallback }) ?? []
+    const nextDisableSandbox = Boolean(startupGuard?.snapshot().disableSandboxFallback)
+    crashLogger.warn('manual-safe-restart', undefined, {
+      cachesPurged: purged,
+      disableSandboxFallback: nextDisableSandbox,
+    })
+    if (nextDisableSandbox && process.platform === 'win32') {
+      app.relaunch({ args: buildNoSandboxRelaunchArgs(process.argv) })
+    } else {
+      app.relaunch()
+    }
   },
   onOpenLogs: () => {
     if (crashLogger.logFilePath && existsSync(crashLogger.logFilePath)) shell.showItemInFolder(crashLogger.logFilePath)
@@ -1153,9 +1197,38 @@ async function start(): Promise<void> {
   contents.on('will-attach-webview', (event) => event.preventDefault())
   contents.on('render-process-gone', (_event, details) => {
     console.error(`Renderer exited: ${details.reason}, exitCode ${details.exitCode}`)
-    crashLogger.error('render-process-gone', undefined, { reason: details.reason, exitCode: details.exitCode })
-    if (quitting || details.reason === 'clean-exit' || details.reason === 'killed') return
+    const sandboxCrash = isWindowsSandboxInitCrash({
+      platform: process.platform,
+      reason: details.reason,
+      exitCode: details.exitCode,
+    })
+    crashLogger.error('render-process-gone', undefined, {
+      reason: details.reason,
+      exitCode: details.exitCode,
+      bootCompleted,
+      sandboxCrash,
+      sandboxFallbackActive,
+    })
+    if (quitting || relaunchingForSandboxFallback || details.reason === 'clean-exit' || details.reason === 'killed') return
     if (healthyBootTimer) { clearTimeout(healthyBootTimer); healthyBootTimer = undefined }
+    if (sandboxCrash) sandboxInitCrashDetected = true
+    if (!bootCompleted && sandboxCrash && !sandboxFallbackActive && !e2e && startupGuard?.requestSandboxFallbackRelaunch({
+      platform: process.platform,
+      reason: details.reason,
+      exitCode: details.exitCode,
+      bootCompleted,
+    })) {
+      relaunchingForSandboxFallback = true
+      crashLogger.warn('renderer-sandbox-fallback-relaunch', undefined, {
+        reason: details.reason,
+        exitCode: details.exitCode,
+        sandboxFallbackAttempts: startupGuard.snapshot().sandboxFallbackAttempts,
+      })
+      if (!mainWindow.isDestroyed()) mainWindow.hide()
+      app.relaunch({ args: buildNoSandboxRelaunchArgs(process.argv) })
+      app.exit(0)
+      return
+    }
     startupGuard?.recordRendererCrash()
     if (!bootCompleted) return
     const recovery = recoverFrontend()
@@ -1165,7 +1238,7 @@ async function start(): Promise<void> {
       return
     }
     void recovery.catch(() => {
-      if (quitting) return
+      if (quitting || relaunchingForSandboxFallback) return
       if (!mainWindow.isDestroyed()) mainWindow.hide()
       reportStartupFailure(new Error(`渲染进程恢复失败 (${details.reason}, exitCode ${details.exitCode})`))
     })
@@ -1229,11 +1302,12 @@ async function start(): Promise<void> {
   if (frontendUpdates.snapshot().phase === 'trial') frontendBootTimer = setTimeout(() => { void recoverFrontend() }, 30_000)
   try { await mainWindow.loadURL(APP_URL) }
   catch (error) {
-    if (mainWindow.isDestroyed()) return
+    if (relaunchingForSandboxFallback || mainWindow.isDestroyed()) return
     const recovery = recoverFrontend()
     if (recovery) await recovery
     else throw error
   }
+  if (relaunchingForSandboxFallback) return
   bootCompleted = true
   healthyBootTimer = setTimeout(() => {
     healthyBootTimer = undefined
