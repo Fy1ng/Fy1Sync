@@ -167,6 +167,11 @@ export function ManualCookieImportDialog({ request, onClose }: {
       setPreview(result.value)
       setConfirmed(!(platform === 'youtube' && officialYoutube))
       setPhase('preview')
+    } catch {
+      if (live.current) {
+        setError('验证 Cookie 失败，请检查网络后重试')
+        setPhase('input')
+      }
     } finally {
       if (activeRequestIdRef.current === verifyRequestId) activeRequestIdRef.current = null
       pending.current = false
@@ -233,6 +238,11 @@ export function ManualCookieImportDialog({ request, onClose }: {
           setError(result.message)
           setPhase('preview')
         }
+      }
+    } catch {
+      if (live.current) {
+        setError('导入账号失败，请重试')
+        setPhase('preview')
       }
     } finally {
       pending.current = false

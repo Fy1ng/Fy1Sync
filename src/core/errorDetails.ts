@@ -118,6 +118,7 @@ const BASIC_ERROR_CODES = new Set([
   'browser-import-browser-in-use', 'browser-import-uac-cancelled', 'browser-import-cancelled',
   'browser-import-invalid-request', 'browser-import-busy', 'browser-import-preview-expired',
   'browser-import-close-failed',
+  'manual-cookie-too-large', 'manual-cookie-invalid-format', 'manual-cookie-missing-auth', 'manual-cookie-expired',
   // Permission gate (A15)
   'forbidden',
 ])

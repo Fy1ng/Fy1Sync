@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { displayError, errorDetails, ERROR_DETAIL_LIMITS, hasAdditionalErrorDetails } from './errorDetails'
+import { displayError, errorDetails, ERROR_DETAIL_LIMITS, hasAdditionalErrorDetails, isBasicSelfExplanatoryError } from './errorDetails'
 
 describe('local error details', () => {
   it('retains the original exception, network code and cause beside a public summary', () => {
@@ -72,5 +72,13 @@ describe('local error details', () => {
   it('does not count redaction itself as a difference from the visible summary', () => {
     const message = 'Cookie: sid=sample'
     expect(hasAdditionalErrorDetails(errorDetails({ message }), message)).toBe(false)
+  })
+  it.each([
+    'manual-cookie-too-large',
+    'manual-cookie-invalid-format',
+    'manual-cookie-missing-auth',
+    'manual-cookie-expired',
+  ])('treats manual cookie validation error %s as self-explanatory', (code) => {
+    expect(isBasicSelfExplanatoryError({ ok: false, code, message: '手动导入提示' })).toBe(true)
   })
 })

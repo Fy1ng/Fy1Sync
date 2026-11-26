@@ -326,6 +326,72 @@ describe('manual cookie multi-format parser', () => {
       .toThrowError(expect.objectContaining({ code: 'manual-cookie-expired' }))
   })
 
+  it('accepts horizontal tabs and empty semicolon segments in Cookie headers while rejecting empty-only inputs', () => {
+    const withTabs = parseManualCookies('Cookie:\tSESSDATA=tab-sess;\tDedeUserID=42', 'bilibili', NOW)
+    expect(withTabs.format).toBe('header')
+    expect(withTabs.cookies.map(c => [c.name, c.value])).toEqual([
+      ['SESSDATA', 'tab-sess'],
+      ['DedeUserID', '42'],
+    ])
+
+    const bareWithTab = parseManualCookies('SESSDATA=tab-sess;\tDedeUserID=42', 'bilibili', NOW)
+    expect(bareWithTab.format).toBe('header')
+    expect(bareWithTab.cookies.map(c => [c.name, c.value])).toEqual([
+      ['SESSDATA', 'tab-sess'],
+      ['DedeUserID', '42'],
+    ])
+
+    const emptySegments = parseManualCookies(';acf_uid=42;; acf_auth=synthetic-auth;; ', 'douyu', NOW)
+    expect(emptySegments.format).toBe('header')
+    expect(emptySegments.cookies.map(c => [c.name, c.value])).toEqual([
+      ['acf_uid', '42'],
+      ['acf_auth', 'synthetic-auth'],
+    ])
+
+    for (const emptyOnly of [';;;', 'Cookie: ; ;']) {
+      expect(() => parseManualCookies(emptyOnly, 'douyu', NOW))
+        .toThrowError(expect.objectContaining({ code: 'manual-cookie-invalid-format' }))
+    }
+  })
+
+  it('ignores malformed unrelated-domain entries in multi-site JSON/Netscape exports and lets later duplicates supersede earlier ones', () => {
+    const json = parseManualCookies(
+      JSON.stringify([
+        { domain: '.unrelated.example', name: 'weird name', value: 'has;semicolon\nline', path: 'relative', expirationDate: 'bad' },
+        { domain: '.bilibili.com', name: 'DedeUserID', value: '42', path: '/', expirationDate: FUTURE },
+        { domain: '.bilibili.com', name: 'SESSDATA', value: 'older-sess', path: '/', expirationDate: FUTURE },
+        { domain: '.bilibili.com', name: 'SESSDATA', value: 'newer-sess', path: '/', expirationDate: FUTURE },
+        { domain: '.bilibili.com', name: 'SESSDATA', value: 'expired-stale-sess', path: '/', expirationDate: PAST },
+      ]),
+      'bilibili',
+      NOW,
+    )
+    expect(json.format).toBe('json')
+    expect(json.skipped).toBe(3)
+    expect(json.cookies.map(c => [c.name, c.value])).toEqual([
+      ['DedeUserID', '42'],
+      ['SESSDATA', 'newer-sess'],
+    ])
+
+    const netscape = parseManualCookies(
+      [
+        '# Netscape HTTP Cookie File',
+        `.unrelated.example\tINVALID\trelative\tMAYBE\tnot-a-num\tbad name\tval;with;semicolon`,
+        `.bilibili.com\tTRUE\t/\tTRUE\t${FUTURE}\tDedeUserID\t42`,
+        `.bilibili.com\tTRUE\t/\tTRUE\t${FUTURE}\tSESSDATA\told-netscape`,
+        `.bilibili.com\tTRUE\t/\tTRUE\t${FUTURE}\tSESSDATA\tnew-netscape`,
+      ].join('\n'),
+      'bilibili',
+      NOW,
+    )
+    expect(netscape.format).toBe('netscape')
+    expect(netscape.skipped).toBe(2)
+    expect(netscape.cookies.map(c => [c.name, c.value])).toEqual([
+      ['DedeUserID', '42'],
+      ['SESSDATA', 'new-netscape'],
+    ])
+  })
+
   it('strictly rejects control characters, NUL, newlines, semicolon injection, invalid paths, malformed structures, and oversized inputs', () => {
     const secret = 'DO-NOT-LEAK-SECRET'
     const invalidInputs: string[] = [
@@ -337,8 +403,7 @@ describe('manual cookie multi-format parser', () => {
       `acf_uid=42; acf_auth=${secret}\r\nEvil: 1`,
       `acf_uid=42; acf_auth=${secret}\x00tail`,
       `acf_uid=42; acf_auth=${secret}\x07bell`,
-      'acf_uid=42;;acf_auth=abc',
-      ';acf_uid=42; acf_auth=abc',
+      `acf_uid=42; acf_auth=${secret}\tembedded-tab`,
       'acf_uid=42; broken_segment',
       '{not-json',
       '{"foo":"bar"}',

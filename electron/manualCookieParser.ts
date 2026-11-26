@@ -74,9 +74,10 @@ function normalizeSameSite(raw: unknown): BrowserCookie['sameSite'] {
 function detectFormat(text: string): ManualCookieFormat {
   const trimmed = text.trim()
   if (trimmed.startsWith('[') || trimmed.startsWith('{')) return 'json'
-  if (/^#\s*(?:Netscape\s+)?HTTP\s+Cookie\s+File(?:\r?\n|$)/i.test(text)
-    || /^#HttpOnly_/m.test(text)
-    || text.includes('\t')) {
+  if (!/^cookie[ \t]*:/i.test(trimmed)
+    && (/^#\s*(?:Netscape\s+)?HTTP\s+Cookie\s+File(?:\r?\n|$)/i.test(text)
+      || /^#HttpOnly_/m.test(text)
+      || /\t(?:TRUE|FALSE)\t/i.test(text))) {
     return 'netscape'
   }
   return 'header'
@@ -89,26 +90,27 @@ interface ParsedBatch {
 }
 
 function parseHeader(trimmed: string, platform: LoginPlatform): ParsedBatch {
-  if (/[\r\n\t]/.test(trimmed)) throw invalidFormat()
-  const withoutPrefix = trimmed.replace(/^cookie\s*:\s*/i, '')
-  const body = withoutPrefix.replace(/;\s*$/, '')
+  if (/[\r\n]/.test(trimmed)) throw invalidFormat()
+  const body = trimmed.replace(/^cookie[ \t]*:[ \t]*/i, '')
   if (!body) throw invalidFormat()
 
   const cookies: BrowserCookie[] = []
   const seenNames = new Set<string>()
   const domain = DEFAULT_PLATFORM_DOMAIN[platform]
+  let parsedPairs = 0
   let skipped = 0
 
   try {
     for (const rawPart of body.split(';')) {
       const part = rawPart.trim()
-      if (!part) throw invalidFormat()
+      if (!part) continue
       const eq = part.indexOf('=')
       if (eq <= 0) throw invalidFormat()
       const name = part.slice(0, eq).trim()
       const value = part.slice(eq + 1).trim()
       if (!name || name.length > MAX_COOKIE_NAME_LENGTH || !COOKIE_NAME_RE.test(name)) throw invalidFormat()
       if (FIELD_CONTROL_RE.test(value)) throw invalidFormat()
+      parsedPairs++
       if (value.length > MAX_COOKIE_VALUE_LENGTH || NON_PRINTABLE_ASCII_RE.test(value)) {
         skipped++
         continue
@@ -131,6 +133,7 @@ function parseHeader(trimmed: string, platform: LoginPlatform): ParsedBatch {
         value,
       })
     }
+    if (parsedPairs === 0) throw invalidFormat()
     return { cookies, expiredCandidates: [], skipped }
   } catch (error) {
     eraseCookies(cookies)
@@ -148,19 +151,24 @@ function parseJson(trimmed: string, platform: LoginPlatform, now: number): Parse
 
   if (entries.length > MAX_MANUAL_COOKIE_RECORDS) throw new BrowserImportError('manual-cookie-too-large')
 
-  const cookies: BrowserCookie[] = []
+  const cookiesByKey = new Map<string, BrowserCookie>()
   const expiredCandidates: BrowserCookie[] = []
-  const seenKeys = new Set<string>()
   let skipped = 0
 
   try {
     for (const entry of entries) {
       if (!isPlainObject(entry)) throw invalidFormat()
       const rawDomain = entry.domain
+      if (typeof rawDomain !== 'string' || !rawDomain) throw invalidFormat()
+      // Multi-site exports often contain quirky third-party cookies; skip unrelated domains before strict field checks.
+      if (!cookieDomainAllowed(rawDomain, platform)) {
+        skipped++
+        continue
+      }
+
       const name = entry.name
       const value = entry.value
-      if (typeof rawDomain !== 'string' || !rawDomain || PATH_FORBIDDEN_RE.test(rawDomain)) throw invalidFormat()
-      if (typeof name !== 'string' || !name || FIELD_CONTROL_RE.test(name)) throw invalidFormat()
+      if (typeof name !== 'string' || !name || name.length > MAX_COOKIE_NAME_LENGTH || !COOKIE_NAME_RE.test(name)) throw invalidFormat()
       if (typeof value !== 'string' || FIELD_CONTROL_RE.test(value) || value.includes(';')) throw invalidFormat()
 
       const cookiePath = normalizePath(entry.path)
@@ -197,11 +205,6 @@ function parseJson(trimmed: string, platform: LoginPlatform, now: number): Parse
         else expirationDate = floored
       }
 
-      if (!cookieDomainAllowed(rawDomain, platform)) {
-        skipped++
-        continue
-      }
-      if (name.length > MAX_COOKIE_NAME_LENGTH || !COOKIE_NAME_RE.test(name)) throw invalidFormat()
       if (value.length > MAX_COOKIE_VALUE_LENGTH || NON_PRINTABLE_ASCII_RE.test(value)) {
         skipped++
         continue
@@ -224,13 +227,7 @@ function parseJson(trimmed: string, platform: LoginPlatform, now: number): Parse
         })
         continue
       }
-      if (seenKeys.has(dedupeKey)) {
-        skipped++
-        continue
-      }
-      seenKeys.add(dedupeKey)
-      if (cookies.length >= MAX_MANUAL_COOKIE_COUNT) throw new BrowserImportError('manual-cookie-too-large')
-      cookies.push({
+      const nextCookie: BrowserCookie = {
         domain,
         path: cookiePath,
         hostOnly,
@@ -241,11 +238,24 @@ function parseJson(trimmed: string, platform: LoginPlatform, now: number): Parse
         ...(sameSite !== undefined ? { sameSite } : {}),
         name,
         value,
-      })
+      }
+      const existing = cookiesByKey.get(dedupeKey)
+      if (existing) {
+        // For JSON exports, later entries supersede earlier duplicates, matching cookie jar semantics.
+        existing.value = ''
+        skipped++
+        cookiesByKey.set(dedupeKey, nextCookie)
+        continue
+      }
+      if (cookiesByKey.size >= MAX_MANUAL_COOKIE_COUNT) {
+        nextCookie.value = ''
+        throw new BrowserImportError('manual-cookie-too-large')
+      }
+      cookiesByKey.set(dedupeKey, nextCookie)
     }
-    return { cookies, expiredCandidates, skipped }
+    return { cookies: [...cookiesByKey.values()], expiredCandidates, skipped }
   } catch (error) {
-    eraseCookies(cookies)
+    eraseCookies([...cookiesByKey.values()])
     eraseCookies(expiredCandidates)
     throw error
   }
@@ -253,9 +263,8 @@ function parseJson(trimmed: string, platform: LoginPlatform, now: number): Parse
 
 function parseNetscape(text: string, platform: LoginPlatform, now: number): ParsedBatch {
   const hasHeader = /^#\s*(?:Netscape\s+)?HTTP\s+Cookie\s+File(?:\r?\n|$)/i.test(text)
-  const cookies: BrowserCookie[] = []
+  const cookiesByKey = new Map<string, BrowserCookie>()
   const expiredCandidates: BrowserCookie[] = []
-  const seenKeys = new Set<string>()
   let validRecordCount = 0
   let skipped = 0
 
@@ -270,7 +279,16 @@ function parseNetscape(text: string, platform: LoginPlatform, now: number): Pars
       const [rawDomain, rawSubdomains, cookiePath, rawSecure, rawExpiry, name, value] = fields as [
         string, string, string, string, string, string, string,
       ]
-      if (!rawDomain || PATH_FORBIDDEN_RE.test(rawDomain)) throw invalidFormat()
+      if (!rawDomain) throw invalidFormat()
+
+      validRecordCount++
+      if (validRecordCount > MAX_MANUAL_COOKIE_RECORDS) throw new BrowserImportError('manual-cookie-too-large')
+
+      // Skip unrelated domains before strict field checks so third-party cookies never abort multi-site exports.
+      if (!cookieDomainAllowed(rawDomain, platform)) {
+        skipped++
+        continue
+      }
       if (!/^(?:TRUE|FALSE)$/i.test(rawSubdomains) || !/^(?:TRUE|FALSE)$/i.test(rawSecure)) throw invalidFormat()
       if (!cookiePath.startsWith('/') || cookiePath.length > MAX_COOKIE_PATH_LENGTH || PATH_FORBIDDEN_RE.test(cookiePath)) {
         throw invalidFormat()
@@ -278,17 +296,8 @@ function parseNetscape(text: string, platform: LoginPlatform, now: number): Pars
       if (rawExpiry !== '' && !/^\d+(?:\.\d+)?$/.test(rawExpiry)) throw invalidFormat()
       const expires = rawExpiry === '' ? 0 : Math.floor(Number(rawExpiry))
       if (!Number.isSafeInteger(expires) || expires < 0 || expires > MAX_EXPIRY_SECONDS) throw invalidFormat()
-      if (!name || FIELD_CONTROL_RE.test(name)) throw invalidFormat()
+      if (!name || name.length > MAX_COOKIE_NAME_LENGTH || !COOKIE_NAME_RE.test(name)) throw invalidFormat()
       if (FIELD_CONTROL_RE.test(value) || value.includes(';')) throw invalidFormat()
-
-      validRecordCount++
-      if (validRecordCount > MAX_MANUAL_COOKIE_RECORDS) throw new BrowserImportError('manual-cookie-too-large')
-
-      if (!cookieDomainAllowed(rawDomain, platform)) {
-        skipped++
-        continue
-      }
-      if (name.length > MAX_COOKIE_NAME_LENGTH || !COOKIE_NAME_RE.test(name)) throw invalidFormat()
       if (value.length > MAX_COOKIE_VALUE_LENGTH || NON_PRINTABLE_ASCII_RE.test(value)) {
         skipped++
         continue
@@ -315,13 +324,7 @@ function parseNetscape(text: string, platform: LoginPlatform, now: number): Pars
         })
         continue
       }
-      if (seenKeys.has(dedupeKey)) {
-        skipped++
-        continue
-      }
-      seenKeys.add(dedupeKey)
-      if (cookies.length >= MAX_MANUAL_COOKIE_COUNT) throw new BrowserImportError('manual-cookie-too-large')
-      cookies.push({
+      const nextCookie: BrowserCookie = {
         domain,
         path: cookiePath,
         hostOnly,
@@ -331,12 +334,25 @@ function parseNetscape(text: string, platform: LoginPlatform, now: number): Pars
         ...(expires > 0 ? { expirationDate: expires } : {}),
         name,
         value,
-      })
+      }
+      const existing = cookiesByKey.get(dedupeKey)
+      if (existing) {
+        // For Netscape exports, later entries supersede earlier duplicates, matching cookie jar semantics.
+        existing.value = ''
+        skipped++
+        cookiesByKey.set(dedupeKey, nextCookie)
+        continue
+      }
+      if (cookiesByKey.size >= MAX_MANUAL_COOKIE_COUNT) {
+        nextCookie.value = ''
+        throw new BrowserImportError('manual-cookie-too-large')
+      }
+      cookiesByKey.set(dedupeKey, nextCookie)
     }
     if (!hasHeader && validRecordCount === 0) throw invalidFormat()
-    return { cookies, expiredCandidates, skipped }
+    return { cookies: [...cookiesByKey.values()], expiredCandidates, skipped }
   } catch (error) {
-    eraseCookies(cookies)
+    eraseCookies([...cookiesByKey.values()])
     eraseCookies(expiredCandidates)
     throw error
   }

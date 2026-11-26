@@ -315,4 +315,47 @@ describe('manual cookie import dialog', () => {
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('读取所选 Cookie 文件失败')
     expect(apiClient.previewManualCookies).not.toHaveBeenCalled()
   })
+
+  it('recovers cleanly to retryable states when verify or apply rejects unexpectedly', async () => {
+    const candidateId = 'e'.repeat(32)
+    vi.mocked(apiClient.previewManualCookies)
+      .mockRejectedValueOnce(new Error('ipc disconnected'))
+      .mockImplementationOnce(async (args) => ({
+        ok: true,
+        value: {
+          id: args.requestId,
+          platform: 'bilibili',
+          format: 'header',
+          expiresAt: Date.now() + 300_000,
+          account: { id: candidateId, platform: 'bilibili', state: 'ready', username: '重试账号', cookieCount: 2 },
+          skippedCount: 0,
+        },
+      }))
+    vi.mocked(apiClient.importBrowserLogins).mockRejectedValueOnce(new Error('ipc write failed'))
+
+    render(
+      <BrowserLoginImportProvider>
+        <ManualCookieImportButton platform="bilibili" />
+      </BrowserLoginImportProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '导入 Cookie' }))
+    const dialog = await screen.findByRole('dialog', { name: '导入 哔哩哔哩 Cookie' })
+    const textarea = within(dialog).getByLabelText('Cookie 内容') as HTMLTextAreaElement
+
+    fireEvent.change(textarea, { target: { value: 'DedeUserID=42; SESSDATA=abc' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: '验证 Cookie' }))
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('验证 Cookie 失败，请检查网络后重试')
+    expect(within(dialog).getByRole('button', { name: '验证 Cookie' })).toBeEnabled()
+    expect(textarea.value).toBe('DedeUserID=42; SESSDATA=abc')
+
+    // Retry verify succeeds, then apply rejects and returns to preview cleanly.
+    fireEvent.click(within(dialog).getByRole('button', { name: '验证 Cookie' }))
+    await within(dialog).findByText('重试账号')
+    const importBtn = within(dialog).getByRole('button', { name: '导入账号' })
+    expect(importBtn).toBeEnabled()
+    fireEvent.click(importBtn)
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('导入账号失败，请重试')
+    expect(within(dialog).getByRole('button', { name: '导入账号' })).toBeEnabled()
+  })
 })
