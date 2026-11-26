@@ -132,6 +132,9 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
 
   let es = null;
   let activeMode = 'hls';
+  let modeGen = 0;
+  let attachingMse = false;
+  let lastFallbackDetail = '';
   let mseAbort = null;
   let mseObjectUrl = null;
   let mseStarted = false;
@@ -139,11 +142,18 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   let reconnectTimer = null;
 
   function canUseMse(mime) {
-    if (typeof window.MediaSource === 'function' && MediaSource.isTypeSupported(mime)) {
-      return { ctor: window.MediaSource, managed: false };
-    }
-    if (typeof window.ManagedMediaSource === 'function' && ManagedMediaSource.isTypeSupported(mime)) {
-      return { ctor: window.ManagedMediaSource, managed: true };
+    const candidates = [mime, 'video/mp4; codecs="avc1.64002a, mp4a.40.2"', 'video/mp4'];
+    const impls = [];
+    if (typeof window.ManagedMediaSource === 'function') impls.push({ ctor: window.ManagedMediaSource, managed: true, name: 'MMS' });
+    if (typeof window.MediaSource === 'function') impls.push({ ctor: window.MediaSource, managed: false, name: 'MSE' });
+    for (const impl of impls) {
+      for (const candidate of candidates) {
+        try {
+          if (typeof impl.ctor.isTypeSupported === 'function' && impl.ctor.isTypeSupported(candidate)) {
+            return { ...impl, mime: candidate };
+          }
+        } catch {}
+      }
     }
     return null;
   }
@@ -161,22 +171,37 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     modeBtn.textContent = activeMode === 'fmp4' ? '切换为 AirPlay / HLS' : '切换为低延迟模式';
   }
 
-  function startHls(reason) {
+  function startHls(reason, detail) {
+    modeGen += 1;
+    attachingMse = false;
     cleanupMse();
     activeMode = 'hls';
     updateModeLabel();
     video.disableRemotePlayback = false;
+    video.setAttribute('x-webkit-airplay', 'allow');
     video.removeAttribute('src');
     video.src = hlsUrl + (reason === 'reload' ? '?r=' + Date.now() : '');
     video.load();
     video.play().catch(() => {});
-    statusEl.textContent = reason === 'fallback' ? '当前浏览器使用 HLS 兼容模式' : 'HLS 兼容模式（支持 AirPlay）';
+    if (reason === 'fallback') {
+      lastFallbackDetail = detail || '';
+      statusEl.textContent = 'HLS 兼容模式' + (lastFallbackDetail ? '（低延迟回退：' + lastFallbackDetail + '）' : '');
+    } else {
+      lastFallbackDetail = '';
+      statusEl.textContent = 'HLS 兼容模式（支持 AirPlay）';
+    }
   }
 
-  async function startLowLatency() {
+  async function startLowLatency(retryCount = 0) {
+    const gen = ++modeGen;
+    lastFallbackDetail = '';
     cleanupMse();
     activeMode = 'fmp4';
     updateModeLabel();
+    if (typeof window.MediaSource !== 'function' && typeof window.ManagedMediaSource !== 'function') {
+      startHls('fallback', '当前 Safari 未开放 MediaSource（请在地址栏左侧点「大小」→「请求桌面网站」或升级 iPadOS 17.1+）');
+      return;
+    }
     statusEl.textContent = '正在连接低延迟流…';
     const abort = new AbortController();
     mseAbort = abort;
@@ -185,47 +210,65 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     try {
       response = await fetch(mp4Url, { signal: abort.signal, cache: 'no-store' });
     } catch (err) {
-      if (abort.signal.aborted) return;
+      if (abort.signal.aborted || gen !== modeGen) return;
       statusEl.textContent = '低延迟连接中断，正在重试…';
-      reconnectTimer = setTimeout(() => { if (activeMode === 'fmp4') void startLowLatency(); }, 1200);
+      reconnectTimer = setTimeout(() => { if (activeMode === 'fmp4' && gen === modeGen) void startLowLatency(retryCount); }, 1200);
       return;
     }
-    if (abort.signal.aborted) return;
+    if (abort.signal.aborted || gen !== modeGen) return;
+    if (response.status === 503 && retryCount < 2) {
+      statusEl.textContent = '等待低延迟关键帧就绪…';
+      reconnectTimer = setTimeout(() => { if (activeMode === 'fmp4' && gen === modeGen) void startLowLatency(retryCount + 1); }, 1000);
+      return;
+    }
     if (!response.ok || !response.body) {
-      startHls('fallback');
+      startHls('fallback', !response.ok ? 'live.mp4 HTTP ' + response.status : '浏览器不支持 fetch 流式读取');
       return;
     }
-    const mime = response.headers.get('x-cast-mime') || 'video/mp4; codecs="avc1.64002a, mp4a.40.2"';
-    const mseImpl = canUseMse(mime);
+    const serverMime = response.headers.get('x-cast-mime') || 'video/mp4; codecs="avc1.64002a, mp4a.40.2"';
+    const mseImpl = canUseMse(serverMime);
     if (!mseImpl) {
       try { abort.abort(); } catch {}
-      startHls('fallback');
+      startHls('fallback', '不支持编码 ' + serverMime);
       return;
     }
 
-    const ms = new mseImpl.ctor();
-    video.disableRemotePlayback = mseImpl.managed;
-    if (mseImpl.managed && 'srcObject' in video) {
+    attachingMse = true;
+    try {
+      video.pause();
       video.removeAttribute('src');
-      video.srcObject = ms;
-    } else {
-      mseObjectUrl = URL.createObjectURL(ms);
-      video.src = mseObjectUrl;
-    }
+      video.load();
+    } catch {}
 
-    await new Promise(resolve => {
-      if (ms.readyState === 'open') resolve();
-      else ms.addEventListener('sourceopen', resolve, { once: true });
+    const ms = new mseImpl.ctor();
+    video.disableRemotePlayback = true;
+    video.removeAttribute('x-webkit-airplay');
+    mseObjectUrl = URL.createObjectURL(ms);
+    video.src = mseObjectUrl;
+    video.load();
+
+    const opened = await new Promise(resolve => {
+      if (ms.readyState === 'open') { resolve(true); return; }
+      const timer = setTimeout(() => resolve(false), 5000);
+      const onOpen = () => { clearTimeout(timer); resolve(true); };
+      ms.addEventListener('sourceopen', onOpen, { once: true });
+      abort.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(false); }, { once: true });
     });
-    if (abort.signal.aborted || ms.readyState !== 'open') return;
+    attachingMse = false;
+    if (abort.signal.aborted || gen !== modeGen) return;
+    if (!opened || ms.readyState !== 'open') {
+      try { abort.abort(); } catch {}
+      startHls('fallback', mseImpl.name + ' sourceopen 超时');
+      return;
+    }
 
     let sb;
     try {
-      sb = ms.addSourceBuffer(mime);
+      sb = ms.addSourceBuffer(mseImpl.mime);
       try { sb.mode = 'segments'; } catch {}
-    } catch {
+    } catch (err) {
       try { abort.abort(); } catch {}
-      startHls('fallback');
+      startHls('fallback', 'addSourceBuffer 失败 (' + (err && err.message ? err.message : mseImpl.mime) + ')');
       return;
     }
 
@@ -404,7 +447,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
         try { video.currentTime = Math.max(video.buffered.start(0), end - 0.45); } catch {}
       }
     } else if (activeMode === 'hls') {
-      statusEl.textContent = 'HLS 播放中';
+      statusEl.textContent = lastFallbackDetail ? ('HLS 播放中（低延迟回退：' + lastFallbackDetail + '）') : 'HLS 播放中';
     }
     sendTelemetry();
   });
@@ -464,15 +507,17 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   });
 
   video.addEventListener('error', () => {
-    if (activeMode === 'fmp4') startHls('fallback');
-    else statusEl.textContent = '播放受阻，可点击「追回最新直播」或复制地址到支持 HLS 的播放器。';
+    if (attachingMse) return;
+    if (activeMode === 'fmp4') {
+      const err = video.error;
+      const detail = err ? ('播放器错误 code=' + err.code + (err.message ? ' ' + err.message : '')) : '播放器错误';
+      startHls('fallback', detail);
+    } else {
+      statusEl.textContent = '播放受阻，可点击「追回最新直播」或复制地址到支持 HLS 的播放器。';
+    }
   });
 
-  if (typeof window.MediaSource === 'function' || typeof window.ManagedMediaSource === 'function') {
-    void startLowLatency();
-  } else {
-    startHls('fallback');
-  }
+  void startLowLatency();
 })();
 </script>
 </body>
@@ -788,7 +833,7 @@ export class CastServer {
       const abort = new AbortController()
       req.once('close', () => abort.abort())
       res.once('close', () => abort.abort())
-      if (!fmp4 || !(await fmp4.waitUntilReady(abort.signal, 4_000))) {
+      if (!fmp4 || !(await fmp4.waitUntilReady(abort.signal, 8_000))) {
         if (!res.headersSent) {
           res.writeHead(503, { ...commonHeaders, 'retry-after': '1' })
           res.end()

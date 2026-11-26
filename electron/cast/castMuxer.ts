@@ -161,6 +161,7 @@ export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
       ...(dual ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0', '-map', '0:a:0?']),
       '-c', 'copy', '-sn', '-dn',
       '-thread_queue_size', '512',
+      ...(spec.videoCodec === 'hevc' ? ['-tag:v', 'hvc1'] : []),
       ...(spec.audioContainer === 'mpegts' ? ['-bsf:a', 'aac_adtstoasc'] : []),
       '-f', 'mp4',
       '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
