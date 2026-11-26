@@ -104,7 +104,14 @@ export function PlatformAccount({ platform }: { platform: 'bilibili' | 'huya' })
           <button type="button" className="btn-solid small" disabled={busy} onClick={() => void act(false)}>{account?.loggedIn ? '重新登录' : '登录'}</button>
         </span>
       </div>
-      <p className="muted">登录后需重新载入直播间，才能使用账号画质</p>
+      <p className="muted">
+        {platform === 'bilibili'
+          ? '登录后需重新载入直播间，才能使用账号画质；同时支持在哔哩哔哩直播间发送普通文字弹幕'
+          : '登录后需重新载入直播间，才能使用账号画质'}
+      </p>
+      {platform === 'bilibili' && account?.loggedIn && account.canSend === false && account.missingCredentialFields?.includes('bili_jct') && (
+        <p className="muted" role="status">当前哔哩哔哩登录缺少发弹幕凭据（bili_jct），画质不受影响；如需发送弹幕请点击「重新登录」</p>
+      )}
       {message && <p className="muted" role="status">{message}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}

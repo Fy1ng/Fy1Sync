@@ -2291,8 +2291,28 @@ body,
   color: var(--drift);
 }
 
-.studio .say-note[data-state='succeeded'] {
+.studio .say-note[data-state='succeeded'],
+.studio .say-note[data-state='accepted'] {
   color: var(--lock);
+}
+
+.studio .say-reply {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--ash);
+  background: rgb(255 255 255 / 6%);
+  border-radius: 8px;
+}
+
+.studio .say-reply-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---------- sheets: settings, Douyu ---------- */

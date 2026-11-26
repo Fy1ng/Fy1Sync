@@ -99,6 +99,26 @@ describe('app origin and document boundary', async () => {
     expect(f.service.invoke).not.toHaveBeenCalled()
     f.installed.dispose()
   })
+  it('enforces the shared main-window connected-room guard for sendPlatformMessage on Bilibili rooms', async () => {
+    const extra = windowFixture(2)
+    const resolveBilibiliRoom = vi.fn(async (room: string) => room === '6' ? '600001' : room)
+    const f = fixture({ extraContents: [extra], allowMethod: () => true, allowRoom: () => true, resolveBilibiliRoom })
+    const input = { room: 'bilibili:600001', expectedUid: '42001', text: '测试弹幕' }
+    expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ code: 'room-not-subscribed' })
+    expect(await f.call('invoke', 'sendPlatformMessage', { ...input, room: 'huya:123' })).toMatchObject({ code: 'invalid-arguments' })
+    await f.callFrom(extra, 'subscribe', 'bilibili:6', '1')
+    expect(await f.callFrom(extra, 'invoke', 'sendPlatformMessage', input)).toMatchObject({ code: 'room-not-subscribed' })
+    await f.call('subscribe', 'bilibili:6', '2')
+    expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ ok: true })
+    const context = vi.mocked(f.service.invoke).mock.calls[0]![2]!
+    expect(context.isCurrent?.()).toBe(true)
+    vi.spyOn(f.service.relay, 'stateOf').mockReturnValueOnce('reconnecting')
+    expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ code: 'room-not-subscribed' })
+    await f.call('subscribe', 'bilibili:600002', '3')
+    expect(context.isCurrent?.()).toBe(false)
+    expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ code: 'room-not-subscribed' })
+    f.installed.dispose()
+  })
   it('releases playback observations on main-frame navigation and registered-window destruction', () => {
     const released = vi.fn()
     const f = fixture({ onWindowReleased: released })

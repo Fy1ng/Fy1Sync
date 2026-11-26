@@ -2,6 +2,7 @@ import type { BrowserWindow, IpcMain, IpcMainInvokeEvent, WebContents } from 'el
 import type { DesktopService } from '../server/api'
 import { parseDouyuRoom } from '../server/platforms'
 import { danmakuRoom, isReadOnlyDanmakuRoom } from '../server/danmaku/types'
+import { bilibiliMessageRoom } from '../src/core/bilibiliMessage'
 import type { FeatureEvent } from './featureContracts'
 import { isAppDocument } from './security'
 import { invokeWindowMethod } from './windowControls'
@@ -143,21 +144,42 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     }
     const generation = owner.generation
     const current = () => sender(event) === owner && owner.generation === generation && allowMethod(owner, method, args)
-    if (method === 'sendDouyinMessage') {
+    if (method === 'sendDouyinMessage' || method === 'sendPlatformMessage') {
+      const isDouyin = method === 'sendDouyinMessage'
       const field = args && typeof args === 'object' && !Array.isArray(args)
         ? Object.getOwnPropertyDescriptor(args, 'room') : undefined
       const room = field && 'value' in field ? field.value : undefined
-      if (typeof room !== 'string' || !/^douyin:[1-9]\d{0,19}$/.test(room)) return { ok:false, code:'invalid-arguments', message:'抖音发送房间无效' }
-      const selected = [...subscriptions.entries()].filter(([,entry]) => entry.owner === owner).at(-1)
+      const validRoom = isDouyin
+        ? typeof room === 'string' && /^douyin:[1-9]\d{0,19}$/.test(room)
+        : bilibiliMessageRoom(room)
+      if (!validRoom) {
+        return { ok: false, code: 'invalid-arguments', message: isDouyin ? '抖音发送房间无效' : '发送房间参数无效' }
+      }
+      const selected = [...subscriptions.entries()].filter(([, entry]) => entry.owner === owner).at(-1)
       const canSend = () => current() && owner.contents === contents && allowRoom(owner, room)
         && !!selected && subscriptions.get(selected[0]) === selected[1] && selected[1].room === room
-        && [...subscriptions.entries()].filter(([,entry]) => entry.owner === owner).at(-1)?.[0] === selected[0]
+        && [...subscriptions.entries()].filter(([, entry]) => entry.owner === owner).at(-1)?.[0] === selected[0]
         && service.relay.stateOf(room) === 'connected'
-      if (!canSend()) return { ok:false, code:'room-not-subscribed', message:'请先在当前窗口连接目标抖音房间' }
+      if (!canSend()) {
+        return {
+          ok: false,
+          code: 'room-not-subscribed',
+          message: isDouyin ? '请先在当前窗口连接目标抖音房间' : '请先在当前窗口连接目标直播间',
+        }
+      }
       try {
-        const result = await service.invoke(method, args, Object.freeze({ senderId:owner.contents.id, isCurrent:canSend }))
+        const result = await service.invoke(method, args, Object.freeze({ senderId: owner.contents.id, isCurrent: canSend }))
         return current() ? result : denied()
-      } catch (error) { return { ok:false, code:'internal-error', message:'抖音发送结果无法确认，请在官方房间核对。本次不会自动重发。', detail: diagnosticDetails(error) } }
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'internal-error',
+          message: isDouyin
+            ? '抖音发送结果无法确认，请在官方房间核对。本次不会自动重发。'
+            : '弹幕发送结果无法确认，请在官方直播间核对。本次不会自动重发。',
+          detail: diagnosticDetails(error),
+        }
+      }
     }
     if (method === 'reconnectDanmaku') {
       const field = args && typeof args === 'object' && !Array.isArray(args) && Reflect.ownKeys(args).length === 1

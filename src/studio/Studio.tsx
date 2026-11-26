@@ -22,6 +22,7 @@ import { CameraFraming } from './CameraFraming'
 import { CaptureControls } from './capture/Capture'
 import { ChatDrawer } from './ChatDrawer'
 import { ComposerProvider } from './composer'
+import { PlatformComposerProvider } from './platformComposerContext'
 import { DanmakuActionsProvider } from './danmakuActions'
 import { DanmakuPanel } from './DanmakuPanel'
 import { DanmakuStage } from './DanmakuStage'
@@ -56,7 +57,9 @@ export function Studio(): React.ReactNode {
   return (
     <SourceLoaderProvider onOpenSettings={setSettingsAt}>
       <ComposerProvider>
-        <StudioView settingsAt={settingsAt} setSettingsAt={setSettingsAt} />
+        <PlatformComposerProvider>
+          <StudioView settingsAt={settingsAt} setSettingsAt={setSettingsAt} />
+        </PlatformComposerProvider>
       </ComposerProvider>
     </SourceLoaderProvider>
   )
