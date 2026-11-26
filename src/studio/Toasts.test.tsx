@@ -1,7 +1,17 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { Notice } from '../app/session'
 import { Toasts } from './Toasts'
+
+function matchingRules(relativePath: string, matcher: (selector: string) => boolean): string {
+  const css = readFileSync(join(process.cwd(), relativePath), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+  return [...css.matchAll(/[^{}]*\{[^{}]*\}/g)]
+    .map(match => match[0])
+    .filter(rule => matcher(rule.split('{')[0]!))
+    .join('\n')
+}
 
 const state = vi.hoisted(() => ({ notices: [] as Notice[], session: { dismissNotice: vi.fn() } }))
 vi.mock('../app/SessionContext', () => ({ useSession: () => state.session, useSessionSnapshot: () => state }))
@@ -36,5 +46,30 @@ describe('error notifications', () => {
     expect(buttons).toHaveLength(3)
     fireEvent.click(buttons[0]!)
     expect(screen.getByRole('region', { name: '原始错误信息' }).textContent).toContain('504')
+  })
+  it('scopes fixed toast button sizing to the dismiss button so raw-error toggles keep text width', () => {
+    const style = document.createElement('style')
+    style.textContent = [
+      matchingRules('src/ui/errorDetails.css', selector => selector.includes('.error-details')),
+      matchingRules('src/studio/studio.css', selector => selector.includes('.toast')),
+    ].join('\n')
+    document.head.append(style)
+    try {
+      state.notices = [{ id: 1, kind: 'error', text: '读取失败', at: 1, detail: { status: 503 } }]
+      render(<div className="studio"><Toasts /></div>)
+      const dismiss = screen.getByRole('button', { name: '关闭提示' })
+      const toggle = screen.getByRole('button', { name: '查看原始错误' })
+      expect(dismiss).toHaveClass('toast-dismiss')
+      expect(getComputedStyle(dismiss).width).toBe('22px')
+      expect(getComputedStyle(dismiss).height).toBe('22px')
+      expect(getComputedStyle(dismiss).flex).toBe('0 0 auto')
+      expect(toggle).toHaveClass('error-details-toggle')
+      expect(toggle).not.toHaveClass('toast-dismiss')
+      expect(getComputedStyle(toggle).width).not.toBe('22px')
+      expect(getComputedStyle(toggle).height).not.toBe('22px')
+      expect(getComputedStyle(toggle).whiteSpace).toBe('nowrap')
+    } finally {
+      style.remove()
+    }
   })
 })

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { StrictMode } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -236,5 +238,54 @@ describe('QualityMenu and dock quality feedback', () => {
 
     act(() => { vi.advanceTimersByTime(4_000) })
     expect(theater).toHaveAttribute('data-chrome', 'off')
+  })
+
+  it('keeps quality button labels single-line and lets folded dock controls wrap cleanly', async () => {
+    const css = readFileSync(join(process.cwd(), 'src/studio/studio.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+    const style = document.createElement('style')
+    style.textContent = [...css.matchAll(/[^{}]*\{[^{}]*\}/g)]
+      .map(match => match[0])
+      .filter(rule => {
+        const selector = rule.split('{')[0]!
+        return selector.includes('.quality-pair') || selector.includes('.quality-btn') || selector.includes('.dock-right')
+      })
+      .join('\n')
+    document.head.append(style)
+    try {
+      const session = makeSession()
+      await session.loadSource('official', {
+        kind: 'hls',
+        url: 'app://app/buffer/official/index.m3u8',
+        input: '6829849',
+        label: '斗鱼 6829849',
+        loop: false,
+        viaProxy: false,
+        platform: 'douyu',
+        sourceQuality: '0',
+        sourceQualities: [{ id: '0', label: '原画1080P60' }, { id: '4', label: '蓝光4M' }],
+      })
+      session.flush()
+      const { container } = render(
+        <StrictMode>
+          <SessionProvider session={session}>
+            <div className="studio">
+              <div className="dock-row" data-fold="three">
+                <div className="dock-right">
+                  <QualityMenu />
+                </div>
+              </div>
+            </div>
+          </SessionProvider>
+        </StrictMode>,
+      )
+      const dockRight = container.querySelector('.dock-right')!
+      const pair = container.querySelector('.quality-pair')!
+      const button = screen.getByRole('button', { name: '画面清晰度' })
+      expect(getComputedStyle(dockRight).flexWrap).toBe('wrap')
+      expect(getComputedStyle(pair).flex).toBe('0 0 auto')
+      expect(getComputedStyle(button).whiteSpace).toBe('nowrap')
+    } finally {
+      style.remove()
+    }
   })
 })
