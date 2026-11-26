@@ -22,6 +22,7 @@ import {
   type CastCompatibility,
   type CastInputContainer,
 } from './castProbe'
+import { Fmp4Broadcaster } from './fmp4Broadcaster'
 
 export interface CastBufferSource {
   snapshot(role: Role): BufferRoleSnapshot | null
@@ -73,6 +74,8 @@ export interface CastMuxerOptions {
   startWithDiscontinuity?: boolean
   /** Retain directory on stop (caller deletes after grace period so in-flight HTTP fetches finish). */
   keepDirectoryOnStop?: boolean
+  /** Enable simultaneous low-latency 0.5s fragmented MP4 stream on stdout (`pipe:1`). Default true. */
+  enableFmp4Stream?: boolean
   retainSeconds?: number
   deleteGraceMs?: number
   pollIntervalMs?: number
@@ -96,6 +99,7 @@ export interface CastFfmpegArgsSpec {
   outputContainer: CastInputContainer
   outputDir: string
   runId: number
+  enableFmp4Stream?: boolean
 }
 
 const RAW_MANIFEST_SEGMENTS = 1024
@@ -152,6 +156,18 @@ export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
     '-hls_segment_filename', path.posix.join(dir, `segment_${spec.runId}_%09d.${fmp4Out ? 'm4s' : 'ts'}`),
     path.posix.join(dir, `raw_${spec.runId}.m3u8`),
   )
+  if (spec.enableFmp4Stream) {
+    args.push(
+      ...(dual ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0', '-map', '0:a:0?']),
+      '-c', 'copy', '-sn', '-dn',
+      '-thread_queue_size', '512',
+      ...(spec.audioContainer === 'mpegts' ? ['-bsf:a', 'aac_adtstoasc'] : []),
+      '-f', 'mp4',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-frag_duration', '500000',
+      'pipe:1',
+    )
+  }
   return args
 }
 
@@ -196,10 +212,12 @@ function writeWithBackpressure(stream: Writable, chunk: Buffer, signal: AbortSig
 export class CastMuxer {
   readonly muxId = randomUUID()
   readonly directory: string
+  readonly fmp4 = new Fmp4Broadcaster()
   private readonly videoRole: Role
   private readonly audioRole: Role
   private readonly runId: number
   private readonly startWithDiscontinuity: boolean
+  private readonly enableFmp4Stream: boolean
   private readonly retainSeconds: number
   private readonly deleteGraceMs: number
   private readonly pollIntervalMs: number
@@ -232,6 +250,7 @@ export class CastMuxer {
     this.audioRole = options.audioRole ?? 'commentary'
     this.runId = options.runId ?? 0
     this.startWithDiscontinuity = options.startWithDiscontinuity ?? false
+    this.enableFmp4Stream = options.enableFmp4Stream ?? true
     this.nextSequence = options.initialMediaSequence ?? 0
     this.removedDiscontinuities = options.initialDiscontinuitySequence ?? 0
     this.retainSeconds = options.retainSeconds ?? 12
@@ -310,6 +329,7 @@ export class CastMuxer {
       outputContainer: this.outputContainerValue,
       outputDir: this.directory,
       runId: this.runId,
+      enableFmp4Stream: this.enableFmp4Stream,
     })
 
     const child: BufferChild = (this.options.spawn ?? spawn)(tool, args, {
@@ -317,9 +337,15 @@ export class CastMuxer {
       windowsHide: true,
       detached: process.platform !== 'win32',
       env: cleanProxyEnvironment(process.env),
-      stdio: ['pipe', 'ignore', 'pipe', ...(dual && this.transportHandle?.extraPipe ? ['pipe' as const] : [])],
+      stdio: ['pipe', this.enableFmp4Stream ? 'pipe' : 'ignore', 'pipe', ...(dual && this.transportHandle?.extraPipe ? ['pipe' as const] : [])],
     })
     this.child = child
+    if (this.enableFmp4Stream) {
+      child.stdout?.on('data', chunk => {
+        if (this.stopped) return
+        this.fmp4.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      })
+    }
     let stderrTail = ''
     child.stderr?.on?.('data', chunk => {
       stderrTail = (stderrTail + String(chunk)).slice(-2048)
@@ -445,6 +471,7 @@ export class CastMuxer {
       this.unsubscribeSnapshots = undefined
       this.wakeSegmentWaiters()
       this.wakeOutputWaiters()
+      this.fmp4.close()
       this.transportHandle?.close()
       if (this.child && !this.childExited) {
         await (this.options.killTree ?? killProcessTree)(this.child).catch(() => {})

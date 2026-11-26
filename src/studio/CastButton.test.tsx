@@ -65,6 +65,7 @@ describe('CastButton', () => {
         baseUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef',
         hlsUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/index.m3u8',
         tsUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/live.ts',
+        mp4Url: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/live.mp4',
         watchUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/watch',
         bindAddress: '192.168.1.23',
         port: 54321,

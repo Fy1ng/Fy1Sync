@@ -11,6 +11,7 @@ export interface CastServerEndpoints {
   baseUrl: string
   hlsUrl: string
   tsUrl: string | null
+  mp4Url: string
   watchUrl: string
   bindAddress: string
   port: number
@@ -18,8 +19,9 @@ export interface CastServerEndpoints {
 
 export interface CastClientTelemetry {
   clientIp: string
-  /** Seconds behind CastMuxer's published live tail that the client is currently playing. */
+  /** Seconds behind the active stream's live tail that the client is currently playing. */
   edgeLagSeconds: number
+  mode: 'fmp4' | 'hls'
   state: 'playing' | 'paused' | 'buffering'
   receivedAt: number
 }
@@ -105,38 +107,240 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   <span class="badge">仅当前局域网会话有效</span>
 </header>
 <main>
-  <video id="player" controls playsinline webkit-playsinline x-webkit-airplay="allow" autoplay preload="auto" src="${hlsRelativePath}"></video>
+  <video id="player" controls playsinline webkit-playsinline x-webkit-airplay="allow" autoplay preload="auto"></video>
   <div class="actions">
+    <button id="modeBtn" type="button">切换为 AirPlay / HLS</button>
     <button id="airplay" class="primary" type="button" hidden>隔空播放 (AirPlay)</button>
     <button id="reload" type="button">追回最新直播</button>
     <button id="copy" type="button">复制 HLS 地址</button>
   </div>
-  <div id="status" class="status"></div>
-  <p class="hint">在 iPhone / iPad 的 Safari 中可直接播放，并可通过播放器或上方「隔空播放」尝试投送到 Apple TV（AirPlay 接力效果需以实际 tvOS 设备为准）。页面会实时向电脑汇报在线状态与播放进度，方便电脑端同步画面与弹幕。</p>
+  <div id="status" class="status">正在连接低延迟流…</div>
+  <p class="hint">iPad / 桌面浏览器默认使用 0.5s 分片 MP4 低延迟直推（本地硬解）；如需隔空播放到 Apple TV，点击「隔空播放」会自动切换至原生 HLS 模式。</p>
 </main>
 <script>
 (() => {
   const video = document.getElementById('player');
+  const modeBtn = document.getElementById('modeBtn');
   const airplayBtn = document.getElementById('airplay');
   const reloadBtn = document.getElementById('reload');
   const copyBtn = document.getElementById('copy');
   const statusEl = document.getElementById('status');
   const hlsUrl = new URL('${hlsRelativePath}', location.href).href;
+  const mp4Url = new URL('./live.mp4', location.href).href;
   const telemetryUrl = new URL('./telemetry', location.href).href;
   const eventsUrl = new URL('./events', location.href).href;
+
   let es = null;
+  let activeMode = 'hls';
+  let mseAbort = null;
+  let mseObjectUrl = null;
+  let mseStarted = false;
+  let userPaused = false;
+  let reconnectTimer = null;
+
+  function canUseMse(mime) {
+    if (typeof window.MediaSource === 'function' && MediaSource.isTypeSupported(mime)) {
+      return { ctor: window.MediaSource, managed: false };
+    }
+    if (typeof window.ManagedMediaSource === 'function' && ManagedMediaSource.isTypeSupported(mime)) {
+      return { ctor: window.ManagedMediaSource, managed: true };
+    }
+    return null;
+  }
+
+  function cleanupMse() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (mseAbort) { try { mseAbort.abort(); } catch {} mseAbort = null; }
+    try { video.srcObject = null; } catch {}
+    if (mseObjectUrl) { try { URL.revokeObjectURL(mseObjectUrl); } catch {} mseObjectUrl = null; }
+    mseStarted = false;
+    video.playbackRate = 1;
+  }
+
+  function updateModeLabel() {
+    modeBtn.textContent = activeMode === 'fmp4' ? '切换为 AirPlay / HLS' : '切换为低延迟模式';
+  }
+
+  function startHls(reason) {
+    cleanupMse();
+    activeMode = 'hls';
+    updateModeLabel();
+    video.disableRemotePlayback = false;
+    video.removeAttribute('src');
+    video.src = hlsUrl + (reason === 'reload' ? '?r=' + Date.now() : '');
+    video.load();
+    video.play().catch(() => {});
+    statusEl.textContent = reason === 'fallback' ? '当前浏览器使用 HLS 兼容模式' : 'HLS 兼容模式（支持 AirPlay）';
+  }
+
+  async function startLowLatency() {
+    cleanupMse();
+    activeMode = 'fmp4';
+    updateModeLabel();
+    statusEl.textContent = '正在连接低延迟流…';
+    const abort = new AbortController();
+    mseAbort = abort;
+
+    let response;
+    try {
+      response = await fetch(mp4Url, { signal: abort.signal, cache: 'no-store' });
+    } catch (err) {
+      if (abort.signal.aborted) return;
+      statusEl.textContent = '低延迟连接中断，正在重试…';
+      reconnectTimer = setTimeout(() => { if (activeMode === 'fmp4') void startLowLatency(); }, 1200);
+      return;
+    }
+    if (abort.signal.aborted) return;
+    if (!response.ok || !response.body) {
+      startHls('fallback');
+      return;
+    }
+    const mime = response.headers.get('x-cast-mime') || 'video/mp4; codecs="avc1.64002a, mp4a.40.2"';
+    const mseImpl = canUseMse(mime);
+    if (!mseImpl) {
+      try { abort.abort(); } catch {}
+      startHls('fallback');
+      return;
+    }
+
+    const ms = new mseImpl.ctor();
+    video.disableRemotePlayback = mseImpl.managed;
+    if (mseImpl.managed && 'srcObject' in video) {
+      video.removeAttribute('src');
+      video.srcObject = ms;
+    } else {
+      mseObjectUrl = URL.createObjectURL(ms);
+      video.src = mseObjectUrl;
+    }
+
+    await new Promise(resolve => {
+      if (ms.readyState === 'open') resolve();
+      else ms.addEventListener('sourceopen', resolve, { once: true });
+    });
+    if (abort.signal.aborted || ms.readyState !== 'open') return;
+
+    let sb;
+    try {
+      sb = ms.addSourceBuffer(mime);
+      try { sb.mode = 'segments'; } catch {}
+    } catch {
+      try { abort.abort(); } catch {}
+      startHls('fallback');
+      return;
+    }
+
+    const queue = [];
+    let trimming = false;
+    const drain = () => {
+      if (abort.signal.aborted || sb.updating || ms.readyState !== 'open') return;
+      if (video.buffered.length > 0 && !trimming) {
+        const start = video.buffered.start(0);
+        const end = video.buffered.end(video.buffered.length - 1);
+        if (video.currentTime - start > 14 && end - start > 18) {
+          try {
+            trimming = true;
+            sb.remove(start, Math.max(start + 0.5, video.currentTime - 6));
+            return;
+          } catch { trimming = false; }
+        }
+      }
+      if (queue.length === 0) return;
+      // Merge small pending chunks to minimize appendBuffer calls.
+      let chunk = queue.shift();
+      if (queue.length > 0) {
+        let total = chunk.byteLength;
+        const batch = [chunk];
+        while (queue.length > 0 && total < 512 * 1024) {
+          const next = queue.shift();
+          batch.push(next);
+          total += next.byteLength;
+        }
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const item of batch) { merged.set(item, offset); offset += item.byteLength; }
+        chunk = merged;
+      }
+      try {
+        sb.appendBuffer(chunk);
+      } catch (err) {
+        if (err && err.name === 'QuotaExceededError' && video.buffered.length > 0) {
+          queue.unshift(chunk);
+          try {
+            const start = video.buffered.start(0);
+            sb.remove(start, Math.max(start + 1, video.currentTime - 2));
+          } catch {}
+        }
+      }
+    };
+
+    sb.addEventListener('updateend', () => {
+      trimming = false;
+      if (!mseStarted && video.buffered.length > 0) {
+        const start = video.buffered.start(0);
+        const end = video.buffered.end(video.buffered.length - 1);
+        if (end - start >= 0.25) {
+          mseStarted = true;
+          try { video.currentTime = Math.max(start, end - 0.45); } catch {}
+          if (!userPaused) video.play().catch(() => { statusEl.textContent = '低延迟流已就绪，请点画面播放'; });
+        }
+      }
+      drain();
+    });
+
+    const reader = response.body.getReader();
+    try {
+      while (!abort.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          queue.push(value);
+          if (queue.length > 160) {
+            // Decoder stalled behind live edge; reconnect cleanly on next keyframe instead of slicing raw MP4 bytes.
+            break;
+          }
+          drain();
+        }
+      }
+    } catch {}
+    if (!abort.signal.aborted && activeMode === 'fmp4') {
+      statusEl.textContent = '流已重建，正在重新连接低延迟流…';
+      reconnectTimer = setTimeout(() => { if (activeMode === 'fmp4') void startLowLatency(); }, 700);
+    }
+  }
 
   function connectEvents() {
     if (typeof EventSource !== 'function') return;
     try {
       es = new EventSource(eventsUrl);
+      es.addEventListener('reload', () => {
+        if (activeMode === 'fmp4') void startLowLatency();
+        else startHls('reload');
+      });
     } catch {}
   }
   connectEvents();
 
+  // Low-latency live-edge pacer for fMP4 MSE mode.
+  setInterval(() => {
+    if (activeMode !== 'fmp4' || video.paused || video.buffered.length === 0) return;
+    const start = video.buffered.start(0);
+    const end = video.buffered.end(video.buffered.length - 1);
+    const lag = end - video.currentTime;
+    if (!Number.isFinite(lag)) return;
+    if (lag > 2.8) {
+      try { video.currentTime = Math.max(start, end - 0.55); } catch {}
+      video.playbackRate = 1;
+    } else if (lag > 1.2) {
+      video.playbackRate = 1.06;
+    } else if (lag < 0.7) {
+      video.playbackRate = 1;
+    }
+    statusEl.textContent = '低延迟播放中 · 缓冲 ' + Math.max(0, lag).toFixed(1) + 's';
+  }, 400);
+
   function readTelemetry() {
     let pdtMs = null;
-    if (typeof video.getStartDate === 'function') {
+    if (activeMode === 'hls' && typeof video.getStartDate === 'function') {
       try {
         const start = video.getStartDate();
         if (start && Number.isFinite(start.getTime()) && Number.isFinite(video.currentTime)) {
@@ -146,13 +350,14 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     }
     let seekableLagSeconds = null;
     try {
-      if (video.seekable && video.seekable.length > 0 && Number.isFinite(video.currentTime)) {
-        const end = video.seekable.end(video.seekable.length - 1);
+      const ranges = activeMode === 'fmp4' ? video.buffered : video.seekable;
+      if (ranges && ranges.length > 0 && Number.isFinite(video.currentTime)) {
+        const end = ranges.end(ranges.length - 1);
         if (Number.isFinite(end)) seekableLagSeconds = Math.max(0, end - video.currentTime);
       }
     } catch {}
     const state = video.paused ? 'paused' : (video.readyState < 3 ? 'buffering' : 'playing');
-    return { state, pdtMs, seekableLagSeconds };
+    return { mode: activeMode, state, pdtMs, seekableLagSeconds };
   }
 
   function sendTelemetry() {
@@ -167,6 +372,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   }
 
   function sendBye() {
+    cleanupMse();
     try { if (es) { es.close(); es = null; } } catch {}
     try {
       if (navigator.sendBeacon) {
@@ -178,22 +384,61 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   window.addEventListener('pagehide', sendBye);
   window.addEventListener('beforeunload', sendBye);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !es) connectEvents();
+    if (document.visibilityState === 'visible') {
+      if (!es) connectEvents();
+      if (activeMode === 'fmp4' && video.buffered.length > 0) {
+        const end = video.buffered.end(video.buffered.length - 1);
+        if (end - video.currentTime > 2.5) {
+          try { video.currentTime = Math.max(video.buffered.start(0), end - 0.55); } catch {}
+        }
+      }
+    }
   });
 
   setInterval(sendTelemetry, 1000);
-  video.addEventListener('playing', () => { statusEl.textContent = '正在播放'; sendTelemetry(); });
-  video.addEventListener('pause', () => { statusEl.textContent = '已暂停'; sendTelemetry(); });
+  video.addEventListener('playing', () => {
+    userPaused = false;
+    if (activeMode === 'fmp4' && video.buffered.length > 0) {
+      const end = video.buffered.end(video.buffered.length - 1);
+      if (Number.isFinite(end) && end - video.currentTime > 1.5) {
+        try { video.currentTime = Math.max(video.buffered.start(0), end - 0.45); } catch {}
+      }
+    } else if (activeMode === 'hls') {
+      statusEl.textContent = 'HLS 播放中';
+    }
+    sendTelemetry();
+  });
+  video.addEventListener('pause', () => { userPaused = true; statusEl.textContent = '已暂停'; sendTelemetry(); });
   video.addEventListener('waiting', () => { statusEl.textContent = '正在缓冲…'; sendTelemetry(); });
   video.addEventListener('seeked', sendTelemetry);
+
+  modeBtn.addEventListener('click', () => {
+    if (activeMode === 'fmp4') startHls('manual');
+    else void startLowLatency();
+  });
 
   if (typeof video.webkitShowPlaybackTargetPicker === 'function') {
     airplayBtn.hidden = false;
     airplayBtn.addEventListener('click', () => {
+      if (activeMode !== 'hls') startHls('airplay');
       try { video.webkitShowPlaybackTargetPicker(); } catch (err) { statusEl.textContent = '无法唤起隔空播放：' + err; }
     });
   }
+
   reloadBtn.addEventListener('click', () => {
+    if (activeMode === 'fmp4') {
+      if (video.buffered.length > 0) {
+        const end = video.buffered.end(video.buffered.length - 1);
+        if (Number.isFinite(end) && end - video.currentTime > 1.2) {
+          try { video.currentTime = Math.max(video.buffered.start(0), end - 0.45); } catch {}
+          video.play().catch(() => {});
+          sendTelemetry();
+          return;
+        }
+      }
+      void startLowLatency();
+      return;
+    }
     try {
       if (video.seekable && video.seekable.length > 0) {
         const liveEnd = video.seekable.end(video.seekable.length - 1);
@@ -206,11 +451,9 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
         }
       }
     } catch {}
-    video.src = hlsUrl + '?r=' + Date.now();
-    video.load();
-    video.play().catch(() => {});
-    statusEl.textContent = '正在重新载入流…';
+    startHls('reload');
   });
+
   copyBtn.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(hlsUrl);
@@ -219,7 +462,17 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
       prompt('请手动复制 HLS 地址：', hlsUrl);
     }
   });
-  video.addEventListener('error', () => { statusEl.textContent = '播放受阻，可点击「追回最新直播」或复制地址到支持 HLS 的播放器。'; });
+
+  video.addEventListener('error', () => {
+    if (activeMode === 'fmp4') startHls('fallback');
+    else statusEl.textContent = '播放受阻，可点击「追回最新直播」或复制地址到支持 HLS 的播放器。';
+  });
+
+  if (typeof window.MediaSource === 'function' || typeof window.ManagedMediaSource === 'function') {
+    void startLowLatency();
+  } else {
+    startHls('fallback');
+  }
 })();
 </script>
 </body>
@@ -300,9 +553,20 @@ export class CastServer {
       baseUrl,
       hlsUrl: `${baseUrl}/index.m3u8`,
       tsUrl: tsAvailable ? `${baseUrl}/live.ts` : null,
+      mp4Url: `${baseUrl}/live.mp4`,
       watchUrl: `${baseUrl}/watch`,
       bindAddress: this.options.bindAddress,
       port: this.boundPort,
+    }
+  }
+
+  /** Notify connected `/watch` SSE clients that the underlying muxer was rebuilt. */
+  notifyReload(): void {
+    if (this.closed) return
+    for (const sockets of this.sseClients.values()) {
+      for (const res of sockets) {
+        if (!res.destroyed && !res.writableEnded) res.write('event: reload\ndata: {}\n\n')
+      }
     }
   }
 
@@ -486,7 +750,7 @@ export class CastServer {
         ...commonHeaders,
         'content-type': 'text/html; charset=utf-8',
         'content-length': String(html.byteLength),
-        'content-security-policy': "default-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+        'content-security-policy': "default-src 'self'; media-src 'self' blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
       })
       res.end(req.method === 'HEAD' ? undefined : html)
       return
@@ -516,6 +780,53 @@ export class CastServer {
         'transfermode.dlna.org': 'Streaming',
       })
       res.end(req.method === 'HEAD' ? undefined : body)
+      return
+    }
+
+    if (resource === 'live.mp4') {
+      const fmp4 = muxer.fmp4
+      const abort = new AbortController()
+      req.once('close', () => abort.abort())
+      res.once('close', () => abort.abort())
+      if (!fmp4 || !(await fmp4.waitUntilReady(abort.signal, 4_000))) {
+        if (!res.headersSent) {
+          res.writeHead(503, { ...commonHeaders, 'retry-after': '1' })
+          res.end()
+        }
+        return
+      }
+      res.writeHead(200, {
+        ...commonHeaders,
+        'content-type': 'video/mp4',
+        'x-cast-mime': fmp4.mimeType,
+      })
+      if (req.method === 'HEAD') {
+        res.end()
+        return
+      }
+      trackedStream = true
+      this.streamingClients.set(clientIp, (this.streamingClients.get(clientIp) ?? 0) + 1)
+      let unsubscribe = () => {}
+      unsubscribe = fmp4.subscribe({
+        write: chunk => {
+          if (abort.signal.aborted || res.destroyed || res.writableEnded) {
+            unsubscribe()
+            return
+          }
+          if (res.writableLength > 4 * 1024 * 1024) {
+            // Drop slow/stalled client instead of buffering unbounded memory.
+            unsubscribe()
+            res.destroy()
+            return
+          }
+          res.write(chunk)
+        },
+        end: () => {
+          unsubscribe()
+          if (!res.writableEnded) res.end()
+        },
+      })
+      abort.signal.addEventListener('abort', () => unsubscribe(), { once: true })
       return
     }
 
@@ -717,6 +1028,7 @@ export class CastServer {
     const state = parsed.state === 'playing' || parsed.state === 'paused' || parsed.state === 'buffering'
       ? parsed.state
       : 'playing'
+    const mode = parsed.mode === 'fmp4' ? 'fmp4' : 'hls'
     const pdtMs = typeof parsed.pdtMs === 'number' && Number.isFinite(parsed.pdtMs) ? parsed.pdtMs : null
     const seekableLag = typeof parsed.seekableLagSeconds === 'number' && Number.isFinite(parsed.seekableLagSeconds)
       ? parsed.seekableLagSeconds
@@ -724,7 +1036,7 @@ export class CastServer {
 
     const snapshot = this.options.getMuxer()?.outputSnapshot()
     let edgeLagSeconds: number | null = null
-    if (pdtMs !== null && snapshot?.lastSegmentEndPdtMs != null) {
+    if (mode === 'hls' && pdtMs !== null && snapshot?.lastSegmentEndPdtMs != null) {
       const candidate = (snapshot.lastSegmentEndPdtMs - pdtMs) / 1_000
       if (Number.isFinite(candidate) && candidate >= -2 && candidate <= 120) {
         edgeLagSeconds = Math.max(0, candidate)
@@ -740,6 +1052,7 @@ export class CastServer {
         this.options.onClientTelemetry?.({
           clientIp,
           edgeLagSeconds: Math.round(edgeLagSeconds * 100) / 100,
+          mode,
           state,
           receivedAt: Date.now(),
         })

@@ -664,6 +664,7 @@ export class CastManager {
         notice: '已按最新缓冲重新同步投屏流',
         error: null,
       })
+      this.server.notifyReload()
       if (activeDevice) {
         // Re-notify DLNA renderer so players that stopped on discontinuity/rebuild resume cleanly.
         await this.pushActiveToDevice(activeDevice, effectiveFormat, seq).catch(() => {})
@@ -705,7 +706,10 @@ export class CastManager {
           for (let i = anchorIdx; i < startIdx; i++) pcElapsed -= vSnap.segments[i]!.duration
         }
         pcElapsed += vAnchor.inSegmentOffset
-        const castPlayhead = outSnap.totalEmittedDurationSeconds - telemetry.edgeLagSeconds
+        const castTail = telemetry.mode === 'fmp4' && this.muxer.fmp4?.latestVideoSeconds != null
+          ? this.muxer.fmp4.latestVideoSeconds
+          : outSnap.totalEmittedDurationSeconds
+        const castPlayhead = castTail - telemetry.edgeLagSeconds
         const diff = pcElapsed - castPlayhead
         if (Number.isFinite(diff) && Math.abs(diff) <= 120) {
           pcAheadSeconds = (Math.round(diff * 10) / 10) || 0

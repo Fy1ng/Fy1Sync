@@ -22,7 +22,19 @@ describe('CastServer security and endpoints', () => {
     await writeFile(playlistPath, '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nsegment_0_000000000.ts\n')
     await writeFile(segPath, Buffer.from('0123456789ABCDEF'))
 
+    const fakeFmp4 = {
+      mimeType: 'video/mp4; codecs="avc1.64002a, mp4a.40.2"',
+      waitUntilReady: async () => true,
+      subscribe: (sub: { write: (c: Buffer) => void; end: () => void }) => {
+        sub.write(Buffer.from('FMP4-INIT'))
+        sub.write(Buffer.from('FMP4-FRAG'))
+        sub.end()
+        return () => {}
+      },
+    }
+
     const fakeMuxer = {
+      fmp4: fakeFmp4,
       outputSnapshot: () => ({
         muxId: 'm1',
         directory: dir,
@@ -93,6 +105,13 @@ describe('CastServer security and endpoints', () => {
     expect(tsRes.status).toBe(200)
     expect(tsRes.headers.get('content-type')).toBe('video/mp2t')
     expect(await tsRes.text()).toBe('TS-SEG-1TS-SEG-2')
+
+    // Streams low-latency fragmented MP4 /live.mp4 with exact MSE MIME header
+    const mp4Res = await fetch(endpoints.mp4Url)
+    expect(mp4Res.status).toBe(200)
+    expect(mp4Res.headers.get('content-type')).toBe('video/mp4')
+    expect(mp4Res.headers.get('x-cast-mime')).toBe('video/mp4; codecs="avc1.64002a, mp4a.40.2"')
+    expect(await mp4Res.text()).toBe('FMP4-INITFMP4-FRAG')
 
     // Real-time SSE /events + /telemetry progress and instant bye disconnect
     const telemetries: Array<{ edgeLagSeconds: number; state: string } | null> = []
