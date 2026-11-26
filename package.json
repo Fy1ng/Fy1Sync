@@ -12,6 +12,7 @@
     "dev": "node scripts/start-dev.mjs",
     "build": "npm run build:wasm && npm run typecheck && vite build && node scripts/build-electron.mjs",
     "build:relay": "node scripts/build-relay.mjs",
+    "build:sync-relay": "node scripts/build-sync-relay.mjs",
     "start": "node scripts/start-electron.mjs",
     "start:frame-sync-test": "node scripts/start-frame-sync-test.mjs",
     "configure:clock-search": "node scripts/configure-clock-search.mjs",
@@ -57,6 +58,7 @@
     "@types/node": "25.9.1",
     "@types/react": "19.2.15",
     "@types/react-dom": "19.2.3",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "6.0.2",
     "electron": "44.9.3",
     "electron-builder": "26.15.3",
@@ -64,7 +66,8 @@
     "jsdom": "29.1.1",
     "typescript": "6.0.3",
     "vite": "8.3.5",
-    "vitest": "4.1.12"
+    "vitest": "4.1.12",
+    "ws": "^8.23.0"
   },
   "overrides": {
     "undici@^7.0.0": "$undici",

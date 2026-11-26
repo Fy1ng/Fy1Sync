@@ -1,0 +1,22 @@
+services:
+  sync-relay:
+    container_name: fy1sync-peer-sync-relay
+    image: fy1sync-peer-sync-relay:${SYNC_RELAY_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:5082:5082'
+    environment:
+      SYNC_RELAY_HOST: 0.0.0.0
+      SYNC_RELAY_PORT: '5082'
+    mem_limit: 256m
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:5082/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s

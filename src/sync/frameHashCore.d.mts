@@ -9,5 +9,23 @@ export function fingerprint(gray: Uint8Array, masks?: { x: number; y: number; wi
 export function matchFrames(a: HashFrame[], b: HashFrame[], options?: {
   minSpan?: number; stepTolerance?: number; maxCoarse?: number; maxDetail?: number; minTemporalCorrelation?: number; temporalStep?: number;
 }): HashMatch
+export interface FrameMapping {
+  slope: number
+  originB: number
+  originA: number
+  centerA: number
+  mad: number
+  driftEstimated: boolean
+  epoch?: string | number
+}
+export interface PlaybackObservation {
+  playing: boolean
+  media: number
+  wallMs: number
+  rate: number
+  epoch: string | number
+}
+export function fitMapping(pairs: { a: number; b: number }[], options?: { epoch?: string | number }): FrameMapping
+export function playbackResidual(mapping: FrameMapping, a: PlaybackObservation, b: PlaybackObservation): number
 export const WIDTH: number
 export const HEIGHT: number

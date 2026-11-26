@@ -1,0 +1,414 @@
+/**
+ * In-memory room state machine for peer-sync relay.
+ *
+ * No disk persistence, no account dependency, no IP logging.
+ * Supports host disconnect grace periods with deterministic handover,
+ * per-client create rate limiting, and idle/lifetime expiration.
+ */
+
+import { randomBytes } from 'node:crypto'
+import {
+  MAX_ROOM_MEMBERS,
+  ROOM_CODE_ALPHABET,
+  ROOM_CODE_LENGTH,
+  type PeerAnchorPayload,
+  type PeerRoomMemberSnapshot,
+  type SyncErrorCode,
+} from './protocol'
+
+export interface RoomManagerOptions {
+  now?: () => number
+  random?: (bytes: number) => Uint8Array
+  maxRooms?: number
+  maxMembersPerRoom?: number
+  disconnectGraceMs?: number
+  emptyRoomTtlMs?: number
+  maxRoomLifetimeMs?: number
+  createRateWindowMs?: number
+  maxCreatesPerWindow?: number
+}
+
+export interface RoomMemberRecord {
+  memberId: string
+  nickname: string
+  reconnectToken: string
+  joinedAt: number
+  connected: boolean
+  disconnectedAt: number | null
+  anchor: PeerAnchorPayload | null
+}
+
+interface RoomRecord {
+  roomCode: string
+  createdAt: number
+  lastActivityAt: number
+  emptySince: number | null
+  hostId: string
+  revision: number
+  members: Map<string, RoomMemberRecord>
+}
+
+export interface RoomStateView {
+  roomCode: string
+  hostId: string
+  roomRevision: number
+  members: PeerRoomMemberSnapshot[]
+}
+
+export type ManagerResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; code: SyncErrorCode; message: string }
+
+const DEFAULTS = {
+  maxRooms: 2000,
+  maxMembersPerRoom: MAX_ROOM_MEMBERS,
+  disconnectGraceMs: 20_000,
+  emptyRoomTtlMs: 60_000,
+  maxRoomLifetimeMs: 12 * 60 * 60_000,
+  createRateWindowMs: 60_000,
+  maxCreatesPerWindow: 10,
+}
+
+export class RoomManager {
+  private readonly now: () => number
+  private readonly random: (bytes: number) => Uint8Array
+  private readonly maxRooms: number
+  private readonly maxMembersPerRoom: number
+  private readonly disconnectGraceMs: number
+  private readonly emptyRoomTtlMs: number
+  private readonly maxRoomLifetimeMs: number
+  private readonly createRateWindowMs: number
+  private readonly maxCreatesPerWindow: number
+
+  private readonly rooms = new Map<string, RoomRecord>()
+  private readonly createBuckets = new Map<string, number[]>()
+
+  constructor(options: RoomManagerOptions = {}) {
+    this.now = options.now ?? Date.now
+    this.random = options.random ?? (bytes => randomBytes(bytes))
+    this.maxRooms = options.maxRooms ?? DEFAULTS.maxRooms
+    this.maxMembersPerRoom = options.maxMembersPerRoom ?? DEFAULTS.maxMembersPerRoom
+    this.disconnectGraceMs = options.disconnectGraceMs ?? DEFAULTS.disconnectGraceMs
+    this.emptyRoomTtlMs = options.emptyRoomTtlMs ?? DEFAULTS.emptyRoomTtlMs
+    this.maxRoomLifetimeMs = options.maxRoomLifetimeMs ?? DEFAULTS.maxRoomLifetimeMs
+    this.createRateWindowMs = options.createRateWindowMs ?? DEFAULTS.createRateWindowMs
+    this.maxCreatesPerWindow = options.maxCreatesPerWindow ?? DEFAULTS.maxCreatesPerWindow
+  }
+
+  get roomCount(): number { return this.rooms.size }
+
+  createRoom(nickname: string, rateKey: string): ManagerResult<{
+    roomCode: string
+    memberId: string
+    reconnectToken: string
+    state: RoomStateView
+  }> {
+    const now = this.now()
+    if (!this.allowCreate(rateKey, now)) {
+      return { ok: false, code: 'rate-limited', message: '建房过于频繁，请稍后再试' }
+    }
+    if (this.rooms.size >= this.maxRooms) {
+      this.sweep(now)
+      if (this.rooms.size >= this.maxRooms) {
+        return { ok: false, code: 'server-busy', message: '当前在线房间数已达上限，请稍后再试' }
+      }
+    }
+    const roomCode = this.generateRoomCode()
+    if (!roomCode) {
+      return { ok: false, code: 'server-busy', message: '暂时无法分配房间码，请重试' }
+    }
+    const memberId = this.generateToken(8)
+    const reconnectToken = this.generateToken(16)
+    const member: RoomMemberRecord = {
+      memberId,
+      nickname,
+      reconnectToken,
+      joinedAt: now,
+      connected: true,
+      disconnectedAt: null,
+      anchor: null,
+    }
+    const room: RoomRecord = {
+      roomCode,
+      createdAt: now,
+      lastActivityAt: now,
+      emptySince: null,
+      hostId: memberId,
+      revision: 1,
+      members: new Map([[memberId, member]]),
+    }
+    this.rooms.set(roomCode, room)
+    return { ok: true, value: { roomCode, memberId, reconnectToken, state: this.snapshot(room) } }
+  }
+
+  joinRoom(roomCode: string, nickname: string, reconnectToken?: string): ManagerResult<{
+    roomCode: string
+    memberId: string
+    reconnectToken: string
+    reconnected: boolean
+    state: RoomStateView
+  }> {
+    const now = this.now()
+    const room = this.rooms.get(roomCode)
+    if (!room) {
+      return { ok: false, code: 'room-not-found', message: '房间不存在或已过期' }
+    }
+    this.pruneRoomMembers(room, now)
+    if (!this.rooms.has(roomCode)) {
+      return { ok: false, code: 'room-not-found', message: '房间不存在或已过期' }
+    }
+
+    if (reconnectToken) {
+      for (const existing of room.members.values()) {
+        if (existing.reconnectToken === reconnectToken) {
+          existing.connected = true
+          existing.disconnectedAt = null
+          existing.nickname = nickname
+          room.emptySince = null
+          room.lastActivityAt = now
+          room.revision++
+          return {
+            ok: true,
+            value: {
+              roomCode,
+              memberId: existing.memberId,
+              reconnectToken: existing.reconnectToken,
+              reconnected: true,
+              state: this.snapshot(room),
+            },
+          }
+        }
+      }
+    }
+
+    if (room.members.size >= this.maxMembersPerRoom) {
+      return { ok: false, code: 'room-full', message: `房间人数已满（最多 ${this.maxMembersPerRoom} 人）` }
+    }
+
+    const memberId = this.generateToken(8)
+    const nextToken = this.generateToken(16)
+    room.members.set(memberId, {
+      memberId,
+      nickname,
+      reconnectToken: nextToken,
+      joinedAt: now,
+      connected: true,
+      disconnectedAt: null,
+      anchor: null,
+    })
+    room.emptySince = null
+    room.lastActivityAt = now
+    if (!room.members.has(room.hostId)) {
+      room.hostId = this.pickNextHost(room) ?? memberId
+    }
+    room.revision++
+    return {
+      ok: true,
+      value: {
+        roomCode,
+        memberId,
+        reconnectToken: nextToken,
+        reconnected: false,
+        state: this.snapshot(room),
+      },
+    }
+  }
+
+  updateAnchor(roomCode: string, memberId: string, anchor: PeerAnchorPayload): RoomStateView | null {
+    const room = this.rooms.get(roomCode)
+    const member = room?.members.get(memberId)
+    if (!room || !member) return null
+    member.anchor = anchor
+    room.lastActivityAt = this.now()
+    room.revision++
+    return this.snapshot(room)
+  }
+
+  setHost(roomCode: string, actorMemberId: string, targetMemberId: string): ManagerResult<RoomStateView> {
+    const room = this.rooms.get(roomCode)
+    if (!room || !room.members.has(actorMemberId)) {
+      return { ok: false, code: 'not-in-room', message: '你尚未加入该房间' }
+    }
+    if (room.hostId !== actorMemberId) {
+      return { ok: false, code: 'not-host', message: '只有房主可以移交基准权限' }
+    }
+    const target = room.members.get(targetMemberId)
+    if (!target || !target.connected) {
+      return { ok: false, code: 'target-unavailable', message: '目标成员当前不在线' }
+    }
+    if (room.hostId !== targetMemberId) {
+      room.hostId = targetMemberId
+      room.revision++
+      room.lastActivityAt = this.now()
+    }
+    return { ok: true, value: this.snapshot(room) }
+  }
+
+  isHost(roomCode: string, memberId: string): boolean {
+    const room = this.rooms.get(roomCode)
+    return Boolean(room && room.hostId === memberId)
+  }
+
+  hasConnectedMember(roomCode: string, memberId: string): boolean {
+    const member = this.rooms.get(roomCode)?.members.get(memberId)
+    return Boolean(member?.connected)
+  }
+
+  leaveRoom(roomCode: string, memberId: string): { state: RoomStateView | null; destroyed: boolean } {
+    const room = this.rooms.get(roomCode)
+    if (!room || !room.members.has(memberId)) return { state: null, destroyed: false }
+    room.members.delete(memberId)
+    const now = this.now()
+    room.lastActivityAt = now
+    if (room.members.size === 0) {
+      this.rooms.delete(roomCode)
+      return { state: null, destroyed: true }
+    }
+    if (room.hostId === memberId) {
+      room.hostId = this.pickNextHost(room) ?? [...room.members.keys()][0]!
+    }
+    if (!this.hasAnyConnected(room)) {
+      room.emptySince ??= now
+    }
+    room.revision++
+    return { state: this.snapshot(room), destroyed: false }
+  }
+
+  markDisconnected(roomCode: string, memberId: string): RoomStateView | null {
+    const room = this.rooms.get(roomCode)
+    const member = room?.members.get(memberId)
+    if (!room || !member) return null
+    const now = this.now()
+    member.connected = false
+    member.disconnectedAt = now
+    room.lastActivityAt = now
+    if (!this.hasAnyConnected(room)) {
+      room.emptySince ??= now
+    }
+    room.revision++
+    return this.snapshot(room)
+  }
+
+  /** Reap expired disconnected members (including host handover) and expired rooms. */
+  sweep(now = this.now()): { updated: RoomStateView[]; destroyed: string[] } {
+    const updated: RoomStateView[] = []
+    const destroyed: string[] = []
+    for (const [code, room] of this.rooms) {
+      if (now - room.createdAt >= this.maxRoomLifetimeMs) {
+        this.rooms.delete(code)
+        destroyed.push(code)
+        continue
+      }
+      const changed = this.pruneRoomMembers(room, now)
+      if (!this.rooms.has(code)) {
+        destroyed.push(code)
+        continue
+      }
+      if (room.emptySince !== null && now - room.emptySince >= this.emptyRoomTtlMs) {
+        this.rooms.delete(code)
+        destroyed.push(code)
+        continue
+      }
+      if (changed) updated.push(this.snapshot(room))
+    }
+    for (const [key, timestamps] of this.createBuckets) {
+      const kept = timestamps.filter(ts => now - ts < this.createRateWindowMs)
+      if (kept.length === 0) this.createBuckets.delete(key)
+      else this.createBuckets.set(key, kept)
+    }
+    return { updated, destroyed }
+  }
+
+  getRoomState(roomCode: string): RoomStateView | null {
+    const room = this.rooms.get(roomCode)
+    return room ? this.snapshot(room) : null
+  }
+
+  private pruneRoomMembers(room: RoomRecord, now: number): boolean {
+    let changed = false
+    for (const [id, member] of room.members) {
+      if (!member.connected && member.disconnectedAt !== null && now - member.disconnectedAt >= this.disconnectGraceMs) {
+        room.members.delete(id)
+        changed = true
+      }
+    }
+    if (room.members.size === 0) {
+      room.emptySince ??= now
+      if (now - room.emptySince >= this.emptyRoomTtlMs) {
+        this.rooms.delete(room.roomCode)
+        return true
+      }
+      if (changed) room.revision++
+      return changed
+    }
+    if (!room.members.has(room.hostId)) {
+      const next = this.pickNextHost(room) ?? [...room.members.keys()][0]!
+      room.hostId = next
+      changed = true
+    } else if (!room.members.get(room.hostId)!.connected) {
+      // Host is still inside grace period: keep hostId until grace expires.
+    }
+    if (!this.hasAnyConnected(room)) {
+      room.emptySince ??= now
+    }
+    if (changed) room.revision++
+    return changed
+  }
+
+  private hasAnyConnected(room: RoomRecord): boolean {
+    for (const member of room.members.values()) if (member.connected) return true
+    return false
+  }
+
+  private pickNextHost(room: RoomRecord): string | null {
+    const candidates = [...room.members.values()]
+      .filter(member => member.connected)
+      .sort((a, b) => a.joinedAt - b.joinedAt || a.memberId.localeCompare(b.memberId))
+    return candidates[0]?.memberId ?? null
+  }
+
+  private snapshot(room: RoomRecord): RoomStateView {
+    const members = [...room.members.values()]
+      .sort((a, b) => a.joinedAt - b.joinedAt || a.memberId.localeCompare(b.memberId))
+      .map<PeerRoomMemberSnapshot>(member => ({
+        memberId: member.memberId,
+        nickname: member.nickname,
+        joinedAt: member.joinedAt,
+        connected: member.connected,
+        anchor: member.anchor,
+      }))
+    return {
+      roomCode: room.roomCode,
+      hostId: room.hostId,
+      roomRevision: room.revision,
+      members,
+    }
+  }
+
+  private allowCreate(rateKey: string, now: number): boolean {
+    const prev = (this.createBuckets.get(rateKey) ?? []).filter(ts => now - ts < this.createRateWindowMs)
+    if (prev.length >= this.maxCreatesPerWindow) {
+      this.createBuckets.set(rateKey, prev)
+      return false
+    }
+    prev.push(now)
+    this.createBuckets.set(rateKey, prev)
+    return true
+  }
+
+  private generateRoomCode(): string | null {
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const bytes = this.random(ROOM_CODE_LENGTH)
+      let code = ''
+      for (let i = 0; i < ROOM_CODE_LENGTH; i++) {
+        code += ROOM_CODE_ALPHABET[bytes[i]! % ROOM_CODE_ALPHABET.length]
+      }
+      if (!this.rooms.has(code)) return code
+    }
+    return null
+  }
+
+  private generateToken(byteLength: number): string {
+    return Buffer.from(this.random(byteLength)).toString('hex')
+  }
+}

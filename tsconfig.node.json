@@ -13,6 +13,7 @@
   "include": [
     "server",
     "relay",
+    "sync-relay",
     "scripts",
     "vite.config.ts",
     "vitest.config.ts",
