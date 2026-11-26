@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CookieStore, cookieDomainAllowed, hasAuthenticationCookies, isLoginPlatform, validAccountIdentity } from './cookies'
 import { messageCredentials } from '../server/douyu/messageProtocol'
 import type { BrowserCookie } from './cookies'
-import { containedPath, powershellEnvironment, privateDirectory } from './privateStorage'
+import { containedPath, LOGIN_COOKIES_DIR, powershellEnvironment, privateDirectory } from './privateStorage'
 
 let root: string
 const now = 2_000_000_000
@@ -51,7 +51,7 @@ describe('private cookie storage', () => {
       [{ url: 'http://www.youtube.com/', path: '/', name: 'SID', value: 'test-private-value', secure: false, httpOnly: true }],
       [{ url: 'https://google.com/', domain: '.google.com', path: '/', name: 'HSID', value: 'test-private-value', secure: true, httpOnly: false, expirationDate: now + 60 }],
     ])
-    expect(fs.readFileSync(path.join(root, 'cookies', 'youtube.txt'), 'utf8')).toContain('#HttpOnly_.youtube.com')
+    expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), 'utf8')).toContain('#HttpOnly_.youtube.com')
     expect(JSON.stringify(await manager.status())).not.toContain('test-private-value')
     for (const log of logs) expect(log).not.toHaveBeenCalled()
   })
@@ -71,7 +71,7 @@ describe('private cookie storage', () => {
   it('atomically writes a platform-filtered Netscape file and returns metadata only', () => {
     const result = store().write('youtube', [cookie(), cookie({ domain: '.mail.google.com', name: 'MAIL' }), cookie({ domain: '.google.com', name: 'SID' })])
     expect(result).toEqual({ cookieCount: 2, authKeysPresent: ['SAPISID', 'SID'] })
-    const file = path.join(root, 'cookies', 'youtube.txt')
+    const file = path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt')
     const text = fs.readFileSync(file, 'utf8')
     expect(text).toContain('# Netscape HTTP Cookie File\n')
     expect(text).not.toContain('MAIL')
@@ -133,23 +133,23 @@ describe('private cookie storage', () => {
 
   it.each(['\nsecret', '\tsecret', '\0secret', 'a;b', 'a b'])('rejects unsafe cookie fields with a fixed error', value => {
     expect(() => store().write('youtube', [cookie({ value })])).toThrow('账号数据读写失败，未返回任何 cookie 数据')
-    expect(fs.existsSync(path.join(root, 'cookies', 'youtube.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'))).toBe(false)
   })
 
   it('keeps the previous cookie file if synchronizing a replacement fails', () => {
     const manager = store()
     manager.write('youtube', [cookie()])
-    const previous = fs.readFileSync(path.join(root, 'cookies', 'youtube.txt'), 'utf8')
+    const previous = fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), 'utf8')
     vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => { throw new Error('secret must not escape') })
     expect(() => manager.write('youtube', [cookie({ value: 'replacement' })])).toThrow('账号数据读写失败，未返回任何 cookie 数据')
-    expect(fs.readFileSync(path.join(root, 'cookies', 'youtube.txt'), 'utf8')).toBe(previous)
-    expect(fs.readdirSync(path.join(root, 'cookies'))).toEqual(['youtube.txt'])
+    expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), 'utf8')).toBe(previous)
+    expect(fs.readdirSync(path.join(root, LOGIN_COOKIES_DIR))).toEqual(['youtube.txt'])
   })
 
   it('retries a busy atomic replacement and preserves the prior file until the replacement succeeds', async () => {
     const manager = store()
     manager.write('youtube', [cookie({ value: 'old-session' })])
-    const file = path.join(root, 'cookies', 'youtube.txt')
+    const file = path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt')
     const rename = fs.renameSync
     const replace = vi.spyOn(fs, 'renameSync')
       .mockImplementationOnce(() => { throw Object.assign(new Error('private path must not escape'), { code: 'EPERM' }) })
@@ -176,8 +176,8 @@ describe('private cookie storage', () => {
     controller.abort()
     await rejected
     expect(replace).toHaveBeenCalledOnce()
-    expect(fs.readFileSync(path.join(root, 'cookies', 'youtube.txt'), 'utf8')).toContain('old-session')
-    expect(fs.readdirSync(path.join(root, 'cookies'))).toEqual(['youtube.txt'])
+    expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), 'utf8')).toContain('old-session')
+    expect(fs.readdirSync(path.join(root, LOGIN_COOKIES_DIR))).toEqual(['youtube.txt'])
   })
 
   it('does not overwrite a newer session or recreate credentials after logout while waiting to save', async () => {
@@ -189,13 +189,13 @@ describe('private cookie storage', () => {
     const rejected = expect(stale).rejects.toThrow('账号数据读写失败，未返回任何 cookie 数据')
     manager.write('youtube', [cookie({ value: 'newer-session' })])
     await rejected
-    expect(fs.readFileSync(path.join(root, 'cookies', 'youtube.txt'), 'utf8')).toContain('newer-session')
+    expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), 'utf8')).toContain('newer-session')
     vi.mocked(fs.renameSync).mockImplementationOnce(() => { throw Object.assign(new Error('busy'), { code: 'EPERM' }) })
     const pending = manager.writeAsync('youtube', [cookie({ value: 'late-session' })])
     const cancelled = expect(pending).rejects.toThrow('账号数据读写失败，未返回任何 cookie 数据')
     manager.logout('youtube')
     await cancelled
-    expect(fs.existsSync(path.join(root, 'cookies', 'youtube.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'))).toBe(false)
   })
 
   it('bounds persistent replacement failures and never retries serialization or synchronization errors', async () => {
@@ -204,8 +204,8 @@ describe('private cookie storage', () => {
     const replace = vi.spyOn(fs, 'renameSync').mockImplementation(() => { throw Object.assign(new Error('private'), { code: 'EACCES' }) })
     await expect(manager.writeAsync('youtube', [cookie({ value: 'new-session' })])).rejects.toThrow('账号数据读写失败，未返回任何 cookie 数据')
     expect(replace).toHaveBeenCalledTimes(6)
-    expect(fs.readFileSync(path.join(root, 'cookies', 'youtube.txt'), 'utf8')).toContain('old-session')
-    expect(fs.readdirSync(path.join(root, 'cookies'))).toEqual(['youtube.txt'])
+    expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), 'utf8')).toContain('old-session')
+    expect(fs.readdirSync(path.join(root, LOGIN_COOKIES_DIR))).toEqual(['youtube.txt'])
     replace.mockClear()
     const sync = vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => { throw Object.assign(new Error('private'), { code: 'EPERM' }) })
     await expect(manager.writeAsync('youtube', [cookie({ value: 'new-session' })])).rejects.toThrow('账号数据读写失败，未返回任何 cookie 数据')
@@ -218,7 +218,7 @@ describe('private cookie storage', () => {
   it('rejects malformed stored data and masks raw filesystem/parser errors', async () => {
     const manager = store()
     manager.write('youtube', [cookie()])
-    fs.writeFileSync(path.join(root, 'cookies', 'youtube.txt'), '# Netscape HTTP Cookie File\nsecret-invalid-fields\n')
+    fs.writeFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), '# Netscape HTTP Cookie File\nsecret-invalid-fields\n')
     await expect(manager.status()).rejects.toThrow('账号数据读写失败，未返回任何 cookie 数据')
   })
 
@@ -258,12 +258,12 @@ describe('private cookie storage', () => {
     let temporary = ''
     expect(await manager.withTemporaryCookies('youtube', async file => {
       temporary = file!
-      expect(file).not.toBe(path.join(root, 'cookies', 'youtube.txt'))
+      expect(file).not.toBe(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'))
       expect(fs.readFileSync(file!, 'utf8')).toContain('test-private-value')
       return 'resolved'
     })).toBe('resolved')
     expect(fs.existsSync(path.dirname(temporary))).toBe(false)
-    expect(fs.existsSync(path.join(root, 'cookies', 'youtube.txt'))).toBe(true)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'))).toBe(true)
   })
 
   it('deletes the temp copy when the consumer fails', async () => {
@@ -296,7 +296,7 @@ describe('private cookie storage', () => {
     manager.write('douyu', [cookie({ domain: '.douyu.com', name: 'acf_auth' }), cookie({ domain: '.douyu.com', name: 'acf_uid', value: '42' })])
     manager.logout('youtube')
     expect(fs.existsSync(path.join(root, 'browser-profile', 'youtube'))).toBe(false)
-    expect(fs.existsSync(path.join(root, 'cookies', 'youtube.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'))).toBe(false)
     expect((await manager.status()).douyu.loggedIn).toBe(true)
   })
 
@@ -306,8 +306,8 @@ describe('private cookie storage', () => {
     const release = pauseOpen()
     const pending = manager.cookieHeader('douyu')
     const rejected = expect(pending).rejects.toThrow('账号数据读写失败')
-    const file = path.join(root, 'cookies', 'douyu.txt')
-    const replacement = path.join(root, 'cookies', 'replacement.txt')
+    const file = path.join(root, LOGIN_COOKIES_DIR, 'douyu.txt')
+    const replacement = path.join(root, LOGIN_COOKIES_DIR, 'replacement.txt')
     fs.writeFileSync(replacement, fs.readFileSync(file, 'utf8').replace('old', 'new'))
     fs.renameSync(replacement, file)
     release()
@@ -332,7 +332,7 @@ describe('private cookie storage', () => {
     const release = pauseOpen()
     const pending = manager.cookieHeader('douyu')
     const rejected = expect(pending).rejects.toThrow('账号数据读写失败')
-    const directory = path.join(root, 'cookies'), moved = path.join(root, 'original-cookies')
+    const directory = path.join(root, LOGIN_COOKIES_DIR), moved = path.join(root, 'original-cookies')
     fs.renameSync(directory, moved)
     fs.symlinkSync(moved, directory, process.platform === 'win32' ? 'junction' : 'dir')
     release()
@@ -384,7 +384,7 @@ describe('private cookie storage', () => {
       ].join('\n') + '\n', 'utf8')
     })
 
-    const saved = fs.readFileSync(path.join(root, 'cookies', 'youtube.txt'), 'utf8')
+    const saved = fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), 'utf8')
     expect(saved).toContain('rotated-psidts')
     expect(saved).toContain('rotated-sidcc')
     expect(saved).not.toContain('old-psidts')
@@ -447,7 +447,7 @@ describe('private cookie storage', () => {
       loginSource: 'official',
       nickname: '新官方登录',
     })
-    expect(fs.readFileSync(path.join(root, 'cookies', 'youtube.txt'), 'utf8')).toContain('fresh-login')
+    expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), 'utf8')).toContain('fresh-login')
   })
 
   it('resets only the selected browser profile directory while keeping saved cookies', () => {
@@ -461,7 +461,7 @@ describe('private cookie storage', () => {
     expect(fs.existsSync(path.join(ytProfile, 'StaleState'))).toBe(false)
     expect(fs.existsSync(ytProfile)).toBe(true)
     expect(fs.existsSync(path.join(dyProfile, 'KeepState'))).toBe(true)
-    expect(fs.existsSync(path.join(root, 'cookies', 'youtube.txt'))).toBe(true)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'))).toBe(true)
   })
 })
 
@@ -493,7 +493,7 @@ describe('domestic platform cookie isolation', () => {
     const set = vi.fn(async (_details: unknown) => {})
     await manager.injectCookies('bilibili', { cookies: { set } })
     expect(set.mock.calls[0]![0]).not.toHaveProperty('sameSite')
-    expect(fs.readFileSync(path.join(root, 'cookies', 'bilibili.txt'), 'utf8')).not.toContain('Cookie-Attributes')
+    expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'bilibili.txt'), 'utf8')).not.toContain('Cookie-Attributes')
   })
 
   it.each(['unspecified', 'no_restriction', 'lax', 'strict'] as const)('preserves SameSite %s while keeping persistent expiry', async sameSite => {
@@ -507,7 +507,7 @@ describe('domestic platform cookie isolation', () => {
   it.each(['{"sameSite":"Strict"}', '{"sameSite":"strict","value":"injected"}', '{"sameSite":"strict","sameSite":"lax"}', 'null', '{"sameSite":"strict"}\n# ignored'])('rejects malformed attribute metadata %s', async metadata => {
     const manager = store()
     manager.write('bilibili', authentication('bilibili'))
-    const file = path.join(root, 'cookies', 'bilibili.txt')
+    const file = path.join(root, LOGIN_COOKIES_DIR, 'bilibili.txt')
     const original = fs.readFileSync(file, 'utf8')
     fs.writeFileSync(file, original.replace('.bilibili.com\t', `# Fy1Sync-Cookie-Attributes\t${metadata}\n.bilibili.com\t`))
     await expect(manager.status()).rejects.toThrow('未返回任何 cookie 数据')
@@ -616,14 +616,14 @@ describe('cookie path boundary', () => {
   it('rejects a junction/symlink before a cookie directory can escape the root', () => {
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'cookie-tests-outside-'))
     try {
-      fs.symlinkSync(outside, path.join(root, 'cookies'), process.platform === 'win32' ? 'junction' : 'dir')
+      fs.symlinkSync(outside, path.join(root, LOGIN_COOKIES_DIR), process.platform === 'win32' ? 'junction' : 'dir')
       expect(() => store().write('youtube', [cookie()])).toThrow('账号数据读写失败，未返回任何 cookie 数据')
       expect(fs.readdirSync(outside)).toEqual([])
     } finally { fs.rmSync(outside, { recursive: true, force: true }) }
   })
   it('rejects regular files used as directory components', () => {
-    fs.writeFileSync(path.join(root, 'cookies'), '')
-    expect(() => privateDirectory(root, path.join(root, 'cookies'))).toThrow()
+    fs.writeFileSync(path.join(root, LOGIN_COOKIES_DIR), '')
+    expect(() => privateDirectory(root, path.join(root, LOGIN_COOKIES_DIR))).toThrow()
   })
   it('filters lookalike domains and unrelated Google services', () => {
     for (const host of ['youtube.com.evil', 'evilyoutube.com', 'mail.google.com', '.google.evil']) expect(cookieDomainAllowed(host, 'youtube')).toBe(false)
@@ -643,7 +643,7 @@ describe('display identity of a saved login', () => {
     { domain: '.bilibili.com', path: '/', name: 'SESSDATA', value: 'synthetic-private-ticket', secure: true, httpOnly: true, expirationDate: now + 600 },
     { domain: 'live.bilibili.com', path: '/room', name: 'LIVE_ONLY', value: 'host-only', hostOnly: true, session: true },
   ]
-  const file = () => path.join(root, 'cookies', 'bilibili.txt')
+  const file = () => path.join(root, LOGIN_COOKIES_DIR, 'bilibili.txt')
   const cookieLines = () => fs.readFileSync(file(), 'utf8').split('\n').filter(line => !line.startsWith('# Fy1Sync-Account'))
 
   it('adds the identity and writes every credential back exactly as it was', async () => {

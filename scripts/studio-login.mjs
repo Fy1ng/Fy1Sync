@@ -26,8 +26,10 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const source = option('from') ?? join(process.env.APPDATA ?? '', 'Fy1Sync')
 const profile = join(root, '.runtime-cache', 'login-profile')
 const exists = (path) => stat(path).then(() => true, () => false)
+const isDir = (path) => stat(path).then((entry) => entry.isDirectory(), () => false)
 
-if (!await exists(join(source, 'cookies')) && !await exists(join(source, 'douyu'))) {
+const hasCookies = await isDir(join(source, 'login-cookies')) || await isDir(join(source, 'cookies'))
+if (!hasCookies && !await isDir(join(source, 'douyu'))) {
   console.error(`在 ${source} 里没找到登录信息。先在那边的应用里登录，或用 --from 指定目录。`)
   process.exit(1)
 }
@@ -38,8 +40,11 @@ const skip = (path) => /[\\/](lockfile|Singleton\w*|LOCK)$/i.test(path) || /[\\/
 if (flag('refresh') || !await exists(profile)) {
   await rm(profile, { recursive: true, force: true })
   await mkdir(profile, { recursive: true })
-  for (const entry of ['cookies', 'browser-profile', 'douyu']) {
-    if (await exists(join(source, entry))) await cp(join(source, entry), join(profile, entry), { recursive: true, filter: (path) => !skip(path) })
+  for (const entry of ['login-cookies', 'browser-profile', 'douyu']) {
+    if (await isDir(join(source, entry))) await cp(join(source, entry), join(profile, entry), { recursive: true, filter: (path) => !skip(path) })
+  }
+  if (!await isDir(join(profile, 'login-cookies')) && await isDir(join(source, 'cookies'))) {
+    await cp(join(source, 'cookies'), join(profile, 'cookies'), { recursive: true, filter: (path) => !skip(path) })
   }
   console.log(`已从 ${source} 复制登录信息：${(await readdir(profile)).join('、')}`)
 }

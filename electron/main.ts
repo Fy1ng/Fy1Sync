@@ -48,7 +48,7 @@ import { createOfficialToolTransport, ManagedYtdlp } from './toolUpdater'
 import { ytdlpReleaseAsset } from './toolPlatform'
 import { DesktopTools } from './toolsService'
 import toolsLock from '../packaging/tools-lock.json'
-import { privateDirectory } from './privateStorage'
+import { migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 import { createHash } from 'node:crypto'
 import { DouyuAccountError, DouyuAccountManager } from './douyuAccounts'
 import { DouyuTaskManager } from './douyuTasks'
@@ -116,6 +116,18 @@ const primaryInstance = app.requestSingleInstanceLock()
 if (!primaryInstance) app.quit()
 const noopCrashLogger: CrashLogger = { logDir: '', logFilePath: '', info() {}, warn() {}, error() {} }
 const crashLogger: CrashLogger = primaryInstance ? createCrashLogger(app.getPath('userData')) : noopCrashLogger
+if (primaryInstance) {
+  // Migrate legacy `<userData>/cookies/` before Chromium initializes its network sandbox so
+  // Windows NTFS never collides with Chromium's case-insensitive `Cookies` database file.
+  const migration = migrateLegacyCookieDirectory(app.getPath('userData'))
+  if (migration.migrated.length || migration.skipped.length || migration.removedLegacyDir) {
+    crashLogger.info('legacy-cookie-dir-migrated', {
+      migratedCount: migration.migrated.length,
+      skippedCount: migration.skipped.length,
+      removedLegacyDir: migration.removedLegacyDir,
+    })
+  }
+}
 const startupGuard = primaryInstance
   ? new StartupGuard(app.getPath('userData'), {
     forceHardwareAcceleration: app.commandLine.hasSwitch('enable-hardware-acceleration'),

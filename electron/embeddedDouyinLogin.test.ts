@@ -679,7 +679,7 @@ describe('Douyin embedded LoginManager integration', () => {
     release([auth])
     await logout
     await rejected
-    expect(fs.existsSync(path.join(root, 'cookies', 'douyin.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(root, 'login-cookies', 'douyin.txt'))).toBe(false)
     await login.dispose()
   })
 })

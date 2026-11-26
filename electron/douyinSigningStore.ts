@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { validateDouyinSigningMaterial, type DouyinSigningLookup, type DouyinSigningMaterial } from '../server/douyin/signingMaterial'
-import { assertRegularPath, containedPath, privateDirectory } from './privateStorage'
+import { assertRegularPath, containedPath, LOGIN_COOKIES_DIR, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 
 export interface DouyinSigningProtection {
   isEncryptionAvailable(): boolean
@@ -45,7 +45,8 @@ export class DouyinSigningStore {
   constructor(root: string, options: { protection: DouyinSigningProtection; now?: () => number }) {
     try {
       this.root = path.resolve(root)
-      this.file = containedPath(this.root, path.join(this.root, 'cookies', 'douyin-signing.json'))
+      migrateLegacyCookieDirectory(this.root)
+      this.file = containedPath(this.root, path.join(this.root, LOGIN_COOKIES_DIR, 'douyin-signing.json'))
       this.protection = options.protection
     } catch { throw failure() }
   }

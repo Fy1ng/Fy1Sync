@@ -1,9 +1,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { CookieStore } from './cookies'
-import { containedPath, privateDirectory } from './privateStorage'
+import { containedPath, LEGACY_COOKIES_DIR, LOGIN_COOKIES_DIR, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 
 let root: string
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'app-storage-test-')) })
@@ -15,6 +15,8 @@ it('writes and reloads cookie data without a permission object', async () => {
     { domain: '.douyu.com', name: 'acf_auth', value: 'synthetic', session: true },
     { domain: '.douyu.com', name: 'acf_uid', value: '1001', session: true },
   ])
+  expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'douyu.txt'))).toBe(true)
+  expect(fs.existsSync(path.join(root, LEGACY_COOKIES_DIR))).toBe(false)
   const reloaded = new CookieStore(root)
   expect(await reloaded.cookieHeader('douyu')).toBe('acf_auth=synthetic; acf_uid=1001')
   expect((await reloaded.status()).douyu.loggedIn).toBe(true)
@@ -44,4 +46,194 @@ it('rejects a regular file as a directory component', () => {
   const file = path.join(root, 'file')
   fs.writeFileSync(file, '')
   expect(() => privateDirectory(root, file)).toThrow('账号数据路径无效')
+})
+
+describe('legacy cookies directory migration', () => {
+  const netscapeCookie = (domain: string, name: string, value: string) =>
+    `# Netscape HTTP Cookie File\n.${domain}\tTRUE\t/\tTRUE\t0\t${name}\t${value}\n`
+
+  it('losslessly migrates legacy platform cookie files and douyin signing material and removes empty legacy dir', async () => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    fs.mkdirSync(legacyDir, { mode: 0o700 })
+    fs.writeFileSync(path.join(legacyDir, 'douyu.txt'),
+      '# Netscape HTTP Cookie File\n.douyu.com\tTRUE\t/\tTRUE\t0\tacf_uid\t1001\n.douyu.com\tTRUE\t/\tTRUE\t0\tacf_auth\tlegacy-token\n')
+    fs.writeFileSync(path.join(legacyDir, 'douyin-signing.json'), '{"schemaVersion":1,"ciphertext":"AQ=="}')
+
+    const result = migrateLegacyCookieDirectory(root)
+    expect(result.migrated.sort()).toEqual(['douyin-signing.json', 'douyu.txt'])
+    expect(result.skipped).toEqual([])
+    expect(result.removedLegacyDir).toBe(true)
+    expect(fs.existsSync(legacyDir)).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'douyu.txt'))).toBe(true)
+    expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'douyin-signing.json'), 'utf8'))
+      .toBe('{"schemaVersion":1,"ciphertext":"AQ=="}')
+
+    const store = new CookieStore(root)
+    expect(await store.cookieHeader('douyu')).toBe('acf_uid=1001; acf_auth=legacy-token')
+    expect((await store.status()).douyu.loggedIn).toBe(true)
+  })
+
+  it('auto-migrates legacy cookies directory on CookieStore construction', async () => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    fs.mkdirSync(legacyDir, { mode: 0o700 })
+    fs.writeFileSync(path.join(legacyDir, 'bilibili.txt'),
+      '# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tTRUE\t0\tDedeUserID\t42\n.bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\tlegacy-bili\n')
+
+    const store = new CookieStore(root)
+    expect(fs.existsSync(legacyDir)).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'bilibili.txt'))).toBe(true)
+    expect((await store.status()).bilibili.loggedIn).toBe(true)
+    expect(await store.cookieHeader('bilibili')).toBe('DedeUserID=42; SESSDATA=legacy-bili')
+  })
+
+  it('merges into an existing login-cookies directory keeping the newer file and removing stale legacy duplicate', () => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    const targetDir = path.join(root, LOGIN_COOKIES_DIR)
+    fs.mkdirSync(legacyDir, { mode: 0o700 })
+    fs.mkdirSync(targetDir, { mode: 0o700 })
+
+    const legacyNewer = path.join(legacyDir, 'youtube.txt')
+    const targetOlder = path.join(targetDir, 'youtube.txt')
+    fs.writeFileSync(targetOlder, netscapeCookie('youtube.com', 'SAPISID', 'older-target'))
+    fs.writeFileSync(legacyNewer, netscapeCookie('youtube.com', 'SAPISID', 'newer-legacy'))
+    fs.utimesSync(targetOlder, new Date(1_700_000_000_000), new Date(1_700_000_000_000))
+    fs.utimesSync(legacyNewer, new Date(1_800_000_000_000), new Date(1_800_000_000_000))
+
+    const legacyOlder = path.join(legacyDir, 'douyu.txt')
+    const targetNewer = path.join(targetDir, 'douyu.txt')
+    fs.writeFileSync(legacyOlder, netscapeCookie('douyu.com', 'acf_auth', 'older-legacy'))
+    fs.writeFileSync(targetNewer, netscapeCookie('douyu.com', 'acf_auth', 'newer-target'))
+    fs.utimesSync(legacyOlder, new Date(1_700_000_000_000), new Date(1_700_000_000_000))
+    fs.utimesSync(targetNewer, new Date(1_800_000_000_000), new Date(1_800_000_000_000))
+
+    const result = migrateLegacyCookieDirectory(root)
+    expect(result.migrated).toEqual(['youtube.txt'])
+    expect(result.skipped).toEqual(['douyu.txt'])
+    expect(result.removedLegacyDir).toBe(true)
+    expect(fs.existsSync(legacyDir)).toBe(false)
+    expect(fs.readFileSync(targetOlder, 'utf8')).toContain('newer-legacy')
+    expect(fs.readFileSync(targetNewer, 'utf8')).toContain('newer-target')
+  })
+
+  it('never touches a regular file at `<root>/Cookies` (Chromium SQLite database)', () => {
+    const chromiumDb = path.join(root, 'Cookies')
+    const sentinel = 'SQLite format 3\0chromium-cookies-sentinel'
+    fs.writeFileSync(chromiumDb, sentinel, 'utf8')
+
+    const result = migrateLegacyCookieDirectory(root)
+    expect(result).toEqual({ migrated: [], skipped: [], removedLegacyDir: false })
+    expect(fs.readFileSync(chromiumDb, 'utf8')).toBe(sentinel)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR))).toBe(false)
+
+    // CookieStore operations also succeed alongside Chromium's `Cookies` file.
+    const store = new CookieStore(root)
+    store.write('douyu', [{ domain: '.douyu.com', name: 'acf_auth', value: 'synthetic', session: true }])
+    expect(fs.readFileSync(chromiumDb, 'utf8')).toBe(sentinel)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'douyu.txt'))).toBe(true)
+  })
+
+  it('never follows or removes a symlink/junction at `<root>/cookies` or `<root>/login-cookies`', () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'app-storage-outside-'))
+    try {
+      const outsideCookie = path.join(outside, 'douyu.txt')
+      fs.writeFileSync(outsideCookie, netscapeCookie('douyu.com', 'acf_auth', 'external'))
+      fs.symlinkSync(outside, path.join(root, LEGACY_COOKIES_DIR), process.platform === 'win32' ? 'junction' : 'dir')
+
+      const result = migrateLegacyCookieDirectory(root)
+      expect(result).toEqual({ migrated: [], skipped: [], removedLegacyDir: false })
+      expect(fs.existsSync(outsideCookie)).toBe(true)
+      expect(fs.lstatSync(path.join(root, LEGACY_COOKIES_DIR)).isSymbolicLink()).toBe(true)
+      expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR))).toBe(false)
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses migration when destination `<root>/login-cookies` is a symlink/junction', () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'app-storage-outside-dst-'))
+    try {
+      const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+      fs.mkdirSync(legacyDir, { mode: 0o700 })
+      fs.writeFileSync(path.join(legacyDir, 'douyu.txt'), netscapeCookie('douyu.com', 'acf_auth', 'keep-safe'))
+      fs.symlinkSync(outside, path.join(root, LOGIN_COOKIES_DIR), process.platform === 'win32' ? 'junction' : 'dir')
+
+      const result = migrateLegacyCookieDirectory(root)
+      expect(result.migrated).toEqual([])
+      expect(result.skipped).toEqual(['douyu.txt'])
+      expect(result.removedLegacyDir).toBe(false)
+      expect(fs.readdirSync(outside)).toEqual([])
+      expect(fs.existsSync(path.join(legacyDir, 'douyu.txt'))).toBe(true)
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves unknown files inside legacy `<root>/cookies` without deleting them', () => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    fs.mkdirSync(legacyDir, { mode: 0o700 })
+    fs.writeFileSync(path.join(legacyDir, 'douyu.txt'), netscapeCookie('douyu.com', 'acf_auth', 'moved'))
+    fs.writeFileSync(path.join(legacyDir, 'user-note.txt'), 'keep-me')
+
+    const result = migrateLegacyCookieDirectory(root)
+    expect(result.migrated).toEqual(['douyu.txt'])
+    expect(result.skipped).toEqual(['user-note.txt'])
+    expect(result.removedLegacyDir).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'douyu.txt'))).toBe(true)
+    expect(fs.readFileSync(path.join(legacyDir, 'user-note.txt'), 'utf8')).toBe('keep-me')
+  })
+
+  it('cleans up leftover yt-dlp temp directory inside legacy `<root>/cookies` so legacy dir can be removed', () => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    const leftover = path.join(legacyDir, 'yt-dlp-abc123')
+    fs.mkdirSync(leftover, { recursive: true })
+    fs.writeFileSync(path.join(leftover, 'cookies.txt'), netscapeCookie('youtube.com', 'SAPISID', 'temp'))
+    fs.writeFileSync(path.join(legacyDir, 'youtube.txt'), netscapeCookie('youtube.com', 'SAPISID', 'saved'))
+
+    const result = migrateLegacyCookieDirectory(root)
+    expect(result.migrated).toEqual(['youtube.txt'])
+    expect(result.skipped).toEqual([])
+    expect(result.removedLegacyDir).toBe(true)
+    expect(fs.existsSync(legacyDir)).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'))).toBe(true)
+  })
+
+  it('does not touch a legacy `<root>/cookies` directory that contains only unrelated files', () => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    fs.mkdirSync(legacyDir, { mode: 0o700 })
+    fs.writeFileSync(path.join(legacyDir, 'unrelated.dat'), 'foreign')
+
+    const result = migrateLegacyCookieDirectory(root)
+    expect(result).toEqual({ migrated: [], skipped: ['unrelated.dat'], removedLegacyDir: false })
+    expect(fs.readFileSync(path.join(legacyDir, 'unrelated.dat'), 'utf8')).toBe('foreign')
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR))).toBe(false)
+  })
+
+  it('removes an empty legacy `<root>/cookies` directory without creating `<root>/login-cookies`', () => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    fs.mkdirSync(legacyDir, { mode: 0o700 })
+
+    const result = migrateLegacyCookieDirectory(root)
+    expect(result).toEqual({ migrated: [], skipped: [], removedLegacyDir: true })
+    expect(fs.existsSync(legacyDir)).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR))).toBe(false)
+  })
+
+  it('cleans up stale atomic-write temp files and skips hard-linked entries safely', () => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    fs.mkdirSync(legacyDir, { mode: 0o700 })
+    const staleTemp = '.youtube-12345678-1234-1234-1234-123456789abc.tmp'
+    fs.writeFileSync(path.join(legacyDir, staleTemp), 'interrupted-write')
+
+    const aliased = path.join(legacyDir, 'huya.txt')
+    const outsideAlias = path.join(root, 'hardlink-alias.txt')
+    fs.writeFileSync(aliased, netscapeCookie('huya.com', 'udb_uid', '1'))
+    fs.linkSync(aliased, outsideAlias)
+
+    const result = migrateLegacyCookieDirectory(root)
+    expect(result.migrated).toEqual([])
+    expect(result.skipped).toEqual(['huya.txt'])
+    expect(result.removedLegacyDir).toBe(false)
+    expect(fs.existsSync(path.join(legacyDir, staleTemp))).toBe(false)
+    expect(fs.existsSync(outsideAlias)).toBe(true)
+  })
 })

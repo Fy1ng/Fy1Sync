@@ -53,7 +53,7 @@ test('失效抖音票据重新登录使用干净会话, 输入不被后台轮询
   await expect(input).toBeEnabled()
   await expect(composer).toContainText('离线抖音测试账号')
   expect(await invoke(page,'getDouyinSendState',undefined)).toMatchObject({ok:true,value:{loginState:'authenticated',canSend:true}})
-  const signingFile=path.join(directory,'cookies','douyin-signing.json')
+  const signingFile=path.join(directory,'login-cookies','douyin-signing.json')
   expect(existsSync(signingFile)).toBe(true)
   const envelope=JSON.parse(readFileSync(signingFile,'utf8')) as {schemaVersion:number;ciphertext:string}
   expect(Object.keys(envelope).sort()).toEqual(['ciphertext','schemaVersion'])

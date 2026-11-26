@@ -9,6 +9,7 @@ import { CookieStore, cookieDomainAllowed, hasAuthenticationCookies } from './co
 import type { BrowserCookie } from './cookies'
 import { ChromeLoginDriver, LoginManager } from './login'
 import type { BrowserLoginDriver } from './login'
+import { LOGIN_COOKIES_DIR } from './privateStorage'
 
 const now = 2_000_000_000
 const liveUrl = 'https://live.douyin.com/'
@@ -86,7 +87,7 @@ describe('Douyin cookie authentication and scopes', () => {
     const cookie = authCookie({ expirationDate: expiry })
     expect(hasAuthenticationCookies([cookie], 'douyin', now)).toBe(false)
     expect(() => storage.write('douyin', [cookie])).toThrow('账号数据读写失败，未返回任何 cookie 数据')
-    expect(fs.existsSync(path.join(root, 'cookies', 'douyin.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'douyin.txt'))).toBe(false)
   })
 
   it('sends only unexpired domain/path/secure matches and prefers the exact live host', async () => {
@@ -143,7 +144,7 @@ describe('Douyin cookie authentication and scopes', () => {
   it('refuses corrupted stored cookie domains rather than returning their values', async () => {
     const storage = store()
     storage.write('douyin', [authCookie()])
-    const file = path.join(root, 'cookies', 'douyin.txt')
+    const file = path.join(root, LOGIN_COOKIES_DIR, 'douyin.txt')
     fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('.douyin.com', '.outside.invalid'))
     await expect(storage.cookieHeader('douyin', liveUrl)).rejects.toThrow('账号数据读写失败，未返回任何 cookie 数据')
   })
@@ -156,10 +157,10 @@ describe('Douyin cookie authentication and scopes', () => {
     storage.write('youtube', [authCookie({ domain: '.youtube.com', name: 'SID' })])
     storage.logout('douyin')
     expect(fs.existsSync(path.join(root, 'browser-profile', 'douyin'))).toBe(false)
-    expect(fs.existsSync(path.join(root, 'cookies', 'douyin.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'douyin.txt'))).toBe(false)
     for (const platform of ['douyu', 'youtube'] as const) {
       expect(fs.existsSync(path.join(root, 'browser-profile', platform))).toBe(true)
-      expect(fs.existsSync(path.join(root, 'cookies', `${platform}.txt`))).toBe(true)
+      expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, `${platform}.txt`))).toBe(true)
     }
     expect((await storage.status()).douyin.loggedIn).toBe(false)
   })
@@ -270,7 +271,7 @@ describe('Douyin login lifecycle', () => {
     const driver = { login: vi.fn<BrowserLoginDriver['login']>().mockResolvedValueOnce([authCookie()]).mockResolvedValueOnce(cookies) }
     const login = manager(driver)
     await login.login('douyin')
-    const file = path.join(root, 'cookies', 'douyin.txt')
+    const file = path.join(root, LOGIN_COOKIES_DIR, 'douyin.txt')
     const previous = fs.readFileSync(file)
     await expect(login.login('douyin')).rejects.toMatchObject({ code: 'login-incomplete' })
     expect(fs.readFileSync(file)).toEqual(previous)
@@ -282,7 +283,7 @@ describe('Douyin login lifecycle', () => {
     const driver = { login: vi.fn<BrowserLoginDriver['login']>().mockResolvedValueOnce([authCookie({ name: 'ttwid' })]).mockResolvedValueOnce([authCookie()]) }
     const login = manager(driver)
     await expect(login.login('douyin')).rejects.toMatchObject({ code: 'login-incomplete' })
-    expect(fs.existsSync(path.join(root, 'cookies', 'douyin.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'douyin.txt'))).toBe(false)
     await expect(login.login('douyin')).resolves.toEqual({ cookieCount: 1, authKeysPresent: ['sessionid'] })
     await login.dispose()
   })
@@ -317,7 +318,7 @@ describe('Douyin login lifecycle', () => {
     await logout
     await rejected
     expect(fs.existsSync(path.join(root, 'browser-profile', 'douyin'))).toBe(false)
-    expect(fs.existsSync(path.join(root, 'cookies', 'douyin.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'douyin.txt'))).toBe(false)
     expect((await login.loginStatus()).douyin.loggedIn).toBe(false)
     await login.dispose()
   })

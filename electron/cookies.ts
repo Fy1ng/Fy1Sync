@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { messageCredentialStatus } from '../server/douyu/messageProtocol'
-import { assertRegularPath, containedPath, privateDirectory } from './privateStorage'
+import { assertRegularPath, containedPath, LOGIN_COOKIES_DIR, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 import { douyinCookieFingerprint } from '../server/douyin/signingMaterial'
 import type { CookiesSetDetails } from 'electron'
 
@@ -363,6 +363,7 @@ export class CookieStore {
   constructor(userDataDirectory: string, options: CookieStoreOptions = {}) {
     this.root = path.resolve(userDataDirectory)
     this.now = options.now ?? (() => Date.now() / 1000)
+    migrateLegacyCookieDirectory(this.root)
   }
 
   private profileDirectory(platform: LoginPlatform, browser: LoginBrowserKind = 'chrome'): string {
@@ -391,12 +392,12 @@ export class CookieStore {
   }
 
   private get directory(): string {
-    return privateDirectory(this.root, path.join(this.root, 'cookies'))
+    return privateDirectory(this.root, path.join(this.root, LOGIN_COOKIES_DIR))
   }
 
   private target(platform: LoginPlatform): string {
     if (!isLoginPlatform(platform)) throw storageFailure()
-    return containedPath(this.root, path.join(this.root, 'cookies', `${platform}.txt`))
+    return containedPath(this.root, path.join(this.root, LOGIN_COOKIES_DIR, `${platform}.txt`))
   }
 
   private async read(platform: LoginPlatform): Promise<{ text: string; cookies: StoredCookie[]; identity?: BrowserAccountIdentity; loginSource?: LoginSource } | undefined> {

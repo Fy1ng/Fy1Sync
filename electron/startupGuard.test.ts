@@ -56,7 +56,7 @@ describe('StartupGuard and transient cache self-healing', () => {
       fs.writeFileSync(path.join(dir, 'entry.bin'), 'corrupt-shader')
     }
     // User credentials, cookies, saved rooms, and local storage must never be touched.
-    for (const preserved of ['cookies', 'douyu', 'rooms', 'events', 'Local Storage']) {
+    for (const preserved of ['login-cookies', 'douyu', 'rooms', 'events', 'Local Storage']) {
       const dir = path.join(root, preserved)
       fs.mkdirSync(dir, { recursive: true })
       fs.writeFileSync(path.join(dir, 'keep.json'), '{"ok":true}')
@@ -77,7 +77,7 @@ describe('StartupGuard and transient cache self-healing', () => {
     for (const cache of TRANSIENT_CHROMIUM_CACHES) {
       expect(fs.existsSync(path.join(root, cache))).toBe(false)
     }
-    for (const preserved of ['cookies', 'douyu', 'rooms', 'events', 'Local Storage']) {
+    for (const preserved of ['login-cookies', 'douyu', 'rooms', 'events', 'Local Storage']) {
       expect(fs.readFileSync(path.join(root, preserved, 'keep.json'), 'utf8')).toBe('{"ok":true}')
     }
 
@@ -120,7 +120,7 @@ describe('StartupGuard and transient cache self-healing', () => {
     fs.mkdirSync(path.join(root, 'Code Cache'), { recursive: true })
     fs.writeFileSync(path.join(root, STARTUP_STATE_FILE), '\u0000\u0000{corrupt')
 
-    expect(purgeTransientChromiumCaches(root, ['GPUCache', 'cookies'])).toEqual([])
+    expect(purgeTransientChromiumCaches(root, ['GPUCache', 'login-cookies'])).toEqual([])
     expect(fs.readFileSync(path.join(outside, 'external.txt'), 'utf8')).toBe('protected')
 
     const guard = new StartupGuard(root)

@@ -246,8 +246,8 @@ test.describe('主进程接口与安全边界', () => {
         seededUserData = userDataDir
         await mkdir(path.join(userDataDir, 'GPUCache'), { recursive: true })
         await writeFile(path.join(userDataDir, 'GPUCache', 'corrupt.bin'), 'corrupt-shader')
-        await mkdir(path.join(userDataDir, 'cookies'), { recursive: true })
-        await writeFile(path.join(userDataDir, 'cookies', 'keep.txt'), 'preserved')
+        await mkdir(path.join(userDataDir, 'login-cookies'), { recursive: true })
+        await writeFile(path.join(userDataDir, 'login-cookies', 'keep.txt'), 'preserved')
         await mkdir(path.join(userDataDir, 'capture'), { recursive: true })
         await mkdir(path.join(userDataDir, 'douyu'), { recursive: true })
         await writeFile(path.join(userDataDir, 'capture', 'settings.json'), '\u0000{corrupt-capture')
@@ -276,7 +276,7 @@ test.describe('主进程接口与安全边界', () => {
 
       // Corrupt shader entry inside GPUCache was purged before Chromium booted, while cookies remained untouched.
       await expect(stat(path.join(seededUserData, 'GPUCache', 'corrupt.bin'))).rejects.toThrow()
-      expect(await readFile(path.join(seededUserData, 'cookies', 'keep.txt'), 'utf8')).toBe('preserved')
+      expect(await readFile(path.join(seededUserData, 'login-cookies', 'keep.txt'), 'utf8')).toBe('preserved')
 
       // Corrupt JSON files were quarantined with .corrupt-*.bak suffixes.
       expect((await readdir(path.join(seededUserData, 'capture'))).some(name => name.startsWith('settings.json.corrupt-'))).toBe(true)
