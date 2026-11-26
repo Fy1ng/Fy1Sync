@@ -1,10 +1,10 @@
 /**
  * Compact wire codec for ~5fps 64x36 frame fingerprints produced by `frameHashCore.mjs`.
  *
- * Preserves exact 64x36 geometry and 12x15-bit pHash blocks so existing `matchFrames`
- * thresholds remain valid without recalibrating spatial dimensions.
- * Detail residuals (range [-255, 255]) are quantized at 2-level step into signed Int8
- * (max quantization error <= 1/255 ≈ 0.0039, well below `maxDetail = 0.075`).
+ * Version 2 applies lossless inter-frame delta coding (mod-256 wrap-around) to the
+ * quantized Int8 detail planes before deflate-raw compression, drastically shrinking
+ * wire payloads on mostly-static broadcast HUDs/backgrounds with zero extra quantization
+ * loss relative to Version 1. Both v1 and v2 payloads are decoded cleanly.
  */
 
 import { HEIGHT, WIDTH, type FrameFingerprint, type HashFrame } from './frameHashCore.mjs'
@@ -12,7 +12,8 @@ import type { PeerFingerprintEncoding } from '../../sync-relay/protocol'
 
 const MAGIC_0 = 0x46 // 'F'
 const MAGIC_1 = 0x50 // 'P'
-const CODEC_VERSION = 1
+const CODEC_VERSION_V1 = 1
+const CODEC_VERSION_V2 = 2
 const HASH_COUNT = 12
 const DETAIL_LENGTH = (WIDTH * HEIGHT) / 4 // 64 * 36 = 2304
 const VALID_BITMAP_BYTES = DETAIL_LENGTH / 8 // 288
@@ -33,8 +34,7 @@ function clampInt8(value: number): number {
 
 export function packFingerprintFrames(frames: readonly HashFrame[]): Uint8Array {
   const count = Math.min(frames.length, 400)
-  let totalBytes = 4 // magic(2) + version(1) + flags(1) + frameCount(2) -> 6 bytes header
-  totalBytes = 6
+  let totalBytes = 6
   const hasMasks: boolean[] = []
   for (let i = 0; i < count; i++) {
     const valid = frames[i]!.fp.valid
@@ -43,7 +43,6 @@ export function packFingerprintFrames(frames: readonly HashFrame[]): Uint8Array 
       if (!valid[p]) { masked = true; break }
     }
     hasMasks.push(masked)
-    // pts(8) + flags(1) + hashes(12*2=24) + detail(2304) + optional valid bitmap(288)
     totalBytes += 8 + 1 + HASH_COUNT * 2 + DETAIL_LENGTH + (masked ? VALID_BITMAP_BYTES : 0)
   }
 
@@ -52,10 +51,11 @@ export function packFingerprintFrames(frames: readonly HashFrame[]): Uint8Array 
   const out = new Uint8Array(buffer)
   out[0] = MAGIC_0
   out[1] = MAGIC_1
-  out[2] = CODEC_VERSION
+  out[2] = CODEC_VERSION_V2
   out[3] = 0
   view.setUint16(4, count, true)
 
+  const prevQuant = new Uint8Array(DETAIL_LENGTH)
   let offset = 6
   for (let i = 0; i < count; i++) {
     const frame = frames[i]!
@@ -69,8 +69,14 @@ export function packFingerprintFrames(frames: readonly HashFrame[]): Uint8Array 
       offset += 2
     }
     for (let p = 0; p < DETAIL_LENGTH; p++) {
-      const q = clampInt8((frame.fp.detail[p] ?? 0) / QUANT_STEP)
-      out[offset++] = q & 0xff
+      const curU8 = clampInt8((frame.fp.detail[p] ?? 0) / QUANT_STEP) & 0xff
+      if (i === 0) {
+        out[offset++] = curU8
+      } else {
+        // Exact invertible mod-256 delta: static pixels encode as 0 for high deflate compression.
+        out[offset++] = (curU8 - prevQuant[p]!) & 0xff
+      }
+      prevQuant[p] = curU8
     }
     if (masked) {
       for (let byteIdx = 0; byteIdx < VALID_BITMAP_BYTES; byteIdx++) {
@@ -86,14 +92,19 @@ export function packFingerprintFrames(frames: readonly HashFrame[]): Uint8Array 
 }
 
 export function unpackFingerprintFrames(bytes: Uint8Array): HashFrame[] {
-  if (bytes.length < 6 || bytes[0] !== MAGIC_0 || bytes[1] !== MAGIC_1 || bytes[2] !== CODEC_VERSION) {
+  if (bytes.length < 6 || bytes[0] !== MAGIC_0 || bytes[1] !== MAGIC_1) {
     throw new Error('invalid peer fingerprint payload header')
+  }
+  const version = bytes[2]!
+  if (version !== CODEC_VERSION_V1 && version !== CODEC_VERSION_V2) {
+    throw new Error('unsupported peer fingerprint payload version')
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const count = view.getUint16(4, true)
   if (count > 400) throw new Error('peer fingerprint frame count exceeds limit')
 
   const frames: HashFrame[] = []
+  const prevQuant = new Uint8Array(DETAIL_LENGTH)
   let offset = 6
   for (let i = 0; i < count; i++) {
     if (offset + 9 + HASH_COUNT * 2 + DETAIL_LENGTH > bytes.length) {
@@ -110,8 +121,12 @@ export function unpackFingerprintFrames(bytes: Uint8Array): HashFrame[] {
     }
     const detail = new Float32Array(DETAIL_LENGTH)
     for (let p = 0; p < DETAIL_LENGTH; p++) {
-      const u = bytes[offset++]!
-      const signed = u >= 128 ? u - 256 : u
+      const encodedByte = bytes[offset++]!
+      const curU8 = version === CODEC_VERSION_V2 && i > 0
+        ? (prevQuant[p]! + encodedByte) & 0xff
+        : encodedByte
+      prevQuant[p] = curU8
+      const signed = curU8 >= 128 ? curU8 - 256 : curU8
       detail[p] = signed * QUANT_STEP
     }
     const valid = new Uint8Array(DETAIL_LENGTH)

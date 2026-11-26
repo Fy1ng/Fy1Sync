@@ -102,7 +102,7 @@ describe('PeerSync full loopback WebSocket integration', () => {
     svcB.send({ type: 'join_room', roomCode: joinedA.roomCode, nickname: 'GuestB' })
     const joinedB = await waitForMessage(eventsB, 'room_joined')
 
-    // Host A publishes its root mapping anchor at mediaTime = 120s.
+    // Host A publishes its root mapping anchor at mediaTime = 120s -> B receives compact anchor_patch.
     const rootA = createRootMapping('official:1:0', serverClock)
     svcA.send({
       type: 'anchor_update',
@@ -119,20 +119,21 @@ describe('PeerSync full loopback WebSocket integration', () => {
         mapping: { originM: rootA.originM, originC: rootA.originC, slope: rootA.slope, mappingRevision: rootA.mappingRevision },
       },
     })
-    await waitForMessage(eventsB, 'room_state', s => Boolean(s.members.find(m => m.memberId === joinedA.memberId)?.anchor?.calibrated))
+    const patchFromA = await waitForMessage(eventsB, 'anchor_patch', p => p.memberId === joinedA.memberId && p.anchor.calibrated)
+    expect(patchFromA.anchor.mediaTime).toBe(120)
 
     // Guest B requests fingerprints from Host A over real loopback WS.
-    svcB.send({ type: 'request_fingerprint', requestId: 'fp-e2e-1', targetMemberId: joinedA.memberId, maxSeconds: 15 })
+    svcB.send({ type: 'request_fingerprint', requestId: 'fp-e2e-1', targetMemberId: joinedA.memberId, maxSeconds: 12 })
     const reqAtA = await waitForMessage(eventsA, 'fingerprint_request', m => m.requestId === 'fp-e2e-1')
 
-    // Host A generates 10s @ 5fps frames (pts 110..120) and sends compressed quantized window over WS.
+    // Host A generates 12s @ 5fps frames (pts 108..120) and sends delta-coded compressed window over WS.
     const framesA: HashFrame[] = []
     const framesB: HashFrame[] = []
-    for (let k = 0; k < 50; k++) {
+    for (let k = 0; k < 60; k++) {
       const contentT = k * 0.2
-      framesA.push({ pts: 110 + contentT, fp: fingerprint(syntheticGray(contentT)) })
-      // Guest B is watching a stream whose local media timeline is +200s relative to A, currently 6s ahead of A.
-      framesB.push({ pts: 310 + contentT, fp: fingerprint(syntheticGray(contentT)) })
+      framesA.push({ pts: 108 + contentT, fp: fingerprint(syntheticGray(contentT)) })
+      // Guest B is watching a stream whose local media timeline is +200s relative to A.
+      framesB.push({ pts: 308 + contentT, fp: fingerprint(syntheticGray(contentT)) })
     }
     const encoded = await encodePeerWindow(framesA)
     svcA.send({
@@ -157,27 +158,27 @@ describe('PeerSync full loopback WebSocket integration', () => {
     expect(Math.abs(mediaTimeToContentTime(320, mappingB) - 120)).toBeLessThan(0.05)
 
     // B is playing at mediaTime = 326s -> C_B = 126s -> 6s ahead of Host A (120s).
-    svcB.send({
-      type: 'anchor_update',
-      anchor: {
-        mediaTimelineEpoch: 'commentary:1:0',
-        mediaTime: 326,
-        srvWallMs: serverClock,
-        rate: 1,
-        playing: true,
-        backMarginSec: 40,
-        forwardMarginSec: 12,
-        calibrated: true,
-        referenceRole: 'commentary',
-        mapping: { originM: mappingB.originM, originC: mappingB.originC, slope: mappingB.slope, mappingRevision: mappingB.mappingRevision },
-      },
-    })
-    const stateWithBoth = await waitForMessage(
-      eventsB,
-      'room_state',
-      s => Boolean(s.members.find(m => m.memberId === joinedB.memberId)?.anchor?.calibrated),
+    const anchorB = {
+      mediaTimelineEpoch: 'commentary:1:0',
+      mediaTime: 326,
+      srvWallMs: serverClock,
+      rate: 1,
+      playing: true,
+      backMarginSec: 40,
+      forwardMarginSec: 12,
+      calibrated: true,
+      referenceRole: 'commentary' as const,
+      mapping: { originM: mappingB.originM, originC: mappingB.originC, slope: mappingB.slope, mappingRevision: mappingB.mappingRevision },
+    }
+    svcB.send({ type: 'anchor_update', anchor: anchorB })
+    const patchFromB = await waitForMessage(eventsA, 'anchor_patch', p => p.memberId === joinedB.memberId && p.anchor.calibrated)
+    expect(patchFromB.anchor.mediaTime).toBe(326)
+
+    const membersAtB = joinedB.members.map(m =>
+      m.memberId === joinedA.memberId ? { ...m, anchor: patchFromA.anchor }
+        : m.memberId === joinedB.memberId ? { ...m, anchor: anchorB } : m,
     )
-    const summary = evaluateRoomSync(stateWithBoth.members, stateWithBoth.hostId, joinedB.memberId, serverClock)
+    const summary = evaluateRoomSync(membersAtB, joinedB.hostId, joinedB.memberId, serverClock)
     const selfEval = summary.members.find(m => m.isSelf)
     expect(selfEval?.status).toBe('ahead')
     expect(selfEval?.leadSeconds).toBeCloseTo(6, 1)

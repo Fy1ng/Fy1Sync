@@ -23,7 +23,7 @@ import {
   type ServerToClientMessage,
 } from '../../sync-relay/protocol'
 import { RendererClockSync, type ClockSyncState } from './clockSync'
-import { decodePeerWindow, encodePeerWindow } from './peerFingerprintCodec'
+import { decodePeerWindow, encodePeerWindow, type EncodedPeerWindow } from './peerFingerprintCodec'
 import {
   adjustMappingOffset,
   composePeerMappingFromManualMark,
@@ -41,10 +41,12 @@ import {
 } from './peerSyncModel'
 
 const NICKNAME_STORAGE_KEY = 'fy1sync.peerSync.nickname.v1'
-const HEARTBEAT_INTERVAL_MS = 2_500
-const RECHECK_INTERVAL_MS = 90_000
+const HEARTBEAT_INTERVAL_MS = 4_000
+const RECHECK_INTERVAL_MS = 180_000
 const CLOCK_RECALIBRATE_INTERVAL_MS = 60_000
 const MANUAL_MARK_WINDOW_MS = 15_000
+const FINGERPRINT_CACHE_TTL_MS = 3_000
+const DEFAULT_FINGERPRINT_WINDOW_SECONDS = 12
 
 export interface PeerSyncApiTransport {
   connect(): Promise<ApiResult<PeerSyncTransportStatus>>
@@ -140,6 +142,8 @@ export class PeerSyncController {
   private lastSeenEpoch: string | null = null
   private lastPublishedPlaying: boolean | null = null
   private lastPublishedMedia: { mediaTime: number; perfMs: number } | null = null
+  private lastSessionUiKey = ''
+  private encodedWindowCache: { epoch: string; maxSeconds: number; createdAtPerfMs: number; encoded: EncodedPeerWindow } | null = null
   private lastFingerprintAttemptAt = -Infinity
 
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
@@ -557,6 +561,20 @@ export class PeerSyncController {
         this.notify()
         return
       }
+      case 'anchor_patch': {
+        if (msg.roomCode !== this.roomCode) return
+        const idx = this.members.findIndex(m => m.memberId === msg.memberId)
+        if (idx === -1) return
+        const updated = [...this.members]
+        updated[idx] = { ...updated[idx]!, anchor: msg.anchor }
+        this.members = updated
+        if (!this.mapping && this.hasCalibratedRemotePeer()) {
+          void this.requestPeerFingerprint(true)
+        }
+        this.evaluateAutoFollow()
+        this.notify()
+        return
+      }
       case 'fingerprint_request': {
         void this.respondWithFingerprints(msg.requestId, msg.fromMemberId, msg.maxSeconds)
         return
@@ -624,7 +642,13 @@ export class PeerSyncController {
       }
     }
     if (shouldPublish) void this.publishAnchorNow()
-    this.notify()
+    const media = this.session.snapshot.media
+    const dualLoaded = media.official.status === 'ready' && media.commentary.status === 'ready'
+    const uiKey = `${epoch ?? ''}|${dualLoaded && !this.session.isPairAligned() ? 1 : 0}|${this.session.snapshot.peerWait ? 1 : 0}`
+    if (shouldPublish || uiKey !== this.lastSessionUiKey) {
+      this.lastSessionUiKey = uiKey
+      this.notify()
+    }
   }
 
   private ensureRootMappingIfHost(): void {
@@ -690,7 +714,7 @@ export class PeerSyncController {
       type: 'request_fingerprint',
       requestId,
       targetMemberId: target.memberId,
-      maxSeconds: 20,
+      maxSeconds: DEFAULT_FINGERPRINT_WINDOW_SECONDS,
     })
   }
 
@@ -700,13 +724,37 @@ export class PeerSyncController {
       await this.send({ type: 'fingerprint_response', requestId, toMemberId: fromMemberId, ok: false, reason: 'no-source' })
       return
     }
-    const frames = await this.session.exportPeerFingerprints(Math.min(25, maxSeconds))
+    const clampedSeconds = Math.max(5, Math.min(20, maxSeconds))
+    const nowPerf = this.perfNow()
+    const cached = this.encodedWindowCache
+    if (cached && cached.epoch === reading.mediaTimelineEpoch
+      && cached.maxSeconds === clampedSeconds
+      && nowPerf - cached.createdAtPerfMs <= FINGERPRINT_CACHE_TTL_MS) {
+      await this.send({
+        type: 'fingerprint_response',
+        requestId,
+        toMemberId: fromMemberId,
+        ok: true,
+        mediaTimelineEpoch: reading.mediaTimelineEpoch,
+        encoding: cached.encoded.encoding,
+        payloadBase64: cached.encoded.payloadBase64,
+        frameCount: cached.encoded.frameCount,
+      })
+      return
+    }
+    const frames = await this.session.exportPeerFingerprints(clampedSeconds)
     if (frames.length < 8) {
       await this.send({ type: 'fingerprint_response', requestId, toMemberId: fromMemberId, ok: false, reason: 'short-window' })
       return
     }
     try {
       const encoded = await encodePeerWindow(frames)
+      this.encodedWindowCache = {
+        epoch: reading.mediaTimelineEpoch,
+        maxSeconds: clampedSeconds,
+        createdAtPerfMs: this.perfNow(),
+        encoded,
+      }
       await this.send({
         type: 'fingerprint_response',
         requestId,
@@ -904,7 +952,17 @@ export class PeerSyncController {
         },
       } : {}),
     }
+    // Update self member anchor locally so the server never needs to echo anchor_patch back to sender.
+    if (this.memberId) {
+      const idx = this.members.findIndex(m => m.memberId === this.memberId)
+      if (idx !== -1) {
+        const next = [...this.members]
+        next[idx] = { ...next[idx]!, anchor }
+        this.members = next
+      }
+    }
     await this.transport.send({ type: 'anchor_update', anchor })
+    this.notify()
   }
 
   private onManualIntervention(): void {

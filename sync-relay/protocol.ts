@@ -122,6 +122,13 @@ export type ServerToClientMessage =
     roomRevision: number
     members: PeerRoomMemberSnapshot[]
   }
+  | {
+    type: 'anchor_patch'
+    roomCode: string
+    memberId: string
+    roomRevision: number
+    anchor: PeerAnchorPayload
+  }
   | { type: 'fingerprint_request'; requestId: string; fromMemberId: string; maxSeconds: number }
   | {
     type: 'fingerprint_response'
@@ -275,7 +282,7 @@ export function parseClientMessage(raw: unknown): ClientToServerMessage | null {
     }
     case 'request_fingerprint': {
       if (!safeId(raw.requestId) || !safeId(raw.targetMemberId)) return null
-      const maxSeconds = raw.maxSeconds === undefined ? 25
+      const maxSeconds = raw.maxSeconds === undefined ? 12
         : finite(raw.maxSeconds, 5, 75) ? raw.maxSeconds : null
       if (maxSeconds === null) return null
       return { type: 'request_fingerprint', requestId: raw.requestId, targetMemberId: raw.targetMemberId, maxSeconds }

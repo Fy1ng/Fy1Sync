@@ -142,8 +142,16 @@ class InMemoryRelayHub {
             break
           case 'anchor_update':
             if (record.roomCode && record.memberId) {
-              const state = this.manager.updateAnchor(record.roomCode, record.memberId, msg.anchor)
-              if (state) broadcastRoom(state.roomCode, { type: 'room_state', ...state })
+              const updated = this.manager.updateAnchor(record.roomCode, record.memberId, msg.anchor)
+              if (updated) {
+                broadcastRoom(record.roomCode, {
+                  type: 'anchor_patch',
+                  roomCode: record.roomCode,
+                  memberId: record.memberId,
+                  roomRevision: updated.roomRevision,
+                  anchor: msg.anchor,
+                }, record.memberId)
+              }
             }
             break
           case 'manual_mark':

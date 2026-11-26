@@ -35,7 +35,8 @@ interface ClientSession {
   roomCode: string | null
   memberId: string | null
   alive: boolean
-  msgTimestamps: number[]
+  rateWindowSec: number
+  rateWindowCount: number
 }
 
 export class SyncRelayServer {
@@ -50,6 +51,7 @@ export class SyncRelayServer {
   private readonly httpServer: Server
   private readonly wss: WebSocketServer
   private readonly sessions = new Set<ClientSession>()
+  private readonly roomSessions = new Map<string, Set<ClientSession>>()
   private readonly memberSockets = new Map<string, ClientSession>()
   private sweepTimer: ReturnType<typeof setInterval> | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
@@ -130,6 +132,7 @@ export class SyncRelayServer {
       try { session.socket.terminate() } catch { /* ignore */ }
     }
     this.sessions.clear()
+    this.roomSessions.clear()
     this.memberSockets.clear()
     await new Promise<void>(resolve => this.wss.close(() => resolve()))
     if (this.started) {
@@ -194,7 +197,8 @@ export class SyncRelayServer {
       roomCode: null,
       memberId: null,
       alive: true,
-      msgTimestamps: [],
+      rateWindowSec: 0,
+      rateWindowCount: 0,
     }
     this.sessions.add(session)
 
@@ -211,13 +215,16 @@ export class SyncRelayServer {
   }
 
   private handleRawMessage(session: ClientSession, data: RawData): void {
-    const now = this.now()
-    session.msgTimestamps = session.msgTimestamps.filter(ts => now - ts < 1_000)
-    if (session.msgTimestamps.length >= this.maxMessagesPerSecond) {
+    const sec = Math.floor(this.now() / 1_000)
+    if (session.rateWindowSec !== sec) {
+      session.rateWindowSec = sec
+      session.rateWindowCount = 0
+    }
+    if (session.rateWindowCount >= this.maxMessagesPerSecond) {
       this.send(session.socket, { type: 'error', code: 'rate-limited', message: '发送过于频繁，请稍后再试' })
       return
     }
-    session.msgTimestamps.push(now)
+    session.rateWindowCount++
 
     let parsedJson: unknown
     try {
@@ -277,9 +284,7 @@ export class SyncRelayServer {
           return
         }
         const { roomCode, memberId, reconnectToken, state } = result.value
-        session.roomCode = roomCode
-        session.memberId = memberId
-        this.memberSockets.set(this.memberKey(roomCode, memberId), session)
+        this.attachToRoom(session, roomCode, memberId)
         this.send(session.socket, {
           type: 'room_joined',
           roomCode,
@@ -301,13 +306,12 @@ export class SyncRelayServer {
         const { roomCode, memberId, reconnectToken, state } = result.value
         const prev = this.memberSockets.get(this.memberKey(roomCode, memberId))
         if (prev && prev !== session) {
+          this.removeSessionFromRoomIndex(prev)
           prev.roomCode = null
           prev.memberId = null
           try { prev.socket.close(1000, 'replaced') } catch { /* ignore */ }
         }
-        session.roomCode = roomCode
-        session.memberId = memberId
-        this.memberSockets.set(this.memberKey(roomCode, memberId), session)
+        this.attachToRoom(session, roomCode, memberId)
         this.send(session.socket, {
           type: 'room_joined',
           roomCode,
@@ -328,8 +332,17 @@ export class SyncRelayServer {
           this.send(session.socket, { type: 'error', code: 'not-in-room', message: '当前未加入房间' })
           return
         }
-        const state = this.manager.updateAnchor(session.roomCode, session.memberId, msg.anchor)
-        if (state) this.broadcastRoomState(state)
+        const updated = this.manager.updateAnchor(session.roomCode, session.memberId, msg.anchor)
+        if (updated) {
+          // Incremental single-member patch to peers only (excludes sender; O(N) instead of O(N^2) bytes).
+          this.broadcastToRoom(session.roomCode, {
+            type: 'anchor_patch',
+            roomCode: session.roomCode,
+            memberId: session.memberId,
+            roomRevision: updated.roomRevision,
+            anchor: msg.anchor,
+          }, session.memberId)
+        }
         return
       }
       case 'set_host': {
@@ -430,9 +443,27 @@ export class SyncRelayServer {
     this.detachFromCurrentRoom(session, false)
   }
 
+  private attachToRoom(session: ClientSession, roomCode: string, memberId: string): void {
+    session.roomCode = roomCode
+    session.memberId = memberId
+    this.memberSockets.set(this.memberKey(roomCode, memberId), session)
+    let bucket = this.roomSessions.get(roomCode)
+    if (!bucket) { bucket = new Set(); this.roomSessions.set(roomCode, bucket) }
+    bucket.add(session)
+  }
+
+  private removeSessionFromRoomIndex(session: ClientSession): void {
+    if (!session.roomCode) return
+    const bucket = this.roomSessions.get(session.roomCode)
+    if (!bucket) return
+    bucket.delete(session)
+    if (bucket.size === 0) this.roomSessions.delete(session.roomCode)
+  }
+
   private detachFromCurrentRoom(session: ClientSession, explicitLeave: boolean): void {
     const { roomCode, memberId } = session
     if (!roomCode || !memberId) return
+    this.removeSessionFromRoomIndex(session)
     session.roomCode = null
     session.memberId = null
     const key = this.memberKey(roomCode, memberId)
@@ -449,7 +480,8 @@ export class SyncRelayServer {
   }
 
   private runSweep(): void {
-    const { updated } = this.manager.sweep()
+    const { updated, destroyed } = this.manager.sweep()
+    for (const code of destroyed) this.roomSessions.delete(code)
     for (const state of updated) {
       this.broadcastRoomState(state)
     }
@@ -477,9 +509,11 @@ export class SyncRelayServer {
   }
 
   private broadcastToRoom(roomCode: string, message: ServerToClientMessage, excludeMemberId?: string): void {
+    const bucket = this.roomSessions.get(roomCode)
+    if (!bucket || bucket.size === 0) return
     const encoded = JSON.stringify(message)
-    for (const session of this.sessions) {
-      if (session.roomCode !== roomCode || !session.memberId) continue
+    for (const session of bucket) {
+      if (!session.memberId) continue
       if (excludeMemberId && session.memberId === excludeMemberId) continue
       if (session.socket.readyState === WebSocket.OPEN) {
         try { session.socket.send(encoded) } catch { /* ignore */ }

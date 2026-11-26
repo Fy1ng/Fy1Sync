@@ -100,7 +100,9 @@ export class FrameHashSampler {
         const wall = performance.now()
         const presented = timing ? wall + timing.expectedDisplayTime - timing.callbackTime : wall
         this.anchors[role] = { media, wall: presented, rate: video.playbackRate, epoch }
-        const interval = this.active ? 0 : 1 / 15
+        // In solo peer-sync mode (single active role, no local dual-stream measurement),
+        // sample directly at the ~5fps history cadence to cut GPU readback & DCT CPU by ~67%.
+        const interval = this.active ? 0 : allowed.length === 1 ? 0.19 : 1 / 15
         if (media - this.lastCapture[role] < interval || this.inFlight[role] || this.grabbers[role].busy) return
         this.lastCapture[role] = media
         const roi = options.config().regions[role] ?? FULL_FRAME_ROI

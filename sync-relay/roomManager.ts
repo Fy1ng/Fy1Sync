@@ -214,14 +214,14 @@ export class RoomManager {
     }
   }
 
-  updateAnchor(roomCode: string, memberId: string, anchor: PeerAnchorPayload): RoomStateView | null {
+  updateAnchor(roomCode: string, memberId: string, anchor: PeerAnchorPayload): { roomRevision: number } | null {
     const room = this.rooms.get(roomCode)
     const member = room?.members.get(memberId)
     if (!room || !member) return null
     member.anchor = anchor
     room.lastActivityAt = this.now()
     room.revision++
-    return this.snapshot(room)
+    return { roomRevision: room.revision }
   }
 
   setHost(roomCode: string, actorMemberId: string, targetMemberId: string): ManagerResult<RoomStateView> {

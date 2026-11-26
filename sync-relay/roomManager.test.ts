@@ -91,7 +91,8 @@ describe('RoomManager', () => {
     if (!extra.ok) expect(extra.code).toBe('room-full')
 
     const updated = manager.updateAnchor(host.value.roomCode, guest.value.memberId, sampleAnchor())
-    expect(updated?.members.find(m => m.memberId === guest.value.memberId)?.anchor?.mediaTime).toBe(120.5)
+    expect(updated?.roomRevision).toBeGreaterThan(1)
+    expect(manager.getRoomState(host.value.roomCode)?.members.find(m => m.memberId === guest.value.memberId)?.anchor?.mediaTime).toBe(120.5)
 
     // Only host can transfer host.
     expect(manager.setHost(host.value.roomCode, guest.value.memberId, guest.value.memberId).ok).toBe(false)
