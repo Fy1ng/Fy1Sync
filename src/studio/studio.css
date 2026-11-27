@@ -2291,8 +2291,177 @@ body,
   color: var(--drift);
 }
 
-.studio .say-note[data-state='succeeded'] {
+.studio .say-note[data-state='succeeded'],
+.studio .say-note[data-state='accepted'] {
   color: var(--lock);
+}
+
+.studio .say-reply {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--ash);
+  background: rgb(255 255 255 / 6%);
+  border-radius: 8px;
+}
+
+.studio .say.has-emote {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.studio .say-emote-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 18px;
+  color: var(--ash);
+  background: rgb(255 255 255 / 6%);
+}
+
+.studio .say-emote-btn:hover,
+.studio .say-emote-btn[aria-expanded='true'] {
+  color: var(--chalk);
+  background: rgb(255 255 255 / 12%);
+}
+
+.bili-emote-pop {
+  width: 304px;
+  max-width: calc(100vw - 24px);
+  padding: 10px;
+}
+
+.bili-emote-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bili-emote-tabs {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  scrollbar-width: thin;
+}
+
+.bili-emote-tabs button {
+  flex: none;
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--ash);
+  background: transparent;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.bili-emote-tabs button:hover {
+  color: var(--chalk);
+  background: rgb(255 255 255 / 7%);
+}
+
+.bili-emote-tabs button.is-on {
+  color: var(--ink);
+  font-weight: 600;
+  background: var(--chalk);
+}
+
+.bili-emote-grid {
+  display: grid;
+  gap: 4px;
+  max-height: 224px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+}
+
+.bili-emote-grid.is-inline {
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+
+.bili-emote-grid.is-large {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.bili-emote-btn {
+  display: grid;
+  place-items: center;
+  padding: 4px;
+  background: transparent;
+  border-radius: 8px;
+}
+
+.bili-emote-btn.is-inline {
+  height: 36px;
+}
+
+.bili-emote-btn.is-large {
+  height: 50px;
+}
+
+.bili-emote-btn:not(:disabled):hover,
+.bili-emote-btn:not(:disabled):focus-visible {
+  background: rgb(255 255 255 / 12%);
+}
+
+.bili-emote-btn.is-locked {
+  opacity: 0.38;
+  filter: grayscale(0.75);
+}
+
+.bili-emote-btn:disabled {
+  cursor: not-allowed;
+}
+
+.bili-emote-btn.is-inline .bili-emote-thumb {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+}
+
+.bili-emote-btn.is-large .bili-emote-thumb {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+}
+
+.bili-emote-fallback {
+  font-size: 11px;
+  color: var(--ash);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.bili-emote-foot {
+  display: flex;
+  align-items: center;
+  min-height: 18px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--ash-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bili-emote-status {
+  margin: 0;
+  padding: 12px 6px;
+  font-size: 12px;
+  color: var(--ash);
+  text-align: center;
+}
+
+.studio .say-reply-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---------- sheets: settings, Douyu ---------- */

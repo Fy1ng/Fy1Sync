@@ -32,6 +32,7 @@ export interface BilibiliGift {
 
 export interface BilibiliMetadata {
   bilibiliUid?: string
+  bilibiliDmid?: string
   emotes?: BilibiliEmote[]
   bilibiliEmoteKind?: 'inline' | 'image'
   superChat?: BilibiliSuperChat
@@ -99,6 +100,8 @@ export function copyBilibiliMetadata(raw: BilibiliMetadata): BilibiliMetadata {
   const result: BilibiliMetadata = {}
   const uid = bilibiliId(raw.bilibiliUid)
   if (uid) result.bilibiliUid = uid
+  const dmid = bilibiliText(raw.bilibiliDmid, 80)?.trim()
+  if (dmid && /^[A-Za-z0-9_-]{1,80}$/.test(dmid)) result.bilibiliDmid = dmid
   if (Array.isArray(raw.emotes)) {
     const emotes = raw.emotes.slice(0, 32).flatMap(emote => {
       const url = bilibiliImageUrl(emote?.url)

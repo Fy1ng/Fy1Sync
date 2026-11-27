@@ -38,6 +38,8 @@ import type { FeatureApi } from './featureApi'
 import type { FeatureCallContext, FeatureEvent } from '../electron/featureContracts'
 import type { DouyinMessageSender } from './douyin/messageSender'
 import { douyinMessageRoom, douyinMessageText } from '../src/core/douyinMessage'
+import type { BilibiliMessageSender } from './bilibili/messageSender'
+import { bilibiliEmoteUnique, bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../src/core/bilibiliMessage'
 
 export interface AcquisitionService {
   resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions): Promise<ResolveResult>
@@ -66,6 +68,7 @@ export type DesktopServiceDeps = {
   douyuTasks?: DouyuTaskManager
   douyuRenewal?: DouyuRenewalService
   douyinMessages?: Pick<DouyinMessageSender, 'state' | 'send'>
+  bilibiliMessages?: Pick<BilibiliMessageSender, 'state' | 'send'>
   features?: FeatureApi
 }
 
@@ -220,6 +223,51 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (!context?.isCurrent?.()) return fail('room-changed', '请先在当前窗口连接目标抖音房间')
             if (!deps.douyinMessages) return fail('not-available', '抖音发送服务不可用')
             return { ok:true, value:await deps.douyinMessages.send({ room:args.room, text:douyinMessageText(args.text)!, expectedUid:args.expectedUid }, undefined, context.isCurrent) }
+          }
+          case 'getPlatformSendState': {
+            if (!fields(args, ['room'], ['refresh']) || typeof args.room !== 'string'
+              || (args.refresh !== undefined && args.refresh !== true)) {
+              return fail('invalid-arguments', '平台账号状态参数无效')
+            }
+            if (bilibiliMessageRoom(args.room)) {
+              if (!deps.bilibiliMessages) return fail('not-available', '哔哩哔哩发送服务不可用')
+              return { ok: true, value: await deps.bilibiliMessages.state(args.room, undefined, args.refresh === true) }
+            }
+            return fail('invalid-arguments', '暂不支持该平台发送弹幕')
+          }
+          case 'sendPlatformMessage': {
+            if (!fields(args, ['room', 'text', 'expectedUid'], ['reply', 'dmType']) || typeof args.room !== 'string') {
+              return fail('invalid-arguments', '弹幕发送参数无效')
+            }
+            if (bilibiliMessageRoom(args.room)) {
+              const isEmote = args.dmType === 1
+              if (args.dmType !== undefined && args.dmType !== 1) {
+                return fail('invalid-arguments', '哔哩哔哩弹幕类型无效')
+              }
+              const text = isEmote ? bilibiliEmoteUnique(args.text) : bilibiliMessageText(args.text)
+              const reply = bilibiliMessageReply(args.reply)
+              if (!text || reply === null || (isEmote && reply !== undefined)
+                || typeof args.expectedUid !== 'string' || !/^[1-9]\d{0,19}$/.test(args.expectedUid)) {
+                return fail('invalid-arguments', '哔哩哔哩发送参数无效')
+              }
+              if (!context?.isCurrent?.()) return fail('room-changed', '请先在当前窗口连接目标直播间')
+              if (!deps.bilibiliMessages) return fail('not-available', '哔哩哔哩发送服务不可用')
+              return {
+                ok: true,
+                value: await deps.bilibiliMessages.send(
+                  {
+                    room: args.room,
+                    text,
+                    expectedUid: args.expectedUid,
+                    ...(isEmote ? { dmType: 1 as const } : {}),
+                    ...(reply ? { reply } : {}),
+                  },
+                  undefined,
+                  context.isCurrent,
+                ),
+              }
+            }
+            return fail('invalid-arguments', '暂不支持该平台发送弹幕')
           }
           case 'listDouyuAccounts': {
             if (args !== undefined) return fail('invalid-arguments', '此接口不接受参数')

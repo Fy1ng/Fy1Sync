@@ -375,6 +375,7 @@ const PATHS = {
   // Lucide `corner-down-left` (ISC): the key the field submits with.
   enter: <path d="M20 4v7a4 4 0 0 1-4 4H4M9 10l-5 5 5 5" />,
   trophy: <path d="M8 4.5h8v4.2a4 4 0 0 1-8 0V4.5ZM8 6H4.8a3 3 0 0 0 3.3 4M16 6h3.2a3 3 0 0 1-3.3 4M12 12.7V16M8.5 19.5h7M10 16h4v3.5h-4Z" />,
+  smile: <><circle cx="12" cy="12" r="8.5" /><path d="M8.8 14.4a4.2 4.2 0 0 0 6.4 0" /><circle cx="9.2" cy="10" r="1" fill="currentColor" stroke="none" /><circle cx="14.8" cy="10" r="1" fill="currentColor" stroke="none" /></>,
 } as const
 
 export type IconName = keyof typeof PATHS

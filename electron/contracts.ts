@@ -23,6 +23,8 @@ export interface WindowState { maximized: boolean; fullscreen: boolean; focused:
 export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, BrowserImportMethods {
   getDouyinSendState: { args: undefined | { refresh: true }; result: import('../src/core/douyinMessage').DouyinSendState }
   sendDouyinMessage: { args: import('../src/core/douyinMessage').DouyinMessageInput; result: import('../src/core/douyinMessage').DouyinMessageOutcome }
+  getPlatformSendState: { args: { room: string; refresh?: true }; result: import('../src/core/bilibiliMessage').PlatformSendState }
+  sendPlatformMessage: { args: import('../src/core/bilibiliMessage').PlatformMessageInput; result: import('../src/core/bilibiliMessage').PlatformMessageOutcome }
   windowControl: { args: { action: 'minimize' | 'toggle-maximize' | 'close' }; result: WindowState }
   getWindowState: { args: undefined; result: WindowState }
   listDouyuAccounts: { args: undefined; result: DouyuAccountsSnapshot }

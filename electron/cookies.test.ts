@@ -131,6 +131,34 @@ describe('private cookie storage', () => {
     expect(JSON.stringify(await manager.status())).not.toContain('fixture-auth')
   })
 
+  it('reports Bilibili send readiness separately from stream-quality login status', async () => {
+    const manager = store()
+    manager.write('bilibili', [
+      cookie({ domain: '.bilibili.com', name: 'SESSDATA', value: 'bili-sess-secret' }),
+      cookie({ domain: '.bilibili.com', name: 'DedeUserID', value: '42001' }),
+    ])
+    const withoutCsrf = await manager.status()
+    expect(withoutCsrf.bilibili).toMatchObject({
+      loggedIn: true,
+      canSend: false,
+      missingCredentialFields: ['bili_jct'],
+    })
+    expect(JSON.stringify(withoutCsrf)).not.toContain('bili-sess-secret')
+
+    manager.write('bilibili', [
+      cookie({ domain: '.bilibili.com', name: 'SESSDATA', value: 'bili-sess-secret' }),
+      cookie({ domain: '.bilibili.com', name: 'DedeUserID', value: '42001' }),
+      cookie({ domain: '.bilibili.com', name: 'bili_jct', value: 'bili-csrf-secret' }),
+    ])
+    const withCsrf = await manager.status()
+    expect(withCsrf.bilibili).toMatchObject({
+      loggedIn: true,
+      canSend: true,
+    })
+    expect(withCsrf.bilibili.missingCredentialFields).toBeUndefined()
+    expect(JSON.stringify(withCsrf)).not.toContain('bili-csrf-secret')
+  })
+
   it.each(['\nsecret', '\tsecret', '\0secret', 'a;b', 'a b'])('rejects unsafe cookie fields with a fixed error', value => {
     expect(() => store().write('youtube', [cookie({ value })])).toThrow('账号数据读写失败，未返回任何 cookie 数据')
     expect(fs.existsSync(path.join(root, 'cookies', 'youtube.txt'))).toBe(false)
