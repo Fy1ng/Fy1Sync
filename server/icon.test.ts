@@ -20,15 +20,73 @@ function png(bytes: Buffer) {
   return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20), color: bytes[25], chunks }
 }
 
+function paeth(a: number, b: number, c: number) {
+  const p = a + b - c
+  const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c)
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c
+}
+
+function decodeRgba(width: number, height: number, scanlines: Buffer) {
+  const bpp = 4, stride = width * bpp
+  expect(scanlines.length).toBe(height * (stride + 1))
+  const rgba = Buffer.alloc(height * stride)
+  for (let y = 0; y < height; y++) {
+    const filter = scanlines[y * (stride + 1)]!
+    const src = y * (stride + 1) + 1
+    const dst = y * stride
+    for (let i = 0; i < stride; i++) {
+      const raw = scanlines[src + i]!
+      const left = i >= bpp ? rgba[dst + i - bpp]! : 0
+      const up = y > 0 ? rgba[dst - stride + i]! : 0
+      const upLeft = y > 0 && i >= bpp ? rgba[dst - stride + i - bpp]! : 0
+      let value = raw
+      if (filter === 1) value = (raw + left) & 0xff
+      else if (filter === 2) value = (raw + up) & 0xff
+      else if (filter === 3) value = (raw + ((left + up) >> 1)) & 0xff
+      else if (filter === 4) value = (raw + paeth(left, up, upLeft)) & 0xff
+      else expect(filter).toBe(0)
+      rgba[dst + i] = value
+    }
+  }
+  return rgba
+}
+
+function pixelAt(rgba: Buffer, width: number, x: number, y: number) {
+  const at = (y * width + x) * 4
+  return [rgba[at]!, rgba[at + 1]!, rgba[at + 2]!, rgba[at + 3]!] as const
+}
+
 describe('release artwork', () => {
-  it('ships the supplied square artwork without private PNG metadata', async () => {
+  it('ships the 1024x1024 RGBA studio artwork without private PNG metadata', async () => {
     const source = png(await readFile('packaging/icon-source.png'))
-    expect(source.width).toBe(1254)
-    expect(source.height).toBe(1254)
-    expect(source.color).toBe(2)
+    expect(source.width).toBe(1024)
+    expect(source.height).toBe(1024)
+    expect(source.color).toBe(6)
     expect(source.chunks.map(chunk => chunk.type)).toEqual(['IHDR', 'IDAT', 'IEND'])
-    const pixels = inflateSync(Buffer.concat(source.chunks.filter(chunk => chunk.type === 'IDAT').map(chunk => chunk.bytes)))
-    expect(pixels.length).toBe(1254 * (1254 * 3 + 1))
+    const scanlines = inflateSync(Buffer.concat(source.chunks.filter(chunk => chunk.type === 'IDAT').map(chunk => chunk.bytes)))
+    const rgba = decodeRgba(1024, 1024, scanlines)
+
+    // Corners remain transparent outside the rounded squircle safe margin.
+    for (const [x, y] of [[0, 0], [1023, 0], [0, 1023], [1023, 1023]] as const) {
+      expect(pixelAt(rgba, 1024, x, y)[3]).toBe(0)
+    }
+
+    // Dark obsidian studio background, sync-lock green axis, and warm chalk stream tracks.
+    const [bgR, bgG, bgB, bgA] = pixelAt(rgba, 1024, 760, 760)
+    expect(bgA).toBe(255)
+    expect(Math.max(bgR, bgG, bgB)).toBeLessThan(35)
+
+    const [lockR, lockG, lockB, lockA] = pixelAt(rgba, 1024, 300, 512)
+    expect(lockA).toBe(255)
+    expect(lockG).toBeGreaterThan(180)
+    expect(lockG).toBeGreaterThan(lockR + 40)
+    expect(lockG).toBeGreaterThan(lockB + 20)
+
+    const [chalkR, chalkG, chalkB, chalkA] = pixelAt(rgba, 1024, 600, 320)
+    expect(chalkA).toBe(255)
+    expect(chalkR).toBeGreaterThan(225)
+    expect(chalkG).toBeGreaterThan(220)
+    expect(chalkB).toBeGreaterThan(210)
   })
 
   it('provides all Windows shell resolutions and uses the same largest PNG at runtime', async () => {
@@ -48,6 +106,7 @@ describe('release artwork', () => {
       const length = ico.readUInt32LE(entry + 8), image = ico.subarray(nextOffset, nextOffset + length)
       const decoded = png(image)
       expect([decoded.width, decoded.height]).toEqual([size, size])
+      expect(decoded.color).toBe(6)
       if (size === 256) expect(image).toEqual(runtime)
       nextOffset += length
     }
