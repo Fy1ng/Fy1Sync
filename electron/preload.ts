@@ -13,7 +13,7 @@ const methods = new Set<DesktopMethod>([
   ...FEATURE_METHODS,
   ...EMBEDDED_LOGIN_METHODS,
   ...BROWSER_IMPORT_METHODS,
-  'windowControl', 'getWindowState',
+  'windowControl', 'getWindowState', 'openAudioMonitor',
   'listDouyuAccounts', 'addDouyuAccount', 'loginDouyuAccount', 'loginDouyuYubaAccount', 'activateDouyuAccount', 'logoutDouyuAccount', 'removeDouyuAccount',
   'sendDouyuMessage', 'openDouyuTaskRoom', 'getDouyinSendState', 'sendDouyinMessage',
   'getDouyuRenewalTargets', 'previewDouyuRenewal', 'executeDouyuRenewal', 'cancelDouyuRenewal',

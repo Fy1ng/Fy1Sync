@@ -16,6 +16,7 @@ export function trustedSender(event: IpcMainInvokeEvent, contents: WebContents):
 }
 
 export interface IpcHandlerOptions {
+  openAudioMonitor?: () => Promise<void>
   windowForContents?: (contents: WebContents) => BrowserWindow | null
   extraContents?: readonly WebContents[]
   /** Additional windows need an explicit grant; the primary window remains trusted. */
@@ -137,6 +138,12 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
   ipc.handle('stream-syncer:invoke', async (event, method: unknown, args: unknown) => {
     const owner = sender(event)
     if (!owner || !allowMethod(owner, method, args)) return denied()
+    if (method === 'openAudioMonitor') {
+      if (owner.contents !== contents || !options.openAudioMonitor) return denied()
+      if (args !== undefined) return { ok: false, code: 'invalid-arguments', message: '监视窗口参数无效' }
+      try { await options.openAudioMonitor(); return { ok: true, value: null } }
+      catch { return { ok: false, code: 'window-failed', message: '无法打开音频匹配监视器' } }
+    }
     if (method === 'windowControl' || method === 'getWindowState') {
       try { return invokeWindowMethod(options.windowForContents?.(event.sender) ?? null, method, args) }
       catch (error) { return { ok: false, code: 'internal-error', message: '无法完成窗口操作', detail: diagnosticDetails(error) } }

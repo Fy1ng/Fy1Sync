@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { AUDIO_RATE, matchAudio } from './audioMatch'
+import { AUDIO_RATE, matchAudio, type LagCurve } from './audioMatch'
 
 function noise(seconds: number, seed: number): Float32Array {
   return Float32Array.from({ length: seconds * AUDIO_RATE }, () => {
@@ -15,8 +15,14 @@ describe('audio delay on the presentation clock', () => {
     const a = input.subarray(shift, shift + count)
     const b = extra.map((v, i) => v * 0.6 + input[i]! * 0.25)
     for (const [x, y, sign] of [[a, b, 1], [b, a, -1]] as const) {
-      const match = matchAudio(x, y)
+      const curves: LagCurve[] = []
+      const match = matchAudio(x, y, curve => curves.push(curve))
       expect(match.ok && match.lag).toBeCloseTo(sign * shift / AUDIO_RATE, 3)
+      const curve = curves[0]!
+      expect(curve.points.length).toBeLessThanOrEqual(200)
+      expect(Math.abs(curve.peakLag - sign * shift / AUDIO_RATE)).toBeLessThan(0.02)
+      expect(curve.points).toContainEqual({ lag: curve.peakLag, strength: 1 })
+      expect(curve.runnerStrength).toBeCloseTo(1 / curve.peakRatio)
     }
   })
   it('accepts fresh aligned evidence and rejects silence, repetition and unrelated audio', () => {

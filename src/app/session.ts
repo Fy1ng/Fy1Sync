@@ -30,6 +30,7 @@ import { MediaEngine, type EngineState } from '../media/mediaEngine'
 import type { ActiveProfile } from '../core/activeProfile'
 import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
 import { AudioSampler } from '../sync/audioSampler'
+import type { AudioMonitorSnapshot } from '../sync/audioMonitor'
 import { FrameHashSampler } from '../sync/frameHashSampler'
 import type { MatchRequest, MatchMeasurement, MatchSampler } from '../sync/matchSampler'
 import { apiClient } from './apiClient'
@@ -146,6 +147,18 @@ const DANMAKU_STATE_TEXT: Record<string, string> = {
 
 export class Session {
   private matchSampler: MatchSampler | null = null
+  private previousSourceResult: AutoSyncRunResult | null = null
+
+  audioMonitorSnapshot(): AudioMonitorSnapshot {
+    const enabled = this.settingsValue.recognitionMode === 'audio'
+    const result = this.autoSync.result
+    const terminal = this.autoSync.phase === 'done' || this.autoSync.phase === 'failed'
+    const current = enabled && terminal && result !== this.previousSourceResult ? result : null
+    const phase = !enabled || (terminal && !current) ? 'idle' : this.autoSync.phase
+    return { enabled, phase, dryRun: current?.dryRun ?? false, finishedAt: current?.finishedAt ?? null,
+      message: current?.failure?.message ?? (enabled ? this.frameSyncStatus : '在主窗口选择「音频匹配」'),
+      capture: this.matchSampler instanceof AudioSampler ? this.matchSampler.monitorSnapshot() : null }
+  }
   private frameStatus = ''
   get frameSyncStatus(): string { return this.frameStatus || (this.settingsValue.recognitionMode === 'audio' ? '等待两路音轨' : '两路载入后开始积累共同画面') }
   readonly engine: MediaEngine
@@ -575,6 +588,7 @@ export class Session {
     if ((patch.recognitionMode !== undefined && patch.recognitionMode !== this.settingsValue.recognitionMode)
       || (this.settingsValue.recognitionMode === 'frame-hash' && (patch.frameHashRegions || patch.frameHashMasks))) {
       this.frameStatus = ''
+      this.previousSourceResult = this.autoSync.result
       ++this.autoRequestRevision
       this.autoSync.cancel(false)
       this.matchSampler?.dispose()
@@ -1563,6 +1577,7 @@ export class Session {
   }
 
   private invalidateAutomaticWork(role: SourceRole): void {
+    this.previousSourceResult = this.autoSync.result
     this.matchSampler?.dispose()
     this.matchSampler = null
     this.pendingCodecFallbackRemount.delete(role)

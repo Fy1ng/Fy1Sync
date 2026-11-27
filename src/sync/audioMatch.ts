@@ -125,7 +125,16 @@ function refine(x: Float32Array, y: Float32Array, coarse: number): { lag: number
 }
 
 export type AudioMatch = { ok: true; lag: number; peakRatio: number; frames: number } | { ok: false; message: string }
-export function matchAudio(x: Float32Array, y: Float32Array): AudioMatch {
+export interface LagCurve {
+  radius: number
+  peakLag: number
+  runnerLag: number
+  runnerStrength: number
+  peakRatio: number
+  refinement: { contrast: number; required: number } | null
+  points: { lag: number; strength: number }[]
+}
+export function matchAudio(x: Float32Array, y: Float32Array, onCurve?: (curve: LagCurve) => void): AudioMatch {
   const length = Math.min(x.length, y.length), frames = 1 + Math.floor((length - SIZE) / HOP)
   if (frames < 550) return { ok: false, message: '正在积累两路声音，请继续播放' }
   for (const samples of [x, y]) {
@@ -140,14 +149,32 @@ export function matchAudio(x: Float32Array, y: Float32Array): AudioMatch {
   let runner = peak > 15 ? 0 : scores.length - 1
   for (let k = 0; k < scores.length; k++) if (Math.abs(k - peak) > 15 && scores[k]! > scores[runner]!) runner = k
   const peakRatio = scores[peak]! / Math.max(1e-12, scores[runner]!)
+  let match: AudioMatch = { ok: false, message: '未找到唯一的共同声音，请等游戏音效或现场声更清楚时重试' }
+  let refinement: LagCurve['refinement'] = null
   if (peakRatio >= 1.08) {
     const fine = refine(x, y, (peak - radius) * HOP)
-    if (fine.contrast >= (peakRatio >= 1.35 ? 7 : 14)) {
+    const required = peakRatio >= 1.35 ? 7 : 14
+    refinement = { contrast: fine.contrast, required }
+    if (fine.contrast >= required) {
       const alternative = refine(x, y, (runner - radius) * HOP)
       if (fine.contrast > 1.75 * alternative.contrast) {
-        return { ok: true, lag: fine.lag, peakRatio, frames: frames - Math.abs(peak - radius) }
+        match = { ok: true, lag: fine.lag, peakRatio, frames: frames - Math.abs(peak - radius) }
       }
     }
   }
-  return { ok: false, message: '未找到唯一的共同声音，请等游戏音效或现场声更清楚时重试' }
+  if (onCurve && scores[peak]! > 0) {
+    const seconds = (index: number) => (index - radius) * HOP / AUDIO_RATE
+    const points: LagCurve['points'] = []
+    const stride = Math.ceil(scores.length / 200)
+    for (let left = 0; left < scores.length; left += stride) {
+      let best = left
+      for (let k = left + 1; k < Math.min(left + stride, scores.length); k++) {
+        if (scores[k]! > scores[best]!) best = k
+      }
+      points.push({ lag: seconds(best), strength: scores[best]! / scores[peak]! })
+    }
+    onCurve({ radius: -seconds(0), peakLag: seconds(peak), runnerLag: seconds(runner),
+      runnerStrength: scores[runner]! / scores[peak]!, peakRatio, refinement, points })
+  }
+  return match
 }

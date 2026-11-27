@@ -25,6 +25,7 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   sendDouyinMessage: { args: import('../src/core/douyinMessage').DouyinMessageInput; result: import('../src/core/douyinMessage').DouyinMessageOutcome }
   windowControl: { args: { action: 'minimize' | 'toggle-maximize' | 'close' }; result: WindowState }
   getWindowState: { args: undefined; result: WindowState }
+  openAudioMonitor: { args: undefined; result: null }
   listDouyuAccounts: { args: undefined; result: DouyuAccountsSnapshot }
   addDouyuAccount: { args: undefined; result: DouyuAccountsSnapshot }
   loginDouyuAccount: { args: { id: string }; result: DouyuAccountsSnapshot }

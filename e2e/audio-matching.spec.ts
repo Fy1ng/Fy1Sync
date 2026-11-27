@@ -3,10 +3,10 @@ import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { expect, test } from './electron'
 import { loadRecordingSource } from './recordingSources'
-import { closeSourceDialog, loadSource, mediaTimes, openAlignOptions, openPlayer, revealOverlay, seekBoth,
+import { closeSourceDialog, loadSource, mediaTimes, openAlignOptions, openPlayer, seekBoth,
   setCheckedByLabel, setPlaying, waitForBothReady } from './helpers'
 
-test('一路静音时按声音测量、回拨，并用新的声音复核', async ({ page }) => {
+test('一路静音时按声音测量、回拨，并在独立窗口查看新声音的复核结果', async ({ page, electronApp }, testInfo) => {
   test.setTimeout(120_000)
   const ffmpeg = process.env.STREAM_SYNC_FIXTURE_FFMPEG || 'ffmpeg'
   try { execFileSync(ffmpeg, ['-version'], { stdio: 'ignore', windowsHide: true }) }
@@ -17,7 +17,8 @@ test('一路静音时按声音测量、回拨，并用新的声音复核', async
   try {
     // Identical audio, featureless video. Only the deliberately different playheads can explain the lag.
     execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=black:s=96x64:r=5',
-      '-f', 'lavfi', '-i', 'anoisesrc=color=pink:seed=113:amplitude=0.05', '-t', '80', '-c:v', 'libx264',
+      '-f', 'lavfi', '-i', 'anoisesrc=color=pink:seed=113:amplitude=0.12',
+      '-af', 'volume=0.08+0.92*abs(sin(1.1*t))*abs(sin(2.4*t)):eval=frame', '-t', '80', '-c:v', 'libx264',
       '-g', '5', '-c:a', 'aac', '-movflags', '+faststart', path.join(fixture, 'source.mp4')], { windowsHide: true })
     execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-i', 'source.mp4', '-c', 'copy', '-f', 'hls',
       '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_segment_type', 'fmp4', 'index.m3u8'], { cwd: fixture, windowsHide: true })
@@ -39,23 +40,57 @@ test('一路静音时按声音测量、回拨，并用新的声音复核', async
     await seekBoth(page, 10, 8)
     const options = await openAlignOptions(page)
     await setCheckedByLabel(options.getByRole('radio', { name: '音频匹配' }))
-    await page.keyboard.press('Escape')
+    const opened = electronApp.waitForEvent('window')
+    await options.getByRole('button', { name: '音频匹配监视器' }).click()
+    const monitor = await opened
+    await expect(monitor.getByRole('heading', { name: '音频匹配监视器' })).toBeVisible()
+    await expect(monitor.getByText('等待两路连续播放')).toBeVisible()
+    expect(await monitor.evaluate(() => typeof window.streamSyncer)).toBe('undefined')
+    const again = await openAlignOptions(page)
+    await again.getByRole('button', { name: '音频匹配监视器' }).click()
+    expect(electronApp.windows()).toHaveLength(2)
+    expect(await page.locator('video.media-element').evaluateAll(nodes => nodes.every(v => (v as HTMLVideoElement).paused))).toBe(true)
     const muteState = () => page.locator('video.media-element').evaluateAll(nodes =>
       nodes.map(node => ({ muted: (node as HTMLVideoElement).muted, volume: (node as HTMLVideoElement).volume })))
     await page.locator('video.media-element[data-role="official"]').evaluate(node => { (node as HTMLVideoElement).muted = true })
     const before = await muteState()
     await setPlaying(page, true)
-    await revealOverlay(page)
-    await page.getByRole('button', { name: '自动对齐', exact: true }).click()
+    const wave = monitor.getByRole('img', { name: '画面音量包络' }).locator('polygon')
+    await expect(wave).toBeAttached()
+    const firstEnvelope = await wave.getAttribute('points')
+    await expect.poll(() => wave.getAttribute('points')).not.toBe(firstEnvelope)
+    await expect(monitor.getByRole('img', { name: '解说音量包络' }).locator('polygon')).toBeAttached()
+    await page.getByRole('button', { name: '自动对齐', exact: true }).press('Enter')
     await expect(page.getByText('已对齐', { exact: true })).toBeAttached({ timeout: 70_000 })
     expect(Math.abs((await mediaTimes(page)).lag)).toBeLessThan(0.15)
+    await expect(monitor.getByText('复核通过', { exact: true })).toBeVisible()
+    for (const name of ['初测时差', '复核残差']) {
+      await expect(monitor.getByRole('region', { name }).getByRole('img', { name: '候选时差相对得分' })).toBeVisible()
+    }
+    const initialLag = Number(await monitor.getByRole('region', { name: '初测时差' }).locator('.am-reading b').textContent())
+    expect(initialLag).toBeGreaterThan(1400)
+    expect(initialLag).toBeLessThan(2600)
+    const residual = Number(await monitor.getByRole('region', { name: '复核残差' }).locator('.am-reading b').textContent())
+    expect(Math.abs(residual)).toBeLessThanOrEqual(150)
+    const screenshot = testInfo.outputPath('audio-monitor.png')
+    await monitor.screenshot({ path: screenshot })
+    await testInfo.attach('音频匹配监视器', { path: screenshot, contentType: 'image/png' })
     expect(await muteState()).toEqual(before)
+    const measureOnly = await openAlignOptions(page)
+    await measureOnly.getByRole('button', { name: '仅测量' }).click()
+    await expect(monitor.getByText('测量完成', { exact: true })).toBeVisible()
+    await expect(monitor.getByRole('region', { name: '复核残差' })).toContainText('仅测量无需复核')
+    await page.keyboard.press('Escape')
     await loadRecordingSource(page, 'official', path.join(fixture, 'no-audio.mp4'), 'no-audio')
     await waitForBothReady(page)
     await setPlaying(page, true)
     const withoutAudio = await openAlignOptions(page)
     await withoutAudio.getByRole('button', { name: '仅测量' }).click()
     await expect(withoutAudio).toContainText('没有可采集的音轨')
+    await expect(monitor.getByRole('status')).toContainText('没有可采集的音轨')
+    await expect(monitor.getByRole('img', { name: '候选时差相对得分' })).toHaveCount(0)
+    await monitor.close()
+    expect(electronApp.windows()).toHaveLength(1)
     await page.reload()
     await expect(page.getByRole('dialog', { name: '添加直播间' })).toBeVisible()
     await closeSourceDialog(page)

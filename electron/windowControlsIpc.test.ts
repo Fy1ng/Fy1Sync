@@ -41,6 +41,17 @@ function fixture(options: IpcHandlerOptions = {}) {
 }
 
 describe('window IPC sender ownership', () => {
+  it('opens the read-only audio monitor only for the primary window with no arguments', async () => {
+    const openAudioMonitor = vi.fn(async () => {})
+    const f = fixture({ openAudioMonitor, allowMethod: () => true })
+    f.installed.registerWindow(f.pip.contents)
+    expect(await f.call(f.pip.contents, 'openAudioMonitor')).toMatchObject({ code: 'forbidden' })
+    expect(await f.call(f.main.contents, 'openAudioMonitor', {})).toMatchObject({ code: 'invalid-arguments' })
+    expect(await f.call(f.main.contents, 'openAudioMonitor')).toEqual({ ok: true, value: null })
+    expect(openAudioMonitor).toHaveBeenCalledOnce()
+    expect(f.invoke).not.toHaveBeenCalled()
+  })
+
   it('resolves the exact sender and handles state without forwarding to the account service', async () => {
     const f = fixture()
     expect(await f.call(f.main.contents, 'getWindowState')).toEqual({

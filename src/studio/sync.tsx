@@ -13,6 +13,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { apiClient } from '../app/apiClient'
 import { shortcutTitle } from '../app/shortcuts'
 import type { Session } from '../app/session'
 import { MAX_OFFSET_SECONDS, type SourceRole } from '../core/types'
@@ -266,6 +267,13 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
           <button type="button" className="btn-quiet" disabled={busy || !bothReady} onClick={() => void session.measureOnce()}>
             仅测量
           </button>
+          {settings.recognitionMode === 'audio' && (
+            <button type="button" className="btn-quiet" onClick={async () => {
+              menu.close()
+              const opened = await apiClient.openAudioMonitor()
+              if (!opened.ok) session.notice('error', opened.message)
+            }}>音频匹配监视器</button>
+          )}
           {settings.recognitionMode === 'frame-hash' && onOpenFrameSettings && (
             <button type="button" className="btn-quiet" onClick={() => { menu.close(); onOpenFrameSettings() }}>
               调整匹配区域
