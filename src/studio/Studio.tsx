@@ -9,13 +9,14 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
-import { useDockFold, useFullscreen, useMediaMount, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
+import { useChromeInsets, useDockFold, useFullscreen, useMediaMount, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle } from '../app/shortcuts'
 import { useCamera } from '../app/useCamera'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import { CameraOverlay } from '../ui/CameraOverlay'
+import type { StageInsets } from '../ui/floatingWindow'
 import { INITIAL_UPSCALE_STATE } from '../ui/useCameraUpscale'
 import { CameraButton } from './CameraButton'
 import { CameraFraming } from './CameraFraming'
@@ -29,7 +30,7 @@ import { usePlaybackHeartbeat } from './insights/RoomInsights'
 import { Intake } from './Intake'
 import { Icon, popoverTrigger } from './kit'
 import { PipButton } from './PipButton'
-import { PreviewPip } from './PreviewPip'
+import { clearPreviewWindow, loadPreviewWindow, PreviewPip } from './PreviewPip'
 import type { RecordsTab } from './records/DanmakuRecords'
 import { ScheduleSheet } from './schedule/ScheduleSheet'
 import { prefetchSchedule } from './schedule/store'
@@ -50,6 +51,8 @@ import { EmbeddedLoginOverlay, useEmbeddedLoginState } from './login/EmbeddedLog
 import { Favorites } from './favorites/Favorites'
 import { useDouyuLottery } from './douyu/douyuLottery'
 import { usePlatformRoomActivities } from './PlatformRoomActivities'
+
+const ZERO_INSETS: StageInsets = { top: 0, bottom: 0 }
 
 export function Studio(): React.ReactNode {
   const [settingsAt, setSettingsAt] = useState<SettingsTarget | null>(null)
@@ -101,6 +104,14 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const [tuning, setTuning] = useState(false)
   const [framing, setFraming] = useState(false)
   const [previewHidden, setPreviewHidden] = useState(false)
+  const [previewPlaced, setPreviewPlaced] = useState(() => loadPreviewWindow() !== null)
+  const [previewResetToken, setPreviewResetToken] = useState(0)
+  const resetPreviewWindow = useCallback(() => {
+    clearPreviewWindow()
+    setPreviewPlaced(false)
+    setPreviewResetToken((token) => token + 1)
+    setPreviewHidden(false)
+  }, [])
   const [addingStream, setAddingStream] = useState(false)
   // 赛程 opens over 添加直播间 or the player and closes back to whichever is behind it.
   const [scheduleFrom, setScheduleFrom] = useState<'intake' | 'source' | null>(null)
@@ -116,6 +127,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
   // The picture-in-picture, the danmaku panel and the local gift effects all keep clear of
   // the dock, whose height changes as it folds into two rows on a narrow window.
   usePublishedHeight(dock, theater, '--bar-clearance')
+  const chromeInsets = useChromeInsets(topbar, dock)
   const dockRow = useRef<HTMLDivElement | null>(null)
   const dockFold = useDockFold(dockRow)
   // The bars stay while the pointer rests on them, still or not.
@@ -280,7 +292,13 @@ function StudioView({ settingsAt, setSettingsAt }: {
                   onShowPreview={previewHidden && role === otherRole && snapshot.media[role].status !== 'empty'
                     ? () => setPreviewHidden(false) : null}
                   previewToggle={role === otherRole && snapshot.media[role].status !== 'empty'
-                    ? { visible: !previewHidden, onChange: (visible) => setPreviewHidden(!visible) } : null} />
+                    ? {
+                        visible: !previewHidden,
+                        onChange: (visible) => setPreviewHidden(!visible),
+                        canReset: previewPlaced || previewHidden,
+                        onReset: resetPreviewWindow,
+                      }
+                    : null} />
               ))}
               <button type="button" className="icon-btn glass small"
                 {...popoverTrigger(ADD_STREAM_POPOVER, addingStream, () => setAddingStream((open) => !open))}
@@ -303,42 +321,48 @@ function StudioView({ settingsAt, setSettingsAt }: {
             )}
           </header>
 
-          <ExtraStreams adding={addingStream} onAddingChange={setAddingStream} primaryRef={primary}>
-            {(split) => <>
-              <div className="theater-main" ref={mountMain} data-role={mainRole} />
-              <DanmakuStage onReply={() => setChat(true)} />
-              {mainCommercialBreak && !commercialDismissed && (
-                <div className="commercial-banner" role="status" aria-live="polite">
-                  <span className="commercial-dot" aria-hidden="true" />
-                  <span>{TWITCH_COMMERCIAL_BREAK_NOTICE}</span>
-                  <button type="button" aria-label="关闭广告提示" onClick={() => setCommercialDismissed(true)}>
-                    <Icon name="close" />
-                  </button>
-                </div>
-              )}
-              {camera.available && camera.config && <CameraOverlay key={camera.room} config={camera.config} onWindow={camera.setWindow} stageRef={primary} fitStage={split} onUpscaleState={setCameraUpscale} />}
+          <ExtraStreams adding={addingStream} onAddingChange={setAddingStream} primaryRef={primary} safeInsets={chromeInsets}>
+            {(split) => {
+              const stageInsets = split ? ZERO_INSETS : chromeInsets
+              return <>
+                <div className="theater-main" ref={mountMain} data-role={mainRole} />
+                <DanmakuStage onReply={() => setChat(true)} />
+                {mainCommercialBreak && !commercialDismissed && (
+                  <div className="commercial-banner" role="status" aria-live="polite">
+                    <span className="commercial-dot" aria-hidden="true" />
+                    <span>{TWITCH_COMMERCIAL_BREAK_NOTICE}</span>
+                    <button type="button" aria-label="关闭广告提示" onClick={() => setCommercialDismissed(true)}>
+                      <Icon name="close" />
+                    </button>
+                  </div>
+                )}
+                {camera.available && camera.config && <CameraOverlay key={camera.room} config={camera.config} onWindow={camera.setWindow} stageRef={primary} fitStage={split} safeInsets={stageInsets} onUpscaleState={setCameraUpscale} />}
 
-              {snapshot.media[otherRole].status !== 'empty' && !previewHidden ? (
-                <PreviewPip
-                  role={otherRole}
-                  mountRef={mountOther}
-                  stageRef={primary}
-                  fitStage={split}
-                  commercialBreak={otherCommercialBreak}
-                  onSwap={() => session.swapRoles()}
-                  onHide={() => setPreviewHidden(true)}
-                />
-              ) : (
-                // The other element still needs a parent while hidden, or it would be detached.
-                <span className="pip-parked" ref={mountOther} aria-hidden="true" />
-              )}
+                {snapshot.media[otherRole].status !== 'empty' && !previewHidden ? (
+                  <PreviewPip
+                    role={otherRole}
+                    mountRef={mountOther}
+                    stageRef={primary}
+                    fitStage={split}
+                    safeInsets={stageInsets}
+                    resetToken={previewResetToken}
+                    commercialBreak={otherCommercialBreak}
+                    onSwap={() => session.swapRoles()}
+                    onHide={() => setPreviewHidden(true)}
+                    onPlacedChange={setPreviewPlaced}
+                  />
+                ) : (
+                  // The other element still needs a parent while hidden, or it would be detached.
+                  <span className="pip-parked" ref={mountOther} aria-hidden="true" />
+                )}
 
-              {empty && !intake && (
-                <div className="theater-empty">
-                  <button type="button" className="btn-glass" onClick={() => setIntake(true)}>添加直播间</button>
-                </div>
-              )}
-            </>}
+                {empty && !intake && (
+                  <div className="theater-empty">
+                    <button type="button" className="btn-glass" onClick={() => setIntake(true)}>添加直播间</button>
+                  </div>
+                )}
+              </>
+            }}
           </ExtraStreams>
 
           <Toasts />
@@ -359,7 +383,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
               </div>
               <div className="dock-right">
                 <QualityMenu />
-                <CameraButton camera={camera} onFrame={() => setFraming(true)} upscale={cameraUpscale} stageRef={primary} />
+                <CameraButton camera={camera} onFrame={() => setFraming(true)} upscale={cameraUpscale} stageRef={primary} safeInsets={chromeInsets} />
                 <CaptureControls source={() => session.engine.element(session.snapshot.mainRole)} />
                 <PipButton />
                 <DanmakuSwitch onTune={() => setTuning((open) => !open)} />

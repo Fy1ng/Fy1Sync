@@ -20,6 +20,7 @@ import {
   resizeAspectWindow,
   type AspectWindow,
   type ResizeHandle,
+  type StageInsets,
 } from '../ui/floatingWindow'
 import { Icon } from './kit'
 import { ROLE_LABEL } from './sources'
@@ -27,7 +28,7 @@ import { ROLE_LABEL } from './sources'
 export const PREVIEW_WINDOW_STORAGE_KEY = 'studio.previewWindow.v1'
 export const PREVIEW_WIDTH_BOUNDS = { min: 0.12, max: 0.6 } as const
 
-export type PreviewStorage = Pick<Storage, 'getItem' | 'setItem'>
+export type PreviewStorage = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>
 
 function defaultStorage(): PreviewStorage | null {
   try {
@@ -64,22 +65,36 @@ export function savePreviewWindow(win: AspectWindow, storage: PreviewStorage | n
   }
 }
 
+export function clearPreviewWindow(storage: PreviewStorage | null = defaultStorage()): void {
+  try {
+    storage?.removeItem?.(PREVIEW_WINDOW_STORAGE_KEY)
+  } catch {
+    // Blocked storage must not interrupt playback.
+  }
+}
+
 export function PreviewPip({
   role,
   mountRef,
   stageRef,
   fitStage = false,
+  safeInsets,
+  resetToken = 0,
   commercialBreak = false,
   onSwap,
   onHide,
+  onPlacedChange,
 }: {
   role: SourceRole
   mountRef: (node: HTMLDivElement | null) => void
   stageRef: React.RefObject<HTMLDivElement | null>
   fitStage?: boolean
+  safeInsets?: StageInsets
+  resetToken?: number
   commercialBreak?: boolean
   onSwap: () => void
   onHide: () => void
+  onPlacedChange?: (placed: boolean) => void
 }): React.ReactNode {
   const session = useSession()
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -87,6 +102,7 @@ export function PreviewPip({
   const [stage, setStage] = useState({ width: 0, height: 0 })
   const [saved, setSaved] = useState<AspectWindow | null>(() => loadPreviewWindow())
   const [draft, setDraft] = useState<AspectWindow | null>(null)
+  const prevResetToken = useRef(resetToken)
   const suppressClick = useRef(false)
   const suppressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -114,6 +130,18 @@ export function PreviewPip({
   }, [clearStageDragging])
 
   useEffect(() => {
+    if (prevResetToken.current === resetToken) return
+    prevResetToken.current = resetToken
+    if (gesture.current?.frame != null) cancelAnimationFrame(gesture.current.frame)
+    gesture.current = null
+    if (rootRef.current) rootRef.current.style.transform = ''
+    clearStageDragging()
+    setDraft(null)
+    setSaved(null)
+    onPlacedChange?.(false)
+  }, [clearStageDragging, onPlacedChange, resetToken])
+
+  useEffect(() => {
     const node = stageRef.current
     if (!node) return
     const measure = (): void => setStage({ width: node.clientWidth, height: node.clientHeight })
@@ -129,7 +157,9 @@ export function PreviewPip({
     return video?.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9
   })()
 
-  const active = draft ?? (saved && (fitStage || stage.width > 0) ? clampAspectWindow(saved, stage, aspect, PREVIEW_WIDTH_BOUNDS) : saved)
+  const active = draft ?? (saved && (fitStage || stage.width > 0)
+    ? clampAspectWindow(saved, stage, aspect, PREVIEW_WIDTH_BOUNDS, safeInsets)
+    : saved)
 
   const measureCurrentWindow = useCallback((): AspectWindow => {
     if (active) return active
@@ -144,16 +174,18 @@ export function PreviewPip({
           { width: s.width, height: s.height },
           aspect,
           PREVIEW_WIDTH_BOUNDS,
+          safeInsets,
         )
       }
     }
-    return clampAspectWindow({ x: 0.76, y: 0.68, width: 0.22 }, stage, aspect, PREVIEW_WIDTH_BOUNDS)
-  }, [active, aspect, stage, stageRef])
+    return clampAspectWindow({ x: 0.76, y: 0.68, width: 0.22 }, stage, aspect, PREVIEW_WIDTH_BOUNDS, safeInsets)
+  }, [active, aspect, safeInsets, stage, stageRef])
 
   const commit = useCallback((next: AspectWindow) => {
     setSaved(next)
     savePreviewWindow(next)
-  }, [])
+    onPlacedChange?.(true)
+  }, [onPlacedChange])
 
   const markDragging = useCallback((): void => {
     stageRef.current?.setAttribute('data-window-dragging', 'true')
@@ -177,8 +209,8 @@ export function PreviewPip({
     }
 
     const next = state.mode === 'move'
-      ? clampAspectWindow({ x: state.origin.x + dxPx / stage.width, y: state.origin.y + dyPx / stage.height, width: state.origin.width }, stage, aspect, PREVIEW_WIDTH_BOUNDS)
-      : resizeAspectWindow(state.origin, state.mode, dxPx, dyPx, stage, aspect, PREVIEW_WIDTH_BOUNDS)
+      ? clampAspectWindow({ x: state.origin.x + dxPx / stage.width, y: state.origin.y + dyPx / stage.height, width: state.origin.width }, stage, aspect, PREVIEW_WIDTH_BOUNDS, safeInsets)
+      : resizeAspectWindow(state.origin, state.mode, dxPx, dyPx, stage, aspect, PREVIEW_WIDTH_BOUNDS, safeInsets)
     state.next = next
 
     if (state.mode === 'move') {
@@ -192,7 +224,7 @@ export function PreviewPip({
       state.frame = null
       if (gesture.current === state && state.next) setDraft(state.next)
     })
-  }, [aspect, markDragging, stage])
+  }, [aspect, markDragging, safeInsets, stage])
 
   const finishGesture = useCallback((): void => {
     const state = gesture.current
@@ -274,7 +306,7 @@ export function PreviewPip({
       const step = event.shiftKey ? 0.04 : 0.015
       event.preventDefault()
       event.stopPropagation()
-      commit(clampAspectWindow({ ...current, width: current.width + (grow ? step : -step) }, stage, aspect, PREVIEW_WIDTH_BOUNDS))
+      commit(clampAspectWindow({ ...current, width: current.width + (grow ? step : -step) }, stage, aspect, PREVIEW_WIDTH_BOUNDS, safeInsets))
       return
     }
     if (event.altKey) {
@@ -284,7 +316,7 @@ export function PreviewPip({
       if (!widthDelta) return
       event.preventDefault()
       event.stopPropagation()
-      commit(clampAspectWindow({ ...current, width: current.width + widthDelta }, stage, aspect, PREVIEW_WIDTH_BOUNDS))
+      commit(clampAspectWindow({ ...current, width: current.width + widthDelta }, stage, aspect, PREVIEW_WIDTH_BOUNDS, safeInsets))
       return
     }
     const step = event.shiftKey ? 0.05 : 0.01
@@ -293,7 +325,7 @@ export function PreviewPip({
     if (!d) return
     event.preventDefault()
     event.stopPropagation()
-    commit(clampAspectWindow({ ...current, x: current.x + d[0], y: current.y + d[1] }, stage, aspect, PREVIEW_WIDTH_BOUNDS))
+    commit(clampAspectWindow({ ...current, x: current.x + d[0], y: current.y + d[1] }, stage, aspect, PREVIEW_WIDTH_BOUNDS, safeInsets))
   }
 
   const placed = active && stage.width > 0 && stage.height > 0

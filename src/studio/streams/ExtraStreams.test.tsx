@@ -12,7 +12,7 @@ import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { FeatureEvent } from '../../../electron/featureContracts'
 import type { StreamSessionView, StreamSessionsSnapshot } from '../../../electron/streamSessions'
 import { ExtraStreams, openInputFor } from './ExtraStreams'
-import { MAX_ENTRIES, arrangeStreams, boundLayout, clampRect, pruneLayout, readLayout, readLayoutPreference, resizedRect,
+import { MAX_ENTRIES, arrangeStreams, boundLayout, clampRect, defaultRect, movedRect, pruneLayout, readLayout, readLayoutPreference, resizedRect,
   selectLayoutMode, writeLayout, writeLayoutPreference } from './layout'
 import type { MediaError } from '../../media/hlsController'
 
@@ -437,6 +437,18 @@ describe('window layout', () => {
     expect(clampRect({ x: 700, y: -20, w: 300, h: 200 }, bounds)).toEqual({ x: 500, y: 0, w: 300, h: 200 })
     expect(resizedRect({ x: 600, y: 300, w: 200, h: 150 }, 500, 500, bounds)).toEqual({ x: 580, y: 290, w: 220, h: 160 })
     expect(resizedRect({ x: 10, y: 10, w: 300, h: 200 }, -500, -500, bounds)).toMatchObject({ w: 220, h: 160 })
+  })
+
+  it('keeps floating stream windows clear of topbar and dock chrome insets', () => {
+    const bounds = { w: 1000, h: 600 }
+    const insets = { top: 60, bottom: 110 }
+    expect(clampRect({ x: 20, y: 0, w: 300, h: 200 }, bounds, insets)).toEqual({ x: 20, y: 60, w: 300, h: 200 })
+    expect(clampRect({ x: 20, y: 420, w: 300, h: 200 }, bounds, insets)).toEqual({ x: 20, y: 290, w: 300, h: 200 })
+    expect(movedRect({ x: 100, y: 200, w: 300, h: 200 }, 0, 300, bounds, insets)).toEqual({ x: 100, y: 290, w: 300, h: 200 })
+    expect(resizedRect({ x: 100, y: 200, w: 300, h: 200 }, 0, 300, bounds, insets)).toEqual({ x: 100, y: 200, w: 300, h: 290 })
+    const opened = defaultRect(0, bounds, insets)
+    expect(opened.y).toBeGreaterThanOrEqual(insets.top)
+    expect(opened.y + opened.h).toBeLessThanOrEqual(bounds.h - insets.bottom)
   })
 
   it('stores a bounded set and drops closed streams', () => {

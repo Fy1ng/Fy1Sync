@@ -523,6 +523,13 @@ body,
   pointer-events: none;
 }
 
+/* Override explicit pointer-events: auto on bar children while chrome is hidden or a floating window is being dragged. */
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock) *,
+.studio .theater:has([data-window-dragging]) :is(.topbar, .dock),
+.studio .theater:has([data-window-dragging]) :is(.topbar, .dock) * {
+  pointer-events: none;
+}
+
 .studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .topbar {
   transform: translateY(-6px);
 }
@@ -948,6 +955,15 @@ body,
   gap: 10px;
   padding: 40px 18px 16px;
   background: linear-gradient(transparent, rgb(0 0 0 / 72%) 55%);
+  pointer-events: none;
+}
+
+.studio .dock > :is(.timeline, .prompt),
+.studio .prompt-stack > *,
+.studio .dock-left,
+.studio .dock-center,
+.studio .dock-right {
+  pointer-events: auto;
 }
 
 .studio .dock-row {
@@ -964,14 +980,21 @@ body,
   align-items: center;
   gap: 12px;
   min-width: 0;
+  max-width: 100%;
+}
+
+.studio .dock-left {
+  justify-self: start;
 }
 
 .studio .dock-right {
+  justify-self: end;
   justify-content: flex-end;
   gap: 4px;
 }
 
 .studio .dock-center {
+  justify-self: center;
   gap: 8px;
 }
 

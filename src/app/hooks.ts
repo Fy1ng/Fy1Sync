@@ -6,7 +6,7 @@
  * a mount point that must publish itself to a non-React owner.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { displayError, type ErrorDetails } from '../core/errorDetails'
 import { useErrorState } from '../ui/ErrorDetails'
 import type { SourceRole } from '../core/types'
@@ -159,6 +159,56 @@ export function usePublishedHeight(
       target.style.removeProperty(property)
     }
   }, [source, host, property])
+}
+
+function measureInteractiveBarHeight(node: HTMLElement | null, transparentEdge: 'top' | 'bottom', gap: number): number {
+  if (!node) return 0
+  const layoutHeight = node.offsetHeight || Math.ceil(node.getBoundingClientRect().height)
+  if (layoutHeight <= 0) return 0
+  const style = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null
+  const pad = Number.parseFloat(transparentEdge === 'top' ? (style?.paddingTop ?? '') : (style?.paddingBottom ?? '')) || 0
+  const interactive = Math.max(0, layoutHeight - pad)
+  return interactive > 0 ? Math.ceil(interactive) + gap : 0
+}
+
+/**
+ * Track the interactive heights of the top and bottom overlay bars so floating windows
+ * stay clear of both controls and protruding resize handles as the dock folds or prompts appear.
+ */
+export function useChromeInsets(
+  topRef: React.RefObject<HTMLElement | null>,
+  bottomRef: React.RefObject<HTMLElement | null>,
+  gap = 10,
+): { top: number; bottom: number } {
+  const [insets, setInsets] = useState({ top: 0, bottom: 0 })
+
+  useLayoutEffect(() => {
+    const topNode = topRef.current
+    const bottomNode = bottomRef.current
+    if (!topNode && !bottomNode) return
+
+    const measure = (): void => {
+      const nextTop = measureInteractiveBarHeight(topRef.current, 'bottom', gap)
+      const nextBottom = measureInteractiveBarHeight(bottomRef.current, 'top', gap)
+      setInsets((current) =>
+        current.top === nextTop && current.bottom === nextBottom ? current : { top: nextTop, bottom: nextBottom },
+      )
+    }
+
+    measure()
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+    if (observer) {
+      if (topNode) observer.observe(topNode)
+      if (bottomNode) observer.observe(bottomNode)
+    }
+    window.addEventListener('resize', measure)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [topRef, bottomRef, gap])
+
+  return insets
 }
 
 export type DockFold = 'none' | 'two' | 'three'
