@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SavedRoomsStore, type SavedRoomsStorage } from './savedRooms'
-import { SavedRoomsMonitor } from './savedRoomsMonitor'
+import { SavedRoomsMonitor, type RoomMetadataCollector } from './savedRoomsMonitor'
 import type { SavedRoomMetadata } from './featureContracts'
 
 const NOW = Date.parse('2026-11-15T00:00:00Z')
@@ -15,11 +15,16 @@ function setup() {
   const storage = { load: () => structuredClone(raw), save: (next: SavedRoomsStorage) => { raw = structuredClone(next) } }
   const store = new SavedRoomsStore('', { store: storage, id: () => `id-${++sequence}` })
   const room = store.save({ role: 'official', platform: 'douyu', input: '100', label: '原始收藏' })
-  const collect = vi.fn(async () => metadata({ collectedAt: Date.now() }))
-  const changed = vi.fn()
-  const monitor = new SavedRoomsMonitor({ store, collect, changed })
+  const collect = vi.fn<RoomMetadataCollector>(async () => metadata({ collectedAt: Date.now() }))
+  const changed = vi.fn(), live = vi.fn()
+  const monitor = new SavedRoomsMonitor({ store, collect, changed, live })
   monitors.push(monitor)
-  return { store, room, collect, monitor, changed, reload: () => new SavedRoomsStore('', { store: storage }) }
+  const sample = async (status: SavedRoomMetadata['status'], elapsed: number, patch: Partial<SavedRoomMetadata> = {}) => {
+    vi.setSystemTime(NOW + elapsed)
+    collect.mockResolvedValueOnce(metadata({ status, collectedAt: Date.now(), ...patch }))
+    await monitor.refresh()
+  }
+  return { store, room, collect, monitor, changed, live, sample, reload: () => new SavedRoomsStore('', { store: storage }) }
 }
 afterEach(() => { monitors.splice(0).forEach(monitor => monitor.dispose()); vi.useRealTimers() })
 
@@ -73,8 +78,9 @@ describe('saved room metadata lifecycle', () => {
     expect(f.collect).toHaveBeenCalledTimes(1)
   })
 
-  it('polls without an open panel and backs off after errors', async () => {
+  it('polls without an open panel when live notices are enabled and backs off after errors', async () => {
     const f = setup()
+    f.store.setNotify({ id: f.room.id, notify: true })
     f.monitor.start()
     await vi.advanceTimersByTimeAsync(1000)
     expect(f.collect).toHaveBeenCalledTimes(1)
@@ -86,6 +92,53 @@ describe('saved room metadata lifecycle', () => {
     await vi.advanceTimersByTimeAsync(60_000)
     expect(f.collect).toHaveBeenCalledTimes(3)
     expect(f.store.list()[0]!.metadata!.nickname).toBe('测试主播')
+  })
+
+  it('pauses background polling when notices are off and the panel is closed, waking when opened or enabled', async () => {
+    const f = setup()
+    const nonNotified = f.store.save({ role: 'official', platform: 'bilibili', input: '200', label: '未开启提醒' })
+    f.monitor.start()
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(f.collect).not.toHaveBeenCalled()
+
+    // Opening the panel wakes polling for all saved rooms; closing pauses it again.
+    f.monitor.setPanelOpen(true)
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(f.collect).toHaveBeenCalledTimes(2)
+    f.monitor.setPanelOpen(false)
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(f.collect).toHaveBeenCalledTimes(2)
+
+    // Enabling a room's live notice polls only that notified room while the panel stays closed.
+    f.store.setNotify({ id: f.room.id, notify: true })
+    f.monitor.changed()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(f.collect).toHaveBeenCalledTimes(3)
+    expect(f.collect.mock.calls.at(-1)?.[0].id).not.toBe(nonNotified.id)
+  })
+
+  it('coalesces multi-room refresh persistence into a single async batch write', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(NOW)
+    let raw: SavedRoomsStorage | undefined
+    let seq = 0
+    const save = vi.fn((next: SavedRoomsStorage) => { raw = structuredClone(next) })
+    const saveAsync = vi.fn(async (next: SavedRoomsStorage) => { raw = structuredClone(next) })
+    const store = new SavedRoomsStore('', { store: { load: () => structuredClone(raw), save, saveAsync }, id: () => `b-${++seq}` })
+    for (let i = 1; i <= 6; i++) store.save({ role: 'official', platform: 'douyu', input: String(100 + i), label: `房间${i}` })
+    save.mockClear()
+    const monitor = new SavedRoomsMonitor({
+      store,
+      collect: async room => metadata({ roomId: room.input, url: `https://www.douyu.com/${room.input}`, collectedAt: Date.now() }),
+      changed: () => {},
+    })
+    monitors.push(monitor)
+    const refresh = monitor.refresh()
+    await vi.advanceTimersByTimeAsync(5_000)
+    await refresh
+    expect(save).not.toHaveBeenCalled()
+    expect(saveAsync.mock.calls.length).toBeLessThanOrEqual(2)
+    expect(raw?.rooms).toHaveLength(6)
+    expect(raw?.rooms.every(room => room.metadata?.status === 'live')).toBe(true)
   })
 
   it('does not resurrect a removed favorite or update after disposal', async () => {
@@ -113,5 +166,120 @@ describe('saved room metadata lifecycle', () => {
     await pending
     expect(f.store.list()[0]!.metadata).toBeUndefined()
     expect(f.changed).not.toHaveBeenCalled()
+  })
+})
+
+describe('saved room live notices', () => {
+  it.each(['offline', 'replay'] as const)('notifies once for a recent %s to live transition', async status => {
+    const f = setup()
+    f.store.setNotify({ id: f.room.id, notify: true })
+    await f.sample(status, 0)
+    await f.sample('live', 600_000)
+    await f.sample('live', 620_000)
+    expect(f.live).toHaveBeenCalledExactlyOnceWith({ id: f.room.id, platform: 'douyu', name: '测试主播', title: '新直播标题', avatarUrl: null,
+      url: 'https://www.douyu.com/100', at: NOW + 600_000 })
+  })
+
+  it('does not notify when the favorite is disabled', async () => {
+    const f = setup()
+    await f.sample('offline', 0)
+    await f.sample('live', 20_000)
+    expect(f.live).not.toHaveBeenCalled()
+  })
+
+  it.each(['startup', 'resume'])('does not notify from a stale offline snapshot on %s', async scenario => {
+    const f = setup()
+    f.store.setNotify({ id: f.room.id, notify: true })
+    if (scenario === 'startup') f.store.recordAttempt(f.room.id, NOW, metadata({ status: 'offline' }))
+    else await f.sample('offline', 0)
+    vi.setSystemTime(NOW + 600_001)
+    await f.monitor.refresh(undefined, true)
+    expect(f.store.list()[0]!.metadata?.status).toBe('live')
+    expect(f.live).not.toHaveBeenCalled()
+  })
+
+  it.each(['missing', 'unknown'] as const)('does not notify when the preceding snapshot is %s', async previous => {
+    const f = setup()
+    f.store.setNotify({ id: f.room.id, notify: true })
+    if (previous === 'unknown') await f.sample(previous, 0)
+    await f.sample('live', 20_000)
+    expect(f.live).not.toHaveBeenCalled()
+  })
+
+  it('still notifies after a failed attempt following a recent offline snapshot', async () => {
+    const f = setup()
+    f.store.setNotify({ id: f.room.id, notify: true })
+    await f.sample('offline', 0)
+    vi.setSystemTime(NOW + 20_000)
+    f.collect.mockRejectedValueOnce(new Error('offline network'))
+    await f.monitor.refresh()
+    expect(f.store.list()[0]?.refreshError).toBeTruthy()
+    await f.sample('live', 40_000)
+    expect(f.live).toHaveBeenCalledTimes(1)
+  })
+
+  it('extends the three-minute cooldown on every live observation', async () => {
+    const f = setup()
+    f.store.setNotify({ id: f.room.id, notify: true })
+    await f.sample('offline', 0)
+    await f.sample('live', 20_000, { lastStartedAt: NOW + 20_000 })
+    await f.sample('live', 40_000, { lastStartedAt: NOW + 20_000 })
+    await f.sample('offline', 60_000)
+    await f.sample('live', 220_000, { lastStartedAt: NOW + 220_000 })
+    expect(f.live).toHaveBeenCalledTimes(1)
+    await f.sample('offline', 240_000)
+    await f.sample('live', 400_001, { lastStartedAt: NOW + 400_000 })
+    expect(f.live).toHaveBeenCalledTimes(2)
+  })
+
+  it('deduplicates the same broadcast lastStartedAt across a >3m stream drop', async () => {
+    const f = setup()
+    const startedAt = NOW + 20_000
+    f.store.setNotify({ id: f.room.id, notify: true })
+    await f.sample('offline', 0, { lastStartedAt: null, startTimeSource: null })
+    await f.sample('live', 20_000, { lastStartedAt: startedAt, startTimeSource: 'platform' })
+    expect(f.live).toHaveBeenCalledTimes(1)
+    // Streamer briefly disconnects for 4 minutes (> 3m cooldown) during the same broadcast.
+    await f.sample('offline', 80_000, { lastStartedAt: startedAt, startTimeSource: 'platform' })
+    await f.sample('live', 340_000, { lastStartedAt: startedAt, startTimeSource: 'platform' })
+    expect(f.live).toHaveBeenCalledTimes(1)
+    // A genuinely new broadcast later with a new start time notifies again.
+    await f.sample('offline', 400_000, { lastStartedAt: startedAt, startTimeSource: 'platform' })
+    await f.sample('live', 650_000, { lastStartedAt: NOW + 650_000, startTimeSource: 'platform' })
+    expect(f.live).toHaveBeenCalledTimes(2)
+  })
+
+  it('remembers a disabled live observation when the room resolves to a canonical key', async () => {
+    const f = setup(), canonical = { roomId: '101', url: 'https://www.douyu.com/101' }
+    await f.sample('live', 0, canonical)
+    f.store.setNotify({ id: f.room.id, notify: true })
+    await f.sample('offline', 20_000, canonical)
+    await f.sample('live', 40_000, canonical)
+    expect(f.live).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('notifies once across two roles when the other favorite is enabled (first enabled: %s)', async notify => {
+    const f = setup()
+    await f.sample('offline', 0)
+    vi.setSystemTime(NOW + 1)
+    const commentary = f.store.save({ role: 'commentary', platform: 'douyu', input: 'https://www.douyu.com/100', label: '解说' })
+    f.store.setNotify({ id: commentary.id, notify: true })
+    if (notify) f.store.setNotify({ id: f.room.id, notify: true })
+    await f.sample('live', 20_000, { nickname: '' })
+    expect(f.collect).toHaveBeenCalledTimes(2)
+    expect(f.live).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: commentary.id, name: '解说' }))
+  })
+
+  it('persists and broadcasts a successful snapshot even if the notice throws', async () => {
+    const f = setup()
+    f.store.setNotify({ id: f.room.id, notify: true })
+    await f.sample('offline', 0)
+    f.live.mockImplementation(() => { throw new Error('notification unavailable') })
+    f.changed.mockClear()
+    await f.sample('live', 20_000)
+    expect(f.live).toHaveBeenCalledTimes(1)
+    const saved = f.reload().list()
+    expect(saved[0]).toMatchObject({ metadata: { status: 'live' }, refreshError: null })
+    expect(f.changed).toHaveBeenCalledExactlyOnceWith(saved)
   })
 })

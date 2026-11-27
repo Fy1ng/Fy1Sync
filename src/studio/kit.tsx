@@ -81,10 +81,11 @@ export function popoverTrigger(id: string, open: boolean, toggle: () => void): {
   return NATIVE_POPOVER ? { popoverTarget: id, 'aria-expanded': open } : { onClick: toggle, 'aria-expanded': open }
 }
 
-export function Switch({ checked, onChange, label, disabled = false, detail }: {
+export function Switch({ checked, onChange, label, ariaLabel, disabled = false, detail }: {
   checked: boolean
   onChange: (checked: boolean) => void
   label: string
+  ariaLabel?: string
   disabled?: boolean
   detail?: string
 }): React.ReactNode {
@@ -94,7 +95,7 @@ export function Switch({ checked, onChange, label, disabled = false, detail }: {
         {label}
         {detail && <small>{detail}</small>}
       </span>
-      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
+      <input type="checkbox" role="switch" aria-label={ariaLabel} checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
       <span className="switch-track" aria-hidden="true" />
     </label>
   )

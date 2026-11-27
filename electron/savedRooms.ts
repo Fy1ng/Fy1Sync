@@ -8,7 +8,11 @@ import { PrivateJsonStore } from './privateJsonStore'
 
 export interface SavedRoomsStorage { version: 1; rooms: SavedRoom[] }
 export interface SavedRoomsOptions {
-  store?: { load(): unknown; save(value: SavedRoomsStorage): void }
+  store?: {
+    load(): unknown
+    save(value: SavedRoomsStorage): void
+    saveAsync?(value: SavedRoomsStorage): Promise<void>
+  }
   now?: () => number
   id?: () => string
 }
@@ -87,7 +91,7 @@ function storedRooms(raw: unknown): SavedRoom[] {
   for (let index = 0; index < value.rooms.length; index++) {
     const descriptor = Object.getOwnPropertyDescriptor(value.rooms, String(index))
     if (!descriptor || !('value' in descriptor)) throw new Error()
-    const record = fields(descriptor.value, ['id', 'role', 'input', 'platform', 'label', 'headers', 'savedAt', 'metadata', 'lastAttemptAt', 'refreshError'])
+    const record = fields(descriptor.value, ['id', 'role', 'input', 'platform', 'label', 'headers', 'savedAt', 'notify', 'metadata', 'lastAttemptAt', 'refreshError'])
     const source = content({
       role: record.role,
       input: record.input,
@@ -101,6 +105,8 @@ function storedRooms(raw: unknown): SavedRoom[] {
     ids.add(record.id)
     sources.add(key)
     const room: SavedRoom = { ...source, id: record.id, savedAt: record.savedAt }
+    if (Object.hasOwn(record, 'notify') && typeof record.notify !== 'boolean') throw new Error()
+    if (record.notify === true) room.notify = true
     if (record.metadata !== undefined) room.metadata = validateMetadata(record.metadata)
     if (record.lastAttemptAt !== undefined) {
       if (!timestamp(record.lastAttemptAt)) throw new Error()
@@ -118,7 +124,13 @@ function storedRooms(raw: unknown): SavedRoom[] {
 /** Main-process favorites with private atomic persistence and detached public snapshots. */
 export class SavedRoomsStore {
   private rooms: SavedRoom[] = []
-  private readonly store: { load(): unknown; save(value: SavedRoomsStorage): void }
+  private dirty = false
+  private flushing: Promise<void> = Promise.resolve()
+  private readonly store: {
+    load(): unknown
+    save(value: SavedRoomsStorage): void
+    saveAsync?(value: SavedRoomsStorage): Promise<void>
+  }
   private readonly now: () => number
   private readonly id: () => string
 
@@ -133,6 +145,15 @@ export class SavedRoomsStore {
       // Recover without rewriting the damaged file. Only an explicit later mutation replaces it.
       this.rooms = []
     }
+  }
+
+  /** Read-only internal view for trusted main-process scheduling without cloning 100 entries. */
+  peek(): readonly SavedRoom[] {
+    return this.rooms
+  }
+
+  hasNotifyEnabled(): boolean {
+    return this.rooms.some(room => room.platform !== 'direct' && room.notify === true)
   }
 
   list(): SavedRoom[] {
@@ -161,6 +182,18 @@ export class SavedRoomsStore {
     return { ...room }
   }
 
+  setNotify(input: unknown): SavedRoom {
+    const { id, notify } = fields(input, ['id', 'notify'])
+    if (!text(id, 160) || typeof notify !== 'boolean') throw new SavedRoomsError('invalid-arguments')
+    const current = this.rooms.find(room => room.id === id)
+    if (!current) throw new SavedRoomsError('invalid-arguments')
+    const updated = { ...current }
+    if (notify) updated.notify = true
+    else delete updated.notify
+    this.persist(this.rooms.map(room => room.id === id ? updated : room))
+    return structuredClone(updated)
+  }
+
   remove(input: unknown): { removed: boolean } {
     const { id } = fields(input, ['id'])
     if (!text(id, 160)) throw new SavedRoomsError('invalid-arguments')
@@ -170,11 +203,12 @@ export class SavedRoomsStore {
   }
 
   /** A failed attempt never replaces the last successful metadata snapshot. */
-  recordAttempt(id: string, attemptedAt: number, result: SavedRoomMetadata | string): void {
+  recordAttempt(id: string, attemptedAt: number, result: SavedRoomMetadata | string, options?: { deferPersist?: boolean }): void {
     const current = this.rooms.find(room => room.id === id)
     if (!current) return
     if (!timestamp(attemptedAt)) throw new SavedRoomsError('invalid-arguments')
     const updated: SavedRoom = { ...current, lastAttemptAt: attemptedAt, refreshError: typeof result === 'string' ? result : null }
+    let nextRooms: SavedRoom[]
     if (typeof result !== 'string') {
       updated.metadata = validateMetadata(result)
       const canonical = savedRoomKey(current.platform, result.url)
@@ -183,17 +217,49 @@ export class SavedRoomsStore {
       if (aliases.length > 1) {
         const kept = aliases.reduce((left, right) => left.savedAt <= right.savedAt ? left : right)
         const removed = new Set(aliases.filter(room => room.id !== kept.id).map(room => room.id))
-        this.persist(this.rooms.filter(room => !removed.has(room.id)).map(room => room.id === kept.id ? { ...kept, metadata: updated.metadata, lastAttemptAt: attemptedAt, refreshError: null } : room))
-        return
+        const notify = aliases.some(room => room.notify === true)
+        const merged: SavedRoom = { ...kept, metadata: updated.metadata, lastAttemptAt: attemptedAt, refreshError: null }
+        if (notify) merged.notify = true
+        else delete merged.notify
+        nextRooms = this.rooms.filter(room => !removed.has(room.id)).map(room => room.id === kept.id ? merged : room)
+      } else {
+        nextRooms = this.rooms.map(room => room.id === id ? updated : room)
       }
+    } else {
+      nextRooms = this.rooms.map(room => room.id === id ? updated : room)
     }
-    this.persist(this.rooms.map(room => room.id === id ? updated : room))
+    if (options?.deferPersist) {
+      this.rooms = structuredClone(nextRooms)
+      this.dirty = true
+      return
+    }
+    this.persist(nextRooms)
+  }
+
+  /** Coalesce deferred background metadata updates into a single asynchronous disk write. */
+  flush(): Promise<void> {
+    const run = this.flushing.catch(() => undefined).then(async () => {
+      while (this.dirty) {
+        const next: SavedRoomsStorage = { version: 1, rooms: structuredClone(this.rooms) }
+        this.dirty = false
+        try {
+          if (this.store.saveAsync) await this.store.saveAsync(next)
+          else await Promise.resolve().then(() => this.store.save(next))
+        } catch {
+          this.dirty = true
+          throw new SavedRoomsError('storage-failed')
+        }
+      }
+    })
+    this.flushing = run
+    return run
   }
 
   private persist(rooms: SavedRoom[]): void {
     const next: SavedRoomsStorage = { version: 1, rooms: structuredClone(rooms) }
     try { this.store.save(next) } catch { throw new SavedRoomsError('storage-failed') }
     this.rooms = structuredClone(rooms)
+    this.dirty = false
   }
 }
 

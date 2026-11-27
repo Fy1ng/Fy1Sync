@@ -77,7 +77,8 @@ export function cameraSamplingPlan(sourceWidth: number, sourceHeight: number, ro
     || ![rough.x, rough.y, rough.w, rough.h].every(Number.isFinite) || rough.x < 0 || rough.y < 0
     || rough.w <= 0 || rough.h <= 0 || rough.x + rough.w > 1 + 1e-9 || rough.y + rough.h > 1 + 1e-9) throw new Error('摄像头选框无效，请重新框选')
   // Downsample the selection, not the full 4K broadcast. A small native camera keeps its border pixels.
-  const padding = Math.max(4, Math.ceil(Math.min(rough.w * sourceWidth, rough.h * sourceHeight) * 0.03))
+  // The margin is what lets the analysis see a side end at its corners when the box is drawn tight.
+  const padding = Math.max(8, Math.ceil(Math.min(rough.w * sourceWidth, rough.h * sourceHeight) * 0.03))
   const x = Math.max(0, Math.floor(rough.x * sourceWidth) - padding)
   const y = Math.max(0, Math.floor(rough.y * sourceHeight) - padding)
   const right = Math.min(sourceWidth, Math.ceil((rough.x + rough.w) * sourceWidth) + padding)

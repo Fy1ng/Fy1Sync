@@ -48,6 +48,7 @@ import './studio.css'
 import { remember, remembered } from '../app/remembered'
 import { EmbeddedLoginOverlay, useEmbeddedLoginState } from './login/EmbeddedLogin'
 import { Favorites } from './favorites/Favorites'
+import { LiveNotices } from './favorites/LiveNotices'
 import { useDouyuLottery } from './douyu/douyuLottery'
 import { usePlatformRoomActivities } from './PlatformRoomActivities'
 
@@ -186,6 +187,9 @@ function StudioView({ settingsAt, setSettingsAt }: {
     setNoticeSink((text) => session.notice('info', text))
     void syncLiveNotices()
   }, [session])
+  // Main raises the system notification; the choice is kept with this window's settings.
+  const systemNotice = snapshot.settings.savedRoomSystemNotice
+  useLayoutEffect(() => { void apiClient.feature('setSavedRoomSystemNotice', { enabled: systemNotice }).catch(() => undefined) }, [systemNotice])
   // Suspend, never dispose: the session is shared with the scene editor route.
   useEffect(() => () => session.suspend(), [session])
   useEffect(() => {
@@ -380,6 +384,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
             douyuLottery={douyuRoom ? lottery : undefined} platformActivities={platformRooms.cards} restrictedChatSources={restrictedChatSources} />
         )}
 
+        <LiveNotices />
         {favorites && <Favorites onClose={() => setFavorites(false)} />}
         {scheduleOpen && (
           <ScheduleSheet onWatch={(url) => void loader.loadInput('official', url)} onClose={() => setScheduleFrom(null)} />

@@ -39,6 +39,24 @@ describe('saved room storage', () => {
     expect(f.create().list()[0]).toMatchObject({ metadata: { title: '上次标题', nickname: '主播', status: 'offline' }, lastAttemptAt: 3000, refreshError: '本次请求失败' })
   })
 
+  it('coalesces deferred metadata attempts into a single async batch save', async () => {
+    let persisted: SavedRoomsStorage | undefined
+    const save = vi.fn((next: SavedRoomsStorage) => { persisted = structuredClone(next) })
+    const saveAsync = vi.fn(async (next: SavedRoomsStorage) => { persisted = structuredClone(next) })
+    const f = fixture({ store: { load: () => structuredClone(persisted), save, saveAsync } })
+    const r1 = f.store.save({ ...source, input: '101' })
+    const r2 = f.store.save({ ...source, input: '102' })
+    save.mockClear()
+    f.store.recordAttempt(r1.id, 2000, '失败一', { deferPersist: true })
+    f.store.recordAttempt(r2.id, 2001, '失败二', { deferPersist: true })
+    expect(save).not.toHaveBeenCalled()
+    expect(saveAsync).not.toHaveBeenCalled()
+    await f.store.flush()
+    expect(save).not.toHaveBeenCalled()
+    expect(saveAsync).toHaveBeenCalledTimes(1)
+    expect(f.create().list().map(item => item.refreshError)).toEqual(['失败二', '失败一'])
+  })
+
   it('deduplicates canonical links before collection and aliases after authoritative resolution', () => {
     const f = fixture()
     const first = f.store.save(source)
@@ -62,7 +80,9 @@ describe('saved room storage', () => {
   })
 
   it('registers all public methods in the IPC whitelist', () => {
-    expect(FEATURE_METHODS).toEqual(expect.arrayContaining(['listSavedRooms', 'saveRoom', 'removeSavedRoom']))
+    expect(FEATURE_METHODS).toEqual(expect.arrayContaining([
+      'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom',
+    ]))
   })
 
   it('persists privately, returns descending savedAt order and reloads without temporary files', () => {
@@ -83,6 +103,34 @@ describe('saved room storage', () => {
     expect(commentary.id).not.toBe(first.id)
     expect(f.store.list()).toHaveLength(2)
     expect(f.create().list()).toHaveLength(2)
+  })
+
+  it('round-trips the enabled flag and removes its key on disable', () => {
+    const f = fixture(), room = f.store.save(source)
+    const original = fs.readFileSync(f.file, 'utf8')
+    expect(f.store.setNotify({ id: room.id, notify: true })).toEqual({ ...room, notify: true })
+    const reloaded = f.create()
+    expect(reloaded.list()).toEqual([{ ...room, notify: true }])
+    expect(reloaded.setNotify({ id: room.id, notify: false })).toEqual(room)
+    expect(f.create().list()).toEqual([room])
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(original)
+  })
+
+  it.each([undefined, false])('reads a v0.4.1 room or an explicit false flag (%s) as disabled', notify => {
+    const f = fixture(), room = { ...source, id: 'old-room', savedAt: 1000 }
+    fs.mkdirSync(path.dirname(f.file))
+    const original = JSON.stringify({ version: 1, rooms: [{ ...room, notify }] })
+    fs.writeFileSync(f.file, original)
+    expect(f.create().list()).toEqual([room])
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(original)
+  })
+
+  it('keeps the flag when saving the same room again', () => {
+    const f = fixture(), room = f.store.save(source)
+    f.store.setNotify({ id: room.id, notify: true })
+    const updated = { ...room, label: '新名称', notify: true }
+    expect(f.store.save({ ...source, label: updated.label })).toEqual(updated)
+    expect(f.create().list()).toEqual([updated])
   })
 
   it('removes a saved room and returns false for a missing id', () => {
@@ -135,6 +183,8 @@ describe('saved room storage', () => {
   it.each([
     { version: 2, rooms: [] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0, platform: 'file' }] },
+    { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0, notify: 'true' }] },
+    { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0, notify: null }] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: -1 }] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0 }, { ...source, id: 'id-1', savedAt: 1 }] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0 }, { ...source, id: 'id-2', savedAt: 1 }] },
@@ -148,6 +198,15 @@ describe('saved room storage', () => {
 })
 
 describe('saved room validation', () => {
+  it.each([null, [], {}, { id: 'id-1' }, { id: 'id-1', notify: 'true' }, { id: '', notify: true },
+    { id: 'id\n', notify: true }, { id: 'x'.repeat(161), notify: true }, { id: 'missing', notify: true },
+    { id: 'id-1', notify: true, extra: false },
+  ])('rejects invalid notification arguments %# without mutating the room', input => {
+    const f = fixture(), room = f.store.save(source)
+    expect(() => f.store.setNotify(input)).toThrow(expect.objectContaining({ code: 'invalid-arguments' }))
+    expect(f.create().list()).toEqual([room])
+  })
+
   it('validates an explicitly selected Douyin room without changing the default Douyu interpretation', () => {
     const f = fixture()
     const douyin = f.store.save({ ...source, input: '6657', platform: 'douyin' })

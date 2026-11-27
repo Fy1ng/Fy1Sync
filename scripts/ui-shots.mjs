@@ -1,9 +1,9 @@
 /**
  * Capture the built Studio player in real Electron windows with disposable profiles.
- * Run npm run build first, then npm run shots -- --out <directory>.
+ * Run npm run fixtures before npm run build, then npm run shots -- --out <directory>.
  * Each state is reported separately; failed states produce a non-zero exit code.
  */
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { resolve, join, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,6 +19,9 @@ const outDir = resolve(outIndex >= 0 ? argv[outIndex + 1] : process.env.STREAM_S
   || join(root, '.runtime-cache', 'ui-shots', 'captures-' + randomUUID()))
 const runtimeRoot = resolve(root, '.runtime-cache', 'ui-shots')
 const runtime = join(runtimeRoot, 'runtime-' + randomUUID())
+const windowTag = process.env.STREAM_SYNC_WINDOW_TAG?.trim() || '测试 · UI 截图'
+const SCHEDULE_RELAY = 'http://127.0.0.1:1'
+const TEST_SOURCES = { official: '/test-sources/official.mp4', commentary: '/test-sources/commentary.mp4' }
 const VIEWPORTS = [
   { name: 'desktop', width: 1440, height: 900 },
   { name: 'narrow', width: 1024, height: 700 },
@@ -41,11 +44,26 @@ async function shot(page, name) {
 }
 
 async function dismiss(page) {
-  const sheet = page.locator('.sheet[role="dialog"]')
-  if (await sheet.isVisible()) await sheet.getByRole('button', { name: '关闭', exact: true }).click()
+  for (let guard = 0; guard < 6; guard++) {
+    const sheets = page.locator('.sheet[role="dialog"]:visible')
+    if (await sheets.count() === 0) break
+    const top = sheets.last()
+    const close = top.getByRole('button', { name: '关闭', exact: true })
+    if (await close.isVisible().catch(() => false)) await close.click()
+    else await page.keyboard.press('Escape')
+    await top.waitFor({ state: 'hidden', timeout: 3_000 }).catch(() => {})
+  }
   const closeDanmaku = page.getByRole('button', { name: '关闭弹幕设置', exact: true })
-  if (await closeDanmaku.isVisible()) await closeDanmaku.click()
-  await page.keyboard.press('Escape')
+  if (await closeDanmaku.isVisible().catch(() => false)) await closeDanmaku.click()
+  const intakeDialog = page.getByRole('dialog', { name: '添加直播间', exact: true })
+  if (await intakeDialog.isVisible().catch(() => false)) {
+    const skip = intakeDialog.getByRole('button', { name: /^(跳过|开始观看)$/ })
+    if (await skip.isVisible().catch(() => false)) await skip.click()
+    else await page.keyboard.press('Escape')
+    await intakeDialog.waitFor({ state: 'hidden', timeout: 3_000 }).catch(() => {})
+  } else {
+    await page.keyboard.press('Escape')
+  }
 }
 
 async function step(page, name, prepare = async () => {}, cleanup = true) {
@@ -87,6 +105,11 @@ async function intake(page) {
   return dialog
 }
 
+async function pickSlot(dialog, name) {
+  await dialog.getByRole('radiogroup', { name: '添加到', exact: true }).getByRole('radio', { name }).click()
+  return dialog.getByRole('textbox', { name: '直播间链接', exact: true })
+}
+
 async function sourcePanel(page, role) {
   await reveal(page)
   await page.locator('.topbar .chip[data-role="' + role + '"]').click()
@@ -111,11 +134,15 @@ async function launch(viewport) {
   const profile = join(runtime, randomUUID())
   const temporary = join(profile, 'temp')
   await mkdir(temporary, { recursive: true })
+  await seedScheduleCache(profile)
   const env = Object.fromEntries(Object.entries(process.env).filter(([name, value]) => value !== undefined
-    && !/^STREAM_SYNC_/i.test(name) && !/^ELECTRON_RUN_AS_NODE$/i.test(name)))
+    && (!/^STREAM_SYNC_/i.test(name) || /^STREAM_SYNC_WINDOW_TAG$/i.test(name))
+    && !/^ELECTRON_RUN_AS_NODE$/i.test(name)))
   Object.assign(env, {
     STREAM_SYNC_E2E: '1', STREAM_SYNC_OFFLINE_E2E: '1',
+    STREAM_SYNC_WINDOW_TAG: windowTag,
     STREAM_SYNC_USER_DATA_DIR: profile, STREAM_SYNC_DATA_DIR: join(profile, 'data'),
+    FY1SYNC_SCHEDULE_RELAY: SCHEDULE_RELAY,
     TEMP: temporary, TMP: temporary,
   })
   const application = await _electron.launch({
@@ -134,10 +161,11 @@ async function launch(viewport) {
   })
   await page.waitForURL('app://app/**')
   await page.waitForFunction(() => typeof window.streamSyncer?.invoke === 'function')
-  await application.evaluate(({ BrowserWindow }, size) => {
+  await application.evaluate(({ BrowserWindow }, { size, tag }) => {
     const window = BrowserWindow.getAllWindows()[0]
     window.setContentSize(size.width, size.height)
-  }, viewport)
+    if (tag) window.setTitle(`Fy1Sync [${tag}]`)
+  }, { size: viewport, tag: windowTag })
   await application.evaluate(() => {
     const hook = globalThis.__streamSyncerTest
     if (!hook?.setDouyuRoomFixture) throw new Error('离线房间 fixture 不可用')
@@ -146,10 +174,38 @@ async function launch(viewport) {
   return { application, page }
 }
 
+/**
+ * The offline profile blocks every HTTP request, the schedule relay included, so the
+ * schedule is seeded as the relay cache the app reads at startup. The origin has to
+ * match the relay the app is pointed at, or the cache is ignored.
+ */
+async function seedScheduleCache(profile) {
+  const now = Date.now()
+  const schedule = {
+    schema: 1, fetchedAt: now, generatedAt: now, source: 'liquipedia',
+    attribution: '赛程数据来自 Liquipedia（CC-BY-SA 3.0）', upstream: { limitedUntil: null },
+    matches: [{
+      id: 'ui-shots-live', state: 'live', startsAt: now - 20 * 60_000, score: [1, 0], bestOf: 3,
+      teams: [{ name: 'Alpha', short: null, logo: null }, { name: 'Bravo', short: null, logo: null }],
+      tournament: { name: 'CS2 测试赛', stage: '小组赛', tier: 1, url: 'https://liquipedia.net/counterstrike/Ui_Shots', logo: null },
+      streams: [{ platform: 'twitch', entry: 'CS2 测试直播', channel: 'fixture_cast', videoId: null, missing: null }],
+    }],
+  }
+  const directory = join(profile, 'events')
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(directory, 'relay-schedule.json'), JSON.stringify({
+    origin: SCHEDULE_RELAY, receivedAt: now, etag: null, schedule,
+  }))
+}
+
 async function startDanmaku(application) {
   await application.evaluate((_electron, texts) => {
     const hook = globalThis.__streamSyncerTest
     if (!hook?.emitDanmaku) throw new Error('离线弹幕 fixture 不可用')
+    if (globalThis.__uiShotsTimer) {
+      clearInterval(globalThis.__uiShotsTimer)
+      delete globalThis.__uiShotsTimer
+    }
     let batch = 0
     const emit = () => {
       hook.emitDanmaku('288016', 'state', { room: '288016', state: 'connected' })
@@ -171,6 +227,25 @@ async function startDanmaku(application) {
   }, DANMAKU)
 }
 
+async function stopDanmaku(application) {
+  await application.evaluate(() => {
+    if (globalThis.__uiShotsTimer) {
+      clearInterval(globalThis.__uiShotsTimer)
+      delete globalThis.__uiShotsTimer
+    }
+  }).catch(() => {})
+}
+
+async function exitFullscreen(application, page) {
+  await page.evaluate(async () => {
+    if (document.fullscreenElement) await document.exitFullscreen().catch(() => {})
+  }).catch(() => {})
+  await application.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows()[0]
+    if (window && !window.isDestroyed() && window.isFullScreen()) window.setFullScreen(false)
+  }).catch(() => {})
+}
+
 async function captureViewport(viewport) {
   console.log('\n' + viewport.name + ' ' + viewport.width + 'x' + viewport.height)
   const { application, page } = await launch(viewport)
@@ -180,22 +255,10 @@ async function captureViewport(viewport) {
     await step(page, prefix + '-01-cold-dialog', async () => { await intake(page) }, false)
     await step(page, prefix + '-02-platform-choice', async () => {
       const dialog = await intake(page)
-      await dialog.getByRole('textbox', { name: '直播间链接', exact: true }).fill('6657')
-      await dialog.getByRole('textbox', { name: '直播间链接', exact: true }).press('Enter')
-      await dialog.getByRole('group', { name: '选择房间号所属平台', exact: true }).waitFor()
+      await (await pickSlot(dialog, /^解说/)).fill('6657')
+      await dialog.getByRole('radiogroup', { name: '选择房间号所属平台', exact: true }).waitFor()
     })
     await step(page, prefix + '-02b-schedule', async () => {
-      // The checked-in Liquipedia fixture, shifted so its live matches are live now.
-      const fixture = JSON.parse(await readFile(join(root, 'server', 'esports', 'fixtures', 'liquipedia-matches.json'), 'utf8'))
-      await application.evaluate(async ({ app }, payload) => {
-        const { mkdir: makeDir, writeFile: write } = process.getBuiltinModule('node:fs/promises')
-        const { join: joinPath } = process.getBuiltinModule('node:path')
-        const directory = joinPath(app.getPath('userData'), 'events')
-        await makeDir(directory, { recursive: true })
-        const delta = Math.floor(Date.now() / 1000) - 1793032200
-        const html = payload.parse.text['*'].replace(/data-timestamp="(\d+)"/g, (_all, seconds) => `data-timestamp="${Number(seconds) + delta}"`)
-        await write(joinPath(directory, 'liquipedia.json'), JSON.stringify({ schema: 1, fetchedAt: Date.now(), payload: { parse: { text: { '*': html } } } }))
-      }, fixture)
       const dialog = await intake(page)
       await dialog.getByRole('button', { name: /^CS2 赛程/ }).click()
       const sheet = page.getByRole('dialog', { name: '赛程', exact: true })
@@ -206,15 +269,14 @@ async function captureViewport(viewport) {
     })
     const loaded = await step(page, prefix + '-04-loaded', async () => {
       const dialog = await intake(page)
-      // Paste both fixture paths, as a viewer would paste two links.
-      for (const path of ['/test-sources/official.mp4', '/test-sources/commentary.mp4']) {
-        const field = dialog.getByRole('textbox', { name: '直播间链接' })
-        await field.fill(path)
-        await field.press('Enter')
-        const place = dialog.getByRole('group', { name: '选择添加位置' })
-        if (await place.isVisible().catch(() => false)) await place.getByRole('button', { name: path.includes('official') ? '画面' : '解说', exact: true }).click()
-      }
+      const field = await pickSlot(dialog, /^画面/)
+      await field.fill(TEST_SOURCES.official)
+      await field.press('Enter')
       await dialog.waitFor({ state: 'hidden', timeout: 30_000 })
+      const panel = await sourcePanel(page, 'commentary')
+      await panel.getByRole('textbox', { name: '解说链接', exact: true }).fill(TEST_SOURCES.commentary)
+      await panel.getByRole('button', { name: '载入', exact: true }).click()
+      await panel.waitFor({ state: 'hidden', timeout: 30_000 })
       await page.waitForFunction(() => Array.from(document.querySelectorAll('video.media-element'))
         .filter(video => video.readyState >= 2 && Number.isFinite(video.duration) && !video.paused).length === 2)
       await reveal(page)
@@ -252,45 +314,49 @@ async function captureViewport(viewport) {
     })
     else await dismiss(page)
 
-    const chat = await step(page, prefix + '-10-danmaku-live', async () => {
-      const panel = await sourcePanel(page, 'commentary')
-      await panel.getByRole('button', { name: '连接', exact: true }).click()
-      await panel.getByRole('textbox', { name: '弹幕房间号', exact: true }).fill('288016')
-      await panel.getByRole('button', { name: '连接', exact: true }).click()
-      await dismiss(page)
-      await startDanmaku(application)
-      await page.getByRole('log', { name: '弹幕列表', exact: true }).locator('.msg').first().waitFor()
-      await page.locator('.danmaku-item').first().waitFor()
-      await page.waitForTimeout(800)
-      await reveal(page)
-    })
-    await step(page, prefix + '-11-danmaku-settings', async () => {
-      await reveal(page)
-      await page.getByRole('button', { name: '弹幕设置', exact: true }).click()
-      await page.locator('.float-panel').waitFor()
-      await selectChoice(page.getByRole('switch', { name: /^显示礼物消息/ }))
-    })
-    await step(page, prefix + '-12-danmaku-filter', async () => {
-      await reveal(page)
-      await page.getByRole('button', { name: '弹幕设置', exact: true }).click()
-      const field = page.getByRole('textbox', { name: '添加屏蔽关键词', exact: true })
-      await field.fill('广告')
-      await field.press('Enter')
-      await field.scrollIntoViewIfNeeded()
-    })
-    await step(page, prefix + '-13-danmaku-processing', async () => {
-      await reveal(page)
-      await page.getByRole('button', { name: '弹幕设置', exact: true }).click()
-      const choices = page.getByRole('radiogroup', { name: '重复弹幕', exact: true })
-      await selectChoice(choices.getByRole('radio', { name: '合并计数', exact: true }))
-      await page.getByRole('slider', { name: '合并窗口', exact: true }).scrollIntoViewIfNeeded()
-    })
-    if (chat) await step(page, prefix + '-14-danmaku-menu', async () => {
-      // Stop the fixture stream so a row menu stays anchored while captured.
-      await application.evaluate(() => { clearInterval(globalThis.__uiShotsTimer) })
-      await page.getByRole('log', { name: '弹幕列表', exact: true }).getByRole('button', { name: /^更多操作/ }).last().click()
-      await page.getByRole('dialog', { name: /^弹幕操作/ }).waitFor()
-    })
+    try {
+      const chat = await step(page, prefix + '-10-danmaku-live', async () => {
+        const panel = await sourcePanel(page, 'commentary')
+        await panel.getByRole('button', { name: '连接', exact: true }).click()
+        await panel.getByRole('textbox', { name: '弹幕房间号', exact: true }).fill('288016')
+        await panel.getByRole('button', { name: '连接', exact: true }).click()
+        await dismiss(page)
+        await startDanmaku(application)
+        await page.getByRole('log', { name: '弹幕列表', exact: true }).locator('.msg').first().waitFor()
+        await page.locator('.danmaku-item').first().waitFor()
+        await page.waitForTimeout(800)
+        await reveal(page)
+      })
+      await step(page, prefix + '-11-danmaku-settings', async () => {
+        await reveal(page)
+        await page.getByRole('button', { name: '弹幕设置', exact: true }).click()
+        await page.locator('.float-panel').waitFor()
+        await selectChoice(page.getByRole('switch', { name: /^弹幕列表显示礼物/ }))
+      })
+      await step(page, prefix + '-12-danmaku-filter', async () => {
+        await reveal(page)
+        await page.getByRole('button', { name: '弹幕设置', exact: true }).click()
+        const field = page.getByRole('textbox', { name: '添加屏蔽关键词', exact: true })
+        await field.fill('广告')
+        await field.press('Enter')
+        await field.scrollIntoViewIfNeeded()
+      })
+      await step(page, prefix + '-13-danmaku-processing', async () => {
+        await reveal(page)
+        await page.getByRole('button', { name: '弹幕设置', exact: true }).click()
+        const choices = page.getByRole('radiogroup', { name: '重复弹幕', exact: true })
+        await selectChoice(choices.getByRole('radio', { name: '合并计数', exact: true }))
+        await page.getByRole('slider', { name: '重复判定时长', exact: true }).scrollIntoViewIfNeeded()
+      })
+      if (chat) await step(page, prefix + '-14-danmaku-menu', async () => {
+        // Stop the fixture stream so a row menu stays anchored while captured.
+        await stopDanmaku(application)
+        await page.getByRole('log', { name: '弹幕列表', exact: true }).getByRole('button', { name: /^更多操作/ }).last().click()
+        await page.getByRole('dialog', { name: /^弹幕操作/ }).waitFor()
+      })
+    } finally {
+      await stopDanmaku(application)
+    }
     await step(page, prefix + '-15-settings', async () => { await workspace(page, '通用') })
     await step(page, prefix + '-16-capture-settings', async () => {
       const settings = await workspace(page, '通用')
@@ -304,7 +370,11 @@ async function captureViewport(viewport) {
       await page.getByRole('button', { name: 'GIF 录制', exact: true }).click()
       await page.getByRole('dialog', { name: 'GIF 录制', exact: true }).waitFor()
     })
-    await step(page, prefix + '-18-douyu-workspace', async () => { await workspace(page, '斗鱼') })
+    await step(page, prefix + '-18-douyu-workspace', async () => {
+      const settings = await workspace(page, '账号')
+      await settings.getByRole('tablist', { name: '账号平台', exact: true }).getByRole('tab', { name: '斗鱼', exact: true }).click()
+      await settings.getByRole('tablist', { name: '斗鱼', exact: true }).waitFor()
+    })
     await step(page, prefix + '-19-extra-stream-form', async () => {
       await reveal(page)
       await page.getByRole('button', { name: '同屏观看其他直播间', exact: true }).click()
@@ -316,13 +386,19 @@ async function captureViewport(viewport) {
       await page.getByRole('button', { name: '画中画', exact: true }).click()
       await page.getByRole('dialog', { name: '画中画', exact: true }).waitFor()
     })
-    await step(page, prefix + '-21-fullscreen', async () => {
-      await reveal(page)
-      await page.getByRole('button', { name: '全屏', exact: true }).click()
-      await page.waitForFunction(() => document.fullscreenElement !== null)
-      await reveal(page)
-    })
+    try {
+      await step(page, prefix + '-21-fullscreen', async () => {
+        await reveal(page)
+        await page.getByRole('button', { name: '全屏', exact: true }).click()
+        await page.waitForFunction(() => document.fullscreenElement !== null)
+        await reveal(page)
+      })
+    } finally {
+      await exitFullscreen(application, page)
+    }
   } finally {
+    await stopDanmaku(application)
+    await exitFullscreen(application, page)
     await application.close()
     active.delete(application)
   }

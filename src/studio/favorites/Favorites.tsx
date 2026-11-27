@@ -1,10 +1,10 @@
-import { useState } from 'react'
-import { Sheet, Icon } from '../kit'
-import { useSession } from '../../app/SessionContext'
+import { useEffect, useState } from 'react'
+import { Sheet, Icon, Switch } from '../kit'
+import { useSession, useSessionSnapshot } from '../../app/SessionContext'
 import { EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft } from '../../core/directStream'
 import { parseSourceInput } from '../../core/mediaSources'
 import { PLATFORM_LABEL, ROLE_LABEL, useSourceLoader, type RoomPlatform } from '../sources'
-import { addSavedRoom, refreshSavedRooms, removeSavedRoom, useSavedRoomsState, type SavedRoom } from '../savedRooms'
+import { addSavedRoom, refreshSavedRooms, removeSavedRoom, setSavedRoomNotify, setSavedRoomsPanelOpen, useSavedRoomsState, type SavedRoom } from '../savedRooms'
 import type { PlatformId, SourceRole } from '../../core/types'
 import { savedRoomInput } from '../../core/savedRoomIdentity'
 import { DirectStreamFields } from '../DirectStreamFields'
@@ -55,6 +55,11 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
   const { rooms, error: loadError, loading, retry } = useSavedRoomsState()
   const loader = useSourceLoader()
   const session = useSession()
+  const { settings } = useSessionSnapshot()
+  useEffect(() => {
+    setSavedRoomsPanelOpen(true)
+    return () => setSavedRoomsPanelOpen(false)
+  }, [])
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [platform, setPlatform] = useState<FavoritePlatform>('douyu')
@@ -156,6 +161,8 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
         <input aria-label="搜索收藏直播间" type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索主播，标题或房间号" />
         <button type="button" className="btn-quiet" disabled={!rooms?.some(item => item.platform !== 'direct') || working.size > 0} onClick={() => void run('all', () => refreshSavedRooms())}>
           <Icon name="refresh" />{working.has('all') ? '刷新中' : '全部刷新'}</button>
+        <Switch label="开播时发送系统通知" detail="应用内的开播提醒卡片不受此开关影响" checked={settings.savedRoomSystemNotice}
+          onChange={enabled => session.updateSettings({ savedRoomSystemNotice: enabled })} />
       </div>
       {error && <p className="form-error" role="alert">{error}</p>}
       {loadError && <ReadError error={loadError} onRetry={retry} />}
@@ -165,6 +172,8 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
           <RoomTimes room={room} />
           {room.refreshError && <p className="favorite-warning" role="status">{room.refreshError}</p>}
           <div className="favorite-actions"><span className="favorite-role" aria-label={`默认载入${ROLE_LABEL[room.role]}`}>{ROLE_LABEL[room.role]}</span>
+            {room.platform !== 'direct' && <Switch label="开播提醒" ariaLabel={`开播提醒 ${room.metadata?.nickname || room.label}`} checked={room.notify === true}
+              disabled={working.has(room.id) || working.has('all')} onChange={notify => void run(room.id, () => setSavedRoomNotify(room.id, notify))} />}
             <div className="favorite-buttons">
               {room.platform !== 'direct' && (
                 <button type="button" className="btn-quiet small" disabled={working.has(room.id) || working.has('all')} onClick={() => void run(room.id, () => refreshSavedRooms(room.id))}>{working.has(room.id) ? '处理中' : '刷新'}</button>

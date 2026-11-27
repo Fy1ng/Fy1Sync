@@ -10,6 +10,11 @@
 import type { MediaDescriptor, MediaKind, PlatformId } from './types'
 import { parseDouyinInput } from './douyinInput'
 
+export const PLATFORM_LABEL: Record<PlatformId, string> = {
+  youtube: 'YouTube', twitch: 'Twitch', douyu: '斗鱼', bilibili: '哔哩哔哩', huya: '虎牙', douyin: '抖音',
+  direct: '直链', file: '本地文件', test: '测试片源',
+}
+
 export interface SourceClassification {
   ok: true
   platform: PlatformId

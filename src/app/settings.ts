@@ -57,6 +57,8 @@ export interface AppSettings {
   autoSyncEnabled: boolean
   autoSyncIntervalSeconds: number
   recognitionMode: RecognitionMode
+  /** A favourite going live also raises a system notification, besides the card in the window. */
+  savedRoomSystemNotice: boolean
   frameHashRegions: Record<SourceRole, RoiRect>
   frameHashMasks: RoiRect[]
   basicClockRoi: RoiRect | null
@@ -98,6 +100,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoSyncEnabled: false,
   autoSyncIntervalSeconds: 30,
   recognitionMode: 'frame-hash',
+  savedRoomSystemNotice: true,
   frameHashRegions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
   frameHashMasks: [],
   basicClockRoi: null,
@@ -201,6 +204,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     autoSyncEnabled: boolean(stored.autoSyncEnabled, defaults.autoSyncEnabled),
     // The sync design fixes the interval choices at 15/30/60 s.
     autoSyncIntervalSeconds: clamp(stored.autoSyncIntervalSeconds, 10, 600, 30),
+    savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),
     recognitionMode: 'frame-hash',
     frameHashRegions: {
       official: normalizeBasicClockRoi(stored.frameHashRegions?.official) ?? { x: 0, y: 0, w: 1, h: 1 },

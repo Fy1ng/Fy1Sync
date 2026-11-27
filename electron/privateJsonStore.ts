@@ -9,6 +9,7 @@ const MAX_CORRUPT_BACKUPS = 3
 /** Small main-process settings, atomically replaced inside a private app subtree. */
 export class PrivateJsonStore<T> {
   private readonly file: string
+  private writeChain: Promise<void> = Promise.resolve()
 
   constructor(private readonly root: string, relativeFile: string) {
     this.file = containedPath(root, path.join(root, relativeFile))
@@ -88,9 +89,47 @@ export class PrivateJsonStore<T> {
     finally {
       if (descriptor !== undefined) fs.closeSync(descriptor)
       if (temporary !== undefined) {
-        containedPath(this.root, temporary)
-        fs.rmSync(temporary, { force: true })
+        try {
+          containedPath(this.root, temporary)
+          fs.rmSync(temporary, { force: true })
+        } catch { /* Best-effort cleanup of failed temporary write. */ }
       }
     }
+  }
+
+  saveAsync(value: T): Promise<void> {
+    const task = this.writeChain.catch(() => undefined).then(async () => {
+      let temporary: string | undefined
+      let handle: fs.promises.FileHandle | undefined
+      try {
+        const text = JSON.stringify(value)
+        if (!text || Buffer.byteLength(text, 'utf8') > MAX_BYTES) throw new Error()
+        const directory = privateDirectory(this.root, path.dirname(this.file))
+        containedPath(this.root, this.file)
+        if (fs.existsSync(this.file)) assertRegularPath(this.file, false)
+        temporary = containedPath(this.root, path.join(directory, `.${path.basename(this.file)}-${randomUUID()}.tmp`))
+        handle = await fs.promises.open(temporary, 'wx', 0o600)
+        assertRegularPath(temporary, false)
+        await handle.writeFile(text, 'utf8')
+        await handle.sync()
+        await handle.close()
+        handle = undefined
+        assertRegularPath(temporary, false)
+        await fs.promises.rename(temporary, this.file)
+        temporary = undefined
+      } catch {
+        throw new Error('本地配置保存失败，请重试')
+      } finally {
+        if (handle !== undefined) await handle.close().catch(() => undefined)
+        if (temporary !== undefined) {
+          try {
+            containedPath(this.root, temporary)
+            await fs.promises.rm(temporary, { force: true })
+          } catch { /* Best-effort cleanup of failed temporary write. */ }
+        }
+      }
+    })
+    this.writeChain = task
+    return task
   }
 }

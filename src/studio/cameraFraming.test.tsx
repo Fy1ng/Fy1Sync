@@ -46,7 +46,7 @@ describe('摄像头小窗', () => {
 
   const rough = { x: 0.1, y: 0.2, w: 0.4, h: 0.4 }
   const fitted = { x: 0.12, y: 0.22, w: 0.35, h: 0.35 }
-  async function open(onRemove: (() => boolean) | null = null) {
+  async function open(onRemove: (() => boolean) | null = null, initial = rough) {
     const session = new Session({ createSampler: () => null })
     sessions.push(session)
     const video = session.engine.element('commentary')
@@ -55,7 +55,7 @@ describe('摄像头小窗', () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D)
     const save = vi.fn()
     const close = vi.fn()
-    render(<SessionProvider session={session}><CameraFraming initial={rough} onSave={save} onRemove={onRemove} onClose={close} /></SessionProvider>)
+    render(<SessionProvider session={session}><CameraFraming initial={initial} onSave={save} onRemove={onRemove} onClose={close} /></SessionProvider>)
     await waitFor(() => expect(screen.getByRole('button', { name: '保存' })).toBeEnabled())
     return { save, video, close }
   }
@@ -102,6 +102,19 @@ describe('摄像头小窗', () => {
     expect(new CameraStore(storage).get(room)).toBeNull()
   })
 
+  it('says the fit is partial when a side stayed put, unless that side is on the edge of the picture', async () => {
+    await open()
+    tighten.mockResolvedValue({ roi: { x: rough.x, y: 0.22, w: 0.37, h: 0.35 }, found: [false, true, true, true], ambiguous: false })
+    fireEvent.click(screen.getByRole('button', { name: '贴边' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('已部分贴边，其余可手动调整')
+    cleanup()
+    // A camera against the left edge: the left side cannot move and is already right.
+    await open(null, { ...rough, x: 0 })
+    tighten.mockResolvedValue({ roi: { x: 0, y: 0.22, w: 0.37, h: 0.35 }, found: [false, true, true, true], ambiguous: false })
+    fireEvent.click(screen.getByRole('button', { name: '贴边' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('已贴边，确认后可保存')
+  })
+
   it('keeps ambiguous results unchanged and lets the viewer undo an accepted fit before saving', async () => {
     const { save } = await open()
     tighten.mockResolvedValue({ roi: fitted, found: [true, true, true, true], ambiguous: true })
@@ -141,5 +154,30 @@ describe('摄像头小窗', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
     expect(save).toHaveBeenCalledWith(rough)
     expect(tighten).not.toHaveBeenCalled()
+  })
+
+  it('adapts stage aspect ratio to portrait streams and flips top-edge size badges inside the stage', async () => {
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    const video = session.engine.element('commentary')
+    Object.defineProperties(video, { videoWidth: { configurable: true, value: 1080 }, videoHeight: { configurable: true, value: 1920 } })
+    primeMediaElement(video, { duration: 60, currentTime: 3 })
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D)
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(304)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(540)
+
+    const { container } = render(
+      <SessionProvider session={session}>
+        <CameraFraming initial={{ x: 0, y: 0, w: 0.4, h: 0.25 }} onSave={() => {}} onRemove={null} onClose={() => {}} />
+      </SessionProvider>,
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存' })).toBeEnabled())
+    const stage = container.querySelector<HTMLElement>('.framing-stage')!
+    expect(stage.style.getPropertyValue('--framing-aspect')).toBe('1080 / 1920')
+    const roiWindow = container.querySelector<HTMLElement>('.roi-window')!
+    expect(roiWindow).toHaveAttribute('data-flush-w', 'true')
+    expect(roiWindow).toHaveAttribute('data-flush-n', 'true')
+    const sizeBadge = container.querySelector<HTMLElement>('.roi-size')!
+    expect(sizeBadge).toHaveAttribute('data-size-pos', 'inside')
   })
 })

@@ -150,7 +150,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 **找比赛, 记直播间**
 
 - **CS2 赛程**: 按赛事看进行中 (`Live` 优先置顶), 即将开始和已结束的比赛 (数据来自 Liquipedia).
-- **收藏**: 收藏常看的直播间或纯流直链, 一键载入为画面或解说. 独立的收藏夹页面可以搜索, 看谁在播.
+- **收藏直播间**: 收藏常看的直播间或纯流直链, 一键载入为画面或解说; 面板内可搜索, 查看开播状态, 并按房间开启 **开播提醒** (窗口右上角提醒卡片与可选系统通知).
 - **恢复上次**: 一键读回上次看的画面和解说.
 
 **顺手的小事**
@@ -160,8 +160,8 @@ Fy1Sync 把这两路直播放进同一个播放器:
 - 手动 **检查更新**, 更新源可选 GitHub 或 GitCode. 应用不会在后台自己检查或下载.
 
 <p align="center">
-  <img src="assets/readme/align-options.webp" width="49%" alt="对齐选项面板: 比赛中保持对齐开关, 基础模式和画面匹配两种识别模式, 以及仅测量按钮.">
-  <img src="assets/readme/shortcuts.webp" width="49%" alt="设置里的快捷键页面: 播放暂停, 主画面后退和前进, 回退画面, 快进画面等动作及其按键.">
+  <img src="assets/readme/align-options.webp" width="49%" alt="对齐选项面板: 比赛中保持对齐开关, 调整匹配区域入口, 以及仅测量按钮.">
+  <img src="assets/readme/shortcuts.webp" width="49%" alt="设置里的快捷键页面: 播放暂停, 主画面后退和前进, 回退画面, 回退解说等动作及其按键.">
 </p>
 
 ## 支持的平台
@@ -358,8 +358,8 @@ npm run dev
 
 ### 测试
 
-- 370+ 个单元测试文件 (`src/`, `server/`, `electron/`, `relay/`), 用 Vitest 运行.
-- 65+ 个端到端场景文件, 由 Playwright 驱动真实的 Electron 窗口. 默认完全离线, 每次运行使用独立的临时数据目录, 不会碰你的真实账号和设置.
+- 单元测试覆盖 `src/`, `server/`, `electron/`, `relay/`, 用 Vitest 运行.
+- 端到端场景由 Playwright 驱动真实的 Electron 窗口; 默认完全离线, 每次运行使用独立的临时数据目录, 不会碰你的真实账号和设置.
 - Rust 核心用 `cargo test --workspace --locked`.
 - 识别相关的测试素材由脚本合成, 不随仓库提交. 跑完整的端到端测试前先执行 `npm run fixtures`, 否则一部分场景会跳过, 一部分会失败.
 

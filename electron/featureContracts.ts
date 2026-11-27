@@ -35,10 +35,13 @@ export interface SavedRoom {
   label: string
   savedAt: number
   headers?: Record<string, string>
+  notify?: boolean
   metadata?: SavedRoomMetadata
   lastAttemptAt?: number
   refreshError?: string | null
 }
+
+export interface SavedRoomLiveEvent { id: string; platform: string; name: string; title: string; avatarUrl: string | null; url: string; at: number }
 
 /** The last successful public metadata snapshot. Times are Unix milliseconds. */
 export interface SavedRoomMetadata {
@@ -66,6 +69,11 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods {
   findHuyaOfficialStream: { args: HuyaOfficialLookupInput; result: HuyaOfficialMatch | null }
   listSavedRooms: { args: undefined; result: SavedRoom[] }
   saveRoom: { args: SaveRoomInput; result: SavedRoom }
+  setSavedRoomNotify: { args: { id: string; notify: boolean }; result: SavedRoom }
+  /** Whether a favourite going live also raises a system notification. The window keeps the choice and sends it on start. */
+  setSavedRoomSystemNotice: { args: { enabled: boolean }; result: { enabled: boolean } }
+  /** Whether a favourites panel is currently open so background polling can wake for non-notified rooms. */
+  setSavedRoomsPanelOpen: { args: { open: boolean }; result: { open: boolean } }
   removeSavedRoom: { args: { id: string }; result: { removed: boolean } }
   refreshSavedRooms: { args: { id?: string } | undefined; result: SavedRoom[] }
   /** Implemented by IPC after checking this window's established room subscriptions. */
@@ -125,7 +133,7 @@ export type FeatureMethod = keyof FeatureMethods
 export const FEATURE_METHODS = [
   ...BACKEND_METHODS,
   'getCs2Schedule', 'openLiquipediaVerification', 'refreshCs2ScheduleAfterVerification', 'getStreamTitles', 'setCs2ScheduleFocus', 'findHuyaOfficialStream',
-  'listSavedRooms', 'saveRoom', 'removeSavedRoom', 'refreshSavedRooms',
+  'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'refreshSavedRooms',
   'activateDouyuRoom', 'getDanmakuFeatures', 'setDanmakuPreferences', 'setMessageAffixes',
   'queryDanmakuHistory', 'queryDanmakuFavorites', 'addDanmakuFavorite', 'updateDanmakuFavorite', 'removeDanmakuFavorite',
   'getDanmakuRate', 'getDanmakuUserDetails', 'openDanmakuHistory', 'getDouyuDelivery', 'sendComposedDouyuMessage',

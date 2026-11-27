@@ -4,9 +4,10 @@ import { Favorites } from './Favorites'
 import { resetSavedRooms, useSavedRooms } from '../savedRooms'
 import type { FeatureEvent, SavedRoom } from '../../../electron/featureContracts'
 
-const { loadInput, notice } = vi.hoisted(() => ({ loadInput: vi.fn(async () => true), notice: vi.fn() }))
+const { loadInput, notice, updateSettings, settings } = vi.hoisted(() => ({ loadInput: vi.fn(async () => true), notice: vi.fn(), updateSettings: vi.fn(),
+  settings: { savedRoomSystemNotice: true } }))
 vi.mock('../sources', async original => ({ ...(await original<object>()), useSourceLoader: () => ({ loadInput, state: { official: { busy: false }, commentary: { busy: false } } }) }))
-vi.mock('../../app/SessionContext', () => ({ useSession: () => ({ notice }) }))
+vi.mock('../../app/SessionContext', () => ({ useSession: () => ({ notice, updateSettings }), useSessionSnapshot: () => ({ settings }) }))
 const NOW = Date.parse('2026-11-15T00:00:00Z')
 const initial: SavedRoom = { id: 'one', role: 'official', input: '100', platform: 'douyu', label: '原始收藏', savedAt: NOW - 1000,
   metadata: { roomId: '100', url: 'https://www.douyu.com/100', nickname: '测试主播', title: '缓存标题', avatarUrl: null, coverUrl: null,
@@ -24,6 +25,13 @@ const invoke = vi.fn(async (method: string, args: unknown) => {
     rooms = rooms.filter(room => room.id !== (args as { id: string }).id)
     return { ok: true, value: { removed: true } }
   }
+  if (method === 'setSavedRoomNotify') {
+    const input = args as { id: string; notify: boolean }
+    const room = rooms.find(room => room.id === input.id)!
+    if (input.notify) room.notify = true
+    else delete room.notify
+    return { ok: true, value: structuredClone(room) }
+  }
   return { ok: false, message: '测试不支持此接口' }
 })
 beforeEach(() => {
@@ -34,6 +42,72 @@ afterEach(() => { cleanup(); resetSavedRooms(); vi.unstubAllGlobals() })
 const publish = () => act(() => { for (const listener of listeners) listener({ topic: 'saved-rooms', data: { rooms: structuredClone(rooms) } }) })
 
 describe('favorite rooms panel', () => {
+  it.each([undefined, false, true])('shows the saved notification state %s and toggles it', async notify => {
+    rooms[0]!.notify = notify
+    render(<Favorites onClose={() => {}} />)
+    const toggle = await screen.findByRole('switch', { name: '开播提醒 测试主播' })
+    if (notify === true) expect(toggle).toBeChecked()
+    else expect(toggle).not.toBeChecked()
+    fireEvent.click(toggle)
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('setSavedRoomNotify', { id: 'one', notify: notify !== true }))
+    await waitFor(() => {
+      if (notify === true) expect(toggle).not.toBeChecked()
+      else expect(toggle).toBeChecked()
+      expect(toggle).not.toBeDisabled()
+    })
+  })
+
+  it('uses the saved label for the notification switch when there is no streamer name', async () => {
+    rooms[0]!.metadata!.nickname = ''
+    render(<Favorites onClose={() => {}} />)
+    expect(await screen.findByRole('switch', { name: '开播提醒 原始收藏' })).not.toBeChecked()
+  })
+
+  it('shows a notification update error and leaves the saved switch state unchanged', async () => {
+    render(<Favorites onClose={() => {}} />)
+    const toggle = await screen.findByRole('switch', { name: '开播提醒 测试主播' })
+    invoke.mockResolvedValueOnce({ ok: false, code: 'unavailable', message: '开播提醒保存失败' } as never)
+    fireEvent.click(toggle)
+    expect(await screen.findByRole('alert')).toHaveTextContent('开播提醒保存失败')
+    expect(toggle).not.toBeChecked()
+    expect(toggle).not.toBeDisabled()
+  })
+
+  it('does not show a notification switch for a direct source', async () => {
+    rooms = [{ ...initial, platform: 'direct', metadata: undefined, notify: true }]
+    render(<Favorites onClose={() => {}} />)
+    await screen.findByRole('list', { name: '收藏直播间列表' })
+    expect(screen.queryByRole('switch', { name: /^开播提醒 / })).toBeNull()
+  })
+
+  it('keeps a pushed snapshot when the notification response arrives later', async () => {
+    render(<Favorites onClose={() => {}} />)
+    const toggle = await screen.findByRole('switch', { name: '开播提醒 测试主播' })
+    const oldResponse = { ...structuredClone(rooms[0]!), notify: true }
+    let finish!: (value: { ok: true; value: SavedRoom }) => void
+    invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    fireEvent.click(toggle)
+    expect(toggle).toBeDisabled()
+    rooms[0]!.notify = true
+    rooms[0]!.metadata!.title = '提醒响应前的新标题'
+    rooms[0]!.metadata!.collectedAt = NOW + 1000
+    publish()
+    await act(async () => finish({ ok: true, value: oldResponse }))
+    expect(toggle).toBeChecked()
+    expect(toggle).not.toBeDisabled()
+    expect(screen.getByText('提醒响应前的新标题')).toBeInTheDocument()
+    expect(screen.queryByText('缓存标题')).toBeNull()
+  })
+
+  it('keeps the system notification choice with the settings, on by default', async () => {
+    updateSettings.mockClear()
+    render(<Favorites onClose={vi.fn()} />)
+    const toggle = await screen.findByRole('switch', { name: '开播时发送系统通知应用内的开播提醒卡片不受此开关影响' })
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({ savedRoomSystemNotice: false })
+  })
+
   it.each(['failure', 'rejected', 'invalid'] as const)('keeps a %s list read separate from loading and empty, then retries', async (failure) => {
     if (failure === 'rejected') invoke.mockRejectedValueOnce(new Error('read failed'))
     else invoke.mockResolvedValueOnce((failure === 'failure'
