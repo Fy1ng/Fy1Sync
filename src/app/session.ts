@@ -29,7 +29,9 @@ import {
 import { MediaEngine, type EngineState } from '../media/mediaEngine'
 import type { ActiveProfile } from '../core/activeProfile'
 import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
-import { FrameHashSampler, type FrameMeasureRequest, type FrameMeasurement } from '../sync/frameHashSampler'
+import { AudioSampler } from '../sync/audioSampler'
+import { FrameHashSampler } from '../sync/frameHashSampler'
+import type { MatchRequest, MatchMeasurement, MatchSampler } from '../sync/matchSampler'
 import { apiClient } from './apiClient'
 import type { AppSettings } from './settings'
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from './settings'
@@ -120,7 +122,7 @@ export interface SessionOptions {
   /** Retained as a no-op option so existing non-recognition test harnesses require no churn. */
   createSampler?: (session: Session) => unknown
   /** Optional deterministic frame-matching seam for unit tests without a Web Worker. */
-  measureFrames?: (request: FrameMeasureRequest) => Promise<FrameMeasurement>
+  measureFrames?: (request: MatchRequest) => Promise<MatchMeasurement>
   now?: () => number
   /** Timestamp domain used by injected recognition outcomes. */
   readingClock?: () => number
@@ -143,9 +145,9 @@ const DANMAKU_STATE_TEXT: Record<string, string> = {
 }
 
 export class Session {
-  private frameSampler: FrameHashSampler | null = null
-  private frameStatus = '两路载入后开始积累共同画面'
-  get frameSyncStatus(): string { return this.frameStatus }
+  private matchSampler: MatchSampler | null = null
+  private frameStatus = ''
+  get frameSyncStatus(): string { return this.frameStatus || (this.settingsValue.recognitionMode === 'audio' ? '等待两路音轨' : '两路载入后开始积累共同画面') }
   readonly engine: MediaEngine
   readonly autoSync: AutoSyncController
   readonly timeline = new DanmakuTimeline()
@@ -153,7 +155,7 @@ export class Session {
   private pausedClock: { media: number; wall: number } | null = null
 
   private autoRequestRevision = 0
-  private readonly measureFramesOverride?: (request: FrameMeasureRequest) => Promise<FrameMeasurement>
+  private readonly measureFramesOverride?: (request: MatchRequest) => Promise<MatchMeasurement>
   private settingsValue: AppSettings
   private readonly storage: SessionOptions['storage']
   private readonly now: () => number
@@ -245,11 +247,11 @@ export class Session {
 
     this.autoSync = new AutoSyncController(
       {
-        measureFrames: request => {
+        measureMatch: request => {
           if (this.measureFramesOverride) return this.measureFramesOverride(request)
-          this.refreshFrameCapture()
-          return this.frameSampler?.measure(request) ?? Promise.resolve({
-            samples: { official: 0, commentary: 0 }, message: '画面匹配尚未就绪，请保持两路视频播放',
+          this.refreshMatchCapture()
+          return this.matchSampler?.measure(request) ?? Promise.resolve({
+            samples: { official: 0, commentary: 0 }, message: '匹配尚未就绪，请保持两路播放',
           })
         },
         sample: async () => {},
@@ -278,7 +280,7 @@ export class Session {
     this.engine.subscribe(() => {
       if (this.pendingAutoDanmaku && !this.suspended && !this.changingSources.has(this.autoDanmakuRole())) this.syncAutoDanmaku()
       for (const role of SOURCE_ROLES) this.maybeReviveLocalBuffer(role)
-      this.refreshFrameCapture()
+      this.refreshMatchCapture()
       this.notify()
     })
     this.releaseBuffer = apiClient.subscribeBuffer((state) => {
@@ -424,27 +426,35 @@ export class Session {
     this.notify()
   }
 
-  private refreshFrameCapture(): void {
-    const enabled = !this.disposed
+  private refreshMatchCapture(): void {
+    const enabled = !this.disposed && !this.suspended
       && typeof Worker !== 'undefined' && this.changingSources.size === 0
       && SOURCE_ROLES.every(role => this.engine.getState()[role].status === 'ready')
     if (!enabled) {
-      this.frameSampler?.dispose()
-      this.frameSampler = null
+      this.matchSampler?.dispose()
+      this.matchSampler = null
+      this.frameStatus = ''
       return
     }
-    if (this.frameSampler) return
-    this.frameSampler = new FrameHashSampler({
-      video: role => this.engine.element(role),
-      revision: role => {
+    if (this.matchSampler) return
+    const options = {
+      video: (role: SourceRole) => this.engine.element(role),
+      revision: (role: SourceRole) => {
         const state = this.engine.playbackSample(role)
         return `${this.sourceGeneration[role]}:${state.observationRevision}:${state.discontinuities}`
       },
-      config: () => ({ regions: this.settingsValue.frameHashRegions, masks: this.settingsValue.frameHashMasks }),
       paused: () => this.pipPresentationReduced || SOURCE_ROLES.some(role => this.changingSources.has(role)
         || this.qualityBusy[role] || (this.bufferStates[role] !== null && this.bufferStates[role]!.state !== 'ready')),
-      onStatus: status => { this.frameStatus = status; this.notify() },
-    })
+      onStatus: (status: string) => { this.frameStatus = status; this.notify() },
+    }
+    if (this.settingsValue.recognitionMode === 'audio') {
+      this.frameStatus = '正在积累两路声音'
+      this.matchSampler = new AudioSampler(options)
+    } else {
+      this.matchSampler = new FrameHashSampler({ ...options,
+        config: () => ({ regions: this.settingsValue.frameHashRegions, masks: this.settingsValue.frameHashMasks }),
+      })
+    }
   }
 
   profileFor(_role: SourceRole): ActiveProfile | null {
@@ -541,6 +551,7 @@ export class Session {
   /** Restore playback observation, preferences and the persisted scheduler toggle. */
   async boot(): Promise<void> {
     this.suspended = false
+    this.refreshMatchCapture()
     this.startPlaybackObservation()
     void apiClient.feature('getDanmakuFeatures', undefined).then(result => {
       if (!this.disposed && result?.ok) this.configureDanmakuProcessing(result.value.preferences)
@@ -561,14 +572,17 @@ export class Session {
   // ---------------------------------------------------------------- settings
 
   updateSettings(patch: Partial<AppSettings>): void {
-    if (patch.recognitionMode !== undefined || patch.frameHashRegions || patch.frameHashMasks) {
+    if ((patch.recognitionMode !== undefined && patch.recognitionMode !== this.settingsValue.recognitionMode)
+      || (this.settingsValue.recognitionMode === 'frame-hash' && (patch.frameHashRegions || patch.frameHashMasks))) {
+      this.frameStatus = ''
+      ++this.autoRequestRevision
       this.autoSync.cancel(false)
-      this.frameSampler?.dispose()
-      this.frameSampler = null
+      this.matchSampler?.dispose()
+      this.matchSampler = null
     }
     this.settingsValue = { ...this.settingsValue, ...patch }
     saveSettings(this.settingsValue, this.storage)
-    this.refreshFrameCapture()
+    this.refreshMatchCapture()
     this.notify()
   }
 
@@ -1549,8 +1563,8 @@ export class Session {
   }
 
   private invalidateAutomaticWork(role: SourceRole): void {
-    this.frameSampler?.dispose()
-    this.frameSampler = null
+    this.matchSampler?.dispose()
+    this.matchSampler = null
     this.pendingCodecFallbackRemount.delete(role)
     this.proxyInstabilityAt[role] = []
     if (this.huyaFallbackPromptValue?.role === role) this.huyaFallbackPromptValue = null
@@ -1941,6 +1955,7 @@ export class Session {
    */
   suspend(): void {
     this.suspended = true
+    this.refreshMatchCapture()
     this.cancelLiveCatchup(false)
     this.stopPlaybackObservation()
     // Remembered so the next boot reconnects it: the room is part of what was loaded.
@@ -1976,7 +1991,7 @@ export class Session {
     this.stopScheduler()
     this.disconnectDanmaku()
     this.autoSync.dispose()
-    this.frameSampler?.dispose()
+    this.matchSampler?.dispose()
     this.engine.dispose()
     this.listeners.clear()
   }

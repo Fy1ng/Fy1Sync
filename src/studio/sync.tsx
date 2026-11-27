@@ -208,6 +208,14 @@ export function startAutoAlign(session: Session): void {
   void session.syncNow()
 }
 
+export function MatchMethodSelect(): React.ReactNode {
+  const session = useSession()
+  const { settings } = useSessionSnapshot()
+  return <Segmented<typeof settings.recognitionMode> label="匹配方式" value={settings.recognitionMode}
+    options={[{ value: 'frame-hash', label: '画面指纹' }, { value: 'audio', label: '音频匹配' }]}
+    onChange={recognitionMode => session.updateSettings({ recognitionMode })} />
+}
+
 export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () => void } = {}): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
@@ -223,7 +231,7 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
       {running ? (
         <button type="button" className="align-main is-running" onClick={() => session.cancelAutoSync()}
           title="停止对齐">
-          <span className="align-phase">{PHASE[autoSync.phase]}</span>
+          <span className="align-phase">{autoSync.phase === 'sampling' && settings.recognitionMode === 'audio' ? '匹配声音…' : PHASE[autoSync.phase]}</span>
           <Icon name="close" />
         </button>
       ) : (
@@ -249,7 +257,10 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
         )}
 
         <div className="menu-rule" />
-        <div className="menu-meta" role="status"><p>两路需有相同视角，可在「画面匹配」设置中调整范围</p>
+        <MatchMethodSelect />
+        <div className="menu-meta" role="status"><p>{settings.recognitionMode === 'audio'
+          ? '两路需有共同的游戏音效、现场声或节目原声'
+          : '两路需有相同视角，可在「画面匹配」设置中调整范围'}</p>
           <p>{session.frameSyncStatus}</p></div>
         <div className="row-split">
           <button type="button" className="btn-quiet" disabled={busy || !bothReady} onClick={() => void session.measureOnce()}>

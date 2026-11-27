@@ -29,7 +29,7 @@ import type {
 } from '../core/types'
 import { MIN_SYNC_CONFIDENCE, SOURCE_ROLES } from '../core/types'
 import { rateNudgeAction, rateNudgeSeekThreshold } from './rateNudge'
-import type { FrameMeasurement, FrameMeasureRequest } from './frameHashSampler'
+import type { MatchSampler } from './matchSampler'
 
 export type AutoSyncMode = 'manual' | 'silent'
 
@@ -74,7 +74,7 @@ export interface AutoSyncRunResult {
 
 export interface AutoSyncDeps {
   /** Optional content measurement; null selects the existing countdown path. */
-  measureFrames?: (request: FrameMeasureRequest) => Promise<FrameMeasurement> | null
+  measureMatch?: MatchSampler['measure']
   /** Sample both sources for `windowMs`, feeding outcomes to the callback. */
   sample: (
     windowMs: number,
@@ -325,8 +325,8 @@ export class AutoSyncController {
         })
       }
 
-      if (evidence.frameFailure) return this.fail(startedAt, dryRun,
-        { kind: 'frame-match', message: evidence.frameFailure }, { samples, jumps })
+      if (evidence.matchFailure) return this.fail(startedAt, dryRun,
+        { kind: 'frame-match', message: evidence.matchFailure }, { samples, jumps })
       if (samples.official === 0 || samples.commentary === 0) {
         return this.fail(
           startedAt,
@@ -343,7 +343,7 @@ export class AutoSyncController {
       }
 
       this.setPhase('estimating')
-      const estimate = evidence.frameEstimate ?? estimateOffset(evidence.fresh.official, evidence.fresh.commentary, {
+      const estimate = evidence.matchEstimate ?? estimateOffset(evidence.fresh.official, evidence.fresh.commentary, {
         ...this.deps.estimateOptions,
         appliedOffsetSeconds: offsetFromRewind(applied),
       })
@@ -595,16 +595,16 @@ export class AutoSyncController {
     allJumps: Record<SourceRole, ClockJumpEvent[]>,
     estimateOptions: EstimateOptions,
   ): Promise<{ fresh: Record<SourceRole, ClockJumpEvent[]>; interrupted: boolean; ready: boolean; endedEarly: boolean; readingsFresh: boolean;
-    frameEstimate?: OffsetEstimate; frameFailure?: string }> {
-    const selfForFrames = this
-    const frames = this.deps.measureFrames?.({ windowMs, appliedOffsetSeconds: estimateOptions.appliedOffsetSeconds ?? 0,
-      fresh: this.phaseValue === 'verifying', signal: { get aborted() { return selfForFrames.stale(token) } } })
-    if (frames) {
-      const result = await frames
+    matchEstimate?: OffsetEstimate; matchFailure?: string }> {
+    const controller = this
+    const match = this.deps.measureMatch?.({ windowMs, appliedOffsetSeconds: estimateOptions.appliedOffsetSeconds ?? 0,
+      fresh: this.phaseValue === 'verifying', signal: { get aborted() { return controller.stale(token) } } })
+    if (match) {
+      const result = await match
       for (const role of SOURCE_ROLES) samples[role] += result.samples[role]
       return { fresh: { official: [], commentary: [] }, interrupted: false, ready: !!result.estimate,
-        readingsFresh: !!result.estimate, endedEarly: false, frameEstimate: result.estimate,
-        frameFailure: result.estimate ? undefined : result.message ?? '未找到可靠的共同画面' }
+        readingsFresh: !!result.estimate, endedEarly: false, matchEstimate: result.estimate,
+        matchFailure: result.estimate ? undefined : result.message ?? '未取得可靠的匹配结果' }
     }
     const detectors = { official: new ClockJumpDetector('official', this.options.jumpOptions),
       commentary: new ClockJumpDetector('commentary', this.options.jumpOptions) }
@@ -720,21 +720,21 @@ export class AutoSyncController {
         samples, allJumps, estimateOptions)
       if (this.stale(token)) return { divergence, failure: cancelled() }
       update(this.progressRewind(carried, beforeSample))
-      if (evidence.frameFailure) {
+      if (evidence.matchFailure) {
         if (pass < passes) continue
-        return { divergence, failure: failed(`画面复核未通过：${evidence.frameFailure}`) }
+        return { divergence, failure: failed(`复核未通过：${evidence.matchFailure}`) }
       }
       if (evidence.interrupted || !evidence.readingsFresh || (evidence.endedEarly && !evidence.ready)) {
         if (pass < passes) continue
         return { divergence, failure: failed('复核期间播放发生缓冲或跳转，尚未确认对齐') }
       }
       const fresh = evidence.fresh
-      const measured = evidence.frameEstimate ?? estimateOffset(fresh.official, fresh.commentary, {
+      const measured = evidence.matchEstimate ?? estimateOffset(fresh.official, fresh.commentary, {
         ...estimateOptions, appliedOffsetSeconds: offsetFromRewind(carried),
       })
-      if (measured.status === 'rejected' || (!evidence.frameEstimate && (fresh.official.length < 2 || fresh.commentary.length < 2))) {
+      if (measured.status === 'rejected' || (!evidence.matchEstimate && (fresh.official.length < 2 || fresh.commentary.length < 2))) {
         if (pass < passes) continue
-        const reason = evidence.frameFailure ?? (measured.status === 'rejected' ? OFFSET_REJECTION_TEXT[measured.reason] : '连续跳秒证据不足')
+        const reason = evidence.matchFailure ?? (measured.status === 'rejected' ? OFFSET_REJECTION_TEXT[measured.reason] : '连续跳秒证据不足')
         return { divergence, failure: failed(`复核未通过：${reason}`) }
       }
       divergence = Math.abs(measured.residualSeconds)

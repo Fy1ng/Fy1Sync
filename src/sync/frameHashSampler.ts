@@ -1,14 +1,10 @@
 import { FrameGrabber, FULL_FRAME_ROI, startFrameLoop } from '../recognition/frameGrabber'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import type { FrameHashConfig, HashRequest, HashResponse } from './frameHashProtocol'
-import type { OffsetEstimate } from '../core/offsetEstimator'
+import type { MatchMeasurement, MatchRequest, MatchSampler } from './matchSampler'
 
-export interface FrameMeasurement {
-  estimate?: OffsetEstimate; message?: string; samples: Record<SourceRole, number>
-}
-export interface FrameMeasureRequest {
-  windowMs: number; appliedOffsetSeconds: number; fresh: boolean; signal: { readonly aborted: boolean }
-}
+export type { MatchMeasurement as FrameMeasurement, MatchRequest as FrameMeasureRequest } from './matchSampler'
+
 interface Anchor { media: number; wall: number; rate: number; epoch: string }
 interface SamplerOptions {
   video(role: SourceRole): HTMLVideoElement
@@ -38,7 +34,7 @@ function describeRejection(reason: string | undefined, historySpan: Record<Sourc
 }
 
 /** Reuses the player's video surfaces; retains only bounded signatures in a worker. */
-export class FrameHashSampler {
+export class FrameHashSampler implements MatchSampler {
   private worker: Worker | null = null
   private readonly grabbers: Record<SourceRole, FrameGrabber> = {
     official: new FrameGrabber(() => performance.now()), commentary: new FrameGrabber(() => performance.now()),
@@ -121,7 +117,7 @@ export class FrameHashSampler {
     })
   }
 
-  async measure(request: FrameMeasureRequest): Promise<FrameMeasurement> {
+  async measure(request: MatchRequest): Promise<MatchMeasurement> {
     this.active = true
     const started = performance.now()
     const epochs = SOURCE_ROLES.map(role => this.options.revision(role))
