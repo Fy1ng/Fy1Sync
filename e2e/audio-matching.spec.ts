@@ -15,13 +15,19 @@ test('一路静音时按声音测量、回拨，并在独立窗口查看新声�
   await mkdir(root, { recursive: true })
   const fixture = await mkdtemp(path.join(root, 'audio-match-'))
   try {
-    // Identical audio, featureless video. Only the deliberately different playheads can explain the lag.
+    // A common noise bed carries the lag. A distinct tone on each input identifies its spectrum trace.
     execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=black:s=96x64:r=5',
       '-f', 'lavfi', '-i', 'anoisesrc=color=pink:seed=113:amplitude=0.12',
       '-af', 'volume=0.08+0.92*abs(sin(1.1*t))*abs(sin(2.4*t)):eval=frame', '-t', '80', '-c:v', 'libx264',
-      '-g', '5', '-c:a', 'aac', '-movflags', '+faststart', path.join(fixture, 'source.mp4')], { windowsHide: true })
-    execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-i', 'source.mp4', '-c', 'copy', '-f', 'hls',
-      '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_segment_type', 'fmp4', 'index.m3u8'], { cwd: fixture, windowsHide: true })
+      '-g', '5', '-c:a', 'aac', path.join(fixture, 'common.mp4')], { windowsHide: true })
+    for (const frequency of [1000, 2000]) {
+      const output = frequency === 1000 ? ['-movflags', '+faststart', 'source.mp4']
+        : ['-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_segment_type', 'fmp4', 'index.m3u8']
+      execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-i', 'common.mp4', '-f', 'lavfi',
+        '-i', 'sine=frequency=' + frequency + ':sample_rate=48000', '-filter_complex',
+        '[0:a][1:a]amix=inputs=2:duration=first:normalize=0[mixed]', '-map', '0:v:0', '-map', '[mixed]',
+        '-c:v', 'copy', '-c:a', 'aac', ...output], { cwd: fixture, windowsHide: true })
+    }
     execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-i', 'source.mp4', '-map', '0:v:0', '-c', 'copy',
       'no-audio.mp4'], { cwd: fixture, windowsHide: true })
     const url = '/test-sources/' + path.basename(fixture)
@@ -45,6 +51,8 @@ test('一路静音时按声音测量、回拨，并在独立窗口查看新声�
     const monitor = await opened
     await expect(monitor.getByRole('heading', { name: '音频匹配监视器' })).toBeVisible()
     await expect(monitor.getByText('等待两路连续播放')).toBeVisible()
+    const spectrum = monitor.getByRole('region', { name: '实时频谱' })
+    await expect(spectrum.getByText('等待频谱样本')).toBeVisible()
     expect(await monitor.evaluate(() => typeof window.streamSyncer)).toBe('undefined')
     const again = await openAlignOptions(page)
     await again.getByRole('button', { name: '音频匹配监视器' }).click()
@@ -60,6 +68,9 @@ test('一路静音时按声音测量、回拨，并在独立窗口查看新声�
     const firstEnvelope = await wave.getAttribute('points')
     await expect.poll(() => wave.getAttribute('points')).not.toBe(firstEnvelope)
     await expect(monitor.getByRole('img', { name: '解说音量包络' }).locator('polygon')).toBeAttached()
+    await expect(spectrum).toContainText('画面主峰 1000 Hz')
+    await expect(spectrum).toContainText('解说主峰 2000 Hz')
+    await expect(spectrum.locator('polyline')).toHaveCount(2)
     await page.getByRole('button', { name: '自动对齐', exact: true }).press('Enter')
     await expect(page.getByText('已对齐', { exact: true })).toBeAttached({ timeout: 70_000 })
     expect(Math.abs((await mediaTimes(page)).lag)).toBeLessThan(0.15)
@@ -89,6 +100,8 @@ test('一路静音时按声音测量、回拨，并在独立窗口查看新声�
     await expect(withoutAudio).toContainText('没有可采集的音轨')
     await expect(monitor.getByRole('status')).toContainText('没有可采集的音轨')
     await expect(monitor.getByRole('img', { name: '候选时差相对得分' })).toHaveCount(0)
+    await expect(spectrum.getByText('等待频谱样本')).toBeVisible()
+    await expect(spectrum.locator('polyline')).toHaveCount(0)
     await monitor.close()
     expect(electronApp.windows()).toHaveLength(1)
     await page.reload()

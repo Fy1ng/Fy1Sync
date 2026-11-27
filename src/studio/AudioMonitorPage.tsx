@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { MONITOR_CHANNEL, WAVE_BUCKETS, type AudioMonitorSnapshot, type AudioProbe } from '../sync/audioMonitor'
-import type { LagCurve } from '../sync/audioMatch'
+import { MONITOR_CHANNEL, WAVE_BUCKETS, type AudioMonitorSnapshot, type AudioProbe, type SpectrumPair } from '../sync/audioMonitor'
+import { AUDIO_BIN_HZ, AUDIO_RATE, SPECTRUM_FLOOR_DBFS, type LagCurve } from '../sync/audioMatch'
 import './audioMonitor.css'
 
 const phases = { idle: '等待测量', sampling: '初次测量', estimating: '估算时差', applying: '调整播放',
@@ -37,6 +37,42 @@ function Wave({ label, peaks }: { label: string; peaks: number[] }) {
       {peaks.length > 0 && <polygon points={start + ',46 ' + outline + ' ' + WAVE_BUCKETS + ',46'} />}
     </svg>
   </div>
+}
+
+const firstBin = 2
+const octaves = Math.log2(AUDIO_RATE / 2 / (firstBin * AUDIO_BIN_HZ))
+const traces = [{ role: 'official', label: '画面' }, { role: 'commentary', label: '解说' }] as const
+
+function spectrumTrace(levels?: Float32Array) {
+  const points: string[] = []
+  let peakBin = 0, peakLevel = SPECTRUM_FLOOR_DBFS
+  if (levels) for (let bin = firstBin; bin < levels.length; bin++) {
+    const level = levels[bin]!
+    const x = Math.log2(bin / firstBin) / octaves * 512
+    points.push(x.toFixed(2) + ',' + Math.max(0, -level).toFixed(2))
+    if (level > peakLevel) { peakLevel = level; peakBin = bin }
+  }
+  return { points: points.join(' '), peakHz: peakBin ? Math.round(peakBin * AUDIO_BIN_HZ) : null }
+}
+
+function Spectrum({ pair }: { pair?: SpectrumPair | null }) {
+  const signals = traces.map(trace => ({ ...trace, ...spectrumTrace(pair?.[trace.role]) }))
+  return <section aria-labelledby="am-spectrum-title" className="am-spectrum">
+    <div className="am-heading"><h2 id="am-spectrum-title">实时频谱</h2><span>幅度 dBFS · 对数频率轴</span></div>
+    <div className="am-spectrum-body">
+      <div className="am-db-scale" aria-hidden="true"><span>0</span><span>−30</span><span>−60</span><span>−90</span></div>
+      <div className="am-spectrum-plot">
+        <svg viewBox="0 0 512 90" preserveAspectRatio="none" role="img" aria-label="画面和解说的频率与幅度">
+          {signals.map(signal => signal.points && <polyline key={signal.role} className={'am-' + signal.role} points={signal.points} />)}
+        </svg>
+        {!pair && <span className="am-spectrum-empty">等待频谱样本</span>}
+      </div>
+      <div className="am-hz-scale" aria-hidden="true"><span>31.25 Hz</span><span>125 Hz</span><span>500 Hz</span><span>2 kHz</span><span>8 kHz</span></div>
+    </div>
+    <div className="am-spectrum-legend">{signals.map(signal => <span key={signal.role} className={'am-' + signal.role}>
+      {signal.label}主峰 <b>{signal.peakHz === null ? '—' : signal.peakHz + ' Hz'}</b>
+    </span>)}</div>
+  </section>
 }
 
 function candidatePlot(curve: LagCurve) {
@@ -93,6 +129,7 @@ export default function AudioMonitorPage() {
       <span className="am-phase" data-phase={phase}>{phaseText}</span>
       {snapshot?.finishedAt != null && <time>上次完成于 {new Date(snapshot.finishedAt).toLocaleTimeString('zh-CN', { hour12: false })}</time>}
     </div></header>
+    <Spectrum pair={capture?.spectrum} />
     <section className="am-input" aria-labelledby="am-wave-title">
       <div className="am-heading"><h2 id="am-wave-title">两路声音</h2><span>最近 8 秒 · 峰值包络</span></div>
       <div className="am-scope">

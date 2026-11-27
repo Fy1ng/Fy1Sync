@@ -1,6 +1,6 @@
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
-import { AUDIO_RATE } from './audioMatch'
-import { WAVE_BUCKETS, WAVE_BUCKET_SAMPLES, waveEnvelope, type AudioProbe, type AudioMonitorSnapshot } from './audioMonitor'
+import { AUDIO_RATE, blockSpectrumDbfs } from './audioMatch'
+import { WAVE_BUCKETS, WAVE_BUCKET_SAMPLES, waveEnvelope, type AudioProbe, type AudioMonitorSnapshot, type SpectrumPair } from './audioMonitor'
 import type { MatchMeasurement, MatchRequest, MatchSampler } from './matchSampler'
 import workletUrl from './pairedAudio.worklet.js?url&no-inline'
 
@@ -32,6 +32,7 @@ export class AudioSampler implements MatchSampler {
   private initial: AudioProbe | null = null
   private verification: AudioProbe | null = null
   private readonly envelopes = new WeakMap<Block, { official: number[]; commentary: number[] }>()
+  private latestSpectrum?: { block: Block; pair: SpectrumPair }
 
   constructor(private readonly options: Options) {
     this.revision = this.currentRevision()
@@ -51,6 +52,7 @@ export class AudioSampler implements MatchSampler {
 
   private reset = (): void => {
     this.blocks = []
+    this.latestSpectrum = undefined
     this.lastBlockAt = -Infinity
     this.epoch++
     this.since = Math.ceil((this.context?.currentTime ?? 0) * AUDIO_RATE)
@@ -132,6 +134,9 @@ export class AudioSampler implements MatchSampler {
     const last = this.blocks.at(-1), first = this.blocks[0]
     const live = first && last && this.hasRecentAudio() && this.playable()
     if (live) {
+      if (this.latestSpectrum?.block !== last) {
+        this.latestSpectrum = { block: last, pair: { official: blockSpectrumDbfs(last.a), commentary: blockSpectrumDbfs(last.b) } }
+      }
       const count = Math.ceil(WAVE_BUCKETS * WAVE_BUCKET_SAMPLES / last.a.length)
       for (const block of this.blocks.slice(-count)) {
         let envelope = this.envelopes.get(block)
@@ -143,6 +148,7 @@ export class AudioSampler implements MatchSampler {
       }
     }
     return { official: official.slice(-WAVE_BUCKETS), commentary: commentary.slice(-WAVE_BUCKETS),
+      spectrum: live ? this.latestSpectrum!.pair : null,
       bufferedSeconds: live ? (last.frame + last.a.length - first.frame) / AUDIO_RATE : 0,
       computing: !!this.pending, initial: this.initial, verification: this.verification }
   }

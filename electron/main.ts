@@ -991,7 +991,7 @@ async function start(): Promise<void> {
         if (!hiddenTestWindows) { if (audioMonitor.isMinimized()) audioMonitor.restore(); audioMonitor.focus() }
         return
       }
-      const monitor = new BrowserWindow({ show: false, width: 780, height: 690, minWidth: 470, minHeight: 420,
+      const monitor = new BrowserWindow({ show: false, width: 780, height: 820, minWidth: 470, minHeight: 420,
         title: '音频匹配监视器', backgroundColor: '#0d0d0f', icon: join(__dirname, 'icon.png'),
         skipTaskbar: hiddenTestWindows, focusable: !hiddenTestWindows,
         webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,

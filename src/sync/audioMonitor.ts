@@ -10,6 +10,11 @@ export interface AudioProbe {
   curve: LagCurve | null
 }
 
+export interface SpectrumPair {
+  official: Float32Array
+  commentary: Float32Array
+}
+
 export interface AudioMonitorSnapshot {
   enabled: boolean
   phase: AutoSyncPhase
@@ -19,6 +24,7 @@ export interface AudioMonitorSnapshot {
   capture: {
     official: number[]
     commentary: number[]
+    spectrum: SpectrumPair | null
     bufferedSeconds: number
     computing: boolean
     initial: AudioProbe | null

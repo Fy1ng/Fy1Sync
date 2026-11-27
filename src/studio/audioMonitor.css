@@ -23,11 +23,36 @@
 .am-phase:is([data-phase='sampling'],[data-phase='applying'],[data-phase='verifying'],[data-phase='failed']) { color: var(--signal-alt) }
 .am-heading { margin: 20px 0 10px }
 .am-heading > span, .am-caption, .am-scale, .am-ratio, .am-reading span { font-size: 12px; color: #a9a7a3 }
+.am-spectrum-body { display: grid; grid-template-columns: 28px 1fr; row-gap: 3px }
+.am-db-scale, .am-hz-scale { color: #b4b1ad; font: 13px/1 'Studio Figures', sans-serif; font-variant-numeric: tabular-nums }
+.am-db-scale { position: relative; text-align: right; margin-right: 6px }
+.am-db-scale span, .am-hz-scale span { position: absolute }
+.am-db-scale span { right: 0; transform: translateY(-50%) }
+.am-db-scale span:nth-child(2) { top: 33.333% }
+.am-db-scale span:nth-child(3) { top: 66.667% }
+.am-db-scale span:last-child { top: 100% }
+.am-spectrum-plot { position: relative; background-color: #151518; border: 1px solid var(--scope-line);
+  background-image: linear-gradient(to right, var(--scope-line) 1px, transparent 1px), linear-gradient(to bottom, var(--scope-line) 1px, transparent 1px);
+  background-size: 25% 100%, 100% 33.333% }
+.am-spectrum-plot svg { display: block; width: 100%; height: 100px }
+.am-spectrum-plot polyline { fill: none; stroke: currentColor; stroke-width: 1.6; vector-effect: non-scaling-stroke }
+.am-spectrum .am-official { color: var(--signal) }
+.am-spectrum .am-commentary { color: var(--signal-alt); stroke-dasharray: 4 2 }
+.am-spectrum-empty { position: absolute; inset: 0; display: grid; place-items: center; color: #b1aeaa }
+.am-hz-scale { grid-column: 2; position: relative; height: 16px }
+.am-hz-scale span:nth-child(2) { left: 25%; transform: translateX(-50%) }
+.am-hz-scale span:nth-child(3) { left: 50%; transform: translateX(-50%) }
+.am-hz-scale span:nth-child(4) { left: 75%; transform: translateX(-50%) }
+.am-hz-scale span:last-child { right: 0 }
+.am-spectrum-legend { margin: 4px 0 0 28px; display: flex; flex-wrap: wrap; gap: 18px; font-size: 12px }
+.am-spectrum-legend span::before { content: ''; display: inline-block; width: 16px; border-top: 2px solid currentColor; margin-right: 6px; vertical-align: middle }
+.am-spectrum-legend .am-commentary::before { border-top-style: dashed }
+.am-spectrum-legend b { font-weight: 550; font-variant-numeric: tabular-nums }
 .am-scope { position: relative; border: 1px solid var(--scope-line); border-radius: 6px; overflow: hidden; background: #151518 }
 .am-wave { display: grid; grid-template-columns: 48px 1fr; align-items: center; color: var(--signal) }
 .am-wave + .am-wave { border-top: 1px solid var(--scope-line); color: var(--signal-alt) }
 .am-wave span { text-align: center; font-weight: 600 }
-.am-wave svg { width: 100%; height: 55px; fill: currentColor; background-image: linear-gradient(to right, var(--scope-line) 1px, transparent 1px); background-size: 25% 100% }
+.am-wave svg { width: 100%; height: 40px; fill: currentColor; background-image: linear-gradient(to right, var(--scope-line) 1px, transparent 1px); background-size: 25% 100% }
 .am-no-input { position: absolute; inset: 0 0 0 48px; display: grid; place-items: center; color: #b1aeaa; background: #151518b8 }
 .am-time { margin-left: 48px }
 .am-scale { font: 13px/1.5 'Studio Figures', 'Studio Sans', sans-serif; font-variant-numeric: tabular-nums }

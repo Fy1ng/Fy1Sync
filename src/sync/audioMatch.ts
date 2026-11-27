@@ -4,6 +4,9 @@ const SIZE = 1024
 const HOP = 160
 const BANDS = 96
 const WINDOW = Float64Array.from({ length: SIZE }, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (SIZE - 1)))
+const WINDOW_SUM = WINDOW.reduce((a, b) => a + b, 0)
+export const AUDIO_BIN_HZ = AUDIO_RATE / SIZE
+export const SPECTRUM_FLOOR_DBFS = -90
 const BINS = Int32Array.from({ length: BANDS }, (_, i) => Math.round(12 + i * 467 / (BANDS - 1)))
 
 const fftTables = new Map<number, { indices: Uint32Array; cos: Float64Array; sin: Float64Array }>()
@@ -39,12 +42,38 @@ function fft(real: Float64Array, imag: Float64Array, inverse = false): void {
   if (inverse) for (let i = 0; i < size; i++) { real[i] = real[i]! / size; imag[i] = imag[i]! / size }
 }
 
+function transformWindow(samples: Float32Array, start: number, real: Float64Array, imag: Float64Array): void {
+  for (let i = 0; i < SIZE; i++) real[i] = samples[start + i]! * WINDOW[i]!
+  imag.fill(0)
+  fft(real, imag)
+}
+
+/** Single-sided bin amplitudes in dBFS, averaged in power over half-overlapping Hann windows. */
+export function blockSpectrumDbfs(samples: Float32Array): Float32Array {
+  const levels = new Float32Array(SIZE / 2 + 1)
+  const frames = 1 + Math.floor((samples.length - SIZE) / (SIZE / 2))
+  if (frames < 1) return levels.fill(SPECTRUM_FLOOR_DBFS)
+  const real = new Float64Array(SIZE), imag = new Float64Array(SIZE)
+  const power = new Float64Array(levels.length)
+  for (let frame = 0; frame < frames; frame++) {
+    transformWindow(samples, frame * (SIZE / 2), real, imag)
+    for (let bin = 0; bin < power.length; bin++) {
+      power[bin] = power[bin]! + real[bin]! ** 2 + imag[bin]! ** 2
+    }
+  }
+  for (let bin = 0; bin < levels.length; bin++) {
+    const sides = bin === 0 || bin === SIZE / 2 ? 1 : 2
+    const amplitude = sides * Math.sqrt(power[bin]! / frames) / WINDOW_SUM
+    levels[bin] = Math.max(SPECTRUM_FLOOR_DBFS, 20 * Math.log10(amplitude))
+  }
+  return levels
+}
+
 function spectrum(samples: Float32Array, frames: number): Float32Array {
   const result = new Float32Array(frames * BANDS * 2)
   const r = new Float64Array(SIZE), v = new Float64Array(SIZE)
   for (let t = 0; t < frames; t++) {
-    for (let i = 0; i < SIZE; i++) r[i] = samples[t * HOP + i]! * WINDOW[i]!
-    v.fill(0); fft(r, v)
+    transformWindow(samples, t * HOP, r, v)
     let maxPower = 0
     for (const k of BINS) maxPower = Math.max(maxPower, r[k]! ** 2 + v[k]! ** 2)
     const floor = Math.max(1e-8, maxPower * 0.02 ** 2)
