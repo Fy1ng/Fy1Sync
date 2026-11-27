@@ -3,13 +3,13 @@ import { WebSocket } from 'ws'
 import { SYNC_CLOSE_PROTOCOL_UNSUPPORTED, SYNC_PROTOCOL_VERSION, SYNC_WS_PATH, type ServerToClientMessage } from './protocol'
 import { SyncRelayServer } from './server'
 
-function connectClient(url: string): Promise<{
+function connectClient(url: string, headers?: Record<string, string>): Promise<{
   ws: WebSocket
   nextMessage: () => Promise<ServerToClientMessage>
   closed: Promise<{ code: number; reason: string }>
 }> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url)
+    const ws = new WebSocket(url, headers ? { headers } : undefined)
     const queue: ServerToClientMessage[] = []
     const waiters: ((msg: ServerToClientMessage) => void)[] = []
     const closed = new Promise<{ code: number; reason: string }>(res => {
@@ -125,5 +125,162 @@ describe('SyncRelayServer', () => {
 
     a.ws.close()
     b.ws.close()
+  })
+
+  it('ignores spoofed X-Forwarded-For by default and uses rightmost proxy header only when trustProxy is true', async () => {
+    // Default trustProxy=false: spoofed X-Forwarded-For headers must share the same remoteAddress bucket.
+    const directServer = new SyncRelayServer({ maxCreatesPerWindow: 1, createRateWindowMs: 60_000 })
+    servers.push(directServer)
+    const { port: directPort } = await directServer.start('127.0.0.1', 0)
+
+    const c1 = await connectClient(`ws://127.0.0.1:${directPort}${SYNC_WS_PATH}`, { 'x-forwarded-for': '1.1.1.1' })
+    const c2 = await connectClient(`ws://127.0.0.1:${directPort}${SYNC_WS_PATH}`, { 'x-forwarded-for': '2.2.2.2' })
+    c1.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
+    c2.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
+    await c1.nextMessage()
+    await c2.nextMessage()
+
+    c1.ws.send(JSON.stringify({ type: 'create_room', nickname: 'One' }))
+    expect((await c1.nextMessage()).type).toBe('room_joined')
+    c2.ws.send(JSON.stringify({ type: 'create_room', nickname: 'Two' }))
+    const blocked = await c2.nextMessage()
+    expect(blocked.type).toBe('error')
+    if (blocked.type === 'error') expect(blocked.code).toBe('rate-limited')
+    c1.ws.close()
+    c2.ws.close()
+
+    // trustProxy=true: rightmost proxy-appended IP is authoritative; client-prepended spoofed IPs share the same key.
+    const proxiedServer = new SyncRelayServer({ trustProxy: true, maxCreatesPerWindow: 1, createRateWindowMs: 60_000 })
+    servers.push(proxiedServer)
+    const { port: proxiedPort } = await proxiedServer.start('127.0.0.1', 0)
+
+    const p1 = await connectClient(`ws://127.0.0.1:${proxiedPort}${SYNC_WS_PATH}`, { 'x-forwarded-for': '9.9.9.9, 203.0.113.10' })
+    const p2 = await connectClient(`ws://127.0.0.1:${proxiedPort}${SYNC_WS_PATH}`, { 'x-forwarded-for': '8.8.8.8, 203.0.113.10' })
+    const p3 = await connectClient(`ws://127.0.0.1:${proxiedPort}${SYNC_WS_PATH}`, { 'x-forwarded-for': '203.0.113.11' })
+    for (const p of [p1, p2, p3]) {
+      p.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
+      await p.nextMessage()
+    }
+    p1.ws.send(JSON.stringify({ type: 'create_room', nickname: 'P1' }))
+    expect((await p1.nextMessage()).type).toBe('room_joined')
+    p2.ws.send(JSON.stringify({ type: 'create_room', nickname: 'P2' }))
+    const p2Err = await p2.nextMessage()
+    expect(p2Err.type).toBe('error')
+    if (p2Err.type === 'error') expect(p2Err.code).toBe('rate-limited')
+    p3.ws.send(JSON.stringify({ type: 'create_room', nickname: 'P3' }))
+    expect((await p3.nextMessage()).type).toBe('room_joined')
+    p1.ws.close()
+    p2.ws.close()
+    p3.ws.close()
+  })
+
+  it('enforces per-IP max connections, hello handshake timeout, join brute-force limits, and safe same-socket reconnect', async () => {
+    const server = new SyncRelayServer({
+      maxConnectionsPerIp: 2,
+      helloTimeoutMs: 120,
+      maxJoinFailuresPerWindow: 2,
+      joinFailRateWindowMs: 60_000,
+    })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const url = `ws://127.0.0.1:${port}${SYNC_WS_PATH}`
+
+    // Client 1 connects and completes hello.
+    const c1 = await connectClient(url)
+    c1.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
+    expect((await c1.nextMessage()).type).toBe('welcome')
+
+    // Client 2 connects without sending hello -> fills the 2-per-IP limit.
+    const silent = await connectClient(url)
+    // Client 3 from the same IP must be rejected with HTTP 429 during upgrade.
+    await expect(connectClient(url)).rejects.toThrow(/429/)
+
+    // Silent client times out waiting for hello and is closed automatically.
+    const timeoutMsg = await silent.nextMessage()
+    expect(timeoutMsg.type).toBe('error')
+    if (timeoutMsg.type === 'error') expect(timeoutMsg.code).toBe('hello-required')
+    const timeoutClose = await silent.closed
+    expect(timeoutClose.code).toBe(1008)
+
+    // Sole member resending join_room with its own reconnectToken on the same socket must NOT destroy its room.
+    c1.ws.send(JSON.stringify({ type: 'create_room', nickname: 'SoloHost' }))
+    const created = await c1.nextMessage()
+    expect(created.type).toBe('room_joined')
+    if (created.type !== 'room_joined') return
+
+    c1.ws.send(JSON.stringify({
+      type: 'join_room',
+      roomCode: created.roomCode,
+      nickname: 'SoloHostRenamed',
+      reconnectToken: created.reconnectToken,
+    }))
+    const rejoined = await c1.nextMessage()
+    expect(rejoined.type).toBe('room_joined')
+    if (rejoined.type === 'room_joined') {
+      expect(rejoined.roomCode).toBe(created.roomCode)
+      expect(rejoined.memberId).toBe(created.memberId)
+    }
+
+    // Brute-force invalid join_room attempts hit rate-limited after maxJoinFailuresPerWindow.
+    const prober = await connectClient(url)
+    prober.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
+    await prober.nextMessage()
+    for (let i = 0; i < 2; i++) {
+      prober.ws.send(JSON.stringify({ type: 'join_room', roomCode: '234567', nickname: 'Probe' }))
+      const miss = await prober.nextMessage()
+      expect(miss.type).toBe('error')
+      if (miss.type === 'error') expect(miss.code).toBe('room-not-found')
+    }
+    prober.ws.send(JSON.stringify({ type: 'join_room', roomCode: '234567', nickname: 'Probe' }))
+    const limited = await prober.nextMessage()
+    expect(limited.type).toBe('error')
+    if (limited.type === 'error') expect(limited.code).toBe('rate-limited')
+
+    c1.ws.close()
+    prober.ws.close()
+  })
+
+  it('drops and terminates backed-up recipients past maxSocketBufferedBytes on fingerprint_response forwarding', async () => {
+    const server = new SyncRelayServer({ maxSocketBufferedBytes: 256 })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const url = `ws://127.0.0.1:${port}${SYNC_WS_PATH}`
+
+    const sender = await connectClient(url)
+    const slow = await connectClient(url)
+    sender.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
+    slow.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
+    await sender.nextMessage()
+    await slow.nextMessage()
+
+    sender.ws.send(JSON.stringify({ type: 'create_room', nickname: 'Sender' }))
+    const created = await sender.nextMessage()
+    if (created.type !== 'room_joined') throw new Error('expected room_joined')
+
+    slow.ws.send(JSON.stringify({ type: 'join_room', roomCode: created.roomCode, nickname: 'SlowPeer' }))
+    const joined = await slow.nextMessage()
+    await sender.nextMessage()
+    if (joined.type !== 'room_joined') throw new Error('expected room_joined')
+
+    // Simulate a stalled receiver whose server-side WebSocket bufferedAmount exceeds maxSocketBufferedBytes.
+    const internalSockets = (server as unknown as { memberSockets: Map<string, { socket: WebSocket }> }).memberSockets
+    const slowServerSocket = internalSockets.get(`${created.roomCode}:${joined.memberId}`)!.socket
+    Object.defineProperty(slowServerSocket, 'bufferedAmount', { configurable: true, get: () => 1024 })
+
+    sender.ws.send(JSON.stringify({
+      type: 'fingerprint_response',
+      requestId: 'fp-backpressure',
+      toMemberId: joined.memberId,
+      ok: true,
+      mediaTimelineEpoch: 'official:1:0',
+      encoding: 'q8-64x36-deflate',
+      payloadBase64: Buffer.from('A'.repeat(2048)).toString('base64'),
+      frameCount: 10,
+    }))
+
+    // Slow backed-up socket must be terminated instead of buffering unbounded fingerprint payloads.
+    const slowClose = await slow.closed
+    expect(slowClose.code).toBe(1006)
+    sender.ws.close()
   })
 })

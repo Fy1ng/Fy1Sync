@@ -26,6 +26,9 @@ export interface RoomManagerOptions {
   maxRoomLifetimeMs?: number
   createRateWindowMs?: number
   maxCreatesPerWindow?: number
+  joinFailRateWindowMs?: number
+  maxJoinFailuresPerWindow?: number
+  maxRateLimitBuckets?: number
 }
 
 export interface RoomMemberRecord {
@@ -67,6 +70,9 @@ const DEFAULTS = {
   maxRoomLifetimeMs: 12 * 60 * 60_000,
   createRateWindowMs: 60_000,
   maxCreatesPerWindow: 10,
+  joinFailRateWindowMs: 60_000,
+  maxJoinFailuresPerWindow: 15,
+  maxRateLimitBuckets: 10_000,
 }
 
 export class RoomManager {
@@ -79,9 +85,13 @@ export class RoomManager {
   private readonly maxRoomLifetimeMs: number
   private readonly createRateWindowMs: number
   private readonly maxCreatesPerWindow: number
+  private readonly joinFailRateWindowMs: number
+  private readonly maxJoinFailuresPerWindow: number
+  private readonly maxRateLimitBuckets: number
 
   private readonly rooms = new Map<string, RoomRecord>()
   private readonly createBuckets = new Map<string, number[]>()
+  private readonly joinFailBuckets = new Map<string, number[]>()
 
   constructor(options: RoomManagerOptions = {}) {
     this.now = options.now ?? Date.now
@@ -93,6 +103,9 @@ export class RoomManager {
     this.maxRoomLifetimeMs = options.maxRoomLifetimeMs ?? DEFAULTS.maxRoomLifetimeMs
     this.createRateWindowMs = options.createRateWindowMs ?? DEFAULTS.createRateWindowMs
     this.maxCreatesPerWindow = options.maxCreatesPerWindow ?? DEFAULTS.maxCreatesPerWindow
+    this.joinFailRateWindowMs = options.joinFailRateWindowMs ?? DEFAULTS.joinFailRateWindowMs
+    this.maxJoinFailuresPerWindow = options.maxJoinFailuresPerWindow ?? DEFAULTS.maxJoinFailuresPerWindow
+    this.maxRateLimitBuckets = options.maxRateLimitBuckets ?? DEFAULTS.maxRateLimitBuckets
   }
 
   get roomCount(): number { return this.rooms.size }
@@ -141,7 +154,7 @@ export class RoomManager {
     return { ok: true, value: { roomCode, memberId, reconnectToken, state: this.snapshot(room) } }
   }
 
-  joinRoom(roomCode: string, nickname: string, reconnectToken?: string): ManagerResult<{
+  joinRoom(roomCode: string, nickname: string, reconnectToken?: string, rateKey?: string): ManagerResult<{
     roomCode: string
     memberId: string
     reconnectToken: string
@@ -149,12 +162,17 @@ export class RoomManager {
     state: RoomStateView
   }> {
     const now = this.now()
+    if (rateKey && this.isJoinRateLimited(rateKey, now)) {
+      return { ok: false, code: 'rate-limited', message: '尝试加入房间过于频繁，请稍后再试' }
+    }
     const room = this.rooms.get(roomCode)
     if (!room) {
+      if (rateKey) this.recordJoinFailure(rateKey, now)
       return { ok: false, code: 'room-not-found', message: '房间不存在或已过期' }
     }
     this.pruneRoomMembers(room, now)
     if (!this.rooms.has(roomCode)) {
+      if (rateKey) this.recordJoinFailure(rateKey, now)
       return { ok: false, code: 'room-not-found', message: '房间不存在或已过期' }
     }
 
@@ -254,6 +272,11 @@ export class RoomManager {
     return Boolean(member?.connected)
   }
 
+  matchesMemberToken(roomCode: string, memberId: string, reconnectToken: string): boolean {
+    const member = this.rooms.get(roomCode)?.members.get(memberId)
+    return Boolean(member && member.reconnectToken === reconnectToken)
+  }
+
   leaveRoom(roomCode: string, memberId: string): { state: RoomStateView | null; destroyed: boolean } {
     const room = this.rooms.get(roomCode)
     if (!room || !room.members.has(memberId)) return { state: null, destroyed: false }
@@ -311,11 +334,8 @@ export class RoomManager {
       }
       if (changed) updated.push(this.snapshot(room))
     }
-    for (const [key, timestamps] of this.createBuckets) {
-      const kept = timestamps.filter(ts => now - ts < this.createRateWindowMs)
-      if (kept.length === 0) this.createBuckets.delete(key)
-      else this.createBuckets.set(key, kept)
-    }
+    this.pruneBucketMap(this.createBuckets, this.createRateWindowMs, now)
+    this.pruneBucketMap(this.joinFailBuckets, this.joinFailRateWindowMs, now)
     return { updated, destroyed }
   }
 
@@ -386,6 +406,7 @@ export class RoomManager {
   }
 
   private allowCreate(rateKey: string, now: number): boolean {
+    this.ensureBucketCapacity(this.createBuckets, this.createRateWindowMs, now, rateKey)
     const prev = (this.createBuckets.get(rateKey) ?? []).filter(ts => now - ts < this.createRateWindowMs)
     if (prev.length >= this.maxCreatesPerWindow) {
       this.createBuckets.set(rateKey, prev)
@@ -394,6 +415,43 @@ export class RoomManager {
     prev.push(now)
     this.createBuckets.set(rateKey, prev)
     return true
+  }
+
+  private isJoinRateLimited(rateKey: string, now: number): boolean {
+    const existing = this.joinFailBuckets.get(rateKey)
+    if (!existing) return false
+    const recent = existing.filter(ts => now - ts < this.joinFailRateWindowMs)
+    if (recent.length === 0) {
+      this.joinFailBuckets.delete(rateKey)
+      return false
+    }
+    if (recent.length !== existing.length) this.joinFailBuckets.set(rateKey, recent)
+    return recent.length >= this.maxJoinFailuresPerWindow
+  }
+
+  private recordJoinFailure(rateKey: string, now: number): void {
+    this.ensureBucketCapacity(this.joinFailBuckets, this.joinFailRateWindowMs, now, rateKey)
+    const recent = (this.joinFailBuckets.get(rateKey) ?? []).filter(ts => now - ts < this.joinFailRateWindowMs)
+    recent.push(now)
+    this.joinFailBuckets.set(rateKey, recent)
+  }
+
+  private pruneBucketMap(buckets: Map<string, number[]>, windowMs: number, now: number): void {
+    for (const [key, timestamps] of buckets) {
+      const kept = timestamps.filter(ts => now - ts < windowMs)
+      if (kept.length === 0) buckets.delete(key)
+      else buckets.set(key, kept)
+    }
+  }
+
+  private ensureBucketCapacity(buckets: Map<string, number[]>, windowMs: number, now: number, incomingKey: string): void {
+    if (buckets.has(incomingKey) || buckets.size < this.maxRateLimitBuckets) return
+    this.pruneBucketMap(buckets, windowMs, now)
+    while (buckets.size >= this.maxRateLimitBuckets) {
+      const oldestKey = buckets.keys().next().value
+      if (oldestKey === undefined) break
+      buckets.delete(oldestKey)
+    }
   }
 
   private generateRoomCode(): string | null {

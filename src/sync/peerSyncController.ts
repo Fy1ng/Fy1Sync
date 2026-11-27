@@ -25,7 +25,6 @@ import {
 import { RendererClockSync, type ClockSyncState } from './clockSync'
 import { decodePeerWindow, encodePeerWindow, type EncodedPeerWindow } from './peerFingerprintCodec'
 import {
-  adjustMappingOffset,
   composePeerMappingFromManualMark,
   composePeerMappingFromPairs,
   computePeerFollowDecision,
@@ -47,7 +46,8 @@ const RECHECK_INTERVAL_MS = 180_000
 const CLOCK_RECALIBRATE_INTERVAL_MS = 60_000
 const MANUAL_MARK_WINDOW_MS = 15_000
 const FINGERPRINT_CACHE_TTL_MS = 3_000
-const DEFAULT_FINGERPRINT_WINDOW_SECONDS = 12
+const DEFAULT_FINGERPRINT_WINDOW_SECONDS = 60
+const MAX_FINGERPRINT_WINDOW_SECONDS = 60
 
 export interface PeerSyncApiTransport {
   connect(): Promise<ApiResult<PeerSyncTransportStatus>>
@@ -156,6 +156,11 @@ export class PeerSyncController {
   private releaseTransport: (() => void) | null = null
   private releaseSession: (() => void) | null = null
   private releaseManualIntervention: (() => void) | null = null
+  private transportActive = false
+  private leavingRoom = false
+  private clockBurstInFlight = false
+  private pendingAnchorPublish = false
+  private welcomeServerOffsetMs: number | null = null
   private disposed = false
   private snapshotValue: PeerSyncControllerSnapshot
 
@@ -250,32 +255,22 @@ export class PeerSyncController {
   }
 
   async leaveRoom(): Promise<void> {
-    this.clearReconnect()
-    this.stopLoops()
-    this.clearPendingRequests()
-    this.session.setPeerSyncActive(false)
-    this.session.cancelPeerSyncWait(false)
-    this.clearFollowRate()
-    this.autoFollowEnabled = false
-    this.autoFollowPausedByUser = false
-    if (this.roomCode && this.connectionState === 'connected') {
-      await this.send({ type: 'leave_room' })
+    this.leavingRoom = true
+    try {
+      const wasInRoom = Boolean(this.roomCode && this.connectionState === 'connected')
+      if (wasInRoom) {
+        await this.send({ type: 'leave_room' })
+      }
+      this.resetLocalRoomState()
+      this.statusText = null
+      this.error = null
+      this.transportActive = false
+      await this.transport.disconnect()
+      this.connectionState = 'disconnected'
+      this.notify()
+    } finally {
+      this.leavingRoom = false
     }
-    this.roomCode = null
-    this.memberId = null
-    this.reconnectToken = null
-    this.hostId = null
-    this.members = []
-    this.mapping = null
-    this.matching = false
-    this.pendingWaitSeconds = null
-    this.lastLocalMark = null
-    this.lastRemoteMark = null
-    this.statusText = null
-    this.error = null
-    await this.transport.disconnect()
-    this.connectionState = 'disconnected'
-    this.notify()
   }
 
   async setHost(targetMemberId: string): Promise<void> {
@@ -318,14 +313,18 @@ export class PeerSyncController {
   async advanceAllToLatest(): Promise<void> {
     if (!this.roomCode || !this.isHost) return
     const summary = this.snapshotValue.summary
-    if (!summary.canAdvanceAll || summary.commonForwardMarginSec < 1.5 || summary.referenceContentTime === null) {
+    if (!summary.canAdvanceAll || summary.commonForwardMarginSec < 1.5
+      || summary.referenceContentTime === null || summary.commonMaxContentTime === null) {
       this.statusText = '当前已接近全员流畅最新位置（已保留防卡顿缓冲）'
       this.notify()
       return
     }
     const safeDelta = Math.max(0.5, Math.floor((summary.commonForwardMarginSec - 0.3) * 10) / 10)
-    // Broadcast an absolute room content target so all peers land on the same moment despite seek latency.
-    const targetContentTime = summary.referenceContentTime + safeDelta
+    // Broadcast an absolute room content target capped by every active member's reachable ceiling.
+    const targetContentTime = Math.min(
+      summary.commonMaxContentTime - 0.3,
+      summary.referenceContentTime + safeDelta,
+    )
     await this.send({
       type: 'room_command',
       commandId: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -398,11 +397,18 @@ export class PeerSyncController {
         await this.publishAnchorNow()
       }
       this.statusText = `已微调 ${result.actualDelta > 0 ? '+' : ''}${result.actualDelta.toFixed(1)} 秒`
-    } else if (this.mapping) {
-      // If at buffer edge, allow shifting the logical room bias so user can still fine-tune reference.
-      this.mapping = adjustMappingOffset(this.mapping, deltaSeconds, this.nowServerMs())
-      await this.publishAnchorNow()
-      this.statusText = '已调整相对偏置'
+    } else {
+      // Never mutate originC when a seek fails or clamps at a buffer edge; keep mapping honest.
+      if (this.mapping && Math.abs(result.actualDelta) >= 0.05) {
+        await this.publishAnchorNow()
+        this.statusText = `已微调 ${result.actualDelta > 0 ? '+' : ''}${result.actualDelta.toFixed(1)} 秒（受缓冲边界限制）`
+      } else if (result.reason === 'edge-clamped') {
+        this.statusText = deltaSeconds > 0 ? '已到直播前沿，无法继续前进' : '已到可回看起点，无法继续后退'
+      } else if (result.reason === 'not-ready') {
+        this.statusText = '画面尚未就绪，暂无法微调'
+      } else {
+        this.statusText = '微调跳转未生效，请稍后重试'
+      }
     }
     this.notify()
   }
@@ -436,16 +442,41 @@ export class PeerSyncController {
 
   dispose(): void {
     if (this.disposed) return
+    const shouldDisconnect = this.transportActive || this.connectionState !== 'disconnected' || this.roomCode !== null
     this.disposed = true
-    this.clearReconnect()
-    this.stopLoops()
-    this.clearPendingRequests()
-    this.session.setPeerSyncActive(false)
-    this.clearFollowRate()
+    this.transportActive = false
+    this.clockBurstInFlight = false
+    this.resetLocalRoomState()
     this.releaseTransport?.()
     this.releaseSession?.()
     this.releaseManualIntervention?.()
     this.listeners.clear()
+    if (shouldDisconnect) {
+      void Promise.resolve(this.transport.disconnect()).catch(() => {})
+    }
+  }
+
+  private resetLocalRoomState(): void {
+    this.clearReconnect()
+    this.stopLoops()
+    this.clearPendingRequests()
+    this.session.setPeerSyncActive(false)
+    this.session.cancelPeerSyncWait(false)
+    this.clearFollowRate()
+    this.autoFollowEnabled = false
+    this.autoFollowPausedByUser = false
+    this.roomCode = null
+    this.memberId = null
+    this.reconnectToken = null
+    this.hostId = null
+    this.members = []
+    this.mapping = null
+    this.matching = false
+    this.pendingWaitSeconds = null
+    this.lastLocalMark = null
+    this.lastRemoteMark = null
+    this.pendingAnchorPublish = false
+    this.encodedWindowCache = null
   }
 
   private get isHost(): boolean {
@@ -453,12 +484,16 @@ export class PeerSyncController {
   }
 
   private nowServerMs(): number {
-    return this.clock.state().calibrated ? this.clock.toServerMs(this.perfNow()) : Date.now()
+    if (this.clock.state().calibrated) return this.clock.toServerMs(this.perfNow())
+    if (this.welcomeServerOffsetMs !== null) return this.perfNow() + this.welcomeServerOffsetMs
+    return Date.now()
   }
 
   private async ensureConnected(): Promise<boolean> {
     if (this.connectionState === 'connected') return true
+    this.transportActive = true
     const result = await this.transport.connect()
+    if (this.disposed) return false
     if (!result.ok) {
       this.connectionState = 'error'
       this.error = result.message || '无法连接好友对时服务'
@@ -468,7 +503,9 @@ export class PeerSyncController {
     this.connectionState = result.value.state
     this.error = result.value.error
     if (result.value.state === 'connected') {
-      void this.runClockCalibrationBurst()
+      if (!this.clockBurstInFlight && !this.clock.state().calibrated) {
+        void this.runClockCalibrationBurst()
+      }
       this.notify()
       return true
     }
@@ -492,12 +529,18 @@ export class PeerSyncController {
   }
 
   private async runClockCalibrationBurst(): Promise<void> {
-    for (let i = 0; i < 5; i++) {
-      if (this.disposed || this.connectionState !== 'connected') return
-      const seq = ++this.pingSeq
-      this.pendingPings.set(seq, this.perfNow())
-      await this.transport.send({ type: 'clock_ping', seq })
-      await new Promise(resolve => setTimeout(resolve, 80))
+    if (this.clockBurstInFlight) return
+    this.clockBurstInFlight = true
+    try {
+      for (let i = 0; i < 5; i++) {
+        if (this.disposed || this.connectionState !== 'connected') return
+        const seq = ++this.pingSeq
+        this.pendingPings.set(seq, this.perfNow())
+        await this.transport.send({ type: 'clock_ping', seq })
+        if (i < 4) await new Promise(resolve => setTimeout(resolve, 80))
+      }
+    } finally {
+      this.clockBurstInFlight = false
     }
   }
 
@@ -512,8 +555,12 @@ export class PeerSyncController {
         this.clearReconnect()
         this.stopLoops()
         this.clearFollowRate()
-      } else if (event.status.state === 'error' && this.roomCode && prev === 'connected') {
+        this.clockBurstInFlight = false
+      } else if ((event.status.state === 'error' || event.status.state === 'disconnected')
+        && this.roomCode && !this.leavingRoom && prev === 'connected') {
         this.clearFollowRate()
+        this.clockBurstInFlight = false
+        this.pendingPings.clear()
         this.scheduleReconnect()
       }
       this.notify()
@@ -525,13 +572,21 @@ export class PeerSyncController {
   private handleServerMessage(msg: ServerToClientMessage): void {
     switch (msg.type) {
       case 'welcome':
-        void this.runClockCalibrationBurst()
+        this.welcomeServerOffsetMs = msg.serverNowMs - this.perfNow()
+        if (!this.clockBurstInFlight) {
+          void this.runClockCalibrationBurst()
+        }
         return
       case 'clock_pong': {
         const t0 = this.pendingPings.get(msg.seq)
         if (t0 !== undefined) {
           this.pendingPings.delete(msg.seq)
+          const wasCalibrated = this.clock.state().calibrated
           this.clock.record(t0, this.perfNow(), msg.serverNowMs)
+          if ((!wasCalibrated || this.pendingAnchorPublish) && this.clock.state().calibrated && this.roomCode) {
+            this.pendingAnchorPublish = false
+            void this.publishAnchorNow()
+          }
           this.notify()
         }
         return
@@ -610,6 +665,13 @@ export class PeerSyncController {
           this.connectionState = 'incompatible'
           this.clearReconnect()
           this.stopLoops()
+        } else if ((msg.code === 'room-not-found' || msg.code === 'not-in-room') && this.roomCode) {
+          // Relay restarted or room expired while reconnecting: exit zombie room cleanly.
+          this.resetLocalRoomState()
+          this.error = '房间不存在或已失效，已退出当前房间，请重新创建或加入'
+          this.statusText = null
+          this.notify()
+          return
         }
         this.error = msg.message
         this.notify()
@@ -732,7 +794,7 @@ export class PeerSyncController {
       await this.send({ type: 'fingerprint_response', requestId, toMemberId: fromMemberId, ok: false, reason: 'no-source' })
       return
     }
-    const clampedSeconds = Math.max(5, Math.min(20, maxSeconds))
+    const clampedSeconds = Math.max(5, Math.min(MAX_FINGERPRINT_WINDOW_SECONDS, maxSeconds))
     const nowPerf = this.perfNow()
     const cached = this.encodedWindowCache
     if (cached && cached.epoch === reading.mediaTimelineEpoch
@@ -852,6 +914,12 @@ export class PeerSyncController {
     const remote = this.lastRemoteMark
     if (!local || !remote) return
     if (Math.abs(local.receivedPerfMs - remote.receivedPerfMs) > MANUAL_MARK_WINDOW_MS) return
+    // Host owns the room's authoritative baseline once established; non-host marks must never overwrite it.
+    if (this.isHost && this.mapping) {
+      this.lastRemoteMark = null
+      this.statusText = '已向队友发送基准打标'
+      return
+    }
     const peer = this.members.find(m => m.memberId === remote.memberId)
     const peerMapping = peer?.anchor?.mapping
     if (!peerMapping) return
@@ -937,6 +1005,12 @@ export class PeerSyncController {
 
   async publishAnchorNow(): Promise<void> {
     if (!this.roomCode || this.connectionState !== 'connected') return
+    if (!this.clock.state().calibrated) {
+      // Wait for the first NTP clock_pong so skewed local Date.now() never pollutes room anchors.
+      this.pendingAnchorPublish = true
+      return
+    }
+    this.pendingAnchorPublish = false
     const reading = this.session.peerPlaybackReading()
     if (!reading) return
     this.lastPublishedPlaying = reading.playing
@@ -996,7 +1070,8 @@ export class PeerSyncController {
       if (this.activeFollowRate !== prevRate) this.notify()
       return
     }
-    if (this.connectionState !== 'connected' || !this.mapping || this.session.snapshot.peerWait) {
+    if (this.connectionState !== 'connected' || !this.mapping || this.session.snapshot.peerWait
+      || this.session.rateArbiter.isLiveCatchupActive()) {
       this.clearFollowRate()
       if (this.activeFollowRate !== prevRate) this.notify()
       return
@@ -1114,6 +1189,7 @@ export class PeerSyncController {
         referenceContentTime: null,
         slowestMemberId: null,
         slowestContentTime: null,
+        commonMaxContentTime: null,
         commonForwardMarginSec: 0,
         canAdvanceAll: false,
         members: [],

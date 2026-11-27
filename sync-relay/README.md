@@ -18,6 +18,7 @@
 | --- | --- | --- |
 | `SYNC_RELAY_HOST` | `127.0.0.1` | 监听地址（容器内为 `0.0.0.0`，宿主机仅发布回环） |
 | `SYNC_RELAY_PORT` | `5082` | 监听端口（测试可设为 `0`） |
+| `SYNC_RELAY_TRUST_PROXY` | `false` | 仅当部署在受信任反向代理之后时设为 `1`/`true`，用于读取反代追加的客户端地址做限流 |
 | `SYNC_RELAY_TAG` | `latest` | Compose 镜像标签 |
 
 客户端默认连 `wss://sync.fy1ng.cn/v1/sync`（占位），开发或自托管可通过环境变量 `FY1SYNC_SYNC_RELAY` 覆盖（仅允许 `wss://` 或本地环回 `ws://127.0.0.1:<port>` / `ws://localhost:<port>`）。

@@ -6,11 +6,48 @@
  * and no automatic continuous playback-rate following in MVP.
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import type { Session } from '../app/session'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
-import { PeerSyncController, type PeerSyncControllerSnapshot } from '../sync/peerSyncController'
+import { loadSavedNickname, PeerSyncController, type PeerSyncControllerSnapshot } from '../sync/peerSyncController'
 import type { MemberSyncEvaluation } from '../sync/peerSyncModel'
 import { Icon, Popover, Switch, usePopover } from './kit'
+
+function createInitialPeerSyncSnapshot(session: Session): PeerSyncControllerSnapshot {
+  const media = session.snapshot.media
+  const dualLoaded = media.official.status === 'ready' && media.commentary.status === 'ready'
+  return {
+    connectionState: 'disconnected',
+    inRoom: false,
+    roomCode: null,
+    memberId: null,
+    hostId: null,
+    isHost: false,
+    nickname: loadSavedNickname(),
+    clock: { calibrated: false, offsetMs: 0, bestRttMs: null, sampleCount: 0, lastCalibratedAt: null },
+    calibrated: false,
+    matching: false,
+    statusText: null,
+    error: null,
+    summary: {
+      referenceMemberId: null,
+      referenceContentTime: null,
+      slowestMemberId: null,
+      slowestContentTime: null,
+      commonMaxContentTime: null,
+      commonForwardMarginSec: 0,
+      canAdvanceAll: false,
+      members: [],
+    },
+    pendingWaitSeconds: null,
+    localHasSource: session.peerReferenceRole() !== null,
+    dualStreamNotAlignedHint: dualLoaded && !session.isPairAligned(),
+    recentRemoteMarkAt: null,
+    autoFollowEnabled: false,
+    autoFollowPausedByUser: false,
+    activeFollowRate: 1,
+  }
+}
 
 function formatLead(member: MemberSyncEvaluation): string {
   switch (member.status) {
@@ -29,21 +66,45 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
   const sessionSnap = useSessionSnapshot()
   const pop = usePopover()
 
-  const owned = useMemo(() => injected ?? new PeerSyncController(session), [injected, session])
-  const [state, setState] = useState<PeerSyncControllerSnapshot>(() => owned.snapshot)
-  const [nickDraft, setNickDraft] = useState(() => owned.snapshot.nickname)
+  const [owned, setOwned] = useState<PeerSyncController | null>(null)
+  const controller = injected ?? owned
+  const [state, setState] = useState<PeerSyncControllerSnapshot>(() =>
+    injected ? injected.snapshot : createInitialPeerSyncSnapshot(session),
+  )
+  const [nickDraft, setNickDraft] = useState(() =>
+    injected ? injected.snapshot.nickname : state.nickname,
+  )
   const [codeDraft, setCodeDraft] = useState('')
   const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  // Instantiate self-owned controller inside useEffect (never useMemo) so React <StrictMode>
+  // mount -> cleanup -> remount cycles create a fresh live instance instead of reusing a disposed one.
+  useEffect(() => {
+    if (injected) {
+      setOwned(null)
+      return
+    }
+    const next = new PeerSyncController(session)
+    setOwned(next)
+    return () => {
+      next.dispose()
+      setOwned(prev => (prev === next ? null : prev))
+    }
+  }, [injected, session])
 
   useEffect(() => {
-    setState(owned.snapshot)
-    return owned.subscribe(setState)
-  }, [owned])
+    if (!controller) return
+    setState(controller.snapshot)
+    return controller.subscribe(setState)
+  }, [controller])
 
-  useEffect(() => {
-    if (injected) return
-    return () => owned.dispose()
-  }, [injected, owned])
+  useEffect(() => () => {
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+  }, [])
 
   const selfEval = state.summary.members.find(m => m.isSelf)
   const pillState = !state.inRoom
@@ -68,20 +129,26 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
     try {
       await navigator.clipboard?.writeText(code)
       setCopied(true)
-      setTimeout(() => setCopied(false), 1800)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null
+        setCopied(false)
+      }, 1800)
     } catch { /* clipboard unavailable */ }
   }
 
   const handleCreate = async (): Promise<void> => {
-    const ok = await owned.createRoom(nickDraft)
-    if (ok && owned.snapshot.roomCode) {
-      void copyRoomCode(owned.snapshot.roomCode)
+    if (!controller) return
+    const ok = await controller.createRoom(nickDraft)
+    if (ok && controller.snapshot.roomCode) {
+      void copyRoomCode(controller.snapshot.roomCode)
     }
   }
 
   const handleJoin = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
-    await owned.joinRoom(codeDraft, nickDraft)
+    if (!controller) return
+    await controller.joinRoom(codeDraft, nickDraft)
   }
 
   return (
@@ -111,14 +178,14 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                 value={nickDraft}
                 maxLength={24}
                 placeholder="输入房间昵称"
-                onChange={event => { setNickDraft(event.target.value); owned.setNickname(event.target.value) }}
+                onChange={event => { setNickDraft(event.target.value); controller?.setNickname(event.target.value) }}
               />
             </label>
 
             <button
               type="button"
               className="btn-solid peer-sync-full"
-              disabled={state.connectionState === 'connecting'}
+              disabled={!controller || state.connectionState === 'connecting'}
               onClick={() => void handleCreate()}
             >
               {state.connectionState === 'connecting' ? '正在连接…' : '创建对时房间'}
@@ -137,7 +204,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
               <button
                 type="submit"
                 className="btn-quiet"
-                disabled={state.connectionState === 'connecting' || codeDraft.trim().length < 6}
+                disabled={!controller || state.connectionState === 'connecting' || codeDraft.trim().length < 6}
               >
                 加入
               </button>
@@ -159,7 +226,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                   {copied ? '已复制' : '复制码'}
                 </button>
               </div>
-              <button type="button" className="btn-quiet small" onClick={() => void owned.leaveRoom()}>
+              <button type="button" className="btn-quiet small" onClick={() => void controller?.leaveRoom()}>
                 离开
               </button>
             </div>
@@ -185,7 +252,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                       <button
                         type="button"
                         className="btn-quiet small"
-                        onClick={() => void owned.setHost(member.memberId)}
+                        onClick={() => void controller?.setHost(member.memberId)}
                       >
                         设为基准
                       </button>
@@ -198,14 +265,14 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
             {sessionSnap.peerWait ? (
               <div className="peer-sync-wait-box" role="status">
                 <span>防剧透等待中：剩余 {Math.ceil(sessionSnap.peerWait.remainingSeconds)} 秒</span>
-                <button type="button" className="btn-quiet small" onClick={() => owned.cancelWait()}>
+                <button type="button" className="btn-quiet small" onClick={() => controller?.cancelWait()}>
                   取消等待
                 </button>
               </div>
             ) : state.pendingWaitSeconds !== null ? (
               <div className="peer-sync-wait-box" role="status">
                 <span>可暂停等待 {state.pendingWaitSeconds.toFixed(1)} 秒以对齐（弹幕不剧透）</span>
-                <button type="button" className="btn-solid small" onClick={() => void owned.confirmPauseWait()}>
+                <button type="button" className="btn-solid small" onClick={() => void controller?.confirmPauseWait()}>
                   开始等待
                 </button>
               </div>
@@ -216,7 +283,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                 type="button"
                 className="btn-solid"
                 disabled={!state.localHasSource || !state.calibrated}
-                onClick={() => void owned.alignToReference()}
+                onClick={() => void controller?.alignToReference()}
               >
                 立即对齐
               </button>
@@ -225,7 +292,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                   type="button"
                   className="btn-quiet"
                   disabled={state.summary.slowestMemberId === null}
-                  onClick={() => void owned.alignAllToSlowest()}
+                  onClick={() => void controller?.alignAllToSlowest()}
                 >
                   对齐最慢成员
                 </button>
@@ -234,7 +301,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                 <button
                   type="button"
                   className="btn-quiet"
-                  onClick={() => void owned.advanceAllToLatest()}
+                  onClick={() => void controller?.advanceAllToLatest()}
                 >
                   全员追最新 (+{Math.max(0.5, Math.floor((state.summary.commonForwardMarginSec - 0.3) * 10) / 10).toFixed(1)}s)
                 </button>
@@ -257,9 +324,9 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
               checked={state.autoFollowEnabled && !state.autoFollowPausedByUser}
               onChange={checked => {
                 if (checked && state.autoFollowEnabled && state.autoFollowPausedByUser) {
-                  owned.resumeAutoFollow()
+                  controller?.resumeAutoFollow()
                 } else {
-                  owned.setAutoFollowEnabled(checked)
+                  controller?.setAutoFollowEnabled(checked)
                 }
               }}
             />
@@ -271,7 +338,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                 type="button"
                 className="btn-quiet small"
                 disabled={!state.localHasSource || state.matching}
-                onClick={() => void owned.recheckFingerprint()}
+                onClick={() => void controller?.recheckFingerprint()}
               >
                 {state.matching ? '匹配画面中…' : '画面复核'}
               </button>
@@ -279,7 +346,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                 type="button"
                 className="btn-quiet small"
                 disabled={!state.localHasSource}
-                onClick={() => void owned.sendManualMark()}
+                onClick={() => void controller?.sendManualMark()}
                 title="双方看到同一比赛瞬间同时点击即可标定"
               >
                 {state.recentRemoteMarkAt ? '队友已打标 · 点击配对' : '打标对齐'}
@@ -288,7 +355,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                 type="button"
                 className="btn-quiet small"
                 disabled={!state.localHasSource}
-                onClick={() => void owned.nudgeRelative(-0.5)}
+                onClick={() => void controller?.nudgeRelative(-0.5)}
               >
                 -0.5s
               </button>
@@ -296,7 +363,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                 type="button"
                 className="btn-quiet small"
                 disabled={!state.localHasSource}
-                onClick={() => void owned.nudgeRelative(0.5)}
+                onClick={() => void controller?.nudgeRelative(0.5)}
               >
                 +0.5s
               </button>

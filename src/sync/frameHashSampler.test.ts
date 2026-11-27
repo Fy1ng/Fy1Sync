@@ -137,4 +137,37 @@ describe('FrameHashSampler guidance messages', () => {
     expect(result.message).toBe('两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间')
     sampler.dispose()
   })
+
+  it('rejects malformed remote peer frames without poisoning local dual-stream matching', async () => {
+    const { sampler } = mount()
+    const badFrames = [
+      { pts: 10, fp: { hashes: new Array(12).fill(0), detail: new Float32Array(2304), valid: new Uint8Array(2304) } },
+      { pts: 10, fp: { hashes: new Array(12).fill(0), detail: new Float32Array(2304), valid: new Uint8Array(2304) } },
+    ]
+    const rejectedNonMono = await sampler.matchPeerFrames('official', badFrames)
+    expect(rejectedNonMono?.match).toEqual({ status: 'rejected', reason: 'invalid-remote-frames' })
+
+    const nanFrames = [
+      { pts: Number.NaN, fp: { hashes: new Array(12).fill(0), detail: new Float32Array(2304), valid: new Uint8Array(2304) } },
+    ]
+    const rejectedNan = await sampler.matchPeerFrames('official', nanFrames)
+    expect(rejectedNan?.match).toEqual({ status: 'rejected', reason: 'invalid-remote-frames' })
+
+    // Local dual-stream matching must remain completely operational after rejecting bad peer frames.
+    const pairs = Array.from({ length: 24 }, (_, i) => ({ a: 100 + i * 0.2, b: 100 + i * 0.2, cost: 0.01 }))
+    workerInstance!.nextResponse = {
+      match: { status: 'ok', offset: 0, residual: 0.01, span: 4.6, pairs, confidence: 0.95 },
+      counts: { official: 40, commentary: 40 },
+      historySpan: { official: 20, commentary: 20 },
+      coarse: false,
+    }
+    const pending = sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(450)
+    frameCallbackOfficial?.(120)
+    frameCallbackCommentary?.(120)
+    await vi.advanceTimersByTimeAsync(100)
+    const localResult = await pending
+    expect(localResult.estimate?.status).toBe('ok')
+    sampler.dispose()
+  })
 })

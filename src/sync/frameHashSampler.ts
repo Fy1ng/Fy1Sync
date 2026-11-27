@@ -150,7 +150,11 @@ export class FrameHashSampler {
         resolve(value)
       }
       this.pending.set(id, response => finish(response && guard(response) ? response : null))
-      this.post(build(id))
+      try {
+        this.post(build(id))
+      } catch {
+        finish(null)
+      }
     })
   }
 
@@ -162,7 +166,7 @@ export class FrameHashSampler {
   }
 
   /** Export a bounded ~5fps history window for the given reference role (on-demand for peer sync). */
-  async exportPeerWindow(role: SourceRole, maxSeconds = 25): Promise<HashFrame[]> {
+  async exportPeerWindow(role: SourceRole, maxSeconds = 60): Promise<HashFrame[]> {
     const response = await this.requestWorker(
       id => ({ type: 'export-peer-window', id, role, maxSeconds }),
       (res): res is Extract<HashResponse, { type: 'peer-window' }> => res.type === 'peer-window',
@@ -175,6 +179,17 @@ export class FrameHashSampler {
     role: SourceRole,
     remoteFrames: HashFrame[],
   ): Promise<{ match: HashMatch; localSpan: number } | null> {
+    if (!Array.isArray(remoteFrames) || remoteFrames.length > 400) {
+      return { match: { status: 'rejected', reason: 'invalid-remote-frames' }, localSpan: 0 }
+    }
+    let prevPts = -Infinity
+    for (let i = 0; i < remoteFrames.length; i++) {
+      const frame = remoteFrames[i]
+      if (!frame || !Number.isFinite(frame.pts) || frame.pts <= prevPts || !frame.fp) {
+        return { match: { status: 'rejected', reason: 'invalid-remote-frames' }, localSpan: 0 }
+      }
+      prevPts = frame.pts
+    }
     const response = await this.requestWorker(
       id => ({ type: 'match-peer', id, role, remoteFrames }),
       (res): res is Extract<HashResponse, { type: 'peer-match' }> => res.type === 'peer-match',

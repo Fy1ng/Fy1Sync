@@ -3,8 +3,9 @@ import { SyncRelayServer } from './server'
 const port = Number(process.env.SYNC_RELAY_PORT ?? '5082')
 if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('Invalid SYNC_RELAY_PORT')
 const host = process.env.SYNC_RELAY_HOST ?? '127.0.0.1'
+const trustProxy = process.env.SYNC_RELAY_TRUST_PROXY === '1' || process.env.SYNC_RELAY_TRUST_PROXY === 'true'
 
-const server = new SyncRelayServer()
+const server = new SyncRelayServer({ trustProxy })
 
 const stop = () => {
   void server.dispose().then(() => {

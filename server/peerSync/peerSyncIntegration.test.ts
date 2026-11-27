@@ -192,4 +192,65 @@ describe('PeerSync full loopback WebSocket integration', () => {
     expect(afterHandover.hostId).toBe(joinedB.memberId)
     expect(afterHandover.members.find(m => m.memberId === joinedB.memberId)?.anchor?.calibrated).toBe(true)
   })
+
+  it('calibrates a guest lagging 42s behind host over real WS using a 60s adaptive window with fixed slope=1', async () => {
+    const serverClock = 800_000
+    const server = new SyncRelayServer({ now: () => serverClock })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const endpoint = `ws://127.0.0.1:${port}${SYNC_WS_PATH}`
+
+    const eventsA: PeerSyncFeatureEventData[] = []
+    const eventsB: PeerSyncFeatureEventData[] = []
+    const svcA = new PeerSyncService({ appVersion: '0.6.1', endpoint, offlineE2e: true, onEvent: e => eventsA.push(e) })
+    const svcB = new PeerSyncService({ appVersion: '0.6.1', endpoint, offlineE2e: true, onEvent: e => eventsB.push(e) })
+    services.push(svcA, svcB)
+
+    expect((await svcA.connect()).state).toBe('connected')
+    expect((await svcB.connect()).state).toBe('connected')
+
+    svcA.send({ type: 'create_room', nickname: 'Host60' })
+    const joinedA = await waitForMessage(eventsA, 'room_joined')
+    svcB.send({ type: 'join_room', roomCode: joinedA.roomCode, nickname: 'LagGuest42' })
+    const joinedB = await waitForMessage(eventsB, 'room_joined')
+    expect(joinedB.roomCode).toBe(joinedA.roomCode)
+
+    // Guest omits maxSeconds -> protocol defaults to 60s.
+    svcB.send({ type: 'request_fingerprint', requestId: 'fp-wide-1', targetMemberId: joinedA.memberId })
+    const reqAtA = await waitForMessage(eventsA, 'fingerprint_request', m => m.requestId === 'fp-wide-1')
+    expect(reqAtA.maxSeconds).toBe(60)
+
+    // Host has content [100..160), Guest is 42s behind with content [58..118) -> 18s overlap [100..118).
+    const hostFrames: HashFrame[] = []
+    const guestFrames: HashFrame[] = []
+    for (let k = 0; k < 300; k++) {
+      const tHost = 100 + k * 0.2
+      const tGuest = 58 + k * 0.2
+      hostFrames.push({ pts: 100 + tHost, fp: fingerprint(syntheticGray(tHost)) })
+      guestFrames.push({ pts: 400 + tGuest, fp: fingerprint(syntheticGray(tGuest)) })
+    }
+    const encoded = await encodePeerWindow(hostFrames)
+    expect(svcA.send({
+      type: 'fingerprint_response',
+      requestId: reqAtA.requestId,
+      toMemberId: reqAtA.fromMemberId,
+      ok: true,
+      mediaTimelineEpoch: 'official:1:0',
+      encoding: encoded.encoding,
+      payloadBase64: encoded.payloadBase64,
+      frameCount: encoded.frameCount,
+    }).sent).toBe(true)
+
+    const resAtB = await waitForMessage(eventsB, 'fingerprint_response', m => m.requestId === 'fp-wide-1')
+    expect(resAtB.ok).toBe(true)
+    const decodedHost = await decodePeerWindow(resAtB.encoding!, resAtB.payloadBase64!)
+    const match = matchFrames(guestFrames, decodedHost, { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3 })
+    expect(match.status).toBe('ok')
+
+    const rootA = createRootMapping('official:1:0', serverClock)
+    const mappingB = composePeerMappingFromPairs(match.pairs!, 'official:1:0', rootA, serverClock, 1)
+    expect(mappingB.slope).toBe(1)
+    // At content t=118: host media = 218 (C = 218), guest media = 518 -> C(518) must equal 218!
+    expect(Math.abs(mediaTimeToContentTime(518, mappingB) - 218)).toBeLessThan(0.1)
+  })
 })

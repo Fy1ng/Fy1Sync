@@ -14,13 +14,25 @@ import { SOURCE_ROLES, type SourceRole } from '../core/types'
 
 export const MIN_ARBITRATED_RATE = 0.92
 export const MAX_ARBITRATED_RATE = 1.08
+export const MIN_LIVE_CATCHUP_RATE = 0.5
+export const MAX_LIVE_CATCHUP_RATE = 2.0
+
+/** Priority slots ordered from highest (exclusive) to lowest (composed). */
+export type RateArbiterPriority = 'live-catchup' | 'peer-follow' | 'local-nudge'
+export const RATE_ARBITER_PRIORITY_ORDER: readonly RateArbiterPriority[] = [
+  'live-catchup',
+  'peer-follow',
+  'local-nudge',
+] as const
 
 export interface RateArbiterSnapshot {
   liveCatchupRoles: SourceRole[]
   liveCatchupRate: number
+  liveCatchupByRole: Record<SourceRole, number | null>
   peerGroupRate: number
   localNudge: Record<SourceRole, number>
   effective: Record<SourceRole, number>
+  activePriority: Record<SourceRole, RateArbiterPriority | null>
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -29,25 +41,61 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 export class PlaybackRateArbiter {
-  private liveCatchupRoles = new Set<SourceRole>()
-  private liveCatchupRate = 1
+  private readonly liveCatchup: Record<SourceRole, number | null> = { official: null, commentary: null }
   private peerGroupRate = 1
   private readonly localNudge: Record<SourceRole, number> = { official: 1, commentary: 1 }
 
   constructor(private readonly applyRate: (role: SourceRole, rate: number) => void) {}
 
-  /** Exclusive live-tail catch-up slot (e.g. 1.25x). */
+  /** Exclusive live-tail catch-up slot across selected roles (e.g. 1.25x). */
   setLiveCatchup(roles: readonly SourceRole[], rate: number): void {
-    this.liveCatchupRoles = new Set(roles)
-    this.liveCatchupRate = Number.isFinite(rate) && rate > 0 ? rate : 1
+    const validRate = Number.isFinite(rate) && rate > 0
+      ? clamp(rate, MIN_LIVE_CATCHUP_RATE, MAX_LIVE_CATCHUP_RATE)
+      : 1
+    for (const item of SOURCE_ROLES) {
+      this.liveCatchup[item] = null
+    }
+    if (Math.abs(validRate - 1) >= 1e-4) {
+      for (const role of roles) {
+        this.liveCatchup[role] = validRate
+      }
+    }
     this.recomputeAll()
   }
 
-  clearLiveCatchup(): void {
-    if (this.liveCatchupRoles.size === 0) return
-    this.liveCatchupRoles.clear()
-    this.liveCatchupRate = 1
+  /** Per-role collaborative live-catchup slot (highest priority; rate=1 clears that role). */
+  setRoleLiveCatchup(role: SourceRole, rate: number): void {
+    const validRate = Number.isFinite(rate) && rate > 0
+      ? clamp(rate, MIN_LIVE_CATCHUP_RATE, MAX_LIVE_CATCHUP_RATE)
+      : 1
+    this.liveCatchup[role] = Math.abs(validRate - 1) >= 1e-4 ? validRate : null
+    this.recompute(role)
+  }
+
+  clearLiveCatchup(role?: SourceRole): void {
+    if (role) {
+      if (this.liveCatchup[role] === null) return
+      this.liveCatchup[role] = null
+      this.recompute(role)
+      return
+    }
+    if (!this.isLiveCatchupActive()) return
+    for (const item of SOURCE_ROLES) {
+      this.liveCatchup[item] = null
+    }
     this.recomputeAll()
+  }
+
+  isLiveCatchupActive(role?: SourceRole): boolean {
+    if (role) return this.liveCatchup[role] !== null
+    return SOURCE_ROLES.some(item => this.liveCatchup[item] !== null)
+  }
+
+  activePriority(role: SourceRole): RateArbiterPriority | null {
+    if (this.liveCatchup[role] !== null) return 'live-catchup'
+    if (Math.abs(this.peerGroupRate - 1) >= 1e-4) return 'peer-follow'
+    if (Math.abs(this.localNudge[role] - 1) >= 1e-4) return 'local-nudge'
+    return null
   }
 
   /** Local dual-stream autoSync per-role nudge slot. Setting 1 clears that role's nudge. */
@@ -82,30 +130,38 @@ export class PlaybackRateArbiter {
 
   /** Reset every slot to 1.0 (e.g. on dispose or full reset). */
   resetAll(): void {
-    this.liveCatchupRoles.clear()
-    this.liveCatchupRate = 1
+    for (const item of SOURCE_ROLES) {
+      this.liveCatchup[item] = null
+      this.localNudge[item] = 1
+    }
     this.peerGroupRate = 1
-    this.localNudge.official = 1
-    this.localNudge.commentary = 1
     this.recomputeAll()
   }
 
   effectiveRate(role: SourceRole): number {
-    if (this.liveCatchupRoles.has(role)) return this.liveCatchupRate
+    const catchup = this.liveCatchup[role]
+    if (catchup !== null) return catchup
     const combined = this.peerGroupRate * this.localNudge[role]
     if (Math.abs(combined - 1) < 1e-4) return 1
     return Math.round(clamp(combined, MIN_ARBITRATED_RATE, MAX_ARBITRATED_RATE) * 1000) / 1000
   }
 
   snapshot(): RateArbiterSnapshot {
+    const liveCatchupRoles = SOURCE_ROLES.filter(role => this.liveCatchup[role] !== null)
+    const liveCatchupRate = liveCatchupRoles.length > 0 ? (this.liveCatchup[liveCatchupRoles[0]!] ?? 1) : 1
     return {
-      liveCatchupRoles: [...this.liveCatchupRoles],
-      liveCatchupRate: this.liveCatchupRate,
+      liveCatchupRoles,
+      liveCatchupRate,
+      liveCatchupByRole: { ...this.liveCatchup },
       peerGroupRate: this.peerGroupRate,
       localNudge: { ...this.localNudge },
       effective: {
         official: this.effectiveRate('official'),
         commentary: this.effectiveRate('commentary'),
+      },
+      activePriority: {
+        official: this.activePriority('official'),
+        commentary: this.activePriority('commentary'),
       },
     }
   }

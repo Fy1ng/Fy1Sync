@@ -124,20 +124,50 @@ describe('Session peer-sync primitives', () => {
     expect(released.map(m => m.text)).toEqual(['翻盘了！'])
   })
 
-  it('keeps a 3.0s safety headroom on live forwardMarginSec so collective advance does not starve HLS segments', async () => {
+  it('aligns live forwardMarginSec with host roleLiveTarget so peers can advance to the host live edge', async () => {
     const engine = new MediaEngine()
     const session = new Session({ engine, storage: memoryStorage() })
     sessions.push(session)
 
     await session.loadSource('official', descriptor({ url: 'app://app/buffer/official/playlist.m3u8' }))
-    // Live timebase (duration = Infinity): seekable [0, 120], currentTime = 110 -> raw gap 10s, safe headroom keeps 3s -> 7s.
+    // Live timebase (duration = Infinity): seekable [0, 120], currentTime = 110 -> roleLiveTarget is 119.5 (0.5s margin) -> 9.5s.
     primeMediaElement(engine.element('official'), { duration: Number.POSITIVE_INFINITY, currentTime: 110, seekableStart: 0, seekableEnd: 120 })
     const reading = session.peerPlaybackReading()
-    expect(reading?.forwardMarginSec).toBeCloseTo(7, 1)
+    expect(reading?.forwardMarginSec).toBeCloseTo(9.5, 1)
 
-    // When already within 2.5s of seekableEnd, safe forwardMarginSec drops to 0 so advance-all does not stall the decoder.
+    // Peer 2s behind host at live edge (117.5 vs 119.5) still has 2.0s forward margin to reach host cleanly.
     primeMediaElement(engine.element('official'), { duration: Number.POSITIVE_INFINITY, currentTime: 117.5, seekableStart: 0, seekableEnd: 120 })
+    const catchingUp = session.peerPlaybackReading()
+    expect(catchingUp?.forwardMarginSec).toBeCloseTo(2.0, 1)
+
+    // At or beyond roleLiveTarget (119.6 >= 119.5), forwardMarginSec drops to 0.
+    primeMediaElement(engine.element('official'), { duration: Number.POSITIVE_INFINITY, currentTime: 119.6, seekableStart: 0, seekableEnd: 120 })
     const nearEdge = session.peerPlaybackReading()
     expect(nearEdge?.forwardMarginSec).toBe(0)
+  })
+
+  it('preserves autoSync authorization on solo shiftPlaybackGroup and reports edge-clamped when seek cannot move', async () => {
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage() })
+    sessions.push(session)
+
+    await session.loadSource('official', descriptor())
+    primeMediaElement(engine.element('official'), { duration: 600, currentTime: 100, seekableStart: 0, seekableEnd: 600 })
+    await session.setPlaying(true)
+
+    session.autoSync.authorize()
+    expect(session.autoSync.autoApplyAuthorized).toBe(true)
+
+    const shifted = await session.shiftPlaybackGroup(-5)
+    expect(shifted.ok).toBe(true)
+    expect(shifted.actualDelta).toBeCloseTo(-5, 1)
+    expect(session.autoSync.autoApplyAuthorized).toBe(true)
+
+    // Attempting to rewind past buffer start reports edge-clamped without claiming success.
+    primeMediaElement(engine.element('official'), { duration: 600, currentTime: 0, seekableStart: 0, seekableEnd: 600 })
+    const clamped = await session.shiftPlaybackGroup(-5)
+    expect(clamped.ok).toBe(false)
+    expect(clamped.reason).toBe('edge-clamped')
+    expect(session.autoSync.autoApplyAuthorized).toBe(true)
   })
 })

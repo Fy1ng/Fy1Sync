@@ -51,6 +51,7 @@ export class PeerSyncService {
   private error: string | null = null
   private handshakePromise: Promise<PeerSyncTransportStatus> | null = null
   private settleHandshake: ((status: PeerSyncTransportStatus) => void) | null = null
+  private intentionalDisconnect = false
   private disposed = false
 
   constructor(options: PeerSyncServiceOptions) {
@@ -79,6 +80,7 @@ export class PeerSyncService {
     if (this.state === 'connected' && this.socket) return Promise.resolve(this.status())
     if (this.handshakePromise) return this.handshakePromise
 
+    this.intentionalDisconnect = false
     this.closeSocketSilent()
     this.setStatus('connecting', null)
 
@@ -161,8 +163,16 @@ export class PeerSyncService {
         if (event.code === SYNC_CLOSE_PROTOCOL_UNSUPPORTED) {
           this.setStatus('incompatible', '好友对时协议已升级，请更新 Fy1Sync 后再试')
         } else if (this.state !== 'incompatible' && this.state !== 'disconnected') {
-          const message = event.wasClean ? null : (event.reason || '与好友对时服务断开连接')
-          this.setStatus(event.wasClean ? 'disconnected' : 'error', message)
+          if (this.intentionalDisconnect) {
+            this.setStatus('disconnected', null)
+          } else if (event.code === 1000 && event.reason === 'replaced') {
+            this.setStatus('disconnected', '已在另一处重新连接')
+          } else {
+            // Unsolicited remote closes (including 1001/1012 restarts or unexpected clean closes)
+            // must surface as 'error' so active rooms automatically reconnect.
+            const message = event.reason || '与好友对时服务断开连接'
+            this.setStatus('error', message)
+          }
         }
         finish()
       })
@@ -189,6 +199,7 @@ export class PeerSyncService {
   }
 
   disconnect(): { disconnected: true } {
+    this.intentionalDisconnect = true
     this.closeSocketSilent()
     if (this.state !== 'disconnected') {
       this.setStatus('disconnected', null)
@@ -198,6 +209,7 @@ export class PeerSyncService {
   }
 
   dispose(): void {
+    this.intentionalDisconnect = true
     this.disposed = true
     this.closeSocketSilent()
     this.settleHandshake?.(this.status())

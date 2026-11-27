@@ -6,7 +6,7 @@
  * Accuracy target: <= 0.5s (aligned threshold).
  */
 
-import { fitMapping } from './frameHashCore.mjs'
+import { fitMapping, median } from './frameHashCore.mjs'
 import type {
   PeerAnchorPayload,
   PeerRoomMappingPayload,
@@ -20,6 +20,9 @@ export const PEER_MAX_PAUSE_WAIT_SECONDS = 45
 export const PEER_DRIFT_RECHECK_THRESHOLD_SECONDS = 0.4
 export const PEER_FOLLOW_MAX_RATE_ERROR_SECONDS = 3.0
 export const PEER_FOLLOW_MIN_FORWARD_BUFFER_SECONDS = 0.6
+/** Reject matches whose unconstrained free slope diverges wildly from nominal 1.0x live playback. */
+export const PEER_MAX_FREE_SLOPE_DEVIATION = 0.08
+const PEER_TRANSLATION_INLIER_FLOOR_SECONDS = 0.25
 
 export type PeerFollowDecision =
   | { kind: 'idle'; rate: 1 }
@@ -86,7 +89,9 @@ export interface RoomSyncSummary {
   referenceContentTime: number | null
   slowestMemberId: string | null
   slowestContentTime: number | null
-  /** Minimum forward margin across active calibrated members; enables collective catch-up. */
+  /** Shared safe maximum content time reachable by every active calibrated member without stalling. */
+  commonMaxContentTime: number | null
+  /** Shared advance headroom relative to `referenceContentTime` after deducting per-member lag. */
   commonForwardMarginSec: number
   canAdvanceAll: boolean
   members: MemberSyncEvaluation[]
@@ -117,14 +122,10 @@ export function createRootMapping(mediaTimelineEpoch: string, nowMs: number, rev
  * Compose local media timeline A onto room content clock C using matched pairs
  * between local media A (`pair.a`) and calibrated peer B (`pair.b`).
  *
- * `fitMapping` yields: m_A = originA + slope_AB * (m_B - originB).
- * Given peer B's room mapping: C(m_B) = originC_B + slope_B * (m_B - originM_B),
- * solving for C(m_A) yields:
- *   C(m_A) = originC_A + slope_A * (m_A - originM_A)
- * where:
- *   originM_A = originA
- *   originC_A = originC_B + slope_B * (originB - originM_B)
- *   slope_A   = slope_B / slope_AB
+ * Same-match live broadcasts share nominal playback speed (`slope = 1.0`). Short-window
+ * free linear regression amplifies ~5fps quantization jitter into ±1-3s/min phantom drift,
+ * so we fix `slope = 1.0`, robustly estimate pure translation (`a - b`) with MAD inlier
+ * filtering, and use unconstrained free-slope deviation strictly as an outlier rejection check.
  */
 export function composePeerMappingFromPairs(
   pairs: { a: number; b: number }[],
@@ -133,15 +134,31 @@ export function composePeerMappingFromPairs(
   nowMs: number,
   nextRevision: number,
 ): LocalPeerMapping {
-  const fitted = fitMapping(pairs, { epoch: localEpoch })
-  const slopeAB = Number.isFinite(fitted.slope) && fitted.slope > 0.5 && fitted.slope < 2 ? fitted.slope : 1
-  const slopeA = peerMapping.slope / slopeAB
-  const originCA = peerMapping.originC + peerMapping.slope * (fitted.originB - peerMapping.originM)
+  const finitePairs = pairs.filter(p => Number.isFinite(p.a) && Number.isFinite(p.b))
+  if (finitePairs.length < 8) throw new Error('insufficient mapping evidence')
+
+  const rawDeltas = finitePairs.map(p => p.a - p.b)
+  const coarseDelta = median(rawDeltas)
+  const mad = median(rawDeltas.map(d => Math.abs(d - coarseDelta)))
+  const inlierTolerance = Math.max(PEER_TRANSLATION_INLIER_FLOOR_SECONDS, mad * 3)
+  const inliers = finitePairs.filter(p => Math.abs((p.a - p.b) - coarseDelta) <= inlierTolerance)
+  if (inliers.length < 8) throw new Error('insufficient mapping evidence')
+
+  // Use unconstrained slope solely as an outlier/rate-mismatch detector, never as an extrapolation multiplier.
+  const fitted = fitMapping(inliers, { epoch: localEpoch })
+  if (fitted.driftEstimated && (!Number.isFinite(fitted.slope) || Math.abs(fitted.slope - 1) > PEER_MAX_FREE_SLOPE_DEVIATION)) {
+    throw new Error('inconsistent peer playback rate')
+  }
+
+  const delta = median(inliers.map(p => p.a - p.b))
+  const originB = median(inliers.map(p => p.b))
+  const originA = originB + delta
+  const originCA = peerMapping.originC + peerMapping.slope * (originB - peerMapping.originM)
   return {
     mediaTimelineEpoch: localEpoch,
-    originM: fitted.originA,
+    originM: originA,
     originC: originCA,
-    slope: slopeA,
+    slope: 1,
     mappingRevision: nextRevision,
     source: 'fingerprint',
     updatedAtMs: nowMs,
@@ -240,7 +257,7 @@ export function evaluateRoomSync(
 
   let slowestMemberId: string | null = null
   let slowestContentTime: number | null = null
-  let commonForward = Infinity
+  let commonMaxReachable = Infinity
   let activePlayingCount = 0
 
   const evaluations: MemberSyncEvaluation[] = members.map(member => {
@@ -303,7 +320,9 @@ export function evaluateRoomSync(
         slowestContentTime = pos.contentTime
         slowestMemberId = member.memberId
       }
-      commonForward = Math.min(commonForward, forwardMarginSec)
+      const memberSlope = Math.abs(anchor.mapping.slope) || 1
+      const maxReachableC = pos.contentTime + forwardMarginSec * memberSlope
+      commonMaxReachable = Math.min(commonMaxReachable, maxReachableC)
     }
 
     let status: MemberSyncEvaluation['status']
@@ -325,12 +344,17 @@ export function evaluateRoomSync(
     }
   })
 
-  const commonForwardMarginSec = activePlayingCount > 0 && Number.isFinite(commonForward) ? commonForward : 0
+  const commonMaxContentTime = activePlayingCount > 0 && Number.isFinite(commonMaxReachable)
+    ? commonMaxReachable : null
+  const commonForwardMarginSec = commonMaxContentTime !== null && referenceContentTime !== null
+    ? Math.max(0, commonMaxContentTime - referenceContentTime)
+    : 0
   return {
     referenceMemberId,
     referenceContentTime,
     slowestMemberId,
     slowestContentTime,
+    commonMaxContentTime,
     commonForwardMarginSec,
     canAdvanceAll: activePlayingCount >= 2 && commonForwardMarginSec >= PEER_MIN_ADVANCE_ALL_SECONDS,
     members: evaluations,

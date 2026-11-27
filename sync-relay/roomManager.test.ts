@@ -108,4 +108,42 @@ describe('RoomManager', () => {
     expect(swept.destroyed).toContain(host.value.roomCode)
     expect(manager.roomCount).toBe(0)
   })
+
+  it('rate-limits failed join_room attempts per rateKey to block room code enumeration and sweeps buckets', () => {
+    let clock = 50_000
+    const manager = new RoomManager({
+      now: () => clock,
+      joinFailRateWindowMs: 10_000,
+      maxJoinFailuresPerWindow: 3,
+      maxRateLimitBuckets: 4,
+    })
+
+    for (let i = 0; i < 3; i++) {
+      const miss = manager.joinRoom('234567', 'Probe', undefined, 'attacker-key')
+      expect(miss.ok).toBe(false)
+      if (!miss.ok) expect(miss.code).toBe('room-not-found')
+    }
+    const blocked = manager.joinRoom('234567', 'Probe', undefined, 'attacker-key')
+    expect(blocked).toEqual({ ok: false, code: 'rate-limited', message: '尝试加入房间过于频繁，请稍后再试' })
+
+    // Different rateKey is unaffected.
+    const other = manager.joinRoom('234567', 'Other', undefined, 'benign-key')
+    expect(other.ok).toBe(false)
+    if (!other.ok) expect(other.code).toBe('room-not-found')
+
+    // After window expires and sweep runs, rate limit clears cleanly.
+    clock += 10_001
+    manager.sweep()
+    const afterWindow = manager.joinRoom('234567', 'Probe', undefined, 'attacker-key')
+    expect(afterWindow.ok).toBe(false)
+    if (!afterWindow.ok) expect(afterWindow.code).toBe('room-not-found')
+  })
+
+  it('verifies matchesMemberToken for in-place same-socket reconnects', () => {
+    const manager = new RoomManager()
+    const created = manager.createRoom('Solo', 'k1')
+    if (!created.ok) throw new Error('expected room')
+    expect(manager.matchesMemberToken(created.value.roomCode, created.value.memberId, created.value.reconnectToken)).toBe(true)
+    expect(manager.matchesMemberToken(created.value.roomCode, created.value.memberId, 'wrong-token')).toBe(false)
+  })
 })

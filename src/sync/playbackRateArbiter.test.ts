@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { SourceRole } from '../core/types'
-import { PlaybackRateArbiter } from './playbackRateArbiter'
+import { PlaybackRateArbiter, RATE_ARBITER_PRIORITY_ORDER } from './playbackRateArbiter'
 
 describe('PlaybackRateArbiter', () => {
   it('composes peerGroupRate and localNudge multiplicatively without clobbering on release', () => {
@@ -35,9 +35,31 @@ describe('PlaybackRateArbiter', () => {
 
     arbiter.setLiveCatchup(['official', 'commentary'], 1.25)
     expect(applied).toEqual({ official: 1.25, commentary: 1.25 })
+    expect(arbiter.isLiveCatchupActive()).toBe(true)
+    expect(arbiter.activePriority('official')).toBe('live-catchup')
 
     arbiter.clearLiveCatchup()
     expect(applied).toEqual({ official: 1.03, commentary: 1.03 })
+    expect(arbiter.isLiveCatchupActive()).toBe(false)
+    expect(arbiter.activePriority('official')).toBe('peer-follow')
+  })
+
+  it('supports per-role collaborative live-catchup priority slots without clobbering the peer role', () => {
+    expect(RATE_ARBITER_PRIORITY_ORDER).toEqual(['live-catchup', 'peer-follow', 'local-nudge'])
+    const applied: Record<SourceRole, number> = { official: 1, commentary: 1 }
+    const arbiter = new PlaybackRateArbiter((role, rate) => { applied[role] = rate })
+
+    arbiter.setPeerGroupRate(0.98)
+    arbiter.setRoleLiveCatchup('official', 1.25)
+    expect(applied).toEqual({ official: 1.25, commentary: 0.98 })
+    expect(arbiter.isLiveCatchupActive('official')).toBe(true)
+    expect(arbiter.isLiveCatchupActive('commentary')).toBe(false)
+    expect(arbiter.snapshot().activePriority).toEqual({ official: 'live-catchup', commentary: 'peer-follow' })
+
+    // Releasing only official's live-catchup restores official to peerGroupRate without touching commentary.
+    arbiter.clearLiveCatchup('official')
+    expect(applied).toEqual({ official: 0.98, commentary: 0.98 })
+    expect(arbiter.isLiveCatchupActive()).toBe(false)
   })
 
   it('clamps extreme combined multipliers safely within [0.92, 1.08]', () => {

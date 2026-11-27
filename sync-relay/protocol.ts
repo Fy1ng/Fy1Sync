@@ -20,7 +20,7 @@ export const MAX_NICKNAME_LENGTH = 24
 export const MAX_EPOCH_LENGTH = 96
 export const MAX_ID_LENGTH = 64
 export const MAX_FINGERPRINT_BASE64_LENGTH = 220_000
-/** 256 KiB hard frame cap; fits an on-demand ~5fps 20s quantized 64x36 window safely. */
+/** 256 KiB hard frame cap; fits an on-demand adaptive 45-60s quantized 64x36 window safely. */
 export const MAX_WS_MESSAGE_BYTES = 262_144
 
 export type SyncErrorCode =
@@ -282,7 +282,7 @@ export function parseClientMessage(raw: unknown): ClientToServerMessage | null {
     }
     case 'request_fingerprint': {
       if (!safeId(raw.requestId) || !safeId(raw.targetMemberId)) return null
-      const maxSeconds = raw.maxSeconds === undefined ? 12
+      const maxSeconds = raw.maxSeconds === undefined ? 60
         : finite(raw.maxSeconds, 5, 75) ? raw.maxSeconds : null
       if (maxSeconds === null) return null
       return { type: 'request_fingerprint', requestId: raw.requestId, targetMemberId: raw.targetMemberId, maxSeconds }

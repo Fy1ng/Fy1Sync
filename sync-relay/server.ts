@@ -26,17 +26,25 @@ export interface SyncRelayServerOptions extends RoomManagerOptions {
   pingIntervalMs?: number
   maxMessagesPerSecond?: number
   maxConnections?: number
+  maxConnectionsPerIp?: number
+  helloTimeoutMs?: number
+  maxSocketBufferedBytes?: number
+  /** Only read X-Forwarded-For / X-Real-IP when explicitly deployed behind a trusted reverse proxy. */
+  trustProxy?: boolean
 }
 
 interface ClientSession {
   socket: WebSocket
   rateKey: string
+  connectedAt: number
+  helloTimer: ReturnType<typeof setTimeout> | null
   helloDone: boolean
   roomCode: string | null
   memberId: string | null
   alive: boolean
   rateWindowSec: number
   rateWindowCount: number
+  disconnected: boolean
 }
 
 export class SyncRelayServer {
@@ -46,11 +54,16 @@ export class SyncRelayServer {
   private readonly pingIntervalMs: number
   private readonly maxMessagesPerSecond: number
   private readonly maxConnections: number
+  private readonly maxConnectionsPerIp: number
+  private readonly helloTimeoutMs: number
+  private readonly maxSocketBufferedBytes: number
+  private readonly trustProxy: boolean
   private readonly salt = Math.random().toString(36).slice(2)
 
   private readonly httpServer: Server
   private readonly wss: WebSocketServer
   private readonly sessions = new Set<ClientSession>()
+  private readonly connectionsByRateKey = new Map<string, number>()
   private readonly roomSessions = new Map<string, Set<ClientSession>>()
   private readonly memberSockets = new Map<string, ClientSession>()
   private sweepTimer: ReturnType<typeof setInterval> | null = null
@@ -64,6 +77,10 @@ export class SyncRelayServer {
     this.pingIntervalMs = options.pingIntervalMs ?? 25_000
     this.maxMessagesPerSecond = options.maxMessagesPerSecond ?? 30
     this.maxConnections = options.maxConnections ?? 8_000
+    this.maxConnectionsPerIp = options.maxConnectionsPerIp ?? 16
+    this.helloTimeoutMs = options.helloTimeoutMs ?? 10_000
+    this.maxSocketBufferedBytes = options.maxSocketBufferedBytes ?? 512 * 1024
+    this.trustProxy = options.trustProxy ?? false
 
     this.httpServer = createServer((req, res) => this.handleHttp(req, res))
     this.httpServer.headersTimeout = 10_000
@@ -88,8 +105,20 @@ export class SyncRelayServer {
         socket.destroy()
         return
       }
+      const rateKey = this.hashRateKey(req)
+      if ((this.connectionsByRateKey.get(rateKey) ?? 0) >= this.maxConnectionsPerIp) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      this.incrementIpCount(rateKey)
+      let handedOff = false
+      socket.once('close', () => {
+        if (!handedOff) this.decrementIpCount(rateKey)
+      })
       this.wss.handleUpgrade(req, socket, head, ws => {
-        this.onConnection(ws, req)
+        handedOff = true
+        this.onConnection(ws, rateKey)
       })
     })
   }
@@ -129,9 +158,12 @@ export class SyncRelayServer {
     if (this.sweepTimer) { clearInterval(this.sweepTimer); this.sweepTimer = null }
     if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null }
     for (const session of [...this.sessions]) {
+      if (session.helloTimer) { clearTimeout(session.helloTimer); session.helloTimer = null }
+      session.disconnected = true
       try { session.socket.terminate() } catch { /* ignore */ }
     }
     this.sessions.clear()
+    this.connectionsByRateKey.clear()
     this.roomSessions.clear()
     this.memberSockets.clear()
     await new Promise<void>(resolve => this.wss.close(() => resolve()))
@@ -181,26 +213,61 @@ export class SyncRelayServer {
     }
   }
 
+  private resolveClientAddress(req: IncomingMessage): string {
+    const remote = req.socket.remoteAddress || 'unknown'
+    if (!this.trustProxy) return remote
+    // Behind a single trusted reverse proxy, use the rightmost X-Forwarded-For entry added by the proxy
+    // (ignoring spoofed client prefixes) or fall back to X-Real-IP.
+    const xff = req.headers['x-forwarded-for']
+    const xffRaw = Array.isArray(xff) ? xff.join(',') : xff
+    if (typeof xffRaw === 'string' && xffRaw.trim()) {
+      const parts = xffRaw.split(',').map(part => part.trim()).filter(Boolean)
+      if (parts.length > 0) return parts[parts.length - 1]!
+    }
+    const realIp = req.headers['x-real-ip']
+    if (typeof realIp === 'string' && realIp.trim()) return realIp.trim()
+    return remote
+  }
+
   private hashRateKey(req: IncomingMessage): string {
     // Hash ephemeral remote address with per-process random salt; never stored or logged in clear.
-    const forwarded = typeof req.headers['x-forwarded-for'] === 'string'
-      ? req.headers['x-forwarded-for'].split(',')[0]?.trim() : ''
-    const raw = forwarded || req.socket.remoteAddress || 'unknown'
+    const raw = this.resolveClientAddress(req)
     return createHash('sha256').update(this.salt).update(':').update(raw).digest('hex').slice(0, 16)
   }
 
-  private onConnection(socket: WebSocket, req: IncomingMessage): void {
+  private incrementIpCount(rateKey: string): void {
+    this.connectionsByRateKey.set(rateKey, (this.connectionsByRateKey.get(rateKey) ?? 0) + 1)
+  }
+
+  private decrementIpCount(rateKey: string): void {
+    const next = (this.connectionsByRateKey.get(rateKey) ?? 0) - 1
+    if (next <= 0) this.connectionsByRateKey.delete(rateKey)
+    else this.connectionsByRateKey.set(rateKey, next)
+  }
+
+  private onConnection(socket: WebSocket, rateKey: string): void {
     const session: ClientSession = {
       socket,
-      rateKey: this.hashRateKey(req),
+      rateKey,
+      connectedAt: this.now(),
+      helloTimer: null,
       helloDone: false,
       roomCode: null,
       memberId: null,
       alive: true,
       rateWindowSec: 0,
       rateWindowCount: 0,
+      disconnected: false,
     }
     this.sessions.add(session)
+
+    if (this.helloTimeoutMs > 0) {
+      session.helloTimer = setTimeout(() => {
+        session.helloTimer = null
+        this.expireUnauthenticatedSession(session)
+      }, this.helloTimeoutMs)
+      session.helloTimer.unref?.()
+    }
 
     socket.on('pong', () => { session.alive = true })
     socket.on('message', (data, isBinary) => {
@@ -212,6 +279,14 @@ export class SyncRelayServer {
     })
     socket.on('close', () => this.onDisconnect(session))
     socket.on('error', () => { /* close event follows */ })
+  }
+
+  private expireUnauthenticatedSession(session: ClientSession): void {
+    if (session.helloDone || session.disconnected) return
+    this.send(session.socket, { type: 'error', code: 'hello-required', message: '协议握手超时' })
+    try { session.socket.close(1008, 'hello-timeout') } catch {
+      try { session.socket.terminate() } catch { /* ignore */ }
+    }
   }
 
   private handleRawMessage(session: ClientSession, data: RawData): void {
@@ -257,6 +332,7 @@ export class SyncRelayServer {
         return
       }
       session.helloDone = true
+      if (session.helloTimer) { clearTimeout(session.helloTimer); session.helloTimer = null }
       this.send(session.socket, {
         type: 'welcome',
         protocolVersion: SYNC_PROTOCOL_VERSION,
@@ -277,12 +353,12 @@ export class SyncRelayServer {
         this.send(session.socket, { type: 'clock_pong', seq: msg.seq, serverNowMs: this.now() })
         return
       case 'create_room': {
-        this.detachFromCurrentRoom(session, true)
         const result = this.manager.createRoom(msg.nickname, session.rateKey)
         if (!result.ok) {
           this.send(session.socket, { type: 'error', code: result.code, message: result.message })
           return
         }
+        this.detachFromCurrentRoom(session, true)
         const { roomCode, memberId, reconnectToken, state } = result.value
         this.attachToRoom(session, roomCode, memberId)
         this.send(session.socket, {
@@ -297,11 +373,24 @@ export class SyncRelayServer {
         return
       }
       case 'join_room': {
-        this.detachFromCurrentRoom(session, true)
-        const result = this.manager.joinRoom(msg.roomCode, msg.nickname, msg.reconnectToken)
+        const sameMemberReconnect = Boolean(
+          session.roomCode === msg.roomCode
+          && session.memberId
+          && msg.reconnectToken
+          && this.manager.matchesMemberToken(session.roomCode, session.memberId, msg.reconnectToken),
+        )
+        const switchingRoom = Boolean(session.roomCode && session.roomCode !== msg.roomCode)
+        // Rejoining the same room with a new identity (no matching reconnectToken) must free the old slot first.
+        if (session.roomCode === msg.roomCode && !sameMemberReconnect) {
+          this.detachFromCurrentRoom(session, true)
+        }
+        const result = this.manager.joinRoom(msg.roomCode, msg.nickname, msg.reconnectToken, session.rateKey)
         if (!result.ok) {
           this.send(session.socket, { type: 'error', code: result.code, message: result.message })
           return
+        }
+        if (switchingRoom) {
+          this.detachFromCurrentRoom(session, true)
         }
         const { roomCode, memberId, reconnectToken, state } = result.value
         const prev = this.memberSockets.get(this.memberKey(roomCode, memberId))
@@ -378,7 +467,7 @@ export class SyncRelayServer {
           type: 'fingerprint_request',
           requestId: msg.requestId,
           fromMemberId: session.memberId,
-          maxSeconds: msg.maxSeconds ?? 25,
+          maxSeconds: msg.maxSeconds ?? 60,
         })
         return
       }
@@ -386,6 +475,7 @@ export class SyncRelayServer {
         if (!session.roomCode || !session.memberId) return
         const recipient = this.memberSockets.get(this.memberKey(session.roomCode, msg.toMemberId))
         if (!recipient || recipient.socket.readyState !== WebSocket.OPEN) return
+        // Enforce strict send backpressure before forwarding large fingerprint payloads.
         this.send(recipient.socket, {
           type: 'fingerprint_response',
           requestId: msg.requestId,
@@ -439,7 +529,11 @@ export class SyncRelayServer {
   }
 
   private onDisconnect(session: ClientSession): void {
+    if (session.disconnected) return
+    session.disconnected = true
+    if (session.helloTimer) { clearTimeout(session.helloTimer); session.helloTimer = null }
     this.sessions.delete(session)
+    this.decrementIpCount(session.rateKey)
     this.detachFromCurrentRoom(session, false)
   }
 
@@ -480,7 +574,16 @@ export class SyncRelayServer {
   }
 
   private runSweep(): void {
-    const { updated, destroyed } = this.manager.sweep()
+    const now = this.now()
+    if (this.helloTimeoutMs > 0) {
+      for (const session of [...this.sessions]) {
+        if (!session.helloDone && now - session.connectedAt >= this.helloTimeoutMs) {
+          if (session.helloTimer) { clearTimeout(session.helloTimer); session.helloTimer = null }
+          this.expireUnauthenticatedSession(session)
+        }
+      }
+    }
+    const { updated, destroyed } = this.manager.sweep(now)
     for (const code of destroyed) this.roomSessions.delete(code)
     for (const state of updated) {
       this.broadcastRoomState(state)
@@ -512,18 +615,37 @@ export class SyncRelayServer {
     const bucket = this.roomSessions.get(roomCode)
     if (!bucket || bucket.size === 0) return
     const encoded = JSON.stringify(message)
-    for (const session of bucket) {
+    const byteLength = Buffer.byteLength(encoded, 'utf8')
+    for (const session of [...bucket]) {
       if (!session.memberId) continue
       if (excludeMemberId && session.memberId === excludeMemberId) continue
-      if (session.socket.readyState === WebSocket.OPEN) {
-        try { session.socket.send(encoded) } catch { /* ignore */ }
-      }
+      this.sendEncoded(session.socket, encoded, byteLength)
     }
   }
 
-  private send(socket: WebSocket, message: ServerToClientMessage): void {
-    if (socket.readyState !== WebSocket.OPEN) return
-    try { socket.send(JSON.stringify(message)) } catch { /* ignore */ }
+  private send(socket: WebSocket, message: ServerToClientMessage): boolean {
+    if (socket.readyState !== WebSocket.OPEN) return false
+    const encoded = JSON.stringify(message)
+    return this.sendEncoded(socket, encoded, Buffer.byteLength(encoded, 'utf8'))
+  }
+
+  private sendEncoded(socket: WebSocket, encoded: string, byteLength: number): boolean {
+    if (socket.readyState !== WebSocket.OPEN) return false
+    const buffered = socket.bufferedAmount
+    if (buffered >= this.maxSocketBufferedBytes) {
+      // Slow or malicious consumer backed up past safety limit: terminate immediately to prevent heap OOM.
+      try { socket.terminate() } catch { /* ignore */ }
+      return false
+    }
+    if (buffered > 0 && buffered + byteLength > this.maxSocketBufferedBytes) {
+      return false
+    }
+    try {
+      socket.send(encoded)
+      return true
+    } catch {
+      return false
+    }
   }
 
   private memberKey(roomCode: string, memberId: string): string {

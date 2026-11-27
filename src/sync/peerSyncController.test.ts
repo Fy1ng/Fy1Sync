@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MediaEngine } from '../media/mediaEngine'
 import { primeMediaElement } from '../test/setup'
 import type { MediaDescriptor } from '../core/types'
@@ -329,5 +329,345 @@ describe('PeerSyncController two-peer workflow', () => {
     expect(ctrlB.snapshot.activeFollowRate).toBe(1)
     expect(engineB.element('official').playbackRate).toBe(1)
     expect(engineB.element('commentary').playbackRate).toBe(1)
+  })
+
+  it('guards anchors until NTP calibration completes, deduplicates calibration bursts, and requests a 60s fingerprint window', async () => {
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage() })
+    cleanup.push(() => session.dispose())
+    await session.loadSource('official', descriptor('官方'))
+    primeMediaElement(engine.element('official'), { duration: 600, currentTime: 120, seekableStart: 0, seekableEnd: 600 })
+    await session.setPlaying(true)
+
+    const listeners = new Set<(event: FeatureEvent) => void>()
+    const sent: ClientToServerMessage[] = []
+    let disconnectCount = 0
+    const emit = (data: FeatureEvent['data']) => {
+      for (const l of listeners) l({ topic: 'peer-sync', data })
+    }
+
+    const transport: PeerSyncApiTransport = {
+      connect: async () => {
+        const status = { state: 'connected' as const, endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: 1, error: null }
+        emit({ kind: 'status', status })
+        emit({ kind: 'message', message: { type: 'welcome', protocolVersion: 1, serverNowMs: 9_000_000 } })
+        return { ok: true, value: status }
+      },
+      send: async msg => {
+        sent.push(msg)
+        if (msg.type === 'create_room') {
+          emit({
+            kind: 'message',
+            message: {
+              type: 'room_joined',
+              roomCode: '234567',
+              memberId: 'm-host',
+              reconnectToken: 'tok-host',
+              hostId: 'm-host',
+              roomRevision: 1,
+              members: [{ memberId: 'm-host', nickname: '房主', joinedAt: 1, connected: true, anchor: null }],
+            },
+          })
+        }
+        return { ok: true, value: { sent: true } }
+      },
+      disconnect: async () => {
+        disconnectCount++
+        return { ok: true, value: { disconnected: true } }
+      },
+      subscribe: listener => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    }
+
+    const ctrl = new PeerSyncController(session, { transport, perfNow: () => 1_000 })
+    cleanup.push(() => ctrl.dispose())
+
+    await ctrl.createRoom('房主')
+    // Only ONE calibration ping burst should be started on connect (not doubled by welcome + ensureConnected).
+    const initialPings = sent.filter(m => m.type === 'clock_ping')
+    expect(initialPings).toHaveLength(1)
+
+    // Before clock_pong arrives, no skewed Date.now() anchor_update may be published.
+    expect(sent.some(m => m.type === 'anchor_update')).toBe(false)
+
+    // Deliver the first clock_pong -> calibrated NTP server clock flushes pending anchor_update immediately!
+    const pingSeq = (initialPings[0] as Extract<ClientToServerMessage, { type: 'clock_ping' }>).seq
+    emit({ kind: 'message', message: { type: 'clock_pong', seq: pingSeq, serverNowMs: 9_000_050 } })
+    await Promise.resolve()
+
+    const anchors = sent.filter((m): m is Extract<ClientToServerMessage, { type: 'anchor_update' }> => m.type === 'anchor_update')
+    expect(anchors.length).toBeGreaterThanOrEqual(1)
+    expect(Math.abs(anchors[0]!.anchor.srvWallMs - 9_000_050)).toBeLessThan(20)
+
+    // Add a calibrated peer and trigger fingerprint recheck -> requests a 60s window.
+    emit({
+      kind: 'message',
+      message: {
+        type: 'room_state',
+        roomCode: '234567',
+        hostId: 'm-host',
+        roomRevision: 2,
+        members: [
+          { memberId: 'm-host', nickname: '房主', joinedAt: 1, connected: true, anchor: anchors[0]!.anchor },
+          {
+            memberId: 'm-peer',
+            nickname: '队友',
+            joinedAt: 2,
+            connected: true,
+            anchor: { ...anchors[0]!.anchor, mediaTime: 100 },
+          },
+        ],
+      },
+    })
+    await ctrl.recheckFingerprint()
+    const fpReq = sent.find((m): m is Extract<ClientToServerMessage, { type: 'request_fingerprint' }> => m.type === 'request_fingerprint')
+    expect(fpReq?.maxSeconds).toBe(60)
+
+    // Disposing an active connected controller notifies the main process to close the WebSocket.
+    ctrl.dispose()
+    expect(disconnectCount).toBe(1)
+  })
+
+  it('protects host authoritative mapping from non-host manual_mark, avoids originC mutation on edge failure, and clears dead room on room-not-found', async () => {
+    const hub = new InMemoryRelayHub()
+    const engineHost = new MediaEngine()
+    const engineGuest = new MediaEngine()
+    const sessionHost = new Session({ engine: engineHost, storage: memoryStorage(), now: () => hub.now() })
+    const sessionGuest = new Session({ engine: engineGuest, storage: memoryStorage(), now: () => hub.now() })
+    cleanup.push(() => sessionHost.dispose(), () => sessionGuest.dispose())
+
+    await sessionHost.loadSource('official', descriptor('官方Host'))
+    await sessionGuest.loadSource('official', descriptor('官方Guest'))
+    primeMediaElement(engineHost.element('official'), { duration: 600, currentTime: 0, seekableStart: 0, seekableEnd: 600 })
+    primeMediaElement(engineGuest.element('official'), { duration: 600, currentTime: 250, seekableStart: 0, seekableEnd: 600 })
+    await sessionHost.setPlaying(true)
+    await sessionGuest.setPlaying(true)
+
+    const ctrlHost = new PeerSyncController(sessionHost, { transport: hub.createTransport('H'), perfNow: () => 5_000 })
+    const ctrlGuest = new PeerSyncController(sessionGuest, { transport: hub.createTransport('G'), perfNow: () => 5_000 })
+    cleanup.push(() => ctrlHost.dispose(), () => ctrlGuest.dispose())
+
+    await ctrlHost.createRoom('房主')
+    const code = ctrlHost.snapshot.roomCode!
+    await ctrlGuest.joinRoom(code, '访客')
+
+    // Record host's root mapping before any nudge or manual_mark.
+    const hostAnchorBefore = ctrlHost.snapshot.summary.members.find(m => m.isSelf)
+    expect(hostAnchorBefore?.contentTime).toBeCloseTo(0, 1)
+
+    // Nudge backward at mediaTime=0 (buffer start edge) -> must NOT corrupt originC!
+    await ctrlHost.nudgeRelative(-0.5)
+    expect(ctrlHost.snapshot.statusText).toContain('起点')
+    const hostAnchorAfterNudge = ctrlHost.snapshot.summary.members.find(m => m.isSelf)
+    expect(hostAnchorAfterNudge?.contentTime).toBeCloseTo(0, 1)
+
+    // Calibrate guest first, then guest sends a bogus manual_mark while host also taps manual_mark:
+    // Host's authoritative root mapping MUST remain untouched!
+    primeMediaElement(engineHost.element('official'), { duration: 600, currentTime: 100, seekableStart: 0, seekableEnd: 600 })
+    await ctrlHost.publishAnchorNow()
+    await ctrlHost.sendManualMark()
+    await ctrlGuest.sendManualMark()
+    expect(ctrlGuest.snapshot.calibrated).toBe(true)
+
+    // Now guest moves to a wildly different time and taps manual_mark, then host taps manual_mark.
+    primeMediaElement(engineGuest.element('official'), { duration: 600, currentTime: 400, seekableStart: 0, seekableEnd: 600 })
+    await ctrlGuest.sendManualMark()
+    await ctrlHost.sendManualMark()
+    // Host contentTime at mediaTime=100 must STILL be 100 (root mapping untouched, NOT overwritten to 250!).
+    expect(ctrlHost.snapshot.summary.members.find(m => m.isSelf)?.contentTime).toBeCloseTo(100, 1)
+
+    // Simulate relay restart wiping the room and returning room-not-found on reconnect:
+    const listeners = new Set<(event: FeatureEvent) => void>()
+    const deadTransport: PeerSyncApiTransport = {
+      connect: async () => {
+        const status = { state: 'connected' as const, endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: 1, error: null }
+        for (const l of listeners) l({ topic: 'peer-sync', data: { kind: 'status', status } })
+        for (const l of listeners) l({ topic: 'peer-sync', data: { kind: 'message', message: { type: 'welcome', protocolVersion: 1, serverNowMs: 100_000 } } })
+        return { ok: true, value: status }
+      },
+      send: async msg => {
+        if (msg.type === 'clock_ping') {
+          for (const l of listeners) l({ topic: 'peer-sync', data: { kind: 'message', message: { type: 'clock_pong', seq: msg.seq, serverNowMs: 100_000 } } })
+        } else if (msg.type === 'create_room') {
+          for (const l of listeners) {
+            l({
+              topic: 'peer-sync',
+              data: {
+                kind: 'message',
+                message: {
+                  type: 'room_joined',
+                  roomCode: '777888',
+                  memberId: 'm1',
+                  reconnectToken: 'tok1',
+                  hostId: 'm1',
+                  roomRevision: 1,
+                  members: [{ memberId: 'm1', nickname: '房主', joinedAt: 1, connected: true, anchor: null }],
+                },
+              },
+            })
+          }
+        }
+        return { ok: true, value: { sent: true } }
+      },
+      disconnect: async () => ({ ok: true, value: { disconnected: true } }),
+      subscribe: l => { listeners.add(l); return () => listeners.delete(l) },
+    }
+    const ctrlZombie = new PeerSyncController(sessionHost, { transport: deadTransport, perfNow: () => 5_000 })
+    cleanup.push(() => ctrlZombie.dispose())
+    await ctrlZombie.createRoom('房主')
+    expect(ctrlZombie.snapshot.inRoom).toBe(true)
+
+    // Server replies room-not-found after restart -> local dead room state is wiped cleanly.
+    for (const l of listeners) {
+      l({
+        topic: 'peer-sync',
+        data: { kind: 'message', message: { type: 'error', code: 'room-not-found', message: '房间不存在或已过期' } },
+      })
+    }
+    expect(ctrlZombie.snapshot.inRoom).toBe(false)
+    expect(ctrlZombie.snapshot.roomCode).toBeNull()
+    expect(ctrlZombie.snapshot.error).toContain('房间不存在')
+  })
+
+  it('yields peer auto-follow while live-catchup holds priority on PlaybackRateArbiter', async () => {
+    const hub = new InMemoryRelayHub()
+    const engineA = new MediaEngine()
+    const engineB = new MediaEngine()
+    const sessionA = new Session({ engine: engineA, storage: memoryStorage(), now: () => hub.now() })
+    const sessionB = new Session({ engine: engineB, storage: memoryStorage(), now: () => hub.now() })
+    cleanup.push(() => sessionA.dispose(), () => sessionB.dispose())
+
+    await sessionA.loadSource('official', descriptor('A'))
+    await sessionB.loadSource('official', descriptor('B'))
+    primeMediaElement(engineA.element('official'), { duration: 600, currentTime: 100, seekableStart: 0, seekableEnd: 600 })
+    primeMediaElement(engineB.element('official'), { duration: 600, currentTime: 201.5, seekableStart: 0, seekableEnd: 600 })
+    await sessionA.setPlaying(true)
+    await sessionB.setPlaying(true)
+
+    const ctrlA = new PeerSyncController(sessionA, { transport: hub.createTransport('CA'), perfNow: () => 1_000 })
+    const ctrlB = new PeerSyncController(sessionB, { transport: hub.createTransport('CB'), perfNow: () => 1_000 })
+    cleanup.push(() => ctrlA.dispose(), () => ctrlB.dispose())
+
+    await ctrlA.createRoom('房主')
+    await ctrlB.joinRoom(ctrlA.snapshot.roomCode!, '队友')
+    await ctrlA.sendManualMark()
+    await ctrlB.sendManualMark()
+    // Move B 1.5s ahead after calibration.
+    primeMediaElement(engineB.element('official'), { duration: 600, currentTime: 203.0, seekableStart: 0, seekableEnd: 600 })
+    await ctrlB.publishAnchorNow()
+
+    sessionB.rateArbiter.setRoleLiveCatchup('official', 1.25)
+    ctrlB.setAutoFollowEnabled(true)
+    expect(ctrlB.snapshot.activeFollowRate).toBe(1)
+    expect(engineB.element('official').playbackRate).toBe(1.25)
+
+    sessionB.rateArbiter.clearLiveCatchup('official')
+    ctrlB.evaluateAutoFollow()
+    expect(ctrlB.snapshot.activeFollowRate).toBeCloseTo(0.97, 3)
+    expect(engineB.element('official').playbackRate).toBeCloseTo(0.97, 3)
+  })
+
+  it('auto-reconnects with reconnectToken after unexpected drop and advances lagged peer safely without cannot-advance', async () => {
+    const hub = new InMemoryRelayHub()
+    const engineA = new MediaEngine()
+    const engineB = new MediaEngine()
+    const sessionA = new Session({ engine: engineA, storage: memoryStorage(), now: () => hub.now() })
+    const sessionB = new Session({ engine: engineB, storage: memoryStorage(), now: () => hub.now() })
+    cleanup.push(() => sessionA.dispose(), () => sessionB.dispose())
+
+    await sessionA.loadSource('official', descriptor('Host'))
+    await sessionB.loadSource('official', descriptor('Slow'))
+    // Host at 130 (max 140, fwd 10s); Slow peer at 225 mapped to C=125 (5s behind, max 237 -> C_max 137, fwd 12s).
+    primeMediaElement(engineA.element('official'), { duration: 140, currentTime: 130, seekableStart: 0, seekableEnd: 140 })
+    primeMediaElement(engineB.element('official'), { duration: 237, currentTime: 225, seekableStart: 0, seekableEnd: 237 })
+    await sessionA.setPlaying(true)
+    await sessionB.setPlaying(true)
+
+    const ctrlA = new PeerSyncController(sessionA, { transport: hub.createTransport('ADV-A'), perfNow: () => 1_000 })
+    const ctrlB = new PeerSyncController(sessionB, { transport: hub.createTransport('ADV-B'), perfNow: () => 1_000 })
+    cleanup.push(() => ctrlA.dispose(), () => ctrlB.dispose())
+
+    await ctrlA.createRoom('房主')
+    await ctrlB.joinRoom(ctrlA.snapshot.roomCode!, '慢端')
+    // Align calibration marks at A=130 <-> B=230, then move B back to 225 (5s behind A).
+    primeMediaElement(engineB.element('official'), { duration: 237, currentTime: 230, seekableStart: 0, seekableEnd: 237 })
+    await ctrlA.sendManualMark()
+    await ctrlB.sendManualMark()
+    primeMediaElement(engineB.element('official'), { duration: 237, currentTime: 225, seekableStart: 0, seekableEnd: 237 })
+    await ctrlA.publishAnchorNow()
+    await ctrlB.publishAnchorNow()
+
+    expect(ctrlA.snapshot.summary.commonForwardMarginSec).toBeCloseTo(7, 1)
+    expect(ctrlA.snapshot.summary.canAdvanceAll).toBe(true)
+    await ctrlA.advanceAllToLatest()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // Both A and B must land aligned around C=136.7 (A=136.7, B=236.7) without B hitting cannot-advance!
+    expect(engineA.element('official').currentTime).toBeCloseTo(136.7, 0)
+    expect(engineB.element('official').currentTime).toBeCloseTo(236.7, 0)
+    expect(ctrlB.snapshot.statusText).not.toContain('对齐最慢成员')
+
+    // Verify unexpected disconnect triggers automatic reconnect using saved reconnectToken.
+    vi.useFakeTimers()
+    try {
+      const listeners = new Set<(event: FeatureEvent) => void>()
+      const sent: ClientToServerMessage[] = []
+      const emit = (data: FeatureEvent['data']) => {
+        for (const l of listeners) l({ topic: 'peer-sync', data })
+      }
+      const reconnTransport: PeerSyncApiTransport = {
+        connect: async () => {
+          const status = { state: 'connected' as const, endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: 1, error: null }
+          emit({ kind: 'status', status })
+          emit({ kind: 'message', message: { type: 'welcome', protocolVersion: 1, serverNowMs: 200_000 } })
+          return { ok: true, value: status }
+        },
+        send: async msg => {
+          sent.push(msg)
+          if (msg.type === 'clock_ping') {
+            emit({ kind: 'message', message: { type: 'clock_pong', seq: msg.seq, serverNowMs: 200_000 } })
+          } else if (msg.type === 'create_room') {
+            emit({
+              kind: 'message',
+              message: {
+                type: 'room_joined',
+                roomCode: '345678',
+                memberId: 'm-rec',
+                reconnectToken: 'tok-rec',
+                hostId: 'm-rec',
+                roomRevision: 1,
+                members: [{ memberId: 'm-rec', nickname: '房主', joinedAt: 1, connected: true, anchor: null }],
+              },
+            })
+          }
+          return { ok: true, value: { sent: true } }
+        },
+        disconnect: async () => ({ ok: true, value: { disconnected: true } }),
+        subscribe: l => { listeners.add(l); return () => listeners.delete(l) },
+      }
+
+      const ctrlR = new PeerSyncController(sessionA, { transport: reconnTransport, perfNow: () => 2_000 })
+      cleanup.push(() => ctrlR.dispose())
+      await ctrlR.createRoom('房主')
+      expect(ctrlR.snapshot.inRoom).toBe(true)
+
+      // Simulate unexpected remote close (e.g. relay 1012 restart).
+      emit({
+        kind: 'status',
+        status: { state: 'error', endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: 1, error: 'service restart' },
+      })
+      await vi.advanceTimersByTimeAsync(3_100)
+
+      expect(sent).toContainEqual({
+        type: 'join_room',
+        roomCode: '345678',
+        nickname: '房主',
+        reconnectToken: 'tok-rec',
+      })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

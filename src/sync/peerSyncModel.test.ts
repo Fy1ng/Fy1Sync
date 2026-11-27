@@ -183,4 +183,96 @@ describe('peerSyncModel', () => {
       deltaSeconds: 5,
     })
   })
+
+  it('fixes mapping slope to 1.0 despite short-window quantization jitter and rejects gross rate mismatches', () => {
+    const root = createRootMapping('1:0', 1_000)
+    // Construct a 12s pair set with ~1.5% apparent short-window slope drift (0.985) from 5fps edge jitter.
+    const jitteredPairs = Array.from({ length: 60 }, (_, i) => {
+      const b = 100 + i * 0.2
+      const a = 200 + (i * 0.2) * 0.985
+      return { a, b }
+    })
+    // Add two corrupted outlier pairs to ensure robust MAD inlier filtering ignores them.
+    jitteredPairs.push({ a: 260, b: 105 }, { a: 140, b: 108 })
+
+    const mapping = composePeerMappingFromPairs(jitteredPairs, '2:0', root, 2_000, 1)
+    expect(mapping.slope).toBe(1)
+
+    // 10 minutes later (+600s), fixed slope=1 must produce zero phantom extrapolation drift.
+    const cAtOrigin = mediaTimeToContentTime(mapping.originM, mapping)
+    const cLater = mediaTimeToContentTime(mapping.originM + 600, mapping)
+    expect(cLater - cAtOrigin).toBeCloseTo(600, 6)
+
+    // A genuine extreme speed mismatch (e.g. 1.25x over 12s) must be rejected by the free-slope check.
+    const wrongRatePairs = Array.from({ length: 60 }, (_, i) => ({
+      a: 200 + i * 0.2 * 1.25,
+      b: 100 + i * 0.2,
+    }))
+    expect(() => composePeerMappingFromPairs(wrongRatePairs, '3:0', root, 3_000, 1)).toThrow(/playback rate/)
+  })
+
+  it('deducts per-member lag in evaluateRoomSync so advanceAllToLatest never strands slow peers', () => {
+    const root = createRootMapping('1:0', 1_000)
+    // Host at C=130 with forwardMargin=10 (max reachable 140); Slow peer at C=122 with forwardMargin=6 (max reachable 128).
+    const strandedCase: PeerRoomMemberSnapshot[] = [
+      {
+        memberId: 'host',
+        nickname: 'Host',
+        joinedAt: 1,
+        connected: true,
+        anchor: {
+          mediaTimelineEpoch: '1:0',
+          mediaTime: 130,
+          srvWallMs: 50_000,
+          rate: 1,
+          playing: true,
+          backMarginSec: 40,
+          forwardMarginSec: 10,
+          calibrated: true,
+          referenceRole: 'official',
+          mapping: root,
+        },
+      },
+      {
+        memberId: 'slow',
+        nickname: 'Slow',
+        joinedAt: 2,
+        connected: true,
+        anchor: {
+          mediaTimelineEpoch: '2:0',
+          mediaTime: 122,
+          srvWallMs: 50_000,
+          rate: 1,
+          playing: true,
+          backMarginSec: 40,
+          forwardMarginSec: 6,
+          calibrated: true,
+          referenceRole: 'official',
+          mapping: root,
+        },
+      },
+    ]
+    const strandedSummary = evaluateRoomSync(strandedCase, 'host', 'host', 50_000)
+    expect(strandedSummary.commonMaxContentTime).toBeCloseTo(128, 3)
+    expect(strandedSummary.commonForwardMarginSec).toBe(0)
+    expect(strandedSummary.canAdvanceAll).toBe(false)
+
+    // Slow peer at C=125 with forwardMargin=12 (max reachable 137) vs Host at C=130 with forwardMargin=10 (max 140).
+    // Shared ceiling is 137 -> safe headroom relative to host (130) is 7s, not min(10, 12)=10s.
+    const advanceableCase: PeerRoomMemberSnapshot[] = [
+      strandedCase[0]!,
+      {
+        ...strandedCase[1]!,
+        anchor: {
+          ...strandedCase[1]!.anchor!,
+          mediaTime: 125,
+          forwardMarginSec: 12,
+        },
+      },
+    ]
+    const advanceableSummary = evaluateRoomSync(advanceableCase, 'host', 'host', 50_000)
+    expect(advanceableSummary.commonMaxContentTime).toBeCloseTo(137, 3)
+    expect(advanceableSummary.commonForwardMarginSec).toBeCloseTo(7, 3)
+    expect(advanceableSummary.canAdvanceAll).toBe(true)
+  })
 })

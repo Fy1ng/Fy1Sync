@@ -50,6 +50,7 @@ import {
   clampLiveUserSeek,
   LIVE_SMOOTH_CATCHUP_MAX_SECONDS,
   LIVE_SMOOTH_CATCHUP_RATE,
+  LIVE_SYNC_MARGIN_SECONDS,
   liveSyncTarget,
 } from '../media/timebase'
 import { createPlaybackProgress, observePlaybackProgress } from '../media/playbackProgress'
@@ -527,21 +528,19 @@ export class Session {
 
   /**
    * Safe forward/backward bounds for peer sync.
-   * For live streams, keeps a 3.0s safety headroom behind the live edge (matching typical
-   * 2-4s keyframe HLS segment sealing intervals in `BufferManager`) so collective advance
-   * and auto-follow never starve the decoder and stall back by ~4s repeatedly.
+   * For live streams, aligns the forward ceiling with `roleLiveTarget` (the same live edge
+   * used by the host's live sync) while clamping to `roleSeekBounds` and never moving backwards
+   * behind the current playhead.
    */
   private peerRoleSeekBounds(role: SourceRole, snap: NonNullable<ReturnType<MediaEngine['snapshot']>>): { start: number; end: number } {
     const base = this.roleSeekBounds(role, snap)
     if (snap.timebase.kind !== 'live') return base
-    const video = this.engine.element(role)
-    const bufferedEnd = currentBufferedEnd(video)
-    const liveSafeCeiling = snap.timebase.seekableEnd - 3.0
-    const bufferedSafeCeiling = bufferedEnd !== null && Number.isFinite(bufferedEnd)
-      ? Math.min(liveSafeCeiling, bufferedEnd - 1.0)
-      : liveSafeCeiling
+    const liveTarget = this.roleLiveTarget(role)
+    const liveSafeCeiling = liveTarget !== null && Number.isFinite(liveTarget)
+      ? Math.min(base.end, liveTarget)
+      : Math.min(base.end, snap.timebase.seekableEnd - LIVE_SYNC_MARGIN_SECONDS)
     // Never move the safe end backwards behind the current playhead.
-    const safeEnd = Math.max(snap.currentTime, Math.min(base.end, bufferedSafeCeiling))
+    const safeEnd = Math.max(snap.currentTime, liveSafeCeiling)
     return { start: base.start, end: safeEnd }
   }
 
@@ -586,7 +585,7 @@ export class Session {
     }
   }
 
-  exportPeerFingerprints(maxSeconds = 25): Promise<HashFrame[]> {
+  exportPeerFingerprints(maxSeconds = 60): Promise<HashFrame[]> {
     const refRole = this.peerReferenceRole()
     if (!refRole || !this.frameSampler) return Promise.resolve([])
     return this.frameSampler.exportPeerWindow(refRole, maxSeconds)
@@ -1297,17 +1296,20 @@ export class Session {
     if (before === undefined || !Number.isFinite(before)) {
       return { ok: false, requestedDelta: deltaSeconds, actualDelta: 0, shortfall: deltaSeconds, interStreamDrift: 0, reason: 'not-ready' }
     }
-    const ok = await this.navigatePlayback(refRole, deltaSeconds)
+    // Preserve dual-stream autoSync authorization when peer-sync shifts a solo stream.
+    const ok = await this.navigatePlayback(refRole, deltaSeconds, { revokeAutoSync: false })
     const after = this.engine.snapshot(refRole)?.currentTime ?? before
     const actualDelta = after - before
     const shortfall = deltaSeconds - actualDelta
+    const edgeClamped = ok && Math.abs(deltaSeconds) >= 0.05 && Math.abs(actualDelta) < 0.05
+    const succeeded = ok && !edgeClamped
     return {
-      ok,
+      ok: succeeded,
       requestedDelta: deltaSeconds,
       actualDelta,
       shortfall,
       interStreamDrift: 0,
-      ...(ok ? {} : { reason: 'seek-failed' as const }),
+      ...(succeeded ? {} : { reason: edgeClamped ? ('edge-clamped' as const) : ('seek-failed' as const) }),
     }
   }
 
@@ -1424,13 +1426,17 @@ export class Session {
     this.playbackDrain = operation.catch(() => {})
     return operation
   }
-  private navigatePlayback(role: SourceRole, move: number | 'live' | { to: number }): Promise<boolean> {
+  private navigatePlayback(
+    role: SourceRole,
+    move: number | 'live' | { to: number },
+    options: { revokeAutoSync?: boolean } = {},
+  ): Promise<boolean> {
     if (!SOURCE_ROLES.includes(role) || this.disposed || this.playbackPending >= 32) return Promise.resolve(false)
     const generation = this.sourceGeneration[role]
     this.cancelLiveCatchup(false)
     this.playbackRecovery = null
     this.resetPlaybackObservation()
-    this.autoSync.cancel(true); ++this.autoRequestRevision
+    this.autoSync.cancel(options.revokeAutoSync ?? true); ++this.autoRequestRevision
     this.invalidateOffsetRequests()
     const automatic = this.automaticSeek
     const offsets = this.offsetDrain
