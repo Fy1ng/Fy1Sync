@@ -6,7 +6,7 @@ import type { DirectStreamOptions } from '../core/directStream'
 import type { SourceRole } from '../core/types'
 import type { BufferState } from '../../electron/bufferManager'
 import type { LoginPlatform } from '../../electron/login'
-import type { DecoderMode } from '../../electron/decoderPreferences'
+import type { DecoderMode, DecoderPreferenceUpdate } from '../../electron/decoderPreferences'
 import type { DouyuAccountsSnapshot, DouyuTaskPolicy, DouyuTasksSnapshot } from '../../server/douyu/types'
 import type { DomesticRouting } from '../../server/networkPolicy'
 import type { MediaNetworkOptions } from '../../server/mediaNetworkOptions'
@@ -76,7 +76,15 @@ export class ApiClient {
   updateYtdlp() { return this.request('updateYtdlp', undefined) }
   cancelYtdlpUpdate() { return this.request('cancelYtdlpUpdate', undefined) }
   restoreYtdlp(target: 'previous' | 'bundled') { return this.request('restoreYtdlp', { target }) }
-  setDecoderPreferences(mode: DecoderMode) { return this.request('setDecoderPreferences', { mode }) }
+  setDecoderPreferences(update: DecoderMode | DecoderPreferenceUpdate) {
+    const args: DecoderPreferenceUpdate = typeof update === 'string'
+      ? { mode: update }
+      : {
+          ...(update.mode !== undefined ? { mode: update.mode } : {}),
+          ...(update.directComposition !== undefined ? { directComposition: update.directComposition } : {}),
+        }
+    return this.request('setDecoderPreferences', args)
+  }
 
   /** A platform refusal remains distinct from an IPC transport failure. */
   resolve(

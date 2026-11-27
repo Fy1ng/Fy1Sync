@@ -745,4 +745,96 @@ describe('settings account navigation', () => {
       await act(async () => resolveLogin({ ok: false, code: 'login-cancelled', message: '已取消登录' }))
     }
   })
+
+  it('shows and persists the Windows fullscreen flicker compatibility toggle only on Windows', async () => {
+    vi.stubGlobal('streamSyncer', {
+      platform: 'win32',
+      invoke: invoke as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeDouyuAccounts: () => () => {},
+      subscribeDouyuTasks: () => () => {},
+    } satisfies StreamSyncerBridge)
+    invoke.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        mode: 'auto',
+        effectiveMode: 'auto',
+        restartRequired: false,
+        forcedByCommandLine: false,
+        directComposition: 'auto',
+        effectiveDirectComposition: 'auto',
+        directCompositionRestartRequired: false,
+        directCompositionForcedByCommandLine: false,
+      },
+    })
+    const view = mount()
+    generalPage('解码')
+    const compat = await screen.findByRole('switch', { name: /^防全屏闪烁兼容模式/ })
+    await waitFor(() => expect(compat).toBeEnabled())
+    expect(compat).not.toBeChecked()
+    invoke.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        mode: 'auto',
+        effectiveMode: 'auto',
+        restartRequired: false,
+        forcedByCommandLine: false,
+        directComposition: 'disabled',
+        effectiveDirectComposition: 'auto',
+        directCompositionRestartRequired: true,
+        directCompositionForcedByCommandLine: false,
+      },
+    })
+    fireEvent.click(compat)
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('setDecoderPreferences', { directComposition: 'disabled' }))
+    expect(await screen.findByText('重启后启用防全屏闪烁兼容模式，当前仍是默认合成模式')).toBeInTheDocument()
+    view.unmount()
+
+    // Explicit --disable-direct-composition CLI flag explains how to revert instead of a misleading restart note.
+    forgetAll()
+    invoke.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        mode: 'auto',
+        effectiveMode: 'auto',
+        restartRequired: false,
+        forcedByCommandLine: false,
+        directComposition: 'auto',
+        effectiveDirectComposition: 'disabled',
+        directCompositionRestartRequired: true,
+        directCompositionForcedByCommandLine: true,
+      },
+    })
+    const cliView = mount()
+    generalPage('解码')
+    expect(await screen.findByText(/本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成/)).toBeInTheDocument()
+    expect(screen.queryByText(/重启后恢复默认合成模式/)).toBeNull()
+    cliView.unmount()
+
+    forgetAll()
+    vi.stubGlobal('streamSyncer', {
+      platform: 'darwin',
+      invoke: invoke as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeDouyuAccounts: () => () => {},
+      subscribeDouyuTasks: () => () => {},
+    } satisfies StreamSyncerBridge)
+    invoke.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        mode: 'auto',
+        effectiveMode: 'auto',
+        restartRequired: false,
+        forcedByCommandLine: false,
+        directComposition: 'auto',
+        effectiveDirectComposition: 'auto',
+        directCompositionRestartRequired: false,
+        directCompositionForcedByCommandLine: false,
+      },
+    })
+    mount()
+    generalPage('解码')
+    await waitFor(() => expect(screen.getByRole('switch', { name: /^软件解码/ })).toBeEnabled())
+    expect(screen.queryByRole('switch', { name: /^防全屏闪烁兼容模式/ })).toBeNull()
+  })
 })

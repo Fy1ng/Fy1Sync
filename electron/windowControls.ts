@@ -34,7 +34,12 @@ export function invokeWindowMethod(win: BrowserWindow | null, method: 'windowCon
 export function subscribeWindowState(win: BrowserWindow): () => void {
   const contents = win.webContents
   const emitter: NodeJS.EventEmitter = win
-  const events = ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'focus', 'blur'] as const
+  const events = [
+    'maximize', 'unmaximize',
+    'enter-full-screen', 'leave-full-screen',
+    'enter-html-full-screen', 'leave-html-full-screen',
+    'focus', 'blur',
+  ] as const
   let active = true
   const publish = () => {
     try {

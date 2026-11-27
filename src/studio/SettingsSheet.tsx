@@ -11,7 +11,8 @@ import { useEffect, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { createFeedbackReport } from '../app/diagnosticReport'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
-import type { DecoderPreferenceState } from '../../electron/decoderPreferences'
+import type { DecoderPreferenceState, DecoderPreferenceUpdate } from '../../electron/decoderPreferences'
+import { isWindows } from '../app/platform'
 import type { NetworkPreferenceState } from '../../electron/networkPreferences'
 import { DEFAULT_MEDIA_NETWORK, validMediaNetwork, validMediaSourceRule, type MediaNetworkOptions, type MediaSourceRule } from '../../server/mediaNetworkOptions'
 import type { LoginPlatform, LoginStatus } from '../../electron/login'
@@ -754,6 +755,7 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
 }
 
 function Decoding(): React.ReactNode {
+  const windows = isWindows()
   const mounted = useMounted()
   const [state, setState] = useRemembered<DecoderPreferenceState | null>('decoder', null)
   const [pending, setPending] = useState(() => state === null)
@@ -772,24 +774,46 @@ function Decoding(): React.ReactNode {
     } finally { if (mounted.current) setPending(false) }
   }
   useEffect(() => { void refresh() }, [])
-  const save = async (software: boolean): Promise<void> => {
+  const save = async (update: DecoderPreferenceUpdate): Promise<void> => {
     if (pending || !state) return
     setPending(true)
     setError('')
     try {
-      const result = await apiClient.setDecoderPreferences(software ? 'software' : 'auto')
+      const result = await apiClient.setDecoderPreferences(update)
+      if (result.ok) remember('decoder', result.value)
       if (!mounted.current) return
-      if (result.ok) setState(result.value)
-      else setError(result)
+      if (!result.ok) setError(result)
+    } catch (caught) {
+      if (mounted.current) setError(displayError(caught, '解码设置保存失败，请重试'))
     } finally { if (mounted.current) setPending(false) }
   }
   return (
     <Group title="解码">
       {!state && !loadError && <p className="muted" role="status">正在读取解码设置</p>}
       <Switch label="软件解码" detail="画面出现花屏、绿屏或黑屏时启用，重启应用后生效"
-        checked={state?.mode === 'software'} disabled={pending || !state} onChange={(on) => void save(on)} />
+        checked={state?.mode === 'software'} disabled={pending || !state} onChange={(on) => void save({ mode: on ? 'software' : 'auto' })} />
       {state?.restartRequired && <p className="note-warn">重启后改为{modeName(state.mode)}，当前仍是{modeName(state.effectiveMode)}</p>}
       {state?.forcedByCommandLine && <p className="muted">本次启动强制使用软件解码</p>}
+      {windows && (
+        <>
+          <Switch
+            label="防全屏闪烁兼容模式"
+            detail="已默认关闭视频硬件覆盖层；若 Windows 全屏播放仍出现画面闪烁、闪白或刷新率异常（如开启 G-Sync、FreeSync 或 HDR），请启用此项关闭 DirectComposition 合成（仍保留硬件解码），重启应用后生效"
+            checked={state?.directComposition === 'disabled'}
+            disabled={pending || !state}
+            onChange={(on) => void save({ directComposition: on ? 'disabled' : 'auto' })}
+          />
+          {state?.directCompositionForcedByCommandLine ? (
+            <p className="muted">本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成，移除该启动参数并重启后按上方设置生效</p>
+          ) : state?.directCompositionRestartRequired && (
+            <p className="note-warn">
+              {state.directComposition === 'disabled'
+                ? '重启后启用防全屏闪烁兼容模式，当前仍是默认合成模式'
+                : '重启后恢复默认合成模式，当前仍是防全屏闪烁兼容模式'}
+            </p>
+          )}
+        </>
+      )}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
     </Group>

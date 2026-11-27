@@ -16,11 +16,17 @@ export async function selectSoftwareDecoding(running: RunningApplication, enable
 
 export async function decodingStartup(running: RunningApplication) {
   const preferences = await invoke(running.page, 'getDecoderPreferences', undefined)
-  const switches = await running.application.evaluate(({ app }) => ({
-    videoDisabled: app.commandLine.hasSwitch('disable-accelerated-video-decode'),
-    gpuDisabled: app.commandLine.hasSwitch('disable-gpu'),
-    gpuCompositingDisabled: app.commandLine.hasSwitch('disable-gpu-compositing'),
-    features: app.getGPUFeatureStatus(),
-  }))
+  const switches = await running.application.evaluate(async ({ app }) => {
+    const info = await app.getGPUInfo('complete') as { auxAttributes?: { overlayInfo?: Record<string, unknown> } }
+    return {
+      videoDisabled: app.commandLine.hasSwitch('disable-accelerated-video-decode'),
+      gpuDisabled: app.commandLine.hasSwitch('disable-gpu'),
+      gpuCompositingDisabled: app.commandLine.hasSwitch('disable-gpu-compositing'),
+      directCompositionDisabled: app.commandLine.hasSwitch('disable-direct-composition'),
+      videoOverlaysWorkaround: app.commandLine.getSwitchValue('disable_direct_composition_video_overlays'),
+      overlayInfo: info.auxAttributes?.overlayInfo ?? null,
+      features: app.getGPUFeatureStatus(),
+    }
+  })
   return { preferences, switches }
 }

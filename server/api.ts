@@ -25,7 +25,7 @@ import type { SourceRole } from '../src/core/types'
 import type { BufferState } from '../electron/bufferManager'
 import type { LoginPlatform, LoginResult, LoginStatus } from '../electron/login'
 import { isLoginPlatform } from '../electron/cookies'
-import { isDecoderMode, type DecoderPreferencesService } from '../electron/decoderPreferences'
+import { isDecoderMode, isDirectCompositionMode, type DecoderPreferencesService } from '../electron/decoderPreferences'
 import type { ToolsService } from '../electron/toolsService'
 import type { AcquisitionDiagnosticsService } from '../electron/diagnosticContracts'
 import { DouyuAccountError, isDouyuAccountId, type DouyuAccountManager } from '../electron/douyuAccounts'
@@ -399,10 +399,22 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             return { ok: true, value: deps.decoderPreferences.get() }
           }
           case 'setDecoderPreferences': {
-            if (!fields(args, ['mode']) || !isDecoderMode(args.mode)) return fail('invalid-arguments', '解码设置参数无效')
+            if (!fields(args, [], ['mode', 'directComposition'])
+              || (args.mode === undefined && args.directComposition === undefined)
+              || (args.mode !== undefined && !isDecoderMode(args.mode))
+              || (args.directComposition !== undefined && !isDirectCompositionMode(args.directComposition))) {
+              return fail('invalid-arguments', '解码设置参数无效')
+            }
             if (!deps.decoderPreferences) return fail('not-available', '解码设置不可用')
-            try { return { ok: true, value: await deps.decoderPreferences.set(args.mode) } }
-            catch { return fail('settings-write-failed', '解码设置保存失败，请重试') }
+            try {
+              return {
+                ok: true,
+                value: await deps.decoderPreferences.set({
+                  ...(args.mode !== undefined ? { mode: args.mode } : {}),
+                  ...(args.directComposition !== undefined ? { directComposition: args.directComposition } : {}),
+                }),
+              }
+            } catch { return fail('settings-write-failed', '解码设置保存失败，请重试') }
           }
           case 'health': {
             if (args !== undefined) return fail('invalid-arguments', '此接口不接受参数')
