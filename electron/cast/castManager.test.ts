@@ -335,4 +335,330 @@ describe('CastManager lifecycle', () => {
       vi.useRealTimers()
     }
   })
+
+  it('keeps dual-role and single-role pcAheadSeconds smooth with zero jump across 180s buffer evictions', async () => {
+    vi.useFakeTimers()
+    try {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-evict-'))
+      dirs.push(root)
+
+      const windowSegments = (firstSeq: number, count: number) => Array.from({ length: count }, (_, idx) => ({
+        sequence: firstSeq + idx,
+        uri: `segment_0_${String(firstSeq + idx).padStart(9, '0')}.ts`,
+        duration: 3,
+      }))
+
+      let vSnap: BufferRoleSnapshot = {
+        role: 'official',
+        generation: 'gen-v',
+        directory: path.join(root, 'v'),
+        nextSequence: 60,
+        removedDiscontinuities: 0,
+        segments: windowSegments(0, 60),
+      }
+      let aSnap: BufferRoleSnapshot = {
+        role: 'commentary',
+        generation: 'gen-a',
+        directory: path.join(root, 'a'),
+        nextSequence: 70,
+        removedDiscontinuities: 0,
+        segments: windowSegments(10, 60),
+      }
+      const snapshotListeners = new Set<(role: 'official' | 'commentary', snap: BufferRoleSnapshot | null) => void>()
+      const bufferSource: CastBufferSource = {
+        snapshot: role => (role === 'official' ? vSnap : aSnap),
+        subscribeSnapshots: fn => { snapshotListeners.add(fn); return () => snapshotListeners.delete(fn) },
+      }
+
+      let telemetrySink: ((t: {
+        clientIp: string
+        edgeLagSeconds: number
+        mediaTimeSeconds?: number | null
+        mode: 'fmp4' | 'hls'
+        state: 'playing' | 'paused' | 'buffering'
+        receivedAt: number
+      } | null) => void) | undefined
+      let muxerCreateCount = 0
+
+      const manager = new CastManager({
+        userDataDir: root,
+        bufferSource,
+        ffmpegPath: async () => 'ffmpeg',
+        ffprobePath: async () => 'ffprobe',
+        listInterfaces: () => [{
+          name: 'LoopbackTest',
+          address: '127.0.0.1',
+          netmask: '255.0.0.0',
+          cidr: '127.0.0.1/8',
+          isVirtual: false,
+          priority: 1,
+        }],
+        createServer: opts => {
+          telemetrySink = opts.onClientTelemetry
+          const ep = {
+            baseUrl: 'http://127.0.0.1:45001/cast/test',
+            hlsUrl: 'http://127.0.0.1:45001/cast/test/index.m3u8',
+            tsUrl: 'http://127.0.0.1:45001/cast/test/live.ts',
+            mp4Url: 'http://127.0.0.1:45001/cast/test/live.mp4',
+            watchUrl: 'http://127.0.0.1:45001/cast/test/watch',
+            bindAddress: '127.0.0.1',
+            port: 45001,
+          }
+          return {
+            start: async () => ep,
+            endpoints: () => ep,
+            notifyReload: () => {},
+            close: async () => {},
+          } as never
+        },
+        createMuxer: opts => {
+          muxerCreateCount += 1
+          const compat = {
+            videoCodec: 'h264',
+            audioCodec: 'aac',
+            videoContainer: 'mpegts' as const,
+            audioContainer: 'mpegts' as const,
+            supportsTsOutput: true,
+            supportsFmp4Output: true,
+            recommendedOutput: 'mpegts' as const,
+          }
+          const fake = {
+            muxId: `fake-mux-${muxerCreateCount}`,
+            directory: root,
+            fmp4: {
+              get firstVideoSeconds() { return 0 },
+              get latestVideoSeconds() { return 240 },
+            },
+            start: async () => {
+              opts.onOutput?.({
+                muxId: `fake-mux-${muxerCreateCount}`,
+                directory: root,
+                outputContainer: 'mpegts',
+                compatibility: compat,
+                playlistPath: path.join(root, 'index.m3u8'),
+                segments: [
+                  { sequence: 0, uri: 's0.ts', duration: 3, filePath: path.join(root, 's0.ts') },
+                  { sequence: 1, uri: 's1.ts', duration: 3, filePath: path.join(root, 's1.ts') },
+                  { sequence: 2, uri: 's2.ts', duration: 3, filePath: path.join(root, 's2.ts') },
+                ],
+                nextSequence: 3,
+                removedDiscontinuities: 0,
+                totalEmittedDurationSeconds: 9,
+                lastSegmentEndPdtMs: null,
+              })
+              return compat
+            },
+            outputSnapshot: () => ({
+              muxId: `fake-mux-${muxerCreateCount}`,
+              directory: root,
+              outputContainer: 'mpegts' as const,
+              compatibility: compat,
+              playlistPath: path.join(root, 'index.m3u8'),
+              segments: [{ sequence: 0, uri: 's0.ts', duration: 3, filePath: path.join(root, 's0.ts') }],
+              nextSequence: 1,
+              removedDiscontinuities: 0,
+              totalEmittedDurationSeconds: 240,
+              lastSegmentEndPdtMs: null,
+            }),
+            stop: async () => {},
+          }
+          return fake as unknown as CastMuxer
+        },
+      })
+
+      try {
+        // Dual-role playback running 225s across a 180s sliding buffer window (evicting seq 0..14)
+        await manager.start({
+          bindAddress: '127.0.0.1',
+          videoRole: 'official',
+          audioRole: 'commentary',
+          format: 'hls',
+          anchors: {
+            official: { generation: 'gen-v', sequence: 0, inSegmentOffset: 0.5, cc: 0 },
+            commentary: { generation: 'gen-a', sequence: 10, inSegmentOffset: 0.5, cc: 0 },
+          },
+        })
+
+        const observedDiffs: number[] = []
+        let nextEvict = 1
+        // Cast client plays steadily 1.5s behind PC across the 180s eviction cliff
+        for (let tSec = 10; tSec <= 225; tSec += 1) {
+          // Advance sliding 180s window once playhead approaches the live tail
+          while (nextEvict * 3 + 180 <= tSec + 12) {
+            vSnap = { ...vSnap, nextSequence: nextEvict + 60, segments: windowSegments(nextEvict, 60) }
+            aSnap = { ...aSnap, nextSequence: 10 + nextEvict + 60, segments: windowSegments(10 + nextEvict, 60) }
+            for (const fn of snapshotListeners) {
+              fn('official', vSnap)
+              fn('commentary', aSnap)
+            }
+            nextEvict += 1
+          }
+          const vSeq = Math.floor(tSec / 3)
+          const vOff = tSec - vSeq * 3
+          const aSeq = 10 + vSeq
+          manager.reportAnchor({
+            official: { generation: 'gen-v', sequence: vSeq, inSegmentOffset: vOff, cc: 0 },
+            commentary: { generation: 'gen-a', sequence: aSeq, inSegmentOffset: vOff, cc: 0 },
+          })
+          vi.advanceTimersByTime(400)
+          telemetrySink?.({
+            clientIp: '127.0.0.1',
+            edgeLagSeconds: 2.0,
+            mediaTimeSeconds: tSec + 0.4 - 1.5,
+            mode: 'fmp4',
+            state: 'playing',
+            receivedAt: Date.now(),
+          })
+          const ahead = manager.state().syncStatus.pcAheadSeconds
+          expect(ahead).not.toBeNull()
+          observedDiffs.push(ahead!)
+          vi.advanceTimersByTime(600)
+        }
+
+        // Confirm original seq 0 was genuinely evicted long before the end, muxer never spuriously rebuilt,
+        // and pcAheadSeconds stayed rock-steady near +1.5s with zero -115s..-180s jump or null drop.
+        expect(vSnap.segments[0]!.sequence).toBeGreaterThanOrEqual(15)
+        expect(muxerCreateCount).toBe(1)
+        expect(observedDiffs.length).toBeGreaterThan(200)
+        for (const diff of observedDiffs) {
+          expect(Math.abs(diff - 1.5)).toBeLessThanOrEqual(0.2)
+        }
+      } finally {
+        await manager.dispose()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('queues and chains onRebuildNeeded signals arriving during launchMuxer startup and while rebuildInFlight is true', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-rebuild-'))
+    dirs.push(root)
+
+    const snap: BufferRoleSnapshot = {
+      role: 'official',
+      generation: 'gen-1',
+      directory: path.join(root, 'v'),
+      nextSequence: 4,
+      removedDiscontinuities: 0,
+      segments: [
+        { sequence: 0, uri: 's0.ts', duration: 2 },
+        { sequence: 1, uri: 's1.ts', duration: 2 },
+        { sequence: 2, uri: 's2.ts', duration: 2 },
+        { sequence: 3, uri: 's3.ts', duration: 2 },
+      ],
+    }
+    const bufferSource: CastBufferSource = {
+      snapshot: () => snap,
+      subscribeSnapshots: () => () => {},
+    }
+
+    const rebuildHooks: Array<(reason: 'generation-changed' | 'discontinuity' | 'muxer-exited') => void> = []
+    let launchCount = 0
+    let releaseSecondStart: (() => void) | undefined
+
+    const manager = new CastManager({
+      userDataDir: root,
+      bufferSource,
+      ffmpegPath: async () => 'ffmpeg',
+      ffprobePath: async () => 'ffprobe',
+      listInterfaces: () => [{
+        name: 'LoopbackTest',
+        address: '127.0.0.1',
+        netmask: '255.0.0.0',
+        cidr: '127.0.0.1/8',
+        isVirtual: false,
+        priority: 1,
+      }],
+      createServer: () => {
+        const ep = {
+          baseUrl: 'http://127.0.0.1:45002/cast/test',
+          hlsUrl: 'http://127.0.0.1:45002/cast/test/index.m3u8',
+          tsUrl: 'http://127.0.0.1:45002/cast/test/live.ts',
+          mp4Url: 'http://127.0.0.1:45002/cast/test/live.mp4',
+          watchUrl: 'http://127.0.0.1:45002/cast/test/watch',
+          bindAddress: '127.0.0.1',
+          port: 45002,
+        }
+        return {
+          start: async () => ep,
+          endpoints: () => ep,
+          notifyReload: () => {},
+          close: async () => {},
+        } as never
+      },
+      createMuxer: opts => {
+        const id = ++launchCount
+        if (opts.onRebuildNeeded) {
+          rebuildHooks.push(reason => opts.onRebuildNeeded?.(reason))
+        }
+        const compat = {
+          videoCodec: 'h264',
+          audioCodec: 'aac',
+          videoContainer: 'mpegts' as const,
+          audioContainer: 'mpegts' as const,
+          supportsTsOutput: true,
+          supportsFmp4Output: true,
+          recommendedOutput: 'mpegts' as const,
+        }
+        const out = {
+          muxId: `mux-${id}`,
+          directory: path.join(root, `mux-${id}`),
+          outputContainer: 'mpegts' as const,
+          compatibility: compat,
+          playlistPath: path.join(root, 'index.m3u8'),
+          segments: [
+            { sequence: 0, uri: 's0.ts', duration: 2, filePath: path.join(root, 's0.ts') },
+            { sequence: 1, uri: 's1.ts', duration: 2, filePath: path.join(root, 's1.ts') },
+            { sequence: 2, uri: 's2.ts', duration: 2, filePath: path.join(root, 's2.ts') },
+          ],
+          nextSequence: 3,
+          removedDiscontinuities: 0,
+          totalEmittedDurationSeconds: 6,
+          lastSegmentEndPdtMs: null,
+        }
+        return {
+          muxId: out.muxId,
+          directory: out.directory,
+          start: async () => {
+            if (id === 2) {
+              // Hold the second muxer in-flight during startup so a mid-rebuild signal fires while
+              // this.muxer === null AND rebuildInFlight === true!
+              await new Promise<void>(resolve => { releaseSecondStart = resolve })
+              opts.onRebuildNeeded?.('generation-changed')
+              return compat
+            }
+            opts.onOutput?.(out)
+            return compat
+          },
+          outputSnapshot: () => (id === 2 ? null : out),
+          stop: async () => {},
+        } as unknown as CastMuxer
+      },
+    })
+
+    try {
+      const started = await manager.start({
+        bindAddress: '127.0.0.1',
+        videoRole: 'official',
+        audioRole: 'official',
+        format: 'hls',
+      })
+      expect(started.phase).toBe('active')
+      expect(launchCount).toBe(1)
+
+      // Trigger first rebuild from active muxer #1 -> launches muxer #2 which stays in-flight
+      rebuildHooks[0]!('discontinuity')
+      await vi.waitFor(() => expect(launchCount).toBe(2), { timeout: 1000 })
+      expect(manager.state().phase).toBe('rebuilding')
+
+      // Release muxer #2 which immediately emits 'generation-changed' while this.muxer === null
+      // and rebuildInFlight === true -> must abort #2 and automatically chain muxer #3!
+      releaseSecondStart?.()
+      await vi.waitFor(() => expect(launchCount).toBe(3), { timeout: 2000 })
+      await vi.waitFor(() => expect(manager.state().phase).toBe('active'), { timeout: 2000 })
+    } finally {
+      await manager.dispose()
+    }
+  })
 })

@@ -12,13 +12,14 @@ describe('castProbe codec classification', () => {
       recommendedOutput: 'mpegts',
     })
 
+    // Apple HLS / AirPlay requires HEVC in fMP4 (never MPEG-TS), while TS stays available for DLNA.
     expect(classifyCastCodecs(
       { container: 'fmp4', videoCodec: 'hevc' },
       { container: 'mpegts', audioCodec: 'aac' },
     )).toMatchObject({
       supportsTsOutput: true,
       supportsFmp4Output: true,
-      recommendedOutput: 'mpegts',
+      recommendedOutput: 'fmp4',
     })
   })
 

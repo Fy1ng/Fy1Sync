@@ -14,6 +14,14 @@ const ROLE_LABELS: Record<SourceRole, string> = {
   commentary: '解说',
 }
 
+function resolveSelectedInterface(previous: string, state: CastState | null): string {
+  if (!state) return previous
+  if (previous && state.interfaces.some(item => item.address === previous)) {
+    return previous
+  }
+  return state.selectedInterface ?? state.interfaces[0]?.address ?? ''
+}
+
 export function CastButton(): React.ReactNode {
   const session = useSession()
   const { media } = useSessionSnapshot()
@@ -30,9 +38,13 @@ export function CastButton(): React.ReactNode {
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [problem, setProblem, problemDetail] = useErrorState()
-  const savedMuteRef = useRef<{ official: boolean; commentary: boolean } | null>(null)
+  const localMuteAppliedRef = useRef(false)
+  const selectedInterfaceRef = useRef('')
+  const autoStopInFlightRef = useRef(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastAutoFollowAtRef = useRef(0)
+
+  selectedInterfaceRef.current = selectedInterface
 
   const officialLoaded = media.official.status !== 'empty'
   const commentaryLoaded = media.commentary.status !== 'empty'
@@ -50,27 +62,36 @@ export function CastButton(): React.ReactNode {
     }
   }, [officialLoaded, commentaryLoaded])
 
-  // Subscribe to main-process cast state updates.
+  // Subscribe to main-process cast state updates and refresh interfaces on OS network changes.
   useEffect(() => {
     let live = true
+    const applyState = (next: CastState) => {
+      setCast(next)
+      setSelectedInterface(prev => resolveSelectedInterface(prev, next))
+    }
     const off = apiClient.subscribeFeatures(event => {
       if (!live || event.topic !== 'cast' || !event.data || typeof event.data !== 'object') return
-      const next = event.data as CastState
-      setCast(next)
-      if (next.selectedInterface) {
-        setSelectedInterface(prev => prev || next.selectedInterface!)
-      }
+      applyState(event.data as CastState)
     })
-    void apiClient.feature('getCastState', undefined).then(result => {
-      if (!live || !result.ok) return
-      setCast(result.value)
-      if (result.value.selectedInterface) setSelectedInterface(result.value.selectedInterface)
-    }).catch(() => {})
-    return () => { live = false; off() }
+    const refreshState = () => {
+      void apiClient.feature('getCastState', undefined).then(result => {
+        if (live && result.ok) applyState(result.value)
+      }).catch(() => {})
+    }
+    refreshState()
+    const onNetworkChange = () => refreshState()
+    window.addEventListener('online', onNetworkChange)
+    window.addEventListener('offline', onNetworkChange)
+    return () => {
+      live = false
+      off()
+      window.removeEventListener('online', onNetworkChange)
+      window.removeEventListener('offline', onNetworkChange)
+    }
   }, [])
 
-  // Decision 3 (Option B): automatically scan LAN DLNA devices when opening the popover,
-  // and query read-only Windows firewall status (no UAC).
+  // Decision 3 (Option B): refresh LAN interfaces, automatically scan LAN DLNA devices when
+  // opening the popover, and query read-only Windows firewall status (no UAC).
   useEffect(() => {
     if (!menu.open) return
     let cancelled = false
@@ -81,10 +102,13 @@ export function CastButton(): React.ReactNode {
     void apiClient.feature('getCastState', undefined).then(result => {
       if (cancelled || !result.ok) return
       setCast(result.value)
-      const iface = selectedInterface || result.value.selectedInterface || undefined
-      if (iface) setSelectedInterface(iface)
+      const iface = resolveSelectedInterface(selectedInterfaceRef.current, result.value)
+      setSelectedInterface(iface)
       void apiClient.feature('scanCastDevices', iface ? { bindAddress: iface } : undefined).then(scanRes => {
-        if (!cancelled && scanRes.ok) setCast(scanRes.value)
+        if (!cancelled && scanRes.ok) {
+          setCast(scanRes.value)
+          setSelectedInterface(prev => resolveSelectedInterface(prev, scanRes.value))
+        }
       }).catch(() => {})
     }).catch(() => {})
     return () => { cancelled = true }
@@ -92,11 +116,12 @@ export function CastButton(): React.ReactNode {
 
   const castActive = cast !== null && (cast.phase === 'active' || cast.phase === 'rebuilding' || cast.phase === 'starting')
 
-  // Continuously sample and report steady 1.0x renderer fragment anchors while casting.
+  // Continuously sample and report renderer fragment anchors while casting, immediately
+  // re-reporting when playbackRate recovers back to 1.0x after a brief micro-nudge.
   useEffect(() => {
     if (!cast || (cast.phase !== 'active' && cast.phase !== 'rebuilding')) return
     const report = () => {
-      const pair = session.engine.castAnchorPair()
+      const pair = session.engine.castAnchorPair(undefined, { allowMicroRateNudge: true })
       if (pair) {
         void apiClient.feature('reportCastAnchor', {
           official: pair.official,
@@ -104,8 +129,8 @@ export function CastButton(): React.ReactNode {
         }).catch(() => {})
         return
       }
-      const singleOfficial = session.engine.castAnchor('official')
-      const singleCommentary = session.engine.castAnchor('commentary')
+      const singleOfficial = session.engine.castAnchor('official', { allowMicroRateNudge: true })
+      const singleCommentary = session.engine.castAnchor('commentary', { allowMicroRateNudge: true })
       if (singleOfficial || singleCommentary) {
         void apiClient.feature('reportCastAnchor', {
           ...(singleOfficial ? { official: singleOfficial } : {}),
@@ -115,16 +140,24 @@ export function CastButton(): React.ReactNode {
     }
     report()
     const timer = setInterval(report, 1_000)
-    return () => clearInterval(timer)
+    const onRateChange = () => report()
+    const officialEl = session.engine.element('official')
+    const commentaryEl = session.engine.element('commentary')
+    officialEl.addEventListener('ratechange', onRateChange)
+    commentaryEl.addEventListener('ratechange', onRateChange)
+    return () => {
+      clearInterval(timer)
+      officialEl.removeEventListener('ratechange', onRateChange)
+      commentaryEl.removeEventListener('ratechange', onRateChange)
+    }
   }, [cast?.phase, session])
 
-  // Restore local mute state when cast stops or component unmounts.
+  // Restore session-temporary local mute without ever overwriting persisted localStorage settings.
   const restoreLocalMute = useCallback(() => {
-    if (!savedMuteRef.current) return
-    const prev = savedMuteRef.current
-    savedMuteRef.current = null
-    session.setMuted('official', prev.official)
-    session.setMuted('commentary', prev.commentary)
+    if (!localMuteAppliedRef.current) return
+    localMuteAppliedRef.current = false
+    session.setTransientMute('official', null)
+    session.setTransientMute('commentary', null)
   }, [session])
 
   useEffect(() => {
@@ -133,16 +166,34 @@ export function CastButton(): React.ReactNode {
     }
   }, [cast?.phase, restoreLocalMute])
 
+  // Stop LAN cast automatically when all media sources have been unloaded so ports do not linger.
+  useEffect(() => {
+    if (anyLoaded || !castActive) {
+      autoStopInFlightRef.current = false
+      return
+    }
+    if (autoStopInFlightRef.current) return
+    autoStopInFlightRef.current = true
+    void apiClient.feature('stopCast', undefined).then(res => {
+      if (res.ok) setCast(res.value)
+      restoreLocalMute()
+    }).catch(() => {}).finally(() => {
+      autoStopInFlightRef.current = false
+    })
+  }, [anyLoaded, castActive, restoreLocalMute])
+
   // Optional auto-follow: keep PC video + danmaku aligned with the cast client's reported playhead.
+  // Passes `{ internal: true, silentAtEdge: true }` so cross-branch sync does not classify this as manual seek.
   useEffect(() => {
     if (!followCastProgress || cast?.phase !== 'active') return
     const sync = cast.syncStatus
-    if (sync.clientState !== 'playing' || sync.pcAheadSeconds === null) return
+    if (sync.clientState !== 'playing' || sync.pcAheadSeconds === null || sync.updatedAt === null) return
     if (Math.abs(sync.pcAheadSeconds) <= 0.8) return
     const now = Date.now()
+    if (now - sync.updatedAt > 10_000) return
     if (now - lastAutoFollowAtRef.current < 5_000) return
     lastAutoFollowAtRef.current = now
-    void session.seekLinkedPlayback(-sync.pcAheadSeconds)
+    void session.seekLinkedPlayback(-sync.pcAheadSeconds, { internal: true, silentAtEdge: true })
   }, [followCastProgress, cast?.phase, cast?.syncStatus.updatedAt, cast?.syncStatus.pcAheadSeconds, cast?.syncStatus.clientState, session])
 
   useEffect(() => () => {
@@ -161,14 +212,9 @@ export function CastButton(): React.ReactNode {
 
   const applyLocalMuteIfEnabled = useCallback(() => {
     if (!muteLocalOnCast) return
-    if (!savedMuteRef.current) {
-      savedMuteRef.current = {
-        official: session.snapshot.settings.muted.official,
-        commentary: session.snapshot.settings.muted.commentary,
-      }
-    }
-    session.setMuted('official', true)
-    session.setMuted('commentary', true)
+    localMuteAppliedRef.current = true
+    session.setTransientMute('official', true)
+    session.setTransientMute('commentary', true)
   }, [muteLocalOnCast, session])
 
   const startOrPush = async (deviceId?: string | null) => {
@@ -182,9 +228,11 @@ export function CastButton(): React.ReactNode {
         if (res.value.error) setProblem(displayError(res.value.error, res.value.error))
         return
       }
+      const effectiveInterface = resolveSelectedInterface(selectedInterface, cast)
+      if (effectiveInterface !== selectedInterface) setSelectedInterface(effectiveInterface)
       const anchors = sampleCurrentAnchors()
       const res = await apiClient.feature('startCast', {
-        ...(selectedInterface ? { bindAddress: selectedInterface } : {}),
+        ...(effectiveInterface ? { bindAddress: effectiveInterface } : {}),
         videoRole,
         audioRole,
         format,
@@ -193,6 +241,7 @@ export function CastButton(): React.ReactNode {
       })
       if (!res.ok) { setProblem(res); return }
       setCast(res.value)
+      setSelectedInterface(prev => resolveSelectedInterface(prev, res.value))
       if (res.value.phase === 'active' || res.value.phase === 'rebuilding') {
         applyLocalMuteIfEnabled()
       }
@@ -221,11 +270,23 @@ export function CastButton(): React.ReactNode {
 
   const triggerScan = async (ifaceOverride?: string) => {
     setProblem(null)
-    const iface = ifaceOverride ?? (selectedInterface || undefined)
+    let iface = ifaceOverride
+    if (!iface) {
+      const stateRes = await apiClient.feature('getCastState', undefined).catch(() => null)
+      if (stateRes?.ok) {
+        setCast(stateRes.value)
+        const resolved = resolveSelectedInterface(selectedInterfaceRef.current, stateRes.value)
+        setSelectedInterface(resolved)
+        iface = resolved || undefined
+      } else {
+        iface = selectedInterfaceRef.current || undefined
+      }
+    }
     try {
       const res = await apiClient.feature('scanCastDevices', iface ? { bindAddress: iface } : undefined)
       if (!res.ok) { setProblem(res); return }
       setCast(res.value)
+      setSelectedInterface(prev => resolveSelectedInterface(prev, res.value))
     } catch (caught) {
       setProblem(displayError(caught, '扫描局域网设备失败'))
     }
@@ -273,7 +334,7 @@ export function CastButton(): React.ReactNode {
     }
   }, [cast?.endpoints?.watchUrl])
 
-  if (!anyLoaded) return null
+  if (!anyLoaded && !castActive) return null
 
   const interfaces = cast?.interfaces ?? []
   const devices = cast?.devices ?? []
@@ -511,7 +572,7 @@ export function CastButton(): React.ReactNode {
               <span>Windows 防火墙</span>
               <span className={`cast-clients ${firewall.ruleExists && firewall.programMatches ? 'is-connected' : ''}`.trim()}>
                 {firewall.ruleExists
-                  ? firewall.programMatches ? '已放行（专用/公用）' : '规则路径需更新'
+                  ? firewall.programMatches ? '已放行（仅局域网 TCP）' : '规则需更新'
                   : '未配置专用放行规则'}
               </span>
             </div>

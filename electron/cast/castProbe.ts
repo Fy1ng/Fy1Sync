@@ -97,6 +97,9 @@ export function classifyCastCodecs(
 
   const supportsTsOutput = TS_COMPATIBLE_VIDEO_CODECS.has(videoCodec)
   const supportsFmp4Output = true
+  // Apple HLS Authoring Specification requires HEVC to be packaged in fMP4 (never MPEG-TS)
+  // for Safari / AirPlay playback. MPEG-TS remains available when explicitly requested for DLNA.
+  const recommendedOutput: CastInputContainer = videoCodec === 'h264' ? 'mpegts' : 'fmp4'
   return {
     videoCodec,
     audioCodec,
@@ -104,7 +107,7 @@ export function classifyCastCodecs(
     audioContainer: audio.container,
     supportsTsOutput,
     supportsFmp4Output,
-    recommendedOutput: supportsTsOutput ? 'mpegts' : 'fmp4',
+    recommendedOutput,
   }
 }
 

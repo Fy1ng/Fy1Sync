@@ -388,7 +388,7 @@ describe.skipIf(!stage1Enabled)('Stage 1 headless cast empirical verification (r
       expect(hlsMetrics.maxAbsOffsetMs).toBeLessThanOrEqual(350)
       expect(hlsMetrics.maxIntervalErrorMs).toBeLessThanOrEqual(100)
 
-      if (params.verifyLiveTs) {
+      if (params.verifyLiveTs && outSnap!.outputContainer === 'mpegts') {
         expect(compat.supportsTsOutput).toBe(true)
         // Assemble complete sealed TS segments exactly as /live.ts does
         const tsChunks = await Promise.all(outSnap!.segments.slice(1).map(seg => readFile(seg.filePath)))
@@ -451,16 +451,17 @@ describe.skipIf(!stage1Enabled)('Stage 1 headless cast empirical verification (r
     })
   }, 150_000)
 
-  it('verifies HEVC+AAC (TS+TS) with +4.42s offset on both HLS and assembled live.ts', async () => {
-    await runSyncCase({
+  it('verifies HEVC+AAC (TS+TS) with +4.42s offset into Safari-compliant hvc1 fMP4 HLS', async () => {
+    const res = await runSyncCase({
       name: 'hevc_ts_plus_4_42s',
       videoCodec: 'hevc',
       videoFmp4: false,
       audioDelaySeconds: 4.42,
       officialAnchorTime: 3.70,
       negativeOffsetStrategy: 'advance-audio-segment',
-      verifyLiveTs: true,
+      verifyLiveTs: false,
     })
+    expect(res.compat.recommendedOutput).toBe('fmp4')
   }, 90_000)
 
   it('verifies mixed fMP4 (H.264) + TS (AAC) with +3.28s offset into MPEG-TS HLS and live.ts', async () => {

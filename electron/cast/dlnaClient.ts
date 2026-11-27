@@ -63,11 +63,16 @@ function readXmlTag(xml: string, tagName: string): string | undefined {
   return match ? unescapeXml(match[1]!.trim()) : undefined
 }
 
-function resolveSameOriginControlUrl(baseUrl: URL, rawControlUrl: string | undefined, allowLoopback: boolean): string | null {
+function resolveSameOriginControlUrl(
+  effectiveBaseUrl: URL,
+  locationOrigin: string,
+  rawControlUrl: string | undefined,
+  allowLoopback: boolean,
+): string | null {
   if (!rawControlUrl) return null
   let resolved: URL
   try {
-    resolved = new URL(rawControlUrl, baseUrl)
+    resolved = new URL(rawControlUrl, effectiveBaseUrl)
   } catch {
     return null
   }
@@ -76,12 +81,24 @@ function resolveSameOriginControlUrl(baseUrl: URL, rawControlUrl: string | undef
   } catch {
     return null
   }
-  if (resolved.origin !== baseUrl.origin) return null
+  if (resolved.origin !== locationOrigin) return null
   return resolved.href
 }
 
 export function parseDlnaDeviceXml(xml: string, locationUrl: string, allowLoopback = false): DlnaDevice | null {
-  const baseUrl = validateDlnaUrl(locationUrl, allowLoopback)
+  const locationBase = validateDlnaUrl(locationUrl, allowLoopback)
+  let effectiveBase = locationBase
+  const rawUrlBase = readXmlTag(xml, 'URLBase')
+  if (rawUrlBase) {
+    let parsedUrlBase: URL
+    try {
+      parsedUrlBase = validateDlnaUrl(rawUrlBase, allowLoopback)
+    } catch {
+      return null
+    }
+    if (parsedUrlBase.origin !== locationBase.origin) return null
+    effectiveBase = parsedUrlBase
+  }
   const serviceBlocks = xml.match(/<(?:[a-zA-Z0-9_-]+:)?service(?:\s[^>]*)?>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?service>/gi) ?? []
   let avControlRaw: string | undefined
   let cmControlRaw: string | undefined
@@ -94,21 +111,21 @@ export function parseDlnaDeviceXml(xml: string, locationUrl: string, allowLoopba
       cmControlRaw = controlUrl
     }
   }
-  const avTransportControlUrl = resolveSameOriginControlUrl(baseUrl, avControlRaw, allowLoopback)
+  const avTransportControlUrl = resolveSameOriginControlUrl(effectiveBase, locationBase.origin, avControlRaw, allowLoopback)
   if (!avTransportControlUrl) return null
 
-  const connectionManagerControlUrl = resolveSameOriginControlUrl(baseUrl, cmControlRaw, allowLoopback) ?? undefined
-  const friendlyName = readXmlTag(xml, 'friendlyName') || `DLNA 设备 (${baseUrl.hostname})`
+  const connectionManagerControlUrl = resolveSameOriginControlUrl(effectiveBase, locationBase.origin, cmControlRaw, allowLoopback) ?? undefined
+  const friendlyName = readXmlTag(xml, 'friendlyName') || `DLNA 设备 (${locationBase.hostname})`
   const manufacturer = readXmlTag(xml, 'manufacturer')
   const modelName = readXmlTag(xml, 'modelName')
-  const udn = readXmlTag(xml, 'UDN') || `${baseUrl.origin}${avTransportControlUrl}`
+  const udn = readXmlTag(xml, 'UDN') || `${locationBase.origin}${avTransportControlUrl}`
   return {
     id: udn,
     friendlyName,
     ...(manufacturer ? { manufacturer } : {}),
     ...(modelName ? { modelName } : {}),
-    address: baseUrl.hostname,
-    location: baseUrl.href,
+    address: locationBase.hostname,
+    location: locationBase.href,
     avTransportControlUrl,
     ...(connectionManagerControlUrl ? { connectionManagerControlUrl } : {}),
   }

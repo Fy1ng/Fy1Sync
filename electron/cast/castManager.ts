@@ -2,9 +2,13 @@ import { rm } from 'node:fs/promises'
 import path from 'node:path'
 import type { BufferRoleSnapshot } from '../bufferManager'
 import {
+  createOriginTracker,
   evaluateAnchorDrift,
+  measureElapsedFromOrigin,
+  observeOriginSnapshot,
   planCastAlignment,
   type CastAlignmentPlan,
+  type CastOriginTracker,
   type CastRoleAnchor,
 } from './castAnchor'
 import { CastMuxer, type CastBufferSource, type CastRebuildReason } from './castMuxer'
@@ -102,6 +106,21 @@ const DEFAULT_DRIFT_DEBOUNCE_MS = 1_200
 const DEFAULT_NO_CLIENT_WARNING_MS = 10_000
 const DEFAULT_FIRST_SEGMENT_TIMEOUT_MS = 12_000
 const RETIRED_DIR_GRACE_MS = 12_000
+const MAX_CONSECUTIVE_STARTUP_ABORTS = 3
+
+class StartupRebuildAbortError extends Error {
+  constructor(readonly reason: CastRebuildReason) {
+    super(`muxer rebuild requested during startup (${reason})`)
+  }
+}
+
+function rebuildLabelForReason(reason: CastRebuildReason): string {
+  return reason === 'discontinuity'
+    ? '检测到上游断流重连，等待稳定后重新对齐投屏…'
+    : reason === 'generation-changed'
+      ? '检测到清晰度或片源切换，等待新缓冲就绪后重新对齐…'
+      : '投屏合流中断，正在重新对齐…'
+}
 
 function fallbackAnchorFromTail(snapshot: BufferRoleSnapshot): CastRoleAnchor | null {
   if (snapshot.segments.length === 0) return null
@@ -128,6 +147,9 @@ export class CastManager {
   private server: CastServer | null = null
   private muxer: CastMuxer | null = null
   private activePlan: CastAlignmentPlan | null = null
+  private muxerVideoOrigin: CastOriginTracker | null = null
+  private muxerAudioOrigin: CastOriginTracker | null = null
+  private unsubscribeBufferSnapshots?: () => void
   private nextMuxRunId = 0
   private nextMediaSequence = 0
   private nextDiscontinuitySequence = 0
@@ -138,7 +160,10 @@ export class CastManager {
   private scanAbort: AbortController | null = null
   private driftTimer: ReturnType<typeof setTimeout> | undefined
   private noClientTimer: ReturnType<typeof setTimeout> | undefined
+  private queuedRebuildTimer: ReturnType<typeof setTimeout> | undefined
   private rebuildInFlight = false
+  private pendingRebuildNotice: string | null = null
+  private consecutiveStartupAborts = 0
   private sessionSeq = 0
   private disposed = false
   private stateValue: CastState
@@ -231,8 +256,12 @@ export class CastManager {
     })
 
     try {
+      const multiAddresses = !bindAddress
+        ? interfaces.filter(item => !item.isVirtual).map(item => item.address)
+        : []
       const hits = await (this.options.discoverSsdp ?? discoverSsdpRenderers)({
         bindAddress: targetInterface.address,
+        ...(multiAddresses.length > 1 ? { bindAddresses: multiAddresses } : {}),
         timeoutMs: 2_800,
         signal: abort.signal,
       })
@@ -292,6 +321,8 @@ export class CastManager {
     }
 
     this.latestAnchors = input.anchors ? { ...input.anchors } : {}
+    this.pendingRebuildNotice = null
+    this.consecutiveStartupAborts = 0
     this.emit({
       phase: 'starting',
       interfaces,
@@ -310,11 +341,32 @@ export class CastManager {
     })
 
     try {
-      const { muxer, plan, compatibility, usedFallbackAnchor } = await this.launchMuxer(
+      this.unsubscribeBufferSnapshots?.()
+      this.unsubscribeBufferSnapshots = this.options.bufferSource.subscribeSnapshots((role, snap) => {
+        if (seq !== this.sessionSeq || this.disposed) return
+        if (role === this.stateValue.videoRole && this.muxerVideoOrigin) {
+          observeOriginSnapshot(this.muxerVideoOrigin, snap)
+        }
+        if (role === this.stateValue.audioRole && this.muxerAudioOrigin) {
+          observeOriginSnapshot(this.muxerAudioOrigin, snap)
+        }
+      })
+
+      const {
+        muxer,
+        plan,
+        videoOrigin,
+        audioOrigin,
+        compatibility,
+        usedFallbackAnchor,
+        startupRebuildReason,
+      } = await this.launchMuxer(
         input.videoRole,
         input.audioRole,
         this.latestAnchors,
         seq,
+        false,
+        format,
       )
       if (seq !== this.sessionSeq || this.disposed) {
         await muxer.stop()
@@ -322,11 +374,17 @@ export class CastManager {
       }
       this.muxer = muxer
       this.activePlan = plan
+      this.muxerVideoOrigin = videoOrigin
+      this.muxerAudioOrigin = audioOrigin
+      if (startupRebuildReason) {
+        this.pendingRebuildNotice = rebuildLabelForReason(startupRebuildReason)
+      }
 
       const server = (this.options.createServer ?? (opts => new CastServer(opts)))({
         bindAddress: iface.address,
         netmask: iface.netmask,
         getMuxer: () => this.muxer,
+        getPhase: () => this.stateValue.phase,
         getFallbackDirectories: () => [...this.retiredMuxDirs.keys()],
         onStatsChange: stats => {
           if (seq !== this.sessionSeq || this.disposed) return
@@ -352,7 +410,8 @@ export class CastManager {
         return this.state()
       }
 
-      const endpoints = server.endpoints(compatibility.supportsTsOutput)
+      const outContainer = muxer.outputSnapshot()?.outputContainer ?? compatibility.recommendedOutput
+      const endpoints = server.endpoints(outContainer === 'mpegts' && compatibility.supportsTsOutput)
       const effectiveFormat: CastStreamFormat = format === 'mpegts' && endpoints.tsUrl ? 'mpegts' : 'hls'
       const notice = usedFallbackAnchor
         ? '当前以最新缓冲启动；两路恢复 1.0x 播放后将按画面锚点自动校准'
@@ -372,6 +431,11 @@ export class CastManager {
 
       if (targetDevice) {
         await this.pushActiveToDevice(targetDevice, effectiveFormat, seq)
+      }
+      if (this.pendingRebuildNotice && seq === this.sessionSeq && !this.disposed) {
+        const queued = this.pendingRebuildNotice
+        this.pendingRebuildNotice = null
+        void this.rebuildMuxer(queued)
       }
     } catch (error) {
       if (seq === this.sessionSeq && !this.disposed) {
@@ -411,10 +475,18 @@ export class CastManager {
     this.latestAnchors = { ...this.latestAnchors, ...anchors }
     this.latestAnchorReceivedAt = Date.now()
     if (this.disposed) return
-    this.refreshSyncStatus()
     const { phase, videoRole, audioRole } = this.stateValue
-    if (phase === 'rebuilding' && !this.rebuildInFlight) {
-      void this.rebuildMuxer('新锚点已就绪，正在重建对齐流…')
+    const vSnap = this.options.bufferSource.snapshot(videoRole)
+    const aSnap = videoRole === audioRole ? vSnap : this.options.bufferSource.snapshot(audioRole)
+    if (this.muxerVideoOrigin) observeOriginSnapshot(this.muxerVideoOrigin, vSnap)
+    if (this.muxerAudioOrigin) observeOriginSnapshot(this.muxerAudioOrigin, aSnap)
+    this.refreshSyncStatus()
+    if (phase === 'rebuilding') {
+      if (this.rebuildInFlight) {
+        this.pendingRebuildNotice = '新锚点已就绪，正在重建对齐流…'
+      } else {
+        void this.rebuildMuxer('新锚点已就绪，正在重建对齐流…')
+      }
       return
     }
     if (phase !== 'active' || !this.activePlan || videoRole === audioRole) return
@@ -422,8 +494,6 @@ export class CastManager {
     const aAnchor = this.latestAnchors[audioRole]
     if (!vAnchor || !aAnchor) return
 
-    const vSnap = this.options.bufferSource.snapshot(videoRole)
-    const aSnap = this.options.bufferSource.snapshot(audioRole)
     const decision = evaluateAnchorDrift(
       this.activePlan,
       vSnap,
@@ -431,21 +501,9 @@ export class CastManager {
       vAnchor,
       aAnchor,
       this.driftThresholdSeconds,
+      { video: this.muxerVideoOrigin, audio: this.muxerAudioOrigin },
     )
     if (!decision.rebuild) return
-
-    // If the original anchor segment aged out of BufferManager's 180s window while
-    // generation and continuity remain intact, roll the reference anchor forward
-    // without tearing down a healthy, synchronized muxer.
-    if (decision.reason === 'segment-unavailable' && vSnap && aSnap
-      && vSnap.generation === this.activePlan.videoGeneration
-      && aSnap.generation === this.activePlan.audioGeneration) {
-      const rolled = planCastAlignment(vSnap, aSnap, vAnchor, aAnchor)
-      if (rolled.ok) {
-        this.activePlan = rolled.plan
-        return
-      }
-    }
 
     if (this.driftTimer !== undefined) clearTimeout(this.driftTimer)
     this.driftTimer = setTimeout(() => {
@@ -499,11 +557,15 @@ export class CastManager {
     anchors: CastAnchorsInput,
     seq: number,
     isRebuild = false,
+    format: CastStreamFormat = this.stateValue.format,
   ): Promise<{
     muxer: CastMuxer
     plan: CastAlignmentPlan
+    videoOrigin: CastOriginTracker
+    audioOrigin: CastOriginTracker
     compatibility: CastCompatibility
     usedFallbackAnchor: boolean
+    startupRebuildReason: CastRebuildReason | null
   }> {
     const vSnap = this.options.bufferSource.snapshot(videoRole)
     const aSnap = this.options.bufferSource.snapshot(audioRole)
@@ -545,6 +607,11 @@ export class CastManager {
       plan = planned.plan
     }
 
+    const videoOrigin = createOriginTracker(plan.videoGeneration, plan.videoStartSequence, vSnap)
+    const audioOrigin = videoRole === audioRole
+      ? videoOrigin
+      : createOriginTracker(plan.audioGeneration, plan.audioStartSequence, aSnap)
+
     // Require at least 3 segments when enough buffered input is already sealed (matching
     // Apple HLS / RFC 8216 live startup recommendation) so Safari never starves on segment 1.
     const availableBacklog = Math.min(
@@ -554,8 +621,24 @@ export class CastManager {
     const targetInitialSegments = availableBacklog >= 4 ? 3 : availableBacklog >= 2 ? 2 : 1
 
     let resolveInitialOutput: (() => void) | undefined
+    let rejectInitialOutput: ((error: Error) => void) | undefined
+    let initialSettled = false
+    let startupRebuildReason: CastRebuildReason | null = null
     let graceTimer: ReturnType<typeof setTimeout> | undefined
-    const initialOutput = new Promise<void>(resolve => { resolveInitialOutput = resolve })
+    const initialOutput = new Promise<void>((resolve, reject) => {
+      resolveInitialOutput = () => {
+        if (initialSettled) return
+        initialSettled = true
+        resolve()
+      }
+      rejectInitialOutput = error => {
+        if (initialSettled) return
+        initialSettled = true
+        reject(error)
+      }
+    })
+    // Prevent unhandledRejection if onRebuildNeeded rejects before Promise.race attaches.
+    initialOutput.catch(() => {})
     const runId = this.nextMuxRunId++
     const muxer = (this.options.createMuxer ?? (opts => new CastMuxer(opts)))({
       bufferSource: this.options.bufferSource,
@@ -563,6 +646,7 @@ export class CastManager {
       videoRole,
       audioRole,
       plan,
+      ...(format === 'mpegts' ? { preferredOutputContainer: 'mpegts' as const } : {}),
       runId,
       initialMediaSequence: this.nextMediaSequence,
       initialDiscontinuitySequence: this.nextDiscontinuitySequence,
@@ -581,46 +665,68 @@ export class CastManager {
       },
       onRebuildNeeded: (reason: CastRebuildReason) => {
         if (seq !== this.sessionSeq || this.disposed) return
-        if (this.muxer !== muxer) return
-        void this.handleMuxerRebuildSignal(reason)
+        if (this.muxer === muxer) {
+          void this.handleMuxerRebuildSignal(reason)
+          return
+        }
+        // Preserve rebuild signals that fire while launchMuxer is still awaiting initial output
+        // (this.muxer === null) so they are never silently dropped.
+        startupRebuildReason = reason
+        if (!initialSettled) {
+          if (graceTimer) clearTimeout(graceTimer)
+          rejectInitialOutput?.(new StartupRebuildAbortError(reason))
+        }
       },
     })
 
     const compatibility = await muxer.start()
+    if (startupRebuildReason) {
+      if (graceTimer) clearTimeout(graceTimer)
+      await muxer.stop().catch(() => {})
+      await rm(muxer.directory, { recursive: true, force: true }).catch(() => {})
+      throw new StartupRebuildAbortError(startupRebuildReason)
+    }
     const currentCount = muxer.outputSnapshot()?.segments.length ?? 0
     if (currentCount >= targetInitialSegments) {
       resolveInitialOutput?.()
     } else {
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined
       await Promise.race([
         initialOutput,
         new Promise<void>((_resolve, reject) => {
-          setTimeout(() => reject(new Error('投屏合流首片生成超时，请检查两路片源是否正常播放')), this.firstSegmentTimeoutMs)
+          timeoutTimer = setTimeout(() => reject(new Error('投屏合流首片生成超时，请检查两路片源是否正常播放')), this.firstSegmentTimeoutMs)
         }),
       ]).catch(async error => {
+        if (timeoutTimer) clearTimeout(timeoutTimer)
         if (graceTimer) clearTimeout(graceTimer)
-        await muxer.stop()
+        await muxer.stop().catch(() => {})
         await rm(muxer.directory, { recursive: true, force: true }).catch(() => {})
         throw error
       })
+      if (timeoutTimer) clearTimeout(timeoutTimer)
     }
     if (graceTimer) clearTimeout(graceTimer)
 
-    return { muxer, plan, compatibility, usedFallbackAnchor }
+    return { muxer, plan, videoOrigin, audioOrigin, compatibility, usedFallbackAnchor, startupRebuildReason }
   }
 
   private async handleMuxerRebuildSignal(reason: CastRebuildReason): Promise<void> {
+    const label = rebuildLabelForReason(reason)
+    if (this.stateValue.phase === 'starting') {
+      this.pendingRebuildNotice = label
+      return
+    }
     if (this.stateValue.phase !== 'active' && this.stateValue.phase !== 'rebuilding') return
-    const label = reason === 'discontinuity'
-      ? '检测到上游断流重连，等待稳定后重新对齐投屏…'
-      : reason === 'generation-changed'
-        ? '检测到清晰度或片源切换，等待新缓冲就绪后重新对齐…'
-        : '投屏合流中断，正在重新对齐…'
     this.emit({ phase: 'rebuilding', notice: label })
     await this.rebuildMuxer(label)
   }
 
   private async rebuildMuxer(notice: string): Promise<void> {
-    if (this.rebuildInFlight || this.disposed || !this.server) return
+    if (this.disposed || !this.server) return
+    if (this.rebuildInFlight) {
+      this.pendingRebuildNotice = notice
+      return
+    }
     const seq = this.sessionSeq
     this.rebuildInFlight = true
     this.emit({ phase: 'rebuilding', notice })
@@ -636,11 +742,14 @@ export class CastManager {
     }
     this.muxer = null
     this.activePlan = null
+    this.muxerVideoOrigin = null
+    this.muxerAudioOrigin = null
     if (oldMuxer) {
       await oldMuxer.stop().catch(() => {})
       this.retireMuxDirectory(oldMuxer.directory)
     }
 
+    let delayQueuedRetryMs = 0
     try {
       const { videoRole, audioRole, format, activeDevice } = this.stateValue
       const vSnap = this.options.bufferSource.snapshot(videoRole)
@@ -649,14 +758,28 @@ export class CastManager {
         // Stay in 'rebuilding'; next reportAnchor() or buffer update will retry once ready.
         return
       }
-      const { muxer, plan, compatibility } = await this.launchMuxer(videoRole, audioRole, this.latestAnchors, seq, true)
+      const {
+        muxer,
+        plan,
+        videoOrigin,
+        audioOrigin,
+        compatibility,
+        startupRebuildReason,
+      } = await this.launchMuxer(videoRole, audioRole, this.latestAnchors, seq, true, format)
       if (seq !== this.sessionSeq || this.disposed) {
         await muxer.stop()
         return
       }
       this.muxer = muxer
       this.activePlan = plan
-      const endpoints = this.server.endpoints(compatibility.supportsTsOutput)
+      this.muxerVideoOrigin = videoOrigin
+      this.muxerAudioOrigin = audioOrigin
+      this.consecutiveStartupAborts = 0
+      if (startupRebuildReason) {
+        this.pendingRebuildNotice = rebuildLabelForReason(startupRebuildReason)
+      }
+      const outContainer = muxer.outputSnapshot()?.outputContainer ?? compatibility.recommendedOutput
+      const endpoints = this.server.endpoints(outContainer === 'mpegts' && compatibility.supportsTsOutput)
       const effectiveFormat: CastStreamFormat = format === 'mpegts' && endpoints.tsUrl ? 'mpegts' : 'hls'
       this.emit({
         phase: 'active',
@@ -673,19 +796,51 @@ export class CastManager {
       }
     } catch (error) {
       if (seq === this.sessionSeq && !this.disposed) {
-        this.emit({
-          phase: 'rebuilding',
-          notice: `等待源缓冲恢复后重试：${error instanceof Error ? error.message : '重建失败'}`,
-        })
+        if (error instanceof StartupRebuildAbortError) {
+          const label = rebuildLabelForReason(error.reason)
+          this.emit({ phase: 'rebuilding', notice: label })
+          if (this.consecutiveStartupAborts < MAX_CONSECUTIVE_STARTUP_ABORTS) {
+            this.consecutiveStartupAborts += 1
+            this.pendingRebuildNotice = label
+            delayQueuedRetryMs = 50
+          }
+        } else {
+          this.emit({
+            phase: 'rebuilding',
+            notice: `等待源缓冲恢复后重试：${error instanceof Error ? error.message : '重建失败'}`,
+          })
+        }
       }
     } finally {
       this.rebuildInFlight = false
+      const queued = this.pendingRebuildNotice
+      this.pendingRebuildNotice = null
+      if (queued && seq === this.sessionSeq && !this.disposed && this.server) {
+        const scheduleNext = () => {
+          if (seq !== this.sessionSeq || this.disposed || !this.server) return
+          const { videoRole, audioRole } = this.stateValue
+          const vSnap = this.options.bufferSource.snapshot(videoRole)
+          const aSnap = this.options.bufferSource.snapshot(audioRole)
+          if (vSnap && vSnap.segments.length > 0 && aSnap && aSnap.segments.length > 0) {
+            void this.rebuildMuxer(queued)
+          }
+        }
+        if (delayQueuedRetryMs > 0) {
+          if (this.queuedRebuildTimer !== undefined) clearTimeout(this.queuedRebuildTimer)
+          this.queuedRebuildTimer = setTimeout(() => {
+            this.queuedRebuildTimer = undefined
+            scheduleNext()
+          }, delayQueuedRetryMs)
+        } else {
+          scheduleNext()
+        }
+      }
     }
   }
 
   private refreshSyncStatus(): void {
     const telemetry = this.latestClientTelemetry
-    if (!telemetry || this.stateValue.phase !== 'active' || !this.activePlan || !this.muxer) {
+    if (!telemetry || this.stateValue.phase !== 'active' || !this.activePlan || !this.muxer || !this.muxerVideoOrigin) {
       if (this.stateValue.syncStatus.updatedAt !== null) {
         this.emit({ syncStatus: { ...EMPTY_SYNC } })
       }
@@ -697,17 +852,15 @@ export class CastManager {
     const vAnchor = this.latestAnchors[videoRole]
     let pcAheadSeconds: number | null = null
 
-    if (outSnap && vSnap && vAnchor && vAnchor.generation === this.activePlan.videoGeneration) {
-      const startIdx = vSnap.segments.findIndex(seg => seg.sequence === this.activePlan!.videoStartSequence)
-      const anchorIdx = vSnap.segments.findIndex(seg => seg.sequence === vAnchor.sequence)
-      if (startIdx >= 0 && anchorIdx >= 0) {
-        let pcElapsed = 0
-        if (anchorIdx >= startIdx) {
-          for (let i = startIdx; i < anchorIdx; i++) pcElapsed += vSnap.segments[i]!.duration
-        } else {
-          for (let i = anchorIdx; i < startIdx; i++) pcElapsed -= vSnap.segments[i]!.duration
-        }
-        pcElapsed += vAnchor.inSegmentOffset
+    if (outSnap && vSnap && vAnchor && vAnchor.generation === this.muxerVideoOrigin.generation) {
+      const measured = measureElapsedFromOrigin(
+        this.muxerVideoOrigin,
+        vSnap,
+        vAnchor.sequence,
+        vAnchor.inSegmentOffset,
+      )
+      if (measured.ok) {
+        let pcElapsed = measured.elapsed
         const now = Date.now()
         const pcElapsedSinceAnchor = this.latestAnchorReceivedAt > 0
           ? Math.min(2, Math.max(0, (now - this.latestAnchorReceivedAt) / 1_000))
@@ -722,7 +875,7 @@ export class CastManager {
           pcElapsed += pcElapsedSinceAnchor
         } else {
           const castTail = telemetry.mode === 'fmp4' && this.muxer.fmp4?.latestVideoSeconds != null
-            ? this.muxer.fmp4.latestVideoSeconds
+            ? (this.muxer.fmp4.latestVideoSeconds - (this.muxer.fmp4.firstVideoSeconds ?? 0))
             : outSnap.totalEmittedDurationSeconds
           castPlayhead = castTail - telemetry.edgeLagSeconds
         }
@@ -776,17 +929,24 @@ export class CastManager {
     this.sessionSeq += 1
     if (this.driftTimer !== undefined) { clearTimeout(this.driftTimer); this.driftTimer = undefined }
     if (this.noClientTimer !== undefined) { clearTimeout(this.noClientTimer); this.noClientTimer = undefined }
+    if (this.queuedRebuildTimer !== undefined) { clearTimeout(this.queuedRebuildTimer); this.queuedRebuildTimer = undefined }
+    this.unsubscribeBufferSnapshots?.()
+    this.unsubscribeBufferSnapshots = undefined
     const device = this.stateValue.activeDevice
     const muxer = this.muxer
     const server = this.server
     this.muxer = null
     this.server = null
     this.activePlan = null
+    this.muxerVideoOrigin = null
+    this.muxerAudioOrigin = null
     this.latestClientTelemetry = null
     this.nextMuxRunId = 0
     this.nextMediaSequence = 0
     this.nextDiscontinuitySequence = 0
     this.rebuildInFlight = false
+    this.pendingRebuildNotice = null
+    this.consecutiveStartupAborts = 0
 
     if (device) {
       await (this.options.dlnaStop ?? dlnaStop)(device, { timeoutMs: 1_500 }).catch(() => {})

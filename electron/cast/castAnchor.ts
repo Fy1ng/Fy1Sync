@@ -49,6 +49,97 @@ export type CastDriftDecision =
     driftSeconds?: number
   }
 
+/**
+ * Tracks a running muxer's fixed timeline origin for one source role across BufferManager's
+ * 180s sliding-window segment evictions. Evicting older segments advances `currentSequence`
+ * and accumulates their exact EXTINF durations into `elapsedSeconds`, so elapsed time from
+ * the muxer's real start remains strictly continuous with zero jump across evictions.
+ */
+export interface CastOriginTracker {
+  readonly generation: string
+  readonly baseSequence: number
+  currentSequence: number
+  elapsedSeconds: number
+  discontinuityCrossed: boolean
+  broken: boolean
+  readonly knownDurations: Map<number, number>
+  readonly knownDiscontinuities: Set<number>
+}
+
+export function createOriginTracker(
+  generation: string,
+  startSequence: number,
+  initialSnapshot?: BufferRoleSnapshot | null,
+): CastOriginTracker {
+  const tracker: CastOriginTracker = {
+    generation,
+    baseSequence: startSequence,
+    currentSequence: startSequence,
+    elapsedSeconds: 0,
+    discontinuityCrossed: false,
+    broken: false,
+    knownDurations: new Map(),
+    knownDiscontinuities: new Set(),
+  }
+  if (initialSnapshot) observeOriginSnapshot(tracker, initialSnapshot)
+  return tracker
+}
+
+export function observeOriginSnapshot(
+  tracker: CastOriginTracker,
+  snapshot: BufferRoleSnapshot | null,
+): void {
+  if (!snapshot || snapshot.generation !== tracker.generation || tracker.broken) return
+  for (const segment of snapshot.segments) {
+    if (segment.sequence < tracker.currentSequence) continue
+    tracker.knownDurations.set(segment.sequence, segment.duration)
+    if (segment.discontinuity && segment.sequence > tracker.baseSequence) {
+      tracker.knownDiscontinuities.add(segment.sequence)
+    }
+  }
+  const earliest = snapshot.segments[0]?.sequence
+  if (earliest === undefined) return
+  while (tracker.currentSequence < earliest) {
+    const duration = tracker.knownDurations.get(tracker.currentSequence)
+    if (duration === undefined) {
+      tracker.broken = true
+      return
+    }
+    if (tracker.knownDiscontinuities.has(tracker.currentSequence)) {
+      tracker.discontinuityCrossed = true
+    }
+    tracker.elapsedSeconds = (Math.round((tracker.elapsedSeconds + duration) * 1_000_000) / 1_000_000) || 0
+    tracker.knownDurations.delete(tracker.currentSequence)
+    tracker.knownDiscontinuities.delete(tracker.currentSequence)
+    tracker.currentSequence += 1
+  }
+  if (tracker.knownDiscontinuities.has(tracker.currentSequence)) {
+    tracker.discontinuityCrossed = true
+  }
+}
+
+export function measureElapsedFromOrigin(
+  tracker: CastOriginTracker,
+  snapshot: BufferRoleSnapshot | null,
+  targetSequence: number,
+  targetOffset: number,
+): { ok: true; elapsed: number } | { ok: false; reason: 'generation-changed' | 'discontinuity' | 'segment-unavailable' } {
+  if (!snapshot) return { ok: false, reason: 'segment-unavailable' }
+  if (snapshot.generation !== tracker.generation) return { ok: false, reason: 'generation-changed' }
+  observeOriginSnapshot(tracker, snapshot)
+  if (tracker.broken) return { ok: false, reason: 'segment-unavailable' }
+  if (tracker.discontinuityCrossed) return { ok: false, reason: 'discontinuity' }
+  const relative = measureElapsedFromStart(
+    snapshot.segments,
+    tracker.currentSequence,
+    targetSequence,
+    targetOffset,
+  )
+  if (!relative.ok) return relative
+  const elapsed = (Math.round((tracker.elapsedSeconds + relative.elapsed) * 1_000_000) / 1_000_000) || 0
+  return { ok: true, elapsed }
+}
+
 function validAnchor(anchor: CastRoleAnchor): boolean {
   return (
     typeof anchor.generation === 'string'
@@ -176,6 +267,7 @@ export function evaluateAnchorDrift(
   newVideoAnchor: CastRoleAnchor,
   newAudioAnchor: CastRoleAnchor,
   thresholdSeconds = 0.25,
+  origins?: { video?: CastOriginTracker | null; audio?: CastOriginTracker | null },
 ): CastDriftDecision {
   if (!videoSnapshot || !audioSnapshot) return { rebuild: true, reason: 'segment-unavailable' }
   if (
@@ -187,20 +279,34 @@ export function evaluateAnchorDrift(
     return { rebuild: true, reason: 'generation-changed' }
   }
 
-  const videoElapsed = measureElapsedFromStart(
-    videoSnapshot.segments,
-    activePlan.videoStartSequence,
-    newVideoAnchor.sequence,
-    newVideoAnchor.inSegmentOffset,
-  )
+  const videoElapsed = origins?.video
+    ? measureElapsedFromOrigin(
+      origins.video,
+      videoSnapshot,
+      newVideoAnchor.sequence,
+      newVideoAnchor.inSegmentOffset,
+    )
+    : measureElapsedFromStart(
+      videoSnapshot.segments,
+      activePlan.videoStartSequence,
+      newVideoAnchor.sequence,
+      newVideoAnchor.inSegmentOffset,
+    )
   if (!videoElapsed.ok) return { rebuild: true, reason: videoElapsed.reason }
 
-  const audioElapsed = measureElapsedFromStart(
-    audioSnapshot.segments,
-    activePlan.audioStartSequence,
-    newAudioAnchor.sequence,
-    newAudioAnchor.inSegmentOffset,
-  )
+  const audioElapsed = origins?.audio
+    ? measureElapsedFromOrigin(
+      origins.audio,
+      audioSnapshot,
+      newAudioAnchor.sequence,
+      newAudioAnchor.inSegmentOffset,
+    )
+    : measureElapsedFromStart(
+      audioSnapshot.segments,
+      activePlan.audioStartSequence,
+      newAudioAnchor.sequence,
+      newAudioAnchor.inSegmentOffset,
+    )
   if (!audioElapsed.ok) return { rebuild: true, reason: audioElapsed.reason }
 
   const currentDelta = videoElapsed.elapsed - audioElapsed.elapsed

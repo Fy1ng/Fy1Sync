@@ -45,7 +45,11 @@ export interface CastServerOptions {
   maxConcurrentRequests?: number
   /** Sliding TTL in ms for polling-only HLS players that do not hold an SSE connection (default 8000). */
   clientActiveTtlMs?: number
+  /** Max wait in ms for `/live.ts` socket drain before disconnecting a stalled client (default 10000). */
+  tsDrainTimeoutMs?: number
   getMuxer: () => CastMuxer | null
+  /** Optional lifecycle phase reporter so 503 responses distinguish rebuild windows from hard errors. */
+  getPhase?: () => 'idle' | 'starting' | 'active' | 'rebuilding' | 'error'
   /** Optional directories from recently retired muxers kept readable briefly across rebuilds. */
   getFallbackDirectories?: () => readonly string[]
   onStatsChange?: (stats: CastServerStats) => void
@@ -56,6 +60,10 @@ const SEGMENT_FILE = /^(?:segment_\d+_\d{9}\.(?:ts|m4s)|init_\d+\.mp4)$/
 const MAX_CLIENTS_DEFAULT = 4
 const MAX_CONCURRENT_REQUESTS_DEFAULT = 24
 const CLIENT_ACTIVE_TTL_MS_DEFAULT = 8_000
+const TS_DRAIN_TIMEOUT_MS_DEFAULT = 10_000
+const TS_MAX_BUFFERED_BYTES = 8 * 1024 * 1024
+const MAX_SSE_PER_CLIENT = 4
+const TELEMETRY_BODY_TIMEOUT_MS = 5_000
 const MAX_TELEMETRY_BYTES = 1024
 
 function inside(root: string, candidate: string): boolean {
@@ -133,7 +141,11 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   const eventsUrl = new URL('./events', location.href).href;
 
   let es = null;
+  let esReconnectTimer = null;
   let activeMode = 'hls';
+  let manualHls = false;
+  let autoFallbackRecoverable = false;
+  let pausedQuotaDropped = false;
   let modeGen = 0;
   let attachingMse = false;
   let lastFallbackDetail = '';
@@ -146,27 +158,40 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   let headroom = 0.9;
   let lastBufEnd = null;
   let lagSamples = [];
+  let gapWaitSince = null;
 
   function safeTargetLag() {
     return Math.max(1.4, segDur * 0.78 + headroom);
   }
 
-  function jumpAcrossSmallGap() {
-    if (video.buffered.length === 0) return false;
+  function jumpAcrossSmallGap(allowImmediate = false) {
+    if (video.buffered.length === 0) { gapWaitSince = null; return false; }
     const t = video.currentTime;
     for (let i = 0; i < video.buffered.length; i++) {
       const s = video.buffered.start(i);
       const e = video.buffered.end(i);
-      if (t >= s - 0.05 && t <= e + 0.05) return false;
-      if (s > t && s - t <= 0.4) {
-        try { video.currentTime = s + 0.02; return true; } catch {}
+      if (t >= s - 0.05 && t < e - 0.05) {
+        gapWaitSince = null;
+        return false;
+      }
+      if (s > t && s - t <= 1.5) {
+        const now = Date.now();
+        if (gapWaitSince === null) gapWaitSince = now;
+        const waitedMs = now - gapWaitSince;
+        if (waitedMs >= 300 || (allowImmediate && s - t >= 0.15)) {
+          gapWaitSince = null;
+          try { video.currentTime = s + 0.02; return true; } catch {}
+        }
+        return false;
       }
     }
+    gapWaitSince = null;
     return false;
   }
 
   function canUseMse(mime) {
-    const candidates = [mime, 'video/mp4; codecs="avc1.64002a, mp4a.40.2"', 'video/mp4'];
+    if (!mime || typeof mime !== 'string') return null;
+    const candidates = [mime];
     const impls = [];
     if (typeof window.ManagedMediaSource === 'function') impls.push({ ctor: window.ManagedMediaSource, managed: true, name: 'MMS' });
     if (typeof window.MediaSource === 'function') impls.push({ ctor: window.MediaSource, managed: false, name: 'MSE' });
@@ -190,6 +215,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     mseStarted = false;
     lastBufEnd = null;
     lagSamples = [];
+    gapWaitSince = null;
     video.playbackRate = 1;
   }
 
@@ -197,11 +223,19 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     modeBtn.textContent = activeMode === 'fmp4' ? '切换为 AirPlay / HLS' : '切换为低延迟模式';
   }
 
-  function startHls(reason, detail) {
+  function startHls(reason, detail, opts) {
     modeGen += 1;
     attachingMse = false;
+    pausedQuotaDropped = false;
     cleanupMse();
     activeMode = 'hls';
+    if (reason === 'manual' || reason === 'airplay') {
+      manualHls = true;
+      autoFallbackRecoverable = false;
+    } else if (reason === 'fallback') {
+      manualHls = false;
+      autoFallbackRecoverable = Boolean(opts && opts.recoverable);
+    }
     updateModeLabel();
     video.disableRemotePlayback = false;
     video.setAttribute('x-webkit-airplay', 'allow');
@@ -210,8 +244,9 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     video.load();
     video.play().catch(() => {});
     if (reason === 'fallback') {
-      lastFallbackDetail = detail || '';
-      statusEl.textContent = 'HLS 兼容模式' + (lastFallbackDetail ? '（低延迟回退：' + lastFallbackDetail + '）' : '');
+      lastFallbackDetail = detail || '未知原因';
+      try { console.warn('[cast-watch] fMP4 fallback to HLS:', lastFallbackDetail); } catch {}
+      statusEl.textContent = 'HLS 兼容模式（低延迟回退：' + lastFallbackDetail + '）';
     } else {
       lastFallbackDetail = '';
       statusEl.textContent = 'HLS 兼容模式（支持 AirPlay）';
@@ -221,14 +256,17 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
   async function startLowLatency(retryCount = 0) {
     const gen = ++modeGen;
     lastFallbackDetail = '';
+    manualHls = false;
+    autoFallbackRecoverable = false;
+    pausedQuotaDropped = false;
     cleanupMse();
     activeMode = 'fmp4';
     updateModeLabel();
     if (typeof window.MediaSource !== 'function' && typeof window.ManagedMediaSource !== 'function') {
-      startHls('fallback', '当前 Safari 未开放 MediaSource（请在地址栏左侧点「大小」→「请求桌面网站」或升级 iPadOS 17.1+）');
+      startHls('fallback', '当前 Safari 未开放 MediaSource（请在地址栏左侧点「大小」→「请求桌面网站」或升级 iPadOS 17.1+）', { recoverable: false });
       return;
     }
-    statusEl.textContent = '正在连接低延迟流…';
+    statusEl.textContent = retryCount > 0 ? '正在等待低延迟流恢复…' : '正在连接低延迟流…';
     const abort = new AbortController();
     mseAbort = abort;
 
@@ -242,16 +280,37 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
       return;
     }
     if (abort.signal.aborted || gen !== modeGen) return;
-    if (response.status === 503 && retryCount < 2) {
-      statusEl.textContent = '等待低延迟关键帧就绪…';
-      reconnectTimer = setTimeout(() => { if (activeMode === 'fmp4' && gen === modeGen) void startLowLatency(retryCount + 1); }, 1000);
+    if (response.status === 503) {
+      const castStatus = (response.headers.get('x-cast-status') || '').toLowerCase();
+      const retryAfterSec = Number.parseFloat(response.headers.get('retry-after') || '');
+      const isRebuilding = castStatus === 'rebuilding';
+      const isTransient = isRebuilding || castStatus === 'waiting-keyframe' || castStatus === 'busy' || Number.isFinite(retryAfterSec);
+      const maxRetries = isRebuilding ? 20 : 10;
+      if (isTransient && retryCount < maxRetries) {
+        const baseMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : 1000;
+        const delayMs = Math.min(2500, Math.round(baseMs * (retryCount < 3 ? 1 : 1.5)));
+        statusEl.textContent = isRebuilding
+          ? '片源重连或切换画质中，等待低延迟流恢复…'
+          : '等待低延迟关键帧就绪…';
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (activeMode === 'fmp4' && gen === modeGen) void startLowLatency(retryCount + 1);
+        }, delayMs);
+        return;
+      }
+      startHls('fallback', 'live.mp4 HTTP 503 (' + (castStatus || 'timeout') + ')', { recoverable: true });
       return;
     }
     if (!response.ok || !response.body) {
-      startHls('fallback', !response.ok ? 'live.mp4 HTTP ' + response.status : '浏览器不支持 fetch 流式读取');
+      startHls('fallback', !response.ok ? 'live.mp4 HTTP ' + response.status : '浏览器不支持 fetch 流式读取', { recoverable: false });
       return;
     }
-    const serverMime = response.headers.get('x-cast-mime') || 'video/mp4; codecs="avc1.64002a, mp4a.40.2"';
+    const serverMime = response.headers.get('x-cast-mime') || '';
+    if (!serverMime) {
+      try { abort.abort(); } catch {}
+      startHls('fallback', '服务端未提供编解码器信息', { recoverable: false });
+      return;
+    }
     const rawSegDur = Number.parseFloat(response.headers.get('x-cast-seg-duration') || '');
     segDur = Number.isFinite(rawSegDur) ? Math.min(5.0, Math.max(1.5, rawSegDur)) : 2.5;
     headroom = 0.9;
@@ -260,7 +319,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     const mseImpl = canUseMse(serverMime);
     if (!mseImpl) {
       try { abort.abort(); } catch {}
-      startHls('fallback', '不支持编码 ' + serverMime);
+      startHls('fallback', '浏览器不支持编码 ' + serverMime, { recoverable: false });
       return;
     }
 
@@ -284,7 +343,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     if (abort.signal.aborted || gen !== modeGen) return;
     if (!opened || ms.readyState !== 'open') {
       try { abort.abort(); } catch {}
-      startHls('fallback', mseImpl.name + ' sourceopen 超时');
+      startHls('fallback', mseImpl.name + ' sourceopen 超时', { recoverable: false });
       return;
     }
 
@@ -294,7 +353,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
       try { sb.mode = 'segments'; } catch {}
     } catch (err) {
       try { abort.abort(); } catch {}
-      startHls('fallback', 'addSourceBuffer 失败 (' + (err && err.message ? err.message : mseImpl.mime) + ')');
+      startHls('fallback', 'addSourceBuffer 失败 (' + (err && err.message ? err.message : mseImpl.mime) + ')', { recoverable: false });
       return;
     }
 
@@ -303,14 +362,15 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     const drain = () => {
       if (abort.signal.aborted || sb.updating || ms.readyState !== 'open') return;
       if (queue.length === 0) {
-        // Only trim old history when idle and safely buffered so remove() never stalls an incoming burst.
+        // Only trim old history strictly behind currentTime when idle and safely buffered.
         if (video.buffered.length > 0 && !trimming) {
           const start = video.buffered.start(0);
           const end = video.buffered.end(video.buffered.length - 1);
-          if (video.currentTime - start > 50 && end - video.currentTime > 1.8) {
+          const trimEnd = video.currentTime - 25;
+          if (video.currentTime - start > 50 && trimEnd > start + 1 && end - video.currentTime > 1.8) {
             try {
               trimming = true;
-              sb.remove(start, Math.max(start + 1, video.currentTime - 25));
+              sb.remove(start, trimEnd);
             } catch { trimming = false; }
           }
         }
@@ -335,11 +395,25 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
         sb.appendBuffer(chunk);
       } catch (err) {
         if (err && err.name === 'QuotaExceededError' && video.buffered.length > 0) {
-          queue.unshift(chunk);
-          try {
-            const start = video.buffered.start(0);
-            sb.remove(start, Math.max(start + 1, video.currentTime - 2));
-          } catch {}
+          const start = video.buffered.start(0);
+          const trimEnd = video.currentTime - 2;
+          if (trimEnd > start + 0.5) {
+            // Never remove buffered media at or after currentTime.
+            queue.unshift(chunk);
+            try {
+              trimming = true;
+              sb.remove(start, trimEnd);
+            } catch { trimming = false; }
+          } else if (video.paused) {
+            // Paused near the front of the buffer: keep future buffer intact and resume live on play.
+            queue.length = 0;
+            pausedQuotaDropped = true;
+            try { abort.abort(); } catch {}
+            statusEl.textContent = '已暂停（缓冲已满，继续播放将自动接续最新直播）';
+          } else {
+            queue.length = 0;
+            try { abort.abort(); } catch {}
+          }
         }
       }
     };
@@ -363,7 +437,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
             if (!userPaused) video.play().catch(() => { statusEl.textContent = '低延迟流已就绪，请点画面播放'; });
           }
         } else if (!userPaused && video.readyState < 3) {
-          if (jumpAcrossSmallGap()) video.play().catch(() => {});
+          if (jumpAcrossSmallGap(false)) video.play().catch(() => {});
         }
       }
       drain();
@@ -384,20 +458,51 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
         }
       }
     } catch {}
-    if (!abort.signal.aborted && activeMode === 'fmp4') {
+    if (!abort.signal.aborted && activeMode === 'fmp4' && !pausedQuotaDropped && gen === modeGen) {
       statusEl.textContent = '流已重建，正在重新连接低延迟流…';
-      reconnectTimer = setTimeout(() => { if (activeMode === 'fmp4') void startLowLatency(); }, 700);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (activeMode === 'fmp4' && gen === modeGen) void startLowLatency(0);
+      }, 700);
     }
   }
 
   function connectEvents() {
     if (typeof EventSource !== 'function') return;
+    if (esReconnectTimer) { clearTimeout(esReconnectTimer); esReconnectTimer = null; }
+    try { if (es) { es.close(); es = null; } } catch {}
     try {
-      es = new EventSource(eventsUrl);
-      es.addEventListener('reload', () => {
-        if (activeMode === 'fmp4') void startLowLatency();
-        else startHls('reload');
+      const nextEs = new EventSource(eventsUrl);
+      es = nextEs;
+      nextEs.addEventListener('ready', () => {
+        if (activeMode === 'fmp4' && reconnectTimer && !pausedQuotaDropped) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+          void startLowLatency(0);
+        }
       });
+      nextEs.addEventListener('reload', () => {
+        if (activeMode === 'fmp4' || (!manualHls && autoFallbackRecoverable)) {
+          void startLowLatency(0);
+        } else {
+          startHls('reload');
+        }
+      });
+      nextEs.onerror = () => {
+        if (es !== nextEs) return;
+        if (nextEs.readyState === EventSource.CLOSED && document.visibilityState === 'visible') {
+          try { nextEs.close(); } catch {}
+          es = null;
+          if (!esReconnectTimer) {
+            esReconnectTimer = setTimeout(() => {
+              esReconnectTimer = null;
+              if (document.visibilityState === 'visible' && (!es || es.readyState === EventSource.CLOSED)) {
+                connectEvents();
+              }
+            }, 1500);
+          }
+        }
+      };
     } catch {}
   }
   connectEvents();
@@ -412,7 +517,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     if (video.currentTime < start - 0.05) {
       try { video.currentTime = start + 0.02; } catch {}
     } else {
-      jumpAcrossSmallGap();
+      jumpAcrossSmallGap(false);
     }
     const lag = end - video.currentTime;
     if (!Number.isFinite(lag)) return;
@@ -482,6 +587,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
 
   function sendBye() {
     cleanupMse();
+    if (esReconnectTimer) { clearTimeout(esReconnectTimer); esReconnectTimer = null; }
     try { if (es) { es.close(); es = null; } } catch {}
     try {
       if (navigator.sendBeacon) {
@@ -490,12 +596,15 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     } catch {}
   }
 
-  window.addEventListener('pagehide', sendBye);
-  window.addEventListener('beforeunload', sendBye);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      if (!es) connectEvents();
-      if (activeMode === 'fmp4' && video.buffered.length > 0) {
+  function onResumeVisible() {
+    if (document.visibilityState !== 'visible') return;
+    if (!es || es.readyState === EventSource.CLOSED) connectEvents();
+    if (activeMode === 'fmp4') {
+      if (!mseAbort && !userPaused && !pausedQuotaDropped) {
+        void startLowLatency(0);
+        return;
+      }
+      if (video.buffered.length > 0) {
         const end = video.buffered.end(video.buffered.length - 1);
         if (end - video.currentTime > segDur + headroom + 2.0) {
           try { video.currentTime = Math.max(video.buffered.start(0), end - safeTargetLag()); } catch {}
@@ -503,11 +612,28 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
         }
       }
     }
-  });
+  }
+
+  window.addEventListener('pagehide', sendBye);
+  window.addEventListener('beforeunload', sendBye);
+  window.addEventListener('pageshow', onResumeVisible);
+  document.addEventListener('visibilitychange', onResumeVisible);
 
   setInterval(sendTelemetry, 1000);
+  video.addEventListener('play', () => {
+    userPaused = false;
+    if (pausedQuotaDropped && activeMode === 'fmp4') {
+      pausedQuotaDropped = false;
+      void startLowLatency(0);
+    }
+  });
   video.addEventListener('playing', () => {
     userPaused = false;
+    if (pausedQuotaDropped && activeMode === 'fmp4') {
+      pausedQuotaDropped = false;
+      void startLowLatency(0);
+      return;
+    }
     if (activeMode === 'fmp4' && video.buffered.length > 0) {
       const end = video.buffered.end(video.buffered.length - 1);
       if (Number.isFinite(end) && end - video.currentTime > segDur + headroom + 2.5) {
@@ -519,10 +645,10 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     }
     sendTelemetry();
   });
-  video.addEventListener('pause', () => { userPaused = true; statusEl.textContent = '已暂停'; sendTelemetry(); });
+  video.addEventListener('pause', () => { userPaused = true; if (!pausedQuotaDropped) statusEl.textContent = '已暂停'; sendTelemetry(); });
   video.addEventListener('waiting', () => {
     if (activeMode === 'fmp4' && mseStarted && !userPaused) {
-      if (!jumpAcrossSmallGap()) {
+      if (!jumpAcrossSmallGap(true)) {
         video.playbackRate = 1;
         headroom = Math.min(1.8, headroom + 0.35);
       }
@@ -534,7 +660,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
 
   modeBtn.addEventListener('click', () => {
     if (activeMode === 'fmp4') startHls('manual');
-    else void startLowLatency();
+    else void startLowLatency(0);
   });
 
   if (typeof video.webkitShowPlaybackTargetPicker === 'function') {
@@ -547,7 +673,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
 
   reloadBtn.addEventListener('click', () => {
     if (activeMode === 'fmp4') {
-      if (video.buffered.length > 0) {
+      if (!pausedQuotaDropped && video.buffered.length > 0) {
         const end = video.buffered.end(video.buffered.length - 1);
         if (Number.isFinite(end) && end - video.currentTime > safeTargetLag() + 0.6) {
           try { video.currentTime = Math.max(video.buffered.start(0), end - safeTargetLag()); } catch {}
@@ -557,7 +683,7 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
           return;
         }
       }
-      void startLowLatency();
+      void startLowLatency(0);
       return;
     }
     try {
@@ -589,13 +715,13 @@ function buildWatchPageHtml(hlsRelativePath: string, title = 'Fy1Sync 局域网�
     if (activeMode === 'fmp4') {
       const err = video.error;
       const detail = err ? ('播放器错误 code=' + err.code + (err.message ? ' ' + err.message : '')) : '播放器错误';
-      startHls('fallback', detail);
+      startHls('fallback', detail, { recoverable: false });
     } else {
       statusEl.textContent = '播放受阻，可点击「追回最新直播」或复制地址到支持 HLS 的播放器。';
     }
   });
 
-  void startLowLatency();
+  void startLowLatency(0);
 })();
 </script>
 </body>
@@ -614,6 +740,7 @@ export class CastServer {
   private readonly maxClients: number
   private readonly maxConcurrentRequests: number
   private readonly clientActiveTtlMs: number
+  private readonly tsDrainTimeoutMs: number
   private server?: Server
   private boundPort = 0
   private inFlightRequests = 0
@@ -633,6 +760,7 @@ export class CastServer {
     this.maxClients = options.maxClients ?? MAX_CLIENTS_DEFAULT
     this.maxConcurrentRequests = options.maxConcurrentRequests ?? MAX_CONCURRENT_REQUESTS_DEFAULT
     this.clientActiveTtlMs = options.clientActiveTtlMs ?? CLIENT_ACTIVE_TTL_MS_DEFAULT
+    this.tsDrainTimeoutMs = options.tsDrainTimeoutMs ?? TS_DRAIN_TIMEOUT_MS_DEFAULT
   }
 
   private pruneExpiredClients(now = Date.now()): boolean {
@@ -810,10 +938,7 @@ export class CastServer {
         res.end()
         return
       }
-      await this.handleTelemetry(req, res, normalizeIpv4(remote) ?? remote ?? 'unknown', commonHeaders)
-      return
-    }
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
+    } else if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, { ...commonHeaders, allow: 'GET, HEAD' })
       res.end()
       return
@@ -827,8 +952,26 @@ export class CastServer {
       this.inFlightRequests >= this.maxConcurrentRequests
       || (!isKnownClient && knownClients.length >= this.maxClients)
     ) {
-      res.writeHead(503, { ...commonHeaders, 'retry-after': '1' })
+      res.writeHead(503, { ...commonHeaders, 'retry-after': '1', 'x-cast-status': 'busy' })
       res.end()
+      return
+    }
+
+    if (resource === 'telemetry') {
+      this.inFlightRequests += 1
+      let released = false
+      const releaseTelemetry = () => {
+        if (released) return
+        released = true
+        this.inFlightRequests = Math.max(0, this.inFlightRequests - 1)
+      }
+      res.once('close', releaseTelemetry)
+      res.once('finish', releaseTelemetry)
+      try {
+        await this.handleTelemetry(req, res, clientIp, commonHeaders)
+      } finally {
+        releaseTelemetry()
+      }
       return
     }
 
@@ -882,7 +1025,7 @@ export class CastServer {
     const muxer = this.options.getMuxer()
     const snapshot = muxer?.outputSnapshot()
     if (!muxer || !snapshot) {
-      res.writeHead(503, { ...commonHeaders, 'retry-after': '1' })
+      res.writeHead(503, { ...commonHeaders, 'retry-after': '1', 'x-cast-status': 'rebuilding' })
       res.end()
       return
     }
@@ -892,7 +1035,7 @@ export class CastServer {
       try {
         body = await readFile(snapshot.playlistPath)
       } catch {
-        res.writeHead(503, { ...commonHeaders, 'retry-after': '1' })
+        res.writeHead(503, { ...commonHeaders, 'retry-after': '1', 'x-cast-status': 'rebuilding' })
         res.end()
         return
       }
@@ -913,7 +1056,10 @@ export class CastServer {
       res.once('close', () => abort.abort())
       if (!fmp4 || !(await fmp4.waitUntilReady(abort.signal, 8_000))) {
         if (!res.headersSent) {
-          res.writeHead(503, { ...commonHeaders, 'retry-after': '1' })
+          const status = this.options.getPhase?.() === 'rebuilding' || this.options.getPhase?.() === 'starting'
+            ? 'rebuilding'
+            : 'waiting-keyframe'
+          res.writeHead(503, { ...commonHeaders, 'retry-after': '1', 'x-cast-status': status })
           res.end()
         }
         return
@@ -982,22 +1128,39 @@ export class CastServer {
       try {
         for await (const chunk of muxer.streamCompleteTsSegments(abort.signal)) {
           if (abort.signal.aborted || res.destroyed) break
+          if (res.writableLength > TS_MAX_BUFFERED_BYTES) {
+            abort.abort()
+            res.destroy()
+            break
+          }
           if (!res.write(chunk)) {
-            await new Promise<void>(resolve => {
-              const done = () => {
-                abort.signal.removeEventListener('abort', done)
-                res.removeListener('drain', done)
-                resolve()
+            const drained = await new Promise<boolean>(resolve => {
+              let settled = false
+              const finish = (ok: boolean) => {
+                if (settled) return
+                settled = true
+                clearTimeout(timer)
+                abort.signal.removeEventListener('abort', onAbort)
+                res.removeListener('drain', onDrain)
+                resolve(ok)
               }
-              abort.signal.addEventListener('abort', done, { once: true })
-              res.once('drain', done)
+              const onAbort = () => finish(false)
+              const onDrain = () => finish(true)
+              const timer = setTimeout(() => {
+                abort.abort()
+                res.destroy()
+                finish(false)
+              }, this.tsDrainTimeoutMs)
+              abort.signal.addEventListener('abort', onAbort, { once: true })
+              res.once('drain', onDrain)
             })
+            if (!drained) break
           }
         }
       } catch {
         /* Client disconnect or muxer stopped. */
       }
-      if (!res.writableEnded) res.end()
+      if (!res.writableEnded && !res.destroyed) res.end()
       return
     }
 
@@ -1064,6 +1227,7 @@ export class CastServer {
     clientIp: string,
     commonHeaders: Record<string, string>,
   ): void {
+    this.inFlightRequests += 1
     res.writeHead(200, {
       ...commonHeaders,
       'content-type': 'text/event-stream; charset=utf-8',
@@ -1078,6 +1242,12 @@ export class CastServer {
       set = new Set()
       this.sseClients.set(clientIp, set)
     }
+    while (set.size >= MAX_SSE_PER_CLIENT) {
+      const oldest = set.values().next().value
+      if (!oldest) break
+      set.delete(oldest)
+      try { oldest.end() } catch {}
+    }
     set.add(res)
     this.sseClientIps.add(clientIp)
     this.recentClientSeen.delete(clientIp)
@@ -1090,17 +1260,21 @@ export class CastServer {
     const cleanup = () => {
       if (closed) return
       closed = true
+      this.inFlightRequests = Math.max(0, this.inFlightRequests - 1)
       const current = this.sseClients.get(clientIp)
       if (current) {
         current.delete(res)
         if (current.size === 0) {
           this.sseClients.delete(clientIp)
+          this.sseClientIps.delete(clientIp)
           this.recentClientSeen.delete(clientIp)
           if (this.lastTelemetryClientIp === clientIp) {
             this.lastTelemetryClientIp = null
             try { this.options.onClientTelemetry?.(null) } catch {}
           }
         }
+      } else {
+        this.sseClientIps.delete(clientIp)
       }
       this.emitStats()
     }
@@ -1116,15 +1290,30 @@ export class CastServer {
   ): Promise<void> {
     const chunks: Buffer[] = []
     let bytes = 0
-    for await (const chunk of req) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      bytes += buf.byteLength
-      if (bytes > MAX_TELEMETRY_BYTES) {
-        res.writeHead(413, commonHeaders)
-        res.end()
-        return
+    let timedOut = false
+    const bodyTimer = setTimeout(() => {
+      timedOut = true
+      try { req.destroy() } catch {}
+    }, TELEMETRY_BODY_TIMEOUT_MS)
+    try {
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        bytes += buf.byteLength
+        if (bytes > MAX_TELEMETRY_BYTES) {
+          res.writeHead(413, commonHeaders)
+          res.end()
+          return
+        }
+        chunks.push(buf)
       }
-      chunks.push(buf)
+    } catch {
+      if (!res.headersSent) {
+        res.writeHead(timedOut ? 408 : 400, commonHeaders)
+        res.end()
+      }
+      return
+    } finally {
+      clearTimeout(bodyTimer)
     }
     let parsed: Record<string, unknown>
     try {
@@ -1142,6 +1331,7 @@ export class CastServer {
         }
         this.sseClients.delete(clientIp)
       }
+      this.sseClientIps.delete(clientIp)
       this.recentClientSeen.delete(clientIp)
       if (this.lastTelemetryClientIp === clientIp) {
         this.lastTelemetryClientIp = null

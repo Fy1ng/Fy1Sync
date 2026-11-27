@@ -92,7 +92,8 @@ describe('CastServer security and endpoints', () => {
     const badRange = await fetch(`${endpoints.baseUrl}/segment_0_000000000.ts`, { headers: { range: 'bytes=999-1000' } })
     expect(badRange.status).toBe(416)
 
-    // Serves Safari /watch relay page with AirPlay picker hook & strict CSP allowing MSE blob URLs
+    // Serves Safari /watch relay page with AirPlay picker hook, strict CSP, exact codec check,
+    // rebuild 503 patience, paused QuotaExceededError guard, and iOS EventSource.CLOSED reconnect
     const watchRes = await fetch(endpoints.watchUrl)
     expect(watchRes.status).toBe(200)
     expect(watchRes.headers.get('content-security-policy')).toContain("default-src 'self'")
@@ -100,6 +101,10 @@ describe('CastServer security and endpoints', () => {
     const html = await watchRes.text()
     expect(html).toContain('x-webkit-airplay="allow"')
     expect(html).toContain('webkitShowPlaybackTargetPicker')
+    expect(html).not.toContain("'video/mp4; codecs=\"avc1.64002a, mp4a.40.2\"', 'video/mp4'")
+    expect(html).toContain('x-cast-status')
+    expect(html).toContain('EventSource.CLOSED')
+    expect(html).toContain('pausedQuotaDropped')
 
     // Streams complete-segment /live.ts
     const tsRes = await fetch(endpoints.tsUrl!)
@@ -154,6 +159,162 @@ describe('CastServer security and endpoints', () => {
     // Closes cleanly and immediately refuses new connections
     await server.close()
     await expect(fetch(endpoints.hlsUrl)).rejects.toThrow()
+  })
+
+  it('clears sseClientIps on SSE close/bye so later HLS polling counts the client, protects /events & /telemetry concurrency, and marks rebuilding 503', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-srv2-'))
+    dirs.push(dir)
+    const playlistPath = path.join(dir, 'index.m3u8')
+    await writeFile(playlistPath, '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nsegment_0_000000000.ts\n')
+
+    let rebuilding = false
+    const fakeMuxer = {
+      fmp4: {
+        mimeType: 'video/mp4; codecs="hvc1.1.6.L120.90, mp4a.40.2"',
+        waitUntilReady: async () => !rebuilding,
+        subscribe: () => () => {},
+      },
+      outputSnapshot: () => rebuilding ? null : ({
+        muxId: 'm2',
+        directory: dir,
+        outputContainer: 'mpegts' as const,
+        compatibility: {
+          videoCodec: 'h264',
+          audioCodec: 'aac',
+          videoContainer: 'mpegts' as const,
+          audioContainer: 'mpegts' as const,
+          supportsTsOutput: true,
+          supportsFmp4Output: true,
+          recommendedOutput: 'mpegts' as const,
+        },
+        playlistPath,
+        segments: [],
+        nextSequence: 0,
+        removedDiscontinuities: 0,
+        totalEmittedDurationSeconds: 0,
+        lastSegmentEndPdtMs: null,
+      }),
+      async *streamCompleteTsSegments() {
+        yield Buffer.alloc(4 * 1024 * 1024, 0x47)
+      },
+    } as unknown as CastMuxer
+
+    const server = new CastServer({
+      bindAddress: '127.0.0.1',
+      netmask: '255.0.0.0',
+      maxConcurrentRequests: 1,
+      getMuxer: () => (rebuilding ? null : fakeMuxer),
+      getPhase: () => (rebuilding ? 'rebuilding' : 'active'),
+    })
+    servers.push(server)
+    const ep = await server.start()
+
+    // Open an SSE connection -> occupies the single concurrency slot so /telemetry & /events return 503 busy
+    const sseAbort = new AbortController()
+    const sseRes = await fetch(`${ep.baseUrl}/events`, { signal: sseAbort.signal })
+    expect(sseRes.status).toBe(200)
+    expect(server.stats.activeClients).toBe(1)
+
+    const busyTel = await fetch(`${ep.baseUrl}/telemetry`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ state: 'playing', seekableLagSeconds: 1.2 }),
+    })
+    expect(busyTel.status).toBe(503)
+    expect(busyTel.headers.get('x-cast-status')).toBe('busy')
+
+    const busySse = await fetch(`${ep.baseUrl}/events`)
+    expect(busySse.status).toBe(503)
+    expect(busySse.headers.get('x-cast-status')).toBe('busy')
+
+    // Close SSE -> sseClientIps must be cleaned so subsequent plain HLS polling counts the client!
+    sseAbort.abort()
+    await sseRes.body?.cancel().catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(server.stats.activeClients).toBe(0)
+
+    const hlsRes = await fetch(ep.hlsUrl)
+    expect(hlsRes.status).toBe(200)
+    expect(server.stats.activeClients).toBe(1)
+
+    // Rebuilding state returns 503 with x-cast-status: rebuilding + retry-after
+    rebuilding = true
+    const rebuildRes = await fetch(ep.mp4Url)
+    expect(rebuildRes.status).toBe(503)
+    expect(rebuildRes.headers.get('x-cast-status')).toBe('rebuilding')
+    expect(rebuildRes.headers.get('retry-after')).toBe('1')
+  })
+
+  it('disconnects stalled /live.ts clients when drain times out', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-ts-drain-'))
+    dirs.push(dir)
+    const playlistPath = path.join(dir, 'index.m3u8')
+    await writeFile(playlistPath, '#EXTM3U\n#EXT-X-VERSION:3\n')
+
+    let yielded = 0
+    let resolveServerAbort!: () => void
+    const serverAborted = new Promise<void>(resolve => { resolveServerAbort = resolve })
+    const fakeMuxer = {
+      fmp4: { mimeType: 'video/mp4; codecs="avc1.64002a, mp4a.40.2"', waitUntilReady: async () => true, subscribe: () => () => {} },
+      outputSnapshot: () => ({
+        muxId: 'm3',
+        directory: dir,
+        outputContainer: 'mpegts' as const,
+        compatibility: {
+          videoCodec: 'h264',
+          audioCodec: 'aac',
+          videoContainer: 'mpegts' as const,
+          audioContainer: 'mpegts' as const,
+          supportsTsOutput: true,
+          supportsFmp4Output: true,
+          recommendedOutput: 'mpegts' as const,
+        },
+        playlistPath,
+        segments: [],
+        nextSequence: 0,
+        removedDiscontinuities: 0,
+        totalEmittedDurationSeconds: 0,
+        lastSegmentEndPdtMs: null,
+      }),
+      async *streamCompleteTsSegments(signal: AbortSignal) {
+        signal.addEventListener('abort', () => resolveServerAbort(), { once: true })
+        const big = Buffer.alloc(1024 * 1024, 0x47)
+        while (!signal.aborted && yielded < 200) {
+          yielded += 1
+          yield big
+        }
+      },
+    } as unknown as CastMuxer
+
+    const server = new CastServer({
+      bindAddress: '127.0.0.1',
+      netmask: '255.0.0.0',
+      tsDrainTimeoutMs: 120,
+      getMuxer: () => fakeMuxer,
+    })
+    servers.push(server)
+    const ep = await server.start()
+
+    // Open a raw TCP socket, send GET /live.ts, and pause reading so the kernel TCP window
+    // fills and forces server backpressure -> tsDrainTimeoutMs / buffer cap aborts & disconnects it.
+    const net = await import('node:net')
+    const pathname = new URL(ep.tsUrl!).pathname
+    const sock = net.createConnection({ host: '127.0.0.1', port: ep.port }, () => {
+      sock.pause()
+      sock.write(`GET ${pathname} HTTP/1.1\r\nHost: 127.0.0.1:${ep.port}\r\nConnection: close\r\n\r\n`)
+    })
+    sock.on('error', () => {})
+
+    try {
+      await Promise.race([
+        serverAborted,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('/live.ts did not time out stalled client')), 3000)),
+      ])
+      expect(yielded).toBeGreaterThan(0)
+      expect(yielded).toBeLessThan(200)
+    } finally {
+      sock.destroy()
+    }
   })
 
   it('refuses binding 0.0.0.0', async () => {

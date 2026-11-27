@@ -180,6 +180,8 @@ interface RoleRuntime {
   diagnosticError: PlaybackDiagnosticInput['error']
   diagnosticErrorAt: number
   switchingLevel: boolean
+  lastPlaybackRate: number
+  rateRecoveredAt: number
   element: HTMLVideoElement
   attachment: MediaAttachment | null
   attachmentAbort: AbortController | null
@@ -216,6 +218,7 @@ export class MediaEngine {
         observationRevision: 0,
         continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null,
         fragment: null, fragmentAt: 0, diagnosticError: null, diagnosticErrorAt: 0, switchingLevel: false,
+        lastPlaybackRate: 1, rateRecoveredAt: 0,
         element,
         attachment: null,
         attachmentAbort: null,
@@ -233,6 +236,13 @@ export class MediaEngine {
     const onEvent = (event: Event) => {
       if (event.type === 'seeked') this.resolveSeek(role)
       const runtime = this.runtime.get(role)
+      if (event.type === 'ratechange' && runtime) {
+        const rate = element.playbackRate
+        if (Math.abs(runtime.lastPlaybackRate - 1) > 1e-3 && Math.abs(rate - 1) <= 1e-3) {
+          runtime.rateRecoveredAt = performance.now()
+        }
+        runtime.lastPlaybackRate = rate
+      }
       if (event.type === 'playing' && runtime?.switchingLevel && element.readyState >= element.HAVE_FUTURE_DATA) {
         runtime.switchingLevel = false
         runtime.observationRevision++
@@ -353,6 +363,8 @@ export class MediaEngine {
     runtime.fragment = null
     runtime.diagnosticError = null
     runtime.switchingLevel = false
+    runtime.lastPlaybackRate = 1
+    runtime.rateRecoveredAt = 0
 
     this.state[role] = {
       ...this.state[role],
@@ -700,10 +712,14 @@ export class MediaEngine {
 
   /**
    * Read the current local-buffer fragment anchor for one role when playback is steady
-   * at 1.0x and not seeking. Returns null during seeks, pauses, rate changes, or when
-   * currentTime has drifted outside the last reported fragment bounds.
+   * at 1.0x (or optionally within a gentle micro-nudge band while already casting) and not
+   * seeking. Smoothly bridges brief rate-nudge recoveries without dropping anchors at
+   * fragment edges before the next `FRAG_CHANGED` arrives.
    */
-  castAnchor(role: SourceRole): CastPlaybackAnchor | null {
+  castAnchor(
+    role: SourceRole,
+    options: { allowMicroRateNudge?: boolean } = {},
+  ): CastPlaybackAnchor | null {
     const runtime = this.runtime.get(role)
     const state = this.state[role]
     if (!runtime || !state.descriptor || state.status !== 'ready') return null
@@ -711,19 +727,25 @@ export class MediaEngine {
     const fragment = runtime.playingFragment
     if (!generation || !fragment) return null
     const video = runtime.element
+    const rateDiff = Math.abs(video.playbackRate - 1)
+    const maxRateDiff = options.allowMicroRateNudge ? 0.08 : 1e-3
     if (
       video.paused
       || video.seeking
       || video.ended
-      || video.playbackRate !== 1
+      || !Number.isFinite(video.playbackRate)
+      || rateDiff > maxRateDiff
       || video.readyState < video.HAVE_FUTURE_DATA
       || runtime.pendingSeek !== null
       || runtime.switchingLevel
     ) {
       return null
     }
+    const recentlyRecoveredRate = runtime.rateRecoveredAt > 0
+      && performance.now() - runtime.rateRecoveredAt <= 1_500
+    const upperSlack = recentlyRecoveredRate ? 0.25 : 0.05
     const rawOffset = video.currentTime - fragment.start
-    if (!Number.isFinite(rawOffset) || rawOffset < -0.05 || rawOffset > fragment.duration + 0.05) {
+    if (!Number.isFinite(rawOffset) || rawOffset < -0.05 || rawOffset > fragment.duration + upperSlack) {
       return null
     }
     const inSegmentOffset = Math.min(fragment.duration, Math.max(0, rawOffset))
@@ -739,9 +761,12 @@ export class MediaEngine {
   }
 
   /** Sample both roles synchronously at the same instant for cast alignment. */
-  castAnchorPair(now: () => number = () => performance.now()): CastAnchorPair | null {
-    const official = this.castAnchor('official')
-    const commentary = this.castAnchor('commentary')
+  castAnchorPair(
+    now: () => number = () => performance.now(),
+    options: { allowMicroRateNudge?: boolean } = {},
+  ): CastAnchorPair | null {
+    const official = this.castAnchor('official', options)
+    const commentary = this.castAnchor('commentary', options)
     if (!official || !commentary) return null
     return { official, commentary, sampledAtMs: now() }
   }

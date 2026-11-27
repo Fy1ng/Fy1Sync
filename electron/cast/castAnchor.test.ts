@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { BufferRoleSnapshot } from '../bufferManager'
-import { evaluateAnchorDrift, planCastAlignment, type CastRoleAnchor } from './castAnchor'
+import {
+  createOriginTracker,
+  evaluateAnchorDrift,
+  measureElapsedFromOrigin,
+  observeOriginSnapshot,
+  planCastAlignment,
+  type CastRoleAnchor,
+} from './castAnchor'
 
 function makeSnapshot(
   role: 'official' | 'commentary',
@@ -169,5 +176,72 @@ describe('castAnchor', () => {
       { generation: 'gen-a', sequence: 22, inSegmentOffset: 0.5, cc: 0 },
       0.25,
     )).toEqual({ rebuild: true, reason: 'generation-changed' })
+  })
+
+  it('preserves continuous elapsed time and drift detection across 180s sliding-window segment evictions', () => {
+    // Build a 240s stream of 3s segments (80 segments), sliding a 180s (60-segment) window.
+    const makeWindow = (role: 'official' | 'commentary', gen: string, firstSeq: number, count: number): BufferRoleSnapshot => ({
+      role,
+      generation: gen,
+      directory: `/tmp/${role}`,
+      nextSequence: firstSeq + count,
+      removedDiscontinuities: 0,
+      segments: Array.from({ length: count }, (_, idx) => ({
+        sequence: firstSeq + idx,
+        uri: `segment_0_${String(firstSeq + idx).padStart(9, '0')}.ts`,
+        duration: 3,
+      })),
+    })
+
+    const vInitial = makeWindow('official', 'gen-v', 0, 60)
+    const aInitial = makeWindow('commentary', 'gen-a', 10, 60)
+    const planRes = planCastAlignment(
+      vInitial,
+      aInitial,
+      { generation: 'gen-v', sequence: 0, inSegmentOffset: 1.2, cc: 0 },
+      { generation: 'gen-a', sequence: 10, inSegmentOffset: 0.4, cc: 0 },
+    )
+    expect(planRes.ok).toBe(true)
+    if (!planRes.ok) return
+
+    const vOrigin = createOriginTracker('gen-v', planRes.plan.videoStartSequence, vInitial)
+    const aOrigin = createOriginTracker('gen-a', planRes.plan.audioStartSequence, aInitial)
+
+    // Slide the 180s buffer window forward past segment 0..24 (75s evicted)
+    let vSnap = vInitial
+    let aSnap = aInitial
+    for (let evicted = 1; evicted <= 25; evicted++) {
+      vSnap = makeWindow('official', 'gen-v', evicted, 60)
+      aSnap = makeWindow('commentary', 'gen-a', 10 + evicted, 60)
+      observeOriginSnapshot(vOrigin, vSnap)
+      observeOriginSnapshot(aOrigin, aSnap)
+    }
+
+    expect(vOrigin.currentSequence).toBe(25)
+    expect(vOrigin.elapsedSeconds).toBeCloseTo(75, 5)
+
+    // Video at seq 70 + 1.5s = 211.5s from muxer origin; audio at seq 80 + 0.7s = 210.7s -> delta = +0.8s == expectedDeltaSeconds
+    const vMeasured = measureElapsedFromOrigin(vOrigin, vSnap, 70, 1.5)
+    expect(vMeasured).toEqual({ ok: true, elapsed: 211.5 })
+    expect(evaluateAnchorDrift(
+      planRes.plan,
+      vSnap,
+      aSnap,
+      { generation: 'gen-v', sequence: 70, inSegmentOffset: 1.5, cc: 0 },
+      { generation: 'gen-a', sequence: 80, inSegmentOffset: 0.7, cc: 0 },
+      0.35,
+      { video: vOrigin, audio: aOrigin },
+    )).toEqual({ rebuild: false, driftSeconds: 0 })
+
+    // Real user offset change (-1.0s) after eviction is still caught accurately
+    expect(evaluateAnchorDrift(
+      planRes.plan,
+      vSnap,
+      aSnap,
+      { generation: 'gen-v', sequence: 70, inSegmentOffset: 0.5, cc: 0 },
+      { generation: 'gen-a', sequence: 80, inSegmentOffset: 0.7, cc: 0 },
+      0.35,
+      { video: vOrigin, audio: aOrigin },
+    )).toEqual({ rebuild: true, reason: 'anchor-drift', driftSeconds: -1 })
   })
 })

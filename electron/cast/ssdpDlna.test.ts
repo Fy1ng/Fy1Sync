@@ -39,15 +39,50 @@ describe('SSDP & DLNA SSRF protection and SOAP control', () => {
     })
     const evilResp = 'HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:8080/secret\r\n\r\n'
     expect(parseSsdpResponse(evilResp, '192.168.1.50')).toBeNull()
+
+    // Reject spoofed LOCATION pointing to another LAN host (cross-host LAN SSRF)
+    const spoofedLanResp = 'HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:80/desc.xml\r\nUSN: uuid:router\r\n\r\n'
+    expect(parseSsdpResponse(spoofedLanResp, '192.168.1.50')).toBeNull()
   })
 
-  it('rejects cross-origin controlURLs in UPnP device XML', () => {
+  it('rejects cross-origin controlURLs and resolves same-origin <URLBase> while rejecting cross-origin <URLBase>', () => {
     const xml = `<root><device><friendlyName>Evil TV</friendlyName><UDN>uuid:evil</UDN><serviceList><service>
       <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
       <controlURL>http://192.168.1.99:9000/control</controlURL>
     </service></serviceList></device></root>`
     expect(parseDlnaDeviceXml(xml, 'http://192.168.1.50:8080/desc.xml')).toBeNull()
     expect(() => validateDlnaUrl('http://127.0.0.1:8080/x')).toThrow()
+
+    const xmlWithUrlBase = `<root>
+      <URLBase>http://192.168.1.50:8080/api/upnp/</URLBase>
+      <device>
+        <friendlyName>Living Room TV</friendlyName>
+        <UDN>uuid:tv-urlbase</UDN>
+        <serviceList>
+          <service>
+            <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+            <controlURL>control/avtransport</controlURL>
+          </service>
+        </serviceList>
+      </device>
+    </root>`
+    const parsedWithBase = parseDlnaDeviceXml(xmlWithUrlBase, 'http://192.168.1.50:8080/desc.xml')
+    expect(parsedWithBase?.avTransportControlUrl).toBe('http://192.168.1.50:8080/api/upnp/control/avtransport')
+
+    const xmlWithEvilUrlBase = `<root>
+      <URLBase>http://192.168.1.99:8080/api/</URLBase>
+      <device>
+        <friendlyName>Spoofed TV</friendlyName>
+        <UDN>uuid:tv-evil-base</UDN>
+        <serviceList>
+          <service>
+            <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+            <controlURL>control/avtransport</controlURL>
+          </service>
+        </serviceList>
+      </device>
+    </root>`
+    expect(parseDlnaDeviceXml(xmlWithEvilUrlBase, 'http://192.168.1.50:8080/desc.xml')).toBeNull()
   })
 
   it('completes device discovery XML parsing, SetAVTransportURI + Play, and Stop against a local mock renderer', async () => {

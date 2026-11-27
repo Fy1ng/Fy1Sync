@@ -120,15 +120,29 @@ describe('MediaEngine cast anchor sampling', () => {
       })
       expect(pair!.commentary.inSegmentOffset).toBeCloseTo(0.82, 5)
 
-      // Gate: playbackRate !== 1 rejects sampling
+      // Gate: strict default rejects playbackRate !== 1, while active cast allowMicroRateNudge bridges gentle nudges (<=0.08)
       setVideoProps(offVideo, { currentTime: 21.45, paused: false, seeking: false, playbackRate: 1.05, readyState: 4 })
+      offVideo.dispatchEvent(new Event('ratechange'))
       expect(engine.castAnchorPair()).toBeNull()
+      expect(engine.castAnchorPair(undefined, { allowMicroRateNudge: true })).not.toBeNull()
+
+      // Larger catchup rate (1.25x) is rejected even with allowMicroRateNudge
+      setVideoProps(offVideo, { currentTime: 21.45, paused: false, seeking: false, playbackRate: 1.25, readyState: 4 })
+      offVideo.dispatchEvent(new Event('ratechange'))
+      expect(engine.castAnchorPair(undefined, { allowMicroRateNudge: true })).toBeNull()
+
+      // Recovering back to 1.0x seamlessly resumes sampling and tolerates slight fragment-edge overrun (0.15s) before next FRAG_CHANGED
+      setVideoProps(offVideo, { currentTime: 22.15, paused: false, seeking: false, playbackRate: 1, readyState: 4 })
+      offVideo.dispatchEvent(new Event('ratechange'))
+      const recovered = engine.castAnchorPair()
+      expect(recovered).not.toBeNull()
+      expect(recovered!.official.inSegmentOffset).toBeCloseTo(2.0, 5)
 
       // Gate: seeking rejects sampling
       setVideoProps(offVideo, { currentTime: 21.45, paused: false, seeking: true, playbackRate: 1, readyState: 4 })
       expect(engine.castAnchorPair()).toBeNull()
 
-      // Gate: currentTime outside fragment bounds rejects stale fragment
+      // Gate: currentTime far outside fragment bounds rejects stale fragment
       setVideoProps(offVideo, { currentTime: 22.8, paused: false, seeking: false, playbackRate: 1, readyState: 4 })
       expect(engine.castAnchorPair()).toBeNull()
     } finally {

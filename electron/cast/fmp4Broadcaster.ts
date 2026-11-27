@@ -1,9 +1,10 @@
 /**
  * Parses a continuous fragmented MP4 byte stream from FFmpeg (`pipe:1`) into complete
  * ISO BMFF top-level boxes (`ftyp`, `moov`, `moof` + `mdat`), extracts the exact RFC 6381
- * MSE MIME type string from `moov`, caches the initialization segment + latest GOP starting
- * on a video keyframe so mid-stream HTTP clients start cleanly in < 0.5s, and broadcasts
- * each 0.5s fragment immediately to connected `/live.mp4` subscribers.
+ * MSE MIME type string from `moov` (`avcC`, `hvcC`, `vpcC`, `av1C`, `mp4a`), caches the
+ * initialization segment + complete latest GOP starting strictly on a video IDR keyframe
+ * (bounded by a hard byte cap so long GOPs never lose their leading IDR), and broadcasts
+ * each fragment immediately to connected `/live.mp4` subscribers.
  */
 
 export interface Fmp4Subscriber {
@@ -11,16 +12,47 @@ export interface Fmp4Subscriber {
   end: () => void
 }
 
+export interface Fmp4BroadcasterOptions {
+  /** Max buffered partial-box bytes before triggering framing resync/desync (default 16 MiB). */
+  maxPendingBytes?: number
+  /** Hard memory cap for caching the active GOP from its leading IDR keyframe (default 32 MiB). */
+  maxGopBytes?: number
+  /** Invoked when framing overflow or corrupt box headers require resync / muxer rebuild. */
+  onDesync?: (reason: string) => void
+}
+
 interface ParsedBox {
   type: string
   data: Buffer
 }
 
-const MAX_PENDING_BYTES = 16 * 1024 * 1024
-const MAX_GOP_FRAGMENTS = 24
+const DEFAULT_MAX_PENDING_BYTES = 16 * 1024 * 1024
+const DEFAULT_MAX_GOP_BYTES = 32 * 1024 * 1024
+const TOP_LEVEL_BOX_TYPES = new Set(['ftyp', 'moov', 'moof', 'mdat', 'styp', 'sidx', 'free', 'skip', 'mfra', 'prft'])
+const RESYNC_START_TYPES = new Set(['ftyp', 'moov', 'moof', 'styp'])
+const VISUAL_SAMPLE_ENTRY_HEADER_BYTES = 78
 
 function readFourCC(buf: Buffer, offset: number): string {
   return buf.toString('ascii', offset, offset + 4)
+}
+
+function isPrintableFourCC(buf: Buffer, offset: number): boolean {
+  if (offset + 4 > buf.length) return false
+  for (let i = 0; i < 4; i++) {
+    const b = buf[offset + i]!
+    if (b < 0x20 || b > 0x7e) return false
+  }
+  return true
+}
+
+function reverseBits32(value: number): number {
+  let v = value >>> 0
+  let out = 0
+  for (let i = 0; i < 32; i++) {
+    out = ((out << 1) | (v & 1)) >>> 0
+    v >>>= 1
+  }
+  return out
 }
 
 function walkChildBoxes(buf: Buffer, start: number, end: number): Array<{ type: string; start: number; end: number; headerSize: number }> {
@@ -44,6 +76,120 @@ function walkChildBoxes(buf: Buffer, start: number, end: number): Array<{ type: 
   return result
 }
 
+/**
+ * Parse ISO/IEC 14496-15 `avcC` payload into RFC 6381 codec string (e.g. `avc1.64002a`).
+ */
+export function parseAvccCodecString(payload: Buffer, sampleEntry: 'avc1' | 'avc3' = 'avc1'): string | null {
+  if (payload.length < 4) return null
+  const profile = payload[1]!.toString(16).padStart(2, '0')
+  const compat = payload[2]!.toString(16).padStart(2, '0')
+  const level = payload[3]!.toString(16).padStart(2, '0')
+  return `${sampleEntry}.${profile}${compat}${level}`
+}
+
+/**
+ * Parse ISO/IEC 14496-15 §8.3.3.1 / §E.3 `hvcC` (`HEVCDecoderConfigurationRecord`) payload
+ * into an RFC 6381 codec string (e.g. `hvc1.1.6.L120.90`, `hvc1.2.4.L150.B0`).
+ */
+export function parseHvccCodecString(payload: Buffer, sampleEntry: 'hvc1' | 'hev1' = 'hvc1'): string | null {
+  if (payload.length < 13) return null
+  const byte1 = payload[1]!
+  const profileSpaceIdx = (byte1 >> 6) & 0x03
+  const profileSpace = ['', 'A', 'B', 'C'][profileSpaceIdx] ?? ''
+  const tierFlag = (byte1 & 0x20) !== 0 ? 'H' : 'L'
+  const profileIdc = byte1 & 0x1f
+  const compatFlags = payload.readUInt32BE(2)
+  const compatHex = reverseBits32(compatFlags).toString(16).toUpperCase()
+  const levelIdc = payload[12]!
+
+  const constraintBytes: number[] = []
+  for (let i = 0; i < 6; i++) constraintBytes.push(payload[6 + i]!)
+  while (constraintBytes.length > 0 && constraintBytes.at(-1) === 0) {
+    constraintBytes.pop()
+  }
+  const constraintSuffix = constraintBytes.length > 0
+    ? `.${constraintBytes.map(b => b.toString(16).toUpperCase()).join('.')}`
+    : '.00'
+  return `${sampleEntry}.${profileSpace}${profileIdc}.${compatHex}.${tierFlag}${levelIdc}${constraintSuffix}`
+}
+
+/**
+ * Parse VP9 `vpcC` FullBox payload into RFC 6381 codec string (e.g. `vp09.00.41.08`).
+ */
+export function parseVpccCodecString(payload: Buffer): string | null {
+  if (payload.length < 7) return null
+  const profile = String(payload[4]!).padStart(2, '0')
+  const level = String(payload[5]!).padStart(2, '0')
+  const bitDepth = String((payload[6]! >> 4) & 0x0f).padStart(2, '0')
+  return `vp09.${profile}.${level}.${bitDepth}`
+}
+
+/**
+ * Parse AV1 `av1C` payload into RFC 6381 codec string (e.g. `av01.0.08M.08`).
+ */
+export function parseAv1cCodecString(payload: Buffer): string | null {
+  if (payload.length < 4) return null
+  const profile = (payload[1]! >> 5) & 0x07
+  const level = String(payload[1]! & 0x1f).padStart(2, '0')
+  const tier = (payload[2]! & 0x80) !== 0 ? 'H' : 'M'
+  const highBitDepth = (payload[2]! & 0x40) !== 0
+  const twelveBit = (payload[2]! & 0x20) !== 0
+  const bitDepth = highBitDepth ? (twelveBit ? '12' : '10') : '08'
+  return `av01.${profile}.${level}${tier}.${bitDepth}`
+}
+
+function extractVideoCodecFromStsd(buf: Buffer, stsdStart: number, stsdEnd: number): string | null {
+  const entriesStart = stsdStart + 8 // version(1) + flags(3) + entry_count(4)
+  if (entriesStart >= stsdEnd) return null
+  for (const entry of walkChildBoxes(buf, entriesStart, stsdEnd)) {
+    const childStart = entry.start + entry.headerSize + VISUAL_SAMPLE_ENTRY_HEADER_BYTES
+    if (childStart >= entry.end) continue
+    const children = walkChildBoxes(buf, childStart, entry.end)
+    if (entry.type === 'avc1' || entry.type === 'avc3') {
+      const avcC = children.find(c => c.type === 'avcC')
+      if (avcC) {
+        const parsed = parseAvccCodecString(buf.subarray(avcC.start + avcC.headerSize, avcC.end), entry.type)
+        if (parsed) return parsed
+      }
+      return `${entry.type}.64002a`
+    }
+    if (entry.type === 'hvc1' || entry.type === 'hev1') {
+      const hvcC = children.find(c => c.type === 'hvcC')
+      if (hvcC) {
+        const parsed = parseHvccCodecString(buf.subarray(hvcC.start + hvcC.headerSize, hvcC.end), entry.type)
+        if (parsed) return parsed
+      }
+      return `${entry.type}.1.6.L120.90`
+    }
+    if (entry.type === 'vp09') {
+      const vpcC = children.find(c => c.type === 'vpcC')
+      if (vpcC) {
+        const parsed = parseVpccCodecString(buf.subarray(vpcC.start + vpcC.headerSize, vpcC.end))
+        if (parsed) return parsed
+      }
+      return 'vp09.00.41.08'
+    }
+    if (entry.type === 'av01') {
+      const av1C = children.find(c => c.type === 'av1C')
+      if (av1C) {
+        const parsed = parseAv1cCodecString(buf.subarray(av1C.start + av1C.headerSize, av1C.end))
+        if (parsed) return parsed
+      }
+      return 'av01.0.08M.08'
+    }
+  }
+  return null
+}
+
+function extractAudioCodecFromStsd(buf: Buffer, stsdStart: number, stsdEnd: number): string | null {
+  const entriesStart = stsdStart + 8
+  if (entriesStart >= stsdEnd) return null
+  for (const entry of walkChildBoxes(buf, entriesStart, stsdEnd)) {
+    if (entry.type === 'mp4a') return 'mp4a.40.2'
+  }
+  return null
+}
+
 export function extractMoovInfo(moov: Buffer): {
   mimeType: string
   videoTrackId: number
@@ -60,6 +206,7 @@ export function extractMoovInfo(moov: Buffer): {
     let isVideo = false
     let isAudio = false
     let timescale = 90_000
+    let stsdBox: { start: number; end: number; headerSize: number } | null = null
 
     for (const child of walkChildBoxes(moov, box.start + box.headerSize, box.end)) {
       if (child.type === 'tkhd' && child.end - child.start >= 24) {
@@ -78,6 +225,13 @@ export function extractMoovInfo(moov: Buffer): {
             const handler = readFourCC(moov, mdiaChild.start + mdiaChild.headerSize + 8)
             if (handler === 'vide') isVideo = true
             else if (handler === 'soun') isAudio = true
+          } else if (mdiaChild.type === 'minf') {
+            for (const minfChild of walkChildBoxes(moov, mdiaChild.start + mdiaChild.headerSize, mdiaChild.end)) {
+              if (minfChild.type !== 'stbl') continue
+              for (const stblChild of walkChildBoxes(moov, minfChild.start + minfChild.headerSize, minfChild.end)) {
+                if (stblChild.type === 'stsd') stsdBox = stblChild
+              }
+            }
           }
         }
       }
@@ -87,21 +241,31 @@ export function extractMoovInfo(moov: Buffer): {
     if (isVideo) {
       if (trackId > 0) videoTrackId = trackId
       if (timescale > 0) videoTimescale = timescale
-      const avcIdx = trakSlice.indexOf(Buffer.from('avcC'))
-      if (avcIdx >= 0 && avcIdx + 8 <= trakSlice.length) {
-        const profile = trakSlice[avcIdx + 5]!.toString(16).padStart(2, '0')
-        const compat = trakSlice[avcIdx + 6]!.toString(16).padStart(2, '0')
-        const level = trakSlice[avcIdx + 7]!.toString(16).padStart(2, '0')
-        videoCodecStr = `avc1.${profile}${compat}${level}`
-      } else if (trakSlice.includes(Buffer.from('hvcC'))) {
-        videoCodecStr = 'hvc1.1.6.L120.90'
-      } else if (trakSlice.includes(Buffer.from('vpcC'))) {
-        videoCodecStr = 'vp09.00.41.08'
-      } else if (trakSlice.includes(Buffer.from('av1C'))) {
-        videoCodecStr = 'av01.0.08M.08'
+      if (stsdBox) {
+        videoCodecStr = extractVideoCodecFromStsd(moov, stsdBox.start + stsdBox.headerSize, stsdBox.end)
+      }
+      if (!videoCodecStr) {
+        // Fallback scan for synthetic/minimal moov boxes without full stsd nesting.
+        const avcIdx = trakSlice.indexOf(Buffer.from('avcC'))
+        const hvcIdx = trakSlice.indexOf(Buffer.from('hvcC'))
+        const vpcIdx = trakSlice.indexOf(Buffer.from('vpcC'))
+        const av1Idx = trakSlice.indexOf(Buffer.from('av1C'))
+        if (avcIdx >= 0 && avcIdx + 8 <= trakSlice.length) {
+          videoCodecStr = parseAvccCodecString(trakSlice.subarray(avcIdx + 4))
+        } else if (hvcIdx >= 0 && hvcIdx + 17 <= trakSlice.length) {
+          const sampleEntry = trakSlice.includes(Buffer.from('hev1')) && !trakSlice.includes(Buffer.from('hvc1')) ? 'hev1' : 'hvc1'
+          videoCodecStr = parseHvccCodecString(trakSlice.subarray(hvcIdx + 4), sampleEntry)
+        } else if (vpcIdx >= 0 && vpcIdx + 11 <= trakSlice.length) {
+          videoCodecStr = parseVpccCodecString(trakSlice.subarray(vpcIdx + 4))
+        } else if (av1Idx >= 0 && av1Idx + 8 <= trakSlice.length) {
+          videoCodecStr = parseAv1cCodecString(trakSlice.subarray(av1Idx + 4))
+        }
       }
     } else if (isAudio) {
-      if (trakSlice.includes(Buffer.from('mp4a'))) {
+      if (stsdBox) {
+        audioCodecStr = extractAudioCodecFromStsd(moov, stsdBox.start + stsdBox.headerSize, stsdBox.end)
+      }
+      if (!audioCodecStr && trakSlice.includes(Buffer.from('mp4a'))) {
         audioCodecStr = 'mp4a.40.2'
       }
     }
@@ -173,11 +337,17 @@ export function inspectMoofVideoTrack(
 }
 
 export class Fmp4Broadcaster {
+  private readonly maxPendingBytes: number
+  private readonly maxGopBytes: number
+  private readonly onDesync?: (reason: string) => void
   private pending: Buffer = Buffer.alloc(0)
+  private resyncing = false
   private ftypBox: Buffer | null = null
   private initSegment: Buffer | null = null
-  private pendingMoof: { data: Buffer; isKeyframe: boolean; decodeTimeSeconds: number | null } | null = null
+  private pendingMoof: { data: Buffer; hasVideo: boolean; isKeyframe: boolean; decodeTimeSeconds: number | null } | null = null
   private latestGop: Buffer[] = []
+  private latestGopBytes = 0
+  private hasKeyframeInGop = false
   private videoTrackId = 1
   private videoTimescale = 90_000
   private mimeTypeValue = 'video/mp4; codecs="avc1.64002a, mp4a.40.2"'
@@ -187,12 +357,18 @@ export class Fmp4Broadcaster {
   private readonly readyWaiters = new Set<() => void>()
   private closed = false
 
+  constructor(options: Fmp4BroadcasterOptions = {}) {
+    this.maxPendingBytes = options.maxPendingBytes ?? DEFAULT_MAX_PENDING_BYTES
+    this.maxGopBytes = options.maxGopBytes ?? DEFAULT_MAX_GOP_BYTES
+    this.onDesync = options.onDesync
+  }
+
   get mimeType(): string {
     return this.mimeTypeValue
   }
 
   get ready(): boolean {
-    return this.initSegment !== null && this.latestGop.length > 0
+    return this.initSegment !== null && this.hasKeyframeInGop && this.latestGop.length > 0
   }
 
   get firstVideoSeconds(): number | null {
@@ -201,6 +377,10 @@ export class Fmp4Broadcaster {
 
   get latestVideoSeconds(): number | null {
     return this.latestVideoSecondsValue
+  }
+
+  get cachedGopFragmentCount(): number {
+    return this.latestGop.length
   }
 
   waitUntilReady(signal?: AbortSignal, timeoutMs = 10_000): Promise<boolean> {
@@ -228,10 +408,23 @@ export class Fmp4Broadcaster {
   push(chunk: Buffer): void {
     if (this.closed || chunk.length === 0) return
     this.pending = this.pending.length === 0 ? chunk : Buffer.concat([this.pending, chunk])
-    if (this.pending.length > MAX_PENDING_BYTES) {
-      this.pending = Buffer.alloc(0)
-      return
+
+    if (this.resyncing) {
+      const boundary = this.findCleanBoxBoundary(this.pending, 0)
+      if (boundary < 0) {
+        // Retain only the last 7 bytes in case a box header straddles chunk boundaries.
+        this.pending = this.pending.length > 7 ? Buffer.from(this.pending.subarray(this.pending.length - 7)) : this.pending
+        return
+      }
+      this.pending = Buffer.from(this.pending.subarray(boundary))
+      this.resyncing = false
     }
+
+    if (this.pending.length > this.maxPendingBytes) {
+      this.handleFramingDesync(`pending buffer exceeded ${this.maxPendingBytes} bytes`)
+      if (this.resyncing) return
+    }
+
     while (this.pending.length >= 8) {
       const box = this.tryReadNextBox()
       if (!box) break
@@ -248,7 +441,9 @@ export class Fmp4Broadcaster {
     if (this.initSegment) {
       try {
         subscriber.write(this.initSegment)
-        for (const fragment of this.latestGop) subscriber.write(fragment)
+        if (this.hasKeyframeInGop) {
+          for (const fragment of this.latestGop) subscriber.write(fragment)
+        }
       } catch {
         this.subscribers.delete(subscriber)
         return () => {}
@@ -263,6 +458,7 @@ export class Fmp4Broadcaster {
     if (this.closed) return
     this.closed = true
     this.pending = Buffer.alloc(0)
+    this.pendingMoof = null
     this.wakeReadyWaiters()
     for (const sub of this.subscribers) {
       try { sub.end() } catch {}
@@ -270,17 +466,72 @@ export class Fmp4Broadcaster {
     this.subscribers.clear()
   }
 
+  /**
+   * Scan `buf` starting at `fromOffset` for a plausible clean top-level ISO BMFF box boundary
+   * (`ftyp`, `moov`, `moof`, `styp`) whose size is valid and aligns cleanly with the next box.
+   */
+  private findCleanBoxBoundary(buf: Buffer, fromOffset: number): number {
+    for (let offset = fromOffset; offset + 8 <= buf.length; offset++) {
+      if (!isPrintableFourCC(buf, offset + 4)) continue
+      const type = readFourCC(buf, offset + 4)
+      if (!RESYNC_START_TYPES.has(type)) continue
+      let size = buf.readUInt32BE(offset)
+      let headerSize = 8
+      if (size === 1) {
+        if (offset + 16 > buf.length) return offset
+        size = Number(buf.readBigUInt64BE(offset + 8))
+        headerSize = 16
+      }
+      if (size < headerSize || size > this.maxPendingBytes) continue
+      // Verify alignment with the following top-level box when enough bytes are already buffered.
+      const nextOffset = offset + size
+      if (nextOffset + 8 <= buf.length) {
+        if (!isPrintableFourCC(buf, nextOffset + 4)) continue
+        const nextType = readFourCC(buf, nextOffset + 4)
+        if (!TOP_LEVEL_BOX_TYPES.has(nextType)) continue
+        if (type === 'moof' && nextType !== 'mdat') continue
+      }
+      return offset
+    }
+    return -1
+  }
+
+  private handleFramingDesync(reason: string): void {
+    this.pendingMoof = null
+    this.latestGop = []
+    this.latestGopBytes = 0
+    this.hasKeyframeInGop = false
+    const boundary = this.findCleanBoxBoundary(this.pending, 1)
+    if (boundary > 0) {
+      this.pending = Buffer.from(this.pending.subarray(boundary))
+      this.resyncing = false
+    } else {
+      this.pending = this.pending.length > 7 ? Buffer.from(this.pending.subarray(this.pending.length - 7)) : Buffer.alloc(0)
+      this.resyncing = true
+    }
+    try {
+      this.onDesync?.(reason)
+    } catch {
+      /* Isolate desync callback errors. */
+    }
+  }
+
   private tryReadNextBox(): ParsedBox | null {
     if (this.pending.length < 8) return null
+    if (!isPrintableFourCC(this.pending, 4)) {
+      this.handleFramingDesync('non-printable top-level box fourcc')
+      return null
+    }
     let size = this.pending.readUInt32BE(0)
     const type = readFourCC(this.pending, 4)
+    let headerSize = 8
     if (size === 1) {
       if (this.pending.length < 16) return null
       size = Number(this.pending.readBigUInt64BE(8))
+      headerSize = 16
     }
-    if (size < 8) {
-      // Corrupt framing; drop buffer to avoid infinite loop.
-      this.pending = Buffer.alloc(0)
+    if (size < headerSize || size > this.maxPendingBytes || !TOP_LEVEL_BOX_TYPES.has(type)) {
+      this.handleFramingDesync(`invalid box header type=${type} size=${size}`)
       return null
     }
     if (this.pending.length < size) return null
@@ -309,6 +560,7 @@ export class Fmp4Broadcaster {
       const info = inspectMoofVideoTrack(box.data, this.videoTrackId, this.videoTimescale)
       this.pendingMoof = {
         data: box.data,
+        hasVideo: info.hasVideo,
         isKeyframe: info.hasVideo && info.isKeyframe,
         decodeTimeSeconds: info.decodeTimeSeconds,
       }
@@ -325,14 +577,30 @@ export class Fmp4Broadcaster {
       }
       this.pendingMoof = null
 
-      if (isKeyframe || this.latestGop.length === 0) {
-        this.latestGop = [fragment]
-      } else {
-        this.latestGop.push(fragment)
-        if (this.latestGop.length > MAX_GOP_FRAGMENTS) {
-          this.latestGop = this.latestGop.slice(-MAX_GOP_FRAGMENTS)
+      if (isKeyframe) {
+        if (fragment.byteLength <= this.maxGopBytes) {
+          this.latestGop = [fragment]
+          this.latestGopBytes = fragment.byteLength
+          this.hasKeyframeInGop = true
+        } else {
+          this.latestGop = []
+          this.latestGopBytes = 0
+          this.hasKeyframeInGop = false
+        }
+      } else if (this.hasKeyframeInGop) {
+        // Keep every fragment since the most recent video IDR keyframe intact up to `maxGopBytes`.
+        // Never slice off the leading IDR; if a pathological GOP exceeds the byte cap, invalidate
+        // the cache so new joiners wait for the next clean IDR instead of decoding P-frames blind.
+        if (this.latestGopBytes + fragment.byteLength <= this.maxGopBytes) {
+          this.latestGop.push(fragment)
+          this.latestGopBytes += fragment.byteLength
+        } else {
+          this.latestGop = []
+          this.latestGopBytes = 0
+          this.hasKeyframeInGop = false
         }
       }
+
       if (this.ready) this.wakeReadyWaiters()
       for (const sub of this.subscribers) {
         try { sub.write(fragment) } catch {}

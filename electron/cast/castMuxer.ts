@@ -62,8 +62,10 @@ export interface CastMuxerOptions {
   videoRole?: Role
   audioRole?: Role
   plan: CastAlignmentPlan
-  /** Optional container override; defaults to compatibility.recommendedOutput. */
+  /** Optional strict container override; throws if unsupported by probed codecs. */
   outputContainer?: CastInputContainer
+  /** Optional soft container preference (e.g. DLNA MPEG-TS mode); falls back to recommendedOutput if unsupported. */
+  preferredOutputContainer?: CastInputContainer
   /** Monotonic run ID across rebuilds so segment filenames never collide in player caches. */
   runId?: number
   /** Starting EXT-X-MEDIA-SEQUENCE for monotonic playlist continuity across rebuilds. */
@@ -146,6 +148,7 @@ export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
   }
   const fmp4Out = spec.outputContainer === 'fmp4'
   args.push(
+    ...(fmp4Out && spec.videoCodec === 'hevc' ? ['-tag:v', 'hvc1'] : []),
     '-f', 'hls',
     '-hls_time', '2',
     '-hls_list_size', String(RAW_MANIFEST_SEGMENTS),
@@ -213,7 +216,7 @@ function writeWithBackpressure(stream: Writable, chunk: Buffer, signal: AbortSig
 export class CastMuxer {
   readonly muxId = randomUUID()
   readonly directory: string
-  readonly fmp4 = new Fmp4Broadcaster()
+  readonly fmp4: Fmp4Broadcaster
   private readonly videoRole: Role
   private readonly audioRole: Role
   private readonly runId: number
@@ -247,6 +250,11 @@ export class CastMuxer {
 
   constructor(private readonly options: CastMuxerOptions) {
     this.directory = path.resolve(options.castRootDir, this.muxId)
+    this.fmp4 = new Fmp4Broadcaster({
+      onDesync: detail => {
+        if (!this.stopped) this.requestRebuild('pipe-error', `fmp4 desync: ${detail}`)
+      },
+    })
     this.videoRole = options.videoRole ?? 'official'
     this.audioRole = options.audioRole ?? 'commentary'
     this.runId = options.runId ?? 0
@@ -307,9 +315,18 @@ export class CastMuxer {
     if (!compatibility.recommendedOutput || compatibility.unsupportedReason) {
       throw new Error(`unsupported cast media codecs: ${compatibility.unsupportedReason ?? 'unknown'}`)
     }
-    const desiredOutput = this.options.outputContainer ?? compatibility.recommendedOutput
-    if (desiredOutput === 'mpegts' && !compatibility.supportsTsOutput) {
-      throw new Error(`video codec ${compatibility.videoCodec ?? 'unknown'} cannot be muxed into MPEG-TS`)
+    let desiredOutput: CastInputContainer
+    if (this.options.outputContainer) {
+      desiredOutput = this.options.outputContainer
+      if (desiredOutput === 'mpegts' && !compatibility.supportsTsOutput) {
+        throw new Error(`video codec ${compatibility.videoCodec ?? 'unknown'} cannot be muxed into MPEG-TS`)
+      }
+    } else if (this.options.preferredOutputContainer === 'mpegts' && compatibility.supportsTsOutput) {
+      desiredOutput = 'mpegts'
+    } else if (this.options.preferredOutputContainer === 'fmp4' && compatibility.supportsFmp4Output) {
+      desiredOutput = 'fmp4'
+    } else {
+      desiredOutput = compatibility.recommendedOutput
     }
     this.outputContainerValue = desiredOutput
 

@@ -587,8 +587,10 @@ export class Session {
   }
 
   // ------------------------------------------------------------------- audio
+  private transientMuted: Partial<Record<SourceRole, boolean>> = {}
 
   setVolume(role: SourceRole, volume: number): void {
+    delete this.transientMuted[role]
     this.engine.setVolume(role, volume)
     // Dragging to zero is a mute and raising from zero is an unmute. The engine unmutes on
     // the way up by itself but does not mute on the way down, and the overlay reads its
@@ -601,15 +603,32 @@ export class Session {
   }
 
   setMuted(role: SourceRole, muted: boolean): void {
+    delete this.transientMuted[role]
     this.engine.setMuted(role, muted)
     this.updateSettings({ muted: { ...this.settingsValue.muted, [role]: muted } })
+  }
+
+  /**
+   * Session-ephemeral mute override (e.g. muting PC audio during LAN casting) that never
+   * overwrites the user's persisted `localStorage` audio settings. Pass `null` to release.
+   */
+  setTransientMute(role: SourceRole, muted: boolean | null): void {
+    if (this.disposed) return
+    if (muted === null) {
+      delete this.transientMuted[role]
+      this.engine.setMuted(role, this.settingsValue.muted[role])
+    } else {
+      this.transientMuted[role] = muted
+      this.engine.setMuted(role, muted)
+    }
+    this.notify()
   }
 
   /** Push stored volumes into freshly created elements. */
   private applyAudioSettings(): void {
     for (const role of SOURCE_ROLES) {
       this.engine.setVolume(role, this.settingsValue.volume[role])
-      this.engine.setMuted(role, this.settingsValue.muted[role])
+      this.engine.setMuted(role, this.transientMuted[role] ?? this.settingsValue.muted[role])
     }
   }
 
@@ -938,23 +957,26 @@ export class Session {
   }
 
   /** Manual playback navigation also invalidates automatic sync and updates its bookkeeping. */
-  seekPlayback(role: SourceRole, deltaSeconds: number): Promise<boolean> {
+  seekPlayback(role: SourceRole, deltaSeconds: number, options: { internal?: boolean } = {}): Promise<boolean> {
     if (!Number.isFinite(deltaSeconds) || Math.abs(deltaSeconds) > 86_400) return Promise.resolve(false)
-    return this.navigatePlayback(role, deltaSeconds)
+    return this.navigatePlayback(role, deltaSeconds, options)
   }
-  /** Linked keyboard seek (← / →): moves both streams together so an aligned pair stays aligned. */
-  seekLinkedPlayback(deltaSeconds: number): Promise<boolean> {
+  /** Linked keyboard seek (← / →) or internal cast-follow seek: moves both streams together so an aligned pair stays aligned. */
+  seekLinkedPlayback(
+    deltaSeconds: number,
+    options: { internal?: boolean; silentAtEdge?: boolean } = {},
+  ): Promise<boolean> {
     if (!Number.isFinite(deltaSeconds) || Math.abs(deltaSeconds) > 86_400 || Math.abs(deltaSeconds) < 0.001) {
       return Promise.resolve(false)
     }
     const media = this.engine.getState()
     const officialLoaded = media.official.status !== 'empty' && Boolean(this.engine.snapshot('official')?.ready)
     const commentaryLoaded = media.commentary.status !== 'empty' && Boolean(this.engine.snapshot('commentary')?.ready)
-    if (officialLoaded && commentaryLoaded) return this.navigateLinkedPlayback(deltaSeconds)
+    if (officialLoaded && commentaryLoaded) return this.navigateLinkedPlayback(deltaSeconds, options)
     const singleRole: SourceRole | null = media[this.mainRoleValue].status !== 'empty'
       ? this.mainRoleValue
       : SOURCE_ROLES.find(role => media[role].status !== 'empty') ?? null
-    return singleRole ? this.seekPlayback(singleRole, deltaSeconds) : Promise.resolve(false)
+    return singleRole ? this.seekPlayback(singleRole, deltaSeconds, options) : Promise.resolve(false)
   }
   /** A point picked on the time line, kept in the same bookkeeping as a relative seek. */
   seekPlaybackTo(role: SourceRole, target: number): Promise<boolean> {
@@ -1016,7 +1038,10 @@ export class Session {
     }
     this.notify()
   }
-  private navigateLinkedPlayback(deltaSeconds: number, options: { silentAtEdge?: boolean } = {}): Promise<boolean> {
+  private navigateLinkedPlayback(
+    deltaSeconds: number,
+    options: { silentAtEdge?: boolean; internal?: boolean } = {},
+  ): Promise<boolean> {
     if (this.disposed || this.playbackPending >= 32) return Promise.resolve(false)
     const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
     this.cancelLiveCatchup(false)
@@ -1120,13 +1145,19 @@ export class Session {
     this.playbackDrain = operation.catch(() => {})
     return operation
   }
-  private navigatePlayback(role: SourceRole, move: number | 'live' | { to: number }): Promise<boolean> {
+  private navigatePlayback(
+    role: SourceRole,
+    move: number | 'live' | { to: number },
+    options: { internal?: boolean } = {},
+  ): Promise<boolean> {
     if (!SOURCE_ROLES.includes(role) || this.disposed || this.playbackPending >= 32) return Promise.resolve(false)
     const generation = this.sourceGeneration[role]
     this.cancelLiveCatchup(false)
     this.playbackRecovery = null
     this.resetPlaybackObservation()
-    this.autoSync.cancel(true); ++this.autoRequestRevision
+    // Internal sync seeks (e.g. cast auto-follow) must not revoke auto-sync authorization
+    // or register as a manual user intervention.
+    this.autoSync.cancel(!options.internal); ++this.autoRequestRevision
     this.invalidateOffsetRequests()
     const automatic = this.automaticSeek
     const offsets = this.offsetDrain

@@ -47,6 +47,26 @@ describe('buildCastFfmpegArgs', () => {
     expect(args).not.toContain('-ss')
   })
 
+  it('passes -tag:v hvc1 on HLS fMP4 output for HEVC video streams', () => {
+    const args = buildCastFfmpegArgs({
+      videoContainer: 'mpegts',
+      audioContainer: 'mpegts',
+      videoCodec: 'hevc',
+      audioItsoffsetSeconds: 0,
+      outputContainer: 'fmp4',
+      outputDir: '/tmp/cast',
+      runId: 2,
+      enableFmp4Stream: false,
+    })
+    const hlsIdx = args.indexOf('hls')
+    const tagIdx = args.indexOf('-tag:v')
+    expect(tagIdx).toBeGreaterThan(-1)
+    expect(tagIdx).toBeLessThan(hlsIdx)
+    expect(args[tagIdx + 1]).toBe('hvc1')
+    expect(args).toContain('fmp4')
+    expect(args).toContain('init_2.mp4')
+  })
+
   it('rejects arbitrary non-pipe audio paths', () => {
     expect(() => buildCastFfmpegArgs({
       videoContainer: 'mpegts',
