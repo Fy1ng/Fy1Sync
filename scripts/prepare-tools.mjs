@@ -317,10 +317,22 @@ await cp(path.join(ffmpegSource, 'licenses'), path.join(licenses, 'ffmpeg'), { r
 await cp(path.join(ffmpegSource, 'packaging', 'ffmpeg', 'patches'), path.join(licenses, 'ffmpeg', 'packaging', 'ffmpeg', 'patches'), { recursive: true })
 await cp(path.join(downloads, manifestName), path.join(licenses, 'ffmpeg', 'build-manifest.json'))
 for (const [from, to] of [['COPYING.GPLv3', 'GPLv3.txt'], ['COPYING.LGPLv2.1', 'LGPLv2.1.txt']]) await cp(path.join(ffmpegSource, 'licenses', 'ffmpeg', from), path.join(licenses, to))
+await cp(path.join(root, 'server', 'douyin', 'fixtures', 'f2-LICENSE.txt'), path.join(licenses, 'Apache-2.0.txt'))
 await cp(path.join(provider, 'LICENSE'), path.join(licenses, 'provider-GPLv3.txt'))
 await cp(path.join(ytSource, 'LICENSE'), path.join(licenses, 'yt-dlp-LICENSE.txt'))
 await cp(path.join(root, 'LICENSE'), path.join(licenses, 'Fy1Sync-LICENSE.txt'))
 await cp(path.join(root, 'packaging', 'THIRD-PARTY-NOTICES.md'), path.join(licenses, 'THIRD-PARTY-NOTICES.md'))
+for (const fontName of ['noto-sans-sc', 'barlow-semi-condensed', 'smiley-sans']) {
+  await mkdir(path.join(licenses, 'fonts', fontName), { recursive: true })
+  await cp(path.join(root, 'src', 'studio', 'fonts', fontName, 'OFL.txt'), path.join(licenses, 'fonts', fontName, 'OFL.txt'))
+}
+await mkdir(path.join(licenses, 'fonts', 'dinish'), { recursive: true })
+await cp(path.join(root, 'src', 'recognition', 'basic-glyphs', 'DINish-OFL.txt'), path.join(licenses, 'fonts', 'dinish', 'OFL.txt'))
+await mkdir(path.join(licenses, 'ported'), { recursive: true })
+await cp(path.join(root, 'server', 'platforms', 'fixtures', 'huya-biliup-LICENSE.txt'), path.join(licenses, 'ported', 'huya-biliup-LICENSE.txt'))
+await cp(path.join(root, 'server', 'danmaku', 'fixtures', 'douyin-LICENSE.txt'), path.join(licenses, 'ported', 'douyin-LICENSE.txt'))
+await cp(path.join(root, 'server', 'danmaku', 'douyinProtocol-NOTICE.txt'), path.join(licenses, 'ported', 'douyinProtocol-NOTICE.txt'))
+await cp(path.join(root, 'server', 'douyin', 'fixtures', 'douyinLottery-NOTICE.txt'), path.join(licenses, 'ported', 'douyinLottery-NOTICE.txt'))
 await mkdir(path.join(licenses, 'douyin-http'), { recursive: true })
 for (const name of ['f2-LICENSE.txt', 'f2-NOTICE.txt', 'catbus-LICENSE.txt', 'catbus-NOTICE.txt', 'dtk-LICENSE.txt', 'dtk-NOTICE.txt']) await cp(path.join(root, 'server', 'douyin', 'fixtures', name), path.join(licenses, 'douyin-http', name))
 if (nativeBuild) {

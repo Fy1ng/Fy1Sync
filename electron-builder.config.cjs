@@ -1,6 +1,11 @@
 /** Only a generated minimal application and verified tool resources enter the release. */
 const hasMacSigningCertificate = [process.env.CSC_LINK, process.env.CSC_NAME, process.env.CSC_KEYCHAIN]
   .some(value => typeof value === 'string' && value.trim().length > 0)
+const hasMacNotarization = hasMacSigningCertificate && [
+  process.env.APPLE_ID,
+  process.env.APPLE_API_KEY,
+  process.env.APPLE_KEYCHAIN_PROFILE,
+].some(value => typeof value === 'string' && value.trim().length > 0)
 
 module.exports = {
   appId: 'cn.fy1ng.fy1sync',
@@ -21,7 +26,7 @@ module.exports = {
     { from: '.packaging/team-logos', to: 'team-logos', filter: ['manifest.json', 'events/logos/*.png', 'events/logos/*.jpg', 'events/logos/*.webp'] },
     { from: '.packaging/tools', to: 'tools', filter: ['**/*', '!**/*.map', '!**/test/**', '!**/tests/**', '!**/.cache/**', '!**/*.tsbuildinfo'] },
   ],
-  copyright: '',
+  copyright: 'Copyright (C) 2026 Fy1ng',
   // Empty metadata clears Electron's upstream company field without inventing an owner/publisher.
   extraMetadata: { author: { name: '' } },
   // OS and installer icons use the supplied artwork; the in-app title-bar mark stays unchanged.
@@ -45,8 +50,8 @@ module.exports = {
       { from: 'node_modules/electron/dist/LICENSES.chromium.html', to: 'LICENSES.chromium.html' },
     ],
   },
-  dmg: hasMacSigningCertificate ? {} : {
-    background: 'packaging/dmg-background.png',
+  dmg: {
+    ...(hasMacNotarization ? {} : { background: 'packaging/dmg-background.png' }),
     contents: [
       { x: 140, y: 110, type: 'file', name: 'Fy1Sync.app' },
       { x: 400, y: 110, type: 'link', path: '/Applications' },

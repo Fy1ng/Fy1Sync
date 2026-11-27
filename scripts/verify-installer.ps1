@@ -15,6 +15,7 @@ if ([IO.Path]::GetDirectoryName($installerFile) -ne (Join-Path $projectRoot '.re
 if ([IO.Path]::GetFileName($installerFile) -ne "Fy1Sync-$packageVersion-win-x64-nsis.exe") { throw 'Unexpected Fy1Sync installer filename' }
 $programsRoot = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs'))
 $installDirectory = [IO.Path]::GetFullPath((Join-Path $programsRoot 'Fy1Sync'))
+$updaterCacheDir = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'fy1sync-updater'))
 if ([IO.Path]::GetDirectoryName($installDirectory) -ne $programsRoot -or [IO.Path]::GetFileName($installDirectory) -cne 'Fy1Sync') { throw 'Invalid default install target' }
 if ((Test-Path -LiteralPath $programsRoot) -and ((Get-Item -LiteralPath $programsRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Default Programs directory must not be a reparse point' }
 
@@ -48,13 +49,19 @@ if ($rejectedDirectory.Length -le $limits.maximumDirectoryLength -or (Test-Path 
 $rejected = Start-Process -FilePath $installerFile -ArgumentList "/S /D=$rejectedDirectory" -WindowStyle Hidden -PassThru
 if (-not $rejected.WaitForExit(60000)) { $rejected.Kill(); throw 'Long-path rejection timed out' }
 if ($rejected.ExitCode -ne 2 -or (Test-Path -LiteralPath $rejectedDirectory) -or @(Read-UninstallEntries | Where-Object { $_.DisplayName -match '^Fy1Sync(?: |$)' }).Count -ne 0) { throw 'Installer did not reject the unsafe long destination before writing its target' }
-$assistedRejected = Start-Process -FilePath $installerFile -ArgumentList "/D=$rejectedDirectory" -WindowStyle Hidden -PassThru
-if (-not $assistedRejected.WaitForExit(60000)) { $assistedRejected.Kill(); throw 'Assisted long-path initialization rejection timed out' }
-if ($assistedRejected.ExitCode -ne 2 -or (Test-Path -LiteralPath $rejectedDirectory) -or @(Read-UninstallEntries | Where-Object { $_.DisplayName -match '^Fy1Sync(?: |$)' }).Count -ne 0) { throw 'Assisted installer did not reject its unsafe initial destination before writing' }
+# Interactive launches intentionally show a warning dialog and let the user pick a shorter folder;
+# verify silent --updated and /allusers rejections headlessly without waiting on a modal MessageBox.
+$updatedRejected = Start-Process -FilePath $installerFile -ArgumentList "--updated /S /D=$rejectedDirectory" -WindowStyle Hidden -PassThru
+if (-not $updatedRejected.WaitForExit(60000)) { $updatedRejected.Kill(); throw 'Updated long-path initialization rejection timed out' }
+if ($updatedRejected.ExitCode -ne 2 -or (Test-Path -LiteralPath $rejectedDirectory) -or @(Read-UninstallEntries | Where-Object { $_.DisplayName -match '^Fy1Sync(?: |$)' }).Count -ne 0) { throw 'Updated installer did not reject its unsafe initial destination before writing' }
+$allUsersRejected = Start-Process -FilePath $installerFile -ArgumentList "/S /allusers /D=$installDirectory" -WindowStyle Hidden -PassThru
+if (-not $allUsersRejected.WaitForExit(60000)) { $allUsersRejected.Kill(); throw 'Per-machine /allusers rejection timed out' }
+if ($allUsersRejected.ExitCode -ne 2 -or (Test-Path -LiteralPath $installDirectory) -or @(Read-UninstallEntries | Where-Object { $_.DisplayName -match '^Fy1Sync(?: |$)' }).Count -ne 0) { throw 'Installer did not reject /allusers mode' }
 $desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Fy1Sync.lnk'
 $menuShortcut = Join-Path ([Environment]::GetFolderPath('StartMenu')) 'Programs\Fy1Sync.lnk'
 $desktopBefore = Test-Path -LiteralPath $desktopShortcut
 $menuBefore = Test-Path -LiteralPath $menuShortcut
+$updaterBefore = Test-Path -LiteralPath $updaterCacheDir
 $installed = $false
 $uninstallerExitCode = $null
 try {
@@ -71,7 +78,8 @@ try {
     $entries = @(Read-UninstallEntries | Where-Object { $_.DisplayName -match '^Fy1Sync(?: |$)' })
     $expectedUninstall = '"' + $uninstaller + '" /currentuser'
     if ($entries.Count -ne 1 -or $entries[0].PSPath -notmatch 'HKEY_CURRENT_USER' -or $entries[0].UninstallString -ne $expectedUninstall -or $entries[0].DisplayVersion -ne $packageVersion) { throw 'Installer registry is not isolated to current user and target directory' }
-    if ((Test-Path -LiteralPath $desktopShortcut) -ne $desktopBefore -or (Test-Path -LiteralPath $menuShortcut) -ne $menuBefore) { throw 'Installer unexpectedly changed a shortcut' }
+    # createStartMenuShortcut is true while createDesktopShortcut is false by default.
+    if ((Test-Path -LiteralPath $desktopShortcut) -ne $desktopBefore) { throw 'Installer unexpectedly created or removed a desktop shortcut' }
     $installedRegistryKeys = @(Get-ChildItem -LiteralPath 'HKCU:\Software' | Where-Object { $_.PSChildName -notin $registryKeysBefore } | Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue).InstallLocation -eq $installDirectory } | Select-Object -ExpandProperty PSPath)
     $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WindowStyle Hidden -PassThru
     if (-not $uninstall.WaitForExit(120000)) { $uninstall.Kill(); throw 'Isolated uninstaller timed out' }
@@ -87,8 +95,9 @@ try {
     if ($remainingFiles -ne 0) { throw 'Isolated uninstaller left installed files behind' }
     if (Test-Path -LiteralPath $installDirectory) { throw 'Isolated uninstaller left its target directory behind' }
     if (@($installedRegistryKeys | Where-Object { Test-Path -LiteralPath $_ }).Count -ne 0) { throw 'Isolated uninstaller left its application registry key behind' }
-    if ((Test-Path -LiteralPath $desktopShortcut) -ne $desktopBefore -or (Test-Path -LiteralPath $menuShortcut) -ne $menuBefore) { throw 'Uninstaller unexpectedly changed a shortcut' }
-    [ordered]@{ status = 'passed'; installerExitCode = $installerExitCode; uninstallerExitCode = $uninstallerExitCode; installed = $true; uninstalled = $true; remainingFiles = $remainingFiles; targetDirectoryRemoved = $true; applicationRegistryKeysRemoved = $installedRegistryKeys.Count; currentUserOnly = $true; shortcutsUnchanged = $true; isolatedTarget = $installDirectory; defaultInstallDirectoryVerified = $true; productName = 'Fy1Sync'; installerFilename = [IO.Path]::GetFileName($installerFile); appNeverLaunched = $true; longPathRejected = $true; longPathExitCode = $rejected.ExitCode; assistedLongPathExitCode = $assistedRejected.ExitCode; rejectedTarget = $rejectedDirectory; rejectedTargetNeverCreated = $true; maximumDirectoryLength = $limits.maximumDirectoryLength; longestRelativePath = $limits.longestRelative } | ConvertTo-Json | Set-Content -LiteralPath $reportFile
+    if (-not $updaterBefore -and (Test-Path -LiteralPath $updaterCacheDir)) { throw 'Uninstaller left fy1sync-updater cache directory behind' }
+    if ((Test-Path -LiteralPath $desktopShortcut) -ne $desktopBefore -or (Test-Path -LiteralPath $menuShortcut) -ne $menuBefore) { throw 'Uninstaller unexpectedly left a shortcut state changed' }
+    [ordered]@{ status = 'passed'; installerExitCode = $installerExitCode; uninstallerExitCode = $uninstallerExitCode; installed = $true; uninstalled = $true; remainingFiles = $remainingFiles; targetDirectoryRemoved = $true; updaterCacheClean = (-not (Test-Path -LiteralPath $updaterCacheDir)); applicationRegistryKeysRemoved = $installedRegistryKeys.Count; currentUserOnly = $true; shortcutsUnchanged = $true; isolatedTarget = $installDirectory; defaultInstallDirectoryVerified = $true; productName = 'Fy1Sync'; installerFilename = [IO.Path]::GetFileName($installerFile); appNeverLaunched = $true; longPathRejected = $true; longPathExitCode = $rejected.ExitCode; updatedLongPathExitCode = $updatedRejected.ExitCode; allUsersExitCode = $allUsersRejected.ExitCode; rejectedTarget = $rejectedDirectory; rejectedTargetNeverCreated = $true; maximumDirectoryLength = $limits.maximumDirectoryLength; longestRelativePath = $limits.longestRelative } | ConvertTo-Json | Set-Content -LiteralPath $reportFile
     Write-Output 'Isolated current-user NSIS installation and uninstallation passed.'
 } catch {
     [ordered]@{ status = 'failed'; installed = $installed; isolatedTarget = $installDirectory; error = $_.Exception.Message } | ConvertTo-Json | Set-Content -LiteralPath $reportFile

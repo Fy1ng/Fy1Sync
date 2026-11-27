@@ -1,18 +1,26 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { expectedReleasePackages } from './render-release-notes.mjs'
 import { syncGitcodeRelease } from './sync-gitcode-release.mjs'
 
-async function createArtifactDirectory(version) {
+async function createArtifactDirectory(version, withRealSums = false) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-gitcode-test-'))
-  const names = [...expectedReleasePackages(version), 'SHA256SUMS.txt']
-  for (const name of names) {
-    await writeFile(path.join(dir, name), `payload:${name}`)
+  const packages = [...expectedReleasePackages(version)].sort()
+  const lines = []
+  for (const name of packages) {
+    const payload = `payload:${name}`
+    await writeFile(path.join(dir, name), payload)
+    const sha = createHash('sha256').update(payload).digest('hex')
+    lines.push(`${sha}  ${name}`)
   }
-  return { dir, names }
+  const sumsText = withRealSums ? `${lines.join('\n')}\n` : 'payload:SHA256SUMS.txt'
+  await writeFile(path.join(dir, 'SHA256SUMS.txt'), sumsText)
+  const names = [...packages, 'SHA256SUMS.txt']
+  return { dir, names, packages, sumsText }
 }
 
 test('syncGitcodeRelease skips cleanly when --if-configured is set without token', async () => {
@@ -27,7 +35,7 @@ test('syncGitcodeRelease skips cleanly when --if-configured is set without token
   assert.deepEqual(result, { skipped: true, uploaded: [], reused: [] })
 })
 
-test('syncGitcodeRelease creates missing release and uploads all 13 artifacts', async () => {
+test('syncGitcodeRelease creates missing release and uploads all 13 artifacts with SHA256SUMS.txt last', async () => {
   const { dir, names } = await createArtifactDirectory('0.5.1')
   try {
     const calls = []
@@ -66,7 +74,8 @@ test('syncGitcodeRelease creates missing release and uploads all 13 artifacts', 
     assert.equal(outcome.skipped, false)
     assert.equal(outcome.uploaded.length, 13)
     assert.equal(outcome.reused.length, 0)
-    assert.deepEqual(outcome.uploaded.sort(), names.sort())
+    assert.equal(outcome.uploaded.at(-1), 'SHA256SUMS.txt')
+    assert.deepEqual([...outcome.uploaded].sort(), [...names].sort())
     assert.ok(calls.some(call => call.method === 'POST' && call.url.endsWith('/releases')))
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -102,7 +111,96 @@ test('syncGitcodeRelease updates existing release and skips already-uploaded mat
       },
     })
     assert.equal(outcome.reused.length, 12)
-    assert.deepEqual(outcome.uploaded, [names[12]])
+    assert.deepEqual(outcome.uploaded, ['SHA256SUMS.txt'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('syncGitcodeRelease re-uploads same-size rebuilt package and SHA256SUMS.txt when remote checksums differ', async () => {
+  const { dir, packages, sumsText: oldRemoteSums } = await createArtifactDirectory('0.5.1', true)
+  try {
+    // Rebuild packages[0] with identical byte length ("payload:..." -> "REBUILT:...") and update local SHA256SUMS.txt.
+    const changedPkg = packages[0]
+    const newPayload = `REBUILT:${changedPkg}`
+    assert.equal(Buffer.byteLength(newPayload), Buffer.byteLength(`payload:${changedPkg}`))
+    await writeFile(path.join(dir, changedPkg), newPayload)
+    const newSha = createHash('sha256').update(newPayload).digest('hex')
+    const updatedSums = oldRemoteSums.replace(/^[a-f0-9]{64}(?=\s{2})/m, newSha)
+    assert.equal(Buffer.byteLength(updatedSums), Buffer.byteLength(oldRemoteSums))
+    await writeFile(path.join(dir, 'SHA256SUMS.txt'), updatedSums)
+
+    const existing = [
+      ...packages.map((name, idx) => ({
+        id: 100 + idx,
+        name,
+        size: Buffer.byteLength(`payload:${name}`),
+      })),
+      {
+        id: 200,
+        name: 'SHA256SUMS.txt',
+        size: Buffer.byteLength(oldRemoteSums),
+        browser_download_url: 'https://gitcode.example.com/releases/download/v0.5.1/SHA256SUMS.txt',
+      },
+    ]
+
+    const deletedIds = []
+    const outcome = await syncGitcodeRelease({
+      version: '0.5.1',
+      directory: dir,
+      notes: '# Rebuilt artifact',
+      token: 'test-token',
+      fetchImpl: async (url, init = {}) => {
+        if (url.endsWith('/releases/tags/v0.5.1')) {
+          return Response.json({ id: 42, tag_name: 'v0.5.1', assets: existing })
+        }
+        if (url.endsWith('/releases/42') && init.method === 'PATCH') {
+          return Response.json({ id: 42, tag_name: 'v0.5.1', assets: existing })
+        }
+        if (url === 'https://gitcode.example.com/releases/download/v0.5.1/SHA256SUMS.txt') {
+          return new Response(oldRemoteSums, { status: 200 })
+        }
+        if (url.includes('/attach_files/') && init.method === 'DELETE') {
+          deletedIds.push(Number(url.split('/').pop()))
+          return new Response(null, { status: 204 })
+        }
+        if (url.includes('/upload_url?file_name=')) {
+          const file = new URL(url).searchParams.get('file_name')
+          return Response.json({ url: `https://obs.gitcode.example.com/put/${encodeURIComponent(file)}`, headers: {} })
+        }
+        if (url.startsWith('https://obs.gitcode.example.com/put/') && init.method === 'PUT') {
+          return new Response('', { status: 200 })
+        }
+        throw new Error(`Unexpected request: ${init.method ?? 'GET'} ${url}`)
+      },
+    })
+
+    assert.equal(outcome.reused.length, 11)
+    assert.deepEqual(outcome.uploaded, [changedPkg, 'SHA256SUMS.txt'])
+    assert.deepEqual(deletedIds, [100, 200])
+
+    // When remote SHA256SUMS.txt matches local byte-for-byte and all 12 hashes/sizes match, reuse all 13.
+    const currentLocalSums = await readFile(path.join(dir, 'SHA256SUMS.txt'), 'utf8')
+    const secondOutcome = await syncGitcodeRelease({
+      version: '0.5.1',
+      directory: dir,
+      notes: '# Idempotent rerun',
+      token: 'test-token',
+      fetchImpl: async (url, init = {}) => {
+        if (url.endsWith('/releases/tags/v0.5.1')) {
+          return Response.json({ id: 42, tag_name: 'v0.5.1', assets: existing })
+        }
+        if (url.endsWith('/releases/42') && init.method === 'PATCH') {
+          return Response.json({ id: 42, tag_name: 'v0.5.1', assets: existing })
+        }
+        if (url === 'https://gitcode.example.com/releases/download/v0.5.1/SHA256SUMS.txt') {
+          return new Response(currentLocalSums, { status: 200 })
+        }
+        throw new Error(`Unexpected upload request on idempotent rerun: ${init.method ?? 'GET'} ${url}`)
+      },
+    })
+    assert.deepEqual(secondOutcome.uploaded, [])
+    assert.equal(secondOutcome.reused.length, 13)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

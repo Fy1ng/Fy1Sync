@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { lstat, readFile, readdir } from 'node:fs/promises'
 import net from 'node:net'
 import path from 'node:path'
@@ -8,6 +9,7 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const API_ORIGIN = 'https://api.gitcode.com'
 const DEFAULT_OWNER = 'Fy1ng'
 const DEFAULT_REPO = 'Fy1Sync'
+const CHECKSUMS_FILE = 'SHA256SUMS.txt'
 
 function assertSafeHttpsUrl(rawUrl) {
   let parsed
@@ -25,20 +27,48 @@ function assertSafeHttpsUrl(rawUrl) {
   return parsed.href
 }
 
+export function parseSha256Sums(text) {
+  const map = new Map()
+  if (typeof text !== 'string') return map
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const match = /^([a-f0-9]{64})\s{1,2}\*?([^\s/\\]+)$/i.exec(line)
+    if (match) {
+      map.set(match[2], match[1].toLowerCase())
+    }
+  }
+  return map
+}
+
 async function verifyLocalArtifacts(directory, version) {
-  const expected = [...expectedReleasePackages(version), 'SHA256SUMS.txt'].sort()
+  const packages = [...expectedReleasePackages(version)].sort()
+  const expected = [...packages, CHECKSUMS_FILE].sort()
   const actual = (await readdir(directory)).sort()
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     throw new Error(`Artifact directory must contain exact 13 release files for ${version}`)
   }
+  // Always upload binary packages first and SHA256SUMS.txt last.
+  const orderedNames = [...packages, CHECKSUMS_FILE]
   const files = []
-  for (const name of expected) {
+  for (const name of orderedNames) {
     const filePath = path.join(directory, name)
     const info = await lstat(filePath)
     if (!info.isFile() || info.isSymbolicLink() || info.size <= 0) {
       throw new Error(`Invalid release artifact file: ${name}`)
     }
-    files.push({ name, filePath, size: info.size })
+    const payload = await readFile(filePath)
+    if (payload.byteLength !== info.size) {
+      throw new Error(`Artifact size changed during verification: ${name}`)
+    }
+    const sha256 = createHash('sha256').update(payload).digest('hex')
+    files.push({
+      name,
+      filePath,
+      size: info.size,
+      sha256,
+      text: name === CHECKSUMS_FILE ? payload.toString('utf8') : undefined,
+    })
   }
   return files
 }
@@ -60,7 +90,37 @@ async function apiJson(fetchImpl, endpoint, token, init = {}) {
   if (!response.ok) {
     throw new Error(`GitCode API ${init.method ?? 'GET'} ${endpoint} failed with HTTP ${response.status}`)
   }
-  return await response.json()
+  if (response.status === 204 || init.expectEmpty) {
+    return null
+  }
+  const text = await response.text()
+  return text ? JSON.parse(text) : null
+}
+
+async function fetchRemoteChecksumsText(fetchImpl, asset, token) {
+  if (!asset || typeof asset !== 'object') return null
+  const candidateUrl = asset.browser_download_url ?? asset.url
+  if (typeof candidateUrl !== 'string' || !candidateUrl.trim()) return null
+  const safeUrl = assertSafeHttpsUrl(candidateUrl)
+  const parsed = new URL(safeUrl)
+  const headers = { Accept: 'text/plain' }
+  if (parsed.origin === API_ORIGIN && token) {
+    headers.Authorization = `Bearer ${token}`
+  }
+  const response = await fetchImpl(safeUrl, { method: 'GET', headers })
+  if (!response.ok) return null
+  return await response.text()
+}
+
+async function deleteExistingAssetIfNeeded(fetchImpl, repoBase, releaseId, existingAsset, token) {
+  if (!existingAsset || existingAsset.id === undefined || existingAsset.id === null) return
+  if (releaseId === undefined || releaseId === null) return
+  await apiJson(
+    fetchImpl,
+    `${repoBase}/releases/${encodeURIComponent(String(releaseId))}/attach_files/${encodeURIComponent(String(existingAsset.id))}`,
+    token,
+    { method: 'DELETE', allowNotFound: true, expectEmpty: true },
+  )
 }
 
 export async function syncGitcodeRelease({
@@ -124,14 +184,31 @@ export async function syncGitcodeRelease({
       .map(asset => [asset.name, asset]),
   )
 
+  const remoteSumsText = await fetchRemoteChecksumsText(fetchImpl, existingAssets.get(CHECKSUMS_FILE), cleanToken)
+  const remoteHashes = parseSha256Sums(remoteSumsText ?? '')
+
   const uploaded = []
   const reused = []
   for (const item of files) {
     const existing = existingAssets.get(item.name)
-    if (existing && Number(existing.size) === item.size) {
-      reused.push(item.name)
-      continue
+    if (item.name === CHECKSUMS_FILE) {
+      // Never skip SHA256SUMS.txt based on byte size alone (fixed-length hex lines always have identical byte size).
+      if (existing && uploaded.length === 0 && remoteSumsText !== null && remoteSumsText === item.text) {
+        reused.push(item.name)
+        continue
+      }
+    } else if (existing && Number(existing.size) === item.size) {
+      const remoteSha = remoteHashes.get(item.name)
+      if (!remoteSha || remoteSha === item.sha256) {
+        reused.push(item.name)
+        continue
+      }
     }
+
+    if (existing) {
+      await deleteExistingAssetIfNeeded(fetchImpl, repoBase, release?.id, existing, cleanToken)
+    }
+
     const ticket = await apiJson(
       fetchImpl,
       `${repoBase}/releases/${encodeURIComponent(tag)}/upload_url?file_name=${encodeURIComponent(item.name)}`,
