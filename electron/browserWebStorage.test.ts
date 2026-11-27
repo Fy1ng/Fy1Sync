@@ -243,6 +243,20 @@ describe('LevelDB, Chromium WebStorage/IndexedDB, Firefox LSNG and Douyin signin
     ])
     expect(JSON.stringify(read)).not.toContain('forged')
 
+    for (const browser of ['brave', 'chromium', 'vivaldi', 'opera'] as const) {
+      const readVariant = await readBrowserWebStorage({ browser, directory: profileDir }, {
+        hostSuffix: 'douyin.com',
+        keys: DOUYIN_SIGNING_STORAGE_KEYS,
+        idbDatabase: DOUYIN_SIGNING_IDB.database,
+        idbStore: DOUYIN_SIGNING_IDB.store,
+      })
+      expect(readVariant.map(item => `${item.origin}:${item.source}`).sort()).toEqual([
+        'https://lf-zt.douyin.com:local-storage',
+        'https://live.douyin.com:indexed-db',
+        'https://www.douyin.com:local-storage',
+      ])
+    }
+
     const cookies: BrowserCookie[] = [{ domain: '.douyin.com', path: '/', secure: true, httpOnly: true, session: true, name: 'sessionid', value: 'synthetic-embedded-session' }]
     const matched = matchDouyinSigningStorage(read, {
       accountUid: '12345',

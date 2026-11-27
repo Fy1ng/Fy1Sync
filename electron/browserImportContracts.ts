@@ -1,6 +1,7 @@
 import type { LoginPlatform } from './cookies'
 
-export type ImportBrowser = 'chrome' | 'edge' | 'firefox'
+export type ChromiumImportBrowser = 'chrome' | 'edge' | 'brave' | 'chromium' | 'vivaldi' | 'opera'
+export type ImportBrowser = ChromiumImportBrowser | 'firefox'
 export interface BrowserImportProfile {
   id: string
   browser: ImportBrowser

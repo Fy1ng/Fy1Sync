@@ -3,6 +3,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { BrowserImportError, importAbort, type BrowserImportErrorCode } from './browserImportError'
+import type { ChromiumImportBrowser } from './browserImportContracts'
 
 declare const __BROWSER_CREDENTIALS_SHA256__: string
 export interface BrowserKeyMaterial { content?: Buffer; cng?: Buffer; legacy?: Buffer }
@@ -16,7 +17,7 @@ function decode(value: unknown, lengths: readonly number[]): Buffer | undefined 
   return bytes
 }
 /** This subprocess owns the original user's DPAPI context. Electron stays unelevated. */
-export async function readBrowserKeys(browser: 'chrome' | 'edge', input: { appBoundKey?: string; legacyKey?: string },
+export async function readBrowserKeys(browser: ChromiumImportBrowser, input: { appBoundKey?: string; legacyKey?: string },
   options: CredentialHelperOptions, signal?: AbortSignal): Promise<BrowserKeyMaterial> {
   importAbort(signal)
   const executable = path.resolve(options.executable)

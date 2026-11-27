@@ -29,7 +29,7 @@ export function BrowserImportButton({ platform, accountId, disabled = false, bat
 }): React.ReactNode {
   const imports = useContext(ImportContext)
   return <button type="button" className={batch ? 'btn-quiet small browser-import-batch' : 'btn-quiet small'}
-    title="支持从 Edge、Chrome 或 Firefox 导入已登录账号"
+    title="支持从 Edge、Chrome、Brave 等 Chromium 内核浏览器或 Firefox 导入已登录账号"
     disabled={disabled || !imports} onClick={() => imports?.open(platform, accountId)}>
     {batch ? '批量导入账号' : '从浏览器导入'}
   </button>
@@ -283,7 +283,7 @@ function BrowserImportDialog({ request, onClose }: { request: ImportRequest; onC
         </select></label>
       </div>
       {!supported && <p role="status">仅支持在 Windows 导入浏览器账号</p>}
-      {supported && !profiles.length && phase !== 'loading' && <p role="status">未找到浏览器用户。打开 Chrome、Edge 或 Firefox 后，请刷新浏览器列表。</p>}
+      {supported && !profiles.length && phase !== 'loading' && <p role="status">未找到浏览器用户。打开 Edge、Chrome、Brave 等 Chromium 内核浏览器或 Firefox 后，请刷新浏览器列表。</p>}
       <div className="browser-import-toolbar">
         <button type="button" className="btn-quiet small" disabled={busy} onClick={() => void load()}>刷新浏览器列表</button>
         <div className="browser-import-toolbar-actions">

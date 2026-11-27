@@ -161,6 +161,38 @@ describe('browser close confirmation in import dialog', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '确认关闭' }))
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('未能完全关闭对应浏览器')
   })
+
+  it('supports selecting and closing Brave and shows Chromium hints when no browser profile is found', async () => {
+    const braveProfile = { id: 'b'.repeat(32), browser: 'brave' as const, browserName: 'Brave', name: '默认', isDefault: true }
+    vi.mocked(apiClient.listBrowserImportProfiles).mockResolvedValueOnce({
+      ok: true,
+      value: { supported: true, profiles: [] },
+    }).mockResolvedValueOnce({
+      ok: true,
+      value: { supported: true, profiles: [braveProfile] },
+    })
+    vi.mocked(apiClient.closeImportBrowser).mockResolvedValueOnce({
+      ok: true,
+      value: { status: 'closed', browserName: 'Brave' },
+    })
+    render(<BrowserLoginImportProvider><BrowserImportButton batch /></BrowserLoginImportProvider>)
+    const trigger = screen.getByRole('button', { name: '批量导入账号' })
+    expect(trigger).toHaveAttribute('title', expect.stringContaining('Brave'))
+    fireEvent.click(trigger)
+    const dialog = await screen.findByRole('dialog', { name: '批量导入账号' })
+    expect(await within(dialog).findByText(/Brave.*Chromium/)).toBeInTheDocument()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '刷新浏览器列表' }))
+    await waitFor(() => expect(within(dialog).getByLabelText('浏览器')).toHaveValue('Brave'))
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭浏览器' }))
+    const confirmBox = within(dialog).getByRole('alertdialog', { name: '确认关闭 Brave' })
+    fireEvent.click(within(confirmBox).getByRole('button', { name: '确认关闭' }))
+    await waitFor(() => expect(apiClient.closeImportBrowser).toHaveBeenCalledWith({
+      requestId: expect.any(String),
+      profileId: braveProfile.id,
+    }))
+    expect(await within(dialog).findByText('已关闭 Brave，现在可以点击「识别账号」继续')).toBeInTheDocument()
+  })
 })
 
 describe('official YouTube login protection in browser import', () => {

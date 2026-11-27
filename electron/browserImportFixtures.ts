@@ -17,6 +17,7 @@ export class BrowserImportFixtures {
   discover = async (): Promise<DiscoveredBrowserProfile[]> => this.scenario === 'no-profiles' ? [] : [
     { id: 'e'.repeat(32), browser: 'edge', browserName: 'Microsoft Edge', name: '个人', isDefault: true, directory: 'synthetic-edge', database: 'synthetic-edge' },
     { id: 'c'.repeat(32), browser: 'chrome', browserName: 'Google Chrome', name: '工作', isDefault: true, directory: 'synthetic-chrome', database: 'synthetic-chrome' },
+    { id: 'b'.repeat(32), browser: 'brave', browserName: 'Brave', name: '默认', isDefault: true, directory: 'synthetic-brave', database: 'synthetic-brave' },
     { id: 'f'.repeat(32), browser: 'firefox', browserName: 'Mozilla Firefox', name: 'default', isDefault: true, directory: 'synthetic-firefox', database: 'synthetic-firefox' },
   ]
   closeBrowser: BrowserCloseFunction = async (profile, signal) => {

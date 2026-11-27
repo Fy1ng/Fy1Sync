@@ -64,17 +64,23 @@ export function browserCookieReader(helper: CredentialHelperOptions): BrowserCoo
       const rows = statement.all(...bases.flatMap(base => [base, `.${base}`, `%.${base}`]))
       if (rows.length > 5000) throw new BrowserImportError('browser-import-decryption-failed')
       // No UAC is requested unless the selected rows actually require native keys.
-      if (!firefox && rows.some(row => (row.encrypted_value as Uint8Array)?.length)) {
+      if (profile.browser !== 'firefox' && rows.some(row => (row.encrypted_value as Uint8Array)?.length)) {
         if (!profile.localState) throw new BrowserImportError('browser-import-profile-missing')
         const stateStat = await fs.lstat(profile.localState)
         if (!stateStat.isFile() || stateStat.isSymbolicLink() || stateStat.size > 8 * 1024 * 1024) throw new BrowserImportError('browser-import-profile-missing')
         const state = JSON.parse(await fs.readFile(profile.localState, 'utf8'))
         const versions = new Set(rows.map(row => Buffer.from(row.encrypted_value as Uint8Array).subarray(0, 3).toString('ascii')))
-        material = await readBrowserKeys(profile.browser === 'chrome' ? 'chrome' : 'edge', {
-          ...(versions.has('v20') ? { appBoundKey: state.os_crypt?.app_bound_encrypted_key } : {}),
-          ...(versions.has('v10') || versions.has('v11') ? { legacyKey: state.os_crypt?.encrypted_key } : {}),
-        }, helper, signal)
-        if (material.content) master = chromiumMasterKey(material.content, material.cng)
+        const appBoundKey = versions.has('v20') && typeof state.os_crypt?.app_bound_encrypted_key === 'string'
+          ? state.os_crypt.app_bound_encrypted_key : undefined
+        const legacyKey = (versions.has('v10') || versions.has('v11')) && typeof state.os_crypt?.encrypted_key === 'string'
+          ? state.os_crypt.encrypted_key : undefined
+        if (appBoundKey || legacyKey) {
+          material = await readBrowserKeys(profile.browser, {
+            ...(appBoundKey ? { appBoundKey } : {}),
+            ...(legacyKey ? { legacyKey } : {}),
+          }, helper, signal)
+          if (material.content) master = chromiumMasterKey(material.content, material.cng)
+        }
       }
       importAbort(signal)
       for (const row of rows) {

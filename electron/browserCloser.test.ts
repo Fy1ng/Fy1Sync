@@ -59,12 +59,95 @@ describe('browser process target resolution', () => {
     })
     expect(resolveBrowserProcessTarget({
       browser: 'chrome',
+      browserName: 'Google Chrome',
+      directory: 'C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default',
+    })).toEqual({
+      imageName: 'chrome.exe',
+      excludedPathFragments: ['\\google\\chrome beta\\', '\\google\\chrome dev\\', '\\google\\chrome sxs\\', '\\chromium\\'],
+      expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\google\\chrome\\user data',
+    })
+    expect(resolveBrowserProcessTarget({
+      browser: 'chrome',
       browserName: 'Google Chrome Canary',
       directory: 'C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome SxS\\User Data\\Default',
     })).toEqual({
       imageName: 'chrome.exe',
       requiredPathFragment: '\\google\\chrome sxs\\',
       expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\google\\chrome sxs\\user data',
+    })
+    expect(resolveBrowserProcessTarget({
+      browser: 'brave',
+      browserName: 'Brave',
+      directory: 'C:\\Users\\Alice\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\Default',
+    })).toEqual({
+      imageName: 'brave.exe',
+      excludedPathFragments: ['\\bravesoftware\\brave-browser-beta\\', '\\bravesoftware\\brave-browser-nightly\\'],
+      expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\bravesoftware\\brave-browser\\user data',
+    })
+    expect(resolveBrowserProcessTarget({
+      browser: 'brave',
+      browserName: 'Brave Beta',
+      directory: 'C:\\Users\\Alice\\AppData\\Local\\BraveSoftware\\Brave-Browser-Beta\\User Data\\Default',
+    })).toEqual({
+      imageName: 'brave.exe',
+      requiredPathFragment: '\\bravesoftware\\brave-browser-beta\\',
+      expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\bravesoftware\\brave-browser-beta\\user data',
+    })
+    expect(resolveBrowserProcessTarget({
+      browser: 'brave',
+      browserName: 'Brave Nightly',
+      directory: 'C:\\Users\\Alice\\AppData\\Local\\BraveSoftware\\Brave-Browser-Nightly\\User Data\\Default',
+    })).toEqual({
+      imageName: 'brave.exe',
+      requiredPathFragment: '\\bravesoftware\\brave-browser-nightly\\',
+      expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\bravesoftware\\brave-browser-nightly\\user data',
+    })
+    expect(resolveBrowserProcessTarget({
+      browser: 'chromium',
+      browserName: 'Chromium',
+      directory: 'C:\\Users\\Alice\\AppData\\Local\\Chromium\\User Data\\Default',
+    })).toEqual({
+      imageName: 'chrome.exe',
+      requiredPathFragment: '\\chromium\\',
+      expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\chromium\\user data',
+    })
+    expect(resolveBrowserProcessTarget({
+      browser: 'vivaldi',
+      browserName: 'Vivaldi',
+      directory: 'C:\\Users\\Alice\\AppData\\Local\\Vivaldi\\User Data\\Default',
+    })).toEqual({
+      imageName: 'vivaldi.exe',
+      excludedPathFragments: ['\\vivaldi snapshot\\'],
+      expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\vivaldi\\user data',
+    })
+    expect(resolveBrowserProcessTarget({
+      browser: 'vivaldi',
+      browserName: 'Vivaldi Snapshot',
+      directory: 'C:\\Users\\Alice\\AppData\\Local\\Vivaldi Snapshot\\User Data\\Default',
+    })).toEqual({
+      imageName: 'vivaldi.exe',
+      requiredPathFragment: '\\vivaldi snapshot\\',
+      expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\vivaldi snapshot\\user data',
+    })
+    expect(resolveBrowserProcessTarget({
+      browser: 'opera',
+      browserName: 'Opera',
+      directory: 'C:\\Users\\Alice\\AppData\\Roaming\\Opera Software\\Opera Stable',
+      localState: 'C:\\Users\\Alice\\AppData\\Roaming\\Opera Software\\Opera Stable\\Local State',
+    })).toEqual({
+      imageName: 'opera.exe',
+      excludedPathFragments: ['\\opera gx\\', '\\opera beta\\', '\\opera developer\\'],
+      expectedUserDataDir: 'c:\\users\\alice\\appdata\\roaming\\opera software\\opera stable',
+    })
+    expect(resolveBrowserProcessTarget({
+      browser: 'opera',
+      browserName: 'Opera GX',
+      directory: 'C:\\Users\\Alice\\AppData\\Roaming\\Opera Software\\Opera GX Stable\\Default',
+      localState: 'C:\\Users\\Alice\\AppData\\Roaming\\Opera Software\\Opera GX Stable\\Local State',
+    })).toEqual({
+      imageName: 'opera.exe',
+      requiredPathFragment: '\\opera gx\\',
+      expectedUserDataDir: 'c:\\users\\alice\\appdata\\roaming\\opera software\\opera gx stable',
     })
     expect(resolveBrowserProcessTarget({
       browser: 'firefox',
@@ -106,6 +189,35 @@ describe('browserCloser', () => {
       expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\microsoft\\edge\\user data',
     })
     expect(waitForUnlock).toHaveBeenCalledWith(edgeProfile.database, expect.any(AbortSignal))
+  })
+
+  it('closes Brave channels using brave.exe and waits for Chromium cookie unlock', async () => {
+    const braveProfile: DiscoveredBrowserProfile = {
+      id: 'b'.repeat(32),
+      browser: 'brave',
+      browserName: 'Brave',
+      name: '默认',
+      isDefault: true,
+      directory: 'C:\\Users\\Alice\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\Default',
+      database: 'C:\\Users\\Alice\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Network\\Cookies',
+      localState: 'C:\\Users\\Alice\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\Local State',
+    }
+    let payload: Record<string, unknown> | undefined
+    const spawn = mockSpawn((stdin, child) => {
+      payload = JSON.parse(stdin)
+      child.stdout.end(JSON.stringify({ status: 'closed', initialCount: 3, remainingCount: 0 }))
+      child.emit('close', 0)
+    })
+    const waitForUnlock = vi.fn(async () => {})
+    const result = await browserCloser({ platform: 'win32', spawn, waitForUnlock })(braveProfile, new AbortController().signal)
+    expect(result).toEqual({ status: 'closed', browserName: 'Brave' })
+    expect(payload).toMatchObject({
+      imageName: 'brave.exe',
+      requiredPathFragment: null,
+      excludedPathFragments: ['\\bravesoftware\\brave-browser-beta\\', '\\bravesoftware\\brave-browser-nightly\\'],
+      expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\bravesoftware\\brave-browser\\user data',
+    })
+    expect(waitForUnlock).toHaveBeenCalledWith(braveProfile.database, expect.any(AbortSignal))
   })
 
   it('skips unlock verification when the browser is not running or for Firefox', async () => {

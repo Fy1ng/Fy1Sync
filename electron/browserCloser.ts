@@ -7,7 +7,7 @@ import { BrowserImportError, importAbort } from './browserImportError'
 import { powershellEnvironment } from './privateStorage'
 
 export interface BrowserProcessTarget {
-  imageName: 'msedge.exe' | 'chrome.exe' | 'firefox.exe'
+  imageName: 'msedge.exe' | 'chrome.exe' | 'brave.exe' | 'vivaldi.exe' | 'opera.exe' | 'firefox.exe'
   requiredPathFragment?: string
   excludedPathFragments?: readonly string[]
   expectedUserDataDir?: string
@@ -25,7 +25,10 @@ export interface BrowserCloserOptions {
 }
 
 const EDGE_NON_STABLE = ['\\microsoft\\edge beta\\', '\\microsoft\\edge dev\\', '\\microsoft\\edge sxs\\'] as const
-const CHROME_NON_STABLE = ['\\google\\chrome beta\\', '\\google\\chrome dev\\', '\\google\\chrome sxs\\'] as const
+const CHROME_NON_STABLE = ['\\google\\chrome beta\\', '\\google\\chrome dev\\', '\\google\\chrome sxs\\', '\\chromium\\'] as const
+const BRAVE_NON_STABLE = ['\\bravesoftware\\brave-browser-beta\\', '\\bravesoftware\\brave-browser-nightly\\'] as const
+const VIVALDI_NON_STABLE = ['\\vivaldi snapshot\\'] as const
+const OPERA_NON_STABLE = ['\\opera gx\\', '\\opera beta\\', '\\opera developer\\'] as const
 
 const CHANNEL_TARGETS: Record<string, Omit<BrowserProcessTarget, 'expectedUserDataDir'>> = {
   'Microsoft Edge': { imageName: 'msedge.exe', excludedPathFragments: EDGE_NON_STABLE },
@@ -36,6 +39,14 @@ const CHANNEL_TARGETS: Record<string, Omit<BrowserProcessTarget, 'expectedUserDa
   'Google Chrome Beta': { imageName: 'chrome.exe', requiredPathFragment: '\\google\\chrome beta\\' },
   'Google Chrome Dev': { imageName: 'chrome.exe', requiredPathFragment: '\\google\\chrome dev\\' },
   'Google Chrome Canary': { imageName: 'chrome.exe', requiredPathFragment: '\\google\\chrome sxs\\' },
+  'Brave': { imageName: 'brave.exe', excludedPathFragments: BRAVE_NON_STABLE },
+  'Brave Beta': { imageName: 'brave.exe', requiredPathFragment: '\\bravesoftware\\brave-browser-beta\\' },
+  'Brave Nightly': { imageName: 'brave.exe', requiredPathFragment: '\\bravesoftware\\brave-browser-nightly\\' },
+  'Chromium': { imageName: 'chrome.exe', requiredPathFragment: '\\chromium\\' },
+  'Vivaldi': { imageName: 'vivaldi.exe', excludedPathFragments: VIVALDI_NON_STABLE },
+  'Vivaldi Snapshot': { imageName: 'vivaldi.exe', requiredPathFragment: '\\vivaldi snapshot\\' },
+  'Opera': { imageName: 'opera.exe', excludedPathFragments: OPERA_NON_STABLE },
+  'Opera GX': { imageName: 'opera.exe', requiredPathFragment: '\\opera gx\\' },
   'Mozilla Firefox': { imageName: 'firefox.exe' },
 }
 
@@ -44,12 +55,12 @@ export function normalizeWindowsPath(value: string): string {
 }
 
 export function resolveBrowserProcessTarget(
-  profile: Pick<DiscoveredBrowserProfile, 'browser' | 'browserName' | 'directory'>,
+  profile: Pick<DiscoveredBrowserProfile, 'browser' | 'browserName' | 'directory' | 'localState'>,
 ): BrowserProcessTarget | null {
   const base = CHANNEL_TARGETS[profile.browserName]
   if (!base) return null
   if (profile.browser === 'firefox') return { ...base }
-  const userDataDir = path.win32.dirname(profile.directory)
+  const userDataDir = profile.localState ? path.win32.dirname(profile.localState) : path.win32.dirname(profile.directory)
   return {
     ...base,
     ...(userDataDir && userDataDir !== '.' ? { expectedUserDataDir: normalizeWindowsPath(userDataDir) } : {}),
@@ -77,7 +88,7 @@ function Get-UserDataDir([string]$commandLine) {
 
 $req = ([Console]::In.ReadToEnd()) | ConvertFrom-Json
 $image = [string]$req.imageName
-if ($image -notin @('msedge.exe', 'chrome.exe', 'firefox.exe')) { throw 'Invalid browser image' }
+if ($image -notin @('msedge.exe', 'chrome.exe', 'brave.exe', 'vivaldi.exe', 'opera.exe', 'firefox.exe')) { throw 'Invalid browser image' }
 $requiredFragment = if ($req.requiredPathFragment) { [string]$req.requiredPathFragment } else { $null }
 $excludedFragments = @()
 if ($req.excludedPathFragments) { $excludedFragments = @($req.excludedPathFragments | ForEach-Object { [string]$_ }) }
