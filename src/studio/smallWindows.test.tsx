@@ -261,6 +261,83 @@ describe('camera overlay 8-way resize, menu controls, and danmaku coexistence', 
     expect(updates.at(-1)!.x).toBeCloseTo(0.22, 2)
     expect(updates.at(-1)!.y).toBeCloseTo(0.2, 2)
   })
+
+  it('keeps camera hover and dragging smooth when danmaku hoverPause is turned off', async () => {
+    const session = makeSession()
+    const store = new CameraStore(null)
+    store.set('douyu:6979222', initialConfig)
+    setCameraStoreForTests(store)
+    await session.loadSource('commentary', {
+      kind: 'test', url: '/test-sources/commentary.mp4', input: '6979222', sourceRoom: '6979222',
+      label: '斗鱼 6979222', loop: true, viaProxy: false, platform: 'douyu',
+    })
+    primeMediaElement(session.engine.element('commentary'))
+    session.connectDanmaku('6979222')
+    session.flush()
+
+    const updates: CameraConfig['window'][] = []
+    const { container } = render(
+      <SessionProvider session={session}>
+        <ComposerProvider>
+          <DanmakuActionsProvider onOpenRecords={() => {}}>
+            <StageHarness onWindow={(w) => updates.push(w)} />
+          </DanmakuActionsProvider>
+        </ComposerProvider>
+      </SessionProvider>,
+    )
+
+    const primary = container.querySelector('.streams-primary')!
+    const danmakuHost = container.querySelector('.danmaku-stage')!
+    mockRect(primary, { left: 0, top: 0, width: 1000, height: 600 })
+    mockRect(danmakuHost, { left: 0, top: 0, width: 1000, height: 600 })
+
+    const overlay = await waitFor(() => {
+      const node = container.querySelector<HTMLElement>('.camera-overlay')
+      expect(node).not.toBeNull()
+      return node!
+    })
+    mockRect(overlay, { left: 100, top: 60, width: 200, height: 112 })
+    expect(overlay).toHaveAttribute('data-below-danmaku', 'true')
+
+    const hoverToggle = within(screen.getByRole('complementary', { name: '弹幕设置' }))
+      .getByRole('switch', { name: /鼠标悬停暂停弹幕/ })
+    fireEvent.click(hoverToggle)
+    await waitFor(() => expect(session.settings.danmaku.hoverPause).toBe(false))
+    expect(danmakuHost).toHaveAttribute('data-hover-pause', 'off')
+
+    act(() => {
+      const msg: ChatMessage = {
+        id: 'dm-2', room: '6979222', username: '观众乙', text: '不暂停的弹幕',
+        color: 0xffffff, level: 1, receivedAt: Date.now(), system: false,
+      }
+      for (const listener of danmakuListeners) {
+        listener({ event: 'state', data: { room: '6979222', state: 'connected' } })
+        listener({ event: 'danmaku', data: msg })
+      }
+    })
+    const item = await waitFor(() => {
+      const spawned = container.querySelector<HTMLElement>('.danmaku-item')
+      expect(spawned).not.toBeNull()
+      return spawned!
+    })
+    mockRect(item, { left: 120, top: 80, width: 140, height: 28 })
+
+    // Hovering the danmaku neither holds it nor opens the menu.
+    fireEvent.pointerOver(item, { clientX: 160, clientY: 90, buttons: 0 })
+    expect(item).not.toHaveClass('is-held')
+    expect(screen.queryByRole('toolbar')).toBeNull()
+
+    // With pointer-events disabled on .danmaku-item, the camera body receives hover and drag directly.
+    const body = overlay.querySelector<HTMLElement>('.camera-body')!
+    fireEvent.pointerMove(body, { clientX: 160, clientY: 90, buttons: 0 })
+    expect(overlay).toHaveAttribute('data-pointer-inside', 'true')
+    fireEvent.pointerDown(body, { button: 0, pointerId: 9, clientX: 160, clientY: 90 })
+    fireEvent.pointerMove(body, { pointerId: 9, clientX: 260, clientY: 150, buttons: 1 })
+    fireEvent.pointerUp(body, { pointerId: 9, clientX: 260, clientY: 150 })
+    expect(updates.length).toBeGreaterThan(0)
+    expect(updates.at(-1)!.x).toBeCloseTo(0.2, 2)
+    expect(updates.at(-1)!.y).toBeCloseTo(0.2, 2)
+  })
 })
 
 describe('secondary preview (.pip) drag, 8-way resize, persistence, and concise hide controls', () => {

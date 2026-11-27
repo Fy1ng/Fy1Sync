@@ -40,6 +40,8 @@ export interface DanmakuSettings {
   showGifts: boolean
   /** Float scrolling danmaku above the streamer camera overlay so the camera does not block text. */
   danmakuOverCamera: boolean
+  /** Pause a scrolling danmaku and open its hover menu when the pointer rests over it. */
+  hoverPause: boolean
 }
 
 export interface AppSettings {
@@ -94,6 +96,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     filter: { ...DEFAULT_FILTER_SETTINGS },
     showGifts: false,
     danmakuOverCamera: true,
+    hoverPause: true,
   },
   autoSyncEnabled: false,
   autoSyncIntervalSeconds: 30,
@@ -197,6 +200,7 @@ export function mergeSettings(raw: unknown): AppSettings {
       },
       showGifts: boolean(danmaku.showGifts, defaults.danmaku.showGifts),
       danmakuOverCamera: boolean(danmaku.danmakuOverCamera, defaults.danmaku.danmakuOverCamera),
+      hoverPause: boolean(danmaku.hoverPause, defaults.danmaku.hoverPause),
     },
     autoSyncEnabled: boolean(stored.autoSyncEnabled, defaults.autoSyncEnabled),
     // The sync design fixes the interval choices at 15/30/60 s.
