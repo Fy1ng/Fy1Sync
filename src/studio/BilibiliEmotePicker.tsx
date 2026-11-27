@@ -1,11 +1,17 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
-import { emoteSource } from '../core/bilibiliMetadata'
+import { emoteSource, type BilibiliEmote } from '../core/bilibiliMetadata'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
 import type { BilibiliEmoteCatalog, BilibiliEmoteItem, BilibiliEmotePackage } from '../../server/platforms/bilibiliEmotes'
 import { Icon, Popover, usePopover } from './kit'
 
-function emoteTooltip(emote: BilibiliEmoteItem, locked: boolean): string {
+export interface EmotePopoverControl {
+  isOpen: () => boolean
+  close: () => void
+}
+
+function emoteTooltip(emote: BilibiliEmoteItem, locked: boolean, missingUnique: boolean): string {
+  if (missingUnique) return `${emote.text}（暂不可发送）`
   if (!locked) return emote.text
   if (emote.requiredMedalLevel !== undefined && emote.requiredMedalLevel > 0) {
     return `${emote.text}（需粉丝勋章 ${emote.requiredMedalLevel} 级）`
@@ -33,28 +39,54 @@ export function BilibiliEmotePicker({
   room,
   canEdit,
   canSendEmote,
+  controlRef,
   onInsertText,
   onSendEmote,
 }: {
   room: string
   canEdit: boolean
   canSendEmote: boolean
+  controlRef?: React.RefObject<EmotePopoverControl | null>
   onInsertText: (text: string) => void
-  onSendEmote: (unique: string) => void
+  onSendEmote: (unique: string, emote: BilibiliEmote) => void
 }): React.ReactNode {
   const pop = usePopover()
+  const { close: closePopover } = pop
   const [catalog, setCatalog] = useState<BilibiliEmoteCatalog | null>(null)
   const [problem, setProblem] = useState('')
   const [generation, setGeneration] = useState(0)
   const [activeIndex, setActiveIndex] = useState(0)
   const [hoveredLabel, setHoveredLabel] = useState<string | null>(null)
+  const stickerDispatchLock = useRef(false)
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const openStateRef = useRef(pop.open)
+  openStateRef.current = pop.open
 
   useEffect(() => {
+    if (!controlRef) return
+    controlRef.current = {
+      isOpen: () => {
+        if (openStateRef.current) return true
+        const panel = typeof document !== 'undefined' ? document.getElementById(pop.popover.id) : null
+        return Boolean(panel && typeof panel.matches === 'function' && panel.matches(':popover-open'))
+      },
+      close: () => closePopover(),
+    }
+    return () => { controlRef.current = null }
+  }, [controlRef, closePopover, pop.popover.id])
+
+  useEffect(() => {
+    stickerDispatchLock.current = false
+    closePopover()
     setCatalog(null)
     setProblem('')
     setActiveIndex(0)
     setHoveredLabel(null)
-  }, [room])
+  }, [room, closePopover])
+
+  useEffect(() => {
+    if (canSendEmote) stickerDispatchLock.current = false
+  }, [canSendEmote])
 
   useEffect(() => {
     const releaseFeatures = apiClient.subscribeFeatures(event => {
@@ -94,8 +126,11 @@ export function BilibiliEmotePicker({
   }, [room, pop.open, generation, catalog])
 
   useEffect(() => {
-    if (!pop.open) setHoveredLabel(null)
-  }, [pop.open])
+    if (!pop.open) {
+      setHoveredLabel(null)
+      if (canSendEmote) stickerDispatchLock.current = false
+    }
+  }, [pop.open, canSendEmote])
 
   const packages = useMemo<BilibiliEmotePackage[]>(
     () => (catalog?.packages ?? []).filter(group => group.emotes.length > 0),
@@ -104,6 +139,19 @@ export function BilibiliEmotePicker({
   const safeIndex = activeIndex < packages.length ? activeIndex : 0
   const activeGroup = packages[safeIndex] ?? null
   const isInlineGroup = activeGroup ? activeGroup.pkgType === 3 : true
+
+  const onTabKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (packages.length <= 1 || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const nextIndex = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? packages.length - 1
+        : (safeIndex + (event.key === 'ArrowRight' ? 1 : -1) + packages.length) % packages.length
+    setActiveIndex(nextIndex)
+    setHoveredLabel(null)
+    tabRefs.current[nextIndex]?.focus()
+  }
 
   return (
     <>
@@ -122,12 +170,14 @@ export function BilibiliEmotePicker({
             <p className="bili-emote-status" role="status">官方未返回可用表情</p>
           ) : (
             <div className="bili-emote-picker">
-              <div className="bili-emote-tabs" role="tablist" aria-label="表情分组">
+              <div className="bili-emote-tabs" role="tablist" aria-label="表情分组" onKeyDown={onTabKeyDown}>
                 {packages.map((group, index) => (
                   <button
                     key={`${group.name}:${index}`}
+                    ref={node => { tabRefs.current[index] = node }}
                     type="button"
                     role="tab"
+                    tabIndex={index === safeIndex ? 0 : -1}
                     aria-selected={index === safeIndex}
                     className={index === safeIndex ? 'is-on' : undefined}
                     onClick={() => {
@@ -147,15 +197,18 @@ export function BilibiliEmotePicker({
                   onPointerLeave={() => setHoveredLabel(null)}
                 >
                   {activeGroup.emotes.map((emote, index) => {
-                    const isSticker = activeGroup.pkgType !== 3 && Boolean(emote.unique)
-                    const locked = isSticker && emote.unlocked === false
-                    const disabled = locked || (isSticker ? !canSendEmote : !canEdit)
-                    const label = emoteTooltip(emote, locked)
+                    const isInline = activeGroup.pkgType === 3
+                    const isSticker = !isInline && Boolean(emote.unique)
+                    const missingUnique = !isInline && !emote.unique
+                    // Fail-closed: both sticker groups and guard/inline groups require explicit `unlocked === true`.
+                    const locked = emote.unlocked !== true
+                    const disabled = locked || missingUnique || (isSticker ? !canSendEmote : !canEdit)
+                    const label = emoteTooltip(emote, locked, missingUnique)
                     return (
                       <button
                         key={`${emote.id ?? emote.unique ?? emote.text}:${index}`}
                         type="button"
-                        className={`bili-emote-btn ${isSticker ? 'is-large' : 'is-inline'} ${locked ? 'is-locked' : ''}`.trim()}
+                        className={`bili-emote-btn ${isSticker || missingUnique ? 'is-large' : 'is-inline'} ${locked || missingUnique ? 'is-locked' : ''}`.trim()}
                         title={label}
                         aria-label={label}
                         disabled={disabled}
@@ -163,10 +216,13 @@ export function BilibiliEmotePicker({
                         onFocus={() => setHoveredLabel(label)}
                         onBlur={() => setHoveredLabel(current => current === label ? null : current)}
                         onClick={() => {
+                          if (locked || missingUnique) return
                           if (isSticker && emote.unique) {
-                            onSendEmote(emote.unique)
-                            pop.close()
-                          } else {
+                            if (stickerDispatchLock.current || !canSendEmote) return
+                            stickerDispatchLock.current = true
+                            onSendEmote(emote.unique, { text: emote.text, url: emote.url })
+                            closePopover()
+                          } else if (canEdit) {
                             onInsertText(emote.text)
                           }
                         }}
@@ -178,7 +234,7 @@ export function BilibiliEmotePicker({
                 </div>
               )}
               <div className="bili-emote-foot" aria-live="polite">
-                <span>{hoveredLabel ?? '\u00a0'}</span>
+                <span>{hoveredLabel ?? (!isInlineGroup ? '点击大表情将直接发送' : '\u00a0')}</span>
               </div>
             </div>
           )

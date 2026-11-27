@@ -1,7 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ProxyConfig } from '../config'
 import { BilibiliMessageSender } from './messageSender'
-import { bilibiliCredentialStatus, bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../../src/core/bilibiliMessage'
+import {
+  BILIBILI_MESSAGE_DEFAULT_LIMIT,
+  bilibiliCredentialStatus,
+  bilibiliEmoteUnique,
+  bilibiliMessageReply,
+  bilibiliMessageRoom,
+  bilibiliMessageText,
+} from '../../src/core/bilibiliMessage'
 
 const TEST_PROXY: ProxyConfig = {
   enabled: true,
@@ -63,6 +70,14 @@ describe('bilibiliMessage validation', () => {
       canSend: false,
       missingCredentialFields: ['bili_jct'],
     })
+    expect(bilibiliEmoteUnique('room_600001_2')).toBe('room_600001_2')
+    expect(bilibiliEmoteUnique('official_147')).toBe('official_147')
+    expect(bilibiliEmoteUnique('upower_[测试UP_打call]')).toBe('upower_[测试UP_打call]')
+    expect(bilibiliEmoteUnique('not a valid emote')).toBeNull()
+    expect(bilibiliEmoteUnique('普通汉字文本')).toBeNull()
+    expect(bilibiliEmoteUnique('singleword')).toBeNull()
+    expect(bilibiliEmoteUnique('room_1_2;evil=1')).toBeNull()
+    expect(bilibiliEmoteUnique('https://evil.invalid/x')).toBeNull()
   })
 })
 
@@ -112,12 +127,14 @@ describe('BilibiliMessageSender', () => {
     expect(requests.some(url => url.includes('getInfoByUser'))).toBe(true)
   })
 
-  it('does not block sending when getInfoByUser fails with -352 or network error', async () => {
+  it('falls back to BILIBILI_MESSAGE_DEFAULT_LIMIT (20) without blocking valid sends when getInfoByUser fails with -352', async () => {
+    let sendCalls = 0
     const fetchImpl: typeof fetch = async input => {
       const url = String(input)
       if (url.startsWith('https://api.bilibili.com/x/web-interface/nav')) return Response.json(NAV_OK)
       if (url.includes('getInfoByUser')) return Response.json({ code: -352, message: '风控校验失败' })
       if (url === 'https://api.live.bilibili.com/msg/send') {
+        sendCalls++
         return Response.json({ code: 0, message: '', msg: '', data: {} })
       }
       throw new Error(`Unexpected URL: ${url}`)
@@ -125,11 +142,17 @@ describe('BilibiliMessageSender', () => {
     const sender = createSender({ fetchImpl })
     const state = await sender.state('bilibili:600001')
     expect(state.canSend).toBe(true)
-    expect(state.maxLength).toBeUndefined()
+    expect(state.maxLength).toBe(BILIBILI_MESSAGE_DEFAULT_LIMIT)
+
+    const tooLong = await sender.send({ room: 'bilibili:600001', text: '一'.repeat(21), expectedUid: '42001' })
+    expect(tooLong.status).toBe('failed')
+    expect(tooLong.message).toContain('最多 20 字')
+    expect(sendCalls).toBe(0)
 
     const result = await sender.send({ room: 'bilibili:600001', text: '测试弹幕', expectedUid: '42001' })
     expect(result.status).toBe('accepted')
     expect(result.diagnostic).toEqual({ reason: 'receipt-received', httpStatus: 200, platformCode: 0 })
+    expect(sendCalls).toBe(1)
   })
 
   it('sends form-urlencoded body with optional native reply fields and extracts id_str when present', async () => {
@@ -297,5 +320,113 @@ describe('BilibiliMessageSender', () => {
     sender.invalidate()
     await sender.state('bilibili:600001')
     expect(navCalls).toBe(2)
+  })
+
+  it('clears cooldown on invalidate(), scopes send cooldown per room, and does not penalize 1003212 length rejection', async () => {
+    let now = 1_700_000_000_000
+    let currentAccount = 'A'
+    const sender = createSender({
+      now: () => now,
+      cookie: async () => currentAccount === 'A'
+        ? VALID_COOKIE
+        : 'SESSDATA=session-token-2; DedeUserID=99002; bili_jct=csrf-token-2',
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.includes('/nav')) {
+          return Response.json(currentAccount === 'A'
+            ? NAV_OK
+            : { ...NAV_OK, data: { ...NAV_OK.data, mid: 99002, uname: '新账号B' } })
+        }
+        const params = new URLSearchParams(String(init?.body ?? ''))
+        if (params.get('msg') === '超长被拒') {
+          return Response.json({ code: 1003212, message: '超出字数上限' })
+        }
+        if (currentAccount === 'A' && params.get('roomid') === '600009') {
+          return new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': '300' } })
+        }
+        return Response.json({ code: 0, message: '', msg: '', data: {} })
+      },
+    })
+
+    // 1. 1003212 does not impose a 5s cooldown in the same room.
+    const lengthErr = await sender.send({ room: 'bilibili:600001', text: '超长被拒', expectedUid: '42001' })
+    expect(lengthErr.diagnostic?.reason).toBe('length-exceeded')
+    expect(lengthErr.nextAllowedAt).toBeNull()
+    const retryShort = await sender.send({ room: 'bilibili:600001', text: '短句', expectedUid: '42001' })
+    expect(retryShort.status).toBe('accepted')
+
+    // 2. Normal 5s cooldown in room 600001 does not block sending in room 600002.
+    now += 1_000
+    const blockedSameRoom = await sender.send({ room: 'bilibili:600001', text: '同房冷却', expectedUid: '42001' })
+    expect(blockedSameRoom.status).toBe('waiting-user')
+    const otherRoom = await sender.send({ room: 'bilibili:600002', text: '跨房正常', expectedUid: '42001' })
+    expect(otherRoom.status).toBe('accepted')
+
+    // 3. HTTP 429 300s cooldown on account A is cleared when switching to account B via invalidate().
+    const rateLimited = await sender.send({ room: 'bilibili:600009', text: '触发限流', expectedUid: '42001' })
+    expect(rateLimited.nextAllowedAt).toBe(now + 300_000)
+    currentAccount = 'B'
+    sender.invalidate()
+    const newAccountSend = await sender.send({ room: 'bilibili:600009', text: '新号畅通', expectedUid: '99002' })
+    expect(newAccountSend.status).toBe('accepted')
+  })
+
+  it('rejects cross-subdomain SESSDATA/bili_jct mismatches, compacts >32KB accessory cookies, and preserves 64-bit UIDs', async () => {
+    // 1. Cross-subdomain mismatch between api.bilibili.com and api.live.bilibili.com
+    const mismatched = createSender({
+      cookie: async url => url.includes('api.bilibili.com')
+        ? 'SESSDATA=nav-sess-A; DedeUserID=42001; bili_jct=csrf-A'
+        : 'SESSDATA=live-sess-B; DedeUserID=42001; bili_jct=csrf-A',
+      fetchImpl: async input => {
+        if (String(input).includes('/nav')) return Response.json(NAV_OK)
+        throw new Error('Must not call send on cross-subdomain mismatch')
+      },
+    })
+    const mismatchState = await mismatched.state('bilibili:600001')
+    expect(mismatchState.canSend).toBe(false)
+    expect(mismatchState.detail?.code).toBe('bilibili-credential-mismatch')
+    const mismatchSend = await mismatched.send({ room: 'bilibili:600001', text: '测试', expectedUid: '42001' })
+    expect(mismatchSend.status).toBe('waiting-user')
+    expect(mismatchSend.detail?.code).toBe('bilibili-credential-mismatch')
+
+    // 2. >32KB accessory cookies + 64-bit UID > Number.MAX_SAFE_INTEGER + cross-room sticker block
+    const bigUid = '349312345678901234'
+    const hugeAccessory = Array.from({ length: 20 }, (_, index) => `track_${index}=${'x'.repeat(2400)}`).join('; ')
+    const hugeHeader = `${hugeAccessory}; SESSDATA=sess-64; DedeUserID=${bigUid}; bili_jct=csrf-64`
+    expect(hugeHeader.length).toBeGreaterThan(45_000)
+
+    let outboundCookieLength = 0
+    const bigSender = createSender({
+      cookie: hugeHeader,
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        outboundCookieLength = Math.max(outboundCookieLength, (new Headers(init?.headers).get('cookie') ?? '').length)
+        if (url.includes('/nav')) {
+          return new Response(
+            `{"code":0,"data":{"isLogin":true,"mid":${bigUid},"uname":"大号用户","wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}`,
+            { headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (url.includes('getInfoByUser')) {
+          return Response.json({ code: 0, data: { property: { danmu: { length: 30 } } } })
+        }
+        return Response.json({ code: 0, message: '', msg: '', data: {} })
+      },
+    })
+
+    const bigState = await bigSender.state('bilibili:600001')
+    expect(bigState).toMatchObject({ loggedIn: true, canSend: true, uid: bigUid, maxLength: 30 })
+    expect(outboundCookieLength).toBeLessThanOrEqual(8_192)
+
+    const crossRoomSticker = await bigSender.send({
+      room: 'bilibili:600001',
+      text: 'room_999999_2',
+      expectedUid: bigUid,
+      dmType: 1,
+    })
+    expect(crossRoomSticker.status).toBe('failed')
+
+    const validBigSend = await bigSender.send({ room: 'bilibili:600001', text: '64位账号正常发送', expectedUid: bigUid })
+    expect(validBigSend.status).toBe('accepted')
   })
 })

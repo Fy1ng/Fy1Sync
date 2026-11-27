@@ -108,8 +108,9 @@ describe('manual cookie import dialog', () => {
         rawText: 'synthetic_cookie=secret_value',
       }))
 
-      // Rendered textarea must be cleared immediately after verification succeeds.
-      await waitFor(() => expect(textarea.value).toBe(''))
+      // Input textarea unmounts during preview (preventing undo-stack leaks) while offering「重新输入」recovery.
+      await waitFor(() => expect(within(dialog).queryByLabelText('Cookie 内容')).toBeNull())
+      expect(within(dialog).getByRole('button', { name: '重新输入' })).toBeInTheDocument()
       expect(within(dialog).getByText(`测试${name}号`)).toBeInTheDocument()
       expect(within(dialog).getByText(/已按 Cookie 请求头 解析 3 条有效 Cookie/)).toBeInTheDocument()
 
@@ -125,6 +126,8 @@ describe('manual cookie import dialog', () => {
         ...(platform === 'douyu' ? { douyuTarget: { kind: 'existing', accountId: 'default' } } : {}),
       }))
       expect(await within(dialog).findByText(/已导入账号/)).toBeInTheDocument()
+      expect(within(dialog).getByRole('button', { name: '完成' })).toBeInTheDocument()
+      expect(dialog.textContent).not.toContain('secret_value')
     },
   )
 
@@ -175,7 +178,6 @@ describe('manual cookie import dialog', () => {
     fireEvent.click(screen.getByRole('button', { name: '导入 Cookie' }))
     const dialog = await screen.findByRole('dialog', { name: '导入 虎牙 Cookie' })
     const fileInput = within(dialog).getByLabelText('选择 Cookie 文件') as HTMLInputElement
-    const textarea = within(dialog).getByLabelText('Cookie 内容') as HTMLTextAreaElement
 
     // Oversized file (> 1 MB) must be rejected immediately before IPC.
     const oversized = new File(['x'.repeat(1024 * 1024 + 16)], 'huge.txt', { type: 'text/plain' })
@@ -195,7 +197,7 @@ describe('manual cookie import dialog', () => {
       rawText: rawContent,
     }))
     expect(await within(dialog).findByText('文件导入虎牙号')).toBeInTheDocument()
-    expect(textarea.value).toBe('')
+    expect(within(dialog).queryByLabelText('Cookie 内容')).toBeNull()
     expect(dialog.textContent).not.toContain('file-secret')
   })
 
@@ -357,5 +359,74 @@ describe('manual cookie import dialog', () => {
     fireEvent.click(importBtn)
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('导入账号失败，请重试')
     expect(within(dialog).getByRole('button', { name: '导入账号' })).toBeEnabled()
+  })
+
+  it('restores pasted text on preview expiration or failed import outcome via「重新输入」and clears only on final success', async () => {
+    const candidateId = 'f'.repeat(32)
+    vi.mocked(apiClient.previewManualCookies).mockImplementation(async (args) => ({
+      ok: true,
+      value: {
+        id: args.requestId,
+        platform: 'bilibili',
+        format: 'header',
+        expiresAt: Date.now() + 300_000,
+        account: { id: candidateId, platform: 'bilibili', state: 'ready', username: '过期恢复号', cookieCount: 3 },
+        skippedCount: 0,
+      },
+    }))
+    vi.mocked(apiClient.importBrowserLogins)
+      .mockResolvedValueOnce({
+        ok: false,
+        code: 'browser-import-preview-expired',
+        message: '账号预览已过期，请重新识别',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          outcomes: [{ platform: 'bilibili', imported: false, username: '过期恢复号', message: '哔哩哔哩账号保存失败，原有账号已保留' }],
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          outcomes: [{ platform: 'bilibili', imported: true, username: '过期恢复号', message: '已导入账号' }],
+        },
+      })
+
+    render(
+      <BrowserLoginImportProvider>
+        <ManualCookieImportButton platform="bilibili" />
+      </BrowserLoginImportProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '导入 Cookie' }))
+    const dialog = await screen.findByRole('dialog', { name: '导入 哔哩哔哩 Cookie' })
+    fireEvent.change(within(dialog).getByLabelText('Cookie 内容'), { target: { value: 'DedeUserID=42; SESSDATA=keep-for-retry' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: '验证 Cookie' }))
+    await within(dialog).findByText('过期恢复号')
+
+    // 1. Preview expired -> returns automatically to input with rawText intact.
+    fireEvent.click(within(dialog).getByRole('button', { name: '导入账号' }))
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('账号预览已过期')
+    const restoredAfterExpire = within(dialog).getByLabelText('Cookie 内容') as HTMLTextAreaElement
+    expect(restoredAfterExpire.value).toBe('DedeUserID=42; SESSDATA=keep-for-retry')
+
+    // 2. Re-verify -> write fails with imported: false -> click「重新输入」-> rawText still intact!
+    fireEvent.click(within(dialog).getByRole('button', { name: '验证 Cookie' }))
+    await within(dialog).findByText('过期恢复号')
+    fireEvent.click(within(dialog).getByRole('button', { name: '导入账号' }))
+    expect(await within(dialog).findByText(/保存失败/)).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: '重新输入' }))
+    const restoredAfterSaveFail = within(dialog).getByLabelText('Cookie 内容') as HTMLTextAreaElement
+    expect(restoredAfterSaveFail.value).toBe('DedeUserID=42; SESSDATA=keep-for-retry')
+
+    // 3. Re-verify and succeed -> completes and erases secrets.
+    fireEvent.click(within(dialog).getByRole('button', { name: '验证 Cookie' }))
+    await within(dialog).findByText('过期恢复号')
+    fireEvent.click(within(dialog).getByRole('button', { name: '导入账号' }))
+    expect(await within(dialog).findByText(/已导入账号/)).toBeInTheDocument()
+    expect(dialog.textContent).not.toContain('keep-for-retry')
+    fireEvent.click(within(dialog).getByRole('button', { name: '完成' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 })

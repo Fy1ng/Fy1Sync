@@ -46,11 +46,18 @@ export function ManualCookieImportDialog({ request, onClose }: {
   const cancelling = useRef(false)
   const previewRef = useRef<ManualCookieImportPreview | null>(null)
   const activeRequestIdRef = useRef<string | null>(null)
+  const fileSecretRef = useRef('')
   const contentRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const youtubeCheckboxRef = useRef<HTMLInputElement | null>(null)
   const cancelYoutubeConfirmRef = useRef<HTMLButtonElement | null>(null)
   const restoreYoutubeFocusRef = useRef(false)
+
+  const clearLocalSecrets = (): void => {
+    fileSecretRef.current = ''
+    setRawText('')
+    setSourceFileName('')
+  }
 
   const readYoutubeOfficialLogin = async (): Promise<boolean> => {
     if (platform !== 'youtube') return false
@@ -78,6 +85,7 @@ export function ManualCookieImportDialog({ request, onClose }: {
     }
     return () => {
       live.current = false
+      fileSecretRef.current = ''
       if (activeRequestIdRef.current) void apiClient.cancelBrowserImport(activeRequestIdRef.current)
       if (previewRef.current) void apiClient.cancelBrowserImport(previewRef.current.id)
     }
@@ -146,7 +154,10 @@ export function ManualCookieImportDialog({ request, onClose }: {
     setError('')
     setConfirmYoutube(false)
     setOutcomes([])
-    if (fromFile) setSourceFileName(fromFile)
+    if (fromFile) {
+      setSourceFileName(fromFile)
+      fileSecretRef.current = content
+    }
     try {
       const [result, officialYoutube] = await Promise.all([
         apiClient.previewManualCookies({ requestId: verifyRequestId, platform, rawText: content }),
@@ -161,8 +172,6 @@ export function ManualCookieImportDialog({ request, onClose }: {
         setPhase('input')
         return
       }
-      // Clear renderer-side pasted credentials immediately once main holds the verified preview.
-      setRawText('')
       previewRef.current = result.value
       setPreview(result.value)
       setConfirmed(!(platform === 'youtube' && officialYoutube))
@@ -185,6 +194,7 @@ export function ManualCookieImportDialog({ request, onClose }: {
     if (previewRef.current) resetPreview()
     setError('')
     setSourceFileName(file.name)
+    fileSecretRef.current = ''
     if (file.size > MAX_MANUAL_COOKIE_BYTES) {
       setError('导入文件过大（上限 1 MB），请仅导出对应平台的 Cookie 后重试')
       return
@@ -232,8 +242,15 @@ export function ManualCookieImportDialog({ request, onClose }: {
         if (refreshedDouyu) setDouyuAccounts(refreshedDouyu)
         if (result.ok) {
           previewRef.current = null
+          setPreview(null)
+          const allImported = result.value.outcomes.length > 0
+            && result.value.outcomes.every(outcome => outcome.imported)
+          if (allImported) clearLocalSecrets()
           setOutcomes(result.value.outcomes)
           setPhase('result')
+        } else if (result.code === 'browser-import-preview-expired') {
+          resetPreview()
+          setError(result.message)
         } else {
           setError(result.message)
           setPhase('preview')
@@ -251,7 +268,7 @@ export function ManualCookieImportDialog({ request, onClose }: {
 
   const close = (): void => {
     if (phase !== 'importing') {
-      setRawText('')
+      clearLocalSecrets()
       onClose()
       return
     }
@@ -283,6 +300,9 @@ export function ManualCookieImportDialog({ request, onClose }: {
   }, [phase])
 
   const busy = phase === 'verifying' || phase === 'importing'
+  const showInputArea = phase === 'input' || phase === 'verifying'
+  const canVerifyCurrentSource = Boolean(rawText.trim() || fileSecretRef.current.trim())
+  const hasFailedOutcome = outcomes.some(outcome => !outcome.imported)
   const needsYoutubeWarning = platform === 'youtube' && youtubeOfficialLogin
   const title = `导入 ${platformName} Cookie`
 
@@ -294,7 +314,7 @@ export function ManualCookieImportDialog({ request, onClose }: {
       {platform === 'douyin' && phase !== 'result' && (
         <p className="note-warn" role="note">仅导入 Cookie 无法补全弹幕发送所需的设备签名授权，需通过应用内登录补全</p>
       )}
-      {phase !== 'result' && <>
+      {showInputArea && <>
         <label className="field-stack manual-cookie-field">
           <span>Cookie 内容</span>
           <textarea
@@ -309,6 +329,7 @@ export function ManualCookieImportDialog({ request, onClose }: {
             onChange={event => {
               if (previewRef.current) resetPreview()
               setError('')
+              fileSecretRef.current = ''
               setSourceFileName('')
               setRawText(event.target.value)
             }}
@@ -329,8 +350,10 @@ export function ManualCookieImportDialog({ request, onClose }: {
               onClick={() => fileInputRef.current?.click()}>选择文件</button>
             {sourceFileName && <span className="muted manual-cookie-file-name" title={sourceFileName}>文件：{sourceFileName}</span>}
           </div>
-          <button type="button" className="btn-solid small" disabled={busy || !rawText.trim()}
-            onClick={() => void verify(rawText)}>验证 Cookie</button>
+          <button type="button" className="btn-solid small" disabled={busy || !canVerifyCurrentSource}
+            onClick={() => void verify(rawText.trim() ? rawText : fileSecretRef.current, rawText.trim() ? undefined : sourceFileName || undefined)}>
+            验证 Cookie
+          </button>
         </div>
       </>}
       {phase === 'verifying' && <p role="status" className="browser-import-progress">正在验证 {platformName} 登录凭据…</p>}
@@ -401,12 +424,31 @@ export function ManualCookieImportDialog({ request, onClose }: {
           <b>{IMPORT_PLATFORM_NAMES[outcome.platform]}</b>: {outcome.message}
         </p>)}
       </div>}
-      {phase !== 'result' && <div className="browser-import-footer">
-        <button type="button" className="btn-quiet small" onClick={close} disabled={stopRequested}>取消</button>
-        <button type="button" className="btn-solid small"
-          disabled={busy || !preview || !confirmed || phase !== 'preview'}
-          onClick={() => void apply()}>导入账号</button>
-      </div>}
+      {phase === 'result' ? (
+        <div className="browser-import-footer">
+          {hasFailedOutcome ? (
+            <>
+              <button type="button" className="btn-quiet small" onClick={close}>关闭</button>
+              <button type="button" className="btn-solid small" onClick={() => { setError(''); setOutcomes([]); setPhase('input') }}>重新输入</button>
+            </>
+          ) : (
+            <button type="button" className="btn-solid small" onClick={close}>完成</button>
+          )}
+        </div>
+      ) : (
+        <div className="browser-import-footer">
+          <button type="button" className="btn-quiet small" onClick={close} disabled={stopRequested}>取消</button>
+          <span className="row-end">
+            {phase === 'preview' && (
+              <button type="button" className="btn-quiet small" disabled={busy}
+                onClick={() => { setError(''); resetPreview() }}>重新输入</button>
+            )}
+            <button type="button" className="btn-solid small"
+              disabled={busy || !preview || !confirmed || phase !== 'preview'}
+              onClick={() => void apply()}>导入账号</button>
+          </span>
+        </div>
+      )}
     </div>
   </Sheet>
 }

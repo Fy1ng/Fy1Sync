@@ -9,6 +9,7 @@ import type { PlatformSendState } from '../core/bilibiliMessage'
 import { PlatformComposerProvider, usePlatformComposer } from './platformComposerContext'
 import { PlatformComposer } from './PlatformComposer'
 import { bilibiliReplyTargetFor, canRepeatBilibiliMessage } from './platformChatSupport'
+import { notifyLoginStateChanged } from '../core/loginEvents'
 
 const sessions: Session[] = []
 
@@ -169,7 +170,7 @@ describe('PlatformComposer (Bilibili)', () => {
     expect(apiClient.sendPlatformMessage).not.toHaveBeenCalled()
   })
 
-  it('does not block sending when room maxLength is unavailable from getInfoByUser', async () => {
+  it('falls back safely to BILIBILI_MESSAGE_DEFAULT_LIMIT (20) when room maxLength is unavailable from getInfoByUser', async () => {
     vi.mocked(apiClient.getPlatformSendState).mockResolvedValue({
       ok: true,
       value: { ...READY_STATE, maxLength: undefined },
@@ -187,9 +188,116 @@ describe('PlatformComposer (Bilibili)', () => {
     await waitFor(() => expect(input).toBeEnabled())
     fireEvent.change(input, { target: { value: '超过二十字的普通弹幕测试文本超过二十字的普通弹幕测试文本' } })
     const sendBtn = screen.getByRole('button', { name: '发送' })
+    expect(sendBtn).toBeDisabled()
+    expect(screen.getByText('弹幕超过当前直播间上限（最多 20 字）')).toBeInTheDocument()
+
+    fireEvent.change(input, { target: { value: '刚好二十字以内的安全回退普通弹幕测试' } })
     expect(sendBtn).toBeEnabled()
     await act(async () => { fireEvent.click(sendBtn) })
     expect(apiClient.sendPlatformMessage).toHaveBeenCalledOnce()
+  })
+
+  it('clears remaining cooldown when login state refreshes notice to null so sending never deadlocks', async () => {
+    vi.mocked(apiClient.sendPlatformMessage).mockResolvedValueOnce({
+      ok: true,
+      value: {
+        status: 'accepted',
+        message: '哔哩哔哩已接收，等待直播间确认。不会自动重发。',
+        nextAllowedAt: Date.now() + 5_000,
+        messageId: 'dm_cool_1',
+      },
+    })
+    const session = await createBilibiliSession()
+    render(
+      <SessionProvider session={session}>
+        <PlatformComposerProvider>
+          <ActionHarness />
+        </PlatformComposerProvider>
+      </SessionProvider>,
+    )
+
+    const input = screen.getByRole('textbox', { name: '哔哩哔哩弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+    fireEvent.change(input, { target: { value: '第一条冷却测试' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(screen.getByText(/\ds$/)).toBeInTheDocument())
+
+    // Trigger login-state notification while cooldown is active (clears notice).
+    act(() => {
+      notifyLoginStateChanged(['bilibili'], 'login')
+    })
+
+    await waitFor(() => expect(screen.queryByText(/\ds$/)).toBeNull())
+    fireEvent.change(input, { target: { value: '冷却已清空可立即重发' } })
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
+  })
+
+  it('echoes self-sent danmaku immediately under density < 1, confirms WS receipt, and deduplicates', async () => {
+    let emitDanmaku!: (event: { event: string; data: unknown }) => void
+    vi.stubGlobal('streamSyncer', {
+      invoke: vi.fn(async () => ({ ok: true, value: {} })),
+      subscribeDanmaku: (room: string, listener: (event: { event: string; data: unknown }) => void) => {
+        emitDanmaku = listener
+        queueMicrotask(() => listener({ event: 'state', data: { room, state: 'connected' } }))
+        return () => {}
+      },
+      subscribeDouyuTasks: () => () => {},
+      subscribeFeatures: () => () => {},
+    } as unknown as StreamSyncerBridge)
+    vi.mocked(apiClient.sendPlatformMessage).mockResolvedValueOnce({
+      ok: true,
+      value: {
+        status: 'accepted',
+        message: '哔哩哔哩已接收，等待直播间确认。不会自动重发。',
+        nextAllowedAt: null,
+        messageId: 'dm_self_77',
+      },
+    })
+
+    const session = await createBilibiliSession()
+    session.updateSettings({ danmaku: { ...session.settings.danmaku, density: 0.05 } })
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.99)
+
+    render(
+      <SessionProvider session={session}>
+        <PlatformComposerProvider>
+          <ActionHarness />
+        </PlatformComposerProvider>
+      </SessionProvider>,
+    )
+
+    const input = screen.getByRole('textbox', { name: '哔哩哔哩弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+    fireEvent.change(input, { target: { value: '自发即时回显测试' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+
+    await screen.findByText('哔哩哔哩已接收，等待直播间确认。不会自动重发。')
+    act(() => { session.drainDanmaku() })
+    expect(session.chatHistory().map(item => [item.bilibiliDmid, item.text])).toEqual([['dm_self_77', '自发即时回显测试']])
+
+    // Server WS echo arrives with matching bilibiliDmid: confirms notice and deduplicates without adding a second row.
+    act(() => {
+      emitDanmaku({
+        event: 'danmaku',
+        data: {
+          platform: 'bilibili',
+          room: 'bilibili:600001',
+          username: '测试UP',
+          text: '自发即时回显测试',
+          color: 0xffffff,
+          bilibiliUid: '42001',
+          bilibiliDmid: 'dm_self_77',
+          bilibiliSender: { guardLevel: 3 },
+          receivedAt: Date.now(),
+        },
+      })
+      session.drainDanmaku()
+    })
+
+    await screen.findByText('哔哩哔哩已接收，直播间已确认显示。')
+    expect(session.chatHistory()).toHaveLength(1)
+    expect(session.chatHistory()[0]?.bilibiliSender?.guardLevel).toBe(3)
+    randomSpy.mockRestore()
   })
 
   it('shows image-only emote picker with hover names, inserts inline emotes and sends unlocked stickers', async () => {
@@ -205,7 +313,10 @@ describe('PlatformComposer (Bilibili)', () => {
           {
             name: '通用表情',
             pkgType: 3,
-            emotes: [{ id: '1', text: '[dog]', url: 'https://i0.hdslb.com/bfs/emote/dog.png', unlocked: true }],
+            emotes: [
+              { id: '1', text: '[dog]', url: 'https://i0.hdslb.com/bfs/emote/dog.png', unlocked: true },
+              { id: '1b', text: '[舰长限定]', url: 'https://i0.hdslb.com/bfs/emote/guard.png', unlocked: false },
+            ],
           },
           {
             name: '主播表情',
@@ -213,6 +324,7 @@ describe('PlatformComposer (Bilibili)', () => {
             emotes: [
               { id: '2', text: '打call', url: 'https://i0.hdslb.com/bfs/emote/call.png', unique: 'room_600001_2', unlocked: true },
               { id: '3', text: '锁定表情', url: 'https://i0.hdslb.com/bfs/emote/lock.png', unique: 'room_600001_3', unlocked: false, requiredMedalLevel: 5 },
+              { id: '4', text: '未知权限表情', url: 'https://i0.hdslb.com/bfs/emote/unknown.png', unique: 'room_600001_4' },
             ],
           },
         ],
@@ -231,31 +343,47 @@ describe('PlatformComposer (Bilibili)', () => {
     const input = screen.getByRole('textbox', { name: '哔哩哔哩弹幕内容' })
     await waitFor(() => expect(input).toBeEnabled())
 
+    // Start a reply, open emote picker, insert inline emote -> Escape closes picker first without clearing replyTarget.
+    fireEvent.click(screen.getByRole('button', { name: '触发回复' }))
+    expect(screen.getByText('回复 @观众A')).toBeInTheDocument()
+
     fireEvent.click(screen.getByRole('button', { name: '选择表情' }))
     const inlineBtn = await screen.findByRole('button', { name: '[dog]' })
+    expect(screen.getByRole('button', { name: '[舰长限定]（暂未解锁）' })).toBeDisabled()
     // Default renders image only without visible label text.
     expect(inlineBtn.textContent).toBe('')
     expect(inlineBtn).toHaveAttribute('title', '[dog]')
     fireEvent.pointerEnter(inlineBtn)
     expect(screen.getByText('[dog]')).toBeInTheDocument()
 
-    // Clicking an inline emote inserts its text into the draft.
+    // Clicking an inline emote inserts its text into the draft while keeping picker open.
     fireEvent.click(inlineBtn)
     expect(input).toHaveValue('[dog]')
     expect(apiClient.sendPlatformMessage).not.toHaveBeenCalled()
 
-    // Switch to sticker tab: locked emote disabled, unlocked emote sends dmType=1 directly.
-    fireEvent.click(screen.getByRole('tab', { name: '主播表情' }))
+    // First Escape closes the open emote popover while preserving replyTarget; second Escape clears replyTarget.
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByRole('tab', { name: '主播表情' })).toBeNull()
+    expect(screen.getByText('回复 @观众A')).toBeInTheDocument()
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByText('回复 @观众A')).toBeNull()
+
+    // Reopen and switch to sticker tab: locked & unknown-unlocked emotes disabled, rapid double-click sends only once.
+    fireEvent.click(screen.getByRole('button', { name: '选择表情' }))
+    fireEvent.click(await screen.findByRole('tab', { name: '主播表情' }))
     const lockedBtn = screen.getByRole('button', { name: '锁定表情（需粉丝勋章 5 级）' })
     expect(lockedBtn).toBeDisabled()
+    expect(screen.getByRole('button', { name: '未知权限表情（暂未解锁）' })).toBeDisabled()
     const stickerBtn = screen.getByRole('button', { name: '打call' })
     expect(stickerBtn.textContent).toBe('')
     fireEvent.click(stickerBtn)
-    await waitFor(() => expect(apiClient.sendPlatformMessage).toHaveBeenCalledWith({
+    fireEvent.click(stickerBtn)
+    await waitFor(() => expect(apiClient.sendPlatformMessage).toHaveBeenCalledTimes(1))
+    expect(apiClient.sendPlatformMessage).toHaveBeenCalledWith({
       room: 'bilibili:600001',
       expectedUid: '42001',
       text: 'room_600001_2',
       dmType: 1,
-    }))
+    })
   })
 })

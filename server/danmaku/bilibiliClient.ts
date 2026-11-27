@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { inflateSync, brotliDecompressSync } from 'node:zlib'
-import { bilibiliId, bilibiliRoomNumber } from '../../src/core/bilibiliMetadata'
+import { bilibiliId, bilibiliRoomNumber, parseJsonPreservingUnsafeIntegers } from '../../src/core/bilibiliMetadata'
 import {
   bilibiliObject, fetchBilibiliWebData, readBilibiliRoomIdentity, type BilibiliCookieHeader,
 } from '../platforms/bilibiliWeb'
@@ -18,7 +18,7 @@ export function signBilibili(params: Record<string, string>, key: string): strin
   return `${query}&w_rid=${createHash('md5').update(query + key).digest('hex')}`
 }
 
-export type BilibiliRoom = { room: string; token: string; endpoint: string; uid: number; buvid: string }
+export type BilibiliRoom = { room: string; token: string; endpoint: string; uid: number; uidRaw?: string; buvid: string }
 export type BilibiliDeps = {
   createSocket: (url: string) => WebSocketLike
   now?: () => number
@@ -63,8 +63,17 @@ export async function resolveBilibiliDanmaku(room: string, cookieHeader?: Bilibi
       ? `wss://${host.host}:${host.wss_port}/sub` : ''
   }).filter(isBilibiliDanmakuEndpoint).sort((first, second) => Number(new URL(first).port !== '') - Number(new URL(second).port !== ''))[0]
   if (!endpoint || typeof info.token !== 'string' || !info.token || info.token.length > 8192) throw new Error('无法获取哔哩哔哩弹幕服务器')
-  const user = Number(bilibiliId(/(?:^|;\s*)DedeUserID=(\d+)/.exec(cookie)?.[1]) ?? 0)
-  return { room: identity.room, token: info.token, endpoint, uid: Number.isSafeInteger(user) ? user : 0, buvid }
+  const rawUid = bilibiliId(/(?:^|;\s*)DedeUserID=(\d+)/.exec(cookie)?.[1])
+  const user = Number(rawUid ?? 0)
+  const safeUid = Number.isSafeInteger(user) ? user : 0
+  return {
+    room: identity.room,
+    token: info.token,
+    endpoint,
+    uid: safeUid,
+    ...(rawUid && !safeUid ? { uidRaw: rawUid } : {}),
+    buvid,
+  }
 }
 
 export function bilibiliPacket(op: number, body: string): Uint8Array<ArrayBuffer> {
@@ -134,10 +143,14 @@ export class BilibiliDanmakuClient {
       const beat = () => { if (!session.signal.aborted) this.send(socket, 2, '[object Object]') }
       socket.addEventListener('open', () => {
         if (session.signal.aborted) return
-        this.send(socket, 7, JSON.stringify({
+        const authBody = JSON.stringify({
           uid: meta.uid, roomid: Number(meta.room), protover: 3, platform: 'web', type: 2, key: meta.token,
           buvid: meta.buvid, support_ack: true, queue_uuid: randomUUID().slice(0, 8), scene: '',
-        }))
+        })
+        const wireBody = meta.uidRaw && /^[1-9]\d{0,19}$/.test(meta.uidRaw)
+          ? authBody.replace(/^\{"uid":0,/, `{"uid":${meta.uidRaw},`)
+          : authBody
+        this.send(socket, 7, wireBody)
       })
       socket.addEventListener('message', (event: { data: unknown }) => {
         if (session.signal.aborted) return
@@ -163,7 +176,7 @@ export class BilibiliDanmakuClient {
                   platform: 'bilibili', kind: 'popularity', room: `bilibili:${meta.room}`, receivedAt, count: body.readUInt32BE(0),
                 })
               } else if (op === 5 && this.state === 'connected') {
-                this.observe(parseBilibiliRoomEvent(JSON.parse(body.toString()), meta.room, receivedAt))
+                this.observe(parseBilibiliRoomEvent(parseJsonPreservingUnsafeIntegers(body.toString()), meta.room, receivedAt))
               }
             } catch { return }
           })

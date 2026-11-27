@@ -627,9 +627,14 @@ export class LoginManager {
     const abort = () => controller.abort()
     signal?.addEventListener('abort', abort, { once: true })
     const current = () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform]
+    const safeIdentity = validAccountIdentity(identity)
+      ?? validAccountIdentity({
+        username: typeof identity?.username === 'string' ? identity.username.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80) : '',
+        ...(identity?.uid !== undefined && typeof identity.uid === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(identity.uid) ? { uid: identity.uid } : {}),
+      })
     const promise = (async () => {
       try {
-        const result = await this.store.writeAsync(platform, cookies, controller.signal, current, identity, 'browser-import')
+        const result = await this.store.writeAsync(platform, cookies, controller.signal, current, safeIdentity, 'browser-import')
         if (platform === 'douyin' && this.options.douyinSigning) {
           this.signingBlocked = true
           this.signingProblem = undefined

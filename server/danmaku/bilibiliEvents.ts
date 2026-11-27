@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   bilibiliCount, bilibiliFlag, bilibiliId, bilibiliImageUrl, bilibiliRoomNumber, bilibiliText, copyBilibiliMetadata,
-  type BilibiliMetadata, type BilibiliSender,
+  parseJsonPreservingUnsafeIntegers, type BilibiliMetadata, type BilibiliSender,
 } from '../../src/core/bilibiliMetadata'
 import { bilibiliObject } from '../platforms/bilibiliWeb'
 import type { ChatMessage } from './types'
@@ -22,7 +22,7 @@ function array(value: unknown): unknown[] {
 
 function readExtra(value: unknown): Record<string, unknown> {
   if (typeof value !== 'string') return bilibiliObject(value)
-  try { return bilibiliObject(JSON.parse(value)) } catch { return {} }
+  try { return bilibiliObject(parseJsonPreservingUnsafeIntegers(value)) } catch { return {} }
 }
 
 function readSender(

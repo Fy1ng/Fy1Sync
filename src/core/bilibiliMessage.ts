@@ -83,10 +83,15 @@ export function bilibiliMessageText(value: unknown, maxLength?: number): string 
   return text
 }
 
+const EMOTE_UNIQUE_RE = /^[A-Za-z0-9]+[_:][A-Za-z0-9_:-]*(?:\[[^\x00-\x20\x7f-\x9f[\];'"&=/\\<>]{1,64}\])?$/u
+const MAX_COOKIE_HEADER_LENGTH = 4 * 1024 * 1024
+
 export function bilibiliEmoteUnique(value: unknown): string | null {
-  if (typeof value !== 'string' || /[\x00-\x1f\x7f\ud800-\udfff]/u.test(value)) return null
+  if (typeof value !== 'string' || /[\x00-\x1f\x7f-\x9f\ud800-\udfff]/u.test(value)) return null
   const text = value.trim()
-  return text.length > 0 && text.length <= 128 ? text : null
+  if (text.length < 3 || text.length > 128 || !EMOTE_UNIQUE_RE.test(text)) return null
+  const suffix = text.replace(/^[A-Za-z0-9]+[_:]/, '')
+  return suffix.length > 0 ? text : null
 }
 
 export function bilibiliMessageRoom(value: unknown): value is string {
@@ -104,8 +109,8 @@ export function bilibiliMessageReply(value: unknown): BilibiliMessageReply | nul
   return { mid: candidate.mid, dmid: candidate.dmid }
 }
 
-function parseCookieHeader(header: string): Map<string, string> | null {
-  if (typeof header !== 'string' || header.length > 32_768 || /[\x00-\x1f\x7f]/.test(header)) return null
+export function parseBilibiliCookieHeader(header: string): Map<string, string> | null {
+  if (typeof header !== 'string' || header.length > MAX_COOKIE_HEADER_LENGTH || /[\x00-\x1f\x7f]/.test(header)) return null
   const values = new Map<string, string>()
   for (const part of header.split(';')) {
     const match = /^\s*([!#$%&'*+.^_`|~A-Za-z0-9-]+)=([^;\s]*)\s*$/.exec(part)
@@ -124,14 +129,47 @@ function validCookieField(value: string | undefined): value is string {
     && !/[\x00-\x20\x7f;]/.test(value) && !/^(null|undefined)$/i.test(value)
 }
 
-/** Check local send readiness for Bilibili (`/msg/send` requires SESSDATA, DedeUserID and bili_jct). */
-export function bilibiliCredentialStatus(header: string): { canSend: boolean; missingCredentialFields?: string[] } {
-  const values = parseCookieHeader(header)
-  if (!values) return { canSend: false, missingCredentialFields: ['SESSDATA', 'DedeUserID', 'bili_jct'] }
+/**
+ * Check local send readiness for Bilibili (`/msg/send` requires SESSDATA, DedeUserID and bili_jct,
+ * and cross-subdomain agreement with `/x/web-interface/nav` when `navHeader` is provided).
+ */
+export function bilibiliCredentialStatus(
+  header: string,
+  navHeader?: string,
+): { canSend: boolean; missingCredentialFields?: string[]; inconsistent?: boolean } {
+  const values = parseBilibiliCookieHeader(header)
+  if (!values) return { canSend: false }
+  const navValues = navHeader !== undefined ? parseBilibiliCookieHeader(navHeader) : values
+  if (!navValues) return { canSend: false }
   const missing: string[] = []
-  if (!validCookieField(values.get('SESSDATA'))) missing.push('SESSDATA')
+  let inconsistent = false
+  const sessdata = values.get('SESSDATA')
+  if (!validCookieField(sessdata)) {
+    missing.push('SESSDATA')
+  } else if (navValues.get('SESSDATA') !== sessdata) {
+    missing.push('SESSDATA')
+    inconsistent = true
+  }
   const uid = values.get('DedeUserID')
-  if (!uid || !/^[1-9]\d{0,19}$/.test(uid)) missing.push('DedeUserID')
-  if (!validCookieField(values.get('bili_jct'))) missing.push('bili_jct')
-  return missing.length === 0 ? { canSend: true } : { canSend: false, missingCredentialFields: missing }
+  const navUid = navValues.get('DedeUserID')
+  if (!uid || !/^[1-9]\d{0,19}$/.test(uid)) {
+    missing.push('DedeUserID')
+  } else if (navUid !== undefined && navUid !== uid) {
+    missing.push('DedeUserID')
+    inconsistent = true
+  }
+  const csrf = values.get('bili_jct')
+  const navCsrf = navValues.get('bili_jct')
+  if (!validCookieField(csrf)) {
+    missing.push('bili_jct')
+  } else if (navCsrf !== undefined && navCsrf !== csrf) {
+    missing.push('bili_jct')
+    inconsistent = true
+  }
+  if (missing.length === 0) return { canSend: true }
+  return {
+    canSend: false,
+    missingCredentialFields: missing,
+    ...(inconsistent ? { inconsistent: true } : {}),
+  }
 }

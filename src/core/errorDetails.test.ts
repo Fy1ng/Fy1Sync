@@ -30,15 +30,18 @@ describe('local error details', () => {
   it('redacts platform credentials and native JSON input previews in renderer errors', () => {
     const detail = errorDetails({
       SESSDATA: 'session-value',
+      bili_jct: 'bili-csrf-value',
+      acf_stk: 'douyu-stk-value',
+      sid_tt: 'douyin-sidtt-value',
       LOGIN_INFO: 'youtube-login-value',
       __Secure_1PSIDTS: 'ignored',
       '__Secure-1PSIDTS': 'youtube-psidts-value',
       privateKey: 'key-value',
-      message: 'SESSDATA=inline-session; PRIVATE_COOKIE=inline-cookie; SAPISID=inline-auth; LOGIN_INFO=inline-login; SIDCC=inline-sidcc; __Secure-1PSIDTS=inline-psidts',
+      message: 'SESSDATA=inline-session; bili_jct=inline-bili-csrf; acf_stk=inline-douyu-stk; sid_tt=inline-sidtt; PRIVATE_COOKIE=inline-cookie; SAPISID=inline-auth; LOGIN_INFO=inline-login; SIDCC=inline-sidcc; __Secure-1PSIDTS=inline-psidts',
       cause: new SyntaxError('Unexpected token \'P\', "PRIVATE secret response" is not valid JSON'),
     })
     const serialized = JSON.stringify(detail)
-    for (const value of ['session-value', 'youtube-login-value', 'youtube-psidts-value', 'key-value', 'inline-session', 'inline-cookie', 'inline-auth', 'inline-login', 'inline-sidcc', 'inline-psidts', 'PRIVATE secret']) {
+    for (const value of ['session-value', 'bili-csrf-value', 'douyu-stk-value', 'douyin-sidtt-value', 'youtube-login-value', 'youtube-psidts-value', 'key-value', 'inline-session', 'inline-bili-csrf', 'inline-douyu-stk', 'inline-sidtt', 'inline-cookie', 'inline-auth', 'inline-login', 'inline-sidcc', 'inline-psidts', 'PRIVATE secret']) {
       expect(serialized).not.toContain(value)
     }
     expect(serialized).toContain('SyntaxError')

@@ -82,9 +82,12 @@ for (const scenario of [
       await expect(input).toHaveValue('本地B站测试 😀')
     }
 
-    // Immediate second submit during the 5s cooldown must not dispatch another request.
-    await input.press('Enter')
-    expect((await read()).sent).toHaveLength(1)
+    // Immediate second submit during the 5s cooldown must not dispatch another request
+    // (length-exceeded intentionally skips cooldown so users can edit and resend immediately).
+    if (scenario !== 'length-exceeded') {
+      await input.press('Enter')
+      expect((await read()).sent).toHaveLength(1)
+    }
   })
 }
 

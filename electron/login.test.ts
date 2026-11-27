@@ -859,12 +859,21 @@ describe('nickname and avatar of in-app logins', () => {
     await manager.dispose()
   })
 
-  it('keeps the identity that a browser import verified', async () => {
+  it('keeps the identity that a browser import verified and sanitizes malformed optional identity fields', async () => {
     const identify = vi.fn(async () => ({ username: '不应覆盖' }))
     const { manager } = identified(identify)
     await manager.importCookies('bilibili', ticket('bilibili'), { username: '导入的昵称', uid: '42' })
     expect((await manager.loginStatus()).bilibili.nickname).toBe('导入的昵称')
     expect(identify).not.toHaveBeenCalled()
+
+    // Malformed uid or non-data-uri avatar must never fail saving valid imported cookies.
+    await manager.importCookies('huya', ticket('huya'), {
+      username: '容错昵称',
+      uid: 'bad:uid/with-colon',
+      avatar: 'https://example.invalid/not-a-data-png.png',
+    })
+    expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, nickname: '容错昵称' })
+    expect((await manager.loginStatus()).huya.avatar).toBeUndefined()
     await manager.dispose()
   })
 })

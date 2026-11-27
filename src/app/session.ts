@@ -206,6 +206,10 @@ export class Session {
   private chatLog: DanmakuMessage[] = []
   private chatTotal = 0
   private readonly chatListeners = new Set<() => void>()
+  private selfBilibiliIdentity: { room: string; uid: string; inFlight: boolean } | null = null
+  private readonly echoedBilibiliDmids = new Set<string>()
+  private readonly observedBilibiliDmids = new Set<string>()
+  private readonly bilibiliEchoListeners = new Set<(event: { room: string; dmid: string }) => void>()
   private danmakuState: SessionSnapshot['danmaku'] = {
     connected: false,
     room: null,
@@ -1701,9 +1705,75 @@ export class Session {
     this.danmakuProcessor.reset()
     this.pausedClock = null
     this.chatLog = []
+    this.selfBilibiliIdentity = null
+    this.echoedBilibiliDmids.clear()
+    this.observedBilibiliDmids.clear()
     for (const listener of this.chatListeners) listener()
     this.danmakuState = { connected: false, room: null, error: null, pending: 0, dropped: 0 }
     this.notify()
+  }
+
+  setBilibiliSelfAccount(room: string | null, uid: string | null, inFlight = false): void {
+    this.selfBilibiliIdentity = room && uid ? { room, uid, inFlight } : null
+  }
+
+  subscribeBilibiliEcho(listener: (event: { room: string; dmid: string }) => void): () => void {
+    this.bilibiliEchoListeners.add(listener)
+    return () => this.bilibiliEchoListeners.delete(listener)
+  }
+
+  private rememberBoundedSet(set: Set<string>, value: string, limit: number): void {
+    if (set.has(value)) return
+    if (set.size >= limit) {
+      const oldest = set.values().next().value
+      if (oldest !== undefined) set.delete(oldest)
+    }
+    set.add(value)
+  }
+
+  recordLocalBilibiliSend(input: {
+    room: string
+    uid: string
+    nickname?: string
+    messageId?: string
+    text?: string
+    emotes?: import('../core/bilibiliMetadata').BilibiliEmote[]
+    emoteKind?: 'inline' | 'image'
+  }): { confirmed: boolean } {
+    if (this.danmakuState.room !== input.room) return { confirmed: false }
+    const dmid = typeof input.messageId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(input.messageId)
+      ? input.messageId
+      : undefined
+    if (dmid && this.observedBilibiliDmids.has(`${input.room}:${dmid}`)) {
+      this.rememberBoundedSet(this.echoedBilibiliDmids, `${input.room}:${dmid}`, 128)
+      return { confirmed: true }
+    }
+    if (dmid) {
+      this.rememberBoundedSet(this.echoedBilibiliDmids, `${input.room}:${dmid}`, 128)
+    }
+    const text = typeof input.text === 'string' ? input.text.trim() : ''
+    if (dmid && text) {
+      const bilibili = copyBilibiliMetadata({
+        bilibiliUid: input.uid,
+        bilibiliDmid: dmid,
+        ...(input.emotes?.length ? { emotes: input.emotes, bilibiliEmoteKind: input.emoteKind ?? 'inline' } : {}),
+      })
+      const snapshot = this.engine.snapshot('commentary')
+      const scheduleTime = snapshot?.currentTime ?? this.timeline.playhead
+      this.timeline.push({
+        id: `d${++this.noticeSeq}`,
+        text,
+        user: input.nickname?.trim() || '当前账号',
+        color: '#ffffff',
+        platform: 'bilibili',
+        selfSent: true,
+        ...bilibili,
+        scheduleTime,
+        room: input.room,
+        receivedAt: this.now(),
+      })
+    }
+    return { confirmed: false }
   }
 
   /** Park one relayed message. Public so tests and the mock generator can feed it. */
@@ -1729,7 +1799,7 @@ export class Session {
   }
 
   pushDanmaku(message: Pick<DanmakuMessage, 'text' | 'user' | 'color' | 'sender' | 'gift' | 'dms' | 'platform' | 'huyaGift' | 'system'
-    | 'douyuLotteryActivityId' | 'platformActivityKey' | 'huyaChat' | 'douyin'> & BilibiliMetadata & Partial<Pick<DanmakuMessage, 'receivedAt'>>): void {
+    | 'douyuLotteryActivityId' | 'platformActivityKey' | 'huyaChat' | 'douyin' | 'selfSent'> & BilibiliMetadata & Partial<Pick<DanmakuMessage, 'receivedAt'>>): void {
     const huya = message.platform === 'huya'
     const readOnly = isReadOnlyDanmakuPlatform(message.platform)
     const sender = readOnly ? null : normalizeDouyuSender(message.sender)
@@ -1741,6 +1811,47 @@ export class Session {
     if (message.gift !== undefined && !gift) return
     if (message.huyaGift !== undefined && !huyaGift) return
     const bilibili = message.platform === 'bilibili' ? copyBilibiliMetadata(message) : {}
+    const activeRoom = this.danmakuState.room ?? ''
+    const echoKey = message.platform === 'bilibili' && bilibili.bilibiliDmid && activeRoom
+      ? `${activeRoom}:${bilibili.bilibiliDmid}`
+      : null
+    if (echoKey) {
+      this.rememberBoundedSet(this.observedBilibiliDmids, echoKey, 256)
+      for (const listener of this.bilibiliEchoListeners) {
+        listener({ room: activeRoom, dmid: bilibili.bilibiliDmid! })
+      }
+      if (this.echoedBilibiliDmids.has(echoKey)) {
+        const mergeServerEcho = (existing: DanmakuMessage): DanmakuMessage => ({
+          ...existing,
+          user: message.user || existing.user,
+          color: message.color || existing.color,
+          ...bilibili,
+          selfSent: true,
+        })
+        const updatedPending = this.timeline.updatePending(
+          item => item.room === activeRoom && item.bilibiliDmid === bilibili.bilibiliDmid,
+          mergeServerEcho,
+        )
+        let updatedHistory = false
+        this.chatLog = this.chatLog.map(item => {
+          if (item.room !== activeRoom || item.bilibiliDmid !== bilibili.bilibiliDmid) return item
+          updatedHistory = true
+          return mergeServerEcho(item)
+        })
+        if (updatedHistory) {
+          for (const listener of this.chatListeners) listener()
+        }
+        if (updatedPending || updatedHistory) return
+      }
+    }
+    const isSelfBilibili = Boolean(
+      message.selfSent
+      || (message.platform === 'bilibili'
+        && this.selfBilibiliIdentity
+        && this.selfBilibiliIdentity.room === activeRoom
+        && bilibili.bilibiliUid !== undefined
+        && bilibili.bilibiliUid === this.selfBilibiliIdentity.uid),
+    )
     const isGift = !!gift || !!huyaGift || !!bilibili.bilibiliGift || message.douyin?.method === 'WebcastGiftMessage'
     const announcement = message.douyin?.method === 'WebcastRoomMessage'
     if (message.system && !isGift && !bilibili.superChat && !announcement) return
@@ -1749,15 +1860,18 @@ export class Session {
       // Gift notices keep media-time alignment and user blocking, but are not chat text.
       const user = message.user.trim().toLowerCase()
       if (this.settingsValue.danmaku.filter.blockedUsers.some(blocked => blocked.trim().toLowerCase() === user)) return
-    } else if (this.filter.reject(message)) return
+    } else if (!isSelfBilibili && this.filter.reject(message)) return
     const density = this.settingsValue.danmaku.density
     // Sampling on arrival, not on render: a dropped message never occupies a lane, so
-    // density behaves as a real load control rather than a visual one.
-    if (!isGift && density < 1 && Math.random() > density) return
+    // density behaves as a real load control rather than a visual one. Self-sent danmaku is exempt.
+    if (!isGift && !isSelfBilibili && density < 1 && Math.random() > density) return
     const snapshot = this.engine.snapshot('commentary')
-    const scheduleTime = snapshot
-      ? scheduleTimeFor(snapshot, { clock: this.liveEdge, nowMs: this.now() })
-      : this.timeline.playhead
+    const immediateSelfEcho = isSelfBilibili && Boolean(this.selfBilibiliIdentity?.inFlight || (echoKey && this.echoedBilibiliDmids.has(echoKey)))
+    const scheduleTime = immediateSelfEcho
+      ? (snapshot?.currentTime ?? this.timeline.playhead)
+      : snapshot
+        ? scheduleTimeFor(snapshot, { clock: this.liveEdge, nowMs: this.now() })
+        : this.timeline.playhead
     this.timeline.push({
       id: `d${++this.noticeSeq}`,
       text: message.text,
@@ -1765,6 +1879,7 @@ export class Session {
       color: message.color,
       ...(message.platform ? { platform: message.platform } : {}),
       ...(isGift || announcement ? { system: true } : {}),
+      ...(isSelfBilibili ? { selfSent: true } : {}),
       ...(sender ? { sender } : {}),
       ...(gift ? { gift } : {}),
       ...(huyaGift ? { huyaGift } : {}),

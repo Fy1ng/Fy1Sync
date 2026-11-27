@@ -545,7 +545,18 @@ export class CookieStore {
       ...(loggedIn && loginSource ? { loginSource } : {}),
       expiresAt: loggedIn && expiries.length ? Math.min(...expiries) : null, hasSessionCookies: auth.some(cookie => cookie.expires === 0),
       ...(platform === 'douyu' ? messageCredentialStatus(platformHeader(cookies, new URL('https://www.douyu.com/'))) : {}),
-      ...(platform === 'bilibili' && loggedIn ? bilibiliCredentialStatus(platformHeader(cookies, new URL('https://api.live.bilibili.com/msg/send'))) : {}),
+      ...(platform === 'bilibili' && loggedIn
+        ? (() => {
+            const status = bilibiliCredentialStatus(
+              platformHeader(cookies, new URL('https://api.live.bilibili.com/msg/send')),
+              platformHeader(cookies, new URL('https://api.bilibili.com/x/web-interface/nav')),
+            )
+            return {
+              canSend: status.canSend,
+              ...(status.missingCredentialFields ? { missingCredentialFields: status.missingCredentialFields } : {}),
+            }
+          })()
+        : {}),
       ...(identity ? { nickname: identity.username, ...(identity.avatar ? { avatar: identity.avatar } : {}) } : {}),
       // Douyu keeps the current display name in its own cookie; a recorded identity adds the avatar.
       ...(platform === 'douyu' && loggedIn ? douyuNickname(cookies) : {}) }

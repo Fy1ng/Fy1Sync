@@ -107,11 +107,11 @@ export function PlatformAccount({ platform }: { platform: 'bilibili' | 'huya' })
       </div>
       <p className="muted">
         {platform === 'bilibili'
-          ? '登录后需重新载入直播间，才能使用账号画质；同时支持在哔哩哔哩直播间发送普通文字弹幕'
+          ? '登录后需重新载入直播间，才能使用账号画质；同时支持在哔哩哔哩直播间发送弹幕与表情'
           : '登录后需重新载入直播间，才能使用账号画质'}
       </p>
       {platform === 'bilibili' && account?.loggedIn && account.canSend === false && account.missingCredentialFields?.includes('bili_jct') && (
-        <p className="muted" role="status">当前哔哩哔哩登录缺少发弹幕凭据（bili_jct），画质不受影响；如需发送弹幕请点击「重新登录」</p>
+        <p className="muted" role="status">当前哔哩哔哩登录缺少发弹幕凭据（bili_jct），画质不受影响；如需发送弹幕请点击「重新登录」或导入包含 bili_jct 的完整 Cookie</p>
       )}
       {message && <p className="muted" role="status">{message}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}

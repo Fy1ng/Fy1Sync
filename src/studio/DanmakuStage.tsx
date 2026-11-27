@@ -132,14 +132,32 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   useEffect(() => { layerRef.current?.setLayout(layoutFor(), performance.now()) },
     [danmaku.fontSize, danmaku.area, danmaku.maxLines, danmaku.speed, snapshot.danmakuPreferences.verticalGapPx, layoutFor])
 
-  // "合并计数" raises the count of a message already on screen; follow it there.
+  // "合并计数" raises the count of a message already on screen; follow it there, and upgrade optimistic Bilibili echoes.
   useEffect(() => session.subscribeChat(() => {
     const onScreen = new Map<string, ActiveItem>()
-    for (const item of layerRef.current?.items ?? []) if (item.data.duplicateGroupId) onScreen.set(item.data.duplicateGroupId, item)
-    if (onScreen.size === 0) return
+    const onScreenBilibili = new Map<string, ActiveItem>()
+    for (const item of layerRef.current?.items ?? []) {
+      if (item.data.duplicateGroupId) onScreen.set(item.data.duplicateGroupId, item)
+      if (item.data.platform === 'bilibili' && item.data.bilibiliDmid) onScreenBilibili.set(item.data.bilibiliDmid, item)
+    }
+    if (onScreen.size === 0 && onScreenBilibili.size === 0) return
     const history = session.chatHistory()
     for (let i = history.length - 1, seen = 0; i >= 0 && seen < 300; i--, seen++) {
       const latest = history[i]!
+      const biliItem = latest.bilibiliDmid ? onScreenBilibili.get(latest.bilibiliDmid) : undefined
+      if (biliItem && biliItem.data !== latest) {
+        const hadEmotes = biliItem.data.emotes?.length ?? 0
+        const nextEmotes = latest.emotes?.length ?? 0
+        biliItem.data = latest
+        if (nextEmotes > hadEmotes) {
+          const existingBadge = biliItem.node.querySelector('.danmaku-count')
+          biliItem.node.replaceChildren()
+          fillBilibiliMessage(biliItem.node, latest.text, latest)
+          if (existingBadge) biliItem.node.appendChild(existingBadge)
+          layerRef.current?.refit(biliItem)
+        }
+        onScreenBilibili.delete(latest.bilibiliDmid!)
+      }
       const item = latest.duplicateGroupId ? onScreen.get(latest.duplicateGroupId) : undefined
       if (!item || item.data.duplicateCount === latest.duplicateCount) continue
       item.data = latest

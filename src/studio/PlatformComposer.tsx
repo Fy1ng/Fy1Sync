@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { ErrorText } from '../ui/ErrorDetails'
-import { BilibiliEmotePicker } from './BilibiliEmotePicker'
+import { BilibiliEmotePicker, type EmotePopoverControl } from './BilibiliEmotePicker'
 import { usePlatformComposer } from './platformComposerContext'
 
 /** Independent Bilibili composer wired to Studio's PlatformComposerProvider. */
@@ -8,6 +8,7 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
   const composer = usePlatformComposer()
   const box = useRef<HTMLTextAreaElement | null>(null)
   const composing = useRef(false)
+  const emoteControl = useRef<EmotePopoverControl | null>(null)
 
   useEffect(() => {
     if (!composer || composer.focusRequest === 0) return
@@ -18,9 +19,11 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
   }, [composer?.focusRequest])
 
   if (!composer || !composer.room) return null
-  const { account, accountFailure, connected, canEdit, draft, draftLength, draftProblem, canSendDraft, notice, remaining, replyTarget, pending } = composer
+  const { account, accountFailure, connected, canEdit, maxLength, draft, draftLength, draftProblem, canSendDraft, notice, remaining, replyTarget, pending } = composer
   const missingCsrf = account?.loggedIn === true && account.canSend === false
-    && (account.missingCredentialFields?.includes('bili_jct') || account.detail?.code === 'bilibili-csrf-missing')
+    && (account.missingCredentialFields?.includes('bili_jct')
+      || account.detail?.code === 'bilibili-csrf-missing'
+      || account.detail?.code === 'bilibili-credential-mismatch')
   const needsLoginButton = Boolean(account && !missingCsrf && !account.loggedIn
     && account.loginState !== 'unavailable' && account.loginState !== 'authenticating')
   const canSendEmote = canEdit && !pending && remaining === 0
@@ -68,10 +71,18 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
         onCompositionStart={() => { composing.current = true }}
         onCompositionEnd={() => { composing.current = false }}
         onKeyDown={event => {
-          if (event.key === 'Escape' && replyTarget) {
-            event.preventDefault()
-            composer.clearReply()
-            return
+          if (event.key === 'Escape') {
+            if (emoteControl.current?.isOpen()) {
+              event.preventDefault()
+              event.stopPropagation()
+              emoteControl.current.close()
+              return
+            }
+            if (replyTarget) {
+              event.preventDefault()
+              composer.clearReply()
+              return
+            }
           }
           if (event.key !== 'Enter' || event.shiftKey || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return
           event.preventDefault()
@@ -82,8 +93,9 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
         room={composer.room}
         canEdit={canEdit}
         canSendEmote={canSendEmote}
+        controlRef={emoteControl}
         onInsertText={insertEmoteText}
-        onSendEmote={unique => { void composer.sendEmote(unique) }}
+        onSendEmote={(unique, emote) => { void composer.sendEmote(unique, emote) }}
       />
       <button type="submit" className="say-send" disabled={!canSendDraft}>发送</button>
       <p className="say-meta">
@@ -103,8 +115,8 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
           </button>
         )}
         <button type="button" className="link-btn" onClick={() => { void composer.refresh(true) }}>刷新账号</button>
-        {account?.maxLength !== undefined
-          ? <span className="num">{draftLength}/{account.maxLength}</span>
+        {maxLength !== undefined
+          ? <span className="num">{draftLength}/{maxLength}</span>
           : draftLength > 0 && <span className="num">{draftLength} 字</span>}
         {remaining > 0 && <span className="num">{remaining}s</span>}
       </p>

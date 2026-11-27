@@ -3,6 +3,7 @@ import { BilibiliRoomMetrics, bilibiliWatchEvidenceStatus, summarizeBilibiliRoom
 import { parseBilibiliEmotePackages, readBilibiliEmoteCatalog } from './bilibiliEmotes'
 import { readBilibiliRoomIdentity } from './bilibiliWeb'
 import { parseBilibiliRoomEvent, type BilibiliChatMessage, type BilibiliCountSignal } from '../danmaku/bilibiliEvents'
+import { parseJsonPreservingUnsafeIntegers } from '../../src/core/bilibiliMetadata'
 import { bilibiliReplay, bilibiliReplayAt as checkedAt, bilibiliReplayRoom as canonical } from '../danmaku/bilibiliReplayFixture'
 import { safeFetch } from '../safeFetch'
 
@@ -71,4 +72,16 @@ it('uses native catalog labels and assets while leaving account send permission 
   const signal = AbortSignal.abort()
   await expect(readBilibiliEmoteCatalog(canonical, 'test-slot', async () => '', signal)).rejects.toMatchObject({ name: 'AbortError' })
   expect(safeFetch).toHaveBeenCalledTimes(2)
+})
+
+it('preserves 64-bit Bilibili UIDs above Number.MAX_SAFE_INTEGER in DANMU_MSG JSON and nested extra JSON', () => {
+  const bigUid = '349312345678901234'
+  const rawJson = `{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1700000000000,0,0,"",0,0,0,"",0,{},{},{"extra":"{\\"id_str\\":\\"dmid_64\\",\\"user\\":{\\"uid\\":${bigUid}}}"}],"精准大号弹幕",[${bigUid},"大号观众",0],[]]}`
+  const parsed = parseBilibiliRoomEvent(parseJsonPreservingUnsafeIntegers(rawJson), canonical, checkedAt) as BilibiliChatMessage
+  expect(parsed).toMatchObject({
+    bilibiliUid: bigUid,
+    bilibiliDmid: 'dmid_64',
+    text: '精准大号弹幕',
+    username: '大号观众',
+  })
 })

@@ -4,10 +4,11 @@ import { diagnosticDetails } from '../errorDetails'
 import { httpErrorDetails } from '../httpError'
 import { networkContext, routeCandidates, type NetworkContext } from '../networkPolicy'
 import { safeFetch } from '../safeFetch'
-import { abortable, cancelBody, readPayload } from '../douyu/actionHttp'
+import { abortable, cancelBody, cancelled, MAX_RESPONSE_BYTES } from '../douyu/actionHttp'
 import { signBilibili } from '../danmaku/bilibiliClient'
-import { bilibiliId, bilibiliRoomNumber } from '../../src/core/bilibiliMetadata'
+import { bilibiliId, bilibiliRoomNumber, parseJsonPreservingUnsafeIntegers } from '../../src/core/bilibiliMetadata'
 import {
+  BILIBILI_MESSAGE_DEFAULT_LIMIT,
   BILIBILI_MESSAGE_HARD_LIMIT,
   BILIBILI_SEND_COOLDOWN_MS,
   bilibiliCredentialStatus,
@@ -16,6 +17,7 @@ import {
   bilibiliMessageReply,
   bilibiliMessageRoom,
   bilibiliMessageText,
+  parseBilibiliCookieHeader,
   type PlatformMessageInput,
   type PlatformMessageOutcome,
   type PlatformSendState,
@@ -29,9 +31,25 @@ const MIXIN = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 
 const TIMEOUT_MS = 15_000
 const STATE_CACHE_MS = 15_000
 const STATE_FAILURE_CACHE_MS = 2_500
-const ROOM_LIMIT_CACHE_MS = 60_000
+const ROOM_LIMIT_CACHE_MS = 5 * 60_000
+const MAX_OUTBOUND_COOKIE_HEADER_BYTES = 8_192
+const MAX_ROOM_COOLDOWNS = 64
 const UNCERTAIN = '未能确认发送结果。请先到官方直播间核对，不要重复发送。'
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const PRIORITY_OUTBOUND_COOKIES = [
+  'SESSDATA',
+  'DedeUserID',
+  'DedeUserID__ckMd5',
+  'bili_jct',
+  'buvid3',
+  'buvid4',
+  'buvid_fp',
+  'b_nut',
+  '_uuid',
+  'LIVE_BUVID',
+  'sid',
+  'bili_ticket',
+] as const
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -49,20 +67,33 @@ const outcome = (
 })
 
 function cookies(header: string): Map<string, string> {
-  if (typeof header !== 'string' || header.length > 32_768 || /[\x00-\x1f\x7f]/.test(header)) {
-    throw new Error('Invalid credentials')
-  }
-  const values = new Map<string, string>()
-  for (const part of header.split(';')) {
-    const match = /^\s*([!#$%&'*+.^_`|~A-Za-z0-9-]+)=([^;\s]*)\s*$/.exec(part)
-    if (!match) {
-      if (part.trim()) throw new Error('Invalid credentials')
-      continue
-    }
-    if (values.has(match[1]!)) throw new Error('Ambiguous credentials')
-    values.set(match[1]!, match[2]!)
-  }
+  const values = parseBilibiliCookieHeader(header)
+  if (!values) throw new Error('Invalid credentials')
   return values
+}
+
+function compactOutboundCookieHeader(header: string): string {
+  if (header.length <= MAX_OUTBOUND_COOKIE_HEADER_BYTES) return header
+  const values = cookies(header)
+  const parts: string[] = []
+  const included = new Set<string>()
+  let total = 0
+  const tryPush = (name: string, value: string, required: boolean): void => {
+    const entry = `${name}=${value}`
+    const added = parts.length === 0 ? entry.length : entry.length + 2
+    if (!required && total + added > MAX_OUTBOUND_COOKIE_HEADER_BYTES) return
+    parts.push(entry)
+    included.add(name)
+    total += added
+  }
+  for (const key of PRIORITY_OUTBOUND_COOKIES) {
+    const value = values.get(key)
+    if (value !== undefined) tryPush(key, value, key === 'SESSDATA' || key === 'DedeUserID' || key === 'bili_jct')
+  }
+  for (const [name, value] of values) {
+    if (!included.has(name)) tryPush(name, value, false)
+  }
+  return parts.join('; ')
 }
 
 function authentication(header: string): string {
@@ -70,9 +101,46 @@ function authentication(header: string): string {
   return JSON.stringify([values.get('SESSDATA') || '', values.get('DedeUserID') || '', values.get('bili_jct') || ''])
 }
 
+function authenticationPair(sendHeader: string, navHeader: string): string {
+  return `${authentication(sendHeader)}|${authentication(navHeader)}`
+}
+
 function hasBasicAuth(header: string): boolean {
   const values = cookies(header)
   return Boolean(values.get('SESSDATA') && /^[1-9]\d{0,19}$/.test(values.get('DedeUserID') ?? ''))
+}
+
+async function readBilibiliPayload(response: Response, signal: AbortSignal): Promise<unknown> {
+  if (!response.body) return null
+  const advertised = response.headers.get('content-length')
+  if (advertised && (!/^\d+$/.test(advertised) || Number(advertised) > MAX_RESPONSE_BYTES)) {
+    cancelBody(response)
+    return null
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let bytes = 0
+  const abort = () => { void reader.cancel().catch(() => {}) }
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    for (;;) {
+      if (signal.aborted) throw cancelled()
+      const chunk = await abortable(reader.read(), signal)
+      if (chunk.done) break
+      bytes += chunk.value.byteLength
+      if (bytes > MAX_RESPONSE_BYTES) return null
+      chunks.push(chunk.value)
+    }
+    try {
+      return parseJsonPreservingUnsafeIntegers(Buffer.concat(chunks).toString('utf8'))
+    } catch {
+      return null
+    }
+  } finally {
+    signal.removeEventListener('abort', abort)
+    void reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
 }
 
 function sanitizeNickname(value: unknown): string | undefined {
@@ -94,7 +162,7 @@ function parseModeInfoMessageId(data: Record<string, unknown>): string | undefin
   const modeInfo = record(data.mode_info)
   let extra: Record<string, unknown> = {}
   if (typeof modeInfo.extra === 'string' && modeInfo.extra.length <= 16_384) {
-    try { extra = record(JSON.parse(modeInfo.extra)) } catch { extra = {} }
+    try { extra = record(parseJsonPreservingUnsafeIntegers(modeInfo.extra)) } catch { extra = {} }
   } else {
     extra = record(modeInfo.extra)
   }
@@ -125,7 +193,8 @@ export class BilibiliMessageSender {
   private readonly lifetime = new AbortController()
   private active: AbortController | null = null
   private revision = 0
-  private nextAllowedAt: number | null = null
+  private readonly roomCooldowns = new Map<string, { authentication: string; until: number }>()
+  private globalRateLimit: { authentication: string; until: number } | null = null
   private readonly now: () => number
   private readonly userAgent: string
   private cachedState: {
@@ -155,12 +224,49 @@ export class BilibiliMessageSender {
     this.readingState?.controller.abort()
     this.readingState = null
     this.roomLimits.clear()
+    this.roomCooldowns.clear()
+    this.globalRateLimit = null
     this.active?.abort()
   }
 
   dispose(): void {
     this.invalidate()
     this.lifetime.abort()
+  }
+
+  private readCooldown(roomId: string, authKey?: string): number | null {
+    const currentNow = this.now()
+    for (const [key, entry] of this.roomCooldowns) {
+      if (entry.until <= currentNow) this.roomCooldowns.delete(key)
+    }
+    if (this.globalRateLimit && this.globalRateLimit.until <= currentNow) {
+      this.globalRateLimit = null
+    }
+    let nextAllowed: number | null = null
+    const roomEntry = this.roomCooldowns.get(roomId)
+    if (roomEntry && roomEntry.until > currentNow && (authKey === undefined || roomEntry.authentication === authKey)) {
+      nextAllowed = roomEntry.until
+    }
+    if (
+      this.globalRateLimit
+      && this.globalRateLimit.until > currentNow
+      && (authKey === undefined || this.globalRateLimit.authentication === authKey)
+    ) {
+      nextAllowed = nextAllowed === null ? this.globalRateLimit.until : Math.max(nextAllowed, this.globalRateLimit.until)
+    }
+    return nextAllowed
+  }
+
+  private setRoomCooldown(roomId: string, authKey: string, until: number): void {
+    if (this.roomCooldowns.size >= MAX_ROOM_COOLDOWNS && !this.roomCooldowns.has(roomId)) {
+      const oldest = this.roomCooldowns.keys().next().value
+      if (oldest !== undefined) this.roomCooldowns.delete(oldest)
+    }
+    this.roomCooldowns.set(roomId, { authentication: authKey, until })
+  }
+
+  private clearRoomCooldown(roomId: string): void {
+    this.roomCooldowns.delete(roomId)
   }
 
   private signal(parent?: AbortSignal): AbortSignal {
@@ -196,12 +302,13 @@ export class BilibiliMessageSender {
       dispatch?: () => void
     },
   ): Promise<Response> {
+    const outboundCookie = compactOutboundCookieHeader(header)
     const headers: Record<string, string> = {
       'User-Agent': this.userAgent,
       Referer: options.referer,
       Origin: LIVE_ORIGIN,
       Accept: 'application/json, text/plain, */*',
-      Cookie: header,
+      Cookie: outboundCookie,
       ...(options.contentType ? { 'Content-Type': options.contentType } : {}),
     }
     signal.throwIfAborted()
@@ -236,7 +343,7 @@ export class BilibiliMessageSender {
     if (!response.ok) {
       throw Object.assign(new Error('Identity unavailable'), await httpErrorDetails(response))
     }
-    const raw = record(await readPayload(response, signal))
+    const raw = record(await readBilibiliPayload(response, signal))
     const code = typeof raw.code === 'number' && Number.isSafeInteger(raw.code) ? raw.code : undefined
     const data = record(raw.data)
     if (code === -101 || (code === 0 && data.isLogin === false)) {
@@ -263,7 +370,7 @@ export class BilibiliMessageSender {
 
   /**
    * Read room-specific danmaku length limit via `getInfoByUser` (WBI-signed when nav provided `wbi_img`).
-   * Failures MUST NOT block sending; `1003212` remains the server-side fallback.
+   * Failures fall back safely to `BILIBILI_MESSAGE_DEFAULT_LIMIT` (20) rather than blocking sending.
    */
   private async readRoomLimit(
     roomId: string,
@@ -292,7 +399,7 @@ export class BilibiliMessageSender {
         cancelBody(response)
         return undefined
       }
-      const root = record(await readPayload(response, signal))
+      const root = record(await readBilibiliPayload(response, signal))
       if (root.code !== 0) return undefined
       const property = record(record(root.data).property)
       const danmu = record(property.danmu)
@@ -316,15 +423,21 @@ export class BilibiliMessageSender {
 
   private async readBaseState(
     sendHeader: string,
+    navHeader: string,
     signal: AbortSignal,
     revision: number,
   ): Promise<{ value: PlatformSendState; wbiKey?: string }> {
-    const navHeader = await this.header(NAV_URL, signal)
     if (revision !== this.revision || signal.aborted || this.deps.isLoginBusy?.()) throw new Error('Account changed')
     const identity = await this.readNav(navHeader, signal)
     if (revision !== this.revision || signal.aborted || this.deps.isLoginBusy?.()) throw new Error('Account changed')
-    const latestSendHeader = await this.header(SEND_URL, signal)
-    if (revision !== this.revision || authentication(sendHeader) !== authentication(latestSendHeader)) {
+    const [latestSendHeader, latestNavHeader] = await Promise.all([
+      this.header(SEND_URL, signal),
+      this.header(NAV_URL, signal),
+    ])
+    if (
+      revision !== this.revision
+      || authenticationPair(sendHeader, navHeader) !== authenticationPair(latestSendHeader, latestNavHeader)
+    ) {
       throw new Error('Account changed')
     }
     if (identity.status === 'anonymous') {
@@ -351,7 +464,27 @@ export class BilibiliMessageSender {
         },
       }
     }
-    const credential = bilibiliCredentialStatus(latestSendHeader)
+    const credential = bilibiliCredentialStatus(latestSendHeader, latestNavHeader)
+    const sendCookies = cookies(latestSendHeader)
+    if (credential.inconsistent || !hasBasicAuth(latestSendHeader) || sendCookies.get('DedeUserID') !== identity.uid) {
+      return {
+        wbiKey: identity.wbiKey,
+        value: {
+          platform: 'bilibili',
+          loggedIn: true,
+          canSend: false,
+          loginState: 'authenticated',
+          uid: identity.uid,
+          nickname: identity.nickname,
+          ...(credential.missingCredentialFields ? { missingCredentialFields: credential.missingCredentialFields } : {}),
+          message: '当前哔哩哔哩子域登录凭据不一致，请重新登录后再发送',
+          detail: diagnosticDetails({
+            code: 'bilibili-credential-mismatch',
+            missingCredentialFields: credential.missingCredentialFields ?? ['SESSDATA', 'DedeUserID'],
+          }),
+        },
+      }
+    }
     if (!credential.canSend) {
       return {
         wbiKey: identity.wbiKey,
@@ -395,10 +528,13 @@ export class BilibiliMessageSender {
     })
     try {
       if (this.deps.isLoginBusy?.()) return busy()
-      const sendHeader = await this.header(SEND_URL, signal)
+      const [sendHeader, navHeader] = await Promise.all([
+        this.header(SEND_URL, signal),
+        this.header(NAV_URL, signal),
+      ])
       if (this.deps.isLoginBusy?.()) return busy()
       if (revision !== this.revision || signal.aborted) throw new Error('Account changed')
-      if (!hasBasicAuth(sendHeader)) {
+      if (!hasBasicAuth(navHeader) && !hasBasicAuth(sendHeader)) {
         return {
           platform: 'bilibili',
           loggedIn: false,
@@ -407,7 +543,17 @@ export class BilibiliMessageSender {
           message: '登录哔哩哔哩后可发送弹幕',
         }
       }
-      authKey = authentication(sendHeader)
+      if (!hasBasicAuth(navHeader)) {
+        return {
+          platform: 'bilibili',
+          loggedIn: false,
+          canSend: false,
+          loginState: 'expired',
+          message: '当前哔哩哔哩子域登录凭据不完整，请重新登录',
+          detail: diagnosticDetails({ code: 'bilibili-credential-mismatch', missingCredentialFields: ['SESSDATA', 'DedeUserID'] }),
+        }
+      }
+      authKey = authenticationPair(sendHeader, navHeader)
       let base: PlatformSendState
       let wbiKey: string | undefined
       const cached = this.cachedState
@@ -420,7 +566,7 @@ export class BilibiliMessageSender {
           reading?.controller.abort()
           const controller = new AbortController()
           const sharedSignal = this.signal(controller.signal)
-          const promise = this.readBaseState(sendHeader, sharedSignal, revision).then(result => {
+          const promise = this.readBaseState(sendHeader, navHeader, sharedSignal, revision).then(result => {
             if (revision === this.revision && !sharedSignal.aborted && !this.deps.isLoginBusy?.()) {
               this.cachedState = {
                 authentication: authKey!,
@@ -448,7 +594,7 @@ export class BilibiliMessageSender {
         const maxLength = await this.readRoomLimit(roomId, sendHeader, authKey, revision, wbiKey, signal, refresh)
         if (this.deps.isLoginBusy?.()) return busy()
         if (revision !== this.revision || signal.aborted) throw new Error('Account changed')
-        if (maxLength !== undefined) base.maxLength = maxLength
+        base.maxLength = maxLength ?? BILIBILI_MESSAGE_DEFAULT_LIMIT
       }
       return base
     } catch (error) {
@@ -487,46 +633,76 @@ export class BilibiliMessageSender {
     if (!text || !bilibiliMessageRoom(input?.room) || !bilibiliId(input?.expectedUid) || reply === null || (isEmote && reply !== undefined)) {
       return outcome('failed', '弹幕内容、回复目标或哔哩哔哩房间无效，未发送弹幕。')
     }
+    const roomId = bilibiliRoomNumber(input.room.slice(9))
+    if (!roomId) return outcome('failed', '哔哩哔哩房间号无效，未发送弹幕。')
+    if (isEmote) {
+      const roomStickerMatch = /^room_([1-9]\d{0,11})_/.exec(text)
+      if (roomStickerMatch && roomStickerMatch[1] !== roomId) {
+        return outcome('failed', '该表情不属于当前哔哩哔哩直播间，未发送弹幕。')
+      }
+    }
     if (this.deps.isLoginBusy?.()) return outcome('waiting-user', '哔哩哔哩正在重新登录，请等待登录完成。未发送弹幕。')
     if (this.lifetime.signal.aborted || parent?.aborted || !current()) return outcome('failed', '发送已取消。未发送弹幕。')
     if (this.active) return outcome('waiting-user', '上一条哔哩哔哩发送仍在等待结果')
-    if (this.nextAllowedAt !== null && this.nextAllowedAt > this.now()) {
-      return outcome('waiting-user', '请等待哔哩哔哩发言冷却结束', this.nextAllowedAt)
-    }
-
-    const roomId = bilibiliRoomNumber(input.room.slice(9))
-    if (!roomId) return outcome('failed', '哔哩哔哩房间号无效，未发送弹幕。')
 
     const owner = new AbortController()
     const signal = this.signal(AbortSignal.any([owner.signal, ...(parent ? [parent] : [])]))
     this.active = owner
     const revision = this.revision
     let dispatched = false
+    let activeAuthKey: string | undefined
     const check = () => {
       signal.throwIfAborted()
       if (revision !== this.revision || !current() || this.deps.isLoginBusy?.()) throw new Error('Send context changed')
     }
 
     try {
-      const sendHeader = await this.header(SEND_URL, signal)
+      const [sendHeader, navHeader] = await Promise.all([
+        this.header(SEND_URL, signal),
+        this.header(NAV_URL, signal),
+      ])
       check()
-      if (!hasBasicAuth(sendHeader)) return outcome('waiting-user', '请先登录哔哩哔哩。未发送弹幕。')
-      const credential = bilibiliCredentialStatus(sendHeader)
+      if (!hasBasicAuth(sendHeader) && !hasBasicAuth(navHeader)) {
+        return outcome('waiting-user', '请先登录哔哩哔哩。未发送弹幕。')
+      }
+      if (!hasBasicAuth(navHeader) || !hasBasicAuth(sendHeader)) {
+        return outcome('waiting-user', '当前哔哩哔哩子域登录凭据不一致，请重新登录后再发送。未发送弹幕。', null, {
+          code: 'bilibili-credential-mismatch',
+          missingCredentialFields: ['SESSDATA', 'DedeUserID'],
+        })
+      }
+      const credential = bilibiliCredentialStatus(sendHeader, navHeader)
+      if (credential.inconsistent) {
+        return outcome('waiting-user', '当前哔哩哔哩子域登录凭据不一致，请重新登录后再发送。未发送弹幕。', null, {
+          code: 'bilibili-credential-mismatch',
+          missingCredentialFields: credential.missingCredentialFields,
+        })
+      }
       if (!credential.canSend) {
         return outcome('waiting-user', '当前哔哩哔哩登录缺少发弹幕凭据（bili_jct），请重新登录后再发送。未发送弹幕。', null, {
           code: 'bilibili-csrf-missing',
           missingCredentialFields: credential.missingCredentialFields,
         })
       }
-      const authKey = authentication(sendHeader)
-      const cachedLimit = this.roomLimits.get(roomId)
-      if (!isEmote && cachedLimit && cachedLimit.revision === revision && cachedLimit.authentication === authKey
-        && this.now() < cachedLimit.expiresAt && bilibiliMessageCodePointLength(text) > cachedLimit.length) {
-        return outcome('failed', `弹幕超过当前直播间字数上限（最多 ${cachedLimit.length} 字），未发送弹幕。`)
+
+      const authKey = authenticationPair(sendHeader, navHeader)
+      activeAuthKey = authKey
+      const activeCooldown = this.readCooldown(roomId, authKey)
+      if (activeCooldown !== null) {
+        return outcome('waiting-user', '请等待哔哩哔哩发言冷却结束', activeCooldown)
       }
 
-      const navHeader = await this.header(NAV_URL, signal)
-      check()
+      const cachedLimit = this.roomLimits.get(roomId)
+      const effectiveLimit = cachedLimit
+        && cachedLimit.revision === revision
+        && cachedLimit.authentication === authKey
+        && this.now() < cachedLimit.expiresAt
+        ? cachedLimit.length
+        : BILIBILI_MESSAGE_DEFAULT_LIMIT
+      if (!isEmote && bilibiliMessageCodePointLength(text) > effectiveLimit) {
+        return outcome('failed', `弹幕超过当前直播间字数上限（最多 ${effectiveLimit} 字），未发送弹幕。`)
+      }
+
       const identity = await this.readNav(navHeader, signal)
       check()
       if (identity.status === 'anonymous') {
@@ -539,9 +715,12 @@ export class BilibiliMessageSender {
         return outcome('waiting-user', '哔哩哔哩发送账号已变化，请刷新账号状态。未发送弹幕。')
       }
 
-      const latestSendHeader = await this.header(SEND_URL, signal)
+      const [latestSendHeader, latestNavHeader] = await Promise.all([
+        this.header(SEND_URL, signal),
+        this.header(NAV_URL, signal),
+      ])
       check()
-      if (authentication(latestSendHeader) !== authKey) throw new Error('Account changed')
+      if (authenticationPair(latestSendHeader, latestNavHeader) !== authKey) throw new Error('Account changed')
       const cookieMap = cookies(latestSendHeader)
       const csrf = cookieMap.get('bili_jct')
       if (!csrf || cookieMap.get('DedeUserID') !== identity.uid) {
@@ -578,7 +757,7 @@ export class BilibiliMessageSender {
         body: form.toString(),
         dispatch: () => {
           check()
-          this.nextAllowedAt = this.now() + BILIBILI_SEND_COOLDOWN_MS
+          this.setRoomCooldown(roomId, authKey, this.now() + BILIBILI_SEND_COOLDOWN_MS)
           dispatched = true
         },
       })
@@ -609,12 +788,14 @@ export class BilibiliMessageSender {
       if (response.status === 429) {
         const retry = response.headers.get('retry-after') ?? ''
         const seconds = /^\d{1,5}$/.test(retry) ? Math.max(5, Math.min(300, Number(retry))) : 30
-        this.nextAllowedAt = Math.max(this.nextAllowedAt ?? 0, this.now() + seconds * 1000)
+        const until = Math.max(this.readCooldown(roomId, authKey) ?? 0, this.now() + seconds * 1000)
+        this.globalRateLimit = { authentication: authKey, until }
+        this.setRoomCooldown(roomId, authKey, until)
         const detail = await httpErrorDetails(response)
-        return report(outcome('waiting-user', '发送过于频繁，请稍后再试。不会自动重发。', this.nextAllowedAt, detail), 'rate-limited')
+        return report(outcome('waiting-user', '发送过于频繁，请稍后再试。不会自动重发。', until, detail), 'rate-limited')
       }
 
-      const rawPayload = await readPayload(response, signal)
+      const rawPayload = await readBilibiliPayload(response, signal)
       check()
       const root = record(rawPayload)
       const platformCode = typeof root.code === 'number' && Number.isSafeInteger(root.code) ? root.code : undefined
@@ -622,23 +803,25 @@ export class BilibiliMessageSender {
       if (platformCode !== undefined && platformCode !== 0) {
         if (platformCode === -101) {
           this.cachedState = null
-          return report(outcome('waiting-user', '哔哩哔哩登录已失效，请重新登录。不会自动重发。', this.nextAllowedAt), 'login-required', platformCode)
+          return report(outcome('waiting-user', '哔哩哔哩登录已失效，请重新登录。不会自动重发。', this.readCooldown(roomId, authKey)), 'login-required', platformCode)
         }
         if (platformCode === -111) {
           this.cachedState = null
-          return report(outcome('waiting-user', '哔哩哔哩安全校验（CSRF）未通过，请重新登录后再试。不会自动重发。', this.nextAllowedAt), 'csrf-invalid', platformCode)
+          return report(outcome('waiting-user', '哔哩哔哩安全校验（CSRF）未通过，请重新登录后再试。不会自动重发。', this.readCooldown(roomId, authKey)), 'csrf-invalid', platformCode)
         }
         if (platformCode === -400) {
-          return report(outcome('waiting-user', '哔哩哔哩拒绝了本次请求参数。不会自动重发。', this.nextAllowedAt), 'platform-rejected', platformCode)
+          this.clearRoomCooldown(roomId)
+          return report(outcome('waiting-user', '哔哩哔哩拒绝了本次请求参数。不会自动重发。', null), 'platform-rejected', platformCode)
         }
         if (platformCode === 10031) {
-          return report(outcome('waiting-user', '发送频率过快，请稍后再试。不会自动重发。', this.nextAllowedAt), 'rate-limited', platformCode)
+          return report(outcome('waiting-user', '发送频率过快，请稍后再试。不会自动重发。', this.readCooldown(roomId, authKey)), 'rate-limited', platformCode)
         }
         if (platformCode === 1003212) {
-          return report(outcome('waiting-user', '弹幕超出当前直播间字数限制。不会自动重发。', this.nextAllowedAt), 'length-exceeded', platformCode)
+          this.clearRoomCooldown(roomId)
+          return report(outcome('waiting-user', '弹幕超出当前直播间字数限制。不会自动重发。', null), 'length-exceeded', platformCode)
         }
         return report(
-          outcome('waiting-user', `哔哩哔哩未受理本次弹幕（错误码 ${platformCode}）。不会自动重发。`, this.nextAllowedAt),
+          outcome('waiting-user', `哔哩哔哩未受理本次弹幕（错误码 ${platformCode}）。不会自动重发。`, this.readCooldown(roomId, authKey)),
           'platform-rejected',
           platformCode,
         )
@@ -646,14 +829,14 @@ export class BilibiliMessageSender {
 
       if (!response.ok) {
         return report(
-          outcome('waiting-user', response.status === 403 ? '哔哩哔哩拒绝了此次发送。不会自动重发。' : UNCERTAIN, this.nextAllowedAt),
+          outcome('waiting-user', response.status === 403 ? '哔哩哔哩拒绝了此次发送。不会自动重发。' : UNCERTAIN, this.readCooldown(roomId, authKey)),
           'http-rejected',
           platformCode,
         )
       }
 
       if (platformCode !== 0) {
-        return report(outcome('waiting-user', UNCERTAIN, this.nextAllowedAt), 'invalid-receipt', platformCode)
+        return report(outcome('waiting-user', UNCERTAIN, this.readCooldown(roomId, authKey)), 'invalid-receipt', platformCode)
       }
 
       const messageField = typeof root.message === 'string' ? root.message.trim() : ''
@@ -661,26 +844,29 @@ export class BilibiliMessageSender {
       const silentNotice = messageField || msgField
       if (silentNotice !== '') {
         if (silentNotice === 'msg in 1s') {
-          return report(outcome('waiting-user', '发送间隔过短，请稍后再试。不会自动重发。', this.nextAllowedAt), 'rate-limited', 0)
+          return report(outcome('waiting-user', '发送间隔过短，请稍后再试。不会自动重发。', this.readCooldown(roomId, authKey)), 'rate-limited', 0)
         }
         const silentMessage = silentNotice === 'msg repeat'
           ? '弹幕内容与近期发言重复，已被平台拦截。不会自动重发。'
           : silentNotice === 'max limit exceeded'
             ? '弹幕触发平台发言上限限制，未上屏。不会自动重发。'
             : '弹幕已被平台过滤，未上屏。不会自动重发。'
-        return report(outcome('failed', silentMessage, this.nextAllowedAt), 'silent-filtered', 0)
+        return report(outcome('failed', silentMessage, this.readCooldown(roomId, authKey)), 'silent-filtered', 0)
       }
 
+      if (cachedLimit && cachedLimit.revision === revision && cachedLimit.authentication === authKey) {
+        cachedLimit.expiresAt = this.now() + ROOM_LIMIT_CACHE_MS
+      }
       const messageId = parseModeInfoMessageId(record(root.data))
       return {
-        ...report(outcome('accepted', '哔哩哔哩已接收，等待直播间确认。不会自动重发。', this.nextAllowedAt), 'receipt-received', 0),
+        ...report(outcome('accepted', '哔哩哔哩已接收，等待直播间确认。不会自动重发。', this.readCooldown(roomId, authKey)), 'receipt-received', 0),
         ...(messageId ? { messageId } : {}),
       }
     } catch (error) {
       return outcome(
         dispatched ? 'waiting-user' : 'failed',
         dispatched ? UNCERTAIN : '无法完成哔哩哔哩发送前检查，未发送弹幕',
-        dispatched ? this.nextAllowedAt : null,
+        dispatched ? this.readCooldown(roomId, activeAuthKey) : null,
         error,
       )
     } finally {

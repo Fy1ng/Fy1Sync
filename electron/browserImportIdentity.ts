@@ -4,6 +4,7 @@ import { loginIdentityUrl, parseLoginIdentity } from './loginIdentity'
 import { readPlatformBytes, readPlatformText } from '../server/platformResponse'
 import { BrowserImportError, importAbort } from './browserImportError'
 import { IMPORT_PLATFORM_NAMES } from './browserImportContracts'
+import { parseJsonPreservingUnsafeIntegers } from '../src/core/bilibiliMetadata'
 
 export interface ImportedIdentity { uid?: string; username: string; avatar?: string }
 export type BrowserIdentityVerifier = (platform: LoginPlatform, cookies: BrowserCookie[], signal: AbortSignal) => Promise<ImportedIdentity | null>
@@ -277,7 +278,7 @@ export function browserIdentityVerifier(fetchImpl: ImportFetch,
       if (!response.ok) throw new Error()
       const source = await readPlatformText(response, signal)
       if (platform !== 'youtube') {
-        const payload = JSON.parse(source)
+        const payload = parseJsonPreservingUnsafeIntegers(source) as Record<string, unknown> | null
         const identity = parseLoginIdentity(platform, payload)
         if (identity.status === 'anonymous') return null
         if (identity.status !== 'authenticated' || !identity.uid
@@ -336,8 +337,12 @@ export function browserIdentityVerifier(fetchImpl: ImportFetch,
       const image = await getAvatar(platform, importAvatarUrl(platform, accountAvatar), signal)
       const username = text(account?.accountName) ?? text(account?.channelName) ?? text(find(initial, 'channelMetadataRenderer')?.title) ?? 'YouTube 账号'
       const handle = text(account?.channelHandle)
-      const uid = typeof config.DELEGATED_SESSION_ID === 'string' ? config.DELEGATED_SESSION_ID
-        : handle ? createHash('sha256').update(handle).digest('hex') : undefined
+      const externalId = text(account?.externalChannelId) ?? text(find(initial, 'channelMetadataRenderer')?.externalId)
+      const rawDelegated = typeof config.DELEGATED_SESSION_ID === 'string' ? config.DELEGATED_SESSION_ID.trim() : ''
+      const uidSource = rawDelegated || handle || externalId
+      const uid = uidSource
+        ? (/^[A-Za-z0-9_-]{1,64}$/.test(rawDelegated) ? rawDelegated : createHash('sha256').update(uidSource).digest('hex'))
+        : undefined
       return { username, ...(uid ? { uid } : {}), ...(image ? { avatar: image } : {}) }
     } catch {
       importAbort(parentSignal)

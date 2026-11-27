@@ -37,13 +37,19 @@ describe('window controls preload boundary', () => {
     expect(electron.ipcRenderer.invoke).toHaveBeenCalledTimes(1)
   })
 
-  it('exposes only the typed local Douyin state and send methods', async () => {
+  it('exposes only the typed local Douyin and Bilibili send methods', async () => {
     const bridge = await loadBridge()
     await bridge.invoke('getDouyinSendState', undefined)
     const input = { room:'douyin:100', expectedUid:'12345', text:'测试' }
     await bridge.invoke('sendDouyinMessage', input)
+    await bridge.invoke('getPlatformSendState', { room: 'bilibili:600001' })
+    const biliInput = { room: 'bilibili:600001', expectedUid: '42001', text: '测试' }
+    await bridge.invoke('sendPlatformMessage', biliInput)
     expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
-      ['stream-syncer:invoke','getDouyinSendState',undefined], ['stream-syncer:invoke','sendDouyinMessage',input],
+      ['stream-syncer:invoke','getDouyinSendState',undefined],
+      ['stream-syncer:invoke','sendDouyinMessage',input],
+      ['stream-syncer:invoke','getPlatformSendState',{ room: 'bilibili:600001' }],
+      ['stream-syncer:invoke','sendPlatformMessage',biliInput],
     ])
   })
   it('routes embedded login controls separately and never exposes the credential card bridge', async () => {

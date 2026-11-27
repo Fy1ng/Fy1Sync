@@ -88,9 +88,82 @@ describe('manual cookie multi-format parser', () => {
       'youtube',
       NOW,
     )
-    expect(youtube.cookies.map(c => [c.name, c.value])).toEqual([
-      ['LOGIN_INFO', 'fresh-login'],
-      ['SAPISID', 'fresh-sapisid'],
+    expect(youtube.cookies.map(c => [c.domain, c.name, c.value, c.httpOnly])).toEqual([
+      ['.youtube.com', 'LOGIN_INFO', 'fresh-login', true],
+      ['.youtube.com', 'SAPISID', 'fresh-sapisid', false],
+      ['.google.com', 'SAPISID', 'fresh-sapisid', false],
+    ])
+  })
+
+  it('normalizes bare root domains in JSON without explicit hostOnly across all 6 platforms while respecting hostOnly: true', () => {
+    const bareRootCases: Array<[LoginPlatform, Array<Record<string, unknown>>]> = [
+      ['bilibili', [{ domain: 'bilibili.com', name: 'DedeUserID', value: '42' }, { domain: 'bilibili.com', name: 'SESSDATA', value: 'sess' }]],
+      ['douyu', [{ domain: 'douyu.com', name: 'acf_uid', value: '42' }, { domain: 'douyu.com', name: 'acf_auth', value: 'auth' }]],
+      ['huya', [{ domain: 'huya.com', name: 'udb_uid', value: '42' }, { domain: 'huya.com', name: 'udb_biztoken', value: 'tok' }]],
+      ['douyin', [{ domain: 'douyin.com', name: 'sessionid', value: 'sess' }]],
+      ['youtube', [{ domain: 'youtube.com', name: 'LOGIN_INFO', value: 'li' }, { domain: 'youtube.com', name: 'SAPISID', value: 'sap' }, { domain: 'google.com', name: 'SID', value: 'gsid' }]],
+      ['twitch', [{ domain: 'twitch.tv', name: 'auth-token', value: '0123456789abcdefghijklmnopqrst' }]],
+    ]
+    for (const [platform, entries] of bareRootCases) {
+      const parsed = parseManualCookies(JSON.stringify(entries), platform, NOW)
+      expect(parsed.cookies.every(c => c.hostOnly === false && c.domain.startsWith('.'))).toBe(true)
+    }
+
+    // Explicit hostOnly: true on bare root domain must still be respected (and thus fail subdomain auth check).
+    expect(() => parseManualCookies(
+      JSON.stringify([
+        { domain: 'bilibili.com', hostOnly: true, name: 'DedeUserID', value: '42' },
+        { domain: 'bilibili.com', hostOnly: true, name: 'SESSDATA', value: 'sess' },
+      ]),
+      'bilibili',
+      NOW,
+    )).toThrowError(expect.objectContaining({ code: 'manual-cookie-missing-auth' }))
+  })
+
+  it('strips outer paired single/double quotes and Cookie: prefix in Copy-as-cURL headers without polluting bili_jct', () => {
+    const variants = [
+      "'buvid3=abc; DedeUserID=42; SESSDATA=sess; bili_jct=clean_csrf'",
+      "$'buvid3=abc; DedeUserID=42; SESSDATA=sess; bili_jct=clean_csrf'",
+      '"Cookie: buvid3=abc; DedeUserID=42; SESSDATA=sess; bili_jct=clean_csrf"',
+      "Cookie: 'buvid3=abc; DedeUserID=42; SESSDATA=sess; bili_jct=clean_csrf'",
+      'DedeUserID="42"; SESSDATA="sess"; bili_jct="clean_csrf"; buvid3="abc"',
+    ]
+    for (const raw of variants) {
+      const parsed = parseManualCookies(raw, 'bilibili', NOW)
+      expect(parsed.format).toBe('header')
+      expect(parsed.cookies.find(c => c.name === 'bili_jct')?.value).toBe('clean_csrf')
+      expect(parsed.cookies.find(c => c.name === 'buvid3')?.value).toBe('abc')
+      expect(parsed.cookies.find(c => c.name === 'SESSDATA')?.httpOnly).toBe(true)
+      expect(parsed.cookies.find(c => c.name === 'bili_jct')?.httpOnly).toBe(false)
+    }
+
+    for (const unbalanced of [
+      "'buvid3=abc; DedeUserID=42; SESSDATA=sess; bili_jct=csrf",
+      "buvid3=abc; DedeUserID=42; SESSDATA=sess; bili_jct=csrf'",
+    ]) {
+      expect(() => parseManualCookies(unbalanced, 'bilibili', NOW))
+        .toThrowError(expect.objectContaining({ code: 'manual-cookie-invalid-format' }))
+    }
+  })
+
+  it('supports millisecond timestamps, ISO-8601 date strings, numeric Firefox sameSite, and empty-domain entries in JSON', () => {
+    const msFuture = (FUTURE + 120) * 1000
+    const parsed = parseManualCookies(
+      JSON.stringify([
+        { domain: '', name: 'local_file_cookie', value: 'ignored' },
+        { domain: null, name: 'extension_cookie', value: 'ignored' },
+        { domain: 'bilibili.com', name: 'DedeUserID', value: '42', expirationDate: msFuture, sameSite: 0 },
+        { domain: 'bilibili.com', name: 'SESSDATA', value: 'sess-iso', expires: '2035-05-01T00:00:00.000Z', sameSite: 1 },
+        { domain: 'bilibili.com', name: 'bili_jct', value: 'csrf-num', expirationDate: String(FUTURE), sameSite: 2 },
+      ]),
+      'bilibili',
+      NOW,
+    )
+    expect(parsed.skipped).toBe(2)
+    expect(parsed.cookies.map(c => [c.name, c.expirationDate, c.sameSite])).toEqual([
+      ['DedeUserID', FUTURE + 120, 'no_restriction'],
+      ['SESSDATA', Math.floor(Date.parse('2035-05-01T00:00:00.000Z') / 1000), 'lax'],
+      ['bili_jct', FUTURE, 'strict'],
     ])
   })
 
