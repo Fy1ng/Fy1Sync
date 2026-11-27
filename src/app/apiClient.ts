@@ -107,6 +107,7 @@ export class ApiClient {
   loginStatus() { return this.request('loginStatus', undefined) }
   listBrowserImportProfiles() { return this.request('listBrowserImportProfiles', undefined) }
   previewBrowserLogins(input: BrowserImportMethods['previewBrowserLogins']['args']) { return this.request('previewBrowserLogins', input) }
+  previewManualCookies(input: BrowserImportMethods['previewManualCookies']['args']) { return this.request('previewManualCookies', input) }
   closeImportBrowser(input: BrowserImportMethods['closeImportBrowser']['args']) { return this.request('closeImportBrowser', input) }
   async importBrowserLogins(input: BrowserImportMethods['importBrowserLogins']['args']) {
     const result = await this.request('importBrowserLogins', input)

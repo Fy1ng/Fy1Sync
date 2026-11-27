@@ -50,9 +50,11 @@ describe('window controls preload boundary', () => {
     const bridge = await loadBridge()
     await bridge.invoke('getEmbeddedLogin', undefined)
     await bridge.invoke('cancelEmbeddedLogin', { id: 'fixture-attempt' })
+    await bridge.invoke('previewManualCookies', { requestId: '1'.repeat(32), platform: 'bilibili', rawText: 'DedeUserID=42; SESSDATA=x' })
     expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
       ['stream-syncer:embedded-login-invoke', 'getEmbeddedLogin', undefined],
       ['stream-syncer:embedded-login-invoke', 'cancelEmbeddedLogin', { id: 'fixture-attempt' }],
+      ['stream-syncer:browser-import-invoke', 'previewManualCookies', { requestId: '1'.repeat(32), platform: 'bilibili', rawText: 'DedeUserID=42; SESSDATA=x' }],
     ])
     expect(bridge).not.toHaveProperty('loginCard')
     await expect(bridge.invoke('loginCardAction' as DesktopMethod, undefined)).resolves.toMatchObject({ code: 'unknown-method' })

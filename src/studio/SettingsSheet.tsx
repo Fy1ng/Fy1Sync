@@ -31,7 +31,7 @@ import { FrameHashSettings } from './FrameHashSettings'
 import { isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { PlatformAccount } from './login/PlatformAccount'
 import { refreshLoginStatus } from './login/status'
-import { AccountAvatar, BrowserImportButton, BrowserLoginImportProvider } from './login/BrowserLoginImport'
+import { AccountAvatar, BrowserImportButton, BrowserLoginImportProvider, ManualCookieImportButton } from './login/BrowserLoginImport'
 import { ReadError } from './ReadError'
 import { InlineConfirm } from './InlineConfirm'
 import { ShortcutSettings } from './ShortcutSettings'
@@ -273,13 +273,14 @@ function YouTubeAccount(): React.ReactNode {
 
   return (
     <Group title="YouTube">
-      <div className="row-split">
+      <div className="row-split account-row-split">
         <span className="account-identity">
           {youtube?.nickname && <><AccountAvatar username={youtube.nickname} avatar={youtube.avatar} /><b>{youtube.nickname}</b></>}
           {loadError ? '登录状态读取失败' : status === null ? '正在检查登录状态' : youtube?.loggedIn ? '已登录' : '未登录'}
           {youtube?.loggedIn && youtube.expiresAt ? <span className="muted">，{new Date(youtube.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
         </span>
-        <span className="row-end">
+        <span className="row-end account-row-actions">
+          <ManualCookieImportButton platform="youtube" disabled={busy} />
           <BrowserImportButton platform="youtube" disabled={busy} />
           {youtube?.cookieCount ? <InlineConfirm label="退出" confirmLabel="确认退出" disabled={busy} danger={false} onConfirm={() => act(true)} /> : null}
           <button type="button" className="btn-solid small" disabled={busy || checking || status === null} onClick={() => void act(false)}>{youtube?.loggedIn ? '重新登录' : '登录'}</button>
@@ -365,13 +366,14 @@ function TwitchAccount(): React.ReactNode {
 
   return (
     <Group title="Twitch">
-      <div className="row-split">
+      <div className="row-split account-row-split">
         <span className="account-identity">
           {twitch?.nickname && <><AccountAvatar username={twitch.nickname} avatar={twitch.avatar} /><b>{twitch.nickname}</b></>}
           {loadError ? '登录状态读取失败' : status === null ? '正在检查登录状态' : twitch?.loggedIn ? '已登录' : '未登录'}
           {twitch?.expiresAt ? <span className="muted">，{new Date(twitch.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
         </span>
-        <span className="row-end">
+        <span className="row-end account-row-actions">
+          <ManualCookieImportButton platform="twitch" disabled={busy} />
           <BrowserImportButton platform="twitch" disabled={busy} />
           {twitch?.cookieCount ? <InlineConfirm label="退出" confirmLabel="确认退出" disabled={busy} danger={false} onConfirm={() => act(true)} /> : null}
           <button type="button" className="btn-solid small" disabled={busy || checking || status === null} onClick={() => void act(false)}>{twitch?.loggedIn ? '重新登录' : '登录'}</button>
@@ -473,12 +475,13 @@ function DouyinAccount(): React.ReactNode {
   const label=checking ? '正在检查登录状态' : !online ? '登录状态暂时无法确认' : online.loginState==='expired' ? '登录已失效' : online.loginState==='unavailable' ? '登录状态暂时无法确认' : online.loginState==='authenticating' ? '正在登录' : loggedIn ? online.canSend ? '已登录' : '已登录，暂不能发弹幕' : '未登录'
   return (
     <Group title="抖音">
-      <div className="row-split">
+      <div className="row-split account-row-split">
         <span className="account-identity">{douyin?.nickname && <><AccountAvatar username={douyin.nickname} avatar={douyin.avatar} /><b>{douyin.nickname}</b></>}
           {checking && !douyin ? '正在检查登录状态' : !douyin ? '登录状态未知' : label}
           {loggedIn && douyin?.expiresAt ? <span className="muted">，{new Date(douyin.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
         </span>
-        <span className="row-end">
+        <span className="row-end account-row-actions">
+          <ManualCookieImportButton platform="douyin" disabled={busy} />
           <BrowserImportButton platform="douyin" disabled={busy} />
           {douyin?.cookieCount ? <InlineConfirm label="退出" confirmLabel="确认退出" disabled={busy || checking} danger={false} onConfirm={() => act(true)} /> : null}
           <button type="button" className="btn-solid small" disabled={busy || checking} onClick={() => void act(false)}>{douyin?.loggedIn || douyin?.authKeysPresent?.length ? '重新登录' : '登录'}</button>

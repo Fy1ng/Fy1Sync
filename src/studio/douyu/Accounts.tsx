@@ -10,7 +10,7 @@ import { apiClient } from '../../app/apiClient'
 import type { DouyuAccountSummary } from '../../../server/douyu/types'
 import { LaneLine } from './DouyuDesk'
 import { accountName, accountState, type DouyuData } from './useDouyu'
-import { AccountAvatar, BrowserImportButton } from '../login/BrowserLoginImport'
+import { AccountAvatar, BrowserImportButton, ManualCookieImportButton } from '../login/BrowserLoginImport'
 import { ReadError } from '../ReadError'
 
 export function Accounts({ data }: { data: DouyuData }): React.ReactNode {
@@ -36,7 +36,10 @@ export function Accounts({ data }: { data: DouyuData }): React.ReactNode {
       </div>
 
       <LaneLine lane={accountLane} />
-      {all.length === 0 && <div className="row-end"><BrowserImportButton platform="douyu" disabled={accountsBusy} /></div>}
+      {!loading && all.length === 0 && <div className="row-end account-row-actions">
+        <ManualCookieImportButton platform="douyu" disabled={accountsBusy} />
+        <BrowserImportButton platform="douyu" disabled={accountsBusy} />
+      </div>}
     </div>
   )
 }
@@ -80,6 +83,7 @@ function AccountRow({ account, active, locked, data }: {
         </div>
       ) : (
         <div className="account-actions">
+          <ManualCookieImportButton platform="douyu" accountId={account.id} disabled={locked} />
           <BrowserImportButton platform="douyu" accountId={account.id} disabled={locked} />
           {!active && (
             <button type="button" className="btn-quiet small" disabled={locked}
