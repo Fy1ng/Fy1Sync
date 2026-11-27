@@ -168,7 +168,7 @@ describe('source failure explanations', () => {
     const fakeHls = { ErrorTypes: { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' } } as unknown as Parameters<typeof translateHlsError>[0]
     const idleLoad = { busy: false, problem: null, notes: [], login: null, signedIn: false, loggingIn: false, updatingTool: false }
 
-    for (const details of ['bufferStalledError', 'bufferNudgeOnStall', 'bufferSeekOverHole']) {
+    for (const details of ['bufferStalledError', 'bufferNudgeOnStall', 'bufferSeekOverHole', 'bufferFullError', 'fragGap']) {
       const nonFatalStall = translateHlsError(fakeHls, { fatal: false, type: 'mediaError', details })
       expect(deriveProblemActions(null, nonFatalStall, idleLoad)).toMatchObject({ canOpenDecoding: false, canRetryPlain: true })
 
@@ -178,6 +178,15 @@ describe('source failure explanations', () => {
 
     const networkError = translateHlsError(fakeHls, { fatal: true, type: 'networkError', details: 'fragLoadError' })
     expect(deriveProblemActions(null, networkError, idleLoad)).toMatchObject({ canOpenDecoding: false, canRetryPlain: true })
+
+    const nativeNetworkError = { fatal: true, message: '媒体读取失败', detail: { type: 'MediaError', code: 2 } }
+    expect(deriveProblemActions(null, nativeNetworkError, idleLoad)).toMatchObject({ canOpenDecoding: false, canRetryPlain: true })
+
+    const nativeDecodeError = { fatal: true, message: '媒体解码失败', detail: { type: 'MediaError', code: 3 } }
+    expect(deriveProblemActions(null, nativeDecodeError, idleLoad)).toMatchObject({ canOpenDecoding: true, canRetryPlain: true })
+
+    const otherError = translateHlsError(fakeHls, { fatal: true, type: 'otherError', details: 'internalException' })
+    expect(deriveProblemActions(null, otherError, idleLoad)).toMatchObject({ canOpenDecoding: false, canRetryPlain: true })
 
     const decodeError = translateHlsError(fakeHls, { fatal: true, type: 'mediaError', details: 'bufferAppendError' })
     expect(deriveProblemActions(null, decodeError, idleLoad)).toMatchObject({ canOpenDecoding: true, canRetryPlain: true })

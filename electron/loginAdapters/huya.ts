@@ -132,7 +132,16 @@ function inspectHuya(): LoginPageSnapshot {
       snapshot.qrStatus = 'ready'
     }
   }
-  if (shown('#qr-invalid')) snapshot.qrStatus = 'expired'
+  const invalidQr = document.querySelector('#qr-invalid')
+  if (visible(invalidQr)) {
+    // The SDK reuses this layer for expiry, rejected authorization, risk and network errors.
+    const caption = invalidQr!.querySelector('p')?.textContent?.slice(0, 512).trim() ?? ''
+    if (!caption || /二维码.*(?:过期|失效)|验证完毕/.test(caption)) snapshot.qrStatus = 'expired'
+    else {
+      snapshot.qrStatus = 'unavailable'
+      snapshot.error = /频繁|过多|稍后/.test(caption) ? 'rate-limited' : /网络|超时|连接/.test(caption) ? 'network' : 'unknown'
+    }
+  }
   else if (shown('#scan-success')) snapshot.qrStatus = 'scanned'
   const send = form!.querySelector('.get-sms-code')
   if (send && visible(send)) {
@@ -237,7 +246,7 @@ async function actHuya(action: LoginCardAction, inspect: () => LoginPageSnapshot
     }
     if (action.kind === 'refresh-qr') {
       const button = document.querySelector<HTMLElement>('#qr-invalid .refresh')
-      if (snapshot.qrStatus !== 'expired' || !available(button)) return { ok: false, reason: 'not-ready' }
+      if (!['expired', 'unavailable'].includes(snapshot.qrStatus ?? '') || !available(button)) return { ok: false, reason: 'not-ready' }
       button!.click()
       return { ok: true }
     }

@@ -21,6 +21,104 @@ const MIGRATABLE_LEGACY_FILES: ReadonlySet<string> = new Set([
 ])
 
 const LEGACY_TEMP_FILE_PATTERN = /^\.(?:youtube|twitch|douyu|bilibili|huya|douyin|douyin-signing)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/
+const RETRYABLE_FS_CODES = new Set(['EBUSY', 'EPERM', 'EACCES'])
+const MIGRATION_RETRY_DELAYS_MS = [25, 50, 100] as const
+const MAX_LEGACY_COOKIE_BYTES = 512 * 1024
+const MAX_LEGACY_SIGNING_BYTES = 256 * 1024
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/
+
+type LegacyFileValidity = 'valid' | 'empty' | 'corrupt'
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const until = Date.now() + ms
+    while (Date.now() < until) { /* Busy wait fallback when SharedArrayBuffer is unavailable. */ }
+  }
+}
+
+function retrySync<T>(operation: () => T): T {
+  let attempt = 0
+  for (;;) {
+    try {
+      return operation()
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (!code || !RETRYABLE_FS_CODES.has(code) || attempt >= MIGRATION_RETRY_DELAYS_MS.length) throw error
+      sleepSync(MIGRATION_RETRY_DELAYS_MS[attempt++]!)
+    }
+  }
+}
+
+function isEncryptedEnvelopeText(text: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+    const record = parsed as Record<string, unknown>
+    const keys = Object.keys(record)
+    if (keys.length !== 2 || record.schemaVersion !== 1 || typeof record.ciphertext !== 'string') return false
+    const ciphertext = record.ciphertext
+    return ciphertext.length > 0 && ciphertext.length % 4 === 0 && BASE64_PATTERN.test(ciphertext)
+  } catch {
+    return false
+  }
+}
+
+function inspectLegacyCredentialFile(file: string, name: string): LegacyFileValidity {
+  let fd: number | undefined
+  try {
+    const maxBytes = name === 'douyin-signing.json' ? MAX_LEGACY_SIGNING_BYTES : MAX_LEGACY_COOKIE_BYTES
+    fd = fs.openSync(file, 'r')
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes) return 'corrupt'
+    if (stat.size === 0) return 'empty'
+    const buffer = Buffer.alloc(stat.size)
+    let offset = 0
+    while (offset < stat.size) {
+      const read = fs.readSync(fd, buffer, offset, stat.size - offset, null)
+      if (!read) break
+      offset += read
+    }
+    const text = buffer.subarray(0, offset).toString('utf8')
+    const trimmed = text.trim()
+    if (!trimmed) return 'empty'
+    if (name === 'douyin-signing.json') {
+      return isEncryptedEnvelopeText(trimmed) ? 'valid' : 'corrupt'
+    }
+    if (trimmed.startsWith('{')) {
+      return isEncryptedEnvelopeText(trimmed) ? 'valid' : 'corrupt'
+    }
+    const lines = text.split(/\r?\n/)
+    let hasNetscapeHeader = false
+    let cookieRows = 0
+    for (const rawLine of lines) {
+      if (!rawLine.trim()) continue
+      if (rawLine.startsWith('#') && !rawLine.startsWith('#HttpOnly_')) {
+        if (rawLine.trim() === '# Netscape HTTP Cookie File') hasNetscapeHeader = true
+        continue
+      }
+      const parts = rawLine.split('\t')
+      if (parts.length !== 7) return 'corrupt'
+      const [rawDomain, includeSubdomains, cookiePath, secure, expires, cookieName] = parts
+      const domain = rawDomain!.replace(/^#HttpOnly_/, '')
+      if (!domain || (includeSubdomains !== 'TRUE' && includeSubdomains !== 'FALSE')
+        || !cookiePath!.startsWith('/') || (secure !== 'TRUE' && secure !== 'FALSE')
+        || !/^\d+$/.test(expires!) || !cookieName) {
+        return 'corrupt'
+      }
+      cookieRows += 1
+    }
+    if (cookieRows > 0) return 'valid'
+    return hasNetscapeHeader ? 'empty' : 'corrupt'
+  } catch {
+    return 'corrupt'
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* Ignore close errors. */ }
+    }
+  }
+}
 
 export interface LegacyCookieDirMigrationResult {
   migrated: string[]
@@ -132,10 +230,10 @@ export function migrateLegacyCookieDirectory(rootDirectory: string): LegacyCooki
             for (const entry of tempEntries) {
               const tempFile = containedPath(root, path.join(source, entry))
               assertRegularPath(tempFile, false)
-              fs.unlinkSync(tempFile)
+              retrySync(() => fs.unlinkSync(tempFile))
             }
             assertRegularPath(source, true)
-            fs.rmdirSync(source)
+            retrySync(() => fs.rmdirSync(source))
             continue
           }
         } catch {
@@ -155,7 +253,7 @@ export function migrateLegacyCookieDirectory(rootDirectory: string): LegacyCooki
         try {
           containedPath(root, source)
           assertRegularPath(source, false)
-          fs.unlinkSync(source)
+          retrySync(() => fs.unlinkSync(source))
           continue
         } catch {
           skipped.push(name)
@@ -193,29 +291,49 @@ export function migrateLegacyCookieDirectory(rootDirectory: string): LegacyCooki
           skipped.push(name)
           continue
         }
-        // Keep the newer non-empty copy when both exist; never overwrite valid credentials with an empty legacy file.
-        const preferSource = sourceStat.size > 0 && (targetStat.size === 0 || sourceStat.mtimeMs > targetStat.mtimeMs)
+        // Keep the newer valid copy when both exist; never overwrite valid credentials with an empty, header-only, or corrupt legacy file.
+        const sourceValidity = inspectLegacyCredentialFile(source, name)
+        const targetValidity = inspectLegacyCredentialFile(target, name)
+        const preferSource = sourceValidity === 'valid' && (targetValidity !== 'valid' || sourceStat.mtimeMs > targetStat.mtimeMs)
         if (preferSource) {
           try {
-            fs.renameSync(source, target)
+            retrySync(() => fs.renameSync(source, target))
             migrated.push(name)
           } catch {
             skipped.push(name)
           }
-        } else {
+        } else if (targetValidity === 'valid' || sourceValidity === 'empty') {
           try {
             assertRegularPath(source, false)
-            fs.unlinkSync(source)
+            retrySync(() => fs.unlinkSync(source))
             skipped.push(name)
           } catch {
             skipped.push(name)
           }
+        } else {
+          skipped.push(name)
         }
         continue
       }
 
+      const sourceValidity = inspectLegacyCredentialFile(source, name)
+      if (sourceValidity === 'empty') {
+        try {
+          assertRegularPath(source, false)
+          retrySync(() => fs.unlinkSync(source))
+        } catch {
+          // Leave busy file intact.
+        }
+        skipped.push(name)
+        continue
+      }
+      if (sourceValidity !== 'valid') {
+        skipped.push(name)
+        continue
+      }
+
       try {
-        fs.renameSync(source, target)
+        retrySync(() => fs.renameSync(source, target))
         migrated.push(name)
       } catch {
         skipped.push(name)
@@ -227,7 +345,7 @@ export function migrateLegacyCookieDirectory(rootDirectory: string): LegacyCooki
       if (fs.readdirSync(legacyDir).length === 0) {
         const finalStat = fs.lstatSync(legacyDir)
         if (!finalStat.isSymbolicLink() && finalStat.isDirectory()) {
-          fs.rmdirSync(legacyDir)
+          retrySync(() => fs.rmdirSync(legacyDir))
           removedLegacyDir = true
         }
       }

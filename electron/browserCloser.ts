@@ -11,6 +11,7 @@ export interface BrowserProcessTarget {
   requiredPathFragment?: string
   excludedPathFragments?: readonly string[]
   expectedUserDataDir?: string
+  expectedProfileDir?: string
 }
 
 export type BrowserCloseFunction = (profile: DiscoveredBrowserProfile, signal: AbortSignal) => Promise<BrowserImportCloseResult>
@@ -20,6 +21,7 @@ export interface BrowserCloserOptions {
   spawn?: (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess
   waitForUnlock?: (database: string, signal: AbortSignal) => Promise<void>
   gracefulTimeoutMs?: number
+  backgroundFlushGraceMs?: number
   forceTimeoutMs?: number
   timeoutMs?: number
 }
@@ -27,7 +29,7 @@ export interface BrowserCloserOptions {
 const EDGE_NON_STABLE = ['\\microsoft\\edge beta\\', '\\microsoft\\edge dev\\', '\\microsoft\\edge sxs\\'] as const
 const CHROME_NON_STABLE = ['\\google\\chrome beta\\', '\\google\\chrome dev\\', '\\google\\chrome sxs\\'] as const
 
-const CHANNEL_TARGETS: Record<string, Omit<BrowserProcessTarget, 'expectedUserDataDir'>> = {
+const CHANNEL_TARGETS: Record<string, Omit<BrowserProcessTarget, 'expectedUserDataDir' | 'expectedProfileDir'>> = {
   'Microsoft Edge': { imageName: 'msedge.exe', excludedPathFragments: EDGE_NON_STABLE },
   'Microsoft Edge Beta': { imageName: 'msedge.exe', requiredPathFragment: '\\microsoft\\edge beta\\' },
   'Microsoft Edge Dev': { imageName: 'msedge.exe', requiredPathFragment: '\\microsoft\\edge dev\\' },
@@ -40,7 +42,9 @@ const CHANNEL_TARGETS: Record<string, Omit<BrowserProcessTarget, 'expectedUserDa
 }
 
 export function normalizeWindowsPath(value: string): string {
-  return value.trim().replace(/^"+|"+$/g, '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+  const cleaned = value.trim().replace(/^"+|"+$/g, '').replace(/\//g, '\\')
+  if (!cleaned) return ''
+  return path.win32.normalize(cleaned).replace(/\\+$/, '').toLowerCase()
 }
 
 export function resolveBrowserProcessTarget(
@@ -48,7 +52,13 @@ export function resolveBrowserProcessTarget(
 ): BrowserProcessTarget | null {
   const base = CHANNEL_TARGETS[profile.browserName]
   if (!base) return null
-  if (profile.browser === 'firefox') return { ...base }
+  if (profile.browser === 'firefox') {
+    const expectedProfileDir = normalizeWindowsPath(profile.directory)
+    return {
+      ...base,
+      ...(expectedProfileDir && expectedProfileDir !== '.' ? { expectedProfileDir } : {}),
+    }
+  }
   const userDataDir = path.win32.dirname(profile.directory)
   return {
     ...base,
@@ -64,12 +74,29 @@ $ErrorActionPreference = 'Stop'
 
 function Normalize-PathValue([string]$value) {
   if ([string]::IsNullOrWhiteSpace($value)) { return '' }
-  return $value.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\').ToLowerInvariant()
+  $trimmed = $value.Trim().Trim('"').Replace('/', '\\')
+  if ([string]::IsNullOrWhiteSpace($trimmed)) { return '' }
+  try {
+    if ([System.IO.Path]::IsPathRooted($trimmed)) {
+      return [System.IO.Path]::GetFullPath($trimmed).TrimEnd('\\').ToLowerInvariant()
+    }
+  } catch {
+    # Fall through to lexical normalization for malformed paths.
+  }
+  return $trimmed.TrimEnd('\\').ToLowerInvariant()
 }
 
 function Get-UserDataDir([string]$commandLine) {
   if ([string]::IsNullOrWhiteSpace($commandLine)) { return $null }
   $match = [regex]::Match($commandLine, '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:"([^"]+)"|([^\\s"]+))', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+  if (-not $match.Success) { return $null }
+  if ($match.Groups[1].Success) { return Normalize-PathValue $match.Groups[1].Value }
+  return Normalize-PathValue $match.Groups[2].Value
+}
+
+function Get-FirefoxProfileDir([string]$commandLine) {
+  if ([string]::IsNullOrWhiteSpace($commandLine)) { return $null }
+  $match = [regex]::Match($commandLine, '(?:^|\\s)--?profile(?:=|\\s+)(?:"([^"]+)"|([^\\s"]+))', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
   if (-not $match.Success) { return $null }
   if ($match.Groups[1].Success) { return Normalize-PathValue $match.Groups[1].Value }
   return Normalize-PathValue $match.Groups[2].Value
@@ -82,7 +109,9 @@ $requiredFragment = if ($req.requiredPathFragment) { [string]$req.requiredPathFr
 $excludedFragments = @()
 if ($req.excludedPathFragments) { $excludedFragments = @($req.excludedPathFragments | ForEach-Object { [string]$_ }) }
 $expectedUserDataDir = if ($req.expectedUserDataDir) { Normalize-PathValue ([string]$req.expectedUserDataDir) } else { $null }
-$gracefulTimeoutMs = if ($req.gracefulTimeoutMs) { [int]$req.gracefulTimeoutMs } else { 3500 }
+$expectedProfileDir = if ($req.expectedProfileDir) { Normalize-PathValue ([string]$req.expectedProfileDir) } else { $null }
+$gracefulTimeoutMs = if ($req.gracefulTimeoutMs) { [int]$req.gracefulTimeoutMs } else { 5000 }
+$backgroundFlushGraceMs = if ($req.backgroundFlushGraceMs) { [int]$req.backgroundFlushGraceMs } else { 2500 }
 $forceTimeoutMs = if ($req.forceTimeoutMs) { [int]$req.forceTimeoutMs } else { 3000 }
 $sessionId = (Get-Process -Id $PID).SessionId
 
@@ -110,6 +139,16 @@ function Get-TargetPids {
         [void]$excludedPids.Add($row.ProcessId)
       }
     }
+  }
+  if ($expectedProfileDir) {
+    foreach ($row in $rows) {
+      $dir = Get-FirefoxProfileDir $row.Cmd
+      if ($null -ne $dir -and $dir -ne $expectedProfileDir) {
+        [void]$excludedPids.Add($row.ProcessId)
+      }
+    }
+  }
+  if ($excludedPids.Count -gt 0) {
     $changed = $true
     while ($changed) {
       $changed = $false
@@ -166,7 +205,6 @@ foreach ($id in $initial) {
 $remaining = $initial
 if ($hadWindow) {
   $graceWatch = [System.Diagnostics.Stopwatch]::StartNew()
-  $windowsGoneAt = -1
   while ($graceWatch.ElapsedMilliseconds -lt $gracefulTimeoutMs) {
     Start-Sleep -Milliseconds 200
     $remaining = @(Get-TargetPids)
@@ -174,16 +212,44 @@ if ($hadWindow) {
       @{ status = 'closed'; initialCount = $initial.Count; remainingCount = 0 } | ConvertTo-Json -Compress
       exit 0
     }
-    if (-not (Has-VisibleWindow $remaining)) {
-      if ($windowsGoneAt -lt 0) { $windowsGoneAt = $graceWatch.ElapsedMilliseconds }
-      elseif (($graceWatch.ElapsedMilliseconds - $windowsGoneAt) -ge 500) { break }
-    }
+    if (-not (Has-VisibleWindow $remaining)) { break }
   }
 }
 
 $remaining = @(Get-TargetPids)
 if ($remaining.Count -eq 0) {
   @{ status = 'closed'; initialCount = $initial.Count; remainingCount = 0 } | ConvertTo-Json -Compress
+  exit 0
+}
+
+# Never force-kill processes that still own a visible window (e.g. unsaved-work beforeunload prompts).
+if (Has-VisibleWindow $remaining) {
+  @{ status = 'blocked'; initialCount = $initial.Count; remainingCount = $remaining.Count } | ConvertTo-Json -Compress
+  exit 0
+}
+
+# Allow windowless background processes enough time to flush SQLite WAL / LevelDB journals before stopping tray helpers.
+$flushWatch = [System.Diagnostics.Stopwatch]::StartNew()
+while ($flushWatch.ElapsedMilliseconds -lt $backgroundFlushGraceMs) {
+  Start-Sleep -Milliseconds 200
+  $remaining = @(Get-TargetPids)
+  if ($remaining.Count -eq 0) {
+    @{ status = 'closed'; initialCount = $initial.Count; remainingCount = 0 } | ConvertTo-Json -Compress
+    exit 0
+  }
+  if (Has-VisibleWindow $remaining) {
+    @{ status = 'blocked'; initialCount = $initial.Count; remainingCount = $remaining.Count } | ConvertTo-Json -Compress
+    exit 0
+  }
+}
+
+$remaining = @(Get-TargetPids)
+if ($remaining.Count -eq 0) {
+  @{ status = 'closed'; initialCount = $initial.Count; remainingCount = 0 } | ConvertTo-Json -Compress
+  exit 0
+}
+if (Has-VisibleWindow $remaining) {
+  @{ status = 'blocked'; initialCount = $initial.Count; remainingCount = $remaining.Count } | ConvertTo-Json -Compress
   exit 0
 }
 
@@ -232,14 +298,15 @@ async function defaultWaitForUnlock(database: string, signal: AbortSignal): Prom
   }
 }
 
-/** Closes the Windows browser channel matching a discovered profile, gracefully first then forcing lingering background processes. */
+/** Closes the Windows browser channel matching a discovered profile, gracefully first and never force-killing visible windows. */
 export function browserCloser(options: BrowserCloserOptions = {}): BrowserCloseFunction {
   const platform = options.platform ?? process.platform
   const spawnProcess = options.spawn ?? spawn
   const waitForUnlock = options.waitForUnlock ?? defaultWaitForUnlock
-  const gracefulTimeoutMs = options.gracefulTimeoutMs ?? 3500
+  const gracefulTimeoutMs = options.gracefulTimeoutMs ?? 5000
+  const backgroundFlushGraceMs = options.backgroundFlushGraceMs ?? 2500
   const forceTimeoutMs = options.forceTimeoutMs ?? 3000
-  const timeoutMs = options.timeoutMs ?? 15_000
+  const timeoutMs = options.timeoutMs ?? 20_000
 
   return async (profile, signal) => {
     importAbort(signal)
@@ -292,7 +359,9 @@ export function browserCloser(options: BrowserCloserOptions = {}): BrowserCloseF
         requiredPathFragment: target.requiredPathFragment ?? null,
         excludedPathFragments: target.excludedPathFragments ?? [],
         expectedUserDataDir: target.expectedUserDataDir ?? null,
+        expectedProfileDir: target.expectedProfileDir ?? null,
         gracefulTimeoutMs,
+        backgroundFlushGraceMs,
         forceTimeoutMs,
       })
       child.stdin?.end(payload, 'utf8')

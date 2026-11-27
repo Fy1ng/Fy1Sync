@@ -2,6 +2,7 @@ import { BILIBILI_LOTTERY_FRESH_MS, bilibiliLotteryServerTime, type BilibiliLott
   type BilibiliLotteryMethods, type BilibiliLotterySnapshot, type BilibiliLotteryWatch } from '../src/core/bilibiliLottery'
 import { bilibiliLotteryEmpty, bilibiliLotteryOfficialUrl, bilibiliLotteryRoom } from '../server/platforms/bilibiliLottery'
 import { FeatureApiError } from '../server/featureApi'
+import type { SourceRole } from '../src/core/types'
 import type { FeatureCallContext } from './featureContracts'
 
 type Watch = { id: string; input: string; snapshot: BilibiliLotterySnapshot; controller: AbortController;
@@ -13,14 +14,15 @@ export interface BilibiliLotteryDeps {
   now?: () => number
 }
 
-function abortable<Value>(signal: AbortSignal, run: () => Promise<Value>): Promise<Value> {
+function abortable<Value>(signal: AbortSignal, run: () => Promise<Value>, onAbort: () => Error = () => new FeatureApiError('cancelled')): Promise<Value> {
   return new Promise((resolve, reject) => {
-    const aborted = () => { signal.removeEventListener('abort', aborted); reject(new FeatureApiError('cancelled')) }
+    const aborted = () => { signal.removeEventListener('abort', aborted); reject(onAbort()) }
     if (signal.aborted) { aborted(); return }
     signal.addEventListener('abort', aborted, { once: true })
-    Promise.resolve().then(() => { signal.throwIfAborted(); return run() }).then(value => {
-      signal.throwIfAborted(); resolve(value)
-    }, reject).catch(reject).finally(() => signal.removeEventListener('abort', aborted))
+    Promise.resolve().then(() => { if (signal.aborted) throw onAbort(); return run() }).then(value => {
+      if (signal.aborted) throw onAbort()
+      resolve(value)
+    }, error => reject(signal.aborted ? onAbort() : error)).catch(reject).finally(() => signal.removeEventListener('abort', aborted))
   })
 }
 
@@ -65,6 +67,9 @@ export class BilibiliLotteryService {
   releaseSender(id: number): void {
     for (const [key, watch] of this.watches) if (key.startsWith(`${id}:`)) this.retire(key, watch)
   }
+  invalidateSlot(slot: SourceRole): void {
+    for (const [key, watch] of this.watches) if (key.endsWith(`:${slot}`)) this.retire(key, watch)
+  }
   invalidate(): void { for (const [key, watch] of this.watches) this.retire(key, watch) }
   dispose(): void { this.invalidate(); this.disposed = true; clearInterval(this.timer) }
 
@@ -90,9 +95,11 @@ export class BilibiliLotteryService {
     const entry = watch
     if (!entry.pending && this.now() - entry.lastRead >= 5_000) {
       entry.lastRead = this.now()
-      const signal = AbortSignal.any([entry.controller.signal, AbortSignal.timeout(10_000)])
-      entry.pending = abortable(signal, () => this.deps.read(args.input, signal)).then(snapshot => {
-        signal.throwIfAborted()
+      const timeout = AbortSignal.timeout(10_000)
+      const signal = AbortSignal.any([entry.controller.signal, timeout])
+      const onAbort = () => new FeatureApiError(entry.controller.signal.aborted ? 'cancelled' : 'not-available')
+      entry.pending = abortable(signal, () => this.deps.read(args.input, signal), onAbort).then(snapshot => {
+        if (signal.aborted) throw onAbort()
         if (this.watches.get(key) !== entry) throw new FeatureApiError('cancelled')
         entry.snapshot = { ...snapshot, reminder: false }
         return entry.snapshot
@@ -102,13 +109,19 @@ export class BilibiliLotteryService {
     if (entry.controller.signal.aborted || this.watches.get(key) !== entry) throw new FeatureApiError('cancelled')
     const at = bilibiliLotteryServerTime(result, this.now())
     const remaining = result.endsAt !== null && at !== null ? result.endsAt - at : null
-    const reminderKey = `${result.room}:${result.activity?.id}`
-    if (entry.reminders && result.phase === 'ongoing' && remaining !== null
-      && remaining > (result.clockUncertaintyMs ?? Infinity) && result.room && result.activity
-      && !this.reminded.has(reminderKey) && this.reminded.size < 1024) {
-      this.reminded.add(reminderKey)
-      result.reminder = true
-      try { this.deps.notify?.(result.room, result.activity.prize) } catch {}
+    if (result.room && result.activity) {
+      const reminderKey = `${result.room}:${result.activity.id}`
+      if (this.reminded.has(reminderKey)) {
+        // Refresh recency so active reminders stay protected under rolling LRU eviction.
+        this.reminded.delete(reminderKey)
+        this.reminded.add(reminderKey)
+      } else if (entry.reminders && result.phase === 'ongoing' && remaining !== null
+        && remaining > (result.clockUncertaintyMs ?? Infinity)) {
+        if (this.reminded.size >= 1024) this.reminded.delete(this.reminded.values().next().value!)
+        this.reminded.add(reminderKey)
+        result.reminder = true
+        try { this.deps.notify?.(result.room, result.activity.prize) } catch {}
+      }
     }
     if (result.phase === 'ongoing' && remaining !== null && remaining <= 0) result.phase = 'ended'
     return result

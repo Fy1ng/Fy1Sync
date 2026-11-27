@@ -10,9 +10,10 @@ function fixture() {
   const queue = new DouyuTaskManager({ load: () => undefined, save() {}, run: async () => ({ status: 'succeeded', message: 'fixture' }) })
   queue.setActiveAccount('default'); queue.setRuntime({ foreground: true, locked: false, suspended: false })
   const run = vi.fn(async (_request: unknown, _signal: AbortSignal): Promise<DouyuAutomationOutcome> => ({ status: 'succeeded', message: 'fixture' }))
-  const manager = new AutomationManager({ queue, load: () => storage, save: data => { storage = structuredClone(data) }, run })
+  const forget = vi.fn()
+  const manager = new AutomationManager({ queue, load: () => storage, save: data => { storage = structuredClone(data) }, run, forget })
   cleanup.push(() => { manager.dispose(); queue.dispose() })
-  return { queue, manager, run, storage: () => storage }
+  return { queue, manager, run, forget, storage: () => storage }
 }
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_000) })
 afterEach(() => { for (const dispose of cleanup.splice(0)) dispose(); vi.useRealTimers() })
@@ -56,5 +57,29 @@ describe('account and batch task lifecycle', () => {
     expect(f.run).toHaveBeenCalledTimes(1)
     f.queue.setActiveAccount(null)
     expect(f.manager.snapshot().tasks[0]!.status).toBe('paused')
+  })
+
+  it('re-invokes forget after an in-flight task is removed or restarted and purges tasks on removeAccount', async () => {
+    const f = fixture()
+    let settle!: (value: DouyuAutomationOutcome) => void
+    f.run.mockImplementationOnce(() => new Promise(resolve => { settle = resolve }))
+    const id = f.manager.create(INPUT).tasks[0]!.id
+    f.manager.start(id); await flush()
+    f.forget.mockClear()
+    // Pause and immediately restart while the previous flight is still settling.
+    f.manager.pause(id)
+    f.manager.start(id)
+    expect(f.forget).toHaveBeenCalledTimes(1)
+    settle({ status: 'succeeded', message: 'late' }); await flush()
+    // forget runs again after the old flight settles, before the queued restart executes.
+    expect(f.forget).toHaveBeenCalledTimes(2)
+    expect(f.run).toHaveBeenCalledTimes(2)
+    // Removing an account removes all tasks owned by that account and persists the change.
+    const otherAccount = '11111111-1111-4111-8111-111111111111'
+    const keepId = f.manager.create({ ...INPUT, accountId: otherAccount }).tasks.find(t => t.accountId === otherAccount)!.id
+    f.forget.mockClear()
+    f.manager.removeAccount('default')
+    expect(f.manager.snapshot().tasks.map(t => t.id)).toEqual([keepId])
+    expect(f.forget).toHaveBeenCalledWith(id)
   })
 })

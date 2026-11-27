@@ -168,4 +168,26 @@ describe('restricted enhanced PiP shell', () => {
     expect(f.manager.state()).toMatchObject({ phase: 'ready', audioOwner: 'pip' })
     f.manager.dispose()
   })
+  it('closes ready always-on-top windows when unresponsive or crashed and survives suspend/resume without false timeout', async () => {
+    const f = fixture()
+    await f.manager.open('official')
+    f.manager.report(2, { ready: true, playing: true, mediaTime: 10, frameCount: 1 })
+    expect(f.manager.state().phase).toBe('ready')
+
+    // Suspend pauses watchdog; resuming after a long sleep does not falsely fail PiP.
+    f.manager.suspend()
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(f.manager.state().phase).toBe('ready')
+    expect(f.window.close).not.toHaveBeenCalled()
+    f.manager.resume()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(f.manager.state().phase).toBe('ready')
+
+    // Renderer crash in ready phase closes the always-on-top window immediately.
+    f.manager.handleCrash(2, { reason: 'crashed' })
+    expect(f.manager.state()).toMatchObject({ phase: 'failed', audioOwner: 'main' })
+    expect(f.window.close).toHaveBeenCalledOnce()
+    expect(f.manager.windowId()).toBeNull()
+    f.manager.dispose()
+  })
 })

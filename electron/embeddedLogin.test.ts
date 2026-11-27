@@ -12,7 +12,7 @@ vi.mock('electron', () => ({ session: {}, WebContentsView: class {}, View: class
   isEmpty: () => false, getSize: () => ({ width: 160, height: 160 }), toDataURL: () => 'data:image/png;base64,c3ludGhldGljLXFyLWltYWdl',
 })) } }))
 
-import { EmbeddedLoginController } from './embeddedLogin'
+import { EMBEDDED_LOGIN_PARTITION, EmbeddedLoginController } from './embeddedLogin'
 import { LOGIN_ADAPTERS } from './loginAdapters'
 
 function credentials(platform: EmbeddedLoginPlatform, uid = '1001'): BrowserCookie[] {
@@ -275,7 +275,7 @@ describe('in-app isolated login lifecycle', () => {
     expect(fixture.owner.contentView.addChildView).toHaveBeenCalledWith(fixture.view)
     expect(fixture.owner.contentView.addChildView).toHaveBeenCalledWith(fixture.card)
     expect(fixture.createCard).toHaveBeenCalledWith(expect.objectContaining({ preload: '/synthetic/login-card-preload.cjs' }))
-    expect(fixture.createSession.mock.calls[0]?.[0]).toMatch(/^fy1sync-login-[a-f0-9-]+$/)
+    expect(fixture.createSession.mock.calls[0]?.[0]).toBe(EMBEDDED_LOGIN_PARTITION)
     expect(fixture.browserSession.setProxy).toHaveBeenCalledWith({ mode: 'direct' })
     const preferences = fixture.createView.mock.calls[0]?.[0] as unknown as { webPreferences: Record<string, unknown> }
     expect(preferences.webPreferences).toMatchObject({ nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true })
@@ -798,5 +798,34 @@ describe('private local login-card transitions', () => {
     expect(f.actionCount()).toBe(1)
     expect(f.controller.state()).toBeNull()
     expect(f.card.close).toHaveBeenCalledOnce()
+  })
+
+  it('cleans up partial views on initialize failure so retry recovers cleanly without leaking', async () => {
+    const f = setup()
+    f.card.open.mockRejectedValueOnce(new Error('card init failed'))
+    f.begin()
+    await vi.waitFor(() => expect(f.controller.state()?.phase).toBe('failed'))
+    expect(f.owner.contentView.removeChildView).toHaveBeenCalledWith(f.view)
+    expect(f.remoteContents.close).toHaveBeenCalledWith({ waitForBeforeUnload: false })
+    expect(f.card.close).toHaveBeenCalledOnce()
+
+    await f.controller.retry(f.controller.state()!.id)
+    expect(f.controller.state()?.phase).toBe('ready')
+    expect(f.createView).toHaveBeenCalledTimes(2)
+    await f.controller.cancel(f.controller.state()!.id)
+  })
+
+  it('filters non-storable ancillary cookies with spaces or empty names before completing login', async () => {
+    const f = setup()
+    const valid = credentials('bilibili')
+    f.setCookies([
+      ...valid,
+      { domain: '.bilibili.com', path: '/', name: 'bad_space', value: 'has space', session: true },
+      { domain: '.bilibili.com', path: '/', name: '', value: 'empty-name', session: true },
+      { domain: '.bilibili.com', path: '/', name: 'semi', value: 'a;b', session: true },
+    ])
+    f.browserSession.fetch.mockImplementation(async () => new Response(JSON.stringify(identity('bilibili'))))
+    const result = await f.begin('bilibili')
+    expect(result.map(item => item.name)).toEqual(valid.map(item => item.name))
   })
 })

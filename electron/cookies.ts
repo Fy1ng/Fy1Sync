@@ -244,6 +244,9 @@ export function authenticationCookieUserId(cookies: BrowserCookie[], platform: C
 const MAX_COOKIE_FILE_BYTES = 4 * 1024 * 1024
 const STORAGE_FAILURE_MESSAGE = '账号数据读写失败，未返回任何 cookie 数据'
 const storageFailure = () => new Error(STORAGE_FAILURE_MESSAGE)
+const VALID_COOKIE_NAME_RE = /^[!#$%&'*+.^_`|~a-z0-9-]+$/i
+const ENCRYPTED_COOKIE_SCHEMA_VERSION = 1
+const ENCRYPTED_COOKIE_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
 class CookieReplacementBusy extends Error {
   constructor() { super(STORAGE_FAILURE_MESSAGE) }
 }
@@ -258,6 +261,26 @@ export function cookieDomainAllowed(domain: string, platform: LoginPlatform): bo
   if (!isLoginPlatform(platform)) return false
   const base = platform === 'twitch' ? 'twitch.tv' : `${platform}.com`
   return host === base || host.endsWith(`.${base}`)
+}
+
+/** Validates whether a browser cookie can be safely serialized into Netscape format for the platform. */
+export function isStorableBrowserCookie(cookie: BrowserCookie, platform: LoginPlatform): boolean {
+  if (!cookie || typeof cookie !== 'object') return false
+  if (typeof cookie.domain !== 'string' || !cookieDomainAllowed(cookie.domain, platform)) return false
+  if (typeof cookie.name !== 'string' || !cookie.name || !VALID_COOKIE_NAME_RE.test(cookie.name)) return false
+  if (typeof cookie.value !== 'string' || /[\x00-\x20\x7f;]/.test(cookie.value)) return false
+  const cookiePath = cookie.path ?? '/'
+  if (typeof cookiePath !== 'string' || !cookiePath.startsWith('/') || /[\x00-\x20\x7f]/.test(cookiePath)) return false
+  for (const key of ['hostOnly', 'secure', 'httpOnly', 'session'] as const) {
+    if (cookie[key] !== undefined && typeof cookie[key] !== 'boolean') return false
+  }
+  if (cookie.expirationDate !== undefined && (!Number.isFinite(cookie.expirationDate) || cookie.expirationDate < 0)) return false
+  if (cookie.sameSite !== undefined && !SAME_SITES.includes(cookie.sameSite)) return false
+  return true
+}
+
+export function filterStorableBrowserCookies(cookies: readonly BrowserCookie[], platform: LoginPlatform): BrowserCookie[] {
+  return cookies.filter(cookie => isStorableBrowserCookie(cookie, platform))
 }
 
 function parseCookies(text: string, platform: LoginPlatform, now: number): StoredCookie[] {
@@ -352,17 +375,59 @@ function cookieListSignature(cookies: readonly BrowserCookie[]): string {
   }).sort().join('\n')
 }
 
-export interface CookieStoreOptions { now?: () => number }
+export interface CookieProtection {
+  isEncryptionAvailable(): boolean
+  encryptString(plainText: string): Buffer
+  decryptString(encrypted: Buffer): string
+  getSelectedStorageBackend?: () => string
+}
+export interface CookieStoreOptions {
+  now?: () => number
+  protection?: CookieProtection
+}
+
+function protectionUsable(protection: CookieProtection | undefined): protection is CookieProtection {
+  if (!protection) return false
+  try {
+    if (!protection.isEncryptionAvailable()) return false
+    const backend = protection.getSelectedStorageBackend?.()
+    if (backend === 'basic_text' || (process.platform === 'linux' && backend === 'unknown')) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+function decodeStoredCookiePayload(raw: string, protection: CookieProtection | undefined): string {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('{')) return raw
+  let parsed: unknown
+  try { parsed = JSON.parse(trimmed) } catch { throw storageFailure() }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw storageFailure()
+  const record = parsed as Record<string, unknown>
+  const keys = Object.keys(record)
+  if (keys.length !== 2 || record.schemaVersion !== ENCRYPTED_COOKIE_SCHEMA_VERSION || typeof record.ciphertext !== 'string') {
+    throw storageFailure()
+  }
+  const ciphertext = record.ciphertext
+  if (!ciphertext || ciphertext.length % 4 !== 0 || !ENCRYPTED_COOKIE_BASE64_RE.test(ciphertext)) throw storageFailure()
+  if (!protectionUsable(protection)) throw storageFailure()
+  const decrypted = protection.decryptString(Buffer.from(ciphertext, 'base64'))
+  if (typeof decrypted !== 'string' || Buffer.byteLength(decrypted, 'utf8') > MAX_COOKIE_FILE_BYTES) throw storageFailure()
+  return decrypted
+}
 
 /** Cookie values are private to the main process; public methods return fixed metadata only. */
 export class CookieStore {
   private readonly now: () => number
+  private readonly protection?: CookieProtection
   private readonly revisions: Record<LoginPlatform, number> = { youtube: 0, twitch: 0, douyu: 0, bilibili: 0, huya: 0, douyin: 0 }
   readonly root: string
 
   constructor(userDataDirectory: string, options: CookieStoreOptions = {}) {
     this.root = path.resolve(userDataDirectory)
     this.now = options.now ?? (() => Date.now() / 1000)
+    this.protection = options.protection
     migrateLegacyCookieDirectory(this.root)
   }
 
@@ -428,7 +493,8 @@ export class CookieStore {
       if (revision !== this.revisions[platform]) throw storageFailure()
       containedPath(this.root, file)
       if (!sameFile(before, fs.lstatSync(file))) throw storageFailure()
-      return { text, cookies: parseCookies(text, platform, this.now()), identity: readAccountIdentity(text), loginSource: readLoginSource(text) }
+      const decoded = decodeStoredCookiePayload(text, this.protection)
+      return { text: decoded, cookies: parseCookies(decoded, platform, this.now()), identity: readAccountIdentity(decoded), loginSource: readLoginSource(decoded) }
     } catch { throw storageFailure() }
   }
 
@@ -462,13 +528,19 @@ export class CookieStore {
       }
       const text = `${lines.join('\n')}\n`
       const selected = parseCookies(text, platform, this.now())
+      let payload = text
+      if (protectionUsable(this.protection)) {
+        const encrypted = this.protection.encryptString(text)
+        if (!Buffer.isBuffer(encrypted) || !encrypted.length) throw storageFailure()
+        payload = `${JSON.stringify({ schemaVersion: ENCRYPTED_COOKIE_SCHEMA_VERSION, ciphertext: encrypted.toString('base64') })}\n`
+      }
       const directory = this.directory
       const target = this.target(platform)
       if (fs.existsSync(target)) assertRegularPath(target, false)
       temporary = containedPath(this.root, path.join(directory, `.${platform}-${randomUUID()}.tmp`))
       descriptor = fs.openSync(temporary, 'wx', 0o600)
       assertRegularPath(temporary, false)
-      fs.writeFileSync(descriptor, text, 'utf8')
+      fs.writeFileSync(descriptor, payload, 'utf8')
       fs.fsyncSync(descriptor)
       fs.closeSync(descriptor)
       descriptor = undefined
@@ -486,8 +558,8 @@ export class CookieStore {
       return { cookieCount, authKeysPresent }
     } catch (error) { throw error instanceof CookieReplacementBusy ? error : storageFailure() }
     finally {
-      if (descriptor !== undefined) fs.closeSync(descriptor)
-      if (temporary !== undefined) fs.rmSync(temporary, { force: true })
+      if (descriptor !== undefined) { try { fs.closeSync(descriptor) } catch { /* Ignore cleanup errors. */ } }
+      if (temporary !== undefined) { try { fs.rmSync(temporary, { force: true }) } catch { /* Ignore cleanup errors. */ } }
     }
   }
 
@@ -647,12 +719,13 @@ export class CookieStore {
     let syncedOutcome: { hadAuth: boolean; hasAuth: boolean } | undefined
     const cleanup = () => {
       if (!directory) return
+      const target = directory
+      directory = undefined
       try {
-        containedPath(this.root, directory)
-        assertRegularPath(directory, true)
-        fs.rmSync(directory, { recursive: true, force: true })
-        directory = undefined
-      } catch { throw storageFailure() }
+        containedPath(this.root, target)
+        assertRegularPath(target, true)
+        fs.rmSync(target, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 })
+      } catch { /* Best-effort cleanup must never mask extraction results or leak paths. */ }
     }
     const syncTemporary = (): { hadAuth: boolean; hasAuth: boolean } => {
       if (syncedOutcome) return syncedOutcome

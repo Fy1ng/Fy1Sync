@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { nativeImage, session, View, WebContentsView, type BrowserWindow, type Session, type WebContents, type WebFrameMain } from 'electron'
-import { authenticationCookieUserId, cookieDomainAllowed, hasAuthenticationCookies, douyinBrowserCookieFingerprint, douyinBrowserSigningServerData, type BrowserCookie } from './cookies'
+import { authenticationCookieUserId, cookieDomainAllowed, filterStorableBrowserCookies, hasAuthenticationCookies, douyinBrowserCookieFingerprint, douyinBrowserSigningServerProofs, type BrowserCookie } from './cookies'
 import { LoginError } from './login'
 import type { EmbeddedLoginDriver, EmbeddedLoginRequest, EmbeddedLoginState, EmbeddedLoginViewport } from './embeddedLoginContracts'
 import { loginRequestAllowed } from './embeddedLoginPolicy'
@@ -51,6 +51,7 @@ interface Attempt {
   reject: (error: LoginError) => void
   abort: AbortController
   removeListeners: Array<() => void>
+  initListeners: Array<() => void>
   timeout: ReturnType<typeof setTimeout> | null
   pageTimeout: ReturnType<typeof setTimeout> | null
   poll: ReturnType<typeof setInterval> | null
@@ -86,6 +87,8 @@ export interface EmbeddedLoginOptions {
   /** The offline harness intercepts official origins before any page is loaded. */
   fixture?: (request: EmbeddedLoginRequest, target: Session) => Promise<void>
 }
+
+export const EMBEDDED_LOGIN_PARTITION = 'fy1sync-login'
 
 /** One local credential card and one isolated official broker share the same visual slot. */
 export class EmbeddedLoginController implements EmbeddedLoginDriver {
@@ -151,7 +154,8 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
     const owner = this.options.owner()
     if (!owner || owner.isDestroyed() || !isAppDocument(owner.webContents.mainFrame.url)) return Promise.reject(new LoginError('login-failed'))
     const id = randomUUID()
-    const browserSession = (this.options.createSession ?? (partition => session.fromPartition(partition, { cache: false })))(`fy1sync-login-${id}`)
+    // Reuse a fixed non-persistent partition so repeated logins never accumulate StoragePartitions.
+    const browserSession = (this.options.createSession ?? (partition => session.fromPartition(partition, { cache: false })))(EMBEDDED_LOGIN_PARTITION)
     let resolve!: Attempt['resolve'], reject!: Attempt['reject']
     const result = new Promise<BrowserCookie[]>((yes, no) => { resolve = yes; reject = no })
     const attempt: Attempt = {
@@ -164,7 +168,7 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
       viewport: null, resolve, reject, abort: new AbortController(),
       state: { id, platform: request.platform, purpose: request.destination ? 'website' : 'login', phase: 'loading',
         ...(request.accountLabel ? { accountLabel: request.accountLabel.slice(0, 80) } : {}) },
-      removeListeners: [], timeout: null, pageTimeout: null, poll: null, renderPulse: null, rendering: false, cookieTimer: null, checking: false, closing: false,
+      removeListeners: [], initListeners: [], timeout: null, pageTimeout: null, poll: null, renderPulse: null, rendering: false, cookieTimer: null, checking: false, closing: false,
       cookieRevision: 0, loadRevision: 0, nextCheck: 0, anonymousFingerprint:null, anonymousCookieRevision:-1, initialized: false, preparing: null, signingDeadline: 0, heldRedirect: null,
     }
     this.active = attempt
@@ -192,173 +196,212 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
     try { await work } finally { if (attempt.preparing === work) attempt.preparing = null }
   }
 
+  private async cleanupPartialInit(attempt: Attempt): Promise<void> {
+    if (attempt.poll) { clearInterval(attempt.poll); attempt.poll = null }
+    if (attempt.renderPulse) { clearInterval(attempt.renderPulse); attempt.renderPulse = null }
+    if (attempt.cookieTimer) { clearTimeout(attempt.cookieTimer); attempt.cookieTimer = null }
+    for (const remove of attempt.initListeners.splice(0)) {
+      try { remove() } catch { /* Keep releasing remaining resources. */ }
+    }
+    attempt.broker?.close()
+    attempt.broker = null
+    const card = attempt.card
+    attempt.card = null
+    const view = attempt.view
+    attempt.view = null
+    const host = attempt.challengeHost
+    attempt.challengeHost = null
+    try {
+      if (view) {
+        view.setVisible(false)
+        if (host) {
+          host.setVisible(false)
+          host.removeChildView(view)
+          if (!attempt.owner.isDestroyed()) attempt.owner.contentView.removeChildView(host)
+        } else if (!attempt.owner.isDestroyed()) attempt.owner.contentView.removeChildView(view)
+        if (!view.webContents.isDestroyed()) view.webContents.close({ waitForBeforeUnload: false })
+      }
+    } catch { /* The owner may already have destroyed its views. */ }
+    if (card) await card.close().catch(() => {})
+  }
+
   private async initialize(attempt: Attempt): Promise<void> {
+    if (this.cleanups.size) {
+      await Promise.allSettled([...this.cleanups])
+      if (!this.current(attempt)) return
+    }
     const browserSession = attempt.session
-    browserSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
-    browserSession.setPermissionCheckHandler(() => false)
-    browserSession.setDevicePermissionHandler(() => false)
-    const download = (event: Electron.Event) => event.preventDefault()
-    browserSession.on('will-download', download)
-    attempt.removeListeners.push(() => browserSession.removeListener('will-download', download))
-    browserSession.webRequest.onBeforeRequest((details, callback) => {
-      const cancel = !this.current(attempt) || !loginRequestAllowed(attempt.request.platform, details.url, details.resourceType)
-        || attempt.qrPaused && isQrPolling(attempt.request.platform, details.url)
-      if (!cancel && attempt.request.platform === 'bilibili' && isBilibiliCaptchaPreflight(details.url, details.method)
-        && details.webContentsId === attempt.view?.webContents.id) {
-        attempt.captchaPreflight = 'pending'
-        attempt.captchaPreRequest = { id: details.id, revision: attempt.loadRevision }
-        if (attempt.cardValue.verification) this.cardUpdate(attempt, { sms: unavailableSms() })
-      }
-      callback({ cancel })
-    })
-    if (attempt.request.platform === 'bilibili') {
-      const completePreflight = (details: { id: number; statusCode?: number; webContentsId?: number }) => {
-        const pending = attempt.captchaPreRequest
-        if (!this.current(attempt) || !pending || pending.id !== details.id || pending.revision !== attempt.loadRevision
-          || details.webContentsId !== attempt.view?.webContents.id) return
-        attempt.captchaPreRequest = null
-        attempt.captchaPreflight = details.statusCode === 200 ? 'ready' : 'failed'
-      }
-      browserSession.webRequest.onCompleted(completePreflight)
-      browserSession.webRequest.onErrorOccurred(completePreflight)
-      attempt.removeListeners.push(() => {
-        browserSession.webRequest.onCompleted(null)
-        browserSession.webRequest.onErrorOccurred(null)
+    try {
+      browserSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+      browserSession.setPermissionCheckHandler(() => false)
+      browserSession.setDevicePermissionHandler(() => false)
+      const download = (event: Electron.Event) => event.preventDefault()
+      browserSession.on('will-download', download)
+      attempt.initListeners.push(() => browserSession.removeListener('will-download', download))
+      browserSession.webRequest.onBeforeRequest((details, callback) => {
+        const cancel = !this.current(attempt) || !loginRequestAllowed(attempt.request.platform, details.url, details.resourceType)
+          || attempt.qrPaused && isQrPolling(attempt.request.platform, details.url)
+        if (!cancel && attempt.request.platform === 'bilibili' && isBilibiliCaptchaPreflight(details.url, details.method)
+          && details.webContentsId === attempt.view?.webContents.id) {
+          attempt.captchaPreflight = 'pending'
+          attempt.captchaPreRequest = { id: details.id, revision: attempt.loadRevision }
+          if (attempt.cardValue.verification) this.cardUpdate(attempt, { sms: unavailableSms() })
+        }
+        callback({ cancel })
       })
-    }
-    await browserSession.setProxy({ mode: this.options.domesticRouting() === 'direct' ? 'direct' : 'system' })
-    if (!this.current(attempt)) return
-    await this.options.fixture?.(attempt.request, browserSession)
-    if (!this.current(attempt)) return
-    if (attempt.request.initializeSession) {
-      try { await attempt.request.initializeSession(browserSession) }
-      catch {
-        // An account without saved credentials can still sign in on its official page.
-        await browserSession.clearStorageData()
-        if (!this.current(attempt)) return
+      attempt.initListeners.push(() => { browserSession.webRequest.onBeforeRequest(null) })
+      if (attempt.request.platform === 'bilibili') {
+        const completePreflight = (details: { id: number; statusCode?: number; webContentsId?: number }) => {
+          const pending = attempt.captchaPreRequest
+          if (!this.current(attempt) || !pending || pending.id !== details.id || pending.revision !== attempt.loadRevision
+            || details.webContentsId !== attempt.view?.webContents.id) return
+          attempt.captchaPreRequest = null
+          attempt.captchaPreflight = details.statusCode === 200 ? 'ready' : 'failed'
+        }
+        browserSession.webRequest.onCompleted(completePreflight)
+        browserSession.webRequest.onErrorOccurred(completePreflight)
+        attempt.initListeners.push(() => {
+          browserSession.webRequest.onCompleted(null)
+          browserSession.webRequest.onErrorOccurred(null)
+        })
       }
-      if (!this.current(attempt)) { await browserSession.clearStorageData(); return }
-    }
-    const view = (this.options.createView ?? (options => new WebContentsView(options)))({
-      webPreferences: { session: browserSession, nodeIntegration: false, nodeIntegrationInSubFrames: false,
-        nodeIntegrationInWorker: false, sandbox: true, contextIsolation: true, webSecurity: true,
-        devTools: false, spellcheck: false, navigateOnDragDrop: false, backgroundThrottling: false },
-    })
-    attempt.view = view
-    view.setBackgroundColor('#18181b')
-    view.setBorderRadius(8)
-    view.setVisible(false)
-    attempt.owner.contentView.addChildView(view)
-    const contents = view.webContents
-    if (attempt.request.platform === 'douyin') {
-      const userAgent = douyinBrowserUserAgent(contents.getUserAgent())
-      contents.setUserAgent(userAgent)
-      browserSession.setUserAgent(userAgent)
-    }
-    contents.setAudioMuted(true)
-    // Materialize the renderer on an inert document before awaiting its Page domain.
-    // A newly allocated WebContentsView has no frame to answer Page.enable yet.
-    await contents.loadURL('about:blank')
-    if (!this.current(attempt)) return
-    const debug = contents.debugger
-    if (!debug.isAttached()) debug.attach('1.3')
-    await debug.sendCommand('Page.enable')
-    // Hidden native views may keep their renderer viewport at 0x0 until first shown.
-    // Explicit layout metrics let official controls and transient challenges render offscreen.
-    await debug.sendCommand('Emulation.setDeviceMetricsOverride', { ...attempt.brokerSize, deviceScaleFactor: 0, mobile: false })
-    await debug.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: LOGIN_MEDIA_GUARD })
-    if (!this.current(attempt)) return
-    contents.setIgnoreMenuShortcuts(true)
-    contents.setWindowOpenHandler(details => {
-      if (loginRequestAllowed(attempt.request.platform, details.url, 'mainFrame')) {
-        if (attempt.explicitOfficial || attempt.request.destination) this.showOfficial(attempt, '请在官方页面完成安全验证')
-        void contents.loadURL(details.url).catch(() => this.cardUpdate(attempt, { message: '验证页面未能打开，请重试' }))
-      } else this.update(attempt, { message: '验证页面无法在当前登录会话内打开，请使用其他登录方式' })
-      return { action: 'deny' }
-    })
-    contents.on('will-attach-webview', event => event.preventDefault())
-    contents.on('will-prevent-unload', event => event.preventDefault())
-    contents.on('before-input-event', (event, input) => {
-      const key = input.key.toLowerCase()
-      if (key === 'escape') { event.preventDefault(); void this.cancel(attempt.id); return }
-      if (['f5', 'f12'].includes(key) || (input.control || input.meta) && ['r', 'o', 'p', 's'].includes(key)
-        || (input.control || input.meta) && input.shift && ['i', 'j', 'c'].includes(key)) event.preventDefault()
-    })
-    const navigate = (event: { preventDefault(): void }, url: string, mainFrame: boolean, started = false) => {
-      if (loginRequestAllowed(attempt.request.platform, url, mainFrame ? 'mainFrame' : 'subFrame')) {
-        if (started && mainFrame && this.holdDouyinRedirect(attempt, url)) event.preventDefault()
-        return
+      await browserSession.setProxy({ mode: this.options.domesticRouting() === 'direct' ? 'direct' : 'system' })
+      if (!this.current(attempt)) { await this.cleanupPartialInit(attempt); return }
+      await this.options.fixture?.(attempt.request, browserSession)
+      if (!this.current(attempt)) { await this.cleanupPartialInit(attempt); return }
+      if (attempt.request.initializeSession) {
+        try { await attempt.request.initializeSession(browserSession) }
+        catch {
+          // An account without saved credentials can still sign in on its official page.
+          await browserSession.clearStorageData()
+          if (!this.current(attempt)) { await this.cleanupPartialInit(attempt); return }
+        }
+        if (!this.current(attempt)) { await browserSession.clearStorageData(); await this.cleanupPartialInit(attempt); return }
       }
-      event.preventDefault()
-      if (mainFrame) this.update(attempt, { message: '请在卡片内使用扫码，短信或密码登录' })
-    }
-    contents.on('will-navigate', (event, url) => navigate(event, url, true, true))
-    contents.on('will-frame-navigate', event => navigate(event, event.url, event.isMainFrame, true))
-    contents.on('will-redirect', (event, url, _inPlace, mainFrame) => navigate(event, url, mainFrame))
-    contents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
-      if (mainFrame && !inPlace) {
+      const view = (this.options.createView ?? (options => new WebContentsView(options)))({
+        webPreferences: { session: browserSession, nodeIntegration: false, nodeIntegrationInSubFrames: false,
+          nodeIntegrationInWorker: false, sandbox: true, contextIsolation: true, webSecurity: true,
+          devTools: false, spellcheck: false, navigateOnDragDrop: false, backgroundThrottling: false },
+      })
+      attempt.view = view
+      view.setBackgroundColor('#18181b')
+      view.setBorderRadius(8)
+      view.setVisible(false)
+      attempt.owner.contentView.addChildView(view)
+      const contents = view.webContents
+      if (attempt.request.platform === 'douyin') {
+        const userAgent = douyinBrowserUserAgent(contents.getUserAgent())
+        contents.setUserAgent(userAgent)
+        browserSession.setUserAgent(userAgent)
+      }
+      contents.setAudioMuted(true)
+      // Materialize the renderer on an inert document before awaiting its Page domain.
+      // A newly allocated WebContentsView has no frame to answer Page.enable yet.
+      await contents.loadURL('about:blank')
+      if (!this.current(attempt)) { await this.cleanupPartialInit(attempt); return }
+      const debug = contents.debugger
+      if (!debug.isAttached()) debug.attach('1.3')
+      await debug.sendCommand('Page.enable')
+      // Hidden native views may keep their renderer viewport at 0x0 until first shown.
+      // Explicit layout metrics let official controls and transient challenges render offscreen.
+      await debug.sendCommand('Emulation.setDeviceMetricsOverride', { ...attempt.brokerSize, deviceScaleFactor: 0, mobile: false })
+      await debug.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: LOGIN_MEDIA_GUARD })
+      if (!this.current(attempt)) { await this.cleanupPartialInit(attempt); return }
+      contents.setIgnoreMenuShortcuts(true)
+      contents.setWindowOpenHandler(details => {
+        if (loginRequestAllowed(attempt.request.platform, details.url, 'mainFrame')) {
+          if (attempt.explicitOfficial || attempt.request.destination) this.showOfficial(attempt, '请在官方页面完成安全验证')
+          void contents.loadURL(details.url).catch(() => this.cardUpdate(attempt, { message: '验证页面未能打开，请重试' }))
+        } else this.update(attempt, { message: '验证页面无法在当前登录会话内打开，请使用其他登录方式' })
+        return { action: 'deny' }
+      })
+      contents.on('will-attach-webview', event => event.preventDefault())
+      contents.on('will-prevent-unload', event => event.preventDefault())
+      contents.on('before-input-event', (event, input) => {
+        const key = input.key.toLowerCase()
+        if (key === 'escape') { event.preventDefault(); void this.cancel(attempt.id); return }
+        if (['f5', 'f12'].includes(key) || (input.control || input.meta) && ['r', 'o', 'p', 's'].includes(key)
+          || (input.control || input.meta) && input.shift && ['i', 'j', 'c'].includes(key)) event.preventDefault()
+      })
+      const navigate = (event: { preventDefault(): void }, url: string, mainFrame: boolean, started = false) => {
+        if (loginRequestAllowed(attempt.request.platform, url, mainFrame ? 'mainFrame' : 'subFrame')) {
+          if (started && mainFrame && this.holdDouyinRedirect(attempt, url)) event.preventDefault()
+          return
+        }
+        event.preventDefault()
+        if (mainFrame) this.update(attempt, { message: '请在卡片内使用扫码，短信或密码登录' })
+      }
+      contents.on('will-navigate', (event, url) => navigate(event, url, true, true))
+      contents.on('will-frame-navigate', event => navigate(event, event.url, event.isMainFrame, true))
+      contents.on('will-redirect', (event, url, _inPlace, mainFrame) => navigate(event, url, mainFrame))
+      contents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+        if (mainFrame && !inPlace) {
+          attempt.broker?.reset()
+          attempt.lastPage = 'loading'
+          attempt.pageRevision++
+          attempt.challenge = null
+          attempt.verificationCompleted = false
+          attempt.nativeVerification = false
+          attempt.captchaPreflight = 'waiting'
+          attempt.captchaPreRequest = null
+          if (attempt.card && !attempt.explicitOfficial) this.waitForPlatform(attempt, attempt.signingDeadline ? SIGNING_WAIT_MESSAGE : '正在继续登录', attempt.signingDeadline > 0)
+        }
+      })
+      contents.on('dom-ready', () => {
+        if (attempt.request.destination) this.update(attempt, { phase: 'ready' })
+        else void this.inspect(attempt)
+      })
+      contents.on('did-frame-finish-load', () => { void this.inspect(attempt) })
+      contents.on('render-process-gone', (_event, details) => {
         attempt.broker?.reset()
         attempt.lastPage = 'loading'
         attempt.pageRevision++
+        attempt.actionRevision++
         attempt.challenge = null
-        attempt.verificationCompleted = false
-        attempt.nativeVerification = false
-        attempt.captchaPreflight = 'waiting'
-        attempt.captchaPreRequest = null
-        if (attempt.card && !attempt.explicitOfficial) this.waitForPlatform(attempt, attempt.signingDeadline ? SIGNING_WAIT_MESSAGE : '正在继续登录', attempt.signingDeadline > 0)
+        attempt.showingOfficial = false
+        attempt.explicitOfficial = false
+        attempt.pendingAction = null
+        attempt.lastError = '登录页面已中断，请重试'
+        this.cardUpdate(attempt, { stage: 'failed', busy: false, qr: { status: 'paused' }, sms: unavailableSms(), message: attempt.lastError })
+        this.update(attempt, { phase: 'failed', presentation: 'form', message: attempt.lastError, errorDetail: diagnosticDetails(details) })
+      })
+      contents.on('did-fail-load', (_event, code, description, url, mainFrame) => {
+        // The login itself is already verified; a live page that cannot load only costs the sending material.
+        if (mainFrame && code !== -3 && attempt.signingDeadline) { attempt.signingDeadline = 1; attempt.nextCheck = 0; return }
+        if (mainFrame && code !== -3) this.update(attempt, { phase: 'failed', message: '登录页面未能加载，请检查网络后重试', errorDetail: diagnosticDetails({ code, description, url }) })
+      })
+      const changed = (_event: unknown, cookie?: Partial<BrowserCookie>) => {
+        if (attempt.request.platform !== 'douyin' || !cookie || ['sessionid', 'sessionid_ss'].includes(cookie.name ?? '')
+          && (typeof cookie.domain !== 'string' || cookieDomainAllowed(cookie.domain, 'douyin'))) {
+          attempt.cookieRevision++
+          if (attempt.request.platform === 'douyin') { attempt.anonymousFingerprint=null; attempt.nextCheck=0 }
+        }
+        if (attempt.cookieTimer) clearTimeout(attempt.cookieTimer)
+        attempt.cookieTimer = setTimeout(() => { attempt.cookieTimer = null; void this.check(attempt) }, 600)
       }
-    })
-    contents.on('dom-ready', () => {
-      if (attempt.request.destination) this.update(attempt, { phase: 'ready' })
-      else void this.inspect(attempt)
-    })
-    contents.on('did-frame-finish-load', () => { void this.inspect(attempt) })
-    contents.on('render-process-gone', (_event, details) => {
-      attempt.broker?.reset()
-      attempt.lastPage = 'loading'
-      attempt.pageRevision++
-      attempt.actionRevision++
-      attempt.challenge = null
-      attempt.showingOfficial = false
-      attempt.explicitOfficial = false
-      attempt.pendingAction = null
-      attempt.lastError = '登录页面已中断，请重试'
-      this.cardUpdate(attempt, { stage: 'failed', busy: false, qr: { status: 'paused' }, sms: unavailableSms(), message: attempt.lastError })
-      this.update(attempt, { phase: 'failed', presentation: 'form', message: attempt.lastError, errorDetail: diagnosticDetails(details) })
-    })
-    contents.on('did-fail-load', (_event, code, description, url, mainFrame) => {
-      // The login itself is already verified; a live page that cannot load only costs the sending material.
-      if (mainFrame && code !== -3 && attempt.signingDeadline) { attempt.signingDeadline = 1; attempt.nextCheck = 0; return }
-      if (mainFrame && code !== -3) this.update(attempt, { phase: 'failed', message: '登录页面未能加载，请检查网络后重试', errorDetail: diagnosticDetails({ code, description, url }) })
-    })
-    const changed = (_event: unknown, cookie?: Partial<BrowserCookie>) => {
-      if (attempt.request.platform !== 'douyin' || !cookie || ['sessionid', 'sessionid_ss'].includes(cookie.name ?? '')
-        && (typeof cookie.domain !== 'string' || cookieDomainAllowed(cookie.domain, 'douyin'))) {
-        attempt.cookieRevision++
-        if (attempt.request.platform === 'douyin') { attempt.anonymousFingerprint=null; attempt.nextCheck=0 }
+      browserSession.cookies.on('changed', changed)
+      attempt.initListeners.push(() => browserSession.cookies.removeListener('changed', changed))
+      if (!attempt.request.destination) {
+        view.setBounds({ x: 0, y: 0, ...attempt.brokerSize })
+        attempt.broker = new LoginPageBroker(contents, LOGIN_ADAPTERS[attempt.request.platform])
+        const card = (this.options.createCard ?? (options => new LocalLoginCard(options)))({ id: attempt.id, owner: attempt.owner,
+          preload: this.options.cardPreload, escape: () => { void this.cancel(attempt.id) } })
+        attempt.card = card
+        await card.open()
+        if (!this.current(attempt)) { await this.cleanupPartialInit(attempt); return }
+        this.update(attempt, { phase: 'ready', presentation: 'form' })
+        card.publish(attempt.cardValue)
+        if (attempt.request.platform === 'bilibili' || attempt.request.platform === 'huya' || attempt.request.platform === 'douyin') {
+          attempt.renderPulse = setInterval(() => { void this.renderHiddenPage(attempt) }, 200)
+        }
       }
-      if (attempt.cookieTimer) clearTimeout(attempt.cookieTimer)
-      attempt.cookieTimer = setTimeout(() => { attempt.cookieTimer = null; void this.check(attempt) }, 600)
+      attempt.poll = setInterval(() => { void this.inspect(attempt); void this.check(attempt) }, this.options.pollMs ?? 400)
+      attempt.initialized = true
+      await this.load(attempt)
+    } catch (error) {
+      if (!attempt.initialized) await this.cleanupPartialInit(attempt)
+      throw error
     }
-    browserSession.cookies.on('changed', changed)
-    attempt.removeListeners.push(() => browserSession.cookies.removeListener('changed', changed))
-    attempt.initialized = true
-    if (!attempt.request.destination) {
-      view.setBounds({ x: 0, y: 0, ...attempt.brokerSize })
-      attempt.broker = new LoginPageBroker(contents, LOGIN_ADAPTERS[attempt.request.platform])
-      const card = (this.options.createCard ?? (options => new LocalLoginCard(options)))({ id: attempt.id, owner: attempt.owner,
-        preload: this.options.cardPreload, escape: () => { void this.cancel(attempt.id) } })
-      attempt.card = card
-      await card.open()
-      if (!this.current(attempt)) { await card.close(); return }
-      this.update(attempt, { phase: 'ready', presentation: 'form' })
-      card.publish(attempt.cardValue)
-      if (attempt.request.platform === 'bilibili' || attempt.request.platform === 'huya' || attempt.request.platform === 'douyin') {
-        attempt.renderPulse = setInterval(() => { void this.renderHiddenPage(attempt) }, 200)
-      }
-    }
-    attempt.poll = setInterval(() => { void this.inspect(attempt); void this.check(attempt) }, this.options.pollMs ?? 400)
-    await this.load(attempt)
   }
 
   /** Chromium can stop painting a hidden native view even with timer throttling disabled. */
@@ -671,20 +714,20 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
       if (!hasAuthenticationCookies(finalCookies, attempt.request.platform)
         || attempt.request.platform !== 'douyin' && authenticationCookieUserId(finalCookies, attempt.request.platform) !== identity.uid
         || authenticationFingerprint(finalCookies, attempt.request.platform) !== credentialFingerprint) return
-      if (attempt.request.platform==='douyin' && attempt.request.captureDouyinSigning && attempt.view) {
-        const cookieServerData=douyinBrowserSigningServerData(finalCookies)
-        const snapshot=await captureDouyinSigningSnapshot(attempt.view.webContents,{
-          accountUid:identity.uid,cookieFingerprint:douyinBrowserCookieFingerprint(finalCookies),
-          userAgent:douyinBrowserUserAgent(attempt.view.webContents.getUserAgent()),
-        },signal,currentCheck,{cookieServerData})
+      if (attempt.request.platform === 'douyin' && attempt.request.captureDouyinSigning && attempt.view) {
+        const cookieServerProofs = douyinBrowserSigningServerProofs(finalCookies)
+        const snapshot = await captureDouyinSigningSnapshot(attempt.view.webContents, {
+          accountUid: identity.uid, cookieFingerprint: douyinBrowserCookieFingerprint(finalCookies),
+          userAgent: douyinBrowserUserAgent(attempt.view.webContents.getUserAgent()),
+        }, signal, currentCheck, cookieServerProofs.length ? { cookieServerProofs } : {})
         if (!currentCheck() || this.awaitingSecondFactor(attempt)) return
-        const checkedCookies=await this.boundedCookies(attempt,signal)
-        if (!currentCheck() || authenticationFingerprint(checkedCookies,'douyin')!==credentialFingerprint) return
-        if (cookieServerData!==undefined && douyinBrowserSigningServerData(checkedCookies)!==cookieServerData) return
+        const checkedCookies = await this.boundedCookies(attempt, signal)
+        if (!currentCheck() || authenticationFingerprint(checkedCookies, 'douyin') !== credentialFingerprint) return
+        if (snapshot && cookieServerProofs.length > 0 && !douyinBrowserSigningServerProofs(checkedCookies).includes(snapshot.serverData)) return
         if (!snapshot && this.awaitDouyinSigning(attempt)) return
         if (snapshot) await attempt.request.captureDouyinSigning(snapshot)
         if (!currentCheck()) return
-        await this.finish(attempt,checkedCookies)
+        await this.finish(attempt, checkedCookies)
         return
       }
       await this.finish(attempt, finalCookies)
@@ -757,10 +800,10 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
   private async boundedCookies(attempt: Attempt, signal: AbortSignal): Promise<BrowserCookie[]> {
     const cookies = await abortable(attempt.session.cookies.get({}), signal)
     if (cookies.length > 50_000) throw new Error('Cookie snapshot too large')
-    return cookies.flatMap(cookie => typeof cookie.domain !== 'string' || !cookieDomainAllowed(cookie.domain, attempt.request.platform) ? [] : [{
+    return filterStorableBrowserCookies(cookies.filter((cookie): cookie is typeof cookie & { domain: string } => typeof cookie.domain === 'string').map(cookie => ({
       domain: cookie.domain, path: cookie.path, secure: cookie.secure, httpOnly: cookie.httpOnly, hostOnly: cookie.hostOnly,
       session: cookie.session, expirationDate: cookie.expirationDate, sameSite: cookie.sameSite, name: cookie.name, value: cookie.value,
-    }])
+    })), attempt.request.platform)
   }
 
   setViewport(viewport: EmbeddedLoginViewport): void {
@@ -971,7 +1014,15 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
     if (this.httpDouyin?.state()?.id === id) { await this.httpDouyin.retry(id); return }
     const attempt = this.active
     if (!attempt || attempt.id !== id || !this.current(attempt)) return
-    if (!attempt.initialized) { await this.prepare(attempt); return }
+    if (!attempt.initialized) {
+      this.update(attempt, { phase: 'loading', message: undefined })
+      await this.prepare(attempt).catch(error => this.update(attempt, {
+        phase: 'failed',
+        message: '登录页面未能加载，请检查网络后重试',
+        errorDetail: diagnosticDetails(error),
+      }))
+      return
+    }
     attempt.actionRevision++
     attempt.actionBusy = false
     attempt.submittedAt = 0
@@ -990,7 +1041,9 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
     if (attempt.poll) clearInterval(attempt.poll)
     if (attempt.renderPulse) { clearInterval(attempt.renderPulse); attempt.renderPulse = null }
     if (attempt.cookieTimer) clearTimeout(attempt.cookieTimer)
-    for (const remove of attempt.removeListeners) { try { remove() } catch { /* Keep releasing the remaining resources. */ } }
+    for (const remove of [...attempt.initListeners.splice(0), ...attempt.removeListeners.splice(0)]) {
+      try { remove() } catch { /* Keep releasing the remaining resources. */ }
+    }
     try {
       if (attempt.view) {
         attempt.view.setVisible(false)

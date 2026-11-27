@@ -332,7 +332,7 @@ describe('Douyin isolated local card and official controller', () => {
     const f = setup()
     f.begin()
     await vi.waitFor(() => expect(f.controller.cardState()?.stage).toBe('form'))
-    expect(f.createSession.mock.calls[0]![0]).toMatch(/^fy1sync-login-[a-f0-9-]{36}$/)
+    expect(f.createSession.mock.calls[0]![0]).toBe('fy1sync-login')
     const preferences = f.createView.mock.calls[0]![0].webPreferences!
     expect(preferences).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false, nodeIntegrationInSubFrames: false })
     expect(preferences).not.toHaveProperty('preload')

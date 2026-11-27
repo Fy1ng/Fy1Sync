@@ -19,7 +19,7 @@ import type { LoginPlatform } from '../../electron/login'
 import { streamFailureHint } from '../../server/networkFailure'
 import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
 import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
-import { isHlsBufferStallError, type MediaError } from '../media/hlsController'
+import { isHlsNonDecodeMediaError, type MediaError } from '../media/hlsController'
 import { ErrorActionRow } from '../ui/ErrorDetails'
 import { refreshLoginStatus } from './login/status'
 import type { SettingsTarget } from './SettingsSheet'
@@ -559,9 +559,12 @@ function isDecodingMediaError(mediaError: MediaError | boolean | null): boolean 
   if (mediaError === true) return true
   const type = typeof mediaError.detail?.type === 'string' ? mediaError.detail.type : ''
   const details = typeof mediaError.detail?.details === 'string' ? mediaError.detail.details : ''
+  const code = mediaError.detail?.code
   if (type === 'networkError') return false
-  if (type === 'mediaError' && isHlsBufferStallError(details)) return false
-  return true
+  if (type === 'MediaError') return code === 3 || code === 4
+  if (type === 'mediaError') return !isHlsNonDecodeMediaError(details)
+  if (type && type !== 'mediaError') return false
+  return Boolean(mediaError.detail)
 }
 
 export function deriveProblemActions(problem: RoleProblem | null, mediaError: MediaError | boolean | null, load: RoleLoad) {

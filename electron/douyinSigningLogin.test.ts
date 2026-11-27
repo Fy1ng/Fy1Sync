@@ -111,4 +111,23 @@ describe('verified login and encrypted-signing lifecycle integration',()=>{
     expect(await f.manager.douyinSigningMaterial(header,undefined,'42')).toBeNull()
     expect((await f.manager.loginStatus()).douyin).toMatchObject({loggedIn:true,nickname:'仅Cookie账号'})
   })
+  it('preserves existing signing material when a Douyin re-login is cancelled or fails before completion',async()=>{
+    let failNext=false
+    const f=setup({login:async request=>{
+      if (failNext) throw new Error('user-cancelled-relogin')
+      await request.captureDouyinSigning?.(snapshot())
+      return [cookie]
+    }})
+    await f.manager.login('douyin')
+    expect(f.signing.clear).toHaveBeenCalledTimes(1)
+    expect(f.signing.save).toHaveBeenCalledTimes(1)
+    const header=await f.manager.cookieHeader('douyin','https://live.douyin.com/webcast/user/me/')
+    const before=await f.manager.douyinSigningMaterial(header,undefined,'12345')
+    expect(before).not.toBeNull()
+
+    failNext=true
+    await expect(f.manager.login('douyin')).rejects.toMatchObject({code:'login-failed'})
+    expect(f.signing.clear).toHaveBeenCalledTimes(1)
+    expect(await f.manager.douyinSigningMaterial(header,undefined,'12345')).toEqual(before)
+  })
 })

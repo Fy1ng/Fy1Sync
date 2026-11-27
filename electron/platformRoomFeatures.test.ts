@@ -38,5 +38,14 @@ it('scopes room data and only opens the official links for the selected source',
     expect(openExternal.mock.calls).toEqual([
       ['https://www.huya.com/660000'], ['https://myactivity.google.com/product/youtube'], ['https://www.twitch.tv/fixture_channel'],
     ])
+    const events: Array<{ topic: string; data?: unknown }> = []
+    const unsub = api.subscribe(event => events.push(event))
+    features.sourceChanged('official')
+    features.invalidateBilibili()
+    unsub()
+    expect(events).toEqual([
+      { topic: 'bilibili-lottery-invalidated', data: { slot: 'official' } },
+      { topic: 'bilibili-lottery-invalidated', data: {} },
+    ])
   } finally { features.dispose(); relay.closeAll(); api.dispose() }
 })

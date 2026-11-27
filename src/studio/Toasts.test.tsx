@@ -86,6 +86,10 @@ describe('error notifications', () => {
       expect(copyButton).not.toHaveClass('toast-dismiss')
       expect(getComputedStyle(copyButton).width).not.toBe('22px')
       expect(getComputedStyle(copyButton).height).not.toBe('22px')
+      const expandedContainerRules = matchingRules('src/studio/studio.css', selector => selector.includes('.toasts:has(.error-details-panel)'))
+      expect(expandedContainerRules).toContain('z-index: 45')
+      const expandedToastRules = matchingRules('src/studio/studio.css', selector => selector.includes('.studio .toast:has(.error-details-panel)'))
+      expect(expandedToastRules).toContain('align-items: flex-start')
     } finally {
       style.remove()
     }

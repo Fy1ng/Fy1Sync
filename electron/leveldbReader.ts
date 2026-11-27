@@ -130,10 +130,12 @@ interface RawMutation {
   deleted: boolean
   sequence: bigint
   rank: number
+  order: number
 }
 
 function parseWriteBatches(buf: Buffer, rank: number): RawMutation[] {
   const mutations: RawMutation[] = []
+  let order = 0
   for (const record of readLogRecords(buf)) {
     if (record.length < 12) continue
     const baseSeq = record.readBigUInt64LE(0)
@@ -150,9 +152,9 @@ function parseWriteBatches(buf: Buffer, rank: number): RawMutation[] {
         if (!valLen || valLen.next + valLen.value > record.length) break
         const value = Buffer.from(record.subarray(valLen.next, valLen.next + valLen.value))
         pos = valLen.next + valLen.value
-        mutations.push({ key, value, deleted: false, sequence: baseSeq + BigInt(index), rank })
+        mutations.push({ key, value, deleted: false, sequence: baseSeq + BigInt(index), rank, order: order++ })
       } else if (kind === 0) {
-        mutations.push({ key, value: Buffer.alloc(0), deleted: true, sequence: baseSeq + BigInt(index), rank })
+        mutations.push({ key, value: Buffer.alloc(0), deleted: true, sequence: baseSeq + BigInt(index), rank, order: order++ })
       } else break
     }
   }
@@ -218,6 +220,7 @@ function parseTable(file: Buffer, rank: number): RawMutation[] {
   const indexBlock = readBlock(file, Number(indexOffset.value), Number(indexSize.value))
   if (!indexBlock) return []
   const mutations: RawMutation[] = []
+  let order = 0
   for (const indexEntry of iterateBlockEntries(indexBlock)) {
     const dataOffset = varint64(indexEntry.value, 0)
     if (!dataOffset) continue
@@ -231,8 +234,9 @@ function parseTable(file: Buffer, rank: number): RawMutation[] {
       const tag = item.key.readBigUInt64LE(item.key.length - 8)
       const kind = Number(tag & 0xffn)
       const sequence = tag >> 8n
-      if (kind === 1) mutations.push({ key: userKey, value: item.value, deleted: false, sequence, rank })
-      else if (kind === 0) mutations.push({ key: userKey, value: Buffer.alloc(0), deleted: true, sequence, rank })
+      // Within an SSTable, internal keys for the same userKey are sorted newest-first, so order decreases.
+      if (kind === 1) mutations.push({ key: userKey, value: item.value, deleted: false, sequence, rank, order: -(order++) })
+      else if (kind === 0) mutations.push({ key: userKey, value: Buffer.alloc(0), deleted: true, sequence, rank, order: -(order++) })
     }
   }
   return mutations
@@ -304,17 +308,32 @@ function parseManifest(buf: Buffer): ManifestState | null {
   return { levels, logNumber, prevLogNumber }
 }
 
-async function readSafeFile(file: string): Promise<Buffer | null> {
+async function readSafeFile(file: string, maxBytes = MAX_FILE_BYTES): Promise<Buffer | null> {
   try {
     const stat = await fs.lstat(file)
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_FILE_BYTES) return null
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > Math.min(MAX_FILE_BYTES, maxBytes)) return null
     return await fs.readFile(file)
   } catch { return null }
 }
 
+function isNewerMutation(candidate: RawMutation, existing: RawMutation): boolean {
+  if (candidate.rank === existing.rank) {
+    if (candidate.sequence !== existing.sequence) return candidate.sequence > existing.sequence
+    return candidate.order > existing.order
+  }
+  if (candidate.sequence === 0n || existing.sequence === 0n) return candidate.rank > existing.rank
+  if (candidate.sequence !== existing.sequence) return candidate.sequence > existing.sequence
+  return candidate.rank > existing.rank
+}
+
+export interface ReadLevelDbOptions {
+  maxTotalBytes?: number
+}
+
 /** Read live key-value pairs from a read-only LevelDB directory without modifying or locking it. */
-export async function readLevelDbEntries(directory: string, signal?: AbortSignal): Promise<LevelDbEntry[]> {
+export async function readLevelDbEntries(directory: string, signal?: AbortSignal, options: ReadLevelDbOptions = {}): Promise<LevelDbEntry[]> {
   signal?.throwIfAborted()
+  const maxTotalBytes = Math.max(0, Math.min(MAX_TOTAL_BYTES, options.maxTotalBytes ?? MAX_TOTAL_BYTES))
   let dirStat: Awaited<ReturnType<typeof fs.lstat>>
   try { dirStat = await fs.lstat(directory) } catch { return [] }
   if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return []
@@ -340,48 +359,47 @@ export async function readLevelDbEntries(directory: string, signal?: AbortSignal
     else tables.set(num, name)
   }
 
-  const orderedSources: Array<{ kind: 'table' | 'log'; name: string; rank: number }> = []
+  // Assign monotonically increasing logical ranks from oldest to newest, then scan newest-to-oldest
+  // so WAL logs and L0 tables (including recent tombstones) are never starved by the total-byte budget.
+  const chronologicalSources: Array<{ kind: 'table' | 'log'; name: string; rank: number }> = []
   let rank = 1
   if (manifest) {
-    // Deeper levels are older (and bottommost compaction may zero sequence numbers); L0/WAL are newer.
     const sortedLevels = [...manifest.levels.keys()].sort((a, b) => b - a)
     for (const level of sortedLevels) {
       const nums = [...(manifest.levels.get(level) ?? [])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
       for (const num of nums) {
         const name = tables.get(num)
-        if (name) orderedSources.push({ kind: 'table', name, rank: level === 0 ? rank++ : -level })
+        if (name) chronologicalSources.push({ kind: 'table', name, rank: rank++ })
       }
     }
     const logNums = [...logs.keys()]
       .filter(num => num >= manifest.logNumber || (manifest.prevLogNumber > 0n && num === manifest.prevLogNumber))
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-    for (const num of logNums) orderedSources.push({ kind: 'log', name: logs.get(num)!, rank: 1_000_000 + rank++ })
+    for (const num of logNums) chronologicalSources.push({ kind: 'log', name: logs.get(num)!, rank: 1_000_000 + rank++ })
   } else {
     for (const num of [...tables.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
-      orderedSources.push({ kind: 'table', name: tables.get(num)!, rank: rank++ })
+      chronologicalSources.push({ kind: 'table', name: tables.get(num)!, rank: rank++ })
     }
     for (const num of [...logs.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
-      orderedSources.push({ kind: 'log', name: logs.get(num)!, rank: 1_000_000 + rank++ })
+      chronologicalSources.push({ kind: 'log', name: logs.get(num)!, rank: 1_000_000 + rank++ })
     }
   }
+  const newestFirstSources = chronologicalSources.reverse()
 
   let totalBytes = 0
-  const state = new Map<string, { key: Buffer; value: Buffer; deleted: boolean; sequence: bigint; rank: number }>()
-  for (const source of orderedSources) {
+  const state = new Map<string, RawMutation>()
+  for (const source of newestFirstSources) {
     signal?.throwIfAborted()
-    const buf = await readSafeFile(path.join(directory, source.name))
+    const remaining = maxTotalBytes - totalBytes
+    if (remaining <= 0) break
+    const buf = await readSafeFile(path.join(directory, source.name), remaining)
     if (!buf) continue
     totalBytes += buf.length
-    if (totalBytes > MAX_TOTAL_BYTES) break
     const mutations = source.kind === 'log' ? parseWriteBatches(buf, source.rank) : parseTable(buf, source.rank)
     for (const mutation of mutations) {
       const mapKey = mutation.key.toString('latin1')
       const existing = state.get(mapKey)
-      if (!existing
-        || mutation.sequence > existing.sequence
-        || (mutation.sequence === 0n && mutation.rank > existing.rank)
-        || (existing.sequence === 0n && mutation.rank > existing.rank)
-        || (mutation.sequence === existing.sequence && mutation.rank >= existing.rank)) {
+      if (!existing || isNewerMutation(mutation, existing)) {
         state.set(mapKey, mutation)
       }
     }

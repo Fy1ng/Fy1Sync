@@ -312,11 +312,14 @@ describe('Douyu account isolation', () => {
     expect(await restored.activeCookieHeader()).toBe('')
   })
 
-  it('removes only the selected account and leaves the current account intact', async () => {
+  it('removes only the selected account, emits removed event and leaves the current account intact', async () => {
     const f = fixture()
     await f.manager.add()
+    const removedEvents: string[] = []
+    f.manager.subscribe(event => { if (event.type === 'removed') removedEvents.push(event.accountId) })
     const removed = [...f.created.values()][0]!
     expect(await f.manager.remove(a)).toMatchObject({ activeAccountId: 'default', accounts: [{ id: 'default' }] })
+    expect(removedEvents).toEqual([a])
     expect(removed.logout).toHaveBeenCalledWith('douyu')
     expect(removed.dispose).toHaveBeenCalledOnce()
     expect(f.defaultLogin.logout).not.toHaveBeenCalled()

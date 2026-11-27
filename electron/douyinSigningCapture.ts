@@ -82,10 +82,17 @@ function storageReadExpression(url: string): string {
     if (!samePage()) return null
     let closed = false
     const unwrap = (raw: unknown): string => {
-      if (typeof raw !== 'string' || raw.length > maximum) return ''
+      if (typeof raw !== 'string' || !raw || raw.length > maximum) return ''
       try {
         const value = JSON.parse(raw)
-        return value && typeof value === 'object' && typeof value.data === 'string' && value.data.length <= maximum ? value.data : ''
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return ''
+        if (typeof value.data === 'string' && value.data.length <= maximum) return value.data
+        if (value.data && typeof value.data === 'object' && !Array.isArray(value.data)) {
+          const encoded = JSON.stringify(value.data)
+          return encoded.length <= maximum ? encoded : ''
+        }
+        if ('ec_privateKey' in value || 'ticket' in value) return raw
+        return ''
       } catch { return '' }
     }
     const bundle = (values: string[]) => ({ cryptData: values[0] || '', serverData: values[1] || '', certificate: values[2] || '' })
@@ -181,16 +188,30 @@ export async function captureDouyinSigningSnapshot(
   context: DouyinSigningCaptureContext,
   signal: AbortSignal,
   current: () => boolean = () => true,
-  options: {cookieServerData?: string} = {},
+  options: { cookieServerData?: string; cookieServerProofs?: readonly string[] } = {},
 ): Promise<DouyinSigningSnapshot | null> {
   let invalidated = false
   let frames: Frame[] = []
   const debug = contents.debugger
   // Copy the authenticated binding before the first await; callers cannot mutate it mid-capture.
   const binding = { accountUid: context.accountUid, cookieFingerprint: context.cookieFingerprint, userAgent: context.userAgent }
-  // Cookie proof remains in main and is never injected into another frame's isolated world.
-  const cookieServerData=options.cookieServerData
-  if (cookieServerData!==undefined && (typeof cookieServerData!=='string' || cookieServerData.length>MAX_VALUE)) return null
+  // Cookie proofs remain in main and are never injected into another frame's isolated world.
+  let authoritativeProofs: string[] | null = null
+  if (options.cookieServerData !== undefined) {
+    if (typeof options.cookieServerData !== 'string' || options.cookieServerData.length > MAX_VALUE) return null
+    authoritativeProofs = [options.cookieServerData]
+  }
+  if (options.cookieServerProofs !== undefined) {
+    if (!Array.isArray(options.cookieServerProofs)) return null
+    const extra: string[] = []
+    for (const proof of options.cookieServerProofs) {
+      if (typeof proof !== 'string' || proof.length > MAX_VALUE) return null
+      if (proof) extra.push(proof)
+    }
+    if (extra.length) {
+      authoritativeProofs = [...new Set([...(authoritativeProofs ?? []), ...extra])]
+    }
+  }
   if (typeof binding.accountUid !== 'string' || !/^[1-9]\d{0,19}$/.test(binding.accountUid) || BigInt(binding.accountUid) > 0xffff_ffff_ffff_ffffn
     || typeof binding.cookieFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(binding.cookieFingerprint) || typeof binding.userAgent !== 'string'
     || binding.userAgent.length > 512 || /[\x00-\x1f\x7f]/.test(binding.userAgent)) return null
@@ -209,31 +230,64 @@ export async function captureDouyinSigningSnapshot(
   signal.addEventListener('abort', cancel, { once: true })
   debug.on('message', onMessage)
   try {
+    const verifyFramesStillPresent = async (usedFrames: readonly Frame[]): Promise<boolean> => {
+      const latest = framesFrom(await debug.sendCommand('Page.getFrameTree'))
+      if (!valid() || latest[0]?.id !== frames[0]?.id || latest[0]?.loaderId !== frames[0]?.loaderId) return false
+      return usedFrames.every(used => latest.some(item => item.id === used.id && item.loaderId === used.loaderId && item.url === used.url))
+    }
     const capture = async (): Promise<DouyinSigningSnapshot | null> => {
       if (!valid()) return null
       frames = framesFrom(await debug.sendCommand('Page.getFrameTree'))
       if (!valid() || !frames.length) return null
       const candidates = frames.filter((frame, index) => index === 0 || storageFrameAllowed(frame.url))
       if (candidates.length > MAX_FRAMES) return null
+      const collected: Array<{ frame: Frame; bundle: StorageBundle }> = []
       for (const frame of candidates) {
         if (!valid()) return null
-        const world = record(await debug.sendCommand('Page.createIsolatedWorld', { frameId: frame.id, worldName: 'fy1sync-douyin-signing-readonly', grantUniveralAccess: false }))
-        if (!valid() || !Number.isSafeInteger(world.executionContextId) || (world.executionContextId as number) <= 0) return null
-        const result = record(await debug.sendCommand('Runtime.evaluate', {
-          expression: storageReadExpression(frame.url), contextId: world.executionContextId,
-          awaitPromise: true, returnByValue: true, silent: true, timeout: 1800,
-        }))
-        if (!valid() || result.exceptionDetails) return null
-        const remote = record(result.result)
-        if (remote.type !== 'string') continue
-        for (const bundle of readBundles(remote.value, frame.url)) {
-          const snapshot = snapshotFrom(bundle, binding,cookieServerData)
+        let remoteValue: unknown
+        try {
+          const world = record(await debug.sendCommand('Page.createIsolatedWorld', { frameId: frame.id, worldName: 'fy1sync-douyin-signing-readonly', grantUniveralAccess: false }))
+          if (!valid() || !Number.isSafeInteger(world.executionContextId) || (world.executionContextId as number) <= 0) continue
+          const result = record(await debug.sendCommand('Runtime.evaluate', {
+            expression: storageReadExpression(frame.url), contextId: world.executionContextId,
+            awaitPromise: true, returnByValue: true, silent: true, timeout: 1800,
+          }))
+          if (!valid() || result.exceptionDetails) continue
+          const remote = record(result.result)
+          if (remote.type !== 'string') continue
+          remoteValue = remote.value
+        } catch {
+          // A transiently unavailable sibling bridge frame must not abort capture for remaining frames.
+          if (!valid()) return null
+          continue
+        }
+        for (const bundle of readBundles(remoteValue, frame.url)) {
+          if (bundle.cryptData || bundle.serverData) collected.push({ frame, bundle })
+          let snapshot: DouyinSigningSnapshot | null = null
+          if (authoritativeProofs !== null) {
+            for (const proof of authoritativeProofs) {
+              snapshot = snapshotFrom(bundle, binding, proof)
+              if (snapshot) break
+            }
+          } else {
+            snapshot = snapshotFrom(bundle, binding)
+          }
           if (!snapshot) continue
-          const latest = framesFrom(await debug.sendCommand('Page.getFrameTree'))
-          // A navigation away and back is also rejected by loader identity and Page events.
-          if (!valid() || latest[0]?.id !== frames[0]?.id || latest[0]?.loaderId !== frames[0]?.loaderId
-            || !latest.some(item => item.id === frame.id && item.loaderId === frame.loaderId && item.url === frame.url)) return null
+          if (!await verifyFramesStillPresent([frame])) return null
           return snapshot
+        }
+      }
+      // Cross-frame / cross-backend fallback when cryptData and serverData live in separate Douyin frames.
+      if (authoritativeProofs === null && collected.length > 1) {
+        for (const cryptEntry of collected) {
+          if (!cryptEntry.bundle.cryptData) continue
+          for (const serverEntry of collected) {
+            if (!serverEntry.bundle.serverData || serverEntry === cryptEntry) continue
+            const snapshot = snapshotFrom({ ...cryptEntry.bundle, serverData: serverEntry.bundle.serverData }, binding)
+            if (!snapshot) continue
+            if (!await verifyFramesStillPresent([cryptEntry.frame, serverEntry.frame])) return null
+            return snapshot
+          }
         }
       }
       return null

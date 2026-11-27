@@ -12,6 +12,8 @@ export interface StartupState {
   disableHardwareAcceleration: boolean
   disableSandboxFallback: boolean
   sandboxFallbackAttempts: number
+  sandboxFallbackVersion?: string
+  sandboxFallbackArmedAt?: number
   lastStage: StartupStage
   updatedAt: number
 }
@@ -29,12 +31,16 @@ export interface StartupGuardOptions {
   forceDisableGpu?: boolean
   forceSandbox?: boolean
   forceNoSandbox?: boolean
+  appVersion?: string
+  electronVersion?: string
+  sandboxFallbackMaxAgeMs?: number
   now?: () => number
 }
 
 export const STARTUP_STATE_FILE = 'startup-state.json'
 export const WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE = -2147483645 // 0x80000003 (STATUS_BREAKPOINT)
 export const WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED = 0x80000003
+export const SANDBOX_FALLBACK_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_STATE_BYTES = 4096
 const CRASH_THRESHOLD = 2
 const MAX_SANDBOX_FALLBACK_ATTEMPTS = 1
@@ -112,6 +118,16 @@ function readState(file: string, now: number): StartupState {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return defaultState(now)
     const record = raw as Record<string, unknown>
     if (record.version !== 1) return defaultState(now)
+    const sandboxFallbackVersion = typeof record.sandboxFallbackVersion === 'string'
+      && record.sandboxFallbackVersion.trim().length > 0
+      && record.sandboxFallbackVersion.length <= 128
+      ? record.sandboxFallbackVersion.trim()
+      : undefined
+    const sandboxFallbackArmedAt = typeof record.sandboxFallbackArmedAt === 'number'
+      && Number.isSafeInteger(record.sandboxFallbackArmedAt)
+      && record.sandboxFallbackArmedAt >= 0
+      ? record.sandboxFallbackArmedAt
+      : undefined
     return {
       version: 1,
       uncleanBoots: clampCounter(record.uncleanBoots),
@@ -120,6 +136,8 @@ function readState(file: string, now: number): StartupState {
       disableHardwareAcceleration: record.disableHardwareAcceleration === true,
       disableSandboxFallback: record.disableSandboxFallback === true,
       sandboxFallbackAttempts: clampCounter(record.sandboxFallbackAttempts),
+      ...(sandboxFallbackVersion ? { sandboxFallbackVersion } : {}),
+      ...(sandboxFallbackArmedAt !== undefined ? { sandboxFallbackArmedAt } : {}),
       lastStage: typeof record.lastStage === 'string' && STAGES.has(record.lastStage)
         ? record.lastStage as StartupStage
         : 'clean-exit',
@@ -218,6 +236,11 @@ export class StartupGuard {
     return { ...this.state }
   }
 
+  private runtimeVersion(): string | undefined {
+    const parts = [this.options.appVersion?.trim(), this.options.electronVersion?.trim()].filter((part): part is string => Boolean(part))
+    return parts.length > 0 ? parts.join('|') : undefined
+  }
+
   private effectiveSandboxFallback(state: StartupState): boolean {
     if (this.options.forceSandbox) return false
     return Boolean(this.options.forceNoSandbox || state.disableSandboxFallback)
@@ -236,8 +259,20 @@ export class StartupGuard {
     this.booted = true
     const timestamp = this.now()
     const previous = this.state
-    const persistedSandboxFallback = this.options.forceSandbox ? false : previous.disableSandboxFallback
-    const sandboxFallbackAttempts = this.options.forceSandbox ? 0 : previous.sandboxFallbackAttempts
+    const currentVersion = this.runtimeVersion()
+    const maxAgeMs = this.options.sandboxFallbackMaxAgeMs ?? SANDBOX_FALLBACK_MAX_AGE_MS
+    const armedAt = previous.sandboxFallbackArmedAt ?? previous.updatedAt
+    const versionChanged = Boolean(currentVersion && previous.sandboxFallbackVersion !== currentVersion)
+    const ageExpired = maxAgeMs > 0 && timestamp >= armedAt && (timestamp - armedAt) >= maxAgeMs
+    const clearSandboxFallback = Boolean(this.options.forceSandbox || (previous.disableSandboxFallback && (versionChanged || ageExpired)))
+    const persistedSandboxFallback = clearSandboxFallback ? false : previous.disableSandboxFallback
+    const sandboxFallbackAttempts = clearSandboxFallback ? 0 : previous.sandboxFallbackAttempts
+    const sandboxFallbackMeta = persistedSandboxFallback
+      ? {
+          ...(previous.sandboxFallbackVersion || currentVersion ? { sandboxFallbackVersion: previous.sandboxFallbackVersion ?? currentVersion } : {}),
+          sandboxFallbackArmedAt: armedAt,
+        }
+      : {}
     const disableSandboxFallback = this.options.forceSandbox
       ? false
       : Boolean(this.options.forceNoSandbox || persistedSandboxFallback)
@@ -251,6 +286,7 @@ export class StartupGuard {
         disableHardwareAcceleration: false,
         disableSandboxFallback: persistedSandboxFallback,
         sandboxFallbackAttempts,
+        ...sandboxFallbackMeta,
         lastStage: 'booting',
         updatedAt: timestamp,
       }
@@ -281,6 +317,7 @@ export class StartupGuard {
       disableHardwareAcceleration,
       disableSandboxFallback: persistedSandboxFallback,
       sandboxFallbackAttempts,
+      ...sandboxFallbackMeta,
       lastStage: 'booting',
       updatedAt: timestamp,
     }
@@ -329,20 +366,25 @@ export class StartupGuard {
 
   /**
    * Arm at most one automatic `--no-sandbox` fallback relaunch when Windows renderer
-   * sandbox initialization crashes with `0x80000003` before boot completes.
+   * sandbox initialization crashes with `0x80000003` before boot completes, except while
+   * a pending frontend hot-update trial bundle is being verified (which must roll back first).
    */
-  requestSandboxFallbackRelaunch(signal: RendererGoneSignal & { bootCompleted: boolean }): boolean {
-    if (signal.bootCompleted || !isWindowsSandboxInitCrash(signal)) return false
+  requestSandboxFallbackRelaunch(signal: RendererGoneSignal & { bootCompleted: boolean; frontendTrial?: boolean }): boolean {
+    if (signal.bootCompleted || signal.frontendTrial || !isWindowsSandboxInitCrash(signal)) return false
     if (this.options.forceSandbox || this.options.forceNoSandbox) return false
     if (this.state.disableSandboxFallback || this.state.sandboxFallbackAttempts >= MAX_SANDBOX_FALLBACK_ATTEMPTS) {
       return false
     }
+    const timestamp = this.now()
+    const version = this.runtimeVersion()
     this.state = {
       ...this.state,
       disableSandboxFallback: true,
       sandboxFallbackAttempts: Math.min(10, this.state.sandboxFallbackAttempts + 1),
+      ...(version ? { sandboxFallbackVersion: version } : {}),
+      sandboxFallbackArmedAt: timestamp,
       lastStage: 'clean-exit',
-      updatedAt: this.now(),
+      updatedAt: timestamp,
     }
     writeState(this.root, this.file, this.state)
     return true
@@ -390,6 +432,8 @@ export class StartupGuard {
   /** Used by manual recovery actions before relaunching into software-rendered safe mode. */
   prepareSafeRestart(options: { disableSandboxFallback?: boolean } = {}): string[] {
     const purged = purgeTransientChromiumCaches(this.root)
+    const timestamp = this.now()
+    const version = this.runtimeVersion()
     const disableSandboxFallback = this.options.forceSandbox
       ? false
       : Boolean(options.disableSandboxFallback || this.state.disableSandboxFallback)
@@ -401,8 +445,14 @@ export class StartupGuard {
       disableHardwareAcceleration: true,
       disableSandboxFallback,
       sandboxFallbackAttempts: disableSandboxFallback ? Math.max(1, this.state.sandboxFallbackAttempts) : this.state.sandboxFallbackAttempts,
+      ...(disableSandboxFallback
+        ? {
+            ...(version || this.state.sandboxFallbackVersion ? { sandboxFallbackVersion: version ?? this.state.sandboxFallbackVersion } : {}),
+            sandboxFallbackArmedAt: this.state.sandboxFallbackArmedAt ?? timestamp,
+          }
+        : {}),
       lastStage: 'clean-exit',
-      updatedAt: this.now(),
+      updatedAt: timestamp,
     }
     writeState(this.root, this.file, this.state)
     return purged

@@ -258,8 +258,8 @@ describe('bounded HLS recovery', () => {
     expect(player.getState().official.status).toBe('error')
   })
 
-  it('reports non-fatal bufferStalledError as buffering stall without entering fatal error status', async () => {
-    const { player, hls } = await setup()
+  it('reports non-fatal bufferStalledError as buffering stall and clears it once playback recovers', async () => {
+    const { player, video, hls } = await setup()
     hls.error('mediaError', false, 'bufferStalledError')
     expect(player.getState().official.status).toBe('ready')
     expect(player.getState().official.error).toMatchObject({
@@ -270,5 +270,18 @@ describe('bounded HLS recovery', () => {
     })
     expect(hls.recoverMediaError).not.toHaveBeenCalled()
     expect(hls.destroy).not.toHaveBeenCalled()
+    video.dispatchEvent(new Event('playing'))
+    expect(player.getState().official).toMatchObject({ status: 'ready', error: null })
+
+    // Also clears non-fatal errors when timeupdate advances without a fresh playing event.
+    await video.play()
+    let position = 42
+    Object.defineProperty(video, 'currentTime', { configurable: true, get: () => position })
+    video.dispatchEvent(new Event('timeupdate'))
+    hls.error('mediaError', false, 'bufferFullError')
+    expect(player.getState().official.error).toMatchObject({ fatal: false, message: '播放缓冲已满' })
+    position = 43
+    video.dispatchEvent(new Event('timeupdate'))
+    expect(player.getState().official).toMatchObject({ status: 'ready', error: null })
   })
 })

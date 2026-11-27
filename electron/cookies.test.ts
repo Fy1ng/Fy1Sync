@@ -1,8 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CookieStore, cookieDomainAllowed, hasAuthenticationCookies, isLoginPlatform, validAccountIdentity } from './cookies'
+import { CookieStore, cookieDomainAllowed, filterStorableBrowserCookies, hasAuthenticationCookies, isLoginPlatform, isStorableBrowserCookie, validAccountIdentity, type CookieProtection } from './cookies'
 import { messageCredentials } from '../server/douyu/messageProtocol'
 import type { BrowserCookie } from './cookies'
 import { containedPath, LOGIN_COOKIES_DIR, powershellEnvironment, privateDirectory } from './privateStorage'
@@ -716,5 +717,77 @@ describe('display identity of a saved login', () => {
       { username: 'a', avatar: 'https://example.invalid/a.png' }, { username: 'a', avatar: 'data:image/png;base64,' + 'A'.repeat(96 * 1024) }, { username: 'a', extra: true }]) {
       expect(validAccountIdentity(value)).toBeUndefined()
     }
+  })
+
+  it('filters ancillary malformed cookies while keeping valid auth cookies storable', () => {
+    const raw: BrowserCookie[] = [
+      cookie({ domain: '.youtube.com', name: 'LOGIN_INFO', value: 'valid-login' }),
+      cookie({ domain: '.youtube.com', name: 'SAPISID', value: 'valid-sapisid' }),
+      cookie({ domain: '.youtube.com', name: '', value: 'empty-name' }),
+      cookie({ domain: '.youtube.com', name: 'bad name', value: 'x' }),
+      cookie({ domain: '.youtube.com', name: 'ANC', value: 'contains space' }),
+      cookie({ domain: '.youtube.com', name: 'SEMI', value: 'a;b' }),
+      cookie({ domain: '.youtube.com', name: 'BADPATH', path: '/a b', value: 'ok' }),
+      cookie({ domain: '.evil.example', name: 'OUTSIDE', value: 'ok' }),
+    ]
+    expect(isStorableBrowserCookie(raw[0]!, 'youtube')).toBe(true)
+    expect(isStorableBrowserCookie(raw[2]!, 'youtube')).toBe(false)
+    expect(isStorableBrowserCookie(raw[4]!, 'youtube')).toBe(false)
+    const filtered = filterStorableBrowserCookies(raw, 'youtube')
+    expect(filtered.map(item => item.name)).toEqual(['LOGIN_INFO', 'SAPISID'])
+    expect(store().write('youtube', filtered)).toEqual({ cookieCount: 2, authKeysPresent: ['LOGIN_INFO', 'SAPISID'] })
+  })
+
+  it('supports backward-compatible safeStorage encryption and legacy plaintext migration reads', async () => {
+    const key = randomBytes(32)
+    const protection: CookieProtection = {
+      isEncryptionAvailable: () => true,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+      encryptString: plain => {
+        const iv = randomBytes(12)
+        const cipher = createCipheriv('aes-256-gcm', key, iv)
+        const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+        return Buffer.concat([iv, cipher.getAuthTag(), encrypted])
+      },
+      decryptString: buf => {
+        const decipher = createDecipheriv('aes-256-gcm', key, buf.subarray(0, 12))
+        decipher.setAuthTag(buf.subarray(12, 28))
+        return Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString('utf8')
+      },
+    }
+    // 1. Legacy plaintext written without protection is seamlessly read by an encrypted-mode store.
+    const plainStore = new CookieStore(root, { now: () => now })
+    plainStore.write('douyu', [
+      cookie({ domain: '.douyu.com', name: 'acf_uid', value: '42' }),
+      cookie({ domain: '.douyu.com', name: 'acf_auth', value: 'legacy-plain-token' }),
+    ])
+    const encStore = new CookieStore(root, { now: () => now, protection })
+    expect(await encStore.cookieHeader('douyu')).toBe('acf_uid=42; acf_auth=legacy-plain-token')
+
+    // 2. Writing with usable protection encrypts cookies at rest and still serves headers & temp files.
+    encStore.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'encrypted-login' }),
+      cookie({ name: 'SAPISID', value: 'encrypted-sapisid' }),
+    ])
+    const rawOnDisk = fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), 'utf8')
+    expect(rawOnDisk).not.toContain('encrypted-login')
+    expect(JSON.parse(rawOnDisk)).toMatchObject({ schemaVersion: 1, ciphertext: expect.any(String) })
+    expect((await encStore.status()).youtube).toMatchObject({ loggedIn: true, cookieCount: 2 })
+    let tempContent = ''
+    await encStore.withTemporaryCookies('youtube', async tempFile => {
+      tempContent = fs.readFileSync(tempFile!, 'utf8')
+    })
+    expect(tempContent).toContain('encrypted-login')
+
+    // 3. Insecure basic_text backend gracefully falls back to plaintext Netscape format.
+    const basicStore = new CookieStore(root, {
+      now: () => now,
+      protection: { ...protection, getSelectedStorageBackend: () => 'basic_text' },
+    })
+    basicStore.write('bilibili', [
+      cookie({ domain: '.bilibili.com', name: 'DedeUserID', value: '42' }),
+      cookie({ domain: '.bilibili.com', name: 'SESSDATA', value: 'plain-fallback' }),
+    ])
+    expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'bilibili.txt'), 'utf8')).toContain('plain-fallback')
   })
 })

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
-import { access, chmod, lstat, mkdir, open, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { access, chmod, lstat, mkdir, open, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { toolVersion } from './toolVersions'
 import { containedPath } from './privateStorage'
@@ -186,6 +186,16 @@ function samePhysicalPath(actual: string, expected: string): boolean {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
 }
 
+function compareToolVersions(a: string, b: string): number {
+  const left = a.split('.').map(Number)
+  const right = b.split('.').map(Number)
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const diff = (left[i] ?? 0) - (right[i] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return 0
+}
+
 export class ManagedYtdlp implements ToolUpdaterService {
   private readonly root: string
   private readonly userData: string
@@ -231,6 +241,30 @@ export class ManagedYtdlp implements ToolUpdaterService {
       return file
     } catch { return undefined }
   }
+  private isSupersededByBaseline(version: string | undefined): boolean {
+    const baseline = this.options.baselineVersion
+    return Boolean(version && baseline && VERSION.test(version) && VERSION.test(baseline) && compareToolVersions(version, baseline) <= 0)
+  }
+  private async pruneUnusedDirectories(manifest: Manifest): Promise<void> {
+    try {
+      const canonicalRoot = await this.safeRoot()
+      const kept = new Set<string>()
+      if (manifest.active?.id) kept.add(manifest.active.id)
+      if (manifest.previous?.id) kept.add(manifest.previous.id)
+      const names = await readdir(this.root)
+      for (const name of names) {
+        if (!ID.test(name) || kept.has(name)) continue
+        const target = path.join(this.root, name)
+        try {
+          containedPath(this.userData, target)
+          const entryStat = await lstat(target)
+          if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) continue
+          if (!samePhysicalPath(await realpath(target), path.join(canonicalRoot, name))) continue
+          await rm(target, { recursive: true, force: true })
+        } catch { /* Ignore busy or unreadable old tool directories. */ }
+      }
+    } catch { /* Best-effort directory pruning never fails startup or update. */ }
+  }
   private init(): Promise<void> {
     return this.initialized ??= (async () => {
       try {
@@ -247,8 +281,24 @@ export class ManagedYtdlp implements ToolUpdaterService {
         } finally { await handle.close() }
         const m = parseManagedManifest(text)
         const active = await this.valid(m.active), previous = await this.valid(m.previous)
-        this.manifest = { schema: 1, ...(active ? { active: m.active } : m.active && previous ? { active: m.previous } : {}), ...((active || !m.active) && previous && m.active?.id !== m.previous?.id ? { previous: m.previous } : {}) }
-        if (m.active && !active) this.status.message = previous ? '已拒绝损坏的更新，回退到上一版本' : '已拒绝损坏的更新，使用内置工具'
+        const activeSuperseded = Boolean(active && this.isSupersededByBaseline(m.active?.version))
+        const previousSuperseded = Boolean(previous && this.isSupersededByBaseline(m.previous?.version))
+        const nextActive = active && !activeSuperseded
+          ? m.active
+          : m.active && !active && previous && !previousSuperseded
+            ? m.previous
+            : undefined
+        const nextPrevious = (nextActive || !m.active) && previous && !previousSuperseded && nextActive?.id !== m.previous?.id
+          ? m.previous
+          : undefined
+        this.manifest = { schema: 1, ...(nextActive ? { active: nextActive } : {}), ...(nextPrevious ? { previous: nextPrevious } : {}) }
+        if (activeSuperseded) {
+          this.status.message = '内置工具已是更新版本，已切换回内置工具'
+          await this.save(this.manifest).catch(() => {})
+        } else {
+          if (m.active && !active) this.status.message = nextActive ? '已拒绝损坏的更新，回退到上一版本' : '已拒绝损坏的更新，使用内置工具'
+          await this.pruneUnusedDirectories(this.manifest)
+        }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.status.message = '更新记录无效，使用内置工具'
       }
@@ -256,10 +306,11 @@ export class ManagedYtdlp implements ToolUpdaterService {
   }
   async activePath(): Promise<string | undefined> {
     await this.init()
+    if (this.isSupersededByBaseline(this.manifest.active?.version)) return undefined
     const selected = await this.valid(this.manifest.active)
     if (selected) return selected
     if (this.manifest.active) {
-      const fallback = await this.valid(this.manifest.previous)
+      const fallback = !this.isSupersededByBaseline(this.manifest.previous?.version) ? await this.valid(this.manifest.previous) : undefined
       this.manifest = { schema: 1, ...(fallback ? { active: this.manifest.previous } : {}) }
       this.status.message = fallback ? '更新文件损坏，已回退上一版本' : '更新文件损坏，已回退内置工具'
       return fallback
@@ -273,7 +324,8 @@ export class ManagedYtdlp implements ToolUpdaterService {
       await writeFile(temporary, JSON.stringify(m) + '\n', { flag: 'wx', mode: 0o600 })
       await rename(temporary, path.join(this.root, 'active.json'))
       this.manifest = m
-    } finally { await rm(temporary, { force: true }) }
+    } finally { await rm(temporary, { force: true }).catch(() => {}) }
+    await this.pruneUnusedDirectories(m)
   }
   update(): Promise<ToolUpdateState> {
     if (this.flight) return this.flight
@@ -305,7 +357,7 @@ export class ManagedYtdlp implements ToolUpdaterService {
       catch (error) { if (error instanceof UpdateError) throw error; throw new UpdateError('release', { cause: error }) }
       checkCancelled()
       const current = this.manifest.active?.version ?? this.options.baselineVersion
-      if (current && info.version.localeCompare(current, 'en', { numeric: true }) <= 0) {
+      if (current && VERSION.test(current) && compareToolVersions(info.version, current) <= 0) {
         this.status = { ...this.status, phase: 'current', message: 'yt-dlp 已是最新可用版本' }
         return this.state()
       }

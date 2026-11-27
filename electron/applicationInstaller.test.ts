@@ -31,7 +31,7 @@ describe('explicit full application installer launch', () => {
     const child = Object.assign(new EventEmitter(), { unref: vi.fn() })
     const launch = vi.fn(() => { queueMicrotask(() => child.emit('spawn')); return child })
     await launchApplicationInstaller(f.root, f.installer, launch as unknown as typeof spawn)
-    expect(launch).toHaveBeenCalledWith(f.installer, ['--updated', '/CURRENTUSER'], { shell: false, detached: true, windowsHide: true, stdio: 'ignore' })
+    expect(launch).toHaveBeenCalledWith(f.installer, ['--updated', '/CURRENTUSER'], { shell: false, detached: true, windowsHide: false, stdio: 'ignore' })
     expect(child.unref).toHaveBeenCalledOnce()
   })
   it('does not fall back to shell opening on a failed native launch', async () => {

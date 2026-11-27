@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  SANDBOX_FALLBACK_MAX_AGE_MS,
   STARTUP_STATE_FILE,
   StartupGuard,
   TRANSIENT_CHROMIUM_CACHES,
@@ -334,6 +335,63 @@ describe('StartupGuard and transient cache self-healing', () => {
     expect(next.snapshot()).toMatchObject({
       disableSandboxFallback: true,
       sandboxFallbackAttempts: 1,
+    })
+  })
+
+  it('never blames sandbox during a frontend hot-update trial and auto-restores sandbox on upgrade or expiry', () => {
+    const root = makeTempRoot()
+    const trialBoot = new StartupGuard(root, { appVersion: '0.2.0', electronVersion: '35.0.0', now: () => 10_000 })
+    trialBoot.beginBoot()
+    expect(trialBoot.requestSandboxFallbackRelaunch({
+      platform: 'win32',
+      reason: 'crashed',
+      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
+      bootCompleted: false,
+      frontendTrial: true,
+    })).toBe(false)
+    expect(trialBoot.snapshot().disableSandboxFallback).toBe(false)
+
+    // Arm on non-trial crash.
+    expect(trialBoot.requestSandboxFallbackRelaunch({
+      platform: 'win32',
+      reason: 'crashed',
+      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
+      bootCompleted: false,
+      frontendTrial: false,
+    })).toBe(true)
+    expect(trialBoot.snapshot()).toMatchObject({
+      disableSandboxFallback: true,
+      sandboxFallbackVersion: '0.2.0|35.0.0',
+      sandboxFallbackArmedAt: 10_000,
+    })
+
+    // Same app+Electron version within max age keeps fallback active.
+    const sameVersion = new StartupGuard(root, { appVersion: '0.2.0', electronVersion: '35.0.0', now: () => 20_000 })
+    expect(sameVersion.beginBoot().disableSandboxFallback).toBe(true)
+    sameVersion.markCleanExit()
+
+    // App or Electron upgrade automatically re-enables OS sandbox.
+    const upgraded = new StartupGuard(root, { appVersion: '0.2.1', electronVersion: '35.0.0', now: () => 30_000 })
+    expect(upgraded.beginBoot()).toMatchObject({
+      disableSandboxFallback: false,
+      state: { disableSandboxFallback: false, sandboxFallbackAttempts: 0 },
+    })
+
+    // Re-arm and verify TTL expiry also restores OS sandbox automatically.
+    expect(upgraded.requestSandboxFallbackRelaunch({
+      platform: 'win32',
+      reason: 'crashed',
+      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
+      bootCompleted: false,
+    })).toBe(true)
+    const expired = new StartupGuard(root, {
+      appVersion: '0.2.1',
+      electronVersion: '35.0.0',
+      now: () => 30_000 + SANDBOX_FALLBACK_MAX_AGE_MS,
+    })
+    expect(expired.beginBoot()).toMatchObject({
+      disableSandboxFallback: false,
+      state: { disableSandboxFallback: false, sandboxFallbackAttempts: 0 },
     })
   })
 })

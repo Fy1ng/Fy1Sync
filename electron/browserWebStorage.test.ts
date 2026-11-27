@@ -307,4 +307,88 @@ describe('LevelDB, Chromium WebStorage/IndexedDB, Firefox LSNG and Douyin signin
     expect(matched).not.toBeNull()
     expect(matched?.accountUid).toBe('8888')
   })
+
+  it('prioritizes WAL and L0 tombstones under tight byte budgets instead of starving on deep SSTables', async () => {
+    const dir = await tempDir('leveldb-budget-')
+    const hugeL2 = buildSstFile([
+      { key: Buffer.from('stale'), value: Buffer.alloc(1500, 0x41), sequence: 1n },
+      { key: Buffer.from('deleted-key'), value: Buffer.from('should-not-resurrect'), sequence: 2n },
+    ])
+    const freshL0 = buildSstFile([
+      { key: Buffer.from('l0-key'), value: Buffer.from('from-l0'), sequence: 10n },
+    ])
+    const walBatch = buildWriteBatch(20n, [
+      { deleted: true, key: Buffer.from('deleted-key') },
+      { key: Buffer.from('wal-key'), value: Buffer.from('from-wal') },
+    ])
+    const wal = buildLogRecord(walBatch)
+    await fs.writeFile(path.join(dir, '000002.ldb'), hugeL2)
+    await fs.writeFile(path.join(dir, '000004.ldb'), freshL0)
+    await fs.writeFile(path.join(dir, '000005.log'), wal)
+    const manifestEdit = Buffer.concat([
+      Buffer.from([2]), encodeVarint(5),
+      Buffer.from([7]), encodeVarint(2), encodeVarint(2), encodeVarint(hugeL2.length), encodeVarint(1), Buffer.from('a'), encodeVarint(1), Buffer.from('z'),
+      Buffer.from([7]), encodeVarint(0), encodeVarint(4), encodeVarint(freshL0.length), encodeVarint(1), Buffer.from('a'), encodeVarint(1), Buffer.from('z'),
+    ])
+    await fs.writeFile(path.join(dir, 'MANIFEST-000001'), buildLogRecord(manifestEdit))
+    await fs.writeFile(path.join(dir, 'CURRENT'), 'MANIFEST-000001\n')
+
+    const entries = await readLevelDbEntries(dir, undefined, { maxTotalBytes: wal.length + freshL0.length + 16 })
+    const map = new Map(entries.map(e => [e.key.toString('utf8'), e.value.toString('utf8')]))
+    expect(map.get('wal-key')).toBe('from-wal')
+    expect(map.get('l0-key')).toBe('from-l0')
+    expect(map.has('deleted-key')).toBe(false)
+    expect(map.has('stale')).toBe(false)
+  })
+
+  it('decodes IndexedDB EncodeInt IDs >= 256 accurately and prevents partitioned StorageKey overrides', async () => {
+    const profileDir = await tempDir('chromium-storage-edge-')
+    const lsDir = path.join(profileDir, 'Local Storage', 'leveldb')
+    await fs.mkdir(lsDir, { recursive: true })
+    const lsBatch = buildWriteBatch(1n, [
+      { key: domKey('https://www.douyin.com', DOUYIN_SIGNING_STORAGE_KEYS[0]), value: domValue('{"data":"first-party"}') },
+      { key: domKey('https://www.douyin.com/^0https://douyin.com', DOUYIN_SIGNING_STORAGE_KEYS[0]), value: domValue('{"data":"partitioned-same-site"}') },
+      { key: domKey('https://www.douyin.com/^0https://douyin.com/^31', DOUYIN_SIGNING_STORAGE_KEYS[1]), value: domValue('{"data":"cross-site-aba"}') },
+      { key: domKey('https://www.douyin.com/^1123456/^27890', DOUYIN_SIGNING_STORAGE_KEYS[2]), value: domValue('{"data":"nonce-frame"}') },
+    ])
+    await fs.writeFile(path.join(lsDir, '000003.log'), buildLogRecord(lsBatch))
+
+    // Database ID = 256 (0x00 0x01) and Store ID = 257 (0x01 0x01) — both fail under LEB128 varint!
+    const idbDir = path.join(profileDir, 'IndexedDB', 'https_live.douyin.com_0.indexeddb.leveldb')
+    await fs.mkdir(idbDir, { recursive: true })
+    const ssvPayload = Buffer.from('{"data":"high-id-value"}', 'latin1')
+    const blinkValue = Buffer.concat([
+      Buffer.from([0x02, 0xff, 0x15, 0xfe]), Buffer.alloc(12),
+      Buffer.from([0xff, 0x10, 0x22]), encodeVarint(ssvPayload.length), ssvPayload,
+    ])
+    // Header byte: dbBytes=2 (bits 7..5 = 1), storeBytes=2 (bits 4..2 = 1), indexBytes=1 (bits 1..0 = 0) => (1<<5)|(1<<2)|0 = 0x24
+    const idbBatch = buildWriteBatch(1n, [
+      {
+        key: Buffer.concat([Buffer.from([0, 0, 0, 0, 201]), utf16BeWithLen('https_live.douyin.com_0@1'), utf16BeWithLen('secure-store')]),
+        value: Buffer.from([0x00, 0x01]), // 256 in little-endian EncodeInt
+      },
+      {
+        // dbId = 256 (2 bytes: 0x00, 0x01), storeId = 0 (1 byte), indexId = 0 (1 byte) => header 0x20
+        key: Buffer.concat([Buffer.from([0x20, 0x00, 0x01, 0x00, 0x00, 200]), utf16BeWithLen('cryptvalues')]),
+        value: Buffer.from([0x01, 0x01]), // 257 in little-endian EncodeInt
+      },
+      {
+        // dbId = 256 (0x00, 0x01), storeId = 257 (0x01, 0x01), indexId = 1 (0x01) => header 0x24
+        key: Buffer.concat([Buffer.from([0x24, 0x00, 0x01, 0x01, 0x01, 0x01, 1]), utf16BeWithLen(DOUYIN_SIGNING_STORAGE_KEYS[0])]),
+        value: blinkValue,
+      },
+    ])
+    await fs.writeFile(path.join(idbDir, '000003.log'), buildLogRecord(idbBatch))
+
+    const read = await readBrowserWebStorage({ browser: 'chrome', directory: profileDir }, {
+      hostSuffix: 'douyin.com',
+      keys: DOUYIN_SIGNING_STORAGE_KEYS,
+      idbDatabase: DOUYIN_SIGNING_IDB.database,
+      idbStore: DOUYIN_SIGNING_IDB.store,
+    })
+    const lsEntry = read.find(item => item.origin === 'https://www.douyin.com' && item.source === 'local-storage')
+    expect(lsEntry?.values).toEqual({ [DOUYIN_SIGNING_STORAGE_KEYS[0]]: '{"data":"first-party"}' })
+    const idbEntry = read.find(item => item.origin === 'https://live.douyin.com' && item.source === 'indexed-db')
+    expect(idbEntry?.values).toEqual({ [DOUYIN_SIGNING_STORAGE_KEYS[0]]: '{"data":"high-id-value"}' })
+  })
 })

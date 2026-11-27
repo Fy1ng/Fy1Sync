@@ -202,8 +202,8 @@ export class DouyinSigningStore {
     try {
       const safe = containedPath(this.root, temporary)
       assertRegularPath(safe, false)
-      fs.unlinkSync(safe)
-    } catch { throw failure() }
+      fs.rmSync(safe, { force: true, maxRetries: 2, retryDelay: 25 })
+    } catch { /* Best-effort temp cleanup must never mask the primary save/cancel error. */ }
   }
 
   private async retry(operation: Operation, action: () => void): Promise<void> {

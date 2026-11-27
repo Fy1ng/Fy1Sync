@@ -37,16 +37,26 @@ function allowedHttpsOrigin(raw: string, suffix: string): string | null {
   } catch { return null }
 }
 
-function parseChromiumStorageScope(scope: string, suffix: string): string | null {
+function parseChromiumStorageScope(scope: string, suffix: string): { origin: string; partitioned: boolean } | null {
   const parts = scope.split('/^')
   const origin = allowedHttpsOrigin(parts[0]!, suffix)
   if (!origin) return null
+  if (parts.length === 1) return { origin, partitioned: false }
+  let sawTopLevelSite = false
+  let sawAncestorBit = false
   for (const field of parts.slice(1)) {
     if (field.startsWith('0')) {
-      if (!allowedHttpsOrigin(field.slice(1), suffix)) return null
+      if (sawTopLevelSite || !allowedHttpsOrigin(field.slice(1), suffix)) return null
+      sawTopLevelSite = true
+    } else if (field === '30') {
+      if (sawAncestorBit) return null
+      sawAncestorBit = true
+    } else {
+      // Reject cross-site ancestor bit (/^31), nonce-partitioned frames (/^1, /^2), and unknown StorageKey fields.
+      return null
     }
   }
-  return origin
+  return { origin, partitioned: true }
 }
 
 function decodeDomStorageString(buf: Buffer): string | null {
@@ -76,7 +86,7 @@ function varint(buf: Uint8Array, offset: number): { value: number; next: number 
 }
 
 function decodeLittleInt(buf: Uint8Array): number | null {
-  if (buf.length > 6) return null
+  if (!buf.length || buf.length > 6) return null
   let value = 0
   for (let i = buf.length - 1; i >= 0; i--) value = value * 256 + buf[i]!
   return Number.isSafeInteger(value) ? value : null
@@ -134,23 +144,30 @@ async function readChromiumLocalStorage(profileDir: string, query: BrowserWebSto
   const keySet = new Set(query.keys)
   const leveldbDir = path.join(profileDir, 'Local Storage', 'leveldb')
   const entries = await readLevelDbEntries(leveldbDir, signal)
-  const grouped = new Map<string, Record<string, string>>()
+  const grouped = new Map<string, Map<string, { value: string; partitioned: boolean }>>()
   for (const entry of entries) {
     if (entry.key.length < 4 || entry.key[0] !== 0x5f) continue
     const sep = entry.key.indexOf(0x00, 1)
     if (sep < 2 || sep + 1 >= entry.key.length) continue
     const scope = entry.key.subarray(1, sep).toString('latin1')
-    const origin = parseChromiumStorageScope(scope, query.hostSuffix)
-    if (!origin) continue
+    const parsedScope = parseChromiumStorageScope(scope, query.hostSuffix)
+    if (!parsedScope) continue
     const itemKey = decodeDomStorageString(entry.key.subarray(sep + 1))
     if (!itemKey || !keySet.has(itemKey)) continue
     const itemValue = decodeDomStorageString(entry.value)
     if (itemValue === null || itemValue.length > MAX_VALUE_CHARS) continue
-    let bucket = grouped.get(origin)
-    if (!bucket) { bucket = {}; grouped.set(origin, bucket) }
-    bucket[itemKey] = itemValue
+    let bucket = grouped.get(parsedScope.origin)
+    if (!bucket) { bucket = new Map(); grouped.set(parsedScope.origin, bucket) }
+    const existing = bucket.get(itemKey)
+    // First-party unpartitioned storage always takes precedence over same-site partitioned entries.
+    if (existing && !existing.partitioned && parsedScope.partitioned) continue
+    bucket.set(itemKey, { value: itemValue, partitioned: parsedScope.partitioned })
   }
-  return [...grouped.entries()].map(([origin, values]) => ({ origin, source: 'local-storage', values }))
+  return [...grouped.entries()].map(([origin, bucket]) => ({
+    origin,
+    source: 'local-storage',
+    values: Object.fromEntries([...bucket.entries()].map(([key, item]) => [key, item.value])),
+  }))
 }
 
 async function readChromiumIndexedDb(profileDir: string, query: BrowserWebStorageQuery, signal?: AbortSignal): Promise<BrowserOriginStorageEntry[]> {
@@ -192,7 +209,8 @@ async function readChromiumIndexedDb(profileDir: string, query: BrowserWebStorag
       if (row.dbId === 0 && row.storeId === 0 && row.indexId === 0 && row.rest[0] === 201) {
         const originPart = decodeUtf16BeWithLength(row.rest, 1)
         const dbName = originPart ? decodeUtf16BeWithLength(row.rest, originPart.next) : null
-        const id = varint(row.value, 0)?.value ?? decodeLittleInt(row.value)
+        // Chromium IndexedDB metadata values use fixed-width little-endian EncodeInt, never LEB128 varint.
+        const id = decodeLittleInt(row.value)
         if (dbName?.value === query.idbDatabase && id && id > 0) targetDbId = id
       }
     }
@@ -201,7 +219,7 @@ async function readChromiumIndexedDb(profileDir: string, query: BrowserWebStorag
     for (const row of parsed) {
       if (row.dbId === targetDbId && row.storeId === 0 && row.indexId === 0 && row.rest[0] === 200) {
         const storeName = decodeUtf16BeWithLength(row.rest, 1)
-        const id = varint(row.value, 0)?.value ?? decodeLittleInt(row.value)
+        const id = decodeLittleInt(row.value)
         if (storeName?.value && id && id > 0) storeIds.set(storeName.value, id)
       }
     }

@@ -166,7 +166,12 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
       lottery.invalidate()
       api.publish({ topic: 'bilibili-lottery-invalidated', data: {} })
     },
-    sourceChanged() {
+    sourceChanged(role?: SourceRole) {
+      if (role === 'official' || role === 'commentary') {
+        lottery.invalidateSlot(role)
+        api.publish({ topic: 'bilibili-lottery-invalidated', data: { slot: role } })
+        return
+      }
       lottery.invalidate()
       api.publish({ topic: 'bilibili-lottery-invalidated', data: {} })
     },

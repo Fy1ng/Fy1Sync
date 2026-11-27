@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CookieStore } from './cookies'
 import { containedPath, LEGACY_COOKIES_DIR, LOGIN_COOKIES_DIR, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 
@@ -272,5 +272,52 @@ describe('legacy cookies directory migration', () => {
     expect(fs.existsSync(path.join(accountRoot, LOGIN_COOKIES_DIR, 'douyu.txt'))).toBe(true)
     expect(await store.cookieHeader('douyu')).toBe('acf_uid=2002; acf_auth=sub-account-token')
     expect((await store.status()).douyu.loggedIn).toBe(true)
+  })
+
+  it('never overwrites a valid target with a newer header-only or corrupt legacy file, and retries transient EBUSY', () => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    const targetDir = path.join(root, LOGIN_COOKIES_DIR)
+    fs.mkdirSync(legacyDir, { mode: 0o700 })
+    fs.mkdirSync(targetDir, { mode: 0o700 })
+
+    const targetDouyu = path.join(targetDir, 'douyu.txt')
+    const legacyHeaderOnly = path.join(legacyDir, 'douyu.txt')
+    fs.writeFileSync(targetDouyu, netscapeCookie('douyu.com', 'acf_auth', 'valid-token'))
+    fs.writeFileSync(legacyHeaderOnly, '# Netscape HTTP Cookie File\n# Managed by Fy1Sync. Do not edit manually.\n')
+    fs.utimesSync(targetDouyu, new Date(1_700_000_000_000), new Date(1_700_000_000_000))
+    fs.utimesSync(legacyHeaderOnly, new Date(1_900_000_000_000), new Date(1_900_000_000_000))
+
+    const targetBili = path.join(targetDir, 'bilibili.txt')
+    const legacyCorrupt = path.join(legacyDir, 'bilibili.txt')
+    fs.writeFileSync(targetBili, netscapeCookie('bilibili.com', 'SESSDATA', 'valid-bili'))
+    fs.writeFileSync(legacyCorrupt, 'corrupt-binary-garbage\tnot-seven-columns\n')
+    fs.utimesSync(targetBili, new Date(1_700_000_000_000), new Date(1_700_000_000_000))
+    fs.utimesSync(legacyCorrupt, new Date(1_900_000_000_000), new Date(1_900_000_000_000))
+
+    const legacyYoutube = path.join(legacyDir, 'youtube.txt')
+    fs.writeFileSync(legacyYoutube, netscapeCookie('youtube.com', 'SAPISID', 'migrated-after-retry'))
+
+    const realRename = fs.renameSync
+    let busyOnce = true
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation((src, dst) => {
+      if (busyOnce) {
+        busyOnce = false
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return realRename(src, dst)
+    })
+
+    try {
+      const result = migrateLegacyCookieDirectory(root)
+      expect(result.migrated).toEqual(['youtube.txt'])
+      expect(result.skipped.sort()).toEqual(['bilibili.txt', 'douyu.txt'])
+      expect(result.removedLegacyDir).toBe(true)
+      expect(renameSpy).toHaveBeenCalledTimes(2)
+      expect(fs.readFileSync(targetDouyu, 'utf8')).toContain('valid-token')
+      expect(fs.readFileSync(targetBili, 'utf8')).toContain('valid-bili')
+      expect(fs.readFileSync(path.join(targetDir, 'youtube.txt'), 'utf8')).toContain('migrated-after-retry')
+    } finally {
+      renameSpy.mockRestore()
+    }
   })
 })

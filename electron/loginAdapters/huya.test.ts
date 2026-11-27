@@ -324,6 +324,27 @@ describe('Huya official iframe adapter', () => {
     expect(f.passwordSubmit).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['二维码已失效，请刷新', 'expired', undefined],
+    ['操作过于频繁，请稍后重试', 'unavailable', 'rate-limited'],
+    ['网络连接超时，请重试', 'unavailable', 'network'],
+    ['扫码登录授权已取消', 'unavailable', 'unknown'],
+  ] as const)('classifies #qr-invalid caption %s and keeps refresh working when button is available', async (caption, expectedQrStatus, expectedError) => {
+    const f = fixture()
+    const layer = f.document.querySelector<HTMLElement>('#qr-invalid')!
+    layer.style.display = ''
+    layer.querySelector('p')!.textContent = caption
+    const snapshot = f.inspect()
+    expect(snapshot.qrStatus).toBe(expectedQrStatus)
+    expect(snapshot.error).toBe(expectedError)
+    const click = vi.fn()
+    layer.querySelector('.refresh')!.addEventListener('click', click)
+    expect(await f.act({ kind: 'refresh-qr' })).toEqual({ ok: true })
+    expect(click).toHaveBeenCalledTimes(1)
+    ;(layer.querySelector('.refresh') as HTMLElement).style.display = 'none'
+    expect(await f.act({ kind: 'refresh-qr' })).toEqual({ ok: false, reason: 'not-ready' })
+  })
+
   it('initializes the parent official login component at most once without touching any form', async () => {
     const dom = new JSDOM('<a class="LoginHd--fixture">登录</a>', { url: 'https://www.huya.com/', runScripts: 'outside-only' })
     windows.push(dom)

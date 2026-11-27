@@ -114,4 +114,24 @@ describe('saved room metadata lifecycle', () => {
     expect(f.store.list()[0]!.metadata).toBeUndefined()
     expect(f.changed).not.toHaveBeenCalled()
   })
+
+  it('avoids overlapping poll chains when changed() fires during an in-flight automatic refresh and skips 1Hz idle churn', async () => {
+    const f = setup()
+    const listSpy = vi.spyOn(f.store, 'list')
+    let release!: (value: SavedRoomMetadata) => void
+    f.collect.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    f.monitor.start()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(f.collect).toHaveBeenCalledTimes(1)
+    // Calling changed() while automatic refresh is in flight must not create a second overlapping timer chain.
+    f.monitor.changed()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(f.collect).toHaveBeenCalledTimes(1)
+    release(metadata({ collectedAt: Date.now() }))
+    await vi.advanceTimersByTimeAsync(0)
+    listSpy.mockClear()
+    // Over the next 55s idle window before the 60s due time, no 1Hz polling churn runs.
+    await vi.advanceTimersByTimeAsync(55_000)
+    expect(listSpy).not.toHaveBeenCalled()
+  })
 })

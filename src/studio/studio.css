@@ -1575,6 +1575,11 @@ body,
   width: min(560px, 80%);
 }
 
+.studio .toasts:has(.error-details-panel) {
+  z-index: 45;
+  width: min(52rem, calc(100% - 32px));
+}
+
 .studio .toast {
   display: flex;
   align-items: center;
@@ -1587,6 +1592,11 @@ body,
   border-radius: 18px;
   box-shadow: 0 8px 24px rgb(0 0 0 / 40%);
   animation: pop-in 180ms var(--ease);
+}
+
+.studio .toast:has(.error-details-panel) {
+  max-width: min(52rem, calc(100vw - 32px));
+  align-items: flex-start;
 }
 
 .studio .toast > span {
