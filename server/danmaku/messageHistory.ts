@@ -50,7 +50,7 @@ export function copyHistoryMessage(raw: ChatMessage): ChatMessage | null {
   if (!raw || !roomValid(raw.room) || !textValid(raw.id, 160) || !raw.id
     || !textValid(raw.text, 2_000) || !raw.text.trim() || !textValid(raw.username, 128)
     || !Number.isSafeInteger(raw.receivedAt) || raw.receivedAt < 0 || typeof raw.system !== 'boolean'
-    || !Number.isInteger(raw.color) || raw.color < 0 || raw.color > 6
+    || !Number.isInteger(raw.color) || raw.color < 0 || raw.color > 0xffffff
     || !Number.isInteger(raw.level) || raw.level < 0 || raw.level > 1_000) return null
   const sender = normalizeDouyuSender(raw.sender)
   const gift = normalizeDouyuGift(raw.gift)

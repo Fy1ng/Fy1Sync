@@ -61,7 +61,7 @@ function bytes(fields: Fields, tag: number): Uint8Array {
 function text(fields: Fields, tag: number, max: number, fallback = ''): string {
   const value = fields.get(tag)
   if (value === undefined) return fallback
-  if (typeof value !== 'string' || value.length > max || /[\x00-\x08\x0b-\x1f\x7f]/.test(value)) throw invalid()
+  if (typeof value !== 'string' || value.length > max || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)) throw invalid()
   return value.trim()
 }
 
@@ -201,8 +201,12 @@ export function decodeHuyaFrame(data: Uint8Array, room: string, now: number, opt
       const list = batch.get(1)
       if (!Array.isArray(list) || list.length > MAX_COLLECTION) throw invalid()
       for (const item of list) {
-        if (!(item instanceof Map)) throw invalid()
-        push(int(item, 0), bytes(item, 1), int(item, 2, 0n), room, now, result, options.presenterUid)
+        try {
+          if (!(item instanceof Map)) continue
+          push(int(item, 0), bytes(item, 1), int(item, 2, 0n), room, now, result, options.presenterUid)
+        } catch {
+          // Isolate a single malformed batch entry so valid sibling messages/signals survive.
+        }
       }
     }
     return result

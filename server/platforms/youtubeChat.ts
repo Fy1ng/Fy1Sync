@@ -10,6 +10,7 @@ export type { YouTubeChatEvent, YouTubeChatIdentity, YouTubeChatMessage, YouTube
 const API = 'https://www.googleapis.com/youtube/v3/'
 const REQUEST_TIMEOUT_MS = 15_000
 const FALLBACK_POLL_INTERVAL_MS = 10_000
+const VIDEO_REVALIDATE_INTERVAL_MS = 60_000
 const MAX_RETRIES = 4
 const MAX_TIMER_MS = 2_147_483_647
 
@@ -206,6 +207,7 @@ export async function readYouTubeLiveChat(options: YouTubeChatReadOptions): Prom
     return 'failure' in result ? result : videoChat(result.value, target)
   }
 
+  let lastVideoCheckAt = now()
   publish('connecting')
   while (!signal.aborted && !video) {
     const resolved = await resolveVideo()
@@ -214,6 +216,7 @@ export async function readYouTubeLiveChat(options: YouTubeChatReadOptions): Prom
       if (!await retry(resolved)) return
     } else {
       video = resolved
+      lastVideoCheckAt = now()
     }
   }
   if (!video || signal.aborted) return
@@ -222,6 +225,7 @@ export async function readYouTubeLiveChat(options: YouTubeChatReadOptions): Prom
   const language = options.hl && /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(options.hl) ? options.hl : 'zh-CN'
   let cursor: string | undefined
   let interval = FALLBACK_POLL_INTERVAL_MS
+  let cursorResets = 0
   retries = 0
   while (!signal.aborted) {
     const result = await request('liveChat/messages', {
@@ -230,8 +234,10 @@ export async function readYouTubeLiveChat(options: YouTubeChatReadOptions): Prom
     })
     if (signal.aborted) return
     if ('failure' in result) {
-      if (result.invalidCursor && cursor && !historyGapPossible) {
+      // Allow recovering from repeated expired cursors over long broadcasts while bounding consecutive loops.
+      if (result.invalidCursor && cursor && cursorResets < MAX_RETRIES) {
         cursor = undefined
+        cursorResets++
         historyGapPossible = true
         publish('reconnecting')
         if (!await pause(interval)) return
@@ -243,13 +249,23 @@ export async function readYouTubeLiveChat(options: YouTubeChatReadOptions): Prom
     const receivedAt = now()
     const next = youtubeOpaqueId(result.value.nextPageToken)
     interval = pollInterval(result.value.pollingIntervalMillis)
-    if ((Array.isArray(result.value.items) && result.value.items.length) || result.value.activePollItem) {
+    const items = Array.isArray(result.value.items) ? result.value.items : []
+    const hasPayload = items.length > 0 || Boolean(result.value.activePollItem)
+    let latestPublishedAt = Number.NEGATIVE_INFINITY
+    for (const rawItem of items) {
+      const ts = youtubeTimestamp(youtubeRecord(youtubeRecord(rawItem).snippet).publishedAt)
+      if (ts !== undefined && ts > latestPublishedAt) latestPublishedAt = ts
+    }
+    // Revalidate videos.list periodically or on a large timestamp jump rather than on every 2-4s chat poll.
+    if (hasPayload && (receivedAt - lastVideoCheckAt >= VIDEO_REVALIDATE_INTERVAL_MS
+      || latestPublishedAt - lastVideoCheckAt >= VIDEO_REVALIDATE_INTERVAL_MS)) {
       const current = await resolveVideo()
       if (signal.aborted) return
       if ('failure' in current) {
         if (!await retry(current, interval)) return
         continue
       }
+      lastVideoCheckAt = now()
       if (current.identity.liveChatId !== video.identity.liveChatId
         || current.identity.channelId !== video.identity.channelId
         || current.broadcastStartedAt !== video.broadcastStartedAt) {
@@ -269,6 +285,7 @@ export async function readYouTubeLiveChat(options: YouTubeChatReadOptions): Prom
     }
     cursor = next
     retries = 0
+    cursorResets = 0
     if (interval > MAX_TIMER_MS) return publish('rate-limited')
     if (!await pause(interval)) return
   }

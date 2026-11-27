@@ -109,6 +109,25 @@ describe('rewritePlaylist', () => {
     expect(upstreamOf(mapUri)).toBe('https://video-weaver.ttvnw.net/v1/playlist/init.mp4')
   })
 
+  it('preserves data: and skd: URIs verbatim on EXT-X-KEY and EXT-X-SESSION-KEY without registering them', () => {
+    const registered: string[] = []
+    const input = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="data:text/plain;base64,AAAAAAAAAAAAAAAAAAAAAA=="',
+      '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://asset-key-id"',
+      '#EXTINF:2.0,',
+      'seg.ts',
+    ].join('\n')
+    const lines = rewritePlaylist(input, {
+      baseUrl: options.baseUrl,
+      register: url => { registered.push(url); return `app://app/media/${registered.length}` },
+    }).split('\n')
+    expect(lines[1]).toBe('#EXT-X-KEY:METHOD=AES-128,URI="data:text/plain;base64,AAAAAAAAAAAAAAAAAAAAAA=="')
+    expect(lines[2]).toBe('#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://asset-key-id"')
+    expect(lines[4]).toBe('app://app/media/1')
+    expect(registered).toEqual(['https://video-weaver.ttvnw.net/v1/playlist/seg.ts'])
+  })
+
   it('rewrites low-latency PART and PRELOAD-HINT URIs', () => {
     const input = [
       '#EXTM3U',

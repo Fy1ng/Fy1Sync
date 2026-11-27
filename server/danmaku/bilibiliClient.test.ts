@@ -120,3 +120,53 @@ it('aborts a pending lookup and never opens a stale socket', async () => {
   expect(signal?.aborted).toBe(true)
   expect(createSocket).not.toHaveBeenCalled()
 })
+
+it('falls back to guest uid=0 when SESSDATA is expired despite stale DedeUserID', async () => {
+  const bilibiliWeb = await import('../platforms/bilibiliWeb')
+  const { resolveBilibiliDanmaku } = await import('./bilibiliClient')
+  const idSpy = vi.spyOn(bilibiliWeb, 'readBilibiliRoomIdentity').mockResolvedValueOnce({ room: '123456', live: true })
+  const calls: Array<{ url: string; cookie?: string }> = []
+  const fetchSpy = vi.spyOn(bilibiliWeb, 'fetchBilibiliWebData').mockImplementation(async (url, options) => {
+    const cookie = await options?.cookieHeader?.(url)
+    calls.push({ url, cookie })
+    if (url.includes('/nav')) {
+      return { isLogin: false, wbi_img: { img_url: `https://i0.hdslb.com/${'a'.repeat(32)}.png`, sub_url: `https://i0.hdslb.com/${'b'.repeat(32)}.png` } }
+    }
+    if (url.includes('getDanmuInfo')) {
+      return { token: 'guest-token', host_list: [{ host: 'broadcastlv.chat.bilibili.com', wss_port: 2245 }] }
+    }
+    throw new Error('Unexpected URL: ' + url)
+  })
+  try {
+    const resolved = await resolveBilibiliDanmaku('6', async () => 'SESSDATA=expired-session; DedeUserID=42; buvid3=visitor-buvid')
+    expect(resolved.uid).toBe(0)
+    expect(resolved.buvid).toBe('visitor-buvid')
+    const danmuCall = calls.find(call => call.url.includes('getDanmuInfo'))
+    expect(danmuCall?.cookie).toBe('buvid3=visitor-buvid')
+  } finally {
+    idSpy.mockRestore()
+    fetchSpy.mockRestore()
+  }
+})
+
+it('switches to uid=0 on reconnect when authenticated WS op=8 rejects a stale uid', async () => {
+  vi.useFakeTimers()
+  const sockets: Array<ReturnType<typeof fakeSocket>> = []
+  const resolveRoom = vi.fn(async () => ({ room: bilibiliReplayRoom, token: 'tok', uid: 42, buvid: 'visitor', endpoint: 'wss://x.chat.bilibili.com/sub' }))
+  const client = new BilibiliDanmakuClient('6', { onMessage: vi.fn(), onState: vi.fn() }, {
+    resolveRoom,
+    createSocket: () => { const s = fakeSocket(); sockets.push(s); return s.socket },
+    now: () => bilibiliReplayAt,
+  })
+  client.connect()
+  await vi.advanceTimersByTimeAsync(0)
+  sockets[0]!.emit('open')
+  const firstAuth = JSON.parse(Buffer.from(vi.mocked(sockets[0]!.socket.send).mock.calls[0]![0] as Uint8Array).subarray(16).toString())
+  expect(firstAuth.uid).toBe(42)
+  sockets[0]!.emit('message', { data: bilibiliPacket(8, JSON.stringify({ code: -101 })) })
+  await vi.advanceTimersByTimeAsync(2_000)
+  sockets[1]!.emit('open')
+  const secondAuth = JSON.parse(Buffer.from(vi.mocked(sockets[1]!.socket.send).mock.calls[0]![0] as Uint8Array).subarray(16).toString())
+  expect(secondAuth.uid).toBe(0)
+  client.close()
+})

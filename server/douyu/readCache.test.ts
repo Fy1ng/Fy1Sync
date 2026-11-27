@@ -121,4 +121,18 @@ describe('short-lived Douyu read cache', () => {
     expect(await cache.read('inventory', 'a', '100', false, load)).toEqual({ revision: 2 })
     expect(load).not.toHaveBeenCalled()
   })
+
+  it('coalesces concurrent non-refresh reads into one in-flight load with detached clones', async () => {
+    const cache = new DouyuReadCache(), pending = deferred<{ items: number[] }>()
+    const load = vi.fn(() => pending.promise)
+    const first = cache.read('inventory', 'a', '100', false, load)
+    const second = cache.read('inventory', 'a', '100', false, load)
+    expect(load).toHaveBeenCalledTimes(1)
+    pending.resolve({ items: [1, 2] })
+    const [a, b] = await Promise.all([first, second])
+    expect(a).toEqual({ items: [1, 2] })
+    expect(b).toEqual({ items: [1, 2] })
+    a.items.push(3)
+    expect(b.items).toEqual([1, 2])
+  })
 })

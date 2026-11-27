@@ -52,8 +52,9 @@ function sdkChoices(stream: JsonRecord): Choice[] {
     if (!KEY.test(id) || EXCLUDED.has(id.toLowerCase())) return []
     const main = asRecord(asRecord(raw).main)
     const params = jsonRecord(main.sdk_params)
-    const codec = [main.vcodec, params.vcodec, params.VCodec, params.video_codec, params.VideoCodec].find(value => typeof value === 'string')
-    if (typeof codec === 'string' && !/^(?:h264|avc|avc1(?:\.[a-f0-9]+)?)$/i.test(codec)) return []
+    const codec = [main.vcodec, params.vcodec, params.VCodec, params.video_codec, params.VideoCodec]
+      .find(value => typeof value === 'string' && value.trim() !== '' && value !== '$undefined')
+    if (typeof codec === 'string' && !/^(?:h264|avc|avc1(?:\.[a-f0-9]+)?)$/i.test(codec.trim())) return []
     const flv = mediaUrl(main.flv, 'flv'), hls = mediaUrl(main.hls, 'hls')
     if (!flv && !hls) return []
     const item = descriptions.get(id) ?? {}
@@ -87,7 +88,7 @@ function choicesFor(data: DouyinRoomData): Choice[] {
   }).sort((a, b) => b.rank - a.rank || a.id.localeCompare(b.id))
 }
 
-function fromRoom(data: DouyinRoomData, quality?: string): ResolveResult {
+function fromRoom(data: DouyinRoomData, deps: ResolverDeps, quality?: string): ResolveResult {
   if (data.status === 4 || data.status === '4') return failure('not-live', '抖音直播间当前未开播', '请等待主播开播后重新载入')
   if (data.status !== 2 && data.status !== '2') return failure('upstream-error', '无法确认抖音直播间的开播状态', RETRY_HINT)
   const choices = choicesFor(data)
@@ -98,7 +99,7 @@ function fromRoom(data: DouyinRoomData, quality?: string): ResolveResult {
   if (!channel) return failure('upstream-error', '无法确认抖音直播间身份', RETRY_HINT)
   return { ok: true, stream: {
     platform: 'douyin', channel, sourceRoom: data.roomId ?? channel,
-    url: selected.flv ?? selected.hls!, kind: selected.flv ? 'progressive' : 'hls',
+    url: deps.proxify(selected.flv ?? selected.hls!), kind: selected.flv ? 'progressive' : 'hls',
     requiresProxy: true, headers: { ...HEADERS },
     label: `抖音 / ${cleanText(data.title, 160) || channel}`,
     qualities: choices.map(({ id, label, height, fps }) => ({ id, label, ...(height ? { height } : {}), ...(fps ? { fps } : {}) })),
@@ -167,17 +168,17 @@ export async function resolveDouyin(input: string, deps: ResolverDeps): Promise<
         target = parseDouyinInput(page.finalUrl)
         if (!target || target.kind !== 'room' || target.room !== request.room) return failure('upstream-error', '无法确认分享链接对应的当前直播间', RETRY_HINT)
         data = parseDouyinPage(page.text, target.room)
-      } else return fromRoom(data, deps.quality)
+      } else return fromRoom(data, deps, deps.quality)
     }
     let pageFailure: Extract<ResolveResult, { ok: false }> | undefined
     if (data) {
-      const result = fromRoom(data, deps.quality)
+      const result = fromRoom(data, deps, deps.quality)
       if (result.ok || result.failure.code !== 'needs-manual-url') return result
       pageFailure = result
     }
     if (target.kind === 'room') {
       const api = await apiRoom(target.room, page, deps)
-      if (api) return fromRoom(api, deps.quality)
+      if (api) return fromRoom(api, deps, deps.quality)
     }
     return pageFailure ?? failure('restricted', '抖音未返回可用的公开直播信息，可能需要验证或暂时限制匿名访问', RETRY_HINT)
   } catch (error) {

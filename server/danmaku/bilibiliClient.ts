@@ -49,13 +49,21 @@ export async function resolveBilibiliDanmaku(room: string, cookieHeader?: Bilibi
   const buvid = knownVisitor ?? fingerprint?.b_3
   if (typeof buvid !== 'string' || !/^[a-zA-Z0-9-]{1,128}$/.test(buvid)) throw new Error('无法获取哔哩哔哩访客标识')
   if (!knownVisitor) cookie += `${cookie ? '; ' : ''}buvid3=${buvid}`
-  const nav = await fetchBilibiliWebData('https://api.bilibili.com/x/web-interface/nav', { signal, allowAnonymousNav: true })
+  const nav = await fetchBilibiliWebData('https://api.bilibili.com/x/web-interface/nav', {
+    signal,
+    allowAnonymousNav: true,
+    ...(cookie ? { cookieHeader: async () => cookie } : {}),
+  })
   const keys = bilibiliObject(nav.wbi_img)
   const seed = [keys.img_url, keys.sub_url].map(url => typeof url === 'string' ? url.split('/').pop()!.split('.')[0] : '').join('')
   if (!/^[0-9a-f]{64}$/i.test(seed)) throw new Error('无法获取哔哩哔哩弹幕签名')
   const key = MIXIN.map(index => seed[index]).join('').slice(0, 32)
   const query = signBilibili({ id: identity.room, type: '0', web_location: '444.8', wts: String(Math.floor(Date.now() / 1000)) }, key)
-  const info = await fetchBilibiliWebData(`${DANMAKU_INFO}?${query}`, { signal, cookieHeader: async () => cookie })
+  // If SESSDATA is absent or expired, nav.isLogin is not true: request a guest token and handshake with uid: 0
+  // so a stale DedeUserID cookie never triggers an endless auth-rejection reconnect loop.
+  const authenticated = nav.isLogin === true
+  const danmuCookie = authenticated ? cookie : `buvid3=${buvid}`
+  const info = await fetchBilibiliWebData(`${DANMAKU_INFO}?${query}`, { signal, cookieHeader: async () => danmuCookie })
   const hosts = Array.isArray(info.host_list) ? info.host_list : []
   const endpoint = hosts.map(raw => {
     const host = bilibiliObject(raw)
@@ -63,7 +71,9 @@ export async function resolveBilibiliDanmaku(room: string, cookieHeader?: Bilibi
       ? `wss://${host.host}:${host.wss_port}/sub` : ''
   }).filter(isBilibiliDanmakuEndpoint).sort((first, second) => Number(new URL(first).port !== '') - Number(new URL(second).port !== ''))[0]
   if (!endpoint || typeof info.token !== 'string' || !info.token || info.token.length > 8192) throw new Error('无法获取哔哩哔哩弹幕服务器')
-  const user = Number(bilibiliId(/(?:^|;\s*)DedeUserID=(\d+)/.exec(cookie)?.[1]) ?? 0)
+  const user = authenticated
+    ? Number(bilibiliId(nav.mid) ?? bilibiliId(/(?:^|;\s*)DedeUserID=(\d+)/.exec(cookie)?.[1]) ?? 0)
+    : 0
   return { room: identity.room, token: info.token, endpoint, uid: Number.isSafeInteger(user) ? user : 0, buvid }
 }
 
@@ -111,6 +121,7 @@ export class BilibiliDanmakuClient {
   private heartbeat?: ReturnType<typeof setInterval>
   private watchdog?: ReturnType<typeof setTimeout>
   private attempts = 0
+  private forceGuestUid = false
   private readonly seen = new Set<string>()
   private readonly removed = new Set<string>()
   state: DanmakuState = 'idle'
@@ -123,11 +134,14 @@ export class BilibiliDanmakuClient {
     const session = new AbortController()
     this.session = session
     this.mark('connecting')
+    if (session.signal.aborted) return
     this.watchdog = setTimeout(() => this.reconnect(), 30_000)
-    const resolve = this.deps.resolveRoom ?? ((room: string, signal: AbortSignal) => resolveBilibiliDanmaku(room, this.deps.cookieHeader, signal))
+    const cookieHeader = this.forceGuestUid ? undefined : this.deps.cookieHeader
+    const resolve = this.deps.resolveRoom ?? ((room: string, signal: AbortSignal) => resolveBilibiliDanmaku(room, cookieHeader, signal))
     void Promise.resolve().then(() => resolve(this.room, session.signal)).then(meta => {
       if (session.signal.aborted) return
       if (!bilibiliRoomNumber(meta.room) || !isBilibiliDanmakuEndpoint(meta.endpoint)) throw new Error('哔哩哔哩弹幕地址无效')
+      const handshakeUid = this.forceGuestUid ? 0 : meta.uid
       const socket = this.deps.createSocket(meta.endpoint)
       this.socket = socket
       socket.binaryType = 'arraybuffer'
@@ -135,7 +149,7 @@ export class BilibiliDanmakuClient {
       socket.addEventListener('open', () => {
         if (session.signal.aborted) return
         this.send(socket, 7, JSON.stringify({
-          uid: meta.uid, roomid: Number(meta.room), protover: 3, platform: 'web', type: 2, key: meta.token,
+          uid: handshakeUid, roomid: Number(meta.room), protover: 3, platform: 'web', type: 2, key: meta.token,
           buvid: meta.buvid, support_ack: true, queue_uuid: randomUUID().slice(0, 8), scene: '',
         }))
       })
@@ -150,7 +164,11 @@ export class BilibiliDanmakuClient {
             if (session.signal.aborted) return
             try {
               if (op === 8 && this.state === 'connecting') {
-                if (JSON.parse(body.toString()).code !== 0) { this.reconnect(); return }
+                if (JSON.parse(body.toString()).code !== 0) {
+                  if (handshakeUid !== 0) this.forceGuestUid = true
+                  this.reconnect()
+                  return
+                }
                 this.attempts = 0
                 this.mark('connected')
                 if (session.signal.aborted) return
@@ -180,6 +198,7 @@ export class BilibiliDanmakuClient {
     this.seen.clear()
     this.removed.clear()
     this.attempts = 0
+    this.forceGuestUid = false
     this.mark('closed')
   }
 

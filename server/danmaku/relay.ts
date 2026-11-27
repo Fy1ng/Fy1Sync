@@ -21,6 +21,7 @@ import { danmakuRoom, type ChatMessage, type DanmakuClient, type DanmakuClientDe
 const IDLE_CLOSE_MS = 10_000
 /** Bound the replay buffer; danmaku is worthless once it is minutes old. */
 const REPLAY_LIMIT = 50
+const SUPER_CHAT_LIMIT = 200
 export const MAX_ROOMS = 64
 export type RawDanmakuEvent = { platform: DanmakuPlatform } & ({ type: 'message'; message: ChatMessage }
   | { type: 'signal'; signal: RoomSignal }
@@ -49,6 +50,7 @@ type Room = {
   idleTimer: unknown
   huyaOnTv?: HuyaOnTvSnapshot
   bilibiliObserved: BilibiliChatMessage[]
+  bilibiliSuperChats: BilibiliChatMessage[]
   bilibiliTruncated: boolean
   removedSuperChats: Set<string>
 }
@@ -94,8 +96,12 @@ export class DanmakuRelay {
   bilibiliRoomInsights(roomId: string) {
     const room = this.rooms.get(roomId)
     const now = Date.now()
-    const messages = room?.bilibiliObserved ?? []
-    const receivedLastMinute = messages.filter(message => message.receivedAt >= now - 60_000 && !message.system && !message.superChat && !message.bilibiliGift).length
+    const observed = room?.bilibiliObserved ?? []
+    const seenIds = new Set(observed.map(message => message.id))
+    const preservedSuperChats = (room?.bilibiliSuperChats ?? []).filter(message =>
+      !seenIds.has(message.id) && (!message.superChat || !room?.removedSuperChats.has(message.superChat.id)))
+    const messages = preservedSuperChats.length ? [...preservedSuperChats, ...observed] : observed
+    const receivedLastMinute = observed.filter(message => message.receivedAt >= now - 60_000 && !message.system && !message.superChat && !message.bilibiliGift).length
     return summarizeBilibiliRoom({ room: roomId, messages, rate: { receivedLastMinute }, capacity: REPLAY_LIMIT,
       truncated: room?.bilibiliTruncated ?? false, checkedAt: now }, this.bilibiliMetrics.read(roomId))
   }
@@ -162,6 +168,7 @@ export class DanmakuRelay {
       if (!room.key.startsWith(`${platform}:`)) continue
       room.recent = []
       room.bilibiliObserved = []
+      room.bilibiliSuperChats = []
       room.bilibiliTruncated = false
       room.client.close()
       if (room.subscribers.size > 0) room.client.connect()
@@ -187,6 +194,7 @@ export class DanmakuRelay {
       state: 'connecting',
       idleTimer: null,
       bilibiliObserved: [],
+      bilibiliSuperChats: [],
       bilibiliTruncated: false,
       removedSuperChats: new Set(),
       client: null as unknown as DanmakuClient,
@@ -203,7 +211,14 @@ export class DanmakuRelay {
       },
       onObservedMessage: message => {
         if (identity.platform === 'bilibili' && message.platform === 'bilibili' && message.room === identity.external) {
-          room.bilibiliObserved.push(message as BilibiliChatMessage)
+          const bilibiliMessage = message as BilibiliChatMessage
+          if (bilibiliMessage.superChat && !room.removedSuperChats.has(bilibiliMessage.superChat.id)) {
+            if (!room.bilibiliSuperChats.some(existing => existing.superChat?.id === bilibiliMessage.superChat?.id)) {
+              room.bilibiliSuperChats.push(bilibiliMessage)
+              if (room.bilibiliSuperChats.length > SUPER_CHAT_LIMIT) room.bilibiliSuperChats.shift()
+            }
+          }
+          room.bilibiliObserved.push(bilibiliMessage)
           if (room.bilibiliObserved.length > REPLAY_LIMIT) { room.bilibiliObserved.shift(); room.bilibiliTruncated = true }
         }
         this.observeRaw({ platform: identity.platform, type: 'message', message: normalize(message) })
@@ -216,6 +231,8 @@ export class DanmakuRelay {
             for (const id of signal.ids) room.removedSuperChats.add(id)
             while (room.removedSuperChats.size > 512) room.removedSuperChats.delete(room.removedSuperChats.values().next().value!)
             room.recent = room.recent.filter(message => !message.superChat || !room.removedSuperChats.has(message.superChat.id))
+            room.bilibiliObserved = room.bilibiliObserved.filter(message => !message.superChat || !room.removedSuperChats.has(message.superChat.id))
+            room.bilibiliSuperChats = room.bilibiliSuperChats.filter(message => !message.superChat || !room.removedSuperChats.has(message.superChat.id))
           } else this.bilibiliMetrics.observe(signal)
         }
         this.observeRaw({ platform: identity.platform, type: 'signal', signal })

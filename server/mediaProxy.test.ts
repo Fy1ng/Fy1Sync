@@ -398,4 +398,51 @@ describe('media fetch and HLS', () => {
     expect(abortCalls).toBe(1)
     await aborting.registry.dispose()
   })
+
+  it('preserves data: and skd: key URIs in MediaRegistry without failing with 502', async () => {
+    const source = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="data:text/plain;base64,AAAAAAAAAAAAAAAAAAAAAA=="',
+      '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay-key"',
+      '#EXTINF:4,',
+      'seg.ts',
+    ].join('\n')
+    const f = fixture(source)
+    const response = await f.registry.handle(request(f.url))
+    expect(response.status).toBe(200)
+    const text = await response.text()
+    expect(text).toContain('URI="data:text/plain;base64,AAAAAAAAAAAAAAAAAAAAAA=="')
+    expect(text).toContain('URI="skd://fairplay-key"')
+    expect(text.match(/app:\/\/app\/media\//g)).toHaveLength(1)
+    await f.registry.dispose()
+  })
+
+  it('handles a single oversized playlist exceeding maxResources without crashing halfway', async () => {
+    const segments = Array.from({ length: 10 }, (_, index) => `#EXTINF:2,\nseg-${index}.ts`).join('\n')
+    const f = fixture(`#EXTM3U\n${segments}\n`, { maxResources: 4 })
+    const response = await f.registry.handle(request(f.url))
+    expect(response.status).toBe(200)
+    const text = await response.text()
+    const caps = text.match(/app:\/\/app\/media\/[0-9a-f-]{36}/g) ?? []
+    expect(caps).toHaveLength(10)
+    await f.registry.dispose()
+  })
+
+  it('immediately cancels upstream reader on downstream disconnect even without an active pull', async () => {
+    let upstreamCancelled = false
+    const f = fixture(PLAYLIST, {
+      fetchImpl: (async () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array([1, 2, 3])) },
+        cancel() { upstreamCancelled = true },
+      }), { headers: { 'content-type': 'video/mp4' } })) as typeof fetch,
+    })
+    const controller = new AbortController()
+    const url = f.registry.register('https://video-weaver.ttvnw.net/live.mp4')
+    const response = await f.registry.handle(new Request(url, { signal: controller.signal }))
+    expect(response.status).toBe(200)
+    // Abort downstream before ever reading/pulling the response body.
+    controller.abort()
+    await vi.waitFor(() => expect(upstreamCancelled).toBe(true))
+    await f.registry.dispose()
+  })
 })

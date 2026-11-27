@@ -175,4 +175,37 @@ describe('Douyin stream resolution', () => {
     expect((await resolveDouyin('https://live.douyin.com.evil.invalid/100', deps())).ok).toBe(false)
     expect(d.fetchText).not.toHaveBeenCalled()
   })
+
+  it('maps RSC $undefined codec fields cleanly and wraps stream URLs via deps.proxify', async () => {
+    const proxify = vi.fn((url: string) => `http://127.0.0.1:43210/media?u=${encodeURIComponent(url)}`)
+    const room = {
+      id_str: '9000000000000000001',
+      status: 2,
+      title: '$undefined',
+      stream_url: {
+        live_core_sdk_data: {
+          pull_data: {
+            options: { qualities: [{ sdk_key: 'origin', name: '原画' }] },
+            stream_data: JSON.stringify({
+              data: {
+                origin: {
+                  main: {
+                    hls: 'https://pull-hls-l11.douyincdn.com/stage/stream-7777777.m3u8',
+                    sdk_params: JSON.stringify({ VCodec: '$undefined' }),
+                  },
+                },
+              },
+            }),
+          },
+        },
+      },
+    }
+    const flight = `0:["$","div",null,${JSON.stringify({ state: { roomStore: { roomInfo: { web_rid: '100', roomId: '9000000000000000001', room } } } })}]\n`
+    const html = `<script>self.__pace_f.push(${JSON.stringify([1, flight])});</script>`
+    const result = await resolveDouyin('100', deps({ fetchText: async () => html, proxify }))
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(proxify).toHaveBeenCalledWith('https://pull-hls-l11.douyincdn.com/stage/stream-7777777.m3u8')
+    expect(result.stream.url).toBe(`http://127.0.0.1:43210/media?u=${encodeURIComponent('https://pull-hls-l11.douyincdn.com/stage/stream-7777777.m3u8')}`)
+  })
 })

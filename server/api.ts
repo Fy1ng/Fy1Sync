@@ -535,7 +535,7 @@ export function createResolverDeps(proxy: ProxyConfig, registerMedia: (url: stri
   let playlistAccess: MediaAccess | undefined
   const request = async (url: string, init?: RequestInit, mode: 'text' | 'binary' | 'page' = 'text') => {
     try {
-      const signal = timeoutSignal(network?.media?.requestTimeoutMs ?? proxy.requestTimeoutMs, network?.signal)
+      const signal = timeoutSignal(proxy.requestTimeoutMs, network?.signal)
       const { response, finalUrl } = await safeFetch(url, { ...proxy, enabled: true }, {
         method: init?.method ?? 'GET',
         headers: { accept: 'application/json, text/plain, */*', ...(init?.headers as Record<string, string> | undefined) },
@@ -563,7 +563,7 @@ export function createResolverDeps(proxy: ProxyConfig, registerMedia: (url: stri
     fetchPage: async (url: string, init?: RequestInit) => await request(url, init, 'page') as import('./platforms/types').PlatformPage,
     fetchPlaylist: async (url: string) => {
       const signal = timeoutSignal(network?.media?.requestTimeoutMs ?? proxy.requestTimeoutMs, network?.signal)
-      playlistAccess = mediaEntry(url)
+      playlistAccess = mediaChild(mediaEntry(url))
       const { response, finalUrl } = await safeFetch(url, mediaRequestPolicy(proxy), { signal, fetchImpl, network, mediaAccess: playlistAccess })
       if (!response.ok) { await response.body?.cancel(); throw new StreamFailureError(httpFailure(response.status)) }
       return { text: await readPlatformText(response, signal), finalUrl: finalUrl.href }

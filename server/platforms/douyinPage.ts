@@ -32,7 +32,9 @@ class Models {
   value(raw: unknown): unknown {
     const seen = new Set<string>()
     let result = raw
-    while (typeof result === 'string' && /^\$[a-f0-9]{1,8}$/i.test(result)) {
+    while (typeof result === 'string') {
+      if (result === '$undefined') return undefined
+      if (!/^\$[a-f0-9]{1,8}$/i.test(result)) break
       const id = result.slice(1)
       if (!this.rows.has(id) || seen.has(id) || seen.size >= MAX_DEPTH) return undefined
       seen.add(id)

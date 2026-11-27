@@ -37,13 +37,15 @@ function isTwitchAdDateRange(attrs: ReadonlyMap<string, string>): boolean {
 }
 
 function parseDurationSeconds(attrs: ReadonlyMap<string, string>): number | null {
+  let explicitZero = false
   for (const key of ['DURATION', 'X-TV-TWITCH-AD-POD-FILLED-DURATION', 'PLANNED-DURATION']) {
     const raw = attrs.get(key)
     if (raw === undefined) continue
     const value = Number(raw)
     if (Number.isFinite(value) && value > 0 && value <= 600) return value
+    if (value === 0) explicitZero = true
   }
-  return null
+  return explicitZero ? 0 : null
 }
 
 function isAdSegmentTitle(title: string): boolean {
@@ -80,8 +82,12 @@ export function detectTwitchCommercialBreak(body: string): boolean | null {
         const startMs = startRaw ? Date.parse(startRaw) : Number.NaN
         const endDateMs = endRaw ? Date.parse(endRaw) : Number.NaN
         const durationSec = parseDurationSeconds(attrs)
+        const hasExplicitEnd = Number.isFinite(startMs) && Number.isFinite(endDateMs) && endDateMs > startMs
+        // Zero-duration markers such as `twitch-ad-quartile` beacons (DURATION=0) are instantaneous telemetry,
+        // never an open-ended commercial break.
+        if (durationSec === 0 && !hasExplicitEnd) continue
         if (Number.isFinite(startMs)) {
-          const endMs = Number.isFinite(endDateMs) && endDateMs > startMs
+          const endMs = hasExplicitEnd
             ? endDateMs
             : durationSec !== null ? startMs + durationSec * 1000 : null
           adRanges.push({ startMs, endMs })

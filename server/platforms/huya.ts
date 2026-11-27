@@ -77,8 +77,38 @@ function uid(value: unknown): bigint | null {
   return parsed <= 0xffff_ffff_ffff_ffffn ? parsed : null
 }
 
+/** Decode basic HTML entities on already-parsed strings, never before JSON.parse. */
+export function decodeHuyaHtmlEntities(value: string): string {
+  return value
+    .replace(/&quot;|&#34;|&#x22;/gi, '"')
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&')
+}
+
+/**
+ * Parse a bounded JSON literal from Huya HTML without corrupting quoted titles.
+ * Try the untouched raw page first (valid <script> JSON where titles may contain `&quot;`);
+ * fall back to HTML-unescaped parsing only when the outer JSON delimiters themselves are HTML-escaped.
+ */
+export function parseHuyaJson(rawPage: string, marker: RegExp, max: number): unknown {
+  const direct = jsonAfter(rawPage, marker, max)
+  if (direct !== undefined) return direct
+  const match = marker.exec(rawPage)
+  if (!match) return undefined
+  const tail = rawPage.slice(match.index + match[0].length, match.index + match[0].length + max * 2)
+  if (!/^\s*(?:\{|\[)\s*(?:&quot;|&#34;|&#x22;)/i.test(tail)) return undefined
+  const unescaped = rawPage.slice(match.index, match.index + match[0].length + max * 2)
+    .replace(/&quot;|&#34;|&#x22;/gi, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+  return jsonAfter(unescaped, marker, max)
+}
+
 function replayTitle(value: unknown): boolean {
-  const title = Array.from(text(value, 1024).trim())
+  const title = Array.from(decodeHuyaHtmlEntities(text(value, 1024)).trim())
   return /回放|重播/.test(title.slice(0, 3).join('')) || /回放|重播/.test(title.slice(-3).join(''))
 }
 
@@ -114,17 +144,16 @@ export type HuyaLiveSummary = { room: string; nickname: string; title: string }
 export function parseHuyaLiveSummary(rawPage: string, inputRoom: string): HuyaLiveSummary | null {
   if (typeof rawPage !== 'string' || rawPage.length > MAX_PAGE) return null
   if (rawPage.includes('找不到这个主播') || /正在整改中|房间已被封禁|主播已被封禁/.test(rawPage)) return null
-  const page = rawPage.replace(/&quot;|&#34;|&#x22;/gi, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-  const room = record(jsonAfter(page, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
+  const room = record(parseHuyaJson(rawPage, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
   if (room.state !== 'ON' || room.isReplay === true || replayTitle(room.introduction)) return null
   const canonical = roomId(room.profileRoom) ?? (/^[1-9]\d{0,15}$/.test(inputRoom) ? inputRoom : null)
   if (!canonical) return null
-  const stream = record(jsonAfter(page, /\bstream\s*:\s*/, 1_048_576))
+  const stream = record(parseHuyaJson(rawPage, /\bstream\s*:\s*/, 1_048_576))
   const data = Array.isArray(stream.data) && stream.data.length <= 100 ? record(stream.data[0]) : {}
   const live = record(data.gameLiveInfo)
   if (replayTitle(live.introduction) || replayTitle(live.roomName)) return null
-  const nickname = (text(live.nick, 120) || text(room.nick, 120)).trim()
-  const title = (text(live.introduction, 300) || text(room.introduction, 300) || text(live.roomName, 300)).trim()
+  const nickname = decodeHuyaHtmlEntities(text(live.nick, 120) || text(room.nick, 120)).trim()
+  const title = decodeHuyaHtmlEntities(text(live.introduction, 300) || text(room.introduction, 300) || text(live.roomName, 300)).trim()
   return { room: canonical, nickname, title }
 }
 
@@ -133,13 +162,12 @@ export function parseHuyaPage(rawPage: string, inputRoom: string): PageResult {
   if (typeof rawPage !== 'string' || rawPage.length > MAX_PAGE) return failure('upstream-error', '虎牙房间页面过大或格式无效', MANUAL_URL_HINT)
   if (rawPage.includes('找不到这个主播')) return failure('room-not-found', '虎牙房间不存在', '请检查房间号或复制主播的房间链接')
   if (/正在整改中|房间已被封禁|主播已被封禁/.test(rawPage)) return { ok: false, failure: { code: 'restricted', reason: 'room-banned', message: '虎牙房间正在整改或受到访问限制', hint: '请在虎牙官网确认房间状态后重试' } }
-  const page = rawPage.replace(/&quot;|&#34;|&#x22;/gi, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-  const room = record(jsonAfter(page, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
+  const room = record(parseHuyaJson(rawPage, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
   if (room.state !== 'ON' && room.state !== 'OFF' && room.state !== 'REPLAY') return failure('upstream-error', '无法读取虎牙开播状态', MANUAL_URL_HINT)
   if (room.state === 'OFF' || room.state === 'REPLAY' || room.isReplay === true || replayTitle(room.introduction)) return failure('not-live', '虎牙房间未开播或正在播放回放', '请等待主播开播后重新载入')
   const canonical = roomId(room.profileRoom) ?? (/^[1-9]\d{0,15}$/.test(inputRoom) ? inputRoom : null)
   if (!canonical) return failure('room-not-found', '无法确认虎牙直播间', '请复制虎牙官网的数字房间链接后重试')
-  const stream = record(jsonAfter(page, /\bstream\s*:\s*/, 1_048_576))
+  const stream = record(parseHuyaJson(rawPage, /\bstream\s*:\s*/, 1_048_576))
   const data = Array.isArray(stream.data) && stream.data.length <= 100 ? record(stream.data[0]) : {}
   const live = record(data.gameLiveInfo)
   if (replayTitle(live.introduction) || replayTitle(live.roomName)) return failure('not-live', '虎牙房间当前正在播放回放或重播', '请切换到正在直播的房间')
@@ -243,7 +271,8 @@ async function fallback(room: string, qualities: QualityOption[], deps: Resolver
 export async function resolveHuya(input: string, deps: ResolverDeps): Promise<ResolveResult> {
   const inputRoom = parseHuyaRoom(input)
   if (!inputRoom) return failure('unsupported-url', '无法识别虎牙房间号', '支持 huya.com/数字或字符串房间号，也可选择虎牙后输入房间号')
-  if (deps.quality !== undefined && (!/^\d{1,7}$/.test(deps.quality) || Number(deps.quality) > 1_000_000)) return failure('unsupported-url', '所选画质无效', '请从清晰度菜单重新选择')
+  const requestedQuality = deps.quality === 'auto' ? undefined : deps.quality
+  if (requestedQuality !== undefined && (!/^\d{1,7}$/.test(requestedQuality) || Number(requestedQuality) > 1_000_000)) return failure('unsupported-url', '所选画质无效', '请从清晰度菜单重新选择')
   let page: PageResult
   try {
     const readRoomPage = async (room: string) => {
@@ -255,7 +284,7 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
     if (page.ok && !/^\d+$/.test(inputRoom)) page = parseHuyaPage(await readRoomPage(page.room), page.room)
   } catch (error) { if (error instanceof StreamFailureError) throw error; return failure('upstream-error', '请求虎牙房间页面失败', MANUAL_URL_HINT, error) }
   if (!page.ok) return page
-  const quality = deps.quality ?? page.qualities[0]?.id ?? '0'
+  const quality = requestedQuality ?? page.qualities[0]?.id ?? '0'
   if (page.qualities.length && !page.qualities.some(option => option.id === quality)) return failure('unsupported-url', '虎牙当前不提供所选画质', '请重新载入并选择可用画质')
   const lineCount = page.lines.length
   const startOffset = lineCount > 0 && typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0

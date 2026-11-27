@@ -77,6 +77,7 @@ export class DouyuDanmakuClient {
     if (this.reconnect !== null) { this.clearTimer(this.reconnect); this.reconnect = null }
     this.closedByUser = false
     this.setState('connecting')
+    if (this.closedByUser) return
     let socket: WebSocketLike
     try {
       socket = this.createSocket(DANMAKU_ENDPOINT)
@@ -127,8 +128,12 @@ export class DouyuDanmakuClient {
     const chunk = toBuffer(data)
     if (!chunk) return
     this.buffer = this.buffer.byteLength === 0 ? chunk : Buffer.concat([this.buffer, chunk])
-    const { payloads, rest } = decodeFrames(this.buffer)
+    const { payloads, rest, invalid } = decodeFrames(this.buffer)
     this.buffer = rest
+    if (invalid) {
+      this.scheduleReconnect('斗鱼弹幕数据帧异常，正在重新连接')
+      return
+    }
     for (const payload of payloads) {
       if (this.socket !== socket || this.closedByUser) return
       const parsed = parseStt(payload)
@@ -238,8 +243,10 @@ export class DouyuDanmakuClient {
     this.attempts = Math.min(this.attempts + 1, 6)
     const delay = Math.min(RECONNECT_BASE_MS * 2 ** (this.attempts - 1), RECONNECT_MAX_MS)
     this.setState('reconnecting', detail)
+    if (this.closedByUser) return
     this.reconnect = this.setTimer(() => {
       this.reconnect = null
+      if (this.closedByUser) return
       this.connect()
     }, delay)
   }

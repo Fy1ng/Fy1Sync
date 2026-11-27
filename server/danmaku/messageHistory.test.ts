@@ -58,4 +58,12 @@ describe('bounded raw reception history', () => {
     for (const uid of ['42?next=evil', 'http://evil', '042', '0']) expect(() => doseeingHistoryUrl(uid)).toThrow()
     expect(history.observe(chat('a', { receivedAt: Infinity }))).toBe(false)
   })
+
+  it('retains high-tier colored danmaku with color > 6 up to 24-bit RGB', () => {
+    const history = new MessageHistory({ now: () => 1_000 })
+    expect(history.observe(chat('noble', { color: 7 }))).toBe(true)
+    expect(history.observe(chat('rgb', { color: 0xff33aa }))).toBe(true)
+    expect(history.search().items.map(item => item.color)).toEqual([0xff33aa, 7])
+    expect(history.observe(chat('overflow', { color: 0x1000000 }))).toBe(false)
+  })
 })

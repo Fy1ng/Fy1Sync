@@ -5,7 +5,10 @@ export function sensitiveHeader(name: string): boolean {
 }
 
 export function withoutSourceCredentials(headers?: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => !sensitiveHeader(name) && name.toLowerCase() !== 'host'))
+  return Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => {
+    const lower = name.toLowerCase()
+    return !sensitiveHeader(name) && lower !== 'host' && lower !== 'referer' && lower !== 'origin'
+  }))
 }
 
 export function mediaUrlCredentials(raw: string, headers?: Record<string, string>): { url: URL; headers: Record<string, string> } {

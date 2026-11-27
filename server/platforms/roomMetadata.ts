@@ -9,7 +9,7 @@ import { networkContext } from '../networkPolicy'
 import { MAX_PLATFORM_RESPONSE_BYTES, readPlatformText } from '../platformResponse'
 import { parseDouyuRoom, type ResolveDouyuRoom } from './douyuRoom'
 import { parseBilibiliRoom } from './bilibili'
-import { jsonAfter, parseHuyaRoom } from './huya'
+import { decodeHuyaHtmlEntities, parseHuyaJson, parseHuyaRoom } from './huya'
 import { parseTwitchChannel } from './twitch'
 import { parseYouTubeUrl } from './youtube'
 import { parseDouyinPage, parseDouyinWebResponse, asRecord, type DouyinRoomData } from './douyinPage'
@@ -74,13 +74,12 @@ export function bilibiliMetadata(raw: unknown, now: number): Metadata {
 }
 
 export function huyaMetadata(html: string, now: number): Metadata {
-  const page = html.replace(/&quot;|&#34;|&#x22;/gi, '"').replace(/&amp;/g, '&')
-  const room = asRecord(jsonAfter(page, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
-  const profile = asRecord(jsonAfter(page, /\bTT_PROFILE_INFO\s*=\s*/, 65_536))
+  const room = asRecord(parseHuyaJson(html, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
+  const profile = asRecord(parseHuyaJson(html, /\bTT_PROFILE_INFO\s*=\s*/, 65_536))
   const roomId = id(room.profileRoom)
   if (!roomId || !['ON', 'OFF', 'REPLAY'].includes(String(room.state))) return fail()
-  return { roomId, url: `https://www.huya.com/${roomId}`, nickname: text(profile.nick ?? room.nick, 200),
-    title: text(room.introduction ?? room.roomName), avatarUrl: imageUrl(profile.avatar180 ?? profile.avatar ?? room.avatar180, 'huya'), coverUrl: null,
+  return { roomId, url: `https://www.huya.com/${roomId}`, nickname: text(decodeHuyaHtmlEntities(String(profile.nick ?? room.nick ?? '')), 200),
+    title: text(decodeHuyaHtmlEntities(String(room.introduction ?? room.roomName ?? ''))), avatarUrl: imageUrl(profile.avatar180 ?? profile.avatar ?? room.avatar180, 'huya'), coverUrl: null,
     status: room.state === 'OFF' ? 'offline' : room.state === 'REPLAY' || room.isReplay === true || room.isReplay === 1 ? 'replay' : 'live',
     lastStartedAt: metadataTime(room.liveStartTime ?? room.startTime, now) }
 }

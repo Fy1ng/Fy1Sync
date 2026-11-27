@@ -254,4 +254,20 @@ describe('injected Liquipedia queries', () => {
       failedParses: [{ title: 'Too big', reason: 'Wikitext size limit exceeded' }] })
     expect(request).toHaveBeenCalledTimes(3)
   })
+
+  it('recovers from an unclosed [[ link so subsequent match templates on the page still parse', async () => {
+    const sample = fixture.query.pages[0]!
+    const brokenPrefix = 'Intro text with stray [[unclosed link\n'
+    const originalWikitext = sample.revisions[0]!.slots.main.content
+    const withStrayLink = {
+      ...sample,
+      revisions: [{ slots: { main: { content: brokenPrefix + originalWikitext } } }],
+    }
+    const request = vi.fn(async (url: string) =>
+      params(url).get('list') === 'search' ? hits(sample.title) : pages(withStrayLink),
+    )
+    const result = await loadLiquipediaSource(['2026-11-20'], request)
+    expect(result.tournaments).toHaveLength(1)
+    expect(result.tournaments[0]!.matches.length).toBeGreaterThan(0)
+  })
 })

@@ -95,6 +95,9 @@ export class ScheduleRelay {
     const skippedPrefix = 'Liquipedia match skipped: '
     this.service = new EsportsService({ ...dependencies,
       logos: options.logos, offline: !!options.offline, activeScheduleTtlMs: RELAY_ACTIVE_SCHEDULE_TTL_MS,
+      onEvent: event => {
+        if (event.data.type === 'logos-updated') this.http.invalidateLogos()
+      },
       log: message => {
         if (!message.startsWith(skippedPrefix)) return
         const selector = identifier(message.slice(skippedPrefix.length), SELECTOR)

@@ -167,4 +167,46 @@ describe('Bilibili actual upstream quality', () => {
     deps.fetchJson = async () => { throw error }
     await expect(resolveBilibili('12345', deps)).rejects.toBe(error)
   })
+
+  it('supports HEVC-only 4K/Dolby renditions, rotates CDN lines by lineAttempt, and avoids false login flags on lower quality', async () => {
+    const hevcOnly = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 10000, desc: '原画' }, { qn: 20000, desc: '4K' }],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [{
+                  codec_name: 'hevc',
+                  current_qn: 20000,
+                  accept_qn: [10000, 20000],
+                  base_url: '/4k.m3u8',
+                  url_info: [
+                    { host: 'https://cdn-a.bilivideo.com', extra: '?line=0' },
+                    { host: 'https://cdn-b.bilivideo.com', extra: '?line=1' },
+                  ],
+                }],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    const deps = dependencies('20000', hevcOnly)
+    deps.lineAttempt = 1
+    const result = await resolveBilibili('12345', deps)
+    expect(result).toMatchObject({
+      ok: true,
+      stream: {
+        url: 'https://cdn-b.bilivideo.com/4k.m3u8?line=1',
+        quality: '20000',
+      },
+    })
+    const lower = await resolveBilibili('12345', dependencies('150', fixture(150, [80, 150, 250, 400])))
+    expect(lower.ok && lower.stream.qualities?.every(item => !item.requiresLogin)).toBe(true)
+  })
 })

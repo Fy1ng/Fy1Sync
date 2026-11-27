@@ -4,7 +4,7 @@ import type { ChatMessage } from './types'
 
 export const MAX_DOUYIN_FRAME = 2 * 1_048_576
 const MAX_FIELDS = 32_768
-const MAX_DEPTH = 8
+const MAX_DEPTH = 16
 const MAX_MESSAGES = 512
 type Field = { id: number; wire: number; value: bigint | Uint8Array }
 type Budget = { remaining: number }
@@ -45,7 +45,12 @@ function fields(bytes: Uint8Array, budget: Budget, depth: number): Field[] {
 }
 const entries = (values: Field[], id: number, wire: number): Field[] => values.filter(value => value.id === id && value.wire === wire)
 function repeated(values: Field[], id: number, wire: number): Field[] { if (values.some(value => value.id === id && value.wire !== wire)) throw failure(); return entries(values, id, wire) }
-function single(values: Field[], id: number, wire: number): Field | undefined { const result = entries(values, id, wire); if (result.length > 1 || values.some(value => value.id === id && value.wire !== wire)) throw failure(); return result[0] }
+function single(values: Field[], id: number, wire: number): Field | undefined {
+  if (values.some(value => value.id === id && value.wire !== wire)) throw failure()
+  const result = entries(values, id, wire)
+  // Per Protobuf wire rules, repeated occurrences of a non-repeated scalar field take the last value.
+  return result.at(-1)
+}
 const integer = (values: Field[], id: number): bigint => single(values, id, 0)?.value as bigint ?? 0n
 const bytesOf = (values: Field[], id: number): Uint8Array => single(values, id, 2)?.value as Uint8Array ?? new Uint8Array()
 function stringOf(values: Field[], id: number, limit = 8192): string { const bytes = bytesOf(values, id); if (bytes.length > limit) throw failure(); return textDecoder.decode(bytes) }
@@ -229,46 +234,51 @@ export function decodeDouyinFrame(bytes: Uint8Array, webRoom: string, roomId: st
     const ackExt = headers.get('im-internal_ext') || (response.needAck ? response.internalExt : '')
     if (ackExt) result.ack = encodeDouyinAck(integer(values, 2).toString(), ackExt)
     for (const message of response.messages) {
-      if (message.method === 'WebcastChatMessage' || message.method === 'WebcastEmojiChatMessage' || message.method === 'WebcastGiftMessage' || message.method === 'WebcastRoomMessage') {
-        const chat = fields(message.payload, budget, 2), common = nested(chat, 1, budget, 3)
-        if (integer(common, 3).toString() !== roomId) continue
-        const id = integer(common, 2) || uint64(message.messageId)
-        if (!id) continue
-        const system = message.method === 'WebcastGiftMessage' || message.method === 'WebcastRoomMessage'
-        const user = message.method === 'WebcastRoomMessage' ? [] : nested(chat, message.method === 'WebcastGiftMessage' ? 7 : 2, budget, 3)
-        const username = usernameOf(user)
-        const douyin: DouyinMessageMetadata = { roomId, method: message.method }
-        const sender = senderFrom(user, budget, context)
-        if (sender) douyin.sender = sender
-        let text: string
-        if (message.method === 'WebcastEmojiChatMessage') {
-          douyin.emoji = emojiFrom(chat, budget)
-          text = douyin.emoji.fallback
-        } else if (message.method === 'WebcastGiftMessage') {
-          const gift = giftFrom(chat, budget)
-          if (!gift) continue
-          douyin.gift = gift
-          text = `送出 ${gift.name || `礼物 ${gift.id}`}${gift.count === undefined ? '' : ` x${gift.count}`}${gift.recipient?.name ? ` 给 ${gift.recipient.name}` : ''}`
-        } else {
-          const rawText = stringOf(chat, message.method === 'WebcastRoomMessage' ? 2 : 3, 4096)
-          text = cleanText(rawText)
-          if (message.method === 'WebcastChatMessage') {
-            douyin.plainTextExact = rawText === text
-            const chatBy = optionalInteger(chat, 20)
-            if (chatBy !== undefined) douyin.chatBy = chatBy.toString()
+      try {
+        if (message.method === 'WebcastChatMessage' || message.method === 'WebcastEmojiChatMessage' || message.method === 'WebcastGiftMessage' || message.method === 'WebcastRoomMessage') {
+          const chat = fields(message.payload, budget, 2), common = nested(chat, 1, budget, 3)
+          if (integer(common, 3).toString() !== roomId) continue
+          const id = integer(common, 2) || uint64(message.messageId)
+          if (!id) continue
+          const system = message.method === 'WebcastGiftMessage' || message.method === 'WebcastRoomMessage'
+          const user = message.method === 'WebcastRoomMessage' ? [] : nested(chat, message.method === 'WebcastGiftMessage' ? 7 : 2, budget, 3)
+          const username = usernameOf(user)
+          const douyin: DouyinMessageMetadata = { roomId, method: message.method }
+          const sender = senderFrom(user, budget, context)
+          if (sender) douyin.sender = sender
+          let text: string
+          if (message.method === 'WebcastEmojiChatMessage') {
+            douyin.emoji = emojiFrom(chat, budget)
+            text = douyin.emoji.fallback
+          } else if (message.method === 'WebcastGiftMessage') {
+            const gift = giftFrom(chat, budget)
+            if (!gift) continue
+            douyin.gift = gift
+            text = `送出 ${gift.name || `礼物 ${gift.id}`}${gift.count === undefined ? '' : ` x${gift.count}`}${gift.recipient?.name ? ` 给 ${gift.recipient.name}` : ''}`
           } else {
-            const type = safeNumber(chat, 4, 0x7fff_ffff), bizScene = cleanText(stringOf(chat, 20, 512))
-            douyin.roomMessage = { ...(type === undefined ? {} : { type }), ...(bizScene ? { bizScene } : {}) }
+            const rawText = stringOf(chat, message.method === 'WebcastRoomMessage' ? 2 : 3, 4096)
+            text = cleanText(rawText)
+            if (message.method === 'WebcastChatMessage') {
+              douyin.plainTextExact = rawText === text
+              const chatBy = optionalInteger(chat, 20)
+              if (chatBy !== undefined) douyin.chatBy = chatBy.toString()
+            } else {
+              const type = safeNumber(chat, 4, 0x7fff_ffff), bizScene = cleanText(stringOf(chat, 20, 512))
+              douyin.roomMessage = { ...(type === undefined ? {} : { type }), ...(bizScene ? { bizScene } : {}) }
+            }
           }
-        }
-        if (!text || !id) continue
-        result.messages.push({ id: `douyin:${roomId}:${id}`, platform: 'douyin', room: `douyin:${webRoom}`, text,
-          username: username || (message.method === 'WebcastRoomMessage' ? '系统' : '观众'), color: 0xffffff,
-          level: sender?.consumptionLevel ?? 0, system, receivedAt: now, douyin })
-      } else if (message.method === 'WebcastControlMessage') {
-        const control = fields(message.payload, budget, 2), common = nested(control, 1, budget, 3)
-        if (integer(common, 3).toString() === roomId && integer(control, 2) === 3n) result.liveEnded = true
-      } else result.unknownMessages++
+          if (!text || !id) continue
+          result.messages.push({ id: `douyin:${roomId}:${id}`, platform: 'douyin', room: `douyin:${webRoom}`, text,
+            username: username || (message.method === 'WebcastRoomMessage' ? '系统' : '观众'), color: 0xffffff,
+            level: sender?.consumptionLevel ?? 0, system, receivedAt: now, douyin })
+        } else if (message.method === 'WebcastControlMessage') {
+          const control = fields(message.payload, budget, 2), common = nested(control, 1, budget, 3)
+          if (integer(common, 3).toString() === roomId && integer(control, 2) === 3n) result.liveEnded = true
+        } else result.unknownMessages++
+      } catch {
+        // Isolate a single malformed message so sibling messages and frame ACK stay intact.
+        result.unknownMessages++
+      }
     }
     return result
   } catch { return invalid }

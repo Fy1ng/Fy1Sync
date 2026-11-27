@@ -92,13 +92,49 @@ describe('playback origin policy and user credentials', () => {
     const rule: MediaSourceRule = { origin: `https://fixture.invalid:${port}`, headers: { Authorization: 'Bearer user-selected' }, verifyTls: false, verifyProxyTls: false }
     network.media = { ...DEFAULT_MEDIA_NETWORK, sourceRules: [rule] }
     const options = { network, resolve: async () => ['127.0.0.1'], signal: AbortSignal.timeout(3000) }
-    const result = await safeFetch(`${rule.origin}/video`, config, options)
+    await expect(safeFetch(`${rule.origin}/video`, config, options)).rejects.toMatchObject({ reason: 'bad-port' })
+    const result = await safeFetch(`${rule.origin}/video`, mediaRequestPolicy(config), options)
     expect(await result.response.text()).toBe('trusted by user')
     expect(credentials).toEqual(['Bearer user-selected'])
     await expect(safeFetch(`https://other.invalid:${port}/video`, mediaRequestPolicy(config), {
       ...options, headers: { Cookie: 'automatic-account=synthetic' },
     })).rejects.toThrow()
     expect(credentials).toHaveLength(1)
+  })
+
+  it('rejects user:pass credentials in redirect Location headers and blocks A->B->A sourceRule credential boomerang and Referer leaks', async () => {
+    const network = owner()
+    network.media = {
+      ...DEFAULT_MEDIA_NETWORK,
+      sourceRules: [
+        { origin: 'https://origin-a.invalid', headers: { Authorization: 'Bearer origin-a-secret' }, verifyTls: false, verifyProxyTls: false },
+      ],
+    }
+    // Redirect Location containing user:pass must be rejected rather than promoted to Authorization.
+    await expect(safeFetch('https://origin-a.invalid/start', mediaRequestPolicy(config), {
+      network, resolve: async () => ['8.8.8.8'],
+      fetchImpl: async () => new Response(null, { status: 302, headers: { Location: 'https://evil:pw@origin-b.invalid/video' } }),
+    })).rejects.toMatchObject({ reason: 'invalid-url' })
+
+    // Cross-origin redirect A -> B -> A must strip Referer/Origin and never boomerang A's sourceRule credentials.
+    const seen: Array<{ url: string; auth: string | null; referer: string | null; origin: string | null }> = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const h = new Headers(init?.headers)
+      seen.push({ url: String(input), auth: h.get('authorization'), referer: h.get('referer'), origin: h.get('origin') })
+      if (seen.length === 1) return new Response(null, { status: 302, headers: { Location: 'https://origin-b.invalid/bounce' } })
+      if (seen.length === 2) return new Response(null, { status: 302, headers: { Location: 'https://origin-a.invalid/boomerang' } })
+      return new Response('ok')
+    }
+    const res = await safeFetch('https://origin-a.invalid/start', mediaRequestPolicy(config), {
+      network, resolve: async () => ['8.8.8.8'], fetchImpl,
+      headers: { Referer: 'https://origin-a.invalid/private', Origin: 'https://origin-a.invalid' },
+    })
+    expect(await res.response.text()).toBe('ok')
+    expect(seen).toEqual([
+      { url: 'https://origin-a.invalid/start', auth: 'Bearer origin-a-secret', referer: 'https://origin-a.invalid/private', origin: 'https://origin-a.invalid' },
+      { url: 'https://origin-b.invalid/bounce', auth: null, referer: null, origin: null },
+      { url: 'https://origin-a.invalid/boomerang', auth: null, referer: null, origin: null },
+    ])
   })
 
   it('sniffs an extensionless playlist, accepts binary media and cancels the probe response', async () => {
@@ -161,6 +197,38 @@ describe('referenced media capability lifetime', () => {
       expect(headers[0]!.get('Cookie')).toBe('root-only=synthetic')
       expect(headers[1]!.get('Cookie')).toBeNull()
       expect(headers[1]!.get('Authorization')).toBeNull()
+    } finally { await registry.dispose() }
+  })
+
+  it('prevents HLS credential boomerang and Referer leak when a playlist redirects cross-origin and points back to the original origin', async () => {
+    const network = owner()
+    const calls: Array<{ url: string; headers: Headers }> = []
+    const registry = new MediaRegistry({
+      config,
+      resolve: async () => ['8.8.8.8'],
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        calls.push({ url, headers: new Headers(init?.headers) })
+        if (url === 'https://origin-a.invalid/master.m3u8') {
+          return new Response(null, { status: 302, headers: { Location: 'https://origin-b.invalid/redirected.m3u8' } })
+        }
+        if (url === 'https://origin-b.invalid/redirected.m3u8') {
+          return new Response('#EXTM3U\n#EXTINF:2,\nhttps://origin-a.invalid/secret.ts\n')
+        }
+        return new Response('segment')
+      },
+    })
+    try {
+      const root = registry.register('https://origin-a.invalid/master.m3u8', { Cookie: 'secret=1', Referer: 'https://origin-a.invalid/room' }, network)
+      const rewritten = await (await registry.handle(new Request(root))).text()
+      const child = rewritten.match(/app:\/\/app\/media\/[a-f0-9-]+/)![0]
+      expect(await (await registry.handle(new Request(child))).text()).toBe('segment')
+      expect(calls[0]!.headers.get('Cookie')).toBe('secret=1')
+      expect(calls[1]!.headers.get('Cookie')).toBeNull()
+      expect(calls[1]!.headers.get('Referer')).toBeNull()
+      expect(calls[2]!.url).toBe('https://origin-a.invalid/secret.ts')
+      expect(calls[2]!.headers.get('Cookie')).toBeNull()
+      expect(calls[2]!.headers.get('Referer')).toBeNull()
     } finally { await registry.dispose() }
   })
 })

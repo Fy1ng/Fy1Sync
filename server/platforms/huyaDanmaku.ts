@@ -1,5 +1,5 @@
 /** Anonymous Huya chat identity. This path is independent of H1 stream state/CDNs. */
-import { jsonAfter, parseHuyaRoom } from './huya'
+import { parseHuyaJson, parseHuyaRoom } from './huya'
 import type { ResolverDeps } from './types'
 
 export type HuyaDanmakuRoom = { room: string; presenterUid: bigint; topSid: bigint; subSid: bigint }
@@ -18,10 +18,9 @@ function identifier(value: unknown): bigint | null {
 export function parseHuyaDanmakuPage(raw: string, input: string): HuyaDanmakuRoom {
   if (typeof raw !== 'string' || raw.length > MAX_PAGE || !parseHuyaRoom(input)) throw invalid()
   if (/找不到这个主播|正在整改中|房间已被封禁|主播已被封禁/.test(raw)) throw invalid()
-  const page = raw.replace(/&quot;|&#34;|&#x22;/gi, '"').replace(/&amp;/g, '&')
-  const room = record(jsonAfter(page, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
-  const profile = record(jsonAfter(page, /\bTT_PROFILE_INFO\s*=\s*/, 65_536))
-  const stream = record(jsonAfter(page, /\bstream\s*:\s*/, 1_048_576))
+  const room = record(parseHuyaJson(raw, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
+  const profile = record(parseHuyaJson(raw, /\bTT_PROFILE_INFO\s*=\s*/, 65_536))
+  const stream = record(parseHuyaJson(raw, /\bstream\s*:\s*/, 1_048_576))
   const data = Array.isArray(stream.data) && stream.data.length <= 100 ? record(stream.data[0]) : {}
   const live = record(data.gameLiveInfo)
   const lines = Array.isArray(data.gameStreamInfoList) && data.gameStreamInfoList.length <= 100 ? data.gameStreamInfoList.map(record) : []

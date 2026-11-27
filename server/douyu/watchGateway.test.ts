@@ -274,4 +274,32 @@ describe('viewing transport worker boundaries', () => {
     expect(workerFixture.make).not.toHaveBeenCalled()
     expect(new DouyuWatchGatewayError('protocol-unsupported').message).not.toContain('kd')
   })
+
+  it('respects NetworkPolicy proxy routes by skipping local DNS and rejecting unsupported proxy routes', async () => {
+    const resolve = vi.fn(async () => ['8.8.8.8'])
+    const unsupported = setup({}, {
+      resolve,
+      network: { route: async () => ({ kind: 'unsupported', reason: 'socks4-unsupported' }) },
+    })
+    expect(await unsupported.outcome).toMatchObject({ code: 'network-error' })
+    expect(unsupported.createSocket).not.toHaveBeenCalled()
+    const proxied = setup({}, {
+      resolve,
+      network: { route: async () => ({ kind: 'http', proxyUrl: 'http://127.0.0.1:17890/' }) },
+    })
+    await flush()
+    expect(proxied.createSocket).toHaveBeenCalledWith('wss://wsproxy.douyu.com:6671/', [])
+    expect(resolve).not.toHaveBeenCalledWith('wsproxy.douyu.com')
+    proxied.controller.abort()
+    await proxied.outcome
+  })
+
+  it('accepts >64KB homeH5Enc payloads without truncating at the 64KB default cap', async () => {
+    const padding = ' '.repeat(70_000)
+    const largeHomeEnc = JSON.stringify({ error: 0, data: { room100: `${padding}function ub98484234(){}` } })
+    const { readPayload, MAX_LARGE_RESPONSE_BYTES } = await import('./actionHttp')
+    const parsed = await readPayload(new Response(largeHomeEnc), new AbortController().signal, MAX_LARGE_RESPONSE_BYTES) as { error: number; data: { room100: string } }
+    expect(parsed.error).toBe(0)
+    expect(parsed.data.room100.length).toBeGreaterThan(70_000)
+  })
 })

@@ -1,5 +1,7 @@
 /** Main-process-only Douyu actions. Never return upstream payloads or credentials. */
 import { hostAllowed, type ProxyConfig } from '../config'
+import type { NetworkContext } from '../networkPolicy'
+import { isProxyConnectFailure } from '../proxyDispatcher'
 import { validDouyuRoom } from '../platforms/douyuRoom'
 import { dnsResolver, safeFetch, type Resolver } from '../safeFetch'
 import type { DouyuTaskDefinition, DouyuTaskOutcome } from './types'
@@ -17,6 +19,7 @@ export interface DouyuActionDependencies {
   /** Returns cookies matching this exact URL from the selected account only. */
   cookieHeader: (accountId: string, url: string) => Promise<string>
   proxy: ProxyConfig
+  network?: NetworkContext | (() => NetworkContext)
   /** Test seams. Production uses fetch and the existing guarded DNS resolver. */
   request?: typeof fetch
   resolve?: Resolver
@@ -97,7 +100,7 @@ export class DouyuActions {
     try {
       // A dispatched write owns the serial lane until its transport settles.
       // Only credential/DNS reads may finish early when cancellation wins.
-      return await this.perform(target, combined, () => { dispatched = true })
+      return await this.perform(target, combined, () => { dispatched = true }, () => { dispatched = false })
     } catch {
       if (signal.aborted) throw cancelled()
       if (dispatched) return waiting(timeout.signal.aborted
@@ -107,7 +110,7 @@ export class DouyuActions {
     } finally { clearTimeout(timer) }
   }
 
-  private async perform(task: Pick<DouyuTaskDefinition, 'accountId' | 'room'>, signal: AbortSignal, dispatch: () => void): Promise<DouyuTaskOutcome> {
+  private async perform(task: Pick<DouyuTaskDefinition, 'accountId' | 'room'>, signal: AbortSignal, dispatch: () => void, rollback: () => void): Promise<DouyuTaskOutcome> {
     let header: string
     try { header = await abortable(this.deps.cookieHeader(task.accountId, COOKIE_SCOPE), signal) } catch {
       if (signal.aborted) throw cancelled()
@@ -116,6 +119,7 @@ export class DouyuActions {
     if (signal.aborted) throw cancelled()
     const token = loginToken(header)
     if (!token) return loginRequired()
+    const network = typeof this.deps.network === 'function' ? this.deps.network() : this.deps.network
     const { response } = await safeFetch(CHECK_IN_URL, {
       ...this.deps.proxy,
       hosts: [CHECK_IN_HOST], maxRedirects: 0,
@@ -123,13 +127,19 @@ export class DouyuActions {
     }, {
       method: 'POST', body: new URLSearchParams({ rid: task.room }).toString(), signal,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json', token, aid: 'android1' },
+      ...(network ? { network } : {}),
       resolve: host => abortable((this.deps.resolve ?? dnsResolver)(host), signal),
       fetchImpl: async (url, init) => {
         if (signal.aborted) throw cancelled()
         dispatch()
-        const result = await (this.deps.request ?? fetch)(url, init)
-        if (signal.aborted) { cancelBody(result); throw cancelled() }
-        return result
+        try {
+          const result = await (this.deps.request ?? fetch)(url, init)
+          if (signal.aborted) { cancelBody(result); throw cancelled() }
+          return result
+        } catch (error) {
+          if (isProxyConnectFailure(error)) rollback()
+          throw error
+        }
       },
     })
     if (signal.aborted) { cancelBody(response); throw cancelled() }

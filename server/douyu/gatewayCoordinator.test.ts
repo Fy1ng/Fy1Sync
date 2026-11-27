@@ -50,4 +50,39 @@ describe('account gateway ownership', () => {
     expect(coordinator.isBusy('first')).toBe(false)
     coordinator.dispose()
   })
+
+  it('serializes concurrent short operations on the same account and preserves ordering when a middle waiter cancels', async () => {
+    const coordinator = new DouyuGatewayCoordinator()
+    const order: string[] = []
+    let releaseFirst!: () => void
+    const first = coordinator.runShort('default', new AbortController().signal, async () => {
+      order.push('first:start')
+      await new Promise<void>(resolve => { releaseFirst = resolve })
+      order.push('first:end')
+      return 'chat-sent'
+    })
+    const cancelMiddle = new AbortController()
+    const middle = coordinator.runShort('default', cancelMiddle.signal, async () => {
+      order.push('middle')
+      return 'never'
+    })
+    const third = coordinator.runShort('default', new AbortController().signal, async () => {
+      order.push('third')
+      return 'balance-read'
+    })
+    await Promise.resolve()
+    expect(order).toEqual(['first:start'])
+    const middleRejected = expect(middle).rejects.toMatchObject({ name: 'AbortError' })
+    cancelMiddle.abort()
+    await middleRejected
+    // Third must still wait for first to finish so it never kicks the active chat send.
+    await Promise.resolve()
+    expect(order).toEqual(['first:start'])
+    releaseFirst()
+    expect(await first).toBe('chat-sent')
+    expect(await third).toBe('balance-read')
+    expect(order).toEqual(['first:start', 'first:end', 'third'])
+    expect(coordinator.isBusy('default')).toBe(false)
+    coordinator.dispose()
+  })
 })

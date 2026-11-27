@@ -5,7 +5,7 @@ import { httpErrorDetails } from '../httpError'
 import { networkContext, routeCandidates, type NetworkContext } from '../networkPolicy'
 import { readPlatformText } from '../platformResponse'
 import { parseDouyinPage } from '../platforms/douyinPage'
-import { abortable, cancelBody, readPayload } from '../douyu/actionHttp'
+import { abortable, cancelBody, MAX_LARGE_RESPONSE_BYTES, readPayload } from '../douyu/actionHttp'
 import { DOUYIN_LOGIN_IDENTITY_URL, parseDouyinLoginIdentity } from '../../electron/douyinLoginIdentity'
 import { douyinMessageRoom, douyinMessageText, type DouyinMessageInput, type DouyinMessageOutcome, type DouyinSendState } from '../../src/core/douyinMessage'
 import { signDouyinHttpQuery } from './httpSigner'
@@ -136,7 +136,7 @@ export class DouyinMessageSender {
   private async identity(header: string, signal: AbortSignal, signing: SigningContext|null=null) {
     const response = await this.request(DOUYIN_LOGIN_IDENTITY_URL, header, signal,`${ORIGIN}/`,signing)
     if (!response.ok) throw Object.assign(new Error('Identity unavailable'), await httpErrorDetails(response), douyinGuardDiagnostics(response.headers))
-    const raw = record(await readPayload(response, signal)), identity = parseDouyinLoginIdentity(raw)
+    const raw = record(await readPayload(response, signal, MAX_LARGE_RESPONSE_BYTES)), identity = parseDouyinLoginIdentity(raw)
     if (identity.status === 'anonymous') this.cachedState = null
     return { ...identity, ...(identity.status === 'authenticated' ? {} : { detail: diagnosticDetails({
       status: response.status, identityStatus: identity.status, platformCode: raw.status_code, message: raw.status_msg ?? raw.message,
@@ -284,7 +284,7 @@ export class DouyinMessageSender {
         const detail = await httpErrorDetails(response)
         return report(outcome('waiting-user', '发送过于频繁，请稍后再试。不会自动重发。',this.nextAllowedAt, detail),'rate-limited')
       }
-      const root = record(await readPayload(response, signal)), data = record(root.data)
+      const root = record(await readPayload(response, signal, MAX_LARGE_RESPONSE_BYTES)), data = record(root.data)
       check()
       const platformCode = typeof root.status_code === 'number' && Number.isSafeInteger(root.status_code) ? root.status_code : undefined
       if (data.shark_decision_conf) return report(outcome('waiting-user', '请在官方直播间完成验证并核对本次发送结果。不会自动重发。', this.nextAllowedAt),'verification-required',platformCode)

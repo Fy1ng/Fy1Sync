@@ -2,7 +2,10 @@
 import { isIP } from 'node:net'
 import { Worker } from 'node:worker_threads'
 import path from 'node:path'
+import { WebSocket as UndiciWebSocket, type Dispatcher } from 'undici'
 import { hostAllowed } from '../config'
+import { networkContext, routeCandidates, routeUsesRemoteDns, type NetworkRoute } from '../networkPolicy'
+import { createProxyDispatcher } from '../proxyDispatcher'
 import { dnsResolver, safeFetch } from '../safeFetch'
 import { validDouyuRoom } from '../platforms/douyuRoom'
 import type { DouyuActionDependencies } from './actions'
@@ -84,11 +87,44 @@ try {
 /** Raw transport; DouyuMessageSender validates the official URL before constructing it. */
 export class NativeMessageSocket implements DouyuMessageSocket {
   readyState = 0
-  private readonly worker: Worker
+  private readonly worker: Worker | null = null
+  private readonly proxiedSocket: UndiciWebSocket | null = null
+  private readonly proxiedDispatcher: Dispatcher | null = null
   private readonly listeners = new Map<string, Set<MessageSocketListener>>()
   private ending: Promise<unknown> | null = null
 
-  constructor(url: string, runtimePath: string, addresses: readonly string[]) {
+  constructor(url: string, runtimePath: string, addresses: readonly string[], route?: NetworkRoute) {
+    if (route && route.kind !== 'direct') {
+      if (route.kind !== 'http' && route.kind !== 'socks5') throw new MessageProtocolError()
+      const target = new URL(url)
+      if (target.protocol !== 'wss:' || target.hostname !== SOCKET_HOST || target.username || target.password
+        || target.pathname !== '/' || target.search || target.hash || !/^667[1-5]$/.test(target.port)) throw new MessageProtocolError()
+      const dispatcher = createProxyDispatcher(route, MAX_TIMEOUT_MS)
+      this.proxiedDispatcher = dispatcher
+      const socket = new UndiciWebSocket(url, { dispatcher })
+      socket.binaryType = 'arraybuffer'
+      this.proxiedSocket = socket
+      let incomingBytes = 0
+      let rejected = false
+      socket.addEventListener('open', () => { if (!this.ending) { this.readyState = 1; this.emit('open', {}) } })
+      socket.addEventListener('error', () => { if (!this.ending) this.emit('error', {}) })
+      socket.addEventListener('close', event => {
+        void dispatcher.destroy().catch(() => {})
+        if (!this.ending) { this.readyState = 3; this.emit('close', { code: event.code }) }
+      })
+      socket.addEventListener('message', event => {
+        if (this.ending || rejected) return
+        if (!(event.data instanceof ArrayBuffer) || event.data.byteLength > MAX_BUFFER_BYTES
+          || (incomingBytes += event.data.byteLength) > MAX_TOTAL_BYTES) {
+          rejected = true
+          this.emit('error', {})
+          try { socket.close(1000) } catch { /* Socket may already be closing. */ }
+          return
+        }
+        this.emit('message', { data: event.data })
+      })
+      return
+    }
     if (!path.isAbsolute(runtimePath) || !Array.isArray(addresses) || !addresses.length || addresses.length > 64 || addresses.some(address => !isIP(address))) throw new MessageProtocolError()
     this.worker = new Worker(SOCKET_WORKER, { eval: true, name: 'douyu-message', workerData: { url, runtimePath, addresses: [...addresses], limit: MAX_BUFFER_BYTES, totalLimit: MAX_TOTAL_BYTES } })
     this.worker.on('message', (event: MessageSocketEvent & { type: string }) => {
@@ -111,18 +147,32 @@ export class NativeMessageSocket implements DouyuMessageSocket {
   send(data: Uint8Array): void {
     if (this.ending || this.readyState !== 1) throw new MessageProtocolError()
     const copy = Uint8Array.from(data)
-    this.worker.postMessage({ type: 'send', data: copy.buffer }, [copy.buffer])
+    if (this.proxiedSocket) {
+      if (copy.byteLength > MAX_BUFFER_BYTES) throw new MessageProtocolError()
+      this.proxiedSocket.send(copy)
+      return
+    }
+    this.worker!.postMessage({ type: 'send', data: copy.buffer }, [copy.buffer])
   }
   close(): void {
     if (!this.ending && this.readyState !== 3) {
       this.readyState = 2
-      this.worker.postMessage({ type: 'close' })
+      if (this.proxiedSocket) {
+        try { this.proxiedSocket.close(1000) } catch { /* Already closed. */ }
+        return
+      }
+      this.worker!.postMessage({ type: 'close' })
     }
   }
   terminate(): Promise<unknown> {
     if (!this.ending) {
       this.listeners.clear()
-      this.ending = this.worker.terminate().finally(() => { this.readyState = 3; this.worker.removeAllListeners() })
+      if (this.proxiedSocket) {
+        try { this.proxiedSocket.close(1000) } catch { /* Already closed. */ }
+        this.ending = (this.proxiedDispatcher?.destroy() ?? Promise.resolve()).catch(() => {}).finally(() => { this.readyState = 3 })
+      } else {
+        this.ending = this.worker!.terminate().finally(() => { this.readyState = 3; this.worker!.removeAllListeners() })
+      }
     }
     return this.ending
   }
@@ -163,7 +213,7 @@ const ERROR_MESSAGES: Record<number, string> = {
 
 export class DouyuMessageSender {
   private readonly now: () => number
-  private readonly createSocket: (url: string, addresses: readonly string[]) => DouyuMessageSocket
+  private readonly createSocket: (url: string, addresses: readonly string[], route?: NetworkRoute) => DouyuMessageSocket
   private readonly active = new Map<string, AbortController>()
   private readonly rooms = new Map<string, RoomState>()
   private lastCst = 0
@@ -171,10 +221,12 @@ export class DouyuMessageSender {
 
   constructor(private readonly deps: DouyuMessageSenderDependencies) {
     this.now = deps.now ?? Date.now
-    this.createSocket = deps.createSocket ?? ((url, addresses) => {
-      if (!deps.networkRuntimePath) throw new MessageProtocolError()
-      return new NativeMessageSocket(url, deps.networkRuntimePath, addresses)
-    })
+    this.createSocket = deps.createSocket
+      ? (url, addresses) => deps.createSocket!(url, addresses)
+      : (url, addresses, route) => {
+        if ((!route || route.kind === 'direct') && !deps.networkRuntimePath) throw new MessageProtocolError()
+        return new NativeMessageSocket(url, deps.networkRuntimePath ?? '', addresses, route)
+      }
   }
 
   dispose(): void {
@@ -289,6 +341,10 @@ export class DouyuMessageSender {
     return addresses
   }
 
+  private network() {
+    return typeof this.deps.network === 'function' ? this.deps.network() : (this.deps.network ?? networkContext('douyu'))
+  }
+
   private async getJson(url: string, method: 'GET' | 'POST', signal: AbortSignal): Promise<unknown> {
     const target = new URL(url)
     if (target.protocol !== 'https:' || target.hostname !== SITE_HOST || target.port || target.username || target.password || target.hash) throw new MessageProtocolError()
@@ -298,6 +354,7 @@ export class DouyuMessageSender {
       allowNonStandardPorts: false,
     }, {
       method, signal, headers: { Accept: 'application/json' },
+      network: this.network(),
       resolve: host => this.resolve(host),
       fetchImpl: async (requestUrl, init) => {
         this.assertActive(signal)
@@ -348,10 +405,12 @@ export class DouyuMessageSender {
     if (inspection) inspection.value.uid = credentials.uid
     const keys = messageSigningKeys(await this.getJson(`${SITE}wgapi/livenc/liveweb/websec/getEncryption?did=${encodeURIComponent(credentials.did)}`, 'GET', signal))
     const endpoint = gatewayAddress(await this.getJson(`${SITE}lapi/live/gateway/web/${target.room}?isH5=1`, 'POST', signal))
+    const route = routeCandidates(await abortable(this.network().route(endpoint), signal)).find(candidate => candidate.kind !== 'unsupported')
+    if (!route) throw new MessageProtocolError()
     // WebSocket permits exactly the published host/ports, without relaxing HTTP policy.
-    const addresses = await abortable(this.resolve(SOCKET_HOST), signal)
+    const addresses = routeUsesRemoteDns(route) ? [] : await abortable(this.resolve(SOCKET_HOST), signal)
     this.assertActive(signal, context)
-    const socket = this.createSocket(endpoint, addresses)
+    const socket = this.createSocket(endpoint, addresses, route)
     context.socket = socket
     socket.binaryType = 'arraybuffer'
     return this.exchange(target, credentials, keys, state, context, socket, signal, deadline, inspection)

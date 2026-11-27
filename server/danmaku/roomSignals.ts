@@ -17,9 +17,12 @@ export function parseDouyuRankList(raw: unknown): DouyuRankEntry[] | null {
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > MAX_LIST_BYTES) return null
   if (raw === '') return []
   let value = raw
-  // A flat parseStt result has already removed the outer frame's escaping.
-  for (let depth = 0; depth < 3 && !value.includes('@=') && value.includes('@A'); depth++) value = unescapeStt(value)
-  const rows = value.split('//').filter(Boolean)
+  // Unescape outer list wrappers only while neither `@=` nor `/` is exposed yet;
+  // once `/` separates escaped rows, split rows first before unescaping each row.
+  for (let depth = 0; depth < 3 && !value.includes('@=') && !value.includes('/') && value.includes('@A'); depth++) {
+    value = unescapeStt(value)
+  }
+  const rows = (!value.includes('@=') && value.includes('/') ? value.split('/') : value.split('//')).filter(Boolean)
   if (rows.length > MAX_ENTRIES) return null
   const result: DouyuRankEntry[] = []
   const seen = new Set<string>()

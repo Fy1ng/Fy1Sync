@@ -630,6 +630,23 @@ describe('default native WebSocket worker bridge', () => {
     expect(worker.eventNames()).toEqual([])
     expect(port.eventNames()).toEqual([])
   })
+
+  it('respects NetworkPolicy proxy routes in DouyuMessageSender without bypassing unsupported proxies', async () => {
+    const resolve = vi.fn(async () => ['8.8.8.8'])
+    const unsupported = setup({}, {
+      resolve,
+      network: { route: async () => ({ kind: 'unsupported', reason: 'socks4-unsupported' }) },
+    })
+    expect(await unsupported.sender.send(input, signal())).toMatchObject({ status: 'failed' })
+    expect(unsupported.createSocket).not.toHaveBeenCalled()
+    const proxied = setup({}, {
+      resolve,
+      network: { route: async () => ({ kind: 'http', proxyUrl: 'http://127.0.0.1:17890/' }) },
+    })
+    expect(await proxied.sender.send(input, signal())).toMatchObject({ status: 'succeeded' })
+    expect(proxied.createSocket).toHaveBeenCalledWith('wss://wsproxy.douyu.com:6671/', [])
+    expect(resolve).not.toHaveBeenCalledWith('wsproxy.douyu.com')
+  })
 })
 
 describe('authorized ordinary message colors', () => {
