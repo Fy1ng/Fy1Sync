@@ -29,7 +29,7 @@ export function BrowserImportButton({ platform, accountId, disabled = false, bat
 }): React.ReactNode {
   const imports = useContext(ImportContext)
   return <button type="button" className={batch ? 'btn-quiet small browser-import-batch' : 'btn-quiet small'}
-    title="支持从 Edge、Chrome 或 Firefox 导入已登录账号"
+    title="支持从 Edge、Chrome、Brave 等 Chromium 内核浏览器或 Firefox 导入已登录账号"
     disabled={disabled || !imports} onClick={() => imports?.open(platform, accountId)}>
     {batch ? '批量导入账号' : '从浏览器导入'}
   </button>
@@ -200,9 +200,13 @@ function BrowserImportDialog({ request, onClose }: { request: ImportRequest; onC
       const result = await apiClient.closeImportBrowser({ requestId: closeRequestId, profileId })
       if (!live.current) return
       if (!result.ok) { setError(result.message); setErrorCode(result.code); setPhase(previousPhase); return }
-      setNotice(result.value.status === 'closed'
-        ? `已关闭 ${result.value.browserName}，现在可以点击「识别账号」继续`
-        : `${result.value.browserName} 当前未运行，可直接点击「识别账号」`)
+      if (result.value.status === 'window-open') {
+        setError(`${result.value.browserName} 仍有可见窗口未关闭。请保存浏览内容，手动退出浏览器后再试。`)
+      } else {
+        setNotice(result.value.status === 'closed'
+          ? `已关闭 ${result.value.browserName}，现在可以点击「识别账号」继续`
+          : `${result.value.browserName} 当前未运行，可直接点击「识别账号」`)
+      }
       setPhase(previousPhase)
     } finally {
       if (closeRequestIdRef.current === closeRequestId) closeRequestIdRef.current = null
@@ -283,7 +287,7 @@ function BrowserImportDialog({ request, onClose }: { request: ImportRequest; onC
         </select></label>
       </div>
       {!supported && <p role="status">仅支持在 Windows 导入浏览器账号</p>}
-      {supported && !profiles.length && phase !== 'loading' && <p role="status">未找到浏览器用户。打开 Chrome、Edge 或 Firefox 后，请刷新浏览器列表。</p>}
+      {supported && !profiles.length && phase !== 'loading' && <p role="status">未找到浏览器用户。打开 Edge、Chrome、Brave 等 Chromium 内核浏览器或 Firefox 后，请刷新浏览器列表。</p>}
       <div className="browser-import-toolbar">
         <button type="button" className="btn-quiet small" disabled={busy} onClick={() => void load()}>刷新浏览器列表</button>
         <div className="browser-import-toolbar-actions">
@@ -295,7 +299,7 @@ function BrowserImportDialog({ request, onClose }: { request: ImportRequest; onC
         </div>
       </div>
       {confirmClose && selectedProfile && <div className="writes-confirm browser-import-close-confirm" role="alertdialog" aria-label={`确认关闭 ${selectedProfile.browserName}`}>
-        <p className="note-warn">将关闭所有正在运行的 {selectedProfile.browserName} 窗口和后台进程，未保存的页面内容可能会丢失。请先保存浏览内容后再确认。</p>
+        <p className="note-warn">将请求关闭 {selectedProfile.browserName} 的窗口。请先保存浏览内容，并处理浏览器弹出的提示。所有窗口关闭后，仍在运行的后台进程可能会被强制结束。</p>
         <span className="row-end">
           <button type="button" ref={cancelCloseRef} className="btn-quiet small" disabled={busy} onClick={cancelCloseConfirm}>暂不关闭</button>
           <button type="button" className="btn-solid small is-danger" disabled={busy} onClick={() => void closeBrowser()}>确认关闭</button>

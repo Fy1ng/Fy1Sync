@@ -1,7 +1,34 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import type { BrowserImportProfile, ImportBrowser } from './browserImportContracts'
+import type { BrowserImportProfile, ChromiumImportBrowser, ImportBrowser } from './browserImportContracts'
+
+interface ChromiumChannelSpec {
+  browser: ChromiumImportBrowser
+  browserName: string
+  rootBase: 'local' | 'roaming'
+  relative: string
+  allowFlatProfile?: boolean
+}
+
+const CHROMIUM_CHANNELS: readonly ChromiumChannelSpec[] = [
+  { browser: 'edge', browserName: 'Microsoft Edge', rootBase: 'local', relative: 'Microsoft/Edge/User Data' },
+  { browser: 'edge', browserName: 'Microsoft Edge Beta', rootBase: 'local', relative: 'Microsoft/Edge Beta/User Data' },
+  { browser: 'edge', browserName: 'Microsoft Edge Dev', rootBase: 'local', relative: 'Microsoft/Edge Dev/User Data' },
+  { browser: 'edge', browserName: 'Microsoft Edge Canary', rootBase: 'local', relative: 'Microsoft/Edge SxS/User Data' },
+  { browser: 'chrome', browserName: 'Google Chrome', rootBase: 'local', relative: 'Google/Chrome/User Data' },
+  { browser: 'chrome', browserName: 'Google Chrome Beta', rootBase: 'local', relative: 'Google/Chrome Beta/User Data' },
+  { browser: 'chrome', browserName: 'Google Chrome Dev', rootBase: 'local', relative: 'Google/Chrome Dev/User Data' },
+  { browser: 'chrome', browserName: 'Google Chrome Canary', rootBase: 'local', relative: 'Google/Chrome SxS/User Data' },
+  { browser: 'brave', browserName: 'Brave', rootBase: 'local', relative: 'BraveSoftware/Brave-Browser/User Data' },
+  { browser: 'brave', browserName: 'Brave Beta', rootBase: 'local', relative: 'BraveSoftware/Brave-Browser-Beta/User Data' },
+  { browser: 'brave', browserName: 'Brave Nightly', rootBase: 'local', relative: 'BraveSoftware/Brave-Browser-Nightly/User Data' },
+  { browser: 'chromium', browserName: 'Chromium', rootBase: 'local', relative: 'Chromium/User Data' },
+  { browser: 'vivaldi', browserName: 'Vivaldi', rootBase: 'local', relative: 'Vivaldi/User Data' },
+  { browser: 'vivaldi', browserName: 'Vivaldi Snapshot', rootBase: 'local', relative: 'Vivaldi Snapshot/User Data' },
+  { browser: 'opera', browserName: 'Opera', rootBase: 'roaming', relative: 'Opera Software/Opera Stable', allowFlatProfile: true },
+  { browser: 'opera', browserName: 'Opera GX', rootBase: 'roaming', relative: 'Opera Software/Opera GX Stable', allowFlatProfile: true },
+]
 
 export interface DiscoveredBrowserProfile extends BrowserImportProfile {
   directory: string
@@ -47,32 +74,34 @@ export async function discoverBrowserProfiles(environment: BrowserProfileEnviron
   const roaming = environment.appData ?? process.env.APPDATA
   if (!local || !roaming) return []
   const found: DiscoveredBrowserProfile[] = []
-  for (const [browser, browserName, relative] of [
-    ['edge', 'Microsoft Edge', 'Microsoft/Edge/User Data'],
-    ['edge', 'Microsoft Edge Beta', 'Microsoft/Edge Beta/User Data'],
-    ['edge', 'Microsoft Edge Dev', 'Microsoft/Edge Dev/User Data'],
-    ['edge', 'Microsoft Edge Canary', 'Microsoft/Edge SxS/User Data'],
-    ['chrome', 'Google Chrome', 'Google/Chrome/User Data'],
-    ['chrome', 'Google Chrome Beta', 'Google/Chrome Beta/User Data'],
-    ['chrome', 'Google Chrome Dev', 'Google/Chrome Dev/User Data'],
-    ['chrome', 'Google Chrome Canary', 'Google/Chrome SxS/User Data'],
-  ] as const) {
-    const root = path.join(local, relative)
+  for (const spec of CHROMIUM_CHANNELS) {
+    const root = path.join(spec.rootBase === 'roaming' ? roaming : local, spec.relative)
     if (!await regular(root, true)) continue
     const stateFile = path.join(root, 'Local State')
     const state = await json(stateFile)
     const info = state.profile?.info_cache ?? {}
     const last = state.profile?.last_used
     const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => [])
+    let channelCount = 0
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.isSymbolicLink() || !/^(Default|Profile \d+)$/.test(entry.name)) continue
       const directory = path.join(root, entry.name)
       const database = await regular(path.join(directory, 'Network', 'Cookies'))
         ? path.join(directory, 'Network', 'Cookies') : path.join(directory, 'Cookies')
       if (!await regular(database)) continue
-      found.push({ id: id(browser, directory), browser, browserName,
+      channelCount++
+      found.push({ id: id(spec.browser, directory), browser: spec.browser, browserName: spec.browserName,
         name: display(info[entry.name]?.name, entry.name), isDefault: last === entry.name || !last && entry.name === 'Default',
         directory, database, localState: stateFile })
+    }
+    if (channelCount === 0 && spec.allowFlatProfile) {
+      const database = await regular(path.join(root, 'Network', 'Cookies'))
+        ? path.join(root, 'Network', 'Cookies') : path.join(root, 'Cookies')
+      if (await regular(database)) {
+        found.push({ id: id(spec.browser, root), browser: spec.browser, browserName: spec.browserName,
+          name: display(info.Default?.name, 'Default'), isDefault: true,
+          directory: root, database, localState: stateFile })
+      }
     }
   }
   const firefoxRoots = [path.join(roaming, 'Mozilla', 'Firefox'),
@@ -103,7 +132,7 @@ export async function discoverBrowserProfiles(environment: BrowserProfileEnviron
     }
   }
   const unique = [...new Map(found.map(profile => [profile.id, profile])).values()]
-  return unique.sort((a, b) => a.browser.localeCompare(b.browser) || Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name))
+  return unique.sort((a, b) => a.browser.localeCompare(b.browser) || a.browserName.localeCompare(b.browserName) || Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name))
 }
 export function publicBrowserProfile(profile: DiscoveredBrowserProfile): BrowserImportProfile {
   const { id, browser, browserName, name, isDefault } = profile

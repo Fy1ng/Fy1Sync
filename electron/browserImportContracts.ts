@@ -1,6 +1,7 @@
 import type { LoginPlatform } from './cookies'
 
-export type ImportBrowser = 'chrome' | 'edge' | 'firefox'
+export type ChromiumImportBrowser = 'chrome' | 'edge' | 'brave' | 'chromium' | 'vivaldi' | 'opera'
+export type ImportBrowser = ChromiumImportBrowser | 'firefox'
 export interface BrowserImportProfile {
   id: string
   browser: ImportBrowser
@@ -38,7 +39,7 @@ export interface BrowserImportOutcome {
   signingReady?: boolean
 }
 export interface BrowserImportCloseResult {
-  status: 'closed' | 'not-running'
+  status: 'closed' | 'not-running' | 'window-open'
   browserName: string
 }
 export interface BrowserImportMethods {

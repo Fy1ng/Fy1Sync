@@ -113,7 +113,7 @@ export function browserCookieReader(helper: BrowserCookieReaderOptions): Browser
             .filter((value): value is Uint8Array => Boolean(value?.length))
             .map(value => Buffer.from(value).subarray(0, 3).toString('ascii')),
         )
-        const browser = profile.browser === 'chrome' ? 'chrome' : 'edge'
+        const browser = profile.browser
         const hasPlaintext = candidates.some(({ row }) => !(row.encrypted_value as Uint8Array)?.length)
         const needsLegacy = versions.has('v10') || versions.has('v11')
         const needsAppBound = versions.has('v20')
@@ -148,8 +148,8 @@ export function browserCookieReader(helper: BrowserCookieReaderOptions): Browser
           }
         }
         const canDecryptAnything = Boolean(material.legacy || master || hasPlaintext)
-        if (!canDecryptAnything) {
-          throw (appBoundError ?? legacyError ?? new BrowserImportError('browser-import-decryption-failed'))
+        if (!canDecryptAnything && (appBoundError || legacyError)) {
+          throw appBoundError ?? legacyError
         }
       }
 

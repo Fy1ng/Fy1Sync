@@ -52,7 +52,7 @@ fn decode(value: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
 fn request(text: &[u8]) -> Result<Request> {
     if text.is_empty() || text.len() > MAX_MESSAGE { return Err(INVALID); }
     let value: Request = serde_json::from_slice(text).map_err(|_| INVALID)?;
-    if !matches!(value.browser.as_str(), "chrome" | "edge")
+    if !matches!(value.browser.as_str(), "chrome" | "edge" | "brave" | "chromium" | "vivaldi" | "opera")
         || value.app_bound_key.is_none() && value.legacy_key.is_none() { return Err(INVALID); }
     Ok(value)
 }
@@ -460,11 +460,21 @@ mod tests {
     #[test]
     fn bounds_and_unknown_request_fields_are_rejected() {
         assert!(request(br#"{"browser":"chrome","appBoundKey":"eA==","path":"secret"}"#).is_err());
+        assert!(request(br#"{"browser":"firefox","appBoundKey":"eA=="}"#).is_err());
         assert!(request(br#"{"browser":"other","appBoundKey":"eA=="}"#).is_err());
         assert!(request(br#"{"browser":"edge"}"#).is_err());
         assert!(request(&vec![b' '; MAX_MESSAGE + 1]).is_err());
         assert!(decode("not base64", 8).is_err());
         assert!(decode(&STANDARD.encode([1u8; 33]), 32).is_err());
+    }
+    #[test]
+    fn supported_chromium_browsers_are_accepted() {
+        for browser in ["chrome", "edge", "brave", "chromium", "vivaldi", "opera"] {
+            let payload = format!(r#"{{"browser":"{browser}","legacyKey":"eA=="}}"#);
+            let parsed = request(payload.as_bytes()).unwrap();
+            assert_eq!(parsed.browser, browser);
+            assert_eq!(parsed.legacy_key.as_deref(), Some("eA=="));
+        }
     }
     #[test]
     fn exact_versions_and_direct_key_frames_are_supported() {
