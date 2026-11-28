@@ -114,6 +114,7 @@ export function classifyCastCodecs(
 export interface ProbeOptions {
   ffprobePath?: string | (() => Promise<string>)
   timeoutMs?: number
+  signal?: AbortSignal
 }
 
 /**
@@ -128,10 +129,11 @@ export async function probeBufferedSegment(
 ): Promise<CastTrackProbe> {
   const container = segmentContainer(segment)
   const chunks: Buffer[] = []
+  const { signal } = options
   if (segment.init) {
-    chunks.push(await readFile(path.join(snapshot.directory, segment.init)))
+    chunks.push(await readFile(path.join(snapshot.directory, segment.init), { signal }))
   }
-  chunks.push(await readFile(path.join(snapshot.directory, segment.uri)))
+  chunks.push(await readFile(path.join(snapshot.directory, segment.uri), { signal }))
   const payload = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)
   return await probeMediaBytes(payload, container, options)
 }
@@ -141,9 +143,11 @@ export async function probeMediaBytes(
   container: CastInputContainer,
   options: ProbeOptions = {},
 ): Promise<CastTrackProbe> {
+  options.signal?.throwIfAborted()
   const ffprobe = typeof options.ffprobePath === 'function'
     ? await options.ffprobePath()
     : options.ffprobePath ?? await locateTool('ffprobe')
+  options.signal?.throwIfAborted()
   const timeoutMs = options.timeoutMs ?? 8_000
 
   const args = [
@@ -159,6 +163,7 @@ export async function probeMediaBytes(
     const child = spawn(ffprobe, args, {
       shell: false,
       windowsHide: true,
+      signal: options.signal,
       env: cleanProxyEnvironment(process.env),
       stdio: ['pipe', 'pipe', 'pipe'],
     })

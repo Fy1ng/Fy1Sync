@@ -1,6 +1,6 @@
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   dlnaSetUriAndPlay,
   dlnaStop,
@@ -83,6 +83,57 @@ describe('SSDP & DLNA SSRF protection and SOAP control', () => {
       </device>
     </root>`
     expect(parseDlnaDeviceXml(xmlWithEvilUrlBase, 'http://192.168.1.50:8080/desc.xml')).toBeNull()
+  })
+
+  it('times out a stalled DLNA response body after receiving headers', async () => {
+    vi.useFakeTimers()
+    try {
+      const cancel = vi.fn()
+      const fetchImpl = vi.fn(async () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode('<root>')) },
+        cancel,
+      })))
+      const request = fetchDlnaDevice('http://192.168.1.50/desc.xml', { timeoutMs: 100, fetchImpl })
+      const rejected = expect(request).rejects.toMatchObject({ name: 'TimeoutError' })
+      await vi.advanceTimersByTimeAsync(100)
+      await rejected
+      expect(cancel).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('propagates upstream cancellation after DLNA response headers arrive', async () => {
+    const abort = new AbortController()
+    const cancel = vi.fn()
+    let markReading!: () => void
+    const reading = new Promise<void>(resolve => { markReading = resolve })
+    const fetchImpl = vi.fn(async () => new Response(new ReadableStream({
+      pull() { markReading() },
+      cancel,
+    }, { highWaterMark: 0 })))
+    const request = fetchDlnaDevice('http://192.168.1.50/desc.xml', { signal: abort.signal, fetchImpl })
+    const rejected = expect(request).rejects.toMatchObject({ name: 'AbortError' })
+    await reading
+    abort.abort()
+    await rejected
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+
+  it('cancels oversized streamed XML immediately without waiting for EOF or cancellation', async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}))
+    const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+      if (pull.mock.calls.length <= 2) controller.enqueue(new Uint8Array(150 * 1024))
+    })
+    let signal: AbortSignal | null | undefined
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      signal = init?.signal
+      return new Response(new ReadableStream({ pull, cancel }, { highWaterMark: 0 }))
+    }
+    await expect(fetchDlnaDevice('http://192.168.1.50/desc.xml', { fetchImpl })).rejects.toThrow('size limit')
+    expect(pull).toHaveBeenCalledTimes(2)
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(signal?.aborted).toBe(true)
   })
 
   it('completes device discovery XML parsing, SetAVTransportURI + Play, and Stop against a local mock renderer', async () => {

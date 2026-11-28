@@ -1,17 +1,183 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { EventEmitter } from 'node:events'
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BufferRoleSnapshot } from '../bufferManager'
-import { CastManager } from './castManager'
-import type { CastBufferSource, CastMuxer } from './castMuxer'
+import type { BufferChild, BufferRoleSnapshot } from '../bufferManager'
+import { CastManager, type CastManagerOptions, type CastStartInput } from './castManager'
+import { CastMuxer, type CastBufferSource } from './castMuxer'
+import { fetchDlnaDevice } from './dlnaClient'
 
 const dirs: string[] = []
 afterEach(async () => {
   for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true })
 })
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(res => { resolve = res })
+  return { promise, resolve }
+}
+
+const singleSource: CastStartInput = { videoRole: 'official', audioRole: 'official' }
+
+function localOptions(root: string): CastManagerOptions {
+  return {
+    userDataDir: root,
+    bufferSource: {
+      snapshot: () => ({
+        role: 'official', generation: 'gen', directory: root, nextSequence: 1, removedDiscontinuities: 0,
+        segments: [{ sequence: 0, uri: 'input.ts', duration: 2 }],
+      }),
+      subscribeSnapshots: () => () => {},
+    },
+    ffmpegPath: async () => 'ffmpeg',
+    ffprobePath: async () => 'ffprobe',
+    listInterfaces: () => [{
+      name: 'LoopbackTest', address: '127.0.0.1', netmask: '255.0.0.0', cidr: '127.0.0.1/8',
+      isVirtual: false, priority: 1,
+    }],
+  }
+}
+
+function rendererHit(address: string) {
+  return { address, location: `http://${address}/desc.xml`, usn: `uuid:${address}`, st: 'AVTransport' }
+}
+
 describe('CastManager lifecycle', () => {
+  it('returns responsive devices within the per-device budget, including optional protocol discovery', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const fast = rendererHit('192.168.1.50')
+    const noBody = rendererHit('192.168.1.51')
+    const slowProtocol = rendererHit('192.168.1.52')
+    const description = `<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/av</controlURL></service>`
+    const connectionManager = `<service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/cm</controlURL></service>`
+    const cancelBody = vi.fn()
+    const cancelProtocol = vi.fn()
+    const fetchImpl: typeof fetch = async (url, init) => {
+      if (url === fast.location) return new Response(description)
+      if (url === noBody.location) return new Response(new ReadableStream({ cancel: cancelBody }))
+      if (init?.method === 'POST') return new Response(new ReadableStream({ cancel: cancelProtocol }))
+      await new Promise<void>(resolve => setTimeout(resolve, 2_000))
+      return new Response(description + connectionManager)
+    }
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-scan-'))
+    dirs.push(root)
+    const manager = new CastManager({
+      ...localOptions(root),
+      discoverSsdp: async () => [noBody, fast, slowProtocol],
+      fetchDevice: (url, options) => fetchDlnaDevice(url, { ...options, fetchImpl }),
+    })
+    try {
+      const scan = manager.scanDevices()
+      await vi.advanceTimersByTimeAsync(2_501)
+      expect(manager.state().scanning).toBe(false)
+      expect((await scan).devices.map(device => device.address)).toEqual([fast.address, slowProtocol.address])
+      expect(cancelBody).toHaveBeenCalledOnce()
+      expect(cancelProtocol).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+      await manager.dispose()
+    }
+  })
+
+  it.each(['stop during initial output', 'dispose during initial output', 'stop during rebuild output'])(
+    'kills FFmpeg and removes its directory on %s', async scenario => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-stop-'))
+      dirs.push(root)
+      await writeFile(path.join(root, 'input.ts'), 'fixture')
+      const duringRebuild = scenario === 'stop during rebuild output'
+      const spawned = deferred<void>()
+      const children: Array<{ directory: string; kill: ReturnType<typeof vi.fn> }> = []
+      let rebuild: (() => void) | undefined
+      const manager = new CastManager({
+        ...localOptions(root),
+        createMuxer: options => {
+          const muxer = new CastMuxer({
+            ...options,
+            probe: async () => ({ container: 'mpegts', videoCodec: 'h264', audioCodec: 'aac' }),
+            onOutput: snapshot => {
+              rebuild ??= () => options.onRebuildNeeded?.('generation-changed')
+              options.onOutput?.(snapshot)
+            },
+            spawn: () => {
+              const child = Object.assign(new EventEmitter(), {
+                stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+                kill: vi.fn(() => { child.emit('close', 0); return true }),
+              })
+              children.push({ directory: muxer.directory, kill: child.kill })
+              if (!duringRebuild || children.length === 2) spawned.resolve()
+              return child as unknown as BufferChild
+            },
+            killTree: async child => { child.kill() },
+          })
+          return muxer
+        },
+      })
+      const start = manager.start(singleSource)
+      try {
+        if (duringRebuild) {
+          await vi.waitFor(() => expect(children).toHaveLength(1))
+          const directory = children[0]!.directory
+          // Publish the first muxer's output so the real manager adopts it before rebuilding.
+          await writeFile(path.join(directory, 'segment_0_000000000.ts'), 'output')
+          await writeFile(path.join(directory, 'raw_0.m3u8'), '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nsegment_0_000000000.ts\n')
+          expect((await start).phase).toBe('active')
+          rebuild?.()
+        }
+        await spawned.promise
+        expect(manager.state().phase).toBe(duringRebuild ? 'rebuilding' : 'starting')
+        await expect(access(children.at(-1)!.directory)).resolves.toBeUndefined()
+        if (scenario === 'dispose during initial output') await manager.dispose()
+        else expect((await manager.stop()).phase).toBe('idle')
+        for (const child of children) {
+          expect(child.kill).toHaveBeenCalledOnce()
+          await expect(access(child.directory)).rejects.toMatchObject({ code: 'ENOENT' })
+        }
+        await start
+      } finally {
+        await manager.dispose()
+      }
+    },
+  )
+
+  it('cleans an interrupted launch while resolving the FFmpeg path and never spawns late', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-tool-'))
+    dirs.push(root)
+    const resolvingPath = deferred<void>()
+    const toolPath = deferred<string>()
+    const spawn = vi.fn(() => { throw new Error('unexpected late spawn') })
+    let directory: string | undefined
+    const manager = new CastManager({
+      ...localOptions(root),
+      ffmpegPath: () => { resolvingPath.resolve(); return toolPath.promise },
+      createMuxer: options => {
+        const muxer = new CastMuxer({
+          ...options,
+          probe: async () => ({ container: 'mpegts', videoCodec: 'h264', audioCodec: 'aac' }),
+          spawn,
+        })
+        directory = muxer.directory
+        return muxer
+      },
+    })
+    const start = manager.start(singleSource)
+    try {
+      await resolvingPath.promise
+      await expect(access(directory!)).resolves.toBeUndefined()
+      await manager.stop()
+      await expect(access(directory!)).rejects.toMatchObject({ code: 'ENOENT' })
+      toolPath.resolve('ffmpeg')
+      expect((await start).phase).toBe('idle')
+      expect(spawn).not.toHaveBeenCalled()
+      await expect(access(directory!)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      toolPath.resolve('ffmpeg')
+      await manager.dispose()
+    }
+  })
+
   it('scans devices, starts LAN server, pushes DLNA, triggers noClientWarning, and stops cleanly', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-mgr-'))
     dirs.push(root)
@@ -528,6 +694,80 @@ describe('CastManager lifecycle', () => {
       }
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('preserves the new session queued rebuild when the old session finishes a DLNA push', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-rebuild-session-'))
+    dirs.push(root)
+    const hit = rendererHit('192.168.1.50')
+    const device = {
+      id: hit.usn, address: hit.address, location: hit.location, friendlyName: 'Test TV',
+      avTransportControlUrl: `http://${hit.address}/av`,
+    }
+    const oldPushStarted = deferred<void>()
+    const oldPush = deferred<void>()
+    const newOutput = deferred<void>()
+    const newRebuildStarted = deferred<void>()
+    const rebuildHooks: Array<() => void> = []
+    const dlnaPlay = vi.fn(async () => {})
+      .mockImplementationOnce(async () => {})
+      .mockImplementationOnce(() => { oldPushStarted.resolve(); return oldPush.promise })
+    const manager = new CastManager({
+      ...localOptions(root),
+      discoverSsdp: async () => [hit],
+      fetchDevice: async () => device,
+      dlnaPlay,
+      dlnaStop: async () => {},
+      createMuxer: options => {
+        rebuildHooks.push(() => options.onRebuildNeeded?.('generation-changed'))
+        const id = rebuildHooks.length
+        const directory = path.join(root, 'cast', 'mux-' + id)
+        const compatibility = {
+          videoCodec: 'h264', audioCodec: 'aac', videoContainer: 'mpegts', audioContainer: 'mpegts',
+          supportsTsOutput: true, supportsFmp4Output: true, recommendedOutput: 'mpegts',
+        } as const
+        const output = {
+          muxId: String(id), directory, outputContainer: 'mpegts' as const, compatibility,
+          playlistPath: path.join(directory, 'index.m3u8'), nextSequence: 1, removedDiscontinuities: 0,
+          totalEmittedDurationSeconds: 2, lastSegmentEndPdtMs: null,
+          segments: [{ sequence: 0, uri: 's.ts', duration: 2, filePath: path.join(directory, 's.ts') }],
+        }
+        return {
+          directory,
+          start: async () => {
+            if (id === 4) {
+              newRebuildStarted.resolve()
+              await newOutput.promise
+            }
+            options.onOutput?.(output)
+            return compatibility
+          },
+          outputSnapshot: () => output,
+          stop: async () => {},
+        } as unknown as CastMuxer
+      },
+    })
+    try {
+      await manager.scanDevices()
+      expect((await manager.start({ ...singleSource, deviceId: device.id })).phase).toBe('active')
+      rebuildHooks[0]!()
+      await oldPushStarted.promise
+      await manager.stop()
+      expect((await manager.start(singleSource)).phase).toBe('active')
+      rebuildHooks[2]!()
+      await newRebuildStarted.promise
+      manager.reportAnchor({ official: { generation: 'gen', sequence: 0, inSegmentOffset: 0, cc: 0 } })
+      oldPush.resolve()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(rebuildHooks).toHaveLength(4)
+      newOutput.resolve()
+      await vi.waitFor(() => expect(rebuildHooks).toHaveLength(5))
+      await vi.waitFor(() => expect(manager.state().phase).toBe('active'))
+    } finally {
+      oldPush.resolve()
+      newOutput.resolve()
+      await manager.dispose()
     }
   })
 

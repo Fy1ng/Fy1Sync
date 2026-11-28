@@ -230,6 +230,7 @@ export class CastMuxer {
   private readonly outputWaiters = new Set<() => void>()
   private unsubscribeSnapshots?: () => void
   private transportHandle?: AdaptiveTransport
+  private directoryCreation?: Promise<string | undefined>
   private child?: BufferChild
   private childExited = false
   private pollTimer?: ReturnType<typeof setTimeout>
@@ -301,15 +302,18 @@ export class CastMuxer {
 
     const dual = this.videoRole !== this.audioRole
     const probeFn = this.options.probe ?? probeBufferedSegment
+    const signal = this.abort.signal
+    const probeOptions = { ffprobePath: this.options.ffprobePath, signal }
     const [videoProbe, audioProbe] = dual
       ? await Promise.all([
-        probeFn(videoSnap, videoStartSeg, { ffprobePath: this.options.ffprobePath }),
-        probeFn(audioSnap, audioStartSeg, { ffprobePath: this.options.ffprobePath }),
+        probeFn(videoSnap, videoStartSeg, probeOptions),
+        probeFn(audioSnap, audioStartSeg, probeOptions),
       ])
       : await (async () => {
-        const single = await probeFn(videoSnap, videoStartSeg, { ffprobePath: this.options.ffprobePath })
+        const single = await probeFn(videoSnap, videoStartSeg, probeOptions)
         return [single, single] as const
       })()
+    signal.throwIfAborted()
     const compatibility = classifyCastCodecs(videoProbe, audioProbe)
     this.compatibilityValue = compatibility
     if (!compatibility.recommendedOutput || compatibility.unsupportedReason) {
@@ -330,12 +334,18 @@ export class CastMuxer {
     }
     this.outputContainerValue = desiredOutput
 
-    await mkdir(this.directory, { recursive: true, mode: 0o700 })
+    this.directoryCreation = mkdir(this.directory, { recursive: true, mode: 0o700 })
+    await this.directoryCreation
+    signal.throwIfAborted()
     const tool = typeof this.options.ffmpegPath === 'function'
       ? await this.options.ffmpegPath()
       : this.options.ffmpegPath ?? await locateTool('ffmpeg')
+    signal.throwIfAborted()
     if (dual) {
-      this.transportHandle = await (this.options.transport ?? adaptiveTransport)(this.abort.signal)
+      const transport = await (this.options.transport ?? adaptiveTransport)(signal)
+      if (signal.aborted) transport.close()
+      signal.throwIfAborted()
+      this.transportHandle = transport
     }
 
     const args = buildCastFfmpegArgs({
@@ -496,6 +506,7 @@ export class CastMuxer {
       }
       await Promise.allSettled(this.feedTasks)
       await this.refreshPromise?.catch(() => {})
+      await this.directoryCreation?.catch(() => {})
       if (!this.options.keepDirectoryOnStop) {
         await rm(this.directory, { recursive: true, force: true }).catch(() => {})
       }

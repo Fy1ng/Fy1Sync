@@ -131,32 +131,64 @@ export function parseDlnaDeviceXml(xml: string, locationUrl: string, allowLoopba
   }
 }
 
-async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
-  const lengthHeader = Number(response.headers.get('content-length'))
-  if (Number.isFinite(lengthHeader) && lengthHeader > maxBytes) {
-    throw new Error('DLNA response exceeded size limit')
+async function readBoundedText(response: Response, signal: AbortSignal): Promise<string> {
+  const length = Number(response.headers.get('content-length'))
+  if (length > MAX_XML_BYTES) throw new Error('DLNA response exceeded size limit')
+  if (!response.body) return ''
+
+  const reader = response.body.getReader()
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    const decoder = new TextDecoder()
+    let text = ''
+    let bytes = 0
+    while (true) {
+      const { done, value } = await reader.read()
+      signal.throwIfAborted()
+      if (done) return text + decoder.decode()
+      bytes += value.byteLength
+      if (bytes > MAX_XML_BYTES) throw new Error('DLNA response exceeded size limit')
+      text += decoder.decode(value, { stream: true })
+    }
+  } catch (error) {
+    cancel()
+    throw error
+  } finally {
+    signal.removeEventListener('abort', cancel)
+    reader.releaseLock()
   }
-  const buffer = Buffer.from(await response.arrayBuffer())
-  if (buffer.byteLength > maxBytes) throw new Error('DLNA response exceeded size limit')
-  return buffer.toString('utf8')
 }
 
-async function fetchWithTimeout(
+async function fetchBoundedText(
   url: string,
   init: RequestInit,
   options: DlnaFetchOptions,
-): Promise<Response> {
+): Promise<{ ok: boolean; status: number; text: string }> {
   const controller = new AbortController()
+  const signal = controller.signal
   const timeoutMs = options.timeoutMs ?? 3_000
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  const onAbort = () => controller.abort()
+  options.signal?.throwIfAborted()
+  const timer = setTimeout(() => controller.abort(new DOMException('DLNA request timed out', 'TimeoutError')), timeoutMs)
+  const onAbort = () => controller.abort(options.signal?.reason)
   options.signal?.addEventListener('abort', onAbort, { once: true })
   try {
-    return await (options.fetchImpl ?? fetch)(url, {
+    const response = await (options.fetchImpl ?? fetch)(url, {
       ...init,
       redirect: 'error',
-      signal: controller.signal,
+      signal,
     })
+    signal.throwIfAborted()
+    if (!response.ok && init.method === 'GET') {
+      controller.abort()
+      void response.body?.cancel().catch(() => {})
+      return { ok: false, status: response.status, text: '' }
+    }
+    const text = await readBoundedText(response, signal)
+    return { ok: response.ok, status: response.status, text }
+  } catch (error) {
+    controller.abort()
+    throw error
   } finally {
     clearTimeout(timer)
     options.signal?.removeEventListener('abort', onAbort)
@@ -172,15 +204,17 @@ export async function fetchDlnaDevice(
   options: DlnaFetchOptions = {},
 ): Promise<DlnaDevice | null> {
   const validated = validateDlnaUrl(locationUrl, options.allowLoopback)
-  const response = await fetchWithTimeout(validated.href, { method: 'GET' }, options)
+  const timeoutMs = options.timeoutMs ?? 3_000
+  const deadline = performance.now() + timeoutMs
+  const response = await fetchBoundedText(validated.href, { method: 'GET' }, { ...options, timeoutMs })
   if (!response.ok) return null
-  const xml = await readBoundedText(response, MAX_XML_BYTES)
-  const device = parseDlnaDeviceXml(xml, validated.href, options.allowLoopback)
+  const device = parseDlnaDeviceXml(response.text, validated.href, options.allowLoopback)
   if (!device) return null
 
-  if (device.connectionManagerControlUrl) {
+  const remainingMs = deadline - performance.now()
+  if (device.connectionManagerControlUrl && remainingMs > 0) {
     try {
-      const sinkInfo = await querySinkProtocolInfo(device.connectionManagerControlUrl, options)
+      const sinkInfo = await querySinkProtocolInfo(device.connectionManagerControlUrl, { ...options, timeoutMs: remainingMs })
       if (sinkInfo) {
         const lower = sinkInfo.toLowerCase()
         device.supportsHlsHint = lower.includes('mpegurl') || lower.includes('m3u8')
@@ -209,7 +243,7 @@ async function soapRequest(
     + '</s:Body>'
     + '</s:Envelope>'
 
-  const response = await fetchWithTimeout(validated.href, {
+  const { ok, status, text } = await fetchBoundedText(validated.href, {
     method: 'POST',
     headers: {
       'content-type': 'text/xml; charset="utf-8"',
@@ -217,14 +251,13 @@ async function soapRequest(
     },
     body: envelope,
   }, options)
-  const text = await readBoundedText(response, MAX_XML_BYTES)
-  if (!response.ok) {
+  if (!ok) {
     const upnpCode = readXmlTag(text, 'errorCode')
     const upnpDesc = readXmlTag(text, 'errorDescription')
     throw new Error(
       upnpCode
         ? `DLNA ${action} 失败 (UPnP ${upnpCode}${upnpDesc ? `: ${upnpDesc}` : ''})`
-        : `DLNA ${action} 失败 (HTTP ${response.status})`,
+        : `DLNA ${action} 失败 (HTTP ${status})`,
     )
   }
   return text

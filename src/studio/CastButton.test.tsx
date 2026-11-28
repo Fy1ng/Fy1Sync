@@ -147,6 +147,42 @@ describe('CastButton', () => {
     expect(session.snapshot.settings.muted.official).toBe(false)
   })
 
+  it('falls back to idle for incomplete IPC responses and malformed state pushes', async () => {
+    const user = userEvent.setup()
+    const malformed = { ...idleCastState({ phase: 'active' }), interfaces: [null], syncStatus: undefined }
+    let featureListener: ((event: { topic: string; data: unknown }) => void) | undefined
+    subscribeSpy.mockImplementation(cb => {
+      featureListener = cb as typeof featureListener
+      return () => {}
+    })
+    featureSpy.mockImplementation(async method => {
+      if (method === 'scanCastDevices') return { ok: true, value: { interfaces: [] } } as never
+      if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: false } } as never
+      return { ok: true } as never
+    })
+    await session.loadSource('official', {
+      input: 'official', url: 'app://app/test-sources/official.mp4', kind: 'file', label: 'Official', viaProxy: false, loop: false,
+    })
+    session.flush()
+    render(<SessionProvider session={session}><CastButton /></SessionProvider>)
+
+    const trigger = screen.getByRole('button', { name: '局域网投屏' })
+    await user.click(trigger)
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('scanCastDevices', undefined))
+    expect(screen.getByText('未开启')).toBeInTheDocument()
+    const startButton = screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' })
+    expect(startButton).toBeDisabled()
+
+    act(() => featureListener?.({ topic: 'cast', data: idleCastState({ phase: 'starting' }) }))
+    expect(screen.getByText('正在启动…')).toBeInTheDocument()
+    act(() => featureListener?.({ topic: 'cast', data: { ...malformed, interfaces: [] } }))
+    expect(screen.getByText('未开启')).toBeInTheDocument()
+    act(() => featureListener?.({ topic: 'cast', data: idleCastState() }))
+    expect(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' })).toBeEnabled()
+    act(() => featureListener?.({ topic: 'cast', data: malformed }))
+    expect(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' })).toBeDisabled()
+  })
+
   it('auto-stops active cast when all sources unload, refreshes stale LAN IP on network/panel change, and marks auto-follow seeks as internal', async () => {
     const user = userEvent.setup()
     let currentState = idleCastState()

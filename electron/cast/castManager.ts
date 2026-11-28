@@ -146,6 +146,7 @@ export class CastManager {
   private readonly firstSegmentTimeoutMs: number
   private server: CastServer | null = null
   private muxer: CastMuxer | null = null
+  private readonly startingMuxers = new Map<CastMuxer, () => Promise<void>>()
   private activePlan: CastAlignmentPlan | null = null
   private muxerVideoOrigin: CastOriginTracker | null = null
   private muxerAudioOrigin: CastOriginTracker | null = null
@@ -294,8 +295,8 @@ export class CastManager {
 
   async start(input: CastStartInput): Promise<CastState> {
     if (this.disposed) throw new Error('投屏服务已关闭')
-    await this.stopInternal(false)
-    const seq = ++this.sessionSeq
+    const seq = await this.stopInternal(false)
+    if (seq !== this.sessionSeq || this.disposed) return this.state()
 
     const interfaces = this.readInterfaces()
     const iface = (input.bindAddress
@@ -369,9 +370,10 @@ export class CastManager {
         format,
       )
       if (seq !== this.sessionSeq || this.disposed) {
-        await muxer.stop()
+        await this.startingMuxers.get(muxer)?.()
         return this.state()
       }
+      this.startingMuxers.delete(muxer)
       this.muxer = muxer
       this.activePlan = plan
       this.muxerVideoOrigin = videoOrigin
@@ -439,7 +441,8 @@ export class CastManager {
       }
     } catch (error) {
       if (seq === this.sessionSeq && !this.disposed) {
-        await this.stopInternal(false)
+        const stoppedSeq = await this.stopInternal(false)
+        if (stoppedSeq !== this.sessionSeq || this.disposed) return this.state()
         this.emit({
           phase: 'error',
           error: error instanceof Error ? error.message : '开启局域网投屏失败',
@@ -655,6 +658,7 @@ export class CastManager {
       ffmpegPath: this.options.ffmpegPath,
       ffprobePath: this.options.ffprobePath,
       onOutput: snapshot => {
+        if (seq !== this.sessionSeq || this.disposed || initialSettled) return
         if (snapshot.segments.length >= targetInitialSegments) {
           if (graceTimer) clearTimeout(graceTimer)
           resolveInitialOutput?.()
@@ -679,35 +683,43 @@ export class CastManager {
       },
     })
 
-    const compatibility = await muxer.start()
-    if (startupRebuildReason) {
-      if (graceTimer) clearTimeout(graceTimer)
-      await muxer.stop().catch(() => {})
-      await rm(muxer.directory, { recursive: true, force: true }).catch(() => {})
-      throw new StartupRebuildAbortError(startupRebuildReason)
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+    let cleanup: Promise<void> | undefined
+    const stopStartup = () => {
+      clearTimeout(timeoutTimer)
+      clearTimeout(graceTimer)
+      rejectInitialOutput?.(new Error('cast muxer startup cancelled'))
+      if (!cleanup) {
+        cleanup = this.stopAndRemoveMuxer(muxer).finally(() => this.startingMuxers.delete(muxer))
+      }
+      return cleanup
     }
-    const currentCount = muxer.outputSnapshot()?.segments.length ?? 0
-    if (currentCount >= targetInitialSegments) {
-      resolveInitialOutput?.()
-    } else {
-      let timeoutTimer: ReturnType<typeof setTimeout> | undefined
-      await Promise.race([
-        initialOutput,
-        new Promise<void>((_resolve, reject) => {
-          timeoutTimer = setTimeout(() => reject(new Error('投屏合流首片生成超时，请检查两路片源是否正常播放')), this.firstSegmentTimeoutMs)
-        }),
-      ]).catch(async error => {
-        if (timeoutTimer) clearTimeout(timeoutTimer)
-        if (graceTimer) clearTimeout(graceTimer)
-        await muxer.stop().catch(() => {})
-        await rm(muxer.directory, { recursive: true, force: true }).catch(() => {})
-        throw error
-      })
-      if (timeoutTimer) clearTimeout(timeoutTimer)
-    }
-    if (graceTimer) clearTimeout(graceTimer)
+    this.startingMuxers.set(muxer, stopStartup)
 
-    return { muxer, plan, videoOrigin, audioOrigin, compatibility, usedFallbackAnchor, startupRebuildReason }
+    try {
+      const compatibility = await muxer.start()
+      if (startupRebuildReason) throw new StartupRebuildAbortError(startupRebuildReason)
+      if (seq !== this.sessionSeq || this.disposed) throw new Error('cast muxer startup cancelled')
+      if ((muxer.outputSnapshot()?.segments.length ?? 0) >= targetInitialSegments) {
+        resolveInitialOutput?.()
+      }
+      timeoutTimer = setTimeout(() => {
+        rejectInitialOutput?.(new Error('投屏合流首片生成超时，请检查两路片源是否正常播放'))
+      }, this.firstSegmentTimeoutMs)
+      await initialOutput
+      return { muxer, plan, videoOrigin, audioOrigin, compatibility, usedFallbackAnchor, startupRebuildReason }
+    } catch (error) {
+      await stopStartup()
+      throw error
+    } finally {
+      clearTimeout(timeoutTimer)
+      clearTimeout(graceTimer)
+    }
+  }
+
+  private async stopAndRemoveMuxer(muxer: CastMuxer): Promise<void> {
+    await muxer.stop().catch(() => {})
+    await rm(muxer.directory, { recursive: true, force: true }).catch(() => {})
   }
 
   private async handleMuxerRebuildSignal(reason: CastRebuildReason): Promise<void> {
@@ -740,17 +752,16 @@ export class CastManager {
         oldOut.removedDiscontinuities + oldOut.segments.filter(seg => seg.discontinuity).length,
       )
     }
-    this.muxer = null
-    this.activePlan = null
-    this.muxerVideoOrigin = null
-    this.muxerAudioOrigin = null
-    if (oldMuxer) {
-      await oldMuxer.stop().catch(() => {})
-      this.retireMuxDirectory(oldMuxer.directory)
-    }
-
     let delayQueuedRetryMs = 0
     try {
+      if (oldMuxer) await oldMuxer.stop().catch(() => {})
+      if (seq !== this.sessionSeq || this.disposed) return
+      if (oldMuxer) this.retireMuxDirectory(oldMuxer.directory)
+      this.muxer = null
+      this.activePlan = null
+      this.muxerVideoOrigin = null
+      this.muxerAudioOrigin = null
+
       const { videoRole, audioRole, format, activeDevice } = this.stateValue
       const vSnap = this.options.bufferSource.snapshot(videoRole)
       const aSnap = this.options.bufferSource.snapshot(audioRole)
@@ -767,9 +778,10 @@ export class CastManager {
         startupRebuildReason,
       } = await this.launchMuxer(videoRole, audioRole, this.latestAnchors, seq, true, format)
       if (seq !== this.sessionSeq || this.disposed) {
-        await muxer.stop()
+        await this.startingMuxers.get(muxer)?.()
         return
       }
+      this.startingMuxers.delete(muxer)
       this.muxer = muxer
       this.activePlan = plan
       this.muxerVideoOrigin = videoOrigin
@@ -812,27 +824,29 @@ export class CastManager {
         }
       }
     } finally {
-      this.rebuildInFlight = false
-      const queued = this.pendingRebuildNotice
-      this.pendingRebuildNotice = null
-      if (queued && seq === this.sessionSeq && !this.disposed && this.server) {
-        const scheduleNext = () => {
-          if (seq !== this.sessionSeq || this.disposed || !this.server) return
-          const { videoRole, audioRole } = this.stateValue
-          const vSnap = this.options.bufferSource.snapshot(videoRole)
-          const aSnap = this.options.bufferSource.snapshot(audioRole)
-          if (vSnap && vSnap.segments.length > 0 && aSnap && aSnap.segments.length > 0) {
-            void this.rebuildMuxer(queued)
+      if (seq === this.sessionSeq && !this.disposed) {
+        this.rebuildInFlight = false
+        const queued = this.pendingRebuildNotice
+        this.pendingRebuildNotice = null
+        if (queued && this.server) {
+          const scheduleNext = () => {
+            if (seq !== this.sessionSeq || this.disposed || !this.server) return
+            const { videoRole, audioRole } = this.stateValue
+            const vSnap = this.options.bufferSource.snapshot(videoRole)
+            const aSnap = this.options.bufferSource.snapshot(audioRole)
+            if (vSnap && vSnap.segments.length > 0 && aSnap && aSnap.segments.length > 0) {
+              void this.rebuildMuxer(queued)
+            }
           }
-        }
-        if (delayQueuedRetryMs > 0) {
-          if (this.queuedRebuildTimer !== undefined) clearTimeout(this.queuedRebuildTimer)
-          this.queuedRebuildTimer = setTimeout(() => {
-            this.queuedRebuildTimer = undefined
+          if (delayQueuedRetryMs > 0) {
+            if (this.queuedRebuildTimer !== undefined) clearTimeout(this.queuedRebuildTimer)
+            this.queuedRebuildTimer = setTimeout(() => {
+              this.queuedRebuildTimer = undefined
+              scheduleNext()
+            }, delayQueuedRetryMs)
+          } else {
             scheduleNext()
-          }, delayQueuedRetryMs)
-        } else {
-          scheduleNext()
+          }
         }
       }
     }
@@ -925,8 +939,8 @@ export class CastManager {
     await Promise.all(dirs.map(dir => rm(dir, { recursive: true, force: true }).catch(() => {})))
   }
 
-  private async stopInternal(emitIdle: boolean): Promise<void> {
-    this.sessionSeq += 1
+  private async stopInternal(emitIdle: boolean): Promise<number> {
+    const seq = ++this.sessionSeq
     if (this.driftTimer !== undefined) { clearTimeout(this.driftTimer); this.driftTimer = undefined }
     if (this.noClientTimer !== undefined) { clearTimeout(this.noClientTimer); this.noClientTimer = undefined }
     if (this.queuedRebuildTimer !== undefined) { clearTimeout(this.queuedRebuildTimer); this.queuedRebuildTimer = undefined }
@@ -948,18 +962,14 @@ export class CastManager {
     this.pendingRebuildNotice = null
     this.consecutiveStartupAborts = 0
 
-    if (device) {
-      await (this.options.dlnaStop ?? dlnaStop)(device, { timeoutMs: 1_500 }).catch(() => {})
-    }
     await Promise.all([
-      muxer?.stop().catch(() => {}),
+      ...[...this.startingMuxers.values()].map(stop => stop()),
+      muxer && this.stopAndRemoveMuxer(muxer),
+      this.cleanupRetiredDirectories(),
+      device && (this.options.dlnaStop ?? dlnaStop)(device, { timeoutMs: 1_500 }).catch(() => {}),
       server?.close().catch(() => {}),
     ])
-    if (muxer) {
-      await rm(muxer.directory, { recursive: true, force: true }).catch(() => {})
-    }
-    await this.cleanupRetiredDirectories()
-    if (emitIdle && !this.disposed) {
+    if (emitIdle && seq === this.sessionSeq && !this.disposed) {
       this.emit({
         phase: 'idle',
         activeDevice: null,
@@ -972,5 +982,6 @@ export class CastManager {
         error: null,
       })
     }
+    return seq
   }
 }
