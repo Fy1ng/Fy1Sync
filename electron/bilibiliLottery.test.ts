@@ -97,7 +97,7 @@ describe('Bilibili lottery service lifecycle', () => {
     s.service.dispose()
     await expect(s.service.read(s.args, s.context)).rejects.toMatchObject({ code: 'service-closed' })
   })
-  it('bounds a hung provider and requires a new token after lease expiry', async () => {
+  it('bounds a hung provider as not-available without retiring the watch until lease expiry', async () => {
     vi.useFakeTimers()
     vi.spyOn(AbortSignal, 'timeout').mockImplementation(milliseconds => {
       const controller = new AbortController()
@@ -106,12 +106,31 @@ describe('Bilibili lottery service lifecycle', () => {
     })
     const s = setup(vi.fn<BilibiliLotteryDeps['read']>(async () => new Promise(() => {})))
     const pending = s.service.read(s.args, s.context)
-    const cancelled = expect(pending).rejects.toThrow()
+    const timedOut = expect(pending).rejects.toMatchObject({ code: 'not-available' })
     await vi.advanceTimersByTimeAsync(10_001)
-    await cancelled
+    await timedOut
     s.clock.now += 66_000
-    await expect(s.service.read(s.args, s.context)).rejects.toThrow()
+    await expect(s.service.read(s.args, s.context)).rejects.toMatchObject({ code: 'cancelled' })
     s.read.mockResolvedValue(parseBilibiliLottery({ code: 0, data: null }, '21452505', s.clock.now))
     expect((await s.service.read({ ...s.args, watchId: 'resumed' }, s.context)).phase).toBe('empty')
+  })
+
+  it('invalidates only the target slot and rolls reminder deduplication via LRU eviction beyond 1024 entries', async () => {
+    let activityId = 1
+    const s = setup(vi.fn<BilibiliLotteryDeps['read']>(async () => parseBilibiliLottery(bilibiliLotteryFixture({ id: activityId }), '21452505', s.clock.now)))
+    await s.service.read({ ...s.args, slot: 'official', watchId: 'official-watch' }, s.context)
+    await s.service.read({ ...s.args, slot: 'commentary', watchId: 'commentary-watch', reminders: true }, s.context)
+    s.service.invalidateSlot('official')
+    await expect(s.service.read({ ...s.args, slot: 'official', watchId: 'official-watch' }, s.context)).rejects.toMatchObject({ code: 'cancelled' })
+    // Commentary watch remains active after official slot invalidation.
+    expect((await s.service.read({ ...s.args, slot: 'commentary', watchId: 'commentary-watch', reminders: true }, s.context)).room).toBe('21452505')
+    // Fill past 1024 distinct activity IDs and verify notifications keep firing via LRU eviction.
+    for (let i = 2; i <= 1030; i++) {
+      activityId = i
+      s.clock.now += 6_000
+      const snap = await s.service.read({ ...s.args, slot: 'commentary', watchId: 'commentary-watch', reminders: true }, s.context)
+      expect(snap.reminder).toBe(true)
+    }
+    expect(s.notify).toHaveBeenCalledTimes(1030)
   })
 })

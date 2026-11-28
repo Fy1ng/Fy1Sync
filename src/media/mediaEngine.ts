@@ -415,8 +415,14 @@ export class MediaEngine {
           this.readElement(role)
         },
         onRecovered: () => {
-          if (!current() || this.state[role].status !== 'error') return
-          this.state[role] = { ...this.state[role], error: null, status: 'loading' }
+          if (!current()) return
+          const previous = this.state[role]
+          if (previous.status !== 'error' && !previous.error) return
+          this.state[role] = {
+            ...previous,
+            error: null,
+            status: previous.status === 'error' ? 'loading' : previous.status,
+          }
           this.readElement(role)
         },
       }, controller.signal)

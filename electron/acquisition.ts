@@ -170,6 +170,7 @@ export class Acquisition implements AcquisitionService {
     try {
       readiness.activate()
       this.activeGenerations.set(role, generation)
+      this.publicStreams.delete(role)
       const local = await this.deps.buffer.start(role, prepare)
       await readiness.promise
       if (generation !== this.generations.get(role) || this.disposed) return cancelled()

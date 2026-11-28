@@ -11,16 +11,26 @@ type ChallengeTarget = { targetId: string; type: string; url: string; parentFram
 /** Runs against the iframe owner in its parent's isolated world. Returns no page content. */
 function inspectFrameOwner(this: HTMLIFrameElement): FrameGeometry | null {
   if (!(this instanceof HTMLIFrameElement) || !this.isConnected || this.ownerDocument !== document) return null
+  const rect = this.getBoundingClientRect(), style = getComputedStyle(this)
+  const fixedPosition = style.position === 'fixed'
   for (let node: Element | null = this; node; node = node.parentElement) {
-    const style = getComputedStyle(node)
-    if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true' || style.display === 'none'
-      || style.visibility === 'hidden' || style.visibility === 'collapse' || Number(style.opacity) === 0) return null
-    if (style.transform && style.transform !== 'none') {
-      const matrix = new DOMMatrixReadOnly(style.transform)
+    const ancestorStyle = node === this ? style : getComputedStyle(node)
+    if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true' || ancestorStyle.display === 'none'
+      || ancestorStyle.visibility === 'hidden' || ancestorStyle.visibility === 'collapse' || Number(ancestorStyle.opacity) === 0) return null
+    if (ancestorStyle.transform && ancestorStyle.transform !== 'none') {
+      const matrix = new DOMMatrixReadOnly(ancestorStyle.transform)
       if (!matrix.is2D || matrix.b !== 0 || matrix.c !== 0 || matrix.a <= 0 || matrix.d <= 0) return null
     }
+    if (node !== this && !fixedPosition && node !== document.documentElement && node !== document.body) {
+      const clipX = ancestorStyle.overflowX === 'hidden' || ancestorStyle.overflowX === 'clip'
+      const clipY = ancestorStyle.overflowY === 'hidden' || ancestorStyle.overflowY === 'clip'
+      if (clipX || clipY) {
+        const clip = node.getBoundingClientRect()
+        if ((clipX && (rect.left < clip.left - 1 || rect.right > clip.right + 1))
+          || (clipY && (rect.top < clip.top - 1 || rect.bottom > clip.bottom + 1))) return null
+      }
+    }
   }
-  const rect = this.getBoundingClientRect(), style = getComputedStyle(this)
   const number = (value: string) => parseFloat(value) || 0
   const left = number(style.borderLeftWidth) + number(style.paddingLeft)
   const right = number(style.borderRightWidth) + number(style.paddingRight)
@@ -198,7 +208,7 @@ export class LoginPageBroker {
         && !frames.some(frame => this.adapter.acceptsFrame(frame.url))
       this.last = selected ?? null
       if (selected?.snapshot.challenge && !challenges.includes(selected) && selected.frame.id !== frames[0]?.id) {
-        selected.snapshot.challenge = await this.translateRegion(selected.frame, selected.snapshot.challenge)
+        selected.snapshot.challenge = await this.translateRegion(selected.frame, selected.snapshot.challenge, frames)
       }
       return selected?.snapshot ?? { page: initializing ? 'loading' : 'unknown' }
     } catch { return { page: 'loading' } }
@@ -221,13 +231,19 @@ export class LoginPageBroker {
   }
 
   /** Only visible challenge owners under the platform's own documents can affect presentation. */
-  private async challengeFrameGeometry(frame: Frame, frames: Frame[]): Promise<FrameGeometry[] | null> {
+  private challengeFrameGeometry(frame: Frame, frames: Frame[]): Promise<FrameGeometry[] | null> {
+    return this.frameOwnerGeometry(frame, frames, false)
+  }
+
+  private async frameOwnerGeometry(frame: Frame, frames: Frame[], allowEntryParent: boolean): Promise<FrameGeometry[] | null> {
     const geometry: FrameGeometry[] = []
     let current = frame
     try {
       while (current.parentId) {
         const parent = frames.find(item => item.id === current.parentId)
-        if (!parent || !this.adapter.acceptsFrame(parent.url)) return null
+        const allowedParent = Boolean(parent && (this.adapter.acceptsFrame(parent.url)
+          || (allowEntryParent && parent.url === this.adapter.entryUrl && Boolean(this.adapter.prepareScript))))
+        if (!parent || !allowedParent) return null
         const debug = this.contents.debugger
         const owner = await debug.sendCommand('DOM.getFrameOwner', { frameId: current.id }, parent.sessionId) as { backendNodeId?: number }
         if (!owner.backendNodeId) return null
@@ -258,16 +274,13 @@ export class LoginPageBroker {
     return parseLoginPageSnapshot({ page: 'challenge', challenge: mapped })?.challenge
   }
 
-  /** CDP gives the iframe's top-document content quad, preserving the original challenge DOM. */
-  private async translateRegion(frame: Frame, region: NonNullable<LoginPageSnapshot['challenge']>): Promise<LoginPageSnapshot['challenge']> {
-    try {
-      const debug = this.contents.debugger
-      const owner = await debug.sendCommand('DOM.getFrameOwner', { frameId: frame.id }) as { backendNodeId?: number }
-      if (!owner.backendNodeId) return undefined
-      const model = await debug.sendCommand('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }) as { model?: { content?: number[] } }
-      const quad = model.model?.content
-      if (!quad || quad.length !== 8 || quad.some(value => !Number.isFinite(value))) return undefined
-      return { ...region, x: region.x + Math.min(quad[0]!, quad[2]!, quad[4]!, quad[6]!), y: region.y + Math.min(quad[1]!, quad[3]!, quad[5]!, quad[7]!) }
-    } catch { return undefined }
+  /** Map a same-process child frame's challenge region through every visible, unclipped ancestor iframe. */
+  private async translateRegion(
+    frame: Frame,
+    region: NonNullable<LoginPageSnapshot['challenge']>,
+    frames: Frame[],
+  ): Promise<LoginPageSnapshot['challenge']> {
+    const owners = await this.frameOwnerGeometry(frame, frames, true)
+    return owners ? this.mapChallengeRegion(region, owners) : undefined
   }
 }

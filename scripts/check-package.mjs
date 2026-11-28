@@ -23,7 +23,7 @@ if (!evidence.startsWith(path.join(root, '.runtime-cache') + path.sep)) throw ne
 await mkdir(evidence, { recursive: true })
 const directory = path.join(root, '.release', 'win-unpacked')
 const resources = path.join(directory, 'resources')
-const forbidden = /(?:^|\/)(?:test-sources|cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i
+const forbidden = /(?:^|\/)(?:test-sources|cookies|login-cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i
 function forbiddenPath(name) {
   // This is locked undici implementation code, not browser/account cookie data.
   if (/^(?:resources\/tools\/)?provider\/server\/node_modules\/undici\/lib\/web\/cookies(?:\/|$)/.test(name)) return false

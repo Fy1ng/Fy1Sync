@@ -251,6 +251,18 @@ Fy1Sync 把这两路直播放进同一个播放器:
 </details>
 
 <details>
+<summary>Windows 双击启动闪退、无界面或提示启动失败?</summary>
+
+<br>
+
+- **安全软件注入冲突 (如卡巴斯基 / Kaspersky 免费版等)**: 部分安全软件向渲染进程注入 Hook DLL 时, 会与 Electron 43+ 的 Chromium 渲染进程沙箱初始化冲突, 触发 `0x80000003` (`-2147483645`) 崩溃.
+  - 应用保持渲染进程沙箱开启，并在启动失败时显示排查提示。诊断日志位于 `%APPDATA%\Fy1Sync\logs\startup.log`。
+  - 请检查安全软件的拦截记录，确认安装包来源后将 `Fy1Sync.exe` 加入受信任列表，再重新启动。
+- **显卡驱动或缓存损坏导致的启动异常**: 连续崩溃后应用会自动清理临时缓存并切到关闭硬件加速的兼容模式; 如需手动恢复硬件加速, 可附加 `--enable-hardware-acceleration` 启动一次.
+
+</details>
+
+<details>
 <summary>画面花屏, 绿屏或黑屏?</summary>
 
 <br>

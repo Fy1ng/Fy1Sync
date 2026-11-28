@@ -28,8 +28,29 @@ export interface StartupGuardOptions {
 }
 
 export const STARTUP_STATE_FILE = 'startup-state.json'
+export const WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE = -2147483645 // 0x80000003 (STATUS_BREAKPOINT)
+export const WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED = 0x80000003
 const MAX_STATE_BYTES = 4096
 const CRASH_THRESHOLD = 2
+
+export interface RendererGoneSignal {
+  platform: NodeJS.Platform
+  reason: string
+  exitCode: number
+}
+
+/** Detect Windows renderer sandbox initialization breakpoint crashes (0x80000003 / -2147483645). */
+export function isWindowsSandboxInitCrash(signal: RendererGoneSignal): boolean {
+  return signal.platform === 'win32'
+    && signal.reason === 'crashed'
+    && (signal.exitCode === WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE
+      || signal.exitCode === WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED)
+}
+
+/** Never carry a sandbox override into startup recovery. */
+export function buildSafeRestartArgs(argv: readonly string[]): string[] {
+  return argv.slice(1).filter(arg => !/^--no-sandbox(?:=|$)/.test(arg))
+}
 
 /** Pure transient Chromium cache directories safe to purge without affecting user credentials or settings. */
 export const TRANSIENT_CHROMIUM_CACHES = [
@@ -196,7 +217,6 @@ export class StartupGuard {
     this.booted = true
     const timestamp = this.now()
     const previous = this.state
-
     if (this.options.forceHardwareAcceleration) {
       this.state = {
         version: 1,
@@ -208,7 +228,12 @@ export class StartupGuard {
         updatedAt: timestamp,
       }
       writeState(this.root, this.file, this.state)
-      return { disableHardwareAcceleration: false, selfHealed: false, cachesPurged: [], state: this.snapshot() }
+      return {
+        disableHardwareAcceleration: false,
+        selfHealed: false,
+        cachesPurged: [],
+        state: this.snapshot(),
+      }
     }
 
     const interrupted = previous.lastStage === 'booting' || previous.lastStage === 'window-created'
@@ -298,6 +323,7 @@ export class StartupGuard {
   /** Used by manual recovery actions before relaunching into software-rendered safe mode. */
   prepareSafeRestart(): string[] {
     const purged = purgeTransientChromiumCaches(this.root)
+    const timestamp = this.now()
     this.state = {
       version: 1,
       uncleanBoots: 0,
@@ -305,7 +331,7 @@ export class StartupGuard {
       rendererCrashCount: 0,
       disableHardwareAcceleration: true,
       lastStage: 'clean-exit',
-      updatedAt: this.now(),
+      updatedAt: timestamp,
     }
     writeState(this.root, this.file, this.state)
     return purged

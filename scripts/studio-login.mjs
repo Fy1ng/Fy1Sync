@@ -128,7 +128,9 @@ async function main() {
   const source = resolveIsolatedLoginSource(option('from'))
   const profile = join(root, '.runtime-cache', 'login-profile')
 
-  if (!await exists(join(source, 'cookies')) && !await exists(join(source, 'login-cookies')) && !await exists(join(source, 'douyu'))) {
+  const isDirectory = targetPath => stat(targetPath).then(entry => entry.isDirectory(), () => false)
+  const cookieDirectory = await isDirectory(join(source, 'login-cookies')) ? 'login-cookies' : 'cookies'
+  if (!await isDirectory(join(source, cookieDirectory)) && !await isDirectory(join(source, 'douyu'))) {
     console.error(`在 ${source} 里没找到隔离测试登录信息。请确认该隔离目录包含 cookies、login-cookies 或 douyu。`)
     process.exit(1)
   }
@@ -139,8 +141,8 @@ async function main() {
   if (flag('refresh') || !await exists(profile)) {
     await rm(profile, { recursive: true, force: true })
     await mkdir(profile, { recursive: true })
-    for (const entry of ['cookies', 'login-cookies', 'browser-profile', 'douyu']) {
-      if (await exists(join(source, entry))) {
+    for (const entry of [cookieDirectory, 'browser-profile', 'douyu']) {
+      if (await isDirectory(join(source, entry))) {
         await cp(join(source, entry), join(profile, entry), { recursive: true, filter: itemPath => !skip(itemPath) })
       }
     }

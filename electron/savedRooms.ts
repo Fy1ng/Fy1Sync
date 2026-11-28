@@ -8,7 +8,7 @@ import { PrivateJsonStore } from './privateJsonStore'
 
 export interface SavedRoomsStorage { version: 1; rooms: SavedRoom[] }
 export interface SavedRoomsOptions {
-  store?: { load(): unknown; save(value: SavedRoomsStorage): void }
+  store?: { load(): unknown; save(value: SavedRoomsStorage): void; saveAsync?: (value: SavedRoomsStorage) => Promise<void> }
   now?: () => number
   id?: () => string
 }
@@ -118,7 +118,8 @@ function storedRooms(raw: unknown): SavedRoom[] {
 /** Main-process favorites with private atomic persistence and detached public snapshots. */
 export class SavedRoomsStore {
   private rooms: SavedRoom[] = []
-  private readonly store: { load(): unknown; save(value: SavedRoomsStorage): void }
+  private revision = 0
+  private readonly store: { load(): unknown; save(value: SavedRoomsStorage): void; saveAsync?: (value: SavedRoomsStorage) => Promise<void> }
   private readonly now: () => number
   private readonly id: () => string
 
@@ -169,10 +170,9 @@ export class SavedRoomsStore {
     return { removed: true }
   }
 
-  /** A failed attempt never replaces the last successful metadata snapshot. */
-  recordAttempt(id: string, attemptedAt: number, result: SavedRoomMetadata | string): void {
+  private computeAttemptRooms(id: string, attemptedAt: number, result: SavedRoomMetadata | string): SavedRoom[] | null {
     const current = this.rooms.find(room => room.id === id)
-    if (!current) return
+    if (!current) return null
     if (!timestamp(attemptedAt)) throw new SavedRoomsError('invalid-arguments')
     const updated: SavedRoom = { ...current, lastAttemptAt: attemptedAt, refreshError: typeof result === 'string' ? result : null }
     if (typeof result !== 'string') {
@@ -183,16 +183,44 @@ export class SavedRoomsStore {
       if (aliases.length > 1) {
         const kept = aliases.reduce((left, right) => left.savedAt <= right.savedAt ? left : right)
         const removed = new Set(aliases.filter(room => room.id !== kept.id).map(room => room.id))
-        this.persist(this.rooms.filter(room => !removed.has(room.id)).map(room => room.id === kept.id ? { ...kept, metadata: updated.metadata, lastAttemptAt: attemptedAt, refreshError: null } : room))
-        return
+        return this.rooms.filter(room => !removed.has(room.id)).map(room => room.id === kept.id ? { ...kept, metadata: updated.metadata, lastAttemptAt: attemptedAt, refreshError: null } : room)
       }
     }
-    this.persist(this.rooms.map(room => room.id === id ? updated : room))
+    return this.rooms.map(room => room.id === id ? updated : room)
+  }
+
+  /** A failed attempt never replaces the last successful metadata snapshot. */
+  recordAttempt(id: string, attemptedAt: number, result: SavedRoomMetadata | string): void {
+    const nextRooms = this.computeAttemptRooms(id, attemptedAt, result)
+    if (!nextRooms) return
+    this.persist(nextRooms)
+  }
+
+  /** Non-blocking metadata persistence for background polling; falls back to sync for in-memory test stores. */
+  async recordAttemptAsync(id: string, attemptedAt: number, result: SavedRoomMetadata | string): Promise<void> {
+    const nextRooms = this.computeAttemptRooms(id, attemptedAt, result)
+    if (!nextRooms) return
+    if (!this.store.saveAsync) {
+      this.persist(nextRooms)
+      return
+    }
+    const previous = this.rooms
+    const revision = ++this.revision
+    this.rooms = structuredClone(nextRooms)
+    const snapshot: SavedRoomsStorage = { version: 1, rooms: structuredClone(this.rooms) }
+    try {
+      await this.store.saveAsync(snapshot)
+    } catch {
+      if (this.revision === revision) this.rooms = previous
+      throw new SavedRoomsError('storage-failed')
+    }
   }
 
   private persist(rooms: SavedRoom[]): void {
+    // The sync snapshot includes pending metadata for retained rooms before superseding async writes.
     const next: SavedRoomsStorage = { version: 1, rooms: structuredClone(rooms) }
     try { this.store.save(next) } catch { throw new SavedRoomsError('storage-failed') }
+    this.revision++
     this.rooms = structuredClone(rooms)
   }
 }

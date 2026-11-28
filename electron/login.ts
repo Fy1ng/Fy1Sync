@@ -3,7 +3,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
-import { CookieStore, hasAuthenticationCookies, isLoginPlatform, LOGIN_PLATFORMS, douyinBrowserCookieFingerprint, validAccountIdentity } from './cookies'
+import { CookieStore, filterStorableBrowserCookies, hasAuthenticationCookies, isLoginPlatform, isStorableBrowserCookie, LOGIN_PLATFORMS, douyinBrowserCookieFingerprint, validAccountIdentity } from './cookies'
 import type { BrowserCookie, BrowserAccountIdentity, CookieHeaderPlatform, CookieStoreOptions, LoginBrowserKind, LoginCookieSession, LoginPlatform, LoginResult, LoginStatus, TemporaryCookieControls, YoutubeCookieSession } from './cookies'
 import { assertRegularPath, containedPath, powershellEnvironment } from './privateStorage'
 import type { EmbeddedLoginDriver } from './embeddedLoginContracts'
@@ -122,7 +122,7 @@ type SpawnChrome = (executable: string, args: string[], options: SpawnOptions) =
 export interface ChromeLoginDriverOptions {
   spawn?: SpawnChrome
   platform?: NodeJS.Platform
-  hasWindow?: (pid: number) => boolean | Promise<boolean>
+  hasWindow?: (pid: number, signal?: AbortSignal) => boolean | Promise<boolean>
   killTree?: (child: ChildProcess) => Promise<void>
   loginTimeoutMs?: number
   cookieTimeoutMs?: number
@@ -156,8 +156,9 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     this.platform = options.platform ?? process.platform
   }
 
-  private async hasWindow(pid: number): Promise<boolean> {
-    if (this.options.hasWindow) return this.options.hasWindow(pid)
+  private async hasWindow(pid: number, signal: AbortSignal): Promise<boolean> {
+    cancelled(signal)
+    if (this.options.hasWindow) return this.options.hasWindow(pid, signal)
     const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     return await new Promise<boolean>((resolve, reject) => {
       const child = this.spawn(executable, ['-NoProfile', '-NonInteractive', '-Command',
@@ -170,16 +171,20 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
         if (error) reject(error)
         else resolve(value)
       }
+      const onAbort = () => { child.kill(); finish(new LoginError('login-cancelled')) }
       const timer = setTimeout(() => { child.kill(); finish(new LoginError('login-failed')) }, 15_000)
+      signal.addEventListener('abort', onAbort, { once: true })
       child.stdout?.on('data', (chunk: Buffer) => {
         output += chunk.toString('utf8')
         if (output.length > 1024) { child.kill(); finish(new LoginError('login-failed')) }
       })
       child.once('error', () => finish(new LoginError('login-failed')))
       child.once('close', code => finish(code === 0 ? undefined : new LoginError('login-failed'), output.trim() === 'yes'))
+      if (signal.aborted) onAbort()
     })
   }
 
@@ -237,7 +242,7 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
         if (exited) break
         if (this.platform !== 'win32') continue
         if (!child.pid) throw new LoginError('login-failed')
-        const visible = await this.hasWindow(child.pid)
+        const visible = await this.hasWindow(child.pid, signal)
         cancelled(signal)
         if (exited) break
         if (visible) { sawWindow = true; disappearedAt = 0; continue }
@@ -305,16 +310,16 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
             if (message.error || !Array.isArray(cookies) || cookies.length > 50_000
               || cookies.some(cookie => !cookie || typeof cookie !== 'object' || typeof cookie.domain !== 'string'
                 || typeof cookie.name !== 'string' || typeof cookie.value !== 'string')) { onFailure(); return }
-            const selected: BrowserCookie[] = cookies.map(cookie => ({
+            const selected: BrowserCookie[] = filterStorableBrowserCookies(cookies.map(cookie => ({
               domain: cookie.domain as string, name: cookie.name as string, value: cookie.value as string,
-              path: cookie.path as string, httpOnly: cookie.httpOnly === true, secure: cookie.secure === true,
+              path: typeof cookie.path === 'string' && cookie.path ? cookie.path : '/', httpOnly: cookie.httpOnly === true, secure: cookie.secure === true,
               hostOnly: typeof cookie.domain === 'string' && !cookie.domain.startsWith('.'),
               session: cookie.session === true || !(typeof cookie.expires === 'number' && cookie.expires > 0),
               expirationDate: typeof cookie.expires === 'number' && cookie.expires > 0 ? cookie.expires : undefined,
               ...(cookie.sameSite === 'Strict' ? { sameSite: 'strict' as const }
                 : cookie.sameSite === 'Lax' ? { sameSite: 'lax' as const }
                   : cookie.sameSite === 'None' ? { sameSite: 'no_restriction' as const } : {}),
-            }))
+            })), platform)
             if (!hasAuthenticationCookies(selected, platform) && requestId < attempts) {
               // Poll the same profile owner instead of relaunching another reader.
               retryTimer = setTimeout(() => {
@@ -393,7 +398,7 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
             const seconds = rawExpiry > 0n ? Number(schema >= 16 ? rawExpiry / 1000n : rawExpiry) : 0
             const expirationDate = Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined
             const sameSiteNum = Number(row.sameSite)
-            selected.push({
+            const candidate: BrowserCookie = {
               domain: host,
               name,
               value,
@@ -406,7 +411,8 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
               ...(sameSiteNum === 2 ? { sameSite: 'strict' as const }
                 : sameSiteNum === 1 ? { sameSite: 'lax' as const }
                   : sameSiteNum === 0 ? { sameSite: 'no_restriction' as const } : {}),
-            })
+            }
+            if (isStorableBrowserCookie(candidate, platform)) selected.push(candidate)
           }
         } catch (error) {
           if (error instanceof LoginError) throw error
@@ -476,12 +482,7 @@ export class LoginManager {
     const promise = (async () => {
       try {
         let signingSnapshot: DouyinSigningSnapshot | null = null
-        const signing=this.options.douyinSigning
-        if (platform==='douyin' && signing) {
-          this.signingBlocked=true; this.signingProblem=undefined
-          try { await signing.clear(controller.signal,()=>revision===this.revisions[platform] && !this.disposed) }
-          catch (error) { this.signingProblem='douyin-signing-store-failed'; throw new LoginError('cookie-storage-failed',platform,error) }
-        }
+        const signing = this.options.douyinSigning
         let cookies: BrowserCookie[]
         if (platform !== 'youtube' && platform !== 'twitch' && this.options.embeddedDriver) {
           cookies = await this.options.embeddedDriver.login({ platform, signal: controller.signal, destination, accountLabel,
@@ -526,27 +527,30 @@ export class LoginManager {
         try {
           const result = await this.store.writeAsync(platform, cookies, controller.signal,
             () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform], identity, 'official')
-          if (platform==='douyin' && signing) {
-            const current=()=>!this.disposed && !this.loggingOut.has(platform) && revision===this.revisions[platform]
-            let ready=false
+          if (platform === 'douyin' && signing) {
+            const current = () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform]
+            this.signingBlocked = true
+            this.signingProblem = undefined
+            let ready = false
             try {
-              const captured=signingSnapshot as DouyinSigningSnapshot|null
-              if (!captured || captured.cookieFingerprint!==douyinBrowserCookieFingerprint(cookies,this.options.now?.())) {
-                this.signingProblem='douyin-signing-capture-unavailable'
+              await signing.clear(controller.signal, current)
+              const captured = signingSnapshot as DouyinSigningSnapshot | null
+              if (!captured || captured.cookieFingerprint !== douyinBrowserCookieFingerprint(cookies, this.options.now?.())) {
+                this.signingProblem = 'douyin-signing-capture-unavailable'
               } else {
-                const material=parseDouyinSigningSnapshot(captured)
-                await signing.save(material,controller.signal,current)
+                const material = parseDouyinSigningSnapshot(captured)
+                await signing.save(material, controller.signal, current)
                 cancelled(controller.signal)
                 if (!current()) throw new LoginError('login-cancelled')
-                this.signingBlocked=false; this.signingProblem=undefined; ready=true
+                this.signingBlocked = false; this.signingProblem = undefined; ready = true
               }
             } catch (error) {
               if (controller.signal.aborted || !current()) throw new LoginError('login-cancelled')
-              const code=typeof (error as {code?:unknown})?.code==='string' ? (error as {code:string}).code : ''
-              this.signingProblem=/^douyin-(?:signing|ticket)-[a-z-]{1,60}$/.test(code) ? code : 'douyin-signing-store-failed'
-            } finally { signingSnapshot=null }
+              const code = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : ''
+              this.signingProblem = /^douyin-(?:signing|ticket)-[a-z-]{1,60}$/.test(code) ? code : 'douyin-signing-store-failed'
+            } finally { signingSnapshot = null }
             this.revisions[platform]++
-            return {...result,signingReady:ready,...(this.signingProblem ? {signingProblem:this.signingProblem} : {})}
+            return { ...result, signingReady: ready, ...(this.signingProblem ? { signingProblem: this.signingProblem } : {}) }
           }
           this.revisions[platform]++
           return result

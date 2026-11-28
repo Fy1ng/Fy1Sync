@@ -476,4 +476,36 @@ describe('signed online update service', () => {
     await f.service.check()
     expect(f.request).not.toHaveBeenCalled()
   })
+
+  it('cleans up stale installers after upgrade or withdrawal and quarantines old cache on signing key rotation', async () => {
+    const f = await fixture()
+    await f.service.check()
+    await f.service.download('application')
+    const installersDir = path.join(f.root, 'online-updates', 'installers')
+    const staleExe = path.join(installersDir, `${'b'.repeat(64)}.exe`)
+    await writeFile(staleExe, 'old-installer')
+
+    // Starting on the upgraded app version prunes superseded installer.json and old .exe files.
+    const upgraded = new OnlineUpdateService({ ...f.options, currentAppVersion: '0.3.0' })
+    services.push(upgraded)
+    await vi.waitFor(async () => expect(await readdir(installersDir)).toEqual([]))
+    expect(await readdir(path.join(f.root, 'online-updates'))).not.toContain('installer.json')
+
+    // Rotating the embedded signing public key quarantines the old-key catalog instead of deadlocking forever.
+    const rotatedKeys = generateKeyPairSync('ed25519')
+    const rotatedSource: OnlineUpdateSource = {
+      publicKey: rotatedKeys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      mirrors: f.source.mirrors,
+    }
+    const rotatedPayload = Buffer.from(JSON.stringify({ ...f.catalog, revision: 1, frontend: null, application: null }))
+    const rotatedEnvelope: SignedUpdateCatalog = {
+      payload: rotatedPayload.toString('base64'),
+      signature: sign(null, rotatedPayload, rotatedKeys.privateKey).toString('base64'),
+    }
+    for (const mirror of rotatedSource.mirrors) f.replies.set(mirror.manifestUrl, () => Response.json(rotatedEnvelope))
+    const rotated = new OnlineUpdateService({ ...f.options, source: rotatedSource })
+    services.push(rotated)
+    expect(rotated.state().phase).toBe('idle')
+    expect((await rotated.check()).phase).toBe('idle')
+  })
 })

@@ -472,11 +472,12 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   if (options.accounts) {
     let previous = options.accounts.activeAccountId
     releases.push(options.accounts.subscribe(event => {
-      if (event.type === 'invalidated') watch.invalidateAccount(event.accountId)
+      if (event.type === 'invalidated' || event.type === 'removed') watch.invalidateAccount(event.accountId)
+      if (event.type === 'removed') automations?.removeAccount(event.accountId)
       refreshActiveLogin()
       readCache.invalidate()
       const next = options.accounts!.activeAccountId
-      const invalidated = event.type === 'invalidated' ? event.accountId : previous !== next ? previous : null
+      const invalidated = event.type === 'invalidated' || event.type === 'removed' ? event.accountId : previous !== next ? previous : null
       if (invalidated) {
         options.danmaku.deliveries.cancelAccount(invalidated)
         insights.invalidateAccount(invalidated); automations?.invalidateAccount(invalidated)

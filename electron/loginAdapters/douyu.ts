@@ -18,6 +18,10 @@ function inspectDouyu(): LoginPageSnapshot {
     return rect.width > 0 && rect.height > 0
   }
   const shown = (selector: string) => Array.from(document.querySelectorAll(selector)).some(visible)
+  // The official SDK keeps these binding/remote-login panels over the base login form.
+  // Preserve the controller's identity gate even while their nested captcha is interactive.
+  const nativeVerification = shown('#bindPhone, .location-verify-wrap')
+  const verification = nativeVerification ? { nativeVerification: true } : {}
   const region = (element: Element | undefined) => {
     if (!element || !visible(element)) return undefined
     const r = element.getBoundingClientRect()
@@ -31,14 +35,15 @@ function inspectDouyu(): LoginPageSnapshot {
     .find(element => visible(element) && !Array.from(element.querySelectorAll('.geetest_panel_success')).some(visible))
     ?? (!sentSms ? Array.from(document.querySelectorAll('.captcha-gt.render')).find(element => visible(element) && Boolean(element.querySelector('.verify-imgCode-input, .verify-imgCode-img'))) : undefined)
   const challenge = region(panel)
-  if (panel || (!shown('.geetest_panel_success') && shown('.geetest_panel, .geetest_fullpage_click_wrap, .geetest_holder, .geetest4_popup'))) return { page: 'challenge', qrStatus: 'paused', ...(challenge ? { challenge } : {}) }
+  if (panel || (!shown('.geetest_panel_success') && shown('.geetest_panel, .geetest_fullpage_click_wrap, .geetest_holder, .geetest4_popup'))) return { page: 'challenge', ...verification, qrStatus: 'paused', ...(challenge ? { challenge } : {}) }
   const visibleFrames = Array.from(document.querySelectorAll('iframe')).filter(visible)
   const challengeFrame = visibleFrames.find(frame => {
     try { return /(^|\.)(geetest\.com|geetest\.cn|geevisit\.com|captcha\.qq\.com|captcha\.gtimg\.com|captcha\.qcloud\.com)$/.test(new URL(frame.src, location.href).hostname) } catch { return false }
   })
-  if (challengeFrame) { const challenge = region(challengeFrame); return { page: 'challenge', qrStatus: 'paused', ...(challenge ? { challenge } : {}) } }
+  if (challengeFrame) { const challenge = region(challengeFrame); return { page: 'challenge', ...verification, qrStatus: 'paused', ...(challenge ? { challenge } : {}) } }
   // Binding and post-login verification are distinct official workflows without a verified SMS/email sample.
-  if (visibleFrames.length || shown('#bindPhone') || shown('.aui_content form:not(.login-form)')) return { page: 'unknown', qrStatus: 'paused' }
+  if (nativeVerification) return { page: 'unknown', nativeVerification: true, qrStatus: 'paused' }
+  if (visibleFrames.length || shown('.aui_content form:not(.login-form)')) return { page: 'unknown', qrStatus: 'paused' }
   if (document.readyState === 'loading') return { page: 'loading', qrStatus: 'loading' }
   const form = document.querySelector('.js-login-normal .login-form')
   if (!form) return { page: 'loading', qrStatus: 'paused' }

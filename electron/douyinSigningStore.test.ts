@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DOUYIN_SIGNING_AID, DOUYIN_SIGNING_ORIGIN, DOUYIN_SIGNING_SCENE, validateDouyinSigningMaterial, type DouyinSigningMaterial } from '../server/douyin/signingMaterial'
 import { douyinBrowserUserAgent } from '../server/douyin/httpContext'
 import { DouyinSigningStore, type DouyinSigningProtection } from './douyinSigningStore'
+import { LOGIN_COOKIES_DIR } from './privateStorage'
 
 let root: string
 const stores: DouyinSigningStore[] = []
@@ -22,7 +23,7 @@ const material = (overrides: Partial<DouyinSigningMaterial> = {}): DouyinSigning
   ...overrides,
 })
 const lookup = { cookieFingerprint: 'a'.repeat(64), accountUid: '123456789' }
-const filename = () => path.join(root, 'cookies', 'douyin-signing.json')
+const filename = () => path.join(root, LOGIN_COOKIES_DIR, 'douyin-signing.json')
 const busy = (code = 'EPERM') => Object.assign(new Error('synthetic-private-filesystem-detail'), { code })
 
 /** A real authenticated cipher stands in for safeStorage; no user or OS credentials are used. */
@@ -66,8 +67,8 @@ describe('main-only encrypted Douyin signing store', () => {
   it('encrypts every private field and preserves the Netscape cookie file and saved record across disposal', async () => {
     const { instance, protection } = store()
     const selected = material()
-    fs.mkdirSync(path.join(root, 'cookies'), { mode: 0o700 })
-    const cookieFile = path.join(root, 'cookies', 'douyin.txt')
+    fs.mkdirSync(path.join(root, LOGIN_COOKIES_DIR), { mode: 0o700 })
+    const cookieFile = path.join(root, LOGIN_COOKIES_DIR, 'douyin.txt')
     const cookieText = '# Netscape HTTP Cookie File\n# synthetic cookie fixture\n'
     fs.writeFileSync(cookieFile, cookieText)
     await instance.save(selected)
@@ -84,7 +85,7 @@ describe('main-only encrypted Douyin signing store', () => {
     expect(fs.readFileSync(cookieFile, 'utf8')).toBe(cookieText)
     if (process.platform !== 'win32') {
       expect(fs.statSync(filename()).mode & 0o777).toBe(0o600)
-      expect(fs.statSync(path.join(root, 'cookies')).mode & 0o077).toBe(0)
+      expect(fs.statSync(path.join(root, LOGIN_COOKIES_DIR)).mode & 0o077).toBe(0)
     }
     instance.dispose()
     await expect(instance.load(lookup)).rejects.toMatchObject({ code: 'douyin-signing-store-cancelled' })
@@ -126,7 +127,7 @@ describe('main-only encrypted Douyin signing store', () => {
     const { instance } = store(protection)
     await expect(instance.save(material())).rejects.toMatchObject({ code: mode === 'encrypt-error' ? 'douyin-signing-store-failed' : 'douyin-signing-protection-unavailable' })
     expect(fs.existsSync(filename())).toBe(false)
-    expect(fs.existsSync(path.join(root, 'cookies'))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR))).toBe(false)
   })
 
   it('requires protection for loading an existing record and sanitizes decryption errors', async () => {
@@ -275,7 +276,7 @@ describe('main-only encrypted Douyin signing store', () => {
     const { instance } = store()
     await instance.clear()
     await instance.save(material())
-    const other = path.join(root, 'cookies', 'douyin.txt')
+    const other = path.join(root, LOGIN_COOKIES_DIR, 'douyin.txt')
     fs.writeFileSync(other, 'synthetic-cookies')
     const controller = new AbortController(); controller.abort()
     await expect(instance.clear(controller.signal)).rejects.toMatchObject({ code: 'douyin-signing-store-cancelled' })
@@ -291,12 +292,12 @@ describe('main-only encrypted Douyin signing store', () => {
     fs.mkdirSync(outside)
     const privateFile = path.join(outside, 'douyin-signing.json')
     fs.writeFileSync(privateFile, 'untouched-synthetic-target')
-    fs.symlinkSync(outside, path.join(root, 'cookies'), process.platform === 'win32' ? 'junction' : 'dir')
+    fs.symlinkSync(outside, path.join(root, LOGIN_COOKIES_DIR), process.platform === 'win32' ? 'junction' : 'dir')
     await expect(instance.load(lookup)).rejects.toMatchObject({ code: 'douyin-signing-store-failed' })
     await expect(instance.save(material())).rejects.toMatchObject({ code: 'douyin-signing-store-failed' })
     await expect(instance.clear()).rejects.toMatchObject({ code: 'douyin-signing-store-failed' })
     expect(fs.readFileSync(privateFile, 'utf8')).toBe('untouched-synthetic-target')
-    expect(() => new DouyinSigningStore(path.join(root, 'cookies'), { protection: mockProtection() })).toThrow('抖音签名材料读写失败')
+    expect(() => new DouyinSigningStore(path.join(root, LOGIN_COOKIES_DIR), { protection: mockProtection() })).toThrow('抖音签名材料读写失败')
   })
 
   it('rejects hard-linked or non-regular targets without deleting their aliases', async () => {
@@ -316,7 +317,7 @@ describe('main-only encrypted Douyin signing store', () => {
 
   it('rejects a link at the target filename and never follows it while reading or clearing', async () => {
     const { instance } = store()
-    fs.mkdirSync(path.join(root, 'cookies'))
+    fs.mkdirSync(path.join(root, LOGIN_COOKIES_DIR))
     const directory = path.join(root, 'target-directory')
     fs.mkdirSync(directory)
     const sentinel = path.join(directory, 'untouched.txt')
@@ -327,6 +328,22 @@ describe('main-only encrypted Douyin signing store', () => {
     await expect(instance.clear()).rejects.toMatchObject({ code: 'douyin-signing-store-failed' })
     expect(fs.readFileSync(sentinel, 'utf8')).toBe('synthetic-private-target')
     expect(fs.lstatSync(filename()).isSymbolicLink()).toBe(true)
+  })
+
+  it('auto-migrates legacy `cookies/douyin-signing.json` on construction', async () => {
+    const protection = mockProtection()
+    const { instance: writer } = store(protection)
+    const selected = material()
+    await writer.save(selected)
+    const legacyDir = path.join(root, 'cookies')
+    fs.mkdirSync(legacyDir, { mode: 0o700 })
+    fs.renameSync(filename(), path.join(legacyDir, 'douyin-signing.json'))
+    fs.rmdirSync(path.join(root, LOGIN_COOKIES_DIR))
+
+    const { instance: migrated } = store(protection)
+    expect(fs.existsSync(legacyDir)).toBe(false)
+    expect(fs.existsSync(filename())).toBe(true)
+    expect(await migrated.load(lookup)).toEqual(validateDouyinSigningMaterial(selected))
   })
 
   it('detects an atomic file replacement during a bounded read instead of returning the old material', async () => {

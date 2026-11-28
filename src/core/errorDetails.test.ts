@@ -73,4 +73,33 @@ describe('local error details', () => {
     const message = 'Cookie: sid=sample'
     expect(hasAdditionalErrorDetails(errorDetails({ message }), message)).toBe(false)
   })
+  it('redacts socks/ws URLs, OAuth headers, domestic cookie keys, and double-backslash or spaced user paths', () => {
+    const detail = errorDetails({
+      bili_jct: 'secret-csrf',
+      acf_stk: 'secret-stk',
+      sid_tt: 'secret-sidtt',
+      message: [
+        'proxy socks5h://alice:proxy-pass@127.0.0.1:1080/p?key=1',
+        'socket wss://bob:ws-pass@chat.example.com/ws?token=ws-tok#frag',
+        'OAuth twitch-secret-oauth-token',
+        'bili_jct=inline-jct; acf_stk=inline-stk; sid_tt=inline-sidtt',
+        'path1 C:\\\\Users\\\\Alice Smith\\\\AppData\\\\Local\\\\Fy1Sync',
+        'path2 C:\\Users\\Bob Jones\\AppData\\Roaming\\Fy1Sync',
+        'path3 /Users/Carol White/Library/Application Support/Fy1Sync',
+      ].join(' | '),
+    })
+    const serialized = JSON.stringify(detail)
+    for (const secret of [
+      'secret-csrf', 'secret-stk', 'secret-sidtt',
+      'proxy-pass', 'ws-pass', 'ws-tok', 'twitch-secret-oauth-token',
+      'inline-jct', 'inline-stk', 'inline-sidtt',
+      'Alice Smith', 'Bob Jones', 'Carol White',
+    ]) {
+      expect(serialized).not.toContain(secret)
+    }
+    expect(serialized).toContain('127.0.0.1:1080')
+    expect(serialized).toContain('chat.example.com/ws')
+    expect(serialized).toContain('OAuth [redacted]')
+    expect(serialized).toContain('[user]')
+  })
 })

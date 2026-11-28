@@ -32,6 +32,30 @@ describe('main-only Cookie proof binding',()=>{
     const proof=JSON.stringify({ticket:'synthetic-cookie-current',ts_sign:'ts.2.synthetic-proof',client_cert:'pub.wrong'})
     expect(await captureDouyinSigningSnapshot(f.contents,binding,new AbortController().signal,()=>true,{cookieServerData:proof})).toBeNull()
   })
+  it('supports multiple subdomain cookieServerProofs, direct/object envelopes, and cross-frame crypt/server pairing',async()=>{
+    const f=harness({values:new Map([[keys[0]!,JSON.stringify({data:JSON.parse(cryptData)})]])})
+    const wrong=JSON.stringify({ticket:'wrong',ts_sign:'ts.2.synthetic-proof',client_cert:'pub.wrong'})
+    const right=JSON.stringify({ticket:'subdomain-matched',ts_sign:'ts.2.synthetic-proof',client_cert:clientCert})
+    const captured=await captureDouyinSigningSnapshot(f.contents,binding,new AbortController().signal,()=>true,{cookieServerProofs:[wrong,right]})
+    expect(captured).not.toBeNull()
+    expect(parseDouyinSigningSnapshot(captured!).ticket).toBe('subdomain-matched')
+
+    const direct=harness({values:new Map([[keys[0]!,cryptData],[keys[1]!,serverData]])})
+    expect(await direct.capture()).not.toBeNull()
+
+    // Main frame holds cryptData while bridge frame holds serverData.
+    const split=harness({frameUrl:DOUYIN_SIGNING_STORAGE_FRAMES[1],values:new Map([[keys[1]!,JSON.stringify({data:serverData})]])})
+    const origSend=split.debug.sendCommand
+    split.debug.sendCommand=vi.fn(async(method:string,params?:Record<string,unknown>)=>{
+      if (method==='Runtime.evaluate' && params?.contextId===1) {
+        return {result:{type:'string',value:JSON.stringify({url,bundles:[{cryptData,serverData:'',certificate:''}]})}}
+      }
+      return origSend(method,params)
+    })
+    const combined=await split.capture()
+    expect(combined).not.toBeNull()
+    expect(parseDouyinSigningSnapshot(combined!).clientCertificate).toBe(clientCert)
+  })
 })
 
 async function existingDb(values: Map<string, string>): Promise<IDBFactory> {

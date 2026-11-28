@@ -14,6 +14,8 @@ export class SavedRoomsMonitor {
   private readonly failures = new Map<string, number>()
   private timer?: ReturnType<typeof setTimeout>
   private pumpTimer?: ReturnType<typeof setTimeout>
+  private autoRefreshInFlight = false
+  private reschedulePending: number | null = null
   private lastRequestAt = -Infinity
   private running = 0
   private readonly pending = new Map<string, { room: SavedRoom; run: () => void }>()
@@ -27,7 +29,7 @@ export class SavedRoomsMonitor {
     intervalMs?: number
   }) {}
 
-  start(): void { this.schedule() }
+  start(): void { this.schedule(1_000) }
 
   changed(): void {
     this.options.changed(this.options.store.list())
@@ -116,7 +118,7 @@ export class SavedRoomsMonitor {
           snapshot.lastStartedAt = newBroadcast ? snapshot.collectedAt : previous?.lastStartedAt ?? (snapshot.status === 'live' ? snapshot.collectedAt : null)
           snapshot.startTimeSource = newBroadcast || (!previous?.lastStartedAt && snapshot.lastStartedAt !== null) ? 'observed' : previous?.startTimeSource ?? null
         }
-        this.options.store.recordAttempt(current.id, attemptedAt, snapshot)
+        await this.options.store.recordAttemptAsync(current.id, attemptedAt, snapshot)
       }
       this.failures.delete(key)
       this.nextAt.set(key, this.now() + (this.options.intervalMs ?? INTERVAL))
@@ -126,7 +128,7 @@ export class SavedRoomsMonitor {
       this.failures.set(key, failures)
       this.nextAt.set(key, this.now() + Math.min(300_000, INTERVAL * 2 ** Math.min(failures - 1, 3)))
       for (const current of this.options.store.list().filter(item => this.key(item) === key)) {
-        try { this.options.store.recordAttempt(current.id, attemptedAt, current.metadata ? '更新失败，显示上次信息' : '暂未获取直播状态，可稍后刷新') }
+        try { await this.options.store.recordAttemptAsync(current.id, attemptedAt, current.metadata ? '更新失败，显示上次信息' : '暂未获取直播状态，可稍后刷新') }
         catch { /* Persistence failures must not discard the in-memory last good snapshot. */ }
       }
     } finally {
@@ -134,12 +136,45 @@ export class SavedRoomsMonitor {
     }
   }
 
-  private schedule(delay = 1_000): void {
+  private nextDueDelayMs(): number | null {
+    const rooms = this.options.store.list().filter(room => room.platform !== 'direct')
+    if (!rooms.length) return null
+    const now = this.now()
+    const interval = this.options.intervalMs ?? INTERVAL
+    let earliest = Infinity
+    for (const room of rooms) {
+      const key = this.key(room)
+      const due = this.nextAt.get(key) ?? (room.lastAttemptAt === undefined ? now : room.lastAttemptAt + interval)
+      if (due < earliest) earliest = due
+    }
+    if (!Number.isFinite(earliest)) return null
+    return Math.max(1_000, Math.min(interval, earliest - now))
+  }
+
+  private schedule(explicitDelay?: number): void {
     if (this.lifetime.signal.aborted || this.options.enabled === false) return
+    if (this.autoRefreshInFlight) {
+      const requested = explicitDelay ?? 1_000
+      this.reschedulePending = this.reschedulePending === null ? requested : Math.min(this.reschedulePending, requested)
+      return
+    }
+    const delay = explicitDelay ?? this.nextDueDelayMs()
+    if (delay === null) {
+      if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+      return
+    }
     if (this.timer) clearTimeout(this.timer)
     this.timer = setTimeout(() => {
       this.timer = undefined
-      void this.refresh(undefined, true).catch(() => undefined).finally(() => this.schedule())
+      if (this.lifetime.signal.aborted || this.autoRefreshInFlight) return
+      this.autoRefreshInFlight = true
+      this.reschedulePending = null
+      void this.refresh(undefined, true).catch(() => undefined).finally(() => {
+        this.autoRefreshInFlight = false
+        const pending = this.reschedulePending
+        this.reschedulePending = null
+        this.schedule(pending ?? undefined)
+      })
     }, delay)
     this.timer.unref?.()
   }

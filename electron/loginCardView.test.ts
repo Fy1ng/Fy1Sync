@@ -3,7 +3,7 @@ import type { BrowserWindow, Session, WebContentsView } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
 
 vi.mock('electron', () => ({ session: {}, WebContentsView: class {} }))
-import { LocalLoginCard } from './loginCardView'
+import { LocalLoginCard, LOGIN_CARD_PARTITION } from './loginCardView'
 
 function fixture() {
   const owner = { isDestroyed: () => false, contentView: { addChildView: vi.fn(), removeChildView: vi.fn() } }
@@ -14,7 +14,7 @@ function fixture() {
   const view = { webContents: contents, setBounds: vi.fn(), setVisible: vi.fn(), setBackgroundColor: vi.fn(), setBorderRadius: vi.fn() }
   const browserSession = Object.assign(new EventEmitter(), { setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(), setDevicePermissionHandler: vi.fn(),
     protocol: { handle: vi.fn(async (_scheme: string, _handler: (request: Request) => Response) => {}), unhandle: vi.fn() },
-    webRequest: { onBeforeRequest: vi.fn((_handler: (details: { url: string }, callback: (result: { cancel: boolean }) => void) => void) => {}) },
+    webRequest: { onBeforeRequest: vi.fn((_handler: ((details: { url: string }, callback: (result: { cancel: boolean }) => void) => void) | null) => {}) },
     closeAllConnections: vi.fn(async () => {}), clearStorageData: vi.fn(async () => {}), clearCache: vi.fn(async () => {}),
   })
   const createSession = vi.fn(() => browserSession as unknown as Session)
@@ -26,22 +26,24 @@ function fixture() {
 }
 
 describe('isolated network-disabled local login card', () => {
-  it('uses a separate ephemeral session and exposes its bridge only in the sandboxed local card', async () => {
+  it('reuses a fixed ephemeral session partition and exposes its bridge only in the sandboxed local card', async () => {
     const f = fixture()
     await f.card.open()
-    expect(f.createSession).toHaveBeenCalledWith('fy1sync-login-card-00000000-0000-4000-8000-000000000001')
+    expect(f.createSession).toHaveBeenCalledWith(LOGIN_CARD_PARTITION)
     expect(f.createView.mock.calls[0]![0].webPreferences).toMatchObject({ session: f.browserSession,
       preload: '/synthetic/login-card-preload.cjs', sandbox: true, contextIsolation: true, nodeIntegration: false, nodeIntegrationInSubFrames: false,
     })
     expect(f.contents.loadURL).toHaveBeenCalledWith(f.card.url)
     expect(f.contents.setWindowOpenHandler.mock.calls[0]![0]({ url: 'https://live.douyin.com/' })).toEqual({ action: 'deny' })
     await f.card.close()
+    expect(f.browserSession.webRequest.onBeforeRequest).toHaveBeenLastCalledWith(null)
+    expect(f.browserSession.listenerCount('will-download')).toBe(0)
   })
 
   it('permits only its own static assets and serves a CSP without network, frames or inline scripts', async () => {
     const f = fixture()
     await f.card.open()
-    const handler = f.browserSession.webRequest.onBeforeRequest.mock.calls[0]![0]
+    const handler = f.browserSession.webRequest.onBeforeRequest.mock.calls[0]![0]!
     const response = vi.fn()
     handler({ url: f.card.url }, response)
     expect(response).toHaveBeenLastCalledWith({ cancel: false })
@@ -80,7 +82,7 @@ describe('isolated network-disabled local login card', () => {
     expect(f.browserSession.clearStorageData).toHaveBeenCalledOnce()
     expect(f.browserSession.clearCache).toHaveBeenCalledOnce()
     expect(f.browserSession.protocol.unhandle).toHaveBeenCalledWith('app')
-    const handler = f.browserSession.webRequest.onBeforeRequest.mock.calls[0]![0]
+    const handler = f.browserSession.webRequest.onBeforeRequest.mock.calls[0]![0]!
     const response = vi.fn()
     handler({ url: f.card.url }, response)
     expect(response).toHaveBeenCalledWith({ cancel: true })

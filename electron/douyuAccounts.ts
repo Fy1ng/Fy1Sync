@@ -8,10 +8,10 @@ import type { BrowserCookie, BrowserAccountIdentity } from './cookies'
 import type { DouyuImportTarget } from './browserImportContracts'
 
 type AccountRecord = { id: string; createdAt: number }
-interface AccountStorage { version: 1; accounts: AccountRecord[]; activeAccountId: string | null }
+export interface AccountStorage { version: 1; accounts: AccountRecord[]; activeAccountId: string | null }
 type AccountLogin = Pick<LoginManager, 'login' | 'loginStatus' | 'logout' | 'cookieHeader' | 'dispose'>
   & Partial<Pick<LoginManager, 'importCookies' | 'savedUserId'>>
-type AccountEvent = { type: 'changed' } | { type: 'invalidated'; accountId: string }
+type AccountEvent = { type: 'changed' } | { type: 'invalidated'; accountId: string } | { type: 'removed'; accountId: string }
 
 export type DouyuAccountErrorCode = 'invalid-arguments' | 'account-not-found' | 'account-limit' | 'account-busy' | 'no-active-account' | 'storage-failed' | 'disposed'
 export class DouyuAccountError extends Error {
@@ -156,10 +156,10 @@ export class DouyuAccountManager {
     return record
   }
 
-  private save(next: AccountStorage): void {
+  private save(next: AccountStorage, event: AccountEvent = { type: 'changed' }): void {
     try { this.store.save(structuredClone(next)) } catch { throw new DouyuAccountError('storage-failed') }
     this.registry = next
-    this.emit({ type: 'changed' })
+    this.emit(event)
   }
 
   private manager(id: string): AccountLogin {
@@ -318,7 +318,7 @@ export class DouyuAccountManager {
       await manager.logout('douyu')
       this.check(id)
       this.save({ ...this.registry, activeAccountId: this.activeAccountId === id ? null : this.activeAccountId,
-        accounts: this.registry.accounts.filter(account => account.id !== id) })
+        accounts: this.registry.accounts.filter(account => account.id !== id) }, { type: 'removed', accountId: id })
       const owned = this.managers.get(id)
       this.managers.delete(id)
       await owned?.dispose()

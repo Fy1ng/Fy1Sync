@@ -88,9 +88,11 @@ export class ApplicationLifecycle {
 
 const GENERIC_ERROR_MESSAGES = new Set(['', '操作未完成', '未提供原始错误信息', '[unavailable]', '[redacted]', '[omitted]', '[truncated]'])
 const MAX_STARTUP_REASON_LENGTH = 500
+const SANDBOX_BREAKPOINT_RE = /(?:-2147483645|0x80000003|STATUS_BREAKPOINT)/i
 
 export interface StartupFailureFormatOptions {
   logFilePath?: string
+  sandboxCrashDetected?: boolean
 }
 
 /** Sanitize startup exceptions before showing a native dialog before any renderer exists. */
@@ -108,7 +110,11 @@ export function formatStartupFailureDialog(error: unknown, options: StartupFailu
   if (GENERIC_ERROR_MESSAGES.has(reason)) reason = ''
   if (reason.length > MAX_STARTUP_REASON_LENGTH) reason = reason.slice(0, MAX_STARTUP_REASON_LENGTH) + '…'
   const logPath = typeof options.logFilePath === 'string' ? redactErrorText(options.logFilePath).trim() : ''
+  const sandboxCrashHint = options.sandboxCrashDetected || SANDBOX_BREAKPOINT_RE.test(reason)
+    ? '排查建议：检测到 Windows 渲染进程沙箱初始化异常（0x80000003），可能与安全软件（如卡巴斯基 / Kaspersky 等）向进程注入 Hook DLL 有关。请检查安全软件的拦截记录，确认安装包来源后将 Fy1Sync 加入受信任列表，再重新启动。'
+    : ''
   let content = reason ? `${summary}\n\n原因：${reason}` : summary
+  if (sandboxCrashHint) content += `\n\n${sandboxCrashHint}`
   if (logPath) content += `\n\n诊断日志：${logPath}`
   return {
     title: 'Fy1Sync 启动失败',
@@ -121,6 +127,7 @@ export type StartupRecoveryAction = 'safe-restart' | 'open-logs' | 'exit'
 export interface StartupFailureReporterOptions {
   e2e?: boolean
   logFilePath?: string
+  sandboxCrashDetected?: () => boolean
   log?: (message: string) => void
   logError?: (error: unknown) => void
   showErrorBox?: (title: string, content: string) => void
@@ -139,7 +146,9 @@ export function createStartupFailureReporter(options: StartupFailureReporterOpti
     const log = options.log ?? console.error
     try { log('应用启动失败, 请检查构建产物和数据目录') } catch { /* Detached GUI stderr may reject writes. */ }
     if (!options.e2e) {
-      const formatted = formatStartupFailureDialog(error, { logFilePath: options.logFilePath })
+      let sandboxCrashDetected = false
+      try { sandboxCrashDetected = Boolean(options.sandboxCrashDetected?.()) } catch { /* Ignore probe failures. */ }
+      const formatted = formatStartupFailureDialog(error, { logFilePath: options.logFilePath, sandboxCrashDetected })
       if (options.showRecoveryDialog) {
         try {
           const action = options.showRecoveryDialog(formatted)

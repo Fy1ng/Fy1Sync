@@ -33,7 +33,7 @@ describe('browser import persistence through existing account ownership', () => 
   it('preserves the original file when import is cancelled or metadata cannot be saved', async () => {
     const directory = root(); const manager = login(directory)
     await manager.importCookies('douyu', douyu('42'), { uid: '42', username: '原账号' })
-    const file = path.join(directory, 'cookies/douyu.txt'); const before = fs.readFileSync(file)
+    const file = path.join(directory, 'login-cookies/douyu.txt'); const before = fs.readFileSync(file)
     const controller = new AbortController(); controller.abort()
     await expect(manager.importCookies('douyu', douyu('84'), { username: '新账号' }, controller.signal)).rejects.toMatchObject({ code: 'login-cancelled' })
     await expect(manager.importCookies('douyu', douyu('84'), { username: '新账号', avatar: 'https://arbitrary.example/avatar' })).rejects.toMatchObject({ code: 'cookie-storage-failed' })

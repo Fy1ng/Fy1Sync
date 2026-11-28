@@ -43,7 +43,10 @@ export class SavedRoomImages {
     if (!fs.existsSync(file)) {
       const temporary = containedPath(this.root, path.join(directory, `.${randomUUID()}.tmp`))
       try { fs.writeFileSync(temporary, bytes, { flag: 'wx', mode: 0o600 }); fs.renameSync(temporary, file) }
-      finally { if (fs.existsSync(temporary)) fs.rmSync(temporary) }
+      finally {
+        try { if (fs.existsSync(temporary)) fs.rmSync(temporary, { force: true }) }
+        catch { /* Ignore transient cleanup failures. */ }
+      }
     } else assertRegularPath(file, false)
     return `/room-image/${name}`
   }
@@ -70,7 +73,7 @@ export class SavedRoomImages {
       assertRegularPath(file, false)
       // Keep recent unreferenced files while concurrent collections may still commit them.
       if (fs.statSync(file).mtimeMs > Date.now() - 3_600_000) continue
-      fs.rmSync(file)
+      try { fs.rmSync(file, { force: true }) } catch { /* Skip busy cached images during prune. */ }
     }
   }
 }

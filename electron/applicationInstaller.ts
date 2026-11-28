@@ -44,7 +44,7 @@ export async function launchApplicationInstaller(userDataDir: string, installer:
   } finally { await handle.close() }
   await new Promise<void>((resolve, reject) => {
     // No shell, silent-install flags, URL arguments, or elevation. NSIS owns its visible wizard.
-    const child = launch(file, ['--updated', '/CURRENTUSER'], { shell: false, detached: true, windowsHide: true, stdio: 'ignore' })
+    const child = launch(file, ['--updated', '/CURRENTUSER'], { shell: false, detached: true, windowsHide: false, stdio: 'ignore' })
     child.once('error', () => reject(new Error('安装向导未能启动，没有安装更新')))
     child.once('spawn', () => { child.unref(); resolve() })
   })

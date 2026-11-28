@@ -39,6 +39,43 @@ describe('saved room storage', () => {
     expect(f.create().list()[0]).toMatchObject({ metadata: { title: '上次标题', nickname: '主播', status: 'offline' }, lastAttemptAt: 3000, refreshError: '本次请求失败' })
   })
 
+  it.each(['save', 'remove'] as const)('preserves a synchronous %s while a polling snapshot is being written', async action => {
+    const f = fixture()
+    const room = f.store.save(source)
+    let release!: () => void
+    const paused = new Promise<void>(resolve => { release = resolve })
+    let markWriting!: () => void
+    const writing = new Promise<void>(resolve => { markWriting = resolve })
+    const open = fs.promises.open
+    const openSpy = vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (...args) => {
+      const handle = await open(...args)
+      const close = handle.close.bind(handle)
+      handle.close = async () => {
+        await close()
+        markWriting()
+        await paused
+      }
+      return handle
+    })
+    const pending = f.store.recordAttemptAsync(room.id, 2000, '本次请求失败')
+    const queued = f.store.recordAttemptAsync(room.id, 3000, '再次更新失败')
+    try {
+      await writing
+      if (action === 'save') f.store.save({ ...source, label: '新收藏', input: '1234' })
+      else expect(f.store.remove({ id: room.id })).toEqual({ removed: true })
+    } finally {
+      release()
+      await Promise.all([pending, queued])
+      openSpy.mockRestore()
+    }
+    const reloaded = f.create().list()
+    expect(reloaded).toEqual(f.store.list())
+    if (action === 'save') {
+      expect(reloaded).toMatchObject([{ input: '1234', label: '新收藏' }, { id: room.id, lastAttemptAt: 3000 }])
+    } else expect(reloaded).toEqual([])
+    expect(fs.readdirSync(path.dirname(f.file))).toEqual(['saved.json'])
+  })
+
   it('deduplicates canonical links before collection and aliases after authoritative resolution', () => {
     const f = fixture()
     const first = f.store.save(source)

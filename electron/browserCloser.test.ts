@@ -70,13 +70,17 @@ describe('browser process target resolution', () => {
       browser: 'firefox',
       browserName: 'Mozilla Firefox',
       directory: 'C:\\Users\\Alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\abc.default',
-    })).toEqual({ imageName: 'firefox.exe' })
+    })).toEqual({
+      imageName: 'firefox.exe',
+      expectedProfileDir: 'c:\\users\\alice\\appdata\\roaming\\mozilla\\firefox\\profiles\\abc.default',
+    })
     expect(resolveBrowserProcessTarget({
       browser: 'chrome',
       browserName: 'Unknown Browser',
       directory: 'C:\\Temp\\Default',
     })).toBeNull()
     expect(normalizeWindowsPath(' "C:/Users/Alice/User Data/" ')).toBe('c:\\users\\alice\\user data')
+    expect(normalizeWindowsPath('C:\\Users\\Alice\\..\\Alice\\User Data\\.')).toBe('c:\\users\\alice\\user data')
   })
 })
 
@@ -104,7 +108,16 @@ describe('browserCloser', () => {
       requiredPathFragment: null,
       excludedPathFragments: ['\\microsoft\\edge beta\\', '\\microsoft\\edge dev\\', '\\microsoft\\edge sxs\\'],
       expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\microsoft\\edge\\user data',
+      expectedProfileDir: null,
+      gracefulTimeoutMs: 5000,
+      backgroundFlushGraceMs: 2500,
     })
+    const encoded = (spawn.mock.calls[0] as unknown as [string, string[]])[1][3]!
+    const script = Buffer.from(encoded, 'base64').toString('utf16le')
+    expect(script).toContain("status = 'blocked'")
+    expect(script).toContain('Get-FirefoxProfileDir')
+    expect(script).toContain('[System.IO.Path]::GetFullPath')
+    expect(script).toContain('$backgroundFlushGraceMs')
     expect(waitForUnlock).toHaveBeenCalledWith(edgeProfile.database, expect.any(AbortSignal))
   })
 
@@ -132,7 +145,14 @@ describe('browserCloser', () => {
     expect(waitForUnlock).not.toHaveBeenCalled()
   })
 
-  it('surfaces browser-import-close-failed when processes remain, script fails, or unlock fails', async () => {
+  it('surfaces browser-import-close-failed when visible windows block closing, processes remain, script fails, or unlock fails', async () => {
+    const blockedSpawn = mockSpawn((_stdin, child) => {
+      child.stdout.end(JSON.stringify({ status: 'blocked', initialCount: 2, remainingCount: 2 }))
+      child.emit('close', 0)
+    })
+    await expect(browserCloser({ platform: 'win32', spawn: blockedSpawn, waitForUnlock: async () => {} })(edgeProfile, new AbortController().signal))
+      .rejects.toMatchObject({ code: 'browser-import-close-failed' })
+
     const remainingSpawn = mockSpawn((_stdin, child) => {
       child.stdout.end(JSON.stringify({ status: 'failed', initialCount: 2, remainingCount: 1 }))
       child.emit('close', 0)

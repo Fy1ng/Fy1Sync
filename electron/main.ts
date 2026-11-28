@@ -4,7 +4,7 @@ import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
 import { MediaGateway } from './mediaGateway'
 import './networkRuntime'
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, protocol, session, shell, safeStorage } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, protocol, screen, session, shell, safeStorage } from 'electron'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, watchFile, unwatchFile } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -48,9 +48,9 @@ import { createOfficialToolTransport, ManagedYtdlp } from './toolUpdater'
 import { ytdlpReleaseAsset } from './toolPlatform'
 import { DesktopTools } from './toolsService'
 import toolsLock from '../packaging/tools-lock.json'
-import { privateDirectory } from './privateStorage'
+import { migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 import { createHash } from 'node:crypto'
-import { DouyuAccountError, DouyuAccountManager } from './douyuAccounts'
+import { DouyuAccountError, DouyuAccountManager, type AccountStorage as DouyuAccountStorage } from './douyuAccounts'
 import { DouyuTaskManager } from './douyuTasks'
 import { PrivateJsonStore } from './privateJsonStore'
 import { DouyuActions } from '../server/douyu/actions'
@@ -86,7 +86,7 @@ import { OnlineUpdateService } from './onlineUpdateService'
 import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
 import { launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
 import { createCrashLogger, type CrashLogger } from './crashLogger'
-import { StartupGuard, purgeTransientChromiumCaches } from './startupGuard'
+import { StartupGuard, buildSafeRestartArgs, isWindowsSandboxInitCrash, purgeTransientChromiumCaches } from './startupGuard'
 import onlineUpdateSource from '../packaging/online-update-source.json'
 import frontendBuild from '../packaging/frontend-build.json'
 import appPackage from '../package.json'
@@ -122,6 +122,18 @@ const primaryInstance = app.requestSingleInstanceLock()
 if (!primaryInstance) app.quit()
 const noopCrashLogger: CrashLogger = { logDir: '', logFilePath: '', info() {}, warn() {}, error() {} }
 const crashLogger: CrashLogger = primaryInstance ? createCrashLogger(app.getPath('userData')) : noopCrashLogger
+if (primaryInstance) {
+  // Migrate legacy `<userData>/cookies/` before Chromium initializes its network sandbox so
+  // Windows NTFS never collides with Chromium's case-insensitive `Cookies` database file.
+  const migration = migrateLegacyCookieDirectory(app.getPath('userData'))
+  if (migration.migrated.length || migration.skipped.length || migration.removedLegacyDir) {
+    crashLogger.info('legacy-cookie-dir-migrated', {
+      migratedCount: migration.migrated.length,
+      skippedCount: migration.skipped.length,
+      removedLegacyDir: migration.removedLegacyDir,
+    })
+  }
+}
 const startupGuard = primaryInstance
   ? new StartupGuard(app.getPath('userData'), {
     forceHardwareAcceleration: app.commandLine.hasSwitch('enable-hardware-acceleration'),
@@ -154,8 +166,9 @@ if (startupGuard) {
     })
   }
 }
+const shouldBoot = primaryInstance
 let decoderPreferences!: DecoderPreferences
-if (primaryInstance) {
+if (shouldBoot) {
   app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
   decoderPreferences = new DecoderPreferences(app.getPath('userData'),
     app.commandLine.hasSwitch('disable-accelerated-video-decode'))
@@ -170,6 +183,7 @@ let quitting = false
 let shutdownComplete = false
 let relaunchAfterQuit = false
 let fatalSessionCrash = false
+let sandboxInitCrashDetected = false
 const lifecycle = new ApplicationLifecycle({
   window: () => window,
   start,
@@ -181,6 +195,7 @@ const lifecycle = new ApplicationLifecycle({
 const reportStartupFailure = createStartupFailureReporter({
   e2e: process.env.STREAM_SYNC_E2E === '1',
   logFilePath: crashLogger.logFilePath || undefined,
+  sandboxCrashDetected: () => sandboxInitCrashDetected,
   logError: error => {
     fatalSessionCrash = true
     crashLogger.error('startup-failure', error)
@@ -203,7 +218,9 @@ const reportStartupFailure = createStartupFailureReporter({
   onSafeRestart: () => {
     const purged = startupGuard?.prepareSafeRestart() ?? []
     crashLogger.warn('manual-safe-restart', undefined, { cachesPurged: purged })
-    app.relaunch()
+    // Release the lock before relaunch so the new instance can acquire it on Windows.
+    app.releaseSingleInstanceLock()
+    app.relaunch({ args: buildSafeRestartArgs(process.argv) })
   },
   onOpenLogs: () => {
     if (crashLogger.logFilePath && existsSync(crashLogger.logFilePath)) shell.showItemInFolder(crashLogger.logFilePath)
@@ -212,10 +229,10 @@ const reportStartupFailure = createStartupFailureReporter({
   exit: code => app.exit(code),
 })
 const showMainWindow = () => {
-  if (!primaryInstance || !app.isReady()) return
+  if (!shouldBoot || !app.isReady()) return
   void lifecycle.activate().catch(reportStartupFailure)
 }
-if (primaryInstance) {
+if (shouldBoot) {
   app.on('second-instance', () => {
     if (quitting) {
       relaunchAfterQuit = true
@@ -379,6 +396,7 @@ async function start(): Promise<void> {
   })
   const createLogin = (directory: string) => new LoginManager(directory, {
     driver: browserLogin,
+    protection: safeStorage,
     // The offline suite has no platform to ask.
     ...(offlineE2e ? {} : { identify: identityVerifier }),
     ...(douyinSigning && resolve(directory)===resolve(userDataDir) ? {douyinSigning} : {}),
@@ -427,11 +445,34 @@ async function start(): Promise<void> {
   const douyuGatewayCoordinator = new DouyuGatewayCoordinator()
   let douyuRenewal: DouyuRenewalService | undefined
   let releaseAccountEvents: (() => void) | undefined
-  try { douyuAccounts = new DouyuAccountManager(userDataDir, { defaultLogin: logins, createLogin }) }
-  catch (error) { crashLogger.warn('douyu-accounts-config-unavailable', error); console.error('斗鱼账号配置不可用, 原文件已保留.') }
-  if (douyuAccounts) {
+  let douyuAccountsStore: PrivateJsonStore<DouyuAccountStorage> | undefined
+  try {
+    douyuAccountsStore = new PrivateJsonStore<DouyuAccountStorage>(userDataDir, 'douyu/accounts.json')
+    douyuAccounts = new DouyuAccountManager(userDataDir, { defaultLogin: logins, createLogin, store: douyuAccountsStore })
+  } catch (error) {
+    const backup = douyuAccountsStore?.quarantineCorrupt() ?? null
+    crashLogger.warn('douyu-accounts-config-recovered', error, { backup })
     try {
-      const taskStore = new PrivateJsonStore<DouyuTaskStorage>(userDataDir, 'douyu/tasks.json')
+      douyuAccounts = new DouyuAccountManager(userDataDir, {
+        defaultLogin: logins,
+        createLogin,
+        store: {
+          load: () => undefined,
+          save: value => {
+            if (!douyuAccountsStore) throw new Error('douyu-accounts-store-unavailable')
+            douyuAccountsStore.save(value)
+          },
+        },
+      })
+    } catch (fallbackError) {
+      crashLogger.warn('douyu-accounts-config-unavailable', fallbackError)
+      console.error('斗鱼账号配置不可用, 原文件已保留.')
+    }
+  }
+  if (douyuAccounts) {
+    let taskStore: PrivateJsonStore<DouyuTaskStorage> | undefined
+    try {
+      taskStore = new PrivateJsonStore<DouyuTaskStorage>(userDataDir, 'douyu/tasks.json')
       const actions = new DouyuActions({ proxy, cookieHeader: (id, url) => douyuAccounts!.cookieHeader(id, url),
         readFanEligibility: async (id, room, signal) => {
           const state = await douyuMessageSender!.inspect(id, room, signal, 'fan')
@@ -440,22 +481,25 @@ async function start(): Promise<void> {
       })
       douyuMessageSender = new DouyuMessageSender({ proxy, networkRuntimePath, gatewayCoordinator: douyuGatewayCoordinator,
         cookieHeader: (id, url) => douyuAccounts!.cookieHeader(id, url), deliveryTracker: danmakuFeatures?.deliveries })
-      douyuTasks = new DouyuTaskManager({
-        load: () => taskStore.load(), save: value => taskStore.save(value),
-        run: async (task, signal) => {
+      const taskOptions = {
+        save: (value: DouyuTaskStorage) => {
+          if (!taskStore) throw new Error('douyu-tasks-store-unavailable')
+          taskStore.save(value)
+        },
+        run: async (task: Parameters<ConstructorParameters<typeof DouyuTaskManager>[0]['run']>[0], signal: AbortSignal) => {
           if (!app.isPackaged && offlineE2e && douyuToolsFixture) {
             if (signal.aborted) throw new DOMException('Fixture activity cancelled', 'AbortError')
             if (isDouyuActivityKind(task.kind)) {
               if (activityRunsFixture.length >= 128) throw new Error('Fixture activity limit reached')
               activityRunsFixture.push({ accountId: task.accountId, room: task.room, kind: task.kind })
-              if (activityFixtureOutcome === 'scheduled') return { status: 'scheduled', message: '离线活动状态：等待官方时间', nextRunAt: Date.now() + 60_000 }
+              if (activityFixtureOutcome === 'scheduled') return { status: 'scheduled' as const, message: '离线活动状态：等待官方时间', nextRunAt: Date.now() + 60_000 }
               return { status: activityFixtureOutcome, message: activityFixtureOutcome === 'waiting-user' ? '离线活动状态：请完成人工验证' : '离线活动测试完成' }
             }
-            return { status: 'succeeded', message: task.kind === 'yuba-sign' ? '离线鱼吧签到测试完成' : '离线签到测试完成' }
+            return { status: 'succeeded' as const, message: task.kind === 'yuba-sign' ? '离线鱼吧签到测试完成' : '离线签到测试完成' }
           }
           return actions.run(task, signal, { fishing: activityPreferences?.get().fishing, treasure: activityPreferences?.get().treasure })
         },
-        sendMessage: async (input, signal) => {
+        sendMessage: async (input: DouyuMessageInput, signal: AbortSignal) => {
           if (!app.isPackaged && offlineE2e && douyuToolsFixture) {
             if (signal.aborted) throw new DOMException('Fixture send cancelled', 'AbortError')
             if (douyuSentFixture.length >= 64) throw new Error('Fixture send limit reached')
@@ -465,10 +509,17 @@ async function start(): Promise<void> {
           }
           return douyuMessageSender!.send(input, signal)
         },
-      })
+      }
+      try {
+        douyuTasks = new DouyuTaskManager({ load: () => taskStore!.load(), ...taskOptions })
+      } catch (taskError) {
+        const backup = taskStore.quarantineCorrupt()
+        crashLogger.warn('douyu-tasks-config-recovered', taskError, { backup })
+        douyuTasks = new DouyuTaskManager({ load: () => undefined, ...taskOptions })
+      }
       douyuTasks.setActiveAccount(douyuAccounts.activeAccountId)
       releaseAccountEvents = douyuAccounts.subscribe(event => {
-        if (event.type === 'invalidated') {
+        if (event.type === 'invalidated' || event.type === 'removed') {
           douyuTasks!.pauseAccount(event.accountId, '账号登录状态已变化，请重新启动任务')
           douyuRenewal?.invalidate(event.accountId)
         }
@@ -768,12 +819,20 @@ async function start(): Promise<void> {
       const pipDocument = (url: string) => isAppOrigin(url) && ['/pip', '/pip/'].includes(new URL(url).pathname)
       installExternalNavigation(contents, url => shell.openExternal(url), pipDocument)
       contents.on('will-attach-webview', event => event.preventDefault())
+      contents.on('render-process-gone', (_event, details) => backend?.pip.handleCrash(contents.id, details))
       created.on('focus', () => refreshRuntime())
       created.on('blur', () => refreshRuntime())
       created.on('closed', () => { unregister?.(); if (pipWindow === created) pipWindow = null; refreshRuntime() })
-      return { id: contents.id, load: () => created.loadURL('app://app/pip'), show: () => { if (!hiddenTestWindows) created.show() },
+      return { id: contents.id, load: () => created.loadURL('app://app/pip'), show: () => { if (!hiddenTestWindows && !created.isDestroyed()) created.show() },
         close: () => { if (!created.isDestroyed()) created.close() },
-        resize: (width, height) => { if (!created.isDestroyed()) created.setSize(width, height) },
+        resize: (width, height) => {
+          if (created.isDestroyed()) return
+          const { width: maxWidth, height: maxHeight } = screen.getDisplayMatching(created.getBounds()).workAreaSize
+          created.setSize(
+            Math.max(240, Math.min(width, Math.max(240, maxWidth))),
+            Math.max(135, Math.min(height, Math.max(135, maxHeight))),
+          )
+        },
         onClosed: listener => { created.on('closed', listener); return () => created.removeListener('closed', listener) } }
     },
   })
@@ -867,7 +926,9 @@ async function start(): Promise<void> {
     },
   })
   const releasePlatformSources = acquisition.subscribe(state => {
-    if ((state.role === 'official' || state.role === 'commentary') && ['starting', 'stopped', 'failed'].includes(state.state)) platformRooms?.sourceChanged()
+    if ((state.role === 'official' || state.role === 'commentary') && ['starting', 'stopped', 'failed'].includes(state.state)) {
+      platformRooms?.sourceChanged(state.role)
+    }
   })
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
@@ -926,6 +987,7 @@ async function start(): Promise<void> {
   const mainWindow = window
   if (hiddenTestWindows) { contents.setFrameRate(60); contents.startPainting() }
   let bootCompleted = false
+  let bootRecovered = false
   let retriedBundledLoad = false
   let healthyBootTimer: ReturnType<typeof setTimeout> | undefined
   let bootRecovery: Promise<void> | null = null
@@ -951,6 +1013,7 @@ async function start(): Promise<void> {
         purgeTransientChromiumCaches(userDataDir, ['Code Cache', 'Cache'])
       }
       await contents.loadURL(APP_URL)
+      bootRecovered = true
     })()
     bootRecovery = attempt
     void attempt.catch(error => {
@@ -985,8 +1048,8 @@ async function start(): Promise<void> {
   }
   const lock = () => { runtime.locked = true; refreshRuntime() }
   const unlock = () => { runtime.locked = false; refreshRuntime() }
-  const suspend = () => { runtime.suspended = true; refreshRuntime() }
-  const resume = () => { runtime.suspended = false; runtime.locked = isLocked(); refreshRuntime() }
+  const suspend = () => { runtime.suspended = true; backend?.pip.suspend(); refreshRuntime() }
+  const resume = () => { runtime.suspended = false; runtime.locked = isLocked(); backend?.pip.resume(); refreshRuntime() }
   mainWindow.on('focus', refreshRuntime)
   mainWindow.on('blur', refreshRuntime)
   mainWindow.on('minimize', refreshRuntime)
@@ -1156,21 +1219,39 @@ async function start(): Promise<void> {
   contents.on('will-attach-webview', (event) => event.preventDefault())
   contents.on('render-process-gone', (_event, details) => {
     console.error(`Renderer exited: ${details.reason}, exitCode ${details.exitCode}`)
-    crashLogger.error('render-process-gone', undefined, { reason: details.reason, exitCode: details.exitCode })
+    const sandboxCrash = isWindowsSandboxInitCrash({
+      platform: process.platform,
+      reason: details.reason,
+      exitCode: details.exitCode,
+    })
+    crashLogger.error('render-process-gone', undefined, {
+      reason: details.reason,
+      exitCode: details.exitCode,
+      bootCompleted,
+      sandboxCrash,
+    })
     if (quitting || details.reason === 'clean-exit' || details.reason === 'killed') return
     if (healthyBootTimer) { clearTimeout(healthyBootTimer); healthyBootTimer = undefined }
+    if (sandboxCrash) sandboxInitCrashDetected = true
+    const frontendTrial = frontendUpdates.snapshot().phase === 'trial'
     startupGuard?.recordRendererCrash()
-    if (!bootCompleted) return
+    if (!bootCompleted && sandboxCrash && !frontendTrial) {
+      // Early Windows sandbox crashes can leave mainWindow.loadURL() stalled on a blank
+      // window without rejecting; surface the recovery dialog immediately instead of hanging.
+      if (!mainWindow.isDestroyed()) mainWindow.hide()
+      reportStartupFailure(new Error(`渲染进程异常退出（${details.reason}，退出码 ${details.exitCode}）`))
+      return
+    }
     const recovery = recoverFrontend()
     if (!recovery) {
       if (!mainWindow.isDestroyed()) mainWindow.hide()
-      reportStartupFailure(new Error(`渲染进程异常退出 (${details.reason}, exitCode ${details.exitCode})`))
+      reportStartupFailure(new Error(`渲染进程异常退出（${details.reason}，退出码 ${details.exitCode}）`))
       return
     }
     void recovery.catch(() => {
       if (quitting) return
       if (!mainWindow.isDestroyed()) mainWindow.hide()
-      reportStartupFailure(new Error(`渲染进程恢复失败 (${details.reason}, exitCode ${details.exitCode})`))
+      reportStartupFailure(new Error(`渲染进程恢复失败（${details.reason}，退出码 ${details.exitCode}）`))
     })
   })
   const index = join(clientDir, 'index.html')
@@ -1232,11 +1313,12 @@ async function start(): Promise<void> {
   if (frontendUpdates.snapshot().phase === 'trial') frontendBootTimer = setTimeout(() => { void recoverFrontend() }, 30_000)
   try { await mainWindow.loadURL(APP_URL) }
   catch (error) {
-    if (mainWindow.isDestroyed()) return
+    if (mainWindow.isDestroyed() || bootRecovered || fatalSessionCrash) return
     const recovery = recoverFrontend()
     if (recovery) await recovery
     else throw error
   }
+  if (fatalSessionCrash) return
   bootCompleted = true
   healthyBootTimer = setTimeout(() => {
     healthyBootTimer = undefined
@@ -1248,7 +1330,7 @@ async function start(): Promise<void> {
   }, 3_000)
   healthyBootTimer.unref?.()
 }
-if (primaryInstance) {
+if (shouldBoot) {
   void app.whenReady().then(() => {
     if (hiddenTestWindows && process.platform === 'darwin') app.setActivationPolicy('prohibited')
     const template = applicationMenu(process.platform, showMainWindow)
