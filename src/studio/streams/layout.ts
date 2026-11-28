@@ -4,6 +4,8 @@
  * moment comes back to its size when the theater grows again.
  */
 
+import type { StageInsets } from '../../ui/floatingWindow'
+
 export interface Rect { x: number; y: number; w: number; h: number }
 export interface Bounds { w: number; h: number }
 export type Layout = Record<string, Rect>
@@ -16,6 +18,36 @@ const STORAGE_KEY = 'studio.extraStreams.layout.v1'
 const CASCADE = 28
 const TOP_CLEARANCE = 64
 const EDGE = 20
+
+const nonNegative = (value: number | undefined): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+
+function resolveBounds(bounds: Bounds, insets?: StageInsets): { left: number; top: number; right: number; bottom: number; w: number; h: number } {
+  let left = nonNegative(insets?.left)
+  let right = nonNegative(insets?.right)
+  let top = nonNegative(insets?.top)
+  let bottom = nonNegative(insets?.bottom)
+
+  const minW = Math.min(MIN_SIZE.w, bounds.w)
+  const maxHorizontal = Math.max(0, bounds.w - minW)
+  if (left + right > maxHorizontal && left + right > 0) {
+    const scale = maxHorizontal / (left + right)
+    left *= scale
+    right *= scale
+  }
+
+  const minH = Math.min(MIN_SIZE.h, bounds.h)
+  const maxVertical = Math.max(0, bounds.h - minH)
+  if (top + bottom > maxVertical && top + bottom > 0) {
+    const scale = maxVertical / (top + bottom)
+    top *= scale
+    bottom *= scale
+  }
+
+  const safeRight = Math.max(left, bounds.w - right)
+  const safeBottom = Math.max(top, bounds.h - bottom)
+  return { left, top, right: safeRight, bottom: safeBottom, w: Math.max(0, safeRight - left), h: Math.max(0, safeBottom - top) }
+}
 
 export type SplitDirection = 'side-by-side' | 'stacked'
 export type StreamLayoutMode = SplitDirection | 'custom' | 'floating'
@@ -47,39 +79,44 @@ export function selectLayoutMode(preference: StreamLayoutPreference, mode: Strea
   return { ...preference, mode, direction: mode === 'side-by-side' || mode === 'stacked' ? mode : preference.direction }
 }
 
-/** Keep a rectangle inside the theater. A zero-sized theater (not yet measured) clamps nothing. */
-export function clampRect(rect: Rect, bounds: Bounds): Rect {
+/** Keep a rectangle inside the usable theater area. A zero-sized theater (not yet measured) clamps nothing. */
+export function clampRect(rect: Rect, bounds: Bounds, insets?: StageInsets): Rect {
   if (bounds.w <= 0 || bounds.h <= 0) return rect
-  const w = Math.min(Math.max(rect.w, Math.min(MIN_SIZE.w, bounds.w)), bounds.w)
-  const h = Math.min(Math.max(rect.h, Math.min(MIN_SIZE.h, bounds.h)), bounds.h)
+  const safe = resolveBounds(bounds, insets)
+  const w = Math.min(Math.max(rect.w, Math.min(MIN_SIZE.w, safe.w)), safe.w)
+  const h = Math.min(Math.max(rect.h, Math.min(MIN_SIZE.h, safe.h)), safe.h)
   return {
-    x: Math.min(Math.max(rect.x, 0), bounds.w - w),
-    y: Math.min(Math.max(rect.y, 0), bounds.h - h),
+    x: Math.min(Math.max(rect.x, safe.left), Math.max(safe.left, safe.right - w)),
+    y: Math.min(Math.max(rect.y, safe.top), Math.max(safe.top, safe.bottom - h)),
     w,
     h,
   }
 }
 
 /** The nth new window steps down and left from the top right, below the top bar. */
-export function defaultRect(index: number, bounds: Bounds): Rect {
+export function defaultRect(index: number, bounds: Bounds, insets?: StageInsets): Rect {
   const step = (index % 6) * CASCADE
   const { w, h } = DEFAULT_SIZE
   const x = bounds.w > 0 ? bounds.w - w - EDGE - step : EDGE + step
-  return clampRect({ x, y: TOP_CLEARANCE + step, w, h }, bounds)
+  const topStart = Math.max(TOP_CLEARANCE, nonNegative(insets?.top))
+  return clampRect({ x, y: topStart + step, w, h }, bounds, insets)
 }
 
 /** Move by a pointer delta, then keep it inside. */
-export function movedRect(start: Rect, dx: number, dy: number, bounds: Bounds): Rect {
-  return clampRect({ ...start, x: start.x + dx, y: start.y + dy }, bounds)
+export function movedRect(start: Rect, dx: number, dy: number, bounds: Bounds, insets?: StageInsets): Rect {
+  return clampRect({ ...start, x: start.x + dx, y: start.y + dy }, bounds, insets)
 }
 
 /** Grow or shrink from the bottom-right corner; the top-left corner stays put. */
-export function resizedRect(start: Rect, dx: number, dy: number, bounds: Bounds): Rect {
+export function resizedRect(start: Rect, dx: number, dy: number, bounds: Bounds, insets?: StageInsets): Rect {
   let w = Math.max(MIN_SIZE.w, start.w + dx)
   let h = Math.max(MIN_SIZE.h, start.h + dy)
-  if (bounds.w > 0) w = Math.min(w, bounds.w - Math.max(start.x, 0))
-  if (bounds.h > 0) h = Math.min(h, bounds.h - Math.max(start.y, 0))
-  return clampRect({ ...start, w, h }, bounds)
+  if (bounds.w > 0 && bounds.h > 0) {
+    const safe = resolveBounds(bounds, insets)
+    w = Math.min(w, Math.max(0, safe.right - Math.max(start.x, safe.left)))
+    h = Math.min(h, Math.max(0, safe.bottom - Math.max(start.y, safe.top)))
+  }
+  return clampRect({ ...start, w, h }, bounds, insets)
 }
 
 const isRect = (value: unknown): value is Rect => {

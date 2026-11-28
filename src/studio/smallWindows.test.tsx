@@ -20,7 +20,7 @@ import { ComposerProvider } from './composer'
 import { DanmakuActionsProvider } from './danmakuActions'
 import { DanmakuPanel } from './DanmakuPanel'
 import { DanmakuStage } from './DanmakuStage'
-import { loadPreviewWindow, PREVIEW_WINDOW_STORAGE_KEY } from './PreviewPip'
+import { loadPreviewWindow, PREVIEW_WINDOW_STORAGE_KEY, savePreviewWindow } from './PreviewPip'
 import { Studio } from './Studio'
 import { CameraOverlay } from '../ui/CameraOverlay'
 
@@ -408,6 +408,173 @@ describe('secondary preview (.pip) drag, 8-way resize, persistence, and concise 
     fireEvent.click(previewSwitch)
     expect(container.querySelector('.pip')).not.toBeNull()
 
+    // Resetting position from SourcePanel clears persisted placement and returns .pip to default CSS positioning.
+    const resetBtn = within(sourceDialog).getByRole('button', { name: '重置位置' })
+    expect(resetBtn).toBeEnabled()
+    fireEvent.click(resetBtn)
+    expect(localStorage.getItem(PREVIEW_WINDOW_STORAGE_KEY)).toBeNull()
+    expect(container.querySelector<HTMLElement>('.pip')).not.toHaveAttribute('data-placed')
+    expect(resetBtn).toBeDisabled()
+
     unmount()
+  })
+
+  it('rescues a persisted .pip trapped under the dock/topbar, prevents dragging into chrome, and supports reset after hiding', async () => {
+    const callbacks: ResizeObserverCallback[] = []
+    const OriginalResizeObserver = window.ResizeObserver
+    window.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) { callbacks.push(cb) }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    } as unknown as typeof ResizeObserver
+
+    let dockHeight = 140
+    let topbarHeight = 78
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.classList.contains('dock')) return dockHeight
+        if (this.classList.contains('topbar')) return topbarHeight
+        return 0
+      },
+    })
+
+    try {
+      // Simulate a legacy trapped placement persisted deep inside the bottom dock area.
+      savePreviewWindow({ x: 0.72, y: 0.85, width: 0.24 })
+
+      const session = makeSession()
+      for (const role of ['official', 'commentary'] as const) {
+        await session.loadSource(role, {
+          kind: 'test', url: `/test-sources/${role}.mp4`, input: role, label: role, loop: true, viaProxy: false, platform: 'test',
+        })
+        primeMediaElement(session.engine.element(role))
+      }
+      session.flush()
+
+      const { container, unmount } = render(
+        <SessionProvider session={session}>
+          <Studio />
+        </SessionProvider>,
+      )
+      await new Promise((r) => setTimeout(r, 0))
+
+      const pip = container.querySelector<HTMLElement>('.pip')!
+      const topbar = container.querySelector<HTMLElement>('.topbar')!
+      const dock = container.querySelector<HTMLElement>('.dock')!
+      expect(topbar).not.toBeNull()
+      expect(dock).not.toBeNull()
+
+      // Rendered box must sit completely above the dock clearance (600 - (140 + 10) = 450px).
+      const initialTop = Number.parseFloat(pip.style.top)
+      const initialHeight = Number.parseFloat(pip.style.height)
+      expect(initialTop + initialHeight).toBeLessThanOrEqual(450.5)
+      expect(initialTop).toBeGreaterThanOrEqual(88 - 0.5)
+
+      // Resizing from the south-east corner cannot grow into the dock clearance.
+      const se = pip.querySelector<HTMLElement>('.pip-handle-se')!
+      fireEvent.pointerDown(se, { button: 0, pointerId: 10, clientX: 960, clientY: 450 })
+      fireEvent.pointerMove(window, { pointerId: 10, clientX: 990, clientY: 590 })
+      fireEvent.pointerUp(window, { pointerId: 10, clientX: 990, clientY: 590 })
+      const afterResizeTop = Number.parseFloat(pip.style.top)
+      const afterResizeHeight = Number.parseFloat(pip.style.height)
+      expect(afterResizeTop + afterResizeHeight).toBeLessThanOrEqual(450.5)
+
+      // Dragging aggressively downward toward the bottom edge stays clamped above the dock.
+      const swapBtn = screen.getByRole('button', { name: '将解说切换为主画面' })
+      fireEvent.pointerDown(swapBtn, { button: 0, pointerId: 11, clientX: 800, clientY: 360 })
+      fireEvent.pointerMove(window, { pointerId: 11, clientX: 800, clientY: 595 })
+      fireEvent.pointerUp(window, { pointerId: 11, clientX: 800, clientY: 595 })
+      const afterDownTop = Number.parseFloat(pip.style.top)
+      const afterDownHeight = Number.parseFloat(pip.style.height)
+      expect(afterDownTop + afterDownHeight).toBeLessThanOrEqual(450.5)
+      const savedAfterDown = loadPreviewWindow()!
+      expect(savedAfterDown.y * 600 + (savedAfterDown.width * 1000) / (16 / 9)).toBeLessThanOrEqual(450.5)
+
+      // Dragging aggressively upward stays below the topbar clearance (78 + 10 = 88px).
+      fireEvent.pointerDown(swapBtn, { button: 0, pointerId: 12, clientX: 800, clientY: 360 })
+      fireEvent.pointerMove(window, { pointerId: 12, clientX: 800, clientY: 5 })
+      fireEvent.pointerUp(window, { pointerId: 12, clientX: 800, clientY: 5 })
+      expect(Number.parseFloat(pip.style.top)).toBeGreaterThanOrEqual(87.5)
+
+      // Place near the bottom safe edge, then simulate the dock folding taller (140 -> 210px).
+      fireEvent.pointerDown(swapBtn, { button: 0, pointerId: 13, clientX: 800, clientY: 120 })
+      fireEvent.pointerMove(window, { pointerId: 13, clientX: 800, clientY: 560 })
+      fireEvent.pointerUp(window, { pointerId: 13, clientX: 800, clientY: 560 })
+      dockHeight = 210
+      act(() => {
+        for (const cb of callbacks) cb([], {} as ResizeObserver)
+      })
+      const shiftedTop = Number.parseFloat(pip.style.top)
+      const shiftedHeight = Number.parseFloat(pip.style.height)
+      expect(shiftedTop + shiftedHeight).toBeLessThanOrEqual(600 - (210 + 10) + 0.5)
+
+      // Hide button remains actionable, and "重置位置" in 解说片源 restores default placement & visibility.
+      fireEvent.click(screen.getByRole('button', { name: '隐藏小画面' }))
+      expect(container.querySelector('.pip')).toBeNull()
+
+      fireEvent.click(screen.getByRole('button', { name: /^解说：/ }))
+      const sourceDialog = screen.getByRole('dialog', { name: '解说片源' })
+      fireEvent.click(within(sourceDialog).getByRole('button', { name: '重置位置' }))
+      expect(localStorage.getItem(PREVIEW_WINDOW_STORAGE_KEY)).toBeNull()
+      const restoredPip = container.querySelector<HTMLElement>('.pip')
+      expect(restoredPip).not.toBeNull()
+      expect(restoredPip).not.toHaveAttribute('data-placed')
+
+      unmount()
+    } finally {
+      Reflect.deleteProperty(HTMLElement.prototype, 'offsetHeight')
+      window.ResizeObserver = OriginalResizeObserver
+    }
+  })
+
+  it('allows resetting camera overlay position from the 主播摄像头 menu', async () => {
+    const session = makeSession()
+    const store = new CameraStore(null)
+    store.set('douyu:6979222', {
+      crop: { x: 0.05, y: 0.5, w: 0.2, h: 0.2 },
+      window: { ...DEFAULT_CAMERA_WINDOW, x: 0.72, y: 0.85, width: 0.36 },
+      enabled: false,
+      updatedAt: 1,
+    })
+    setCameraStoreForTests(store)
+    await session.loadSource('commentary', {
+      kind: 'test', url: '/test-sources/commentary.mp4', input: '6979222', sourceRoom: '6979222',
+      label: '斗鱼 6979222', loop: true, viaProxy: false, platform: 'douyu',
+    })
+    primeMediaElement(session.engine.element('commentary'))
+    session.flush()
+
+    const safeInsets = { top: 60, bottom: 110 }
+    function CameraResetHarness() {
+      const stageRef = useRef<HTMLDivElement | null>(null)
+      const camera = useCamera()
+      return (
+        <div className="studio">
+          <div className="streams-primary" ref={stageRef}>
+            {camera.config && <CameraOverlay config={camera.config} onWindow={camera.setWindow} stageRef={stageRef} safeInsets={safeInsets} />}
+          </div>
+          <CameraButton camera={camera} onFrame={() => {}} stageRef={stageRef} safeInsets={safeInsets} />
+        </div>
+      )
+    }
+
+    const { container } = render(
+      <SessionProvider session={session}>
+        <CameraResetHarness />
+      </SessionProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '主播摄像头' }))
+    const cameraMenu = screen.getByRole('dialog', { name: '主播摄像头' })
+    fireEvent.click(within(cameraMenu).getByRole('button', { name: '重置小窗位置' }))
+
+    const resetConfig = store.get('douyu:6979222')!
+    expect(resetConfig.enabled).toBe(true)
+    expect(resetConfig.window.x).toBeCloseTo(DEFAULT_CAMERA_WINDOW.x, 3)
+    expect(resetConfig.window.width).toBeCloseTo(DEFAULT_CAMERA_WINDOW.width, 3)
+    expect(resetConfig.window.y * 600).toBeGreaterThanOrEqual(safeInsets.top - 0.5)
+    expect(container.querySelector('.camera-overlay')).not.toBeNull()
   })
 })

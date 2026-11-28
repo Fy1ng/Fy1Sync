@@ -74,4 +74,44 @@ describe('floatingWindow 8-direction aspect-locked geometry', () => {
     const clamped = clampAspectWindow({ x: 0.9, y: 0.9, width: 0.3 }, stage, aspect, bounds)
     expect(clamped.x + clamped.width).toBeLessThanOrEqual(1.0001)
   })
+
+  it('keeps clamped and resized windows clear of top and bottom chrome insets', () => {
+    const insets = { top: 60, bottom: 120 }
+    // A window trapped inside the bottom dock is lifted right above the dock clearance.
+    const rescuedBottom = clampAspectWindow({ x: 0.72, y: 0.85, width: 0.24 }, stage, aspect, bounds, insets)
+    const rescuedBottomPx = (rescuedBottom.y * stage.height) + (rescuedBottom.width * stage.width) / aspect
+    expect(rescuedBottomPx).toBeCloseTo(stage.height - insets.bottom, 3)
+
+    // A window trapped behind the top bar is pushed below the top clearance.
+    const rescuedTop = clampAspectWindow({ x: 0.05, y: 0.01, width: 0.24 }, stage, aspect, bounds, insets)
+    expect(rescuedTop.y * stage.height).toBeCloseTo(insets.top, 3)
+
+    // Resizing from the bottom-right corner stops at the dock clearance without moving top-left.
+    const nearDock: AspectWindow = { x: 0.5, y: 0.5, width: 0.2 }
+    const grownSe = resizeAspectWindow(nearDock, 'se', 300, 300, stage, aspect, bounds, insets)
+    expect(grownSe.x).toBeCloseTo(nearDock.x, 5)
+    expect(grownSe.y).toBeCloseTo(nearDock.y, 5)
+    const grownBottomPx = (grownSe.y * stage.height) + (grownSe.width * stage.width) / aspect
+    expect(grownBottomPx).toBeLessThanOrEqual(stage.height - insets.bottom + 0.01)
+
+    // Resizing from the top edge stops at the top bar clearance without moving the bottom edge.
+    const nearTop: AspectWindow = { x: 0.3, y: 0.12, width: 0.2 }
+    const nearTopBottomPx = (nearTop.y * stage.height) + (nearTop.width * stage.width) / aspect
+    const grownN = resizeAspectWindow(nearTop, 'n', 0, -200, stage, aspect, bounds, insets)
+    const grownNBottomPx = (grownN.y * stage.height) + (grownN.width * stage.width) / aspect
+    expect(grownN.y * stage.height).toBeGreaterThanOrEqual(insets.top - 0.01)
+    expect(grownNBottomPx).toBeCloseTo(nearTopBottomPx, 3)
+  })
+
+  it('degrades chrome insets gracefully on very short stages without collapsing or producing NaN', () => {
+    const shortStage = { width: 640, height: 160 }
+    const clamped = clampAspectWindow({ x: 0.5, y: 0.8, width: 0.2 }, shortStage, aspect, bounds, { top: 80, bottom: 140 })
+    expect(Number.isFinite(clamped.x)).toBe(true)
+    expect(Number.isFinite(clamped.y)).toBe(true)
+    expect(Number.isFinite(clamped.width)).toBe(true)
+    expect(clamped.width).toBeGreaterThanOrEqual(bounds.min - 0.001)
+    const boxBottomPx = (clamped.y * shortStage.height) + (clamped.width * shortStage.width) / aspect
+    expect(clamped.y).toBeGreaterThanOrEqual(0)
+    expect(boxBottomPx).toBeLessThanOrEqual(shortStage.height + 0.01)
+  })
 })

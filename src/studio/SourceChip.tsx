@@ -23,12 +23,19 @@ import { savedRoomTarget } from '../core/savedRoomIdentity'
 import { RoomSummary } from './favorites/Favorites'
 import { ReadError } from './ReadError'
 
+export interface PreviewToggleOptions {
+  visible: boolean
+  onChange: (visible: boolean) => void
+  canReset?: boolean
+  onReset?: () => void
+}
+
 export function SourceChip({ role, onSchedule, onShowPreview = null, previewToggle = null }: {
   role: SourceRole
   /** Open 赛程; offered on the picture's panel. */
   onSchedule?: () => void
   onShowPreview?: (() => void) | null
-  previewToggle?: { visible: boolean; onChange: (visible: boolean) => void } | null
+  previewToggle?: PreviewToggleOptions | null
 }): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
@@ -63,7 +70,7 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
   role: SourceRole
   onSchedule?: () => void
   onDone: () => void
-  previewToggle: { visible: boolean; onChange: (visible: boolean) => void } | null
+  previewToggle: PreviewToggleOptions | null
 }): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
@@ -178,7 +185,22 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
         void session.retryDanmaku(chat.key).finally(() => setChatRetrying(false))
       }}>重新连接此房间弹幕</button>}
       {previewToggle && (
-        <Switch label="显示小画面" checked={previewToggle.visible} onChange={previewToggle.onChange} />
+        <div className="field-stack">
+          <Switch label="显示小画面" checked={previewToggle.visible} onChange={previewToggle.onChange} />
+          {previewToggle.onReset && (
+            <div className="row-split">
+              <span className="muted">小画面位置</span>
+              <button
+                type="button"
+                className="btn-quiet small"
+                disabled={previewToggle.canReset === false}
+                onClick={previewToggle.onReset}
+              >
+                重置位置
+              </button>
+            </div>
+          )}
+        </div>
       )}
       <div className="row-split panel-foot">
         <SaveButton role={role} />

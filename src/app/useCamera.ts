@@ -54,13 +54,15 @@ export function useCamera(): CameraControls {
     setRevision((n) => n + 1)
   }, [room, descriptor])
 
+  const latest = (): CameraConfig | null => (room ? store().get(room) : null) ?? config
+
   return {
     room,
     config,
     available,
-    save: (crop) => write({ crop, window: config?.window ?? DEFAULT_CAMERA_WINDOW, enabled: true, updatedAt: 0 }),
-    setWindow: (window) => { if (config) write({ ...config, window }) },
-    setEnabled: (enabled) => { if (config) write({ ...config, enabled }) },
+    save: (crop) => write({ crop, window: latest()?.window ?? DEFAULT_CAMERA_WINDOW, enabled: true, updatedAt: 0 }),
+    setWindow: (window) => { const current = latest(); if (current) write({ ...current, window }) },
+    setEnabled: (enabled) => { const current = latest(); if (current) write({ ...current, enabled }) },
     remove: () => {
       if (!room || !store().remove(room)) return false
       setRevision((n) => n + 1)
