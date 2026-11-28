@@ -14,6 +14,7 @@ const MAX_INSTALLER_BYTES = 1024 * 1024 * 1024
 const MAX_HISTORY_ENTRIES = 1024
 const MAX_HISTORY_BYTES = 64 * 1024 * 1024
 const HISTORY_NAME = /^[1-9][0-9]{0,15}-[a-f0-9]{64}\.json$/
+export const MANIFEST_FILENAMES = ['manifest.json', 'manifest.txt']
 const ASSET_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:js|css|wasm|woff2|png|jpg|jpeg|webp|svg|ico)$/
 const DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i
 const object = value => !!value && typeof value === 'object' && !Array.isArray(value)
@@ -82,12 +83,14 @@ async function jsonFile(file, limit = MAX_METADATA_BYTES) {
   try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch { throw new Error('输入 JSON 无法解析, 不会发布.') }
 }
 
-async function optionalManifest(directory) {
-  try { return await limitedFile(path.join(directory, 'manifest.json'), MAX_METADATA_BYTES) } catch (error) {
+async function optionalManifest(directory, name) {
+  try { return await limitedFile(path.join(directory, name), MAX_METADATA_BYTES) } catch (error) {
     if (error.code === 'ENOENT') return null
     throw error
   }
 }
+
+const optionalManifests = directory => Promise.all(MANIFEST_FILENAMES.map(name => optionalManifest(directory, name)))
 
 function positive(value, label) {
   if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${label}必须是正安全整数.`)
@@ -255,16 +258,18 @@ async function installerDigest(file, destination) {
 async function assertPublicDestination(directory) {
   let names
   try { names = await readdir(directory) } catch (error) { if (error.code === 'ENOENT') return; throw error }
-  if (names.some(name => !['manifest.json', 'frontends', 'installers', 'history'].includes(name))) throw new Error('公开输出目录包含非更新发布文件, 请使用空目录或已有更新发布目录.')
+  if (names.some(name => !['manifest.json', 'manifest.txt', 'frontends', 'installers', 'history'].includes(name))) throw new Error('公开输出目录包含非更新发布文件, 请使用空目录或已有更新发布目录.')
   if (names.includes('manifest.json')) await regularPath(path.join(directory, 'manifest.json'), false)
+  if (names.includes('manifest.txt')) await regularPath(path.join(directory, 'manifest.txt'), false)
   if (names.includes('history')) await regularPath(path.join(directory, 'history'), true)
   for (const kind of ['frontends', 'installers']) {
     if (!names.includes(kind)) continue
     const folder = await regularPath(path.join(directory, kind), true)
     const artifacts = await readdir(folder)
-    if (artifacts.length > 512) throw new Error('发布目录的历史文件过多, 请另建输出目录并关联 --previous.')
+    if (artifacts.length > (kind === 'frontends' ? 1024 : 512)
+      || new Set(artifacts.map(name => name.slice(0, 64))).size > 512) throw new Error('发布目录的历史文件过多, 请另建输出目录并关联 --previous.')
     for (const name of artifacts) {
-      if (!(kind === 'frontends' ? /^[a-f0-9]{64}\.json$/ : /^[a-f0-9]{64}\.exe$/).test(name)) throw new Error('公开输出目录包含非内容寻址文件.')
+      if (!(kind === 'frontends' ? /^[a-f0-9]{64}\.(?:json|txt)$/ : /^[a-f0-9]{64}\.exe$/).test(name)) throw new Error('公开输出目录包含非内容寻址文件.')
       const actual = kind === 'frontends' ? digest(await limitedFile(path.join(folder, name), MAX_FRONTEND_BYTES)) : (await installerDigest(path.join(folder, name))).sha256
       if (actual !== name.slice(0, 64)) throw new Error('已有发布文件已损坏, 不会覆盖或修改清单.')
     }
@@ -419,16 +424,24 @@ export async function prepareOnlineUpdateRelease(options) {
   positive(baseline.revision, '内置前端 revision ')
   positive(baseline.bridgeVersion, 'IPC bridgeVersion ')
   await assertPublicDestination(destination)
-  const destinationManifest = await optionalManifest(destination)
+  const destinationManifests = await optionalManifests(destination)
   const destinationHistory = await signedHistory(destination, validators, source)
-  const visibleManifests = [], importedHistory = []
-  if (destinationManifest) visibleManifests.push(signedProof(destinationManifest, destination, validators, source))
-  if (options.previousManifest && path.resolve(options.previousManifest) !== path.join(destination, 'manifest.json')) {
+  const visibleManifests = destinationManifests.filter(Boolean).map(bytes => signedProof(bytes, destination, validators, source))
+  const importedHistory = []
+  if (options.previousManifest) {
     const previousPath = path.resolve(options.previousManifest)
-    const containingDirectory = path.dirname(previousPath)
-    const previousDirectory = path.basename(containingDirectory) === 'history' && HISTORY_NAME.test(path.basename(previousPath)) ? path.dirname(containingDirectory) : containingDirectory
-    visibleManifests.push(signedProof(await limitedFile(previousPath, MAX_METADATA_BYTES), previousDirectory, validators, source))
-    if (previousDirectory !== destination) importedHistory.push(...await signedHistory(previousDirectory, validators, source))
+    const containingDirectory = path.dirname(previousPath), name = path.basename(previousPath)
+    const previousDirectory = path.basename(containingDirectory) === 'history' && HISTORY_NAME.test(name) ? path.dirname(containingDirectory) : containingDirectory
+    if (previousDirectory !== destination || !destinationManifests[MANIFEST_FILENAMES.indexOf(name)]) {
+      visibleManifests.push(signedProof(await limitedFile(previousPath, MAX_METADATA_BYTES), previousDirectory, validators, source))
+    }
+    if (previousDirectory !== destination) {
+      if (MANIFEST_FILENAMES.includes(name)) {
+        const sibling = await optionalManifest(previousDirectory, MANIFEST_FILENAMES.find(filename => filename !== name))
+        if (sibling) visibleManifests.push(signedProof(sibling, previousDirectory, validators, source))
+      }
+      importedHistory.push(...await signedHistory(previousDirectory, validators, source))
+    }
   }
   const previousCatalogs = uniqueHistory([...destinationHistory, ...importedHistory, ...visibleManifests])
   assertHistory(previousCatalogs, validators.compareAppVersions)
@@ -450,8 +463,12 @@ export async function prepareOnlineUpdateRelease(options) {
     frontendBytes = built.bytes
   } else if (frontend) {
     const locations = [destination, ...previousCatalogs.filter(item => same(item.catalog.frontend, frontend)).map(item => item.directory)]
+    const alias = `frontends/${frontend.sha256}${frontend.path.endsWith('.json') ? '.txt' : '.json'}`
     for (const directory of locations) {
-      try { frontendBytes = await limitedFile(path.join(directory, frontend.path), MAX_FRONTEND_BYTES); break } catch (error) { if (error.code !== 'ENOENT') throw error }
+      for (const asset of [frontend.path, alias]) {
+        try { frontendBytes = await limitedFile(path.join(directory, asset), MAX_FRONTEND_BYTES); break } catch (error) { if (error.code !== 'ENOENT') throw error }
+      }
+      if (frontendBytes) break
     }
     if (!frontendBytes || frontendBytes.length !== frontend.bytes || digest(frontendBytes) !== frontend.sha256) throw new Error('保留的前端包缺失或已损坏; --previous 应指向保留完整资源的发布目录.')
     validators.validateFrontendBundle(JSON.parse(frontendBytes.toString('utf8')), frontend)
@@ -483,26 +500,35 @@ export async function prepareOnlineUpdateRelease(options) {
   const lockPath = path.join(destination, '.online-update-release.lock')
   let lock
   try { lock = await open(lockPath, 'wx', 0o600) } catch { throw new Error('发布目录正被使用或残留发布锁, 请先检查原有任务.') }
-  const temporary = path.join(destination, `.online-update-${randomUUID()}.tmp`)
+  const temporaryManifests = MANIFEST_FILENAMES.map(() => path.join(destination, `.online-update-${randomUUID()}.tmp`))
   try {
-    const currentManifest = await optionalManifest(destination)
-    if (destinationManifest === null ? currentManifest !== null : currentManifest === null || !destinationManifest.equals(currentManifest)) throw new Error('输出目录清单已被其他任务修改, 请重新检查发布版本.')
+    const currentManifests = await optionalManifests(destination)
+    if (currentManifests.some((current, index) => current === null ? destinationManifests[index] !== null : !destinationManifests[index]?.equals(current))) throw new Error('输出目录清单已被其他任务修改, 请重新检查发布版本.')
     const currentHistory = await signedHistory(destination, validators, source)
     if (!same(currentHistory.map(proof => [proof.name, proof.envelope]), destinationHistory.map(proof => [proof.name, proof.envelope]))) throw new Error('输出目录签名历史已被其他任务修改, 请重新检查发布版本.')
     const historyDirectory = await makeDirectory(path.join(destination, 'history'))
     // Signed versions are reserved before artifact or manifest publication can fail.
     for (const proof of nextHistory) await immutableHistory(historyDirectory, proof)
-    if (frontendBytes && frontend) await immutableFrontend(await makeDirectory(path.join(destination, 'frontends')), `${frontend.sha256}.json`, frontendBytes)
+    if (frontendBytes && frontend) {
+      const directory = await makeDirectory(path.join(destination, 'frontends'))
+      for (const extension of ['json', 'txt']) await immutableFrontend(directory, `${frontend.sha256}.${extension}`, frontendBytes)
+    }
     if (options.installerPath && application) await immutableInstaller(await makeDirectory(path.join(destination, 'installers')), application, options.installerPath)
-    const handle = await open(temporary, 'wx', 0o644)
-    try { await handle.writeFile(manifest); await handle.sync() } finally { await handle.close() }
-    await regularPath(path.join(destination, 'manifest.json'), false)
-    await rename(temporary, path.join(destination, 'manifest.json'))
+    for (const temporary of temporaryManifests) {
+      const handle = await open(temporary, 'wx', 0o644)
+      try { await handle.writeFile(manifest); await handle.sync() } finally { await handle.close() }
+    }
+    const manifestPaths = MANIFEST_FILENAMES.map(name => path.join(destination, name))
+    for (const target of manifestPaths) await regularPath(target, false)
+    for (const [index, target] of manifestPaths.entries()) await rename(temporaryManifests[index], target)
   } finally {
-    await removeTemporary(destination, temporary)
-    await lock.close()
-    await regularPath(lockPath, false)
-    await unlink(lockPath)
+    try {
+      for (const temporary of temporaryManifests) await removeTemporary(destination, temporary)
+    } finally {
+      await lock.close()
+      await regularPath(lockPath, false)
+      await unlink(lockPath)
+    }
   }
   return { catalog, source, destination, manifestPath: path.join(destination, 'manifest.json') }
 }
@@ -519,7 +545,7 @@ export const help = `应用更新离线发布工具
   node scripts/online-update-release.mjs prepare --application <descriptor.json> --installer <setup.exe> --catalog-revision <n> --out <public-dir> --key <private-key.pem> --source <source.json>
 
 可选参数:
-  --previous <manifest.json>       前次签名清单, 所在目录须保留其前端资源和 history/
+  --previous <manifest.json|manifest.txt> 前次签名清单, 所在目录须保留其前端资源和 history/
   --frontend-version <version>     前端显示版本, 默认为项目版本
   --min-app-version <version>      最低客户端版本, 默认为项目版本
   --max-app-version <version>      最高客户端版本, 默认为项目版本
@@ -529,7 +555,7 @@ export const help = `应用更新离线发布工具
 
 省略某个通道表示保留, 不表示撤回. 完整安装包描述包含 version, platform, arch, notes, downloads.
 history/<revision>-<payload-sha256>.json 保留不可变签名历史, 撤回或准备失败不重置版本.
-先上传 frontends/<sha256>.json 和安装包附件, 校验两源可下载, 最后发布同一份 manifest.json.
+先上传 frontends/<sha256>.json、frontends/<sha256>.txt 和安装包附件, 校验两源可下载, 最后发布字节一致的 manifest.txt 和 manifest.json.
 本工具只生成本地文件, 不联网, 不上传, 不执行 Git 命令或安装包. 私钥不进入输出目录.
 `
 

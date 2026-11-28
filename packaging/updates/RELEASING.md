@@ -34,8 +34,8 @@ node scripts/online-update-release.mjs keygen --out C:/private/fy1sync-applicati
 ```json
 {
   "mirrors": [
-    { "id": "github", "manifestUrl": "https://raw.githubusercontent.com/Fy1ng/Fy1Sync/refs/heads/app-updates/manifest.json" },
-    { "id": "gitcode", "manifestUrl": "https://raw.gitcode.com/Fy1ng/Fy1Sync/raw/app-updates/manifest.json" }
+    { "id": "github", "manifestUrl": "https://raw.githubusercontent.com/Fy1ng/Fy1Sync/refs/heads/app-updates/manifest.txt" },
+    { "id": "gitcode", "manifestUrl": "https://raw.gitcode.com/Fy1ng/Fy1Sync/raw/app-updates/manifest.txt" }
   ],
   "publicKey": "public-key.spki.txt 中的单行 Base64 公钥"
 }
@@ -122,7 +122,16 @@ node scripts/online-update-release.mjs prepare `
 
 ## 桌面安装包发布说明与 GitCode 镜像同步
 
-GitHub Release 发布流程 (`.github/workflows/release.yml`) 在上传 12 个安装包与 `SHA256SUMS.txt` 前, 会运行 `node scripts/render-release-notes.mjs --out .runtime-cache/RELEASE-NOTES.md`, 基于 `packaging/releases/<版本>.md` 自动置顶各平台安装包下载按钮 (含 GitHub 与 GitCode 国内直链) 和三步上手说明. 更新 `package.json` 版本号时, 需同步更新 `README.md` 首屏下载按钮中的版本号 (`npm run test:packaging` 会自动校验两者一致).
+GitHub Release 发布流程 (`.github/workflows/release.yml`) 在上传 12 个平台安装/便携包、`Fy1Doctor-<doctorVersion>-win-x64.exe` 与 `SHA256SUMS.txt`（共 14 个发布文件）前, 会运行 `node scripts/render-release-notes.mjs --out .runtime-cache/RELEASE-NOTES.md`, 基于 `packaging/releases/<版本>.md` 自动置顶各平台安装包下载按钮 (含 GitHub 与 GitCode 国内直链)、排查工具链接和三步上手说明. 更新 `package.json` 版本号时, 需同步更新 `README.md` 首屏下载按钮中的版本号 (`npm run test:packaging` 会自动校验两者一致).
 
-主线 (`main` / GitHub) 中的 `README.md` 仅保留 GitHub 下载直链, 推送到 GitCode 时使用 `npm run push:gitcode` (或同时推双端 `npm run push:all`), 脚本会自动在独立临时索引中生成并快进同步仅含 GitCode 下载直链的 `README.md` 到 `gitcode/main`, 不会污染本地工作区和 GitHub `main`. 若仓库配置了 `GITCODE_TOKEN` Secret, 发布工作流会在 GitHub Release 发布后自动调用 `scripts/sync-gitcode-readme.mjs` 同步分支与标签, 再调用 `node scripts/sync-gitcode-release.mjs` 将全部 13 个产物同步到 GitCode Releases; 本地补传可执行 `GITCODE_TOKEN=<令牌> npm run release:gitcode -- --dir .release --notes-file .runtime-cache/RELEASE-NOTES.md`.
+主线 (`main` / GitHub) 中的 `README.md` 仅保留 GitHub 下载直链, 推送到 GitCode 时使用 `npm run push:gitcode` (或同时推双端 `npm run push:all`), 脚本会自动在独立临时索引中生成并快进同步仅含 GitCode 下载直链的 `README.md` 到 `gitcode/main`, 不会污染本地工作区和 GitHub `main`. 若仓库配置了 `GITCODE_TOKEN` Secret, 发布工作流会在 GitHub Release 发布后自动调用 `scripts/sync-gitcode-readme.mjs` 同步分支与标签, 再调用 `node scripts/sync-gitcode-release.mjs` 将全部 14 个产物同步到 GitCode Releases; 本地补传可执行 `GITCODE_TOKEN=<令牌> npm run release:gitcode -- --dir .release --notes-file .runtime-cache/RELEASE-NOTES.md`.
 
+## 自动发布 app-updates 清单
+
+`scripts/publish-app-update.mjs` 封装了 `scripts/online-update-release.mjs` 的离线签发流程：探测 GitHub / GitCode 上 `Fy1Sync-<版本>-win-x64-nsis.exe` 的精确重定向来源与字节数、将 `packaging/releases/<版本>.md` 清洗为纯变更说明、递增清单 revision，并仅向 `app-updates` 分支同步公开分发文件（双写同内容 `manifest.txt` 与 `manifest.json`、`history/`、`frontends/`、`README.md`，不包含 `.exe` 安装包与私钥；`packaging/online-update-source.json` 默认指向 `.txt` 以避免 `raw.gitcode.com` 拦截 `.json` 预览）。
+
+若在 GitHub Actions Secrets 中配置了 `ONLINE_UPDATE_PRIVATE_KEY`（对应 `packaging/online-update-source.json` 公钥的 Ed25519 私钥 PEM），`.github/workflows/release.yml` 会在发布 Release 后自动签发并推送 `app-updates` 分支到 GitHub（若同时配置了 `GITCODE_TOKEN` 也会同步推送到 GitCode）。本机配置或更新该 Secret 时可直接从私钥文件流式写入，不在终端回显密钥内容：
+
+```powershell
+Get-Content -Raw "$env:USERPROFILE\.fy1sync-publisher\application\private-key.pem" | gh secret set ONLINE_UPDATE_PRIVATE_KEY
+```

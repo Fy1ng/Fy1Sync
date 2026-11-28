@@ -150,13 +150,13 @@ jobs:
       - name: Run core unit and Rust tests (macOS and Linux)
         if: runner.os != 'Windows'
         run: |
-          npx vitest run --exclude src/wasm/replay.parity.test.ts --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
+          npx vitest run --configLoader runner --no-cache --exclude src/wasm/replay.parity.test.ts --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
           cargo test --workspace --locked
       - name: Run unit and Rust tests
         if: runner.os == 'Windows'
         run: |
           node --test scripts/prepare-team-logos.test.mjs
-          npm test -- --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
+          npm test -- --configLoader runner --no-cache --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
           cargo test --workspace --locked
           cargo test --manifest-path crates/browser-credentials/Cargo.toml --locked
       - name: Start packaged desktop application
@@ -217,6 +217,7 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -227,6 +228,8 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24.15.0'
+          cache: npm
+      - run: npm ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: packages-*
@@ -260,3 +263,89 @@ jobs:
             rm -f "$askpass"
           fi
           node scripts/sync-gitcode-release.mjs --dir .release-final --notes-file .runtime-cache/RELEASE-NOTES.md --target-commitish "${GITHUB_SHA}" --if-configured
+      - name: Publish signed online update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONLINE_UPDATE_PRIVATE_KEY: ${{ secrets.ONLINE_UPDATE_PRIVATE_KEY }}
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+        run: |
+          if [ -z "$ONLINE_UPDATE_PRIVATE_KEY" ]; then
+            echo "::warning::未配置 ONLINE_UPDATE_PRIVATE_KEY，未自动发布本次 app-updates 清单。请使用 updates:release prepare 手工签发并发布字节一致的 manifest.txt 和 manifest.json。"
+            exit 0
+          fi
+          version="$(node -p 'require("./package.json").version')"
+          branch_dir="$(mktemp -d)"
+          gh_askpass="$(mktemp)"
+          gc_askpass="$(mktemp)"
+          key_file="$(mktemp)"
+          cleanup_update_publish() {
+            shred -u "$key_file" 2>/dev/null || rm -f "$key_file"
+            rm -rf "$branch_dir" "$gh_askpass" "$gc_askpass"
+          }
+          trap cleanup_update_publish EXIT
+          chmod 600 "$key_file"
+          chmod 700 "$gh_askpass" "$gc_askpass"
+          printf '%s\n' "$ONLINE_UPDATE_PRIVATE_KEY" > "$key_file"
+          unset ONLINE_UPDATE_PRIVATE_KEY
+          cat <<'EOF' > "$gh_askpass"
+          #!/usr/bin/env sh
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *) printf '%s\n' "$GH_TOKEN" ;;
+          esac
+          EOF
+          github_url="https://github.com/${GITHUB_REPOSITORY}.git"
+          ls_rc=128
+          for attempt in 1 2 3; do
+            set +e
+            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$gh_askpass" git ls-remote --exit-code --heads "$github_url" app-updates >/dev/null 2>&1
+            ls_rc=$?
+            set -e
+            if [ "$ls_rc" -eq 0 ] || [ "$ls_rc" -eq 2 ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 3
+            fi
+          done
+          if [ "$ls_rc" -eq 0 ]; then
+            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$gh_askpass" git clone --branch app-updates --single-branch "$github_url" "$branch_dir"
+          elif [ "$ls_rc" -eq 2 ]; then
+            git init "$branch_dir"
+            git -C "$branch_dir" checkout --orphan app-updates
+          else
+            echo "查询远端 app-updates 分支失败 (exit $ls_rc)，拒绝初始化孤儿分支以避免覆盖历史清单" >&2
+            exit "$ls_rc"
+          fi
+          git -C "$branch_dir" config user.name "github-actions[bot]"
+          git -C "$branch_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          extra_flags=()
+          if [ -n "$GITCODE_TOKEN" ]; then
+            extra_flags+=(--require-gitcode)
+          fi
+          node scripts/publish-app-update.mjs \
+            --branch-dir "$branch_dir" \
+            --installer ".release-final/Fy1Sync-${version}-win-x64-nsis.exe" \
+            --version "$version" \
+            --notes-file "packaging/releases/${version}.md" \
+            --source "packaging/online-update-source.json" \
+            --key "$key_file" \
+            "${extra_flags[@]}"
+          git -C "$branch_dir" add manifest.json manifest.txt history README.md
+          if [ -d "$branch_dir/frontends" ]; then
+            git -C "$branch_dir" add frontends
+          fi
+          if ! git -C "$branch_dir" diff --cached --quiet; then
+            git -C "$branch_dir" commit -m "release: publish signed app update manifest for v${version}"
+          fi
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$gh_askpass" git -C "$branch_dir" push "$github_url" "HEAD:refs/heads/app-updates"
+          if [ -n "$GITCODE_TOKEN" ]; then
+            cat <<'EOF' > "$gc_askpass"
+          #!/usr/bin/env sh
+          case "$1" in
+            *Username*) printf '%s\n' "oauth2" ;;
+            *) printf '%s\n' "$GITCODE_TOKEN" ;;
+          esac
+          EOF
+            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$gc_askpass" git -C "$branch_dir" push https://gitcode.com/Fy1ng/Fy1Sync.git "HEAD:refs/heads/app-updates"
+          fi

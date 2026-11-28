@@ -28,12 +28,13 @@ function artifact(revision = 2) {
   return { bundle, bytes, entry }
 }
 
-async function fixture(overrides: Partial<OnlineUpdateServiceOptions> = {}) {
+async function fixture(overrides: Partial<OnlineUpdateServiceOptions> = {}, manifestExtension = 'json') {
   const root = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-'))
   roots.push(root)
   const keys = generateKeyPairSync('ed25519')
   const source: OnlineUpdateSource = { publicKey: keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), mirrors: [
-    { id: 'github', manifestUrl: 'https://updates.example.org/updates/manifest.json' }, { id: 'gitcode', manifestUrl: 'https://mirror.example.org/updates/manifest.json' },
+    { id: 'github', manifestUrl: `https://updates.example.org/updates/manifest.${manifestExtension}` },
+    { id: 'gitcode', manifestUrl: `https://mirror.example.org/updates/manifest.${manifestExtension}` },
   ] }
   const frontend = artifact()
   const installer = Buffer.alloc(300_000, 0x41)
@@ -105,6 +106,64 @@ describe('signed online update service', () => {
       errorDetail: { status: 404, statusText: 'Not Found' },
     })
   })
+  it('uses the same signature, rollback and compatibility checks for a legacy JSON manifest', async () => {
+    const f = await fixture({}, 'txt')
+    f.service.setSource('gitcode')
+    const primary = f.source.mirrors[1]!.manifestUrl
+    const legacy = new URL('manifest.json', primary).href
+    f.replies.set(primary, () => new Response(null, { status: 404 }))
+    const latest = { ...f.catalog, revision: 3, frontend: { ...f.frontend.entry, minAppVersion: '0.3.0', maxAppVersion: '0.3.0' } }
+    f.replies.set(legacy, () => Response.json(f.signCatalog(latest)))
+    expect(await f.service.check()).toMatchObject({ phase: 'idle', frontend: { phase: 'incompatible' }, application: { phase: 'available' } })
+    expect(f.request.mock.calls.map(([url]) => String(url))).toEqual([primary, legacy])
+    expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog).toEqual(latest)
+    await f.service.download('frontend')
+    expect(f.request).toHaveBeenCalledTimes(2)
+    expect(f.stage).not.toHaveBeenCalled()
+
+    const { payload } = f.signCatalog({ ...latest, revision: 4 })
+    for (const invalid of [
+      { payload },
+      f.signCatalog(f.catalog),
+      f.signCatalog({ ...latest, revision: 4, frontend: { ...f.frontend.entry, revision: 1 } }),
+      f.signCatalog({ ...latest, revision: 4, application: { ...f.catalog.application!, version: '0.2.5' } }),
+    ]) {
+      f.replies.set(legacy, () => Response.json(invalid))
+      expect((await f.service.check()).phase).toBe('error')
+      expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog).toEqual(latest)
+    }
+  })
+
+  it('rejects an unsigned text manifest without requesting its JSON sibling', async () => {
+    const f = await fixture({}, 'txt')
+    const primary = f.source.mirrors[0]!.manifestUrl
+    f.replies.set(primary, () => Response.json({ payload: f.signCatalog(f.catalog).payload }))
+    f.replies.set(new URL('manifest.json', primary).href, () => Response.json(f.signCatalog(f.catalog)))
+    expect((await f.service.check()).phase).toBe('error')
+    expect(f.request).toHaveBeenCalledTimes(1)
+    expect(readVerifiedUpdateArchive(f.root, f.source)).toBeNull()
+  })
+
+  it.each(['json', 'txt'])('verifies the sibling frontend resource when the signed %s URL is unavailable', async extension => {
+    const f = await fixture({}, 'txt')
+    f.service.setSource('gitcode')
+    const entry = { ...f.frontend.entry, path: `frontends/${f.frontend.entry.sha256}.${extension}` }
+    f.serve({ ...f.catalog, frontend: entry })
+    const base = f.source.mirrors[1]!.manifestUrl
+    const signedUrl = new URL(entry.path, base).href
+    const alias = new URL(`frontends/${entry.sha256}.${extension === 'json' ? 'txt' : 'json'}`, base).href
+    f.replies.set(signedUrl, () => new Response(null, { status: 403 }))
+    f.replies.set(alias, () => new Response(new Uint8Array(Buffer.alloc(entry.bytes))))
+    expect((await f.service.check()).frontend.phase).toBe('available')
+    expect((await f.service.download('frontend')).phase).toBe('error')
+    expect(f.stage).not.toHaveBeenCalled()
+
+    f.replies.set(alias, () => new Response(new Uint8Array(f.frontend.bytes)))
+    expect((await f.service.download('frontend')).frontend.phase).toBe('ready')
+    expect(f.request.mock.calls.slice(-2).map(([url]) => String(url))).toEqual([signedUrl, alias])
+    expect(f.stage).toHaveBeenCalledWith(entry, f.signCatalog({ ...f.catalog, frontend: entry }), f.frontend.bytes)
+  })
+
   it('does not contact the network until a manual check and never downloads as part of checking', async () => {
     const f = await fixture()
     expect(f.request).not.toHaveBeenCalled()

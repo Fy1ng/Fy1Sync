@@ -98,6 +98,12 @@ const networkRuntimePath = app.isPackaged
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: {
   standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true,
 } }])
+for (const stream of [process.stdout, process.stderr]) {
+  stream?.on?.('error', (error: NodeJS.ErrnoException) => {
+    if (error?.code === 'EPIPE' || error?.code === 'ERR_STREAM_DESTROYED' || error?.code === 'EOF') return
+    try { crashLogger.warn('stdio-stream-error', error) } catch { /* Logger not yet initialized. */ }
+  })
+}
 app.setName('Fy1Sync')
 const hiddenTestWindows = process.env.STREAM_SYNC_E2E === '1' && process.env.STREAM_SYNC_E2E_VISIBLE !== '1'
 if (hiddenTestWindows) {
@@ -262,9 +268,11 @@ async function start(): Promise<void> {
   let handlers: ReturnType<typeof installIpcHandlers> | undefined
   let releaseEmbeddedLoginIpc: (() => void) | undefined
   let releaseLoginCardIpc: (() => void) | undefined
-  // Releases are published on GitHub. Checks stay manual; E2E runs keep the unconfigured
-  // state so no scenario reaches the network. backend.json may still point elsewhere.
-  const defaultUpdateSource: AppUpdateSource | null = process.env.STREAM_SYNC_E2E === '1' ? null : { kind: 'github', owner: 'Fy1ng', repository: 'Fy1Sync' }
+  const e2e = process.env.STREAM_SYNC_E2E === '1'
+  const offlineE2e = e2e && process.env.STREAM_SYNC_OFFLINE_E2E === '1'
+  // Releases are published on GitHub. E2E and offline E2E runs keep the unconfigured state
+  // so no scenario reaches the network, even when backend.json points elsewhere.
+  const defaultUpdateSource: AppUpdateSource | null = e2e || offlineE2e ? null : { kind: 'github', owner: 'Fy1ng', repository: 'Fy1Sync' }
   let backendConfig: { maxExtraStreams: number; updateSource: AppUpdateSource | null } = { maxExtraStreams: 0, updateSource: defaultUpdateSource }
   let danmakuStore: PrivateJsonStore<DanmakuFeaturesStorage> | undefined
   try {
@@ -306,7 +314,16 @@ async function start(): Promise<void> {
       const value = raw as { maxExtraStreams?: number; updateSource?: unknown }
       const maxExtraStreams = value.maxExtraStreams ?? 0
       if (!Number.isSafeInteger(maxExtraStreams) || maxExtraStreams < 0) throw new Error('Invalid stream limit')
-      backendConfig = { maxExtraStreams, updateSource: value.updateSource === undefined ? defaultUpdateSource : value.updateSource === null ? null : parseAppUpdateSource(value.updateSource) }
+      backendConfig = {
+        maxExtraStreams,
+        updateSource: e2e || offlineE2e
+          ? null
+          : value.updateSource === undefined
+            ? defaultUpdateSource
+            : value.updateSource === null
+              ? null
+              : parseAppUpdateSource(value.updateSource),
+      }
     }
   } catch (error) {
     const backup = backendStore?.quarantineCorrupt() ?? null
@@ -319,8 +336,6 @@ async function start(): Promise<void> {
         ffprobePath: typeof value.ffprobePath === 'string' ? value.ffprobePath : undefined,
         ytdlpPath: typeof value.ytdlpPath === 'string' ? value.ytdlpPath : undefined }
     }).catch(() => ({}))
-  const e2e = process.env.STREAM_SYNC_E2E === '1'
-  const offlineE2e = e2e && process.env.STREAM_SYNC_OFFLINE_E2E === '1'
   const savedRoomFixtures = new Map<string, SavedRoomMetadata | null>()
   let douyuToolsFixture = false
   const douyuSentFixture: DouyuMessageInput[] = []
@@ -1227,6 +1242,9 @@ async function start(): Promise<void> {
     healthyBootTimer = undefined
     startupGuard?.markHealthy()
     crashLogger.info('boot-healthy')
+    if (trustedOnlineUpdateSource && !e2e && !offlineE2e) {
+      void onlineUpdates.check().catch(() => {})
+    }
   }, 3_000)
   healthyBootTimer.unref?.()
 }

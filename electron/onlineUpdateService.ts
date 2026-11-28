@@ -9,7 +9,7 @@ import { compareAppVersions } from './appUpdateService'
 import { PrivateJsonStore } from './privateJsonStore'
 import { assertRegularPath, containedPath, privateDirectory } from './privateStorage'
 import { isUpdateVersion, parseOnlineUpdateSource, validateFrontendBundle, verifyOnlineUpdateCatalog } from './onlineUpdateManifest'
-import { readUpdateDownload, streamUpdateDownload } from './updateDownload'
+import { readUpdateDownload, streamUpdateDownload, UpdateDownloadUnavailable, type UpdateDownloadOptions } from './updateDownload'
 import { UPDATE_LIMITS, type ApplicationUpdateEntry, type FrontendSnapshot, type FrontendUpdateEntry, type FrontendUpdatePort, type OnlineUpdateCatalog, type OnlineUpdateItemState, type OnlineUpdateKind, type OnlineUpdateSource, type OnlineUpdateSourceId, type OnlineUpdateState, type SignedUpdateCatalog } from './onlineUpdateContracts'
 
 const failure = () => new Error('在线更新的签名，版本或本地校验记录无效')
@@ -17,6 +17,16 @@ const digest = (value: Uint8Array) => createHash('sha256').update(value).digest(
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right)
 const labels = { github: 'GitHub', gitcode: 'GitCode' } as const
+
+async function readWithAlias(url: URL, alias: URL, options: UpdateDownloadOptions): Promise<Buffer> {
+  try {
+    return await readUpdateDownload(url.href, options)
+  } catch (error) {
+    options.signal.throwIfAborted()
+    if (url.href === alias.href || !(error instanceof UpdateDownloadUnavailable || error instanceof TypeError)) throw error
+    return readUpdateDownload(alias.href, options)
+  }
+}
 
 export interface VerifiedUpdateProof { envelope: SignedUpdateCatalog; catalog: OnlineUpdateCatalog; hash: string }
 export interface VerifiedUpdateArchive {
@@ -197,7 +207,10 @@ export class OnlineUpdateService {
       this.phase = 'checking'
       this.message = `正在从 ${labels[this.selected]} 检查更新`
       this.publish()
-      const bytes = await readUpdateDownload(mirror.manifestUrl, this.transport(signal, UPDATE_LIMITS.catalogBytes))
+      const manifestUrl = new URL(mirror.manifestUrl)
+      const legacyUrl = new URL(manifestUrl)
+      legacyUrl.pathname = legacyUrl.pathname.replace(/\/manifest\.txt$/, '/manifest.json')
+      const bytes = await readWithAlias(manifestUrl, legacyUrl, this.transport(signal, UPDATE_LIMITS.catalogBytes))
       const incoming = proof(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown, this.source!)
       const previous = this.archive
       if (previous && (incoming.catalog.revision < previous.latest.catalog.revision || incoming.catalog.revision === previous.latest.catalog.revision && incoming.hash !== previous.latest.hash)) throw failure()
@@ -247,7 +260,9 @@ export class OnlineUpdateService {
       if (kind === 'frontend') {
         const front = current.catalog.frontend!
         const mirror = this.source!.mirrors.find(value => value.id === this.selected)!
-        const bytes = await readUpdateDownload(new URL(front.path, mirror.manifestUrl).href, {
+        const url = new URL(front.path, mirror.manifestUrl)
+        const alias = new URL(`frontends/${front.sha256}${front.path.endsWith('.json') ? '.txt' : '.json'}`, mirror.manifestUrl)
+        const bytes = await readWithAlias(url, alias, {
           ...this.transport(signal, front.bytes), expectedBytes: front.bytes, timeoutMs: 120_000, onProgress: progress,
         })
         if (digest(bytes) !== front.sha256) throw failure()

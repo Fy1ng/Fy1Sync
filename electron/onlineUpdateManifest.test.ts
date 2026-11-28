@@ -1,4 +1,5 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { isFrontendAssetPath, parseOnlineUpdateSource, secureUpdateUrl, updateBase64, validateFrontendBundle, verifyOnlineUpdateCatalog } from './onlineUpdateManifest'
 import { UPDATE_LIMITS, type FrontendBundle, type FrontendUpdateEntry, type OnlineUpdateCatalog, type OnlineUpdateSource } from './onlineUpdateContracts'
@@ -38,6 +39,18 @@ describe('signed executable update metadata', () => {
 
   it('accepts an explicitly signed withdrawal of both channels', () => {
     expect(verifyOnlineUpdateCatalog(signed({ ...catalog, frontend: null, application: null }), source)).toMatchObject({ frontend: null, application: null })
+  })
+
+  it('validates shipped online-update-source.json .txt mirror URLs and .txt frontend asset paths', () => {
+    const shippedRaw = JSON.parse(readFileSync(new URL('../packaging/online-update-source.json', import.meta.url), 'utf8'))
+    const shipped = parseOnlineUpdateSource(shippedRaw)
+    expect(shipped).not.toBeNull()
+    expect(shipped?.mirrors.map(item => item.id)).toEqual(['github', 'gitcode'])
+    for (const mirror of shipped?.mirrors ?? []) {
+      expect(mirror.manifestUrl.endsWith('/manifest.txt')).toBe(true)
+    }
+    const txtFrontend = { ...frontend, path: `frontends/${frontend.sha256}.txt` }
+    expect(verifyOnlineUpdateCatalog(signed({ ...catalog, frontend: txtFrontend }), source).frontend?.path).toBe(txtFrontend.path)
   })
 
   it.each([

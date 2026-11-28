@@ -151,6 +151,9 @@ export function AppUpdateSettings(): React.ReactNode {
     : item?.phase === 'ready' ? '将结束播放并重启应用，启用新界面' : '下载后下次启动生效，也可立即重启应用'
   const incompatible = state && (state.application.phase === 'incompatible' ? state.application
     : !kind && state.frontend.phase === 'incompatible' ? state.frontend : null)
+  const channelError = Boolean(
+    !checking && !downloading && (state?.frontend.phase === 'error' || state?.application.phase === 'error'),
+  )
 
   return (
     <>
@@ -201,7 +204,7 @@ export function AppUpdateSettings(): React.ReactNode {
         {kind && state && (state.frontend.phase === 'trial' || state.frontend.phase === 'rolled-back') && <p className="about-status" role="status">
           {state.frontend.phase === 'trial' ? '正在检查新界面' : state.frontend.message || '已回退到可用界面'}
         </p>}
-        {(state?.phase === 'unconfigured' || incompatible) && <p className="muted">
+        {(state?.phase === 'unconfigured' || (!checking && state?.phase === 'error') || channelError || incompatible) && <p className="muted">
           {incompatible && <>{incompatible.message || '此更新不适用于当前应用'} </>}
           <a href={RELEASE_PAGE[state?.source ?? 'github']} target="_blank" rel="noreferrer">从发布页下载完整应用</a>
         </p>}
