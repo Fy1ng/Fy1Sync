@@ -6,13 +6,22 @@ import type { SavedRoom, SavedRoomMetadata, SaveRoomInput } from './featureContr
 import { savedRoomInput, savedRoomKey } from '../src/core/savedRoomIdentity'
 import { PrivateJsonStore } from './privateJsonStore'
 
-export interface SavedRoomsStorage { version: 1; rooms: SavedRoom[] }
+export interface SavedRoomsStorage { version: 1; rooms: Omit<SavedRoom, 'notify'>[] }
+interface SavedRoomNotificationsStorage { version: 1; roomIds: string[] }
+interface SavedRoomNotificationsStore {
+  load(): unknown
+  save(value: SavedRoomNotificationsStorage): void
+  quarantineCorrupt?(): unknown
+}
+
 export interface SavedRoomsOptions {
   store?: {
     load(): unknown
     save(value: SavedRoomsStorage): void
+    /** Skip the pending replacement if a later synchronous save has committed. */
     saveAsync?(value: SavedRoomsStorage): Promise<void>
   }
+  notificationStore?: SavedRoomNotificationsStore
   now?: () => number
   id?: () => string
 }
@@ -121,16 +130,26 @@ function storedRooms(raw: unknown): SavedRoom[] {
   return rooms
 }
 
+function storedNotificationIds(raw: unknown): string[] {
+  const { version, roomIds } = fields(raw, ['version', 'roomIds'])
+  if (version !== 1 || !Array.isArray(roomIds) || roomIds.length > MAX_SAVED_ROOMS
+    || !roomIds.every(id => text(id, 160)) || new Set(roomIds).size !== roomIds.length) throw new Error()
+  return roomIds
+}
+
+function notificationIds(rooms: SavedRoom[]): string[] {
+  return rooms.filter(room => room.notify === true).map(room => room.id).sort()
+}
+
 /** Main-process favorites with private atomic persistence and detached public snapshots. */
 export class SavedRoomsStore {
   private rooms: SavedRoom[] = []
   private dirty = false
   private flushing: Promise<void> = Promise.resolve()
-  private readonly store: {
-    load(): unknown
-    save(value: SavedRoomsStorage): void
-    saveAsync?(value: SavedRoomsStorage): Promise<void>
-  }
+  private readonly store: NonNullable<SavedRoomsOptions['store']>
+  private readonly notificationStore?: SavedRoomNotificationsStore
+  private savedNotificationIds?: string[]
+  private legacyNotificationIds: string[] = []
   private readonly now: () => number
   private readonly id: () => string
 
@@ -144,6 +163,24 @@ export class SavedRoomsStore {
     } catch {
       // Recover without rewriting the damaged file. Only an explicit later mutation replaces it.
       this.rooms = []
+    }
+    try {
+      this.notificationStore = options.notificationStore
+        ?? new PrivateJsonStore<SavedRoomNotificationsStorage>(root, 'rooms/saved-room-notifications.json')
+      const raw = this.notificationStore.load()
+      if (raw !== undefined) this.savedNotificationIds = [...storedNotificationIds(raw)].sort()
+    } catch {
+      this.notificationStore?.quarantineCorrupt?.()
+    }
+    if (this.savedNotificationIds) {
+      // A completed sidecar write takes precedence even if the legacy file has yet to be rewritten.
+      const enabled = new Set(this.savedNotificationIds)
+      for (const room of this.rooms) {
+        if (enabled.has(room.id)) room.notify = true
+        else delete room.notify
+      }
+    } else {
+      this.legacyNotificationIds = notificationIds(this.rooms)
     }
   }
 
@@ -240,11 +277,10 @@ export class SavedRoomsStore {
   flush(): Promise<void> {
     const run = this.flushing.catch(() => undefined).then(async () => {
       while (this.dirty) {
-        const next: SavedRoomsStorage = { version: 1, rooms: structuredClone(this.rooms) }
         this.dirty = false
         try {
-          if (this.store.saveAsync) await this.store.saveAsync(next)
-          else await Promise.resolve().then(() => this.store.save(next))
+          await this.writeSnapshot(this.rooms, true)
+          this.legacyNotificationIds = []
         } catch {
           this.dirty = true
           throw new SavedRoomsError('storage-failed')
@@ -256,10 +292,36 @@ export class SavedRoomsStore {
   }
 
   private persist(rooms: SavedRoom[]): void {
-    const next: SavedRoomsStorage = { version: 1, rooms: structuredClone(rooms) }
-    try { this.store.save(next) } catch { throw new SavedRoomsError('storage-failed') }
+    try { this.writeSnapshot(rooms, false) } catch { throw new SavedRoomsError('storage-failed') }
     this.rooms = structuredClone(rooms)
+    this.legacyNotificationIds = []
     this.dirty = false
+  }
+
+  private writeSnapshot(rooms: SavedRoom[], allowAsync: boolean): void | Promise<void> {
+    const snapshot: SavedRoomsStorage = { version: 1, rooms: structuredClone(rooms.map(({ notify: _notify, ...room }) => room)) }
+    const ids = notificationIds(rooms)
+    const saved = this.savedNotificationIds ?? []
+    if (ids.length === saved.length && ids.every((id, index) => id === saved[index])) {
+      return allowAsync && this.store.saveAsync ? this.store.saveAsync(snapshot) : this.store.save(snapshot)
+    }
+
+    // Store the flags before stripping them from a legacy file. Keep both writes synchronous
+    // so a foreground mutation cannot interleave with a preference change during a flush.
+    const previous = this.savedNotificationIds ?? this.legacyNotificationIds
+    this.saveNotifications(ids)
+    try { this.store.save(snapshot) }
+    catch (error) {
+      try { this.saveNotifications(previous) }
+      catch { this.dirty = true }
+      throw error
+    }
+  }
+
+  private saveNotifications(ids: string[]): void {
+    if (!this.notificationStore) throw new SavedRoomsError('storage-failed')
+    this.notificationStore.save({ version: 1, roomIds: [...ids] })
+    this.savedNotificationIds = ids
   }
 }
 

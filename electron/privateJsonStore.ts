@@ -10,6 +10,7 @@ const MAX_CORRUPT_BACKUPS = 3
 export class PrivateJsonStore<T> {
   private readonly file: string
   private writeChain: Promise<void> = Promise.resolve()
+  private syncWriteGeneration = 0
 
   constructor(private readonly root: string, relativeFile: string) {
     this.file = containedPath(root, path.join(root, relativeFile))
@@ -84,6 +85,7 @@ export class PrivateJsonStore<T> {
       descriptor = undefined
       assertRegularPath(temporary, false)
       fs.renameSync(temporary, this.file)
+      this.syncWriteGeneration++
       temporary = undefined
     } catch { throw new Error('本地配置保存失败，请重试') }
     finally {
@@ -98,7 +100,9 @@ export class PrivateJsonStore<T> {
   }
 
   saveAsync(value: T): Promise<void> {
+    const generation = this.syncWriteGeneration
     const task = this.writeChain.catch(() => undefined).then(async () => {
+      if (generation !== this.syncWriteGeneration) return
       let temporary: string | undefined
       let handle: fs.promises.FileHandle | undefined
       try {
@@ -114,11 +118,13 @@ export class PrivateJsonStore<T> {
         await handle.sync()
         await handle.close()
         handle = undefined
+        if (generation !== this.syncWriteGeneration) return
         assertRegularPath(temporary, false)
-        await fs.promises.rename(temporary, this.file)
+        // Keep the generation check and the replacement in the same turn.
+        fs.renameSync(temporary, this.file)
         temporary = undefined
       } catch {
-        throw new Error('本地配置保存失败，请重试')
+        if (generation === this.syncWriteGeneration) throw new Error('本地配置保存失败，请重试')
       } finally {
         if (handle !== undefined) await handle.close().catch(() => undefined)
         if (temporary !== undefined) {

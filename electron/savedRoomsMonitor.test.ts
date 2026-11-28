@@ -8,12 +8,20 @@ const metadata = (patch: Partial<SavedRoomMetadata> = {}): SavedRoomMetadata => 
   nickname: '测试主播', title: '新直播标题', status: 'live', avatarUrl: null, coverUrl: null, collectedAt: NOW,
   lastStartedAt: NOW - 60_000, startTimeSource: 'platform', ...patch })
 const monitors: SavedRoomsMonitor[] = []
+function pendingMetadata() {
+  let resolve!: (value: SavedRoomMetadata) => void, reject!: (reason: Error) => void
+  const promise = new Promise<SavedRoomMetadata>((complete, fail) => { resolve = complete; reject = fail })
+  return { promise, resolve, reject }
+}
+
 function setup() {
   vi.useFakeTimers(); vi.setSystemTime(NOW)
   let raw: SavedRoomsStorage | undefined
+  let notifications: unknown
   let sequence = 0
   const storage = { load: () => structuredClone(raw), save: (next: SavedRoomsStorage) => { raw = structuredClone(next) } }
-  const store = new SavedRoomsStore('', { store: storage, id: () => `id-${++sequence}` })
+  const notificationStore = { load: () => notifications, save: (next: unknown) => { notifications = next } }
+  const store = new SavedRoomsStore('', { store: storage, notificationStore, id: () => `id-${++sequence}` })
   const room = store.save({ role: 'official', platform: 'douyu', input: '100', label: '原始收藏' })
   const collect = vi.fn<RoomMetadataCollector>(async () => metadata({ collectedAt: Date.now() }))
   const changed = vi.fn(), live = vi.fn()
@@ -24,7 +32,7 @@ function setup() {
     collect.mockResolvedValueOnce(metadata({ status, collectedAt: Date.now(), ...patch }))
     await monitor.refresh()
   }
-  return { store, room, collect, monitor, changed, live, sample, reload: () => new SavedRoomsStore('', { store: storage }) }
+  return { store, room, collect, monitor, changed, live, sample, reload: () => new SavedRoomsStore('', { store: storage, notificationStore }) }
 }
 afterEach(() => { monitors.splice(0).forEach(monitor => monitor.dispose()); vi.useRealTimers() })
 
@@ -94,6 +102,40 @@ describe('saved room metadata lifecycle', () => {
     expect(f.store.list()[0]!.metadata!.nickname).toBe('测试主播')
   })
 
+  it('rearms reminder polling when a panel closes during an active refresh', async () => {
+    const f = setup()
+    f.store.setNotify({ id: f.room.id, notify: true })
+    const active = pendingMetadata()
+    f.collect.mockReturnValueOnce(active.promise)
+    f.monitor.setPanelOpen(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.collect).toHaveBeenCalledTimes(1)
+
+    f.monitor.setPanelOpen(false)
+    active.resolve(metadata())
+    await vi.advanceTimersByTimeAsync(121_000)
+    expect(f.collect).toHaveBeenCalledTimes(3)
+  })
+
+  it('rearms after a failed active refresh when the favorites change', async () => {
+    const f = setup()
+    f.store.setNotify({ id: f.room.id, notify: true })
+    const active = pendingMetadata()
+    f.collect.mockReturnValueOnce(active.promise)
+    f.monitor.start()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(f.collect).toHaveBeenCalledTimes(1)
+
+    f.store.save({ role: 'official', platform: 'douyu', input: '100', label: '新收藏名' })
+    f.monitor.changed()
+    active.reject(new Error('upstream timeout'))
+    await vi.advanceTimersByTimeAsync(60_001)
+    expect(f.collect).toHaveBeenCalledTimes(2)
+    f.monitor.dispose()
+    await vi.advanceTimersByTimeAsync(121_000)
+    expect(f.collect).toHaveBeenCalledTimes(2)
+  })
+
   it('pauses background polling when notices are off and the panel is closed, waking when opened or enabled', async () => {
     const f = setup()
     const nonNotified = f.store.save({ role: 'official', platform: 'bilibili', input: '200', label: '未开启提醒' })
@@ -143,12 +185,12 @@ describe('saved room metadata lifecycle', () => {
 
   it('does not resurrect a removed favorite or update after disposal', async () => {
     const f = setup()
-    let resolve!: (value: SavedRoomMetadata) => void
-    f.collect.mockReturnValueOnce(new Promise(complete => { resolve = complete }))
+    const active = pendingMetadata()
+    f.collect.mockReturnValueOnce(active.promise)
     const pending = f.monitor.refresh()
     await vi.advanceTimersByTimeAsync(0)
     f.store.remove({ id: f.room.id })
-    resolve(metadata())
+    active.resolve(metadata())
     await pending
     expect(f.store.list()).toEqual([])
     expect(f.reload().list()).toEqual([])

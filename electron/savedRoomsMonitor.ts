@@ -110,6 +110,8 @@ export class SavedRoomsMonitor {
       this.flights.delete(key)
       this.pump()
       if (this.running === 0 && this.pending.size === 0) this.scheduleFlush()
+      // The schedule may have skipped this room while its request was in flight.
+      this.schedule()
     })
     this.flights.set(key, flight)
     this.pending.set(key, { room, run: () => {
