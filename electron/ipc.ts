@@ -41,7 +41,7 @@ const PLAYER_ONLY_METHODS = new Set<string>([
   'activateDouyuRoom',
   'sendDouyinMessage',
   'sendPlatformMessage',
-  'listBilibiliEmotes',
+  'getBilibiliEmoteCatalog',
   'openStreamSession',
   'closeStreamSession',
   'switchStreamSessionQuality',

@@ -262,7 +262,7 @@ describe('app origin and document boundary', async () => {
     for (const method of [
       'getCastState', 'scanCastDevices', 'startCast', 'pushCastDevice', 'reportCastAnchor', 'stopCast',
       'getCastFirewallStatus', 'allowCastFirewall', 'removeCastFirewall',
-      'peerSyncConnect', 'peerSyncDisconnect', 'peerSyncSend', 'peerSyncStatus',
+      'peerSyncConnect', 'peerSyncDisconnect', 'peerSyncSend', 'peerSyncStatus', 'getBilibiliEmoteCatalog',
     ]) {
       expect(await f.callFrom(start, 'invoke', method, undefined)).toMatchObject({ ok: false, code: 'forbidden' })
       expect(await f.callFrom(player, 'invoke', method, undefined)).toMatchObject({ ok: true })
