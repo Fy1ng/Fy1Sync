@@ -5,11 +5,11 @@
  * file adds what only the main stage has: settings, merged counts and the hover menu.
  *
  * Hover stops the message under the pointer where it is and opens a small menu beneath
- * the pointer, the way it does on Douyu. Moving off both the message and its menu lets it
- * carry on from where it stopped.
+ * the pointer, the way it does on Douyu, unless `danmaku.hoverPause` is off. Moving off
+ * both the message and its menu lets it carry on from where it stopped.
  *
- * The layer itself never takes the pointer; only the moving text does, so the picture
- * underneath still gets clicks everywhere else.
+ * The layer itself never takes the pointer; only the moving text does (when hover pause
+ * is enabled), so the picture underneath still gets clicks everywhere else.
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -98,6 +98,11 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       layerRef.current?.resume(held)
       held.node.classList.remove('is-held')
     }
+    for (const item of layerRef.current?.items ?? []) {
+      if (!item.held) continue
+      layerRef.current?.resume(item)
+      item.node.classList.remove('is-held')
+    }
     setMenu(null)
     setNote(null)
   }, [])
@@ -168,6 +173,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     }
   }), [session])
   useEffect(() => { if (!danmaku.enabled) flush() }, [danmaku.enabled, flush])
+  useEffect(() => { if (!danmaku.hoverPause) release() }, [danmaku.hoverPause, release])
   useEffect(() => { flush() }, [snapshot.danmaku.room, flush])
   useEffect(() => flush, [flush])
   useEffect(() => {
@@ -217,6 +223,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     event.clientX - (hostRef.current?.getBoundingClientRect().left ?? 0)
 
   const onPointerOver = (event: React.PointerEvent): void => {
+    if (!settingsRef.current.hoverPause) return
     if (event.buttons !== 0 || hostRef.current?.closest('[data-window-dragging]')) return
     const item = itemAt(event.target)
     if (!item) return
@@ -239,10 +246,16 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
 
   // Along a long message the menu stays under the pointer.
   const onPointerMove = (event: React.PointerEvent): void => {
+    if (!settingsRef.current.hoverPause) return
     const current = menuRef.current
     if (!current || itemAt(event.target) !== current.item) return
     const x = pointerX(event)
     if (Math.abs(x - current.x) >= 1) setMenu({ ...current, x })
+  }
+
+  const onPointerOut = (event: React.PointerEvent): void => {
+    if (!settingsRef.current.hoverPause) return
+    if (itemAt(event.target)) scheduleLeave()
   }
 
   // The menu's width depends on which actions this room allows; measure it to keep it inside.
@@ -270,8 +283,11 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   return (
     <>
       <div className="danmaku-layer danmaku-stage" ref={hostRef} aria-hidden="true"
-        onPointerOver={onPointerOver} onPointerMove={onPointerMove} onPointerOut={(event) => { if (itemAt(event.target)) scheduleLeave() }} />
-      {menu && message && (
+        data-hover-pause={danmaku.hoverPause ? 'on' : 'off'}
+        onPointerOver={danmaku.hoverPause ? onPointerOver : undefined}
+        onPointerMove={danmaku.hoverPause ? onPointerMove : undefined}
+        onPointerOut={danmaku.hoverPause ? onPointerOut : undefined} />
+      {danmaku.hoverPause && menu && message && (
         <div ref={menuNode} className="dm-menu" role="toolbar" aria-label={`弹幕操作：${message.text}`}
           style={{ top: menu.top }}
           onPointerEnter={cancelLeave} onPointerLeave={scheduleLeave}>

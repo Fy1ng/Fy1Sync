@@ -3461,7 +3461,8 @@ body,
   cursor: default;
 }
 
-.studio [data-window-dragging] .danmaku-stage .danmaku-item {
+.studio [data-window-dragging] .danmaku-stage .danmaku-item,
+.studio .danmaku-stage[data-hover-pause='off'] .danmaku-item {
   pointer-events: none;
 }
 
@@ -3469,7 +3470,7 @@ body,
   z-index: 1;
 }
 
-.studio .danmaku-stage .danmaku-item:hover {
+.studio .danmaku-stage:not([data-hover-pause='off']) .danmaku-item:hover {
   outline: 1px solid rgb(255 255 255 / 55%);
   outline-offset: 2px;
   border-radius: 3px;
