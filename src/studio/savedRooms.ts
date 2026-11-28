@@ -1,7 +1,7 @@
 /**
  * 收藏的直播间: links the viewer keeps to load again in one click, from 添加直播间 and from
- * either side's panel. Main stores them (`listSavedRooms`, `saveRoom`, `removeSavedRoom`);
- * this keeps the list for the window so both places show it at once and agree.
+ * either side's panel. Main stores them (`listSavedRooms`, `saveRoom`, `removeSavedRoom`,
+ * `reorderSavedRooms`); this keeps the list for the window so both places show it at once and agree.
  */
 
 import { useEffect, useState } from 'react'
@@ -25,11 +25,67 @@ let rooms: SavedRoom[] | null = null
 let pending: Promise<void> | null = null
 let releaseEvents: (() => void) | null = null
 let revision = 0
+let orderGeneration = 0
+let pendingOrder: string[] | null = null
+let confirmedOrder: string[] | null = null
 let readError = ''
 let loading = false
 const listeners = new Set<() => void>()
 const notify = (): void => { for (const listener of listeners) listener() }
-const publish = (next: SavedRoom[]): void => { revision++; rooms = next; readError = ''; loading = false; notify() }
+const publish = (next: SavedRoom[], authoritative = true): void => {
+  revision++
+  rooms = next
+  if (authoritative) confirmedOrder = next.map(room => room.id)
+  readError = ''
+  loading = false
+  notify()
+}
+
+function applyOrder(list: readonly SavedRoom[], ids: readonly string[]): SavedRoom[] | null {
+  if (list.length !== ids.length) return null
+  const byId = new Map(list.map(room => [room.id, room]))
+  const ordered: SavedRoom[] = []
+  const seen = new Set<string>()
+  for (const id of ids) {
+    if (seen.has(id)) return null
+    const room = byId.get(id)
+    if (!room) return null
+    seen.add(id)
+    ordered.push(room)
+  }
+  return ordered
+}
+
+function upsertRoom(list: readonly SavedRoom[] | null, next: SavedRoom): SavedRoom[] {
+  const existing = list ?? []
+  const index = existing.findIndex(room => room.id === next.id)
+  if (index === -1) return [next, ...existing]
+  const current = existing[index]!
+  const merged: SavedRoom = (current.lastAttemptAt ?? 0) > (next.lastAttemptAt ?? 0)
+    ? { ...current, label: next.label, ...(next.headers ? { headers: next.headers } : {}) }
+    : next
+  if (!next.headers && 'headers' in merged) delete merged.headers
+  return existing.map((room, itemIndex) => itemIndex === index ? merged : room)
+}
+
+/** Pure helper for drag-and-drop insertion; returns null when the drop would not change order. */
+export function reorderSavedRoomIds(
+  ids: readonly string[],
+  sourceId: string,
+  targetId: string,
+  position: 'before' | 'after',
+): string[] | null {
+  const from = ids.indexOf(sourceId)
+  const to = ids.indexOf(targetId)
+  if (from === -1 || to === -1 || from === to) return null
+  const next = [...ids]
+  next.splice(from, 1)
+  const targetIndex = next.indexOf(targetId)
+  const insertAt = position === 'before' ? targetIndex : targetIndex + 1
+  next.splice(insertAt, 0, sourceId)
+  if (next.every((id, index) => id === ids[index])) return null
+  return next
+}
 
 function load(): Promise<void> {
   if (pending) return pending
@@ -58,7 +114,20 @@ export function useSavedRoomsState(): { rooms: SavedRoom[] | null; error: string
     listeners.add(listener)
     releaseEvents ??= apiClient.subscribeFeatures(event => {
       const value = event.data as { rooms?: SavedRoom[] } | null
-      if (event.topic === 'saved-rooms' && Array.isArray(value?.rooms)) publish(value.rooms)
+      if (event.topic !== 'saved-rooms' || !Array.isArray(value?.rooms)) return
+      confirmedOrder = value.rooms.map(room => room.id)
+      if (pendingOrder !== null) {
+        // Keep the optimistic order while a reorder IPC is in flight, taking fresh metadata.
+        const aligned = applyOrder(value.rooms, pendingOrder)
+        if (aligned) {
+          publish(aligned, false)
+          return
+        }
+        // The room set changed concurrently; invalidate older in-flight reorder responses.
+        orderGeneration++
+        pendingOrder = null
+      }
+      publish(value.rooms)
     })
     if (rooms === null && !readError) void load()
     listener()
@@ -68,7 +137,7 @@ export function useSavedRoomsState(): { rooms: SavedRoom[] | null; error: string
   return { ...value, retry: () => { void load() } }
 }
 
-/** The saved rooms, newest first; `null` until the first successful read. */
+/** The saved rooms in display order (custom order once reordered, newest first by default); `null` until the first successful read. */
 export function useSavedRooms(): SavedRoom[] | null {
   return useSavedRoomsState().rooms
 }
@@ -93,18 +162,18 @@ export async function saveRoom(role: SourceRole, descriptor: MediaDescriptor): P
     ...(descriptor.platform === 'direct' && descriptor.directHeaders ? { headers: descriptor.directHeaders } : {}),
   })
   if (!result.ok) return result.message
-  const current = rooms?.find(room => room.id === result.value.id)
-  publish([current && (current.lastAttemptAt ?? 0) > (result.value.lastAttemptAt ?? 0) ? { ...current, label: result.value.label, ...(result.value.headers ? { headers: result.value.headers } : {}) } : result.value,
-    ...(rooms ?? []).filter(room => room.id !== result.value.id)])
+  orderGeneration++
+  pendingOrder = null
+  publish(upsertRoom(rooms, result.value))
   return null
 }
 
 export async function addSavedRoom(input: import('../../electron/featureContracts').SaveRoomInput): Promise<string | null> {
   const result = await apiClient.feature('saveRoom', input)
   if (!result.ok) return result.code === 'invalid-arguments' ? '请输入该平台的有效直播间链接或房间号' : result.message
-  const current = rooms?.find(room => room.id === result.value.id)
-  publish([current && (current.lastAttemptAt ?? 0) > (result.value.lastAttemptAt ?? 0) ? { ...current, label: result.value.label } : result.value,
-    ...(rooms ?? []).filter(room => room.id !== result.value.id)])
+  orderGeneration++
+  pendingOrder = null
+  publish(upsertRoom(rooms, result.value))
   return null
 }
 
@@ -119,8 +188,46 @@ export async function refreshSavedRooms(id?: string): Promise<string | null> {
 export async function removeSavedRoom(id: string): Promise<string | null> {
   const result = await apiClient.feature('removeSavedRoom', { id })
   if (!result.ok) return result.message
+  orderGeneration++
+  pendingOrder = null
   publish((rooms ?? []).filter((room) => room.id !== id))
   return null
+}
+
+export async function reorderSavedRooms(ids: string[]): Promise<string | null> {
+  const optimistic = rooms ? applyOrder(rooms, ids) : null
+  const requestId = ++orderGeneration
+  if (optimistic) {
+    if (confirmedOrder === null && rooms) confirmedOrder = rooms.map(room => room.id)
+    pendingOrder = [...ids]
+    publish(optimistic, false)
+  }
+  const rollback = (): void => {
+    if (requestId !== orderGeneration) return
+    pendingOrder = null
+    if (!rooms || !confirmedOrder) return
+    const restored = applyOrder(rooms, confirmedOrder)
+    if (restored) publish(restored)
+  }
+  try {
+    const result = await apiClient.feature('reorderSavedRooms', { ids })
+    if (!result.ok) {
+      rollback()
+      return result.message
+    }
+    if (!Array.isArray(result.value)) {
+      rollback()
+      return '收藏排序保存失败，请重试'
+    }
+    if (requestId === orderGeneration) {
+      pendingOrder = null
+      publish(result.value)
+    }
+    return null
+  } catch (caught) {
+    rollback()
+    return displayError(caught, '收藏排序保存失败，请重试').message
+  }
 }
 
 /** Test seam. */
@@ -130,6 +237,9 @@ export function resetSavedRooms(): void {
   readError = ''
   loading = false
   revision++
+  orderGeneration++
+  pendingOrder = null
+  confirmedOrder = null
   releaseEvents?.()
   releaseEvents = null
 }

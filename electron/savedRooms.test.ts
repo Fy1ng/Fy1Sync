@@ -62,7 +62,7 @@ describe('saved room storage', () => {
   })
 
   it('registers all public methods in the IPC whitelist', () => {
-    expect(FEATURE_METHODS).toEqual(expect.arrayContaining(['listSavedRooms', 'saveRoom', 'removeSavedRoom']))
+    expect(FEATURE_METHODS).toEqual(expect.arrayContaining(['listSavedRooms', 'saveRoom', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms']))
   })
 
   it('persists privately, returns descending savedAt order and reloads without temporary files', () => {
@@ -134,6 +134,8 @@ describe('saved room storage', () => {
 
   it.each([
     { version: 2, rooms: [] },
+    { version: 1, customOrder: 'yes', rooms: [] },
+    { version: 1, customOrder: null, rooms: [] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0, platform: 'file' }] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: -1 }] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0 }, { ...source, id: 'id-1', savedAt: 1 }] },
@@ -144,7 +146,145 @@ describe('saved room storage', () => {
     expect(save).not.toHaveBeenCalled()
   })
 
+  it('keeps legacy version 1 files sorted by descending savedAt until reordered, then persists custom order', () => {
+    const f = fixture()
+    fs.mkdirSync(path.dirname(f.file), { recursive: true })
+    const legacy: SavedRoomsStorage = {
+      version: 1,
+      rooms: [
+        { ...source, id: 'oldest', input: '100', label: '最早', savedAt: 1000 },
+        { ...source, id: 'newest', input: '200', label: '最新', savedAt: 3000 },
+        { ...source, id: 'middle', input: '300', label: '中间', savedAt: 2000 },
+      ],
+    }
+    fs.writeFileSync(f.file, JSON.stringify(legacy))
+    const loaded = f.create()
+    expect(loaded.list().map(room => room.id)).toEqual(['newest', 'middle', 'oldest'])
 
+    const reordered = loaded.reorder({ ids: ['oldest', 'newest', 'middle'] })
+    expect(reordered.map(room => room.id)).toEqual(['oldest', 'newest', 'middle'])
+    expect(loaded.list().map(room => room.id)).toEqual(['oldest', 'newest', 'middle'])
+    expect(f.create().list().map(room => room.id)).toEqual(['oldest', 'newest', 'middle'])
+    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toMatchObject({ version: 1, customOrder: true })
+  })
+
+  it('prepends new rooms while preserving custom order for existing rooms, updates, removals and metadata attempts', () => {
+    const f = fixture()
+    const first = f.store.save({ ...source, input: '100', label: '一' })
+    const second = f.store.save({ ...source, input: '200', label: '二' })
+    const third = f.store.save({ ...source, input: '300', label: '三' })
+    f.store.reorder({ ids: [first.id, third.id, second.id] })
+
+    const fourth = f.store.save({ ...source, input: '400', label: '四' })
+    expect(f.store.list().map(room => room.id)).toEqual([fourth.id, first.id, third.id, second.id])
+
+    // Re-saving an existing room updates it in place without disturbing custom order.
+    f.store.save({ ...source, input: '300', label: '三（已改名）' })
+    expect(f.store.list().map(room => [room.id, room.label])).toEqual([
+      [fourth.id, '四'],
+      [first.id, '一'],
+      [third.id, '三（已改名）'],
+      [second.id, '二'],
+    ])
+
+    f.store.recordAttempt(first.id, 5000, {
+      roomId: '100', url: 'https://www.douyu.com/100', nickname: '主播一', title: '标题',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 5000,
+    })
+    expect(f.store.list().map(room => room.id)).toEqual([fourth.id, first.id, third.id, second.id])
+
+    f.store.remove({ id: third.id })
+    expect(f.create().list().map(room => room.id)).toEqual([fourth.id, first.id, second.id])
+  })
+
+  it('preserves in-memory order and customOrder flag when reorder persistence fails and detaches returned rows', () => {
+    const save = vi.fn((value: SavedRoomsStorage) => { value.rooms[0]!.label = 'mutated by store' })
+    const f = fixture({ store: { load: () => undefined, save } })
+    const first = f.store.save({ ...source, input: '100', label: '一' })
+    const second = f.store.save({ ...source, input: '200', label: '二' })
+    const reordered = f.store.reorder({ ids: [first.id, second.id] })
+    reordered[0]!.label = 'mutated by caller'
+    expect(f.store.list().map(room => [room.id, room.label])).toEqual([[first.id, '一'], [second.id, '二']])
+
+    save.mockImplementationOnce(() => { throw new Error('disk full') })
+    expect(() => f.store.reorder({ ids: [second.id, first.id] })).toThrow('直播间收藏保存失败')
+    expect(f.store.list().map(room => room.id)).toEqual([first.id, second.id])
+  })
+
+  it('accepts an empty reorder on an empty store without overwriting a corrupt file', () => {
+    const f = fixture()
+    fs.mkdirSync(path.dirname(f.file), { recursive: true })
+    fs.writeFileSync(f.file, '{broken')
+    const recovered = f.create()
+    expect(recovered.reorder({ ids: [] })).toEqual([])
+    expect(fs.readFileSync(f.file, 'utf8')).toBe('{broken')
+  })
+
+  it('rejects malformed, partial, duplicate, unknown, sparse, accessor and proxy reorder arguments', () => {
+    const f = fixture()
+    const first = f.store.save({ ...source, input: '100', label: '一' })
+    const second = f.store.save({ ...source, input: '200', label: '二' })
+    const sparse = new Array<string>(2)
+    sparse[0] = first.id
+    const withExtraProp = Object.assign([first.id, second.id], { extra: true })
+    const getterPayload: Record<string, unknown> = {}
+    const payloadGetter = vi.fn(() => [first.id, second.id])
+    Object.defineProperty(getterPayload, 'ids', { enumerable: true, get: payloadGetter })
+    const getterIds = [first.id, second.id]
+    const elementGetter = vi.fn(() => second.id)
+    Object.defineProperty(getterIds, '1', { enumerable: true, get: elementGetter })
+    const revokedIds = Proxy.revocable([first.id, second.id], {})
+    revokedIds.revoke()
+
+    const invalidInputs: unknown[] = [
+      undefined,
+      null,
+      [],
+      {},
+      { ids: first.id },
+      { ids: null },
+      { ids: [first.id, second.id], extra: true },
+      { ids: [] },
+      { ids: [first.id] },
+      { ids: [first.id, first.id] },
+      { ids: [first.id, 'unknown-id'] },
+      { ids: [first.id, second.id, 'extra-id'] },
+      { ids: ['', second.id] },
+      { ids: [' ', second.id] },
+      { ids: ['bad\nid', second.id] },
+      { ids: ['a'.repeat(161), second.id] },
+      { ids: [123, second.id] },
+      { ids: sparse },
+      { ids: withExtraProp },
+      getterPayload,
+      { ids: getterIds },
+      new Proxy({ ids: [first.id, second.id] }, {}),
+      { ids: new Proxy([first.id, second.id], {}) },
+      { ids: revokedIds.proxy },
+    ]
+    for (const invalid of invalidInputs) {
+      expect(() => f.store.reorder(invalid)).toThrow('收藏信息无效')
+    }
+    expect(payloadGetter).not.toHaveBeenCalled()
+    expect(elementGetter).not.toHaveBeenCalled()
+    expect(f.store.list().map(room => room.id)).toEqual([second.id, first.id])
+  })
+
+  it('deduplicates same-timestamp aliases deterministically regardless of custom order', () => {
+    const metadata: SavedRoomMetadata = {
+      roomId: '6979222', url: 'https://www.douyu.com/6979222', nickname: '主播', title: '标题',
+      avatarUrl: null, coverUrl: null, status: 'offline', lastStartedAt: null, startTimeSource: null, collectedAt: 2000,
+    }
+    const run = (flip: boolean) => {
+      const f = fixture({ now: () => 1000 })
+      const first = f.store.save({ ...source, input: '6657', label: '短号' })
+      const second = f.store.save({ ...source, input: '6979222', label: '真实房号' })
+      if (flip) f.store.reorder({ ids: [second.id, first.id] })
+      f.store.recordAttempt(first.id, 2000, metadata)
+      return f.store.list()
+    }
+    expect(run(true)).toEqual(run(false))
+  })
 })
 
 describe('saved room validation', () => {

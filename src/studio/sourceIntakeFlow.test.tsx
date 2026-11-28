@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apiClient } from '../app/apiClient'
 import { Session } from '../app/session'
@@ -6,7 +6,7 @@ import { SessionProvider } from '../app/SessionContext'
 import { primeMediaElement } from '../test/setup'
 import { Intake } from './Intake'
 import { SourceChip } from './SourceChip'
-import { resetSavedRooms, type SavedRoom } from './savedRooms'
+import { reorderSavedRooms, resetSavedRooms, type SavedRoom } from './savedRooms'
 import { SourceLoaderProvider, useSourceLoader } from './sources'
 
 let session: Session
@@ -173,5 +173,35 @@ describe('source attachment and intake drafts', () => {
     expect(container.querySelector('input[type="file"]')).toBeNull()
     expect(screen.queryByText('本地文件')).toBeNull()
     expect(screen.queryByText(/支持将视频文件拖入窗口|已拖入/)).toBeNull()
+  })
+
+  it('displays SavedList in persisted custom order and updates immediately after reordering', async () => {
+    const first: SavedRoom = { id: 'o1', role: 'official', platform: 'douyu', input: '100', label: '画面收藏一', savedAt: 100 }
+    const comment: SavedRoom = { id: 'c1', role: 'commentary', platform: 'bilibili', input: '200', label: '解说收藏一', savedAt: 200 }
+    const second: SavedRoom = { id: 'o2', role: 'official', platform: 'huya', input: '300', label: '画面收藏二', savedAt: 300 }
+    let current = [first, comment, second]
+    vi.spyOn(apiClient, 'feature').mockImplementation(async (method, args) => {
+      if (method === 'listSavedRooms') return { ok: true, value: structuredClone(current) } as never
+      if (method === 'reorderSavedRooms') {
+        const { ids } = args as { ids: string[] }
+        const byId = new Map(current.map(room => [room.id, room]))
+        current = ids.map(id => byId.get(id)!).filter(Boolean)
+        return { ok: true, value: structuredClone(current) } as never
+      }
+      return { ok: true, value: {} } as never
+    })
+
+    mount(<SourceChip role="official" />)
+    fireEvent.click(screen.getByRole('button', { name: '画面：未载入' }))
+    const list = await screen.findByRole('list', { name: '画面收藏列表' })
+    const names = () => within(list).getAllByRole('button').map(button => button.textContent)
+    expect(names().map(text => text?.includes('画面收藏一'))).toEqual([true, false])
+    expect(names().map(text => text?.includes('画面收藏二'))).toEqual([false, true])
+
+    await act(async () => {
+      expect(await reorderSavedRooms(['o2', 'c1', 'o1'])).toBeNull()
+    })
+    expect(names().map(text => text?.includes('画面收藏二'))).toEqual([true, false])
+    expect(names().map(text => text?.includes('画面收藏一'))).toEqual([false, true])
   })
 })
