@@ -178,6 +178,120 @@ describe('CastManager lifecycle', () => {
     }
   })
 
+  it.each(['buffered discontinuity', 'discontinuity during startup', 'two sources with old anchors'])(
+    'starts a playable LAN stream after %s', async scenario => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-start-discontinuity-'))
+      dirs.push(root)
+      await writeFile(path.join(root, 'old.ts'), 'before')
+      await writeFile(path.join(root, 'new.ts'), 'after')
+      const before = { sequence: 0, uri: 'old.ts', duration: 2 }
+      const after = { sequence: 1, uri: 'new.ts', duration: 2, discontinuity: true }
+      const dual = scenario === 'two sources with old anchors'
+      const arrivesDuringStartup = scenario === 'discontinuity during startup'
+      let segments = arrivesDuringStartup ? [before] : [before, after]
+      const listeners = new Set<Parameters<CastBufferSource['subscribeSnapshots']>[0]>()
+      const bufferSource: CastBufferSource = {
+        snapshot: role => ({ role, generation: 'gen', directory: root, nextSequence: segments.length, removedDiscontinuities: 0, segments }),
+        subscribeSnapshots: listener => { listeners.add(listener); return () => listeners.delete(listener) },
+      }
+      const launches: Array<{ muxer: CastMuxer; input: Buffer[]; runId: number; start: number }> = []
+      const manager = new CastManager({
+        ...localOptions(root),
+        bufferSource,
+        createMuxer: options => {
+          const input: Buffer[] = []
+          const muxer = new CastMuxer({
+            ...options,
+            probe: async () => ({ container: 'mpegts', videoCodec: 'h264', audioCodec: 'aac' }),
+            transport: async () => {
+              const audio = new PassThrough()
+              return { audio, audioInput: 'pipe:3', extraPipe: false, close: () => audio.destroy() }
+            },
+            spawn: () => {
+              const child = Object.assign(new EventEmitter(), {
+                stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+                kill: () => { child.emit('close', 0); return true },
+              })
+              child.stdin.on('data', bytes => input.push(bytes))
+              return child as unknown as BufferChild
+            },
+            killTree: async child => { child.kill() },
+          })
+          launches.push({ muxer, input, runId: options.runId!, start: options.plan.videoStartSequence })
+          return muxer
+        },
+      })
+      const anchor = { generation: 'gen', sequence: 0, inSegmentOffset: 0, cc: 0 }
+      const anchors = { official: anchor, ...(dual ? { commentary: anchor } : {}) }
+      try {
+        const start = manager.start({ ...singleSource, audioRole: dual ? 'commentary' : 'official', anchors })
+        const expectedLaunches = arrivesDuringStartup ? 2 : 1
+        if (arrivesDuringStartup) {
+          await vi.waitFor(() => expect(launches[0]?.input.map(String)).toEqual(['before']))
+          segments = [before, after]
+          for (const listener of listeners) listener('official', bufferSource.snapshot('official'))
+        }
+        await vi.waitFor(() => expect(launches[expectedLaunches - 1]?.input.map(String)).toEqual(['after']))
+        expect(launches.map(launch => launch.start)).toEqual(arrivesDuringStartup ? [0, 1] : [1])
+        if (arrivesDuringStartup) {
+          await expect(access(launches[0]!.muxer.directory)).rejects.toMatchObject({ code: 'ENOENT' })
+        }
+        const { muxer, runId } = launches[expectedLaunches - 1]!
+        const uri = `segment_${runId}_000000000.ts`
+        await writeFile(path.join(muxer.directory, uri), 'output')
+        await writeFile(path.join(muxer.directory, `raw_${runId}.m3u8`), `#EXTM3U\n#EXTINF:2.0,\n${uri}\n`)
+        const active = await start
+        expect(active).toMatchObject({ phase: 'active', error: null })
+        const response = await fetch(active.endpoints!.hlsUrl)
+        expect(response.ok).toBe(true)
+        expect(await response.text()).toContain(uri)
+
+        if (dual) {
+          vi.useFakeTimers()
+          try {
+            manager.reportAnchor(anchors)
+            vi.advanceTimersByTime(1_200)
+            expect(manager.state().phase).toBe('active')
+            expect(launches).toHaveLength(1)
+          } finally {
+            vi.useRealTimers()
+          }
+        }
+      } finally {
+        await manager.dispose()
+      }
+    },
+  )
+
+  it.each(['discontinuity', 'generation-changed'] as const)(
+    'stops after one retry and explains repeated %s in Chinese', async reason => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-start-retry-'))
+      dirs.push(root)
+      const stop = vi.fn(async () => {})
+      const createMuxer = vi.fn((options: ConstructorParameters<typeof CastMuxer>[0]) => ({
+        directory: path.join(root, 'cast', String(options.runId)),
+        start: async () => {
+          options.onRebuildNeeded?.(reason)
+          return { recommendedOutput: 'mpegts' }
+        },
+        stop,
+      }) as unknown as CastMuxer)
+      const manager = new CastManager({ ...localOptions(root), createMuxer })
+      try {
+        expect(await manager.start(singleSource)).toMatchObject({
+          phase: 'error',
+          endpoints: null,
+          notice: null,
+          error: '投屏启动失败：请确认所选片源已稳定播放，再重试投屏。',
+        })
+        expect(createMuxer).toHaveBeenCalledTimes(2)
+        expect(stop).toHaveBeenCalledTimes(2)
+      } finally {
+        await manager.dispose()
+      }
+    },
+  )
+
   it('scans devices, starts LAN server, pushes DLNA, triggers noClientWarning, and stops cleanly', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-mgr-'))
     dirs.push(root)

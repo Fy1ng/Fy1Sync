@@ -187,8 +187,10 @@ describe('CastMuxer rebuild safety and complete-segment TS streaming', () => {
     return { root, castRoot, vDir, aDir, bufferSource, setVideoSnap, setAudioSnap }
   }
 
-  it('stops feeding and emits discontinuity rebuild without splicing post-discontinuity audio', async () => {
+  it('stops feeding when a new discontinuity is published without splicing post-discontinuity audio', async () => {
     const h = await createHarness()
+    const audioWithDiscontinuity = h.bufferSource.snapshot('commentary')!
+    h.setAudioSnap({ ...audioWithDiscontinuity, segments: audioWithDiscontinuity.segments.slice(0, 1), nextSequence: 1 })
     const rebuilds: CastRebuildReason[] = []
     const audioReceived: string[] = []
     const fakeChild = new FakeChild()
@@ -217,6 +219,9 @@ describe('CastMuxer rebuild safety and complete-segment TS streaming', () => {
 
     try {
       await muxer.start()
+      await vi.waitFor(() => expect(audioReceived).toEqual(['a0']))
+      expect(rebuilds).toEqual([])
+      h.setAudioSnap(audioWithDiscontinuity)
       await vi.waitFor(() => expect(rebuilds).toEqual(['discontinuity']), { timeout: 2000 })
       expect(audioReceived.join('')).toBe('a0')
       expect(audioReceived.join('')).not.toContain('a1-after-disc')

@@ -122,12 +122,16 @@ function rebuildLabelForReason(reason: CastRebuildReason): string {
       : '投屏合流中断，正在重新对齐…'
 }
 
-function fallbackAnchorFromTail(snapshot: BufferRoleSnapshot): CastRoleAnchor | null {
-  if (snapshot.segments.length === 0) return null
-  // Start up to 4 sealed segments behind live tail so FFmpeg immediately produces
-  // a healthy 3-segment HLS playlist (RFC 8216 / Apple AVPlayer minimum) without
-  // starving Safari on startup, while keeping overall latency compact.
-  const index = Math.max(0, snapshot.segments.length - 4)
+function latestContinuousStart(snapshot: BufferRoleSnapshot): number {
+  for (let index = snapshot.segments.length - 1; index > 0; index -= 1) {
+    if (snapshot.segments[index]!.discontinuity) return index
+  }
+  return 0
+}
+
+function fallbackAnchorFromTail(snapshot: BufferRoleSnapshot, continuousStart: number): CastRoleAnchor {
+  // Use up to four sealed segments from the current continuous run to prime the HLS playlist.
+  const index = Math.max(continuousStart, snapshot.segments.length - 4)
   const seg = snapshot.segments[index]!
   return {
     generation: snapshot.generation,
@@ -135,6 +139,15 @@ function fallbackAnchorFromTail(snapshot: BufferRoleSnapshot): CastRoleAnchor | 
     inSegmentOffset: 0,
     cc: 0,
   }
+}
+
+function anchorPrecedesMuxerRun(
+  snapshot: BufferRoleSnapshot | null,
+  anchor: CastRoleAnchor,
+  startSequence: number,
+): boolean {
+  return snapshot?.segments.some(segment => segment.discontinuity
+    && segment.sequence > anchor.sequence && segment.sequence <= startSequence) ?? false
 }
 
 export class CastManager {
@@ -353,6 +366,7 @@ export class CastManager {
         }
       })
 
+      const launch = () => this.launchMuxer(input.videoRole, input.audioRole, this.latestAnchors, seq, false, format)
       const {
         muxer,
         plan,
@@ -361,14 +375,15 @@ export class CastManager {
         compatibility,
         usedFallbackAnchor,
         startupRebuildReason,
-      } = await this.launchMuxer(
-        input.videoRole,
-        input.audioRole,
-        this.latestAnchors,
-        seq,
-        false,
-        format,
-      )
+      } = await launch().catch(async error => {
+        if (!(error instanceof StartupRebuildAbortError) || seq !== this.sessionSeq || this.disposed) throw error
+        this.emit({ notice: rebuildLabelForReason(error.reason) })
+        try {
+          return await launch()
+        } catch (retryError) {
+          throw new Error('投屏启动失败：请确认所选片源已稳定播放，再重试投屏。', { cause: retryError })
+        }
+      })
       if (seq !== this.sessionSeq || this.disposed) {
         await this.startingMuxers.get(muxer)?.()
         return this.state()
@@ -445,6 +460,7 @@ export class CastManager {
         if (stoppedSeq !== this.sessionSeq || this.disposed) return this.state()
         this.emit({
           phase: 'error',
+          notice: null,
           error: error instanceof Error ? error.message : '开启局域网投屏失败',
         })
       }
@@ -507,6 +523,11 @@ export class CastManager {
       { video: this.muxerVideoOrigin, audio: this.muxerAudioOrigin },
     )
     if (!decision.rebuild) return
+    // Playback can still be behind a discontinuity that the new muxer already started past.
+    if (decision.reason === 'discontinuity' && (
+      anchorPrecedesMuxerRun(vSnap, vAnchor, this.activePlan.videoStartSequence)
+      || anchorPrecedesMuxerRun(aSnap, aAnchor, this.activePlan.audioStartSequence)
+    )) return
 
     if (this.driftTimer !== undefined) clearTimeout(this.driftTimer)
     this.driftTimer = setTimeout(() => {
@@ -570,8 +591,9 @@ export class CastManager {
     usedFallbackAnchor: boolean
     startupRebuildReason: CastRebuildReason | null
   }> {
+    if (seq !== this.sessionSeq || this.disposed) throw new Error('cast muxer startup cancelled')
     const vSnap = this.options.bufferSource.snapshot(videoRole)
-    const aSnap = this.options.bufferSource.snapshot(audioRole)
+    const aSnap = videoRole === audioRole ? vSnap : this.options.bufferSource.snapshot(audioRole)
     if (!vSnap || vSnap.segments.length === 0) {
       throw new Error(`画面来源（${videoRole === 'official' ? '官方' : '解说'}）尚未生成本地缓冲，请先载入并开始播放`)
     }
@@ -579,13 +601,18 @@ export class CastManager {
       throw new Error(`声音来源（${audioRole === 'official' ? '官方' : '解说'}）尚未生成本地缓冲，请先载入并开始播放`)
     }
 
+    const videoContinuousStart = latestContinuousStart(vSnap)
+    const audioContinuousStart = videoRole === audioRole ? videoContinuousStart : latestContinuousStart(aSnap)
+    const vAnchor = anchors[videoRole]
+    const aAnchor = anchors[audioRole]
     let usedFallbackAnchor = false
     let plan: CastAlignmentPlan
     if (videoRole === audioRole) {
-      const anchor = anchors[videoRole] && anchors[videoRole]!.generation === vSnap.generation
-        && vSnap.segments.some(seg => seg.sequence === anchors[videoRole]!.sequence)
-        ? anchors[videoRole]!
-        : fallbackAnchorFromTail(vSnap)!
+      const anchor = vAnchor?.generation === vSnap.generation
+        && vAnchor.sequence >= vSnap.segments[videoContinuousStart]!.sequence
+        && vSnap.segments.some(seg => seg.sequence === vAnchor.sequence)
+        ? vAnchor
+        : fallbackAnchorFromTail(vSnap, videoContinuousStart)
       plan = {
         videoGeneration: vSnap.generation,
         audioGeneration: vSnap.generation,
@@ -596,17 +623,18 @@ export class CastManager {
         strategyUsed: 'direct',
       }
     } else {
-      const vAnchor = anchors[videoRole]
-      const aAnchor = anchors[audioRole]
-      let planned = vAnchor && aAnchor ? planCastAlignment(vSnap, aSnap, vAnchor, aAnchor) : { ok: false as const, reason: 'invalid-anchor' as const }
+      let planned = vAnchor && aAnchor
+        && vAnchor.sequence >= vSnap.segments[videoContinuousStart]!.sequence
+        && aAnchor.sequence >= aSnap.segments[audioContinuousStart]!.sequence
+        ? planCastAlignment(vSnap, aSnap, vAnchor, aAnchor)
+        : { ok: false as const, reason: 'invalid-anchor' as const }
       if (!planned.ok) {
-        const fbV = fallbackAnchorFromTail(vSnap)
-        const fbA = fallbackAnchorFromTail(aSnap)
-        if (!fbV || !fbA) throw new Error('本地缓冲分片不足，暂无法开启投屏')
+        const fbV = fallbackAnchorFromTail(vSnap, videoContinuousStart)
+        const fbA = fallbackAnchorFromTail(aSnap, audioContinuousStart)
         planned = planCastAlignment(vSnap, aSnap, fbV, fbA)
         usedFallbackAnchor = true
       }
-      if (!planned.ok) throw new Error(`投屏对齐锚点不可用 (${planned.reason})`)
+      if (!planned.ok) throw new Error('投屏对齐锚点不可用，请确认所选片源正在播放后重试。')
       plan = planned.plan
     }
 

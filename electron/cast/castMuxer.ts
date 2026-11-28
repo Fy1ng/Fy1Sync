@@ -587,6 +587,7 @@ export class CastMuxer {
         await this.waitForSegmentUpdate()
         continue
       }
+      // A fresh FFmpeg input can start at a discontinuity; an open input cannot cross it.
       if (segment.discontinuity && nextSequence > startSequence) {
         this.requestRebuild('discontinuity', `${role} discontinuity at seq ${nextSequence}`)
         return
