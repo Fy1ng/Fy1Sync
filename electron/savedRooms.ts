@@ -7,9 +7,12 @@ import type { SavedRoom, SavedRoomMetadata, SaveRoomInput } from './featureContr
 import { savedRoomInput, savedRoomKey } from '../src/core/savedRoomIdentity'
 import { PrivateJsonStore } from './privateJsonStore'
 
-export interface SavedRoomsStorage { version: 1; rooms: SavedRoom[]; customOrder?: boolean }
+interface Storage<T> { load(): unknown; save(value: T): void }
+interface SavedRoomOrder { version: 1; customOrder: true; order: string[] }
+export interface SavedRoomsStorage { version: 1; rooms: SavedRoom[] }
 export interface SavedRoomsOptions {
-  store?: { load(): unknown; save(value: SavedRoomsStorage): void }
+  store?: Storage<SavedRoomsStorage>
+  orderStore?: Storage<SavedRoomOrder>
   now?: () => number
   id?: () => string
 }
@@ -78,7 +81,7 @@ function content(raw: unknown): SaveRoomInput {
   }
 }
 
-function storedRooms(raw: unknown): { rooms: SavedRoom[]; customOrder: boolean } {
+function storedRooms(raw: unknown): { rooms: SavedRoom[]; legacyOrder?: boolean } {
   const value = fields(raw, ['version', 'rooms', 'customOrder'])
   if (value.version !== 1 || utilTypes.isProxy(value.rooms) || !Array.isArray(value.rooms)
     || value.rooms.length > MAX_SAVED_ROOMS
@@ -115,17 +118,33 @@ function storedRooms(raw: unknown): { rooms: SavedRoom[]; customOrder: boolean }
     }
     rooms.push(room)
   }
-  const customOrder = value.customOrder === true && rooms.length > 0
-  // Legacy version 1 files stored rooms chronologically and sorted descending by savedAt on read.
-  if (!customOrder) rooms.sort((left, right) => right.savedAt - left.savedAt)
-  return { rooms, customOrder }
+  return { rooms, legacyOrder: value.customOrder }
+}
+
+function roomIds(raw: unknown): string[] {
+  if (utilTypes.isProxy(raw) || !Array.isArray(raw) || raw.length > MAX_SAVED_ROOMS
+    || Object.getPrototypeOf(raw) !== Array.prototype
+    || Reflect.ownKeys(raw).length !== raw.length + 1) {
+    throw new SavedRoomsError('invalid-arguments')
+  }
+  const ids = new Set<string>()
+  for (let index = 0; index < raw.length; index++) {
+    const descriptor = Object.getOwnPropertyDescriptor(raw, String(index))
+    if (!descriptor || !('value' in descriptor) || !text(descriptor.value, 160) || ids.has(descriptor.value)) {
+      throw new SavedRoomsError('invalid-arguments')
+    }
+    ids.add(descriptor.value)
+  }
+  return [...ids]
 }
 
 /** Main-process favorites with private atomic persistence and detached public snapshots. */
 export class SavedRoomsStore {
   private rooms: SavedRoom[] = []
   private customOrder = false
-  private readonly store: { load(): unknown; save(value: SavedRoomsStorage): void }
+  private needsMigration = false
+  private readonly store: Storage<SavedRoomsStorage>
+  private readonly orderStore?: Storage<SavedRoomOrder>
   private readonly now: () => number
   private readonly id: () => string
 
@@ -134,16 +153,45 @@ export class SavedRoomsStore {
     this.now = options.now ?? Date.now
     this.id = options.id ?? randomUUID
     try {
+      this.orderStore = options.orderStore ?? (options.store ? undefined
+        : new PrivateJsonStore<SavedRoomOrder>(root, 'rooms/saved-room-order.json'))
+    } catch {
+      // An invalid order path must not prevent loading the favorites.
+    }
+    try {
       const raw = this.store.load()
-      if (raw !== undefined) {
-        const loaded = storedRooms(raw)
-        this.rooms = loaded.rooms
-        this.customOrder = loaded.customOrder
-      }
+      if (raw === undefined) return
+      const loaded = storedRooms(raw)
+      this.rooms = loaded.rooms
+      this.needsMigration = loaded.legacyOrder !== undefined
+      this.customOrder = loaded.legacyOrder === true && this.rooms.length > 0
     } catch {
       // Recover without rewriting the damaged file. Only an explicit later mutation replaces it.
-      this.rooms = []
-      this.customOrder = false
+      return
+    }
+    if (!this.needsMigration) this.customOrder = this.loadOrder()
+    if (!this.customOrder) this.rooms.sort((left, right) => right.savedAt - left.savedAt)
+  }
+
+  private loadOrder(): boolean {
+    try {
+      const raw = this.orderStore?.load()
+      if (raw === undefined) return false
+      const value = fields(raw, ['version', 'customOrder', 'order'])
+      if (value.version !== 1 || value.customOrder !== true) return false
+      const positions = new Map(roomIds(value.order).map((id, index) => [id, index]))
+      if (!this.rooms.some(room => positions.has(room.id))) return false
+      // Older releases can add rooms. Show those newest-first ahead of the custom order.
+      this.rooms.sort((left, right) => {
+        const leftPosition = positions.get(left.id) ?? -1
+        const rightPosition = positions.get(right.id) ?? -1
+        if (leftPosition === -1 && rightPosition === -1) return right.savedAt - left.savedAt
+        return leftPosition - rightPosition
+      })
+      return true
+    } catch {
+      // A damaged sidecar only affects order. Keep the favorites from the main file.
+      return false
     }
   }
 
@@ -187,22 +235,7 @@ export class SavedRoomsStore {
   reorder(input: unknown): SavedRoom[] {
     const raw = fields(input, ['ids'])
     if (!Object.hasOwn(raw, 'ids')) throw new SavedRoomsError('invalid-arguments')
-    const rawIds = raw.ids
-    if (utilTypes.isProxy(rawIds) || !Array.isArray(rawIds) || rawIds.length > MAX_SAVED_ROOMS
-      || Object.getPrototypeOf(rawIds) !== Array.prototype
-      || Reflect.ownKeys(rawIds).length !== rawIds.length + 1) {
-      throw new SavedRoomsError('invalid-arguments')
-    }
-    const ids: string[] = []
-    const seen = new Set<string>()
-    for (let index = 0; index < rawIds.length; index++) {
-      const descriptor = Object.getOwnPropertyDescriptor(rawIds, String(index))
-      if (!descriptor || !('value' in descriptor) || !text(descriptor.value, 160) || seen.has(descriptor.value)) {
-        throw new SavedRoomsError('invalid-arguments')
-      }
-      seen.add(descriptor.value)
-      ids.push(descriptor.value)
-    }
+    const ids = roomIds(raw.ids)
     if (ids.length !== this.rooms.length) throw new SavedRoomsError('invalid-arguments')
     if (ids.length === 0) return []
     const byId = new Map(this.rooms.map(room => [room.id, room]))
@@ -212,7 +245,13 @@ export class SavedRoomsStore {
       if (!room) throw new SavedRoomsError('invalid-arguments')
       reordered.push(room)
     }
-    this.persist(reordered, true)
+    try {
+      this.saveOrder(reordered)
+      if (this.needsMigration) this.saveRooms(reordered)
+    } catch { throw new SavedRoomsError('storage-failed') }
+    this.rooms = reordered
+    this.customOrder = true
+    this.needsMigration = false
     return structuredClone(this.rooms)
   }
 
@@ -243,13 +282,29 @@ export class SavedRoomsStore {
     this.persist(this.rooms.map(room => room.id === id ? updated : room), this.customOrder)
   }
 
+  private saveRooms(rooms: SavedRoom[]): void {
+    this.store.save({ version: 1, rooms: structuredClone(rooms) })
+  }
+
+  private saveOrder(rooms: SavedRoom[]): void {
+    if (!this.orderStore) throw new SavedRoomsError('storage-failed')
+    this.orderStore.save({ version: 1, customOrder: true, order: rooms.map(room => room.id) })
+  }
+
   private persist(rooms: SavedRoom[], customOrder: boolean): void {
-    const next: SavedRoomsStorage = customOrder
-      ? { version: 1, customOrder: true, rooms: structuredClone(rooms) }
-      : { version: 1, rooms: structuredClone(rooms) }
-    try { this.store.save(next) } catch { throw new SavedRoomsError('storage-failed') }
+    try {
+      // Added IDs are ignored on load until the main file commits. Legacy files still use their inline order.
+      if (this.needsMigration || (customOrder && rooms.length > this.rooms.length)) {
+        this.saveOrder(customOrder ? rooms : [])
+      }
+      this.saveRooms(rooms)
+    } catch { throw new SavedRoomsError('storage-failed') }
+    if (!this.needsMigration && this.customOrder && rooms.length < this.rooms.length) {
+      try { this.saveOrder(rooms) } catch { /* The main file has committed; missing IDs are ignored on load. */ }
+    }
     this.rooms = structuredClone(rooms)
     this.customOrder = customOrder
+    this.needsMigration = false
   }
 }
 

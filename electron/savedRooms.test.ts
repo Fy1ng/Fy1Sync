@@ -16,7 +16,7 @@ function fixture(options: SavedRoomsOptions = {}) {
   roots.push(root)
   let sequence = 0, time = 1000
   const create = () => new SavedRoomsStore(root, { id: () => `id-${++sequence}`, now: () => time++, ...options })
-  return { root, file: path.join(root, 'rooms', 'saved.json'), create, store: create() }
+  return { root, file: path.join(root, 'rooms', 'saved.json'), orderFile: path.join(root, 'rooms', 'saved-room-order.json'), create, store: create() }
 }
 
 afterEach(() => {
@@ -146,7 +146,7 @@ describe('saved room storage', () => {
     expect(save).not.toHaveBeenCalled()
   })
 
-  it('keeps legacy version 1 files sorted by descending savedAt until reordered, then persists custom order', () => {
+  it('keeps the exact 0.6.1 room schema when persisting custom order in a sidecar', () => {
     const f = fixture()
     fs.mkdirSync(path.dirname(f.file), { recursive: true })
     const legacy: SavedRoomsStorage = {
@@ -165,7 +165,62 @@ describe('saved room storage', () => {
     expect(reordered.map(room => room.id)).toEqual(['oldest', 'newest', 'middle'])
     expect(loaded.list().map(room => room.id)).toEqual(['oldest', 'newest', 'middle'])
     expect(f.create().list().map(room => room.id)).toEqual(['oldest', 'newest', 'middle'])
-    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toMatchObject({ version: 1, customOrder: true })
+    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toStrictEqual(legacy)
+    expect(JSON.parse(fs.readFileSync(f.orderFile, 'utf8'))).toStrictEqual({
+      version: 1, customOrder: true, order: ['oldest', 'newest', 'middle'],
+    })
+    expect(fs.readdirSync(path.dirname(f.file)).sort()).toEqual(['saved-room-order.json', 'saved.json'])
+  })
+
+  it.each(['save', 'reorder'] as const)('migrates the test build inline custom order on the next %s', operation => {
+    const f = fixture()
+    const first = { ...source, id: 'oldest', savedAt: 1000 }
+    const second = { ...source, id: 'newest', input: '200', savedAt: 3000 }
+    const preview = { version: 1, customOrder: true, rooms: [first, second] }
+    fs.mkdirSync(path.dirname(f.file))
+    fs.writeFileSync(f.file, JSON.stringify(preview))
+
+    const loaded = f.create()
+    expect(loaded.list()).toStrictEqual([first, second])
+    expect(fs.existsSync(f.orderFile)).toBe(false)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(JSON.stringify(preview))
+
+    const rooms = operation === 'save'
+      ? [loaded.save({ ...source, label: '已改名' }), second]
+      : loaded.reorder({ ids: [second.id, first.id] })
+    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toStrictEqual({ version: 1, rooms })
+    expect(JSON.parse(fs.readFileSync(f.orderFile, 'utf8'))).toStrictEqual({
+      version: 1, customOrder: true, order: rooms.map(room => room.id),
+    })
+    expect(f.create().list()).toStrictEqual(rooms)
+  })
+
+  it('keeps rooms added by 0.6.1 and ignores rooms it removed', () => {
+    const f = fixture()
+    const first = f.store.save(source)
+    const second = f.store.save({ ...source, input: '200' })
+    const removed = f.store.save({ ...source, input: '300' })
+    f.store.reorder({ ids: [first.id, removed.id, second.id] })
+
+    const added = { ...source, id: 'added', input: '400', savedAt: 2000 }
+    const newest = { ...source, id: 'newest', input: '500', savedAt: 3000 }
+    fs.writeFileSync(f.file, JSON.stringify({ version: 1, rooms: [second, first, added, newest] }))
+
+    expect(f.create().list()).toStrictEqual([newest, added, first, second])
+  })
+
+  it('keeps all favorites and falls back to savedAt order when the sidecar is corrupt', () => {
+    const f = fixture()
+    const first = f.store.save(source)
+    const second = f.store.save({ ...source, input: '200' })
+    f.store.reorder({ ids: [first.id, second.id] })
+    fs.writeFileSync(f.orderFile, '{broken')
+
+    const loaded = f.create()
+    expect(loaded.list()).toStrictEqual([second, first])
+    expect(fs.readFileSync(f.orderFile, 'utf8')).toBe('{broken')
+    loaded.reorder({ ids: [first.id, second.id] })
+    expect(f.create().list()).toStrictEqual([first, second])
   })
 
   it('prepends new rooms while preserving custom order for existing rooms, updates, removals and metadata attempts', () => {
@@ -176,7 +231,10 @@ describe('saved room storage', () => {
     f.store.reorder({ ids: [first.id, third.id, second.id] })
 
     const fourth = f.store.save({ ...source, input: '400', label: '四' })
-    expect(f.store.list().map(room => room.id)).toEqual([fourth.id, first.id, third.id, second.id])
+    const addedOrder = [fourth.id, first.id, third.id, second.id]
+    expect(f.store.list().map(room => room.id)).toEqual(addedOrder)
+    expect(f.create().list().map(room => room.id)).toEqual(addedOrder)
+    expect(JSON.parse(fs.readFileSync(f.orderFile, 'utf8'))).toStrictEqual({ version: 1, customOrder: true, order: addedOrder })
 
     // Re-saving an existing room updates it in place without disturbing custom order.
     f.store.save({ ...source, input: '300', label: '三（已改名）' })
@@ -194,21 +252,58 @@ describe('saved room storage', () => {
     expect(f.store.list().map(room => room.id)).toEqual([fourth.id, first.id, third.id, second.id])
 
     f.store.remove({ id: third.id })
-    expect(f.create().list().map(room => room.id)).toEqual([fourth.id, first.id, second.id])
+    const remainingOrder = [fourth.id, first.id, second.id]
+    const remaining = f.create().list()
+    expect(remaining.map(room => room.id)).toEqual(remainingOrder)
+    expect(remaining[1]).toStrictEqual({
+      ...first, lastAttemptAt: 5000, refreshError: null,
+      metadata: { roomId: '100', url: 'https://www.douyu.com/100', nickname: '主播一', title: '标题',
+        avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 5000 },
+    })
+    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toStrictEqual({ version: 1, rooms: remaining })
+    expect(JSON.parse(fs.readFileSync(f.orderFile, 'utf8'))).toStrictEqual({ version: 1, customOrder: true, order: remainingOrder })
+  })
+
+  it('resets custom order after removing the last room', () => {
+    let now = 1000
+    const f = fixture({ now: () => now-- })
+    const old = f.store.save(source)
+    f.store.reorder({ ids: [old.id] })
+    f.store.remove({ id: old.id })
+    expect(JSON.parse(fs.readFileSync(f.orderFile, 'utf8'))).toStrictEqual({ version: 1, customOrder: true, order: [] })
+    const loaded = f.create()
+    const first = loaded.save(source)
+    const second = loaded.save({ ...source, input: '200' })
+    expect(f.create().list()).toStrictEqual([first, second])
   })
 
   it('preserves in-memory order and customOrder flag when reorder persistence fails and detaches returned rows', () => {
-    const save = vi.fn((value: SavedRoomsStorage) => { value.rooms[0]!.label = 'mutated by store' })
-    const f = fixture({ store: { load: () => undefined, save } })
+    const saveOrder = vi.fn()
+    const f = fixture({ orderStore: { load: () => undefined, save: saveOrder } })
     const first = f.store.save({ ...source, input: '100', label: '一' })
     const second = f.store.save({ ...source, input: '200', label: '二' })
     const reordered = f.store.reorder({ ids: [first.id, second.id] })
     reordered[0]!.label = 'mutated by caller'
     expect(f.store.list().map(room => [room.id, room.label])).toEqual([[first.id, '一'], [second.id, '二']])
 
-    save.mockImplementationOnce(() => { throw new Error('disk full') })
+    saveOrder.mockImplementationOnce(() => { throw new Error('disk full') })
     expect(() => f.store.reorder({ ids: [second.id, first.id] })).toThrow('直播间收藏保存失败')
     expect(f.store.list().map(room => room.id)).toEqual([first.id, second.id])
+  })
+
+  it('ignores a staged ID when adding a room fails to write the main file', () => {
+    let value: SavedRoomsStorage | undefined
+    const save = vi.fn((next: SavedRoomsStorage) => { value = next })
+    let order: unknown
+    const f = fixture({ store: { load: () => value, save }, orderStore: { load: () => order, save: next => { order = next } } })
+    const first = f.store.save(source)
+    const second = f.store.save({ ...source, input: '200' })
+    f.store.reorder({ ids: [first.id, second.id] })
+
+    save.mockImplementationOnce(() => { throw new Error('disk full') })
+    expect(() => f.store.save({ ...source, input: '300' })).toThrow('直播间收藏保存失败')
+    expect(f.store.list()).toStrictEqual([first, second])
+    expect(f.create().list()).toStrictEqual([first, second])
   })
 
   it('accepts an empty reorder on an empty store without overwriting a corrupt file', () => {

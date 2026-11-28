@@ -260,10 +260,14 @@ describe('saved-room runtime integration', () => {
       expect(reordered.map(room => room.id)).toEqual([first.id, second.id])
       expect((await f.invoke<SavedRoom[]>('listSavedRooms', undefined)).map(room => room.id)).toEqual([first.id, second.id])
       expect(published).toEqual([[first, second]])
-      expect(JSON.parse(fs.readFileSync(path.join(f.root, 'rooms', 'saved.json'), 'utf8'))).toMatchObject({
+      expect(JSON.parse(fs.readFileSync(path.join(f.root, 'rooms', 'saved.json'), 'utf8'))).toStrictEqual({
+        version: 1,
+        rooms: [second, first],
+      })
+      expect(JSON.parse(fs.readFileSync(path.join(f.root, 'rooms', 'saved-room-order.json'), 'utf8'))).toStrictEqual({
         version: 1,
         customOrder: true,
-        rooms: [first, second],
+        order: [first.id, second.id],
       })
       expect(await f.runtime.api.invoke('reorderSavedRooms', { ids: [first.id] })).toMatchObject({ ok: false, code: 'invalid-arguments' })
     } finally {
