@@ -621,17 +621,14 @@ export class LoginManager {
     if (!isLoginPlatform(platform) || this.disposed || signal?.aborted) return Promise.reject(new LoginError('login-cancelled'))
     if (this.loginInProgress(platform)) return Promise.reject(new LoginError('login-busy'))
     if (!hasAuthenticationCookies(cookies, platform, this.options.now?.())) return Promise.reject(new LoginError('login-incomplete'))
+    const safeIdentity = validAccountIdentity(identity)
+    if (!safeIdentity) return Promise.reject(new LoginError('cookie-storage-failed', platform))
     this.identityRetryAt.set(platform, Infinity)
     const revision = ++this.revisions[platform]
     const controller = new AbortController()
     const abort = () => controller.abort()
     signal?.addEventListener('abort', abort, { once: true })
     const current = () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform]
-    const safeIdentity = validAccountIdentity(identity)
-      ?? validAccountIdentity({
-        username: typeof identity?.username === 'string' ? identity.username.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80) : '',
-        ...(identity?.uid !== undefined && typeof identity.uid === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(identity.uid) ? { uid: identity.uid } : {}),
-      })
     const promise = (async () => {
       try {
         const result = await this.store.writeAsync(platform, cookies, controller.signal, current, safeIdentity, 'browser-import')
@@ -643,7 +640,7 @@ export class LoginManager {
           catch { cleared = false; this.signingProblem = 'douyin-signing-store-failed' }
           if (cleared && douyinSigning) {
             try {
-              if (!identity.uid || douyinSigning.accountUid !== identity.uid
+              if (!safeIdentity.uid || douyinSigning.accountUid !== safeIdentity.uid
                 || douyinSigning.cookieFingerprint !== douyinBrowserCookieFingerprint(cookies, this.options.now?.())) {
                 this.signingProblem = 'douyin-signing-material-missing'
               } else {

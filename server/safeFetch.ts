@@ -125,6 +125,10 @@ export type SafeFetchOptions = {
   manualRedirect?: boolean
   resolve?: Resolver
   fetchImpl?: typeof fetch
+  /** Called after route and DNS validation, immediately before starting the request. */
+  beforeRequest?: () => void
+  /** Called when a request body is written to the transport. */
+  onRequestBodySent?: () => void
   /** Owned by a trusted service, never renderer input. Every reuse still validates DNS. */
   dispatcherPool?: PinnedDispatcherPool
   network?: NetworkContext
@@ -305,10 +309,23 @@ export async function safeFetch(
       const abort = () => { void dispatcher.destroy().catch(() => {}) }
       if (!pooled) signal.addEventListener('abort', abort, { once: true })
       try {
-        const init: RequestInit & { dispatcher: Dispatcher } = {
+        const onRequestBodySent = options.onRequestBodySent
+        const requestDispatcher: Pick<Dispatcher, 'dispatch'> = onRequestBodySent ? {
+          dispatch: (request, handler) => {
+            const original = handler.onBodySent
+            handler.onBodySent = (...args) => {
+              onRequestBodySent()
+              original?.apply(handler, args)
+            }
+            return dispatcher.dispatch(request, handler)
+          },
+        } : dispatcher
+        const init: RequestInit & { dispatcher: Pick<Dispatcher, 'dispatch'> } = {
           method, headers: requestHeaders, body,
-          redirect: 'manual', signal, dispatcher,
+          redirect: 'manual', signal, dispatcher: requestDispatcher,
         }
+        options.beforeRequest?.()
+        signal.throwIfAborted()
         response = await doFetch(check.url, init)
         if (signal.aborted) { await response.body?.cancel().catch(() => {}); signal.throwIfAborted() }
         access?.scope.permits(check.url, check.addresses, access.entry && hop === 0)

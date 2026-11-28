@@ -86,7 +86,7 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
           }
           if (event.key !== 'Enter' || event.shiftKey || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return
           event.preventDefault()
-          void composer.sendDraft()
+          if (!event.repeat) void composer.sendDraft()
         }}
       />
       <BilibiliEmotePicker
@@ -97,7 +97,14 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
         onInsertText={insertEmoteText}
         onSendEmote={(unique, emote) => { void composer.sendEmote(unique, emote) }}
       />
-      <button type="submit" className="say-send" disabled={!canSendDraft}>发送</button>
+      <button
+        type="submit"
+        className="say-send"
+        disabled={!canSendDraft}
+        onKeyDown={event => {
+          if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+        }}
+      >发送</button>
       <p className="say-meta">
         {account?.loggedIn && (
           <span>

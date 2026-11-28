@@ -1,9 +1,11 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LoginManager } from './login'
 import { DouyuAccountManager } from './douyuAccounts'
+import { browserIdentityVerifier } from './browserImportIdentity'
+import { BrowserLoginImport } from './browserLoginImport'
 import type { BrowserCookie } from './cookies'
 
 const roots: string[] = []
@@ -36,9 +38,43 @@ describe('browser import persistence through existing account ownership', () => 
     const file = path.join(directory, 'cookies/douyu.txt'); const before = fs.readFileSync(file)
     const controller = new AbortController(); controller.abort()
     await expect(manager.importCookies('douyu', douyu('84'), { username: '新账号' }, controller.signal)).rejects.toMatchObject({ code: 'login-cancelled' })
-    await expect(manager.importCookies('douyu', douyu('84'), { username: '新账号', avatar: 'https://arbitrary.example/avatar' })).rejects.toMatchObject({ code: 'cookie-storage-failed' })
+    for (const identity of [
+      { username: '新账号', avatar: 'https://arbitrary.example/avatar' },
+      { username: '新账号', uid: 'invalid uid' },
+      { username: '\n' },
+    ]) {
+      await expect(manager.importCookies('douyu', douyu('84'), identity)).rejects.toMatchObject({ code: 'cookie-storage-failed' })
+      expect(fs.readFileSync(file)).toEqual(before)
+    }
+    const failedReplacement = vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('Synthetic replacement failure'), { code: 'EIO' })
+    })
+    try {
+      await expect(manager.importCookies('douyu', douyu('84'), { uid: '84', username: '新账号' })).rejects.toMatchObject({ code: 'cookie-storage-failed' })
+    } finally { failedReplacement.mockRestore() }
     expect(fs.readFileSync(file)).toEqual(before)
     expect((await manager.loginStatus()).douyu.nickname).toBe('原账号')
+  })
+  it('persists an upstream long nickname after manual verification normalizes it', async () => {
+    const manager = login(root())
+    const username = '长'.repeat(100)
+    const imports = new BrowserLoginImport({
+      supported: false,
+      read: async () => ({ cookies: [], skipped: 0 }),
+      verify: browserIdentityVerifier(async () => Response.json({ code: 0, data: { isLogin: true, mid: 42, uname: username } }), () => undefined),
+      write: async (platform, cookies, identity, _target, signal) => {
+        await manager.importCookies(platform, cookies, identity, signal)
+        return {}
+      },
+    })
+    try {
+      const id = '1'.repeat(32)
+      const preview = await imports.previewManual({ requestId: id, platform: 'bilibili', rawText: 'DedeUserID=42; SESSDATA=synthetic' })
+      expect(preview.account.username).toBe(username.slice(0, 80))
+      const result = await imports.apply({ previewId: id, accountIds: [preview.account.id] })
+      expect(result.outcomes).toMatchObject([{ platform: 'bilibili', imported: true }])
+      expect((await manager.loginStatus()).bilibili).toMatchObject({ loggedIn: true, nickname: username.slice(0, 80) })
+    } finally { imports.dispose() }
   })
   it('matches Douyu UIDs without duplicate accounts and preserves the active account', async () => {
     const directory = root(); const defaultLogin = login(directory)

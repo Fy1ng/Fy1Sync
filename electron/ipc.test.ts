@@ -1,7 +1,9 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import type { IpcMain, IpcMainInvokeEvent, WebContents } from 'electron'
-import type { DesktopService } from '../server/api'
+import { createDesktopService, type DesktopService } from '../server/api'
+import { BilibiliMessageSender } from '../server/bilibili/messageSender'
+import type { ProxyConfig } from '../server/config'
 import { installIpcHandlers, trustedSender, type IpcHandlerOptions } from './ipc'
 import type { FeatureEvent } from './featureContracts'
 import { CONTENT_SECURITY_POLICY, allowsAppPermission, isAppDocument, isAppOrigin } from './security'
@@ -116,9 +118,82 @@ describe('app origin and document boundary', async () => {
     expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ code: 'room-not-subscribed' })
     await f.call('subscribe', 'bilibili:600002', '3')
     expect(context.isCurrent?.()).toBe(false)
+    expect(context.signal?.aborted).toBe(true)
     expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ code: 'room-not-subscribed' })
+    await f.call('unsubscribe', '3')
+    expect(context.isCurrent?.()).toBe(false)
+    expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ ok: true })
+    const nextContext = vi.mocked(f.service.invoke).mock.calls.at(-1)![2]!
+    expect(nextContext.signal?.aborted).toBe(false)
+    f.contents.emit('destroyed')
+    expect(nextContext.signal?.aborted).toBe(true)
     f.installed.dispose()
   })
+
+  it.each([
+    ['proxy', 'switch'],
+    ['proxy', 'unsubscribe'],
+    ['DNS', 'switch'],
+    ['DNS', 'unsubscribe'],
+  ] as const)('never starts the Bilibili POST when %s lookup is pending on %s', async (stage, action) => {
+    let enterLookup!: () => void
+    let releaseLookup!: () => void
+    let releaseRoom!: (room: string) => void
+    const entered = new Promise<void>(resolve => { enterLookup = resolve })
+    const lookup = new Promise<void>(resolve => { releaseLookup = resolve })
+    const roomLookup = new Promise<string>(resolve => { releaseRoom = resolve })
+    const f = fixture({ resolveBilibiliRoom: async room => room === '600002' ? roomLookup : room })
+    const proxy: ProxyConfig = {
+      enabled: true, hosts: [], allowNonStandardPorts: false, maxRedirects: 0, requestTimeoutMs: 1000,
+    }
+    const post = vi.fn(() => Response.json({ code: 0, data: {} }))
+    const sender = new BilibiliMessageSender({
+      proxy,
+      cookieHeader: async () => 'SESSDATA=synthetic; DedeUserID=42001; bili_jct=synthetic-csrf',
+      network: () => ({ route: async url => {
+        if (stage === 'proxy' && url.endsWith('/msg/send')) {
+          enterLookup()
+          await lookup
+        }
+        return { kind: 'direct' }
+      } }),
+      resolve: async host => {
+        if (stage === 'DNS' && host === 'api.live.bilibili.com') {
+          enterLookup()
+          await lookup
+        }
+        return ['93.184.216.34']
+      },
+      fetchImpl: async (_url, init) => init?.method === 'POST' ? post()
+        : Response.json({ code: 0, data: { isLogin: true, mid: 42001 } }),
+    })
+    const desktop = createDesktopService({ proxy, bilibiliMessages: sender, dataDir: '', registerMedia: vi.fn() })
+    vi.mocked(f.service.invoke).mockImplementation(desktop.invoke)
+    try {
+      await f.call('subscribe', 'bilibili:600001', '1')
+      const send = f.call('invoke', 'sendPlatformMessage', { room: 'bilibili:600001', expectedUid: '42001', text: '测试弹幕' })
+      await entered
+      const transition = action === 'switch'
+        ? f.call('subscribe', 'bilibili:600002', '2')
+        : f.call('unsubscribe', '1')
+      expect(vi.mocked(f.service.invoke).mock.calls[0]![2]?.signal?.aborted).toBe(true)
+      await expect(send).resolves.toMatchObject({
+        ok: true, value: { status: 'failed', message: expect.stringContaining('未发送弹幕'), nextAllowedAt: null },
+      })
+      releaseRoom('600002')
+      await transition
+      releaseLookup()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(post).not.toHaveBeenCalled()
+    } finally {
+      releaseRoom('600002')
+      releaseLookup()
+      sender.dispose()
+      desktop.dispose()
+      f.installed.dispose()
+    }
+  })
+
   it('releases playback observations on main-frame navigation and registered-window destruction', () => {
     const released = vi.fn()
     const f = fixture({ onWindowReleased: released })

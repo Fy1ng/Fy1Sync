@@ -299,6 +299,35 @@ describe('BilibiliMessageSender', () => {
     expect(dropped.message).toContain('未能确认发送结果')
   })
 
+  it('cancels an unresolved POST during account invalidation without starting cooldown', async () => {
+    let beginLookup!: () => void
+    let releaseLookup!: (addresses: string[]) => void
+    const lookupStarted = new Promise<void>(resolve => { beginLookup = resolve })
+    const lookup = new Promise<string[]>(resolve => { releaseLookup = resolve })
+    const post = vi.fn(() => Response.json({ code: 0, data: {} }))
+    const sender = new BilibiliMessageSender({
+      proxy: TEST_PROXY,
+      cookieHeader: async () => VALID_COOKIE,
+      network: () => ({ route: async () => ({ kind: 'direct' }) }),
+      resolve: async host => {
+        if (host === 'api.live.bilibili.com') {
+          beginLookup()
+          return lookup
+        }
+        return ['93.184.216.34']
+      },
+      fetchImpl: async (_url, init) => init?.method === 'POST' ? post() : Response.json(NAV_OK),
+    })
+    const input = { room: 'bilibili:600001', text: '测试弹幕', expectedUid: '42001' }
+    const pending = sender.send(input)
+    await lookupStarted
+    sender.invalidate()
+    await expect(pending).resolves.toMatchObject({ status: 'failed', nextAllowedAt: null })
+    releaseLookup(['93.184.216.34'])
+    await expect(sender.send(input)).resolves.toMatchObject({ status: 'accepted' })
+    expect(post).toHaveBeenCalledOnce()
+  })
+
   it('enforces cached room length limit locally and clears cache on invalidate()', async () => {
     let navCalls = 0
     const sendSpy = vi.fn()

@@ -139,6 +139,40 @@ describe('PlatformComposer (Bilibili)', () => {
     expect(input).toHaveValue('保留草稿')
   })
 
+  it.each(['failed', 'waiting-user'] as const)('suppresses repeated Enter in the textbox and send button after %s', async status => {
+    vi.mocked(apiClient.sendPlatformMessage).mockResolvedValueOnce({
+      ok: true,
+      value: { status, message: '请核对发送结果。', nextAllowedAt: null },
+    })
+    const session = await createBilibiliSession()
+    render(
+      <SessionProvider session={session}>
+        <PlatformComposerProvider>
+          <ActionHarness />
+        </PlatformComposerProvider>
+      </SessionProvider>,
+    )
+
+    const input = screen.getByRole('textbox', { name: '哔哩哔哩弹幕内容' })
+    const button = screen.getByRole('button', { name: '发送' })
+    await waitFor(() => expect(input).toBeEnabled())
+    fireEvent.change(input, { target: { value: '保留草稿' } })
+    fireEvent.keyDown(input, { key: 'Enter', repeat: false })
+    await screen.findByText('请核对发送结果。')
+    expect(input).toHaveValue('保留草稿')
+    expect(button).toBeEnabled()
+    expect(apiClient.sendPlatformMessage).toHaveBeenCalledOnce()
+
+    expect(fireEvent.keyDown(input, { key: 'Enter', repeat: true })).toBe(false)
+    // Cancelling the repeated keydown blocks the browser's native submit click.
+    expect(fireEvent.keyDown(button, { key: 'Enter', repeat: true })).toBe(false)
+    expect(apiClient.sendPlatformMessage).toHaveBeenCalledOnce()
+    expect(fireEvent.keyDown(button, { key: 'Enter', repeat: false })).toBe(true)
+    fireEvent.click(button)
+    await waitFor(() => expect(input).toHaveValue(''))
+    expect(apiClient.sendPlatformMessage).toHaveBeenCalledTimes(2)
+  })
+
   it('guides relogin when logged in without bili_jct', async () => {
     const onLogin = vi.fn()
     vi.mocked(apiClient.getPlatformSendState).mockResolvedValue({

@@ -299,7 +299,8 @@ export class BilibiliMessageSender {
       referer: string
       body?: string
       contentType?: string
-      dispatch?: () => void
+      beforeRequest?: () => void
+      onRequestBodySent?: () => void
     },
   ): Promise<Response> {
     const outboundCookie = compactOutboundCookieHeader(header)
@@ -312,7 +313,8 @@ export class BilibiliMessageSender {
       ...(options.contentType ? { 'Content-Type': options.contentType } : {}),
     }
     signal.throwIfAborted()
-    options.dispatch?.()
+    const { fetchImpl } = this.deps
+    const { onRequestBodySent } = options
     const work = safeFetch(
       url,
       { ...this.deps.proxy, enabled: true, hosts: [...hosts], allowNonStandardPorts: false, maxRedirects: 0 },
@@ -322,7 +324,13 @@ export class BilibiliMessageSender {
         ...(options.body !== undefined ? { body: options.body } : {}),
         signal,
         network: this.singleCandidateNetwork(),
-        fetchImpl: this.deps.fetchImpl,
+        beforeRequest: options.beforeRequest,
+        onRequestBodySent: fetchImpl ? undefined : onRequestBodySent,
+        // Offline fetch fixtures replace the socket write as well as the response.
+        fetchImpl: fetchImpl && onRequestBodySent ? (input, init) => {
+          onRequestBodySent()
+          return fetchImpl(input, init)
+        } : fetchImpl,
         resolve: this.deps.resolve,
       },
     )
@@ -755,10 +763,11 @@ export class BilibiliMessageSender {
         referer: `${LIVE_ORIGIN}/${roomId}`,
         contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
         body: form.toString(),
-        dispatch: () => {
-          check()
-          this.setRoomCooldown(roomId, authKey, this.now() + BILIBILI_SEND_COOLDOWN_MS)
+        beforeRequest: check,
+        onRequestBodySent: () => {
+          if (dispatched) return
           dispatched = true
+          this.setRoomCooldown(roomId, authKey, this.now() + BILIBILI_SEND_COOLDOWN_MS)
         },
       })
 

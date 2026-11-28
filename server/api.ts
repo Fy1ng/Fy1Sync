@@ -73,7 +73,10 @@ export type DesktopServiceDeps = {
 }
 
 export type DesktopService = {
-  invoke: (method: unknown, args: unknown, context?: FeatureCallContext & { readonly isCurrent?: () => boolean }) => Promise<ApiResult<unknown>>
+  invoke: (method: unknown, args: unknown, context?: FeatureCallContext & {
+    readonly isCurrent?: () => boolean
+    readonly signal?: AbortSignal
+  }) => Promise<ApiResult<unknown>>
   relay: DanmakuRelay
   resolveDouyuRoom: ResolveDouyuRoom
   resolveHuyaRoom: (input: string) => Promise<HuyaDanmakuRoom>
@@ -262,7 +265,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
                     ...(isEmote ? { dmType: 1 as const } : {}),
                     ...(reply ? { reply } : {}),
                   },
-                  undefined,
+                  context.signal,
                   context.isCurrent,
                 ),
               }
