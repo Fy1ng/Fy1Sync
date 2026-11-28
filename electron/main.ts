@@ -44,6 +44,7 @@ import { YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
 import { AcquisitionDiagnostics } from './acquisitionDiagnostics'
 import { locateTool, type ToolSettings } from './toolLocator'
 import { DecoderPreferences } from './decoderPreferences'
+import { applyWindowsPresentationSwitches, WINDOWS_DISABLE_DIRECT_COMPOSITION_SWITCH } from './windowsPresentation'
 import { createOfficialToolTransport, ManagedYtdlp } from './toolUpdater'
 import { ytdlpReleaseAsset } from './toolPlatform'
 import { DesktopTools } from './toolsService'
@@ -145,8 +146,10 @@ const startupGuard = primaryInstance
     forceDisableGpu: app.commandLine.hasSwitch('disable-gpu') || process.env.STREAM_SYNC_DISABLE_GPU === '1',
   })
   : null
+let hardwareAccelerationDisabled = false
 if (startupGuard) {
   const bootDecision = startupGuard.beginBoot()
+  hardwareAccelerationDisabled = bootDecision.disableHardwareAcceleration
   if (bootDecision.disableHardwareAcceleration) {
     app.disableHardwareAcceleration()
     app.commandLine.appendSwitch('disable-accelerated-video-decode')
@@ -175,10 +178,30 @@ const shouldBoot = primaryInstance
 let decoderPreferences!: DecoderPreferences
 if (shouldBoot) {
   app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
-  decoderPreferences = new DecoderPreferences(app.getPath('userData'),
-    app.commandLine.hasSwitch('disable-accelerated-video-decode'))
-  if (decoderPreferences.get().effectiveMode === 'software') {
+  const forcedDirectCompositionDisabled = app.commandLine.hasSwitch(WINDOWS_DISABLE_DIRECT_COMPOSITION_SWITCH)
+  decoderPreferences = new DecoderPreferences(
+    app.getPath('userData'),
+    app.commandLine.hasSwitch('disable-accelerated-video-decode'),
+    undefined,
+    forcedDirectCompositionDisabled,
+  )
+  const decoderState = decoderPreferences.get()
+  if (decoderState.effectiveMode === 'software') {
     app.commandLine.appendSwitch('disable-accelerated-video-decode')
+  }
+  const presentation = applyWindowsPresentationSwitches(app.commandLine, {
+    platform: process.platform,
+    hardwareAccelerationDisabled,
+    directComposition: decoderState.effectiveDirectComposition ?? 'auto',
+  })
+  if (process.platform === 'win32') {
+    crashLogger.info('presentation-configured', {
+      decoderMode: decoderState.effectiveMode,
+      directComposition: decoderState.effectiveDirectComposition ?? 'auto',
+      videoOverlaysDisabled: presentation.videoOverlaysDisabled,
+      directCompositionDisabled: presentation.directCompositionDisabled,
+      appliedSwitches: presentation.appliedSwitches,
+    })
   }
 }
 let window: BrowserWindow | null = null

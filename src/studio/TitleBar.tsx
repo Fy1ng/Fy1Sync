@@ -26,19 +26,37 @@ export function TitleBar({ detail }: { detail?: string }): React.ReactNode {
   const mac = isMacOS()
   const [available, setAvailable] = useState<boolean | null>(null)
   const [state, setState] = useRemembered<WindowState>('window-state', INITIAL)
+  const [htmlFullscreen, setHtmlFullscreen] = useState(() => Boolean(document.fullscreenElement))
 
   useEffect(() => {
     let live = true
-    const off = apiClient.subscribeWindowState((next) => { if (live) setState(next) })
+    const applyState = (next: WindowState): void => {
+      if (!live) return
+      setState((previous) =>
+        previous.maximized === next.maximized
+        && previous.fullscreen === next.fullscreen
+        && previous.focused === next.focused
+          ? previous
+          : next,
+      )
+    }
+    const off = apiClient.subscribeWindowState(applyState)
+    const syncHtmlFullscreen = (): void => { if (live) setHtmlFullscreen(Boolean(document.fullscreenElement)) }
+    document.addEventListener('fullscreenchange', syncHtmlFullscreen)
+    syncHtmlFullscreen()
     void apiClient.getWindowState().then((result) => {
       if (!live) return
       setAvailable(result.ok)
-      if (result.ok) setState(result.value)
+      if (result.ok) applyState(result.value)
     })
-    return () => { live = false; off() }
+    return () => {
+      live = false
+      document.removeEventListener('fullscreenchange', syncHtmlFullscreen)
+      off()
+    }
   }, [])
 
-  const drawn = available === true && !state.fullscreen
+  const drawn = available === true && !state.fullscreen && !htmlFullscreen
   useEffect(() => {
     document.documentElement.dataset.titlebar = drawn ? 'custom' : 'native'
   }, [drawn])

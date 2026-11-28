@@ -105,7 +105,12 @@ describe('native window controls', () => {
 })
 
 describe('window state delivery and lifetime', () => {
-  const events = ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'focus', 'blur'] as const
+  const events = [
+    'maximize', 'unmaximize',
+    'enter-full-screen', 'leave-full-screen',
+    'enter-html-full-screen', 'leave-html-full-screen',
+    'focus', 'blur',
+  ] as const
 
   it.each(events)('publishes fresh native state to only the owning contents on %s', event => {
     const f = fixture()
@@ -117,6 +122,26 @@ describe('window state delivery and lifetime', () => {
       maximized: true, fullscreen: true, focused: false,
     })
     expect(other.contents.send).not.toHaveBeenCalled()
+    release()
+  })
+
+  it('continues delivering valid transitions after an untrusted navigation hides an intermediate state change', () => {
+    const f = fixture()
+    const release = subscribeWindowState(f.win)
+    f.native.emit('unmaximize')
+    expect(f.contents.send).toHaveBeenCalledTimes(1)
+    // Document temporarily navigates away while window maximizes; next app document restores and unmaximizes.
+    f.contents.mainFrame.url = 'about:blank'
+    f.state.maximized = true
+    f.native.emit('maximize')
+    expect(f.contents.send).toHaveBeenCalledTimes(1)
+    f.contents.mainFrame.url = 'app://app/'
+    f.state.maximized = false
+    f.native.emit('unmaximize')
+    expect(f.contents.send).toHaveBeenCalledTimes(2)
+    expect(f.contents.send).toHaveBeenLastCalledWith('stream-syncer:window-state', {
+      maximized: false, fullscreen: false, focused: true,
+    })
     release()
   })
 

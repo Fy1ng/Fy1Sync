@@ -63,6 +63,16 @@ html[data-titlebar='custom'] .studio {
   --sheet-top: var(--titlebar-h);
 }
 
+/* Clear the 32px strip offset immediately during HTML fullscreen before IPC state arrives. */
+html[data-titlebar='custom'] .studio:fullscreen {
+  top: 0;
+  --sheet-top: 0px;
+}
+
+html:has(:fullscreen) .titlebar {
+  display: none;
+}
+
 .titlebar[data-focused='false'] :is(.titlebar-name, .titlebar-mark, .titlebar-btn) {
   opacity: 0.5;
 }

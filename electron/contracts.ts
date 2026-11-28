@@ -9,7 +9,7 @@ import type { DirectStreamOptions } from '../src/core/directStream'
 import type { SourceRole } from '../src/core/types'
 import type { BufferState } from './bufferManager'
 import type { LoginPlatform, LoginResult, LoginStatus } from './login'
-import type { DecoderMode, DecoderPreferenceState } from './decoderPreferences'
+import type { DecoderPreferenceState, DecoderPreferenceUpdate } from './decoderPreferences'
 import type { ToolsStatus } from './toolsService'
 import type { AcquisitionDiagnosticReport } from './diagnosticContracts'
 import type { DouyuAccountsSnapshot, DouyuMessageInput, DouyuMessageOutcome, DouyuMessageSchedule, DouyuTasksSnapshot, DouyuTaskKind, DouyuTaskPolicy } from '../server/douyu/types'
@@ -58,7 +58,7 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   getNetworkPreferences: { args: undefined; result: NetworkPreferenceState }
   setNetworkPreferences: { args: { domesticRouting: DomesticRouting; media?: MediaNetworkOptions }; result: NetworkPreferenceState }
   getDecoderPreferences: { args: undefined; result: DecoderPreferenceState }
-  setDecoderPreferences: { args: { mode: DecoderMode }; result: DecoderPreferenceState }
+  setDecoderPreferences: { args: DecoderPreferenceUpdate; result: DecoderPreferenceState }
   resolve: { args: { input: string; platform?: string; role?: SourceRole; quality?: string; preferAdaptive?: boolean; direct?: DirectStreamOptions }; result: ResolveResult }
   switchQuality: { args: { role: SourceRole; quality: string }; result: ResolveResult }
   stopBuffer: { args: { role: SourceRole }; result: { ok: true } }

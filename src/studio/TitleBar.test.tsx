@@ -40,4 +40,24 @@ describe('desktop title bar', () => {
     expect(screen.getByRole('button', { name: '最大化' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '关闭' })).toBeInTheDocument()
   })
+
+  it('hides synchronously on HTML fullscreenchange before native window state arrives', async () => {
+    fixture('win32')
+    const { container } = render(<TitleBar />)
+    await screen.findByText('Fy1Sync')
+    await waitFor(() => expect(document.documentElement.dataset.titlebar).toBe('custom'))
+    let fullscreenElement: Element | null = document.body
+    Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => fullscreenElement })
+    try {
+      act(() => { document.dispatchEvent(new Event('fullscreenchange')) })
+      expect(container.querySelector('.titlebar')).toBeNull()
+      expect(document.documentElement.dataset.titlebar).toBe('native')
+      fullscreenElement = null
+      act(() => { document.dispatchEvent(new Event('fullscreenchange')) })
+      expect(container.querySelector('.titlebar')).not.toBeNull()
+      expect(document.documentElement.dataset.titlebar).toBe('custom')
+    } finally {
+      Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: null })
+    }
+  })
 })
