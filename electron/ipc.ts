@@ -237,6 +237,13 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     }
     try {
       const result = await service.invoke(method, args, Object.freeze({ senderId: owner.contents.id }))
+      if (method === 'setNetworkPreferences' && result.ok) {
+        for (const window of windows.values()) {
+          if (window !== owner && isPrimary(window)) {
+            send(window, 'stream-syncer:features', { topic: 'network-preferences-changed', data: null })
+          }
+        }
+      }
       return current() ? result : denied()
     } catch (error) { return { ok: false, code: 'internal-error', message: '本地服务无法完成此操作', detail: diagnosticDetails(error) } }
   })

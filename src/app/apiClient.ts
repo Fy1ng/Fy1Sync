@@ -8,8 +8,6 @@ import type { BufferState } from '../../electron/bufferManager'
 import type { LoginPlatform } from '../../electron/login'
 import type { DecoderMode } from '../../electron/decoderPreferences'
 import type { DouyuAccountsSnapshot, DouyuTaskPolicy, DouyuTasksSnapshot } from '../../server/douyu/types'
-import type { DomesticRouting } from '../../server/networkPolicy'
-import type { MediaNetworkOptions } from '../../server/mediaNetworkOptions'
 import type { FeatureMethod, FeatureMethods, FeatureEvent } from '../../electron/featureContracts'
 import type { EmbeddedLoginState, EmbeddedLoginViewport } from '../../electron/embeddedLoginContracts'
 import { DOUYIN_LOGIN_CHANGED_EVENT } from '../core/douyinMessage'
@@ -173,8 +171,8 @@ export class ApiClient {
     try { return this.bridge().subscribeDouyuAccounts?.(listener) ?? (() => {}) } catch { return () => {} }
   }
   getNetworkPreferences() { return this.request('getNetworkPreferences', undefined) }
-  setNetworkPreferences(domesticRouting: DomesticRouting, media?: MediaNetworkOptions) {
-    return this.request('setNetworkPreferences', { domesticRouting, ...(media ? { media } : {}) })
+  setNetworkPreferences(input: DesktopMethods['setNetworkPreferences']['args']) {
+    return this.request('setNetworkPreferences', input)
   }
   subscribeDouyuTasks(listener: (state: DouyuTasksSnapshot) => void): () => void {
     try { return this.bridge().subscribeDouyuTasks?.(listener) ?? (() => {}) } catch { return () => {} }

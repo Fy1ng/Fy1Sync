@@ -6,7 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { _electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { APP_ORIGIN, visibleE2eWindows } from './electron'
-import { FIXTURES, fixturesReady, invoke } from './helpers'
+import { FIXTURES, fixturesReady, invoke, openSettings } from './helpers'
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url))
 const testDataRoot = process.env.STREAM_SYNC_E2E_DATA_ROOT || path.join(projectRoot, 'e2e', '.data')
@@ -160,6 +160,37 @@ test.describe('双窗口分离（开始菜单 + 播放画面）', () => {
       const restartedMenu = await restartedMenuPromise
       await restartedMenu.waitForURL(APP_ORIGIN + '/start', { timeout: 20_000 })
       expect(await windowPaths(application)).toEqual(['/player', '/start'])
+    } finally {
+      await running.close()
+    }
+  })
+
+  test('两窗同时编辑网络设置，各自保存后保留双方改动', async () => {
+    const running = await launchSplitApp()
+    try {
+      const { application, startPage } = running
+      const playerPromise = application.waitForEvent('window')
+      await startPage.getByRole('button', { name: '打开播放窗口', exact: true }).click()
+      const playerPage = await playerPromise
+      await playerPage.waitForURL(APP_ORIGIN + '/player')
+      await startPage.getByRole('button', { name: '设置', exact: true }).click()
+      const start = startPage.getByRole('dialog', { name: '设置', exact: true })
+      await start.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '网络', exact: true }).click()
+      const player = await openSettings(playerPage, '网络')
+      const routing = { name: '取流连接方式' }
+      const origin = 'https://media.invalid'
+      await start.getByRole('combobox', routing).selectOption('system')
+      const playerSource = player.getByRole('textbox', { name: '来源地址' })
+      await playerSource.fill(origin)
+
+      await start.getByRole('button', { name: '保存取流网络设置' }).click()
+      await expect(player.getByRole('combobox', routing)).toHaveValue('system')
+      await expect(playerSource).toHaveValue(origin)
+      await player.getByRole('button', { name: '保存取流网络设置' }).click()
+      await expect(start.getByRole('button', { name: `编辑来源 ${origin}` })).toBeVisible()
+      expect(await invoke(startPage, 'getNetworkPreferences', undefined)).toMatchObject({
+        ok: true, value: { media: { routing: 'system', sourceRules: [{ origin }] } },
+      })
     } finally {
       await running.close()
     }

@@ -3,9 +3,19 @@ import { mkdir, open, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { DomesticRouting, NetworkPolicy, ProxySummary } from '../server/networkPolicy'
-import { DEFAULT_MEDIA_NETWORK, validMediaNetwork, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
+import { applySourceRuleChanges, DEFAULT_MEDIA_NETWORK, validMediaNetwork, type MediaNetworkOptions, type MediaSourceRuleChanges } from '../server/mediaNetworkOptions'
 export interface NetworkPreferenceState { domesticRouting: DomesticRouting; systemProxy: ProxySummary; media?: MediaNetworkOptions }
-export interface NetworkPreferencesService { get(): Promise<NetworkPreferenceState>; set(mode: DomesticRouting, media?: MediaNetworkOptions): Promise<NetworkPreferenceState> }
+export interface NetworkPreferencePatch {
+  domesticRouting?: DomesticRouting
+  media?: Partial<Omit<MediaNetworkOptions, 'sourceRules'>>
+  sourceRules?: MediaSourceRuleChanges
+}
+export interface NetworkPreferencesService {
+  get(): Promise<NetworkPreferenceState>
+  set(mode: DomesticRouting, media?: MediaNetworkOptions): Promise<NetworkPreferenceState>
+  patch(changes: NetworkPreferencePatch): Promise<NetworkPreferenceState>
+}
+export class InvalidNetworkPreferencePatch extends Error {}
 export function isDomesticRouting(value: unknown): value is DomesticRouting { return value === 'direct' || value === 'system' }
 export class NetworkPreferences implements NetworkPreferencesService {
   onChanged?: () => void
@@ -48,8 +58,21 @@ export class NetworkPreferences implements NetworkPreferencesService {
     if (!isDomesticRouting(mode)) return Promise.reject(new Error('Invalid domestic routing'))
     if (media !== undefined && !validMediaNetwork(media)) return Promise.reject(new Error('Invalid media network options'))
     const requestedMedia = media === undefined ? undefined : structuredClone({ ...DEFAULT_MEDIA_NETWORK, ...media })
+    return this.write(() => ({ mode, media: requestedMedia ?? this.media }))
+  }
+  patch(changes: NetworkPreferencePatch): Promise<NetworkPreferenceState> {
+    const requested = structuredClone(changes)
+    return this.write(() => {
+      const mode = requested.domesticRouting ?? this.mode
+      const media = { ...this.media, ...requested.media }
+      if (requested.sourceRules) media.sourceRules = applySourceRuleChanges(media.sourceRules ?? [], requested.sourceRules)
+      if (!isDomesticRouting(mode) || !validMediaNetwork(media)) throw new InvalidNetworkPreferencePatch('Invalid network preferences')
+      return { mode, media }
+    })
+  }
+  private write(next: () => { mode: DomesticRouting; media: MediaNetworkOptions }): Promise<NetworkPreferenceState> {
     const work = this.writes.then(async () => {
-      const nextMedia = requestedMedia ?? this.media
+      const { mode, media: nextMedia } = next()
       await mkdir(this.directory, { recursive: true })
       const temporary = join(this.directory, `.network-preferences-${randomUUID()}.tmp`)
       const handle = await open(temporary, 'wx', 0o600)
