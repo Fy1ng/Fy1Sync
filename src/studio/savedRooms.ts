@@ -9,7 +9,7 @@ import { apiClient } from '../app/apiClient'
 import type { SavedRoom } from '../../electron/featureContracts'
 import type { MediaDescriptor, SourceRole } from '../core/types'
 import { sourceTitle } from './sources'
-import { savedRoomKey } from '../core/savedRoomIdentity'
+import { savedRoomCanonicalKey, savedRoomKey } from '../core/savedRoomIdentity'
 import { displayError } from '../core/errorDetails'
 
 export type { SavedRoom }
@@ -77,7 +77,7 @@ export function savedFor(list: readonly SavedRoom[] | null, role: SourceRole, de
   if (!list || !descriptor) return null
   const key = savedRoomKey(descriptor.platform ?? '', descriptor.input)
   return list.find(room => room.role === role && room.platform === descriptor.platform
-    && (savedRoomKey(room.platform, room.input) === key || (room.metadata && savedRoomKey(room.platform, room.metadata.url) === key))) ?? null
+    && (savedRoomKey(room.platform, room.input) === key || savedRoomCanonicalKey(room) === key)) ?? null
 }
 
 export async function saveRoom(role: SourceRole, descriptor: MediaDescriptor): Promise<string | null> {

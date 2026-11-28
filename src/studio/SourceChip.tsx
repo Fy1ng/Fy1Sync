@@ -19,6 +19,7 @@ import { LoginOffer, PLATFORM_LABEL, ROLE_LABEL, SourceIssue, parseDanmakuRoomIn
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { danmakuRoom } from '../../server/danmaku/types'
 import { canSave, removeSavedRoom, saveRoom, savedFor, useSavedRooms, useSavedRoomsState, type SavedRoom } from './savedRooms'
+import { savedRoomTarget } from '../core/savedRoomIdentity'
 import { RoomSummary } from './favorites/Favorites'
 import { ReadError } from './ReadError'
 
@@ -127,10 +128,11 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
         const directOptions = room.platform === 'direct'
           ? { ...(room.label ? { label: room.label } : {}), ...(room.headers ? { headers: room.headers } : {}) }
           : undefined
-        setInput(room.input)
+        const target = room.platform === 'youtube' ? savedRoomTarget(room) : room.input
+        setInput(target)
         if (platform) setRoomPlatform(platform)
         if (directOptions) setDirectDraft(draftFromDirectOptions(directOptions))
-        void loader.loadInput(role, room.input, platform, ...(hasDirectOptions(directOptions) ? [directOptions] : []))
+        void loader.loadInput(role, target, platform, ...(hasDirectOptions(directOptions) ? [directOptions] : []))
           .then((ok) => { if (ok) onDone() })
       }} />
       {role === 'official' && onSchedule && (
@@ -299,7 +301,7 @@ function SavedList({ role, onPick }: { role: SourceRole; onPick: (room: SavedRoo
       <span className="muted">收藏</span>
       <ul className="saved-list">
         {rooms.map((room) => {
-          const playing = current?.platform === room.platform && current?.input === room.input
+          const playing = current?.platform === room.platform && (current.input === room.input || savedFor([room], role, current) !== null)
           return (
             <li key={room.id}>
               <button type="button" className="saved-room" disabled={playing || loader.state[role].busy}

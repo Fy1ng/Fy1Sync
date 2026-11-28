@@ -1,6 +1,6 @@
 import type { SavedRoom, SavedRoomMetadata } from './featureContracts'
 import { SavedRoomsError, type SavedRoomsStore } from './savedRooms'
-import { savedRoomKey } from '../src/core/savedRoomIdentity'
+import { savedRoomCanonicalKey } from '../src/core/savedRoomIdentity'
 
 export type RoomMetadataCollector = (room: SavedRoom, signal: AbortSignal) => Promise<SavedRoomMetadata>
 const INTERVAL = 60_000
@@ -59,7 +59,7 @@ export class SavedRoomsMonitor {
     this.pending.clear()
   }
 
-  private key(room: SavedRoom): string { return savedRoomKey(room.platform, room.metadata?.url ?? room.input) }
+  private key(room: SavedRoom): string { return savedRoomCanonicalKey(room) }
   private now(): number { return (this.options.now ?? Date.now)() }
 
   private enqueue(key: string, room: SavedRoom): Promise<void> {
