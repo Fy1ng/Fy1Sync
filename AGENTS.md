@@ -5,6 +5,7 @@
 - 回复、文档、界面文案用中文；代码注释、标识符用英文。见 `CLAUDE.md`。
 - 文档目录为 `docs/`，交接文档在 `.local-handoff/`。
 - 测试数据只用临时目录和 `e2e/.data`。不读写、复制或迁移真实的 `%APPDATA%\Stream Syncer` / `%APPDATA%\Fy1Sync`。
+- 启动人工验证或联调的桌面测试实例时，必须同时传入隔离的 `STREAM_SYNC_USER_DATA_DIR` 与 `STREAM_SYNC_WINDOW_TAG`（例如 `测试 · <特性名>`），使自绘标题栏与系统窗口标题可一眼区分测试项目。
 - 不做真实账号写操作：发送弹幕、赠礼、签到、禁言、续牌等。
 - 远程默认只推 `main`.
 - 每次发布新版本前，先核查内置第三方工具（如 `yt-dlp`、`bgutil-ytdlp-pot-provider`、`FFmpeg` 等锁在 `packaging/tools*-lock.json` 与 `packaging/ffmpeg/build-lock.json` 中的工具）是否为上游最新稳定版；若不是，先更新锁文件、重新准备并校验工具后再打包发布。

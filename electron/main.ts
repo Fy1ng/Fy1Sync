@@ -893,6 +893,8 @@ async function start(): Promise<void> {
     } : undefined,
     esportsResolve: offlineE2e ? async () => ['93.184.216.34'] : undefined,
     ffmpegPath: () => locateTool('ffmpeg', toolSettings, process.env, toolContext),
+    ffprobePath: () => locateTool('ffprobe', toolSettings, process.env, toolContext),
+    buffer,
     validatePng: bytes => { const value = nativeImage.createFromBuffer(bytes); return !value.isEmpty() },
     chooseCaptureDestination: async kind => {
       const scope = senderContext.getStore()
@@ -1354,6 +1356,7 @@ async function start(): Promise<void> {
     cleanupPlayback: async () => {
       try { backend?.pip.close() } catch { /* Ignore close errors. */ }
       await Promise.allSettled([
+        backend?.stopCasting(),
         backend?.streams.closeAll(),
         backend?.capture.cancelAll().then(cancelled => {
           if (cancelled && backend) backend.api.publish({ topic: 'capture', data: backend.capture.state() })

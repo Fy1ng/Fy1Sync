@@ -33,6 +33,7 @@ import { usePlaybackHeartbeat } from './insights/RoomInsights'
 import { Intake } from './Intake'
 import { Icon, popoverTrigger } from './kit'
 import { PipButton } from './PipButton'
+import { CastButton } from './CastButton'
 import { clearPreviewWindow, loadPreviewWindow, PreviewPip } from './PreviewPip'
 import type { RecordsTab } from './records/DanmakuRecords'
 import { ScheduleSheet } from './schedule/ScheduleSheet'
@@ -409,6 +410,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
                 <CameraButton camera={camera} onFrame={() => setFraming(true)} upscale={cameraUpscale} stageRef={primary} safeInsets={chromeInsets} />
                 <CaptureControls source={() => session.engine.element(session.snapshot.mainRole)} />
                 <PipButton />
+                <CastButton />
                 <DanmakuSwitch onTune={() => setTuning((open) => !open)} />
                 <button type="button" className="icon-btn" onClick={fullscreen.toggle} aria-pressed={fullscreen.active}
                   aria-label={fullscreen.active ? '退出全屏' : '全屏'} title={shortcutTitle(fullscreen.active ? '退出全屏' : '全屏', snapshot.settings.shortcuts.toggleFullscreen, snapshot.settings.shortcutsEnabled)}>

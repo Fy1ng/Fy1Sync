@@ -56,6 +56,15 @@ export interface BufferManagerOptions {
   adaptiveTransport?: typeof adaptiveTransport
 }
 export interface HlsSegment { uri: string; duration: number; programDateTime?: string; discontinuity?: boolean; init?: string }
+export interface BufferSegmentSnapshot extends HlsSegment { sequence: number }
+export interface BufferRoleSnapshot {
+  role: Role
+  generation: string
+  directory: string
+  segments: readonly BufferSegmentSnapshot[]
+  nextSequence: number
+  removedDiscontinuities: number
+}
 interface Segment extends HlsSegment { sequence: number; commercialBreak?: boolean }
 interface Run {
   id: number; child?: BufferChild; exited: boolean; finishing: boolean; lastSequence: number
@@ -88,6 +97,7 @@ export class BufferManager {
   private readonly route: BufferRoute
   private readonly roles = new Map<Role, RoleSession>()
   private readonly listeners = new Set<(state: BufferState) => void>()
+  private readonly snapshotListeners = new Set<(role: Role, snapshot: BufferRoleSnapshot | null) => void>()
   private readonly kills = new WeakMap<BufferChild, Promise<void>>()
   private readonly states = new Map<Role, BufferState>()
   private readonly transitions = new Map<Role, Promise<unknown>>()
@@ -170,6 +180,7 @@ export class BufferManager {
       this.route.clear()
       await rm(this.sessionRoot, { recursive: true, force: true })
       this.listeners.clear()
+      this.snapshotListeners.clear()
     })()
     return this.disposal
   }
@@ -177,6 +188,26 @@ export class BufferManager {
     this.listeners.add(listener)
     for (const state of this.states.values()) { try { listener({ ...state }) } catch { /* Observers cannot stop buffering. */ } }
     return () => { this.listeners.delete(listener) }
+  }
+  snapshot(role: Role): BufferRoleSnapshot | null {
+    assertRole(role)
+    const session = this.roles.get(role)
+    if (!session || session.cancelled) return null
+    return {
+      role: session.role,
+      generation: session.generation,
+      directory: session.directory,
+      segments: session.segments.map(({ commercialBreak: _commercialBreak, ...segment }) => ({ ...segment })),
+      nextSequence: session.nextSequence,
+      removedDiscontinuities: session.removedDiscontinuities,
+    }
+  }
+  subscribeSnapshots(listener: (role: Role, snapshot: BufferRoleSnapshot | null) => void): () => void {
+    this.snapshotListeners.add(listener)
+    for (const role of this.roles.keys()) {
+      try { listener(role, this.snapshot(role)) } catch { /* Isolate snapshot observers. */ }
+    }
+    return () => { this.snapshotListeners.delete(listener) }
   }
   handle(request: Request): Promise<Response> { return this.route.handle(request) }
 
@@ -212,10 +243,16 @@ export class BufferManager {
   private cancel(session: RoleSession): void {
     session.cancelled = true
     this.route.deactivate(session.role)
+    this.notifySnapshot(session.role, null)
     if (session.retry !== undefined) this.clock.clearTimeout(session.retry)
     if (session.run?.poll !== undefined) this.clock.clearTimeout(session.run.poll)
     session.run?.abort?.abort()
     session.run?.transport?.close()
+  }
+  private notifySnapshot(role: Role, snapshot: BufferRoleSnapshot | null): void {
+    for (const listener of this.snapshotListeners) {
+      try { listener(role, snapshot) } catch { /* Isolate snapshot observers. */ }
+    }
   }
 
   private async launch(session: RoleSession): Promise<void> {
@@ -428,6 +465,7 @@ export class BufferManager {
     for (let attempt = 0; this.current(session); attempt++) {
       try {
         await rename(temporary, path.join(session.directory, 'index.m3u8'))
+        this.notifySnapshot(session.role, this.snapshot(session.role))
         return
       } catch (error) {
         // Windows playlist readers briefly block replacement. Keep the complete old

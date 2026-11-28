@@ -36,6 +36,7 @@ export function TitleBar({ detail }: { detail?: string }): React.ReactNode {
         previous.maximized === next.maximized
         && previous.fullscreen === next.fullscreen
         && previous.focused === next.focused
+        && previous.titleTag === next.titleTag
           ? previous
           : next,
       )

@@ -23,8 +23,16 @@ export interface MediaError {
   detail?: ErrorDetails
 }
 
+export interface PlayingFragment {
+  sn: number
+  start: number
+  duration: number
+  cc: number
+}
+
 export interface AttachHandlers {
   onPlayingContinuity?: (cc: number) => void
+  onPlayingFragment?: (fragment: PlayingFragment) => void
   onPlaylist?: (start: number | null, end: number | null) => void
   onFragment?: (phase: 'loading' | 'loaded' | 'buffered', elapsedMs: number, start: number, end: number, loadMs: number | null) => void
   onDiagnosticError?: (type: string, details: string) => void
@@ -261,7 +269,23 @@ export async function attachMedia(
     handlers.onPlaylist?.(first?.start ?? null, last ? last.start + last.duration : null)
   })
   hls.on(Hls.Events.FRAG_CHANGED, (_event, data) => {
-    if (owner.current() && Number.isFinite(data.frag.cc)) handlers.onPlayingContinuity?.(data.frag.cc)
+    if (!owner.current()) return
+    if (Number.isFinite(data.frag.cc)) handlers.onPlayingContinuity?.(data.frag.cc)
+    if (
+      typeof data.frag.sn === 'number'
+      && Number.isFinite(data.frag.sn)
+      && Number.isFinite(data.frag.start)
+      && Number.isFinite(data.frag.duration)
+      && data.frag.duration > 0
+      && Number.isFinite(data.frag.cc)
+    ) {
+      handlers.onPlayingFragment?.({
+        sn: data.frag.sn,
+        start: data.frag.start,
+        duration: data.frag.duration,
+        cc: data.frag.cc,
+      })
+    }
   })
   hls.on(Hls.Events.LEVEL_SWITCHING, () => {
     if (owner.current()) handlers.onLevelSwitching?.()
