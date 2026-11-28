@@ -197,4 +197,44 @@ describe('actual playback heartbeat accounting', () => {
     const result = await f.service.refreshRoom('100', new AbortController().signal)
     expect(result).toMatchObject({ broadcastSeconds: 120, localWatchSeconds: 0 })
   })
+
+  it('evicts inactive old rooms instead of throwing once MAX_ROOMS is exceeded', () => {
+    const f = setup()
+    f.service.connection('1', 'connected')
+    for (let room = 2; room <= 64; room++) f.service.snapshot(String(room))
+    expect(() => f.service.snapshot('65')).not.toThrow()
+    // Connected room 1 remains tracked while inactive room 2 was evicted.
+    expect(f.service.snapshot('1').connected).toBe(true)
+    expect(f.service.snapshot('65').room).toBe('65')
+  })
+
+  it('preserves non-replay watch state and emits live notifications for rss signals omitting ivl', async () => {
+    const f = setup()
+    f.service.setNotifications(true)
+    f.info.live = true; f.info.replay = false; f.info.startedAt = NOW - 60_000
+    await f.service.refreshRoom('100', new AbortController().signal)
+    // Keepalive rss without ivl must not clear replay=false or startedAt.
+    f.service.signal({ kind: 'live', room: '100', live: true, replay: null, receivedAt: NOW })
+    expect(f.service.snapshot('100')).toMatchObject({ live: true, replay: false, broadcastSeconds: 60 })
+    // Offline -> live rss without ivl must set replay=false and emit live notification.
+    f.advance(1_000)
+    f.service.signal({ kind: 'live', room: '100', live: false, replay: null, receivedAt: f.now() })
+    f.advance(1_000)
+    f.service.signal({ kind: 'live', room: '100', live: true, replay: null, receivedAt: f.now() })
+    expect(f.service.snapshot('100')).toMatchObject({ live: true, replay: false })
+    expect(f.notification).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['verification-required', 'login-required'] as const)('circuit-breaks follow monitor polling on %s', async code => {
+    const f = setup()
+    const events: unknown[] = []
+    f.service.subscribe(event => events.push(event))
+    f.gateway.readFollowedRooms.mockRejectedValue(Object.assign(new Error('auth/captcha'), { code }))
+    f.service.startFollowMonitor('a')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.service.notificationState().followedAccountId).toBeNull()
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(f.gateway.readFollowedRooms).toHaveBeenCalledTimes(1)
+    expect(events).toEqual([expect.objectContaining({ type: 'monitor-error', accountId: 'a' })])
+  })
 })

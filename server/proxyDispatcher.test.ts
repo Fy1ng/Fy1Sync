@@ -11,6 +11,7 @@ import {
   createProxyDispatcher,
   isProxyConnectFailure,
   markProxyConnectFailure,
+  parseIPv6,
 } from './proxyDispatcher'
 import { TEST_TLS_CERT, TEST_TLS_KEY } from './networkTls.testFixture'
 
@@ -368,5 +369,36 @@ describe('proxy dispatcher transport', () => {
       const delays = setTimeoutSpy.mock.calls.map(call => call[1])
       expect(delays).toContain(DEFAULT_CONNECT_TIMEOUT_MS + 100)
     } finally { setTimeoutSpy.mockRestore() }
+  })
+
+  it('parses IPv6 literals with adjacent :: embedded IPv4 and %zone identifiers without byte corruption', () => {
+    expect(parseIPv6('::192.168.1.1').toString('hex')).toBe('000000000000000000000000c0a80101')
+    expect(parseIPv6('::ffff:192.168.1.1').toString('hex')).toBe('00000000000000000000ffffc0a80101')
+    expect(parseIPv6('64:ff9b::192.168.1.1').toString('hex')).toBe('0064ff9b0000000000000000c0a80101')
+    expect(parseIPv6('fe80::1%eth0').toString('hex')).toBe('fe800000000000000000000000000001')
+    expect(parseIPv6('fe80::%eth0').toString('hex')).toBe('fe800000000000000000000000000000')
+    expect(parseIPv6('[::ffff:192.168.1.1%eth0]').toString('hex')).toBe('00000000000000000000ffffc0a80101')
+    expect(() => parseIPv6('1::2::3')).toThrow()
+    expect(() => parseIPv6('not-an-ipv6')).toThrow()
+  })
+
+  it('does not emit Node DEP0123 when connecting over TLS to an IP-literal proxy or SOCKS5 target', async () => {
+    const warnings: string[] = []
+    const onWarning = (warning: Error & { code?: string }) => {
+      if (warning.code) warnings.push(warning.code)
+    }
+    process.on('warning', onWarning)
+    try {
+      const target = createHttpsServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (_req, res) => res.end('tls-ip-ok'))
+      target.on('tlsClientError', () => {})
+      const targetListener = await listen(target)
+      const socksProxy = await socks({ targetPort: targetListener.port })
+      const socksRoute = createProxyDispatcher({ kind: 'socks5', proxyUrl: socksProxy.url }, 1000, 1, { verifyTls: false })
+      owned.push(socksRoute)
+      expect(await (await undiciFetch(`https://127.0.0.1:${targetListener.port}/`, { dispatcher: socksRoute })).text()).toBe('tls-ip-ok')
+      expect(warnings).not.toContain('DEP0123')
+    } finally {
+      process.off('warning', onWarning)
+    }
   })
 })

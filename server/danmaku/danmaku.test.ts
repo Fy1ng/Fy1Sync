@@ -636,6 +636,44 @@ describe('DouyuDanmakuClient', () => {
     harness.socket.fire('message', { data: frame.subarray(9) })
     expect(harness.messages).toHaveLength(0)
   })
+
+  it('does not schedule a zombie reconnect when close() is called synchronously inside onState', () => {
+    const sockets: Array<ReturnType<typeof fakeSocket>> = []
+    const timers = fakeTimers()
+    const states: string[] = []
+    const client = new DouyuDanmakuClient(
+      '1',
+      {
+        onMessage: () => {},
+        onState: state => {
+          states.push(state)
+          if (state === 'reconnecting') client.close()
+        },
+      },
+      {
+        createSocket: () => { const s = fakeSocket(); sockets.push(s); return s },
+        setTimer: timers.setTimer,
+        clearTimer: timers.clearTimer,
+      },
+    )
+    client.connect()
+    sockets[0]!.fire('open')
+    sockets[0]!.fire('close', {})
+    expect(client.state).toBe('closed')
+    expect(timers.size).toBe(0)
+    expect(states).toEqual(['connecting', 'reconnecting', 'closed'])
+  })
+
+  it('triggers reconnect instead of stalling permanently on a corrupted or oversized frame header', () => {
+    const harness = setup()
+    harness.client.connect()
+    harness.socket.fire('open')
+    const badHeader = Buffer.alloc(12)
+    badHeader.writeUInt32LE(2_000_000, 0)
+    badHeader.writeUInt32LE(2_000_000, 4)
+    harness.socket.fire('message', { data: badHeader })
+    expect(harness.client.state).toBe('reconnecting')
+  })
 })
 
 describe('DanmakuRelay', () => {

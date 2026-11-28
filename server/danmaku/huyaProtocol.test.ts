@@ -119,13 +119,29 @@ describe('Huya TARS receive-only protocol', () => {
     expect(decodeHuyaFrame(data, room.room, 0)).toMatchObject({ malformed: true, messages: [], signals: [] })
   })
 
-  it('drops all partial batch output if a known item is malformed', () => {
+  it('isolates a malformed batch item while preserving valid sibling messages and signals', () => {
     const data = frame('batch')
     const corrupted = Buffer.from(data)
     // Change the final unknown URI 9999 to known chat 1400, leaving its invalid body.
     const position = corrupted.lastIndexOf(Buffer.from('01270f', 'hex'))
     Buffer.from('010578', 'hex').copy(corrupted, position)
-    expect(decodeHuyaFrame(corrupted, room.room, 0)).toMatchObject({ malformed: true, messages: [], signals: [] })
+    const result = decodeHuyaFrame(corrupted, room.room, 0)
+    expect(result.malformed).toBe(false)
+    expect(result.messages.map(message => message.system)).toEqual([false, true])
+    expect(result.signals).toHaveLength(1)
+  })
+
+  it('accepts carriage returns in chat text without dropping the message', () => {
+    const chatBody = new HuyaTarsWriter()
+    chatBody.head(0, 10)
+    chatBody.string(2, 'tester')
+    chatBody.head(0, 11)
+    chatBody.string(3, 'line1\r\nline2')
+    const pushMsg = new HuyaTarsWriter()
+    pushMsg.int(1, 1400); pushMsg.bytes(2, chatBody.finish()); pushMsg.int(5, 777)
+    const result = decodeHuyaFrame(envelope(7, pushMsg.finish()), room.room, 1000)
+    expect(result.malformed).toBe(false)
+    expect(result.messages[0]?.text).toBe('line1\r\nline2')
   })
 
   it('terminates on deterministic malformed binary inputs', () => {

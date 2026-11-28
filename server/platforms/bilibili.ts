@@ -127,7 +127,9 @@ export async function resolveBilibili(
   }
 
   const requested = Number(params.get('qn'))
-  const renditions = hlsRenditions(payload, requested)
+  const lineAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
+    ? deps.lineAttempt : 0
+  const renditions = hlsRenditions(payload, requested, lineAttempt)
   const selected = renditions[0]
   if (!selected) {
     return failure(
@@ -142,9 +144,10 @@ export async function resolveBilibili(
     .map(item => [item.qn!, item.desc!.trim().slice(0, 64)]))
   const label = (qn: number) => descriptions.get(qn) ?? QUALITY_LABELS[qn] ?? '未知画质'
   const current = validQn(selected.codec.current_qn) ? selected.codec.current_qn : undefined
-  const available = [...new Set(renditions.flatMap(({ codec }) => [
-    ...(codec.accept_qn?.filter(validQn) ?? []), ...(validQn(codec.current_qn) ? [codec.current_qn] : []),
-  ]))].sort((a, b) => b - a)
+  const available = [...new Set([
+    ...renditions.flatMap(({ codec }) => codec.accept_qn?.filter(validQn) ?? []),
+    ...(current === undefined ? [] : [current]),
+  ])].sort((a, b) => b - a)
   const notes: string[] = []
   if (current !== undefined && current !== requested) {
     notes.push(`所选画质不可用，已切换为${label(current)}`)
@@ -164,7 +167,7 @@ export async function resolveBilibili(
       qualities: available.length ? available.map(qn => ({
         id: String(qn),
         label: label(qn),
-        ...(!cookie && current !== undefined && qn !== current ? { requiresLogin: true } : {}),
+        ...(!cookie && current !== undefined && current < requested && qn > current ? { requiresLogin: true } : {}),
       })) : undefined,
       quality: current === undefined ? undefined : String(current),
       notes,
@@ -172,22 +175,22 @@ export async function resolveBilibili(
   }
 }
 
-/** Match the actual quality across HLS formats before preferring fMP4 for seekability. */
-function hlsRenditions(payload: PlayInfoResponse, requested: number) {
+/** Match the actual quality across HLS formats and codecs, preferring AVC on ties and rotating CDN lines. */
+function hlsRenditions(payload: PlayInfoResponse, requested: number, lineAttempt = 0) {
   const streams = payload.data?.playurl_info?.playurl?.stream ?? []
   const candidates = streams.filter(stream => stream.protocol_name === 'http_hls').flatMap(stream =>
     (stream.format ?? []).filter(format => format.format_name === 'fmp4' || format.format_name === 'ts').flatMap(format =>
-      (format.codec ?? []).flatMap(codec => {
-        const info = codec.url_info?.find(item => item.host)
-        if (!codec.base_url || !info?.host) return []
+      (format.codec ?? []).filter(codec => codec.codec_name === 'avc' || codec.codec_name === 'hevc').flatMap(codec => {
+        const infos = (codec.url_info ?? []).filter(item => item.host)
+        if (!codec.base_url || infos.length === 0) return []
+        const info = infos[lineAttempt % infos.length]!
         return [{ url: `${info.host}${codec.base_url}${info.extra ?? ''}`, codec, format: format.format_name }]
       }),
     ),
   )
-  // Keep AVC compatibility across formats; HEVC remains a fallback when no AVC is available.
-  const codecName = candidates.some(item => item.codec.codec_name === 'avc') ? 'avc' : 'hevc'
-  return candidates.filter(item => item.codec.codec_name === codecName).sort((a, b) =>
+  return candidates.sort((a, b) =>
     Number(b.codec.current_qn === requested) - Number(a.codec.current_qn === requested)
+    || Number(b.codec.codec_name === 'avc') - Number(a.codec.codec_name === 'avc')
     || (validQn(b.codec.current_qn) ? b.codec.current_qn : 0) - (validQn(a.codec.current_qn) ? a.codec.current_qn : 0)
     || Number(b.format === 'fmp4') - Number(a.format === 'fmp4'),
   )

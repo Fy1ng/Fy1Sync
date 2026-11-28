@@ -55,8 +55,34 @@ export class DouyuInsightsService {
     this.check()
     if (!validDouyuRoom(room)) throw new Error('房间号无效')
     const existing = this.rooms.get(room)
-    if (existing) return existing
-    if (this.rooms.size >= MAX_ROOMS) throw new Error('已达到房间统计数量上限')
+    if (existing) {
+      // Refresh LRU insertion order so recently active rooms stay resident.
+      this.rooms.delete(room)
+      this.rooms.set(room, existing)
+      return existing
+    }
+    if (this.rooms.size >= MAX_ROOMS) {
+      let victim: string | undefined
+      for (const [key, candidate] of this.rooms) {
+        if (!candidate.value.connected && candidate.playback.size === 0 && !this.inFlight.has(key)) {
+          victim = key
+          break
+        }
+      }
+      if (victim === undefined) {
+        for (const key of this.rooms.keys()) {
+          if (!this.inFlight.has(key)) { victim = key; break }
+        }
+      }
+      victim ??= this.rooms.keys().next().value
+      if (victim !== undefined) {
+        const timer = this.changed.get(victim)
+        if (timer) clearTimeout(timer)
+        this.changed.delete(victim)
+        this.rooms.delete(victim)
+        this.notificationKeys.delete(victim)
+      }
+    }
     const now = this.now()
     const value: DouyuRoomInsights = {
       room, observedSince: now, checkedAt: now, connected: false, live: null, replay: null,
@@ -181,10 +207,17 @@ export class DouyuInsightsService {
     else {
       const previous = row.value.live === true && row.value.replay === false
       const wasKnown = row.value.live !== null
-      const current = event.live && event.replay === false
+      // Real Douyu rss packets often omit ivl on live transitions or keepalives:
+      // keep confirmed replay state while already live, and treat an offline->live rss without ivl as live.
+      const nextReplay = event.replay !== null
+        ? event.replay
+        : event.live
+          ? (row.value.live === true ? row.value.replay : false)
+          : false
+      const current = event.live && nextReplay === false
       if (row.value.live === true && !event.live && row.value.startedAt !== null) row.value.lastStartedAt = row.value.startedAt
-      if (row.value.live !== event.live || row.value.replay !== event.replay) row.value.startedAt = null
-      row.value.live = event.live; row.value.replay = event.replay; row.revision++
+      if (row.value.live !== event.live || row.value.replay !== nextReplay) row.value.startedAt = null
+      row.value.live = event.live; row.value.replay = nextReplay; row.revision++
       if (wasKnown && !previous && current) this.liveNotification(event.room, event.receivedAt, 'anonymous-rss')
     }
     this.notifyChanged(event.room)
@@ -272,7 +305,16 @@ export class DouyuInsightsService {
       if (this.monitor !== monitor || this.disposed || monitor.controller.signal.aborted) return
       this.observeFollowed(result, monitor)
     } catch (error) {
-      if (this.monitor === monitor && !this.disposed && !monitor.controller.signal.aborted) this.emit({ type: 'monitor-error', accountId: monitor.accountId, message: '关注开播状态读取失败，未生成新的开播提醒', detail: diagnosticDetails(error) })
+      if (this.monitor === monitor && !this.disposed && !monitor.controller.signal.aborted) {
+        const code = error instanceof Error ? Object.getOwnPropertyDescriptor(error, 'code')?.value : undefined
+        const circuitBreak = code === 'login-required' || code === 'verification-required'
+        if (circuitBreak) this.stopFollowMonitor()
+        this.emit({ type: 'monitor-error', accountId: monitor.accountId, message: circuitBreak
+          ? code === 'verification-required'
+            ? '斗鱼要求官方账号验证，关注监控已停止，请完成验证后手动恢复'
+            : '斗鱼登录状态已失效，关注监控已停止，请重新登录后恢复'
+          : '关注开播状态读取失败，未生成新的开播提醒', detail: diagnosticDetails(error) })
+      }
     } finally {
       if (this.monitor === monitor && !this.disposed && !monitor.controller.signal.aborted) {
         monitor.timer = setTimeout(() => { void this.poll(monitor) }, monitor.intervalMs)

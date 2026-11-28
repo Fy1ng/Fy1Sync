@@ -139,14 +139,14 @@ describe('ordinary media over real loopback HTTP', () => {
     let address = '127.0.0.1'
     const resolve = vi.fn(async () => [address])
     const media = registry({ resolve })
-    const url = media.register(`http://media-fixture.invalid:${first.port}/segment.ts`)
+    const url = media.register(`http://media-fixture.local:${first.port}/segment.ts`)
     expect((await readText(media, url)).body).toBe('first-address')
     await nextTurn()
     address = '127.0.0.2'
     expect((await readText(media, url)).body).toBe('second-address')
     expect(first.connections).toBe(1)
     expect(second.connections).toBe(1)
-    expect(resolve.mock.calls).toEqual([['media-fixture.invalid'], ['media-fixture.invalid']])
+    expect(resolve.mock.calls).toEqual([['media-fixture.local'], ['media-fixture.local']])
   })
 
   it('forwards actual byte ranges and HEAD without forwarding caller credentials', async () => {
@@ -214,7 +214,7 @@ describe('ordinary media over real loopback HTTP', () => {
       else response.writeHead(200, { 'content-type': 'video/mp2t' }).end('same-origin-allowed')
     })
     const media = registry({ resolve: async () => ['127.0.0.1'] })
-    const playlist = await readText(media, media.register(`http://public-name.invalid:${source.port}/index.m3u8`))
+    const playlist = await readText(media, media.register(`http://lan-name.local:${source.port}/index.m3u8`))
     const [allowed, blocked] = capabilities(playlist.body)
     expect((await readText(media, allowed!)).body).toBe('same-origin-allowed')
     const rejected = await readText(media, blocked!)
@@ -224,12 +224,22 @@ describe('ordinary media over real loopback HTTP', () => {
     expect(seen).toEqual(mode === 'segment' ? ['/index.m3u8', '/allowed.ts'] : ['/index.m3u8', '/allowed.ts', '/redirect.ts'])
   })
 
+  it('rejects a public hostname resolving to loopback on hop 0 instead of elevating localOrigin', async () => {
+    const received = vi.fn()
+    const source = await upstream((_incoming, response) => { received(); response.end('must-not-be-read') })
+    const media = registry({ resolve: async () => ['127.0.0.1'] })
+    const rejected = await readText(media, media.register(`http://public-name.invalid:${source.port}/index.m3u8`))
+    expect(rejected.response.status).toBe(403)
+    expect(JSON.parse(rejected.body)).toMatchObject({ error: { code: 'media-network-boundary' } })
+    expect(received).not.toHaveBeenCalled()
+  })
+
   it('keeps the strict API hostname and standard-port rules while media uses its separate policy', async () => {
     const received = vi.fn()
     const source = await upstream((_incoming, response) => { received(); response.writeHead(200, { 'content-type': 'video/mp2t' }).end('media-only') })
-    const url = `http://metadata-fixture.invalid:${source.port}/segment.ts`
+    const url = `http://metadata-fixture.local:${source.port}/segment.ts`
     await expect(safeFetch(url, metadataConfig(), { network: directNetwork, resolve: async () => ['127.0.0.1'] })).rejects.toMatchObject({ reason: 'bad-port' })
-    await expect(safeFetch('http://metadata-fixture.invalid/segment.ts', metadataConfig(), { network: directNetwork,
+    await expect(safeFetch('http://metadata-fixture.local/segment.ts', metadataConfig(), { network: directNetwork,
       resolve: async () => ['127.0.0.1'] })).rejects.toMatchObject({ reason: 'host-not-allowed' })
     expect(received).not.toHaveBeenCalled()
     const media = registry({ resolve: async () => ['127.0.0.1'] })

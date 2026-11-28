@@ -49,7 +49,11 @@ export function parseDouyuRoomPage(page: string, inputRoom: string): DouyuRoomRe
   if (scripts.length !== 1) return fail('upstream-error', '暂时无法确认斗鱼直播间，请重试')
   try {
     const root = object(JSON.parse(scripts[0]![2]!, (key: string, value: unknown, context?: { source?: string }) => {
-      if (key === 'rid' && typeof value === 'number' && context?.source && !/^[1-9][0-9]{0,11}$/.test(context.source)) throw new Error('Invalid numeric identity')
+      // Preserve raw non-canonical numeric tokens so unrelated nested components with `"rid": 0`
+      // do not abort parsing, while authoritative roomInfo.rid still enforces canonical positive integers.
+      if (key === 'rid' && typeof value === 'number' && context?.source !== undefined) {
+        return /^[1-9][0-9]{0,11}$/.test(context.source) ? value : context.source
+      }
       return value
     }))
     const room = object(object(object(object(root?.pageProps)?.room)?.roomInfo)?.roomInfo)
@@ -94,7 +98,7 @@ export class DouyuRoomResolver {
 export function createDouyuRoomResolver(proxy: ProxyConfig, fetchImpl?: typeof fetch, dns?: Resolver, network?: NetworkContext): DouyuRoomResolver {
   return new DouyuRoomResolver(async room => {
     if (!proxy.enabled || !hostAllowed('m.douyu.com', proxy.hosts)) throw new Error('Remote metadata disabled')
-    const signal = timeoutSignal(network?.media?.requestTimeoutMs ?? Math.min(proxy.requestTimeoutMs, 15_000), network?.signal)
+    const signal = timeoutSignal(Math.min(proxy.requestTimeoutMs, 15_000), network?.signal)
     const { response } = await safeFetch(`https://m.douyu.com/${room}`, {
       ...proxy, hosts: ['m.douyu.com'], maxRedirects: 0, allowNonStandardPorts: false,
     }, { signal, fetchImpl, resolve: dns, network, headers: { Accept: 'text/html', 'User-Agent': 'Mozilla/5.0', Referer: 'https://m.douyu.com/' } })

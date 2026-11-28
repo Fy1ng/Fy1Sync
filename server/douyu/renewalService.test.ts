@@ -600,4 +600,17 @@ describe('renewal asynchronous read lifetime', () => {
     expect(observed.error).toMatchObject({ code: change === 'account' ? 'account-changed' : 'stale-plan' })
     expect(h.donate).not.toHaveBeenCalled()
   })
+
+  it('records a proven not-submitted donation receipt before plan expiry checks run', async () => {
+    const h = harness()
+    const plan = await h.service.preview('default', ['200'], 1)
+    vi.advanceTimersByTime(70_000)
+    h.donate.mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(60_000)
+      return { status: 'not-submitted', message: '代理连接失败。未提交背包赠送。' }
+    })
+    const result = await h.service.execute(plan.id)
+    expect(result.status).toBe('failed')
+    expect(result.rows[0]).toMatchObject({ status: 'not-submitted', message: '代理连接失败。未提交背包赠送。' })
+  })
 })

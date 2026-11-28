@@ -48,6 +48,7 @@ export class DouyuWatchService {
   private disposed = false
   private failures = 0
   private retryAt = 0
+  private circuitBroken: 'login-required' | 'verification-required' | 'protocol-unsupported' | null = null
   private queryAt = 0
   private queryFlight: Promise<void> | null = null
   private observedDay: number
@@ -77,13 +78,13 @@ export class DouyuWatchService {
     if (this.disposed) return
     const room = context.room && validDouyuRoom(context.room) ? context.room : null
     const changed = context.accountId !== this.context.accountId || room !== this.context.room
-    if (!this.context.loggedIn && context.loggedIn) { this.failures = 0; this.retryAt = 0 }
+    if (!this.context.loggedIn && context.loggedIn) { this.failures = 0; this.retryAt = 0; this.circuitBroken = null }
     if (!context.loggedIn || context.busy || context.locked || context.suspended) this.samples.clear()
     this.context = { ...context, room }
     if (changed) {
       this.stop()
       this.samples.clear()
-      this.failures = 0; this.retryAt = 0; this.queryAt = 0
+      this.failures = 0; this.retryAt = 0; this.circuitBroken = null; this.queryAt = 0
       this.update({ accountId: context.accountId, room, ...emptyDaily, ...emptyCumulative, lastHeartbeatAt: null })
     }
     this.reconcile()
@@ -110,7 +111,7 @@ export class DouyuWatchService {
     if (!this.samples.has(key) && this.samples.size >= MAX_SAMPLES) this.samples.delete(this.samples.keys().next().value!)
     this.samples.set(key, { at: now, source: { ...source }, report: { ...report }, advancing,
       windowBytes: advancing ? Math.min(0x3c00000, (same ? previous!.windowBytes : 0) + bytes) : 0 })
-    if (previous?.advancing && !advancing) { this.failures = 0; this.retryAt = 0 }
+    if (previous?.advancing && !advancing && !this.circuitBroken) { this.failures = 0; this.retryAt = 0 }
     this.reconcile()
     return this.snapshot()
   }
@@ -129,7 +130,7 @@ export class DouyuWatchService {
     if (this.context.accountId !== accountId) return
     this.stop()
     this.samples.clear()
-    this.failures = 0; this.retryAt = 0; this.queryAt = 0
+    this.failures = 0; this.retryAt = 0; this.circuitBroken = null; this.queryAt = 0
     this.update({ ...emptyDaily, ...emptyCumulative, lastHeartbeatAt: null })
   }
 
@@ -152,6 +153,10 @@ export class DouyuWatchService {
     if (!room) { this.stop(); this.update({ phase: 'idle', reason: null }); return }
     if (!accountId || !this.context.loggedIn || this.context.busy) {
       this.stop(); this.update({ phase: 'login-required', reason: '请先登录当前斗鱼账号' }); return
+    }
+    if (this.circuitBroken) {
+      this.stop()
+      return
     }
     if (this.context.locked || this.context.suspended || !this.currentSample()) {
       this.stop(); this.update({ phase: 'paused', reason: this.context.suspended ? '系统休眠，观时会话已停止'
@@ -212,13 +217,19 @@ export class DouyuWatchService {
       if (this.live(flight) && !this.options.coordinator.isBusy(flight.accountId)) {
         const code = error instanceof Error ? Object.getOwnPropertyDescriptor(error, 'code')?.value : undefined
         const unsupported = code === 'protocol-unsupported' || code === 'invalid-arguments'
+        const verification = code === 'verification-required'
         const loginRequired = code === 'login-required' || code === 'account-changed'
-        this.failures = unsupported || loginRequired ? RETRY_MS.length + 1 : this.failures + 1
+        if (verification) this.circuitBroken = 'verification-required'
+        else if (loginRequired) this.circuitBroken = 'login-required'
+        else if (unsupported) this.circuitBroken = 'protocol-unsupported'
+        this.failures = unsupported || loginRequired || verification ? RETRY_MS.length + 1 : this.failures + 1
         this.retryAt = this.now() + (RETRY_MS[this.failures - 1] ?? QUERY_MS)
-        this.update({ phase: loginRequired ? 'login-required' : 'failed', reason: unsupported
-          ? '斗鱼观时暂不支持，已停止上报，观时增长尚未确认'
-          : loginRequired ? '当前账号的观看登录状态已失效，请重新登录'
-          : '斗鱼观时连接未完成，当前未确认官方观时增长' })
+        this.update({ phase: loginRequired ? 'login-required' : 'failed', reason: verification
+          ? '斗鱼要求官方账号验证，观时上报已停止，请完成验证后重新登录恢复'
+          : unsupported
+            ? '斗鱼观时暂不支持，已停止上报，观时增长尚未确认'
+            : loginRequired ? '当前账号的观看登录状态已失效，请重新登录'
+              : '斗鱼观时连接未完成，当前未确认官方观时增长' })
       }
     } finally {
       if (this.flight === flight) this.flight = null
@@ -243,6 +254,23 @@ export class DouyuWatchService {
       abortable(Promise.resolve().then(() => this.options.readFansWatchTime(flight.accountId, flight.room, signal)), signal),
     ]).then(([daily, cumulative]) => {
       if (!this.live(flight)) return
+      const rejectionCodes = [daily, cumulative]
+        .filter((entry): entry is PromiseRejectedResult => entry.status === 'rejected')
+        .map(entry => entry.reason instanceof Error ? Object.getOwnPropertyDescriptor(entry.reason, 'code')?.value : undefined)
+      if (rejectionCodes.includes('verification-required') || rejectionCodes.includes('login-required') || rejectionCodes.includes('account-changed')) {
+        const verification = rejectionCodes.includes('verification-required')
+        this.circuitBroken = verification ? 'verification-required' : 'login-required'
+        this.failures = RETRY_MS.length + 1
+        this.retryAt = this.now() + QUERY_MS
+        this.stop()
+        this.update({
+          phase: verification ? 'failed' : 'login-required',
+          reason: verification
+            ? '斗鱼要求官方账号验证，观时上报已停止，请完成验证后重新登录恢复'
+            : '当前账号的观看登录状态已失效，请重新登录',
+        })
+        return
+      }
       const at = this.now()
       this.checkDay()
       const valid = (result: DouyuWatchTime | DouyuFansWatchTime): boolean =>

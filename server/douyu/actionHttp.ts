@@ -1,5 +1,6 @@
 /** Small shared bounds for main-process actions. Never expose an upstream error. */
 export const MAX_RESPONSE_BYTES = 65_536
+export const MAX_LARGE_RESPONSE_BYTES = 512 * 1_024
 export const MAX_TIMEOUT_MS = 15_000
 
 export const cancelled = () => new DOMException('Douyu action cancelled.', 'AbortError')
@@ -30,10 +31,11 @@ export function cancelBody(response: Response): void {
   void response.body?.cancel().catch(() => {})
 }
 
-export async function readPayload(response: Response, signal: AbortSignal): Promise<unknown> {
+export async function readPayload(response: Response, signal: AbortSignal, limit = MAX_RESPONSE_BYTES): Promise<unknown> {
   if (!response.body) return null
+  const maxBytes = Number.isSafeInteger(limit) && limit > 0 ? limit : MAX_RESPONSE_BYTES
   const advertised = response.headers.get('content-length')
-  if (advertised && (!/^\d+$/.test(advertised) || Number(advertised) > MAX_RESPONSE_BYTES)) {
+  if (advertised && (!/^\d+$/.test(advertised) || Number(advertised) > maxBytes)) {
     cancelBody(response)
     return null
   }
@@ -48,7 +50,7 @@ export async function readPayload(response: Response, signal: AbortSignal): Prom
       const chunk = await abortable(reader.read(), signal)
       if (chunk.done) break
       bytes += chunk.value.byteLength
-      if (bytes > MAX_RESPONSE_BYTES) return null
+      if (bytes > maxBytes) return null
       chunks.push(chunk.value)
     }
     try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown } catch { return null }

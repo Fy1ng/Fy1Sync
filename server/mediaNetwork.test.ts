@@ -93,8 +93,23 @@ describe('user-owned playback networking', () => {
     await expect(safeFetch('http://other.internal:9123/segment.ts', mediaRequestPolicy(config), {
       ...options, network: context({ allowPrivate: false }),
     })).rejects.toMatchObject({ reason: 'media-network-boundary' })
-    expect((await safeFetch('https://outside.invalid/api', config, options)).response.status).toBe(200)
+    expect((await safeFetch('https://outside.invalid/api', mediaRequestPolicy(config), options)).response.status).toBe(200)
+    // Carrying network.media must never downgrade a strict ProxyConfig into purpose: 'media'.
+    await expect(safeFetch('https://outside.invalid/api', config, options)).rejects.toMatchObject({ reason: 'host-not-allowed' })
     await expect(safeFetch('https://outside.invalid/api', config, { ...options, network: { route: context().route } })).rejects.toMatchObject({ reason: 'host-not-allowed' })
+  })
+
+  it('keeps strict ProxyConfig TLS, timeout, port and redirect rules intact even when network.media is attached', async () => {
+    const port = await listen(createHttpsServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (_request, response) => response.end('strict-only')))
+    const options = { resolve: async () => ['127.0.0.1'], signal: AbortSignal.timeout(3000), network: context({ verifyTls: false, requestTimeoutMs: 0, maxRedirects: 0 }) }
+    await expect(safeFetch(`https://usher.ttvnw.net:${port}/api`, config, options)).rejects.toMatchObject({ reason: 'bad-port' })
+    await expect(safeFetch(`https://usher.ttvnw.net:${port}/api`, { ...config, allowNonStandardPorts: true }, options)).rejects.toThrow()
+    let hop = 0
+    await expect(safeFetch('https://usher.ttvnw.net/0', { ...config, maxRedirects: 1 }, {
+      ...options,
+      fetchImpl: async () => new Response(null, { status: 302, headers: { location: `https://usher.ttvnw.net/${++hop}` } }),
+    })).rejects.toMatchObject({ reason: 'too-many-redirects' })
+    expect(hop).toBe(2)
   })
 
   it('removes the old redirect ceiling, detects loops, supports a user ceiling and still refuses credential forwarding', async () => {

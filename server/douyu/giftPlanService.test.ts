@@ -331,7 +331,32 @@ describe('full HTTP fixture flow through the actual gateways and shared task man
     expect(await h.service.execute(plan.id)).toMatchObject({ status: 'completed', confirmedQuantity: 4 })
     expect(wallet).toBe(97600)
     expect(request.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2)
-    expect(balances.mock.calls.length).toBeGreaterThanOrEqual(7)
+    expect(balances.mock.calls.length).toBe(4)
+  })
+
+  it('reuses verified balance/catalog snapshots across repeat=20 to prevent a 60-80 WS auth storm', async () => {
+    let wallet = 100_000
+    const balances = vi.fn(async () => parseDouyuGiftBalance('42', { gold: wallet, silver: 0 }, Date.now()))
+    const request = vi.fn<typeof fetch>(async (url, init) => {
+      if (String(url) === catalogUrl) return Response.json({ error: 0, data: { onceLimit: 500000, giftList: [{ id: 20002, name: '合成目录礼物',
+        basicInfo: { giftType: 0, guardLevel: 0 }, priceInfo: { priceType: 'YUCHI', price: 600 }, donateStatus: 1,
+        defaultSkinId: 9, fansLevel: 0, countLimit: 0, isBatchLimited: 0, startTime: 0, endTime: 0 }] } })
+      if (String(url) === purchaseUrl && init?.method === 'POST') {
+        const form = new URLSearchParams(String(init.body))
+        const quantity = Number(form.get('giftCount'))
+        wallet -= quantity * 600
+        return Response.json({ error: 0, data: { gid: 20002, num: quantity, sb: wallet, ry: 0 } })
+      }
+      throw new Error('Unexpected URL')
+    })
+    const purchaseGateway = new DouyuGiftPurchaseGateway({ ...deps, request }, balances)
+    const h = harness({ purchase: purchaseGateway })
+    const plan = await h.service.previewPurchase('default', { ...purchaseInput, quantity: 1, repeat: 20, intervalMs: 0 })
+    expect(await h.service.execute(plan.id)).toMatchObject({ status: 'completed', confirmedQuantity: 20 })
+    expect(wallet).toBe(100_000 - 20 * 600)
+    // 1 preview + 1 initial pre-check + 20 post-checks = 22 instead of 61+.
+    expect(balances.mock.calls.length).toBe(22)
+    expect(request.mock.calls.filter(([url]) => String(url) === catalogUrl).length).toBe(21)
   })
 
   it('clears a non-batchable ordinary inventory item with real v5 receipts and fresh stock checks', async () => {

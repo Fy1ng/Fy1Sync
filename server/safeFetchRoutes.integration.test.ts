@@ -127,9 +127,9 @@ describe('safeFetch with ordered system proxy candidates', () => {
     const target = await listen(createHttpServer((_request, response) => { received(); response.end('explicit-direct') }))
     const context = system(`PROXY 127.0.0.1:${await refusedPort()}; DIRECT`)
     const resolve = vi.fn(async () => ['127.0.0.1'])
-    const result = await safeFetch(`http://fixture.invalid:${target.port}/`, policy, { ...context, resolve, fetchImpl })
+    const result = await safeFetch(`http://fixture.local:${target.port}/`, policy, { ...context, resolve, fetchImpl })
     expect(await result.response.text()).toBe('explicit-direct')
-    expect(resolve).toHaveBeenCalledExactlyOnceWith('fixture.invalid')
+    expect(resolve).toHaveBeenCalledExactlyOnceWith('fixture.local')
     expect(received).toHaveBeenCalledOnce()
   })
 

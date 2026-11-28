@@ -5,9 +5,9 @@ import type { ResolveDouyuRoom } from '../platforms/douyuRoom'
 import { validDouyuRoom } from '../platforms/douyuRoom'
 import { abortable, cancelled } from './actionHttp'
 import type { DouyuBackpackGateway } from './backpackGateway'
-import type { DouyuGiftPurchaseGateway } from './giftPurchaseGateway'
+import type { DouyuGiftPurchaseGateway, DouyuGiftPurchaseVerified } from './giftPurchaseGateway'
 import { giftMoney, inventoryArray, inventoryFields, inventoryInteger, multiplyGiftMoney, parseDouyuInventory } from './inventoryService'
-import type { DouyuGiftCatalog, DouyuGiftCatalogItem, DouyuGiftMoney, DouyuGiftPlan, DouyuGiftPlanRow, DouyuGiftReceipt, DouyuGiftResult, DouyuGiftResultRow, DouyuInventoryGiftInput, DouyuInventoryItem, DouyuPurchaseGiftInput } from './inventoryTypes'
+import type { DouyuGiftBalanceRead, DouyuGiftCatalog, DouyuGiftCatalogItem, DouyuGiftMoney, DouyuGiftPlan, DouyuGiftPlanRow, DouyuGiftReceipt, DouyuGiftResult, DouyuGiftResultRow, DouyuInventoryGiftInput, DouyuInventoryItem, DouyuPurchaseGiftInput } from './inventoryTypes'
 
 const PLAN_TTL_MS = 120_000
 const MAX_OPERATIONS = 10_000
@@ -276,6 +276,7 @@ export class DouyuGiftPlanService {
     const plan = execution.plan
     const stocks = new Map([...plan.inventory].map(([id, item]) => [id, item.quantity]))
     let balance = plan.public.balanceBefore?.amountMinor ?? null
+    let lastBalance: DouyuGiftBalanceRead | null = null
     let spent = 0
     try {
       this.ensureCurrent(plan, signal)
@@ -289,6 +290,7 @@ export class DouyuGiftPlanService {
         let quantityBefore: number | null = null
         let inventoryBefore: DouyuInventoryItem | null = null
         let cost: DouyuGiftMoney | null = null
+        let verified: DouyuGiftPurchaseVerified | undefined
         if (row.propId) {
           const before = await abortable(this.deps.gateway.readBackpack(plan.public.accountId, plan.public.room, signal), signal)
           this.ensureCurrent(plan, signal)
@@ -304,12 +306,17 @@ export class DouyuGiftPlanService {
           this.ensureCurrent(plan, signal)
           const gift = catalog.items.find(item => item.giftId === row.giftId)
           if (!gift?.available || !equals(gift, plan.gift) || catalog.onceLimit !== plan.onceLimit) throw new DouyuGiftPlanError('price-changed')
-          const current = await abortable(this.deps.purchase.readBalance(plan.public.accountId, plan.public.room, signal), signal)
+          // Reuse the just-verified post-purchase balance on zero-delay consecutive steps
+          // and pass preverified snapshots to purchase() to avoid 3x WS auth storms per step.
+          const current = lastBalance && plan.public.intervalMs === 0
+            ? lastBalance
+            : await abortable(this.deps.purchase.readBalance(plan.public.accountId, plan.public.room, signal), signal)
           this.ensureCurrent(plan, signal)
           if (current.uid !== plan.uid) throw new DouyuGiftPlanError('account-changed')
           cost = multiplyGiftMoney(row.unitPrice!, row.quantity)
           if (!cost || balance === null || current.balances[cost.currency] !== balance || balance < cost.amountMinor
             || spent + cost.amountMinor > plan.public.budget!.amountMinor) throw new DouyuGiftPlanError('balance-changed')
+          verified = { catalog, balance: current }
         }
         this.ensureCurrent(plan, signal)
         const output: DouyuGiftResultRow = { propId: row.propId, giftId: row.giftId, name: row.name, quantity: row.quantity, repetition,
@@ -319,9 +326,13 @@ export class DouyuGiftPlanService {
         const receipt = row.propId ? await this.deps.gateway.donateInventory({ accountId: plan.public.accountId, expectedUid: plan.uid,
           room: plan.public.room, propId: row.propId, quantity: row.quantity, expectedInventory: inventoryBefore! }, signal)
           : await this.deps.purchase.purchase({ accountId: plan.public.accountId, expectedUid: plan.uid, room: plan.public.room,
-            giftId: row.giftId!, quantity: row.quantity, skinId: plan.gift!.skinId, unitPrice: row.unitPrice!, expectedBalance: balance! }, signal)
-        this.ensureCurrent(plan, signal)
+            giftId: row.giftId!, quantity: row.quantity, skinId: plan.gift!.skinId, unitPrice: row.unitPrice!, expectedBalance: balance! }, signal, verified)
         const receiptStatus = safeReceipt(receipt)
+        if (receiptStatus === 'not-submitted') {
+          output.status = 'not-submitted'
+          output.message = '此笔未提交，后续操作已停止'
+        }
+        this.ensureCurrent(plan, signal)
         if (receiptStatus !== 'receipt-received') {
           output.status = receiptStatus
           output.message = receiptStatus === 'not-submitted' ? '此笔未提交，后续操作已停止' : '此笔结果未知，后续操作已停止，不会自动重送'
@@ -341,6 +352,7 @@ export class DouyuGiftPlanService {
           if (after.uid !== plan.uid) throw new DouyuGiftPlanError('account-changed')
           if (after.balances[cost!.currency] !== balance! - cost!.amountMinor) throw new DouyuGiftPlanError('balance-changed')
           balance = balance! - cost!.amountMinor
+          lastBalance = after
           spent += cost!.amountMinor
         }
         output.status = 'receipt-received'

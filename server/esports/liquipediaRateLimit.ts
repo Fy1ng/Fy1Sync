@@ -148,12 +148,17 @@ export class LiquipediaRateLimit {
     try {
       mkdirSync(this.directory, { recursive: true })
       try { fd = openSync(lock, 'wx', 0o600) } catch {
-        // Never steal from a live owner. Recover only a sufficiently old abandoned mutex.
-        const owner = readJson(lock), stat = lstatSync(lock)
-        if (this.now() - stat.mtimeMs < 2 * PARSE_INTERVAL_MS || !owner || !Number.isSafeInteger(owner.pid)) return undefined
-        let dead = false
-        try { process.kill(Number(owner.pid), 0) } catch (error) { dead = (error as NodeJS.ErrnoException).code === 'ESRCH' }
-        if (!dead) return undefined
+        // Never steal from a live owner. Recover only a sufficiently old abandoned mutex,
+        // including 0-byte or truncated lock files left by a crash before PID write completed.
+        const stat = lstatSync(lock)
+        if (!stat.isFile() || stat.isSymbolicLink() || this.now() - stat.mtimeMs < 2 * PARSE_INTERVAL_MS) return undefined
+        let owner: Record<string, unknown> | null = null
+        try { owner = readJson(lock) } catch { owner = null }
+        if (owner && Number.isSafeInteger(owner.pid) && Number(owner.pid) > 0) {
+          let dead = false
+          try { process.kill(Number(owner.pid), 0) } catch (error) { dead = (error as NodeJS.ErrnoException).code === 'ESRCH' }
+          if (!dead) return undefined
+        }
         unlinkSync(lock)
         fd = openSync(lock, 'wx', 0o600)
       }

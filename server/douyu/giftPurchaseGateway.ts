@@ -78,6 +78,13 @@ function purchaseReceipt(payload: unknown, target: DouyuGiftPurchase): DouyuGift
   return { status: 'receipt-received', message: '已收到赠送回执，正在核对余额' }
 }
 
+export interface DouyuGiftPurchaseVerified {
+  catalog?: DouyuGiftCatalog
+  balance?: DouyuGiftBalanceRead
+}
+
+const VERIFIED_MAX_AGE_MS = 5_000
+
 export class DouyuGiftPurchaseGateway extends DouyuBackpackGateway {
   constructor(deps: DouyuActionDependencies, private readonly balances: DouyuGiftBalanceProvider, private readonly now: () => number = Date.now) { super(deps) }
 
@@ -85,9 +92,11 @@ export class DouyuGiftPurchaseGateway extends DouyuBackpackGateway {
     if (!validDouyuRoom(room) || !hostAllowed(CATALOG_HOST, this.deps.proxy.hosts)) return invalid()
     return this.bounded(signal, async active => {
       const target = `${CATALOG_URL}?rid=${room}`
+      const network = typeof this.deps.network === 'function' ? this.deps.network() : this.deps.network
       const { response } = await safeFetch(target, { ...this.deps.proxy, hosts: [CATALOG_HOST], maxRedirects: 0,
         allowNonStandardPorts: false, }, {
         method: 'GET', signal: active,
+        ...(network ? { network } : {}),
         resolve: host => this.resolve(host, active),
         fetchImpl: async (url, init) => {
           const result = await abortable((this.deps.request ?? fetch)(url, { ...init, headers: {
@@ -118,7 +127,7 @@ export class DouyuGiftPurchaseGateway extends DouyuBackpackGateway {
     })
   }
 
-  async purchase(input: DouyuGiftPurchase, signal: AbortSignal): Promise<DouyuGiftReceipt> {
+  async purchase(input: DouyuGiftPurchase, signal: AbortSignal, verified?: DouyuGiftPurchaseVerified): Promise<DouyuGiftReceipt> {
     let dispatched = false
     try {
       const fields = inventoryFields(input)
@@ -135,17 +144,22 @@ export class DouyuGiftPurchaseGateway extends DouyuBackpackGateway {
       const cost = multiplyGiftMoney(target.unitPrice, target.quantity)
       if (!cost || cost.amountMinor > target.expectedBalance) return notSubmitted('确认预算或余额不足。未提交购买。')
       return await this.bounded(signal, async active => {
-        const catalog = await this.readCatalog(target.room, active)
+        const now = this.now()
+        const catalog = verified?.catalog && verified.catalog.room === target.room
+          && verified.catalog.checkedAt <= now + 1_000 && now - verified.catalog.checkedAt <= VERIFIED_MAX_AGE_MS
+          ? verified.catalog : await this.readCatalog(target.room, active)
         const gift = catalog.items.find(item => item.giftId === target.giftId)
         if (!gift?.available || !samePrice(target.unitPrice, gift.unitPrice) || gift.skinId !== target.skinId
           || (gift.countLimit !== null && gift.countLimit > 0 && target.quantity > gift.countLimit)) return notSubmitted('礼物价格或可赠状态已变化。未提交购买。')
-        const balance = await this.readBalance(target.accountId, target.room, active)
+        const balance = verified?.balance && verified.balance.uid === target.expectedUid
+          && verified.balance.checkedAt <= now + 1_000 && now - verified.balance.checkedAt <= VERIFIED_MAX_AGE_MS
+          ? verified.balance : await this.readBalance(target.accountId, target.room, active)
         if (balance.uid !== target.expectedUid || balance.balances[cost.currency] !== target.expectedBalance) return notSubmitted('账号或余额已变化。未提交购买。')
         const httpTarget = { accountId: target.accountId, expectedUid: target.expectedUid, room: target.room, method: 'POST' as const, url: PURCHASE_URL,
           body: new URLSearchParams({ giftId: target.giftId, giftCount: String(target.quantity), roomId: target.room, bizExt: '{"yzxq":{}}', skinId: String(target.skinId) }).toString() }
         const credentials = await this.credentials(httpTarget, active)
         // This awaited POST owns the shared serial lane until the transport settles.
-        const response = await this.request(httpTarget, credentials, active, () => { dispatched = true })
+        const response = await this.request(httpTarget, credentials, active, () => { dispatched = true }, () => { dispatched = false })
         const payload = parseDouyuGatewayJson(await this.readText(response, active))
         await this.confirm(httpTarget, credentials, active)
         return purchaseReceipt(payload, target)

@@ -165,4 +165,37 @@ describe('Huya official tournament stream matching', () => {
     expect(() => huyaOfficialLookupArguments({ platform: 'youtube', input: '' })).toThrow()
     expect(() => huyaOfficialLookupArguments({ platform: 'youtube', input: 'https://www.youtube.com/watch?v=abcdefghijk', extra: 1 })).toThrow()
   })
+
+  it('recognizes HTTP 200 MediaWiki ratelimited soft errors and records cooldown', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fy1sync-huya-match-rl-'))
+    roots.push(root)
+    const now = Date.parse('2026-11-20T12:00:00Z')
+    let lpCalls = 0
+    const request = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.startsWith('https://liquipedia.net/counterstrike/api.php')) {
+        lpCalls++
+        return Response.json({ error: { code: 'ratelimited', info: 'You have exceeded your rate limit.' } })
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch
+    const matcher = new HuyaOfficialStreamMatcher({
+      userDataDir: root,
+      version: '0.5.1',
+      getSchedule: async () => sampleSchedule(now),
+      request,
+      resolve: async () => ['93.184.216.34'],
+      now: () => now,
+    })
+    try {
+      const first = await matcher.find({ platform: 'youtube', input: 'https://www.youtube.com/watch?v=mainVideo11', channel: 'mainVideo11' })
+      expect(first).toBeNull()
+      // Second lookup immediately hits persisted Liquipedia cooldown without re-requesting Liquipedia.
+      const second = await matcher.find({ platform: 'youtube', input: 'https://www.youtube.com/watch?v=mainVideo11', channel: 'mainVideo11' })
+      expect(second).toBeNull()
+      expect(lpCalls).toBe(1)
+    } finally {
+      await matcher.dispose()
+    }
+  })
 })

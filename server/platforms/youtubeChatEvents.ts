@@ -225,11 +225,31 @@ type SeenMessage = {
   pollSnapshots?: Set<string>
 }
 
+const DEFAULT_MAX_SEEN_MESSAGES = 8_192
+const MAX_POLL_SNAPSHOTS = 64
+
 export class YouTubeChatReplay {
   private readonly seen = new Map<string, SeenMessage | 'removed'>()
+  private readonly maxSeen: number
   private ended = false
 
-  constructor(private readonly identity: YouTubeChatIdentity, private readonly broadcastStartedAt?: number) {}
+  constructor(
+    private readonly identity: YouTubeChatIdentity,
+    private readonly broadcastStartedAt?: number,
+    maxSeen = DEFAULT_MAX_SEEN_MESSAGES,
+  ) {
+    this.maxSeen = Number.isSafeInteger(maxSeen) && maxSeen > 0 ? maxSeen : DEFAULT_MAX_SEEN_MESSAGES
+  }
+
+  private rememberSeen(id: string, value: SeenMessage | 'removed'): void {
+    this.seen.delete(id)
+    while (this.seen.size >= this.maxSeen) {
+      const oldest = this.seen.keys().next().value
+      if (oldest === undefined) break
+      this.seen.delete(oldest)
+    }
+    this.seen.set(id, value)
+  }
 
   applyPage(payload: unknown, receivedAt: number): YouTubeChatEvent[] {
     if (this.ended) return []
@@ -249,7 +269,7 @@ export class YouTubeChatReplay {
         end ??= change
       } else if (change.type === 'remove') {
         if (this.seen.get(change.id) === 'removed') continue
-        this.seen.set(change.id, 'removed')
+        this.rememberSeen(change.id, 'removed')
         events.push({ ...change, identity: this.identity })
       } else if (this.accept(change.message)) {
         events.push({ ...change, identity: this.identity })
@@ -287,9 +307,13 @@ export class YouTubeChatReplay {
     }
     if (pollSnapshot !== undefined) {
       pollSnapshots ??= new Set()
+      if (pollSnapshots.size >= MAX_POLL_SNAPSHOTS) {
+        const oldest = pollSnapshots.values().next().value
+        if (oldest !== undefined) pollSnapshots.delete(oldest)
+      }
       pollSnapshots.add(pollSnapshot)
     }
-    this.seen.set(message.id, { kind: content.kind, publishedAt: message.publishedAt, combo, pollStatus, pollSnapshots })
+    this.rememberSeen(message.id, { kind: content.kind, publishedAt: message.publishedAt, combo, pollStatus, pollSnapshots })
     return true
   }
 }

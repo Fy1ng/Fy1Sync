@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { metadataUserAgent } from '../appIdentity'
+import { isProxyConnectFailure } from '../proxyDispatcher'
 import { dnsResolver, PinnedDispatcherPool, ProxyError, safeFetch, type Resolver } from '../safeFetch'
 import { currentMatches, parseSchedule, ScheduleFormatError } from './parser'
 import { normalizeTournamentPath, queryTournamentTiers, type TournamentTier } from './tiers'
@@ -39,6 +40,9 @@ const SCHEDULE_REQUEST_TIMEOUT_MS = 60_000
 class RateLimited extends Error { constructor(readonly at: number) { super('Liquipedia parse quota') } }
 
 const TIER_CACHE_SCHEMA = 3
+const MAX_TIER_CACHE_ENTRIES = 2_000
+const MAX_TIER_CACHE_BYTES = 1_500_000
+const MAX_CHANNEL_CACHE_ENTRIES = 256
 interface CachedSchedule { fetchedAt: number; matches: Cs2Match[]; logoPaths: Map<string, string> }
 interface CachedTier { tier: TournamentTier | null; fetchedAt: number | null; retryAt?: number }
 interface CachedTiers { schema: typeof TIER_CACHE_SCHEMA; entries: Record<string, CachedTier> }
@@ -98,6 +102,24 @@ class ScheduleDisk {
   saveTiers(entries: Record<string, CachedTier>): void {
     const value = this.loadTiers()
     Object.assign(value.entries, entries)
+    const keys = Object.keys(value.entries)
+    if (keys.length > MAX_TIER_CACHE_ENTRIES) {
+      const sorted = keys.sort((left, right) => {
+        const l = value.entries[left]!, r = value.entries[right]!
+        return Math.max(l.fetchedAt ?? 0, l.retryAt ?? 0) - Math.max(r.fetchedAt ?? 0, r.retryAt ?? 0)
+      })
+      for (const old of sorted.slice(0, keys.length - MAX_TIER_CACHE_ENTRIES)) delete value.entries[old]
+    }
+    // Keep tiers.json comfortably under readBounded's 2MB cap so long-running caches never self-lock.
+    if (Buffer.byteLength(JSON.stringify(value)) > MAX_TIER_CACHE_BYTES) {
+      const sorted = Object.keys(value.entries).sort((left, right) => {
+        const l = value.entries[left]!, r = value.entries[right]!
+        return Math.max(l.fetchedAt ?? 0, l.retryAt ?? 0) - Math.max(r.fetchedAt ?? 0, r.retryAt ?? 0)
+      })
+      while (sorted.length > 0 && Buffer.byteLength(JSON.stringify(value)) > MAX_TIER_CACHE_BYTES) {
+        delete value.entries[sorted.shift()!]
+      }
+    }
     mkdirSync(this.directory, { recursive: true })
     atomicJson(this.directory, 'tiers.json', value)
   }
@@ -273,10 +295,30 @@ export class EsportsService {
    * that links none (a stage page under the event) passes the look to its parent, at most two
    * levels up. Kept a day; a failed read may be tried again after five minutes.
    */
+  private rememberChannels(path: string, entry: CachedChannels): void {
+    this.channels.delete(path)
+    const now = this.now()
+    if (this.channels.size >= MAX_CHANNEL_CACHE_ENTRIES) {
+      for (const [key, item] of this.channels) {
+        const ttl = item.failed ? CHANNEL_RETRY_MS : CHANNEL_TTL_MS
+        if (now - item.at >= ttl) this.channels.delete(key)
+      }
+      while (this.channels.size >= MAX_CHANNEL_CACHE_ENTRIES) {
+        const oldest = this.channels.keys().next().value
+        if (oldest === undefined) break
+        this.channels.delete(oldest)
+      }
+    }
+    this.channels.set(path, entry)
+  }
   private findChannels(path: string): void {
     if (this.lifetime.signal.aborted || this.channelFlights.has(path)) return
     const cached = this.channels.get(path), now = this.now()
-    if (cached && now >= cached.at && now - cached.at < (cached.failed ? CHANNEL_RETRY_MS : CHANNEL_TTL_MS)) return
+    if (cached && now >= cached.at && now - cached.at < (cached.failed ? CHANNEL_RETRY_MS : CHANNEL_TTL_MS)) {
+      this.channels.delete(path)
+      this.channels.set(path, cached)
+      return
+    }
     const waiting = currentMatches(this.cache?.matches ?? [], now)
       .some(match => normalizeTournamentPath(match.tournament.url) === path && match.streams.some(stream => stream.url === null))
     if (!waiting) return
@@ -287,10 +329,10 @@ export class EsportsService {
         if (found.twitch.length || found.youtube.length || depth >= 2 || slash < 0) return found
         page = page.slice(0, slash)
       }
-    })().then(found => { this.channels.set(path, { ...found, at: this.now(), failed: false }) }, error => {
+    })().then(found => { this.rememberChannels(path, { ...found, at: this.now(), failed: false }) }, error => {
       if (this.lifetime.signal.aborted) return
       ;(this.options.log ?? console.warn)('Liquipedia stream channel lookup failed')
-      this.channels.set(path, { twitch: [], youtube: [], at: this.now(), failed: true, errorDetail: diagnosticDetails(error) })
+      this.rememberChannels(path, { twitch: [], youtube: [], at: this.now(), failed: true, errorDetail: diagnosticDetails(error) })
     }).finally(() => {
       this.channelFlights.delete(path)
       this.notify('streams-updated')
@@ -425,9 +467,10 @@ export class EsportsService {
     const transport = new AbortController()
     const signal = AbortSignal.any([this.lifetime.signal, transport.signal])
     const timeout = () => setTimeout(() => transport.abort(new DOMException('Metadata request timed out', 'TimeoutError')), config.requestTimeoutMs)
-    let timer = timeout()
+    let timer: ReturnType<typeof setTimeout> | undefined = timeout()
     let startedAt = this.now()
     let dispatched = false
+    let slotReserved = false
     let quotaError: RateLimited | LiquipediaCoolingDown | VerificationRoundEnded | undefined
     const observeParse = kind === 'parse' && this.options.onRefresh !== undefined
     const resolveHost = this.options.resolve ?? dnsResolver
@@ -447,30 +490,42 @@ export class EsportsService {
         headers: { 'User-Agent': this.options.userAgent ?? metadataUserAgent(this.options.version), 'Accept-Encoding': 'gzip', Accept: 'application/json' },
         fetchImpl: async (input, init) => {
           // Reserve immediately before dispatch; slow proxy/DNS decisions cannot bunch requests.
-          try {
-            if (verification) {
-              if (dispatched) throw new Error('Verification request already dispatched')
+          // Do not charge queue wait time against the HTTP request timeout, and reuse the already-reserved
+          // slot when safeFetch falls back across PAC routes after a local proxy connection failure.
+          if (!slotReserved) {
+            try {
               clearTimeout(timer)
-              await this.rateLimit.waitForVerification(verification.round, signal)
-              signal.throwIfAborted()
+              timer = undefined
+              if (verification) {
+                if (dispatched) throw new Error('Verification request already dispatched')
+                await this.rateLimit.waitForVerification(verification.round, signal)
+                signal.throwIfAborted()
+                if (!this.rateLimit.isVerificationRound(verification.round)) throw new VerificationRoundEnded()
+              } else {
+                if (kind === 'parse') await this.parseSlot(signal)
+                else await this.turns.wait('tier', signal)
+                this.rateLimit.throwIfCooling()
+              }
+              slotReserved = true
               timer = timeout()
-              if (!this.rateLimit.isVerificationRound(verification.round)) throw new VerificationRoundEnded()
-            } else {
-              if (kind === 'parse') await this.parseSlot(signal)
-              else if (kind === 'channel') {
-                clearTimeout(timer)
-                await this.turns.wait('tier', signal)
-                timer = timeout()
-              } else await this.turns.wait('tier', signal)
-              this.rateLimit.throwIfCooling()
+            } catch (error) {
+              if (error instanceof RateLimited || error instanceof LiquipediaCoolingDown || error instanceof VerificationRoundEnded) quotaError = error
+              throw error
             }
-          } catch (error) {
-            if (error instanceof RateLimited || error instanceof LiquipediaCoolingDown || error instanceof VerificationRoundEnded) quotaError = error
-            throw error
           }
           startedAt = this.now()
+          let response: Response
+          try {
+            response = await (this.options.request ?? fetch)(input, init)
+          } catch (error) {
+            if (!isProxyConnectFailure(error)) {
+              slotReserved = false
+              dispatched = true
+            }
+            throw error
+          }
+          slotReserved = false
           dispatched = true
-          const response = await (this.options.request ?? fetch)(input, init)
           if (response.status === 429) await recordLimit(response)
           return response
         },

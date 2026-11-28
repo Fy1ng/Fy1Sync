@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { fetch as undiciFetch } from 'undici'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ProxyConfig } from './config'
+import { mediaRequestPolicy, type ProxyConfig } from './config'
+import { mediaChild, mediaEntry } from './mediaAccess'
 import { directNetwork, type NetworkContext } from './networkPolicy'
 import { DEFAULT_MEDIA_NETWORK } from './mediaNetworkOptions'
 import { classifyNetworkFailure } from './networkFailure'
@@ -272,16 +273,31 @@ describe('safeFetch trusted proxy branch', () => {
     expect(dns.mock.calls).toEqual([['cdn.fixture.invalid']])
   })
 
-  it('allows delayed response headers through an HTTP CONNECT proxy under DEFAULT_MEDIA_NETWORK (requestTimeoutMs=0)', async () => {
+  it('allows delayed response headers through an HTTP CONNECT proxy under DEFAULT_MEDIA_NETWORK (requestTimeoutMs=0) while keeping strict ProxyConfig bounded', async () => {
     const target = createServer((_request, response) => {
       setTimeout(() => response.end('delayed-over-proxy'), 80)
     })
     const relay = await tunnel(target)
-    const result = await safeFetch(`http://fixture.invalid:${relay.targetPort}/slow`, { ...policy, allowNonStandardPorts: true, requestTimeoutMs: 10 }, {
+    const mediaResult = await safeFetch(`http://fixture.invalid:${relay.targetPort}/slow`, mediaRequestPolicy({ ...policy, requestTimeoutMs: 10 }), {
       network: { ...relay.network, media: DEFAULT_MEDIA_NETWORK },
       resolve: async () => { throw new Error('local DNS must not run') },
     })
-    expect(await result.response.text()).toBe('delayed-over-proxy')
+    expect(await mediaResult.response.text()).toBe('delayed-over-proxy')
+    await expect(safeFetch(`http://fixture.invalid:${relay.targetPort}/slow`, { ...policy, allowNonStandardPorts: true, requestTimeoutMs: 10 }, {
+      network: { ...relay.network, media: DEFAULT_MEDIA_NETWORK },
+      resolve: async () => { throw new Error('local DNS must not run') },
+    })).rejects.toThrow()
+  })
+
+  it.each(['http://127.0.0.1:8080/secret', 'http://[::1]:8080/secret', 'http://192.168.1.10:8080/admin'])('blocks literal private/loopback media target %s even via HTTP/SOCKS5 proxy', async target => {
+    const fetchImpl = responses(new Response('must not connect'))
+    const parent = mediaEntry('https://public.example/master.m3u8')
+    await expect(safeFetch(target, mediaRequestPolicy(policy), {
+      network: proxy,
+      mediaAccess: mediaChild(parent),
+      fetchImpl,
+    })).rejects.toMatchObject({ reason: 'media-network-boundary' })
+    expect(fetchImpl).not.toHaveBeenCalled()
   })
 
   it('fails over rapidly from an unavailable IPv6 candidate to IPv4 using the shortened attempt timeout', async () => {

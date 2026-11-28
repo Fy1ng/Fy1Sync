@@ -342,7 +342,6 @@ export function parseLiquipediaSource(page: LiquipediaSourcePage): LiquipediaSou
         stack.length = activeMatch
         activeMatch = -1
       }
-      if (name && stack.some(frame => frame.kind === 'link')) name = undefined
       if (name === 'match') {
         if (++matchCount > MAX_MATCHES) throw new Error('Match record limit exceeded')
         activeMatch = stack.length

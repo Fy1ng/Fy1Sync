@@ -4,7 +4,8 @@ import type { ProxyConfig } from '../config'
 import { ProxyError, safeFetch, type Resolver } from '../safeFetch'
 import { networkContext, routeCandidates, type NetworkContext } from '../networkPolicy'
 import { classifyNetworkFailure, StreamFailureError } from '../networkFailure'
-import { abortable, cancelBody, readPayload } from '../douyu/actionHttp'
+import { abortable, cancelBody, MAX_LARGE_RESPONSE_BYTES, readPayload } from '../douyu/actionHttp'
+import { douyinBrowserUserAgent } from './httpContext'
 import { hasAuthenticationCookies, douyinBrowserCookieFingerprint } from '../../electron/cookies'
 import { DOUYIN_LOGIN_IDENTITY_URL, parseDouyinLoginIdentity } from '../../electron/douyinLoginIdentity'
 import { DouyinHttpCookies } from './httpLoginCookies'
@@ -81,7 +82,9 @@ export class DouyinHttpLogin implements DouyinHttpLoginSession {
   constructor(private readonly deps: DouyinHttpLoginDependencies) {
     this.now = deps.now ?? Date.now
     this.jar = new DouyinHttpCookies(this.now)
-    this.dtrait = new DouyinPassportDtrait({ userAgent: deps.userAgent, now: this.now })
+    // Strip Electron/Fy1Sync tokens so dtrait, signing headers, and finishIdentity validation agree.
+    const userAgent = deps.userAgent === undefined ? undefined : douyinBrowserUserAgent(deps.userAgent)
+    this.dtrait = new DouyinPassportDtrait({ userAgent, now: this.now })
     this.proxy = { ...deps.proxy, hosts: [...HOSTS, 'mssdk.bytedance.com'], maxRedirects: 0 }
     this.resources = deps.signingResources ?? new DouyinSigningResources({ ...deps, proxy: this.proxy, userAgent: this.dtrait.userAgent })
     const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
@@ -353,7 +356,7 @@ export class DouyinHttpLogin implements DouyinHttpLoginSession {
     }
     const signal = this.signal()
     try {
-      const payload = await readPayload(response, signal)
+      const payload = await readPayload(response, signal, MAX_LARGE_RESPONSE_BYTES)
       this.check()
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new DouyinHttpLoginError('douyin-http-login-receipt-invalid', undefined, undefined, undefined, { requestStage })
       return payload as Record<string, unknown>
