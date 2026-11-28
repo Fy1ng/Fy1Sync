@@ -10,6 +10,7 @@ export interface BrowserProcessTarget {
   imageName: 'msedge.exe' | 'chrome.exe' | 'brave.exe' | 'vivaldi.exe' | 'opera.exe' | 'firefox.exe'
   requiredPathFragment?: string
   excludedPathFragments?: readonly string[]
+  chromeProduct?: 'chrome' | 'chromium'
   expectedUserDataDir?: string
 }
 
@@ -25,12 +26,12 @@ export interface BrowserCloserOptions {
 }
 
 const EDGE_NON_STABLE = ['\\microsoft\\edge beta\\', '\\microsoft\\edge dev\\', '\\microsoft\\edge sxs\\'] as const
-const CHROME_NON_STABLE = ['\\google\\chrome beta\\', '\\google\\chrome dev\\', '\\google\\chrome sxs\\', '\\chromium\\'] as const
+const CHROME_NON_STABLE = ['\\google\\chrome beta\\', '\\google\\chrome dev\\', '\\google\\chrome sxs\\'] as const
 const BRAVE_NON_STABLE = ['\\bravesoftware\\brave-browser-beta\\', '\\bravesoftware\\brave-browser-nightly\\'] as const
 const VIVALDI_NON_STABLE = ['\\vivaldi snapshot\\'] as const
 const OPERA_NON_STABLE = ['\\opera gx\\', '\\opera beta\\', '\\opera developer\\'] as const
 
-const CHANNEL_TARGETS: Record<string, Omit<BrowserProcessTarget, 'expectedUserDataDir'>> = {
+const CHANNEL_TARGETS: Record<string, Omit<BrowserProcessTarget, 'chromeProduct' | 'expectedUserDataDir'>> = {
   'Microsoft Edge': { imageName: 'msedge.exe', excludedPathFragments: EDGE_NON_STABLE },
   'Microsoft Edge Beta': { imageName: 'msedge.exe', requiredPathFragment: '\\microsoft\\edge beta\\' },
   'Microsoft Edge Dev': { imageName: 'msedge.exe', requiredPathFragment: '\\microsoft\\edge dev\\' },
@@ -42,7 +43,7 @@ const CHANNEL_TARGETS: Record<string, Omit<BrowserProcessTarget, 'expectedUserDa
   'Brave': { imageName: 'brave.exe', excludedPathFragments: BRAVE_NON_STABLE },
   'Brave Beta': { imageName: 'brave.exe', requiredPathFragment: '\\bravesoftware\\brave-browser-beta\\' },
   'Brave Nightly': { imageName: 'brave.exe', requiredPathFragment: '\\bravesoftware\\brave-browser-nightly\\' },
-  'Chromium': { imageName: 'chrome.exe', requiredPathFragment: '\\chromium\\' },
+  'Chromium': { imageName: 'chrome.exe' },
   'Vivaldi': { imageName: 'vivaldi.exe', excludedPathFragments: VIVALDI_NON_STABLE },
   'Vivaldi Snapshot': { imageName: 'vivaldi.exe', requiredPathFragment: '\\vivaldi snapshot\\' },
   'Opera': { imageName: 'opera.exe', excludedPathFragments: OPERA_NON_STABLE },
@@ -63,27 +64,132 @@ export function resolveBrowserProcessTarget(
   const userDataDir = profile.localState ? path.win32.dirname(profile.localState) : path.win32.dirname(profile.directory)
   return {
     ...base,
+    ...(profile.browser === 'chrome' || profile.browser === 'chromium' ? { chromeProduct: profile.browser } : {}),
     ...(userDataDir && userDataDir !== '.' ? { expectedUserDataDir: normalizeWindowsPath(userDataDir) } : {}),
   }
 }
 
-const CLOSE_BROWSER_SCRIPT = `
+const CLOSE_BROWSER_SCRIPT = String.raw`
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class BrowserCloseNative {
+    private delegate bool EnumWindowsCallback(IntPtr window, IntPtr state);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumWindows(EnumWindowsCallback callback, IntPtr state);
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    public static bool HasVisibleWindow(int[] processIds) {
+        // An owned dialog may be visible even when MainWindowHandle is zero.
+        var targets = new HashSet<int>(processIds);
+        bool found = false;
+        bool completed = EnumWindows((window, state) => {
+            int processId;
+            if (IsWindowVisible(window) && GetWindowThreadProcessId(window, out processId) != 0
+                && targets.Contains(processId)) found = true;
+            return true;
+        }, IntPtr.Zero);
+        if (!completed) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return found;
+    }
+
+    public static string[] ParseCommandLine(string commandLine) {
+        int count;
+        IntPtr argv = CommandLineToArgvW(commandLine, out count);
+        if (argv == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            var args = new string[count];
+            for (int i = 0; i < count; i++) {
+                args[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
+            }
+            return args;
+        } finally {
+            LocalFree(argv);
+        }
+    }
+}
+'@
+
 function Normalize-PathValue([string]$value) {
   if ([string]::IsNullOrWhiteSpace($value)) { return '' }
-  return $value.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\').ToLowerInvariant()
+  return $value.Trim().Trim('"').Replace('/', '\').TrimEnd('\').ToLowerInvariant()
 }
 
 function Get-UserDataDir([string]$commandLine) {
   if ([string]::IsNullOrWhiteSpace($commandLine)) { return $null }
-  $match = [regex]::Match($commandLine, '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:"([^"]+)"|([^\\s"]+))', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-  if (-not $match.Success) { return $null }
-  if ($match.Groups[1].Success) { return Normalize-PathValue $match.Groups[1].Value }
-  return Normalize-PathValue $match.Groups[2].Value
+  $arguments = [BrowserCloseNative]::ParseCommandLine($commandLine)
+  for ($i = $arguments.Length - 1; $i -gt 0; $i--) {
+    $argument = $arguments[$i]
+    if ($argument.StartsWith('--user-data-dir=', [StringComparison]::OrdinalIgnoreCase)) {
+      return Normalize-PathValue $argument.Substring('--user-data-dir='.Length)
+    }
+    if ($argument -ieq '--user-data-dir' -and $i + 1 -lt $arguments.Length) {
+      return Normalize-PathValue $arguments[$i + 1]
+    }
+  }
+  return $null
+}
+
+function Get-BrowserProcesses {
+  $searcher = New-Object System.Management.ManagementObjectSearcher("SELECT ProcessId, ParentProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = '$image' AND SessionId = $sessionId")
+  try {
+    foreach ($item in $searcher.Get()) {
+      [pscustomobject]@{
+        ProcessId = [int]$item['ProcessId']
+        ParentId = [int]$item['ParentProcessId']
+        Path = [string]$item['ExecutablePath']
+        Cmd = [string]$item['CommandLine']
+      }
+    }
+  } finally {
+    $searcher.Dispose()
+  }
+}
+
+function Get-ExecutableVersion([string]$executable) {
+  try { return [System.Diagnostics.FileVersionInfo]::GetVersionInfo($executable) }
+  catch { return $null }
+}
+
+function Get-ChromeProduct([string]$executable) {
+  $normalized = Normalize-PathValue $executable
+  if (-not $normalized) { return $null }
+  if (-not $productCache.ContainsKey($normalized)) {
+    $version = Get-ExecutableVersion $executable
+    $product = ([string]$version.ProductName).Trim()
+    $company = ([string]$version.CompanyName).Trim()
+    $productCache[$normalized] = if ($product -eq 'Chromium') { 'chromium' }
+      elseif ($product -match '^Google Chrome(?: Beta| Dev| Canary)?$') { 'chrome' }
+      elseif ($product -in @('', 'Chrome')) {
+        if ($company -match '^(?:The )?Chromium Authors$') { 'chromium' }
+        elseif ($company -match '^Google (?:LLC|Inc\.?)$') { 'chrome' }
+        elseif (-not $company) {
+          if ($normalized -match '\\google\\chrome(?: beta| dev| sxs)?\\application\\chrome\.exe$') { 'chrome' }
+          elseif ($normalized -match '\\chromium\\application\\chrome\.exe$') { 'chromium' }
+        }
+      }
+  }
+  return $productCache[$normalized]
+}
+
+function Has-VisibleWindow([int[]]$pids) {
+  return [BrowserCloseNative]::HasVisibleWindow($pids)
 }
 
 $req = ([Console]::In.ReadToEnd()) | ConvertFrom-Json
@@ -93,26 +199,15 @@ $requiredFragment = if ($req.requiredPathFragment) { [string]$req.requiredPathFr
 $excludedFragments = @()
 if ($req.excludedPathFragments) { $excludedFragments = @($req.excludedPathFragments | ForEach-Object { [string]$_ }) }
 $expectedUserDataDir = if ($req.expectedUserDataDir) { Normalize-PathValue ([string]$req.expectedUserDataDir) } else { $null }
+$chromeProduct = [string]$req.chromeProduct
+if ($image -eq 'chrome.exe' -and $chromeProduct -notin @('chrome', 'chromium')) { throw 'Invalid Chrome product' }
+$productCache = @{}
 $gracefulTimeoutMs = if ($req.gracefulTimeoutMs) { [int]$req.gracefulTimeoutMs } else { 3500 }
 $forceTimeoutMs = if ($req.forceTimeoutMs) { [int]$req.forceTimeoutMs } else { 3000 }
 $sessionId = (Get-Process -Id $PID).SessionId
 
 function Get-TargetPids {
-  $searcher = New-Object System.Management.ManagementObjectSearcher("SELECT ProcessId, ParentProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = '$image' AND SessionId = $sessionId")
-  $rows = @()
-  try {
-    foreach ($item in $searcher.Get()) {
-      $rows += [pscustomobject]@{
-        ProcessId = [int]$item['ProcessId']
-        ParentId = [int]$item['ParentProcessId']
-        Path = if ($null -ne $item['ExecutablePath']) { Normalize-PathValue ([string]$item['ExecutablePath']) } else { '' }
-        Cmd = if ($null -ne $item['CommandLine']) { [string]$item['CommandLine'] } else { '' }
-      }
-    }
-  } finally {
-    $searcher.Dispose()
-  }
-
+  $rows = @(Get-BrowserProcesses)
   $excludedPids = New-Object 'System.Collections.Generic.HashSet[int]'
   if ($expectedUserDataDir) {
     foreach ($row in $rows) {
@@ -136,11 +231,13 @@ function Get-TargetPids {
   $matched = @()
   foreach ($row in $rows) {
     if ($excludedPids.Contains($row.ProcessId)) { continue }
-    if ($row.Path) {
-      if ($requiredFragment -and $row.Path.IndexOf($requiredFragment, [System.StringComparison]::Ordinal) -lt 0) { continue }
+    if ($chromeProduct -and (Get-ChromeProduct $row.Path) -ne $chromeProduct) { continue }
+    $executable = Normalize-PathValue $row.Path
+    if ($executable) {
+      if ($requiredFragment -and $executable.IndexOf($requiredFragment, [System.StringComparison]::Ordinal) -lt 0) { continue }
       $isExcluded = $false
       foreach ($frag in $excludedFragments) {
-        if ($row.Path.IndexOf($frag, [System.StringComparison]::Ordinal) -ge 0) { $isExcluded = $true; break }
+        if ($executable.IndexOf($frag, [System.StringComparison]::Ordinal) -ge 0) { $isExcluded = $true; break }
       }
       if ($isExcluded) { continue }
     } elseif ($requiredFragment) {
@@ -151,21 +248,13 @@ function Get-TargetPids {
   return @($matched)
 }
 
-function Has-VisibleWindow([int[]]$pids) {
-  foreach ($id in $pids) {
-    $proc = Get-Process -Id $id -ErrorAction SilentlyContinue
-    if ($proc -and $proc.MainWindowHandle -ne [IntPtr]::Zero) { return $true }
-  }
-  return $false
-}
-
 $initial = @(Get-TargetPids)
 if ($initial.Count -eq 0) {
   @{ status = 'not-running'; initialCount = 0; remainingCount = 0 } | ConvertTo-Json -Compress
   exit 0
 }
 
-$hadWindow = $false
+$hadWindow = Has-VisibleWindow $initial
 foreach ($id in $initial) {
   $proc = Get-Process -Id $id -ErrorAction SilentlyContinue
   if ($proc -and $proc.MainWindowHandle -ne [IntPtr]::Zero) {
@@ -185,7 +274,9 @@ if ($hadWindow) {
       @{ status = 'closed'; initialCount = $initial.Count; remainingCount = 0 } | ConvertTo-Json -Compress
       exit 0
     }
-    if (-not (Has-VisibleWindow $remaining)) {
+    if (Has-VisibleWindow $remaining) {
+      $windowsGoneAt = -1
+    } else {
       if ($windowsGoneAt -lt 0) { $windowsGoneAt = $graceWatch.ElapsedMilliseconds }
       elseif (($graceWatch.ElapsedMilliseconds - $windowsGoneAt) -ge 500) { break }
     }
@@ -198,8 +289,19 @@ if ($remaining.Count -eq 0) {
   exit 0
 }
 
+if (Has-VisibleWindow $remaining) {
+  @{ status = 'window-open'; initialCount = $initial.Count; remainingCount = $remaining.Count } | ConvertTo-Json -Compress
+  exit 0
+}
 foreach ($id in $remaining) {
-  Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+  if ($id -notin $initial) { continue }
+  $proc = Get-Process -Id $id -ErrorAction SilentlyContinue
+  if (-not $proc) { continue }
+  if (Has-VisibleWindow $remaining) {
+    @{ status = 'window-open'; initialCount = $initial.Count; remainingCount = $remaining.Count } | ConvertTo-Json -Compress
+    exit 0
+  }
+  Stop-Process -InputObject $proc -Force -ErrorAction SilentlyContinue
 }
 
 $forceWatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -259,7 +361,7 @@ export function browserCloser(options: BrowserCloserOptions = {}): BrowserCloseF
     if (!target) throw new BrowserImportError('browser-import-close-failed')
 
     const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    const status = await new Promise<'closed' | 'not-running'>((resolve, reject) => {
+    const status = await new Promise<BrowserImportCloseResult['status']>((resolve, reject) => {
       const child = spawnProcess(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand', ENCODED_CLOSE_SCRIPT], {
         shell: false,
         windowsHide: true,
@@ -268,7 +370,7 @@ export function browserCloser(options: BrowserCloserOptions = {}): BrowserCloseF
       })
       let stdout = ''
       let settled = false
-      const finish = (error?: BrowserImportError, value?: 'closed' | 'not-running') => {
+      const finish = (error?: BrowserImportError, value?: BrowserImportCloseResult['status']) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
@@ -291,7 +393,7 @@ export function browserCloser(options: BrowserCloserOptions = {}): BrowserCloseF
         if (code !== 0) { finish(new BrowserImportError('browser-import-close-failed')); return }
         try {
           const parsed = JSON.parse(stdout.trim()) as { status?: unknown }
-          if (parsed.status === 'closed' || parsed.status === 'not-running') finish(undefined, parsed.status)
+          if (parsed.status === 'closed' || parsed.status === 'not-running' || parsed.status === 'window-open') finish(undefined, parsed.status)
           else finish(new BrowserImportError('browser-import-close-failed'))
         } catch {
           finish(new BrowserImportError('browser-import-close-failed'))
@@ -302,6 +404,7 @@ export function browserCloser(options: BrowserCloserOptions = {}): BrowserCloseF
         imageName: target.imageName,
         requiredPathFragment: target.requiredPathFragment ?? null,
         excludedPathFragments: target.excludedPathFragments ?? [],
+        chromeProduct: target.chromeProduct ?? null,
         expectedUserDataDir: target.expectedUserDataDir ?? null,
         gracefulTimeoutMs,
         forceTimeoutMs,

@@ -162,6 +162,27 @@ describe('browser close confirmation in import dialog', () => {
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('未能完全关闭对应浏览器')
   })
 
+  it('tells the user to close remaining visible windows manually', async () => {
+    vi.mocked(apiClient.closeImportBrowser).mockResolvedValueOnce({
+      ok: true, value: { status: 'window-open', browserName: 'Microsoft Edge' },
+    })
+    render(<BrowserLoginImportProvider><BrowserImportButton batch /></BrowserLoginImportProvider>)
+    fireEvent.click(screen.getByRole('button', { name: '批量导入账号' }))
+    const dialog = await screen.findByRole('dialog', { name: '批量导入账号' })
+    const closeButton = within(dialog).getByRole('button', { name: '关闭浏览器' })
+    await waitFor(() => expect(closeButton).toBeEnabled())
+
+    fireEvent.click(closeButton)
+    const confirm = within(dialog).getByRole('alertdialog', { name: '确认关闭 Microsoft Edge' })
+    expect(confirm).toHaveTextContent('将请求关闭 Microsoft Edge 的窗口。')
+    expect(confirm).toHaveTextContent('所有窗口关闭后，仍在运行的后台进程可能会被强制结束。')
+    fireEvent.click(within(confirm).getByRole('button', { name: '确认关闭' }))
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Microsoft Edge 仍有可见窗口未关闭。请保存浏览内容，手动退出浏览器后再试。')
+    expect(within(dialog).queryByText(/已关闭 Microsoft Edge|Microsoft Edge 当前未运行/)).toBeNull()
+    expect(within(dialog).getByRole('button', { name: '识别账号' })).toBeEnabled()
+  })
+
   it('supports selecting and closing Brave and shows Chromium hints when no browser profile is found', async () => {
     const braveProfile = { id: 'b'.repeat(32), browser: 'brave' as const, browserName: 'Brave', name: '默认', isDefault: true }
     vi.mocked(apiClient.listBrowserImportProfiles).mockResolvedValueOnce({

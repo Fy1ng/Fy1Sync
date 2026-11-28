@@ -3,6 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
 import { discoverBrowserProfiles, publicBrowserProfile } from './browserProfiles'
+import { normalizeWindowsPath, resolveBrowserProcessTarget } from './browserCloser'
 
 const roots: string[] = []
 async function fixture() {
@@ -90,6 +91,18 @@ describe('browser Profile metadata discovery', () => {
     expect(publicData).not.toContain(f.root)
     expect(publicData).not.toContain('secret@brave.test')
     expect(new Set(found.map(profile => profile.id)).size).toBe(9)
+  })
+  it('passes the distinct discovered Chrome and Chromium data roots to process targeting', async () => {
+    const f = await fixture()
+    const chrome = path.join(f.local, 'Google/Chrome/User Data')
+    const chromium = path.join(f.local, 'Chromium/User Data')
+    await file(path.join(chrome, 'Default/Network/Cookies'))
+    await file(path.join(chromium, 'Default/Network/Cookies'))
+    const found = await discoverBrowserProfiles({ platform: 'win32', localAppData: f.local, appData: f.roaming })
+    expect(found.map(resolveBrowserProcessTarget)).toEqual([
+      expect.objectContaining({ imageName: 'chrome.exe', chromeProduct: 'chrome', expectedUserDataDir: normalizeWindowsPath(chrome) }),
+      { imageName: 'chrome.exe', chromeProduct: 'chromium', expectedUserDataDir: normalizeWindowsPath(chromium) },
+    ])
   })
   it('resolves Firefox registered, unregistered, and external Profiles with default flags', async () => {
     const f = await fixture()

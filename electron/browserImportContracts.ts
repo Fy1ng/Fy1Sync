@@ -39,7 +39,7 @@ export interface BrowserImportOutcome {
   signingReady?: boolean
 }
 export interface BrowserImportCloseResult {
-  status: 'closed' | 'not-running'
+  status: 'closed' | 'not-running' | 'window-open'
   browserName: string
 }
 export interface BrowserImportMethods {

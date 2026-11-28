@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import type { ChildProcess } from 'node:child_process'
+import { spawn as spawnPowerShell, type ChildProcess } from 'node:child_process'
 import { describe, expect, it, vi } from 'vitest'
 import { browserCloser, normalizeWindowsPath, resolveBrowserProcessTarget } from './browserCloser'
 import { BrowserImportError } from './browserImportError'
@@ -63,7 +63,8 @@ describe('browser process target resolution', () => {
       directory: 'C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default',
     })).toEqual({
       imageName: 'chrome.exe',
-      excludedPathFragments: ['\\google\\chrome beta\\', '\\google\\chrome dev\\', '\\google\\chrome sxs\\', '\\chromium\\'],
+      excludedPathFragments: ['\\google\\chrome beta\\', '\\google\\chrome dev\\', '\\google\\chrome sxs\\'],
+      chromeProduct: 'chrome',
       expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\google\\chrome\\user data',
     })
     expect(resolveBrowserProcessTarget({
@@ -73,6 +74,7 @@ describe('browser process target resolution', () => {
     })).toEqual({
       imageName: 'chrome.exe',
       requiredPathFragment: '\\google\\chrome sxs\\',
+      chromeProduct: 'chrome',
       expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\google\\chrome sxs\\user data',
     })
     expect(resolveBrowserProcessTarget({
@@ -108,7 +110,7 @@ describe('browser process target resolution', () => {
       directory: 'C:\\Users\\Alice\\AppData\\Local\\Chromium\\User Data\\Default',
     })).toEqual({
       imageName: 'chrome.exe',
-      requiredPathFragment: '\\chromium\\',
+      chromeProduct: 'chromium',
       expectedUserDataDir: 'c:\\users\\alice\\appdata\\local\\chromium\\user data',
     })
     expect(resolveBrowserProcessTarget({
@@ -161,6 +163,146 @@ describe('browser process target resolution', () => {
     })).toBeNull()
     expect(normalizeWindowsPath(' "C:/Users/Alice/User Data/" ')).toBe('c:\\users\\alice\\user data')
   })
+})
+
+describe.skipIf(process.platform !== 'win32')('Windows browser close script', () => {
+  interface ProcessFixture {
+    id: number
+    executable?: string
+    parentId?: number
+    commandLine?: string
+    product?: string
+    company?: string
+  }
+  interface CloseFixture {
+    processes: ProcessFixture[]
+    visiblePid?: number
+    mainWindowPid?: number
+    closeWindow?: boolean
+    visibleAfterCheck?: number
+  }
+
+  async function runScript(profile: DiscoveredBrowserProfile, fixture: CloseFixture) {
+    let stderr = ''
+    const waitForUnlock = vi.fn(async () => {})
+    const close = browserCloser({
+      gracefulTimeoutMs: 250, forceTimeoutMs: 500, waitForUnlock,
+      spawn(command, args, options) {
+        const script = Buffer.from(args[args.length - 1]!, 'base64').toString('utf16le')
+        const requestLine = '$req = ([Console]::In.ReadToEnd()) | ConvertFrom-Json'
+        // Replace OS probes and process actions before executing the production script.
+        const fixtureScript = String.raw`
+$fixture = $env:FY1SYNC_CLOSE_FIXTURE | ConvertFrom-Json
+$script:stopped = @()
+$script:closeRequested = $false
+$script:windowChecks = 0
+if ([BrowserCloseNative]::HasVisibleWindow([int[]]@())) { throw 'Unexpected window for empty process list' }
+function Get-BrowserProcesses {
+  foreach ($item in $fixture.processes) {
+    if ($item.id -notin $script:stopped) {
+      [pscustomobject]@{ ProcessId = [int]$item.id; ParentId = [int]$item.parentId; Path = $item.executable; Cmd = $item.commandLine }
+    }
+  }
+}
+function Get-ExecutableVersion([string]$executable) {
+  $item = $fixture.processes | Where-Object { $_.executable -eq $executable } | Select-Object -First 1
+  return @{ ProductName = $item.product; CompanyName = $item.company }
+}
+function Has-VisibleWindow([int[]]$pids) {
+  $script:windowChecks++
+  $windowOpen = $fixture.visiblePid -in $pids -and -not ($fixture.closeWindow -and $script:closeRequested)
+  return ($windowOpen -and $script:windowChecks -gt [int]$fixture.visibleAfterCheck)
+}
+function Get-Process {
+  [CmdletBinding()]
+  param([int]$Id)
+  $handle = if ($Id -eq $fixture.mainWindowPid) { [IntPtr]1 } else { [IntPtr]::Zero }
+  $proc = [pscustomobject]@{ Id = $Id; SessionId = 1; MainWindowHandle = $handle }
+  $proc | Add-Member -MemberType ScriptMethod -Name CloseMainWindow -Value {
+    [Console]::Error.WriteLine("close:$($this.Id)")
+    $script:closeRequested = $true
+    return $true
+  }
+  return $proc
+}
+function Stop-Process {
+  [CmdletBinding()]
+  param($InputObject, [switch]$Force)
+  $script:stopped += $InputObject.Id
+  [Console]::Error.WriteLine("stop:$($InputObject.Id)")
+}
+`
+        if (!script.includes(requestLine)) throw new Error('PowerShell fixture injection point missing')
+        const encoded = Buffer.from(script.replace(requestLine, fixtureScript + requestLine), 'utf16le').toString('base64')
+        const child = spawnPowerShell(command, [...args.slice(0, -1), encoded], {
+          ...options, env: { ...options.env, FY1SYNC_CLOSE_FIXTURE: JSON.stringify(fixture) },
+        })
+        child.stderr?.on('data', chunk => { stderr += chunk.toString('utf8') })
+        return child
+      },
+    })
+    const result = await close(profile, new AbortController().signal).catch(error => {
+      throw new Error(stderr || String(error), { cause: error })
+    })
+    return {
+      result, waitForUnlock,
+      closedPids: Array.from(stderr.matchAll(/^close:(\d+)\r?$/gm), match => Number(match[1])),
+      stoppedPids: Array.from(stderr.matchAll(/^stop:(\d+)\r?$/gm), match => Number(match[1])),
+    }
+  }
+
+  it.each([
+    { mainWindowPid: 101, visibleAfterCheck: 0, closedPids: [101] },
+    { mainWindowPid: undefined, visibleAfterCheck: 0, closedPids: [] },
+    { mainWindowPid: undefined, visibleAfterCheck: 2, closedPids: [] },
+  ])('leaves all targets running while any window is visible (%j)', async ({ mainWindowPid, visibleAfterCheck, closedPids }) => {
+    const closed = await runScript(edgeProfile, {
+      processes: [{ id: 101 }, { id: 102 }], visiblePid: 101, mainWindowPid, visibleAfterCheck,
+    })
+    expect(closed.result).toEqual({ status: 'window-open', browserName: 'Microsoft Edge' })
+    expect(closed.closedPids).toEqual(closedPids)
+    expect(closed.stoppedPids).toEqual([])
+    expect(closed.waitForUnlock).not.toHaveBeenCalled()
+  }, 20_000)
+
+  it('only force-stops the background processes left after the visible window closes', async () => {
+    const closed = await runScript(edgeProfile, {
+      processes: [{ id: 101 }, { id: 102 }], visiblePid: 101, mainWindowPid: 101, closeWindow: true,
+    })
+    expect(closed.result.status).toBe('closed')
+    expect(closed.closedPids).toEqual([101])
+    expect(closed.stoppedPids).toEqual([101, 102])
+    expect(closed.waitForUnlock).toHaveBeenCalledOnce()
+  }, 20_000)
+
+  it.each([
+    { browser: 'chromium', browserName: 'Chromium', install: 'Chromium', stoppedPids: [101, 106, 107] },
+    { browser: 'chrome', browserName: 'Google Chrome', install: 'Google\\Chrome', stoppedPids: [102, 108] },
+  ] as const)('isolates $browserName using executable identity and the selected data directory', async ({ browser, browserName, install, stoppedPids }) => {
+    const local = 'C:\\Users\\Alice\\AppData\\Local'
+    const userDataDir = `${local}\\${install}\\User Data`
+    const portable = 'D:\\Downloads\\snapshot\\chrome-win\\chrome.exe'
+    const closed = await runScript({
+      ...edgeProfile, browser, browserName, directory: `${userDataDir}\\Default`, localState: `${userDataDir}\\Local State`,
+    }, {
+      processes: [
+        { id: 101, executable: portable, product: 'Chromium' },
+        { id: 102, executable: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' },
+        { id: 103, executable: portable, commandLine: `"${portable}" "--user-data-dir=D:\\Other Profile"` },
+        { id: 104, executable: portable, parentId: 103 },
+        { id: 105, executable: 'D:\\Other Browser\\chrome.exe' },
+        { id: 106, executable: portable, commandLine: `"${portable}" --user-data-dir="${local}\\Chromium\\User Data"` },
+        { id: 107, executable: 'D:\\Tools\\snapshot\\chrome.exe', company: 'The Chromium Authors' },
+        { id: 108, executable: 'D:\\Tools\\chrome-win\\chrome.exe', product: 'Google Chrome' },
+        { id: 109, executable: 'C:\\Program Files\\Google\\Chrome Beta\\Application\\chrome.exe' },
+        { id: 110, executable: 'D:\\Other Browser\\chrome.exe', commandLine: `chrome.exe "--user-data-dir=${userDataDir}"` },
+        { id: 111, executable: 'D:\\Google\\Chrome\\Application\\chrome.exe', company: 'Other Vendor' },
+        { id: 112, executable: 'D:\\Chromium\\Application\\chrome.exe', product: 'Other Browser' },
+      ],
+    })
+    expect(closed.result.status).toBe('closed')
+    expect(closed.stoppedPids).toEqual(stoppedPids)
+  }, 20_000)
 })
 
 describe('browserCloser', () => {
