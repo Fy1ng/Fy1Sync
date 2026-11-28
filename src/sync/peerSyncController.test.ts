@@ -11,6 +11,7 @@ import {
   type ClientToServerMessage,
   type ServerToClientMessage,
 } from '../../sync-relay/protocol'
+import * as peerFingerprintCodec from './peerFingerprintCodec'
 import { PeerSyncController, type PeerSyncApiTransport } from './peerSyncController'
 
 function descriptor(label: string): MediaDescriptor {
@@ -201,6 +202,158 @@ const cleanup: Array<() => void> = []
 
 afterEach(() => {
   while (cleanup.length) cleanup.pop()!()
+  vi.restoreAllMocks()
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(settle => { resolve = settle })
+  return { promise, resolve }
+}
+
+async function startFingerprintCalibration() {
+  const engine = new MediaEngine()
+  const session = new Session({ engine, storage: memoryStorage() })
+  cleanup.push(() => session.dispose())
+  await session.loadSource('official', descriptor('本端'))
+  primeMediaElement(engine.element('official'), { duration: 600, currentTime: 120, seekableStart: 0, seekableEnd: 600 })
+  await session.setPlaying(true)
+
+  const listeners = new Set<(event: FeatureEvent) => void>()
+  const sent: ClientToServerMessage[] = []
+  const roomCode = '234567'
+  const peerAnchor = {
+    mediaTimelineEpoch: 'official:1:0', mediaTime: 100, srvWallMs: 1_000_000, rate: 1, playing: true,
+    backMarginSec: 100, forwardMarginSec: 5, calibrated: true, referenceRole: 'official' as const,
+    mapping: { originM: 0, originC: 0, slope: 1, mappingRevision: 1 },
+  }
+  const roomJoined = {
+    type: 'room_joined' as const, roomCode, hostId: 'host', memberId: 'guest', reconnectToken: 'guest-token', roomRevision: 1,
+    members: [
+      { memberId: 'host', nickname: '房主', joinedAt: 1, connected: true, anchor: peerAnchor },
+      { memberId: 'other', nickname: '队友', joinedAt: 2, connected: true, anchor: peerAnchor },
+      { memberId: 'guest', nickname: '本端', joinedAt: 3, connected: true, anchor: null },
+    ],
+  }
+  const emit = (message: ServerToClientMessage) => {
+    for (const listener of listeners) listener({ topic: 'peer-sync', data: { kind: 'message', message } })
+  }
+  const transport: PeerSyncApiTransport = {
+    connect: async () => ({
+      ok: true,
+      value: { state: 'connected', endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: SYNC_PROTOCOL_VERSION, error: null },
+    }),
+    send: async msg => {
+      sent.push(msg)
+      if (msg.type === 'clock_ping') emit({ type: 'clock_pong', seq: msg.seq, serverNowMs: 1_000_000 })
+      if (msg.type === 'join_room') emit(roomJoined)
+      return { ok: true, value: { sent: true } }
+    },
+    disconnect: async () => ({ ok: true, value: { disconnected: true } }),
+    subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener) },
+  }
+  const controller = new PeerSyncController(session, { transport, perfNow: () => 1_000 })
+  cleanup.push(() => controller.dispose())
+  await controller.joinRoom(roomCode, '本端')
+  const request = sent.find(msg => msg.type === 'request_fingerprint')
+  expect(request?.targetMemberId).toBe('host')
+  if (!request) throw new Error('expected a fingerprint request')
+  const response: Extract<ServerToClientMessage, { type: 'fingerprint_response' }> = {
+    type: 'fingerprint_response', roomCode, requestId: request.requestId, fromMemberId: 'host', ok: true,
+    mediaTimelineEpoch: peerAnchor.mediaTimelineEpoch, encoding: 'raw-64x36', payloadBase64: 'AA==', frameCount: 10,
+  }
+  const result = {
+    match: { status: 'ok' as const, pairs: Array.from({ length: 10 }, (_, i) => ({ a: 110 + i, b: 90 + i, cost: 0 })) },
+    localSpan: 9,
+  }
+  const expirePeerEpoch = () => emit({
+    type: 'anchor_patch', roomCode, memberId: 'host', roomRevision: 2,
+    anchor: { ...peerAnchor, mediaTimelineEpoch: 'official:2:0' },
+  })
+  return { session, engine, controller, sent, emit, response, result, expirePeerEpoch, roomJoined }
+}
+
+describe('PeerSyncController fingerprint calibration', () => {
+  it('ignores a response from another member, room or source and accepts the matching response', async () => {
+    const { session, controller, emit, response, result } = await startFingerprintCalibration()
+    const decode = vi.spyOn(peerFingerprintCodec, 'decodePeerWindow').mockResolvedValueOnce([])
+    const match = vi.spyOn(session, 'matchPeerFingerprints').mockResolvedValueOnce(result)
+
+    emit({ ...response, fromMemberId: 'other' })
+    emit({ ...response, roomCode: '345678' })
+    emit({ ...response, mediaTimelineEpoch: 'official:2:0' })
+    expect(decode).not.toHaveBeenCalled()
+    expect(controller.snapshot.matching).toBe(true)
+
+    emit(response)
+    await vi.waitFor(() => expect(controller.snapshot.matching).toBe(false))
+    expect(match).toHaveBeenCalledOnce()
+    expect(controller.snapshot.calibrated).toBe(true)
+  })
+
+  it.each(['peer source change', 'local source change', 'leaving the room', 'switching rooms'])(
+    'discards a result after %s during fingerprint decoding', async change => {
+      const { session, engine, controller, emit, response, result, expirePeerEpoch, roomJoined, sent } = await startFingerprintCalibration()
+      const decoding = deferred<Awaited<ReturnType<typeof peerFingerprintCodec.decodePeerWindow>>>()
+      const decode = vi.spyOn(peerFingerprintCodec, 'decodePeerWindow').mockReturnValueOnce(decoding.promise)
+      const match = vi.spyOn(session, 'matchPeerFingerprints').mockResolvedValueOnce(result)
+
+      emit(response)
+      expect(decode).toHaveBeenCalledOnce()
+      expect(controller.snapshot.matching).toBe(true)
+      if (change === 'peer source change') {
+        expirePeerEpoch()
+      } else if (change === 'local source change') {
+        const oldEpoch = session.peerPlaybackReading()?.mediaTimelineEpoch
+        await session.loadSource('official', descriptor('切换后的本端画面'))
+        primeMediaElement(engine.element('official'), { duration: 600, currentTime: 120, seekableStart: 0, seekableEnd: 600 })
+        await session.setPlaying(true)
+        expect(session.peerPlaybackReading()?.mediaTimelineEpoch).not.toBe(oldEpoch)
+      } else if (change === 'leaving the room') {
+        await controller.leaveRoom()
+      } else {
+        emit({ ...roomJoined, roomCode: '345678', members: [{ ...roomJoined.members[2]! }] })
+        expect(controller.snapshot.roomCode).toBe('345678')
+      }
+      decoding.resolve([])
+      await decoding.promise
+      expect(match).not.toHaveBeenCalled()
+      expect(controller.snapshot.matching).toBe(false)
+      expect(controller.snapshot.calibrated).toBe(false)
+      expect(sent.some(msg => msg.type === 'anchor_update' && msg.anchor.calibrated)).toBe(false)
+    },
+  )
+
+  it('discards a match when the peer changes source after decoding', async () => {
+    const { session, controller, emit, response, result, expirePeerEpoch, sent } = await startFingerprintCalibration()
+    const matching = deferred<Awaited<ReturnType<Session['matchPeerFingerprints']>>>()
+    vi.spyOn(peerFingerprintCodec, 'decodePeerWindow').mockResolvedValueOnce([])
+    const match = vi.spyOn(session, 'matchPeerFingerprints').mockReturnValueOnce(matching.promise)
+
+    emit(response)
+    await vi.waitFor(() => expect(match).toHaveBeenCalledOnce())
+    expirePeerEpoch()
+    matching.resolve(result)
+    await matching.promise
+    expect(controller.snapshot.matching).toBe(false)
+    expect(controller.snapshot.calibrated).toBe(false)
+    expect(sent.some(msg => msg.type === 'anchor_update' && msg.anchor.calibrated)).toBe(false)
+  })
+
+  it('exits an active expired room and preserves the notice after a late anchor is rejected', async () => {
+    const { controller, emit, sent } = await startFingerprintCalibration()
+    expect(controller.snapshot.inRoom).toBe(true)
+    expect(controller.snapshot.matching).toBe(true)
+    emit({ type: 'error', code: 'room-not-found', message: '房间已过期，已退出当前房间' })
+    emit({ type: 'error', code: 'not-in-room', message: '当前未加入房间' })
+    const sentBefore = sent.length
+    await controller.publishAnchorNow()
+    expect(sent).toHaveLength(sentBefore)
+    expect(controller.snapshot).toMatchObject({
+      connectionState: 'connected', inRoom: false, roomCode: null, memberId: null, hostId: null,
+      calibrated: false, matching: false, error: '房间不存在或已过期，已退出当前房间，请重新创建或加入',
+    })
+  })
 })
 
 describe('PeerSyncController two-peer workflow', () => {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
-import { SYNC_CLOSE_PROTOCOL_UNSUPPORTED, SYNC_PROTOCOL_VERSION, SYNC_WS_PATH, type ServerToClientMessage } from './protocol'
+import { MAX_WS_MESSAGE_BYTES, SYNC_CLOSE_PROTOCOL_UNSUPPORTED, SYNC_PROTOCOL_VERSION, SYNC_WS_PATH, type ServerToClientMessage } from './protocol'
 import { SyncRelayServer } from './server'
 
 function connectClient(url: string, headers?: Record<string, string>): Promise<{
@@ -92,7 +92,7 @@ describe('SyncRelayServer', () => {
     // On-demand fingerprint request/response routed directly between members.
     b.ws.send(JSON.stringify({ type: 'request_fingerprint', requestId: 'req-1', targetMemberId: created.memberId, maxSeconds: 20 }))
     const fpReq = await a.nextMessage()
-    expect(fpReq).toEqual({ type: 'fingerprint_request', requestId: 'req-1', fromMemberId: joined.memberId, maxSeconds: 20 })
+    expect(fpReq).toEqual({ type: 'fingerprint_request', roomCode: created.roomCode, requestId: 'req-1', fromMemberId: joined.memberId, maxSeconds: 20 })
 
     a.ws.send(JSON.stringify({
       type: 'fingerprint_response',
@@ -107,6 +107,7 @@ describe('SyncRelayServer', () => {
     const fpRes = await b.nextMessage()
     expect(fpRes.type).toBe('fingerprint_response')
     if (fpRes.type === 'fingerprint_response') {
+      expect(fpRes.roomCode).toBe(created.roomCode)
       expect(fpRes.ok).toBe(true)
       expect(fpRes.frameCount).toBe(10)
     }
@@ -238,6 +239,115 @@ describe('SyncRelayServer', () => {
 
     c1.ws.close()
     prober.ws.close()
+  })
+
+  it.each([
+    { name: 'binary', data: Buffer.from('fixture'), responseType: 'error' },
+    { name: 'text', data: JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION }), responseType: 'welcome' },
+  ])('closes on the first excess $name message without queuing further replies', async ({ data, responseType }) => {
+    const server = new SyncRelayServer({ now: () => 1_000, maxMessagesPerSecond: 3 })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const client = await connectClient(`ws://127.0.0.1:${port}${SYNC_WS_PATH}`)
+    const replies: string[] = []
+    client.ws.on('message', raw => replies.push(JSON.parse(raw.toString()).type))
+    for (let i = 0; i < 6; i++) client.ws.send(data)
+    expect(await client.closed).toMatchObject({ code: 1008 })
+    expect(replies).toEqual([responseType, responseType, responseType])
+  })
+
+  it('counts WebSocket pings before replying with pongs', async () => {
+    const server = new SyncRelayServer({ now: () => 1_000, maxMessagesPerSecond: 2 })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const client = await connectClient(`ws://127.0.0.1:${port}${SYNC_WS_PATH}`)
+    const pongs: string[] = []
+    client.ws.on('pong', data => pongs.push(data.toString()))
+    client.ws.ping('first')
+    client.ws.ping('second')
+    client.ws.ping('excess')
+    expect(await client.closed).toMatchObject({ code: 1008 })
+    expect(pongs).toEqual(['first', 'second'])
+  })
+
+  it('shares the rate budget across connections from one IP, including receiver-rejected oversized messages', async () => {
+    const server = new SyncRelayServer({ now: () => 1_000, trustProxy: true, maxMessagesPerIpPerSecond: 2 })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const url = `ws://127.0.0.1:${port}${SYNC_WS_PATH}`
+    const headers = { 'x-real-ip': '203.0.113.10' }
+    const oversize = await connectClient(url, headers)
+    oversize.ws.send('x'.repeat(MAX_WS_MESSAGE_BYTES + 1))
+    expect(await oversize.closed).toMatchObject({ code: 1009 })
+
+    const client = await connectClient(url, headers)
+    client.ws.send('{')
+    expect(await client.nextMessage()).toMatchObject({ type: 'error', code: 'invalid-message' })
+    client.ws.send(Buffer.from('fixture'))
+    expect(await client.closed).toMatchObject({ code: 1008 })
+
+    const other = await connectClient(url, { 'x-real-ip': '203.0.113.11' })
+    other.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION }))
+    expect(await other.nextMessage()).toMatchObject({ type: 'welcome' })
+  })
+
+  it('closes after repeated invalid JSON across rate windows without replying to the last violation', async () => {
+    let now = 1_000
+    const server = new SyncRelayServer({ now: () => now })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const client = await connectClient(`ws://127.0.0.1:${port}${SYNC_WS_PATH}`)
+    const replies: string[] = []
+    client.ws.on('message', raw => replies.push(JSON.parse(raw.toString()).type))
+    for (let i = 0; i < 7; i++) {
+      now += 1_000
+      client.ws.send('{')
+      expect(await client.nextMessage()).toMatchObject({ type: 'error', code: 'invalid-message' })
+    }
+    now += 1_000
+    client.ws.send('{')
+    expect(await client.closed).toMatchObject({ code: 1008 })
+    expect(replies).toHaveLength(7)
+  })
+
+  it.each(['scheduled sweep', 'room capacity sweep'])('notifies all connected members and clears their membership on %s', async trigger => {
+    let now = 1_000
+    const server = new SyncRelayServer({ now: () => now, maxRoomLifetimeMs: 10_000, maxRooms: 1 })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const url = `ws://127.0.0.1:${port}${SYNC_WS_PATH}`
+    const host = await connectClient(url)
+    const guest = await connectClient(url)
+    for (const client of [host, guest]) {
+      client.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION }))
+      expect(await client.nextMessage()).toMatchObject({ type: 'welcome' })
+    }
+    host.ws.send(JSON.stringify({ type: 'create_room', nickname: 'Host' }))
+    const created = await host.nextMessage()
+    if (created.type !== 'room_joined') throw new Error('expected room_joined')
+    guest.ws.send(JSON.stringify({ type: 'join_room', roomCode: created.roomCode, nickname: 'Guest' }))
+    expect(await guest.nextMessage()).toMatchObject({ type: 'room_joined' })
+    expect(await host.nextMessage()).toMatchObject({ type: 'room_state' })
+
+    now += 10_000
+    if (trigger === 'scheduled sweep') {
+      server.sweepNow()
+    } else {
+      const next = await connectClient(url)
+      next.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION }))
+      expect(await next.nextMessage()).toMatchObject({ type: 'welcome' })
+      next.ws.send(JSON.stringify({ type: 'create_room', nickname: 'Next' }))
+      expect(await next.nextMessage()).toMatchObject({ type: 'room_joined' })
+    }
+    for (const client of [host, guest]) {
+      expect(await client.nextMessage()).toEqual({ type: 'error', code: 'room-not-found', message: '房间已过期，已退出当前房间' })
+      client.ws.send(JSON.stringify({
+        type: 'anchor_update',
+        anchor: { mediaTimelineEpoch: 'official:1:0', mediaTime: 100, srvWallMs: now, rate: 1, playing: true,
+          backMarginSec: 40, forwardMarginSec: 5, calibrated: false, referenceRole: 'official' },
+      }))
+      expect(await client.nextMessage()).toMatchObject({ type: 'error', code: 'not-in-room' })
+    }
   })
 
   it('drops and terminates backed-up recipients past maxSocketBufferedBytes on fingerprint_response forwarding', async () => {

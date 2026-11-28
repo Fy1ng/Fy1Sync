@@ -129,9 +129,11 @@ export type ServerToClientMessage =
     roomRevision: number
     anchor: PeerAnchorPayload
   }
-  | { type: 'fingerprint_request'; requestId: string; fromMemberId: string; maxSeconds: number }
+  // Older v1 relays omit roomCode; the controller also binds each request to its local room context.
+  | { type: 'fingerprint_request'; roomCode?: string; requestId: string; fromMemberId: string; maxSeconds: number }
   | {
     type: 'fingerprint_response'
+    roomCode?: string
     requestId: string
     fromMemberId: string
     ok: boolean

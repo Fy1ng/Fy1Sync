@@ -58,6 +58,11 @@ export interface RoomStateView {
   members: PeerRoomMemberSnapshot[]
 }
 
+interface RoomSweepResult {
+  updated: RoomStateView[]
+  destroyed: string[]
+}
+
 export type ManagerResult<T> =
   | { ok: true; value: T }
   | { ok: false; code: SyncErrorCode; message: string }
@@ -93,7 +98,7 @@ export class RoomManager {
   private readonly createBuckets = new Map<string, number[]>()
   private readonly joinFailBuckets = new Map<string, number[]>()
 
-  constructor(options: RoomManagerOptions = {}) {
+  constructor(options: RoomManagerOptions = {}, private readonly onSweep?: (result: RoomSweepResult) => void) {
     this.now = options.now ?? Date.now
     this.random = options.random ?? (bytes => randomBytes(bytes))
     this.maxRooms = options.maxRooms ?? DEFAULTS.maxRooms
@@ -313,7 +318,7 @@ export class RoomManager {
   }
 
   /** Reap expired disconnected members (including host handover) and expired rooms. */
-  sweep(now = this.now()): { updated: RoomStateView[]; destroyed: string[] } {
+  sweep(now = this.now()): RoomSweepResult {
     const updated: RoomStateView[] = []
     const destroyed: string[] = []
     for (const [code, room] of this.rooms) {
@@ -336,7 +341,9 @@ export class RoomManager {
     }
     this.pruneBucketMap(this.createBuckets, this.createRateWindowMs, now)
     this.pruneBucketMap(this.joinFailBuckets, this.joinFailRateWindowMs, now)
-    return { updated, destroyed }
+    const result = { updated, destroyed }
+    this.onSweep?.(result)
+    return result
   }
 
   getRoomState(roomCode: string): RoomStateView | null {

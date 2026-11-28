@@ -21,10 +21,22 @@ import {
 } from './protocol'
 import { RoomManager, type RoomManagerOptions, type RoomStateView } from './roomManager'
 
+const MAX_SESSION_VIOLATIONS = 8
+const MAX_IP_VIOLATIONS_PER_SECOND = 16
+const POLICY_CLOSE_TIMEOUT_MS = 1_000
+const RATE_LIMIT_CLOSE_REASON = '发送过于频繁，连接已关闭'
+const INVALID_MESSAGE_CLOSE_REASON = '收到过多无效消息，连接已关闭'
+
+interface InboundRateBucket {
+  messages: number
+  violations: number
+}
+
 export interface SyncRelayServerOptions extends RoomManagerOptions {
   sweepIntervalMs?: number
   pingIntervalMs?: number
   maxMessagesPerSecond?: number
+  maxMessagesPerIpPerSecond?: number
   maxConnections?: number
   maxConnectionsPerIp?: number
   helloTimeoutMs?: number
@@ -44,6 +56,7 @@ interface ClientSession {
   alive: boolean
   rateWindowSec: number
   rateWindowCount: number
+  violations: number
   disconnected: boolean
 }
 
@@ -53,6 +66,8 @@ export class SyncRelayServer {
   private readonly sweepIntervalMs: number
   private readonly pingIntervalMs: number
   private readonly maxMessagesPerSecond: number
+  private readonly maxMessagesPerIpPerSecond: number
+  private readonly maxRateLimitBuckets: number
   private readonly maxConnections: number
   private readonly maxConnectionsPerIp: number
   private readonly helloTimeoutMs: number
@@ -64,6 +79,8 @@ export class SyncRelayServer {
   private readonly wss: WebSocketServer
   private readonly sessions = new Set<ClientSession>()
   private readonly connectionsByRateKey = new Map<string, number>()
+  private readonly inboundByRateKey = new Map<string, InboundRateBucket>()
+  private inboundWindowSec = 0
   private readonly roomSessions = new Map<string, Set<ClientSession>>()
   private readonly memberSockets = new Map<string, ClientSession>()
   private sweepTimer: ReturnType<typeof setInterval> | null = null
@@ -72,10 +89,12 @@ export class SyncRelayServer {
 
   constructor(options: SyncRelayServerOptions = {}) {
     this.now = options.now ?? Date.now
-    this.manager = new RoomManager(options)
+    this.manager = new RoomManager(options, result => this.applyRoomSweep(result))
     this.sweepIntervalMs = options.sweepIntervalMs ?? 5_000
     this.pingIntervalMs = options.pingIntervalMs ?? 25_000
     this.maxMessagesPerSecond = options.maxMessagesPerSecond ?? 30
+    this.maxMessagesPerIpPerSecond = options.maxMessagesPerIpPerSecond ?? 120
+    this.maxRateLimitBuckets = options.maxRateLimitBuckets ?? 10_000
     this.maxConnections = options.maxConnections ?? 8_000
     this.maxConnectionsPerIp = options.maxConnectionsPerIp ?? 16
     this.helloTimeoutMs = options.helloTimeoutMs ?? 10_000
@@ -89,7 +108,10 @@ export class SyncRelayServer {
 
     this.wss = new WebSocketServer({
       noServer: true,
+      autoPong: false,
+      allowSynchronousEvents: false,
       maxPayload: MAX_WS_MESSAGE_BYTES,
+      maxFragments: 256,
       perMessageDeflate: false,
     })
 
@@ -164,6 +186,7 @@ export class SyncRelayServer {
     }
     this.sessions.clear()
     this.connectionsByRateKey.clear()
+    this.inboundByRateKey.clear()
     this.roomSessions.clear()
     this.memberSockets.clear()
     await new Promise<void>(resolve => this.wss.close(() => resolve()))
@@ -257,6 +280,7 @@ export class SyncRelayServer {
       alive: true,
       rateWindowSec: 0,
       rateWindowCount: 0,
+      violations: 0,
       disconnected: false,
     }
     this.sessions.add(session)
@@ -269,16 +293,34 @@ export class SyncRelayServer {
       session.helloTimer.unref?.()
     }
 
-    socket.on('pong', () => { session.alive = true })
+    socket.on('ping', data => {
+      if (!this.allowInbound(session)) return
+      if (socket.bufferedAmount >= this.maxSocketBufferedBytes) {
+        socket.terminate()
+        return
+      }
+      socket.pong(data)
+    })
+    socket.on('pong', () => {
+      if (this.allowInbound(session)) session.alive = true
+    })
     socket.on('message', (data, isBinary) => {
+      if (!this.allowInbound(session)) return
       if (isBinary) {
-        this.send(socket, { type: 'error', code: 'invalid-message', message: '消息格式无效' })
+        this.rejectInvalidMessage(session, 'invalid-message', '消息格式无效')
         return
       }
       this.handleRawMessage(session, data)
     })
     socket.on('close', () => this.onDisconnect(session))
-    socket.on('error', () => { /* close event follows */ })
+    socket.on('error', (error: NodeJS.ErrnoException) => {
+      if (!error.code?.startsWith('WS_ERR_')) return
+      // The receiver already sent a protocol close (e.g. 1009) before emitting this error.
+      const bucket = this.countInbound(session)
+      if (bucket) bucket.violations++
+      session.violations++
+      this.closeInbound(session, INVALID_MESSAGE_CLOSE_REASON)
+    })
   }
 
   private expireUnauthenticatedSession(session: ClientSession): void {
@@ -289,35 +331,82 @@ export class SyncRelayServer {
     }
   }
 
-  private handleRawMessage(session: ClientSession, data: RawData): void {
+  private countInbound(session: ClientSession): InboundRateBucket | undefined {
     const sec = Math.floor(this.now() / 1_000)
     if (session.rateWindowSec !== sec) {
       session.rateWindowSec = sec
       session.rateWindowCount = 0
     }
-    if (session.rateWindowCount >= this.maxMessagesPerSecond) {
-      this.send(session.socket, { type: 'error', code: 'rate-limited', message: '发送过于频繁，请稍后再试' })
+    session.rateWindowCount++
+    if (this.inboundWindowSec !== sec) {
+      this.inboundWindowSec = sec
+      this.inboundByRateKey.clear()
+    }
+    let bucket = this.inboundByRateKey.get(session.rateKey)
+    if (!bucket) {
+      if (this.inboundByRateKey.size >= this.maxRateLimitBuckets) return
+      bucket = { messages: 0, violations: 0 }
+      this.inboundByRateKey.set(session.rateKey, bucket)
+    }
+    bucket.messages++
+    return bucket
+  }
+
+  private allowInbound(session: ClientSession): boolean {
+    if (session.socket.readyState !== WebSocket.OPEN) return false
+    const bucket = this.countInbound(session)
+    if (!bucket || session.rateWindowCount > this.maxMessagesPerSecond
+      || bucket.messages > this.maxMessagesPerIpPerSecond) {
+      this.closeInbound(session, RATE_LIMIT_CLOSE_REASON)
+      return false
+    }
+    if (bucket.violations >= MAX_IP_VIOLATIONS_PER_SECOND) {
+      this.closeInbound(session, INVALID_MESSAGE_CLOSE_REASON)
+      return false
+    }
+    return true
+  }
+
+  private rejectInvalidMessage(session: ClientSession, code: 'invalid-message' | 'hello-required', message: string): void {
+    const bucket = this.inboundByRateKey.get(session.rateKey)!
+    bucket.violations++
+    session.violations++
+    if (session.violations >= MAX_SESSION_VIOLATIONS || bucket.violations >= MAX_IP_VIOLATIONS_PER_SECOND) {
+      this.closeInbound(session, INVALID_MESSAGE_CLOSE_REASON)
       return
     }
-    session.rateWindowCount++
+    this.send(session.socket, { type: 'error', code, message })
+  }
 
+  private closeInbound(session: ClientSession, reason: string): void {
+    const { socket } = session
+    if (socket.readyState === WebSocket.CLOSED || socket.isPaused) return
+    // Stop new reads immediately and give the close frame a short time to flush.
+    socket.pause()
+    socket.close(1008, reason)
+    const timer = setTimeout(() => socket.terminate(), POLICY_CLOSE_TIMEOUT_MS)
+    timer.unref?.()
+    socket.once('close', () => clearTimeout(timer))
+  }
+
+  private handleRawMessage(session: ClientSession, data: RawData): void {
     let parsedJson: unknown
     try {
       parsedJson = JSON.parse(data.toString('utf8'))
     } catch {
-      this.send(session.socket, { type: 'error', code: 'invalid-message', message: '消息 JSON 解析失败' })
+      this.rejectInvalidMessage(session, 'invalid-message', '消息 JSON 解析失败')
       return
     }
 
     const msg = parseClientMessage(parsedJson)
     if (!msg) {
-      this.send(session.socket, { type: 'error', code: 'invalid-message', message: '消息字段不合法' })
+      this.rejectInvalidMessage(session, 'invalid-message', '消息字段不合法')
       return
     }
 
     if (!session.helloDone) {
       if (msg.type !== 'hello') {
-        this.send(session.socket, { type: 'error', code: 'hello-required', message: '请先完成协议握手' })
+        this.rejectInvalidMessage(session, 'hello-required', '请先完成协议握手')
         return
       }
       if (msg.protocolVersion < SYNC_MIN_PROTOCOL_VERSION || msg.protocolVersion > SYNC_MAX_PROTOCOL_VERSION) {
@@ -422,16 +511,19 @@ export class SyncRelayServer {
           return
         }
         const updated = this.manager.updateAnchor(session.roomCode, session.memberId, msg.anchor)
-        if (updated) {
-          // Incremental single-member patch to peers only (excludes sender; O(N) instead of O(N^2) bytes).
-          this.broadcastToRoom(session.roomCode, {
-            type: 'anchor_patch',
-            roomCode: session.roomCode,
-            memberId: session.memberId,
-            roomRevision: updated.roomRevision,
-            anchor: msg.anchor,
-          }, session.memberId)
+        if (!updated) {
+          this.detachFromCurrentRoom(session, false)
+          this.send(session.socket, { type: 'error', code: 'not-in-room', message: '当前未加入房间' })
+          return
         }
+        // Incremental single-member patch to peers only (excludes sender; O(N) instead of O(N^2) bytes).
+        this.broadcastToRoom(session.roomCode, {
+          type: 'anchor_patch',
+          roomCode: session.roomCode,
+          memberId: session.memberId,
+          roomRevision: updated.roomRevision,
+          anchor: msg.anchor,
+        }, session.memberId)
         return
       }
       case 'set_host': {
@@ -456,6 +548,7 @@ export class SyncRelayServer {
         if (!target || target.socket.readyState !== WebSocket.OPEN) {
           this.send(session.socket, {
             type: 'fingerprint_response',
+            roomCode: session.roomCode,
             requestId: msg.requestId,
             fromMemberId: msg.targetMemberId,
             ok: false,
@@ -465,6 +558,7 @@ export class SyncRelayServer {
         }
         this.send(target.socket, {
           type: 'fingerprint_request',
+          roomCode: session.roomCode,
           requestId: msg.requestId,
           fromMemberId: session.memberId,
           maxSeconds: msg.maxSeconds ?? 60,
@@ -478,6 +572,7 @@ export class SyncRelayServer {
         // Enforce strict send backpressure before forwarding large fingerprint payloads.
         this.send(recipient.socket, {
           type: 'fingerprint_response',
+          roomCode: session.roomCode,
           requestId: msg.requestId,
           fromMemberId: session.memberId,
           ok: msg.ok,
@@ -583,8 +678,21 @@ export class SyncRelayServer {
         }
       }
     }
-    const { updated, destroyed } = this.manager.sweep(now)
-    for (const code of destroyed) this.roomSessions.delete(code)
+    this.manager.sweep(now)
+  }
+
+  private applyRoomSweep({ updated, destroyed }: ReturnType<RoomManager['sweep']>): void {
+    for (const code of destroyed) {
+      const bucket = this.roomSessions.get(code)
+      if (!bucket) continue
+      for (const session of bucket) {
+        this.detachFromCurrentRoom(session, false)
+        if (!this.send(session.socket, { type: 'error', code: 'room-not-found', message: '房间已过期，已退出当前房间' })) {
+          // A client that missed the notification must reconnect and check its room membership.
+          session.socket.terminate()
+        }
+      }
+    }
     for (const state of updated) {
       this.broadcastRoomState(state)
     }

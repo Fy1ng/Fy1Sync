@@ -48,6 +48,7 @@ const MANUAL_MARK_WINDOW_MS = 15_000
 const FINGERPRINT_CACHE_TTL_MS = 3_000
 const DEFAULT_FINGERPRINT_WINDOW_SECONDS = 60
 const MAX_FINGERPRINT_WINDOW_SECONDS = 60
+const FINGERPRINT_REQUEST_STATUS = '正在请求共同画面指纹…'
 
 export interface PeerSyncApiTransport {
   connect(): Promise<ApiResult<PeerSyncTransportStatus>>
@@ -112,6 +113,17 @@ interface PendingMark {
   receivedPerfMs: number
 }
 
+interface PendingFingerprintRequest {
+  requestId: string
+  roomCode: string
+  memberId: string
+  targetMemberId: string
+  localEpoch: string
+  targetEpoch: string
+  silent: boolean
+  timer: ReturnType<typeof setTimeout> | null
+}
+
 export class PeerSyncController {
   private readonly session: Session
   private readonly transport: PeerSyncApiTransport
@@ -127,7 +139,6 @@ export class PeerSyncController {
   private nickname = loadSavedNickname()
   private members: PeerRoomMemberSnapshot[] = []
   private mapping: LocalPeerMapping | null = null
-  private matching = false
   private statusText: string | null = null
   private error: string | null = null
   private pendingWaitSeconds: number | null = null
@@ -137,7 +148,7 @@ export class PeerSyncController {
 
   private pingSeq = 0
   private readonly pendingPings = new Map<number, number>()
-  private readonly pendingFpRequests = new Map<string, { targetMemberId: string; silent: boolean; timer: ReturnType<typeof setTimeout> }>()
+  private pendingFingerprintRequest: PendingFingerprintRequest | null = null
   private lastLocalMark: PendingMark | null = null
   private lastRemoteMark: PendingMark | null = null
   private lastSeenEpoch: string | null = null
@@ -460,18 +471,18 @@ export class PeerSyncController {
     this.clearReconnect()
     this.stopLoops()
     this.clearPendingRequests()
+    this.roomCode = null
+    this.memberId = null
     this.session.setPeerSyncActive(false)
     this.session.cancelPeerSyncWait(false)
     this.clearFollowRate()
     this.autoFollowEnabled = false
     this.autoFollowPausedByUser = false
-    this.roomCode = null
-    this.memberId = null
     this.reconnectToken = null
     this.hostId = null
     this.members = []
     this.mapping = null
-    this.matching = false
+    this.lastFingerprintAttemptAt = -Infinity
     this.pendingWaitSeconds = null
     this.lastLocalMark = null
     this.lastRemoteMark = null
@@ -556,11 +567,12 @@ export class PeerSyncController {
         this.stopLoops()
         this.clearFollowRate()
         this.clockBurstInFlight = false
+        this.clearPendingRequests()
       } else if ((event.status.state === 'error' || event.status.state === 'disconnected')
         && this.roomCode && !this.leavingRoom && prev === 'connected') {
         this.clearFollowRate()
         this.clockBurstInFlight = false
-        this.pendingPings.clear()
+        this.clearPendingRequests()
         this.scheduleReconnect()
       }
       this.notify()
@@ -592,6 +604,9 @@ export class PeerSyncController {
         return
       }
       case 'room_joined': {
+        if (this.roomCode && (this.roomCode !== msg.roomCode || this.memberId !== msg.memberId)) {
+          this.resetLocalRoomState()
+        }
         this.roomCode = msg.roomCode
         this.memberId = msg.memberId
         this.reconnectToken = msg.reconnectToken
@@ -613,6 +628,7 @@ export class PeerSyncController {
         if (msg.roomCode !== this.roomCode) return
         this.hostId = msg.hostId
         this.members = msg.members
+        this.invalidateStaleFingerprintRequest()
         this.ensureRootMappingIfHost()
         if (!this.mapping && this.hasCalibratedRemotePeer()) {
           void this.requestPeerFingerprint(true)
@@ -628,6 +644,7 @@ export class PeerSyncController {
         const updated = [...this.members]
         updated[idx] = { ...updated[idx]!, anchor: msg.anchor }
         this.members = updated
+        this.invalidateStaleFingerprintRequest()
         if (!this.mapping && this.hasCalibratedRemotePeer()) {
           void this.requestPeerFingerprint(true)
         }
@@ -636,7 +653,7 @@ export class PeerSyncController {
         return
       }
       case 'fingerprint_request': {
-        void this.respondWithFingerprints(msg.requestId, msg.fromMemberId, msg.maxSeconds)
+        void this.respondWithFingerprints(msg)
         return
       }
       case 'fingerprint_response': {
@@ -666,13 +683,14 @@ export class PeerSyncController {
           this.clearReconnect()
           this.stopLoops()
         } else if ((msg.code === 'room-not-found' || msg.code === 'not-in-room') && this.roomCode) {
-          // Relay restarted or room expired while reconnecting: exit zombie room cleanly.
+          // The relay can expire a room while this transport remains connected.
           this.resetLocalRoomState()
-          this.error = '房间不存在或已失效，已退出当前房间，请重新创建或加入'
+          this.error = '房间不存在或已过期，已退出当前房间，请重新创建或加入'
           this.statusText = null
           this.notify()
           return
         }
+        if (msg.code === 'not-in-room' && !this.roomCode) return
         this.error = msg.message
         this.notify()
         return
@@ -687,6 +705,7 @@ export class PeerSyncController {
     let shouldPublish = false
     if (epoch !== this.lastSeenEpoch) {
       this.lastSeenEpoch = epoch
+      this.invalidateStaleFingerprintRequest()
       shouldPublish = true
       if (this.mapping && epoch !== this.mapping.mediaTimelineEpoch) {
         // Hard invalidation on source reload or HLS discontinuity (never on normal seek).
@@ -746,7 +765,9 @@ export class PeerSyncController {
   }
 
   private async requestPeerFingerprint(silent: boolean): Promise<void> {
-    if (!this.roomCode || !this.memberId || this.matching) return
+    const { roomCode, memberId } = this
+    if (!roomCode || !memberId || this.leavingRoom || this.pendingFingerprintRequest
+      || this.connectionState !== 'connected') return
     const reading = this.session.peerPlaybackReading()
     if (!reading || !reading.playing) {
       if (!silent) {
@@ -756,7 +777,7 @@ export class PeerSyncController {
       return
     }
     const target = this.pickCalibrationTarget()
-    if (!target) {
+    if (!target?.anchor) {
       if (!silent) {
         this.statusText = '等待房主或已标定队友就绪…'
         this.notify()
@@ -768,126 +789,167 @@ export class PeerSyncController {
     this.lastFingerprintAttemptAt = now
 
     const requestId = `fp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-    this.matching = true
-    if (!silent) this.statusText = '正在请求共同画面指纹…'
+    const pending: PendingFingerprintRequest = {
+      requestId,
+      roomCode,
+      memberId,
+      targetMemberId: target.memberId,
+      localEpoch: reading.mediaTimelineEpoch,
+      targetEpoch: target.anchor.mediaTimelineEpoch,
+      silent,
+      timer: setTimeout(() => {
+        if (this.pendingFingerprintRequest !== pending) return
+        this.clearFingerprintRequest()
+        if (!silent) this.statusText = '画面指纹请求超时，可使用「打标对齐」'
+        this.notify()
+      }, 10_000),
+    }
+    this.pendingFingerprintRequest = pending
+    if (!silent) this.statusText = FINGERPRINT_REQUEST_STATUS
     this.notify()
+    if (!this.getFingerprintContext(pending)) return
 
-    const timer = setTimeout(() => {
-      this.pendingFpRequests.delete(requestId)
-      this.matching = false
-      if (!silent) this.statusText = '画面指纹请求超时，可使用「打标对齐」'
-      this.notify()
-    }, 10_000)
-
-    this.pendingFpRequests.set(requestId, { targetMemberId: target.memberId, silent, timer })
-    await this.send({
+    const result = await this.transport.send({
       type: 'request_fingerprint',
       requestId,
       targetMemberId: target.memberId,
       maxSeconds: DEFAULT_FINGERPRINT_WINDOW_SECONDS,
     })
+    if (!this.getFingerprintContext(pending) || pending.timer === null) return
+    if (!result.ok || !result.value.sent) {
+      this.clearFingerprintRequest()
+      this.error = result.ok ? result.value.error ?? '消息发送失败' : result.message
+      this.notify()
+    }
   }
 
-  private async respondWithFingerprints(requestId: string, fromMemberId: string, maxSeconds: number): Promise<void> {
-    const reading = this.session.peerPlaybackReading()
-    if (!reading) {
-      await this.send({ type: 'fingerprint_response', requestId, toMemberId: fromMemberId, ok: false, reason: 'no-source' })
+  private async respondWithFingerprints(
+    msg: Extract<ServerToClientMessage, { type: 'fingerprint_request' }>,
+  ): Promise<void> {
+    const { roomCode, memberId } = this
+    if (!roomCode || !memberId || (msg.roomCode !== undefined && msg.roomCode !== roomCode)) return
+    const { requestId, fromMemberId, maxSeconds } = msg
+    const requester = this.members.find(member => member.memberId === fromMemberId && member.connected)
+    if (!requester) return
+    const requesterEpoch = requester.anchor?.mediaTimelineEpoch
+    const epoch = this.session.peerPlaybackReading()?.mediaTimelineEpoch
+    const isCurrent = () => {
+      const peer = this.members.find(member => member.memberId === fromMemberId && member.connected)
+      return !this.leavingRoom && this.connectionState === 'connected'
+        && this.roomCode === roomCode && this.memberId === memberId
+        && this.session.peerPlaybackReading()?.mediaTimelineEpoch === epoch
+        && Boolean(peer && (requesterEpoch === undefined || peer.anchor?.mediaTimelineEpoch === requesterEpoch))
+    }
+    const response = { type: 'fingerprint_response', requestId, toMemberId: fromMemberId } as const
+    if (!isCurrent()) return
+    if (!epoch) {
+      await this.transport.send({ ...response, ok: false, reason: 'no-source' })
       return
     }
     const clampedSeconds = Math.max(5, Math.min(MAX_FINGERPRINT_WINDOW_SECONDS, maxSeconds))
     const nowPerf = this.perfNow()
-    const cached = this.encodedWindowCache
-    if (cached && cached.epoch === reading.mediaTimelineEpoch
-      && cached.maxSeconds === clampedSeconds
-      && nowPerf - cached.createdAtPerfMs <= FINGERPRINT_CACHE_TTL_MS) {
-      await this.send({
-        type: 'fingerprint_response',
-        requestId,
-        toMemberId: fromMemberId,
-        ok: true,
-        mediaTimelineEpoch: reading.mediaTimelineEpoch,
-        encoding: cached.encoded.encoding,
-        payloadBase64: cached.encoded.payloadBase64,
-        frameCount: cached.encoded.frameCount,
-      })
-      return
-    }
-    const frames = await this.session.exportPeerFingerprints(clampedSeconds)
-    if (frames.length < 8) {
-      await this.send({ type: 'fingerprint_response', requestId, toMemberId: fromMemberId, ok: false, reason: 'short-window' })
-      return
-    }
-    try {
-      const encoded = await encodePeerWindow(frames)
-      this.encodedWindowCache = {
-        epoch: reading.mediaTimelineEpoch,
-        maxSeconds: clampedSeconds,
-        createdAtPerfMs: this.perfNow(),
-        encoded,
+    let cached = this.encodedWindowCache
+    if (!cached || cached.epoch !== epoch || cached.maxSeconds !== clampedSeconds
+      || nowPerf - cached.createdAtPerfMs > FINGERPRINT_CACHE_TTL_MS) {
+      try {
+        const frames = await this.session.exportPeerFingerprints(clampedSeconds)
+        if (!isCurrent()) return
+        if (frames.length < 8) {
+          await this.transport.send({ ...response, ok: false, reason: 'short-window' })
+          return
+        }
+        const encoded = await encodePeerWindow(frames)
+        if (!isCurrent()) return
+        cached = { epoch, maxSeconds: clampedSeconds, createdAtPerfMs: this.perfNow(), encoded }
+        this.encodedWindowCache = cached
+      } catch {
+        if (isCurrent()) await this.transport.send({ ...response, ok: false, reason: 'encode-failed' })
+        return
       }
-      await this.send({
-        type: 'fingerprint_response',
-        requestId,
-        toMemberId: fromMemberId,
-        ok: true,
-        mediaTimelineEpoch: reading.mediaTimelineEpoch,
-        encoding: encoded.encoding,
-        payloadBase64: encoded.payloadBase64,
-        frameCount: encoded.frameCount,
-      })
-    } catch {
-      await this.send({ type: 'fingerprint_response', requestId, toMemberId: fromMemberId, ok: false, reason: 'encode-failed' })
     }
+    await this.transport.send({
+      ...response,
+      ok: true,
+      mediaTimelineEpoch: epoch,
+      encoding: cached.encoded.encoding,
+      payloadBase64: cached.encoded.payloadBase64,
+      frameCount: cached.encoded.frameCount,
+    })
+  }
+
+  private getFingerprintContext(pending: PendingFingerprintRequest) {
+    if (this.pendingFingerprintRequest !== pending || this.leavingRoom || this.connectionState !== 'connected'
+      || this.roomCode !== pending.roomCode || this.memberId !== pending.memberId) return null
+    const reading = this.session.peerPlaybackReading()
+    if (!reading || reading.mediaTimelineEpoch !== pending.localEpoch) return null
+    const peer = this.members.find(m => m.memberId === pending.targetMemberId)
+    if (!peer?.connected || !peer.anchor?.calibrated || !peer.anchor.mapping
+      || peer.anchor.mediaTimelineEpoch !== pending.targetEpoch) return null
+    return { reading, peerMapping: peer.anchor.mapping }
+  }
+
+  private invalidateStaleFingerprintRequest(): void {
+    const pending = this.pendingFingerprintRequest
+    if (pending && !this.getFingerprintContext(pending)) this.clearFingerprintRequest()
+  }
+
+  private clearFingerprintRequest(): void {
+    const pending = this.pendingFingerprintRequest
+    if (!pending) return
+    if (pending.timer !== null) clearTimeout(pending.timer)
+    this.pendingFingerprintRequest = null
+    if (this.statusText === FINGERPRINT_REQUEST_STATUS) this.statusText = null
   }
 
   private async handleFingerprintResponse(
     msg: Extract<ServerToClientMessage, { type: 'fingerprint_response' }>,
   ): Promise<void> {
-    const pending = this.pendingFpRequests.get(msg.requestId)
-    if (!pending) return
+    const pending = this.pendingFingerprintRequest
+    if (!pending || pending.timer === null || pending.requestId !== msg.requestId
+      || pending.targetMemberId !== msg.fromMemberId
+      || (msg.roomCode !== undefined && msg.roomCode !== pending.roomCode)
+      || (msg.ok && msg.mediaTimelineEpoch !== pending.targetEpoch)) return
+    if (!this.getFingerprintContext(pending)) {
+      this.clearFingerprintRequest()
+      this.notify()
+      return
+    }
     clearTimeout(pending.timer)
-    this.pendingFpRequests.delete(msg.requestId)
-    this.matching = false
-
-    if (!msg.ok || !msg.encoding || !msg.payloadBase64) {
-      if (!pending.silent) {
-        this.statusText = msg.reason === 'short-window'
-          ? '对方画面缓冲尚短，请多播几秒后重试或使用「打标对齐」'
-          : '对方暂无法提供画面指纹，可使用「打标对齐」'
-      }
-      this.notify()
-      return
-    }
-
-    const peer = this.members.find(m => m.memberId === msg.fromMemberId)
-    const peerMapping = peer?.anchor?.mapping
-    const reading = this.session.peerPlaybackReading()
-    if (!peerMapping || !reading) {
-      this.notify()
-      return
-    }
+    pending.timer = null
 
     try {
+      if (!msg.ok || !msg.encoding || !msg.payloadBase64) {
+        if (!pending.silent) {
+          this.statusText = msg.reason === 'short-window'
+            ? '对方画面缓冲尚短，请多播几秒后重试或使用「打标对齐」'
+            : '对方暂无法提供画面指纹，可使用「打标对齐」'
+        }
+        return
+      }
+
       const remoteFrames = await decodePeerWindow(msg.encoding, msg.payloadBase64)
+      if (!this.getFingerprintContext(pending)) return
       const matched = await this.session.matchPeerFingerprints(remoteFrames)
+      const context = this.getFingerprintContext(pending)
+      if (!context) return
+      const { reading, peerMapping } = context
       if (!matched || matched.match.status !== 'ok' || !matched.match.pairs || matched.match.pairs.length < 8) {
         if (!pending.silent) {
           this.statusText = '暂未找到共同画面，请多播一会儿重试或点击「打标对齐」'
         }
-        this.notify()
         return
       }
 
       const nextRev = (this.mapping?.mappingRevision ?? 0) + 1
       const candidate = composePeerMappingFromPairs(
         matched.match.pairs,
-        reading.mediaTimelineEpoch,
+        pending.localEpoch,
         peerMapping,
         this.nowServerMs(),
         nextRev,
       )
 
-      if (this.mapping && this.mapping.mediaTimelineEpoch === reading.mediaTimelineEpoch) {
+      if (this.mapping && this.mapping.mediaTimelineEpoch === pending.localEpoch) {
         // Low-frequency drift recheck: only update if drift exceeds 0.4s.
         const oldC = mediaTimeToContentTime(reading.mediaTime, this.mapping)
         const newC = mediaTimeToContentTime(reading.mediaTime, candidate)
@@ -904,9 +966,15 @@ export class PeerSyncController {
         await this.publishAnchorNow()
       }
     } catch {
-      if (!pending.silent) this.statusText = '画面指纹解析失败，请重试或使用「打标对齐」'
+      if (!pending.silent && this.getFingerprintContext(pending)) {
+        this.statusText = '画面指纹解析失败，请重试或使用「打标对齐」'
+      }
+    } finally {
+      if (this.pendingFingerprintRequest === pending) {
+        this.clearFingerprintRequest()
+        this.notify()
+      }
     }
-    this.notify()
   }
 
   private tryPairManualMarks(): void {
@@ -1166,6 +1234,7 @@ export class PeerSyncController {
         this.scheduleReconnect()
         return
       }
+      if (this.leavingRoom || this.roomCode !== code || this.reconnectToken !== token) return
       await this.send({ type: 'join_room', roomCode: code, nickname: nick, reconnectToken: token })
     }, 3_000)
   }
@@ -1175,8 +1244,7 @@ export class PeerSyncController {
   }
 
   private clearPendingRequests(): void {
-    for (const req of this.pendingFpRequests.values()) clearTimeout(req.timer)
-    this.pendingFpRequests.clear()
+    this.clearFingerprintRequest()
     this.pendingPings.clear()
   }
 
@@ -1209,7 +1277,7 @@ export class PeerSyncController {
       nickname: this.nickname,
       clock: this.clock.state(),
       calibrated: Boolean(this.mapping),
-      matching: this.matching,
+      matching: Boolean(this.pendingFingerprintRequest),
       statusText: this.statusText,
       error: this.error,
       summary,
