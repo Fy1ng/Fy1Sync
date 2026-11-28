@@ -101,15 +101,17 @@ async function fetchRemoteChecksumsText(fetchImpl, asset, token) {
   if (!asset || typeof asset !== 'object') return null
   const candidateUrl = asset.browser_download_url ?? asset.url
   if (typeof candidateUrl !== 'string' || !candidateUrl.trim()) return null
-  const safeUrl = assertSafeHttpsUrl(candidateUrl)
-  const parsed = new URL(safeUrl)
-  const headers = { Accept: 'text/plain' }
-  if (parsed.origin === API_ORIGIN && token) {
-    headers.Authorization = `Bearer ${token}`
+  try {
+    const safeUrl = assertSafeHttpsUrl(candidateUrl)
+    const headers = { Accept: 'text/plain' }
+    if (new URL(safeUrl).origin === API_ORIGIN && token) {
+      headers.Authorization = `Bearer ${token}`
+    }
+    const response = await fetchImpl(safeUrl, { method: 'GET', headers })
+    return response.ok ? await response.text() : null
+  } catch {
+    return null
   }
-  const response = await fetchImpl(safeUrl, { method: 'GET', headers })
-  if (!response.ok) return null
-  return await response.text()
 }
 
 async function deleteExistingAssetIfNeeded(fetchImpl, repoBase, releaseId, existingAsset, token) {
@@ -197,12 +199,9 @@ export async function syncGitcodeRelease({
         reused.push(item.name)
         continue
       }
-    } else if (existing && Number(existing.size) === item.size) {
-      const remoteSha = remoteHashes.get(item.name)
-      if (!remoteSha || remoteSha === item.sha256) {
-        reused.push(item.name)
-        continue
-      }
+    } else if (existing && Number(existing.size) === item.size && remoteHashes.get(item.name) === item.sha256) {
+      reused.push(item.name)
+      continue
     }
 
     if (existing) {

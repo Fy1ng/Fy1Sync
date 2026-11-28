@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
@@ -250,7 +250,16 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
   assert.equal(installerNsh.includes('${StrContains}'), false, 'installer.nsh must not use substring StrContains matching')
   assert.match(installerNsh, /!macro fy1NormalizeInstDir/)
   assert.match(installerNsh, /!macro customPageAfterChangeDir[\s\S]*?!define MUI_PAGE_CUSTOMFUNCTION_PRE fy1InstFilesPre/)
-  assert.match(installerNsh, /!macro customUnInit[\s\S]*?SetErrorLevel 2[\s\S]*?Quit/)
+  const macroBody = name => installerNsh.match(new RegExp(`!macro ${name}\\b[^\\r\\n]*\\r?\\n([\\s\\S]*?)!macroend`))?.[1]
+  assert.match(macroBody('customUnInit'), /!insertmacro fy1RequireUninstallTarget/)
+  assert.match(macroBody('customCheckAppRunning'), /!ifdef BUILD_UNINSTALLER\s+!insertmacro fy1RequireUninstallTarget/)
+  const uninstallGuard = macroBody('fy1RequireUninstallTarget')
+  assert.match(uninstallGuard, /ReadRegStr \$R6 HKCU "\$\{INSTALL_REGISTRY_KEY\}" InstallLocation/)
+  assert.match(uninstallGuard, /Call un\.fy1IsSafeUninstallDirectory/)
+  assert.match(uninstallGuard, /SetErrorLevel 2\s+Quit/)
+  const fallbackKill = macroBody('fy1KillRunningProcesses').split('${Else}')[1]
+  assert.deepEqual([...fallbackKill.matchAll(/\btaskkill\b[^\r\n]*?\/IM "([^"]+)"/gi)].map(match => match[1]), ['${APP_EXECUTABLE_FILENAME}'])
+  assert.doesNotMatch(fallbackKill, /\btaskkill\b[^\r\n]*?\/T\b/i)
   assert.match(installerNsh, /!macro customCheckAppRunning[\s\S]*?SetEnvironmentVariable\(t "FY1SYNC_CHECK_DIR"/)
   assert.equal(/StartsWith\(['"`]\$INSTDIR/.test(installerNsh), false, 'customCheckAppRunning must never interpolate $INSTDIR into PowerShell strings')
   assert.match(installerNsh, /!macro customInstall[\s\S]*?RMDir "\$LOCALAPPDATA\\fy1sync-updater"/)
@@ -268,7 +277,6 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
   if (process.platform !== 'win32') return
   const cacheCandidates = [
     fileURLPath('../.packaging/builder-cache'),
-    fileURLPath('../../Fy1Sync/.packaging/builder-cache'),
     process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'electron-builder', 'Cache') : '',
   ].filter(Boolean)
   let makensis = null, pluginsDir = null
@@ -280,9 +288,12 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
   if (!makensis || !pluginsDir) return
 
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-nsis-init-'))
+  const existingCustom = path.join(tempRoot, 'custom-dir')
+  const maxDirectoryLength = Math.max(100, existingCustom.length)
+  const registryKey = `Software\\Fy1Sync-NSIS-Test-${path.basename(tempRoot)}`
   try {
     await mkdir(path.join(tempRoot, '.packaging'), { recursive: true })
-    await writeFile(path.join(tempRoot, '.packaging', 'install-path-limit.nsh'), '!define STREAM_SYNC_MAX_INSTALL_DIR 100\n')
+    await writeFile(path.join(tempRoot, '.packaging', 'install-path-limit.nsh'), `!define STREAM_SYNC_MAX_INSTALL_DIR ${maxDirectoryLength}\n`)
     const nsisInclude = fileURLPath('../node_modules/app-builder-lib/templates/nsis/include')
     const outExe = path.join(tempRoot, 'harness.exe')
     const unGenExe = path.join(tempRoot, 'ungen.exe')
@@ -313,7 +324,10 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
       '!macroend',
       '!define isForAllUsers `"" isForAllUsers ""`',
       `!include "${installerNshPath}"`,
+      '!define APP_EXECUTABLE_FILENAME "Fy1Sync.exe"',
+      '!define UNINSTALL_FILENAME "Uninstall Fy1Sync.exe"',
       '!include "MUI2.nsh"',
+      '!insertmacro customHeader',
       'Var isForceCurrentInstall',
       'Var CmdPath',
       'Var PowerShellPath',
@@ -327,7 +341,6 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
       '    StrCpy $INSTDIR "$INSTDIR\\${APP_FILENAME}"',
       '  ${EndIf}',
       'FunctionEnd',
-      '!insertmacro customHeader',
       '!insertmacro customPageAfterChangeDir',
       '!insertmacro MUI_PAGE_INSTFILES',
       '!insertmacro customFinishPage',
@@ -346,13 +359,15 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
       '  FileClose $0',
       'FunctionEnd',
       'Section "noop"',
-      '  StrCpy $CmdPath "$SYSDIR\\cmd.exe"',
-      '  StrCpy $PowerShellPath "$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe"',
+      '  StrCpy $CmdPath "$EXEDIR\\missing-cmd.exe"',
+      '  StrCpy $PowerShellPath "$EXEDIR\\missing-powershell.exe"',
       '  !insertmacro customCheckAppRunning',
-      '  !insertmacro customInstall',
+      '  ${If} ${isUpdated}',
+      '    SetRegView 64',
+      '    WriteRegStr HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation "$INSTDIR"',
+      '  ${EndIf}',
       'SectionEnd',
       '!else',
-      'Var oldDesktopLink',
       '!insertmacro MUI_UNPAGE_INSTFILES',
       '!insertmacro MUI_LANGUAGE "SimpChinese"',
       'LangString appRunning ${LANG_SIMPCHINESE} "App running"',
@@ -361,17 +376,34 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
       'Section "writeUninstaller"',
       `  WriteUninstaller "${outUnExe}"`,
       'SectionEnd',
+      'Function un.checkAppRunning',
+      '  StrCpy $CmdPath "$EXEDIR\\missing-cmd.exe"',
+      '  StrCpy $PowerShellPath "$EXEDIR\\missing-powershell.exe"',
+      '  !insertmacro customCheckAppRunning',
+      'FunctionEnd',
       'Function un.onInit',
       '  StrCpy $isForceCurrentInstall "1"',
       '  StrCmp $isForceCurrentInstall "1" +1 +1',
-      '  StrCpy $oldDesktopLink ""',
+      '  SetRegView 64',
+      '  ${StdUtils.TestParameter} $0 "check-safe-path"',
+      '  ${If} $0 == "true"',
+      '    !insertmacro fy1StripTrailingSlashes "$INSTDIR" $R7',
+      '    Call un.fy1IsSafeUninstallDirectory',
+      '    ${If} $R9 == 1',
+      '      SetErrorLevel 0',
+      '    ${Else}',
+      '      SetErrorLevel 2',
+      '    ${EndIf}',
+      '    Quit',
+      '  ${EndIf}',
+      '  ${If} ${Silent}',
+      '    Call un.checkAppRunning',
+      '  ${EndIf}',
       '  !insertmacro customUnInit',
       'FunctionEnd',
-      'Section "un.noop"',
-      '  StrCpy $CmdPath "$SYSDIR\\cmd.exe"',
-      '  StrCpy $PowerShellPath "$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe"',
-      '  !insertmacro customCheckAppRunning',
-      '  !insertmacro customUnInstall',
+      'Section "un.test"',
+      '  Delete "$INSTDIR\\Fy1Sync.exe"',
+      '  DeleteRegKey HKCU "${INSTALL_REGISTRY_KEY}"',
       'SectionEnd',
       '!endif',
       '',
@@ -384,6 +416,7 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
       '-DAPP_FILENAME=Fy1Sync',
       '-DAPP_DESCRIPTION=Fy1Sync',
       '-DAPP_ID=cn.fy1ng.fy1sync',
+      `-DINSTALL_REGISTRY_KEY=${registryKey}`,
     ]
     const compileInstaller = spawnSync(makensis, [...compileArgs, scriptPath], { encoding: 'utf8', windowsHide: true })
     assert.equal(compileInstaller.status, 0, `${compileInstaller.stdout}\n${compileInstaller.stderr}`)
@@ -391,51 +424,72 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
     const compileUninstaller = spawnSync(makensis, [...compileArgs, '-DBUILD_UNINSTALLER', scriptPath], { encoding: 'utf8', windowsHide: true })
     assert.equal(compileUninstaller.status, 0, `${compileUninstaller.stdout}\n${compileUninstaller.stderr}`)
 
-    assert.equal(spawnSync(unGenExe, ['/S'], { windowsHide: true }).status, 0)
-    // Uninstaller inside tempRoot (leaf name != Fy1Sync) must refuse destructive cleanup with exit code 2.
-    assert.equal(spawnSync(outUnExe, ['/S', `_?=${tempRoot}`], { windowsHide: true }).status, 2)
-    // Uninstaller inside a valid ...\Fy1Sync leaf directory must succeed with exit code 0.
-    const validLeaf = path.join(tempRoot, 'Fy1Sync')
-    await mkdir(validLeaf, { recursive: true })
-    const validUnExe = path.join(validLeaf, 'Uninstall Fy1Sync.exe')
-    await writeFile(validUnExe, await readFile(outUnExe))
-    assert.equal(spawnSync(validUnExe, ['/S', `_?=${validLeaf}`], { windowsHide: true }).status, 0)
+    const run = (file, args) => spawnSync(file, args, { windowsHide: true, windowsVerbatimArguments: true }).status
+    assert.equal(run(unGenExe, ['/S']), 0)
 
-    const runAndReadInstDir = args => {
-      const outcome = spawnSync(outExe, args, { windowsHide: true })
-      return outcome
+    const runUninstaller = (directory, ...flags) => run(outUnExe, ['/S', ...flags, `_?=${directory}`])
+    const profile = process.env.USERPROFILE
+    const windows = process.env.WINDIR
+    for (const directory of [path.parse(windows).root, windows, path.join(windows, 'System32'), profile,
+      path.dirname(profile), path.join(profile, 'Desktop'), path.join(profile, 'Downloads'),
+      process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramData].filter(Boolean)) {
+      assert.equal(runUninstaller(directory, '--check-safe-path'), 2, directory)
     }
+    assert.equal(runUninstaller(tempRoot, '--check-safe-path'), 0)
+    const junction = path.join(tempRoot, 'junction')
+    await mkdir(existingCustom)
+    await symlink(existingCustom, junction, 'junction')
+    assert.equal(runUninstaller(junction, '--check-safe-path'), 2)
+    assert.equal(runUninstaller(tempRoot), 2, 'An unregistered directory must be rejected')
 
-    assert.equal(runAndReadInstDir(['/S', '/D=C:\\Fy1Sync']).status, 0)
+    const runInstaller = (...args) => run(outExe, args)
+
+    assert.equal(runInstaller('/S', '/D=C:\\Fy1Sync'), 0)
     assert.equal(await readFile(outPathFile, 'utf8'), 'C:\\Fy1Sync')
 
     // Silent install into a parent directory must append \Fy1Sync.
-    assert.equal(runAndReadInstDir(['/S', '/D=C:\\Apps']).status, 0)
+    assert.equal(runInstaller('/S', '/D=C:\\Apps'), 0)
     assert.equal(await readFile(outPathFile, 'utf8'), 'C:\\Apps\\Fy1Sync')
 
     // Ancestor or prefix substring containing Fy1Sync must still append \Fy1Sync.
-    assert.equal(runAndReadInstDir(['/S', '/D=C:\\Users\\Fy1Sync\\Desktop']).status, 0)
+    assert.equal(runInstaller('/S', '/D=C:\\Users\\Fy1Sync\\Desktop'), 0)
     assert.equal(await readFile(outPathFile, 'utf8'), 'C:\\Users\\Fy1Sync\\Desktop\\Fy1Sync')
 
-    assert.equal(runAndReadInstDir(['/S', '/D=D:\\Fy1SyncDownloads\\']).status, 0)
+    assert.equal(runInstaller('/S', '/D=D:\\Fy1SyncDownloads\\'), 0)
     assert.equal(await readFile(outPathFile, 'utf8'), 'D:\\Fy1SyncDownloads\\Fy1Sync')
 
     // Case-insensitive exact leaf match must not double-append \Fy1Sync\Fy1Sync.
-    assert.equal(runAndReadInstDir(['/S', '/D=D:\\Apps\\fy1sync\\']).status, 0)
+    assert.equal(runInstaller('/S', '/D=D:\\Apps\\fy1sync\\'), 0)
     assert.equal(await readFile(outPathFile, 'utf8'), 'D:\\Apps\\fy1sync')
 
-    // In-place --updated on an existing valid directory containing Uninstall Fy1Sync.exe preserves it.
-    const existingCustom = path.join(tempRoot, 'custom-dir')
-    await mkdir(existingCustom, { recursive: true })
-    await writeFile(path.join(existingCustom, 'Uninstall Fy1Sync.exe'), 'stub')
-    assert.equal(runAndReadInstDir(['--updated', '/S', `/D=${existingCustom}`]).status, 0)
+    // A legacy custom location survives an in-place update and can then be uninstalled.
+    const appExe = path.join(existingCustom, 'Fy1Sync.exe')
+    const legacyUninstaller = path.join(existingCustom, 'Uninstall Fy1Sync.exe')
+    await writeFile(appExe, 'stub')
+    await writeFile(legacyUninstaller, 'old uninstaller')
+    assert.equal(runUninstaller(existingCustom), 2, 'Application markers alone must not authorize uninstall')
+    assert.equal(runInstaller('--updated', '/S', `/D=${existingCustom}`), 0)
     assert.equal(await readFile(outPathFile, 'utf8'), existingCustom)
+    await rm(legacyUninstaller)
+    await rm(appExe)
+    assert.equal(runUninstaller(existingCustom), 2, 'A matching record without application files must be rejected')
+    await writeFile(appExe, 'updated app')
+    assert.equal(runUninstaller(existingCustom, '--updated'), 0)
+    await assert.rejects(stat(appExe), { code: 'ENOENT' })
 
-    const longRun = runAndReadInstDir(['/S', `/D=C:\\${'a'.repeat(105)}\\Fy1Sync`])
-    assert.equal(longRun.status, 2)
-    const allUsersRun = runAndReadInstDir(['/S', '/allusers', '/D=C:\\Fy1Sync'])
-    assert.equal(allUsersRun.status, 2)
+    await writeFile(appExe, 'updated app')
+    await writeFile(legacyUninstaller, await readFile(outUnExe))
+    assert.equal(runInstaller('--updated', '/S', `/D=${existingCustom}`), 0)
+    assert.equal(run(legacyUninstaller, ['/S', `_?=${existingCustom}`]), 0)
+    await assert.rejects(stat(appExe), { code: 'ENOENT' })
+
+    const longDirectory = `C:\\${'a'.repeat(maxDirectoryLength - 10)}\\Fy1Sync`
+    assert.equal(longDirectory.length, maxDirectoryLength + 1)
+    assert.equal(runInstaller('/S', `/D=${longDirectory}`), 2)
+    assert.equal(runInstaller('--updated', '/S', `/D=${longDirectory}`), 2)
+    assert.equal(runInstaller('/S', '/allusers', '/D=C:\\Fy1Sync'), 2)
   } finally {
+    spawnSync('reg.exe', ['delete', `HKCU\\${registryKey}`, '/f', '/reg:64'], { windowsHide: true })
     await rm(tempRoot, { recursive: true, force: true })
   }
 })

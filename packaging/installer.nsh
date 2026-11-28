@@ -1,16 +1,7 @@
 ; This product supports current-user installation only, including assisted mode.
 !include "${PROJECT_DIR}\.packaging\install-path-limit.nsh"
 !include LogicLib.nsh
-
-!ifndef APP_EXECUTABLE_FILENAME
-  !define APP_EXECUTABLE_FILENAME "${APP_FILENAME}.exe"
-!endif
-!ifndef UNINSTALL_FILENAME
-  !define UNINSTALL_FILENAME "Uninstall ${APP_FILENAME}.exe"
-!endif
-!ifndef APP_INSTALLER_STORE_FILE
-  !define APP_INSTALLER_STORE_FILE "fy1sync-updater\installer.exe"
-!endif
+!include FileFunc.nsh
 
 ; This must be defined before assistedInstaller.nsh expands the directory page.
 !define MUI_DIRECTORYPAGE_TEXT_TOP "请选择一个较短的安装目录。最终目录不能超过 ${STREAM_SYNC_MAX_INSTALL_DIR} 个字符，否则无法完整安装和卸载。"
@@ -60,6 +51,17 @@
   ${EndIf}
 !macroend
 
+!macro fy1RejectKnownFolder _folderId
+  System::Call 'shell32::SHGetKnownFolderPath(g "${_folderId}", i 0x4000, p 0, *p .r2) i .r1'
+  ${If} $1 == 0
+    System::Call 'kernel32::lstrcpynW(w .r0, p r2, i ${NSIS_MAX_STRLEN}) p'
+    System::Call 'ole32::CoTaskMemFree(p r2)'
+    ${If} $R7 == $0
+      Goto done
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !macro customHeader
 !ifndef BUILD_UNINSTALLER
 Function .onVerifyInstDir
@@ -68,6 +70,81 @@ Function .onVerifyInstDir
   ${If} $R8 > ${STREAM_SYNC_MAX_INSTALL_DIR}
     Abort
   ${EndIf}
+FunctionEnd
+!else
+; Both uninstaller entry points validate the target before process checks or recursive deletion.
+; Input: $R7 is the target without trailing slashes. Output: $R9 is 1 for a safe directory.
+Function un.fy1IsSafeUninstallDirectory
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $R9 0
+
+  StrCpy $0 $R7 2 1
+  ${If} $0 != ":\"
+    Goto done
+  ${EndIf}
+  StrLen $0 $R7
+  ${If} $0 <= 3
+    Goto done
+  ${EndIf}
+  GetFullPathName $0 "$R7"
+  ${If} $0 != $R7
+    Goto done
+  ${EndIf}
+
+  ${If} $R7 == "$PROFILE"
+  ${OrIf} $R7 == "$DESKTOP"
+  ${OrIf} $R7 == "$DOCUMENTS"
+  ${OrIf} $R7 == "$PROFILE\Downloads"
+  ${OrIf} $R7 == "$APPDATA"
+  ${OrIf} $R7 == "$LOCALAPPDATA"
+  ${OrIf} $R7 == "$LOCALAPPDATA\Programs"
+  ${OrIf} $R7 == "$PROGRAMFILES32"
+  ${OrIf} $R7 == "$PROGRAMFILES64"
+  ${OrIf} $R7 == "$COMMONFILES32"
+  ${OrIf} $R7 == "$COMMONFILES64"
+  ${OrIf} $R7 == "$STARTMENU"
+  ${OrIf} $R7 == "$SMPROGRAMS"
+  ${OrIf} $R7 == "$TEMP"
+    Goto done
+  ${EndIf}
+  ${GetParent} "$PROFILE" $0
+  ${If} $R7 == $0
+    Goto done
+  ${EndIf}
+  ; Downloads may be redirected. KF_FLAG_DONT_VERIFY also resolves absent known folders.
+  !insertmacro fy1RejectKnownFolder "{374DE290-123F-4565-9164-39C4925E467B}" ; Downloads
+  !insertmacro fy1RejectKnownFolder "{5CD7AEE2-2219-4A67-B85D-6C9CE15660CB}" ; UserProgramFiles
+  !insertmacro fy1RejectKnownFolder "{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}" ; ProgramData
+  !insertmacro fy1RejectKnownFolder "{DFDF76A2-C82A-4D63-906A-5644AC457385}" ; Public
+
+  ; Require real directories all the way to the drive root, with no aliases through reparse points.
+  StrCpy $0 $R7
+  ${Do}
+    ${If} $0 == "$WINDIR"
+    ${OrIf} $0 == "$SYSDIR"
+      Goto done
+    ${EndIf}
+    StrCpy $1 $0 1 -1
+    ${If} $1 == "."
+    ${OrIf} $1 == " "
+      Goto done
+    ${EndIf}
+    System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
+    IntOp $1 $1 & 0x410 ; FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
+    ${If} $1 != 16
+      Goto done
+    ${EndIf}
+    ${GetParent} "$0" $0
+    StrLen $1 $0
+  ${LoopWhile} $1 > 3
+  StrCpy $R9 1
+
+done:
+  Pop $2
+  Pop $1
+  Pop $0
 FunctionEnd
 !endif
 !macroend
@@ -124,17 +201,39 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-!macro customUnInit
+!macro fy1RequireUninstallTarget
   !insertmacro fy1StripTrailingSlashes "$INSTDIR" $R7
-  !insertmacro fy1ExtractLeafSegment "$R7" $R9
-  ${If} $R9 != "${APP_FILENAME}"
+  ReadRegStr $R6 HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
+  !insertmacro fy1StripTrailingSlashes "$R6" $R6
+  Call un.fy1IsSafeUninstallDirectory
+  ${If} $R9 == 1
+  ${AndIf} $R7 == $R6
+    Push $0
+    Push $1
+    System::Call 'kernel32::GetFileAttributesW(w "$R7\${APP_EXECUTABLE_FILENAME}") i .r0'
+    System::Call 'kernel32::GetFileAttributesW(w "$R7\${UNINSTALL_FILENAME}") i .r1'
+    IntOp $0 $0 & 0x410 ; FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
+    IntOp $1 $1 & 0x410
+    ${If} $0 != 0
+    ${AndIf} $1 != 0
+      StrCpy $R9 0
+    ${EndIf}
+    Pop $1
+    Pop $0
+  ${EndIf}
+  ${If} $R9 != 1
+  ${OrIf} $R7 != $R6
     ${IfNot} ${Silent}
-      MessageBox MB_OK|MB_ICONSTOP "卸载目录末级名称不是 ${APP_FILENAME}，已中止卸载以保护父目录文件：$\r$\n$INSTDIR"
+      MessageBox MB_OK|MB_ICONSTOP "无法确认卸载目标是安全的 Fy1Sync 安装目录，已中止卸载：$\r$\n$INSTDIR"
     ${EndIf}
     SetErrorLevel 2
     Quit
   ${EndIf}
   StrCpy $INSTDIR $R7
+!macroend
+
+!macro customUnInit
+  !insertmacro fy1RequireUninstallTarget
 !macroend
 
 !macro fy1FindRunningProcesses _psAvailableVar _outVar
@@ -161,15 +260,8 @@ FunctionEnd
     !else
       StrCpy $0 ""
     !endif
+    ; Without executable paths, only the product-specific image is eligible for the fallback.
     nsExec::Exec `"$CmdPath" /D /C "taskkill $0 /IM "${APP_EXECUTABLE_FILENAME}" /FI "PID ne ${_selfPidVar}" /FI "USERNAME eq %USERNAME%""`
-    Pop $1
-    nsExec::Exec `"$CmdPath" /D /C "taskkill $0 /IM "browser-credentials.exe" /FI "PID ne ${_selfPidVar}" /FI "USERNAME eq %USERNAME%""`
-    Pop $1
-    nsExec::Exec `"$CmdPath" /D /C "taskkill $0 /IM "ffmpeg.exe" /FI "PID ne ${_selfPidVar}" /FI "USERNAME eq %USERNAME%""`
-    Pop $1
-    nsExec::Exec `"$CmdPath" /D /C "taskkill $0 /IM "ffprobe.exe" /FI "PID ne ${_selfPidVar}" /FI "USERNAME eq %USERNAME%""`
-    Pop $1
-    nsExec::Exec `"$CmdPath" /D /C "taskkill $0 /IM "yt-dlp.exe" /FI "PID ne ${_selfPidVar}" /FI "USERNAME eq %USERNAME%""`
     Pop $1
   ${EndIf}
 !macroend
@@ -178,16 +270,10 @@ FunctionEnd
 ; $INSTDIR into a single-quoted PowerShell command string, preventing command injection / quote syntax
 ; errors and avoiding false-positive process kills on sibling Fy1Sync-* directories.
 !macro customCheckAppRunning
-  !insertmacro fy1StripTrailingSlashes "$INSTDIR" $R7
-  !insertmacro fy1ExtractLeafSegment "$R7" $R9
   !ifdef BUILD_UNINSTALLER
-    ${If} $R9 != "${APP_FILENAME}"
-      ${IfNot} ${Silent}
-        MessageBox MB_OK|MB_ICONSTOP "卸载目录末级名称不是 ${APP_FILENAME}，已中止卸载以保护父目录文件：$\r$\n$INSTDIR"
-      ${EndIf}
-      SetErrorLevel 2
-      Quit
-    ${EndIf}
+    !insertmacro fy1RequireUninstallTarget
+  !else
+    !insertmacro fy1StripTrailingSlashes "$INSTDIR" $R7
   !endif
   StrCpy $R7 "$R7\"
   System::Call 'kernel32::GetCurrentProcessId() i .r6'
@@ -195,7 +281,7 @@ FunctionEnd
   System::Call 'kernel32::SetEnvironmentVariable(t "FY1SYNC_SELF_PID", t "$6") i .r0'
   System::Call 'kernel32::SetEnvironmentVariable(t "FY1SYNC_UNINSTALL_EXE", t "$R7${UNINSTALL_FILENAME}") i .r0'
 
-  nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -Command "if ((Get-Command Get-CimInstance -ErrorAction SilentlyContinue) -and ((Get-ExecutionPolicy -Scope Process) -ne 'Restricted')) { exit 0 } else { exit 1 }"`
+  nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -Command "try { Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $$PID) -ErrorAction Stop | Out-Null; exit 0 } catch { exit 1 }"`
   Pop $R8
   ${If} $R8 != 0
     StrCpy $R8 1

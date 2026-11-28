@@ -82,40 +82,58 @@ test('syncGitcodeRelease creates missing release and uploads all 13 artifacts wi
   }
 })
 
-test('syncGitcodeRelease updates existing release and skips already-uploaded matching assets', async () => {
-  const { dir, names } = await createArtifactDirectory('0.5.1')
-  try {
-    const existing = names.slice(0, 12).map(name => ({
-      name,
-      size: Buffer.byteLength(`payload:${name}`),
-    }))
-    const outcome = await syncGitcodeRelease({
-      version: '0.5.1',
-      directory: dir,
-      notes: '# Updated',
-      token: 'test-token',
-      fetchImpl: async (url, init = {}) => {
-        if (url.endsWith('/releases/tags/v0.5.1')) {
-          return Response.json({ id: 42, tag_name: 'v0.5.1', assets: existing })
-        }
-        if (url.endsWith('/releases/42') && init.method === 'PATCH') {
-          return Response.json({ id: 42, tag_name: 'v0.5.1', assets: existing })
-        }
-        if (url.includes('/upload_url?file_name=')) {
-          return Response.json({ url: 'https://obs.gitcode.example.com/put', headers: {} })
-        }
-        if (url === 'https://obs.gitcode.example.com/put' && init.method === 'PUT') {
-          return new Response('', { status: 200 })
-        }
-        throw new Error(`Unexpected request: ${url}`)
-      },
-    })
-    assert.equal(outcome.reused.length, 12)
-    assert.deepEqual(outcome.uploaded, ['SHA256SUMS.txt'])
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
+for (const [description, readRemoteSums, missingAllHashes] of [
+  ['returns HTTP 403', () => new Response(null, { status: 403 }), true],
+  ['fails to download', () => { throw new Error('Download failed') }, true],
+  ['omits a package', sums => new Response(sums.split('\n').slice(1).join('\n')), false],
+]) {
+  test(`syncGitcodeRelease replaces same-size packages when SHA256SUMS.txt ${description}`, async () => {
+    const { dir, packages, sumsText } = await createArtifactDirectory('0.5.1', true)
+    try {
+      const changedPkg = packages[0]
+      const oldPayload = `REBUILT:${changedPkg}`
+      assert.equal(Buffer.byteLength(oldPayload), Buffer.byteLength(`payload:${changedPkg}`))
+      const existing = packages.map((name, idx) => ({ id: idx + 1, name, size: Buffer.byteLength(`payload:${name}`) }))
+      const checksumsUrl = 'https://gitcode.example.com/download/SHA256SUMS.txt'
+      existing.push({ id: 13, name: 'SHA256SUMS.txt', size: Buffer.byteLength(sumsText), browser_download_url: checksumsUrl })
+      const deletedIds = [], uploadedFiles = []
+      const outcome = await syncGitcodeRelease({
+        version: '0.5.1',
+        directory: dir,
+        notes: '# Updated',
+        token: 'test-token',
+        fetchImpl: async (url, init = {}) => {
+          if (url.endsWith('/releases/tags/v0.5.1') || (url.endsWith('/releases/42') && init.method === 'PATCH')) {
+            return Response.json({ id: 42, tag_name: 'v0.5.1', assets: existing })
+          }
+          if (url === checksumsUrl) return readRemoteSums(sumsText)
+          if (url.includes('/attach_files/') && init.method === 'DELETE') {
+            deletedIds.push(Number(url.split('/').pop()))
+            return new Response(null, { status: 204 })
+          }
+          if (url.includes('/upload_url?file_name=')) {
+            const name = new URL(url).searchParams.get('file_name')
+            return Response.json({ url: `https://obs.gitcode.example.com/put/${name}` })
+          }
+          if (url.startsWith('https://obs.gitcode.example.com/put/') && init.method === 'PUT') {
+            const name = url.split('/').pop()
+            uploadedFiles.push(name)
+            assert.equal(init.body.toString(), name === 'SHA256SUMS.txt' ? sumsText : `payload:${name}`)
+            return new Response(null, { status: 200 })
+          }
+          throw new Error(`Unexpected request: ${init.method ?? 'GET'} ${url}`)
+        },
+      })
+      const expectedUploads = [...(missingAllHashes ? packages : [changedPkg]), 'SHA256SUMS.txt']
+      assert.deepEqual(outcome.reused, missingAllHashes ? [] : packages.slice(1))
+      assert.deepEqual(outcome.uploaded, expectedUploads)
+      assert.deepEqual(uploadedFiles, expectedUploads)
+      assert.deepEqual(deletedIds, existing.filter(asset => expectedUploads.includes(asset.name)).map(asset => asset.id))
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+}
 
 test('syncGitcodeRelease re-uploads same-size rebuilt package and SHA256SUMS.txt when remote checksums differ', async () => {
   const { dir, packages, sumsText: oldRemoteSums } = await createArtifactDirectory('0.5.1', true)
