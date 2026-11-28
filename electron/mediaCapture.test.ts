@@ -9,7 +9,7 @@ const roots: string[] = []
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'syncer-capture-test-')); roots.push(root)
   const choose = vi.fn(async (kind: 'png' | 'gif') => path.join(root, `export.${kind}`))
-  const encode = vi.fn(async (input: { output: string }) => { await fs.writeFile(input.output, 'GIF89a-fixture') })
+  const encode = vi.fn(async (input: { output: string }, _signal: AbortSignal) => { await fs.writeFile(input.output, 'GIF89a-fixture') })
   const save = vi.fn()
   const capture = new MediaCapture({ root, load: () => undefined, save, chooseDestination: choose, encode })
   return { root, capture, choose, encode, save }
@@ -59,6 +59,91 @@ describe('opt-in frame capture', () => {
     await expect(f.capture.screenshot(Buffer.from('not png').toString('base64'))).rejects.toMatchObject({ code: 'invalid-arguments' })
     expect(() => f.capture.begin({ fps: 60, seconds: 300, width: 4096 })).toThrow()
     expect(f.choose).not.toHaveBeenCalled()
+    await f.capture.dispose()
+  })
+  it('cancelAll aborts active encoding without permanently disposing the capture service', async () => {
+    const f = await fixture(); await f.capture.configure(true)
+    const signals: AbortSignal[] = []
+    let encodeStarted!: () => void
+    const started = new Promise<void>(resolve => { encodeStarted = resolve })
+    f.encode.mockImplementationOnce((_input: { output: string }, signal: AbortSignal) => {
+      signals.push(signal)
+      encodeStarted()
+      return new Promise<void>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    })
+    const job = f.capture.begin({ fps: 2, seconds: 1, width: 320 })
+    await f.capture.append(job.id, 0, PNG)
+    await f.capture.append(job.id, 1, PNG)
+    const finishing = f.capture.finish(job.id).catch(error => error)
+    await started
+
+    expect(await f.capture.cancelAll()).toBe(true)
+    expect(signals[0]?.aborted).toBe(true)
+    expect(await finishing).toMatchObject({ code: 'capture-failed' })
+    expect(f.capture.state().recordings).toEqual([])
+    expect(await fs.readdir(path.join(f.root, 'capture-jobs'))).toEqual([])
+    // Capture remains usable for a reopened player window.
+    const next = f.capture.begin({ fps: 2, seconds: 1, width: 320 })
+    expect(next.phase).toBe('recording')
+    expect(await f.capture.cancelAll()).toBe(true)
+    expect(await f.capture.cancelAll()).toBe(false)
+    await f.capture.dispose()
+  })
+  it('cancelAll waits for an already in-flight cancel(id) whose encoder exits asynchronously', async () => {
+    const f = await fixture(); await f.capture.configure(true)
+    let releaseExit!: () => void
+    const exitGate = new Promise<void>(resolve => { releaseExit = resolve })
+    let encodeStarted!: () => void
+    const started = new Promise<void>(resolve => { encodeStarted = resolve })
+    f.encode.mockImplementationOnce((_input: { output: string }, signal: AbortSignal) => {
+      encodeStarted()
+      return new Promise<void>((_resolve, reject) => {
+        signal.addEventListener('abort', () => { void exitGate.then(() => reject(new Error('exited'))) }, { once: true })
+      })
+    })
+    const job = f.capture.begin({ fps: 2, seconds: 1, width: 320 })
+    await f.capture.append(job.id, 0, PNG)
+    await f.capture.append(job.id, 1, PNG)
+    const finishing = f.capture.finish(job.id).catch(error => error)
+    await started
+
+    const firstCancel = f.capture.cancel(job.id)
+    let cancelAllSettled = false
+    const secondCancel = f.capture.cancelAll().then(result => { cancelAllSettled = true; return result })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(cancelAllSettled).toBe(false)
+
+    releaseExit()
+    expect(await firstCancel).toEqual({ cancelled: true })
+    expect(await secondCancel).toBe(true)
+    expect(await finishing).toMatchObject({ code: 'capture-failed' })
+    expect(await fs.readdir(path.join(f.root, 'capture-jobs'))).toEqual([])
+    await f.capture.dispose()
+  })
+  it('cancelAll waits for finish() settlement even while awaiting save destination', async () => {
+    const f = await fixture(); await f.capture.configure(true)
+    let releaseDialog!: (dest: string) => void
+    f.choose.mockImplementationOnce(() => new Promise<string>(resolve => { releaseDialog = resolve }))
+    const job = f.capture.begin({ fps: 2, seconds: 1, width: 320 })
+    await f.capture.append(job.id, 0, PNG)
+    await f.capture.append(job.id, 1, PNG)
+    const finishing = f.capture.finish(job.id).catch(error => error)
+    for (let i = 0; i < 4; i++) await Promise.resolve()
+
+    let cancelAllSettled = false
+    const cancelling = f.capture.cancelAll().then(result => { cancelAllSettled = true; return result })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(cancelAllSettled).toBe(false)
+
+    releaseDialog(path.join(f.root, 'export.gif'))
+    expect(await cancelling).toBe(true)
+    expect(await finishing).toMatchObject({ code: 'cancelled' })
+    expect(f.encode).not.toHaveBeenCalled()
+    expect(await fs.readdir(path.join(f.root, 'capture-jobs'))).toEqual([])
     await f.capture.dispose()
   })
 })

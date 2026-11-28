@@ -1,6 +1,6 @@
 import type { DomesticRouting } from '../server/networkPolicy'
 import type { MediaNetworkOptions } from '../server/mediaNetworkOptions'
-import type { NetworkPreferenceState } from './networkPreferences'
+import type { NetworkPreferencePatch, NetworkPreferenceState } from './networkPreferences'
 import type {
   ApiResult, HealthInfo,
 } from '../src/app/apiClient'
@@ -18,7 +18,7 @@ import type { FeatureMethods, FeatureEvent } from './featureContracts'
 import type { EmbeddedLoginMethods, EmbeddedLoginState } from './embeddedLoginContracts'
 import type { BrowserImportMethods } from './browserImportContracts'
 
-export interface WindowState { maximized: boolean; fullscreen: boolean; focused: boolean }
+export interface WindowState { maximized: boolean; fullscreen: boolean; focused: boolean; titleTag?: string }
 
 export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, BrowserImportMethods {
   getDouyinSendState: { args: undefined | { refresh: true }; result: import('../src/core/douyinMessage').DouyinSendState }
@@ -56,7 +56,7 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   restoreYtdlp: { args: { target: 'previous' | 'bundled' }; result: ToolsStatus }
   health: { args: undefined; result: HealthInfo }
   getNetworkPreferences: { args: undefined; result: NetworkPreferenceState }
-  setNetworkPreferences: { args: { domesticRouting: DomesticRouting; media?: MediaNetworkOptions }; result: NetworkPreferenceState }
+  setNetworkPreferences: { args: { domesticRouting: DomesticRouting; media?: MediaNetworkOptions } | { patch: NetworkPreferencePatch }; result: NetworkPreferenceState }
   getDecoderPreferences: { args: undefined; result: DecoderPreferenceState }
   setDecoderPreferences: { args: DecoderPreferenceUpdate; result: DecoderPreferenceState }
   resolve: { args: { input: string; platform?: string; role?: SourceRole; quality?: string; preferAdaptive?: boolean; direct?: DirectStreamOptions }; result: ResolveResult }

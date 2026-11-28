@@ -294,6 +294,12 @@ export class BrowserLoginImport {
     }
     return { cancelled }
   }
+  hasActiveSession(): boolean {
+    if (this.preview && this.preview.public.expiresAt <= this.now()) {
+      this.cancel(this.preview.public.id)
+    }
+    return this.operation !== null || this.preview !== null
+  }
   release(): void {
     if (this.operation) this.cancel(this.operation.id)
     if (this.preview) this.cancel(this.preview.id)

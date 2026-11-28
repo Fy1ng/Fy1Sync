@@ -23,13 +23,12 @@ export function ShortcutSettings(): React.ReactNode {
     setEdit(null)
   }
 
-  const bind = ({ action, index }: Slot, code: string, owner?: ShortcutAction): void => {
+  const bind = ({ action, index }: Slot, code: string): void => {
     const current = session.settings.shortcuts
     const codes = [...current[action]]
     codes[index] = code
-    const next = { ...current, [action]: codes }
-    if (owner && owner !== action) next[owner] = current[owner].filter(key => key !== code)
-    session.updateSettings({ shortcuts: next })
+    // Only send the modified action; Session atomically strips `code` from any prior owner on the latest map.
+    session.updateSettings({ shortcuts: { [action]: codes } })
     cancel()
   }
 
@@ -107,7 +106,7 @@ export function ShortcutSettings(): React.ReactNode {
                   {code && !recording && <button type="button" className="icon-btn small" aria-label={`${label}：清除 ${keyLabel}`} title={`清除 ${keyLabel}`}
                     onClick={() => {
                       setEdit(null)
-                      session.updateSettings({ shortcuts: { ...shortcuts, [action]: codes.filter(key => key !== code) } })
+                      session.updateSettings({ shortcuts: { [action]: codes.filter(key => key !== code) } })
                     }}><Icon name="close" /></button>}
                 </span>
               })}
@@ -115,7 +114,7 @@ export function ShortcutSettings(): React.ReactNode {
             {active?.kind === 'recording' && active.error && <p className="form-error" role="alert">{active.error}</p>}
             {active?.kind === 'conflict' && <div className="shortcut-conflict">
               <p className="note-warn" role="status">{shortcutKeyLabel(active.code)} 已被「{SHORTCUT_LABELS[active.owner]}」占用</p>
-              <button type="button" className="btn small" autoFocus onClick={() => bind(active, active.code, active.owner)}>替换</button>
+              <button type="button" className="btn small" autoFocus onClick={() => bind(active, active.code)}>替换</button>
               <button type="button" className="btn-quiet small" onClick={cancel}>取消</button>
             </div>}
           </td>

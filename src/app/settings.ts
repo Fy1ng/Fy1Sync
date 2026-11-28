@@ -231,16 +231,21 @@ export function mergeSettings(raw: unknown): AppSettings {
 
 export type SettingsStorage = Pick<Storage, 'getItem' | 'setItem'>
 
-export function loadSettings(storage?: SettingsStorage): AppSettings {
+/** Reads the persisted settings snapshot if present and parseable, or null when empty/unavailable. */
+export function readStoredSettings(storage?: SettingsStorage): AppSettings | null {
   const store = storage ?? safeLocalStorage()
-  if (!store) return { ...DEFAULT_SETTINGS }
+  if (!store) return null
   try {
     const raw = store.getItem(SETTINGS_KEY)
-    return mergeSettings(raw ? (JSON.parse(raw) as unknown) : {})
+    if (!raw) return null
+    return mergeSettings(JSON.parse(raw) as unknown)
   } catch {
-    // Corrupt JSON, or a browser refusing storage access in private mode.
-    return { ...DEFAULT_SETTINGS }
+    return null
   }
+}
+
+export function loadSettings(storage?: SettingsStorage): AppSettings {
+  return readStoredSettings(storage) ?? { ...DEFAULT_SETTINGS }
 }
 
 export function saveSettings(settings: AppSettings, storage?: SettingsStorage): void {

@@ -380,6 +380,7 @@ const PATHS = {
   grip: <><circle cx="9" cy="6.5" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="6.5" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="17.5" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="17.5" r="1.2" fill="currentColor" stroke="none" /></>,
   arrowUp: <path d="m7.5 14 4.5-4.5 4.5 4.5" />,
   arrowDown: <path d="m7.5 10 4.5 4.5 4.5-4.5" />,
+  home: <><path d="M4.5 10.5 12 4.5l7.5 6" /><path d="M6.5 9.5v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-9" /><path d="M10 19.5v-5.5h4v5.5" /></>,
 } as const
 
 export type IconName = keyof typeof PATHS

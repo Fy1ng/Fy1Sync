@@ -41,4 +41,76 @@ describe('browser import IPC ownership', () => {
     expect(JSON.stringify(manualSuccess)).not.toContain('ipc-secret-token')
     release(); expect(ipc.removeHandler).toHaveBeenCalledWith('stream-syncer:browser-import-invoke'); service.dispose()
   })
+
+  it('allows both primary windows sequentially and releases when the active owning window closes', async () => {
+    const fixture = new BrowserImportFixtures(); fixture.enable('accounts')
+    const service = new BrowserLoginImport({ supported: true, discover: fixture.discover, closeBrowser: fixture.closeBrowser, read: fixture.read, verify: fixture.verify, write: async () => ({}) })
+    const start = Object.assign(new EventEmitter(), { id: 1, mainFrame: { url: 'app://app/start' }, isDestroyed: () => false }) as unknown as WebContents
+    const player = Object.assign(new EventEmitter(), { id: 2, mainFrame: { url: 'app://app/player' }, isDestroyed: () => false }) as unknown as WebContents
+    const callbacks = new Map<string, (...args: any[]) => Promise<any>>()
+    const ipc = { handle: vi.fn((channel, handler) => callbacks.set(channel, handler)), removeHandler: vi.fn() }
+    const release = installBrowserImportIpc(ipc, () => [start, player], service)
+    const invoke = callbacks.get('stream-syncer:browser-import-invoke')!
+    const releaseSpy = vi.spyOn(service, 'release')
+
+    expect(await invoke({ sender: start, senderFrame: start.mainFrame }, 'listBrowserImportProfiles', undefined)).toMatchObject({ ok: true })
+    expect(await invoke({ sender: player, senderFrame: player.mainFrame }, 'listBrowserImportProfiles', undefined)).toMatchObject({ ok: true })
+    expect(await invoke({ sender: start, senderFrame: start.mainFrame }, 'previewBrowserLogins', { requestId: 'a'.repeat(32), profileId: 'e'.repeat(32), platforms: ['douyu'] })).toMatchObject({ ok: true })
+
+    // Navigating the owning window releases the import session.
+    start.emit('did-start-navigation', {}, 'app://app/start', false, true)
+    expect(releaseSpy).toHaveBeenCalled()
+    release(); service.dispose()
+  })
+
+  it('prevents a closing window read-only call or another window cancel from disrupting an active import', async () => {
+    const fixture = new BrowserImportFixtures(); fixture.enable('accounts')
+    let releaseSources!: () => void
+    const pendingSources = new Promise<void>(resolve => { releaseSources = resolve })
+    let delayOnce = true
+    const service = new BrowserLoginImport({
+      supported: true,
+      discover: async () => {
+        if (delayOnce) { delayOnce = false; await pendingSources }
+        return fixture.discover()
+      },
+      closeBrowser: fixture.closeBrowser,
+      read: fixture.read,
+      verify: fixture.verify,
+      write: async () => ({}),
+    })
+    let startDestroyed = false
+    const start = Object.assign(new EventEmitter(), { id: 1, mainFrame: { url: 'app://app/start' }, isDestroyed: () => startDestroyed }) as unknown as WebContents
+    const player = Object.assign(new EventEmitter(), { id: 2, mainFrame: { url: 'app://app/player' }, isDestroyed: () => false }) as unknown as WebContents
+    const callbacks = new Map<string, (...args: any[]) => Promise<any>>()
+    const ipc = { handle: vi.fn((channel, handler) => callbacks.set(channel, handler)), removeHandler: vi.fn() }
+    const release = installBrowserImportIpc(ipc, () => [start, player], service)
+    const invoke = callbacks.get('stream-syncer:browser-import-invoke')!
+    const releaseSpy = vi.spyOn(service, 'release')
+
+    const staleList = invoke({ sender: start, senderFrame: start.mainFrame }, 'listBrowserImportProfiles', undefined)
+    expect(await invoke({ sender: player, senderFrame: player.mainFrame }, 'previewBrowserLogins', { requestId: 'a'.repeat(32), profileId: 'e'.repeat(32), platforms: ['douyu'] })).toMatchObject({ ok: true })
+    // Start Menu closes while its read-only profile listing settles -> must NOT release Player's preview!
+    startDestroyed = true
+    releaseSources()
+    expect(await staleList).toMatchObject({ ok: false, code: 'forbidden' })
+    expect(releaseSpy).not.toHaveBeenCalled()
+
+    // Another window cannot cancel or clobber Player's active preview session.
+    startDestroyed = false
+    expect(await invoke({ sender: start, senderFrame: start.mainFrame }, 'cancelBrowserImport', { id: 'a'.repeat(32) }))
+      .toMatchObject({ ok: false, code: 'browser-import-busy' })
+    expect(await invoke({ sender: start, senderFrame: start.mainFrame }, 'previewBrowserLogins', { requestId: 'b'.repeat(32), profileId: 'e'.repeat(32), platforms: ['douyu'] }))
+      .toMatchObject({ ok: false, code: 'browser-import-busy' })
+    expect(await invoke({ sender: start, senderFrame: start.mainFrame }, 'closeImportBrowser', { bad: true }))
+      .toMatchObject({ ok: false, code: 'browser-import-busy' })
+    expect(releaseSpy).not.toHaveBeenCalled()
+
+    // Once Player cancels its own preview, Start Menu can take over cleanly.
+    expect(await invoke({ sender: player, senderFrame: player.mainFrame }, 'cancelBrowserImport', { id: 'a'.repeat(32) }))
+      .toEqual({ ok: true, value: { cancelled: true } })
+    expect(await invoke({ sender: start, senderFrame: start.mainFrame }, 'previewBrowserLogins', { requestId: 'c'.repeat(32), profileId: 'e'.repeat(32), platforms: ['douyu'] }))
+      .toMatchObject({ ok: true })
+    release(); service.dispose()
+  })
 })

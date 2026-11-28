@@ -133,6 +133,7 @@ export class MediaRegistry {
     return id
   }
   clear(): void {
+    for (const controller of this.requests) controller.abort()
     for (const [signal, owner] of this.owners) signal.removeEventListener('abort', owner.abort)
     this.owners.clear(); this.roots.clear(); this.resources.clear(); this.ids.clear()
   }
