@@ -8,10 +8,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.6.1/Fy1Sync-0.6.1-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.6.1/Fy1Sync-0.6.1-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a><br>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.6.1/Fy1Sync-0.6.1-mac-arm64.dmg"><img src="https://img.shields.io/badge/macOS%20Apple%20%E8%8A%AF%E7%89%87-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Apple 芯片安装包 (.dmg)"></a>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.6.1/Fy1Sync-0.6.1-mac-x64.dmg"><img src="https://img.shields.io/badge/macOS%20Intel-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Intel 安装包 (.dmg)"></a>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a><br>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-mac-arm64.dmg"><img src="https://img.shields.io/badge/macOS%20Apple%20%E8%8A%AF%E7%89%87-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Apple 芯片安装包 (.dmg)"></a>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-mac-x64.dmg"><img src="https://img.shields.io/badge/macOS%20Intel-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Intel 安装包 (.dmg)"></a>
 </p>
 
 <p align="center">
@@ -96,12 +96,12 @@ Fy1Sync 把这两路直播放进同一个播放器:
 
 ### 2. 添加画面和解说
 
-打开应用会看到 **添加直播间**:
+打开应用会进入 **开始菜单**. 在 **添加直播间** 中依次添加画面和解说.
 
 1. 选 **画面**, 粘贴比赛官方直播的链接, 按回车.
 2. 选 **解说**, 粘贴主播直播间的链接, 按回车. 只知道数字房间号也行: 输入数字, 先点一下它属于哪个平台, 再按回车.
 
-添加完画面后这个界面如果自动收起了, 点播放器顶部的 **解说** 继续添加就行. 除了六个直播平台, 也可以直接粘贴 HTTP/HTTPS 的 `m3u8`, `flv`, `ts` 等纯直播流直链, 并按需填写自定义名称, `Referer`, `User-Agent` 和额外请求头.
+添加后会打开独立的 **播放画面** 窗口. 点击播放器顶部的 **开始菜单** 可返回添加解说或更换直播间. 除了六个直播平台, 也可以直接粘贴 HTTP/HTTPS 的 `m3u8`, `flv`, `ts` 等纯直播流直链, 并按需填写自定义名称, `Referer`, `User-Agent` 和额外请求头.
 
 不想找链接的话, 点 **CS2 赛程**, 从正在进行的比赛里一键选择官方直播载入为画面 (赛程直播来自 YouTube / Twitch, 国内网络需开启系统代理; 不开代理或 YouTube 持续卡顿时可直接切换或粘贴虎牙, 哔哩哔哩, 斗鱼, 抖音的赛事官方直播间).
 
@@ -126,9 +126,11 @@ Fy1Sync 把这两路直播放进同一个播放器:
 
 **看**
 
-- 画面和解说各一路, 副画面小窗可以任意拖放, 四边四角八向等比缩放, 也可以随时切换成主画面或隐藏.
+- **开始菜单** 与 **播放画面** 默认分为两个窗口. 关掉播放画面后, 开始菜单仍可用来选下一场直播.
+- 画面和解说各一路, 副画面小窗可以拖放并避让播放栏, 支持四边四角八向等比缩放, 也可以随时切换成主画面或隐藏.
 - **同屏观看** 更多直播间: 应用内的悬浮窗, 以及左右分屏, 上下分屏和自定义比例.
 - **画中画**: 系统画中画不带弹幕; 增强画中画是应用自己的小窗, 可以带弹幕.
+- **局域网投屏**支持同一局域网内的 Android 或 iOS 手机和平板扫码在浏览器低延迟播放. iOS Safari 支持 AirPlay, 也可以从 Fy1Sync 搜索 DLNA 电视并推送播放.
 - **框选主播摄像头**: 从解说画面里裁出主播的摄像头单独显示, 支持任意拖放, 八向等比缩放及按直播间记忆位置.
 - 自动识别 Twitch 官方流内嵌的 `Commercial Break` 广告时段并提示等待恢复; YouTube 持续卡顿时可自动匹配当前对阵的虎牙官方流提示一键切换.
 - 截图和 GIF 录制 (默认关闭, 在 **设置 → 通用 → 截图与 GIF** 里打开).
@@ -139,25 +141,28 @@ Fy1Sync 把这两路直播放进同一个播放器:
 - **同步时间**: 贴近已加载缓存末端, `4` 秒内按 `1.25×` 平滑加速追帧, 绝不倒退画面.
 - **仅测量**: 只告诉你差了几秒, 不动播放.
 - **比赛中保持对齐**: 打开后每隔 15 秒, 30 秒, 1 分钟或 2 分钟自动复查一次.
+- **好友同步对时**无需登录, 用 6 位房间码与好友同步观看进度. 可用画面指纹自动对时, 也可以手动打标, 跳转对齐或开启自动跟随.
 - 手动 **回退画面** / **回退解说**, 或直接输入秒数与快捷步进.
 
 **弹幕**
 
 - 斗鱼, 虎牙, 抖音和哔哩哔哩的弹幕可以飘在画面上 (默认浮于主播摄像头小窗上方), 也可以放在侧栏.
 - 支持按画面高度自定义最大显示行数 (`1 行` 至 `不限`), 调节字号样式, 关键词过滤与屏蔽用户.
+- 可在弹幕设置中开关 **鼠标悬停暂停弹幕**.
 - 抽奖, 福袋这类房间活动会显示成卡片, 可以开启提醒.
 
 **找比赛, 记直播间**
 
 - **CS2 赛程**: 按赛事看进行中 (`Live` 优先置顶), 即将开始和已结束的比赛 (数据来自 Liquipedia).
-- **收藏**: 收藏常看的直播间或纯流直链, 一键载入为画面或解说. 独立的收藏夹页面可以搜索, 看谁在播.
+- 在 **收藏夹** 保存常看的直播间或纯流直链, 一键载入为画面或解说. 可以逐个直播间开启开播提醒, 拖拽或用上移和下移按钮排序. 同一个 YouTube 频道的多个舞台可以分别收藏.
 - **恢复上次**: 一键读回上次看的画面和解说.
 
 **顺手的小事**
 
 - 快捷键都可以在 **设置 → 通用 → 快捷键** 里改, 也可一键关闭快捷键总开关 (关闭后仍保留 `←` / `→` 主画面进退).
-- 账号登录支持应用内登录, 独立浏览器窗口登录 (`Chrome / Edge / Firefox`) 与本机浏览器登录态导入 (含 Twitch `1440P+` 高画质解锁及一键关闭占用中的浏览器).
-- 手动 **检查更新**, 更新源可选 GitHub 或 GitCode. 应用不会在后台自己检查或下载.
+- 账号支持应用内登录和独立浏览器窗口登录. Windows 可从 Chrome / Edge / Firefox / Brave / Chromium / Vivaldi / Opera (含 Opera GX) 导入已登录的账号. 各平台也支持手动导入 Cookie 请求头, JSON 或 Netscape `cookies.txt`.
+- Windows 全屏播放闪烁时, 可在 **设置 → 通用 → 解码** 开启 **防全屏闪烁兼容模式**, 重启后生效.
+- 启动后自动检查新版本并提示. 下载和安装由你决定, 也可手动 **检查更新**, 更新源可选 GitHub 或 GitCode.
 
 <p align="center">
   <img src="assets/readme/align-options.webp" width="49%" alt="对齐选项面板: 比赛中保持对齐开关, 基础模式和画面匹配两种识别模式, 以及仅测量按钮.">
@@ -169,7 +174,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 | 平台 | 当画面或解说 | 弹幕 | 登录 |
 | --- | --- | --- | --- |
 | 斗鱼 | 可以 | 可以看; 发送等操作是实验功能, 默认关闭 | 可选 |
-| 哔哩哔哩 | 可以 | 只能看 | 可选 |
+| 哔哩哔哩 | 可以 | 可以看; 登录后可以发送文字弹幕与表情 | 可选 |
 | 虎牙 | 可以 | 只能看 | 可选 |
 | 抖音 | 可以 | 可以看; 登录后可以发送文字弹幕 | 可选 |
 | YouTube | 可以 (仅直播) | 暂不支持 | 可选 |
@@ -212,7 +217,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 - **两路差得太多**: 偏移最多 60 秒, 实际还取决于已经缓冲了多久.
 - **想看到最快的直播**: 对齐靠的是把较快的一路延后, 对齐后你看到的内容会比它晚几秒.
 - **想看 YouTube 或 Twitch 的聊天**: 暂时不显示.
-- **想要自动更新**: 应用不会自动检查更新. 在应用里升级完整版本只支持 Windows 安装版; 便携版, macOS 和 Linux 需要到发布页下载新版本.
+- **静默升级**: 启动后会自动检查新版本并提示, 下载和安装仍由你决定. Windows 安装版可在应用里升级, 便携版, macOS 和 Linux 请到发布页下载新版本.
 
 ## 常见问题
 
@@ -231,7 +236,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 
 <br>
 
-不用. 大多数公开直播可以直接看, 也可以直接对齐. 不登录时, 斗鱼, 哔哩哔哩, 虎牙, Twitch 等平台可能拿不到原画或 `1440P+` 最高画质 (受限档位会在清晰度菜单中置灰并标注 **需登录**); 遇到画质受限或验证提示时, 直接点提示旁的 **登录** 按钮即可, 也可前往 **设置 → 账号** 登录或从浏览器导入.
+不用. 大多数公开直播可以直接看, 也可以直接对齐. 不登录时, 斗鱼, 哔哩哔哩, 虎牙, Twitch 等平台可能拿不到原画或 `1440P+` 最高画质 (受限档位会在清晰度菜单中置灰并标注 **需登录**). 遇到画质受限或验证提示时, 直接点提示旁的 **登录** 按钮, 也可前往 **设置 → 账号** 登录, 从浏览器导入或手动导入 Cookie.
 
 </details>
 
@@ -251,11 +256,11 @@ Fy1Sync 把这两路直播放进同一个播放器:
 </details>
 
 <details>
-<summary>画面花屏, 绿屏或黑屏?</summary>
+<summary>画面花屏, 绿屏, 黑屏或全屏闪烁?</summary>
 
 <br>
 
-到 **设置 → 通用 → 解码** 打开 **软件解码**, 重启应用后生效.
+遇到花屏, 绿屏或黑屏, 可以在 **设置 → 通用 → 解码** 打开 **软件解码**. 如果是在 Windows 上切换全屏或全屏播放时闪烁, 可以在同一页打开 **防全屏闪烁兼容模式**. 两项设置均在重启应用后生效.
 
 </details>
 
@@ -273,7 +278,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 
 <br>
 
-**设置 → 通用 → 关于 → 检查更新**. Windows 安装版可以在应用里升级, 其他情况请到发布页下载新版本.
+应用启动后会自动检查新版本并提示, 也可打开 **设置 → 通用 → 关于 → 检查更新** 手动检查. 由你决定是否下载和安装. Windows 安装版可以在应用里升级, 其他情况请到发布页下载新版本.
 
 另外, **设置 → 通用 → 取流工具** 里可以单独更新 yt-dlp. YouTube 突然打不开时可以先试这个.
 
@@ -282,11 +287,12 @@ Fy1Sync 把这两路直播放进同一个播放器:
 ## 隐私与数据
 
 - 应用没有接入自己的统计或崩溃上报. 诊断报告只在你手动导出时生成, 并且只保存在本机.
-- 登录信息只保存在你的电脑上, 应用只把它发给对应的平台. 需要知道的是: 各平台的登录 Cookie 以明文文件保存在应用数据目录里, 所以不要把这个目录发给别人.
+- 登录信息只保存在你的电脑上, 应用只把它发给对应的平台. 支持系统安全存储时, 登录 Cookie 优先由 `safeStorage` 加密保存在应用数据目录的 `login-cookies/` 下. 系统没有可用的安全存储时可能使用明文, 请勿分享该目录.
 - 应用会直接连接你观看的直播平台. 登录斗鱼并观看斗鱼直播间时, 应用会按平台的规则向斗鱼上报观看时长, 用于平台自己的观时统计.
 - 斗鱼的发送弹幕, 送礼, 签到任务这些主动操作账号的功能是实验性的, 默认关闭, 需要你在 **设置 → 账号 → 斗鱼 → 实验性** 里手动打开.
 - Windows 安装版正常卸载时, 会保留你的设置和登录信息.
 - CS2 赛程和队标经由项目维护者运行的中转服务器 `schedule.fy1ng.cn` 获取, 该服务器不记录访问日志.
+- 好友同步对时经由 `friend.fy1ng.cn` 的纯内存信令服务中转. 中转不记录访问日志, 房间码或昵称.
 
 ---
 
@@ -319,6 +325,7 @@ Fy1Sync 是一个 Electron 应用: 界面用 React 和 TypeScript, 识别与本�
 | `electron/` | 主进程: 窗口, preload 和 IPC, 安全边界, 账号, 缓冲, 更新 |
 | `server/` | 主进程调用的平台解析, 网络, 弹幕和赛程模块 (不是独立服务) |
 | `relay/` | CS2 赛程与队标缓存中转服务 |
+| `sync-relay/` | 好友同步对时纯内存 WebSocket 信令中转服务 |
 | `crates/` | Rust 识别核心, WASM 接口, 离线 CLI, Windows 浏览器凭据助手 |
 | `e2e/` | Playwright 驱动 Electron 的端到端场景 |
 | `scripts/` | 构建, 打包, 测试素材和发布检查脚本 |
@@ -358,7 +365,7 @@ npm run dev
 
 ### 测试
 
-- 370+ 个单元测试文件 (`src/`, `server/`, `electron/`, `relay/`), 用 Vitest 运行.
+- 400+ 个单元测试文件 (`src/`, `server/`, `electron/`, `relay/`, `sync-relay/`), 用 Vitest 运行.
 - 65+ 个端到端场景文件, 由 Playwright 驱动真实的 Electron 窗口. 默认完全离线, 每次运行使用独立的临时数据目录, 不会碰你的真实账号和设置.
 - Rust 核心用 `cargo test --workspace --locked`.
 - 识别相关的测试素材由脚本合成, 不随仓库提交. 跑完整的端到端测试前先执行 `npm run fixtures`, 否则一部分场景会跳过, 一部分会失败.
