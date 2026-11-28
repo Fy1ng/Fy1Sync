@@ -75,6 +75,7 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods {
   /** Whether a favourites panel is currently open so background polling can wake for non-notified rooms. */
   setSavedRoomsPanelOpen: { args: { open: boolean }; result: { open: boolean } }
   removeSavedRoom: { args: { id: string }; result: { removed: boolean } }
+  reorderSavedRooms: { args: { ids: string[] }; result: SavedRoom[] }
   refreshSavedRooms: { args: { id?: string } | undefined; result: SavedRoom[] }
   /** Implemented by IPC after checking this window's established room subscriptions. */
   activateDouyuRoom: { args: { room: string }; result: { room: string } }
@@ -133,7 +134,7 @@ export type FeatureMethod = keyof FeatureMethods
 export const FEATURE_METHODS = [
   ...BACKEND_METHODS,
   'getCs2Schedule', 'openLiquipediaVerification', 'refreshCs2ScheduleAfterVerification', 'getStreamTitles', 'setCs2ScheduleFocus', 'findHuyaOfficialStream',
-  'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'refreshSavedRooms',
+  'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
   'activateDouyuRoom', 'getDanmakuFeatures', 'setDanmakuPreferences', 'setMessageAffixes',
   'queryDanmakuHistory', 'queryDanmakuFavorites', 'addDanmakuFavorite', 'updateDanmakuFavorite', 'removeDanmakuFavorite',
   'getDanmakuRate', 'getDanmakuUserDetails', 'openDanmakuHistory', 'getDouyuDelivery', 'sendComposedDouyuMessage',

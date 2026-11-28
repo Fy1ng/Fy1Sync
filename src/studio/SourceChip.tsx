@@ -286,7 +286,7 @@ function SaveButton({ role }: { role: SourceRole }): React.ReactNode {
   )
 }
 
-/** This side's saved rooms, one click to load; the one already playing is marked. */
+/** This side's saved rooms in persisted display order, one click to load; the one already playing is marked. */
 function SavedList({ role, onPick }: { role: SourceRole; onPick: (room: SavedRoom) => void }): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
@@ -299,7 +299,7 @@ function SavedList({ role, onPick }: { role: SourceRole; onPick: (room: SavedRoo
   return (
     <div className="saved" role="group" aria-label="收藏的直播间">
       <span className="muted">收藏</span>
-      <ul className="saved-list">
+      <ul className="saved-list" aria-label={`${ROLE_LABEL[role]}收藏列表`}>
         {rooms.map((room) => {
           const playing = current?.platform === room.platform && (current.input === room.input || savedFor([room], role, current) !== null)
           return (

@@ -358,6 +358,11 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       return { open: openSavedRoomPanels.size > 0 }
     },
     removeSavedRoom: args => { const result = savedRooms.remove(args); savedRoomsMonitor.changed(); return result },
+    reorderSavedRooms: args => {
+      const result = savedRooms.reorder(args)
+      api.publish({ topic: 'saved-rooms', data: { rooms: result } })
+      return result
+    },
     refreshSavedRooms: args => {
       const value = args === undefined ? {} : fields(args, [], ['id'])
       const id = value.id === undefined ? undefined : string(value.id, 160)

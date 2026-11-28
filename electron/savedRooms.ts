@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { types as utilTypes } from 'node:util'
 import { validateDirectHeaders } from '../src/core/directStream'
 import { parseSourceInput } from '../src/core/mediaSources'
 import { parseDouyinInput } from '../src/core/douyinInput'
@@ -6,6 +7,8 @@ import type { SavedRoom, SavedRoomMetadata, SaveRoomInput } from './featureContr
 import { savedRoomCanonicalKey, savedRoomInput, savedRoomKey } from '../src/core/savedRoomIdentity'
 import { PrivateJsonStore } from './privateJsonStore'
 
+interface Storage<T> { load(): unknown; save(value: T): void }
+interface SavedRoomOrder { version: 1; customOrder: true; order: string[] }
 export interface SavedRoomsStorage { version: 1; rooms: Omit<SavedRoom, 'notify'>[] }
 interface SavedRoomNotificationsStorage { version: 1; roomIds: string[] }
 interface SavedRoomNotificationsStore {
@@ -22,6 +25,7 @@ export interface SavedRoomsOptions {
     saveAsync?(value: SavedRoomsStorage): Promise<void>
   }
   notificationStore?: SavedRoomNotificationsStore
+  orderStore?: Storage<SavedRoomOrder>
   now?: () => number
   id?: () => string
 }
@@ -41,7 +45,7 @@ export class SavedRoomsError extends Error {
 
 function fields(raw: unknown, allowed: readonly string[]): Record<string, unknown> {
   try {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+    if (!raw || typeof raw !== 'object' || utilTypes.isProxy(raw) || Array.isArray(raw)
       || ![Object.prototype, null].includes(Object.getPrototypeOf(raw) as object | null)
       || Reflect.ownKeys(raw).some(key => typeof key !== 'string' || !allowed.includes(key))) throw new Error()
     const result: Record<string, unknown> = {}
@@ -90,11 +94,13 @@ function content(raw: unknown): SaveRoomInput {
   }
 }
 
-function storedRooms(raw: unknown): SavedRoom[] {
-  const value = fields(raw, ['version', 'rooms'])
-  if (value.version !== 1 || !Array.isArray(value.rooms) || value.rooms.length > MAX_SAVED_ROOMS
+function storedRooms(raw: unknown): { rooms: SavedRoom[]; legacyOrder?: boolean } {
+  const value = fields(raw, ['version', 'rooms', 'customOrder'])
+  if (value.version !== 1 || utilTypes.isProxy(value.rooms) || !Array.isArray(value.rooms)
+    || value.rooms.length > MAX_SAVED_ROOMS
     || Object.getPrototypeOf(value.rooms) !== Array.prototype
-    || Reflect.ownKeys(value.rooms).length !== value.rooms.length + 1) throw new Error()
+    || Reflect.ownKeys(value.rooms).length !== value.rooms.length + 1
+    || (value.customOrder !== undefined && typeof value.customOrder !== 'boolean')) throw new Error()
   const ids = new Set<string>(), sources = new Set<string>()
   const rooms: SavedRoom[] = []
   for (let index = 0; index < value.rooms.length; index++) {
@@ -127,7 +133,24 @@ function storedRooms(raw: unknown): SavedRoom[] {
     }
     rooms.push(room)
   }
-  return rooms
+  return { rooms, legacyOrder: value.customOrder }
+}
+
+function roomIds(raw: unknown): string[] {
+  if (utilTypes.isProxy(raw) || !Array.isArray(raw) || raw.length > MAX_SAVED_ROOMS
+    || Object.getPrototypeOf(raw) !== Array.prototype
+    || Reflect.ownKeys(raw).length !== raw.length + 1) {
+    throw new SavedRoomsError('invalid-arguments')
+  }
+  const ids = new Set<string>()
+  for (let index = 0; index < raw.length; index++) {
+    const descriptor = Object.getOwnPropertyDescriptor(raw, String(index))
+    if (!descriptor || !('value' in descriptor) || !text(descriptor.value, 160) || ids.has(descriptor.value)) {
+      throw new SavedRoomsError('invalid-arguments')
+    }
+    ids.add(descriptor.value)
+  }
+  return [...ids]
 }
 
 function storedNotificationIds(raw: unknown): string[] {
@@ -145,11 +168,15 @@ function notificationIds(rooms: SavedRoom[]): string[] {
 export class SavedRoomsStore {
   private rooms: SavedRoom[] = []
   private dirty = false
+  private writing = false
   private flushing: Promise<void> = Promise.resolve()
   private readonly store: NonNullable<SavedRoomsOptions['store']>
   private readonly notificationStore?: SavedRoomNotificationsStore
   private savedNotificationIds?: string[]
   private legacyNotificationIds: string[] = []
+  private customOrder = false
+  private needsMigration = false
+  private readonly orderStore?: Storage<SavedRoomOrder>
   private readonly now: () => number
   private readonly id: () => string
 
@@ -158,12 +185,25 @@ export class SavedRoomsStore {
     this.now = options.now ?? Date.now
     this.id = options.id ?? randomUUID
     try {
+      this.orderStore = options.orderStore ?? (options.store ? undefined
+        : new PrivateJsonStore<SavedRoomOrder>(root, 'rooms/saved-room-order.json'))
+    } catch {
+      // An invalid order path must not prevent loading the favorites.
+    }
+    try {
       const raw = this.store.load()
-      if (raw !== undefined) this.rooms = storedRooms(raw)
+      if (raw !== undefined) {
+        const loaded = storedRooms(raw)
+        this.rooms = loaded.rooms
+        this.needsMigration = loaded.legacyOrder !== undefined
+        this.customOrder = loaded.legacyOrder === true && this.rooms.length > 0
+      }
     } catch {
       // Recover without rewriting the damaged file. Only an explicit later mutation replaces it.
       this.rooms = []
     }
+    if (!this.needsMigration) this.customOrder = this.loadOrder()
+    if (!this.customOrder) this.rooms.sort((left, right) => right.savedAt - left.savedAt)
     try {
       this.notificationStore = options.notificationStore
         ?? new PrivateJsonStore<SavedRoomNotificationsStorage>(root, 'rooms/saved-room-notifications.json')
@@ -184,6 +224,29 @@ export class SavedRoomsStore {
     }
   }
 
+  private loadOrder(): boolean {
+    try {
+      const raw = this.orderStore?.load()
+      if (raw === undefined) return false
+      const value = fields(raw, ['version', 'customOrder', 'order'])
+      if (value.version !== 1 || value.customOrder !== true) return false
+      const positions = new Map(roomIds(value.order).map((id, index) => [id, index]))
+      if (!this.rooms.some(room => positions.has(room.id))) return false
+      // Older releases can add rooms. Show those newest-first ahead of the custom order.
+      this.rooms.sort((left, right) => {
+        const leftPosition = positions.get(left.id) ?? -1
+        const rightPosition = positions.get(right.id) ?? -1
+        if (leftPosition === -1 && rightPosition === -1) return right.savedAt - left.savedAt
+        return leftPosition - rightPosition
+      })
+      return true
+    } catch {
+      // A damaged sidecar only affects order. Keep the favorites from the main file.
+      return false
+    }
+
+  }
+
   /** Read-only internal view for trusted main-process scheduling without cloning 100 entries. */
   peek(): readonly SavedRoom[] {
     return this.rooms
@@ -194,7 +257,8 @@ export class SavedRoomsStore {
   }
 
   list(): SavedRoom[] {
-    return structuredClone(this.rooms).sort((left, right) => right.savedAt - left.savedAt)
+    const copy = structuredClone(this.rooms)
+    return this.customOrder ? copy : copy.sort((left, right) => right.savedAt - left.savedAt)
   }
 
   save(input: unknown): SavedRoom {
@@ -206,7 +270,7 @@ export class SavedRoomsStore {
       const updated: SavedRoom = { ...existing, label: source.label }
       if (source.headers) updated.headers = source.headers
       else delete updated.headers
-      this.persist(this.rooms.map(room => room.id === existing.id ? updated : room))
+      this.persist(this.rooms.map(room => room.id === existing.id ? updated : room), this.customOrder)
       return structuredClone(updated)
     }
     if (this.rooms.length >= MAX_SAVED_ROOMS) throw new SavedRoomsError('room-limit')
@@ -215,7 +279,8 @@ export class SavedRoomsStore {
       throw new SavedRoomsError('invalid-arguments')
     }
     const room = { ...source, id, savedAt }
-    this.persist([...this.rooms, room])
+    // Newly saved rooms appear at the top while preserving any custom order for existing entries.
+    this.persist([room, ...this.rooms], this.customOrder)
     return { ...room }
   }
 
@@ -235,8 +300,32 @@ export class SavedRoomsStore {
     const { id } = fields(input, ['id'])
     if (!text(id, 160)) throw new SavedRoomsError('invalid-arguments')
     if (!this.rooms.some(room => room.id === id)) return { removed: false }
-    this.persist(this.rooms.filter(room => room.id !== id))
+    const remaining = this.rooms.filter(room => room.id !== id)
+    this.persist(remaining, this.customOrder && remaining.length > 0)
     return { removed: true }
+  }
+
+  reorder(input: unknown): SavedRoom[] {
+    const raw = fields(input, ['ids'])
+    if (!Object.hasOwn(raw, 'ids')) throw new SavedRoomsError('invalid-arguments')
+    const ids = roomIds(raw.ids)
+    if (ids.length !== this.rooms.length) throw new SavedRoomsError('invalid-arguments')
+    if (ids.length === 0) return []
+    const byId = new Map(this.rooms.map(room => [room.id, room]))
+    const reordered: SavedRoom[] = []
+    for (const id of ids) {
+      const room = byId.get(id)
+      if (!room) throw new SavedRoomsError('invalid-arguments')
+      reordered.push(room)
+    }
+    if (this.needsMigration || this.dirty || this.writing || this.legacyNotificationIds.length > 0) {
+      this.persist(reordered, true, true)
+    } else {
+      try { this.saveOrder(reordered) } catch { throw new SavedRoomsError('storage-failed') }
+      this.rooms = reordered
+      this.customOrder = true
+    }
+    return structuredClone(this.rooms)
   }
 
   /** A failed attempt never replaces the last successful metadata snapshot. */
@@ -252,7 +341,10 @@ export class SavedRoomsStore {
       const aliases = this.rooms.filter(room => room.role === current.role && room.platform === current.platform
         && (room.id === id || savedRoomCanonicalKey(room) === canonical))
       if (aliases.length > 1) {
-        const kept = aliases.reduce((left, right) => left.savedAt <= right.savedAt ? left : right)
+        const kept = aliases.reduce((left, right) => {
+          if (left.savedAt !== right.savedAt) return left.savedAt < right.savedAt ? left : right
+          return left.id <= right.id ? left : right
+        })
         const removed = new Set(aliases.filter(room => room.id !== kept.id).map(room => room.id))
         const notify = aliases.some(room => room.notify === true)
         const merged: SavedRoom = { ...kept, metadata: updated.metadata, lastAttemptAt: attemptedAt, refreshError: null }
@@ -265,7 +357,7 @@ export class SavedRoomsStore {
     } else {
       nextRooms = this.rooms.map(room => room.id === id ? updated : room)
     }
-    if (options?.deferPersist) {
+    if (options?.deferPersist && nextRooms.length === this.rooms.length) {
       this.rooms = structuredClone(nextRooms)
       this.dirty = true
       return
@@ -278,12 +370,16 @@ export class SavedRoomsStore {
     const run = this.flushing.catch(() => undefined).then(async () => {
       while (this.dirty) {
         this.dirty = false
+        this.writing = true
         try {
-          await this.writeSnapshot(this.rooms, true)
+          if (this.needsMigration) this.persist(this.rooms)
+          else await this.writeSnapshot(this.rooms, true)
           this.legacyNotificationIds = []
         } catch {
           this.dirty = true
           throw new SavedRoomsError('storage-failed')
+        } finally {
+          this.writing = false
         }
       }
     })
@@ -291,9 +387,25 @@ export class SavedRoomsStore {
     return run
   }
 
-  private persist(rooms: SavedRoom[]): void {
-    try { this.writeSnapshot(rooms, false) } catch { throw new SavedRoomsError('storage-failed') }
+  private persist(rooms: SavedRoom[], customOrder = this.customOrder, reordered = false): void {
+    const updateOrder = reordered || this.needsMigration || (this.customOrder && rooms.length !== this.rooms.length)
+    let orderWritten = false
+    try {
+      if (updateOrder) {
+        this.saveOrder(customOrder ? rooms : [])
+        orderWritten = true
+      }
+      this.writeSnapshot(rooms, false)
+    } catch {
+      if (orderWritten) {
+        try { this.saveOrder(this.customOrder ? this.rooms : []) }
+        catch { /* IDs absent from the main file are ignored on load. */ }
+      }
+      throw new SavedRoomsError('storage-failed')
+    }
     this.rooms = structuredClone(rooms)
+    this.customOrder = customOrder && rooms.length > 0
+    this.needsMigration = false
     this.legacyNotificationIds = []
     this.dirty = false
   }
@@ -322,6 +434,11 @@ export class SavedRoomsStore {
     if (!this.notificationStore) throw new SavedRoomsError('storage-failed')
     this.notificationStore.save({ version: 1, roomIds: [...ids] })
     this.savedNotificationIds = ids
+
+  private saveOrder(rooms: SavedRoom[]): void {
+    if (!this.orderStore) throw new SavedRoomsError('storage-failed')
+    this.orderStore.save({ version: 1, customOrder: true, order: rooms.map(room => room.id) })
+  }
   }
 }
 
