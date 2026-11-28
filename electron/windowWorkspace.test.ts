@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { FeatureEvent } from './featureContracts'
 import { createEmptyWorkspaceSlots, type WorkspacePlayerCommand } from './workspaceContracts'
-import { createWorkspaceHandlers, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
+import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void
@@ -95,6 +95,29 @@ function createFixture(options: {
 }
 
 describe('WindowWorkspace dual-window lifecycle', () => {
+  it('stops casting and disconnects peer sync when Player closes while Start Menu stays usable', async () => {
+    const castingStopped = deferred()
+    const backend = { stopCasting: vi.fn(() => castingStopped.promise) }
+    const peerSync = { disconnect: vi.fn(() => ({ disconnected: true })) }
+    const f = createFixture({ cleanup: () => stopPlayerConnections(backend, peerSync) })
+    await f.workspace.openInitial()
+    await f.workspace.openPlayerWindow()
+    f.players[0]!.port.close()
+
+    await Promise.resolve()
+    expect(backend.stopCasting).toHaveBeenCalledOnce()
+    expect(peerSync.disconnect).toHaveBeenCalledOnce()
+    await f.workspace.openStartMenu()
+    expect(f.starts).toHaveLength(1)
+    expect(f.workspace.activePrimaryWindow()).toBe(f.starts[0]!.port)
+    expect(f.onAllPrimaryClosed).not.toHaveBeenCalled()
+
+    castingStopped.resolve()
+    await f.workspace.openPlayerWindow()
+    expect(f.players).toHaveLength(2)
+    expect(f.workspace.snapshot()).toMatchObject({ startOpen: true, playerOpen: true })
+  })
+
   it('boots into Start Menu only in split mode and into Player only in single mode', async () => {
     const split = createFixture({ mode: 'split' })
     await split.workspace.openInitial()

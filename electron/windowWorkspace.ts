@@ -43,6 +43,16 @@ export interface WindowWorkspaceOptions {
   onAllPrimaryClosed: () => void
 }
 
+export async function stopPlayerConnections(
+  backend: { stopCasting(): Promise<void> } | undefined,
+  peerSync: { disconnect(): unknown },
+): Promise<void> {
+  await Promise.allSettled([
+    Promise.resolve().then(() => backend?.stopCasting()),
+    Promise.resolve().then(() => peerSync.disconnect()),
+  ])
+}
+
 interface PendingCommand {
   command: WorkspacePlayerCommand
   generation: number | null

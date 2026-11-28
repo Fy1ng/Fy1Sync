@@ -259,6 +259,22 @@ describe('app origin and document boundary', async () => {
     expect(await f.callFrom(start, 'invoke', 'health', undefined)).toMatchObject({ ok: true })
     expect(await f.callFrom(start, 'invoke', 'setCaptureEnabled', { enabled: true })).toMatchObject({ ok: true })
 
+    for (const method of [
+      'getCastState', 'scanCastDevices', 'startCast', 'pushCastDevice', 'reportCastAnchor', 'stopCast',
+      'getCastFirewallStatus', 'allowCastFirewall', 'removeCastFirewall',
+      'peerSyncConnect', 'peerSyncDisconnect', 'peerSyncSend', 'peerSyncStatus',
+    ]) {
+      expect(await f.callFrom(start, 'invoke', method, undefined)).toMatchObject({ ok: false, code: 'forbidden' })
+      expect(await f.callFrom(player, 'invoke', method, undefined)).toMatchObject({ ok: true })
+    }
+    for (const method of ['reorderSavedRooms', 'setSavedRoomNotify', 'setSavedRoomsPanelOpen']) {
+      expect(await f.callFrom(start, 'invoke', method, undefined)).toMatchObject({ ok: true })
+      expect(await f.callFrom(player, 'invoke', method, undefined)).toMatchObject({ ok: true })
+    }
+    for (const owner of [start, player]) {
+      expect(await f.callFrom(owner, 'invoke', 'setNetworkPreferences', { patch: { domesticRouting: 'direct' } })).toMatchObject({ ok: true })
+    }
+
     // Renderer crash/exit immediately clears subscriptions and closes idle rooms.
     await f.callFrom(player, 'subscribe', '288016', '2')
     player.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })

@@ -24,7 +24,7 @@ import { installIpcHandlers, type IpcWindowRole } from './ipc'
 import { formatWindowTitle, getWindowState, resolveWindowMode, resolveWindowTitleTag, setWindowTitleTag, subscribeWindowState } from './windowControls'
 import { applicationMenu, mainWindowChrome } from './applicationMenu'
 import { ApplicationLifecycle, createStartupFailureReporter } from './applicationLifecycle'
-import { createWorkspaceHandlers, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
+import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 import { BufferManager } from './bufferManager'
 import { pullAdaptive, AdaptivePullError } from './adaptivePuller'
 import { ChromeLoginDriver, LoginManager, type LoginPlatform } from './login'
@@ -1369,8 +1369,7 @@ async function start(): Promise<void> {
     cleanupPlayback: async () => {
       try { backend?.pip.close() } catch { /* Ignore close errors. */ }
       await Promise.allSettled([
-        backend?.stopCasting(),
-        Promise.resolve().then(() => peerSync.disconnect()),
+        stopPlayerConnections(backend, peerSync),
         backend?.streams.closeAll(),
         backend?.capture.cancelAll().then(cancelled => {
           if (cancelled && backend) backend.api.publish({ topic: 'capture', data: backend.capture.state() })
