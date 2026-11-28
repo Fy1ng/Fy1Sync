@@ -254,6 +254,19 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
         {composer.deliveryError && <p className="say-note is-warn" role="alert"><ErrorText error={composer.deliveryErrorDetail ?? composer.deliveryError} message={composer.deliveryError} /></p>}
         {delivery && !(composer.notice?.status === 'succeeded' && delivery === composer.notice.message) && <p className="say-note">{delivery}{composer.delivery && (composer.delivery.gateway === 'rejected' || composer.delivery.gateway === 'unknown' || composer.delivery.roomEcho === 'not-observed') && <ErrorDetailsButton error={composer.delivery} />}</p>}
       </form>}
+      {!writes && !readOnly && Boolean(danmaku.room) && (
+        <div className="say-hint" role="note" aria-label="斗鱼发弹幕提示">
+          <p className="muted">斗鱼发弹幕默认关闭，需开启实验性写操作</p>
+          <button
+            type="button"
+            className="btn-quiet small"
+            title="前往「设置 > 账号 > 斗鱼 > 实验性」"
+            onClick={() => { remember('douyu:tab', 'experimental'); onOpenSettings('accounts', 'douyu') }}
+          >
+            前往开启
+          </button>
+        </div>
+      )}
     </aside>
   )
 }

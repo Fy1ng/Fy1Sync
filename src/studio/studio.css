@@ -2487,6 +2487,24 @@ body,
   white-space: nowrap;
 }
 
+.studio .say-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px 10px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.studio .say-hint > p {
+  min-width: 0;
+  line-height: 1.4;
+}
+
+.studio .say-hint > button {
+  flex: none;
+}
+
 /* ---------- sheets: settings, Douyu ---------- */
 
 /* A modal <dialog>; ::backdrop is the dimmed page behind it. */
