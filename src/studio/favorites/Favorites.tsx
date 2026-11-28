@@ -6,7 +6,7 @@ import { parseSourceInput } from '../../core/mediaSources'
 import { PLATFORM_LABEL, ROLE_LABEL, useSourceLoader, type RoomPlatform } from '../sources'
 import { addSavedRoom, refreshSavedRooms, removeSavedRoom, useSavedRoomsState, type SavedRoom } from '../savedRooms'
 import type { PlatformId, SourceRole } from '../../core/types'
-import { savedRoomInput } from '../../core/savedRoomIdentity'
+import { savedRoomTarget } from '../../core/savedRoomIdentity'
 import { DirectStreamFields } from '../DirectStreamFields'
 import { ReadError } from '../ReadError'
 import './favorites.css'
@@ -72,7 +72,7 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
     finally { setWorking(previous => { const next = new Set(previous); next.delete(key); return next }) }
   }
   const watch = async (room: SavedRoom, target: SourceRole): Promise<void> => {
-    const source = savedRoomInput(room.platform, room.metadata?.url ?? room.input)
+    const source = savedRoomTarget(room)
     const directOptions = room.platform === 'direct'
       ? { ...(room.label ? { label: room.label } : {}), ...(room.headers ? { headers: room.headers } : {}) }
       : undefined

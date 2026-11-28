@@ -17,6 +17,12 @@ export function savedRoomInput(platform: string, input: string): string {
   return value
 }
 
+const YOUTUBE_VIDEO_KEY_PREFIX = 'youtube:video:'
+
+export function isYouTubeVideoKey(key: string): boolean {
+  return key.startsWith(YOUTUBE_VIDEO_KEY_PREFIX)
+}
+
 export function savedRoomKey(platform: string, input: string): string {
   const normalized = savedRoomInput(platform, input)
   const parsed = parseSourceInput(normalized)
@@ -24,10 +30,38 @@ export function savedRoomKey(platform: string, input: string): string {
   if (platform === 'youtube') {
     try {
       const url = new URL(/^https?:\/\//i.test(normalized) ? normalized : `https://${normalized}`)
-      const id = url.searchParams.get('v') ?? (/^(?:www\.)?youtu\.be$/.test(url.hostname) ? url.pathname.slice(1) : /^\/(?:live|embed)\/([^/]+)$/.exec(url.pathname)?.[1])
-      const path = url.pathname.replace(/\/(?:live|streams|featured)\/?$/, '').replace(/\/$/, '')
+      const cleanPath = url.pathname.replace(/\/+$/, '')
+      const id = cleanPath === '/watch'
+        ? url.searchParams.get('v')
+        : /^(?:www\.)?youtu\.be$/.test(url.hostname)
+          ? /^\/([^/]+)$/.exec(cleanPath)?.[1]
+          : /^\/(?:live|embed)\/([^/]+)$/.exec(cleanPath)?.[1]
+      const path = cleanPath.replace(/\/(?:live|streams|featured)$/, '')
       return `youtube:${id ? `video:${id}` : path.startsWith('/@') ? path.toLowerCase() : path}`
     } catch { /* Validation belongs to the store and collector. */ }
   }
   return `${platform}:${normalized}`
+}
+
+/** Resolve the authoritative target input/URL while keeping YouTube videos distinct from channel /live URLs. */
+export function savedRoomTarget(room: { platform: string; input: string; metadata?: { url?: string } }): string {
+  const input = savedRoomInput(room.platform, room.input)
+  const metadataUrl = room.metadata?.url
+  if (!metadataUrl) return input
+  if (room.platform === 'youtube') {
+    const inputKey = savedRoomKey('youtube', input)
+    const metadataKey = savedRoomKey('youtube', metadataUrl)
+    // Preserve specific video streams (e.g. multi-stage broadcasts on one channel) even if
+    // legacy persisted metadata collapsed them to /channel/<id>/live, and keep channel entries
+    // from collapsing onto a single broadcast video.
+    if (isYouTubeVideoKey(inputKey)) {
+      return metadataKey === inputKey ? savedRoomInput('youtube', metadataUrl) : input
+    }
+    if (isYouTubeVideoKey(metadataKey)) return input
+  }
+  return savedRoomInput(room.platform, metadataUrl)
+}
+
+export function savedRoomCanonicalKey(room: { platform: string; input: string; metadata?: { url?: string } }): string {
+  return savedRoomKey(room.platform, savedRoomTarget(room))
 }

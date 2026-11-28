@@ -140,6 +140,36 @@ describe('source attachment and intake drafts', () => {
     expect(resolve.mock.calls[1]?.slice(0, 3)).toEqual(['https://www.huya.com/12345', 'huya', 'official'])
   })
 
+  it('loads a bare YouTube video ID from the quick favorites list as its watch URL and highlights only the active stage', async () => {
+    const channelId = 'UC1234567890123456789012'
+    const channelUrl = `https://www.youtube.com/channel/${channelId}/live`
+    const stageA: SavedRoom = {
+      id: 'yt-a', role: 'official', platform: 'youtube', input: 'https://youtu.be/StageA12345', label: 'A 舞台', savedAt: 2,
+      metadata: { roomId: channelId, url: channelUrl, nickname: 'PGL', title: 'PGL Stream A', avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 2 },
+    }
+    const stageB: SavedRoom = {
+      id: 'yt-b', role: 'official', platform: 'youtube', input: 'StageB67890', label: 'B 舞台', savedAt: 1,
+      metadata: { roomId: channelId, url: channelUrl, nickname: 'PGL', title: 'PGL Stream B', avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 1 },
+    }
+    vi.spyOn(apiClient, 'feature').mockImplementation(async (method) => ({ ok: true, value: method === 'listSavedRooms' ? [stageA, stageB] : {} }) as never)
+    const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: false, code: 'test', message: '载入失败' })
+    await act(async () => {
+      await session.loadSource('official', { kind: 'progressive', url: direct, input: 'https://www.youtube.com/watch?v=StageA12345', label: 'YouTube 直播', loop: false, viaProxy: true, platform: 'youtube' })
+      primeMediaElement(session.engine.element('official'))
+    })
+    mount(<SourceChip role="official" />)
+    fireEvent.click(screen.getByRole('button', { name: /^画面：/ }))
+    const btnA = await screen.findByRole('button', { name: /PGL Stream A/ })
+    const btnB = screen.getByRole('button', { name: /PGL Stream B/ })
+    expect(btnA).toHaveAttribute('aria-current', 'true')
+    expect(btnA).toBeDisabled()
+    expect(btnB).not.toHaveAttribute('aria-current')
+    expect(btnB).not.toBeDisabled()
+    fireEvent.click(btnB)
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1))
+    expect(resolve.mock.calls[0]?.slice(0, 3)).toEqual(['https://www.youtube.com/watch?v=StageB67890', 'youtube', 'official'])
+  })
+
   it.each(['draft', 'loading'] as const)('does not close for a first frame with the other side %s', async mode => {
     const close = vi.fn()
     const { resolve, fail } = deferResolveFailure()

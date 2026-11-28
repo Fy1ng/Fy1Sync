@@ -3,7 +3,7 @@ import { validateDirectHeaders } from '../src/core/directStream'
 import { parseSourceInput } from '../src/core/mediaSources'
 import { parseDouyinInput } from '../src/core/douyinInput'
 import type { SavedRoom, SavedRoomMetadata, SaveRoomInput } from './featureContracts'
-import { savedRoomInput, savedRoomKey } from '../src/core/savedRoomIdentity'
+import { savedRoomCanonicalKey, savedRoomInput, savedRoomKey } from '../src/core/savedRoomIdentity'
 import { PrivateJsonStore } from './privateJsonStore'
 
 export interface SavedRoomsStorage { version: 1; rooms: SavedRoom[] }
@@ -144,7 +144,7 @@ export class SavedRoomsStore {
     const source = content(input)
     const key = savedRoomKey(source.platform, source.input)
     const existing = this.rooms.find(room => room.role === source.role && room.platform === source.platform
-      && (savedRoomKey(room.platform, room.input) === key || (room.metadata && savedRoomKey(room.platform, room.metadata.url) === key)))
+      && (savedRoomKey(room.platform, room.input) === key || savedRoomCanonicalKey(room) === key))
     if (existing) {
       const updated: SavedRoom = { ...existing, label: source.label }
       if (source.headers) updated.headers = source.headers
@@ -177,9 +177,9 @@ export class SavedRoomsStore {
     const updated: SavedRoom = { ...current, lastAttemptAt: attemptedAt, refreshError: typeof result === 'string' ? result : null }
     if (typeof result !== 'string') {
       updated.metadata = validateMetadata(result)
-      const canonical = savedRoomKey(current.platform, result.url)
+      const canonical = savedRoomCanonicalKey(updated)
       const aliases = this.rooms.filter(room => room.role === current.role && room.platform === current.platform
-        && (room.id === id || savedRoomKey(room.platform, room.metadata?.url ?? room.input) === canonical))
+        && (room.id === id || savedRoomCanonicalKey(room) === canonical))
       if (aliases.length > 1) {
         const kept = aliases.reduce((left, right) => left.savedAt <= right.savedAt ? left : right)
         const removed = new Set(aliases.filter(room => room.id !== kept.id).map(room => room.id))

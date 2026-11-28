@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SavedRoomsStore, type SavedRoomsStorage } from './savedRooms'
-import { SavedRoomsMonitor } from './savedRoomsMonitor'
+import { SavedRoomsMonitor, type RoomMetadataCollector } from './savedRoomsMonitor'
 import type { SavedRoomMetadata } from './featureContracts'
 
 const NOW = Date.parse('2026-11-15T00:00:00Z')
@@ -15,7 +15,7 @@ function setup() {
   const storage = { load: () => structuredClone(raw), save: (next: SavedRoomsStorage) => { raw = structuredClone(next) } }
   const store = new SavedRoomsStore('', { store: storage, id: () => `id-${++sequence}` })
   const room = store.save({ role: 'official', platform: 'douyu', input: '100', label: '原始收藏' })
-  const collect = vi.fn(async () => metadata({ collectedAt: Date.now() }))
+  const collect = vi.fn<RoomMetadataCollector>(async () => metadata({ collectedAt: Date.now() }))
   const changed = vi.fn()
   const monitor = new SavedRoomsMonitor({ store, collect, changed })
   monitors.push(monitor)
@@ -71,6 +71,33 @@ describe('saved room metadata lifecycle', () => {
     expect(f.store.list().every(room => room.metadata?.nickname === '测试主播')).toBe(true)
     await f.monitor.refresh()
     expect(f.collect).toHaveBeenCalledTimes(1)
+  })
+
+  it('refreshes distinct YouTube stage videos on the same channel independently without merging or cross-overwriting', async () => {
+    const f = setup()
+    f.store.remove({ id: f.room.id })
+    const channelId = 'UC1234567890123456789012'
+    const channelUrl = `https://www.youtube.com/channel/${channelId}/live`
+    const stageA = f.store.save({ role: 'official', platform: 'youtube', input: 'https://www.youtube.com/watch?v=StageA12345', label: 'A 舞台' })
+    const stageB = f.store.save({ role: 'official', platform: 'youtube', input: 'https://www.youtube.com/watch?v=StageB67890', label: 'B 舞台' })
+    // Seed stage A with legacy polluted channel URL metadata to ensure monitor keys stay isolated by video ID.
+    f.store.recordAttempt(stageA.id, NOW - 60_000, metadata({ roomId: channelId, url: channelUrl, nickname: 'PGL', title: '旧 A 标题', collectedAt: NOW - 60_000, lastStartedAt: null, startTimeSource: null }))
+    f.collect.mockImplementation(async room => {
+      if (room.input.includes('StageA12345')) {
+        return metadata({ roomId: channelId, url: 'https://www.youtube.com/watch?v=StageA12345', nickname: 'PGL', title: 'PGL Stream A', collectedAt: Date.now() })
+      }
+      return metadata({ roomId: channelId, url: 'https://www.youtube.com/watch?v=StageB67890', nickname: 'PGL', title: 'PGL Stream B', collectedAt: Date.now() })
+    })
+
+    const refresh = f.monitor.refresh()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await refresh
+
+    expect(f.collect).toHaveBeenCalledTimes(2)
+    const rooms = f.store.list()
+    expect(rooms).toHaveLength(2)
+    expect(rooms.find(room => room.id === stageA.id)?.metadata).toMatchObject({ url: 'https://www.youtube.com/watch?v=StageA12345', title: 'PGL Stream A' })
+    expect(rooms.find(room => room.id === stageB.id)?.metadata).toMatchObject({ url: 'https://www.youtube.com/watch?v=StageB67890', title: 'PGL Stream B' })
   })
 
   it('polls without an open panel and backs off after errors', async () => {

@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Favorites } from './Favorites'
-import { resetSavedRooms, useSavedRooms } from '../savedRooms'
+import { resetSavedRooms, savedFor, useSavedRooms } from '../savedRooms'
 import type { FeatureEvent, SavedRoom } from '../../../electron/featureContracts'
 
 const { loadInput, notice } = vi.hoisted(() => ({ loadInput: vi.fn(async () => true), notice: vi.fn() }))
@@ -134,5 +134,30 @@ describe('favorite rooms panel', () => {
     publish()
     await act(async () => finish({ ok: true, value: [initial] }))
     expect(screen.getByText('事件带来的新标题')).toBeTruthy()
+  })
+
+  it('loads the specific YouTube stage stream instead of a legacy channel metadata URL and matches savedFor per stage', async () => {
+    const channelId = 'UC1234567890123456789012'
+    const channelUrl = `https://www.youtube.com/channel/${channelId}/live`
+    const stageA: SavedRoom = {
+      id: 'stage-a', role: 'official', platform: 'youtube', input: 'https://www.youtube.com/watch?v=StageA12345', label: 'A 舞台', savedAt: NOW - 2000,
+      metadata: { ...initial.metadata!, roomId: channelId, url: channelUrl, nickname: 'PGL', title: 'PGL Stream A' },
+    }
+    const stageB: SavedRoom = {
+      id: 'stage-b', role: 'official', platform: 'youtube', input: 'https://youtu.be/StageB67890', label: 'B 舞台', savedAt: NOW - 1000,
+      metadata: { ...initial.metadata!, roomId: channelId, url: 'https://www.youtube.com/watch?v=StageB67890', nickname: 'PGL', title: 'PGL Stream B' },
+    }
+    rooms = [stageA, stageB]
+    expect(savedFor(rooms, 'official', { kind: 'hls', url: '', input: 'https://www.youtube.com/watch?v=StageA12345', label: 'YouTube', loop: false, viaProxy: true, platform: 'youtube' })?.id).toBe('stage-a')
+    expect(savedFor(rooms, 'official', { kind: 'hls', url: '', input: 'https://www.youtube.com/live/StageB67890', label: 'YouTube', loop: false, viaProxy: true, platform: 'youtube' })?.id).toBe('stage-b')
+    expect(savedFor(rooms, 'official', { kind: 'hls', url: '', input: channelUrl, label: 'YouTube', loop: false, viaProxy: true, platform: 'youtube' })).toBeNull()
+
+    render(<Favorites onClose={() => {}} />)
+    await screen.findByText('PGL Stream A')
+    const cards = within(screen.getByRole('list', { name: '收藏直播间列表' })).getAllByRole('listitem')
+    fireEvent.click(within(cards[0]!).getByRole('button', { name: '载入画面' }))
+    await waitFor(() => expect(loadInput).toHaveBeenCalledWith('official', 'https://www.youtube.com/watch?v=StageA12345', undefined))
+    fireEvent.click(within(cards[1]!).getByRole('button', { name: '载入画面' }))
+    await waitFor(() => expect(loadInput).toHaveBeenCalledWith('official', 'https://www.youtube.com/watch?v=StageB67890', undefined))
   })
 })

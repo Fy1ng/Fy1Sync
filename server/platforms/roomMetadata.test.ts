@@ -47,10 +47,24 @@ describe('public room metadata normalization', () => {
     expect(() => douyinMetadata({ webRoom: '123', status: 0, stream: {}, h264: {} }, NOW)).toThrow()
   })
 
-  it('reads the YouTube broadcast start and stable channel identity from a watch page', () => {
-    const player = { videoDetails: { channelId: CHANNEL, isLiveContent: true, author: '频道甲', title: '直播标题' },
+  it('reads the YouTube broadcast start and preserves specific video URLs versus channel /live URLs', () => {
+    const player = { videoDetails: { videoId: '12345678901', channelId: CHANNEL, isLiveContent: true, author: '频道甲', title: '直播标题' },
       microformat: { playerMicroformatRenderer: { liveBroadcastDetails: { isLiveNow: true, startTimestamp: '2026-11-14T23:00:00Z' } } } }
-    expect(youtubeMetadata(html('ytInitialPlayerResponse', player), 'https://www.youtube.com/watch?v=12345678901', NOW)).toMatchObject({ roomId: CHANNEL, status: 'live', lastStartedAt: NOW - 3_600_000 })
+    expect(youtubeMetadata(html('ytInitialPlayerResponse', player), 'https://www.youtube.com/watch?v=12345678901', NOW)).toMatchObject({
+      roomId: CHANNEL, url: 'https://www.youtube.com/watch?v=12345678901', status: 'live', lastStartedAt: NOW - 3_600_000,
+    })
+    expect(youtubeMetadata(html('ytInitialPlayerResponse', player), 'https://www.youtube.com/live/12345678901', NOW)).toMatchObject({
+      roomId: CHANNEL, url: 'https://www.youtube.com/watch?v=12345678901', status: 'live',
+    })
+    // A channel /live request stays canonicalized to the channel even if YouTube redirects it to a current /watch page.
+    expect(youtubeMetadata(html('ytInitialPlayerResponse', player), 'https://www.youtube.com/watch?v=12345678901', NOW, 'https://www.youtube.com/@test/live')).toMatchObject({
+      roomId: CHANNEL, url: `https://www.youtube.com/channel/${CHANNEL}/live`, status: 'live',
+    })
+    // A video request that redirects to a different video or returns mismatched player videoId is rejected.
+    expect(() => youtubeMetadata(html('ytInitialPlayerResponse', player), 'https://www.youtube.com/watch?v=12345678901', NOW, 'https://www.youtube.com/watch?v=abcdefghijk')).toThrow()
+    expect(() => youtubeMetadata(html('ytInitialPlayerResponse', player), 'https://www.youtube.com/watch?v=abcdefghijk', NOW, 'https://www.youtube.com/watch?v=abcdefghijk')).toThrow()
+    // An explicit /channel/<id>/live request must not be silently attributed to a different channel.
+    expect(() => youtubeMetadata(html('ytInitialPlayerResponse', player), 'https://www.youtube.com/watch?v=12345678901', NOW, 'https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv/live')).toThrow()
     expect(() => youtubeMetadata('<html>请完成验证</html>', 'https://www.youtube.com/@test/live', NOW)).toThrow()
   })
 

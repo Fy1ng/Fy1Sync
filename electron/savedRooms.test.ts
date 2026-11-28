@@ -89,6 +89,46 @@ describe('saved room storage', () => {
     expect(f.store.save({ ...source, input: '6979222' }).id).toBe(first.id)
   })
 
+  it('keeps distinct YouTube stage videos separate while deduplicating same-video and same-channel aliases', () => {
+    const f = fixture()
+    const channelId = 'UC1234567890123456789012'
+    const channelUrl = `https://www.youtube.com/channel/${channelId}/live`
+    const stageA = f.store.save({ role: 'official', platform: 'youtube', input: 'https://youtu.be/StageA12345', label: 'A 舞台' })
+    const stageB = f.store.save({ role: 'official', platform: 'youtube', input: 'https://www.youtube.com/live/StageB67890', label: 'B 舞台' })
+    // Same video in another URL format deduplicates immediately.
+    expect(f.store.save({ role: 'official', platform: 'youtube', input: 'https://www.youtube.com/watch?v=StageA12345', label: 'A 舞台更新' }).id).toBe(stageA.id)
+    expect(f.store.save({ role: 'official', platform: 'youtube', input: 'StageB67890', label: 'B 舞台更新' }).id).toBe(stageB.id)
+    // Channel handle and canonical channel URL coexist with stage videos and deduplicate with each other on refresh.
+    const handle = f.store.save({ role: 'official', platform: 'youtube', input: 'https://www.youtube.com/@PGL/live', label: 'PGL 主频道' })
+    const direct = f.store.save({ role: 'official', platform: 'youtube', input: channelUrl, label: 'PGL 频道 ID' })
+    expect(f.store.list()).toHaveLength(4)
+
+    f.store.recordAttempt(stageA.id, 2000, {
+      roomId: channelId, url: 'https://www.youtube.com/watch?v=StageA12345', nickname: 'PGL', title: 'PGL A 舞台',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 2000,
+    })
+    f.store.recordAttempt(stageB.id, 2001, {
+      roomId: channelId, url: 'https://www.youtube.com/watch?v=StageB67890', nickname: 'PGL', title: 'PGL B 舞台',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 2001,
+    })
+    f.store.recordAttempt(handle.id, 2002, {
+      roomId: channelId, url: channelUrl, nickname: 'PGL', title: 'PGL 主流',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 2002,
+    })
+
+    const rooms = f.store.list()
+    expect(rooms).toHaveLength(3)
+    expect(rooms.map(room => room.id).sort()).toEqual([stageA.id, stageB.id, handle.id].sort())
+    expect(rooms.some(room => room.id === direct.id)).toBe(false)
+    // Even if legacy channel metadata arrives for a video favorite, it must not merge stage A/B or the channel entry.
+    f.store.recordAttempt(stageA.id, 3000, {
+      roomId: channelId, url: channelUrl, nickname: 'PGL', title: '旧兼容元数据',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 3000,
+    })
+    expect(f.store.list()).toHaveLength(3)
+    expect(f.store.save({ role: 'official', platform: 'youtube', input: channelUrl, label: '再次收藏频道' }).id).toBe(handle.id)
+  })
+
   it('does not permit renderer-supplied snapshots or remote image paths', () => {
     const f = fixture()
     expect(() => f.store.save({ ...source, metadata: {} })).toThrow('收藏信息无效')
