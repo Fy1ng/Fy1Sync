@@ -26,7 +26,7 @@ Compose 从宿主环境或 `.env` 读取上述变量。**仅当中继严格绑�
 
 正式域名上的反代和环境变量需由部署方核查。确认满足上述隔离条件后，可在部署环境中设置此项并重新创建容器。
 
-客户端默认连 `wss://sync.fy1ng.cn/v1/sync`（占位），开发或自托管可通过环境变量 `FY1SYNC_SYNC_RELAY` 覆盖（仅允许 `wss://` 或本地环回 `ws://127.0.0.1:<port>` / `ws://localhost:<port>`）。
+正式中继域名为 `friend.fy1ng.cn`，客户端默认连接 `wss://friend.fy1ng.cn/v1/sync`。开发或自托管可通过环境变量 `FY1SYNC_SYNC_RELAY` 覆盖（仅允许 `wss://` 或本地环回 `ws://127.0.0.1:<port>` / `ws://localhost:<port>`）。
 
 ## 本地构建与验证
 

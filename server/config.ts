@@ -55,8 +55,8 @@ export const DEFAULT_PROXY_HOSTS = [
 
 /** Metadata only. These hosts do not grant renderer/media-proxy access. */
 export const SCHEDULE_RELAY_HOST = 'schedule.fy1ng.cn'
-/** Placeholder default host for the standalone peer-sync WebSocket relay. */
-export const SYNC_RELAY_HOST = 'sync.fy1ng.cn'
+/** Production host for the standalone peer-sync WebSocket relay. */
+export const SYNC_RELAY_HOST = 'friend.fy1ng.cn'
 export const METADATA_HOSTS = [SCHEDULE_RELAY_HOST, 'www.youtube.com', 'gql.twitch.tv'] as const
 export function metadataConfig(): ProxyConfig {
   return { enabled: true, hosts: [...METADATA_HOSTS], allowNonStandardPorts: false,

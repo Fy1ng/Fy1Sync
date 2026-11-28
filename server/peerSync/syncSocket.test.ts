@@ -11,7 +11,7 @@ describe('syncSocket', () => {
   })
 
   it('validates environment overrides strictly and blocks non-loopback WS under offlineE2e', () => {
-    expect(resolveSyncRelayEndpoint(undefined)).toBe(DEFAULT_SYNC_RELAY_URL)
+    expect(resolveSyncRelayEndpoint(undefined)).toBe('wss://friend.fy1ng.cn/v1/sync')
     expect(resolveSyncRelayEndpoint('wss://custom.example.com')).toBe('wss://custom.example.com/v1/sync')
     expect(resolveSyncRelayEndpoint('wss://custom.example.com/v1/sync')).toBe('wss://custom.example.com/v1/sync')
     expect(resolveSyncRelayEndpoint('ws://127.0.0.1:5082')).toBe('ws://127.0.0.1:5082/v1/sync')
@@ -20,7 +20,7 @@ describe('syncSocket', () => {
     expect(resolveSyncRelayEndpoint('wss://user:pass@custom.example.com/v1/sync')).toBe(DEFAULT_SYNC_RELAY_URL)
     expect(resolveSyncRelayEndpoint('wss://custom.example.com/other')).toBe(DEFAULT_SYNC_RELAY_URL)
 
-    expect(() => createPeerSyncSocket('wss://sync.fy1ng.cn/v1/sync', { offlineE2e: true })).toThrow('离线测试')
+    expect(() => createPeerSyncSocket('wss://friend.fy1ng.cn/v1/sync', { offlineE2e: true })).toThrow('离线测试')
     expect(() => createPeerSyncSocket('ws://example.com:5082/v1/sync')).toThrow('仅支持加密连接')
   })
 

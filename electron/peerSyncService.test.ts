@@ -46,7 +46,7 @@ describe('PeerSyncService', () => {
   it('blocks non-loopback endpoint when offlineE2e is enabled', async () => {
     const svc = new PeerSyncService({
       appVersion: '0.6.1',
-      endpoint: 'wss://sync.fy1ng.cn/v1/sync',
+      endpoint: 'wss://friend.fy1ng.cn/v1/sync',
       offlineE2e: true,
     })
     services.push(svc)
