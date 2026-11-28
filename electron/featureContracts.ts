@@ -17,6 +17,8 @@ import type { BilibiliEmoteCatalog } from '../server/platforms/bilibiliEmotes'
 import type { BilibiliRoomSnapshot, BilibiliWatchEvidenceStatus } from '../server/platforms/bilibiliRoomInsights'
 import type { DouyinLotterySnapshot, DouyinLotteryTarget } from '../src/core/douyinLottery'
 import { WORKSPACE_METHODS, type WorkspaceMethods } from './workspaceContracts'
+import type { ClientToServerMessage } from '../sync-relay/protocol'
+import type { PeerSyncTransportStatus } from './peerSyncService'
 export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
 
 /** This context is constructed by trusted IPC, never read from renderer arguments. */
@@ -128,6 +130,10 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   applyOnlineUpdate: { args: { kind: OnlineUpdateKind }; result: { accepted: boolean } }
   rollbackFrontendUpdate: { args: undefined; result: { accepted: boolean } }
   reportFrontendReady: { args: { bridgeVersion: number }; result: { accepted: boolean } }
+  peerSyncConnect: { args: undefined; result: PeerSyncTransportStatus }
+  peerSyncSend: { args: ClientToServerMessage; result: { sent: boolean; error?: string } }
+  peerSyncDisconnect: { args: undefined; result: { disconnected: true } }
+  peerSyncStatus: { args: undefined; result: PeerSyncTransportStatus }
 }
 
 export type FeatureMethod = keyof FeatureMethods
@@ -151,4 +157,5 @@ export const FEATURE_METHODS = [
   'getOnlineUpdateState', 'setOnlineUpdateSource', 'checkOnlineUpdate', 'downloadOnlineUpdate',
   'cancelOnlineUpdate', 'applyOnlineUpdate', 'rollbackFrontendUpdate', 'reportFrontendReady',
   ...WORKSPACE_METHODS,
+  'peerSyncConnect', 'peerSyncSend', 'peerSyncDisconnect', 'peerSyncStatus',
 ] as const satisfies readonly FeatureMethod[]

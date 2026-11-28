@@ -170,6 +170,7 @@ function createElement(role: SourceRole): HTMLVideoElement {
 /** Runtime bits that are not part of the observable state. */
 interface RoleRuntime {
   observationRevision: number
+  seekRevision: number
   continuity: number | null
   playingFragment: PlayingFragment | null
   discontinuities: number
@@ -216,6 +217,7 @@ export class MediaEngine {
       const element = createElement(role)
       const runtime: RoleRuntime = {
         observationRevision: 0,
+        seekRevision: 0,
         continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null,
         fragment: null, fragmentAt: 0, diagnosticError: null, diagnosticErrorAt: 0, switchingLevel: false,
         lastPlaybackRate: 1, rateRecoveredAt: 0,
@@ -394,8 +396,10 @@ export class MediaEngine {
             runtime.switchingLevel = false
             runtime.observationRevision++
           }
-          if (runtime.continuity !== null && cc > runtime.continuity) runtime.discontinuities++
+          const changed = runtime.continuity !== null && cc > runtime.continuity
+          if (changed) runtime.discontinuities++
           runtime.continuity = cc
+          if (changed) this.notify()
         },
         onPlayingFragment: fragment => {
           if (!current()) return
@@ -563,6 +567,12 @@ export class MediaEngine {
     }
   }
 
+  /** Timing revisions used on the frame path without reading or allocating buffered ranges. */
+  playbackRevisions(role: SourceRole) {
+    const { generation, observationRevision, discontinuities, seekRevision } = this.runtime.get(role)!
+    return { generation, observationRevision, discontinuities, seekRevision }
+  }
+
   /** Read the actual elements, including fields that do not emit media events reliably. */
   playbackSample(role: SourceRole): Omit<PlaybackDiagnosticInput, 'at' | 'timerLateMs' | 'localBuffer' | 'observing'> & {
     discontinuities: number; busy: boolean; observationRevision: number
@@ -616,6 +626,7 @@ export class MediaEngine {
     this.resolveSeek(role, false)
 
     runtime.observationRevision++
+    runtime.seekRevision++
     return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
         runtime.pendingSeek = null

@@ -1,7 +1,7 @@
 import { StreamFailureError } from './networkFailure'
 import type { PlatformKind } from './platforms/types'
 import { DEFAULT_MEDIA_NETWORK, type MediaNetworkOptions } from './mediaNetworkOptions'
-import { SCHEDULE_RELAY_HOST } from './config'
+import { SCHEDULE_RELAY_HOST, SYNC_RELAY_HOST } from './config'
 
 export type DomesticRouting = 'direct' | 'system'
 export interface NetworkRoute {
@@ -16,6 +16,10 @@ export const directNetwork: NetworkContext = { route: async () => ({ kind: 'dire
 const DOMESTIC = /(^|\.)(douyu\.com|douyucdn[23]?\.cn|dyscdn\.com|edgesrv\.com|douyuscdn\.com|bytefcdnrd\.com|bilibili\.com|bilivideo\.com|hdslb\.com|huya\.com|msstatic\.com|douyin\.com|amemv\.com|douyincdn\.com)$/i
 export function scheduleRelayTarget(raw: string): boolean {
   try { return new URL(raw).hostname.toLowerCase() === SCHEDULE_RELAY_HOST }
+  catch { return false }
+}
+export function syncRelayTarget(raw: string): boolean {
+  try { return new URL(raw).hostname.toLowerCase() === SYNC_RELAY_HOST }
   catch { return false }
 }
 export function domesticTarget(raw: string): boolean {
@@ -93,7 +97,7 @@ export class NetworkPolicy {
     const memo = new Map<string, Promise<NetworkRoute>>()
     const domesticPlatform = platform === 'douyu' || platform === 'bilibili' || platform === 'huya' || platform === 'douyin'
     return { route: (url) => {
-      if (scheduleRelayTarget(url)) return directNetwork.route(url)
+      if (scheduleRelayTarget(url) || syncRelayTarget(url)) return directNetwork.route(url)
       if (domesticMode === 'direct' && (domesticPlatform || domesticTarget(url))) return directNetwork.route(url)
       let value = memo.get(url)
       if (!value) { value = this.system(url); if (memo.size >= 1024) memo.delete(memo.keys().next().value!); memo.set(url, value); void value.catch(() => { if (memo.get(url) === value) memo.delete(url) }) }

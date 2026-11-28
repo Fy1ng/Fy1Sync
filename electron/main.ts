@@ -92,6 +92,7 @@ import { FrontendUpdates } from './frontendUpdates'
 import { parseOnlineUpdateSource } from './onlineUpdateManifest'
 import { OnlineUpdateService } from './onlineUpdateService'
 import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
+import { PeerSyncService } from './peerSyncService'
 import { launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
 import { createCrashLogger, type CrashLogger } from './crashLogger'
 import { StartupGuard, buildSafeRestartArgs, isWindowsSandboxInitCrash, purgeTransientChromiumCaches } from './startupGuard'
@@ -518,7 +519,7 @@ async function start(): Promise<void> {
       if (/^https?:/i.test(input instanceof Request ? input.url : String(input))) throw new Error('默认离线测试禁止网络请求')
       return nativeFetch(input, init)
     }
-    session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true }))
+    session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (_details, callback) => callback({ cancel: true }))
   }
   let fixtureRequest: ((url: string) => Promise<Response>) | undefined
   const toolUpdateTransport = createOfficialToolTransport({ network: () => network.context() })
@@ -984,6 +985,18 @@ async function start(): Promise<void> {
     }) as typeof fetch } : {}),
   })
   const features = backend?.api ?? new FeatureApi()
+  const peerSync = new PeerSyncService({
+    appVersion: appPackage.version,
+    offlineE2e,
+    network: () => network.context(),
+    onEvent: data => features.publish({ topic: 'peer-sync', data }),
+  })
+  features.register({
+    peerSyncConnect: () => peerSync.connect(),
+    peerSyncSend: args => peerSync.send(args),
+    peerSyncDisconnect: () => peerSync.disconnect(),
+    peerSyncStatus: () => peerSync.status(),
+  })
   const publishOnlineUpdate = () => features.publish({ topic: 'online-update', data: onlineUpdates.state() })
   const releaseOnlineUpdate = onlineUpdates.subscribe(publishOnlineUpdate)
   let frontendBootTimer: ReturnType<typeof setTimeout> | undefined
@@ -1357,6 +1370,7 @@ async function start(): Promise<void> {
       try { backend?.pip.close() } catch { /* Ignore close errors. */ }
       await Promise.allSettled([
         backend?.stopCasting(),
+        Promise.resolve().then(() => peerSync.disconnect()),
         backend?.streams.closeAll(),
         backend?.capture.cancelAll().then(cancelled => {
           if (cancelled && backend) backend.api.publish({ topic: 'capture', data: backend.capture.state() })
@@ -1541,6 +1555,7 @@ async function start(): Promise<void> {
     beginWorkspaceQuit = undefined
     await workspace.dispose()
     releaseOnlineUpdate()
+    peerSync.dispose()
     onlineUpdates.dispose()
     frontendUpdates.dispose()
     powerMonitor.removeListener('lock-screen', lock)

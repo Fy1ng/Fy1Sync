@@ -1,0 +1,32 @@
+services:
+  sync-relay:
+    container_name: fy1sync-peer-sync-relay
+    image: fy1sync-peer-sync-relay:${SYNC_RELAY_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SYNC_RELAY_PORT:-5082}:${SYNC_RELAY_PORT:-5082}"
+    environment:
+      SYNC_RELAY_HOST: "${SYNC_RELAY_HOST:-0.0.0.0}"
+      SYNC_RELAY_PORT: "${SYNC_RELAY_PORT:-5082}"
+      # Enable only when the relay is bound to loopback or an isolated private network and only a trusted reverse proxy can reach it.
+      SYNC_RELAY_TRUST_PROXY: "${SYNC_RELAY_TRUST_PROXY:-false}"
+    mem_limit: 256m
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          const host = process.env.SYNC_RELAY_HOST;
+          const address = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '[::1]' : host.includes(':') ? '[' + host + ']' : host;
+          fetch('http://' + address + ':' + process.env.SYNC_RELAY_PORT + '/healthz')
+          .then(response => { if (!response.ok) process.exit(1) }).catch(() => process.exit(1));
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s

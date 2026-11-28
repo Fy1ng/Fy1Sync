@@ -434,11 +434,11 @@ export class SavedRoomsStore {
     if (!this.notificationStore) throw new SavedRoomsError('storage-failed')
     this.notificationStore.save({ version: 1, roomIds: [...ids] })
     this.savedNotificationIds = ids
+  }
 
   private saveOrder(rooms: SavedRoom[]): void {
     if (!this.orderStore) throw new SavedRoomsError('storage-failed')
     this.orderStore.save({ version: 1, customOrder: true, order: rooms.map(room => room.id) })
-  }
   }
 }
 

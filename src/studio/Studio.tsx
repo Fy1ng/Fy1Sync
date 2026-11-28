@@ -45,6 +45,7 @@ import { SourceChip } from './SourceChip'
 import { SourceLoaderProvider, useSourceLoader } from './sources'
 import { ADD_STREAM_POPOVER, ExtraStreams } from './streams/ExtraStreams'
 import { AutoAlign, HuyaFallbackPrompt, nudgeStepFor, PlaybackRecoveryPrompt, startAutoAlign, SyncCapsule, useNudge } from './sync'
+import { PeerSyncControl } from './peerSync'
 import { useComposer } from './composer'
 import { Toasts } from './Toasts'
 import { QualityMenu } from './QualityMenu'
@@ -404,6 +405,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
               <div className="dock-center">
                 <SyncCapsule />
                 <AutoAlign onOpenFrameSettings={() => openSettings('frame-matching')} />
+                <PeerSyncControl />
               </div>
               <div className="dock-right">
                 <QualityMenu />

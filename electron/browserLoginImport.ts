@@ -295,8 +295,8 @@ export class BrowserLoginImport {
     return { cancelled }
   }
   hasActiveSession(): boolean {
-    if (this.preview && this.preview.public.expiresAt <= this.now()) {
-      this.cancel(this.preview.public.id)
+    if (this.preview && this.preview.expiresAt <= this.now()) {
+      this.cancel(this.preview.id)
     }
     return this.operation !== null || this.preview !== null
   }

@@ -102,7 +102,8 @@ export function browserCookieReader(helper: BrowserCookieReaderOptions): Browser
         candidates.push({ row: record, host, expires })
       }
 
-      if (!firefox && candidates.some(({ row }) => (row.encrypted_value as Uint8Array)?.length)) {
+      const browser = profile.browser
+      if (browser !== 'firefox' && candidates.some(({ row }) => (row.encrypted_value as Uint8Array)?.length)) {
         if (!profile.localState) throw new BrowserImportError('browser-import-profile-missing')
         const stateStat = await fs.lstat(profile.localState)
         if (!stateStat.isFile() || stateStat.isSymbolicLink() || stateStat.size > 8 * 1024 * 1024) throw new BrowserImportError('browser-import-profile-missing')
@@ -113,7 +114,6 @@ export function browserCookieReader(helper: BrowserCookieReaderOptions): Browser
             .filter((value): value is Uint8Array => Boolean(value?.length))
             .map(value => Buffer.from(value).subarray(0, 3).toString('ascii')),
         )
-        const browser = profile.browser
         const hasPlaintext = candidates.some(({ row }) => !(row.encrypted_value as Uint8Array)?.length)
         const needsLegacy = versions.has('v10') || versions.has('v11')
         const needsAppBound = versions.has('v20')

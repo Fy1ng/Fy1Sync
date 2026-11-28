@@ -573,7 +573,7 @@ export function useOptionalSourceLoader(): Loader | null {
   return useContext(LoaderContext)
 }
 
-function isDecodingMediaError(mediaError: MediaError | boolean | null): boolean {
+function isDecodingMediaError(mediaError: Pick<MediaError, 'detail'> | boolean | null): boolean {
   if (!mediaError) return false
   if (mediaError === true) return true
   const type = typeof mediaError.detail?.type === 'string' ? mediaError.detail.type : ''
@@ -586,7 +586,7 @@ function isDecodingMediaError(mediaError: MediaError | boolean | null): boolean 
   return Boolean(mediaError.detail)
 }
 
-export function deriveProblemActions(problem: RoleProblem | null, mediaError: MediaError | boolean | null, load: RoleLoad) {
+export function deriveProblemActions(problem: RoleProblem | null, mediaError: Pick<MediaError, 'detail'> | boolean | null, load: RoleLoad) {
   const code = problem?.code ?? ''
   const reason = problem?.reason ?? ''
   const stage = problem?.stage ?? ''
@@ -659,7 +659,7 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const loader = useSourceLoader()
   const load = loader.state[role]
   const state = loader.slotMedia?.[role] ?? snapshot.media[role]
-  const mediaError = !load.problem && state.status === 'error' ? state.error : null
+  const mediaError = !load.problem && state.status === 'error' ? state.error ?? null : null
   const problem = load.problem
   if (!problem && !mediaError) return null
 

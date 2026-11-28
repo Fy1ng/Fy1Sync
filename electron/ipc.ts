@@ -57,6 +57,19 @@ const PLAYER_ONLY_METHODS = new Set<string>([
   'cancelGifRecording',
   'reportDouyuPlayback',
   'reportDouyuWatchPlayback',
+  'getCastState',
+  'scanCastDevices',
+  'startCast',
+  'pushCastDevice',
+  'reportCastAnchor',
+  'stopCast',
+  'getCastFirewallStatus',
+  'allowCastFirewall',
+  'removeCastFirewall',
+  'peerSyncConnect',
+  'peerSyncDisconnect',
+  'peerSyncSend',
+  'peerSyncStatus',
 ])
 
 /** Install one set of handlers and explicitly register each additional native window. */

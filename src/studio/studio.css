@@ -1566,6 +1566,194 @@ body,
   width: 300px;
 }
 
+/* Peer synchronization dock pill & popover */
+.studio .peer-sync {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.studio .peer-sync-trigger {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 52px;
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--chalk);
+  background: var(--smoke-deep);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  white-space: nowrap;
+}
+
+.studio .peer-sync-trigger:hover {
+  background: rgb(40 40 44 / 95%);
+}
+
+.studio .peer-sync-trigger[data-state='aligned'] {
+  border-color: rgb(94 211 140 / 45%);
+}
+
+.studio .peer-sync-trigger[data-state='active'] {
+  border-color: rgb(245 190 96 / 45%);
+}
+
+.studio .peer-sync-trigger[data-state='error'] {
+  border-color: rgb(240 106 106 / 55%);
+}
+
+.studio .peer-sync-trigger .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.studio .peer-sync-pop {
+  margin: 12px 0;
+  width: 336px;
+}
+
+.studio .peer-sync-lobby,
+.studio .peer-sync-room {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.studio .peer-sync-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.studio .peer-sync-code-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.studio .peer-sync-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+
+.studio .peer-sync-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.studio .peer-sync-field input,
+.studio .peer-sync-join input {
+  height: 34px;
+  padding: 0 10px;
+  color: var(--chalk);
+  background: rgb(255 255 255 / 6%);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.studio .peer-sync-full {
+  width: 100%;
+}
+
+.studio .peer-sync-join {
+  display: flex;
+  gap: 8px;
+}
+
+.studio .peer-sync-join input {
+  flex: 1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.08em;
+}
+
+.studio .peer-sync-members {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.studio .peer-sync-member {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  font-size: 13px;
+  background: rgb(255 255 255 / 4%);
+  border-radius: 8px;
+}
+
+.studio .peer-sync-member-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.studio .peer-sync-member-state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.studio .peer-sync-member[data-status='aligned'] .peer-sync-member-state {
+  color: #6ce09a;
+}
+
+.studio .peer-sync-tag {
+  font-style: normal;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgb(255 255 255 / 10%);
+  color: var(--chalk);
+}
+
+.studio .peer-sync-tag.is-host {
+  background: rgb(245 190 96 / 20%);
+  color: #f6c978;
+}
+
+.studio .peer-sync-wait-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  background: rgb(245 190 96 / 12%);
+  border: 1px solid rgb(245 190 96 / 32%);
+  border-radius: 8px;
+}
+
+.studio .peer-sync-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.studio .peer-sync-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 /* Countdown prompts sit just above the dock, one row per side that needs a decision. */
 .studio .prompt-stack {
   display: flex;
