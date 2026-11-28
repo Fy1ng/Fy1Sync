@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserWindow, Session, WebContentsView } from 'electron'
 import type { BrowserCookie } from './cookies'
-import type { EmbeddedLoginPlatform } from './embeddedLoginContracts'
+import type { EmbeddedLoginPlatform, LoginCookieSession } from './embeddedLoginContracts'
 import type { LoginCardAction, LoginPageActionResult, LoginPageSnapshot } from './loginCardContracts'
 import type { LocalLoginCard, LoginCardViewOptions } from './loginCardView'
 
@@ -39,7 +39,7 @@ function setup(captchaReady = true) {
   const owner = { webContents: ownerContents, isDestroyed: () => false, isVisible: vi.fn(() => true), isMinimized: vi.fn(() => false), getContentSize: () => [1000, 700],
     contentView: { addChildView: vi.fn(), removeChildView: vi.fn() } }
   let cookies: BrowserCookie[] = []
-  const jar = Object.assign(new EventEmitter(), { get: vi.fn(async () => cookies), set: vi.fn(async () => {}) })
+  const jar = Object.assign(new EventEmitter(), { get: vi.fn(async () => cookies), set: vi.fn(async (_details: Electron.CookiesSetDetails) => {}) })
   let requestHandler: ((details: { id?: number; url: string; resourceType: string; method?: string; webContentsId?: number }, callback: (value: { cancel: boolean }) => void) => void) | undefined
   let completedHandler: ((details: { id: number; statusCode?: number; webContentsId?: number }) => void) | undefined
   let errorHandler: typeof completedHandler
@@ -286,6 +286,19 @@ describe('in-app isolated login lifecycle', () => {
     expect(fixture.request('https://example.com/')).toEqual({ cancel: true })
   })
 
+  it('keeps the official login renderer sandboxed when reopened after a Windows breakpoint', async () => {
+    const f = setup()
+    const first = f.begin()
+    await vi.waitFor(() => expect(f.controller.state()?.phase).toBe('ready'))
+    f.remoteContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: -2147483645 })
+    expect(f.controller.state()?.phase).toBe('failed')
+    await f.controller.cancel(f.controller.state()!.id)
+    await expect(first).rejects.toMatchObject({ code: 'login-cancelled' })
+    f.begin()
+    await vi.waitFor(() => expect(f.createView).toHaveBeenCalledTimes(2))
+    for (const [options] of f.createView.mock.calls) expect(options.webPreferences?.sandbox).toBe(true)
+  })
+
   it('requires an explicit server identity and does not treat cookies as login completion', async () => {
     const fixture = setup()
     fixture.setCookies(credentials('bilibili'))
@@ -359,6 +372,65 @@ describe('in-app isolated login lifecycle', () => {
     expect(fixture.browserSession.fetch).not.toHaveBeenCalled()
   })
 
+  it('waits for cancelled cookie injection and final cleanup before reopening the shared partition', async () => {
+    const f = setup()
+    const abort = new AbortController()
+    const values = new Map<string, string>()
+    const details = { url: 'https://passport.bilibili.com/', name: 'SESSDATA', value: 'old-ticket' }
+    let finishWrite!: () => void
+    const blockedWrite = new Promise<void>(resolve => { finishWrite = resolve })
+    let finishClear!: () => void
+    const blockedClear = new Promise<void>(resolve => { finishClear = resolve })
+    const setCookie = ({ name, value }: Electron.CookiesSetDetails) => {
+      if (name === undefined || value === undefined) throw new Error('Expected a named cookie with a value')
+      values.set(name, value)
+    }
+    f.jar.set.mockImplementationOnce(async cookie => {
+      await blockedWrite
+      setCookie(cookie)
+    }).mockImplementation(async cookie => { setCookie(cookie) })
+    f.browserSession.clearStorageData.mockImplementationOnce(async () => { await blockedClear; values.clear() })
+    const first = f.controller.login({ platform: 'bilibili', signal: abort.signal, async initializeSession(target) {
+      await target.cookies.set(details)
+      await target.cookies.set({ ...details, name: 'DedeUserID', value: 'old-uid' })
+    } }).catch((error: unknown) => error)
+    const initializeNext = vi.fn(async (target: LoginCookieSession) => {
+      await target.cookies.set({ ...details, value: 'new-ticket' })
+    })
+    const unsubscribe = f.controller.subscribe(state => {
+      if (state) return
+      unsubscribe()
+      void f.controller.login({ platform: 'bilibili', signal: new AbortController().signal, initializeSession: initializeNext }).catch(() => {})
+    })
+    try {
+      await vi.waitFor(() => expect(f.jar.set).toHaveBeenCalledOnce())
+      abort.abort()
+      expect(f.controller.state()?.phase).toBe('loading')
+      await Promise.resolve()
+      expect(f.createSession).toHaveBeenCalledOnce()
+      expect(f.browserSession.clearStorageData).not.toHaveBeenCalled()
+
+      finishWrite()
+      await vi.waitFor(() => expect(f.browserSession.clearStorageData).toHaveBeenCalledOnce())
+      expect(f.jar.set).toHaveBeenCalledOnce()
+      expect(f.createSession).toHaveBeenCalledOnce()
+      expect(initializeNext).not.toHaveBeenCalled()
+      expect(values.get('SESSDATA')).toBe('old-ticket')
+
+      finishClear()
+      await expect(first).resolves.toMatchObject({ code: 'login-cancelled' })
+      await vi.waitFor(() => expect(f.controller.state()?.phase).toBe('ready'))
+      expect(f.createSession.mock.calls).toEqual([[EMBEDDED_LOGIN_PARTITION], [EMBEDDED_LOGIN_PARTITION]])
+      expect(f.jar.set).toHaveBeenCalledTimes(2)
+      expect(f.browserSession.clearStorageData).toHaveBeenCalledOnce()
+      expect([...values]).toEqual([['SESSDATA', 'new-ticket']])
+    } finally {
+      unsubscribe()
+      finishWrite()
+      finishClear()
+    }
+  })
+
   it('does not replace a current card with a second account request', async () => {
     const fixture = setup()
     const first = fixture.begin()
@@ -414,7 +486,7 @@ describe('in-app isolated login lifecycle', () => {
     fixture.browserSession.setProxy.mockImplementation(() => new Promise(resolve => { prepared = resolve }))
     fixture.begin()
     const retry = fixture.controller.retry(fixture.controller.state()!.id)
-    expect(fixture.browserSession.setProxy).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(fixture.browserSession.setProxy).toHaveBeenCalledOnce())
     prepared()
     await retry
     expect(fixture.createView).toHaveBeenCalledOnce()

@@ -217,6 +217,7 @@ export class SavedRoomsStore {
   }
 
   private persist(rooms: SavedRoom[]): void {
+    // The sync snapshot includes pending metadata for retained rooms before superseding async writes.
     const next: SavedRoomsStorage = { version: 1, rooms: structuredClone(rooms) }
     try { this.store.save(next) } catch { throw new SavedRoomsError('storage-failed') }
     this.revision++

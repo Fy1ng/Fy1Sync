@@ -738,6 +738,36 @@ describe('display identity of a saved login', () => {
     expect(store().write('youtube', filtered)).toEqual({ cookieCount: 2, authKeysPresent: ['LOGIN_INFO', 'SAPISID'] })
   })
 
+  it('reads back a 3.5 MiB encrypted login and preserves it when a replacement exceeds either limit', async () => {
+    const encryptString = vi.fn((text: string) => Buffer.concat([Buffer.alloc(32, 1), Buffer.from(text)]))
+    const protection: CookieProtection = {
+      isEncryptionAvailable: () => true,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+      encryptString,
+      decryptString: bytes => bytes.subarray(32).toString('utf8'),
+    }
+    const manager = new CookieStore(root, { now: () => now, protection })
+    const large = 'x'.repeat(3.5 * 1024 * 1024)
+    const saved = [cookie({ name: 'LOGIN_INFO' }), cookie(), cookie({ name: 'VISITOR', value: large })]
+    manager.write('youtube', saved, { username: '测试频道' }, 'official')
+    const file = path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt')
+    const previous = fs.readFileSync(file)
+    expect(previous.length).toBeGreaterThan(4 * 1024 * 1024)
+    const reloaded = new CookieStore(root, { now: () => now, protection })
+    expect((await reloaded.status()).youtube).toMatchObject({ loggedIn: true, cookieCount: 3, nickname: '测试频道', loginSource: 'official' })
+    await reloaded.withTemporaryCookies('youtube', async temp => {
+      expect(fs.readFileSync(temp!, 'utf8').endsWith(large + '\n')).toBe(true)
+    })
+
+    expect(() => manager.write('youtube', [cookie({ value: 'x'.repeat(4 * 1024 * 1024) })])).toThrow('账号数据读写失败')
+    expect(encryptString).toHaveBeenCalledOnce()
+    encryptString.mockReturnValueOnce(Buffer.alloc(5 * 1024 * 1024))
+    expect(() => manager.write('youtube', [cookie({ value: 'replacement' })])).toThrow('账号数据读写失败')
+    expect(fs.readFileSync(file).equals(previous)).toBe(true)
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['youtube.txt'])
+    expect((await reloaded.status()).youtube).toMatchObject({ loggedIn: true, cookieCount: 3 })
+  })
+
   it('supports backward-compatible safeStorage encryption and legacy plaintext migration reads', async () => {
     const key = randomBytes(32)
     const protection: CookieProtection = {

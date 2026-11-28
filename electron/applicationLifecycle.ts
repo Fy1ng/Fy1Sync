@@ -111,7 +111,7 @@ export function formatStartupFailureDialog(error: unknown, options: StartupFailu
   if (reason.length > MAX_STARTUP_REASON_LENGTH) reason = reason.slice(0, MAX_STARTUP_REASON_LENGTH) + '…'
   const logPath = typeof options.logFilePath === 'string' ? redactErrorText(options.logFilePath).trim() : ''
   const sandboxCrashHint = options.sandboxCrashDetected || SANDBOX_BREAKPOINT_RE.test(reason)
-    ? '排查建议：检测到 Windows 渲染进程沙箱初始化异常（0x80000003），常见于安全软件（如卡巴斯基 / Kaspersky 等）向进程注入 Hook DLL 与 Chromium 沙箱冲突。可尝试在安全软件中将 Fy1Sync 加入排除项，或使用 --no-sandbox 参数启动；恢复正常后可加 --enable-sandbox 清除降级状态。'
+    ? '排查建议：检测到 Windows 渲染进程沙箱初始化异常（0x80000003），可能与安全软件（如卡巴斯基 / Kaspersky 等）向进程注入 Hook DLL 有关。请检查安全软件的拦截记录，确认安装包来源后将 Fy1Sync 加入受信任列表，再重新启动。'
     : ''
   let content = reason ? `${summary}\n\n原因：${reason}` : summary
   if (sandboxCrashHint) content += `\n\n${sandboxCrashHint}`

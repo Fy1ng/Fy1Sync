@@ -10,6 +10,7 @@ const MAX_CORRUPT_BACKUPS = 3
 export class PrivateJsonStore<T> {
   private readonly file: string
   private writeQueue: Promise<void> = Promise.resolve()
+  private syncRevision = 0
 
   constructor(private readonly root: string, relativeFile: string) {
     this.file = containedPath(root, path.join(root, relativeFile))
@@ -84,6 +85,7 @@ export class PrivateJsonStore<T> {
       descriptor = undefined
       assertRegularPath(temporary, false)
       fs.renameSync(temporary, this.file)
+      this.syncRevision++
       temporary = undefined
     } catch { throw new Error('本地配置保存失败，请重试') }
     finally {
@@ -97,9 +99,11 @@ export class PrivateJsonStore<T> {
     }
   }
 
-  /** Serialized non-blocking atomic replacement for background tasks. */
+  /** Prepare background writes asynchronously and commit in the same turn as the revision check. */
   saveAsync(value: T): Promise<void> {
-    const run = this.writeQueue.catch(() => {}).then(async () => {
+    const revision = this.syncRevision
+    const run = this.writeQueue.then(async () => {
+      if (revision !== this.syncRevision) return
       let temporary: string | undefined
       let handle: fs.promises.FileHandle | undefined
       try {
@@ -116,9 +120,13 @@ export class PrivateJsonStore<T> {
         await handle.close()
         handle = undefined
         assertRegularPath(temporary, false)
-        await fs.promises.rename(temporary, this.file)
+        if (revision !== this.syncRevision) return
+        // A synchronous replacement cannot slip in between the check and this rename.
+        fs.renameSync(temporary, this.file)
         temporary = undefined
-      } catch { throw new Error('本地配置保存失败，请重试') }
+      } catch {
+        if (revision === this.syncRevision) throw new Error('本地配置保存失败，请重试')
+      }
       finally {
         if (handle !== undefined) { try { await handle.close() } catch { /* Ignore cleanup errors. */ } }
         if (temporary !== undefined) {

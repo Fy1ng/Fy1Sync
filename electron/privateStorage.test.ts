@@ -73,6 +73,22 @@ describe('legacy cookies directory migration', () => {
     expect((await store.status()).douyu.loggedIn).toBe(true)
   })
 
+  it.each([512 * 1024 + 1, 4 * 1024 * 1024])('migrates a %s-byte legacy cookie file intact', async size => {
+    const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
+    fs.mkdirSync(legacyDir)
+    const header = '# Netscape HTTP Cookie File\n'
+      + '.douyu.com\tTRUE\t/\tTRUE\t0\tacf_uid\t42\n'
+      + '.douyu.com\tTRUE\t/\tTRUE\t0\tacf_auth\tlegacy-token\n'
+    const row = '.douyu.com\tTRUE\t/\tTRUE\t0\tVISITOR\t'
+    const original = Buffer.from(header + row + 'x'.repeat(size - header.length - row.length - 1) + '\n')
+    fs.writeFileSync(path.join(legacyDir, 'douyu.txt'), original)
+
+    expect(migrateLegacyCookieDirectory(root)).toEqual({ migrated: ['douyu.txt'], skipped: [], removedLegacyDir: true })
+    expect(fs.existsSync(legacyDir)).toBe(false)
+    expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'douyu.txt')).equals(original)).toBe(true)
+    expect((await new CookieStore(root).status()).douyu).toMatchObject({ loggedIn: true, cookieCount: 3 })
+  })
+
   it('auto-migrates legacy cookies directory on CookieStore construction', async () => {
     const legacyDir = path.join(root, LEGACY_COOKIES_DIR)
     fs.mkdirSync(legacyDir, { mode: 0o700 })

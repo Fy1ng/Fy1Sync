@@ -23,7 +23,9 @@ const MIGRATABLE_LEGACY_FILES: ReadonlySet<string> = new Set([
 const LEGACY_TEMP_FILE_PATTERN = /^\.(?:youtube|twitch|douyu|bilibili|huya|douyin|douyin-signing)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/
 const RETRYABLE_FS_CODES = new Set(['EBUSY', 'EPERM', 'EACCES'])
 const MIGRATION_RETRY_DELAYS_MS = [25, 50, 100] as const
-const MAX_LEGACY_COOKIE_BYTES = 512 * 1024
+export const MAX_COOKIE_PLAINTEXT_BYTES = 4 * 1024 * 1024
+// Leave room for native encryption overhead and Base64 expansion of a full plaintext file.
+export const MAX_COOKIE_PAYLOAD_BYTES = 6 * 1024 * 1024
 const MAX_LEGACY_SIGNING_BYTES = 256 * 1024
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/
 
@@ -68,7 +70,7 @@ function isEncryptedEnvelopeText(text: string): boolean {
 function inspectLegacyCredentialFile(file: string, name: string): LegacyFileValidity {
   let fd: number | undefined
   try {
-    const maxBytes = name === 'douyin-signing.json' ? MAX_LEGACY_SIGNING_BYTES : MAX_LEGACY_COOKIE_BYTES
+    const maxBytes = name === 'douyin-signing.json' ? MAX_LEGACY_SIGNING_BYTES : MAX_COOKIE_PAYLOAD_BYTES
     fd = fs.openSync(file, 'r')
     const stat = fs.fstatSync(fd)
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes) return 'corrupt'
@@ -82,6 +84,7 @@ function inspectLegacyCredentialFile(file: string, name: string): LegacyFileVali
     }
     const text = buffer.subarray(0, offset).toString('utf8')
     const trimmed = text.trim()
+    if (stat.size > MAX_COOKIE_PLAINTEXT_BYTES && !trimmed.startsWith('{')) return 'corrupt'
     if (!trimmed) return 'empty'
     if (name === 'douyin-signing.json') {
       return isEncryptedEnvelopeText(trimmed) ? 'valid' : 'corrupt'

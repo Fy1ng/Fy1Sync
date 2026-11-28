@@ -3,13 +3,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  SANDBOX_FALLBACK_MAX_AGE_MS,
   STARTUP_STATE_FILE,
   StartupGuard,
   TRANSIENT_CHROMIUM_CACHES,
   WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
   WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED,
-  buildNoSandboxRelaunchArgs,
+  buildSafeRestartArgs,
   isWindowsSandboxInitCrash,
   purgeTransientChromiumCaches,
 } from './startupGuard'
@@ -37,7 +36,6 @@ describe('StartupGuard and transient cache self-healing', () => {
     const first = new StartupGuard(root, { now: () => 100 })
     expect(first.beginBoot()).toMatchObject({
       disableHardwareAcceleration: false,
-      disableSandboxFallback: false,
       selfHealed: false,
       cachesPurged: [],
     })
@@ -47,7 +45,6 @@ describe('StartupGuard and transient cache self-healing', () => {
     const second = new StartupGuard(root, { now: () => 200 })
     const secondBoot = second.beginBoot()
     expect(secondBoot.disableHardwareAcceleration).toBe(false)
-    expect(secondBoot.disableSandboxFallback).toBe(false)
     expect(secondBoot.state.uncleanBoots).toBe(0)
     second.markHealthy()
     second.markCleanExit()
@@ -56,8 +53,6 @@ describe('StartupGuard and transient cache self-healing', () => {
       gpuCrashCount: 0,
       rendererCrashCount: 0,
       disableHardwareAcceleration: false,
-      disableSandboxFallback: false,
-      sandboxFallbackAttempts: 0,
       lastStage: 'clean-exit',
     })
   })
@@ -144,254 +139,50 @@ describe('StartupGuard and transient cache self-healing', () => {
 
     const relaunched = new StartupGuard(root)
     expect(relaunched.beginBoot().disableHardwareAcceleration).toBe(true)
-    expect(relaunched.beginBoot().disableSandboxFallback).toBe(false)
   })
 
-  it('triggers a single sandbox fallback relaunch on Windows 0x80000003 startup crash and blocks loops', () => {
+  it.each([WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE, WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED])(
+    'records Windows startup breakpoint %s without persisting a sandbox override', exitCode => {
+      expect(isWindowsSandboxInitCrash({ platform: 'win32', reason: 'crashed', exitCode })).toBe(true)
+      expect(isWindowsSandboxInitCrash({ platform: 'linux', reason: 'crashed', exitCode })).toBe(false)
+      expect(isWindowsSandboxInitCrash({ platform: 'win32', reason: 'oom', exitCode })).toBe(false)
+      expect(isWindowsSandboxInitCrash({ platform: 'win32', reason: 'crashed', exitCode: -1 })).toBe(false)
+
+      const root = makeTempRoot()
+      const guard = new StartupGuard(root, { now: () => 1000 })
+      guard.beginBoot()
+      guard.markWindowCreated()
+      guard.recordRendererCrash()
+      const stateFile = path.join(root, STARTUP_STATE_FILE)
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+      expect(state).toMatchObject({ rendererCrashCount: 1, lastStage: 'window-created', disableHardwareAcceleration: false })
+      expect(state).not.toHaveProperty('disableSandboxFallback')
+      expect(state).not.toHaveProperty('sandboxFallbackAttempts')
+
+      const next = new StartupGuard(root, { now: () => 2000 })
+      expect(next.beginBoot()).toMatchObject({ disableHardwareAcceleration: false, state: { rendererCrashCount: 1 } })
+      expect(buildSafeRestartArgs(['Fy1Sync.exe', '--disable-gpu'])).toEqual(['--disable-gpu'])
+    },
+  )
+
+  it('drops sandbox fallback state from old launches and sandbox overrides from recovery arguments', () => {
     const root = makeTempRoot()
-    expect(isWindowsSandboxInitCrash({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-    })).toBe(true)
-    expect(isWindowsSandboxInitCrash({
-      platform: 'linux',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-    })).toBe(false)
-    expect(isWindowsSandboxInitCrash({
-      platform: 'win32',
-      reason: 'oom',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-    })).toBe(false)
-    expect(isWindowsSandboxInitCrash({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: -1,
-    })).toBe(false)
-
-    // Normal GPU crash or non-0x80000003 renderer crash keeps sandbox enabled.
-    const normalBoot = new StartupGuard(root, { now: () => 1_000 })
-    expect(normalBoot.beginBoot()).toMatchObject({
-      disableHardwareAcceleration: false,
-      disableSandboxFallback: false,
-    })
-    normalBoot.markWindowCreated()
-    expect(normalBoot.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: -1073741819,
-      bootCompleted: false,
-    })).toBe(false)
-    expect(normalBoot.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-      bootCompleted: true,
-    })).toBe(false)
-    expect(normalBoot.snapshot().disableSandboxFallback).toBe(false)
-
-    // First Windows startup 0x80000003 crash arms one automatic fallback relaunch.
-    expect(normalBoot.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-      bootCompleted: false,
-    })).toBe(true)
-    expect(normalBoot.snapshot()).toMatchObject({
-      disableHardwareAcceleration: false,
-      disableSandboxFallback: true,
-      sandboxFallbackAttempts: 1,
-      lastStage: 'clean-exit',
-    })
-    // Immediate second crash in the same process never loops.
-    expect(normalBoot.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-      bootCompleted: false,
-    })).toBe(false)
-
-    // Relaunched instance boots with --no-sandbox, keeps GPU enabled, and refuses another automatic relaunch.
-    const fallbackBoot = new StartupGuard(root, { forceNoSandbox: true, now: () => 2_000 })
-    const fallbackDecision = fallbackBoot.beginBoot()
-    expect(fallbackDecision.disableSandboxFallback).toBe(true)
-    expect(fallbackDecision.disableHardwareAcceleration).toBe(false)
-    expect(fallbackDecision.state.uncleanBoots).toBe(0)
-    expect(fallbackBoot.shouldRelaunchForPersistedSandboxFallback({
-      platform: 'win32',
-      argv: ['Fy1Sync.exe', '--no-sandbox'],
-    })).toBe(false)
-    expect(fallbackBoot.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-      bootCompleted: false,
-    })).toBe(false)
-    fallbackBoot.markHealthy()
-    fallbackBoot.markCleanExit()
-
-    // Next double-click launch without CLI args still remembers fallback and asks to relaunch with --no-sandbox once.
-    const nextLaunch = new StartupGuard(root, { now: () => 3_000 })
-    const nextDecision = nextLaunch.beginBoot()
-    expect(nextDecision.disableSandboxFallback).toBe(true)
-    expect(nextLaunch.shouldRelaunchForPersistedSandboxFallback({
-      platform: 'win32',
-      argv: ['Fy1Sync.exe'],
-    })).toBe(true)
-    expect(nextLaunch.shouldRelaunchForPersistedSandboxFallback({
-      platform: 'win32',
-      argv: ['Fy1Sync.exe', '--no-sandbox'],
-    })).toBe(false)
-    expect(nextLaunch.shouldRelaunchForPersistedSandboxFallback({
-      platform: 'win32',
-      argv: ['Fy1Sync.exe'],
-      e2e: true,
-    })).toBe(false)
-    expect(buildNoSandboxRelaunchArgs(['Fy1Sync.exe', '--enable-sandbox', '--foo=1', '--no-sandbox'])).toEqual([
-      '--foo=1',
-      '--no-sandbox',
-    ])
-
-    // Explicit --enable-sandbox clears persisted fallback and restores default sandboxed startup.
-    const restored = new StartupGuard(root, { forceSandbox: true, now: () => 4_000 })
-    const restoredDecision = restored.beginBoot()
-    expect(restoredDecision.disableSandboxFallback).toBe(false)
-    expect(restoredDecision.state.disableSandboxFallback).toBe(false)
-    expect(restoredDecision.state.sandboxFallbackAttempts).toBe(0)
-    expect(restored.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-      bootCompleted: false,
-    })).toBe(false)
-    restored.markHealthy()
-    restored.markCleanExit()
-
-    const normalAgain = new StartupGuard(root, { now: () => 5_000 })
-    expect(normalAgain.beginBoot().disableSandboxFallback).toBe(false)
-  })
-
-  it('preserves or enables sandbox fallback during manual safe restart only when requested or already active', () => {
-    const root = makeTempRoot()
-    const guard = new StartupGuard(root, { now: () => 1_000 })
+    const stateFile = path.join(root, STARTUP_STATE_FILE)
+    const guard = new StartupGuard(root, { now: () => 1000 })
     guard.beginBoot()
-    guard.prepareSafeRestart()
-    expect(guard.snapshot().disableSandboxFallback).toBe(false)
+    guard.markCleanExit()
+    fs.writeFileSync(stateFile, JSON.stringify({ ...guard.snapshot(), disableSandboxFallback: true,
+      sandboxFallbackAttempts: 1, sandboxFallbackVersion: '0.6.1|44.0.0', sandboxFallbackArmedAt: 1000 }))
 
-    guard.prepareSafeRestart({ disableSandboxFallback: true })
-    expect(guard.snapshot()).toMatchObject({
-      disableHardwareAcceleration: true,
-      disableSandboxFallback: true,
-      sandboxFallbackAttempts: 1,
-    })
-
-    const next = new StartupGuard(root, { now: () => 2_000 })
-    expect(next.beginBoot()).toMatchObject({
-      disableHardwareAcceleration: true,
-      disableSandboxFallback: true,
-    })
-  })
-
-  it('recognizes unsigned 0x80000003 exit codes, strips parameterized sandbox flags, and allows a fresh fallback after --enable-sandbox reset', () => {
-    expect(isWindowsSandboxInitCrash({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED,
-    })).toBe(true)
-    expect(buildNoSandboxRelaunchArgs([
-      'Fy1Sync.exe',
-      '--enable-sandbox=1',
-      '--no-sandbox=true',
-      '--foo=bar',
-    ])).toEqual(['--foo=bar', '--no-sandbox'])
-
-    const root = makeTempRoot()
-    const first = new StartupGuard(root, { now: () => 1_000 })
-    first.beginBoot()
-    expect(first.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-      bootCompleted: false,
-    })).toBe(true)
-
-    const reset = new StartupGuard(root, { forceSandbox: true, now: () => 2_000 })
-    expect(reset.beginBoot()).toMatchObject({
-      disableSandboxFallback: false,
-      state: { disableSandboxFallback: false, sandboxFallbackAttempts: 0 },
-    })
-    reset.markCleanExit()
-
-    // After explicit reset, a future normal launch may arm one automatic fallback again if conflict returns.
-    const next = new StartupGuard(root, { now: () => 3_000 })
-    expect(next.beginBoot().disableSandboxFallback).toBe(false)
-    expect(next.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED,
-      bootCompleted: false,
-    })).toBe(true)
-    expect(next.snapshot()).toMatchObject({
-      disableSandboxFallback: true,
-      sandboxFallbackAttempts: 1,
-    })
-  })
-
-  it('never blames sandbox during a frontend hot-update trial and auto-restores sandbox on upgrade or expiry', () => {
-    const root = makeTempRoot()
-    const trialBoot = new StartupGuard(root, { appVersion: '0.2.0', electronVersion: '35.0.0', now: () => 10_000 })
-    trialBoot.beginBoot()
-    expect(trialBoot.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-      bootCompleted: false,
-      frontendTrial: true,
-    })).toBe(false)
-    expect(trialBoot.snapshot().disableSandboxFallback).toBe(false)
-
-    // Arm on non-trial crash.
-    expect(trialBoot.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-      bootCompleted: false,
-      frontendTrial: false,
-    })).toBe(true)
-    expect(trialBoot.snapshot()).toMatchObject({
-      disableSandboxFallback: true,
-      sandboxFallbackVersion: '0.2.0|35.0.0',
-      sandboxFallbackArmedAt: 10_000,
-    })
-
-    // Same app+Electron version within max age keeps fallback active.
-    const sameVersion = new StartupGuard(root, { appVersion: '0.2.0', electronVersion: '35.0.0', now: () => 20_000 })
-    expect(sameVersion.beginBoot().disableSandboxFallback).toBe(true)
-    sameVersion.markCleanExit()
-
-    // App or Electron upgrade automatically re-enables OS sandbox.
-    const upgraded = new StartupGuard(root, { appVersion: '0.2.1', electronVersion: '35.0.0', now: () => 30_000 })
-    expect(upgraded.beginBoot()).toMatchObject({
-      disableSandboxFallback: false,
-      state: { disableSandboxFallback: false, sandboxFallbackAttempts: 0 },
-    })
-
-    // Re-arm and verify TTL expiry also restores OS sandbox automatically.
-    expect(upgraded.requestSandboxFallbackRelaunch({
-      platform: 'win32',
-      reason: 'crashed',
-      exitCode: WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
-      bootCompleted: false,
-    })).toBe(true)
-    const expired = new StartupGuard(root, {
-      appVersion: '0.2.1',
-      electronVersion: '35.0.0',
-      now: () => 30_000 + SANDBOX_FALLBACK_MAX_AGE_MS,
-    })
-    expect(expired.beginBoot()).toMatchObject({
-      disableSandboxFallback: false,
-      state: { disableSandboxFallback: false, sandboxFallbackAttempts: 0 },
-    })
+    const recovered = new StartupGuard(root, { now: () => 2000 })
+    const { state } = recovered.beginBoot()
+    expect(JSON.parse(fs.readFileSync(stateFile, 'utf8'))).toEqual(state)
+    for (const key of ['disableSandboxFallback', 'sandboxFallbackAttempts', 'sandboxFallbackVersion', 'sandboxFallbackArmedAt']) {
+      expect(state).not.toHaveProperty(key)
+    }
+    recovered.prepareSafeRestart()
+    expect(recovered.snapshot()).toMatchObject({ disableHardwareAcceleration: true, lastStage: 'clean-exit' })
+    expect(recovered.snapshot()).not.toHaveProperty('disableSandboxFallback')
+    expect(buildSafeRestartArgs(['Fy1Sync.exe', '--no-sandbox', '--no-sandbox=true', '--foo=bar'])).toEqual(['--foo=bar'])
   })
 })
