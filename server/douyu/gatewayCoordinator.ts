@@ -33,6 +33,10 @@ export class DouyuGatewayCoordinator {
     // Chain onto previous so cancelling a queued waiter never lets a later waiter overlap the active op.
     const nextTail = previous ? previous.then(() => current) : current
     this.shortTails.set(accountId, nextTail)
+    // A cancelled waiter releases its own turn immediately, but its tail still owns the predecessor chain.
+    void nextTail.then(() => {
+      if (this.shortTails.get(accountId) === nextTail) this.shortTails.delete(accountId)
+    })
     const watch = this.watches.get(accountId)
     watch?.controller.abort()
     this.emit()
@@ -48,7 +52,6 @@ export class DouyuGatewayCoordinator {
       return await run()
     } finally {
       release()
-      if (this.shortTails.get(accountId) === nextTail) this.shortTails.delete(accountId)
       tokens.delete(token)
       if (!tokens.size && this.operations.get(accountId) === tokens) this.operations.delete(accountId)
       this.emit()

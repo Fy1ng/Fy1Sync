@@ -4,7 +4,7 @@ import { Worker } from 'node:worker_threads'
 import path from 'node:path'
 import { WebSocket as UndiciWebSocket, type Dispatcher } from 'undici'
 import { hostAllowed } from '../config'
-import { networkContext, routeCandidates, routeUsesRemoteDns, type NetworkRoute } from '../networkPolicy'
+import { networkContext, type NetworkRoute } from '../networkPolicy'
 import { createProxyDispatcher } from '../proxyDispatcher'
 import { dnsResolver, safeFetch } from '../safeFetch'
 import { validDouyuRoom } from '../platforms/douyuRoom'
@@ -15,6 +15,7 @@ import type { DeliveryTracker } from '../danmaku/deliveryTracker'
 import { ROOM_OBSERVED_SEND_MESSAGE, roomEchoConfirmsSend } from '../../src/core/douyuDelivery'
 import { observeAccountRoom, type AccountInspection, type DouyuAccountRoomState } from './accountRoomState'
 import type { DouyuGatewayCoordinator } from './gatewayCoordinator'
+import { connectGatewaySocket, type DouyuMessageSocket, type MessageSocketListener, type MessageSocketEvent } from './gatewaySocket'
 import {
   encodeMessageFrame, gatewayAddress, MAX_BUFFER_BYTES, MAX_COOLDOWN_MS, MAX_TOTAL_BYTES,
   MessageFrameDecoder, MessageProtocolError, messageChallenge, messageColorPalette, messageCredentials,
@@ -29,18 +30,7 @@ const SOCKET_HOST = 'wsproxy.douyu.com'
 const MAX_OUTBOUND_BYTES = 65_536
 const MAX_ROOM_STATES = 1_024
 
-export type MessageSocketEvent = { data?: unknown; code?: number }
-type MessageSocketListener = (event: MessageSocketEvent) => void
-export interface DouyuMessageSocket {
-  readonly readyState?: number
-  binaryType?: string
-  send(data: Uint8Array): void
-  close(code?: number, reason?: string): void
-  addEventListener(type: string, listener: MessageSocketListener): void
-  removeEventListener(type: string, listener: MessageSocketListener): void
-  /** The default transport forcefully releases its worker and underlying socket. */
-  terminate?(): void | Promise<unknown>
-}
+export type { DouyuMessageSocket, MessageSocketEvent } from './gatewaySocket'
 export type DouyuMessageSenderDependencies = DouyuActionDependencies & {
   createSocket?: (url: string, addresses: readonly string[]) => DouyuMessageSocket
   networkRuntimePath?: string
@@ -179,7 +169,7 @@ export class NativeMessageSocket implements DouyuMessageSocket {
 }
 
 type RoomState = { lastSentAt: number | null; cooldownMs: number | null; nextAllowedAt: number | null }
-type Operation = { dispatched: boolean; closed: boolean; socket: DouyuMessageSocket | null; cleanup: (() => void) | null; deliveryId?: string }
+type Operation = { dispatched: boolean; closed: boolean; cleanup: (() => void) | null; connectionDeadline: number; deliveryId?: string }
 export interface DouyuMessageLimit {
   localMaximumUnits: number
   serverMaximumUnits: number
@@ -242,24 +232,21 @@ export class DouyuMessageSender {
       || !this.deps.proxy.enabled || ![SITE_HOST, SOCKET_HOST].every(host => hostAllowed(host, this.deps.proxy.hosts))) throw new MessageProtocolError()
     const owner = new AbortController()
     const timeout = new AbortController()
+    const connectionDeadline = performance.now() + MAX_TIMEOUT_MS
     const timer = setTimeout(() => timeout.abort(), MAX_TIMEOUT_MS)
     const combined = AbortSignal.any([signal, owner.signal, timeout.signal])
-    const context: Operation = { dispatched: false, closed: false, socket: null, cleanup: null }
+    const context: Operation = { dispatched: false, closed: false, cleanup: null, connectionDeadline }
     const inspection: AccountInspection = { want, complete: false, receivedBalance: false, receivedFan: false,
       value: { accountId, room, uid: '', checkedAt: this.clock(), balance: { gold: null, silver: null }, fanEligible: null, source: 'authenticated-blst-gbi' } }
     this.active.set(accountId, owner)
     try {
       const state: RoomState = { lastSentAt: null, cooldownMs: null, nextAllowedAt: null }
-      const outcome = await abortable(this.perform({ accountId, room, text: '', color: 0 }, state, context, combined, this.clock() + MAX_TIMEOUT_MS, inspection), combined)
+      const outcome = await this.perform({ accountId, room, text: '', color: 0 }, state, context, combined, this.clock() + MAX_TIMEOUT_MS, inspection)
       if (!inspection.complete || outcome.status !== 'succeeded' || combined.aborted) throw new MessageProtocolError()
       inspection.value.checkedAt = this.clock()
       return structuredClone(inspection.value)
     } finally {
-      context.closed = true; context.cleanup?.(); clearTimeout(timer)
-      if (context.socket) {
-        try { context.socket.close(1000, 'Account inspection finished') } catch { /* No account writes were made. */ }
-        try { await context.socket.terminate?.() } catch { /* Do not expose transport data. */ }
-      }
+      clearTimeout(timer)
       if (this.active.get(accountId) === owner) this.active.delete(accountId)
     }
   }
@@ -290,25 +277,20 @@ export class DouyuMessageSender {
     const timeout = new AbortController()
     const timeoutMs = Number.isFinite(this.deps.proxy.requestTimeoutMs) ? Math.max(1, Math.min(this.deps.proxy.requestTimeoutMs, MAX_TIMEOUT_MS)) : MAX_TIMEOUT_MS
     const deadline = current + timeoutMs
+    const connectionDeadline = performance.now() + timeoutMs
     const timer = setTimeout(() => timeout.abort(), timeoutMs)
     const combined = AbortSignal.any([signal, owner.signal, timeout.signal])
-    const context: Operation = { dispatched: false, closed: false, socket: null, cleanup: null }
+    const context: Operation = { dispatched: false, closed: false, cleanup: null, connectionDeadline }
     this.active.set(accountId, owner)
     let outcome: MessageStepOutcome
     try {
-      outcome = await abortable(this.perform(target, state, context, combined, deadline), combined)
+      outcome = await this.perform(target, state, context, combined, deadline)
     } catch {
       outcome = context.dispatched ? uncertain() : failed(combined.aborted
         ? timeout.signal.aborted ? '斗鱼发送准备超时。未发送弹幕。' : '发送已取消。未发送弹幕。'
         : '无法安全完成斗鱼登录或发送准备。未发送弹幕。')
     } finally {
-      context.closed = true
-      context.cleanup?.()
       clearTimeout(timer)
-      if (context.socket) {
-        try { context.socket.close(1000, 'Message operation finished') } catch { /* Fixed outcome only. */ }
-        try { await context.socket.terminate?.() } catch { /* Never expose transport details. */ }
-      }
       if (this.active.get(accountId) === owner) this.active.delete(accountId)
     }
     const { deferredUntil, ...result } = outcome
@@ -349,7 +331,7 @@ export class DouyuMessageSender {
     const target = new URL(url)
     if (target.protocol !== 'https:' || target.hostname !== SITE_HOST || target.port || target.username || target.password || target.hash) throw new MessageProtocolError()
     this.assertActive(signal)
-    const { response } = await safeFetch(url, {
+    const { response } = await abortable(safeFetch(url, {
       ...this.deps.proxy, hosts: [SITE_HOST], maxRedirects: 0,
       allowNonStandardPorts: false,
     }, {
@@ -362,7 +344,7 @@ export class DouyuMessageSender {
         if (signal.aborted) { cancelBody(response); throw cancelled() }
         return response
       },
-    })
+    }), signal)
     if (signal.aborted || response.status !== 200 || response.redirected || (response.url && response.url !== url)) {
       cancelBody(response)
       this.assertActive(signal)
@@ -381,21 +363,8 @@ export class DouyuMessageSender {
   }
 
   private async perform(target: DouyuMessageInput, state: RoomState, context: Operation, signal: AbortSignal, deadline: number, inspection?: AccountInspection): Promise<MessageStepOutcome> {
-    if (!this.deps.gatewayCoordinator) return this.performOwned(target, state, context, signal, deadline, inspection)
-    return this.deps.gatewayCoordinator.runShort(target.accountId, signal, async () => {
-      try { return await this.performOwned(target, state, context, signal, deadline, inspection) }
-      finally {
-        // The watch lease may resume only after the one-shot transport has terminated.
-        context.closed = true
-        context.cleanup?.(); context.cleanup = null
-        if (context.socket) {
-          const socket = context.socket
-          try { socket.close(1000, 'Account operation finished') } catch { /* Termination owns final cleanup. */ }
-          try { await socket.terminate?.() } catch { /* Never expose transport diagnostics. */ }
-          context.socket = null
-        }
-      }
-    })
+    const run = () => this.performOwned(target, state, context, signal, deadline, inspection)
+    return this.deps.gatewayCoordinator ? this.deps.gatewayCoordinator.runShort(target.accountId, signal, run) : run()
   }
 
   private async performOwned(target: DouyuMessageInput, state: RoomState, context: Operation, signal: AbortSignal, deadline: number, inspection?: AccountInspection): Promise<MessageStepOutcome> {
@@ -405,15 +374,17 @@ export class DouyuMessageSender {
     if (inspection) inspection.value.uid = credentials.uid
     const keys = messageSigningKeys(await this.getJson(`${SITE}wgapi/livenc/liveweb/websec/getEncryption?did=${encodeURIComponent(credentials.did)}`, 'GET', signal))
     const endpoint = gatewayAddress(await this.getJson(`${SITE}lapi/live/gateway/web/${target.room}?isH5=1`, 'POST', signal))
-    const route = routeCandidates(await abortable(this.network().route(endpoint), signal)).find(candidate => candidate.kind !== 'unsupported')
-    if (!route) throw new MessageProtocolError()
-    // WebSocket permits exactly the published host/ports, without relaxing HTTP policy.
-    const addresses = routeUsesRemoteDns(route) ? [] : await abortable(this.resolve(SOCKET_HOST), signal)
-    this.assertActive(signal, context)
-    const socket = this.createSocket(endpoint, addresses, route)
-    context.socket = socket
-    socket.binaryType = 'arraybuffer'
-    return this.exchange(target, credentials, keys, state, context, socket, signal, deadline, inspection)
+    return connectGatewaySocket({
+      endpoint, network: this.network(), signal, deadline: context.connectionDeadline,
+      resolve: host => this.resolve(host), createSocket: this.createSocket,
+      exchange: async socket => {
+        try { return await this.exchange(target, credentials, keys, state, context, socket, signal, deadline, inspection) }
+        finally {
+          context.closed = true
+          context.cleanup?.()
+        }
+      },
+    })
   }
 
   private exchange(target: DouyuMessageInput, credentials: MessageCredentials, keys: MessageSigningKeys, state: RoomState, context: Operation, socket: DouyuMessageSocket, signal: AbortSignal, deadline: number, inspection?: AccountInspection): Promise<MessageStepOutcome> {
@@ -608,7 +579,6 @@ export class DouyuMessageSender {
         } catch { fail() }
       }
       const onClose = () => { if (!done) fail() }
-      socket.addEventListener('open', onOpen)
       socket.addEventListener('message', onMessage)
       socket.addEventListener('error', onClose)
       socket.addEventListener('close', onClose)
@@ -616,7 +586,6 @@ export class DouyuMessageSender {
       context.cleanup = () => {
         done = true
         if (wakeup) clearTimeout(wakeup)
-        socket.removeEventListener('open', onOpen)
         socket.removeEventListener('message', onMessage)
         socket.removeEventListener('error', onClose)
         socket.removeEventListener('close', onClose)
@@ -624,6 +593,7 @@ export class DouyuMessageSender {
         decoder.clear()
       }
       if (signal.aborted) stop()
+      else onOpen()
     })
   }
 }

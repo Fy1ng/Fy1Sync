@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { resolveConfig } from '../config'
+import { directNetwork, parseProxyResult } from '../networkPolicy'
 import { encodeFrame, serializeStt } from '../danmaku/douyuProtocol'
 import type { DouyuMessageSocket, MessageSocketEvent } from './messageSender'
 import { parseMessagePayload, signMessageGateway, messageSigningKeys, type GatewayMessage } from './messageProtocol'
@@ -45,7 +46,10 @@ class FakeSocket implements DouyuMessageSocket {
   get listenerCount(): number { return [...this.listeners.values()].reduce((count, group) => count + group.size, 0) }
 }
 
-type Scenario = { login?: Fields; kd?: string; kdSequence?: string[]; reply?: boolean; open?: boolean; challenge?: Fields }
+type Scenario = {
+  login?: Fields; kd?: string; kdSequence?: string[]; reply?: boolean; open?: boolean; challenge?: Fields
+  connect?: (socket: FakeSocket, addresses: readonly string[]) => void
+}
 const controllers: AbortController[] = []
 async function flush(): Promise<void> { for (let index = 0; index < 80; index++) await Promise.resolve() }
 function setup(scenario: Scenario = {}, overrides: Partial<DouyuWatchGatewayDependencies> = {}) {
@@ -56,7 +60,7 @@ function setup(scenario: Scenario = {}, overrides: Partial<DouyuWatchGatewayDepe
   const request = vi.fn<typeof fetch>(async url => Response.json(String(url).includes('/getEncryption?') ? keyPayload
     : String(url).includes('/homeH5Enc?') ? kdPayload : gatewayPayload))
   const createSocket = vi.fn((url: string, addresses: readonly string[]) => {
-    expect(url).toBe('wss://wsproxy.douyu.com:6671/'); expect(addresses).toEqual(['8.8.8.8'])
+    expect(url).toBe('wss://wsproxy.douyu.com:6671/')
     const socket = new FakeSocket((message, current) => {
       const receive = (value: Fields) => queueMicrotask(() => current.receive(value))
       if (message.type === 'loginreq') receive({ type: 'loginres', userid: '42', username: 'fixture-user', ...scenario.login })
@@ -67,7 +71,8 @@ function setup(scenario: Scenario = {}, overrides: Partial<DouyuWatchGatewayDepe
       }
     })
     sockets.push(socket)
-    if (scenario.open !== false) queueMicrotask(() => socket.open())
+    if (scenario.connect) scenario.connect(socket, addresses)
+    else if (scenario.open !== false) queueMicrotask(() => socket.open())
     return socket
   })
   const instance = new DouyuWatchGateway({ cookieHeader, request, proxy: resolveConfig({}).proxy, resolve: async () => ['8.8.8.8'], createSocket, ...overrides })
@@ -273,6 +278,44 @@ describe('viewing transport worker boundaries', () => {
     expect(() => new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', 'C:\\fixture\\network.cjs', ['invalid'])).toThrow()
     expect(workerFixture.make).not.toHaveBeenCalled()
     expect(new DouyuWatchGatewayError('protocol-unsupported').message).not.toContain('kd')
+  })
+
+  it('falls back to PAC DIRECT after the proxy handshake fails, then receives a heartbeat', async () => {
+    const resolve = vi.fn(async (_host: string) => ['8.8.8.8'])
+    const network = { route: async (url: string) => url.startsWith('wss:')
+      ? parseProxyResult('PROXY 127.0.0.1:17890; DIRECT') : directNetwork.route(url) }
+    const f = setup({ connect: (socket, addresses) => {
+      queueMicrotask(() => {
+        if (addresses.length) socket.open()
+        else socket.emit('error', {})
+      })
+    } }, { network, resolve })
+    await vi.waitFor(() => expect(f.onHeartbeat).toHaveBeenCalledOnce())
+    expect(f.createSocket.mock.calls).toEqual([
+      ['wss://wsproxy.douyu.com:6671/', []],
+      ['wss://wsproxy.douyu.com:6671/', ['8.8.8.8']],
+    ])
+    expect(resolve.mock.calls.filter(([host]) => host === 'wsproxy.douyu.com')).toHaveLength(1)
+    expect(f.sockets[0]!.sent).toHaveLength(0)
+    expectClean(f.sockets[0]!)
+    f.controller.abort()
+    expect(await f.outcome).toMatchObject({ name: 'AbortError' })
+    expectClean(f.sockets[1]!)
+  })
+
+  it('does not fall back when the established proxy socket closes immediately on open', async () => {
+    const network = { route: async (url: string) => url.startsWith('wss:')
+      ? parseProxyResult('PROXY 127.0.0.1:17890; DIRECT') : directNetwork.route(url) }
+    const f = setup({ connect: socket => {
+      queueMicrotask(() => {
+        socket.open()
+        socket.emit('close', {})
+      })
+    } }, { network })
+    expect(await f.outcome).toMatchObject({ code: 'network-error' })
+    expect(f.createSocket.mock.calls).toEqual([['wss://wsproxy.douyu.com:6671/', []]])
+    expect(f.sockets[0]!.sent).toHaveLength(0)
+    expectClean(f.sockets[0]!)
   })
 
   it('respects NetworkPolicy proxy routes by skipping local DNS and rejecting unsupported proxy routes', async () => {

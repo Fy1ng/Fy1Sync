@@ -51,6 +51,33 @@ describe('account gateway ownership', () => {
     coordinator.dispose()
   })
 
+  it('keeps a running operation ahead of new work after the queue tail cancels', async () => {
+    const coordinator = new DouyuGatewayCoordinator()
+    const signal = new AbortController().signal
+    let release!: () => void
+    const active = coordinator.runShort('default', signal, () => new Promise<void>(resolve => { release = resolve }))
+    const controller = new AbortController()
+    const cancelledRun = vi.fn(async () => {})
+    const tail = coordinator.runShort('default', controller.signal, cancelledRun)
+    const rejected = expect(tail).rejects.toMatchObject({ name: 'AbortError' })
+    controller.abort()
+    await rejected
+
+    const nextRun = vi.fn(async () => 'balance-read')
+    const next = coordinator.runShort('default', signal, nextRun)
+    try {
+      await Promise.resolve()
+      expect(cancelledRun).not.toHaveBeenCalled()
+      expect(nextRun).not.toHaveBeenCalled()
+    } finally {
+      release()
+      await active
+    }
+    expect(await next).toBe('balance-read')
+    expect(coordinator.isBusy('default')).toBe(false)
+    coordinator.dispose()
+  })
+
   it('serializes concurrent short operations on the same account and preserves ordering when a middle waiter cancels', async () => {
     const coordinator = new DouyuGatewayCoordinator()
     const order: string[] = []

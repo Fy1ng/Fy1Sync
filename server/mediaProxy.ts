@@ -11,7 +11,8 @@ import { mediaUrlCredentials, withoutSourceCredentials } from './mediaCredential
 export const MEDIA_ORIGIN = 'app://app'
 const MAX_PLAYLIST_BYTES = 4 * 1_048_576
 const MAX_RESOURCES = 8192
-const MAX_PLAYLIST_RESOURCES_CAP = 65_536
+const MAX_PLAYLIST_URIS = 16_384
+const MAX_RETAINED_RESOURCES = 65_536
 const TTL_MS = 10 * 60_000
 const MAX_UPSTREAM_RETRIES = 2
 const TRANSIENT_UPSTREAM_STATUSES = new Set([500, 502, 503, 504])
@@ -40,11 +41,12 @@ export class MediaRegistry {
   private readonly pool = new PinnedDispatcherPool({ maxEntries: 16, connections: 4 })
   private readonly requests = new Set<AbortController>()
   private readonly roots = new Set<string>()
-  private readonly pendingChildren = new Set<string>()
   private readonly owners = new Map<AbortSignal, { ids: Set<string>; abort: () => void }>()
+  private readonly maxResources: number
   private closed = false
   constructor(private readonly deps: MediaDeps) {
     if (deps.maxResources !== undefined && (!Number.isSafeInteger(deps.maxResources) || deps.maxResources < 1)) throw new Error('Invalid media memory capacity')
+    this.maxResources = Math.min(deps.maxResources ?? MAX_RESOURCES, MAX_RETAINED_RESOURCES)
   }
   register = (raw: string, headers?: Record<string,string>, network?: NetworkContext, access?: MediaAccess): string =>
     this.registerResource(raw, headers, network, access, true)
@@ -55,7 +57,7 @@ export class MediaRegistry {
     network: NetworkContext | undefined,
     access: MediaAccess | undefined,
     root = false,
-    batch?: { now: number; protectedIds?: Set<string>; replacingOwner?: Resource; createdIds?: Set<string> },
+    batch?: { now: number; createdIds: Set<string> },
   ): string {
     if (this.closed) throw new Error('媒体读取服务已关闭')
     // Only extract user:pass@ credentials from caller-registered root URLs, never from playlist children.
@@ -76,15 +78,9 @@ export class MediaRegistry {
       if (root && network?.signal && !network.signal.aborted) this.roots.add(existing)
       return `${this.deps.publicOrigin ?? MEDIA_ORIGIN}/media/${existing}`
     }
-    const maxResources = this.deps.maxResources ?? MAX_RESOURCES
-    const playlistCap = Math.max(maxResources * 4, MAX_PLAYLIST_RESOURCES_CAP)
-    if (this.resources.size >= maxResources) {
-      this.evictForCapacity(maxResources, batch)
-      if (this.resources.size >= maxResources) {
-        if (!batch || this.resources.size >= playlistCap) {
-          throw new MediaCapacityError('Media registry memory capacity exhausted')
-        }
-      }
+    if (!batch && this.resources.size >= this.maxResources) {
+      this.evictForCapacity(this.maxResources - 1)
+      if (this.resources.size >= this.maxResources) throw new MediaCapacityError('Media registry memory capacity exhausted')
     }
     const id = randomUUID()
     this.ids.set(identity, id)
@@ -110,14 +106,14 @@ export class MediaRegistry {
     this.resources.delete(id)
     this.resources.set(id, resource)
   }
-  private evictForCapacity(
-    maxResources: number,
-    batch?: { protectedIds?: Set<string>; replacingOwner?: Resource },
-  ): void {
-    const protectedIds = batch?.protectedIds ?? this.protectedResources(batch?.replacingOwner)
-    if (batch && !batch.protectedIds) batch.protectedIds = protectedIds
+  private evictForCapacity(targetSize: number, replacement?: { owner: Resource; children: Set<string> }): void {
+    if (this.resources.size <= targetSize) return
+    const protectedIds = this.protectedResources(replacement)
+    if (replacement && protectedIds.size > MAX_RETAINED_RESOURCES) {
+      throw new MediaCapacityError('Media registry memory capacity exhausted')
+    }
     for (const id of this.resources.keys()) {
-      if (this.resources.size < maxResources) break
+      if (this.resources.size <= targetSize) break
       if (!protectedIds.has(id)) this.remove(id)
     }
   }
@@ -138,7 +134,7 @@ export class MediaRegistry {
   }
   clear(): void {
     for (const [signal, owner] of this.owners) signal.removeEventListener('abort', owner.abort)
-    this.owners.clear(); this.roots.clear(); this.pendingChildren.clear(); this.resources.clear(); this.ids.clear()
+    this.owners.clear(); this.roots.clear(); this.resources.clear(); this.ids.clear()
   }
 
   async dispose(): Promise<void> {
@@ -266,7 +262,6 @@ export class MediaRegistry {
       if (playlist) {
         const bytes = await readBounded(upstreamBody, MAX_PLAYLIST_BYTES)
         const body = new TextDecoder().decode(bytes)
-        cleanup()
         if (shouldRewrite(result.finalUrl, type, body)) {
           try { this.deps.onPlaylist?.({ url: result.finalUrl, body }, resource.network ?? this.deps.network) } catch { /* Diagnostics cannot interrupt media delivery. */ }
           const rewriteNow = this.now()
@@ -274,34 +269,35 @@ export class MediaRegistry {
           const resourceOrigin = new URL(resource.url).origin
           const redirectedCrossOrigin = result.finalUrl.origin !== resourceOrigin
           const nextChildren = new Set<string>()
-          const createdIds = new Set<string>()
-          const batch: { now: number; protectedIds?: Set<string>; replacingOwner?: Resource; createdIds: Set<string> } = {
-            now: rewriteNow, replacingOwner: resource, createdIds,
-          }
+          const batch = { now: rewriteNow, createdIds: new Set<string>() }
+          let uriCount = 0
           let rewritten: string
           try {
             rewritten = rewritePlaylist(body, { baseUrl: result.finalUrl, register: raw => {
+              if (++uriCount > MAX_PLAYLIST_URIS) throw new RangeError('playlist URI limit')
               // Never boomerang original credentials back to resourceOrigin through a cross-origin redirector.
               const crossOrigin = redirectedCrossOrigin || new URL(raw).origin !== resourceOrigin
               if (crossOrigin && hasSensitiveHeaders(resource.headers) && !resource.network?.media) throw new ProxyError('cross-origin-credentials', '禁止将平台登录信息发送到其他来源', 403)
               const childHeaders = crossOrigin ? withoutSourceCredentials(resource.headers) : resource.headers
               const capability = this.registerResource(raw, childHeaders, resource.network, mediaChild(resource.access), false, batch)
-              const id = capability.slice(capability.lastIndexOf('/') + 1)
-              nextChildren.add(id); this.pendingChildren.add(id)
-              batch.protectedIds?.add(id)
+              nextChildren.add(capability.slice(capability.lastIndexOf('/') + 1))
               return capability
             } })
+            // Scan once after staging the whole batch, when all reused children are known.
+            this.evictForCapacity(this.maxResources, { owner: resource, children: nextChildren })
             resource.children = nextChildren
           } catch (error) {
-            for (const id of createdIds) this.remove(id)
+            for (const id of batch.createdIds) this.remove(id)
             throw error
-          } finally { for (const id of nextChildren) this.pendingChildren.delete(id) }
+          }
+          cleanup()
           outgoing.set('content-type', 'application/vnd.apple.mpegurl; charset=utf-8')
           outgoing.set('content-length', String(Buffer.byteLength(rewritten)))
           outgoing.delete('content-range')
           outgoing.delete('etag')
           return new Response(rewritten, { status: 200, headers: outgoing })
         }
+        cleanup()
         outgoing.set('content-length', String(bytes.byteLength))
         try { notifyBytes(bytes.byteLength) } catch { /* Metrics cannot interrupt media delivery. */ }
         return new Response(bytes, { status: upstream.status, headers: outgoing })
@@ -412,7 +408,6 @@ export class MediaRegistry {
     if (resource) this.ids.delete(resource.identity)
     this.resources.delete(id)
     this.roots.delete(id)
-    this.pendingChildren.delete(id)
     if (resource?.network?.signal) this.owners.get(resource.network.signal)?.ids.delete(id)
   }
   private prune(now: number): void {
@@ -433,9 +428,9 @@ export class MediaRegistry {
       }
     }
   }
-  private protectedResources(replacingOwner?: Resource): Set<string> {
+  private protectedResources(replacement?: { owner: Resource; children: Set<string> }): Set<string> {
     const retained = new Set<string>()
-    const pending = [...this.roots, ...this.pendingChildren]
+    const pending = [...this.roots]
     for (const [id, resource] of this.resources) if (resource.readers > 0) pending.push(id)
     while (pending.length) {
       const id = pending.pop()!
@@ -443,8 +438,9 @@ export class MediaRegistry {
       const resource = this.resources.get(id)
       if (!resource) continue
       retained.add(id)
-      // When replacing a playlist resource's children, allow its superseded children to be evicted if needed.
-      if (resource !== replacingOwner) pending.push(...resource.children)
+      // Use the new children for the playlist being committed so superseded entries can be evicted.
+      const children = resource === replacement?.owner ? replacement.children : resource.children
+      for (const child of children) pending.push(child)
     }
     return retained
   }

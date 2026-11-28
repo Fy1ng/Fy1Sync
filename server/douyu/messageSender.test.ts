@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { runInNewContext } from 'node:vm'
 import { resolveConfig } from '../config'
+import { directNetwork, parseProxyResult } from '../networkPolicy'
 import { encodeFrame, escapeStt, serializeStt } from '../danmaku/douyuProtocol'
 import {
   DouyuMessageSender, type DouyuMessageSenderDependencies, type DouyuMessageSocket, type MessageSocketEvent,
@@ -69,13 +70,14 @@ type Scenario = {
   paletteMessage?: Fields
   ack?: ((message: GatewayMessage, socket: FakeSocket) => void) | false
   onSend?: (message: GatewayMessage, socket: FakeSocket) => void
+  connect?: (socket: FakeSocket, addresses: readonly string[]) => void
 }
 
 function setup(scenario: Scenario = {}, overrides: Partial<DouyuMessageSenderDependencies> = {}) {
   const sockets: FakeSocket[] = []
   const cookieHeader = vi.fn(async () => cookie)
   const request = vi.fn<typeof fetch>(async url => Response.json(String(url).includes('/getEncryption?') ? keyPayload : gateway))
-  const createSocket = vi.fn((url: string) => {
+  const createSocket = vi.fn((url: string, addresses: readonly string[]) => {
     expect(url).toBe('wss://wsproxy.douyu.com:6671/')
     const socket = new FakeSocket((message, current) => {
       const receive = (fields: Fields) => queueMicrotask(() => current.receive(fields))
@@ -92,7 +94,8 @@ function setup(scenario: Scenario = {}, overrides: Partial<DouyuMessageSenderDep
       scenario.onSend?.(message, current)
     })
     sockets.push(socket)
-    queueMicrotask(() => socket.open())
+    if (scenario.connect) scenario.connect(socket, addresses)
+    else queueMicrotask(() => socket.open())
     return socket
   })
   const sender = new DouyuMessageSender({ cookieHeader, request, proxy, resolve: async () => ['8.8.8.8'], createSocket, ...overrides })
@@ -629,6 +632,49 @@ describe('default native WebSocket worker bridge', () => {
     expect(worker.terminate).toHaveBeenCalledOnce()
     expect(worker.eventNames()).toEqual([])
     expect(port.eventNames()).toEqual([])
+  })
+
+  it.each(['error', 'close', 'timeout'] as const)('falls back to PAC DIRECT on a proxy handshake %s', async failure => {
+    fakeClock()
+    const resolve = vi.fn(async () => ['8.8.8.8'])
+    const network = { route: async (url: string) => url.startsWith('wss:')
+      ? parseProxyResult('PROXY 127.0.0.1:17890; SOCKS4 127.0.0.1:1080; DIRECT') : directNetwork.route(url) }
+    const { sender, sockets, createSocket } = setup({ connect: (socket, addresses) => {
+      if (addresses.length) {
+        expectClean(sockets[0]!)
+        queueMicrotask(() => socket.open())
+      } else if (failure !== 'timeout') {
+        queueMicrotask(() => socket.emit(failure, {}))
+      }
+    } }, { network, resolve })
+    const result = sender.send(input, signal())
+    if (failure === 'timeout') {
+      await flush()
+      expect(createSocket).toHaveBeenCalledOnce()
+      expect(resolve).not.toHaveBeenCalledWith('wsproxy.douyu.com')
+      await vi.advanceTimersByTimeAsync(8_000)
+    }
+    expect(await result).toMatchObject({ status: 'succeeded' })
+    expect(createSocket.mock.calls).toEqual([
+      ['wss://wsproxy.douyu.com:6671/', []],
+      ['wss://wsproxy.douyu.com:6671/', ['8.8.8.8']],
+    ])
+    expect(sockets[0]!.sent).toHaveLength(0)
+    expect(sockets[1]!.messages).toHaveLength(1)
+    expectClean(sockets[1]!)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('keeps the established route when the chat write throws and never replays on PAC DIRECT', async () => {
+    const network = { route: async (url: string) => url.startsWith('wss:')
+      ? parseProxyResult('PROXY 127.0.0.1:17890; DIRECT') : directNetwork.route(url) }
+    const { sender, sockets, createSocket } = setup({ ack: false, onSend: message => {
+      if (message.type === 'chatmessage') throw new Error('Write failed after dispatch')
+    } }, { network })
+    expect(await sender.send(input, signal())).toMatchObject({ status: 'waiting-user', message: expect.stringContaining('发送结果未确认') })
+    expect(createSocket.mock.calls).toEqual([['wss://wsproxy.douyu.com:6671/', []]])
+    expect(sockets[0]!.messages).toHaveLength(1)
+    expectClean(sockets[0]!)
   })
 
   it('respects NetworkPolicy proxy routes in DouyuMessageSender without bypassing unsupported proxies', async () => {
