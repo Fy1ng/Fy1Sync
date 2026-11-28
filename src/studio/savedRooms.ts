@@ -6,7 +6,7 @@
 
 import { useEffect, useState } from 'react'
 import { apiClient } from '../app/apiClient'
-import type { SavedRoom } from '../../electron/featureContracts'
+import type { SavedRoom, SavedRoomLiveEvent } from '../../electron/featureContracts'
 import type { MediaDescriptor, SourceRole } from '../core/types'
 import { sourceTitle } from './sources'
 import { savedRoomCanonicalKey, savedRoomKey } from '../core/savedRoomIdentity'
@@ -116,6 +116,89 @@ export async function refreshSavedRooms(id?: string): Promise<string | null> {
   return null
 }
 
+export async function setSavedRoomNotify(id: string, notify: boolean): Promise<string | null> {
+  const started = revision
+  const result = await apiClient.feature('setSavedRoomNotify', { id, notify })
+  if (!result.ok) return result.message
+  if (started === revision) publish((rooms ?? []).map(room => room.id === id ? result.value : room))
+  return null
+}
+
+let openPanels = 0
+export function setSavedRoomsPanelOpen(open: boolean): void {
+  const previous = openPanels > 0
+  openPanels = open ? openPanels + 1 : Math.max(0, openPanels - 1)
+  const current = openPanels > 0
+  if (current !== previous) {
+    void apiClient.feature('setSavedRoomsPanelOpen', { open: current }).catch(() => undefined)
+  }
+}
+
+/** How long a 开播提醒 card stays, not counting the time the pointer rests on it. */
+export const SAVED_ROOM_LIVE_NOTICE_MS = 8000
+const LIVE_NOTICE_LIMIT = 4
+
+export interface SavedRoomLiveNotice {
+  key: string
+  id: string
+  platform: string
+  name: string
+  title: string
+  avatarUrl: string | null
+  /** Milliseconds of its time used up to `since`. */
+  spent: number
+  /** When the countdown last started running; null while the pointer holds it. */
+  since: number | null
+}
+
+let liveNotices: SavedRoomLiveNotice[] = []
+let liveSequence = 0
+let releaseLive: (() => void) | null = null
+const liveListeners = new Set<() => void>()
+const publishLive = (next: SavedRoomLiveNotice[]): void => { liveNotices = next; for (const listener of liveListeners) listener() }
+
+export const savedRoomLiveNoticeSpent = (notice: SavedRoomLiveNotice, now = Date.now()): number =>
+  Math.max(0, Math.min(SAVED_ROOM_LIVE_NOTICE_MS, notice.spent + (notice.since === null ? 0 : now - notice.since)))
+
+/** The cards on screen, newest last. The countdown lives here so a card moved into a sheet keeps its place in it. */
+export function useSavedRoomLiveNotices(): SavedRoomLiveNotice[] {
+  const [value, setValue] = useState(liveNotices)
+  useEffect(() => {
+    const listener = (): void => setValue(liveNotices)
+    liveListeners.add(listener)
+    releaseLive ??= apiClient.subscribeFeatures(event => {
+      if (event.topic !== 'saved-room-live') return
+      const data = event.data as Partial<SavedRoomLiveEvent> | null
+      if (typeof data?.id !== 'string' || typeof data.name !== 'string' || typeof data.platform !== 'string') return
+      const notice: SavedRoomLiveNotice = { key: `${data.id}:${++liveSequence}`, id: data.id, platform: data.platform, name: data.name,
+        title: typeof data.title === 'string' ? data.title : '', avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : null,
+        spent: 0, since: Date.now() }
+      // One card per room: a second start replaces the first rather than stacking under it.
+      publishLive([...liveNotices.filter(item => item.id !== notice.id), notice].slice(-LIVE_NOTICE_LIMIT))
+    })
+    listener()
+    return () => {
+      liveListeners.delete(listener)
+      if (liveListeners.size > 0) return
+      releaseLive?.()
+      releaseLive = null
+    }
+  }, [])
+  return value
+}
+
+/** Stop a card's countdown while the pointer is on it, and carry on from the same place afterwards. */
+export function holdSavedRoomLiveNotice(key: string, held: boolean, now = Date.now()): void {
+  const current = liveNotices.find(notice => notice.key === key)
+  if (!current || (current.since === null) === held) return
+  publishLive(liveNotices.map(notice => notice !== current ? notice
+    : held ? { ...notice, spent: savedRoomLiveNoticeSpent(notice, now), since: null } : { ...notice, since: now }))
+}
+
+export function dismissSavedRoomLiveNotice(key: string): void {
+  if (liveNotices.some(notice => notice.key === key)) publishLive(liveNotices.filter(notice => notice.key !== key))
+}
+
 export async function removeSavedRoom(id: string): Promise<string | null> {
   const result = await apiClient.feature('removeSavedRoom', { id })
   if (!result.ok) return result.message
@@ -129,7 +212,11 @@ export function resetSavedRooms(): void {
   pending = null
   readError = ''
   loading = false
+  openPanels = 0
   revision++
   releaseEvents?.()
   releaseEvents = null
+  liveNotices = []
+  releaseLive?.()
+  releaseLive = null
 }

@@ -33,7 +33,7 @@ test('彩色小摄像头贴边保留局部原生细节, 分析不阻塞播放且
   const sizeBefore = await dialog.locator('.roi-size').innerText()
   const framesBefore = await page.locator('video[data-role="commentary"]').evaluate((node: HTMLVideoElement) => node.getVideoPlaybackQuality().totalVideoFrames)
   await dialog.getByRole('button', { name: '贴边', exact: true }).click()
-  await expect(dialog.getByRole('status')).toContainText('四条边均已贴合', { timeout: 20_000 })
+  await expect(dialog.getByRole('status')).toContainText('已贴边，确认后可保存', { timeout: 20_000 })
   const size = (await dialog.locator('.roi-size').innerText()).split('×').map(Number)
   expect(Math.abs(size[0]! - truth.w)).toBeLessThanOrEqual(4)
   expect(Math.abs(size[1]! - truth.h)).toBeLessThanOrEqual(4)
@@ -42,7 +42,7 @@ test('彩色小摄像头贴边保留局部原生细节, 分析不阻塞播放且
   await dialog.getByRole('button', { name: '撤回贴边', exact: true }).click()
   await expect(dialog.locator('.roi-size')).toHaveText(sizeBefore)
   await dialog.getByRole('button', { name: '贴边', exact: true }).click()
-  await expect(dialog.getByRole('status')).toContainText('四条边均已贴合', { timeout: 20_000 })
+  await expect(dialog.getByRole('status')).toContainText('已贴边，确认后可保存', { timeout: 20_000 })
   await dialog.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.locator('.camera-overlay')).toBeVisible()
   const crop = await page.evaluate(key => {

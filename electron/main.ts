@@ -79,6 +79,9 @@ import { DanmakuFeatures, type DanmakuFeaturesStorage } from './danmakuFeatures'
 import { ActivityPreferencesStore, type ActivityPreferences } from './activityPreferences'
 import { createBackendRuntime } from './backendRuntime'
 import type { SavedRoomMetadata } from './featureContracts'
+import { DesktopNotifier } from './desktopNotifications'
+import { PLATFORM_LABEL } from '../src/core/mediaSources'
+import type { PlatformId } from '../src/core/types'
 import { teamLogoResponse } from './teamLogoRoute'
 import { parseAppUpdateSource, type AppUpdateSource } from './appUpdateService'
 import { FeatureApi } from '../server/featureApi'
@@ -795,6 +798,11 @@ async function start(): Promise<void> {
       return catalog
     },
   }) : undefined
+  const desktopNotifications = new DesktopNotifier({
+    isSupported: () => !hiddenTestWindows && Notification.isSupported(),
+    create: options => new Notification(options),
+    onActivate: showMainWindow,
+  })
   backend = createBackendRuntime({
     userDataDir, bundledLogoDir, proxy, acquisition, relay, danmaku: danmakuFeatures, accounts: douyuAccounts, tasks: douyuTasks,
     sender: douyuMessageSender, renewal: douyuRenewal, resolveRoom: roomResolver.resolve, activityPreferences, ...backendConfig,
@@ -820,7 +828,13 @@ async function start(): Promise<void> {
     },
     openExternal: url => shell.openExternal(url),
     notifyLive: event => {
-      if (!hiddenTestWindows && Notification.isSupported()) new Notification({ title: '斗鱼开播提醒', body: `关注的直播间 ${event.room} 已开播` }).show()
+      desktopNotifications.show({ title: '斗鱼开播提醒', body: `关注的直播间 ${event.room} 已开播` })
+    },
+    notifySavedRoomLive: event => {
+      desktopNotifications.show({
+        title: '收藏开播提醒',
+        body: `${event.name}（${PLATFORM_LABEL[event.platform as PlatformId] ?? '其他平台'}）已开播`,
+      })
     },
     createPipWindow: () => {
       const created = new BrowserWindow({ show: false, width: 480, height: 270, minWidth: 240, minHeight: 135,
@@ -1312,6 +1326,7 @@ async function start(): Promise<void> {
     releasePlatformSources()
     platformRooms?.dispose()
     releasePipPresentation?.()
+    desktopNotifications.dispose()
     await backend?.dispose()
     if (!backend) features.dispose()
     danmakuFeatures?.dispose()

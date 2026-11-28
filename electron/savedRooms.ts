@@ -6,9 +6,22 @@ import type { SavedRoom, SavedRoomMetadata, SaveRoomInput } from './featureContr
 import { savedRoomCanonicalKey, savedRoomInput, savedRoomKey } from '../src/core/savedRoomIdentity'
 import { PrivateJsonStore } from './privateJsonStore'
 
-export interface SavedRoomsStorage { version: 1; rooms: SavedRoom[] }
+export interface SavedRoomsStorage { version: 1; rooms: Omit<SavedRoom, 'notify'>[] }
+interface SavedRoomNotificationsStorage { version: 1; roomIds: string[] }
+interface SavedRoomNotificationsStore {
+  load(): unknown
+  save(value: SavedRoomNotificationsStorage): void
+  quarantineCorrupt?(): unknown
+}
+
 export interface SavedRoomsOptions {
-  store?: { load(): unknown; save(value: SavedRoomsStorage): void; saveAsync?: (value: SavedRoomsStorage) => Promise<void> }
+  store?: {
+    load(): unknown
+    save(value: SavedRoomsStorage): void
+    /** Skip the pending replacement if a later synchronous save has committed. */
+    saveAsync?(value: SavedRoomsStorage): Promise<void>
+  }
+  notificationStore?: SavedRoomNotificationsStore
   now?: () => number
   id?: () => string
 }
@@ -87,7 +100,7 @@ function storedRooms(raw: unknown): SavedRoom[] {
   for (let index = 0; index < value.rooms.length; index++) {
     const descriptor = Object.getOwnPropertyDescriptor(value.rooms, String(index))
     if (!descriptor || !('value' in descriptor)) throw new Error()
-    const record = fields(descriptor.value, ['id', 'role', 'input', 'platform', 'label', 'headers', 'savedAt', 'metadata', 'lastAttemptAt', 'refreshError'])
+    const record = fields(descriptor.value, ['id', 'role', 'input', 'platform', 'label', 'headers', 'savedAt', 'notify', 'metadata', 'lastAttemptAt', 'refreshError'])
     const source = content({
       role: record.role,
       input: record.input,
@@ -101,6 +114,8 @@ function storedRooms(raw: unknown): SavedRoom[] {
     ids.add(record.id)
     sources.add(key)
     const room: SavedRoom = { ...source, id: record.id, savedAt: record.savedAt }
+    if (Object.hasOwn(record, 'notify') && typeof record.notify !== 'boolean') throw new Error()
+    if (record.notify === true) room.notify = true
     if (record.metadata !== undefined) room.metadata = validateMetadata(record.metadata)
     if (record.lastAttemptAt !== undefined) {
       if (!timestamp(record.lastAttemptAt)) throw new Error()
@@ -115,11 +130,26 @@ function storedRooms(raw: unknown): SavedRoom[] {
   return rooms
 }
 
+function storedNotificationIds(raw: unknown): string[] {
+  const { version, roomIds } = fields(raw, ['version', 'roomIds'])
+  if (version !== 1 || !Array.isArray(roomIds) || roomIds.length > MAX_SAVED_ROOMS
+    || !roomIds.every(id => text(id, 160)) || new Set(roomIds).size !== roomIds.length) throw new Error()
+  return roomIds
+}
+
+function notificationIds(rooms: SavedRoom[]): string[] {
+  return rooms.filter(room => room.notify === true).map(room => room.id).sort()
+}
+
 /** Main-process favorites with private atomic persistence and detached public snapshots. */
 export class SavedRoomsStore {
   private rooms: SavedRoom[] = []
-  private revision = 0
-  private readonly store: { load(): unknown; save(value: SavedRoomsStorage): void; saveAsync?: (value: SavedRoomsStorage) => Promise<void> }
+  private dirty = false
+  private flushing: Promise<void> = Promise.resolve()
+  private readonly store: NonNullable<SavedRoomsOptions['store']>
+  private readonly notificationStore?: SavedRoomNotificationsStore
+  private savedNotificationIds?: string[]
+  private legacyNotificationIds: string[] = []
   private readonly now: () => number
   private readonly id: () => string
 
@@ -134,6 +164,33 @@ export class SavedRoomsStore {
       // Recover without rewriting the damaged file. Only an explicit later mutation replaces it.
       this.rooms = []
     }
+    try {
+      this.notificationStore = options.notificationStore
+        ?? new PrivateJsonStore<SavedRoomNotificationsStorage>(root, 'rooms/saved-room-notifications.json')
+      const raw = this.notificationStore.load()
+      if (raw !== undefined) this.savedNotificationIds = [...storedNotificationIds(raw)].sort()
+    } catch {
+      this.notificationStore?.quarantineCorrupt?.()
+    }
+    if (this.savedNotificationIds) {
+      // A completed sidecar write takes precedence even if the legacy file has yet to be rewritten.
+      const enabled = new Set(this.savedNotificationIds)
+      for (const room of this.rooms) {
+        if (enabled.has(room.id)) room.notify = true
+        else delete room.notify
+      }
+    } else {
+      this.legacyNotificationIds = notificationIds(this.rooms)
+    }
+  }
+
+  /** Read-only internal view for trusted main-process scheduling without cloning 100 entries. */
+  peek(): readonly SavedRoom[] {
+    return this.rooms
+  }
+
+  hasNotifyEnabled(): boolean {
+    return this.rooms.some(room => room.platform !== 'direct' && room.notify === true)
   }
 
   list(): SavedRoom[] {
@@ -162,6 +219,18 @@ export class SavedRoomsStore {
     return { ...room }
   }
 
+  setNotify(input: unknown): SavedRoom {
+    const { id, notify } = fields(input, ['id', 'notify'])
+    if (!text(id, 160) || typeof notify !== 'boolean') throw new SavedRoomsError('invalid-arguments')
+    const current = this.rooms.find(room => room.id === id)
+    if (!current) throw new SavedRoomsError('invalid-arguments')
+    const updated = { ...current }
+    if (notify) updated.notify = true
+    else delete updated.notify
+    this.persist(this.rooms.map(room => room.id === id ? updated : room))
+    return structuredClone(updated)
+  }
+
   remove(input: unknown): { removed: boolean } {
     const { id } = fields(input, ['id'])
     if (!text(id, 160)) throw new SavedRoomsError('invalid-arguments')
@@ -170,11 +239,13 @@ export class SavedRoomsStore {
     return { removed: true }
   }
 
-  private computeAttemptRooms(id: string, attemptedAt: number, result: SavedRoomMetadata | string): SavedRoom[] | null {
+  /** A failed attempt never replaces the last successful metadata snapshot. */
+  recordAttempt(id: string, attemptedAt: number, result: SavedRoomMetadata | string, options?: { deferPersist?: boolean }): void {
     const current = this.rooms.find(room => room.id === id)
-    if (!current) return null
+    if (!current) return
     if (!timestamp(attemptedAt)) throw new SavedRoomsError('invalid-arguments')
     const updated: SavedRoom = { ...current, lastAttemptAt: attemptedAt, refreshError: typeof result === 'string' ? result : null }
+    let nextRooms: SavedRoom[]
     if (typeof result !== 'string') {
       updated.metadata = validateMetadata(result)
       const canonical = savedRoomCanonicalKey(updated)
@@ -183,45 +254,74 @@ export class SavedRoomsStore {
       if (aliases.length > 1) {
         const kept = aliases.reduce((left, right) => left.savedAt <= right.savedAt ? left : right)
         const removed = new Set(aliases.filter(room => room.id !== kept.id).map(room => room.id))
-        return this.rooms.filter(room => !removed.has(room.id)).map(room => room.id === kept.id ? { ...kept, metadata: updated.metadata, lastAttemptAt: attemptedAt, refreshError: null } : room)
+        const notify = aliases.some(room => room.notify === true)
+        const merged: SavedRoom = { ...kept, metadata: updated.metadata, lastAttemptAt: attemptedAt, refreshError: null }
+        if (notify) merged.notify = true
+        else delete merged.notify
+        nextRooms = this.rooms.filter(room => !removed.has(room.id)).map(room => room.id === kept.id ? merged : room)
+      } else {
+        nextRooms = this.rooms.map(room => room.id === id ? updated : room)
       }
+    } else {
+      nextRooms = this.rooms.map(room => room.id === id ? updated : room)
     }
-    return this.rooms.map(room => room.id === id ? updated : room)
-  }
-
-  /** A failed attempt never replaces the last successful metadata snapshot. */
-  recordAttempt(id: string, attemptedAt: number, result: SavedRoomMetadata | string): void {
-    const nextRooms = this.computeAttemptRooms(id, attemptedAt, result)
-    if (!nextRooms) return
+    if (options?.deferPersist) {
+      this.rooms = structuredClone(nextRooms)
+      this.dirty = true
+      return
+    }
     this.persist(nextRooms)
   }
 
-  /** Non-blocking metadata persistence for background polling; falls back to sync for in-memory test stores. */
-  async recordAttemptAsync(id: string, attemptedAt: number, result: SavedRoomMetadata | string): Promise<void> {
-    const nextRooms = this.computeAttemptRooms(id, attemptedAt, result)
-    if (!nextRooms) return
-    if (!this.store.saveAsync) {
-      this.persist(nextRooms)
-      return
-    }
-    const previous = this.rooms
-    const revision = ++this.revision
-    this.rooms = structuredClone(nextRooms)
-    const snapshot: SavedRoomsStorage = { version: 1, rooms: structuredClone(this.rooms) }
-    try {
-      await this.store.saveAsync(snapshot)
-    } catch {
-      if (this.revision === revision) this.rooms = previous
-      throw new SavedRoomsError('storage-failed')
-    }
+  /** Coalesce deferred background metadata updates into a single asynchronous disk write. */
+  flush(): Promise<void> {
+    const run = this.flushing.catch(() => undefined).then(async () => {
+      while (this.dirty) {
+        this.dirty = false
+        try {
+          await this.writeSnapshot(this.rooms, true)
+          this.legacyNotificationIds = []
+        } catch {
+          this.dirty = true
+          throw new SavedRoomsError('storage-failed')
+        }
+      }
+    })
+    this.flushing = run
+    return run
   }
 
   private persist(rooms: SavedRoom[]): void {
-    // The sync snapshot includes pending metadata for retained rooms before superseding async writes.
-    const next: SavedRoomsStorage = { version: 1, rooms: structuredClone(rooms) }
-    try { this.store.save(next) } catch { throw new SavedRoomsError('storage-failed') }
-    this.revision++
+    try { this.writeSnapshot(rooms, false) } catch { throw new SavedRoomsError('storage-failed') }
     this.rooms = structuredClone(rooms)
+    this.legacyNotificationIds = []
+    this.dirty = false
+  }
+
+  private writeSnapshot(rooms: SavedRoom[], allowAsync: boolean): void | Promise<void> {
+    const snapshot: SavedRoomsStorage = { version: 1, rooms: structuredClone(rooms.map(({ notify: _notify, ...room }) => room)) }
+    const ids = notificationIds(rooms)
+    const saved = this.savedNotificationIds ?? []
+    if (ids.length === saved.length && ids.every((id, index) => id === saved[index])) {
+      return allowAsync && this.store.saveAsync ? this.store.saveAsync(snapshot) : this.store.save(snapshot)
+    }
+
+    // Store the flags before stripping them from a legacy file. Keep both writes synchronous
+    // so a foreground mutation cannot interleave with a preference change during a flush.
+    const previous = this.savedNotificationIds ?? this.legacyNotificationIds
+    this.saveNotifications(ids)
+    try { this.store.save(snapshot) }
+    catch (error) {
+      try { this.saveNotifications(previous) }
+      catch { this.dirty = true }
+      throw error
+    }
+  }
+
+  private saveNotifications(ids: string[]): void {
+    if (!this.notificationStore) throw new SavedRoomsError('storage-failed')
+    this.notificationStore.save({ version: 1, roomIds: [...ids] })
+    this.savedNotificationIds = ids
   }
 }
 

@@ -1,10 +1,12 @@
-import type { SavedRoom, SavedRoomMetadata } from './featureContracts'
+import type { SavedRoom, SavedRoomLiveEvent, SavedRoomMetadata } from './featureContracts'
 import { SavedRoomsError, type SavedRoomsStore } from './savedRooms'
-import { savedRoomCanonicalKey } from '../src/core/savedRoomIdentity'
+import { savedRoomCanonicalKey, savedRoomTarget } from '../src/core/savedRoomIdentity'
 
 export type RoomMetadataCollector = (room: SavedRoom, signal: AbortSignal) => Promise<SavedRoomMetadata>
 const INTERVAL = 60_000
 const MANUAL_INTERVAL = 15_000
+const LIVE_SNAPSHOT_MAX_AGE = 10 * 60_000
+const LIVE_COOLDOWN = 3 * 60_000
 
 /** Main owns polling independently of every window and panel. */
 export class SavedRoomsMonitor {
@@ -12,24 +14,42 @@ export class SavedRoomsMonitor {
   private readonly flights = new Map<string, Promise<void>>()
   private readonly nextAt = new Map<string, number>()
   private readonly failures = new Map<string, number>()
+  private readonly lastLiveAt = new Map<string, number>()
+  private readonly lastLiveStartedAt = new Map<string, number>()
   private timer?: ReturnType<typeof setTimeout>
   private pumpTimer?: ReturnType<typeof setTimeout>
-  private autoRefreshInFlight = false
-  private reschedulePending: number | null = null
+  private flushTimer?: ReturnType<typeof setTimeout>
   private lastRequestAt = -Infinity
   private running = 0
+  private panelOpen = false
+  private scheduleGen = 0
   private readonly pending = new Map<string, { room: SavedRoom; run: () => void }>()
 
   constructor(private readonly options: {
     store: SavedRoomsStore
     collect: RoomMetadataCollector
     changed: (rooms: SavedRoom[]) => void
+    live?: (event: SavedRoomLiveEvent) => void
+    noticesEnabled?: () => boolean
     now?: () => number
     enabled?: boolean
     intervalMs?: number
-  }) {}
+  }) {
+    for (const room of this.options.store.peek()) {
+      if (room.metadata?.status === 'live' && room.metadata.startTimeSource === 'platform' && room.metadata.lastStartedAt !== null) {
+        const key = this.key(room)
+        this.lastLiveStartedAt.set(key, room.metadata.lastStartedAt)
+      }
+    }
+  }
 
   start(): void { this.schedule(1_000) }
+
+  setPanelOpen(open: boolean): void {
+    if (this.panelOpen === open) return
+    this.panelOpen = open
+    this.schedule(0)
+  }
 
   changed(): void {
     this.options.changed(this.options.store.list())
@@ -38,27 +58,44 @@ export class SavedRoomsMonitor {
 
   async refresh(args?: { id?: string }, automatic = false): Promise<SavedRoom[]> {
     if (this.lifetime.signal.aborted) return this.options.store.list()
-    const rooms = this.options.store.list().filter(room => args?.id === undefined || room.id === args.id)
-    if (args?.id && !rooms.length) throw new SavedRoomsError('invalid-arguments')
+    const currentRooms = this.options.store.peek()
+    const matching = args?.id === undefined ? currentRooms : currentRooms.filter(room => room.id === args.id)
+    if (args?.id && !matching.length) throw new SavedRoomsError('invalid-arguments')
+    const rooms = automatic
+      ? matching.filter(room => this.isAutoPollable(room))
+      : matching.filter(room => room.platform !== 'direct')
     const now = this.now()
-    await Promise.all(rooms.filter(room => room.platform !== 'direct').map(room => {
+    const interval = this.options.intervalMs ?? INTERVAL
+    await Promise.all(rooms.map(room => {
       const key = this.key(room)
       const existing = this.flights.get(key)
       if (existing) return existing
-      if (automatic ? (this.nextAt.get(key) ?? (room.lastAttemptAt === undefined ? 0 : room.lastAttemptAt + (this.options.intervalMs ?? INTERVAL))) > now : now - (room.lastAttemptAt ?? -Infinity) < MANUAL_INTERVAL) return
+      const dueAt = this.nextAt.get(key) ?? (room.lastAttemptAt === undefined ? 0 : room.lastAttemptAt + interval)
+      if (automatic ? dueAt > now : now - (room.lastAttemptAt ?? -Infinity) < MANUAL_INTERVAL) return
       if (this.options.enabled === false) return
-      return this.enqueue(key, room)
+      return this.enqueue(key, structuredClone(room))
     }))
+    await this.flushStore()
     return this.options.store.list()
   }
 
   dispose(): void {
     this.lifetime.abort()
-    if (this.timer) clearTimeout(this.timer)
-    if (this.pumpTimer) clearTimeout(this.pumpTimer)
+    this.scheduleGen++
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+    if (this.pumpTimer) { clearTimeout(this.pumpTimer); this.pumpTimer = undefined }
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = undefined }
     // Settle queued jobs so in-flight IPC and shutdown never wait on a discarded queue.
     for (const item of this.pending.values()) item.run()
     this.pending.clear()
+    void this.flushStore()
+  }
+
+  private isAutoPollable(room: SavedRoom): boolean {
+    if (room.platform === 'direct') return false
+    if (this.panelOpen) return true
+    if (this.options.noticesEnabled && !this.options.noticesEnabled()) return false
+    return room.notify === true
   }
 
   private key(room: SavedRoom): string { return savedRoomCanonicalKey(room) }
@@ -67,7 +104,13 @@ export class SavedRoomsMonitor {
   private enqueue(key: string, room: SavedRoom): Promise<void> {
     let release!: () => void
     const completion = new Promise<void>(resolve => { release = resolve })
-    const flight = completion.finally(() => { this.flights.delete(key); this.pump() })
+    const flight = completion.finally(() => {
+      this.flights.delete(key)
+      this.pump()
+      if (this.running === 0 && this.pending.size === 0) this.scheduleFlush()
+      // The schedule may have skipped this room while its request was in flight.
+      this.schedule()
+    })
     this.flights.set(key, flight)
     this.pending.set(key, { room, run: () => {
       if (this.lifetime.signal.aborted) { release(); return }
@@ -95,6 +138,24 @@ export class SavedRoomsMonitor {
     this.pump()
   }
 
+  private scheduleFlush(): void {
+    if (this.flushTimer || this.lifetime.signal.aborted) return
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = undefined
+      void this.flushStore()
+    }, 50)
+    this.flushTimer.unref?.()
+  }
+
+  private async flushStore(): Promise<void> {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = undefined
+    }
+    try { await this.options.store.flush() }
+    catch { /* Persistence failures must not discard the in-memory last good snapshot. */ }
+  }
+
   private async collect(key: string, room: SavedRoom): Promise<void> {
     const attemptedAt = this.now()
     const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(25_000)])
@@ -108,27 +169,51 @@ export class SavedRoomsMonitor {
         if (signal.aborted) abort()
       })
       if (signal.aborted) throw new Error('Metadata request cancelled')
+      const rooms = this.options.store.peek().filter(item => this.key(item) === key)
+      const observedAt = this.now()
+      let pastCooldown = false, recentEdge = false, sameBroadcast = false
+      if (result.status === 'live') {
+        const canonical = this.key({ ...room, metadata: result })
+        const lastLive = Math.max(this.lastLiveAt.get(key) ?? -Infinity, this.lastLiveAt.get(canonical) ?? -Infinity)
+        pastCooldown = observedAt - lastLive > LIVE_COOLDOWN
+        this.lastLiveAt.set(key, observedAt)
+        this.lastLiveAt.set(canonical, observedAt)
+        const platformStart = result.startTimeSource === 'platform' ? result.lastStartedAt : null
+        if (platformStart !== null) {
+          sameBroadcast = this.lastLiveStartedAt.get(key) === platformStart || this.lastLiveStartedAt.get(canonical) === platformStart
+          this.lastLiveStartedAt.set(key, platformStart)
+          this.lastLiveStartedAt.set(canonical, platformStart)
+        }
+      }
       // A returned platform start time wins. Otherwise retain the known broadcast start,
       // and record a new observation only after a confirmed offline/replay -> live edge.
-      for (const current of this.options.store.list().filter(item => this.key(item) === key)) {
+      for (const current of rooms) {
         const previous = current.metadata
         const snapshot = { ...result }
+        const newBroadcast = snapshot.status === 'live' && (previous?.status === 'offline' || previous?.status === 'replay')
+        if (newBroadcast && observedAt - previous.collectedAt <= LIVE_SNAPSHOT_MAX_AGE) recentEdge = true
         if (snapshot.lastStartedAt === null) {
-          const newBroadcast = snapshot.status === 'live' && previous && ['offline', 'replay'].includes(previous.status)
           snapshot.lastStartedAt = newBroadcast ? snapshot.collectedAt : previous?.lastStartedAt ?? (snapshot.status === 'live' ? snapshot.collectedAt : null)
           snapshot.startTimeSource = newBroadcast || (!previous?.lastStartedAt && snapshot.lastStartedAt !== null) ? 'observed' : previous?.startTimeSource ?? null
         }
-        await this.options.store.recordAttemptAsync(current.id, attemptedAt, snapshot)
+        this.options.store.recordAttempt(current.id, attemptedAt, snapshot, { deferPersist: true })
       }
       this.failures.delete(key)
       this.nextAt.set(key, this.now() + (this.options.intervalMs ?? INTERVAL))
+      const favorite = !sameBroadcast && pastCooldown && recentEdge
+        && [...rooms].sort((left, right) => right.savedAt - left.savedAt).find(item => item.notify === true)
+      if (favorite) {
+        try { this.options.live?.({ id: favorite.id, platform: favorite.platform, name: result.nickname || favorite.label,
+          title: result.title, avatarUrl: result.avatarUrl, url: savedRoomTarget({ ...favorite, metadata: result }), at: observedAt }) }
+        catch { /* Notification failures do not invalidate a successful collection. */ }
+      }
     } catch {
       if (this.lifetime.signal.aborted) return
       const failures = (this.failures.get(key) ?? 0) + 1
       this.failures.set(key, failures)
       this.nextAt.set(key, this.now() + Math.min(300_000, INTERVAL * 2 ** Math.min(failures - 1, 3)))
-      for (const current of this.options.store.list().filter(item => this.key(item) === key)) {
-        try { await this.options.store.recordAttemptAsync(current.id, attemptedAt, current.metadata ? '更新失败，显示上次信息' : '暂未获取直播状态，可稍后刷新') }
+      for (const current of this.options.store.peek().filter(item => this.key(item) === key)) {
+        try { this.options.store.recordAttempt(current.id, attemptedAt, current.metadata ? '更新失败，显示上次信息' : '暂未获取直播状态，可稍后刷新', { deferPersist: true }) }
         catch { /* Persistence failures must not discard the in-memory last good snapshot. */ }
       }
     } finally {
@@ -136,44 +221,30 @@ export class SavedRoomsMonitor {
     }
   }
 
-  private nextDueDelayMs(): number | null {
-    const rooms = this.options.store.list().filter(room => room.platform !== 'direct')
-    if (!rooms.length) return null
+  private schedule(minDelay = 0): void {
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+    const gen = ++this.scheduleGen
+    if (this.lifetime.signal.aborted || this.options.enabled === false) return
+    const pollable = this.options.store.peek().filter(room => this.isAutoPollable(room))
+    if (!pollable.length) return
     const now = this.now()
     const interval = this.options.intervalMs ?? INTERVAL
-    let earliest = Infinity
-    for (const room of rooms) {
+    let earliestDue = Infinity
+    for (const room of pollable) {
       const key = this.key(room)
-      const due = this.nextAt.get(key) ?? (room.lastAttemptAt === undefined ? now : room.lastAttemptAt + interval)
-      if (due < earliest) earliest = due
+      if (this.flights.has(key)) continue
+      const dueAt = this.nextAt.get(key) ?? (room.lastAttemptAt === undefined ? 0 : room.lastAttemptAt + interval)
+      if (dueAt < earliestDue) earliestDue = dueAt
     }
-    if (!Number.isFinite(earliest)) return null
-    return Math.max(1_000, Math.min(interval, earliest - now))
-  }
-
-  private schedule(explicitDelay?: number): void {
-    if (this.lifetime.signal.aborted || this.options.enabled === false) return
-    if (this.autoRefreshInFlight) {
-      const requested = explicitDelay ?? 1_000
-      this.reschedulePending = this.reschedulePending === null ? requested : Math.min(this.reschedulePending, requested)
-      return
-    }
-    const delay = explicitDelay ?? this.nextDueDelayMs()
-    if (delay === null) {
-      if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
-      return
-    }
-    if (this.timer) clearTimeout(this.timer)
+    if (!Number.isFinite(earliestDue)) return
+    const delay = Math.max(minDelay, earliestDue - now)
     this.timer = setTimeout(() => {
       this.timer = undefined
-      if (this.lifetime.signal.aborted || this.autoRefreshInFlight) return
-      this.autoRefreshInFlight = true
-      this.reschedulePending = null
       void this.refresh(undefined, true).catch(() => undefined).finally(() => {
-        this.autoRefreshInFlight = false
-        const pending = this.reschedulePending
-        this.reschedulePending = null
-        this.schedule(pending ?? undefined)
+        if (this.scheduleGen === gen) this.schedule()
       })
     }, delay)
     this.timer.unref?.()

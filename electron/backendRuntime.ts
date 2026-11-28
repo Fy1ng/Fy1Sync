@@ -37,6 +37,7 @@ import type { Resolver } from '../server/safeFetch'
 import { DouyuReadCache } from '../server/douyu/readCache'
 import { SavedRoomsStore } from './savedRooms'
 import { SavedRoomsMonitor, type RoomMetadataCollector } from './savedRoomsMonitor'
+import type { SavedRoomLiveEvent } from './featureContracts'
 import { SavedRoomImages } from './savedRoomImages'
 import { createRoomMetadataCollector } from '../server/platforms/roomMetadata'
 import { DouyuGatewayCoordinator } from '../server/douyu/gatewayCoordinator'
@@ -73,6 +74,7 @@ export interface BackendRuntimeOptions {
   ffmpegPath: () => Promise<string>
   openExternal: (url: string) => Promise<void>
   notifyLive: (event: DouyuLiveNotification) => void
+  notifySavedRoomLive?: (event: SavedRoomLiveEvent) => void
   roomMetadataCollector?: RoomMetadataCollector
   roomMetadataEnabled?: boolean
   esportsResolve?: Resolver
@@ -97,8 +99,55 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   }
   const roomImages = new SavedRoomImages(options.userDataDir)
   let imagesPrunedAt = 0
+  let systemNoticeStore: PrivateJsonStore<{ version: 1; enabled: boolean }> | undefined
+  let savedRoomSystemNotice: boolean | null = null
+  try {
+    systemNoticeStore = new PrivateJsonStore<{ version: 1; enabled: boolean }>(options.userDataDir, 'rooms/notice-settings.json')
+    const raw = systemNoticeStore.load()
+    if (raw !== undefined) {
+      if (!raw || typeof raw !== 'object' || (raw as { version?: unknown }).version !== 1
+        || typeof (raw as { enabled?: unknown }).enabled !== 'boolean') throw new Error('Invalid notice settings')
+      savedRoomSystemNotice = (raw as { enabled: boolean }).enabled
+    }
+  } catch (error) {
+    const backup = systemNoticeStore?.quarantineCorrupt() ?? null
+    options.onDiagnostic?.('saved-room-notice-settings-recovered', error, { backup })
+  }
+  const pendingSystemNotices: SavedRoomLiveEvent[] = []
+  let pendingSystemNoticeTimer: ReturnType<typeof setTimeout> | undefined
+  const flushPendingSystemNotices = (enabled: boolean): void => {
+    if (pendingSystemNoticeTimer) {
+      clearTimeout(pendingSystemNoticeTimer)
+      pendingSystemNoticeTimer = undefined
+    }
+    const queued = pendingSystemNotices.splice(0)
+    if (enabled && !lifetime.signal.aborted) {
+      for (const event of queued) options.notifySavedRoomLive?.(event)
+    }
+  }
+  const openSavedRoomPanels = new Set<number>()
   const savedRoomsMonitor = new SavedRoomsMonitor({ store: savedRooms,
     collect: options.roomMetadataCollector ?? createRoomMetadataCollector({ ...options, resolveRoom: options.resolveRoom }), enabled: options.roomMetadataEnabled,
+    live: event => {
+      api.publish({ topic: 'saved-room-live', data: event })
+      if (savedRoomSystemNotice === true) {
+        options.notifySavedRoomLive?.(event)
+      } else if (savedRoomSystemNotice === null && options.notifySavedRoomLive) {
+        // Hold system notifications during cold start until the renderer syncs its saved preference.
+        if (pendingSystemNotices.length >= 4) pendingSystemNotices.shift()
+        pendingSystemNotices.push(event)
+        if (!pendingSystemNoticeTimer) {
+          pendingSystemNoticeTimer = setTimeout(() => {
+            pendingSystemNoticeTimer = undefined
+            if (savedRoomSystemNotice === null) {
+              savedRoomSystemNotice = true
+              flushPendingSystemNotices(true)
+            }
+          }, 3_000)
+          pendingSystemNoticeTimer.unref?.()
+        }
+      }
+    },
     changed: rooms => {
       api.publish({ topic: 'saved-rooms', data: { rooms } })
       if (Date.now() - imagesPrunedAt < 60_000) return
@@ -290,6 +339,24 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const operations: FeatureHandlers = {
     listSavedRooms: args => { noArgs(args); return savedRooms.list() },
     saveRoom: args => { const result = savedRooms.save(args); savedRoomsMonitor.changed(); return result },
+    setSavedRoomNotify: args => { const result = savedRooms.setNotify(args); savedRoomsMonitor.changed(); return result },
+    setSavedRoomSystemNotice: args => {
+      const value = fields(args, ['enabled'])
+      if (typeof value.enabled !== 'boolean') throw new FeatureApiError('invalid-arguments')
+      savedRoomSystemNotice = value.enabled
+      try { systemNoticeStore?.save({ version: 1, enabled: value.enabled }) } catch { /* Keep runtime choice even if disk write fails. */ }
+      flushPendingSystemNotices(value.enabled)
+      return { enabled: savedRoomSystemNotice }
+    },
+    setSavedRoomsPanelOpen: (args, context) => {
+      const value = fields(args, ['open'])
+      if (typeof value.open !== 'boolean') throw new FeatureApiError('invalid-arguments')
+      const key = context.senderId ?? 0
+      if (value.open) openSavedRoomPanels.add(key)
+      else openSavedRoomPanels.delete(key)
+      savedRoomsMonitor.setPanelOpen(openSavedRoomPanels.size > 0)
+      return { open: openSavedRoomPanels.size > 0 }
+    },
     removeSavedRoom: args => { const result = savedRooms.remove(args); savedRoomsMonitor.changed(); return result },
     refreshSavedRooms: args => {
       const value = args === undefined ? {} : fields(args, [], ['id'])
@@ -495,6 +562,8 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     },
     async dispose() {
       lifetime.abort()
+      if (pendingSystemNoticeTimer) { clearTimeout(pendingSystemNoticeTimer); pendingSystemNoticeTimer = undefined }
+      pendingSystemNotices.length = 0
       lottery.dispose()
       savedRoomsMonitor.dispose()
       await watch.dispose()

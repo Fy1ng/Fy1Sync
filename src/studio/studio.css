@@ -2599,9 +2599,12 @@ body,
 }
 
 .studio .framing-stage {
+  --framing-aspect: 16 / 9;
   position: relative;
-  aspect-ratio: 16 / 9;
+  width: min(100%, calc(60vh * var(--framing-aspect)));
   max-height: 60vh;
+  margin-inline: auto;
+  aspect-ratio: var(--framing-aspect);
   overflow: hidden;
   background: #000;
   border-radius: var(--r-sm);

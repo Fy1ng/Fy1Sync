@@ -10,7 +10,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { hasDirectOptions, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
-import { parseSourceInput, toDescriptor } from '../core/mediaSources'
+import { parseSourceInput, PLATFORM_LABEL, toDescriptor } from '../core/mediaSources'
 import { parseDouyinInput } from '../core/douyinInput'
 import { douyinDanmakuRoom, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
 import { SOURCE_ROLES, type MediaDescriptor, type PlatformId, type SourceRole } from '../core/types'
@@ -89,11 +89,7 @@ const TOOL_ERROR_CODES = new Set(['tool-missing', 'tool-invalid-path', 'tool-not
 
 export const ROLE_LABEL: Record<SourceRole, string> = { official: '画面', commentary: '解说' }
 
-export const PLATFORM_LABEL: Record<PlatformId, string> = {
-  youtube: 'YouTube', twitch: 'Twitch', douyu: '斗鱼', bilibili: '哔哩哔哩', huya: '虎牙', douyin: '抖音',
-  direct: '直链', file: '本地文件', test: '测试片源',
-}
-
+export { PLATFORM_LABEL } from '../core/mediaSources'
 export { douyinDanmakuRoom, parseDanmakuRoomInput, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
 
 /** What either side accepts: any side may play any source, so both say the same. */

@@ -11,13 +11,16 @@ import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } f
 import { contentRect, normalizeRoi, type Rect } from '../../core/imageOps'
 import type { RoiRect } from '../../core/profileSchema'
 
-type Handle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
+export type Handle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
 
-const HANDLES: Handle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
+/** Edges first, corners second so corner handles stay reachable on small boxes. */
+const HANDLES: Handle[] = ['n', 'e', 's', 'w', 'nw', 'ne', 'se', 'sw']
 
 /** Keyboard nudges: 1 px of picture, or 10 px with Shift held. */
 const NUDGE_PX = 1
 const NUDGE_PX_FAST = 10
+/** Rendered box threshold below which opposite 10x10 handles overlap. */
+const COLLAPSED_HANDLE_PX = 16
 
 interface DragState {
   mode: Handle | 'move'
@@ -108,7 +111,8 @@ export function RoiWindow({
     if (!drag) return
     const dx = (event.clientX - drag.startX) / drag.content.width
     const dy = (event.clientY - drag.startY) / drag.content.height
-    const next = applyDrag(drag.origin, drag.mode, dx, dy, minimum)
+    const mode = drag.mode === 'move' ? 'move' : resolveHandle(drag.mode, drag.origin, drag.content, dx, dy)
+    const next = applyDrag(drag.origin, mode, dx, dy, minimum)
     latestRef.current = next
     dirtyRef.current = true
     onChange(next)
@@ -140,10 +144,10 @@ export function RoiWindow({
     const dy = step / videoHeight
     const resize = event.altKey
     let next: RoiRect | null = null
-    if (event.key === 'ArrowLeft') next = resize ? { ...roi, w: roi.w - dx } : { ...roi, x: roi.x - dx }
-    else if (event.key === 'ArrowRight') next = resize ? { ...roi, w: roi.w + dx } : { ...roi, x: roi.x + dx }
-    else if (event.key === 'ArrowUp') next = resize ? { ...roi, h: roi.h - dy } : { ...roi, y: roi.y - dy }
-    else if (event.key === 'ArrowDown') next = resize ? { ...roi, h: roi.h + dy } : { ...roi, y: roi.y + dy }
+    if (event.key === 'ArrowLeft') next = resize ? resizeRoi(roi, -dx, 0, minimum) : { ...roi, x: roi.x - dx }
+    else if (event.key === 'ArrowRight') next = resize ? resizeRoi(roi, dx, 0, minimum) : { ...roi, x: roi.x + dx }
+    else if (event.key === 'ArrowUp') next = resize ? resizeRoi(roi, 0, -dy, minimum) : { ...roi, y: roi.y - dy }
+    else if (event.key === 'ArrowDown') next = resize ? resizeRoi(roi, 0, dy, minimum) : { ...roi, y: roi.y + dy }
     if (!next) return
     event.preventDefault()
     event.stopPropagation()
@@ -155,13 +159,27 @@ export function RoiWindow({
 
   if (box.width <= 0 || box.height <= 0) return null
 
+  const pixelLeft = box.x + roi.x * box.width
+  const pixelTop = box.y + roi.y * box.height
+  const pixelWidth = Math.max(2, roi.w * box.width)
+  const pixelHeight = Math.max(2, roi.h * box.height)
+  const rightGap = box.x + box.width - (pixelLeft + pixelWidth)
+  const bottomGap = box.y + box.height - (pixelTop + pixelHeight)
+
   const style: React.CSSProperties = {
-    left: `${box.x + roi.x * box.width}px`,
-    top: `${box.y + roi.y * box.height}px`,
-    width: `${Math.max(2, roi.w * box.width)}px`,
-    height: `${Math.max(2, roi.h * box.height)}px`,
+    left: `${pixelLeft}px`,
+    top: `${pixelTop}px`,
+    width: `${pixelWidth}px`,
+    height: `${pixelHeight}px`,
     ...(bodyDraggable ? {} : { cursor: 'crosshair' }),
   }
+
+  const sizePlacement: 'above' | 'below' | 'inside' = pixelTop >= 22
+    ? 'above'
+    : pixelHeight < 32 && bottomGap >= 22
+      ? 'below'
+      : 'inside'
+  const sizeAlign: 'start' | 'end' = box.x + box.width - pixelLeft < 72 && pixelLeft > 72 ? 'end' : 'start'
 
   const sizeText = unit === 'percent'
     ? `${Math.round(roi.w * 100)}%×${Math.round(roi.h * 100)}%`
@@ -172,6 +190,10 @@ export function RoiWindow({
     <div
       className={`roi-window${variant === 'mask' ? ' roi-window--mask' : ''}${selected ? ' is-selected' : ''}${readOnly ? ' is-readonly' : ''}`}
       data-field={label}
+      data-flush-w={pixelLeft < 5 ? 'true' : undefined}
+      data-flush-n={pixelTop < 5 ? 'true' : undefined}
+      data-flush-e={rightGap < 5 ? 'true' : undefined}
+      data-flush-s={bottomGap < 5 ? 'true' : undefined}
       aria-readonly={readOnly}
       style={style}
       role="group"
@@ -196,11 +218,36 @@ export function RoiWindow({
           onPointerCancel={endDrag}
         />
       ))}
-      <span className="roi-size">
+      <span className="roi-size" data-size-pos={sizePlacement} data-size-align={sizeAlign}>
         {label ? `${label} ` : ''}{sizeText}
       </span>
     </div>
   )
+}
+
+/**
+ * When a box is shrunk smaller than its handles, opposite handles stack over the same spot.
+ * Pick the side along the pointer's drag direction so a collapsed box can always be pulled open.
+ */
+export function resolveHandle(
+  mode: Handle,
+  origin: RoiRect,
+  content: Pick<Rect, 'width' | 'height'>,
+  dx: number,
+  dy: number,
+): Handle {
+  const collapsedX = content.width > 0 && origin.w * content.width < COLLAPSED_HANDLE_PX
+  const collapsedY = content.height > 0 && origin.h * content.height < COLLAPSED_HANDLE_PX
+  let horizontal: '' | 'w' | 'e' = mode.includes('w') ? 'w' : mode.includes('e') ? 'e' : ''
+  let vertical: '' | 'n' | 's' = mode.includes('n') ? 'n' : mode.includes('s') ? 's' : ''
+  if (collapsedX && dx !== 0 && (horizontal !== '' || collapsedY)) {
+    horizontal = dx > 0 ? 'e' : 'w'
+  }
+  if (collapsedY && dy !== 0 && (vertical !== '' || collapsedX)) {
+    vertical = dy > 0 ? 's' : 'n'
+  }
+  const combined = `${vertical}${horizontal}` as Handle
+  return HANDLES.includes(combined) ? combined : mode
 }
 
 /** Keep at least one picture pixel, including tiny high-resolution HUD regions. */
@@ -215,28 +262,30 @@ function clampRoi(roi: RoiRect, minimum: Pick<RoiRect, 'w' | 'h'>): RoiRect {
   })
 }
 
+const clamp = (value: number, low: number, high: number): number => Math.min(Math.max(value, low), Math.max(low, high))
+
+/** Grow or shrink from the right and bottom; the box stops at the picture's edge instead of sliding the other way. */
+export function resizeRoi(roi: RoiRect, dw: number, dh: number, minimum: Pick<RoiRect, 'w' | 'h'>): RoiRect {
+  return clampRoi({ ...roi, w: clamp(roi.w + dw, minimum.w, 1 - roi.x), h: clamp(roi.h + dh, minimum.h, 1 - roi.y) }, minimum)
+}
+
 /**
  * Apply a drag delta.
  *
- * Edge drags move the edge and compensate the origin, so the opposite edge stays put —
- * dragging the left handle right must not slide the whole box.
+ * Only the dragged edges move. Each stops at the picture's edge and one minimum short of the
+ * opposite edge, which stays put: pushing on against the picture's edge changes nothing.
  */
-function applyDrag(origin: RoiRect, mode: Handle | 'move', dx: number, dy: number, minimum: Pick<RoiRect, 'w' | 'h'>): RoiRect {
+export function applyDrag(origin: RoiRect, mode: Handle | 'move', dx: number, dy: number, minimum: Pick<RoiRect, 'w' | 'h'>): RoiRect {
   if (mode === 'move') {
     return clampRoi({ ...origin, x: origin.x + dx, y: origin.y + dy }, minimum)
   }
-  let { x, y, w, h } = origin
-  if (mode.includes('w')) {
-    const shift = Math.min(dx, w - minimum.w)
-    x += shift
-    w -= shift
-  }
-  if (mode.includes('e')) w += dx
-  if (mode.includes('n')) {
-    const shift = Math.min(dy, h - minimum.h)
-    y += shift
-    h -= shift
-  }
-  if (mode.includes('s')) h += dy
-  return clampRoi({ x, y, w, h }, minimum)
+  let left = origin.x
+  let top = origin.y
+  let right = origin.x + origin.w
+  let bottom = origin.y + origin.h
+  if (mode.includes('w')) left = clamp(left + dx, 0, right - minimum.w)
+  if (mode.includes('e')) right = clamp(right + dx, left + minimum.w, 1)
+  if (mode.includes('n')) top = clamp(top + dy, 0, bottom - minimum.h)
+  if (mode.includes('s')) bottom = clamp(bottom + dy, top + minimum.h, 1)
+  return clampRoi({ x: left, y: top, w: right - left, h: bottom - top }, minimum)
 }
