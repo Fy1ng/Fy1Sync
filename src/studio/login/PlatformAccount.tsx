@@ -3,7 +3,7 @@ import { apiClient } from '../../app/apiClient'
 import type { LoginStatus } from '../../../electron/login'
 import { useRemembered } from '../../app/remembered'
 import { refreshLoginStatus } from './status'
-import { AccountAvatar, BrowserImportButton } from './BrowserLoginImport'
+import { AccountAvatar, BrowserImportButton, ManualCookieImportButton } from './BrowserLoginImport'
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
 import { displayError } from '../../core/errorDetails'
 import { subscribeLoginStateChanged } from '../../core/loginEvents'
@@ -93,18 +93,26 @@ export function PlatformAccount({ platform }: { platform: 'bilibili' | 'huya' })
   return (
     <section className="group" aria-label={`${name}账号`}>
       <h3>{name}账号</h3>
-      <div className="row-split">
+      <div className="row-split account-row-split">
         <span className="account-identity">{account?.nickname && <AccountAvatar username={account.nickname} avatar={account.avatar} />}
           {loadError ? '登录状态读取失败' : status === null ? '正在检查登录状态' : account?.loggedIn ? '已登录' : '未登录'}
           {account?.nickname && <span className="muted"> - {account.nickname}</span>}
         </span>
-        <span className="row-end">
+        <span className="row-end account-row-actions">
+          <ManualCookieImportButton platform={platform} disabled={busy} />
           <BrowserImportButton platform={platform} disabled={busy} />
           {account?.cookieCount ? <InlineConfirm label="退出" confirmLabel="确认退出" disabled={busy} danger={false} onConfirm={() => act(true)} /> : null}
           <button type="button" className="btn-solid small" disabled={busy} onClick={() => void act(false)}>{account?.loggedIn ? '重新登录' : '登录'}</button>
         </span>
       </div>
-      <p className="muted">登录后需重新载入直播间，才能使用账号画质</p>
+      <p className="muted">
+        {platform === 'bilibili'
+          ? '登录后需重新载入直播间，才能使用账号画质；同时支持在哔哩哔哩直播间发送弹幕与表情'
+          : '登录后需重新载入直播间，才能使用账号画质'}
+      </p>
+      {platform === 'bilibili' && account?.loggedIn && account.canSend === false && account.missingCredentialFields?.includes('bili_jct') && (
+        <p className="muted" role="status">当前哔哩哔哩登录缺少发弹幕凭据（bili_jct），画质不受影响；如需发送弹幕请点击「重新登录」或导入包含 bili_jct 的完整 Cookie</p>
+      )}
       {message && <p className="muted" role="status">{message}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}

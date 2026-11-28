@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { messageCredentialStatus } from '../server/douyu/messageProtocol'
+import { bilibiliCredentialStatus } from '../src/core/bilibiliMessage'
 import { assertRegularPath, containedPath, LOGIN_COOKIES_DIR, MAX_COOKIE_PAYLOAD_BYTES, MAX_COOKIE_PLAINTEXT_BYTES, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 import { douyinCookieFingerprint } from '../server/douyin/signingMaterial'
 import type { CookiesSetDetails } from 'electron'
@@ -617,6 +618,18 @@ export class CookieStore {
       ...(loggedIn && loginSource ? { loginSource } : {}),
       expiresAt: loggedIn && expiries.length ? Math.min(...expiries) : null, hasSessionCookies: auth.some(cookie => cookie.expires === 0),
       ...(platform === 'douyu' ? messageCredentialStatus(platformHeader(cookies, new URL('https://www.douyu.com/'))) : {}),
+      ...(platform === 'bilibili' && loggedIn
+        ? (() => {
+            const status = bilibiliCredentialStatus(
+              platformHeader(cookies, new URL('https://api.live.bilibili.com/msg/send')),
+              platformHeader(cookies, new URL('https://api.bilibili.com/x/web-interface/nav')),
+            )
+            return {
+              canSend: status.canSend,
+              ...(status.missingCredentialFields ? { missingCredentialFields: status.missingCredentialFields } : {}),
+            }
+          })()
+        : {}),
       ...(identity ? { nickname: identity.username, ...(identity.avatar ? { avatar: identity.avatar } : {}) } : {}),
       // Douyu keeps the current display name in its own cookie; a recorded identity adds the avatar.
       ...(platform === 'douyu' && loggedIn ? douyuNickname(cookies) : {}) }

@@ -8,20 +8,31 @@ import type { LoginPlatform, LoginStatus } from '../../../electron/cookies'
 import { IMPORT_PLATFORMS, IMPORT_PLATFORM_NAMES, type BrowserImportAccount, type BrowserImportOutcome,
   type BrowserImportPreview, type BrowserImportProfile, type DouyuImportTarget } from '../../../electron/browserImportContracts'
 import type { DouyuAccountSummary } from '../../../server/douyu/types'
+import { ManualCookieImportDialog } from './ManualCookieImport'
 import './browserImport.css'
 
-function hasOfficialYoutubeLogin(status: LoginStatus | null | undefined): boolean {
+export function hasOfficialYoutubeLogin(status: LoginStatus | null | undefined): boolean {
   return Boolean(status?.youtube?.loggedIn && status.youtube.loginSource === 'official')
 }
 
-interface ImportRequest { id: string; platform?: LoginPlatform; accountId?: string }
-const ImportContext = createContext<{ open: (platform?: LoginPlatform, accountId?: string) => void } | null>(null)
+type ImportRequest =
+  | { mode: 'browser'; id: string; platform?: LoginPlatform; accountId?: string }
+  | { mode: 'manual'; id: string; platform: LoginPlatform; accountId?: string }
+
+const ImportContext = createContext<{
+  open: (platform?: LoginPlatform, accountId?: string) => void
+  openManual: (platform: LoginPlatform, accountId?: string) => void
+} | null>(null)
 
 export function BrowserLoginImportProvider({ children }: { children: React.ReactNode }): React.ReactNode {
   const [request, setRequest] = useState<ImportRequest | null>(null)
-  return <ImportContext.Provider value={{ open: (platform, accountId) => setRequest({ id: crypto.randomUUID(), platform, accountId }) }}>
+  return <ImportContext.Provider value={{
+    open: (platform, accountId) => setRequest({ mode: 'browser', id: crypto.randomUUID(), platform, accountId }),
+    openManual: (platform, accountId) => setRequest({ mode: 'manual', id: crypto.randomUUID(), platform, accountId }),
+  }}>
     {children}
-    {request && <BrowserImportDialog key={request.id} request={request} onClose={() => setRequest(null)} />}
+    {request?.mode === 'browser' && <BrowserImportDialog key={request.id} request={request} onClose={() => setRequest(null)} />}
+    {request?.mode === 'manual' && <ManualCookieImportDialog key={request.id} request={request} onClose={() => setRequest(null)} />}
   </ImportContext.Provider>
 }
 export function BrowserImportButton({ platform, accountId, disabled = false, batch = false }: {
@@ -34,6 +45,16 @@ export function BrowserImportButton({ platform, accountId, disabled = false, bat
     {batch ? '批量导入账号' : '从浏览器导入'}
   </button>
 }
+export function ManualCookieImportButton({ platform, accountId, disabled = false }: {
+  platform: LoginPlatform; accountId?: string; disabled?: boolean
+}): React.ReactNode {
+  const imports = useContext(ImportContext)
+  return <button type="button" className="btn-quiet small"
+    title="通过粘贴文本或选择本地 Cookie 文件手动导入账号"
+    disabled={disabled || !imports} onClick={() => imports?.openManual(platform, accountId)}>
+    导入 Cookie
+  </button>
+}
 export function AccountAvatar({ username, avatar }: { username: string; avatar?: string }): React.ReactNode {
   const [failed, setFailed] = useState(false)
   useEffect(() => setFailed(false), [avatar])
@@ -42,7 +63,7 @@ export function AccountAvatar({ username, avatar }: { username: string; avatar?:
   </span>
 }
 
-async function refreshAccounts(outcomes?: readonly BrowserImportOutcome[]): Promise<DouyuAccountSummary[] | null> {
+export async function refreshAccounts(outcomes?: readonly BrowserImportOutcome[]): Promise<DouyuAccountSummary[] | null> {
   const imported = outcomes?.filter(outcome => outcome.imported).map(outcome => outcome.platform) ?? []
   const [, result] = await Promise.all([refreshLoginStatus(), apiClient.listDouyuAccounts()])
   if (result.ok) remember('douyu:accounts', result.value)
@@ -50,7 +71,8 @@ async function refreshAccounts(outcomes?: readonly BrowserImportOutcome[]): Prom
   return result.ok ? result.value.accounts : null
 }
 
-function BrowserImportDialog({ request, onClose }: { request: ImportRequest; onClose: () => void }): React.ReactNode {
+function BrowserImportDialog({ request, onClose }: { request: Extract<ImportRequest, { mode: 'browser' }>; onClose: () => void }): React.ReactNode {
+  const imports = useContext(ImportContext)
   const [profiles, setProfiles] = useState<BrowserImportProfile[]>([])
   const [browserName, setBrowserName] = useState('')
   const [profileId, setProfileId] = useState('')
@@ -286,7 +308,14 @@ function BrowserImportDialog({ request, onClose }: { request: ImportRequest; onC
           {choices.map(profile => <option key={profile.id} value={profile.id}>{profile.name}{profile.isDefault ? '（默认）' : ''}</option>)}
         </select></label>
       </div>
-      {!supported && <p role="status">仅支持在 Windows 导入浏览器账号</p>}
+      {!supported && <div className="row-split account-row-split">
+        <p role="status">仅支持在 Windows 导入浏览器账号</p>
+        {request.platform && imports && (
+          <button type="button" className="btn-quiet small" onClick={() => imports.openManual(request.platform!, request.accountId)}>
+            改用手动导入 Cookie
+          </button>
+        )}
+      </div>}
       {supported && !profiles.length && phase !== 'loading' && <p role="status">未找到浏览器用户。打开 Edge、Chrome、Brave 等 Chromium 内核浏览器或 Firefox 后，请刷新浏览器列表。</p>}
       <div className="browser-import-toolbar">
         <button type="button" className="btn-quiet small" disabled={busy} onClick={() => void load()}>刷新浏览器列表</button>

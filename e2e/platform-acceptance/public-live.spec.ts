@@ -50,8 +50,10 @@ async function expectGuestStatus(page: Page, platform: typeof platforms[number][
   await expect(drawer).toBeVisible()
   await expect(drawer.getByRole('textbox', { name: '弹幕内容', exact: true })).toHaveCount(0)
   if (platform === '哔哩哔哩') {
-    await drawer.getByText('哔哩哔哩表情目录', { exact: true }).click()
-    await expect(drawer.getByRole('status').filter({ hasText: '请先登录哔哩哔哩' })).toBeVisible()
+    await expect(drawer.getByText('哔哩哔哩表情目录')).toHaveCount(0)
+    await drawer.getByRole('button', { name: '选择表情', exact: true }).click()
+    await expect(page.getByRole('dialog', { name: '哔哩哔哩表情选择器' }).getByRole('status').filter({ hasText: '请先登录哔哩哔哩' })).toBeVisible()
+    await page.keyboard.press('Escape')
   }
   if (platform === '抖音') {
     await expect(drawer.getByRole('textbox', { name: '抖音弹幕内容', exact: true })).toBeDisabled()

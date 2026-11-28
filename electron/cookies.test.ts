@@ -132,6 +132,34 @@ describe('private cookie storage', () => {
     expect(JSON.stringify(await manager.status())).not.toContain('fixture-auth')
   })
 
+  it('reports Bilibili send readiness separately from stream-quality login status', async () => {
+    const manager = store()
+    manager.write('bilibili', [
+      cookie({ domain: '.bilibili.com', name: 'SESSDATA', value: 'bili-sess-secret' }),
+      cookie({ domain: '.bilibili.com', name: 'DedeUserID', value: '42001' }),
+    ])
+    const withoutCsrf = await manager.status()
+    expect(withoutCsrf.bilibili).toMatchObject({
+      loggedIn: true,
+      canSend: false,
+      missingCredentialFields: ['bili_jct'],
+    })
+    expect(JSON.stringify(withoutCsrf)).not.toContain('bili-sess-secret')
+
+    manager.write('bilibili', [
+      cookie({ domain: '.bilibili.com', name: 'SESSDATA', value: 'bili-sess-secret' }),
+      cookie({ domain: '.bilibili.com', name: 'DedeUserID', value: '42001' }),
+      cookie({ domain: '.bilibili.com', name: 'bili_jct', value: 'bili-csrf-secret' }),
+    ])
+    const withCsrf = await manager.status()
+    expect(withCsrf.bilibili).toMatchObject({
+      loggedIn: true,
+      canSend: true,
+    })
+    expect(withCsrf.bilibili.missingCredentialFields).toBeUndefined()
+    expect(JSON.stringify(withCsrf)).not.toContain('bili-csrf-secret')
+  })
+
   it.each(['\nsecret', '\tsecret', '\0secret', 'a;b', 'a b'])('rejects unsafe cookie fields with a fixed error', value => {
     expect(() => store().write('youtube', [cookie({ value })])).toThrow('账号数据读写失败，未返回任何 cookie 数据')
     expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'))).toBe(false)
@@ -819,5 +847,38 @@ describe('display identity of a saved login', () => {
       cookie({ domain: '.bilibili.com', name: 'SESSDATA', value: 'plain-fallback' }),
     ])
     expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'bilibili.txt'), 'utf8')).toContain('plain-fallback')
+  })
+
+  it('detects cross-subdomain Bilibili credential mismatches and preserves bili_jct across >32KB accessory cookies', async () => {
+    const cookies = store()
+    // Cross-subdomain SESSDATA mismatch: api.bilibili.com sees account A, live sees account B.
+    cookies.write('bilibili', [
+      { domain: '.bilibili.com', path: '/', name: 'DedeUserID', value: '42', secure: true, session: true },
+      { domain: '.bilibili.com', path: '/', name: 'SESSDATA', value: 'live-sess-B', secure: true, httpOnly: true, session: true },
+      { domain: '.bilibili.com', path: '/', name: 'bili_jct', value: 'csrf-token', secure: true, session: true },
+      { domain: 'api.bilibili.com', hostOnly: true, path: '/', name: 'SESSDATA', value: 'nav-sess-A', secure: true, httpOnly: true, session: true },
+    ])
+    expect((await cookies.status()).bilibili).toMatchObject({
+      loggedIn: true,
+      canSend: false,
+      missingCredentialFields: ['SESSDATA'],
+    })
+
+    // >32KB accessory cookies must not cause false missing bili_jct.
+    const accessory: BrowserCookie[] = Array.from({ length: 16 }, (_, index) => ({
+      domain: '.bilibili.com',
+      path: '/',
+      name: `accessory_${index}`,
+      value: 'v'.repeat(2500),
+      secure: true,
+      session: true,
+    }))
+    cookies.write('bilibili', [
+      ...accessory,
+      { domain: '.bilibili.com', path: '/', name: 'DedeUserID', value: '42', secure: true, session: true },
+      { domain: '.bilibili.com', path: '/', name: 'SESSDATA', value: 'unified-sess', secure: true, httpOnly: true, session: true },
+      { domain: '.bilibili.com', path: '/', name: 'bili_jct', value: 'unified-csrf', secure: true, session: true },
+    ])
+    expect((await cookies.status()).bilibili).toMatchObject({ loggedIn: true, canSend: true })
   })
 })

@@ -2,6 +2,7 @@ import type { BrowserWindow, IpcMain, IpcMainInvokeEvent, WebContents } from 'el
 import type { DesktopService } from '../server/api'
 import { parseDouyuRoom } from '../server/platforms'
 import { danmakuRoom, isReadOnlyDanmakuRoom } from '../server/danmaku/types'
+import { bilibiliMessageRoom } from '../src/core/bilibiliMessage'
 import type { FeatureEvent } from './featureContracts'
 import { isAppDocument } from './security'
 import { invokeWindowMethod } from './windowControls'
@@ -38,6 +39,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
   let disposed = false
   let taskRoom: string | null = null
   let selectedRoom: string | null = null
+  let sendRoom: { entry: Subscription; controller: AbortController } | undefined
   const denied = () => ({ ok: false as const, code: 'forbidden', message: '仅允许已授权的本机应用窗口调用' })
   const cancelled = () => ({ ok: false as const, code: 'subscription-cancelled', message: '弹幕订阅已取消' })
   const validId = (id: unknown): id is string => typeof id === 'string' && /^[0-9]{1,12}$/.test(id)
@@ -73,6 +75,14 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
   const broadcast = (channel: string, event: FeatureEvent, payload: unknown) => {
     for (const owner of windows.values()) if (allowEvent(owner, event)) send(owner, channel, payload)
   }
+  const syncSendRoom = (disconnected: Subscription | null = null) => {
+    // Pending subscriptions supersede the previous room before canonical lookup finishes.
+    const entry = disposed ? undefined : [...subscriptions.values()].filter(value => value.owner.contents === contents).at(-1)
+    if (entry === sendRoom?.entry && entry !== disconnected) return
+    const previous = sendRoom
+    sendRoom = entry ? { entry, controller: new AbortController() } : undefined
+    previous?.controller.abort()
+  }
   const syncTaskRoom = () => {
     // Insertion order records subscription/activation intent even when lookups finish out of order.
     // Additional playback windows can observe other rooms without changing the main task context.
@@ -93,6 +103,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       subscriptions.delete(key)
       removed.push(entry)
     }
+    syncSendRoom()
     for (const entry of removed) safeRelease(entry.release)
     safeRelease(syncTaskRoom)
   }
@@ -143,21 +154,43 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     }
     const generation = owner.generation
     const current = () => sender(event) === owner && owner.generation === generation && allowMethod(owner, method, args)
-    if (method === 'sendDouyinMessage') {
+    if (method === 'sendDouyinMessage' || method === 'sendPlatformMessage') {
+      const isDouyin = method === 'sendDouyinMessage'
       const field = args && typeof args === 'object' && !Array.isArray(args)
         ? Object.getOwnPropertyDescriptor(args, 'room') : undefined
       const room = field && 'value' in field ? field.value : undefined
-      if (typeof room !== 'string' || !/^douyin:[1-9]\d{0,19}$/.test(room)) return { ok:false, code:'invalid-arguments', message:'抖音发送房间无效' }
-      const selected = [...subscriptions.entries()].filter(([,entry]) => entry.owner === owner).at(-1)
-      const canSend = () => current() && owner.contents === contents && allowRoom(owner, room)
-        && !!selected && subscriptions.get(selected[0]) === selected[1] && selected[1].room === room
-        && [...subscriptions.entries()].filter(([,entry]) => entry.owner === owner).at(-1)?.[0] === selected[0]
+      const validRoom = isDouyin
+        ? typeof room === 'string' && /^douyin:[1-9]\d{0,19}$/.test(room)
+        : bilibiliMessageRoom(room)
+      if (!validRoom) {
+        return { ok: false, code: 'invalid-arguments', message: isDouyin ? '抖音发送房间无效' : '发送房间参数无效' }
+      }
+      const selected = sendRoom
+      const canSend = () => !!selected && selected === sendRoom && selected.entry.owner === owner
+        && selected.entry.room === room && current() && allowRoom(owner, room)
         && service.relay.stateOf(room) === 'connected'
-      if (!canSend()) return { ok:false, code:'room-not-subscribed', message:'请先在当前窗口连接目标抖音房间' }
+      if (!selected || !canSend()) {
+        return {
+          ok: false,
+          code: 'room-not-subscribed',
+          message: isDouyin ? '请先在当前窗口连接目标抖音房间' : '请先在当前窗口连接目标直播间',
+        }
+      }
       try {
-        const result = await service.invoke(method, args, Object.freeze({ senderId:owner.contents.id, isCurrent:canSend }))
+        const result = await service.invoke(method, args, Object.freeze({
+          senderId: owner.contents.id, isCurrent: canSend, signal: selected.controller.signal,
+        }))
         return current() ? result : denied()
-      } catch (error) { return { ok:false, code:'internal-error', message:'抖音发送结果无法确认，请在官方房间核对。本次不会自动重发。', detail: diagnosticDetails(error) } }
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'internal-error',
+          message: isDouyin
+            ? '抖音发送结果无法确认，请在官方房间核对。本次不会自动重发。'
+            : '弹幕发送结果无法确认，请在官方直播间核对。本次不会自动重发。',
+          detail: diagnosticDetails(error),
+        }
+      }
     }
     if (method === 'reconnectDanmaku') {
       const field = args && typeof args === 'object' && !Array.isArray(args) && Reflect.ownKeys(args).length === 1
@@ -190,6 +223,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       }
       subscriptions.delete(selected[0])
       subscriptions.set(selected[0], selected[1])
+      syncSendRoom()
       try { syncTaskRoom() } catch (error) { return { ok: false, code: 'internal-error', message: '无法切换当前操作房间', detail: diagnosticDetails(error) } }
       return current() ? { ok: true, value: { room } } : denied()
     }
@@ -218,10 +252,12 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     // Reserve before awaiting identity, so cancellation and duplicate IDs cover pending work.
     const entry: Subscription = { owner, id: subscriptionId, room: null, release: () => {} }
     subscriptions.set(key, entry)
+    syncSendRoom()
     const generation = owner.generation
     const current = () => subscriptions.get(key) === entry && owner.generation === generation && sender(event) === owner
     const discard = () => {
       if (subscriptions.get(key) === entry) subscriptions.delete(key)
+      syncSendRoom()
       safeRelease(entry.release)
       safeRelease(syncTaskRoom)
     }
@@ -251,8 +287,16 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       if (!allowRoom(owner, canonical)) { discard(); return denied() }
       sendDanmaku(entry, canonical, 'state', { room: canonical, state: 'connecting' })
       const release = service.relay.subscribe(canonical, {
-        write: (event, data) => { if (current()) sendDanmaku(entry, canonical, event, data) },
-        close: () => { if (current()) sendDanmaku(entry, canonical, 'state', { room: canonical, state: 'closed' }) },
+        write: (event, data) => {
+          if (!current()) return
+          if (event === 'state' && sendRoom?.entry === entry && service.relay.stateOf(canonical) !== 'connected') syncSendRoom(entry)
+          sendDanmaku(entry, canonical, event, data)
+        },
+        close: () => {
+          if (!current()) return
+          if (sendRoom?.entry === entry) syncSendRoom(entry)
+          sendDanmaku(entry, canonical, 'state', { room: canonical, state: 'closed' })
+        },
       })
       if (!release) { discard(); return { ok: false, code: 'room-limit', message: '订阅房间数量超过限制' } }
       let released = false
@@ -273,6 +317,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     if (owner.contents !== contents && !options.allowRoom) return denied()
     const key = keyFor(owner, subscriptionId), entry = subscriptions.get(key)
     subscriptions.delete(key)
+    syncSendRoom()
     safeRelease(entry?.release)
     const room = entry?.room
     if (room) safeRelease(() => service.relay.closeIdleRoom(room))
@@ -284,6 +329,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     dispose() {
       if (disposed) return
       disposed = true
+      syncSendRoom()
       safeRelease(releaseBuffer)
       safeRelease(releaseDouyuAccounts)
       safeRelease(releaseDouyuTasks)

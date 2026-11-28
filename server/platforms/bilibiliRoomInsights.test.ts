@@ -3,6 +3,7 @@ import { BilibiliRoomMetrics, bilibiliWatchEvidenceStatus, summarizeBilibiliRoom
 import { parseBilibiliEmotePackages, readBilibiliEmoteCatalog } from './bilibiliEmotes'
 import { readBilibiliRoomIdentity } from './bilibiliWeb'
 import { parseBilibiliRoomEvent, type BilibiliChatMessage, type BilibiliCountSignal } from '../danmaku/bilibiliEvents'
+import { parseJsonPreservingUnsafeIntegers } from '../../src/core/bilibiliMetadata'
 import { bilibiliReplay, bilibiliReplayAt as checkedAt, bilibiliReplayRoom as canonical } from '../danmaku/bilibiliReplayFixture'
 import { safeFetch } from '../safeFetch'
 
@@ -54,6 +55,14 @@ it('uses native catalog labels and assets while leaving account send permission 
   ] }]
   const emotes = parseBilibiliEmotePackages(packages)[0]?.emotes
   expect(emotes).toEqual([{ id: '7', text: '[图]', url: 'https://i0.hdslb.com/bfs/emote/a.png', requiredMedalLevel: 5 }])
+  const typedPackages = parseBilibiliEmotePackages([
+    { pkg_name: '通用表情', pkg_type: 3, emoticons: [{ emoticon_id: 1, emoji: '[dog]', url: 'https://i0.hdslb.com/bfs/emote/dog.png', perm: 1 }] },
+    { pkg_name: '房间表情', pkg_type: 2, emoticons: [{ emoticon_id: 2, emoji: '点赞', url: 'https://i0.hdslb.com/bfs/emote/like.png', emoticon_unique: 'room_123_2', perm: 0, unlock_need_level: 3 }] },
+  ])
+  expect(typedPackages).toEqual([
+    { name: '通用表情', pkgType: 3, emotes: [{ id: '1', text: '[dog]', url: 'https://i0.hdslb.com/bfs/emote/dog.png', requiredMedalLevel: undefined, unlocked: true }] },
+    { name: '房间表情', pkgType: 2, emotes: [{ id: '2', text: '点赞', url: 'https://i0.hdslb.com/bfs/emote/like.png', requiredMedalLevel: 3, unique: 'room_123_2', unlocked: false }] },
+  ])
   respond({ code: 0, data: { data: packages } })
   await expect(readBilibiliEmoteCatalog(canonical, 'test-slot', async () => 'fixture=1')).resolves.toMatchObject({
     sendPermission: 'unverified', accountRef: 'test-slot', room: canonical, packages: [{ name: '目录', emotes }],
@@ -63,4 +72,16 @@ it('uses native catalog labels and assets while leaving account send permission 
   const signal = AbortSignal.abort()
   await expect(readBilibiliEmoteCatalog(canonical, 'test-slot', async () => '', signal)).rejects.toMatchObject({ name: 'AbortError' })
   expect(safeFetch).toHaveBeenCalledTimes(2)
+})
+
+it('preserves 64-bit Bilibili UIDs above Number.MAX_SAFE_INTEGER in DANMU_MSG JSON and nested extra JSON', () => {
+  const bigUid = '349312345678901234'
+  const rawJson = `{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1700000000000,0,0,"",0,0,0,"",0,{},{},{"extra":"{\\"id_str\\":\\"dmid_64\\",\\"user\\":{\\"uid\\":${bigUid}}}"}],"精准大号弹幕",[${bigUid},"大号观众",0],[]]}`
+  const parsed = parseBilibiliRoomEvent(parseJsonPreservingUnsafeIntegers(rawJson), canonical, checkedAt) as BilibiliChatMessage
+  expect(parsed).toMatchObject({
+    bilibiliUid: bigUid,
+    bilibiliDmid: 'dmid_64',
+    text: '精准大号弹幕',
+    username: '大号观众',
+  })
 })

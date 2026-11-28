@@ -67,6 +67,10 @@ export class ApiClient {
   getDecoderPreferences() { return this.request('getDecoderPreferences', undefined) }
   getDouyinSendState(refresh = false) { return this.request('getDouyinSendState', refresh ? { refresh: true } : undefined) }
   sendDouyinMessage(input: DesktopMethods['sendDouyinMessage']['args']) { return this.request('sendDouyinMessage', input) }
+  getPlatformSendState(room: string, refresh = false) {
+    return this.request('getPlatformSendState', refresh ? { room, refresh: true } : { room })
+  }
+  sendPlatformMessage(input: DesktopMethods['sendPlatformMessage']['args']) { return this.request('sendPlatformMessage', input) }
   feature<K extends FeatureMethod>(method: K, args: FeatureMethods[K]['args']) { return this.request(method, args) }
   subscribeFeatures(listener: (event: FeatureEvent) => void): () => void {
     try { return this.bridge().subscribeFeatures?.(listener) ?? (() => {}) } catch { return () => {} }
@@ -107,6 +111,7 @@ export class ApiClient {
   loginStatus() { return this.request('loginStatus', undefined) }
   listBrowserImportProfiles() { return this.request('listBrowserImportProfiles', undefined) }
   previewBrowserLogins(input: BrowserImportMethods['previewBrowserLogins']['args']) { return this.request('previewBrowserLogins', input) }
+  previewManualCookies(input: BrowserImportMethods['previewManualCookies']['args']) { return this.request('previewManualCookies', input) }
   closeImportBrowser(input: BrowserImportMethods['closeImportBrowser']['args']) { return this.request('closeImportBrowser', input) }
   async importBrowserLogins(input: BrowserImportMethods['importBrowserLogins']['args']) {
     const result = await this.request('importBrowserLogins', input)

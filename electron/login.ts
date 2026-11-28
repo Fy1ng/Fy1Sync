@@ -625,6 +625,8 @@ export class LoginManager {
     if (!isLoginPlatform(platform) || this.disposed || signal?.aborted) return Promise.reject(new LoginError('login-cancelled'))
     if (this.loginInProgress(platform)) return Promise.reject(new LoginError('login-busy'))
     if (!hasAuthenticationCookies(cookies, platform, this.options.now?.())) return Promise.reject(new LoginError('login-incomplete'))
+    const safeIdentity = validAccountIdentity(identity)
+    if (!safeIdentity) return Promise.reject(new LoginError('cookie-storage-failed', platform))
     this.identityRetryAt.set(platform, Infinity)
     const revision = ++this.revisions[platform]
     const controller = new AbortController()
@@ -633,7 +635,7 @@ export class LoginManager {
     const current = () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform]
     const promise = (async () => {
       try {
-        const result = await this.store.writeAsync(platform, cookies, controller.signal, current, identity, 'browser-import')
+        const result = await this.store.writeAsync(platform, cookies, controller.signal, current, safeIdentity, 'browser-import')
         if (platform === 'douyin' && this.options.douyinSigning) {
           this.signingBlocked = true
           this.signingProblem = undefined
@@ -642,7 +644,7 @@ export class LoginManager {
           catch { cleared = false; this.signingProblem = 'douyin-signing-store-failed' }
           if (cleared && douyinSigning) {
             try {
-              if (!identity.uid || douyinSigning.accountUid !== identity.uid
+              if (!safeIdentity.uid || douyinSigning.accountUid !== safeIdentity.uid
                 || douyinSigning.cookieFingerprint !== douyinBrowserCookieFingerprint(cookies, this.options.now?.())) {
                 this.signingProblem = 'douyin-signing-material-missing'
               } else {

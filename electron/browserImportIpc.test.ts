@@ -28,6 +28,17 @@ describe('browser import IPC ownership', () => {
     expect(await invoke(event, 'closeImportBrowser', { requestId: 'c'.repeat(32), profileId: 'e'.repeat(32) }))
       .toMatchObject({ ok: false, code: 'browser-import-close-failed' })
     expect(await invoke(event, 'importBrowserLogins', { cookies: 'arbitrary' })).toMatchObject({ ok: false, code: 'browser-import-invalid-request' })
+    expect(await invoke({ ...event, senderFrame: { url: 'app://app/' } }, 'previewManualCookies', {
+      requestId: 'd'.repeat(32), platform: 'bilibili', rawText: 'DedeUserID=42; SESSDATA=secret',
+    })).toMatchObject({ ok: false, code: 'forbidden' })
+    expect(await invoke(event, 'previewManualCookies', {
+      requestId: 'd'.repeat(32), platform: 'bilibili', rawText: 'not-valid-cookie-secret',
+    })).toMatchObject({ ok: false, code: 'manual-cookie-invalid-format' })
+    const manualSuccess = await invoke(event, 'previewManualCookies', {
+      requestId: 'e'.repeat(32), platform: 'bilibili', rawText: 'DedeUserID=42; SESSDATA=ipc-secret-token',
+    })
+    expect(manualSuccess).toMatchObject({ ok: true, value: { id: 'e'.repeat(32), platform: 'bilibili', format: 'header' } })
+    expect(JSON.stringify(manualSuccess)).not.toContain('ipc-secret-token')
     release(); expect(ipc.removeHandler).toHaveBeenCalledWith('stream-syncer:browser-import-invoke'); service.dispose()
   })
 })

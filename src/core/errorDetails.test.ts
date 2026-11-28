@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { displayError, errorDetails, ERROR_DETAIL_LIMITS, hasAdditionalErrorDetails } from './errorDetails'
+import { displayError, errorDetails, ERROR_DETAIL_LIMITS, hasAdditionalErrorDetails, isBasicSelfExplanatoryError } from './errorDetails'
 
 describe('local error details', () => {
   it('retains the original exception, network code and cause beside a public summary', () => {
@@ -30,15 +30,18 @@ describe('local error details', () => {
   it('redacts platform credentials and native JSON input previews in renderer errors', () => {
     const detail = errorDetails({
       SESSDATA: 'session-value',
+      bili_jct: 'bili-csrf-value',
+      acf_stk: 'douyu-stk-value',
+      sid_tt: 'douyin-sidtt-value',
       LOGIN_INFO: 'youtube-login-value',
       __Secure_1PSIDTS: 'ignored',
       '__Secure-1PSIDTS': 'youtube-psidts-value',
       privateKey: 'key-value',
-      message: 'SESSDATA=inline-session; PRIVATE_COOKIE=inline-cookie; SAPISID=inline-auth; LOGIN_INFO=inline-login; SIDCC=inline-sidcc; __Secure-1PSIDTS=inline-psidts',
+      message: 'SESSDATA=inline-session; bili_jct=inline-bili-csrf; acf_stk=inline-douyu-stk; sid_tt=inline-sidtt; PRIVATE_COOKIE=inline-cookie; SAPISID=inline-auth; LOGIN_INFO=inline-login; SIDCC=inline-sidcc; __Secure-1PSIDTS=inline-psidts',
       cause: new SyntaxError('Unexpected token \'P\', "PRIVATE secret response" is not valid JSON'),
     })
     const serialized = JSON.stringify(detail)
-    for (const value of ['session-value', 'youtube-login-value', 'youtube-psidts-value', 'key-value', 'inline-session', 'inline-cookie', 'inline-auth', 'inline-login', 'inline-sidcc', 'inline-psidts', 'PRIVATE secret']) {
+    for (const value of ['session-value', 'bili-csrf-value', 'douyu-stk-value', 'douyin-sidtt-value', 'youtube-login-value', 'youtube-psidts-value', 'key-value', 'inline-session', 'inline-bili-csrf', 'inline-douyu-stk', 'inline-sidtt', 'inline-cookie', 'inline-auth', 'inline-login', 'inline-sidcc', 'inline-psidts', 'PRIVATE secret']) {
       expect(serialized).not.toContain(value)
     }
     expect(serialized).toContain('SyntaxError')
@@ -101,5 +104,14 @@ describe('local error details', () => {
     expect(serialized).toContain('chat.example.com/ws')
     expect(serialized).toContain('OAuth [redacted]')
     expect(serialized).toContain('[user]')
+  })
+
+  it.each([
+    'manual-cookie-too-large',
+    'manual-cookie-invalid-format',
+    'manual-cookie-missing-auth',
+    'manual-cookie-expired',
+  ])('treats manual cookie validation error %s as self-explanatory', (code) => {
+    expect(isBasicSelfExplanatoryError({ ok: false, code, message: '手动导入提示' })).toBe(true)
   })
 })

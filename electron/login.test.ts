@@ -860,12 +860,21 @@ describe('nickname and avatar of in-app logins', () => {
     await manager.dispose()
   })
 
-  it('keeps the identity that a browser import verified', async () => {
+  it('keeps verified import identities and rejects malformed identity fields before replacing cookies', async () => {
     const identify = vi.fn(async () => ({ username: '不应覆盖' }))
     const { manager } = identified(identify)
     await manager.importCookies('bilibili', ticket('bilibili'), { username: '导入的昵称', uid: '42' })
     expect((await manager.loginStatus()).bilibili.nickname).toBe('导入的昵称')
     expect(identify).not.toHaveBeenCalled()
+
+    await manager.importCookies('huya', ticket('huya', 'original-ticket'), { username: '原账号' })
+    await expect(manager.importCookies('huya', ticket('huya', 'replacement-ticket'), {
+      username: '新账号',
+      uid: 'bad:uid/with-colon',
+      avatar: 'https://example.invalid/not-a-data-png.png',
+    })).rejects.toMatchObject({ code: 'cookie-storage-failed' })
+    expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, nickname: '原账号' })
+    expect(await manager.cookieHeader('huya')).toContain('original-ticket')
     await manager.dispose()
   })
 })

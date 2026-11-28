@@ -32,6 +32,7 @@ export interface BilibiliGift {
 
 export interface BilibiliMetadata {
   bilibiliUid?: string
+  bilibiliDmid?: string
   emotes?: BilibiliEmote[]
   bilibiliEmoteKind?: 'inline' | 'image'
   superChat?: BilibiliSuperChat
@@ -47,6 +48,29 @@ export function bilibiliRoomNumber(raw: unknown): string | undefined {
 export function bilibiliId(raw: unknown): string | undefined {
   const value = typeof raw === 'string' ? raw : Number.isSafeInteger(raw) ? String(raw) : ''
   return /^[1-9]\d{0,19}$/.test(value) ? value : undefined
+}
+
+type JsonReviverContext = { source?: string }
+
+/**
+ * Parse JSON while preserving integers outside `Number.MAX_SAFE_INTEGER` (such as 64-bit Bilibili UIDs)
+ * as exact decimal strings before IEEE-754 rounding discards low digits.
+ */
+export function parseJsonPreservingUnsafeIntegers(rawText: string): unknown {
+  return (JSON.parse as (text: string, reviver: (key: string, value: unknown, context?: JsonReviverContext) => unknown) => unknown)(
+    rawText,
+    (_key, value, context) => {
+      if (
+        typeof value === 'number'
+        && !Number.isSafeInteger(value)
+        && typeof context?.source === 'string'
+        && /^-?\d{16,20}$/.test(context.source)
+      ) {
+        return context.source
+      }
+      return value
+    },
+  )
 }
 
 export function bilibiliCount(value: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined {
@@ -99,6 +123,8 @@ export function copyBilibiliMetadata(raw: BilibiliMetadata): BilibiliMetadata {
   const result: BilibiliMetadata = {}
   const uid = bilibiliId(raw.bilibiliUid)
   if (uid) result.bilibiliUid = uid
+  const dmid = bilibiliText(raw.bilibiliDmid, 80)?.trim()
+  if (dmid && /^[A-Za-z0-9_-]{1,80}$/.test(dmid)) result.bilibiliDmid = dmid
   if (Array.isArray(raw.emotes)) {
     const emotes = raw.emotes.slice(0, 32).flatMap(emote => {
       const url = bilibiliImageUrl(emote?.url)

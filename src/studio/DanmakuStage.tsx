@@ -21,6 +21,8 @@ import { AREA_FRACTION } from '../core/danmakuLanes'
 import { danmakuLaneHeight } from '../core/danmakuProcessing'
 import type { DanmakuMessage } from '../core/danmakuTimeline'
 import { useComposer } from './composer'
+import { usePlatformComposer } from './platformComposerContext'
+import { bilibiliReplyTargetFor, canRepeatBilibiliMessage } from './platformChatSupport'
 import { useDanmakuActions } from './danmakuActions'
 import { ScrollingLayer, type LayerEntry, type LayerItem } from './danmakuLayer'
 import { isReadOnlyDanmakuPlatform, isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
@@ -49,6 +51,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   const snapshot = useSessionSnapshot()
   const { danmaku } = snapshot.settings
   const composer = useComposer()
+  const platformComposer = usePlatformComposer()
   const actions = useDanmakuActions()
   const [note, setNote] = useState<string | DisplayError | null>(null)
   const noteRevision = useRef(0)
@@ -129,14 +132,32 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   useEffect(() => { layerRef.current?.setLayout(layoutFor(), performance.now()) },
     [danmaku.fontSize, danmaku.area, danmaku.maxLines, danmaku.speed, snapshot.danmakuPreferences.verticalGapPx, layoutFor])
 
-  // "合并计数" raises the count of a message already on screen; follow it there.
+  // "合并计数" raises the count of a message already on screen; follow it there, and upgrade optimistic Bilibili echoes.
   useEffect(() => session.subscribeChat(() => {
     const onScreen = new Map<string, ActiveItem>()
-    for (const item of layerRef.current?.items ?? []) if (item.data.duplicateGroupId) onScreen.set(item.data.duplicateGroupId, item)
-    if (onScreen.size === 0) return
+    const onScreenBilibili = new Map<string, ActiveItem>()
+    for (const item of layerRef.current?.items ?? []) {
+      if (item.data.duplicateGroupId) onScreen.set(item.data.duplicateGroupId, item)
+      if (item.data.platform === 'bilibili' && item.data.bilibiliDmid) onScreenBilibili.set(item.data.bilibiliDmid, item)
+    }
+    if (onScreen.size === 0 && onScreenBilibili.size === 0) return
     const history = session.chatHistory()
     for (let i = history.length - 1, seen = 0; i >= 0 && seen < 300; i--, seen++) {
       const latest = history[i]!
+      const biliItem = latest.bilibiliDmid ? onScreenBilibili.get(latest.bilibiliDmid) : undefined
+      if (biliItem && biliItem.data !== latest) {
+        const hadEmotes = biliItem.data.emotes?.length ?? 0
+        const nextEmotes = latest.emotes?.length ?? 0
+        biliItem.data = latest
+        if (nextEmotes > hadEmotes) {
+          const existingBadge = biliItem.node.querySelector('.danmaku-count')
+          biliItem.node.replaceChildren()
+          fillBilibiliMessage(biliItem.node, latest.text, latest)
+          if (existingBadge) biliItem.node.appendChild(existingBadge)
+          layerRef.current?.refit(biliItem)
+        }
+        onScreenBilibili.delete(latest.bilibiliDmid!)
+      }
       const item = latest.duplicateGroupId ? onScreen.get(latest.duplicateGroupId) : undefined
       if (!item || item.data.duplicateCount === latest.duplicateCount) continue
       item.data = latest
@@ -241,6 +262,9 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   const readOnly = isReadOnlyDanmakuPlatform(message?.platform) || isReadOnlyDanmakuRoom(snapshot.danmaku.room)
   const writes = snapshot.settings.douyuWrites
   const repeatProblem = message ? composer.repeatProblem(message.text) : null
+  const canBilibiliRepeat = Boolean(platformComposer && canRepeatBilibiliMessage(snapshot.danmaku.room, message))
+  const bilibiliRepeatProblem = canBilibiliRepeat && message && platformComposer ? platformComposer.repeatProblem(message.text) : null
+  const bilibiliReply = platformComposer ? bilibiliReplyTargetFor(snapshot.danmaku.room, message) : null
   const uid = message?.sender?.uid
 
   return (
@@ -257,6 +281,10 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
           {writes && !readOnly && repeatProblem && composer.repeatErrorDetail(message.text) && <ErrorDetailsButton error={composer.repeatErrorDetail(message.text)} />}
           {writes && !readOnly && <button type="button" disabled={!composer.canEdit} title={composer.canEdit ? `回复 ${message.user}` : '连接弹幕并登录斗鱼后可回复'}
             onClick={() => { composer.reply(message.user); onReply(); release() }}>回复</button>}
+          {canBilibiliRepeat && platformComposer && <button type="button" disabled={!!bilibiliRepeatProblem} title={bilibiliRepeatProblem ?? '发送相同内容'}
+            onClick={() => { void platformComposer.repeat(message.text); release() }}>+1</button>}
+          {platformComposer && bilibiliReply && <button type="button" disabled={!platformComposer.canEdit} title={platformComposer.canEdit ? `回复 ${message.user}` : '连接弹幕并登录哔哩哔哩后可回复'}
+            onClick={() => { platformComposer.startReply(bilibiliReply); onReply(); release() }}>回复</button>}
           {!readOnly && <button type="button" title="收藏到本机"
             onClick={() => { const mine = ++noteRevision.current; const item = menu.item; void actions.favorite(message).then(note => { if (mine === noteRevision.current && menuRef.current?.item === item) setNote(note) }) }}>收藏</button>}
           <button type="button" title="复制弹幕内容" disabled={actions.copying}

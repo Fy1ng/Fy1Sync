@@ -207,6 +207,40 @@ describe('safeFetch with ordered system proxy candidates', () => {
     expect(resolve).not.toHaveBeenCalled()
   })
 
+  it.each(['DIRECT', 'HTTP', 'SOCKS5'] as const)('marks a POST body written over %s even when the response is lost', async route => {
+    const onRequestBodySent = vi.fn()
+    const received = vi.fn()
+    const target = await listen(createHttpServer(request => {
+      let body = ''
+      request.on('data', chunk => { body += String(chunk) })
+      request.on('end', () => { received(body); request.socket.destroy() })
+    }))
+    const pac = route === 'DIRECT' ? route : route === 'HTTP' ? (await httpProxy(target.port)).pac : (await socksProxy(target.port)).pac
+    await expect(safeFetch(`http://fixture.invalid:${target.port}/`, policy, {
+      ...system(pac), resolve: async () => ['127.0.0.1'], method: 'POST', body: 'fixture-once', onRequestBodySent,
+    })).rejects.toThrow()
+    expect(received).toHaveBeenCalledExactlyOnceWith('fixture-once')
+    expect(onRequestBodySent).toHaveBeenCalledOnce()
+  })
+
+  it('aborts a stalled proxy handshake before the POST is written', async () => {
+    const onRequestBodySent = vi.fn()
+    const received = vi.fn()
+    const target = await listen(createHttpServer((_request, response) => { received(); response.end() }))
+    const proxy = await httpProxy(target.port, 'stall')
+    const controller = new AbortController()
+    const pending = safeFetch(`http://fixture.invalid:${target.port}/`, policy, {
+      ...system(proxy.pac), method: 'POST', body: 'fixture-cancelled', signal: controller.signal, onRequestBodySent,
+    })
+    const aborted = expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.waitFor(() => expect(proxy.requests).toHaveLength(1))
+    controller.abort()
+    await aborted
+    expect(onRequestBodySent).not.toHaveBeenCalled()
+    expect(received).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(proxy.sockets.size).toBe(0))
+  })
+
   it('bounds a stalled CONNECT handshake without silently trying DIRECT', async () => {
     const received = vi.fn()
     const target = await listen(createHttpServer((_request, response) => { received(); response.end('must-not-bypass') }))

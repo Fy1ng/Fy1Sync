@@ -56,11 +56,13 @@ import { PrivateJsonStore } from './privateJsonStore'
 import { DouyuActions } from '../server/douyu/actions'
 import { DouyuMessageSender, NativeMessageSocket } from '../server/douyu/messageSender'
 import { DouyinMessageSender } from '../server/douyin/messageSender'
+import { BilibiliMessageSender } from '../server/bilibili/messageSender'
 import { douyinBrowserUserAgent } from '../server/douyin/httpContext'
 import { DouyinSigningStore } from './douyinSigningStore'
 import { DouyinHttpLogin } from '../server/douyin/httpLogin'
 import { DouyinHttpLoginFixtures } from './douyinHttpLoginFixtures'
 import { DouyinMessageFixtures, type DouyinSendFixtureScenario } from './douyinMessageFixtures'
+import { BilibiliMessageFixtures, type BilibiliSendFixtureScenario } from './bilibiliMessageFixtures'
 import { DouyuGatewayCoordinator } from '../server/douyu/gatewayCoordinator'
 import { DouyuLotteryReader } from '../server/douyu/douyuLottery'
 import { registerPlatformRoomFeatures } from './platformRoomFeatures'
@@ -418,12 +420,21 @@ async function start(): Promise<void> {
   const logins = createLogin(userDataDir)
   const browserImportFixtures = !app.isPackaged && offlineE2e ? new BrowserImportFixtures() : null
   const douyinSendFixture = !app.isPackaged && offlineE2e ? new DouyinMessageFixtures() : null
+  const bilibiliSendFixture = !app.isPackaged && offlineE2e ? new BilibiliMessageFixtures() : null
   const douyinMessages = new DouyinMessageSender({ proxy, cookieHeader:url => douyinSendFixture?.enabled && !douyinSendFixture.usesStoredLogin ? douyinSendFixture.header(url) : logins.cookieHeader('douyin',url),
     userAgent:douyinBrowserUserAgent(app.userAgentFallback),
     isLoginBusy:() => logins.loginInProgress('douyin'),
     signingMaterial:(header,signal,accountUid) => logins.douyinSigningMaterial(header,signal,accountUid),
     network:() => network.context('douyin'),
     ...(douyinSendFixture ? { syntheticProtocol:true,fetchImpl:douyinSendFixture.request, resolve:async () => ['93.184.216.34'] } : {}),
+  })
+  const bilibiliMessages = new BilibiliMessageSender({
+    proxy,
+    cookieHeader: url => bilibiliSendFixture?.enabled ? bilibiliSendFixture.header(url) : logins.cookieHeader('bilibili', url),
+    userAgent: douyinBrowserUserAgent(app.userAgentFallback),
+    isLoginBusy: () => logins.loginInProgress('bilibili'),
+    network: () => network.context('bilibili'),
+    ...(bilibiliSendFixture ? { fetchImpl: bilibiliSendFixture.request, resolve: async () => ['93.184.216.34'] } : {}),
   })
   const nativeFetch = globalThis.fetch
   if (offlineE2e) {
@@ -537,6 +548,7 @@ async function start(): Promise<void> {
   let bilibiliLoginGeneration = 0
   const refreshBilibili = () => {
     bilibiliLoginGeneration++
+    bilibiliMessages.invalidate()
     platformRooms?.invalidateBilibili()
     relay.refreshPlatform('bilibili')
   }
@@ -588,6 +600,7 @@ async function start(): Promise<void> {
         return { accountId }
       }
       if (platform === 'douyin') douyinMessages.invalidate()
+      if (platform === 'bilibili') bilibiliMessages.invalidate()
       try {
         const result = await logins.importCookies(platform, cookies, identity, signal, options?.douyinSigning)
         return result.signingReady === undefined ? {} : { signingReady: result.signingReady }
@@ -711,8 +724,13 @@ async function start(): Promise<void> {
   } },
     bilibili: {
       cookieHeader: bilibiliCookieHeader,
-      createSocket: url => createNetworkSocket(url, 'bilibili', { network: network.context('bilibili') }),
-      ...(offlineE2e ? { resolveRoom: async () => { throw new Error('默认离线测试禁止真实哔哩哔哩弹幕查询') } } : {}),
+      createSocket: url => bilibiliSendFixture?.enabled ? bilibiliSendFixture.socket() : createNetworkSocket(url, 'bilibili', { network: network.context('bilibili') }),
+      ...(offlineE2e ? {
+        resolveRoom: async room => {
+          if (bilibiliSendFixture?.enabled) return bilibiliSendFixture.danmakuRoom(room)
+          throw new Error('默认离线测试禁止真实哔哩哔哩弹幕查询')
+        },
+      } : {}),
     },
     douyin: {
       resolveRoom: async webRoom => {
@@ -933,7 +951,7 @@ async function start(): Promise<void> {
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
     registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks, douyuRenewal,
-    features, douyinMessages,
+    features, douyinMessages, bilibiliMessages,
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsAppPermission(permission, {
@@ -1066,6 +1084,7 @@ async function start(): Promise<void> {
     onWindowReleased: id => { backend?.watch.releaseSender(id); platformRooms?.releaseSender(id) },
     onMainRoomChanged: room => platformRooms?.select(room),
     resolveBilibiliRoom: async room => {
+      if (bilibiliSendFixture?.enabled) return bilibiliSendFixture.resolveRoomNumber(room)
       if (offlineE2e) throw new Error('默认离线测试禁止真实哔哩哔哩房间查询')
       return (await readBilibiliRoomIdentity(room)).room
     },
@@ -1095,6 +1114,18 @@ async function start(): Promise<void> {
     getDouyinSendFixture() {
       if (!douyinSendFixture) throw new Error('Douyin send fixture is offline-only')
       return douyinSendFixture.snapshot()
+    },
+    setBilibiliSendFixture(scenario: BilibiliSendFixtureScenario = 'accepted') {
+      if (!bilibiliSendFixture) throw new Error('Bilibili send fixture is offline-only')
+      bilibiliMessages.invalidate(); bilibiliSendFixture.enable(scenario)
+    },
+    getBilibiliSendFixture() {
+      if (!bilibiliSendFixture) throw new Error('Bilibili send fixture is offline-only')
+      return bilibiliSendFixture.snapshot()
+    },
+    emitBilibiliFixtureDanmaku(input: { uid: string; username: string; text: string; dmid: string; wholeImage?: boolean }) {
+      if (!bilibiliSendFixture) throw new Error('Bilibili send fixture is offline-only')
+      return bilibiliSendFixture.emitDanmu(input)
     },
     setSavedRoomFixture(input: string, value: SavedRoomMetadata | null) {
       if (!offlineE2e || app.isPackaged || typeof input !== 'string' || input.length > 500) throw new Error('Metadata fixture is offline-only')
@@ -1288,6 +1319,7 @@ async function start(): Promise<void> {
     douyuTasks?.dispose()
     douyuMessageSender?.dispose()
     douyinMessages.dispose()
+    bilibiliMessages.dispose()
     douyuGatewayCoordinator.dispose()
     unwatchFile(index)
     releaseEmbeddedLoginIpc?.()

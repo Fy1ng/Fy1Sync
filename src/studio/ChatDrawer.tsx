@@ -27,13 +27,16 @@ import { deliveryText } from './useStudioComposer'
 import { remember } from '../app/remembered'
 import { useChatFollow } from './useChatFollow'
 import { DouyinComposer } from './DouyinComposer'
+import { PlatformComposer } from './PlatformComposer'
+import { usePlatformComposer } from './platformComposerContext'
+import { bilibiliReplyTargetFor, canRepeatBilibiliMessage, isBilibiliSendRoom } from './platformChatSupport'
 import { isReadOnlyDanmakuPlatform, isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { DouyuLotteryCard, DouyuLotteryCommandGroup, type DouyuLotteryView } from './douyu/douyuLottery'
 import { BilibiliGiftLabel, BilibiliMessage, BilibiliSenderBadges, BilibiliSuperChatFeed } from './BilibiliMessage'
 import { DouyinDanmakuIdentity, DouyinDanmakuText } from './DouyinDanmakuContent'
 import { huyaChatColorHex } from '../core/huyaChat'
 import type { SourceRole } from '../core/types'
-import { BilibiliEmoteDirectory, RestrictedChatStatus } from './insights/PlatformRoomInsights'
+import { RestrictedChatStatus } from './insights/PlatformRoomInsights'
 
 /** A one-line row; longer messages wrap and are measured. */
 const ROW = 30
@@ -53,6 +56,7 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
   const readOnly = isReadOnlyDanmakuRoom(danmaku.room) || (!danmaku.room && restrictedChatSources.length > 0)
   const writes = useDouyuWrites()
   const composer = useComposer()
+  const platformComposer = usePlatformComposer()
   const delivery = deliveryText(composer.delivery)
   const { roomName } = useSourceLoader()
   const rate = useDanmakuRate(readOnly ? null : danmaku.room)
@@ -129,6 +133,9 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
         {writes && !readOnly && !isReadOnlyDanmakuPlatform(message.platform) && <button type="button" className="msg-plus" disabled={!composer.canSendText(message.text)}
           aria-label={`+1：${message.text}`} title={composer.repeatProblem(message.text) ?? '发送相同内容'}
           onClick={() => void composer.repeat(message.text)}>+1</button>}
+        {platformComposer && canRepeatBilibiliMessage(danmaku.room, message) && <button type="button" className="msg-plus" disabled={!platformComposer.canSendText(message.text)}
+          aria-label={`+1：${message.text}`} title={platformComposer.repeatProblem(message.text) ?? '发送相同内容'}
+          onClick={() => void platformComposer.repeat(message.text)}>+1</button>}
         <button type="button" className="msg-more" aria-label={`更多操作：${message.text}`} title="更多操作"
           onClick={(event) => { setRowNote(null); const next = { message, anchor: event.currentTarget }; rowMenuRef.current = next; setRowMenu(next) }}>
           <Icon name="more" />
@@ -165,10 +172,9 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
 
       {douyuLottery && <DouyuLotteryCard view={douyuLottery} />}
       {platformActivities}
-      {danmaku.room?.startsWith('bilibili:') && <>
-        <BilibiliEmoteDirectory key={danmaku.room} room={danmaku.room} />
-        {danmaku.bilibiliSuperChats && <BilibiliSuperChatFeed room={danmaku.room} state={danmaku.bilibiliSuperChats} />}
-      </>}
+      {danmaku.room?.startsWith('bilibili:') && danmaku.bilibiliSuperChats && (
+        <BilibiliSuperChatFeed room={danmaku.room} state={danmaku.bilibiliSuperChats} />
+      )}
       {restrictedChatSources.map(role => <RestrictedChatStatus key={role} role={role} />)}
 
       <div className="drawer-feed">
@@ -212,6 +218,7 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
 
       {danmaku.room?.startsWith('douyin:') && <DouyinComposer key={danmaku.room} room={danmaku.room} connected={danmaku.connected}
         onLogin={() => onOpenSettings('accounts', 'douyin')} />}
+      {isBilibiliSendRoom(danmaku.room) && <PlatformComposer onLogin={() => onOpenSettings('accounts', 'bilibili')} />}
       {writes && !readOnly && <form className="say" onSubmit={(event) => { event.preventDefault(); if (!composing.current) void composer.sendDraft() }}>
         <textarea ref={box} rows={1} value={composer.draft} disabled={!composer.canEdit} aria-label="弹幕内容"
           placeholder={composer.canEdit ? '发送弹幕' : '弹幕内容'}
@@ -260,9 +267,11 @@ function RowActions({ message, note, setNote, close, onReply }: {
   onReply: () => void
 }): React.ReactNode {
   const composer = useComposer()
+  const platformComposer = usePlatformComposer()
   const actions = useDanmakuActions()
   const { danmaku } = useSessionSnapshot()
   const readOnly = isReadOnlyDanmakuPlatform(message.platform) || isReadOnlyDanmakuRoom(danmaku.room)
+  const bilibiliReply = platformComposer ? bilibiliReplyTargetFor(danmaku.room, message) : null
   const writes = useDouyuWrites()
   const uid = message.sender?.uid
   const favoriteRevision = useRef(0)
@@ -270,6 +279,10 @@ function RowActions({ message, note, setNote, close, onReply }: {
     <>
       <span className="row-menu-user">{message.user}{!readOnly && uid && <span className="num muted"> {uid}</span>}</span>
       {writes && !readOnly && <button type="button" className="menu-item" disabled={!composer.canEdit} onClick={onReply}>回复</button>}
+      {platformComposer && bilibiliReply && (
+        <button type="button" className="menu-item" disabled={!platformComposer.canEdit}
+          onClick={() => { platformComposer.startReply(bilibiliReply); close() }}>回复</button>
+      )}
       {!readOnly && <button type="button" className="menu-item" onClick={() => { const mine = ++favoriteRevision.current; void actions.favorite(message).then(note => { if (mine === favoriteRevision.current) setNote(note) }) }}>收藏</button>}
       <button type="button" className="menu-item" disabled={actions.copying} onClick={() => { void actions.copy(message.text); close() }}>复制</button>
       {!readOnly && uid && actions.showDetails && (

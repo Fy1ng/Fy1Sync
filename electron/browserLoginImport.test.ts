@@ -213,4 +213,122 @@ describe('browser login import transactions', () => {
     expect(result.outcomes.find(item => item.platform === 'twitch')).toMatchObject({ imported: true, username: '测试 Twitch 账号' })
     f.service.dispose()
   })
+
+  it('supports manual cookie import on non-Windows while keeping automatic browser import Windows-only', async () => {
+    const data = new BrowserImportFixtures()
+    data.enable('accounts')
+    const write = vi.fn(async () => ({}))
+    const service = new BrowserLoginImport({
+      supported: false,
+      discover: data.discover,
+      closeBrowser: data.closeBrowser,
+      read: data.read,
+      verify: data.verify,
+      write,
+    })
+
+    expect(await service.sources()).toEqual({ supported: false, profiles: [] })
+    await expect(service.scan({ requestId: id, profileId: 'e'.repeat(32), platforms: ['bilibili'] }))
+      .rejects.toMatchObject({ code: 'browser-import-unsupported' })
+    await expect(service.closeBrowser({ requestId: id, profileId: 'e'.repeat(32) }))
+      .rejects.toMatchObject({ code: 'browser-import-unsupported' })
+
+    const secret = 'MANUAL-NON-WIN-SECRET'
+    const preview = await service.previewManual({
+      requestId: id,
+      platform: 'bilibili',
+      rawText: `Cookie: DedeUserID=42; SESSDATA=${secret}`,
+    })
+    expect(preview).toMatchObject({
+      id,
+      platform: 'bilibili',
+      format: 'header',
+      skippedCount: 0,
+      account: { platform: 'bilibili', state: 'ready', username: '测试哔哩哔哩账号', cookieCount: 2 },
+    })
+    expect(JSON.stringify(preview)).not.toContain(secret)
+
+    const result = await service.apply({ previewId: id, accountIds: [preview.account.id] })
+    expect(result.outcomes).toEqual([
+      { platform: 'bilibili', imported: true, username: '测试哔哩哔哩账号', message: '已导入账号' },
+    ])
+    expect(write).toHaveBeenCalledOnce()
+    service.dispose()
+  })
+
+  it('erases manual preview cookies on cancel, online expiration, or apply and surfaces Douyin signing guidance', async () => {
+    let capturedCookies: import('./cookies').BrowserCookie[] = []
+    const verify = vi.fn(async (platform: import('./cookies').LoginPlatform, cookies: import('./cookies').BrowserCookie[]): Promise<{ uid: string; username: string } | null> => {
+      capturedCookies = cookies
+      return { uid: '42', username: `测试-${platform}` }
+    })
+    const write = vi.fn(async (platform: import('./cookies').LoginPlatform) => (
+      platform === 'douyin' ? { signingReady: false } : {}
+    ))
+    const service = new BrowserLoginImport({
+      supported: false,
+      read: async () => ({ cookies: [], skipped: 0 }),
+      verify,
+      write,
+    })
+
+    // Cancel erases in-memory cookie values immediately.
+    const first = await service.previewManual({
+      requestId: id,
+      platform: 'douyu',
+      rawText: 'acf_uid=42; acf_auth=SECRET-CANCEL-VALUE',
+    })
+    expect(capturedCookies.some(cookie => cookie.value === 'SECRET-CANCEL-VALUE')).toBe(true)
+    expect(service.cancel(id)).toEqual({ cancelled: true })
+    expect(capturedCookies.every(cookie => cookie.value === '')).toBe(true)
+    await expect(service.apply({ previewId: id, accountIds: [first.account.id] }))
+      .rejects.toMatchObject({ code: 'browser-import-preview-expired' })
+
+    // Online invalidation during preview throws manual-cookie-expired and erases values.
+    verify.mockResolvedValueOnce(null)
+    await expect(service.previewManual({
+      requestId: '2'.repeat(32),
+      platform: 'huya',
+      rawText: 'udb_uid=42; udb_biztoken=SECRET-EXPIRED-VALUE',
+    })).rejects.toMatchObject({ code: 'manual-cookie-expired' })
+    expect(capturedCookies.every(cookie => cookie.value === '')).toBe(true)
+
+    // Douyin manual import reports the device-signing explanation and erases cookies after write.
+    const douyinPreview = await service.previewManual({
+      requestId: '3'.repeat(32),
+      platform: 'douyin',
+      rawText: 'sessionid=SECRET-DOUYIN-VALUE',
+    })
+    const douyinResult = await service.apply({ previewId: '3'.repeat(32), accountIds: [douyinPreview.account.id] })
+    expect(douyinResult.outcomes).toEqual([
+      {
+        platform: 'douyin',
+        imported: true,
+        username: '测试-douyin',
+        signingReady: false,
+        message: '已导入账号。仅导入 Cookie 无法补全弹幕发送所需的设备签名授权，需通过应用内登录补全',
+      },
+    ])
+    expect(capturedCookies.every(cookie => cookie.value === '')).toBe(true)
+
+    // Online invalidation between preview and apply fails with manual-cookie-expired without writing.
+    const req4 = '4'.repeat(32)
+    verify.mockResolvedValueOnce({ uid: '42', username: '测试-twitch' }).mockResolvedValueOnce(null)
+    const twitchPreview = await service.previewManual({
+      requestId: req4,
+      platform: 'twitch',
+      rawText: 'auth-token=0123456789abcdefghijklmnopqrst',
+    })
+    write.mockClear()
+    const expiredApply = await service.apply({ previewId: req4, accountIds: [twitchPreview.account.id] })
+    expect(expiredApply.outcomes[0]).toMatchObject({
+      platform: 'twitch',
+      imported: false,
+      message: 'Cookie 中的登录态已失效或过期，请在浏览器重新登录后再次导出',
+    })
+    expect(write).not.toHaveBeenCalled()
+    expect(capturedCookies.every(cookie => cookie.value === '')).toBe(true)
+
+    service.dispose()
+  })
 })

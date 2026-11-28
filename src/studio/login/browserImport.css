@@ -25,6 +25,14 @@
 .studio .browser-import-target { max-width: 100%; }
 .studio .browser-import-results { display: flex; flex-direction: column; gap: 8px; font-size: 12px; line-height: 1.6; }
 .studio .account-identity { display: inline-flex; align-items: center; gap: 9px; min-width: 0; flex-wrap: wrap; }
+.studio .account-row-split { flex-wrap: wrap; row-gap: 10px; column-gap: 12px; }
+.studio .account-row-split .account-identity { flex: 1 1 180px; min-width: 0; }
+.studio .account-row-actions { flex: 0 1 auto; margin-left: auto; justify-content: flex-end; gap: 6px; }
+.studio .account-row-actions > * { flex-shrink: 0; }
+.studio .manual-cookie-field { font-size: 12px; color: var(--ash); }
+.studio .manual-cookie-textarea { font-family: var(--mono); font-size: 12px; line-height: 1.5; min-height: 108px; color: var(--chalk); word-break: break-all; }
+.studio .manual-cookie-file-input { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); border: 0; }
+.studio .manual-cookie-file-name { font-size: 12px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 600px) {
   .studio .browser-import-selectors { grid-template-columns: 1fr; }
   .studio .browser-import-dialog { padding: 4px 16px 16px; }
