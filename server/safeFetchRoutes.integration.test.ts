@@ -216,7 +216,8 @@ describe('safeFetch with ordered system proxy candidates', () => {
       request.on('end', () => { received(body); request.socket.destroy() })
     }))
     const pac = route === 'DIRECT' ? route : route === 'HTTP' ? (await httpProxy(target.port)).pac : (await socksProxy(target.port)).pac
-    await expect(safeFetch(`http://fixture.invalid:${target.port}/`, policy, {
+    const host = route === 'DIRECT' ? 'fixture.local' : 'fixture.invalid'
+    await expect(safeFetch(`http://${host}:${target.port}/`, policy, {
       ...system(pac), resolve: async () => ['127.0.0.1'], method: 'POST', body: 'fixture-once', onRequestBodySent,
     })).rejects.toThrow()
     expect(received).toHaveBeenCalledExactlyOnceWith('fixture-once')

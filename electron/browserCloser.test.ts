@@ -1,6 +1,9 @@
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { spawn as spawnPowerShell, type ChildProcess } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { browserCloser, normalizeWindowsPath, resolveBrowserProcessTarget } from './browserCloser'
 import { BrowserImportError } from './browserImportError'
@@ -187,6 +190,8 @@ describe.skipIf(process.platform !== 'win32')('Windows browser close script', ()
   }
 
   async function runScript(profile: DiscoveredBrowserProfile, fixture: CloseFixture) {
+    const directory = mkdtempSync(join(tmpdir(), 'fy1sync-browser-close-'))
+    const scriptPath = join(directory, 'fixture.ps1')
     let stderr = ''
     const waitForUnlock = vi.fn(async () => {})
     const close = browserCloser({
@@ -237,17 +242,25 @@ function Stop-Process {
 }
 `
         if (!script.includes(requestLine)) throw new Error('PowerShell fixture injection point missing')
-        const encoded = Buffer.from(script.replace(requestLine, fixtureScript + requestLine), 'utf16le').toString('base64')
+        // The injected fixture exceeds the Windows process command-line limit.
+        writeFileSync(scriptPath, script.replace(requestLine, fixtureScript + requestLine))
+        const bootstrap = '& ([scriptblock]::Create([System.IO.File]::ReadAllText($env:FY1SYNC_CLOSE_SCRIPT)))'
+        const encoded = Buffer.from(bootstrap, 'utf16le').toString('base64')
         const child = spawnPowerShell(command, [...args.slice(0, -1), encoded], {
-          ...options, env: { ...options.env, FY1SYNC_CLOSE_FIXTURE: JSON.stringify(fixture) },
+          ...options, env: { ...options.env, FY1SYNC_CLOSE_FIXTURE: JSON.stringify(fixture), FY1SYNC_CLOSE_SCRIPT: scriptPath },
         })
         child.stderr?.on('data', chunk => { stderr += chunk.toString('utf8') })
         return child
       },
     })
-    const result = await close(profile, new AbortController().signal).catch(error => {
+    let result
+    try {
+      result = await close(profile, new AbortController().signal)
+    } catch (error) {
       throw new Error(stderr || String(error), { cause: error })
-    })
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
     return {
       result, waitForUnlock,
       closedPids: Array.from(stderr.matchAll(/^close:(\d+)\r?$/gm), match => Number(match[1])),
@@ -338,6 +351,7 @@ describe('browserCloser', () => {
       backgroundFlushGraceMs: 2500,
     })
     const encoded = (spawn.mock.calls[0] as unknown as [string, string[]])[1][3]!
+    expect(encoded.length).toBeLessThan(32_500)
     const script = Buffer.from(encoded, 'base64').toString('utf16le')
     expect(script).toContain("status = 'window-open'")
     expect(script).toContain('Get-FirefoxProfileDir')
