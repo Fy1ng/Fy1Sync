@@ -27,11 +27,37 @@ export interface IpcHandlerOptions {
   resolveBilibiliRoom?: (room: string) => Promise<string>
   onMainRoomChanged?: (room: string | null) => void
 }
-interface WindowEntry { contents: WebContents; generation: number; unregister: () => void; detach: () => void }
+export type IpcWindowRole = 'player' | 'start' | 'restricted'
+interface WindowEntry { contents: WebContents; role: IpcWindowRole; generation: number; unregister: () => void; detach: () => void }
 interface Subscription { owner: WindowEntry; id: string; room: string | null; release: () => void }
 
+/** Playback-owning methods are restricted to the Player window so closing it tears down all media resources. */
+const PLAYER_ONLY_METHODS = new Set<string>([
+  'resolve',
+  'switchQuality',
+  'stopBuffer',
+  'reconnectDanmaku',
+  'activateDouyuRoom',
+  'sendDouyinMessage',
+  'openStreamSession',
+  'closeStreamSession',
+  'switchStreamSessionQuality',
+  'restartStreamSession',
+  'openEnhancedPip',
+  'closeEnhancedPip',
+  'recoverEnhancedPip',
+  'reportEnhancedPip',
+  'savePlaybackScreenshot',
+  'beginGifRecording',
+  'appendGifFrame',
+  'finishGifRecording',
+  'cancelGifRecording',
+  'reportDouyuPlayback',
+  'reportDouyuWatchPlayback',
+])
+
 /** Install one set of handlers and explicitly register each additional native window. */
-export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'>, contents: WebContents,
+export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'>, contents: WebContents | null,
   service: DesktopService, options: IpcHandlerOptions = {}) {
   const windows = new Map<number, WindowEntry>()
   const subscriptions = new Map<string, Subscription>()
@@ -43,18 +69,27 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
   const validId = (id: unknown): id is string => typeof id === 'string' && /^[0-9]{1,12}$/.test(id)
   const keyFor = (owner: WindowEntry, id: string) => owner.contents.id + ':' + id
   const registered = (owner: WindowEntry) => !disposed && windows.get(owner.contents.id) === owner
+  const isPrimary = (owner: WindowEntry) => owner.role === 'player' || owner.role === 'start'
+  const isPlayer = (owner: WindowEntry) => owner.role === 'player'
   const safeRelease = (release: (() => void) | undefined) => { try { release?.() } catch { /* Continue releasing other owners. */ } }
-  const permits = (owner: WindowEntry, grant: (() => boolean) | undefined): boolean => {
-    if (!registered(owner)) return false
-    if (owner.contents === contents) return true
-    try { return grant?.() === true } catch { return false }
+  const allowMethod = (owner: WindowEntry, method: unknown, args: unknown): boolean => {
+    if (!registered(owner) || typeof method !== 'string') return false
+    if (isPlayer(owner)) return true
+    if (owner.role === 'start') return !PLAYER_ONLY_METHODS.has(method)
+    try { return options.allowMethod?.(owner.contents.id, method, args) === true } catch { return false }
   }
-  const allowMethod = (owner: WindowEntry, method: unknown, args: unknown) =>
-    permits(owner, typeof method === 'string' && options.allowMethod ? (() => options.allowMethod!(owner.contents.id, method, args)) : undefined)
-  const allowRoom = (owner: WindowEntry, room: string) =>
-    permits(owner, options.allowRoom && (() => options.allowRoom!(owner.contents.id, room)))
-  const allowEvent = (owner: WindowEntry, event: FeatureEvent) =>
-    permits(owner, options.allowEvent && (() => options.allowEvent!(owner.contents.id, event)))
+  const allowRoom = (owner: WindowEntry, room: string): boolean => {
+    if (!registered(owner)) return false
+    if (isPlayer(owner)) return true
+    if (owner.role === 'start') return false
+    try { return options.allowRoom?.(owner.contents.id, room) === true } catch { return false }
+  }
+  const allowEvent = (owner: WindowEntry, event: FeatureEvent): boolean => {
+    if (!registered(owner)) return false
+    if (event.topic === 'workspace-command') return isPlayer(owner)
+    if (isPrimary(owner)) return true
+    try { return options.allowEvent?.(owner.contents.id, event) === true } catch { return false }
+  }
   const sender = (event: IpcMainInvokeEvent): WindowEntry | undefined => {
     try {
       const owner = windows.get(event.sender.id)
@@ -77,7 +112,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     // Insertion order records subscription/activation intent even when lookups finish out of order.
     // Additional playback windows can observe other rooms without changing the main task context.
     let next: string | null = null
-    if (!disposed) for (const entry of subscriptions.values()) if (entry.owner.contents === contents && entry.room !== null) {
+    if (!disposed) for (const entry of subscriptions.values()) if (isPlayer(entry.owner) && entry.room !== null) {
       // The last selected subscription controls intent. Other platforms clear Douyu writes.
       next = entry.room
     }
@@ -93,20 +128,25 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       subscriptions.delete(key)
       removed.push(entry)
     }
-    for (const entry of removed) safeRelease(entry.release)
+    for (const entry of removed) {
+      safeRelease(entry.release)
+      if (entry.room) safeRelease(() => service.relay.closeIdleRoom?.(entry.room!))
+    }
     safeRelease(syncTaskRoom)
   }
-  function registerWindow(window: WebContents): () => void {
+  function registerWindow(window: WebContents, config: { role?: IpcWindowRole } = {}): () => void {
     if (disposed) return () => {}
     if (!Number.isSafeInteger(window.id) || window.id < 1 || window.isDestroyed()) throw new Error('Cannot register an invalid or destroyed app window')
+    const role: IpcWindowRole = config.role ?? 'restricted'
     const previous = windows.get(window.id)
     if (previous) {
       if (previous.contents !== window) throw new Error('A different app window already owns this ID')
       return previous.unregister
     }
-    const owner: WindowEntry = { contents: window, generation: 0, unregister: () => {}, detach: () => {} }
+    const owner: WindowEntry = { contents: window, role, generation: 0, unregister: () => {}, detach: () => {} }
+    const reset = () => { owner.generation++; clear(owner); options.onWindowReleased?.(owner.contents.id) }
     const navigated = (_event: unknown, _url: string, inPlace: boolean, mainFrame: boolean) => {
-      if (mainFrame && !inPlace) { owner.generation++; clear(owner); options.onWindowReleased?.(owner.contents.id) }
+      if (mainFrame && !inPlace) reset()
     }
     const unregister = () => {
       if (windows.get(window.id) !== owner) return
@@ -119,14 +159,16 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     owner.unregister = unregister
     owner.detach = () => {
       window.removeListener('did-start-navigation', navigated)
+      window.removeListener('render-process-gone', reset)
       window.removeListener('destroyed', unregister)
     }
     windows.set(window.id, owner)
     window.on('did-start-navigation', navigated)
+    window.on('render-process-gone', reset)
     window.once('destroyed', unregister)
     return unregister
   }
-  registerWindow(contents)
+  if (contents) registerWindow(contents, { role: 'player' })
   for (const window of options.extraContents ?? []) registerWindow(window)
 
   const releaseBuffer = service.subscribeBuffer?.(state => broadcast('stream-syncer:buffer', { topic: 'buffer', data: state }, state))
@@ -149,7 +191,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       const room = field && 'value' in field ? field.value : undefined
       if (typeof room !== 'string' || !/^douyin:[1-9]\d{0,19}$/.test(room)) return { ok:false, code:'invalid-arguments', message:'抖音发送房间无效' }
       const selected = [...subscriptions.entries()].filter(([,entry]) => entry.owner === owner).at(-1)
-      const canSend = () => current() && owner.contents === contents && allowRoom(owner, room)
+      const canSend = () => current() && isPlayer(owner) && allowRoom(owner, room)
         && !!selected && subscriptions.get(selected[0]) === selected[1] && selected[1].room === room
         && [...subscriptions.entries()].filter(([,entry]) => entry.owner === owner).at(-1)?.[0] === selected[0]
         && service.relay.stateOf(room) === 'connected'
@@ -183,7 +225,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       const selected = [...subscriptions.entries()].find(([, entry]) => entry.owner === owner && entry.room === room)
       if (!selected) return { ok: false, code: 'room-not-subscribed', message: '请先在当前窗口完成该房间的弹幕订阅' }
       if (!service.setDouyuRoom) return { ok: false, code: 'not-available', message: '房间任务服务尚不可用' }
-      if (owner.contents !== contents) {
+      if (!isPlayer(owner)) {
         // PiP may send in the main window's current room, but cannot switch that room implicitly.
         return taskRoom === room && current() ? { ok: true, value: { room } }
           : { ok: false, code: 'room-changed', message: '请先在主窗口选择相同的操作房间' }
@@ -270,7 +312,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     const owner = sender(event)
     if (!owner) return denied()
     if (!validId(subscriptionId)) return { ok: false, code: 'bad-subscription', message: '订阅标识无效' }
-    if (owner.contents !== contents && !options.allowRoom) return denied()
+    if (!isPlayer(owner) && (owner.role === 'start' || !options.allowRoom)) return denied()
     const key = keyFor(owner, subscriptionId), entry = subscriptions.get(key)
     subscriptions.delete(key)
     safeRelease(entry?.release)

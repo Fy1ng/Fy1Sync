@@ -4,7 +4,8 @@ import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
 import { MediaGateway } from './mediaGateway'
 import './networkRuntime'
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, protocol, session, shell, safeStorage } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, protocol, session, shell, safeStorage, type WebContents } from 'electron'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, watchFile, unwatchFile } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -18,11 +19,12 @@ import { resolveConfig } from '../server/config'
 import { DanmakuRelay } from '../server/danmaku/relay'
 import { MediaRegistry } from '../server/mediaProxy'
 import { serveStatic, missingClientResponse } from '../server/static'
-import { APP_URL, CONTENT_SECURITY_POLICY, allowsAppPermission, isAppOrigin } from './security'
-import { installIpcHandlers } from './ipc'
-import { getWindowState, subscribeWindowState } from './windowControls'
+import { APP_URL, CONTENT_SECURITY_POLICY, PLAYER_URL, START_URL, allowsAppPermission, isAppDocument, isAppOrigin } from './security'
+import { installIpcHandlers, type IpcWindowRole } from './ipc'
+import { formatWindowTitle, getWindowState, resolveWindowMode, resolveWindowTitleTag, setWindowTitleTag, subscribeWindowState } from './windowControls'
 import { applicationMenu, mainWindowChrome } from './applicationMenu'
 import { ApplicationLifecycle, createStartupFailureReporter } from './applicationLifecycle'
+import { createWorkspaceHandlers, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 import { BufferManager } from './bufferManager'
 import { pullAdaptive, AdaptivePullError } from './adaptivePuller'
 import { ChromeLoginDriver, LoginManager, type LoginPlatform } from './login'
@@ -99,6 +101,8 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: {
   standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true,
 } }])
 app.setName('Fy1Sync')
+const windowTitleTag = resolveWindowTitleTag(process.env, app.isPackaged)
+const windowMode = resolveWindowMode(process.env)
 const hiddenTestWindows = process.env.STREAM_SYNC_E2E === '1' && process.env.STREAM_SYNC_E2E_VISIBLE !== '1'
 if (hiddenTestWindows) {
   for (const name of ['disable-background-timer-throttling', 'disable-renderer-backgrounding', 'disable-backgrounding-occluded-windows']) app.commandLine.appendSwitch(name)
@@ -157,7 +161,9 @@ if (primaryInstance) {
     app.commandLine.appendSwitch('disable-accelerated-video-decode')
   }
 }
-let window: BrowserWindow | null = null
+let activePrimaryWindow: () => BrowserWindow | null = () => null
+let openMenuWindow: (() => Promise<unknown>) | undefined
+let beginWorkspaceQuit: (() => void) | undefined
 let dispose: (() => Promise<void>) | undefined
 let confirmedInstaller: { userDataDir: string; file: string } | undefined
 let quitting = false
@@ -165,7 +171,7 @@ let shutdownComplete = false
 let relaunchAfterQuit = false
 let fatalSessionCrash = false
 const lifecycle = new ApplicationLifecycle({
-  window: () => window,
+  window: () => activePrimaryWindow(),
   start,
   dispose: () => dispose?.(),
   present: !hiddenTestWindows,
@@ -208,6 +214,14 @@ const reportStartupFailure = createStartupFailureReporter({
 const showMainWindow = () => {
   if (!primaryInstance || !app.isReady()) return
   void lifecycle.activate().catch(reportStartupFailure)
+}
+const showMenuOrMainWindow = () => {
+  if (!primaryInstance || !app.isReady()) return
+  if (openMenuWindow && activePrimaryWindow()) {
+    void openMenuWindow().catch(reportStartupFailure)
+    return
+  }
+  showMainWindow()
 }
 if (primaryInstance) {
   app.on('second-instance', () => {
@@ -258,7 +272,43 @@ async function start(): Promise<void> {
   let danmakuFeatures: DanmakuFeatures
   let activityPreferences: ActivityPreferencesStore
   let backend: ReturnType<typeof createBackendRuntime> | undefined
+  let startWindow: BrowserWindow | null = null
+  let playerWindow: BrowserWindow | null = null
   let pipWindow: BrowserWindow | null = null
+  let workspace!: WindowWorkspace
+  const windowDocumentGenerations = new Map<number, number>()
+  const navigatingWindows = new Set<number>()
+  const bumpWindowGeneration = (id: number) => {
+    windowDocumentGenerations.set(id, (windowDocumentGenerations.get(id) ?? 0) + 1)
+  }
+  const senderContext = new AsyncLocalStorage<{ senderId: number; generation: number } | undefined>()
+  const primaryWindows = (): BrowserWindow[] =>
+    [playerWindow, startWindow].filter((candidate): candidate is BrowserWindow => !!candidate && !candidate.isDestroyed())
+  const primaryContents = (): WebContents[] =>
+    primaryWindows().map(candidate => candidate.webContents).filter(target => !target.isDestroyed())
+  const primaryWindowById = (senderId: number | undefined): BrowserWindow | null => {
+    if (senderId === undefined) return null
+    return primaryWindows().find(candidate => !candidate.webContents.isDestroyed() && candidate.webContents.id === senderId) ?? null
+  }
+  const isValidAppWindow = (candidate: BrowserWindow | null): candidate is BrowserWindow =>
+    !!candidate && !candidate.isDestroyed() && !candidate.webContents.isDestroyed()
+    && isAppDocument(candidate.webContents.mainFrame.url)
+  const resolveOwnerWindow = (scope?: { senderId: number; generation: number }): BrowserWindow | null => {
+    if (scope !== undefined) {
+      if (scope.generation < 0 || navigatingWindows.has(scope.senderId)) return null
+      const exact = primaryWindowById(scope.senderId)
+      if (!isValidAppWindow(exact)) return null
+      return windowDocumentGenerations.get(scope.senderId) === scope.generation ? exact : null
+    }
+    return primaryWindows().find(candidate => candidate.isFocused() && isValidAppWindow(candidate))
+      ?? (isValidAppWindow(playerWindow) ? playerWindow : null)
+      ?? (isValidAppWindow(startWindow) ? startWindow : null)
+  }
+  const isTrustedAppContents = (target: WebContents | null | undefined): boolean =>
+    !!target && !target.isDestroyed() && (
+      primaryContents().includes(target)
+      || (!!pipWindow && !pipWindow.isDestroyed() && target === pipWindow.webContents)
+    )
   let handlers: ReturnType<typeof installIpcHandlers> | undefined
   let releaseEmbeddedLoginIpc: (() => void) | undefined
   let releaseLoginCardIpc: (() => void) | undefined
@@ -338,7 +388,7 @@ async function start(): Promise<void> {
   const embeddedLoginFixtures = !app.isPackaged && offlineE2e ? new EmbeddedLoginFixtures() : null
   const douyinEmbeddedLoginFixtures = !app.isPackaged && offlineE2e ? new DouyinEmbeddedLoginFixtures() : null
   const douyinHttpLoginFixtures = !app.isPackaged && offlineE2e ? new DouyinHttpLoginFixtures() : null
-  const embeddedLogin = new EmbeddedLoginController({ owner: () => window, domesticRouting: preferences.domesticRouting,
+  const embeddedLogin = new EmbeddedLoginController({ owner: () => resolveOwnerWindow(senderContext.getStore()), domesticRouting: preferences.domesticRouting,
     cardPreload: join(__dirname, 'login-card-preload.cjs'),
     // Douyin logins run on the official login page, which follows the platform's own protocol
     // changes. The main-owned HTTP flow is kept, but only the offline suite still drives it.
@@ -730,8 +780,12 @@ async function start(): Promise<void> {
     ffmpegPath: () => locateTool('ffmpeg', toolSettings, process.env, toolContext),
     validatePng: bytes => { const value = nativeImage.createFromBuffer(bytes); return !value.isEmpty() },
     chooseCaptureDestination: async kind => {
-      const result = await dialog.showSaveDialog({ title: kind === 'png' ? '保存播放截图' : '保存 GIF',
-        defaultPath: `Fy1Sync-${Date.now()}.${kind}`, filters: [{ name: kind.toUpperCase(), extensions: [kind] }] })
+      const scope = senderContext.getStore()
+      const owner = resolveOwnerWindow(scope)
+      if (scope !== undefined && !owner) return null
+      const dialogOptions = { title: kind === 'png' ? '保存播放截图' : '保存 GIF',
+        defaultPath: `Fy1Sync-${Date.now()}.${kind}`, filters: [{ name: kind.toUpperCase(), extensions: [kind] }] }
+      const result = owner ? await dialog.showSaveDialog(owner, dialogOptions) : await dialog.showSaveDialog(dialogOptions)
       return result.canceled || !result.filePath ? null : result.filePath
     },
     openExternal: url => shell.openExternal(url),
@@ -740,11 +794,15 @@ async function start(): Promise<void> {
     },
     createPipWindow: () => {
       const created = new BrowserWindow({ show: false, width: 480, height: 270, minWidth: 240, minHeight: 135,
-        autoHideMenuBar: true, alwaysOnTop: !hiddenTestWindows, title: 'Fy1Sync - 画中画',
+        autoHideMenuBar: true, alwaysOnTop: !hiddenTestWindows, title: formatWindowTitle('pip', windowTitleTag),
         ...(hiddenTestWindows ? { skipTaskbar: true, focusable: false, fullscreenable: false } : {}),
         icon: join(__dirname, 'icon.png'),
         webPreferences: { preload: join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true,
           nodeIntegration: false, webSecurity: true, backgroundThrottling: false, offscreen: hiddenTestWindows } })
+      if (windowTitleTag) {
+        setWindowTitleTag(created, windowTitleTag)
+        created.on('page-title-updated', event => event.preventDefault())
+      }
       pipWindow = created
       const contents = created.webContents
       if (hiddenTestWindows) { contents.setFrameRate(60); contents.startPainting() }
@@ -800,8 +858,9 @@ async function start(): Promise<void> {
   let frontendBootTimer: ReturnType<typeof setTimeout> | undefined
   let lifecycleTimer: ReturnType<typeof setTimeout> | undefined
   const confirmUpdate = async (title: string, detail: string) => {
-    if (!window || window.isDestroyed()) return false
-    const result = await dialog.showMessageBox(window, { type: 'question', title, message: title, detail,
+    const owner = resolveOwnerWindow(senderContext.getStore())
+    if (!owner || owner.isDestroyed()) return false
+    const result = await dialog.showMessageBox(owner, { type: 'question', title, message: title, detail,
       buttons: ['继续', '取消'], defaultId: 1, cancelId: 1, noLink: true })
     return result.response === 0
   }
@@ -810,7 +869,7 @@ async function start(): Promise<void> {
     lifecycleTimer = setTimeout(() => app.quit(), 100)
   }
   features.register(createOnlineUpdateHandlers({ service: onlineUpdates,
-    isPrimary: id => !!window && !window.isDestroyed() && window.webContents.id === id,
+    isPrimary: id => workspace.isPrimarySender(id),
     apply: async kind => {
       if (kind === 'frontend') {
         if (!await confirmUpdate('应用界面更新并重启', '将结束播放并重启。新界面启动失败时会自动回退，本机数据保留。')) return false
@@ -861,16 +920,14 @@ async function start(): Promise<void> {
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsAppPermission(permission, {
-      trustedWindow: !contents.isDestroyed() && ((!!window && !window.isDestroyed() && contents === window.webContents)
-        || (!!pipWindow && !pipWindow.isDestroyed() && contents === pipWindow.webContents)),
+      trustedWindow: isTrustedAppContents(contents),
       documentUrl: contents.isDestroyed() ? '' : contents.mainFrame.url,
       requestingUrl: details.requestingUrl, isMainFrame: details.isMainFrame,
     }))
   })
   session.defaultSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
     return allowsAppPermission(permission, {
-      trustedWindow: !!contents && !contents.isDestroyed() && ((!!window && !window.isDestroyed() && contents === window.webContents)
-        || (!!pipWindow && !pipWindow.isDestroyed() && contents === pipWindow.webContents)),
+      trustedWindow: isTrustedAppContents(contents),
       documentUrl: !contents || contents.isDestroyed() ? '' : contents.mainFrame.url,
       requestingUrl: details.requestingUrl, requestingOrigin, isMainFrame: details.isMainFrame,
     })
@@ -885,7 +942,9 @@ async function start(): Promise<void> {
       else if (url.pathname.startsWith('/team-logo/')) response = teamLogoResponse(request, userDataDir, bundledLogoDir)
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
       else if (url.pathname === '/bilibili-emote') response = offlineE2e ? new Response(null, { status: 404 }) : await bilibiliEmoteResponse(request)
-      else if (url.pathname === '/pip' || url.pathname === '/pip/') response = await serveStatic(new Request(APP_URL, { method: request.method }), { root: clientDir })
+      else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/'].includes(url.pathname)) {
+        response = await serveStatic(new Request(APP_URL, { method: request.method }), { root: clientDir })
+      }
       else response = await serveStatic(request, { root: clientDir })
       if (!response) response = url.pathname === '/' ? missingClientResponse(clientDir) : new Response(null, { status: 404 })
       response.headers.set('Content-Security-Policy', CONTENT_SECURITY_POLICY)
@@ -894,31 +953,17 @@ async function start(): Promise<void> {
       return response
     } catch { return new Response('资源读取失败', { status: 500 }) }
   })
-  window = new BrowserWindow({
-    show: false,
-    ...(hiddenTestWindows ? { skipTaskbar: true, focusable: false, fullscreenable: false } : {}),
-    width: 1440, height: 900, minWidth: 800, minHeight: 600,
-    title: 'Fy1Sync', ...mainWindowChrome(process.platform),
-    icon: join(__dirname, 'icon.png'),
-    backgroundColor: '#0d0d0f',
-    webPreferences: {
-      preload: join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true,
-      nodeIntegration: false, webSecurity: true, backgroundThrottling: false, offscreen: hiddenTestWindows,
-    },
-  })
-  startupGuard?.markWindowCreated()
-  const contents = window.webContents
-  const mainWindow = window
-  if (hiddenTestWindows) { contents.setFrameRate(60); contents.startPainting() }
   let bootCompleted = false
-  let retriedBundledLoad = false
   let healthyBootTimer: ReturnType<typeof setTimeout> | undefined
-  let bootRecovery: Promise<void> | null = null
-  const recoverFrontend = (): Promise<void> | null => {
-    if (bootRecovery) return bootRecovery
-    if (contents.isDestroyed()) return null
+  const windowRecoveries = new Map<number, Promise<void>>()
+  const retriedBundledWindows = new Set<number>()
+  let sharedRecoveryPrep: Promise<void> | null = null
+  const recoverFrontend = (target: WebContents, targetUrl: string): Promise<void> | null => {
+    if (target.isDestroyed()) return null
+    const existing = windowRecoveries.get(target.id)
+    if (existing) return existing
     const rolledBack = frontendUpdates.failBoot() || frontendUpdates.fallbackToBundledOnCrash()
-    if (!rolledBack && retriedBundledLoad) return null
+    if (!rolledBack && retriedBundledWindows.has(target.id)) return null
     if (frontendBootTimer) { clearTimeout(frontendBootTimer); frontendBootTimer = undefined }
     if (rolledBack) {
       clientDir = frontendUpdates.clientDir()
@@ -927,44 +972,42 @@ async function start(): Promise<void> {
         client: clientDir === bundledClientDir ? 'bundled' : 'cached',
       })
     } else {
-      retriedBundledLoad = true
+      retriedBundledWindows.add(target.id)
       crashLogger.warn('bundled-frontend-cache-clear-retry')
     }
+    const prep = rolledBack ? Promise.resolve() : (sharedRecoveryPrep ??= (async () => {
+      await session.defaultSession.clearCache().catch(() => {})
+      purgeTransientChromiumCaches(userDataDir, ['Code Cache', 'Cache'])
+    })().finally(() => { sharedRecoveryPrep = null }))
     const attempt = (async () => {
-      if (!rolledBack) {
-        await session.defaultSession.clearCache().catch(() => {})
-        purgeTransientChromiumCaches(userDataDir, ['Code Cache', 'Cache'])
-      }
-      await contents.loadURL(APP_URL)
+      await prep
+      if (!target.isDestroyed()) await target.loadURL(targetUrl)
     })()
-    bootRecovery = attempt
+    windowRecoveries.set(target.id, attempt)
     void attempt.catch(error => {
       crashLogger.error('frontend-recovery-load-failed', error)
       console.error('回退界面加载失败, 请重新启动应用.')
     }).finally(() => {
-      if (bootRecovery === attempt) bootRecovery = null
+      if (windowRecoveries.get(target.id) === attempt) windowRecoveries.delete(target.id)
     })
     return attempt
   }
-  contents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
-    if (!isMainFrame || code === -3) return
-    crashLogger.warn('did-fail-load', undefined, { code, description })
-    if (bootCompleted) void recoverFrontend()
-  })
-  const releaseWindowState = subscribeWindowState(mainWindow)
-  const releasePipPresentation = backend?.pip.subscribe(state => {
-    if (!mainWindow.isDestroyed()) {
-      contents.setAudioMuted(state.audioOwner === 'pip')
-      contents.backgroundThrottling = state.phase === 'ready' && state.options.lowPower
+  const applyPipPresentation = (state: ReturnType<NonNullable<typeof backend>['pip']['state']>) => {
+    if (playerWindow && !playerWindow.isDestroyed() && !playerWindow.webContents.isDestroyed()) {
+      playerWindow.webContents.setAudioMuted(state.audioOwner === 'pip')
+      playerWindow.webContents.backgroundThrottling = state.phase === 'ready' && state.options.lowPower
     }
-    if (pipWindow && !pipWindow.isDestroyed()) pipWindow.webContents.setAudioMuted(state.audioOwner !== 'pip')
-  })
+    if (pipWindow && !pipWindow.isDestroyed() && !pipWindow.webContents.isDestroyed()) {
+      pipWindow.webContents.setAudioMuted(state.audioOwner !== 'pip')
+    }
+  }
+  const releasePipPresentation = backend?.pip.subscribe(applyPipPresentation)
   const isLocked = (): boolean => {
     try { return powerMonitor.getSystemIdleState(1) === 'locked' } catch { return true }
   }
   const runtime: DouyuRuntimeState = { foreground: false, locked: isLocked(), suspended: false }
   const refreshRuntime = () => {
-    runtime.foreground = (!mainWindow.isDestroyed() && mainWindow.isFocused() && !mainWindow.isMinimized())
+    runtime.foreground = primaryWindows().some(win => win.isFocused() && !win.isMinimized())
       || (!!pipWindow && !pipWindow.isDestroyed() && pipWindow.isFocused() && !pipWindow.isMinimized())
     douyuTasks?.setRuntime({ ...runtime })
   }
@@ -972,18 +1015,24 @@ async function start(): Promise<void> {
   const unlock = () => { runtime.locked = false; refreshRuntime() }
   const suspend = () => { runtime.suspended = true; refreshRuntime() }
   const resume = () => { runtime.suspended = false; runtime.locked = isLocked(); refreshRuntime() }
-  mainWindow.on('focus', refreshRuntime)
-  mainWindow.on('blur', refreshRuntime)
-  mainWindow.on('minimize', refreshRuntime)
-  mainWindow.on('restore', refreshRuntime)
-  mainWindow.on('show', refreshRuntime)
-  mainWindow.on('hide', refreshRuntime)
   powerMonitor.on('lock-screen', lock)
   powerMonitor.on('unlock-screen', unlock)
   powerMonitor.on('suspend', suspend)
   powerMonitor.on('resume', resume)
   refreshRuntime()
-  handlers = installIpcHandlers(ipcMain, contents, service, {
+  const scopedService: typeof service = {
+    ...service,
+    invoke: (method, args, context) => {
+      const scope = context?.senderId !== undefined
+        ? {
+          senderId: context.senderId,
+          generation: navigatingWindows.has(context.senderId) ? -1 : (windowDocumentGenerations.get(context.senderId) ?? -1),
+        }
+        : undefined
+      return senderContext.run(scope, () => service.invoke(method, args, context))
+    },
+  }
+  handlers = installIpcHandlers(ipcMain, null, scopedService, {
     windowForContents: sender => BrowserWindow.fromWebContents(sender),
     onWindowReleased: id => { backend?.watch.releaseSender(id); platformRooms?.releaseSender(id) },
     onMainRoomChanged: room => platformRooms?.select(room),
@@ -1002,9 +1051,190 @@ async function start(): Promise<void> {
       return event.topic === 'insights' && !!backend.pip.state().sendContext.room && value.room === backend.pip.state().sendContext.room
     },
   })
-  releaseEmbeddedLoginIpc = installEmbeddedLoginIpc(ipcMain, contents, embeddedLogin)
-  const releaseBrowserImportIpc = installBrowserImportIpc(ipcMain, contents, browserImports)
+  releaseEmbeddedLoginIpc = installEmbeddedLoginIpc(ipcMain, primaryContents, embeddedLogin)
+  const releaseBrowserImportIpc = installBrowserImportIpc(ipcMain, primaryContents, browserImports)
   releaseLoginCardIpc = installLoginCardIpc(ipcMain, embeddedLogin)
+  const createManagedWindow = (role: Extract<IpcWindowRole, 'start' | 'player'>): ManagedWindowPort => {
+    const isStart = role === 'start'
+    const titleRole = isStart ? 'start' : windowMode === 'split' ? 'player' : 'main'
+    const targetUrl = isStart ? START_URL : windowMode === 'split' ? PLAYER_URL : APP_URL
+    const created = new BrowserWindow({
+      show: false,
+      ...(hiddenTestWindows ? { skipTaskbar: true, focusable: false, fullscreenable: false } : {}),
+      width: isStart ? 1100 : 1440,
+      height: isStart ? 760 : 900,
+      minWidth: isStart ? 760 : 800,
+      minHeight: isStart ? 580 : 600,
+      title: formatWindowTitle(titleRole, windowTitleTag),
+      ...mainWindowChrome(process.platform),
+      icon: join(__dirname, 'icon.png'),
+      backgroundColor: '#0d0d0f',
+      webPreferences: {
+        preload: join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true,
+        nodeIntegration: false, webSecurity: true, backgroundThrottling: false, offscreen: hiddenTestWindows,
+      },
+    })
+    if (windowTitleTag) {
+      setWindowTitleTag(created, windowTitleTag)
+      created.on('page-title-updated', event => event.preventDefault())
+    }
+    if (!bootCompleted) startupGuard?.markWindowCreated()
+    if (isStart) startWindow = created
+    else playerWindow = created
+    const winContents = created.webContents
+    windowDocumentGenerations.set(winContents.id, 0)
+    winContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+      if (mainFrame && !inPlace) {
+        navigatingWindows.add(winContents.id)
+        bumpWindowGeneration(winContents.id)
+      }
+    })
+    winContents.on('did-navigate', () => {
+      navigatingWindows.delete(winContents.id)
+      bumpWindowGeneration(winContents.id)
+    })
+    winContents.on('did-stop-loading', () => {
+      navigatingWindows.delete(winContents.id)
+    })
+    if (hiddenTestWindows) { winContents.setFrameRate(60); winContents.startPainting() }
+    const releaseState = subscribeWindowState(created)
+    const unregisterIpc = handlers!.registerWindow(winContents, { role })
+    installExternalNavigation(winContents, url => shell.openExternal(url))
+    winContents.on('will-attach-webview', event => event.preventDefault())
+    const runtimeEvents = ['focus', 'blur', 'minimize', 'restore', 'show', 'hide'] as const
+    const emitter: NodeJS.EventEmitter = created
+    for (const eventName of runtimeEvents) emitter.on(eventName, refreshRuntime)
+    if (!isStart && backend) applyPipPresentation(backend.pip.state())
+    winContents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
+      if (!isMainFrame || code === -3) return
+      crashLogger.warn('did-fail-load', undefined, { role, code, description })
+      if (bootCompleted) void recoverFrontend(winContents, targetUrl)
+    })
+    let windowClosing = false
+    created.on('close', () => { windowClosing = true })
+    winContents.on('render-process-gone', (_event, details) => {
+      navigatingWindows.delete(winContents.id)
+      bumpWindowGeneration(winContents.id)
+      console.error(`Renderer exited (${role}): ${details.reason}, exitCode ${details.exitCode}`)
+      crashLogger.error('render-process-gone', undefined, { role, reason: details.reason, exitCode: details.exitCode })
+      if (quitting) return
+      if (details.reason === 'clean-exit' || details.reason === 'killed') {
+        if (!windowClosing) {
+          if (!isStart) void workspace.resetPlayerPlayback()
+          if (!created.isDestroyed()) created.close()
+        }
+        return
+      }
+      const playbackCleanup = !isStart ? workspace.resetPlayerPlayback() : Promise.resolve()
+      if (healthyBootTimer) { clearTimeout(healthyBootTimer); healthyBootTimer = undefined }
+      startupGuard?.recordRendererCrash()
+      if (!bootCompleted) return
+      if (!isStart && windowMode === 'split' && startWindow && !startWindow.isDestroyed()) {
+        // Keep the Start Menu alive and clean up playback if the secondary player renderer crashes.
+        if (!created.isDestroyed()) created.close()
+        return
+      }
+      void playbackCleanup.then(() => {
+        if (quitting || created.isDestroyed()) return
+        const recovery = recoverFrontend(winContents, targetUrl)
+        if (!recovery) {
+          if (isStart && windowMode === 'split' && playerWindow && !playerWindow.isDestroyed()) {
+            created.close()
+            return
+          }
+          if (!created.isDestroyed()) created.hide()
+          reportStartupFailure(new Error(`渲染进程异常退出 (${details.reason}, exitCode ${details.exitCode})`))
+          return
+        }
+        void recovery.catch(() => {
+          if (quitting) return
+          if (isStart && windowMode === 'split' && playerWindow && !playerWindow.isDestroyed()) {
+            if (!created.isDestroyed()) created.close()
+            return
+          }
+          if (!created.isDestroyed()) created.hide()
+          reportStartupFailure(new Error(`渲染进程恢复失败 (${details.reason}, exitCode ${details.exitCode})`))
+        })
+      })
+    })
+    created.once('closed', () => {
+      navigatingWindows.delete(winContents.id)
+      windowDocumentGenerations.delete(winContents.id)
+      retriedBundledWindows.delete(winContents.id)
+      windowRecoveries.delete(winContents.id)
+      releaseState()
+      unregisterIpc()
+      for (const eventName of runtimeEvents) emitter.removeListener(eventName, refreshRuntime)
+      if (isStart && startWindow === created) startWindow = null
+      if (!isStart && playerWindow === created) playerWindow = null
+      refreshRuntime()
+    })
+    return {
+      id: winContents.id,
+      isDestroyed: () => created.isDestroyed(),
+      isMinimized: () => !created.isDestroyed() && created.isMinimized(),
+      isFocused: () => !created.isDestroyed() && created.isFocused(),
+      isVisible: () => !created.isDestroyed() && created.isVisible(),
+      restore: () => { if (!created.isDestroyed()) created.restore() },
+      show: () => { if (!created.isDestroyed()) created.show() },
+      focus: () => { if (!created.isDestroyed()) created.focus() },
+      close: () => { if (!created.isDestroyed()) created.close() },
+      load: async () => {
+        try {
+          await created.loadURL(targetUrl)
+        } catch (error) {
+          if (created.isDestroyed()) return
+          const recovery = recoverFrontend(winContents, targetUrl)
+          if (recovery) await recovery
+          else throw error
+        }
+      },
+      onClosed: listener => {
+        created.on('closed', listener)
+        return () => created.removeListener('closed', listener)
+      },
+      onFocus: listener => {
+        created.on('focus', listener)
+        return () => created.removeListener('focus', listener)
+      },
+      onNavigated: listener => {
+        const navigated = (_event: unknown, _url: string, inPlace: boolean, mainFrame: boolean) => {
+          if (mainFrame && !inPlace) listener()
+        }
+        winContents.on('did-start-navigation', navigated)
+        return () => winContents.removeListener('did-start-navigation', navigated)
+      },
+    }
+  }
+  workspace = new WindowWorkspace({
+    mode: windowMode,
+    present: !hiddenTestWindows,
+    createStartWindow: () => createManagedWindow('start'),
+    createPlayerWindow: () => createManagedWindow('player'),
+    cleanupPlayback: async () => {
+      try { backend?.pip.close() } catch { /* Ignore close errors. */ }
+      await Promise.allSettled([
+        backend?.streams.closeAll(),
+        backend?.capture.cancelAll().then(cancelled => {
+          if (cancelled && backend) backend.api.publish({ topic: 'capture', data: backend.capture.state() })
+        }),
+        acquisition.stop('official'),
+        acquisition.stop('commentary'),
+      ])
+      media.clear()
+    },
+    publish: event => features.publish(event),
+    onAllPrimaryClosed: () => {
+      void lifecycle.closed().catch(() => { console.error('窗口资源清理失败, 应用将退出.'); app.quit() })
+    },
+  })
+  features.register(createWorkspaceHandlers(workspace))
+  activePrimaryWindow = () => {
+    const active = workspace.activePrimaryWindow()
+    return active ? primaryWindowById(active.id) : null
+  }
+  openMenuWindow = windowMode === 'split' ? () => workspace.openStartMenu() : undefined
+  beginWorkspaceQuit = () => workspace.beginQuit()
   if (e2e) Object.assign(globalThis, { __streamSyncerTest: {
     ...(!app.isPackaged ? { setBrowserImportFixture(scenario: Parameters<BrowserImportFixtures['enable']>[0] = 'accounts') {
       if (!browserImportFixtures) throw new Error('Browser import fixtures are offline-only')
@@ -1022,7 +1252,10 @@ async function start(): Promise<void> {
       if (!offlineE2e || app.isPackaged || typeof input !== 'string' || input.length > 500) throw new Error('Metadata fixture is offline-only')
       savedRoomFixtures.set(input, structuredClone(value))
     },
-    getWindowState: () => mainWindow.isDestroyed() ? null : getWindowState(mainWindow),
+    getWindowState: () => {
+      const target = resolveOwnerWindow()
+      return target && !target.isDestroyed() ? getWindowState(target) : null
+    },
     ...(!app.isPackaged ? { setDouyinEmbeddedLoginFixture(scenario: Parameters<DouyinEmbeddedLoginFixtures['enable']>[0] = 'form') {
       if (!douyinEmbeddedLoginFixtures || !douyinHttpLoginFixtures) throw new Error('Douyin login fixture is offline-only')
       douyinEmbeddedLoginFixtures.enable(scenario)
@@ -1137,46 +1370,24 @@ async function start(): Promise<void> {
       url: pathToFileURL(join(clientDir, 'test-sources/commentary-hls/index.m3u8')).href, realtime: true,
     })),
   } })
-  installExternalNavigation(contents, url => shell.openExternal(url))
-  contents.on('will-attach-webview', (event) => event.preventDefault())
-  contents.on('render-process-gone', (_event, details) => {
-    console.error(`Renderer exited: ${details.reason}, exitCode ${details.exitCode}`)
-    crashLogger.error('render-process-gone', undefined, { reason: details.reason, exitCode: details.exitCode })
-    if (quitting || details.reason === 'clean-exit' || details.reason === 'killed') return
-    if (healthyBootTimer) { clearTimeout(healthyBootTimer); healthyBootTimer = undefined }
-    startupGuard?.recordRendererCrash()
-    if (!bootCompleted) return
-    const recovery = recoverFrontend()
-    if (!recovery) {
-      if (!mainWindow.isDestroyed()) mainWindow.hide()
-      reportStartupFailure(new Error(`渲染进程异常退出 (${details.reason}, exitCode ${details.exitCode})`))
-      return
-    }
-    void recovery.catch(() => {
-      if (quitting) return
-      if (!mainWindow.isDestroyed()) mainWindow.hide()
-      reportStartupFailure(new Error(`渲染进程恢复失败 (${details.reason}, exitCode ${details.exitCode})`))
-    })
-  })
   const index = join(clientDir, 'index.html')
   if (process.env.STREAM_SYNC_DEV === '1') {
-    watchFile(index, { interval: 500 }, () => { if (!contents.isDestroyed()) contents.reload() })
+    watchFile(index, { interval: 500 }, () => {
+      for (const target of primaryContents()) target.reload()
+    })
   }
   let cleanup: Promise<void> | undefined
   dispose = () => cleanup ??= (async () => {
     if (frontendBootTimer) clearTimeout(frontendBootTimer)
     if (healthyBootTimer) clearTimeout(healthyBootTimer)
     if (lifecycleTimer) clearTimeout(lifecycleTimer)
+    activePrimaryWindow = () => null
+    openMenuWindow = undefined
+    beginWorkspaceQuit = undefined
+    await workspace.dispose()
     releaseOnlineUpdate()
     onlineUpdates.dispose()
     frontendUpdates.dispose()
-    releaseWindowState()
-    mainWindow.removeListener('focus', refreshRuntime)
-    mainWindow.removeListener('blur', refreshRuntime)
-    mainWindow.removeListener('minimize', refreshRuntime)
-    mainWindow.removeListener('restore', refreshRuntime)
-    mainWindow.removeListener('show', refreshRuntime)
-    mainWindow.removeListener('hide', refreshRuntime)
     powerMonitor.removeListener('lock-screen', lock)
     powerMonitor.removeListener('unlock-screen', unlock)
     powerMonitor.removeListener('suspend', suspend)
@@ -1210,18 +1421,16 @@ async function start(): Promise<void> {
     if (offlineE2e) session.defaultSession.webRequest.onBeforeRequest(null)
     dispose = undefined
   })()
-  window.on('closed', () => {
-    window = null
-    void lifecycle.closed().catch(() => { console.error('窗口资源清理失败, 应用将退出.'); app.quit() })
-  })
-  if (frontendUpdates.snapshot().phase === 'trial') frontendBootTimer = setTimeout(() => { void recoverFrontend() }, 30_000)
-  try { await mainWindow.loadURL(APP_URL) }
-  catch (error) {
-    if (mainWindow.isDestroyed()) return
-    const recovery = recoverFrontend()
-    if (recovery) await recovery
-    else throw error
+  if (frontendUpdates.snapshot().phase === 'trial') {
+    frontendBootTimer = setTimeout(() => {
+      const target = startWindow && !startWindow.isDestroyed() ? startWindow : playerWindow
+      if (target && !target.isDestroyed()) {
+        const targetUrl = target === startWindow ? START_URL : windowMode === 'split' ? PLAYER_URL : APP_URL
+        void recoverFrontend(target.webContents, targetUrl)
+      }
+    }, 30_000)
   }
+  await workspace.openInitial()
   bootCompleted = true
   healthyBootTimer = setTimeout(() => {
     healthyBootTimer = undefined
@@ -1233,7 +1442,7 @@ async function start(): Promise<void> {
 if (primaryInstance) {
   void app.whenReady().then(() => {
     if (hiddenTestWindows && process.platform === 'darwin') app.setActivationPolicy('prohibited')
-    const template = applicationMenu(process.platform, showMainWindow)
+    const template = applicationMenu(process.platform, showMenuOrMainWindow)
     Menu.setApplicationMenu(template ? Menu.buildFromTemplate(template) : null)
     showMainWindow()
   }).catch(reportStartupFailure)
@@ -1243,6 +1452,7 @@ if (primaryInstance) {
     if (quitting) { event.preventDefault(); return }
     event.preventDefault()
     quitting = true
+    beginWorkspaceQuit?.()
     // NSIS may close a running application after a short grace period. Finish all data and
     // media cleanup first; never let an installer race the asynchronous normal shutdown.
     const installer = confirmedInstaller

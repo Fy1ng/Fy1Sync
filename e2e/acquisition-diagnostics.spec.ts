@@ -31,7 +31,19 @@ require(${JSON.stringify(path.join(root, 'dist/electron/main.cjs'))});
       testHook: '__streamSyncerTest' in globalThis }))).toEqual({ mode: '0', testHook: false })
     const before = await page.evaluate(() => window.streamSyncer!.invoke('getAcquisitionDiagnostics', undefined))
     expect(before).toMatchObject({ ok: true, value: { attempts: [] } })
-    const failure = await page.evaluate(() => window.streamSyncer!.invoke('resolve', {
+    let resolvePage = page
+    if (new URL(page.url()).pathname === '/start') {
+      // Start Menu cannot directly start stream acquisition; resolution belongs to the Player window.
+      expect(await page.evaluate(() => window.streamSyncer!.invoke('resolve', {
+        input: 'https://www.youtube.com/watch?v=abcdefghijk', platform: 'youtube', role: 'official',
+      }))).toMatchObject({ ok: false, code: 'forbidden' })
+      const playerPromise = application.waitForEvent('window')
+      await page.evaluate(() => window.streamSyncer!.invoke('openPlayerWindow', undefined))
+      resolvePage = await playerPromise
+      await resolvePage.waitForURL('app://app/player')
+      await resolvePage.waitForFunction(() => !!window.streamSyncer?.invoke)
+    }
+    const failure = await resolvePage.evaluate(() => window.streamSyncer!.invoke('resolve', {
       input: 'https://www.youtube.com/watch?v=abcdefghijk', platform: 'youtube', role: 'official',
     }))
     expect(failure).toMatchObject({ ok: false, code: 'tool-not-executable' })

@@ -29,6 +29,7 @@ export interface MediaCaptureOptions {
 export class MediaCapture {
   private settings: CaptureSettings = { version: 1, enabled: false }
   private readonly jobs = new Map<string, Job>()
+  private readonly settling = new Set<Promise<void>>()
   private disposed = false
   private screenshotBusy = false
   constructor(private readonly options: MediaCaptureOptions) {
@@ -96,45 +97,68 @@ export class MediaCapture {
     await job.work
     return structuredClone(job.view)
   }
-  async finish(id: string): Promise<CaptureExport> {
+  finish(id: string): Promise<CaptureExport> {
     this.enabled()
     const job = this.job(id)
     if (job.view.phase !== 'recording' || job.accepted < 2) throw new CaptureError('invalid-arguments')
     job.view.phase = 'encoding'
     const output = containedPath(job.directory, path.join(job.directory, 'recording.gif'))
-    try {
-      await job.work
-      this.current(job)
-      const destination = await this.options.chooseDestination('gif')
-      if (destination === null) return { status: 'cancelled', path: null }
-      this.destination(destination, '.gif')
-      this.current(job)
-      job.work = this.options.encode({ directory: job.directory, output, fps: job.view.options.fps, width: job.view.options.width }, job.controller.signal)
-      void job.work.catch(() => {})
-      await job.work
-      this.current(job)
-      const stat = await fs.stat(output)
-      if (!stat.isFile() || stat.size < 6 || stat.size > 64 * 1024 * 1024) throw new CaptureError('capture-failed')
-      const bytes = await fs.readFile(output)
-      if (!['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii'))) throw new CaptureError('capture-failed')
-      this.current(job)
-      await fs.writeFile(destination, bytes)
-      return { status: 'saved', path: destination }
-    } catch (error) { throw error instanceof CaptureError ? error : new CaptureError('capture-failed') }
-    finally { this.jobs.delete(id); await this.cleanup(job) }
+    const run = (async (): Promise<CaptureExport> => {
+      try {
+        await job.work
+        this.current(job)
+        const destination = await this.options.chooseDestination('gif')
+        if (destination === null) return { status: 'cancelled', path: null }
+        this.destination(destination, '.gif')
+        this.current(job)
+        job.work = this.options.encode({ directory: job.directory, output, fps: job.view.options.fps, width: job.view.options.width }, job.controller.signal)
+        void job.work.catch(() => {})
+        await job.work
+        this.current(job)
+        const stat = await fs.stat(output)
+        if (!stat.isFile() || stat.size < 6 || stat.size > 64 * 1024 * 1024) throw new CaptureError('capture-failed')
+        const bytes = await fs.readFile(output)
+        if (!['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii'))) throw new CaptureError('capture-failed')
+        this.current(job)
+        await fs.writeFile(destination, bytes)
+        return { status: 'saved', path: destination }
+      } catch (error) { throw error instanceof CaptureError ? error : new CaptureError('capture-failed') }
+      finally {
+        this.jobs.delete(id)
+        await this.cleanup(job)
+      }
+    })()
+    void this.trackSettlement(run.then(() => undefined, () => undefined))
+    return run
   }
   async cancel(id: string): Promise<{ cancelled: boolean }> {
     const job = this.jobs.get(id)
     if (!job) return { cancelled: false }
     job.controller.abort()
     this.jobs.delete(id)
-    await job.work.catch(() => {})
-    await this.cleanup(job)
+    await this.trackSettlement((async () => {
+      await job.work.catch(() => {})
+      await this.cleanup(job)
+    })())
     return { cancelled: true }
+  }
+  /** Abort all active recording/encoding jobs and wait for in-flight finalizations/cancellations to finish. */
+  async cancelAll(): Promise<boolean> {
+    const ids = [...this.jobs.keys()]
+    const hadWork = ids.length > 0 || this.settling.size > 0
+    await Promise.all([
+      ...ids.map(id => this.cancel(id)),
+      ...[...this.settling].map(work => work.catch(() => {})),
+    ])
+    return hadWork
   }
   async dispose(): Promise<void> {
     this.disposed = true
-    await Promise.all([...this.jobs.keys()].map(id => this.cancel(id)))
+    await this.cancelAll()
+  }
+  private trackSettlement(work: Promise<void>): Promise<void> {
+    this.settling.add(work)
+    return work.finally(() => { this.settling.delete(work) })
   }
   private job(id: string): Job { const job = this.jobs.get(id); if (!job) throw new CaptureError('recording-not-found'); return job }
   private enabled(): void { if (this.disposed || !this.settings.enabled) throw new CaptureError('disabled') }

@@ -31,8 +31,54 @@ import type { ActiveProfile } from '../core/activeProfile'
 import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
 import { FrameHashSampler, type FrameMeasureRequest, type FrameMeasurement } from '../sync/frameHashSampler'
 import { apiClient } from './apiClient'
-import type { AppSettings } from './settings'
-import { DEFAULT_SETTINGS, loadSettings, saveSettings } from './settings'
+import type { AppSettings, DanmakuSettings } from './settings'
+import { DEFAULT_SETTINGS, SETTINGS_KEY, loadSettings, readStoredSettings, saveSettings } from './settings'
+import type { ShortcutAction, ShortcutBindings } from './shortcuts'
+
+export type AppSettingsPatch = Partial<Omit<AppSettings, 'volume' | 'muted' | 'shortcuts' | 'frameHashRegions' | 'danmaku'>> & {
+  volume?: Partial<AppSettings['volume']>
+  muted?: Partial<AppSettings['muted']>
+  shortcuts?: Partial<ShortcutBindings>
+  frameHashRegions?: Partial<AppSettings['frameHashRegions']>
+  danmaku?: Partial<Omit<DanmakuSettings, 'filter'>> & {
+    filter?: Partial<DanmakuSettings['filter']>
+  }
+}
+
+function applySettingsPatch(base: AppSettings, patch: AppSettingsPatch): AppSettings {
+  let shortcuts = base.shortcuts
+  if (patch.shortcuts) {
+    const nextShortcuts: Record<ShortcutAction, readonly string[]> = { ...base.shortcuts }
+    const patchedActions = Object.keys(patch.shortcuts) as ShortcutAction[]
+    const claimedCodes = new Set<string>()
+    for (const action of patchedActions) {
+      const value = patch.shortcuts[action]
+      if (value !== undefined) {
+        nextShortcuts[action] = [...value]
+        for (const code of value) claimedCodes.add(code)
+      }
+    }
+    for (const action of Object.keys(nextShortcuts) as ShortcutAction[]) {
+      if (!patchedActions.includes(action)) {
+        nextShortcuts[action] = nextShortcuts[action].filter(code => !claimedCodes.has(code))
+      }
+    }
+    shortcuts = nextShortcuts
+  }
+  return {
+    ...base,
+    ...patch,
+    volume: patch.volume ? { ...base.volume, ...patch.volume } : base.volume,
+    muted: patch.muted ? { ...base.muted, ...patch.muted } : base.muted,
+    shortcuts,
+    frameHashRegions: patch.frameHashRegions ? { ...base.frameHashRegions, ...patch.frameHashRegions } : base.frameHashRegions,
+    danmaku: patch.danmaku ? {
+      ...base.danmaku,
+      ...patch.danmaku,
+      filter: patch.danmaku.filter ? { ...base.danmaku.filter, ...patch.danmaku.filter } : base.danmaku.filter,
+    } : base.danmaku,
+  }
+}
 import type { HuyaOfficialMatch } from '../../electron/featureContracts'
 import type { BufferState } from '../../electron/bufferManager'
 import { colorForIndex } from '../../server/danmaku/douyuProtocol'
@@ -183,6 +229,7 @@ export class Session {
   private interruptedAutomaticSeek: typeof this.automaticSeek = null
   private releaseBuffer: (() => void) | undefined
   private releaseFeatures: (() => void) | undefined
+  private releaseStorageSync: (() => void) | undefined
   private danmakuPreferences: DanmakuPreferences = { ...DEFAULT_DANMAKU_PREFERENCES }
   private readonly danmakuProcessor = new DanmakuProcessor()
   private playbackDrain: Promise<unknown> = Promise.resolve()
@@ -330,6 +377,19 @@ export class Session {
         this.setPresentationReduced(value.phase === 'ready' && value.options?.lowPower === true)
       }
     })
+    if (!this.storage && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onStorage = (event: StorageEvent): void => {
+        if (this.disposed || (event.key !== SETTINGS_KEY && event.key !== null)) return
+        const next = loadSettings()
+        if (JSON.stringify(next) === JSON.stringify(this.settingsValue)) return
+        this.applySyncedSettings(next)
+        this.notify()
+      }
+      window.addEventListener('storage', onStorage)
+      this.releaseStorageSync = () => {
+        window.removeEventListener('storage', onStorage)
+      }
+    }
     this.startPlaybackObservation()
   }
 
@@ -560,25 +620,58 @@ export class Session {
 
   // ---------------------------------------------------------------- settings
 
-  updateSettings(patch: Partial<AppSettings>): void {
+  private latestSettingsBase(): AppSettings {
+    return this.storage ? this.settingsValue : (readStoredSettings() ?? this.settingsValue)
+  }
+
+  private persistSettingsPatch(patch: AppSettingsPatch): void {
+    const next = applySettingsPatch(this.latestSettingsBase(), patch)
+    this.applySyncedSettings(next)
+    saveSettings(this.settingsValue, this.storage)
+  }
+
+  private applySyncedSettings(next: AppSettings): void {
+    const previous = this.settingsValue
+    const regionsChanged = JSON.stringify(next.frameHashRegions) !== JSON.stringify(previous.frameHashRegions)
+      || JSON.stringify(next.frameHashMasks) !== JSON.stringify(previous.frameHashMasks)
+    const filterChanged = JSON.stringify(next.danmaku.filter) !== JSON.stringify(previous.danmaku.filter)
+    const audioChanged = JSON.stringify(next.volume) !== JSON.stringify(previous.volume)
+      || JSON.stringify(next.muted) !== JSON.stringify(previous.muted)
+    const syncConfigChanged = next.autoSyncIntervalSeconds !== previous.autoSyncIntervalSeconds
+      || next.seekThresholdSeconds !== previous.seekThresholdSeconds
+    this.settingsValue = next
+    if (filterChanged) this.filter = compileDanmakuFilter(next.danmaku.filter)
+    if (audioChanged) this.applyAudioSettings()
+    if (syncConfigChanged) {
+      this.autoSync.configure({
+        schedulerIntervalSeconds: next.autoSyncIntervalSeconds,
+        seekThresholdSeconds: next.seekThresholdSeconds,
+      })
+    }
+    if (regionsChanged) {
+      this.autoSync.cancel(false)
+      this.frameSampler?.dispose()
+      this.frameSampler = null
+      this.refreshFrameCapture()
+    }
+  }
+
+  updateSettings(patch: AppSettingsPatch): void {
     if (patch.recognitionMode !== undefined || patch.frameHashRegions || patch.frameHashMasks) {
       this.autoSync.cancel(false)
       this.frameSampler?.dispose()
       this.frameSampler = null
     }
-    this.settingsValue = { ...this.settingsValue, ...patch }
-    saveSettings(this.settingsValue, this.storage)
+    this.persistSettingsPatch(patch)
     this.refreshFrameCapture()
     this.notify()
   }
 
-  updateDanmakuSettings(patch: Partial<AppSettings['danmaku']>): void {
-    const danmaku = { ...this.settingsValue.danmaku, ...patch }
-    this.settingsValue = { ...this.settingsValue, danmaku }
+  updateDanmakuSettings(patch: Partial<Omit<DanmakuSettings, 'filter'>> & { filter?: Partial<DanmakuSettings['filter']> }): void {
+    this.persistSettingsPatch({ danmaku: patch })
     // Recompiling here rather than per frame means a bad regex is reported once, at the
     // moment it is typed, instead of being retried against every message.
-    if (patch.filter) this.filter = compileDanmakuFilter(danmaku.filter)
-    saveSettings(this.settingsValue, this.storage)
+    if (patch.filter) this.filter = compileDanmakuFilter(this.settingsValue.danmaku.filter)
     this.notify()
   }
 
@@ -595,14 +688,12 @@ export class Session {
     // `muted` — so tell it explicitly rather than only recording it, or the icon and the
     // next reload would disagree with the slider.
     this.engine.setMuted(role, volume === 0)
-    const volumes = { ...this.settingsValue.volume, [role]: volume }
-    const muted = { ...this.settingsValue.muted, [role]: volume === 0 }
-    this.updateSettings({ volume: volumes, muted })
+    this.updateSettings({ volume: { [role]: volume }, muted: { [role]: volume === 0 } })
   }
 
   setMuted(role: SourceRole, muted: boolean): void {
     this.engine.setMuted(role, muted)
-    this.updateSettings({ muted: { ...this.settingsValue.muted, [role]: muted } })
+    this.updateSettings({ muted: { [role]: muted } })
   }
 
   /** Push stored volumes into freshly created elements. */
@@ -1963,6 +2054,7 @@ export class Session {
     if (this.disposed) return
     this.cancelLiveCatchup(false)
     this.stopPlaybackObservation()
+    this.releaseStorageSync?.()
     this.releaseFeatures?.()
     this.invalidateOffsetRequests()
     this.disposed = true

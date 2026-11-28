@@ -129,8 +129,52 @@ describe('app origin and document boundary', async () => {
     for (const raw of ['https://app/', 'app://evil/', 'app://app.evil/', 'app://app:80/', 'app://user@app/', 'file:///index.html', 'invalid']) expect(isAppOrigin(raw)).toBe(false)
   })
   it('permits only app document routes to receive IPC', async () => {
-    for (const raw of ['app://app/', 'app://app/index.html', 'app://app/pip', 'app://app/pip/']) expect(isAppDocument(raw)).toBe(true)
+    for (const raw of ['app://app/', 'app://app/index.html', 'app://app/pip', 'app://app/pip/', 'app://app/start', 'app://app/start/', 'app://app/player', 'app://app/player/']) expect(isAppDocument(raw)).toBe(true)
     for (const raw of ['app://app/admin', 'app://app/admin/', 'app://app/media/id', 'app://app/assets/app.js', 'app://app/api/health', 'https://example.com/']) expect(isAppDocument(raw)).toBe(false)
+  })
+  it('supports dual primary start/player windows while scoping workspace commands and task rooms to player', async () => {
+    const start = windowFixture(10, 'app://app/start')
+    const player = windowFixture(11, 'app://app/player')
+    const pip = windowFixture(12, 'app://app/pip')
+    const closeIdleRoom = vi.fn()
+    const f = fixture()
+    ;(f.service.relay as unknown as { closeIdleRoom: typeof closeIdleRoom }).closeIdleRoom = closeIdleRoom
+    f.installed.registerWindow(start, { role: 'start' })
+    f.installed.registerWindow(player, { role: 'player' })
+    f.installed.registerWindow(pip)
+
+    // Both start and player receive ordinary feature events; only player receives workspace-command.
+    f.emitFeatures({ topic: 'workspace', data: { mode: 'split' } })
+    expect(start.send).toHaveBeenCalledWith('stream-syncer:features', { topic: 'workspace', data: { mode: 'split' } })
+    expect(player.send).toHaveBeenCalledWith('stream-syncer:features', { topic: 'workspace', data: { mode: 'split' } })
+    expect(pip.send).not.toHaveBeenCalled()
+
+    vi.mocked(start.send).mockClear()
+    vi.mocked(player.send).mockClear()
+    f.emitFeatures({ topic: 'workspace-command', data: { id: '1', action: { kind: 'open-player' } } })
+    expect(player.send).toHaveBeenCalledWith('stream-syncer:features', { topic: 'workspace-command', data: { id: '1', action: { kind: 'open-player' } } })
+    expect(start.send).not.toHaveBeenCalled()
+
+    // Start Menu cannot invoke playback-owning methods or open/close danmaku subscriptions.
+    for (const method of ['resolve', 'switchQuality', 'stopBuffer', 'openStreamSession', 'openEnhancedPip', 'beginGifRecording', 'sendDouyinMessage', 'activateDouyuRoom']) {
+      expect(await f.callFrom(start, 'invoke', method, {})).toMatchObject({ ok: false, code: 'forbidden' })
+    }
+    expect(await f.callFrom(start, 'subscribe', 'douyin:100', '1')).toMatchObject({ ok: false, code: 'forbidden' })
+    expect(await f.callFrom(start, 'unsubscribe', '1')).toMatchObject({ ok: false, code: 'forbidden' })
+    expect(await f.callFrom(start, 'invoke', 'health', undefined)).toMatchObject({ ok: true })
+    expect(await f.callFrom(start, 'invoke', 'setCaptureEnabled', { enabled: true })).toMatchObject({ ok: true })
+
+    // Renderer crash/exit immediately clears subscriptions and closes idle rooms.
+    await f.callFrom(player, 'subscribe', '288016', '2')
+    player.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+    expect(closeIdleRoom).toHaveBeenCalledWith('288016')
+    closeIdleRoom.mockClear()
+
+    // Destroying the player window immediately closes idle rooms on its subscriptions.
+    await f.callFrom(player, 'subscribe', '6979222', '3')
+    player.emit('destroyed')
+    expect(closeIdleRoom).toHaveBeenCalledWith('6979222')
+    f.installed.dispose()
   })
   it('uses a CSP without remote scripts, frames, JS eval or wildcard sources', async () => {
     expect(CONTENT_SECURITY_POLICY).toContain("default-src 'none'")

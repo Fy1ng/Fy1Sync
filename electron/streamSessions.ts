@@ -89,6 +89,14 @@ export class StreamSessions {
     await this.acquisition.stop(id)
     return this.snapshot()
   }
+  async closeAll(): Promise<void> {
+    if (this.disposed || this.sessions.size === 0) return
+    const ids = [...this.sessions.keys()]
+    for (const runtime of this.sessions.values()) ++runtime.revision
+    this.sessions.clear()
+    this.publish()
+    await Promise.allSettled(ids.map(id => this.acquisition.stop(id)))
+  }
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true

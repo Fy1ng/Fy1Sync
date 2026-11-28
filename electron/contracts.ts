@@ -18,7 +18,7 @@ import type { FeatureMethods, FeatureEvent } from './featureContracts'
 import type { EmbeddedLoginMethods, EmbeddedLoginState } from './embeddedLoginContracts'
 import type { BrowserImportMethods } from './browserImportContracts'
 
-export interface WindowState { maximized: boolean; fullscreen: boolean; focused: boolean }
+export interface WindowState { maximized: boolean; fullscreen: boolean; focused: boolean; titleTag?: string }
 
 export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, BrowserImportMethods {
   getDouyinSendState: { args: undefined | { refresh: true }; result: import('../src/core/douyinMessage').DouyinSendState }

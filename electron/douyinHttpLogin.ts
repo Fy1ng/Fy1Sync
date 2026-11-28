@@ -63,6 +63,10 @@ export class DouyinHttpLoginController {
   constructor(private readonly options: DouyinHttpLoginOptions) {}
   private now(): number { return (this.options.now ?? Date.now)() }
   state(): EmbeddedLoginState | null { return this.active ? structuredClone(this.active.state) : null }
+  ownerWebContentsId(): number | null {
+    return this.active && !this.active.owner.isDestroyed() && !this.active.owner.webContents.isDestroyed()
+      ? this.active.owner.webContents.id : null
+  }
   subscribe(listener: (state: EmbeddedLoginState | null) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)

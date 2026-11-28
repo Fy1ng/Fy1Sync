@@ -40,4 +40,17 @@ describe('desktop title bar', () => {
     expect(screen.getByRole('button', { name: '最大化' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '关闭' })).toBeInTheDocument()
   })
+
+  it('displays runtime test tag and optional window detail in the titlebar and document title', async () => {
+    const state: WindowState = { maximized: false, fullscreen: false, focused: true, titleTag: '测试 · 双窗' }
+    vi.stubGlobal('streamSyncer', { platform: 'win32' })
+    vi.spyOn(apiClient, 'getWindowState').mockResolvedValue({ ok: true, value: state })
+    vi.spyOn(apiClient, 'subscribeWindowState').mockImplementation(() => () => {})
+    const { rerender } = render(<TitleBar />)
+    expect(await screen.findByText('测试 · 双窗')).toBeInTheDocument()
+    expect(document.title).toBe('Fy1Sync [测试 · 双窗]')
+    rerender(<TitleBar detail="开始菜单" />)
+    expect(screen.getByText('开始菜单')).toBeInTheDocument()
+    expect(document.title).toBe('Fy1Sync [测试 · 双窗] - 开始菜单')
+  })
 })

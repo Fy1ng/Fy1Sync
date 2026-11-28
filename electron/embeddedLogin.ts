@@ -103,6 +103,12 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
   }
 
   state(): EmbeddedLoginState | null { return this.httpDouyin?.state() ?? (this.active ? { ...this.active.state } : null) }
+  ownerWebContentsId(): number | null {
+    const httpOwner = this.httpDouyin?.ownerWebContentsId()
+    if (httpOwner !== null && httpOwner !== undefined) return httpOwner
+    return this.active && !this.active.owner.isDestroyed() && !this.active.owner.webContents.isDestroyed()
+      ? this.active.owner.webContents.id : null
+  }
   subscribe(listener: (state: EmbeddedLoginState | null) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
