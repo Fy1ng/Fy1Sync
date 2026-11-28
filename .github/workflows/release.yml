@@ -91,14 +91,14 @@ jobs:
             .tools/wasm-bindgen
             ~/.cargo/registry
             ~/.cargo/git
-          key: wasm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'scripts/build-wasm.mjs') }}
+          key: wasm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/browser-credentials/Cargo.lock', 'scripts/build-wasm.mjs') }}
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         id: native-cache
         with:
           path: |
             .packaging/downloads
             .packaging/ffmpeg-build
-          key: native-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/*lock.json', 'packaging/ffmpeg/**', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}
+          key: native-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'packaging/*lock.json', 'packaging/provider-dependency-patches.json', 'packaging/ffmpeg/**', 'scripts/prepare-tools.mjs', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}
       - run: npm ci
       - run: rustup target add wasm32-unknown-unknown
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -147,11 +147,18 @@ jobs:
       - name: Prepare canonical test environment
         if: runner.os == 'Windows'
         run: node scripts/prepare-ci-test-env.mjs
+      - name: Run core unit and Rust tests (macOS and Linux)
+        if: runner.os != 'Windows'
+        run: |
+          npx vitest run --exclude src/wasm/replay.parity.test.ts --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
+          cargo test --workspace --locked
       - name: Run unit and Rust tests
         if: runner.os == 'Windows'
         run: |
+          node --test scripts/prepare-team-logos.test.mjs
           npm test -- --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
           cargo test --workspace --locked
+          cargo test --manifest-path crates/browser-credentials/Cargo.toml --locked
       - name: Start packaged desktop application
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -195,7 +202,7 @@ jobs:
             .tools/wasm-bindgen
             ~/.cargo/registry
             ~/.cargo/git
-          key: wasm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'scripts/build-wasm.mjs') }}
+          key: wasm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/browser-credentials/Cargo.lock', 'scripts/build-wasm.mjs') }}
       - name: Cache verified native tool builds
         if: always() && steps.native-cache.outputs.cache-hit != 'true' && hashFiles('.packaging/ffmpeg-build/out/**/build-manifest.json') != ''
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -203,7 +210,7 @@ jobs:
           path: |
             .packaging/downloads
             .packaging/ffmpeg-build
-          key: native-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/*lock.json', 'packaging/ffmpeg/**', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}
+          key: native-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'packaging/*lock.json', 'packaging/provider-dependency-patches.json', 'packaging/ffmpeg/**', 'scripts/prepare-tools.mjs', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}
 
   release:
     name: Publish complete desktop release

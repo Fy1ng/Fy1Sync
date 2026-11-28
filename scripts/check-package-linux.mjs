@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { fingerprintRelease } from './package-archive.mjs'
-import { packagingTarget } from './packaging-platform.mjs'
+import { assertRequiredPackageLicenses, packagingTarget } from './packaging-platform.mjs'
 import { elfArchitecture, verifyLinuxRuntime } from './build-ffmpeg-linux.mjs'
 import { fileIdentity, macRun as nativeRun } from './build-ffmpeg-mac.mjs'
 
@@ -50,6 +50,7 @@ export async function checkLinuxPackage() {
   assert(network.unpacked && physical.isFile() && !physical.isSymbolicLink() && physical.size === network.size, 'Linux physical network runtime differs')
   const tree = await fingerprintRelease(directory, { forbiddenPath })
   const tools = path.join(resources, 'tools'), inventory = JSON.parse(await readFile(path.join(tools, 'inventory.json'), 'utf8'))
+  await assertRequiredPackageLicenses({ toolsDir: tools, electronLicenseDir: directory })
   const actual = [...tree.files.keys()].filter(name => name.startsWith('resources/tools/')).map(name => name.slice('resources/tools/'.length))
   assert(actual.length === inventory.length + 1 && actual.includes('inventory.json'), 'Linux tool inventory count differs')
   for (const entry of inventory) {

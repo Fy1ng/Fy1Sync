@@ -1,13 +1,31 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { macCapabilities, macConfigure, macMinimumSystemVersion, macNativeBuildEnvironment, macPackagingEnvironment, macRuntimeFiles, nativeMacArch, npmCliPath, packagingTarget, prepareBuilderCache, validateToolAsset } from './packaging-platform.mjs'
+import {
+  REQUIRED_TOOL_LICENSE_FILES,
+  assertRequiredPackageLicenses,
+  computeMaxInstallDir,
+  macCapabilities,
+  macConfigure,
+  macMinimumSystemVersion,
+  macNativeBuildEnvironment,
+  macPackagingEnvironment,
+  macRuntimeFiles,
+  nativeMacArch,
+  npmCliPath,
+  packagingTarget,
+  prepareBuilderCache,
+  validateToolAsset,
+} from './packaging-platform.mjs'
 import { assertProviderDependencies } from './provider-dependencies.mjs'
+import { resolveIsolatedLoginSource } from './studio-login.mjs'
+import { defaultDevUserDataDir, resolveElectronLaunchEnv } from './start-electron.mjs'
+import { resolveDevLaunchEnv } from './start-dev.mjs'
 
 const lock = JSON.parse(await readFile(new URL('../packaging/ffmpeg/build-lock.json', import.meta.url), 'utf8'))
 const config = createRequire(import.meta.url)('../electron-builder.config.cjs')
@@ -81,17 +99,19 @@ test('builder keeps Windows targets and exposes architecture-labelled macOS DMG/
   assert.deepEqual(config.linux.target, ['deb', 'AppImage', 'tar.gz'])
   assert.equal(config.mac.artifactName, 'Fy1Sync-${version}-mac-${arch}.${ext}')
   assert.ok(config.files.includes('electron/login-card-preload.cjs'))
+  assert.equal(config.copyright, 'Copyright (C) 2026 Fy1ng')
 })
 
-test('macOS builder config defaults to valid ad-hoc signing and switches cleanly for real certificates', async () => {
+test('macOS builder config defaults to valid ad-hoc signing and preserves DMG drag layout with certificates', async () => {
   const req = createRequire(import.meta.url)
   const configPath = req.resolve('../electron-builder.config.cjs')
   const { validateConfiguration } = req('../node_modules/app-builder-lib/out/util/config/config.js')
   const { log } = req('../node_modules/builder-util')
   const loadWithEnv = overrides => {
-    const saved = { CSC_LINK: process.env.CSC_LINK, CSC_NAME: process.env.CSC_NAME, CSC_KEYCHAIN: process.env.CSC_KEYCHAIN }
+    const keys = ['CSC_LINK', 'CSC_NAME', 'CSC_KEYCHAIN', 'APPLE_ID', 'APPLE_API_KEY', 'APPLE_KEYCHAIN_PROFILE']
+    const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]))
     try {
-      for (const key of Object.keys(saved)) delete process.env[key]
+      for (const key of keys) delete process.env[key]
       Object.assign(process.env, overrides)
       delete req.cache[configPath]
       return req(configPath)
@@ -103,6 +123,10 @@ test('macOS builder config defaults to valid ad-hoc signing and switches cleanly
       delete req.cache[configPath]
     }
   }
+  const expectedDmgContents = [
+    { x: 140, y: 110, type: 'file', name: 'Fy1Sync.app' },
+    { x: 400, y: 110, type: 'link', path: '/Applications' },
+  ]
   const adhoc = loadWithEnv({})
   await validateConfiguration({ ...adhoc }, log)
   assert.equal(adhoc.mac.identity, '-')
@@ -111,10 +135,7 @@ test('macOS builder config defaults to valid ad-hoc signing and switches cleanly
   assert.equal(adhoc.mac.extraFiles, undefined)
   assert.deepEqual(adhoc.mac.extraResources.map(entry => entry.to), ['LICENSE.electron.txt', 'LICENSES.chromium.html'])
   assert.equal(adhoc.dmg.background, 'packaging/dmg-background.png')
-  assert.deepEqual(adhoc.dmg.contents, [
-    { x: 140, y: 110, type: 'file', name: 'Fy1Sync.app' },
-    { x: 400, y: 110, type: 'link', path: '/Applications' },
-  ])
+  assert.deepEqual(adhoc.dmg.contents, expectedDmgContents)
   const adhocIgnore = new RegExp(adhoc.mac.signIgnore[0])
   assert.equal(adhocIgnore.test('/tmp/Fy1Sync.app'), false)
   assert.equal(adhocIgnore.test('/tmp/Fy1Sync.app/Contents/MacOS/Fy1Sync'), false)
@@ -127,13 +148,19 @@ test('macOS builder config defaults to valid ad-hoc signing and switches cleanly
   assert.equal(signed.mac.identity, undefined)
   assert.equal(signed.mac.hardenedRuntime, true)
   assert.equal(signed.mac.timestamp, undefined)
-  assert.deepEqual(signed.dmg, {})
+  assert.equal(signed.dmg.background, 'packaging/dmg-background.png')
+  assert.deepEqual(signed.dmg.contents, expectedDmgContents)
   const signedIgnore = new RegExp(signed.mac.signIgnore[0])
   assert.equal(signedIgnore.test('/tmp/Fy1Sync.app/Contents/Resources/tools/yt-dlp'), false)
   assert.equal(signedIgnore.test('/tmp/Fy1Sync.app/Contents/Resources/tools/yt-dlp-LICENSE.txt'), true)
   assert.equal(signedIgnore.test('/tmp/Fy1Sync.app/Contents/Resources/team-logos/events/logos/a.png'), true)
   assert.equal(signedIgnore.test('/tmp/Fy1Sync.app/Contents/Resources/tools/ffmpeg/ffmpeg'), false)
   assert.equal(signedIgnore.test('/tmp/Fy1Sync.app/Contents/Resources/tools/ffmpeg/libavcodec.63.dylib'), false)
+
+  const notarized = loadWithEnv({ CSC_LINK: 'certificate.p12', APPLE_ID: 'dev@example.com' })
+  await validateConfiguration({ ...notarized }, log)
+  assert.equal(notarized.dmg.background, undefined)
+  assert.deepEqual(notarized.dmg.contents, expectedDmgContents)
 
   const bg1x = await readFile(fileURLPath('../packaging/dmg-background.png'))
   const bg2x = await readFile(fileURLPath('../packaging/dmg-background@2x.png'))
@@ -216,34 +243,73 @@ test('npm CLI discovery uses a real npm entry without shell command construction
   assert.throws(() => npmCliPath({ npm_execpath: '/missing/npm-cli.js' }, '/missing/node'))
 })
 
-test('NSIS customInit never silently quits interactive launches on long default paths', async () => {
+test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller, and isolates process checks', async () => {
   const installerNshPath = fileURLPath('../packaging/installer.nsh')
   const installerNsh = await readFile(installerNshPath, 'utf8')
+
+  assert.equal(installerNsh.includes('${StrContains}'), false, 'installer.nsh must not use substring StrContains matching')
+  assert.match(installerNsh, /!macro fy1NormalizeInstDir/)
+  assert.match(installerNsh, /!macro customPageAfterChangeDir[\s\S]*?!define MUI_PAGE_CUSTOMFUNCTION_PRE fy1InstFilesPre/)
+  const macroBody = name => installerNsh.match(new RegExp(`!macro ${name}\\b[^\\r\\n]*\\r?\\n([\\s\\S]*?)!macroend`))?.[1]
+  assert.match(macroBody('customUnInit'), /!insertmacro fy1RequireUninstallTarget/)
+  assert.match(macroBody('customCheckAppRunning'), /!ifdef BUILD_UNINSTALLER\s+!insertmacro fy1RequireUninstallTarget/)
+  const uninstallGuard = macroBody('fy1RequireUninstallTarget')
+  assert.match(uninstallGuard, /ReadRegStr \$R6 HKCU "\$\{INSTALL_REGISTRY_KEY\}" InstallLocation/)
+  assert.match(uninstallGuard, /Call un\.fy1IsSafeUninstallDirectory/)
+  assert.match(uninstallGuard, /SetErrorLevel 2\s+Quit/)
+  const fallbackKill = macroBody('fy1KillRunningProcesses').split('${Else}')[1]
+  assert.deepEqual([...fallbackKill.matchAll(/\btaskkill\b[^\r\n]*?\/IM "([^"]+)"/gi)].map(match => match[1]), ['${APP_EXECUTABLE_FILENAME}'])
+  assert.doesNotMatch(fallbackKill, /\btaskkill\b[^\r\n]*?\/T\b/i)
+  assert.match(installerNsh, /!macro customCheckAppRunning[\s\S]*?SetEnvironmentVariable\(t "FY1SYNC_CHECK_DIR"/)
+  assert.equal(/StartsWith\(['"`]\$INSTDIR/.test(installerNsh), false, 'customCheckAppRunning must never interpolate $INSTDIR into PowerShell strings')
+  assert.match(installerNsh, /!macro customInstall[\s\S]*?RMDir "\$LOCALAPPDATA\\fy1sync-updater"/)
+  assert.match(installerNsh, /!macro customUnInstall[\s\S]*?RMDir "\$LOCALAPPDATA\\fy1sync-updater"/)
+
   const customInitMatch = installerNsh.match(/!macro customInit\r?\n([\s\S]*?)!macroend/)
   assert.ok(customInitMatch, 'customInit macro must exist')
   const customInit = customInitMatch[1]
+  assert.match(customInit, /!insertmacro fy1NormalizeInstDir "\$INSTDIR" \$R7\s*\r?\n\s*StrCpy \$INSTDIR \$R7/)
   assert.match(customInit, /\$\{If\}\s+\$\{isForAllUsers\}[\s\S]*?\$\{IfNot\}\s+\$\{Silent\}\s*\r?\n\s*MessageBox\s+MB_OK\|MB_ICONSTOP/)
   assert.match(customInit, /\$\{If\}\s+\$R8\s*>\s*\$\{STREAM_SYNC_MAX_INSTALL_DIR\}[\s\S]*?\$\{If\}\s+\$\{Silent\}\s*\r?\n\s*SetErrorLevel\s+2\s*\r?\n\s*Quit\s*\r?\n\s*\$\{EndIf\}/)
   assert.match(customInit, /\$\{If\}\s+\$\{isUpdated\}\s*\r?\n\s*MessageBox\s+MB_OK\|MB_ICONSTOP[\s\S]*?Quit\s*\r?\n\s*\$\{EndIf\}/)
   assert.match(customInit, /MessageBox\s+MB_OK\|MB_ICONEXCLAMATION/)
 
   if (process.platform !== 'win32') return
-  const makensis = await findCachedFile(fileURLPath('../.packaging/builder-cache'), full => path.basename(full) === 'makensis.exe')
-  const pluginsDir = await findCachedFile(fileURLPath('../.packaging/builder-cache'), full => path.basename(full) === 'StdUtils.dll' && full.includes('x86-unicode'))
+  const cacheCandidates = [
+    fileURLPath('../.packaging/builder-cache'),
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'electron-builder', 'Cache') : '',
+  ].filter(Boolean)
+  let makensis = null, pluginsDir = null
+  for (const dir of cacheCandidates) {
+    makensis ??= await findCachedFile(dir, full => path.basename(full) === 'makensis.exe')
+    pluginsDir ??= await findCachedFile(dir, full => path.basename(full) === 'StdUtils.dll' && full.includes('x86-unicode'))
+    if (makensis && pluginsDir) break
+  }
   if (!makensis || !pluginsDir) return
 
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-nsis-init-'))
+  const existingCustom = path.join(tempRoot, 'custom-dir')
+  const maxDirectoryLength = Math.max(100, existingCustom.length)
+  const registryKey = `Software\\Fy1Sync-NSIS-Test-${path.basename(tempRoot)}`
   try {
     await mkdir(path.join(tempRoot, '.packaging'), { recursive: true })
-    await writeFile(path.join(tempRoot, '.packaging', 'install-path-limit.nsh'), '!define STREAM_SYNC_MAX_INSTALL_DIR 100\n')
+    await writeFile(path.join(tempRoot, '.packaging', 'install-path-limit.nsh'), `!define STREAM_SYNC_MAX_INSTALL_DIR ${maxDirectoryLength}\n`)
     const nsisInclude = fileURLPath('../node_modules/app-builder-lib/templates/nsis/include')
     const outExe = path.join(tempRoot, 'harness.exe')
+    const unGenExe = path.join(tempRoot, 'ungen.exe')
+    const outUnExe = path.join(tempRoot, 'unharness.exe')
+    const outPathFile = path.join(tempRoot, 'resolved-instdir.txt')
     const scriptPath = path.join(tempRoot, 'harness.nsi')
     const script = [
       'Unicode true',
       'RequestExecutionLevel user',
+      'Name "Fy1Sync"',
       'InstallDir "$LOCALAPPDATA\\Programs\\Fy1Sync"',
+      '!ifndef BUILD_UNINSTALLER',
       `OutFile "${outExe}"`,
+      '!else',
+      `OutFile "${unGenExe}"`,
+      '!endif',
       `!addincludedir "${nsisInclude}"`,
       `!addplugindir /x86-unicode "${path.dirname(pluginsDir)}"`,
       `!include "${path.join(nsisInclude, 'StdUtils.nsh')}"`,
@@ -258,38 +324,318 @@ test('NSIS customInit never silently quits interactive launches on long default 
       '!macroend',
       '!define isForAllUsers `"" isForAllUsers ""`',
       `!include "${installerNshPath}"`,
+      '!define APP_EXECUTABLE_FILENAME "Fy1Sync.exe"',
+      '!define UNINSTALL_FILENAME "Uninstall Fy1Sync.exe"',
       '!include "MUI2.nsh"',
-      '!include "StrContains.nsh"',
-      'Var isForceCurrentInstall',
-      'Var newDesktopLink',
-      'Var oldDesktopLink',
-      'Var appExe',
       '!insertmacro customHeader',
+      'Var isForceCurrentInstall',
+      'Var CmdPath',
+      'Var PowerShellPath',
+      '!ifndef BUILD_UNINSTALLER',
+      'Var newDesktopLink',
+      'Var appExe',
+      '!include "StrContains.nsh"',
+      'Function instFilesPre',
+      '  ${StrContains} $0 "${APP_FILENAME}" $INSTDIR',
+      '  ${If} $0 == ""',
+      '    StrCpy $INSTDIR "$INSTDIR\\${APP_FILENAME}"',
+      '  ${EndIf}',
+      'FunctionEnd',
+      '!insertmacro customPageAfterChangeDir',
+      '!insertmacro MUI_PAGE_INSTFILES',
+      '!insertmacro customFinishPage',
+      '!insertmacro MUI_LANGUAGE "SimpChinese"',
+      'LangString appRunning ${LANG_SIMPCHINESE} "App running"',
+      'LangString appClosing ${LANG_SIMPCHINESE} "App closing"',
+      'LangString appCannotBeClosed ${LANG_SIMPCHINESE} "App cannot be closed"',
       'Function .onInit',
+      '  StrCpy $newDesktopLink ""',
+      '  StrCpy $appExe ""',
+      '  !insertmacro customInstallMode',
+      '  StrCmp $isForceCurrentInstall "1" +1 +1',
       '  !insertmacro customInit',
+      `  FileOpen $0 "${outPathFile}" w`,
+      '  FileWrite $0 "$INSTDIR"',
+      '  FileClose $0',
       'FunctionEnd',
       'Section "noop"',
+      '  StrCpy $CmdPath "$EXEDIR\\missing-cmd.exe"',
+      '  StrCpy $PowerShellPath "$EXEDIR\\missing-powershell.exe"',
+      '  !insertmacro customCheckAppRunning',
+      '  ${If} ${isUpdated}',
+      '    SetRegView 64',
+      '    WriteRegStr HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation "$INSTDIR"',
+      '  ${EndIf}',
       'SectionEnd',
+      '!else',
+      '!insertmacro MUI_UNPAGE_INSTFILES',
+      '!insertmacro MUI_LANGUAGE "SimpChinese"',
+      'LangString appRunning ${LANG_SIMPCHINESE} "App running"',
+      'LangString appClosing ${LANG_SIMPCHINESE} "App closing"',
+      'LangString appCannotBeClosed ${LANG_SIMPCHINESE} "App cannot be closed"',
+      'Section "writeUninstaller"',
+      `  WriteUninstaller "${outUnExe}"`,
+      'SectionEnd',
+      'Function un.checkAppRunning',
+      '  StrCpy $CmdPath "$EXEDIR\\missing-cmd.exe"',
+      '  StrCpy $PowerShellPath "$EXEDIR\\missing-powershell.exe"',
+      '  !insertmacro customCheckAppRunning',
+      'FunctionEnd',
+      'Function un.onInit',
+      '  StrCpy $isForceCurrentInstall "1"',
+      '  StrCmp $isForceCurrentInstall "1" +1 +1',
+      '  SetRegView 64',
+      '  ${StdUtils.TestParameter} $0 "check-safe-path"',
+      '  ${If} $0 == "true"',
+      '    !insertmacro fy1StripTrailingSlashes "$INSTDIR" $R7',
+      '    Call un.fy1IsSafeUninstallDirectory',
+      '    ${If} $R9 == 1',
+      '      SetErrorLevel 0',
+      '    ${Else}',
+      '      SetErrorLevel 2',
+      '    ${EndIf}',
+      '    Quit',
+      '  ${EndIf}',
+      '  ${If} ${Silent}',
+      '    Call un.checkAppRunning',
+      '  ${EndIf}',
+      '  !insertmacro customUnInit',
+      'FunctionEnd',
+      'Section "un.test"',
+      '  Delete "$INSTDIR\\Fy1Sync.exe"',
+      '  DeleteRegKey HKCU "${INSTALL_REGISTRY_KEY}"',
+      'SectionEnd',
+      '!endif',
       '',
     ].join('\n')
     await writeFile(scriptPath, script)
-    const compile = spawnSync(makensis, [
+    const compileArgs = [
+      '-WX',
+      '-INPUTCHARSET', 'UTF8',
       `-DPROJECT_DIR=${tempRoot}`,
       '-DAPP_FILENAME=Fy1Sync',
       '-DAPP_DESCRIPTION=Fy1Sync',
       '-DAPP_ID=cn.fy1ng.fy1sync',
-      scriptPath,
-    ], { encoding: 'utf8', windowsHide: true })
-    assert.equal(compile.status, 0, compile.stderr || compile.stdout)
+      `-DINSTALL_REGISTRY_KEY=${registryKey}`,
+    ]
+    const compileInstaller = spawnSync(makensis, [...compileArgs, scriptPath], { encoding: 'utf8', windowsHide: true })
+    assert.equal(compileInstaller.status, 0, `${compileInstaller.stdout}\n${compileInstaller.stderr}`)
 
-    const shortRun = spawnSync(outExe, ['/S', '/D=C:\\Fy1Sync'], { windowsHide: true })
-    assert.equal(shortRun.status, 0)
-    const longRun = spawnSync(outExe, ['/S', `/D=C:\\${'a'.repeat(105)}\\Fy1Sync`], { windowsHide: true })
-    assert.equal(longRun.status, 2)
-    const allUsersRun = spawnSync(outExe, ['/S', '/allusers', '/D=C:\\Fy1Sync'], { windowsHide: true })
-    assert.equal(allUsersRun.status, 2)
+    const compileUninstaller = spawnSync(makensis, [...compileArgs, '-DBUILD_UNINSTALLER', scriptPath], { encoding: 'utf8', windowsHide: true })
+    assert.equal(compileUninstaller.status, 0, `${compileUninstaller.stdout}\n${compileUninstaller.stderr}`)
+
+    const run = (file, args) => spawnSync(file, args, { windowsHide: true, windowsVerbatimArguments: true }).status
+    assert.equal(run(unGenExe, ['/S']), 0)
+
+    const runUninstaller = (directory, ...flags) => run(outUnExe, ['/S', ...flags, `_?=${directory}`])
+    const profile = process.env.USERPROFILE
+    const windows = process.env.WINDIR
+    for (const directory of [path.parse(windows).root, windows, path.join(windows, 'System32'), profile,
+      path.dirname(profile), path.join(profile, 'Desktop'), path.join(profile, 'Downloads'),
+      process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramData].filter(Boolean)) {
+      assert.equal(runUninstaller(directory, '--check-safe-path'), 2, directory)
+    }
+    assert.equal(runUninstaller(tempRoot, '--check-safe-path'), 0)
+    const junction = path.join(tempRoot, 'junction')
+    await mkdir(existingCustom)
+    await symlink(existingCustom, junction, 'junction')
+    assert.equal(runUninstaller(junction, '--check-safe-path'), 2)
+    assert.equal(runUninstaller(tempRoot), 2, 'An unregistered directory must be rejected')
+
+    const runInstaller = (...args) => run(outExe, args)
+
+    assert.equal(runInstaller('/S', '/D=C:\\Fy1Sync'), 0)
+    assert.equal(await readFile(outPathFile, 'utf8'), 'C:\\Fy1Sync')
+
+    // Silent install into a parent directory must append \Fy1Sync.
+    assert.equal(runInstaller('/S', '/D=C:\\Apps'), 0)
+    assert.equal(await readFile(outPathFile, 'utf8'), 'C:\\Apps\\Fy1Sync')
+
+    // Ancestor or prefix substring containing Fy1Sync must still append \Fy1Sync.
+    assert.equal(runInstaller('/S', '/D=C:\\Users\\Fy1Sync\\Desktop'), 0)
+    assert.equal(await readFile(outPathFile, 'utf8'), 'C:\\Users\\Fy1Sync\\Desktop\\Fy1Sync')
+
+    assert.equal(runInstaller('/S', '/D=D:\\Fy1SyncDownloads\\'), 0)
+    assert.equal(await readFile(outPathFile, 'utf8'), 'D:\\Fy1SyncDownloads\\Fy1Sync')
+
+    // Case-insensitive exact leaf match must not double-append \Fy1Sync\Fy1Sync.
+    assert.equal(runInstaller('/S', '/D=D:\\Apps\\fy1sync\\'), 0)
+    assert.equal(await readFile(outPathFile, 'utf8'), 'D:\\Apps\\fy1sync')
+
+    // A legacy custom location survives an in-place update and can then be uninstalled.
+    const appExe = path.join(existingCustom, 'Fy1Sync.exe')
+    const legacyUninstaller = path.join(existingCustom, 'Uninstall Fy1Sync.exe')
+    await writeFile(appExe, 'stub')
+    await writeFile(legacyUninstaller, 'old uninstaller')
+    assert.equal(runUninstaller(existingCustom), 2, 'Application markers alone must not authorize uninstall')
+    assert.equal(runInstaller('--updated', '/S', `/D=${existingCustom}`), 0)
+    assert.equal(await readFile(outPathFile, 'utf8'), existingCustom)
+    await rm(legacyUninstaller)
+    await rm(appExe)
+    assert.equal(runUninstaller(existingCustom), 2, 'A matching record without application files must be rejected')
+    await writeFile(appExe, 'updated app')
+    assert.equal(runUninstaller(existingCustom, '--updated'), 0)
+    await assert.rejects(stat(appExe), { code: 'ENOENT' })
+
+    await writeFile(appExe, 'updated app')
+    await writeFile(legacyUninstaller, await readFile(outUnExe))
+    assert.equal(runInstaller('--updated', '/S', `/D=${existingCustom}`), 0)
+    assert.equal(run(legacyUninstaller, ['/S', `_?=${existingCustom}`]), 0)
+    await assert.rejects(stat(appExe), { code: 'ENOENT' })
+
+    const longDirectory = `C:\\${'a'.repeat(maxDirectoryLength - 10)}\\Fy1Sync`
+    assert.equal(longDirectory.length, maxDirectoryLength + 1)
+    assert.equal(runInstaller('/S', `/D=${longDirectory}`), 2)
+    assert.equal(runInstaller('--updated', '/S', `/D=${longDirectory}`), 2)
+    assert.equal(runInstaller('/S', '/allusers', '/D=C:\\Fy1Sync'), 2)
   } finally {
+    spawnSync('reg.exe', ['delete', `HKCU\\${registryKey}`, '/f', '/reg:64'], { windowsHide: true })
     await rm(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('studio-login and dev Electron launchers enforce isolated userData directories', () => {
+  const fakeWinEnv = {
+    APPDATA: 'C:\\Users\\Demo\\AppData\\Roaming',
+    LOCALAPPDATA: 'C:\\Users\\Demo\\AppData\\Local',
+  }
+  assert.throws(() => resolveIsolatedLoginSource(undefined, { env: fakeWinEnv, platform: 'win32', homedir: 'C:\\Users\\Demo' }), /--from/)
+  assert.throws(() => resolveIsolatedLoginSource('   ', { env: fakeWinEnv, platform: 'win32', homedir: 'C:\\Users\\Demo' }), /--from/)
+  assert.throws(() => resolveIsolatedLoginSource('C:\\Users\\Demo\\AppData\\Roaming\\Fy1Sync', { env: fakeWinEnv, platform: 'win32', homedir: 'C:\\Users\\Demo' }), /禁止/)
+  assert.throws(() => resolveIsolatedLoginSource('c:\\users\\demo\\appdata\\roaming\\fy1sync\\cookies', { env: fakeWinEnv, platform: 'win32', homedir: 'C:\\Users\\Demo' }), /禁止/)
+  assert.throws(() => resolveIsolatedLoginSource('C:\\Users\\Demo\\AppData\\Roaming\\Stream Syncer', { env: fakeWinEnv, platform: 'win32', homedir: 'C:\\Users\\Demo' }), /禁止/)
+  assert.throws(() => resolveIsolatedLoginSource('C:\\Users\\Demo\\AppData\\Roaming', { env: fakeWinEnv, platform: 'win32', homedir: 'C:\\Users\\Demo' }), /禁止/)
+  assert.throws(() => resolveIsolatedLoginSource('/Users/demo/Library/Application Support/Fy1Sync', { env: {}, platform: 'darwin', homedir: '/Users/demo' }), /禁止/)
+  assert.throws(() => resolveIsolatedLoginSource('/home/demo/.config/Fy1Sync', { env: {}, platform: 'linux', homedir: '/home/demo' }), /禁止/)
+
+  const isolated = resolveIsolatedLoginSource('C:\\Temp\\fy1sync-isolated-test', {
+    env: fakeWinEnv,
+    platform: 'win32',
+    homedir: 'C:\\Users\\Demo',
+  })
+  assert.equal(isolated, 'C:\\Temp\\fy1sync-isolated-test')
+
+  const launchDefault = resolveElectronLaunchEnv({}, { ELECTRON_RUN_AS_NODE: '1' })
+  assert.equal(launchDefault.ELECTRON_RUN_AS_NODE, undefined)
+  assert.equal(launchDefault.STREAM_SYNC_USER_DATA_DIR, defaultDevUserDataDir)
+  assert.ok(defaultDevUserDataDir.endsWith(path.join('.runtime-cache', 'dev-user-data')))
+
+  const launchOverride = resolveElectronLaunchEnv({ STREAM_SYNC_USER_DATA_DIR: '/tmp/custom-e2e' }, {})
+  assert.equal(launchOverride.STREAM_SYNC_USER_DATA_DIR, '/tmp/custom-e2e')
+
+  const devDefault = resolveDevLaunchEnv({ STREAM_SYNC_USER_DATA_DIR: '  ' })
+  assert.equal(devDefault.STREAM_SYNC_DEV, '1')
+  assert.equal(devDefault.STREAM_SYNC_USER_DATA_DIR, defaultDevUserDataDir)
+})
+
+test('computeMaxInstallDir includes tools, team-logos, native and unpacked paths', () => {
+  const baseline = computeMaxInstallDir({
+    toolFiles: ['yt-dlp.exe'],
+    teamLogoFiles: ['manifest.json'],
+    nativeFiles: ['browser-credentials.exe'],
+  })
+  assert.equal(baseline.maximumInstalledPath, 248)
+  assert.equal(baseline.maximumDirectoryLength, 248 - 1 - 'resources/app.asar.unpacked/electron/network-runtime.cjs'.length)
+
+  const longNative = 'licenses/windows-x86_64-msvc-0.53.1/LICENSE-APACHE-2.0-WITH-LLVM-EXCEPTION.txt'
+  const withNative = computeMaxInstallDir({
+    toolFiles: ['yt-dlp.exe'],
+    teamLogoFiles: ['events/logos/' + 'a'.repeat(64) + '.webp'],
+    nativeFiles: [longNative],
+  })
+  const expectedLongest = Math.max(
+    ('resources/team-logos/events/logos/' + 'a'.repeat(64) + '.webp').length,
+    ('resources/native/' + longNative).length,
+  )
+  assert.equal(withNative.longestRelative, expectedLongest)
+  assert.equal(withNative.maximumDirectoryLength, 247 - expectedLongest)
+
+  assert.throws(() => computeMaxInstallDir({ toolFiles: ['a'.repeat(210)] }), /too deep/)
+  assert.throws(() => computeMaxInstallDir({ nativeFiles: ['bad\\backslash.txt'] }), /Invalid packaged relative path/)
+})
+
+test('open-source font OFL texts, ported notices, Rust crate licenses and provider basic-ftp patch stay compliant', async () => {
+  const sourceLicensePaths = [
+    '../src/studio/fonts/noto-sans-sc/OFL.txt',
+    '../src/studio/fonts/barlow-semi-condensed/OFL.txt',
+    '../src/studio/fonts/smiley-sans/OFL.txt',
+    '../src/recognition/basic-glyphs/DINish-OFL.txt',
+    '../server/platforms/fixtures/huya-biliup-LICENSE.txt',
+    '../server/danmaku/fixtures/douyin-LICENSE.txt',
+    '../server/danmaku/douyinProtocol-NOTICE.txt',
+    '../server/douyin/fixtures/douyinLottery-NOTICE.txt',
+    '../server/douyin/fixtures/f2-LICENSE.txt',
+  ]
+  for (const rel of sourceLicensePaths) {
+    const info = await stat(fileURLPath(rel))
+    assert.ok(info.isFile() && info.size > 0, `Missing license source ${rel}`)
+  }
+
+  const notices = await readFile(fileURLPath('../packaging/THIRD-PARTY-NOTICES.md'), 'utf8')
+  for (const expectedSnippet of [
+    'licenses/fonts/noto-sans-sc/OFL.txt',
+    'licenses/fonts/barlow-semi-condensed/OFL.txt',
+    'licenses/fonts/smiley-sans/OFL.txt',
+    'licenses/fonts/dinish/OFL.txt',
+    'licenses/ported/huya-biliup-LICENSE.txt',
+    'licenses/ported/douyin-LICENSE.txt',
+    'licenses/ported/douyinProtocol-NOTICE.txt',
+    'licenses/ported/douyinLottery-NOTICE.txt',
+    'licenses/Apache-2.0.txt',
+    'OpenSSL 3.5.4',
+    'ISC License',
+    'basic-ftp 6.2.1 -> 6.2.6',
+  ]) {
+    assert.ok(notices.includes(expectedSnippet), `THIRD-PARTY-NOTICES.md must document ${expectedSnippet}`)
+  }
+
+  for (const crateToml of [
+    '../crates/core/Cargo.toml',
+    '../crates/wasm/Cargo.toml',
+    '../crates/cli/Cargo.toml',
+    '../crates/browser-credentials/Cargo.toml',
+  ]) {
+    const toml = await readFile(fileURLPath(crateToml), 'utf8')
+    assert.match(toml, /^license\s*=\s*"GPL-3\.0-or-later"/m, `${crateToml} must declare GPL-3.0-or-later`)
+  }
+
+  const providerPatches = JSON.parse(await readFile(fileURLPath('../packaging/provider-dependency-patches.json'), 'utf8'))
+  const providerLock = JSON.parse(await readFile(fileURLPath('../packaging/provider-package-lock.json'), 'utf8'))
+  assert.equal(providerPatches.overrides['basic-ftp'], '6.2.6')
+  assert.equal(providerLock.packages['node_modules/basic-ftp'].version, '6.2.6')
+  assert.equal(providerLock.packages['node_modules/basic-ftp'].resolved, 'https://registry.npmjs.org/basic-ftp/-/basic-ftp-6.2.6.tgz')
+  for (const [pkgKey, entry] of Object.entries(providerLock.packages)) {
+    if (!pkgKey || entry.dev) continue
+    assert.match(entry.resolved, /^https:\/\/registry\.npmjs\.org\//, `Unexpected registry URL for ${pkgKey}`)
+  }
+
+  const tempPkg = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-license-check-'))
+  try {
+    const toolsDir = path.join(tempPkg, 'tools')
+    const electronDir = path.join(tempPkg, 'electron')
+    await mkdir(electronDir, { recursive: true })
+    for (const rel of REQUIRED_TOOL_LICENSE_FILES) {
+      const target = path.join(toolsDir, ...rel.split('/'))
+      await mkdir(path.dirname(target), { recursive: true })
+      await writeFile(target, 'license-text')
+    }
+    await writeFile(path.join(electronDir, 'LICENSE.electron.txt'), 'mit')
+    await writeFile(path.join(electronDir, 'LICENSES.chromium.html'), '<html>chromium</html>')
+    await assertRequiredPackageLicenses({ toolsDir, electronLicenseDir: electronDir })
+
+    await rm(path.join(toolsDir, 'licenses', 'fonts', 'smiley-sans', 'OFL.txt'))
+    await assert.rejects(
+      assertRequiredPackageLicenses({ toolsDir, electronLicenseDir: electronDir }),
+      /smiley-sans\/OFL\.txt/,
+    )
+    await writeFile(path.join(toolsDir, 'licenses', 'fonts', 'smiley-sans', 'OFL.txt'), 'ofl')
+    await rm(path.join(electronDir, 'LICENSES.chromium.html'))
+    await assert.rejects(
+      assertRequiredPackageLicenses({ toolsDir, electronLicenseDir: electronDir }),
+      /LICENSES\.chromium\.html/,
+    )
+  } finally {
+    await rm(tempPkg, { recursive: true, force: true })
   }
 })
 

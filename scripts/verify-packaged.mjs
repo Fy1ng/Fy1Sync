@@ -132,24 +132,43 @@ for (const [label, folder] of [['unpacked', path.join(root, '.release', 'win-unp
     const intake = page.getByRole('dialog', { name: '添加直播间', exact: true })
     await expect(intake).toBeVisible()
     await expect(page.getByRole('button', { name: '载入测试片源', exact: true })).toHaveCount(0)
-    // Drop a local video through the Studio intake. No media fixture is shipped in the package.
+    // Load a local video through the Studio intake route; file drag-and-drop is intentionally disabled in Studio.tsx.
     const media = path.join(root, 'public', 'test-sources', 'official.mp4')
-    await stat(media)
+    const mediaBytes = await readFile(media)
     const copiedMedia = path.join(profile, 'remux.mp4')
     await run(path.join(tools, 'ffmpeg', 'ffmpeg.exe'), ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', media, '-t', '2', '-c', 'copy', copiedMedia], cleanEnv)
     const probe = JSON.parse(await run(path.join(tools, 'ffmpeg', 'ffprobe.exe'), ['-v', 'error', '-show_entries', 'stream=codec_name,width,height', '-of', 'json', copiedMedia], cleanEnv))
     if (!probe.streams?.some(stream => stream.width === 1280 && stream.height === 720)) throw new Error('Packaged ffmpeg/ffprobe remux failed')
     const ffmpegChecks = await probePackagedFfmpeg({ ffmpeg: path.join(tools, 'ffmpeg', 'ffmpeg.exe'), directory: path.join(evidence, `ffmpeg-${label}-${randomUUID()}`), env: runtimeEnv })
+    const localInput = '/test-sources/verify/official.mp4'
+    await page.route(`app://app${localInput}`, async route => {
+      const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range ?? '')
+      const start = range ? Number(range[1]) : 0
+      const end = range?.[2] ? Math.min(Number(range[2]), mediaBytes.length - 1) : mediaBytes.length - 1
+      if (start > end || start >= mediaBytes.length) {
+        await route.fulfill({ status: 416, headers: { 'Content-Range': `bytes */${mediaBytes.length}` } })
+        return
+      }
+      await route.fulfill({
+        status: range ? 206 : 200,
+        contentType: 'video/mp4',
+        headers: {
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+          ...(range ? { 'Content-Range': `bytes ${start}-${end}/${mediaBytes.length}` } : {}),
+        },
+        body: mediaBytes.subarray(start, end + 1),
+      })
+    })
     await intake.getByRole('radiogroup', { name: '添加到', exact: true }).getByRole('radio', { name: /^画面/ }).click()
-    await page.locator('.studio').evaluate((element, base64) => {
-      const bytes = Uint8Array.from(atob(base64), character => character.charCodeAt(0))
-      const transfer = new DataTransfer()
-      transfer.items.add(new File([bytes], 'official.mp4', { type: 'video/mp4' }))
-      element.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }))
-    }, (await readFile(media)).toString('base64'))
+    await intake.getByRole('textbox', { name: '直播间链接', exact: true }).fill(localInput)
+    await intake.getByRole('button', { name: '添加', exact: true }).click()
     const video = page.locator('video.media-element[data-role=official]')
     await expect.poll(() => video.evaluate(v => v.readyState)).toBeGreaterThanOrEqual(2)
-    await intake.getByRole('button', { name: '开始观看', exact: true }).click()
+    if (await intake.count() > 0) {
+      const startButton = intake.getByRole('button', { name: '开始观看', exact: true })
+      if (await startButton.isVisible().catch(() => false)) await startButton.click()
+    }
     await expect(intake).toHaveCount(0)
     await expect(page.locator('main.theater')).toBeVisible()
     await expect.poll(() => video.evaluate(v => v.paused)).toBe(false)
