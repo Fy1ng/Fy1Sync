@@ -2,15 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FrameHashSampler } from './frameHashSampler'
 import type { HashRequest, HashResponse } from './frameHashProtocol'
 import type { SourceRole } from '../core/types'
+import type { AsyncGrabResult } from '../recognition/frameGrabber'
 
 let frameCallbackOfficial: ((media: number) => void) | null = null
 let frameCallbackCommentary: ((media: number) => void) | null = null
+const grabScaledAsync = vi.hoisted(() => vi.fn<() => Promise<AsyncGrabResult>>())
 
 vi.mock('../recognition/frameGrabber', () => ({
   FULL_FRAME_ROI: { x: 0, y: 0, w: 1, h: 1 },
   FrameGrabber: class {
     busy = false
-    grabScaledAsync = vi.fn(async () => ({ ok: false as const }))
+    grabScaledAsync = grabScaledAsync
     cancel = vi.fn()
     dispose = vi.fn()
   },
@@ -24,6 +26,7 @@ vi.mock('../recognition/frameGrabber', () => ({
 class FakeWorker {
   onmessage: ((event: MessageEvent<HashResponse>) => void) | null = null
   onerror: (() => void) | null = null
+  handleWorkerRequest: ((event: MessageEvent<HashRequest>) => void) | null = null
   nextResponse: Omit<Extract<HashResponse, { type: 'result' }>, 'type' | 'id'> = {
     match: { status: 'rejected', reason: 'no-candidates' },
     counts: { official: 30, commentary: 30 },
@@ -31,7 +34,10 @@ class FakeWorker {
     coarse: false,
   }
   postMessage(message: HashRequest): void {
-    if (message.type === 'match') {
+    if (this.handleWorkerRequest) {
+      const handle = this.handleWorkerRequest
+      queueMicrotask(() => handle(new MessageEvent('message', { data: message })))
+    } else if (message.type === 'match') {
       queueMicrotask(() => {
         this.onmessage?.({ data: { type: 'result', id: message.id, ...this.nextResponse } } as MessageEvent<HashResponse>)
       })
@@ -63,6 +69,7 @@ describe('FrameHashSampler guidance messages', () => {
     vi.useFakeTimers()
     frameCallbackOfficial = null
     frameCallbackCommentary = null
+    grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
     vi.stubGlobal('Worker', class {
       constructor() {
         workerInstance = new FakeWorker()
@@ -76,17 +83,80 @@ describe('FrameHashSampler guidance messages', () => {
     vi.unstubAllGlobals()
   })
 
-  function mount() {
+  function mount(solo = false) {
     const videos = { official: makeVideo('official', 120), commentary: makeVideo('commentary', 40) }
     const statuses: string[] = []
+    const revision = { sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 }
     const sampler = new FrameHashSampler({
       video: role => videos[role],
-      revision: () => '1:0:0',
+      revision: () => revision,
+      activeRoles: () => solo ? ['official'] : ['official', 'commentary'],
       config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
       onStatus: status => statuses.push(status),
     })
-    return { sampler, statuses }
+    return { sampler, statuses, videos, revision }
   }
+
+  it('exports single-stream history after two minutes, seeks, ABR changes and a continuous segment boundary', async () => {
+    const { sampler, videos, revision } = mount(true)
+    const origOnMessage = self.onmessage
+    const worker = workerInstance!
+    vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    await import('./frameHash.worker')
+    worker.handleWorkerRequest = self.onmessage
+    const video = videos.official
+    // Decode callbacks can still arrive while Chromium reports only HAVE_CURRENT_DATA.
+    Object.defineProperty(video, 'readyState', { configurable: true, value: video.HAVE_CURRENT_DATA })
+    grabScaledAsync.mockImplementation(async () => ({
+      ok: true,
+      frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: video.currentTime, wallTime: performance.now() },
+    }))
+    const present = async (media: number, elapsedMs = 200) => {
+      await vi.advanceTimersByTimeAsync(elapsedMs)
+      Object.defineProperty(video, 'currentTime', { configurable: true, value: media })
+      frameCallbackOfficial!(media)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    try {
+      expect(sampler.isCapturing('official')).toBe(true)
+      expect(sampler.isCapturing('commentary')).toBe(false)
+      for (let i = 0; i <= 600; i++) {
+        if (i % 25 === 0) revision.observationRevision++
+        if (i % 200 === 0) revision.continuity = `1:${i / 200}`
+        await present(i / 5)
+      }
+      const before = await sampler.exportPeerWindow('official')
+      expect(before.length).toBeGreaterThan(250)
+      expect(before.at(-1)!.pts - before[0]!.pts).toBeCloseTo(60, 0)
+
+      revision.observationRevision++
+      revision.seekRevision++
+      await present(110)
+      const afterSeek = await sampler.exportPeerWindow('official')
+      expect(afterSeek.map(frame => frame.pts)).toEqual(before.map(frame => frame.pts))
+      const callsAfterSeek = grabScaledAsync.mock.calls.length
+      await present(110.2)
+      expect(grabScaledAsync).toHaveBeenCalledTimes(callsAfterSeek + 1)
+
+      revision.continuity = '1:4'
+      await present(110.4)
+      expect(await sampler.exportPeerWindow('official')).toHaveLength(before.length)
+
+      revision.continuity = '1:5'
+      await present(20)
+      expect((await sampler.exportPeerWindow('official')).map(frame => frame.pts)).toEqual([20])
+
+      revision.sourceGeneration++
+      // Export before the first replacement frame must also discard the previous source's history.
+      expect(await sampler.exportPeerWindow('official')).toEqual([])
+      await present(20.2)
+      Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1920 })
+      expect(await sampler.exportPeerWindow('official')).toEqual([])
+    } finally {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+  })
 
   it('tells the user to keep playing when history span has not yet covered a large multi-ten-second delay', async () => {
     const { sampler, statuses } = mount()

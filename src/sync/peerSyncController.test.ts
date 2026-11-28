@@ -12,6 +12,7 @@ import {
   type ServerToClientMessage,
 } from '../../sync-relay/protocol'
 import * as peerFingerprintCodec from './peerFingerprintCodec'
+import { fingerprint, WIDTH, HEIGHT } from './frameHashCore.mjs'
 import { PeerSyncController, type PeerSyncApiTransport } from './peerSyncController'
 
 function descriptor(label: string): MediaDescriptor {
@@ -202,6 +203,7 @@ const cleanup: Array<() => void> = []
 
 afterEach(() => {
   while (cleanup.length) cleanup.pop()!()
+  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
@@ -338,6 +340,100 @@ describe('PeerSyncController fingerprint calibration', () => {
     expect(controller.snapshot.matching).toBe(false)
     expect(controller.snapshot.calibrated).toBe(false)
     expect(sent.some(msg => msg.type === 'anchor_update' && msg.anchor.calibrated)).toBe(false)
+  })
+
+  it.each(['continuous', 'jump'])('rechecks a %s discontinuity without confusing it with a source replacement', async transition => {
+    const { session, engine, controller, emit, response, result, sent } = await startFingerprintCalibration()
+    vi.spyOn(peerFingerprintCodec, 'decodePeerWindow').mockResolvedValue([])
+    vi.spyOn(session, 'matchPeerFingerprints').mockResolvedValue(result)
+    emit(response)
+    await vi.waitFor(() => expect(controller.snapshot.matching).toBe(false))
+    expect(controller.snapshot.calibrated).toBe(true)
+    const previousAnchor = sent.findLast(msg => msg.type === 'anchor_update')?.anchor
+    const initialEpoch = session.peerPlaybackReading()?.mediaTimelineEpoch
+    const readRevisions = engine.playbackRevisions.bind(engine)
+    vi.spyOn(engine, 'playbackRevisions').mockImplementation(role => ({ ...readRevisions(role), discontinuities: 1 }))
+    primeMediaElement(engine.element('official'), { duration: 600, currentTime: transition === 'continuous' ? 120.2 : 40 })
+    session.flush()
+    const anchor = sent.findLast(msg => msg.type === 'anchor_update')?.anchor
+    expect(anchor?.mediaTimelineEpoch).not.toBe(initialEpoch)
+    expect(controller.snapshot.calibrated).toBe(transition === 'continuous')
+    if (transition === 'continuous') {
+      expect(anchor?.mapping).toEqual(previousAnchor?.mapping)
+      expect(controller.snapshot.summary.members.find(member => member.isSelf)?.status).toBe('aligned')
+    }
+    const recheck = sent.findLast(msg => msg.type === 'request_fingerprint')
+    expect(recheck?.requestId).not.toBe(response.requestId)
+    expect(controller.snapshot.matching).toBe(true)
+    emit({ ...response, requestId: recheck!.requestId, ok: false, reason: 'short-window' })
+    expect(controller.snapshot.matching).toBe(false)
+    if (transition === 'continuous') {
+      expect(controller.snapshot.calibrated).toBe(true)
+      await controller.recheckFingerprint()
+      const manual = sent.findLast(msg => msg.type === 'request_fingerprint')!
+      emit({ ...response, requestId: manual.requestId, ok: false, reason: 'short-window' })
+      expect(controller.snapshot.calibrated).toBe(true)
+      expect(controller.snapshot.statusText).toContain('已保留当前对时基准')
+    } else {
+      expect(controller.snapshot.calibrated).toBe(false)
+      expect(controller.snapshot.statusText).toContain('请重新进行画面对时')
+    }
+  })
+
+  it('hard-invalidates an established mapping and drops a pending response after changing the local source', async () => {
+    const { session, engine, controller, emit, response, result, sent } = await startFingerprintCalibration()
+    const decode = vi.spyOn(peerFingerprintCodec, 'decodePeerWindow').mockResolvedValueOnce([])
+    const match = vi.spyOn(session, 'matchPeerFingerprints').mockResolvedValueOnce(result)
+    emit(response)
+    await vi.waitFor(() => expect(controller.snapshot.matching).toBe(false))
+    expect(controller.snapshot.calibrated).toBe(true)
+    await controller.recheckFingerprint()
+    const recheck = sent.findLast(msg => msg.type === 'request_fingerprint')!
+    const decoding = deferred<Awaited<ReturnType<typeof peerFingerprintCodec.decodePeerWindow>>>()
+    decode.mockReturnValueOnce(decoding.promise)
+    emit({ ...response, requestId: recheck.requestId })
+    expect(decode).toHaveBeenCalledTimes(2)
+
+    await session.loadSource('official', descriptor('换源'))
+    primeMediaElement(engine.element('official'), { duration: 600, currentTime: 120 })
+    await session.setPlaying(true)
+    session.flush()
+    decoding.resolve([])
+    await decoding.promise
+    expect(controller.snapshot.calibrated).toBe(false)
+    expect(match).toHaveBeenCalledOnce()
+    expect(sent.findLast(msg => msg.type === 'anchor_update')?.anchor.calibrated).toBe(false)
+  })
+
+  it.each(['enough frames', 'timeout', 'leave'])('waits for a short outgoing fingerprint window until %s', async outcome => {
+    vi.useFakeTimers()
+    const { session, controller, emit, response, sent } = await startFingerprintCalibration()
+    const fp = fingerprint(new Uint8Array(WIDTH * HEIGHT))
+    const readyFrames = Array.from({ length: 8 }, (_, i) => ({ pts: 110 + i / 5, fp }))
+    const exportFrames = vi.spyOn(session, 'exportPeerFingerprints').mockResolvedValue([])
+    vi.spyOn(peerFingerprintCodec, 'encodePeerWindow').mockResolvedValue({
+      encoding: 'q8-64x36-deflate', payloadBase64: 'AA==', frameCount: 8, rawBytes: 1, wireBytes: 1,
+    })
+    vi.spyOn(session, 'isPeerFingerprintCaptureActive').mockReturnValue(true)
+    emit({ type: 'fingerprint_request', roomCode: response.roomCode, requestId: 'from-host', fromMemberId: 'host', maxSeconds: 60 })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(exportFrames).toHaveBeenCalledOnce()
+    expect(sent.some(msg => msg.type === 'fingerprint_response')).toBe(false)
+    if (outcome === 'enough frames') {
+      exportFrames.mockResolvedValue(readyFrames)
+      await vi.advanceTimersByTimeAsync(250)
+      expect(sent.find(msg => msg.type === 'fingerprint_response')).toMatchObject({ requestId: 'from-host', ok: true, frameCount: 8 })
+    } else if (outcome === 'leave') {
+      await controller.leaveRoom()
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(exportFrames).toHaveBeenCalledOnce()
+      expect(sent.some(msg => msg.type === 'fingerprint_response')).toBe(false)
+    } else {
+      await vi.advanceTimersByTimeAsync(1_999)
+      expect(sent.some(msg => msg.type === 'fingerprint_response')).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(sent.find(msg => msg.type === 'fingerprint_response')).toMatchObject({ requestId: 'from-host', ok: false, reason: 'short-window' })
+    }
   })
 
   it('exits an active expired room and preserves the notice after a late anchor is rejected', async () => {

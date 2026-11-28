@@ -10,7 +10,7 @@
  *   manual tap-mark fallback, and optional gentle auto-follow mediated via `PlaybackRateArbiter`.
  */
 
-import type { Session, GroupShiftResult } from '../app/session'
+import type { Session, GroupShiftResult, PeerPlaybackReading } from '../app/session'
 import { apiClient, type ApiResult } from '../app/apiClient'
 import type { FeatureEvent } from '../../electron/featureContracts'
 import type { PeerSyncConnectionState, PeerSyncFeatureEventData, PeerSyncTransportStatus } from '../../electron/peerSyncService'
@@ -31,6 +31,7 @@ import {
   contentDeltaToMediaDelta,
   createRootMapping,
   evaluateRoomSync,
+  isContinuousPlaybackPosition,
   mediaTimeToContentTime,
   PEER_ALIGNED_THRESHOLD_SECONDS,
   PEER_DRIFT_RECHECK_THRESHOLD_SECONDS,
@@ -49,6 +50,9 @@ const FINGERPRINT_CACHE_TTL_MS = 3_000
 const DEFAULT_FINGERPRINT_WINDOW_SECONDS = 60
 const MAX_FINGERPRINT_WINDOW_SECONDS = 60
 const FINGERPRINT_REQUEST_STATUS = '正在请求共同画面指纹…'
+const TIMELINE_RECHECK_STATUS = '播源时间轴发生跳变，正在重新标定…'
+const FINGERPRINT_WINDOW_WAIT_MS = 2_000
+const FINGERPRINT_WINDOW_POLL_MS = 250
 
 export interface PeerSyncApiTransport {
   connect(): Promise<ApiResult<PeerSyncTransportStatus>>
@@ -152,6 +156,8 @@ export class PeerSyncController {
   private lastLocalMark: PendingMark | null = null
   private lastRemoteMark: PendingMark | null = null
   private lastSeenEpoch: string | null = null
+  private lastPlayback: { reading: PeerPlaybackReading; perfMs: number } | null = null
+  private timelineRecheckPending = false
   private lastPublishedPlaying: boolean | null = null
   private lastPublishedRate: number | null = null
   private lastPublishedMedia: { mediaTime: number; perfMs: number } | null = null
@@ -482,6 +488,12 @@ export class PeerSyncController {
     this.hostId = null
     this.members = []
     this.mapping = null
+    this.lastSeenEpoch = null
+    this.lastPlayback = null
+    this.lastPublishedPlaying = null
+    this.lastPublishedRate = null
+    this.lastPublishedMedia = null
+    this.timelineRecheckPending = false
     this.lastFingerprintAttemptAt = -Infinity
     this.pendingWaitSeconds = null
     this.lastLocalMark = null
@@ -615,6 +627,11 @@ export class PeerSyncController {
         this.error = null
         this.statusText = '已加入房间'
         this.session.setPeerSyncActive(true)
+        const reading = this.session.peerPlaybackReading()
+        if (reading && !this.lastPlayback) {
+          this.lastPlayback = { reading, perfMs: this.perfNow() }
+          this.lastSeenEpoch = reading.mediaTimelineEpoch
+        }
         this.ensureRootMappingIfHost()
         this.startLoops()
         void this.publishAnchorNow()
@@ -630,7 +647,7 @@ export class PeerSyncController {
         this.members = msg.members
         this.invalidateStaleFingerprintRequest()
         this.ensureRootMappingIfHost()
-        if (!this.mapping && this.hasCalibratedRemotePeer()) {
+        if (this.timelineRecheckPending || (!this.mapping && this.hasCalibratedRemotePeer())) {
           void this.requestPeerFingerprint(true)
         }
         this.evaluateAutoFollow()
@@ -645,7 +662,7 @@ export class PeerSyncController {
         updated[idx] = { ...updated[idx]!, anchor: msg.anchor }
         this.members = updated
         this.invalidateStaleFingerprintRequest()
-        if (!this.mapping && this.hasCalibratedRemotePeer()) {
+        if (this.timelineRecheckPending || (!this.mapping && this.hasCalibratedRemotePeer())) {
           void this.requestPeerFingerprint(true)
         }
         this.evaluateAutoFollow()
@@ -702,20 +719,38 @@ export class PeerSyncController {
     if (!this.roomCode) return
     const reading = this.session.peerPlaybackReading()
     const epoch = reading?.mediaTimelineEpoch ?? null
+    const previous = this.lastPlayback
+    const now = this.perfNow()
+    const sourceChangedWithoutReading = !reading && previous
+      && this.session.sourceRevision(previous.reading.role) !== previous.reading.sourceGeneration
     let shouldPublish = false
-    if (epoch !== this.lastSeenEpoch) {
+    if (epoch !== this.lastSeenEpoch || (sourceChangedWithoutReading && this.mapping)) {
       this.lastSeenEpoch = epoch
       this.invalidateStaleFingerprintRequest()
+      this.lastLocalMark = null
+      this.lastRemoteMark = null
+      this.encodedWindowCache = null
       shouldPublish = true
-      if (this.mapping && epoch !== this.mapping.mediaTimelineEpoch) {
-        // Hard invalidation on source reload or HLS discontinuity (never on normal seek).
-        this.mapping = null
-        this.statusText = '画面流已切换，正在重新标定…'
-        this.ensureRootMappingIfHost()
-        if (!this.mapping) void this.requestPeerFingerprint(true)
-      } else if (!this.mapping && epoch) {
-        this.ensureRootMappingIfHost()
+      if (this.mapping && this.mapping.mediaTimelineEpoch !== epoch && (reading || sourceChangedWithoutReading)) {
+        const sameSource = reading && previous && reading.role === previous.reading.role
+          && reading.sourceGeneration === previous.reading.sourceGeneration
+        const continuous = sameSource && (
+          (reading.attachmentGeneration === previous.reading.attachmentGeneration
+            && reading.seekRevision !== previous.reading.seekRevision)
+          || isContinuousPlaybackPosition(previous.reading.mediaTime, reading.mediaTime, now - previous.perfMs, previous.reading.rate)
+        )
+        this.lastFingerprintAttemptAt = -Infinity
+        this.timelineRecheckPending = true
+        if (continuous) {
+          this.mapping = { ...this.mapping, mediaTimelineEpoch: reading.mediaTimelineEpoch }
+        } else {
+          this.mapping = null
+          this.pendingWaitSeconds = null
+          this.clearFollowRate()
+          this.statusText = sameSource ? TIMELINE_RECHECK_STATUS : '画面流已切换，正在重新标定…'
+        }
       }
+      if (reading) this.ensureRootMappingIfHost()
     } else if (reading) {
       if (this.lastPublishedPlaying !== null && this.lastPublishedPlaying !== reading.playing) {
         shouldPublish = true
@@ -730,7 +765,11 @@ export class PeerSyncController {
         if (Math.abs(reading.mediaTime - expected) > 0.6) shouldPublish = true
       }
     }
+    if (reading) this.lastPlayback = { reading, perfMs: now }
     if (shouldPublish) void this.publishAnchorNow()
+    if (reading?.playing && (this.timelineRecheckPending || (shouldPublish && !this.mapping))) {
+      void this.requestPeerFingerprint(true)
+    }
     const media = this.session.snapshot.media
     const dualLoaded = media.official.status === 'ready' && media.commentary.status === 'ready'
     const uiKey = `${epoch ?? ''}|${dualLoaded && !this.session.isPairAligned() ? 1 : 0}|${this.session.snapshot.peerWait ? 1 : 0}`
@@ -799,8 +838,9 @@ export class PeerSyncController {
       silent,
       timer: setTimeout(() => {
         if (this.pendingFingerprintRequest !== pending) return
+        this.timelineRecheckPending = false
         this.clearFingerprintRequest()
-        if (!silent) this.statusText = '画面指纹请求超时，可使用「打标对齐」'
+        this.reportFingerprintFailure(silent, '画面指纹请求超时，可使用「打标对齐」')
         this.notify()
       }, 10_000),
     }
@@ -817,7 +857,9 @@ export class PeerSyncController {
     })
     if (!this.getFingerprintContext(pending) || pending.timer === null) return
     if (!result.ok || !result.value.sent) {
+      this.timelineRecheckPending = false
       this.clearFingerprintRequest()
+      this.reportFingerprintFailure(silent, '画面指纹请求发送失败，请稍后重试')
       this.error = result.ok ? result.value.error ?? '消息发送失败' : result.message
       this.notify()
     }
@@ -852,7 +894,17 @@ export class PeerSyncController {
     if (!cached || cached.epoch !== epoch || cached.maxSeconds !== clampedSeconds
       || nowPerf - cached.createdAtPerfMs > FINGERPRINT_CACHE_TTL_MS) {
       try {
-        const frames = await this.session.exportPeerFingerprints(clampedSeconds)
+        const deadline = performance.now() + FINGERPRINT_WINDOW_WAIT_MS
+        let frames = await this.session.exportPeerFingerprints(clampedSeconds, FINGERPRINT_WINDOW_WAIT_MS)
+        while (frames.length < 8 && isCurrent() && this.session.isPeerFingerprintCaptureActive()) {
+          const remaining = deadline - performance.now()
+          if (remaining <= 0) break
+          await new Promise(resolve => setTimeout(resolve, Math.min(remaining, FINGERPRINT_WINDOW_POLL_MS)))
+          if (!isCurrent() || !this.session.isPeerFingerprintCaptureActive()) break
+          const exportBudget = deadline - performance.now()
+          if (exportBudget <= 0) break
+          frames = await this.session.exportPeerFingerprints(clampedSeconds, exportBudget)
+        }
         if (!isCurrent()) return
         if (frames.length < 8) {
           await this.transport.send({ ...response, ok: false, reason: 'short-window' })
@@ -901,6 +953,13 @@ export class PeerSyncController {
     if (this.statusText === FINGERPRINT_REQUEST_STATUS) this.statusText = null
   }
 
+  private reportFingerprintFailure(silent: boolean, message: string): void {
+    if (!silent) this.statusText = this.mapping ? '画面复核未通过，已保留当前对时基准' : message
+    else if (!this.mapping && this.statusText === TIMELINE_RECHECK_STATUS) {
+      this.statusText = '播源时间轴发生跳变，请重新进行画面对时或使用「打标对齐」'
+    }
+  }
+
   private async handleFingerprintResponse(
     msg: Extract<ServerToClientMessage, { type: 'fingerprint_response' }>,
   ): Promise<void> {
@@ -919,11 +978,9 @@ export class PeerSyncController {
 
     try {
       if (!msg.ok || !msg.encoding || !msg.payloadBase64) {
-        if (!pending.silent) {
-          this.statusText = msg.reason === 'short-window'
-            ? '对方画面缓冲尚短，请多播几秒后重试或使用「打标对齐」'
-            : '对方暂无法提供画面指纹，可使用「打标对齐」'
-        }
+        this.reportFingerprintFailure(pending.silent, msg.reason === 'short-window'
+          ? '对方画面缓冲尚短，请多播几秒后重试或使用「打标对齐」'
+          : '对方暂无法提供画面指纹，可使用「打标对齐」')
         return
       }
 
@@ -934,9 +991,7 @@ export class PeerSyncController {
       if (!context) return
       const { reading, peerMapping } = context
       if (!matched || matched.match.status !== 'ok' || !matched.match.pairs || matched.match.pairs.length < 8) {
-        if (!pending.silent) {
-          this.statusText = '暂未找到共同画面，请多播一会儿重试或点击「打标对齐」'
-        }
+        this.reportFingerprintFailure(pending.silent, '暂未找到共同画面，请多播一会儿重试或点击「打标对齐」')
         return
       }
 
@@ -966,11 +1021,12 @@ export class PeerSyncController {
         await this.publishAnchorNow()
       }
     } catch {
-      if (!pending.silent && this.getFingerprintContext(pending)) {
-        this.statusText = '画面指纹解析失败，请重试或使用「打标对齐」'
+      if (this.getFingerprintContext(pending)) {
+        this.reportFingerprintFailure(pending.silent, '画面指纹解析失败，请重试或使用「打标对齐」')
       }
     } finally {
       if (this.pendingFingerprintRequest === pending) {
+        this.timelineRecheckPending = false
         this.clearFingerprintRequest()
         this.notify()
       }

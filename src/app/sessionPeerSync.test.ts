@@ -3,6 +3,10 @@ import { MediaEngine } from '../media/mediaEngine'
 import { primeMediaElement } from '../test/setup'
 import type { MediaDescriptor } from '../core/types'
 import type { SettingsStorage } from './settings'
+import type { BufferState } from '../../electron/bufferManager'
+import { apiClient } from './apiClient'
+import { FrameGrabber } from '../recognition/frameGrabber'
+import type { HashRequest, HashResponse } from '../sync/frameHashProtocol'
 import { Session } from './session'
 
 function descriptor(overrides: Partial<MediaDescriptor> = {}): MediaDescriptor {
@@ -28,8 +32,10 @@ function memoryStorage(): SettingsStorage {
 const sessions: Session[] = []
 
 afterEach(() => {
-  vi.useRealTimers()
   while (sessions.length) sessions.pop()!.dispose()
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe('Session peer-sync primitives', () => {
@@ -49,6 +55,84 @@ describe('Session peer-sync primitives', () => {
     session.swapRoles()
     expect(session.flush().mainRole).toBe('commentary')
     expect(session.peerReferenceRole()).toBe('official')
+  })
+
+  it('keeps solo peer history during reconnect and other-role changes but clears it for a reference change', async () => {
+    vi.useFakeTimers()
+    const launchWorker = vi.fn()
+    let reply: ((response: HashResponse) => void) | undefined
+    vi.stubGlobal('postMessage', (message: HashResponse) => reply?.(message))
+    const previousHandler = self.onmessage
+    await import('../sync/frameHash.worker')
+    const handleWorker = self.onmessage!
+    self.onmessage = previousHandler
+    vi.stubGlobal('Worker', class {
+      private readonly matching: boolean
+      onmessage: ((message: MessageEvent<HashResponse>) => void) | null = null
+      constructor(_url: URL, options: WorkerOptions) {
+        this.matching = options.name === 'frame-matching'
+        if (this.matching) {
+          launchWorker()
+          this.postMessage({ type: 'reset' })
+        }
+      }
+      postMessage(data: HashRequest): void {
+        if (!this.matching) return
+        reply = message => this.onmessage?.(new MessageEvent('message', { data: message }))
+        handleWorker.call(self, new MessageEvent('message', { data }))
+        reply = undefined
+      }
+      terminate(): void {}
+    })
+    vi.spyOn(FrameGrabber.prototype, 'grabScaledAsync').mockImplementation(async (video, _roi, _width, pts) => ({
+      ok: true,
+      frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: pts ?? video.currentTime, wallTime: performance.now() },
+    }))
+    let bufferEvent!: (state: BufferState) => void
+    vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation(listener => {
+      bufferEvent = listener
+      return () => {}
+    })
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage() })
+    sessions.push(session)
+    await session.loadSource('official', descriptor())
+    const element = engine.element('official')
+    primeMediaElement(element, { duration: 600, currentTime: 120 })
+    Object.defineProperties(element, { videoWidth: { value: 1280 }, videoHeight: { value: 720 } })
+    await session.setPlaying(true)
+    expect(session.isPeerFingerprintCaptureActive()).toBe(false)
+    session.setPeerSyncActive(true)
+    expect(session.isPeerFingerprintCaptureActive()).toBe(true)
+    for (let i = 0; i < 10; i++) {
+      primeMediaElement(element, { duration: 600, currentTime: 120 + i / 5 })
+      await vi.advanceTimersByTimeAsync(200)
+    }
+    const originalWindow = await session.exportPeerFingerprints()
+    expect(originalWindow.length).toBeGreaterThanOrEqual(8)
+    bufferEvent({ role: 'official', state: 'reconnecting', seconds: 12 })
+    bufferEvent({ role: 'commentary', state: 'starting', seconds: 0 })
+    const change = session.beginSourceChange('commentary')
+    engine.setVolume('official', 0.7)
+    await Promise.resolve()
+    expect(session.isPeerFingerprintCaptureActive()).toBe(true)
+    expect(launchWorker).toHaveBeenCalledOnce()
+    expect(await session.exportPeerFingerprints()).toEqual(originalWindow)
+    session.endSourceChange('commentary', change)
+    await session.setPlaying(false)
+    expect(session.isPeerFingerprintCaptureActive()).toBe(false)
+    await session.setPlaying(true)
+    expect(session.isPeerFingerprintCaptureActive()).toBe(true)
+    expect(launchWorker).toHaveBeenCalledOnce()
+    expect(await session.exportPeerFingerprints()).toEqual(originalWindow)
+
+    const refChange = session.beginSourceChange('official')
+    expect(await session.exportPeerFingerprints()).toEqual([])
+    primeMediaElement(element, { duration: 600, currentTime: 5 })
+    session.endSourceChange('official', refChange)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(launchWorker).toHaveBeenCalledTimes(2)
+    expect(await session.exportPeerFingerprints()).toEqual([])
   })
 
   it('preserves mediaTimelineEpoch across shiftPlaybackGroup seeks and returns structured displacement', async () => {

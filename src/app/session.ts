@@ -119,6 +119,9 @@ export interface GroupShiftResult {
 
 export interface PeerPlaybackReading {
   role: SourceRole
+  sourceGeneration: number
+  attachmentGeneration: number
+  seekRevision: number
   mediaTimelineEpoch: string
   mediaTime: number
   rate: number
@@ -550,10 +553,11 @@ export class Session {
    */
   peerPlaybackReading(): PeerPlaybackReading | null {
     const refRole = this.peerReferenceRole()
-    if (!refRole) return null
+    if (!refRole || this.changingSources.has(refRole) || this.qualityBusy[refRole]) return null
     const refSnap = this.engine.snapshot(refRole)
     if (!refSnap?.ready || !Number.isFinite(refSnap.currentTime)) return null
-    const sample = this.engine.playbackSample(refRole)
+    const { generation: attachmentGeneration, discontinuities, seekRevision } = this.engine.playbackRevisions(refRole)
+    const sourceGeneration = this.sourceGeneration[refRole]
     const video = this.engine.element(refRole)
     const media = this.engine.getState()
     const bothReady = media.official.status === 'ready' && media.commentary.status === 'ready'
@@ -572,11 +576,14 @@ export class Session {
       backMarginSec = Math.max(0, refSnap.currentTime - range.start)
       forwardMarginSec = Math.max(0, range.end - refSnap.currentTime)
     }
-    const playing = !sample.paused && !sample.seeking && !sample.ended && sample.readyState >= 3
+    const playing = !video.paused && !video.seeking && !video.ended && video.readyState >= 3
     const rate = Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1
     return {
       role: refRole,
-      mediaTimelineEpoch: `${refRole}:${this.sourceGeneration[refRole]}:${sample.discontinuities}`,
+      sourceGeneration,
+      attachmentGeneration,
+      seekRevision,
+      mediaTimelineEpoch: `${refRole}:${sourceGeneration}:${attachmentGeneration}:${discontinuities}`,
       mediaTime: refSnap.currentTime,
       rate,
       playing,
@@ -585,10 +592,15 @@ export class Session {
     }
   }
 
-  exportPeerFingerprints(maxSeconds = 60): Promise<HashFrame[]> {
+  isPeerFingerprintCaptureActive(): boolean {
+    const refRole = this.peerReferenceRole()
+    return Boolean(refRole && this.frameSampler?.isCapturing(refRole))
+  }
+
+  exportPeerFingerprints(maxSeconds = 60, timeoutMs?: number): Promise<HashFrame[]> {
     const refRole = this.peerReferenceRole()
     if (!refRole || !this.frameSampler) return Promise.resolve([])
-    return this.frameSampler.exportPeerWindow(refRole, maxSeconds)
+    return this.frameSampler.exportPeerWindow(refRole, maxSeconds, timeoutMs)
   }
 
   matchPeerFingerprints(remoteFrames: HashFrame[]): Promise<{ match: HashMatch; localSpan: number } | null> {
@@ -601,20 +613,18 @@ export class Session {
     const media = this.engine.getState()
     const dualReady = SOURCE_ROLES.every(role => media[role].status === 'ready')
     const peerRef = this.peerSyncActive ? this.peerReferenceRole() : null
-    const enabled = !this.disposed
-      && typeof Worker !== 'undefined' && this.changingSources.size === 0
-      && (dualReady || peerRef !== null)
-    if (!enabled) {
+    if (this.disposed || typeof Worker === 'undefined' || (!dualReady && !this.peerSyncActive)) {
       this.frameSampler?.dispose()
       this.frameSampler = null
       return
     }
-    if (this.frameSampler) return
+    // Keep the worker through short stalls and while the other role is being loaded.
+    if (this.frameSampler || (!dualReady && !peerRef)) return
     this.frameSampler = new FrameHashSampler({
       video: role => this.engine.element(role),
       revision: role => {
-        const state = this.engine.playbackSample(role)
-        return `${this.sourceGeneration[role]}:${state.observationRevision}:${state.discontinuities}`
+        const { observationRevision, generation, discontinuities, seekRevision } = this.engine.playbackRevisions(role)
+        return { sourceGeneration: this.sourceGeneration[role], observationRevision, continuity: `${generation}:${discontinuities}`, seekRevision }
       },
       activeRoles: () => {
         const current = this.engine.getState()
@@ -624,8 +634,12 @@ export class Session {
         return ref ? [ref] : []
       },
       config: () => ({ regions: this.settingsValue.frameHashRegions, masks: this.settingsValue.frameHashMasks }),
-      paused: () => this.pipPresentationReduced || SOURCE_ROLES.some(role => this.changingSources.has(role)
-        || this.qualityBusy[role] || (this.bufferStates[role] !== null && this.bufferStates[role]!.state !== 'ready')),
+      paused: (role, measuring) => {
+        if (this.pipPresentationReduced) return true
+        if (this.peerSyncActive && !measuring) return this.changingSources.has(role) || this.qualityBusy[role]
+        return SOURCE_ROLES.some(candidate => this.changingSources.has(candidate) || this.qualityBusy[candidate]
+          || (this.bufferStates[candidate] !== null && this.bufferStates[candidate]!.state !== 'ready'))
+      },
       onStatus: status => { this.frameStatus = status; this.notify() },
     })
   }
@@ -744,8 +758,8 @@ export class Session {
   // ---------------------------------------------------------------- settings
 
   updateSettings(patch: Partial<AppSettings>): void {
-    if (patch.recognitionMode !== undefined || patch.frameHashRegions || patch.frameHashMasks) {
-      this.autoSync.cancel(false)
+    if (patch.recognitionMode !== undefined || patch.frameHashRegions || patch.frameHashMasks) this.autoSync.cancel(false)
+    if (patch.frameHashRegions || patch.frameHashMasks) {
       this.frameSampler?.dispose()
       this.frameSampler = null
     }
@@ -1861,8 +1875,13 @@ export class Session {
   private invalidateAutomaticWork(role: SourceRole): void {
     this.cancelPeerSyncWait(false)
     this.emitManualIntervention('source-change')
-    this.frameSampler?.dispose()
-    this.frameSampler = null
+    const peerRef = this.peerSyncActive ? this.peerReferenceRole() : null
+    if (peerRef && peerRef !== role) {
+      this.frameSampler?.resetRole(role)
+    } else {
+      this.frameSampler?.dispose()
+      this.frameSampler = null
+    }
     this.pendingCodecFallbackRemount.delete(role)
     this.proxyInstabilityAt[role] = []
     if (this.huyaFallbackPromptValue?.role === role) this.huyaFallbackPromptValue = null

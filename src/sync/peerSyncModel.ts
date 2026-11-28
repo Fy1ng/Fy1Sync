@@ -24,6 +24,12 @@ export const PEER_FOLLOW_MIN_FORWARD_BUFFER_SECONDS = 0.6
 export const PEER_MAX_FREE_SLOPE_DEVIATION = 0.08
 const PEER_TRANSLATION_INLIER_FLOOR_SECONDS = 0.25
 
+/** A buffered stream can advance more slowly than wall time across a segment boundary. */
+export function isContinuousPlaybackPosition(previous: number, current: number, elapsedMs: number, rate: number): boolean {
+  const advance = current - previous
+  return advance >= -0.25 && advance <= Math.max(0, elapsedMs) / 1000 * rate + 0.75
+}
+
 export type PeerFollowDecision =
   | { kind: 'idle'; rate: 1 }
   | { kind: 'nudge'; rate: number; direction: 'slow-down' | 'speed-up' }
