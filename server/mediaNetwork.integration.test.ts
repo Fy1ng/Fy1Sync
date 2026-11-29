@@ -13,7 +13,9 @@ afterEach(async () => { for (const release of cleanup.splice(0).reverse()) await
 const config = { ...resolveConfig({}).proxy, requestTimeoutMs: 3_000 }
 const request = (url: string, init?: RequestInit) => new Request(url, init)
 
-async function upstream(handler: (request: IncomingMessage, response: ServerResponse) => void, host = '127.0.0.1', port = 0) {
+type UpstreamHandler = (request: IncomingMessage, response: ServerResponse) => void
+
+async function upstream(handler: UpstreamHandler, host = '127.0.0.1', port = 0) {
   const server = createServer(handler)
   const sockets = new Set<Socket>()
   let connections = 0
@@ -30,7 +32,18 @@ async function upstream(handler: (request: IncomingMessage, response: ServerResp
   }))
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('Missing loopback fixture address')
-  return { origin: `http://${host}:${address.port}`, port: address.port, sockets, get connections() { return connections } }
+  const urlHost = host.includes(':') ? `[${host}]` : host
+  return { host, origin: `http://${urlHost}:${address.port}`, port: address.port, sockets, get connections() { return connections } }
+}
+
+async function listenAlternateLoopback(port: number, handler: UpstreamHandler, forceIPv6: boolean) {
+  if (forceIPv6) return upstream(handler, '::1', port)
+  try {
+    return await upstream(handler, '127.0.0.2', port)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EADDRNOTAVAIL') throw error
+    return upstream(handler, '::1', port)
+  }
 }
 
 function registry(overrides: Partial<MediaDeps> = {}) {
@@ -133,16 +146,18 @@ describe('ordinary media over real loopback HTTP', () => {
     expect(source.connections).toBe(3)
   })
 
-  it('repins a real connection after DNS changes instead of reusing the old address socket', async () => {
+  it.each(['alternate loopback', 'IPv6 loopback'] as const)('repins a real connection after DNS changes instead of reusing the old address socket (%s)', async mode => {
     const first = await upstream((_incoming, response) => response.writeHead(200, { 'content-type': 'video/mp2t' }).end('first-address'))
-    const second = await upstream((_incoming, response) => response.writeHead(200, { 'content-type': 'video/mp2t' }).end('second-address'), '127.0.0.2', first.port)
-    let address = '127.0.0.1'
+    const second = await listenAlternateLoopback(first.port, (_incoming, response) => {
+      response.writeHead(200, { 'content-type': 'video/mp2t' }).end('second-address')
+    }, mode === 'IPv6 loopback')
+    let address = first.host
     const resolve = vi.fn(async () => [address])
     const media = registry({ resolve })
     const url = media.register(`http://media-fixture.local:${first.port}/segment.ts`)
     expect((await readText(media, url)).body).toBe('first-address')
     await nextTurn()
-    address = '127.0.0.2'
+    address = second.host
     expect((await readText(media, url)).body).toBe('second-address')
     expect(first.connections).toBe(1)
     expect(second.connections).toBe(1)

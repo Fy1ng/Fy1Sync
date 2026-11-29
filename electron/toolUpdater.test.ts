@@ -67,15 +67,19 @@ describe('managed yt-dlp updater', () => {
   })
   it.each(['managed-root', 'executable'] as const)('rejects canonical %s escape instead of treating it as a system parent alias', async target => {
     const f = await fixture('darwin', 'arm64')
-    await f.updater.update()
+    expect((await f.updater.update()).phase).toBe('ready')
     const selected = await f.updater.activePath()
     const root = path.join(f.root, 'managed-tools', 'yt-dlp')
     const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
-    vi.mocked(realpath).mockImplementation((async file => {
+    const canonicalRoot = await actual.realpath(f.root)
+    const targetPath = target === 'managed-root' ? root : selected!
+    const canonicalTarget = await actual.realpath(targetPath)
+    vi.mocked(realpath).mockClear().mockImplementation((async file => {
       const resolved = await actual.realpath(file)
-      return resolved === (target === 'managed-root' ? root : selected) ? path.join(f.root, 'escaped', path.basename(resolved)) : resolved
+      return resolved === canonicalTarget ? path.join(canonicalRoot, 'escaped', path.basename(resolved)) : resolved
     }) as typeof realpath)
     expect(await new ManagedYtdlp(f.root, f.options).activePath()).toBeUndefined()
+    expect(realpath).toHaveBeenCalledWith(targetPath)
     expect(f.transport).toHaveBeenCalledTimes(3)
   })
   it('rejects a userData root symlink even when its parent may have a canonical alias', async () => {

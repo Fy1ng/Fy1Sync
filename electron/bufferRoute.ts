@@ -24,11 +24,19 @@ export class BufferRoute {
   clear(): void { this.roles.clear() }
 
   private verifyBase(active: ActiveRole): Promise<{ sessionRoot: string; directory: string } | null> {
-    active.verified ??= Promise.all([realpath(this.sessionRoot), realpath(active.directory), lstat(active.directory)])
-      .then(([sessionRoot, directory, dirInfo]) => {
-        if (dirInfo.isSymbolicLink() || path.relative(path.resolve(this.sessionRoot), sessionRoot) !== '' || !inside(sessionRoot, directory)) return null
-        return { sessionRoot, directory }
-      }).catch(() => { active.verified = undefined; return null })
+    const resolvedSession = path.resolve(this.sessionRoot)
+    active.verified ??= Promise.all([
+      lstat(resolvedSession), realpath(resolvedSession), realpath(path.dirname(resolvedSession)),
+      lstat(active.directory), realpath(active.directory),
+    ]).then(([sessionInfo, sessionRoot, parent, dirInfo, directory]) => {
+      // A system parent may have an alias (macOS /var), but the session and role must be real directories.
+      if (!sessionInfo.isDirectory() || sessionInfo.isSymbolicLink()
+        || path.relative(path.join(parent, path.basename(resolvedSession)), sessionRoot) !== '') return null
+      if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink()
+        || path.relative(path.join(sessionRoot, path.basename(active.directory)), directory) !== ''
+        || !inside(sessionRoot, directory)) return null
+      return { sessionRoot, directory }
+    }).catch(() => { active.verified = undefined; return null })
     return active.verified
   }
 

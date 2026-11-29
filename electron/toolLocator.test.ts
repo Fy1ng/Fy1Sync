@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -6,7 +6,7 @@ import { locateTool, locateYouTubePotProvider, ToolError } from './toolLocator'
 
 const roots: string[] = []
 async function fixture(name = 'ffmpeg', platform: NodeJS.Platform = process.platform): Promise<{ root: string; file: string }> {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'syncer-tool-'))
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'syncer-tool-')))
   roots.push(root)
   const file = path.join(root, platform === 'win32' ? `${name}.exe` : name)
   await writeFile(file, 'fixture only, never execute')
