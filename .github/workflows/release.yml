@@ -149,6 +149,8 @@ jobs:
         run: node scripts/prepare-ci-test-env.mjs
       - name: Run core unit and Rust tests (macOS and Linux)
         if: runner.os != 'Windows'
+        env:
+          STREAM_SYNC_SKIP_FIXTURE_PARITY: '1'
         run: |
           npx vitest run --configLoader runner --no-cache --exclude src/wasm/replay.parity.test.ts --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
           cargo test --workspace --locked

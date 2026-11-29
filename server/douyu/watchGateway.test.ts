@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { resolveConfig } from '../config'
 import { directNetwork, parseProxyResult } from '../networkPolicy'
@@ -248,11 +249,13 @@ describe('authenticated real-viewing gateway', () => {
 })
 
 describe('viewing transport worker boundaries', () => {
+  const fixtureRuntimePath = path.resolve('fixture', 'network.cjs')
+
   it('uses pinned DNS, rolling traffic quotas and prompt termination', async () => {
     const worker = Object.assign(new EventEmitter(), { postMessage: vi.fn(), terminate: vi.fn(async () => 0) })
     let source = '', options: { workerData: Record<string, unknown> } | null = null
     workerFixture.make.mockImplementation((text, value) => { source = text; options = value as typeof options; return worker })
-    const socket = new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', 'C:\\fixture\\network.cjs', ['8.8.8.8'])
+    const socket = new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', fixtureRuntimePath, ['8.8.8.8'])
     expect(options!.workerData).toMatchObject({ addresses: ['8.8.8.8'], windowLimit: 8 * 1_048_576 })
     // Evaluate only our local static transport, against fake WebSocket/dispatcher objects.
     const port = Object.assign(new EventEmitter(), { postMessage: vi.fn() })
@@ -271,11 +274,12 @@ describe('viewing transport worker boundaries', () => {
     await socket.terminate(); expect(worker.terminate).toHaveBeenCalledOnce()
   })
 
-  it('rejects credentialed URLs, untrusted ports and malformed pinned addresses', () => {
+  it('rejects credentialed URLs, untrusted ports, malformed pinned addresses and relative runtime paths', () => {
     for (const url of ['wss://user@wsproxy.douyu.com:6671/', 'wss://wsproxy.douyu.com:9999/', 'wss://evil.invalid:6671/']) {
-      expect(() => new NativeWatchSocket(url, 'C:\\fixture\\network.cjs', ['8.8.8.8'])).toThrow()
+      expect(() => new NativeWatchSocket(url, fixtureRuntimePath, ['8.8.8.8'])).toThrow()
     }
-    expect(() => new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', 'C:\\fixture\\network.cjs', ['invalid'])).toThrow()
+    expect(() => new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', fixtureRuntimePath, ['invalid'])).toThrow()
+    expect(() => new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', 'fixture/network.cjs', ['8.8.8.8'])).toThrow()
     expect(workerFixture.make).not.toHaveBeenCalled()
     expect(new DouyuWatchGatewayError('protocol-unsupported').message).not.toContain('kd')
   })

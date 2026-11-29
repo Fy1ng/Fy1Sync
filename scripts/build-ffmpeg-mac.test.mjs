@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import test from 'node:test'
-import { assertMacBuildBaseline, assertMacDependencies, assertMacDeploymentTarget, fileIdentity, macBuildPaths, machoArchitectures, machoHasSignature, verifyIdentity } from './build-ffmpeg-mac.mjs'
+import { assertMacBuildBaseline, assertMacDependencies, assertMacDeploymentTarget, ensureInput, fileIdentity, inputCandidateUrls, macBuildPaths, machoArchitectures, machoHasSignature, verifyIdentity } from './build-ffmpeg-mac.mjs'
 import { macNativeBuildEnvironment } from './packaging-platform.mjs'
 
 function thin(arch, signed = false) {
@@ -90,6 +90,51 @@ test('macOS build outputs cannot collide with Windows or another macOS architect
   assert.match(arm.runtimeName, /mac-arm64\.tar\.gz$/)
   assert.match(intel.sourceName, /mac-x64-source\.tar\.gz$/)
   assert.throws(() => macBuildPaths('/workspace', '../escape', 'arm64'))
+})
+
+const zlibInput = { id: 'zlib', file: 'zlib-1.3.2.tar.gz', url: 'https://zlib.net/zlib-1.3.2.tar.gz' }
+const zlibUrls = [
+  'https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz',
+  'https://zlib.net/fossils/zlib-1.3.2.tar.gz',
+]
+
+test('prefers the official GitHub zlib release before fossils and keeps other inputs on their locked URL', () => {
+  assert.deepEqual(inputCandidateUrls(zlibInput), zlibUrls)
+  const other = { id: 'ffmpeg', file: 'ffmpeg.tar.gz', url: 'https://example.com/ffmpeg.tar.gz' }
+  assert.deepEqual(inputCandidateUrls(other), [other.url])
+})
+
+test('clears a corrupt zlib partial and caches only the verified fallback download', async () => {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-zlib-fallback-'))
+  try {
+    const cache = path.join(temporary, 'cache')
+    await mkdir(cache)
+    const fixture = path.join(temporary, 'fixture')
+    const content = 'verified source'
+    await writeFile(fixture, content)
+    const entry = { ...zlibInput, ...await fileIdentity(fixture) }
+    const partial = path.join(temporary, `${entry.file}.partial`)
+    const destination = path.join(cache, entry.file)
+    await writeFile(partial, 'stale partial')
+    const attempted = []
+    const download = async (executable, args) => {
+      assert.equal(executable, '/usr/bin/curl')
+      assert.equal(args[args.indexOf('--output') + 1], partial)
+      await assert.rejects(lstat(partial), { code: 'ENOENT' })
+      await assert.rejects(lstat(destination), { code: 'ENOENT' })
+      const url = args.at(-1)
+      attempted.push(url)
+      // Keep the first response the same size so only the hash can reject it.
+      await writeFile(partial, url === zlibUrls[0] ? 'corrupt! source' : content)
+    }
+
+    assert.equal(await ensureInput(entry, cache, temporary, {}, download), destination)
+    assert.deepEqual(attempted, zlibUrls)
+    assert.equal(await readFile(destination, 'utf8'), content)
+    await assert.rejects(lstat(partial), { code: 'ENOENT' })
+  } finally {
+    await rm(temporary, { recursive: true, force: true })
+  }
 })
 
 test('build input hash verification refuses modified cached inputs without overwriting them', async () => {

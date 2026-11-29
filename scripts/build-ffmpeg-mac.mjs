@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, stat, writeFile } from 'node:fs/promises'
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { macCapabilities, macConfigure, macMinimumSystemVersion, macNativeBuildEnvironment, macRuntimeFiles, packagingTarget } from './packaging-platform.mjs'
@@ -230,7 +230,16 @@ export async function loadMacBuild(lock, arch) {
   return { ...paths, manifest }
 }
 
-export async function ensureInput(entry, cache, temporary, environment) {
+export function inputCandidateUrls(entry) {
+  const version = entry.id === 'zlib' && /^zlib-(\d+\.\d+\.\d+)\.tar\.gz$/.exec(entry.file)?.[1]
+  if (!version) return [entry.url]
+  return [
+    `https://github.com/madler/zlib/releases/download/v${version}/${entry.file}`,
+    `https://zlib.net/fossils/${entry.file}`,
+  ]
+}
+
+export async function ensureInput(entry, cache, temporary, environment, downloadImpl = macRun) {
   const destination = path.join(cache, entry.file)
   const existing = await lstat(destination).catch(error => { if (error.code === 'ENOENT') return null; throw error })
   if (existing) { await verifyIdentity(destination, entry); return destination }
@@ -242,12 +251,28 @@ export async function ensureInput(entry, cache, temporary, environment) {
     return destination
   }
   const download = path.join(temporary, entry.file + '.partial')
-  // zlib moves historical releases into fossils; retain the exact locked bytes and hash.
-  const url = entry.id === 'zlib' && entry.url === `https://zlib.net/${entry.file}` ? `https://zlib.net/fossils/${entry.file}` : entry.url
-  await macRun('/usr/bin/curl', ['--disable', '--fail', '--location', '--proto', '=https', '--proto-redir', '=https', '--silent', '--show-error', '--max-time', '900', '--output', download, url], { env: environment })
-  await verifyIdentity(download, entry)
-  await cp(download, destination, { force: false, errorOnExist: true })
-  return destination
+  let lastError
+  try {
+    for (const url of inputCandidateUrls(entry)) {
+      await rm(download, { force: true })
+      try {
+        await downloadImpl('/usr/bin/curl', [
+          '--disable', '--fail', '--location', '--proto', '=https', '--proto-redir', '=https',
+          '--silent', '--show-error', '--max-time', '900', '--retry', '2', '--retry-delay', '2',
+          '--output', download, '--', url,
+        ], { env: environment })
+        await verifyIdentity(download, entry)
+      } catch (error) {
+        lastError = error
+        continue
+      }
+      await cp(download, destination, { force: false, errorOnExist: true })
+      return destination
+    }
+    throw lastError
+  } finally {
+    await rm(download, { force: true })
+  }
 }
 
 export async function extract(archive, destination, environment) {

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { generateOnlineUpdateKeys, prepareOnlineUpdateRelease, runOnlineUpdateRelease, type OnlineUpdateReleaseOptions, type OnlineUpdateReleaseValidators } from '../scripts/online-update-release.mjs'
@@ -21,7 +21,7 @@ describe('offline signed application update publisher', () => {
   let keys: Awaited<ReturnType<typeof generateOnlineUpdateKeys>>
 
   beforeEach(async () => {
-    directory = await mkdtemp(path.join(tmpdir(), 'fy1sync-update-publisher-'))
+    directory = await mkdtemp(path.join(await realpath(tmpdir()), 'fy1sync-update-publisher-'))
     keys = await generateOnlineUpdateKeys(path.join(directory, 'private'))
     const clientDirectory = path.join(directory, 'client')
     await mkdir(path.join(clientDirectory, 'assets'), { recursive: true })
@@ -40,7 +40,7 @@ describe('offline signed application update publisher', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks()
-    if (path.dirname(path.resolve(directory)) !== path.resolve(tmpdir()) || !path.basename(directory).startsWith('fy1sync-update-publisher-')) throw new Error('Invalid test cleanup path')
+    if (path.dirname(directory) !== await realpath(tmpdir()) || !path.basename(directory).startsWith('fy1sync-update-publisher-')) throw new Error('Invalid test cleanup path')
     await rm(directory, { recursive: true, force: true })
   })
 

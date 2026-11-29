@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test, { after, before } from 'node:test'
-import { generateOnlineUpdateKeys, loadOnlineUpdateValidators, prepareOnlineUpdateRelease } from './online-update-release.mjs'
+import { generateOnlineUpdateKeys, isMacSystemRootLink, loadOnlineUpdateValidators, prepareOnlineUpdateRelease } from './online-update-release.mjs'
 import { prepareAppUpdateBranch, probeDownloadMirror, sanitizeReleaseNotes } from './publish-app-update.mjs'
 
 let tempRoot
 let validators
 
 before(async () => {
-  tempRoot = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-publish-app-update-'))
+  tempRoot = await mkdtemp(path.join(await realpath(os.tmpdir()), 'fy1sync-publish-app-update-'))
   validators = await loadOnlineUpdateValidators(path.join(tempRoot, 'validators'))
 })
 
@@ -30,6 +30,36 @@ async function createFakeInstaller(dir, name = 'Fy1Sync-0.6.0-win-x64-nsis.exe',
   await writeFile(filePath, bytes)
   return { filePath, bytes, sha256: createHash('sha256').update(bytes).digest('hex') }
 }
+
+test('recognizes only macOS system root links to ordinary private directories', async () => {
+  const directory = { isDirectory: () => true, isSymbolicLink: () => false }
+  const file = { isDirectory: () => false, isSymbolicLink: () => false }
+  const symlink = { isDirectory: () => false, isSymbolicLink: () => true }
+  const stubFs = (link, targetInfo = directory, parentInfo = directory) => ({
+    readlink: async () => link,
+    lstat: async candidate => candidate === '/private' ? parentInfo : targetInfo,
+  })
+
+  for (const name of ['var', 'tmp', 'etc']) {
+    for (const link of [`private/${name}`, `/private/${name}`]) {
+      assert.equal(await isMacSystemRootLink(`/${name}`, 0, 'darwin', stubFs(link)), true)
+    }
+  }
+  for (const [cursor, index, platform, link] of [
+    ['/var', 0, 'linux', 'private/var'],
+    ['/tmp', 1, 'darwin', 'private/tmp'],
+    ['/somewhere/var', 0, 'darwin', 'private/var'],
+    ['/home', 0, 'darwin', 'private/home'],
+    ['/var', 0, 'darwin', '/elsewhere/var'],
+    ['/var', 0, 'darwin', '/private/tmp'],
+    ['/var', 0, 'darwin', '../private/var'],
+  ]) {
+    assert.equal(await isMacSystemRootLink(cursor, index, platform, stubFs(link)), false)
+  }
+  assert.equal(await isMacSystemRootLink('/var', 0, 'darwin', stubFs('private/var', file)), false)
+  assert.equal(await isMacSystemRootLink('/var', 0, 'darwin', stubFs('private/var', symlink)), false)
+  assert.equal(await isMacSystemRootLink('/var', 0, 'darwin', stubFs('private/var', directory, symlink)), false)
+})
 
 test('sanitizeReleaseNotes strips download table, control chars, and bounds length', () => {
   const raw = [

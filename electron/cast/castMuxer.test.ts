@@ -31,7 +31,7 @@ describe('buildCastFfmpegArgs', () => {
       audioInput: '\\\\.\\pipe\\stream-syncer-11111111-2222-3333-4444-555555555555',
       audioItsoffsetSeconds: 0.75,
       outputContainer: 'mpegts',
-      outputDir: 'C:\\tmp\\cast\\run1',
+      outputDir: '/tmp/cast/run1',
       runId: 0,
     })
     const firstInputIdx = args.indexOf('pipe:0')
@@ -43,8 +43,21 @@ describe('buildCastFfmpegArgs', () => {
     expect(args[offsetIdx + 1]).toBe('0.750000')
     expect(args).toContain('-bsf:v')
     expect(args).toContain('h264_mp4toannexb')
-    expect(args.at(-1)).toBe('C:/tmp/cast/run1/raw_0.m3u8')
+    expect(args.at(-1)).toBe('/tmp/cast/run1/raw_0.m3u8')
     expect(args).not.toContain('-ss')
+  })
+
+  it.runIf(process.platform === 'win32')('normalizes Windows output path separators for FFmpeg', () => {
+    const args = buildCastFfmpegArgs({
+      videoContainer: 'mpegts',
+      audioContainer: 'mpegts',
+      videoCodec: 'h264',
+      audioItsoffsetSeconds: 0,
+      outputContainer: 'mpegts',
+      outputDir: 'C:\\tmp\\cast\\run1',
+      runId: 0,
+    })
+    expect(args.at(-1)).toBe('C:/tmp/cast/run1/raw_0.m3u8')
   })
 
   it('passes -tag:v hvc1 on HLS fMP4 output for HEVC video streams', () => {

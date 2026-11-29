@@ -1,7 +1,7 @@
 import { build } from 'vite'
 import { parse as parseHtml } from 'parse5'
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from 'node:crypto'
-import { lstat, mkdir, open, readFile, readdir, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -43,6 +43,21 @@ function within(base, target) {
   return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))
 }
 
+export async function isMacSystemRootLink(cursor, index, platform = process.platform, fs = { readlink, lstat }) {
+  if (platform !== 'darwin' || index !== 0 || !['/var', '/tmp', '/etc'].includes(cursor)) return false
+  const target = `/private${cursor}`
+  try {
+    const link = await fs.readlink(cursor)
+    if (link !== target && link !== target.slice(1)) return false
+    const parent = await fs.lstat('/private')
+    if (!parent.isDirectory() || parent.isSymbolicLink()) return false
+    const info = await fs.lstat(target)
+    return info.isDirectory() && !info.isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
 /** Check every existing component, not just the leaf, before accessing release data. */
 async function regularPath(target, directory) {
   const absolute = path.resolve(target), parsed = path.parse(absolute)
@@ -52,21 +67,27 @@ async function regularPath(target, directory) {
     cursor = path.join(cursor, components[index])
     let info
     try { info = await lstat(cursor) } catch (error) {
-      if (error.code === 'ENOENT') return absolute
-      throw new Error('无法检查更新发布路径.')
+      if (error.code === 'ENOENT') return path.join(cursor, ...components.slice(index + 1))
+      throw new Error('无法检查更新发布路径。')
     }
-    if (info.isSymbolicLink() || ((index < components.length - 1 || directory) ? !info.isDirectory() : !info.isFile())) {
-      throw new Error('更新发布路径只允许普通文件和目录, 不允许符号链接或目录联接.')
+    const needsDirectory = index < components.length - 1 || directory
+    if (info.isSymbolicLink() && needsDirectory && await isMacSystemRootLink(cursor, index)) {
+      // Use the canonical prefix for subsequent checks and directory isolation comparisons.
+      cursor = `/private${cursor}`
+      continue
+    }
+    if (info.isSymbolicLink() || (needsDirectory ? !info.isDirectory() : !info.isFile())) {
+      throw new Error('更新发布路径只允许普通文件和目录，不允许符号链接或目录联接。')
     }
   }
-  return absolute
+  return cursor
 }
 
 async function makeDirectory(directory) {
-  await regularPath(directory, true)
-  await mkdir(directory, { recursive: true, mode: 0o700 })
-  await regularPath(directory, true)
-  return realpath(directory)
+  const absolute = await regularPath(directory, true)
+  await mkdir(absolute, { recursive: true, mode: 0o700 })
+  await regularPath(absolute, true)
+  return realpath(absolute)
 }
 
 async function limitedFile(file, limit) {
@@ -403,9 +424,10 @@ export async function prepareOnlineUpdateRelease(options) {
   const destination = await regularPath(options.destination, true)
   const privateKeyPath = await regularPath(options.privateKeyPath, false)
   const sourcePath = await regularPath(options.sourcePath, false)
+  const clientDirectory = options.clientDirectory && await regularPath(options.clientDirectory, true)
   if (within(destination, privateKeyPath) || within(path.dirname(privateKeyPath), destination)
     || within(destination, sourcePath) || within(path.dirname(sourcePath), destination)
-    || options.clientDirectory && (within(destination, options.clientDirectory) || within(options.clientDirectory, destination))) {
+    || clientDirectory && (within(destination, clientDirectory) || within(clientDirectory, destination))) {
     throw new Error('公开输出必须与私钥目录, 来源配置目录和前端输入目录隔离.')
   }
   if (options.dropFrontend && options.clientDirectory || options.dropApplication && (options.applicationDescriptorPath || options.installerPath)) throw new Error('不能同时更新和撤回同一个通道.')
@@ -429,7 +451,7 @@ export async function prepareOnlineUpdateRelease(options) {
   const visibleManifests = destinationManifests.filter(Boolean).map(bytes => signedProof(bytes, destination, validators, source))
   const importedHistory = []
   if (options.previousManifest) {
-    const previousPath = path.resolve(options.previousManifest)
+    const previousPath = await regularPath(options.previousManifest, false)
     const containingDirectory = path.dirname(previousPath), name = path.basename(previousPath)
     const previousDirectory = path.basename(containingDirectory) === 'history' && HISTORY_NAME.test(name) ? path.dirname(containingDirectory) : containingDirectory
     if (previousDirectory !== destination || !destinationManifests[MANIFEST_FILENAMES.indexOf(name)]) {

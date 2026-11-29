@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises'
+import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -373,7 +373,7 @@ export async function prepareAppUpdateBranch({
     throw new Error('无效的 packaging/frontend-build.json 配置')
   }
 
-  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-app-update-'))
+  const tempRoot = await mkdtemp(path.join(await realpath(os.tmpdir()), 'fy1sync-app-update-'))
   let createdTempKeyPath = null
   try {
     const keyDir = path.join(tempRoot, 'key')
