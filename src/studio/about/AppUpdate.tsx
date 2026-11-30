@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient, type ApiResult } from '../../app/apiClient'
 import type { OnlineUpdateItemState, OnlineUpdateKind, OnlineUpdateSourceId, OnlineUpdateState } from '../../../electron/onlineUpdateContracts'
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
 import { displayError } from '../../core/errorDetails'
+import { Icon, Sheet } from '../kit'
 import './about.css'
 
 const SOURCE: Record<OnlineUpdateSourceId, string> = { github: 'GitHub', gitcode: 'GitCode' }
@@ -16,6 +17,33 @@ function formatTime(ms: number): string {
   return new Date(ms).toLocaleString('zh-CN', { hour12: false })
 }
 function formatBytes(bytes: number): string { return `${(bytes / 1_048_576).toFixed(1)} MB` }
+
+export function StartupUpdatePrompt(): React.ReactNode {
+  const [state, setState] = useState<OnlineUpdateState | null>(null)
+  useLayoutEffect(() => apiClient.subscribeFeatures(event => {
+    if (event.topic === 'startup-update') setState(event.data as OnlineUpdateState)
+  }), [])
+  if (!state?.application.version) return null
+  const close = () => setState(null)
+  return (
+    <Sheet title="发现新版本" onClose={close}>
+      <div className="sheet-body startup-update-body">
+        <div className="startup-update-versions">
+          <div><span>当前版本</span><strong className="num">{state.currentAppVersion}</strong></div>
+          <Icon name="forward" />
+          <div><span>可用版本</span><strong className="num">{state.application.version}</strong></div>
+        </div>
+        <p className="muted">{state.application.phase === 'incompatible' ? '前往发布页查看更新说明，下载适用于当前系统的版本。'
+          : '前往发布页查看更新说明，也可以在设置的关于页下载和安装。'}</p>
+        <div className="startup-update-actions">
+          <button type="button" className="btn-quiet" onClick={close}>稍后</button>
+          <a className="btn-solid" href={RELEASE_PAGE[state.source]} target="_blank" rel="noreferrer" onClick={close}>打开发布页<Icon name="link" /></a>
+        </div>
+      </div>
+    </Sheet>
+  )
+}
+
 function isDownloading(state: OnlineUpdateState | null): boolean {
   return state?.frontend.phase === 'downloading' || state?.application.phase === 'downloading'
 }

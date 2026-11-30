@@ -29,6 +29,7 @@ import { prefetchSchedule } from './schedule/store'
 import { SettingsSheet, type SettingsSection, type SettingsTarget } from './SettingsSheet'
 import { LoaderContext, useSourceLoader, type Loader, type RoleLoad, type RoleProblem, type SlotMediaView } from './sources'
 import { Toasts } from './Toasts'
+import { StartupUpdatePrompt } from './about/AppUpdate'
 import './studio.css'
 import './startWindow.css'
 
@@ -462,6 +463,7 @@ function StartWindowContent({
       />
 
       <Toasts />
+      <StartupUpdatePrompt />
       {favorites && <Favorites onClose={() => setFavorites(false)} />}
       {scheduleOpen && (
         <ScheduleSheet

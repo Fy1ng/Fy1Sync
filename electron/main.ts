@@ -1005,11 +1005,7 @@ async function start(): Promise<void> {
     if (state.phase !== 'idle' || !update.version || !['available', 'incompatible', 'ready'].includes(update.phase)) return
     const owner = activePrimaryWindow()
     if (!isValidAppWindow(owner)) return
-    const detail = update.phase === 'incompatible' ? update.message : '可在 设置 > 通用 > 关于 中下载或安装更新。'
-    const result = await dialog.showMessageBox(owner, { type: 'info', title: '应用更新', message: `发现 Fy1Sync ${update.version}`,
-      detail, buttons: ['打开发布页', '稍后'], defaultId: 1, cancelId: 1, noLink: true })
-    if (result.response === 0) await shell.openExternal(state.source === 'gitcode'
-      ? 'https://gitcode.com/Fy1ng/Fy1Sync/releases' : 'https://github.com/Fy1ng/Fy1Sync/releases')
+    owner.webContents.send('stream-syncer:features', { topic: 'startup-update', data: state })
   }
   let frontendBootTimer: ReturnType<typeof setTimeout> | undefined
   let lifecycleTimer: ReturnType<typeof setTimeout> | undefined

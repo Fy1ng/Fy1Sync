@@ -270,28 +270,41 @@ test('启动检查只为通过验签的新版弹出提示, 稍后不会打开发
   const published = publisher(), release = await published.release(nextRevision, true)
   const running = await launchApplication('startup application update prompt', { onlineUpdates: { source: published.source, responses: release.responses() } })
   try {
-    const check = (choice: number) => running.application.evaluate(async ({ BrowserWindow, dialog, shell }, response) => {
-      const messages: string[] = [], urls: string[] = []
-      const originalDialog = dialog.showMessageBox, originalOpen = shell.openExternal
-      dialog.showMessageBox = async (...args: unknown[]) => {
-        if (args[0] !== BrowserWindow.getAllWindows()[0]) throw new Error('Update prompt must belong to the primary window')
-        messages.push((args[1] as { message: string }).message)
-        return { response, checkboxChecked: false }
-      }
+    const check = () => running.application.evaluate(() => {
+      const fixture = globalThis as typeof globalThis & { __streamSyncerTest: { checkStartupUpdate(): Promise<void> } }
+      return fixture.__streamSyncerTest.checkStartupUpdate()
+    })
+    await running.application.evaluate(({ shell }) => {
+      const urls: string[] = []
+      Object.assign(globalThis, { previewReleaseUrls: urls })
       shell.openExternal = async url => { urls.push(url) }
-      try {
-        const fixture = globalThis as typeof globalThis & { __streamSyncerTest: { checkStartupUpdate(): Promise<void> } }
-        await fixture.__streamSyncerTest.checkStartupUpdate()
-        return { messages, urls }
-      } finally { dialog.showMessageBox = originalDialog; shell.openExternal = originalOpen }
-    }, choice)
-    expect(await check(1)).toEqual({ messages: ['发现 Fy1Sync 999.0.0'], urls: [] })
-    expect(await check(0)).toEqual({ messages: ['发现 Fy1Sync 999.0.0'], urls: ['https://github.com/Fy1ng/Fy1Sync/releases'] })
+    })
+    const releaseUrls = () => running.application.evaluate(() => (globalThis as typeof globalThis & { previewReleaseUrls: string[] }).previewReleaseUrls)
+    const prompt = running.page.getByRole('dialog', { name: '发现新版本' })
+    await expect(running.page.getByRole('dialog', { name: '添加直播间' })).toBeVisible()
+    await check()
+    await expect(prompt.getByText('999.0.0', { exact: true })).toBeVisible()
+    await expect(prompt.getByText(appPackage.version, { exact: true })).toBeVisible()
+    expect(await prompt.evaluate(node => node.matches(':modal'))).toBe(true)
+    expect(running.application.windows()).toHaveLength(1)
+    await prompt.getByRole('button', { name: '稍后' }).click()
+    await expect(prompt).toHaveCount(0)
+    await check()
+    await expect(prompt).toBeVisible()
+    await running.page.keyboard.press('Escape')
+    await expect(prompt).toHaveCount(0)
+    expect(await releaseUrls()).toEqual([])
+    await check()
+    await prompt.getByRole('link', { name: '打开发布页' }).click()
+    await expect.poll(releaseUrls).toEqual(['https://github.com/Fy1ng/Fy1Sync/releases'])
+    await expect(prompt).toHaveCount(0)
     const manifest = published.source.mirrors[0]!.manifestUrl
     await running.setOnlineUpdateResponses({ [manifest]: encode({ ...release.signed, signature: Buffer.alloc(64).toString('base64') }) })
-    expect(await check(0)).toEqual({ messages: [], urls: [] })
+    await check()
+    await expect(prompt).toHaveCount(0)
     await running.setOnlineUpdateResponses({ [manifest]: encode(published.envelope({ kind: 'fy1sync-update-catalog', schemaVersion: 1,
       revision: nextRevision + 1, frontend: null, application: null })) })
-    expect(await check(0)).toEqual({ messages: [], urls: [] })
+    await check()
+    await expect(prompt).toHaveCount(0)
   } finally { await running.close() }
 })
