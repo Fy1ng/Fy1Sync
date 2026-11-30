@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DesktopService } from '../server/api'
 import { installIpcHandlers, type IpcHandlerOptions } from './ipc'
 
+vi.mock('../src/core/buildMode', () => ({ DEBUG_BUILD: true }))
+
 function windowFixture(id: number) {
   const contents = Object.assign(new EventEmitter(), {
     id, mainFrame: { url: 'app://app/' }, isDestroyed: () => false, send: vi.fn(),

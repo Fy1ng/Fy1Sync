@@ -351,6 +351,7 @@ npm run dev
 | --- | --- |
 | `npm run dev` | 开发模式, 监听前端改动 |
 | `npm run build` | 完整构建: WASM, 类型检查, 前端, 主进程 |
+| `npm run build -- --debug`（或 `npm run build:debug`） | 调试构建，在「对齐选项 → 音频匹配」中提供频谱和时差监视器。`npm run dev` 也会启用监视器。 |
 | `npm start` | 启动已经构建好的应用 |
 | `npm test` | 单元测试 (Vitest) |
 | `npm run test:e2e` | 端到端测试 (Playwright + Electron), 需要先 `npm run build` |

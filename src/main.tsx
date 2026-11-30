@@ -7,27 +7,31 @@ import { Studio } from './studio/Studio'
 import { TitleBar } from './studio/TitleBar'
 import { FrontendReady } from './app/FrontendReady'
 import { MONITOR_CHANNEL } from './sync/audioMonitor'
+import { DEBUG_BUILD } from './core/buildMode'
 import './studio/titlebar.css'
 
 const PipPage = lazy(() => import('./studio/pip/PipPage'))
-const AudioMonitorPage = lazy(() => import('./studio/AudioMonitorPage'))
+// Vite must see the mode at the import site to omit the page and its CSS assets.
+const AudioMonitorPage = import.meta.env.MODE === 'debug' ? lazy(() => import('./studio/AudioMonitorPage')) : null
 
 /** The session outlives every render, so it is created once, and only for pages that use it. */
 let session: Session | null = null
 function sharedSession(): Session {
   if (!session) {
     const player = session = new Session()
-    const monitor = new BroadcastChannel(MONITOR_CHANNEL)
-    monitor.onmessage = ({ data }) => {
-      if (data === 'snapshot') monitor.postMessage(player.audioMonitorSnapshot())
+    if (DEBUG_BUILD) {
+      const monitor = new BroadcastChannel(MONITOR_CHANNEL)
+      monitor.onmessage = ({ data }) => {
+        if (data === 'snapshot') monitor.postMessage(player.audioMonitorSnapshot())
+      }
+      window.addEventListener('pagehide', () => monitor.close(), { once: true })
     }
-    window.addEventListener('pagehide', () => monitor.close(), { once: true })
   }
   return session
 }
 
 function App(): React.ReactNode {
-  if (window.location.pathname === '/audio-monitor') {
+  if (AudioMonitorPage && window.location.pathname === '/audio-monitor') {
     return <Suspense fallback={null}><AudioMonitorPage /></Suspense>
   }
   if (window.location.pathname.replace(/\/+$/, '') === '/pip') {

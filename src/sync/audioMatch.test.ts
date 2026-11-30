@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { AUDIO_BIN_HZ, AUDIO_RATE, blockSpectrumDbfs, matchAudio, SPECTRUM_FLOOR_DBFS, type LagCurve } from './audioMatch'
+
+vi.mock('../core/buildMode', () => ({ DEBUG_BUILD: true }))
 
 function noise(seconds: number, seed: number): Float32Array {
   return Float32Array.from({ length: seconds * AUDIO_RATE }, () => {

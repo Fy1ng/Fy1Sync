@@ -1,4 +1,5 @@
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent, WebContents } from 'electron'
+import { DEBUG_BUILD } from '../src/core/buildMode'
 import type { DesktopService } from '../server/api'
 import { parseDouyuRoom } from '../server/platforms'
 import { danmakuRoom, isReadOnlyDanmakuRoom } from '../server/danmaku/types'
@@ -138,7 +139,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
   ipc.handle('stream-syncer:invoke', async (event, method: unknown, args: unknown) => {
     const owner = sender(event)
     if (!owner || !allowMethod(owner, method, args)) return denied()
-    if (method === 'openAudioMonitor') {
+    if (DEBUG_BUILD && method === 'openAudioMonitor') {
       if (owner.contents !== contents || !options.openAudioMonitor) return denied()
       if (args !== undefined) return { ok: false, code: 'invalid-arguments', message: '监视窗口参数无效' }
       try { await options.openAudioMonitor(); return { ok: true, value: null } }

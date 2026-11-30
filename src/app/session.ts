@@ -32,6 +32,7 @@ import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '
 import { AudioSampler } from '../sync/audioSampler'
 import { ContinuousSync } from '../sync/continuousSync'
 import type { AudioMonitorSnapshot } from '../sync/audioMonitor'
+import { DEBUG_BUILD } from '../core/buildMode'
 import { FrameHashSampler } from '../sync/frameHashSampler'
 import type { MatchRequest, MatchMeasurement, MatchSampler } from '../sync/matchSampler'
 import { apiClient } from './apiClient'
@@ -159,7 +160,8 @@ export class Session {
   )
   private previousSourceResult: AutoSyncRunResult | null = null
 
-  audioMonitorSnapshot(): AudioMonitorSnapshot {
+  audioMonitorSnapshot(): AudioMonitorSnapshot | null {
+    if (!DEBUG_BUILD) return null
     const enabled = this.settingsValue.recognitionMode === 'audio'
     const result = this.autoSync.result
     const terminal = this.autoSync.phase === 'done' || this.autoSync.phase === 'failed'

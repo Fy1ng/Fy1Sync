@@ -14,6 +14,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { apiClient } from '../app/apiClient'
+import { DEBUG_BUILD } from '../core/buildMode'
 import { shortcutTitle } from '../app/shortcuts'
 import type { Session } from '../app/session'
 import { MAX_OFFSET_SECONDS, type SourceRole } from '../core/types'
@@ -273,7 +274,7 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
           <button type="button" className="btn-quiet" disabled={busy || !bothReady} onClick={() => void session.measureOnce()}>
             仅测量
           </button>
-          {audio && (
+          {DEBUG_BUILD && audio && (
             <button type="button" className="btn-quiet" onClick={async () => {
               menu.close()
               const opened = await apiClient.openAudioMonitor()

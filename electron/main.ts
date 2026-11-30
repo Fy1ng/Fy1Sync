@@ -1,4 +1,5 @@
 import { systemProxyMode } from './systemProxy'
+import { DEBUG_BUILD } from '../src/core/buildMode'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
 import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
@@ -885,7 +886,7 @@ async function start(): Promise<void> {
       else if (url.pathname.startsWith('/team-logo/')) response = teamLogoResponse(request, userDataDir, bundledLogoDir)
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
       else if (url.pathname === '/bilibili-emote') response = offlineE2e ? new Response(null, { status: 404 }) : await bilibiliEmoteResponse(request)
-      else if (['/pip', '/pip/', '/audio-monitor'].includes(url.pathname)) response = await serveStatic(new Request(APP_URL, { method: request.method }), { root: clientDir })
+      else if (url.pathname === '/pip' || url.pathname === '/pip/' || (DEBUG_BUILD && url.pathname === '/audio-monitor')) response = await serveStatic(new Request(APP_URL, { method: request.method }), { root: clientDir })
       else response = await serveStatic(request, { root: clientDir })
       if (!response) response = url.pathname === '/' ? missingClientResponse(clientDir) : new Response(null, { status: 404 })
       response.headers.set('Content-Security-Policy', CONTENT_SECURITY_POLICY)
@@ -984,9 +985,9 @@ async function start(): Promise<void> {
   powerMonitor.on('resume', resume)
   refreshRuntime()
   let audioMonitor: BrowserWindow | null = null
-  mainWindow.once('closed', () => { if (audioMonitor && !audioMonitor.isDestroyed()) audioMonitor.destroy() })
+  if (DEBUG_BUILD) mainWindow.once('closed', () => { if (audioMonitor && !audioMonitor.isDestroyed()) audioMonitor.destroy() })
   handlers = installIpcHandlers(ipcMain, contents, service, {
-    openAudioMonitor: async () => {
+    openAudioMonitor: DEBUG_BUILD ? async () => {
       if (audioMonitor && !audioMonitor.isDestroyed()) {
         if (!hiddenTestWindows) { if (audioMonitor.isMinimized()) audioMonitor.restore(); audioMonitor.focus() }
         return
@@ -1009,7 +1010,7 @@ async function start(): Promise<void> {
         if (!monitor.isDestroyed()) monitor.destroy()
         throw error
       }
-    },
+    } : undefined,
     windowForContents: sender => BrowserWindow.fromWebContents(sender),
     onWindowReleased: id => { backend?.watch.releaseSender(id); platformRooms?.releaseSender(id) },
     onMainRoomChanged: room => platformRooms?.select(room),

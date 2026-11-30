@@ -1,4 +1,5 @@
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
+import { DEBUG_BUILD } from '../core/buildMode'
 import { AUDIO_RATE, blockSpectrumDbfs } from './audioMatch'
 import { WAVE_BUCKETS, WAVE_BUCKET_SAMPLES, waveEnvelope, type AudioProbe, type AudioMonitorSnapshot, type SpectrumPair } from './audioMonitor'
 import type { MatchMeasurement, MatchRequest, MatchSampler } from './matchSampler'
@@ -31,7 +32,7 @@ export class AudioSampler implements MatchSampler {
   private pending?: { id: number; finish(result: AudioProbe | null): void }
   private initial: AudioProbe | null = null
   private verification: AudioProbe | null = null
-  private readonly envelopes = new WeakMap<Block, { official: number[]; commentary: number[] }>()
+  private readonly envelopes = DEBUG_BUILD ? new WeakMap<Block, { official: number[]; commentary: number[] }>() : null
   private latestSpectrum?: { block: Block; pair: SpectrumPair }
 
   constructor(private readonly options: Options) {
@@ -52,7 +53,7 @@ export class AudioSampler implements MatchSampler {
 
   private reset = (): void => {
     this.blocks = []
-    this.latestSpectrum = undefined
+    if (DEBUG_BUILD) this.latestSpectrum = undefined
     this.lastBlockAt = -Infinity
     this.epoch++
     this.since = Math.ceil((this.context?.currentTime ?? 0) * AUDIO_RATE)
@@ -101,7 +102,7 @@ export class AudioSampler implements MatchSampler {
     }
     const worker = this.worker = new Worker(new URL('./audioMatch.worker.ts', import.meta.url), { type: 'module', name: 'audio-matching' })
     worker.onmessage = ({ data }: MessageEvent<AudioProbe & { id: number }>) => {
-      if (data.id === this.pending?.id) this.pending.finish({ match: data.match, curve: data.curve })
+      if (data.id === this.pending?.id) this.pending.finish(data)
     }
     worker.onerror = () => this.fail('音频匹配计算失败，请重新选择匹配方式')
     if (context.state === 'suspended') await context.resume()
@@ -129,7 +130,8 @@ export class AudioSampler implements MatchSampler {
     return this.context?.state === 'running' && performance.now() - this.lastBlockAt < 1000
   }
 
-  monitorSnapshot(): NonNullable<AudioMonitorSnapshot['capture']> {
+  monitorSnapshot(): AudioMonitorSnapshot['capture'] {
+    if (!DEBUG_BUILD || !this.envelopes) return null
     const official: number[] = [], commentary: number[] = []
     const last = this.blocks.at(-1), first = this.blocks[0]
     const live = first && last && this.hasRecentAudio() && this.playable()
@@ -183,9 +185,11 @@ export class AudioSampler implements MatchSampler {
 
   async measure(request: MatchRequest): Promise<MatchMeasurement> {
     const samples = { official: 0, commentary: 0 }
-    this.verification = null
+    if (DEBUG_BUILD) {
+      this.verification = null
+      if (!request.fresh) this.initial = null
+    }
     if (request.fresh) this.reset()
-    else this.initial = null
     const revision = this.currentRevision(), deadline = performance.now() + Math.max(26000, request.windowMs)
     let lastFrame = -Infinity, message = '正在积累两路声音，请继续播放'
     if (this.context?.state === 'suspended') void this.context.resume().catch(() => {})
@@ -206,8 +210,10 @@ export class AudioSampler implements MatchSampler {
           || !this.playable() || this.currentRevision() !== revision) {
           return { samples, message: '音频匹配已中断，请重试' }
         }
-        if (request.fresh) this.verification = probe
-        else this.initial = probe
+        if (DEBUG_BUILD) {
+          if (request.fresh) this.verification = probe
+          else this.initial = probe
+        }
         const match = probe?.match
         if (match?.ok) {
           const total = request.appliedOffsetSeconds + match.lag

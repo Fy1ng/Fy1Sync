@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import { DEBUG_BUILD } from '../src/core/buildMode'
 import type { StreamSyncerBridge, DesktopMethod, DesktopMethods, DanmakuEvent, WindowState } from './contracts'
 import type { ApiResult } from '../src/app/apiClient'
 import type { BufferState } from './bufferManager'
@@ -13,7 +14,7 @@ const methods = new Set<DesktopMethod>([
   ...FEATURE_METHODS,
   ...EMBEDDED_LOGIN_METHODS,
   ...BROWSER_IMPORT_METHODS,
-  'windowControl', 'getWindowState', 'openAudioMonitor',
+  'windowControl', 'getWindowState',
   'listDouyuAccounts', 'addDouyuAccount', 'loginDouyuAccount', 'loginDouyuYubaAccount', 'activateDouyuAccount', 'logoutDouyuAccount', 'removeDouyuAccount',
   'sendDouyuMessage', 'openDouyuTaskRoom', 'getDouyinSendState', 'sendDouyinMessage',
   'getDouyuRenewalTargets', 'previewDouyuRenewal', 'executeDouyuRenewal', 'cancelDouyuRenewal',
@@ -23,6 +24,7 @@ const methods = new Set<DesktopMethod>([
   'getDecoderPreferences', 'setDecoderPreferences',
   'getToolsStatus', 'getAcquisitionDiagnostics', 'updateYtdlp', 'cancelYtdlpUpdate', 'restoreYtdlp',
 ])
+if (DEBUG_BUILD) methods.add('openAudioMonitor')
 let nextSubscription = 0
 
 const bridge: StreamSyncerBridge = {

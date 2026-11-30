@@ -6,9 +6,9 @@ import { buildWasm } from './build-wasm.mjs'
 import { launchElectron } from './start-electron.mjs'
 
 await buildWasm()
-await buildElectron()
+await buildElectron(true, 'debug')
 const root = new URL('../', import.meta.url)
-const watcher = await build({ configFile: fileURLToPath(new URL('vite.config.ts', root)), build: { watch: {} } })
+const watcher = await build({ configFile: fileURLToPath(new URL('vite.config.ts', root)), mode: 'debug', build: { watch: {} } })
 let electron
 let closing = false
 const stop = async () => {

@@ -22,7 +22,7 @@ export async function buildNetworkRuntime(write = true, outDir = 'dist/electron'
   })
 }
 
-export async function buildElectron(write = true) {
+export async function buildElectron(write = true, mode = 'production') {
   if (write) await buildBrowserCredentials()
   const helper = process.platform === 'win32'
     ? JSON.parse(await readFile(new URL('dist/native/browser-credentials.json', root), 'utf8')) : null
@@ -30,7 +30,7 @@ export async function buildElectron(write = true) {
   if (dirname(obsolete) !== resolve(fileURLToPath(root), 'dist')) throw new Error('Invalid obsolete artifact path')
   if (write) await rm(obsolete, { recursive: true, force: true })
   const result = await build({
-    configFile: false, root: fileURLToPath(root),
+    configFile: false, root: fileURLToPath(root), mode,
     define: { __BROWSER_CREDENTIALS_SHA256__: JSON.stringify(helper?.sha256 ?? '') },
     ssr: { noExternal },
     build: {
@@ -46,7 +46,7 @@ export async function buildElectron(write = true) {
   // Sandboxed preload can require Electron, but cannot load a shared relative chunk.
   // A separate single-entry build keeps its whitelist self-contained.
   const preload = await build({
-    configFile: false, root: fileURLToPath(root), ssr: { noExternal },
+    configFile: false, root: fileURLToPath(root), mode, ssr: { noExternal },
     build: {
       ssr: fileURLToPath(new URL('electron/preload.ts', root)), outDir: 'dist/electron', emptyOutDir: false,
       minify: false, sourcemap: true, target: 'node24', write,
@@ -68,7 +68,8 @@ export async function buildElectron(write = true) {
     await cp(new URL('packaging/icon.png', root), new URL('dist/electron/icon.png', root))
     await mkdir(new URL('dist', root), { recursive: true })
     const { name, version } = JSON.parse(await readFile(new URL('package.json', root), 'utf8'))
-    await writeFile(new URL('dist/package.json', root), JSON.stringify({ name, version, main: 'electron/main.cjs' }, null, 2) + '\n')
+    await writeFile(new URL('dist/package.json', root), JSON.stringify({ name, version, main: 'electron/main.cjs',
+      ...(mode === 'debug' ? { debug: true } : {}) }, null, 2) + '\n')
   }
   return [...(Array.isArray(result) ? result : [result]), ...(Array.isArray(preload) ? preload : [preload]),
     ...(Array.isArray(runtime) ? runtime : [runtime]), ...(Array.isArray(loginCard) ? loginCard : [loginCard])]

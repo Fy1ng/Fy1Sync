@@ -7,7 +7,7 @@ export const WAVE_BUCKETS = 500
 
 export interface AudioProbe {
   match: AudioMatch
-  curve: LagCurve | null
+  curve?: LagCurve | null
 }
 
 export interface SpectrumPair {

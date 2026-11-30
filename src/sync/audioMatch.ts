@@ -1,3 +1,5 @@
+import { DEBUG_BUILD } from '../core/buildMode'
+
 /** Paired mono PCM on the same presentation clock. Positive lag means official leads. */
 export const AUDIO_RATE = 16000
 const SIZE = 1024
@@ -183,7 +185,7 @@ export function matchAudio(x: Float32Array, y: Float32Array, onCurve?: (curve: L
   if (peakRatio >= 1.08) {
     const fine = refine(x, y, (peak - radius) * HOP)
     const required = peakRatio >= 1.35 ? 7 : 14
-    refinement = { contrast: fine.contrast, required }
+    if (DEBUG_BUILD && onCurve) refinement = { contrast: fine.contrast, required }
     if (fine.contrast >= required) {
       const alternative = refine(x, y, (runner - radius) * HOP)
       if (fine.contrast > 1.75 * alternative.contrast) {
@@ -191,7 +193,7 @@ export function matchAudio(x: Float32Array, y: Float32Array, onCurve?: (curve: L
       }
     }
   }
-  if (onCurve && scores[peak]! > 0) {
+  if (DEBUG_BUILD && onCurve && scores[peak]! > 0) {
     const seconds = (index: number) => (index - radius) * HOP / AUDIO_RATE
     const points: LagCurve['points'] = []
     const stride = Math.ceil(scores.length / 200)
