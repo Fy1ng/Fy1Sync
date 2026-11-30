@@ -35,8 +35,9 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
       while (history[role].length > 400 || pts - history[role][0]!.pts > 75) history[role].shift()
       send({ type: 'ack', role })
     } else {
-      const a = buffers.official.filter(f => !request.fresh || f.wall >= since)
-      const b = buffers.commentary.filter(f => !request.fresh || f.wall >= since)
+      const after = request.since ?? since
+      const a = buffers.official.filter(f => !request.fresh || f.wall >= after)
+      const b = buffers.commentary.filter(f => !request.fresh || f.wall >= after)
       // Readback can skip different frames per role. A wider temporal baseline
       // compares sustained motion without requiring identical adjacent gaps.
       let result = matchFrames(a, b, { temporalStep: 3 })

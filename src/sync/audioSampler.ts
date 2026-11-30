@@ -153,11 +153,20 @@ export class AudioSampler implements MatchSampler {
       computing: !!this.pending, initial: this.initial, verification: this.verification }
   }
 
-  private query(): Promise<AudioProbe | null> {
-    const size = this.blocks.reduce((sum, block) => sum + block.a.length, 0)
+  async probeResidual(): Promise<number | null> {
+    if (!this.worker || this.pending || !this.playable() || !this.hasRecentAudio()) return null
+    const epoch = this.epoch
+    const blocks = this.blocks.slice(-24)
+    if (blocks.length < 24) return null
+    const probe = await this.query(blocks)
+    return epoch === this.epoch && this.playable() && this.hasRecentAudio() && probe?.match.ok ? probe.match.lag : null
+  }
+
+  private query(blocks: readonly Block[] = this.blocks): Promise<AudioProbe | null> {
+    const size = blocks.reduce((sum, block) => sum + block.a.length, 0)
     const a = new Float32Array(size), b = new Float32Array(size)
     let start = 0
-    for (const block of this.blocks) { a.set(block.a, start); b.set(block.b, start); start += block.a.length }
+    for (const block of blocks) { a.set(block.a, start); b.set(block.b, start); start += block.a.length }
     return new Promise(resolve => {
       const id = ++this.id
       const finish = (value: AudioProbe | null): void => {

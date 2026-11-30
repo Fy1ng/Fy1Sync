@@ -1,9 +1,15 @@
 import { FrameGrabber, FULL_FRAME_ROI, startFrameLoop } from '../recognition/frameGrabber'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import type { FrameHashConfig, HashRequest, HashResponse } from './frameHashProtocol'
+import type { HashMatch } from './frameHashCore.mjs'
 import type { MatchMeasurement, MatchRequest, MatchSampler } from './matchSampler'
 
 export type { MatchMeasurement as FrameMeasurement, MatchRequest as FrameMeasureRequest } from './matchSampler'
+
+function accepted(match: HashMatch, coarse: boolean): match is HashMatch & { offset: number } {
+  return match.status === 'ok' && match.offset !== undefined && (match.pairs?.length ?? 0) >= 20
+    && (match.span ?? 0) >= 1.25 && (match.residual ?? Infinity) <= (coarse ? 0.1 : 0.025)
+}
 
 interface Anchor { media: number; wall: number; rate: number; epoch: string }
 interface SamplerOptions {
@@ -103,7 +109,8 @@ export class FrameHashSampler implements MatchSampler {
       return !video.paused && !video.seeking && !video.ended && video.readyState >= 3
     })
   }
-  private query(fresh: boolean): Promise<Extract<HashResponse, { type: 'result' }> | null> {
+  private query(fresh: boolean, since?: number): Promise<Extract<HashResponse, { type: 'result' }> | null> {
+    this.pending?.resolve(null)
     return new Promise(resolve => {
       const id = ++this.id
       const timer = setTimeout(() => finish(null), 5000)
@@ -113,8 +120,22 @@ export class FrameHashSampler implements MatchSampler {
         resolve(value)
       }
       this.pending = { id, resolve: finish }
-      this.post({ type: 'match', id, fresh })
+      this.post({ type: 'match', id, fresh, ...(since === undefined ? {} : { since }) })
     })
+  }
+
+  private residual(offset: number, epochs: string[]): number | null {
+    const a = this.anchors.official, b = this.anchors.commentary, wall = performance.now()
+    if (!a || !b || wall - a.wall > 350 || wall - b.wall > 350 || !this.playable()
+      || SOURCE_ROLES.some((role, i) => this.options.revision(role) !== epochs[i])) return null
+    return a.media + (wall - a.wall) / 1000 * a.rate - b.media - (wall - b.wall) / 1000 * b.rate - offset
+  }
+
+  async probeResidual(): Promise<number | null> {
+    if (this.pending || this.active || !this.worker || !this.playable()) return null
+    const epochs = SOURCE_ROLES.map(role => this.options.revision(role))
+    const response = await this.query(true, performance.now() - 4500)
+    return response && accepted(response.match, false) ? this.residual(response.match.offset, epochs) : null
   }
 
   async measure(request: MatchRequest): Promise<MatchMeasurement> {
@@ -139,19 +160,13 @@ export class FrameHashSampler implements MatchSampler {
         if (!response || request.signal.aborted || this.disposed) continue
         Object.assign(samples, response.counts)
         const match = response.match
-        if (match.status !== 'ok' || match.offset === undefined || (match.pairs?.length ?? 0) < 20
-          || (match.span ?? 0) < 1.25 || (match.residual ?? Infinity) > (response.coarse ? 0.1 : 0.025)) {
+        if (!accepted(match, response.coarse)) {
           message = describeRejection(match.reason, response.historySpan ?? { official: 0, commentary: 0 })
           this.options.onStatus(message)
           continue
         }
-        const a = this.anchors.official, b = this.anchors.commentary
-        const wall = performance.now()
-        if (!a || !b || wall - a.wall > 350 || wall - b.wall > 350 || !this.playable()
-          || SOURCE_ROLES.some((role, i) => this.options.revision(role) !== epochs[i])) continue
-        const currentA = a.media + (wall - a.wall) / 1000 * a.rate
-        const currentB = b.media + (wall - b.wall) / 1000 * b.rate
-        const residual = currentA - currentB - match.offset
+        const residual = this.residual(match.offset, epochs)
+        if (residual === null) continue
         const total = request.appliedOffsetSeconds + residual
         if (!Number.isFinite(total) || Math.abs(total) > 60) {
           return {

@@ -246,9 +246,10 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
         <Icon name="chevron" />
       </button>
       <Popover {...menu.popover} className="align-menu" label="对齐选项">
-        <Switch label="比赛中保持对齐" detail={autoSync.nextRunInSeconds !== null ? `${Math.max(0, Math.round(autoSync.nextRunInSeconds))} 秒后再次对齐` : undefined}
+        <Switch label="比赛中保持对齐" detail={autoSync.tracking ? '已锁定，持续跟踪两路进度'
+          : autoSync.nextRunInSeconds !== null ? `${Math.max(0, Math.round(autoSync.nextRunInSeconds))} 秒后再次对齐` : undefined}
           checked={settings.autoSyncEnabled} onChange={(checked) => session.setAutoSyncEnabled(checked)} />
-        {settings.autoSyncEnabled && (
+        {settings.autoSyncEnabled && !autoSync.tracking && (
           <Segmented label="间隔" value={settings.autoSyncIntervalSeconds}
             onChange={(seconds) => session.setAutoSyncInterval(seconds)}
             options={[15, 30, 60, 120].map((seconds) => ({ value: seconds, label: seconds < 60 ? `${seconds} 秒` : `${seconds / 60} 分钟` }))} />

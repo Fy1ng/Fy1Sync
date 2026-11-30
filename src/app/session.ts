@@ -30,6 +30,7 @@ import { MediaEngine, type EngineState } from '../media/mediaEngine'
 import type { ActiveProfile } from '../core/activeProfile'
 import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
 import { AudioSampler } from '../sync/audioSampler'
+import { ContinuousSync } from '../sync/continuousSync'
 import type { AudioMonitorSnapshot } from '../sync/audioMonitor'
 import { FrameHashSampler } from '../sync/frameHashSampler'
 import type { MatchRequest, MatchMeasurement, MatchSampler } from '../sync/matchSampler'
@@ -77,6 +78,7 @@ export interface SessionSnapshot {
     ready: boolean
     phase: AutoSyncPhase
     authorized: boolean
+    tracking: boolean
     lastResult: AutoSyncRunResult | null
     /** Seconds until the scheduler's next run; null when it is off. */
     nextRunInSeconds: number | null
@@ -147,6 +149,14 @@ const DANMAKU_STATE_TEXT: Record<string, string> = {
 
 export class Session {
   private matchSampler: MatchSampler | null = null
+  private readonly drift = new ContinuousSync(
+    rate => { this.engine.element('official').playbackRate = rate },
+    seconds => {
+      const remaining = this.applied.official + seconds
+      this.applied = { official: Math.max(0, remaining), commentary: this.applied.commentary + Math.max(0, -remaining) }
+      this.requestedOffset = offsetFromRewind(this.applied)
+    },
+  )
   private previousSourceResult: AutoSyncRunResult | null = null
 
   audioMonitorSnapshot(): AudioMonitorSnapshot {
@@ -274,6 +284,10 @@ export class Session {
         seek: (role, target) => this.seekAutomatically(role, target, false),
         seekManual: (role, target) => this.seekAutomatically(role, target, true),
         setPlaybackRate: (role, rate) => { this.engine.element(role).playbackRate = rate },
+        onVerified: residual => this.drift.lock(this.clockDifference(), residual, this.now()),
+        onCancel: () => this.drift.clear(),
+        trackingLocked: () => this.settingsValue.autoSyncEnabled && this.drift.recentlyConfirmed(
+          this.now(), Math.min(30, this.settingsValue.autoSyncIntervalSeconds) * 1000),
         playbackState: role => this.engine.playbackSample(role),
         onAppliedRewind: rewind => {
           this.applied = { ...rewind }
@@ -324,7 +338,9 @@ export class Session {
       this.notify()
     })
     this.autoSync.onPhaseChange(phase => {
+      if (phase === 'sampling') this.drift.hold()
       const result = this.autoSync.result
+      if (phase === 'failed' && !result?.dryRun) this.drift.clear()
       this.resetPlaybackObservation()
       if (phase === 'done' && result?.applied && !result.failure && !result.dryRun) this.playbackRecovery = null
       if ((phase === 'done' || phase === 'failed') && result?.plan && result.appliedRewind && result.failure?.kind !== 'cancelled') {
@@ -405,6 +421,7 @@ export class Session {
         ready: SOURCE_ROLES.every(role => this.isSyncReady(role)),
         phase: this.autoSync.phase,
         authorized: this.autoSync.autoApplyAuthorized,
+        tracking: this.drift.locked && this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized,
         lastResult: this.autoSync.result,
         nextRunInSeconds:
           this.schedulerDeadline === null
@@ -832,6 +849,7 @@ export class Session {
   // ---------------------------------------------------------------- playback
 
   async setPlaying(playing: boolean): Promise<void> {
+    if (!playing) this.drift.hold()
     if (!playing) this.cancelLiveCatchup()
     ++this.playbackIntentRevision
     this.playingValue = playing
@@ -1475,15 +1493,45 @@ export class Session {
       this.reconnectPending = false
       this.notify()
       // Failure keeps the prompt. Neither this call nor a scheduler tick can re-arm it.
-      if (this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized && this.canObservePlayback()) {
+      if (this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized && this.canObservePlayback()
+        && (!this.drift.locked || this.playbackRecovery.kind === 'reconnect')) {
+        this.drift.clear()
         this.startScheduler()
         void this.executeSync(false)
       }
     }
+    this.trackDrift(at, paired)
     if (at - this.diagnosticNotifyAt >= 1000) {
       this.diagnosticNotifyAt = at
       this.notify()
     }
+  }
+
+  private clockDifference(): number {
+    return this.engine.element('official').currentTime - this.engine.element('commentary').currentTime
+  }
+
+  private trackDrift(at: number, paired: boolean): void {
+    if (!this.drift.locked) return
+    const running = () => this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized
+      && this.playingValue && this.canObservePlayback() && !this.suspended && SOURCE_ROLES.every(role => {
+        const video = this.engine.element(role)
+        return !video.paused && !video.ended && !video.seeking && video.readyState >= 3
+      })
+    if (!paired || !running()) { this.drift.hold(); return }
+    const picture = this.engine.element('official'), commentary = this.engine.element('commentary')
+    const headroom = (currentBufferedEnd(picture) ?? picture.currentTime) - picture.currentTime
+    if (this.drift.tick(picture.currentTime, commentary.currentTime, at, headroom, this.settingsValue.seekThresholdSeconds)) {
+      this.drift.clear()
+      // Drop pre-discontinuity history before reacquiring the content match.
+      this.matchSampler?.dispose()
+      this.matchSampler = null
+      void this.executeSync(false)
+      return
+    }
+    const sampler = this.matchSampler
+    if (sampler?.probeResidual) void this.drift.probe(at, () => sampler.probeResidual!(),
+      () => sampler === this.matchSampler && running() ? this.clockDifference() : null)
   }
 
   exportPlaybackDiagnostics(): ReturnType<PlaybackDiagnostics['export']> { return this.diagnostics.export() }
@@ -1610,6 +1658,7 @@ export class Session {
   }
 
   private stopScheduler(): void {
+    this.drift.hold()
     this.autoSync.stopScheduler()
     this.schedulerDeadline = null
     this.notify()

@@ -17,5 +17,6 @@ export interface MatchMeasurement {
 
 export interface MatchSampler {
   measure(request: MatchRequest): Promise<MatchMeasurement>
+  probeResidual?(): Promise<number | null>
   dispose(): void
 }
