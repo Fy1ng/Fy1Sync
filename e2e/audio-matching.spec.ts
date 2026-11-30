@@ -46,6 +46,8 @@ test('一路静音时按声音测量、回拨，并在独立窗口查看新声�
     await seekBoth(page, 10, 8)
     const options = await openAlignOptions(page)
     await setCheckedByLabel(options.getByRole('radio', { name: '音频匹配' }))
+    await setCheckedByLabel(options.getByRole('switch', { name: /比赛中保持对齐/ }))
+    await setCheckedByLabel(options.getByRole('radio', { name: '2 分钟' }))
     const opened = electronApp.waitForEvent('window')
     await options.getByRole('button', { name: '音频匹配监视器' }).click()
     const monitor = await opened
@@ -87,6 +89,33 @@ test('一路静音时按声音测量、回拨，并在独立窗口查看新声�
     await monitor.screenshot({ path: screenshot })
     await testInfo.attach('音频匹配监视器', { path: screenshot, contentType: 'image/png' })
     expect(await muteState()).toEqual(before)
+    // Stall commentary after lock, with the next scheduled run still two minutes away.
+    const timings = await page.evaluateHandle(async () => {
+      const video = (role: string) => document.querySelector<HTMLVideoElement>('video[data-role=' + role + ']')!
+      const picture = video('official'), caster = video('commentary')
+      const result = { seeks: 0, casterRateChanged: false, reactionMs: -1, recoveryMs: -1 }
+      let resumed = Infinity
+      for (const v of [picture, caster]) v.addEventListener('seeking', () => result.seeks++)
+      caster.addEventListener('ratechange', () => { if (caster.playbackRate !== 1) result.casterRateChanged = true })
+      picture.addEventListener('ratechange', () => {
+        const elapsed = performance.now() - resumed
+        if (elapsed >= 0 && picture.playbackRate < 0.99 && result.reactionMs < 0) result.reactionMs = elapsed
+        if (picture.playbackRate === 1 && result.reactionMs >= 0 && result.recoveryMs < 0) result.recoveryMs = elapsed
+      })
+      caster.pause()
+      await new Promise(resolve => setTimeout(resolve, 420))
+      resumed = performance.now()
+      await caster.play()
+      return result
+    })
+    expect((await mediaTimes(page)).lag).toBeGreaterThan(0.25)
+    await expect.poll(() => timings.evaluate(x => x.reactionMs), { timeout: 3500 }).toBeGreaterThanOrEqual(0)
+    await expect.poll(async () => Math.abs((await mediaTimes(page)).lag), { timeout: 20_000 }).toBeLessThan(0.08)
+    await expect.poll(() => page.locator('video[data-role=official]').evaluate((v: HTMLVideoElement) => v.playbackRate), { timeout: 5000 }).toBe(1)
+    const recovery = await timings.jsonValue()
+    expect(recovery).toMatchObject({ seeks: 0, casterRateChanged: false })
+    await testInfo.attach('单路停顿实测', { contentType: 'application/json', body: JSON.stringify(recovery) })
+    await timings.dispose()
     const measureOnly = await openAlignOptions(page)
     await measureOnly.getByRole('button', { name: '仅测量' }).click()
     await expect(monitor.getByText('测量完成', { exact: true })).toBeVisible()
@@ -114,4 +143,60 @@ test('一路静音时按声音测量、回拨，并在独立窗口查看新声�
   } finally {
     await rm(fixture, { recursive: true, force: true })
   }
+})
+
+test('两路时钟照常前进时发现节目内容错位并在下一次定时对齐前纠偏', async ({ page }, testInfo) => {
+  test.setTimeout(100_000)
+  const ffmpeg = process.env.STREAM_SYNC_FIXTURE_FFMPEG || 'ffmpeg'
+  try { execFileSync(ffmpeg, ['-version'], { stdio: 'ignore', windowsHide: true }) }
+  catch { test.skip(true, '需要可生成离线片源的 FFmpeg') }
+  const root = path.resolve('.runtime-cache/audio-match-e2e')
+  await mkdir(root, { recursive: true })
+  const fixture = await mkdtemp(path.join(root, 'content-drift-'))
+  const encode = (args: string[]) => execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', ...args],
+    { cwd: fixture, windowsHide: true })
+  try {
+    encode(['-f', 'lavfi', '-i', 'color=black:s=96x64:r=5', '-f', 'lavfi', '-i',
+      'anoisesrc=color=pink:seed=721:amplitude=0.15:sample_rate=48000', '-t', '75', '-c:v', 'libx264',
+      '-g', '5', '-c:a', 'aac', '-movflags', '+faststart', 'picture.mp4'])
+    // Remove 320 ms of sound at 28 s. Both containers retain continuous, normally advancing timestamps.
+    encode(['-i', 'picture.mp4', '-filter_complex',
+      '[0:a]asplit=2[a][b];[a]atrim=end_sample=1344000[a0];[b]atrim=start_sample=1359360,asetpts=PTS-STARTPTS[b0];[a0][b0]concat=n=2:v=0:a=1[out]',
+      '-map', '0:v', '-map', '[out]', '-c:v', 'copy', '-c:a', 'aac', '-movflags', '+faststart', 'caster.mp4'])
+    const prefix = '/test-sources/' + path.basename(fixture)
+    for (const stage of ['picture', 'caster']) {
+      await mkdir(path.join(fixture, stage))
+      encode(['-i', stage + '.mp4', '-c', 'copy', '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod',
+        '-hls_segment_type', 'fmp4', stage + '/index.m3u8'])
+      await page.route('app://app' + prefix + '/' + stage + '/*', async route => {
+        const name = path.basename(new URL(route.request().url()).pathname)
+        await route.fulfill({ contentType: name.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : 'video/mp4',
+          body: await readFile(path.join(fixture, stage, name)) })
+      })
+    }
+    await openPlayer(page)
+    await loadSource(page, 'official', prefix + '/picture/index.m3u8')
+    await loadSource(page, 'commentary', prefix + '/caster/index.m3u8')
+    await waitForBothReady(page)
+    await setPlaying(page, false)
+    await seekBoth(page, 2, 2)
+    const options = await openAlignOptions(page)
+    await setCheckedByLabel(options.getByRole('radio', { name: '音频匹配' }))
+    await setCheckedByLabel(options.getByRole('switch', { name: /比赛中保持对齐/ }))
+    await setCheckedByLabel(options.getByRole('radio', { name: '2 分钟' }))
+    await page.keyboard.press('Escape')
+    await setPlaying(page, true)
+    await page.getByRole('button', { name: '自动对齐', exact: true }).press('Enter')
+    await expect(page.getByText('已对齐', { exact: true })).toBeAttached({ timeout: 25_000 })
+    const before = await mediaTimes(page)
+    expect(before.commentary).toBeLessThan(28)
+    expect(Math.abs(before.lag)).toBeLessThan(0.12)
+    await expect.poll(async () => (await mediaTimes(page)).commentary, { timeout: 28_000 }).toBeGreaterThan(28)
+    const picture = page.locator('video[data-role=official]')
+    await expect.poll(() => picture.evaluate((v: HTMLVideoElement) => v.playbackRate), { timeout: 14_000 }).toBeGreaterThan(1.01)
+    await expect.poll(async () => Math.abs((await mediaTimes(page)).lag - 0.32), { timeout: 18_000 }).toBeLessThan(0.08)
+    const after = await mediaTimes(page)
+    await testInfo.attach('节目漂移实测', { contentType: 'application/json',
+      body: JSON.stringify({ injectedAt: 28, injectedSeconds: 0.32, before, after, residual: after.lag - 0.32 }) })
+  } finally { await rm(fixture, { recursive: true, force: true }) }
 })

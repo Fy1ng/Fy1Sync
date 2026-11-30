@@ -105,6 +105,9 @@ export interface AutoSyncDeps {
   }
   /** Keep session bookkeeping current even for scheduled or interrupted runs. */
   onAppliedRewind?: (rewind: AppliedRewind) => void
+  onVerified?: (residual: number) => void
+  onCancel?: () => void
+  trackingLocked?: () => boolean
   now?: () => number
   /** Clock sharing RecognitionOutcome.reading.wallTime's epoch; defaults to now. */
   readingClock?: () => number
@@ -202,6 +205,7 @@ export class AutoSyncController {
    * overwrite that choice.
    */
   cancel(revokeAuthorization = true): void {
+    this.deps.onCancel?.()
     try {
       this.captureRateProgress?.()
     } finally {
@@ -237,7 +241,7 @@ export class AutoSyncController {
     const intervalMs =
       (this.options.schedulerIntervalSeconds ?? DEFAULTS.schedulerIntervalSeconds) * 1000
     this.schedulerTimer = setInterval(() => {
-      if (this.running || !this.authorized) return
+      if (this.running || !this.authorized || this.deps.trackingLocked?.()) return
       void this.run(applied(), 'silent')
     }, intervalMs)
   }
@@ -738,7 +742,10 @@ export class AutoSyncController {
         return { divergence, failure: failed(`复核未通过：${reason}`) }
       }
       divergence = Math.abs(measured.residualSeconds)
-      if (divergence <= tolerance) return { divergence, failure: null }
+      if (divergence <= tolerance) {
+        this.deps.onVerified?.(measured.residualSeconds)
+        return { divergence, failure: null }
+      }
       if (pass === passes) return { divergence, failure: failed(`对齐后仍相差约 ${divergence.toFixed(2)} 秒，可手动调整`) }
 
       this.setPhase('applying')
