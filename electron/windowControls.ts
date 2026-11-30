@@ -18,10 +18,7 @@ export function resolveWindowTitleTag(
 }
 
 export function resolveWindowMode(env: NodeJS.ProcessEnv = process.env): WindowMode {
-  if (env.STREAM_SYNC_WINDOW_MODE === 'split') return 'split'
-  if (env.STREAM_SYNC_WINDOW_MODE === 'single') return 'single'
-  if (env.STREAM_SYNC_E2E === '1') return 'single'
-  return 'split'
+  return env.STREAM_SYNC_WINDOW_MODE === 'split' ? 'split' : 'single'
 }
 
 export function formatWindowTitle(role: WindowTitleRole, tag?: string): string {

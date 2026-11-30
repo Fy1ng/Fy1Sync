@@ -185,7 +185,9 @@ describe('window state delivery and lifetime', () => {
   })
 
   it('resolves window mode, runtime test title tags, and window titles across roles', () => {
-    expect(resolveWindowMode({})).toBe('split')
+    expect(resolveWindowMode({})).toBe('single')
+    expect(resolveWindowMode({ STREAM_SYNC_WINDOW_MODE: 'unknown' })).toBe('single')
+    expect(resolveWindowMode({ STREAM_SYNC_WINDOW_MODE: 'split' })).toBe('split')
     expect(resolveWindowMode({ STREAM_SYNC_E2E: '1' })).toBe('single')
     expect(resolveWindowMode({ STREAM_SYNC_E2E: '1', STREAM_SYNC_WINDOW_MODE: 'split' })).toBe('split')
     expect(resolveWindowMode({ STREAM_SYNC_WINDOW_MODE: 'single' })).toBe('single')

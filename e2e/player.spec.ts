@@ -9,7 +9,7 @@
  * Requires `npm run fixtures`.
  */
 
-import { expect, test, visibleE2eWindows } from './electron'
+import { APP_ORIGIN, expect, test, visibleE2eWindows } from './electron'
 import {
   FIXTURES,
   closeSourceDialog,
@@ -102,9 +102,14 @@ test('离线快捷键录入可取消和改绑, 弹幕开关及提示同步并可
 test.describe('双路播放与手动同步', () => {
   test.skip(!fixturesReady(), '缺少测试源，先运行 npm run fixtures')
 
-  test('加载两路片源后主画面与预览各持一个元素', async ({ page }) => {
-    await openPlayer(page)
+  test('从启动时的添加直播间载入两路片源, 在同一窗口显示主画面与预览', async ({ page, electronApp }) => {
+    await expect(page).toHaveURL(APP_ORIGIN + '/')
+    await expect(page.getByRole('dialog', { name: '添加直播间' })).toBeVisible()
+    const opened: string[] = []
+    electronApp.on('window', win => opened.push(win.url()))
     await loadBothFixtures(page)
+    expect(opened).toEqual([])
+    expect(electronApp.windows()).toEqual([page])
 
     // One element in the stage, one in the preview slot — and they are the same two
     // elements that existed before loading.

@@ -265,3 +265,33 @@ test('update privileges stay in the main window and unpackaged builds cannot ins
     expect(await invoke(running.page, 'closeEnhancedPip', undefined)).toMatchObject({ ok: true })
   } finally { await running.close() }
 })
+
+test('启动检查只为通过验签的新版弹出提示, 稍后不会打开发布页', async () => {
+  const published = publisher(), release = await published.release(nextRevision, true)
+  const running = await launchApplication('startup application update prompt', { onlineUpdates: { source: published.source, responses: release.responses() } })
+  try {
+    const check = (choice: number) => running.application.evaluate(async ({ BrowserWindow, dialog, shell }, response) => {
+      const messages: string[] = [], urls: string[] = []
+      const originalDialog = dialog.showMessageBox, originalOpen = shell.openExternal
+      dialog.showMessageBox = async (...args: unknown[]) => {
+        if (args[0] !== BrowserWindow.getAllWindows()[0]) throw new Error('Update prompt must belong to the primary window')
+        messages.push((args[1] as { message: string }).message)
+        return { response, checkboxChecked: false }
+      }
+      shell.openExternal = async url => { urls.push(url) }
+      try {
+        const fixture = globalThis as typeof globalThis & { __streamSyncerTest: { checkStartupUpdate(): Promise<void> } }
+        await fixture.__streamSyncerTest.checkStartupUpdate()
+        return { messages, urls }
+      } finally { dialog.showMessageBox = originalDialog; shell.openExternal = originalOpen }
+    }, choice)
+    expect(await check(1)).toEqual({ messages: ['发现 Fy1Sync 999.0.0'], urls: [] })
+    expect(await check(0)).toEqual({ messages: ['发现 Fy1Sync 999.0.0'], urls: ['https://github.com/Fy1ng/Fy1Sync/releases'] })
+    const manifest = published.source.mirrors[0]!.manifestUrl
+    await running.setOnlineUpdateResponses({ [manifest]: encode({ ...release.signed, signature: Buffer.alloc(64).toString('base64') }) })
+    expect(await check(0)).toEqual({ messages: [], urls: [] })
+    await running.setOnlineUpdateResponses({ [manifest]: encode(published.envelope({ kind: 'fy1sync-update-catalog', schemaVersion: 1,
+      revision: nextRevision + 1, frontend: null, application: null })) })
+    expect(await check(0)).toEqual({ messages: [], urls: [] })
+  } finally { await running.close() }
+})

@@ -8,10 +8,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a><br>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-mac-arm64.dmg"><img src="https://img.shields.io/badge/macOS%20Apple%20%E8%8A%AF%E7%89%87-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Apple 芯片安装包 (.dmg)"></a>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-mac-x64.dmg"><img src="https://img.shields.io/badge/macOS%20Intel-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Intel 安装包 (.dmg)"></a>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.1/Fy1Sync-0.7.1-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.1/Fy1Sync-0.7.1-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a><br>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.1/Fy1Sync-0.7.1-mac-arm64.dmg"><img src="https://img.shields.io/badge/macOS%20Apple%20%E8%8A%AF%E7%89%87-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Apple 芯片安装包 (.dmg)"></a>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.1/Fy1Sync-0.7.1-mac-x64.dmg"><img src="https://img.shields.io/badge/macOS%20Intel-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Intel 安装包 (.dmg)"></a>
 </p>
 
 <p align="center">
@@ -96,12 +96,12 @@ Fy1Sync 把这两路直播放进同一个播放器:
 
 ### 2. 添加画面和解说
 
-打开应用会进入 **开始菜单**. 在 **添加直播间** 中依次添加画面和解说.
+打开应用后, 在当前窗口的 **添加直播间** 中选择画面或解说.
 
 1. 选 **画面**, 粘贴比赛官方直播的链接, 按回车.
 2. 选 **解说**, 粘贴主播直播间的链接, 按回车. 只知道数字房间号也行: 输入数字, 先点一下它属于哪个平台, 再按回车.
 
-添加后会打开独立的 **播放画面** 窗口. 点击播放器顶部的 **开始菜单** 可返回添加解说或更换直播间. 除了六个直播平台, 也可以直接粘贴 HTTP/HTTPS 的 `m3u8`, `flv`, `ts` 等纯直播流直链, 并按需填写自定义名称, `Referer`, `User-Agent` 和额外请求头.
+载入后直接在当前窗口播放. 点击播放器顶部的 **画面** 或 **解说** 可以添加或更换对应的直播间. 除了六个直播平台, 也可以直接粘贴 HTTP/HTTPS 的 `m3u8`, `flv`, `ts` 等纯直播流直链, 并按需填写自定义名称, `Referer`, `User-Agent` 和额外请求头.
 
 不想找链接的话, 点 **CS2 赛程**, 从正在进行的比赛里一键选择官方直播载入为画面 (赛程直播来自 YouTube / Twitch, 国内网络需开启系统代理; 不开代理或 YouTube 持续卡顿时可直接切换或粘贴虎牙, 哔哩哔哩, 斗鱼, 抖音的赛事官方直播间).
 
@@ -126,7 +126,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 
 **看**
 
-- **开始菜单** 与 **播放画面** 默认分为两个窗口. 关掉播放画面后, 开始菜单仍可用来选下一场直播.
+- 默认在同一窗口选台和播放.
 - 画面和解说各一路, 副画面小窗可以拖放并避让播放栏, 支持四边四角八向等比缩放, 也可以随时切换成主画面或隐藏.
 - **同屏观看** 更多直播间: 应用内的悬浮窗, 以及左右分屏, 上下分屏和自定义比例.
 - **画中画**: 系统画中画不带弹幕; 增强画中画是应用自己的小窗, 可以带弹幕.

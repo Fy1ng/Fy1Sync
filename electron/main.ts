@@ -999,6 +999,18 @@ async function start(): Promise<void> {
   })
   const publishOnlineUpdate = () => features.publish({ topic: 'online-update', data: onlineUpdates.state() })
   const releaseOnlineUpdate = onlineUpdates.subscribe(publishOnlineUpdate)
+  const checkStartupUpdate = async () => {
+    const state = await onlineUpdates.check()
+    const update = state.application
+    if (state.phase !== 'idle' || !update.version || !['available', 'incompatible', 'ready'].includes(update.phase)) return
+    const owner = activePrimaryWindow()
+    if (!isValidAppWindow(owner)) return
+    const detail = update.phase === 'incompatible' ? update.message : '可在 设置 > 通用 > 关于 中下载或安装更新。'
+    const result = await dialog.showMessageBox(owner, { type: 'info', title: '应用更新', message: `发现 Fy1Sync ${update.version}`,
+      detail, buttons: ['打开发布页', '稍后'], defaultId: 1, cancelId: 1, noLink: true })
+    if (result.response === 0) await shell.openExternal(state.source === 'gitcode'
+      ? 'https://gitcode.com/Fy1ng/Fy1Sync/releases' : 'https://github.com/Fy1ng/Fy1Sync/releases')
+  }
   let frontendBootTimer: ReturnType<typeof setTimeout> | undefined
   let lifecycleTimer: ReturnType<typeof setTimeout> | undefined
   const confirmUpdate = async (title: string, detail: string) => {
@@ -1392,6 +1404,7 @@ async function start(): Promise<void> {
   openMenuWindow = windowMode === 'split' ? () => workspace.openStartMenu() : undefined
   beginWorkspaceQuit = () => workspace.beginQuit()
   if (e2e) Object.assign(globalThis, { __streamSyncerTest: {
+    ...(onlineUpdateFixture ? { checkStartupUpdate } : {}),
     ...(!app.isPackaged ? { setBrowserImportFixture(scenario: Parameters<BrowserImportFixtures['enable']>[0] = 'accounts') {
       if (!browserImportFixtures) throw new Error('Browser import fixtures are offline-only')
       browserImports.release(); browserImportFixtures.enable(scenario)
@@ -1609,7 +1622,7 @@ async function start(): Promise<void> {
     startupGuard?.markHealthy()
     crashLogger.info('boot-healthy')
     if (trustedOnlineUpdateSource && !e2e && !offlineE2e) {
-      void onlineUpdates.check().catch(() => {})
+      void checkStartupUpdate().catch(error => crashLogger.warn('startup-update-prompt-failed', error))
     }
   }, 3_000)
   healthyBootTimer.unref?.()
