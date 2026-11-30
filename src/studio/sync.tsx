@@ -225,14 +225,23 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
   const running = autoSync.phase !== 'idle' && autoSync.phase !== 'done' && autoSync.phase !== 'failed'
   const busy = running || session.offsetBusy
   const bothReady = autoSync.ready
-  const result = autoSync.lastResult
+  const audio = settings.recognitionMode === 'audio'
+  const phase = audio && autoSync.phase === 'sampling' ? '寻找共同声音…' : PHASE[autoSync.phase]
+  const result = running ? null : autoSync.lastResult
+  const tracking = !running && audio && autoSync.tracking
+  const retry = !!result?.failure && !result.dryRun && !tracking
+  const waitSeconds = !busy && bothReady && settings.autoSyncEnabled && autoSync.authorized && (!audio || retry)
+    ? autoSync.nextRunInSeconds : null
+  const nextAction = audio ? '重试音频匹配' : '复查画面'
+  const status = running ? phase : tracking ? '已锁定，持续跟踪' : result?.failure ? '本次匹配未完成'
+    : result?.dryRun ? '仅测量，未调整' : result?.divergence != null ? '上次复核通过' : session.frameSyncStatus
 
   return (
     <div className="align">
       {running ? (
         <button type="button" className="align-main is-running" onClick={() => session.cancelAutoSync()}
           title="停止对齐">
-          <span className="align-phase">{autoSync.phase === 'sampling' && settings.recognitionMode === 'audio' ? '匹配声音…' : PHASE[autoSync.phase]}</span>
+          <span className="align-phase">{phase}</span>
           <Icon name="close" />
         </button>
       ) : (
@@ -246,48 +255,50 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
         <Icon name="chevron" />
       </button>
       <Popover {...menu.popover} className="align-menu" label="对齐选项">
-        <Switch label="比赛中保持对齐" detail={autoSync.tracking ? '已锁定，持续跟踪两路进度'
-          : autoSync.nextRunInSeconds !== null ? `${Math.max(0, Math.round(autoSync.nextRunInSeconds))} 秒后再次对齐` : undefined}
-          checked={settings.autoSyncEnabled} onChange={(checked) => session.setAutoSyncEnabled(checked)} />
-        {settings.autoSyncEnabled && !autoSync.tracking && (
-          <Segmented label="间隔" value={settings.autoSyncIntervalSeconds}
-            onChange={(seconds) => session.setAutoSyncInterval(seconds)}
-            options={[15, 30, 60, 120].map((seconds) => ({ value: seconds, label: seconds < 60 ? `${seconds} 秒` : `${seconds / 60} 分钟` }))} />
-        )}
-        {settings.autoSyncEnabled && !autoSync.authorized && (
-          <p className="note-warn">已手动调整，自动对齐已暂停。点击「自动对齐」恢复。</p>
-        )}
-
-        <div className="menu-rule" />
         <MatchMethodSelect />
-        <div className="menu-meta" role="status"><p>{settings.recognitionMode === 'audio'
-          ? '两路需有共同的游戏音效、现场声或节目原声'
-          : '两路需有相同视角，可在「画面匹配」设置中调整范围'}</p>
-          <p>{session.frameSyncStatus}</p></div>
+        <div className="align-status menu-meta" role="status" data-tracking={tracking || undefined}>
+          <strong>{status}</strong>
+          {result?.failure && <p><ErrorText error={result.failure} /></p>}
+          {result?.phase === 'done' && result.divergence != null && (
+            <p>上次复核剩余偏差 {result.divergence.toFixed(2)} 秒</p>
+          )}
+          {result?.dryRun && result.estimate && (
+            <p>测量时两路相差 {Math.abs(result.estimate.residualSeconds).toFixed(2)} 秒</p>
+          )}
+          {!audio && result?.estimate && !result.dryRun && <p>上次测得偏差 {result.estimate.totalOffsetSeconds.toFixed(2)} 秒</p>}
+          {!running && !result && !tracking && <p>{audio
+            ? '两路需有共同的游戏音效、现场声或节目原声' : '两路需有相同视角，可框选共同的比赛区域'}</p>}
+        </div>
         <div className="row-split">
           <button type="button" className="btn-quiet" disabled={busy || !bothReady} onClick={() => void session.measureOnce()}>
             仅测量
           </button>
-          {settings.recognitionMode === 'audio' && (
+          {audio && (
             <button type="button" className="btn-quiet" onClick={async () => {
               menu.close()
               const opened = await apiClient.openAudioMonitor()
               if (!opened.ok) session.notice('error', opened.message)
             }}>音频匹配监视器</button>
           )}
-          {settings.recognitionMode === 'frame-hash' && onOpenFrameSettings && (
+          {!audio && onOpenFrameSettings && (
             <button type="button" className="btn-quiet" onClick={() => { menu.close(); onOpenFrameSettings() }}>
               调整匹配区域
             </button>
           )}
         </div>
 
-        {result && (
-          <p className="menu-meta">
-            {result.failure ? <ErrorText error={result.failure} />
-              : result.estimate ? `${result.dryRun ? '仅测量，未调整；' : ''}上次测得偏差 ${result.estimate.totalOffsetSeconds.toFixed(2)} 秒`
-                : '上次未能测得'}
-          </p>
+        <div className="menu-rule" />
+        <Switch label="比赛中保持对齐"
+          detail={waitSeconds !== null ? (waitSeconds > 0 ? `${waitSeconds} 秒后${nextAction}` : `等待${nextAction}`)
+            : audio ? '锁定后自动纠正漂移' : '按所选间隔复查画面'}
+          checked={settings.autoSyncEnabled} onChange={(checked) => session.setAutoSyncEnabled(checked)} />
+        {!audio && settings.autoSyncEnabled && (
+          <Segmented label="画面复查间隔" value={settings.autoSyncIntervalSeconds}
+            onChange={(seconds) => session.setAutoSyncInterval(seconds)}
+            options={[15, 30, 60, 120].map((seconds) => ({ value: seconds, label: seconds < 60 ? `${seconds} 秒` : `${seconds / 60} 分钟` }))} />
+        )}
+        {settings.autoSyncEnabled && !autoSync.authorized && (
+          <p className="note-warn">自动对齐已暂停。点击「自动对齐」恢复。</p>
         )}
       </Popover>
     </div>

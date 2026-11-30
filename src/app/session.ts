@@ -426,7 +426,7 @@ export class Session {
         phase: this.autoSync.phase,
         authorized: this.autoSync.autoApplyAuthorized,
         tracking: this.drift.locked && this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized,
-        lastResult: this.autoSync.result,
+        lastResult: this.autoSync.result === this.previousSourceResult ? null : this.autoSync.result,
         nextRunInSeconds:
           this.schedulerDeadline === null
             ? null

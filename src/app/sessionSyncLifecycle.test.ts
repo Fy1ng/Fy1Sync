@@ -66,6 +66,7 @@ describe('frame-matching synchronization lifecycle', () => {
     session.updateSettings({ recognitionMode: 'frame-hash' })
     expect(picture.playbackRate).toBe(1)
     expect(session.flush().autoSync.tracking).toBe(false)
+    expect(session.flush().autoSync.lastResult).toBeNull()
     expect((await session.syncNow()).phase).toBe('done')
     expect(session.flush().autoSync.tracking).toBe(false)
 
