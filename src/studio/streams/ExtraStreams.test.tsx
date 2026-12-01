@@ -373,32 +373,57 @@ describe('extra stream windows', () => {
     expect(invoke).toHaveBeenCalledWith('restartStreamSession', { id: ID })
   })
 
-  it('clears dragging state when pointer capture is lost, window blurs, or layout switches to split', async () => {
+  it('clears dragging state when pointer capture is lost, fails, window blurs, or layout switches to split', async () => {
     vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(1008)
     vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(608)
     writeLayoutPreference({ mode: 'floating', direction: 'side-by-side', ratio: 0.5 })
-    renderStreams(true)
+    const { unmount } = renderStreams(true)
     await flush()
     const win = windowFor(ID)!
     const head = win.querySelector('.xs-head') as HTMLElement
 
-    fireEvent.pointerDown(head, { button: 0, pointerId: 1, clientX: 50, clientY: 50 })
-    fireEvent.pointerMove(head, { pointerId: 1, clientX: 90, clientY: 80 })
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+    fireEvent.pointerDown(head, { button: 0, pointerId: 1, clientX: 50, clientY: 50, buttons: 1 })
+    fireEvent.pointerMove(head, { pointerId: 1, clientX: 90, clientY: 80, buttons: 1 })
     expect(win.getAttribute('data-window-dragging')).toBe('true')
 
+    // pointerup followed by lostpointercapture commits exactly once.
+    setItemSpy.mockClear()
+    fireEvent.pointerUp(head, { pointerId: 1 })
     fireEvent.lostPointerCapture(head, { pointerId: 1 })
     expect(win.getAttribute('data-window-dragging')).toBeNull()
+    expect(setItemSpy.mock.calls.filter(([key]) => key === 'studio.extraStreams.layout.v1')).toHaveLength(1)
 
-    fireEvent.pointerDown(head, { button: 0, pointerId: 2, clientX: 50, clientY: 50 })
-    fireEvent.pointerMove(head, { pointerId: 2, clientX: 110, clientY: 95 })
+    // Window blur cancels an active drag without committing a new rect.
+    const beforeBlur = readLayout()[ID]
+    setItemSpy.mockClear()
+    fireEvent.pointerDown(head, { button: 0, pointerId: 2, clientX: 50, clientY: 50, buttons: 1 })
+    fireEvent.pointerMove(head, { pointerId: 2, clientX: 110, clientY: 95, buttons: 1 })
     expect(win.getAttribute('data-window-dragging')).toBe('true')
 
     fireEvent(window, new Event('blur'))
     expect(win.getAttribute('data-window-dragging')).toBeNull()
+    expect(readLayout()[ID]).toEqual(beforeBlur)
+    expect(setItemSpy.mock.calls.filter(([key]) => key === 'studio.extraStreams.layout.v1')).toHaveLength(0)
+
+    // Pointer move after capture failure tracks on window and ends immediately if primary button is already released.
+    const origSetCapture = head.setPointerCapture
+    head.setPointerCapture = () => { throw new Error('capture-failed') }
+    const beforeFallback = readLayout()[ID]!
+    fireEvent.pointerDown(head, { button: 0, pointerId: 4, clientX: 100, clientY: 50, buttons: 1 })
+    const windowDragMove = Object.assign(new MouseEvent('pointermove', { clientX: 60, clientY: 80, buttons: 1 }), { pointerId: 4, pointerType: 'mouse' })
+    fireEvent(window, windowDragMove)
+    expect(win.getAttribute('data-window-dragging')).toBe('true')
+    const windowReleasedMove = Object.assign(new MouseEvent('pointermove', { clientX: 55, clientY: 85, buttons: 0 }), { pointerId: 4, pointerType: 'mouse' })
+    fireEvent(window, windowReleasedMove)
+    expect(win.getAttribute('data-window-dragging')).toBeNull()
+    expect(readLayout()[ID]!.x).toBe(beforeFallback.x - 40)
+    head.setPointerCapture = origSetCapture
+    setItemSpy.mockRestore()
 
     const resize = win.querySelector('.xs-resize') as HTMLElement
-    fireEvent.pointerDown(resize, { button: 0, pointerId: 3, clientX: 300, clientY: 200 })
-    fireEvent.pointerMove(resize, { pointerId: 3, clientX: 360, clientY: 250 })
+    fireEvent.pointerDown(resize, { button: 0, pointerId: 3, clientX: 300, clientY: 200, buttons: 1 })
+    fireEvent.pointerMove(resize, { pointerId: 3, clientX: 360, clientY: 250, buttons: 1 })
     expect(win.getAttribute('data-window-dragging')).toBe('true')
 
     fireEvent.click(screen.getByRole('radio', { name: '左右分屏' }))
@@ -406,6 +431,15 @@ describe('extra stream windows', () => {
 
     fireEvent.click(screen.getByRole('radio', { name: '悬浮窗' }))
     expect(windowFor(ID)!.getAttribute('data-window-dragging')).toBeNull()
+
+    // Unmounting mid-drag removes all window listeners cleanly.
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+    const headAgain = windowFor(ID)!.querySelector('.xs-head') as HTMLElement
+    fireEvent.pointerDown(headAgain, { button: 0, pointerId: 5, clientX: 50, clientY: 50, buttons: 1 })
+    unmount()
+    expect(removeSpy).toHaveBeenCalledWith('pointerup', expect.any(Function))
+    expect(removeSpy).toHaveBeenCalledWith('pointercancel', expect.any(Function))
+    expect(removeSpy).toHaveBeenCalledWith('blur', expect.any(Function))
   })
 })
 

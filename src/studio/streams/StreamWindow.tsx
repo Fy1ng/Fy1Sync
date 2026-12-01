@@ -343,20 +343,46 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     latest.current = null
   }, [])
 
+  const placementRef = useRef(placement)
+  placementRef.current = placement
+  const applyMove = (pointerId: number, clientX: number, clientY: number, buttons: number, pointerType: string): void => {
+    const active = gesture.current
+    const currentPlacement = placementRef.current
+    if (!currentPlacement || !active || active.pointerId !== pointerId) return
+    if (buttons === 0 || (pointerType === 'mouse' && (buttons & 1) === 0)) {
+      clearGesture(true)
+      return
+    }
+    const dx = clientX - active.x
+    const dy = clientY - active.y
+    const next = active.mode === 'move'
+      ? movedRect(active.start, dx, dy, currentPlacement.bounds, currentPlacement.insets)
+      : resizedRect(active.start, dx, dy, currentPlacement.bounds, currentPlacement.insets)
+    latest.current = next
+    setDraft(next)
+  }
+
   const begin = (mode: Gesture['mode']) => (event: React.PointerEvent<HTMLElement>): void => {
     if (!placement || event.button !== 0) return
     if (mode === 'move' && event.target instanceof Element && event.target.closest('button, select, input')) return
     event.preventDefault()
     if (gesture.current) clearGesture(false)
     const target = event.currentTarget
+    let captured = false
     try {
-      target.setPointerCapture?.(event.pointerId)
+      if (target.setPointerCapture) {
+        target.setPointerCapture(event.pointerId)
+        captured = true
+      }
     } catch {
-      // Fall back to window-level release listeners if pointer capture is rejected.
+      captured = false
     }
-    captureTarget.current = target
+    captureTarget.current = captured ? target : null
     gesture.current = { mode, pointerId: event.pointerId, x: event.clientX, y: event.clientY, start: placement.rect }
     latest.current = null
+    const onWindowMove = (windowEvent: PointerEvent): void => {
+      if (!captured) applyMove(windowEvent.pointerId, windowEvent.clientX, windowEvent.clientY, windowEvent.buttons, windowEvent.pointerType)
+    }
     const onWindowUp = (windowEvent: PointerEvent): void => {
       if (gesture.current?.pointerId === windowEvent.pointerId) clearGesture(true)
     }
@@ -364,25 +390,19 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       if (gesture.current?.pointerId === windowEvent.pointerId) clearGesture(false)
     }
     const onWindowBlur = (): void => clearGesture(false)
+    if (!captured) window.addEventListener('pointermove', onWindowMove)
     window.addEventListener('pointerup', onWindowUp)
     window.addEventListener('pointercancel', onWindowCancel)
     window.addEventListener('blur', onWindowBlur)
     gestureCleanup.current = () => {
+      if (!captured) window.removeEventListener('pointermove', onWindowMove)
       window.removeEventListener('pointerup', onWindowUp)
       window.removeEventListener('pointercancel', onWindowCancel)
       window.removeEventListener('blur', onWindowBlur)
     }
   }
   const move = (event: React.PointerEvent<HTMLElement>): void => {
-    const active = gesture.current
-    if (!placement || !active || active.pointerId !== event.pointerId) return
-    const dx = event.clientX - active.x
-    const dy = event.clientY - active.y
-    const next = active.mode === 'move'
-      ? movedRect(active.start, dx, dy, placement.bounds, placement.insets)
-      : resizedRect(active.start, dx, dy, placement.bounds, placement.insets)
-    latest.current = next
-    setDraft(next)
+    applyMove(event.pointerId, event.clientX, event.clientY, event.buttons, event.pointerType)
   }
   const end = (commit: boolean) => (event: React.PointerEvent<HTMLElement>): void => {
     const active = gesture.current
