@@ -314,4 +314,141 @@ describe('Huya & Bilibili quality fallback notices, sync preservation, and HEVC 
     expect(session.flush().media.official.descriptor).toMatchObject({ sourceQuality: '150', url: 'app://app/buffer/bili-150/stream.mp4' })
     expect(session.flush().notices[0]).toMatchObject({ kind: 'warn', text: '哔哩哔哩 蓝光 未正常出画，已自动切换为 高清' })
   })
+
+  it('syncs full metadata during initial HEVC recovery even when buffer URL rotation event arrives before switchQuality IPC returns', async () => {
+    let emitBuffer!: (state: import('../../electron/bufferManager').BufferState) => void
+    const subSpy = vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation(listener => {
+      emitBuffer = listener
+      return () => {}
+    })
+    try {
+      const h = await harness(true)
+      session.unloadSource('commentary')
+      const qualities = [
+        { id: '10000', label: '原画', videoCodec: 'hevc' as const },
+        { id: '250', label: '超清' },
+      ]
+      const video = session.engine.element('official')
+      primeMediaElement(video)
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+
+      let resolveSwitch!: (value: any) => void
+      h.switchQuality.mockImplementationOnce(() => new Promise(resolve => { resolveSwitch = resolve }))
+      await session.loadSource('official', {
+        kind: 'progressive', url: 'app://app/buffer/s1/official/g1/index.m3u8', label: '哔哩哔哩直播 · 6', input: 'https://live.bilibili.com/6',
+        viaProxy: false, loop: false, platform: 'bilibili', sourceQuality: '10000', videoCodec: 'hevc', bufferGeneration: 1, sourceQualities: qualities,
+      })
+      // Let initial HEVC picture wait time out and trigger switchQuality('official', '250').
+      await vi.advanceTimersByTimeAsync(10_500)
+      expect(h.switchQuality).toHaveBeenCalledWith('official', '250')
+      const loadSpy = vi.spyOn(session.engine, 'load')
+
+      // Simulate commit() emitting BufferState with the new URL BEFORE the IPC returns!
+      const newUrl = 'app://app/buffer/s1/official/g2/index.m3u8'
+      emitBuffer({ role: 'official', state: 'ready', seconds: 4, hasVideo: true, completeSegments: 2, generation: 'g2', url: newUrl })
+      expect(loadSpy).not.toHaveBeenCalled()
+
+      // Now IPC resolves with complete new metadata.
+      resolveSwitch({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'bilibili', kind: 'progressive', url: newUrl, label: '哔哩哔哩直播 · 6', channel: '6', requiresProxy: false,
+            quality: '250', bufferGeneration: 2, qualities,
+          },
+        },
+      })
+      await vi.advanceTimersByTimeAsync(50)
+      const desc = session.flush().media.official.descriptor!
+      expect(desc).toMatchObject({ url: newUrl, sourceQuality: '250', bufferGeneration: 2 })
+      expect(desc.videoCodec).toBeUndefined()
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      subSpy.mockRestore()
+    }
+  })
+
+  it('verifies the final mounted HEVC candidate even when recovery budget reaches 0 and succeeds without a black-screen alert when picture arrives', async () => {
+    const h = await harness(true)
+    session.unloadSource('commentary')
+    const qualities = [
+      { id: '20000', label: '4K', videoCodec: 'hevc' as const },
+      { id: '14100', label: '2K HDR', videoCodec: 'hevc' as const, hdr: true as const },
+      { id: '10000', label: '原画 HEVC', videoCodec: 'hevc' as const },
+      { id: '8000', label: '蓝光 8M', videoCodec: 'hevc' as const },
+    ]
+    const video = session.engine.element('official')
+    primeMediaElement(video)
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+    Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1920 })
+    Object.defineProperty(video, 'videoHeight', { configurable: true, value: 1080 })
+
+    let switchCount = 0
+    h.switchQuality.mockImplementation(async (_role, target) => {
+      switchCount++
+      if (switchCount === 3) {
+        // 3rd (budget-exhausting) switch mounts a working HEVC tier -> readyState becomes 4!
+        Object.defineProperty(video, 'readyState', { configurable: true, value: 4 })
+      }
+      return {
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'huya', kind: 'progressive', url: `app://app/buffer/huya-${target}/stream.mp4`, label: '虎牙 123456', channel: '123456', requiresProxy: false,
+            quality: target, videoCodec: 'hevc', bufferGeneration: switchCount + 1, qualities,
+          },
+        },
+      }
+    })
+    await session.loadSource('official', {
+      kind: 'progressive', url: 'app://app/buffer/huya-20000/stream.mp4', label: '虎牙 123456', input: 'https://www.huya.com/123456',
+      viaProxy: false, loop: false, platform: 'huya', sourceQuality: '20000', videoCodec: 'hevc', bufferGeneration: 1, sourceQualities: qualities,
+    })
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(switchCount).toBe(3)
+    expect(session.flush().notices.some(n => n.text.includes('请切换清晰度'))).toBe(false)
+    expect(session.flush().notices[0]).toMatchObject({ kind: 'warn', text: expect.stringContaining('已自动切换为') })
+  })
+
+  it('syncs reconnect metadata on same-container buffer events without reload and remounts once on cross-container URL rotation', async () => {
+    let emitBuffer!: (state: import('../../electron/bufferManager').BufferState) => void
+    const subSpy = vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation(listener => {
+      emitBuffer = listener
+      return () => {}
+    })
+    try {
+      await harness(true)
+      session.unloadSource('commentary')
+      const url1 = 'app://app/buffer/s1/official/g1/index.m3u8'
+      await session.loadSource('official', {
+        kind: 'progressive', url: url1, label: '哔哩哔哩直播 · 6', input: 'https://live.bilibili.com/6',
+        viaProxy: false, loop: false, platform: 'bilibili', sourceQuality: '10000', videoCodec: 'hevc', bufferGeneration: 1,
+        sourceQualities: [{ id: '10000', label: '原画', videoCodec: 'hevc' }, { id: '400', label: '蓝光', videoCodec: 'hevc' }, { id: '250', label: '超清' }],
+      }, { skipHevcRecovery: true })
+      const loadSpy = vi.spyOn(session.engine, 'load')
+
+      // Same-container reconnect: metadata updates in-place with ZERO engine.load() call.
+      emitBuffer({
+        role: 'official', state: 'ready', seconds: 6, url: url1, generation: 'g1',
+        stream: { quality: '400', videoCodec: 'hevc', bufferGeneration: 1 },
+      })
+      expect(loadSpy).not.toHaveBeenCalled()
+      expect(session.flush().media.official.descriptor).toMatchObject({ url: url1, sourceQuality: '400', videoCodec: 'hevc', bufferGeneration: 1 })
+
+      // Cross-container reconnect: URL rotates with full synced metadata -> mounts ONCE with complete descriptor!
+      const url2 = 'app://app/buffer/s1/official/g2/index.m3u8'
+      emitBuffer({
+        role: 'official', state: 'ready', seconds: 4, url: url2, generation: 'g2',
+        stream: { quality: '250', bufferGeneration: 2 },
+      })
+      await vi.advanceTimersByTimeAsync(20)
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(session.flush().media.official.descriptor).toMatchObject({ url: url2, sourceQuality: '250', bufferGeneration: 2 })
+      expect(session.flush().media.official.descriptor?.videoCodec).toBeUndefined()
+    } finally {
+      subSpy.mockRestore()
+    }
+  })
 })

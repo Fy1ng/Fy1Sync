@@ -5,7 +5,7 @@ import { Readable } from 'node:stream'
 import { isStreamId, type StreamId } from './streamIdentity'
 
 export type BufferRole = StreamId
-interface ActiveRole { generation: string; roleDir: string; directory: string; verified?: Promise<{ sessionRoot: string; directory: string } | null> }
+interface ActiveRole { generation: string; roleDir: string; directory: string }
 const TOKEN = /^[a-zA-Z0-9_-]{1,128}$/
 const FILE = /^(?:index\.m3u8|segment_\d+_\d{9}\.(?:ts|m4s)|init_\d+\.mp4)$/
 
@@ -28,14 +28,15 @@ export class BufferRoute {
   deactivate(role: BufferRole): void { this.roles.delete(role) }
   clear(): void { this.roles.clear() }
 
-  private verifyBase(active: ActiveRole): Promise<{ sessionRoot: string; directory: string } | null> {
+  private async verifyBase(active: ActiveRole): Promise<{ sessionRoot: string; directory: string } | null> {
     const resolvedSession = path.resolve(this.sessionRoot)
     const nested = active.directory !== active.roleDir
-    active.verified ??= Promise.all([
-      lstat(resolvedSession), realpath(resolvedSession), realpath(path.dirname(resolvedSession)),
-      lstat(active.roleDir), realpath(active.roleDir),
-      ...(nested ? [lstat(active.directory), realpath(active.directory)] as const : []),
-    ]).then(([sessionInfo, sessionRoot, parent, roleInfo, roleDir, nestedInfo, nestedDir]) => {
+    try {
+      const [sessionInfo, sessionRoot, parent, roleInfo, roleDir, nestedInfo, nestedDir] = await Promise.all([
+        lstat(resolvedSession), realpath(resolvedSession), realpath(path.dirname(resolvedSession)),
+        lstat(active.roleDir), realpath(active.roleDir),
+        ...(nested ? [lstat(active.directory), realpath(active.directory)] as const : []),
+      ])
       // A system parent may have an alias (macOS /var), but the session, role and generation must be real directories.
       if (!sessionInfo.isDirectory() || sessionInfo.isSymbolicLink()
         || path.relative(path.join(parent, path.basename(resolvedSession)), sessionRoot) !== '') return null
@@ -47,8 +48,9 @@ export class BufferRoute {
         || path.relative(path.join(roleDir, path.basename(active.directory)), nestedDir) !== ''
         || !inside(roleDir, nestedDir)) return null
       return { sessionRoot, directory: nestedDir }
-    }).catch(() => { active.verified = undefined; return null })
-    return active.verified
+    } catch {
+      return null
+    }
   }
 
   async handle(request: Request): Promise<Response> {
@@ -61,20 +63,37 @@ export class BufferRoute {
     const role = parts[3] as BufferRole
     const active = this.roles.get(role)
     if (!active || parts[4] !== active.generation) return new Response(null, { status: 404 })
-    const candidate = path.resolve(active.directory, parts[5]!)
+    const filePart = parts[5]!
+    const candidate = path.resolve(active.directory, filePart)
     if (!inside(active.directory, candidate)) return new Response(null, { status: 403 })
     let handle: Awaited<ReturnType<typeof open>> | undefined
     try {
-      const [base, filename, fileInfo] = await Promise.all([
-        this.verifyBase(active), realpath(candidate), lstat(candidate),
-      ])
-      if (!base || fileInfo.isSymbolicLink() || !inside(base.directory, filename)) return new Response(null, { status: 403 })
+      const base = await this.verifyBase(active)
+      if (!base) return new Response(null, { status: 403 })
+      const target = path.join(base.directory, filePart)
+      if (!inside(base.directory, target)) return new Response(null, { status: 403 })
+      const [filename, fileInfo] = await Promise.all([realpath(target), lstat(target)])
+      if (fileInfo.isSymbolicLink() || !fileInfo.isFile()
+        || path.relative(base.directory, path.dirname(filename)) !== ''
+        || !inside(base.directory, filename)) return new Response(null, { status: 403 })
       if (this.roles.get(role) !== active) return new Response(null, { status: 404 })
-      handle = await open(candidate, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
-      const info = await handle.stat()
+      handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      const [info, postBase, postInfo, postReal] = await Promise.all([
+        handle.stat(),
+        this.verifyBase(active),
+        lstat(filename),
+        realpath(filename),
+      ])
+      if (!postBase || path.relative(base.directory, postBase.directory) !== ''
+        || postInfo.isSymbolicLink() || !postInfo.isFile()
+        || path.relative(postBase.directory, path.dirname(postReal)) !== ''
+        || !inside(postBase.directory, postReal)) {
+        await handle.close()
+        return new Response(null, { status: 403 })
+      }
       if (!info.isFile() || this.roles.get(role) !== active) { await handle.close(); return new Response(null, { status: 404 }) }
       const headers = new Headers({
-        'content-type': parts[5] === 'index.m3u8' ? 'application/vnd.apple.mpegurl' : parts[5]!.endsWith('.ts') ? 'video/mp2t' : 'video/mp4',
+        'content-type': filePart === 'index.m3u8' ? 'application/vnd.apple.mpegurl' : filePart.endsWith('.ts') ? 'video/mp2t' : 'video/mp4',
         'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'accept-ranges': 'bytes',
       })
       const range = parseRange(request.headers.get('range'), info.size)

@@ -115,8 +115,8 @@ function replayTitle(value: unknown): boolean {
 // The original bitrate remains the stable menu id; HEVC may have a different CDN ratio.
 type HuyaQuality = QualityOption & { hevcRatio?: number }
 
-const HUYA_4K_LABEL = /(?<![0-9a-z])(?:4k(?!bps)(?=$|[^a-z]|vip|svip|hdr|sdr|uhd|hevc|avc)|2160p(?=$|[^a-z]|vip|svip|hdr|sdr|uhd|hevc|avc))/i
-const HUYA_VIP_LABEL = /(?:(?<![a-z])|(?<=4k|2k|hdr|sdr|1080p|2160p|[0-9]m|[0-9]p))s?vip(?=$|[^a-z]|hdr|sdr|4k|2k|hevc|avc)|会员|付费/i
+const HUYA_4K_LABEL = /(?:(?<![0-9a-z])|(?<=(?<![a-z])(?:hdr|sdr|uhd|vip|svip|hevc|avc)))(?:4k(?!bps)(?=$|[^a-z]|vip|svip|hdr|sdr|uhd|hevc|avc)|2160p(?=$|[^a-z]|vip|svip|hdr|sdr|uhd|hevc|avc))/i
+const HUYA_VIP_LABEL = /(?:(?<![a-z])|(?<=4k|2k|hdr|sdr|1080p|2160p|[0-9]m|[0-9]p))s?vip(?=$|[^a-z]|hdr|sdr|4k|2k|hevc|avc)|(?<!非)会员|(?<!非)付费/i
 const HUYA_VIP_FLAG_KEYS = ['iNeedVip', 'bNeedVip', 'iVip', 'iIsVip', 'isVip', 'vip', 'iVipType', 'iVipLevel', 'iPay', 'iNeedPay', 'bPay', 'isPay'] as const
 const HUYA_VIP_TAG_KEYS = ['sTag', 'sBadge', 'sVipTag', 'sIconText'] as const
 
@@ -172,8 +172,8 @@ export function parseHuyaQualities(value: unknown): HuyaQuality[] {
     const rate = item.iBitRate
     if (!integer(rate, 1_000_000) || (item.iCodecType !== undefined && item.iCodecType !== 0 && item.iCodecType !== 1)) continue
     const label = text(item.sDisplayName, 80).trim() || (rate === 0 ? '原画' : '未知画质')
-    // Huya can advertise SDR 2K as HEVC while serving the same ratio on its AVC stream.
-    const hevc = item.iCodecType === 1 && !(rate > 0 && /^2k$/i.test(label))
+    // Huya can advertise SDR 2K (2K / 2K SDR / SDR2K) as HEVC while serving the same ratio on its AVC stream.
+    const hevc = item.iCodecType === 1 && !(rate > 0 && /^(?:2k(?:\s*sdr)?|sdr\s*2k)$/i.test(label))
     const previous = qualities.get(rate)
     if (previous && (!previous.videoCodec || hevc)) continue
     const option: HuyaQuality = { id: String(rate), label }
@@ -382,24 +382,65 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
   const quality = selected ?? { id, label: id === '0' ? '原画' : '未知画质' }
   const codec = quality.videoCodec === 'hevc' ? '265' : '264'
   const rate = String(quality.hevcRatio ?? quality.id)
-  const lineCount = page.lines.length
-  const startOffset = lineCount > 0 && typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
-    ? deps.lineAttempt % lineCount : 0
-  for (let index = 0; index < lineCount; index++) {
-    const line = page.lines[(startOffset + index) % lineCount]!
-    let auth: string | null = null
+  const targetAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
+    ? deps.lineAttempt : 0
+  // Deduplicate identical CDN endpoints and index strictly across signable lines so an
+  // unsignable leading line never causes lineAttempt=0 and lineAttempt=1 to hit the same CDN.
+  const distinctLines: Line[] = []
+  const seenKeys = new Set<string>()
+  for (const line of page.lines) {
+    const key = `${line.cdn}|${line.base}|${line.name}`
+    if (seenKeys.has(key)) continue
+    seenKeys.add(key)
+    distinctLines.push(line)
+  }
+  const signLine = async (line: Line): Promise<{ auth: string; viaWup: boolean } | null> => {
     try {
       if (deps.fetchBytes) {
         const token = decodeHuyaTokenResponse(await deps.fetchBytes('https://wup.huya.com', {
           method: 'POST', headers: { ...HEADERS, 'Content-Type': 'application/octet-stream' }, body: encodeHuyaTokenRequest(line.name),
         }))
-        if (token) auth = buildHuyaAuth(line.name, token, line.presenter, { now: deps.now })
+        if (token) {
+          const auth = buildHuyaAuth(line.name, token, line.presenter, { now: deps.now })
+          if (auth) return { auth, viaWup: true }
+        }
       }
     } catch { /* Invalid/unavailable WUP tokens fall back without exposing upstream details. */ }
-    if (!auth) { auth = buildHuyaAuth(line.name, line.antiCode, line.presenter, { now: deps.now }) }
-    if (!auth) continue
-    const url = new URL(`${line.base}/${line.name}.flv?${auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
-    return resolved(page.room, url, page.qualities, quality.id, deps, lineCount, quality.videoCodec)
+    const auth = buildHuyaAuth(line.name, line.antiCode, line.presenter, { now: deps.now })
+    return auth ? { auth, viaWup: false } : null
+  }
+  const signable: Array<{ line: Line; auth?: string }> = []
+  for (let index = 0; index < distinctLines.length; index++) {
+    const line = distinctLines[index]!
+    const localAuth = buildHuyaAuth(line.name, line.antiCode, line.presenter, { now: deps.now })
+    if (signable.length < targetAttempt) {
+      // Skipping earlier signable lines: avoid redundant WUP calls when local antiCode already proves signability.
+      if (localAuth) {
+        signable.push({ line })
+        continue
+      }
+      const wupSigned = deps.fetchBytes ? await signLine(line) : null
+      if (wupSigned) signable.push({ line, auth: wupSigned.auth })
+      continue
+    }
+    const signed = await signLine(line)
+    if (!signed) continue
+    signable.push({ line, auth: signed.auth })
+    let remainingSignable = 0
+    for (let rest = index + 1; rest < distinctLines.length; rest++) {
+      const candidate = distinctLines[rest]!
+      if (signed.viaWup || buildHuyaAuth(candidate.name, candidate.antiCode, candidate.presenter, { now: deps.now })) remainingSignable++
+    }
+    const url = new URL(`${line.base}/${line.name}.flv?${signed.auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
+    return resolved(page.room, url, page.qualities, quality.id, deps, signable.length + remainingSignable, quality.videoCodec)
+  }
+  if (signable.length > 0) {
+    const chosen = signable[targetAttempt % signable.length]!
+    const auth = chosen.auth ?? (await signLine(chosen.line))?.auth
+    if (auth) {
+      const url = new URL(`${chosen.line.base}/${chosen.line.name}.flv?${auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
+      return resolved(page.room, url, page.qualities, quality.id, deps, signable.length, quality.videoCodec)
+    }
   }
   return fallback(page.room, page.qualities, deps, quality)
 }

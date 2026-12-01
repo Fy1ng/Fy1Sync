@@ -558,6 +558,134 @@ describe('extra stream windows', () => {
     }
   })
 
+  it('cancels in-flight auto HEVC recovery when the user manually switches quality so stale error events cannot overwrite the manual choice', async () => {
+    vi.useFakeTimers()
+    try {
+      const qualities = [
+        { id: '10000', label: '原画', videoCodec: 'hevc' as const },
+        { id: '400', label: '蓝光' },
+        { id: '250', label: '超清' },
+      ]
+      sessions = [view(ID, {
+        bufferGeneration: 1,
+        stream: {
+          platform: 'bilibili',
+          url: `/media/${ID}-10000-hevc.m3u8`,
+          kind: 'hls',
+          label: '哔哩哔哩直播 · 6',
+          channel: '6',
+          requiresProxy: false,
+          qualities,
+          quality: '10000',
+          videoCodec: 'hevc',
+          bufferGeneration: 1,
+        },
+      })]
+      let resolveManual!: (value: unknown) => void
+      const switchedTargets: string[] = []
+      invoke.mockImplementation(async (method: string, args: unknown) => {
+        if (method === 'getStreamSessions') return { ok: true, value: snapshot() }
+        if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null } }
+        if (method === 'switchStreamSessionQuality') {
+          const quality = (args as { quality: string }).quality
+          switchedTargets.push(quality)
+          return await new Promise(resolve => { resolveManual = resolve })
+        }
+        return { ok: false, code: 'unexpected', message: method }
+      })
+
+      renderStreams()
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      const video = fakes.created[0]!.video
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+
+      // User manually switches to 400 while initial HEVC 10000 is awaiting first frame,
+      // backend reports switching=true, and the old HEVC video emits an 'error' event.
+      fireEvent.change(screen.getByLabelText('清晰度'), { target: { value: '400' } })
+      push({ maxExtraStreams: 16, sessions: [view(ID, { ...sessions[0]!, switching: true })] })
+      act(() => { video.dispatchEvent(new Event('error')) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(11_000) })
+
+      // Auto HEVC recovery MUST NOT issue a fallback request to '250'!
+      expect(switchedTargets).toEqual(['400'])
+
+      const next400 = view(ID, {
+        bufferGeneration: 2,
+        stream: { ...sessions[0]!.stream!, url: `/media/${ID}-400.m3u8`, quality: '400', videoCodec: undefined, bufferGeneration: 2 },
+      })
+      sessions = [next400]
+      resolveManual({ ok: true, value: next400 })
+      await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+      expect(switchedTargets).toEqual(['400'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('verifies the final mounted HEVC candidate even when recovery budget reaches 0 and clears black-screen failure when picture decodes', async () => {
+    vi.useFakeTimers()
+    try {
+      const qualities = [
+        { id: '20000', label: '4K', videoCodec: 'hevc' as const },
+        { id: '14100', label: '2K HDR', videoCodec: 'hevc' as const, hdr: true as const },
+        { id: '10000', label: '原画 HEVC', videoCodec: 'hevc' as const },
+        { id: '8000', label: '蓝光 8M', videoCodec: 'hevc' as const },
+      ]
+      sessions = [view(ID, {
+        bufferGeneration: 1,
+        stream: {
+          platform: 'huya',
+          url: `/media/${ID}-20000.m3u8`,
+          kind: 'hls',
+          label: '虎牙 123456',
+          channel: '123456',
+          requiresProxy: false,
+          qualities,
+          quality: '20000',
+          videoCodec: 'hevc',
+          bufferGeneration: 1,
+        },
+      })]
+      let hops = 0
+      invoke.mockImplementation(async (method: string, args: unknown) => {
+        if (method === 'getStreamSessions') return { ok: true, value: snapshot() }
+        if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null } }
+        if (method === 'switchStreamSessionQuality') {
+          hops++
+          const quality = (args as { quality: string }).quality
+          if (hops === 3) {
+            const v = fakes.created[0]!.video
+            Object.defineProperty(v, 'readyState', { configurable: true, value: 4 })
+            Object.defineProperty(v, 'videoWidth', { configurable: true, value: 1920 })
+            Object.defineProperty(v, 'videoHeight', { configurable: true, value: 1080 })
+          }
+          const updated = view(ID, {
+            bufferGeneration: hops + 1,
+            stream: { ...sessions[0]!.stream!, url: `/media/${ID}-${quality}.m3u8`, quality, videoCodec: 'hevc', bufferGeneration: hops + 1 },
+          })
+          sessions = [updated]
+          return { ok: true, value: updated }
+        }
+        return { ok: false, code: 'unexpected', message: method }
+      })
+
+      renderStreams()
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      const video = fakes.created[0]!.video
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_500) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_500) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_500) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+
+      expect(hops).toBe(3)
+      // Must NOT misreport the final working HEVC candidate as black-screen failure!
+      expect(screen.queryByText(/请切换清晰度/)).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('starts muted and unmutes from its own button', async () => {
     renderStreams()
     await flush()

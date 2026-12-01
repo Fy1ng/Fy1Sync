@@ -12,6 +12,7 @@ import { isStreamId } from './streamIdentity'
 import { classifyFfmpegStderr, classifyNetworkFailure, type StreamFailure } from '../server/networkFailure'
 import { cleanProxyEnvironment, type NetworkContext } from '../server/networkPolicy'
 import type { MediaNetworkOptions } from '../server/mediaNetworkOptions'
+import type { QualityOption } from '../server/platforms/types'
 import { hasSensitiveHeaders } from '../server/safeFetch'
 export { cleanProxyEnvironment } from '../server/networkPolicy'
 
@@ -21,6 +22,13 @@ export interface BufferCommercialBreak {
   live: boolean
   /** Contiguous [startSeconds, endSeconds] offsets within the published buffer window. */
   ranges: [number, number][]
+}
+export interface BufferStreamMetadata {
+  quality?: string
+  videoCodec?: 'hevc'
+  audioCodec?: 'eac3'
+  qualities?: QualityOption[]
+  bufferGeneration?: number
 }
 export interface BufferInput {
   url: string
@@ -43,6 +51,10 @@ export interface BufferInput {
   preSegmentAuthLimit?: number
   /** Invoked when a reconnect changes output container and rotates the buffer playlist URL. */
   onUrlRotated?: (url: string, generation: string) => void
+  /** Invoked when a run seals & publishes its first segment (same-container or cross-container reconnect). */
+  onRunPublished?: (info: { url: string; generation: string; containerRotated: boolean }) => void
+  /** Invoked whenever this session emits a BufferState transition. */
+  onStateChange?: (state: BufferState) => void
 }
 export interface BufferNotice { code: 'youtube-adaptive-fallback'; fromHeight: number; toHeight: number }
 export type BufferPhase = 'starting' | 'buffering' | 'ready' | 'stalled' | 'reconnecting' | 'failed' | 'stopped'
@@ -63,11 +75,13 @@ export interface BufferState {
   generation?: string
   /** Active local capability playlist URL when published. */
   url?: string
+  /** Synced published stream metadata attached by Acquisition when forwarding buffer states. */
+  stream?: BufferStreamMetadata
 }
 export interface StagedBuffer {
   readonly generation: string
   readonly url: string
-  commit(): Promise<{ url: string }>
+  commit(): Promise<{ url: string; generation: string }>
   discard(): Promise<void>
 }
 export interface BufferChild {
@@ -98,6 +112,8 @@ export interface BufferManagerOptions {
   adaptiveFailures?: number
   pullAdaptive?: typeof pullAdaptive
   adaptiveTransport?: typeof adaptiveTransport
+  /** Optional directory remover override for testing EBUSY / cleanup resilience. */
+  removeDir?: (target: string) => Promise<void>
 }
 export interface HlsSegment { uri: string; duration: number; programDateTime?: string; discontinuity?: boolean; init?: string }
 export interface BufferSegmentSnapshot extends HlsSegment { sequence: number }
@@ -111,7 +127,8 @@ export interface BufferRoleSnapshot {
 }
 interface Segment extends HlsSegment { sequence: number; commercialBreak?: boolean }
 interface Run {
-  id: number; child?: BufferChild; exited: boolean; finishing: boolean; lastSequence: number
+  id: number; directory: string; targetGeneration?: string; published: boolean
+  child?: BufferChild; exited: boolean; finishing: boolean; lastSequence: number
   poll?: unknown; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
   abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>
   videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; outputContainer?: 'fmp4' | 'ts'
@@ -119,10 +136,11 @@ interface Run {
   readFailure?: () => StreamFailure | undefined
   readCommercialBreak?: () => boolean
   onUrlRotated?: (url: string, generation: string) => void
+  onRunPublished?: BufferInput['onRunPublished']
 }
 interface RoleSession {
   role: Role; generation: string; directory: string; url?: string; resolve: (hlsOnly?: boolean) => Promise<BufferInput>; cancelled: boolean
-  staged: boolean; onState?: (state: BufferState) => void; stagedDiscard?: Promise<void>
+  staged: boolean; onState?: (state: BufferState) => void; onSessionState?: (state: BufferState) => void; stagedDiscard?: Promise<void>
   run?: Run; nextRun: number; nextSequence: number; removedDiscontinuities: number; segments: Segment[]
   discarded: { uri: string; deleteAfter: number }[]; attempts: number; retry?: unknown
   adaptiveHeight?: number; adaptiveAttempts: number; preSegmentAuthFailures: number; hlsOnly: boolean; notice?: BufferNotice
@@ -145,6 +163,7 @@ export class BufferManager {
   private readonly route: BufferRoute
   private readonly roles = new Map<Role, RoleSession>()
   private readonly stagedSessions = new Set<RoleSession>()
+  private readonly pendingRetirements = new Set<Promise<void>>()
   private readonly listeners = new Set<(state: BufferState) => void>()
   private readonly snapshotListeners = new Set<(role: Role, snapshot: BufferRoleSnapshot | null) => void>()
   private readonly kills = new WeakMap<BufferChild, Promise<void>>()
@@ -184,7 +203,7 @@ export class BufferManager {
   }
 
   /** Resolving and buffering continue asynchronously; events report readiness. */
-  async start(role: Role, resolve: (hlsOnly?: boolean) => Promise<BufferInput>): Promise<{ url: string }> {
+  async start(role: Role, resolve: (hlsOnly?: boolean) => Promise<BufferInput>): Promise<{ url: string; generation: string }> {
     assertRole(role)
     if (this.disposed) throw new Error('缓冲管理器已关闭')
     const previous = this.roles.get(role)
@@ -197,7 +216,7 @@ export class BufferManager {
     this.roles.set(role, session)
     this.emit(session, 'starting')
     return await this.transition(role, async () => {
-      if (previous) await this.cleanup(previous)
+      if (previous) await this.cleanup(previous, true)
       if (!this.current(session)) throw new Error('缓冲操作已取消')
       await mkdir(session.directory, { recursive: true, mode: 0o700 })
       if (!this.current(session)) throw new Error('缓冲操作已取消')
@@ -205,7 +224,7 @@ export class BufferManager {
       session.url = url
       await this.publish(session)
       void this.launch(session)
-      return { url }
+      return { url, generation: session.generation }
     }).catch(error => {
       if (this.current(session)) this.fail(session, 'buffer-write-failed')
       throw error
@@ -231,7 +250,7 @@ export class BufferManager {
         if (!this.stagedSessions.has(session) && this.roles.get(role) === session) return
         this.stagedSessions.delete(session)
         this.cancelDetached(session)
-        await this.cleanup(session)
+        await this.cleanup(session, true)
       })()
       return session.stagedDiscard
     }
@@ -252,6 +271,9 @@ export class BufferManager {
       get url() { return session.url ?? candidateUrl },
       commit: async () => await this.transition(role, async () => {
         if (this.disposed || session.cancelled || !this.stagedSessions.has(session)) throw new Error('缓冲操作已取消')
+        // Route swap and active-slot handoff are strictly atomic in memory with no await points:
+        // retiring the previous child/directory runs in the background so transient EBUSY errors
+        // can never roll back or split ownership of the newly committed generation.
         const previous = this.roles.get(role)
         if (previous) this.cancelDetached(previous)
         this.stagedSessions.delete(session)
@@ -263,12 +285,38 @@ export class BufferManager {
         this.notifySnapshot(role, this.snapshot(role))
         const phase: BufferPhase = session.run && this.isReady(session, session.run) ? 'ready' : 'buffering'
         this.emit(session, phase)
-        if (previous) await this.cleanup(previous)
-        if (!this.current(session)) throw new Error('缓冲操作已取消')
-        return { url }
+        if (previous) this.retireInBackground(previous)
+        return { url, generation: session.generation }
       }),
       discard,
     }
+  }
+
+  /** Stop only if `role` is still owned by `generation` (never disrupts a newer stream). */
+  async stopGeneration(role: Role, generation: string): Promise<void> {
+    assertRole(role)
+    const active = this.roles.get(role)
+    const matchedActive = active && active.generation === generation ? active : undefined
+    if (matchedActive) { this.cancel(matchedActive); this.roles.delete(role) }
+    const matchedStaged = [...this.stagedSessions].filter(item => item.role === role && item.generation === generation)
+    for (const item of matchedStaged) {
+      this.stagedSessions.delete(item)
+      this.cancelDetached(item)
+    }
+    if (!matchedActive && matchedStaged.length === 0) return
+    await this.transition(role, async () => {
+      await Promise.all([
+        ...(matchedActive ? [this.cleanup(matchedActive, true)] : []),
+        ...matchedStaged.map(item => this.cleanup(item, true)),
+      ])
+      if (matchedActive && !this.roles.has(role)) this.notify({ role, state: 'stopped', seconds: 0 })
+    })
+  }
+
+  stateOf(role: Role): BufferState | undefined {
+    assertRole(role)
+    const state = this.states.get(role)
+    return state ? { ...state } : undefined
   }
 
   async stop(role: Role): Promise<void> {
@@ -282,8 +330,8 @@ export class BufferManager {
     }
     await this.transition(role, async () => {
       await Promise.all([
-        ...(session ? [this.cleanup(session)] : []),
-        ...staged.map(item => this.cleanup(item)),
+        ...(session ? [this.cleanup(session, true)] : []),
+        ...staged.map(item => this.cleanup(item, true)),
       ])
       // A newer start must keep its own starting state.
       if (!this.roles.has(role)) this.notify({ role, state: 'stopped', seconds: 0 })
@@ -299,9 +347,10 @@ export class BufferManager {
       const remainingStaged = [...this.stagedSessions]
       this.stagedSessions.clear()
       for (const item of remainingStaged) this.cancelDetached(item)
-      await Promise.all(remainingStaged.map(item => this.cleanup(item)))
+      await Promise.all(remainingStaged.map(item => this.cleanup(item, true)))
+      await Promise.allSettled([...this.pendingRetirements])
       this.route.clear()
-      await rm(this.sessionRoot, { recursive: true, force: true })
+      await this.removeDirectorySafe(this.sessionRoot, true)
       this.listeners.clear()
       this.snapshotListeners.clear()
     })()
@@ -366,6 +415,7 @@ export class BufferManager {
       try { session.onState?.(payload) } catch { /* Isolate staged observers. */ }
       return
     }
+    try { session.onSessionState?.(payload) } catch { /* Isolate session state observers. */ }
     this.notify(payload)
   }
   private notify(state: BufferState): void {
@@ -394,7 +444,7 @@ export class BufferManager {
   private async launch(session: RoleSession): Promise<void> {
     if (!this.current(session)) return
     const now = this.clock.now()
-    const run: Run = { id: session.nextRun++, exited: false, finishing: false, lastSequence: -1, lastProgress: now,
+    const run: Run = { id: session.nextRun++, directory: session.directory, published: false, exited: false, finishing: false, lastSequence: -1, lastProgress: now,
       startedAt: now, lastPacketProgress: now, frame: 0, outputTime: -1, hasVideo: false, proxy: false }
     session.run = run
     try {
@@ -406,6 +456,7 @@ export class BufferManager {
         await this.finish(session, run, 'source-resolve-failed'); return
       }
       if (!this.current(session, run)) return
+      if (input.onStateChange) session.onSessionState = input.onStateChange
       session.media = input.network?.media
       session.adaptiveHeight ??= input.fallbackFromHeight
       if (session.adaptiveHeight && !input.adaptive && !session.notice) {
@@ -419,9 +470,23 @@ export class BufferManager {
         run.transport = await (this.options.adaptiveTransport ?? adaptiveTransport)(run.abort.signal)
         if (!this.current(session, run)) { run.transport.close(); return }
       }
-      const useFmp4 = Boolean(session.adaptiveHeight || input.fmp4 || input.audioUrl || input.videoCodec === 'hevc' || input.adaptive)
+      const useFmp4 = Boolean(session.adaptiveHeight || input.fmp4 || input.audioUrl || input.videoCodec === 'hevc' || input.audioCodec === 'eac3' || input.adaptive)
+      const nextContainer: 'fmp4' | 'ts' = useFmp4 ? 'fmp4' : 'ts'
+      if (session.outputContainer !== undefined && session.outputContainer !== nextContainer) {
+        // Isolate cross-container reconnect output in its own generation directory so the active
+        // old URL keeps serving its old-container index.m3u8 until atomic route rotation.
+        const nextGeneration = randomUUID()
+        const nextDirectory = path.join(this.sessionRoot, session.role, nextGeneration)
+        await mkdir(nextDirectory, { recursive: true, mode: 0o700 })
+        if (!this.current(session, run)) {
+          this.retireDirectoryInBackground(nextDirectory)
+          return
+        }
+        run.directory = nextDirectory
+        run.targetGeneration = nextGeneration
+      }
       let args: string[]
-      try { args = buildFfmpegArgs(input, session.directory, run.id, run.transport?.audioInput, Boolean(session.adaptiveHeight || input.fmp4)) } catch (error) {
+      try { args = buildFfmpegArgs(input, run.directory, run.id, run.transport?.audioInput, Boolean(session.adaptiveHeight || input.fmp4)) } catch (error) {
         run.failure = classifyNetworkFailure(error, 'resolve')
         if (input.adaptive) await this.finish(session, run, 'invalid-buffer-input')
         else this.fail(session, 'invalid-buffer-input')
@@ -432,10 +497,11 @@ export class BufferManager {
       run.proxy = Boolean(input.proxyUrl)
       run.videoCodec = input.videoCodec
       run.preSegmentAuthLimit = input.preSegmentAuthLimit
-      run.outputContainer = useFmp4 ? 'fmp4' : 'ts'
+      run.outputContainer = nextContainer
       run.readFailure = input.readFailure
       run.readCommercialBreak = input.readCommercialBreak
       run.onUrlRotated = input.onUrlRotated
+      run.onRunPublished = input.onRunPublished
       const child: BufferChild = (this.options.spawn ?? spawn)(tool, args, {
         shell: false, windowsHide: true, detached: process.platform !== 'win32',
         env: cleanProxyEnvironment(process.env),
@@ -535,7 +601,7 @@ export class BufferManager {
   }
   private async readAndPublish(session: RoleSession, run: Run): Promise<void> {
     if (!this.current(session, run)) return
-    const manifest = path.join(session.directory, `raw_${run.id}.m3u8`)
+    const manifest = path.join(run.directory, `raw_${run.id}.m3u8`)
     let raw: string
     try {
       if ((await stat(manifest)).size > MAX_MANIFEST_BYTES) throw new Error('manifest too large')
@@ -547,8 +613,13 @@ export class BufferManager {
     if (!this.current(session, run)) return
     const parsed = parseHlsSegments(raw)
     const inCommercialBreak = run.readCommercialBreak?.() === true
+    const isolatedRotation = run.directory !== session.directory
     let added = false
     let containerRotated = false
+    const stagedRotationSegments: Segment[] = []
+    let stagedNextSequence = 0
+    let stagedContainer: 'fmp4' | 'ts' | undefined
+
     for (let index = 0; index < parsed.segments.length; index++) {
       const sourceSequence = parsed.sequence + index
       if (sourceSequence <= run.lastSequence) continue
@@ -556,11 +627,19 @@ export class BufferManager {
       if (!segment.uri.startsWith(`segment_${run.id}_`)) throw new Error('unexpected segment generation')
       if (segment.init && segment.init !== `init_${run.id}.mp4`) throw new Error('unexpected init generation')
       // A published EXTINF must refer to a real, nonempty file closed by temp_file.
-      const sealed = await stat(path.join(session.directory, segment.uri))
+      const sealed = await stat(path.join(run.directory, segment.uri))
       if (!sealed.isFile() || sealed.size === 0) throw new Error('empty or missing sealed segment')
       const segmentContainer: 'fmp4' | 'ts' = segment.init || segment.uri.endsWith('.m4s') ? 'fmp4' : 'ts'
+      if (isolatedRotation) {
+        stagedContainer = segmentContainer
+        stagedRotationSegments.push({ ...segment, sequence: stagedNextSequence++, discontinuity: Boolean(segment.discontinuity), ...(inCommercialBreak ? { commercialBreak: true } : {}) })
+        run.lastSequence = sourceSequence
+        added = true
+        containerRotated = true
+        continue
+      }
       if (session.outputContainer !== undefined && session.outputContainer !== segmentContainer) {
-        // Never mix fMP4 (EXT-X-MAP) and MPEG-TS segments inside one HLS playlist generation.
+        // Fallback safety if a run switched container inside the same directory.
         const now = this.clock.now()
         const retiredInits = new Set<string>()
         for (const old of session.segments) {
@@ -588,26 +667,57 @@ export class BufferManager {
       // A genuinely stable run resets the consecutive-failure budget. A brief
       // successful reconnect must not create an endless rapid restart loop.
       if (now - run.firstProgress >= 30_000) { session.attempts = 0; session.adaptiveAttempts = 0 }
-      let seconds = duration(session.segments)
-      while (session.segments.length > 1 && seconds - session.segments[0]!.duration >= this.retention) {
-        const removed = session.segments.shift()!
-        seconds -= removed.duration
-        if (removed.discontinuity) session.removedDiscontinuities++
-        session.discarded.push({ uri: removed.uri, deleteAfter: now + this.deleteGraceMs })
-        if (removed.init && !session.segments.some(item => item.init === removed.init)
-          && !session.discarded.some(item => item.uri === removed.init)) {
-          session.discarded.push({ uri: removed.init, deleteAfter: now + this.deleteGraceMs })
-        }
-      }
-      if (containerRotated && !session.staged) {
-        // Publish the clean container-only manifest BEFORE activating the new generation URL and notifying observers.
-        await this.publish(session, false)
+      const firstPublishOfRun = !run.published
+      if (isolatedRotation && containerRotated && stagedContainer) {
+        // Write the complete new-container manifest inside the isolated generation directory FIRST,
+        // so the old URL continues serving its untouched old-container index.m3u8 until route activation.
+        const nextGeneration = run.targetGeneration ?? randomUUID()
+        await this.writePlaylist(session, run.directory, stagedRotationSegments, stagedNextSequence, 0)
         if (!this.current(session, run)) return
-        session.url = this.route.activate(session.role, session.generation, session.directory)
-        this.notifySnapshot(session.role, this.snapshot(session.role))
-        try { run.onUrlRotated?.(session.url, session.generation) } catch { /* Isolate observers. */ }
+        const previousDirectory = session.directory
+        session.directory = run.directory
+        session.generation = nextGeneration
+        session.outputContainer = stagedContainer
+        session.segments = stagedRotationSegments
+        session.nextSequence = stagedNextSequence
+        session.removedDiscontinuities = 0
+        session.discarded = []
+        run.published = true
+        if (!session.staged) {
+          session.url = this.route.activate(session.role, session.generation, session.directory)
+          this.notifySnapshot(session.role, this.snapshot(session.role))
+          try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
+          try { run.onUrlRotated?.(session.url, session.generation) } catch { /* Isolate observers. */ }
+        }
+        this.retireDirectoryInBackground(previousDirectory)
       } else {
-        await this.publish(session)
+        let seconds = duration(session.segments)
+        while (session.segments.length > 1 && seconds - session.segments[0]!.duration >= this.retention) {
+          const removed = session.segments.shift()!
+          seconds -= removed.duration
+          if (removed.discontinuity) session.removedDiscontinuities++
+          session.discarded.push({ uri: removed.uri, deleteAfter: now + this.deleteGraceMs })
+          if (removed.init && !session.segments.some(item => item.init === removed.init)
+            && !session.discarded.some(item => item.uri === removed.init)) {
+            session.discarded.push({ uri: removed.init, deleteAfter: now + this.deleteGraceMs })
+          }
+        }
+        if (containerRotated && !session.staged) {
+          await this.publish(session, false)
+          if (!this.current(session, run)) return
+          session.url = this.route.activate(session.role, session.generation, session.directory)
+          this.notifySnapshot(session.role, this.snapshot(session.role))
+          run.published = true
+          try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
+          try { run.onUrlRotated?.(session.url, session.generation) } catch { /* Isolate observers. */ }
+        } else {
+          await this.publish(session)
+          if (!this.current(session, run)) return
+          run.published = true
+          if (firstPublishOfRun && !session.staged && session.url) {
+            try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: false }) } catch { /* Isolate observers. */ }
+          }
+        }
       }
       // Fast HTTP sources can exit before the first poll. Publish their sealed
       // video evidence before the existing reconnect path advances the state.
@@ -619,23 +729,28 @@ export class BufferManager {
     session.discarded = session.discarded.filter(item => item.deleteAfter > this.clock.now())
     await Promise.all(discarded.map(item => rm(path.join(session.directory, item.uri), { force: true })))
   }
-  private async publish(session: RoleSession, notify = true): Promise<void> {
+  private async writePlaylist(
+    session: RoleSession,
+    directory: string,
+    segments: readonly Segment[],
+    nextSequence: number,
+    removedDiscontinuities: number,
+  ): Promise<void> {
     if (!this.current(session)) return
-    const target = Math.max(2, ...session.segments.map(segment => Math.ceil(segment.duration)))
-    const lines = ['#EXTM3U', `#EXT-X-VERSION:${session.segments.some(item => item.init) ? 7 : 3}`, `#EXT-X-TARGETDURATION:${target}`, `#EXT-X-MEDIA-SEQUENCE:${session.segments[0]?.sequence ?? session.nextSequence}`, `#EXT-X-DISCONTINUITY-SEQUENCE:${session.removedDiscontinuities}`]
+    const target = Math.max(2, ...segments.map(segment => Math.ceil(segment.duration)))
+    const lines = ['#EXTM3U', `#EXT-X-VERSION:${segments.some(item => item.init) ? 7 : 3}`, `#EXT-X-TARGETDURATION:${target}`, `#EXT-X-MEDIA-SEQUENCE:${segments[0]?.sequence ?? nextSequence}`, `#EXT-X-DISCONTINUITY-SEQUENCE:${removedDiscontinuities}`]
     let init: string | undefined
-    for (const segment of session.segments) {
+    for (const segment of segments) {
       if (segment.discontinuity) lines.push('#EXT-X-DISCONTINUITY')
       if (segment.init && segment.init !== init) { lines.push(`#EXT-X-MAP:URI="${segment.init}"`); init = segment.init }
       if (segment.programDateTime) lines.push(`#EXT-X-PROGRAM-DATE-TIME:${segment.programDateTime}`)
       lines.push(`#EXTINF:${segment.duration.toFixed(6)},`, segment.uri)
     }
-    const temporary = path.join(session.directory, 'index.m3u8.tmp')
+    const temporary = path.join(directory, 'index.m3u8.tmp')
     await writeFile(temporary, `${lines.join('\n')}\n`, { mode: 0o600 })
     for (let attempt = 0; this.current(session); attempt++) {
       try {
-        await rename(temporary, path.join(session.directory, 'index.m3u8'))
-        if (notify && !session.staged) this.notifySnapshot(session.role, this.snapshot(session.role))
+        await rename(temporary, path.join(directory, 'index.m3u8'))
         return
       } catch (error) {
         // Windows playlist readers briefly block replacement. Keep the complete old
@@ -645,6 +760,11 @@ export class BufferManager {
         await new Promise<void>(resolve => setTimeout(resolve, delay))
       }
     }
+  }
+  private async publish(session: RoleSession, notify = true): Promise<void> {
+    if (!this.current(session)) return
+    await this.writePlaylist(session, session.directory, session.segments, session.nextSequence, session.removedDiscontinuities)
+    if (this.current(session) && notify && !session.staged) this.notifySnapshot(session.role, this.snapshot(session.role))
   }
 
   private finish(session: RoleSession, run: Run, reason: string): Promise<void> {
@@ -662,7 +782,10 @@ export class BufferManager {
       await this.refresh(session, run)
       if (run.child && !run.exited) await this.kill(run.child)
       if (!this.current(session, run)) return
-      await rm(path.join(session.directory, `raw_${run.id}.m3u8`), { force: true })
+      await rm(path.join(run.directory, `raw_${run.id}.m3u8`), { force: true })
+      if (run.directory !== session.directory) {
+        this.retireDirectoryInBackground(run.directory)
+      }
     } catch { this.fail(session, 'buffer-write-failed'); return }
     if (!this.current(session, run)) return
     const failure = run.failure ?? classifyNetworkFailure(undefined,
@@ -721,13 +844,45 @@ export class BufferManager {
     void result.catch(() => { this.kills.delete(child) })
     return result
   }
-  private async cleanup(session: RoleSession): Promise<void> {
+  private retireInBackground(session: RoleSession): void {
+    const task = this.cleanup(session, true).catch(() => {})
+    this.pendingRetirements.add(task)
+    void task.finally(() => { this.pendingRetirements.delete(task) })
+  }
+  private retireDirectoryInBackground(directory: string): void {
+    const task = this.removeDirectorySafe(directory, true).catch(() => {})
+    this.pendingRetirements.add(task)
+    void task.finally(() => { this.pendingRetirements.delete(task) })
+  }
+  private async removeDirectorySafe(directory: string, bestEffort: boolean): Promise<void> {
+    const remover = this.options.removeDir ?? ((target: string) => rm(target, { recursive: true, force: true }))
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await remover(directory)
+        return
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code ?? ''
+        const delay = PUBLISH_RETRY_MS[attempt]
+        if (delay !== undefined && ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(code)) {
+          await new Promise<void>(resolve => setTimeout(resolve, delay))
+          continue
+        }
+        if (bestEffort) return
+        throw error
+      }
+    }
+  }
+  private async cleanup(session: RoleSession, bestEffort = false): Promise<void> {
     session.run?.abort?.abort()
     session.run?.transport?.close()
-    if (session.run?.child && !session.run.exited) await this.kill(session.run.child)
+    if (session.run?.child && !session.run.exited) {
+      if (bestEffort) await this.kill(session.run.child).catch(() => {})
+      else await this.kill(session.run.child)
+    }
     await session.run?.finishTask?.catch(() => {})
     await session.run?.refresh?.catch(() => {})
-    await rm(session.directory, { recursive: true, force: true })
+    const directories = [...new Set([session.directory, ...(session.run?.directory ? [session.run.directory] : [])])]
+    await Promise.all(directories.map(dir => this.removeDirectorySafe(dir, bestEffort)))
   }
 }
 
@@ -780,11 +935,14 @@ export function buildFfmpegArgs(input: BufferInput, directory: string, runId: nu
   args.push(...buildInputArgs(input.url, input))
   if (input.audioUrl) args.push(...buildInputArgs(input.audioUrl, input))
   const hevc = input.videoCodec === 'hevc'
-  const useFmp4 = forceFmp4 || dual || hevc
+  const eac3 = input.audioCodec === 'eac3'
+  // hls.js rejects EC-3 (PMT stream type 0x87) inside MPEG-TS, so Dolby E-AC-3 must also
+  // use fMP4 output regardless of whether the video track is AVC or HEVC.
+  const useFmp4 = forceFmp4 || dual || hevc || eac3
   // Only MPEG-TS / unknown ADTS inputs need aac_adtstoasc when muxing into fMP4;
   // fMP4/FLV inputs already carry AudioSpecificConfig, and E-AC-3 is rejected by aac_adtstoasc.
   const adtsToAsc = useFmp4
-    && input.audioCodec !== 'eac3'
+    && !eac3
     && input.inputContainer !== 'fmp4'
     && input.inputContainer !== 'flv'
   args.push(...(dual ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0?', '-map', '0:a:0?']), ...hlsOutput(directory, runId, useFmp4, dual, hevc, adtsToAsc))

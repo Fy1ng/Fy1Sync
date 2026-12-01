@@ -957,10 +957,18 @@ describe('domestic acquisition credential boundaries', () => {
       } } } })
     })
     const h = harness({ fetchImpl })
-    // 1. Reconnect changes stream from 250/avc to 400/hevc -> describe() syncs immediately and no-op reflects 400/hevc!
-    expect(await h.acquisition.resolve('123456', 'bilibili', 'official', '250')).toMatchObject({ ok: true, stream: { quality: '250' } })
+    // 1. Reconnect changes stream from 250/avc to 400/hevc: describe() stays 250 until first segment publishes,
+    // then syncs to 400/hevc so subsequent no-op reflects 400/hevc!
+    const initialRes = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+    expect(initialRes).toMatchObject({ ok: true, stream: { quality: '250' } })
     mode = 'hevc-400'
-    await h.reconnect()
+    const reconnectedInput = await h.reconnect()
+    expect(h.acquisition.describe('official')).toMatchObject({ quality: '250' })
+    reconnectedInput.onRunPublished?.({
+      url: initialRes.ok ? initialRes.stream.url : '',
+      generation: 'generation',
+      containerRotated: false,
+    })
     expect(h.acquisition.describe('official')).toMatchObject({ quality: '400', videoCodec: 'hevc' })
     const noop = await h.acquisition.switchQuality('official', '10000')
     expect(noop).toMatchObject({ ok: true, stream: { quality: '400', videoCodec: 'hevc' } })
@@ -1022,6 +1030,515 @@ describe('domestic acquisition credential boundaries', () => {
     expect(h.acquisition.describe('official')).toBeNull()
     expect(h.buffer.stop).toHaveBeenCalledWith('official')
     h.acquisition.dispose()
+  })
+
+  it('never lets an overlapping stale switchQuality commit or concurrent stop() kill a newer active stream', async () => {
+    // Scenario 1: A is playing, B is suspended inside staged.commit(), C arrives and commits cleanly ->
+    // B must NOT release C's activeSlot or call global buffer.stop(role)!
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-abc-overlap-'))
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4301, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        const segment = `segment_${run}_000000000.ts`
+        await writeFile(path.join(directory, segment), 'video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const realManager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 20, backoffMs: [20], maxReconnects: 1, deleteGraceMs: 0,
+    })
+    let releaseBCommit!: () => void
+    let bCommitEntered!: () => void
+    const bCommitEnteredPromise = new Promise<void>(resolve => { bCommitEntered = resolve })
+    let stageCall = 0
+    const wrappedBuffer = {
+      start: realManager.start.bind(realManager),
+      stop: vi.fn(realManager.stop.bind(realManager)),
+      stopGeneration: vi.fn(realManager.stopGeneration.bind(realManager)),
+      stateOf: realManager.stateOf.bind(realManager),
+      subscribe: realManager.subscribe.bind(realManager),
+      stage: async (role: Parameters<BufferManager['stage']>[0], resolve: Parameters<BufferManager['stage']>[1], onState?: Parameters<BufferManager['stage']>[2]) => {
+        const idx = ++stageCall
+        const staged = await realManager.stage(role, resolve, onState)
+        if (idx === 1) {
+          return {
+            get generation() { return staged.generation },
+            get url() { return staged.url },
+            commit: async () => {
+              const res = await staged.commit()
+              bCommitEntered()
+              await new Promise<void>(r => { releaseBCommit = r })
+              return res
+            },
+            discard: staged.discard,
+          }
+        }
+        return staged
+      },
+    }
+    const fetchImpl = async (input: string | URL | Request) => {
+      const qn = Number(new URL(String(input)).searchParams.get('qn') ?? '250')
+      return Response.json({
+        code: 0,
+        data: {
+          live_status: 1,
+          playurl_info: {
+            playurl: {
+              g_qn_desc: [{ qn: 10000, desc: '原画' }, { qn: 400, desc: '蓝光' }, { qn: 250, desc: '超清' }],
+              stream: [{
+                protocol_name: 'http_hls',
+                format: [{
+                  format_name: 'ts',
+                  codec: [{
+                    codec_name: 'avc', current_qn: qn, accept_qn: [250, 400, 10000],
+                    base_url: `/q-${qn}.m3u8`, url_info: [{ host: 'https://cdn.bilivideo.com' }],
+                  }],
+                }],
+              }],
+            },
+          },
+        },
+      })
+    }
+    const h = harness({ fetchImpl, buffer: wrappedBuffer })
+    try {
+      const a = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(a).toMatchObject({ ok: true, stream: { quality: '250' } })
+      const bPromise = h.acquisition.switchQuality('official', '400')
+      await bCommitEnteredPromise
+      // While B is paused right after staged.commit(), C starts and commits 10000!
+      const cPromise = h.acquisition.switchQuality('official', '10000')
+      const cRes = await cPromise
+      expect(cRes).toMatchObject({ ok: true, stream: { quality: '10000' } })
+      releaseBCommit()
+      const bRes = await bPromise
+      expect(bRes.ok).toBe(false)
+      // C MUST stay alive, described, and servable (200)!
+      const liveC = h.acquisition.describe('official')
+      expect(liveC).toMatchObject({ quality: '10000', url: cRes.ok ? cRes.stream.url : '' })
+      expect((await realManager.handle(new Request(liveC!.url))).status).toBe(200)
+      expect(wrappedBuffer.stop).not.toHaveBeenCalled()
+
+      // Scenario 2: Concurrent stop() awaiting candidate discard while a new resolve() starts & succeeds.
+      let releaseDiscard!: () => void
+      let discardEntered!: () => void
+      const discardEnteredPromise = new Promise<void>(resolve => { discardEntered = resolve })
+      let holdNextStage = true
+      const origStage = wrappedBuffer.stage
+      wrappedBuffer.stage = async (role, resolve, onState) => {
+        const staged = await origStage(role, resolve, onState)
+        if (!holdNextStage) return staged
+        holdNextStage = false
+        let discardPromise: Promise<void> | undefined
+        return {
+          get generation() { return staged.generation },
+          get url() { return staged.url },
+          commit: staged.commit,
+          discard: () => {
+            discardPromise ??= (async () => {
+              discardEntered()
+              await new Promise<void>(r => { releaseDiscard = r })
+              await staged.discard()
+            })()
+            return discardPromise
+          },
+        }
+      }
+      // Keep candidate staging unready so stop() catches it mid-discard.
+      const pauseSpawn = spawn.getMockImplementation()!
+      spawn.mockImplementationOnce((_file: string, _args: string[]) => Object.assign(new EventEmitter(), {
+        pid: 4302, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(function (this: EventEmitter) { this.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough })
+      const pendingSwitch = h.acquisition.switchQuality('official', '400')
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(4))
+      const stopPromise = h.acquisition.stop('official')
+      await discardEnteredPromise
+      // Restore normal fast spawn and start a brand-new resolve() while old stop() is mid-discard!
+      spawn.mockImplementation(pauseSpawn)
+      const fresh = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(fresh).toMatchObject({ ok: true, stream: { quality: '250' } })
+      releaseDiscard()
+      await stopPromise
+      await pendingSwitch
+      // New stream from fresh resolve() MUST remain active and servable!
+      const survived = h.acquisition.describe('official')
+      expect(survived).toMatchObject({ quality: '250', url: fresh.ok ? fresh.stream.url : '' })
+      expect((await realManager.handle(new Request(survived!.url))).status).toBe(200)
+    } finally {
+      h.acquisition.dispose()
+      await realManager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps committed stream alive and describe() aligned when old buffer directory cleanup throws EBUSY', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-ebusy-commit-'))
+    let blockedDir: string | undefined
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4310, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      if (!blockedDir) blockedDir = directory
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        const segment = `segment_${run}_000000000.ts`
+        await writeFile(path.join(directory, segment), 'video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 20, backoffMs: [20], maxReconnects: 1, deleteGraceMs: 0,
+      removeDir: async (target) => {
+        if (blockedDir && path.resolve(target) === path.resolve(blockedDir)) {
+          throw Object.assign(new Error('resource busy'), { code: 'EBUSY' })
+        }
+        await rm(target, { recursive: true, force: true })
+      },
+    })
+    const fetchImpl = async (input: string | URL | Request) => {
+      const qn = Number(new URL(String(input)).searchParams.get('qn') ?? '250')
+      return Response.json({
+        code: 0,
+        data: {
+          live_status: 1,
+          playurl_info: {
+            playurl: {
+              g_qn_desc: [{ qn: 400, desc: '蓝光' }, { qn: 250, desc: '超清' }],
+              stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'ts', codec: [{ codec_name: 'avc', current_qn: qn, accept_qn: [250, 400], base_url: `/q-${qn}.m3u8`, url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }],
+            },
+          },
+        },
+      })
+    }
+    const h = harness({ fetchImpl, buffer: manager })
+    try {
+      const initial = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(initial.ok).toBe(true)
+      const oldUrl = initial.ok ? initial.stream.url : ''
+      const switched = await h.acquisition.switchQuality('official', '400')
+      expect(switched).toMatchObject({ ok: true, stream: { quality: '400' } })
+      const newUrl = switched.ok ? switched.stream.url : ''
+      expect(newUrl).not.toBe(oldUrl)
+      expect(h.acquisition.describe('official')).toMatchObject({ url: newUrl, quality: '400' })
+      expect((await manager.handle(new Request(newUrl))).status).toBe(200)
+      expect((await manager.handle(new Request(oldUrl))).status).toBe(404)
+      blockedDir = undefined
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('defers reconnect metadata sync until first sealed segment and pushes updates for both same-container and cross-container reconnects', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-reconnect-sync-'))
+    const children: Array<{ child: BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }; manifest: string; run: string; fmp4: boolean }> = []
+    const seal = async (index: number) => {
+      const entry = children[index]!
+      const directory = path.dirname(entry.manifest)
+      if (entry.fmp4) {
+        await writeFile(path.join(directory, `init_${entry.run}.mp4`), 'init-bytes')
+        await writeFile(path.join(directory, `segment_${entry.run}_000000000.m4s`), 'm4s-bytes')
+        await writeFile(entry.manifest, `#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI="init_${entry.run}.mp4"\n#EXTINF:4,\nsegment_${entry.run}_000000000.m4s\n`)
+      } else {
+        await writeFile(path.join(directory, `segment_${entry.run}_000000000.ts`), 'ts-bytes')
+        await writeFile(entry.manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\nsegment_${entry.run}_000000000.ts\n`)
+      }
+      entry.child.stdout.write('frame=60\nout_time_us=4000000\n')
+    }
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4320 + children.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      const fmp4 = args.includes('fmp4')
+      const idx = children.length
+      children.push({ child, manifest, run, fmp4 })
+      if (idx === 0) void setImmediate(() => { void seal(0) })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 20, backoffMs: [10], maxReconnects: 5, deleteGraceMs: 0,
+    })
+    let step = 0
+    const fetchImpl = async () => {
+      step++
+      // Step 1: HEVC fMP4 10000; Step 2: HEVC fMP4 400 (same container); Step 3: AVC TS 250 (cross container)
+      const codec = step === 1
+        ? { codec_name: 'hevc', current_qn: 10000, accept_qn: [250, 400, 10000], base_url: '/10000.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] }
+        : step === 2
+          ? { codec_name: 'hevc', current_qn: 400, accept_qn: [250, 400, 10000], base_url: '/400.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] }
+          : { codec_name: 'avc', current_qn: 250, accept_qn: [250, 400, 10000], base_url: '/250.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] }
+      const formatName = step <= 2 ? 'fmp4' : 'ts'
+      return Response.json({
+        code: 0,
+        data: { live_status: 1, playurl_info: { playurl: { stream: [{ protocol_name: 'http_hls', format: [{ format_name: formatName, codec: [codec] }] }] } } },
+      })
+    }
+    const h = harness({ fetchImpl, buffer: manager })
+    const events: BufferState[] = []
+    const unsub = h.acquisition.subscribe(s => { if (s.role === 'official') events.push(s) })
+    try {
+      const initial = await h.acquisition.resolve('123456', 'bilibili', 'official', '10000')
+      expect(initial).toMatchObject({ ok: true, stream: { quality: '10000', videoCodec: 'hevc' } })
+      const gen1 = initial.ok ? initial.stream.bufferGeneration : 0
+      const url1 = initial.ok ? initial.stream.url : ''
+
+      // Same-container reconnect (HEVC fMP4 10000 -> HEVC fMP4 400): BEFORE sealing segment, describe() must STILL be 10000!
+      children[0]!.child.emit('close', 1)
+      await vi.waitFor(() => expect(children).toHaveLength(2))
+      expect(h.acquisition.describe('official')).toMatchObject({ quality: '10000', url: url1, bufferGeneration: gen1 })
+
+      // Seal segment on run 1 -> describe() AND subscribed BufferState.stream sync to quality '400' WITHOUT rotating URL/generation!
+      await seal(1)
+      await vi.waitFor(() => expect(h.acquisition.describe('official')).toMatchObject({ quality: '400', videoCodec: 'hevc', url: url1, bufferGeneration: gen1 }))
+      await vi.waitFor(() => expect(events.some(e => e.stream?.quality === '400' && e.url === url1)).toBe(true))
+
+      // Cross-container reconnect (HEVC fMP4 400 -> AVC TS 250): BEFORE sealing, describe() stays 400 at url1.
+      children[1]!.child.emit('close', 1)
+      await vi.waitFor(() => expect(children).toHaveLength(3))
+      expect(h.acquisition.describe('official')).toMatchObject({ quality: '400', url: url1, bufferGeneration: gen1 })
+
+      // Seal TS segment -> rotates URL, bumps bufferGeneration, clears videoCodec, pushes complete metadata!
+      await seal(2)
+      await vi.waitFor(() => expect(h.acquisition.describe('official')?.quality).toBe('250'))
+      const rotatedDesc = h.acquisition.describe('official')!
+      expect(rotatedDesc.url).not.toBe(url1)
+      expect(rotatedDesc.bufferGeneration).toBeGreaterThan(gen1!)
+      expect(rotatedDesc.videoCodec).toBeUndefined()
+      await vi.waitFor(() => expect(events.some(e => e.url === rotatedDesc.url && e.stream?.quality === '250' && e.stream?.videoCodec === undefined && e.stream?.bufferGeneration === rotatedDesc.bufferGeneration)).toBe(true))
+    } finally {
+      unsub()
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('never reports a failed or stopped active buffer as preserved or restored during switchQuality', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-dead-active-'))
+    let childCount = 0
+    let failInitialChild: (BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }) | undefined
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const idx = ++childCount
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4330 + idx, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      if (idx === 1) {
+        failInitialChild = child
+        setImmediate(async () => {
+          const segment = `segment_${run}_000000000.ts`
+          await writeFile(path.join(directory, segment), 'video-bytes')
+          await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+          child.stdout.write('frame=60\nout_time_us=4000000\n')
+        })
+      } else {
+        // Reconnect / candidate fails with HTTP 403
+        setImmediate(() => {
+          child.stderr.write('Server returned 403 Forbidden (access denied)\n')
+          child.emit('close', 1)
+        })
+      }
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 20, backoffMs: [10], maxReconnects: 0, deleteGraceMs: 0,
+    })
+    const fetchImpl = async () => Response.json({
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 10000, desc: '原画' }, { qn: 250, desc: '超清' }],
+            stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'ts', codec: [{ codec_name: 'avc', current_qn: 250, accept_qn: [250, 10000], base_url: '/250.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }],
+          },
+        },
+      },
+    })
+    const h = harness({ fetchImpl, buffer: manager })
+    try {
+      const first = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(first.ok).toBe(true)
+      // Kill active buffer so it exhausts reconnects (maxReconnects=0) and enters 'failed'.
+      failInitialChild!.emit('close', 1)
+      await vi.waitFor(() => expect(manager.stateOf('official')?.state).toBe('failed'))
+
+      // Switching 250 -> 10000 (which upstream downgrades to 250) MUST NOT preserve the failed buffer!
+      const switched = await h.acquisition.switchQuality('official', '10000')
+      expect(switched.ok).toBe(false)
+      expect(JSON.stringify(switched)).not.toContain('已恢复原清晰度')
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('bounds Bilibili codec fallback parse calls on 40-tier page-403 menus and strictly downgrades without jumping up to 400 HEVC', async () => {
+    // 1. 40-tier menu where fallback resolve hits page HTTP 403 -> aborts immediately (never 41 calls!).
+    const fortyTiers = Array.from({ length: 40 }, (_, i) => ({ qn: (40 - i) * 100, desc: `档位${40 - i}` }))
+    let callCount = 0
+    const hPage403 = harness({
+      fetchImpl: async () => {
+        callCount++
+        if (callCount === 1) {
+          return Response.json({
+            code: 0,
+            data: {
+              live_status: 1,
+              playurl_info: {
+                playurl: {
+                  g_qn_desc: fortyTiers,
+                  stream: [{ protocol_name: 'http_stream', format: [{ format_name: 'flv', codec: [{ codec_name: 'hevc', current_qn: 4000, accept_qn: fortyTiers.map(t => t.qn), base_url: '/bad.flv', url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }],
+                },
+              },
+            },
+          })
+        }
+        return new Response('WAF blocked', { status: 403 })
+      },
+    })
+    hPage403.buffer.start.mockImplementationOnce(async (role, prepare) => {
+      await prepare()
+      hPage403.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'playback-not-ready', code: 'media-codec-unsupported', message: 'unsupported' } })
+      return { url: 'app://app/buffer/session/official/fail/index.m3u8' }
+    })
+    const res403 = await hPage403.acquisition.resolve('123456', 'bilibili', 'official', '4000')
+    expect(res403).toMatchObject({ ok: false, failure: { status: 403, source: 'page' } })
+    expect(callCount).toBe(2)
+    hPage403.acquisition.dispose()
+
+    // 2. Failed 250 codec fallback MUST step down to 150 AVC, NEVER jump upward to 400 HEVC!
+    const requestedQns: string[] = []
+    const hDown = harness({
+      fetchImpl: async (input: string | URL | Request) => {
+        const qn = new URL(String(input)).searchParams.get('qn') ?? ''
+        requestedQns.push(qn)
+        if (qn === '250') {
+          return Response.json({
+            code: 0,
+            data: {
+              live_status: 1,
+              playurl_info: {
+                playurl: {
+                  g_qn_desc: [{ qn: 400, desc: '蓝光' }, { qn: 250, desc: '超清' }, { qn: 150, desc: '高清' }],
+                  stream: [{
+                    protocol_name: 'http_stream',
+                    format: [{
+                      format_name: 'flv',
+                      codec: [
+                        { codec_name: 'hevc', current_qn: 400, accept_qn: [150, 250, 400], base_url: '/400-hevc.flv', url_info: [{ host: 'https://cdn.bilivideo.com' }] },
+                        { codec_name: 'avc', current_qn: 250, accept_qn: [150, 250], base_url: '/250-avc.flv', url_info: [{ host: 'https://cdn.bilivideo.com' }] },
+                      ],
+                    }],
+                  }],
+                },
+              },
+            },
+          })
+        }
+        return Response.json({
+          code: 0,
+          data: {
+            live_status: 1,
+            playurl_info: {
+              playurl: {
+                g_qn_desc: [{ qn: 400, desc: '蓝光' }, { qn: 250, desc: '超清' }, { qn: 150, desc: '高清' }],
+                stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'ts', codec: [{ codec_name: 'avc', current_qn: 150, accept_qn: [150, 250, 400], base_url: '/150-avc.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }],
+              },
+            },
+          },
+        })
+      },
+    })
+    hDown.buffer.start.mockImplementationOnce(async (role, prepare) => {
+      await prepare()
+      hDown.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'playback-not-ready', code: 'media-codec-unsupported', message: 'unsupported' } })
+      return { url: 'app://app/buffer/session/official/fail-250/index.m3u8' }
+    })
+    const resDown = await hDown.acquisition.resolve('123456', 'bilibili', 'official', '250')
+    expect(resDown).toMatchObject({ ok: true, stream: { quality: '150' } })
+    expect(requestedQns).not.toContain('400')
+    expect(requestedQns).toContain('150')
+    hDown.acquisition.dispose()
+  })
+
+  it('rotates Huya pre-segment CDNs cleanly past an unsignable line A and 403 lines B/C to succeed on D on the same tier', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-huya-abcd-'))
+    const fourLinesPage = huyaPage().replace(/"gameStreamInfoList": \[[^\]]*\]/, `"gameStreamInfoList": ${JSON.stringify([
+      { sCdnType: 'BAD', iWebPriorityRate: 400, sStreamName: 'example-stream', sFlvUrl: 'http://cdn-a.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: 'invalid' },
+      { sCdnType: 'TX', iWebPriorityRate: 300, sStreamName: 'example-stream', sFlvUrl: 'http://cdn-b.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: 'wsTime=6ad3bc50&fm=Zml4dHVyZV9zdHJlYW0%3D&ctype=huya_live&t=100&fs=bgct' },
+      { sCdnType: 'AL', iWebPriorityRate: 200, sStreamName: 'example-stream', sFlvUrl: 'http://cdn-c.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: 'wsTime=6ad3bc50&fm=Zml4dHVyZV9zdHJlYW0%3D&ctype=huya_live&t=100&fs=bgct' },
+      { sCdnType: 'WS', iWebPriorityRate: 100, sStreamName: 'example-stream', sFlvUrl: 'http://cdn-d.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: 'wsTime=6ad3bc50&fm=Zml4dHVyZV9zdHJlYW0%3D&ctype=huya_live&t=100&fs=bgct' },
+    ])}`)
+    const triedHosts: string[] = []
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const inputUrl = args[args.indexOf('-i') + 1]!
+      const host = new URL(inputUrl).hostname
+      triedHosts.push(host)
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4350 + triedHosts.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        if (host !== 'cdn-d.flv.huya.com') {
+          child.stderr.write('Server returned 403 Forbidden (access denied)\n')
+          child.emit('close', 1)
+          return
+        }
+        const segment = `segment_${run}_000000000.ts`
+        await writeFile(path.join(directory, segment), 'video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 20, backoffMs: [10], maxReconnects: 5, deleteGraceMs: 0,
+    })
+    const h = harness({
+      fetchImpl: async (input: string | URL | Request) => String(input) === 'https://wup.huya.com/'
+        ? new Response(new Uint8Array([0, 1, 2])) : new Response(fourLinesPage),
+      buffer: manager,
+    })
+    try {
+      const result = await h.acquisition.resolve('123456', 'huya', 'official')
+      expect(result).toMatchObject({ ok: true, stream: { quality: '0', notes: [] } })
+      expect(triedHosts).toEqual(['cdn-b.flv.huya.com', 'cdn-c.flv.huya.com', 'cdn-d.flv.huya.com'])
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
   })
 
   it.each(['bilibili', 'huya'] as const)('uses anonymous %s metadata when logout invalidates the cookie read', async platform => {

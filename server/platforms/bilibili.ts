@@ -183,22 +183,44 @@ export async function resolveBilibili(
   ])].sort((a, b) => b - a)
 
   const avcQns = new Set<number>()
+  const deliveredAvcQns = new Set<number>()
+  const deliveredNonDolbyAvcQns = new Set<number>()
+  const deliveredHevcQns = new Set<number>()
   const hevcHdrQns = new Set<number>()
-  const aacQns = new Set<number>()
+  const acceptAacQns = new Set<number>()
+  const acceptEac3Qns = new Set<number>()
+  const deliveredAacQns = new Set<number>()
+  const deliveredEac3Qns = new Set<number>()
+  const deliveredQns = new Set<number>()
   for (const candidate of allRenditions) {
     const { codec } = candidate
-    if (!candidate.audioCodec) {
-      for (const qn of codec.accept_qn ?? []) if (validQn(qn)) aacQns.add(qn)
-      if (validQn(codec.current_qn)) aacQns.add(codec.current_qn)
+    const acceptList = codec.accept_qn?.filter(validQn) ?? []
+    const deliveredQn = validQn(codec.current_qn) ? codec.current_qn : undefined
+    if (deliveredQn !== undefined) deliveredQns.add(deliveredQn)
+    if (candidate.audioCodec === 'eac3') {
+      for (const qn of acceptList) acceptEac3Qns.add(qn)
+      if (deliveredQn !== undefined) deliveredEac3Qns.add(deliveredQn)
+    } else {
+      for (const qn of acceptList) acceptAacQns.add(qn)
+      if (deliveredQn !== undefined) deliveredAacQns.add(deliveredQn)
     }
     if (codec.codec_name === 'avc') {
-      for (const qn of codec.accept_qn ?? []) if (validQn(qn)) avcQns.add(qn)
-      if (validQn(codec.current_qn)) avcQns.add(codec.current_qn)
+      for (const qn of acceptList) avcQns.add(qn)
+      if (deliveredQn !== undefined) {
+        avcQns.add(deliveredQn)
+        deliveredAvcQns.add(deliveredQn)
+        if (!candidate.audioCodec) deliveredNonDolbyAvcQns.add(deliveredQn)
+      }
     } else if (codec.codec_name === 'hevc') {
+      if (deliveredQn !== undefined) deliveredHevcQns.add(deliveredQn)
       if (validQn(codec.hdr_qn)) hevcHdrQns.add(codec.hdr_qn)
-      if ((codec.hdr_type ?? 0) > 0 && validQn(codec.current_qn)) hevcHdrQns.add(codec.current_qn)
+      if ((codec.hdr_type ?? 0) > 0 && deliveredQn !== undefined) hevcHdrQns.add(deliveredQn)
     }
   }
+  const maxDelivered = deliveredQns.size ? Math.max(...deliveredQns) : current
+  const maxDeliveredAvc = deliveredNonDolbyAvcQns.size
+    ? Math.max(...deliveredNonDolbyAvcQns)
+    : (deliveredAvcQns.size ? Math.max(...deliveredAvcQns) : undefined)
 
   const authenticated = hasBilibiliAuthCookie(cookie)
   const notes: string[] = []
@@ -211,11 +233,19 @@ export async function resolveBilibili(
   }
 
   const qualities: QualityOption[] | undefined = available.length ? available.map((qn) => {
-    const isHevc = !avcQns.has(qn) || (qn === current && selectedHevc)
+    const isHevc = !avcQns.has(qn)
+      || (qn === current && selectedHevc)
+      || (deliveredHevcQns.has(qn) && !deliveredAvcQns.has(qn) && (maxDeliveredAvc === undefined || qn > maxDeliveredAvc))
     const isHdr = isHevc && (hevcHdrQns.has(qn) || (qn === current && (selected.codec.hdr_type ?? 0) > 0))
-    const isEac3 = qn === current && selected.audioCodec === 'eac3' && !aacQns.has(qn)
-    // Only mark higher tiers as login-gated when the server genuinely downgraded a higher request.
-    const requiresLogin = !authenticated && current !== undefined && current < requested && qn > current
+    const isEac3 = (deliveredEac3Qns.has(qn) && !deliveredAacQns.has(qn))
+      || (acceptEac3Qns.has(qn) && !acceptAacQns.has(qn))
+    // Only mark tiers strictly above every playable delivered rendition as login-gated when the
+    // server genuinely downgraded an anonymous request; never disable a tier with a delivered URL.
+    const requiresLogin = !authenticated
+      && maxDelivered !== undefined
+      && maxDelivered < requested
+      && qn > maxDelivered
+      && !deliveredQns.has(qn)
     return {
       id: String(qn),
       label: label(qn),

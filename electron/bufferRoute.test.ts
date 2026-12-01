@@ -136,5 +136,11 @@ describe('active buffer capability route', () => {
     await symlink(outside, symlinkGen, process.platform === 'win32' ? 'junction' : 'dir')
     const blockedUrl = f.route.activate('official', 'gen-token-3', symlinkGen)
     expect((await f.route.handle(new Request(blockedUrl))).status).toBe(403)
+
+    // Replacing a previously verified generation directory with a junction/symlink must be rejected immediately.
+    await rm(nestedDir, { recursive: true, force: true })
+    await symlink(outside, nestedDir, process.platform === 'win32' ? 'junction' : 'dir')
+    const rechecked = f.route.activate('official', 'gen-token-2', nestedDir)
+    expect((await f.route.handle(new Request(rechecked))).status).toBe(403)
   })
 })

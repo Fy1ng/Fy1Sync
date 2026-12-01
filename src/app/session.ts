@@ -268,6 +268,8 @@ export class Session {
   private noticeList: Notice[] = []
   private bufferStates: Record<SourceRole, BufferState | null> = { official: null, commentary: null }
   private qualityBusy: Record<SourceRole, boolean> = { official: false, commentary: false }
+  private qualityOp: Record<SourceRole, number> = { official: 0, commentary: 0 }
+  private hevcRecoveryAbort: Record<SourceRole, AbortController | null> = { official: null, commentary: null }
   private sourceGeneration: Record<SourceRole, number> = { official: 0, commentary: 0 }
   private offsetBoundary = 0
   private offsetDrain: Promise<void> | null = null
@@ -402,12 +404,44 @@ export class Session {
         this.recordProxyInstability(state.role)
       }
       const currentDesc = this.engine.getState()[state.role].descriptor
-      const rotatedBufferUrl = state.url && state.url.includes('/buffer/')
-        && currentDesc?.kind === 'hls' && currentDesc.url.includes('/buffer/')
-        && currentDesc.url !== state.url
-        && !this.qualityBusy[state.role] && !this.changingSources.has(state.role)
+      const meta = state.stream
+      const isLocalBuffer = Boolean(currentDesc?.url.includes('/buffer/'))
+      const busyOrChanging = this.qualityBusy[state.role] || this.changingSources.has(state.role)
+      const rotatedBufferUrl = Boolean(
+        state.url && state.url.includes('/buffer/')
+        && isLocalBuffer && currentDesc && currentDesc.url !== state.url
+        && !busyOrChanging,
+      )
+      const metadataChanged = Boolean(
+        meta && isLocalBuffer && currentDesc && !busyOrChanging && (
+          meta.quality !== currentDesc.sourceQuality
+          || meta.videoCodec !== currentDesc.videoCodec
+          || meta.audioCodec !== currentDesc.audioCodec
+          || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== currentDesc.bufferGeneration)
+          || (meta.qualities !== undefined && JSON.stringify(meta.qualities) !== JSON.stringify(currentDesc.sourceQualities))
+        ),
+      )
       if (rotatedBufferUrl && currentDesc && state.url) {
-        void this.reviveLocalBuffer(state.role, { ...currentDesc, url: state.url })
+        const nextDesc: MediaDescriptor = {
+          ...currentDesc,
+          url: state.url,
+          ...(meta ? {
+            sourceQuality: meta.quality,
+            videoCodec: meta.videoCodec,
+            audioCodec: meta.audioCodec,
+            ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
+            ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+          } : {}),
+        }
+        void this.reviveLocalBuffer(state.role, nextDesc)
+      } else if (metadataChanged && meta) {
+        this.engine.patchDescriptor(state.role, {
+          sourceQuality: meta.quality,
+          videoCodec: meta.videoCodec,
+          audioCodec: meta.audioCodec,
+          ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
+          ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+        })
       } else if (state.state === 'ready' && this.pendingCodecFallbackRemount.delete(state.role)) {
         const descriptor = this.sourceDescriptor(state.role)
         if (descriptor) void this.reviveLocalBuffer(state.role, descriptor)
@@ -952,9 +986,16 @@ export class Session {
     return actual ? { ...descriptor, sourceQuality: actual.id } : descriptor
   }
 
+  private cancelHevcRecovery(role: SourceRole): void {
+    this.hevcRecoveryAbort[role]?.abort()
+    this.hevcRecoveryAbort[role] = null
+  }
+
   beginSourceChange(role: SourceRole): number {
     this.cancelLiveCatchup()
     this.invalidateAutomaticWork(role)
+    this.cancelHevcRecovery(role)
+    ++this.qualityOp[role]
     this.changingSources.add(role)
     this.disconnectAutoDanmakuForChange(role)
     return ++this.sourceGeneration[role]
@@ -967,10 +1008,18 @@ export class Session {
   }
   sourceRevision(role: SourceRole): number { return this.sourceGeneration[role] }
 
-  async loadSource(role: SourceRole, descriptor: MediaDescriptor, options?: { skipHevcRecovery?: boolean }): Promise<void> {
+  async loadSource(
+    role: SourceRole,
+    descriptor: MediaDescriptor,
+    options?: { skipHevcRecovery?: boolean; preserveQualityOp?: boolean },
+  ): Promise<void> {
     this.cancelLiveCatchup()
     this.invalidateOffsetRequests()
     this.invalidateAutomaticWork(role)
+    if (!options?.preserveQualityOp) {
+      this.cancelHevcRecovery(role)
+      ++this.qualityOp[role]
+    }
     const generation = ++this.sourceGeneration[role]
     this.changingSources.add(role)
     this.disconnectAutoDanmakuForChange(role)
@@ -1001,7 +1050,7 @@ export class Session {
         && isHevcRendition(descriptor.videoCodec, descriptor.sourceQuality, descriptor.sourceQualities)
         && (descriptor.sourceQualities?.length ?? 0) > 1
       if (verifyInitialHevc) {
-        void this.verifyInitialHevc(role, generation, descriptor)
+        void this.verifyInitialHevc(role, generation, this.qualityOp[role], descriptor)
       } else {
         this.watchPicture(role, generation)
       }
@@ -1010,80 +1059,111 @@ export class Session {
     } finally { this.endSourceChange(role, generation) }
   }
 
-  private async verifyInitialHevc(role: SourceRole, initialGeneration: number, initialDescriptor: MediaDescriptor): Promise<void> {
+  private async verifyInitialHevc(
+    role: SourceRole,
+    initialGeneration: number,
+    opId: number,
+    initialDescriptor: MediaDescriptor,
+  ): Promise<void> {
     const platformLabel = initialDescriptor.platform === 'huya' ? '虎牙' : '哔哩哔哩'
     const failedIds = new Set<string>()
     let activeGen = initialGeneration
     let activeDesc = initialDescriptor
     let firstFailedLabel: string | undefined
-    const stillCurrent = () => !this.disposed && !this.qualityBusy[role]
+    let switchesMade = 0
+    const stillCurrent = () => !this.disposed
+      && this.qualityOp[role] === opId
       && this.sourceGeneration[role] === activeGen
-      && this.engine.getState()[role].descriptor === activeDesc
+      && this.engine.getState()[role].descriptor !== null
 
-    for (let attempt = 0; attempt < MAX_HEVC_RECOVERY_ATTEMPTS; attempt++) {
+    for (;;) {
       if (!stillCurrent()) return
       if (!isHevcRendition(activeDesc.videoCodec, activeDesc.sourceQuality, activeDesc.sourceQualities)) return
       const activeOption = activeDesc.sourceQualities?.find(option => option.id === activeDesc.sourceQuality)
         ?? { id: activeDesc.sourceQuality ?? '', label: qualityDisplayLabel(activeDesc.sourceQualities, activeDesc.sourceQuality), videoCodec: 'hevc' as const }
       const video = this.engine.element(role)
-      const picture = await waitForHevcPicture(video, activeOption)
+      const controller = new AbortController()
+      this.hevcRecoveryAbort[role] = controller
+      const picture = await waitForHevcPicture(video, activeOption, controller.signal)
+      if (this.hevcRecoveryAbort[role] === controller) this.hevcRecoveryAbort[role] = null
       if (!stillCurrent()) return
-      if (picture) return
+      if (picture) {
+        if (firstFailedLabel) {
+          const actualLabel = qualityDisplayLabel(activeDesc.sourceQualities, activeDesc.sourceQuality)
+          this.notice('warn', `${platformLabel} ${firstFailedLabel} 未正常出画，已自动切换为 ${actualLabel}`)
+        }
+        return
+      }
 
       if (activeDesc.sourceQuality) failedIds.add(activeDesc.sourceQuality)
       firstFailedLabel ??= activeOption.label
+      // Budget limits initiating ANOTHER switch — never skips verifying the currently mounted candidate.
+      if (switchesMade >= MAX_HEVC_RECOVERY_ATTEMPTS) {
+        this.notice('warn', `${platformLabel}所选画质未正常出画，请切换清晰度或重新载入`)
+        return
+      }
+
       let activeQualities = activeDesc.sourceQualities ?? []
       let mounted = false
-      while (attempt < MAX_HEVC_RECOVERY_ATTEMPTS) {
-        const nextTarget = pickHevcFallbackQuality(activeQualities, failedIds)
-        if (!nextTarget) break
-        const switched = await apiClient.switchQuality(role, nextTarget)
-        if (!stillCurrent()) return
-        if (!switched.ok || !switched.value.ok) {
-          failedIds.add(nextTarget)
-          attempt++
-          continue
+      if (this.qualityBusy[role]) return
+      this.qualityBusy = { ...this.qualityBusy, [role]: true }
+      this.notify()
+      try {
+        while (switchesMade < MAX_HEVC_RECOVERY_ATTEMPTS) {
+          const nextTarget = pickHevcFallbackQuality(activeQualities, failedIds)
+          if (!nextTarget) break
+          switchesMade++
+          const switched = await apiClient.switchQuality(role, nextTarget)
+          if (!stillCurrent()) return
+          if (!switched.ok || !switched.value.ok) {
+            failedIds.add(nextTarget)
+            continue
+          }
+          const nextStream = switched.value.stream
+          if (nextStream.qualities?.length) activeQualities = nextStream.qualities
+          if (nextStream.quality !== nextTarget) failedIds.add(nextTarget)
+          if (nextStream.quality && failedIds.has(nextStream.quality) && nextStream.url === activeDesc.url) {
+            failedIds.add(nextTarget)
+            continue
+          }
+          const wasPlaying = !this.engine.element(role).paused
+          const replacement: MediaDescriptor = {
+            ...activeDesc,
+            url: nextStream.url,
+            kind: nextStream.kind,
+            label: nextStream.label,
+            sourceQualities: nextStream.qualities,
+            sourceQuality: nextStream.quality,
+            videoCodec: nextStream.videoCodec,
+            audioCodec: nextStream.audioCodec,
+            bufferGeneration: nextStream.bufferGeneration,
+            sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
+            danmakuRoom: nextStream.danmakuRoom ?? activeDesc.danmakuRoom,
+            sourceChannel: nextStream.channel ?? activeDesc.sourceChannel,
+          }
+          await this.loadSource(role, replacement, { skipHevcRecovery: true, preserveQualityOp: true })
+          activeDesc = replacement
+          activeGen = this.sourceGeneration[role]
+          if (!stillCurrent()) return
+          if (wasPlaying) void this.engine.element(role).play().catch(() => {})
+          mounted = true
+          if (!isHevcRendition(nextStream.videoCodec, nextStream.quality, nextStream.qualities)) {
+            const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
+            this.notice('warn', `${platformLabel} ${firstFailedLabel} 未正常出画，已自动切换为 ${actualLabel}`)
+            return
+          }
+          break
         }
-        const nextStream = switched.value.stream
-        if (nextStream.qualities?.length) activeQualities = nextStream.qualities
-        if (nextStream.quality !== nextTarget) failedIds.add(nextTarget)
-        if (nextStream.quality && failedIds.has(nextStream.quality) && nextStream.url === activeDesc.url) {
-          failedIds.add(nextTarget)
-          attempt++
-          continue
-        }
-        const wasPlaying = !this.engine.element(role).paused
-        const replacement: MediaDescriptor = {
-          ...activeDesc,
-          url: nextStream.url,
-          kind: nextStream.kind,
-          label: nextStream.label,
-          sourceQualities: nextStream.qualities,
-          sourceQuality: nextStream.quality,
-          videoCodec: nextStream.videoCodec,
-          audioCodec: nextStream.audioCodec,
-          bufferGeneration: nextStream.bufferGeneration,
-          sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
-          danmakuRoom: nextStream.danmakuRoom ?? activeDesc.danmakuRoom,
-          sourceChannel: nextStream.channel ?? activeDesc.sourceChannel,
-        }
-        await this.loadSource(role, replacement, { skipHevcRecovery: true })
-        activeDesc = replacement
-        activeGen = this.sourceGeneration[role]
-        if (!stillCurrent()) return
-        if (wasPlaying) void this.engine.element(role).play().catch(() => {})
-        mounted = true
-        if (!isHevcRendition(nextStream.videoCodec, nextStream.quality, nextStream.qualities)) {
-          const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
-          this.notice('warn', `${platformLabel} ${firstFailedLabel} 未正常出画，已自动切换为 ${actualLabel}`)
-          return
-        }
-        break
+      } finally {
+        this.qualityBusy = { ...this.qualityBusy, [role]: false }
+        this.notify()
       }
-      if (!mounted) break
-    }
-    if (stillCurrent()) {
-      this.notice('warn', `${platformLabel}所选画质未正常出画，请切换清晰度或重新载入`)
+      if (!mounted) {
+        if (stillCurrent()) {
+          this.notice('warn', `${platformLabel}所选画质未正常出画，请切换清晰度或重新载入`)
+        }
+        return
+      }
     }
   }
 
@@ -1111,6 +1191,8 @@ export class Session {
     this.cancelLiveCatchup()
     this.invalidateOffsetRequests()
     this.invalidateAutomaticWork(role)
+    this.cancelHevcRecovery(role)
+    ++this.qualityOp[role]
     ++this.sourceGeneration[role]
     this.changingSources.delete(role)
     this.disconnectAutoDanmakuForChange(role, false)
@@ -1128,6 +1210,9 @@ export class Session {
     const descriptor = this.sourceDescriptor(role)
     const requested = descriptor?.sourceQualities?.find(option => option.id === quality)
     if (this.qualityBusy[role] || !descriptor || !requested || descriptor.sourceQuality === quality) return
+    // Cancel any in-flight initial HEVC check before taking ownership of this role's switch.
+    this.cancelHevcRecovery(role)
+    const opId = ++this.qualityOp[role]
     // Defer invalidating autoSync/playback until the switch actually produces a new buffer generation.
     const initialGeneration = this.sourceGeneration[role]
     const wasPlaying = !this.engine.element(role).paused
@@ -1142,7 +1227,7 @@ export class Session {
     this.notify()
     try {
       const response = await apiClient.switchQuality(role, quality)
-      if (initialGeneration !== this.sourceGeneration[role] || this.disposed) return
+      if (initialGeneration !== this.sourceGeneration[role] || this.qualityOp[role] !== opId || this.disposed) return
       if (!response.ok) { this.notice('warn', response.message, response); return }
       if (!response.value.ok) {
         this.notice('warn', response.value.failure.message, response.value.failure)
@@ -1193,23 +1278,28 @@ export class Session {
           danmakuRoom: source.danmakuRoom ?? descriptor.danmakuRoom,
           sourceChannel: source.channel ?? descriptor.sourceChannel,
         }
-        await this.loadSource(role, replacement, { skipHevcRecovery: true })
+        await this.loadSource(role, replacement, { skipHevcRecovery: true, preserveQualityOp: true })
         return replacement
       }
       let activeStream = stream
-      let replacement = await attach(activeStream)
+      await attach(activeStream)
       let loadedGeneration = this.sourceGeneration[role]
-      const current = () => !this.disposed && loadedGeneration === this.sourceGeneration[role] && this.engine.getState()[role].descriptor === replacement
+      const current = () => !this.disposed
+        && this.qualityOp[role] === opId
+        && loadedGeneration === this.sourceGeneration[role]
+        && this.engine.getState()[role].descriptor !== null
       if (!current()) return
       let fallbackNotice = fallbackNoticeFor(activeStream)
 
       // Verify decoded video frame for any actual HEVC rendition on Huya/Bilibili (including
-      // downgraded HEVC tiers and third-tier HEVC rollbacks) with a strict attempt bound.
+      // downgraded HEVC tiers and third-tier HEVC rollbacks) with a strict switch-attempt bound.
+      // Always verify the last mounted HEVC candidate even after switch budget reaches 0.
       if (activeStream.platform === 'huya' || activeStream.platform === 'bilibili') {
         const platformLabel = activeStream.platform === 'huya' ? '虎牙' : '哔哩哔哩'
         const failedHevcIds = new Set<string>()
         let firstFailedLabel: string | undefined
-        for (let attempt = 0; attempt < MAX_HEVC_RECOVERY_ATTEMPTS; attempt++) {
+        let switchesMade = 0
+        for (;;) {
           if (!isHevcRendition(activeStream.videoCodec, activeStream.quality, activeStream.qualities)) break
           const activeOption = activeStream.qualities?.find(option => option.id === activeStream.quality)
             ?? (activeStream.quality === quality ? requested : {
@@ -1219,23 +1309,30 @@ export class Session {
             })
           const video = this.engine.element(role)
           if (wasPlaying) void video.play().catch(() => {})
-          const picture = await waitForHevcPicture(video, activeOption)
+          const controller = new AbortController()
+          this.hevcRecoveryAbort[role] = controller
+          const picture = await waitForHevcPicture(video, activeOption, controller.signal)
+          if (this.hevcRecoveryAbort[role] === controller) this.hevcRecoveryAbort[role] = null
           if (!current()) return
           if (picture) break
 
           if (activeStream.quality) failedHevcIds.add(activeStream.quality)
           firstFailedLabel ??= activeOption.label
+          if (switchesMade >= MAX_HEVC_RECOVERY_ATTEMPTS) {
+            this.notice('warn', `${platformLabel}所选画质未正常出画，请切换清晰度或重新载入`)
+            return
+          }
           let activeQualities = activeStream.qualities ?? descriptor.sourceQualities ?? []
           let recoveredStream: typeof stream | undefined
-          while (attempt < MAX_HEVC_RECOVERY_ATTEMPTS) {
-            const preferred = attempt === 0 ? descriptor.sourceQuality : undefined
+          while (switchesMade < MAX_HEVC_RECOVERY_ATTEMPTS) {
+            const preferred = switchesMade === 0 ? descriptor.sourceQuality : undefined
             const nextTarget = pickHevcFallbackQuality(activeQualities, failedHevcIds, preferred)
             if (!nextTarget) break
+            switchesMade++
             const restored = await apiClient.switchQuality(role, nextTarget)
             if (!current()) return
             if (!restored.ok || !restored.value.ok) {
               failedHevcIds.add(nextTarget)
-              attempt++
               continue
             }
             const nextStream = restored.value.stream
@@ -1245,7 +1342,6 @@ export class Session {
             // If backend kept the exact broken HEVC buffer, skip it and try another candidate.
             if (nextStream.quality && failedHevcIds.has(nextStream.quality) && nextStream.url === activeStream.url) {
               failedHevcIds.add(nextTarget)
-              attempt++
               continue
             }
             recoveredStream = nextStream
@@ -1256,27 +1352,12 @@ export class Session {
             return
           }
           activeStream = recoveredStream
-          replacement = await attach(activeStream)
+          await attach(activeStream)
           loadedGeneration = this.sourceGeneration[role]
           if (!current()) return
           fallbackNotice = activeStream.quality && activeStream.quality === descriptor.sourceQuality
             ? `${platformLabel} ${firstFailedLabel} 未正常出画，已恢复原清晰度`
             : `${platformLabel} ${firstFailedLabel} 未正常出画，已自动切换为 ${qualityDisplayLabel(activeStream.qualities, activeStream.quality)}`
-          if (!isHevcRendition(activeStream.videoCodec, activeStream.quality, activeStream.qualities)) break
-          if (attempt + 1 >= MAX_HEVC_RECOVERY_ATTEMPTS) {
-            // Last candidate is still HEVC; verify it once before finishing.
-            const finalOption = activeStream.qualities?.find(option => option.id === activeStream.quality)
-              ?? { id: activeStream.quality ?? '', label: qualityDisplayLabel(activeStream.qualities, activeStream.quality), videoCodec: 'hevc' as const }
-            const finalVideo = this.engine.element(role)
-            if (wasPlaying) void finalVideo.play().catch(() => {})
-            const finalPicture = await waitForHevcPicture(finalVideo, finalOption)
-            if (!current()) return
-            if (!finalPicture) {
-              this.notice('warn', `${platformLabel}所选画质未正常出画，请切换清晰度或重新载入`)
-              return
-            }
-            break
-          }
         }
       }
       if (this.engine.getState()[role].status === 'error') {
@@ -2768,6 +2849,8 @@ export class Session {
     for (const timer of this.pictureTimers) clearTimeout(timer)
     for (const cancel of this.pendingQualityWaits) cancel()
     for (const role of SOURCE_ROLES) {
+      this.cancelHevcRecovery(role)
+      ++this.qualityOp[role]
       ++this.sourceGeneration[role]
       if (this.engine.getState()[role].descriptor?.url.includes('/buffer/')) void apiClient.stopBuffer(role)
     }

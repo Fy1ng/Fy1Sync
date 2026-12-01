@@ -111,10 +111,11 @@ describe('Bilibili actual upstream quality', () => {
       quality: '150', qualities: [
         { id: '10000', label: '原画', requiresLogin: true },
         { id: '400', label: '蓝光', requiresLogin: true },
-        { id: '250', label: '超清', requiresLogin: true },
+        { id: '250', label: '超清', videoCodec: 'hevc' },
         { id: '150', label: '高清' },
       ],
     } })
+    expect(result.ok && result.stream.qualities?.[2]).not.toHaveProperty('requiresLogin')
     expect(result.ok && result.stream.qualities?.[3]).not.toHaveProperty('requiresLogin')
     expect(result.ok && result.stream.url).toBe('https://fixture.bilivideo.com/avc.m3u8?sig=fixture')
     expect(result.ok && result.stream.notes?.join(' ')).toContain('所选画质不可用，已切换为高清')
@@ -441,5 +442,52 @@ describe('Bilibili actual upstream quality', () => {
     const noDolbyRes = await resolveBilibili('12345', noDolbyDeps)
     expect(new URL(vi.mocked(noDolbyDeps.fetchJson).mock.calls[0]![0]).searchParams.get('dolby')).toBeNull()
     expect(noDolbyRes).toMatchObject({ ok: true, stream: { url: 'https://cdn.bilivideo.com/aac-hdr.m3u8?sig=2' } })
+  })
+
+  it('never marks a delivered HEVC tier as requiresLogin and populates audioCodec on unselected E-AC-3 tiers', async () => {
+    const payload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [
+              { qn: 10000, desc: '原画' },
+              { qn: 401, desc: '蓝光(杜比)' },
+              { qn: 400, desc: '蓝光' },
+              { qn: 250, desc: '超清' },
+            ],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [
+                  { codec_name: 'hevc', current_qn: 400, accept_qn: [250, 400, 10000], base_url: '/400-hevc.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] },
+                  { codec_name: 'avc', current_qn: 250, accept_qn: [250, 400, 10000], base_url: '/250-avc.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] },
+                  { codec_name: 'avc', current_qn: 401, accept_qn: [401], dolby_type: 1, base_url: '/401-dolby.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] },
+                ],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    const result = await resolveBilibili('12345', dependencies(undefined, payload))
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    // AVC 250 wins sorting over HEVC 400 and Dolby 401 on anonymous auto load.
+    expect(result.stream.quality).toBe('250')
+    const q10000 = result.stream.qualities?.find(q => q.id === '10000')
+    const q401 = result.stream.qualities?.find(q => q.id === '401')
+    const q400 = result.stream.qualities?.find(q => q.id === '400')
+    const q250 = result.stream.qualities?.find(q => q.id === '250')
+    expect(q10000?.requiresLogin).toBe(true)
+    // Both 400 (HEVC) and 401 (Dolby) have playable URLs delivered in the response -> NOT requiresLogin!
+    expect(q400?.requiresLogin).toBeUndefined()
+    expect(q400?.videoCodec).toBe('hevc')
+    expect(q401?.requiresLogin).toBeUndefined()
+    expect(q401?.audioCodec).toBe('eac3')
+    expect(q250?.requiresLogin).toBeUndefined()
+    expect(q250?.audioCodec).toBeUndefined()
   })
 })

@@ -45,11 +45,38 @@ export class StreamSessions {
       const session = this.sessions.get(state.role)
       if (!session) return
       session.view.buffer = { ...state }
-      if (session.view.phase === 'ready' && state.url && session.view.stream && state.url !== session.view.stream.url) {
-        const described = acquisition.describe(state.role)
-        if (described) {
-          session.view.stream = structuredClone(described)
-          session.view.bufferGeneration = described.bufferGeneration ?? ++session.fallbackBufferGen
+      if (session.view.phase === 'ready' && !session.view.switching && session.view.stream) {
+        const current = session.view.stream
+        const urlChanged = Boolean(state.url && state.url !== current.url)
+        const meta = state.stream
+        const metaChanged = Boolean(meta && (
+          meta.quality !== current.quality
+          || meta.videoCodec !== current.videoCodec
+          || meta.audioCodec !== current.audioCodec
+          || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== current.bufferGeneration)
+          || (meta.qualities !== undefined && JSON.stringify(meta.qualities) !== JSON.stringify(current.qualities))
+        ))
+        if (urlChanged || metaChanged) {
+          const described = acquisition.describe(state.role)
+          if (described) {
+            session.view.stream = structuredClone(described)
+            if (urlChanged || (described.bufferGeneration !== undefined && described.bufferGeneration !== session.view.bufferGeneration)) {
+              session.view.bufferGeneration = described.bufferGeneration ?? ++session.fallbackBufferGen
+            }
+          } else if (meta) {
+            session.view.stream = {
+              ...current,
+              ...(state.url ? { url: state.url } : {}),
+              quality: meta.quality,
+              videoCodec: meta.videoCodec,
+              audioCodec: meta.audioCodec,
+              ...(meta.qualities !== undefined ? { qualities: structuredClone(meta.qualities) } : {}),
+              ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+            }
+            if (urlChanged) {
+              session.view.bufferGeneration = meta.bufferGeneration ?? ++session.fallbackBufferGen
+            }
+          }
         }
       }
       this.publish()

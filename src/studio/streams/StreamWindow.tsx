@@ -95,6 +95,9 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const idRef = useRef(id)
   idRef.current = id
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const qualityOpId = useRef(0)
+  const manualSwitchInFlight = useRef(false)
+  const hevcAbort = useRef<AbortController | null>(null)
   const hevcVerifiedKey = useRef<string | null>(null)
   const hevcRecovery = useRef<{
     failedIds: Set<string>
@@ -208,7 +211,13 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
 
   // Independently verify decoded video frames for any active HEVC rendition (initial auto-load,
   // manual switch, downgraded HEVC tier, or HEVC rollback) so StrictMode cleanups cannot skip it.
+  // Manual switches and backend `view.switching` immediately abort and supersede in-flight checks.
   useEffect(() => {
+    if (view.switching || manualSwitchInFlight.current) {
+      hevcAbort.current?.abort()
+      hevcAbort.current = null
+      return
+    }
     if (!attached || view.phase !== 'ready' || !stream) return
     const entry = registry.peek(id)
     if (!entry || !entry.loadedKey) return
@@ -222,22 +231,23 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     if (hevcVerifiedKey.current === key) return
     let live = true
     const controller = new AbortController()
+    const opId = qualityOpId.current
+    hevcAbort.current?.abort()
+    hevcAbort.current = controller
+    const stillActive = () => live && !controller.signal.aborted && !manualSwitchInFlight.current && opId === qualityOpId.current && entry.loadedKey === key
     const verify = async (): Promise<void> => {
       const platformLabel = stream.platform === 'huya' ? '虎牙' : '哔哩哔哩'
       const option = stream.qualities?.find(item => item.id === stream.quality)
         ?? { id: stream.quality ?? '', label: qualityDisplayLabel(stream.qualities, stream.quality), videoCodec: 'hevc' as const }
       const recovery = hevcRecovery.current ?? { failedIds: new Set<string>(), attempts: 0 }
-      if (recovery.attempts >= MAX_HEVC_RECOVERY_ATTEMPTS) {
-        hevcVerifiedKey.current = key
-        hevcRecovery.current = null
-        setProblem(`${platformLabel}所选画质未正常出画，请切换清晰度或重试`)
-        return
-      }
+      // Always verify the currently mounted HEVC candidate first, even if switch budget is already 0.
       const picture = await waitForHevcPicture(entry.media.video, option, controller.signal)
-      if (!live || entry.loadedKey !== key) return
+      if (!stillActive()) return
       hevcVerifiedKey.current = key
       if (picture) {
+        const hadRecovery = Boolean(recovery.firstFailedLabel)
         hevcRecovery.current = null
+        if (!hadRecovery && !latestStreamNote) setProblem(null)
         return
       }
       if (stream.quality) recovery.failedIds.add(stream.quality)
@@ -245,13 +255,14 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       let activeQualities = stream.qualities ?? []
       let switched = false
       while (recovery.attempts < MAX_HEVC_RECOVERY_ATTEMPTS) {
+        if (!stillActive()) return
         const preferred = recovery.attempts === 0 ? recovery.previousQuality : undefined
         const nextTarget = pickHevcFallbackQuality(activeQualities, recovery.failedIds, preferred)
         if (!nextTarget) break
         recovery.attempts += 1
         hevcRecovery.current = recovery
         const result = await apiClient.feature('switchStreamSessionQuality', { id, quality: nextTarget })
-        if (!live || entry.loadedKey !== key) return
+        if (!stillActive()) return
         if (!result.ok) {
           if (result.code === 'stream-not-found') { onClosed(id); return }
           recovery.failedIds.add(nextTarget)
@@ -278,14 +289,18 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
         }
         recovery.failedIds.add(nextTarget)
       }
-      if (!switched) {
+      if (!switched && stillActive()) {
         hevcRecovery.current = null
         setProblem(`${platformLabel}所选画质未正常出画，请切换清晰度或重试`)
       }
     }
     void verify()
-    return () => { live = false; controller.abort() }
-  }, [id, registry, attached, view.phase, view.bufferGeneration, stream?.platform, stream?.url, stream?.quality, stream?.videoCodec, stream?.bufferGeneration])
+    return () => {
+      live = false
+      controller.abort()
+      if (hevcAbort.current === controller) hevcAbort.current = null
+    }
+  }, [id, registry, attached, view.phase, view.switching, view.bufferGeneration, stream?.platform, stream?.url, stream?.quality, stream?.videoCodec, stream?.bufferGeneration])
 
   useEffect(() => () => { if (noticeTimer.current) clearTimeout(noticeTimer.current) }, [])
 
@@ -346,12 +361,18 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const changeQuality = (quality: string): void => {
     const target = (stream?.qualities ?? []).find((option) => option.id === quality)
     if (!target || quality === stream?.quality || sourceQualityUnavailable(target, signedIn, stream?.quality)) return
+    const opId = ++qualityOpId.current
+    manualSwitchInFlight.current = true
+    hevcAbort.current?.abort()
+    hevcAbort.current = null
     const previousQuality = stream?.quality
     const nextRecovery = (stream?.platform === 'huya' || stream?.platform === 'bilibili') && previousQuality
       ? { failedIds: new Set<string>(), attempts: 0, previousQuality }
       : null
     hevcRecovery.current = nextRecovery
     void run(() => apiClient.feature('switchStreamSessionQuality', { id, quality }), (updated) => {
+      if (opId === qualityOpId.current) manualSwitchInFlight.current = false
+      if (opId !== qualityOpId.current) return
       onView(updated)
       const selected = updated.stream
       if (updated.phase === 'ready' && updated.error) {
@@ -367,10 +388,14 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
         setProblem(note || (selected.quality ? `所选画质不可用，已切换为${actualLabel}` : '所选画质不可用，已保持当前清晰度'))
       }
     }, () => {
+      if (opId === qualityOpId.current) manualSwitchInFlight.current = false
       if (hevcRecovery.current === nextRecovery) hevcRecovery.current = null
     })
   }
   const restart = (): void => {
+    ++qualityOpId.current
+    hevcAbort.current?.abort()
+    hevcAbort.current = null
     hevcRecovery.current = null
     hevcVerifiedKey.current = null
     const entry = media()
@@ -378,6 +403,9 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     void run(() => apiClient.feature('restartStreamSession', { id }), onView)
   }
   const close = (): void => {
+    ++qualityOpId.current
+    hevcAbort.current?.abort()
+    hevcAbort.current = null
     void run(() => apiClient.feature('closeStreamSession', { id }), () => onClosed(id))
   }
 

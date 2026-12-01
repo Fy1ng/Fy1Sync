@@ -526,8 +526,13 @@ describe('Huya resolver token fallback and media boundary', () => {
   })
 
   it.each([undefined, 'auto'] as const)('avoids AVC/compact 4K and VIP/paid tiers during automatic selection (%s) while keeping explicit ID selection and availableQualities', async quality => {
-    const fetchText = async () => page({}, [sampleLine('TX', 100), sampleLine('AL', 10)], [
+    const fetchText = async () => page({}, [
+      sampleLine({ sCdnType: 'TX', iWebPriorityRate: 100, sFlvUrl: 'http://high.flv.huya.com/src' }),
+      sampleLine({ sCdnType: 'AL', iWebPriorityRate: 10, sFlvUrl: 'http://low.flv.huya.com/src' }),
+    ], [
       { iBitRate: 22000, sDisplayName: '4KVIP', iCodecType: 0 },
+      { iBitRate: 21500, sDisplayName: 'HDR4K', iCodecType: 1 },
+      { iBitRate: 21200, sDisplayName: 'UHD4K', iCodecType: 0 },
       { iBitRate: 21000, sDisplayName: '4KHDR', iCodecType: 1 },
       { iBitRate: 20500, sDisplayName: '2160pHDR', iCodecType: 1 },
       { iBitRate: 20000, sDisplayName: '4K', iCodecType: 0 },
@@ -539,9 +544,12 @@ describe('Huya resolver token fallback and media boundary', () => {
     const autoResult = await resolveHuya('123456', deps({ fetchText, quality }))
     expect(autoResult).toMatchObject({ ok: true, stream: { quality: '14000', inputContainer: 'flv', cdnLineCount: 2 } })
     if (autoResult.ok) {
+      expect(new URL(autoResult.stream.url).hostname).toBe('high.flv.huya.com')
       expect(new URL(autoResult.stream.url).searchParams.get('ratio')).toBe('14000')
       expect(new URL(autoResult.stream.url).searchParams.get('codec')).toBe('264')
     }
+    const secondLine = await resolveHuya('123456', deps({ fetchText, quality, lineAttempt: 1 }))
+    expect(secondLine.ok && new URL(secondLine.stream.url).hostname).toBe('low.flv.huya.com')
 
     const explicit4k = await resolveHuya('123456', deps({ fetchText, quality: '22000' }))
     expect(explicit4k).toMatchObject({ ok: true, stream: { quality: '22000' } })
@@ -552,6 +560,42 @@ describe('Huya resolver token fallback and media boundary', () => {
       ok: false,
       failure: { code: 'unsupported-url', availableQualities: expect.arrayContaining([expect.objectContaining({ id: '14000' })]) },
     })
+  })
+
+  it('handles reverse compact 4K labels, excludes 非会员 from VIP, and treats SDR2K / 2K SDR as AVC', () => {
+    const parsed = parseHuyaQualities([
+      { iBitRate: 21500, sDisplayName: 'HDR4K', iCodecType: 1 },
+      { iBitRate: 21200, sDisplayName: 'UHD4K', iCodecType: 0 },
+      { iBitRate: 21100, sDisplayName: 'VIP4K', iCodecType: 0 },
+      { iBitRate: 21050, sDisplayName: 'HDR2160p', iCodecType: 1 },
+      { iBitRate: 14500, sDisplayName: '非会员原画', iCodecType: 0 },
+      { iBitRate: 14000, sDisplayName: 'SDR2K', iCodecType: 1 },
+      { iBitRate: 13900, sDisplayName: '2K SDR', iCodecType: 1 },
+    ])
+    expect(parsed.find(q => q.id === '21500')).toMatchObject({ height: 2160, videoCodec: 'hevc', hdr: true })
+    expect(parsed.find(q => q.id === '21200')).toMatchObject({ height: 2160 })
+    expect(parsed.find(q => q.id === '21100')).toMatchObject({ height: 2160, vip: true })
+    expect(parsed.find(q => q.id === '21050')).toMatchObject({ height: 2160, hdr: true })
+    expect(parsed.find(q => q.id === '14500')?.vip).toBeUndefined()
+    expect(isHuyaRestrictedQuality(parsed.find(q => q.id === '14500')!)).toBe(false)
+    expect(parsed.find(q => q.id === '14000')?.videoCodec).toBeUndefined()
+    expect(parsed.find(q => q.id === '13900')?.videoCodec).toBeUndefined()
+  })
+
+  it('indexes lineAttempt strictly across signable CDN lines so an unsignable leading line never repeats CDN B', async () => {
+    const html = page({}, [
+      sampleLine({ sCdnType: 'BAD', iWebPriorityRate: 400, sFlvUrl: 'http://cdn-a.flv.huya.com/src', sFlvAntiCode: 'invalid' }),
+      sampleLine({ sCdnType: 'TX', iWebPriorityRate: 300, sFlvUrl: 'http://cdn-b.flv.huya.com/src' }),
+      sampleLine({ sCdnType: 'AL', iWebPriorityRate: 200, sFlvUrl: 'http://cdn-c.flv.huya.com/src' }),
+      sampleLine({ sCdnType: 'WS', iWebPriorityRate: 100, sFlvUrl: 'http://cdn-d.flv.huya.com/src' }),
+    ])
+    const hosts: string[] = []
+    for (const lineAttempt of [0, 1, 2]) {
+      const result = await resolveHuya('123456', deps({ fetchText: async () => html, lineAttempt }))
+      expect(result).toMatchObject({ ok: true, stream: { cdnLineCount: 3 } })
+      if (result.ok) hosts.push(new URL(result.stream.url).hostname)
+    }
+    expect(hosts).toEqual(['cdn-b.flv.huya.com', 'cdn-c.flv.huya.com', 'cdn-d.flv.huya.com'])
   })
 
   it('avoids 4K/VIP in HEVC-only rooms during automatic selection and prefers SDR over HDR', async () => {

@@ -171,4 +171,58 @@ describe('independent stream sessions', () => {
     unsubscribe()
     await f.manager.dispose()
   })
+
+  it('syncs reconnect quality/codec metadata without bumping bufferGeneration on same-container reconnect and bumps once on URL rotation', async () => {
+    const f = fixture()
+    let listener: ((state: import('./bufferManager').BufferState) => void) | undefined
+    const port = {
+      ...f.port,
+      subscribe: vi.fn((cb: (state: import('./bufferManager').BufferState) => void) => { listener = cb; return () => {} }),
+    }
+    const manager = new StreamSessions(port, 4, () => `stream-${'c'.repeat(32)}`)
+    let currentStream: ResolvedStream = {
+      ...f.source(`stream-${'c'.repeat(32)}` as StreamId),
+      platform: 'bilibili',
+      quality: '10000',
+      videoCodec: 'hevc',
+      bufferGeneration: 1,
+    }
+    port.resolve.mockResolvedValueOnce({ ok: true, stream: currentStream })
+    port.describe = () => currentStream
+
+    const opened = await manager.open({ input: 'live.bilibili.com/6', platform: 'bilibili' })
+    expect(opened).toMatchObject({ phase: 'ready', bufferGeneration: 1, stream: { quality: '10000', videoCodec: 'hevc' } })
+
+    // Same-container reconnect: URL unchanged, quality changes 10000 -> 400 -> bufferGeneration stays 1!
+    currentStream = { ...currentStream, quality: '400' }
+    listener?.({
+      role: opened.id,
+      state: 'ready',
+      seconds: 6,
+      url: currentStream.url,
+      stream: { quality: '400', videoCodec: 'hevc', bufferGeneration: 1 },
+    })
+    expect(manager.snapshot().sessions[0]).toMatchObject({
+      bufferGeneration: 1,
+      stream: { quality: '400', videoCodec: 'hevc', url: currentStream.url },
+    })
+
+    // Cross-container reconnect: URL rotates, videoCodec clears -> bufferGeneration bumps to 2!
+    const rotatedUrl = currentStream.url.replace('/generation/', '/generation-2/')
+    currentStream = { ...currentStream, url: rotatedUrl, quality: '250', videoCodec: undefined, bufferGeneration: 2 }
+    listener?.({
+      role: opened.id,
+      state: 'ready',
+      seconds: 4,
+      url: rotatedUrl,
+      stream: { quality: '250', bufferGeneration: 2 },
+    })
+    expect(manager.snapshot().sessions[0]).toMatchObject({
+      bufferGeneration: 2,
+      stream: { quality: '250', url: rotatedUrl },
+    })
+    expect(manager.snapshot().sessions[0]?.stream?.videoCodec).toBeUndefined()
+    await manager.dispose()
+    await f.manager.dispose()
+  })
 })
