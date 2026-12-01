@@ -305,6 +305,7 @@ export class Acquisition implements AcquisitionService {
       let attemptCommitted = false
       let initial = true
       let reconnectAttempt = 0
+      let downgradedToHls = Boolean(fallbackHeight)
       let hasPublishedSegment = false
       const triedHuyaEndpoints = new Set<string>()
       let latestPublishedUrl: string | undefined
@@ -333,12 +334,18 @@ export class Acquisition implements AcquisitionService {
         )
         let resolved: ResolveResult
         try {
-          const targetQuality = hlsOnly && detected === 'youtube'
-            ? (attemptQuality && attemptQuality !== 'auto' && (selection.stream.qualities?.find(o => o.id === attemptQuality)?.height ?? Infinity) <= 1080 ? attemptQuality : '1080p')
-            : (hlsOnly ? 'auto' : attemptQuality)
+          const downgradeToHls = hlsOnly || downgradedToHls
+          // Reconnecting a non-adaptive YouTube HLS stream skips the PO token provider and web adaptive extraction.
+          const reconnectHlsOnly = downgradeToHls || (detected === 'youtube' && !selection.stream.adaptive)
+          const requestedOption = attemptQuality ? selection.stream.qualities?.find(o => o.id === attemptQuality) : undefined
+          const requestedHeight = requestedOption?.height
+            ?? (attemptQuality ? Number(/^(\d{2,4})p(?:\d{1,3}(?:\.\d+)?)?$/i.exec(attemptQuality)?.[1] ?? Infinity) : Infinity)
+          const targetQuality = downgradeToHls && detected === 'youtube'
+            ? (attemptQuality && attemptQuality !== 'auto' && !requestedOption?.adaptive && requestedHeight <= 1080 ? attemptQuality : '1080p')
+            : (downgradeToHls ? 'auto' : attemptQuality)
           resolved = reuse
             ? attemptFirst
-            : await this.resolveInput(reconnectInput, platform, targetQuality, hlsOnly ? false : preferAdaptive, hlsOnly, selection.stream.sourceRoom, network, reconnect ?? diagnostic, selection.direct, attemptIndex, {
+            : await this.resolveInput(reconnectInput, platform, targetQuality, downgradeToHls ? false : preferAdaptive, reconnectHlsOnly, selection.stream.sourceRoom, network, reconnect ?? diagnostic, selection.direct, attemptIndex, {
                 disableDolby: biliDisableDolby,
                 excludeFormats: biliExcludeFormats,
                 ...(attemptFirst.stream.platform === 'huya' && !hasPublishedSegment && triedHuyaEndpoints.size > 0
@@ -389,6 +396,7 @@ export class Acquisition implements AcquisitionService {
         if (runResolvedStream.platform === 'huya' && !hasPublishedSegment) {
           triedHuyaEndpoints.add(normalizeHuyaEndpoint(runResolvedStream.url))
         }
+        const droppedAdaptive = detected === 'youtube' && Boolean(selection.stream.adaptive) && !runResolvedStream.adaptive
         // Before first publication of a reconnect run, do not overwrite active publicStream yet:
         // defer metadata sync until BufferManager actually seals and publishes a segment from this run.
         if (!attemptCommitted) {
@@ -420,6 +428,8 @@ export class Acquisition implements AcquisitionService {
           media?.release?.()
           throw new Error('片源操作已取消')
         }
+        // Commit HLS downgrade only after media registration and routing succeed.
+        if (hlsOnly || droppedAdaptive) downgradedToHls = true
         selection.mediaRelease?.()
         selection.mediaRelease = (media?.release || audioMedia?.release) ? () => { media?.release?.(); audioMedia?.release?.() } : undefined
         selection.readBytes = (media?.readBytes || audioMedia?.readBytes) ? () => (media?.readBytes?.() ?? 0) + (audioMedia?.readBytes?.() ?? 0) : undefined
@@ -977,10 +987,20 @@ export class Acquisition implements AcquisitionService {
     }
     const platform = selected.stream.platform
     if (selected.stream.quality === quality || (platform !== 'huya' && platform !== 'bilibili')) {
-      return stripInternalFailure(await this.resolveAttempt(
-        selected.input, selected.platform, role, quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom, undefined,
-        { preserveActive: true },
-      ))
+      const diagnostic = platform === 'youtube' ? this.deps.diagnostics?.begin(role) : undefined
+      try {
+        const result = stripInternalFailure(await this.resolveAttempt(
+          selected.input, selected.platform, role, quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom, diagnostic,
+          { preserveActive: true },
+        ))
+        diagnostic?.finish(result.ok ? 'resolved' : 'failed', result.ok
+          ? { stage: 'buffer', status: 'resolved' }
+          : { stage: 'resolve', status: 'failed', code: diagnosticCode(result.failure.reason ?? result.failure.code) })
+        return result
+      } catch (error) {
+        diagnostic?.finish('failed', { stage: 'resolve', status: 'failed', code: errorDiagnosticCode(error) })
+        throw error
+      }
     }
 
     const previousQuality = selected.stream.quality

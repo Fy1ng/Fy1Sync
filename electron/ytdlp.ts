@@ -135,6 +135,36 @@ function isCookiesInvalidatedError(error: unknown): boolean {
     || Boolean(error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'cookies-invalidated')
 }
 
+const NON_FALLBACK_CODES = new Set<DiagnosticCode>([
+  'timeout',
+  'cancelled',
+  'output-limit',
+  'spawn-failed',
+  'runtime-unavailable',
+  'cookies-invalidated',
+  'not-live',
+  'members-only',
+  'age-restricted',
+  'geo-restricted',
+  'private',
+])
+
+/** Skip plain fallback when the failure is deterministic, transport-level, or already timed out/cancelled. */
+function shouldSkipPlainFallback(error: unknown): boolean {
+  if (error instanceof StreamFailureError || isProxyConnectFailure(error) || isCookiesInvalidatedError(error)) return true
+  if (error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
+    return NON_FALLBACK_CODES.has((error as { code: DiagnosticCode }).code)
+  }
+  return false
+}
+
+function isLiveMetadata(info: unknown): boolean {
+  const metadata = info && typeof info === 'object' ? info as Record<string, unknown> : null
+  return Boolean(metadata && metadata.is_live === true
+    && (typeof metadata.live_status !== 'string' || metadata.live_status === 'is_live')
+    && typeof metadata.id === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(metadata.id))
+}
+
 function youtubeFailureCode(stderr: string): DiagnosticCode {
   if (/age.restricted|confirm your age/i.test(stderr)) return 'age-restricted'
   if (/not a bot/i.test(stderr)) return 'bot-check'
@@ -142,7 +172,7 @@ function youtubeFailureCode(stderr: string): DiagnosticCode {
   if (/geo.restricted|available in your country|available from your location/i.test(stderr)) return 'geo-restricted'
   if (/private video/i.test(stderr)) return 'private'
   if (/sign.?in|log.?in|authentication required/i.test(stderr)) return 'sign-in'
-  if (/not (?:currently )?live|recording is not available|live (?:event|stream) (?:has ended|will begin)/i.test(stderr)) return 'not-live'
+  if (/not (?:currently )?live|recording is not available|live (?:event|stream) (?:has ended|will begin)|not broadcasting/i.test(stderr)) return 'not-live'
   return 'extractor-failed'
 }
 
@@ -158,7 +188,7 @@ function youtubeFailureLabel(stderr: string): string {
   if (/geo.restricted|available in your country|available from your location/i.test(stderr)) return 'YouTube geo restricted'
   if (/private video/i.test(stderr)) return 'YouTube private video'
   if (/sign.?in|log.?in|authentication required/i.test(stderr)) return 'YouTube sign in required'
-  if (/not (?:currently )?live|recording is not available|live (?:event|stream) (?:has ended|will begin)/i.test(stderr)) return 'YouTube not currently live'
+  if (/not (?:currently )?live|recording is not available|live (?:event|stream) (?:has ended|will begin)|not broadcasting/i.test(stderr)) return 'YouTube not currently live'
   return 'YouTube 取流失败，请检查直播状态和网络'
 }
 
@@ -201,10 +231,12 @@ export class YtDlpRunner {
     this.pending.add(operation)
     try {
       const result = await operation
+      if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
       context.emit({ stage: 'resolve', status: 'resolved' })
       return result
     } catch (error) {
-      context.emit({ stage: 'resolve', status: this.disposed ? 'cancelled' : 'failed', code: this.disposed ? 'cancelled' : errorCode(error, 'extractor-failed') })
+      const cancelled = this.disposed || Boolean(context.signal?.aborted) || errorCode(error, 'extractor-failed') === 'cancelled'
+      context.emit({ stage: 'resolve', status: cancelled ? 'cancelled' : 'failed', code: cancelled ? 'cancelled' : errorCode(error, 'extractor-failed') })
       throw error
     } finally { this.pending.delete(operation) }
   }
@@ -287,16 +319,18 @@ export class YtDlpRunner {
             let info: unknown
             let providerFailed = false
             try { info = await extract('default', 'hls') } catch (error) {
-              if (this.disposed) throw new Error('yt-dlp 超时或已取消')
-              if (isProxyConnectFailure(error) || invalidated || isCookiesInvalidatedError(error)) throw error
+              if (shouldSkipPlainFallback(error) || invalidated) throw error
+              if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
               // A broken provider must not disable the plain, cookie-aware HLS path.
               providerFailed = true
               info = await this.runChild(executable, args, 'hls', proxyUrl, context)
             }
-            if (!providerFailed && !youtubeAdaptiveFormats(info, 0).length) {
+            if (!providerFailed && isLiveMetadata(info) && !youtubeAdaptiveFormats(info, 0).length) {
+              const hasPlayableHls = youtubeFormats(info).length > 0 || youtubeSeparatedHlsFormats(info, 0).length > 0
               try { info = mergeAdaptiveFormats(info, await extract('web', 'adaptive')) } catch (error) {
-                if (this.disposed) throw new Error('yt-dlp 超时或已取消')
+                if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
                 if (invalidated || isCookiesInvalidatedError(error)) markInvalidated()
+                if (!hasPlayableHls && (shouldSkipPlainFallback(error) || invalidated)) throw error
               }
             }
             return await this.recoverHls(executable, args, info, proxyUrl, adaptive, context, providerFailed ? undefined : provider)
@@ -304,7 +338,7 @@ export class YtDlpRunner {
             if (plugin) throw error
             context.emit({ stage: 'provider', status: 'failed', client: 'web', code: 'provider-prepare-failed', providerConfigured: true, providerOutcome: 'warning' })
             context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', code: 'provider-prepare-failed', providerConfigured: true, providerOutcome: 'warning' })
-          } finally { await plugin?.dispose() }
+          } finally { await plugin?.dispose().catch(() => {}) }
         }
         context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', providerConfigured: false, providerOutcome: 'not-requested' })
         return await this.recoverHls(executable, args, await this.runChild(executable, args, 'hls', proxyUrl, context), proxyUrl, adaptive, context)
@@ -326,9 +360,8 @@ export class YtDlpRunner {
 
   /** Retry Safari once only when live metadata has no currently usable playback path. */
   private async recoverHls(executable: string, args: string[], info: unknown, proxyUrl: string, adaptive: boolean, context: DiagnosticContext, provider?: YouTubePotProvider): Promise<unknown> {
-    const metadata = info as Record<string, unknown>
-    if (metadata.is_live !== true || (typeof metadata.live_status === 'string' && metadata.live_status !== 'is_live')
-      || typeof metadata.id !== 'string' || !/^[a-zA-Z0-9_-]{11}$/.test(metadata.id) || youtubeFormats(info).length
+    if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
+    if (!isLiveMetadata(info) || youtubeFormats(info).length
       || youtubeSeparatedHlsFormats(info, 0).length
       || (adaptive && youtubeAdaptiveFormats(info, 0).length)) return info
     let plugin: PrivatePotPlugin | undefined
@@ -345,7 +378,7 @@ export class YtDlpRunner {
       const recovered = await this.runChild(executable, [...args.slice(0, -2), ...fallbackArgs, ...args.slice(-2)], 'hls-fallback', proxyUrl, context)
       return mergeAdaptiveFormats(info, recovered)
     } catch (error) {
-      if (this.disposed) throw error
+      if (this.disposed || context.signal?.aborted) throw error
       // Retain the original live metadata so the resolver can classify its format limitation.
       return info
     } finally { await plugin?.dispose().catch(() => {}) }
@@ -374,7 +407,7 @@ export class YtDlpRunner {
     const event = (value: Omit<YtDlpDiagnostic, 'stage' | 'client' | 'extractionId'>) => context.emit({ ...value, stage, client, providerConfigured })
     if (this.disposed || context.signal?.aborted) {
       event({ status: 'cancelled', code: 'cancelled', stopReason: 'cancelled', stopped: true })
-      return Promise.reject(new Error('yt-dlp 超时或已取消'))
+      return Promise.reject(Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' }))
     }
     event({ status: 'started', providerOutcome: providerConfigured ? 'unconfirmed' : 'not-requested' })
     // Only this child (and its JS runtime) inherits Electron's Node mode.
@@ -387,7 +420,7 @@ export class YtDlpRunner {
     const runtime = this.options.networkRuntimePath
     if (!path.isAbsolute(runtime) || /["\r\n\0]/.test(runtime)) {
       event({ status: 'failed', code: 'runtime-unavailable' })
-      return Promise.reject(new Error('取流网络运行时不可用'))
+      return Promise.reject(Object.assign(new Error('取流网络运行时不可用'), { code: 'runtime-unavailable' }))
     }
     // Only this child tree inherits the bootstrap. Forward slashes keep Windows
     // paths intact in Node's NODE_OPTIONS parser, including paths with spaces.
@@ -405,7 +438,7 @@ export class YtDlpRunner {
         })
       } catch (error) {
         event({ status: 'failed', code: 'spawn-failed' })
-        reject(Object.assign(new Error('无法启动 yt-dlp，请检查工具路径'), { detail: diagnosticDetails(error) }))
+        reject(Object.assign(new Error('无法启动 yt-dlp，请检查工具路径'), { code: 'spawn-failed', detail: diagnosticDetails(error) }))
         return
       }
       this.children.add(child)
@@ -435,7 +468,7 @@ export class YtDlpRunner {
         settled = true
         finish()
         event({ status: 'failed', code: 'spawn-failed' })
-        reject(Object.assign(new Error('无法启动 yt-dlp，请检查工具路径'), { detail: diagnosticDetails(error) }))
+        reject(Object.assign(new Error('无法启动 yt-dlp，请检查工具路径'), { code: 'spawn-failed', detail: diagnosticDetails(error) }))
       })
       child.once('close', (code) => {
         if (settled) return
@@ -449,24 +482,23 @@ export class YtDlpRunner {
           providerOutcome: warnings.includes('token-provider') ? 'warning' as const : providerConfigured ? 'unconfirmed' as const : 'not-requested' as const }
         if (stopReason === 'output-limit') {
           event({ ...completed, status: 'failed', code: 'output-limit', stopped: true, stopReason })
-          reject(new Error('yt-dlp 媒体信息超过大小限制')); return
+          reject(Object.assign(new Error('yt-dlp 媒体信息超过大小限制'), { code: 'output-limit' })); return
         }
         if (stopReason || this.disposed) {
           const reason = stopReason ?? 'cancelled'
           event({ ...completed, status: reason === 'cancelled' ? 'cancelled' : 'failed', code: reason, stopped: true, stopReason: reason })
-          reject(new Error('yt-dlp 超时或已取消')); return
+          reject(Object.assign(new Error('yt-dlp 超时或已取消'), { code: reason })); return
         }
         if (code !== 0) {
-          if (proxyUrl && ytDlpProxyConnectionFailure(stderr)) {
+          const fatal = fatalStderr(stderr)
+          if (proxyUrl && ytDlpProxyConnectionFailure(fatal)) {
             event({ ...completed, status: 'failed', code: 'proxy-unreachable', stopped: false })
             reject(ytDlpProxyConnectionError({ exitCode: code, stderr })); return
           }
-          const fatal = fatalStderr(stderr)
-          const classified = classifyFfmpegStderr(fatal) ?? classifyFfmpegStderr(stderr)
-          const ytCode = stage === 'huya' ? 'extractor-failed' : youtubeFailureCode(fatal) !== 'extractor-failed'
-            ? youtubeFailureCode(fatal) : youtubeFailureCode(stderr)
+          const classified = classifyFfmpegStderr(fatal)
+          const ytCode = stage === 'huya' ? 'extractor-failed' : youtubeFailureCode(fatal)
           if (classified?.stage === 'proxy') {
-            const failure = proxyUrl ? classifyNetworkFailure(new Error(stderr), 'proxy') : classified
+            const failure = proxyUrl ? classifyNetworkFailure(new Error(fatal), 'proxy') : classified
             event({ ...completed, status: 'failed', code: fixedCode(failure.code, 'extractor-failed'), stopped: false })
             reject(new StreamFailureError(failure)); return
           }
@@ -482,23 +514,22 @@ export class YtDlpRunner {
           // non-fatal webpage warnings like HTTP 429 so the UI can offer sign-in or node switching.
           if (stage !== 'huya' && ytCode !== 'extractor-failed') {
             event({ ...completed, status: 'failed', code: ytCode, stopped: false })
-            reject(Object.assign(new Error(youtubeFailureLabel(fatal) !== 'YouTube 取流失败，请检查直播状态和网络'
-              ? youtubeFailureLabel(fatal) : youtubeFailureLabel(stderr)), { detail: diagnosticDetails({ exitCode: code, stderr }) }))
+            reject(Object.assign(new Error(youtubeFailureLabel(fatal)), { code: ytCode, detail: diagnosticDetails({ exitCode: code, stderr }) }))
             return
           }
           if (classified) {
-            const failure = proxyUrl ? classifyNetworkFailure(new Error(stderr), 'proxy') : classified
+            const failure = proxyUrl ? classifyNetworkFailure(new Error(fatal), 'proxy') : classified
             event({ ...completed, status: 'failed', code: fixedCode(failure.code, 'extractor-failed'), stopped: false })
             reject(new StreamFailureError(failure)); return
           }
-          event({ ...completed, status: 'failed', code: youtubeFailureCode(stderr), stopped: false })
+          event({ ...completed, status: 'failed', code: ytCode, stopped: false })
           if (stage === 'huya') {
-            reject(Object.assign(new Error(/sign in|login|required|forbidden|restricted|geo.restrict|登录|封禁|整改/i.test(stderr)
-              ? '虎牙访问受限，当前暂不支持登录' : /not (?:currently )?live|offline|未开播/i.test(stderr)
+            reject(Object.assign(new Error(/sign in|login|required|forbidden|restricted|geo.restrict|登录|封禁|整改/i.test(fatal)
+              ? '虎牙访问受限，当前暂不支持登录' : /not (?:currently )?live|offline|未开播/i.test(fatal)
                 ? '虎牙房间当前未开播' : '虎牙取流失败，请检查直播状态和网络'), { detail: diagnosticDetails({ exitCode: code, stderr }) }))
             return
           }
-          reject(Object.assign(new Error(youtubeFailureLabel(stderr)), { detail: diagnosticDetails({ exitCode: code, stderr }) }))
+          reject(Object.assign(new Error(youtubeFailureLabel(fatal)), { code: 'extractor-failed', detail: diagnosticDetails({ exitCode: code, stderr }) }))
           return
         }
         try {
@@ -517,7 +548,7 @@ export class YtDlpRunner {
           resolve(info)
         } catch (error) {
           event({ ...completed, status: 'failed', code: 'invalid-metadata', stopped: false })
-          reject(Object.assign(new Error('yt-dlp 返回无效的媒体信息'), { detail: diagnosticDetails(error) }))
+          reject(Object.assign(new Error('yt-dlp 返回无效的媒体信息'), { code: 'invalid-metadata', detail: diagnosticDetails(error) }))
         }
       })
     })

@@ -291,10 +291,160 @@ describe('main acquisition boundary', () => {
     await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official')
     await h.reconnect()
     expect(h.runYtDlp).toHaveBeenCalledTimes(2)
+    expect(h.runYtDlp).toHaveBeenNthCalledWith(1, 'https://www.youtube.com/watch?v=abcdefghijk', true, expect.any(Object))
+    expect(h.runYtDlp).toHaveBeenNthCalledWith(2, 'https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object))
     const result = await h.acquisition.switchQuality('official', '300')
     expect(result).toMatchObject({ ok: true, stream: { quality: '300' } })
     expect(h.inputs.at(-1)?.url).toContain('/low.m3u8')
     expect(h.runYtDlp).toHaveBeenCalledTimes(3)
+    await h.reconnect()
+    expect(h.runYtDlp).toHaveBeenNthCalledWith(4, 'https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object))
+  })
+
+  it('uses adaptive=false on non-adaptive YouTube HLS reconnects while preserving adaptive options and reconnect diagnostics', async () => {
+    const operations: Array<string | undefined> = []
+    const diagnostics = {
+      begin: vi.fn((_role: unknown, operation?: string) => {
+        operations.push(operation)
+        return { record: vi.fn(), finish: vi.fn() }
+      }),
+    }
+    const h = harness({ diagnostics })
+    const metadata = await h.runYtDlp()
+    metadata.formats.push(
+      { format_id: '308', protocol: 'https', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=308' } as typeof metadata.formats[number],
+      { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' } as typeof metadata.formats[number],
+    )
+    h.runYtDlp.mockClear()
+    h.runYtDlp.mockResolvedValue(metadata)
+
+    const initial = await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', undefined, false)
+    expect(initial).toMatchObject({ ok: true, stream: { quality: '301' } })
+    expect(h.runYtDlp).toHaveBeenNthCalledWith(1, 'https://www.youtube.com/watch?v=abcdefghijk', true, expect.any(Object), expect.any(Function))
+
+    const reconnected = await h.reconnect()
+    expect(reconnected.adaptive).toBeUndefined()
+    expect(reconnected.qualityHeight).toBe(1080)
+    expect(h.runYtDlp).toHaveBeenNthCalledWith(2, 'https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object), expect.any(Function))
+    expect(operations).toEqual([undefined, 'reconnect'])
+
+    // Previously advertised adaptive quality remains selectable via explicit quality switch.
+    const upgraded = await h.acquisition.switchQuality('official', '308')
+    expect(upgraded).toMatchObject({ ok: true, stream: { quality: '308' } })
+    expect(h.inputs.at(-1)?.adaptive).toMatchObject({ height: 1440 })
+    expect(h.runYtDlp).toHaveBeenNthCalledWith(3, 'https://www.youtube.com/watch?v=abcdefghijk', true, expect.any(Object), expect.any(Function))
+
+    // Active adaptive stream still reconnects with adaptive=true.
+    const adaptiveReconnect = await h.reconnect()
+    expect(adaptiveReconnect.adaptive).toMatchObject({ height: 1440 })
+    expect(h.runYtDlp).toHaveBeenNthCalledWith(4, 'https://www.youtube.com/watch?v=abcdefghijk', true, expect.any(Object), expect.any(Function))
+
+    // After HLS recovery downgrade, even a plain reconnect stays on 1080p HLS with adaptive=false.
+    const recovered = await h.reconnect(true)
+    expect(recovered.adaptive).toBeUndefined()
+    expect(recovered.qualityHeight).toBe(1080)
+    expect(h.runYtDlp).toHaveBeenNthCalledWith(5, 'https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object), expect.any(Function))
+    const afterDowngrade = await h.reconnect()
+    expect(afterDowngrade.adaptive).toBeUndefined()
+    expect(afterDowngrade.qualityHeight).toBe(1080)
+    expect(h.runYtDlp).toHaveBeenNthCalledWith(6, 'https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object), expect.any(Function))
+    expect(operations).toEqual([undefined, 'reconnect', undefined, 'reconnect', 'hls-recovery', 'reconnect'])
+  })
+
+  it('keeps an explicitly selected non-adaptive HLS quality on reconnect even when preferAdaptive is true', async () => {
+    const h = harness()
+    const metadata = await h.runYtDlp()
+    metadata.formats.push(
+      { format_id: '308', protocol: 'https', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=308' } as typeof metadata.formats[number],
+      { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' } as typeof metadata.formats[number],
+    )
+    h.runYtDlp.mockClear()
+    h.runYtDlp.mockResolvedValue(metadata)
+
+    await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', undefined, true)
+    const switched = await h.acquisition.switchQuality('official', '300')
+    expect(switched).toMatchObject({ ok: true, stream: { quality: '300' } })
+    const reconnected = await h.reconnect()
+    expect(reconnected.adaptive).toBeUndefined()
+    expect(reconnected.url).toContain('/low.m3u8')
+    expect(reconnected.qualityHeight).toBe(720)
+    expect(h.runYtDlp).toHaveBeenLastCalledWith('https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object))
+  })
+
+  it('preserves >1080p separated non-adaptive YouTube HLS on reconnect while skipping adaptive extraction', async () => {
+    const runYtDlp = vi.fn(async () => ({
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://manifest.googlevideo.com/301.m3u8' },
+        { format_id: '234', protocol: 'm3u8_native', ext: 'mp4', vcodec: 'none', acodec: null, source_preference: 1, url: 'https://manifest.googlevideo.com/234.m3u8' },
+        { format_id: '620', protocol: 'm3u8_native', ext: 'mp4', height: 1440, fps: 60, vcodec: 'vp09.00.51.08', acodec: 'none', tbr: 9200, url: 'https://manifest.googlevideo.com/620.m3u8' },
+      ],
+    }))
+    const h = harness({ runYtDlp })
+    const initial = await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', undefined, true)
+    expect(initial).toMatchObject({ ok: true, stream: { quality: '620' } })
+    expect(h.inputs[0]).toMatchObject({ qualityHeight: 1440, audioUrl: 'https://manifest.googlevideo.com/234.m3u8' })
+    expect(h.inputs[0]?.adaptive).toBeUndefined()
+    expect(runYtDlp).toHaveBeenNthCalledWith(1, 'https://www.youtube.com/watch?v=abcdefghijk', true, expect.any(Object))
+
+    const reconnected = await h.reconnect()
+    expect(reconnected).toMatchObject({ qualityHeight: 1440, url: 'https://manifest.googlevideo.com/620.m3u8', audioUrl: 'https://manifest.googlevideo.com/234.m3u8' })
+    expect(reconnected.adaptive).toBeUndefined()
+    expect(runYtDlp).toHaveBeenNthCalledWith(2, 'https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object))
+  })
+
+  it('does not commit HLS downgrade when mediaInput registration fails during an adaptive reconnect', async () => {
+    const hlsOnlyMetadata = {
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/live.m3u8' },
+      ],
+    }
+    const adaptiveMetadata = {
+      ...hlsOnlyMetadata,
+      formats: [
+        ...hlsOnlyMetadata.formats,
+        { format_id: '308', protocol: 'https', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=308' },
+        { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+      ],
+    }
+    const mediaInput = vi.fn(async () => { throw new Error('gateway unavailable') })
+    const runYtDlp = vi.fn()
+      .mockResolvedValueOnce(adaptiveMetadata)
+      .mockResolvedValueOnce(hlsOnlyMetadata)
+      .mockResolvedValueOnce(adaptiveMetadata)
+    const h = harness({ runYtDlp, mediaInput })
+
+    const initial = await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', undefined, true)
+    expect(initial).toMatchObject({ ok: true, stream: { quality: '308' } })
+    await expect(h.reconnect()).rejects.toThrow('gateway unavailable')
+
+    // Because BufferManager never received the failed HLS input, next reconnect still requests adaptive=true.
+    const retried = await h.reconnect()
+    expect(retried.adaptive).toMatchObject({ height: 1440 })
+    expect(runYtDlp).toHaveBeenNthCalledWith(3, 'https://www.youtube.com/watch?v=abcdefghijk', true, expect.any(Object))
+  })
+
+  it('keeps an explicit 720p quality cap instead of upgrading to 1080p during HLS recovery downgrade', async () => {
+    const h = harness()
+    const metadata = await h.runYtDlp()
+    metadata.formats.push(
+      { format_id: '308', protocol: 'https', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=308' } as typeof metadata.formats[number],
+      { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' } as typeof metadata.formats[number],
+    )
+    h.runYtDlp.mockClear()
+    h.runYtDlp.mockResolvedValue(metadata)
+
+    const initial = await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '720p', false)
+    expect(initial).toMatchObject({ ok: true, stream: { quality: '300' } })
+    const recovered = await h.reconnect(true)
+    expect(recovered.qualityHeight).toBe(720)
+    expect(recovered.url).toContain('/low.m3u8')
+    expect(h.runYtDlp).toHaveBeenLastCalledWith('https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object))
   })
 
   it.each(['https://user:password@8.8.8.8/x.flv'])('accepts user-provided media authentication without exposing it: %s', async (input) => {

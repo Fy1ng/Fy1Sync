@@ -245,7 +245,7 @@ describe('optional yt-dlp PO token script integration', () => {
   })
 
   /** Identify compatibility retries separately from the combined default extraction. */
-  function forked() {
+  function forked(diagnostic?: (event: YtDlpDiagnostic) => void) {
     const children: { child: ChildProcess; args: string[] }[] = []
     const launch = vi.fn((_file: string, args: string[]) => {
       const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
@@ -258,7 +258,7 @@ describe('optional yt-dlp PO token script integration', () => {
     }) }
     const killTree = vi.fn(async (child: ChildProcess) => { child.emit('close', 1) })
     const runner = new YtDlpRunner({ electronPath: '/electron.exe', networkRuntimePath: '/application/runtime/network-runtime.cjs', cookies, spawn: launch,
-      env: { PATH: 'kept' }, timeoutMs: 1000, killTree })
+      env: { PATH: 'kept' }, timeoutMs: 1000, killTree, diagnostic })
     const run = (kind: 'hls' | 'adaptive' | 'hls-fallback' | 'plain') => children.find(({ args }) => kind === 'hls-fallback'
       ? args.includes('youtube:player_client=web_safari')
       : kind === 'adaptive' ? args.includes('youtube:player_client=web;formats=incomplete')
@@ -556,5 +556,228 @@ describe('optional yt-dlp PO token script integration', () => {
     h.child.stdout!.emit('data', metadataOutput({ is_live: true }))
     h.child.emit('close', 0)
     await pending
+  })
+
+  it('fast-fails without spawning a plain fallback when provider-enabled default extraction times out', async () => {
+    vi.useFakeTimers()
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const events: YtDlpDiagnostic[] = []
+    const h = forked(event => events.push(event))
+    const pending = h.runner.resolve(url)
+    const rejected = expect(pending).rejects.toMatchObject({ message: 'yt-dlp 超时或已取消', code: 'timeout' })
+    await vi.waitFor(() => expect(h.children).toHaveLength(1))
+    await vi.advanceTimersByTimeAsync(1100)
+    await rejected
+    expect(h.children).toHaveLength(1)
+    expect(pluginCleanup).toHaveBeenCalledOnce()
+    expect(h.cleanup).toHaveBeenCalledOnce()
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'hls', status: 'failed', stopReason: 'timeout', code: 'timeout' }))
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'resolve', status: 'failed', code: 'timeout' }))
+  })
+
+  it('fast-fails without spawning a plain fallback when aborted by signal in provider mode', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const events: YtDlpDiagnostic[] = []
+    const h = forked(event => events.push(event))
+    const controller = new AbortController()
+    const pending = h.runner.resolve(url, true, { route: async () => ({ kind: 'direct' }), signal: controller.signal })
+    const rejected = expect(pending).rejects.toMatchObject({ message: 'yt-dlp 超时或已取消', code: 'cancelled' })
+    await vi.waitFor(() => expect(h.children).toHaveLength(1))
+    controller.abort()
+    await rejected
+    expect(h.children).toHaveLength(1)
+    expect(pluginCleanup).toHaveBeenCalledOnce()
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'resolve', status: 'cancelled', code: 'cancelled' }))
+  })
+
+  it('cancels an outstanding web adaptive retry when aborted by signal', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const h = forked()
+    const controller = new AbortController()
+    const pending = h.runner.resolve(url, true, { route: async () => ({ kind: 'direct' }), signal: controller.signal })
+    const rejected = expect(pending).rejects.toMatchObject({ message: 'yt-dlp 超时或已取消', code: 'cancelled' })
+    await vi.waitFor(() => expect(h.children).toHaveLength(1))
+    h.finish('hls', 0, hlsOnly)
+    await vi.waitFor(() => expect(h.children).toHaveLength(2))
+    controller.abort()
+    await rejected
+    expect(h.children).toHaveLength(2)
+    expect(pluginCleanup).toHaveBeenCalledOnce()
+  })
+
+  it('fast-fails without spawning a plain fallback when provider-enabled extraction exceeds output-limit', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const h = forked()
+    const pending = h.runner.resolve(url)
+    const rejected = expect(pending).rejects.toMatchObject({ message: 'yt-dlp 媒体信息超过大小限制', code: 'output-limit' })
+    await vi.waitFor(() => expect(h.children).toHaveLength(1))
+    h.run('hls').child.stdout!.emit('data', Buffer.alloc(17 * 1_048_576, 'a'))
+    await rejected
+    expect(h.children).toHaveLength(1)
+    expect(pluginCleanup).toHaveBeenCalledOnce()
+    expect(h.cleanup).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['ERROR: [youtube] abcdefghijk: The channel is not currently live', 'YouTube not currently live', 'not-live'],
+    ['ERROR: [youtube] abcdefghijk: The channel is not broadcasting', 'YouTube not currently live', 'not-live'],
+    ['ERROR: [youtube] abcdefghijk: Join this channel to get access to members-only content', 'YouTube members only', 'members-only'],
+    ['ERROR: [youtube] abcdefghijk: Sign in to confirm your age. This video may be inappropriate', 'YouTube age restricted', 'age-restricted'],
+    ['ERROR: [youtube] abcdefghijk: This video is not available in your country', 'YouTube geo restricted', 'geo-restricted'],
+    ['ERROR: [youtube] abcdefghijk: Private video. Sign in if you have been granted access', 'YouTube private video', 'private'],
+  ])('fast-fails deterministic YouTube refusal without plain fallback: %s', async (stderr, message, code) => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const events: YtDlpDiagnostic[] = []
+    const h = forked(event => events.push(event))
+    const pending = h.runner.resolve(url)
+    const rejected = expect(pending).rejects.toMatchObject({ message, code })
+    await vi.waitFor(() => expect(h.children).toHaveLength(1))
+    h.run('hls').child.stderr!.emit('data', Buffer.from(stderr))
+    h.finish('hls', 1)
+    await rejected
+    expect(h.children).toHaveLength(1)
+    expect(pluginCleanup).toHaveBeenCalledOnce()
+    expect(h.cleanup).toHaveBeenCalledOnce()
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'resolve', status: 'failed', code }))
+  })
+
+  it.each([
+    ['ERROR: Unable to download webpage: HTTP Error 429: Too Many Requests', 'http', 'http-429'],
+    ['ERROR: Unable to download webpage: HTTP Error 407: Proxy Authentication Required', 'proxy', 'proxy-rejected'],
+    ['ERROR: Unable to download webpage: certificate verify failed', 'connect', 'tls-certificate'],
+    ['ERROR: Unable to download webpage: Read timed out', 'connect', 'connection-timeout'],
+  ])('fast-fails StreamFailureError without spawning a plain fallback: %s', async (stderr, stage, code) => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const h = forked()
+    const pending = h.runner.resolve(url)
+    const rejected = expect(pending).rejects.toMatchObject({ failure: { stage, code } })
+    await vi.waitFor(() => expect(h.children).toHaveLength(1))
+    h.run('hls').child.stderr!.emit('data', Buffer.from(stderr))
+    h.finish('hls', 1)
+    await rejected
+    expect(h.children).toHaveLength(1)
+    expect(pluginCleanup).toHaveBeenCalledOnce()
+    expect(h.cleanup).toHaveBeenCalledOnce()
+  })
+
+  it('still falls back to plain HLS extraction after a sign-in failure in provider mode', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const h = forked()
+    const pending = h.runner.resolve(url)
+    await vi.waitFor(() => expect(h.children).toHaveLength(1))
+    h.run('hls').child.stderr!.emit('data', Buffer.from('ERROR: [youtube] abcdefghijk: Sign in required'))
+    h.finish('hls', 1)
+    await vi.waitFor(() => expect(h.children).toHaveLength(2))
+    h.finish('plain', 0, hlsOnly)
+    expect(await pending).toEqual(hlsOnly)
+    expect(h.children).toHaveLength(2)
+    expect(pluginCleanup).toHaveBeenCalledOnce()
+  })
+
+  it('skips the web adaptive retry when default extraction returns non-live metadata', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const h = forked()
+    const pending = h.runner.resolve(url)
+    await vi.waitFor(() => expect(h.children).toHaveLength(1))
+    const ended = { id: 'abcdefghijk', is_live: false, live_status: 'was_live', formats: [] }
+    h.finish('hls', 0, ended)
+    expect(await pending).toEqual(ended)
+    expect(h.children).toHaveLength(1)
+    expect(pluginCleanup).toHaveBeenCalledOnce()
+  })
+
+  it('still upgrades fast-failing members-only error to cookies-invalidated when cookie sync detects cleared auth', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const h = forked()
+    const invalidate = vi.fn()
+    const sync = vi.fn(() => ({ hadAuth: true, hasAuth: false }))
+    h.cookies.withTemporaryCookies.mockImplementationOnce(async (_platform, callback) => callback('/private/copy.txt', { invalidate, sync }))
+    const pending = h.runner.resolve(url)
+    const rejected = expect(pending).rejects.toMatchObject({ message: 'YouTube cookies invalidated', code: 'cookies-invalidated' })
+    await vi.waitFor(() => expect(h.children).toHaveLength(1))
+    h.run('hls').child.stderr!.emit('data', Buffer.from('ERROR: [youtube] abcdefghijk: Join this channel to get access to members-only content'))
+    h.finish('hls', 1)
+    await rejected
+    expect(h.children).toHaveLength(1)
+    expect(sync).toHaveBeenCalledOnce()
+    expect(pluginCleanup).toHaveBeenCalledOnce()
+  })
+
+  it('classifies fatal ERROR lines without letting earlier provider WARNING lines invert plain fallback', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    // Warning timed out + generic fatal error must still fall back to plain HLS.
+    const fallback = forked()
+    const pendingFallback = fallback.runner.resolve(url)
+    await vi.waitFor(() => expect(fallback.children).toHaveLength(1))
+    fallback.run('hls').child.stderr!.emit('data', Buffer.from(
+      'WARNING: [youtube] PO Token provider timed out\nERROR: [youtube] abcdefghijk: Requested format is not available',
+    ))
+    fallback.finish('hls', 1)
+    await vi.waitFor(() => expect(fallback.children).toHaveLength(2))
+    fallback.finish('plain', 0, hlsOnly)
+    expect(await pendingFallback).toEqual(hlsOnly)
+    expect(fallback.children).toHaveLength(2)
+
+    // Warning sign-in + fatal HTTP 429 must fast-fail without spawning plain.
+    const fastFail = forked()
+    const pendingFastFail = fastFail.runner.resolve(url)
+    const rejected = expect(pendingFastFail).rejects.toMatchObject({ failure: { stage: 'http', code: 'http-429' } })
+    await vi.waitFor(() => expect(fastFail.children).toHaveLength(1))
+    fastFail.run('hls').child.stderr!.emit('data', Buffer.from(
+      'WARNING: [youtube] Sign in required for player client\nERROR: [youtube] abcdefghijk: Unable to download webpage: HTTP Error 429: Too Many Requests',
+    ))
+    fastFail.finish('hls', 1)
+    await rejected
+    expect(fastFail.children).toHaveLength(1)
+  })
+
+  it('fast-fails instead of launching Safari when default has no playable HLS and web retry hits a deterministic refusal', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const h = forked()
+    const pending = h.runner.resolve(url)
+    const rejected = expect(pending).rejects.toMatchObject({ message: 'YouTube private video', code: 'private' })
+    await vi.waitFor(() => expect(h.children).toHaveLength(1))
+    h.finish('hls', 0, videoOnly)
+    await vi.waitFor(() => expect(h.children).toHaveLength(2))
+    h.run('adaptive').child.stderr!.emit('data', Buffer.from('ERROR: [youtube] abcdefghijk: Private video. Sign in if you have been granted access'))
+    h.finish('adaptive', 1)
+    await rejected
+    expect(h.children).toHaveLength(2)
+    expect(pluginCleanup).toHaveBeenCalledOnce()
+  })
+
+  it('preserves fast-fail errors when plugin disposal throws and honors abort triggered during plugin disposal', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    vi.mocked(prepareScriptOnlyPotPlugin).mockResolvedValueOnce({
+      pluginDir: '/private/script-only',
+      dispose: vi.fn(async () => { throw new Error('EBUSY cleanup failed') }),
+    })
+    const failed = forked()
+    const pendingFailed = failed.runner.resolve(url)
+    const rejectedFailed = expect(pendingFailed).rejects.toMatchObject({ message: 'YouTube private video', code: 'private' })
+    await vi.waitFor(() => expect(failed.children).toHaveLength(1))
+    failed.run('hls').child.stderr!.emit('data', Buffer.from('ERROR: [youtube] abcdefghijk: Private video'))
+    failed.finish('hls', 1)
+    await rejectedFailed
+    expect(failed.children).toHaveLength(1)
+
+    let finishDispose!: () => void
+    vi.mocked(prepareScriptOnlyPotPlugin).mockResolvedValueOnce({
+      pluginDir: '/private/script-only',
+      dispose: vi.fn(() => new Promise<void>(resolve => { finishDispose = resolve })),
+    })
+    const events: YtDlpDiagnostic[] = []
+    const aborted = forked(event => events.push(event))
+    const controller = new AbortController()
+    const pendingAborted = aborted.runner.resolve(url, true, { route: async () => ({ kind: 'direct' }), signal: controller.signal })
+    const rejectedAborted = expect(pendingAborted).rejects.toMatchObject({ message: 'yt-dlp 超时或已取消', code: 'cancelled' })
+    await vi.waitFor(() => expect(aborted.children).toHaveLength(1))
+    aborted.finish('hls', 0, adaptiveFixture)
+    await vi.waitFor(() => expect(finishDispose).toBeTypeOf('function'))
+    controller.abort()
+    finishDispose()
+    await rejectedAborted
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'resolve', status: 'cancelled', code: 'cancelled' }))
+    expect(events).not.toContainEqual(expect.objectContaining({ stage: 'resolve', status: 'resolved' }))
   })
 })
