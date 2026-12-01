@@ -166,7 +166,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 
 <p align="center">
   <img src="assets/readme/align-options.webp" width="49%" alt="对齐选项面板: 比赛中保持对齐开关, 基础模式和画面匹配两种识别模式, 以及仅测量按钮.">
-  <img src="assets/readme/shortcuts.webp" width="49%" alt="设置里的快捷键页面: 播放暂停, 主画面后退和前进, 回退画面, 回退解说等动作及其按键.">
+  <img src="assets/readme/shortcuts.webp" width="49%" alt="设置里的快捷键页面: 播放暂停, 主画面后退和前进, 回退画面, 快进画面等动作及其按键.">
 </p>
 
 ## 支持的平台

@@ -56,6 +56,11 @@ function Volume({ role }: { role: SourceRole }): React.ReactNode {
   const muteAction = role === 'official' ? 'toggleOfficialMute' : 'toggleCommentaryMute'
   const baseTitle = shortcutTitle(actionLabel, settings.shortcuts[muteAction], settings.shortcutsEnabled)
   const buttonTitle = castMuted ? `${baseTitle}（投屏时已静音本机）` : baseTitle
+  const sliderTitle = castMuted
+    ? (persistedMuted
+      ? `${label}已静音（关闭投屏静音或停止投屏后仍保持静音）`
+      : `${label}音量 ${percent}%（已记录音量，关闭投屏静音或停止投屏后生效）`)
+    : undefined
   return (
     <div
       className="volume"
@@ -71,7 +76,7 @@ function Volume({ role }: { role: SourceRole }): React.ReactNode {
       </button>
       <input type="range" min={0} max={100} step={1} value={percent} aria-label={`${label}音量`}
         aria-valuetext={castMuted ? `${percent}%（投屏时已静音本机）` : `${percent}%`}
-        title={castMuted ? `${label}音量 ${percent}%（已记录音量，关闭投屏静音或停止投屏后生效）` : undefined}
+        title={sliderTitle}
         style={{ '--fill': `${percent}%` } as React.CSSProperties}
         onChange={(event) => session.setVolume(role, Number(event.target.value) / 100)} />
     </div>

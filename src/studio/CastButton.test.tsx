@@ -371,6 +371,8 @@ describe('CastButton', () => {
       return () => {}
     })
     const startDeferreds: Array<(value: { ok: true; value: CastState }) => void> = []
+    let deferStopCast = false
+    const stopDeferreds: Array<(value: { ok: true; value: CastState }) => void> = []
     featureSpy.mockImplementation(async (method) => {
       if (method === 'getCastState') return { ok: true, value: baseState } as never
       if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: false, ruleExists: false, programMatches: false } } as never
@@ -378,7 +380,12 @@ describe('CastButton', () => {
       if (method === 'startCast') {
         return await new Promise<{ ok: true; value: CastState }>(resolve => { startDeferreds.push(resolve) }) as never
       }
-      if (method === 'stopCast') return { ok: true, value: baseState } as never
+      if (method === 'stopCast') {
+        if (deferStopCast) {
+          return await new Promise<{ ok: true; value: CastState }>(resolve => { stopDeferreds.push(resolve) }) as never
+        }
+        return { ok: true, value: baseState } as never
+      }
       return { ok: true, value: { accepted: true } } as never
     })
 
@@ -418,18 +425,24 @@ describe('CastButton', () => {
     expect(muteSwitch).toBeChecked()
     expect(session.engine.element('commentary').muted).toBe(true)
 
-    // Stop cast, then test Case 3: stale startCast resolving after auto-stop stopCast is rejected
-    // and busy is cleared so reloading a source re-enables the start button.
+    // Stop cast, then test Case 3: auto-stop keeps busy disabled until stopCast settles,
+    // rejects stale startCast, and clears busy so reloading a source re-enables the start button.
     await user.click(screen.getByRole('button', { name: '停止投屏并释放端口' }))
     await waitFor(() => expect(session.engine.element('commentary').muted).toBe(false))
     await user.click(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' }))
     const staleStart = startDeferreds.shift()!
     act(() => { featureListener?.({ topic: 'cast', data: startingState }) })
     expect(session.engine.element('commentary').muted).toBe(true)
+    deferStopCast = true
     act(() => {
       session.unloadSource('commentary')
       session.flush()
     })
+    await waitFor(() => expect(stopDeferreds).toHaveLength(1))
+    // While auto-stop stopCast is still in flight, the stop button stays disabled to prevent concurrent stops.
+    expect(screen.getByRole('button', { name: '停止投屏并释放端口' })).toBeDisabled()
+    await act(async () => { stopDeferreds.shift()!({ ok: true, value: baseState }) })
+    deferStopCast = false
     await waitFor(() => expect(session.engine.element('commentary').muted).toBe(false))
     await act(async () => { staleStart({ ok: true, value: activeState }) })
     expect(session.engine.element('commentary').muted).toBe(false)
@@ -510,5 +523,88 @@ describe('CastButton', () => {
     await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('stopCast', undefined))
     expect(session.engine.element('commentary').muted).toBe(true)
     expect(screen.getByText('局域网流已开启')).toBeInTheDocument()
+  })
+
+  it('keeps scan results when a concurrent online refresh fails and merges devices without reverting active cast', async () => {
+    const user = userEvent.setup()
+    const baseState = idleCastState()
+    const scannedLivingRoom = idleCastState({
+      devices: [{
+        id: 'uuid:tv-living',
+        friendlyName: '客厅电视',
+        manufacturer: 'Sony',
+        address: '192.168.1.50',
+        location: 'http://192.168.1.50:8080/desc.xml',
+        avTransportControlUrl: 'http://192.168.1.50:8080/ctl',
+      }],
+    })
+    const scannedBedroom = idleCastState({
+      devices: [{
+        id: 'uuid:tv-bedroom',
+        friendlyName: '卧室电视',
+        manufacturer: 'LG',
+        address: '192.168.1.51',
+        location: 'http://192.168.1.51:8080/desc.xml',
+        avTransportControlUrl: 'http://192.168.1.51:8080/ctl',
+      }],
+    })
+    const activeState = idleCastState({
+      phase: 'active',
+      devices: scannedLivingRoom.devices,
+      endpoints: {
+        baseUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef',
+        hlsUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/index.m3u8',
+        tsUrl: null,
+        mp4Url: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/live.mp4',
+        watchUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/watch',
+        bindAddress: '192.168.1.23',
+        port: 54321,
+      },
+    })
+    let featureListener: ((event: { topic: string; data: unknown }) => void) | undefined
+    subscribeSpy.mockImplementation(cb => {
+      featureListener = cb as typeof featureListener
+      return () => {}
+    })
+    let failGetCastState = false
+    const scanDeferreds: Array<(value: { ok: true; value: CastState }) => void> = []
+    featureSpy.mockImplementation(async (method) => {
+      if (method === 'getCastState') {
+        if (failGetCastState) return { ok: false, code: 'network-error', message: 'refresh failed' } as never
+        return { ok: true, value: baseState } as never
+      }
+      if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: false, ruleExists: false, programMatches: false } } as never
+      if (method === 'scanCastDevices') {
+        return await new Promise<{ ok: true; value: CastState }>(resolve => { scanDeferreds.push(resolve) }) as never
+      }
+      return { ok: true, value: { accepted: true } } as never
+    })
+
+    await session.loadSource('commentary', {
+      input: 'commentary', url: 'app://app/test-sources/commentary.mp4', kind: 'file', label: 'Commentary', viaProxy: false, loop: false,
+    })
+    primeMediaElement(session.engine.element('commentary'), { duration: 600, currentTime: 100 })
+    session.flush()
+
+    render(<SessionProvider session={session}><CastButton /></SessionProvider>)
+    await user.click(screen.getByRole('button', { name: '局域网投屏' }))
+    await waitFor(() => expect(scanDeferreds).toHaveLength(1))
+
+    // Concurrent online network refresh fails while scan is in flight -> must NOT discard scan result.
+    failGetCastState = true
+    act(() => { window.dispatchEvent(new Event('online')) })
+    await act(async () => { scanDeferreds.shift()!({ ok: true, value: scannedLivingRoom }) })
+    expect(await screen.findByText('客厅电视')).toBeInTheDocument()
+
+    // Manual refresh starts a new scan; authoritative active push lands mid-scan; scan result merges devices without reverting active/mute.
+    failGetCastState = false
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(scanDeferreds).toHaveLength(1))
+    act(() => { featureListener?.({ topic: 'cast', data: activeState }) })
+    expect(session.engine.element('commentary').muted).toBe(true)
+    await act(async () => { scanDeferreds.shift()!({ ok: true, value: scannedBedroom }) })
+    expect(screen.getByText('卧室电视')).toBeInTheDocument()
+    expect(screen.getByText('局域网流已开启')).toBeInTheDocument()
+    expect(session.engine.element('commentary').muted).toBe(true)
   })
 })

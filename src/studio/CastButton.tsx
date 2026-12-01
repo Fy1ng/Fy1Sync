@@ -82,6 +82,8 @@ export function CastButton(): React.ReactNode {
   const castRef = useRef<CastState | null>(null)
   const castOpSeqRef = useRef(0)
   const castStateRevRef = useRef(0)
+  const querySeqRef = useRef(0)
+  const scanSeqRef = useRef(0)
   const selectedInterfaceRef = useRef('')
   const autoStopInFlightRef = useRef(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -125,6 +127,29 @@ export function CastButton(): React.ReactNode {
     return next
   }, [syncLocalMute])
 
+  const applyQueryCastState = useCallback((value: unknown, baseRev: number, querySeq: number): CastState | null => {
+    if (baseRev !== castStateRevRef.current || querySeq !== querySeqRef.current) {
+      return castRef.current
+    }
+    return applyCastState(value)
+  }, [applyCastState])
+
+  const applyScanCastState = useCallback((value: unknown, baseRev: number, scanSeq: number): void => {
+    if (scanSeq !== scanSeqRef.current) return
+    if (baseRev === castStateRevRef.current) {
+      applyCastState(value)
+      return
+    }
+    const scanned = readCastState(value)
+    if (!scanned) return
+    setCast(current => {
+      if (!current) return current
+      const merged: CastState = { ...current, devices: scanned.devices, scanning: scanned.scanning }
+      castRef.current = merged
+      return merged
+    })
+  }, [applyCastState])
+
   // Keep default video/audio role valid when only one source is loaded.
   useEffect(() => {
     if (officialLoaded && commentaryLoaded) return
@@ -144,9 +169,10 @@ export function CastButton(): React.ReactNode {
       if (live && event.topic === 'cast') applyCastState(event.data, { authoritative: true })
     })
     const refreshState = () => {
-      const rev = ++castStateRevRef.current
+      const baseRev = castStateRevRef.current
+      const querySeq = ++querySeqRef.current
       void apiClient.feature('getCastState', undefined).then(result => {
-        if (live && result?.ok && rev === castStateRevRef.current) applyCastState(result.value)
+        if (live && result?.ok) applyQueryCastState(result.value, baseRev, querySeq)
       }).catch(() => {})
     }
     refreshState()
@@ -159,7 +185,7 @@ export function CastButton(): React.ReactNode {
       window.removeEventListener('online', onNetworkChange)
       window.removeEventListener('offline', onNetworkChange)
     }
-  }, [applyCastState])
+  }, [applyCastState, applyQueryCastState])
 
   // Decision 3 (Option B): refresh LAN interfaces, automatically scan LAN DLNA devices when
   // opening the popover, and query read-only Windows firewall status (no UAC).
@@ -170,18 +196,22 @@ export function CastButton(): React.ReactNode {
     void apiClient.feature('getCastFirewallStatus', undefined).then(res => {
       if (!cancelled && res.ok) setFirewall(res.value)
     }).catch(() => {})
-    const stateRev = ++castStateRevRef.current
+    const baseRev = castStateRevRef.current
+    const querySeq = ++querySeqRef.current
+    const scanTokenBefore = scanSeqRef.current
     void apiClient.feature('getCastState', undefined).then(result => {
       if (cancelled || !result?.ok) return
-      const next = stateRev === castStateRevRef.current ? applyCastState(result.value) : castRef.current
+      const next = applyQueryCastState(result.value, baseRev, querySeq)
+      if (scanTokenBefore !== scanSeqRef.current) return
       const iface = resolveSelectedInterface(selectedInterfaceRef.current, next)
-      const scanRev = ++castStateRevRef.current
+      const scanBaseRev = castStateRevRef.current
+      const scanSeq = ++scanSeqRef.current
       void apiClient.feature('scanCastDevices', iface ? { bindAddress: iface } : undefined).then(scanRes => {
-        if (!cancelled && scanRes?.ok && scanRev === castStateRevRef.current) applyCastState(scanRes.value)
+        if (!cancelled && scanRes?.ok) applyScanCastState(scanRes.value, scanBaseRev, scanSeq)
       }).catch(() => {})
     }).catch(() => {})
     return () => { cancelled = true }
-  }, [menu.open, applyCastState])
+  }, [menu.open, applyQueryCastState, applyScanCastState])
 
   const castActive = isCastActive(cast)
 
@@ -234,8 +264,8 @@ export function CastButton(): React.ReactNode {
     if (autoStopInFlightRef.current) return
     autoStopInFlightRef.current = true
     const opSeq = ++castOpSeqRef.current
-    // Clear any in-flight start/push busy lock superseded by this automatic stop.
-    setBusy(false)
+    // Keep controls busy until auto-stop finishes so the user cannot fire a concurrent stopCast.
+    setBusy(true)
     void apiClient.feature('stopCast', undefined).then(res => {
       if (opSeq !== castOpSeqRef.current) return
       if (res.ok) applyCastState(res.value, { authoritative: true })
@@ -332,24 +362,28 @@ export function CastButton(): React.ReactNode {
 
   const triggerScan = async (ifaceOverride?: string) => {
     setProblem(null)
+    const scanSeq = ++scanSeqRef.current
     let iface = ifaceOverride
     if (!iface) {
-      const stateRev = ++castStateRevRef.current
+      const baseRev = castStateRevRef.current
+      const querySeq = ++querySeqRef.current
       const stateRes = await apiClient.feature('getCastState', undefined).catch(() => null)
+      if (scanSeq !== scanSeqRef.current) return
       if (stateRes?.ok) {
-        const next = stateRev === castStateRevRef.current ? applyCastState(stateRes.value) : castRef.current
+        const next = applyQueryCastState(stateRes.value, baseRev, querySeq)
         iface = resolveSelectedInterface(selectedInterfaceRef.current, next) || undefined
       } else {
         iface = selectedInterfaceRef.current || undefined
       }
     }
     try {
-      const scanRev = ++castStateRevRef.current
+      const scanBaseRev = castStateRevRef.current
       const res = await apiClient.feature('scanCastDevices', iface ? { bindAddress: iface } : undefined)
+      if (scanSeq !== scanSeqRef.current) return
       if (!res.ok) { setProblem(res); return }
-      if (scanRev === castStateRevRef.current) applyCastState(res.value)
+      applyScanCastState(res.value, scanBaseRev, scanSeq)
     } catch (caught) {
-      setProblem(displayError(caught, '扫描局域网设备失败'))
+      if (scanSeq === scanSeqRef.current) setProblem(displayError(caught, '扫描局域网设备失败'))
     }
   }
 
