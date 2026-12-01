@@ -81,8 +81,12 @@ export interface BufferState {
 export interface StagedBuffer {
   readonly generation: string
   readonly url: string
-  commit(): Promise<{ url: string; generation: string }>
+  commit(): { url: string; generation: string }
   discard(): Promise<void>
+}
+export interface BufferStartOptions {
+  /** Optional pre-allocated generation token so callers own the handle before async mkdir completes. */
+  generation?: string
 }
 export interface BufferChild {
   pid?: number
@@ -112,6 +116,8 @@ export interface BufferManagerOptions {
   adaptiveFailures?: number
   pullAdaptive?: typeof pullAdaptive
   adaptiveTransport?: typeof adaptiveTransport
+  /** Optional directory creator override for testing async mkdir/stop/dispose races. */
+  makeDir?: (target: string) => Promise<void>
   /** Optional directory remover override for testing EBUSY / cleanup resilience. */
   removeDir?: (target: string) => Promise<void>
 }
@@ -143,7 +149,7 @@ interface RoleSession {
   staged: boolean; onState?: (state: BufferState) => void; onSessionState?: (state: BufferState) => void; stagedDiscard?: Promise<void>
   run?: Run; nextRun: number; nextSequence: number; removedDiscontinuities: number; segments: Segment[]
   discarded: { uri: string; deleteAfter: number }[]; attempts: number; retry?: unknown
-  adaptiveHeight?: number; adaptiveAttempts: number; preSegmentAuthFailures: number; hlsOnly: boolean; notice?: BufferNotice
+  adaptiveHeight?: number; adaptiveAttempts: number; preSegmentAuthFailures: number; lastPreSegmentAuthFailure?: StreamFailure; hlsOnly: boolean; notice?: BufferNotice
   outputContainer?: 'fmp4' | 'ts'
   media?: Readonly<MediaNetworkOptions>
 }
@@ -151,11 +157,13 @@ const defaultClock: BufferClock = { now: Date.now, setTimeout: (fn, ms) => setTi
 const ROLES: Role[] = ['official', 'commentary']
 const SEGMENT = /^segment_\d+_\d{9}\.(?:ts|m4s)$/
 const INIT = /^init_\d+\.mp4$/
+const GENERATION_TOKEN = /^[a-zA-Z0-9_-]{1,128}$/
 // This limits ffmpeg's private manifest memory only. The published window is
 // independently selected by summed EXTINF durations, never by this count.
 const RAW_MANIFEST_SEGMENTS = 8192
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 const PUBLISH_RETRY_MS = [10, 25, 50, 100] as const
+const PENDING_CLEANUP_RETRY_MS = 500
 
 export class BufferManager {
   private readonly sessionId = randomUUID()
@@ -164,6 +172,8 @@ export class BufferManager {
   private readonly roles = new Map<Role, RoleSession>()
   private readonly stagedSessions = new Set<RoleSession>()
   private readonly pendingRetirements = new Set<Promise<void>>()
+  private readonly pendingCleanupDirs = new Set<string>()
+  private cleanupRetryTimer?: unknown
   private readonly listeners = new Set<(state: BufferState) => void>()
   private readonly snapshotListeners = new Set<(role: Role, snapshot: BufferRoleSnapshot | null) => void>()
   private readonly kills = new WeakMap<BufferChild, Promise<void>>()
@@ -203,26 +213,38 @@ export class BufferManager {
   }
 
   /** Resolving and buffering continue asynchronously; events report readiness. */
-  async start(role: Role, resolve: (hlsOnly?: boolean) => Promise<BufferInput>): Promise<{ url: string; generation: string }> {
+  async start(
+    role: Role,
+    resolve: (hlsOnly?: boolean) => Promise<BufferInput>,
+    options?: BufferStartOptions,
+  ): Promise<{ url: string; generation: string }> {
     assertRole(role)
     if (this.disposed) throw new Error('缓冲管理器已关闭')
+    const generation = allocateGeneration(options?.generation)
     const previous = this.roles.get(role)
     if (previous) this.cancel(previous)
-    const generation = randomUUID()
     const session: RoleSession = {
       role, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: false,
       nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false,
     }
     this.roles.set(role, session)
     this.emit(session, 'starting')
+    this.triggerPendingCleanupSweep()
     return await this.transition(role, async () => {
       if (previous) await this.cleanup(previous, true)
       if (!this.current(session)) throw new Error('缓冲操作已取消')
-      await mkdir(session.directory, { recursive: true, mode: 0o700 })
-      if (!this.current(session)) throw new Error('缓冲操作已取消')
+      await this.makeDirectoryTracked(session.directory)
+      if (!this.current(session)) {
+        this.retireDirectoryInBackground(session.directory)
+        throw new Error('缓冲操作已取消')
+      }
       const url = this.route.activate(role, session.generation, session.directory)
       session.url = url
       await this.publish(session)
+      if (!this.current(session)) {
+        this.retireDirectoryInBackground(session.directory)
+        throw new Error('缓冲操作已取消')
+      }
       void this.launch(session)
       return { url, generation: session.generation }
     }).catch(error => {
@@ -235,27 +257,36 @@ export class BufferManager {
    * Buffer a candidate stream in an isolated directory without disturbing the active published
    * buffer or route for `role`. Call `commit()` once playable, or `discard()` on failure/cancel.
    */
-  async stage(role: Role, resolve: (hlsOnly?: boolean) => Promise<BufferInput>, onState?: (state: BufferState) => void): Promise<StagedBuffer> {
+  async stage(
+    role: Role,
+    resolve: (hlsOnly?: boolean) => Promise<BufferInput>,
+    onState?: (state: BufferState) => void,
+    options?: BufferStartOptions,
+  ): Promise<StagedBuffer> {
     assertRole(role)
     if (this.disposed) throw new Error('缓冲管理器已关闭')
-    const generation = randomUUID()
+    const generation = allocateGeneration(options?.generation)
     const session: RoleSession = {
       role, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: true, onState,
       nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false,
     }
     this.stagedSessions.add(session)
+    this.triggerPendingCleanupSweep()
     const discard = (): Promise<void> => {
       if (session.stagedDiscard) return session.stagedDiscard
-      session.stagedDiscard = (async () => {
+      const task = (async () => {
         if (!this.stagedSessions.has(session) && this.roles.get(role) === session) return
         this.stagedSessions.delete(session)
         this.cancelDetached(session)
         await this.cleanup(session, true)
       })()
-      return session.stagedDiscard
+      session.stagedDiscard = task
+      // Register synchronously BEFORE any await so dispose() never finishes ahead of an in-flight discard().
+      this.trackBackgroundOp(task)
+      return task
     }
     try {
-      await mkdir(session.directory, { recursive: true, mode: 0o700 })
+      await this.makeDirectoryTracked(session.directory)
       if (!this.current(session)) throw new Error('缓冲操作已取消')
       await this.publish(session)
       if (!this.current(session)) throw new Error('缓冲操作已取消')
@@ -265,15 +296,14 @@ export class BufferManager {
       await discard()
       throw error
     }
-    const candidateUrl = `app://app/buffer/${this.sessionId}/${role}/${session.generation}/index.m3u8`
+    const sessionId = this.sessionId
     return {
       get generation() { return session.generation },
-      get url() { return session.url ?? candidateUrl },
-      commit: async () => await this.transition(role, async () => {
+      get url() { return session.url ?? `app://app/buffer/${sessionId}/${role}/${session.generation}/index.m3u8` },
+      commit: (): { url: string; generation: string } => {
         if (this.disposed || session.cancelled || !this.stagedSessions.has(session)) throw new Error('缓冲操作已取消')
-        // Route swap and active-slot handoff are strictly atomic in memory with no await points:
-        // retiring the previous child/directory runs in the background so transient EBUSY errors
-        // can never roll back or split ownership of the newly committed generation.
+        // Strictly synchronous atomic handoff: zero await points between retiring the previous
+        // active role and activating the new generation, so no concurrent caller can interleave.
         const previous = this.roles.get(role)
         if (previous) this.cancelDetached(previous)
         this.stagedSessions.delete(session)
@@ -286,8 +316,9 @@ export class BufferManager {
         const phase: BufferPhase = session.run && this.isReady(session, session.run) ? 'ready' : 'buffering'
         this.emit(session, phase)
         if (previous) this.retireInBackground(previous)
+        this.triggerPendingCleanupSweep()
         return { url, generation: session.generation }
-      }),
+      },
       discard,
     }
   }
@@ -341,6 +372,10 @@ export class BufferManager {
   dispose(): Promise<void> {
     if (this.disposal) return this.disposal
     this.disposed = true
+    if (this.cleanupRetryTimer !== undefined) {
+      this.clock.clearTimeout(this.cleanupRetryTimer)
+      this.cleanupRetryTimer = undefined
+    }
     this.disposal = (async () => {
       const stagedRoles = [...this.stagedSessions].map(item => item.role)
       await Promise.all([...new Set([...ROLES, ...this.roles.keys(), ...this.transitions.keys(), ...stagedRoles])].map(role => this.stop(role)))
@@ -348,9 +383,18 @@ export class BufferManager {
       this.stagedSessions.clear()
       for (const item of remainingStaged) this.cancelDetached(item)
       await Promise.all(remainingStaged.map(item => this.cleanup(item, true)))
-      await Promise.allSettled([...this.pendingRetirements])
+      // Drain all tracked in-flight discards, mkdirs and background retirements (including
+      // follow-up cleanups spawned after an in-flight mkdir finishes during disposal).
+      while (this.pendingRetirements.size > 0) {
+        await Promise.allSettled([...this.pendingRetirements])
+      }
+      if (this.pendingCleanupDirs.size > 0) {
+        const dirs = [...this.pendingCleanupDirs]
+        this.pendingCleanupDirs.clear()
+        await Promise.allSettled(dirs.map(dir => this.removeDirectorySafe(dir, true, false)))
+      }
       this.route.clear()
-      await this.removeDirectorySafe(this.sessionRoot, true)
+      await this.removeDirectorySafe(this.sessionRoot, true, false)
       this.listeners.clear()
       this.snapshotListeners.clear()
     })()
@@ -477,8 +521,8 @@ export class BufferManager {
         // old URL keeps serving its old-container index.m3u8 until atomic route rotation.
         const nextGeneration = randomUUID()
         const nextDirectory = path.join(this.sessionRoot, session.role, nextGeneration)
-        await mkdir(nextDirectory, { recursive: true, mode: 0o700 })
-        if (!this.current(session, run)) {
+        await this.makeDirectoryTracked(nextDirectory)
+        if (!this.current(session, run) || this.disposed) {
           this.retireDirectoryInBackground(nextDirectory)
           return
         }
@@ -661,6 +705,7 @@ export class BufferManager {
       added = true
     }
     if (added) {
+      session.lastPreSegmentAuthFailure = undefined
       const now = this.clock.now()
       run.lastProgress = now
       run.firstProgress ??= now
@@ -668,6 +713,7 @@ export class BufferManager {
       // successful reconnect must not create an endless rapid restart loop.
       if (now - run.firstProgress >= 30_000) { session.attempts = 0; session.adaptiveAttempts = 0 }
       const firstPublishOfRun = !run.published
+      const candidateUrlFor = (s: RoleSession) => s.url ?? `app://app/buffer/${this.sessionId}/${s.role}/${s.generation}/index.m3u8`
       if (isolatedRotation && containerRotated && stagedContainer) {
         // Write the complete new-container manifest inside the isolated generation directory FIRST,
         // so the old URL continues serving its untouched old-container index.m3u8 until route activation.
@@ -688,6 +734,8 @@ export class BufferManager {
           this.notifySnapshot(session.role, this.snapshot(session.role))
           try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
           try { run.onUrlRotated?.(session.url, session.generation) } catch { /* Isolate observers. */ }
+        } else {
+          try { run.onRunPublished?.({ url: candidateUrlFor(session), generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
         }
         this.retireDirectoryInBackground(previousDirectory)
       } else {
@@ -714,8 +762,8 @@ export class BufferManager {
           await this.publish(session)
           if (!this.current(session, run)) return
           run.published = true
-          if (firstPublishOfRun && !session.staged && session.url) {
-            try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: false }) } catch { /* Isolate observers. */ }
+          if (firstPublishOfRun) {
+            try { run.onRunPublished?.({ url: candidateUrlFor(session), generation: session.generation, containerRotated }) } catch { /* Isolate observers. */ }
           }
         }
       }
@@ -799,9 +847,14 @@ export class BufferManager {
     // Bounded pre-first-segment media 401/403 budget: allow rotating CDN lines on the same tier
     // up to `preSegmentAuthLimit`, then fail fast so Acquisition can downgrade quality.
     const authLimit = run.preSegmentAuthLimit ?? (run.videoCodec === 'hevc' ? 1 : undefined)
+    if (!session.segments.length && session.lastPreSegmentAuthFailure && failure.code === 'huya-no-untried-cdn') {
+      this.emit(session, 'failed', { reason, failure: session.lastPreSegmentAuthFailure, retriesRemaining: 0 })
+      return
+    }
     if (authLimit !== undefined && !session.segments.length
       && failure.stage === 'http' && failure.source !== 'page'
       && (failure.status === 401 || failure.status === 403)) {
+      session.lastPreSegmentAuthFailure = failure
       session.preSegmentAuthFailures++
       if (session.preSegmentAuthFailures >= authLimit) {
         this.emit(session, 'failed', { reason, failure, retriesRemaining: 0 })
@@ -844,30 +897,72 @@ export class BufferManager {
     void result.catch(() => { this.kills.delete(child) })
     return result
   }
+  private trackBackgroundOp(task: Promise<unknown>): void {
+    const tracked = task.then(() => {}, () => {})
+    this.pendingRetirements.add(tracked)
+    void tracked.finally(() => { this.pendingRetirements.delete(tracked) })
+  }
+  private makeDirectoryTracked(directory: string): Promise<void> {
+    const creator = this.options.makeDir ?? (async (target: string) => { await mkdir(target, { recursive: true, mode: 0o700 }) })
+    const task = creator(directory)
+    this.trackBackgroundOp(task)
+    return task
+  }
   private retireInBackground(session: RoleSession): void {
-    const task = this.cleanup(session, true).catch(() => {})
-    this.pendingRetirements.add(task)
-    void task.finally(() => { this.pendingRetirements.delete(task) })
+    this.trackBackgroundOp(this.cleanup(session, true))
   }
   private retireDirectoryInBackground(directory: string): void {
-    const task = this.removeDirectorySafe(directory, true).catch(() => {})
-    this.pendingRetirements.add(task)
-    void task.finally(() => { this.pendingRetirements.delete(task) })
+    this.trackBackgroundOp(this.removeDirectorySafe(directory, true))
   }
-  private async removeDirectorySafe(directory: string, bestEffort: boolean): Promise<void> {
+  private schedulePendingCleanupSweep(): void {
+    if (this.disposed || this.cleanupRetryTimer !== undefined || this.pendingCleanupDirs.size === 0) return
+    this.cleanupRetryTimer = this.clock.setTimeout(() => {
+      this.cleanupRetryTimer = undefined
+      this.triggerPendingCleanupSweep()
+    }, PENDING_CLEANUP_RETRY_MS)
+  }
+  private triggerPendingCleanupSweep(): void {
+    if (this.disposed || this.pendingCleanupDirs.size === 0) return
+    const dirs = [...this.pendingCleanupDirs]
+    const remover = this.options.removeDir ?? ((target: string) => rm(target, { recursive: true, force: true }))
+    const task = Promise.all(dirs.map(async dir => {
+      try {
+        await remover(dir)
+        this.pendingCleanupDirs.delete(dir)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code ?? ''
+        if (code === 'ENOENT') this.pendingCleanupDirs.delete(dir)
+      }
+    })).then(() => {
+      if (this.pendingCleanupDirs.size > 0 && !this.disposed) this.schedulePendingCleanupSweep()
+    })
+    this.trackBackgroundOp(task)
+  }
+  private async removeDirectorySafe(directory: string, bestEffort: boolean, deferOnBusy = true): Promise<void> {
     const remover = this.options.removeDir ?? ((target: string) => rm(target, { recursive: true, force: true }))
     for (let attempt = 0; ; attempt++) {
       try {
         await remover(directory)
+        this.pendingCleanupDirs.delete(directory)
         return
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code ?? ''
+        if (code === 'ENOENT') {
+          this.pendingCleanupDirs.delete(directory)
+          return
+        }
         const delay = PUBLISH_RETRY_MS[attempt]
         if (delay !== undefined && ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(code)) {
           await new Promise<void>(resolve => setTimeout(resolve, delay))
           continue
         }
-        if (bestEffort) return
+        if (bestEffort) {
+          if (deferOnBusy && !this.disposed && ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(code)) {
+            this.pendingCleanupDirs.add(directory)
+            this.schedulePendingCleanupSweep()
+          }
+          return
+        }
         throw error
       }
     }
@@ -1023,6 +1118,11 @@ function commercialBreakFor(session: RoleSession): BufferCommercialBreak | undef
   return { live, ranges }
 }
 function positive(value: number): number { if (!Number.isFinite(value) || value <= 0) throw new Error('invalid buffer timing'); return value }
+function allocateGeneration(requested?: string): string {
+  if (requested === undefined) return randomUUID()
+  if (!GENERATION_TOKEN.test(requested)) throw new Error('invalid buffer generation')
+  return requested
+}
 function assertRole(role: Role): void { if (!isStreamId(role)) throw new Error('无效的播放会话') }
 
 /** ffmpeg is detached on POSIX, so the process group is the whole child tree. */

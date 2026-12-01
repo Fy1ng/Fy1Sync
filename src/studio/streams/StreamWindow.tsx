@@ -95,8 +95,9 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const idRef = useRef(id)
   idRef.current = id
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const qualityOpId = useRef(0)
-  const manualSwitchInFlight = useRef(false)
+  const manualOpId = useRef(0)
+  const autoSwitchingRef = useRef(false)
+  const wasExternalSwitching = useRef(false)
   const hevcAbort = useRef<AbortController | null>(null)
   const hevcVerifiedKey = useRef<string | null>(null)
   const hevcRecovery = useRef<{
@@ -105,6 +106,8 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     previousQuality?: string
     firstFailedLabel?: string
   } | null>(null)
+  const [manualSwitching, setManualSwitching] = useState(false)
+  const [hevcRecheckNonce, setHevcRecheckNonce] = useState(0)
   const [draft, setDraft] = useState<Rect | null>(null)
   const [muted, setMuted] = useState(true)
   const [volume, setVolume] = useState(1)
@@ -209,11 +212,26 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     // The view object changes with every buffer report; only these fields mean a new source.
   }, [id, registry, view.phase, view.bufferGeneration, stream?.url, stream?.kind, stream?.quality, stream?.bufferGeneration])
 
+  // External/manual `view.switching` aborts in-flight HEVC picture waits, while `view.switching`
+  // caused by our OWN auto HEVC recovery must never abort the ongoing recovery loop.
+  useEffect(() => {
+    if (view.switching && !autoSwitchingRef.current) {
+      wasExternalSwitching.current = true
+      hevcAbort.current?.abort()
+      hevcAbort.current = null
+    } else if (!view.switching && wasExternalSwitching.current) {
+      wasExternalSwitching.current = false
+      if (!autoSwitchingRef.current && !manualSwitching) {
+        setHevcRecheckNonce(n => n + 1)
+      }
+    }
+  }, [view.switching, manualSwitching])
+
   // Independently verify decoded video frames for any active HEVC rendition (initial auto-load,
   // manual switch, downgraded HEVC tier, or HEVC rollback) so StrictMode cleanups cannot skip it.
-  // Manual switches and backend `view.switching` immediately abort and supersede in-flight checks.
+  // Only manual operations or external source/key replacements can supersede auto HEVC recovery.
   useEffect(() => {
-    if (view.switching || manualSwitchInFlight.current) {
+    if (manualSwitching || (view.switching && !autoSwitchingRef.current)) {
       hevcAbort.current?.abort()
       hevcAbort.current = null
       return
@@ -231,10 +249,10 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     if (hevcVerifiedKey.current === key) return
     let live = true
     const controller = new AbortController()
-    const opId = qualityOpId.current
+    const opId = manualOpId.current
     hevcAbort.current?.abort()
     hevcAbort.current = controller
-    const stillActive = () => live && !controller.signal.aborted && !manualSwitchInFlight.current && opId === qualityOpId.current && entry.loadedKey === key
+    const stillActive = () => live && !controller.signal.aborted && opId === manualOpId.current && entry.loadedKey === key
     const verify = async (): Promise<void> => {
       const platformLabel = stream.platform === 'huya' ? '虎牙' : '哔哩哔哩'
       const option = stream.qualities?.find(item => item.id === stream.quality)
@@ -243,8 +261,8 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       // Always verify the currently mounted HEVC candidate first, even if switch budget is already 0.
       const picture = await waitForHevcPicture(entry.media.video, option, controller.signal)
       if (!stillActive()) return
-      hevcVerifiedKey.current = key
       if (picture) {
+        hevcVerifiedKey.current = key
         const hadRecovery = Boolean(recovery.firstFailedLabel)
         hevcRecovery.current = null
         if (!hadRecovery && !latestStreamNote) setProblem(null)
@@ -254,42 +272,54 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       recovery.firstFailedLabel ??= option.label
       let activeQualities = stream.qualities ?? []
       let switched = false
-      while (recovery.attempts < MAX_HEVC_RECOVERY_ATTEMPTS) {
-        if (!stillActive()) return
-        const preferred = recovery.attempts === 0 ? recovery.previousQuality : undefined
-        const nextTarget = pickHevcFallbackQuality(activeQualities, recovery.failedIds, preferred)
-        if (!nextTarget) break
-        recovery.attempts += 1
-        hevcRecovery.current = recovery
-        const result = await apiClient.feature('switchStreamSessionQuality', { id, quality: nextTarget })
-        if (!stillActive()) return
-        if (!result.ok) {
-          if (result.code === 'stream-not-found') { onClosed(id); return }
-          recovery.failedIds.add(nextTarget)
-          continue
-        }
-        const updated = result.value
-        onView(updated)
-        const nextStream = updated.stream
-        if (nextStream?.qualities?.length) activeQualities = nextStream.qualities
-        if (nextStream && nextStream.quality !== nextTarget) recovery.failedIds.add(nextTarget)
-        if (nextStream && nextStream.quality && recovery.failedIds.has(nextStream.quality) && nextStream.url === stream.url) {
-          recovery.failedIds.add(nextTarget)
-          continue
-        }
-        if (updated.phase === 'ready' && nextStream) {
-          const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
-          setProblem(
-            nextStream.quality && nextStream.quality === recovery.previousQuality
-              ? `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已恢复原清晰度`
-              : `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已自动切换为 ${actualLabel}`,
+      autoSwitchingRef.current = true
+      try {
+        while (recovery.attempts < MAX_HEVC_RECOVERY_ATTEMPTS) {
+          if (!stillActive()) return
+          const preferred = recovery.attempts === 0 ? recovery.previousQuality : undefined
+          const nextTarget = pickHevcFallbackQuality(activeQualities, recovery.failedIds, preferred)
+          if (!nextTarget) break
+          recovery.attempts += 1
+          hevcRecovery.current = recovery
+          const result = await apiClient.feature('switchStreamSessionQuality', { id, quality: nextTarget })
+          if (!stillActive()) return
+          if (!result.ok) {
+            if (result.code === 'stream-not-found') { onClosed(id); return }
+            recovery.failedIds.add(nextTarget)
+            continue
+          }
+          const updated = result.value
+          const nextStream = updated.stream
+          if (nextStream?.qualities?.length) activeQualities = nextStream.qualities
+          if (nextStream && nextStream.quality !== nextTarget) recovery.failedIds.add(nextTarget)
+          const keptFailedStream = Boolean(
+            updated.error
+            || (nextStream && nextStream.quality && recovery.failedIds.has(nextStream.quality) && nextStream.url === stream.url),
           )
-          switched = true
-          break
+          if (keptFailedStream) {
+            recovery.failedIds.add(nextTarget)
+            continue
+          }
+          if (updated.phase === 'ready' && nextStream) {
+            hevcVerifiedKey.current = key
+            autoSwitchingRef.current = false
+            onView(updated)
+            const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
+            setProblem(
+              nextStream.quality && nextStream.quality === recovery.previousQuality
+                ? `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已恢复原清晰度`
+                : `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已自动切换为 ${actualLabel}`,
+            )
+            switched = true
+            break
+          }
+          recovery.failedIds.add(nextTarget)
         }
-        recovery.failedIds.add(nextTarget)
+      } finally {
+        autoSwitchingRef.current = false
       }
       if (!switched && stillActive()) {
+        hevcVerifiedKey.current = key
         hevcRecovery.current = null
         setProblem(`${platformLabel}所选画质未正常出画，请切换清晰度或重试`)
       }
@@ -300,7 +330,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       controller.abort()
       if (hevcAbort.current === controller) hevcAbort.current = null
     }
-  }, [id, registry, attached, view.phase, view.switching, view.bufferGeneration, stream?.platform, stream?.url, stream?.quality, stream?.videoCodec, stream?.bufferGeneration])
+  }, [id, registry, attached, view.phase, view.bufferGeneration, stream?.platform, stream?.url, stream?.quality, stream?.videoCodec, stream?.bufferGeneration, manualSwitching, hevcRecheckNonce])
 
   useEffect(() => () => { if (noticeTimer.current) clearTimeout(noticeTimer.current) }, [])
 
@@ -361,8 +391,8 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const changeQuality = (quality: string): void => {
     const target = (stream?.qualities ?? []).find((option) => option.id === quality)
     if (!target || quality === stream?.quality || sourceQualityUnavailable(target, signedIn, stream?.quality)) return
-    const opId = ++qualityOpId.current
-    manualSwitchInFlight.current = true
+    const opId = ++manualOpId.current
+    setManualSwitching(true)
     hevcAbort.current?.abort()
     hevcAbort.current = null
     const previousQuality = stream?.quality
@@ -371,8 +401,11 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       : null
     hevcRecovery.current = nextRecovery
     void run(() => apiClient.feature('switchStreamSessionQuality', { id, quality }), (updated) => {
-      if (opId === qualityOpId.current) manualSwitchInFlight.current = false
-      if (opId !== qualityOpId.current) return
+      if (opId === manualOpId.current) {
+        setManualSwitching(false)
+        setHevcRecheckNonce(n => n + 1)
+      }
+      if (opId !== manualOpId.current) return
       onView(updated)
       const selected = updated.stream
       if (updated.phase === 'ready' && updated.error) {
@@ -388,22 +421,28 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
         setProblem(note || (selected.quality ? `所选画质不可用，已切换为${actualLabel}` : '所选画质不可用，已保持当前清晰度'))
       }
     }, () => {
-      if (opId === qualityOpId.current) manualSwitchInFlight.current = false
+      if (opId === manualOpId.current) {
+        setManualSwitching(false)
+        setHevcRecheckNonce(n => n + 1)
+      }
       if (hevcRecovery.current === nextRecovery) hevcRecovery.current = null
     })
   }
   const restart = (): void => {
-    ++qualityOpId.current
+    ++manualOpId.current
+    setManualSwitching(false)
     hevcAbort.current?.abort()
     hevcAbort.current = null
     hevcRecovery.current = null
     hevcVerifiedKey.current = null
     const entry = media()
     if (entry) entry.loadedKey = null
+    setHevcRecheckNonce(n => n + 1)
     void run(() => apiClient.feature('restartStreamSession', { id }), onView)
   }
   const close = (): void => {
-    ++qualityOpId.current
+    ++manualOpId.current
+    setManualSwitching(false)
     hevcAbort.current?.abort()
     hevcAbort.current = null
     void run(() => apiClient.feature('closeStreamSession', { id }), () => onClosed(id))

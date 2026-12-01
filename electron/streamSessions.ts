@@ -180,7 +180,13 @@ export class StreamSessions {
       }
     } else {
       const live = preserveActive ? this.acquisition.describe(runtime.view.id) : null
-      if (preserveActive && live) {
+      const buffer = runtime.view.buffer
+      const bufferDead = Boolean(
+        buffer
+        && (buffer.state === 'failed' || buffer.state === 'stopped')
+        && (!buffer.url || !live || buffer.url === live.url),
+      )
+      if (preserveActive && live && !bufferDead) {
         // Keep the active healthy stream playing; surface switch probe failure as an alert only.
         runtime.view.stream = structuredClone(live)
         runtime.view.phase = 'ready'

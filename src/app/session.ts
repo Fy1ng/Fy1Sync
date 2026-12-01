@@ -267,7 +267,9 @@ export class Session {
   private noticeSeq = 0
   private noticeList: Notice[] = []
   private bufferStates: Record<SourceRole, BufferState | null> = { official: null, commentary: null }
+  private deferredBufferEvent: Record<SourceRole, BufferState | null> = { official: null, commentary: null }
   private qualityBusy: Record<SourceRole, boolean> = { official: false, commentary: false }
+  private qualityBusyOwner: Record<SourceRole, number | null> = { official: null, commentary: null }
   private qualityOp: Record<SourceRole, number> = { official: 0, commentary: 0 }
   private hevcRecoveryAbort: Record<SourceRole, AbortController | null> = { official: null, commentary: null }
   private sourceGeneration: Record<SourceRole, number> = { official: 0, commentary: 0 }
@@ -403,50 +405,31 @@ export class Session {
       if (previousState?.state === 'ready' && (state.state === 'reconnecting' || state.state === 'stalled')) {
         this.recordProxyInstability(state.role)
       }
-      const currentDesc = this.engine.getState()[state.role].descriptor
       const meta = state.stream
-      const isLocalBuffer = Boolean(currentDesc?.url.includes('/buffer/'))
       const busyOrChanging = this.qualityBusy[state.role] || this.changingSources.has(state.role)
-      const rotatedBufferUrl = Boolean(
-        state.url && state.url.includes('/buffer/')
-        && isLocalBuffer && currentDesc && currentDesc.url !== state.url
-        && !busyOrChanging,
-      )
-      const metadataChanged = Boolean(
-        meta && isLocalBuffer && currentDesc && !busyOrChanging && (
-          meta.quality !== currentDesc.sourceQuality
-          || meta.videoCodec !== currentDesc.videoCodec
-          || meta.audioCodec !== currentDesc.audioCodec
-          || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== currentDesc.bufferGeneration)
-          || (meta.qualities !== undefined && JSON.stringify(meta.qualities) !== JSON.stringify(currentDesc.sourceQualities))
-        ),
-      )
-      if (rotatedBufferUrl && currentDesc && state.url) {
-        const nextDesc: MediaDescriptor = {
-          ...currentDesc,
-          url: state.url,
-          ...(meta ? {
-            sourceQuality: meta.quality,
-            videoCodec: meta.videoCodec,
-            audioCodec: meta.audioCodec,
-            ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
-            ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
-          } : {}),
+      if (busyOrChanging) {
+        if ((state.url && state.url.includes('/buffer/')) || meta) {
+          const prev = this.deferredBufferEvent[state.role]
+          const prevGen = prev?.stream?.bufferGeneration
+          const nextGen = meta?.bufferGeneration
+          if (prevGen === undefined || nextGen === undefined || nextGen >= prevGen) {
+            const mergedUrl = state.url && state.url.includes('/buffer/') ? state.url : prev?.url
+            this.deferredBufferEvent[state.role] = structuredClone({
+              ...state,
+              ...(mergedUrl !== undefined ? { url: mergedUrl } : {}),
+            })
+          }
         }
-        void this.reviveLocalBuffer(state.role, nextDesc)
-      } else if (metadataChanged && meta) {
-        this.engine.patchDescriptor(state.role, {
-          sourceQuality: meta.quality,
-          videoCodec: meta.videoCodec,
-          audioCodec: meta.audioCodec,
-          ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
-          ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
-        })
-      } else if (state.state === 'ready' && this.pendingCodecFallbackRemount.delete(state.role)) {
-        const descriptor = this.sourceDescriptor(state.role)
-        if (descriptor) void this.reviveLocalBuffer(state.role, descriptor)
       } else {
-        this.maybeReviveLocalBuffer(state.role)
+        const applied = this.applyBufferSyncEvent(state.role, state)
+        if (!applied) {
+          if (state.state === 'ready' && this.pendingCodecFallbackRemount.delete(state.role)) {
+            const descriptor = this.sourceDescriptor(state.role)
+            if (descriptor) void this.reviveLocalBuffer(state.role, descriptor)
+          } else {
+            this.maybeReviveLocalBuffer(state.role)
+          }
+        }
       }
       this.notify()
     })
@@ -772,6 +755,12 @@ export class Session {
 
   private async reviveLocalBuffer(role: SourceRole, descriptor: MediaDescriptor): Promise<void> {
     if (this.revivingBuffer.has(role) || this.disposed) return
+    const previousUrl = this.engine.getState()[role].descriptor?.url
+    if (previousUrl && previousUrl !== descriptor.url) {
+      // Cross-generation URL rotation supersedes any in-flight HEVC picture wait on the old URL.
+      this.cancelHevcRecovery(role)
+      ++this.qualityOp[role]
+    }
     const generation = this.sourceGeneration[role]
     const shouldPlay = this.playingValue
     this.revivingBuffer.add(role)
@@ -786,7 +775,97 @@ export class Session {
       this.notify()
     } finally {
       this.revivingBuffer.delete(role)
+      this.flushDeferredBufferEvent(role)
     }
+  }
+
+  private applyBufferSyncEvent(role: SourceRole, state: BufferState): boolean {
+    if (this.revivingBuffer.has(role)) {
+      if ((state.url && state.url.includes('/buffer/')) || state.stream) {
+        const prev = this.deferredBufferEvent[role]
+        const prevGen = prev?.stream?.bufferGeneration
+        const nextGen = state.stream?.bufferGeneration
+        if (prevGen === undefined || nextGen === undefined || nextGen >= prevGen) {
+          this.deferredBufferEvent[role] = structuredClone(state)
+        }
+      }
+      return true
+    }
+    const currentDesc = this.engine.getState()[role].descriptor
+    if (!currentDesc || !currentDesc.url.includes('/buffer/')) return false
+    const meta = state.stream
+    // Never regress to an older buffer generation than the currently mounted descriptor.
+    if (meta?.bufferGeneration !== undefined && currentDesc.bufferGeneration !== undefined
+      && meta.bufferGeneration < currentDesc.bufferGeneration) {
+      return false
+    }
+    const rotatedBufferUrl = Boolean(state.url && state.url.includes('/buffer/') && currentDesc.url !== state.url)
+    if (rotatedBufferUrl && state.url) {
+      const nextDesc: MediaDescriptor = {
+        ...currentDesc,
+        url: state.url,
+        ...(meta ? {
+          sourceQuality: meta.quality,
+          videoCodec: meta.videoCodec,
+          audioCodec: meta.audioCodec,
+          ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
+          ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+        } : {}),
+      }
+      void this.reviveLocalBuffer(role, nextDesc)
+      return true
+    }
+    const metadataChanged = Boolean(meta && (
+      meta.quality !== currentDesc.sourceQuality
+      || meta.videoCodec !== currentDesc.videoCodec
+      || meta.audioCodec !== currentDesc.audioCodec
+      || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== currentDesc.bufferGeneration)
+      || (meta.qualities !== undefined && JSON.stringify(meta.qualities) !== JSON.stringify(currentDesc.sourceQualities))
+    ))
+    if (metadataChanged && meta) {
+      this.engine.patchDescriptor(role, {
+        sourceQuality: meta.quality,
+        videoCodec: meta.videoCodec,
+        audioCodec: meta.audioCodec,
+        ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
+        ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+      })
+      return true
+    }
+    return false
+  }
+
+  private flushDeferredBufferEvent(role: SourceRole): void {
+    const deferred = this.deferredBufferEvent[role]
+    this.deferredBufferEvent[role] = null
+    if (!deferred || this.disposed || this.qualityBusy[role] || this.changingSources.has(role)) return
+    this.applyBufferSyncEvent(role, deferred)
+  }
+
+  private acquireQualityBusy(role: SourceRole, opId: number): boolean {
+    if (this.qualityBusy[role]) return false
+    this.qualityBusyOwner[role] = opId
+    this.qualityBusy = { ...this.qualityBusy, [role]: true }
+    this.notify()
+    return true
+  }
+
+  private releaseQualityBusy(role: SourceRole, opId?: number, flushDeferred = true): void {
+    if (opId !== undefined && this.qualityBusyOwner[role] !== opId) return
+    const wasBusy = this.qualityBusy[role]
+    this.qualityBusyOwner[role] = null
+    if (wasBusy) {
+      this.qualityBusy = { ...this.qualityBusy, [role]: false }
+      this.notify()
+    }
+    if (flushDeferred) this.flushDeferredBufferEvent(role)
+  }
+
+  private resetQualityState(role: SourceRole): void {
+    this.cancelHevcRecovery(role)
+    ++this.qualityOp[role]
+    this.deferredBufferEvent[role] = null
+    this.releaseQualityBusy(role, undefined, false)
   }
 
   private recordProxyInstability(role: SourceRole): void {
@@ -994,8 +1073,7 @@ export class Session {
   beginSourceChange(role: SourceRole): number {
     this.cancelLiveCatchup()
     this.invalidateAutomaticWork(role)
-    this.cancelHevcRecovery(role)
-    ++this.qualityOp[role]
+    this.resetQualityState(role)
     this.changingSources.add(role)
     this.disconnectAutoDanmakuForChange(role)
     return ++this.sourceGeneration[role]
@@ -1005,6 +1083,7 @@ export class Session {
     this.syncAutoDanmaku()
     this.resetPlaybackObservation()
     this.notify()
+    this.flushDeferredBufferEvent(role)
   }
   sourceRevision(role: SourceRole): number { return this.sourceGeneration[role] }
 
@@ -1016,9 +1095,9 @@ export class Session {
     this.cancelLiveCatchup()
     this.invalidateOffsetRequests()
     this.invalidateAutomaticWork(role)
+    this.deferredBufferEvent[role] = null
     if (!options?.preserveQualityOp) {
-      this.cancelHevcRecovery(role)
-      ++this.qualityOp[role]
+      this.resetQualityState(role)
     }
     const generation = ++this.sourceGeneration[role]
     this.changingSources.add(role)
@@ -1105,9 +1184,7 @@ export class Session {
 
       let activeQualities = activeDesc.sourceQualities ?? []
       let mounted = false
-      if (this.qualityBusy[role]) return
-      this.qualityBusy = { ...this.qualityBusy, [role]: true }
-      this.notify()
+      if (!this.acquireQualityBusy(role, opId)) return
       try {
         while (switchesMade < MAX_HEVC_RECOVERY_ATTEMPTS) {
           const nextTarget = pickHevcFallbackQuality(activeQualities, failedIds)
@@ -1155,8 +1232,7 @@ export class Session {
           break
         }
       } finally {
-        this.qualityBusy = { ...this.qualityBusy, [role]: false }
-        this.notify()
+        this.releaseQualityBusy(role, opId, true)
       }
       if (!mounted) {
         if (stillCurrent()) {
@@ -1191,8 +1267,7 @@ export class Session {
     this.cancelLiveCatchup()
     this.invalidateOffsetRequests()
     this.invalidateAutomaticWork(role)
-    this.cancelHevcRecovery(role)
-    ++this.qualityOp[role]
+    this.resetQualityState(role)
     ++this.sourceGeneration[role]
     this.changingSources.delete(role)
     this.disconnectAutoDanmakuForChange(role, false)
@@ -1216,15 +1291,13 @@ export class Session {
     // Defer invalidating autoSync/playback until the switch actually produces a new buffer generation.
     const initialGeneration = this.sourceGeneration[role]
     const wasPlaying = !this.engine.element(role).paused
-    this.qualityBusy = { ...this.qualityBusy, [role]: true }
+    if (!this.acquireQualityBusy(role, opId)) return
     let ownsBusy = true
     const releaseBusy = () => {
       if (!ownsBusy) return
       ownsBusy = false
-      this.qualityBusy = { ...this.qualityBusy, [role]: false }
-      this.notify()
+      this.releaseQualityBusy(role, opId, true)
     }
-    this.notify()
     try {
       const response = await apiClient.switchQuality(role, quality)
       if (initialGeneration !== this.sourceGeneration[role] || this.qualityOp[role] !== opId || this.disposed) return
@@ -2849,8 +2922,7 @@ export class Session {
     for (const timer of this.pictureTimers) clearTimeout(timer)
     for (const cancel of this.pendingQualityWaits) cancel()
     for (const role of SOURCE_ROLES) {
-      this.cancelHevcRecovery(role)
-      ++this.qualityOp[role]
+      this.resetQualityState(role)
       ++this.sourceGeneration[role]
       if (this.engine.getState()[role].descriptor?.url.includes('/buffer/')) void apiClient.stopBuffer(role)
     }

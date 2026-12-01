@@ -130,6 +130,8 @@ export type ResolverDeps = {
   excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'>
   /** Internal CDN rotation index on reconnect, never accepted from IPC. */
   lineAttempt?: number
+  /** Internal pre-segment tried media endpoints to avoid retrying the same failing endpoint. */
+  excludeEndpoints?: ReadonlySet<string>
   now?: () => number
 }
 

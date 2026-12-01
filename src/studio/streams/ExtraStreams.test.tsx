@@ -686,6 +686,147 @@ describe('extra stream windows', () => {
     }
   })
 
+  it('continues auto HEVC recovery across real backend switching:true pushes when an intermediate fallback hop fails preserving the bad stream', async () => {
+    vi.useFakeTimers()
+    try {
+      const qualities = [
+        { id: '10000', label: '原画', videoCodec: 'hevc' as const },
+        { id: '400', label: '蓝光' },
+        { id: '250', label: '超清' },
+      ]
+      const initial = view(ID, {
+        bufferGeneration: 1,
+        switching: false,
+        stream: {
+          platform: 'bilibili',
+          url: `/media/${ID}-10000.m3u8`,
+          kind: 'hls',
+          label: '哔哩哔哩 6',
+          channel: '6',
+          requiresProxy: false,
+          qualities,
+          quality: '10000',
+          videoCodec: 'hevc',
+          bufferGeneration: 1,
+        },
+      })
+      sessions = [initial]
+      const requested: string[] = []
+      invoke.mockImplementation(async (method: string, args: unknown) => {
+        if (method === 'getStreamSessions') return { ok: true, value: snapshot() }
+        if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null } }
+        if (method === 'switchStreamSessionQuality') {
+          const quality = (args as { quality: string }).quality
+          requested.push(quality)
+          // Simulate real StreamSessions backend pushing switching:true before settling.
+          sessions = [{ ...sessions[0]!, switching: true }]
+          push(snapshot())
+          await Promise.resolve()
+          if (quality === '400') {
+            const keptBad = { ...initial, switching: false, error: '蓝光不可用' }
+            sessions = [keptBad]
+            push(snapshot())
+            return { ok: true, value: keptBad }
+          }
+          const recovered = view(ID, {
+            bufferGeneration: 2,
+            switching: false,
+            error: null,
+            stream: { ...initial.stream!, url: `/media/${ID}-250.m3u8`, quality: '250', videoCodec: undefined, bufferGeneration: 2 },
+          })
+          sessions = [recovered]
+          push(snapshot())
+          return { ok: true, value: recovered }
+        }
+        return { ok: false, code: 'unexpected', message: method }
+      })
+
+      renderStreams()
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      const video = fakes.created[0]!.video
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_500) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+
+      expect(requested).toEqual(['400', '250'])
+      expect(screen.getByText(/已自动切换为 超清/)).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('re-triggers HEVC first-frame verification when a manual quality switch fails and preserves the exact same unverified HEVC stream', async () => {
+    vi.useFakeTimers()
+    try {
+      const qualities = [
+        { id: '10000', label: '原画', videoCodec: 'hevc' as const },
+        { id: '400', label: '蓝光' },
+        { id: '250', label: '超清' },
+      ]
+      const initial = view(ID, {
+        bufferGeneration: 1,
+        switching: false,
+        stream: {
+          platform: 'bilibili',
+          url: `/media/${ID}-10000.m3u8`,
+          kind: 'hls',
+          label: '哔哩哔哩 6',
+          channel: '6',
+          requiresProxy: false,
+          qualities,
+          quality: '10000',
+          videoCodec: 'hevc',
+          bufferGeneration: 1,
+        },
+      })
+      sessions = [initial]
+      const requested: string[] = []
+      let manualCall = true
+      invoke.mockImplementation(async (method: string, args: unknown) => {
+        if (method === 'getStreamSessions') return { ok: true, value: snapshot() }
+        if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null } }
+        if (method === 'switchStreamSessionQuality') {
+          const quality = (args as { quality: string }).quality
+          requested.push(quality)
+          if (manualCall) {
+            manualCall = false
+            const preserved = { ...initial, switching: false, error: '蓝光切档失败' }
+            sessions = [preserved]
+            return { ok: true, value: preserved }
+          }
+          const recovered = view(ID, {
+            bufferGeneration: 2,
+            switching: false,
+            error: null,
+            stream: { ...initial.stream!, url: `/media/${ID}-${quality}.m3u8`, quality, videoCodec: undefined, bufferGeneration: 2 },
+          })
+          sessions = [recovered]
+          return { ok: true, value: recovered }
+        }
+        return { ok: false, code: 'unexpected', message: method }
+      })
+
+      renderStreams()
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      const video = fakes.created[0]!.video
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+      // User starts a manual switch before the 10s initial HEVC check completes; it fails preserving same url/gen.
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      const qualitySelect = screen.getByLabelText('清晰度')
+      fireEvent.change(qualitySelect, { target: { value: '400' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+      expect(requested).toEqual(['400'])
+
+      // After the failed manual switch, HEVC verification MUST automatically restart on 10000 and recover!
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_500) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      expect(requested).toHaveLength(2)
+      expect(screen.getByText(/未正常出画，已自动切换为/)).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('starts muted and unmutes from its own button', async () => {
     renderStreams()
     await flush()

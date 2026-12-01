@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { createDouyuRoomResolver, type ResolveDouyuRoom } from '../server/platforms/douyuRoom'
 import type { AcquisitionService } from '../server/api'
 import { createResolverDeps, sanitizedFailure } from '../server/api'
@@ -6,13 +7,13 @@ import type { MediaAccess } from '../server/mediaAccess'
 import { probeMediaKind } from '../server/mediaProbe'
 import { inspectDirectHlsStream } from '../server/platforms/directHls'
 import { detectPlatform, resolveStream, type PlatformKind, type QualityOption, type ResolveResult, type ResolvedStream } from '../server/platforms'
-import { orderHuyaFallbackQualities } from '../server/platforms/huya'
+import { normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
 import type { DirectStreamOptions } from '../src/core/directStream'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
 import { networkContext, type NetworkContext } from '../server/networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, type StreamFailure } from '../server/networkFailure'
 import { isStreamId, type StreamId } from './streamIdentity'
-import type { BufferInput, BufferManager, BufferState, BufferStreamMetadata, StagedBuffer } from './bufferManager'
+import type { BufferInput, BufferManager, BufferStartOptions, BufferState, BufferStreamMetadata, StagedBuffer } from './bufferManager'
 import type { LoginManager } from './login'
 import type { YtDlpDiagnostic } from './ytdlp'
 import type { AcquisitionDiagnosticRecorder, DiagnosticAttemptSink } from './diagnosticContracts'
@@ -72,6 +73,10 @@ const MAX_HUYA_PRE_SEGMENT_CDNS = 3
 const MAX_BILIBILI_CODEC_FALLBACKS = 4
 
 /** Only main-produced, checked inputs can reach the buffer's ffmpeg spawner. */
+type StagedBufferLike = Omit<StagedBuffer, 'commit'> & {
+  commit(): { url: string; generation: string } | Promise<{ url: string; generation: string }>
+}
+
 export class Acquisition implements AcquisitionService {
   private readonly activeSlots = new Map<StreamId, ActiveSlot>()
   private readonly latestGenerations = new Map<StreamId, number>()
@@ -88,8 +93,8 @@ export class Acquisition implements AcquisitionService {
 
   constructor(private readonly deps: {
     buffer: Pick<BufferManager, 'stop' | 'subscribe'> & {
-      start: (role: StreamId, resolve: (hlsOnly?: boolean) => Promise<BufferInput>) => Promise<{ url: string; generation?: string }>
-      stage?: BufferManager['stage']
+      start: (role: StreamId, resolve: (hlsOnly?: boolean) => Promise<BufferInput>, options?: BufferStartOptions) => Promise<{ url: string; generation?: string }>
+      stage?: (role: StreamId, resolve: (hlsOnly?: boolean) => Promise<BufferInput>, onState?: (state: BufferState) => void, options?: BufferStartOptions) => Promise<StagedBufferLike>
       stopGeneration?: BufferManager['stopGeneration']
       stateOf?: BufferManager['stateOf']
     }
@@ -142,13 +147,8 @@ export class Acquisition implements AcquisitionService {
     if (previousPending) this.cancelPending(role, previousPending)
 
     const preserveActive = Boolean(options.preserveActive && this.activeSlots.has(role))
-    if (!preserveActive) {
-      const previousActive = this.activeSlots.get(role)
-      if (previousActive) {
-        previousActive.request?.abort()
-        previousActive.request = undefined
-      }
-    }
+    // Keep any currently playing active stream and its media gateway signal intact until the
+    // candidate source actually takes over the buffer (never abort healthy A when B fails page resolve).
     if (this.disposed) return refusal('取流服务已关闭')
 
     // Local fixtures bypass acquisition but still release the previous producer.
@@ -307,6 +307,10 @@ export class Acquisition implements AcquisitionService {
       let attemptCommitted = false
       let initial = true
       let reconnectAttempt = 0
+      let hasPublishedSegment = false
+      const triedHuyaEndpoints = new Set<string>()
+      let latestPublishedUrl: string | undefined
+      let latestPublishedRouteGen: string | undefined
       let lastResolvedStream: ResolvedStream = attemptFirst.stream
       const selection: Selection = {
         input,
@@ -324,6 +328,11 @@ export class Acquisition implements AcquisitionService {
         const reuse = initial && !hlsOnly
         const attemptIndex = reuse ? 0 : ++reconnectAttempt
         const reconnect = !reuse && detected === 'youtube' ? this.deps.diagnostics?.begin(role, hlsOnly ? 'hls-recovery' : 'reconnect') : undefined
+        const stillOwned = () => attemptActive && !this.disposed && (
+          attemptCommitted
+            ? this.activeSlots.get(role)?.generation === generation
+            : this.latestGenerations.get(role) === generation
+        )
         let resolved: ResolveResult
         try {
           const targetQuality = hlsOnly && detected === 'youtube'
@@ -334,6 +343,9 @@ export class Acquisition implements AcquisitionService {
             : await this.resolveInput(reconnectInput, platform, targetQuality, hlsOnly ? false : preferAdaptive, hlsOnly, selection.stream.sourceRoom, network, reconnect ?? diagnostic, selection.direct, attemptIndex, {
                 disableDolby: biliDisableDolby,
                 excludeFormats: biliExcludeFormats,
+                ...(attemptFirst.stream.platform === 'huya' && !hasPublishedSegment && triedHuyaEndpoints.size > 0
+                  ? { excludeEndpoints: triedHuyaEndpoints }
+                  : {}),
               })
           reconnect?.finish(resolved.ok ? 'resolved' : 'failed', resolved.ok
             ? { stage: 'resolve', status: 'resolved', adaptive: Boolean(resolved.stream.adaptive) }
@@ -343,16 +355,11 @@ export class Acquisition implements AcquisitionService {
           throw error
         }
         initial = false
-        const stillOwned = attemptActive && !this.disposed && (
-          attemptCommitted
-            ? this.activeSlots.get(role)?.generation === generation
-            : this.latestGenerations.get(role) === generation
-        )
-        if (!stillOwned) throw new Error('片源操作已取消')
+        if (!stillOwned()) throw new Error('片源操作已取消')
         if (!resolved.ok) {
           throw new StreamFailureError({
             stage: resolved.failure.stage ?? 'resolve',
-            code: resolved.failure.code === 'upstream-error' && resolved.failure.reason
+            code: (resolved.failure.code === 'upstream-error' || resolved.failure.reason === 'huya-no-untried-cdn') && resolved.failure.reason
               ? resolved.failure.reason
               : resolved.failure.code,
             message: resolved.failure.message,
@@ -363,6 +370,9 @@ export class Acquisition implements AcquisitionService {
         }
         const runResolvedStream = resolved.stream
         lastResolvedStream = runResolvedStream
+        if (runResolvedStream.platform === 'huya' && !hasPublishedSegment) {
+          triedHuyaEndpoints.add(normalizeHuyaEndpoint(runResolvedStream.url))
+        }
         // Before first publication of a reconnect run, do not overwrite active publicStream yet:
         // defer metadata sync until BufferManager actually seals and publishes a segment from this run.
         if (!attemptCommitted) {
@@ -371,24 +381,44 @@ export class Acquisition implements AcquisitionService {
 
         const headers = runResolvedStream.headers
           ?? (runResolvedStream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined)
-        const media = !runResolvedStream.adaptive && this.deps.mediaInput ? await this.deps.mediaInput(runResolvedStream.url, headers, network, runResolvedStream.mediaAccess) : undefined
+        const media = !runResolvedStream.adaptive && this.deps.mediaInput
+          ? await this.deps.mediaInput(runResolvedStream.url, headers, network, runResolvedStream.mediaAccess)
+          : undefined
+        if (!stillOwned()) {
+          media?.release?.()
+          throw new Error('片源操作已取消')
+        }
         let audioMedia: typeof media
         if (!runResolvedStream.adaptive && runResolvedStream.audioUrl && this.deps.mediaInput) {
           try { audioMedia = await this.deps.mediaInput(runResolvedStream.audioUrl, headers, network, runResolvedStream.mediaAccess) }
           catch (error) { media?.release?.(); throw error }
+          if (!stillOwned()) {
+            audioMedia?.release?.()
+            media?.release?.()
+            throw new Error('片源操作已取消')
+          }
+        }
+        const route = media ? undefined : await network.route(runResolvedStream.url)
+        if (!stillOwned()) {
+          audioMedia?.release?.()
+          media?.release?.()
+          throw new Error('片源操作已取消')
         }
         selection.mediaRelease?.()
         selection.mediaRelease = (media?.release || audioMedia?.release) ? () => { media?.release?.(); audioMedia?.release?.() } : undefined
         selection.readBytes = (media?.readBytes || audioMedia?.readBytes) ? () => (media?.readBytes?.() ?? 0) + (audioMedia?.readBytes?.() ?? 0) : undefined
         selection.mediaRevision = (selection.mediaRevision ?? 0) + 1
-        const route = media ? undefined : await network.route(runResolvedStream.url)
         const selectedQuality = runResolvedStream.qualities?.find(option => option.id === runResolvedStream.quality)
         const videoCodec = runResolvedStream.videoCodec === 'hevc' || selectedQuality?.videoCodec === 'hevc' ? 'hevc' : undefined
         const applyPublishedRun = (publishedUrl: string, routeGen: string, containerRotated: boolean) => {
-          const active = this.activeSlots.get(role)
-          if (!active || active.selection !== selection) return
+          hasPublishedSegment = true
+          triedHuyaEndpoints.clear()
           selection.stream = retainAdaptiveQualities(selection.stream, runResolvedStream)
           selection.quality = selection.stream.quality ?? selection.quality
+          latestPublishedUrl = publishedUrl
+          latestPublishedRouteGen = routeGen
+          const active = this.activeSlots.get(role)
+          if (!active || active.selection !== selection) return
           const prev = active.publicStream
           const rotated = containerRotated || prev.url !== publishedUrl
           if (rotated) {
@@ -432,7 +462,7 @@ export class Acquisition implements AcquisitionService {
           },
           onUrlRotated: (rotatedUrl, routeGen) => {
             const active = this.activeSlots.get(role)
-            if (!active || active.selection !== selection || active.publicStream.url === rotatedUrl) return
+            if (active && active.selection === selection && active.publicStream.url === rotatedUrl) return
             applyPublishedRun(rotatedUrl, routeGen, true)
           },
           onStateChange: (state) => {
@@ -449,7 +479,7 @@ export class Acquisition implements AcquisitionService {
       const minBufferSeconds = startupBufferSeconds(attemptFirst.stream.platform, Boolean(attemptFirst.stream.adaptive), network)
       const currentLive = this.activeSlots.get(role)
       const useStaged = Boolean(preserveActive && currentLive && this.isActiveSlotHealthy(role, currentLive) && this.deps.buffer.stage)
-      let staged: StagedBuffer | undefined
+      let staged: StagedBufferLike | undefined
       const readiness = useStaged
         ? this.createStateWait(role, generation, Boolean(attemptFirst.stream.adaptive), network.media?.startupTimeoutMs, minBufferSeconds, false)
         : this.createStateWait(role, generation, Boolean(attemptFirst.stream.adaptive), network.media?.startupTimeoutMs, minBufferSeconds, true)
@@ -460,8 +490,9 @@ export class Acquisition implements AcquisitionService {
         let localUrl: string
         let routeGen: string | undefined
         if (useStaged) {
+          const preallocatedStageGen = randomUUID()
           readiness.activate()
-          staged = await this.deps.buffer.stage!(role, prepare, readiness.onState)
+          staged = await this.deps.buffer.stage!(role, prepare, readiness.onState, { generation: preallocatedStageGen })
           pending.discard = async () => { await staged?.discard() }
           if (generation !== this.latestGenerations.get(role) || this.disposed) {
             attemptActive = false
@@ -474,46 +505,66 @@ export class Acquisition implements AcquisitionService {
             await staged.discard()
             return cancelled()
           }
-          const committed = await staged.commit()
+          const preCommitSlot = this.activeSlots.get(role)
+          // BufferManager.stage().commit() is synchronous (zero await points), making handoff
+          // from `staged.commit()` into `activeSlots.set()` strictly atomic. Async mock commits
+          // remain supported with retired-slot cleanup if superseded while awaiting.
+          const commitResult = staged.commit()
+          const committed = isPromiseLike(commitResult) ? await commitResult : commitResult
           localUrl = committed.url
           routeGen = committed.generation ?? extractBufferRouteGeneration(committed.url)
           if (generation !== this.latestGenerations.get(role) || this.disposed) {
-            // Superseded while commit was queued: never release the newer owner's active slot
-            // and stop ONLY our own route generation.
             attemptActive = false
             selection.mediaRelease?.()
+            // If an async mock commit already retired `preCommitSlot` while C failed (so activeSlots
+            // still points to retired A), clear A instead of leaving describe() pointing to a 404 URL.
+            if (preCommitSlot && this.activeSlots.get(role) === preCommitSlot) {
+              this.releaseActiveSlot(role)
+            }
             await this.stopOwnedBuffer(role, generation, routeGen, false)
             return cancelled()
           }
-          // Still latest: synchronously swap active-slot ownership with zero await points.
           this.releaseActiveSlot(role)
           attemptCommitted = true
         } else {
-          // Non-staged start overwrites the single buffer slot for this role.
+          // Pre-allocate the route generation synchronously BEFORE `buffer.start()` so a concurrent
+          // `stop()` during `mkdir` already holds the exact handle and can never leave an orphan.
+          const preallocatedRouteGen = randomUUID()
           this.releaseActiveSlot(role)
-          this.uncommittedDirectOwners.set(role, { generation })
+          this.uncommittedDirectOwners.set(role, { generation, routeGeneration: preallocatedRouteGen })
           this.directBufferStartedGeneration.set(role, generation)
           pending.discard = () => this.stopUncommittedDirect(role, generation)
           readiness.activate()
-          const started = await this.deps.buffer.start(role, prepare)
-          localUrl = started.url
-          routeGen = started.generation ?? extractBufferRouteGeneration(started.url)
+          const started = await this.deps.buffer.start(role, prepare, { generation: preallocatedRouteGen })
+          const startedRouteGen = started.generation ?? extractBufferRouteGeneration(started.url) ?? preallocatedRouteGen
           const directOwner = this.uncommittedDirectOwners.get(role)
-          if (directOwner?.generation === generation) directOwner.routeGeneration = routeGen
+          if (directOwner?.generation === generation) directOwner.routeGeneration = startedRouteGen
           if (generation !== this.latestGenerations.get(role) || this.disposed) {
             attemptActive = false
             selection.mediaRelease?.()
             await this.stopUncommittedDirect(role, generation)
             return cancelled()
           }
-          await readiness.promise
+          const readyState = await readiness.promise
           if (generation !== this.latestGenerations.get(role) || this.disposed) {
             attemptActive = false
             selection.mediaRelease?.()
             await this.stopUncommittedDirect(role, generation)
             return cancelled()
           }
+          const liveState = this.deps.buffer.stateOf?.(role)
+          // Always pick the latest published URL/generation in case a cross-container reconnect
+          // rotated the buffer during the initial startup cushion wait.
+          localUrl = latestPublishedUrl
+            ?? readyState?.url
+            ?? (liveState && liveState.state !== 'stopped' ? liveState.url : undefined)
+            ?? started.url
+          routeGen = latestPublishedRouteGen
+            ?? readyState?.generation
+            ?? extractBufferRouteGeneration(localUrl)
+            ?? startedRouteGen
           if (this.uncommittedDirectOwners.get(role)?.generation === generation) this.uncommittedDirectOwners.delete(role)
+          if (this.directBufferStartedGeneration.get(role) === generation) this.directBufferStartedGeneration.delete(role)
           attemptCommitted = true
         }
 
@@ -738,12 +789,19 @@ export class Acquisition implements AcquisitionService {
     }
 
     const requested = attemptQuality ?? failedStream.quality
+    const failedNumeric = Number(failedStream.quality ?? attemptQuality)
+    const hasBound = Number.isFinite(failedNumeric) && failedNumeric > 0
+    const isUpwardJump = (resolvedStream: ResolvedStream): boolean => {
+      if (!hasBound) return false
+      const actualNumeric = Number(resolvedStream.quality)
+      return Number.isFinite(actualNumeric) && actualNumeric > failedNumeric
+    }
     const wasDolby = !disableDolby && (failedStream.audioCodec === 'eac3' || requested === '30000' || requested === '401')
     // 1. Retry the same quality without dolby=5 (prefers compatible AAC rendition on the same tier).
     if (wasDolby && budget.remaining > 0) {
       const step = await resolveBounded(attemptQuality, { disableDolby: true, excludeFormats })
       if (step.outcome === 'abort') return step.result ? { kind: 'abort', result: step.result } : { kind: 'none' }
-      if (step.outcome === 'ok' && step.resolved.stream.url !== failedStream.url) {
+      if (step.outcome === 'ok' && step.resolved.stream.url !== failedStream.url && !isUpwardJump(step.resolved.stream)) {
         return { kind: 'candidate', resolved: step.resolved, quality: attemptQuality, disableDolby: true }
       }
     }
@@ -753,7 +811,7 @@ export class Acquisition implements AcquisitionService {
       nextExcluded.add(failedStream.inputContainer)
       const step = await resolveBounded(attemptQuality, { disableDolby: true, excludeFormats: nextExcluded })
       if (step.outcome === 'abort') return step.result ? { kind: 'abort', result: step.result } : { kind: 'none' }
-      if (step.outcome === 'ok') {
+      if (step.outcome === 'ok' && !isUpwardJump(step.resolved.stream)) {
         return { kind: 'candidate', resolved: step.resolved, quality: attemptQuality, disableDolby: true, excludeFormat: failedStream.inputContainer }
       }
     }
@@ -761,8 +819,6 @@ export class Acquisition implements AcquisitionService {
     if (allowLowerTier && budget.remaining > 0) {
       if (failedStream.quality) triedQualities.add(failedStream.quality)
       if (attemptQuality && attemptQuality !== 'auto') triedQualities.add(attemptQuality)
-      const failedNumeric = Number(failedStream.quality ?? attemptQuality)
-      const hasBound = Number.isFinite(failedNumeric) && failedNumeric > 0
       const lowerCandidates = (failedStream.qualities ?? [])
         .filter(option => {
           if (triedQualities.has(option.id) || option.requiresLogin || option.audioCodec === 'eac3') return false
@@ -779,6 +835,10 @@ export class Acquisition implements AcquisitionService {
         const step = await resolveBounded(candidate.id, { disableDolby: true })
         if (step.outcome === 'abort') return step.result ? { kind: 'abort', result: step.result } : { kind: 'none' }
         if (step.outcome === 'ok') {
+          if (isUpwardJump(step.resolved.stream)) {
+            if (step.resolved.stream.quality) triedQualities.add(step.resolved.stream.quality)
+            continue
+          }
           return {
             kind: 'candidate',
             resolved: step.resolved,
@@ -855,6 +915,7 @@ export class Acquisition implements AcquisitionService {
     if (stopDirectBuffer && generation === this.latestGenerations.get(role)) {
       await this.stopUncommittedDirect(role, generation)
       if (generation === this.latestGenerations.get(role) && !this.activeSlots.has(role)) {
+        if (this.directBufferStartedGeneration.get(role) === generation) this.directBufferStartedGeneration.delete(role)
         await this.deps.buffer.stop(role)
       }
     }
@@ -1016,17 +1077,27 @@ export class Acquisition implements AcquisitionService {
     this.uncommittedDirectOwners.delete(role)
     const previousActive = this.activeSlots.get(role)
     this.releaseActiveSlot(role)
+    const oldRouteGens = [...new Set([previousActive?.bufferRouteGeneration, previousDirect?.routeGeneration].filter((v): v is string => Boolean(v)))]
+    // Immediately cancel known old route generations BEFORE awaiting discard so an overlapping
+    // resolve() (even one that later fails) can never leave an in-flight start() orphaned.
+    const targetedStop = this.deps.buffer.stopGeneration && oldRouteGens.length > 0
+      ? Promise.all(oldRouteGens.map(routeGen => this.deps.buffer.stopGeneration!(role, routeGen).catch(() => {})))
+      : Promise.resolve()
     try {
-      if (pending?.discard) await pending.discard().catch(() => {})
+      await Promise.all([
+        targetedStop,
+        ...(pending?.discard ? [pending.discard().catch(() => {})] : []),
+      ])
       if (this.latestGenerations.get(role) === stoppedGeneration) {
         await this.deps.buffer.stop(role)
-      } else if (this.deps.buffer.stopGeneration) {
-        // A newer resolve() replaced this role during discard: stop only the old route generations.
-        const oldRouteGens = [...new Set([previousActive?.bufferRouteGeneration, previousDirect?.routeGeneration].filter((v): v is string => Boolean(v)))]
-        await Promise.all(oldRouteGens.map(routeGen => this.deps.buffer.stopGeneration!(role, routeGen).catch(() => {})))
       }
     } finally {
-      if (this.latestGenerations.get(role) === stoppedGeneration) this.latestGenerations.delete(role)
+      if (this.latestGenerations.get(role) === stoppedGeneration) {
+        this.latestGenerations.delete(role)
+        this.lastBufferStates.delete(role)
+        this.lastEmittedStates.delete(role)
+        this.directBufferStartedGeneration.delete(role)
+      }
     }
   }
 
@@ -1153,7 +1224,7 @@ export class Acquisition implements AcquisitionService {
     diagnostic?: DiagnosticAttemptSink,
     direct?: DirectStreamOptions,
     lineAttempt = 0,
-    extra: { disableDolby?: boolean; excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'> } = {},
+    extra: { disableDolby?: boolean; excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'>; excludeEndpoints?: ReadonlySet<string> } = {},
   ): Promise<ResolveResult> {
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
     const detected = detectPlatform(input, platform)
@@ -1162,6 +1233,7 @@ export class Acquisition implements AcquisitionService {
       ...(lineAttempt > 0 ? { lineAttempt } : {}),
       ...(extra.disableDolby ? { disableDolby: true } : {}),
       ...(extra.excludeFormats?.size ? { excludeFormats: extra.excludeFormats } : {}),
+      ...(extra.excludeEndpoints?.size ? { excludeEndpoints: extra.excludeEndpoints } : {}),
       ...(direct?.headers ? { directHeaders: direct.headers } : {}),
       ...(direct?.label ? { directLabel: direct.label } : {}),
       resolveDouyuRoom: this.deps.resolveDouyuRoom ?? createDouyuRoomResolver(this.deps.proxy, this.deps.fetchImpl, this.deps.dns, network).resolve,
@@ -1220,7 +1292,7 @@ export class Acquisition implements AcquisitionService {
     let cancel = () => {}
     let active = false
     let onState: (state: BufferState) => void = () => {}
-    const promise = new Promise<void>((resolve, reject) => {
+    const promise = new Promise<BufferState | undefined>((resolve, reject) => {
       let settled = false
       let release = () => {}
       const finish = (outcome: () => void) => {
@@ -1248,18 +1320,22 @@ export class Acquisition implements AcquisitionService {
           finish(() => reject(new StreamFailureError(failure)))
         } else if ((state.state === 'buffering' || state.state === 'ready') && state.hasVideo === true
           && (state.completeSegments ?? 0) > 0 && (minBufferSeconds > 0 ? state.seconds >= minBufferSeconds : state.seconds > 0)) {
-          finish(() => resolve())
+          finish(() => resolve({ ...state }))
         }
       }
       if (subscribeBuffer) {
         release = this.deps.buffer.subscribe(onState)
       }
-      cancel = () => finish(() => resolve())
+      cancel = () => finish(() => resolve(undefined))
     })
     // start() / stage() itself can fail before the caller reaches its await.
     void promise.catch(() => {})
     return { promise, cancel, activate: () => { active = true }, onState }
   }
+}
+
+function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
+  return value !== null && (typeof value === 'object' || typeof value === 'function') && typeof (value as PromiseLike<T>).then === 'function'
 }
 
 function bufferStreamMetadata(stream: ResolvedStream): BufferStreamMetadata {

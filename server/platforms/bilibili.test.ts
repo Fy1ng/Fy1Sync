@@ -320,9 +320,18 @@ describe('Bilibili actual upstream quality', () => {
     expect(result.ok && result.stream.notes?.join(' ')).not.toContain('实际为')
   })
 
-  it('includes a returned quality missing from accept_qn and removes duplicate or invalid options', async () => {
+  it('includes returned qualities missing from accept_qn and removes duplicate or invalid options', async () => {
     const result = await resolveBilibili('12345', dependencies('400', fixture(150, [400, 400, -1, Number.NaN])))
-    expect(result).toMatchObject({ ok: true, stream: { qualities: [{ id: '400', label: '蓝光' }, { id: '150', label: '高清' }] } })
+    expect(result).toMatchObject({
+      ok: true,
+      stream: {
+        qualities: [
+          { id: '400', label: '蓝光', requiresLogin: true },
+          { id: '250', label: '超清', videoCodec: 'hevc' },
+          { id: '150', label: '高清' },
+        ],
+      },
+    })
   })
 
   it('retains structured network errors without flattening them into resolve failures', async () => {
@@ -489,5 +498,46 @@ describe('Bilibili actual upstream quality', () => {
     expect(q401?.audioCodec).toBe('eac3')
     expect(q250?.requiresLogin).toBeUndefined()
     expect(q250?.audioCodec).toBeUndefined()
+  })
+
+  it('includes non-selected delivered current_qn omitted from accept_qn and never mislabels an AAC-delivered tier as eac3', async () => {
+    const payload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [
+              { qn: 400, desc: '蓝光' },
+              { qn: 250, desc: '超清' },
+              { qn: 150, desc: '高清' },
+            ],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [
+                  // Non-selected HEVC delivers 400 even though 400 is missing from every accept_qn.
+                  { codec_name: 'hevc', current_qn: 400, accept_qn: [250], base_url: '/400-hevc.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] },
+                  // Selected AVC delivers AAC 150 even though 150 is omitted from its accept_qn...
+                  { codec_name: 'avc', current_qn: 150, accept_qn: [250], base_url: '/150-aac.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] },
+                  // ...while a Dolby E-AC-3 rendition advertises 150 in accept_qn.
+                  { codec_name: 'avc', current_qn: 250, accept_qn: [150, 250], dolby_type: 1, base_url: '/250-dolby.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] },
+                ],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    const result = await resolveBilibili('12345', dependencies('150', payload))
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.stream.quality).toBe('150')
+    expect(result.stream.audioCodec).toBeUndefined()
+    const ids = result.stream.qualities?.map(q => q.id)
+    expect(ids).toEqual(['400', '250', '150'])
+    expect(result.stream.qualities?.find(q => q.id === '400')).toMatchObject({ id: '400', videoCodec: 'hevc' })
+    expect(result.stream.qualities?.find(q => q.id === '150')?.audioCodec).toBeUndefined()
   })
 })

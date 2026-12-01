@@ -689,6 +689,115 @@ describe('BufferManager', () => {
     expect(f.clock.timers.size).toBe(0)
     await expect(f.manager.start('official', async () => ({ url: 'https://example.com' }))).rejects.toThrow('已关闭')
   })
+
+  it('waits for in-flight staged discard() and cross-container mkdir before dispose() resolves', async () => {
+    let releaseKill!: () => void
+    const killGate = new Promise<void>(resolve => { releaseKill = resolve })
+    let blockedDiscardKill = false
+    let releaseReconnectMkdir!: () => void
+    const reconnectMkdirGate = new Promise<void>(resolve => { releaseReconnectMkdir = resolve })
+    let mkdirCalls = 0
+    let enteredReconnectMkdir = false
+
+    const f = await fixture({
+      maxReconnects: 3,
+      backoffMs: [100],
+      killTree: vi.fn(async child => {
+        if (!blockedDiscardKill) {
+          blockedDiscardKill = true
+          await killGate
+        }
+        child.kill('SIGKILL')
+      }),
+      makeDir: async dir => {
+        mkdirCalls += 1
+        // 1: active start dir, 2: staged candidate dir, 3: cross-container reconnect dir on active
+        if (mkdirCalls === 3) {
+          enteredReconnectMkdir = true
+          await reconnectMkdirGate
+        }
+        await mkdir(dir, { recursive: true })
+      },
+    })
+
+    let activeAttempt = 0
+    await start(f, vi.fn(async () => ({
+      url: activeAttempt++ === 0 ? 'https://cdn.example/ts.flv' : 'https://cdn.example/fmp4.flv',
+      videoCodec: activeAttempt > 1 ? 'hevc' as const : undefined,
+    })))
+    const staged = await f.manager.stage('official', vi.fn(async () => ({ url: 'https://cdn.example/candidate.flv' })))
+    await until(() => f.children.length === 2)
+
+    // Trigger both an in-flight discard() (blocked on killTree) and a cross-container reconnect mkdir.
+    const discarding = staged.discard()
+    await writeManifest(f, 0, [2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+    f.children[0]!.emit('close', 0)
+    await until(() => f.current().state === 'reconnecting')
+    await f.clock.advance(100)
+    await until(() => enteredReconnectMkdir)
+
+    let disposed = false
+    const disposing = f.manager.dispose().then(() => { disposed = true })
+    await drain()
+    expect(disposed).toBe(false)
+
+    // Releasing only killGate is not enough while cross-container mkdir is still pending.
+    releaseKill()
+    await discarding
+    await drain()
+    expect(disposed).toBe(false)
+
+    releaseReconnectMkdir()
+    await disposing
+    expect(disposed).toBe(true)
+    const sessionRoot = path.dirname(path.dirname(path.dirname(f.commands[0]!.args.at(-1)!)))
+    await expect(readdir(sessionRoot)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('retains and later sweeps retired directories that stay EBUSY past the short retry window', async () => {
+    let lockedDir: string | null = null
+    let lockEnabled = true
+    const removeCalls = new Map<string, number>()
+    const f = await fixture({
+      removeDir: async target => {
+        const normalized = path.resolve(target)
+        removeCalls.set(normalized, (removeCalls.get(normalized) ?? 0) + 1)
+        if (lockEnabled && lockedDir && normalized === path.resolve(lockedDir)) {
+          const err = new Error('resource busy') as NodeJS.ErrnoException
+          err.code = 'EBUSY'
+          throw err
+        }
+        await rm(target, { recursive: true, force: true })
+      },
+    })
+
+    const first = await start(f, vi.fn(async () => ({ url: 'https://cdn.example/old.flv' })))
+    await writeManifest(f, 0, [2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+    lockedDir = path.resolve(path.dirname(f.commands[0]!.args.at(-1)!))
+
+    const staged = await f.manager.stage('official', vi.fn(async () => ({ url: 'https://cdn.example/new.flv' })))
+    await until(() => f.children.length === 2)
+    await writeManifest(f, 1, [2, 2])
+    await f.clock.advance(100)
+    const committed = staged.commit()
+    expect(committed.url).not.toBe(first.url)
+
+    // Let the initial 5-attempt short retry loop exhaust while EBUSY persists (~200ms wall time).
+    await vi.waitFor(() => expect(removeCalls.get(lockedDir!) ?? 0).toBeGreaterThanOrEqual(5), { timeout: 2000 })
+    // Directory still exists while locked.
+    expect(await readdir(lockedDir)).toBeDefined()
+
+    // Unlock and advance the fake clock past the periodic cleanup sweep (500ms) -> directory must be deleted!
+    lockEnabled = false
+    await f.clock.advance(500)
+    await vi.waitFor(async () => {
+      await expect(readdir(lockedDir!)).rejects.toMatchObject({ code: 'ENOENT' })
+    }, { timeout: 2000 })
+  })
 })
 
 describe('ffmpeg argument and manifest boundaries', () => {

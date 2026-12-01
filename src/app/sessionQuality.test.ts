@@ -3,6 +3,7 @@ import { Session } from './session'
 import { apiClient } from './apiClient'
 import { primeMediaElement } from '../test/setup'
 import type { MediaDescriptor } from '../core/types'
+import type { BufferState } from '../../electron/bufferManager'
 
 let session: Session
 beforeEach(() => vi.useFakeTimers())
@@ -447,6 +448,158 @@ describe('Huya & Bilibili quality fallback notices, sync preservation, and HEVC 
       expect(loadSpy).toHaveBeenCalledTimes(1)
       expect(session.flush().media.official.descriptor).toMatchObject({ url: url2, sourceQuality: '250', bufferGeneration: 2 })
       expect(session.flush().media.official.descriptor?.videoCodec).toBeUndefined()
+    } finally {
+      subSpy.mockRestore()
+    }
+  })
+
+  it('defers rotated buffer events while qualityBusy is true and flushes them after a failed switch without regressing to older generations', async () => {
+    const bufferListeners: Array<(state: BufferState) => void> = []
+    const subSpy = vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation(listener => {
+      bufferListeners.push(listener)
+      return () => {
+        const idx = bufferListeners.indexOf(listener)
+        if (idx >= 0) bufferListeners.splice(idx, 1)
+      }
+    })
+    const emitBuffer = (state: BufferState) => {
+      for (const listener of [...bufferListeners]) listener(state)
+    }
+    try {
+      await harness(true)
+      session.unloadSource('commentary')
+      const url1 = 'app://app/buffer/s1/official/g1/index.m3u8'
+      const url2 = 'app://app/buffer/s1/official/g2/index.m3u8'
+      await session.loadSource('official', {
+        kind: 'progressive', url: url1, label: '哔哩哔哩直播 · 6', input: 'https://live.bilibili.com/6',
+        viaProxy: false, loop: false, platform: 'bilibili', sourceQuality: '250', bufferGeneration: 1,
+        sourceQualities: [{ id: '400', label: '蓝光' }, { id: '250', label: '超清' }],
+      }, { skipHevcRecovery: true })
+      const loadSpy = vi.spyOn(session.engine, 'load')
+
+      let finishSwitch!: (value: unknown) => void
+      vi.spyOn(apiClient, 'switchQuality').mockImplementationOnce(() => new Promise(resolve => {
+        finishSwitch = resolve
+      }) as never)
+
+      const switching = session.changeSourceQuality('official', '400')
+      expect(session.flush().qualityBusy.official).toBe(true)
+
+      // Emit a cross-container rotated URL while qualityBusy is true -> must NOT mount yet!
+      emitBuffer({
+        role: 'official', state: 'ready', seconds: 4, url: url2, generation: 'g2',
+        stream: { quality: '250', bufferGeneration: 2 },
+      })
+      await vi.advanceTimersByTimeAsync(10)
+      expect(loadSpy).not.toHaveBeenCalled()
+
+      // Switch fails -> qualityBusy clears and deferred rotated URL mounts immediately!
+      finishSwitch({ ok: true, value: { ok: false, failure: { code: 'upstream-error', message: '切档失败' } } })
+      await switching
+      await vi.advanceTimersByTimeAsync(20)
+
+      expect(session.flush().qualityBusy.official).toBe(false)
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(session.flush().media.official.descriptor).toMatchObject({ url: url2, sourceQuality: '250', bufferGeneration: 2 })
+
+      // A stale older generation event must NOT regress descriptor back to url1!
+      emitBuffer({
+        role: 'official', state: 'ready', seconds: 6, url: url1, generation: 'g1',
+        stream: { quality: '250', bufferGeneration: 1 },
+      })
+      await vi.advanceTimersByTimeAsync(20)
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(session.flush().media.official.descriptor).toMatchObject({ url: url2, bufferGeneration: 2 })
+    } finally {
+      subSpy.mockRestore()
+    }
+  })
+
+  it('cancels initial HEVC check on cross-container URL rotation and clears qualityBusy if unloadSource/loadSource supersedes a hanging recovery IPC', async () => {
+    const bufferListeners: Array<(state: BufferState) => void> = []
+    const subSpy = vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation(listener => {
+      bufferListeners.push(listener)
+      return () => {
+        const idx = bufferListeners.indexOf(listener)
+        if (idx >= 0) bufferListeners.splice(idx, 1)
+      }
+    })
+    const emitBuffer = (state: BufferState) => {
+      for (const listener of [...bufferListeners]) listener(state)
+    }
+    try {
+      await harness(true)
+      session.unloadSource('commentary')
+      const url1 = 'app://app/buffer/s1/official/hevc1/index.m3u8'
+      const url2 = 'app://app/buffer/s1/official/avc2/index.m3u8'
+      const switchSpy = vi.spyOn(apiClient, 'switchQuality')
+
+      // Part A: initial HEVC on url1 awaiting picture -> rotated to AVC url2 -> old HEVC check MUST be cancelled!
+      const video = session.engine.element('official')
+      Object.defineProperty(video, 'videoWidth', { configurable: true, value: 0 })
+      Object.defineProperty(video, 'videoHeight', { configurable: true, value: 0 })
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+      await session.loadSource('official', {
+        kind: 'progressive', url: url1, label: '哔哩哔哩直播 · 6', input: 'https://live.bilibili.com/6',
+        viaProxy: false, loop: false, platform: 'bilibili', sourceQuality: '10000', videoCodec: 'hevc', bufferGeneration: 1,
+        sourceQualities: [{ id: '10000', label: '原画', videoCodec: 'hevc' }, { id: '250', label: '超清' }],
+      })
+      await vi.advanceTimersByTimeAsync(2000)
+
+      emitBuffer({
+        role: 'official', state: 'ready', seconds: 4, url: url2, generation: 'avc2',
+        stream: { quality: '250', bufferGeneration: 2 },
+      })
+      await vi.advanceTimersByTimeAsync(12_000)
+      expect(switchSpy).not.toHaveBeenCalled()
+      expect(session.flush().media.official.descriptor).toMatchObject({ url: url2, sourceQuality: '250', bufferGeneration: 2 })
+
+      // Part B: Hanging switchQuality IPC inside verifyInitialHevc superseded by unloadSource/loadSource -> qualityBusy MUST unlock immediately!
+      let resolveHanging!: (value: unknown) => void
+      switchSpy.mockImplementationOnce(() => new Promise(resolve => {
+        resolveHanging = resolve
+      }) as never)
+      await session.loadSource('official', {
+        kind: 'progressive', url: 'app://app/buffer/s1/official/hevc3/index.m3u8', label: '哔哩哔哩直播 · 6',
+        input: 'https://live.bilibili.com/6', viaProxy: false, loop: false, platform: 'bilibili',
+        sourceQuality: '10000', videoCodec: 'hevc', bufferGeneration: 3,
+        sourceQualities: [{ id: '10000', label: '原画', videoCodec: 'hevc' }, { id: '250', label: '超清' }],
+      })
+      await vi.advanceTimersByTimeAsync(10_500)
+      expect(switchSpy).toHaveBeenCalledTimes(1)
+      expect(session.flush().qualityBusy.official).toBe(true)
+
+      // Unload and load a fresh source while old IPC is still hanging -> qualityBusy MUST reset immediately!
+      session.unloadSource('official')
+      expect(session.flush().qualityBusy.official).toBe(false)
+      await session.loadSource('official', {
+        kind: 'progressive', url: 'app://app/buffer/s1/official/fresh4/index.m3u8', label: '哔哩哔哩直播 · 7',
+        input: 'https://live.bilibili.com/7', viaProxy: false, loop: false, platform: 'bilibili',
+        sourceQuality: '250', bufferGeneration: 4,
+        sourceQualities: [{ id: '400', label: '蓝光' }, { id: '250', label: '超清' }],
+      }, { skipHevcRecovery: true })
+      expect(session.flush().qualityBusy.official).toBe(false)
+
+      // New source can immediately switch quality even while old IPC is still unresolved, and late old resolution cannot touch busy state!
+      switchSpy.mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'bilibili', url: 'app://app/buffer/s1/official/fresh5/index.m3u8', kind: 'progressive',
+            label: '哔哩哔哩直播 · 7', channel: '7', requiresProxy: false, quality: '400', bufferGeneration: 5,
+            qualities: [{ id: '400', label: '蓝光' }, { id: '250', label: '超清' }],
+          },
+        },
+      })
+      await session.changeSourceQuality('official', '400')
+      expect(session.flush().media.official.descriptor).toMatchObject({ sourceQuality: '400', bufferGeneration: 5 })
+      expect(session.flush().qualityBusy.official).toBe(false)
+
+      resolveHanging({ ok: true, value: { ok: false, failure: { code: 'upstream-error', message: 'late' } } })
+      await vi.advanceTimersByTimeAsync(20)
+      expect(session.flush().qualityBusy.official).toBe(false)
+      expect(session.flush().media.official.descriptor).toMatchObject({ sourceQuality: '400', bufferGeneration: 5 })
     } finally {
       subSpy.mockRestore()
     }

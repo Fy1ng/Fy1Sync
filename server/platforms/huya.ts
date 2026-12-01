@@ -192,6 +192,20 @@ export function parseHuyaQualities(value: unknown): HuyaQuality[] {
 type Line = { cdn: string; priority: number; name: string; base: string; antiCode: string; presenter: bigint }
 type PageResult = { ok: true; room: string; lines: Line[]; qualities: HuyaQuality[] } | Extract<ResolveResult, { ok: false }>
 
+/** Normalize a Huya media URL or base+stream into a CDN-tag-independent endpoint key. */
+export function normalizeHuyaEndpoint(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl)
+    return `${parsed.protocol.toLowerCase()}//${parsed.hostname.toLowerCase()}${parsed.port ? `:${parsed.port}` : ''}${parsed.pathname}`
+  } catch {
+    return rawUrl
+  }
+}
+
+function huyaLineEndpoint(line: Pick<Line, 'base' | 'name'>): string {
+  return normalizeHuyaEndpoint(`${line.base.replace(/\/+$/, '')}/${line.name}.flv`)
+}
+
 function mediaUrl(value: unknown): URL | null {
   if (typeof value !== 'string' || value.length > 32_768 || /[\x00-\x20\x7f]/.test(value)) return null
   try {
@@ -384,14 +398,22 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
   const rate = String(quality.hevcRatio ?? quality.id)
   const targetAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
     ? deps.lineAttempt : 0
-  // Deduplicate identical CDN endpoints and index strictly across signable lines so an
-  // unsignable leading line never causes lineAttempt=0 and lineAttempt=1 to hit the same CDN.
+  // Deduplicate by actual normalized media endpoint (base + stream name) rather than CDN tag
+  // so two tags pointing at the same upstream endpoint never waste retry budget twice.
   const distinctLines: Line[] = []
-  const seenKeys = new Set<string>()
+  const indexByEndpoint = new Map<string, number>()
   for (const line of page.lines) {
-    const key = `${line.cdn}|${line.base}|${line.name}`
-    if (seenKeys.has(key)) continue
-    seenKeys.add(key)
+    const key = huyaLineEndpoint(line)
+    const existingIndex = indexByEndpoint.get(key)
+    if (existingIndex !== undefined) {
+      const existing = distinctLines[existingIndex]!
+      if (!buildHuyaAuth(existing.name, existing.antiCode, existing.presenter, { now: deps.now })
+        && buildHuyaAuth(line.name, line.antiCode, line.presenter, { now: deps.now })) {
+        distinctLines[existingIndex] = line
+      }
+      continue
+    }
+    indexByEndpoint.set(key, distinctLines.length)
     distinctLines.push(line)
   }
   const signLine = async (line: Line): Promise<{ auth: string; viaWup: boolean } | null> => {
@@ -409,6 +431,37 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
     const auth = buildHuyaAuth(line.name, line.antiCode, line.presenter, { now: deps.now })
     return auth ? { auth, viaWup: false } : null
   }
+  const hasWup = Boolean(deps.fetchBytes)
+  const countRemainingPotential = (lines: readonly Line[], afterIndex: number): number => {
+    let count = 0
+    for (let rest = afterIndex + 1; rest < lines.length; rest++) {
+      const candidate = lines[rest]!
+      if (hasWup || buildHuyaAuth(candidate.name, candidate.antiCode, candidate.presenter, { now: deps.now })) count++
+    }
+    return count
+  }
+
+  if (deps.excludeEndpoints?.size) {
+    const untried = distinctLines.filter(line => !deps.excludeEndpoints!.has(huyaLineEndpoint(line)))
+    for (let index = 0; index < untried.length; index++) {
+      const line = untried[index]!
+      const signed = await signLine(line)
+      if (!signed) continue
+      const total = deps.excludeEndpoints.size + 1 + countRemainingPotential(untried, index)
+      const url = new URL(`${line.base}/${line.name}.flv?${signed.auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
+      return resolved(page.room, url, page.qualities, quality.id, deps, total, quality.videoCodec)
+    }
+    return {
+      ok: false,
+      failure: {
+        code: 'needs-manual-url',
+        reason: 'huya-no-untried-cdn',
+        message: '虎牙当前画质暂无其他可用线路',
+        hint: MANUAL_URL_HINT,
+      },
+    }
+  }
+
   const signable: Array<{ line: Line; auth?: string }> = []
   for (let index = 0; index < distinctLines.length; index++) {
     const line = distinctLines[index]!
@@ -419,18 +472,14 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
         signable.push({ line })
         continue
       }
-      const wupSigned = deps.fetchBytes ? await signLine(line) : null
+      const wupSigned = hasWup ? await signLine(line) : null
       if (wupSigned) signable.push({ line, auth: wupSigned.auth })
       continue
     }
     const signed = await signLine(line)
     if (!signed) continue
     signable.push({ line, auth: signed.auth })
-    let remainingSignable = 0
-    for (let rest = index + 1; rest < distinctLines.length; rest++) {
-      const candidate = distinctLines[rest]!
-      if (signed.viaWup || buildHuyaAuth(candidate.name, candidate.antiCode, candidate.presenter, { now: deps.now })) remainingSignable++
-    }
+    const remainingSignable = countRemainingPotential(distinctLines, index)
     const url = new URL(`${line.base}/${line.name}.flv?${signed.auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
     return resolved(page.room, url, page.qualities, quality.id, deps, signable.length + remainingSignable, quality.videoCodec)
   }

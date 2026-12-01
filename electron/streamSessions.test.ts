@@ -225,4 +225,47 @@ describe('independent stream sessions', () => {
     await manager.dispose()
     await f.manager.dispose()
   })
+
+  it('transitions to phase=failed instead of ready when switchQuality fails after the old buffer has already failed', async () => {
+    const f = fixture()
+    let listener: ((state: import('./bufferManager').BufferState) => void) | undefined
+    const port = {
+      ...f.port,
+      subscribe: vi.fn((cb: (state: import('./bufferManager').BufferState) => void) => { listener = cb; return () => {} }),
+    }
+    const manager = new StreamSessions(port, 4, () => `stream-${'d'.repeat(32)}`)
+    const stream: ResolvedStream = {
+      ...f.source(`stream-${'d'.repeat(32)}` as StreamId),
+      platform: 'bilibili',
+      quality: '250',
+      bufferGeneration: 1,
+      qualities: [{ id: '10000', label: '原画' }, { id: '250', label: '超清' }],
+    }
+    port.resolve.mockResolvedValueOnce({ ok: true, stream })
+    port.describe = () => stream
+
+    const opened = await manager.open({ input: 'live.bilibili.com/6', platform: 'bilibili' })
+    expect(opened).toMatchObject({ phase: 'ready', bufferGeneration: 1 })
+
+    // Old buffer dies before switchQuality fails (port.describe() still returns the old stream).
+    listener?.({
+      role: opened.id,
+      state: 'failed',
+      seconds: 0,
+      url: stream.url,
+      reason: 'upstream-ended',
+    })
+    port.switchQuality.mockResolvedValueOnce({
+      ok: false,
+      failure: { code: 'upstream-error', reason: 'http-403', message: '服务器返回 HTTP 403', stage: 'http', source: 'media', status: 403 },
+    })
+
+    const failedSwitch = await manager.switchQuality(opened.id, '10000')
+    expect(failedSwitch).toMatchObject({
+      phase: 'failed',
+      error: '服务器返回 HTTP 403',
+    })
+    await manager.dispose()
+    await f.manager.dispose()
+  })
 })

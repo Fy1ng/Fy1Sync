@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -1142,7 +1142,7 @@ describe('domestic acquisition credential boundaries', () => {
         return {
           get generation() { return staged.generation },
           get url() { return staged.url },
-          commit: staged.commit,
+          commit: async () => await staged.commit(),
           discard: () => {
             discardPromise ??= (async () => {
               discardEntered()
@@ -1538,6 +1538,477 @@ describe('domestic acquisition credential boundaries', () => {
       h.acquisition.dispose()
       await manager.dispose()
       await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('prevents orphaned BufferManager sessions when stop() and a failing new resolve() overlap while A is paused in start() mkdir', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-stop-mkdir-'))
+    let enteredMkdir!: () => void
+    const enteredMkdirPromise = new Promise<void>(resolve => { enteredMkdir = resolve })
+    let releaseMkdir!: () => void
+    const mkdirGate = new Promise<void>(resolve => { releaseMkdir = resolve })
+    let mkdirCalls = 0
+    const spawn = vi.fn((_file: string, _args: string[]) => Object.assign(new EventEmitter(), {
+      pid: 4401, stderr: new PassThrough(), stdout: new PassThrough(),
+      kill: vi.fn(function (this: EventEmitter) { this.emit('close', null, 'SIGKILL'); return true }),
+    }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 20, backoffMs: [20], maxReconnects: 1, deleteGraceMs: 0,
+      makeDir: async dir => {
+        mkdirCalls += 1
+        if (mkdirCalls === 1) {
+          enteredMkdir()
+          await mkdirGate
+        }
+        await mkdir(dir, { recursive: true })
+      },
+    })
+    let fetchCalls = 0
+    const h = harness({
+      fetchImpl: async () => {
+        fetchCalls += 1
+        if (fetchCalls === 1) return Response.json(biliPayload)
+        return new Response('room error', { status: 500 })
+      },
+      buffer: manager,
+    })
+    try {
+      const aPromise = h.acquisition.resolve('123456', 'bilibili', 'official', '150')
+      await enteredMkdirPromise
+
+      // stop() fires while A is still awaiting mkdir(), immediately followed by failing resolve B.
+      const stopPromise = h.acquisition.stop('official')
+      const bRes = await h.acquisition.resolve('123456', 'bilibili', 'official', '150')
+      expect(bRes.ok).toBe(false)
+
+      releaseMkdir()
+      await stopPromise
+      const aRes = await aPromise
+      expect(aRes.ok).toBe(false)
+      expect(h.acquisition.describe('official')).toBeNull()
+      expect(manager.snapshot('official')).toBeNull()
+      expect(spawn).not.toHaveBeenCalled()
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('never leaves describe() pointing to retired A when B commits synchronously or asynchronously while C fails with a page error', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-commit-race-c-fail-'))
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4410, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        const segment = `segment_${run}_000000000.ts`
+        await writeFile(path.join(directory, segment), 'video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const realManager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 20, backoffMs: [20], maxReconnects: 1, deleteGraceMs: 0,
+    })
+
+    // Part 1: Async-wrapped staged.commit() pauses after retiring A while C fails with a page error.
+    let enteredCommit!: () => void
+    const enteredCommitPromise = new Promise<void>(resolve => { enteredCommit = resolve })
+    let releaseCommit!: () => void
+    const commitGate = new Promise<void>(resolve => { releaseCommit = resolve })
+    let holdNextCommit = true
+    const wrapped = {
+      subscribe: (l: (s: BufferState) => void) => realManager.subscribe(l),
+      start: (role: Parameters<BufferManager['start']>[0], resolve: Parameters<BufferManager['start']>[1], opts?: Parameters<BufferManager['start']>[2]) => realManager.start(role, resolve, opts),
+      stage: async (role: Parameters<BufferManager['stage']>[0], resolve: Parameters<BufferManager['stage']>[1], onState?: Parameters<BufferManager['stage']>[2], opts?: Parameters<BufferManager['stage']>[3]) => {
+        const staged = await realManager.stage(role, resolve, onState, opts)
+        if (!holdNextCommit) return staged
+        holdNextCommit = false
+        return {
+          get generation() { return staged.generation },
+          get url() { return staged.url },
+          discard: staged.discard,
+          commit: async () => {
+            const committed = staged.commit()
+            enteredCommit()
+            await commitGate
+            return committed
+          },
+        }
+      },
+      stop: (role: Parameters<BufferManager['stop']>[0]) => realManager.stop(role),
+      stopGeneration: (role: Parameters<BufferManager['stopGeneration']>[0], generation: string) => realManager.stopGeneration(role, generation),
+      stateOf: (role: Parameters<BufferManager['stateOf']>[0]) => realManager.stateOf(role),
+    }
+
+    let failC = false
+    const fetchImpl = async (input: string | URL | Request) => {
+      if (failC) return new Response('page down', { status: 500 })
+      const qn = Number(new URL(String(input)).searchParams.get('qn') ?? '250')
+      return Response.json({
+        code: 0,
+        data: {
+          live_status: 1,
+          playurl_info: {
+            playurl: {
+              g_qn_desc: [{ qn: 10000, desc: '原画' }, { qn: 400, desc: '蓝光' }, { qn: 250, desc: '超清' }],
+              stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'ts', codec: [{ codec_name: 'avc', current_qn: qn, accept_qn: [250, 400, 10000], base_url: `/q-${qn}.m3u8`, url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }],
+            },
+          },
+        },
+      })
+    }
+    const h = harness({ fetchImpl, buffer: wrapped })
+    try {
+      const a = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(a).toMatchObject({ ok: true, stream: { quality: '250' } })
+      const aUrl = a.ok ? a.stream.url : ''
+
+      const bPromise = h.acquisition.switchQuality('official', '400')
+      await enteredCommitPromise
+      // A is already retired (404). Now C fails on page fetch.
+      expect((await realManager.handle(new Request(aUrl))).status).toBe(404)
+      failC = true
+      const cRes = await h.acquisition.switchQuality('official', '10000')
+      expect(cRes.ok).toBe(false)
+
+      releaseCommit()
+      const bRes = await bPromise
+      expect(bRes.ok).toBe(false)
+      // describe() MUST NOT still point to retired 404 A!
+      const described = h.acquisition.describe('official')
+      expect(described).toBeNull()
+
+      // Part 2: With real synchronous BufferManager.stage().commit(), commit + activeSlots swap is atomic.
+      failC = false
+      const a2 = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(a2).toMatchObject({ ok: true, stream: { quality: '250' } })
+      const b2 = await h.acquisition.switchQuality('official', '400')
+      expect(b2).toMatchObject({ ok: true, stream: { quality: '400' } })
+      expect(h.acquisition.describe('official')?.url).toBe(b2.ok ? b2.stream.url : '')
+      expect((await realManager.handle(new Request(b2.ok ? b2.stream.url : ''))).status).toBe(200)
+    } finally {
+      h.acquisition.dispose()
+      await realManager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('returns the rotated live URL (HEAD 200) when a cross-container reconnect occurs during the initial 4s startup cushion wait', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-startup-rotate-'))
+    let childIdx = 0
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const idx = childIdx++
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4420 + idx, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        if (idx === 0) {
+          // Run 0 (TS): publishes only 2s (below 4s custom-proxy startup cushion) then closes!
+          await writeFile(path.join(directory, `segment_${run}_000000000.ts`), 'ts-2s')
+          await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\nsegment_${run}_000000000.ts\n`)
+          child.stdout.write('frame=30\nout_time_us=2000000\n')
+          setTimeout(() => child.emit('close', 1), 35)
+          return
+        }
+        // Run 1 (fMP4 in isolated directory): publishes 4s -> satisfies 4s startup cushion!
+        await writeFile(path.join(directory, `init_${run}.mp4`), 'fmp4-init')
+        await writeFile(path.join(directory, `segment_${run}_000000000.m4s`), 'fmp4-4s')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI="init_${run}.mp4"\n#EXTINF:4,\nsegment_${run}_000000000.m4s\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 3, deleteGraceMs: 0,
+    })
+    let resolveStep = 0
+    const fetchImpl = async () => {
+      resolveStep += 1
+      const isFmp4 = resolveStep > 1
+      return Response.json({
+        code: 0,
+        data: {
+          live_status: 1,
+          playurl_info: {
+            playurl: {
+              stream: [{
+                protocol_name: 'http_hls',
+                format: [{
+                  format_name: isFmp4 ? 'fmp4' : 'ts',
+                  codec: [{
+                    codec_name: isFmp4 ? 'hevc' : 'avc',
+                    current_qn: isFmp4 ? 400 : 250,
+                    accept_qn: [250, 400],
+                    base_url: isFmp4 ? '/fmp4.m3u8' : '/ts.m3u8',
+                    url_info: [{ host: 'https://cdn.bilivideo.com' }],
+                  }],
+                }],
+              }],
+            },
+          },
+        },
+      })
+    }
+    const h = harness({
+      fetchImpl,
+      buffer: manager,
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'custom' as const, proxyUrl: 'http://127.0.0.1:7890' },
+      }),
+    })
+    try {
+      const res = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(res.ok).toBe(true)
+      if (!res.ok) return
+      expect(spawn).toHaveBeenCalledTimes(2)
+      expect(res.stream.quality).toBe('400')
+      expect(res.stream.videoCodec).toBe('hevc')
+      // Returned URL MUST be the rotated Run 1 URL (HEAD 200), NEVER the retired Run 0 404 URL!
+      const head = await manager.handle(new Request(res.stream.url, { method: 'HEAD' }))
+      expect(head.status).toBe(200)
+      expect(h.acquisition.describe('official')?.url).toBe(res.stream.url)
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps active stream A media signal un-aborted and servable when a new non-preserved resolve() for source B fails page parsing', async () => {
+    const signals: AbortSignal[] = []
+    let fetchStep = 0
+    const h = harness({
+      fetchImpl: async () => {
+        fetchStep += 1
+        if (fetchStep === 1) return Response.json(biliPayload)
+        return new Response('room page failed', { status: 500 })
+      },
+      mediaInput: async (_url, _headers, network) => {
+        if (network?.signal) signals.push(network.signal)
+        return { url: 'http://127.0.0.1:12345/media/active-a', proxyUrl: '' }
+      },
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: DEFAULT_MEDIA_NETWORK,
+      }),
+    })
+    try {
+      const a = await h.acquisition.resolve('123456', 'bilibili', 'official', '150')
+      expect(a.ok).toBe(true)
+      expect(signals).toHaveLength(1)
+      expect(signals[0]!.aborted).toBe(false)
+
+      const b = await h.acquisition.resolve('999999', 'bilibili', 'official', '150')
+      expect(b.ok).toBe(false)
+      // Stream A's media request signal MUST NOT be aborted, and describe() still serves A!
+      expect(signals[0]!.aborted).toBe(false)
+      expect(h.acquisition.describe('official')).toMatchObject({ channel: '123456', quality: '150' })
+    } finally {
+      h.acquisition.dispose()
+    }
+  })
+
+  it('rejects upward upstream quality returns during Bilibili codec fallback and continues downgrading to a lower playable tier', async () => {
+    const requestedQns: string[] = []
+    const h = harness({
+      fetchImpl: async (input: string | URL | Request) => {
+        const qn = new URL(String(input)).searchParams.get('qn') ?? ''
+        requestedQns.push(qn)
+        if (qn === '250') {
+          return Response.json({
+            code: 0,
+            data: {
+              live_status: 1,
+              playurl_info: {
+                playurl: {
+                  g_qn_desc: [{ qn: 400, desc: '蓝光' }, { qn: 250, desc: '超清' }, { qn: 150, desc: '高清' }, { qn: 80, desc: '流畅' }],
+                  stream: [{ protocol_name: 'http_stream', format: [{ format_name: 'flv', codec: [{ codec_name: 'hevc', current_qn: 250, accept_qn: [80, 150, 250, 400], base_url: '/250.flv', url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }],
+                },
+              },
+            },
+          })
+        }
+        if (qn === '150') {
+          // Upstream unexpectedly returns 400 (HIGHER than failed 250) when 150 is requested!
+          return Response.json({
+            code: 0,
+            data: {
+              live_status: 1,
+              playurl_info: {
+                playurl: {
+                  g_qn_desc: [{ qn: 400, desc: '蓝光' }, { qn: 250, desc: '超清' }, { qn: 150, desc: '高清' }, { qn: 80, desc: '流畅' }],
+                  stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'fmp4', codec: [{ codec_name: 'hevc', current_qn: 400, accept_qn: [80, 150, 250, 400], base_url: '/400-up.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }],
+                },
+              },
+            },
+          })
+        }
+        return Response.json({
+          code: 0,
+          data: {
+            live_status: 1,
+            playurl_info: {
+              playurl: {
+                g_qn_desc: [{ qn: 400, desc: '蓝光' }, { qn: 250, desc: '超清' }, { qn: 150, desc: '高清' }, { qn: 80, desc: '流畅' }],
+                stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'ts', codec: [{ codec_name: 'avc', current_qn: 80, accept_qn: [80, 150, 250, 400], base_url: '/80.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }],
+              },
+            },
+          },
+        })
+      },
+    })
+    h.buffer.start.mockImplementationOnce(async (role, prepare) => {
+      await prepare()
+      h.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'playback-not-ready', code: 'media-codec-unsupported', message: 'unsupported' } })
+      return { url: 'app://app/buffer/session/official/fail-250/index.m3u8' }
+    })
+    try {
+      const res = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(res).toMatchObject({ ok: true, stream: { quality: '80' } })
+      // 250 initial -> 250 alternate-container probe -> 150 (returns upward 400 -> rejected!) -> 80 (succeeds)
+      expect(requestedQns).toEqual(['250', '250', '150', '80'])
+    } finally {
+      h.acquisition.dispose()
+    }
+  })
+
+  it('rotates Huya pre-segment CDNs across WUP-signed backup lines B/C/D and avoids retrying duplicate endpoint tags before downgrading', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-huya-wup-dedup-'))
+    const wupGolden = JSON.parse(readFileSync(new URL('../server/platforms/fixtures/huya-biliup-golden.json', import.meta.url), 'utf8')) as { response: string }
+    const wupBytes = Buffer.from(wupGolden.response, 'hex')
+    const token = 'wsTime=6ad3bc50&fm=Zml4dHVyZV9zdHJlYW0%3D&ctype=huya_live&t=100&fs=bgct'
+    const pageHtml = huyaPage().replace(/"gameStreamInfoList": \[[^\]]*\]/, `"gameStreamInfoList": ${JSON.stringify([
+      { sCdnType: 'TX', iWebPriorityRate: 400, sStreamName: 'stream-dup', sFlvUrl: 'http://cdn-b.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+      // Duplicate endpoint under a different CDN tag -> must be deduplicated so budget is not wasted!
+      { sCdnType: 'AL', iWebPriorityRate: 300, sStreamName: 'stream-dup', sFlvUrl: 'https://cdn-b.flv.huya.com/src/', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+      // WUP-signable backup lines C and D
+      { sCdnType: 'WS', iWebPriorityRate: 200, sStreamName: 'stream-c', sFlvUrl: 'http://cdn-c.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: 'invalid' },
+      { sCdnType: 'HS', iWebPriorityRate: 100, sStreamName: 'stream-d', sFlvUrl: 'http://cdn-d.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: 'invalid' },
+    ])}`)
+    const triedHosts: string[] = []
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const host = new URL(args[args.indexOf('-i') + 1]!).hostname
+      triedHosts.push(host)
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4430 + triedHosts.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        if (host !== 'cdn-d.flv.huya.com') {
+          child.stderr.write('Server returned 403 Forbidden (access denied)\n')
+          child.emit('close', 1)
+          return
+        }
+        const segment = `segment_${run}_000000000.ts`
+        await writeFile(path.join(directory, segment), 'video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 5, deleteGraceMs: 0,
+    })
+    const h = harness({
+      fetchImpl: async (input: string | URL | Request) => String(input).startsWith('https://wup.huya.com')
+        ? new Response(new Uint8Array(wupBytes)) : new Response(pageHtml),
+      buffer: manager,
+    })
+    try {
+      const res = await h.acquisition.resolve('123456', 'huya', 'official')
+      expect(res).toMatchObject({ ok: true, stream: { quality: '0', notes: [] } })
+      expect(triedHosts).toEqual(['cdn-b.flv.huya.com', 'cdn-c.flv.huya.com', 'cdn-d.flv.huya.com'])
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('prunes per-role state on stop() so stopped extra streams are not replayed to future subscribers', async () => {
+    const h = harness({ fetchImpl: async () => Response.json(biliPayload) })
+    const extraId = `stream-${'f'.repeat(32)}` as const
+    try {
+      const opened = await h.acquisition.resolve('123456', 'bilibili', extraId, '150')
+      expect(opened.ok).toBe(true)
+      const firstSub = h.acquisition.subscribe(() => {})
+      h.emit({ role: extraId, state: 'ready', seconds: 4, hasVideo: true, completeSegments: 2 })
+      firstSub()
+
+      await h.acquisition.stop(extraId)
+      expect(h.acquisition.describe(extraId)).toBeNull()
+
+      const replayed: BufferState[] = []
+      const secondSub = h.acquisition.subscribe(state => replayed.push(state))
+      secondSub()
+      expect(replayed.some(state => state.role === extraId)).toBe(false)
+    } finally {
+      h.acquisition.dispose()
+    }
+  })
+
+  it('immediately releases late video and audio mediaInput() registrations when cancelled mid-prepare', async () => {
+    let resolveVideo!: (v: { url: string; proxyUrl: string; release: () => void }) => void
+    let resolveAudio!: (v: { url: string; proxyUrl: string; release: () => void }) => void
+    const videoRelease = vi.fn()
+    const audioRelease = vi.fn()
+    let mediaCalls = 0
+    const resolver = vi.spyOn(platformResolvers, 'resolveStream').mockResolvedValue({
+      ok: true,
+      stream: {
+        platform: 'youtube',
+        channel: 'abcdefghijk',
+        kind: 'hls',
+        url: 'https://media.googlevideo.com/video.m3u8',
+        audioUrl: 'https://media.googlevideo.com/audio.m3u8',
+        label: 'YouTube Dual',
+        requiresProxy: true,
+      },
+    })
+    const h = harness({
+      mediaInput: vi.fn(() => {
+        mediaCalls += 1
+        if (mediaCalls === 1) {
+          return new Promise<{ url: string; proxyUrl: string; release: () => void }>(resolve => { resolveVideo = resolve })
+        }
+        return new Promise<{ url: string; proxyUrl: string; release: () => void }>(resolve => { resolveAudio = resolve })
+      }),
+    })
+    try {
+      const resolving = h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official')
+      await vi.waitFor(() => expect(mediaCalls).toBe(1))
+      // Release video so prepare() enters audio mediaInput(), then stop() cancels the attempt!
+      resolveVideo({ url: 'http://127.0.0.1:12345/media/late-v', proxyUrl: '', release: videoRelease })
+      await vi.waitFor(() => expect(mediaCalls).toBe(2))
+      await h.acquisition.stop('official')
+      // Now audio mediaInput() finally resolves late -> MUST release both video and audio registrations!
+      resolveAudio({ url: 'http://127.0.0.1:12345/media/late-a', proxyUrl: '', release: audioRelease })
+      const res = await resolving
+      expect(res.ok).toBe(false)
+      expect(videoRelease).toHaveBeenCalledTimes(1)
+      expect(audioRelease).toHaveBeenCalledTimes(1)
+    } finally {
+      resolver.mockRestore()
+      h.acquisition.dispose()
     }
   })
 

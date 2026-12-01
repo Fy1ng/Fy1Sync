@@ -1,7 +1,7 @@
-import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, mkdir, open, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BufferRoute } from './bufferRoute'
 
 const roots: string[] = []
@@ -142,5 +142,46 @@ describe('active buffer capability route', () => {
     await symlink(outside, nestedDir, process.platform === 'win32' ? 'junction' : 'dir')
     const rechecked = f.route.activate('official', 'gen-token-2', nestedDir)
     expect((await f.route.handle(new Request(rechecked))).status).toBe(403)
+  })
+
+  it('rejects a TOCTOU swap when the opened handle dev/ino diverges from the post-open realpath', async () => {
+    const f = await fixture()
+    let closeCalls = 0
+    const fakeFs = {
+      lstat: (async (...args: Parameters<typeof lstat>) => {
+        const result = await lstat(...args)
+        const target = String(args[0])
+        // Simulate file replaced right after open(): post-open lstat sees a different inode.
+        if (target.endsWith('index.m3u8') && (args[1] as { bigint?: boolean } | undefined)?.bigint) {
+          return Object.assign(Object.create(Object.getPrototypeOf(result)), result, {
+            ino: BigInt(result.ino) + 999n,
+          })
+        }
+        return result
+      }) as typeof lstat,
+      open: (async (...args: Parameters<typeof open>) => {
+        const handle = await open(...args)
+        const origClose = handle.close.bind(handle)
+        const origStat = handle.stat.bind(handle)
+        vi.spyOn(handle, 'stat').mockImplementation((async (opts?: { bigint?: boolean }) => {
+          const stat = await origStat(opts as never)
+          if (opts?.bigint && BigInt(stat.ino) === 0n) {
+            return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { ino: 1n })
+          }
+          return stat
+        }) as typeof handle.stat)
+        vi.spyOn(handle, 'close').mockImplementation(async () => {
+          closeCalls += 1
+          return origClose()
+        })
+        return handle
+      }) as typeof open,
+      realpath,
+    }
+    const route = new BufferRoute('session-1', f.sessionRoot, fakeFs)
+    const url = route.activate('official', 'generation-toctou', f.directory)
+    const res = await route.handle(new Request(url))
+    expect(res.status).toBe(403)
+    expect(closeCalls).toBeGreaterThanOrEqual(1)
   })
 })

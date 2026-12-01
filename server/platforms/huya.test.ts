@@ -620,4 +620,47 @@ describe('Huya resolver token fallback and media boundary', () => {
     const fallback4k = await resolveHuya('123456', deps({ fetchText: only4k }))
     expect(fallback4k).toMatchObject({ ok: true, stream: { quality: '20000' } })
   })
+
+  it('deduplicates CDN tags sharing the same normalized media endpoint and supports excludeEndpoints', async () => {
+    const html = page({}, [
+      sampleLine({ sCdnType: 'TX', iWebPriorityRate: 300, sFlvUrl: 'http://shared.flv.huya.com/src/', sStreamName: 'same-stream' }),
+      sampleLine({ sCdnType: 'AL', iWebPriorityRate: 200, sFlvUrl: 'https://SHARED.flv.huya.com/src', sStreamName: 'same-stream' }),
+      sampleLine({ sCdnType: 'WS', iWebPriorityRate: 100, sFlvUrl: 'http://backup.flv.huya.com/src', sStreamName: 'same-stream' }),
+    ])
+    const hosts: string[] = []
+    for (const lineAttempt of [0, 1]) {
+      const result = await resolveHuya('123456', deps({ fetchText: async () => html, lineAttempt }))
+      expect(result).toMatchObject({ ok: true, stream: { cdnLineCount: 2 } })
+      if (result.ok) hosts.push(new URL(result.stream.url).hostname)
+    }
+    expect(hosts).toEqual(['shared.flv.huya.com', 'backup.flv.huya.com'])
+
+    // Excluding both normalized endpoints fails fast with huya-no-untried-cdn instead of looping.
+    const exhausted = await resolveHuya('123456', deps({
+      fetchText: async () => html,
+      excludeEndpoints: new Set([
+        'https://shared.flv.huya.com/src/same-stream.flv',
+        'https://backup.flv.huya.com/src/same-stream.flv',
+      ]),
+    }))
+    expect(exhausted).toMatchObject({ ok: false, failure: { reason: 'huya-no-untried-cdn' } })
+  })
+
+  it('counts WUP-signable backup endpoints in cdnLineCount and rotates across B -> C -> D', async () => {
+    const wupBytes = Buffer.from(golden.response, 'hex')
+    const fetchBytes = vi.fn(async () => new Uint8Array(wupBytes))
+    const html = page({}, [
+      sampleLine({ sCdnType: 'TX', iWebPriorityRate: 300, sFlvUrl: 'http://cdn-b.flv.huya.com/src', sStreamName: 'stream-b' }),
+      sampleLine({ sCdnType: 'AL', iWebPriorityRate: 200, sFlvUrl: 'http://cdn-c.flv.huya.com/src', sStreamName: 'stream-c', sFlvAntiCode: 'invalid' }),
+      sampleLine({ sCdnType: 'WS', iWebPriorityRate: 100, sFlvUrl: 'http://cdn-d.flv.huya.com/src', sStreamName: 'stream-d', sFlvAntiCode: 'invalid' }),
+    ])
+    const hosts: string[] = []
+    for (const lineAttempt of [0, 1, 2]) {
+      const result = await resolveHuya('123456', deps({ fetchText: async () => html, fetchBytes, lineAttempt }))
+      expect(result).toMatchObject({ ok: true, stream: { cdnLineCount: 3 } })
+      if (result.ok) hosts.push(new URL(result.stream.url).hostname)
+    }
+    expect(hosts).toEqual(['cdn-b.flv.huya.com', 'cdn-c.flv.huya.com', 'cdn-d.flv.huya.com'])
+    expect(fetchBytes.mock.calls.length).toBeGreaterThanOrEqual(2)
+  })
 })

@@ -179,6 +179,7 @@ export async function resolveBilibili(
   const selectedHevc = selected.codec.codec_name === 'hevc'
   const available = [...new Set([
     ...allRenditions.flatMap(({ codec }) => codec.accept_qn?.filter(validQn) ?? []),
+    ...allRenditions.flatMap(({ codec }) => validQn(codec.current_qn) ? [codec.current_qn] : []),
     ...(current === undefined ? [] : [current]),
   ])].sort((a, b) => b - a)
 
@@ -237,8 +238,11 @@ export async function resolveBilibili(
       || (qn === current && selectedHevc)
       || (deliveredHevcQns.has(qn) && !deliveredAvcQns.has(qn) && (maxDeliveredAvc === undefined || qn > maxDeliveredAvc))
     const isHdr = isHevc && (hevcHdrQns.has(qn) || (qn === current && (selected.codec.hdr_type ?? 0) > 0))
-    const isEac3 = (deliveredEac3Qns.has(qn) && !deliveredAacQns.has(qn))
+    // Actual AAC delivery for a tier always overrides another rendition's accept_qn advertisement.
+    const isEac3 = !deliveredAacQns.has(qn) && (
+      deliveredEac3Qns.has(qn)
       || (acceptEac3Qns.has(qn) && !acceptAacQns.has(qn))
+    )
     // Only mark tiers strictly above every playable delivered rendition as login-gated when the
     // server genuinely downgraded an anonymous request; never disable a tier with a delivered URL.
     const requiresLogin = !authenticated

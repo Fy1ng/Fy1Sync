@@ -6,13 +6,23 @@ import { isStreamId, type StreamId } from './streamIdentity'
 
 export type BufferRole = StreamId
 interface ActiveRole { generation: string; roleDir: string; directory: string }
+interface BufferRouteFs {
+  lstat: typeof lstat
+  open: typeof open
+  realpath: typeof realpath
+}
+const defaultFs: BufferRouteFs = { lstat, open, realpath }
 const TOKEN = /^[a-zA-Z0-9_-]{1,128}$/
 const FILE = /^(?:index\.m3u8|segment_\d+_\d{9}\.(?:ts|m4s)|init_\d+\.mp4)$/
 
 /** A capability route for published files in the current session only. */
 export class BufferRoute {
   private readonly roles = new Map<BufferRole, ActiveRole>()
-  constructor(private readonly sessionId: string, private readonly sessionRoot: string) {
+  constructor(
+    private readonly sessionId: string,
+    private readonly sessionRoot: string,
+    private readonly fsOps: BufferRouteFs = defaultFs,
+  ) {
     if (!TOKEN.test(sessionId)) throw new Error('invalid buffer session')
   }
   activate(role: BufferRole, generation: string, directory: string): string {
@@ -33,9 +43,9 @@ export class BufferRoute {
     const nested = active.directory !== active.roleDir
     try {
       const [sessionInfo, sessionRoot, parent, roleInfo, roleDir, nestedInfo, nestedDir] = await Promise.all([
-        lstat(resolvedSession), realpath(resolvedSession), realpath(path.dirname(resolvedSession)),
-        lstat(active.roleDir), realpath(active.roleDir),
-        ...(nested ? [lstat(active.directory), realpath(active.directory)] as const : []),
+        this.fsOps.lstat(resolvedSession), this.fsOps.realpath(resolvedSession), this.fsOps.realpath(path.dirname(resolvedSession)),
+        this.fsOps.lstat(active.roleDir), this.fsOps.realpath(active.roleDir),
+        ...(nested ? [this.fsOps.lstat(active.directory), this.fsOps.realpath(active.directory)] as const : []),
       ])
       // A system parent may have an alias (macOS /var), but the session, role and generation must be real directories.
       if (!sessionInfo.isDirectory() || sessionInfo.isSymbolicLink()
@@ -72,38 +82,42 @@ export class BufferRoute {
       if (!base) return new Response(null, { status: 403 })
       const target = path.join(base.directory, filePart)
       if (!inside(base.directory, target)) return new Response(null, { status: 403 })
-      const [filename, fileInfo] = await Promise.all([realpath(target), lstat(target)])
+      const [filename, fileInfo] = await Promise.all([this.fsOps.realpath(target), this.fsOps.lstat(target)])
       if (fileInfo.isSymbolicLink() || !fileInfo.isFile()
         || path.relative(base.directory, path.dirname(filename)) !== ''
         || !inside(base.directory, filename)) return new Response(null, { status: 403 })
       if (this.roles.get(role) !== active) return new Response(null, { status: 404 })
-      handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
-      const [info, postBase, postInfo, postReal] = await Promise.all([
-        handle.stat(),
+      handle = await this.fsOps.open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      const [info, postBase, postReal] = await Promise.all([
+        handle.stat({ bigint: true }),
         this.verifyBase(active),
-        lstat(filename),
-        realpath(filename),
+        this.fsOps.realpath(filename),
       ])
+      const postInfo = await this.fsOps.lstat(postReal, { bigint: true })
+      const inodeMismatch = (info.ino !== 0n || postInfo.ino !== 0n)
+        && (info.dev !== postInfo.dev || info.ino !== postInfo.ino)
       if (!postBase || path.relative(base.directory, postBase.directory) !== ''
         || postInfo.isSymbolicLink() || !postInfo.isFile()
         || path.relative(postBase.directory, path.dirname(postReal)) !== ''
-        || !inside(postBase.directory, postReal)) {
+        || !inside(postBase.directory, postReal)
+        || inodeMismatch) {
         await handle.close()
         return new Response(null, { status: 403 })
       }
       if (!info.isFile() || this.roles.get(role) !== active) { await handle.close(); return new Response(null, { status: 404 }) }
+      const size = Number(info.size)
       const headers = new Headers({
         'content-type': filePart === 'index.m3u8' ? 'application/vnd.apple.mpegurl' : filePart.endsWith('.ts') ? 'video/mp2t' : 'video/mp4',
         'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'accept-ranges': 'bytes',
       })
-      const range = parseRange(request.headers.get('range'), info.size)
-      if (range === false) { await handle.close(); headers.set('content-range', `bytes */${info.size}`); return new Response(null, { status: 416, headers }) }
+      const range = parseRange(request.headers.get('range'), size)
+      if (range === false) { await handle.close(); headers.set('content-range', `bytes */${size}`); return new Response(null, { status: 416, headers }) }
       const start = range?.start ?? 0
-      const end = range?.end ?? info.size - 1
+      const end = range?.end ?? size - 1
       headers.set('content-length', String(Math.max(0, end - start + 1)))
-      if (range) headers.set('content-range', `bytes ${start}-${end}/${info.size}`)
+      if (range) headers.set('content-range', `bytes ${start}-${end}/${size}`)
       const status = range ? 206 : 200
-      if (request.method === 'HEAD' || info.size === 0 || request.signal.aborted) { await handle.close(); return new Response(null, { status, headers }) }
+      if (request.method === 'HEAD' || size === 0 || request.signal.aborted) { await handle.close(); return new Response(null, { status, headers }) }
       const stream = handle.createReadStream({ start, end, autoClose: true })
       const abort = () => stream.destroy()
       request.signal.addEventListener('abort', abort, { once: true })
