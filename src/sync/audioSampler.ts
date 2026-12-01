@@ -3,9 +3,11 @@ import { DEBUG_BUILD } from '../core/buildMode'
 import { AUDIO_RATE, blockSpectrumDbfs } from './audioMatch'
 import { WAVE_BUCKETS, WAVE_BUCKET_SAMPLES, waveEnvelope, type AudioProbe, type AudioMonitorSnapshot, type SpectrumPair } from './audioMonitor'
 import type { MatchMeasurement, MatchRequest, MatchSampler } from './matchSampler'
+import type { SourceAudioHistory } from './sourceAudioHistory'
 import workletUrl from './pairedAudio.worklet.js?url&no-inline'
 
 interface Options {
+  source?: Record<SourceRole, SourceAudioHistory>
   video(role: SourceRole): HTMLVideoElement
   revision(role: SourceRole): string
   paused(): boolean
@@ -13,6 +15,7 @@ interface Options {
 }
 type CaptureVideo = HTMLVideoElement & { captureStream?: () => MediaStream }
 interface Block { frame: number; a: Float32Array; b: Float32Array }
+interface SourceWindow { officialEnd: number; commentaryEnd: number; size: number }
 const HISTORY = 72 * AUDIO_RATE
 
 export class AudioSampler implements MatchSampler {
@@ -40,6 +43,8 @@ export class AudioSampler implements MatchSampler {
     void this.start().catch(() => this.fail('无法采集播放器音轨，请检查音源或切换匹配方式'))
   }
 
+  get usesSourceClock(): boolean { return Boolean(this.options.source) }
+
   private fail(message: string): void {
     if (this.disposed || this.error) return
     this.error = message
@@ -48,7 +53,7 @@ export class AudioSampler implements MatchSampler {
   }
 
   private currentRevision(): string {
-    return SOURCE_ROLES.map(role => this.options.revision(role)).join('|')
+    return SOURCE_ROLES.map(role => this.options.revision(role) + ':' + (this.options.source?.[role].version ?? 0)).join('|')
   }
 
   private reset = (): void => {
@@ -62,6 +67,10 @@ export class AudioSampler implements MatchSampler {
   }
 
   private async start(): Promise<void> {
+    if (this.options.source) {
+      this.startWorker()
+      return
+    }
     const context = this.context = new AudioContext({ sampleRate: AUDIO_RATE })
     await context.audioWorklet.addModule(workletUrl)
     if (this.disposed) return
@@ -100,18 +109,23 @@ export class AudioSampler implements MatchSampler {
       for (const event of events) video.addEventListener(event, this.reset)
       bind()
     }
+    this.startWorker()
+    if (context.state === 'suspended') await context.resume()
+  }
+
+  private startWorker(): void {
     const worker = this.worker = new Worker(new URL('./audioMatch.worker.ts', import.meta.url), { type: 'module', name: 'audio-matching' })
     worker.onmessage = ({ data }: MessageEvent<AudioProbe & { id: number }>) => {
       if (data.id === this.pending?.id) this.pending.finish(data)
     }
     worker.onerror = () => this.fail('音频匹配计算失败，请重新选择匹配方式')
-    if (context.state === 'suspended') await context.resume()
   }
 
   private playable(): boolean {
     return !this.options.paused() && SOURCE_ROLES.every(role => {
       const video = this.options.video(role)
-      return !video.paused && !video.seeking && !video.ended && video.readyState >= 3 && video.playbackRate === 1
+      return !video.paused && !video.seeking && !video.ended && video.readyState >= 3
+        && (this.usesSourceClock || video.playbackRate === 1)
     })
   }
 
@@ -130,8 +144,48 @@ export class AudioSampler implements MatchSampler {
     return this.context?.state === 'running' && performance.now() - this.lastBlockAt < 1000
   }
 
+  private sourceWindow(seconds: number, after?: Record<SourceRole, number>): SourceWindow | null {
+    const history = this.options.source
+    if (!history) return null
+    const a = history.official.range(this.options.video('official').currentTime, seconds, after?.official)
+    const b = history.commentary.range(this.options.video('commentary').currentTime, seconds, after?.commentary)
+    if (!a || !b) return null
+    return { officialEnd: a.end, commentaryEnd: b.end, size: Math.min(a.end - a.first, b.end - b.first) }
+  }
+
+  private async querySource(window: SourceWindow): Promise<AudioProbe | null> {
+    const history = this.options.source!
+    const a = history.official.copy(window.officialEnd - window.size, window.officialEnd)
+    const b = history.commentary.copy(window.commentaryEnd - window.size, window.commentaryEnd)
+    const probe = await this.querySamples(a, b)
+    if (!probe) return null
+    // For matched indices i,j, officialPTS(i) - commentaryPTS(j) is a content mapping.
+    // Evaluate the residual at BOTH current playheads after the worker finishes.
+    const headDifference = this.options.video('official').currentTime - this.options.video('commentary').currentTime
+    const correction = headDifference - (window.officialEnd - window.commentaryEnd) / AUDIO_RATE
+    if (probe.match.ok) probe.match.lag += correction
+    if (DEBUG_BUILD && probe.curve) {
+      probe.curve.peakLag += correction
+      probe.curve.runnerLag += correction
+      probe.curve.radius += Math.abs(correction)
+      for (const point of probe.curve.points) point.lag += correction
+    }
+    return probe
+  }
+
   monitorSnapshot(): AudioMonitorSnapshot['capture'] {
     if (!DEBUG_BUILD || !this.envelopes) return null
+    const source = this.options.source
+    if (source) {
+      const window = this.sourceWindow(72)
+      const size = Math.min(window?.size ?? 0, WAVE_BUCKETS * WAVE_BUCKET_SAMPLES)
+      const a = window ? source.official.copy(window.officialEnd - size, window.officialEnd) : new Float32Array()
+      const b = window ? source.commentary.copy(window.commentaryEnd - size, window.commentaryEnd) : new Float32Array()
+      return { timebase: 'media', official: waveEnvelope(a), commentary: waveEnvelope(b),
+        spectrum: a.length >= 1024 ? { official: blockSpectrumDbfs(a.subarray(-4096)), commentary: blockSpectrumDbfs(b.subarray(-4096)) } : null,
+        bufferedSeconds: (window?.size ?? 0) / AUDIO_RATE, computing: !!this.pending,
+        initial: this.initial, verification: this.verification }
+    }
     const official: number[] = [], commentary: number[] = []
     const last = this.blocks.at(-1), first = this.blocks[0]
     const live = first && last && this.hasRecentAudio() && this.playable()
@@ -149,14 +203,22 @@ export class AudioSampler implements MatchSampler {
         official.push(...envelope.official); commentary.push(...envelope.commentary)
       }
     }
-    return { official: official.slice(-WAVE_BUCKETS), commentary: commentary.slice(-WAVE_BUCKETS),
+    return { timebase: 'playback', official: official.slice(-WAVE_BUCKETS), commentary: commentary.slice(-WAVE_BUCKETS),
       spectrum: live ? this.latestSpectrum!.pair : null,
       bufferedSeconds: live ? (last.frame + last.a.length - first.frame) / AUDIO_RATE : 0,
       computing: !!this.pending, initial: this.initial, verification: this.verification }
   }
 
   async probeResidual(): Promise<number | null> {
-    if (!this.worker || this.pending || !this.playable() || !this.hasRecentAudio()) return null
+    if (!this.worker || this.pending || !this.playable()) return null
+    if (this.options.source) {
+      const revision = this.currentRevision()
+      const window = this.sourceWindow(6.144)
+      if (!window || window.size < 6 * AUDIO_RATE) return null
+      const probe = await this.querySource(window)
+      return !this.disposed && this.playable() && this.currentRevision() === revision && probe?.match.ok ? probe.match.lag : null
+    }
+    if (!this.hasRecentAudio()) return null
     const epoch = this.epoch
     const blocks = this.blocks.slice(-24)
     if (blocks.length < 24) return null
@@ -169,6 +231,10 @@ export class AudioSampler implements MatchSampler {
     const a = new Float32Array(size), b = new Float32Array(size)
     let start = 0
     for (const block of blocks) { a.set(block.a, start); b.set(block.b, start); start += block.a.length }
+    return this.querySamples(a, b)
+  }
+
+  private querySamples(a: Float32Array, b: Float32Array): Promise<AudioProbe | null> {
     return new Promise(resolve => {
       const id = ++this.id
       const finish = (value: AudioProbe | null): void => {
@@ -191,22 +257,27 @@ export class AudioSampler implements MatchSampler {
     }
     if (request.fresh) this.reset()
     const revision = this.currentRevision(), deadline = performance.now() + Math.max(26000, request.windowMs)
+    const after = request.fresh && this.usesSourceClock ? {
+      official: this.options.video('official').currentTime, commentary: this.options.video('commentary').currentTime,
+    } : undefined
     let lastFrame = -Infinity, message = '正在积累两路声音，请继续播放'
     if (this.context?.state === 'suspended') void this.context.resume().catch(() => {})
     while (performance.now() < deadline && !request.signal.aborted && !this.disposed) {
       if (this.error) return { samples, message: this.error }
       if (this.currentRevision() !== revision || !this.playable()) return { samples, message: '播放已暂停、缓冲或跳转，请稳定播放后重试' }
-      if (this.worker && SOURCE_ROLES.some(role => this.tracks[role]?.readyState !== 'live')) {
+      if (!this.usesSourceClock && this.worker && SOURCE_ROLES.some(role => this.tracks[role]?.readyState !== 'live')) {
         return { samples, message: '至少一路没有可采集的音轨，请检查音源或切换到画面指纹' }
       }
       const first = this.blocks[0], last = this.blocks.at(-1)
-      if (first && last && this.hasRecentAudio() && last.frame + last.a.length - first.frame >= 6 * AUDIO_RATE
-        && last.frame - lastFrame >= 3 * AUDIO_RATE) {
-        lastFrame = last.frame
+      const window = this.sourceWindow(72, after)
+      const endFrame = window?.officialEnd ?? (last && last.frame + last.a.length)
+      const size = window?.size ?? (first && endFrame && this.hasRecentAudio() ? endFrame - first.frame : 0)
+      if (endFrame !== undefined && size >= 6 * AUDIO_RATE && endFrame - lastFrame >= 3 * AUDIO_RATE) {
+        lastFrame = endFrame
         const epoch = this.epoch
-        const probe = await this.query()
+        const probe = window ? await this.querySource(window) : await this.query()
         if (this.error) return { samples, message: this.error }
-        if (this.disposed || request.signal.aborted || epoch !== this.epoch || !this.hasRecentAudio()
+        if (this.disposed || request.signal.aborted || epoch !== this.epoch || (!window && !this.hasRecentAudio())
           || !this.playable() || this.currentRevision() !== revision) {
           return { samples, message: '音频匹配已中断，请重试' }
         }
@@ -230,7 +301,7 @@ export class AudioSampler implements MatchSampler {
       }
       await new Promise(resolve => setTimeout(resolve, 250))
     }
-    if (!this.blocks.length && !this.disposed && !request.signal.aborted) message = '尚未采集到两路声音，请检查播放状态或音轨'
+    if (lastFrame === -Infinity && !this.disposed && !request.signal.aborted) message = '尚未取得足够的连续声音，请检查播放状态或音轨'
     return { samples, message: this.disposed || request.signal.aborted ? '音频匹配已取消' : message }
   }
 

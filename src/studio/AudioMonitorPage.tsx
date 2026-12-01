@@ -138,7 +138,7 @@ export default function AudioMonitorPage() {
         {!seconds && <div className="am-no-input">等待两路连续播放</div>}
       </div>
       <div className="am-scale am-time"><span>−8 s</span><span>−6</span><span>−4</span><span>−2</span><span>现在</span></div>
-      <div className="am-caption"><span>共用采样时钟 · −60 至 0 dBFS</span><span>连续样本 <b>{seconds.toFixed(1)} s</b></span></div>
+      <div className="am-caption"><span>{capture?.timebase === 'media' ? '源媒体时间' : '播放采样时钟'} · −60 至 0 dBFS</span><span>连续样本 <b>{seconds.toFixed(1)} s</b></span></div>
     </section>
     <section aria-labelledby="am-lag-title">
       <div className="am-heading"><h2 id="am-lag-title">候选时差</h2><span>● 主峰　○ 次峰</span></div>

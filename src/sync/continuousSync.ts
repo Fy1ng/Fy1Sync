@@ -26,8 +26,13 @@ export class ContinuousSync {
   }
 
   clear(): void {
-    this.hold()
     this.reference = null
+    this.interrupt()
+  }
+
+  /** Both players can move on the same source timelines. Discard only pre-move observations. */
+  interrupt(): void {
+    this.hold()
     this.candidate = null
     this.version++
     this.probing = false

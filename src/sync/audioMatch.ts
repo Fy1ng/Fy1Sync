@@ -44,7 +44,8 @@ function fft(real: Float64Array, imag: Float64Array, inverse = false): void {
   if (inverse) for (let i = 0; i < size; i++) { real[i] = real[i]! / size; imag[i] = imag[i]! / size }
 }
 
-function transformWindow(samples: Float32Array, start: number, real: Float64Array, imag: Float64Array): void {
+/** 1024-sample Hann-windowed FFT shared by local and peer audio matching. */
+export function transformWindow(samples: Float32Array, start: number, real: Float64Array, imag: Float64Array): void {
   for (let i = 0; i < SIZE; i++) real[i] = samples[start + i]! * WINDOW[i]!
   imag.fill(0)
   fft(real, imag)

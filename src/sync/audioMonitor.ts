@@ -22,6 +22,7 @@ export interface AudioMonitorSnapshot {
   dryRun: boolean
   finishedAt: number | null
   capture: {
+    timebase: 'media' | 'playback'
     official: number[]
     commentary: number[]
     spectrum: SpectrumPair | null

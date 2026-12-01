@@ -206,12 +206,17 @@ export class AutoSyncController {
    */
   cancel(revokeAuthorization = true): void {
     this.deps.onCancel?.()
+    if (revokeAuthorization) this.authorized = false
+    this.interrupt()
+  }
+
+  /** Stop the pending measurement or correction while retaining its established content mapping. */
+  interrupt(): void {
     try {
       this.captureRateProgress?.()
     } finally {
       this.aborted = true
       this.runToken += 1
-      if (revokeAuthorization) this.authorized = false
       this.restorePlaybackRates()
       if (this.running) this.setPhase('idle')
     }

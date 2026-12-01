@@ -1,0 +1,73 @@
+import type { BufferAppendingData } from 'hls.js'
+import { describe, expect, it, vi } from 'vitest'
+import { readMp4AudioPackets, readMp4AudioTrack } from './mp4Audio'
+import { SourceAudioTap, type SourceAudioBlock } from './sourceAudio'
+
+function words(...values: number[]): number[] {
+  return values.flatMap(n => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255])
+}
+function box(type: string, ...parts: number[][]): number[] {
+  const payload = parts.flat()
+  return [...words(payload.length + 8), ...Array.from(type, c => c.charCodeAt(0)), ...payload]
+}
+const sound = [115, 111, 117, 110]
+function init() {
+  const config = [0x03, 22, 0, 1, 0, 0x04, 17, 0x40, ...new Array<number>(12).fill(0), 0x05, 2, 0x11, 0x90]
+  const entry = box('mp4a', words(0, 1, 0, 0, 0x20010, 0, 48000 << 16), box('esds', words(0), config))
+  const mdia = box('mdia', box('mdhd', words(0, 0, 0, 48000)), box('hdlr', words(0, 0), sound),
+    box('minf', box('stbl', box('stsd', words(0, 1), entry))))
+  const edits = box('edts', box('elst', words(0, 2, 100, -1, 65536, 0, 480, 65536)))
+  return Uint8Array.from(box('moov', box('mvhd', words(0, 0, 0, 1000)),
+    box('trak', box('tkhd', words(0, 0, 0, 2)), edits, mdia),
+    box('mvex', box('trex', words(0, 2, 1, 1024, 3, 0)))))
+}
+function fragment(time: number) {
+  const video = box('traf', box('tfhd', words(0x20000, 1)))
+  const makeMoof = (offset: number) => box('moof', video, box('traf', box('tfhd', words(0x20000, 2)),
+    box('tfdt', words(1 << 24, 0, time)), box('trun', words(1, 2, offset))))
+  const moof = makeMoof(0)
+  return Uint8Array.from([...makeMoof(moof.length + 9), ...box('mdat', [99, 5, 4, 3, 2, 1, 0])])
+}
+const append = (tap: SourceAudioTap, cc: number, data: Uint8Array<ArrayBuffer>) =>
+  tap.append({ type: 'audiovideo', frag: { cc } as BufferAppendingData['frag'], data, offset: 3 })
+
+describe('source-timestamped HLS audio', () => {
+  it('extracts only audio access units from a multiplexed fragment on the MSE timeline', () => {
+    const track = readMp4AudioTrack(init())!
+    expect(track.config).toMatchObject({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2 })
+    expect(track.config.description).toEqual(Uint8Array.of(0x11, 0x90))
+    const packets = readMp4AudioPackets(fragment(240000), track, 3)
+    expect(packets.map(p => [...p.data])).toEqual([[5, 4, 3], [2, 1, 0]])
+    expect(packets[0]!.start).toBeCloseTo(8.09, 8) // 5s tfdt + 100ms empty edit - 10ms trim + 3s MSE offset.
+    expect(packets[1]!.start - packets[0]!.start).toBeCloseTo(1024 / 48000, 8)
+    expect(() => readMp4AudioPackets(fragment(0).slice(0, -2), track, 0)).toThrow()
+  })
+
+  it('decodes buffered audio on subscription and never publishes an obsolete decode after replacement', async () => {
+    let resolve!: (blocks: SourceAudioBlock[]) => void
+    const decode = vi.fn(() => new Promise<SourceAudioBlock[]>(done => { resolve = done }))
+    const tap = new SourceAudioTap(() => {}, decode)
+    const listener = vi.fn()
+    append(tap, 3, init()); append(tap, 3, fragment(48000))
+    expect(decode).not.toHaveBeenCalled()
+    const stop = tap.subscribe(listener)
+    expect(decode).toHaveBeenCalledTimes(1)
+    tap.reset()
+    append(tap, 4, init()); append(tap, 4, fragment(96000))
+    const stale = { start: 4.09, samples: Float32Array.of(0) }
+    resolve([stale])
+    await Promise.resolve()
+    expect(listener.mock.calls).toEqual([[null]])
+    expect(decode).toHaveBeenCalledTimes(2)
+    const fresh = { start: 5.09, samples: Float32Array.of(1) }
+    resolve([fresh])
+    await Promise.resolve()
+    expect(tap.status).toBe('ready')
+    expect(listener.mock.calls).toEqual([[null], [fresh]])
+    stop()
+    const late = vi.fn()
+    tap.subscribe(late)()
+    expect(late).toHaveBeenCalledExactlyOnceWith(fresh)
+    expect(decode).toHaveBeenCalledTimes(2)
+  })
+})

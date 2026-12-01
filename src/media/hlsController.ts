@@ -11,7 +11,7 @@
 import type { MediaDescriptor } from '../core/types'
 import { describeLevels, type QualityOption, type RawLevel } from './quality'
 import { errorDetails, type ErrorDetails } from '../core/errorDetails'
-import type { HlsConfig, Loader, LoaderCallbacks, LoaderConfiguration, PlaylistLoaderContext } from 'hls.js'
+import type { BufferAppendingData, HlsConfig, Loader, LoaderCallbacks, LoaderConfiguration, PlaylistLoaderContext } from 'hls.js'
 
 export type AttachMode = 'native' | 'hlsjs'
 
@@ -31,6 +31,8 @@ export interface PlayingFragment {
 }
 
 export interface AttachHandlers {
+  onSourceAudioAppend?: (event: BufferAppendingData) => void
+  onSourceAudioUnavailable?: () => void
   onPlayingContinuity?: (cc: number) => void
   onPlayingFragment?: (fragment: PlayingFragment) => void
   onPlaylist?: (start: number | null, end: number | null) => void
@@ -219,6 +221,14 @@ export async function attachMedia(
     maxMaxBufferLength: localBuffer ? 180 : 90,
     enableWorker: true,
   })
+  if (handlers.onSourceAudioAppend) {
+    hls.on(Hls.Events.BUFFER_APPENDING, (_event, data) => {
+      if (owner.current() && data.type !== 'video') handlers.onSourceAudioAppend?.(data)
+    })
+    hls.on(Hls.Events.BUFFER_CODECS, (_event, tracks) => {
+      if (owner.current() && !tracks.audio && !tracks.audiovideo && !hls.allAudioTracks?.length) handlers.onSourceAudioUnavailable?.()
+    })
+  }
   owner.cleanups.push(() => hls.destroy())
   let recovering = false
   let hadNonFatalError = false

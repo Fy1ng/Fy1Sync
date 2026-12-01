@@ -30,6 +30,9 @@ import { MediaEngine, type EngineState } from '../media/mediaEngine'
 import type { ActiveProfile } from '../core/activeProfile'
 import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
 import { AudioSampler } from '../sync/audioSampler'
+import { AUDIO_RATE } from '../sync/audioMatch'
+import { SourceAudioHistory } from '../sync/sourceAudioHistory'
+import type { PeerAudioJob, PeerAudioResult } from '../sync/peerAudio.worker'
 import { ContinuousSync } from '../sync/continuousSync'
 import type { AudioMonitorSnapshot } from '../sync/audioMonitor'
 import { DEBUG_BUILD } from '../core/buildMode'
@@ -228,6 +231,10 @@ const DANMAKU_STATE_TEXT: Record<string, string> = {
 export class Session {
   private frameSampler: FrameHashSampler | null = null
   private audioSampler: AudioSampler | null = null
+  private readonly sourceAudio = { official: new SourceAudioHistory(), commentary: new SourceAudioHistory() }
+  private readonly sourceAudioSubscriptions = new Map<SourceRole, () => void>()
+  private peerAudioActive = false
+  private readonly peerAudioJobs = new Map<'encode' | 'match', AbortController>()
 
   private get matchSampler(): MatchSampler | null {
     return this.settingsValue.recognitionMode === 'audio' ? this.audioSampler : this.frameSampler
@@ -445,7 +452,7 @@ export class Session {
     this.autoSync.onPhaseChange(phase => {
       if (phase === 'sampling') this.drift.hold()
       const result = this.autoSync.result
-      if (phase === 'failed' && !result?.dryRun) this.drift.clear()
+      if (phase === 'failed' && !result?.dryRun && result?.failure?.kind !== 'cancelled') this.drift.clear()
       this.resetPlaybackObservation()
       if (phase === 'done' && result?.applied && !result.failure && !result.dryRun) this.playbackRecovery = null
       if ((phase === 'done' || phase === 'failed') && result?.plan && result.appliedRewind && result.failure?.kind !== 'cancelled') {
@@ -584,11 +591,70 @@ export class Session {
     if (this.peerSyncActive === active) return
     this.peerSyncActive = active
     if (!active) {
+      this.setPeerAudioActive(false)
       this.cancelPeerSyncWait(false)
       this.rateArbiter.clearPeerGroupRate()
     }
     this.refreshMatchCapture()
     this.notify()
+  }
+
+  setPeerAudioActive(active: boolean): void {
+    if (this.peerAudioActive === active) return
+    this.peerAudioActive = active
+    if (!active) for (const job of this.peerAudioJobs.values()) job.abort()
+    this.refreshMatchCapture()
+  }
+
+  peerAudioUnavailable(): boolean {
+    const role = this.peerReferenceRole()
+    return role !== null && (this.engine.getState()[role].descriptor?.kind !== 'hls'
+      || this.engine.sourceAudioStatus(role) === 'unavailable')
+  }
+
+  async exportPeerAudioFingerprint(maxSeconds: number): Promise<string | null> {
+    const result = await this.runPeerAudioJob(maxSeconds)
+    return typeof result === 'string' ? result : null
+  }
+
+  async matchPeerAudioFingerprint(payload: string): Promise<{ a: number; b: number }[] | null> {
+    const result = await this.runPeerAudioJob(65, payload)
+    return Array.isArray(result) ? result : null
+  }
+
+  private async runPeerAudioJob(seconds: number, payload?: string): Promise<PeerAudioResult> {
+    const role = this.peerReferenceRole()
+    const kind = payload === undefined ? 'encode' : 'match'
+    if (!this.peerSyncActive || !this.peerAudioActive || !role || this.changingSources.has(role)
+      || !this.sourceAudioSubscriptions.has(role) || this.peerAudioJobs.has(kind)) return null
+    const history = this.sourceAudio[role], version = history.version, generation = this.sourceRevision(role)
+    const range = history.range(this.engine.element(role).currentTime, Math.min(65, seconds))
+    if (!range || range.end - range.first < 4 * AUDIO_RATE) return null
+    const samples = history.copy(range.first, range.end)
+    const job: PeerAudioJob = { start: range.first / AUDIO_RATE, samples, payload }
+    const controller = new AbortController()
+    this.peerAudioJobs.set(kind, controller)
+    try {
+      const result = await new Promise<PeerAudioResult>(resolve => {
+        const worker = new Worker(new URL('../sync/peerAudio.worker.ts', import.meta.url), { type: 'module', name: 'peer-audio-matching' })
+        const timer = setTimeout(() => finish(null), 5000)
+        const finish = (value: PeerAudioResult) => {
+          clearTimeout(timer)
+          worker.terminate()
+          resolve(value)
+        }
+        worker.onmessage = (event: MessageEvent<PeerAudioResult>) => finish(event.data)
+        worker.onerror = () => finish(null)
+        controller.signal.onabort = () => finish(null)
+        try { worker.postMessage(job, [samples.buffer]) } catch { finish(null) }
+      })
+      return !controller.signal.aborted && history.version === version && generation === this.sourceRevision(role)
+        && !this.changingSources.has(role) && this.peerReferenceRole() === role ? result : null
+    } catch {
+      return null
+    } finally {
+      this.peerAudioJobs.delete(kind)
+    }
   }
 
   setPeerFollowRate(rate: number): void {
@@ -721,10 +787,39 @@ export class Session {
     const available = !this.disposed && !this.suspended && typeof Worker !== 'undefined'
     const dualReady = SOURCE_ROLES.every(role => media[role].status === 'ready')
     const audioMode = this.settingsValue.recognitionMode === 'audio'
+    const localHls = audioMode && dualReady && SOURCE_ROLES.every(role => media[role].descriptor?.kind === 'hls')
+    const peerRef = this.peerSyncActive ? this.peerReferenceRole() : null
+    for (const role of SOURCE_ROLES) {
+      const needed = available && !this.changingSources.has(role) && media[role].descriptor?.kind === 'hls'
+        && (localHls || (this.peerAudioActive && role === peerRef))
+      const release = this.sourceAudioSubscriptions.get(role)
+      if (needed && !release) {
+        // Subscription can synchronously replay decoder state and notify the engine.
+        this.sourceAudioSubscriptions.set(role, () => {})
+        this.sourceAudioSubscriptions.set(role, this.engine.subscribeSourceAudio(role, block => {
+          if (block) this.sourceAudio[role].append(block)
+          else {
+            this.sourceAudio[role].clear()
+            if (this.audioSampler?.usesSourceClock) this.drift.clear()
+          }
+        }))
+      } else if (!needed && release) {
+        this.sourceAudioSubscriptions.delete(role)
+        release()
+        this.sourceAudio[role].clear()
+      }
+    }
     if (available && dualReady && !this.changingSources.size && audioMode) {
+      const useSource = localHls && SOURCE_ROLES.every(role => this.engine.sourceAudioStatus(role) !== 'unavailable')
+      if (this.audioSampler && useSource !== this.audioSampler.usesSourceClock) {
+        this.audioSampler.dispose()
+        this.audioSampler = null
+        this.drift.clear()
+      }
       if (!this.audioSampler) {
         this.frameStatus = '正在积累两路声音'
         this.audioSampler = new AudioSampler({
+          source: useSource ? this.sourceAudio : undefined,
           video: role => this.engine.element(role),
           revision: role => {
             const state = this.engine.playbackRevisions(role)
@@ -742,7 +837,8 @@ export class Session {
     }
 
     const localFrames = !audioMode && dualReady
-    if (!available || (!localFrames && !this.peerSyncActive)) {
+    const peerFrames = this.peerSyncActive && !this.peerAudioActive && peerRef !== null
+    if (!available || (!localFrames && !peerFrames)) {
       this.frameSampler?.dispose()
       this.frameSampler = null
       return
@@ -758,7 +854,7 @@ export class Session {
       activeRoles: () => {
         const current = this.engine.getState()
         if (this.settingsValue.recognitionMode === 'frame-hash' && SOURCE_ROLES.every(role => current[role].status === 'ready')) return SOURCE_ROLES
-        if (!this.peerSyncActive) return []
+        if (!this.peerSyncActive || this.peerAudioActive) return []
         const ref = this.peerReferenceRole()
         return ref ? [ref] : []
       },
@@ -1409,7 +1505,8 @@ export class Session {
     this.cancelPeerSyncWait(false)
     if (this.disposed) return false
     this.cancelLiveCatchup(false)
-    this.autoSync.cancel(false)
+    this.drift.interrupt()
+    this.autoSync.interrupt()
     ++this.playbackIntentRevision
     const intent = this.playbackIntentRevision
     const startedAt = this.now()
@@ -1532,7 +1629,8 @@ export class Session {
     this.cancelLiveCatchup(false)
     this.playbackRecovery = null
     this.resetPlaybackObservation()
-    this.autoSync.cancel(false)
+    this.drift.interrupt()
+    this.autoSync.interrupt()
     ++this.autoRequestRevision
     this.invalidateOffsetRequests()
     const automatic = this.automaticSeek
@@ -2652,6 +2750,10 @@ export class Session {
     this.stopScheduler()
     this.disconnectDanmaku()
     this.autoSync.dispose()
+    for (const job of this.peerAudioJobs.values()) job.abort()
+    for (const release of this.sourceAudioSubscriptions.values()) release()
+    this.sourceAudioSubscriptions.clear()
+    for (const role of SOURCE_ROLES) this.sourceAudio[role].clear()
     this.audioSampler?.dispose()
     this.frameSampler?.dispose()
     this.engine.dispose()

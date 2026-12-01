@@ -49,6 +49,24 @@ async function harness(position = 100) {
 }
 
 describe('frame-matching synchronization lifecycle', () => {
+  it('keeps a verified audio mapping through a peer group seek and wait, then releases it on source change', async () => {
+    vi.useFakeTimers()
+    const { measureFrames } = await harness()
+    session.updateSettings({ recognitionMode: 'audio' })
+    session.setAutoSyncEnabled(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    const measurements = measureFrames.mock.calls.length
+    expect((await session.shiftPlaybackGroup(-4)).ok).toBe(true)
+    expect(session.flush().autoSync.tracking).toBe(true)
+    const wait = session.beginPeerSyncWait(0.5)
+    await vi.advanceTimersByTimeAsync(800)
+    expect(await wait).toBe(true)
+    expect(session.flush().autoSync.tracking).toBe(true)
+    expect(measureFrames.mock.calls).toHaveLength(measurements)
+    session.beginSourceChange('commentary')
+    expect(session.flush().autoSync.tracking).toBe(false)
+  })
+
   it('releases audio tracking on a mode switch and keeps verified frame matches on the timer', async () => {
     vi.useFakeTimers()
     await harness()
