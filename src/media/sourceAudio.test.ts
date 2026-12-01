@@ -1,7 +1,7 @@
 import type { BufferAppendingData } from 'hls.js'
 import { describe, expect, it, vi } from 'vitest'
 import { readMp4AudioPackets, readMp4AudioTrack } from './mp4Audio'
-import { SourceAudioTap, type SourceAudioBlock } from './sourceAudio'
+import { decodeSourceAudio, SourceAudioTap, type SourceAudioBlock } from './sourceAudio'
 
 function words(...values: number[]): number[] {
   return values.flatMap(n => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255])
@@ -69,5 +69,70 @@ describe('source-timestamped HLS audio', () => {
     tap.subscribe(late)()
     expect(late).toHaveBeenCalledExactlyOnceWith(fresh)
     expect(decode).toHaveBeenCalledTimes(2)
+  })
+
+  it('tolerates an isolated corrupt segment or decode glitch without latching unavailable until repeated failures', async () => {
+    const decode = vi.fn()
+      .mockRejectedValueOnce(new Error('transient packet glitch'))
+      .mockResolvedValue([{ start: 2, samples: Float32Array.of(0.5) }])
+    const tap = new SourceAudioTap(() => {}, decode)
+    const listener = vi.fn()
+    tap.subscribe(listener)
+    append(tap, 1, init())
+    // Malformed media segment (not a moov box) does not immediately lock out audio decoding.
+    append(tap, 1, Uint8Array.from([0, 0, 0, 12, 109, 111, 111, 102, 1, 2, 3, 4]))
+    expect(tap.status).toBe('pending')
+    // A single segment decode failure also keeps the track alive so the next segment succeeds.
+    append(tap, 1, fragment(48000))
+    await vi.waitFor(() => expect(decode).toHaveBeenCalledTimes(1))
+    expect(tap.status).toBe('pending')
+    append(tap, 1, fragment(96000))
+    await vi.waitFor(() => expect(tap.status).toBe('ready'))
+    expect(listener).toHaveBeenCalledWith({ start: 2, samples: Float32Array.of(0.5) })
+    // Structural init without audio immediately marks unavailable.
+    const videoOnlyMoov = Uint8Array.from(box('moov', box('mvhd', words(0, 0, 0, 1000))))
+    append(tap, 1, videoOnlyMoov)
+    expect(tap.status).toBe('unavailable')
+  })
+
+  it('resamples 48 kHz decoded audio to 16 kHz in pure JS without OfflineAudioContext', async () => {
+    const originalDecoder = globalThis.AudioDecoder
+    const originalChunk = globalThis.EncodedAudioChunk
+    const inputSamples = 4800
+    class FakeDecoder {
+      constructor(private readonly initOpts: { output: (frame: unknown) => void }) {}
+      configure() {}
+      decode(chunk: { timestamp: number }) {
+        const samples = Float32Array.from({ length: inputSamples }, (_, i) => Math.sin(2 * Math.PI * 500 * i / 48000))
+        this.initOpts.output({
+          numberOfFrames: inputSamples,
+          sampleRate: 48000,
+          numberOfChannels: 1,
+          timestamp: chunk.timestamp,
+          copyTo(target: Float32Array) { target.set(samples) },
+          close() {},
+        })
+      }
+      async flush() {}
+      close() {}
+      state = 'configured'
+    }
+    vi.stubGlobal('AudioDecoder', FakeDecoder)
+    vi.stubGlobal('EncodedAudioChunk', class {
+      timestamp: number
+      constructor(opts: { timestamp: number }) { this.timestamp = opts.timestamp }
+    })
+    try {
+      const track = readMp4AudioTrack(init())!
+      const packets = [{ start: 1.5, duration: 0.1, data: Uint8Array.of(1) }]
+      const blocks = await decodeSourceAudio({ ...track, leadingEmptyEdit: false, editOffset: 0 }, packets)
+      expect(blocks).toHaveLength(1)
+      expect(blocks[0]!.start).toBeCloseTo(1.5, 6)
+      expect(blocks[0]!.samples.length).toBe(1600)
+      expect(blocks[0]!.samples[40]).toBeCloseTo(Math.sin(2 * Math.PI * 500 * 40 / 16000), 2)
+    } finally {
+      vi.stubGlobal('AudioDecoder', originalDecoder)
+      vi.stubGlobal('EncodedAudioChunk', originalChunk)
+    }
   })
 })

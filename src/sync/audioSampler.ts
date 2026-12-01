@@ -131,7 +131,11 @@ export class AudioSampler implements MatchSampler {
 
   private append(block: Block): void {
     if (this.disposed || this.error) return
-    if (this.currentRevision() !== this.revision || !this.playable()) { this.reset(); return }
+    if (this.currentRevision() !== this.revision || !this.playable()) {
+      if (this.blocks.length || this.pending || this.latestSpectrum) this.reset()
+      else this.since = Math.ceil((this.context?.currentTime ?? 0) * AUDIO_RATE)
+      return
+    }
     if (block.frame < this.since) return
     const last = this.blocks.at(-1)
     if (last && block.frame !== last.frame + last.a.length) { this.reset(); return }
@@ -209,18 +213,19 @@ export class AudioSampler implements MatchSampler {
       computing: !!this.pending, initial: this.initial, verification: this.verification }
   }
 
-  async probeResidual(): Promise<number | null> {
+  async probeResidual(windowSeconds = 6.144): Promise<number | null> {
     if (!this.worker || this.pending || !this.playable()) return null
     if (this.options.source) {
       const revision = this.currentRevision()
-      const window = this.sourceWindow(6.144)
+      const window = this.sourceWindow(windowSeconds)
       if (!window || window.size < 6 * AUDIO_RATE) return null
       const probe = await this.querySource(window)
       return !this.disposed && this.playable() && this.currentRevision() === revision && probe?.match.ok ? probe.match.lag : null
     }
     if (!this.hasRecentAudio()) return null
     const epoch = this.epoch
-    const blocks = this.blocks.slice(-24)
+    const count = Math.max(24, Math.ceil(windowSeconds * AUDIO_RATE / 4096))
+    const blocks = this.blocks.slice(-count)
     if (blocks.length < 24) return null
     const probe = await this.query(blocks)
     return epoch === this.epoch && this.playable() && this.hasRecentAudio() && probe?.match.ok ? probe.match.lag : null

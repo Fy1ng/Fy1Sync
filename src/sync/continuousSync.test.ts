@@ -7,7 +7,7 @@ describe('continuous alignment after content lock', () => {
     const tracking = new ContinuousSync(value => { rate = value }, seconds => { accounted += seconds })
     tracking.lock(45, 0, 0)
     for (let at = 500; at <= 20_000; at += 500) {
-      expect(tracking.tick(picture, commentary, at, 2, 2)).toBe(false)
+      expect(tracking.tick(picture, commentary, at, 2, 2)).toBeNull()
       if (at === 500) expect((rate - 1) * drift).toBeLessThan(0)
       picture += rate * 0.5
       commentary += 0.5
@@ -43,12 +43,50 @@ describe('continuous alignment after content lock', () => {
     const write = vi.fn()
     const tracking = new ContinuousSync(write, vi.fn())
     tracking.lock(20, 0, 0)
-    expect(tracking.tick(39.6, 20, 500, 0.1, 2)).toBe(false)
+    expect(tracking.tick(39.6, 20, 500, 0.1, 2)).toBeNull()
     expect(write).not.toHaveBeenCalled()
-    expect(tracking.tick(42.6, 23, 3500, 0.1, 2)).toBe(true)
+    expect(tracking.tick(42.6, 23, 3500, 0.1, 2)).toBe('drift')
     tracking.lock(20, 0, 3500)
-    expect(tracking.tick(45, 20, 4000, 1, 2)).toBe(false)
-    expect(tracking.tick(45.5, 20.5, 4500, 1, 2)).toBe(true)
-    expect(tracking.tick(55, 35, 34_000, 1, 2)).toBe(true)
+    expect(tracking.tick(45, 20, 4000, 1, 2)).toBeNull()
+    expect(tracking.tick(45.5, 20.5, 4500, 1, 2)).toBe('drift')
+    expect(tracking.tick(55, 35, 34_000, 1, 2)).toBeNull()
+    expect(tracking.tick(55, 35, 94_000, 1, 2)).toBe('stale')
+  })
+
+  it('pauses probes and preserves confirmation budget while rate-nudging under playback-clock capture', async () => {
+    let rate = 1
+    const tracking = new ContinuousSync(value => { rate = value }, vi.fn(), {
+      confirmTimeoutMs: 30_000,
+      canProbeAtRate: () => false,
+    })
+    tracking.lock(10, 0, 0)
+    let t = 500
+    let picture = 50.25
+    let commentary = 40
+    expect(tracking.tick(picture, commentary, t, 2, 2)).toBeNull()
+    expect(rate).toBeLessThan(1)
+    const measure = vi.fn(async () => 0)
+    await tracking.probe(t, measure, () => picture - commentary)
+    expect(measure).not.toHaveBeenCalled()
+
+    // Keep slight ongoing drift past the 30 s nominal confirmation TTL so nudging stays active,
+    // then let commentary catch back up so rate settles to 1 around 33 s.
+    while (t < 32_000) {
+      t += 500
+      picture += rate * 0.5
+      commentary += 0.49
+      expect(tracking.tick(picture, commentary, t, 2, 2)).toBeNull()
+    }
+    while (rate !== 1 && t < 45_000) {
+      t += 500
+      picture += rate * 0.5
+      commentary += 0.5
+      expect(tracking.tick(picture, commentary, t, 2, 2)).toBeNull()
+    }
+    expect(rate).toBe(1)
+    // Refill grace protects the window right after rate settles back to 1 before stale can trigger.
+    expect(tracking.tick(picture + 5, commentary + 5, t + 5000, 2, 2)).toBeNull()
+    await tracking.probe(t + 6500, measure, () => picture - commentary)
+    expect(measure).toHaveBeenCalledTimes(1)
   })
 })

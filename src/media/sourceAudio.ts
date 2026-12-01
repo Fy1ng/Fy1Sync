@@ -8,6 +8,7 @@ export type SourceAudioStatus = 'pending' | 'ready' | 'unavailable'
 export type SourceAudioListener = (block: SourceAudioBlock | null) => void
 interface Segment {
   cc: number
+  start: number
   track: Mp4AudioTrack
   packets: AudioPacket[]
   size: number
@@ -17,22 +18,60 @@ interface Segment {
 
 interface DecodedPart { stamp: number; rate: number; samples: Float32Array }
 
-async function resample(parts: DecodedPart[]): Promise<SourceAudioBlock> {
+const SINC_TAPS = 12
+const MAX_SEGMENT_SECONDS = 80
+const MAX_IDLE_RAW_BYTES = 2 * 1024 * 1024
+const MAX_ACTIVE_RAW_BYTES = 4 * 1024 * 1024
+const MAX_SEGMENTS = 128
+
+function hasBox(bytes: Uint8Array, boxType: string): boolean {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  let pos = 0
+  while (pos + 8 <= view.byteLength) {
+    let size = view.getUint32(pos), header = 8
+    if (size === 1 && pos + 16 <= view.byteLength) {
+      size = Number(view.getBigUint64(pos + 8)); header = 16
+    }
+    if (size === 0) size = view.byteLength - pos
+    if (size < header || pos + size > view.byteLength) return false
+    const type = String.fromCharCode(view.getUint8(pos + 4), view.getUint8(pos + 5), view.getUint8(pos + 6), view.getUint8(pos + 7))
+    if (type === boxType) return true
+    pos += size
+  }
+  return false
+}
+
+function resample(parts: DecodedPart[]): SourceAudioBlock {
   const first = parts[0]!
   const length = parts.reduce((sum, item) => sum + item.samples.length, 0)
   const start = Math.round(first.stamp * SOURCE_AUDIO_RATE)
   const end = Math.round((first.stamp + length / first.rate) * SOURCE_AUDIO_RATE)
-  const context = new OfflineAudioContext(1, Math.max(1, end - start), SOURCE_AUDIO_RATE)
-  const buffer = context.createBuffer(1, length, first.rate)
-  const input = buffer.getChannelData(0)
+  const outLength = Math.max(1, end - start)
+  const input = new Float32Array(length)
   let offset = 0
   for (const part of parts) { input.set(part.samples, offset); offset += part.samples.length }
-  const source = context.createBufferSource()
-  source.buffer = buffer
-  source.connect(context.destination)
-  source.start()
-  const output = await context.startRendering()
-  return { start: start / SOURCE_AUDIO_RATE, samples: output.getChannelData(0) }
+  if (first.rate === SOURCE_AUDIO_RATE && Math.abs(start / SOURCE_AUDIO_RATE - first.stamp) < 1e-6 && outLength === length) {
+    return { start: start / SOURCE_AUDIO_RATE, samples: input }
+  }
+  const samples = new Float32Array(outLength)
+  const cutoff = Math.min(0.9, 0.9 * SOURCE_AUDIO_RATE / first.rate)
+  for (let k = 0; k < outLength; k++) {
+    const pos = ((start + k) / SOURCE_AUDIO_RATE - first.stamp) * first.rate
+    const left = Math.max(0, Math.floor(pos) - SINC_TAPS)
+    const right = Math.min(length - 1, Math.floor(pos) + SINC_TAPS)
+    let acc = 0, weightSum = 0
+    for (let n = left; n <= right; n++) {
+      const dt = pos - n
+      const arg = Math.PI * cutoff * dt
+      const sinc = Math.abs(arg) < 1e-6 ? 1 : Math.sin(arg) / arg
+      const win = 0.5 + 0.5 * Math.cos(Math.PI * dt / (SINC_TAPS + 1))
+      const w = cutoff * sinc * win
+      acc += input[n]! * w
+      weightSum += w
+    }
+    samples[k] = weightSum > 0 ? acc / weightSum : 0
+  }
+  return { start: start / SOURCE_AUDIO_RATE, samples }
 }
 
 /** Decode only the audio packets. The decoded PTS survives player seeks and rate changes. */
@@ -79,7 +118,7 @@ export async function decodeSourceAudio(track: Mp4AudioTrack, packets: AudioPack
     if (failure) throw failure
     if (!groups.length || groups.length > 128) throw Error('Missing contiguous audio')
     const blocks: SourceAudioBlock[] = []
-    for (const group of groups) blocks.push(await resample(group))
+    for (const group of groups) blocks.push(resample(group))
     return blocks
   } finally {
     if (decoder.state !== 'closed') decoder.close()
@@ -93,6 +132,7 @@ export class SourceAudioTap {
   private cc: number | null = null
   private version = 0
   private draining = false
+  private consecutiveFailures = 0
   private readyState: SourceAudioStatus = 'pending'
   private mseOffsets = { audio: 0, audiovideo: 0 }
 
@@ -112,6 +152,7 @@ export class SourceAudioTap {
     this.segments = []
     this.track = null
     this.cc = null
+    this.consecutiveFailures = 0
     this.mseOffsets = { audio: 0, audiovideo: 0 }
     this.setStatus(status)
     for (const listener of this.listeners) listener(null)
@@ -140,12 +181,24 @@ export class SourceAudioTap {
     return () => { this.listeners.delete(listener) }
   }
 
+  private prune(): void {
+    const byteLimit = this.listeners.size ? MAX_ACTIVE_RAW_BYTES : MAX_IDLE_RAW_BYTES
+    let size = this.segments.reduce((n, s) => n + s.size, 0)
+    let seconds = this.segments.reduce((n, s) => n + s.duration, 0)
+    while (this.segments.length > 1 && (size > byteLimit || seconds > MAX_SEGMENT_SECONDS || this.segments.length > MAX_SEGMENTS)) {
+      const removed = this.segments.shift()!
+      size -= removed.size
+      seconds -= removed.duration
+    }
+  }
+
   append({ type, frag, data, offset }: Pick<BufferAppendingData, 'type' | 'frag' | 'data' | 'offset'>): void {
     if (type === 'video') return
     try {
       const init = readMp4AudioTrack(data)
       if (init) {
         this.track = init
+        this.consecutiveFailures = 0
         if (this.status === 'unavailable') this.setStatus('pending')
         return
       }
@@ -155,26 +208,24 @@ export class SourceAudioTap {
       if (!packets.length) return
       const start = packets[0]!.start, cc = frag.cc
       if (this.cc === null) this.cc = cc
-      const item = { cc, track: this.track, packets, size: packets.reduce((n, packet) => n + packet.data.length, 0),
+      const item: Segment = { cc, start, track: this.track, packets,
+        size: packets.reduce((n, packet) => n + packet.data.length, 0),
         duration: packets.reduce((n, packet) => n + packet.duration, 0) }
       // MSE may replace a segment after a rewind or quality switch.
-      this.segments = this.segments.filter(s => s.cc !== cc || Math.abs(s.packets[0]!.start - start) > 1 / SOURCE_AUDIO_RATE)
+      this.segments = this.segments.filter(s => s.cc !== cc || Math.abs(s.start - start) > 1 / SOURCE_AUDIO_RATE)
       this.segments.push(item)
-      let size = this.segments.reduce((n, s) => n + s.size, 0)
-      let seconds = this.segments.reduce((n, s) => n + s.duration, 0)
-      while (this.segments.length > 1 && (size > 8 * 1024 * 1024 || seconds > 210 || this.segments.length > 256)) {
-        const removed = this.segments.shift()!
-        size -= removed.size
-        seconds -= removed.duration
-      }
+      this.prune()
       void this.drain()
     } catch {
       // Unsupported or malformed analysis media must never interrupt MSE playback.
-      if (this.readyState !== 'unavailable') this.reset('unavailable')
+      if (hasBox(data, 'moov') || ++this.consecutiveFailures >= 3) {
+        if (this.readyState !== 'unavailable') this.reset('unavailable')
+      }
     }
   }
 
   private publish(block: SourceAudioBlock): void {
+    this.consecutiveFailures = 0
     this.setStatus('ready')
     for (const listener of this.listeners) listener(block)
   }
@@ -188,11 +239,20 @@ export class SourceAudioTap {
         if (!item) break
         const version = this.version
         try { item.decoded = await this.decode(item.track, item.packets) }
-        catch {
-          if (version === this.version && this.segments.includes(item)) this.reset('unavailable')
+        catch (error) {
+          if (version === this.version && this.segments.includes(item)) {
+            item.decoded = []
+            item.packets = []
+            item.size = 0
+            const unsupported = error instanceof Error && error.name === 'NotSupportedError'
+            if (unsupported || ++this.consecutiveFailures >= 3) this.reset('unavailable')
+          }
           continue
         }
         if (version === this.version && this.segments.includes(item)) {
+          item.packets = []
+          item.size = 0
+          this.prune()
           for (const block of item.decoded) this.publish(block)
         }
       }

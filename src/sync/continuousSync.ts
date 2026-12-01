@@ -1,3 +1,13 @@
+const DEFAULT_CONFIRM_TIMEOUT_MS = 90_000
+const REFILL_GRACE_MS = 10_000
+
+export interface ContinuousSyncOptions {
+  confirmTimeoutMs?: number
+  canProbeAtRate?: () => boolean
+}
+
+export type DriftOutcome = 'drift' | 'stale' | null
+
 /** A verified content match relates the two independent media clocks. */
 export class ContinuousSync {
   private reference: { difference: number; confirmedAt: number } | null = null
@@ -10,13 +20,27 @@ export class ContinuousSync {
   private rate = 1
   private lastPosition = 0
   private lastAt = 0
+  private nudgeEndedAt = -Infinity
+  private readonly confirmTimeoutMs: number
+  private readonly canProbeAtRate: () => boolean
 
-  constructor(private readonly writeRate: (rate: number) => void, private readonly account: (seconds: number) => void) {}
+  constructor(
+    private readonly writeRate: (rate: number) => void,
+    private readonly account: (seconds: number) => void,
+    options: ContinuousSyncOptions = {},
+  ) {
+    this.confirmTimeoutMs = options.confirmTimeoutMs ?? DEFAULT_CONFIRM_TIMEOUT_MS
+    this.canProbeAtRate = options.canProbeAtRate ?? (() => true)
+  }
 
   get locked(): boolean { return this.reference !== null }
 
   recentlyConfirmed(now: number, maxAge: number): boolean {
     return this.reference !== null && now - this.reference.confirmedAt < maxAge
+  }
+
+  unconfirmedMs(now: number): number {
+    return this.reference ? Math.max(0, now - this.reference.confirmedAt) : 0
   }
 
   lock(difference: number, residual: number, now: number): void {
@@ -27,6 +51,7 @@ export class ContinuousSync {
 
   clear(): void {
     this.reference = null
+    this.nudgeEndedAt = -Infinity
     this.interrupt()
   }
 
@@ -41,17 +66,25 @@ export class ContinuousSync {
   hold(): void {
     this.largeSince = null
     this.bufferLimitedSince = null
-    if (this.rate !== 1) this.writeRate(1)
+    if (this.rate !== 1) {
+      this.writeRate(1)
+      if (!this.canProbeAtRate()) this.nudgeEndedAt = this.lastAt
+    }
     this.rate = 1
   }
 
-  /** Return true if a fresh, wide content match is needed. Never seek on clock evidence alone. */
-  tick(official: number, commentary: number, now: number, forwardBuffer: number, seekThreshold: number): boolean {
-    if (!this.reference) return false
+  /** Return why a fresh, wide content match is needed, or null. Never seek on clock evidence alone. */
+  tick(official: number, commentary: number, now: number, forwardBuffer: number, seekThreshold: number): DriftOutcome {
+    if (!this.reference) return null
+    const canProbe = this.canProbeAtRate()
+    const elapsedMs = this.lastAt > 0 ? Math.max(0, Math.min(2000, now - this.lastAt)) : 0
     if (this.rate !== 1) {
       const advanced = official - this.lastPosition, elapsed = (now - this.lastAt) / 1000
       if (advanced > 0 && elapsed > 0 && elapsed < 2 && advanced < elapsed * 1.1 + 0.05) {
         this.account(advanced * (1 / this.rate - 1))
+      }
+      if (!canProbe && elapsedMs > 0) {
+        this.reference.confirmedAt = Math.min(now, this.reference.confirmedAt + elapsedMs)
       }
     }
     this.lastPosition = official
@@ -61,26 +94,35 @@ export class ContinuousSync {
       if (this.rate !== 1) this.writeRate(1)
       this.rate = 1
       this.largeSince ??= now
-      return now - this.largeSince >= 500
+      return now - this.largeSince >= 500 ? 'drift' : null
     }
     this.largeSince = null
-    if (now - this.reference.confirmedAt > 30_000) return true
+    const inRefillGrace = !canProbe && (this.rate !== 1 || now - this.nudgeEndedAt < REFILL_GRACE_MS)
+    if (!inRefillGrace && now - this.reference.confirmedAt > this.confirmTimeoutMs) return 'stale'
     const deadband = this.rate === 1 ? 0.065 : 0.035
     const bufferLimited = residual < -deadband && forwardBuffer < 0.35
     if (bufferLimited) {
       this.bufferLimitedSince ??= now
-      if (now - this.bufferLimitedSince >= 3000) return true
+      if (now - this.bufferLimitedSince >= 3000) return 'drift'
     } else this.bufferLimitedSince = null
     const adjustment = Math.max(-0.04, Math.min(0.04, residual * 0.32))
     const rate = Math.abs(residual) <= deadband || bufferLimited
       ? 1 : Math.round((1 - adjustment) * 1000) / 1000
-    if (rate !== this.rate) this.writeRate(rate)
+    if (rate !== this.rate) {
+      this.writeRate(rate)
+      if (rate === 1 && !canProbe) this.nudgeEndedAt = now
+    }
     this.rate = rate
-    return false
+    return null
   }
 
-  async probe(now: number, measure: () => Promise<number | null>, difference: () => number | null): Promise<void> {
-    if (!this.reference || this.probing || now < this.nextProbe) return
+  async probe(
+    now: number,
+    measure: () => Promise<number | null>,
+    difference: () => number | null,
+    finishNow: () => number = () => now,
+  ): Promise<void> {
+    if (!this.reference || this.probing || now < this.nextProbe || (this.rate !== 1 && !this.canProbeAtRate())) return
     this.nextProbe = now + 2000
     this.probing = true
     const version = this.version
@@ -90,12 +132,13 @@ export class ContinuousSync {
       const clock = difference()
       if (clock === null || residual === null || !Number.isFinite(residual)) { this.candidate = null; return }
       const observed = clock - residual
+      const confirmedAt = finishNow()
       // Require consistent content evidence before accepting a changed source timeline.
       if (Math.abs(observed - this.reference.difference) < 0.055) {
-        this.reference.confirmedAt = now
+        this.reference.confirmedAt = confirmedAt
         this.candidate = null
       } else if (this.candidate !== null && Math.abs(observed - this.candidate) < 0.065) {
-        this.reference = { difference: (observed + this.candidate) / 2, confirmedAt: now }
+        this.reference = { difference: (observed + this.candidate) / 2, confirmedAt }
         this.candidate = null
       } else this.candidate = observed
     } catch {

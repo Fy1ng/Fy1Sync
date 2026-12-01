@@ -11,7 +11,7 @@ test('一路静音时按声音测量、回拨与复核，仅调试版提供监�
   const ffmpeg = process.env.STREAM_SYNC_FIXTURE_FFMPEG || 'ffmpeg'
   try { execFileSync(ffmpeg, ['-version'], { stdio: 'ignore', windowsHide: true }) }
   catch { test.skip(true, '需要可生成离线片源的 FFmpeg') }
-  const root = path.resolve('.runtime-cache/audio-match-e2e')
+  const root = path.resolve('e2e/.data')
   await mkdir(root, { recursive: true })
   const fixture = await mkdtemp(path.join(root, 'audio-match-'))
   try {
@@ -180,6 +180,7 @@ test('一路静音时按声音测量、回拨与复核，仅调试版提供监�
     await setCheckedByLabel(restored.getByRole('radio', { name: '画面指纹' }))
     await expect(restored.getByRole('button', { name: '调整匹配区域' })).toBeVisible()
   } finally {
+    if (path.dirname(fixture) !== root) throw new Error('无效的测试目录')
     await rm(fixture, { recursive: true, force: true })
   }
 })
@@ -189,7 +190,7 @@ test('两路时钟照常前进时发现节目内容错位并在下一次定时�
   const ffmpeg = process.env.STREAM_SYNC_FIXTURE_FFMPEG || 'ffmpeg'
   try { execFileSync(ffmpeg, ['-version'], { stdio: 'ignore', windowsHide: true }) }
   catch { test.skip(true, '需要可生成离线片源的 FFmpeg') }
-  const root = path.resolve('.runtime-cache/audio-match-e2e')
+  const root = path.resolve('e2e/.data')
   await mkdir(root, { recursive: true })
   const fixture = await mkdtemp(path.join(root, 'content-drift-'))
   const encode = (args: string[]) => execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', ...args],
@@ -237,5 +238,8 @@ test('两路时钟照常前进时发现节目内容错位并在下一次定时�
     const after = await mediaTimes(page)
     await testInfo.attach('节目漂移实测', { contentType: 'application/json',
       body: JSON.stringify({ injectedAt: 28, injectedSeconds: 0.32, before, after, residual: after.lag - 0.32 }) })
-  } finally { await rm(fixture, { recursive: true, force: true }) }
+  } finally {
+    if (path.dirname(fixture) !== root) throw new Error('无效的测试目录')
+    await rm(fixture, { recursive: true, force: true })
+  }
 })

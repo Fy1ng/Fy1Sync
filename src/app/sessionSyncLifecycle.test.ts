@@ -95,6 +95,21 @@ describe('frame-matching synchronization lifecycle', () => {
     expect(session.flush().autoSync.tracking).toBe(false)
   })
 
+  it('keeps audio tracking locked beyond a 15 s frame scheduler interval', async () => {
+    vi.useFakeTimers()
+    await harness()
+    session.updateSettings({ recognitionMode: 'audio' })
+    session.setAutoSyncInterval(15)
+    session.setAutoSyncEnabled(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    expect(session.flush().autoSync.tracking).toBe(true)
+
+    const scheduled = vi.spyOn(session.autoSync, 'run')
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(scheduled).not.toHaveBeenCalled()
+    expect(session.flush().autoSync.tracking).toBe(true)
+  })
+
   it.each([false, true])('holds both playheads during manual seek and respects a later user pause: %s', async userPauses => {
     await harness()
     const original = session.engine.seek.bind(session.engine)

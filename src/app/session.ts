@@ -233,6 +233,7 @@ export class Session {
   private audioSampler: AudioSampler | null = null
   private readonly sourceAudio = { official: new SourceAudioHistory(), commentary: new SourceAudioHistory() }
   private readonly sourceAudioSubscriptions = new Map<SourceRole, () => void>()
+  private readonly peerAudioWaiters: Record<SourceRole, Set<() => void>> = { official: new Set(), commentary: new Set() }
   private peerAudioActive = false
   private readonly peerAudioJobs = new Map<'encode' | 'match', AbortController>()
 
@@ -246,6 +247,7 @@ export class Session {
       this.applied = { official: Math.max(0, remaining), commentary: this.applied.commentary + Math.max(0, -remaining) }
       this.requestedOffset = offsetFromRewind(this.applied)
     },
+    { canProbeAtRate: () => Boolean(this.audioSampler?.usesSourceClock) },
   )
   private previousSourceResult: AutoSyncRunResult | null = null
 
@@ -398,8 +400,7 @@ export class Session {
           }
         },
         onCancel: () => this.drift.clear(),
-        trackingLocked: () => this.settingsValue.autoSyncEnabled && this.drift.recentlyConfirmed(
-          this.now(), Math.min(30, this.settingsValue.autoSyncIntervalSeconds) * 1000),
+        trackingLocked: () => this.settingsValue.autoSyncEnabled && this.drift.locked,
         playbackState: role => this.engine.playbackSample(role),
         onAppliedRewind: rewind => {
           this.applied = { ...rewind }
@@ -602,8 +603,56 @@ export class Session {
   setPeerAudioActive(active: boolean): void {
     if (this.peerAudioActive === active) return
     this.peerAudioActive = active
-    if (!active) for (const job of this.peerAudioJobs.values()) job.abort()
+    if (!active) {
+      for (const job of this.peerAudioJobs.values()) job.abort()
+      for (const role of SOURCE_ROLES) this.wakePeerAudio(role)
+    }
     this.refreshMatchCapture()
+  }
+
+  private wakePeerAudio(role: SourceRole): void {
+    for (const notify of this.peerAudioWaiters[role]) notify()
+  }
+
+  private waitForPeerAudioRange(
+    role: SourceRole,
+    seconds: number,
+    signal: AbortSignal,
+    version: number,
+    generation: number,
+  ): Promise<{ first: number; end: number } | null> {
+    const readRange = () => this.sourceAudio[role].range(this.engine.element(role).currentTime, Math.min(65, seconds))
+    const initial = readRange()
+    if (initial && initial.end - initial.first >= 4 * AUDIO_RATE) return Promise.resolve(initial)
+    if (signal.aborted || this.engine.sourceAudioStatus(role) === 'unavailable') return Promise.resolve(null)
+    return new Promise(resolve => {
+      const waiters = this.peerAudioWaiters[role]
+      let timer: ReturnType<typeof setTimeout>
+      const finish = (value: { first: number; end: number } | null) => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
+        waiters.delete(check)
+        resolve(value)
+      }
+      const check = () => {
+        if (signal.aborted || !this.peerSyncActive || !this.peerAudioActive || this.changingSources.has(role)
+          || this.peerReferenceRole() !== role || this.sourceRevision(role) !== generation
+          || this.sourceAudio[role].version !== version || this.engine.sourceAudioStatus(role) === 'unavailable') {
+          finish(null)
+          return
+        }
+        const range = readRange()
+        if (range && range.end - range.first >= 4 * AUDIO_RATE) finish(range)
+      }
+      const onAbort = () => finish(null)
+      timer = setTimeout(() => {
+        const range = !signal.aborted && this.sourceRevision(role) === generation
+          && this.sourceAudio[role].version === version ? readRange() : null
+        finish(range && range.end - range.first >= 4 * AUDIO_RATE ? range : null)
+      }, 2000)
+      waiters.add(check)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
   }
 
   peerAudioUnavailable(): boolean {
@@ -628,13 +677,16 @@ export class Session {
     if (!this.peerSyncActive || !this.peerAudioActive || !role || this.changingSources.has(role)
       || !this.sourceAudioSubscriptions.has(role) || this.peerAudioJobs.has(kind)) return null
     const history = this.sourceAudio[role], version = history.version, generation = this.sourceRevision(role)
-    const range = history.range(this.engine.element(role).currentTime, Math.min(65, seconds))
-    if (!range || range.end - range.first < 4 * AUDIO_RATE) return null
-    const samples = history.copy(range.first, range.end)
-    const job: PeerAudioJob = { start: range.first / AUDIO_RATE, samples, payload }
+    let range = history.range(this.engine.element(role).currentTime, Math.min(65, seconds))
     const controller = new AbortController()
     this.peerAudioJobs.set(kind, controller)
     try {
+      if (!range || range.end - range.first < 4 * AUDIO_RATE) {
+        range = await this.waitForPeerAudioRange(role, seconds, controller.signal, version, generation)
+        if (!range || range.end - range.first < 4 * AUDIO_RATE || controller.signal.aborted) return null
+      }
+      const samples = history.copy(range.first, range.end)
+      const job: PeerAudioJob = { start: range.first / AUDIO_RATE, samples, payload }
       const result = await new Promise<PeerAudioResult>(resolve => {
         const worker = new Worker(new URL('../sync/peerAudio.worker.ts', import.meta.url), { type: 'module', name: 'peer-audio-matching' })
         const timer = setTimeout(() => finish(null), 5000)
@@ -797,11 +849,13 @@ export class Session {
         // Subscription can synchronously replay decoder state and notify the engine.
         this.sourceAudioSubscriptions.set(role, () => {})
         this.sourceAudioSubscriptions.set(role, this.engine.subscribeSourceAudio(role, block => {
-          if (block) this.sourceAudio[role].append(block)
-          else {
+          if (block) {
+            this.sourceAudio[role].append(block)
+          } else {
             this.sourceAudio[role].clear()
             if (this.audioSampler?.usesSourceClock) this.drift.clear()
           }
+          this.wakePeerAudio(role)
         }))
       } else if (!needed && release) {
         this.sourceAudioSubscriptions.delete(role)
@@ -2086,17 +2140,27 @@ export class Session {
     if (!paired || !running()) { this.drift.hold(); return }
     const picture = this.engine.element('official'), commentary = this.engine.element('commentary')
     const headroom = (currentBufferedEnd(picture) ?? picture.currentTime) - picture.currentTime
-    if (this.drift.tick(picture.currentTime, commentary.currentTime, at, headroom, this.settingsValue.seekThresholdSeconds)) {
+    const driftEvent = this.drift.tick(picture.currentTime, commentary.currentTime, at, headroom, this.settingsValue.seekThresholdSeconds)
+    if (driftEvent) {
       this.drift.clear()
-      // Drop pre-discontinuity history before reacquiring the content match.
-      this.audioSampler?.dispose()
-      this.audioSampler = null
+      if (driftEvent === 'drift') {
+        // Drop pre-discontinuity history before reacquiring the content match.
+        this.audioSampler?.dispose()
+        this.audioSampler = null
+      }
       void this.executeSync(false)
       return
     }
     const sampler = this.audioSampler
-    if (sampler) void this.drift.probe(at, () => sampler.probeResidual(),
-      () => sampler === this.audioSampler && running() ? this.clockDifference() : null)
+    if (sampler) {
+      const probeSeconds = this.drift.unconfirmedMs(at) > 10_000 ? 16 : 6.144
+      void this.drift.probe(
+        at,
+        () => sampler.probeResidual(probeSeconds),
+        () => sampler === this.audioSampler && running() ? this.clockDifference() : null,
+        () => this.now(),
+      )
+    }
   }
 
   exportPlaybackDiagnostics(): ReturnType<PlaybackDiagnostics['export']> { return this.diagnostics.export() }
@@ -2193,6 +2257,7 @@ export class Session {
     this.previousSourceResult = this.autoSync.result
     this.audioSampler?.dispose()
     this.audioSampler = null
+    this.wakePeerAudio(role)
     this.cancelPeerSyncWait(false)
     this.emitManualIntervention('source-change')
     const peerRef = this.peerSyncActive ? this.peerReferenceRole() : null
@@ -2753,7 +2818,10 @@ export class Session {
     for (const job of this.peerAudioJobs.values()) job.abort()
     for (const release of this.sourceAudioSubscriptions.values()) release()
     this.sourceAudioSubscriptions.clear()
-    for (const role of SOURCE_ROLES) this.sourceAudio[role].clear()
+    for (const role of SOURCE_ROLES) {
+      this.sourceAudio[role].clear()
+      this.wakePeerAudio(role)
+    }
     this.audioSampler?.dispose()
     this.frameSampler?.dispose()
     this.engine.dispose()
