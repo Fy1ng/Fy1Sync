@@ -15,6 +15,7 @@ import { parseDouyinInput } from '../core/douyinInput'
 import { douyinDanmakuRoom, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
 import { SOURCE_ROLES, type MediaDescriptor, type PlatformId, type SourceRole } from '../core/types'
 import { lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
+import type { BufferState } from '../../electron/bufferManager'
 import type { LoginPlatform } from '../../electron/login'
 import { streamFailureHint } from '../../server/networkFailure'
 import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
@@ -38,6 +39,8 @@ export interface RoleProblem {
 
 export interface RoleLoad {
   busy: boolean
+  /** Snapshot of `buffers[role]` when the current load started, ignored until replaced. */
+  staleBuffer: BufferState | null
   problem: RoleProblem | null
   notes: string[]
   /** Signing in to this platform would get the stream, or its top quality; null otherwise. */
@@ -52,6 +55,7 @@ export interface RoleLoad {
 
 const IDLE: RoleLoad = {
   busy: false,
+  staleBuffer: null,
   problem: null,
   notes: [],
   login: null,
@@ -214,7 +218,7 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
   const loadDescriptor = useCallback(async (role: SourceRole, descriptor: MediaDescriptor) => {
     const request = {}
     loads.current[role] = request
-    patch(role, { busy: true, problem: null, notes: [], login: null })
+    patch(role, { busy: true, staleBuffer: session.snapshot.buffers[role], problem: null, notes: [], login: null })
     try {
       const loading = session.loadSource(role, descriptor)
       const generation = session.sourceRevision(role)
@@ -224,7 +228,7 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
     } catch (error) {
       if (loads.current[role] === request) patch(role, { problem: displayError(error, '片源载入失败，请重试') })
       return false
-    } finally { if (loads.current[role] === request) patch(role, { busy: false }) }
+    } finally { if (loads.current[role] === request) patch(role, { busy: false, staleBuffer: null }) }
   }, [finishAttachment, patch, session])
 
   /**
@@ -271,7 +275,7 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
 
     const request = {}
     loads.current[role] = request
-    patch(role, { busy: true, problem: null, notes: [], login: null })
+    patch(role, { busy: true, staleBuffer: session.snapshot.buffers[role], problem: null, notes: [], login: null })
     let generation = session.beginSourceChange(role)
     const platformOf = parsed.platform
     try {
@@ -371,7 +375,7 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
       return false
     } finally {
       session.endSourceChange(role, generation)
-      if (loads.current[role] === request) patch(role, { busy: false })
+      if (loads.current[role] === request) patch(role, { busy: false, staleBuffer: null })
     }
   }, [finishAttachment, loadDescriptor, offerLogin, patch, session])
 
@@ -379,7 +383,7 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
     if (!live.current[role].busy) return
     delete loads.current[role]
     session.unloadSource(role)
-    patch(role, { busy: false, problem: null, notes: [], login: null })
+    patch(role, { busy: false, staleBuffer: null, problem: null, notes: [], login: null })
   }, [patch, session])
 
   const retry = useCallback(async (role: SourceRole): Promise<boolean> => {
@@ -388,7 +392,8 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
     const existing = session.snapshot.media[role].descriptor
     if (currentLoad.loggingIn || currentLoad.updatingTool) return false
     if (currentLoad.busy) {
-      const phase = session.snapshot.buffers[role]?.state
+      const buffer = session.snapshot.buffers[role]
+      const phase = buffer !== currentLoad.staleBuffer ? buffer?.state : undefined
       if (phase !== 'reconnecting' && phase !== 'failed') return false
       cancelLoad(role)
     }
@@ -643,13 +648,14 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const mediaError = !load.problem && state.status === 'error' ? state.error : null
   const problem = load.problem
   const buffer = snapshot.buffers[role]
-  if (!problem && (load.busy || !mediaError) && buffer && (buffer.failure || buffer.state === 'failed')) {
-    const summary = bufferStatusText(buffer)
-    const canRetry = !load.busy || buffer.state === 'reconnecting' || buffer.state === 'failed'
+  const currentBuffer = buffer && (!load.busy || buffer !== load.staleBuffer) ? buffer : null
+  if (!problem && (load.busy || !mediaError) && currentBuffer && (currentBuffer.failure || currentBuffer.state === 'failed')) {
+    const summary = bufferStatusText(currentBuffer)
+    const canRetry = !load.busy || currentBuffer.state === 'reconnecting' || currentBuffer.state === 'failed'
     return (
       <div className={`source-issue ${className ?? 'muted'}`}>
         <p className="source-issue-text">{summary}</p>
-        <ErrorActionRow error={buffer.failure ?? { reason: buffer.reason, message: summary }} summary={summary}>
+        <ErrorActionRow error={currentBuffer.failure ?? { reason: currentBuffer.reason, message: summary }} summary={summary}>
           <button type="button" className="btn-quiet small" disabled={!canRetry || load.loggingIn || load.updatingTool}
             onClick={() => void loader.retry(role)}>重试</button>
         </ErrorActionRow>

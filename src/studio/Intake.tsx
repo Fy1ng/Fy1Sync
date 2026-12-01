@@ -133,7 +133,7 @@ export function Intake({ onClose, onSchedule, onFavorites }: {
             aria-label="直播间链接" spellCheck={false} autoComplete="off"
             placeholder={role === null ? '先选择画面或解说' : SOURCE_HINT} />
           {role && load?.busy
-            ? <button key="cancel" type="button" className="btn-quiet small" onClick={() => loader.cancelLoad(role)}>
+            ? <button key="cancel" type="button" className="btn-quiet small" onClick={() => { draftRevision.current++; loader.cancelLoad(role) }}>
               {media[role].descriptor ? '停止此片源' : '取消载入'}
             </button>
             : <button key="submit" type="submit" className="intake-go" disabled={!canSubmit} aria-label="添加" title="添加（回车）">

@@ -6,7 +6,7 @@
  */
 
 import { useState } from 'react'
-import { ErrorText } from '../ui/ErrorDetails'
+import { ErrorActionRow, ErrorText } from '../ui/ErrorDetails'
 import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { draftFromDirectOptions, EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft } from '../core/directStream'
@@ -83,6 +83,7 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
   const [roomPlatform, setRoomPlatform] = useState<RoomPlatform>(state.descriptor?.platform === 'douyin' ? 'douyin' : state.descriptor?.platform === 'huya' ? 'huya' : state.descriptor?.platform === 'bilibili' ? 'bilibili' : 'douyu')
   const bareRoom = parseRoomInput(input)?.platform === null
   const buffer = snapshot.buffers[role]
+  const currentBuffer = buffer && (!load.busy || buffer !== load.staleBuffer) ? buffer : null
   const chat = sourceDanmakuRoom(state.descriptor)
   const activeRoom = snapshot.danmaku.room
   const selectedChat = chat !== null && session.isDanmakuRoom(chat.key)
@@ -150,7 +151,16 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
       {!load.problem && !(state.status === 'error' && state.error) && <LoginOffer role={role} />}
       {load.notes.map((note) => <p key={note} className="muted">{note}</p>)}
 
-      {buffer && !buffer.failure && buffer.state !== 'failed' && <p className="muted">{bufferStatusText(buffer)}</p>}
+      {currentBuffer && (
+        !currentBuffer.failure && currentBuffer.state !== 'failed'
+          ? <p className="muted">{bufferStatusText(currentBuffer)}</p>
+          : (load.problem || (!load.busy && state.status === 'error' && state.error)) && (
+            <div className="source-issue muted">
+              <p className="source-issue-text">{bufferStatusText(currentBuffer)}</p>
+              <ErrorActionRow error={currentBuffer.failure ?? { reason: currentBuffer.reason, message: bufferStatusText(currentBuffer) }} summary={bufferStatusText(currentBuffer)} />
+            </div>
+          )
+      )}
       {isCommercialBreakActive({
         platform: state.descriptor?.platform,
         status: state.status,

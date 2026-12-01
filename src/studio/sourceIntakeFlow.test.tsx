@@ -90,6 +90,64 @@ describe('source attachment and intake drafts', () => {
     expect(field).toHaveValue('https://live.bilibili.com/12345')
   })
 
+  it('keeps the intake input empty after cancelling without retyping when the cancelled resolve rejects late', async () => {
+    const { fail } = deferResolveFailure()
+    mount(<Intake onClose={() => {}} onSchedule={() => {}} />)
+    fireEvent.click(screen.getByRole('radio', { name: /解说/ }))
+    const field = screen.getByRole('textbox', { name: '直播间链接' })
+    fireEvent.change(field, { target: { value: 'https://www.douyu.com/6657' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    expect(field).toHaveValue('')
+    fireEvent.click(screen.getByRole('button', { name: '取消载入' }))
+    await act(async () => { fail() })
+    expect(field).toHaveValue('')
+  })
+
+  it('hides the previous buffer failure while resolving a replacement and keeps buffer failures visible alongside media errors', async () => {
+    let reply!: (result: Awaited<ReturnType<typeof apiClient.resolve>>) => void
+    const resolve = vi.spyOn(apiClient, 'resolve').mockImplementation(() => new Promise(done => { reply = done }))
+    let loader!: ReturnType<typeof useSourceLoader>
+    function Controls() { loader = useSourceLoader(); return <SourceChip role="official" /> }
+    mount(<Controls />)
+    await session.loadSource('official', { kind: 'progressive', url: direct, input: direct, label: '旧源', loop: false, viaProxy: false })
+    act(() => {
+      bufferEvent({ role: 'official', state: 'failed', seconds: 0, reason: 'upstream-ended',
+        failure: { stage: 'connect', code: 'connection-refused', message: '无法连接直播服务器' } })
+      session.flush()
+    })
+    fireEvent.click(screen.getByRole('button', { name: /画面：/ }))
+    expect(screen.getByText(/本地缓冲失败/)).toBeVisible()
+
+    const field = screen.getByRole('textbox', { name: '画面链接' })
+    fireEvent.change(field, { target: { value: 'https://live.bilibili.com/12345' } })
+    fireEvent.click(screen.getByRole('button', { name: '载入' }))
+    expect(screen.queryByText(/本地缓冲失败/)).toBeNull()
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
+
+    act(() => {
+      bufferEvent({ role: 'official', state: 'reconnecting', seconds: 0, attempt: 1,
+        failure: { stage: 'http', status: 503, code: 'upstream-http-error', message: '服务暂不可用' } })
+      session.flush()
+    })
+    expect(screen.getByText(/第 1 次重试/)).toBeVisible()
+    expect(screen.getByRole('button', { name: '重试' })).toBeEnabled()
+
+    await act(async () => { reply(resolveFailure) })
+    expect(resolve).toHaveBeenCalledTimes(1)
+    expect(screen.getByText(/载入失败/)).toBeVisible()
+    expect(screen.getByText(/第 1 次重试/)).toBeVisible()
+
+    act(() => {
+      loader.clearProblem('official')
+      const video = session.engine.element('official')
+      Object.defineProperty(video, 'error', { configurable: true, value: { code: 4, message: 'not decodable' } })
+      video.dispatchEvent(new Event('error'))
+      session.flush()
+    })
+    expect(screen.getByText(/第 1 次重试/)).toBeVisible()
+    expect(screen.getByText('不支持该媒体格式或编码')).toBeVisible()
+  })
+
   it('keeps the replacement buffer state when an older local attachment finishes stopping', async () => {
     let finishStop!: () => void
     const ok = { ok: true as const, value: { ok: true as const } }
