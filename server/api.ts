@@ -157,7 +157,7 @@ export function sanitizedFailure(result: ResolveResult): ResolveResult {
   }
   const network = streamFailureForCode(reason)
     ?? (result.failure.code === 'upstream-error' && result.failure.stage ? classifyNetworkFailure(undefined, result.failure.stage) : undefined)
-  if (network) return resolvedFailure({ ...network, detail })
+  if (network) return resolvedFailure({ ...network, ...(result.failure.source ? { source: result.failure.source } : {}), detail })
   const messages = {
     'unsupported-url': '无法识别该媒体地址或平台',
     'not-live': '直播当前未开始或受限制',
@@ -183,8 +183,11 @@ export function sanitizedFailure(result: ResolveResult): ResolveResult {
 
 function resolvedFailure(failure: StreamFailure): ResolveResult {
   const safe = streamFailureForCode(failure.code) ?? classifyNetworkFailure(undefined, failure.stage)
+  const source = failure.source === 'page' || failure.source === 'media' ? failure.source : undefined
   return { ok: false, failure: { code: 'upstream-error', stage: safe.stage, reason: safe.code, message: safe.message,
-    hint: streamFailureHint(safe.code), detail: diagnosticDetails(failure.detail ?? failure), ...(safe.status === undefined ? {} : { status: safe.status }) } }
+    hint: streamFailureHint(safe.code), detail: diagnosticDetails(failure.detail ?? failure),
+    ...(source ? { source } : {}),
+    ...(safe.status === undefined ? {} : { status: safe.status }) } }
 }
 
 /** The Electron IPC boundary checks the sender before calling any service method. */
@@ -626,7 +629,7 @@ export function createResolverDeps(proxy: ProxyConfig, registerMedia: (url: stri
         fetchImpl, network,
       })
       if (!response.ok) {
-        throw new StreamFailureError(httpFailure(response.status, await httpErrorDetails(response)))
+        throw new StreamFailureError(httpFailure(response.status, await httpErrorDetails(response), 'page'))
       }
       if (mode === 'binary') return await readPlatformBytes(response, signal)
       const text = await readPlatformText(response, signal)
@@ -647,7 +650,7 @@ export function createResolverDeps(proxy: ProxyConfig, registerMedia: (url: stri
       const signal = timeoutSignal(network?.media?.requestTimeoutMs ?? proxy.requestTimeoutMs, network?.signal)
       playlistAccess = mediaChild(mediaEntry(url))
       const { response, finalUrl } = await safeFetch(url, mediaRequestPolicy(proxy), { signal, fetchImpl, network, mediaAccess: playlistAccess })
-      if (!response.ok) { await response.body?.cancel(); throw new StreamFailureError(httpFailure(response.status)) }
+      if (!response.ok) { await response.body?.cancel(); throw new StreamFailureError(httpFailure(response.status, undefined, 'media')) }
       return { text: await readPlatformText(response, signal), finalUrl: finalUrl.href }
     },
     mediaAccess: () => playlistAccess ? mediaChild(playlistAccess) : undefined,

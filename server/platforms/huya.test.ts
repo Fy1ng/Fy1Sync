@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { buildHuyaAuth, parseHuyaLiveSummary, parseHuyaPage, parseHuyaQualities, parseHuyaRoom, resolveHuya, rotateHuyaUid } from './huya'
+import { buildHuyaAuth, isHuyaRestrictedQuality, orderHuyaFallbackQualities, parseHuyaLiveSummary, parseHuyaPage, parseHuyaQualities, parseHuyaRoom, resolveHuya, rotateHuyaUid } from './huya'
 import { detectPlatform, resolveStream } from './index'
 import type { ResolverDeps } from './types'
 
@@ -166,6 +166,42 @@ describe('Huya quality metadata', () => {
   })
   it.each([null, {}, 123, 'qualities', Array.from({ length: 101 }, () => ({ iBitRate: 0 }))])('bounds quality collections', value => {
     expect(parseHuyaQualities(value)).toEqual([])
+  })
+  it('marks standard and compact 4K/2160p and VIP/paid labels while leaving normal tiers unrestricted', () => {
+    const parsed = parseHuyaQualities([
+      { iBitRate: 22000, sDisplayName: '4KVIP', iCodecType: 0 },
+      { iBitRate: 21000, sDisplayName: '4KHDR', iCodecType: 1 },
+      { iBitRate: 20500, sDisplayName: '2160pHDR', iCodecType: 1 },
+      { iBitRate: 20000, sDisplayName: '4K', iCodecType: 0 },
+      { iBitRate: 18000, sDisplayName: '4K HDR', iCodecType: 1 },
+      { iBitRate: 16000, sDisplayName: '2160P 超清', iCodecType: 0 },
+      { iBitRate: 15000, sDisplayName: '蓝光付费', iCodecType: 0 },
+      { iBitRate: 14000, sDisplayName: '原画VIP', iCodecType: 0 },
+      { iBitRate: 12000, sDisplayName: '蓝光12M', iCodecType: 0, iNeedVip: 1 },
+      { iBitRate: 10000, sDisplayName: '蓝光10M', iCodecType: 0, sTag: '会员专享' },
+      { iBitRate: 9000, sDisplayName: '2K', iCodecType: 1 },
+      { iBitRate: 8000, sDisplayName: '蓝光8M', iCodecType: 0, iNeedVip: 0, isVip: false },
+      { iBitRate: 4000, sDisplayName: '蓝光4M', iCodecType: 0, iVip: '0' },
+    ])
+    expect(parsed).toEqual([
+      { id: '22000', label: '4KVIP', height: 2160, vip: true },
+      { id: '21000', label: '4KHDR', height: 2160, videoCodec: 'hevc', hevcRatio: 21000, hdr: true },
+      { id: '20500', label: '2160pHDR', height: 2160, videoCodec: 'hevc', hevcRatio: 20500, hdr: true },
+      { id: '20000', label: '4K', height: 2160 },
+      { id: '18000', label: '4K HDR', height: 2160, videoCodec: 'hevc', hevcRatio: 18000, hdr: true },
+      { id: '16000', label: '2160P 超清', height: 2160 },
+      { id: '15000', label: '蓝光付费', vip: true },
+      { id: '14000', label: '原画VIP', vip: true },
+      { id: '12000', label: '蓝光12M', vip: true },
+      { id: '10000', label: '蓝光10M', vip: true },
+      { id: '9000', label: '2K' }, // Preserves SDR 2K AVC special case
+      { id: '8000', label: '蓝光8M' },
+      { id: '4000', label: '蓝光4M' },
+    ])
+    expect(parsed.map(option => isHuyaRestrictedQuality(option))).toEqual([
+      true, true, true, true, true, true, true, true, true, true, false, false, false,
+    ])
+    expect(orderHuyaFallbackQualities(parsed, new Set(['9000', '8000']), false).map(option => option.id)).toEqual(['4000'])
   })
 })
 
@@ -487,5 +523,57 @@ describe('Huya resolver token fallback and media boundary', () => {
     const resolved = await resolveHuya('123456', deps({ quality: 'auto', fetchText: async () => quotedHtml }))
     expect(resolved.ok).toBe(true)
     if (resolved.ok) expect(resolved.stream.quality).toBe('0')
+  })
+
+  it.each([undefined, 'auto'] as const)('avoids AVC/compact 4K and VIP/paid tiers during automatic selection (%s) while keeping explicit ID selection and availableQualities', async quality => {
+    const fetchText = async () => page({}, [sampleLine('TX', 100), sampleLine('AL', 10)], [
+      { iBitRate: 22000, sDisplayName: '4KVIP', iCodecType: 0 },
+      { iBitRate: 21000, sDisplayName: '4KHDR', iCodecType: 1 },
+      { iBitRate: 20500, sDisplayName: '2160pHDR', iCodecType: 1 },
+      { iBitRate: 20000, sDisplayName: '4K', iCodecType: 0 },
+      { iBitRate: 16000, sDisplayName: '蓝光付费', iCodecType: 0 },
+      { iBitRate: 12000, sDisplayName: '蓝光12M', iCodecType: 0, iNeedVip: 1 },
+      { iBitRate: 14000, sDisplayName: '2K', iCodecType: 1 },
+      { iBitRate: 4000, sDisplayName: '蓝光4M', iCodecType: 0 },
+    ])
+    const autoResult = await resolveHuya('123456', deps({ fetchText, quality }))
+    expect(autoResult).toMatchObject({ ok: true, stream: { quality: '14000', inputContainer: 'flv', cdnLineCount: 2 } })
+    if (autoResult.ok) {
+      expect(new URL(autoResult.stream.url).searchParams.get('ratio')).toBe('14000')
+      expect(new URL(autoResult.stream.url).searchParams.get('codec')).toBe('264')
+    }
+
+    const explicit4k = await resolveHuya('123456', deps({ fetchText, quality: '22000' }))
+    expect(explicit4k).toMatchObject({ ok: true, stream: { quality: '22000' } })
+    if (explicit4k.ok) expect(new URL(explicit4k.stream.url).searchParams.get('ratio')).toBe('22000')
+
+    const vanished = await resolveHuya('123456', deps({ fetchText, quality: '99999' }))
+    expect(vanished).toMatchObject({
+      ok: false,
+      failure: { code: 'unsupported-url', availableQualities: expect.arrayContaining([expect.objectContaining({ id: '14000' })]) },
+    })
+  })
+
+  it('avoids 4K/VIP in HEVC-only rooms during automatic selection and prefers SDR over HDR', async () => {
+    const hevcOnlyWithOrigin = async () => page({}, [sampleLine()], [
+      { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+      { iBitRate: 14100, sDisplayName: '2K HDR', iCodecType: 1 },
+      { iBitRate: 0, sDisplayName: '原画', iCodecType: 1 },
+    ])
+    const pickedOrigin = await resolveHuya('123456', deps({ fetchText: hevcOnlyWithOrigin }))
+    expect(pickedOrigin).toMatchObject({ ok: true, stream: { quality: '0', videoCodec: 'hevc' } })
+
+    const hevcOnlyHdrAnd4k = async () => page({}, [sampleLine()], [
+      { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+      { iBitRate: 14100, sDisplayName: '2K HDR', iCodecType: 1 },
+    ])
+    const pickedHdr = await resolveHuya('123456', deps({ fetchText: hevcOnlyHdrAnd4k }))
+    expect(pickedHdr).toMatchObject({ ok: true, stream: { quality: '14100', videoCodec: 'hevc' } })
+
+    const only4k = async () => page({}, [sampleLine()], [
+      { iBitRate: 20000, sDisplayName: '4K', iCodecType: 0 },
+    ])
+    const fallback4k = await resolveHuya('123456', deps({ fetchText: only4k }))
+    expect(fallback4k).toMatchObject({ ok: true, stream: { quality: '20000' } })
   })
 })

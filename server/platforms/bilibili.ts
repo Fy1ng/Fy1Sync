@@ -1,17 +1,23 @@
 /**
- * Bilibili live room -> HLS playlist, via the public web-room play-info API.
+ * Bilibili live room -> HLS / FLV stream, via the public web-room play-info API.
  *
  * This endpoint is the one the web player itself calls and needs no signing for
  * unrestricted rooms, so no obfuscated code has to be executed. Rooms that require
  * login or payment return a structured failure instead of being worked around.
  */
 
-import { failure, MANUAL_URL_HINT, type ResolveResult, type ResolverDeps } from './types'
+import { failure, MANUAL_URL_HINT, type QualityOption, type ResolveResult, type ResolverDeps } from './types'
 import { StreamFailureError } from '../networkFailure'
 import { bilibiliRoomNumber } from '../../src/core/bilibiliMetadata'
+import { parseBilibiliCookieHeader } from '../../src/core/bilibiliMessage'
 
 const PLAY_INFO_API =
   'https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo'
+const REFERER = 'https://live.bilibili.com/'
+const ORIGIN = 'https://live.bilibili.com'
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36'
+const MEDIA_HEADERS = { Referer: REFERER, 'User-Agent': USER_AGENT }
 
 export function parseBilibiliRoom(input: string): string | null {
   const trimmed = input.trim()
@@ -40,6 +46,10 @@ type PlayCodec = {
   accept_qn?: number[]
   base_url?: string
   url_info?: Array<{ host?: string; extra?: string }>
+  hdr_qn?: number | null
+  hdr_type?: number
+  dolby_type?: number
+  drm?: boolean
 }
 
 type PlayInfoResponse = {
@@ -50,7 +60,7 @@ type PlayInfoResponse = {
     live_status?: number
     playurl_info?: {
       playurl?: {
-        g_qn_desc?: Array<{ qn?: number; desc?: string }>
+        g_qn_desc?: Array<{ qn?: number; desc?: string; hdr_desc?: string; hdr_type?: number }>
         stream?: Array<{
           protocol_name?: string
           format?: Array<{
@@ -63,8 +73,18 @@ type PlayInfoResponse = {
   }
 }
 
+type RenditionCandidate = {
+  url: string
+  urlCount: number
+  codec: PlayCodec
+  format: 'fmp4' | 'ts' | 'flv'
+  kind: 'hls' | 'progressive'
+  audioCodec?: 'eac3'
+}
+
 /** `1` is the legacy "room does not exist"; `19002000` is the room-service equivalent. */
 const ROOM_NOT_FOUND_CODES = new Set([1, 60004, 19002000])
+const FORMAT_RANK: Record<RenditionCandidate['format'], number> = { fmp4: 3, ts: 2, flv: 1 }
 
 export async function resolveBilibili(
   input: string,
@@ -79,14 +99,17 @@ export async function resolveBilibili(
     )
   }
 
+  const explicitQuality = deps.quality && /^[1-9]\d{0,5}$/.test(deps.quality) ? deps.quality : undefined
+  const requestedQn = explicitQuality ?? '10000'
   const params = new URLSearchParams({
     room_id: room,
     protocol: '0,1',
     format: '0,1,2',
     codec: '0,1',
-    qn: deps.quality && /^[1-9]\d{0,5}$/.test(deps.quality) ? deps.quality : '10000',
+    qn: requestedQn,
     platform: 'web',
     ptype: '8',
+    ...((requestedQn === '30000' || requestedQn === '401') && !deps.disableDolby ? { dolby: '5' } : {}),
   })
 
   let payload: PlayInfoResponse
@@ -94,7 +117,13 @@ export async function resolveBilibili(
   try {
     const requestUrl = `${PLAY_INFO_API}?${params.toString()}`
     cookie = await deps.cookieHeader?.('bilibili', requestUrl)
-    payload = (await deps.fetchJson(requestUrl, cookie ? { headers: { Cookie: cookie } } : undefined)) as PlayInfoResponse
+    const headers: Record<string, string> = {
+      Referer: REFERER,
+      Origin: ORIGIN,
+      'User-Agent': USER_AGENT,
+      ...(cookie ? { Cookie: cookie } : {}),
+    }
+    payload = (await deps.fetchJson(requestUrl, { headers })) as PlayInfoResponse
   } catch (error) {
     if (error instanceof StreamFailureError) throw error
     return failure(
@@ -126,15 +155,18 @@ export async function resolveBilibili(
     return failure('not-live', `直播间 ${room} 当前未开播`, MANUAL_URL_HINT)
   }
 
-  const requested = Number(params.get('qn'))
+  const requested = Number(requestedQn)
   const lineAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
     ? deps.lineAttempt : 0
-  const renditions = hlsRenditions(payload, requested, lineAttempt)
+  const allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby)
+  const renditions = deps.excludeFormats?.size
+    ? allRenditions.filter(candidate => !deps.excludeFormats!.has(candidate.format))
+    : allRenditions
   const selected = renditions[0]
   if (!selected) {
     return failure(
       'needs-manual-url',
-      `直播间 ${room} 未返回可用的 HLS 地址`,
+      `直播间 ${room} 未返回可用的播放地址`,
       MANUAL_URL_HINT,
     )
   }
@@ -144,14 +176,55 @@ export async function resolveBilibili(
     .map(item => [item.qn!, item.desc!.trim().slice(0, 64)]))
   const label = (qn: number) => descriptions.get(qn) ?? QUALITY_LABELS[qn] ?? '未知画质'
   const current = validQn(selected.codec.current_qn) ? selected.codec.current_qn : undefined
+  const selectedHevc = selected.codec.codec_name === 'hevc'
   const available = [...new Set([
-    ...renditions.flatMap(({ codec }) => codec.accept_qn?.filter(validQn) ?? []),
+    ...allRenditions.flatMap(({ codec }) => codec.accept_qn?.filter(validQn) ?? []),
     ...(current === undefined ? [] : [current]),
   ])].sort((a, b) => b - a)
-  const notes: string[] = []
-  if (current !== undefined && current !== requested) {
-    notes.push(`所选画质不可用，已切换为${label(current)}`)
+
+  const avcQns = new Set<number>()
+  const hevcHdrQns = new Set<number>()
+  const aacQns = new Set<number>()
+  for (const candidate of allRenditions) {
+    const { codec } = candidate
+    if (!candidate.audioCodec) {
+      for (const qn of codec.accept_qn ?? []) if (validQn(qn)) aacQns.add(qn)
+      if (validQn(codec.current_qn)) aacQns.add(codec.current_qn)
+    }
+    if (codec.codec_name === 'avc') {
+      for (const qn of codec.accept_qn ?? []) if (validQn(qn)) avcQns.add(qn)
+      if (validQn(codec.current_qn)) avcQns.add(codec.current_qn)
+    } else if (codec.codec_name === 'hevc') {
+      if (validQn(codec.hdr_qn)) hevcHdrQns.add(codec.hdr_qn)
+      if ((codec.hdr_type ?? 0) > 0 && validQn(codec.current_qn)) hevcHdrQns.add(codec.current_qn)
+    }
   }
+
+  const authenticated = hasBilibiliAuthCookie(cookie)
+  const notes: string[] = []
+  if (explicitQuality !== undefined && current !== undefined && current !== requested) {
+    if (authenticated && current < requested) {
+      notes.push(`所选画质不可用，已切换为${label(current)}（请检查哔哩哔哩登录状态或该直播间画质限制）`)
+    } else {
+      notes.push(`所选画质不可用，已切换为${label(current)}`)
+    }
+  }
+
+  const qualities: QualityOption[] | undefined = available.length ? available.map((qn) => {
+    const isHevc = !avcQns.has(qn) || (qn === current && selectedHevc)
+    const isHdr = isHevc && (hevcHdrQns.has(qn) || (qn === current && (selected.codec.hdr_type ?? 0) > 0))
+    const isEac3 = qn === current && selected.audioCodec === 'eac3' && !aacQns.has(qn)
+    // Only mark higher tiers as login-gated when the server genuinely downgraded a higher request.
+    const requiresLogin = !authenticated && current !== undefined && current < requested && qn > current
+    return {
+      id: String(qn),
+      label: label(qn),
+      ...(requiresLogin ? { requiresLogin: true } : {}),
+      ...(isHevc ? { videoCodec: 'hevc' as const } : {}),
+      ...(isEac3 ? { audioCodec: 'eac3' as const } : {}),
+      ...(isHdr ? { hdr: true as const } : {}),
+    }
+  }) : undefined
 
   const confirmedRoom = bilibiliRoomNumber(payload.data.room_id)
   return {
@@ -159,41 +232,100 @@ export async function resolveBilibili(
     stream: {
       platform: 'bilibili',
       url: deps.proxify(selected.url),
-      kind: 'hls',
+      kind: selected.kind,
+      inputContainer: selected.format,
+      cdnLineCount: selected.urlCount,
       label: `哔哩哔哩直播 · ${room}`,
       channel: room,
       ...(confirmedRoom ? { sourceRoom: confirmedRoom, danmakuRoom: `bilibili:${confirmedRoom}` } : {}),
       requiresProxy: true,
-      qualities: available.length ? available.map(qn => ({
-        id: String(qn),
-        label: label(qn),
-        ...(!cookie && current !== undefined && current < requested && qn > current ? { requiresLogin: true } : {}),
-      })) : undefined,
+      headers: { ...MEDIA_HEADERS },
+      qualities,
       quality: current === undefined ? undefined : String(current),
+      ...(selectedHevc ? { videoCodec: 'hevc' as const } : {}),
+      ...(selected.audioCodec ? { audioCodec: selected.audioCodec } : {}),
       notes,
     },
   }
 }
 
-/** Match the actual quality across HLS formats and codecs, preferring AVC on ties and rotating CDN lines. */
-function hlsRenditions(payload: PlayInfoResponse, requested: number, lineAttempt = 0) {
+/**
+ * Match the actual quality across HLS (fMP4 / TS) and HTTP-FLV renditions.
+ * Exact qn matches win first, then muxable containers (avoiding FLV+E-AC-3),
+ * then compatible AAC audio over Dolby E-AC-3, then AVC over HEVC on ties,
+ * then highest actual qn, and finally fMP4 > TS > FLV.
+ */
+function selectRenditions(payload: PlayInfoResponse, requested: number, lineAttempt = 0, disableDolby = false): RenditionCandidate[] {
   const streams = payload.data?.playurl_info?.playurl?.stream ?? []
-  const candidates = streams.filter(stream => stream.protocol_name === 'http_hls').flatMap(stream =>
-    (stream.format ?? []).filter(format => format.format_name === 'fmp4' || format.format_name === 'ts').flatMap(format =>
-      (format.codec ?? []).filter(codec => codec.codec_name === 'avc' || codec.codec_name === 'hevc').flatMap(codec => {
-        const infos = (codec.url_info ?? []).filter(item => item.host)
-        if (!codec.base_url || infos.length === 0) return []
-        const info = infos[lineAttempt % infos.length]!
-        return [{ url: `${info.host}${codec.base_url}${info.extra ?? ''}`, codec, format: format.format_name }]
-      }),
-    ),
-  )
+  const candidates: RenditionCandidate[] = []
+  for (const stream of streams) {
+    const isHls = stream.protocol_name === 'http_hls'
+    const isFlv = stream.protocol_name === 'http_stream'
+    if (!isHls && !isFlv) continue
+    for (const format of stream.format ?? []) {
+      const name = format.format_name
+      if (isHls && name !== 'fmp4' && name !== 'ts') continue
+      if (isFlv && name !== 'flv') continue
+      const formatName = name as RenditionCandidate['format']
+      for (const codec of format.codec ?? []) {
+        if ((codec.codec_name !== 'avc' && codec.codec_name !== 'hevc') || codec.drm === true) continue
+        const audioCodec = (codec.dolby_type ?? 0) > 0 ? 'eac3' as const : undefined
+        if (disableDolby && audioCodec === 'eac3') continue
+        if (!codec.base_url) continue
+        const urls = (codec.url_info ?? [])
+          .map(info => buildStreamUrl(info.host, codec.base_url!, info.extra))
+          .filter((value): value is string => value !== null)
+        if (urls.length === 0) continue
+        candidates.push({
+          url: urls[lineAttempt % urls.length]!,
+          urlCount: urls.length,
+          codec,
+          format: formatName,
+          kind: isHls ? 'hls' : 'progressive',
+          ...(audioCodec ? { audioCodec } : {}),
+        })
+      }
+    }
+  }
+  const muxable = (candidate: RenditionCandidate) => !(candidate.format === 'flv' && candidate.audioCodec === 'eac3')
   return candidates.sort((a, b) =>
     Number(b.codec.current_qn === requested) - Number(a.codec.current_qn === requested)
+    || Number(muxable(b)) - Number(muxable(a))
+    || Number(!b.audioCodec) - Number(!a.audioCodec)
     || Number(b.codec.codec_name === 'avc') - Number(a.codec.codec_name === 'avc')
     || (validQn(b.codec.current_qn) ? b.codec.current_qn : 0) - (validQn(a.codec.current_qn) ? a.codec.current_qn : 0)
-    || Number(b.format === 'fmp4') - Number(a.format === 'fmp4'),
+    || (FORMAT_RANK[b.format] ?? 0) - (FORMAT_RANK[a.format] ?? 0),
   )
+}
+
+function buildStreamUrl(host: unknown, baseUrl: string, extra: unknown): string | null {
+  if (typeof host !== 'string' || !host || /[\x00-\x20\x7f]/.test(host) || /[\x00-\x20\x7f]/.test(baseUrl)) return null
+  const suffix = typeof extra === 'string' ? extra : ''
+  if (/[\x00-\x20\x7f]/.test(suffix)) return null
+  let joined: string
+  if (!suffix) {
+    joined = `${host}${baseUrl}`
+  } else if (baseUrl.includes('?')) {
+    const trimmed = suffix.startsWith('?') ? suffix.slice(1) : suffix
+    if (!trimmed) joined = `${host}${baseUrl}`
+    else joined = `${host}${baseUrl}${baseUrl.endsWith('?') || baseUrl.endsWith('&') ? '' : '&'}${trimmed}`
+  } else {
+    joined = `${host}${baseUrl}${suffix.startsWith('?') ? suffix : `?${suffix}`}`
+  }
+  try {
+    const parsed = new URL(joined)
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password) return null
+    return joined
+  } catch {
+    return null
+  }
+}
+
+function hasBilibiliAuthCookie(cookie: string | undefined): boolean {
+  if (!cookie) return false
+  const parsed = parseBilibiliCookieHeader(cookie)
+  const sessdata = parsed?.get('SESSDATA')
+  return Boolean(sessdata && sessdata.length <= 4096 && !/^(null|undefined)$/i.test(sessdata))
 }
 
 function validQn(value: unknown): value is number {
@@ -201,5 +333,14 @@ function validQn(value: unknown): value is number {
 }
 
 const QUALITY_LABELS: Record<number, string> = {
-  80: '流畅', 150: '高清', 250: '超清', 400: '蓝光', 10000: '原画', 20000: '4K', 30000: '杜比',
+  80: '流畅',
+  150: '高清',
+  250: '超清',
+  400: '蓝光',
+  401: '蓝光(杜比)',
+  10000: '原画',
+  15000: '2K',
+  20000: '4K',
+  25000: '原画真彩',
+  30000: '杜比',
 }

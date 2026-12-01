@@ -150,6 +150,36 @@ describe('QualityMenu and dock quality feedback', () => {
     expect(changeSpy).toHaveBeenCalledExactlyOnceWith('official', '0')
   })
 
+  it('disables unsupported Bilibili HEVC and Dolby E-AC-3 tiers while allowing AVC options', async () => {
+    vi.stubGlobal('MediaSource', {
+      isTypeSupported: (mime: string) => !mime.includes('hvc1') && !mime.includes('ec-3'),
+    })
+    const session = makeSession()
+    const changeSpy = vi.spyOn(session, 'changeSourceQuality').mockResolvedValue(undefined)
+    await session.loadSource('official', {
+      kind: 'hls', url: 'app://app/buffer/official/index.m3u8', input: 'https://live.bilibili.com/6', label: '哔哩哔哩直播 · 6',
+      loop: false, viaProxy: false, platform: 'bilibili', sourceQuality: '250', sourceQualities: [
+        { id: '30000', label: '杜比', audioCodec: 'eac3' },
+        { id: '20000', label: '4K', videoCodec: 'hevc' },
+        { id: '10000', label: '原画' },
+        { id: '250', label: '超清' },
+      ],
+    })
+    session.flush()
+    render(<SessionProvider session={session}><div className="studio"><QualityMenu /></div></SessionProvider>)
+    fireEvent.click(screen.getByRole('button', { name: '画面清晰度' }))
+    const dolby = screen.getByRole('menuitemradio', { name: /杜比/ })
+    expect(dolby).toBeDisabled()
+    expect(dolby).toHaveTextContent('设备不支持杜比音频')
+    const fourK = screen.getByRole('menuitemradio', { name: /4K/ })
+    expect(fourK).toBeDisabled()
+    expect(fourK).toHaveTextContent('设备不支持 HEVC')
+    fireEvent.click(fourK)
+    expect(changeSpy).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('menuitemradio', { name: '原画' }))
+    expect(changeSpy).toHaveBeenCalledExactlyOnceWith('official', '10000')
+  })
+
   it.each(['only decodes 1080p', 'never decodes a frame'])('restores the previous Huya quality when a 4K switch %s', async (outcome) => {
     const session = makeSession()
     const stream = { platform: 'huya' as const, kind: 'progressive' as const, label: '虎牙 123456', channel: '123456', requiresProxy: false,

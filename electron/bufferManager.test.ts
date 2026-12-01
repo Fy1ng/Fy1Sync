@@ -94,6 +94,126 @@ describe('BufferManager', () => {
     await f.clock.advance(3000)
     expect(f.children).toHaveLength(1)
   })
+  it('rotates pre-segment CDNs up to preSegmentAuthLimit before failing fast on 401/403, and still reconnects after segments exist', async () => {
+    const f = await fixture({ maxReconnects: 5, backoffMs: [100, 200] })
+    let line = 0
+    await start(f, vi.fn(async () => ({
+      url: `https://cdn-${line++}.example/live.flv`,
+      preSegmentAuthLimit: 2,
+    })))
+    // First CDN returns 403 -> rotates to backup CDN instead of failing immediately.
+    f.children[0]!.stderr.write('HTTP error 403 Forbidden')
+    f.children[0]!.emit('close', 1)
+    await until(() => f.current().state === 'reconnecting')
+    await f.clock.advance(100)
+    await until(() => f.children.length === 2)
+    expect(f.commands[1]!.args).toContain('https://cdn-1.example/live.flv')
+    // Second CDN also returns 403 -> preSegmentAuthLimit (2) exhausted -> fails fast.
+    f.children[1]!.stderr.write('HTTP error 401 Unauthorized')
+    f.children[1]!.emit('close', 1)
+    await until(() => f.current().state === 'failed')
+    expect(f.current()).toMatchObject({ failure: { status: 401, source: 'media' }, retriesRemaining: 0 })
+    await f.clock.advance(3000)
+    expect(f.children).toHaveLength(2)
+
+    // Mid-stream 403 after segments already exist keeps normal reconnect behavior.
+    const mid = await fixture({ maxReconnects: 3, backoffMs: [100] })
+    await start(mid, vi.fn(async () => ({ url: 'https://cdn.example/live.flv', preSegmentAuthLimit: 1 })))
+    await writeManifest(mid, 0, [2, 2])
+    await mid.clock.advance(100)
+    await until(() => mid.current().state === 'ready')
+    mid.children[0]!.stderr.write('HTTP error 403 Forbidden')
+    mid.children[0]!.emit('close', 1)
+    await until(() => mid.current().state === 'reconnecting')
+    await mid.clock.advance(100)
+    await until(() => mid.children.length === 2)
+  })
+  it('stages candidate buffers in isolation and atomically swaps on commit or preserves active buffer on discard', async () => {
+    const f = await fixture()
+    const first = await start(f, vi.fn(async () => ({ url: 'https://cdn.example/active.flv' })))
+    await writeManifest(f, 0, [2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+    const activeDir = path.dirname(f.commands[0]!.args.at(-1)!)
+    expect((await f.manager.handle(new Request(first.url))).status).toBe(200)
+
+    // Stage candidate 1 and discard it -> active buffer and route stay 100% intact.
+    const stagedStates: BufferState[] = []
+    const cand1 = await f.manager.stage('official', vi.fn(async () => ({ url: 'https://cdn.example/cand1.flv' })), state => stagedStates.push(state))
+    await until(() => f.children.length === 2)
+    const cand1Dir = path.dirname(f.commands[1]!.args.at(-1)!)
+    expect(cand1Dir).not.toBe(activeDir)
+    await cand1.discard()
+    expect(f.children[1]!.kill).toHaveBeenCalled()
+    await expect(readdir(cand1Dir)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await f.manager.handle(new Request(first.url))).status).toBe(200)
+
+    // Stage candidate 2, wait for segments, and commit -> swaps route and cleans up old buffer.
+    const cand2 = await f.manager.stage('official', vi.fn(async () => ({ url: 'https://cdn.example/cand2.flv' })), state => stagedStates.push(state))
+    await until(() => f.children.length === 3)
+    await writeManifest(f, 2, [2, 2])
+    await f.clock.advance(100)
+    await until(() => stagedStates.some(s => s.state === 'ready'))
+    const committed = await cand2.commit()
+    expect(committed.url).not.toBe(first.url)
+    expect((await f.manager.handle(new Request(committed.url))).status).toBe(200)
+    expect((await f.manager.handle(new Request(first.url))).status).toBe(404)
+    expect(f.children[0]!.kill).toHaveBeenCalled()
+    await expect(readdir(activeDir)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+  it('rotates playback generation and clears EXT-X-MAP when reconnect switches output container from fMP4 to TS', async () => {
+    const f = await fixture({ backoffMs: [100] })
+    let run = 0
+    const rotated: Array<{ url: string; generation: string }> = []
+    const first = await start(f, vi.fn(async () => ({
+      url: run === 0 ? 'https://cdn.example/hevc.m3u8' : 'https://cdn.example/avc.flv',
+      ...(run++ === 0 ? { videoCodec: 'hevc' as const, inputContainer: 'fmp4' as const } : { inputContainer: 'flv' as const }),
+      onUrlRotated: (url, generation) => rotated.push({ url, generation }),
+    })))
+    // Run 0: publish fMP4 segments with EXT-X-MAP.
+    const dir = path.dirname(f.commands[0]!.args.at(-1)!)
+    await writeFile(path.join(dir, 'init_0.mp4'), 'init-bytes')
+    await writeFile(path.join(dir, 'segment_0_000000000.m4s'), 'm4s-0')
+    await writeFile(path.join(dir, 'segment_0_000000001.m4s'), 'm4s-1')
+    await writeFile(path.join(dir, 'raw_0.m3u8'), [
+      '#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0',
+      '#EXT-X-MAP:URI="init_0.mp4"',
+      '#EXTINF:2,', 'segment_0_000000000.m4s',
+      '#EXTINF:2,', 'segment_0_000000001.m4s',
+    ].join('\n') + '\n')
+    f.children[0]!.stdout.write('frame=60\nout_time_us=4000000\n')
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+    expect(await readFile(path.join(dir, 'index.m3u8'), 'utf8')).toContain('#EXT-X-MAP:URI="init_0.mp4"')
+
+    // Reconnect switches to TS container.
+    f.children[0]!.emit('close', 1)
+    await until(() => f.current().state === 'reconnecting')
+    await f.clock.advance(100)
+    await until(() => f.children.length === 2)
+    await writeManifest(f, 1, [2, 2])
+    await f.clock.advance(100)
+    await until(() => rotated.length === 1)
+
+    const playlist = await readFile(path.join(dir, 'index.m3u8'), 'utf8')
+    expect(playlist).toContain('#EXT-X-VERSION:3')
+    expect(playlist).toContain('segment_1_000000000.ts')
+    expect(playlist).not.toContain('EXT-X-MAP')
+    expect(playlist).not.toContain('.m4s')
+    expect(rotated[0]!.url).not.toBe(first.url)
+    expect((await f.manager.handle(new Request(first.url))).status).toBe(404)
+    expect((await f.manager.handle(new Request(rotated[0]!.url))).status).toBe(200)
+  })
+  it('fails fast before first segment on incompatible codec/bitstream-filter errors', async () => {
+    const f = await fixture()
+    await start(f, vi.fn(async () => ({ url: 'https://cdn.example/dolby.flv', videoCodec: 'hevc' as const, inputContainer: 'flv' as const })))
+    f.children[0]!.stderr.write('[hls @ 0x1] sample rate not set\nCould not write header (incorrect codec parameters ?): Invalid argument\n')
+    f.children[0]!.emit('close', 1)
+    await until(() => f.current().state === 'failed')
+    expect(f.current()).toMatchObject({ failure: { code: 'media-codec-unsupported' }, retriesRemaining: 0 })
+    await f.clock.advance(3000)
+    expect(f.children).toHaveLength(1)
+  })
   it('keeps unlimited playback waiting and retrying until stopped, beyond the old timeout and retry budget', async () => {
     const f = await fixture()
     const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
@@ -556,11 +676,24 @@ describe('ffmpeg argument and manifest boundaries', () => {
     expect(() => buildFfmpegArgs({ url, gatewayHls: true }, '/buffer', 0)).toThrow('invalid gateway HLS input')
     expect(() => buildFfmpegArgs({ url: 'http://127.0.0.1:12345/media/11111111-1111-4111-8111-111111111111', audioUrl: url, gatewayHls: true }, '/buffer', 0)).toThrow('invalid gateway HLS input')
   })
-  it('copies HEVC into fMP4 with the hvc1 sample entry', () => {
+  it('copies HEVC into fMP4 with the hvc1 sample entry and omits aac_adtstoasc for E-AC-3, fMP4, and FLV inputs', () => {
     const args = buildFfmpegArgs({ url: 'https://line.example/live.flv', videoCodec: 'hevc' }, '/buffer', 0)
     expect(args.slice(args.indexOf('-c'), args.indexOf('-c') + 2)).toEqual(['-c', 'copy'])
     expect(args.slice(args.indexOf('-tag:v'), args.indexOf('-tag:v') + 2)).toEqual(['-tag:v', 'hvc1'])
     expect(args.slice(args.indexOf('-hls_segment_type'), args.indexOf('-hls_segment_type') + 2)).toEqual(['-hls_segment_type', 'fmp4'])
+
+    const eac3Ts = buildFfmpegArgs({ url: 'https://line.example/dolby.m3u8', videoCodec: 'hevc', audioCodec: 'eac3', inputContainer: 'ts' }, '/buffer', 1)
+    expect(eac3Ts).not.toContain('aac_adtstoasc')
+    expect(eac3Ts).toEqual(expect.arrayContaining(['-tag:v', 'hvc1', '-hls_segment_type', 'fmp4']))
+
+    const fmp4Input = buildFfmpegArgs({ url: 'https://line.example/live.m3u8', videoCodec: 'hevc', inputContainer: 'fmp4' }, '/buffer', 2)
+    expect(fmp4Input).not.toContain('aac_adtstoasc')
+
+    const flvInput = buildFfmpegArgs({ url: 'https://line.example/live.flv', videoCodec: 'hevc', inputContainer: 'flv' }, '/buffer', 3)
+    expect(flvInput).not.toContain('aac_adtstoasc')
+
+    const tsAacInput = buildFfmpegArgs({ url: 'https://line.example/live.m3u8', videoCodec: 'hevc', inputContainer: 'ts' }, '/buffer', 4)
+    expect(tsAacInput).toEqual(expect.arrayContaining(['-bsf:a', 'aac_adtstoasc']))
   })
   it('builds dual-input fMP4 copy args for separated gateway HLS streams', () => {
     const video = 'http://127.0.0.1:12345/media/11111111-1111-4111-8111-111111111111'
@@ -656,6 +789,95 @@ describe('fMP4 output on the real ffmpeg', () => {
       expect(playlist.segments.every(segment => segment.init === 'init_4.mp4')).toBe(true)
     } finally {
       if (path.dirname(directory) !== path.resolve(os.tmpdir()) || !path.basename(directory).startsWith('syncer-fmp4-dual-')) throw new Error('Invalid fixture cleanup path')
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(!available)('remuxes Enhanced FLV HEVC+AAC, CodecID-12 FLV HEVC+AAC, and fMP4/TS HEVC+E-AC-3 into hvc1 fMP4 without aac_adtstoasc errors', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'syncer-fmp4-hevc-'))
+    const toCodecId12Flv = (buf: Buffer) => {
+      const out = [buf.subarray(0, 9), buf.subarray(9, 13)]
+      let pos = 13
+      while (pos + 11 <= buf.length) {
+        const tagType = buf[pos]!
+        const dataSize = (buf[pos + 1]! << 16) | (buf[pos + 2]! << 8) | buf[pos + 3]!
+        const ts = buf.subarray(pos + 4, pos + 8)
+        const streamId = buf.subarray(pos + 8, pos + 11)
+        const body = buf.subarray(pos + 11, pos + 11 + dataSize)
+        pos += 11 + dataSize + 4
+        let next = body
+        if (tagType === 9 && body.length >= 5 && (body[0]! & 0x80)) {
+          const ft = (body[0]! >> 4) & 0x07
+          const pt = body[0]! & 0x0f
+          if (pt === 0) next = Buffer.concat([Buffer.from([(ft << 4) | 12, 0, 0, 0, 0]), body.subarray(5)])
+          else if (pt === 1) next = Buffer.concat([Buffer.from([(ft << 4) | 12, 1]), body.subarray(5)])
+          else if (pt === 3) next = Buffer.concat([Buffer.from([(ft << 4) | 12, 1, 0, 0, 0]), body.subarray(5)])
+          else if (pt === 2) next = Buffer.from([(ft << 4) | 12, 2, 0, 0, 0])
+        }
+        const hdr = Buffer.alloc(11)
+        hdr[0] = tagType
+        hdr[1] = (next.length >> 16) & 0xff
+        hdr[2] = (next.length >> 8) & 0xff
+        hdr[3] = next.length & 0xff
+        ts.copy(hdr, 4)
+        streamId.copy(hdr, 8)
+        const prev = Buffer.alloc(4)
+        prev.writeUInt32BE(11 + next.length, 0)
+        out.push(hdr, next, prev)
+      }
+      return Buffer.concat(out)
+    }
+    try {
+      // 1. Enhanced FLV HEVC+AAC -> fMP4
+      const eflv = path.join(directory, 'hevc_aac.flv')
+      execFileSync(fixtureFfmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=30',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '3', '-c:v', 'libx265', '-x265-params', 'log-level=error:keyint=30', '-c:a', 'aac', '-f', 'flv', eflv],
+      { cwd: directory, windowsHide: true, timeout: 15_000, stdio: 'pipe' })
+      const argsEflv = buildFfmpegArgs({ url: pathToFileURL(eflv).href, realtime: true, videoCodec: 'hevc', inputContainer: 'flv' }, directory, 10).filter(arg => arg !== '-re')
+      execFileSync(ffmpeg, argsEflv, { cwd: directory, windowsHide: true, timeout: 15_000, stdio: 'pipe' })
+      const plEflv = parseHlsSegments(await readFile(path.join(directory, 'raw_10.m3u8'), 'utf8'))
+      expect(plEflv.segments.every(s => s.init === 'init_10.mp4')).toBe(true)
+      expect((await readFile(path.join(directory, 'init_10.mp4'))).includes(Buffer.from('hvc1'))).toBe(true)
+
+      // 2. Legacy CodecID 12 FLV HEVC+AAC -> fMP4
+      const legacyFlv = path.join(directory, 'hevc_c12.flv')
+      await writeFile(legacyFlv, toCodecId12Flv(await readFile(eflv)))
+      const argsC12 = buildFfmpegArgs({ url: pathToFileURL(legacyFlv).href, realtime: true, videoCodec: 'hevc', inputContainer: 'flv' }, directory, 11).filter(arg => arg !== '-re')
+      execFileSync(ffmpeg, argsC12, { cwd: directory, windowsHide: true, timeout: 15_000, stdio: 'pipe' })
+      const plC12 = parseHlsSegments(await readFile(path.join(directory, 'raw_11.m3u8'), 'utf8'))
+      expect(plC12.segments.every(s => s.init === 'init_11.mp4')).toBe(true)
+      expect((await readFile(path.join(directory, 'init_11.mp4'))).includes(Buffer.from('hvc1'))).toBe(true)
+
+      // 3. fMP4 HLS HEVC+E-AC-3 -> fMP4 (must succeed without aac_adtstoasc)
+      const eac3InDir = path.join(directory, 'eac3_in')
+      await mkdir(eac3InDir, { recursive: true })
+      const eac3M3u8 = path.join(eac3InDir, 'in.m3u8')
+      const fwd = (p: string) => (process.platform === 'win32' ? p.replaceAll('\\', '/') : p)
+      execFileSync(fixtureFfmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=30',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '3', '-c:v', 'libx265', '-x265-params', 'log-level=error:keyint=30', '-tag:v', 'hvc1', '-c:a', 'eac3',
+        '-f', 'hls', '-hls_time', '2', '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'in_init.mp4',
+        '-hls_segment_filename', fwd(path.join(eac3InDir, 'seg_%03d.m4s')), fwd(eac3M3u8)],
+      { cwd: directory, windowsHide: true, timeout: 15_000, stdio: 'pipe' })
+      const argsEac3 = buildFfmpegArgs({ url: pathToFileURL(eac3M3u8).href, realtime: true, videoCodec: 'hevc', audioCodec: 'eac3', inputContainer: 'fmp4' }, directory, 12).filter(arg => arg !== '-re')
+      expect(argsEac3).not.toContain('aac_adtstoasc')
+      execFileSync(ffmpeg, argsEac3, { cwd: directory, windowsHide: true, timeout: 15_000, stdio: 'pipe' })
+      const plEac3 = parseHlsSegments(await readFile(path.join(directory, 'raw_12.m3u8'), 'utf8'))
+      expect(plEac3.segments.every(s => s.init === 'init_12.mp4')).toBe(true)
+      const initEac3 = await readFile(path.join(directory, 'init_12.mp4'))
+      expect(initEac3.includes(Buffer.from('hvc1'))).toBe(true)
+      expect(initEac3.includes(Buffer.from('ec-3'))).toBe(true)
+
+      // 4. TS HEVC+E-AC-3 -> fMP4 (must succeed without aac_adtstoasc)
+      const tsEac3 = path.join(directory, 'hevc_eac3.ts')
+      execFileSync(fixtureFfmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=30',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '3', '-c:v', 'libx265', '-x265-params', 'log-level=error:keyint=30', '-c:a', 'eac3', '-f', 'mpegts', tsEac3],
+      { cwd: directory, windowsHide: true, timeout: 15_000, stdio: 'pipe' })
+      const argsTsEac3 = buildFfmpegArgs({ url: pathToFileURL(tsEac3).href, realtime: true, videoCodec: 'hevc', audioCodec: 'eac3', inputContainer: 'ts' }, directory, 13).filter(arg => arg !== '-re')
+      execFileSync(ffmpeg, argsTsEac3, { cwd: directory, windowsHide: true, timeout: 15_000, stdio: 'pipe' })
+      const plTsEac3 = parseHlsSegments(await readFile(path.join(directory, 'raw_13.m3u8'), 'utf8'))
+      expect(plTsEac3.segments.every(s => s.init === 'init_13.mp4')).toBe(true)
+    } finally {
+      if (path.dirname(directory) !== path.resolve(os.tmpdir()) || !path.basename(directory).startsWith('syncer-fmp4-hevc-')) throw new Error('Invalid fixture cleanup path')
       await rm(directory, { recursive: true, force: true })
     }
   })

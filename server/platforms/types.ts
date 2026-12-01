@@ -12,7 +12,10 @@ export type QualityOption = {
   fps?: number
   adaptive?: boolean
   videoCodec?: 'hevc'
+  audioCodec?: 'eac3'
   hdr?: true
+  /** True when the platform marks this rendition as VIP/paid so auto-selection skips it. */
+  vip?: true
   /** True when selecting this rendition requires a signed-in platform account. */
   requiresLogin?: boolean
 }
@@ -22,6 +25,10 @@ export type ResolvedStream = {
   mediaAccess?: MediaAccess
   /** Main-only CDN identity returned by Douyu's play API; never guessed from a URL. */
   douyuWatchCdn?: string
+  /** Main-only input container hint for choosing FFmpeg remux parameters. Strip before IPC. */
+  inputContainer?: 'fmp4' | 'ts' | 'flv'
+  /** Main-only count of distinct CDN lines available for pre-segment line rotation. Strip before IPC. */
+  cdnLineCount?: number
   platform: PlatformKind
   /** Playlist or progressive URL, already proxied when the platform needs it. */
   url: string
@@ -40,6 +47,12 @@ export type ResolvedStream = {
   qualities?: QualityOption[]
   /** The rendition actually returned, which may differ from the requested quality. */
   quality?: string
+  /** Actual video codec of the selected rendition when it requires HEVC handling (fMP4 + hvc1). */
+  videoCodec?: 'hevc'
+  /** Actual audio codec when the selected rendition carries Dolby E-AC-3 audio. */
+  audioCodec?: 'eac3'
+  /** Monotonic local buffer generation assigned by Acquisition; unchanged on buffer-preserving no-ops. */
+  bufferGeneration?: number
   /** Main-process-only input headers. Strip these before crossing IPC. */
   headers?: Record<string, string>
   /** Main-process-only companion HLS audio playlist URL. Strip before crossing IPC. */
@@ -60,12 +73,15 @@ export type ResolveFailureCode =
 export type ResolveFailure = {
   detail?: import('../../src/core/errorDetails').ErrorDetails
   stage?: import('../networkFailure').StreamFailureStage
+  source?: import('../networkFailure').StreamFailureSource
   reason?: string
   status?: number
   code: ResolveFailureCode
   message: string
   /** Actionable next step, shown verbatim in the UI. */
   hint?: string
+  /** Main-only refreshed qualities when a requested tier disappeared from the room page. Strip before IPC. */
+  availableQualities?: QualityOption[]
 }
 
 export type ResolveResult =
@@ -108,6 +124,10 @@ export type ResolverDeps = {
   directLabel?: string
   /** Internal retry constraint after adaptive playback fails, never accepted from IPC. */
   hlsOnly?: boolean
+  /** Internal retry constraint to omit Dolby audio request when remux/playback is incompatible. */
+  disableDolby?: boolean
+  /** Internal retry constraint to skip container formats that failed remuxing on this tier. */
+  excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'>
   /** Internal CDN rotation index on reconnect, never accepted from IPC. */
   lineAttempt?: number
   now?: () => number

@@ -120,4 +120,55 @@ describe('independent stream sessions', () => {
     expect(f.manager.snapshot().sessions).toHaveLength(4)
     await f.manager.dispose()
   })
+
+  it('preserves ready phase and bufferGeneration on no-op switchQuality and keeps live playback on switch probe failure', async () => {
+    const f = fixture()
+    const phases: Array<{ phase: string; switching?: boolean; bufferGeneration?: number; error: string | null }> = []
+    f.port.resolve.mockImplementationOnce(async (_input, _platform, id) => {
+      const stream: ResolvedStream = {
+        ...f.source(id),
+        platform: 'bilibili',
+        quality: '250',
+        bufferGeneration: 1,
+        qualities: [{ id: '10000', label: '原画' }, { id: '250', label: '超清' }],
+      }
+      f.port.describe = (role: StreamId) => (role === id ? stream : null)
+      return { ok: true, stream }
+    })
+    const opened = await f.manager.open({ input: 'live.bilibili.com/6', platform: 'bilibili' })
+    expect(opened).toMatchObject({ phase: 'ready', bufferGeneration: 1 })
+    const unsubscribe = f.manager.subscribe(snap => {
+      const item = snap.sessions.find(s => s.id === opened.id)
+      if (item) phases.push({ phase: item.phase, switching: item.switching, bufferGeneration: item.bufferGeneration, error: item.error })
+    })
+
+    // No-op downgrade returning the exact same bufferGeneration must not transition through opening or bump bufferGeneration.
+    f.port.switchQuality.mockResolvedValueOnce({
+      ok: true,
+      stream: {
+        ...opened.stream!,
+        notes: ['所选画质不可用，已切换为超清'],
+      },
+    })
+    const noop = await f.manager.switchQuality(opened.id, '10000')
+    expect(noop).toMatchObject({ phase: 'ready', bufferGeneration: 1, error: null })
+    expect(phases.some(entry => entry.phase === 'opening')).toBe(false)
+    expect(phases.some(entry => entry.switching === true)).toBe(true)
+
+    // Probe failure while live stream is still described must keep phase='ready' (no failure overlay) and surface error.
+    f.port.switchQuality.mockResolvedValueOnce({
+      ok: false,
+      failure: { code: 'upstream-error', reason: 'http-403', message: '服务器返回 HTTP 403', stage: 'http', source: 'page', status: 403 },
+    })
+    const failedProbe = await f.manager.switchQuality(opened.id, '10000')
+    expect(failedProbe).toMatchObject({
+      phase: 'ready',
+      bufferGeneration: 1,
+      stream: { quality: '250' },
+      error: '服务器返回 HTTP 403',
+    })
+    expect(phases.some(entry => entry.phase === 'failed')).toBe(false)
+    unsubscribe()
+    await f.manager.dispose()
+  })
 })

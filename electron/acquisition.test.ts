@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
+import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
-import type { BufferInput, BufferState } from './bufferManager'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { PassThrough } from 'node:stream'
+import { BufferManager, type BufferChild, type BufferInput, type BufferState } from './bufferManager'
 import { Acquisition } from './acquisition'
 import { resolveConfig } from '../server/config'
 import { createDesktopService } from '../server/api'
@@ -577,6 +582,445 @@ describe('domestic acquisition credential boundaries', () => {
     expect(h.inputs.at(-1)).toMatchObject({ videoCodec: 'hevc' })
     expect(await h.acquisition.switchQuality('official', '4000')).toMatchObject({ ok: true, stream: { quality: '4000' } })
     expect(h.inputs.at(-1)?.videoCodec).toBeUndefined()
+    h.acquisition.dispose()
+  })
+
+  it('automatically downgrades Huya initial load on media 401/403 while skipping 4K/VIP tiers and pinning reconnects', async () => {
+    const roomPage = huyaPage().replace('"vMultiStreamInfo": [', '"vMultiStreamInfo": ['
+      + '{"iBitRate":20000,"iCodecType":0,"sDisplayName":"4K"},'
+      + '{"iBitRate":16000,"iCodecType":0,"sDisplayName":"蓝光16M(VIP)"},'
+      + '{"iBitRate":10000,"iCodecType":0,"sDisplayName":"蓝光10M"},')
+    const fetchImpl = async (input: string | URL | Request) => String(input) === 'https://wup.huya.com/'
+      ? new Response(new Uint8Array([0, 1, 2])) : new Response(roomPage)
+    const h = harness({ fetchImpl })
+    const attemptedRatios: Array<string | null> = []
+    h.buffer.start.mockImplementation(async (role, prepare) => {
+      const input = await prepare()
+      h.inputs.push(input)
+      expect(input.preSegmentAuthLimit).toBe(2)
+      const ratio = new URL(input.url).searchParams.get('ratio')
+      attemptedRatios.push(ratio)
+      if (ratio === '10000') {
+        h.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'http', code: 'http-403', status: 403, source: 'media', message: '服务器返回 HTTP 403' } })
+      } else if (ratio === null) {
+        h.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'http', code: 'http-401', status: 401, source: 'media', message: '服务器返回 HTTP 401' } })
+      } else {
+        h.emit({ role, state: 'ready', hasVideo: true, completeSegments: 1, seconds: 6 })
+      }
+      return { url: `app://app/buffer/session/${role}/${ratio ?? '0'}/index.m3u8` }
+    })
+
+    const resolved = await h.acquisition.resolve('123456', 'huya', 'official')
+    expect(attemptedRatios).toEqual(['10000', null, '8000'])
+    expect(resolved).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '8000',
+        notes: ['虎牙拒绝播放 蓝光10M，已自动切换为 蓝光 8M。请在官网确认该画质的观看权限'],
+      },
+    })
+    const reconnectInput = await h.buffer.start.mock.calls.at(-1)![1]()
+    expect(new URL(reconnectInput.url).searchParams.get('ratio')).toBe('8000')
+    h.acquisition.dispose()
+  })
+
+  it('rotates Huya backup CDN on first-CDN 403 without downgrading, and downgrades only after all same-tier CDNs return 403', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-huya-cdn-'))
+    const roomPage = huyaPage().replace('"vMultiStreamInfo": [', '"vMultiStreamInfo": [{"iBitRate":20000,"iCodecType":0,"sDisplayName":"4K"},')
+    const fetchImpl = async (input: string | URL | Request) => String(input) === 'https://wup.huya.com/'
+      ? new Response(new Uint8Array([0, 1, 2])) : new Response(roomPage)
+    const spawned: Array<{ host: string; ratio: string | null }> = []
+    let mode: 'backup-ok' | 'all-4k-403' = 'backup-ok'
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4242,
+        stderr: new PassThrough(),
+        stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const parsed = new URL(args[args.indexOf('-i') + 1]!)
+      spawned.push({ host: parsed.hostname, ratio: parsed.searchParams.get('ratio') })
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        const deny = (mode === 'backup-ok' && parsed.hostname === 'high.flv.huya.com')
+          || (mode === 'all-4k-403' && parsed.searchParams.get('ratio') === '20000')
+        if (deny) {
+          child.stderr.write('HTTP error 403 Forbidden')
+          child.emit('close', 1)
+          return
+        }
+        const segment = `segment_${run}_000000000.ts`
+        await writeFile(path.join(directory, segment), 'video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 20, backoffMs: [20, 40], maxReconnects: 4, deleteGraceMs: 0,
+    })
+    const h = harness({ fetchImpl, buffer: manager })
+    try {
+      // 1. Primary CDN (high) returns 403, backup CDN (low) succeeds -> keeps 原画 (0) with NO downgrade!
+      const rotated = await h.acquisition.resolve('123456', 'huya', 'official')
+      expect(rotated).toMatchObject({ ok: true, stream: { quality: '0', notes: [] } })
+      expect(spawned).toEqual([
+        { host: 'high.flv.huya.com', ratio: null },
+        { host: 'low.flv.huya.com', ratio: null },
+      ])
+
+      // 2. Explicit 4K where BOTH CDNs return 403 -> rotates both CDNs, then downgrades to 原画 (0).
+      spawned.length = 0
+      mode = 'all-4k-403'
+      await h.acquisition.stop('official')
+      const downgraded = await h.acquisition.resolve('123456', 'huya', 'official', '20000')
+      expect(downgraded).toMatchObject({
+        ok: true,
+        stream: { quality: '0', notes: ['虎牙拒绝播放 4K，已自动切换为 原画。请在官网确认该画质的观看权限'] },
+      })
+      expect(spawned).toEqual([
+        { host: 'high.flv.huya.com', ratio: '20000' },
+        { host: 'low.flv.huya.com', ratio: '20000' },
+        { host: 'high.flv.huya.com', ratio: null },
+      ])
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('distinguishes Huya room-page WAF 403 from media CDN 403 and preserves active healthy buffer untouched', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-huya-waf-'))
+    const roomPage = huyaPage().replace('"vMultiStreamInfo": [', '"vMultiStreamInfo": [{"iBitRate":20000,"iCodecType":0,"sDisplayName":"4K"},')
+    let waf403 = false
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      if (String(input) === 'https://wup.huya.com/') return new Response(new Uint8Array([0, 1, 2]))
+      if (waf403) return new Response('WAF Forbidden', { status: 403 })
+      return new Response(roomPage)
+    })
+    const mediaSignals: AbortSignal[] = []
+    let mediaSeq = 0
+    const mediaInput = vi.fn(async (_rawUrl: string, _headers: Record<string, string> | undefined, network: { signal?: AbortSignal }) => {
+      if (network.signal) mediaSignals.push(network.signal)
+      return { url: `http://127.0.0.1:4321/media/11111111-1111-4111-8111-${String(++mediaSeq).padStart(12, '0')}`, proxyUrl: '' }
+    })
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4243, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        const segment = `segment_${run}_000000000.ts`
+        await writeFile(path.join(directory, segment), 'video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 20, backoffMs: [20], maxReconnects: 1, deleteGraceMs: 0,
+    })
+    const h = harness({ fetchImpl, mediaInput, buffer: manager, network: () => ({ route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK }) })
+    try {
+      const initial = await h.acquisition.resolve('123456', 'huya', 'official')
+      expect(initial).toMatchObject({ ok: true, stream: { quality: '0' } })
+      const liveUrl = initial.ok ? initial.stream.url : ''
+      const initialSignal = mediaSignals[0]!
+      expect(initialSignal.aborted).toBe(false)
+
+      // Room page returns WAF 403 during manual switch to 4K -> must NOT rebuild active buffer or claim 4K permission refusal!
+      waf403 = true
+      const switched = await h.acquisition.switchQuality('official', '20000')
+      expect(switched).toMatchObject({ ok: false, failure: { stage: 'http', status: 403, source: 'page' } })
+      expect(JSON.stringify(switched)).not.toContain('观看权限')
+      expect(spawn).toHaveBeenCalledTimes(1)
+      expect(initialSignal.aborted).toBe(false)
+      expect(h.acquisition.describe('official')).toMatchObject({ url: liveUrl, quality: '0' })
+      expect((await manager.handle(new Request(liveUrl))).status).toBe(200)
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('pins resolved Huya auto quality across pre-segment CDN rotation and enforces unified budget + disappeared-tier pruning on manual switch', async () => {
+    // 1. Pre-segment reconnect pins the initially resolved quality ID (8000) instead of drifting when room menu reorders.
+    let pageCall = 0
+    const orderedFirst = huyaPage().replace('"vMultiStreamInfo": [', '"vMultiStreamInfo": [{"iBitRate":8000,"iCodecType":0,"sDisplayName":"蓝光 8M"},{"iBitRate":4000,"iCodecType":0,"sDisplayName":"超清 4M"}], "unused": [')
+    const reorderedSecond = huyaPage().replace('"vMultiStreamInfo": [', '"vMultiStreamInfo": [{"iBitRate":4000,"iCodecType":0,"sDisplayName":"超清 4M"},{"iBitRate":8000,"iCodecType":0,"sDisplayName":"蓝光 8M"}], "unused": [')
+    const hPin = harness({
+      fetchImpl: async (input: string | URL | Request) => {
+        if (String(input) === 'https://wup.huya.com/') return new Response(new Uint8Array([0, 1, 2]))
+        return new Response(++pageCall === 1 ? orderedFirst : reorderedSecond)
+      },
+    })
+    let secondRatio: string | null = null
+    hPin.buffer.start.mockImplementationOnce(async (role, prepare) => {
+      const firstInput = await prepare()
+      expect(new URL(firstInput.url).searchParams.get('ratio')).toBe('8000')
+      const reconnectInput = await prepare()
+      secondRatio = new URL(reconnectInput.url).searchParams.get('ratio')
+      hPin.emit({ role, state: 'ready', hasVideo: true, completeSegments: 1, seconds: 6 })
+      return { url: 'app://app/buffer/session/official/pinned/index.m3u8' }
+    })
+    expect(await hPin.acquisition.resolve('123456', 'huya', 'official')).toMatchObject({ ok: true, stream: { quality: '8000' } })
+    expect(secondRatio).toBe('8000')
+    hPin.acquisition.dispose()
+
+    // 2. 60-tier stale menu where target gets media 403 and all other tiers vanished from the room page:
+    // unified budget + single-shot pruning stops in 1 page query (never 60 queries!).
+    const manyTiers = Array.from({ length: 60 }, (_, idx) => ({
+      iBitRate: (60 - idx) * 100,
+      iCodecType: 0,
+      sDisplayName: `蓝光${60 - idx}`,
+    }))
+    const initialMenuPage = huyaPage().replace(/"vMultiStreamInfo": \[[^\]]*\]/, `"vMultiStreamInfo": ${JSON.stringify(manyTiers)}`)
+    const shrunkMenuPage = huyaPage().replace(/"vMultiStreamInfo": \[[^\]]*\]/, '"vMultiStreamInfo": [{"iBitRate":99999,"iCodecType":0,"sDisplayName":"4K"}]')
+    let shrunk = false
+    let pageQueries = 0
+    const hBudget = harness({
+      fetchImpl: async (input: string | URL | Request) => {
+        if (String(input) === 'https://wup.huya.com/') return new Response(new Uint8Array([0, 1, 2]))
+        pageQueries++
+        return new Response(shrunk ? shrunkMenuPage : initialMenuPage)
+      },
+    })
+    expect(await hBudget.acquisition.resolve('123456', 'huya', 'official', '6000')).toMatchObject({ ok: true, stream: { quality: '6000' } })
+    pageQueries = 0
+    hBudget.buffer.start.mockImplementationOnce(async (role, prepare) => {
+      await prepare()
+      shrunk = true
+      hBudget.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'http', code: 'http-403', status: 403, source: 'media', message: 'Forbidden' } })
+      return { url: 'app://app/buffer/session/official/refused/index.m3u8' }
+    })
+    const failedSwitch = await hBudget.acquisition.switchQuality('official', '5900')
+    expect(failedSwitch.ok).toBe(false)
+    // 1 query for 5900 + 1 query for restoring 6000 (returns shrunk availableQualities, pruning all 58 vanished tiers!) = 2 total!
+    expect(pageQueries).toBeLessThanOrEqual(2)
+    hBudget.acquisition.dispose()
+  })
+
+  it('prevents orphan buffers and preserves active stream on concurrent overlapping switchQuality (real staged BufferManager and mock buffer)', async () => {
+    // Part A: Real staged BufferManager — request A starts staging 10000, request B arrives and fails resolve:
+    // active 250 stays live (describe() !== null, initial media signal NOT aborted) AND candidate A's child is killed!
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-concurrent-sw-'))
+    let mode: 'avc-250' | 'hevc-10000' | 'api-error' = 'avc-250'
+    const fetchImpl = vi.fn(async () => {
+      if (mode === 'api-error') return Response.json({ code: -352, message: 'risk control' })
+      if (mode === 'hevc-10000') {
+        return Response.json({ code: 0, data: { live_status: 1, room_id: 123456, playurl_info: { playurl: {
+          g_qn_desc: [{ qn: 250, desc: '超清' }, { qn: 10000, desc: '原画' }],
+          stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'fmp4', codec: [
+            { codec_name: 'hevc', current_qn: 10000, accept_qn: [250, 10000], base_url: '/hevc.m3u8', url_info: [{ host: 'https://fixture.bilivideo.com' }] },
+          ] }] }],
+        } } } })
+      }
+      return Response.json({ code: 0, data: { live_status: 1, room_id: 123456, playurl_info: { playurl: {
+        g_qn_desc: [{ qn: 250, desc: '超清' }, { qn: 10000, desc: '原画' }],
+        stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'fmp4', codec: [
+          { codec_name: 'avc', current_qn: 250, accept_qn: [250, 10000], base_url: '/avc.m3u8', url_info: [{ host: 'https://fixture.bilivideo.com' }] },
+        ] }] }],
+      } } } })
+    })
+    const mediaSignals: AbortSignal[] = []
+    let mediaSeq = 0
+    const mediaInput = vi.fn(async (_rawUrl: string, _headers: Record<string, string> | undefined, network: { signal?: AbortSignal }) => {
+      if (network.signal) mediaSignals.push(network.signal)
+      return { url: `http://127.0.0.1:4321/media/11111111-1111-4111-8111-${String(++mediaSeq).padStart(12, '0')}`, proxyUrl: '' }
+    })
+    const children: Array<BufferChild & { kill: ReturnType<typeof vi.fn> }> = []
+    let stagedChildSpawned!: () => void
+    const waitStagedChild = new Promise<void>(resolve => { stagedChildSpawned = resolve })
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 5000 + children.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough; kill: ReturnType<typeof vi.fn> }
+      children.push(child)
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      if (children.length === 1) {
+        setImmediate(async () => {
+          const segment = `segment_${run}_000000000.ts`
+          await writeFile(path.join(directory, segment), 'video-bytes')
+          await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+          child.stdout.write('frame=60\nout_time_us=4000000\n')
+        })
+      } else {
+        // Candidate A stalls waiting for segments until superseded by Request B.
+        stagedChildSpawned()
+      }
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 20, backoffMs: [20], maxReconnects: 1, deleteGraceMs: 0,
+    })
+    const h = harness({ fetchImpl, mediaInput, buffer: manager, network: () => ({ route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK }) })
+    try {
+      const initial = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(initial).toMatchObject({ ok: true, stream: { quality: '250' } })
+      const liveUrl = initial.ok ? initial.stream.url : ''
+      const initialSignal = mediaSignals[0]!
+
+      mode = 'hevc-10000'
+      const reqA = h.acquisition.switchQuality('official', '10000')
+      await waitStagedChild
+      expect(children).toHaveLength(2)
+      const candASignal = mediaSignals[1]!
+      expect(initialSignal.aborted).toBe(false)
+      expect(h.acquisition.describe('official')).toMatchObject({ url: liveUrl, quality: '250' })
+
+      // Request B arrives while A is staging and fails resolve -> A is cancelled & killed, active 250 stays live!
+      mode = 'api-error'
+      const reqB = h.acquisition.switchQuality('official', '10000')
+      const [resA, resB] = await Promise.all([reqA, reqB])
+      expect(resA.ok).toBe(false)
+      expect(resB).toMatchObject({ ok: false, failure: { code: 'upstream-error' } })
+      expect(candASignal.aborted).toBe(true)
+      expect(children[1]!.kill).toHaveBeenCalled()
+      expect(initialSignal.aborted).toBe(false)
+      expect(children[0]!.kill).not.toHaveBeenCalled()
+      expect(h.acquisition.describe('official')).toMatchObject({ url: liveUrl, quality: '250' })
+      expect((await manager.handle(new Request(liveUrl))).status).toBe(200)
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+
+    // Part B: Mock buffer without stage() — overlapping switch where A started buffer.start() and B fails resolve
+    // must still stop A's uncommitted buffer (zero orphan!).
+    mode = 'avc-250'
+    const hMock = harness({ fetchImpl })
+    expect(await hMock.acquisition.resolve('123456', 'bilibili', 'official', '250')).toMatchObject({ ok: true })
+    hMock.buffer.start.mockImplementationOnce(async (_role, prepare) => {
+      await prepare()
+      return { url: 'app://app/buffer/session/official/cand-a/index.m3u8' }
+    })
+    mode = 'hevc-10000'
+    const mockReqA = hMock.acquisition.switchQuality('official', '10000')
+    await vi.waitFor(() => expect(hMock.buffer.start).toHaveBeenCalledTimes(2))
+    mode = 'api-error'
+    const mockReqB = hMock.acquisition.switchQuality('official', '10000')
+    const [mA, mB] = await Promise.all([mockReqA, mockReqB])
+    expect(mA.ok).toBe(false)
+    expect(mB.ok).toBe(false)
+    expect(hMock.buffer.stop).toHaveBeenCalledWith('official')
+    hMock.acquisition.dispose()
+  })
+
+  it('synchronizes reconnect quality/codec to publicStreams, handles Bilibili E-AC-3/FLV codec fallback, and reports accurate restore vs downgrade notices', async () => {
+    let mode: 'avc-250' | 'hevc-400' | 'dolby-flv' | 'aac-30000' | 'bili-150' = 'avc-250'
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(String(input))
+      if (mode === 'dolby-flv' && url.searchParams.get('dolby') === '5') {
+        return Response.json({ code: 0, data: { live_status: 1, room_id: 123456, playurl_info: { playurl: {
+          g_qn_desc: [{ qn: 250, desc: '超清' }, { qn: 30000, desc: '杜比' }],
+          stream: [{ protocol_name: 'http_stream', format: [{ format_name: 'flv', codec: [
+            { codec_name: 'hevc', current_qn: 30000, accept_qn: [250, 30000], dolby_type: 1, base_url: '/dolby.flv', url_info: [{ host: 'https://fixture.bilivideo.com' }] },
+          ] }] }],
+        } } } })
+      }
+      if (mode === 'dolby-flv' || mode === 'aac-30000') {
+        return Response.json({ code: 0, data: { live_status: 1, room_id: 123456, playurl_info: { playurl: {
+          g_qn_desc: [{ qn: 250, desc: '超清' }, { qn: 30000, desc: '杜比' }],
+          stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'fmp4', codec: [
+            { codec_name: 'hevc', current_qn: 30000, accept_qn: [250, 30000], dolby_type: 0, base_url: '/aac-30000.m3u8', url_info: [{ host: 'https://fixture.bilivideo.com' }] },
+          ] }] }],
+        } } } })
+      }
+      if (mode === 'hevc-400') {
+        return Response.json({ code: 0, data: { live_status: 1, room_id: 123456, playurl_info: { playurl: {
+          g_qn_desc: [{ qn: 150, desc: '高清' }, { qn: 250, desc: '超清' }, { qn: 400, desc: '蓝光' }, { qn: 10000, desc: '原画' }],
+          stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'fmp4', codec: [
+            { codec_name: 'hevc', current_qn: 400, accept_qn: [150, 250, 400, 10000], base_url: '/hevc400.m3u8', url_info: [{ host: 'https://fixture.bilivideo.com' }] },
+          ] }] }],
+        } } } })
+      }
+      const qn = mode === 'bili-150' ? 150 : 250
+      return Response.json({ code: 0, data: { live_status: 1, room_id: 123456, playurl_info: { playurl: {
+        g_qn_desc: [{ qn: 150, desc: '高清' }, { qn: 250, desc: '超清' }, { qn: 400, desc: '蓝光' }, { qn: 10000, desc: '原画' }],
+        stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'fmp4', codec: [
+          { codec_name: 'avc', current_qn: qn, accept_qn: [150, 250, 400, 10000], base_url: `/avc${qn}.m3u8`, url_info: [{ host: 'https://fixture.bilivideo.com' }] },
+        ] }] }],
+      } } } })
+    })
+    const h = harness({ fetchImpl })
+    // 1. Reconnect changes stream from 250/avc to 400/hevc -> describe() syncs immediately and no-op reflects 400/hevc!
+    expect(await h.acquisition.resolve('123456', 'bilibili', 'official', '250')).toMatchObject({ ok: true, stream: { quality: '250' } })
+    mode = 'hevc-400'
+    await h.reconnect()
+    expect(h.acquisition.describe('official')).toMatchObject({ quality: '400', videoCodec: 'hevc' })
+    const noop = await h.acquisition.switchQuality('official', '10000')
+    expect(noop).toMatchObject({ ok: true, stream: { quality: '400', videoCodec: 'hevc' } })
+    expect(h.buffer.start).toHaveBeenCalledTimes(1)
+
+    // 2. When Bilibili switch fails CDN playback and restoring previous tier (400) actually lands on 150,
+    // notice must say 已自动切换为 高清, NEVER 已恢复原清晰度!
+    mode = 'avc-250'
+    h.buffer.start.mockImplementationOnce(async (role, prepare) => {
+      await prepare()
+      mode = 'bili-150'
+      h.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'http', code: 'http-403', status: 403, source: 'media', message: 'Forbidden' } })
+      return { url: 'app://app/buffer/session/official/failed/index.m3u8' }
+    })
+    const restoredDifferent = await h.acquisition.switchQuality('official', '250')
+    expect(restoredDifferent).toMatchObject({
+      ok: true,
+      stream: { quality: '150', notes: expect.arrayContaining([expect.stringContaining('已自动切换为 高清')]) },
+    })
+    expect(JSON.stringify(restoredDifferent)).not.toContain('已恢复原清晰度')
+
+    // 3. Bilibili dolby=5 E-AC-3 FLV remux failure automatically retries same tier without dolby=5 and succeeds!
+    await h.acquisition.stop('official')
+    mode = 'dolby-flv'
+    h.buffer.start.mockImplementationOnce(async (role, prepare) => {
+      const input = await prepare()
+      expect(input).toMatchObject({ audioCodec: 'eac3', inputContainer: 'flv' })
+      h.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'playback-not-ready', code: 'media-codec-unsupported', message: '当前媒体编码不受支持' } })
+      return { url: 'app://app/buffer/session/official/dolby-fail/index.m3u8' }
+    })
+    const recoveredDolby = await h.acquisition.resolve('123456', 'bilibili', 'official', '30000')
+    expect(recoveredDolby).toMatchObject({ ok: true, stream: { quality: '30000', videoCodec: 'hevc' } })
+    expect(h.inputs.at(-1)?.audioCodec).toBeUndefined()
+    expect(h.inputs.at(-1)?.inputContainer).toBe('fmp4')
+    h.acquisition.dispose()
+  })
+
+  it('bounds Huya all-403 initial load to at most 6 distinct tiers and releases the buffer cleanly', async () => {
+    const nineTiers = Array.from({ length: 9 }, (_, i) => ({
+      iBitRate: (9 - i) * 1000,
+      iCodecType: 0,
+      sDisplayName: `蓝光${9 - i}M`,
+    }))
+    const roomPage = huyaPage().replace(/"vMultiStreamInfo": \[[^\]]*\]/, `"vMultiStreamInfo": ${JSON.stringify(nineTiers)}`)
+    const fetchImpl = async (input: string | URL | Request) => String(input) === 'https://wup.huya.com/'
+      ? new Response(new Uint8Array([0, 1, 2])) : new Response(roomPage)
+    const h = harness({ fetchImpl })
+    const attempted: Array<string | null> = []
+    h.buffer.start.mockImplementation(async (role, prepare) => {
+      const input = await prepare()
+      attempted.push(new URL(input.url).searchParams.get('ratio'))
+      h.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'http', code: 'http-403', status: 403, source: 'media', message: 'Forbidden' } })
+      return { url: 'app://app/buffer/session/official/denied/index.m3u8' }
+    })
+    const result = await h.acquisition.resolve('123456', 'huya', 'official')
+    expect(result).toMatchObject({ ok: false, failure: { stage: 'http', status: 403, source: 'media' } })
+    expect(attempted).toHaveLength(6)
+    expect(new Set(attempted).size).toBe(6)
+    expect(h.acquisition.describe('official')).toBeNull()
+    expect(h.buffer.stop).toHaveBeenCalledWith('official')
     h.acquisition.dispose()
   })
 

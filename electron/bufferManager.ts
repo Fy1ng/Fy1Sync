@@ -22,10 +22,54 @@ export interface BufferCommercialBreak {
   /** Contiguous [startSeconds, endSeconds] offsets within the published buffer window. */
   ranges: [number, number][]
 }
-export interface BufferInput { url: string; audioUrl?: string; headers?: Record<string, string>; realtime?: boolean; adaptive?: AdaptiveSource; qualityHeight?: number; fallbackFromHeight?: number; proxyUrl?: string; network?: NetworkContext; readFailure?: () => StreamFailure | undefined; readCommercialBreak?: () => boolean; gatewayHls?: boolean; fmp4?: boolean; videoCodec?: 'hevc' }
+export interface BufferInput {
+  url: string
+  audioUrl?: string
+  headers?: Record<string, string>
+  realtime?: boolean
+  adaptive?: AdaptiveSource
+  qualityHeight?: number
+  fallbackFromHeight?: number
+  proxyUrl?: string
+  network?: NetworkContext
+  readFailure?: () => StreamFailure | undefined
+  readCommercialBreak?: () => boolean
+  gatewayHls?: boolean
+  fmp4?: boolean
+  videoCodec?: 'hevc'
+  audioCodec?: 'aac' | 'eac3'
+  inputContainer?: 'fmp4' | 'ts' | 'flv'
+  /** Max consecutive pre-first-segment media 401/403 failures before failing fast (1 = immediate, >1 = rotate CDNs first). */
+  preSegmentAuthLimit?: number
+  /** Invoked when a reconnect changes output container and rotates the buffer playlist URL. */
+  onUrlRotated?: (url: string, generation: string) => void
+}
 export interface BufferNotice { code: 'youtube-adaptive-fallback'; fromHeight: number; toHeight: number }
 export type BufferPhase = 'starting' | 'buffering' | 'ready' | 'stalled' | 'reconnecting' | 'failed' | 'stopped'
-export interface BufferState { role: Role; state: BufferPhase; seconds: number; attempt?: number; retryInMs?: number; reason?: string; notice?: BufferNotice; commercialBreak?: BufferCommercialBreak; failure?: StreamFailure; retriesRemaining?: number; hasVideo?: boolean; completeSegments?: number }
+export interface BufferState {
+  role: Role
+  state: BufferPhase
+  seconds: number
+  attempt?: number
+  retryInMs?: number
+  reason?: string
+  notice?: BufferNotice
+  commercialBreak?: BufferCommercialBreak
+  failure?: StreamFailure
+  retriesRemaining?: number
+  hasVideo?: boolean
+  completeSegments?: number
+  /** Active buffer playback generation id; changes on fresh start/commit or container switch. */
+  generation?: string
+  /** Active local capability playlist URL when published. */
+  url?: string
+}
+export interface StagedBuffer {
+  readonly generation: string
+  readonly url: string
+  commit(): Promise<{ url: string }>
+  discard(): Promise<void>
+}
 export interface BufferChild {
   pid?: number
   once(event: 'error', listener: (error: Error) => void): unknown
@@ -69,16 +113,20 @@ interface Segment extends HlsSegment { sequence: number; commercialBreak?: boole
 interface Run {
   id: number; child?: BufferChild; exited: boolean; finishing: boolean; lastSequence: number
   poll?: unknown; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
-  abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>; videoCodec?: BufferInput['videoCodec']
+  abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>
+  videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; outputContainer?: 'fmp4' | 'ts'
   startedAt: number; lastPacketProgress: number; frame: number; outputTime: number; hasVideo: boolean; failure?: StreamFailure; proxy: boolean
   readFailure?: () => StreamFailure | undefined
   readCommercialBreak?: () => boolean
+  onUrlRotated?: (url: string, generation: string) => void
 }
 interface RoleSession {
-  role: Role; generation: string; directory: string; resolve: (hlsOnly?: boolean) => Promise<BufferInput>; cancelled: boolean
+  role: Role; generation: string; directory: string; url?: string; resolve: (hlsOnly?: boolean) => Promise<BufferInput>; cancelled: boolean
+  staged: boolean; onState?: (state: BufferState) => void; stagedDiscard?: Promise<void>
   run?: Run; nextRun: number; nextSequence: number; removedDiscontinuities: number; segments: Segment[]
   discarded: { uri: string; deleteAfter: number }[]; attempts: number; retry?: unknown
-  adaptiveHeight?: number; adaptiveAttempts: number; hlsOnly: boolean; notice?: BufferNotice
+  adaptiveHeight?: number; adaptiveAttempts: number; preSegmentAuthFailures: number; hlsOnly: boolean; notice?: BufferNotice
+  outputContainer?: 'fmp4' | 'ts'
   media?: Readonly<MediaNetworkOptions>
 }
 const defaultClock: BufferClock = { now: Date.now, setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) }
@@ -96,6 +144,7 @@ export class BufferManager {
   private readonly sessionRoot: string
   private readonly route: BufferRoute
   private readonly roles = new Map<Role, RoleSession>()
+  private readonly stagedSessions = new Set<RoleSession>()
   private readonly listeners = new Set<(state: BufferState) => void>()
   private readonly snapshotListeners = new Set<(role: Role, snapshot: BufferRoleSnapshot | null) => void>()
   private readonly kills = new WeakMap<BufferChild, Promise<void>>()
@@ -140,9 +189,10 @@ export class BufferManager {
     if (this.disposed) throw new Error('缓冲管理器已关闭')
     const previous = this.roles.get(role)
     if (previous) this.cancel(previous)
+    const generation = randomUUID()
     const session: RoleSession = {
-      role, generation: randomUUID(), directory: path.join(this.sessionRoot, role), resolve, cancelled: false,
-      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, hlsOnly: false,
+      role, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: false,
+      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false,
     }
     this.roles.set(role, session)
     this.emit(session, 'starting')
@@ -152,6 +202,7 @@ export class BufferManager {
       await mkdir(session.directory, { recursive: true, mode: 0o700 })
       if (!this.current(session)) throw new Error('缓冲操作已取消')
       const url = this.route.activate(role, session.generation, session.directory)
+      session.url = url
       await this.publish(session)
       void this.launch(session)
       return { url }
@@ -161,12 +212,79 @@ export class BufferManager {
     })
   }
 
+  /**
+   * Buffer a candidate stream in an isolated directory without disturbing the active published
+   * buffer or route for `role`. Call `commit()` once playable, or `discard()` on failure/cancel.
+   */
+  async stage(role: Role, resolve: (hlsOnly?: boolean) => Promise<BufferInput>, onState?: (state: BufferState) => void): Promise<StagedBuffer> {
+    assertRole(role)
+    if (this.disposed) throw new Error('缓冲管理器已关闭')
+    const generation = randomUUID()
+    const session: RoleSession = {
+      role, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: true, onState,
+      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false,
+    }
+    this.stagedSessions.add(session)
+    const discard = (): Promise<void> => {
+      if (session.stagedDiscard) return session.stagedDiscard
+      session.stagedDiscard = (async () => {
+        if (!this.stagedSessions.has(session) && this.roles.get(role) === session) return
+        this.stagedSessions.delete(session)
+        this.cancelDetached(session)
+        await this.cleanup(session)
+      })()
+      return session.stagedDiscard
+    }
+    try {
+      await mkdir(session.directory, { recursive: true, mode: 0o700 })
+      if (!this.current(session)) throw new Error('缓冲操作已取消')
+      await this.publish(session)
+      if (!this.current(session)) throw new Error('缓冲操作已取消')
+      this.emit(session, 'starting')
+      void this.launch(session)
+    } catch (error) {
+      await discard()
+      throw error
+    }
+    const candidateUrl = `app://app/buffer/${this.sessionId}/${role}/${session.generation}/index.m3u8`
+    return {
+      get generation() { return session.generation },
+      get url() { return session.url ?? candidateUrl },
+      commit: async () => await this.transition(role, async () => {
+        if (this.disposed || session.cancelled || !this.stagedSessions.has(session)) throw new Error('缓冲操作已取消')
+        const previous = this.roles.get(role)
+        if (previous) this.cancelDetached(previous)
+        this.stagedSessions.delete(session)
+        session.staged = false
+        session.onState = undefined
+        this.roles.set(role, session)
+        const url = this.route.activate(role, session.generation, session.directory)
+        session.url = url
+        this.notifySnapshot(role, this.snapshot(role))
+        const phase: BufferPhase = session.run && this.isReady(session, session.run) ? 'ready' : 'buffering'
+        this.emit(session, phase)
+        if (previous) await this.cleanup(previous)
+        if (!this.current(session)) throw new Error('缓冲操作已取消')
+        return { url }
+      }),
+      discard,
+    }
+  }
+
   async stop(role: Role): Promise<void> {
     assertRole(role)
     const session = this.roles.get(role)
     if (session) { this.cancel(session); this.roles.delete(role) }
+    const staged = [...this.stagedSessions].filter(item => item.role === role)
+    for (const item of staged) {
+      this.stagedSessions.delete(item)
+      this.cancelDetached(item)
+    }
     await this.transition(role, async () => {
-      if (session) await this.cleanup(session)
+      await Promise.all([
+        ...(session ? [this.cleanup(session)] : []),
+        ...staged.map(item => this.cleanup(item)),
+      ])
       // A newer start must keep its own starting state.
       if (!this.roles.has(role)) this.notify({ role, state: 'stopped', seconds: 0 })
     })
@@ -176,7 +294,12 @@ export class BufferManager {
     if (this.disposal) return this.disposal
     this.disposed = true
     this.disposal = (async () => {
-      await Promise.all([...new Set([...ROLES, ...this.roles.keys(), ...this.transitions.keys()])].map(role => this.stop(role)))
+      const stagedRoles = [...this.stagedSessions].map(item => item.role)
+      await Promise.all([...new Set([...ROLES, ...this.roles.keys(), ...this.transitions.keys(), ...stagedRoles])].map(role => this.stop(role)))
+      const remainingStaged = [...this.stagedSessions]
+      this.stagedSessions.clear()
+      for (const item of remainingStaged) this.cancelDetached(item)
+      await Promise.all(remainingStaged.map(item => this.cleanup(item)))
       this.route.clear()
       await rm(this.sessionRoot, { recursive: true, force: true })
       this.listeners.clear()
@@ -222,32 +345,45 @@ export class BufferManager {
     return result
   }
   private current(session: RoleSession, run?: Run): boolean {
-    return !session.cancelled && this.roles.get(session.role) === session && (!run || session.run === run)
+    const owned = session.staged ? this.stagedSessions.has(session) : this.roles.get(session.role) === session
+    return !session.cancelled && owned && (!run || session.run === run)
   }
   private emit(session: RoleSession, state: BufferPhase, extra: Partial<BufferState> = {}): void {
     if (!this.current(session)) return
     const commercialBreak = commercialBreakFor(session)
-    this.notify({ role: session.role, state, seconds: duration(session.segments),
+    const payload: BufferState = {
+      role: session.role, state, seconds: duration(session.segments),
       hasVideo: session.run?.hasVideo ?? false, completeSegments: session.segments.length,
+      generation: session.generation,
+      ...(session.url ? { url: session.url } : {}),
       ...(Number.isFinite(this.retryLimit(session)) ? { retriesRemaining: Math.max(0, this.retryLimit(session) - session.attempts)
         + (session.adaptiveHeight && !session.hlsOnly ? Math.max(0, this.adaptiveFailures - session.adaptiveAttempts) : 0) } : {}),
       ...(session.notice ? { notice: session.notice } : {}),
       ...(commercialBreak ? { commercialBreak } : {}),
-      ...extra })
+      ...extra,
+    }
+    if (session.staged) {
+      try { session.onState?.(payload) } catch { /* Isolate staged observers. */ }
+      return
+    }
+    this.notify(payload)
   }
   private notify(state: BufferState): void {
     if (JSON.stringify(this.states.get(state.role)) === JSON.stringify(state)) return
     this.states.set(state.role, state)
     for (const listener of this.listeners) { try { listener({ ...state }) } catch { /* Isolate observers. */ } }
   }
-  private cancel(session: RoleSession): void {
+  private cancelDetached(session: RoleSession): void {
     session.cancelled = true
-    this.route.deactivate(session.role)
-    this.notifySnapshot(session.role, null)
     if (session.retry !== undefined) this.clock.clearTimeout(session.retry)
     if (session.run?.poll !== undefined) this.clock.clearTimeout(session.run.poll)
     session.run?.abort?.abort()
     session.run?.transport?.close()
+  }
+  private cancel(session: RoleSession): void {
+    this.cancelDetached(session)
+    this.route.deactivate(session.role)
+    this.notifySnapshot(session.role, null)
   }
   private notifySnapshot(role: Role, snapshot: BufferRoleSnapshot | null): void {
     for (const listener of this.snapshotListeners) {
@@ -283,6 +419,7 @@ export class BufferManager {
         run.transport = await (this.options.adaptiveTransport ?? adaptiveTransport)(run.abort.signal)
         if (!this.current(session, run)) { run.transport.close(); return }
       }
+      const useFmp4 = Boolean(session.adaptiveHeight || input.fmp4 || input.audioUrl || input.videoCodec === 'hevc' || input.adaptive)
       let args: string[]
       try { args = buildFfmpegArgs(input, session.directory, run.id, run.transport?.audioInput, Boolean(session.adaptiveHeight || input.fmp4)) } catch (error) {
         run.failure = classifyNetworkFailure(error, 'resolve')
@@ -294,8 +431,11 @@ export class BufferManager {
       run.startedAt = run.lastPacketProgress = run.lastProgress
       run.proxy = Boolean(input.proxyUrl)
       run.videoCodec = input.videoCodec
+      run.preSegmentAuthLimit = input.preSegmentAuthLimit
+      run.outputContainer = useFmp4 ? 'fmp4' : 'ts'
       run.readFailure = input.readFailure
       run.readCommercialBreak = input.readCommercialBreak
+      run.onUrlRotated = input.onUrlRotated
       const child: BufferChild = (this.options.spawn ?? spawn)(tool, args, {
         shell: false, windowsHide: true, detached: process.platform !== 'win32',
         env: cleanProxyEnvironment(process.env),
@@ -408,6 +548,7 @@ export class BufferManager {
     const parsed = parseHlsSegments(raw)
     const inCommercialBreak = run.readCommercialBreak?.() === true
     let added = false
+    let containerRotated = false
     for (let index = 0; index < parsed.segments.length; index++) {
       const sourceSequence = parsed.sequence + index
       if (sourceSequence <= run.lastSequence) continue
@@ -417,6 +558,25 @@ export class BufferManager {
       // A published EXTINF must refer to a real, nonempty file closed by temp_file.
       const sealed = await stat(path.join(session.directory, segment.uri))
       if (!sealed.isFile() || sealed.size === 0) throw new Error('empty or missing sealed segment')
+      const segmentContainer: 'fmp4' | 'ts' = segment.init || segment.uri.endsWith('.m4s') ? 'fmp4' : 'ts'
+      if (session.outputContainer !== undefined && session.outputContainer !== segmentContainer) {
+        // Never mix fMP4 (EXT-X-MAP) and MPEG-TS segments inside one HLS playlist generation.
+        const now = this.clock.now()
+        const retiredInits = new Set<string>()
+        for (const old of session.segments) {
+          session.discarded.push({ uri: old.uri, deleteAfter: now + this.deleteGraceMs })
+          if (old.init && !retiredInits.has(old.init) && !session.discarded.some(item => item.uri === old.init)) {
+            retiredInits.add(old.init)
+            session.discarded.push({ uri: old.init, deleteAfter: now + this.deleteGraceMs })
+          }
+        }
+        session.segments = []
+        session.nextSequence = 0
+        session.removedDiscontinuities = 0
+        session.generation = randomUUID()
+        containerRotated = true
+      }
+      session.outputContainer = segmentContainer
       session.segments.push({ ...segment, sequence: session.nextSequence++, discontinuity: segment.discontinuity || (run.lastSequence < 0 && session.nextSequence > 1), ...(inCommercialBreak ? { commercialBreak: true } : {}) })
       run.lastSequence = sourceSequence
       added = true
@@ -439,7 +599,16 @@ export class BufferManager {
           session.discarded.push({ uri: removed.init, deleteAfter: now + this.deleteGraceMs })
         }
       }
-      await this.publish(session)
+      if (containerRotated && !session.staged) {
+        // Publish the clean container-only manifest BEFORE activating the new generation URL and notifying observers.
+        await this.publish(session, false)
+        if (!this.current(session, run)) return
+        session.url = this.route.activate(session.role, session.generation, session.directory)
+        this.notifySnapshot(session.role, this.snapshot(session.role))
+        try { run.onUrlRotated?.(session.url, session.generation) } catch { /* Isolate observers. */ }
+      } else {
+        await this.publish(session)
+      }
       // Fast HTTP sources can exit before the first poll. Publish their sealed
       // video evidence before the existing reconnect path advances the state.
       if (!run.finishing || (run.exited && !run.failure && this.isReady(session, run))) {
@@ -450,7 +619,7 @@ export class BufferManager {
     session.discarded = session.discarded.filter(item => item.deleteAfter > this.clock.now())
     await Promise.all(discarded.map(item => rm(path.join(session.directory, item.uri), { force: true })))
   }
-  private async publish(session: RoleSession): Promise<void> {
+  private async publish(session: RoleSession, notify = true): Promise<void> {
     if (!this.current(session)) return
     const target = Math.max(2, ...session.segments.map(segment => Math.ceil(segment.duration)))
     const lines = ['#EXTM3U', `#EXT-X-VERSION:${session.segments.some(item => item.init) ? 7 : 3}`, `#EXT-X-TARGETDURATION:${target}`, `#EXT-X-MEDIA-SEQUENCE:${session.segments[0]?.sequence ?? session.nextSequence}`, `#EXT-X-DISCONTINUITY-SEQUENCE:${session.removedDiscontinuities}`]
@@ -466,7 +635,7 @@ export class BufferManager {
     for (let attempt = 0; this.current(session); attempt++) {
       try {
         await rename(temporary, path.join(session.directory, 'index.m3u8'))
-        this.notifySnapshot(session.role, this.snapshot(session.role))
+        if (notify && !session.staged) this.notifySnapshot(session.role, this.snapshot(session.role))
         return
       } catch (error) {
         // Windows playlist readers briefly block replacement. Keep the complete old
@@ -499,10 +668,22 @@ export class BufferManager {
     const failure = run.failure ?? classifyNetworkFailure(undefined,
       reason === 'source-resolve-failed' ? 'resolve' : reason === 'upstream-stalled' ? 'stall'
         : !run.hasVideo || run.lastSequence < 0 ? 'playback-not-ready' : 'connect')
-    // A denied HEVC tier should return to the caller before trying another CDN.
-    if (run.videoCodec === 'hevc' && !session.segments.length && (failure.status === 401 || failure.status === 403)) {
+    // Incompatible codec/container remuxing before any segment will not self-heal on retry.
+    if (!session.segments.length && (failure.code === 'media-codec-unsupported' || failure.code === 'media-format-invalid')) {
       this.emit(session, 'failed', { reason, failure, retriesRemaining: 0 })
       return
+    }
+    // Bounded pre-first-segment media 401/403 budget: allow rotating CDN lines on the same tier
+    // up to `preSegmentAuthLimit`, then fail fast so Acquisition can downgrade quality.
+    const authLimit = run.preSegmentAuthLimit ?? (run.videoCodec === 'hevc' ? 1 : undefined)
+    if (authLimit !== undefined && !session.segments.length
+      && failure.stage === 'http' && failure.source !== 'page'
+      && (failure.status === 401 || failure.status === 403)) {
+      session.preSegmentAuthFailures++
+      if (session.preSegmentAuthFailures >= authLimit) {
+        this.emit(session, 'failed', { reason, failure, retriesRemaining: 0 })
+        return
+      }
     }
     if (session.adaptiveHeight && !session.hlsOnly) {
       session.adaptiveAttempts++
@@ -599,7 +780,14 @@ export function buildFfmpegArgs(input: BufferInput, directory: string, runId: nu
   args.push(...buildInputArgs(input.url, input))
   if (input.audioUrl) args.push(...buildInputArgs(input.audioUrl, input))
   const hevc = input.videoCodec === 'hevc'
-  args.push(...(dual ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0?', '-map', '0:a:0?']), ...hlsOutput(directory, runId, forceFmp4 || dual || hevc, dual, hevc))
+  const useFmp4 = forceFmp4 || dual || hevc
+  // Only MPEG-TS / unknown ADTS inputs need aac_adtstoasc when muxing into fMP4;
+  // fMP4/FLV inputs already carry AudioSpecificConfig, and E-AC-3 is rejected by aac_adtstoasc.
+  const adtsToAsc = useFmp4
+    && input.audioCodec !== 'eac3'
+    && input.inputContainer !== 'fmp4'
+    && input.inputContainer !== 'flv'
+  args.push(...(dual ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0?', '-map', '0:a:0?']), ...hlsOutput(directory, runId, useFmp4, dual, hevc, adtsToAsc))
   return args
 }
 
@@ -644,7 +832,7 @@ function buildInputArgs(rawUrl: string, input: BufferInput): string[] {
   return args
 }
 
-function hlsOutput(directory: string, runId: number, fmp4: boolean, dual: boolean, hevc = false): string[] {
+function hlsOutput(directory: string, runId: number, fmp4: boolean, dual: boolean, hevc = false, adtsToAsc = fmp4): string[] {
   // ffmpeg's hls muxer finds the directory of the init segment by searching the playlist path
   // for '/' only. With Windows backslashes it finds none and writes init_<n>.mp4 into the
   // process working directory instead of the buffer, and the player can never load it.
@@ -654,7 +842,7 @@ function hlsOutput(directory: string, runId: number, fmp4: boolean, dual: boolea
   return ['-c', 'copy', '-sn', '-dn',
     ...(dual ? ['-thread_queue_size', '512'] : []),
     ...(hevc ? ['-tag:v', 'hvc1'] : []),
-    ...(fmp4 ? ['-bsf:a', 'aac_adtstoasc'] : []),
+    ...(adtsToAsc ? ['-bsf:a', 'aac_adtstoasc'] : []),
     '-f', 'hls', '-hls_time', '2', '-hls_list_size', String(RAW_MANIFEST_SEGMENTS), '-hls_flags', 'temp_file+program_date_time+omit_endlist',
     ...(fmp4 ? ['-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', `init_${runId}.mp4`] : []),
     '-hls_segment_filename', path.posix.join(dir, `segment_${runId}_%09d.${fmp4 ? 'm4s' : 'ts'}`), path.posix.join(dir, `raw_${runId}.m3u8`)]

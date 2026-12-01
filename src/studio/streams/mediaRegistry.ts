@@ -88,6 +88,10 @@ export function descriptorFor(view: StreamSessionView, stream: NonNullable<Strea
     platform: stream.platform,
     ...(stream.qualities ? { sourceQualities: stream.qualities } : {}),
     ...(stream.quality ? { sourceQuality: stream.quality } : {}),
+    ...(stream.videoCodec ? { videoCodec: stream.videoCodec } : {}),
+    ...(stream.audioCodec ? { audioCodec: stream.audioCodec } : {}),
+    ...(view.bufferGeneration !== undefined || stream.bufferGeneration !== undefined
+      ? { bufferGeneration: view.bufferGeneration ?? stream.bufferGeneration } : {}),
     ...(room ? { sourceRoom: room } : {}),
   }
 }

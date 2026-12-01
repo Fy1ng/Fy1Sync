@@ -106,3 +106,212 @@ it('keeps the confirmed video room and raw input through quality replacement', a
   await session.changeSourceQuality('official', 'low')
   expect(session.engine.getState().official.descriptor).toMatchObject({ input: '6657', sourceRoom: '6979222' })
 })
+
+describe('Huya & Bilibili quality fallback notices, sync preservation, and HEVC rollback', () => {
+  it('preserves buffer, rewind, and autoSync when Bilibili no-op downgrades or probe fails', async () => {
+    const h = await harness(true)
+    const oldUrl = 'app://app/buffer/bili-250/stream.mp4'
+    await session.loadSource('official', {
+      kind: 'progressive', url: oldUrl, label: '哔哩哔哩直播 · 6', input: 'https://live.bilibili.com/6',
+      viaProxy: false, loop: false, platform: 'bilibili', sourceQuality: '250', bufferGeneration: 1,
+      sourceQualities: [{ id: '10000', label: '原画' }, { id: '250', label: '超清' }],
+    })
+    primeMediaElement(session.engine.element('official'), { duration: 600, currentTime: 100 })
+    await session.applyOffset(4)
+    const loadSpy = vi.spyOn(session, 'loadSource')
+    const cancelSpy = vi.spyOn(session.autoSync, 'cancel')
+
+    // 1. Buffer-preserving no-op downgrade: must NOT reload, reset rewind, or cancel autoSync!
+    h.switchQuality.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          platform: 'bilibili', kind: 'progressive', url: oldUrl, label: '哔哩哔哩直播 · 6', channel: '6', requiresProxy: false,
+          quality: '250', bufferGeneration: 1,
+          qualities: [{ id: '10000', label: '原画', requiresLogin: true }, { id: '250', label: '超清' }],
+          notes: ['所选画质不可用，已切换为超清（请检查哔哩哔哩登录状态或该直播间画质限制）'],
+        },
+      },
+    })
+    await session.changeSourceQuality('official', '10000')
+    expect(loadSpy).not.toHaveBeenCalled()
+    expect(cancelSpy).not.toHaveBeenCalled()
+    expect(h.sync).not.toHaveBeenCalled()
+    expect(session.flush().appliedRewind.official).toBeGreaterThan(0)
+    expect(session.flush().media.official.descriptor?.sourceQualities?.[0]).toMatchObject({ id: '10000', requiresLogin: true })
+    expect(session.flush().notices[0]).toMatchObject({
+      kind: 'warn',
+      text: '所选画质不可用，已切换为超清（请检查哔哩哔哩登录状态或该直播间画质限制）',
+    })
+
+    // 2. Probe failure: must NOT cancel autoSync or disturb active playback!
+    h.switchQuality.mockResolvedValueOnce({
+      ok: true,
+      value: { ok: false, failure: { code: 'upstream-error', message: '服务器返回 HTTP 403', stage: 'http', source: 'page', status: 403 } },
+    })
+    await session.changeSourceQuality('official', '10000')
+    expect(loadSpy).not.toHaveBeenCalled()
+    expect(cancelSpy).not.toHaveBeenCalled()
+    expect(session.flush().media.official.descriptor?.url).toBe(oldUrl)
+  })
+
+  it('surfaces Bilibili downgrade notes instead of claiming success when switching lands on another lower AVC tier', async () => {
+    const h = await harness(true)
+    session.unloadSource('commentary')
+    await session.loadSource('official', {
+      kind: 'progressive', url: 'app://app/buffer/bili-150/stream.mp4', label: '哔哩哔哩直播 · 6', input: 'https://live.bilibili.com/6',
+      viaProxy: false, loop: false, platform: 'bilibili', sourceQuality: '150', bufferGeneration: 1,
+      sourceQualities: [{ id: '10000', label: '原画' }, { id: '400', label: '蓝光' }, { id: '150', label: '高清' }],
+    })
+    primeMediaElement(session.engine.element('official'), { duration: 600, currentTime: 100 })
+    h.switchQuality.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          platform: 'bilibili', kind: 'progressive', url: 'app://app/buffer/bili-400/stream.mp4', label: '哔哩哔哩直播 · 6', channel: '6', requiresProxy: false,
+          quality: '400', bufferGeneration: 2,
+          qualities: [{ id: '10000', label: '原画' }, { id: '400', label: '蓝光' }, { id: '150', label: '高清' }],
+          notes: ['所选画质不可用，已切换为蓝光'],
+        },
+      },
+    })
+
+    await session.changeSourceQuality('official', '10000')
+    expect(session.flush().media.official.descriptor?.sourceQuality).toBe('400')
+    expect(session.flush().notices[0]).toMatchObject({ kind: 'warn', text: '所选画质不可用，已切换为蓝光' })
+    expect(session.flush().notices.some(notice => notice.text === '画质已切换')).toBe(false)
+  })
+
+  it('mounts the third-tier fallback stream when Huya HEVC rollback hits 403 on previous tier, and continues checking if third tier is also HEVC', async () => {
+    const h = await harness(true)
+    session.unloadSource('commentary')
+    const qualities = [
+      { id: '14100', label: '2K HDR', videoCodec: 'hevc' as const, hdr: true as const },
+      { id: '10000', label: '原画 HEVC', videoCodec: 'hevc' as const },
+      { id: '0', label: '原画' },
+      { id: '8000', label: '蓝光 8M' },
+    ]
+    await session.loadSource('official', {
+      kind: 'progressive', url: 'app://app/buffer/huya-0/stream.mp4', label: '虎牙 123456', input: 'https://www.huya.com/123456',
+      viaProxy: false, loop: false, platform: 'huya', sourceQuality: '0', bufferGeneration: 1, sourceQualities: qualities,
+    })
+    const video = session.engine.element('official')
+    primeMediaElement(video)
+    await session.setPlaying(true)
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+    h.switchQuality
+      // Switch 0 -> 14100 (HEVC black screen)
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'huya', kind: 'progressive', url: 'app://app/buffer/huya-14100/stream.mp4', label: '虎牙 123456', channel: '123456', requiresProxy: false,
+            quality: '14100', videoCodec: 'hevc', bufferGeneration: 2, qualities,
+          },
+        },
+      })
+      // Rollback requests 0, backend gets 403 on 0 & 14100 and returns third tier 10000 (ALSO HEVC -> still black!)
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'huya', kind: 'progressive', url: 'app://app/buffer/huya-10000/stream.mp4', label: '虎牙 123456', channel: '123456', requiresProxy: false,
+            quality: '10000', videoCodec: 'hevc', bufferGeneration: 3, qualities,
+          },
+        },
+      })
+      // Verifying 10000 also times out -> switches to compatible AVC 8000!
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'huya', kind: 'progressive', url: 'app://app/buffer/huya-8000/stream.mp4', label: '虎牙 123456', channel: '123456', requiresProxy: false,
+            quality: '8000', bufferGeneration: 4, qualities,
+          },
+        },
+      })
+
+    const pending = session.changeSourceQuality('official', '14100')
+    await vi.advanceTimersByTimeAsync(25_000)
+    await pending
+    expect(h.switchQuality.mock.calls).toEqual([['official', '14100'], ['official', '0'], ['official', '8000']])
+    expect(session.flush().media.official.descriptor).toMatchObject({
+      sourceQuality: '8000',
+      url: 'app://app/buffer/huya-8000/stream.mp4',
+    })
+    expect(session.flush().notices[0]).toMatchObject({
+      kind: 'warn',
+      text: '虎牙 2K HDR 未正常出画，已自动切换为 蓝光 8M',
+    })
+  })
+
+  it('verifies HEVC first frame on Bilibili initial auto-load and on manual switches downgraded to another HEVC tier', async () => {
+    const h = await harness(true)
+    session.unloadSource('commentary')
+    const qualities = [
+      { id: '10000', label: '原画', videoCodec: 'hevc' as const },
+      { id: '400', label: '蓝光', videoCodec: 'hevc' as const },
+      { id: '250', label: '超清' },
+      { id: '150', label: '高清' },
+    ]
+    const video = session.engine.element('official')
+    primeMediaElement(video)
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+
+    // 1. Initial auto-load lands on Bilibili 10000/HEVC and black-screens -> auto switches to AVC 250!
+    h.switchQuality.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          platform: 'bilibili', kind: 'progressive', url: 'app://app/buffer/bili-250/stream.mp4', label: '哔哩哔哩直播 · 6', channel: '6', requiresProxy: false,
+          quality: '250', bufferGeneration: 2, qualities,
+        },
+      },
+    })
+    await session.loadSource('official', {
+      kind: 'progressive', url: 'app://app/buffer/bili-10000-hevc/stream.mp4', label: '哔哩哔哩直播 · 6', input: 'https://live.bilibili.com/6',
+      viaProxy: false, loop: false, platform: 'bilibili', sourceQuality: '10000', videoCodec: 'hevc', bufferGeneration: 1, sourceQualities: qualities,
+    })
+    await vi.advanceTimersByTimeAsync(11_000)
+    expect(h.switchQuality).toHaveBeenCalledWith('official', '250')
+    expect(session.flush().media.official.descriptor).toMatchObject({ sourceQuality: '250', url: 'app://app/buffer/bili-250/stream.mp4' })
+    expect(session.flush().notices[0]).toMatchObject({ kind: 'warn', text: '哔哩哔哩 原画 未正常出画，已自动切换为 超清' })
+
+    // 2. Manual switch 250 -> 10000 downgraded by backend to 400/HEVC (actual !== requested):
+    // must STILL verify HEVC first frame and rollback (mounting 150 when 250 degrades to 150)!
+    h.switchQuality.mockClear()
+    h.switchQuality
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'bilibili', kind: 'progressive', url: 'app://app/buffer/bili-400-hevc/stream.mp4', label: '哔哩哔哩直播 · 6', channel: '6', requiresProxy: false,
+            quality: '400', videoCodec: 'hevc', bufferGeneration: 3, qualities,
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'bilibili', kind: 'progressive', url: 'app://app/buffer/bili-150/stream.mp4', label: '哔哩哔哩直播 · 6', channel: '6', requiresProxy: false,
+            quality: '150', bufferGeneration: 4, qualities,
+          },
+        },
+      })
+    const pending = session.changeSourceQuality('official', '10000')
+    await vi.advanceTimersByTimeAsync(11_000)
+    await pending
+    expect(h.switchQuality.mock.calls).toEqual([['official', '10000'], ['official', '250']])
+    expect(session.flush().media.official.descriptor).toMatchObject({ sourceQuality: '150', url: 'app://app/buffer/bili-150/stream.mp4' })
+    expect(session.flush().notices[0]).toMatchObject({ kind: 'warn', text: '哔哩哔哩 蓝光 未正常出画，已自动切换为 高清' })
+  })
+})

@@ -272,4 +272,32 @@ describe('the login offer on the intake screen', () => {
     expect(loginBtn.parentElement).toHaveClass('error-action-row')
     expect(screen.queryByRole('button', { name: '查看原始错误' })).toBeNull()
   })
+
+  it('surfaces a warning notice when Huya auto-downgrades after a 403 refusal during initial load', async () => {
+    const note = '虎牙拒绝播放 蓝光10M，已自动切换为 蓝光 8M。请在官网确认该画质的观看权限'
+    vi.spyOn(apiClient, 'resolve').mockResolvedValue({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          platform: 'huya',
+          kind: 'hls',
+          url: 'app://app/buffer/official/index.m3u8',
+          label: '虎牙 123456',
+          channel: '123456',
+          sourceRoom: '123456',
+          requiresProxy: false,
+          quality: '8000',
+          qualities: [{ id: '10000', label: '蓝光10M' }, { id: '8000', label: '蓝光 8M' }],
+          notes: [note],
+        },
+      },
+    })
+    const session = mount()
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://www.huya.com/123456' } })
+    fireEvent.submit(field.closest('form')!)
+    await waitFor(() => expect(session.flush().notices.some(entry => entry.kind === 'warn' && entry.text === note)).toBe(true))
+  })
 })

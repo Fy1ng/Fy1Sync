@@ -353,6 +353,211 @@ describe('extra stream windows', () => {
     expect(invoke).toHaveBeenCalledWith('switchStreamSessionQuality', { id: ID, quality: '0' })
   })
 
+  it('surfaces Huya 403 downgrade notices on initial extra stream load', async () => {
+    const note = '虎牙拒绝播放 4K，已自动切换为 2K。请在官网确认该画质的观看权限'
+    sessions = [view(ID, {
+      stream: {
+        platform: 'huya', url: `/media/${ID}.m3u8`, kind: 'hls', label: '虎牙 123456', channel: '123456', requiresProxy: false,
+        qualities: [{ id: '20000', label: '4K', height: 2160 }, { id: '14000', label: '2K' }],
+        quality: '14000',
+        notes: [note],
+      },
+    })]
+    renderStreams()
+    await flush()
+    expect(screen.getByRole('alert')).toHaveTextContent(note)
+  })
+
+  it('preserves IndependentMedia without reloading on same-generation no-op switch and shows alert without failure overlay on probe error', async () => {
+    sessions = [view(ID, {
+      bufferGeneration: 1,
+      stream: {
+        platform: 'bilibili', url: `/media/${ID}.m3u8`, kind: 'hls', label: '哔哩哔哩直播 · 6', channel: '6', requiresProxy: false,
+        qualities: [{ id: '10000', label: '原画' }, { id: '250', label: '超清' }],
+        quality: '250', bufferGeneration: 1,
+      },
+    })]
+    let call = 0
+    invoke.mockImplementation(async (method: string, args: unknown) => {
+      if (method === 'getStreamSessions') return { ok: true, value: snapshot() }
+      if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null } }
+      if (method === 'switchStreamSessionQuality') {
+        call++
+        if (call === 1) {
+          // Same bufferGeneration no-op downgrade.
+          return {
+            ok: true,
+            value: view(ID, {
+              bufferGeneration: 1,
+              stream: {
+                ...sessions[0]!.stream!,
+                quality: '250', bufferGeneration: 1,
+                notes: ['所选画质不可用，已切换为超清（请检查哔哩哔哩登录状态或该直播间画质限制）'],
+              },
+            }),
+          }
+        }
+        // Probe failure while active buffer remains ready: phase stays ready, error populated.
+        return {
+          ok: true,
+          value: view(ID, {
+            phase: 'ready',
+            bufferGeneration: 1,
+            stream: sessions[0]!.stream!,
+            error: '服务器返回 HTTP 403',
+          }),
+        }
+      }
+      return { ok: false, code: 'unexpected', message: `${method}:${JSON.stringify(args)}` }
+    })
+
+    const { container } = renderStreams()
+    await flush()
+    expect(fakes.created[0]!.load).toHaveBeenCalledTimes(1)
+
+    fireEvent.change(screen.getByLabelText('清晰度'), { target: { value: '10000' } })
+    await flush()
+    expect(screen.getByRole('alert')).toHaveTextContent('所选画质不可用，已切换为超清（请检查哔哩哔哩登录状态或该直播间画质限制）')
+    // Must NOT call load() a second time on same-generation no-op!
+    expect(fakes.created[0]!.load).toHaveBeenCalledTimes(1)
+
+    fireEvent.change(screen.getByLabelText('清晰度'), { target: { value: '10000' } })
+    await flush()
+    expect(screen.getByRole('alert')).toHaveTextContent('服务器返回 HTTP 403')
+    // Must NOT cover healthy playback with a fullscreen failure overlay!
+    expect(container.querySelector('.xs-overlay')).toBeNull()
+    expect(fakes.created[0]!.load).toHaveBeenCalledTimes(1)
+  })
+
+  it('auto-falls back on initial Bilibili HEVC black screen and mounts third-tier fallback with accurate notice on Huya HEVC rollback', async () => {
+    vi.useFakeTimers()
+    try {
+      const qualities = [
+        { id: '14100', label: '2K HDR', videoCodec: 'hevc' as const, hdr: true as const },
+        { id: '0', label: '原画' },
+        { id: '8000', label: '蓝光 8M' },
+      ]
+      sessions = [view(ID, {
+        bufferGeneration: 1,
+        stream: {
+          platform: 'huya', url: `/media/${ID}-14100.m3u8`, kind: 'hls', label: '虎牙 123456', channel: '123456', requiresProxy: false,
+          qualities, quality: '14100', videoCodec: 'hevc', bufferGeneration: 1,
+        },
+      })]
+      invoke.mockImplementation(async (method: string, args: unknown) => {
+        if (method === 'getStreamSessions') return { ok: true, value: snapshot() }
+        if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null } }
+        if (method === 'switchStreamSessionQuality') {
+          // Requested 0, backend downgraded to third tier 8000.
+          const next = view(ID, {
+            bufferGeneration: 2,
+            stream: {
+              ...sessions[0]!.stream!,
+              url: `/media/${ID}-8000.m3u8`,
+              quality: '8000',
+              videoCodec: undefined,
+              bufferGeneration: 2,
+            },
+          })
+          sessions = [next]
+          return { ok: true, value: next }
+        }
+        return { ok: false, code: 'unexpected', message: `${method}:${JSON.stringify(args)}` }
+      })
+
+      // Ensure the fake video has readyState < 2 before initial HEVC attachment runs waitForHevcPicture.
+      const unready = vi.spyOn(HTMLMediaElement.prototype, 'readyState', 'get').mockReturnValue(1)
+      renderStreams()
+      try {
+        await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_500) })
+      } finally {
+        unready.mockRestore()
+      }
+
+      expect(invoke).toHaveBeenCalledWith('switchStreamSessionQuality', { id: ID, quality: '0' })
+      expect(fakes.created[0]!.load).toHaveBeenLastCalledWith(expect.objectContaining({
+        url: `/media/${ID}-8000.m3u8`,
+        sourceQuality: '8000',
+      }))
+      expect(screen.getByRole('alert')).toHaveTextContent('虎牙 2K HDR 未正常出画，已自动切换为 蓝光 8M')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('verifies HEVC first frame and restores previous tier when Bilibili manual switch is downgraded to another HEVC tier', async () => {
+    vi.useFakeTimers()
+    try {
+      const qualities = [
+        { id: '10000', label: '原画' },
+        { id: '400', label: '蓝光', videoCodec: 'hevc' as const },
+        { id: '250', label: '超清' },
+      ]
+      sessions = [view(ID, {
+        bufferGeneration: 1,
+        stream: {
+          platform: 'bilibili', url: `/media/${ID}-250.m3u8`, kind: 'hls', label: '哔哩哔哩直播 · 6', channel: '6', requiresProxy: false,
+          qualities, quality: '250', bufferGeneration: 1,
+        },
+      })]
+      invoke.mockImplementation(async (method: string, args: unknown) => {
+        if (method === 'getStreamSessions') return { ok: true, value: snapshot() }
+        if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null } }
+        if (method === 'switchStreamSessionQuality') {
+          const requested = (args as { quality: string }).quality
+          if (requested === '10000') {
+            // Backend downgrades 10000 -> 400/HEVC (actual !== requested).
+            const next = view(ID, {
+              bufferGeneration: 2,
+              stream: {
+                ...sessions[0]!.stream!,
+                url: `/media/${ID}-400-hevc.m3u8`,
+                quality: '400',
+                videoCodec: 'hevc',
+                bufferGeneration: 2,
+              },
+            })
+            sessions = [next]
+            return { ok: true, value: next }
+          }
+          const restored = view(ID, {
+            bufferGeneration: 3,
+            stream: {
+              ...sessions[0]!.stream!,
+              url: `/media/${ID}-250-restored.m3u8`,
+              quality: '250',
+              videoCodec: undefined,
+              bufferGeneration: 3,
+            },
+          })
+          sessions = [restored]
+          return { ok: true, value: restored }
+        }
+        return { ok: false, code: 'unexpected', message: `${method}:${JSON.stringify(args)}` }
+      })
+
+      renderStreams()
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      const video = fakes.created[0]!.video
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+
+      fireEvent.change(screen.getByLabelText('清晰度'), { target: { value: '10000' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_500) })
+
+      expect(invoke).toHaveBeenCalledWith('switchStreamSessionQuality', { id: ID, quality: '10000' })
+      expect(invoke).toHaveBeenCalledWith('switchStreamSessionQuality', { id: ID, quality: '250' })
+      expect(fakes.created[0]!.load).toHaveBeenLastCalledWith(expect.objectContaining({
+        url: `/media/${ID}-250-restored.m3u8`,
+        sourceQuality: '250',
+      }))
+      expect(screen.getByRole('alert')).toHaveTextContent('哔哩哔哩 蓝光 未正常出画，已恢复原清晰度')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('starts muted and unmutes from its own button', async () => {
     renderStreams()
     await flush()

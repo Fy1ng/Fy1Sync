@@ -5,7 +5,7 @@ import { Readable } from 'node:stream'
 import { isStreamId, type StreamId } from './streamIdentity'
 
 export type BufferRole = StreamId
-interface ActiveRole { generation: string; directory: string; verified?: Promise<{ sessionRoot: string; directory: string } | null> }
+interface ActiveRole { generation: string; roleDir: string; directory: string; verified?: Promise<{ sessionRoot: string; directory: string } | null> }
 const TOKEN = /^[a-zA-Z0-9_-]{1,128}$/
 const FILE = /^(?:index\.m3u8|segment_\d+_\d{9}\.(?:ts|m4s)|init_\d+\.mp4)$/
 
@@ -16,8 +16,13 @@ export class BufferRoute {
     if (!TOKEN.test(sessionId)) throw new Error('invalid buffer session')
   }
   activate(role: BufferRole, generation: string, directory: string): string {
-    if (!isStreamId(role) || !TOKEN.test(generation) || path.resolve(directory) !== path.resolve(this.sessionRoot, role)) throw new Error('invalid buffer directory')
-    this.roles.set(role, { generation, directory: path.resolve(directory) })
+    const roleDir = path.resolve(this.sessionRoot, role)
+    const resolved = path.resolve(directory)
+    const nested = path.dirname(resolved) === roleDir && TOKEN.test(path.basename(resolved))
+    if (!isStreamId(role) || !TOKEN.test(generation) || (resolved !== roleDir && !nested)) {
+      throw new Error('invalid buffer directory')
+    }
+    this.roles.set(role, { generation, roleDir, directory: resolved })
     return `app://app/buffer/${this.sessionId}/${role}/${generation}/index.m3u8`
   }
   deactivate(role: BufferRole): void { this.roles.delete(role) }
@@ -25,17 +30,23 @@ export class BufferRoute {
 
   private verifyBase(active: ActiveRole): Promise<{ sessionRoot: string; directory: string } | null> {
     const resolvedSession = path.resolve(this.sessionRoot)
+    const nested = active.directory !== active.roleDir
     active.verified ??= Promise.all([
       lstat(resolvedSession), realpath(resolvedSession), realpath(path.dirname(resolvedSession)),
-      lstat(active.directory), realpath(active.directory),
-    ]).then(([sessionInfo, sessionRoot, parent, dirInfo, directory]) => {
-      // A system parent may have an alias (macOS /var), but the session and role must be real directories.
+      lstat(active.roleDir), realpath(active.roleDir),
+      ...(nested ? [lstat(active.directory), realpath(active.directory)] as const : []),
+    ]).then(([sessionInfo, sessionRoot, parent, roleInfo, roleDir, nestedInfo, nestedDir]) => {
+      // A system parent may have an alias (macOS /var), but the session, role and generation must be real directories.
       if (!sessionInfo.isDirectory() || sessionInfo.isSymbolicLink()
         || path.relative(path.join(parent, path.basename(resolvedSession)), sessionRoot) !== '') return null
-      if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink()
-        || path.relative(path.join(sessionRoot, path.basename(active.directory)), directory) !== ''
-        || !inside(sessionRoot, directory)) return null
-      return { sessionRoot, directory }
+      if (!roleInfo.isDirectory() || roleInfo.isSymbolicLink()
+        || path.relative(path.join(sessionRoot, path.basename(active.roleDir)), roleDir) !== ''
+        || !inside(sessionRoot, roleDir)) return null
+      if (!nested) return { sessionRoot, directory: roleDir }
+      if (!nestedInfo || !nestedDir || !nestedInfo.isDirectory() || nestedInfo.isSymbolicLink()
+        || path.relative(path.join(roleDir, path.basename(active.directory)), nestedDir) !== ''
+        || !inside(roleDir, nestedDir)) return null
+      return { sessionRoot, directory: nestedDir }
     }).catch(() => { active.verified = undefined; return null })
     return active.verified
   }

@@ -30,6 +30,12 @@ export type MediaDescriptor = {
   /** Resolver quality choices restart acquisition; they are not hls.js ABR levels. */
   sourceQualities?: SourceQualityOption[]
   sourceQuality?: string
+  /** Actual video codec of the attached rendition when it requires HEVC verification. */
+  videoCodec?: 'hevc'
+  /** Actual audio codec when the attached rendition carries Dolby E-AC-3 audio. */
+  audioCodec?: 'eac3'
+  /** Local buffer generation of the attached stream; unchanged on buffer-preserving no-ops. */
+  bufferGeneration?: number
   /** Confirmed room of this video, independent of the danmaku subscription. */
   sourceRoom?: string
   sourceChannel?: string

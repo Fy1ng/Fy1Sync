@@ -368,6 +368,9 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         input: webRoom ? `https://live.douyin.com/${webRoom}` : input.trim(),
         sourceQualities: stream.qualities,
         sourceQuality: stream.quality,
+        videoCodec: stream.videoCodec,
+        audioCodec: stream.audioCodec,
+        bufferGeneration: stream.bufferGeneration,
         sourceRoom: stream.sourceRoom ?? stream.danmakuRoom,
         sourceChannel: stream.channel,
         danmakuRoom: stream.danmakuRoom,
@@ -380,6 +383,9 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       await loading
       // Removal and a newer source both invalidate any room that accompanied this load.
       if (!await finishAttachment(role, generation, request) || generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
+      if ((stream.platform === 'huya' || stream.platform === 'bilibili') && stream.notes?.length && session.snapshot.media[role].status !== 'error') {
+        session.notice('warn', stream.notes.at(-1)!)
+      }
       return true
     } catch (error) {
       if (generation === session.sourceRevision(role) && loads.current[role] === request) {

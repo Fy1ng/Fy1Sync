@@ -13,6 +13,10 @@ export interface StreamSessionView {
   id: StreamId
   input: string
   phase: 'opening' | 'ready' | 'failed'
+  /** True while a quality switch is probing in the background over an active stream. */
+  switching?: boolean
+  /** Monotonic buffer generation; only changes when a new playback buffer is published. */
+  bufferGeneration?: number
   stream: ResolvedStream | null
   buffer: BufferState | null
   error: string | null
@@ -25,7 +29,7 @@ export class StreamSessionError extends Error {
       'stream-not-found': '直播会话不存在', 'stream-cancelled': '直播会话已关闭', disposed: '直播会话服务已关闭' }[code])
   }
 }
-type Runtime = { view: StreamSessionView; revision: number }
+type Runtime = { view: StreamSessionView; revision: number; fallbackBufferGen: number }
 type AcquisitionPort = Pick<Acquisition, 'resolve' | 'switchQuality' | 'restart' | 'stop' | 'subscribe' | 'describe'>
 
 /** Extra streams share acquisition and capability routes, not synchronization state. */
@@ -41,6 +45,13 @@ export class StreamSessions {
       const session = this.sessions.get(state.role)
       if (!session) return
       session.view.buffer = { ...state }
+      if (session.view.phase === 'ready' && state.url && session.view.stream && state.url !== session.view.stream.url) {
+        const described = acquisition.describe(state.role)
+        if (described) {
+          session.view.stream = structuredClone(described)
+          session.view.bufferGeneration = described.bufferGeneration ?? ++session.fallbackBufferGen
+        }
+      }
       this.publish()
     })
   }
@@ -60,7 +71,7 @@ export class StreamSessions {
     if (limit > 0 && this.sessions.size >= limit) throw new StreamSessionError('stream-limit')
     const id = this.id()
     if (!isExtraStreamId(id) || this.sessions.has(id)) throw new StreamSessionError('invalid-arguments')
-    const runtime: Runtime = { revision: 0, view: { id, input: displayMediaInput(input.input), phase: 'opening', stream: null, buffer: null, error: null } }
+    const runtime: Runtime = { revision: 0, fallbackBufferGen: 0, view: { id, input: displayMediaInput(input.input), phase: 'opening', stream: null, buffer: null, error: null } }
     this.sessions.set(id, runtime)
     this.publish()
     return this.acquire(runtime, () => input.direct
@@ -70,7 +81,7 @@ export class StreamSessions {
   async switchQuality(id: StreamId, quality: string): Promise<StreamSessionView> {
     this.alive()
     if (typeof quality !== 'string' || !quality || quality.length > 128) throw new StreamSessionError('invalid-arguments')
-    return this.acquire(this.require(id), () => this.acquisition.switchQuality(id, quality))
+    return this.acquire(this.require(id), () => this.acquisition.switchQuality(id, quality), { preserveActive: true })
   }
   async restart(id: StreamId): Promise<StreamSessionView> {
     this.alive()
@@ -107,9 +118,15 @@ export class StreamSessions {
     this.listeners.clear()
     await Promise.all(ids.map(id => this.acquisition.stop(id)))
   }
-  private async acquire(runtime: Runtime, operation: () => Promise<ResolveResult>): Promise<StreamSessionView> {
+  private async acquire(runtime: Runtime, operation: () => Promise<ResolveResult>, options: { preserveActive?: boolean } = {}): Promise<StreamSessionView> {
+    const preserveActive = Boolean(options.preserveActive && runtime.view.phase === 'ready' && runtime.view.stream)
     const revision = ++runtime.revision
-    runtime.view.phase = 'opening'
+    if (preserveActive) {
+      runtime.view.switching = true
+    } else {
+      runtime.view.phase = 'opening'
+      delete runtime.view.switching
+    }
     runtime.view.error = null
     delete runtime.view.errorDetail
     this.publish()
@@ -120,8 +137,34 @@ export class StreamSessions {
       result = sanitizedFailure({ ok: false, failure: { code: 'upstream-error', stage: failure.stage, reason: failure.code, message: failure.message, detail: failure.detail } })
     }
     if (this.disposed || this.sessions.get(runtime.view.id) !== runtime || runtime.revision !== revision) throw new StreamSessionError('stream-cancelled')
-    if (result.ok) { runtime.view.stream = structuredClone(result.stream); runtime.view.phase = 'ready' }
-    else { runtime.view.phase = 'failed'; runtime.view.error = result.failure.message; runtime.view.errorDetail = result.failure.detail }
+    delete runtime.view.switching
+    if (result.ok) {
+      const previous = runtime.view.stream
+      const next = structuredClone(result.stream)
+      const sameBuffer = preserveActive && previous !== null && (
+        next.bufferGeneration !== undefined && runtime.view.bufferGeneration !== undefined
+          ? next.bufferGeneration === runtime.view.bufferGeneration && next.url === previous.url
+          : next.url === previous.url && next.kind === previous.kind && next.quality === previous.quality
+      )
+      runtime.view.stream = next
+      runtime.view.phase = 'ready'
+      if (!sameBuffer) {
+        runtime.view.bufferGeneration = next.bufferGeneration ?? ++runtime.fallbackBufferGen
+      }
+    } else {
+      const live = preserveActive ? this.acquisition.describe(runtime.view.id) : null
+      if (preserveActive && live) {
+        // Keep the active healthy stream playing; surface switch probe failure as an alert only.
+        runtime.view.stream = structuredClone(live)
+        runtime.view.phase = 'ready'
+        runtime.view.error = result.failure.message
+        runtime.view.errorDetail = result.failure.detail
+      } else {
+        runtime.view.phase = 'failed'
+        runtime.view.error = result.failure.message
+        runtime.view.errorDetail = result.failure.detail
+      }
+    }
     this.publish()
     return structuredClone(runtime.view)
   }

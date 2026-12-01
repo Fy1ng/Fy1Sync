@@ -14,7 +14,14 @@ import { apiClient } from '../../app/apiClient'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../../core/commercialBreak'
 import type { PlaybackSeekResult } from '../../media/playbackControls'
 import { readTimebase } from '../../media/timebase'
-import { sourceQualityUnavailable, waitForHevcPicture } from '../../media/quality'
+import {
+  isHevcRendition,
+  MAX_HEVC_RECOVERY_ATTEMPTS,
+  pickHevcFallbackQuality,
+  qualityDisplayLabel,
+  sourceQualityUnavailable,
+  waitForHevcPicture,
+} from '../../media/quality'
 import type { PipState } from '../../../electron/pipManager'
 import type { StreamSessionView } from '../../../electron/streamSessions'
 import type { StageInsets } from '../../ui/floatingWindow'
@@ -40,6 +47,7 @@ export function streamTitle(view: StreamSessionView): { platform: string | null;
 
 function statusOf(view: StreamSessionView, playbackFailed: boolean, commercialBreak: boolean): { tone: 'wait' | 'ok' | 'bad'; text: string } {
   if (view.phase === 'opening') return { tone: 'wait', text: '载入中' }
+  if (view.switching) return { tone: 'wait', text: '切换中' }
   if (view.phase === 'failed') return { tone: 'bad', text: '载入失败' }
   if (playbackFailed) return { tone: 'bad', text: '播放失败' }
   const buffer = view.buffer?.state
@@ -87,7 +95,13 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const idRef = useRef(id)
   idRef.current = id
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const attemptedHuyaQuality = useRef<{ requested: string; previous: string } | null>(null)
+  const hevcVerifiedKey = useRef<string | null>(null)
+  const hevcRecovery = useRef<{
+    failedIds: Set<string>
+    attempts: number
+    previousQuality?: string
+    firstFailedLabel?: string
+  } | null>(null)
   const [draft, setDraft] = useState<Rect | null>(null)
   const [muted, setMuted] = useState(true)
   const [volume, setVolume] = useState(1)
@@ -135,14 +149,23 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     }
   }, [id, registry])
 
-  // Attach the controlled source whenever the backend hands over a new one.
+  // Attach the controlled source whenever the backend hands over a new buffer generation.
   const stream = view.stream
+  const latestStreamNote = (stream?.platform === 'huya' || stream?.platform === 'bilibili') ? stream.notes?.at(-1) : undefined
+  useEffect(() => {
+    if (latestStreamNote) setProblem(latestStreamNote)
+  }, [stream?.url, stream?.quality, view.bufferGeneration, latestStreamNote])
+  useEffect(() => {
+    if (view.phase === 'ready' && view.error) {
+      setProblem(displayError(view.errorDetail ?? { message: view.error }, view.error))
+    }
+  }, [view.phase, view.error, view.errorDetail])
   useEffect(() => {
     const entry = registry.acquire(id)
     if (!entry) return
     const arrived = view.phase === 'ready' && entry.lastPhase !== 'ready'
     entry.lastPhase = view.phase
-    if (arrived) entry.readyCount += 1
+    if (arrived && view.bufferGeneration === undefined) entry.readyCount += 1
     if (view.phase !== 'ready') return
     let live = true
     const controller = new AbortController()
@@ -154,8 +177,14 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
         if (!result.ok || !result.value) { setPlaybackError(displayError(result, result.ok ? '播放来源尚未就绪' : undefined)); setPlaybackFailed(true); return }
         source = result.value
       }
-      const key = `${entry.readyCount}|${source.kind}|${source.url}|${source.quality ?? ''}`
-      if (entry.loadedKey === key) return
+      const generation = view.bufferGeneration ?? source.bufferGeneration
+      const key = generation !== undefined
+        ? `gen:${generation}|${source.kind}|${source.url}`
+        : `${entry.readyCount}|${source.kind}|${source.url}|${source.quality ?? ''}`
+      if (entry.loadedKey === key) {
+        if (live) setAttached(true)
+        return
+      }
       entry.loadedKey = key
       setPlaybackFailed(false)
       setPlaybackError(null)
@@ -171,24 +200,92 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       void video.play().catch(caught => {
         if (live && entry.loadedKey === key) { setPlaybackFailed(true); setPlaybackError(displayError(caught, '播放失败，请稍后重试')) }
       })
-      const attempt = attemptedHuyaQuality.current
-      if (source.platform === 'huya' && attempt && source.quality === attempt.requested) {
-        const option = source.qualities?.find(item => item.id === attempt.requested)
-        if (!option) return
-        const picture = await waitForHevcPicture(video, option, controller.signal)
-        if (!live || entry.loadedKey !== key || attemptedHuyaQuality.current !== attempt) return
-        attemptedHuyaQuality.current = null
-        if (picture) return
-        void run(() => apiClient.feature('switchStreamSessionQuality', { id, quality: attempt.previous }), (updated) => {
-          onView(updated)
-          setProblem(updated.stream?.quality === attempt.previous ? `虎牙 ${option.label} 未正常出画，已恢复原清晰度` : '虎牙所选画质未正常出画，请切换清晰度或重试')
-        })
-      }
     }
     void attach().catch(caught => { if (live) { setPlaybackFailed(true); setPlaybackError(displayError(caught, '播放来源载入失败')) } })
     return () => { live = false; controller.abort() }
     // The view object changes with every buffer report; only these fields mean a new source.
-  }, [id, registry, view.phase, stream?.url, stream?.kind, stream?.quality])
+  }, [id, registry, view.phase, view.bufferGeneration, stream?.url, stream?.kind, stream?.quality, stream?.bufferGeneration])
+
+  // Independently verify decoded video frames for any active HEVC rendition (initial auto-load,
+  // manual switch, downgraded HEVC tier, or HEVC rollback) so StrictMode cleanups cannot skip it.
+  useEffect(() => {
+    if (!attached || view.phase !== 'ready' || !stream) return
+    const entry = registry.peek(id)
+    if (!entry || !entry.loadedKey) return
+    const key = entry.loadedKey
+    const isHevc = (stream.platform === 'huya' || stream.platform === 'bilibili')
+      && isHevcRendition(stream.videoCodec, stream.quality, stream.qualities)
+    if (!isHevc) {
+      hevcRecovery.current = null
+      return
+    }
+    if (hevcVerifiedKey.current === key) return
+    let live = true
+    const controller = new AbortController()
+    const verify = async (): Promise<void> => {
+      const platformLabel = stream.platform === 'huya' ? '虎牙' : '哔哩哔哩'
+      const option = stream.qualities?.find(item => item.id === stream.quality)
+        ?? { id: stream.quality ?? '', label: qualityDisplayLabel(stream.qualities, stream.quality), videoCodec: 'hevc' as const }
+      const recovery = hevcRecovery.current ?? { failedIds: new Set<string>(), attempts: 0 }
+      if (recovery.attempts >= MAX_HEVC_RECOVERY_ATTEMPTS) {
+        hevcVerifiedKey.current = key
+        hevcRecovery.current = null
+        setProblem(`${platformLabel}所选画质未正常出画，请切换清晰度或重试`)
+        return
+      }
+      const picture = await waitForHevcPicture(entry.media.video, option, controller.signal)
+      if (!live || entry.loadedKey !== key) return
+      hevcVerifiedKey.current = key
+      if (picture) {
+        hevcRecovery.current = null
+        return
+      }
+      if (stream.quality) recovery.failedIds.add(stream.quality)
+      recovery.firstFailedLabel ??= option.label
+      let activeQualities = stream.qualities ?? []
+      let switched = false
+      while (recovery.attempts < MAX_HEVC_RECOVERY_ATTEMPTS) {
+        const preferred = recovery.attempts === 0 ? recovery.previousQuality : undefined
+        const nextTarget = pickHevcFallbackQuality(activeQualities, recovery.failedIds, preferred)
+        if (!nextTarget) break
+        recovery.attempts += 1
+        hevcRecovery.current = recovery
+        const result = await apiClient.feature('switchStreamSessionQuality', { id, quality: nextTarget })
+        if (!live || entry.loadedKey !== key) return
+        if (!result.ok) {
+          if (result.code === 'stream-not-found') { onClosed(id); return }
+          recovery.failedIds.add(nextTarget)
+          continue
+        }
+        const updated = result.value
+        onView(updated)
+        const nextStream = updated.stream
+        if (nextStream?.qualities?.length) activeQualities = nextStream.qualities
+        if (nextStream && nextStream.quality !== nextTarget) recovery.failedIds.add(nextTarget)
+        if (nextStream && nextStream.quality && recovery.failedIds.has(nextStream.quality) && nextStream.url === stream.url) {
+          recovery.failedIds.add(nextTarget)
+          continue
+        }
+        if (updated.phase === 'ready' && nextStream) {
+          const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
+          setProblem(
+            nextStream.quality && nextStream.quality === recovery.previousQuality
+              ? `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已恢复原清晰度`
+              : `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已自动切换为 ${actualLabel}`,
+          )
+          switched = true
+          break
+        }
+        recovery.failedIds.add(nextTarget)
+      }
+      if (!switched) {
+        hevcRecovery.current = null
+        setProblem(`${platformLabel}所选画质未正常出画，请切换清晰度或重试`)
+      }
+    }
+    void verify()
+    return () => { live = false; controller.abort() }
+  }, [id, registry, attached, view.phase, view.bufferGeneration, stream?.platform, stream?.url, stream?.quality, stream?.videoCodec, stream?.bufferGeneration])
 
   useEffect(() => () => { if (noticeTimer.current) clearTimeout(noticeTimer.current) }, [])
 
@@ -227,15 +324,19 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   }
 
   const run = async <T,>(operation: () => Promise<{ ok: true; value: T } | { ok: false; code: string; message: string }>,
-    done: (value: T) => void): Promise<void> => {
+    done: (value: T) => void, onFail?: () => void): Promise<void> => {
     setProblem(null)
     setBusy(true)
     try {
       const result = await operation()
       if (result.ok) done(result.value)
-      else if (result.code === 'stream-not-found') onClosed(id)
-      else setProblem(result)
+      else {
+        onFail?.()
+        if (result.code === 'stream-not-found') onClosed(id)
+        else setProblem(result)
+      }
     } catch (caught) {
+      onFail?.()
       setProblem(displayError(caught, '同屏操作失败'))
     } finally {
       setBusy(false)
@@ -245,18 +346,33 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const changeQuality = (quality: string): void => {
     const target = (stream?.qualities ?? []).find((option) => option.id === quality)
     if (!target || quality === stream?.quality || sourceQualityUnavailable(target, signedIn, stream?.quality)) return
-    const attempt = stream?.platform === 'huya' && stream.quality && target.videoCodec === 'hevc'
-      ? { requested: quality, previous: stream.quality } : null
-    attemptedHuyaQuality.current = attempt
+    const previousQuality = stream?.quality
+    const nextRecovery = (stream?.platform === 'huya' || stream?.platform === 'bilibili') && previousQuality
+      ? { failedIds: new Set<string>(), attempts: 0, previousQuality }
+      : null
+    hevcRecovery.current = nextRecovery
     void run(() => apiClient.feature('switchStreamSessionQuality', { id, quality }), (updated) => {
       onView(updated)
       const selected = updated.stream
-      if (attemptedHuyaQuality.current === attempt && selected?.quality !== quality) attemptedHuyaQuality.current = null
-      if (selected?.platform === 'huya' && selected.quality !== quality && selected.notes?.length) setProblem(selected.notes.at(-1))
+      if (updated.phase === 'ready' && updated.error) {
+        if (hevcRecovery.current === nextRecovery) hevcRecovery.current = null
+        setProblem(displayError(updated.errorDetail ?? { message: updated.error }, updated.error))
+        return
+      }
+      const resolvedHevc = selected ? isHevcRendition(selected.videoCodec, selected.quality, selected.qualities) : false
+      if (hevcRecovery.current === nextRecovery && !resolvedHevc) hevcRecovery.current = null
+      if (selected && selected.quality !== quality) {
+        const note = selected.notes?.at(-1)?.trim()
+        const actualLabel = qualityDisplayLabel(selected.qualities, selected.quality)
+        setProblem(note || (selected.quality ? `所选画质不可用，已切换为${actualLabel}` : '所选画质不可用，已保持当前清晰度'))
+      }
+    }, () => {
+      if (hevcRecovery.current === nextRecovery) hevcRecovery.current = null
     })
   }
   const restart = (): void => {
-    attemptedHuyaQuality.current = null
+    hevcRecovery.current = null
+    hevcVerifiedKey.current = null
     const entry = media()
     if (entry) entry.loadedKey = null
     void run(() => apiClient.feature('restartStreamSession', { id }), onView)
@@ -485,7 +601,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
           style={{ '--fill': `${Math.round((muted ? 0 : volume) * 100)}%` } as React.CSSProperties}
           onChange={(event) => changeVolume(Number(event.target.value))} aria-label="音量" />
         {qualities.length > 1 && (
-          <select className="xs-quality" value={stream?.quality ?? ''} disabled={busy || view.phase === 'opening'}
+          <select className="xs-quality" value={stream?.quality ?? ''} disabled={busy || view.phase === 'opening' || Boolean(view.switching)}
             onChange={(event) => changeQuality(event.target.value)} aria-label="清晰度">
             {!stream?.quality && <option value="" disabled>清晰度</option>}
             {qualities.map((option) => {

@@ -9,6 +9,8 @@
 
 import type { QualityOption as SourceQualityOption } from '../../server/platforms/types'
 
+export const MAX_HEVC_RECOVERY_ATTEMPTS = 3
+
 export function sourceQualityUnavailable(option: SourceQualityOption, signedIn: boolean, current?: string): string | undefined {
   if (option.id === current) return undefined
   if (option.requiresLogin && !signedIn) return '需登录'
@@ -16,7 +18,52 @@ export function sourceQualityUnavailable(option: SourceQualityOption, signedIn: 
     const codec = option.hdr ? 'hvc1.2.4.L150.B0' : 'hvc1.1.6.L120.90'
     if (!globalThis.MediaSource?.isTypeSupported?.(`video/mp4; codecs="${codec}"`)) return '设备不支持 HEVC'
   }
+  if (option.audioCodec === 'eac3'
+    && typeof globalThis.MediaSource?.isTypeSupported === 'function'
+    && !globalThis.MediaSource.isTypeSupported('audio/mp4; codecs="ec-3"')) {
+    return '设备不支持杜比音频'
+  }
   return undefined
+}
+
+export function isHevcRendition(
+  videoCodec: 'hevc' | undefined,
+  qualityId: string | undefined,
+  qualities: readonly SourceQualityOption[] | undefined,
+): boolean {
+  if (videoCodec === 'hevc') return true
+  if (!qualityId || !qualities) return false
+  return qualities.find(option => option.id === qualityId)?.videoCodec === 'hevc'
+}
+
+export function qualityDisplayLabel(
+  qualities: readonly SourceQualityOption[] | undefined,
+  qualityId: string | undefined,
+  fallback?: string,
+): string {
+  if (qualityId) {
+    const matched = qualities?.find(option => option.id === qualityId)?.label
+    if (matched) return matched
+  }
+  return fallback ?? (qualityId === '0' ? '原画' : qualityId ?? '所选画质')
+}
+
+export function pickHevcFallbackQuality(
+  qualities: readonly SourceQualityOption[] | undefined,
+  excludedIds: ReadonlySet<string>,
+  preferredId?: string,
+): string | null {
+  const list = qualities ?? []
+  if (preferredId && !excludedIds.has(preferredId) && list.some(option => option.id === preferredId)) {
+    return preferredId
+  }
+  const eligible = list.filter(option => !excludedIds.has(option.id) && !option.requiresLogin)
+  const pick = eligible.find(option => !option.videoCodec && !option.vip && (option.height ?? 0) < 2160 && option.audioCodec !== 'eac3')
+    ?? eligible.find(option => !option.videoCodec && option.audioCodec !== 'eac3')
+    ?? eligible.find(option => !option.videoCodec)
+    ?? eligible.find(option => option.videoCodec === 'hevc' && !option.hdr && !option.vip && (option.height ?? 0) < 2160)
+    ?? eligible[0]
+  return pick?.id ?? null
 }
 
 /** Wait for actual decoded data before accepting a buffered HEVC quality switch. */

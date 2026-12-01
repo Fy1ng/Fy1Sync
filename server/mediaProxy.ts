@@ -4,7 +4,7 @@ import { mediaRequestPolicy, type ProxyConfig } from './config'
 import { mediaChild, mediaEntry, type MediaAccess, type MediaAccessScope } from './mediaAccess'
 import { rewritePlaylist, shouldRewrite } from './hlsRewrite'
 import type { NetworkContext } from './networkPolicy'
-import { classifyNetworkFailure, StreamFailureError, type StreamFailure } from './networkFailure'
+import { classifyNetworkFailure, httpFailure, StreamFailureError, type StreamFailure } from './networkFailure'
 import { hasSensitiveHeaders, PinnedDispatcherPool, ProxyError, safeFetch, type Resolver } from './safeFetch'
 import { mediaUrlCredentials, withoutSourceCredentials } from './mediaCredentials'
 
@@ -247,7 +247,7 @@ export class MediaRegistry {
           throw new ProxyError('upstream-failed', '媒体服务器未返回完整的 HLS 播放列表', 502)
         }
       }
-      if (!upstream.ok) notifyFailure({ status: upstream.status })
+      if (!upstream.ok) notifyFailure(new StreamFailureError(httpFailure(upstream.status, undefined, 'media')))
       const outgoing = new Headers({ 'cache-control': 'no-store' })
       for (const name of RESPONSE_HEADERS) {
         const value = upstream.headers.get(name)

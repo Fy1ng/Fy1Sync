@@ -5,38 +5,84 @@ import { mediaRequestPolicy, type ProxyConfig } from '../server/config'
 import type { MediaAccess } from '../server/mediaAccess'
 import { probeMediaKind } from '../server/mediaProbe'
 import { inspectDirectHlsStream } from '../server/platforms/directHls'
-import { detectPlatform, resolveStream, type PlatformKind, type ResolveResult, type ResolvedStream } from '../server/platforms'
+import { detectPlatform, resolveStream, type PlatformKind, type QualityOption, type ResolveResult, type ResolvedStream } from '../server/platforms'
+import { orderHuyaFallbackQualities } from '../server/platforms/huya'
 import type { DirectStreamOptions } from '../src/core/directStream'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
 import { networkContext, type NetworkContext } from '../server/networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, type StreamFailure } from '../server/networkFailure'
 import { isStreamId, type StreamId } from './streamIdentity'
-import type { BufferInput, BufferManager, BufferState } from './bufferManager'
+import type { BufferInput, BufferManager, BufferState, StagedBuffer } from './bufferManager'
 import type { LoginManager } from './login'
 import type { YtDlpDiagnostic } from './ytdlp'
 import type { AcquisitionDiagnosticRecorder, DiagnosticAttemptSink } from './diagnosticContracts'
 import { diagnosticCode } from './diagnosticSanitizer'
 
-type Selection = { input: string; platform?: PlatformKind; quality?: string; preferAdaptive?: boolean; direct?: DirectStreamOptions; stream: ResolvedStream; readBytes?: () => number; mediaRevision?: number; mediaRelease?: () => void }
+type Selection = {
+  input: string
+  platform?: PlatformKind
+  quality?: string
+  preferAdaptive?: boolean
+  direct?: DirectStreamOptions
+  stream: ResolvedStream
+  readBytes?: () => number
+  mediaRevision?: number
+  mediaRelease?: () => void
+}
+
+type ActiveSlot = {
+  generation: number
+  bufferGeneration: number
+  bufferRouteGeneration?: string
+  selection: Selection
+  publicStream: ResolvedStream
+  request?: AbortController
+}
+
+type PendingAttempt = {
+  generation: number
+  selection?: Selection
+  request?: AbortController
+  cancelWait?: () => void
+  discard?: () => Promise<void>
+}
+
+type FallbackBudget = { remaining: number }
+
+type ResolveOptions = {
+  preserveActive?: boolean
+  preserveOnNoopSwitch?: boolean
+  allowHuyaAuthFallback?: boolean
+  excludedHuyaQualities?: Set<string>
+  huyaFallbackBudget?: FallbackBudget
+  deniedHuyaLabel?: string
+  allowBilibiliCodecFallback?: boolean
+  disableDolby?: boolean
+  excludeFormats?: Set<'fmp4' | 'ts' | 'flv'>
+}
+
+const MAX_HUYA_AUTH_FALLBACKS = 5
+const MAX_HUYA_PRE_SEGMENT_CDNS = 3
+const MAX_BILIBILI_CODEC_FALLBACKS = 4
 
 /** Only main-produced, checked inputs can reach the buffer's ffmpeg spawner. */
 export class Acquisition implements AcquisitionService {
-  private readonly selections = new Map<StreamId, Selection>()
-  private readonly generations = new Map<StreamId, number>()
-  private readonly activeGenerations = new Map<StreamId, number>()
-  private readonly publicStreams = new Map<StreamId, ResolvedStream>()
-  private readonly pendingReady = new Map<StreamId, () => void>()
-  private readonly requests = new Map<StreamId, AbortController>()
+  private readonly activeSlots = new Map<StreamId, ActiveSlot>()
+  private readonly latestGenerations = new Map<StreamId, number>()
+  private readonly pendingAttempts = new Map<StreamId, PendingAttempt>()
+  private readonly uncommittedDirectOwners = new Map<StreamId, number>()
   private generationSequence = 0
+  private bufferGenerationSequence = 0
   private disposed = false
+
   constructor(private readonly deps: {
-    buffer: Pick<BufferManager, 'start' | 'stop' | 'subscribe'>
+    buffer: Pick<BufferManager, 'start' | 'stop' | 'subscribe'> & Partial<Pick<BufferManager, 'stage'>>
     logins: Pick<LoginManager, 'login' | 'loginStatus' | 'logout' | 'cookieHeader'> & { twitchAuthorization?: (requestUrl?: string) => Promise<string> }
     runYtDlp: (url: string, adaptive?: boolean, network?: NetworkContext, diagnostic?: (event: YtDlpDiagnostic) => void) => Promise<unknown>
     diagnostics?: AcquisitionDiagnosticRecorder
     proxy: ProxyConfig
     network?: (platform: PlatformKind | null) => NetworkContext
-    mediaInput?: (url: string, headers: Record<string,string> | undefined, network: NetworkContext, access?: MediaAccess) => Promise<{url:string;proxyUrl:string;readFailure?:()=>StreamFailure|undefined;readBytes?:()=>number;readCommercialBreak?:()=>boolean;release?:()=>void}>
+    mediaInput?: (url: string, headers: Record<string, string> | undefined, network: NetworkContext, access?: MediaAccess) => Promise<{ url: string; proxyUrl: string; readFailure?: () => StreamFailure | undefined; readBytes?: () => number; readCommercialBreak?: () => boolean; release?: () => void }>
     fetchImpl?: typeof fetch
     resolveDouyuRoom?: ResolveDouyuRoom
     dns?: Resolver
@@ -47,7 +93,7 @@ export class Acquisition implements AcquisitionService {
   async resolve(input: string, platform: PlatformKind | undefined, role: StreamId, quality?: string, preferAdaptive = false, direct?: DirectStreamOptions, confirmedRoom?: string): Promise<ResolveResult> {
     const diagnostic = detectPlatform(input, platform) === 'youtube' ? this.deps.diagnostics?.begin(role) : undefined
     try {
-      const result = await this.resolveAttempt(input, platform, role, quality, preferAdaptive, direct, confirmedRoom, diagnostic)
+      const result = stripInternalFailure(await this.resolveAttempt(input, platform, role, quality, preferAdaptive, direct, confirmedRoom, diagnostic))
       diagnostic?.finish(result.ok ? 'resolved' : 'failed', result.ok
         ? { stage: 'buffer', status: 'resolved' }
         : { stage: 'resolve', status: 'failed', code: diagnosticCode(result.failure.reason ?? result.failure.code) })
@@ -58,182 +104,776 @@ export class Acquisition implements AcquisitionService {
     }
   }
 
-  private async resolveAttempt(input: string, platform: PlatformKind | undefined, role: StreamId, quality?: string, preferAdaptive = false, direct?: DirectStreamOptions, confirmedRoom?: string, diagnostic?: DiagnosticAttemptSink): Promise<ResolveResult> {
+  private async resolveAttempt(
+    input: string,
+    platform: PlatformKind | undefined,
+    role: StreamId,
+    quality?: string,
+    preferAdaptive = false,
+    direct?: DirectStreamOptions,
+    confirmedRoom?: string,
+    diagnostic?: DiagnosticAttemptSink,
+    options: ResolveOptions = {},
+  ): Promise<ResolveResult> {
     const cancelled = () => {
       diagnostic?.finish('cancelled', { stage: 'resolve', status: 'cancelled', code: 'cancelled' })
       return refusal('片源操作已被替换')
     }
     if (!isStreamId(role)) return refusal('播放会话无效')
     const generation = ++this.generationSequence
-    this.generations.set(role, generation)
-    this.pendingReady.get(role)?.()
-    this.requests.get(role)?.abort()
-    this.requests.delete(role)
+    this.latestGenerations.set(role, generation)
+    const previousPending = this.pendingAttempts.get(role)
+    if (previousPending) this.cancelPending(role, previousPending)
+
+    const preserveActive = Boolean(options.preserveActive && this.activeSlots.has(role))
+    if (!preserveActive) {
+      const previousActive = this.activeSlots.get(role)
+      if (previousActive) {
+        previousActive.request?.abort()
+        previousActive.request = undefined
+      }
+    }
     if (this.disposed) return refusal('取流服务已关闭')
+
     // Local fixtures bypass acquisition but still release the previous producer.
     if (/^\/test-sources\/(?:[\w-]+\/)*[\w-]+\.(?:m3u8|mp4|webm|mov|mkv|ts)$/.test(input)
       && (platform === undefined || platform === 'direct')) {
+      this.releaseActiveSlot(role)
+      this.uncommittedDirectOwners.delete(role)
       await this.deps.buffer.stop(role)
-      if (generation !== this.generations.get(role) || this.disposed) return cancelled()
-      this.selections.delete(role)
+      if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
+      const bufferGeneration = ++this.bufferGenerationSequence
       const stream: ResolvedStream = {
         platform: 'direct', channel: 'fixture', kind: input.endsWith('.m3u8') ? 'hls' : 'progressive',
-        url: input, label: direct?.label ?? '本地测试源', requiresProxy: false,
+        url: input, label: direct?.label ?? '本地测试源', requiresProxy: false, bufferGeneration,
       }
-      this.publicStreams.set(role, stream)
-      return { ok: true, stream }
+      this.activeSlots.set(role, {
+        generation,
+        bufferGeneration,
+        selection: { input, platform, quality, preferAdaptive, ...(direct ? { direct } : {}), stream },
+        publicStream: stream,
+      })
+      return { ok: true, stream: structuredClone(stream) }
     }
     if (!this.deps.proxy.enabled) return refusal('远程媒体读取已关闭')
     const detected = detectPlatform(input, platform)
     if (detected === 'youtube') await this.deps.ensureTools?.(detected)
-    if (generation !== this.generations.get(role) || this.disposed) return cancelled()
-    const previous = this.selections.get(role)
-    const sameSource = previous?.input === input && previous.platform === platform ? previous.stream : undefined
+    if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
+
+    const previousSlot = this.activeSlots.get(role)
+    const sameSource = previousSlot?.selection.input === input && previousSlot.selection.platform === platform
+      ? previousSlot.selection.stream : undefined
     const requestedAdaptive = sameSource?.qualities?.find(option => option.id === quality && option.adaptive)
     let fallbackHeight: number | undefined
     const routeNetwork = this.deps.network?.(detected) ?? networkContext(detected)
     let network = routeNetwork
+    let attemptController: AbortController | undefined
     if (routeNetwork.media) {
-      const owner = new AbortController()
-      this.requests.set(role, owner)
-      network = { ...routeNetwork, signal: routeNetwork.signal ? AbortSignal.any([owner.signal, routeNetwork.signal]) : owner.signal }
+      attemptController = new AbortController()
+      network = { ...routeNetwork, signal: routeNetwork.signal ? AbortSignal.any([attemptController.signal, routeNetwork.signal]) : attemptController.signal }
     }
+    const pending: PendingAttempt = { generation, selection: previousSlot?.selection, request: attemptController }
+    this.pendingAttempts.set(role, pending)
+
+    const releasePendingOnly = () => {
+      if (this.pendingAttempts.get(role) === pending) this.pendingAttempts.delete(role)
+    }
+    const abortAndReleasePending = async () => {
+      releasePendingOnly()
+      pending.cancelWait?.()
+      pending.request?.abort()
+      await pending.discard?.()
+      await this.stopUncommittedDirect(role, generation)
+    }
+
     let first: ResolveResult
-    try { first = await this.resolveInput(input, platform, quality, preferAdaptive, false, confirmedRoom, network, diagnostic, direct) }
-    catch (error) { if (error instanceof ProxyError && error.reason !== 'dns-failed') throw error; return failedResult(classifyNetworkFailure(error, 'resolve')) }
+    try {
+      first = await this.resolveInput(input, platform, quality, preferAdaptive, false, confirmedRoom, network, diagnostic, direct, 0, {
+        disableDolby: options.disableDolby,
+        excludeFormats: options.excludeFormats,
+      })
+    } catch (error) {
+      await abortAndReleasePending()
+      if (error instanceof ProxyError && error.reason !== 'dns-failed') throw error
+      return failedResult(tagPageFailure(classifyNetworkFailure(error, 'resolve')))
+    }
+
     // A previously offered adaptive id can disappear when provider setup falls back
     // to the old extractor mode. Preserve playback instead of rejecting that switch.
     if (!first.ok && first.failure.code === 'unsupported-url' && detected === 'youtube' && requestedAdaptive?.height) {
       fallbackHeight = requestedAdaptive.height
-      first = await this.resolveInput(input, platform, 'auto', false, true, undefined, network, diagnostic)
-    }
-    if (generation !== this.generations.get(role) || this.disposed) return cancelled()
-    if (!first.ok) return { ...first, failure: { ...first.failure, stage: first.failure.stage ?? 'resolve', reason: first.failure.reason ?? first.failure.code } }
-    if (detected !== 'youtube') await this.deps.ensureTools?.(detected)
-    if (generation !== this.generations.get(role) || this.disposed) return cancelled()
-    let initial = true
-    let reconnectAttempt = 0
-    const selection: Selection = { input, platform, quality, preferAdaptive, ...(direct ? { direct } : {}), stream: retainAdaptiveQualities(sameSource, first.stream) }
-    const reconnectInput = first.stream.platform === 'youtube' && /^[A-Za-z0-9_-]{11}$/.test(first.stream.channel)
-      ? `https://www.youtube.com/watch?v=${first.stream.channel}` : input
-    const prepare = async (hlsOnly = false): Promise<BufferInput> => {
-      const reuse = initial && !hlsOnly
-      const attemptIndex = reuse ? 0 : ++reconnectAttempt
-      const reconnect = !reuse && detected === 'youtube' ? this.deps.diagnostics?.begin(role, hlsOnly ? 'hls-recovery' : 'reconnect') : undefined
-      let resolved: ResolveResult
       try {
-        const targetQuality = hlsOnly && detected === 'youtube'
-          ? (quality && quality !== 'auto' && (selection.stream.qualities?.find(o => o.id === quality)?.height ?? Infinity) <= 1080 ? quality : '1080p')
-          : (hlsOnly ? 'auto' : quality)
-        resolved = reuse ? first : await this.resolveInput(reconnectInput, platform, targetQuality, hlsOnly ? false : preferAdaptive, hlsOnly, selection.stream.sourceRoom, network, reconnect ?? diagnostic, selection.direct, attemptIndex)
-        reconnect?.finish(resolved.ok ? 'resolved' : 'failed', resolved.ok
-          ? { stage: 'resolve', status: 'resolved', adaptive: Boolean(resolved.stream.adaptive) }
-          : { stage: 'resolve', status: 'failed', code: diagnosticCode(resolved.failure.reason ?? resolved.failure.code) })
+        first = await this.resolveInput(input, platform, 'auto', false, true, undefined, network, diagnostic)
       } catch (error) {
-        reconnect?.finish('failed', { stage: 'resolve', status: 'failed', code: errorDiagnosticCode(error) })
-        throw error
-      }
-      initial = false
-      if (generation !== this.activeGenerations.get(role) || this.disposed) throw new Error('片源操作已取消')
-      if (!resolved.ok) throw new StreamFailureError({ stage: resolved.failure.stage ?? 'resolve', code: resolved.failure.code, message: resolved.failure.message, detail: resolved.failure.detail })
-      selection.stream = retainAdaptiveQualities(selection.stream, resolved.stream)
-      const headers = resolved.stream.headers
-        ?? (resolved.stream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined)
-      const media = !resolved.stream.adaptive && this.deps.mediaInput ? await this.deps.mediaInput(resolved.stream.url, headers, network, resolved.stream.mediaAccess) : undefined
-      let audioMedia: typeof media
-      if (!resolved.stream.adaptive && resolved.stream.audioUrl && this.deps.mediaInput) {
-        try { audioMedia = await this.deps.mediaInput(resolved.stream.audioUrl, headers, network, resolved.stream.mediaAccess) }
-        catch (error) { media?.release?.(); throw error }
-      }
-      selection.mediaRelease?.()
-      selection.mediaRelease = (media?.release || audioMedia?.release) ? () => { media?.release?.(); audioMedia?.release?.() } : undefined
-      selection.readBytes = (media?.readBytes || audioMedia?.readBytes) ? () => (media?.readBytes?.() ?? 0) + (audioMedia?.readBytes?.() ?? 0) : undefined
-      selection.mediaRevision = (selection.mediaRevision ?? 0) + 1
-      const route = media ? undefined : await network.route(resolved.stream.url)
-      const selectedQuality = resolved.stream.qualities?.find(option => option.id === resolved.stream.quality)
-      return { url: media?.url ?? resolved.stream.url,
-        ...(resolved.stream.audioUrl ? { audioUrl: audioMedia?.url ?? resolved.stream.audioUrl } : {}),
-        gatewayHls: Boolean(media && resolved.stream.kind === 'hls'), network, proxyUrl: media?.proxyUrl ?? route?.proxyUrl ?? '',
-        readFailure: (media?.readFailure || audioMedia?.readFailure) ? () => media?.readFailure?.() ?? audioMedia?.readFailure?.() : undefined,
-        ...(resolved.stream.platform === 'twitch' && media?.readCommercialBreak ? { readCommercialBreak: media.readCommercialBreak } : {}),
-        headers: media ? undefined : resolved.stream.headers
-          ?? (!media && resolved.stream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined),
-        ...(resolved.stream.platform === 'direct' || resolved.stream.platform === 'twitch' || resolved.stream.audioUrl ? { fmp4: true } : {}),
-        ...(resolved.stream.adaptive ? { adaptive: resolved.stream.adaptive } : {}),
-        ...(selectedQuality?.videoCodec === 'hevc' ? { videoCodec: 'hevc' } : {}),
-        qualityHeight: selectedQuality?.height,
-        ...(fallbackHeight ? { fallbackFromHeight: fallbackHeight } : {}),
+        await abortAndReleasePending()
+        if (error instanceof ProxyError && error.reason !== 'dns-failed') throw error
+        return failedResult(tagPageFailure(classifyNetworkFailure(error, 'resolve')))
       }
     }
-    // Subscribe before start so a fast producer cannot race its first usable playlist.
-    const minBufferSeconds = startupBufferSeconds(first.stream.platform, Boolean(first.stream.adaptive), network)
-    const readiness = this.waitUntilPlayable(role, generation, Boolean(first.stream.adaptive), network.media?.startupTimeoutMs, minBufferSeconds)
-    diagnostic?.record({ stage: 'buffer', status: 'started', adaptive: Boolean(first.stream.adaptive) })
-    try {
-      readiness.activate()
-      this.activeGenerations.set(role, generation)
-      this.publicStreams.delete(role)
-      const local = await this.deps.buffer.start(role, prepare)
-      await readiness.promise
-      if (generation !== this.generations.get(role) || this.disposed) return cancelled()
-      this.selections.set(role, selection)
-      const { headers: _headers, audioUrl: _audioUrl, adaptive: _adaptive, mediaAccess: _access, douyuWatchCdn: _cdn, ...publicStream } = selection.stream
-      const publicSelection: ResolvedStream = {
-        ...publicStream, url: local.url, kind: 'hls', requiresProxy: false,
-        notes: selection.stream.notes ?? [],
+    if (generation !== this.latestGenerations.get(role) || this.disposed) {
+      await abortAndReleasePending()
+      return cancelled()
+    }
+    if (!first.ok) {
+      await abortAndReleasePending()
+      return {
+        ...first,
+        failure: {
+          ...first.failure,
+          stage: first.failure.stage ?? 'resolve',
+          reason: first.failure.reason ?? first.failure.code,
+          ...(first.failure.status ? { source: first.failure.source ?? 'page' } : {}),
+        },
       }
-      this.publicStreams.set(role, publicSelection)
-      return { ok: true, stream: publicSelection }
-    } catch (error) {
-      selection.mediaRelease?.()
-      if (generation === this.generations.get(role)) {
-        this.requests.get(role)?.abort()
-        this.requests.delete(role)
-        this.selections.delete(role)
-        this.publicStreams.delete(role)
+    }
+
+    // Buffer-preserving no-op downgrade: upstream returned the exact same rendition already playing.
+    const liveSlot = this.activeSlots.get(role)
+    if (options.preserveOnNoopSwitch && previousSlot && liveSlot === previousSlot && sameSource
+      && quality && first.stream.quality !== undefined && first.stream.quality !== quality
+      && first.stream.quality === previousSlot.selection.stream.quality
+      && first.stream.videoCodec === previousSlot.selection.stream.videoCodec
+      && first.stream.audioCodec === previousSlot.selection.stream.audioCodec) {
+      releasePendingOnly()
+      previousSlot.selection.stream = {
+        ...previousSlot.selection.stream,
+        qualities: first.stream.qualities,
+        notes: first.stream.notes,
+      }
+      const updatedPublic: ResolvedStream = {
+        ...previousSlot.publicStream,
+        qualities: first.stream.qualities,
+        notes: first.stream.notes ?? [],
+      }
+      previousSlot.publicStream = updatedPublic
+      return { ok: true, stream: structuredClone(updatedPublic) }
+    }
+
+    if (detected !== 'youtube') await this.deps.ensureTools?.(detected)
+    if (generation !== this.latestGenerations.get(role) || this.disposed) {
+      await abortAndReleasePending()
+      return cancelled()
+    }
+
+    let currentFirst = first
+    let currentQuality = quality
+    const triedHuyaQualities = options.excludedHuyaQualities ?? new Set<string>()
+    const huyaBudget: FallbackBudget = options.huyaFallbackBudget ?? { remaining: MAX_HUYA_AUTH_FALLBACKS }
+    if (currentFirst.stream.platform === 'huya') {
+      if (currentFirst.stream.quality !== undefined) triedHuyaQualities.add(currentFirst.stream.quality)
+      if (currentQuality && currentQuality !== 'auto') triedHuyaQualities.add(currentQuality)
+    }
+    let deniedHuyaLabel = options.deniedHuyaLabel
+
+    let biliDisableDolby = Boolean(options.disableDolby)
+    const biliExcludeFormats = new Set<'fmp4' | 'ts' | 'flv'>(options.excludeFormats ?? [])
+    const triedBiliQualities = new Set<string>()
+    if (currentFirst.stream.platform === 'bilibili') {
+      if (currentFirst.stream.quality !== undefined) triedBiliQualities.add(currentFirst.stream.quality)
+      if (currentQuality && currentQuality !== 'auto') triedBiliQualities.add(currentQuality)
+    }
+    let biliCodecFallbacks = 0
+    let biliCodecNoticeLabel: string | undefined
+
+    for (;;) {
+      const attemptFirst = currentFirst
+      // Pin Huya's actual resolved quality ID across pre-segment CDN rotations so auto never drifts tiers mid-attempt.
+      const attemptQuality = attemptFirst.stream.platform === 'huya'
+        && (!currentQuality || currentQuality === 'auto')
+        && attemptFirst.stream.quality
+        ? attemptFirst.stream.quality
+        : currentQuality
+      let attemptActive = true
+      let attemptCommitted = false
+      let initial = true
+      let reconnectAttempt = 0
+      let lastResolvedStream: ResolvedStream = attemptFirst.stream
+      const selection: Selection = {
+        input,
+        platform,
+        quality: attemptQuality,
+        preferAdaptive,
+        ...(direct ? { direct } : {}),
+        stream: retainAdaptiveQualities(sameSource, attemptFirst.stream),
+      }
+      pending.selection = selection
+      const reconnectInput = attemptFirst.stream.platform === 'youtube' && /^[A-Za-z0-9_-]{11}$/.test(attemptFirst.stream.channel)
+        ? `https://www.youtube.com/watch?v=${attemptFirst.stream.channel}` : input
+
+      const prepare = async (hlsOnly = false): Promise<BufferInput> => {
+        const reuse = initial && !hlsOnly
+        const attemptIndex = reuse ? 0 : ++reconnectAttempt
+        const reconnect = !reuse && detected === 'youtube' ? this.deps.diagnostics?.begin(role, hlsOnly ? 'hls-recovery' : 'reconnect') : undefined
+        let resolved: ResolveResult
+        try {
+          const targetQuality = hlsOnly && detected === 'youtube'
+            ? (attemptQuality && attemptQuality !== 'auto' && (selection.stream.qualities?.find(o => o.id === attemptQuality)?.height ?? Infinity) <= 1080 ? attemptQuality : '1080p')
+            : (hlsOnly ? 'auto' : attemptQuality)
+          resolved = reuse
+            ? attemptFirst
+            : await this.resolveInput(reconnectInput, platform, targetQuality, hlsOnly ? false : preferAdaptive, hlsOnly, selection.stream.sourceRoom, network, reconnect ?? diagnostic, selection.direct, attemptIndex, {
+                disableDolby: biliDisableDolby,
+                excludeFormats: biliExcludeFormats,
+              })
+          reconnect?.finish(resolved.ok ? 'resolved' : 'failed', resolved.ok
+            ? { stage: 'resolve', status: 'resolved', adaptive: Boolean(resolved.stream.adaptive) }
+            : { stage: 'resolve', status: 'failed', code: diagnosticCode(resolved.failure.reason ?? resolved.failure.code) })
+        } catch (error) {
+          reconnect?.finish('failed', { stage: 'resolve', status: 'failed', code: errorDiagnosticCode(error) })
+          throw error
+        }
+        initial = false
+        const stillOwned = attemptActive && !this.disposed && (
+          attemptCommitted
+            ? this.activeSlots.get(role)?.generation === generation
+            : this.latestGenerations.get(role) === generation
+        )
+        if (!stillOwned) throw new Error('片源操作已取消')
+        if (!resolved.ok) {
+          throw new StreamFailureError({
+            stage: resolved.failure.stage ?? 'resolve',
+            code: resolved.failure.code === 'upstream-error' && resolved.failure.reason
+              ? resolved.failure.reason
+              : resolved.failure.code,
+            message: resolved.failure.message,
+            ...(resolved.failure.status ? { status: resolved.failure.status } : {}),
+            ...(resolved.failure.source ? { source: resolved.failure.source } : resolved.failure.status ? { source: 'page' } : {}),
+            detail: resolved.failure.detail,
+          })
+        }
+        lastResolvedStream = resolved.stream
+        selection.stream = retainAdaptiveQualities(selection.stream, resolved.stream)
+        if (attemptCommitted) this.syncActivePublicStream(role, selection)
+
+        const headers = resolved.stream.headers
+          ?? (resolved.stream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined)
+        const media = !resolved.stream.adaptive && this.deps.mediaInput ? await this.deps.mediaInput(resolved.stream.url, headers, network, resolved.stream.mediaAccess) : undefined
+        let audioMedia: typeof media
+        if (!resolved.stream.adaptive && resolved.stream.audioUrl && this.deps.mediaInput) {
+          try { audioMedia = await this.deps.mediaInput(resolved.stream.audioUrl, headers, network, resolved.stream.mediaAccess) }
+          catch (error) { media?.release?.(); throw error }
+        }
+        selection.mediaRelease?.()
+        selection.mediaRelease = (media?.release || audioMedia?.release) ? () => { media?.release?.(); audioMedia?.release?.() } : undefined
+        selection.readBytes = (media?.readBytes || audioMedia?.readBytes) ? () => (media?.readBytes?.() ?? 0) + (audioMedia?.readBytes?.() ?? 0) : undefined
+        selection.mediaRevision = (selection.mediaRevision ?? 0) + 1
+        const route = media ? undefined : await network.route(resolved.stream.url)
+        const selectedQuality = resolved.stream.qualities?.find(option => option.id === resolved.stream.quality)
+        const videoCodec = resolved.stream.videoCodec === 'hevc' || selectedQuality?.videoCodec === 'hevc' ? 'hevc' : undefined
+        return {
+          url: media?.url ?? resolved.stream.url,
+          ...(resolved.stream.audioUrl ? { audioUrl: audioMedia?.url ?? resolved.stream.audioUrl } : {}),
+          gatewayHls: Boolean(media && resolved.stream.kind === 'hls'),
+          network,
+          proxyUrl: media?.proxyUrl ?? route?.proxyUrl ?? '',
+          readFailure: (media?.readFailure || audioMedia?.readFailure) ? () => media?.readFailure?.() ?? audioMedia?.readFailure?.() : undefined,
+          ...(resolved.stream.platform === 'twitch' && media?.readCommercialBreak ? { readCommercialBreak: media.readCommercialBreak } : {}),
+          headers: media ? undefined : resolved.stream.headers
+            ?? (!media && resolved.stream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined),
+          ...(resolved.stream.platform === 'direct' || resolved.stream.platform === 'twitch' || resolved.stream.audioUrl ? { fmp4: true } : {}),
+          ...(resolved.stream.adaptive ? { adaptive: resolved.stream.adaptive } : {}),
+          ...(videoCodec ? { videoCodec } : {}),
+          ...(resolved.stream.audioCodec ? { audioCodec: resolved.stream.audioCodec } : {}),
+          ...(resolved.stream.inputContainer ? { inputContainer: resolved.stream.inputContainer } : {}),
+          ...(resolved.stream.platform === 'huya'
+            ? { preSegmentAuthLimit: Math.min(Math.max(1, resolved.stream.cdnLineCount ?? 1), MAX_HUYA_PRE_SEGMENT_CDNS) }
+            : {}),
+          onUrlRotated: (rotatedUrl, routeGen) => {
+            const active = this.activeSlots.get(role)
+            if (!active || active.selection !== selection || active.publicStream.url === rotatedUrl) return
+            active.bufferGeneration = ++this.bufferGenerationSequence
+            active.bufferRouteGeneration = routeGen
+            active.publicStream = {
+              ...active.publicStream,
+              url: rotatedUrl,
+              bufferGeneration: active.bufferGeneration,
+            }
+          },
+          qualityHeight: selectedQuality?.height,
+          ...(fallbackHeight ? { fallbackFromHeight: fallbackHeight } : {}),
+        }
+      }
+
+      const minBufferSeconds = startupBufferSeconds(attemptFirst.stream.platform, Boolean(attemptFirst.stream.adaptive), network)
+      const useStaged = Boolean(preserveActive && this.activeSlots.has(role) && this.deps.buffer.stage)
+      let staged: StagedBuffer | undefined
+      const readiness = useStaged
+        ? this.createStateWait(role, generation, Boolean(attemptFirst.stream.adaptive), network.media?.startupTimeoutMs, minBufferSeconds, false)
+        : this.createStateWait(role, generation, Boolean(attemptFirst.stream.adaptive), network.media?.startupTimeoutMs, minBufferSeconds, true)
+      pending.cancelWait = readiness.cancel
+      diagnostic?.record({ stage: 'buffer', status: 'started', adaptive: Boolean(attemptFirst.stream.adaptive) })
+
+      try {
+        let localUrl: string
+        if (useStaged) {
+          readiness.activate()
+          staged = await this.deps.buffer.stage!(role, prepare, readiness.onState)
+          pending.discard = async () => { await staged?.discard() }
+          if (generation !== this.latestGenerations.get(role) || this.disposed) {
+            attemptActive = false
+            await staged.discard()
+            return cancelled()
+          }
+          await readiness.promise
+          if (generation !== this.latestGenerations.get(role) || this.disposed) {
+            attemptActive = false
+            await staged.discard()
+            return cancelled()
+          }
+          const committed = await staged.commit()
+          localUrl = committed.url
+          // Commit succeeded: release the old active slot and transfer ownership to the new one.
+          this.releaseActiveSlot(role)
+          attemptCommitted = true
+        } else {
+          // Non-staged start overwrites the single buffer slot for this role.
+          this.releaseActiveSlot(role)
+          this.uncommittedDirectOwners.set(role, generation)
+          pending.discard = () => this.stopUncommittedDirect(role, generation)
+          readiness.activate()
+          const started = await this.deps.buffer.start(role, prepare)
+          localUrl = started.url
+          await readiness.promise
+          if (generation !== this.latestGenerations.get(role) || this.disposed) {
+            attemptActive = false
+            selection.mediaRelease?.()
+            await this.stopUncommittedDirect(role, generation)
+            return cancelled()
+          }
+          if (this.uncommittedDirectOwners.get(role) === generation) this.uncommittedDirectOwners.delete(role)
+          attemptCommitted = true
+        }
+
+        if (generation !== this.latestGenerations.get(role) || this.disposed) {
+          attemptActive = false
+          selection.mediaRelease?.()
+          if (attemptCommitted) {
+            await this.deps.buffer.stop(role)
+          }
+          return cancelled()
+        }
+
+        const notes = [...selection.stream.notes ?? []]
+        if (attemptFirst.stream.platform === 'huya' && deniedHuyaLabel) {
+          notes.push(`虎牙拒绝播放 ${deniedHuyaLabel}，已自动切换为 ${qualityLabel(selection.stream)}。请在官网确认该画质的观看权限`)
+        } else if (attemptFirst.stream.platform === 'bilibili' && biliCodecNoticeLabel) {
+          notes.push(`哔哩哔哩 ${biliCodecNoticeLabel} 音频或编码不兼容，已自动切换为 ${qualityLabel(selection.stream)}`)
+        }
+        selection.quality = selection.stream.quality ?? attemptQuality
+        selection.stream = { ...selection.stream, notes }
+        const bufferGeneration = ++this.bufferGenerationSequence
+        const publicSelection = toPublicStream(selection.stream, localUrl, bufferGeneration, notes)
+        this.activeSlots.set(role, {
+          generation,
+          bufferGeneration,
+          bufferRouteGeneration: extractBufferRouteGeneration(localUrl),
+          selection,
+          publicStream: publicSelection,
+          request: attemptController,
+        })
+        releasePendingOnly()
+        return { ok: true, stream: structuredClone(publicSelection) }
+      } catch (error) {
+        attemptActive = false
+        readiness.cancel()
+        selection.mediaRelease?.()
+        if (staged) {
+          await staged.discard()
+          staged = undefined
+        }
+        // Preserve structured locator errors without passing subprocess diagnostics.
+        if (error instanceof Error && 'tool' in error && 'code' in error) {
+          await this.cleanupFailedAttempt(role, generation, pending, !useStaged)
+          throw error
+        }
+        if (generation !== this.latestGenerations.get(role) || this.disposed) {
+          await this.cleanupSupersededAttempt(role, generation, pending)
+          return cancelled()
+        }
+        const failure = classifyNetworkFailure(error, 'playback-not-ready')
+
+        // Huya pre-first-segment media 401/403 downgrade to next non-4K/VIP candidate.
+        const canFallbackHuya = options.allowHuyaAuthFallback !== false
+          && attemptFirst.stream.platform === 'huya'
+          && isMediaAuthDeniedFailure(failure)
+          && huyaBudget.remaining > 0
+        if (canFallbackHuya) {
+          if (lastResolvedStream.quality !== undefined) triedHuyaQualities.add(lastResolvedStream.quality)
+          if (attemptQuality && attemptQuality !== 'auto') triedHuyaQualities.add(attemptQuality)
+          const latestQualities = lastResolvedStream.qualities ?? attemptFirst.stream.qualities ?? []
+          let nextCandidates = orderHuyaFallbackQualities(latestQualities, triedHuyaQualities, false)
+          if (nextCandidates.length > 0) {
+            deniedHuyaLabel ??= qualityLabel(lastResolvedStream, attemptQuality)
+            if (!useStaged) await this.stopUncommittedDirect(role, generation)
+            if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
+            let nextResolved: Extract<ResolveResult, { ok: true }> | undefined
+            let nextQualityId: string | undefined
+            let abortResult: ResolveResult | undefined
+            while (nextCandidates.length > 0 && huyaBudget.remaining > 0) {
+              const candidate = nextCandidates.shift()!
+              if (triedHuyaQualities.has(candidate.id)) continue
+              triedHuyaQualities.add(candidate.id)
+              huyaBudget.remaining--
+              let resolvedCandidate: ResolveResult
+              try {
+                resolvedCandidate = await this.resolveInput(
+                  input, platform, candidate.id, preferAdaptive, false,
+                  lastResolvedStream.sourceRoom ?? confirmedRoom, network, diagnostic, direct,
+                )
+              } catch (resolveError) {
+                if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
+                if (resolveError instanceof ProxyError && resolveError.reason !== 'dns-failed') {
+                  await this.cleanupFailedAttempt(role, generation, pending, !useStaged)
+                  throw resolveError
+                }
+                abortResult = failedResult(tagPageFailure(classifyNetworkFailure(resolveError, 'resolve')))
+                break
+              }
+              if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
+              if (resolvedCandidate.ok) {
+                if (resolvedCandidate.stream.quality !== undefined) triedHuyaQualities.add(resolvedCandidate.stream.quality)
+                nextResolved = resolvedCandidate
+                nextQualityId = candidate.id
+                break
+              }
+              if (resolvedCandidate.failure.code === 'unsupported-url') {
+                // Prune all disappeared tiers in one shot from the refreshed room menu.
+                if (resolvedCandidate.failure.availableQualities) {
+                  nextCandidates = orderHuyaFallbackQualities(resolvedCandidate.failure.availableQualities, triedHuyaQualities, false)
+                }
+                continue
+              }
+              abortResult = {
+                ...resolvedCandidate,
+                failure: {
+                  ...resolvedCandidate.failure,
+                  stage: resolvedCandidate.failure.stage ?? 'resolve',
+                  reason: resolvedCandidate.failure.reason ?? resolvedCandidate.failure.code,
+                  ...(resolvedCandidate.failure.status ? { source: resolvedCandidate.failure.source ?? 'page' } : {}),
+                },
+              }
+              break
+            }
+            if (nextResolved && nextQualityId !== undefined) {
+              currentFirst = nextResolved
+              currentQuality = nextQualityId
+              continue
+            }
+            if (abortResult) {
+              await this.cleanupFailedAttempt(role, generation, pending, !useStaged)
+              return abortResult
+            }
+          }
+        }
+
+        // Bilibili pre-first-segment codec/remux incompatibility (e.g. Dolby E-AC-3 FLV):
+        // retry the same quality without Dolby / alternate container first, then lower quality on initial load.
+        const canFallbackBili = options.allowBilibiliCodecFallback !== false
+          && attemptFirst.stream.platform === 'bilibili'
+          && isCodecRemuxFailure(failure)
+          && biliCodecFallbacks < MAX_BILIBILI_CODEC_FALLBACKS
+        if (canFallbackBili) {
+          if (!useStaged) await this.stopUncommittedDirect(role, generation)
+          if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
+          const nextStep = await this.nextBilibiliCodecCandidate(
+            input, platform, attemptQuality, lastResolvedStream, preferAdaptive, confirmedRoom, network, diagnostic, direct,
+            biliDisableDolby, biliExcludeFormats, triedBiliQualities, !preserveActive,
+          )
+          if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
+          if (nextStep) {
+            biliCodecFallbacks++
+            biliDisableDolby = nextStep.disableDolby
+            if (nextStep.resetExcludedFormats) biliExcludeFormats.clear()
+            if (nextStep.excludeFormat) biliExcludeFormats.add(nextStep.excludeFormat)
+            if (nextStep.downgradedFromLabel) biliCodecNoticeLabel ??= nextStep.downgradedFromLabel
+            currentFirst = nextStep.resolved
+            currentQuality = nextStep.quality
+            continue
+          }
+        }
+
+        await this.cleanupFailedAttempt(role, generation, pending, !useStaged)
+        return failedResult(failure)
+      } finally {
+        readiness.cancel()
+      }
+    }
+  }
+
+  private async nextBilibiliCodecCandidate(
+    input: string,
+    platform: PlatformKind | undefined,
+    attemptQuality: string | undefined,
+    failedStream: ResolvedStream,
+    preferAdaptive: boolean,
+    confirmedRoom: string | undefined,
+    network: NetworkContext,
+    diagnostic: DiagnosticAttemptSink | undefined,
+    direct: DirectStreamOptions | undefined,
+    disableDolby: boolean,
+    excludeFormats: Set<'fmp4' | 'ts' | 'flv'>,
+    triedQualities: Set<string>,
+    allowLowerTier: boolean,
+  ): Promise<{
+    resolved: Extract<ResolveResult, { ok: true }>
+    quality: string | undefined
+    disableDolby: boolean
+    excludeFormat?: 'fmp4' | 'ts' | 'flv'
+    resetExcludedFormats?: boolean
+    downgradedFromLabel?: string
+  } | null> {
+    const requested = attemptQuality ?? failedStream.quality
+    const wasDolby = !disableDolby && (failedStream.audioCodec === 'eac3' || requested === '30000' || requested === '401')
+    // 1. Retry the same quality without dolby=5 (prefers compatible AAC rendition on the same tier).
+    if (wasDolby) {
+      try {
+        const retried = await this.resolveInput(input, platform, attemptQuality, preferAdaptive, false, failedStream.sourceRoom ?? confirmedRoom, network, diagnostic, direct, 0, {
+          disableDolby: true,
+          excludeFormats,
+        })
+        if (retried.ok && retried.stream.url !== failedStream.url) {
+          return { resolved: retried, quality: attemptQuality, disableDolby: true }
+        }
+      } catch { /* Fall through to format / tier fallback. */ }
+    }
+    // 2. Retry the same quality excluding the failing container format (e.g. skip FLV and pick fMP4/TS).
+    if (failedStream.inputContainer && !excludeFormats.has(failedStream.inputContainer)) {
+      const nextExcluded = new Set(excludeFormats)
+      nextExcluded.add(failedStream.inputContainer)
+      try {
+        const retried = await this.resolveInput(input, platform, attemptQuality, preferAdaptive, false, failedStream.sourceRoom ?? confirmedRoom, network, diagnostic, direct, 0, {
+          disableDolby: true,
+          excludeFormats: nextExcluded,
+        })
+        if (retried.ok) {
+          return { resolved: retried, quality: attemptQuality, disableDolby: true, excludeFormat: failedStream.inputContainer }
+        }
+      } catch { /* Fall through to lower quality. */ }
+    }
+    // 3. On initial load, step down to the next lower non-Dolby compatible tier.
+    if (allowLowerTier) {
+      if (failedStream.quality) triedQualities.add(failedStream.quality)
+      if (attemptQuality && attemptQuality !== 'auto') triedQualities.add(attemptQuality)
+      const lowerCandidates = (failedStream.qualities ?? [])
+        .filter(option => !triedQualities.has(option.id) && !option.requiresLogin && option.audioCodec !== 'eac3')
+        .sort((a, b) => Number(!a.videoCodec) - Number(!b.videoCodec) || Number(b.id) - Number(a.id))
+      for (const candidate of lowerCandidates) {
+        triedQualities.add(candidate.id)
+        try {
+          const retried = await this.resolveInput(input, platform, candidate.id, preferAdaptive, false, failedStream.sourceRoom ?? confirmedRoom, network, diagnostic, direct, 0, {
+            disableDolby: true,
+          })
+          if (retried.ok) {
+            return {
+              resolved: retried,
+              quality: candidate.id,
+              disableDolby: true,
+              resetExcludedFormats: true,
+              downgradedFromLabel: qualityLabel(failedStream, attemptQuality),
+            }
+          }
+        } catch { /* Try next candidate. */ }
+      }
+    }
+    return null
+  }
+
+  private cancelPending(role: StreamId, pending: PendingAttempt): void {
+    if (this.pendingAttempts.get(role) === pending) this.pendingAttempts.delete(role)
+    pending.cancelWait?.()
+    pending.request?.abort()
+    void pending.discard?.().catch(() => {})
+  }
+
+  private async stopUncommittedDirect(role: StreamId, generation: number): Promise<void> {
+    if (this.uncommittedDirectOwners.get(role) !== generation) return
+    this.uncommittedDirectOwners.delete(role)
+    await this.deps.buffer.stop(role)
+  }
+
+  private releaseActiveSlot(role: StreamId): void {
+    const active = this.activeSlots.get(role)
+    if (!active) return
+    this.activeSlots.delete(role)
+    active.request?.abort()
+    active.selection.mediaRelease?.()
+  }
+
+  private async cleanupFailedAttempt(role: StreamId, generation: number, pending: PendingAttempt, stopDirectBuffer: boolean): Promise<void> {
+    if (this.pendingAttempts.get(role) === pending) this.pendingAttempts.delete(role)
+    pending.request?.abort()
+    if (stopDirectBuffer && generation === this.latestGenerations.get(role)) {
+      await this.stopUncommittedDirect(role, generation)
+      if (!this.activeSlots.has(role)) {
         await this.deps.buffer.stop(role)
       }
-      // Preserve structured locator errors without passing subprocess diagnostics.
-      if (error instanceof Error && 'tool' in error && 'code' in error) throw error
-      return failedResult(classifyNetworkFailure(error, 'playback-not-ready'))
-    } finally { readiness.cancel() }
+    }
+  }
+
+  private async cleanupSupersededAttempt(role: StreamId, generation: number, pending: PendingAttempt): Promise<void> {
+    if (this.pendingAttempts.get(role) === pending) this.pendingAttempts.delete(role)
+    pending.request?.abort()
+    await this.stopUncommittedDirect(role, generation)
+  }
+
+  private syncActivePublicStream(role: StreamId, selection: Selection): void {
+    const active = this.activeSlots.get(role)
+    if (!active || active.selection !== selection) return
+    const updated = toPublicStream(selection.stream, active.publicStream.url, active.bufferGeneration, active.publicStream.notes ?? [])
+    active.publicStream = updated
+  }
+
+  private appendStreamNotice(role: StreamId, generation: number, stream: ResolvedStream, notice: string): ResolveResult {
+    const notes = [...stream.notes ?? [], notice]
+    const updated: ResolvedStream = { ...stream, notes }
+    const active = this.activeSlots.get(role)
+    if (active && active.generation === generation && !this.disposed) {
+      active.publicStream = updated
+      active.selection.stream = { ...active.selection.stream, notes }
+    }
+    return { ok: true, stream: structuredClone(updated) }
   }
 
   async switchQuality(role: StreamId, quality: string): Promise<ResolveResult> {
-    const selected = this.selections.get(role)
+    const activeSlot = this.activeSlots.get(role)
+    const selected = activeSlot?.selection ?? this.pendingAttempts.get(role)?.selection
     const option = selected?.stream.qualities?.find(item => item.id === quality)
     if (!selected || !option) {
       return { ok: false, failure: { code: 'unsupported-url', message: '该片源没有此画质', hint: '请重新载入片源' } }
     }
-    const pending = this.resolve(selected.input, selected.platform, role, quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom)
-    if (selected.stream.platform !== 'huya' || option.videoCodec !== 'hevc' || selected.stream.quality === quality) return pending
-    const generation = this.generations.get(role)
-    const result = await pending
-    if (result.ok || generation !== this.generations.get(role) || this.disposed) return result
+    const platform = selected.stream.platform
+    if (selected.stream.quality === quality || (platform !== 'huya' && platform !== 'bilibili')) {
+      return stripInternalFailure(await this.resolveAttempt(
+        selected.input, selected.platform, role, quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom, undefined,
+        { preserveActive: true },
+      ))
+    }
 
-    // Huya can advertise a tier whose CDN refuses playback. Restore the previous tier once.
     const previousQuality = selected.stream.quality
-    const restored = await this.resolve(selected.input, selected.platform, role, previousQuality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom)
-    if (!restored.ok) return result
-    const denied = result.failure.status === 401 || result.failure.status === 403
-    const notice = denied ? `虎牙拒绝播放 ${option.label}，已恢复原清晰度。请在官网确认该画质的观看权限`
-      : `暂时无法播放虎牙 ${option.label}，已恢复原清晰度`
-    return { ok: true, stream: { ...restored.stream, notes: [...restored.stream.notes ?? [], notice] } }
+    const huyaBudget: FallbackBudget = { remaining: MAX_HUYA_AUTH_FALLBACKS }
+    const triedHuya = new Set<string>([quality])
+    const pending = this.resolveAttempt(
+      selected.input, selected.platform, role, quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom, undefined,
+      {
+        preserveActive: true,
+        preserveOnNoopSwitch: platform === 'bilibili',
+        allowHuyaAuthFallback: false,
+        allowBilibiliCodecFallback: true,
+        excludedHuyaQualities: triedHuya,
+        huyaFallbackBudget: huyaBudget,
+      },
+    )
+    const generation = this.latestGenerations.get(role)
+    const result = await pending
+    if (result.ok || generation !== this.latestGenerations.get(role) || this.disposed) return stripInternalFailure(result)
+
+    // Never treat room-page/API WAF 403 or resolve failures as quality refusal, and never rebuild a live buffer for them.
+    if (result.failure.source === 'page' || result.failure.stage === 'resolve') {
+      return stripInternalFailure(result)
+    }
+
+    const mediaDenied = isMediaAuthDeniedFailure(result.failure)
+    const canRecover = (platform === 'huya' && (mediaDenied || option.videoCodec === 'hevc')) || platform === 'bilibili'
+    if (!canRecover) return stripInternalFailure(result)
+
+    const platformLabel = platform === 'huya' ? '虎牙' : '哔哩哔哩'
+
+    // If staged switching kept the previous active buffer alive and healthy, preserve it without rebuilding.
+    const stillActive = this.activeSlots.get(role)
+    if (stillActive && stillActive === activeSlot) {
+      const notice = mediaDenied
+        ? `${platformLabel}拒绝播放 ${option.label}，已恢复原清晰度。请在官网确认该画质的观看权限`
+        : `暂时无法播放${platformLabel} ${option.label}，已恢复原清晰度`
+      return this.appendStreamNotice(role, stillActive.generation, stillActive.publicStream, notice)
+    }
+
+    // Non-staged buffer was disturbed: restore the previous tier first.
+    let refreshedQualities: readonly QualityOption[] = selected.stream.qualities ?? []
+    if (previousQuality && previousQuality !== quality && (platform !== 'huya' || huyaBudget.remaining > 0)) {
+      if (platform === 'huya') huyaBudget.remaining--
+      const restorePending = this.resolveAttempt(
+        selected.input, selected.platform, role, previousQuality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom, undefined,
+        { allowHuyaAuthFallback: false, allowBilibiliCodecFallback: true },
+      )
+      const restoreGeneration = this.latestGenerations.get(role)
+      const restored = await restorePending
+      if (restoreGeneration === undefined || restoreGeneration !== this.latestGenerations.get(role) || this.disposed) {
+        return stripInternalFailure(restored)
+      }
+      if (restored.ok) {
+        const restoredExact = restored.stream.quality === previousQuality
+        const actualLabel = qualityLabel(restored.stream)
+        const notice = restoredExact
+          ? (mediaDenied
+            ? `${platformLabel}拒绝播放 ${option.label}，已恢复原清晰度。请在官网确认该画质的观看权限`
+            : `暂时无法播放${platformLabel} ${option.label}，已恢复原清晰度`)
+          : (mediaDenied
+            ? `${platformLabel}拒绝播放 ${option.label}，已自动切换为 ${actualLabel}。请在官网确认该画质的观看权限`
+            : `暂时无法播放${platformLabel} ${option.label}，已自动切换为 ${actualLabel}`)
+        return this.appendStreamNotice(role, restoreGeneration, restored.stream, notice)
+      }
+      if (restored.failure.code === 'unsupported-url' && restored.failure.availableQualities) {
+        refreshedQualities = restored.failure.availableQualities
+      }
+      if (platform !== 'huya' || !mediaDenied || (!isMediaAuthDeniedFailure(restored.failure) && restored.failure.code !== 'unsupported-url')) {
+        return stripInternalFailure(result)
+      }
+    }
+
+    if (platform !== 'huya' || !mediaDenied) return stripInternalFailure(result)
+
+    // Both the requested tier and the previous tier were refused. Fall back to the next non-4K/VIP tier
+    // under the single shared candidate budget.
+    if (previousQuality) triedHuya.add(previousQuality)
+    let fallbackCandidates = orderHuyaFallbackQualities(refreshedQualities, triedHuya, false)
+    while (fallbackCandidates.length > 0 && huyaBudget.remaining > 0) {
+      const nextCandidate = fallbackCandidates.shift()!
+      if (triedHuya.has(nextCandidate.id)) continue
+      triedHuya.add(nextCandidate.id)
+      huyaBudget.remaining--
+      const fallbackPending = this.resolveAttempt(
+        selected.input, selected.platform, role, nextCandidate.id, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom, undefined,
+        {
+          allowHuyaAuthFallback: true,
+          excludedHuyaQualities: triedHuya,
+          huyaFallbackBudget: huyaBudget,
+          deniedHuyaLabel: option.label,
+        },
+      )
+      const fallbackGeneration = this.latestGenerations.get(role)
+      const fallback = await fallbackPending
+      if (fallbackGeneration === undefined || fallbackGeneration !== this.latestGenerations.get(role) || this.disposed) {
+        return stripInternalFailure(fallback)
+      }
+      if (fallback.ok) return fallback
+      if (fallback.failure.code === 'unsupported-url') {
+        if (fallback.failure.availableQualities) {
+          fallbackCandidates = orderHuyaFallbackQualities(fallback.failure.availableQualities, triedHuya, false)
+        }
+        continue
+      }
+      return stripInternalFailure(result)
+    }
+    return stripInternalFailure(result)
   }
 
   async stop(role: StreamId): Promise<void> {
     if (!isStreamId(role)) return
     const stoppedGeneration = ++this.generationSequence
-    this.generations.set(role, stoppedGeneration)
-    this.pendingReady.get(role)?.()
-    this.requests.get(role)?.abort()
-    this.requests.delete(role)
-    this.activeGenerations.delete(role)
-    this.selections.delete(role)
-    this.publicStreams.delete(role)
+    this.latestGenerations.set(role, stoppedGeneration)
+    const pending = this.pendingAttempts.get(role)
+    if (pending) {
+      this.pendingAttempts.delete(role)
+      pending.cancelWait?.()
+      pending.request?.abort()
+      await pending.discard?.().catch(() => {})
+    }
+    this.uncommittedDirectOwners.delete(role)
+    this.releaseActiveSlot(role)
     try { await this.deps.buffer.stop(role) }
-    finally { if (this.generations.get(role) === stoppedGeneration) this.generations.delete(role) }
+    finally { if (this.latestGenerations.get(role) === stoppedGeneration) this.latestGenerations.delete(role) }
   }
+
   subscribe(listener: (state: BufferState) => void): () => void { return this.deps.buffer.subscribe(listener) }
   login: AcquisitionService['login'] = (platform) => this.deps.logins.login(platform)
   loginStatus: AcquisitionService['loginStatus'] = () => this.deps.logins.loginStatus()
@@ -241,43 +881,65 @@ export class Acquisition implements AcquisitionService {
 
   dispose(): void {
     this.disposed = true
-    for (const request of this.requests.values()) request.abort()
-    this.requests.clear()
-    for (const cancel of this.pendingReady.values()) cancel()
-    this.pendingReady.clear()
-    this.generations.clear()
-    this.activeGenerations.clear()
-    this.selections.clear()
-    this.publicStreams.clear()
+    for (const [role, pending] of this.pendingAttempts) {
+      pending.cancelWait?.()
+      pending.request?.abort()
+      void pending.discard?.().catch(() => {})
+      this.pendingAttempts.delete(role)
+    }
+    for (const role of [...this.activeSlots.keys()]) {
+      this.releaseActiveSlot(role)
+    }
+    this.uncommittedDirectOwners.clear()
+    this.latestGenerations.clear()
   }
 
   describe(role: StreamId): ResolvedStream | null {
-    const value = this.publicStreams.get(role)
+    const value = this.activeSlots.get(role)?.publicStream
     return value ? structuredClone(value) : null
   }
 
   /** Internal watch authority and metrics. The renderer supplies neither room nor CDN. */
   watchSource(role: StreamId): { room: string; cdn: string; bytes: number; generation: string } | null {
-    const selection = this.selections.get(role)
-    if (!selection || selection.stream.platform !== 'douyu' || !selection.stream.sourceRoom || !selection.readBytes) return null
+    const active = this.activeSlots.get(role)
+    const selection = active?.selection
+    if (!active || !selection || selection.stream.platform !== 'douyu' || !selection.stream.sourceRoom || !selection.readBytes) return null
     const bytes = selection.readBytes()
     if (!Number.isSafeInteger(bytes) || bytes < 0) return null
-    return { room: selection.stream.sourceRoom, cdn: selection.stream.douyuWatchCdn ?? '', bytes,
-      generation: `${this.activeGenerations.get(role)}:${selection.mediaRevision}` }
+    return {
+      room: selection.stream.sourceRoom,
+      cdn: selection.stream.douyuWatchCdn ?? '',
+      bytes,
+      generation: `${active.generation}:${selection.mediaRevision}`,
+    }
   }
 
   async restart(role: StreamId): Promise<ResolveResult> {
-    const selected = this.selections.get(role)
+    const selected = this.activeSlots.get(role)?.selection
     if (!selected) return refusal('播放会话尚未就绪')
     return this.resolve(selected.input, selected.platform, role, selected.quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom)
   }
 
-  private async resolveInput(input: string, platform?: PlatformKind, quality?: string, preferAdaptive = false, hlsOnly = false, confirmedRoom?: string, network: NetworkContext = networkContext(detectPlatform(input, platform)), diagnostic?: DiagnosticAttemptSink, direct?: DirectStreamOptions, lineAttempt = 0): Promise<ResolveResult> {
+  private async resolveInput(
+    input: string,
+    platform?: PlatformKind,
+    quality?: string,
+    preferAdaptive = false,
+    hlsOnly = false,
+    confirmedRoom?: string,
+    network: NetworkContext = networkContext(detectPlatform(input, platform)),
+    diagnostic?: DiagnosticAttemptSink,
+    direct?: DirectStreamOptions,
+    lineAttempt = 0,
+    extra: { disableDolby?: boolean; excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'> } = {},
+  ): Promise<ResolveResult> {
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
     const detected = detectPlatform(input, platform)
     const result = await resolveStream(input, {
       ...resolver, quality, preferAdaptive, hlsOnly,
       ...(lineAttempt > 0 ? { lineAttempt } : {}),
+      ...(extra.disableDolby ? { disableDolby: true } : {}),
+      ...(extra.excludeFormats?.size ? { excludeFormats: extra.excludeFormats } : {}),
       ...(direct?.headers ? { directHeaders: direct.headers } : {}),
       ...(direct?.label ? { directLabel: direct.label } : {}),
       resolveDouyuRoom: this.deps.resolveDouyuRoom ?? createDouyuRoomResolver(this.deps.proxy, this.deps.fetchImpl, this.deps.dns, network).resolve,
@@ -292,7 +954,14 @@ export class Acquisition implements AcquisitionService {
         ? requestUrl => this.deps.logins.twitchAuthorization!(requestUrl)
         : undefined,
     }, platform)
-    if (!result.ok) return sanitizedFailure(result)
+    if (!result.ok) {
+      const availableQualities = result.failure.availableQualities
+      const sanitized = sanitizedFailure(result)
+      if (!sanitized.ok && availableQualities) {
+        return { ok: false, failure: { ...sanitized.failure, availableQualities } }
+      }
+      return sanitized
+    }
     if (network.media && result.stream.platform === 'direct') {
       if (!/\.(?:m3u8?|mp4|m4v|m4s|webm|ogv|mov|mkv|flv|xs|ts|m2ts|aac)$/i.test(new URL(result.stream.url).pathname)) {
         result.stream.kind = await probeMediaKind(result.stream.url, result.stream.headers, this.deps.proxy, network, this.deps.fetchImpl)
@@ -318,34 +987,89 @@ export class Acquisition implements AcquisitionService {
     return result
   }
 
-  private waitUntilPlayable(role: StreamId, generation: number, adaptive = false, startupTimeoutMs?: number, minBufferSeconds = 0) {
+  private createStateWait(
+    role: StreamId,
+    generation: number,
+    adaptive = false,
+    startupTimeoutMs?: number,
+    minBufferSeconds = 0,
+    subscribeBuffer = true,
+  ) {
     let cancel = () => {}
     let active = false
+    let onState: (state: BufferState) => void = () => {}
     const promise = new Promise<void>((resolve, reject) => {
+      let settled = false
       let release = () => {}
+      const finish = (outcome: () => void) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        release()
+        outcome()
+      }
       // Playback owns the wait budget; non-playback callers retain legacy defaults.
       const timeoutMs = this.deps.readyTimeoutMs ?? startupTimeoutMs ?? (adaptive ? 480_000 : 60_000)
-      const timer = timeoutMs > 0 ? setTimeout(() => { release(); reject(new StreamFailureError({ stage: 'playback-not-ready', code: 'first-video-timeout', message: '等待直播画面超时，请重试' })) }, timeoutMs) : undefined
-      release = this.deps.buffer.subscribe((state) => {
+      const timer = timeoutMs > 0
+        ? setTimeout(() => finish(() => reject(new StreamFailureError({ stage: 'playback-not-ready', code: 'first-video-timeout', message: '等待直播画面超时，请重试' }))), timeoutMs)
+        : undefined
+      onState = (state: BufferState) => {
         if (!active || state.role !== role) return
-        if (generation !== this.generations.get(role) || this.disposed) { clearTimeout(timer); release(); reject(new Error('片源已替换')); return }
-        if (state.state === 'failed') { clearTimeout(timer); release(); reject(new StreamFailureError(state.failure ?? { stage: 'playback-not-ready', code: state.reason ?? 'buffer-failed', message: '无法获取直播画面，请重试' })) }
-        else if ((state.state === 'buffering' || state.state === 'ready') && state.hasVideo === true
-          && (state.completeSegments ?? 0) > 0 && (minBufferSeconds > 0 ? state.seconds >= minBufferSeconds : state.seconds > 0)) {
-          clearTimeout(timer); release(); resolve()
+        if (generation !== this.latestGenerations.get(role) || this.disposed) {
+          finish(() => reject(new Error('片源已替换')))
+          return
         }
-      })
-      cancel = () => { clearTimeout(timer); release(); resolve() }
+        if (state.state === 'failed') {
+          const failure = state.failure
+            ? (state.failure.stage === 'http' && !state.failure.source ? { ...state.failure, source: 'media' as const } : state.failure)
+            : { stage: 'playback-not-ready' as const, code: state.reason ?? 'buffer-failed', message: '无法获取直播画面，请重试' }
+          finish(() => reject(new StreamFailureError(failure)))
+        } else if ((state.state === 'buffering' || state.state === 'ready') && state.hasVideo === true
+          && (state.completeSegments ?? 0) > 0 && (minBufferSeconds > 0 ? state.seconds >= minBufferSeconds : state.seconds > 0)) {
+          finish(() => resolve())
+        }
+      }
+      if (subscribeBuffer) {
+        release = this.deps.buffer.subscribe(onState)
+      }
+      cancel = () => finish(() => resolve())
     })
-    // start() itself can fail before the caller reaches its await.
+    // start() / stage() itself can fail before the caller reaches its await.
     void promise.catch(() => {})
-    const cancelWait = () => {
-      cancel()
-      if (this.pendingReady.get(role) === cancelWait) this.pendingReady.delete(role)
-    }
-    this.pendingReady.set(role, cancelWait)
-    return { promise, cancel: cancelWait, activate: () => { active = true } }
+    return { promise, cancel, activate: () => { active = true }, onState }
   }
+}
+
+function toPublicStream(stream: ResolvedStream, url: string, bufferGeneration: number, notes: string[]): ResolvedStream {
+  const {
+    headers: _headers,
+    audioUrl: _audioUrl,
+    adaptive: _adaptive,
+    mediaAccess: _access,
+    douyuWatchCdn: _cdn,
+    inputContainer: _inputContainer,
+    cdnLineCount: _cdnLineCount,
+    ...publicStream
+  } = stream
+  return {
+    ...publicStream,
+    url,
+    kind: 'hls',
+    requiresProxy: false,
+    bufferGeneration,
+    notes,
+  }
+}
+
+function extractBufferRouteGeneration(url: string): string | undefined {
+  const match = /^app:\/\/app\/buffer\/[^/]+\/[^/]+\/([^/]+)\/index\.m3u8$/.exec(url)
+  return match?.[1]
+}
+
+function stripInternalFailure(result: ResolveResult): ResolveResult {
+  if (result.ok || result.failure.availableQualities === undefined) return result
+  const { availableQualities: _unused, ...clean } = result.failure
+  return { ok: false, failure: clean }
 }
 
 /** Proxied overseas live sources need a small cushion before releasing the player. */
@@ -368,8 +1092,29 @@ function retainAdaptiveQualities(previous: ResolvedStream | undefined, current: 
   const ids = new Set(current.qualities?.map(option => option.id))
   const retained = previous.qualities?.filter(option => option.adaptive && !ids.has(option.id)) ?? []
   if (!retained.length) return current
-  return { ...current, qualities: [...current.qualities ?? [], ...retained]
-    .sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.fps ?? 0) - (a.fps ?? 0)) }
+  return {
+    ...current,
+    qualities: [...current.qualities ?? [], ...retained]
+      .sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.fps ?? 0) - (a.fps ?? 0)),
+  }
+}
+
+function tagPageFailure(failure: StreamFailure): StreamFailure {
+  return failure.stage === 'http' && !failure.source ? { ...failure, source: 'page' } : failure
+}
+
+function isMediaAuthDeniedFailure(failure: { status?: number; source?: string }): boolean {
+  return (failure.status === 401 || failure.status === 403) && failure.source === 'media'
+}
+
+function isCodecRemuxFailure(failure: { code?: string; reason?: string }): boolean {
+  const code = failure.reason ?? failure.code
+  return code === 'media-codec-unsupported' || code === 'media-format-invalid'
+}
+
+function qualityLabel(stream: ResolvedStream, fallbackId?: string): string {
+  const id = stream.quality ?? fallbackId
+  return stream.qualities?.find(option => option.id === id)?.label ?? (id === '0' ? '原画' : id ?? '所选画质')
 }
 
 function refusal(message: string): ResolveResult {
@@ -377,6 +1122,16 @@ function refusal(message: string): ResolveResult {
 }
 
 function failedResult(failure: StreamFailure): ResolveResult {
-  return { ok: false, failure: { code: 'upstream-error', message: failure.message, stage: failure.stage, reason: failure.code,
-    ...(failure.detail === undefined ? {} : { detail: failure.detail }), ...(failure.status ? { status: failure.status } : {}) } }
+  return {
+    ok: false,
+    failure: {
+      code: 'upstream-error',
+      message: failure.message,
+      stage: failure.stage,
+      reason: failure.code,
+      ...(failure.source ? { source: failure.source } : {}),
+      ...(failure.detail === undefined ? {} : { detail: failure.detail }),
+      ...(failure.status ? { status: failure.status } : {}),
+    },
+  }
 }

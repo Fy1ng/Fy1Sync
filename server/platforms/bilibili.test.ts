@@ -13,7 +13,7 @@ function fixture(current = 150, accept: number[] = [150, 250, 400, 10000]) {
   } } } }
 }
 
-function dependencies(quality?: string, payload = fixture()): ResolverDeps {
+function dependencies(quality?: string, payload: unknown = fixture()): ResolverDeps {
   return { quality, fetchJson: vi.fn(async () => payload), fetchText: vi.fn(async () => { throw new Error('unexpected fetchText') }), proxify: url => url }
 }
 
@@ -50,17 +50,35 @@ describe('Bilibili actual upstream quality', () => {
     const result = await resolveBilibili('live.bilibili.com/12345', deps)
     const requestUrl = 'https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=12345&protocol=0%2C1&format=0%2C1%2C2&codec=0%2C1&qn=400&platform=web&ptype=8'
     expect(deps.cookieHeader).toHaveBeenCalledExactlyOnceWith('bilibili', requestUrl)
-    expect(deps.fetchJson).toHaveBeenCalledExactlyOnceWith(requestUrl, { headers: { Cookie: 'SESSDATA=fixture-private-session; DedeUserID=42' } })
+    expect(deps.fetchJson).toHaveBeenCalledExactlyOnceWith(requestUrl, {
+      headers: {
+        Referer: 'https://live.bilibili.com/',
+        Origin: 'https://live.bilibili.com',
+        'User-Agent': expect.stringContaining('Mozilla/5.0'),
+        Cookie: 'SESSDATA=fixture-private-session; DedeUserID=42',
+      },
+    })
     expect(result).toMatchObject({ ok: true, stream: { quality: '150' } })
+    expect(result.ok && result.stream.notes?.join(' ')).toContain('请检查哔哩哔哩登录状态或该直播间画质限制')
+    expect(result.ok && result.stream.notes?.join(' ')).not.toContain('未登录')
     expect(JSON.stringify(result)).not.toMatch(/SESSDATA|DedeUserID|fixture-private-session|Cookie/)
     expect(deps.fetchText).not.toHaveBeenCalled()
   })
 
-  it.each([undefined, ''] as const)('continues anonymously when the main cookie capability returns %s', async value => {
+  it.each([undefined, ''] as const)('continues anonymously with web headers when the main cookie capability returns %s', async value => {
     const deps = dependencies()
     if (value !== undefined) deps.cookieHeader = vi.fn(async () => value)
-    expect((await resolveBilibili('12345', deps)).ok).toBe(true)
-    expect(vi.mocked(deps.fetchJson).mock.calls[0]![1]).toBeUndefined()
+    const result = await resolveBilibili('12345', deps)
+    expect(result.ok).toBe(true)
+    // Auto-selection (no explicit quality requested) must not emit a false downgrade warning.
+    expect(result.ok && result.stream.notes).toEqual([])
+    expect(vi.mocked(deps.fetchJson).mock.calls[0]![1]).toEqual({
+      headers: {
+        Referer: 'https://live.bilibili.com/',
+        Origin: 'https://live.bilibili.com',
+        'User-Agent': expect.stringContaining('Mozilla/5.0'),
+      },
+    })
   })
 
   it('reports only explicit account-not-logged-in code as login-required without exposing upstream diagnostics', async () => {
@@ -137,11 +155,156 @@ describe('Bilibili actual upstream quality', () => {
     expect(result).toMatchObject({ ok: true, stream: { quality: '10000', url: 'https://fixture.bilivideo.com/ts.m3u8?sig=fixture' } })
   })
 
-  it('does not treat a FLV response as a playable HLS source', async () => {
-    const payload = formatsFixture(hlsFormat('flv', 10000, [10000]))
+  it('returns an HTTP-FLV stream as progressive (not HLS) when no HLS rendition is available', async () => {
+    const payload = formatsFixture({
+      format_name: 'flv',
+      codec: [{
+        codec_name: 'avc', current_qn: 10000, accept_qn: [10000],
+        base_url: '/live.flv?', url_info: [{ host: 'https://fixture.bilivideo.com', extra: 'sig=fixture' }],
+      }],
+    })
     payload.data.playurl_info.playurl.stream[0]!.protocol_name = 'http_stream'
     const result = await resolveBilibili('12345', dependencies(undefined, payload))
-    expect(result).toMatchObject({ ok: false, failure: { code: 'needs-manual-url' } })
+    expect(result).toMatchObject({
+      ok: true,
+      stream: {
+        kind: 'progressive',
+        inputContainer: 'flv',
+        quality: '10000',
+        url: 'https://fixture.bilivideo.com/live.flv?sig=fixture',
+      },
+    })
+  })
+
+  it('prefers HTTP-FLV original quality when HLS renditions are capped, and prefers HLS fMP4 or AVC FLV on ties', async () => {
+    const flvOrigin = fixture(250, [250, 400, 10000])
+    flvOrigin.data.playurl_info.playurl.stream.push({
+      protocol_name: 'http_stream',
+      format: [{
+        format_name: 'flv',
+        codec: [{
+          codec_name: 'avc', current_qn: 10000, accept_qn: [250, 400, 10000],
+          base_url: '/origin.flv', url_info: [{ host: 'https://flv.bilivideo.com', extra: 'expires=1' }],
+        }],
+      }],
+    })
+    expect(await resolveBilibili('12345', dependencies('10000', flvOrigin))).toMatchObject({
+      ok: true,
+      stream: { kind: 'progressive', inputContainer: 'flv', quality: '10000', url: 'https://flv.bilivideo.com/origin.flv?expires=1', notes: [] },
+    })
+
+    const hlsTie = fixture(10000, [250, 400, 10000])
+    hlsTie.data.playurl_info.playurl.stream.push({
+      protocol_name: 'http_stream',
+      format: [{
+        format_name: 'flv',
+        codec: [{
+          codec_name: 'avc', current_qn: 10000, accept_qn: [250, 400, 10000],
+          base_url: '/origin.flv?', url_info: [{ host: 'https://flv.bilivideo.com', extra: 'expires=1' }],
+        }],
+      }],
+    })
+    expect(await resolveBilibili('12345', dependencies('10000', hlsTie))).toMatchObject({
+      ok: true,
+      stream: { kind: 'hls', inputContainer: 'fmp4', quality: '10000', url: 'https://fixture.bilivideo.com/avc.m3u8?sig=fixture' },
+    })
+
+    const avcFlvVsHevcHls = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 250, desc: '超清' }, { qn: 10000, desc: '原画' }],
+            stream: [
+              {
+                protocol_name: 'http_hls',
+                format: [{
+                  format_name: 'fmp4',
+                  codec: [
+                    { codec_name: 'avc', current_qn: 250, accept_qn: [250, 10000], base_url: '/avc.m3u8', url_info: [{ host: 'https://hls.bilivideo.com' }] },
+                    { codec_name: 'hevc', current_qn: 10000, accept_qn: [250, 10000], base_url: '/hevc.m3u8', url_info: [{ host: 'https://hls.bilivideo.com' }] },
+                  ],
+                }],
+              },
+              {
+                protocol_name: 'http_stream',
+                format: [{
+                  format_name: 'flv',
+                  codec: [{ codec_name: 'avc', current_qn: 10000, accept_qn: [250, 10000], base_url: '/avc.flv', url_info: [{ host: 'https://flv.bilivideo.com', extra: '?sig=1' }] }],
+                }],
+              },
+            ],
+          },
+        },
+      },
+    }
+    const pickedAvcFlv = await resolveBilibili('12345', dependencies('10000', avcFlvVsHevcHls))
+    expect(pickedAvcFlv).toMatchObject({ ok: true, stream: { kind: 'progressive', quality: '10000', url: 'https://flv.bilivideo.com/avc.flv?sig=1' } })
+    expect(pickedAvcFlv.ok && pickedAvcFlv.stream.videoCodec).toBeUndefined()
+  })
+
+  it('rejects unsupported protocol/format combinations and DRM streams', async () => {
+    const invalidFormat = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            stream: [
+              {
+                protocol_name: 'http_stream',
+                format: [{ format_name: 'fmp4', codec: [{ codec_name: 'avc', current_qn: 10000, accept_qn: [10000], base_url: '/bad.mp4', url_info: [{ host: 'https://fixture.bilivideo.com' }] }] }],
+              },
+              {
+                protocol_name: 'http_hls',
+                format: [{ format_name: 'fmp4', codec: [{ codec_name: 'avc', drm: true, current_qn: 10000, accept_qn: [10000], base_url: '/drm.m3u8', url_info: [{ host: 'https://fixture.bilivideo.com' }] }] }],
+              },
+            ],
+          },
+        },
+      },
+    }
+    expect(await resolveBilibili('12345', dependencies('10000', invalidFormat))).toMatchObject({
+      ok: false,
+      failure: { code: 'needs-manual-url' },
+    })
+  })
+
+  it('only marks higher tiers requiresLogin on genuine downgrade, never when requesting a lower tier returns higher qn', async () => {
+    const staleDeps = dependencies('10000', fixture(250, [150, 250, 400, 10000]))
+    staleDeps.cookieHeader = vi.fn(async () => 'buvid3=anon-id; DedeUserID=42')
+    const staleResult = await resolveBilibili('12345', staleDeps)
+    expect(staleResult).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '250',
+        qualities: [
+          { id: '10000', label: '原画', requiresLogin: true },
+          { id: '400', label: '蓝光', requiresLogin: true },
+          { id: '250', label: '超清' },
+          { id: '150', label: '高清' },
+        ],
+      },
+    })
+
+    // Anonymous viewer requests 150 and server returns AVC 250 (current > requested):
+    // must NOT falsely mark 400 or 10000 as requiresLogin!
+    const returnedHigher = await resolveBilibili('12345', dependencies('150', fixture(250, [150, 250, 400, 10000])))
+    expect(returnedHigher).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '250',
+        notes: ['所选画质不可用，已切换为超清'],
+      },
+    })
+    expect(returnedHigher.ok && returnedHigher.stream.qualities?.every(item => !item.requiresLogin)).toBe(true)
+
+    // Auto-selection (undefined / 'auto') returning 250 does not emit a false downgrade warning.
+    for (const autoQ of [undefined, 'auto'] as const) {
+      const autoRes = await resolveBilibili('12345', dependencies(autoQ, fixture(250, [150, 250, 400, 10000])))
+      expect(autoRes).toMatchObject({ ok: true, stream: { quality: '250', notes: [] } })
+    }
   })
 
   it.each([undefined, 'auto', 'garbage', '-1', '400&extra=1'])('defaults an unset or invalid selection to original quality: %s', async quality => {
@@ -204,9 +367,79 @@ describe('Bilibili actual upstream quality', () => {
       stream: {
         url: 'https://cdn-b.bilivideo.com/4k.m3u8?line=1',
         quality: '20000',
+        videoCodec: 'hevc',
+        qualities: [
+          { id: '20000', label: '4K', videoCodec: 'hevc' },
+          { id: '10000', label: '原画', videoCodec: 'hevc' },
+        ],
       },
     })
     const lower = await resolveBilibili('12345', dependencies('150', fixture(150, [80, 150, 250, 400])))
     expect(lower.ok && lower.stream.qualities?.every(item => !item.requiresLogin)).toBe(true)
+  })
+
+  it('prefers AAC over Dolby E-AC-3 and fMP4 over FLV+E-AC-3, marks audioCodec, and honors disableDolby', async () => {
+    const dolbyMix = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 250, desc: '超清' }, { qn: 10000, desc: '原画' }, { qn: 30000, desc: '杜比' }],
+            stream: [
+              {
+                protocol_name: 'http_stream',
+                format: [{
+                  format_name: 'flv',
+                  codec: [
+                    { codec_name: 'hevc', current_qn: 30000, accept_qn: [250, 10000, 30000], dolby_type: 1, hdr_type: 1, base_url: '/dolby.flv', url_info: [{ host: 'https://cdn.bilivideo.com' }] },
+                  ],
+                }],
+              },
+              {
+                protocol_name: 'http_hls',
+                format: [{
+                  format_name: 'fmp4',
+                  codec: [
+                    { codec_name: 'hevc', current_qn: 30000, accept_qn: [250, 10000, 30000], dolby_type: 1, hdr_type: 1, base_url: '/dolby.m3u8?', url_info: [{ host: 'https://cdn.bilivideo.com', extra: 'sig=1' }] },
+                  ],
+                }],
+              },
+            ],
+          },
+        },
+      },
+    }
+    const deps = dependencies('30000', dolbyMix)
+    const dolbyRes = await resolveBilibili('12345', deps)
+    expect(new URL(vi.mocked(deps.fetchJson).mock.calls[0]![0]).searchParams.get('dolby')).toBe('5')
+    // Must pick fMP4 over FLV+E-AC-3 and mark audioCodec: 'eac3'.
+    expect(dolbyRes).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '30000',
+        videoCodec: 'hevc',
+        audioCodec: 'eac3',
+        inputContainer: 'fmp4',
+        url: 'https://cdn.bilivideo.com/dolby.m3u8?sig=1',
+      },
+    })
+
+    // When both AAC and Dolby E-AC-3 deliver 30000, prefer compatible AAC over E-AC-3.
+    const withAac = structuredClone(dolbyMix)
+    withAac.data.playurl_info.playurl.stream[1]!.format[0]!.codec.push({
+      codec_name: 'hevc', current_qn: 30000, accept_qn: [250, 10000, 30000], dolby_type: 0, hdr_type: 1,
+      base_url: '/aac-hdr.m3u8?', url_info: [{ host: 'https://cdn.bilivideo.com', extra: 'sig=2' }],
+    })
+    const aacRes = await resolveBilibili('12345', dependencies('30000', withAac))
+    expect(aacRes).toMatchObject({ ok: true, stream: { quality: '30000', videoCodec: 'hevc', url: 'https://cdn.bilivideo.com/aac-hdr.m3u8?sig=2' } })
+    expect(aacRes.ok && aacRes.stream.audioCodec).toBeUndefined()
+
+    // disableDolby omits dolby=5 and excludes dolby_type > 0 renditions.
+    const noDolbyDeps = dependencies('30000', withAac)
+    noDolbyDeps.disableDolby = true
+    const noDolbyRes = await resolveBilibili('12345', noDolbyDeps)
+    expect(new URL(vi.mocked(noDolbyDeps.fetchJson).mock.calls[0]![0]).searchParams.get('dolby')).toBeNull()
+    expect(noDolbyRes).toMatchObject({ ok: true, stream: { url: 'https://cdn.bilivideo.com/aac-hdr.m3u8?sig=2' } })
   })
 })

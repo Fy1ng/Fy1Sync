@@ -2,6 +2,7 @@ import { diagnosticDetails } from './errorDetails'
 import type { ErrorDetails } from '../src/core/errorDetails'
 
 export type StreamFailureStage = 'resolve' | 'proxy' | 'connect' | 'http' | 'stall' | 'playback-not-ready'
+export type StreamFailureSource = 'page' | 'media'
 
 /** Public messages stay fixed; original diagnostics are bounded and redacted. */
 export interface StreamFailure {
@@ -9,6 +10,8 @@ export interface StreamFailure {
   code: string
   message: string
   status?: number
+  /** Distinguishes room-page/API HTTP errors from media CDN playback errors. */
+  source?: StreamFailureSource
   detail?: ErrorDetails
 }
 
@@ -77,9 +80,15 @@ export function streamFailureHint(code: unknown): string | undefined {
   return '请检查媒体地址和网络设置'
 }
 
-export function httpFailure(status: number, detail?: unknown): StreamFailure {
-  return { stage: 'http', code: `http-${status}`, message: `服务器返回 HTTP ${status}`, status,
-    ...(detail === undefined ? {} : { detail: diagnosticDetails(detail) }) }
+export function httpFailure(status: number, detail?: unknown, source?: StreamFailureSource): StreamFailure {
+  return {
+    stage: 'http',
+    code: `http-${status}`,
+    message: `服务器返回 HTTP ${status}`,
+    status,
+    ...(source ? { source } : {}),
+    ...(detail === undefined ? {} : { detail: diagnosticDetails(detail) }),
+  }
 }
 
 /** Inspect diagnostics only for a bounded whitelist. Never forward source text. */
@@ -93,7 +102,7 @@ function classifyFfmpegText(text: string): StreamFailure | undefined {
   }
   const status = /(?:Server returned|HTTP error|HTTP\/\d(?:\.\d)?)[ :]+([45]\d{2})\b/i.exec(text)
   if (status) return Number(status[1]) === 407
-    ? { stage: 'proxy', code: 'proxy-rejected', message: '代理拒绝连接或认证失败' } : httpFailure(Number(status[1]))
+    ? { stage: 'proxy', code: 'proxy-rejected', message: '代理拒绝连接或认证失败' } : httpFailure(Number(status[1]), undefined, 'media')
   if (/certificate|cert verify|unable to verify|self[- ]signed/i.test(text)) {
     return { stage: 'connect', code: 'tls-certificate', message: '服务器证书校验失败' }
   }
@@ -109,7 +118,7 @@ function classifyFfmpegText(text: string): StreamFailure | undefined {
   if (/invalid data found when processing input|invalid (?:media|container|playlist)|error parsing (?:the )?header|moov atom not found|could not detect (?:the )?format/i.test(text)) {
     return streamFailureForCode('media-format-invalid')
   }
-  if (/unknown decoder|decoder .*not found|unsupported codec|codec .*not (?:currently )?supported|could not find codec parameters/i.test(text)) {
+  if (/unknown decoder|decoder .*not found|unsupported codec|codec .*not (?:currently )?supported|could not find codec parameters|not supported by the bitstream filter|error initializing bitstream filter|sample rate not set|could not write header \(incorrect codec parameters/i.test(text)) {
     return streamFailureForCode('media-codec-unsupported')
   }
   return undefined
@@ -136,7 +145,8 @@ function classifyNetworkDetails(error: unknown, fallbackStage: StreamFailureStag
       if (failure && typeof failure === 'object') {
         const original = failure as StreamFailure
         const safe = streamFailureForCode(original.code) ?? classifyNetworkDetails(undefined, original.stage)
-        return { ...safe, ...(original.detail === undefined ? {} : { detail: diagnosticDetails(original.detail) }) }
+        const source = original.source === 'page' || original.source === 'media' ? original.source : undefined
+        return { ...safe, ...(source ? { source } : {}), ...(original.detail === undefined ? {} : { detail: diagnosticDetails(original.detail) }) }
       }
     }
     current = item.cause
