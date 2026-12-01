@@ -230,6 +230,30 @@ describe('player shortcut settings', () => {
       switchAudioSource: ['KeyS'],
     })
   })
+
+  it('ignores IME composing events while recording a shortcut binding', async () => {
+    const { session } = mount()
+    generalPage('快捷键')
+    const officialRow = shortcutRow('开关画面声音')
+    const button = officialRow.getByRole('button', { name: '开关画面声音：修改 1' })
+    fireEvent.click(button)
+    expect(officialRow.getByText('按下新按键')).toBeInTheDocument()
+
+    const composingEvent = new KeyboardEvent('keydown', { code: 'KeyM', isComposing: true, bubbles: true, cancelable: true })
+    const keyCode229Event = new KeyboardEvent('keydown', { code: 'KeyQ', bubbles: true, cancelable: true })
+    Object.defineProperty(keyCode229Event, 'keyCode', { value: 229 })
+    button.dispatchEvent(composingEvent)
+    button.dispatchEvent(keyCode229Event)
+
+    expect(composingEvent.defaultPrevented).toBe(false)
+    expect(keyCode229Event.defaultPrevented).toBe(false)
+    expect(session.settings.shortcuts.toggleOfficialMute).toEqual(['Digit1'])
+    expect(officialRow.getByText('按下新按键')).toBeInTheDocument()
+
+    // A subsequent real key still binds cleanly.
+    await act(async () => { fireEvent.keyDown(button, { code: 'KeyM' }) })
+    expect(loadSettings().shortcuts.toggleOfficialMute).toEqual(['KeyM'])
+  })
 })
 
 describe('account logout confirmation', () => {

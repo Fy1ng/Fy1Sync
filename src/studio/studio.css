@@ -1188,6 +1188,20 @@ body,
   opacity: 0.45;
 }
 
+.studio .volume[data-transient-muted] input {
+  opacity: 0.6;
+}
+
+.studio .volume-cast-note {
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--drift);
+  white-space: nowrap;
+}
+
 .studio .volume-mute {
   display: inline-flex;
   align-items: center;

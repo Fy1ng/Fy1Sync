@@ -5,6 +5,8 @@ import type { CastState } from '../../electron/cast/castManager'
 import { apiClient } from '../app/apiClient'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
+import { SETTINGS_KEY } from '../app/settings'
+import { primeMediaElement } from '../test/setup'
 import { CastButton } from './CastButton'
 
 function idleCastState(overrides: Partial<CastState> = {}): CastState {
@@ -117,7 +119,10 @@ describe('CastButton', () => {
     })
     session.setMuted('official', false)
     session.flush()
-    const persistedBefore = window.localStorage.getItem('stream-syncer:settings')
+    const persistedBefore = window.localStorage.getItem(SETTINGS_KEY)
+    expect(persistedBefore).not.toBeNull()
+    expect(JSON.parse(persistedBefore!).muted.official).toBe(false)
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
 
     rerender(
       <SessionProvider session={session}>
@@ -140,12 +145,15 @@ describe('CastButton', () => {
     // Ephemeral local mute silences audio elements without overwriting persisted user settings / localStorage
     expect(session.engine.element('official').muted).toBe(true)
     expect(session.snapshot.settings.muted.official).toBe(false)
-    expect(window.localStorage.getItem('stream-syncer:settings')).toBe(persistedBefore)
+    expect(window.localStorage.getItem(SETTINGS_KEY)).toBe(persistedBefore)
+    expect(setItemSpy).not.toHaveBeenCalledWith(SETTINGS_KEY, expect.anything())
 
     await user.click(screen.getByRole('button', { name: '停止投屏并释放端口' }))
     await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('stopCast', undefined))
     expect(session.engine.element('official').muted).toBe(false)
     expect(session.snapshot.settings.muted.official).toBe(false)
+    expect(window.localStorage.getItem(SETTINGS_KEY)).toBe(persistedBefore)
+    expect(setItemSpy).not.toHaveBeenCalledWith(SETTINGS_KEY, expect.anything())
   })
 
   it('falls back to idle for incomplete IPC responses and malformed state pushes', async () => {
@@ -304,6 +312,7 @@ describe('CastButton', () => {
       await session.loadSource(role, {
         input: role, url: `app://app/test-sources/${role}.mp4`, kind: 'file', label: role, viaProxy: false, loop: false,
       })
+      primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
     }
     session.flush()
 
@@ -338,5 +347,91 @@ describe('CastButton', () => {
     expect(muteSwitch).toBeChecked()
     expect(session.engine.element('official').muted).toBe(true)
     expect(session.engine.element('commentary').muted).toBe(true)
+  })
+
+  it('respects mute toggle changes made while startCast is in flight and rejects stale startCast responses after stopCast', async () => {
+    const user = userEvent.setup()
+    const baseState = idleCastState()
+    const startingState = idleCastState({ phase: 'starting' })
+    const activeState = idleCastState({
+      phase: 'active',
+      endpoints: {
+        baseUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef',
+        hlsUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/index.m3u8',
+        tsUrl: null,
+        mp4Url: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/live.mp4',
+        watchUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/watch',
+        bindAddress: '192.168.1.23',
+        port: 54321,
+      },
+    })
+    let featureListener: ((event: { topic: string; data: unknown }) => void) | undefined
+    subscribeSpy.mockImplementation(cb => {
+      featureListener = cb as typeof featureListener
+      return () => {}
+    })
+    const startDeferreds: Array<(value: { ok: true; value: CastState }) => void> = []
+    featureSpy.mockImplementation(async (method) => {
+      if (method === 'getCastState') return { ok: true, value: baseState } as never
+      if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: false, ruleExists: false, programMatches: false } } as never
+      if (method === 'scanCastDevices') return { ok: true, value: baseState } as never
+      if (method === 'startCast') {
+        return await new Promise<{ ok: true; value: CastState }>(resolve => { startDeferreds.push(resolve) }) as never
+      }
+      if (method === 'stopCast') return { ok: true, value: baseState } as never
+      return { ok: true, value: { accepted: true } } as never
+    })
+
+    await session.loadSource('commentary', {
+      input: 'commentary', url: 'app://app/test-sources/commentary.mp4', kind: 'file', label: 'Commentary', viaProxy: false, loop: false,
+    })
+    primeMediaElement(session.engine.element('commentary'), { duration: 600, currentTime: 100 })
+    session.flush()
+
+    render(<SessionProvider session={session}><CastButton /></SessionProvider>)
+    await user.click(screen.getByRole('button', { name: '局域网投屏' }))
+    const muteSwitch = await screen.findByRole('switch', { name: /投屏时静音本机/ })
+    expect(muteSwitch).toBeChecked()
+
+    // Case 1: Start while checked, then uncheck during starting -> resolving active must NOT re-mute PC.
+    await user.click(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' }))
+    act(() => { featureListener?.({ topic: 'cast', data: startingState }) })
+    expect(session.engine.element('commentary').muted).toBe(true)
+    await user.click(muteSwitch)
+    expect(muteSwitch).not.toBeChecked()
+    expect(session.engine.element('commentary').muted).toBe(false)
+    await act(async () => { startDeferreds.shift()!({ ok: true, value: activeState }) })
+    expect(muteSwitch).not.toBeChecked()
+    expect(session.engine.element('commentary').muted).toBe(false)
+
+    // Stop cast so we can test the opposite transition.
+    await user.click(screen.getByRole('button', { name: '停止投屏并释放端口' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' })).toBeEnabled())
+
+    // Case 2: Start while unchecked, then re-check BEFORE starting push arrives -> resolving active MUST mute PC.
+    expect(muteSwitch).not.toBeChecked()
+    await user.click(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' }))
+    await user.click(muteSwitch)
+    expect(muteSwitch).toBeChecked()
+    expect(session.engine.element('commentary').muted).toBe(false)
+    await act(async () => { startDeferreds.shift()!({ ok: true, value: activeState }) })
+    expect(muteSwitch).toBeChecked()
+    expect(session.engine.element('commentary').muted).toBe(true)
+
+    // Stop cast, then test Case 3: stale startCast resolving after auto-stop stopCast is rejected.
+    await user.click(screen.getByRole('button', { name: '停止投屏并释放端口' }))
+    await waitFor(() => expect(session.engine.element('commentary').muted).toBe(false))
+    await user.click(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' }))
+    const staleStart = startDeferreds.shift()!
+    act(() => { featureListener?.({ topic: 'cast', data: startingState }) })
+    expect(session.engine.element('commentary').muted).toBe(true)
+    act(() => {
+      session.unloadSource('commentary')
+      session.flush()
+    })
+    await waitFor(() => expect(session.engine.element('commentary').muted).toBe(false))
+    await act(async () => { staleStart({ ok: true, value: activeState }) })
+    expect(session.engine.element('commentary').muted).toBe(false)
+    expect(screen.queryByRole('button', { name: '局域网投屏' })).toBeNull()
   })
 })

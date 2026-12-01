@@ -45,22 +45,34 @@ export function Volumes(): React.ReactNode {
 
 function Volume({ role }: { role: SourceRole }): React.ReactNode {
   const session = useSession()
-  const { media, settings } = useSessionSnapshot()
+  const { media, settings, transientMuted } = useSessionSnapshot()
   const state = media[role]
-  const level = state.muted ? 0 : state.volume
+  const persistedMuted = settings.muted[role] || settings.volume[role] <= 0
+  const level = persistedMuted ? 0 : settings.volume[role]
   const percent = Math.round(level * 100)
+  const castMuted = transientMuted?.[role] === true
   const label = ROLE_LABEL[role]
-  const actionLabel = level === 0 ? `取消${label}静音` : `${label}静音`
+  const actionLabel = persistedMuted ? `取消${label}静音` : `${label}静音`
   const muteAction = role === 'official' ? 'toggleOfficialMute' : 'toggleCommentaryMute'
+  const baseTitle = shortcutTitle(actionLabel, settings.shortcuts[muteAction], settings.shortcutsEnabled)
+  const buttonTitle = castMuted ? `${baseTitle}（投屏时已静音本机）` : baseTitle
   return (
-    <div className="volume" data-role={role} data-empty={state.status === 'empty' || undefined}>
-      <button type="button" className="volume-mute" onClick={() => session.toggleMute(role)} aria-pressed={level === 0}
-        aria-label={actionLabel} title={shortcutTitle(actionLabel, settings.shortcuts[muteAction], settings.shortcutsEnabled)}>
-        <Icon name={level === 0 ? 'mute' : 'volume'} />
+    <div
+      className="volume"
+      data-role={role}
+      data-empty={state.status === 'empty' || undefined}
+      data-transient-muted={castMuted || undefined}
+    >
+      <button type="button" className="volume-mute" onClick={() => session.toggleMute(role)} aria-pressed={persistedMuted}
+        aria-label={actionLabel} title={buttonTitle}>
+        <Icon name={persistedMuted ? 'mute' : 'volume'} />
         <span className="volume-name">{label}</span>
+        {castMuted && <span className="volume-cast-note" aria-label="投屏已静音本机">投屏静音</span>}
       </button>
       <input type="range" min={0} max={100} step={1} value={percent} aria-label={`${label}音量`}
-        aria-valuetext={`${percent}%`} style={{ '--fill': `${percent}%` } as React.CSSProperties}
+        aria-valuetext={castMuted ? `${percent}%（投屏时已静音本机）` : `${percent}%`}
+        title={castMuted ? `${label}音量 ${percent}%（投屏时已静音本机，停止投屏后生效）` : undefined}
+        style={{ '--fill': `${percent}%` } as React.CSSProperties}
         onChange={(event) => session.setVolume(role, Number(event.target.value) / 100)} />
     </div>
   )

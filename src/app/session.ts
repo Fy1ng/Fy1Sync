@@ -111,9 +111,10 @@ export const CHAT_HISTORY_LIMIT = 2000
 export interface SessionSnapshot {
   media: EngineState
   settings: AppSettings
+  transientMuted: Readonly<Partial<Record<SourceRole, boolean>>>
   danmakuPreferences: DanmakuPreferences
   pipPresentationReduced: boolean
-  pipAudioOwner: 'main' | 'pip'
+  pipAudioOwner: 'main' | 'pip' | 'pending'
   appliedRewind: AppliedRewind
   /** Offset the two sources currently carry, derived from `appliedRewind`. */
   offsetSeconds: number
@@ -221,6 +222,10 @@ const DANMAKU_STATE_TEXT: Record<string, string> = {
   closed: '弹幕连接已关闭',
 }
 
+function hasDesktopBridge(): boolean {
+  return typeof window !== 'undefined' && typeof window.streamSyncer?.invoke === 'function'
+}
+
 export class Session {
   private frameSampler: FrameHashSampler | null = null
   private frameStatus = '两路载入后开始积累共同画面'
@@ -284,8 +289,9 @@ export class Session {
     timer: ReturnType<typeof setInterval>
   } | null = null
   private pipPresentationReduced = false
-  private pipAudioOwnerValue: 'main' | 'pip' = 'main'
+  private pipAudioOwnerValue: 'main' | 'pip' | 'pending' = hasDesktopBridge() ? 'pending' : 'main'
   private pipStateRevision = 0
+  private pipStateSettled = !hasDesktopBridge()
   private readonly pendingQualityWaits = new Set<() => void>()
   private readonly revivingBuffer = new Set<SourceRole>()
   private readonly lastBufferRevivalAt: Record<SourceRole, number> = { official: -Infinity, commentary: -Infinity }
@@ -425,6 +431,7 @@ export class Session {
         this.configureDanmakuProcessing((event.data as { preferences?: unknown }).preferences)
       } else if (event.topic === 'pip' && event.data && typeof event.data === 'object') {
         this.pipStateRevision += 1
+        this.pipStateSettled = true
         this.applyPipState(event.data)
       }
     })
@@ -452,7 +459,7 @@ export class Session {
     return this.settingsValue
   }
 
-  get pipAudioOwner(): 'main' | 'pip' {
+  get pipAudioOwner(): 'main' | 'pip' | 'pending' {
     return this.pipAudioOwnerValue
   }
 
@@ -495,6 +502,7 @@ export class Session {
     return {
       media,
       settings: this.settingsValue,
+      transientMuted: { ...this.transientMuted },
       danmakuPreferences: { ...this.danmakuPreferences },
       pipPresentationReduced: this.pipPresentationReduced,
       pipAudioOwner: this.pipAudioOwnerValue,
@@ -815,12 +823,27 @@ export class Session {
     void apiClient.feature('getDanmakuFeatures', undefined).then(result => {
       if (!this.disposed && result?.ok) this.configureDanmakuProcessing(result.value.preferences)
     })
-    const pipRevisionAtBoot = this.pipStateRevision
-    void apiClient.feature('getEnhancedPip', undefined).then(result => {
-      if (!this.disposed && pipRevisionAtBoot === this.pipStateRevision && result?.ok) {
-        this.applyPipState(result.value)
+    if (hasDesktopBridge()) {
+      if (!this.pipStateSettled && this.pipAudioOwnerValue !== 'pending') {
+        this.pipAudioOwnerValue = 'pending'
+        this.notify()
       }
-    }).catch(() => {})
+      const pipRequestRevision = ++this.pipStateRevision
+      void apiClient.feature('getEnhancedPip', undefined).then(result => {
+        if (this.disposed || pipRequestRevision !== this.pipStateRevision) return
+        this.pipStateSettled = true
+        if (result?.ok) this.applyPipState(result.value, 'main')
+        else this.setPipAudioOwner('main')
+      }).catch(() => {
+        if (!this.disposed && pipRequestRevision === this.pipStateRevision) {
+          this.pipStateSettled = true
+          this.setPipAudioOwner('main')
+        }
+      })
+    } else if (this.pipAudioOwnerValue === 'pending') {
+      this.pipStateSettled = true
+      this.setPipAudioOwner('main')
+    }
     // Before the first await, so re-entering the page resumes on the spot instead of
     // waiting on the network. This is also what restores a *persisted* toggle: settings
     // reload with `autoSyncEnabled: true`, but only `setAutoSyncEnabled` ever armed the
@@ -918,7 +941,7 @@ export class Session {
 
   private isRolePlayable(role: SourceRole): boolean {
     const state = this.engine.getState()[role]
-    return state.descriptor !== null && state.status !== 'empty' && state.status !== 'error'
+    return state.descriptor !== null && state.status === 'ready'
   }
 
   private unmuteVolumeFor(role: SourceRole): number {
@@ -1435,19 +1458,26 @@ export class Session {
 
   /** Track whether the enhanced PiP window currently owns playback audio. */
   setPipAudioOwner(owner: 'main' | 'pip'): void {
-    if (this.disposed || this.pipAudioOwnerValue === owner) return
+    if (this.disposed) return
+    this.pipStateSettled = true
+    if (this.pipAudioOwnerValue === owner) return
     this.pipAudioOwnerValue = owner
     this.notify()
   }
 
-  private applyPipState(raw: unknown): void {
-    if (!raw || typeof raw !== 'object') return
+  private applyPipState(raw: unknown, fallbackOwner?: 'main'): void {
+    if (!raw || typeof raw !== 'object') {
+      if (fallbackOwner) this.setPipAudioOwner(fallbackOwner)
+      return
+    }
     const value = raw as { phase?: unknown; audioOwner?: unknown; options?: { lowPower?: unknown } }
     this.setPresentationReduced(value.phase === 'ready' && value.options?.lowPower === true)
     if (value.audioOwner === 'pip' || value.audioOwner === 'main') {
       this.setPipAudioOwner(value.audioOwner)
     } else if (value.phase === 'closed' || value.phase === 'failed') {
       this.setPipAudioOwner('main')
+    } else if (fallbackOwner) {
+      this.setPipAudioOwner(fallbackOwner)
     }
   }
   /**

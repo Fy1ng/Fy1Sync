@@ -530,18 +530,72 @@ describe('Session audio', () => {
     expect(session.settings.audioRole).toBe('commentary')
     expect(storage.entries.get('stream-sync.settings.v1')).toBe(savedBefore)
 
-    // A fatally errored slot is also not playable as a switch target.
-    await session.loadSource('official', descriptor({ kind: 'hls', url: 'https://example.test/broken.m3u8' }))
-    const broken = engine.getState().official
-    if (broken.status !== 'error') {
-      // Simulate fatal playback error via invalid media URL rejection on reload.
-      vi.spyOn(engine, 'getState').mockReturnValueOnce({
-        ...engine.getState(),
-        official: { ...broken, status: 'error' },
-      })
+    // A slot that is still loading (not ready yet) must not be switched to or silence commentary.
+    const loadingHarness = await harness({ load: false })
+    await loadingHarness.session.loadSource('commentary', descriptor({ label: '解说直播' }))
+    primeMediaElement(loadingHarness.engine.element('commentary'), { duration: 600, currentTime: 100 })
+    await loadingHarness.session.loadSource('official', descriptor({ url: 'https://example.test/loading.mp4' }))
+    const loadingSavedBefore = loadingHarness.storage.entries.get('stream-sync.settings.v1')
+    expect(loadingHarness.engine.getState().official.status).toBe('loading')
+    expect(loadingHarness.engine.getState().commentary.status).toBe('ready')
+    expect(loadingHarness.session.switchAudioRole()).toBeNull()
+    expect(loadingHarness.engine.element('commentary').muted).toBe(false)
+    expect(loadingHarness.session.settings.muted).toEqual({ official: true, commentary: false })
+    expect(loadingHarness.storage.entries.get('stream-sync.settings.v1')).toBe(loadingSavedBefore)
+
+    // A real <video> error event driving official into 'error' must also reject switchAudioRole().
+    const officialVideo = loadingHarness.engine.element('official')
+    Object.defineProperty(officialVideo, 'error', {
+      configurable: true,
+      value: { code: 4, message: 'MEDIA_ERR_SRC_NOT_SUPPORTED' },
+    })
+    officialVideo.dispatchEvent(new Event('error'))
+    expect(loadingHarness.engine.getState().official.status).toBe('error')
+    expect(loadingHarness.session.switchAudioRole()).toBeNull()
+    expect(loadingHarness.engine.element('commentary').muted).toBe(false)
+    expect(loadingHarness.session.settings.muted).toEqual({ official: true, commentary: false })
+    expect(loadingHarness.storage.entries.get('stream-sync.settings.v1')).toBe(loadingSavedBefore)
+  })
+
+  it('tracks pipAudioOwner as pending until boot settles and ignores out-of-order boot responses', async () => {
+    const pipReplies: Array<(value: unknown) => void> = []
+    vi.stubGlobal('streamSyncer', {
+      invoke: vi.fn((method: string) => {
+        if (method === 'getEnhancedPip') {
+          return new Promise(resolve => { pipReplies.push(resolve) })
+        }
+        return Promise.resolve({ ok: true, value: {} })
+      }),
+      subscribeDanmaku: () => () => {},
+      subscribeFeatures: () => () => {},
+    })
+    try {
+      const { session } = await harness({ load: false })
+      expect(session.pipAudioOwner).toBe('pending')
+
+      void session.boot()
+      void session.boot()
+      expect(pipReplies).toHaveLength(2)
+
+      // Newer boot response resolves first as 'pip'; stale earlier response resolving 'main' is ignored.
+      pipReplies[1]!({ ok: true, value: { phase: 'ready', audioOwner: 'pip', options: { lowPower: false } } })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(session.pipAudioOwner).toBe('pip')
+
+      pipReplies[0]!({ ok: true, value: { phase: 'closed', audioOwner: 'main', options: { lowPower: false } } })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(session.pipAudioOwner).toBe('pip')
+
+      // A failed getEnhancedPip on a fresh session settles 'pending' back to 'main'.
+      const fresh = await harness({ load: false })
+      expect(fresh.session.pipAudioOwner).toBe('pending')
+      void fresh.session.boot()
+      pipReplies[2]!({ ok: false, code: 'unavailable', message: 'unavailable' })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(fresh.session.pipAudioOwner).toBe('main')
+    } finally {
+      vi.unstubAllGlobals()
     }
-    expect(session.switchAudioRole()).toBeNull()
-    expect(engine.element('commentary').muted).toBe(false)
   })
 })
 

@@ -68,7 +68,7 @@ export function DanmakuPanel({ onClose, stageRef }: {
   const lineSliderValue = danmaku.maxLines <= 0 ? unlimitedSlot : Math.min(danmaku.maxLines, maxStageLines)
 
   return (
-    <aside className="float-panel" aria-label="弹幕设置"
+    <aside className="float-panel" aria-label="弹幕设置" data-popover-open="true"
       onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
       <header className="float-head">
         <h2>弹幕</h2>

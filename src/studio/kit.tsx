@@ -41,6 +41,7 @@ export function Popover({ id, open, onOpen, onClose, anchor = null, className = 
     // Without native popovers (jsdom) the attribute alone would hide the panel for good.
     <div ref={ref} id={id} popover={NATIVE_POPOVER ? 'auto' : undefined} className={`pop ${className}`.trim()} role="dialog" aria-label={label}
       data-open={open || undefined}
+      data-popover-open={open ? 'true' : undefined}
       onToggle={(event) => {
         const shown = event.newState === 'open'
         if (shown && !open) onOpen?.()

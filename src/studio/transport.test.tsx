@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import userEvent from '@testing-library/user-event'
 import { Session, type SessionSnapshot } from '../app/session'
-import { Timeline } from './transport'
+import { Timeline, Volumes } from './transport'
 
 let session: Session
 let snapshot: SessionSnapshot
@@ -115,5 +115,57 @@ describe('timeline keyboard commits', () => {
     snapshot = { ...snapshot, liveCatchingUp: true }
     rerender(<Timeline />)
     expect(screen.getByRole('button', { name: '同步中 1.25×' })).toBeInTheDocument()
+  })
+})
+
+describe('dock volume controls during cast local mute', () => {
+  it('reflects persisted volume and mute state while clearly marking cast local mute override', () => {
+    session.setTransientMute('official', true)
+    session.setTransientMute('commentary', true)
+    snapshot = session.flush()
+
+    const { rerender } = render(<Volumes />)
+    const commentaryBtn = screen.getByRole('button', { name: '解说静音' })
+    const commentarySlider = screen.getByRole('slider', { name: '解说音量' })
+    expect(commentaryBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(commentaryBtn).toHaveAttribute('title', expect.stringContaining('投屏时已静音本机'))
+    expect(commentarySlider).toHaveValue('100')
+    expect(commentarySlider).toHaveAttribute('aria-valuetext', '100%（投屏时已静音本机）')
+    expect(screen.getAllByText('投屏静音')).toHaveLength(2)
+
+    // Dragging the slider updates persisted volume to 42% without jumping back to 0%, keeping PC muted.
+    fireEvent.change(commentarySlider, { target: { value: '42' } })
+    snapshot = session.flush()
+    rerender(<Volumes />)
+    expect(session.settings.volume.commentary).toBeCloseTo(0.42, 3)
+    expect(session.settings.muted.commentary).toBe(false)
+    expect(session.engine.element('commentary').muted).toBe(true)
+    expect(screen.getByRole('slider', { name: '解说音量' })).toHaveValue('42')
+
+    // Clicking "解说静音" actually mutes the persisted setting (matching its label).
+    fireEvent.click(screen.getByRole('button', { name: '解说静音' }))
+    snapshot = session.flush()
+    rerender(<Volumes />)
+    expect(session.settings.muted.commentary).toBe(true)
+    expect(screen.getByRole('button', { name: '取消解说静音' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('slider', { name: '解说音量' })).toHaveValue('0')
+
+    // Clicking "取消解说静音" restores persisted 42% while PC remains transiently muted until cast stops.
+    fireEvent.click(screen.getByRole('button', { name: '取消解说静音' }))
+    snapshot = session.flush()
+    rerender(<Volumes />)
+    expect(session.settings.muted.commentary).toBe(false)
+    expect(session.settings.volume.commentary).toBeCloseTo(0.42, 3)
+    expect(session.engine.element('commentary').muted).toBe(true)
+    expect(screen.getByRole('slider', { name: '解说音量' })).toHaveValue('42')
+
+    // Releasing cast transient mute removes the badge and restores PC playback at 42%.
+    session.setTransientMute('official', null)
+    session.setTransientMute('commentary', null)
+    snapshot = session.flush()
+    rerender(<Volumes />)
+    expect(screen.queryByText('投屏静音')).toBeNull()
+    expect(session.engine.element('commentary').muted).toBe(false)
+    expect(session.engine.element('commentary').volume).toBeCloseTo(0.42, 3)
   })
 })

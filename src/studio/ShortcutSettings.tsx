@@ -34,6 +34,7 @@ export function ShortcutSettings(): React.ReactNode {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
+      if (event.isComposing || event.keyCode === 229) return
       if ((event.key === 'Escape' || event.code === 'Escape') && (edit || event.repeat)) {
         event.preventDefault()
         event.stopPropagation()

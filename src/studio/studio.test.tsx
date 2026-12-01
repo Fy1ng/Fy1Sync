@@ -24,6 +24,7 @@ const sessions: Session[] = []
 const embeddedLoginListeners = new Set<(state: EmbeddedLoginState | null) => void>()
 const featureListeners = new Set<Parameters<NonNullable<StreamSyncerBridge['subscribeFeatures']>>[0]>()
 let mockEnhancedPipState: Record<string, unknown> = { phase: 'closed', streamId: null, audioOwner: 'main' }
+let mockEnhancedPipHandler: (() => Promise<unknown>) | null = null
 
 function makeSession(): Session {
   const session = new Session({ createSampler: () => null })
@@ -41,11 +42,15 @@ beforeEach(() => {
   embeddedLoginListeners.clear()
   featureListeners.clear()
   mockEnhancedPipState = { phase: 'closed', streamId: null, audioOwner: 'main' }
+  mockEnhancedPipHandler = null
   vi.stubGlobal('streamSyncer', {
     invoke: vi.fn(async (method: string) => {
       if (method === 'getToolsStatus') return { ok: true, value: { tools: [], fixturesAvailable: false } }
       if (method === 'getEmbeddedLogin') return { ok: true, value: null }
-      if (method === 'getEnhancedPip') return { ok: true, value: mockEnhancedPipState }
+      if (method === 'getEnhancedPip') {
+        if (mockEnhancedPipHandler) return await mockEnhancedPipHandler()
+        return { ok: true, value: mockEnhancedPipState }
+      }
       if (method === 'loginStatus') return { ok: true, value: { douyu: { loggedIn: false }, youtube: { loggedIn: false }, bilibili: { loggedIn: false }, huya: { loggedIn: false } } }
       return { ok: true, value: { presets: [] } }
     }) as StreamSyncerBridge['invoke'],
@@ -813,6 +818,138 @@ describe('the studio', () => {
     }
     expect(session.settings.muted).toEqual({ official: true, commentary: false })
     expect(session.settings.audioRole).toBe('commentary')
+  })
+
+  it('blocks audio shortcuts while a Popover or the danmaku tuning panel is open, even from body or the trigger button', async () => {
+    const session = makeSession()
+    for (const role of ['official', 'commentary'] as const) {
+      await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
+        input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
+      primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
+    }
+    session.flush()
+    renderStudio(session)
+    await flush()
+
+    // Opening the LAN cast Popover blocks shortcuts fired from both the trigger button and document.body.
+    const castTrigger = screen.getByRole('button', { name: '局域网投屏' })
+    fireEvent.click(castTrigger)
+    await flush()
+    expect(castTrigger).toHaveAttribute('aria-expanded', 'true')
+    castTrigger.focus()
+    await act(async () => {
+      fireEvent.keyDown(castTrigger, { code: 'Digit2' })
+      fireEvent.keyDown(document.body, { code: 'Digit1' })
+      fireEvent.keyDown(document.body, { code: 'KeyS' })
+    })
+    await flush()
+    expect(session.settings.muted).toEqual({ official: true, commentary: false })
+
+    // Closing the Popover restores shortcuts on document.body immediately.
+    fireEvent.click(castTrigger)
+    await flush()
+    expect(castTrigger).toHaveAttribute('aria-expanded', 'false')
+    await act(async () => { fireEvent.keyDown(document.body, { code: 'Digit2' }) })
+    await flush()
+    expect(session.settings.muted.commentary).toBe(true)
+
+    // Opening the 弹幕设置 float panel also blocks shortcuts from both trigger and document.body.
+    const tuneTrigger = screen.getByRole('button', { name: '弹幕设置' })
+    fireEvent.click(tuneTrigger)
+    await flush()
+    tuneTrigger.focus()
+    await act(async () => {
+      fireEvent.keyDown(tuneTrigger, { code: 'Digit2' })
+      fireEvent.keyDown(document.body, { code: 'Digit1' })
+      fireEvent.keyDown(document.body, { code: 'KeyS' })
+    })
+    await flush()
+    expect(session.settings.muted).toEqual({ official: true, commentary: true })
+
+    // Closing 弹幕设置 restores audio shortcuts cleanly.
+    fireEvent.click(screen.getByRole('button', { name: '关闭弹幕设置' }))
+    await flush()
+    await act(async () => { fireEvent.keyDown(document.body, { code: 'Digit2' }) })
+    await flush()
+    expect(session.settings.muted.commentary).toBe(false)
+  })
+
+  it('defers audio shortcuts while initial getEnhancedPip ownership is still pending on boot', async () => {
+    const pipResolvers: Array<(value: unknown) => void> = []
+    mockEnhancedPipHandler = () => new Promise(resolve => { pipResolvers.push(resolve) })
+    const session = makeSession()
+    for (const role of ['official', 'commentary'] as const) {
+      await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
+        input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
+      primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
+    }
+    session.flush()
+    renderStudio(session)
+    expect(session.pipAudioOwner).toBe('pending')
+
+    // Before getEnhancedPip resolves, pressing audio shortcuts must not write persisted audio settings.
+    await act(async () => {
+      fireEvent.keyDown(window, { code: 'Digit1' })
+      fireEvent.keyDown(window, { code: 'Digit2' })
+      fireEvent.keyDown(window, { code: 'KeyS' })
+    })
+    expect(session.settings.muted).toEqual({ official: true, commentary: false })
+    expect(session.settings.volume).toEqual({ official: 0, commentary: 1 })
+    expect(session.settings.audioRole).toBe('commentary')
+
+    // Once getEnhancedPip resolves as owned by PiP, pressing audio shortcuts still blocks and notifies.
+    await act(async () => {
+      for (const resolve of pipResolvers) {
+        resolve({ ok: true, value: { phase: 'ready', streamId: 'commentary', audioOwner: 'pip', options: { lowPower: false } } })
+      }
+      await flush()
+    })
+    expect(session.pipAudioOwner).toBe('pip')
+    await act(async () => { fireEvent.keyDown(window, { code: 'Digit2' }) })
+    await flush()
+    expect(session.settings.muted).toEqual({ official: true, commentary: false })
+    expect(screen.getByText('当前声音由增强画中画小窗控制')).toBeInTheDocument()
+  })
+
+  it('preserves native Space activation on focused buttons and rejects Shift+audio shortcut chords', async () => {
+    const session = makeSession()
+    for (const role of ['official', 'commentary'] as const) {
+      await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
+        input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
+      primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
+    }
+    session.flush()
+    const seek = vi.spyOn(session, 'seekPlayback').mockResolvedValue(true)
+    renderStudio(session)
+    await flush()
+
+    // Shift+Digit1 / Shift+Digit2 / Shift+KeyS must not trigger audio shortcuts or consume the key.
+    for (const code of ['Digit1', 'Digit2', 'KeyS']) {
+      const shifted = new KeyboardEvent('keydown', { code, shiftKey: true, bubbles: true, cancelable: true })
+      await act(async () => { document.body.dispatchEvent(shifted) })
+      expect(shifted.defaultPrevented).toBe(false)
+    }
+    expect(session.settings.muted).toEqual({ official: true, commentary: false })
+    expect(session.settings.audioRole).toBe('commentary')
+
+    // Legitimate Shift+ArrowRight (30 s seek) still works.
+    await act(async () => { fireEvent.keyDown(window, { code: 'ArrowRight', shiftKey: true }) })
+    expect(seek).toHaveBeenLastCalledWith('official', 30)
+
+    // Even if an audio shortcut is rebound to Space, pressing Space on a focused button keeps native activation.
+    await act(async () => session.updateSettings({ shortcuts: { toggleOfficialMute: ['Space'] } }))
+    await flush()
+    const castButton = screen.getByRole('button', { name: '局域网投屏' })
+    castButton.focus()
+    const spaceOnButton = new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true, cancelable: true })
+    await act(async () => { castButton.dispatchEvent(spaceOnButton) })
+    expect(spaceOnButton.defaultPrevented).toBe(false)
+    expect(session.settings.muted.official).toBe(true)
+
+    // Pressing Space on document.body still dispatches the bound shortcut.
+    await act(async () => { fireEvent.keyDown(document.body, { code: 'Space', key: ' ' }) })
+    await flush()
+    expect(session.settings.muted.official).toBe(false)
   })
 
   it('reveals hidden player chrome briefly when an audio shortcut fires from window', async () => {
