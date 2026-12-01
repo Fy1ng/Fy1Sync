@@ -15,6 +15,7 @@ if ([IO.Path]::GetDirectoryName($installerFile) -ne (Join-Path $projectRoot '.re
 if ([IO.Path]::GetFileName($installerFile) -ne "Fy1Sync-$packageVersion-win-x64-nsis.exe") { throw 'Unexpected Fy1Sync installer filename' }
 $programsRoot = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs'))
 $installDirectory = [IO.Path]::GetFullPath((Join-Path $programsRoot 'Fy1Sync'))
+$updaterCacheDir = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'fy1sync-updater'))
 if ([IO.Path]::GetDirectoryName($installDirectory) -ne $programsRoot -or [IO.Path]::GetFileName($installDirectory) -cne 'Fy1Sync') { throw 'Invalid default install target' }
 if ((Test-Path -LiteralPath $programsRoot) -and ((Get-Item -LiteralPath $programsRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Default Programs directory must not be a reparse point' }
 
@@ -43,20 +44,37 @@ if ($existing.Count -gt 0 -or $rememberedInstall.Count -gt 0 -or $running.Count 
 }
 $limits = Get-Content -LiteralPath (Join-Path $stagingRoot 'install-path-limit.json') -Raw | ConvertFrom-Json
 if ($installDirectory.Length -gt $limits.maximumDirectoryLength) { throw 'Default installation target exceeds the supported path length' }
-$rejectedDirectory = [IO.Path]::GetFullPath((Join-Path $evidenceRoot ('rejected-install-' + [guid]::NewGuid().ToString())))
-if ($rejectedDirectory.Length -le $limits.maximumDirectoryLength -or (Test-Path -LiteralPath $rejectedDirectory)) { throw 'Invalid long-path rejection fixture' }
+$rejectedLeaf = 'rejected-install-' + [guid]::NewGuid().ToString('N')
+$rejectedDirectory = [IO.Path]::GetFullPath((Join-Path $evidenceRoot $rejectedLeaf))
+if ($rejectedDirectory.Length -le $limits.maximumDirectoryLength) {
+    $rejectedLeaf += 'a' * ($limits.maximumDirectoryLength - $rejectedDirectory.Length + 1)
+    $rejectedDirectory = [IO.Path]::GetFullPath((Join-Path $evidenceRoot $rejectedLeaf))
+}
+if (Test-Path -LiteralPath $rejectedDirectory) { throw 'Invalid long-path rejection fixture' }
 $rejected = Start-Process -FilePath $installerFile -ArgumentList "/S /D=$rejectedDirectory" -WindowStyle Hidden -PassThru
 if (-not $rejected.WaitForExit(60000)) { $rejected.Kill(); throw 'Long-path rejection timed out' }
 if ($rejected.ExitCode -ne 2 -or (Test-Path -LiteralPath $rejectedDirectory) -or @(Read-UninstallEntries | Where-Object { $_.DisplayName -match '^Fy1Sync(?: |$)' }).Count -ne 0) { throw 'Installer did not reject the unsafe long destination before writing its target' }
-$assistedRejected = Start-Process -FilePath $installerFile -ArgumentList "/D=$rejectedDirectory" -WindowStyle Hidden -PassThru
-if (-not $assistedRejected.WaitForExit(60000)) { $assistedRejected.Kill(); throw 'Assisted long-path initialization rejection timed out' }
-if ($assistedRejected.ExitCode -ne 2 -or (Test-Path -LiteralPath $rejectedDirectory) -or @(Read-UninstallEntries | Where-Object { $_.DisplayName -match '^Fy1Sync(?: |$)' }).Count -ne 0) { throw 'Assisted installer did not reject its unsafe initial destination before writing' }
+# Interactive launches intentionally show a warning dialog and let the user pick a shorter folder;
+# verify silent --updated and /allusers rejections headlessly without waiting on a modal MessageBox.
+$updatedRejected = Start-Process -FilePath $installerFile -ArgumentList "--updated /S /D=$rejectedDirectory" -WindowStyle Hidden -PassThru
+if (-not $updatedRejected.WaitForExit(60000)) { $updatedRejected.Kill(); throw 'Updated long-path initialization rejection timed out' }
+if ($updatedRejected.ExitCode -ne 2 -or (Test-Path -LiteralPath $rejectedDirectory) -or @(Read-UninstallEntries | Where-Object { $_.DisplayName -match '^Fy1Sync(?: |$)' }).Count -ne 0) { throw 'Updated installer did not reject its unsafe initial destination before writing' }
+$allUsersRejected = Start-Process -FilePath $installerFile -ArgumentList "/S /allusers /D=$installDirectory" -WindowStyle Hidden -PassThru
+if (-not $allUsersRejected.WaitForExit(60000)) { $allUsersRejected.Kill(); throw 'Per-machine /allusers rejection timed out' }
+if ($allUsersRejected.ExitCode -ne 2 -or (Test-Path -LiteralPath $installDirectory) -or @(Read-UninstallEntries | Where-Object { $_.DisplayName -match '^Fy1Sync(?: |$)' }).Count -ne 0) { throw 'Installer did not reject /allusers mode' }
 $desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Fy1Sync.lnk'
 $menuShortcut = Join-Path ([Environment]::GetFolderPath('StartMenu')) 'Programs\Fy1Sync.lnk'
 $desktopBefore = Test-Path -LiteralPath $desktopShortcut
 $menuBefore = Test-Path -LiteralPath $menuShortcut
+$updaterBefore = Test-Path -LiteralPath $updaterCacheDir
 $installed = $false
 $uninstallerExitCode = $null
+$legacyRoot = Join-Path (Join-Path $projectRoot '.runtime-cache') ('i' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$legacyInitialDirectory = Join-Path $legacyRoot 'Fy1Sync'
+$legacyDirectory = Join-Path $legacyRoot 'Custom'
+$legacyUninstaller = Join-Path $legacyDirectory 'Uninstall Fy1Sync.exe'
+$legacyMarker = Join-Path $legacyDirectory 'legacy-install-fixture.txt'
+if ($legacyInitialDirectory.Length -gt $limits.maximumDirectoryLength -or (Test-Path -LiteralPath $legacyRoot)) { throw 'Invalid legacy custom installation target' }
 try {
     # No /D override: verify the product's actual default current-user destination.
     # The target was absent before this run; an existing installation is never reused.
@@ -71,7 +89,8 @@ try {
     $entries = @(Read-UninstallEntries | Where-Object { $_.DisplayName -match '^Fy1Sync(?: |$)' })
     $expectedUninstall = '"' + $uninstaller + '" /currentuser'
     if ($entries.Count -ne 1 -or $entries[0].PSPath -notmatch 'HKEY_CURRENT_USER' -or $entries[0].UninstallString -ne $expectedUninstall -or $entries[0].DisplayVersion -ne $packageVersion) { throw 'Installer registry is not isolated to current user and target directory' }
-    if ((Test-Path -LiteralPath $desktopShortcut) -ne $desktopBefore -or (Test-Path -LiteralPath $menuShortcut) -ne $menuBefore) { throw 'Installer unexpectedly changed a shortcut' }
+    # createStartMenuShortcut is true while createDesktopShortcut is false by default.
+    if ((Test-Path -LiteralPath $desktopShortcut) -ne $desktopBefore) { throw 'Installer unexpectedly created or removed a desktop shortcut' }
     $installedRegistryKeys = @(Get-ChildItem -LiteralPath 'HKCU:\Software' | Where-Object { $_.PSChildName -notin $registryKeysBefore } | Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue).InstallLocation -eq $installDirectory } | Select-Object -ExpandProperty PSPath)
     $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WindowStyle Hidden -PassThru
     if (-not $uninstall.WaitForExit(120000)) { $uninstall.Kill(); throw 'Isolated uninstaller timed out' }
@@ -87,9 +106,45 @@ try {
     if ($remainingFiles -ne 0) { throw 'Isolated uninstaller left installed files behind' }
     if (Test-Path -LiteralPath $installDirectory) { throw 'Isolated uninstaller left its target directory behind' }
     if (@($installedRegistryKeys | Where-Object { Test-Path -LiteralPath $_ }).Count -ne 0) { throw 'Isolated uninstaller left its application registry key behind' }
-    if ((Test-Path -LiteralPath $desktopShortcut) -ne $desktopBefore -or (Test-Path -LiteralPath $menuShortcut) -ne $menuBefore) { throw 'Uninstaller unexpectedly changed a shortcut' }
-    [ordered]@{ status = 'passed'; installerExitCode = $installerExitCode; uninstallerExitCode = $uninstallerExitCode; installed = $true; uninstalled = $true; remainingFiles = $remainingFiles; targetDirectoryRemoved = $true; applicationRegistryKeysRemoved = $installedRegistryKeys.Count; currentUserOnly = $true; shortcutsUnchanged = $true; isolatedTarget = $installDirectory; defaultInstallDirectoryVerified = $true; productName = 'Fy1Sync'; installerFilename = [IO.Path]::GetFileName($installerFile); appNeverLaunched = $true; longPathRejected = $true; longPathExitCode = $rejected.ExitCode; assistedLongPathExitCode = $assistedRejected.ExitCode; rejectedTarget = $rejectedDirectory; rejectedTargetNeverCreated = $true; maximumDirectoryLength = $limits.maximumDirectoryLength; longestRelativePath = $limits.longestRelative } | ConvertTo-Json | Set-Content -LiteralPath $reportFile
-    Write-Output 'Isolated current-user NSIS installation and uninstallation passed.'
+    if (-not $updaterBefore -and (Test-Path -LiteralPath $updaterCacheDir)) { throw 'Uninstaller left fy1sync-updater cache directory behind' }
+    if ((Test-Path -LiteralPath $desktopShortcut) -ne $desktopBefore -or (Test-Path -LiteralPath $menuShortcut) -ne $menuBefore) { throw 'Uninstaller unexpectedly left a shortcut state changed' }
+    # Recreate the registry and on-disk layout of a pre-normalization custom install.
+    $legacySeed = Start-Process -FilePath $installerFile -ArgumentList "/S /D=$legacyInitialDirectory" -WindowStyle Hidden -PassThru
+    if (-not $legacySeed.WaitForExit(120000)) { $legacySeed.Kill(); throw 'Legacy fixture installation timed out' }
+    if ($legacySeed.ExitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $legacyInitialDirectory 'Uninstall Fy1Sync.exe'))) { throw "Legacy fixture installation failed: $($legacySeed.ExitCode)" }
+    $appKey = "HKCU:\Software\$applicationGuid"
+    if ((Get-ItemProperty -LiteralPath $appKey).InstallLocation -ne $legacyInitialDirectory) { throw 'Legacy fixture install record did not match the target' }
+    $legacyEntries = @(Read-UninstallEntries | Where-Object { $_.PSChildName -eq $applicationGuid -and $_.PSPath -match 'HKEY_CURRENT_USER' })
+    if ($legacyEntries.Count -ne 1 -or $legacyEntries[0].UninstallString -ne ('"' + (Join-Path $legacyInitialDirectory 'Uninstall Fy1Sync.exe') + '" /currentuser')) { throw 'Legacy fixture uninstall record did not match the target' }
+    Move-Item -LiteralPath $legacyInitialDirectory -Destination $legacyDirectory
+    $legacyUninstallCommand = '"' + $legacyUninstaller + '" /currentuser'
+    Set-ItemProperty -LiteralPath $appKey -Name InstallLocation -Value $legacyDirectory
+    Set-ItemProperty -LiteralPath $appKey -Name KeepShortcuts -Value 'false'
+    Set-ItemProperty -LiteralPath $legacyEntries[0].PSPath -Name UninstallString -Value $legacyUninstallCommand
+    Set-ItemProperty -LiteralPath $legacyEntries[0].PSPath -Name QuietUninstallString -Value "$legacyUninstallCommand /S"
+    Set-Content -LiteralPath $legacyMarker -Value 'Must be removed by the upgrade uninstaller'
+
+    # Never point a destructive test at a real Windows or user folder. Use an isolated parent with an app marker.
+    $parentMarker = Join-Path $legacyRoot 'Fy1Sync.exe'
+    Set-Content -LiteralPath $parentMarker -Value 'Must not be deleted by the uninstaller'
+    $unsafeUninstall = Start-Process -FilePath $legacyUninstaller -ArgumentList "/S /currentuser _?=$legacyRoot" -WorkingDirectory $evidenceRoot -WindowStyle Hidden -PassThru
+    if (-not $unsafeUninstall.WaitForExit(60000)) { $unsafeUninstall.Kill(); throw 'Unsafe uninstall target rejection timed out' }
+    if ($unsafeUninstall.ExitCode -ne 2 -or -not (Test-Path -LiteralPath $parentMarker) -or -not (Test-Path -LiteralPath $legacyMarker)) { throw 'Uninstaller did not reject the unregistered parent directory before deleting files' }
+
+    $legacyUpdate = Start-Process -FilePath $installerFile -ArgumentList '--updated /CURRENTUSER /S' -WindowStyle Hidden -PassThru
+    if (-not $legacyUpdate.WaitForExit(120000)) { $legacyUpdate.Kill(); throw 'Legacy custom installation update timed out' }
+    if ($legacyUpdate.ExitCode -ne 0 -or (Test-Path -LiteralPath $legacyMarker) -or -not (Test-Path -LiteralPath $legacyUninstaller) -or (Test-Path -LiteralPath (Join-Path $legacyDirectory 'Fy1Sync')) -or (Get-ItemProperty -LiteralPath $appKey).InstallLocation -ne $legacyDirectory) { throw 'In-place update did not replace the payload in the legacy custom directory' }
+
+    $legacyRemove = Start-Process -FilePath $legacyUninstaller -ArgumentList '/S /currentuser' -WorkingDirectory $evidenceRoot -WindowStyle Hidden -PassThru
+    if (-not $legacyRemove.WaitForExit(120000)) { $legacyRemove.Kill(); throw 'Updated legacy custom uninstall timed out' }
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (((Test-Path -LiteralPath $legacyDirectory) -or (Test-Path -LiteralPath $appKey)) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if ($legacyRemove.ExitCode -ne 0 -or (Test-Path -LiteralPath $legacyDirectory) -or (Test-Path -LiteralPath $appKey) -or (Test-Path -LiteralPath $legacyEntries[0].PSPath) -or -not (Test-Path -LiteralPath $parentMarker)) { throw 'Updated legacy custom uninstall did not remove only its payload and registry entries' }
+    if ((Test-Path -LiteralPath $desktopShortcut) -ne $desktopBefore -or (Test-Path -LiteralPath $menuShortcut) -ne $menuBefore) { throw 'Legacy custom uninstall unexpectedly left a shortcut state changed' }
+    Remove-Item -LiteralPath $parentMarker
+    Remove-Item -LiteralPath $legacyRoot
+    [ordered]@{ status = 'passed'; installerExitCode = $installerExitCode; uninstallerExitCode = $uninstallerExitCode; installed = $true; uninstalled = $true; remainingFiles = $remainingFiles; targetDirectoryRemoved = $true; updaterCacheClean = (-not (Test-Path -LiteralPath $updaterCacheDir)); applicationRegistryKeysRemoved = $installedRegistryKeys.Count; currentUserOnly = $true; shortcutsUnchanged = $true; isolatedTarget = $installDirectory; defaultInstallDirectoryVerified = $true; productName = 'Fy1Sync'; installerFilename = [IO.Path]::GetFileName($installerFile); appNeverLaunched = $true; longPathRejected = $true; longPathExitCode = $rejected.ExitCode; updatedLongPathExitCode = $updatedRejected.ExitCode; allUsersExitCode = $allUsersRejected.ExitCode; rejectedTarget = $rejectedDirectory; rejectedTargetNeverCreated = $true; maximumDirectoryLength = $limits.maximumDirectoryLength; longestRelativePath = $limits.longestRelative; legacyCustomUpdateExitCode = $legacyUpdate.ExitCode; legacyCustomUninstallExitCode = $legacyRemove.ExitCode; unsafeUninstallTargetExitCode = $unsafeUninstall.ExitCode } | ConvertTo-Json | Set-Content -LiteralPath $reportFile
+    Write-Output 'Isolated current-user NSIS installation, legacy custom upgrade, and uninstallation passed.'
 } catch {
     [ordered]@{ status = 'failed'; installed = $installed; isolatedTarget = $installDirectory; error = $_.Exception.Message } | ConvertTo-Json | Set-Content -LiteralPath $reportFile
     throw

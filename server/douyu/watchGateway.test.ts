@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { resolveConfig } from '../config'
+import { directNetwork, parseProxyResult } from '../networkPolicy'
 import { encodeFrame, serializeStt } from '../danmaku/douyuProtocol'
 import type { DouyuMessageSocket, MessageSocketEvent } from './messageSender'
 import { parseMessagePayload, signMessageGateway, messageSigningKeys, type GatewayMessage } from './messageProtocol'
@@ -45,7 +47,10 @@ class FakeSocket implements DouyuMessageSocket {
   get listenerCount(): number { return [...this.listeners.values()].reduce((count, group) => count + group.size, 0) }
 }
 
-type Scenario = { login?: Fields; kd?: string; kdSequence?: string[]; reply?: boolean; open?: boolean; challenge?: Fields }
+type Scenario = {
+  login?: Fields; kd?: string; kdSequence?: string[]; reply?: boolean; open?: boolean; challenge?: Fields
+  connect?: (socket: FakeSocket, addresses: readonly string[]) => void
+}
 const controllers: AbortController[] = []
 async function flush(): Promise<void> { for (let index = 0; index < 80; index++) await Promise.resolve() }
 function setup(scenario: Scenario = {}, overrides: Partial<DouyuWatchGatewayDependencies> = {}) {
@@ -56,7 +61,7 @@ function setup(scenario: Scenario = {}, overrides: Partial<DouyuWatchGatewayDepe
   const request = vi.fn<typeof fetch>(async url => Response.json(String(url).includes('/getEncryption?') ? keyPayload
     : String(url).includes('/homeH5Enc?') ? kdPayload : gatewayPayload))
   const createSocket = vi.fn((url: string, addresses: readonly string[]) => {
-    expect(url).toBe('wss://wsproxy.douyu.com:6671/'); expect(addresses).toEqual(['8.8.8.8'])
+    expect(url).toBe('wss://wsproxy.douyu.com:6671/')
     const socket = new FakeSocket((message, current) => {
       const receive = (value: Fields) => queueMicrotask(() => current.receive(value))
       if (message.type === 'loginreq') receive({ type: 'loginres', userid: '42', username: 'fixture-user', ...scenario.login })
@@ -67,7 +72,8 @@ function setup(scenario: Scenario = {}, overrides: Partial<DouyuWatchGatewayDepe
       }
     })
     sockets.push(socket)
-    if (scenario.open !== false) queueMicrotask(() => socket.open())
+    if (scenario.connect) scenario.connect(socket, addresses)
+    else if (scenario.open !== false) queueMicrotask(() => socket.open())
     return socket
   })
   const instance = new DouyuWatchGateway({ cookieHeader, request, proxy: resolveConfig({}).proxy, resolve: async () => ['8.8.8.8'], createSocket, ...overrides })
@@ -243,11 +249,13 @@ describe('authenticated real-viewing gateway', () => {
 })
 
 describe('viewing transport worker boundaries', () => {
+  const fixtureRuntimePath = path.resolve('fixture', 'network.cjs')
+
   it('uses pinned DNS, rolling traffic quotas and prompt termination', async () => {
     const worker = Object.assign(new EventEmitter(), { postMessage: vi.fn(), terminate: vi.fn(async () => 0) })
     let source = '', options: { workerData: Record<string, unknown> } | null = null
     workerFixture.make.mockImplementation((text, value) => { source = text; options = value as typeof options; return worker })
-    const socket = new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', 'C:\\fixture\\network.cjs', ['8.8.8.8'])
+    const socket = new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', fixtureRuntimePath, ['8.8.8.8'])
     expect(options!.workerData).toMatchObject({ addresses: ['8.8.8.8'], windowLimit: 8 * 1_048_576 })
     // Evaluate only our local static transport, against fake WebSocket/dispatcher objects.
     const port = Object.assign(new EventEmitter(), { postMessage: vi.fn() })
@@ -266,12 +274,79 @@ describe('viewing transport worker boundaries', () => {
     await socket.terminate(); expect(worker.terminate).toHaveBeenCalledOnce()
   })
 
-  it('rejects credentialed URLs, untrusted ports and malformed pinned addresses', () => {
+  it('rejects credentialed URLs, untrusted ports, malformed pinned addresses and relative runtime paths', () => {
     for (const url of ['wss://user@wsproxy.douyu.com:6671/', 'wss://wsproxy.douyu.com:9999/', 'wss://evil.invalid:6671/']) {
-      expect(() => new NativeWatchSocket(url, 'C:\\fixture\\network.cjs', ['8.8.8.8'])).toThrow()
+      expect(() => new NativeWatchSocket(url, fixtureRuntimePath, ['8.8.8.8'])).toThrow()
     }
-    expect(() => new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', 'C:\\fixture\\network.cjs', ['invalid'])).toThrow()
+    expect(() => new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', fixtureRuntimePath, ['invalid'])).toThrow()
+    expect(() => new NativeWatchSocket('wss://wsproxy.douyu.com:6671/', 'fixture/network.cjs', ['8.8.8.8'])).toThrow()
     expect(workerFixture.make).not.toHaveBeenCalled()
     expect(new DouyuWatchGatewayError('protocol-unsupported').message).not.toContain('kd')
+  })
+
+  it('falls back to PAC DIRECT after the proxy handshake fails, then receives a heartbeat', async () => {
+    const resolve = vi.fn(async (_host: string) => ['8.8.8.8'])
+    const network = { route: async (url: string) => url.startsWith('wss:')
+      ? parseProxyResult('PROXY 127.0.0.1:17890; DIRECT') : directNetwork.route(url) }
+    const f = setup({ connect: (socket, addresses) => {
+      queueMicrotask(() => {
+        if (addresses.length) socket.open()
+        else socket.emit('error', {})
+      })
+    } }, { network, resolve })
+    await vi.waitFor(() => expect(f.onHeartbeat).toHaveBeenCalledOnce())
+    expect(f.createSocket.mock.calls).toEqual([
+      ['wss://wsproxy.douyu.com:6671/', []],
+      ['wss://wsproxy.douyu.com:6671/', ['8.8.8.8']],
+    ])
+    expect(resolve.mock.calls.filter(([host]) => host === 'wsproxy.douyu.com')).toHaveLength(1)
+    expect(f.sockets[0]!.sent).toHaveLength(0)
+    expectClean(f.sockets[0]!)
+    f.controller.abort()
+    expect(await f.outcome).toMatchObject({ name: 'AbortError' })
+    expectClean(f.sockets[1]!)
+  })
+
+  it('does not fall back when the established proxy socket closes immediately on open', async () => {
+    const network = { route: async (url: string) => url.startsWith('wss:')
+      ? parseProxyResult('PROXY 127.0.0.1:17890; DIRECT') : directNetwork.route(url) }
+    const f = setup({ connect: socket => {
+      queueMicrotask(() => {
+        socket.open()
+        socket.emit('close', {})
+      })
+    } }, { network })
+    expect(await f.outcome).toMatchObject({ code: 'network-error' })
+    expect(f.createSocket.mock.calls).toEqual([['wss://wsproxy.douyu.com:6671/', []]])
+    expect(f.sockets[0]!.sent).toHaveLength(0)
+    expectClean(f.sockets[0]!)
+  })
+
+  it('respects NetworkPolicy proxy routes by skipping local DNS and rejecting unsupported proxy routes', async () => {
+    const resolve = vi.fn(async () => ['8.8.8.8'])
+    const unsupported = setup({}, {
+      resolve,
+      network: { route: async () => ({ kind: 'unsupported', reason: 'socks4-unsupported' }) },
+    })
+    expect(await unsupported.outcome).toMatchObject({ code: 'network-error' })
+    expect(unsupported.createSocket).not.toHaveBeenCalled()
+    const proxied = setup({}, {
+      resolve,
+      network: { route: async () => ({ kind: 'http', proxyUrl: 'http://127.0.0.1:17890/' }) },
+    })
+    await flush()
+    expect(proxied.createSocket).toHaveBeenCalledWith('wss://wsproxy.douyu.com:6671/', [])
+    expect(resolve).not.toHaveBeenCalledWith('wsproxy.douyu.com')
+    proxied.controller.abort()
+    await proxied.outcome
+  })
+
+  it('accepts >64KB homeH5Enc payloads without truncating at the 64KB default cap', async () => {
+    const padding = ' '.repeat(70_000)
+    const largeHomeEnc = JSON.stringify({ error: 0, data: { room100: `${padding}function ub98484234(){}` } })
+    const { readPayload, MAX_LARGE_RESPONSE_BYTES } = await import('./actionHttp')
+    const parsed = await readPayload(new Response(largeHomeEnc), new AbortController().signal, MAX_LARGE_RESPONSE_BYTES) as { error: number; data: { room100: string } }
+    expect(parsed.error).toBe(0)
+    expect(parsed.data.room100.length).toBeGreaterThan(70_000)
   })
 })

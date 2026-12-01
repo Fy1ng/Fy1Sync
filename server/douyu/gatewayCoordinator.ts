@@ -4,6 +4,7 @@ import { abortable, cancelled } from './actionHttp'
 export class DouyuGatewayCoordinator {
   private readonly watches = new Map<string, { controller: AbortController; settled: Promise<unknown> }>()
   private readonly operations = new Map<string, Set<symbol>>()
+  private readonly shortTails = new Map<string, Promise<unknown>>()
   private readonly listeners = new Set<() => void>()
   private disposed = false
 
@@ -26,15 +27,31 @@ export class DouyuGatewayCoordinator {
     const tokens = this.operations.get(accountId) ?? new Set<symbol>()
     tokens.add(token)
     this.operations.set(accountId, tokens)
+    const previous = this.shortTails.get(accountId)
+    let release!: () => void
+    const current = new Promise<void>(resolve => { release = resolve })
+    // Chain onto previous so cancelling a queued waiter never lets a later waiter overlap the active op.
+    const nextTail = previous ? previous.then(() => current) : current
+    this.shortTails.set(accountId, nextTail)
+    // A cancelled waiter releases its own turn immediately, but its tail still owns the predecessor chain.
+    void nextTail.then(() => {
+      if (this.shortTails.get(accountId) === nextTail) this.shortTails.delete(accountId)
+    })
     const watch = this.watches.get(accountId)
     watch?.controller.abort()
     this.emit()
     try {
-      // Wait for socket termination, not just for the cancellation signal.
-      if (watch) await abortable(watch.settled.catch(() => {}), signal)
+      if (previous) await abortable(previous, signal)
+      // Wait for watch socket termination, not just for the cancellation signal.
+      const activeWatch = this.watches.get(accountId) ?? watch
+      if (activeWatch) {
+        activeWatch.controller.abort()
+        await abortable(activeWatch.settled.catch(() => {}), signal)
+      }
       if (this.disposed || signal.aborted) throw cancelled()
       return await run()
     } finally {
+      release()
       tokens.delete(token)
       if (!tokens.size && this.operations.get(accountId) === tokens) this.operations.delete(accountId)
       this.emit()

@@ -9,14 +9,26 @@ import { compareAppVersions } from './appUpdateService'
 import { PrivateJsonStore } from './privateJsonStore'
 import { assertRegularPath, containedPath, privateDirectory } from './privateStorage'
 import { isUpdateVersion, parseOnlineUpdateSource, validateFrontendBundle, verifyOnlineUpdateCatalog } from './onlineUpdateManifest'
-import { readUpdateDownload, streamUpdateDownload } from './updateDownload'
+import { readUpdateDownload, streamUpdateDownload, UpdateDownloadUnavailable, type UpdateDownloadOptions } from './updateDownload'
 import { UPDATE_LIMITS, type ApplicationUpdateEntry, type FrontendSnapshot, type FrontendUpdateEntry, type FrontendUpdatePort, type OnlineUpdateCatalog, type OnlineUpdateItemState, type OnlineUpdateKind, type OnlineUpdateSource, type OnlineUpdateSourceId, type OnlineUpdateState, type SignedUpdateCatalog } from './onlineUpdateContracts'
 
 const failure = () => new Error('在线更新的签名，版本或本地校验记录无效')
 const digest = (value: Uint8Array) => createHash('sha256').update(value).digest('hex')
+const textDigest = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex')
+const INSTALLER_FILE_RE = /^[a-f0-9]{64}\.exe$/
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right)
 const labels = { github: 'GitHub', gitcode: 'GitCode' } as const
+
+async function readWithAlias(url: URL, alias: URL, options: UpdateDownloadOptions): Promise<Buffer> {
+  try {
+    return await readUpdateDownload(url.href, options)
+  } catch (error) {
+    options.signal.throwIfAborted()
+    if (url.href === alias.href || !(error instanceof UpdateDownloadUnavailable || error instanceof TypeError)) throw error
+    return readUpdateDownload(alias.href, options)
+  }
+}
 
 export interface VerifiedUpdateProof { envelope: SignedUpdateCatalog; catalog: OnlineUpdateCatalog; hash: string }
 export interface VerifiedUpdateArchive {
@@ -116,6 +128,7 @@ export class OnlineUpdateService {
       const preference = new PrivateJsonStore<{ source: OnlineUpdateSourceId }>(options.userDataDir, 'online-updates/source.json').load()
       if (object(preference) && Object.keys(preference).length === 1 && sources.includes(preference.source as OnlineUpdateSourceId)) this.selected = preference.source as OnlineUpdateSourceId
     } catch { /* An invalid preference cannot replace the embedded trusted source list. */ }
+    this.reconcileRotatedSourceKey()
     try {
       this.archive = readVerifiedUpdateArchive(options.userDataDir, this.source)
       this.checkedAt = this.archive?.checkedAt ?? null
@@ -126,6 +139,49 @@ export class OnlineUpdateService {
       this.message = '本地更新校验记录损坏。已停止在线更新并保留原文件，当前应用仍可使用。'
     }
     if (!this.cacheInvalid) this.initial = this.restoreInstaller()
+  }
+
+  /** Quarantine persisted archive metadata only when the embedded signing key itself legitimately rotated. */
+  private reconcileRotatedSourceKey(): void {
+    if (!this.source) return
+    const keyHash = textDigest(this.source.publicKey)
+    const keyStore = new PrivateJsonStore<{ schemaVersion: 1; publicKeyHash: string }>(this.options.userDataDir, 'online-updates/source-key.json')
+    try {
+      const stored = keyStore.load()
+      if (object(stored) && stored.schemaVersion === 1 && typeof stored.publicKeyHash === 'string'
+        && /^[a-f0-9]{64}$/.test(stored.publicKeyHash) && stored.publicKeyHash !== keyHash) {
+        new PrivateJsonStore<StoredArchive>(this.options.userDataDir, 'online-updates/catalog.json').quarantineCorrupt(this.now())
+        new PrivateJsonStore<unknown>(this.options.userDataDir, 'online-updates/installer.json').quarantineCorrupt(this.now())
+        this.pruneInstallers(null)
+        keyStore.save({ schemaVersion: 1, publicKeyHash: keyHash })
+      }
+    } catch { /* Never mask catalog validation on unreadable source-key metadata. */ }
+  }
+
+  private removeInstallerMetadata(): void {
+    try {
+      const file = containedPath(this.options.userDataDir, path.join(this.options.userDataDir, 'online-updates', 'installer.json'))
+      if (!fs.existsSync(file)) return
+      assertRegularPath(file, false)
+      fs.rmSync(file, { force: true })
+    } catch { /* Best-effort stale metadata cleanup. */ }
+  }
+
+  private pruneInstallers(keepSha256: string | null): void {
+    try {
+      const directory = containedPath(this.options.userDataDir, path.join(this.options.userDataDir, 'online-updates', 'installers'))
+      if (!fs.existsSync(directory)) return
+      assertRegularPath(directory, true)
+      const keepName = keepSha256 ? `${keepSha256}.exe` : null
+      for (const name of fs.readdirSync(directory)) {
+        if (!INSTALLER_FILE_RE.test(name) || name === keepName) continue
+        try {
+          const target = containedPath(this.options.userDataDir, path.join(directory, name))
+          assertRegularPath(target, false)
+          fs.rmSync(target, { force: true })
+        } catch { /* Skip busy or external files. */ }
+      }
+    } catch { /* Best-effort installer cache pruning never fails updates. */ }
   }
 
   state(): OnlineUpdateState {
@@ -197,7 +253,10 @@ export class OnlineUpdateService {
       this.phase = 'checking'
       this.message = `正在从 ${labels[this.selected]} 检查更新`
       this.publish()
-      const bytes = await readUpdateDownload(mirror.manifestUrl, this.transport(signal, UPDATE_LIMITS.catalogBytes))
+      const manifestUrl = new URL(mirror.manifestUrl)
+      const legacyUrl = new URL(manifestUrl)
+      legacyUrl.pathname = legacyUrl.pathname.replace(/\/manifest\.txt$/, '/manifest.json')
+      const bytes = await readWithAlias(manifestUrl, legacyUrl, this.transport(signal, UPDATE_LIMITS.catalogBytes))
       const incoming = proof(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown, this.source!)
       const previous = this.archive
       if (previous && (incoming.catalog.revision < previous.latest.catalog.revision || incoming.catalog.revision === previous.latest.catalog.revision && incoming.hash !== previous.latest.hash)) throw failure()
@@ -213,9 +272,17 @@ export class OnlineUpdateService {
       this.committing = true
       new PrivateJsonStore<StoredArchive>(this.options.userDataDir, 'online-updates/catalog.json').save({ schemaVersion: 1,
         latest: archive.latest.envelope, frontendHigh: archive.frontendHigh?.envelope ?? null, applicationHigh: archive.applicationHigh?.envelope ?? null, checkedAt: now })
+      try {
+        new PrivateJsonStore<{ schemaVersion: 1; publicKeyHash: string }>(this.options.userDataDir, 'online-updates/source-key.json')
+          .save({ schemaVersion: 1, publicKeyHash: textDigest(this.source!.publicKey) })
+      } catch { /* Non-fatal key fingerprint persistence. */ }
       this.archive = archive
       this.checkedAt = now
-      if (this.readyInstaller && !same(this.readyInstaller.catalog.application, app)) this.readyInstaller = null
+      if (this.readyInstaller && !same(this.readyInstaller.catalog.application, app)) {
+        this.readyInstaller = null
+        this.removeInstallerMetadata()
+        this.pruneInstallers(null)
+      }
       const staged = this.options.frontend.snapshot().staged
       if (staged && !same(staged, front)) {
         try { await this.options.frontend.discardStaged() }
@@ -247,7 +314,9 @@ export class OnlineUpdateService {
       if (kind === 'frontend') {
         const front = current.catalog.frontend!
         const mirror = this.source!.mirrors.find(value => value.id === this.selected)!
-        const bytes = await readUpdateDownload(new URL(front.path, mirror.manifestUrl).href, {
+        const url = new URL(front.path, mirror.manifestUrl)
+        const alias = new URL(`frontends/${front.sha256}${front.path.endsWith('.json') ? '.txt' : '.json'}`, mirror.manifestUrl)
+        const bytes = await readWithAlias(url, alias, {
           ...this.transport(signal, front.bytes), expectedBytes: front.bytes, timeoutMs: 120_000, onProgress: progress,
         })
         if (digest(bytes) !== front.sha256) throw failure()
@@ -355,8 +424,13 @@ export class OnlineUpdateService {
       if (!object(raw) || Object.keys(raw).sort().join(',') !== 'envelope,schemaVersion' || raw.schemaVersion !== 1) throw failure()
       const candidate = proof(raw.envelope, this.source!)
       const entry = candidate.catalog.application
-      if (!entry || !same(entry, this.archive?.latest.catalog.application) || compareAppVersions(entry.version, this.options.currentAppVersion) <= 0) return
+      if (!entry || !same(entry, this.archive?.latest.catalog.application) || compareAppVersions(entry.version, this.options.currentAppVersion) <= 0) {
+        this.removeInstallerMetadata()
+        this.pruneInstallers(null)
+        return
+      }
       await this.verifyInstaller(entry)
+      this.pruneInstallers(entry.sha256)
       if (!this.disposed) { this.readyInstaller = candidate; this.publish() }
     } catch (error) {
       if (!this.disposed) {
@@ -400,11 +474,14 @@ export class OnlineUpdateService {
       temporary = null
       new PrivateJsonStore<{ schemaVersion: 1; envelope: SignedUpdateCatalog }>(this.options.userDataDir, 'online-updates/installer.json').save({ schemaVersion: 1, envelope: current.envelope })
       this.readyInstaller = current
+      this.pruneInstallers(entry.sha256)
     } finally {
       await descriptor?.close().catch(() => {})
       if (temporary) {
-        const safe = containedPath(this.options.userDataDir, temporary)
-        if (fs.existsSync(safe)) { assertRegularPath(safe, false); await unlink(safe) }
+        try {
+          const safe = containedPath(this.options.userDataDir, temporary)
+          if (fs.existsSync(safe)) { assertRegularPath(safe, false); await unlink(safe) }
+        } catch { /* Best-effort temporary download cleanup must never mask the primary error. */ }
       }
     }
   }

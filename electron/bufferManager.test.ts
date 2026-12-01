@@ -115,7 +115,8 @@ describe('BufferManager', () => {
     f.children[0]!.stdout.write('frame=120\nout_time_us=4000000\n')
     await f.clock.advance(100)
     await until(() => f.current().state === 'ready')
-    await f.clock.advance(25_000)
+    // Stop at the stall deadline before the reconnect timer can fire.
+    await f.clock.advance(10_000)
     await until(() => f.current().state === 'reconnecting')
     expect(f.states.some(state => state.state === 'stalled')).toBe(true)
     await f.clock.advance(1000)

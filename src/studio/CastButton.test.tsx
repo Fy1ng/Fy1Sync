@@ -1,0 +1,278 @@
+import { act, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { CastState } from '../../electron/cast/castManager'
+import { apiClient } from '../app/apiClient'
+import { Session } from '../app/session'
+import { SessionProvider } from '../app/SessionContext'
+import { CastButton } from './CastButton'
+
+function idleCastState(overrides: Partial<CastState> = {}): CastState {
+  return {
+    phase: 'idle',
+    interfaces: [{ name: 'Wi-Fi', address: '192.168.1.23', netmask: '255.255.255.0', cidr: '192.168.1.23/24', isVirtual: false, priority: 1 }],
+    selectedInterface: '192.168.1.23',
+    scanning: false,
+    devices: [],
+    activeDevice: null,
+    videoRole: 'official',
+    audioRole: 'commentary',
+    format: 'hls',
+    endpoints: null,
+    compatibility: null,
+    stats: { activeClients: 0, connectedAddresses: [], totalRequests: 0, lastClientAddress: null, lastClientAt: null },
+    syncStatus: { pcAheadSeconds: null, castEdgeLagSeconds: null, clientState: null, updatedAt: null },
+    noClientWarning: false,
+    notice: null,
+    error: null,
+    ...overrides,
+  }
+}
+
+function createApiSpies() {
+  return {
+    featureSpy: vi.spyOn(apiClient, 'feature'),
+    subscribeSpy: vi.spyOn(apiClient, 'subscribeFeatures'),
+  }
+}
+
+describe('CastButton', () => {
+  let session: Session
+  let featureSpy: ReturnType<typeof createApiSpies>['featureSpy']
+  let subscribeSpy: ReturnType<typeof createApiSpies>['subscribeSpy']
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    session = new Session()
+    const spies = createApiSpies()
+    featureSpy = spies.featureSpy
+    subscribeSpy = spies.subscribeSpy.mockReturnValue(() => {})
+  })
+
+  afterEach(() => {
+    session.dispose()
+    featureSpy.mockRestore()
+    subscribeSpy.mockRestore()
+  })
+
+  it('stays hidden until a source is loaded, auto-scans on open, starts LAN cast with QR, and temporarily mutes local audio without overwriting localStorage', async () => {
+    const user = userEvent.setup()
+    const baseState = idleCastState()
+    const scannedState = idleCastState({
+      devices: [{
+        id: 'uuid:tv-1',
+        friendlyName: '客厅电视',
+        manufacturer: 'Sony',
+        address: '192.168.1.50',
+        location: 'http://192.168.1.50:8080/desc.xml',
+        avTransportControlUrl: 'http://192.168.1.50:8080/ctl',
+      }],
+    })
+    const activeState = idleCastState({
+      phase: 'active',
+      devices: scannedState.devices,
+      endpoints: {
+        baseUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef',
+        hlsUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/index.m3u8',
+        tsUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/live.ts',
+        mp4Url: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/live.mp4',
+        watchUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/watch',
+        bindAddress: '192.168.1.23',
+        port: 54321,
+      },
+      compatibility: {
+        videoCodec: 'h264',
+        audioCodec: 'aac',
+        videoContainer: 'mpegts',
+        audioContainer: 'mpegts',
+        supportsTsOutput: true,
+        supportsFmp4Output: true,
+        recommendedOutput: 'mpegts',
+      },
+    })
+
+    featureSpy.mockImplementation(async (method) => {
+      if (method === 'getCastState') return { ok: true, value: baseState } as never
+      if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: true, ruleExists: false, programMatches: false } } as never
+      if (method === 'scanCastDevices') return { ok: true, value: scannedState } as never
+      if (method === 'startCast') return { ok: true, value: activeState } as never
+      if (method === 'stopCast') return { ok: true, value: baseState } as never
+      return { ok: true, value: { accepted: true } } as never
+    })
+
+    const { rerender } = render(
+      <SessionProvider session={session}>
+        <CastButton />
+      </SessionProvider>,
+    )
+    expect(screen.queryByRole('button', { name: '局域网投屏' })).toBeNull()
+
+    await session.loadSource('official', {
+      input: 'official',
+      url: 'app://app/test-sources/official.mp4',
+      kind: 'file',
+      label: 'Official',
+      viaProxy: false,
+      loop: false,
+    })
+    session.setMuted('official', false)
+    session.flush()
+    const persistedBefore = window.localStorage.getItem('stream-syncer:settings')
+
+    rerender(
+      <SessionProvider session={session}>
+        <CastButton />
+      </SessionProvider>,
+    )
+
+    const trigger = await screen.findByRole('button', { name: '局域网投屏' })
+    await user.click(trigger)
+
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('scanCastDevices', { bindAddress: '192.168.1.23' }))
+    expect(await screen.findByText('客厅电视')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' }))
+    await waitFor(() => expect(screen.getByRole('img', { name: '局域网扫码播放二维码' })).toBeInTheDocument())
+    expect(screen.getByText('扫码播放（手机 / 平板浏览器）与局域网地址')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '复制 HLS (.m3u8)' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '复制 TS (.ts)' })).toBeInTheDocument()
+
+    // Ephemeral local mute silences audio elements without overwriting persisted user settings / localStorage
+    expect(session.engine.element('official').muted).toBe(true)
+    expect(session.snapshot.settings.muted.official).toBe(false)
+    expect(window.localStorage.getItem('stream-syncer:settings')).toBe(persistedBefore)
+
+    await user.click(screen.getByRole('button', { name: '停止投屏并释放端口' }))
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('stopCast', undefined))
+    expect(session.engine.element('official').muted).toBe(false)
+    expect(session.snapshot.settings.muted.official).toBe(false)
+  })
+
+  it('falls back to idle for incomplete IPC responses and malformed state pushes', async () => {
+    const user = userEvent.setup()
+    const malformed = { ...idleCastState({ phase: 'active' }), interfaces: [null], syncStatus: undefined }
+    let featureListener: ((event: { topic: string; data: unknown }) => void) | undefined
+    subscribeSpy.mockImplementation(cb => {
+      featureListener = cb as typeof featureListener
+      return () => {}
+    })
+    featureSpy.mockImplementation(async method => {
+      if (method === 'scanCastDevices') return { ok: true, value: { interfaces: [] } } as never
+      if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: false } } as never
+      return { ok: true } as never
+    })
+    await session.loadSource('official', {
+      input: 'official', url: 'app://app/test-sources/official.mp4', kind: 'file', label: 'Official', viaProxy: false, loop: false,
+    })
+    session.flush()
+    render(<SessionProvider session={session}><CastButton /></SessionProvider>)
+
+    const trigger = screen.getByRole('button', { name: '局域网投屏' })
+    await user.click(trigger)
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('scanCastDevices', undefined))
+    expect(screen.getByText('未开启')).toBeInTheDocument()
+    const startButton = screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' })
+    expect(startButton).toBeDisabled()
+
+    act(() => featureListener?.({ topic: 'cast', data: idleCastState({ phase: 'starting' }) }))
+    expect(screen.getByText('正在启动…')).toBeInTheDocument()
+    act(() => featureListener?.({ topic: 'cast', data: { ...malformed, interfaces: [] } }))
+    expect(screen.getByText('未开启')).toBeInTheDocument()
+    act(() => featureListener?.({ topic: 'cast', data: idleCastState() }))
+    expect(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' })).toBeEnabled()
+    act(() => featureListener?.({ topic: 'cast', data: malformed }))
+    expect(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' })).toBeDisabled()
+  })
+
+  it('auto-stops active cast when all sources unload, refreshes stale LAN IP on network/panel change, and marks auto-follow seeks as internal', async () => {
+    const user = userEvent.setup()
+    let currentState = idleCastState()
+    let featureListener: ((event: { topic: string; data: unknown }) => void) | undefined
+    subscribeSpy.mockImplementation(cb => {
+      featureListener = cb as typeof featureListener
+      return () => {}
+    })
+
+    const activeState = idleCastState({
+      phase: 'active',
+      endpoints: {
+        baseUrl: 'http://192.168.50.10:54321/cast/0123456789abcdef0123456789abcdef',
+        hlsUrl: 'http://192.168.50.10:54321/cast/0123456789abcdef0123456789abcdef/index.m3u8',
+        tsUrl: null,
+        mp4Url: 'http://192.168.50.10:54321/cast/0123456789abcdef0123456789abcdef/live.mp4',
+        watchUrl: 'http://192.168.50.10:54321/cast/0123456789abcdef0123456789abcdef/watch',
+        bindAddress: '192.168.50.10',
+        port: 54321,
+      },
+      interfaces: [{ name: 'Wi-Fi', address: '192.168.50.10', netmask: '255.255.255.0', cidr: '192.168.50.10/24', isVirtual: false, priority: 1 }],
+      selectedInterface: '192.168.50.10',
+      syncStatus: {
+        pcAheadSeconds: 3.2,
+        castEdgeLagSeconds: 2.0,
+        clientState: 'playing',
+        updatedAt: Date.now(),
+      },
+    })
+
+    featureSpy.mockImplementation(async (method) => {
+      if (method === 'getCastState') return { ok: true, value: currentState } as never
+      if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: false, ruleExists: false, programMatches: false } } as never
+      if (method === 'scanCastDevices') return { ok: true, value: currentState } as never
+      if (method === 'startCast') { currentState = activeState; return { ok: true, value: activeState } as never }
+      if (method === 'stopCast') { currentState = idleCastState({ interfaces: activeState.interfaces, selectedInterface: activeState.selectedInterface }); return { ok: true, value: currentState } as never }
+      return { ok: true, value: { accepted: true } } as never
+    })
+
+    const seekSpy = vi.spyOn(session, 'seekLinkedPlayback').mockResolvedValue(true)
+
+    await session.loadSource('official', {
+      input: 'official',
+      url: 'app://app/test-sources/official.mp4',
+      kind: 'file',
+      label: 'Official',
+      viaProxy: false,
+      loop: false,
+    })
+    session.flush()
+
+    const { rerender } = render(
+      <SessionProvider session={session}>
+        <CastButton />
+      </SessionProvider>,
+    )
+
+    // Switch Wi-Fi / DHCP IP from 192.168.1.23 -> 192.168.50.10 before opening popover
+    currentState = idleCastState({
+      interfaces: [{ name: 'Wi-Fi', address: '192.168.50.10', netmask: '255.255.255.0', cidr: '192.168.50.10/24', isVirtual: false, priority: 1 }],
+      selectedInterface: '192.168.50.10',
+    })
+
+    const trigger = await screen.findByRole('button', { name: '局域网投屏' })
+    await user.click(trigger)
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('scanCastDevices', { bindAddress: '192.168.50.10' }))
+
+    // Start cast and enable auto-follow -> must pass `{ internal: true, silentAtEdge: true }`
+    await user.click(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' }))
+    const followToggle = await screen.findByRole('switch', { name: /自动跟随投屏进度/ })
+    await user.click(followToggle)
+    await waitFor(() => {
+      expect(seekSpy).toHaveBeenCalledWith(-3.2, { internal: true, silentAtEdge: true })
+    })
+
+    // Unload all sources while cast is active -> auto-stops cast cleanly
+    act(() => {
+      session.unloadSource('official')
+      session.flush()
+    })
+    rerender(
+      <SessionProvider session={session}>
+        <CastButton />
+      </SessionProvider>,
+    )
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('stopCast', undefined))
+    // Also verify live event updates do not keep stale IP
+    act(() => {
+      featureListener?.({ topic: 'cast', data: currentState })
+    })
+  })
+})

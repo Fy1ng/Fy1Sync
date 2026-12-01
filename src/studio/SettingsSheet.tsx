@@ -11,9 +11,10 @@ import { useEffect, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { createFeedbackReport } from '../app/diagnosticReport'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
-import type { DecoderPreferenceState } from '../../electron/decoderPreferences'
-import type { NetworkPreferenceState } from '../../electron/networkPreferences'
-import { DEFAULT_MEDIA_NETWORK, validMediaNetwork, validMediaSourceRule, type MediaNetworkOptions, type MediaSourceRule } from '../../server/mediaNetworkOptions'
+import type { DecoderPreferenceState, DecoderPreferenceUpdate } from '../../electron/decoderPreferences'
+import { isWindows } from '../app/platform'
+import type { NetworkPreferencePatch, NetworkPreferenceState } from '../../electron/networkPreferences'
+import { applySourceRuleChanges, DEFAULT_MEDIA_NETWORK, validMediaNetwork, validMediaSourceRule, type MediaNetworkOptions, type MediaSourceRule } from '../../server/mediaNetworkOptions'
 import type { LoginPlatform, LoginStatus } from '../../electron/login'
 import type { ToolsStatus } from '../../electron/toolsService'
 import { DOUYIN_LOGIN_CHANGED_EVENT, type DouyinSendState } from '../core/douyinMessage'
@@ -32,7 +33,7 @@ import { FrameHashSettings } from './FrameHashSettings'
 import { isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { PlatformAccount } from './login/PlatformAccount'
 import { refreshLoginStatus } from './login/status'
-import { AccountAvatar, BrowserImportButton, BrowserLoginImportProvider } from './login/BrowserLoginImport'
+import { AccountAvatar, BrowserImportButton, BrowserLoginImportProvider, ManualCookieImportButton } from './login/BrowserLoginImport'
 import { ReadError } from './ReadError'
 import { InlineConfirm } from './InlineConfirm'
 import { ShortcutSettings } from './ShortcutSettings'
@@ -274,13 +275,14 @@ function YouTubeAccount(): React.ReactNode {
 
   return (
     <Group title="YouTube">
-      <div className="row-split">
+      <div className="row-split account-row-split">
         <span className="account-identity">
           {youtube?.nickname && <><AccountAvatar username={youtube.nickname} avatar={youtube.avatar} /><b>{youtube.nickname}</b></>}
           {loadError ? '登录状态读取失败' : status === null ? '正在检查登录状态' : youtube?.loggedIn ? '已登录' : '未登录'}
           {youtube?.loggedIn && youtube.expiresAt ? <span className="muted">，{new Date(youtube.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
         </span>
-        <span className="row-end">
+        <span className="row-end account-row-actions">
+          <ManualCookieImportButton platform="youtube" disabled={busy} />
           <BrowserImportButton platform="youtube" disabled={busy} />
           {youtube?.cookieCount ? <InlineConfirm label="退出" confirmLabel="确认退出" disabled={busy} danger={false} onConfirm={() => act(true)} /> : null}
           <button type="button" className="btn-solid small" disabled={busy || checking || status === null} onClick={() => void act(false)}>{youtube?.loggedIn ? '重新登录' : '登录'}</button>
@@ -366,13 +368,14 @@ function TwitchAccount(): React.ReactNode {
 
   return (
     <Group title="Twitch">
-      <div className="row-split">
+      <div className="row-split account-row-split">
         <span className="account-identity">
           {twitch?.nickname && <><AccountAvatar username={twitch.nickname} avatar={twitch.avatar} /><b>{twitch.nickname}</b></>}
           {loadError ? '登录状态读取失败' : status === null ? '正在检查登录状态' : twitch?.loggedIn ? '已登录' : '未登录'}
           {twitch?.expiresAt ? <span className="muted">，{new Date(twitch.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
         </span>
-        <span className="row-end">
+        <span className="row-end account-row-actions">
+          <ManualCookieImportButton platform="twitch" disabled={busy} />
           <BrowserImportButton platform="twitch" disabled={busy} />
           {twitch?.cookieCount ? <InlineConfirm label="退出" confirmLabel="确认退出" disabled={busy} danger={false} onConfirm={() => act(true)} /> : null}
           <button type="button" className="btn-solid small" disabled={busy || checking || status === null} onClick={() => void act(false)}>{twitch?.loggedIn ? '重新登录' : '登录'}</button>
@@ -474,12 +477,13 @@ function DouyinAccount(): React.ReactNode {
   const label=checking ? '正在检查登录状态' : !online ? '登录状态暂时无法确认' : online.loginState==='expired' ? '登录已失效' : online.loginState==='unavailable' ? '登录状态暂时无法确认' : online.loginState==='authenticating' ? '正在登录' : loggedIn ? online.canSend ? '已登录' : '已登录，暂不能发弹幕' : '未登录'
   return (
     <Group title="抖音">
-      <div className="row-split">
+      <div className="row-split account-row-split">
         <span className="account-identity">{douyin?.nickname && <><AccountAvatar username={douyin.nickname} avatar={douyin.avatar} /><b>{douyin.nickname}</b></>}
           {checking && !douyin ? '正在检查登录状态' : !douyin ? '登录状态未知' : label}
           {loggedIn && douyin?.expiresAt ? <span className="muted">，{new Date(douyin.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
         </span>
-        <span className="row-end">
+        <span className="row-end account-row-actions">
+          <ManualCookieImportButton platform="douyin" disabled={busy} />
           <BrowserImportButton platform="douyin" disabled={busy} />
           {douyin?.cookieCount ? <InlineConfirm label="退出" confirmLabel="确认退出" disabled={busy || checking} danger={false} onConfirm={() => act(true)} /> : null}
           <button type="button" className="btn-solid small" disabled={busy || checking} onClick={() => void act(false)}>{douyin?.loggedIn || douyin?.authKeysPresent?.length ? '重新登录' : '登录'}</button>
@@ -550,17 +554,41 @@ function withSourceRule(media: MediaNetworkOptions, rule: MediaSourceRule): Medi
   return { ...media, sourceRules: [...(media.sourceRules ?? []).filter(item => item.origin !== rule.origin), rule] }
 }
 
-function networkDraftKey(domesticRouting: NetworkPreferenceState['domesticRouting'], media: MediaNetworkOptions): string {
-  return JSON.stringify({ domesticRouting, media: { ...DEFAULT_MEDIA_NETWORK, ...media,
-    sourceRules: [...(media.sourceRules ?? [])].sort((first, second) => first.origin.localeCompare(second.origin)).map(rule => ({ ...rule,
-      headers: Object.fromEntries(Object.entries(rule.headers).sort(([first], [second]) => first.localeCompare(second))),
-    })),
-  } })
+type NetworkDraftValues = { domesticRouting: NetworkPreferenceState['domesticRouting']; media: MediaNetworkOptions }
+
+function sameSourceRule(first: MediaSourceRule, second: MediaSourceRule): boolean {
+  const headers = Object.entries(first.headers)
+  return first.origin === second.origin && first.verifyTls === second.verifyTls && first.verifyProxyTls === second.verifyProxyTls
+    && headers.length === Object.keys(second.headers).length
+    && headers.every(([name, value]) => Object.hasOwn(second.headers, name) && second.headers[name] === value)
 }
 
-function SourceNetworkRules({ rules, onChange, disabled, editor, onEdit, onAdd, problem, originInput }: {
-  rules: MediaSourceRule[]; onChange: (rules: MediaSourceRule[]) => void; disabled: boolean
-  editor: SourceRuleDraft; onEdit: (editor: SourceRuleDraft) => void; onAdd: () => void; problem: string
+function networkPatch(saved: NetworkPreferenceState, { domesticRouting, media }: NetworkDraftValues): NetworkPreferencePatch {
+  const { sourceRules: previousRules = [], ...previousMedia } = { ...DEFAULT_MEDIA_NETWORK, ...saved.media }
+  const { sourceRules = [], ...nextMedia } = media
+  const fields = Object.entries(nextMedia).filter(([key, value]) => value !== previousMedia[key as keyof typeof previousMedia])
+  const previousByOrigin = new Map(previousRules.map(rule => [rule.origin, rule]))
+  const origins = new Set(sourceRules.map(rule => rule.origin))
+  const upsert = sourceRules.filter(rule => {
+    const previous = previousByOrigin.get(rule.origin)
+    return !previous || !sameSourceRule(previous, rule)
+  })
+  const remove = previousRules.filter(rule => !origins.has(rule.origin)).map(rule => rule.origin)
+  return {
+    ...(domesticRouting !== saved.domesticRouting ? { domesticRouting } : {}),
+    ...(fields.length ? { media: Object.fromEntries(fields) } : {}),
+    ...(upsert.length || remove.length ? { sourceRules: { upsert, remove } } : {}),
+  }
+}
+
+function sourceEditorFor(rule?: MediaSourceRule): SourceRuleDraft {
+  return rule ? { origin: rule.origin, headers: Object.entries(rule.headers).map(([name, value]) => `${name}: ${value}`).join('\n'),
+    verifyTls: rule.verifyTls, verifyProxyTls: rule.verifyProxyTls } : { ...EMPTY_SOURCE_DRAFT }
+}
+
+function SourceNetworkRules({ rules, onRemove, disabled, editor, onEdit, onSelect, onAdd, problem, originInput }: {
+  rules: MediaSourceRule[]; onRemove: (origin: string) => void; disabled: boolean
+  editor: SourceRuleDraft; onEdit: (editor: SourceRuleDraft) => void; onSelect: (origin: string | null) => void; onAdd: () => void; problem: string
   originInput: React.RefObject<HTMLInputElement | null>
 }): React.ReactNode {
   const change = <K extends keyof SourceRuleDraft>(key: K, value: SourceRuleDraft[K]): void => onEdit({ ...editor, [key]: value })
@@ -570,13 +598,10 @@ function SourceNetworkRules({ rules, onChange, disabled, editor, onEdit, onAdd, 
     {rules.map(rule => <div className="row-split" key={rule.origin}>
       <span title={rule.origin} style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rule.origin}（{Object.keys(rule.headers).length} 个请求头）</span>
       <span className="row-end" style={{ flexShrink: 0 }}>
-        <button className="btn-quiet small" type="button" aria-label={`编辑来源 ${rule.origin}`} disabled={disabled} onClick={() => {
-          onEdit({ origin: rule.origin, headers: Object.entries(rule.headers).map(([name, value]) => `${name}: ${value}`).join('\n'),
-            verifyTls: rule.verifyTls, verifyProxyTls: rule.verifyProxyTls })
-        }}>编辑</button>
+        <button className="btn-quiet small" type="button" aria-label={`编辑来源 ${rule.origin}`} disabled={disabled} onClick={() => onSelect(rule.origin)}>编辑</button>
         <button className="btn-quiet small" type="button" aria-label={`移除来源 ${rule.origin}`} disabled={disabled} onClick={() => {
-          onChange(rules.filter(item => item.origin !== rule.origin))
-          if (URL.parse(editor.origin.trim())?.origin === rule.origin) onEdit({ ...EMPTY_SOURCE_DRAFT })
+          onRemove(rule.origin)
+          if (URL.parse(editor.origin.trim())?.origin === rule.origin) onSelect(null)
         }}>移除</button>
       </span>
     </div>)}
@@ -594,61 +619,98 @@ function SourceNetworkRules({ rules, onChange, disabled, editor, onEdit, onAdd, 
 
 function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'networkDraft' | 'leave' | 'onContinue'>): React.ReactNode {
   const mounted = useMounted()
-  const [state, setState] = useRemembered<NetworkPreferenceState | null>('network', null)
+  const [values, setValues] = useState<{ saved: NetworkPreferenceState; draft: NetworkDraftValues } | null>(null)
   const [pending, setPending] = useState(true)
-  const [loaded, setLoaded] = useState(false)
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
-  const [draft, setDraft] = useState<MediaNetworkOptions>(() => ({ ...DEFAULT_MEDIA_NETWORK, ...state?.media }))
-  const [domesticRouting, setDomesticRouting] = useState<NetworkPreferenceState['domesticRouting']>(() => state?.domesticRouting ?? 'direct')
-  const [editor, setEditor] = useState<SourceRuleDraft>({ ...EMPTY_SOURCE_DRAFT })
+  const [selectedOrigin, selectOrigin] = useState<string | null>(null)
+  const [editedSource, setEditedSource] = useState<{ editor: SourceRuleDraft; original?: MediaSourceRule } | null>(null)
   const [sourceProblem, setSourceProblem] = useState('')
   const [message, setMessage] = useState('')
   const originInput = useRef<HTMLInputElement | null>(null)
   const saving = useRef(false)
+  const readVersion = useRef(0)
+  const refreshAfterSave = useRef(false)
+  const state = values?.saved
+  const draft = values?.draft.media ?? DEFAULT_MEDIA_NETWORK
+  const domesticRouting = values?.draft.domesticRouting ?? 'direct'
+  const selectedRule = draft.sourceRules?.find(rule => rule.origin === selectedOrigin)
+  const editor = editedSource?.editor ?? sourceEditorFor(selectedRule)
   const hasSourceDraft = !!editor.origin.trim() || !!editor.headers.trim() || !editor.verifyTls || !editor.verifyProxyTls
   let candidate = draft
   let invalidSource = false
-  if (hasSourceDraft) {
-    try { candidate = withSourceRule(draft, sourceDraftRule(editor)) }
-    catch { invalidSource = true }
+  if (editedSource && hasSourceDraft) {
+    try {
+      const rule = sourceDraftRule(editor)
+      if (!editedSource.original || !sameSourceRule(editedSource.original, rule)) candidate = withSourceRule(draft, rule)
+    } catch { invalidSource = true }
   }
-  const dirty = loaded && !!state && (invalidSource || networkDraftKey(domesticRouting, candidate) !== networkDraftKey(state.domesticRouting, { ...DEFAULT_MEDIA_NETWORK, ...state.media }))
+  const patch = state && networkPatch(state, { domesticRouting, media: candidate })
+  const dirty = !!patch && (invalidSource || Object.keys(patch).length > 0)
   networkDraft.current = { dirty, pending: saving.current }
   useEffect(() => () => { networkDraft.current = null }, [networkDraft])
-  const reset = (value: NetworkPreferenceState): void => {
-    setDraft({ ...DEFAULT_MEDIA_NETWORK, ...value.media })
-    setDomesticRouting(value.domesticRouting)
-    setEditor({ ...EMPTY_SOURCE_DRAFT })
+  const setSaved = (saved: NetworkPreferenceState, preserveDraft: boolean): void => {
+    setValues(previous => {
+      const edits = preserveDraft && previous ? networkPatch(previous.saved, previous.draft) : {}
+      const media = { ...DEFAULT_MEDIA_NETWORK, ...saved.media, ...edits.media }
+      if (edits.sourceRules) media.sourceRules = applySourceRuleChanges(media.sourceRules ?? [], edits.sourceRules)
+      return { saved, draft: { domesticRouting: edits.domesticRouting ?? saved.domesticRouting, media } }
+    })
+  }
+  const selectSource = (origin: string | null): void => {
+    selectOrigin(origin)
+    setEditedSource(null)
     setSourceProblem('')
+    setMessage('')
     setError('')
   }
-  const refresh = async (): Promise<void> => {
-    setPending(true)
+  const refresh = async (showPending = true): Promise<void> => {
+    const version = ++readVersion.current
+    const current = () => mounted.current && version === readVersion.current
+    if (showPending) setPending(true)
     setLoadError('')
     try {
       const result = await apiClient.getNetworkPreferences()
-      if (!mounted.current) return
-      if (result.ok) { setState(result.value); reset(result.value); setLoaded(true) }
+      if (!current()) return
+      if (result.ok) setSaved(result.value, true)
       else setLoadError(result)
     } catch (caught) {
-      if (mounted.current) setLoadError(displayError(caught, '网络设置读取失败，请重试'))
-    } finally { if (mounted.current) setPending(false) }
+      if (current()) setLoadError(displayError(caught, '网络设置读取失败，请重试'))
+    } finally { if (current() && !saving.current) setPending(false) }
   }
-  useEffect(() => { void refresh() }, [])
+  useEffect(() => {
+    const unsubscribe = apiClient.subscribeFeatures(event => {
+      if (event.topic !== 'network-preferences-changed') return
+      if (saving.current) refreshAfterSave.current = true
+      else void refresh(false)
+    })
+    void refresh()
+    return () => { readVersion.current++; unsubscribe() }
+  }, [])
   const proxy = state?.systemProxy
+  const updateDraft = (update: (previous: NetworkDraftValues) => NetworkDraftValues): void => {
+    setValues(previous => previous ? { ...previous, draft: update(previous.draft) } : previous)
+    setMessage('')
+    setError('')
+  }
   const change = <K extends keyof MediaNetworkOptions>(key: K, value: MediaNetworkOptions[K]): void => {
-    setDraft(previous => ({ ...previous, [key]: value })); setMessage(''); setError('')
+    updateDraft(previous => ({ ...previous, media: { ...previous.media, [key]: value } }))
   }
   const addSource = (): void => {
     try {
-      setDraft(withSourceRule(draft, sourceDraftRule(editor)))
-      setEditor({ ...EMPTY_SOURCE_DRAFT }); setSourceProblem(''); setMessage(''); setError('')
+      const rule = sourceDraftRule(editor)
+      if (!editedSource?.original || !sameSourceRule(editedSource.original, rule)) {
+        updateDraft(previous => ({ ...previous, media: withSourceRule(previous.media, rule) }))
+      }
+      selectSource(null)
     } catch { setSourceProblem(SOURCE_PROBLEM); originInput.current?.focus() }
   }
-  const discard = (): void => { if (state) reset(state); setMessage('') }
+  const discard = (): void => {
+    if (state) setSaved(state, false)
+    selectSource(null)
+  }
   const saveMedia = async (): Promise<boolean> => {
-    if (pending || !state || saving.current || !dirty) return false
+    if (pending || !patch || saving.current || !dirty) return false
     if (invalidSource) { setSourceProblem(SOURCE_PROBLEM); originInput.current?.focus(); return false }
     if (!validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, sourceRules: candidate.sourceRules })) {
       setSourceProblem('来源设置总大小超出限制，请减少请求头内容'); originInput.current?.focus(); return false
@@ -661,15 +723,31 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
     setSourceProblem('')
     setMessage('')
     try {
-      const result = await apiClient.setNetworkPreferences(domesticRouting, candidate)
+      const result = await apiClient.setNetworkPreferences({ patch })
       if (!mounted.current) return false
-      if (result.ok) { setState(result.value); reset(result.value); setMessage('网络设置已保存'); return true }
-      else setError(result)
+      if (result.ok) {
+        readVersion.current++
+        setSaved(result.value, false)
+        selectSource(null)
+        setLoadError('')
+        setMessage('网络设置已保存')
+        return true
+      }
+      setError(result)
       return false
     } catch (caught) {
       if (mounted.current) setError(displayError(caught, '网络设置保存失败，请重试'))
       return false
-    } finally { saving.current = false; if (mounted.current) setPending(false) }
+    } finally {
+      saving.current = false
+      if (mounted.current) {
+        setPending(false)
+        if (refreshAfterSave.current) {
+          refreshAfterSave.current = false
+          void refresh(false)
+        }
+      }
+    }
   }
   const finishLeave = async (save: boolean): Promise<void> => {
     if (saving.current) return
@@ -691,7 +769,7 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
       </div>}
       <div className="row-split">
         <span>系统代理</span>
-        <span className="muted">{loadError ? '读取失败' : !loaded ? '正在读取' : proxy ? PROXY_NAME[proxy.type] : '正在读取'}</span>
+        <span className="muted">{loadError ? '读取失败' : proxy ? PROXY_NAME[proxy.type] : '正在读取'}</span>
       </div>
       {proxy?.fallbackReason === 'socks4-unsupported' && (
         <p className="note-warn">不支持 SOCKS4，请改用 HTTP 或 SOCKS5 代理</p>
@@ -701,9 +779,9 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
       )}
       {proxy?.fallbackReason === 'proxy-resolution-failed' && <p className="note-warn">无法读取系统代理，请检查系统代理设置</p>}
       <p className="muted">选择「按平台连接」时，YouTube 和 Twitch 使用系统代理</p>
-      {loaded && state && <>
+      {state && <>
       <Switch label="国内平台直接连接" detail="适用于按平台连接，保存后下次载入直播间生效"
-        checked={domesticRouting === 'direct'} disabled={pending} onChange={on => { setDomesticRouting(on ? 'direct' : 'system'); setMessage(''); setError('') }} />
+        checked={domesticRouting === 'direct'} disabled={pending} onChange={on => updateDraft(previous => ({ ...previous, domesticRouting: on ? 'direct' : 'system' }))} />
       <form className="field-stack" onSubmit={event => { event.preventDefault(); void saveMedia() }}>
         <span className="field-label">取流网络</span>
         <p className="muted">保存后需重新载入片源</p>
@@ -740,8 +818,12 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
             onChange={event => change(key, (Number.isFinite(event.target.valueAsNumber) ? event.target.valueAsNumber : 0) * scale)} />
         </label>)}
         <small>0 表示不限</small>
-        <SourceNetworkRules rules={draft.sourceRules ?? []} disabled={pending} onChange={rules => change('sourceRules', rules)} editor={editor}
-          onEdit={next => { setEditor(next); setSourceProblem(''); setMessage(''); setError('') }} onAdd={addSource} problem={sourceProblem} originInput={originInput} />
+        <SourceNetworkRules rules={draft.sourceRules ?? []} disabled={pending} editor={editor}
+          onRemove={origin => updateDraft(previous => ({ ...previous, media: { ...previous.media,
+            sourceRules: previous.media.sourceRules?.filter(rule => rule.origin !== origin),
+          } }))}
+          onEdit={next => { setEditedSource({ editor: next, original: editedSource ? editedSource.original : selectedRule }); setSourceProblem(''); setMessage(''); setError('') }}
+          onSelect={selectSource} onAdd={addSource} problem={sourceProblem} originInput={originInput} />
         <div className="row-end">
           <button type="button" className="btn-quiet small" disabled={pending || (!dirty && !hasSourceDraft)} onClick={discard}>放弃改动</button>
           <button type="submit" className="btn small" disabled={pending || !dirty}>保存取流网络设置</button>
@@ -756,6 +838,7 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
 }
 
 function Decoding(): React.ReactNode {
+  const windows = isWindows()
   const mounted = useMounted()
   const [state, setState] = useRemembered<DecoderPreferenceState | null>('decoder', null)
   const [pending, setPending] = useState(() => state === null)
@@ -774,24 +857,46 @@ function Decoding(): React.ReactNode {
     } finally { if (mounted.current) setPending(false) }
   }
   useEffect(() => { void refresh() }, [])
-  const save = async (software: boolean): Promise<void> => {
+  const save = async (update: DecoderPreferenceUpdate): Promise<void> => {
     if (pending || !state) return
     setPending(true)
     setError('')
     try {
-      const result = await apiClient.setDecoderPreferences(software ? 'software' : 'auto')
+      const result = await apiClient.setDecoderPreferences(update)
+      if (result.ok) remember('decoder', result.value)
       if (!mounted.current) return
-      if (result.ok) setState(result.value)
-      else setError(result)
+      if (!result.ok) setError(result)
+    } catch (caught) {
+      if (mounted.current) setError(displayError(caught, '解码设置保存失败，请重试'))
     } finally { if (mounted.current) setPending(false) }
   }
   return (
     <Group title="解码">
       {!state && !loadError && <p className="muted" role="status">正在读取解码设置</p>}
       <Switch label="软件解码" detail="画面出现花屏、绿屏或黑屏时启用，重启应用后生效"
-        checked={state?.mode === 'software'} disabled={pending || !state} onChange={(on) => void save(on)} />
+        checked={state?.mode === 'software'} disabled={pending || !state} onChange={(on) => void save({ mode: on ? 'software' : 'auto' })} />
       {state?.restartRequired && <p className="note-warn">重启后改为{modeName(state.mode)}，当前仍是{modeName(state.effectiveMode)}</p>}
       {state?.forcedByCommandLine && <p className="muted">本次启动强制使用软件解码</p>}
+      {windows && (
+        <>
+          <Switch
+            label="防全屏闪烁兼容模式"
+            detail="已默认关闭视频硬件覆盖层；若 Windows 全屏播放仍出现画面闪烁、闪白或刷新率异常（如开启 G-Sync、FreeSync 或 HDR），请启用此项关闭 DirectComposition 合成（仍保留硬件解码），重启应用后生效"
+            checked={state?.directComposition === 'disabled'}
+            disabled={pending || !state}
+            onChange={(on) => void save({ directComposition: on ? 'disabled' : 'auto' })}
+          />
+          {state?.directCompositionForcedByCommandLine ? (
+            <p className="muted">本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成，移除该启动参数并重启后按上方设置生效</p>
+          ) : state?.directCompositionRestartRequired && (
+            <p className="note-warn">
+              {state.directComposition === 'disabled'
+                ? '重启后启用防全屏闪烁兼容模式，当前仍是默认合成模式'
+                : '重启后恢复默认合成模式，当前仍是防全屏闪烁兼容模式'}
+            </p>
+          )}
+        </>
+      )}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
     </Group>

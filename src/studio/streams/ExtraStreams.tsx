@@ -15,6 +15,7 @@ import { EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStre
 import { parseSourceInput } from '../../core/mediaSources'
 import type { PipState } from '../../../electron/pipManager'
 import type { OpenStreamInput, StreamSessionView, StreamSessionsSnapshot } from '../../../electron/streamSessions'
+import type { StageInsets } from '../../ui/floatingWindow'
 import { DirectStreamFields } from '../DirectStreamFields'
 import { Popover, Segmented } from '../kit'
 import { PLATFORM_LABEL, parseRoomInput, type RoomPlatform } from '../sources'
@@ -34,11 +35,12 @@ const isPipState = (value: unknown): value is PipState =>
 /** The 同屏观看 panel's id, which the top bar's + button names as its popover target. */
 export const ADD_STREAM_POPOVER = 'add-stream'
 
-export function ExtraStreams({ adding, onAddingChange, primaryRef, children }: {
+export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, children }: {
   /** The "同屏观看" form is open. */
   adding: boolean
   onAddingChange: (adding: boolean) => void
   primaryRef?: React.Ref<HTMLDivElement>
+  safeInsets?: StageInsets
   children?: (split: boolean) => React.ReactNode
 }): React.ReactNode {
   const [registry] = useState(() => new MediaRegistry())
@@ -125,10 +127,10 @@ export function ExtraStreams({ adding, onAddingChange, primaryRef, children }: {
       const missing = ids.filter((id) => !value[id])
       if (missing.length === 0) return value
       const next = { ...value }
-      for (const id of missing) next[id] = defaultRect(ids.indexOf(id), bounds)
+      for (const id of missing) next[id] = defaultRect(ids.indexOf(id), bounds, safeInsets)
       return next
     })
-  }, [bounds, floating, idsKey])
+  }, [bounds, floating, idsKey, safeInsets])
 
   useEffect(() => {
     if (savedLayout.current === layout) return
@@ -224,7 +226,12 @@ export function ExtraStreams({ adding, onAddingChange, primaryRef, children }: {
             <StreamWindow
               key={view.id}
               view={view}
-              placement={floating ? { rect: clampRect(layout[view.id] ?? defaultRect(index, bounds), bounds), bounds, z: stacked < 0 ? 1 : stacked + 2 } : null}
+              placement={floating ? {
+                rect: clampRect(layout[view.id] ?? defaultRect(index, bounds, safeInsets), bounds, safeInsets),
+                bounds,
+                insets: safeInsets,
+                z: stacked < 0 ? 1 : stacked + 2,
+              } : null}
               selected={selected === view.id}
               pip={pip}
               registry={registry}

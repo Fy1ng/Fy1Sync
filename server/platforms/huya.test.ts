@@ -430,4 +430,13 @@ describe('Huya resolver token fallback and media boundary', () => {
     expect(fetchBytes).not.toHaveBeenCalled()
     expect(runYtDlp).not.toHaveBeenCalled()
   })
+
+  it('parses room titles containing &quot; and escaped quotes without corrupting JSON and accepts quality=auto', async () => {
+    const quotedHtml = page({ introduction: 'CS2 &quot;Major&quot; "Grand Final"' }, [sampleLine()])
+    const parsed = parseHuyaPage(quotedHtml, '123456')
+    expect(parsed.ok).toBe(true)
+    const resolved = await resolveHuya('123456', deps({ quality: 'auto', fetchText: async () => quotedHtml }))
+    expect(resolved.ok).toBe(true)
+    if (resolved.ok) expect(resolved.stream.quality).toBe('0')
+  })
 })

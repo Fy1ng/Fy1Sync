@@ -43,13 +43,18 @@ function fixture(options: IpcHandlerOptions = {}) {
 }
 
 describe('window IPC sender ownership', () => {
-  it('opens the read-only audio monitor only for the primary window with no arguments', async () => {
+  it('opens the read-only audio monitor only for a registered player window with no arguments', async () => {
     const openAudioMonitor = vi.fn(async () => {})
     const f = fixture({ openAudioMonitor, allowMethod: () => true })
+    const player = windowFixture(3).contents
+    const start = windowFixture(4).contents
+    f.installed.registerWindow(player, { role: 'player' })
+    f.installed.registerWindow(start, { role: 'start' })
     f.installed.registerWindow(f.pip.contents)
+    expect(await f.call(start, 'openAudioMonitor')).toMatchObject({ code: 'forbidden' })
     expect(await f.call(f.pip.contents, 'openAudioMonitor')).toMatchObject({ code: 'forbidden' })
     expect(await f.call(f.main.contents, 'openAudioMonitor', {})).toMatchObject({ code: 'invalid-arguments' })
-    expect(await f.call(f.main.contents, 'openAudioMonitor')).toEqual({ ok: true, value: null })
+    expect(await f.call(player, 'openAudioMonitor')).toEqual({ ok: true, value: null })
     expect(openAudioMonitor).toHaveBeenCalledOnce()
     expect(f.invoke).not.toHaveBeenCalled()
   })

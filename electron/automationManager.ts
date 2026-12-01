@@ -25,7 +25,7 @@ export class AutomationError extends Error {
       'storage-failed': '批量任务配置保存或读取失败', disposed: '批量任务服务已关闭' }[code])
   }
 }
-type Flight = { id: string; controller: AbortController; dispatched: boolean }
+type Flight = { id: string; controller: AbortController; dispatched: boolean; forgetAfterSettle: boolean }
 
 /** Account/group/batch scheduling uses the existing single account-write lane. */
 export class AutomationManager {
@@ -94,6 +94,7 @@ export class AutomationManager {
     const task = this.require(id)
     if (task.status === 'running' || task.status === 'queued') return this.snapshot()
     this.deps.forget?.(id)
+    if (this.flight?.id === id) this.flight.forgetAfterSettle = true
     task.status = 'queued'; task.reason = null; task.nextRunAt = null; task.progress = null
     this.pump(); return this.snapshot()
   }
@@ -108,7 +109,27 @@ export class AutomationManager {
     this.pause(id, '任务已停止')
     this.persist(this.definitions().filter(task => task.id !== id))
     this.tasks.delete(id); this.deps.forget?.(id)
+    if (this.flight?.id === id) this.flight.forgetAfterSettle = true
     this.publish(); this.pump(); return this.snapshot()
+  }
+  removeAccount(accountId: string): void {
+    if (this.disposed) return
+    const removed = [...this.tasks.values()].filter(task => task.accountId === accountId)
+    if (!removed.length) return
+    const ids = new Set(removed.map(task => task.id))
+    for (const task of removed) {
+      task.status = 'paused'; task.reason = '账号已移除'; task.nextRunAt = null
+      if (this.flight?.id === task.id) {
+        this.flight.controller.abort()
+        this.flight.forgetAfterSettle = true
+      }
+    }
+    try { this.persist(this.definitions().filter(task => !ids.has(task.id))) } catch { /* Keep cleaning up in-memory state if storage fails. */ }
+    for (const id of ids) {
+      this.tasks.delete(id)
+      this.deps.forget?.(id)
+    }
+    this.publish(); this.pump()
   }
   invalidateAccount(accountId: string): void {
     for (const task of this.tasks.values()) if (task.accountId === accountId && ['running', 'queued'].includes(task.status)) {
@@ -142,7 +163,7 @@ export class AutomationManager {
     this.publish()
   }
   private dispatch(task: AutomationView): void {
-    const flight: Flight = { id: task.id, controller: new AbortController(), dispatched: false }
+    const flight: Flight = { id: task.id, controller: new AbortController(), dispatched: false, forgetAfterSettle: false }
     this.flight = flight; task.status = 'running'; task.reason = null; task.nextRunAt = null
     this.publish()
     const request: DouyuAutomationRequest = { taskId: task.id, accountId: task.accountId, kind: task.kind,
@@ -169,7 +190,12 @@ export class AutomationManager {
       }
     }).catch(() => {
       if (!flight.controller.signal.aborted && this.tasks.get(task.id) === task) { task.status = 'waiting-user'; task.reason = '操作结果不确定，请核对后手动恢复' }
-    }).finally(() => { if (this.flight === flight) this.flight = null; this.publish(); this.pump() })
+    }).finally(() => {
+      // Re-run forget after an aborted or removed in-flight execution settles so late writes cannot leak.
+      if (flight.forgetAfterSettle || !this.tasks.has(task.id)) this.deps.forget?.(task.id)
+      if (this.flight === flight) this.flight = null
+      this.publish(); this.pump()
+    })
   }
   private gate(task: AutomationDefinition): string | null {
     const state = this.runtime

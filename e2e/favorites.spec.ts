@@ -17,7 +17,7 @@ test('收藏 YouTube 视频 ID 后显示采集信息并与完整链接去重', a
     }, metadata({ roomId: 'UC1234567890123456789012', url: 'https://www.youtube.com/channel/UC1234567890123456789012/live',
       nickname: 'YouTube 测试主播', title: 'YouTube 当前直播标题', status: 'live' }))
     await openPlayer(running.page)
-    await running.page.getByRole('button', { name: '收藏夹', exact: true }).click()
+    await running.page.getByRole('button', { name: '收藏直播间', exact: true }).click()
     const panel = running.page.getByRole('dialog', { name: '收藏直播间', exact: true })
     await panel.getByLabel('收藏平台', { exact: true }).selectOption('youtube')
     const input = panel.getByLabel('收藏直播间链接或房间号')
@@ -44,7 +44,7 @@ test('收藏未开播房间, 后台采集, 失败保留缓存并在重启后恢�
       main.__streamSyncerTest.setSavedRoomFixture('100', snapshot)
     }, value)
     await setFixture(metadata())
-    await running.page.getByRole('button', { name: '收藏夹', exact: true }).click()
+    await running.page.getByRole('button', { name: '收藏直播间', exact: true }).click()
     let panel = running.page.getByRole('dialog', { name: '收藏直播间', exact: true })
     await panel.getByLabel('收藏直播间链接或房间号').fill('100')
     await panel.getByRole('button', { name: '收藏房间', exact: true }).click()
@@ -58,13 +58,13 @@ test('收藏未开播房间, 后台采集, 失败保留缓存并在重启后恢�
     const failedAttempt = await invoke(running.page, 'refreshSavedRooms', undefined)
     expect(failedAttempt.ok).toBe(true)
     if (failedAttempt.ok) expect(failedAttempt.value[0]?.refreshError).toContain('更新失败')
-    await running.page.getByRole('button', { name: '收藏夹', exact: true }).click()
+    await running.page.getByRole('button', { name: '收藏直播间', exact: true }).click()
     await expect(panel.getByText('缓存中的直播标题', { exact: true })).toBeVisible()
     await expect(panel.getByText('上次更新时未开播', { exact: true })).toBeVisible()
     await expect(panel.getByText('更新失败，显示上次信息', { exact: true })).toBeVisible()
     await running.restart()
     await openPlayer(running.page)
-    await running.page.getByRole('button', { name: '收藏夹', exact: true }).click()
+    await running.page.getByRole('button', { name: '收藏直播间', exact: true }).click()
     panel = running.page.getByRole('dialog', { name: '收藏直播间', exact: true })
     await expect(panel.getByText('缓存中的直播标题', { exact: true })).toBeVisible()
     await expect(panel.getByText('上次更新时未开播', { exact: true })).toBeVisible()
@@ -90,6 +90,84 @@ test('收藏未开播房间, 后台采集, 失败保留缓存并在重启后恢�
     await expect(panel.getByText('没有匹配的收藏直播间', { exact: true })).toBeVisible()
     await panel.getByLabel('搜索收藏直播间').fill('')
     await panel.getByRole('button', { name: '取消收藏', exact: true }).click()
-    await expect(panel.getByText('还没有收藏. 未开播的直播间也可以收藏.', { exact: true })).toBeVisible()
+    await expect(panel.getByText('还没有收藏，未开播的房间也能添加', { exact: true })).toBeVisible()
+  } finally { await running.close() }
+})
+
+test('收藏开播提醒只提示一次且重启后保留开关', async () => {
+  test.setTimeout(120_000)
+  const running = await launchApplication('favorite-room-live-notice')
+  try {
+    const setFixture = (value: SavedRoomMetadata) => running.application.evaluate((_electron, snapshot) => {
+      const main = globalThis as typeof globalThis & { __streamSyncerTest: { setSavedRoomFixture(input: string, value: SavedRoomMetadata): void } }
+      main.__streamSyncerTest.setSavedRoomFixture('100', snapshot)
+    }, value)
+    await setFixture(metadata())
+    await openPlayer(running.page)
+    await running.page.getByRole('button', { name: '收藏直播间', exact: true }).click()
+    const panel = running.page.getByRole('dialog', { name: '收藏直播间', exact: true })
+    await panel.getByLabel('收藏直播间链接或房间号').fill('100')
+    await panel.getByRole('button', { name: '收藏房间', exact: true }).click()
+    await expect(panel.getByText('未开播', { exact: true })).toBeVisible()
+    const toggle = panel.getByRole('switch', { name: '开播提醒 测试主播', exact: true })
+    await expect(toggle).not.toBeChecked()
+    await running.application.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0]!
+      window.setMinimumSize(400, 400)
+      window.setSize(520, 740)
+    })
+    await expect.poll(() => running.page.evaluate(() => window.innerWidth)).toBeLessThanOrEqual(520)
+    await expect.poll(() => panel.locator('.favorite-card').evaluate(card => {
+      const bounds = card.getBoundingClientRect()
+      const buttons = [...card.querySelectorAll('.favorite-buttons button')]
+      return buttons.length === 4 && buttons.every(button => {
+        const rect = button.getBoundingClientRect()
+        return rect.left >= bounds.left && rect.right <= bounds.right && rect.width > 0
+      })
+    })).toBe(true)
+    await panel.getByText('开播提醒', { exact: true }).click()
+    await expect(toggle).toBeChecked()
+    await panel.getByRole('button', { name: '关闭', exact: true }).click()
+    await expect(panel).not.toBeVisible()
+    await running.page.evaluate(() => {
+      const state = Object.assign(window, { savedRoomLiveCount: 0 })
+      window.streamSyncer!.subscribeFeatures!(event => { if (event.topic === 'saved-room-live') state.savedRoomLiveCount++ })
+    })
+    await setFixture(metadata({ status: 'live' }))
+    const notice = running.page.locator('.live-notices').getByRole('status', { name: '测试主播（斗鱼）已开播', exact: true })
+    await expect(notice).toBeVisible({ timeout: 75_000 })
+    await expect(notice).toHaveCount(1)
+    // In the window's top right corner whatever is open, above the drawer and in the top layer.
+    const placed = await notice.evaluate(card => {
+      const box = card.getBoundingClientRect()
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+      return { right: Math.round(innerWidth - box.right), top: Math.round(box.top), onTop: !!hit && card.contains(hit),
+        topLayer: card.parentElement!.matches(':popover-open') }
+    })
+    expect(placed.right).toBe(12)
+    expect(placed.top).toBeGreaterThanOrEqual(12)
+    expect(placed.top).toBeLessThanOrEqual(44)
+    expect(placed).toMatchObject({ onTop: true, topLayer: true })
+    // The pointer on the card holds it past its eight seconds; taking it away lets it go.
+    await notice.hover()
+    await expect(notice).toHaveAttribute('data-held', 'true')
+    await running.page.waitForTimeout(9000)
+    await expect(notice).toBeVisible()
+    // Opening a sheet moves the card into it, still on top and still usable.
+    await running.page.mouse.move(400, 500)
+    await running.page.getByRole('button', { name: '收藏直播间', exact: true }).click()
+    const sheet = running.page.getByRole('dialog', { name: '收藏直播间', exact: true })
+    await expect(sheet).toBeVisible()
+    const inSheet = sheet.getByRole('status', { name: '测试主播（斗鱼）已开播', exact: true })
+    await expect(inSheet).toBeVisible()
+    await inSheet.getByRole('button', { name: '关闭 测试主播 的开播提醒', exact: true }).click()
+    await expect(running.page.locator('.live-notice')).toHaveCount(0)
+    await sheet.getByRole('button', { name: '关闭', exact: true }).click()
+    expect(await running.page.evaluate(() => Reflect.get(window, 'savedRoomLiveCount'))).toBe(1)
+    await running.restart()
+    await openPlayer(running.page)
+    await running.page.getByRole('button', { name: '收藏直播间', exact: true }).click()
+    await expect(running.page.getByRole('dialog', { name: '收藏直播间', exact: true })
+      .getByRole('switch', { name: '开播提醒 测试主播', exact: true })).toBeChecked()
   } finally { await running.close() }
 })

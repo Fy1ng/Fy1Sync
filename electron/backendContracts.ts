@@ -7,6 +7,8 @@ import type { AutomationSnapshot, CreateAutomation } from './automationManager'
 import type { ActivityPreferences } from './activityPreferences'
 import type { DouyuRenewalPlan } from '../server/douyu/renewalTypes'
 import type { DouyuInventorySnapshot, DouyuGiftCatalog, DouyuInventoryGiftInput, DouyuPurchaseGiftInput, DouyuGiftPlan, DouyuGiftResult } from '../server/douyu/inventoryTypes'
+import type { CastAnchorsInput, CastStartInput, CastState, CastStreamFormat } from './cast/castManager'
+import type { CastFirewallStatus } from './cast/windowsFirewall'
 
 export interface BackendMethods {
   openAppReleasePage: { args: undefined; result: { opened: true } }
@@ -43,6 +45,15 @@ export interface BackendMethods {
   previewDouyuPurchaseGift: { args: { accountId: string; input: DouyuPurchaseGiftInput }; result: DouyuGiftPlan }
   executeDouyuGiftPlan: { args: { planId: string }; result: DouyuGiftResult }
   cancelDouyuGiftPlan: { args: { planId: string }; result: { cancelled: boolean } }
+  getCastState: { args: undefined; result: CastState }
+  scanCastDevices: { args: { bindAddress?: string } | undefined; result: CastState }
+  startCast: { args: CastStartInput; result: CastState }
+  pushCastDevice: { args: { deviceId: string; format?: CastStreamFormat }; result: CastState }
+  reportCastAnchor: { args: CastAnchorsInput; result: { accepted: true } }
+  stopCast: { args: undefined; result: CastState }
+  getCastFirewallStatus: { args: undefined; result: CastFirewallStatus }
+  allowCastFirewall: { args: undefined; result: CastFirewallStatus }
+  removeCastFirewall: { args: undefined; result: CastFirewallStatus }
 }
 export const BACKEND_METHODS = [
   'openAppReleasePage',
@@ -52,4 +63,6 @@ export const BACKEND_METHODS = [
   'getDouyuAutomations', 'createDouyuAutomation', 'startDouyuAutomation', 'pauseDouyuAutomation', 'removeDouyuAutomation',
   'getDouyuActivityOptions', 'setDouyuActivityOptions', 'previewDouyuRenewalEqual',
   'getDouyuInventory', 'getDouyuGiftCatalog', 'previewDouyuInventoryGift', 'previewDouyuPurchaseGift', 'executeDouyuGiftPlan', 'cancelDouyuGiftPlan',
+  'getCastState', 'scanCastDevices', 'startCast', 'pushCastDevice', 'reportCastAnchor', 'stopCast',
+  'getCastFirewallStatus', 'allowCastFirewall', 'removeCastFirewall',
 ] as const satisfies readonly (keyof BackendMethods)[]

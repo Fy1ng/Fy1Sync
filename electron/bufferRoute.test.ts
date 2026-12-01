@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -84,6 +84,30 @@ describe('active buffer capability route', () => {
   it('refuses a role directory outside the session at registration', async () => {
     const f = await fixture()
     expect(() => f.route.activate('official', 'other', f.root)).toThrow('invalid buffer directory')
+  })
+  it('serves a regular session directory under an aliased parent', async () => {
+    const f = await fixture()
+    const parent = path.join(f.root, 'physical-parent')
+    const alias = path.join(f.root, 'aliased-parent')
+    const sessionName = path.basename(f.sessionRoot)
+    await mkdir(parent)
+    await rename(f.sessionRoot, path.join(parent, sessionName))
+    await symlink(parent, alias, process.platform === 'win32' ? 'junction' : 'dir')
+
+    const sessionRoot = path.join(alias, sessionName)
+    const route = new BufferRoute('session-1', sessionRoot)
+    const url = route.activate('official', 'generation-1', path.join(sessionRoot, 'official'))
+    const response = await route.handle(new Request(url))
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe('#EXTM3U\n')
+  })
+  it('rejects a symlink or junction at the session root', async () => {
+    const f = await fixture()
+    const alias = path.join(f.root, 'linked-session')
+    await symlink(f.sessionRoot, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    const route = new BufferRoute('session-1', alias)
+    const url = route.activate('official', 'generation-1', path.join(alias, 'official'))
+    expect((await route.handle(new Request(url))).status).toBe(403)
   })
   it('rejects symlinked files and role directories', async () => {
     const f = await fixture(), outside = path.join(f.root, 'outside')

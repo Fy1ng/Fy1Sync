@@ -1,6 +1,6 @@
 import type { DomesticRouting } from '../server/networkPolicy'
 import type { MediaNetworkOptions } from '../server/mediaNetworkOptions'
-import type { NetworkPreferenceState } from './networkPreferences'
+import type { NetworkPreferencePatch, NetworkPreferenceState } from './networkPreferences'
 import type {
   ApiResult, HealthInfo,
 } from '../src/app/apiClient'
@@ -9,7 +9,7 @@ import type { DirectStreamOptions } from '../src/core/directStream'
 import type { SourceRole } from '../src/core/types'
 import type { BufferState } from './bufferManager'
 import type { LoginPlatform, LoginResult, LoginStatus } from './login'
-import type { DecoderMode, DecoderPreferenceState } from './decoderPreferences'
+import type { DecoderPreferenceState, DecoderPreferenceUpdate } from './decoderPreferences'
 import type { ToolsStatus } from './toolsService'
 import type { AcquisitionDiagnosticReport } from './diagnosticContracts'
 import type { DouyuAccountsSnapshot, DouyuMessageInput, DouyuMessageOutcome, DouyuMessageSchedule, DouyuTasksSnapshot, DouyuTaskKind, DouyuTaskPolicy } from '../server/douyu/types'
@@ -18,11 +18,13 @@ import type { FeatureMethods, FeatureEvent } from './featureContracts'
 import type { EmbeddedLoginMethods, EmbeddedLoginState } from './embeddedLoginContracts'
 import type { BrowserImportMethods } from './browserImportContracts'
 
-export interface WindowState { maximized: boolean; fullscreen: boolean; focused: boolean }
+export interface WindowState { maximized: boolean; fullscreen: boolean; focused: boolean; titleTag?: string }
 
 export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, BrowserImportMethods {
   getDouyinSendState: { args: undefined | { refresh: true }; result: import('../src/core/douyinMessage').DouyinSendState }
   sendDouyinMessage: { args: import('../src/core/douyinMessage').DouyinMessageInput; result: import('../src/core/douyinMessage').DouyinMessageOutcome }
+  getPlatformSendState: { args: { room: string; refresh?: true }; result: import('../src/core/bilibiliMessage').PlatformSendState }
+  sendPlatformMessage: { args: import('../src/core/bilibiliMessage').PlatformMessageInput; result: import('../src/core/bilibiliMessage').PlatformMessageOutcome }
   windowControl: { args: { action: 'minimize' | 'toggle-maximize' | 'close' }; result: WindowState }
   getWindowState: { args: undefined; result: WindowState }
   openAudioMonitor: { args: undefined; result: null }
@@ -55,9 +57,9 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   restoreYtdlp: { args: { target: 'previous' | 'bundled' }; result: ToolsStatus }
   health: { args: undefined; result: HealthInfo }
   getNetworkPreferences: { args: undefined; result: NetworkPreferenceState }
-  setNetworkPreferences: { args: { domesticRouting: DomesticRouting; media?: MediaNetworkOptions }; result: NetworkPreferenceState }
+  setNetworkPreferences: { args: { domesticRouting: DomesticRouting; media?: MediaNetworkOptions } | { patch: NetworkPreferencePatch }; result: NetworkPreferenceState }
   getDecoderPreferences: { args: undefined; result: DecoderPreferenceState }
-  setDecoderPreferences: { args: { mode: DecoderMode }; result: DecoderPreferenceState }
+  setDecoderPreferences: { args: DecoderPreferenceUpdate; result: DecoderPreferenceState }
   resolve: { args: { input: string; platform?: string; role?: SourceRole; quality?: string; preferAdaptive?: boolean; direct?: DirectStreamOptions }; result: ResolveResult }
   switchQuality: { args: { role: SourceRole; quality: string }; result: ResolveResult }
   stopBuffer: { args: { role: SourceRole }; result: { ok: true } }

@@ -3,7 +3,7 @@ import { cp, lstat, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rm, s
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { macMinimumSystemVersion, macRuntimeFiles, nativeMacArch } from './packaging-platform.mjs'
+import { assertRequiredPackageLicenses, macMinimumSystemVersion, macRuntimeFiles, nativeMacArch } from './packaging-platform.mjs'
 import { assertMacDeploymentTarget, fileIdentity, macRun, machoArchitectures, verifyMacRuntime } from './build-ffmpeg-mac.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -13,7 +13,7 @@ const packagingRequire = createRequire(require.resolve('app-builder-lib/package.
 const unzipper = packagingRequire('unzipper')
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
-const forbidden = /(?:^|\/)(?:test-sources|cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i
+const forbidden = /(?:^|\/)(?:test-sources|cookies|login-cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i
 function forbiddenPath(name) {
   if (/(?:^|\/)provider\/server\/node_modules\/undici\/lib\/web\/cookies(?:\/|$)/.test(name)) return false
   return forbidden.test(name)
@@ -138,7 +138,7 @@ export async function checkMacPackage() {
   assert(plist.CFBundleIdentifier === 'cn.fy1ng.fy1sync' && plist.CFBundleShortVersionString === version, 'macOS bundle metadata differs')
   assert(plist.LSMinimumSystemVersion === macMinimumSystemVersion, 'macOS bundle minimum system version differs')
   const bundleSignature = await assertMacBundleSignature(directory)
-  for (const name of ['LICENSE.electron.txt', 'LICENSES.chromium.html']) assert((await stat(path.join(resources, name))).size > 0, 'Electron license missing from macOS app')
+  await assertRequiredPackageLicenses({ toolsDir: path.join(resources, 'tools'), electronLicenseDir: resources })
   const lock = JSON.parse(await readFile(path.join(resources, 'tools', 'tools-lock.json'), 'utf8'))
   assert(lock.target === target.target && lock.ffmpegRuntimeOrigin === 'native-local-build', 'macOS packaged tools platform/architecture differs')
   assert(lock.minimumSystemVersion === macMinimumSystemVersion, 'macOS packaged tools minimum system version differs')

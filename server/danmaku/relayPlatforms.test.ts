@@ -67,4 +67,27 @@ describe('platform-neutral danmaku relay', () => {
     expect(f.clients[0]!.close).toHaveBeenCalledOnce()
     expect(f.relay.roomCount).toBe(0)
   })
+
+  it('retains Bilibili super chats even when more than 50 regular danmaku arrive afterwards', () => {
+    const f = fixture()
+    f.relay.subscribe('bilibili:123456', subscriber())
+    const events = f.clients[0]!.events
+    events.onObservedMessage?.({
+      id: 'sc-1', platform: 'bilibili', room: 'bilibili:123456', username: 'patron', text: '醒目留言',
+      color: 0xffffff, level: 10, receivedAt: 1000, system: false,
+      superChat: { id: '99', price: 30, duration: 600, endsAt: 601_000, background: '#1565c0', color: '#ffffff' },
+    })
+    for (let i = 0; i < 65; i++) {
+      events.onObservedMessage?.({
+        id: `dm-${i}`, platform: 'bilibili', room: 'bilibili:123456', username: 'viewer', text: `弹幕 ${i}`,
+        color: 0xffffff, level: 1, receivedAt: 1001 + i, system: false,
+      })
+    }
+    const insights = f.relay.bilibiliRoomInsights('bilibili:123456')
+    expect(insights.superChats).toBe(1)
+    expect(insights.superChatYuan).toBe(30)
+    events.onSignal?.({ platform: 'bilibili', kind: 'super-chat-delete', room: 'bilibili:123456', receivedAt: 2_100, ids: ['99'] })
+    expect(f.relay.bilibiliRoomInsights('bilibili:123456').superChats).toBe(0)
+    f.relay.closeAll()
+  })
 })

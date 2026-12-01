@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import type { BrowserWindow } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
-import { getWindowState, invokeWindowMethod, subscribeWindowState } from './windowControls'
+import { formatWindowTitle, getWindowState, invokeWindowMethod, resolveWindowMode, resolveWindowTitleTag, setWindowTitleTag, subscribeWindowState } from './windowControls'
 
 function fixture() {
   const state = { maximized: false, fullscreen: false, focused: true }
@@ -105,7 +105,12 @@ describe('native window controls', () => {
 })
 
 describe('window state delivery and lifetime', () => {
-  const events = ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'focus', 'blur'] as const
+  const events = [
+    'maximize', 'unmaximize',
+    'enter-full-screen', 'leave-full-screen',
+    'enter-html-full-screen', 'leave-html-full-screen',
+    'focus', 'blur',
+  ] as const
 
   it.each(events)('publishes fresh native state to only the owning contents on %s', event => {
     const f = fixture()
@@ -117,6 +122,26 @@ describe('window state delivery and lifetime', () => {
       maximized: true, fullscreen: true, focused: false,
     })
     expect(other.contents.send).not.toHaveBeenCalled()
+    release()
+  })
+
+  it('continues delivering valid transitions after an untrusted navigation hides an intermediate state change', () => {
+    const f = fixture()
+    const release = subscribeWindowState(f.win)
+    f.native.emit('unmaximize')
+    expect(f.contents.send).toHaveBeenCalledTimes(1)
+    // Document temporarily navigates away while window maximizes; next app document restores and unmaximizes.
+    f.contents.mainFrame.url = 'about:blank'
+    f.state.maximized = true
+    f.native.emit('maximize')
+    expect(f.contents.send).toHaveBeenCalledTimes(1)
+    f.contents.mainFrame.url = 'app://app/'
+    f.state.maximized = false
+    f.native.emit('unmaximize')
+    expect(f.contents.send).toHaveBeenCalledTimes(2)
+    expect(f.contents.send).toHaveBeenLastCalledWith('stream-syncer:window-state', {
+      maximized: false, fullscreen: false, focused: true,
+    })
     release()
   })
 
@@ -157,5 +182,31 @@ describe('window state delivery and lifetime', () => {
     expect(f.native.listenerCount('closed')).toBe(0)
     expect(f.contents.listenerCount('destroyed')).toBe(0)
     expect(f.contents.send).not.toHaveBeenCalled()
+  })
+
+  it('resolves window mode, runtime test title tags, and window titles across roles', () => {
+    expect(resolveWindowMode({})).toBe('single')
+    expect(resolveWindowMode({ STREAM_SYNC_WINDOW_MODE: 'unknown' })).toBe('single')
+    expect(resolveWindowMode({ STREAM_SYNC_WINDOW_MODE: 'split' })).toBe('split')
+    expect(resolveWindowMode({ STREAM_SYNC_E2E: '1' })).toBe('single')
+    expect(resolveWindowMode({ STREAM_SYNC_E2E: '1', STREAM_SYNC_WINDOW_MODE: 'split' })).toBe('split')
+    expect(resolveWindowMode({ STREAM_SYNC_WINDOW_MODE: 'single' })).toBe('single')
+
+    expect(resolveWindowTitleTag({ STREAM_SYNC_WINDOW_TAG: '  测试 · 双窗  ' }, false)).toBe('测试 · 双窗')
+    expect(resolveWindowTitleTag({ STREAM_SYNC_WINDOW_TAG: 'a'.repeat(80) }, false)).toHaveLength(48)
+    expect(resolveWindowTitleTag({ STREAM_SYNC_WINDOW_TAG: '测试 · 双窗' }, true)).toBeUndefined()
+
+    expect(formatWindowTitle('main')).toBe('Fy1Sync')
+    expect(formatWindowTitle('main', '测试 · 双窗')).toBe('Fy1Sync [测试 · 双窗]')
+    expect(formatWindowTitle('start')).toBe('Fy1Sync - 开始菜单')
+    expect(formatWindowTitle('start', '测试 · 双窗')).toBe('Fy1Sync [测试 · 双窗] - 开始菜单')
+    expect(formatWindowTitle('player', '测试 · 双窗')).toBe('Fy1Sync [测试 · 双窗] - 播放画面')
+    expect(formatWindowTitle('pip', '测试 · 双窗')).toBe('Fy1Sync [测试 · 双窗] - 画中画')
+
+    const f = fixture()
+    setWindowTitleTag(f.win, '测试 · 双窗')
+    expect(getWindowState(f.win)).toEqual({ maximized: false, fullscreen: false, focused: true, titleTag: '测试 · 双窗' })
+    setWindowTitleTag(f.win, undefined)
+    expect(getWindowState(f.win)).toEqual({ maximized: false, fullscreen: false, focused: true })
   })
 })

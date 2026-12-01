@@ -42,6 +42,7 @@ export interface DanmakuMessage extends BilibiliMetadata {
   dms?: number
   duplicateGroupId?: string
   duplicateCount?: number
+  selfSent?: boolean
 }
 
 export interface DanmakuTimelineOptions {
@@ -139,6 +140,20 @@ export class DanmakuTimeline {
 
   clear(): void {
     this.pending = []
+  }
+
+  updatePending(
+    predicate: (message: DanmakuMessage) => boolean,
+    updater: (message: DanmakuMessage) => DanmakuMessage,
+  ): boolean {
+    let updated = false
+    for (let index = 0; index < this.pending.length; index++) {
+      const current = this.pending[index]!
+      if (!predicate(current)) continue
+      this.pending[index] = updater(current)
+      updated = true
+    }
+    return updated
   }
 
   reset(): void {

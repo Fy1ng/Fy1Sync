@@ -38,7 +38,7 @@ function moduleFixture(supported = true) {
     on(event: string, handler: (...args: any[]) => void) { this.handlers.set(event, handler) }
     loadSource() {}
     attachMedia(video: HTMLVideoElement) { this.media = video; video.src = 'blob:fixture-hls' }
-    error(type = 'mediaError', fatal = true) { this.handlers.get('error')?.('error', { type, fatal, details: 'fixtureError' }) }
+    error(type = 'mediaError', fatal = true, details = 'fixtureError') { this.handlers.get('error')?.('error', { type, fatal, details }) }
   }
   return { instances, module: { default: FakeHls } as unknown as Awaited<ReturnType<typeof hlsLoader.load>> }
 }
@@ -256,5 +256,32 @@ describe('bounded HLS recovery', () => {
     expect(() => hls.error()).not.toThrow()
     expect(hls.destroy).toHaveBeenCalledTimes(1)
     expect(player.getState().official.status).toBe('error')
+  })
+
+  it('reports non-fatal bufferStalledError as buffering stall and clears it once playback recovers', async () => {
+    const { player, video, hls } = await setup()
+    hls.error('mediaError', false, 'bufferStalledError')
+    expect(player.getState().official.status).toBe('ready')
+    expect(player.getState().official.error).toMatchObject({
+      fatal: false,
+      message: '缓冲不足',
+      hint: '正在等待新分片或重新取流',
+      detail: { type: 'mediaError', details: 'bufferStalledError', fatal: false },
+    })
+    expect(hls.recoverMediaError).not.toHaveBeenCalled()
+    expect(hls.destroy).not.toHaveBeenCalled()
+    video.dispatchEvent(new Event('playing'))
+    expect(player.getState().official).toMatchObject({ status: 'ready', error: null })
+
+    // Also clears non-fatal errors when timeupdate advances without a fresh playing event.
+    await video.play()
+    let position = 42
+    Object.defineProperty(video, 'currentTime', { configurable: true, get: () => position })
+    video.dispatchEvent(new Event('timeupdate'))
+    hls.error('mediaError', false, 'bufferFullError')
+    expect(player.getState().official.error).toMatchObject({ fatal: false, message: '播放缓冲已满' })
+    position = 43
+    video.dispatchEvent(new Event('timeupdate'))
+    expect(player.getState().official).toMatchObject({ status: 'ready', error: null })
   })
 })

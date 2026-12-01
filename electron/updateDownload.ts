@@ -9,6 +9,8 @@ const invalidDns = () => new Error('在线更新域名解析结果无效')
 const untrustedTarget = () => new Error('在线更新来源或重定向目标不受信任')
 const invalidResponse = () => new Error('在线更新响应内容或长度校验失败')
 
+export class UpdateDownloadUnavailable extends Error {}
+
 /** Bound injected transports, DNS and stream reads that do not observe AbortSignal. */
 export function updateBounded<T>(operation: Promise<T>, signal: AbortSignal, abortedError: () => Error = () => new Error('在线更新请求超时')): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -86,7 +88,7 @@ export async function streamUpdateDownload(url: string, options: UpdateDownloadO
   const deadline = new AbortController(), timeoutMs = options.timeoutMs ?? 20_000
   const timer = setTimeout(() => deadline.abort(), timeoutMs)
   const signal = AbortSignal.any([options.signal, deadline.signal])
-  const abortedError = () => new Error(options.signal.aborted ? '在线更新下载已取消' : '在线更新请求超时')
+  const abortedError = () => options.signal.aborted ? new Error('在线更新下载已取消') : new UpdateDownloadUnavailable('在线更新请求超时')
   const answers = new Map<string, string[]>()
   const unicastResolve: Resolver = async host => {
     const existing = answers.get(host)
@@ -130,8 +132,10 @@ export async function streamUpdateDownload(url: string, options: UpdateDownloadO
     const response = fetched.response
     const length = response.headers.get('content-length'), encoding = response.headers.get('content-encoding')
     if (response.status !== 200) {
-      const message = response.status === 404 ? '所选更新源尚未发布更新清单或文件不存在（HTTP 404）' : `在线更新请求失败（HTTP ${response.status}）`
-      throw Object.assign(new Error(message), await httpErrorDetails(response))
+      const status = response.status
+      const ErrorClass = status === 403 || status === 404 || status === 410 || status >= 500 ? UpdateDownloadUnavailable : Error
+      const message = status === 404 ? '所选更新源尚未发布更新清单或文件不存在（HTTP 404）' : `在线更新请求失败（HTTP ${status}）`
+      throw Object.assign(new ErrorClass(message), await httpErrorDetails(response))
     }
     if (!response.body || encoding !== null && encoding.toLowerCase() !== 'identity'
       || length !== null && (!/^\d+$/.test(length) || Number(length) > options.limit || options.expectedBytes !== undefined && Number(length) !== options.expectedBytes)) {

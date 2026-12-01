@@ -245,10 +245,33 @@ describe('translateHlsError', () => {
     expect(error.fatal).toBe(false)
   })
 
-  it('reports media errors as decode problems', () => {
-    const error = translate({ fatal: true, type: 'mediaError', details: 'bufferStalledError' })
+  it.each(['bufferStalledError', 'bufferNudgeOnStall', 'bufferSeekOverHole'])('explains non-fatal %s as buffering stall instead of decode failure', details => {
+    const error = translate({ fatal: false, type: 'mediaError', details })
+    expect(error.fatal).toBe(false)
+    expect(error.message).toBe('缓冲不足')
+    expect(error.hint).toBe('正在等待新分片或重新取流')
+    expect(error.detail?.details).toBe(details)
+  })
+
+  it.each(['bufferStalledError', 'bufferNudgeOnStall', 'bufferSeekOverHole'])('explains fatal %s as stalled playback interruption instead of decode failure', details => {
+    const error = translate({ fatal: true, type: 'mediaError', details })
+    expect(error.fatal).toBe(true)
+    expect(error.message).toBe('缓冲停滞，播放中断')
+    expect(error.hint).toBe('正在尝试恢复缓冲')
+    expect(error.detail?.details).toBe(details)
+  })
+
+  it.each([
+    ['bufferAddCodecError', false, undefined],
+    ['bufferAppendError', true, '正在尝试恢复缓冲'],
+    ['fragParsingError', true, '正在尝试恢复缓冲'],
+    ['bufferIncompatibleCodecsError', true, '正在尝试恢复缓冲'],
+  ] as const)('keeps real media decode errors (%s) as decode failures', (details, fatal, hint) => {
+    const error = translate({ fatal, type: 'mediaError', details })
+    expect(error.fatal).toBe(fatal)
     expect(error.message).toBe('视频解码失败')
-    expect(error.hint).toContain('恢复')
+    expect(error.hint).toBe(hint)
+    expect(error.detail?.details).toBe(details)
   })
 
   it('falls through for unknown error types', () => {

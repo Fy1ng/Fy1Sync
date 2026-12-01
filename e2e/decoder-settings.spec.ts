@@ -49,3 +49,94 @@ test('decoder preference survives restarts through UI and does not interrupt cur
     await running.close()
   }
 })
+
+test('Windows disables DirectComposition video overlays by default and persists fullscreen flicker compatibility mode across restarts', async () => {
+  test.skip(process.platform !== 'win32', 'Windows DirectComposition presentation compatibility only applies on win32')
+  const running = await launchApplication('windows-presentation-settings', { softwareVideo: false })
+  try {
+    await openPlayer(running.page)
+    const initial = await decodingStartup(running)
+    expect(initial).toMatchObject({
+      preferences: {
+        ok: true,
+        value: {
+          mode: 'auto',
+          effectiveMode: 'auto',
+          directComposition: 'auto',
+          effectiveDirectComposition: 'auto',
+          directCompositionRestartRequired: false,
+          directCompositionForcedByCommandLine: false,
+        },
+      },
+      switches: {
+        videoDisabled: false,
+        gpuDisabled: false,
+        gpuCompositingDisabled: false,
+        directCompositionDisabled: false,
+        videoOverlaysWorkaround: '1',
+        overlayInfo: { directComposition: true, supportsOverlays: false },
+        features: { gpu_compositing: 'enabled', video_decode: 'enabled' },
+      },
+    })
+
+    const dialog = await openSettings(running.page, '解码')
+    const compat = dialog.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
+    await expect(compat).toBeEnabled()
+    await expect(compat).not.toBeChecked()
+    await compat.locator('..').click()
+    await expect(compat).toBeChecked()
+    await expect(dialog.getByText('重启后启用防全屏闪烁兼容模式，当前仍是默认合成模式', { exact: true })).toBeVisible()
+
+    await running.restart()
+    await openPlayer(running.page)
+    const compatBoot = await decodingStartup(running)
+    expect(compatBoot).toMatchObject({
+      preferences: {
+        ok: true,
+        value: {
+          mode: 'auto',
+          directComposition: 'disabled',
+          effectiveDirectComposition: 'disabled',
+          directCompositionRestartRequired: false,
+        },
+      },
+      switches: {
+        videoDisabled: false,
+        gpuDisabled: false,
+        gpuCompositingDisabled: false,
+        directCompositionDisabled: true,
+        overlayInfo: { directComposition: false, supportsOverlays: false },
+        features: { gpu_compositing: 'enabled', video_decode: 'enabled' },
+      },
+    })
+
+    const reopened = await openSettings(running.page, '解码')
+    const compatAfter = reopened.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
+    await expect(compatAfter).toBeChecked()
+    await compatAfter.locator('..').click()
+    await expect(compatAfter).not.toBeChecked()
+    await expect(reopened.getByText('重启后恢复默认合成模式，当前仍是防全屏闪烁兼容模式', { exact: true })).toBeVisible()
+
+    await running.restart()
+    await openPlayer(running.page)
+    const restored = await decodingStartup(running)
+    expect(restored).toMatchObject({
+      preferences: {
+        ok: true,
+        value: {
+          directComposition: 'auto',
+          effectiveDirectComposition: 'auto',
+          directCompositionRestartRequired: false,
+        },
+      },
+      switches: {
+        directCompositionDisabled: false,
+        videoOverlaysWorkaround: '1',
+        overlayInfo: { directComposition: true, supportsOverlays: false },
+        features: { gpu_compositing: 'enabled', video_decode: 'enabled' },
+      },
+    })
+  } finally {
+    await running.close()
+  }
+})

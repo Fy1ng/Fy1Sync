@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient, type ApiResult } from '../../app/apiClient'
 import type { OnlineUpdateItemState, OnlineUpdateKind, OnlineUpdateSourceId, OnlineUpdateState } from '../../../electron/onlineUpdateContracts'
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
 import { displayError } from '../../core/errorDetails'
+import { Icon, Sheet } from '../kit'
 import './about.css'
 
 const SOURCE: Record<OnlineUpdateSourceId, string> = { github: 'GitHub', gitcode: 'GitCode' }
@@ -16,6 +17,33 @@ function formatTime(ms: number): string {
   return new Date(ms).toLocaleString('zh-CN', { hour12: false })
 }
 function formatBytes(bytes: number): string { return `${(bytes / 1_048_576).toFixed(1)} MB` }
+
+export function StartupUpdatePrompt(): React.ReactNode {
+  const [state, setState] = useState<OnlineUpdateState | null>(null)
+  useLayoutEffect(() => apiClient.subscribeFeatures(event => {
+    if (event.topic === 'startup-update') setState(event.data as OnlineUpdateState)
+  }), [])
+  if (!state?.application.version) return null
+  const close = () => setState(null)
+  return (
+    <Sheet title="发现新版本" onClose={close}>
+      <div className="sheet-body startup-update-body">
+        <div className="startup-update-versions">
+          <div><span>当前版本</span><strong className="num">{state.currentAppVersion}</strong></div>
+          <Icon name="forward" />
+          <div><span>可用版本</span><strong className="num">{state.application.version}</strong></div>
+        </div>
+        <p className="muted">{state.application.phase === 'incompatible' ? '前往发布页查看更新说明，下载适用于当前系统的版本。'
+          : '前往发布页查看更新说明，也可以在设置的关于页下载和安装。'}</p>
+        <div className="startup-update-actions">
+          <button type="button" className="btn-quiet" onClick={close}>稍后</button>
+          <a className="btn-solid" href={RELEASE_PAGE[state.source]} target="_blank" rel="noreferrer" onClick={close}>打开发布页<Icon name="link" /></a>
+        </div>
+      </div>
+    </Sheet>
+  )
+}
+
 function isDownloading(state: OnlineUpdateState | null): boolean {
   return state?.frontend.phase === 'downloading' || state?.application.phase === 'downloading'
 }
@@ -151,6 +179,9 @@ export function AppUpdateSettings(): React.ReactNode {
     : item?.phase === 'ready' ? '将结束播放并重启应用，启用新界面' : '下载后下次启动生效，也可立即重启应用'
   const incompatible = state && (state.application.phase === 'incompatible' ? state.application
     : !kind && state.frontend.phase === 'incompatible' ? state.frontend : null)
+  const channelError = Boolean(
+    !checking && !downloading && (state?.frontend.phase === 'error' || state?.application.phase === 'error'),
+  )
 
   return (
     <>
@@ -201,7 +232,7 @@ export function AppUpdateSettings(): React.ReactNode {
         {kind && state && (state.frontend.phase === 'trial' || state.frontend.phase === 'rolled-back') && <p className="about-status" role="status">
           {state.frontend.phase === 'trial' ? '正在检查新界面' : state.frontend.message || '已回退到可用界面'}
         </p>}
-        {(state?.phase === 'unconfigured' || incompatible) && <p className="muted">
+        {(state?.phase === 'unconfigured' || (!checking && state?.phase === 'error') || channelError || incompatible) && <p className="muted">
           {incompatible && <>{incompatible.message || '此更新不适用于当前应用'} </>}
           <a href={RELEASE_PAGE[state?.source ?? 'github']} target="_blank" rel="noreferrer">从发布页下载完整应用</a>
         </p>}

@@ -49,6 +49,21 @@
   white-space: nowrap;
 }
 
+.titlebar-tag {
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid rgb(240 176 63 / 42%);
+  background: rgb(240 176 63 / 14%);
+  color: #f4c66b;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 320px;
+}
+
 /* Every page sits below the strip while it is drawn. */
 html {
   --titlebar-h: 32px;
@@ -61,6 +76,16 @@ html[data-titlebar='custom'] :is(.studio, .page-loading, .crash) {
 /* A modal sheet is centred in the area below the strip, which stays draggable above it. */
 html[data-titlebar='custom'] .studio {
   --sheet-top: var(--titlebar-h);
+}
+
+/* Clear the 32px strip offset immediately during HTML fullscreen before IPC state arrives. */
+html[data-titlebar='custom'] .studio:fullscreen {
+  top: 0;
+  --sheet-top: 0px;
+}
+
+html:has(:fullscreen) .titlebar {
+  display: none;
 }
 
 .titlebar[data-focused='false'] :is(.titlebar-name, .titlebar-mark, .titlebar-btn) {

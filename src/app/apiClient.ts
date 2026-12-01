@@ -6,10 +6,8 @@ import type { DirectStreamOptions } from '../core/directStream'
 import type { SourceRole } from '../core/types'
 import type { BufferState } from '../../electron/bufferManager'
 import type { LoginPlatform } from '../../electron/login'
-import type { DecoderMode } from '../../electron/decoderPreferences'
+import type { DecoderMode, DecoderPreferenceUpdate } from '../../electron/decoderPreferences'
 import type { DouyuAccountsSnapshot, DouyuTaskPolicy, DouyuTasksSnapshot } from '../../server/douyu/types'
-import type { DomesticRouting } from '../../server/networkPolicy'
-import type { MediaNetworkOptions } from '../../server/mediaNetworkOptions'
 import type { FeatureMethod, FeatureMethods, FeatureEvent } from '../../electron/featureContracts'
 import type { EmbeddedLoginState, EmbeddedLoginViewport } from '../../electron/embeddedLoginContracts'
 import { DOUYIN_LOGIN_CHANGED_EVENT } from '../core/douyinMessage'
@@ -67,6 +65,10 @@ export class ApiClient {
   getDecoderPreferences() { return this.request('getDecoderPreferences', undefined) }
   getDouyinSendState(refresh = false) { return this.request('getDouyinSendState', refresh ? { refresh: true } : undefined) }
   sendDouyinMessage(input: DesktopMethods['sendDouyinMessage']['args']) { return this.request('sendDouyinMessage', input) }
+  getPlatformSendState(room: string, refresh = false) {
+    return this.request('getPlatformSendState', refresh ? { room, refresh: true } : { room })
+  }
+  sendPlatformMessage(input: DesktopMethods['sendPlatformMessage']['args']) { return this.request('sendPlatformMessage', input) }
   feature<K extends FeatureMethod>(method: K, args: FeatureMethods[K]['args']) { return this.request(method, args) }
   subscribeFeatures(listener: (event: FeatureEvent) => void): () => void {
     try { return this.bridge().subscribeFeatures?.(listener) ?? (() => {}) } catch { return () => {} }
@@ -76,7 +78,15 @@ export class ApiClient {
   updateYtdlp() { return this.request('updateYtdlp', undefined) }
   cancelYtdlpUpdate() { return this.request('cancelYtdlpUpdate', undefined) }
   restoreYtdlp(target: 'previous' | 'bundled') { return this.request('restoreYtdlp', { target }) }
-  setDecoderPreferences(mode: DecoderMode) { return this.request('setDecoderPreferences', { mode }) }
+  setDecoderPreferences(update: DecoderMode | DecoderPreferenceUpdate) {
+    const args: DecoderPreferenceUpdate = typeof update === 'string'
+      ? { mode: update }
+      : {
+          ...(update.mode !== undefined ? { mode: update.mode } : {}),
+          ...(update.directComposition !== undefined ? { directComposition: update.directComposition } : {}),
+        }
+    return this.request('setDecoderPreferences', args)
+  }
 
   /** A platform refusal remains distinct from an IPC transport failure. */
   resolve(
@@ -107,6 +117,7 @@ export class ApiClient {
   loginStatus() { return this.request('loginStatus', undefined) }
   listBrowserImportProfiles() { return this.request('listBrowserImportProfiles', undefined) }
   previewBrowserLogins(input: BrowserImportMethods['previewBrowserLogins']['args']) { return this.request('previewBrowserLogins', input) }
+  previewManualCookies(input: BrowserImportMethods['previewManualCookies']['args']) { return this.request('previewManualCookies', input) }
   closeImportBrowser(input: BrowserImportMethods['closeImportBrowser']['args']) { return this.request('closeImportBrowser', input) }
   async importBrowserLogins(input: BrowserImportMethods['importBrowserLogins']['args']) {
     const result = await this.request('importBrowserLogins', input)
@@ -173,8 +184,8 @@ export class ApiClient {
     try { return this.bridge().subscribeDouyuAccounts?.(listener) ?? (() => {}) } catch { return () => {} }
   }
   getNetworkPreferences() { return this.request('getNetworkPreferences', undefined) }
-  setNetworkPreferences(domesticRouting: DomesticRouting, media?: MediaNetworkOptions) {
-    return this.request('setNetworkPreferences', { domesticRouting, ...(media ? { media } : {}) })
+  setNetworkPreferences(input: DesktopMethods['setNetworkPreferences']['args']) {
+    return this.request('setNetworkPreferences', input)
   }
   subscribeDouyuTasks(listener: (state: DouyuTasksSnapshot) => void): () => void {
     try { return this.bridge().subscribeDouyuTasks?.(listener) ?? (() => {}) } catch { return () => {} }

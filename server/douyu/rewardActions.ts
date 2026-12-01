@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto'
 import { isIP } from 'node:net'
 import { hostAllowed } from '../config'
+import { isProxyConnectFailure } from '../proxyDispatcher'
 import { validDouyuRoom } from '../platforms/douyuRoom'
 import { dnsResolver, safeFetch } from '../safeFetch'
 import type { DouyuActionDependencies } from './actions'
@@ -411,10 +412,12 @@ export class DouyuRewardActions {
     const expected = new URL(url)
     if (expected.origin !== ORIGIN || expected.username || expected.password || expected.hash || expected.port) throw new RewardProblem('unavailable')
     await this.credentials(context, url)
+    const network = typeof this.deps.network === 'function' ? this.deps.network() : this.deps.network
     const { response } = await safeFetch(url, {
       ...this.deps.proxy, hosts: [HOST], maxRedirects: 0, allowNonStandardPorts: false,
     }, {
       method: write ? 'POST' : 'GET', signal: context.signal,
+      ...(network ? { network } : {}),
       resolve: async host => {
         const addresses = await abortable((this.deps.resolve ?? dnsResolver)(host), context.signal)
         if (!Array.isArray(addresses) || addresses.length < 1 || addresses.length > 64 || addresses.some(value => typeof value !== 'string' || !isIP(value))) throw new RewardProblem('unavailable')
@@ -440,7 +443,19 @@ export class DouyuRewardActions {
         })
         // A dispatched write retains the task manager's serial slot until the
         // transport settles, even if an injected transport ignores cancellation.
-        const response = write ? await operation : await abortable(operation, context.signal)
+        let response: Response
+        try {
+          response = write ? await operation : await abortable(operation, context.signal)
+        } catch (error) {
+          // A local proxy-connect failure happened before anything was sent upstream;
+          // release the ledger entry so PAC route fallback does not self-lock.
+          if (write && context.attempt && isProxyConnectFailure(error)) {
+            this.attempts.delete(context.attempt.key)
+            context.attempt = undefined
+            context.dispatched = false
+          }
+          throw error
+        }
         if (response.redirected || (response.url && response.url !== expected.href)) { cancelBody(response); throw new RewardProblem('unavailable') }
         return response
       },

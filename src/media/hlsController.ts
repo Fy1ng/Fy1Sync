@@ -23,8 +23,16 @@ export interface MediaError {
   detail?: ErrorDetails
 }
 
+export interface PlayingFragment {
+  sn: number
+  start: number
+  duration: number
+  cc: number
+}
+
 export interface AttachHandlers {
   onPlayingContinuity?: (cc: number) => void
+  onPlayingFragment?: (fragment: PlayingFragment) => void
   onPlaylist?: (start: number | null, end: number | null) => void
   onFragment?: (phase: 'loading' | 'loaded' | 'buffered', elapsedMs: number, start: number, end: number, loadMs: number | null) => void
   onDiagnosticError?: (type: string, details: string) => void
@@ -213,17 +221,27 @@ export async function attachMedia(
   })
   owner.cleanups.push(() => hls.destroy())
   let recovering = false
+  let hadNonFatalError = false
   let recoveries = 0
   let stableSince: number | null = null
   let lastProgressTime = Number.NaN
+  const notifyRecovered = () => {
+    if (!recovering && !hadNonFatalError) return
+    recovering = false
+    hadNonFatalError = false
+    handlers.onRecovered?.()
+  }
   const onReady = () => {
     if (!owner.current() || video.error || video.readyState < video.HAVE_FUTURE_DATA) return
-    if (recovering) { recovering = false; handlers.onRecovered?.() }
+    notifyRecovered()
   }
   const resetStability = () => { stableSince = null; lastProgressTime = Number.NaN }
   const onProgress = () => {
     if (!owner.current() || recovering || video.error || video.paused || video.seeking
       || video.readyState < video.HAVE_FUTURE_DATA) { resetStability(); return }
+    if (hadNonFatalError && Number.isFinite(video.currentTime) && Number.isFinite(lastProgressTime) && video.currentTime > lastProgressTime) {
+      notifyRecovered()
+    }
     if (!Number.isFinite(video.currentTime) || video.currentTime <= lastProgressTime) stableSince = null
     lastProgressTime = video.currentTime
     stableSince ??= performance.now()
@@ -251,7 +269,23 @@ export async function attachMedia(
     handlers.onPlaylist?.(first?.start ?? null, last ? last.start + last.duration : null)
   })
   hls.on(Hls.Events.FRAG_CHANGED, (_event, data) => {
-    if (owner.current() && Number.isFinite(data.frag.cc)) handlers.onPlayingContinuity?.(data.frag.cc)
+    if (!owner.current()) return
+    if (Number.isFinite(data.frag.cc)) handlers.onPlayingContinuity?.(data.frag.cc)
+    if (
+      typeof data.frag.sn === 'number'
+      && Number.isFinite(data.frag.sn)
+      && Number.isFinite(data.frag.start)
+      && Number.isFinite(data.frag.duration)
+      && data.frag.duration > 0
+      && Number.isFinite(data.frag.cc)
+    ) {
+      handlers.onPlayingFragment?.({
+        sn: data.frag.sn,
+        start: data.frag.start,
+        duration: data.frag.duration,
+        cc: data.frag.cc,
+      })
+    }
   })
   hls.on(Hls.Events.LEVEL_SWITCHING, () => {
     if (owner.current()) handlers.onLevelSwitching?.()
@@ -283,7 +317,12 @@ export async function attachMedia(
     if (!owner.current()) return
     handlers.onDiagnosticError?.(data.type, data.details)
     const error = translateHlsError(Hls, data)
-    if (!data.fatal) { handlers.onError?.(error); return }
+    if (!data.fatal) {
+      hadNonFatalError = true
+      handlers.onError?.(error)
+      return
+    }
+    hadNonFatalError = false
     resetStability()
     const recoverable = data.type === Hls.ErrorTypes.NETWORK_ERROR || data.type === Hls.ErrorTypes.MEDIA_ERROR
     if (!recoverable || recoveries >= maxRecoveries) {
@@ -370,6 +409,30 @@ interface HlsErrorData {
   error?: unknown
 }
 
+/**
+ * hls.js reports buffer starvation and stall-recovery nudges under MEDIA_ERROR, even
+ * though the decoder itself has not failed. Keep them distinct from codec/decode failures.
+ */
+const HLS_BUFFER_STALL_DETAILS = new Set([
+  'bufferStalledError',
+  'bufferNudgeOnStall',
+  'bufferSeekOverHole',
+])
+
+const HLS_NON_DECODE_MEDIA_DETAILS = new Set([
+  ...HLS_BUFFER_STALL_DETAILS,
+  'bufferFullError',
+  'fragGap',
+])
+
+export function isHlsBufferStallError(details: string | undefined): boolean {
+  return typeof details === 'string' && HLS_BUFFER_STALL_DETAILS.has(details)
+}
+
+export function isHlsNonDecodeMediaError(details: string | undefined): boolean {
+  return typeof details === 'string' && HLS_NON_DECODE_MEDIA_DETAILS.has(details)
+}
+
 export function translateHlsError(
   Hls: HlsModule['default'],
   data: HlsErrorData,
@@ -399,6 +462,27 @@ export function translateHlsError(
     }
   }
   if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+    if (isHlsBufferStallError(data.details)) {
+      return {
+        fatal: data.fatal, detail,
+        message: data.fatal ? '缓冲停滞，播放中断' : '缓冲不足',
+        hint: data.fatal ? '正在尝试恢复缓冲' : '正在等待新分片或重新取流',
+      }
+    }
+    if (data.details === 'bufferFullError') {
+      return {
+        fatal: data.fatal, detail,
+        message: '播放缓冲已满',
+        hint: data.fatal ? '正在尝试恢复缓冲' : '正在释放旧缓冲',
+      }
+    }
+    if (data.details === 'fragGap') {
+      return {
+        fatal: data.fatal, detail,
+        message: '分片存在时间间隙',
+        hint: data.fatal ? '正在尝试跳过间隙恢复播放' : '正在跳过缺失分片',
+      }
+    }
     return {
       fatal: data.fatal, detail,
       message: '视频解码失败',

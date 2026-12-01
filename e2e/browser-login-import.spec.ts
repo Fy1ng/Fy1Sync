@@ -19,6 +19,8 @@ test('bulk browser import previews names and avatars, imports selected accounts 
   await expect(dialog.getByLabel('浏览器', { exact: true })).toHaveValue('Microsoft Edge')
   await dialog.getByLabel('浏览器', { exact: true }).selectOption('Google Chrome')
   await expect(dialog.getByLabel('浏览器用户', { exact: true })).toContainText('工作')
+  await dialog.getByLabel('浏览器', { exact: true }).selectOption('Brave')
+  await expect(dialog.getByLabel('浏览器用户', { exact: true })).toContainText('默认')
   await dialog.getByLabel('浏览器', { exact: true }).selectOption('Mozilla Firefox')
   await expect(dialog.getByLabel('浏览器用户', { exact: true })).toContainText('default')
   await dialog.getByLabel('浏览器', { exact: true }).selectOption('Microsoft Edge')

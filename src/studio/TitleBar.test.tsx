@@ -40,4 +40,37 @@ describe('desktop title bar', () => {
     expect(screen.getByRole('button', { name: '最大化' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '关闭' })).toBeInTheDocument()
   })
+
+  it('hides synchronously on HTML fullscreenchange before native window state arrives', async () => {
+    fixture('win32')
+    const { container } = render(<TitleBar />)
+    await screen.findByText('Fy1Sync')
+    await waitFor(() => expect(document.documentElement.dataset.titlebar).toBe('custom'))
+    let fullscreenElement: Element | null = document.body
+    Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => fullscreenElement })
+    try {
+      act(() => { document.dispatchEvent(new Event('fullscreenchange')) })
+      expect(container.querySelector('.titlebar')).toBeNull()
+      expect(document.documentElement.dataset.titlebar).toBe('native')
+      fullscreenElement = null
+      act(() => { document.dispatchEvent(new Event('fullscreenchange')) })
+      expect(container.querySelector('.titlebar')).not.toBeNull()
+      expect(document.documentElement.dataset.titlebar).toBe('custom')
+    } finally {
+      Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: null })
+    }
+  })
+
+  it('displays runtime test tag and optional window detail in the titlebar and document title', async () => {
+    const state: WindowState = { maximized: false, fullscreen: false, focused: true, titleTag: '测试 · 双窗' }
+    vi.stubGlobal('streamSyncer', { platform: 'win32' })
+    vi.spyOn(apiClient, 'getWindowState').mockResolvedValue({ ok: true, value: state })
+    vi.spyOn(apiClient, 'subscribeWindowState').mockImplementation(() => () => {})
+    const { rerender } = render(<TitleBar />)
+    expect(await screen.findByText('测试 · 双窗')).toBeInTheDocument()
+    expect(document.title).toBe('Fy1Sync [测试 · 双窗]')
+    rerender(<TitleBar detail="开始菜单" />)
+    expect(screen.getByText('开始菜单')).toBeInTheDocument()
+    expect(document.title).toBe('Fy1Sync [测试 · 双窗] - 开始菜单')
+  })
 })

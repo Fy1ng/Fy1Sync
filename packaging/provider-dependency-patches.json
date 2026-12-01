@@ -7,7 +7,8 @@
     "follow-redirects": "1.16.2",
     "ip-address": "10.7.4",
     "body-parser": "2.4.0",
-    "undici": "7.30.1"
+    "undici": "7.30.1",
+    "basic-ftp": "6.2.6"
   },
   "advisories": [
     "https://github.com/advisories/GHSA-q3jh-wrc6-jgq8",
@@ -15,7 +16,9 @@
     "https://github.com/advisories/GHSA-rxp7-6hxx-x8q5",
     "https://github.com/advisories/GHSA-xjj6-f33q-929c",
     "https://github.com/advisories/GHSA-27r3-jxmh-p828",
-    "https://github.com/advisories/GHSA-mrwp-f3q8-3g9p"
+    "https://github.com/advisories/GHSA-mrwp-f3q8-3g9p",
+    "https://github.com/advisories/GHSA-5pm8-86m8-9m6r",
+    "https://github.com/advisories/GHSA-r4jh-29pc-gfqr"
   ],
   "reason": "Patch vulnerable production transitive dependencies and drop the canvas dependency, whose native DLLs lack a verifiable source and license mapping, without changing provider source/version or script-mode behavior. The independent package lock records exact official npm URLs and integrity values."
 }

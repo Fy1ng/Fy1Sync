@@ -16,6 +16,7 @@ import type { PlaybackSeekResult } from '../../media/playbackControls'
 import { readTimebase } from '../../media/timebase'
 import type { PipState } from '../../../electron/pipManager'
 import type { StreamSessionView } from '../../../electron/streamSessions'
+import type { StageInsets } from '../../ui/floatingWindow'
 import { Icon } from '../kit'
 import { isLoginPlatformKey, useLoginStatus } from '../login/status'
 import { NATIVE_REASON } from '../PipButton'
@@ -64,7 +65,7 @@ type Gesture = { mode: 'move' | 'resize'; pointerId: number; x: number; y: numbe
 
 export function StreamWindow({ view, placement, selected, pip, registry, onSelect, onRect, onView, onClosed, onPip }: {
   view: StreamSessionView
-  placement: { rect: Rect; bounds: Bounds; z: number } | null
+  placement: { rect: Rect; bounds: Bounds; insets?: StageInsets; z: number } | null
   selected: boolean
   pip: PipState | null
   registry: MediaRegistry
@@ -292,7 +293,9 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     if (!placement || !active || active.pointerId !== event.pointerId) return
     const dx = event.clientX - active.x
     const dy = event.clientY - active.y
-    const next = active.mode === 'move' ? movedRect(active.start, dx, dy, placement.bounds) : resizedRect(active.start, dx, dy, placement.bounds)
+    const next = active.mode === 'move'
+      ? movedRect(active.start, dx, dy, placement.bounds, placement.insets)
+      : resizedRect(active.start, dx, dy, placement.bounds, placement.insets)
     latest.current = next
     setDraft(next)
   }
@@ -327,6 +330,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       role="group"
       aria-label={`${title.platform ? `${title.platform} ` : ''}${title.room}`}
       data-stream-id={id}
+      data-window-dragging={placement && draft ? 'true' : undefined}
       onPointerDownCapture={() => onSelect(id)}
       onFocus={() => onSelect(id)}
       onKeyDown={(event) => {

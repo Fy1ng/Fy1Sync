@@ -178,6 +178,19 @@ describe('signed online update settings', () => {
     expect(applicationError.getByRole('region', { name: '原始错误信息' })).toHaveTextContent('application-signature')
     expect(applicationError.getByRole('region', { name: '原始错误信息' })).not.toHaveTextContent('frontend-fetch')
     expect(update().queryByRole('button', { name: /^更新到 / })).toBeNull()
+    expect(update().getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://github.com/Fy1ng/Fy1Sync/releases')
+  })
+
+  it('keeps the manual release page download link visible when a single channel fails while overall phase is idle', async () => {
+    current = {
+      ...base,
+      source: 'gitcode',
+      frontend: { ...empty, phase: 'current' },
+      application: { ...empty, phase: 'error', message: '安装包下载中断' },
+    }
+    render(<AppUpdateSettings />)
+    expect(await screen.findByText('完整应用更新失败：安装包下载中断')).toBeInTheDocument()
+    expect(update().getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://gitcode.com/Fy1ng/Fy1Sync/releases')
   })
   it('retains failed update response fields while rereading state and exposes them beside the error', async () => {
     handlers.set('checkOnlineUpdate', () => ({ ok: false, code: 'signature-invalid', message: '更新校验失败', detail: { manifestRevision: 7, stderr: 'invalid signature', exitCode: 2 } }))
@@ -354,6 +367,26 @@ describe('signed online update settings', () => {
     expect(update().getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://github.com/Fy1ng/Fy1Sync/releases')
     expect(screen.getByRole('button', { name: '检查更新' })).toBeEnabled()
     expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
+  })
+
+  it('exposes the release page link when an update check fails (e.g. unpublished 404) and hides it while rechecking', async () => {
+    current = {
+      ...base,
+      phase: 'error',
+      message: '所选来源尚未发布在线更新清单。已保留原版本，可切换来源或前往发布页下载安装包。',
+      errorDetail: { status: 404, statusText: 'Not Found' },
+    }
+    render(<AppUpdateSettings />)
+    expect(await screen.findByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://github.com/Fy1ng/Fy1Sync/releases')
+    const checked = deferred<ApiResult<OnlineUpdateState>>()
+    handlers.set('checkOnlineUpdate', () => checked.promise)
+    fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
+    expect(screen.queryByRole('link', { name: '从发布页下载完整应用' })).toBeNull()
+    await act(async () => checked.resolve(success({
+      ...current,
+      source: 'gitcode',
+    })))
+    expect(screen.getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://gitcode.com/Fy1ng/Fy1Sync/releases')
   })
 
   it('does not invent usable sources for an unconfigured build', async () => {

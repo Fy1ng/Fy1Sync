@@ -83,4 +83,10 @@ describe('anonymous Douyu source identity', () => {
     expect(await resolver.resolve('6657')).toMatchObject({ ok: false, failure: { code: 'upstream-error' } })
     expect(cancel).toHaveBeenCalledOnce()
   })
+
+  it('ignores nested widget rid:0 fields instead of failing JSON parsing of the room page', async () => {
+    const html = roomPage(6979222, { widget: { rid: 0 } })
+    const resolver = new DouyuRoomResolver(async () => html)
+    expect(await resolver.resolve('6657')).toEqual({ ok: true, identity: { room: '6979222', inputRoom: '6657' } })
+  })
 })

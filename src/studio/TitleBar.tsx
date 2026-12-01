@@ -26,22 +26,45 @@ export function TitleBar({ detail }: { detail?: string }): React.ReactNode {
   const mac = isMacOS()
   const [available, setAvailable] = useState<boolean | null>(null)
   const [state, setState] = useRemembered<WindowState>('window-state', INITIAL)
+  const [htmlFullscreen, setHtmlFullscreen] = useState(() => Boolean(document.fullscreenElement))
 
   useEffect(() => {
     let live = true
-    const off = apiClient.subscribeWindowState((next) => { if (live) setState(next) })
+    const applyState = (next: WindowState): void => {
+      if (!live) return
+      setState((previous) =>
+        previous.maximized === next.maximized
+        && previous.fullscreen === next.fullscreen
+        && previous.focused === next.focused
+        && previous.titleTag === next.titleTag
+          ? previous
+          : next,
+      )
+    }
+    const off = apiClient.subscribeWindowState(applyState)
+    const syncHtmlFullscreen = (): void => { if (live) setHtmlFullscreen(Boolean(document.fullscreenElement)) }
+    document.addEventListener('fullscreenchange', syncHtmlFullscreen)
+    syncHtmlFullscreen()
     void apiClient.getWindowState().then((result) => {
       if (!live) return
       setAvailable(result.ok)
-      if (result.ok) setState(result.value)
+      if (result.ok) applyState(result.value)
     })
-    return () => { live = false; off() }
+    return () => {
+      live = false
+      document.removeEventListener('fullscreenchange', syncHtmlFullscreen)
+      off()
+    }
   }, [])
 
-  const drawn = available === true && !state.fullscreen
+  const drawn = available === true && !state.fullscreen && !htmlFullscreen
   useEffect(() => {
     document.documentElement.dataset.titlebar = drawn ? 'custom' : 'native'
   }, [drawn])
+  useEffect(() => {
+    const base = state.titleTag ? `Fy1Sync [${state.titleTag}]` : 'Fy1Sync'
+    document.title = detail ? `${base} - ${detail}` : base
+  }, [state.titleTag, detail])
   if (!drawn) return null
 
   const act = (action: Action): void => {
@@ -52,6 +75,7 @@ export function TitleBar({ detail }: { detail?: string }): React.ReactNode {
     <header className="titlebar" data-focused={state.focused} data-platform={mac ? 'mac' : 'other'}>
       <span className="titlebar-mark" aria-hidden="true" />
       <span className="titlebar-name">Fy1Sync</span>
+      {state.titleTag && <span className="titlebar-tag">{state.titleTag}</span>}
       {detail && <span className="titlebar-detail">{detail}</span>}
       {!mac && <div className="titlebar-controls">
         <button type="button" className="titlebar-btn" aria-label="最小化" title="最小化" onClick={() => act('minimize')}>

@@ -77,6 +77,7 @@ export class HuyaDanmakuClient {
     this.resolving = true
     const generation = ++this.generation
     this.setState('connecting')
+    if (generation !== this.generation || this.closedByUser) return
     this.armWatchdog(CONNECT_TIMEOUT_MS, '虎牙弹幕房间解析超时，正在重新连接')
     void Promise.resolve().then(() => this.resolveRoom(this.room)).then(metadata => {
       if (generation !== this.generation || this.closedByUser) return
@@ -187,7 +188,12 @@ export class HuyaDanmakuClient {
     this.attempts = Math.min(this.attempts + 1, 6)
     const delay = Math.min(1_000 * 2 ** (this.attempts - 1), 30_000)
     this.setState('reconnecting', detail)
-    this.reconnect = this.setTimer(() => { this.reconnect = null; this.connect() }, delay)
+    if (this.closedByUser) return
+    this.reconnect = this.setTimer(() => {
+      this.reconnect = null
+      if (this.closedByUser) return
+      this.connect()
+    }, delay)
   }
 
   private teardown(): void {

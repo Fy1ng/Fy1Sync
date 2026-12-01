@@ -50,8 +50,9 @@ export function CameraFraming({ initial, onSave, onRemove, onClose }: {
       const { videoWidth: width, videoHeight: height } = video
       const changed = width !== lastWidth || height !== lastHeight
       if (!changed && !video.paused && !video.seeking && performance.now() - lastPaint < 60) return
-      const w = Math.min(960, width)
-      const h = Math.max(1, Math.round(w * height / width))
+      const scale = Math.min(1, 960 / Math.max(width, height))
+      const w = Math.max(1, Math.round(width * scale))
+      const h = Math.max(1, Math.round(height * scale))
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
       try {
         const context = canvas.getContext('2d')
@@ -114,9 +115,19 @@ export function CameraFraming({ initial, onSave, onRemove, onClose }: {
       // The result may only shrink the box the viewer drew; anything else is discarded.
       const inside = after.every(Number.isFinite) && after[0]! >= before[0]! - 0.01 && after[1]! >= before[1]! - 0.01
         && after[2]! <= before[2]! + 0.01 && after[3]! <= before[3]! + 0.01 && after[2]! > after[0]! && after[3]! > after[1]!
-      const moved = inside ? result.found.filter((value, i) => value && Math.abs(after[i]! - before[i]!) >= 0.5).length : 0
+      const shifted = result.found.map((value, i) => inside && value && Math.abs(after[i]! - before[i]!) >= 0.5)
+      const moved = shifted.filter(Boolean).length
+      // A side drawn on or right against the edge of the picture has nowhere to go: a camera in a corner is fully framed with two moves.
+      const edgeSlack = 6
+      const onEdge = [
+        before[0]! <= edgeSlack,
+        before[1]! <= edgeSlack,
+        before[2]! >= sourceWidth - edgeSlack,
+        before[3]! >= sourceHeight - edgeSlack,
+      ]
+      const settled = shifted.filter((value, i) => value || onEdge[i]).length
       if (moved > 0) { setPrevious(rough); setRoi(result.roi) }
-      setMessage(moved === 0 ? '选框未改动，可手动调整' : moved < 4 ? '已部分贴边，其余可手动调整' : '已贴边，确认后可保存')
+      setMessage(moved === 0 ? '选框未改动，可手动调整' : settled < 4 ? '已部分贴边，其余可手动调整' : '已贴边，确认后可保存')
     } catch (error) {
       if (mounted.current && !controller.signal.aborted) setMessage(error instanceof Error ? error.message : '贴边失败，选框未改动')
     } finally {
@@ -130,7 +141,11 @@ export function CameraFraming({ initial, onSave, onRemove, onClose }: {
       <div className="framing">
         <p className="muted">保存后，下次载入此房间会恢复小窗</p>
         <p className="muted">框住摄像头，留一点边。贴边只缩小选框，保存前可撤回。</p>
-        <div className="framing-stage" ref={stage}>
+        <div
+          className="framing-stage"
+          ref={stage}
+          style={size.width > 0 && size.height > 0 ? ({ '--framing-aspect': `${size.width} / ${size.height}` } as React.CSSProperties) : undefined}
+        >
           <canvas ref={setStill} className="framing-still" />
           {size.width > 0 && <RoiWindow roi={roi} onChange={change} videoWidth={size.width} videoHeight={size.height} hostRef={stage} />}
         </div>

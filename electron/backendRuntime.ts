@@ -37,6 +37,7 @@ import type { Resolver } from '../server/safeFetch'
 import { DouyuReadCache } from '../server/douyu/readCache'
 import { SavedRoomsStore } from './savedRooms'
 import { SavedRoomsMonitor, type RoomMetadataCollector } from './savedRoomsMonitor'
+import type { SavedRoomLiveEvent } from './featureContracts'
 import { SavedRoomImages } from './savedRoomImages'
 import { createRoomMetadataCollector } from '../server/platforms/roomMetadata'
 import { DouyuGatewayCoordinator } from '../server/douyu/gatewayCoordinator'
@@ -44,6 +45,10 @@ import { DouyuWatchService, type DouyuWatchContext } from '../server/douyu/watch
 import { DouyuWatchGateway } from '../server/douyu/watchGateway'
 import type { DouyuWatchPlaybackReport } from '../server/douyu/watchTypes'
 import { DouyuLotteryReader, DouyuLotteryService } from '../server/douyu/douyuLottery'
+import { CastManager, type CastAnchorsInput, type CastStartInput, type CastStreamFormat } from './cast/castManager'
+import type { CastBufferSource } from './cast/castMuxer'
+import type { CastRoleAnchor } from './cast/castAnchor'
+import { allowCastFirewall, getCastFirewallStatus, removeCastFirewall } from './cast/windowsFirewall'
 import { types as utilTypes } from 'node:util'
 
 export interface BackendRuntimeOptions {
@@ -71,8 +76,11 @@ export interface BackendRuntimeOptions {
   chooseCaptureDestination: (kind: 'png' | 'gif') => Promise<string | null>
   validatePng: (bytes: Buffer) => boolean
   ffmpegPath: () => Promise<string>
+  ffprobePath?: () => Promise<string>
+  buffer?: CastBufferSource
   openExternal: (url: string) => Promise<void>
   notifyLive: (event: DouyuLiveNotification) => void
+  notifySavedRoomLive?: (event: SavedRoomLiveEvent) => void
   roomMetadataCollector?: RoomMetadataCollector
   roomMetadataEnabled?: boolean
   esportsResolve?: Resolver
@@ -97,8 +105,55 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   }
   const roomImages = new SavedRoomImages(options.userDataDir)
   let imagesPrunedAt = 0
+  let systemNoticeStore: PrivateJsonStore<{ version: 1; enabled: boolean }> | undefined
+  let savedRoomSystemNotice: boolean | null = null
+  try {
+    systemNoticeStore = new PrivateJsonStore<{ version: 1; enabled: boolean }>(options.userDataDir, 'rooms/notice-settings.json')
+    const raw = systemNoticeStore.load()
+    if (raw !== undefined) {
+      if (!raw || typeof raw !== 'object' || (raw as { version?: unknown }).version !== 1
+        || typeof (raw as { enabled?: unknown }).enabled !== 'boolean') throw new Error('Invalid notice settings')
+      savedRoomSystemNotice = (raw as { enabled: boolean }).enabled
+    }
+  } catch (error) {
+    const backup = systemNoticeStore?.quarantineCorrupt() ?? null
+    options.onDiagnostic?.('saved-room-notice-settings-recovered', error, { backup })
+  }
+  const pendingSystemNotices: SavedRoomLiveEvent[] = []
+  let pendingSystemNoticeTimer: ReturnType<typeof setTimeout> | undefined
+  const flushPendingSystemNotices = (enabled: boolean): void => {
+    if (pendingSystemNoticeTimer) {
+      clearTimeout(pendingSystemNoticeTimer)
+      pendingSystemNoticeTimer = undefined
+    }
+    const queued = pendingSystemNotices.splice(0)
+    if (enabled && !lifetime.signal.aborted) {
+      for (const event of queued) options.notifySavedRoomLive?.(event)
+    }
+  }
+  const openSavedRoomPanels = new Set<number>()
   const savedRoomsMonitor = new SavedRoomsMonitor({ store: savedRooms,
     collect: options.roomMetadataCollector ?? createRoomMetadataCollector({ ...options, resolveRoom: options.resolveRoom }), enabled: options.roomMetadataEnabled,
+    live: event => {
+      api.publish({ topic: 'saved-room-live', data: event })
+      if (savedRoomSystemNotice === true) {
+        options.notifySavedRoomLive?.(event)
+      } else if (savedRoomSystemNotice === null && options.notifySavedRoomLive) {
+        // Hold system notifications during cold start until the renderer syncs its saved preference.
+        if (pendingSystemNotices.length >= 4) pendingSystemNotices.shift()
+        pendingSystemNotices.push(event)
+        if (!pendingSystemNoticeTimer) {
+          pendingSystemNoticeTimer = setTimeout(() => {
+            pendingSystemNoticeTimer = undefined
+            if (savedRoomSystemNotice === null) {
+              savedRoomSystemNotice = true
+              flushPendingSystemNotices(true)
+            }
+          }, 3_000)
+          pendingSystemNoticeTimer.unref?.()
+        }
+      }
+    },
     changed: rooms => {
       api.publish({ topic: 'saved-rooms', data: { rooms } })
       if (Date.now() - imagesPrunedAt < 60_000) return
@@ -117,6 +172,14 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const withAccount = options.accounts ? createFeatureAccountGuard(options.accounts, lifetime.signal)
     : async <T>(_id: string, _run: (signal: AbortSignal) => T | Promise<T>): Promise<T> => { throw new FeatureApiError('not-available') }
   const streams = new StreamSessions(options.acquisition, options.maxExtraStreams)
+  const cast = options.buffer
+    ? new CastManager({
+      userDataDir: options.userDataDir,
+      bufferSource: options.buffer,
+      ffmpegPath: options.ffmpegPath,
+      ffprobePath: options.ffprobePath ?? options.ffmpegPath,
+    })
+    : undefined
   let verifiedAccountId: string | null = null
   const pip = new PipManager({ createWindow: options.createPipWindow, source: id => streams.describe(id), sendContext: room => {
     const state = options.tasks?.snapshot()
@@ -290,7 +353,30 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const operations: FeatureHandlers = {
     listSavedRooms: args => { noArgs(args); return savedRooms.list() },
     saveRoom: args => { const result = savedRooms.save(args); savedRoomsMonitor.changed(); return result },
+    setSavedRoomNotify: args => { const result = savedRooms.setNotify(args); savedRoomsMonitor.changed(); return result },
+    setSavedRoomSystemNotice: args => {
+      const value = fields(args, ['enabled'])
+      if (typeof value.enabled !== 'boolean') throw new FeatureApiError('invalid-arguments')
+      savedRoomSystemNotice = value.enabled
+      try { systemNoticeStore?.save({ version: 1, enabled: value.enabled }) } catch { /* Keep runtime choice even if disk write fails. */ }
+      flushPendingSystemNotices(value.enabled)
+      return { enabled: savedRoomSystemNotice }
+    },
+    setSavedRoomsPanelOpen: (args, context) => {
+      const value = fields(args, ['open'])
+      if (typeof value.open !== 'boolean') throw new FeatureApiError('invalid-arguments')
+      const key = context.senderId ?? 0
+      if (value.open) openSavedRoomPanels.add(key)
+      else openSavedRoomPanels.delete(key)
+      savedRoomsMonitor.setPanelOpen(openSavedRoomPanels.size > 0)
+      return { open: openSavedRoomPanels.size > 0 }
+    },
     removeSavedRoom: args => { const result = savedRooms.remove(args); savedRoomsMonitor.changed(); return result },
+    reorderSavedRooms: args => {
+      const result = savedRooms.reorder(args)
+      api.publish({ topic: 'saved-rooms', data: { rooms: result } })
+      return result
+    },
     refreshSavedRooms: args => {
       const value = args === undefined ? {} : fields(args, [], ['id'])
       const id = value.id === undefined ? undefined : string(value.id, 160)
@@ -411,8 +497,55 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     },
     executeDouyuGiftPlan: args => required(gifts).execute(string(fields(args, ['planId']).planId, 128)),
     cancelDouyuGiftPlan: args => required(gifts).cancel(string(fields(args, ['planId']).planId, 128)),
+    getCastState: args => {
+      noArgs(args)
+      const manager = required(cast)
+      manager.refreshInterfaces()
+      return manager.state()
+    },
+    scanCastDevices: args => {
+      let bindAddress: string | undefined
+      if (args !== undefined) {
+        const value = fields(args, [], ['bindAddress'])
+        if (value.bindAddress !== undefined) bindAddress = string(value.bindAddress, 64)
+      }
+      return required(cast).scanDevices(bindAddress)
+    },
+    startCast: args => {
+      const value = fields(args, ['videoRole', 'audioRole'], ['bindAddress', 'format', 'deviceId', 'anchors'])
+      const videoRole = castRole(value.videoRole)
+      const audioRole = castRole(value.audioRole)
+      const bindAddress = value.bindAddress === undefined ? undefined : string(value.bindAddress, 64)
+      const format = value.format === undefined ? undefined : castFormat(value.format)
+      const deviceId = value.deviceId === undefined || value.deviceId === null ? null : string(value.deviceId, 256)
+      const anchors = value.anchors === undefined ? undefined : castAnchors(value.anchors)
+      const input: CastStartInput = {
+        videoRole,
+        audioRole,
+        ...(bindAddress ? { bindAddress } : {}),
+        ...(format ? { format } : {}),
+        ...(deviceId !== null ? { deviceId } : {}),
+        ...(anchors ? { anchors } : {}),
+      }
+      return required(cast).start(input)
+    },
+    pushCastDevice: args => {
+      const value = fields(args, ['deviceId'], ['format'])
+      const deviceId = string(value.deviceId, 256)
+      const format = value.format === undefined ? undefined : castFormat(value.format)
+      return required(cast).pushToDevice(deviceId, format)
+    },
+    reportCastAnchor: args => {
+      required(cast).reportAnchor(castAnchors(args))
+      return { accepted: true }
+    },
+    stopCast: args => { noArgs(args); return required(cast).stop() },
+    getCastFirewallStatus: args => { noArgs(args); return getCastFirewallStatus() },
+    allowCastFirewall: args => { noArgs(args); return allowCastFirewall() },
+    removeCastFirewall: args => { noArgs(args); return removeCastFirewall() },
   }
   api.register(operations)
+  if (cast) releases.push(cast.subscribe(data => api.publish({ topic: 'cast', data })))
   releases.push(streams.subscribe(data => api.publish({ topic: 'streams', data })), pip.subscribe(data => api.publish({ topic: 'pip', data })),
     options.danmaku.subscribe(data => api.publish({ topic: 'danmaku-preferences', data })),
     insights.subscribe(data => api.publish({ topic: 'insights', data })),
@@ -472,11 +605,12 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   if (options.accounts) {
     let previous = options.accounts.activeAccountId
     releases.push(options.accounts.subscribe(event => {
-      if (event.type === 'invalidated') watch.invalidateAccount(event.accountId)
+      if (event.type === 'invalidated' || event.type === 'removed') watch.invalidateAccount(event.accountId)
+      if (event.type === 'removed') automations?.removeAccount(event.accountId)
       refreshActiveLogin()
       readCache.invalidate()
       const next = options.accounts!.activeAccountId
-      const invalidated = event.type === 'invalidated' ? event.accountId : previous !== next ? previous : null
+      const invalidated = event.type === 'invalidated' || event.type === 'removed' ? event.accountId : previous !== next ? previous : null
       if (invalidated) {
         options.danmaku.deliveries.cancelAccount(invalidated)
         insights.invalidateAccount(invalidated); automations?.invalidateAccount(invalidated)
@@ -487,6 +621,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   }
   return {
     api, streams, pip, capture, automations, insights, watch, roomImages,
+    stopCasting: (): Promise<void> => cast ? cast.stop().then(() => undefined) : Promise.resolve(),
     observeFixtureLotteryConnection: (target: string, connected: boolean) => lottery.connection(target, connected),
     observeFixture: (message: Parameters<DanmakuFeatures['observe']>[0]) => {
       if (isReadOnlyDanmakuPlatform(message.platform) || isReadOnlyDanmakuRoom(message.room)) return
@@ -494,6 +629,8 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     },
     async dispose() {
       lifetime.abort()
+      if (pendingSystemNoticeTimer) { clearTimeout(pendingSystemNoticeTimer); pendingSystemNoticeTimer = undefined }
+      pendingSystemNotices.length = 0
       lottery.dispose()
       savedRoomsMonitor.dispose()
       await watch.dispose()
@@ -502,8 +639,44 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       for (const release of releases) release()
       pip.dispose(); automations?.dispose(); gifts?.dispose(); inventory?.dispose(); insights.dispose(); update.dispose()
       api.dispose()
-      await Promise.all([capture.dispose(), streams.dispose(), esports.dispose(), huyaOfficial.dispose()])
+      await Promise.all([capture.dispose(), streams.dispose(), esports.dispose(), huyaOfficial.dispose(), cast?.dispose() ?? Promise.resolve()])
     },
+  }
+}
+
+function castRole(raw: unknown): 'official' | 'commentary' {
+  if (raw !== 'official' && raw !== 'commentary') throw new FeatureApiError('invalid-arguments')
+  return raw
+}
+
+function castFormat(raw: unknown): CastStreamFormat {
+  if (raw !== 'hls' && raw !== 'mpegts') throw new FeatureApiError('invalid-arguments')
+  return raw
+}
+
+function castAnchor(raw: unknown): CastRoleAnchor {
+  const value = fields(raw, ['generation', 'sequence', 'inSegmentOffset', 'cc'], ['role', 'fragmentStart', 'fragmentDuration'])
+  if (
+    typeof value.generation !== 'string' || value.generation.length === 0 || value.generation.length > 128
+    || typeof value.sequence !== 'number' || !Number.isSafeInteger(value.sequence) || value.sequence < 0
+    || typeof value.inSegmentOffset !== 'number' || !Number.isFinite(value.inSegmentOffset) || value.inSegmentOffset < 0
+    || typeof value.cc !== 'number' || !Number.isSafeInteger(value.cc) || value.cc < 0
+  ) {
+    throw new FeatureApiError('invalid-arguments')
+  }
+  return {
+    generation: value.generation,
+    sequence: value.sequence,
+    inSegmentOffset: value.inSegmentOffset,
+    cc: value.cc,
+  }
+}
+
+function castAnchors(raw: unknown): CastAnchorsInput {
+  const value = fields(raw, [], ['official', 'commentary'])
+  return {
+    ...(value.official !== undefined ? { official: castAnchor(value.official) } : {}),
+    ...(value.commentary !== undefined ? { commentary: castAnchor(value.commentary) } : {}),
   }
 }
 

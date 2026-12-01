@@ -63,7 +63,7 @@ function frontend(raw: unknown): FrontendUpdateEntry {
   if (!object(raw) || !exact(raw, ['revision', 'version', 'minAppVersion', 'maxAppVersion', 'bridgeVersion', 'sha256', 'bytes', 'path', 'notes'])
     || !positive(raw.revision) || !positive(raw.bridgeVersion) || !isUpdateVersion(raw.version) || !isUpdateVersion(raw.minAppVersion) || !isUpdateVersion(raw.maxAppVersion)
     || compareAppVersions(raw.minAppVersion, raw.maxAppVersion) > 0 || !hash(raw.sha256) || !positive(raw.bytes) || raw.bytes > UPDATE_LIMITS.frontendBytes
-    || raw.path !== `frontends/${raw.sha256}.json`) throw invalid()
+    || (raw.path !== `frontends/${raw.sha256}.json` && raw.path !== `frontends/${raw.sha256}.txt`)) throw invalid()
   return { revision: raw.revision, version: raw.version, minAppVersion: raw.minAppVersion, maxAppVersion: raw.maxAppVersion, bridgeVersion: raw.bridgeVersion,
     sha256: raw.sha256, bytes: raw.bytes, path: raw.path as string, notes: notes(raw.notes) }
 }

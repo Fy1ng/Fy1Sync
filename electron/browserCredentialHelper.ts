@@ -3,6 +3,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { BrowserImportError, importAbort, type BrowserImportErrorCode } from './browserImportError'
+import type { ChromiumImportBrowser } from './browserImportContracts'
 
 declare const __BROWSER_CREDENTIALS_SHA256__: string
 export interface BrowserKeyMaterial { content?: Buffer; cng?: Buffer; legacy?: Buffer }
@@ -16,9 +17,12 @@ function decode(value: unknown, lengths: readonly number[]): Buffer | undefined 
   return bytes
 }
 /** This subprocess owns the original user's DPAPI context. Electron stays unelevated. */
-export async function readBrowserKeys(browser: 'chrome' | 'edge', input: { appBoundKey?: string; legacyKey?: string },
+export async function readBrowserKeys(browser: ChromiumImportBrowser, input: { appBoundKey?: string; legacyKey?: string },
   options: CredentialHelperOptions, signal?: AbortSignal): Promise<BrowserKeyMaterial> {
   importAbort(signal)
+  const appBoundKey = typeof input.appBoundKey === 'string' && input.appBoundKey ? input.appBoundKey : undefined
+  const legacyKey = typeof input.legacyKey === 'string' && input.legacyKey ? input.legacyKey : undefined
+  if (!appBoundKey && !legacyKey) return {}
   const executable = path.resolve(options.executable)
   const expected = options.expectedHash ?? (typeof __BROWSER_CREDENTIALS_SHA256__ === 'string' ? __BROWSER_CREDENTIALS_SHA256__ : undefined)
   let bytes: Buffer
@@ -63,7 +67,8 @@ export async function readBrowserKeys(browser: 'chrome' | 'edge', input: { appBo
         const result = JSON.parse(combined.toString('utf8')) as Record<string, unknown>
         if (typeof result.errorCode === 'string') {
           const allowed = new Set<BrowserImportErrorCode>(['browser-import-uac-cancelled', 'browser-import-timeout',
-            'browser-import-invalid-request', 'browser-import-decryption-failed', 'browser-import-unsupported'])
+            'browser-import-invalid-request', 'browser-import-decryption-failed', 'browser-import-unsupported',
+            'browser-import-browser-in-use'])
           finish(new BrowserImportError(allowed.has(result.errorCode as BrowserImportErrorCode)
             ? result.errorCode as BrowserImportErrorCode : 'browser-import-decryption-failed'))
           return
@@ -71,13 +76,17 @@ export async function readBrowserKeys(browser: 'chrome' | 'edge', input: { appBo
         if (Object.keys(result).some(key => !['content', 'cngUnwrappedKey', 'legacyKey'].includes(key))) throw new Error()
         const material = { content: decode(result.content, [32, 61, 93]), cng: decode(result.cngUnwrappedKey, [32]),
           legacy: decode(result.legacyKey, [32]) }
-        if (input.appBoundKey && !material.content || input.legacyKey && !material.legacy) throw new Error()
+        if ((appBoundKey && !material.content) || (legacyKey && !material.legacy)) throw new Error()
         finish(undefined, material)
       } catch { finish(new BrowserImportError('browser-import-helper-invalid')) }
       finally { combined?.fill(0) }
     })
     if (signal?.aborted) { abort(); return }
-    const request = Buffer.from(JSON.stringify({ browser, ...input }))
+    const request = Buffer.from(JSON.stringify({
+      browser,
+      ...(appBoundKey ? { appBoundKey } : {}),
+      ...(legacyKey ? { legacyKey } : {}),
+    }))
     child.stdin.end(request, () => request.fill(0))
   })
 }

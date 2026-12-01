@@ -9,10 +9,10 @@
  */
 
 import { useRef } from 'react'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
-import { useFullscreen, usePublishedHeight } from './hooks'
+import { useChromeInsets, useFullscreen, usePublishedHeight } from './hooks'
 
 /**
  * jsdom lays nothing out, so `offsetHeight` is 0 everywhere. Defining it per element is how a
@@ -68,6 +68,82 @@ describe('usePublishedHeight', () => {
     expect(host.style.getPropertyValue('--bar-clearance')).toBe('142px')
     unmount()
     expect(host.style.getPropertyValue('--bar-clearance')).toBe('')
+  })
+})
+
+function ChromeInsetsHarness({
+  topHeight,
+  topPaddingBottom = 0,
+  bottomHeight,
+  bottomPaddingTop = 0,
+}: {
+  topHeight: number
+  topPaddingBottom?: number
+  bottomHeight: number
+  bottomPaddingTop?: number
+}): React.ReactNode {
+  const top = useRef<HTMLDivElement | null>(null)
+  const bottom = useRef<HTMLDivElement | null>(null)
+  const insets = useChromeInsets(top, bottom, 10)
+  return (
+    <div>
+      <div
+        data-testid="top"
+        style={topPaddingBottom ? { paddingBottom: `${topPaddingBottom}px` } : undefined}
+        ref={(node) => {
+          top.current = node
+          if (node) setHeight(node, topHeight)
+        }}
+      />
+      <div
+        data-testid="bottom"
+        style={bottomPaddingTop ? { paddingTop: `${bottomPaddingTop}px` } : undefined}
+        ref={(node) => {
+          bottom.current = node
+          if (node) setHeight(node, bottomHeight)
+        }}
+      />
+      <output data-testid="insets">{`${insets.top},${insets.bottom}`}</output>
+    </div>
+  )
+}
+
+describe('useChromeInsets', () => {
+  it('subtracts transparent gradient padding and adds clearance gap', () => {
+    const { getByTestId } = render(
+      <ChromeInsetsHarness topHeight={78} topPaddingBottom={28} bottomHeight={136} bottomPaddingTop={40} />,
+    )
+    expect(getByTestId('insets')).toHaveTextContent('60,106')
+  })
+
+  it('reports zero insets while bars have no laid-out height', () => {
+    const { getByTestId } = render(<ChromeInsetsHarness topHeight={0} bottomHeight={0} />)
+    expect(getByTestId('insets')).toHaveTextContent('0,0')
+  })
+
+  it('updates when ResizeObserver reports a taller folded dock', () => {
+    const callbacks: ResizeObserverCallback[] = []
+    const Original = window.ResizeObserver
+    window.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) { callbacks.push(cb) }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    } as unknown as typeof ResizeObserver
+
+    try {
+      const { getByTestId } = render(
+        <ChromeInsetsHarness topHeight={78} topPaddingBottom={28} bottomHeight={136} bottomPaddingTop={40} />,
+      )
+      expect(getByTestId('insets')).toHaveTextContent('60,106')
+      setHeight(getByTestId('bottom'), 198)
+      act(() => {
+        for (const cb of callbacks) cb([], {} as ResizeObserver)
+      })
+      expect(getByTestId('insets')).toHaveTextContent('60,168')
+    } finally {
+      window.ResizeObserver = Original
+    }
   })
 })
 

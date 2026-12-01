@@ -1,10 +1,12 @@
 import { metadataUserAgent } from '../appIdentity'
 import type { ProxyConfig } from '../config'
+import { diagnosticDetails } from '../errorDetails'
 import { FeatureApiError } from '../featureApiError'
 import { directNetwork } from '../networkPolicy'
 import { parseHuyaLiveSummary, type HuyaLiveSummary } from '../platforms/huya'
 import { parseTwitchChannel } from '../platforms/twitch'
 import { parseYouTubeUrl } from '../platforms/youtube'
+import { isProxyConnectFailure } from '../proxyDispatcher'
 import { PinnedDispatcherPool, safeFetch, type Resolver } from '../safeFetch'
 import { DispatchTurns, LiquipediaRateLimit } from './liquipediaRateLimit'
 import { liquipediaConfig, object, readBody, readJson } from './metadataIo'
@@ -274,31 +276,61 @@ export class HuyaOfficialStreamMatcher {
   private async fetchLiquipediaJson(url: string): Promise<unknown> {
     this.rateLimit.throwIfCooling()
     const config = liquipediaConfig()
-    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(config.requestTimeoutMs)])
+    const transport = new AbortController()
+    const signal = AbortSignal.any([this.lifetime.signal, transport.signal])
+    const startTimer = () => setTimeout(() => transport.abort(new DOMException('Metadata request timed out', 'TimeoutError')), config.requestTimeoutMs)
+    let timer: ReturnType<typeof setTimeout> | undefined = startTimer()
     let startedAt = this.now()
-    const result = await safeFetch(url, config, {
-      signal,
-      dispatcherPool: this.pool,
-      resolve: this.options.resolve,
-      headers: {
-        'User-Agent': metadataUserAgent(this.options.version),
-        'Accept-Encoding': 'gzip',
-        Accept: 'application/json',
-      },
-      fetchImpl: async (input, init) => {
-        await this.turns.wait('tier', signal)
-        this.rateLimit.throwIfCooling()
-        startedAt = this.now()
-        const response = await (this.options.request ?? fetch)(input, init)
-        if (response.status === 429) {
-          await this.rateLimit.rateLimited(response.headers.get('retry-after'), signal, response.headers.get('date'))
+    let slotReserved = false
+    try {
+      const result = await safeFetch(url, config, {
+        signal,
+        dispatcherPool: this.pool,
+        resolve: this.options.resolve,
+        headers: {
+          'User-Agent': metadataUserAgent(this.options.version),
+          'Accept-Encoding': 'gzip',
+          Accept: 'application/json',
+        },
+        fetchImpl: async (input, init) => {
+          if (!slotReserved) {
+            clearTimeout(timer)
+            timer = undefined
+            await this.turns.wait('tier', signal)
+            this.rateLimit.throwIfCooling()
+            slotReserved = true
+            timer = startTimer()
+          }
+          startedAt = this.now()
+          let response: Response
+          try {
+            response = await (this.options.request ?? fetch)(input, init)
+          } catch (error) {
+            if (!isProxyConnectFailure(error)) slotReserved = false
+            throw error
+          }
+          slotReserved = false
+          if (response.status === 429) {
+            await this.rateLimit.rateLimited(response.headers.get('retry-after'), signal, response.headers.get('date'))
+          }
+          return response
+        },
+      })
+      try {
+        const payload = await readJson(result.response)
+        this.rateLimit.succeeded(startedAt)
+        return payload
+      } catch (error) {
+        const upstream = diagnosticDetails(error).upstream
+        if (result.response.status !== 429 && upstream && typeof upstream === 'object' && !Array.isArray(upstream)
+          && (upstream.code === 'ratelimited' || upstream.code === 'rate-limited')) {
+          await this.rateLimit.rateLimited(result.response.headers.get('retry-after'), signal, result.response.headers.get('date'))
         }
-        return response
-      },
-    })
-    const payload = await readJson(result.response)
-    this.rateLimit.succeeded(startedAt)
-    return payload
+        throw error
+      }
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   private async cs2LiveListRooms(): Promise<string[]> {

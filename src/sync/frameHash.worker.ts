@@ -8,18 +8,66 @@ const history = { official: [] as Frame[], commentary: [] as Frame[] }
 const epochs = { official: '', commentary: '' }
 let since = -Infinity
 function send(message: HashResponse): void { postMessage(message) }
-function reset(role: SourceRole): void { buffers[role] = []; history[role] = []; epochs[role] = '' }
+function reset(role: SourceRole, preserveHistory = false): void {
+  buffers[role] = []
+  epochs[role] = ''
+  if (!preserveHistory) history[role] = []
+}
+
+const HISTORY_SECONDS = 75
+const HISTORY_FRAME_INTERVAL = 0.19
+
+function addHistoryFrame(role: SourceRole, frame: Frame): void {
+  const list = history[role]
+  const { pts } = frame
+  const last = list.at(-1)
+  if (last && pts < last.pts - HISTORY_SECONDS) list.length = 0
+  // Rewinding on the same timeline can fill gaps without duplicating samples or discarding newer frames.
+  if (!list.length || pts > list.at(-1)!.pts) {
+    if (!list.length || pts - list.at(-1)!.pts >= HISTORY_FRAME_INTERVAL) list.push(frame)
+  } else {
+    const index = list.findIndex(existing => existing.pts >= pts)
+    const prev = list[index - 1]
+    if ((!prev || pts - prev.pts >= HISTORY_FRAME_INTERVAL) && list[index]!.pts - pts >= HISTORY_FRAME_INTERVAL) {
+      list.splice(index, 0, frame)
+    }
+  }
+  while (list.length > 400 || list.at(-1)!.pts - list[0]!.pts > HISTORY_SECONDS) list.shift()
+}
+function spanOf(frames: readonly HashFrame[]): number {
+  return frames.length >= 2 ? Math.max(0, frames.at(-1)!.pts - frames[0]!.pts) : 0
+}
+
+const DETAIL_LENGTH = (WIDTH * HEIGHT) / 4
+const HASH_COUNT = 12
+const MAX_REMOTE_PEER_FRAMES = 400
+
+function isValidRemoteFrames(frames: unknown): frames is HashFrame[] {
+  if (!Array.isArray(frames) || frames.length > MAX_REMOTE_PEER_FRAMES) return false
+  let prevPts = -Infinity
+  for (let i = 0; i < frames.length; i++) {
+    const item = frames[i] as HashFrame | null | undefined
+    if (!item || typeof item !== 'object' || !Number.isFinite(item.pts) || item.pts <= prevPts) return false
+    prevPts = item.pts
+    const fp = item.fp
+    if (!fp || typeof fp !== 'object') return false
+    if (!Array.isArray(fp.hashes) || fp.hashes.length !== HASH_COUNT) return false
+    if (!(fp.detail instanceof Float32Array) || fp.detail.length !== DETAIL_LENGTH) return false
+    if (!(fp.valid instanceof Uint8Array) || fp.valid.length !== DETAIL_LENGTH) return false
+  }
+  return true
+}
 
 self.onmessage = (event: MessageEvent<HashRequest>) => {
   const request = event.data
   try {
     if (request.type === 'reset') {
-      for (const role of request.role ? [request.role] : ['official', 'commentary'] as const) reset(role)
+      for (const role of request.role ? [request.role] : ['official', 'commentary'] as const) reset(role, request.preserveHistory)
     } else if (request.type === 'fresh') {
       since = request.since
     } else if (request.type === 'frame') {
       const { role, pts, wall, epoch, width, height, pixels } = request
-      if (epochs[role] !== epoch || (buffers[role].length && pts <= buffers[role].at(-1)!.pts)) reset(role)
+      if (epochs[role] !== epoch || (buffers[role].length && pts <= buffers[role].at(-1)!.pts)) reset(role, true)
       epochs[role] = epoch
       if (width * height * 4 !== pixels.length || width * height > 131072) throw new Error('画面取样尺寸无效')
       const gray = new Uint8Array(WIDTH * HEIGHT)
@@ -31,9 +79,49 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
       const frame = { pts, wall, fp: fingerprint(gray, request.masks.map(r => ({ x: r.x, y: r.y, width: r.w, height: r.h }))) }
       buffers[role].push(frame)
       while (buffers[role].length > 720 || pts - buffers[role][0]!.pts > 12) buffers[role].shift()
-      if (!history[role].length || pts - history[role].at(-1)!.pts >= 0.19) history[role].push(frame)
-      while (history[role].length > 400 || pts - history[role][0]!.pts > 75) history[role].shift()
-      send({ type: 'ack', role })
+      addHistoryFrame(role, frame)
+      send({ type: 'ack', id: request.id, role })
+    } else if (request.type === 'export-peer-window') {
+      try {
+        const list = history[request.role]
+        if (!list.length) {
+          send({ type: 'peer-window', id: request.id, role: request.role, frames: [] })
+          return
+        }
+        const latestPts = list.at(-1)!.pts
+        const cutoff = latestPts - Math.max(5, Math.min(75, request.maxSeconds))
+        const slice = list
+          .filter(f => f.pts >= cutoff)
+          .map(f => ({
+            pts: f.pts,
+            fp: {
+              hashes: [...f.fp.hashes],
+              detail: new Float32Array(f.fp.detail),
+              valid: new Uint8Array(f.fp.valid),
+              ...(f.fp.luma ? { luma: new Float32Array(f.fp.luma) } : {}),
+            },
+          }))
+        send({ type: 'peer-window', id: request.id, role: request.role, frames: slice })
+      } catch {
+        // Never allow peer-window export errors to poison the shared local sampler error state.
+        send({ type: 'peer-window', id: request.id, role: request.role, frames: [] })
+      }
+    } else if (request.type === 'match-peer') {
+      const local = history[request.role]
+      try {
+        const remote = request.remoteFrames
+        if (!isValidRemoteFrames(remote)) {
+          send({ type: 'peer-match', id: request.id, match: { status: 'rejected', reason: 'invalid-remote-frames' }, localSpan: spanOf(local) })
+          return
+        }
+        const result = local.length >= 8 && remote.length >= 8
+          ? matchFrames(local, remote, { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3 })
+          : { status: 'rejected' as const, reason: 'short-window' }
+        send({ type: 'peer-match', id: request.id, match: result, localSpan: spanOf(local) })
+      } catch {
+        // Isolate untrusted remote peer matching failures from global worker error state.
+        send({ type: 'peer-match', id: request.id, match: { status: 'rejected', reason: 'invalid-remote-frames' }, localSpan: spanOf(local) })
+      }
     } else {
       const a = buffers.official.filter(f => !request.fresh || f.wall >= since)
       const b = buffers.commentary.filter(f => !request.fresh || f.wall >= since)
@@ -46,7 +134,6 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
           { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3 })
         if (found.status === 'ok') { result = found; coarse = true }
       }
-      const spanOf = (frames: Frame[]): number => frames.length >= 2 ? Math.max(0, frames.at(-1)!.pts - frames[0]!.pts) : 0
       send({ type: 'result', id: request.id, match: result,
         counts: { official: a.length, commentary: b.length },
         historySpan: { official: spanOf(history.official), commentary: spanOf(history.commentary) },
@@ -56,6 +143,6 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
     const message = error instanceof Error ? error.message : '画面匹配失败'
     send({ type: 'error', message: message === 'insufficient visible area'
       ? '忽略区域过大，请至少保留四分之一画面' : message })
-    if (request.type === 'frame') send({ type: 'ack', role: request.role })
+    if (request.type === 'frame') send({ type: 'ack', id: request.id, role: request.role })
   }
 }

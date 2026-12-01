@@ -2,7 +2,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { STARTUP_STATE_FILE, StartupGuard, TRANSIENT_CHROMIUM_CACHES, purgeTransientChromiumCaches } from './startupGuard'
+import {
+  STARTUP_STATE_FILE,
+  StartupGuard,
+  TRANSIENT_CHROMIUM_CACHES,
+  WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
+  WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED,
+  buildSafeRestartArgs,
+  isWindowsSandboxInitCrash,
+  purgeTransientChromiumCaches,
+} from './startupGuard'
 
 const roots: string[] = []
 
@@ -56,7 +65,7 @@ describe('StartupGuard and transient cache self-healing', () => {
       fs.writeFileSync(path.join(dir, 'entry.bin'), 'corrupt-shader')
     }
     // User credentials, cookies, saved rooms, and local storage must never be touched.
-    for (const preserved of ['cookies', 'douyu', 'rooms', 'events', 'Local Storage']) {
+    for (const preserved of ['login-cookies', 'douyu', 'rooms', 'events', 'Local Storage']) {
       const dir = path.join(root, preserved)
       fs.mkdirSync(dir, { recursive: true })
       fs.writeFileSync(path.join(dir, 'keep.json'), '{"ok":true}')
@@ -77,7 +86,7 @@ describe('StartupGuard and transient cache self-healing', () => {
     for (const cache of TRANSIENT_CHROMIUM_CACHES) {
       expect(fs.existsSync(path.join(root, cache))).toBe(false)
     }
-    for (const preserved of ['cookies', 'douyu', 'rooms', 'events', 'Local Storage']) {
+    for (const preserved of ['login-cookies', 'douyu', 'rooms', 'events', 'Local Storage']) {
       expect(fs.readFileSync(path.join(root, preserved, 'keep.json'), 'utf8')).toBe('{"ok":true}')
     }
 
@@ -120,7 +129,7 @@ describe('StartupGuard and transient cache self-healing', () => {
     fs.mkdirSync(path.join(root, 'Code Cache'), { recursive: true })
     fs.writeFileSync(path.join(root, STARTUP_STATE_FILE), '\u0000\u0000{corrupt')
 
-    expect(purgeTransientChromiumCaches(root, ['GPUCache', 'cookies'])).toEqual([])
+    expect(purgeTransientChromiumCaches(root, ['GPUCache', 'login-cookies'])).toEqual([])
     expect(fs.readFileSync(path.join(outside, 'external.txt'), 'utf8')).toBe('protected')
 
     const guard = new StartupGuard(root)
@@ -130,5 +139,50 @@ describe('StartupGuard and transient cache self-healing', () => {
 
     const relaunched = new StartupGuard(root)
     expect(relaunched.beginBoot().disableHardwareAcceleration).toBe(true)
+  })
+
+  it.each([WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE, WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED])(
+    'records Windows startup breakpoint %s without persisting a sandbox override', exitCode => {
+      expect(isWindowsSandboxInitCrash({ platform: 'win32', reason: 'crashed', exitCode })).toBe(true)
+      expect(isWindowsSandboxInitCrash({ platform: 'linux', reason: 'crashed', exitCode })).toBe(false)
+      expect(isWindowsSandboxInitCrash({ platform: 'win32', reason: 'oom', exitCode })).toBe(false)
+      expect(isWindowsSandboxInitCrash({ platform: 'win32', reason: 'crashed', exitCode: -1 })).toBe(false)
+
+      const root = makeTempRoot()
+      const guard = new StartupGuard(root, { now: () => 1000 })
+      guard.beginBoot()
+      guard.markWindowCreated()
+      guard.recordRendererCrash()
+      const stateFile = path.join(root, STARTUP_STATE_FILE)
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+      expect(state).toMatchObject({ rendererCrashCount: 1, lastStage: 'window-created', disableHardwareAcceleration: false })
+      expect(state).not.toHaveProperty('disableSandboxFallback')
+      expect(state).not.toHaveProperty('sandboxFallbackAttempts')
+
+      const next = new StartupGuard(root, { now: () => 2000 })
+      expect(next.beginBoot()).toMatchObject({ disableHardwareAcceleration: false, state: { rendererCrashCount: 1 } })
+      expect(buildSafeRestartArgs(['Fy1Sync.exe', '--disable-gpu'])).toEqual(['--disable-gpu'])
+    },
+  )
+
+  it('drops sandbox fallback state from old launches and sandbox overrides from recovery arguments', () => {
+    const root = makeTempRoot()
+    const stateFile = path.join(root, STARTUP_STATE_FILE)
+    const guard = new StartupGuard(root, { now: () => 1000 })
+    guard.beginBoot()
+    guard.markCleanExit()
+    fs.writeFileSync(stateFile, JSON.stringify({ ...guard.snapshot(), disableSandboxFallback: true,
+      sandboxFallbackAttempts: 1, sandboxFallbackVersion: '0.6.1|44.0.0', sandboxFallbackArmedAt: 1000 }))
+
+    const recovered = new StartupGuard(root, { now: () => 2000 })
+    const { state } = recovered.beginBoot()
+    expect(JSON.parse(fs.readFileSync(stateFile, 'utf8'))).toEqual(state)
+    for (const key of ['disableSandboxFallback', 'sandboxFallbackAttempts', 'sandboxFallbackVersion', 'sandboxFallbackArmedAt']) {
+      expect(state).not.toHaveProperty(key)
+    }
+    recovered.prepareSafeRestart()
+    expect(recovered.snapshot()).toMatchObject({ disableHardwareAcceleration: true, lastStage: 'clean-exit' })
+    expect(recovered.snapshot()).not.toHaveProperty('disableSandboxFallback')
+    expect(buildSafeRestartArgs(['Fy1Sync.exe', '--no-sandbox', '--no-sandbox=true', '--foo=bar'])).toEqual(['--foo=bar'])
   })
 })

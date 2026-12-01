@@ -1,7 +1,9 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import type { IpcMain, IpcMainInvokeEvent, WebContents } from 'electron'
-import type { DesktopService } from '../server/api'
+import { createDesktopService, type DesktopService } from '../server/api'
+import { BilibiliMessageSender } from '../server/bilibili/messageSender'
+import type { ProxyConfig } from '../server/config'
 import { installIpcHandlers, trustedSender, type IpcHandlerOptions } from './ipc'
 import type { FeatureEvent } from './featureContracts'
 import { CONTENT_SECURITY_POLICY, allowsAppPermission, isAppDocument, isAppOrigin } from './security'
@@ -99,6 +101,99 @@ describe('app origin and document boundary', async () => {
     expect(f.service.invoke).not.toHaveBeenCalled()
     f.installed.dispose()
   })
+  it('enforces the shared main-window connected-room guard for sendPlatformMessage on Bilibili rooms', async () => {
+    const extra = windowFixture(2)
+    const resolveBilibiliRoom = vi.fn(async (room: string) => room === '6' ? '600001' : room)
+    const f = fixture({ extraContents: [extra], allowMethod: () => true, allowRoom: () => true, resolveBilibiliRoom })
+    const input = { room: 'bilibili:600001', expectedUid: '42001', text: '测试弹幕' }
+    expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ code: 'room-not-subscribed' })
+    expect(await f.call('invoke', 'sendPlatformMessage', { ...input, room: 'huya:123' })).toMatchObject({ code: 'invalid-arguments' })
+    await f.callFrom(extra, 'subscribe', 'bilibili:6', '1')
+    expect(await f.callFrom(extra, 'invoke', 'sendPlatformMessage', input)).toMatchObject({ code: 'room-not-subscribed' })
+    await f.call('subscribe', 'bilibili:6', '2')
+    expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ ok: true })
+    const context = vi.mocked(f.service.invoke).mock.calls[0]![2]!
+    expect(context.isCurrent?.()).toBe(true)
+    vi.spyOn(f.service.relay, 'stateOf').mockReturnValueOnce('reconnecting')
+    expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ code: 'room-not-subscribed' })
+    await f.call('subscribe', 'bilibili:600002', '3')
+    expect(context.isCurrent?.()).toBe(false)
+    expect(context.signal?.aborted).toBe(true)
+    expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ code: 'room-not-subscribed' })
+    await f.call('unsubscribe', '3')
+    expect(context.isCurrent?.()).toBe(false)
+    expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ ok: true })
+    const nextContext = vi.mocked(f.service.invoke).mock.calls.at(-1)![2]!
+    expect(nextContext.signal?.aborted).toBe(false)
+    f.contents.emit('destroyed')
+    expect(nextContext.signal?.aborted).toBe(true)
+    f.installed.dispose()
+  })
+
+  it.each([
+    ['proxy', 'switch'],
+    ['proxy', 'unsubscribe'],
+    ['DNS', 'switch'],
+    ['DNS', 'unsubscribe'],
+  ] as const)('never starts the Bilibili POST when %s lookup is pending on %s', async (stage, action) => {
+    let enterLookup!: () => void
+    let releaseLookup!: () => void
+    let releaseRoom!: (room: string) => void
+    const entered = new Promise<void>(resolve => { enterLookup = resolve })
+    const lookup = new Promise<void>(resolve => { releaseLookup = resolve })
+    const roomLookup = new Promise<string>(resolve => { releaseRoom = resolve })
+    const f = fixture({ resolveBilibiliRoom: async room => room === '600002' ? roomLookup : room })
+    const proxy: ProxyConfig = {
+      enabled: true, hosts: [], allowNonStandardPorts: false, maxRedirects: 0, requestTimeoutMs: 1000,
+    }
+    const post = vi.fn(() => Response.json({ code: 0, data: {} }))
+    const sender = new BilibiliMessageSender({
+      proxy,
+      cookieHeader: async () => 'SESSDATA=synthetic; DedeUserID=42001; bili_jct=synthetic-csrf',
+      network: () => ({ route: async url => {
+        if (stage === 'proxy' && url.endsWith('/msg/send')) {
+          enterLookup()
+          await lookup
+        }
+        return { kind: 'direct' }
+      } }),
+      resolve: async host => {
+        if (stage === 'DNS' && host === 'api.live.bilibili.com') {
+          enterLookup()
+          await lookup
+        }
+        return ['93.184.216.34']
+      },
+      fetchImpl: async (_url, init) => init?.method === 'POST' ? post()
+        : Response.json({ code: 0, data: { isLogin: true, mid: 42001 } }),
+    })
+    const desktop = createDesktopService({ proxy, bilibiliMessages: sender, dataDir: '', registerMedia: vi.fn() })
+    vi.mocked(f.service.invoke).mockImplementation(desktop.invoke)
+    try {
+      await f.call('subscribe', 'bilibili:600001', '1')
+      const send = f.call('invoke', 'sendPlatformMessage', { room: 'bilibili:600001', expectedUid: '42001', text: '测试弹幕' })
+      await entered
+      const transition = action === 'switch'
+        ? f.call('subscribe', 'bilibili:600002', '2')
+        : f.call('unsubscribe', '1')
+      expect(vi.mocked(f.service.invoke).mock.calls[0]![2]?.signal?.aborted).toBe(true)
+      await expect(send).resolves.toMatchObject({
+        ok: true, value: { status: 'failed', message: expect.stringContaining('未发送弹幕'), nextAllowedAt: null },
+      })
+      releaseRoom('600002')
+      await transition
+      releaseLookup()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(post).not.toHaveBeenCalled()
+    } finally {
+      releaseRoom('600002')
+      releaseLookup()
+      sender.dispose()
+      desktop.dispose()
+      f.installed.dispose()
+    }
+  })
+
   it('releases playback observations on main-frame navigation and registered-window destruction', () => {
     const released = vi.fn()
     const f = fixture({ onWindowReleased: released })
@@ -129,8 +224,68 @@ describe('app origin and document boundary', async () => {
     for (const raw of ['https://app/', 'app://evil/', 'app://app.evil/', 'app://app:80/', 'app://user@app/', 'file:///index.html', 'invalid']) expect(isAppOrigin(raw)).toBe(false)
   })
   it('permits only app document routes to receive IPC', async () => {
-    for (const raw of ['app://app/', 'app://app/index.html', 'app://app/pip', 'app://app/pip/']) expect(isAppDocument(raw)).toBe(true)
+    for (const raw of ['app://app/', 'app://app/index.html', 'app://app/pip', 'app://app/pip/', 'app://app/start', 'app://app/start/', 'app://app/player', 'app://app/player/']) expect(isAppDocument(raw)).toBe(true)
     for (const raw of ['app://app/admin', 'app://app/admin/', 'app://app/media/id', 'app://app/assets/app.js', 'app://app/api/health', 'https://example.com/']) expect(isAppDocument(raw)).toBe(false)
+  })
+  it('supports dual primary start/player windows while scoping workspace commands and task rooms to player', async () => {
+    const start = windowFixture(10, 'app://app/start')
+    const player = windowFixture(11, 'app://app/player')
+    const pip = windowFixture(12, 'app://app/pip')
+    const closeIdleRoom = vi.fn()
+    const f = fixture()
+    ;(f.service.relay as unknown as { closeIdleRoom: typeof closeIdleRoom }).closeIdleRoom = closeIdleRoom
+    f.installed.registerWindow(start, { role: 'start' })
+    f.installed.registerWindow(player, { role: 'player' })
+    f.installed.registerWindow(pip)
+
+    // Both start and player receive ordinary feature events; only player receives workspace-command.
+    f.emitFeatures({ topic: 'workspace', data: { mode: 'split' } })
+    expect(start.send).toHaveBeenCalledWith('stream-syncer:features', { topic: 'workspace', data: { mode: 'split' } })
+    expect(player.send).toHaveBeenCalledWith('stream-syncer:features', { topic: 'workspace', data: { mode: 'split' } })
+    expect(pip.send).not.toHaveBeenCalled()
+
+    vi.mocked(start.send).mockClear()
+    vi.mocked(player.send).mockClear()
+    f.emitFeatures({ topic: 'workspace-command', data: { id: '1', action: { kind: 'open-player' } } })
+    expect(player.send).toHaveBeenCalledWith('stream-syncer:features', { topic: 'workspace-command', data: { id: '1', action: { kind: 'open-player' } } })
+    expect(start.send).not.toHaveBeenCalled()
+
+    // Start Menu cannot invoke playback-owning methods or open/close danmaku subscriptions.
+    for (const method of ['resolve', 'switchQuality', 'stopBuffer', 'openStreamSession', 'openEnhancedPip', 'beginGifRecording', 'sendDouyinMessage', 'activateDouyuRoom']) {
+      expect(await f.callFrom(start, 'invoke', method, {})).toMatchObject({ ok: false, code: 'forbidden' })
+    }
+    expect(await f.callFrom(start, 'subscribe', 'douyin:100', '1')).toMatchObject({ ok: false, code: 'forbidden' })
+    expect(await f.callFrom(start, 'unsubscribe', '1')).toMatchObject({ ok: false, code: 'forbidden' })
+    expect(await f.callFrom(start, 'invoke', 'health', undefined)).toMatchObject({ ok: true })
+    expect(await f.callFrom(start, 'invoke', 'setCaptureEnabled', { enabled: true })).toMatchObject({ ok: true })
+
+    for (const method of [
+      'getCastState', 'scanCastDevices', 'startCast', 'pushCastDevice', 'reportCastAnchor', 'stopCast',
+      'getCastFirewallStatus', 'allowCastFirewall', 'removeCastFirewall',
+      'peerSyncConnect', 'peerSyncDisconnect', 'peerSyncSend', 'peerSyncStatus', 'getBilibiliEmoteCatalog',
+    ]) {
+      expect(await f.callFrom(start, 'invoke', method, undefined)).toMatchObject({ ok: false, code: 'forbidden' })
+      expect(await f.callFrom(player, 'invoke', method, undefined)).toMatchObject({ ok: true })
+    }
+    for (const method of ['reorderSavedRooms', 'setSavedRoomNotify', 'setSavedRoomsPanelOpen']) {
+      expect(await f.callFrom(start, 'invoke', method, undefined)).toMatchObject({ ok: true })
+      expect(await f.callFrom(player, 'invoke', method, undefined)).toMatchObject({ ok: true })
+    }
+    for (const owner of [start, player]) {
+      expect(await f.callFrom(owner, 'invoke', 'setNetworkPreferences', { patch: { domesticRouting: 'direct' } })).toMatchObject({ ok: true })
+    }
+
+    // Renderer crash/exit immediately clears subscriptions and closes idle rooms.
+    await f.callFrom(player, 'subscribe', '288016', '2')
+    player.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+    expect(closeIdleRoom).toHaveBeenCalledWith('288016')
+    closeIdleRoom.mockClear()
+
+    // Destroying the player window immediately closes idle rooms on its subscriptions.
+    await f.callFrom(player, 'subscribe', '6979222', '3')
+    player.emit('destroyed')
+    expect(closeIdleRoom).toHaveBeenCalledWith('6979222')
+    f.installed.dispose()
   })
   it('uses a CSP without remote scripts, frames, JS eval or wildcard sources', async () => {
     expect(CONTENT_SECURITY_POLICY).toContain("default-src 'none'")

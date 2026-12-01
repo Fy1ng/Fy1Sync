@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apiClient } from '../app/apiClient'
 import { Session } from '../app/session'
@@ -6,7 +6,7 @@ import { SessionProvider } from '../app/SessionContext'
 import { primeMediaElement } from '../test/setup'
 import { Intake } from './Intake'
 import { SourceChip } from './SourceChip'
-import { resetSavedRooms, type SavedRoom } from './savedRooms'
+import { reorderSavedRooms, resetSavedRooms, type SavedRoom } from './savedRooms'
 import { SourceLoaderProvider, useSourceLoader } from './sources'
 
 let session: Session
@@ -140,6 +140,36 @@ describe('source attachment and intake drafts', () => {
     expect(resolve.mock.calls[1]?.slice(0, 3)).toEqual(['https://www.huya.com/12345', 'huya', 'official'])
   })
 
+  it('loads a bare YouTube video ID from the quick favorites list as its watch URL and highlights only the active stage', async () => {
+    const channelId = 'UC1234567890123456789012'
+    const channelUrl = `https://www.youtube.com/channel/${channelId}/live`
+    const stageA: SavedRoom = {
+      id: 'yt-a', role: 'official', platform: 'youtube', input: 'https://youtu.be/StageA12345', label: 'A 舞台', savedAt: 2,
+      metadata: { roomId: channelId, url: channelUrl, nickname: 'PGL', title: 'PGL Stream A', avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 2 },
+    }
+    const stageB: SavedRoom = {
+      id: 'yt-b', role: 'official', platform: 'youtube', input: 'StageB67890', label: 'B 舞台', savedAt: 1,
+      metadata: { roomId: channelId, url: channelUrl, nickname: 'PGL', title: 'PGL Stream B', avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 1 },
+    }
+    vi.spyOn(apiClient, 'feature').mockImplementation(async (method) => ({ ok: true, value: method === 'listSavedRooms' ? [stageA, stageB] : {} }) as never)
+    const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: false, code: 'test', message: '载入失败' })
+    await act(async () => {
+      await session.loadSource('official', { kind: 'progressive', url: direct, input: 'https://www.youtube.com/watch?v=StageA12345', label: 'YouTube 直播', loop: false, viaProxy: true, platform: 'youtube' })
+      primeMediaElement(session.engine.element('official'))
+    })
+    mount(<SourceChip role="official" />)
+    fireEvent.click(screen.getByRole('button', { name: /^画面：/ }))
+    const btnA = await screen.findByRole('button', { name: /PGL Stream A/ })
+    const btnB = screen.getByRole('button', { name: /PGL Stream B/ })
+    expect(btnA).toHaveAttribute('aria-current', 'true')
+    expect(btnA).toBeDisabled()
+    expect(btnB).not.toHaveAttribute('aria-current')
+    expect(btnB).not.toBeDisabled()
+    fireEvent.click(btnB)
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1))
+    expect(resolve.mock.calls[0]?.slice(0, 3)).toEqual(['https://www.youtube.com/watch?v=StageB67890', 'youtube', 'official'])
+  })
+
   it.each(['draft', 'loading'] as const)('does not close for a first frame with the other side %s', async mode => {
     const close = vi.fn()
     const { resolve, fail } = deferResolveFailure()
@@ -173,5 +203,35 @@ describe('source attachment and intake drafts', () => {
     expect(container.querySelector('input[type="file"]')).toBeNull()
     expect(screen.queryByText('本地文件')).toBeNull()
     expect(screen.queryByText(/支持将视频文件拖入窗口|已拖入/)).toBeNull()
+  })
+
+  it('displays SavedList in persisted custom order and updates immediately after reordering', async () => {
+    const first: SavedRoom = { id: 'o1', role: 'official', platform: 'douyu', input: '100', label: '画面收藏一', savedAt: 100 }
+    const comment: SavedRoom = { id: 'c1', role: 'commentary', platform: 'bilibili', input: '200', label: '解说收藏一', savedAt: 200 }
+    const second: SavedRoom = { id: 'o2', role: 'official', platform: 'huya', input: '300', label: '画面收藏二', savedAt: 300 }
+    let current = [first, comment, second]
+    vi.spyOn(apiClient, 'feature').mockImplementation(async (method, args) => {
+      if (method === 'listSavedRooms') return { ok: true, value: structuredClone(current) } as never
+      if (method === 'reorderSavedRooms') {
+        const { ids } = args as { ids: string[] }
+        const byId = new Map(current.map(room => [room.id, room]))
+        current = ids.map(id => byId.get(id)!).filter(Boolean)
+        return { ok: true, value: structuredClone(current) } as never
+      }
+      return { ok: true, value: {} } as never
+    })
+
+    mount(<SourceChip role="official" />)
+    fireEvent.click(screen.getByRole('button', { name: '画面：未载入' }))
+    const list = await screen.findByRole('list', { name: '画面收藏列表' })
+    const names = () => within(list).getAllByRole('button').map(button => button.textContent)
+    expect(names().map(text => text?.includes('画面收藏一'))).toEqual([true, false])
+    expect(names().map(text => text?.includes('画面收藏二'))).toEqual([false, true])
+
+    await act(async () => {
+      expect(await reorderSavedRooms(['o2', 'c1', 'o1'])).toBeNull()
+    })
+    expect(names().map(text => text?.includes('画面收藏二'))).toEqual([true, false])
+    expect(names().map(text => text?.includes('画面收藏一'))).toEqual([false, true])
   })
 })

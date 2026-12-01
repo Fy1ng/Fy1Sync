@@ -117,6 +117,16 @@ describe('Bilibili lottery card and lifecycle hook', () => {
     expect(onReminder).not.toHaveBeenCalled()
     expect(onSnapshot).toHaveBeenCalledTimes(1)
   })
+  it('ignores slot-scoped invalidation events belonging to the other playback slot', async () => {
+    render(<BilibiliLotteryCard client={client} slot="commentary" input="21452505" />)
+    await screen.findByText('<测试奖品原文>，3 份')
+    invoke.mockClear()
+    act(() => listeners.forEach(listener => listener({ topic: 'bilibili-lottery-invalidated', data: { slot: 'official' } })))
+    expect(invoke).not.toHaveBeenCalledWith('stopBilibiliLottery', expect.anything())
+    expect(screen.getByText('<测试奖品原文>，3 份')).toBeInTheDocument()
+    act(() => listeners.forEach(listener => listener({ topic: 'bilibili-lottery-invalidated', data: { slot: 'commentary' } })))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('stopBilibiliLottery', expect.objectContaining({ slot: 'commentary' })))
+  })
   it('refreshes on reconnect and displays unsupported transports explicitly', async () => {
     const view = render(<BilibiliLotteryCards sources={[source()]} client={client} />)
     await screen.findByText('<测试奖品原文>，3 份')

@@ -9,6 +9,7 @@ import { ChromeLoginDriver, LoginManager } from './login'
 import type { BrowserLoginDriver } from './login'
 import type { BrowserCookie } from './cookies'
 import { CookieStore } from './cookies'
+import { LOGIN_COOKIES_DIR } from './privateStorage'
 import type { EmbeddedLoginDriver, EmbeddedLoginRequest } from './embeddedLoginContracts'
 
 let root: string
@@ -206,7 +207,7 @@ describe('LoginManager', () => {
     const driver = { login: vi.fn<BrowserLoginDriver['login']>().mockResolvedValueOnce(cookies).mockResolvedValueOnce(missing) }
     const { manager } = fixture(driver)
     await manager.login('youtube')
-    const target = path.join(root, 'cookies', 'youtube.txt')
+    const target = path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt')
     const previous = fs.readFileSync(target)
     await expect(manager.login('youtube')).rejects.toMatchObject({ code: 'login-incomplete', message: expect.stringContaining('登录未完成') })
     expect(fs.readFileSync(target)).toEqual(previous)
@@ -217,7 +218,7 @@ describe('LoginManager', () => {
   it('does not create an empty cookie file after an incomplete first login', async () => {
     const { manager } = fixture({ login: async () => [] })
     await expect(manager.login('douyu')).rejects.toMatchObject({ code: 'login-incomplete' })
-    expect(fs.existsSync(path.join(root, 'cookies', 'douyu.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'douyu.txt'))).toBe(false)
     await manager.dispose()
   })
 
@@ -324,7 +325,7 @@ describe('LoginManager', () => {
     release()
     await rejected
     expect(consumer).not.toHaveBeenCalled()
-    expect(fs.readdirSync(path.join(root, 'cookies'))).toEqual(['youtube.txt'])
+    expect(fs.readdirSync(path.join(root, LOGIN_COOKIES_DIR))).toEqual(['youtube.txt'])
   })
 })
 
@@ -421,7 +422,7 @@ describe('embedded platform LoginManager', () => {
 
   it.each(['douyu', 'bilibili', 'huya'] as const)('keeps previous %s credentials on incomplete or failed embedded authentication', async platform => {
     new CookieStore(root).write(platform, auth(platform, 'old-ticket'))
-    const file = path.join(root, 'cookies', `${platform}.txt`)
+    const file = path.join(root, LOGIN_COOKIES_DIR, `${platform}.txt`)
     const previous = fs.readFileSync(file)
     const embeddedDriver = { login: vi.fn<EmbeddedLoginDriver['login']>().mockResolvedValueOnce(auth(platform).slice(0, 1))
       .mockRejectedValueOnce(new Error('private-cookie=secret-value')) }
@@ -447,7 +448,7 @@ describe('embedded platform LoginManager', () => {
     finish(auth(platform))
     await logout
     await rejected
-    expect(fs.existsSync(path.join(root, 'cookies', `${platform}.txt`))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, `${platform}.txt`))).toBe(false)
     await manager.dispose()
   })
 
@@ -859,12 +860,21 @@ describe('nickname and avatar of in-app logins', () => {
     await manager.dispose()
   })
 
-  it('keeps the identity that a browser import verified', async () => {
+  it('keeps verified import identities and rejects malformed identity fields before replacing cookies', async () => {
     const identify = vi.fn(async () => ({ username: '不应覆盖' }))
     const { manager } = identified(identify)
     await manager.importCookies('bilibili', ticket('bilibili'), { username: '导入的昵称', uid: '42' })
     expect((await manager.loginStatus()).bilibili.nickname).toBe('导入的昵称')
     expect(identify).not.toHaveBeenCalled()
+
+    await manager.importCookies('huya', ticket('huya', 'original-ticket'), { username: '原账号' })
+    await expect(manager.importCookies('huya', ticket('huya', 'replacement-ticket'), {
+      username: '新账号',
+      uid: 'bad:uid/with-colon',
+      avatar: 'https://example.invalid/not-a-data-png.png',
+    })).rejects.toMatchObject({ code: 'cookie-storage-failed' })
+    expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, nickname: '原账号' })
+    expect(await manager.cookieHeader('huya')).toContain('original-ticket')
     await manager.dispose()
   })
 })

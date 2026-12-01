@@ -1,6 +1,7 @@
 /** Account-scoped, bounded HTTP access. Only the renewal service sees private reads. */
 import { isIP } from 'node:net'
 import { hostAllowed } from '../config'
+import { isProxyConnectFailure } from '../proxyDispatcher'
 import { dnsResolver, safeFetch } from '../safeFetch'
 import { validDouyuRoom } from '../platforms/douyuRoom'
 import type { DouyuActionDependencies } from './actions'
@@ -216,7 +217,7 @@ export class DouyuBackpackGateway {
           body: new URLSearchParams({ propId: target.propId, propCount: String(target.quantity), roomId: target.room, bizExt: '{"yzxq":{}}' }).toString(),
         }
         const credentials = await this.credentials(httpTarget, active)
-        const response = await this.request(httpTarget, credentials, active, () => { dispatched = true })
+        const response = await this.request(httpTarget, credentials, active, () => { dispatched = true }, () => { dispatched = false })
         const payload = parseJson(await this.readText(response, active))
         await this.confirm(httpTarget, credentials, active)
         return donationReceipt(payload, target, expectedPropType)
@@ -273,15 +274,17 @@ export class DouyuBackpackGateway {
     return addresses
   }
 
-  protected async request(target: HttpTarget, credentials: Credentials, signal: AbortSignal, dispatch?: () => void): Promise<Response> {
+  protected async request(target: HttpTarget, credentials: Credentials, signal: AbortSignal, dispatch?: () => void, rollback?: () => void): Promise<Response> {
     const expectedUrl = new URL(target.url)
     if (expectedUrl.origin !== ORIGIN || expectedUrl.protocol !== 'https:' || expectedUrl.username || expectedUrl.password || expectedUrl.port || expectedUrl.hash) throw new DouyuRenewalGatewayError('unavailable')
     assertActive(signal)
+    const network = typeof this.deps.network === 'function' ? this.deps.network() : this.deps.network
     const { response } = await safeFetch(target.url, {
       ...this.deps.proxy, hosts: [HOST], maxRedirects: 0,
       allowNonStandardPorts: false,
     }, {
       method: target.method, body: target.body, signal,
+      ...(network ? { network } : {}),
       resolve: host => this.resolve(host, signal),
       fetchImpl: async (url, init) => {
         // Read requests use one snapshot; account lifetime signals invalidate their result.
@@ -308,7 +311,13 @@ export class DouyuBackpackGateway {
           if (signal.aborted) { cancelBody(result); throw cancelled() }
           return result
         })
-        const result = target.method === 'POST' ? await operation : await abortable(operation, signal)
+        let result: Response
+        try {
+          result = target.method === 'POST' ? await operation : await abortable(operation, signal)
+        } catch (error) {
+          if (isProxyConnectFailure(error)) rollback?.()
+          throw error
+        }
         let correctUrl = !result.url
         try { if (result.url) correctUrl = new URL(result.url).href === expectedUrl.href } catch { /* Refuse malformed final URLs. */ }
         if (result.redirected || !correctUrl) { cancelBody(result); throw new DouyuRenewalGatewayError('unavailable') }

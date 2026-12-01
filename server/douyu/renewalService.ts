@@ -319,9 +319,11 @@ export class DouyuRenewalService {
         output.message = '本次请求可能已提交，尚未取得可核对结果'
         const receipt = await this.deps.gateway.donate({ accountId: plan.public.accountId, expectedUid: plan.uid,
           room: row.room, propId: item.id, quantity: row.gift.quantity }, signal)
-        this.ensureCurrent(plan, signal)
+        // Record the concrete gateway receipt before rechecking plan expiry or room scope so a proven
+        // not-submitted or receipt-received outcome is never masked as unknown.
         output.status = receipt.status
         output.message = receipt.message
+        this.ensureCurrent(plan, signal)
         if (receipt.status !== 'receipt-received') return this.result(execution, 'waiting-user', '赠送结果需要核对，余下房间已停止。不会自动重送。',
           receipt.status === 'unknown' ? 'unconfirmed' : 'unavailable')
         const after = await this.deps.gateway.readBackpack(plan.public.accountId, row.room, signal)

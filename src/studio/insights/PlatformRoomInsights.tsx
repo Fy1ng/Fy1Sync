@@ -4,51 +4,9 @@ import { useSessionSnapshot } from '../../app/SessionContext'
 import { buildYouTubeWatchEvidence } from '../../core/youtubeWatchEvidence'
 import { createTwitchProgressSnapshot } from '../../core/twitchProgress'
 import { SOURCE_ROLES, type SourceRole } from '../../core/types'
-import type { BilibiliEmoteCatalog } from '../../../server/platforms/bilibiliEmotes'
 import type { BilibiliRoomSnapshot, BilibiliWatchEvidenceStatus } from '../../../server/platforms/bilibiliRoomInsights'
-import { BilibiliMessage } from '../BilibiliMessage'
 import { HuyaRoomWatchStatus } from '../HuyaOnTvCard'
 import { BilibiliRoomInsights } from './BilibiliRoomInsights'
-
-export function BilibiliEmoteDirectory({ room }: { room: string }) {
-  const [open, setOpen] = useState(false)
-  const [catalog, setCatalog] = useState<BilibiliEmoteCatalog | null>(null)
-  const [problem, setProblem] = useState('')
-  const [generation, setGeneration] = useState(0)
-  useEffect(() => apiClient.subscribeFeatures(event => {
-    if (event.topic === 'bilibili-lottery-invalidated') {
-      setCatalog(null)
-      setGeneration(previous => previous + 1)
-    }
-  }), [])
-  useEffect(() => {
-    if (!open) return
-    let active = true
-    setCatalog(null)
-    setProblem('')
-    void apiClient.feature('getBilibiliEmoteCatalog', { room }).then(result => {
-      if (!active) return
-      if (result.ok && `bilibili:${result.value.room}` === room) setCatalog(result.value)
-      else setProblem(!result.ok && result.code === 'login-required' ? '请先登录哔哩哔哩' : '哔哩哔哩表情目录暂不可用')
-    })
-    return () => { active = false }
-  }, [room, open, generation])
-  return <details className="bilibili-lottery-card" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>哔哩哔哩表情目录</summary>
-    <div className="bilibili-lottery-content">
-      {catalog ? <>
-        {catalog.packages.length === 0 && <p>官方未返回表情包</p>}
-        {catalog.packages.map((group, index) => <details key={`${group.name}:${index}`}>
-          <summary>{group.name}</summary>
-          <ul>{group.emotes.map((emote, index) => <li key={`${emote.id ?? emote.text}:${index}`}>
-            <BilibiliMessage text={emote.text} emotes={[{ text: emote.text, url: emote.url }]} />
-            {emote.requiredMedalLevel !== undefined && ` 粉丝勋章条件 ${emote.requiredMedalLevel} 级`}
-          </li>)}</ul>
-        </details>)}
-      </> : <p role="status">{problem || '正在读取表情目录'}</p>}
-    </div>
-  </details>
-}
 
 function BilibiliInsights({ room }: { room: string }) {
   const [data, setData] = useState<BilibiliRoomSnapshot | null>(null)

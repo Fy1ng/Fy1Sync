@@ -81,10 +81,11 @@ export function popoverTrigger(id: string, open: boolean, toggle: () => void): {
   return NATIVE_POPOVER ? { popoverTarget: id, 'aria-expanded': open } : { onClick: toggle, 'aria-expanded': open }
 }
 
-export function Switch({ checked, onChange, label, disabled = false, detail }: {
+export function Switch({ checked, onChange, label, ariaLabel, disabled = false, detail }: {
   checked: boolean
   onChange: (checked: boolean) => void
   label: string
+  ariaLabel?: string
   disabled?: boolean
   detail?: string
 }): React.ReactNode {
@@ -94,7 +95,7 @@ export function Switch({ checked, onChange, label, disabled = false, detail }: {
         {label}
         {detail && <small>{detail}</small>}
       </span>
-      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
+      <input type="checkbox" role="switch" aria-label={ariaLabel} checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
       <span className="switch-track" aria-hidden="true" />
     </label>
   )
@@ -360,6 +361,7 @@ const PATHS = {
   back: <path d="m14.5 6-6 6 6 6" />,
   forward: <path d="m9.5 6 6 6-6 6" />,
   pip: <><rect x="3.5" y="5" width="17" height="14" rx="1.5" /><rect x="12" y="11.5" width="6.5" height="5" rx="0.8" fill="currentColor" stroke="none" /></>,
+  cast: <><path d="M3.5 9V6.5A1.5 1.5 0 0 1 5 5h14a1.5 1.5 0 0 1 1.5 1.5v11A1.5 1.5 0 0 1 19 19h-4.5" /><path d="M3.5 18.5a.6.6 0 1 1 0 .01M3.5 15a4 4 0 0 1 4 4M3.5 11.5A7.5 7.5 0 0 1 11 19" /></>,
   camera: <><path d="M4.5 8h3l1.5-2.5h6L16.5 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z" /><circle cx="12" cy="13.2" r="3.3" /></>,
   record: <><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3.6" fill="currentColor" stroke="none" /></>,
   plus: <path d="M12 5v14M5 12h14" />,
@@ -370,11 +372,17 @@ const PATHS = {
   volume: <path d="M4.5 9.5h3l4.5-4v13l-4.5-4h-3ZM15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" />,
   mute: <path d="M4.5 9.5h3l4.5-4v13l-4.5-4h-3ZM16 9.5l5 5m0-5-5 5" />,
   user: <><circle cx="12" cy="8.5" r="3.5" /><path d="M5 19.5c1-3.5 3.7-5 7-5s6 1.5 7 5" /></>,
+  users: <><circle cx="9.2" cy="8.8" r="3.1" /><path d="M3.5 19c.8-3 3-4.3 5.7-4.3s4.9 1.3 5.7 4.3" /><circle cx="16.4" cy="9.6" r="2.4" /><path d="M16.2 14.5c2.1.2 3.8 1.4 4.3 4.1" /></>,
   // A toothed cog: the teeth are what read as 设置, so they are solid, not spokes.
   gear: <><path strokeLinejoin="round" d="M18.31 10.05 20.48 10.55 20.48 13.45 18.31 13.95 17.84 15.08 19.02 16.96 16.96 19.02 15.08 17.84 13.95 18.31 13.45 20.48 10.55 20.48 10.05 18.31 8.92 17.84 7.04 19.02 4.98 16.96 6.16 15.08 5.69 13.95 3.52 13.45 3.52 10.55 5.69 10.05 6.16 8.92 4.98 7.04 7.04 4.98 8.92 6.16 10.05 5.69 10.55 3.52 13.45 3.52 13.95 5.69 15.08 6.16 16.96 4.98 19.02 7.04 17.84 8.92Z" /><circle cx="12" cy="12" r="2.6" /></>,
   // Lucide `corner-down-left` (ISC): the key the field submits with.
   enter: <path d="M20 4v7a4 4 0 0 1-4 4H4M9 10l-5 5 5 5" />,
   trophy: <path d="M8 4.5h8v4.2a4 4 0 0 1-8 0V4.5ZM8 6H4.8a3 3 0 0 0 3.3 4M16 6h3.2a3 3 0 0 1-3.3 4M12 12.7V16M8.5 19.5h7M10 16h4v3.5h-4Z" />,
+  smile: <><circle cx="12" cy="12" r="8.5" /><path d="M8.8 14.4a4.2 4.2 0 0 0 6.4 0" /><circle cx="9.2" cy="10" r="1" fill="currentColor" stroke="none" /><circle cx="14.8" cy="10" r="1" fill="currentColor" stroke="none" /></>,
+  grip: <><circle cx="9" cy="6.5" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="6.5" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="17.5" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="17.5" r="1.2" fill="currentColor" stroke="none" /></>,
+  arrowUp: <path d="m7.5 14 4.5-4.5 4.5 4.5" />,
+  arrowDown: <path d="m7.5 10 4.5 4.5 4.5-4.5" />,
+  home: <><path d="M4.5 10.5 12 4.5l7.5 6" /><path d="M6.5 9.5v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-9" /><path d="M10 19.5v-5.5h4v5.5" /></>,
 } as const
 
 export type IconName = keyof typeof PATHS

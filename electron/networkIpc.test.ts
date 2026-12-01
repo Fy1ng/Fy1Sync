@@ -1,4 +1,6 @@
 import path from 'node:path'
+import os from 'node:os'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { IpcMain, IpcMainInvokeEvent, WebContents } from 'electron'
@@ -7,7 +9,7 @@ import type { DouyuAccountsSnapshot } from '../server/douyu/types'
 import type { DouyuAccountManager } from './douyuAccounts'
 import { installIpcHandlers, type IpcHandlerOptions } from './ipc'
 import type { DesktopMethod, StreamSyncerBridge } from './contracts'
-import type { NetworkPreferenceState } from './networkPreferences'
+import { NetworkPreferences, type NetworkPreferencePatch, type NetworkPreferenceState, type NetworkPreferencesService } from './networkPreferences'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 
 const electron = vi.hoisted(() => ({
@@ -23,9 +25,10 @@ const snapshot: DouyuAccountsSnapshot = { revision: 7, activeAccountId: 'default
 ] }
 const preferences: NetworkPreferenceState = { domesticRouting: 'direct', systemProxy: { type: 'PAC' } }
 
-function serviceFixture(available = true) {
+function serviceFixture(available = true, store?: NetworkPreferencesService) {
   const get = vi.fn(async () => structuredClone(preferences))
   const set = vi.fn(async (domesticRouting: 'direct' | 'system') => ({ ...structuredClone(preferences), domesticRouting }))
+  const patch = vi.fn(async (_changes: NetworkPreferencePatch) => structuredClone(preferences))
   let accountListener: ((state: DouyuAccountsSnapshot) => void) | undefined
   const releaseAccounts = vi.fn()
   const accounts = {
@@ -38,18 +41,18 @@ function serviceFixture(available = true) {
     proxy: { enabled: true, hosts: [], allowNonStandardPorts: false, maxRedirects: 0, requestTimeoutMs: 100 },
     registerMedia: () => { throw new Error('Network access is forbidden in this fixture') },
     fetchImpl: vi.fn(async () => { throw new Error('Network access is forbidden in this fixture') }) as unknown as typeof fetch,
-    relay, douyuAccounts: accounts, networkPreferences: available ? { get, set } : undefined,
+    relay, douyuAccounts: accounts, networkPreferences: available ? store ?? { get, set, patch } : undefined,
     resolveDouyuRoom: vi.fn(async () => ({ ok: false as const, failure: { code: 'upstream-error' as const, message: '离线测试' } })),
   })
   cleanups.push(() => service.dispose())
-  return { service, get, set, accounts, releaseAccounts, emit: (state: DouyuAccountsSnapshot) => accountListener?.(state) }
+  return { service, get, set, patch, accounts, releaseAccounts, emit: (state: DouyuAccountsSnapshot) => accountListener?.(state) }
 }
 
 function contents(id = 1): WebContents {
   return Object.assign(new EventEmitter(), { id, mainFrame: { url: 'app://app/' }, isDestroyed: () => false, send: vi.fn() }) as unknown as WebContents
 }
-function ipcFixture(options: IpcHandlerOptions = {}) {
-  const f = serviceFixture()
+function ipcFixture(options: IpcHandlerOptions = {}, store?: NetworkPreferencesService) {
+  const f = serviceFixture(true, store)
   const main = contents()
   const handlers = new Map<string, (...args: any[]) => any>()
   const ipc = { handle: (name: string, fn: (...args: any[]) => any) => handlers.set(name, fn), removeHandler: (name: string) => handlers.delete(name) } as unknown as IpcMain
@@ -117,6 +120,35 @@ describe('network and account IPC authority', () => {
     await expect(f.invoke(f.main, 'setNetworkPreferences', { domesticRouting: 'direct' }, { url: 'app://app/' } as typeof f.main.mainFrame))
       .resolves.toMatchObject({ code: 'forbidden' })
     expect(f.set).toHaveBeenCalledExactlyOnceWith('system')
+  })
+
+  it('persists concurrent Start and Player patches and notifies only the other primary window after each save', async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'network-ipc-'))
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
+    const restricted = contents(3)
+    const f = ipcFixture({ extraContents: [restricted], allowEvent: () => true }, new NetworkPreferences(directory))
+    const start = contents(2)
+    f.installed.registerWindow(start, { role: 'start' })
+    const before = await f.invoke(start, 'getNetworkPreferences', undefined)
+    expect(await f.invoke(f.main, 'getNetworkPreferences', undefined)).toEqual(before)
+    const rule = { origin: 'https://media.invalid', headers: { Referer: 'fixture' }, verifyTls: true, verifyProxyTls: true }
+    const [startSave, playerSave] = await Promise.all([
+      f.invoke(start, 'setNetworkPreferences', { patch: { domesticRouting: 'system', media: { routing: 'direct' } } }),
+      f.invoke(f.main, 'setNetworkPreferences', { patch: { sourceRules: { upsert: [rule], remove: [] } } }),
+    ])
+    expect(startSave).toMatchObject({ ok: true })
+    const combined = { domesticRouting: 'system', media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', sourceRules: [rule] } }
+    expect(playerSave).toMatchObject({ ok: true, value: combined })
+    expect(await new NetworkPreferences(directory).get()).toMatchObject(combined)
+    const event = { topic: 'network-preferences-changed', data: null }
+    expect(start.send).toHaveBeenCalledExactlyOnceWith('stream-syncer:features', event)
+    expect(f.main.send).toHaveBeenCalledExactlyOnceWith('stream-syncer:features', event)
+    expect(restricted.send).not.toHaveBeenCalled()
+
+    await expect(f.invoke(start, 'setNetworkPreferences', { patch: { media: { routing: 'custom' } } }))
+      .resolves.toMatchObject({ code: 'invalid-arguments' })
+    expect(f.main.send).toHaveBeenCalledOnce()
+    expect(await new NetworkPreferences(directory).get()).toMatchObject(combined)
   })
 
   it('relays account revision snapshots from the service and releases them on disposal', async () => {

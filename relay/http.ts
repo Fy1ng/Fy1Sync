@@ -1,14 +1,18 @@
 import { createHash } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { gzipSync } from 'node:zlib'
-import { LOGO_KEY, readTeamLogo } from '../server/esports/teamLogos'
+import { LOGO_KEY, readTeamLogoAsync, type Logo } from '../server/esports/teamLogos'
 import type { RelaySchedule } from '../server/esports/relayProtocol'
 
 export const RELAY_MAX_URL_BYTES = 2_048
 export const RELAY_MAX_HEADER_BYTES = 8_192
 export const RELAY_HEALTH_MAX_AGE_MS = 30 * 60_000
+const MAX_LOGO_CACHE_ENTRIES = 256
+const MAX_LOGO_CACHE_BYTES = 32 * 1_048_576
+const LOGO_CACHE_TTL_MS = 10_000
 
 interface Representation { body: Buffer; etag: string }
+interface CachedLogo { logo: Logo; etag: string; cachedAt: number }
 const represent = (body: Buffer): Representation => ({ body, etag: '"' + createHash('sha256').update(body).digest('hex') + '"' })
 
 function acceptsGzip(value: string | undefined): boolean {
@@ -32,12 +36,84 @@ export class RelayHttp {
   private identity: Representation | null = null
   private compressed: Representation | null = null
   private cooldownUntil: number | null = null
+  private readonly logoCache = new Map<string, CachedLogo>()
+  private logoCacheBytes = 0
   readonly server = createServer({ maxHeaderSize: RELAY_MAX_HEADER_BYTES, headersTimeout: 10_000,
     requestTimeout: 15_000, keepAliveTimeout: 5_000, connectionsCheckingInterval: 1_000 }, (request, response) => this.handle(request, response))
 
   constructor(private readonly dataDir: string, private readonly now: () => number = Date.now) {
     this.server.maxHeadersCount = 64
     this.server.setTimeout(15_000, socket => socket.destroy())
+  }
+
+  invalidateLogos(): void {
+    this.logoCache.clear()
+    this.logoCacheBytes = 0
+  }
+
+  private cacheLogo(key: string, logo: Logo, now: number): CachedLogo {
+    const previous = this.logoCache.get(key)
+    if (previous) {
+      this.logoCacheBytes -= previous.logo.bytes.length
+      this.logoCache.delete(key)
+    }
+    const entry: CachedLogo = { logo, etag: `"${logo.sha256}"`, cachedAt: now }
+    while (this.logoCache.size > 0 && (this.logoCache.size >= MAX_LOGO_CACHE_ENTRIES || this.logoCacheBytes + logo.bytes.length > MAX_LOGO_CACHE_BYTES)) {
+      const oldestKey = this.logoCache.keys().next().value
+      if (oldestKey === undefined) break
+      const oldest = this.logoCache.get(oldestKey)!
+      this.logoCacheBytes -= oldest.logo.bytes.length
+      this.logoCache.delete(oldestKey)
+    }
+    if (logo.bytes.length <= MAX_LOGO_CACHE_BYTES) {
+      this.logoCache.set(key, entry)
+      this.logoCacheBytes += logo.bytes.length
+    }
+    return entry
+  }
+
+  private async handleLogo(url: URL, request: IncomingMessage, response: ServerResponse, head: boolean): Promise<void> {
+    try {
+      const key = url.pathname.slice('/v1/cs2/logos/'.length)
+      const versions = url.searchParams.getAll('v')
+      if (!LOGO_KEY.test(key) || versions.length > 1 || (versions.length === 1 && !/^[a-f\d]{64}$/i.test(versions[0]!))) {
+        json(response, 404, { error: 'not-found' }, head)
+        return
+      }
+      const requestedVersion = versions.length === 1 ? versions[0]!.toLowerCase() : null
+      const now = this.now()
+      let entry = this.logoCache.get(key)
+      const fresh = entry !== undefined && (requestedVersion ? entry.logo.sha256 === requestedVersion : now - entry.cachedAt < LOGO_CACHE_TTL_MS)
+      if (fresh && entry) {
+        this.logoCache.delete(key)
+        this.logoCache.set(key, entry)
+      } else {
+        const logo = await readTeamLogoAsync(this.dataDir, key)
+        if (response.destroyed || response.writableEnded) return
+        if (!logo) {
+          if (entry) {
+            this.logoCacheBytes -= entry.logo.bytes.length
+            this.logoCache.delete(key)
+          }
+          json(response, 404, { error: 'not-found' }, head)
+          return
+        }
+        entry = this.cacheLogo(key, logo, now)
+      }
+      if (requestedVersion && requestedVersion !== entry.logo.sha256) {
+        json(response, 404, { error: 'not-found' }, head)
+        return
+      }
+      response.setHeader('ETag', entry.etag)
+      response.setHeader('Cache-Control', versions.length ? 'public, max-age=604800, immutable' : 'no-cache')
+      const matches = request.headers['if-none-match']?.split(',').some(value =>
+        value.trim() === '*' || value.trim().replace(/^W\//, '') === entry.etag)
+      if (matches) { response.writeHead(304); response.end(); return }
+      response.writeHead(200, { 'Content-Type': entry.logo.type, 'Content-Length': entry.logo.bytes.length })
+      response.end(head ? undefined : entry.logo.bytes)
+    } catch {
+      if (!response.headersSent && !response.destroyed) json(response, 500, { error: 'internal-error' }, head)
+    }
   }
 
   update(schedule: RelaySchedule | null, cooldownUntil: number | null): void {
@@ -96,17 +172,7 @@ export class RelayHttp {
       return
     }
     if (url.pathname.startsWith('/v1/cs2/logos/')) {
-      const key = url.pathname.slice('/v1/cs2/logos/'.length)
-      const logo = LOGO_KEY.test(key) ? readTeamLogo(this.dataDir, key) : null
-      const versions = url.searchParams.getAll('v')
-      if (!logo || versions.length > 1 || (versions.length === 1 &&
-        (!/^[a-f\d]{64}$/i.test(versions[0]!) || versions[0]!.toLowerCase() !== logo.sha256))) {
-        json(response, 404, { error: 'not-found' }, head)
-        return
-      }
-      response.writeHead(200, { 'Content-Type': logo.type, 'Content-Length': logo.bytes.length,
-        'Cache-Control': versions.length ? 'public, max-age=604800, immutable' : 'no-cache' })
-      response.end(head ? undefined : logo.bytes)
+      void this.handleLogo(url, request, response, head)
       return
     }
     if (url.pathname === '/healthz') {

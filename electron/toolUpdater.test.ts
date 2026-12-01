@@ -67,15 +67,19 @@ describe('managed yt-dlp updater', () => {
   })
   it.each(['managed-root', 'executable'] as const)('rejects canonical %s escape instead of treating it as a system parent alias', async target => {
     const f = await fixture('darwin', 'arm64')
-    await f.updater.update()
+    expect((await f.updater.update()).phase).toBe('ready')
     const selected = await f.updater.activePath()
     const root = path.join(f.root, 'managed-tools', 'yt-dlp')
     const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
-    vi.mocked(realpath).mockImplementation((async file => {
+    const canonicalRoot = await actual.realpath(f.root)
+    const targetPath = target === 'managed-root' ? root : selected!
+    const canonicalTarget = await actual.realpath(targetPath)
+    vi.mocked(realpath).mockClear().mockImplementation((async file => {
       const resolved = await actual.realpath(file)
-      return resolved === (target === 'managed-root' ? root : selected) ? path.join(f.root, 'escaped', path.basename(resolved)) : resolved
+      return resolved === canonicalTarget ? path.join(canonicalRoot, 'escaped', path.basename(resolved)) : resolved
     }) as typeof realpath)
     expect(await new ManagedYtdlp(f.root, f.options).activePath()).toBeUndefined()
+    expect(realpath).toHaveBeenCalledWith(targetPath)
     expect(f.transport).toHaveBeenCalledTimes(3)
   })
   it('rejects a userData root symlink even when its parent may have a canonical alias', async () => {
@@ -301,6 +305,28 @@ describe('managed yt-dlp updater', () => {
     expect((await updater.update()).phase).toBe('current')
     expect(f.transport).toHaveBeenCalledTimes(1)
     expect(f.verify).not.toHaveBeenCalled()
+  })
+  it('switches back to a newer bundled baselineVersion after upgrade and prunes unreferenced managed directories', async () => {
+    const f = await fixture()
+    await f.updater.update() // v1: 2026.10.21
+    const v1Dir = path.dirname((await f.updater.activePath())!)
+    f.network.version = '2026.10.22'; f.network.bytes = Buffer.from('v2 executable')
+    await f.updater.update()
+    const v2Dir = path.dirname((await f.updater.activePath())!)
+    f.network.version = '2026.10.23'; f.network.bytes = Buffer.from('v3 executable')
+    await f.updater.update()
+    const v3Dir = path.dirname((await f.updater.activePath())!)
+    const afterThree = await readdir(path.join(f.root, 'managed-tools', 'yt-dlp'))
+    expect(afterThree).not.toContain(path.basename(v1Dir))
+    expect(afterThree).toContain(path.basename(v2Dir))
+    expect(afterThree).toContain(path.basename(v3Dir))
+
+    // App upgrade bundles a newer yt-dlp (2026.11.01) -> managed v3 is superseded and cleaned up.
+    const upgraded = new ManagedYtdlp(f.root, { ...f.options, baselineVersion: '2026.11.01' })
+    expect(await upgraded.activePath()).toBeUndefined()
+    const afterUpgrade = await readdir(path.join(f.root, 'managed-tools', 'yt-dlp'))
+    expect(afterUpgrade).not.toContain(path.basename(v3Dir))
+    expect(afterUpgrade).not.toContain(path.basename(v2Dir))
   })
   it.each([true, false])('rejects a duplicate asset or non-official asset URL (%s)', async duplicate => {
     const f = await fixture()

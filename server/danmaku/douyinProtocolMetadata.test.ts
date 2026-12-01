@@ -54,10 +54,15 @@ describe('Douyin protocol metadata from offline schema fixtures', () => {
     expect(message?.text).toBe('[安全回退]')
     expect(message?.douyin.emoji?.images[0]?.url).toBeUndefined()
   })
-  it('chooses a later safe image URL and bounds rich text pieces', () => {
+  it('chooses a later safe image URL and isolates over-limit rich text pieces without dropping sibling messages', () => {
     const image = join(field(1, 'https://evil.test/emoji'), field(1, 'https://p3-webcast.byteimg.com/synthetic-emoji.webp'))
     expect(decode([emoji({ image })]).messages[0]?.douyin.emoji?.images[0]?.url).toBe('https://p3-webcast.byteimg.com/synthetic-emoji.webp')
-    expect(decode([chat(), emoji({ pieces: Array.from({ length: 65 }, () => field(11, 'synthetic')) })])).toMatchObject({ malformed: true, messages: [] })
+    const isolated = decode([chat(), emoji({ pieces: Array.from({ length: 65 }, () => field(11, 'synthetic')) })])
+    expect(isolated.malformed).toBe(false)
+    expect(isolated.ack).toBeDefined()
+    expect(isolated.messages).toHaveLength(1)
+    expect(isolated.messages[0]?.text).toBe('冲鸭 🦆')
+    expect(isolated.unknownMessages).toBe(1)
   })
   it('reads consumption grade separately from generic User.level and live fans club grade', () => {
     const fans = join(field(1, '合成粉丝团'), field(2, 8n), field(3, 1n), field(6, BigInt(anchorId)))
@@ -128,9 +133,16 @@ describe('Douyin protocol metadata from offline schema fixtures', () => {
       .map(method => envelope(method, Uint8Array.from([255])))
     expect(decode([emoji({ roomId: '999' }), gift({ roomId: '999' }), ...unknown])).toMatchObject({ malformed: false, messages: [], unknownMessages: 3 })
   })
-  it('rejects conflicting singleton metadata and malformed gift payloads without partial delivery', () => {
-    expect(decode([chat(), gift({ extra: join(field(44, 1n), field(44, 2n)) })])).toMatchObject({ malformed: true, messages: [] })
-    expect(decode([chat(), envelope('WebcastGiftMessage', Uint8Array.from([255]))])).toMatchObject({ malformed: true, messages: [] })
+  it('takes last repeated scalar metadata, isolates malformed gift payloads, and rejects invalid room context', () => {
+    const repeated = decode([chat(), gift({ extra: join(field(44, 1n), field(44, 2n)) })])
+    expect(repeated.malformed).toBe(false)
+    expect(repeated.messages).toHaveLength(2)
+    expect(repeated.messages[1]?.douyin.gift?.count).toBe('2')
+    const isolated = decode([chat(), envelope('WebcastGiftMessage', Uint8Array.from([255]))])
+    expect(isolated.malformed).toBe(false)
+    expect(isolated.ack).toBeDefined()
+    expect(isolated.messages).toHaveLength(1)
+    expect(isolated.unknownMessages).toBe(1)
     expect(decode([chat()], { anchorId: 'invalid' })).toMatchObject({ malformed: true, messages: [] })
   })
 })

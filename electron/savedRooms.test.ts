@@ -16,10 +16,28 @@ function fixture(options: SavedRoomsOptions = {}) {
   roots.push(root)
   let sequence = 0, time = 1000
   const create = () => new SavedRoomsStore(root, { id: () => `id-${++sequence}`, now: () => time++, ...options })
-  return { root, file: path.join(root, 'rooms', 'saved.json'), create, store: create() }
+  return {
+    root, file: path.join(root, 'rooms', 'saved.json'), notifications: path.join(root, 'rooms', 'saved-room-notifications.json'),
+    orderFile: path.join(root, 'rooms', 'saved-room-order.json'), create, store: create(),
+  }
+}
+
+function pauseAsyncWrite() {
+  let markOpened!: () => void, resume!: () => void
+  const opened = new Promise<void>(resolve => { markOpened = resolve })
+  const paused = new Promise<void>(resolve => { resume = resolve })
+  const open = fs.promises.open.bind(fs.promises)
+  vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (...args) => {
+    const handle = await open(...args)
+    markOpened()
+    await paused
+    return handle
+  })
+  return { opened, resume }
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const root of roots.splice(0)) {
     if (path.dirname(root) !== runtime || !path.basename(root).startsWith('saved-rooms-test-')) throw new Error('Unexpected test directory')
     fs.rmSync(root, { recursive: true, force: true })
@@ -39,17 +57,111 @@ describe('saved room storage', () => {
     expect(f.create().list()[0]).toMatchObject({ metadata: { title: '上次标题', nickname: '主播', status: 'offline' }, lastAttemptAt: 3000, refreshError: '本次请求失败' })
   })
 
-  it('deduplicates canonical links before collection and aliases after authoritative resolution', () => {
+  it('coalesces deferred metadata attempts into a single async batch save', async () => {
+    let persisted: SavedRoomsStorage | undefined
+    const save = vi.fn((next: SavedRoomsStorage) => { persisted = structuredClone(next) })
+    const saveAsync = vi.fn(async (next: SavedRoomsStorage) => { persisted = structuredClone(next) })
+    const f = fixture({ store: { load: () => structuredClone(persisted), save, saveAsync } })
+    const r1 = f.store.save({ ...source, input: '101' })
+    const r2 = f.store.save({ ...source, input: '102' })
+    save.mockClear()
+    f.store.recordAttempt(r1.id, 2000, '失败一', { deferPersist: true })
+    f.store.recordAttempt(r2.id, 2001, '失败二', { deferPersist: true })
+    expect(save).not.toHaveBeenCalled()
+    expect(saveAsync).not.toHaveBeenCalled()
+    await f.store.flush()
+    expect(save).not.toHaveBeenCalled()
+    expect(saveAsync).toHaveBeenCalledTimes(1)
+    expect(f.create().list().map(item => item.refreshError)).toEqual(['失败二', '失败一'])
+  })
+
+  it('does not overwrite a new favorite with an older deferred metadata snapshot', async () => {
+    const f = fixture(), room = f.store.save(source)
+    const pending = pauseAsyncWrite()
+    f.store.recordAttempt(room.id, 2000, '失败', { deferPersist: true })
+    const flush = f.store.flush()
+    const added = await Promise.race([pending.opened, flush]).then(() => {
+      try { return f.store.save({ ...source, input: '1234' }) }
+      finally { pending.resume() }
+    })
+    await flush
+
+    expect(f.create().list()).toEqual([added, { ...room, lastAttemptAt: 2000, refreshError: '失败' }])
+    expect(fs.readdirSync(path.dirname(f.file))).toEqual(['saved.json'])
+  })
+
+  it('keeps a confirmed removal and notification change during an async write', async () => {
+    const f = fixture(), room = f.store.save(source)
+    const removed = f.store.save({ ...source, input: '1234' })
+    f.store.setNotify({ id: removed.id, notify: true })
+    const pending = pauseAsyncWrite()
+    f.store.recordAttempt(room.id, 2000, '失败', { deferPersist: true })
+    const flush = f.store.flush()
+    await Promise.race([pending.opened, flush]).then(() => {
+      try {
+        f.store.remove({ id: removed.id })
+        f.store.setNotify({ id: room.id, notify: true })
+      } finally { pending.resume() }
+    })
+    await flush
+
+    expect(f.create().list()).toEqual([{ ...room, lastAttemptAt: 2000, refreshError: '失败', notify: true }])
+    expect(JSON.parse(fs.readFileSync(f.notifications, 'utf8'))).toEqual({ version: 1, roomIds: [room.id] })
+  })
+
+  it('deduplicates canonical links before collection and aliases after authoritative resolution', async () => {
     const f = fixture()
     const first = f.store.save(source)
     expect(f.store.save({ ...source, input: 'https://www.douyu.com/6657?from=test' }).id).toBe(first.id)
     const canonical = f.store.save({ ...source, input: '6979222' })
+    f.store.setNotify({ id: canonical.id, notify: true })
     expect(f.store.list()).toHaveLength(2)
     f.store.recordAttempt(first.id, 2000, { roomId: '6979222', url: 'https://www.douyu.com/6979222', nickname: '主播', title: '标题',
-      avatarUrl: null, coverUrl: null, status: 'offline', lastStartedAt: null, startTimeSource: null, collectedAt: 2000 })
-    expect(f.store.list()).toHaveLength(1)
-    expect(f.store.list()[0]!.id).not.toBe(canonical.id)
+      avatarUrl: null, coverUrl: null, status: 'offline', lastStartedAt: null, startTimeSource: null, collectedAt: 2000 }, { deferPersist: true })
+    await f.store.flush()
+    expect(f.create().list()).toEqual([expect.objectContaining({ id: first.id, notify: true })])
+    expect(JSON.parse(fs.readFileSync(f.notifications, 'utf8'))).toEqual({ version: 1, roomIds: [first.id] })
     expect(f.store.save({ ...source, input: '6979222' }).id).toBe(first.id)
+  })
+
+  it('keeps distinct YouTube stage videos separate while deduplicating same-video and same-channel aliases', () => {
+    const f = fixture()
+    const channelId = 'UC1234567890123456789012'
+    const channelUrl = `https://www.youtube.com/channel/${channelId}/live`
+    const stageA = f.store.save({ role: 'official', platform: 'youtube', input: 'https://youtu.be/StageA12345', label: 'A 舞台' })
+    const stageB = f.store.save({ role: 'official', platform: 'youtube', input: 'https://www.youtube.com/live/StageB67890', label: 'B 舞台' })
+    // Same video in another URL format deduplicates immediately.
+    expect(f.store.save({ role: 'official', platform: 'youtube', input: 'https://www.youtube.com/watch?v=StageA12345', label: 'A 舞台更新' }).id).toBe(stageA.id)
+    expect(f.store.save({ role: 'official', platform: 'youtube', input: 'StageB67890', label: 'B 舞台更新' }).id).toBe(stageB.id)
+    // Channel handle and canonical channel URL coexist with stage videos and deduplicate with each other on refresh.
+    const handle = f.store.save({ role: 'official', platform: 'youtube', input: 'https://www.youtube.com/@PGL/live', label: 'PGL 主频道' })
+    const direct = f.store.save({ role: 'official', platform: 'youtube', input: channelUrl, label: 'PGL 频道 ID' })
+    expect(f.store.list()).toHaveLength(4)
+
+    f.store.recordAttempt(stageA.id, 2000, {
+      roomId: channelId, url: 'https://www.youtube.com/watch?v=StageA12345', nickname: 'PGL', title: 'PGL A 舞台',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 2000,
+    })
+    f.store.recordAttempt(stageB.id, 2001, {
+      roomId: channelId, url: 'https://www.youtube.com/watch?v=StageB67890', nickname: 'PGL', title: 'PGL B 舞台',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 2001,
+    })
+    f.store.recordAttempt(handle.id, 2002, {
+      roomId: channelId, url: channelUrl, nickname: 'PGL', title: 'PGL 主流',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 2002,
+    })
+
+    const rooms = f.store.list()
+    expect(rooms).toHaveLength(3)
+    expect(rooms.map(room => room.id).sort()).toEqual([stageA.id, stageB.id, handle.id].sort())
+    expect(rooms.some(room => room.id === direct.id)).toBe(false)
+    // Even if legacy channel metadata arrives for a video favorite, it must not merge stage A/B or the channel entry.
+    f.store.recordAttempt(stageA.id, 3000, {
+      roomId: channelId, url: channelUrl, nickname: 'PGL', title: '旧兼容元数据',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 3000,
+    })
+    expect(f.store.list()).toHaveLength(3)
+    expect(f.store.save({ role: 'official', platform: 'youtube', input: channelUrl, label: '再次收藏频道' }).id).toBe(handle.id)
   })
 
   it('does not permit renderer-supplied snapshots or remote image paths', () => {
@@ -62,7 +174,9 @@ describe('saved room storage', () => {
   })
 
   it('registers all public methods in the IPC whitelist', () => {
-    expect(FEATURE_METHODS).toEqual(expect.arrayContaining(['listSavedRooms', 'saveRoom', 'removeSavedRoom']))
+    expect(FEATURE_METHODS).toEqual(expect.arrayContaining([
+      'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
+    ]))
   })
 
   it('persists privately, returns descending savedAt order and reloads without temporary files', () => {
@@ -83,6 +197,74 @@ describe('saved room storage', () => {
     expect(commentary.id).not.toBe(first.id)
     expect(f.store.list()).toHaveLength(2)
     expect(f.create().list()).toHaveLength(2)
+  })
+
+  it('keeps the v0.6.1 favorites schema while persisting and removing notification preferences', () => {
+    const f = fixture(), room = f.store.save(source)
+    const original = fs.readFileSync(f.file, 'utf8')
+    expect(f.store.setNotify({ id: room.id, notify: true })).toEqual({ ...room, notify: true })
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(original)
+    const saved = JSON.parse(original)
+    const v061RoomFields = ['headers', 'id', 'input', 'label', 'lastAttemptAt', 'metadata', 'platform', 'refreshError', 'role', 'savedAt']
+    expect(Object.keys(saved).sort()).toEqual(['rooms', 'version'])
+    expect(saved.version).toBe(1)
+    expect(saved.rooms).toEqual([room])
+    for (const row of saved.rooms) {
+      expect(v061RoomFields).toEqual(expect.arrayContaining(Object.keys(row)))
+    }
+    expect(JSON.parse(fs.readFileSync(f.notifications, 'utf8'))).toEqual({ version: 1, roomIds: [room.id] })
+
+    const reloaded = f.create()
+    expect(reloaded.list()).toEqual([{ ...room, notify: true }])
+    expect(reloaded.setNotify({ id: room.id, notify: false })).toEqual(room)
+    expect(f.create().list()).toEqual([room])
+    expect(reloaded.setNotify({ id: room.id, notify: true }).notify).toBe(true)
+    expect(reloaded.remove({ id: room.id })).toEqual({ removed: true })
+    expect(JSON.parse(fs.readFileSync(f.notifications, 'utf8'))).toEqual({ version: 1, roomIds: [] })
+    expect(f.create().list()).toEqual([])
+  })
+
+  it('migrates an inline notification flag when writing legacy favorites back', async () => {
+    const f = fixture(), room = { ...source, id: 'old-room', savedAt: 1000 }
+    fs.mkdirSync(path.dirname(f.file))
+    fs.writeFileSync(f.file, JSON.stringify({ version: 1, rooms: [{ ...room, notify: true }] }))
+    const loaded = f.create()
+    expect(loaded.list()).toEqual([{ ...room, notify: true }])
+    loaded.recordAttempt(room.id, 2000, '失败', { deferPersist: true })
+    await loaded.flush()
+    const persisted = { ...room, lastAttemptAt: 2000, refreshError: '失败' }
+    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toEqual({ version: 1, rooms: [persisted] })
+    expect(JSON.parse(fs.readFileSync(f.notifications, 'utf8'))).toEqual({ version: 1, roomIds: [room.id] })
+    expect(f.create().list()).toEqual([{ ...persisted, notify: true }])
+  })
+
+  it('isolates corrupt notification preferences without discarding favorites', () => {
+    const f = fixture(), room = f.store.save(source)
+    fs.writeFileSync(f.notifications, '{broken')
+    const loaded = f.create()
+    expect(loaded.list()).toEqual([room])
+    const backup = fs.readdirSync(path.dirname(f.file)).find(name => /^saved-room-notifications\.json\.corrupt-.*\.bak$/.test(name))
+    expect(backup).toBeDefined()
+    expect(fs.readFileSync(path.join(path.dirname(f.file), backup!), 'utf8')).toBe('{broken')
+    loaded.setNotify({ id: room.id, notify: true })
+    expect(f.create().list()).toEqual([{ ...room, notify: true }])
+  })
+
+  it.each([undefined, false])('reads a v0.4.1 room or an explicit false flag (%s) as disabled', notify => {
+    const f = fixture(), room = { ...source, id: 'old-room', savedAt: 1000 }
+    fs.mkdirSync(path.dirname(f.file))
+    const original = JSON.stringify({ version: 1, rooms: [{ ...room, notify }] })
+    fs.writeFileSync(f.file, original)
+    expect(f.create().list()).toEqual([room])
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(original)
+  })
+
+  it('keeps the flag when saving the same room again', () => {
+    const f = fixture(), room = f.store.save(source)
+    f.store.setNotify({ id: room.id, notify: true })
+    const updated = { ...room, label: '新名称', notify: true }
+    expect(f.store.save({ ...source, label: updated.label })).toEqual(updated)
+    expect(f.create().list()).toEqual([updated])
   })
 
   it('removes a saved room and returns false for a missing id', () => {
@@ -121,6 +303,19 @@ describe('saved room storage', () => {
     expect(f.store.list()).toEqual([room])
   })
 
+  it('restores the notification preference if removing the favorite fails on disk', () => {
+    const f = fixture(), room = f.store.save(source)
+    f.store.setNotify({ id: room.id, notify: true })
+    const rename = fs.renameSync.bind(fs)
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === f.file) throw new Error('disk failure')
+      rename(from, to)
+    })
+    expect(() => f.store.remove({ id: room.id })).toThrow('直播间收藏保存失败')
+    expect(f.store.list()).toEqual([{ ...room, notify: true }])
+    expect(f.create().list()).toEqual(f.store.list())
+  })
+
   it('retains a corrupt JSON file during recovery and recovers on the next explicit save', () => {
     const f = fixture()
     fs.mkdirSync(path.dirname(f.file))
@@ -134,7 +329,11 @@ describe('saved room storage', () => {
 
   it.each([
     { version: 2, rooms: [] },
+    { version: 1, customOrder: 'yes', rooms: [] },
+    { version: 1, customOrder: null, rooms: [] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0, platform: 'file' }] },
+    { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0, notify: 'true' }] },
+    { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0, notify: null }] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: -1 }] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0 }, { ...source, id: 'id-1', savedAt: 1 }] },
     { version: 1, rooms: [{ ...source, id: 'id-1', savedAt: 0 }, { ...source, id: 'id-2', savedAt: 1 }] },
@@ -144,10 +343,252 @@ describe('saved room storage', () => {
     expect(save).not.toHaveBeenCalled()
   })
 
+  it('keeps the exact 0.6.1 room schema when persisting custom order in a sidecar', () => {
+    const f = fixture()
+    fs.mkdirSync(path.dirname(f.file), { recursive: true })
+    const legacy: SavedRoomsStorage = {
+      version: 1,
+      rooms: [
+        { ...source, id: 'oldest', input: '100', label: '最早', savedAt: 1000 },
+        { ...source, id: 'newest', input: '200', label: '最新', savedAt: 3000 },
+        { ...source, id: 'middle', input: '300', label: '中间', savedAt: 2000 },
+      ],
+    }
+    fs.writeFileSync(f.file, JSON.stringify(legacy))
+    const loaded = f.create()
+    expect(loaded.list().map(room => room.id)).toEqual(['newest', 'middle', 'oldest'])
 
+    const reordered = loaded.reorder({ ids: ['oldest', 'newest', 'middle'] })
+    expect(reordered.map(room => room.id)).toEqual(['oldest', 'newest', 'middle'])
+    expect(loaded.list().map(room => room.id)).toEqual(['oldest', 'newest', 'middle'])
+    expect(f.create().list().map(room => room.id)).toEqual(['oldest', 'newest', 'middle'])
+    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toStrictEqual(legacy)
+    expect(JSON.parse(fs.readFileSync(f.orderFile, 'utf8'))).toStrictEqual({
+      version: 1, customOrder: true, order: ['oldest', 'newest', 'middle'],
+    })
+    expect(fs.readdirSync(path.dirname(f.file)).sort()).toEqual(['saved-room-order.json', 'saved.json'])
+  })
+
+  it.each(['save', 'reorder'] as const)('migrates the test build inline custom order on the next %s', operation => {
+    const f = fixture()
+    const first = { ...source, id: 'oldest', savedAt: 1000 }
+    const second = { ...source, id: 'newest', input: '200', savedAt: 3000 }
+    const preview = { version: 1, customOrder: true, rooms: [first, second] }
+    fs.mkdirSync(path.dirname(f.file))
+    fs.writeFileSync(f.file, JSON.stringify(preview))
+
+    const loaded = f.create()
+    expect(loaded.list()).toStrictEqual([first, second])
+    expect(fs.existsSync(f.orderFile)).toBe(false)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(JSON.stringify(preview))
+
+    const rooms = operation === 'save'
+      ? [loaded.save({ ...source, label: '已改名' }), second]
+      : loaded.reorder({ ids: [second.id, first.id] })
+    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toStrictEqual({ version: 1, rooms })
+    expect(JSON.parse(fs.readFileSync(f.orderFile, 'utf8'))).toStrictEqual({
+      version: 1, customOrder: true, order: rooms.map(room => room.id),
+    })
+    expect(f.create().list()).toStrictEqual(rooms)
+  })
+
+  it('keeps rooms added by 0.6.1 and ignores rooms it removed', () => {
+    const f = fixture()
+    const first = f.store.save(source)
+    const second = f.store.save({ ...source, input: '200' })
+    const removed = f.store.save({ ...source, input: '300' })
+    f.store.reorder({ ids: [first.id, removed.id, second.id] })
+
+    const added = { ...source, id: 'added', input: '400', savedAt: 2000 }
+    const newest = { ...source, id: 'newest', input: '500', savedAt: 3000 }
+    fs.writeFileSync(f.file, JSON.stringify({ version: 1, rooms: [second, first, added, newest] }))
+
+    expect(f.create().list()).toStrictEqual([newest, added, first, second])
+  })
+
+  it('keeps all favorites and falls back to savedAt order when the sidecar is corrupt', () => {
+    const f = fixture()
+    const first = f.store.save(source)
+    const second = f.store.save({ ...source, input: '200' })
+    f.store.reorder({ ids: [first.id, second.id] })
+    fs.writeFileSync(f.orderFile, '{broken')
+
+    const loaded = f.create()
+    expect(loaded.list()).toStrictEqual([second, first])
+    expect(fs.readFileSync(f.orderFile, 'utf8')).toBe('{broken')
+    loaded.reorder({ ids: [first.id, second.id] })
+    expect(f.create().list()).toStrictEqual([first, second])
+  })
+
+  it('prepends new rooms while preserving custom order for existing rooms, updates, removals and metadata attempts', () => {
+    const f = fixture()
+    const first = f.store.save({ ...source, input: '100', label: '一' })
+    const second = f.store.save({ ...source, input: '200', label: '二' })
+    const third = f.store.save({ ...source, input: '300', label: '三' })
+    f.store.reorder({ ids: [first.id, third.id, second.id] })
+
+    const fourth = f.store.save({ ...source, input: '400', label: '四' })
+    const addedOrder = [fourth.id, first.id, third.id, second.id]
+    expect(f.store.list().map(room => room.id)).toEqual(addedOrder)
+    expect(f.create().list().map(room => room.id)).toEqual(addedOrder)
+    expect(JSON.parse(fs.readFileSync(f.orderFile, 'utf8'))).toStrictEqual({ version: 1, customOrder: true, order: addedOrder })
+
+    // Re-saving an existing room updates it in place without disturbing custom order.
+    f.store.save({ ...source, input: '300', label: '三（已改名）' })
+    expect(f.store.list().map(room => [room.id, room.label])).toEqual([
+      [fourth.id, '四'],
+      [first.id, '一'],
+      [third.id, '三（已改名）'],
+      [second.id, '二'],
+    ])
+
+    f.store.recordAttempt(first.id, 5000, {
+      roomId: '100', url: 'https://www.douyu.com/100', nickname: '主播一', title: '标题',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 5000,
+    })
+    expect(f.store.list().map(room => room.id)).toEqual([fourth.id, first.id, third.id, second.id])
+
+    f.store.remove({ id: third.id })
+    const remainingOrder = [fourth.id, first.id, second.id]
+    const remaining = f.create().list()
+    expect(remaining.map(room => room.id)).toEqual(remainingOrder)
+    expect(remaining[1]).toStrictEqual({
+      ...first, lastAttemptAt: 5000, refreshError: null,
+      metadata: { roomId: '100', url: 'https://www.douyu.com/100', nickname: '主播一', title: '标题',
+        avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 5000 },
+    })
+    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toStrictEqual({ version: 1, rooms: remaining })
+    expect(JSON.parse(fs.readFileSync(f.orderFile, 'utf8'))).toStrictEqual({ version: 1, customOrder: true, order: remainingOrder })
+  })
+
+  it('resets custom order after removing the last room', () => {
+    let now = 1000
+    const f = fixture({ now: () => now-- })
+    const old = f.store.save(source)
+    f.store.reorder({ ids: [old.id] })
+    f.store.remove({ id: old.id })
+    expect(JSON.parse(fs.readFileSync(f.orderFile, 'utf8'))).toStrictEqual({ version: 1, customOrder: true, order: [] })
+    const loaded = f.create()
+    const first = loaded.save(source)
+    const second = loaded.save({ ...source, input: '200' })
+    expect(f.create().list()).toStrictEqual([first, second])
+  })
+
+  it('preserves in-memory order and customOrder flag when reorder persistence fails and detaches returned rows', () => {
+    const saveOrder = vi.fn()
+    const f = fixture({ orderStore: { load: () => undefined, save: saveOrder } })
+    const first = f.store.save({ ...source, input: '100', label: '一' })
+    const second = f.store.save({ ...source, input: '200', label: '二' })
+    const reordered = f.store.reorder({ ids: [first.id, second.id] })
+    reordered[0]!.label = 'mutated by caller'
+    expect(f.store.list().map(room => [room.id, room.label])).toEqual([[first.id, '一'], [second.id, '二']])
+
+    saveOrder.mockImplementationOnce(() => { throw new Error('disk full') })
+    expect(() => f.store.reorder({ ids: [second.id, first.id] })).toThrow('直播间收藏保存失败')
+    expect(f.store.list().map(room => room.id)).toEqual([first.id, second.id])
+  })
+
+  it('ignores a staged ID when adding a room fails to write the main file', () => {
+    let value: SavedRoomsStorage | undefined
+    const save = vi.fn((next: SavedRoomsStorage) => { value = next })
+    let order: unknown
+    const f = fixture({ store: { load: () => value, save }, orderStore: { load: () => order, save: next => { order = next } } })
+    const first = f.store.save(source)
+    const second = f.store.save({ ...source, input: '200' })
+    f.store.reorder({ ids: [first.id, second.id] })
+
+    save.mockImplementationOnce(() => { throw new Error('disk full') })
+    expect(() => f.store.save({ ...source, input: '300' })).toThrow('直播间收藏保存失败')
+    expect(f.store.list()).toStrictEqual([first, second])
+    expect(f.create().list()).toStrictEqual([first, second])
+  })
+
+  it('accepts an empty reorder on an empty store without overwriting a corrupt file', () => {
+    const f = fixture()
+    fs.mkdirSync(path.dirname(f.file), { recursive: true })
+    fs.writeFileSync(f.file, '{broken')
+    const recovered = f.create()
+    expect(recovered.reorder({ ids: [] })).toEqual([])
+    expect(fs.readFileSync(f.file, 'utf8')).toBe('{broken')
+  })
+
+  it('rejects malformed, partial, duplicate, unknown, sparse, accessor and proxy reorder arguments', () => {
+    const f = fixture()
+    const first = f.store.save({ ...source, input: '100', label: '一' })
+    const second = f.store.save({ ...source, input: '200', label: '二' })
+    const sparse = new Array<string>(2)
+    sparse[0] = first.id
+    const withExtraProp = Object.assign([first.id, second.id], { extra: true })
+    const getterPayload: Record<string, unknown> = {}
+    const payloadGetter = vi.fn(() => [first.id, second.id])
+    Object.defineProperty(getterPayload, 'ids', { enumerable: true, get: payloadGetter })
+    const getterIds = [first.id, second.id]
+    const elementGetter = vi.fn(() => second.id)
+    Object.defineProperty(getterIds, '1', { enumerable: true, get: elementGetter })
+    const revokedIds = Proxy.revocable([first.id, second.id], {})
+    revokedIds.revoke()
+
+    const invalidInputs: unknown[] = [
+      undefined,
+      null,
+      [],
+      {},
+      { ids: first.id },
+      { ids: null },
+      { ids: [first.id, second.id], extra: true },
+      { ids: [] },
+      { ids: [first.id] },
+      { ids: [first.id, first.id] },
+      { ids: [first.id, 'unknown-id'] },
+      { ids: [first.id, second.id, 'extra-id'] },
+      { ids: ['', second.id] },
+      { ids: [' ', second.id] },
+      { ids: ['bad\nid', second.id] },
+      { ids: ['a'.repeat(161), second.id] },
+      { ids: [123, second.id] },
+      { ids: sparse },
+      { ids: withExtraProp },
+      getterPayload,
+      { ids: getterIds },
+      new Proxy({ ids: [first.id, second.id] }, {}),
+      { ids: new Proxy([first.id, second.id], {}) },
+      { ids: revokedIds.proxy },
+    ]
+    for (const invalid of invalidInputs) {
+      expect(() => f.store.reorder(invalid)).toThrow('收藏信息无效')
+    }
+    expect(payloadGetter).not.toHaveBeenCalled()
+    expect(elementGetter).not.toHaveBeenCalled()
+    expect(f.store.list().map(room => room.id)).toEqual([second.id, first.id])
+  })
+
+  it('deduplicates same-timestamp aliases deterministically regardless of custom order', () => {
+    const metadata: SavedRoomMetadata = {
+      roomId: '6979222', url: 'https://www.douyu.com/6979222', nickname: '主播', title: '标题',
+      avatarUrl: null, coverUrl: null, status: 'offline', lastStartedAt: null, startTimeSource: null, collectedAt: 2000,
+    }
+    const run = (flip: boolean) => {
+      const f = fixture({ now: () => 1000 })
+      const first = f.store.save({ ...source, input: '6657', label: '短号' })
+      const second = f.store.save({ ...source, input: '6979222', label: '真实房号' })
+      if (flip) f.store.reorder({ ids: [second.id, first.id] })
+      f.store.recordAttempt(first.id, 2000, metadata)
+      return f.store.list()
+    }
+    expect(run(true)).toEqual(run(false))
+  })
 })
 
 describe('saved room validation', () => {
+  it.each([null, [], {}, { id: 'id-1' }, { id: 'id-1', notify: 'true' }, { id: '', notify: true },
+    { id: 'id\n', notify: true }, { id: 'x'.repeat(161), notify: true }, { id: 'missing', notify: true },
+    { id: 'id-1', notify: true, extra: false },
+  ])('rejects invalid notification arguments %# without mutating the room', input => {
+    const f = fixture(), room = f.store.save(source)
+    expect(() => f.store.setNotify(input)).toThrow(expect.objectContaining({ code: 'invalid-arguments' }))
+    expect(f.create().list()).toEqual([room])
+  })
+
   it('validates an explicitly selected Douyin room without changing the default Douyu interpretation', () => {
     const f = fixture()
     const douyin = f.store.save({ ...source, input: '6657', platform: 'douyin' })

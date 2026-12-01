@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StreamSyncerBridge } from '../../electron/contracts'
+import type { FeatureEvent } from '../../electron/featureContracts'
 import type { PlatformLoginStatus } from '../../electron/login'
 import type { DouyuAccountsSnapshot } from '../../server/douyu/types'
 import { Session } from '../app/session'
@@ -318,13 +319,43 @@ describe('network settings draft', () => {
     fireEvent.change(screen.getByRole('spinbutton', { name: '请求超时秒数' }), { target: { value: '30' } })
     fireEvent.click(button)
     expect(await screen.findByText('网络设置已保存')).toBeInTheDocument()
-    expect(save).toHaveBeenCalledExactlyOnceWith('system', { ...DEFAULT_MEDIA_NETWORK, requestTimeoutMs: 30000 })
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { domesticRouting: 'system', media: { requestTimeoutMs: 30000 } } })
     expect(button).toBeDisabled()
     fireEvent.click(direct)
     expect(screen.queryByText('网络设置已保存')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '放弃改动' }))
     expect(direct).not.toBeChecked()
     expect(button).toBeDisabled()
+  })
+
+  it('refreshes untouched fields after the other window saves while preserving an unsaved source', async () => {
+    const read = vi.spyOn(apiClient, 'getNetworkPreferences')
+    let receive!: (event: FeatureEvent) => void
+    const unsubscribe = vi.fn()
+    vi.spyOn(apiClient, 'subscribeFeatures').mockImplementation(listener => { receive = listener; return unsubscribe })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+    const view = await mountNetwork()
+    const localRule = { origin: 'https://local.invalid', headers: {}, verifyTls: true, verifyProxyTls: true }
+    const remoteRule = { ...localRule, origin: 'https://remote.invalid' }
+    const origin = screen.getByRole('textbox', { name: '来源地址' })
+    fireEvent.change(origin, { target: { value: localRule.origin } })
+    const updated = { ...networkPreferences, domesticRouting: 'system' as const,
+      media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct' as const, sourceRules: [remoteRule] } }
+    read.mockResolvedValueOnce({ ok: true, value: updated })
+    await act(async () => receive({ topic: 'network-preferences-changed', data: null }))
+    expect(screen.getByRole('switch', { name: /^国内平台直接连接/ })).not.toBeChecked()
+    expect(screen.getByRole('combobox', { name: '取流连接方式' })).toHaveValue('direct')
+    expect(screen.getByRole('button', { name: '编辑来源 ' + remoteRule.origin })).toBeInTheDocument()
+    expect(origin).toHaveValue(localRule.origin)
+
+    save.mockResolvedValueOnce({ ok: true, value: { ...updated, media: { ...updated.media, sourceRules: [remoteRule, localRule] } } })
+    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { sourceRules: { upsert: [localRule], remove: [] } } })
+    expect(screen.getByRole('button', { name: '编辑来源 ' + localRule.origin })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '编辑来源 ' + remoteRule.origin })).toBeInTheDocument()
+    view.unmount()
+    expect(unsubscribe).toHaveBeenCalledOnce()
   })
 
   it('discards media, added rules and unadded editor content back to the saved state', async () => {
@@ -351,7 +382,7 @@ describe('network settings draft', () => {
     fireEvent.click(screen.getByRole('switch', { name: '校验该来源服务器证书' }))
     fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
     await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenCalledExactlyOnceWith('direct', { ...DEFAULT_MEDIA_NETWORK, sourceRules: [rule] })
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { sourceRules: { upsert: [rule], remove: [] } } })
     expect(screen.getByRole('textbox', { name: '来源地址' })).toHaveValue('')
     expect(screen.getByRole('textbox', { name: '来源请求头' })).toHaveValue('')
     expect(screen.getByRole('button', { name: '编辑来源 ' + rule.origin })).toBeInTheDocument()
@@ -443,7 +474,7 @@ describe('network settings draft', () => {
     expect(screen.getByRole('textbox', { name: '来源地址' })).toHaveValue('')
     fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
     await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenCalledExactlyOnceWith('direct', { ...DEFAULT_MEDIA_NETWORK, sourceRules: [] })
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { sourceRules: { upsert: [], remove: [rule.origin] } } })
   })
 })
 
@@ -504,7 +535,7 @@ describe('network settings leaving confirmation', () => {
     generalPage('对齐')
     fireEvent.click(screen.getByRole('button', { name: '保存' }))
     await screen.findByRole('radiogroup', { name: '单击步长' })
-    expect(save).toHaveBeenCalledExactlyOnceWith('system', { ...DEFAULT_MEDIA_NETWORK, sourceRules: [rule] })
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { domesticRouting: 'system', sourceRules: { upsert: [rule], remove: [] } } })
   })
 
   it.each(['invalid-source', 'save-failure'] as const)('keeps editing after %s blocks save-and-close', async failure => {
@@ -633,7 +664,9 @@ describe('settings account navigation', () => {
     const rule = { origin: 'https://media.invalid:8443', headers: { Authorization: 'Bearer synthetic', Referer: 'https://media.invalid/' }, verifyTls: false, verifyProxyTls: true }
     invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK, sourceRules: [rule], maxExtraStreams: 300 } } }))
     fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('setNetworkPreferences', expect.objectContaining({ media: expect.objectContaining({ sourceRules: [rule], maxExtraStreams: 300 }) })))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('setNetworkPreferences', {
+      patch: { media: { maxExtraStreams: 300 }, sourceRules: { upsert: [rule], remove: [] } },
+    }))
   })
   it('shows open playback defaults and saves route, certificate and wait settings explicitly', async () => {
     invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK } } }))
@@ -651,7 +684,9 @@ describe('settings account navigation', () => {
     const media = { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080', verifyTls: true, requestTimeoutMs: 30000 }
     invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media } }))
     fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('setNetworkPreferences', { domesticRouting: 'direct', media }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('setNetworkPreferences', {
+      patch: { media: { routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080', verifyTls: true, requestTimeoutMs: 30000 } },
+    }))
   })
   it('omits the removed basic recognition panel switch from 对齐 settings', () => {
     mount()
@@ -744,5 +779,113 @@ describe('settings account navigation', () => {
       expect(screen.getByRole('status')).toHaveTextContent('请在弹出的浏览器窗口中登录，完成后关闭该窗口')
       await act(async () => resolveLogin({ ok: false, code: 'login-cancelled', message: '已取消登录' }))
     }
+  })
+
+  it('exposes the manual cookie import entry across all six platforms in account settings', async () => {
+    mount()
+    section('账号')
+    for (const name of ['斗鱼', '哔哩哔哩', '虎牙', '抖音', 'YouTube', 'Twitch'] as const) {
+      platform(name)
+      const manualButtons = await screen.findAllByRole('button', { name: '导入 Cookie' })
+      expect(manualButtons.length).toBeGreaterThan(0)
+      await waitFor(() => expect(manualButtons[0]!).toBeEnabled())
+      fireEvent.click(manualButtons[0]!)
+      const dialog = await screen.findByRole('dialog', { name: `导入 ${name} Cookie` })
+      expect(within(dialog).getByLabelText('Cookie 内容')).toBeInTheDocument()
+      fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: `导入 ${name} Cookie` })).toBeNull())
+    }
+  })
+
+  it('shows and persists the Windows fullscreen flicker compatibility toggle only on Windows', async () => {
+    vi.stubGlobal('streamSyncer', {
+      platform: 'win32',
+      invoke: invoke as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeDouyuAccounts: () => () => {},
+      subscribeDouyuTasks: () => () => {},
+    } satisfies StreamSyncerBridge)
+    invoke.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        mode: 'auto',
+        effectiveMode: 'auto',
+        restartRequired: false,
+        forcedByCommandLine: false,
+        directComposition: 'auto',
+        effectiveDirectComposition: 'auto',
+        directCompositionRestartRequired: false,
+        directCompositionForcedByCommandLine: false,
+      },
+    })
+    const view = mount()
+    generalPage('解码')
+    const compat = await screen.findByRole('switch', { name: /^防全屏闪烁兼容模式/ })
+    await waitFor(() => expect(compat).toBeEnabled())
+    expect(compat).not.toBeChecked()
+    invoke.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        mode: 'auto',
+        effectiveMode: 'auto',
+        restartRequired: false,
+        forcedByCommandLine: false,
+        directComposition: 'disabled',
+        effectiveDirectComposition: 'auto',
+        directCompositionRestartRequired: true,
+        directCompositionForcedByCommandLine: false,
+      },
+    })
+    fireEvent.click(compat)
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('setDecoderPreferences', { directComposition: 'disabled' }))
+    expect(await screen.findByText('重启后启用防全屏闪烁兼容模式，当前仍是默认合成模式')).toBeInTheDocument()
+    view.unmount()
+
+    // Explicit --disable-direct-composition CLI flag explains how to revert instead of a misleading restart note.
+    forgetAll()
+    invoke.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        mode: 'auto',
+        effectiveMode: 'auto',
+        restartRequired: false,
+        forcedByCommandLine: false,
+        directComposition: 'auto',
+        effectiveDirectComposition: 'disabled',
+        directCompositionRestartRequired: true,
+        directCompositionForcedByCommandLine: true,
+      },
+    })
+    const cliView = mount()
+    generalPage('解码')
+    expect(await screen.findByText(/本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成/)).toBeInTheDocument()
+    expect(screen.queryByText(/重启后恢复默认合成模式/)).toBeNull()
+    cliView.unmount()
+
+    forgetAll()
+    vi.stubGlobal('streamSyncer', {
+      platform: 'darwin',
+      invoke: invoke as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeDouyuAccounts: () => () => {},
+      subscribeDouyuTasks: () => () => {},
+    } satisfies StreamSyncerBridge)
+    invoke.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        mode: 'auto',
+        effectiveMode: 'auto',
+        restartRequired: false,
+        forcedByCommandLine: false,
+        directComposition: 'auto',
+        effectiveDirectComposition: 'auto',
+        directCompositionRestartRequired: false,
+        directCompositionForcedByCommandLine: false,
+      },
+    })
+    mount()
+    generalPage('解码')
+    await waitFor(() => expect(screen.getByRole('switch', { name: /^软件解码/ })).toBeEnabled())
+    expect(screen.queryByRole('switch', { name: /^防全屏闪烁兼容模式/ })).toBeNull()
   })
 })

@@ -76,6 +76,8 @@ export function DanmakuPanel({ onClose, stageRef }: {
       </header>
       <div className="float-body">
         <Switch label="显示弹幕" checked={danmaku.enabled} onChange={(enabled) => set({ enabled })} />
+        <Switch label="鼠标悬停暂停弹幕" detail="关闭后鼠标划过弹幕不会停留或弹出菜单"
+          checked={danmaku.hoverPause} onChange={(hoverPause) => set({ hoverPause })} />
         <Switch label="弹幕列表显示礼物" checked={danmaku.showGifts}
           onChange={(showGifts) => set({ showGifts })} />
 

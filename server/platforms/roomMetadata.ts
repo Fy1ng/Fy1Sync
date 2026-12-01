@@ -1,7 +1,7 @@
 import type { SavedRoom, SavedRoomMetadata } from '../../electron/featureContracts'
 import type { RoomMetadataCollector } from '../../electron/savedRoomsMonitor'
 import { SavedRoomImages } from '../../electron/savedRoomImages'
-import { savedRoomInput } from '../../src/core/savedRoomIdentity'
+import { savedRoomTarget } from '../../src/core/savedRoomIdentity'
 import { parseDouyinInput } from '../../src/core/douyinInput'
 import { type ProxyConfig, hostAllowed } from '../config'
 import { safeFetch } from '../safeFetch'
@@ -9,7 +9,7 @@ import { networkContext } from '../networkPolicy'
 import { MAX_PLATFORM_RESPONSE_BYTES, readPlatformText } from '../platformResponse'
 import { parseDouyuRoom, type ResolveDouyuRoom } from './douyuRoom'
 import { parseBilibiliRoom } from './bilibili'
-import { jsonAfter, parseHuyaRoom } from './huya'
+import { decodeHuyaHtmlEntities, parseHuyaJson, parseHuyaRoom } from './huya'
 import { parseTwitchChannel } from './twitch'
 import { parseYouTubeUrl } from './youtube'
 import { parseDouyinPage, parseDouyinWebResponse, asRecord, type DouyinRoomData } from './douyinPage'
@@ -74,13 +74,12 @@ export function bilibiliMetadata(raw: unknown, now: number): Metadata {
 }
 
 export function huyaMetadata(html: string, now: number): Metadata {
-  const page = html.replace(/&quot;|&#34;|&#x22;/gi, '"').replace(/&amp;/g, '&')
-  const room = asRecord(jsonAfter(page, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
-  const profile = asRecord(jsonAfter(page, /\bTT_PROFILE_INFO\s*=\s*/, 65_536))
+  const room = asRecord(parseHuyaJson(html, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
+  const profile = asRecord(parseHuyaJson(html, /\bTT_PROFILE_INFO\s*=\s*/, 65_536))
   const roomId = id(room.profileRoom)
   if (!roomId || !['ON', 'OFF', 'REPLAY'].includes(String(room.state))) return fail()
-  return { roomId, url: `https://www.huya.com/${roomId}`, nickname: text(profile.nick ?? room.nick, 200),
-    title: text(room.introduction ?? room.roomName), avatarUrl: imageUrl(profile.avatar180 ?? profile.avatar ?? room.avatar180, 'huya'), coverUrl: null,
+  return { roomId, url: `https://www.huya.com/${roomId}`, nickname: text(decodeHuyaHtmlEntities(String(profile.nick ?? room.nick ?? '')), 200),
+    title: text(decodeHuyaHtmlEntities(String(room.introduction ?? room.roomName ?? ''))), avatarUrl: imageUrl(profile.avatar180 ?? profile.avatar ?? room.avatar180, 'huya'), coverUrl: null,
     status: room.state === 'OFF' ? 'offline' : room.state === 'REPLAY' || room.isReplay === true || room.isReplay === 1 ? 'replay' : 'live',
     lastStartedAt: metadataTime(room.liveStartTime ?? room.startTime, now) }
 }
@@ -122,7 +121,31 @@ const ytText = (value: unknown): string => {
   return text(row.simpleText ?? row.content ?? (Array.isArray(row.runs) ? row.runs.map(item => text(asRecord(item).text)).join('') : ''))
 }
 
-export function youtubeMetadata(html: string, url: string, now: number): Metadata {
+const YOUTUBE_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
+const YOUTUBE_CHANNEL_ID = /^UC[A-Za-z0-9_-]{22}$/
+function youtubeVideoId(raw: string): string | null {
+  try {
+    const parsed = new URL(raw)
+    const host = parsed.hostname.toLowerCase()
+    const path = parsed.pathname.replace(/\/+$/, '')
+    const videoId = host === 'youtu.be' || host === 'www.youtu.be'
+      ? /^\/([^/]+)$/.exec(path)?.[1]
+      : ['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(host)
+        ? path === '/watch' ? parsed.searchParams.get('v') : /^\/(?:live|embed)\/([^/]+)$/.exec(path)?.[1]
+        : null
+    return videoId && YOUTUBE_VIDEO_ID.test(videoId) ? videoId : null
+  } catch { return null }
+}
+function youtubeChannelId(raw: string): string | null {
+  try {
+    const parsed = new URL(raw)
+    if (!['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(parsed.hostname.toLowerCase())) return null
+    const match = /^\/channel\/(UC[A-Za-z0-9_-]{22})(?:\/|$)/.exec(parsed.pathname)
+    return match?.[1] ?? null
+  } catch { return null }
+}
+
+export function youtubeMetadata(html: string, url: string, now: number, requestedUrl?: string): Metadata {
   const player = asRecord(youtubeData(html, 'ytInitialPlayerResponse'))
   const details = asRecord(player.videoDetails), live = asRecord(asRecord(player.microformat).playerMicroformatRenderer)
   const broadcast = asRecord(live.liveBroadcastDetails)
@@ -134,27 +157,38 @@ export function youtubeMetadata(html: string, url: string, now: number): Metadat
   const owner = findRecord(primaryResults, 'videoOwnerRenderer')
   const primary = findRecord(primaryResults, 'videoPrimaryInfoRenderer')
   const currentVideo = text(asRecord(asRecord(data.currentVideoEndpoint).watchEndpoint).videoId)
-  const expectedVideo = new URL(url).searchParams.get('v')
+  const detailsVideo = text(details.videoId)
+  const pageUrl = new URL(url)
+  const requestedVideo = requestedUrl ? youtubeVideoId(requestedUrl) : null
+  const requestedChannel = requestedUrl ? youtubeChannelId(requestedUrl) : null
+  const pageVideo = youtubeVideoId(url)
+  if (requestedVideo && pageVideo !== requestedVideo) return fail()
+  const expectedVideo = requestedVideo ?? (pageUrl.pathname.replace(/\/+$/, '') === '/watch' ? pageUrl.searchParams.get('v') : null) ?? pageVideo
   if (expectedVideo && currentVideo && currentVideo !== expectedVideo) return fail()
+  if (expectedVideo && detailsVideo && detailsVideo !== expectedVideo) return fail()
   const publicChannel = currentVideo && (!expectedVideo || currentVideo === expectedVideo)
     ? text(asRecord(asRecord(owner?.navigationEndpoint).browseEndpoint).browseId) : ''
   const channelId = text(details.channelId) || publicChannel
-  if (channelId && /^UC[A-Za-z0-9_-]{22}$/.test(channelId)) {
+  if (channelId && YOUTUBE_CHANNEL_ID.test(channelId)) {
     if (publicChannel && publicChannel !== channelId) return fail()
+    if (requestedChannel && channelId !== requestedChannel) return fail()
     const publicLive = publicChannel && asRecord(asRecord(primary?.viewCount).videoViewCountRenderer).isLive === true
     const status = broadcast.isLiveNow === true || publicLive ? 'live'
       : details.isLiveContent === true && (broadcast.endTimestamp || asRecord(player.playabilityStatus).status === 'LIVE_STREAM_OFFLINE') ? 'offline' : 'unknown'
     const thumbnails = asRecord(owner?.thumbnail).thumbnails
-    return { roomId: channelId, url: `https://www.youtube.com/channel/${channelId}/live`, nickname: text(details.author || ytText(owner?.title), 200),
+    const videoTarget = requestedUrl ? requestedVideo : pageVideo
+    const canonicalUrl = videoTarget ? `https://www.youtube.com/watch?v=${videoTarget}` : `https://www.youtube.com/channel/${channelId}/live`
+    return { roomId: channelId, url: canonicalUrl, nickname: text(details.author || ytText(owner?.title), 200),
       title: text(details.title) || ytText(primary?.title), avatarUrl: imageUrl(Array.isArray(thumbnails) ? asRecord(thumbnails.at(-1)).url : null, 'youtube'),
       coverUrl: null, status, lastStartedAt: metadataTime(broadcast.startTimestamp, now) }
   }
   // A channel with no current broadcast still exposes its own identity and profile.
   // The caller reads /streams (not the /live error page) before accepting offline.
-  if (!new URL(url).pathname.endsWith('/streams')) return fail()
+  if (!pageUrl.pathname.endsWith('/streams')) return fail()
   const metadata = asRecord(asRecord(data.metadata).channelMetadataRenderer)
   const channel = text(metadata.externalId)
-  if (!/^UC[A-Za-z0-9_-]{22}$/.test(channel) || !data.contents) return fail()
+  if (!YOUTUBE_CHANNEL_ID.test(channel) || !data.contents) return fail()
+  if (requestedChannel && channel !== requestedChannel) return fail()
   const thumbnails = asRecord(metadata.avatar).thumbnails
   // A populated channel page alone cannot prove offline: require the selected streams tab.
   const selected = findSelectedTab(data.contents)
@@ -236,7 +270,7 @@ export function createRoomMetadataCollector(options: { proxy: ProxyConfig; userD
     const platform = room.platform
     if (!HOSTS[platform] || !options.proxy.enabled) return fail()
     const now = (options.now ?? Date.now)()
-    const input = savedRoomInput(platform, room.metadata?.url ?? room.input)
+    const input = savedRoomTarget(room)
     const request = async (url: string, init?: RequestInit): Promise<{ response: Response; finalUrl: string }> => {
       const result = await safeFetch(url, { ...options.proxy, hosts: HOSTS[platform]!, maxRedirects: 3, allowNonStandardPorts: false }, {
         signal, network: networkContext(platform as PlatformKind), method: init?.method,
@@ -291,19 +325,21 @@ export function createRoomMetadataCollector(options: { proxy: ProxyConfig; userD
     } else {
       const target = parseYouTubeUrl(input)
       if (!target) return fail()
+      const isChannelLive = target.endsWith('/live')
       let page = await read(target)
       try {
-        result = youtubeMetadata(page.text, page.finalUrl, now)
-        if (result.status === 'unknown') {
+        result = youtubeMetadata(page.text, page.finalUrl, now, target)
+        if (result.status === 'unknown' && isChannelLive && result.url.endsWith('/live')) {
           const streams = result.url.slice(0, -5) + '/streams'
-          result = youtubeMetadata((await read(streams)).text, streams, now)
+          const streamsPage = await read(streams)
+          result = youtubeMetadata(streamsPage.text, streamsPage.finalUrl, now, streams)
         }
       }
       catch {
-        if (!target.endsWith('/live')) throw new Error('无法读取 YouTube 直播资料')
+        if (!isChannelLive) throw new Error('无法读取 YouTube 直播资料')
         const streams = target.slice(0, -5) + '/streams'
         page = await read(streams)
-        result = youtubeMetadata(page.text, streams, now)
+        result = youtubeMetadata(page.text, page.finalUrl, now, streams)
       }
     }
     // Avatar failures preserve the previous local image while other metadata can refresh.

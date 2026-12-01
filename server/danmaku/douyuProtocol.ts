@@ -45,15 +45,16 @@ export function encodeFrame(payload: string, type = CLIENT_MESSAGE_TYPE): Buffer
 }
 
 /** Split a possibly-coalesced buffer into payload strings. Returns leftover bytes. */
-export function decodeFrames(buffer: Buffer): { payloads: string[]; rest: Buffer } {
+export function decodeFrames(buffer: Buffer): { payloads: string[]; rest: Buffer; invalid?: boolean } {
   const payloads: string[] = []
   let offset = 0
 
   while (offset + 12 <= buffer.byteLength) {
     const length = buffer.readUInt32LE(offset)
-    // A bogus length would make us hang forever waiting for bytes that never come.
-    if (length < 9 || length > 1_048_576) {
-      return { payloads, rest: Buffer.alloc(0) }
+    const repeatedLength = buffer.readUInt32LE(offset + 4)
+    // A bogus or mismatched length header indicates stream corruption/desync; trigger reconnect.
+    if (length < 9 || length > 1_048_576 || repeatedLength !== length) {
+      return { payloads, rest: Buffer.alloc(0), invalid: true }
     }
     const end = offset + 4 + length
     if (end > buffer.byteLength) break

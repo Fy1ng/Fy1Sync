@@ -601,4 +601,27 @@ describe('bounded parsing, credential scope and uncertain dispatches', () => {
     expect(await actions.run(task('treasure-box'), signal())).toMatchObject({ status: 'waiting-user' })
     expect(writeCount(request)).toBe(0)
   })
+
+  it('rolls back idempotency lock when a PAC proxy route fails before reaching Douyu so fallback succeeds', async () => {
+    const { markProxyConnectFailure } = await import('../proxyDispatcher')
+    let postAttempt = 0
+    const request = vi.fn<typeof fetch>(async (_url, init) => {
+      if (init?.method !== 'POST') return Response.json(boxes(box()))
+      if (++postAttempt === 1) throw markProxyConnectFailure(new Error('local proxy refused'))
+      return Response.json(boxReceipt())
+    })
+    const { actions } = setup([], {
+      request,
+      network: {
+        route: async () => ({
+          kind: 'http',
+          proxyUrl: 'http://127.0.0.1:17890/',
+          alternatives: [{ kind: 'direct' }],
+        }),
+      },
+    })
+    const result = await actions.run(task('treasure-box'), signal())
+    expect(result).toMatchObject({ status: 'scheduled', message: expect.stringContaining('已返回宝箱奖励回执') })
+    expect(postAttempt).toBe(2)
+  })
 })

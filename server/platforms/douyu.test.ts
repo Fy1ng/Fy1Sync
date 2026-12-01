@@ -195,3 +195,8 @@ it('requires the main-owned bounded identity resolver before making any Douyu re
   expect(fetchJson).not.toHaveBeenCalled()
   expect(fetchText).not.toHaveBeenCalled()
 })
+
+it('accepts quality=auto as original bitrate 0 without rejecting the request', async () => {
+  const result = await resolveDouyu('6657', deps({ quality: 'auto' }))
+  expect(result.ok).toBe(true)
+})

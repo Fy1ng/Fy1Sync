@@ -35,9 +35,57 @@ import type { AudioMonitorSnapshot } from '../sync/audioMonitor'
 import { DEBUG_BUILD } from '../core/buildMode'
 import { FrameHashSampler } from '../sync/frameHashSampler'
 import type { MatchRequest, MatchMeasurement, MatchSampler } from '../sync/matchSampler'
+import { PlaybackRateArbiter } from '../sync/playbackRateArbiter'
+import type { HashFrame, HashMatch } from '../sync/frameHashCore.mjs'
 import { apiClient } from './apiClient'
-import type { AppSettings } from './settings'
-import { DEFAULT_SETTINGS, loadSettings, saveSettings } from './settings'
+import type { AppSettings, DanmakuSettings } from './settings'
+import { DEFAULT_SETTINGS, SETTINGS_KEY, loadSettings, readStoredSettings, saveSettings } from './settings'
+import type { ShortcutAction, ShortcutBindings } from './shortcuts'
+
+export type AppSettingsPatch = Partial<Omit<AppSettings, 'volume' | 'muted' | 'shortcuts' | 'frameHashRegions' | 'danmaku'>> & {
+  volume?: Partial<AppSettings['volume']>
+  muted?: Partial<AppSettings['muted']>
+  shortcuts?: Partial<ShortcutBindings>
+  frameHashRegions?: Partial<AppSettings['frameHashRegions']>
+  danmaku?: Partial<Omit<DanmakuSettings, 'filter'>> & {
+    filter?: Partial<DanmakuSettings['filter']>
+  }
+}
+
+function applySettingsPatch(base: AppSettings, patch: AppSettingsPatch): AppSettings {
+  let shortcuts = base.shortcuts
+  if (patch.shortcuts) {
+    const nextShortcuts: Record<ShortcutAction, readonly string[]> = { ...base.shortcuts }
+    const patchedActions = Object.keys(patch.shortcuts) as ShortcutAction[]
+    const claimedCodes = new Set<string>()
+    for (const action of patchedActions) {
+      const value = patch.shortcuts[action]
+      if (value !== undefined) {
+        nextShortcuts[action] = [...value]
+        for (const code of value) claimedCodes.add(code)
+      }
+    }
+    for (const action of Object.keys(nextShortcuts) as ShortcutAction[]) {
+      if (!patchedActions.includes(action)) {
+        nextShortcuts[action] = nextShortcuts[action].filter(code => !claimedCodes.has(code))
+      }
+    }
+    shortcuts = nextShortcuts
+  }
+  return {
+    ...base,
+    ...patch,
+    volume: patch.volume ? { ...base.volume, ...patch.volume } : base.volume,
+    muted: patch.muted ? { ...base.muted, ...patch.muted } : base.muted,
+    shortcuts,
+    frameHashRegions: patch.frameHashRegions ? { ...base.frameHashRegions, ...patch.frameHashRegions } : base.frameHashRegions,
+    danmaku: patch.danmaku ? {
+      ...base.danmaku,
+      ...patch.danmaku,
+      filter: patch.danmaku.filter ? { ...base.danmaku.filter, ...patch.danmaku.filter } : base.danmaku.filter,
+    } : base.danmaku,
+  }
+}
 import type { HuyaOfficialMatch } from '../../electron/featureContracts'
 import type { BufferState } from '../../electron/bufferManager'
 import { colorForIndex } from '../../server/danmaku/douyuProtocol'
@@ -53,6 +101,7 @@ import {
   clampLiveUserSeek,
   LIVE_SMOOTH_CATCHUP_MAX_SECONDS,
   LIVE_SMOOTH_CATCHUP_RATE,
+  LIVE_SYNC_MARGIN_SECONDS,
   liveSyncTarget,
 } from '../media/timebase'
 import { createPlaybackProgress, observePlaybackProgress } from '../media/playbackProgress'
@@ -108,6 +157,34 @@ export interface SessionSnapshot {
   playbackRecovery: { kind: 'stall' | 'reconnect'; driftSeconds: number | null } | null
   huyaFallbackPrompt: (HuyaOfficialMatch & { role: SourceRole; sourceKey: string }) | null
   playbackDiagnostics: Record<SourceRole, PlaybackStallSummary | null>
+  peerWait: PeerWaitState | null
+}
+
+export interface GroupShiftResult {
+  ok: boolean
+  requestedDelta: number
+  actualDelta: number
+  shortfall: number
+  interStreamDrift: number
+  reason?: 'not-ready' | 'edge-clamped' | 'seek-failed' | 'superseded'
+}
+
+export interface PeerPlaybackReading {
+  role: SourceRole
+  sourceGeneration: number
+  attachmentGeneration: number
+  seekRevision: number
+  mediaTimelineEpoch: string
+  mediaTime: number
+  rate: number
+  playing: boolean
+  backMarginSec: number
+  forwardMarginSec: number
+}
+
+export interface PeerWaitState {
+  remainingSeconds: number
+  totalSeconds: number
 }
 
 export interface Notice {
@@ -149,9 +226,14 @@ const DANMAKU_STATE_TEXT: Record<string, string> = {
 }
 
 export class Session {
-  private matchSampler: MatchSampler | null = null
+  private frameSampler: FrameHashSampler | null = null
+  private audioSampler: AudioSampler | null = null
+
+  private get matchSampler(): MatchSampler | null {
+    return this.settingsValue.recognitionMode === 'audio' ? this.audioSampler : this.frameSampler
+  }
   private readonly drift = new ContinuousSync(
-    rate => { this.engine.element('official').playbackRate = rate },
+    rate => this.rateArbiter.setLocalNudge('official', rate),
     seconds => {
       const remaining = this.applied.official + seconds
       this.applied = { official: Math.max(0, remaining), commentary: this.applied.commentary + Math.max(0, -remaining) }
@@ -169,15 +251,24 @@ export class Session {
     const phase = !enabled || (terminal && !current) ? 'idle' : this.autoSync.phase
     return { enabled, phase, dryRun: current?.dryRun ?? false, finishedAt: current?.finishedAt ?? null,
       message: current?.failure?.message ?? (enabled ? this.frameSyncStatus : '在主窗口选择「音频匹配」'),
-      capture: this.matchSampler instanceof AudioSampler ? this.matchSampler.monitorSnapshot() : null }
+      capture: this.audioSampler?.monitorSnapshot() ?? null }
   }
   private frameStatus = ''
   get frameSyncStatus(): string { return this.frameStatus || (this.settingsValue.recognitionMode === 'audio' ? '等待两路音轨' : '两路载入后开始积累共同画面') }
   readonly engine: MediaEngine
   readonly autoSync: AutoSyncController
+  readonly rateArbiter: PlaybackRateArbiter
   readonly timeline = new DanmakuTimeline()
   private readonly liveEdge = new LiveEdgeClock()
   private pausedClock: { media: number; wall: number } | null = null
+  private peerSyncActive = false
+  private readonly manualInterventionListeners = new Set<(reason: string) => void>()
+  private peerWaitHold: {
+    timer: ReturnType<typeof setInterval>
+    endsAt: number
+    totalSeconds: number
+    resolve: (completed: boolean) => void
+  } | null = null
 
   private autoRequestRevision = 0
   private readonly measureFramesOverride?: (request: MatchRequest) => Promise<MatchMeasurement>
@@ -210,6 +301,7 @@ export class Session {
   private interruptedAutomaticSeek: typeof this.automaticSeek = null
   private releaseBuffer: (() => void) | undefined
   private releaseFeatures: (() => void) | undefined
+  private releaseStorageSync: (() => void) | undefined
   private danmakuPreferences: DanmakuPreferences = { ...DEFAULT_DANMAKU_PREFERENCES }
   private readonly danmakuProcessor = new DanmakuProcessor()
   private playbackDrain: Promise<unknown> = Promise.resolve()
@@ -233,6 +325,10 @@ export class Session {
   private chatLog: DanmakuMessage[] = []
   private chatTotal = 0
   private readonly chatListeners = new Set<() => void>()
+  private selfBilibiliIdentity: { room: string; uid: string; inFlight: boolean } | null = null
+  private readonly echoedBilibiliDmids = new Set<string>()
+  private readonly observedBilibiliDmids = new Set<string>()
+  private readonly bilibiliEchoListeners = new Set<(event: { room: string; dmid: string }) => void>()
   private danmakuState: SessionSnapshot['danmaku'] = {
     connected: false,
     room: null,
@@ -270,6 +366,9 @@ export class Session {
     this.filter = compileDanmakuFilter(this.settingsValue.danmaku.filter)
     this.measureFramesOverride = options.measureFrames
 
+    this.rateArbiter = new PlaybackRateArbiter((role, rate) => {
+      this.engine.element(role).playbackRate = rate
+    })
     this.autoSync = new AutoSyncController(
       {
         measureMatch: request => {
@@ -285,7 +384,7 @@ export class Session {
         hasProfile: () => true,
         seek: (role, target) => this.seekAutomatically(role, target, false),
         seekManual: (role, target) => this.seekAutomatically(role, target, true),
-        setPlaybackRate: (role, rate) => { this.engine.element(role).playbackRate = rate },
+        setPlaybackRate: (role, rate) => { this.rateArbiter.setLocalNudge(role, rate) },
         onVerified: residual => {
           if (this.settingsValue.recognitionMode === 'audio') {
             this.drift.lock(this.clockDifference(), residual, this.now())
@@ -367,6 +466,19 @@ export class Session {
         this.setPresentationReduced(value.phase === 'ready' && value.options?.lowPower === true)
       }
     })
+    if (!this.storage && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onStorage = (event: StorageEvent): void => {
+        if (this.disposed || (event.key !== SETTINGS_KEY && event.key !== null)) return
+        const next = loadSettings()
+        if (JSON.stringify(next) === JSON.stringify(this.settingsValue)) return
+        this.applySyncedSettings(next)
+        this.notify()
+      }
+      window.addEventListener('storage', onStorage)
+      this.releaseStorageSync = () => {
+        window.removeEventListener('storage', onStorage)
+      }
+    }
     this.startPlaybackObservation()
   }
 
@@ -445,6 +557,12 @@ export class Session {
       playbackRecovery: this.playbackRecovery,
       huyaFallbackPrompt: this.huyaFallbackPromptValue,
       playbackDiagnostics: { official: this.diagnostics.summary('official'), commentary: this.diagnostics.summary('commentary') },
+      peerWait: this.peerWaitHold
+        ? {
+          remainingSeconds: Math.max(0, (this.peerWaitHold.endsAt - this.now()) / 1000),
+          totalSeconds: this.peerWaitHold.totalSeconds,
+        }
+        : null,
     }
   }
 
@@ -462,35 +580,199 @@ export class Session {
     this.notify()
   }
 
+  setPeerSyncActive(active: boolean): void {
+    if (this.peerSyncActive === active) return
+    this.peerSyncActive = active
+    if (!active) {
+      this.cancelPeerSyncWait(false)
+      this.rateArbiter.clearPeerGroupRate()
+    }
+    this.refreshMatchCapture()
+    this.notify()
+  }
+
+  setPeerFollowRate(rate: number): void {
+    if (this.disposed) return
+    this.rateArbiter.setPeerGroupRate(rate)
+  }
+
+  clearPeerFollowRate(): void {
+    this.rateArbiter.clearPeerGroupRate()
+  }
+
+  subscribeManualIntervention(listener: (reason: string) => void): () => void {
+    this.manualInterventionListeners.add(listener)
+    return () => this.manualInterventionListeners.delete(listener)
+  }
+
+  private emitManualIntervention(reason: string): void {
+    for (const listener of this.manualInterventionListeners) {
+      try { listener(reason) } catch { /* observer error cannot affect playback */ }
+    }
+  }
+
+  /**
+   * Fixed reference role for peer synchronization: always prefers official over commentary,
+   * never following `mainRole` so swapping picture slots does not invalidate room mappings.
+   */
+  peerReferenceRole(): SourceRole | null {
+    const media = this.engine.getState()
+    if (media.official.status === 'ready' && this.engine.snapshot('official')?.ready) return 'official'
+    if (media.commentary.status === 'ready' && this.engine.snapshot('commentary')?.ready) return 'commentary'
+    return null
+  }
+
+  private roleSeekBounds(role: SourceRole, snap: NonNullable<ReturnType<MediaEngine['snapshot']>>): { start: number; end: number } {
+    const range = seekableRange(snap.timebase)
+    if (snap.timebase.kind !== 'live') return range
+    const video = this.engine.element(role)
+    const state = this.engine.getState()[role]
+    const end = clampLiveUserSeek(snap.timebase.seekableEnd, snap.timebase, {
+      bufferedEnd: currentBufferedEnd(video),
+      livePosition: this.engine.livePosition(role),
+      currentTime: snap.currentTime,
+      localBuffer: Boolean(state.descriptor?.url.includes('/buffer/')),
+    }).target
+    return { start: range.start, end }
+  }
+
+  /**
+   * Safe forward/backward bounds for peer sync.
+   * For live streams, aligns the forward ceiling with `roleLiveTarget` (the same live edge
+   * used by the host's live sync) while clamping to `roleSeekBounds` and never moving backwards
+   * behind the current playhead.
+   */
+  private peerRoleSeekBounds(role: SourceRole, snap: NonNullable<ReturnType<MediaEngine['snapshot']>>): { start: number; end: number } {
+    const base = this.roleSeekBounds(role, snap)
+    if (snap.timebase.kind !== 'live') return base
+    const liveTarget = this.roleLiveTarget(role)
+    const liveSafeCeiling = liveTarget !== null && Number.isFinite(liveTarget)
+      ? Math.min(base.end, liveTarget)
+      : Math.min(base.end, snap.timebase.seekableEnd - LIVE_SYNC_MARGIN_SECONDS)
+    // Never move the safe end backwards behind the current playhead.
+    const safeEnd = Math.max(snap.currentTime, liveSafeCeiling)
+    return { start: base.start, end: safeEnd }
+  }
+
+  /**
+   * Snapshot of the fixed peer reference stream plus safe group buffer margins.
+   * `mediaTimelineEpoch` deliberately excludes `observationRevision` so seeks do not invalidate mappings.
+   */
+  peerPlaybackReading(): PeerPlaybackReading | null {
+    const refRole = this.peerReferenceRole()
+    if (!refRole || this.changingSources.has(refRole) || this.qualityBusy[refRole]) return null
+    const refSnap = this.engine.snapshot(refRole)
+    if (!refSnap?.ready || !Number.isFinite(refSnap.currentTime)) return null
+    const { generation: attachmentGeneration, discontinuities, seekRevision } = this.engine.playbackRevisions(refRole)
+    const sourceGeneration = this.sourceGeneration[refRole]
+    const video = this.engine.element(refRole)
+    const media = this.engine.getState()
+    const bothReady = media.official.status === 'ready' && media.commentary.status === 'ready'
+      && Boolean(this.engine.snapshot('official')?.ready) && Boolean(this.engine.snapshot('commentary')?.ready)
+    let backMarginSec: number
+    let forwardMarginSec: number
+    if (bothReady) {
+      const snapO = this.engine.snapshot('official')!
+      const snapC = this.engine.snapshot('commentary')!
+      const rangeO = this.peerRoleSeekBounds('official', snapO)
+      const rangeC = this.peerRoleSeekBounds('commentary', snapC)
+      backMarginSec = Math.min(Math.max(0, snapO.currentTime - rangeO.start), Math.max(0, snapC.currentTime - rangeC.start))
+      forwardMarginSec = Math.min(Math.max(0, rangeO.end - snapO.currentTime), Math.max(0, rangeC.end - snapC.currentTime))
+    } else {
+      const range = this.peerRoleSeekBounds(refRole, refSnap)
+      backMarginSec = Math.max(0, refSnap.currentTime - range.start)
+      forwardMarginSec = Math.max(0, range.end - refSnap.currentTime)
+    }
+    const playing = !video.paused && !video.seeking && !video.ended && video.readyState >= 3
+    const rate = Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1
+    return {
+      role: refRole,
+      sourceGeneration,
+      attachmentGeneration,
+      seekRevision,
+      mediaTimelineEpoch: `${refRole}:${sourceGeneration}:${attachmentGeneration}:${discontinuities}`,
+      mediaTime: refSnap.currentTime,
+      rate,
+      playing,
+      backMarginSec,
+      forwardMarginSec,
+    }
+  }
+
+  isPeerFingerprintCaptureActive(): boolean {
+    const refRole = this.peerReferenceRole()
+    return Boolean(refRole && this.frameSampler?.isCapturing(refRole))
+  }
+
+  exportPeerFingerprints(maxSeconds = 60, timeoutMs?: number): Promise<HashFrame[]> {
+    const refRole = this.peerReferenceRole()
+    if (!refRole || !this.frameSampler) return Promise.resolve([])
+    return this.frameSampler.exportPeerWindow(refRole, maxSeconds, timeoutMs)
+  }
+
+  matchPeerFingerprints(remoteFrames: HashFrame[]): Promise<{ match: HashMatch; localSpan: number } | null> {
+    const refRole = this.peerReferenceRole()
+    if (!refRole || !this.frameSampler) return Promise.resolve(null)
+    return this.frameSampler.matchPeerFrames(refRole, remoteFrames)
+  }
+
   private refreshMatchCapture(): void {
-    const enabled = !this.disposed && !this.suspended
-      && typeof Worker !== 'undefined' && this.changingSources.size === 0
-      && SOURCE_ROLES.every(role => this.engine.getState()[role].status === 'ready')
-    if (!enabled) {
-      this.matchSampler?.dispose()
-      this.matchSampler = null
-      this.frameStatus = ''
+    const media = this.engine.getState()
+    const available = !this.disposed && !this.suspended && typeof Worker !== 'undefined'
+    const dualReady = SOURCE_ROLES.every(role => media[role].status === 'ready')
+    const audioMode = this.settingsValue.recognitionMode === 'audio'
+    if (available && dualReady && !this.changingSources.size && audioMode) {
+      if (!this.audioSampler) {
+        this.frameStatus = '正在积累两路声音'
+        this.audioSampler = new AudioSampler({
+          video: role => this.engine.element(role),
+          revision: role => {
+            const state = this.engine.playbackRevisions(role)
+            return `${this.sourceGeneration[role]}:${state.generation}:${state.observationRevision}:${state.discontinuities}`
+          },
+          paused: () => this.pipPresentationReduced || SOURCE_ROLES.some(role => this.changingSources.has(role)
+            || this.qualityBusy[role] || (this.bufferStates[role] !== null && this.bufferStates[role]!.state !== 'ready')),
+          onStatus: status => { this.frameStatus = status; this.notify() },
+        })
+      }
+    } else if (this.audioSampler) {
+      this.audioSampler.dispose()
+      this.audioSampler = null
+      if (audioMode) this.frameStatus = ''
+    }
+
+    const localFrames = !audioMode && dualReady
+    if (!available || (!localFrames && !this.peerSyncActive)) {
+      this.frameSampler?.dispose()
+      this.frameSampler = null
       return
     }
-    if (this.matchSampler) return
-    const options = {
-      video: (role: SourceRole) => this.engine.element(role),
-      revision: (role: SourceRole) => {
-        const state = this.engine.playbackSample(role)
-        return `${this.sourceGeneration[role]}:${state.observationRevision}:${state.discontinuities}`
+    // A peer room can still need the reference role's video history during local audio matching.
+    if (this.frameSampler || (!localFrames && !this.peerReferenceRole())) return
+    this.frameSampler = new FrameHashSampler({
+      video: role => this.engine.element(role),
+      revision: role => {
+        const { observationRevision, generation, discontinuities, seekRevision } = this.engine.playbackRevisions(role)
+        return { sourceGeneration: this.sourceGeneration[role], observationRevision, continuity: `${generation}:${discontinuities}`, seekRevision }
       },
-      paused: () => this.pipPresentationReduced || SOURCE_ROLES.some(role => this.changingSources.has(role)
-        || this.qualityBusy[role] || (this.bufferStates[role] !== null && this.bufferStates[role]!.state !== 'ready')),
-      onStatus: (status: string) => { this.frameStatus = status; this.notify() },
-    }
-    if (this.settingsValue.recognitionMode === 'audio') {
-      this.frameStatus = '正在积累两路声音'
-      this.matchSampler = new AudioSampler(options)
-    } else {
-      this.matchSampler = new FrameHashSampler({ ...options,
-        config: () => ({ regions: this.settingsValue.frameHashRegions, masks: this.settingsValue.frameHashMasks }),
-      })
-    }
+      activeRoles: () => {
+        const current = this.engine.getState()
+        if (this.settingsValue.recognitionMode === 'frame-hash' && SOURCE_ROLES.every(role => current[role].status === 'ready')) return SOURCE_ROLES
+        if (!this.peerSyncActive) return []
+        const ref = this.peerReferenceRole()
+        return ref ? [ref] : []
+      },
+      config: () => ({ regions: this.settingsValue.frameHashRegions, masks: this.settingsValue.frameHashMasks }),
+      paused: (role, measuring) => {
+        if (this.pipPresentationReduced) return true
+        if (this.peerSyncActive && !measuring) return this.changingSources.has(role) || this.qualityBusy[role]
+        return SOURCE_ROLES.some(candidate => this.changingSources.has(candidate) || this.qualityBusy[candidate]
+          || (this.bufferStates[candidate] !== null && this.bufferStates[candidate]!.state !== 'ready'))
+      },
+      onStatus: status => {
+        if (this.settingsValue.recognitionMode === 'frame-hash') { this.frameStatus = status; this.notify() }
+      },
+    })
   }
 
   profileFor(_role: SourceRole): ActiveProfile | null {
@@ -607,29 +889,58 @@ export class Session {
 
   // ---------------------------------------------------------------- settings
 
-  updateSettings(patch: Partial<AppSettings>): void {
-    if ((patch.recognitionMode !== undefined && patch.recognitionMode !== this.settingsValue.recognitionMode)
-      || (this.settingsValue.recognitionMode === 'frame-hash' && (patch.frameHashRegions || patch.frameHashMasks))) {
+  private latestSettingsBase(): AppSettings {
+    return this.storage ? this.settingsValue : (readStoredSettings() ?? this.settingsValue)
+  }
+
+  private persistSettingsPatch(patch: AppSettingsPatch): void {
+    const next = applySettingsPatch(this.latestSettingsBase(), patch)
+    this.applySyncedSettings(next)
+    saveSettings(this.settingsValue, this.storage)
+  }
+
+  private applySyncedSettings(next: AppSettings): void {
+    const previous = this.settingsValue
+    const regionsChanged = JSON.stringify(next.frameHashRegions) !== JSON.stringify(previous.frameHashRegions)
+      || JSON.stringify(next.frameHashMasks) !== JSON.stringify(previous.frameHashMasks)
+    const filterChanged = JSON.stringify(next.danmaku.filter) !== JSON.stringify(previous.danmaku.filter)
+    const audioChanged = JSON.stringify(next.volume) !== JSON.stringify(previous.volume)
+      || JSON.stringify(next.muted) !== JSON.stringify(previous.muted)
+    const syncConfigChanged = next.autoSyncIntervalSeconds !== previous.autoSyncIntervalSeconds
+      || next.seekThresholdSeconds !== previous.seekThresholdSeconds
+    this.settingsValue = next
+    if (filterChanged) this.filter = compileDanmakuFilter(next.danmaku.filter)
+    if (audioChanged) this.applyAudioSettings()
+    if (syncConfigChanged) {
+      this.autoSync.configure({
+        schedulerIntervalSeconds: next.autoSyncIntervalSeconds,
+        seekThresholdSeconds: next.seekThresholdSeconds,
+      })
+    }
+    const modeChanged = next.recognitionMode !== previous.recognitionMode
+    if (modeChanged || (regionsChanged && next.recognitionMode === 'frame-hash')) {
       this.frameStatus = ''
       this.previousSourceResult = this.autoSync.result
       ++this.autoRequestRevision
       this.autoSync.cancel(false)
-      this.matchSampler?.dispose()
-      this.matchSampler = null
     }
-    this.settingsValue = { ...this.settingsValue, ...patch }
-    saveSettings(this.settingsValue, this.storage)
-    this.refreshMatchCapture()
+    if (regionsChanged) {
+      this.frameSampler?.dispose()
+      this.frameSampler = null
+    }
+    if (modeChanged || regionsChanged) this.refreshMatchCapture()
+  }
+
+  updateSettings(patch: AppSettingsPatch): void {
+    this.persistSettingsPatch(patch)
     this.notify()
   }
 
-  updateDanmakuSettings(patch: Partial<AppSettings['danmaku']>): void {
-    const danmaku = { ...this.settingsValue.danmaku, ...patch }
-    this.settingsValue = { ...this.settingsValue, danmaku }
+  updateDanmakuSettings(patch: Partial<Omit<DanmakuSettings, 'filter'>> & { filter?: Partial<DanmakuSettings['filter']> }): void {
+    this.persistSettingsPatch({ danmaku: patch })
     // Recompiling here rather than per frame means a bad regex is reported once, at the
     // moment it is typed, instead of being retried against every message.
-    if (patch.filter) this.filter = compileDanmakuFilter(danmaku.filter)
-    saveSettings(this.settingsValue, this.storage)
+    if (patch.filter) this.filter = compileDanmakuFilter(this.settingsValue.danmaku.filter)
     this.notify()
   }
 
@@ -638,29 +949,46 @@ export class Session {
   }
 
   // ------------------------------------------------------------------- audio
+  private transientMuted: Partial<Record<SourceRole, boolean>> = {}
 
   setVolume(role: SourceRole, volume: number): void {
+    delete this.transientMuted[role]
     this.engine.setVolume(role, volume)
     // Dragging to zero is a mute and raising from zero is an unmute. The engine unmutes on
     // the way up by itself but does not mute on the way down, and the overlay reads its
     // `muted` — so tell it explicitly rather than only recording it, or the icon and the
     // next reload would disagree with the slider.
     this.engine.setMuted(role, volume === 0)
-    const volumes = { ...this.settingsValue.volume, [role]: volume }
-    const muted = { ...this.settingsValue.muted, [role]: volume === 0 }
-    this.updateSettings({ volume: volumes, muted })
+    this.updateSettings({ volume: { [role]: volume }, muted: { [role]: volume === 0 } })
   }
 
   setMuted(role: SourceRole, muted: boolean): void {
+    delete this.transientMuted[role]
     this.engine.setMuted(role, muted)
-    this.updateSettings({ muted: { ...this.settingsValue.muted, [role]: muted } })
+    this.updateSettings({ muted: { [role]: muted } })
+  }
+
+  /**
+   * Session-ephemeral mute override (e.g. muting PC audio during LAN casting) that never
+   * overwrites the user's persisted `localStorage` audio settings. Pass `null` to release.
+   */
+  setTransientMute(role: SourceRole, muted: boolean | null): void {
+    if (this.disposed) return
+    if (muted === null) {
+      delete this.transientMuted[role]
+      this.engine.setMuted(role, this.settingsValue.muted[role])
+    } else {
+      this.transientMuted[role] = muted
+      this.engine.setMuted(role, muted)
+    }
+    this.notify()
   }
 
   /** Push stored volumes into freshly created elements. */
   private applyAudioSettings(): void {
     for (const role of SOURCE_ROLES) {
       this.engine.setVolume(role, this.settingsValue.volume[role])
-      this.engine.setMuted(role, this.settingsValue.muted[role])
+      this.engine.setMuted(role, this.transientMuted[role] ?? this.settingsValue.muted[role])
     }
   }
 
@@ -855,8 +1183,12 @@ export class Session {
   // ---------------------------------------------------------------- playback
 
   async setPlaying(playing: boolean): Promise<void> {
-    if (!playing) this.drift.hold()
-    if (!playing) this.cancelLiveCatchup()
+    this.cancelPeerSyncWait(false)
+    if (!playing) {
+      this.drift.hold()
+      this.cancelLiveCatchup()
+      this.emitManualIntervention('pause')
+    }
     ++this.playbackIntentRevision
     this.playingValue = playing
     await this.engine.setPlaying(playing)
@@ -920,9 +1252,7 @@ export class Session {
       ++this.autoRequestRevision
       this.invalidateOffsetRequests()
     }
-    for (const role of roles) {
-      try { this.engine.element(role).playbackRate = LIVE_SMOOTH_CATCHUP_RATE } catch { /* ignore detached */ }
-    }
+    this.rateArbiter.setLiveCatchup(roles, LIVE_SMOOTH_CATCHUP_RATE)
     const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
     const timer = setInterval(() => this.tickLiveCatchup(), 80)
     this.liveCatchup = { roles, generations, preserveAlignment, startedAt: this.now(), timer }
@@ -959,11 +1289,7 @@ export class Session {
     if (!active) return
     clearInterval(active.timer)
     this.liveCatchup = null
-    for (const role of active.roles) {
-      if (this.sourceGeneration[role] === active.generations[role]) {
-        try { this.engine.element(role).playbackRate = 1 } catch { /* ignore detached */ }
-      }
-    }
+    this.rateArbiter.clearLiveCatchup()
     if (!active.preserveAlignment && active.roles.length === 1) {
       const role = active.roles[0]!
       if (this.sourceGeneration[role] === active.generations[role]) {
@@ -982,35 +1308,39 @@ export class Session {
     if (!active) return
     clearInterval(active.timer)
     this.liveCatchup = null
-    for (const role of active.roles) {
-      try { this.engine.element(role).playbackRate = 1 } catch { /* ignore detached */ }
-    }
+    this.rateArbiter.clearLiveCatchup()
     this.resetPlaybackObservation()
     if (notify) this.notify()
   }
 
   /** Manual playback navigation also invalidates automatic sync and updates its bookkeeping. */
-  seekPlayback(role: SourceRole, deltaSeconds: number): Promise<boolean> {
+  seekPlayback(role: SourceRole, deltaSeconds: number, options: { internal?: boolean } = {}): Promise<boolean> {
     if (!Number.isFinite(deltaSeconds) || Math.abs(deltaSeconds) > 86_400) return Promise.resolve(false)
-    return this.navigatePlayback(role, deltaSeconds)
+    if (!options.internal) this.emitManualIntervention('seek')
+    return this.navigatePlayback(role, deltaSeconds, options)
   }
-  /** Linked keyboard seek (← / →): moves both streams together so an aligned pair stays aligned. */
-  seekLinkedPlayback(deltaSeconds: number): Promise<boolean> {
+  /** Linked keyboard seek (← / →) or internal cast-follow seek: moves both streams together so an aligned pair stays aligned. */
+  seekLinkedPlayback(
+    deltaSeconds: number,
+    options: { internal?: boolean; silentAtEdge?: boolean } = {},
+  ): Promise<boolean> {
     if (!Number.isFinite(deltaSeconds) || Math.abs(deltaSeconds) > 86_400 || Math.abs(deltaSeconds) < 0.001) {
       return Promise.resolve(false)
     }
+    if (!options.internal) this.emitManualIntervention('seek')
     const media = this.engine.getState()
     const officialLoaded = media.official.status !== 'empty' && Boolean(this.engine.snapshot('official')?.ready)
     const commentaryLoaded = media.commentary.status !== 'empty' && Boolean(this.engine.snapshot('commentary')?.ready)
-    if (officialLoaded && commentaryLoaded) return this.navigateLinkedPlayback(deltaSeconds)
+    if (officialLoaded && commentaryLoaded) return this.navigateLinkedPlayback(deltaSeconds, options)
     const singleRole: SourceRole | null = media[this.mainRoleValue].status !== 'empty'
       ? this.mainRoleValue
       : SOURCE_ROLES.find(role => media[role].status !== 'empty') ?? null
-    return singleRole ? this.seekPlayback(singleRole, deltaSeconds) : Promise.resolve(false)
+    return singleRole ? this.navigatePlayback(singleRole, deltaSeconds, options) : Promise.resolve(false)
   }
   /** A point picked on the time line, kept in the same bookkeeping as a relative seek. */
   seekPlaybackTo(role: SourceRole, target: number): Promise<boolean> {
     if (!Number.isFinite(target)) return Promise.resolve(false)
+    this.emitManualIntervention('seek')
     return this.navigatePlayback(role, { to: target })
   }
   /**
@@ -1019,6 +1349,7 @@ export class Session {
    * - Paired & aligned: advances both streams together by their shared headroom, preserving alignment.
    */
   syncPlaybackToLive(role: SourceRole = this.mainRoleValue, options: { immediate?: boolean } = {}): Promise<boolean> {
+    this.emitManualIntervention('live-sync')
     const immediate = options.immediate || this.liveCatchup !== null
     if (this.isPairAligned()) {
       const targetO = this.roleLiveTarget('official')
@@ -1068,8 +1399,134 @@ export class Session {
     }
     this.notify()
   }
+  /**
+   * Pause playback for `seconds` so live local buffers grow by that duration without
+   * releasing queued commentary danmaku early (anti-spoiler pause hold).
+   */
+  async beginPeerSyncWait(seconds: number): Promise<boolean> {
+    const clamped = Math.max(0.25, Math.min(45, seconds))
+    this.cancelPeerSyncWait(false)
+    if (this.disposed) return false
+    this.cancelLiveCatchup(false)
+    this.autoSync.cancel(false)
+    ++this.playbackIntentRevision
+    const intent = this.playbackIntentRevision
+    const startedAt = this.now()
+    const endsAt = startedAt + clamped * 1000
+    this.playingValue = false
+    await this.engine.setPlaying(false)
+    if (this.disposed || intent !== this.playbackIntentRevision) return false
+
+    return new Promise<boolean>(resolve => {
+      const finish = (completed: boolean) => {
+        const active = this.peerWaitHold
+        if (!active) return
+        clearInterval(active.timer)
+        this.peerWaitHold = null
+        this.pausedClock = null
+        this.notify()
+        if (completed && !this.disposed && intent === this.playbackIntentRevision) {
+          this.playingValue = true
+          void this.engine.setPlaying(true).finally(() => this.notify())
+        }
+        resolve(completed)
+      }
+      const timer = setInterval(() => {
+        if (this.disposed || intent !== this.playbackIntentRevision) {
+          finish(false)
+          return
+        }
+        if (this.now() >= endsAt) {
+          finish(true)
+          return
+        }
+        this.notify()
+      }, 200)
+      this.peerWaitHold = { timer, endsAt, totalSeconds: clamped, resolve: finish }
+      this.notify()
+    })
+  }
+
+  cancelPeerSyncWait(resume = false): void {
+    const active = this.peerWaitHold
+    if (!active) return
+    clearInterval(active.timer)
+    this.peerWaitHold = null
+    this.pausedClock = null
+    active.resolve(false)
+    if (resume && !this.disposed) {
+      ++this.playbackIntentRevision
+      this.playingValue = true
+      void this.engine.setPlaying(true).finally(() => this.notify())
+    }
+    this.notify()
+  }
+
+  /**
+   * Shift the local playback group (both streams when paired, or the fixed reference stream
+   * when solo) and report actual displacement, shortfall, and inter-stream landing drift.
+   * When a dual-stream shift introduces >= 0.05s inter-stream drift on a previously aligned
+   * pair, schedules a silent local re-verification if authorized.
+   */
+  async shiftPlaybackGroup(
+    deltaSeconds: number,
+    options: { silentAtEdge?: boolean } = {},
+  ): Promise<GroupShiftResult> {
+    if (!Number.isFinite(deltaSeconds) || Math.abs(deltaSeconds) > 86_400) {
+      return { ok: false, requestedDelta: deltaSeconds, actualDelta: 0, shortfall: deltaSeconds, interStreamDrift: 0, reason: 'not-ready' }
+    }
+    this.cancelPeerSyncWait(false)
+    const media = this.engine.getState()
+    const officialLoaded = media.official.status !== 'empty' && Boolean(this.engine.snapshot('official')?.ready)
+    const commentaryLoaded = media.commentary.status !== 'empty' && Boolean(this.engine.snapshot('commentary')?.ready)
+    if (officialLoaded && commentaryLoaded) {
+      const wasAligned = this.isPairAligned()
+      const result = await this.navigateLinkedPlaybackDetailed(deltaSeconds, options)
+      if (result.ok && Math.abs(result.interStreamDrift) >= 0.05 && wasAligned
+        && this.autoSync.autoApplyAuthorized && !this.autoSync.isRunning) {
+        void this.executeSync(false)
+      }
+      return result
+    }
+    const refRole = this.peerReferenceRole()
+    if (!refRole) {
+      return { ok: false, requestedDelta: deltaSeconds, actualDelta: 0, shortfall: deltaSeconds, interStreamDrift: 0, reason: 'not-ready' }
+    }
+    const before = this.engine.snapshot(refRole)?.currentTime
+    if (before === undefined || !Number.isFinite(before)) {
+      return { ok: false, requestedDelta: deltaSeconds, actualDelta: 0, shortfall: deltaSeconds, interStreamDrift: 0, reason: 'not-ready' }
+    }
+    // Preserve dual-stream autoSync authorization when peer-sync shifts a solo stream.
+    const ok = await this.navigatePlayback(refRole, deltaSeconds, { internal: true })
+    const after = this.engine.snapshot(refRole)?.currentTime ?? before
+    const actualDelta = after - before
+    const shortfall = deltaSeconds - actualDelta
+    const edgeClamped = ok && Math.abs(deltaSeconds) >= 0.05 && Math.abs(actualDelta) < 0.05
+    const succeeded = ok && !edgeClamped
+    return {
+      ok: succeeded,
+      requestedDelta: deltaSeconds,
+      actualDelta,
+      shortfall,
+      interStreamDrift: 0,
+      ...(succeeded ? {} : { reason: edgeClamped ? ('edge-clamped' as const) : ('seek-failed' as const) }),
+    }
+  }
+
   private navigateLinkedPlayback(deltaSeconds: number, options: { silentAtEdge?: boolean } = {}): Promise<boolean> {
-    if (this.disposed || this.playbackPending >= 32) return Promise.resolve(false)
+    return this.navigateLinkedPlaybackDetailed(deltaSeconds, options).then(result => result.ok)
+  }
+
+  private navigateLinkedPlaybackDetailed(deltaSeconds: number, options: { silentAtEdge?: boolean } = {}): Promise<GroupShiftResult> {
+    const empty = (reason: GroupShiftResult['reason']): GroupShiftResult => ({
+      ok: false,
+      requestedDelta: deltaSeconds,
+      actualDelta: 0,
+      shortfall: deltaSeconds,
+      interStreamDrift: 0,
+      reason,
+    })
+    if (this.disposed || this.playbackPending >= 32) return Promise.resolve(empty('not-ready'))
     const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
     this.cancelLiveCatchup(false)
     this.playbackRecovery = null
@@ -1080,28 +1537,15 @@ export class Session {
     const automatic = this.automaticSeek
     const offsets = this.offsetDrain
     ++this.playbackPending
-    const operation = this.playbackDrain.then(async () => {
+    const operation = this.playbackDrain.then(async (): Promise<GroupShiftResult> => {
       if (automatic) { await automatic.done; automatic.capture() }
       if (offsets) await offsets
-      if (this.disposed || SOURCE_ROLES.some(role => generations[role] !== this.sourceGeneration[role])) return false
+      if (this.disposed || SOURCE_ROLES.some(role => generations[role] !== this.sourceGeneration[role])) return empty('superseded')
       const snapO = this.engine.snapshot('official')
       const snapC = this.engine.snapshot('commentary')
-      if (!snapO?.ready || !snapC?.ready) return false
-      const bounds = (role: SourceRole, snap: NonNullable<typeof snapO>) => {
-        const range = seekableRange(snap.timebase)
-        if (snap.timebase.kind !== 'live') return range
-        const video = this.engine.element(role)
-        const state = this.engine.getState()[role]
-        const end = clampLiveUserSeek(snap.timebase.seekableEnd, snap.timebase, {
-          bufferedEnd: currentBufferedEnd(video),
-          livePosition: this.engine.livePosition(role),
-          currentTime: snap.currentTime,
-          localBuffer: Boolean(state.descriptor?.url.includes('/buffer/')),
-        }).target
-        return { start: range.start, end }
-      }
-      const rangeO = bounds('official', snapO)
-      const rangeC = bounds('commentary', snapC)
+      if (!snapO?.ready || !snapC?.ready) return empty('not-ready')
+      const rangeO = this.roleSeekBounds('official', snapO)
+      const rangeC = this.roleSeekBounds('commentary', snapC)
       let actualDelta: number
       if (deltaSeconds < 0) {
         const backO = Math.max(0, snapO.currentTime - rangeO.start)
@@ -1109,7 +1553,7 @@ export class Session {
         actualDelta = -Math.min(Math.abs(deltaSeconds), backO, backC)
         if (Math.abs(actualDelta) < 0.05) {
           if (!options.silentAtEdge) this.notice('info', '已到可回看起点')
-          return false
+          return empty('edge-clamped')
         }
       } else {
         const fwdO = Math.max(0, rangeO.end - snapO.currentTime)
@@ -1120,7 +1564,7 @@ export class Session {
             const heldBack = Math.max(fwdO, fwdC) >= 1
             this.notice('info', heldBack ? '已在最新同步进度；调两路快慢请用中间对齐按钮' : '已到直播最新处')
           }
-          return false
+          return empty('edge-clamped')
         }
       }
       const beforeO = snapO.currentTime
@@ -1155,8 +1599,10 @@ export class Session {
           ).map(async item => item.video.play()))
         }
       }
-      if (this.disposed || SOURCE_ROLES.some(role => generations[role] !== this.sourceGeneration[role])) return false
-      const drift = (afterC - beforeC) - (afterO - beforeO)
+      if (this.disposed || SOURCE_ROLES.some(role => generations[role] !== this.sourceGeneration[role])) return empty('superseded')
+      const movedO = afterO - beforeO
+      const movedC = afterC - beforeC
+      const drift = movedC - movedO
       if (Math.abs(drift) >= 0.05) {
         const nextOffset = clampOffset(priorOffset + drift)
         this.applied = rewindForOffset(nextOffset)
@@ -1167,18 +1613,32 @@ export class Session {
       this.timeline.handleSeek(afterC)
       this.danmakuProcessor.reset()
       this.notify()
-      return okO && okC
+      const ok = okO && okC
+      return {
+        ok,
+        requestedDelta: deltaSeconds,
+        actualDelta: movedO,
+        shortfall: deltaSeconds - movedO,
+        interStreamDrift: drift,
+        ...(ok ? {} : { reason: 'seek-failed' as const }),
+      }
     }).finally(() => { this.playbackPending-- })
     this.playbackDrain = operation.catch(() => {})
     return operation
   }
-  private navigatePlayback(role: SourceRole, move: number | 'live' | { to: number }): Promise<boolean> {
+  private navigatePlayback(
+    role: SourceRole,
+    move: number | 'live' | { to: number },
+    options: { internal?: boolean } = {},
+  ): Promise<boolean> {
     if (!SOURCE_ROLES.includes(role) || this.disposed || this.playbackPending >= 32) return Promise.resolve(false)
     const generation = this.sourceGeneration[role]
     this.cancelLiveCatchup(false)
     this.playbackRecovery = null
     this.resetPlaybackObservation()
-    this.autoSync.cancel(true); ++this.autoRequestRevision
+    // Internal sync seeks (e.g. cast auto-follow) must not revoke auto-sync authorization
+    // or register as a manual user intervention.
+    this.autoSync.cancel(!options.internal); ++this.autoRequestRevision
     this.invalidateOffsetRequests()
     const automatic = this.automaticSeek
     const offsets = this.offsetDrain
@@ -1520,7 +1980,7 @@ export class Session {
   private trackDrift(at: number, paired: boolean): void {
     if (!this.drift.locked) return
     const running = () => this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized
-      && this.playingValue && this.canObservePlayback() && !this.suspended && SOURCE_ROLES.every(role => {
+      && this.playingValue && this.canObservePlayback() && !this.rateArbiter.isLiveCatchupActive() && !this.suspended && SOURCE_ROLES.every(role => {
         const video = this.engine.element(role)
         return !video.paused && !video.ended && !video.seeking && video.readyState >= 3
       })
@@ -1530,14 +1990,14 @@ export class Session {
     if (this.drift.tick(picture.currentTime, commentary.currentTime, at, headroom, this.settingsValue.seekThresholdSeconds)) {
       this.drift.clear()
       // Drop pre-discontinuity history before reacquiring the content match.
-      this.matchSampler?.dispose()
-      this.matchSampler = null
+      this.audioSampler?.dispose()
+      this.audioSampler = null
       void this.executeSync(false)
       return
     }
-    const sampler = this.matchSampler
-    if (sampler?.probeResidual) void this.drift.probe(at, () => sampler.probeResidual!(),
-      () => sampler === this.matchSampler && running() ? this.clockDifference() : null)
+    const sampler = this.audioSampler
+    if (sampler) void this.drift.probe(at, () => sampler.probeResidual(),
+      () => sampler === this.audioSampler && running() ? this.clockDifference() : null)
   }
 
   exportPlaybackDiagnostics(): ReturnType<PlaybackDiagnostics['export']> { return this.diagnostics.export() }
@@ -1632,8 +2092,17 @@ export class Session {
 
   private invalidateAutomaticWork(role: SourceRole): void {
     this.previousSourceResult = this.autoSync.result
-    this.matchSampler?.dispose()
-    this.matchSampler = null
+    this.audioSampler?.dispose()
+    this.audioSampler = null
+    this.cancelPeerSyncWait(false)
+    this.emitManualIntervention('source-change')
+    const peerRef = this.peerSyncActive ? this.peerReferenceRole() : null
+    if (peerRef && peerRef !== role) {
+      this.frameSampler?.resetRole(role)
+    } else {
+      this.frameSampler?.dispose()
+      this.frameSampler = null
+    }
     this.pendingCodecFallbackRemount.delete(role)
     this.proxyInstabilityAt[role] = []
     if (this.huyaFallbackPromptValue?.role === role) this.huyaFallbackPromptValue = null
@@ -1785,9 +2254,75 @@ export class Session {
     this.danmakuProcessor.reset()
     this.pausedClock = null
     this.chatLog = []
+    this.selfBilibiliIdentity = null
+    this.echoedBilibiliDmids.clear()
+    this.observedBilibiliDmids.clear()
     for (const listener of this.chatListeners) listener()
     this.danmakuState = { connected: false, room: null, error: null, pending: 0, dropped: 0 }
     this.notify()
+  }
+
+  setBilibiliSelfAccount(room: string | null, uid: string | null, inFlight = false): void {
+    this.selfBilibiliIdentity = room && uid ? { room, uid, inFlight } : null
+  }
+
+  subscribeBilibiliEcho(listener: (event: { room: string; dmid: string }) => void): () => void {
+    this.bilibiliEchoListeners.add(listener)
+    return () => this.bilibiliEchoListeners.delete(listener)
+  }
+
+  private rememberBoundedSet(set: Set<string>, value: string, limit: number): void {
+    if (set.has(value)) return
+    if (set.size >= limit) {
+      const oldest = set.values().next().value
+      if (oldest !== undefined) set.delete(oldest)
+    }
+    set.add(value)
+  }
+
+  recordLocalBilibiliSend(input: {
+    room: string
+    uid: string
+    nickname?: string
+    messageId?: string
+    text?: string
+    emotes?: import('../core/bilibiliMetadata').BilibiliEmote[]
+    emoteKind?: 'inline' | 'image'
+  }): { confirmed: boolean } {
+    if (this.danmakuState.room !== input.room) return { confirmed: false }
+    const dmid = typeof input.messageId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(input.messageId)
+      ? input.messageId
+      : undefined
+    if (dmid && this.observedBilibiliDmids.has(`${input.room}:${dmid}`)) {
+      this.rememberBoundedSet(this.echoedBilibiliDmids, `${input.room}:${dmid}`, 128)
+      return { confirmed: true }
+    }
+    if (dmid) {
+      this.rememberBoundedSet(this.echoedBilibiliDmids, `${input.room}:${dmid}`, 128)
+    }
+    const text = typeof input.text === 'string' ? input.text.trim() : ''
+    if (dmid && text) {
+      const bilibili = copyBilibiliMetadata({
+        bilibiliUid: input.uid,
+        bilibiliDmid: dmid,
+        ...(input.emotes?.length ? { emotes: input.emotes, bilibiliEmoteKind: input.emoteKind ?? 'inline' } : {}),
+      })
+      const snapshot = this.engine.snapshot('commentary')
+      const scheduleTime = snapshot?.currentTime ?? this.timeline.playhead
+      this.timeline.push({
+        id: `d${++this.noticeSeq}`,
+        text,
+        user: input.nickname?.trim() || '当前账号',
+        color: '#ffffff',
+        platform: 'bilibili',
+        selfSent: true,
+        ...bilibili,
+        scheduleTime,
+        room: input.room,
+        receivedAt: this.now(),
+      })
+    }
+    return { confirmed: false }
   }
 
   /** Park one relayed message. Public so tests and the mock generator can feed it. */
@@ -1813,7 +2348,7 @@ export class Session {
   }
 
   pushDanmaku(message: Pick<DanmakuMessage, 'text' | 'user' | 'color' | 'sender' | 'gift' | 'dms' | 'platform' | 'huyaGift' | 'system'
-    | 'douyuLotteryActivityId' | 'platformActivityKey' | 'huyaChat' | 'douyin'> & BilibiliMetadata & Partial<Pick<DanmakuMessage, 'receivedAt'>>): void {
+    | 'douyuLotteryActivityId' | 'platformActivityKey' | 'huyaChat' | 'douyin' | 'selfSent'> & BilibiliMetadata & Partial<Pick<DanmakuMessage, 'receivedAt'>>): void {
     const huya = message.platform === 'huya'
     const readOnly = isReadOnlyDanmakuPlatform(message.platform)
     const sender = readOnly ? null : normalizeDouyuSender(message.sender)
@@ -1825,6 +2360,47 @@ export class Session {
     if (message.gift !== undefined && !gift) return
     if (message.huyaGift !== undefined && !huyaGift) return
     const bilibili = message.platform === 'bilibili' ? copyBilibiliMetadata(message) : {}
+    const activeRoom = this.danmakuState.room ?? ''
+    const echoKey = message.platform === 'bilibili' && bilibili.bilibiliDmid && activeRoom
+      ? `${activeRoom}:${bilibili.bilibiliDmid}`
+      : null
+    if (echoKey) {
+      this.rememberBoundedSet(this.observedBilibiliDmids, echoKey, 256)
+      for (const listener of this.bilibiliEchoListeners) {
+        listener({ room: activeRoom, dmid: bilibili.bilibiliDmid! })
+      }
+      if (this.echoedBilibiliDmids.has(echoKey)) {
+        const mergeServerEcho = (existing: DanmakuMessage): DanmakuMessage => ({
+          ...existing,
+          user: message.user || existing.user,
+          color: message.color || existing.color,
+          ...bilibili,
+          selfSent: true,
+        })
+        const updatedPending = this.timeline.updatePending(
+          item => item.room === activeRoom && item.bilibiliDmid === bilibili.bilibiliDmid,
+          mergeServerEcho,
+        )
+        let updatedHistory = false
+        this.chatLog = this.chatLog.map(item => {
+          if (item.room !== activeRoom || item.bilibiliDmid !== bilibili.bilibiliDmid) return item
+          updatedHistory = true
+          return mergeServerEcho(item)
+        })
+        if (updatedHistory) {
+          for (const listener of this.chatListeners) listener()
+        }
+        if (updatedPending || updatedHistory) return
+      }
+    }
+    const isSelfBilibili = Boolean(
+      message.selfSent
+      || (message.platform === 'bilibili'
+        && this.selfBilibiliIdentity
+        && this.selfBilibiliIdentity.room === activeRoom
+        && bilibili.bilibiliUid !== undefined
+        && bilibili.bilibiliUid === this.selfBilibiliIdentity.uid),
+    )
     const isGift = !!gift || !!huyaGift || !!bilibili.bilibiliGift || message.douyin?.method === 'WebcastGiftMessage'
     const announcement = message.douyin?.method === 'WebcastRoomMessage'
     if (message.system && !isGift && !bilibili.superChat && !announcement) return
@@ -1833,15 +2409,18 @@ export class Session {
       // Gift notices keep media-time alignment and user blocking, but are not chat text.
       const user = message.user.trim().toLowerCase()
       if (this.settingsValue.danmaku.filter.blockedUsers.some(blocked => blocked.trim().toLowerCase() === user)) return
-    } else if (this.filter.reject(message)) return
+    } else if (!isSelfBilibili && this.filter.reject(message)) return
     const density = this.settingsValue.danmaku.density
     // Sampling on arrival, not on render: a dropped message never occupies a lane, so
-    // density behaves as a real load control rather than a visual one.
-    if (!isGift && density < 1 && Math.random() > density) return
+    // density behaves as a real load control rather than a visual one. Self-sent danmaku is exempt.
+    if (!isGift && !isSelfBilibili && density < 1 && Math.random() > density) return
     const snapshot = this.engine.snapshot('commentary')
-    const scheduleTime = snapshot
-      ? scheduleTimeFor(snapshot, { clock: this.liveEdge, nowMs: this.now() })
-      : this.timeline.playhead
+    const immediateSelfEcho = isSelfBilibili && Boolean(this.selfBilibiliIdentity?.inFlight || (echoKey && this.echoedBilibiliDmids.has(echoKey)))
+    const scheduleTime = immediateSelfEcho
+      ? (snapshot?.currentTime ?? this.timeline.playhead)
+      : snapshot
+        ? scheduleTimeFor(snapshot, { clock: this.liveEdge, nowMs: this.now() })
+        : this.timeline.playhead
     this.timeline.push({
       id: `d${++this.noticeSeq}`,
       text: message.text,
@@ -1849,6 +2428,7 @@ export class Session {
       color: message.color,
       ...(message.platform ? { platform: message.platform } : {}),
       ...(isGift || announcement ? { system: true } : {}),
+      ...(isSelfBilibili ? { selfSent: true } : {}),
       ...(sender ? { sender } : {}),
       ...(gift ? { gift } : {}),
       ...(huyaGift ? { huyaGift } : {}),
@@ -1943,6 +2523,12 @@ export class Session {
   drainDanmaku(): DanmakuMessage[] {
     const snapshot = this.engine.snapshot('commentary')
     const paused = snapshot !== null && this.engine.getState().commentary.paused
+    // During an anti-spoiler peer-sync wait hold, keep danmaku parked on the media timeline
+    // instead of flushing future messages early.
+    if (paused && this.peerWaitHold !== null) {
+      this.pausedClock = null
+      return []
+    }
     // While paused, media time stands still; the duplicate window keeps counting on the wall
     // clock from where playback stopped, or one merge group would swallow the whole pause.
     let mediaTime = snapshot?.currentTime ?? this.timeline.playhead
@@ -2046,8 +2632,12 @@ export class Session {
   /** Tear the session down for good. Only its owner may call this. */
   dispose(): void {
     if (this.disposed) return
+    this.cancelPeerSyncWait(false)
     this.cancelLiveCatchup(false)
+    this.rateArbiter.resetAll()
+    this.manualInterventionListeners.clear()
     this.stopPlaybackObservation()
+    this.releaseStorageSync?.()
     this.releaseFeatures?.()
     this.invalidateOffsetRequests()
     this.disposed = true
@@ -2061,7 +2651,8 @@ export class Session {
     this.stopScheduler()
     this.disconnectDanmaku()
     this.autoSync.dispose()
-    this.matchSampler?.dispose()
+    this.audioSampler?.dispose()
+    this.frameSampler?.dispose()
     this.engine.dispose()
     this.listeners.clear()
   }

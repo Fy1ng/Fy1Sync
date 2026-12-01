@@ -1,7 +1,7 @@
 /** Main-process services without Electron imports or a network listener. */
 
-import { isDomesticRouting, type NetworkPreferencesService } from '../electron/networkPreferences'
-import { timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
+import { InvalidNetworkPreferencePatch, isDomesticRouting, type NetworkPreferencePatch, type NetworkPreferencesService } from '../electron/networkPreferences'
+import { DEFAULT_MEDIA_NETWORK, timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
 import { validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
 import { MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
 import { types as utilTypes } from 'node:util'
@@ -25,7 +25,7 @@ import type { SourceRole } from '../src/core/types'
 import type { BufferState } from '../electron/bufferManager'
 import type { LoginPlatform, LoginResult, LoginStatus } from '../electron/login'
 import { isLoginPlatform } from '../electron/cookies'
-import { isDecoderMode, type DecoderPreferencesService } from '../electron/decoderPreferences'
+import { isDecoderMode, isDirectCompositionMode, type DecoderPreferencesService } from '../electron/decoderPreferences'
 import type { ToolsService } from '../electron/toolsService'
 import type { AcquisitionDiagnosticsService } from '../electron/diagnosticContracts'
 import { DouyuAccountError, isDouyuAccountId, type DouyuAccountManager } from '../electron/douyuAccounts'
@@ -38,6 +38,8 @@ import type { FeatureApi } from './featureApi'
 import type { FeatureCallContext, FeatureEvent } from '../electron/featureContracts'
 import type { DouyinMessageSender } from './douyin/messageSender'
 import { douyinMessageRoom, douyinMessageText } from '../src/core/douyinMessage'
+import type { BilibiliMessageSender } from './bilibili/messageSender'
+import { bilibiliEmoteUnique, bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../src/core/bilibiliMessage'
 
 export interface AcquisitionService {
   resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions): Promise<ResolveResult>
@@ -66,11 +68,15 @@ export type DesktopServiceDeps = {
   douyuTasks?: DouyuTaskManager
   douyuRenewal?: DouyuRenewalService
   douyinMessages?: Pick<DouyinMessageSender, 'state' | 'send'>
+  bilibiliMessages?: Pick<BilibiliMessageSender, 'state' | 'send'>
   features?: FeatureApi
 }
 
 export type DesktopService = {
-  invoke: (method: unknown, args: unknown, context?: FeatureCallContext & { readonly isCurrent?: () => boolean }) => Promise<ApiResult<unknown>>
+  invoke: (method: unknown, args: unknown, context?: FeatureCallContext & {
+    readonly isCurrent?: () => boolean
+    readonly signal?: AbortSignal
+  }) => Promise<ApiResult<unknown>>
   relay: DanmakuRelay
   resolveDouyuRoom: ResolveDouyuRoom
   resolveHuyaRoom: (input: string) => Promise<HuyaDanmakuRoom>
@@ -114,6 +120,17 @@ function fields(args: unknown, required: string[], optional: string[] = []): arg
   return record(args)
     && required.every((key) => Object.hasOwn(args, key))
     && Object.keys(args).every((key) => required.includes(key) || optional.includes(key))
+}
+
+function isNetworkPreferencePatch(value: unknown): value is NetworkPreferencePatch {
+  if (!fields(value, [], ['domesticRouting', 'media', 'sourceRules']) || !Object.values(value).some(field => field !== undefined)) return false
+  const { domesticRouting, media, sourceRules } = value
+  if (domesticRouting !== undefined && !isDomesticRouting(domesticRouting)) return false
+  if (media !== undefined && (!record(media) || Object.entries(media).some(([key, field]) =>
+    key === 'sourceRules' || !Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) || field === undefined))) return false
+  return sourceRules === undefined || (fields(sourceRules, ['upsert', 'remove'])
+    && validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, sourceRules: sourceRules.upsert }) && Array.isArray(sourceRules.upsert)
+    && Array.isArray(sourceRules.remove) && sourceRules.remove.every(origin => typeof origin === 'string'))
 }
 
 function isPlatform(value: unknown): value is PlatformKind {
@@ -220,6 +237,51 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (!context?.isCurrent?.()) return fail('room-changed', '请先在当前窗口连接目标抖音房间')
             if (!deps.douyinMessages) return fail('not-available', '抖音发送服务不可用')
             return { ok:true, value:await deps.douyinMessages.send({ room:args.room, text:douyinMessageText(args.text)!, expectedUid:args.expectedUid }, undefined, context.isCurrent) }
+          }
+          case 'getPlatformSendState': {
+            if (!fields(args, ['room'], ['refresh']) || typeof args.room !== 'string'
+              || (args.refresh !== undefined && args.refresh !== true)) {
+              return fail('invalid-arguments', '平台账号状态参数无效')
+            }
+            if (bilibiliMessageRoom(args.room)) {
+              if (!deps.bilibiliMessages) return fail('not-available', '哔哩哔哩发送服务不可用')
+              return { ok: true, value: await deps.bilibiliMessages.state(args.room, undefined, args.refresh === true) }
+            }
+            return fail('invalid-arguments', '暂不支持该平台发送弹幕')
+          }
+          case 'sendPlatformMessage': {
+            if (!fields(args, ['room', 'text', 'expectedUid'], ['reply', 'dmType']) || typeof args.room !== 'string') {
+              return fail('invalid-arguments', '弹幕发送参数无效')
+            }
+            if (bilibiliMessageRoom(args.room)) {
+              const isEmote = args.dmType === 1
+              if (args.dmType !== undefined && args.dmType !== 1) {
+                return fail('invalid-arguments', '哔哩哔哩弹幕类型无效')
+              }
+              const text = isEmote ? bilibiliEmoteUnique(args.text) : bilibiliMessageText(args.text)
+              const reply = bilibiliMessageReply(args.reply)
+              if (!text || reply === null || (isEmote && reply !== undefined)
+                || typeof args.expectedUid !== 'string' || !/^[1-9]\d{0,19}$/.test(args.expectedUid)) {
+                return fail('invalid-arguments', '哔哩哔哩发送参数无效')
+              }
+              if (!context?.isCurrent?.()) return fail('room-changed', '请先在当前窗口连接目标直播间')
+              if (!deps.bilibiliMessages) return fail('not-available', '哔哩哔哩发送服务不可用')
+              return {
+                ok: true,
+                value: await deps.bilibiliMessages.send(
+                  {
+                    room: args.room,
+                    text,
+                    expectedUid: args.expectedUid,
+                    ...(isEmote ? { dmType: 1 as const } : {}),
+                    ...(reply ? { reply } : {}),
+                  },
+                  context.signal,
+                  context.isCurrent,
+                ),
+              }
+            }
+            return fail('invalid-arguments', '暂不支持该平台发送弹幕')
           }
           case 'listDouyuAccounts': {
             if (args !== undefined) return fail('invalid-arguments', '此接口不接受参数')
@@ -388,6 +450,14 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             return deps.networkPreferences ? { ok: true, value: await deps.networkPreferences.get() } : fail('not-available', '网络设置不可用')
           }
           case 'setNetworkPreferences': {
+            if (fields(args, ['patch']) && isNetworkPreferencePatch(args.patch)) {
+              if (!deps.networkPreferences) return fail('not-available', '网络设置不可用')
+              try { return { ok: true, value: await deps.networkPreferences.patch(args.patch) } }
+              catch (error) {
+                if (error instanceof InvalidNetworkPreferencePatch) return fail('invalid-arguments', '合并后的网络设置无效，请检查代理地址和来源规则')
+                throw error
+              }
+            }
             if (!fields(args, ['domesticRouting'], ['media']) || !isDomesticRouting(args.domesticRouting)
               || args.media !== undefined && !validMediaNetwork(args.media)) return fail('invalid-arguments', '网络设置无效')
             return deps.networkPreferences ? { ok: true, value: await deps.networkPreferences.set(args.domesticRouting,
@@ -399,10 +469,22 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             return { ok: true, value: deps.decoderPreferences.get() }
           }
           case 'setDecoderPreferences': {
-            if (!fields(args, ['mode']) || !isDecoderMode(args.mode)) return fail('invalid-arguments', '解码设置参数无效')
+            if (!fields(args, [], ['mode', 'directComposition'])
+              || (args.mode === undefined && args.directComposition === undefined)
+              || (args.mode !== undefined && !isDecoderMode(args.mode))
+              || (args.directComposition !== undefined && !isDirectCompositionMode(args.directComposition))) {
+              return fail('invalid-arguments', '解码设置参数无效')
+            }
             if (!deps.decoderPreferences) return fail('not-available', '解码设置不可用')
-            try { return { ok: true, value: await deps.decoderPreferences.set(args.mode) } }
-            catch { return fail('settings-write-failed', '解码设置保存失败，请重试') }
+            try {
+              return {
+                ok: true,
+                value: await deps.decoderPreferences.set({
+                  ...(args.mode !== undefined ? { mode: args.mode } : {}),
+                  ...(args.directComposition !== undefined ? { directComposition: args.directComposition } : {}),
+                }),
+              }
+            } catch { return fail('settings-write-failed', '解码设置保存失败，请重试') }
           }
           case 'health': {
             if (args !== undefined) return fail('invalid-arguments', '此接口不接受参数')
@@ -535,7 +617,7 @@ export function createResolverDeps(proxy: ProxyConfig, registerMedia: (url: stri
   let playlistAccess: MediaAccess | undefined
   const request = async (url: string, init?: RequestInit, mode: 'text' | 'binary' | 'page' = 'text') => {
     try {
-      const signal = timeoutSignal(network?.media?.requestTimeoutMs ?? proxy.requestTimeoutMs, network?.signal)
+      const signal = timeoutSignal(proxy.requestTimeoutMs, network?.signal)
       const { response, finalUrl } = await safeFetch(url, { ...proxy, enabled: true }, {
         method: init?.method ?? 'GET',
         headers: { accept: 'application/json, text/plain, */*', ...(init?.headers as Record<string, string> | undefined) },
@@ -563,7 +645,7 @@ export function createResolverDeps(proxy: ProxyConfig, registerMedia: (url: stri
     fetchPage: async (url: string, init?: RequestInit) => await request(url, init, 'page') as import('./platforms/types').PlatformPage,
     fetchPlaylist: async (url: string) => {
       const signal = timeoutSignal(network?.media?.requestTimeoutMs ?? proxy.requestTimeoutMs, network?.signal)
-      playlistAccess = mediaEntry(url)
+      playlistAccess = mediaChild(mediaEntry(url))
       const { response, finalUrl } = await safeFetch(url, mediaRequestPolicy(proxy), { signal, fetchImpl, network, mediaAccess: playlistAccess })
       if (!response.ok) { await response.body?.cancel(); throw new StreamFailureError(httpFailure(response.status)) }
       return { text: await readPlatformText(response, signal), finalUrl: finalUrl.href }

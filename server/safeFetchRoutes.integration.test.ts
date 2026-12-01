@@ -127,9 +127,9 @@ describe('safeFetch with ordered system proxy candidates', () => {
     const target = await listen(createHttpServer((_request, response) => { received(); response.end('explicit-direct') }))
     const context = system(`PROXY 127.0.0.1:${await refusedPort()}; DIRECT`)
     const resolve = vi.fn(async () => ['127.0.0.1'])
-    const result = await safeFetch(`http://fixture.invalid:${target.port}/`, policy, { ...context, resolve, fetchImpl })
+    const result = await safeFetch(`http://fixture.local:${target.port}/`, policy, { ...context, resolve, fetchImpl })
     expect(await result.response.text()).toBe('explicit-direct')
-    expect(resolve).toHaveBeenCalledExactlyOnceWith('fixture.invalid')
+    expect(resolve).toHaveBeenCalledExactlyOnceWith('fixture.local')
     expect(received).toHaveBeenCalledOnce()
   })
 
@@ -205,6 +205,41 @@ describe('safeFetch with ordered system proxy candidates', () => {
     expect(first.requests).toHaveLength(1)
     expect(second.requests).toHaveLength(0)
     expect(resolve).not.toHaveBeenCalled()
+  })
+
+  it.each(['DIRECT', 'HTTP', 'SOCKS5'] as const)('marks a POST body written over %s even when the response is lost', async route => {
+    const onRequestBodySent = vi.fn()
+    const received = vi.fn()
+    const target = await listen(createHttpServer(request => {
+      let body = ''
+      request.on('data', chunk => { body += String(chunk) })
+      request.on('end', () => { received(body); request.socket.destroy() })
+    }))
+    const pac = route === 'DIRECT' ? route : route === 'HTTP' ? (await httpProxy(target.port)).pac : (await socksProxy(target.port)).pac
+    const host = route === 'DIRECT' ? 'fixture.local' : 'fixture.invalid'
+    await expect(safeFetch(`http://${host}:${target.port}/`, policy, {
+      ...system(pac), resolve: async () => ['127.0.0.1'], method: 'POST', body: 'fixture-once', onRequestBodySent,
+    })).rejects.toThrow()
+    expect(received).toHaveBeenCalledExactlyOnceWith('fixture-once')
+    expect(onRequestBodySent).toHaveBeenCalledOnce()
+  })
+
+  it('aborts a stalled proxy handshake before the POST is written', async () => {
+    const onRequestBodySent = vi.fn()
+    const received = vi.fn()
+    const target = await listen(createHttpServer((_request, response) => { received(); response.end() }))
+    const proxy = await httpProxy(target.port, 'stall')
+    const controller = new AbortController()
+    const pending = safeFetch(`http://fixture.invalid:${target.port}/`, policy, {
+      ...system(proxy.pac), method: 'POST', body: 'fixture-cancelled', signal: controller.signal, onRequestBodySent,
+    })
+    const aborted = expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.waitFor(() => expect(proxy.requests).toHaveLength(1))
+    controller.abort()
+    await aborted
+    expect(onRequestBodySent).not.toHaveBeenCalled()
+    expect(received).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(proxy.sockets.size).toBe(0))
   })
 
   it('bounds a stalled CONNECT handshake without silently trying DIRECT', async () => {

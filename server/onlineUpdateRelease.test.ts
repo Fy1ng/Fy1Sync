@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { generateOnlineUpdateKeys, prepareOnlineUpdateRelease, runOnlineUpdateRelease, type OnlineUpdateReleaseOptions, type OnlineUpdateReleaseValidators } from '../scripts/online-update-release.mjs'
@@ -21,7 +21,7 @@ describe('offline signed application update publisher', () => {
   let keys: Awaited<ReturnType<typeof generateOnlineUpdateKeys>>
 
   beforeEach(async () => {
-    directory = await mkdtemp(path.join(tmpdir(), 'fy1sync-update-publisher-'))
+    directory = await mkdtemp(path.join(await realpath(tmpdir()), 'fy1sync-update-publisher-'))
     keys = await generateOnlineUpdateKeys(path.join(directory, 'private'))
     const clientDirectory = path.join(directory, 'client')
     await mkdir(path.join(clientDirectory, 'assets'), { recursive: true })
@@ -40,7 +40,7 @@ describe('offline signed application update publisher', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks()
-    if (path.dirname(path.resolve(directory)) !== path.resolve(tmpdir()) || !path.basename(directory).startsWith('fy1sync-update-publisher-')) throw new Error('Invalid test cleanup path')
+    if (path.dirname(directory) !== await realpath(tmpdir()) || !path.basename(directory).startsWith('fy1sync-update-publisher-')) throw new Error('Invalid test cleanup path')
     await rm(directory, { recursive: true, force: true })
   })
 
@@ -66,21 +66,60 @@ describe('offline signed application update publisher', () => {
     await mkdir(path.join(options.clientDirectory!, 'test-sources'))
     await writeFile(path.join(options.clientDirectory!, 'test-sources/private.json'), 'SYNTHETIC_PRIVATE_FIXTURE')
     const result = await prepareOnlineUpdateRelease(options)
-    const envelope = JSON.parse(await readFile(result.manifestPath, 'utf8'))
+    const manifestBytes = await readFile(result.manifestPath)
+    const aliasBytes = await readFile(path.join(result.destination, 'manifest.txt'))
+    expect(aliasBytes).toEqual(manifestBytes)
+    const envelope = JSON.parse(manifestBytes.toString('utf8'))
     expect(verifyOnlineUpdateCatalog(envelope, result.source)).toEqual(result.catalog)
     const entry = result.catalog.frontend!
+    expect(entry.path).toBe(`frontends/${entry.sha256}.json`)
     const bytes = await readFile(path.join(options.destination, entry.path))
+    const alias = await readFile(path.join(options.destination, `frontends/${entry.sha256}.txt`))
+    expect(alias).toEqual(bytes)
     expect(entry).toMatchObject({ revision: 2, bridgeVersion: frontendBuild.bridgeVersion, bytes: bytes.length, sha256: sha(bytes), minAppVersion: appPackage.version, maxAppVersion: appPackage.version })
     const bundle = validateFrontendBundle(JSON.parse(bytes.toString('utf8')), entry)
+    expect(validateFrontendBundle(JSON.parse(alias.toString('utf8')), entry)).toEqual(bundle)
     expect(bundle.files.map(file => file.path)).toEqual(['index.html', 'assets/index-abcd1234.css', 'assets/index-abcd1234.js'])
     expect(result.catalog.application).toBeNull()
-    expect(await readdir(options.destination)).toEqual(['frontends', 'history', 'manifest.json'])
+    expect(await readdir(options.destination)).toEqual(['frontends', 'history', 'manifest.json', 'manifest.txt'])
     const historyNames = await readdir(path.join(options.destination, 'history'))
     expect(historyNames).toEqual([`1-${sha(Buffer.from(envelope.payload, 'base64'))}.json`])
     expect(JSON.parse(await readFile(path.join(options.destination, 'history', historyNames[0]!), 'utf8'))).toEqual(envelope)
     const allText = bundle.files.map(file => Buffer.from(file.content, 'base64').toString('utf8')).join('\n')
     expect(allText).not.toMatch(/SYNTHETIC_PRIVATE|PRIVATE KEY/)
     expect(JSON.stringify(envelope)).not.toContain((await readFile(keys.privatePath, 'utf8')).trim())
+  })
+
+  it('updates a stale text alias to the latest revision through the prepare command', async () => {
+    const first = await prepareOnlineUpdateRelease(options)
+    const alias = path.join(first.destination, 'manifest.txt')
+    const original = await readFile(alias)
+    const second = await prepareOnlineUpdateRelease({ ...options, revision: 3, catalogRevision: 2 })
+    await writeFile(alias, original)
+    const imported = await prepareOnlineUpdateRelease({ ...options, destination: path.join(directory, 'new-public'),
+      clientDirectory: undefined, revision: undefined, previousManifest: alias, catalogRevision: 3 })
+    expect(imported.catalog.frontend).toEqual(second.catalog.frontend)
+
+    await runOnlineUpdateRelease(['prepare', '--out', first.destination, '--key', keys.privatePath,
+      '--source', options.sourcePath, '--catalog-revision', '3'])
+    const updated = await readFile(alias)
+    expect(updated).toEqual(await readFile(first.manifestPath))
+    expect(verifyOnlineUpdateCatalog(JSON.parse(updated.toString('utf8')), first.source)).toEqual({ ...second.catalog, revision: 3 })
+  }, 30_000)
+
+  it('preserves a frontend from a text-only release and restores both resource names', async () => {
+    const first = await prepareOnlineUpdateRelease(options)
+    const frontendPath = first.catalog.frontend!.path
+    const aliasPath = frontendPath.replace(/\.json$/, '.txt')
+    const asset = await readFile(path.join(first.destination, aliasPath))
+    await rm(first.manifestPath)
+    await rm(path.join(first.destination, frontendPath))
+
+    const next = await prepareOnlineUpdateRelease({ ...options, clientDirectory: undefined, revision: undefined, catalogRevision: 2 })
+    expect(next.catalog.frontend).toEqual(first.catalog.frontend)
+    expect(await readFile(path.join(next.destination, frontendPath))).toEqual(asset)
+    expect(await readFile(path.join(next.destination, aliasPath))).toEqual(asset)
+    expect(await readFile(next.manifestPath)).toEqual(await readFile(path.join(next.destination, 'manifest.txt')))
   })
 
   it('generates deterministic frontend content and signatures for the same inputs', async () => {
@@ -127,7 +166,7 @@ describe('offline signed application update publisher', () => {
     const installer = await readFile(app.installerPath!)
     expect(entry).toMatchObject({ version: '0.3.0', bytes: installer.length, sha256: sha(installer) })
     expect(await readFile(path.join(options.destination, 'installers', `${entry.sha256}.exe`))).toEqual(installer)
-    expect(await readdir(options.destination)).toEqual(['history', 'installers', 'manifest.json'])
+    expect(await readdir(options.destination)).toEqual(['history', 'installers', 'manifest.json', 'manifest.txt'])
   }, 30_000)
 
   it('rejects unsafe directory relationships and preserves unrelated output', async () => {

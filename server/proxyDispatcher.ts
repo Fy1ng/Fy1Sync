@@ -25,46 +25,53 @@ function socksError(message: string, code: string): Error {
   return Object.assign(new Error(message), { code })
 }
 
-function parseIPv6(address: string): Buffer {
-  const buffer = Buffer.alloc(16)
-  let normalized = address
-  if (address.includes('.')) {
-    const lastColon = address.lastIndexOf(':')
-    const ipv4 = address.slice(lastColon + 1)
-    if (isIPv4(ipv4)) {
-      const octets = ipv4.split('.').map(Number)
-      const high = ((octets[0]! << 8) | octets[1]!).toString(16)
-      const low = ((octets[2]! << 8) | octets[3]!).toString(16)
-      normalized = `${address.slice(0, lastColon)}:${high}:${low}`
-    }
+export function parseIPv6(address: string): Buffer {
+  const bare = address.replace(/^\[|\]$/g, '').split('%')[0]!
+  if (!isIPv6(bare)) throw socksError(`Invalid IPv6 address: ${address}`, 'UND_ERR_SOCKS5_ADDR_TYPE')
+  let normalized = bare
+  if (bare.includes('.')) {
+    const lastColon = bare.lastIndexOf(':')
+    const ipv4 = bare.slice(lastColon + 1)
+    if (lastColon === -1 || !isIPv4(ipv4)) throw socksError(`Invalid IPv6 address: ${address}`, 'UND_ERR_SOCKS5_ADDR_TYPE')
+    const octets = ipv4.split('.').map(Number)
+    const high = ((octets[0]! << 8) | octets[1]!).toString(16)
+    const low = ((octets[2]! << 8) | octets[3]!).toString(16)
+    // Preserve the colon (including the second colon of `::`) before the synthesized hextets.
+    normalized = `${bare.slice(0, lastColon + 1)}${high}:${low}`
   }
-  const doubleColon = normalized.indexOf('::')
-  if (doubleColon !== -1) {
-    const before = normalized.slice(0, doubleColon)
-    const after = normalized.slice(doubleColon + 2)
-    const beforeParts = before ? before.split(':') : []
-    const afterParts = after ? after.split(':') : []
-    let offset = 0
-    for (const part of beforeParts) { buffer.writeUInt16BE(parseInt(part, 16), offset); offset += 2 }
-    offset = 16 - afterParts.length * 2
-    for (const part of afterParts) { buffer.writeUInt16BE(parseInt(part, 16), offset); offset += 2 }
+  const halves = normalized.split('::')
+  if (halves.length > 2) throw socksError(`Invalid IPv6 address: ${address}`, 'UND_ERR_SOCKS5_ADDR_TYPE')
+  const beforeParts = halves[0] ? halves[0].split(':') : []
+  const afterParts = halves.length === 2 && halves[1] ? halves[1].split(':') : []
+  let parts: string[]
+  if (halves.length === 2) {
+    const missing = 8 - beforeParts.length - afterParts.length
+    if (missing < 1) throw socksError(`Invalid IPv6 address: ${address}`, 'UND_ERR_SOCKS5_ADDR_TYPE')
+    parts = [...beforeParts, ...Array<string>(missing).fill('0'), ...afterParts]
   } else {
-    const parts = normalized.split(':')
-    for (let index = 0; index < parts.length; index++) buffer.writeUInt16BE(parseInt(parts[index]!, 16), index * 2)
+    if (beforeParts.length !== 8) throw socksError(`Invalid IPv6 address: ${address}`, 'UND_ERR_SOCKS5_ADDR_TYPE')
+    parts = beforeParts
+  }
+  const buffer = Buffer.alloc(16)
+  for (let index = 0; index < 8; index++) {
+    const part = parts[index]!
+    if (!/^[0-9a-f]{1,4}$/i.test(part)) throw socksError(`Invalid IPv6 address: ${address}`, 'UND_ERR_SOCKS5_ADDR_TYPE')
+    buffer.writeUInt16BE(parseInt(part, 16), index * 2)
   }
   return buffer
 }
 
 function buildSocks5ConnectRequest(targetHost: string, targetPort: number): Buffer {
   const bare = targetHost.replace(/^\[|\]$/g, '')
+  const ipv6Candidate = bare.includes(':') && bare.includes('%') ? bare.split('%')[0]! : bare
   let type: number
   let address: Buffer
   if (isIPv4(bare)) {
     type = 0x01
     address = Buffer.from(bare.split('.').map(Number))
-  } else if (isIPv6(bare)) {
+  } else if (isIPv6(ipv6Candidate)) {
     type = 0x04
-    address = parseIPv6(bare)
+    address = parseIPv6(ipv6Candidate)
   } else {
     const domain = Buffer.from(bare, 'utf8')
     if (!domain.length || domain.length > 255) throw socksError('Invalid SOCKS5 target host', 'UND_ERR_SOCKS5_ADDR_TYPE')
@@ -352,10 +359,18 @@ export function createProxyDispatcher(
     owner?.sockets.add(socket)
     socket.once('close', () => { sockets.delete(socket); owner?.sockets.delete(socket) })
   }
+  const sanitizeConnectOptions = <T extends { hostname: string; servername?: string }>(options: T): T => {
+    const rawServername = options.servername?.replace(/^\[|\]$/g, '')
+    if (rawServername && isIP(rawServername) !== 0) {
+      const { servername: _dropped, ...rest } = options
+      return rest as T
+    }
+    return options
+  }
   const tracked: buildConnector.connector = (options, callback) => {
     const owner = pending.getStore()
     if (owner?.cancelled) { queueMicrotask(() => callback(owner.cancelled!, null)); return }
-    const socket = connect(options, (error, connected) => {
+    const socket = connect(sanitizeConnectOptions(options), (error, connected) => {
       if (error) {
         if (CONNECT_CODES.has(String((error as NodeJS.ErrnoException).code))) markProxyConnectFailure(error)
         callback(error, null)
@@ -388,9 +403,13 @@ export function createProxyDispatcher(
           }
           if (opts.protocol !== 'https:') { callback(null, socket); return }
           const bareHost = opts.hostname.replace(/^\[|\]$/g, '')
-          const servername = opts.servername || (isIP(bareHost) === 0 ? opts.hostname : undefined)
+          const rawServername = opts.servername?.replace(/^\[|\]$/g, '')
+          const servername = rawServername && isIP(rawServername) === 0
+            ? opts.servername
+            : (isIP(bareHost) === 0 ? opts.hostname : undefined)
+          const { servername: _ignored, ...restOpts } = opts
           const tlsSocket = endpointConnect({
-            ...opts,
+            ...restOpts,
             ...(servername ? { servername } : {}),
             httpSocket: socket,
           }, callback) as unknown as Socket

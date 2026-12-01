@@ -78,26 +78,26 @@ export function checkUrlSyntax(raw: string, config: RequestPolicy): UrlCheck {
 }
 
 async function resolveTarget(url: URL, resolve: Resolver, proxied: boolean): Promise<UrlCheck> {
+  // Resolve once and retain valid addresses for the direct connection.
+  // Literal IP addresses are retained even on proxied routes so private/loopback boundaries still apply.
+  const bare = url.hostname.replace(/^\[|\]$/g, '')
+  if (isIP(bare)) {
+    return { ok: true, url, addresses: [bare] }
+  }
   if (proxied) return { ok: true, url, addresses: [] }
 
-  // Resolve once and retain valid addresses for the direct connection.
   let addresses: string[]
-  const literal = isIP(url.hostname.replace(/^\[|\]$/g, ''))
-  if (literal) {
-    addresses = [url.hostname.replace(/^\[|\]$/g, '')]
-  } else {
-    try {
-      addresses = await resolve(url.hostname)
-    } catch (error) {
-      return {
-        ok: false,
-        reason: 'dns-failed',
-        detail: `域名解析失败：${error instanceof Error ? error.message : String(error)}`,
-      }
+  try {
+    addresses = await resolve(url.hostname)
+  } catch (error) {
+    return {
+      ok: false,
+      reason: 'dns-failed',
+      detail: `域名解析失败：${error instanceof Error ? error.message : String(error)}`,
     }
-    if (!validAddresses(addresses)) {
-      return { ok: false, reason: 'dns-failed', detail: '域名没有返回有界且有效的 IP 地址' }
-    }
+  }
+  if (!validAddresses(addresses)) {
+    return { ok: false, reason: 'dns-failed', detail: '域名没有返回有界且有效的 IP 地址' }
   }
   // Retain an immutable snapshot of this lookup, not a resolver-owned array.
   addresses = [...new Set(addresses)]
@@ -125,6 +125,10 @@ export type SafeFetchOptions = {
   manualRedirect?: boolean
   resolve?: Resolver
   fetchImpl?: typeof fetch
+  /** Called after route and DNS validation, immediately before starting the request. */
+  beforeRequest?: () => void
+  /** Called when a request body is written to the transport. */
+  onRequestBodySent?: () => void
   /** Owned by a trusted service, never renderer input. Every reuse still validates DNS. */
   dispatcherPool?: PinnedDispatcherPool
   network?: NetworkContext
@@ -175,6 +179,12 @@ export function createPinnedDispatcher(hostname: string, addresses: readonly str
       // Literal addresses bypass Node's lookup callback, so validate the connect
       // hostname as well. Preserve the original hostname, Host header and TLS SNI.
       if (options.hostname.toLowerCase().replace(/^\[|\]$/g, '') !== host) { callback(reject(), null); return }
+      const rawServername = options.servername?.replace(/^\[|\]$/g, '')
+      if (rawServername && isIP(rawServername) !== 0) {
+        const { servername: _dropped, ...rest } = options
+        connect(rest, callback)
+        return
+      }
       connect(options, callback)
     },
   })
@@ -246,43 +256,41 @@ export async function safeFetch(
   const resolve = options.resolve ?? dnsResolver
   let target = raw
   const network = options.network ?? networkContext()
+  const isMedia = 'purpose' in config && config.purpose === 'media'
+  const media = isMedia ? network.media : undefined
   let headers = { ...options.headers }
   let method = options.method ?? 'GET'
   let body = options.body
-  if (network.media) {
+  // Only convert user:pass@ URL credentials from the caller's initial media URL, never from redirect Location headers.
+  if (media) {
     const input = mediaUrlCredentials(raw, headers)
     target = input.url.href
     headers = input.headers
   }
-  const timeoutMs = network.media?.requestTimeoutMs ?? config.requestTimeoutMs
+  const timeoutMs = media?.requestTimeoutMs ?? config.requestTimeoutMs
   const signal = options.signal ? network.signal ? AbortSignal.any([options.signal, network.signal]) : options.signal : timeoutSignal(timeoutMs, network.signal)
-  const maxRedirects = network.media ? network.media.maxRedirects || Infinity : config.maxRedirects
-  const access = 'purpose' in config && config.purpose === 'media' ? options.mediaAccess ?? mediaEntry(raw) : undefined
+  const maxRedirects = media ? media.maxRedirects || Infinity : config.maxRedirects
+  const access = isMedia ? options.mediaAccess ?? mediaEntry(target) : undefined
   const visited = new Set<string>()
+  const leftOrigins = new Set<string>()
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     signal.throwIfAborted()
-    if (network.media) {
-      const input = mediaUrlCredentials(target, headers)
-      target = input.url.href; headers = input.headers
-    }
-    const sourceRule = mediaSourceRule(network.media, target)
+    const syntax = checkUrlSyntax(target, config)
+    if (!syntax.ok) throw new ProxyError(syntax.reason, syntax.detail, 403)
+    const sourceRule = media && !leftOrigins.has(syntax.url.origin) ? mediaSourceRule(media, syntax.url.href) : undefined
     const requestHeaders = { ...headers }
     for (const [name, value] of Object.entries(sourceRule?.headers ?? {})) {
       for (const previous of Object.keys(requestHeaders)) if (previous.toLowerCase() === name.toLowerCase()) delete requestHeaders[previous]
       requestHeaders[name] = value
     }
     const credentials = hasSensitiveHeaders(requestHeaders)
-    // Anonymous playback reads are independent of the built-in platform API list.
-    const requestPolicy = network.media && (!credentials || sourceRule) && !options.manualRedirect ? { ...config, purpose: 'media' as const } : config
-    const syntax = checkUrlSyntax(target, requestPolicy)
-    if (!syntax.ok) throw new ProxyError(syntax.reason, syntax.detail, 403)
-    const tls = mediaTlsPolicy(network.media, target, credentials)
-    if (network.media && visited.has(syntax.url.href)) throw new ProxyError('too-many-redirects', '重定向形成循环', 502)
+    const tls = media ? mediaTlsPolicy(media, syntax.url.href, credentials) : { verifyTls: true, verifyProxyTls: true }
+    if (media && visited.has(syntax.url.href)) throw new ProxyError('too-many-redirects', '重定向形成循环', 502)
     // Unlimited redirects must not create an unlimited in-memory URL history.
     if (visited.size >= 256) visited.delete(visited.values().next().value!)
     visited.add(syntax.url.href)
-    const routes = routeCandidates(await withSignal(() => network.route(target), signal))
+    const routes = routeCandidates(await withSignal(() => network.route(syntax.url.href), signal))
     let response: Response | undefined
     for (let index = 0; index < routes.length; index++) {
       const route = routes[index]!
@@ -294,7 +302,7 @@ export async function safeFetch(
       }
       const check = await withSignal(() => resolveTarget(syntax.url, resolve, routeUsesRemoteDns(route)), signal)
       if (!check.ok) throw new ProxyError(check.reason, check.detail, 403)
-      if (access && !network.media?.allowPrivate && !access.scope.permits(check.url, check.addresses, access.entry && hop === 0, false)) {
+      if (access && !media?.allowPrivate && !access.scope.permits(check.url, check.addresses, access.entry && hop === 0, false)) {
         throw new ProxyError('media-network-boundary', '自动发现的媒体资源跨到了未授权的本机或局域网来源，请手动添加该来源', 403)
       }
       signal.throwIfAborted()
@@ -305,10 +313,23 @@ export async function safeFetch(
       const abort = () => { void dispatcher.destroy().catch(() => {}) }
       if (!pooled) signal.addEventListener('abort', abort, { once: true })
       try {
-        const init: RequestInit & { dispatcher: Dispatcher } = {
+        const onRequestBodySent = options.onRequestBodySent
+        const requestDispatcher: Pick<Dispatcher, 'dispatch'> = onRequestBodySent ? {
+          dispatch: (request, handler) => {
+            const original = handler.onBodySent
+            handler.onBodySent = (...args) => {
+              onRequestBodySent()
+              original?.apply(handler, args)
+            }
+            return dispatcher.dispatch(request, handler)
+          },
+        } : dispatcher
+        const init: RequestInit & { dispatcher: Pick<Dispatcher, 'dispatch'> } = {
           method, headers: requestHeaders, body,
-          redirect: 'manual', signal, dispatcher,
+          redirect: 'manual', signal, dispatcher: requestDispatcher,
         }
+        options.beforeRequest?.()
+        signal.throwIfAborted()
         response = await doFetch(check.url, init)
         if (signal.aborted) { await response.body?.cancel().catch(() => {}); signal.throwIfAborted() }
         access?.scope.permits(check.url, check.addresses, access.entry && hop === 0)
@@ -335,10 +356,11 @@ export async function safeFetch(
     await response.body?.cancel().catch(() => {})
     const next = new URL(location, syntax.url)
     if (next.origin !== syntax.url.origin) {
-      if (credentials && !network.media) throw new ProxyError('cross-origin-credentials', '禁止将平台登录信息发送到其他来源', 403)
+      leftOrigins.add(syntax.url.origin)
+      if (credentials && !media) throw new ProxyError('cross-origin-credentials', '禁止将平台登录信息发送到其他来源', 403)
       headers = withoutSourceCredentials(headers)
       // A cross-origin 307/308 must not replay a credential-bearing POST body.
-      if (network.media && !['GET', 'HEAD'].includes(method.toUpperCase())) {
+      if (media && !['GET', 'HEAD'].includes(method.toUpperCase())) {
         if ([307, 308].includes(response.status)) {
           if (credentials && body !== undefined) throw new ProxyError('cross-origin-credentials', '无法向其他来源重放带凭据请求体的取流请求', 403)
         } else {
@@ -346,7 +368,7 @@ export async function safeFetch(
           headers = Object.fromEntries(Object.entries(headers).filter(([name]) => !['content-type', 'content-length'].includes(name.toLowerCase())))
         }
       }
-    } else if (network.media && (response.status === 303 && method !== 'HEAD' || [301, 302].includes(response.status) && method.toUpperCase() === 'POST')) {
+    } else if (media && (response.status === 303 && method !== 'HEAD' || [301, 302].includes(response.status) && method.toUpperCase() === 'POST')) {
       method = 'GET'; body = undefined
       headers = Object.fromEntries(Object.entries(headers).filter(([name]) => !['content-type', 'content-length'].includes(name.toLowerCase())))
     }

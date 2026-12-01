@@ -240,7 +240,39 @@ describe('saved-room runtime integration', () => {
     expect(await f.runtime.api.invoke('listSavedRooms', {})).toMatchObject({ ok: false, code: 'invalid-arguments' })
     expect(await f.runtime.api.invoke('saveRoom', { role: 'official', platform: 'file', input: 'file:///C:/video.mp4', label: '本地视频' }))
       .toMatchObject({ ok: false, code: 'invalid-arguments' })
+    expect(await f.runtime.api.invoke('reorderSavedRooms', { ids: ['missing'] })).toMatchObject({ ok: false, code: 'invalid-arguments' })
     expect(await f.invoke('listSavedRooms', undefined)).toEqual([])
+  })
+
+  it('persists custom favorite order and publishes saved-rooms updates through IPC', async () => {
+    const f = fixture()
+    const published: SavedRoom[][] = []
+    const unsubscribe = f.runtime.api.subscribe(event => {
+      if (event.topic === 'saved-rooms') published.push((event.data as { rooms: SavedRoom[] }).rooms)
+    })
+    try {
+      const first = await f.invoke<SavedRoom>('saveRoom', { role: 'official', platform: 'douyu', input: '6657', label: '一' })
+      const second = await f.invoke<SavedRoom>('saveRoom', { role: 'official', platform: 'douyu', input: '1234', label: '二' })
+      expect((await f.invoke<SavedRoom[]>('listSavedRooms', undefined)).map(room => room.id)).toEqual([second.id, first.id])
+
+      published.length = 0
+      const reordered = await f.invoke<SavedRoom[]>('reorderSavedRooms', { ids: [first.id, second.id] })
+      expect(reordered.map(room => room.id)).toEqual([first.id, second.id])
+      expect((await f.invoke<SavedRoom[]>('listSavedRooms', undefined)).map(room => room.id)).toEqual([first.id, second.id])
+      expect(published).toEqual([[first, second]])
+      expect(JSON.parse(fs.readFileSync(path.join(f.root, 'rooms', 'saved.json'), 'utf8'))).toStrictEqual({
+        version: 1,
+        rooms: [second, first],
+      })
+      expect(JSON.parse(fs.readFileSync(path.join(f.root, 'rooms', 'saved-room-order.json'), 'utf8'))).toStrictEqual({
+        version: 1,
+        customOrder: true,
+        order: [first.id, second.id],
+      })
+      expect(await f.runtime.api.invoke('reorderSavedRooms', { ids: [first.id] })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+    } finally {
+      unsubscribe()
+    }
   })
 
   it('recovers cleanly when capture/settings.json and douyu/automations.json are corrupted on disk', async () => {

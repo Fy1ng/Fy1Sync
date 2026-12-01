@@ -1,8 +1,8 @@
 import fs from 'node:fs/promises'
-import { cookieDomainAllowed, hasAuthenticationCookies, LOGIN_PLATFORMS, type BrowserCookie, type LoginPlatform } from './cookies'
+import { cookieDomainAllowed, hasAuthenticationCookies, isStorableBrowserCookie, LOGIN_PLATFORMS, type BrowserCookie, type LoginPlatform } from './cookies'
 import type { DiscoveredBrowserProfile } from './browserProfiles'
 import { BrowserImportError, importAbort } from './browserImportError'
-import { readBrowserKeys, type CredentialHelperOptions } from './browserCredentialHelper'
+import { readBrowserKeys, type BrowserKeyMaterial, type CredentialHelperOptions } from './browserCredentialHelper'
 import { chromiumCookieValue, chromiumMasterKey } from './browserCookieCrypto'
 import { eraseBrowserWebStorage, readBrowserWebStorage, type BrowserOriginStorageEntry } from './browserWebStorage'
 import { DOUYIN_SIGNING_IDB, DOUYIN_SIGNING_STORAGE_KEYS } from './douyinSigningCapture'
@@ -14,6 +14,29 @@ export interface BrowserCookieRead {
   douyinStorage?: BrowserOriginStorageEntry[]
 }
 export type BrowserCookieReadFunction = (profile: DiscoveredBrowserProfile, platforms: readonly LoginPlatform[], signal: AbortSignal) => Promise<BrowserCookieRead>
+export interface BrowserCookieReaderOptions extends CredentialHelperOptions {
+  readKeys?: typeof readBrowserKeys
+}
+
+function isSqliteLockedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const record = error as { code?: unknown; errcode?: unknown; errstr?: unknown; message?: unknown }
+  const errcode = typeof record.errcode === 'number' ? record.errcode & 0xff : -1
+  if (errcode === 5 || errcode === 6) return true // SQLITE_BUSY / SQLITE_LOCKED (including extended codes)
+  const code = typeof record.code === 'string' ? record.code : ''
+  if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') return true
+  const text = `${typeof record.errstr === 'string' ? record.errstr : ''} ${typeof record.message === 'string' ? record.message : ''}`
+  return /database(?: table)? is locked|database schema is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(text)
+}
+
+function isHardHelperError(error: unknown): boolean {
+  return error instanceof BrowserImportError && (
+    error.code === 'browser-import-cancelled'
+    || error.code === 'browser-import-uac-cancelled'
+    || error.code === 'browser-import-helper-missing'
+    || error.code === 'browser-import-helper-invalid'
+  )
+}
 
 function allowed(host: string, platforms: readonly LoginPlatform[]): boolean {
   const base = host.replace(/^\./, '').toLowerCase()
@@ -34,16 +57,17 @@ function sameSite(value: unknown): BrowserCookie['sameSite'] {
   return integer === 0 ? 'no_restriction' : integer === 1 ? 'lax' : integer === 2 ? 'strict' : 'unspecified'
 }
 
-export function browserCookieReader(helper: CredentialHelperOptions): BrowserCookieReadFunction {
+export function browserCookieReader(helper: BrowserCookieReaderOptions): BrowserCookieReadFunction {
+  const readKeys = helper.readKeys ?? readBrowserKeys
   return async (profile, platforms, signal) => {
     importAbort(signal)
     let database: import('node:sqlite').DatabaseSync | undefined
     let master: Buffer | undefined
-    let material: Awaited<ReturnType<typeof readBrowserKeys>> | undefined
-      const cookies: BrowserCookie[] = []
-      const decryptionFailures = new Set<LoginPlatform>()
-      let douyinStorage: BrowserOriginStorageEntry[] | undefined
-      let skipped = 0
+    let material: BrowserKeyMaterial | undefined
+    const cookies: BrowserCookie[] = []
+    const decryptionFailures = new Set<LoginPlatform>()
+    let douyinStorage: BrowserOriginStorageEntry[] | undefined
+    let skipped = 0
     try {
       const { DatabaseSync } = await import('node:sqlite')
       const stat = await fs.lstat(profile.database)
@@ -63,26 +87,74 @@ export function browserCookieReader(helper: CredentialHelperOptions): BrowserCoo
       statement.setReadBigInts(true)
       const rows = statement.all(...bases.flatMap(base => [base, `.${base}`, `%.${base}`]))
       if (rows.length > 5000) throw new BrowserImportError('browser-import-decryption-failed')
-      // No UAC is requested unless the selected rows actually require native keys.
-      if (!firefox && rows.some(row => (row.encrypted_value as Uint8Array)?.length)) {
+
+      // Pre-filter expired, partitioned, and lookalike-domain rows before scanning encryption versions
+      // so stale or unrelated v20 rows never trigger unnecessary elevation.
+      const nowSeconds = Date.now() / 1000
+      const candidates: Array<{ row: Record<string, unknown>; host: string; expires: number | undefined }> = []
+      for (const row of rows) {
+        const record = row as Record<string, unknown>
+        const host = String(record[column] ?? '')
+        if (!allowed(host, platforms)) { skipped++; continue }
+        const expires = time(record[firefox ? 'expiry' : 'expires_utc'], !firefox, schema)
+        const origin = firefox ? String(record.originAttributes ?? '') : String(record.top_frame_site_key ?? '')
+        if (origin || (expires !== undefined && expires <= nowSeconds)) { skipped++; continue }
+        candidates.push({ row: record, host, expires })
+      }
+
+      const browser = profile.browser
+      if (browser !== 'firefox' && candidates.some(({ row }) => (row.encrypted_value as Uint8Array)?.length)) {
         if (!profile.localState) throw new BrowserImportError('browser-import-profile-missing')
         const stateStat = await fs.lstat(profile.localState)
         if (!stateStat.isFile() || stateStat.isSymbolicLink() || stateStat.size > 8 * 1024 * 1024) throw new BrowserImportError('browser-import-profile-missing')
-        const state = JSON.parse(await fs.readFile(profile.localState, 'utf8'))
-        const versions = new Set(rows.map(row => Buffer.from(row.encrypted_value as Uint8Array).subarray(0, 3).toString('ascii')))
-        material = await readBrowserKeys(profile.browser === 'chrome' ? 'chrome' : 'edge', {
-          ...(versions.has('v20') ? { appBoundKey: state.os_crypt?.app_bound_encrypted_key } : {}),
-          ...(versions.has('v10') || versions.has('v11') ? { legacyKey: state.os_crypt?.encrypted_key } : {}),
-        }, helper, signal)
-        if (material.content) master = chromiumMasterKey(material.content, material.cng)
+        const state = JSON.parse(await fs.readFile(profile.localState, 'utf8')) as { os_crypt?: { app_bound_encrypted_key?: unknown; encrypted_key?: unknown } }
+        const versions = new Set(
+          candidates
+            .map(({ row }) => row.encrypted_value as Uint8Array | undefined)
+            .filter((value): value is Uint8Array => Boolean(value?.length))
+            .map(value => Buffer.from(value).subarray(0, 3).toString('ascii')),
+        )
+        const hasPlaintext = candidates.some(({ row }) => !(row.encrypted_value as Uint8Array)?.length)
+        const needsLegacy = versions.has('v10') || versions.has('v11')
+        const needsAppBound = versions.has('v20')
+        const legacyKey = needsLegacy && typeof state.os_crypt?.encrypted_key === 'string' && state.os_crypt.encrypted_key
+          ? state.os_crypt.encrypted_key : undefined
+        const appBoundKey = needsAppBound && typeof state.os_crypt?.app_bound_encrypted_key === 'string' && state.os_crypt.app_bound_encrypted_key
+          ? state.os_crypt.app_bound_encrypted_key : undefined
+
+        material = {}
+        let legacyError: unknown
+        let appBoundError: unknown
+
+        // Read unelevated v10/v11 legacy key first so a v20 failure never blocks v10 platforms.
+        if (legacyKey) {
+          try {
+            const legacyMaterial = await readKeys(browser, { legacyKey }, helper, signal)
+            material.legacy = legacyMaterial.legacy
+          } catch (error) {
+            if (isHardHelperError(error)) throw error
+            legacyError = error
+          }
+        }
+        if (appBoundKey) {
+          try {
+            const appBoundMaterial = await readKeys(browser, { appBoundKey }, helper, signal)
+            material.content = appBoundMaterial.content
+            material.cng = appBoundMaterial.cng
+            if (material.content) master = chromiumMasterKey(material.content, material.cng)
+          } catch (error) {
+            if (isHardHelperError(error)) throw error
+            appBoundError = error
+          }
+        }
+        const canDecryptAnything = Boolean(material.legacy || master || hasPlaintext)
+        if (!canDecryptAnything && (appBoundError || legacyError)) {
+          throw appBoundError ?? legacyError
+        }
       }
+
       importAbort(signal)
-      for (const row of rows) {
-        const host = String(row[column] ?? '')
-        if (!allowed(host, platforms)) { skipped++; continue }
-        const expires = time(row[firefox ? 'expiry' : 'expires_utc'], !firefox, schema)
-        const origin = firefox ? String(row.originAttributes ?? '') : String(row.top_frame_site_key ?? '')
-        if (origin || expires !== undefined && expires <= Date.now() / 1000) { skipped++; continue }
+      for (const { row, host, expires } of candidates) {
         let value: string
         try {
           value = !firefox && (row.encrypted_value as Uint8Array)?.length
@@ -94,13 +166,18 @@ export function browserCookieReader(helper: CredentialHelperOptions): BrowserCoo
           skipped++; continue
         }
         const name = String(row.name ?? '')
+        const cookiePath = String(row.path || '/')
         if (!value || value.length > 32768 || /[^\x21-\x7e]|;/.test(value)
           || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) { skipped++; continue }
-        cookies.push({ domain: host, path: String(row.path || '/'), name, value,
+        const candidate: BrowserCookie = {
+          domain: host, path: cookiePath, name, value,
           hostOnly: !host.startsWith('.'), secure: Boolean(row[firefox ? 'isSecure' : 'is_secure']),
           httpOnly: Boolean(row[firefox ? 'isHttpOnly' : 'is_httponly']),
           session: expires === undefined, ...(expires !== undefined ? { expirationDate: expires } : {}),
-          sameSite: sameSite(row[firefox ? 'sameSite' : 'samesite']) })
+          sameSite: sameSite(row[firefox ? 'sameSite' : 'samesite']),
+        }
+        if (!platforms.some(platform => isStorableBrowserCookie(candidate, platform))) { skipped++; continue }
+        cookies.push(candidate)
       }
       importAbort(signal)
       if (platforms.includes('douyin') && hasAuthenticationCookies(cookies, 'douyin')) {
@@ -124,7 +201,10 @@ export function browserCookieReader(helper: CredentialHelperOptions): BrowserCoo
       if (error instanceof BrowserImportError) throw error
       const code = (error as NodeJS.ErrnoException).code
       if (code === 'ENOENT') throw new BrowserImportError('browser-import-profile-missing')
-      throw new BrowserImportError(!database && profile.browser !== 'firefox' ? 'browser-import-browser-in-use' : 'browser-import-decryption-failed')
+      if (isSqliteLockedError(error) || (!database && profile.browser !== 'firefox')) {
+        throw new BrowserImportError('browser-import-browser-in-use')
+      }
+      throw new BrowserImportError('browser-import-decryption-failed')
     } finally {
       database?.close()
       master?.fill(0); material?.content?.fill(0); material?.cng?.fill(0); material?.legacy?.fill(0)

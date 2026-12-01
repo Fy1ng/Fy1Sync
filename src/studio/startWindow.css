@@ -1,0 +1,47 @@
+/* Standalone Start Menu window chrome and layout adjustments. */
+
+.studio.start-window {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.studio .start-shell {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  background:
+    radial-gradient(120% 80% at 50% 40%, rgb(24 24 27 / 92%), rgb(8 8 9 / 97%)),
+    var(--ink);
+}
+
+.studio .start-bar {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 16px;
+}
+
+.studio .start-player-pill {
+  border: 1px solid color-mix(in srgb, var(--lock) 35%, transparent);
+}
+
+.studio .start-player-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--lock);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--lock) 70%, transparent);
+}
+
+.studio .intake.is-window {
+  position: relative;
+  inset: auto;
+  min-height: 100%;
+  padding: 64px 32px 32px;
+  background: transparent;
+}

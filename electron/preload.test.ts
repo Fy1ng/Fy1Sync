@@ -37,22 +37,30 @@ describe('window controls preload boundary', () => {
     expect(electron.ipcRenderer.invoke).toHaveBeenCalledTimes(1)
   })
 
-  it('exposes only the typed local Douyin state and send methods', async () => {
+  it('exposes only the typed local Douyin and Bilibili send methods', async () => {
     const bridge = await loadBridge()
     await bridge.invoke('getDouyinSendState', undefined)
     const input = { room:'douyin:100', expectedUid:'12345', text:'测试' }
     await bridge.invoke('sendDouyinMessage', input)
+    await bridge.invoke('getPlatformSendState', { room: 'bilibili:600001' })
+    const biliInput = { room: 'bilibili:600001', expectedUid: '42001', text: '测试' }
+    await bridge.invoke('sendPlatformMessage', biliInput)
     expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
-      ['stream-syncer:invoke','getDouyinSendState',undefined], ['stream-syncer:invoke','sendDouyinMessage',input],
+      ['stream-syncer:invoke','getDouyinSendState',undefined],
+      ['stream-syncer:invoke','sendDouyinMessage',input],
+      ['stream-syncer:invoke','getPlatformSendState',{ room: 'bilibili:600001' }],
+      ['stream-syncer:invoke','sendPlatformMessage',biliInput],
     ])
   })
   it('routes embedded login controls separately and never exposes the credential card bridge', async () => {
     const bridge = await loadBridge()
     await bridge.invoke('getEmbeddedLogin', undefined)
     await bridge.invoke('cancelEmbeddedLogin', { id: 'fixture-attempt' })
+    await bridge.invoke('previewManualCookies', { requestId: '1'.repeat(32), platform: 'bilibili', rawText: 'DedeUserID=42; SESSDATA=x' })
     expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
       ['stream-syncer:embedded-login-invoke', 'getEmbeddedLogin', undefined],
       ['stream-syncer:embedded-login-invoke', 'cancelEmbeddedLogin', { id: 'fixture-attempt' }],
+      ['stream-syncer:browser-import-invoke', 'previewManualCookies', { requestId: '1'.repeat(32), platform: 'bilibili', rawText: 'DedeUserID=42; SESSDATA=x' }],
     ])
     expect(bridge).not.toHaveProperty('loginCard')
     await expect(bridge.invoke('loginCardAction' as DesktopMethod, undefined)).resolves.toMatchObject({ code: 'unknown-method' })

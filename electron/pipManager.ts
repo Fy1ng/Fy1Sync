@@ -54,6 +54,8 @@ export class PipManager {
   private frameCount = -1
   private playing = false
   private reportAt = 0
+  private lastTickAt = 0
+  private suspended = false
   private readonly now: () => number
   private readonly setTimer: (fn: () => void, ms: number) => unknown
   private readonly clearTimer: (handle: unknown) => void
@@ -159,12 +161,42 @@ export class PipManager {
     return senderId === this.window?.id && room === expected
   }
   dispose(): void { if (!this.disposed) { this.close(); this.disposed = true; this.listeners.clear() } }
+  suspend(): void {
+    this.suspended = true
+    if (this.timer !== null) { this.clearTimer(this.timer); this.timer = null }
+  }
+  resume(): void {
+    if (!this.suspended) return
+    this.suspended = false
+    const now = this.now()
+    this.openedAt = now
+    this.progressAt = now
+    if (this.reportAt > 0) this.reportAt = now
+    this.lastTickAt = now
+    if (this.window && !this.disposed && this.value.phase !== 'failed') this.arm()
+  }
+  handleCrash(senderId: number, detail?: unknown): void {
+    if (senderId !== this.window?.id || this.disposed || this.value.phase === 'failed') return
+    this.fail('画中画渲染进程已中断，请关闭后重试', detail)
+  }
   private arm(): void {
+    if (this.suspended) return
     if (this.timer !== null) this.clearTimer(this.timer)
+    this.lastTickAt = this.now()
     this.timer = this.setTimer(() => {
       this.timer = null
-      if (!this.window || this.disposed || this.value.phase === 'failed') return
+      if (!this.window || this.disposed || this.suspended || this.value.phase === 'failed') return
       const now = this.now()
+      const tickDelta = now - this.lastTickAt
+      this.lastTickAt = now
+      // System sleep/hibernate can advance wall-clock time abruptly across a single 1s tick.
+      if (tickDelta > 15_000) {
+        this.openedAt += tickDelta
+        this.progressAt += tickDelta
+        if (this.reportAt > 0) this.reportAt += tickDelta
+        this.arm()
+        return
+      }
       if (this.value.phase === 'opening' && now - this.openedAt >= 20_000) this.fail('画中画未能及时开始播放，请关闭后重试')
       else if (this.value.phase === 'ready' && now - this.reportAt >= 20_000) this.fail('画中画窗口已失去响应')
       else if (this.playing && this.value.options.recoverStalls && now - this.progressAt >= 12_000) this.recover()
@@ -172,12 +204,12 @@ export class PipManager {
     }, 1_000)
   }
   private fail(message: string, detail?: unknown): void {
-    const hiddenWindow = this.value.phase === 'opening' ? this.window : null
-    if (hiddenWindow) {
-      // Keep the failure visible to the main window, but release an unusable hidden shell.
+    const window = this.window
+    if (window) {
+      // Keep the failure visible to the main window, and always close crashed/unresponsive always-on-top shells.
       this.detachWindow?.(); this.detachWindow = null
       this.window = null
-      try { hiddenWindow.close() } catch { /* The native shell may already be destroyed. */ }
+      try { window.close() } catch { /* The native shell may already be destroyed. */ }
     }
     this.value.phase = 'failed'; this.value.audioOwner = 'main'; this.value.message = message
     this.value.errorDetail = diagnosticDetails(detail ?? { message, recoveryAttempts: this.value.recoveryAttempts,

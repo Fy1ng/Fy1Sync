@@ -46,4 +46,12 @@ describe('public room signals', () => {
     { type: 'rss', ss: '1', ivl: '2' }, { type: 'ranklist', list: 'invalid' }, { type: 'chatmsg', txt: 'x' },
   ]
   it.each(invalid)('rejects malformed, mismatched and unrelated traffic', fields => { expect(parseDouyuRoomSignal(fields, '100', NOW)).toBeNull() })
+
+  it('splits escaped STT rows before unescaping inner values containing slashes', () => {
+    const encodedRows = `${escapeStt(row({ uid: '10', nickname: 'Alpha/Beta', gold: '500' }))}/${escapeStt(row({ uid: '11', nickname: 'Gamma@Delta', gold: '250' }))}/`
+    expect(parseDouyuRankList(encodedRows)).toEqual([
+      { uid: '10', nickname: 'Alpha/Beta', gold: 500, contribution: 5 },
+      { uid: '11', nickname: 'Gamma@Delta', gold: 250, contribution: 2.5 },
+    ])
+  })
 })

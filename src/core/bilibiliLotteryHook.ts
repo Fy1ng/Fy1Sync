@@ -28,11 +28,13 @@ export function useBilibiliLottery({ client, slot, input, reconnectKey, onSnapsh
 
   useEffect(() => client.subscribeFeatures?.(event => {
     if (event.topic !== 'bilibili-lottery-invalidated') return
+    const data = event.data && typeof event.data === 'object' ? event.data as { slot?: unknown } : null
+    if (data?.slot && data.slot !== slot) return
     lifecycle.current?.cancel()
     receipt.current = null
     setSnapshot(null); setHistory([]); setRemindersState(false)
     setEpoch(value => value + 1)
-  }), [client])
+  }), [client, slot])
 
   useEffect(() => {
     let pending = false

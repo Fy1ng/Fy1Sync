@@ -155,6 +155,29 @@ describe('import identity verification and avatars', () => {
     }))
     await expect(verify('youtube', cookies('.youtube.com', { LOGIN_INFO: 'stale', SAPISID: 'synthetic' }), new AbortController().signal))
       .resolves.toBeNull()
+
+    // Empty DELEGATED_SESSION_ID ("") must not short-circuit channelHandle SHA-256 uid derivation.
+    fetch
+      .mockImplementationOnce(async () => new Response('ytcfg.set({"LOGGED_IN":true,"DELEGATED_SESSION_ID":"","SESSION_INDEX":0,"INNERTUBE_CONTEXT":{"client":{"clientVersion":"test"}}}); var ytInitialData={};'))
+      .mockImplementationOnce(async () => new Response(JSON.stringify({
+        menu: {
+          activeAccountHeaderRenderer: {
+            accountName: { simpleText: '带Handle频道' },
+            channelHandle: { simpleText: '@Fy1SyncViewer' },
+          },
+        },
+      })))
+    const handleIdentity = await verify('youtube', cookies('.youtube.com', { LOGIN_INFO: 'synthetic', SAPISID: 'synthetic' }), new AbortController().signal)
+    expect(handleIdentity).toMatchObject({
+      username: '带Handle频道',
+      uid: expect.stringMatching(/^[0-9a-f]{64}$/),
+    })
+
+    // 64-bit Bilibili mid (> Number.MAX_SAFE_INTEGER) is preserved without rounding during verification.
+    const bigMid = '349312345678901234'
+    fetch.mockImplementationOnce(async () => new Response(`{"code":0,"data":{"isLogin":true,"mid":${bigMid},"uname":"超大UID用户"}}`))
+    await expect(verify('bilibili', cookies('.bilibili.com', { DedeUserID: bigMid, SESSDATA: 'synthetic' }), new AbortController().signal))
+      .resolves.toEqual({ uid: bigMid, username: '超大UID用户' })
   })
   it('verifies Twitch currentUser via GQL OAuth header, omits credentials for avatars, and treats 401 or null user as signed out', async () => {
     const token = '0123456789abcdefghijklmnopqrst'

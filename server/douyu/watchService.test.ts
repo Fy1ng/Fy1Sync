@@ -306,4 +306,23 @@ describe('real playback watch leases', () => {
     await f.start()
     expect(f.run).toHaveBeenCalledTimes(2)
   })
+
+  it.each(['verification-required', 'login-required'] as const)('circuit-breaks watch polling on %s and refuses pause/resume bypass', async code => {
+    const f = fixture()
+    f.read.mockRejectedValue(Object.assign(new Error('blocked'), { code }))
+    await f.start()
+    expect(f.run).not.toHaveBeenCalled()
+    expect(f.service.snapshot().phase).toBe(code === 'verification-required' ? 'failed' : 'login-required')
+    // Pausing and resuming playback must not clear the auth/captcha circuit breaker.
+    f.report(false)
+    for (let i = 0; i < 10; i++) await f.tick()
+    expect(f.read).toHaveBeenCalledTimes(1)
+    expect(f.run).not.toHaveBeenCalled()
+    // Explicit login renewal resets the breaker.
+    f.read.mockResolvedValue({ accountId: 'default', room: '100', checkedAt: Date.now(), seconds: 100, source: 'douyu-today-watch' })
+    f.service.setContext({ ...f.context, loggedIn: false })
+    f.service.setContext(f.context)
+    await f.start()
+    expect(f.run).toHaveBeenCalledTimes(1)
+  })
 })

@@ -16,6 +16,9 @@ import { BILIBILI_LOTTERY_METHODS, type BilibiliLotteryMethods } from '../src/co
 import type { BilibiliEmoteCatalog } from '../server/platforms/bilibiliEmotes'
 import type { BilibiliRoomSnapshot, BilibiliWatchEvidenceStatus } from '../server/platforms/bilibiliRoomInsights'
 import type { DouyinLotterySnapshot, DouyinLotteryTarget } from '../src/core/douyinLottery'
+import { WORKSPACE_METHODS, type WorkspaceMethods } from './workspaceContracts'
+import type { ClientToServerMessage } from '../sync-relay/protocol'
+import type { PeerSyncTransportStatus } from './peerSyncService'
 export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
 
 /** This context is constructed by trusted IPC, never read from renderer arguments. */
@@ -35,10 +38,13 @@ export interface SavedRoom {
   label: string
   savedAt: number
   headers?: Record<string, string>
+  notify?: boolean
   metadata?: SavedRoomMetadata
   lastAttemptAt?: number
   refreshError?: string | null
 }
+
+export interface SavedRoomLiveEvent { id: string; platform: string; name: string; title: string; avatarUrl: string | null; url: string; at: number }
 
 /** The last successful public metadata snapshot. Times are Unix milliseconds. */
 export interface SavedRoomMetadata {
@@ -55,7 +61,7 @@ export interface SavedRoomMetadata {
 }
 export type SaveRoomInput = Pick<SavedRoom, 'role' | 'input' | 'platform' | 'label' | 'headers'>
 
-export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods {
+export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, WorkspaceMethods {
   getCs2Schedule: { args: { refresh?: boolean } | undefined; result: Cs2Schedule }
   /** Open the fixed Liquipedia page in the user's browser for manual IP verification. */
   openLiquipediaVerification: { args: undefined; result: { opened: true } }
@@ -66,7 +72,13 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods {
   findHuyaOfficialStream: { args: HuyaOfficialLookupInput; result: HuyaOfficialMatch | null }
   listSavedRooms: { args: undefined; result: SavedRoom[] }
   saveRoom: { args: SaveRoomInput; result: SavedRoom }
+  setSavedRoomNotify: { args: { id: string; notify: boolean }; result: SavedRoom }
+  /** Whether a favourite going live also raises a system notification. The window keeps the choice and sends it on start. */
+  setSavedRoomSystemNotice: { args: { enabled: boolean }; result: { enabled: boolean } }
+  /** Whether a favourites panel is currently open so background polling can wake for non-notified rooms. */
+  setSavedRoomsPanelOpen: { args: { open: boolean }; result: { open: boolean } }
   removeSavedRoom: { args: { id: string }; result: { removed: boolean } }
+  reorderSavedRooms: { args: { ids: string[] }; result: SavedRoom[] }
   refreshSavedRooms: { args: { id?: string } | undefined; result: SavedRoom[] }
   /** Implemented by IPC after checking this window's established room subscriptions. */
   activateDouyuRoom: { args: { room: string }; result: { room: string } }
@@ -118,6 +130,10 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods {
   applyOnlineUpdate: { args: { kind: OnlineUpdateKind }; result: { accepted: boolean } }
   rollbackFrontendUpdate: { args: undefined; result: { accepted: boolean } }
   reportFrontendReady: { args: { bridgeVersion: number }; result: { accepted: boolean } }
+  peerSyncConnect: { args: undefined; result: PeerSyncTransportStatus }
+  peerSyncSend: { args: ClientToServerMessage; result: { sent: boolean; error?: string } }
+  peerSyncDisconnect: { args: undefined; result: { disconnected: true } }
+  peerSyncStatus: { args: undefined; result: PeerSyncTransportStatus }
 }
 
 export type FeatureMethod = keyof FeatureMethods
@@ -125,7 +141,7 @@ export type FeatureMethod = keyof FeatureMethods
 export const FEATURE_METHODS = [
   ...BACKEND_METHODS,
   'getCs2Schedule', 'openLiquipediaVerification', 'refreshCs2ScheduleAfterVerification', 'getStreamTitles', 'setCs2ScheduleFocus', 'findHuyaOfficialStream',
-  'listSavedRooms', 'saveRoom', 'removeSavedRoom', 'refreshSavedRooms',
+  'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
   'activateDouyuRoom', 'getDanmakuFeatures', 'setDanmakuPreferences', 'setMessageAffixes',
   'queryDanmakuHistory', 'queryDanmakuFavorites', 'addDanmakuFavorite', 'updateDanmakuFavorite', 'removeDanmakuFavorite',
   'getDanmakuRate', 'getDanmakuUserDetails', 'openDanmakuHistory', 'getDouyuDelivery', 'sendComposedDouyuMessage',
@@ -140,4 +156,6 @@ export const FEATURE_METHODS = [
   'checkAppUpdate', 'getAppUpdateState',
   'getOnlineUpdateState', 'setOnlineUpdateSource', 'checkOnlineUpdate', 'downloadOnlineUpdate',
   'cancelOnlineUpdate', 'applyOnlineUpdate', 'rollbackFrontendUpdate', 'reportFrontendReady',
+  ...WORKSPACE_METHODS,
+  'peerSyncConnect', 'peerSyncSend', 'peerSyncDisconnect', 'peerSyncStatus',
 ] as const satisfies readonly FeatureMethod[]

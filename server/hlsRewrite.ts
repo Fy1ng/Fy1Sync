@@ -74,10 +74,12 @@ export function rewritePlaylist(body: string, options: RewriteOptions): string {
   return out.join('\n')
 }
 
+const PASSTHROUGH_KEY_TAGS = new Set(['#EXT-X-KEY', '#EXT-X-SESSION-KEY'])
+
 function rewriteTagLine(line: string, options: RewriteOptions): string {
   const tagName = line.split(':', 1)[0]!
   if (!URI_ATTRIBUTE_TAGS.includes(tagName)) return line
-  return rewriteUriAttribute(line, options)
+  return rewriteUriAttribute(line, options, PASSTHROUGH_KEY_TAGS.has(tagName))
 }
 
 /**
@@ -85,10 +87,11 @@ function rewriteTagLine(line: string, options: RewriteOptions): string {
  * quoting, ordering and unknown attributes are preserved so players that depend on
  * them (and CDNs that sign them) keep working.
  */
-export function rewriteUriAttribute(line: string, options: RewriteOptions): string {
-  return line.replace(/URI="([^"]*)"/g, (_match, uri: string) => {
-    if (uri.length === 0) return 'URI=""'
-    return `URI="${escapeAttribute(registeredUrlFor(uri, options))}"`
+export function rewriteUriAttribute(line: string, options: RewriteOptions, preserveInlineKeySchemes = false): string {
+  return line.replace(/(^|[,:])URI="([^"]*)"/g, (_match, prefix: string, uri: string) => {
+    if (uri.length === 0) return `${prefix}URI=""`
+    if (preserveInlineKeySchemes && /^(?:data|skd):/i.test(uri)) return `${prefix}URI="${uri}"`
+    return `${prefix}URI="${escapeAttribute(registeredUrlFor(uri, options))}"`
   })
 }
 

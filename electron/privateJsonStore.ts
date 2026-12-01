@@ -9,6 +9,8 @@ const MAX_CORRUPT_BACKUPS = 3
 /** Small main-process settings, atomically replaced inside a private app subtree. */
 export class PrivateJsonStore<T> {
   private readonly file: string
+  private writeQueue: Promise<void> = Promise.resolve()
+  private syncRevision = 0
 
   constructor(private readonly root: string, relativeFile: string) {
     this.file = containedPath(root, path.join(root, relativeFile))
@@ -83,14 +85,59 @@ export class PrivateJsonStore<T> {
       descriptor = undefined
       assertRegularPath(temporary, false)
       fs.renameSync(temporary, this.file)
+      this.syncRevision++
       temporary = undefined
     } catch { throw new Error('本地配置保存失败，请重试') }
     finally {
-      if (descriptor !== undefined) fs.closeSync(descriptor)
+      if (descriptor !== undefined) { try { fs.closeSync(descriptor) } catch { /* Ignore cleanup errors. */ } }
       if (temporary !== undefined) {
-        containedPath(this.root, temporary)
-        fs.rmSync(temporary, { force: true })
+        try {
+          containedPath(this.root, temporary)
+          fs.rmSync(temporary, { force: true })
+        } catch { /* Ignore cleanup errors so real failures are never masked. */ }
       }
     }
+  }
+
+  /** Prepare background writes asynchronously and commit in the same turn as the revision check. */
+  saveAsync(value: T): Promise<void> {
+    const revision = this.syncRevision
+    const run = this.writeQueue.then(async () => {
+      if (revision !== this.syncRevision) return
+      let temporary: string | undefined
+      let handle: fs.promises.FileHandle | undefined
+      try {
+        const text = JSON.stringify(value)
+        if (!text || Buffer.byteLength(text, 'utf8') > MAX_BYTES) throw new Error()
+        const directory = privateDirectory(this.root, path.dirname(this.file))
+        containedPath(this.root, this.file)
+        if (fs.existsSync(this.file)) assertRegularPath(this.file, false)
+        temporary = containedPath(this.root, path.join(directory, `.${path.basename(this.file)}-${randomUUID()}.tmp`))
+        handle = await fs.promises.open(temporary, 'wx', 0o600)
+        assertRegularPath(temporary, false)
+        await handle.writeFile(text, 'utf8')
+        await handle.sync()
+        await handle.close()
+        handle = undefined
+        assertRegularPath(temporary, false)
+        if (revision !== this.syncRevision) return
+        // A synchronous replacement cannot slip in between the check and this rename.
+        fs.renameSync(temporary, this.file)
+        temporary = undefined
+      } catch {
+        if (revision === this.syncRevision) throw new Error('本地配置保存失败，请重试')
+      }
+      finally {
+        if (handle !== undefined) { try { await handle.close() } catch { /* Ignore cleanup errors. */ } }
+        if (temporary !== undefined) {
+          try {
+            containedPath(this.root, temporary)
+            await fs.promises.rm(temporary, { force: true })
+          } catch { /* Ignore cleanup errors so real failures are never masked. */ }
+        }
+      }
+    })
+    this.writeQueue = run.catch(() => {})
+    return run
   }
 }

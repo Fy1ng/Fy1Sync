@@ -3,9 +3,11 @@
  * picture, then show, hide or size the window it floats in. Only there while the commentary plays.
  */
 
+import { DEFAULT_CAMERA_WINDOW } from '../app/camera'
 import type { CameraControls } from '../app/useCamera'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { clampWindow } from '../ui/CameraOverlay'
+import type { StageInsets } from '../ui/floatingWindow'
 import type { CameraUpscaleState } from '../ui/useCameraUpscale'
 import { Icon, Popover, Range, Segmented, Switch, usePopover } from './kit'
 
@@ -14,11 +16,13 @@ export function CameraButton({
   onFrame,
   upscale,
   stageRef,
+  safeInsets,
 }: {
   camera: CameraControls
   onFrame: () => void
   upscale?: CameraUpscaleState
   stageRef?: React.RefObject<HTMLElement | null>
+  safeInsets?: StageInsets
 }): React.ReactNode {
   const menu = usePopover()
   const session = useSession()
@@ -34,13 +38,30 @@ export function CameraButton({
     )
   }
 
-  const resizeFromMenu = (percent: number): void => {
+  const stageGeometry = () => {
     const stageNode = stageRef?.current
     const stage = { width: stageNode?.clientWidth ?? 0, height: stageNode?.clientHeight ?? 0 }
     const video = session.engine.element('commentary')
     const videoAspect = video?.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9
     const cropAspect = config.crop.h > 0 ? config.crop.w / config.crop.h : 16 / 9
-    camera.setWindow(clampWindow({ ...config.window, width: percent / 100 }, stage, cropAspect * videoAspect))
+    const insets = stageNode?.closest('.streams-stage[data-split]') ? undefined : safeInsets
+    return { stage, screenAspect: cropAspect * videoAspect, insets }
+  }
+
+  const resizeFromMenu = (percent: number): void => {
+    const { stage, screenAspect, insets } = stageGeometry()
+    camera.setWindow(clampWindow({ ...config.window, width: percent / 100 }, stage, screenAspect, insets))
+  }
+
+  const resetPosition = (): void => {
+    const { stage, screenAspect, insets } = stageGeometry()
+    camera.setWindow(clampWindow(
+      { ...config.window, x: DEFAULT_CAMERA_WINDOW.x, y: DEFAULT_CAMERA_WINDOW.y, width: DEFAULT_CAMERA_WINDOW.width },
+      stage,
+      screenAspect,
+      insets,
+    ))
+    if (!config.enabled) camera.setEnabled(true)
   }
 
   return (
@@ -54,6 +75,7 @@ export function CameraButton({
           {config.enabled ? '隐藏摄像头小窗' : '显示摄像头小窗'}
         </button>
         <button type="button" className="menu-item" onClick={() => { menu.close(); onFrame() }}>重新框选</button>
+        <button type="button" className="menu-item" onClick={() => { menu.close(); resetPosition() }}>重置小窗位置</button>
         <div className="camera-options">
           <Range label="小窗大小" value={Math.round(config.window.width * 100)} min={8} max={60} step={1} unit="%"
             onChange={resizeFromMenu} />

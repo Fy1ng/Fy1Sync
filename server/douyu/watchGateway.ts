@@ -2,17 +2,20 @@
 import { isIP } from 'node:net'
 import path from 'node:path'
 import { Worker } from 'node:worker_threads'
+import { WebSocket as UndiciWebSocket, type Dispatcher } from 'undici'
 import { hostAllowed } from '../config'
+import { networkContext, type NetworkRoute } from '../networkPolicy'
+import { createProxyDispatcher } from '../proxyDispatcher'
 import { dnsResolver, safeFetch } from '../safeFetch'
 import { validDouyuRoom } from '../platforms/douyuRoom'
 import type { DouyuActionDependencies } from './actions'
-import { abortable, cancelled, cancelBody, MAX_TIMEOUT_MS, readPayload } from './actionHttp'
+import { abortable, cancelled, cancelBody, MAX_LARGE_RESPONSE_BYTES, MAX_TIMEOUT_MS, readPayload } from './actionHttp'
 import {
   encodeMessageFrame, gatewayAddress, MAX_BUFFER_BYTES, MessageProtocolError, messageChallenge,
   messageCredentials, messageLogin, messageSigningKeys, signMessageGateway,
   type GatewayMessage, type MessageChallenge, type MessageCredentials, type MessageSigningKeys,
 } from './messageProtocol'
-import type { DouyuMessageSocket, MessageSocketEvent } from './messageSender'
+import { connectGatewaySocket, type DouyuMessageSocket, type MessageSocketEvent } from './gatewaySocket'
 import { DouyuWatchFrameDecoder, parseDouyuWatchKdTransform, readWatchHeartbeatChallenge, readWatchKd } from './watchProtocol'
 
 const SITE = 'https://www.douyu.com/'
@@ -78,16 +81,49 @@ try {
 export class NativeWatchSocket implements DouyuMessageSocket {
   readyState = 0
   binaryType = 'arraybuffer'
-  private readonly worker: Worker
+  private readonly worker: Worker | null = null
+  private readonly proxiedSocket: UndiciWebSocket | null = null
+  private readonly proxiedDispatcher: Dispatcher | null = null
   private readonly listeners = new Map<string, Set<(event: MessageSocketEvent) => void>>()
   private ending: Promise<unknown> | null = null
 
-  constructor(url: string, runtimePath: string, addresses: readonly string[]) {
+  constructor(url: string, runtimePath: string, addresses: readonly string[], route?: NetworkRoute) {
     // Apply the same host/port contract again at the actual transport boundary.
     const target = new URL(url)
     if (target.protocol !== 'wss:' || target.hostname !== SOCKET_HOST || target.username || target.password
-      || target.pathname !== '/' || target.search || target.hash || !/^667[1-5]$/.test(target.port)
-      || !path.isAbsolute(runtimePath) || !addresses.length || addresses.length > 64 || addresses.some(value => !isIP(value))) throw new MessageProtocolError()
+      || target.pathname !== '/' || target.search || target.hash || !/^667[1-5]$/.test(target.port)) throw new MessageProtocolError()
+    if (route && route.kind !== 'direct') {
+      if (route.kind !== 'http' && route.kind !== 'socks5') throw new MessageProtocolError()
+      const dispatcher = createProxyDispatcher(route, MAX_TIMEOUT_MS)
+      this.proxiedDispatcher = dispatcher
+      const socket = new UndiciWebSocket(url, { dispatcher })
+      socket.binaryType = 'arraybuffer'
+      this.proxiedSocket = socket
+      const windowLimit = MAX_BUFFER_BYTES * 8
+      let windowAt = Date.now()
+      let bytes = 0
+      let closed = false
+      socket.addEventListener('open', () => { if (!this.ending && !closed) { this.readyState = 1; this.emit('open') } })
+      socket.addEventListener('error', () => { if (!this.ending && !closed) this.emit('error') })
+      socket.addEventListener('close', () => {
+        void dispatcher.destroy().catch(() => {})
+        if (!this.ending) { this.readyState = 3; this.emit('close') }
+      })
+      socket.addEventListener('message', event => {
+        if (this.ending || closed) return
+        const now = Date.now()
+        if (now < windowAt || now - windowAt >= 60_000) { windowAt = now; bytes = 0 }
+        if (!(event.data instanceof ArrayBuffer) || event.data.byteLength > MAX_BUFFER_BYTES || (bytes += event.data.byteLength) > windowLimit) {
+          closed = true
+          this.emit('error')
+          try { socket.close(1000) } catch { /* Already closing. */ }
+          return
+        }
+        for (const listener of this.listeners.get('message') ?? []) listener({ data: event.data })
+      })
+      return
+    }
+    if (!path.isAbsolute(runtimePath) || !addresses.length || addresses.length > 64 || addresses.some(value => !isIP(value))) throw new MessageProtocolError()
     this.worker = new Worker(WATCH_SOCKET_WORKER, { eval: true, name: 'douyu-watch', workerData: {
       url, runtimePath, addresses: [...addresses], limit: MAX_BUFFER_BYTES, windowLimit: MAX_BUFFER_BYTES * 8, outboundLimit: MAX_OUTBOUND_BYTES,
     } })
@@ -107,11 +143,27 @@ export class NativeWatchSocket implements DouyuMessageSocket {
   removeEventListener(type: string, listener: (event: MessageSocketEvent) => void): void { this.listeners.get(type)?.delete(listener) }
   send(data: Uint8Array): void {
     if (this.ending || this.readyState !== 1 || data.byteLength > MAX_OUTBOUND_BYTES) throw new MessageProtocolError()
-    const copy = Uint8Array.from(data); this.worker.postMessage({ type: 'send', data: copy.buffer }, [copy.buffer])
+    const copy = Uint8Array.from(data)
+    if (this.proxiedSocket) { this.proxiedSocket.send(copy); return }
+    this.worker!.postMessage({ type: 'send', data: copy.buffer }, [copy.buffer])
   }
-  close(): void { if (!this.ending && this.readyState !== 3) { this.readyState = 2; this.worker.postMessage({ type: 'close' }) } }
+  close(): void {
+    if (!this.ending && this.readyState !== 3) {
+      this.readyState = 2
+      if (this.proxiedSocket) { try { this.proxiedSocket.close(1000) } catch { /* Already closed. */ }; return }
+      this.worker!.postMessage({ type: 'close' })
+    }
+  }
   terminate(): Promise<unknown> {
-    this.ending ??= this.worker.terminate().finally(() => { this.readyState = 3; this.listeners.clear(); this.worker.removeAllListeners() })
+    if (!this.ending) {
+      this.listeners.clear()
+      if (this.proxiedSocket) {
+        try { this.proxiedSocket.close(1000) } catch { /* Already closed. */ }
+        this.ending = (this.proxiedDispatcher?.destroy() ?? Promise.resolve()).catch(() => {}).finally(() => { this.readyState = 3 })
+      } else {
+        this.ending = this.worker!.terminate().finally(() => { this.readyState = 3; this.worker!.removeAllListeners() })
+      }
+    }
     return this.ending
   }
 }
@@ -134,15 +186,20 @@ export class DouyuWatchGateway {
     if (!value) throw new DouyuWatchGatewayError('login-required')
     return value
   }
+  private network() {
+    return typeof this.deps.network === 'function' ? this.deps.network() : (this.deps.network ?? networkContext('douyu'))
+  }
   private async json(url: string, method: 'GET' | 'POST', signal: AbortSignal): Promise<unknown> {
     const target = new URL(url)
     if (target.protocol !== 'https:' || target.hostname !== SITE_HOST || target.port || target.username || target.password || target.hash) throw new DouyuWatchGatewayError('protocol-unsupported')
     const { response } = await safeFetch(url, { ...this.deps.proxy, hosts: [SITE_HOST], maxRedirects: 0, allowNonStandardPorts: false }, {
-      method, signal, headers: { Accept: 'application/json' }, resolve: host => this.resolve(host, signal), fetchImpl: this.deps.request ?? fetch,
+      method, signal, headers: { Accept: 'application/json' }, network: this.network(),
+      resolve: host => this.resolve(host, signal), fetchImpl: this.deps.request ?? fetch,
     })
     if (signal.aborted) { cancelBody(response); throw cancelled() }
+    if (response.status === 401) { cancelBody(response); throw new DouyuWatchGatewayError('login-required') }
     if (response.status !== 200 || response.redirected || (response.url && response.url !== url)) { cancelBody(response); throw new DouyuWatchGatewayError('network-error') }
-    return readPayload(response, signal)
+    return readPayload(response, signal, MAX_LARGE_RESPONSE_BYTES)
   }
 
   async run(accountId: string, room: string, signal: AbortSignal, stats: () => DouyuWatchPlaybackStats, onHeartbeat: (at: number) => void): Promise<void> {
@@ -152,21 +209,25 @@ export class DouyuWatchGateway {
     if (!this.deps.proxy.enabled || ![SITE_HOST, SOCKET_HOST].every(host => hostAllowed(host, this.deps.proxy.hosts))) throw new DouyuWatchGatewayError('network-error')
     const timeout = new AbortController()
     const initialization = AbortSignal.any([signal, timeout.signal])
+    const startupDeadline = performance.now() + MAX_TIMEOUT_MS
     const startupTimer = setTimeout(() => timeout.abort(), MAX_TIMEOUT_MS)
-    let socket: DouyuMessageSocket | null = null
     try {
       const credentials = await this.credentials(accountId, initialization)
       const keys = messageSigningKeys(await abortable(this.json(`${SITE}wgapi/livenc/liveweb/websec/getEncryption?did=${encodeURIComponent(credentials.did)}`, 'GET', initialization), initialization))
       const endpoint = gatewayAddress(await abortable(this.json(`${SITE}lapi/live/gateway/web/${room}?isH5=1`, 'POST', initialization), initialization))
-      const addresses = await this.resolve(SOCKET_HOST, initialization)
-      if (initialization.aborted) throw cancelled()
-      if (this.deps.createSocket) socket = this.deps.createSocket(endpoint, addresses)
-      else {
-        if (!this.deps.networkRuntimePath) throw new DouyuWatchGatewayError('network-error')
-        socket = new NativeWatchSocket(endpoint, this.deps.networkRuntimePath, addresses)
-      }
-      clearTimeout(startupTimer)
-      await this.exchange(socket, credentials, keys, accountId, room, signal, stats, onHeartbeat)
+      await connectGatewaySocket({
+        endpoint, network: this.network(), signal: initialization, deadline: startupDeadline,
+        resolve: (host, attemptSignal) => this.resolve(host, attemptSignal),
+        createSocket: (url, addresses, route) => {
+          if (this.deps.createSocket) return this.deps.createSocket(url, addresses)
+          if (route.kind === 'direct' && !this.deps.networkRuntimePath) throw new DouyuWatchGatewayError('network-error')
+          return new NativeWatchSocket(url, this.deps.networkRuntimePath ?? '', addresses, route)
+        },
+        exchange: socket => {
+          clearTimeout(startupTimer)
+          return this.exchange(socket, credentials, keys, accountId, room, signal, stats, onHeartbeat)
+        },
+      })
     } catch (error) {
       if (signal.aborted) throw cancelled()
       if (timeout.signal.aborted) throw new DouyuWatchGatewayError('timeout')
@@ -174,10 +235,6 @@ export class DouyuWatchGateway {
       throw new DouyuWatchGatewayError(error instanceof MessageProtocolError ? 'protocol-unsupported' : 'network-error')
     } finally {
       clearTimeout(startupTimer)
-      if (socket) {
-        try { socket.close(1000, 'Viewing session ended') } catch { /* Termination releases a stalled socket. */ }
-        try { await socket.terminate?.() } catch { /* Raw worker failures never reach the renderer. */ }
-      }
     }
   }
 
@@ -284,7 +341,6 @@ export class DouyuWatchGateway {
       const enqueue = (work: () => void | Promise<void>) => { chain = chain.then(() => { if (!done) return work() }).catch(error => finish(error)) }
       const abort = () => finish(cancelled())
       const listeners: [string, (event: MessageSocketEvent) => void][] = [
-        ['open', () => enqueue(async () => { await verifyAccount(); write(messageLogin(room, credentials, Math.floor(this.clock() / 1000))) })],
         ['message', event => {
           try { const messages = decoder.feed(event.data, this.clock()); for (const message of messages) enqueue(() => handle(message)) }
           catch { finish(new DouyuWatchGatewayError('protocol-unsupported')) }
@@ -296,6 +352,10 @@ export class DouyuWatchGateway {
       signal.addEventListener('abort', abort, { once: true })
       armDeadline()
       if (signal.aborted) abort()
+      else enqueue(async () => {
+        await verifyAccount()
+        write(messageLogin(room, credentials, Math.floor(this.clock() / 1000)))
+      })
     })
   }
 }

@@ -370,7 +370,7 @@ export async function revealOverlay(page: Page): Promise<void> {
   // The state changes before the 220 ms fade/translation finishes. A mouse click
   // must wait for the real dock to finish moving, not just for its state flag.
   await expect(page.locator('.dock')).toHaveCSS('opacity', '1')
-  await expect(page.locator('.dock')).toHaveCSS('pointer-events', 'auto')
+  await expect(page.locator('.dock .dock-right')).toHaveCSS('pointer-events', 'auto')
   await expect(page.locator('.dock')).toHaveCSS('transform', 'none')
 }
 

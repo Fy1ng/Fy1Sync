@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   bilibiliCount, bilibiliFlag, bilibiliId, bilibiliImageUrl, bilibiliRoomNumber, bilibiliText, copyBilibiliMetadata,
-  type BilibiliMetadata, type BilibiliSender,
+  parseJsonPreservingUnsafeIntegers, type BilibiliMetadata, type BilibiliSender,
 } from '../../src/core/bilibiliMetadata'
 import { bilibiliObject } from '../platforms/bilibiliWeb'
 import type { ChatMessage } from './types'
@@ -22,7 +22,7 @@ function array(value: unknown): unknown[] {
 
 function readExtra(value: unknown): Record<string, unknown> {
   if (typeof value !== 'string') return bilibiliObject(value)
-  try { return bilibiliObject(JSON.parse(value)) } catch { return {} }
+  try { return bilibiliObject(parseJsonPreservingUnsafeIntegers(value)) } catch { return {} }
 }
 
 function readSender(
@@ -119,14 +119,17 @@ export function parseBilibiliRoomEvent(raw: unknown, canonicalRoom: string, rece
   })
   if (wholeImage) emotes.unshift({ text, url: wholeImage })
   const dmUser = bilibiliObject(extraHolder.user ?? extra.user)
+  const rawDmid = bilibiliText(extra.id_str, 80)?.trim()
+  const dmid = rawDmid && /^[A-Za-z0-9_-]{1,80}$/.test(rawDmid) ? rawDmid : undefined
   const metadata = copyBilibiliMetadata({
     bilibiliUid: bilibiliId(sender[0]) ?? bilibiliId(dmUser.uid),
+    bilibiliDmid: dmid,
     emotes,
     bilibiliEmoteKind: wholeImage ? 'image' : 'inline',
     bilibiliSender: readSender(dmUser, { is_admin: sender[2], guard_level: info[7] }, array(info[3])),
   })
   return {
-    ...base, ...metadata, id: `${room.room}:dm:${bilibiliText(extra.id_str, 80) ?? randomUUID()}`,
+    ...base, ...metadata, id: `${room.room}:dm:${dmid ?? randomUUID()}`,
     text, username: bilibiliText(sender[1], 128) ?? '匿名',
     color: bilibiliCount(params[3], 0xffffff) ?? base.color,
   }

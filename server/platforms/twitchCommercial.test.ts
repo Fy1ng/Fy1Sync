@@ -75,4 +75,16 @@ describe('detectTwitchCommercialBreak', () => {
     ].join('\n')
     expect(detectTwitchCommercialBreak(recovered)).toBe(false)
   })
+
+  it('ignores zero-duration twitch-ad-quartile beacons so they are not treated as infinite ads', () => {
+    const quartileOnly = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:2',
+      '#EXT-X-DATERANGE:ID="ad-q-1",CLASS="twitch-ad-quartile",START-DATE="2026-11-25T14:00:00.000Z",DURATION=0.0',
+      '#EXT-X-PROGRAM-DATE-TIME:2026-11-25T14:05:00.000Z',
+      '#EXTINF:2.000,live',
+      'live_segment.mp4',
+    ].join('\n')
+    expect(detectTwitchCommercialBreak(quartileOnly)).toBe(false)
+  })
 })

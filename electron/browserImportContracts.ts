@@ -1,6 +1,7 @@
 import type { LoginPlatform } from './cookies'
 
-export type ImportBrowser = 'chrome' | 'edge' | 'firefox'
+export type ChromiumImportBrowser = 'chrome' | 'edge' | 'brave' | 'chromium' | 'vivaldi' | 'opera'
+export type ImportBrowser = ChromiumImportBrowser | 'firefox'
 export interface BrowserImportProfile {
   id: string
   browser: ImportBrowser
@@ -38,14 +39,27 @@ export interface BrowserImportOutcome {
   signingReady?: boolean
 }
 export interface BrowserImportCloseResult {
-  status: 'closed' | 'not-running'
+  status: 'closed' | 'not-running' | 'window-open'
   browserName: string
+}
+export type ManualCookieFormat = 'header' | 'json' | 'netscape'
+export interface ManualCookieImportPreview {
+  id: string
+  platform: LoginPlatform
+  format: ManualCookieFormat
+  expiresAt: number
+  account: BrowserImportAccount
+  skippedCount: number
 }
 export interface BrowserImportMethods {
   listBrowserImportProfiles: { args: undefined; result: BrowserImportSources }
   previewBrowserLogins: {
     args: { requestId: string; profileId: string; platforms: LoginPlatform[] }
     result: BrowserImportPreview
+  }
+  previewManualCookies: {
+    args: { requestId: string; platform: LoginPlatform; rawText: string }
+    result: ManualCookieImportPreview
   }
   importBrowserLogins: {
     args: { previewId: string; accountIds: string[]; douyuTarget?: DouyuImportTarget }
@@ -58,7 +72,7 @@ export interface BrowserImportMethods {
   cancelBrowserImport: { args: { id: string }; result: { cancelled: boolean } }
 }
 export const BROWSER_IMPORT_METHODS = [
-  'listBrowserImportProfiles', 'previewBrowserLogins', 'importBrowserLogins', 'closeImportBrowser', 'cancelBrowserImport',
+  'listBrowserImportProfiles', 'previewBrowserLogins', 'previewManualCookies', 'importBrowserLogins', 'closeImportBrowser', 'cancelBrowserImport',
 ] as const satisfies readonly (keyof BrowserImportMethods)[]
 
 export const IMPORT_PLATFORMS: readonly LoginPlatform[] = ['douyu', 'bilibili', 'huya', 'douyin', 'youtube', 'twitch']

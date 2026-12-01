@@ -4,6 +4,8 @@ import os from 'node:os'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FrontendUpdates } from './frontendUpdates'
+import frontendBuild from '../packaging/frontend-build.json'
+import appPackage from '../package.json'
 import type { FrontendBundle, FrontendUpdateEntry, OnlineUpdateCatalog, OnlineUpdateSource } from './onlineUpdateContracts'
 
 const roots: string[] = []
@@ -28,7 +30,7 @@ function fixture() {
 }
 function release(revision = 2, changes: Partial<FrontendUpdateEntry> = {}) {
   const bundle: FrontendBundle = { kind: 'fy1sync-frontend-bundle', schemaVersion: 1, revision,
-    version: '0.2.0', bridgeVersion: 1, files: [
+    version: changes.version ?? '0.2.0', bridgeVersion: changes.bridgeVersion ?? 1, files: [
       { path: 'index.html', content: Buffer.from(`<div id="root">UI ${revision}</div><script src="/assets/main.js"></script>`).toString('base64') },
       { path: 'assets/main.js', content: Buffer.from(`document.title = 'UI ${revision}'`).toString('base64') },
     ] }
@@ -124,6 +126,29 @@ describe('authenticated frontend activation', () => {
     const next = new FrontendUpdates({ ...f.options, ...change })
     expect(next.beginBoot()).toBe(f.bundledClientDir)
     expect(next.snapshot().staged).toBeNull()
+  })
+
+  it.each(['pending', 'active'] as const)('boots the bundled split-window frontend with a higher-revision signed v3 release %s', async status => {
+    const f = fixture()
+    const options = { ...f.options, currentAppVersion: appPackage.version, bundledRevision: frontendBuild.revision }
+    const openOld = () => new FrontendUpdates({ ...options, bridgeVersion: 3 })
+    const old = openOld()
+    old.beginBoot()
+    const revision = frontendBuild.revision + 10
+    const candidate = await stage(old, release(revision, {
+      version: appPackage.version, bridgeVersion: 3, minAppVersion: appPackage.version, maxAppVersion: appPackage.version,
+    }))
+    if (status === 'active') {
+      const active = openOld()
+      expect(active.beginBoot()).toContain(candidate.entry.sha256)
+      expect(active.confirmHealthy(3)).toBe(true)
+    }
+
+    const split = new FrontendUpdates({ ...options, bridgeVersion: frontendBuild.bridgeVersion })
+    expect(split.beginBoot()).toBe(f.bundledClientDir)
+    expect(split.snapshot()).toMatchObject({ phase: 'rolled-back', currentRevision: frontendBuild.revision, staged: null })
+    expect(split.confirmHealthy(3)).toBe(false)
+    expect(split.confirmHealthy(frontendBuild.bridgeVersion)).toBe(true)
   })
 
   it('requires a valid signature and matching bytes before it can change the selected version', async () => {

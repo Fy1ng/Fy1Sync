@@ -13,6 +13,7 @@ if (process.platform === 'linux') {
   process.exit(0)
 }
 import { fingerprintRelease, verifyPackageArchive } from './package-archive.mjs'
+import { assertRequiredPackageLicenses } from './packaging-platform.mjs'
 const require = createRequire(import.meta.url)
 const { extractFile, listPackage, statFile } = require('@electron/asar')
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -22,7 +23,7 @@ if (!evidence.startsWith(path.join(root, '.runtime-cache') + path.sep)) throw ne
 await mkdir(evidence, { recursive: true })
 const directory = path.join(root, '.release', 'win-unpacked')
 const resources = path.join(directory, 'resources')
-const forbidden = /(?:^|\/)(?:test-sources|cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i
+const forbidden = /(?:^|\/)(?:test-sources|cookies|login-cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i
 function forbiddenPath(name) {
   // This is locked undici implementation code, not browser/account cookie data.
   if (/^(?:resources\/tools\/)?provider\/server\/node_modules\/undici\/lib\/web\/cookies(?:\/|$)/.test(name)) return false
@@ -61,6 +62,7 @@ if (browserHelperManifest.protocolVersion !== 1 || browserHelperManifest.file !=
   throw new Error('The native browser credential helper differs from the trusted main-process build')
 }
 const actual = await walk(path.join(resources, 'tools'))
+await assertRequiredPackageLicenses({ toolsDir: path.join(resources, 'tools'), electronLicenseDir: directory })
 const inventory = JSON.parse(await readFile(path.join(resources, 'tools', 'inventory.json'), 'utf8'))
 const expected = new Set(inventory.map(e => e.file)); expected.add('inventory.json')
 if (actual.length !== expected.size || actual.some(name => !expected.has(name))) throw new Error('Tool resource inventory differs from packaged files')

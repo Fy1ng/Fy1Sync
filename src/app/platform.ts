@@ -4,6 +4,11 @@ export function isMacOS(): boolean {
   return platform ? platform === 'darwin' : /^Mac/i.test(navigator.platform)
 }
 
+export function isWindows(): boolean {
+  const platform = window.streamSyncer?.platform
+  return platform ? platform === 'win32' : /^Win/i.test(navigator.platform)
+}
+
 export function primaryModifier(event: Pick<KeyboardEvent, 'ctrlKey' | 'metaKey'>): boolean {
   return isMacOS() ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
 }

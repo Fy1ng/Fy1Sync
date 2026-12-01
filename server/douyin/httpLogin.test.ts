@@ -307,4 +307,53 @@ describe('pure HTTP passport login', () => {
       catch (error) { expect(error).toMatchObject({ platformCode: 4031 }); expect(JSON.stringify(error)).not.toMatch(/synthetic|PRIVATE|cookie|ticket/); expect((error as Error).message).toContain('抖音未接受此次登录') }
     } finally { f.session.dispose() }
   })
+
+  it('normalizes Electron/Fy1Sync userAgent for signing snapshot validation and accepts >64KB identity profiles', async () => {
+    const now = 1794400000000
+    const controller = new AbortController()
+    const peer = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({ format: 'pem', type: 'spki' }).toString()
+    const resources = { peerPublicKey: vi.fn(async () => peer), timestampSeconds: vi.fn(async () => Math.floor(now / 1000)), dispose: vi.fn() }
+    const seenAgents: string[] = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input)), headers = new Headers(init?.headers)
+      if (headers.get('user-agent')) seenAgents.push(headers.get('user-agent')!)
+      if (url.hostname === 'mssdk.bytedance.com') return new Response('{}', { headers: { 'x-ms-token': 't'.repeat(172) } })
+      if (url.pathname === '/') return new Response('<!doctype html>', { headers: { 'set-cookie': 'passport_csrf_token=synthetic; Domain=.douyin.com; Path=/; Secure' } })
+      if (url.pathname === '/passport/web/get_qrcode/') return Response.json({ message: 'success', data: { error_code: 0, token: 'synthetic-qr-token', qrcode: qrImage } })
+      if (url.pathname === '/passport/web/check_qrconnect/') {
+        const raw = headers.get('bd-ticket-guard-ree-public-key')
+        return Response.json({ message: 'success', data: { error_code: 0, status: 'confirmed', user_id: '12345' } }, {
+          headers: {
+            'bd-ticket-guard-server-data': Buffer.from(JSON.stringify({ ticket: 'synthetic-ticket', ts_sign: 'ts.2.synthetic-proof', client_cert: 'pub.' + raw })).toString('base64'),
+            'set-cookie': 'sessionid=synthetic-http-session; Domain=.douyin.com; Path=/; Secure; HttpOnly',
+          },
+        })
+      }
+      if (url.pathname === '/webcast/user/me/') {
+        // >64KB identity JSON payload simulating large Douyin user metadata.
+        return Response.json({ status_code: 0, data: { id_str: '12345', nickname: 'synthetic', bio: 'a'.repeat(80_000) } })
+      }
+      throw new Error('Unexpected URL: ' + url.href)
+    }
+    const session = new DouyinHttpLogin({
+      signal: controller.signal,
+      now: () => now,
+      signingResources: resources,
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Fy1Sync/0.6.1 Chrome/136.0.7103.149 Electron/36.2.1 Safari/537.36',
+      proxy: { enabled: true, hosts: [], allowNonStandardPorts: false, maxRedirects: 0, requestTimeoutMs: 1000 },
+      network: () => ({ route: async () => ({ kind: 'direct' }) }),
+      fetchImpl,
+      resolve: async () => ['93.184.216.34'],
+    })
+    try {
+      await session.initialize()
+      const step = await session.poll()
+      expect(step.status).toBe('authenticated')
+      if (step.status !== 'authenticated') throw new Error('expected authenticated')
+      expect(step.snapshot).not.toBeNull()
+      expect(step.snapshot!.userAgent).not.toMatch(/Electron|Fy1Sync/)
+      expect(seenAgents.every(ua => !/Electron|Fy1Sync/.test(ua))).toBe(true)
+      expect(() => parseDouyinSigningSnapshot(step.snapshot!, now)).not.toThrow()
+    } finally { session.dispose() }
+  })
 })

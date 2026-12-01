@@ -1,6 +1,11 @@
 /** Only a generated minimal application and verified tool resources enter the release. */
 const hasMacSigningCertificate = [process.env.CSC_LINK, process.env.CSC_NAME, process.env.CSC_KEYCHAIN]
   .some(value => typeof value === 'string' && value.trim().length > 0)
+const hasMacNotarization = hasMacSigningCertificate && [
+  process.env.APPLE_ID,
+  process.env.APPLE_API_KEY,
+  process.env.APPLE_KEYCHAIN_PROFILE,
+].some(value => typeof value === 'string' && value.trim().length > 0)
 
 module.exports = {
   appId: 'cn.fy1ng.fy1sync',
@@ -21,7 +26,7 @@ module.exports = {
     { from: '.packaging/team-logos', to: 'team-logos', filter: ['manifest.json', 'events/logos/*.png', 'events/logos/*.jpg', 'events/logos/*.webp'] },
     { from: '.packaging/tools', to: 'tools', filter: ['**/*', '!**/*.map', '!**/test/**', '!**/tests/**', '!**/.cache/**', '!**/*.tsbuildinfo'] },
   ],
-  copyright: '',
+  copyright: 'Copyright (C) 2026 Fy1ng',
   // Empty metadata clears Electron's upstream company field without inventing an owner/publisher.
   extraMetadata: { author: { name: '' } },
   // OS and installer icons use the supplied artwork; the in-app title-bar mark stays unchanged.
@@ -31,6 +36,9 @@ module.exports = {
     target: ['dmg', 'zip'],
     artifactName: 'Fy1Sync-${version}-mac-${arch}.${ext}',
     icon: 'packaging/icon-source.png', category: 'public.app-category.entertainment',
+    extendInfo: {
+      NSLocalNetworkUsageDescription: 'Fy1Sync 需要访问局域网以发现并向同一局域网内的电视/DLNA 播放设备投屏。',
+    },
     // Fall back to offline ad-hoc bundle signing so modified Electron bundles never keep a broken seal,
     // while preserving normal Developer ID + Hardened Runtime signing when CSC_* credentials are supplied.
     ...(hasMacSigningCertificate ? { hardenedRuntime: true } : { identity: '-', hardenedRuntime: false, timestamp: 'none' }),
@@ -45,8 +53,8 @@ module.exports = {
       { from: 'node_modules/electron/dist/LICENSES.chromium.html', to: 'LICENSES.chromium.html' },
     ],
   },
-  dmg: hasMacSigningCertificate ? {} : {
-    background: 'packaging/dmg-background.png',
+  dmg: {
+    ...(hasMacNotarization ? {} : { background: 'packaging/dmg-background.png' }),
     contents: [
       { x: 140, y: 110, type: 'file', name: 'Fy1Sync.app' },
       { x: 400, y: 110, type: 'link', path: '/Applications' },

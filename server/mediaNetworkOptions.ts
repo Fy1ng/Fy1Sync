@@ -35,7 +35,7 @@ export function validMediaNetwork(value: unknown): value is MediaNetworkOptions 
   const item = value as Record<string, unknown>
   if (Object.keys(item).some(key => !Object.hasOwn(DEFAULT_MEDIA_NETWORK, key))
     || !Object.keys(DEFAULT_MEDIA_NETWORK).filter(key => !['sourceRules', 'maxExtraStreams'].includes(key)).every(key => Object.hasOwn(item, key))) return false
-  if (!['platform', 'system', 'direct', 'custom'].includes(String(item.routing))
+  if (typeof item.routing !== 'string' || !['platform', 'system', 'direct', 'custom'].includes(item.routing)
     || typeof item.proxyUrl !== 'string' || item.proxyUrl.length > 8192) return false
   for (const key of ['fallbackDirect', 'verifyTls', 'verifyProxyTls', 'allowPrivate']) if (typeof item[key] !== 'boolean') return false
   for (const key of ['maxRedirects', 'requestTimeoutMs', 'startupTimeoutMs', 'stallTimeoutMs', 'reconnectAttempts']) {
@@ -57,6 +57,15 @@ export function validMediaNetwork(value: unknown): value is MediaNetworkOptions 
     return ['http:', 'https:', 'socks5:'].includes(url.protocol) && Boolean(url.hostname)
       && ['', '/'].includes(url.pathname) && !url.search && !url.hash && !/[\s\x00-\x1f\x7f]/.test(item.proxyUrl)
   } catch { return false }
+}
+
+export interface MediaSourceRuleChanges { upsert: MediaSourceRule[]; remove: string[] }
+
+export function applySourceRuleChanges(rules: MediaSourceRule[], changes: MediaSourceRuleChanges): MediaSourceRule[] {
+  const byOrigin = new Map(rules.map(rule => [rule.origin, rule]))
+  for (const origin of changes.remove) byOrigin.delete(origin)
+  for (const rule of changes.upsert) byOrigin.set(rule.origin, rule)
+  return [...byOrigin.values()]
 }
 
 export function validMediaSourceRule(value: unknown): value is MediaSourceRule {

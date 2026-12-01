@@ -1,10 +1,84 @@
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import macToolLock from '../packaging/tools-mac-lock.json' with { type: 'json' }
 
 export const macMinimumSystemVersion = macToolLock.minimumSystemVersion
 if (macMinimumSystemVersion !== '13.0') throw new Error('macOS 构建基线必须与 Electron 44 的 macOS 13 最低要求一致')
+
+export const REQUIRED_TOOL_LICENSE_FILES = Object.freeze([
+  'licenses/Fy1Sync-LICENSE.txt',
+  'licenses/THIRD-PARTY-NOTICES.md',
+  'licenses/GPLv3.txt',
+  'licenses/LGPLv2.1.txt',
+  'licenses/Apache-2.0.txt',
+  'licenses/provider-GPLv3.txt',
+  'licenses/yt-dlp-LICENSE.txt',
+  'licenses/fonts/noto-sans-sc/OFL.txt',
+  'licenses/fonts/barlow-semi-condensed/OFL.txt',
+  'licenses/fonts/smiley-sans/OFL.txt',
+  'licenses/fonts/dinish/OFL.txt',
+  'licenses/ported/huya-biliup-LICENSE.txt',
+  'licenses/ported/douyin-LICENSE.txt',
+  'licenses/ported/douyinProtocol-NOTICE.txt',
+  'licenses/ported/douyinLottery-NOTICE.txt',
+  'licenses/douyin-http/f2-LICENSE.txt',
+  'licenses/douyin-http/f2-NOTICE.txt',
+  'licenses/douyin-http/catbus-LICENSE.txt',
+  'licenses/douyin-http/catbus-NOTICE.txt',
+  'licenses/douyin-http/dtk-LICENSE.txt',
+  'licenses/douyin-http/dtk-NOTICE.txt',
+])
+
+export async function assertRequiredPackageLicenses({ toolsDir, electronLicenseDir }) {
+  for (const relative of REQUIRED_TOOL_LICENSE_FILES) {
+    const target = path.join(toolsDir, ...relative.split('/'))
+    const info = await lstat(target).catch(() => null)
+    if (!info || !info.isFile() || info.isSymbolicLink() || info.size <= 0) {
+      throw new Error(`Missing or empty packaged license file: resources/tools/${relative}`)
+    }
+  }
+  for (const name of ['LICENSE.electron.txt', 'LICENSES.chromium.html']) {
+    const target = path.join(electronLicenseDir, name)
+    const info = await stat(target).catch(() => null)
+    const linkInfo = await lstat(target).catch(() => null)
+    if (!info || !linkInfo || !linkInfo.isFile() || linkInfo.isSymbolicLink() || info.size <= 0) {
+      throw new Error(`Missing or empty Electron/Chromium license file: ${name}`)
+    }
+  }
+}
+
+export function computeMaxInstallDir({
+  toolFiles = [],
+  teamLogoFiles = [],
+  nativeFiles = [],
+  extraRelativePaths = [],
+} = {}) {
+  const candidates = [
+    'Fy1Sync.exe',
+    'Uninstall Fy1Sync.exe',
+    'LICENSE.electron.txt',
+    'LICENSES.chromium.html',
+    'resources/app.asar',
+    'resources/app.asar.unpacked/electron/network-runtime.cjs',
+    'resources/tools/inventory.json',
+    ...toolFiles.map(file => 'resources/tools/' + file),
+    ...teamLogoFiles.map(file => 'resources/team-logos/' + file),
+    ...nativeFiles.map(file => 'resources/native/' + file),
+    ...extraRelativePaths,
+  ]
+  for (const entry of candidates) {
+    if (typeof entry !== 'string' || !entry || entry.includes('\\') || entry.startsWith('/')) {
+      throw new Error(`Invalid packaged relative path candidate: ${entry}`)
+    }
+  }
+  const longestRelative = Math.max(...candidates.map(entry => entry.length))
+  // The legacy NSIS filesystem implementation cannot reliably uninstall > MAX_PATH files.
+  // Keep every installed resource path at <=248 UTF-16 units, with room for Windows suffixes.
+  const maximumDirectoryLength = 248 - 1 - longestRelative
+  if (maximumDirectoryLength < 40) throw new Error('Packaged resource paths are too deep for safe NSIS installation')
+  return { longestRelative, maximumDirectoryLength, maximumInstalledPath: 248 }
+}
 
 export async function prepareBuilderCache(directory) {
   await mkdir(directory, { recursive: true })

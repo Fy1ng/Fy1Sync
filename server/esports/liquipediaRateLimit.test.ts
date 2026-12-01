@@ -156,4 +156,14 @@ describe('durable Liquipedia request quotas', () => {
     expect(new LiquipediaRateLimit(root).reserve()).toBe(false)
     expect(limiter.reserve()).toBe(false)
   })
+
+  it('recovers from an abandoned 0-byte or corrupt liquipedia.lock instead of deadlocking forever', async () => {
+    const limiter = new LiquipediaRateLimit(root)
+    expect(limiter.reserve()).toBe(true)
+    await vi.advanceTimersByTimeAsync(LIQUIPEDIA_INTERVAL_MS)
+    // Simulate a crash leaving behind a 0-byte lock file older than the lock grace window.
+    await writeFile(join(root, 'events', 'liquipedia.lock'), '')
+    vi.setSystemTime(Date.now() + 2 * PARSE_INTERVAL_MS + 10_000)
+    expect(limiter.reserve()).toBe(true)
+  })
 })

@@ -26,6 +26,7 @@ import {
   RESIZE_HANDLES,
   resizeAspectWindow,
   type ResizeHandle,
+  type StageInsets,
 } from './floatingWindow'
 import { useCameraUpscale, type CameraUpscaleState } from './useCameraUpscale'
 
@@ -37,10 +38,11 @@ interface Props {
   /** The stage the overlay is placed in; positions are fractions of its box. */
   stageRef: React.RefObject<HTMLDivElement | null>
   fitStage?: boolean
+  safeInsets?: StageInsets
   onUpscaleState?: (state: CameraUpscaleState) => void
 }
 
-export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, onUpscaleState }: Props): React.ReactNode {
+export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, safeInsets, onUpscaleState }: Props): React.ReactNode {
   const session = useSession()
   const { settings } = useSessionSnapshot()
   const belowDanmaku = settings.danmaku.danmakuOverCamera
@@ -90,7 +92,9 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, on
   })()
   // Crop fractions are of the video frame, so the on-screen aspect is crop aspect x frame aspect.
   const screenAspect = aspect * videoAspect
-  const win = draft ?? (fitStage ? clampWindow(config.window, stage, screenAspect) : config.window)
+  const win = draft ?? (fitStage || (stage.width > 0 && stage.height > 0)
+    ? clampWindow(config.window, stage, screenAspect, safeInsets)
+    : config.window)
   const widthPx = win.width * stage.width
   const heightPx = widthPx / screenAspect
   const upscale = useCameraUpscale(config, widthPx, heightPx)
@@ -130,8 +134,8 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, on
     const dxPx = clientX - state.x
     const dyPx = clientY - state.y
     const next = state.mode === 'move'
-      ? clampWindow({ ...state.origin, x: state.origin.x + dxPx / stage.width, y: state.origin.y + dyPx / stage.height }, stage, screenAspect)
-      : clampWindow(resizeAspectWindow(state.origin, state.mode, dxPx, dyPx, stage, screenAspect, CAMERA_WIDTH_BOUNDS), stage, screenAspect)
+      ? clampWindow({ ...state.origin, x: state.origin.x + dxPx / stage.width, y: state.origin.y + dyPx / stage.height }, stage, screenAspect, safeInsets)
+      : clampWindow(resizeAspectWindow(state.origin, state.mode, dxPx, dyPx, stage, screenAspect, CAMERA_WIDTH_BOUNDS, safeInsets), stage, screenAspect, safeInsets)
     state.next = next
     if (state.mode === 'move') {
       applyTranslate((next.x - state.origin.x) * stage.width, (next.y - state.origin.y) * stage.height)
@@ -141,7 +145,7 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, on
       state.frame = null
       if (drag.current === state && state.next) setDraft(state.next)
     })
-  }, [stage, screenAspect])
+  }, [safeInsets, screenAspect, stage])
 
   const end = useCallback((): void => {
     const state = drag.current
@@ -264,7 +268,7 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, on
       const step = event.shiftKey ? 0.04 : 0.015
       event.preventDefault()
       event.stopPropagation()
-      onWindow(clampWindow({ ...win, width: win.width + (grow ? step : -step) }, stage, screenAspect))
+      onWindow(clampWindow({ ...win, width: win.width + (grow ? step : -step) }, stage, screenAspect, safeInsets))
       return
     }
     if (event.altKey) {
@@ -274,7 +278,7 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, on
       if (!widthDelta) return
       event.preventDefault()
       event.stopPropagation()
-      onWindow(clampWindow({ ...win, width: win.width + widthDelta }, stage, screenAspect))
+      onWindow(clampWindow({ ...win, width: win.width + widthDelta }, stage, screenAspect, safeInsets))
       return
     }
     const step = event.shiftKey ? 0.05 : 0.01
@@ -283,7 +287,7 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, on
     if (!d) return
     event.preventDefault()
     event.stopPropagation()
-    onWindow(clampWindow({ ...win, x: win.x + d[0], y: win.y + d[1] }, stage, screenAspect))
+    onWindow(clampWindow({ ...win, x: win.x + d[0], y: win.y + d[1] }, stage, screenAspect, safeInsets))
   }
 
   if (!config.enabled || stage.width <= 0) return null
@@ -342,8 +346,13 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, on
   )
 }
 
-/** Keep the whole window on the stage. */
-export function clampWindow(win: CameraWindow, stage: { width: number; height: number }, screenAspect: number): CameraWindow {
+/** Keep the whole window inside the usable stage area. */
+export function clampWindow(
+  win: CameraWindow,
+  stage: { width: number; height: number },
+  screenAspect: number,
+  safeInsets?: StageInsets,
+): CameraWindow {
   const next = normalizeWindow(win)
-  return clampAspectWindow(next, stage, screenAspect, CAMERA_WIDTH_BOUNDS)
+  return clampAspectWindow(next, stage, screenAspect, CAMERA_WIDTH_BOUNDS, safeInsets)
 }

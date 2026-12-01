@@ -76,7 +76,7 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
   const inputRoom = parseDouyuRoom(input)
   if (!inputRoom) return failure('unsupported-url', '无法从输入中识别斗鱼房间号', '支持 douyu.com/房间号 或数字房间号。个性域名请先在浏览器中复制数字房间号。')
   let roomHint = MANUAL_URL_HINT
-  const requestedRate = deps.quality ?? '0'
+  const requestedRate = !deps.quality || deps.quality === 'auto' ? '0' : deps.quality
   if (!/^\d{1,4}$/.test(requestedRate)) return failure('unsupported-url', '所选画质无效', roomHint)
   const cookie = deps.douyuCookie ?? ''
   if (/[\r\n\x00]/.test(cookie)) return failure('restricted', '斗鱼登录信息无效，请重新登录', roomHint)

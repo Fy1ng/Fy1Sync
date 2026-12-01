@@ -70,13 +70,26 @@ describe('ApiClient IPC arguments', () => {
   })
 
   it('forwards typed decoder preferences over the narrow bridge', async () => {
-    const state = { mode: 'software', effectiveMode: 'auto', restartRequired: true, forcedByCommandLine: false }
+    const state = {
+      mode: 'software',
+      effectiveMode: 'auto',
+      restartRequired: true,
+      forcedByCommandLine: false,
+      directComposition: 'disabled',
+      effectiveDirectComposition: 'auto',
+      directCompositionRestartRequired: true,
+      directCompositionForcedByCommandLine: false,
+    }
     const bridge = bridgeWith({ ok: true, value: state })
     const client = new ApiClient({ bridge })
     expect(await client.getDecoderPreferences()).toEqual({ ok: true, value: state })
     expect(bridge.invoke).toHaveBeenLastCalledWith('getDecoderPreferences', undefined)
     expect(await client.setDecoderPreferences('software')).toEqual({ ok: true, value: state })
     expect(bridge.invoke).toHaveBeenLastCalledWith('setDecoderPreferences', { mode: 'software' })
+    expect(await client.setDecoderPreferences({ directComposition: 'disabled' })).toEqual({ ok: true, value: state })
+    expect(bridge.invoke).toHaveBeenLastCalledWith('setDecoderPreferences', { directComposition: 'disabled' })
+    expect(await client.setDecoderPreferences({ mode: 'auto', directComposition: 'disabled' })).toEqual({ ok: true, value: state })
+    expect(bridge.invoke).toHaveBeenLastCalledWith('setDecoderPreferences', { mode: 'auto', directComposition: 'disabled' })
   })
 
   it('registers a remote URL through main and preserves a platform refusal', async () => {

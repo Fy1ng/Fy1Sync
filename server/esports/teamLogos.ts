@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { lstat, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { metadataUserAgent } from '../appIdentity'
+import { isProxyConnectFailure } from '../proxyDispatcher'
 import { ProxyError, safeFetch, type Resolver } from '../safeFetch'
 import { DispatchTurns, LiquipediaCoolingDown, LiquipediaRateLimit, retryAfterDelay } from './liquipediaRateLimit'
 import { liquipediaConfig } from './metadataIo'
@@ -12,10 +14,13 @@ export const LOGO_FAILURE_TTL_MS = 60 * 60_000
 export const LOGO_RETRY_DELAYS_MS = [5_000, 30_000] as const
 export const LOGO_RETRY_COOLDOWN_MS = 5 * 60_000
 export const LOGO_MAX_BYTES = 200_000
+export const MAX_DISK_LOGOS = 1_000
+const MAX_META_CACHE_ENTRIES = 2_048
 export const LOGO_KEY = /^[a-z0-9]{1,64}$/
 const FORMATS = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' } as const
 type Extension = keyof typeof FORMATS
-interface Logo { bytes: Buffer; type: string; sha256: string }
+export interface Logo { bytes: Buffer; type: string; sha256: string }
+interface LogoHit { logo: Logo; file: string; mtimeMs: number; ctimeMs: number; size: number; ino: number }
 interface Checked { checkedAt: number; sha256: string; extension: Extension }
 const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
 
@@ -73,8 +78,38 @@ function checked(dir: string, key: string): Checked | null {
   } catch { return null }
 }
 
-/** Disk images have no expiration; timestamps only control background checks. */
-export function readTeamLogo(root: string, key: string, _now = Date.now(), bundledLogoDir?: string): Logo | null {
+async function directoryAsync(root: string, folder = 'logos'): Promise<string | null> {
+  let current = resolve(root)
+  for (const part of ['', 'events', folder]) {
+    if (part) current = join(current, part)
+    try {
+      const stat = await lstat(current)
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return null
+    } catch { return null }
+  }
+  return current
+}
+
+async function regularFileAsync(file: string, maxSize = LOGO_MAX_BYTES): Promise<Buffer | null> {
+  try {
+    const stat = await lstat(file)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maxSize) return null
+    const bytes = await readFile(file)
+    return bytes.length <= maxSize ? bytes : null
+  } catch { return null }
+}
+
+async function checkedAsync(dir: string, key: string): Promise<Checked | null> {
+  try {
+    const bytes = await regularFileAsync(join(dir, `${key}.checked.json`), 1_000)
+    if (!bytes) return null
+    const value = JSON.parse(bytes.toString('utf8')) as Checked
+    return Number.isSafeInteger(value.checkedAt) && value.checkedAt >= 0 && /^[a-f0-9]{64}$/.test(value.sha256)
+      && Object.hasOwn(FORMATS, value.extension) ? value : null
+  } catch { return null }
+}
+
+function readTeamLogoHit(root: string, key: string, bundledLogoDir?: string): LogoHit | null {
   if (!LOGO_KEY.test(key)) return null
   for (const [source, folder] of [[root, 'relay-logos'], [root, 'logos'], [bundledLogoDir, 'logos']]) {
     if (!source) continue
@@ -83,7 +118,39 @@ export function readTeamLogo(root: string, key: string, _now = Date.now(), bundl
     const preferred = checked(dir, key)?.extension
     const extensions = [...new Set([preferred, ...Object.keys(FORMATS)])].filter((ext): ext is Extension => !!ext)
     for (const ext of extensions) {
-      const bytes = regularFile(join(dir, `${key}.${ext}`))
+      const file = join(dir, `${key}.${ext}`)
+      try {
+        const stat = lstatSync(file)
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > LOGO_MAX_BYTES) continue
+        const bytes = readFileSync(file)
+        if (bytes.length <= LOGO_MAX_BYTES && logoFormat(bytes) === ext) {
+          return {
+            logo: { bytes, type: FORMATS[ext], sha256: hash(bytes) },
+            file, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, ino: stat.ino,
+          }
+        }
+      } catch { /* Missing or unreadable entry. */ }
+    }
+  }
+  return null
+}
+
+/** Disk images have no expiration; timestamps only control background checks. */
+export function readTeamLogo(root: string, key: string, _now = Date.now(), bundledLogoDir?: string): Logo | null {
+  return readTeamLogoHit(root, key, bundledLogoDir)?.logo ?? null
+}
+
+/** Non-blocking logo reader for HTTP servers such as the schedule relay. */
+export async function readTeamLogoAsync(root: string, key: string, bundledLogoDir?: string): Promise<Logo | null> {
+  if (!LOGO_KEY.test(key)) return null
+  for (const [source, folder] of [[root, 'relay-logos'], [root, 'logos'], [bundledLogoDir, 'logos']]) {
+    if (!source) continue
+    const dir = await directoryAsync(source, folder)
+    if (!dir) continue
+    const preferred = (await checkedAsync(dir, key))?.extension
+    const extensions = [...new Set([preferred, ...Object.keys(FORMATS)])].filter((ext): ext is Extension => !!ext)
+    for (const ext of extensions) {
+      const bytes = await regularFileAsync(join(dir, `${key}.${ext}`))
       if (bytes && logoFormat(bytes) === ext) return { bytes, type: FORMATS[ext], sha256: hash(bytes) }
     }
   }
@@ -98,17 +165,47 @@ function atomicFile(dir: string, name: string, bytes: Uint8Array | string): void
   } finally { try { unlinkSync(temporary) } catch { /* Already renamed. */ } }
 }
 
-function saveLogo(dir: string, key: string, bytes: Uint8Array, state: Checked, changed: boolean): void {
-  if (changed) atomicFile(dir, `${key}.${state.extension}`, bytes)
-  atomicFile(dir, `${key}.checked.json`, JSON.stringify(state))
+/** Bound disk cache size by evicting oldest inactive logo files when the directory exceeds `maxEntries`. */
+export function pruneLogoDirectory(dir: string, activeKeys?: ReadonlySet<string>, maxEntries = MAX_DISK_LOGOS): void {
+  if (maxEntries < 1) return
+  let names: string[]
+  try { names = readdirSync(dir) } catch { return }
+  const entries: Array<{ key: string; file: string; mtimeMs: number }> = []
+  for (const name of names) {
+    const match = /^([a-z0-9]{1,64})\.(png|jpg|webp)$/.exec(name)
+    if (!match) continue
+    const key = match[1]!
+    try {
+      const stat = lstatSync(join(dir, name))
+      if (!stat.isFile() || stat.isSymbolicLink()) continue
+      entries.push({ key, file: name, mtimeMs: stat.mtimeMs })
+    } catch { /* Ignore vanished file. */ }
+  }
+  if (entries.length <= maxEntries) return
+  entries.sort((left, right) => left.mtimeMs - right.mtimeMs)
+  let remaining = entries.length
+  for (const entry of entries) {
+    if (remaining <= maxEntries) break
+    if (activeKeys?.has(entry.key)) continue
+    try { unlinkSync(join(dir, entry.file)) } catch { /* Best effort. */ }
+    try { unlinkSync(join(dir, `${entry.key}.checked.json`)) } catch { /* Best effort. */ }
+    try { unlinkSync(join(dir, `${entry.key}.failed.json`)) } catch { /* Best effort. */ }
+    remaining--
+  }
 }
 
-export function writeRelayTeamLogo(root: string, key: string, bytes: Uint8Array, sha256: string, now: number): void {
+function saveLogo(dir: string, key: string, bytes: Uint8Array, state: Checked, changed: boolean, activeKeys?: ReadonlySet<string>, maxDiskLogos = MAX_DISK_LOGOS): void {
+  if (changed) atomicFile(dir, `${key}.${state.extension}`, bytes)
+  atomicFile(dir, `${key}.checked.json`, JSON.stringify(state))
+  if (changed) pruneLogoDirectory(dir, activeKeys, maxDiskLogos)
+}
+
+export function writeRelayTeamLogo(root: string, key: string, bytes: Uint8Array, sha256: string, now: number, maxDiskLogos = MAX_DISK_LOGOS): void {
   const extension = logoFormat(bytes)
   if (!LOGO_KEY.test(key) || bytes.byteLength > LOGO_MAX_BYTES || !extension || hash(bytes) !== sha256) throw new Error('Invalid relay logo')
   const dir = directory(root, true, 'relay-logos')
   if (!dir) throw new Error('Invalid team logo directory')
-  saveLogo(dir, key, bytes, { checkedAt: now, sha256, extension }, true)
+  saveLogo(dir, key, bytes, { checkedAt: now, sha256, extension }, true, new Set([key]), maxDiskLogos)
 }
 
 /**
@@ -176,12 +273,14 @@ interface Dependencies {
   /** Turn-taking with the tier query; the schedule service passes its own. */
   turns?: DispatchTurns
   onUpdated?: () => void
+  maxDiskLogos?: number
 }
 
 export class TeamLogoCache {
   private readonly now: () => number
   private readonly lifetime = new AbortController()
   private readonly flights = new Map<string, Promise<void>>()
+  private readonly metaCache = new Map<string, LogoHit>()
   private readonly rateLimit: LiquipediaRateLimit
   private readonly turns: DispatchTurns
   private activePaths = new Set<string>()
@@ -195,7 +294,31 @@ export class TeamLogoCache {
     this.turns = options.turns ?? new DispatchTurns(this.rateLimit)
   }
 
-  private read(key: string): Logo | null { return readTeamLogo(this.options.userDataDir, key, this.now(), this.options.bundledLogoDir) }
+  private read(key: string): Logo | null {
+    const cached = this.metaCache.get(key)
+    if (cached) {
+      try {
+        const stat = lstatSync(cached.file)
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.mtimeMs === cached.mtimeMs
+          && stat.ctimeMs === cached.ctimeMs && stat.size === cached.size && stat.ino === cached.ino) {
+          this.metaCache.delete(key)
+          this.metaCache.set(key, cached)
+          return cached.logo
+        }
+      } catch { /* File vanished or replaced; fall through to full lookup. */ }
+      this.metaCache.delete(key)
+    }
+    const hit = readTeamLogoHit(this.options.userDataDir, key, this.options.bundledLogoDir)
+    if (hit) {
+      if (this.metaCache.size >= MAX_META_CACHE_ENTRIES) {
+        const oldest = this.metaCache.keys().next().value
+        if (oldest !== undefined) this.metaCache.delete(oldest)
+      }
+      this.metaCache.set(key, hit)
+      return hit.logo
+    }
+    return null
+  }
   get(path: string | undefined, download = true): string | null {
     const normalized = normalizeLogoPath(path)
     if (!normalized || this.lifetime.signal.aborted) return null
@@ -300,7 +423,10 @@ export class TeamLogoCache {
           const previous = this.read(key), sha256 = hash(result.bytes)
           const dir = directory(this.options.userDataDir, true)
           if (!dir) throw new InvalidLogo('Invalid team logo directory')
-          saveLogo(dir, key, result.bytes, { checkedAt: this.now(), sha256, extension: result.ext }, previous?.sha256 !== sha256)
+          const activeKeys = new Set<string>([key])
+          for (const activePath of this.activePaths) activeKeys.add(teamLogoKey(activePath))
+          saveLogo(dir, key, result.bytes, { checkedAt: this.now(), sha256, extension: result.ext }, previous?.sha256 !== sha256, activeKeys, this.options.maxDiskLogos ?? MAX_DISK_LOGOS)
+          this.metaCache.delete(key)
           if (previous?.sha256 !== sha256) { try { this.options.onUpdated?.() } catch { /* Notification failures cannot invalidate the image. */ } }
         })
         return
@@ -329,26 +455,38 @@ export class TeamLogoCache {
     const controller = new AbortController(), signal = AbortSignal.any([this.lifetime.signal, controller.signal])
     let timer: ReturnType<typeof setTimeout> | undefined
     let startedAt = this.now()
+    let slotReserved = false
     let quotaError: LiquipediaCoolingDown | YieldRefresh | undefined
     try {
       const { response, finalUrl } = await safeFetch(`https://liquipedia.net${path}`, liquipediaConfig(), {
         signal,
         resolve: this.options.resolve,
         fetchImpl: async (input, init) => {
-          try {
-            this.rateLimit.throwIfCooling()
-            if (low) {
-              // Refreshes yield the only image slot while waiting for HTTP quota.
-              if (foreground.length || !this.turns.idle || !this.activePaths.has(path) || !this.rateLimit.reserve()) throw new YieldRefresh()
-            } else await this.turns.wait('logo', signal)
-          } catch (error) {
-            if (error instanceof LiquipediaCoolingDown || error instanceof YieldRefresh) quotaError = error
-            throw error
+          if (!slotReserved) {
+            try {
+              this.rateLimit.throwIfCooling()
+              if (low) {
+                // Refreshes yield the only image slot while waiting for HTTP quota.
+                if (foreground.length || !this.turns.idle || !this.activePaths.has(path) || !this.rateLimit.reserve()) throw new YieldRefresh()
+              } else await this.turns.wait('logo', signal)
+              slotReserved = true
+            } catch (error) {
+              if (error instanceof LiquipediaCoolingDown || error instanceof YieldRefresh) quotaError = error
+              throw error
+            }
           }
           signal.throwIfAborted()
+          clearTimeout(timer)
           timer = setTimeout(() => controller.abort(new DOMException('Team logo request timed out', 'TimeoutError')), 15_000)
           startedAt = this.now()
-          const response = await abortable((this.options.request ?? fetch)(input, init), signal)
+          let response: Response
+          try {
+            response = await abortable((this.options.request ?? fetch)(input, init), signal)
+          } catch (error) {
+            if (!isProxyConnectFailure(error)) slotReserved = false
+            throw error
+          }
+          slotReserved = false
           if (response.status === 429) {
             await this.rateLimit.rateLimited(response.headers.get('retry-after'), signal, response.headers.get('date'))
           }

@@ -4,14 +4,14 @@ export type ErrorDetails = { [key: string]: ErrorDetailValue }
 export interface DisplayError { message: string; detail?: ErrorDetails }
 export const ERROR_DETAIL_LIMITS = { depth: 5, keys: 32, items: 16, string: 4096, total: 16384 } as const
 
-const SECRET_KEY = /(?:auth|cookie|password|passwd|secret|token|api.?key|csrf|credential|session|signature|ticket|private.?key|^sign$|^sid$|^sessdata$|^sapisid$|^hsid$|^ssid$|^apisid$|^login_info$|^sidcc$|^__secure-[13]p(?:apisid|sid(?:ts|cc)?)$|^access.?key$)/i
+const SECRET_KEY = /(?:auth|cookie|password|passwd|secret|token|api.?key|csrf|credential|session|signature|ticket|private.?key|^sign$|^sid$|^sid_tt$|^odin_tt$|^uid_tt(?:_ss)?$|^sessionid(?:_ss)?$|^sessdata$|^bili_jct$|^dedeuserid$|^sapisid$|^hsid$|^ssid$|^apisid$|^login_info$|^sidcc$|^__secure-[13]p(?:apisid|sid(?:ts|cc)?)$|^acf_(?:stk|ct|ltkid|biz|uid|auth(?:_wl)?|dmjwt_token)$|^udb_(?:biztoken|uid)$|^ttwid$|^passport_csrf_token$|^bd_ticket_guard_server_data$|^ec_privatekey$|^access.?key$)/i
 const OMIT_KEY = /^(?:request|response|config|options|headers|socket|connection|agent|dispatcher|env|environment|process)$/i
 const REDACTED = '[redacted]'
 
 /** Keep the host and path useful while removing credentials and every query/fragment value. */
 export function redactErrorText(value: string): string {
   return value
-    .replace(/\bhttps?:\/\/[^\s<>"'`]+/gi, raw => {
+    .replace(/\b(?:https?|wss?|socks(?:4a?|5h?)?):\/\/[^\s<>"'`]+/gi, raw => {
       try {
         const url = new URL(raw)
         if (url.username || url.password) { url.username = ''; url.password = '' }
@@ -20,12 +20,14 @@ export function redactErrorText(value: string): string {
         return url.href
       } catch { return '[invalid URL]' }
     })
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9+/_=.-]+/gi, '$1 ' + REDACTED)
+    .replace(/\b(Bearer|Basic|OAuth)\s+[A-Za-z0-9+/_=.-]+/gi, '$1 ' + REDACTED)
     .replace(/\b(?:set-cookie|cookie|authorization|proxy-authorization)\s*[:=]\s*[^\r\n]*/gi, match => match.slice(0, match.search(/[:=]/) + 1) + ' ' + REDACTED)
-    .replace(/(["']?(?:[\w-]{0,128}(?:cookie|auth|session|token|password|passwd|secret|ticket|credential|api[_-]?key|csrf|signature|private[_-]?key)[\w-]{0,128}|SESSDATA|SAPISID|SIDCC|SID|HSID|SSID|APISID|LOGIN_INFO|__Secure-[13]P(?:APISID|SID(?:TS|CC)?)|sign)["']?\s*[:=]\s*)(?:\[redacted\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]]+)/gi, '$1' + REDACTED)
+    .replace(/(["']?(?:[\w-]{0,128}(?:cookie|auth|session|token|password|passwd|secret|ticket|credential|api[_-]?key|csrf|signature|private[_-]?key)[\w-]{0,128}|SESSDATA|bili_jct|DedeUserID|SAPISID|SIDCC|SID|sid_tt|odin_tt|uid_tt(?:_ss)?|sessionid(?:_ss)?|HSID|SSID|APISID|LOGIN_INFO|__Secure-[13]P(?:APISID|SID(?:TS|CC)?)|acf_(?:stk|ct|ltkid|biz|uid|auth(?:_wl)?|dmjwt_token)|udb_(?:biztoken|uid)|ttwid|passport_csrf_token|bd_ticket_guard_server_data|ec_privateKey|sign)["']?\s*[:=]\s*)(?:\[redacted\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]]+)/gi, '$1' + REDACTED)
     .replace(/Unexpected token[^\r\n]* is not valid JSON/g, 'Unexpected token [input omitted] is not valid JSON')
-    .replace(/\b[A-Z]:[\\/]Users[\\/][^\\/\s]+/gi, '[user]')
-    .replace(/\/(?:home|Users)\/[^/\s]+/g, '[user]')
+    .replace(/\b[A-Z]:(\\{1,2}|\/)Users\1[^\\/\r\n"'`<>|*?,;:()[\]{}]{1,64}(?=\1)/gi, '[user]')
+    .replace(/\b[A-Z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)[^\\/\s"'`<>|*?]+/gi, '[user]')
+    .replace(/\/(?:home|Users)\/[^/\r\n"'`<>|*?,;:()[\]{}]{1,64}(?=\/)/g, '[user]')
+    .replace(/\/(?:home|Users)\/[^/\s"'`<>|*?]+/g, '[user]')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '')
 }
 
@@ -118,6 +120,7 @@ const BASIC_ERROR_CODES = new Set([
   'browser-import-browser-in-use', 'browser-import-uac-cancelled', 'browser-import-cancelled',
   'browser-import-invalid-request', 'browser-import-busy', 'browser-import-preview-expired',
   'browser-import-close-failed',
+  'manual-cookie-too-large', 'manual-cookie-invalid-format', 'manual-cookie-missing-auth', 'manual-cookie-expired',
   // Permission gate (A15)
   'forbidden',
 ])

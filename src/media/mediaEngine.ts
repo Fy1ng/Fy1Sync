@@ -14,7 +14,7 @@
 
 import type { MediaDescriptor, MediaSnapshot, SourceRole, Timebase } from '../core/types'
 import { SOURCE_ROLES } from '../core/types'
-import { attachMedia, type AttachMode, type MediaAttachment, type MediaError } from './hlsController'
+import { attachMedia, type AttachMode, type MediaAttachment, type MediaError, type PlayingFragment } from './hlsController'
 import { AUTO_QUALITY, type QualityOption } from './quality'
 import { clampSeek, readTimebase, seekReached, SEEK_TOLERANCE_SECONDS } from './timebase'
 import type { PlaybackDiagnosticInput } from './playbackDiagnostics'
@@ -60,6 +60,30 @@ export interface RoleState {
 }
 
 export type EngineState = Record<SourceRole, RoleState>
+
+export interface CastPlaybackAnchor {
+  role: SourceRole
+  generation: string
+  sequence: number
+  inSegmentOffset: number
+  cc: number
+  fragmentStart: number
+  fragmentDuration: number
+}
+
+export interface CastAnchorPair {
+  official: CastPlaybackAnchor
+  commentary: CastPlaybackAnchor
+  sampledAtMs: number
+}
+
+const LOCAL_BUFFER_URL = /^(?:app:\/\/app)?\/buffer\/[a-zA-Z0-9_-]{1,128}\/([^/]+)\/([a-zA-Z0-9_-]{1,128})\/index\.m3u8$/
+
+export function parseLocalBufferGeneration(url: string | undefined): string | null {
+  if (!url) return null
+  const match = LOCAL_BUFFER_URL.exec(url)
+  return match ? match[2]! : null
+}
 
 export interface MediaEngineOptions {
   /** How long a seek may take before it is reported as failed. */
@@ -146,7 +170,9 @@ function createElement(role: SourceRole): HTMLVideoElement {
 /** Runtime bits that are not part of the observable state. */
 interface RoleRuntime {
   observationRevision: number
+  seekRevision: number
   continuity: number | null
+  playingFragment: PlayingFragment | null
   discontinuities: number
   playlistStart: number | null
   playlistEnd: number | null
@@ -155,6 +181,8 @@ interface RoleRuntime {
   diagnosticError: PlaybackDiagnosticInput['error']
   diagnosticErrorAt: number
   switchingLevel: boolean
+  lastPlaybackRate: number
+  rateRecoveredAt: number
   element: HTMLVideoElement
   attachment: MediaAttachment | null
   attachmentAbort: AbortController | null
@@ -189,8 +217,10 @@ export class MediaEngine {
       const element = createElement(role)
       const runtime: RoleRuntime = {
         observationRevision: 0,
-        continuity: null, discontinuities: 0, playlistStart: null, playlistEnd: null,
+        seekRevision: 0,
+        continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null,
         fragment: null, fragmentAt: 0, diagnosticError: null, diagnosticErrorAt: 0, switchingLevel: false,
+        lastPlaybackRate: 1, rateRecoveredAt: 0,
         element,
         attachment: null,
         attachmentAbort: null,
@@ -208,6 +238,13 @@ export class MediaEngine {
     const onEvent = (event: Event) => {
       if (event.type === 'seeked') this.resolveSeek(role)
       const runtime = this.runtime.get(role)
+      if (event.type === 'ratechange' && runtime) {
+        const rate = element.playbackRate
+        if (Math.abs(runtime.lastPlaybackRate - 1) > 1e-3 && Math.abs(rate - 1) <= 1e-3) {
+          runtime.rateRecoveredAt = performance.now()
+        }
+        runtime.lastPlaybackRate = rate
+      }
       if (event.type === 'playing' && runtime?.switchingLevel && element.readyState >= element.HAVE_FUTURE_DATA) {
         runtime.switchingLevel = false
         runtime.observationRevision++
@@ -321,12 +358,15 @@ export class MediaEngine {
     runtime.attachmentAbort = controller
     runtime.liveHint = undefined
     runtime.continuity = null
+    runtime.playingFragment = null
     runtime.discontinuities = 0
     runtime.playlistStart = null
     runtime.playlistEnd = null
     runtime.fragment = null
     runtime.diagnosticError = null
     runtime.switchingLevel = false
+    runtime.lastPlaybackRate = 1
+    runtime.rateRecoveredAt = 0
 
     this.state[role] = {
       ...this.state[role],
@@ -356,8 +396,14 @@ export class MediaEngine {
             runtime.switchingLevel = false
             runtime.observationRevision++
           }
-          if (runtime.continuity !== null && cc > runtime.continuity) runtime.discontinuities++
+          const changed = runtime.continuity !== null && cc > runtime.continuity
+          if (changed) runtime.discontinuities++
           runtime.continuity = cc
+          if (changed) this.notify()
+        },
+        onPlayingFragment: fragment => {
+          if (!current()) return
+          runtime.playingFragment = fragment
         },
         onPlaylist: (start, end) => {
           if (!current()) return
@@ -415,8 +461,14 @@ export class MediaEngine {
           this.readElement(role)
         },
         onRecovered: () => {
-          if (!current() || this.state[role].status !== 'error') return
-          this.state[role] = { ...this.state[role], error: null, status: 'loading' }
+          if (!current()) return
+          const previous = this.state[role]
+          if (previous.status !== 'error' && !previous.error) return
+          this.state[role] = {
+            ...previous,
+            error: null,
+            status: previous.status === 'error' ? 'loading' : previous.status,
+          }
           this.readElement(role)
         },
       }, controller.signal)
@@ -472,6 +524,7 @@ export class MediaEngine {
     const runtime = this.runtime.get(role)
     if (!runtime) return
     this.resolveSeek(role, false)
+    runtime.playingFragment = null
     runtime.attachmentAbort?.abort()
     runtime.attachmentAbort = null
     runtime.attachment?.destroy()
@@ -512,6 +565,12 @@ export class MediaEngine {
       timebase,
       ready: state.status === 'ready' && runtime.element.readyState >= runtime.element.HAVE_METADATA,
     }
+  }
+
+  /** Timing revisions used on the frame path without reading or allocating buffered ranges. */
+  playbackRevisions(role: SourceRole) {
+    const { generation, observationRevision, discontinuities, seekRevision } = this.runtime.get(role)!
+    return { generation, observationRevision, discontinuities, seekRevision }
   }
 
   /** Read the actual elements, including fields that do not emit media events reliably. */
@@ -567,6 +626,7 @@ export class MediaEngine {
     this.resolveSeek(role, false)
 
     runtime.observationRevision++
+    runtime.seekRevision++
     return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
         runtime.pendingSeek = null
@@ -665,6 +725,67 @@ export class MediaEngine {
   /** Where live playback rejoins for this source, read now; null for VOD or native playback. */
   livePosition(role: SourceRole): number | null {
     return this.runtime.get(role)?.attachment?.livePosition() ?? null
+  }
+
+  /**
+   * Read the current local-buffer fragment anchor for one role when playback is steady
+   * at 1.0x (or optionally within a gentle micro-nudge band while already casting) and not
+   * seeking. Smoothly bridges brief rate-nudge recoveries without dropping anchors at
+   * fragment edges before the next `FRAG_CHANGED` arrives.
+   */
+  castAnchor(
+    role: SourceRole,
+    options: { allowMicroRateNudge?: boolean } = {},
+  ): CastPlaybackAnchor | null {
+    const runtime = this.runtime.get(role)
+    const state = this.state[role]
+    if (!runtime || !state.descriptor || state.status !== 'ready') return null
+    const generation = parseLocalBufferGeneration(state.descriptor.url)
+    const fragment = runtime.playingFragment
+    if (!generation || !fragment) return null
+    const video = runtime.element
+    const rateDiff = Math.abs(video.playbackRate - 1)
+    const maxRateDiff = options.allowMicroRateNudge ? 0.08 : 1e-3
+    if (
+      video.paused
+      || video.seeking
+      || video.ended
+      || !Number.isFinite(video.playbackRate)
+      || rateDiff > maxRateDiff
+      || video.readyState < video.HAVE_FUTURE_DATA
+      || runtime.pendingSeek !== null
+      || runtime.switchingLevel
+    ) {
+      return null
+    }
+    const recentlyRecoveredRate = runtime.rateRecoveredAt > 0
+      && performance.now() - runtime.rateRecoveredAt <= 1_500
+    const upperSlack = recentlyRecoveredRate ? 0.25 : 0.05
+    const rawOffset = video.currentTime - fragment.start
+    if (!Number.isFinite(rawOffset) || rawOffset < -0.05 || rawOffset > fragment.duration + upperSlack) {
+      return null
+    }
+    const inSegmentOffset = Math.min(fragment.duration, Math.max(0, rawOffset))
+    return {
+      role,
+      generation,
+      sequence: fragment.sn,
+      inSegmentOffset,
+      cc: fragment.cc,
+      fragmentStart: fragment.start,
+      fragmentDuration: fragment.duration,
+    }
+  }
+
+  /** Sample both roles synchronously at the same instant for cast alignment. */
+  castAnchorPair(
+    now: () => number = () => performance.now(),
+    options: { allowMicroRateNudge?: boolean } = {},
+  ): CastAnchorPair | null {
+    const official = this.castAnchor('official', options)
+    const commentary = this.castAnchor('commentary', options)
+    if (!official || !commentary) return null
+    return { official, commentary, sampledAtMs: now() }
   }
 
   dispose(): void {

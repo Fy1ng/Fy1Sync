@@ -234,6 +234,22 @@
   cursor: ew-resize;
 }
 
+.roi-window[data-flush-w='true'] :is(.roi-handle-w, .roi-handle-nw, .roi-handle-sw) {
+  left: -1px;
+}
+
+.roi-window[data-flush-n='true'] :is(.roi-handle-n, .roi-handle-nw, .roi-handle-ne) {
+  top: -1px;
+}
+
+.roi-window[data-flush-e='true'] :is(.roi-handle-e, .roi-handle-ne, .roi-handle-se) {
+  right: -1px;
+}
+
+.roi-window[data-flush-s='true'] :is(.roi-handle-s, .roi-handle-sw, .roi-handle-se) {
+  bottom: -1px;
+}
+
 .roi-size {
   position: absolute;
   top: -20px;
@@ -245,6 +261,26 @@
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  pointer-events: none;
+}
+
+.roi-size[data-size-pos='below'] {
+  top: calc(100% + 4px);
+}
+
+.roi-size[data-size-pos='inside'] {
+  top: 4px;
+  left: 4px;
+}
+
+.roi-size[data-size-align='end'] {
+  left: auto;
+  right: 0;
+}
+
+.roi-size[data-size-pos='inside'][data-size-align='end'] {
+  left: auto;
+  right: 4px;
 }
 
 .roi-fields {

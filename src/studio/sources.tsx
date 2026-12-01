@@ -10,15 +10,16 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { hasDirectOptions, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
-import { parseSourceInput, toDescriptor } from '../core/mediaSources'
+import { parseSourceInput, PLATFORM_LABEL, toDescriptor } from '../core/mediaSources'
 import { parseDouyinInput } from '../core/douyinInput'
 import { douyinDanmakuRoom, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
 import { SOURCE_ROLES, type MediaDescriptor, type PlatformId, type SourceRole } from '../core/types'
-import { lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
+import { LAST_SOURCES_STORAGE_KEY, lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
 import type { LoginPlatform } from '../../electron/login'
 import { streamFailureHint } from '../../server/networkFailure'
 import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
 import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
+import { isHlsNonDecodeMediaError, type MediaError } from '../media/hlsController'
 import { ErrorActionRow } from '../ui/ErrorDetails'
 import { refreshLoginStatus } from './login/status'
 import type { SettingsTarget } from './SettingsSheet'
@@ -88,11 +89,7 @@ const TOOL_ERROR_CODES = new Set(['tool-missing', 'tool-invalid-path', 'tool-not
 
 export const ROLE_LABEL: Record<SourceRole, string> = { official: '画面', commentary: '解说' }
 
-export const PLATFORM_LABEL: Record<PlatformId, string> = {
-  youtube: 'YouTube', twitch: 'Twitch', douyu: '斗鱼', bilibili: '哔哩哔哩', huya: '虎牙', douyin: '抖音',
-  direct: '直链', file: '本地文件', test: '测试片源',
-}
-
+export { PLATFORM_LABEL } from '../core/mediaSources'
 export { douyinDanmakuRoom, parseDanmakuRoomInput, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
 
 /** What either side accepts: any side may play any source, so both say the same. */
@@ -122,8 +119,17 @@ export function sourceTitle(descriptor: MediaDescriptor): string {
   return `${platform} ${descriptor.label}`
 }
 
-interface Loader {
+export interface SlotMediaView {
+  status: 'empty' | 'loading' | 'ready' | 'error'
+  firstFrame: boolean
+  descriptor: MediaDescriptor | null
+  error?: { message: string; detail?: ErrorDetails } | null
+}
+
+export interface Loader {
   state: Record<SourceRole, RoleLoad>
+  /** Optional remote slot view supplied by the decoupled Start Menu window. */
+  slotMedia?: Record<SourceRole, SlotMediaView>
   previousSources: LastSources
   restoring: boolean
   restoreProblem: string | null
@@ -148,11 +154,12 @@ interface Loader {
   disconnectRoom: () => void
 }
 
-const LoaderContext = createContext<Loader | null>(null)
+export const LoaderContext = createContext<Loader | null>(null)
 
-export function SourceLoaderProvider({ children, onOpenSettings }: {
+export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttaching }: {
   children: React.ReactNode
   onOpenSettings?: (target: SettingsTarget) => void
+  onSourceAttaching?: (role: SourceRole) => void
 }): React.ReactNode {
   const session = useSession()
   const [state, setState] = useState<Record<SourceRole, RoleLoad>>({ official: IDLE, commentary: IDLE })
@@ -186,6 +193,17 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
     setPreviousSources(next)
   }, [snapshot.media.official.status, snapshot.media.official.descriptor, snapshot.media.commentary.status, snapshot.media.commentary.descriptor])
 
+  useEffect(() => {
+    const onStorage = (event: StorageEvent): void => {
+      if (event.key !== LAST_SOURCES_STORAGE_KEY && event.key !== null) return
+      const loaded = loadLastSources()
+      previous.current = loaded
+      setPreviousSources(loaded)
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
+
   const connectRoom = useCallback((next: string, name?: string) => { session.connectDanmaku(next, 'manual', name) }, [session])
   const disconnectRoom = useCallback(() => { session.disconnectDanmaku() }, [session])
 
@@ -214,6 +232,7 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
     loads.current[role] = request
     patch(role, { busy: true, problem: null, notes: [], login: null })
     try {
+      onSourceAttaching?.(role)
       const loading = session.loadSource(role, descriptor)
       const generation = session.sourceRevision(role)
       await loading
@@ -223,7 +242,7 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
       if (loads.current[role] === request) patch(role, { problem: displayError(error, '片源载入失败，请重试') })
       return false
     } finally { if (loads.current[role] === request) patch(role, { busy: false }) }
-  }, [finishAttachment, patch, session])
+  }, [finishAttachment, onSourceAttaching, patch, session])
 
   /**
    * Offer a login for the load that asked. A step-down only needs one from someone not signed in;
@@ -355,6 +374,7 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
         ...(stream.platform === 'direct' && direct?.headers ? { directHeaders: direct.headers } : {}),
         ...(stream.platform === 'direct' && direct?.label ? { customLabel: true } : {}),
       }
+      onSourceAttaching?.(role)
       const loading = session.loadSource(role, descriptor)
       generation = session.sourceRevision(role)
       await loading
@@ -371,7 +391,7 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
       session.endSourceChange(role, generation)
       if (loads.current[role] === request) patch(role, { busy: false })
     }
-  }, [finishAttachment, loadDescriptor, offerLogin, patch, session])
+  }, [finishAttachment, loadDescriptor, offerLogin, onSourceAttaching, patch, session])
 
   const retry = useCallback(async (role: SourceRole): Promise<boolean> => {
     const currentLoad = live.current[role]
@@ -553,11 +573,25 @@ export function useOptionalSourceLoader(): Loader | null {
   return useContext(LoaderContext)
 }
 
-export function deriveProblemActions(problem: RoleProblem | null, mediaError: boolean, load: RoleLoad) {
+function isDecodingMediaError(mediaError: Pick<MediaError, 'detail'> | boolean | null): boolean {
+  if (!mediaError) return false
+  if (mediaError === true) return true
+  const type = typeof mediaError.detail?.type === 'string' ? mediaError.detail.type : ''
+  const details = typeof mediaError.detail?.details === 'string' ? mediaError.detail.details : ''
+  const code = mediaError.detail?.code
+  if (type === 'networkError') return false
+  if (type === 'MediaError') return code === 3 || code === 4
+  if (type === 'mediaError') return !isHlsNonDecodeMediaError(details)
+  if (type && type !== 'mediaError') return false
+  return Boolean(mediaError.detail)
+}
+
+export function deriveProblemActions(problem: RoleProblem | null, mediaError: Pick<MediaError, 'detail'> | boolean | null, load: RoleLoad) {
   const code = problem?.code ?? ''
   const reason = problem?.reason ?? ''
   const stage = problem?.stage ?? ''
   const platform = problem?.platform
+  const hasMediaError = Boolean(mediaError)
 
   const canLoginRetry = Boolean(load.login && !load.busy && !load.loggingIn)
   const isYtDlpToolFailure = TOOL_ERROR_CODES.has(code) && (problem?.tool === 'yt-dlp' || /yt-dlp/i.test(problem?.message ?? ''))
@@ -576,10 +610,10 @@ export function deriveProblemActions(problem: RoleProblem | null, mediaError: bo
     || NETWORK_SETTING_CODES.has(code)
   )
 
-  const canOpenDecoding = mediaError || DECODE_SETTING_CODES.has(reason) || DECODE_SETTING_CODES.has(code)
+  const canOpenDecoding = isDecodingMediaError(mediaError) || DECODE_SETTING_CODES.has(reason) || DECODE_SETTING_CODES.has(code)
 
   const canRetryPlain = !canLoginRetry && !canUpdateYtDlp && !isFfmpegToolFailure && (
-    mediaError
+    hasMediaError
     || reason === 'geo-restricted'
     || (code === 'needs-manual-url' && platform !== 'youtube')
     || (code === 'upstream-error' && !NON_RETRYABLE_UPSTREAM_REASONS.has(reason))
@@ -624,8 +658,8 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
   const load = loader.state[role]
-  const state = snapshot.media[role]
-  const mediaError = !load.problem && state.status === 'error' ? state.error : null
+  const state = loader.slotMedia?.[role] ?? snapshot.media[role]
+  const mediaError = !load.problem && state.status === 'error' ? state.error ?? null : null
   const problem = load.problem
   if (!problem && !mediaError) return null
 
@@ -633,7 +667,7 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
     ? `${problem.message}${problem.hint ? `，${problem.hint}` : ''}`
     : (errorMessage(mediaError) || '播放异常')
   const rawError = problem ?? mediaError
-  const actions = deriveProblemActions(problem, Boolean(mediaError), load)
+  const actions = deriveProblemActions(problem, mediaError, load)
   const busy = load.busy || load.loggingIn || load.updatingTool
   const loginName = load.login ? spaced(LOGIN_LABEL[load.login]) : ''
 

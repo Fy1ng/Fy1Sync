@@ -270,4 +270,35 @@ describe('isolated official login-page broker', () => {
     expect(f.contents.debugger.sendCommand).not.toHaveBeenCalled()
     f.broker.close()
   })
+
+  it('translates same-process child challenge regions through scaled ancestors and rejects hidden or clipped owners', async () => {
+    const f = setup(true)
+    f.setTree({
+      frame: { id: 'parent', loaderId: 'load-parent', url: f.adapter.entryUrl },
+      childFrames: [{
+        frame: { id: 'outer', loaderId: 'load-outer', url: 'https://passport.fixture.test/outer' },
+        childFrames: [{ frame: { id: 'inner', loaderId: 'load-inner', url: 'https://passport.fixture.test/inner' } }],
+      }],
+    })
+    f.snapshots.set('outer', { page: 'form', mode: 'password' })
+    f.snapshots.set('inner', { page: 'challenge', qrStatus: 'paused', challenge: { x: 20, y: 10, width: 300, height: 260 } })
+    f.owners.set('inner', { x: 40, y: 30, width: 360, height: 320, scaleX: 1, scaleY: 1 })
+    f.owners.set('outer', { x: 100, y: 50, width: 420, height: 400, scaleX: 0.5, scaleY: 0.5 })
+    const scaled = await f.broker.inspect()
+    expect(scaled).toEqual({
+      page: 'challenge',
+      qrStatus: 'paused',
+      challenge: { x: 130, y: 70, width: 150, height: 130 },
+    })
+    expect(f.contents.debugger.sendCommand.mock.calls.some(([method]) => method === 'DOM.getBoxModel')).toBe(false)
+
+    // Clipped by parent iframe bounds drops the crop instead of returning an unclipped box.
+    f.owners.set('inner', { x: 40, y: 30, width: 200, height: 200, scaleX: 1, scaleY: 1 })
+    expect(await f.broker.inspect()).toEqual({ page: 'challenge', qrStatus: 'paused', challenge: undefined })
+
+    // Hidden/rotated owner (inspectFrameOwner returns null) also drops the crop.
+    f.owners.set('inner', null)
+    expect(await f.broker.inspect()).toEqual({ page: 'challenge', qrStatus: 'paused', challenge: undefined })
+    f.broker.close()
+  })
 })

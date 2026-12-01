@@ -24,37 +24,52 @@ async function listen(host: string, handler: RequestListener, port = 0) {
   })
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('Fixture listener has no address')
-  return { port: address.port, peers }
+  return { host, port: address.port, peers }
 }
 
+async function listenAlternateLoopback(port: number, handler: RequestListener, forceIPv6: boolean) {
+  if (forceIPv6) return listen('::1', handler, port)
+  try {
+    return await listen('127.0.0.2', handler, port)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EADDRNOTAVAIL') throw error
+    return listen('::1', handler, port)
+  }
+}
+
+const loopbackModes = ['alternate loopback', 'IPv6 loopback'] as const
+
 describe('safeFetch actual DNS-bound connections', () => {
-  it('connects to the validated address, preserves Host and isolates later DNS results', async () => {
+  it.each(loopbackModes)('connects to the validated address, preserves Host and isolates later DNS results (%s)', async mode => {
     const firstHosts: Array<string | undefined> = []
     const secondHosts: Array<string | undefined> = []
     const first = await listen('127.0.0.1', (request, response) => { firstHosts.push(request.headers.host); response.end('first') })
-    const second = await listen('127.0.0.2', (request, response) => { secondHosts.push(request.headers.host); response.end('second') }, first.port)
-    const resolve = vi.fn(async () => ['127.0.0.2'])
+    const second = await listenAlternateLoopback(first.port, (request, response) => {
+      secondHosts.push(request.headers.host)
+      response.end('second')
+    }, mode === 'IPv6 loopback')
+    const resolve = vi.fn(async () => [first.host])
     const target = `http://localhost:${first.port}/fixture`
     const response = await safeFetch(target, config, { resolve })
-    expect(await response.response.text()).toBe('second')
-    expect(firstHosts).toEqual([])
-    expect(secondHosts).toEqual([`localhost:${first.port}`])
-    expect(resolve).toHaveBeenCalledExactlyOnceWith('localhost')
-    resolve.mockResolvedValue(['127.0.0.1'])
-    const next = await safeFetch(target, config, { resolve })
-    expect(await next.response.text()).toBe('first')
+    expect(await response.response.text()).toBe('first')
     expect(firstHosts).toEqual([`localhost:${first.port}`])
+    expect(secondHosts).toEqual([])
+    expect(resolve).toHaveBeenCalledExactlyOnceWith('localhost')
+    resolve.mockResolvedValue([second.host])
+    const next = await safeFetch(target, config, { resolve })
+    expect(await next.response.text()).toBe('second')
+    expect(secondHosts).toEqual([`localhost:${first.port}`])
     await vi.waitFor(() => expect(first.peers.size + second.peers.size).toBe(0))
   })
 
-  it('uses a fresh validated address on each redirect instead of retaining an old connection', async () => {
+  it.each(loopbackModes)('uses a fresh validated address on each redirect instead of retaining an old connection (%s)', async mode => {
     const seen: string[] = []
     const first = await listen('127.0.0.1', (request, response) => { seen.push(`first:${request.url}`); response.end('redirected') })
-    const second = await listen('127.0.0.2', (request, response) => {
+    const second = await listenAlternateLoopback(first.port, (request, response) => {
       seen.push(`second:${request.url}`)
       response.writeHead(302, { location: '/final' }).end()
-    }, first.port)
-    const resolve = vi.fn().mockResolvedValueOnce(['127.0.0.2']).mockResolvedValueOnce(['127.0.0.1'])
+    }, mode === 'IPv6 loopback')
+    const resolve = vi.fn().mockResolvedValueOnce([second.host]).mockResolvedValueOnce([first.host])
     const result = await safeFetch(`http://localhost:${first.port}/start`, config, { resolve })
     expect(await result.response.text()).toBe('redirected')
     expect(seen).toEqual(['second:/start', 'first:/final'])

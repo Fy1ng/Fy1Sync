@@ -11,6 +11,10 @@ const sharedExclude = [
 
 export default defineConfig(async () => {
   await buildWasm()
+  const webExclude = [...sharedExclude, 'src/wasm/auto.test.ts']
+  if (process.env.STREAM_SYNC_SKIP_FIXTURE_PARITY === '1') {
+    webExclude.push('src/wasm/replay.parity.test.ts')
+  }
   return {
     test: {
       projects: [
@@ -22,7 +26,7 @@ export default defineConfig(async () => {
             globals: false,
             setupFiles: ['./src/test/setup.ts'],
             include: ['src/**/*.test.{ts,tsx}'],
-            exclude: [...sharedExclude, 'src/wasm/auto.test.ts'],
+            exclude: webExclude,
           },
         },
         {
@@ -30,7 +34,7 @@ export default defineConfig(async () => {
             name: 'server',
             environment: 'node',
             globals: false,
-            include: ['server/**/*.test.ts', 'electron/**/*.test.ts', 'relay/**/*.test.ts', 'src/wasm/auto.test.ts'],
+            include: ['server/**/*.test.ts', 'electron/**/*.test.ts', 'relay/**/*.test.ts', 'sync-relay/**/*.test.ts', 'src/wasm/auto.test.ts'],
             exclude: sharedExclude,
           },
         },

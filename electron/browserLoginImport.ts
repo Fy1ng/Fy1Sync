@@ -11,7 +11,9 @@ import { eraseDouyinSigningSnapshot, matchDouyinSigningStorage } from './douyinS
 import { douyinBrowserUserAgent } from '../server/douyin/httpContext'
 import type { DouyinSigningSnapshot } from '../server/douyin/signingMaterial'
 import { IMPORT_PLATFORMS, IMPORT_PLATFORM_NAMES, type BrowserImportCloseResult, type BrowserImportPreview,
-  type BrowserImportOutcome, type BrowserImportSources, type DouyuImportTarget } from './browserImportContracts'
+  type BrowserImportOutcome, type BrowserImportSources, type DouyuImportTarget,
+  type ManualCookieImportPreview } from './browserImportContracts'
+import { parseManualCookies } from './manualCookieParser'
 
 interface Candidate {
   id: string
@@ -20,7 +22,14 @@ interface Candidate {
   identity: ImportedIdentity
   douyinSigning?: DouyinSigningSnapshot | null
 }
-interface Preview { public: BrowserImportPreview; candidates: Candidate[]; controller: AbortController; timer: ReturnType<typeof setTimeout> }
+interface Preview {
+  id: string
+  kind: 'browser' | 'manual'
+  expiresAt: number
+  candidates: Candidate[]
+  controller: AbortController
+  timer: ReturnType<typeof setTimeout>
+}
 export interface BrowserImportWriteOptions {
   douyinSigning?: DouyinSigningSnapshot | null
 }
@@ -65,13 +74,16 @@ export class BrowserLoginImport {
   private disposed = false
   constructor(private readonly options: BrowserLoginImportOptions) {}
   private now(): number { return (this.options.now ?? Date.now)() }
-  private available(): void {
+  private ensureNotDisposed(): void {
     if (this.disposed) throw new BrowserImportError('browser-import-cancelled')
+  }
+  private available(): void {
+    this.ensureNotDisposed()
     if (!(this.options.supported ?? process.platform === 'win32')) throw new BrowserImportError('browser-import-unsupported')
   }
   private async profiles(): Promise<DiscoveredBrowserProfile[]> { return (this.options.discover ?? discoverBrowserProfiles)() }
   async sources(): Promise<BrowserImportSources> {
-    if (this.disposed) throw new BrowserImportError('browser-import-cancelled')
+    this.ensureNotDisposed()
     const supported = this.options.supported ?? process.platform === 'win32'
     return { supported, profiles: supported ? (await this.profiles()).map(publicBrowserProfile) : [] }
   }
@@ -82,7 +94,7 @@ export class BrowserLoginImport {
       || value.platforms.some(platform => !IMPORT_PLATFORMS.includes(platform))
       || new Set(value.platforms).size !== value.platforms.length) throw invalid()
     if (this.operation) throw new BrowserImportError('browser-import-busy')
-    if (this.preview) this.cancel(this.preview.public.id)
+    if (this.preview) this.cancel(this.preview.id)
     const controller = new AbortController()
     const operation = { id: value.requestId, controller }
     this.operation = operation
@@ -135,7 +147,7 @@ export class BrowserLoginImport {
       const result = { id: operation.id, profile: publicBrowserProfile(profile), expiresAt: this.now() + 5 * 60 * 1000, accounts }
       const timer = setTimeout(() => this.cancel(result.id), 5 * 60 * 1000)
       timer.unref?.()
-      this.preview = { public: result, candidates, controller, timer }
+      this.preview = { id: result.id, kind: 'browser', expiresAt: result.expiresAt, candidates, controller, timer }
       return structuredClone(result)
     } catch (error) { erase(candidates); throw error }
     finally {
@@ -146,22 +158,75 @@ export class BrowserLoginImport {
       if (this.operation === operation) this.operation = null
     }
   }
+  async previewManual(value: unknown): Promise<ManualCookieImportPreview> {
+    this.ensureNotDisposed()
+    if (!exact(value, ['requestId', 'platform', 'rawText']) || !validId(value.requestId)
+      || typeof value.platform !== 'string' || !IMPORT_PLATFORMS.includes(value.platform as LoginPlatform)
+      || typeof value.rawText !== 'string') throw invalid()
+    if (this.operation) throw new BrowserImportError('browser-import-busy')
+    if (this.preview) this.cancel(this.preview.id)
+    const platform = value.platform as LoginPlatform
+    const controller = new AbortController()
+    const operation = { id: value.requestId, controller }
+    this.operation = operation
+    let cookies: BrowserCookie[] = []
+    let committed = false
+    try {
+      const parsed = parseManualCookies(value.rawText, platform, this.now() / 1000)
+      cookies = parsed.cookies
+      importAbort(controller.signal)
+      const identity = await this.options.verify(platform, cookies, controller.signal)
+      importAbort(controller.signal)
+      if (!identity) throw new BrowserImportError('manual-cookie-expired')
+      const candidateId = randomUUID()
+      const candidate: Candidate = { id: candidateId, platform, cookies, identity }
+      const expiresAt = this.now() + 5 * 60 * 1000
+      const result: ManualCookieImportPreview = {
+        id: operation.id,
+        platform,
+        format: parsed.format,
+        expiresAt,
+        account: {
+          id: candidateId,
+          platform,
+          state: 'ready',
+          cookieCount: cookies.length,
+          username: identity.username,
+          ...(identity.avatar ? { avatar: identity.avatar } : {}),
+        },
+        skippedCount: parsed.skipped,
+      }
+      const timer = setTimeout(() => this.cancel(result.id), 5 * 60 * 1000)
+      timer.unref?.()
+      this.preview = { id: result.id, kind: 'manual', expiresAt, candidates: [candidate], controller, timer }
+      committed = true
+      return structuredClone(result)
+    } catch (error) {
+      if (!committed) for (const cookie of cookies) cookie.value = ''
+      importAbort(controller.signal)
+      if (error instanceof BrowserImportError) throw error
+      throw new BrowserImportError('browser-import-verification-failed')
+    } finally {
+      if (this.operation === operation) this.operation = null
+    }
+  }
   async apply(value: unknown): Promise<{ outcomes: BrowserImportOutcome[] }> {
-    this.available()
+    this.ensureNotDisposed()
     if (!exact(value, ['previewId', 'accountIds'], ['douyuTarget']) || !validId(value.previewId)
       || !Array.isArray(value.accountIds) || !value.accountIds.length || value.accountIds.length > IMPORT_PLATFORMS.length
       || value.accountIds.some(id => !validId(id)) || new Set(value.accountIds).size !== value.accountIds.length) throw invalid()
     const douyuTarget = target(value.douyuTarget)
     if (this.operation) throw new BrowserImportError('browser-import-busy')
     const preview = this.preview
-    if (!preview || preview.public.id !== value.previewId || preview.public.expiresAt <= this.now()) {
-      if (preview?.public.id === value.previewId) this.cancel(preview.public.id)
+    if (!preview || preview.id !== value.previewId || preview.expiresAt <= this.now()) {
+      if (preview?.id === value.previewId) this.cancel(preview.id)
       throw new BrowserImportError('browser-import-preview-expired')
     }
+    if (preview.kind === 'browser') this.available()
     const candidates = value.accountIds.map(id => preview.candidates.find(candidate => candidate.id === id))
     if (candidates.some(candidate => !candidate)) throw invalid()
     clearTimeout(preview.timer)
-    const operation = { id: preview.public.id, controller: preview.controller }
+    const operation = { id: preview.id, controller: preview.controller }
     this.operation = operation
     const outcomes: BrowserImportOutcome[] = []
     try {
@@ -172,13 +237,18 @@ export class BrowserLoginImport {
           importAbort(operation.controller.signal)
           if (!identity || identity.uid !== candidate.identity.uid
             || identity.uid === undefined && identity.username !== candidate.identity.username) {
-            throw new BrowserImportError('browser-import-verification-failed')
+            throw new BrowserImportError(
+              !identity && preview.kind === 'manual' ? 'manual-cookie-expired' : 'browser-import-verification-failed',
+            )
           }
           const saved = candidate.douyinSigning
             ? await this.options.write(candidate.platform, candidate.cookies, identity, douyuTarget, operation.controller.signal, { douyinSigning: candidate.douyinSigning })
             : await this.options.write(candidate.platform, candidate.cookies, identity, douyuTarget, operation.controller.signal)
+          const douyinMessage = preview.kind === 'manual'
+            ? '已导入账号。仅导入 Cookie 无法补全弹幕发送所需的设备签名授权，需通过应用内登录补全'
+            : '已导入账号，但暂时不能发送弹幕，请重新登录'
           outcomes.push({ platform: candidate.platform, imported: true, username: identity.username, ...saved,
-            message: candidate.platform === 'douyin' && saved.signingReady === false ? '已导入账号，但暂时不能发送弹幕，请重新登录' : '已导入账号' })
+            message: candidate.platform === 'douyin' && saved.signingReady === false ? douyinMessage : '已导入账号' })
         } catch (error) {
           outcomes.push({ platform: candidate.platform, imported: false, username: candidate.identity.username,
             message: operation.controller.signal.aborted ? '已取消，未导入'
@@ -215,7 +285,7 @@ export class BrowserLoginImport {
     if (!validId(id)) throw invalid()
     let cancelled = false
     if (this.operation?.id === id) { this.operation.controller.abort(); cancelled = true }
-    if (this.preview?.public.id === id) {
+    if (this.preview?.id === id) {
       this.preview.controller.abort()
       clearTimeout(this.preview.timer)
       if (!this.operation || this.operation.id !== id) erase(this.preview.candidates)
@@ -224,9 +294,15 @@ export class BrowserLoginImport {
     }
     return { cancelled }
   }
+  hasActiveSession(): boolean {
+    if (this.preview && this.preview.expiresAt <= this.now()) {
+      this.cancel(this.preview.id)
+    }
+    return this.operation !== null || this.preview !== null
+  }
   release(): void {
     if (this.operation) this.cancel(this.operation.id)
-    if (this.preview) this.cancel(this.preview.public.id)
+    if (this.preview) this.cancel(this.preview.id)
   }
   dispose(): void { this.disposed = true; this.release() }
 }

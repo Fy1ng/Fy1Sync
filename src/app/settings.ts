@@ -40,6 +40,8 @@ export interface DanmakuSettings {
   showGifts: boolean
   /** Float scrolling danmaku above the streamer camera overlay so the camera does not block text. */
   danmakuOverCamera: boolean
+  /** Pause a scrolling danmaku and open its hover menu when the pointer rests over it. */
+  hoverPause: boolean
 }
 
 export interface AppSettings {
@@ -57,6 +59,8 @@ export interface AppSettings {
   autoSyncEnabled: boolean
   autoSyncIntervalSeconds: number
   recognitionMode: RecognitionMode
+  /** A favourite going live also raises a system notification, besides the card in the window. */
+  savedRoomSystemNotice: boolean
   frameHashRegions: Record<SourceRole, RoiRect>
   frameHashMasks: RoiRect[]
   basicClockRoi: RoiRect | null
@@ -94,10 +98,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
     filter: { ...DEFAULT_FILTER_SETTINGS },
     showGifts: false,
     danmakuOverCamera: true,
+    hoverPause: true,
   },
   autoSyncEnabled: false,
   autoSyncIntervalSeconds: 30,
   recognitionMode: 'frame-hash',
+  savedRoomSystemNotice: true,
   frameHashRegions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
   frameHashMasks: [],
   basicClockRoi: null,
@@ -197,10 +203,12 @@ export function mergeSettings(raw: unknown): AppSettings {
       },
       showGifts: boolean(danmaku.showGifts, defaults.danmaku.showGifts),
       danmakuOverCamera: boolean(danmaku.danmakuOverCamera, defaults.danmaku.danmakuOverCamera),
+      hoverPause: boolean(danmaku.hoverPause, defaults.danmaku.hoverPause),
     },
     autoSyncEnabled: boolean(stored.autoSyncEnabled, defaults.autoSyncEnabled),
     // The sync design fixes the interval choices at 15/30/60 s.
     autoSyncIntervalSeconds: clamp(stored.autoSyncIntervalSeconds, 10, 600, 30),
+    savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),
     recognitionMode: stored.recognitionMode === 'audio' ? 'audio' : 'frame-hash',
     frameHashRegions: {
       official: normalizeBasicClockRoi(stored.frameHashRegions?.official) ?? { x: 0, y: 0, w: 1, h: 1 },
@@ -223,16 +231,21 @@ export function mergeSettings(raw: unknown): AppSettings {
 
 export type SettingsStorage = Pick<Storage, 'getItem' | 'setItem'>
 
-export function loadSettings(storage?: SettingsStorage): AppSettings {
+/** Reads the persisted settings snapshot if present and parseable, or null when empty/unavailable. */
+export function readStoredSettings(storage?: SettingsStorage): AppSettings | null {
   const store = storage ?? safeLocalStorage()
-  if (!store) return { ...DEFAULT_SETTINGS }
+  if (!store) return null
   try {
     const raw = store.getItem(SETTINGS_KEY)
-    return mergeSettings(raw ? (JSON.parse(raw) as unknown) : {})
+    if (!raw) return null
+    return mergeSettings(JSON.parse(raw) as unknown)
   } catch {
-    // Corrupt JSON, or a browser refusing storage access in private mode.
-    return { ...DEFAULT_SETTINGS }
+    return null
   }
+}
+
+export function loadSettings(storage?: SettingsStorage): AppSettings {
+  return readStoredSettings(storage) ?? { ...DEFAULT_SETTINGS }
 }
 
 export function saveSettings(settings: AppSettings, storage?: SettingsStorage): void {

@@ -1,10 +1,47 @@
 import type { BrowserWindow } from 'electron'
 import type { ApiResult } from '../src/app/apiClient'
 import type { WindowState } from './contracts'
+import type { WindowMode } from './workspaceContracts'
 import { isAppDocument } from './security'
 
+const windowTitleTags = new WeakMap<BrowserWindow, string>()
+
+export type WindowTitleRole = 'main' | 'start' | 'player' | 'pip'
+
+export function resolveWindowTitleTag(
+  env: NodeJS.ProcessEnv = process.env,
+  isPackaged = false,
+): string | undefined {
+  if (isPackaged) return undefined
+  const raw = env.STREAM_SYNC_WINDOW_TAG?.trim()
+  return raw ? raw.slice(0, 48) : undefined
+}
+
+export function resolveWindowMode(env: NodeJS.ProcessEnv = process.env): WindowMode {
+  return env.STREAM_SYNC_WINDOW_MODE === 'split' ? 'split' : 'single'
+}
+
+export function formatWindowTitle(role: WindowTitleRole, tag?: string): string {
+  const base = tag ? `Fy1Sync [${tag}]` : 'Fy1Sync'
+  if (role === 'start') return `${base} - 开始菜单`
+  if (role === 'player') return `${base} - 播放画面`
+  if (role === 'pip') return `${base} - 画中画`
+  return base
+}
+
+export function setWindowTitleTag(win: BrowserWindow, tag: string | undefined): void {
+  if (tag) windowTitleTags.set(win, tag)
+  else windowTitleTags.delete(win)
+}
+
 export function getWindowState(win: BrowserWindow): WindowState {
-  return { maximized: win.isMaximized(), fullscreen: win.isFullScreen(), focused: win.isFocused() }
+  const titleTag = windowTitleTags.get(win)
+  return {
+    maximized: win.isMaximized(),
+    fullscreen: win.isFullScreen(),
+    focused: win.isFocused(),
+    ...(titleTag ? { titleTag } : {}),
+  }
 }
 
 export function invokeWindowMethod(win: BrowserWindow | null, method: 'windowControl' | 'getWindowState',
@@ -34,7 +71,12 @@ export function invokeWindowMethod(win: BrowserWindow | null, method: 'windowCon
 export function subscribeWindowState(win: BrowserWindow): () => void {
   const contents = win.webContents
   const emitter: NodeJS.EventEmitter = win
-  const events = ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'focus', 'blur'] as const
+  const events = [
+    'maximize', 'unmaximize',
+    'enter-full-screen', 'leave-full-screen',
+    'enter-html-full-screen', 'leave-html-full-screen',
+    'focus', 'blur',
+  ] as const
   let active = true
   const publish = () => {
     try {

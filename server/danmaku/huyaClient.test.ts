@@ -318,4 +318,16 @@ describe('Huya receive-only client', () => {
     expect(context.events.onState).toHaveBeenLastCalledWith('reconnecting', '虎牙弹幕连接写入失败，正在重新连接')
     context.client.close()
   })
+
+  it('does not schedule a zombie reconnect when close() is called synchronously inside onState', async () => {
+    const context = setup()
+    context.events.onState.mockImplementation(state => {
+      if (state === 'reconnecting') context.client.close()
+    })
+    const socket = await connect(context)
+    socket.fire('close')
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(context.client.state).toBe('closed')
+    expect(context.sockets).toHaveLength(1)
+  })
 })

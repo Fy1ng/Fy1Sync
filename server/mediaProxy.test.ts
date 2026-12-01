@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { resolveConfig } from './config'
 import { MediaRegistry, type MediaDeps } from './mediaProxy'
 import { StreamFailureError } from './networkFailure'
+import { directNetwork } from './networkPolicy'
 
 const TARGET = 'https://video-weaver.ttvnw.net/live/index.m3u8'
 const PLAYLIST = '#EXTM3U\n#EXTINF:4,\nseg.ts\n'
@@ -15,6 +16,9 @@ function fixture(body: string | Uint8Array = PLAYLIST, overrides: Partial<MediaD
   return { registry, calls, fetchImpl, url: registry.register(TARGET) }
 }
 const request = (url: string, headers: Record<string, string> = {}, method = 'GET') => new Request(url, { method, headers })
+const playlist = (count: number, prefix: string, trailing = '') => '#EXTM3U\n'
+  + Array.from({ length: count }, (_, index) => `#EXTINF:2,\n${prefix}-${index}.ts\n`).join('') + trailing
+const capabilities = (body: string) => body.match(/app:\/\/app\/media\/[0-9a-f-]{36}/g) ?? []
 
 describe('registered media capabilities', () => {
   it('exposes an opaque same-origin URL without upstream query values', () => {
@@ -397,5 +401,136 @@ describe('media fetch and HLS', () => {
     expect(abortedResponse.status).toBe(504)
     expect(abortCalls).toBe(1)
     await aborting.registry.dispose()
+  })
+
+  it('preserves data: and skd: key URIs in MediaRegistry without failing with 502', async () => {
+    const source = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="data:text/plain;base64,AAAAAAAAAAAAAAAAAAAAAA=="',
+      '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay-key"',
+      '#EXTINF:4,',
+      'seg.ts',
+    ].join('\n')
+    const f = fixture(source)
+    const response = await f.registry.handle(request(f.url))
+    expect(response.status).toBe(200)
+    const text = await response.text()
+    expect(text).toContain('URI="data:text/plain;base64,AAAAAAAAAAAAAAAAAAAAAA=="')
+    expect(text).toContain('URI="skd://fairplay-key"')
+    expect(text.match(/app:\/\/app\/media\//g)).toHaveLength(1)
+    await f.registry.dispose()
+  })
+
+  it('handles a single oversized playlist exceeding maxResources without crashing halfway', async () => {
+    const segments = Array.from({ length: 10 }, (_, index) => `#EXTINF:2,\nseg-${index}.ts`).join('\n')
+    const f = fixture(`#EXTM3U\n${segments}\n`, { maxResources: 4 })
+    const response = await f.registry.handle(request(f.url))
+    expect(response.status).toBe(200)
+    const text = await response.text()
+    const caps = text.match(/app:\/\/app\/media\/[0-9a-f-]{36}/g) ?? []
+    expect(caps).toHaveLength(10)
+    await f.registry.dispose()
+  })
+
+  it('scans capacity once for a long HLS rewrite with thousands of protected resources', async () => {
+    const controller = new AbortController()
+    const network = { ...directNetwork, signal: controller.signal }
+    const count = 8_200
+    const otherUrl = new URL('other.m3u8', TARGET).href
+    const protectedPlaylist = playlist(count, 'protected')
+    let body = playlist(count, 'old')
+    const f = fixture(PLAYLIST, {
+      fetchImpl: async url => new Response(String(url) === TARGET ? body : String(url) === otherUrl ? protectedPlaylist : 'segment'),
+    })
+    const root = f.registry.register(TARGET, undefined, network)
+    const other = f.registry.register(otherUrl, undefined, network)
+    try {
+      const [protectedSegment] = capabilities(await (await f.registry.handle(request(other))).text())
+      const previous = capabilities(await (await f.registry.handle(request(root))).text())
+      expect(previous).toHaveLength(count)
+      const scan = vi.spyOn(f.registry as unknown as { evictForCapacity: (size: number) => void }, 'evictForCapacity')
+      body = playlist(count, 'new', 'old-0.ts\n')
+      const response = await f.registry.handle(request(root))
+      expect(response.status).toBe(200)
+      const next = capabilities(await response.text())
+      expect(next).toHaveLength(count + 1)
+      expect(next.at(-1)).toBe(previous[0])
+      expect(scan).toHaveBeenCalledOnce()
+      for (const id of [protectedSegment!, next[0]!, next.at(-1)!]) {
+        expect(await (await f.registry.handle(request(id))).text()).toBe('segment')
+      }
+      expect((await f.registry.handle(request(previous[1]!))).status).toBe(404)
+    } finally {
+      await f.registry.dispose()
+    }
+  })
+
+  it('rejects a playlist over the URI limit and keeps its previous capabilities usable', async () => {
+    let body = PLAYLIST
+    const f = fixture(PLAYLIST, {
+      maxResources: 4,
+      fetchImpl: async url => new Response(String(url) === TARGET ? body : 'segment'),
+    })
+    try {
+      const [previous] = capabilities(await (await f.registry.handle(request(f.url))).text())
+      body = playlist(16_384, 'fragment', 'fragment-0.ts\n')
+      const rejected = await f.registry.handle(request(f.url))
+      expect(rejected.status).toBe(413)
+      expect(await (await f.registry.handle(request(previous!))).text()).toBe('segment')
+      body = PLAYLIST
+      expect(capabilities(await (await f.registry.handle(request(f.url))).text())).toEqual([previous])
+    } finally {
+      await f.registry.dispose()
+    }
+  })
+
+  it('bounds retained resources across active playlists and retries after capacity is released', async () => {
+    const controller = new AbortController()
+    const network = { ...directNetwork, signal: controller.signal }
+    const otherNetwork = { ...directNetwork, signal: new AbortController().signal }
+    const large = playlist(16_000, 'fragment')
+    const small = playlist(1_600, 'fragment')
+    const f = fixture(PLAYLIST, {
+      fetchImpl: async url => new Response(String(url).endsWith('/other.m3u8') ? small : String(url).endsWith('.m3u8') ? large : 'segment'),
+    })
+    const active = Array.from({ length: 4 }, (_, index) =>
+      f.registry.register(`https://video-weaver.ttvnw.net/live-${index}/index.m3u8`, undefined, network))
+    const other = f.registry.register('https://video-weaver.ttvnw.net/other.m3u8', undefined, otherNetwork)
+    try {
+      const previous = []
+      for (const url of active) {
+        const response = await f.registry.handle(request(url))
+        expect(response.status).toBe(200)
+        previous.push(capabilities(await response.text()).at(-1)!)
+      }
+      const rejected = await f.registry.handle(request(other))
+      expect(rejected.status).toBe(503)
+      expect(await rejected.json()).toMatchObject({ error: { code: 'media-capacity' } })
+      for (const id of previous) expect(await (await f.registry.handle(request(id))).text()).toBe('segment')
+      controller.abort()
+      const response = await f.registry.handle(request(other))
+      expect(response.status).toBe(200)
+      expect(capabilities(await response.text())).toHaveLength(1_600)
+    } finally {
+      await f.registry.dispose()
+    }
+  })
+
+  it('immediately cancels upstream reader on downstream disconnect even without an active pull', async () => {
+    let upstreamCancelled = false
+    const f = fixture(PLAYLIST, {
+      fetchImpl: (async () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array([1, 2, 3])) },
+        cancel() { upstreamCancelled = true },
+      }), { headers: { 'content-type': 'video/mp4' } })) as typeof fetch,
+    })
+    const controller = new AbortController()
+    const url = f.registry.register('https://video-weaver.ttvnw.net/live.mp4')
+    const response = await f.registry.handle(new Request(url, { signal: controller.signal }))
+    expect(response.status).toBe(200)
+    // Abort downstream before ever reading/pulling the response body.
+    controller.abort()
+    await vi.waitFor(() => expect(upstreamCancelled).toBe(true))
+    await f.registry.dispose()
   })
 })

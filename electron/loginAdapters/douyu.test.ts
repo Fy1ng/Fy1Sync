@@ -232,11 +232,23 @@ describe('Douyu official form adapter', () => {
   it('treats binding, unrecognized inputs and unverified second-factor pages as unknown', async () => {
     const f = fixture()
     f.document.body.insertAdjacentHTML('beforeend', '<div id="bindPhone"><input></div>')
-    expect(f.inspect()).toEqual({ page: 'unknown', qrStatus: 'paused' })
+    expect(f.inspect()).toEqual({ page: 'unknown', nativeVerification: true, qrStatus: 'paused' })
     f.document.querySelector('#bindPhone')!.remove()
     f.document.querySelector('form')!.insertAdjacentHTML('beforeend', '<input name="unexpectedOtp">')
     expect(f.inspect().page).toBe('unknown')
     expect(await f.act({ kind: 'second-submit', code: '123456' })).toEqual({ ok: false, reason: 'unsupported' })
+  })
+
+  it('flags remote-login verification panels and preserves nativeVerification alongside nested captchas', async () => {
+    const f = fixture()
+    f.document.body.insertAdjacentHTML('beforeend', '<div class="location-verify-wrap"><input name="code"></div>')
+    expect(f.inspect()).toEqual({ page: 'unknown', nativeVerification: true, qrStatus: 'paused' })
+    const panel = f.document.querySelector<HTMLElement>('.geetest_panel')!
+    panel.style.display = ''
+    panel.innerHTML = '<div class="geetest_panel_box"></div>'
+    expect(f.inspect()).toMatchObject({ page: 'challenge', nativeVerification: true, qrStatus: 'paused', challenge: { x: 10, y: 20, width: 160, height: 160 } })
+    expect(await f.act({ kind: 'password', username: 'fixture', password: 'fixture', accepted: true })).toMatchObject({ ok: false })
+    expect(f.submit).not.toHaveBeenCalled()
   })
 
   it('keeps an unrecognized visible verification frame on the official page', async () => {

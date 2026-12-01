@@ -1,4 +1,6 @@
 export const APP_URL = 'app://app/'
+export const START_URL = 'app://app/start'
+export const PLAYER_URL = 'app://app/player'
 export const CONTENT_SECURITY_POLICY = [
   "default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "style-src 'self' 'unsafe-inline'",
   "connect-src 'self' blob:", "media-src 'self' blob: data:", "worker-src 'self' blob:",
@@ -14,7 +16,7 @@ export function isAppOrigin(raw: string): boolean {
 }
 export function isAppDocument(raw: string): boolean {
   if (!isAppOrigin(raw)) return false
-  return ['/', '/index.html', '/pip', '/pip/'].includes(new URL(raw).pathname)
+  return ['/', '/index.html', '/pip', '/pip/', '/start', '/start/', '/player', '/player/'].includes(new URL(raw).pathname)
 }
 
 /** Only fullscreen and sanitized clipboard writes are needed, scoped to trusted app main frames. */
