@@ -11,6 +11,8 @@ import { SYNC_WS_PATH, type ServerToClientMessage } from '../../sync-relay/proto
 import { PeerSyncService, type PeerSyncFeatureEventData } from '../../electron/peerSyncService'
 import { fingerprint, HEIGHT, matchFrames, WIDTH, type HashFrame } from '../../src/sync/frameHashCore.mjs'
 import { decodePeerWindow, encodePeerWindow } from '../../src/sync/peerFingerprintCodec'
+import { encodePeerAudioFingerprint, matchPeerAudioFingerprint } from '../../src/sync/peerAudioFingerprint'
+import { AUDIO_RATE } from '../../src/sync/audioMatch'
 import { RendererClockSync } from '../../src/sync/clockSync'
 import {
   composePeerMappingFromPairs,
@@ -191,6 +193,46 @@ describe('PeerSync full loopback WebSocket integration', () => {
     const afterHandover = await waitForMessage(eventsB, 'room_state', s => s.hostId === joinedB.memberId)
     expect(afterHandover.hostId).toBe(joinedB.memberId)
     expect(afterHandover.members.find(m => m.memberId === joinedB.memberId)?.anchor?.calibrated).toBe(true)
+  })
+
+  it('calibrates independent audio media timelines through a real relay using spectral fingerprints', async () => {
+    const server = new SyncRelayServer()
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const endpoint = `ws://127.0.0.1:${port}${SYNC_WS_PATH}`
+    const hostEvents: PeerSyncFeatureEventData[] = [], guestEvents: PeerSyncFeatureEventData[] = []
+    const host = new PeerSyncService({ appVersion: 'test', endpoint, offlineE2e: true, onEvent: e => hostEvents.push(e) })
+    const guest = new PeerSyncService({ appVersion: 'test', endpoint, offlineE2e: true, onEvent: e => guestEvents.push(e) })
+    services.push(host, guest)
+    expect((await host.connect()).audioFingerprint).toBe(true)
+    expect((await guest.connect()).audioFingerprint).toBe(true)
+    host.send({ type: 'create_room', nickname: 'Host' })
+    const room = await waitForMessage(hostEvents, 'room_joined')
+    guest.send({ type: 'join_room', roomCode: room.roomCode, nickname: 'Guest' })
+    await waitForMessage(guestEvents, 'room_joined')
+    const root = createRootMapping('host', 100_000)
+    host.send({ type: 'anchor_update', anchor: { mediaTimelineEpoch: 'host', mediaTime: 110, srvWallMs: 100_000, rate: 1.04,
+      playing: true, backMarginSec: 10, forwardMarginSec: 5, calibrated: true, referenceRole: 'official', mapping: root, audioFingerprint: true } })
+    const { anchor } = await waitForMessage(guestEvents, 'anchor_patch')
+    expect(anchor.audioFingerprint).toBe(true)
+    guest.send({ type: 'request_fingerprint', requestId: 'spectrum', targetMemberId: room.memberId, method: 'audio' })
+    const req = await waitForMessage(hostEvents, 'fingerprint_request')
+    expect(req.method).toBe('audio')
+
+    let seed = 173
+    const event = Float32Array.from({ length: AUDIO_RATE * 15 }, () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      return seed / 2 ** 31 - 1
+    })
+    const shift = 23_123
+    const payload = encodePeerAudioFingerprint(event.subarray(0, 12 * AUDIO_RATE), 100)!
+    expect(host.send({ type: 'fingerprint_response', requestId: req.requestId, toMemberId: req.fromMemberId, ok: true,
+      mediaTimelineEpoch: 'host', encoding: 'audio-spectral-v1', payloadBase64: payload }).sent).toBe(true)
+    const res = await waitForMessage(guestEvents, 'fingerprint_response')
+    expect(res.encoding).toBe('audio-spectral-v1')
+    const pairs = matchPeerAudioFingerprint(event.subarray(shift), 73, res.payloadBase64!)!
+    const mapping = composePeerMappingFromPairs(pairs, 'guest', anchor.mapping!, 100_000, 1)
+    expect(Math.abs(mediaTimeToContentTime(83, mapping) - (110 + shift / AUDIO_RATE))).toBeLessThan(0.04)
   })
 
   it('calibrates a guest lagging 42s behind host over real WS using a 60s adaptive window with fixed slope=1', async () => {

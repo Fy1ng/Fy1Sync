@@ -36,7 +36,8 @@ export type SyncErrorCode =
   | 'server-busy'
 
 export type PeerReferenceRole = 'official' | 'commentary'
-export type PeerFingerprintEncoding = 'q8-64x36-deflate' | 'raw-64x36'
+export type PeerMatchMethod = 'frame-hash' | 'audio'
+export type PeerFingerprintEncoding = 'q8-64x36-deflate' | 'raw-64x36' | 'audio-spectral-v1'
 
 export interface PeerRoomMappingPayload {
   originM: number
@@ -55,6 +56,8 @@ export interface PeerAnchorPayload {
   forwardMarginSec: number
   calibrated: boolean
   referenceRole: PeerReferenceRole | null
+  /** Advertised only while the member opts into sharing spectral fingerprints. */
+  audioFingerprint?: true
   mapping?: PeerRoomMappingPayload
 }
 
@@ -76,7 +79,7 @@ export type ClientToServerMessage =
   | { type: 'leave_room' }
   | { type: 'anchor_update'; anchor: PeerAnchorPayload }
   | { type: 'set_host'; memberId: string }
-  | { type: 'request_fingerprint'; requestId: string; targetMemberId: string; maxSeconds?: number }
+  | { type: 'request_fingerprint'; requestId: string; targetMemberId: string; maxSeconds?: number; method?: 'audio' }
   | {
     type: 'fingerprint_response'
     requestId: string
@@ -104,7 +107,7 @@ export type ClientToServerMessage =
   }
 
 export type ServerToClientMessage =
-  | { type: 'welcome'; protocolVersion: number; serverNowMs: number }
+  | { type: 'welcome'; protocolVersion: number; serverNowMs: number; audioFingerprint?: true }
   | { type: 'clock_pong'; seq: number; serverNowMs: number }
   | {
     type: 'room_joined'
@@ -130,7 +133,7 @@ export type ServerToClientMessage =
     anchor: PeerAnchorPayload
   }
   // Older v1 relays omit roomCode; the controller also binds each request to its local room context.
-  | { type: 'fingerprint_request'; roomCode?: string; requestId: string; fromMemberId: string; maxSeconds: number }
+  | { type: 'fingerprint_request'; roomCode?: string; requestId: string; fromMemberId: string; maxSeconds: number; method?: 'audio' }
   | {
     type: 'fingerprint_response'
     roomCode?: string
@@ -239,6 +242,7 @@ export function parseAnchorPayload(raw: unknown): PeerAnchorPayload | null {
     forwardMarginSec: raw.forwardMarginSec,
     calibrated: raw.calibrated,
     referenceRole: role,
+    ...(raw.audioFingerprint === true ? { audioFingerprint: true } : {}),
     ...(mapping ? { mapping } : {}),
   }
 }
@@ -286,8 +290,9 @@ export function parseClientMessage(raw: unknown): ClientToServerMessage | null {
       if (!safeId(raw.requestId) || !safeId(raw.targetMemberId)) return null
       const maxSeconds = raw.maxSeconds === undefined ? 60
         : finite(raw.maxSeconds, 5, 75) ? raw.maxSeconds : null
-      if (maxSeconds === null) return null
-      return { type: 'request_fingerprint', requestId: raw.requestId, targetMemberId: raw.targetMemberId, maxSeconds }
+      if (maxSeconds === null || (raw.method !== undefined && raw.method !== 'audio')) return null
+      return { type: 'request_fingerprint', requestId: raw.requestId, targetMemberId: raw.targetMemberId, maxSeconds,
+        ...(raw.method === 'audio' ? { method: 'audio' } : {}) }
     }
     case 'fingerprint_response': {
       if (!safeId(raw.requestId) || !safeId(raw.toMemberId) || typeof raw.ok !== 'boolean') return null
@@ -299,13 +304,13 @@ export function parseClientMessage(raw: unknown): ClientToServerMessage | null {
         || raw.mediaTimelineEpoch.length > MAX_EPOCH_LENGTH || /[\x00-\x1f\x7f]/.test(raw.mediaTimelineEpoch)) {
         return null
       }
-      if (raw.encoding !== 'q8-64x36-deflate' && raw.encoding !== 'raw-64x36') return null
+      if (raw.encoding !== 'q8-64x36-deflate' && raw.encoding !== 'raw-64x36' && raw.encoding !== 'audio-spectral-v1') return null
       if (typeof raw.payloadBase64 !== 'string' || raw.payloadBase64.length === 0
         || raw.payloadBase64.length > MAX_FINGERPRINT_BASE64_LENGTH
         || !/^[A-Za-z0-9+/=]+$/.test(raw.payloadBase64)) {
         return null
       }
-      if (!finite(raw.frameCount, 1, 400) || !Number.isInteger(raw.frameCount)) return null
+      if (raw.encoding !== 'audio-spectral-v1' && (!finite(raw.frameCount, 1, 400) || !Number.isInteger(raw.frameCount))) return null
       return {
         type: 'fingerprint_response',
         requestId: raw.requestId,
@@ -314,7 +319,7 @@ export function parseClientMessage(raw: unknown): ClientToServerMessage | null {
         mediaTimelineEpoch: raw.mediaTimelineEpoch,
         encoding: raw.encoding,
         payloadBase64: raw.payloadBase64,
-        frameCount: raw.frameCount,
+        ...(raw.encoding === 'audio-spectral-v1' ? {} : { frameCount: raw.frameCount as number }),
       }
     }
     case 'room_command': {

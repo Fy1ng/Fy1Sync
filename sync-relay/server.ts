@@ -426,6 +426,7 @@ export class SyncRelayServer {
         type: 'welcome',
         protocolVersion: SYNC_PROTOCOL_VERSION,
         serverNowMs: this.now(),
+        audioFingerprint: true,
       })
       return
     }
@@ -436,6 +437,7 @@ export class SyncRelayServer {
           type: 'welcome',
           protocolVersion: SYNC_PROTOCOL_VERSION,
           serverNowMs: this.now(),
+          audioFingerprint: true,
         })
         return
       case 'clock_ping':
@@ -562,6 +564,7 @@ export class SyncRelayServer {
           requestId: msg.requestId,
           fromMemberId: session.memberId,
           maxSeconds: msg.maxSeconds ?? 60,
+          ...(msg.method === 'audio' ? { method: 'audio' } : {}),
         })
         return
       }
