@@ -150,6 +150,7 @@ export class Acquisition implements AcquisitionService {
       selection.readBytes = (media?.readBytes || audioMedia?.readBytes) ? () => (media?.readBytes?.() ?? 0) + (audioMedia?.readBytes?.() ?? 0) : undefined
       selection.mediaRevision = (selection.mediaRevision ?? 0) + 1
       const route = media ? undefined : await network.route(resolved.stream.url)
+      const selectedQuality = resolved.stream.qualities?.find(option => option.id === resolved.stream.quality)
       return { url: media?.url ?? resolved.stream.url,
         ...(resolved.stream.audioUrl ? { audioUrl: audioMedia?.url ?? resolved.stream.audioUrl } : {}),
         gatewayHls: Boolean(media && resolved.stream.kind === 'hls'), network, proxyUrl: media?.proxyUrl ?? route?.proxyUrl ?? '',
@@ -159,7 +160,8 @@ export class Acquisition implements AcquisitionService {
           ?? (!media && resolved.stream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined),
         ...(resolved.stream.platform === 'direct' || resolved.stream.platform === 'twitch' || resolved.stream.audioUrl ? { fmp4: true } : {}),
         ...(resolved.stream.adaptive ? { adaptive: resolved.stream.adaptive } : {}),
-        qualityHeight: resolved.stream.qualities?.find(option => option.id === resolved.stream.quality)?.height,
+        ...(selectedQuality?.videoCodec === 'hevc' ? { videoCodec: 'hevc' } : {}),
+        qualityHeight: selectedQuality?.height,
         ...(fallbackHeight ? { fallbackFromHeight: fallbackHeight } : {}),
       }
     }
@@ -199,10 +201,24 @@ export class Acquisition implements AcquisitionService {
 
   async switchQuality(role: StreamId, quality: string): Promise<ResolveResult> {
     const selected = this.selections.get(role)
-    if (!selected || !selected.stream.qualities?.some((option) => option.id === quality)) {
+    const option = selected?.stream.qualities?.find(item => item.id === quality)
+    if (!selected || !option) {
       return { ok: false, failure: { code: 'unsupported-url', message: '该片源没有此画质', hint: '请重新载入片源' } }
     }
-    return this.resolve(selected.input, selected.platform, role, quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom)
+    const pending = this.resolve(selected.input, selected.platform, role, quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom)
+    if (selected.stream.platform !== 'huya' || option.videoCodec !== 'hevc' || selected.stream.quality === quality) return pending
+    const generation = this.generations.get(role)
+    const result = await pending
+    if (result.ok || generation !== this.generations.get(role) || this.disposed) return result
+
+    // Huya can advertise a tier whose CDN refuses playback. Restore the previous tier once.
+    const previousQuality = selected.stream.quality
+    const restored = await this.resolve(selected.input, selected.platform, role, previousQuality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom)
+    if (!restored.ok) return result
+    const denied = result.failure.status === 401 || result.failure.status === 403
+    const notice = denied ? `虎牙拒绝播放 ${option.label}，已恢复原清晰度。请在官网确认该画质的观看权限`
+      : `暂时无法播放虎牙 ${option.label}，已恢复原清晰度`
+    return { ok: true, stream: { ...restored.stream, notes: [...restored.stream.notes ?? [], notice] } }
   }
 
   async stop(role: StreamId): Promise<void> {

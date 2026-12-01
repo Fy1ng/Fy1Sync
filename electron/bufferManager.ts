@@ -22,7 +22,7 @@ export interface BufferCommercialBreak {
   /** Contiguous [startSeconds, endSeconds] offsets within the published buffer window. */
   ranges: [number, number][]
 }
-export interface BufferInput { url: string; audioUrl?: string; headers?: Record<string, string>; realtime?: boolean; adaptive?: AdaptiveSource; qualityHeight?: number; fallbackFromHeight?: number; proxyUrl?: string; network?: NetworkContext; readFailure?: () => StreamFailure | undefined; readCommercialBreak?: () => boolean; gatewayHls?: boolean; fmp4?: boolean }
+export interface BufferInput { url: string; audioUrl?: string; headers?: Record<string, string>; realtime?: boolean; adaptive?: AdaptiveSource; qualityHeight?: number; fallbackFromHeight?: number; proxyUrl?: string; network?: NetworkContext; readFailure?: () => StreamFailure | undefined; readCommercialBreak?: () => boolean; gatewayHls?: boolean; fmp4?: boolean; videoCodec?: 'hevc' }
 export interface BufferNotice { code: 'youtube-adaptive-fallback'; fromHeight: number; toHeight: number }
 export type BufferPhase = 'starting' | 'buffering' | 'ready' | 'stalled' | 'reconnecting' | 'failed' | 'stopped'
 export interface BufferState { role: Role; state: BufferPhase; seconds: number; attempt?: number; retryInMs?: number; reason?: string; notice?: BufferNotice; commercialBreak?: BufferCommercialBreak; failure?: StreamFailure; retriesRemaining?: number; hasVideo?: boolean; completeSegments?: number }
@@ -69,7 +69,7 @@ interface Segment extends HlsSegment { sequence: number; commercialBreak?: boole
 interface Run {
   id: number; child?: BufferChild; exited: boolean; finishing: boolean; lastSequence: number
   poll?: unknown; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
-  abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>
+  abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>; videoCodec?: BufferInput['videoCodec']
   startedAt: number; lastPacketProgress: number; frame: number; outputTime: number; hasVideo: boolean; failure?: StreamFailure; proxy: boolean
   readFailure?: () => StreamFailure | undefined
   readCommercialBreak?: () => boolean
@@ -293,6 +293,7 @@ export class BufferManager {
       run.lastProgress = this.clock.now()
       run.startedAt = run.lastPacketProgress = run.lastProgress
       run.proxy = Boolean(input.proxyUrl)
+      run.videoCodec = input.videoCodec
       run.readFailure = input.readFailure
       run.readCommercialBreak = input.readCommercialBreak
       const child: BufferChild = (this.options.spawn ?? spawn)(tool, args, {
@@ -498,6 +499,11 @@ export class BufferManager {
     const failure = run.failure ?? classifyNetworkFailure(undefined,
       reason === 'source-resolve-failed' ? 'resolve' : reason === 'upstream-stalled' ? 'stall'
         : !run.hasVideo || run.lastSequence < 0 ? 'playback-not-ready' : 'connect')
+    // A denied HEVC tier should return to the caller before trying another CDN.
+    if (run.videoCodec === 'hevc' && !session.segments.length && (failure.status === 401 || failure.status === 403)) {
+      this.emit(session, 'failed', { reason, failure, retriesRemaining: 0 })
+      return
+    }
     if (session.adaptiveHeight && !session.hlsOnly) {
       session.adaptiveAttempts++
       if (session.adaptiveAttempts >= this.adaptiveFailures) {
@@ -592,7 +598,8 @@ export function buildFfmpegArgs(input: BufferInput, directory: string, runId: nu
   const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-progress', 'pipe:1', '-stats_period', '0.5']
   args.push(...buildInputArgs(input.url, input))
   if (input.audioUrl) args.push(...buildInputArgs(input.audioUrl, input))
-  args.push(...(dual ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0?', '-map', '0:a:0?']), ...hlsOutput(directory, runId, forceFmp4 || dual, dual))
+  const hevc = input.videoCodec === 'hevc'
+  args.push(...(dual ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0?', '-map', '0:a:0?']), ...hlsOutput(directory, runId, forceFmp4 || dual || hevc, dual, hevc))
   return args
 }
 
@@ -637,7 +644,7 @@ function buildInputArgs(rawUrl: string, input: BufferInput): string[] {
   return args
 }
 
-function hlsOutput(directory: string, runId: number, fmp4: boolean, dual = false): string[] {
+function hlsOutput(directory: string, runId: number, fmp4: boolean, dual: boolean, hevc = false): string[] {
   // ffmpeg's hls muxer finds the directory of the init segment by searching the playlist path
   // for '/' only. With Windows backslashes it finds none and writes init_<n>.mp4 into the
   // process working directory instead of the buffer, and the player can never load it.
@@ -646,6 +653,7 @@ function hlsOutput(directory: string, runId: number, fmp4: boolean, dual = false
   // In FFmpeg 9+, -thread_queue_size is an output muxer option (also accepted on output in FFmpeg 8).
   return ['-c', 'copy', '-sn', '-dn',
     ...(dual ? ['-thread_queue_size', '512'] : []),
+    ...(hevc ? ['-tag:v', 'hvc1'] : []),
     ...(fmp4 ? ['-bsf:a', 'aac_adtstoasc'] : []),
     '-f', 'hls', '-hls_time', '2', '-hls_list_size', String(RAW_MANIFEST_SEGMENTS), '-hls_flags', 'temp_file+program_date_time+omit_endlist',
     ...(fmp4 ? ['-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', `init_${runId}.mp4`] : []),

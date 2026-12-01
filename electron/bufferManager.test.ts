@@ -84,6 +84,16 @@ async function start(f: Awaited<ReturnType<typeof fixture>>, resolve = vi.fn(asy
 }
 
 describe('BufferManager', () => {
+  it('stops at an authorization failure before the first HEVC segment', async () => {
+    const f = await fixture()
+    await start(f, vi.fn(async () => ({ url: 'https://cdn.example/live.flv', videoCodec: 'hevc' as const })))
+    f.children[0]!.stderr.write('HTTP error 403 Forbidden')
+    f.children[0]!.emit('close', 1)
+    await until(() => f.current().state === 'failed')
+    expect(f.current()).toMatchObject({ failure: { status: 403 }, retriesRemaining: 0 })
+    await f.clock.advance(3000)
+    expect(f.children).toHaveLength(1)
+  })
   it('keeps unlimited playback waiting and retrying until stopped, beyond the old timeout and retry budget', async () => {
     const f = await fixture()
     const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
@@ -545,6 +555,12 @@ describe('ffmpeg argument and manifest boundaries', () => {
   ])('rejects a non-capability input claiming the local HLS relaxation: %s', url => {
     expect(() => buildFfmpegArgs({ url, gatewayHls: true }, '/buffer', 0)).toThrow('invalid gateway HLS input')
     expect(() => buildFfmpegArgs({ url: 'http://127.0.0.1:12345/media/11111111-1111-4111-8111-111111111111', audioUrl: url, gatewayHls: true }, '/buffer', 0)).toThrow('invalid gateway HLS input')
+  })
+  it('copies HEVC into fMP4 with the hvc1 sample entry', () => {
+    const args = buildFfmpegArgs({ url: 'https://line.example/live.flv', videoCodec: 'hevc' }, '/buffer', 0)
+    expect(args.slice(args.indexOf('-c'), args.indexOf('-c') + 2)).toEqual(['-c', 'copy'])
+    expect(args.slice(args.indexOf('-tag:v'), args.indexOf('-tag:v') + 2)).toEqual(['-tag:v', 'hvc1'])
+    expect(args.slice(args.indexOf('-hls_segment_type'), args.indexOf('-hls_segment_type') + 2)).toEqual(['-hls_segment_type', 'fmp4'])
   })
   it('builds dual-input fMP4 copy args for separated gateway HLS streams', () => {
     const video = 'http://127.0.0.1:12345/media/11111111-1111-4111-8111-111111111111'

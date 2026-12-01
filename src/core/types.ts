@@ -1,5 +1,7 @@
 /** Shared domain types for Stream Sync Player. */
 
+import type { QualityOption as SourceQualityOption } from '../../server/platforms/types'
+
 /** The two media roles the app aligns. */
 export type SourceRole = 'official' | 'commentary'
 
@@ -26,7 +28,7 @@ export type MediaDescriptor = {
   /** Platform that produced this descriptor, when it came from an adapter. */
   platform?: PlatformId
   /** Resolver quality choices restart acquisition; they are not hls.js ABR levels. */
-  sourceQualities?: { id: string; label: string; height?: number; fps?: number; adaptive?: boolean; requiresLogin?: boolean }[]
+  sourceQualities?: SourceQualityOption[]
   sourceQuality?: string
   /** Confirmed room of this video, independent of the danmaku subscription. */
   sourceRoom?: string

@@ -14,6 +14,7 @@ import { apiClient } from '../../app/apiClient'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../../core/commercialBreak'
 import type { PlaybackSeekResult } from '../../media/playbackControls'
 import { readTimebase } from '../../media/timebase'
+import { sourceQualityUnavailable, waitForHevcPicture } from '../../media/quality'
 import type { PipState } from '../../../electron/pipManager'
 import type { StreamSessionView } from '../../../electron/streamSessions'
 import type { StageInsets } from '../../ui/floatingWindow'
@@ -80,6 +81,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const gesture = useRef<Gesture | null>(null)
   const latest = useRef<Rect | null>(null)
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const attemptedHuyaQuality = useRef<{ requested: string; previous: string } | null>(null)
   const [draft, setDraft] = useState<Rect | null>(null)
   const [muted, setMuted] = useState(true)
   const [volume, setVolume] = useState(1)
@@ -137,6 +139,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     if (arrived) entry.readyCount += 1
     if (view.phase !== 'ready') return
     let live = true
+    const controller = new AbortController()
     const attach = async (): Promise<void> => {
       let source = view.stream
       if (!source) {
@@ -158,12 +161,26 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       }
       if (entry.loadedKey !== key) return
       if (live) setAttached(true)
-      void entry.media.video.play().catch(caught => {
+      const video = entry.media.video
+      void video.play().catch(caught => {
         if (live && entry.loadedKey === key) { setPlaybackFailed(true); setPlaybackError(displayError(caught, '播放失败，请稍后重试')) }
       })
+      const attempt = attemptedHuyaQuality.current
+      if (source.platform === 'huya' && attempt && source.quality === attempt.requested) {
+        const option = source.qualities?.find(item => item.id === attempt.requested)
+        if (!option) return
+        const picture = await waitForHevcPicture(video, option, controller.signal)
+        if (!live || entry.loadedKey !== key || attemptedHuyaQuality.current !== attempt) return
+        attemptedHuyaQuality.current = null
+        if (picture) return
+        void run(() => apiClient.feature('switchStreamSessionQuality', { id, quality: attempt.previous }), (updated) => {
+          onView(updated)
+          setProblem(updated.stream?.quality === attempt.previous ? `虎牙 ${option.label} 未正常出画，已恢复原清晰度` : '虎牙所选画质未正常出画，请切换清晰度或重试')
+        })
+      }
     }
     void attach().catch(caught => { if (live) { setPlaybackFailed(true); setPlaybackError(displayError(caught, '播放来源载入失败')) } })
-    return () => { live = false }
+    return () => { live = false; controller.abort() }
     // The view object changes with every buffer report; only these fields mean a new source.
   }, [id, registry, view.phase, stream?.url, stream?.kind, stream?.quality])
 
@@ -221,10 +238,19 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
 
   const changeQuality = (quality: string): void => {
     const target = (stream?.qualities ?? []).find((option) => option.id === quality)
-    if (!target || quality === stream?.quality || isOptionLocked(target)) return
-    void run(() => apiClient.feature('switchStreamSessionQuality', { id, quality }), onView)
+    if (!target || quality === stream?.quality || sourceQualityUnavailable(target, signedIn, stream?.quality)) return
+    const attempt = stream?.platform === 'huya' && stream.quality && target.videoCodec === 'hevc'
+      ? { requested: quality, previous: stream.quality } : null
+    attemptedHuyaQuality.current = attempt
+    void run(() => apiClient.feature('switchStreamSessionQuality', { id, quality }), (updated) => {
+      onView(updated)
+      const selected = updated.stream
+      if (attemptedHuyaQuality.current === attempt && selected?.quality !== quality) attemptedHuyaQuality.current = null
+      if (selected?.platform === 'huya' && selected.quality !== quality && selected.notes?.length) setProblem(selected.notes.at(-1))
+    })
   }
   const restart = (): void => {
+    attemptedHuyaQuality.current = null
     const entry = media()
     if (entry) entry.loadedKey = null
     void run(() => apiClient.feature('restartStreamSession', { id }), onView)
@@ -317,8 +343,6 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const qualities = stream?.qualities ?? []
   const loginStatus = useLoginStatus(qualities.some((option) => option.requiresLogin))
   const signedIn = isLoginPlatformKey(stream?.platform) && Boolean(loginStatus?.[stream.platform]?.loggedIn)
-  const isOptionLocked = (option: { id: string; requiresLogin?: boolean }): boolean =>
-    Boolean(option.requiresLogin && !signedIn && option.id !== stream?.quality)
   const bufferFailed = view.buffer?.state === 'failed'
   const canRetry = view.phase === 'failed' || playbackFailed || bufferFailed
 
@@ -386,10 +410,10 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
             onChange={(event) => changeQuality(event.target.value)} aria-label="清晰度">
             {!stream?.quality && <option value="" disabled>清晰度</option>}
             {qualities.map((option) => {
-              const locked = isOptionLocked(option)
+              const reason = sourceQualityUnavailable(option, signedIn, stream?.quality)
               return (
-                <option key={option.id} value={option.id} disabled={locked}>
-                  {locked ? `${option.label}（需登录）` : option.label}
+                <option key={option.id} value={option.id} disabled={Boolean(reason)}>
+                  {reason ? `${option.label}（${reason}）` : option.label}
                 </option>
               )
             })}

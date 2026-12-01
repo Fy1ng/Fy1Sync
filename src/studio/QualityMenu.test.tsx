@@ -126,6 +126,62 @@ describe('QualityMenu and dock quality feedback', () => {
     expect(changeSpy).toHaveBeenCalledWith('official', '0')
   })
 
+  it('keeps unsupported Huya HDR visible while allowing supported SDR selections', async () => {
+    vi.stubGlobal('MediaSource', { isTypeSupported: (contentType: string) => !contentType.includes('hvc1.2') })
+    const session = makeSession()
+    const changeSpy = vi.spyOn(session, 'changeSourceQuality').mockResolvedValue(undefined)
+    await session.loadSource('official', {
+      kind: 'progressive', url: 'app://app/media/huya', input: 'https://www.huya.com/123456', label: '虎牙 123456',
+      loop: false, viaProxy: false, platform: 'huya', sourceQuality: '4000', sourceQualities: [
+        { id: '14100', label: '2K HDR', videoCodec: 'hevc', hdr: true },
+        { id: '0', label: '原画', videoCodec: 'hevc' },
+        { id: '4000', label: '蓝光4M' },
+      ],
+    })
+    session.flush()
+    render(<SessionProvider session={session}><div className="studio"><QualityMenu /></div></SessionProvider>)
+    fireEvent.click(screen.getByRole('button', { name: '画面清晰度' }))
+    const hdr = screen.getByRole('menuitemradio', { name: /2K HDR/ })
+    expect(hdr).toBeDisabled()
+    expect(hdr).toHaveTextContent('设备不支持 HEVC')
+    fireEvent.click(hdr)
+    expect(changeSpy).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('menuitemradio', { name: '原画' }))
+    expect(changeSpy).toHaveBeenCalledExactlyOnceWith('official', '0')
+  })
+
+  it.each(['only decodes 1080p', 'never decodes a frame'])('restores the previous Huya quality when a 4K switch %s', async (outcome) => {
+    const session = makeSession()
+    const stream = { platform: 'huya' as const, kind: 'progressive' as const, label: '虎牙 123456', channel: '123456', requiresProxy: false,
+      qualities: [{ id: '20000', label: '4K', height: 2160, videoCodec: 'hevc' as const }, { id: '4000', label: '蓝光4M' }],
+    }
+    await session.loadSource('official', {
+      ...stream, url: 'app://app/media/old', input: 'https://www.huya.com/123456', loop: false, viaProxy: false,
+      sourceQuality: '4000', sourceQualities: stream.qualities,
+    })
+    const video = session.engine.element('official')
+    primeMediaElement(video)
+    Object.defineProperties(video, {
+      videoWidth: { configurable: true, value: 1920 }, videoHeight: { configurable: true, value: 1080 },
+    })
+    await session.setPlaying(true)
+    const change = vi.spyOn(apiClient, 'switchQuality').mockImplementation(async (_role, quality) => ({
+      ok: true, value: { ok: true, stream: { ...stream, url: 'app://app/media/' + quality, quality } },
+    }))
+    try {
+      if (outcome === 'never decodes a frame') {
+        vi.useFakeTimers()
+        Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+      }
+      const pending = session.changeSourceQuality('official', '20000')
+      if (outcome === 'never decodes a frame') await vi.advanceTimersByTimeAsync(10_000)
+      await pending
+      expect(change.mock.calls).toEqual([['official', '20000'], ['official', '4000']])
+      expect(session.flush().media.official.descriptor?.sourceQuality).toBe('4000')
+      expect(video.paused).toBe(false)
+    } finally { change.mockRestore() }
+  })
+
   it('disables a lone compatible quality and explains why no other option exists', async () => {
     const session = makeSession()
     const changeSpy = vi.spyOn(session, 'changeSourceQuality')

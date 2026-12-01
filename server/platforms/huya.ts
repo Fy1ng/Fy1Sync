@@ -112,23 +112,35 @@ function replayTitle(value: unknown): boolean {
   return /回放|重播/.test(title.slice(0, 3).join('')) || /回放|重播/.test(title.slice(-3).join(''))
 }
 
-export function parseHuyaQualities(value: unknown): QualityOption[] {
+// The original bitrate remains the stable menu id; HEVC may have a different CDN ratio.
+type HuyaQuality = QualityOption & { hevcRatio?: number }
+
+export function parseHuyaQualities(value: unknown): HuyaQuality[] {
   if (!Array.isArray(value) || value.length > 100) return []
-  const seen = new Set<number>()
-  return value.flatMap((raw): QualityOption[] => {
+  const qualities = new Map<number, HuyaQuality>()
+  for (const raw of value) {
     const item = record(raw)
-    if (!integer(item.iBitRate, 1_000_000) || seen.has(item.iBitRate)) return []
-    const label = text(item.sDisplayName, 80).trim()
+    const rate = item.iBitRate
+    if (!integer(rate, 1_000_000) || (item.iCodecType !== undefined && item.iCodecType !== 0 && item.iCodecType !== 1)) continue
+    const label = text(item.sDisplayName, 80).trim() || (rate === 0 ? '原画' : '未知画质')
     // Huya can advertise SDR 2K as HEVC while serving the same ratio on its AVC stream.
-    const sdr2k = item.iCodecType === 1 && item.iBitRate > 0 && /^2k$/i.test(label)
-    if (item.iCodecType !== undefined && item.iCodecType !== 0 && !sdr2k) return []
-    seen.add(item.iBitRate)
-    return [{ id: String(item.iBitRate), label: label || (item.iBitRate === 0 ? '原画' : '未知画质') }]
-  })
+    const hevc = item.iCodecType === 1 && !(rate > 0 && /^2k$/i.test(label))
+    const previous = qualities.get(rate)
+    if (previous && (!previous.videoCodec || hevc)) continue
+    const option: HuyaQuality = { id: String(rate), label }
+    if (hevc) {
+      if (/^4k$/i.test(label)) option.height = 2160
+      option.videoCodec = 'hevc'
+      option.hevcRatio = rate > 0 && integer(item.iHEVCBitRate, 1_000_000) && item.iHEVCBitRate > 0 ? item.iHEVCBitRate : rate
+      if (/hdr/i.test(label)) option.hdr = true
+    }
+    qualities.set(rate, option)
+  }
+  return [...qualities.values()]
 }
 
 type Line = { cdn: string; priority: number; name: string; base: string; antiCode: string; presenter: bigint }
-type PageResult = { ok: true; room: string; lines: Line[]; qualities: QualityOption[] } | Extract<ResolveResult, { ok: false }>
+type PageResult = { ok: true; room: string; lines: Line[]; qualities: HuyaQuality[] } | Extract<ResolveResult, { ok: false }>
 
 function mediaUrl(value: unknown): URL | null {
   if (typeof value !== 'string' || value.length > 32_768 || /[\x00-\x20\x7f]/.test(value)) return null
@@ -231,17 +243,17 @@ export function buildHuyaAuth(streamName: string, token: string, presenterUid: b
   return result.toString()
 }
 
-function resolved(room: string, url: URL, qualities: QualityOption[], quality: string, deps: ResolverDeps): ResolveResult {
+function resolved(room: string, url: URL, qualities: HuyaQuality[], quality: string, deps: ResolverDeps): ResolveResult {
   // Never include raw titles, tokens, headers or extractor output in public metadata.
   return { ok: true, stream: {
     platform: 'huya', url: deps.proxify(url.href), kind: 'progressive', label: `虎牙 ${room}`, channel: room, sourceRoom: room,
-    requiresProxy: true, headers: { ...HEADERS }, qualities, quality,
+    requiresProxy: true, headers: { ...HEADERS }, qualities: qualities.map(({ hevcRatio: _ratio, ...option }) => option), quality,
     notes: [],
   } }
 }
 
 /** yt-dlp is the last extractor fallback, never a media probe or a login path. */
-async function fallback(room: string, qualities: QualityOption[], deps: ResolverDeps, quality: string): Promise<ResolveResult> {
+async function fallback(room: string, qualities: HuyaQuality[], deps: ResolverDeps, quality: HuyaQuality): Promise<ResolveResult> {
   if (!deps.runYtDlp) return failure('needs-manual-url', '暂时无法获取虎牙直播，请重试', MANUAL_URL_HINT)
   let data: Record<string, unknown>
   try { data = record(await deps.runYtDlp(`${REFERER}${room}`)) }
@@ -258,15 +270,19 @@ async function fallback(room: string, qualities: QualityOption[], deps: Resolver
   for (const raw of candidates) {
     const item = record(raw)
     const url = mediaUrl(item.url)
-    if (!url || !url.pathname.endsWith('.flv') || (item.vcodec != null && !/^(?:avc|h264)/i.test(String(item.vcodec)))) continue
-    const rate = url.searchParams.get('ratio') ?? '0'
-    if (!/^\d{1,7}$/.test(rate) || Number(rate) > 1_000_000 || rate !== quality) continue
-    if (!url.searchParams.get('wsSecret')) continue
-    url.searchParams.set('codec', '264')
+    if (!url || !url.pathname.endsWith('.flv')) continue
+    const codec = quality.videoCodec === 'hevc' ? '265' : '264'
+    const declaredCodec = String(item.vcodec ?? '')
+    const urlCodec = url.searchParams.get('codec')
+    const matchesCodec = codec === '265'
+      ? /^(?:hevc|h265|hvc1|hev1)/i.test(declaredCodec) || (!declaredCodec && urlCodec === '265')
+      : /^(?:avc|h264)/i.test(declaredCodec) || (!declaredCodec && urlCodec !== '265')
+    const rate = String(quality.hevcRatio ?? quality.id)
+    if (!matchesCodec || (url.searchParams.get('ratio') ?? '0') !== rate || !url.searchParams.get('wsSecret')) continue
+    url.searchParams.set('codec', codec)
     // Original quality omits ratio; some CDN lines reject an explicit ratio=0.
     if (rate === '0') url.searchParams.delete('ratio')
-    else url.searchParams.set('ratio', rate)
-    return resolved(room, url, qualities.length ? qualities : [{ id: rate, label: rate === '0' ? '原画' : '未知画质' }], rate, deps)
+    return resolved(room, url, qualities.length ? qualities : [quality], quality.id, deps)
   }
   return failure('needs-manual-url', '虎牙未返回所选画质的播放地址', '请重新载入并选择可用画质，或使用视频直链')
 }
@@ -287,8 +303,14 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
     if (page.ok && !/^\d+$/.test(inputRoom)) page = parseHuyaPage(await readRoomPage(page.room), page.room)
   } catch (error) { if (error instanceof StreamFailureError) throw error; return failure('upstream-error', '请求虎牙房间页面失败', MANUAL_URL_HINT, error) }
   if (!page.ok) return page
-  const quality = requestedQuality ?? page.qualities[0]?.id ?? '0'
-  if (page.qualities.length && !page.qualities.some(option => option.id === quality)) return failure('unsupported-url', '虎牙当前不提供所选画质', '请重新载入并选择可用画质')
+  const selected = requestedQuality === undefined
+    ? page.qualities.find(option => !option.videoCodec) ?? page.qualities[0]
+    : page.qualities.find(option => option.id === requestedQuality)
+  if (page.qualities.length && !selected) return failure('unsupported-url', '虎牙当前不提供所选画质', '请重新载入并选择可用画质')
+  const id = requestedQuality ?? '0'
+  const quality = selected ?? { id, label: id === '0' ? '原画' : '未知画质' }
+  const codec = quality.videoCodec === 'hevc' ? '265' : '264'
+  const rate = String(quality.hevcRatio ?? quality.id)
   const lineCount = page.lines.length
   const startOffset = lineCount > 0 && typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
     ? deps.lineAttempt % lineCount : 0
@@ -305,8 +327,8 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
     } catch { /* Invalid/unavailable WUP tokens fall back without exposing upstream details. */ }
     if (!auth) { auth = buildHuyaAuth(line.name, line.antiCode, line.presenter, { now: deps.now }) }
     if (!auth) continue
-    const url = new URL(`${line.base}/${line.name}.flv?${auth}&codec=264${quality === '0' ? '' : `&ratio=${quality}`}`)
-    return resolved(page.room, url, page.qualities, quality, deps)
+    const url = new URL(`${line.base}/${line.name}.flv?${auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
+    return resolved(page.room, url, page.qualities, quality.id, deps)
   }
   return fallback(page.room, page.qualities, deps, quality)
 }

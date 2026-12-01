@@ -7,6 +7,42 @@
  * here as a pure function instead of inline in the component.
  */
 
+import type { QualityOption as SourceQualityOption } from '../../server/platforms/types'
+
+export function sourceQualityUnavailable(option: SourceQualityOption, signedIn: boolean, current?: string): string | undefined {
+  if (option.id === current) return undefined
+  if (option.requiresLogin && !signedIn) return '需登录'
+  if (option.videoCodec === 'hevc') {
+    const codec = option.hdr ? 'hvc1.2.4.L150.B0' : 'hvc1.1.6.L120.90'
+    if (!globalThis.MediaSource?.isTypeSupported?.(`video/mp4; codecs="${codec}"`)) return '设备不支持 HEVC'
+  }
+  return undefined
+}
+
+/** Wait for actual decoded data before accepting a buffered HEVC quality switch. */
+export function waitForHevcPicture(video: HTMLVideoElement, quality: SourceQualityOption, signal?: AbortSignal): Promise<boolean> {
+  const pictureReady = () => video.readyState >= 2 && video.videoWidth > 0
+  const matchesDimensions = () => (!quality.height || video.videoHeight >= quality.height)
+    && (quality.height !== 2160 || video.videoWidth >= 3840)
+  if (signal?.aborted || video.error) return Promise.resolve(false)
+  if (pictureReady()) return Promise.resolve(matchesDimensions())
+  return new Promise(resolve => {
+    const finish = (ready: boolean) => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', fail)
+      video.removeEventListener('loadeddata', onData)
+      video.removeEventListener('error', fail)
+      resolve(ready)
+    }
+    const onData = () => { if (pictureReady()) finish(matchesDimensions()) }
+    const fail = () => finish(false)
+    const timer = setTimeout(fail, 10_000)
+    signal?.addEventListener('abort', fail, { once: true })
+    video.addEventListener('loadeddata', onData)
+    video.addEventListener('error', fail, { once: true })
+  })
+}
+
 export interface RawLevel {
   height?: number
   width?: number

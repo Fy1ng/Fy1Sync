@@ -81,6 +81,7 @@ function applySettingsPatch(base: AppSettings, patch: AppSettingsPatch): AppSett
     } : base.danmaku,
   }
 }
+import { waitForHevcPicture } from '../media/quality'
 import type { HuyaOfficialMatch } from '../../electron/featureContracts'
 import type { BufferState } from '../../electron/bufferManager'
 import { colorForIndex } from '../../server/danmaku/douyuProtocol'
@@ -1025,8 +1026,8 @@ export class Session {
   /** Restart just one producer, then make at most one explicit synchronization attempt. */
   async changeSourceQuality(role: SourceRole, quality: string): Promise<void> {
     const descriptor = this.sourceDescriptor(role)
-    if (this.qualityBusy[role] || !descriptor?.sourceQualities?.some((option) => option.id === quality)
-      || descriptor.sourceQuality === quality) return
+    const requested = descriptor?.sourceQualities?.find(option => option.id === quality)
+    if (this.qualityBusy[role] || !descriptor || !requested || descriptor.sourceQuality === quality) return
     // Invalidate timing evidence before replacing the stream in either recognition mode.
     this.invalidateAutomaticWork(role)
     const generation = ++this.sourceGeneration[role]
@@ -1049,13 +1050,37 @@ export class Session {
         return
       }
       const stream = response.value.stream
-      const replacement: MediaDescriptor = { ...descriptor, url: stream.url, kind: stream.kind,
-        label: stream.label, sourceQualities: stream.qualities, sourceQuality: stream.quality,
-        sourceRoom: stream.sourceRoom ?? descriptor.sourceRoom,
-        danmakuRoom: stream.danmakuRoom ?? descriptor.danmakuRoom, sourceChannel: stream.channel ?? descriptor.sourceChannel }
-      await this.loadSource(role, replacement)
-      const loadedGeneration = this.sourceGeneration[role]
-      if (this.engine.getState()[role].descriptor !== replacement || this.disposed) return
+      const attach = async (source: typeof stream) => {
+        const replacement: MediaDescriptor = { ...descriptor, url: source.url, kind: source.kind,
+          label: source.label, sourceQualities: source.qualities, sourceQuality: source.quality,
+          sourceRoom: source.sourceRoom ?? descriptor.sourceRoom,
+          danmakuRoom: source.danmakuRoom ?? descriptor.danmakuRoom, sourceChannel: source.channel ?? descriptor.sourceChannel }
+        await this.loadSource(role, replacement)
+        return replacement
+      }
+      let replacement = await attach(stream)
+      let loadedGeneration = this.sourceGeneration[role]
+      const current = () => !this.disposed && loadedGeneration === this.sourceGeneration[role] && this.engine.getState()[role].descriptor === replacement
+      if (!current()) return
+      let fallbackNotice = stream.platform === 'huya' && stream.quality !== quality ? stream.notes?.at(-1) : undefined
+      if (stream.platform === 'huya' && stream.quality === quality && requested.videoCodec === 'hevc' && descriptor.sourceQuality) {
+        const video = this.engine.element(role)
+        if (wasPlaying) void video.play().catch(() => {})
+        const picture = await waitForHevcPicture(video, requested)
+        if (!current()) return
+        if (!picture) {
+          const restored = await apiClient.switchQuality(role, descriptor.sourceQuality)
+          if (!current()) return
+          if (!restored.ok || !restored.value.ok || restored.value.stream.quality !== descriptor.sourceQuality) {
+            this.notice('warn', '虎牙所选画质未正常出画，请切换清晰度或重新载入')
+            return
+          }
+          replacement = await attach(restored.value.stream)
+          loadedGeneration = this.sourceGeneration[role]
+          if (!current()) return
+          fallbackNotice = `虎牙 ${requested.label} 未正常出画，已恢复原清晰度`
+        }
+      }
       if (this.engine.getState()[role].status === 'error') {
         this.notice('warn', '画质切换后播放失败，请重新载入片源')
         return
@@ -1066,7 +1091,11 @@ export class Session {
         catch { this.notice('warn', hasBothSources ? '请恢复两路播放后点击「自动对齐」' : '画质已切换，请恢复播放'); return }
       }
       releaseBusy()
-      if (!hasBothSources) { this.notice('info', '画质已切换'); return }
+      if (fallbackNotice) this.notice('warn', fallbackNotice)
+      if (!hasBothSources) {
+        if (!fallbackNotice) this.notice('info', '画质已切换')
+        return
+      }
       const available = await this.waitForQualityFrames(role, loadedGeneration)
       if (this.disposed || loadedGeneration !== this.sourceGeneration[role]) return
       if (!available) {

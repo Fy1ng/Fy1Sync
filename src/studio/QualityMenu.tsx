@@ -9,6 +9,7 @@
 
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
+import { sourceQualityUnavailable } from '../media/quality'
 import { Popover, usePopover } from './kit'
 import { isLoginPlatformKey, useLoginStatus } from './login/status'
 import { LOGIN_LABEL, ROLE_LABEL, spaced, useOptionalSourceLoader } from './sources'
@@ -46,13 +47,13 @@ function useSides(): Side[] {
         busy: snapshot.qualityBusy[role],
         current: sourced.find((option) => option.id === selected)?.label ?? '清晰度',
         choices: sourced.map((option) => {
-          const locked = Boolean(option.requiresLogin && !signedIn && option.id !== selected)
+          const badge = sourceQualityUnavailable(option, signedIn, selected)
           return {
             key: option.id,
             label: option.label,
             on: option.id === selected,
-            ...(locked ? { disabled: true, badge: '需登录' } : {}),
-            pick: () => { if (!locked) void session.changeSourceQuality(role, option.id) },
+            ...(badge ? { disabled: true, badge } : {}),
+            pick: () => { if (!badge) void session.changeSourceQuality(role, option.id) },
           }
         }),
       }]

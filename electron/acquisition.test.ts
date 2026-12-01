@@ -552,6 +552,34 @@ describe('domestic acquisition credential boundaries', () => {
     h.acquisition.dispose()
   })
 
+  it('uses HEVC on selection and reconnection, then restores it when an advertised 4K stream is refused', async () => {
+    const roomPage = huyaPage().replace('"vMultiStreamInfo": [', '"vMultiStreamInfo": ['
+      + '{"iBitRate":20000,"iCodecType":1,"sDisplayName":"4K"},'
+      + '{"iBitRate":14100,"iCodecType":1,"sDisplayName":"2K HDR","iHEVCBitRate":14200},')
+    const fetchImpl = async (input: string | URL | Request) => String(input) === 'https://wup.huya.com/'
+      ? new Response(new Uint8Array([0, 1, 2])) : new Response(roomPage)
+    const h = harness({ fetchImpl })
+    expect(await h.acquisition.resolve('123456', 'huya', 'official')).toMatchObject({ ok: true, stream: { quality: '0' } })
+    expect(h.inputs.at(-1)?.videoCodec).toBeUndefined()
+    expect(await h.acquisition.switchQuality('official', '14100')).toMatchObject({ ok: true, stream: { quality: '14100' } })
+    expect(h.inputs.at(-1)).toMatchObject({ videoCodec: 'hevc' })
+    expect(new URL(h.inputs.at(-1)!.url).searchParams.get('ratio')).toBe('14200')
+    expect(await h.reconnect()).toMatchObject({ videoCodec: 'hevc' })
+
+    h.buffer.start.mockImplementationOnce(async (role, prepare) => {
+      expect(new URL((await prepare()).url).searchParams.get('ratio')).toBe('20000')
+      h.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'http', code: 'http-403', status: 403, message: 'Forbidden' } })
+      return { url: 'app://app/buffer/session/official/rejected/index.m3u8' }
+    })
+    const recovered = await h.acquisition.switchQuality('official', '20000')
+    expect(recovered).toMatchObject({ ok: true, stream: { quality: '14100', notes: [expect.stringContaining('请在官网确认该画质的观看权限')] } })
+    expect(h.acquisition.describe('official')).toMatchObject({ quality: '14100' })
+    expect(h.inputs.at(-1)).toMatchObject({ videoCodec: 'hevc' })
+    expect(await h.acquisition.switchQuality('official', '4000')).toMatchObject({ ok: true, stream: { quality: '4000' } })
+    expect(h.inputs.at(-1)?.videoCodec).toBeUndefined()
+    h.acquisition.dispose()
+  })
+
   it.each(['bilibili', 'huya'] as const)('uses anonymous %s metadata when logout invalidates the cookie read', async platform => {
     const requests: Array<string | null> = []
     const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {

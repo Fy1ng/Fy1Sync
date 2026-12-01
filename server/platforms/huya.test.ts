@@ -156,11 +156,11 @@ describe('Huya bounded page metadata', () => {
 })
 
 describe('Huya quality metadata', () => {
-  it('filters non-integer, duplicate, out-of-range and non-H264 entries and bounds labels', () => {
+  it('bounds rates and labels and prefers AVC for duplicate bitrates', () => {
     expect(parseHuyaQualities([
       { iBitRate: 0, sDisplayName: ' 原画 ' }, { iBitRate: 0, sDisplayName: '重复' },
       { iBitRate: 8000, sDisplayName: '蓝光', iCodecType: 1 }, { iBitRate: 8000, sDisplayName: '蓝光 H264', iCodecType: 0 },
-      { iBitRate: '4000' }, { iBitRate: -1 }, { iBitRate: 1.5 }, { iBitRate: 1_000_001 }, null,
+      { iBitRate: 14000, iCodecType: 2 }, { iBitRate: '4000' }, { iBitRate: -1 }, { iBitRate: 1.5 }, { iBitRate: 1_000_001 }, null,
       { iBitRate: 4000, sDisplayName: 'x'.repeat(81) }, { iBitRate: 2000, sDisplayName: '错误\n名称' },
     ])).toEqual([{ id: '0', label: '原画' }, { id: '8000', label: '蓝光 H264' }, { id: '4000', label: '未知画质' }, { id: '2000', label: '未知画质' }])
   })
@@ -302,12 +302,42 @@ describe('Huya resolver token fallback and media boundary', () => {
     const result = await resolveHuya('123456', deps({ fetchText, quality }))
     const selected = quality ?? '14000'
     expect(result).toMatchObject({ ok: true, stream: { quality: selected, qualities: [
-      { id: '14000', label: '2K' }, { id: '4000', label: '蓝光4M' }, { id: '2000', label: '超清' },
+      { id: '20000', label: '4K', videoCodec: 'hevc' },
+      { id: '14100', label: '2K HDR', videoCodec: 'hevc', hdr: true },
+      { id: '14000', label: '2K' },
+      { id: '0', label: '原画', videoCodec: 'hevc' },
+      { id: '4000', label: '蓝光4M' }, { id: '2000', label: '超清' },
     ] } })
     if (!result.ok) return
     const url = new URL(result.stream.url)
     expect(url.searchParams.get('codec')).toBe('264')
     expect(url.searchParams.get('ratio')).toBe(selected)
+  })
+  it.each([['0', null], ['14100', '14200']] as const)('requests HEVC with the CDN ratio for tier %s', async (quality, ratio) => {
+    const fetchText = async () => page({}, [sampleLine()], [
+      { iBitRate: 0, sDisplayName: '原画', iCodecType: 1, iHEVCBitRate: 0 },
+      { iBitRate: 14100, sDisplayName: '2K HDR', iCodecType: 1, iHEVCBitRate: 14200 },
+    ])
+    const result = await resolveHuya('123456', deps({ fetchText, quality }))
+    expect(result).toMatchObject({ ok: true, stream: { quality, qualities: [
+      { id: '0', label: '原画', videoCodec: 'hevc' },
+      { id: '14100', label: '2K HDR', videoCodec: 'hevc', hdr: true },
+    ] } })
+    if (!result.ok) return
+    expect(result.stream.qualities?.every(option => !('hevcRatio' in option))).toBe(true)
+    const url = new URL(result.stream.url)
+    expect(url.searchParams.get('codec')).toBe('265')
+    expect(url.searchParams.get('ratio')).toBe(ratio)
+  })
+  it('uses only the matching HEVC format and its codec ratio during extractor fallback', async () => {
+    const fetchText = async () => page({}, [], [{ iBitRate: 14100, sDisplayName: '2K HDR', iCodecType: 1, iHEVCBitRate: 14200 }])
+    const runYtDlp = async () => ({ formats: [
+      { url: 'https://fallback.flv.huya.com/avc.flv?wsSecret=fixture&ratio=14200', vcodec: 'avc1' },
+      { url: 'https://fallback.flv.huya.com/wrong.flv?wsSecret=fixture&ratio=14100', vcodec: 'hevc' },
+      { url: 'https://fallback.flv.huya.com/hdr.flv?wsSecret=fixture&ratio=14200', vcodec: 'hevc' },
+    ] })
+    const result = await resolveHuya('123456', deps({ fetchText, runYtDlp, quality: '14100' }))
+    expect(result).toMatchObject({ ok: true, stream: { quality: '14100', url: 'https://fallback.flv.huya.com/hdr.flv?wsSecret=fixture&ratio=14200&codec=265' } })
   })
   it('uses WUP Ex before AntiCode, selects the highest-priority eligible line and never probes media', async () => {
     const fetchBytes = vi.fn(async () => Buffer.from(golden.response, 'hex'))
