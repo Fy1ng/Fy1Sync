@@ -226,6 +226,14 @@ function hasDesktopBridge(): boolean {
   return typeof window !== 'undefined' && typeof window.streamSyncer?.invoke === 'function'
 }
 
+function extractPipAudioOwner(raw: unknown): 'main' | 'pip' | null {
+  if (!raw || typeof raw !== 'object') return null
+  const value = raw as { phase?: unknown; audioOwner?: unknown }
+  if (value.audioOwner === 'pip' || value.audioOwner === 'main') return value.audioOwner
+  if (value.phase === 'closed' || value.phase === 'failed') return 'main'
+  return null
+}
+
 export class Session {
   private frameSampler: FrameHashSampler | null = null
   private frameStatus = '两路载入后开始积累共同画面'
@@ -430,9 +438,13 @@ export class Session {
       if (event.topic === 'danmaku-preferences' && event.data && typeof event.data === 'object') {
         this.configureDanmakuProcessing((event.data as { preferences?: unknown }).preferences)
       } else if (event.topic === 'pip' && event.data && typeof event.data === 'object') {
-        this.pipStateRevision += 1
-        this.pipStateSettled = true
-        this.applyPipState(event.data)
+        const value = event.data as { phase?: unknown; options?: { lowPower?: unknown } }
+        this.setPresentationReduced(value.phase === 'ready' && value.options?.lowPower === true)
+        const owner = extractPipAudioOwner(event.data)
+        if (owner !== null) {
+          this.pipStateRevision += 1
+          this.setPipAudioOwner(owner)
+        }
       }
     })
     if (!this.storage && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -1470,15 +1482,10 @@ export class Session {
       if (fallbackOwner) this.setPipAudioOwner(fallbackOwner)
       return
     }
-    const value = raw as { phase?: unknown; audioOwner?: unknown; options?: { lowPower?: unknown } }
+    const value = raw as { phase?: unknown; options?: { lowPower?: unknown } }
     this.setPresentationReduced(value.phase === 'ready' && value.options?.lowPower === true)
-    if (value.audioOwner === 'pip' || value.audioOwner === 'main') {
-      this.setPipAudioOwner(value.audioOwner)
-    } else if (value.phase === 'closed' || value.phase === 'failed') {
-      this.setPipAudioOwner('main')
-    } else if (fallbackOwner) {
-      this.setPipAudioOwner(fallbackOwner)
-    }
+    const owner = extractPipAudioOwner(raw) ?? fallbackOwner ?? null
+    if (owner !== null) this.setPipAudioOwner(owner)
   }
   /**
    * Pause playback for `seconds` so live local buffers grow by that duration without

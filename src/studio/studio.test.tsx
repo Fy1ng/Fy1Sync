@@ -952,6 +952,39 @@ describe('the studio', () => {
     expect(session.settings.muted.official).toBe(false)
   })
 
+  it('wakes hidden player chrome instead of treating Space on a focused button as silent autoAlign', async () => {
+    vi.useFakeTimers()
+    try {
+      const session = makeSession()
+      for (const role of ['official', 'commentary'] as const) {
+        await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
+          input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
+        primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
+      }
+      session.updateSettings({ shortcuts: { autoAlign: ['Space'] } })
+      await session.setPlaying(true)
+      session.flush()
+
+      const { container } = renderStudio(session)
+      await act(async () => { await vi.advanceTimersByTimeAsync(3500) })
+      const theater = container.querySelector('main.theater') as HTMLElement
+      expect(theater).toHaveAttribute('data-chrome', 'off')
+
+      const castButton = screen.getByRole('button', { name: '局域网投屏' })
+      castButton.focus()
+      const spaceOnButton = new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true, cancelable: true })
+      await act(async () => {
+        castButton.dispatchEvent(spaceOnButton)
+        await vi.advanceTimersByTimeAsync(50)
+      })
+      expect(spaceOnButton.defaultPrevented).toBe(false)
+      expect(session.snapshot.autoSync.phase).toBe('idle')
+      expect(theater).toHaveAttribute('data-chrome', 'on')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('reveals hidden player chrome briefly when an audio shortcut fires from window', async () => {
     vi.useFakeTimers()
     try {

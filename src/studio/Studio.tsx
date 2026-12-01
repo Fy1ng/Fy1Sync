@@ -82,7 +82,7 @@ function hasOpenOverlay(): boolean {
   }
 }
 
-function isInteractiveControlActivation(event: KeyboardEvent): boolean {
+function isInteractiveControlActivation(event: Pick<KeyboardEvent, 'code' | 'key' | 'target'>): boolean {
   if (event.code !== 'Space' && event.key !== ' ' && event.code !== 'Enter' && event.key !== 'Enter') return false
   const target = event.target
   return target instanceof Element && target.closest(INTERACTIVE_CONTROL_SELECTOR) !== null
@@ -194,7 +194,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome)
   const isSilentAlignKey = (event: React.KeyboardEvent<HTMLElement>): boolean => {
     if (!snapshot.settings.shortcutsEnabled || overlayOpen || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return false
-    if (event.nativeEvent.isComposing || event.keyCode === 229 || hasOpenOverlay()) return false
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || hasOpenOverlay() || isInteractiveControlActivation(event.nativeEvent)) return false
     const target = event.target
     if (target instanceof Element && target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], [role="alertdialog"]')) return false
     return shortcutActionFor(snapshot.settings.shortcuts, event.code) === 'autoAlign'

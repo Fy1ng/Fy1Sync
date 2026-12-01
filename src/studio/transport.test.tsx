@@ -131,6 +131,7 @@ describe('dock volume controls during cast local mute', () => {
     expect(commentaryBtn).toHaveAttribute('title', expect.stringContaining('投屏时已静音本机'))
     expect(commentarySlider).toHaveValue('100')
     expect(commentarySlider).toHaveAttribute('aria-valuetext', '100%（投屏时已静音本机）')
+    expect(commentarySlider).toHaveAttribute('title', '解说音量 100%（已记录音量，关闭投屏静音或停止投屏后生效）')
     expect(screen.getAllByText('投屏静音')).toHaveLength(2)
 
     // Dragging the slider updates persisted volume to 42% without jumping back to 0%, keeping PC muted.

@@ -557,8 +557,9 @@ describe('Session audio', () => {
     expect(loadingHarness.storage.entries.get('stream-sync.settings.v1')).toBe(loadingSavedBefore)
   })
 
-  it('tracks pipAudioOwner as pending until boot settles and ignores out-of-order boot responses', async () => {
+  it('tracks pipAudioOwner as pending until boot settles, ignores malformed pushes without audioOwner, and rejects out-of-order boot responses', async () => {
     const pipReplies: Array<(value: unknown) => void> = []
+    const featureSubscribers = new Set<(event: { topic: string; data: unknown }) => void>()
     vi.stubGlobal('streamSyncer', {
       invoke: vi.fn((method: string) => {
         if (method === 'getEnhancedPip') {
@@ -567,7 +568,10 @@ describe('Session audio', () => {
         return Promise.resolve({ ok: true, value: {} })
       }),
       subscribeDanmaku: () => () => {},
-      subscribeFeatures: () => () => {},
+      subscribeFeatures: (listener: (event: { topic: string; data: unknown }) => void) => {
+        featureSubscribers.add(listener)
+        return () => { featureSubscribers.delete(listener) }
+      },
     })
     try {
       const { session } = await harness({ load: false })
@@ -586,11 +590,23 @@ describe('Session audio', () => {
       await new Promise(resolve => setTimeout(resolve, 0))
       expect(session.pipAudioOwner).toBe('pip')
 
+      // A malformed pip push missing audioOwner must NOT bump revision or leave pending stuck when boot resolves.
+      const pendingBoot = await harness({ load: false })
+      expect(pendingBoot.session.pipAudioOwner).toBe('pending')
+      void pendingBoot.session.boot()
+      for (const listener of featureSubscribers) {
+        listener({ topic: 'pip', data: { phase: 'ready', options: { lowPower: false } } })
+      }
+      expect(pendingBoot.session.pipAudioOwner).toBe('pending')
+      pipReplies[2]!({ ok: true, value: { phase: 'ready', audioOwner: 'pip', options: { lowPower: false } } })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(pendingBoot.session.pipAudioOwner).toBe('pip')
+
       // A failed getEnhancedPip on a fresh session settles 'pending' back to 'main'.
       const fresh = await harness({ load: false })
       expect(fresh.session.pipAudioOwner).toBe('pending')
       void fresh.session.boot()
-      pipReplies[2]!({ ok: false, code: 'unavailable', message: 'unavailable' })
+      pipReplies[3]!({ ok: false, code: 'unavailable', message: 'unavailable' })
       await new Promise(resolve => setTimeout(resolve, 0))
       expect(fresh.session.pipAudioOwner).toBe('main')
     } finally {

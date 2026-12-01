@@ -418,7 +418,8 @@ describe('CastButton', () => {
     expect(muteSwitch).toBeChecked()
     expect(session.engine.element('commentary').muted).toBe(true)
 
-    // Stop cast, then test Case 3: stale startCast resolving after auto-stop stopCast is rejected.
+    // Stop cast, then test Case 3: stale startCast resolving after auto-stop stopCast is rejected
+    // and busy is cleared so reloading a source re-enables the start button.
     await user.click(screen.getByRole('button', { name: '停止投屏并释放端口' }))
     await waitFor(() => expect(session.engine.element('commentary').muted).toBe(false))
     await user.click(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' }))
@@ -433,5 +434,81 @@ describe('CastButton', () => {
     await act(async () => { staleStart({ ok: true, value: activeState }) })
     expect(session.engine.element('commentary').muted).toBe(false)
     expect(screen.queryByRole('button', { name: '局域网投屏' })).toBeNull()
+
+    // Reload a source and reopen the cast popover: busy must NOT be stuck disabled.
+    await act(async () => {
+      await session.loadSource('commentary', {
+        input: 'commentary', url: 'app://app/test-sources/commentary.mp4', kind: 'file', label: 'Commentary', viaProxy: false, loop: false,
+      })
+      primeMediaElement(session.engine.element('commentary'), { duration: 600, currentTime: 100 })
+      session.flush()
+    })
+    const reopenTrigger = await screen.findByRole('button', { name: '局域网投屏' })
+    if (reopenTrigger.getAttribute('aria-expanded') !== 'true') {
+      await user.click(reopenTrigger)
+    }
+    const startBtnAfterReload = await screen.findByRole('button', { name: '开启局域网地址（扫码 / 播放器）' })
+    expect(startBtnAfterReload).toBeEnabled()
+  })
+
+  it('ignores stale getCastState responses after active cast push and preserves local mute when auto-stop fails', async () => {
+    const user = userEvent.setup()
+    const baseState = idleCastState()
+    const activeState = idleCastState({
+      phase: 'active',
+      endpoints: {
+        baseUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef',
+        hlsUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/index.m3u8',
+        tsUrl: null,
+        mp4Url: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/live.mp4',
+        watchUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/watch',
+        bindAddress: '192.168.1.23',
+        port: 54321,
+      },
+    })
+    let featureListener: ((event: { topic: string; data: unknown }) => void) | undefined
+    subscribeSpy.mockImplementation(cb => {
+      featureListener = cb as typeof featureListener
+      return () => {}
+    })
+    const stateDeferreds: Array<(value: { ok: true; value: CastState }) => void> = []
+    featureSpy.mockImplementation(async (method) => {
+      if (method === 'getCastState') {
+        return await new Promise<{ ok: true; value: CastState }>(resolve => { stateDeferreds.push(resolve) }) as never
+      }
+      if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: false, ruleExists: false, programMatches: false } } as never
+      if (method === 'scanCastDevices') return { ok: true, value: activeState } as never
+      if (method === 'stopCast') return { ok: false, code: 'stop-failed', message: 'stop failed' } as never
+      return { ok: true, value: { accepted: true } } as never
+    })
+
+    await session.loadSource('commentary', {
+      input: 'commentary', url: 'app://app/test-sources/commentary.mp4', kind: 'file', label: 'Commentary', viaProxy: false, loop: false,
+    })
+    primeMediaElement(session.engine.element('commentary'), { duration: 600, currentTime: 100 })
+    session.flush()
+
+    render(<SessionProvider session={session}><CastButton /></SessionProvider>)
+    await waitFor(() => expect(stateDeferreds).toHaveLength(1))
+    const staleMountQuery = stateDeferreds.shift()!
+
+    // Live active cast push arrives and mutes local PC audio.
+    act(() => { featureListener?.({ topic: 'cast', data: activeState }) })
+    expect(session.engine.element('commentary').muted).toBe(true)
+
+    // Delayed initial getCastState resolving as idle must NOT revert active cast or unmute PC.
+    await act(async () => { staleMountQuery({ ok: true, value: baseState }) })
+    expect(session.engine.element('commentary').muted).toBe(true)
+    await user.click(screen.getByRole('button', { name: '局域网投屏' }))
+    expect(screen.getByText('局域网流已开启')).toBeInTheDocument()
+
+    // Unloading the sole source triggers auto-stop; when stopCast fails (ok: false), cast stays active and PC stays muted.
+    act(() => {
+      session.unloadSource('commentary')
+      session.flush()
+    })
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('stopCast', undefined))
+    expect(session.engine.element('commentary').muted).toBe(true)
+    expect(screen.getByText('局域网流已开启')).toBeInTheDocument()
   })
 })
