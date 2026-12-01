@@ -45,20 +45,17 @@ export function Volumes(): React.ReactNode {
 
 function Volume({ role }: { role: SourceRole }): React.ReactNode {
   const session = useSession()
-  const { media } = useSessionSnapshot()
+  const { media, settings } = useSessionSnapshot()
   const state = media[role]
   const level = state.muted ? 0 : state.volume
   const percent = Math.round(level * 100)
   const label = ROLE_LABEL[role]
-  // Unmuting at zero would be silent; bring it back to a usable level instead.
-  const toggle = (): void => {
-    if (level > 0) session.setMuted(role, true)
-    else session.setVolume(role, state.volume > 0 ? state.volume : 0.6)
-  }
+  const actionLabel = level === 0 ? `取消${label}静音` : `${label}静音`
+  const muteAction = role === 'official' ? 'toggleOfficialMute' : 'toggleCommentaryMute'
   return (
     <div className="volume" data-role={role} data-empty={state.status === 'empty' || undefined}>
-      <button type="button" className="volume-mute" onClick={toggle} aria-pressed={level === 0}
-        aria-label={level === 0 ? `取消${label}静音` : `${label}静音`} title={level === 0 ? `取消${label}静音` : `${label}静音`}>
+      <button type="button" className="volume-mute" onClick={() => session.toggleMute(role)} aria-pressed={level === 0}
+        aria-label={actionLabel} title={shortcutTitle(actionLabel, settings.shortcuts[muteAction], settings.shortcutsEnabled)}>
         <Icon name={level === 0 ? 'mute' : 'volume'} />
         <span className="volume-name">{label}</span>
       </button>

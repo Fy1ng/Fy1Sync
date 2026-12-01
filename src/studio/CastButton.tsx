@@ -243,12 +243,16 @@ export function CastButton(): React.ReactNode {
     return { ...(off ? { official: off } : {}), ...(com ? { commentary: com } : {}) }
   }, [session])
 
-  const applyLocalMuteIfEnabled = useCallback(() => {
-    if (!muteLocalOnCast) return
+  const applyLocalMute = useCallback(() => {
     localMuteAppliedRef.current = true
     session.setTransientMute('official', true)
     session.setTransientMute('commentary', true)
-  }, [muteLocalOnCast, session])
+  }, [session])
+
+  const applyLocalMuteIfEnabled = useCallback(() => {
+    if (!muteLocalOnCast) return
+    applyLocalMute()
+  }, [muteLocalOnCast, applyLocalMute])
 
   const startOrPush = async (deviceId?: string | null) => {
     setBusy(true)
@@ -475,7 +479,7 @@ export function CastButton(): React.ReactNode {
           onChange={checked => {
             setMuteLocalOnCast(checked)
             if (castActive) {
-              if (checked) applyLocalMuteIfEnabled()
+              if (checked) applyLocalMute()
               else restoreLocalMute()
             }
           }}

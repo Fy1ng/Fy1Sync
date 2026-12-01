@@ -689,11 +689,12 @@ export class MediaEngine {
     })
   }
 
-  setVolume(role: SourceRole, volume: number): void {
+  setVolume(role: SourceRole, volume: number, options?: { preserveMuted?: boolean }): void {
     const element = this.element(role)
     element.volume = Math.min(1, Math.max(0, volume))
-    // Raising the volume of a muted source looks broken, so unmute with it.
-    if (element.volume > 0 && element.muted) element.muted = false
+    // Raising the volume of a muted source looks broken, so unmute with it unless
+    // the caller explicitly manages mute state (e.g. session transient mute overrides).
+    if (!options?.preserveMuted && element.volume > 0 && element.muted) element.muted = false
     this.readElement(role)
   }
 

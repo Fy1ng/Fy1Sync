@@ -275,4 +275,68 @@ describe('CastButton', () => {
       featureListener?.({ topic: 'cast', data: currentState })
     })
   })
+
+  it('keeps PC audio muted during active cast even when toggleMute/switchAudioRole run, and restores updated audio when unmuting cast', async () => {
+    const user = userEvent.setup()
+    const baseState = idleCastState()
+    const activeState = idleCastState({
+      phase: 'active',
+      endpoints: {
+        baseUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef',
+        hlsUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/index.m3u8',
+        tsUrl: null,
+        mp4Url: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/live.mp4',
+        watchUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/watch',
+        bindAddress: '192.168.1.23',
+        port: 54321,
+      },
+    })
+    featureSpy.mockImplementation(async (method) => {
+      if (method === 'getCastState') return { ok: true, value: baseState } as never
+      if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: false, ruleExists: false, programMatches: false } } as never
+      if (method === 'scanCastDevices') return { ok: true, value: baseState } as never
+      if (method === 'startCast') return { ok: true, value: activeState } as never
+      if (method === 'stopCast') return { ok: true, value: baseState } as never
+      return { ok: true, value: { accepted: true } } as never
+    })
+
+    for (const role of ['official', 'commentary'] as const) {
+      await session.loadSource(role, {
+        input: role, url: `app://app/test-sources/${role}.mp4`, kind: 'file', label: role, viaProxy: false, loop: false,
+      })
+    }
+    session.flush()
+
+    render(<SessionProvider session={session}><CastButton /></SessionProvider>)
+    await user.click(screen.getByRole('button', { name: '局域网投屏' }))
+    await user.click(screen.getByRole('button', { name: '开启局域网地址（扫码 / 播放器）' }))
+    await waitFor(() => expect(session.engine.element('commentary').muted).toBe(true))
+
+    const muteSwitch = screen.getByRole('switch', { name: /投屏时静音本机/ })
+    expect(muteSwitch).toBeChecked()
+
+    // Shortcuts/audio actions during cast update persisted config without blasting local speakers.
+    act(() => {
+      session.toggleMute('official')
+      session.switchAudioRole()
+    })
+    expect(session.engine.element('official').muted).toBe(true)
+    expect(session.engine.element('commentary').muted).toBe(true)
+    expect(muteSwitch).toBeChecked()
+    expect(session.settings.muted).toEqual({ official: false, commentary: true })
+    expect(session.settings.volume.official).toBeCloseTo(0.6, 3)
+
+    // Unchecking "投屏时静音本机" releases transient mute and restores the updated persisted audio.
+    await user.click(muteSwitch)
+    expect(muteSwitch).not.toBeChecked()
+    expect(session.engine.element('official').muted).toBe(false)
+    expect(session.engine.element('official').volume).toBeCloseTo(0.6, 3)
+    expect(session.engine.element('commentary').muted).toBe(true)
+
+    // Re-checking "投屏时静音本机" during active cast re-applies transient mute cleanly.
+    await user.click(muteSwitch)
+    expect(muteSwitch).toBeChecked()
+    expect(session.engine.element('official').muted).toBe(true)
+    expect(session.engine.element('commentary').muted).toBe(true)
+  })
 })

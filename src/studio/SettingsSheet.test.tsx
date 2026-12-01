@@ -98,7 +98,7 @@ describe('playback diagnostics settings', () => {
 })
 
 describe('player shortcut settings', () => {
-  it('lists all nine player actions after the alignment tab and shows the actual steps', async () => {
+  it('lists all twelve player actions after the alignment tab and shows the actual steps', async () => {
     mount()
     const tabs = within(screen.getByRole('tablist', { name: '通用' })).getAllByRole('tab')
     expect(tabs.slice(0, 3).map(tab => tab.textContent)).toEqual(['对齐', '快捷键', '网络'])
@@ -109,6 +109,7 @@ describe('player shortcut settings', () => {
     const expected = [
       ['播放／暂停', '空格'], ['主画面后退', '←'], ['主画面前进', '→'],
       ['回退画面', ',', '['], ['回退解说', '.', ']'], ['自动对齐', 'A'],
+      ['开关画面声音', '1'], ['开关解说声音', '2'], ['切换画面／解说声音', 'S'],
       ['开关弹幕', 'D'], ['展开／收起弹幕栏', 'C'], ['全屏', 'F'],
     ] as const
     expect(screen.getAllByRole('rowheader').map(header => header.textContent)).toEqual(expected.map(([action]) => action))
@@ -201,6 +202,33 @@ describe('player shortcut settings', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '恢复默认' })) })
     expect(loadSettings()).toMatchObject({ shortcuts: DEFAULT_SETTINGS.shortcuts, largeStepSeconds: 10 })
     expect(row.getByRole('button', { name: '回退画面：修改 ,' })).toBeInTheDocument()
+  })
+
+  it('supports rebinding, conflict replacement, clearing and default restoration for audio shortcuts', async () => {
+    const { session } = mount()
+    generalPage('快捷键')
+    const switchRow = shortcutRow('切换画面／解说声音')
+    const officialRow = shortcutRow('开关画面声音')
+
+    // Rebinding to a key already owned by 开关画面声音 warns and transfers only after confirmation.
+    const switchButton = switchRow.getByRole('button', { name: '切换画面／解说声音：修改 S' })
+    fireEvent.click(switchButton)
+    fireEvent.keyDown(switchButton, { code: 'Digit1' })
+    expect(switchRow.getByRole('status')).toHaveTextContent('1 已被「开关画面声音」占用')
+    expect(session.settings.shortcuts).toEqual(DEFAULT_SETTINGS.shortcuts)
+    await act(async () => { fireEvent.click(switchRow.getByRole('button', { name: '替换' })) })
+    expect(loadSettings().shortcuts).toMatchObject({ toggleOfficialMute: [], switchAudioSource: ['Digit1'] })
+    expect(officialRow.getByRole('button', { name: '开关画面声音：添加按键（未设置）' })).toHaveTextContent('未设置')
+
+    // Clearing the remaining key leaves the audio action unbound until defaults are restored.
+    await act(async () => { fireEvent.click(switchRow.getByRole('button', { name: '切换画面／解说声音：清除 1' })) })
+    expect(loadSettings().shortcuts.switchAudioSource).toEqual([])
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '恢复默认' })) })
+    expect(loadSettings().shortcuts).toMatchObject({
+      toggleOfficialMute: ['Digit1'],
+      toggleCommentaryMute: ['Digit2'],
+      switchAudioSource: ['KeyS'],
+    })
   })
 })
 

@@ -113,6 +113,7 @@ export interface SessionSnapshot {
   settings: AppSettings
   danmakuPreferences: DanmakuPreferences
   pipPresentationReduced: boolean
+  pipAudioOwner: 'main' | 'pip'
   appliedRewind: AppliedRewind
   /** Offset the two sources currently carry, derived from `appliedRewind`. */
   offsetSeconds: number
@@ -283,6 +284,8 @@ export class Session {
     timer: ReturnType<typeof setInterval>
   } | null = null
   private pipPresentationReduced = false
+  private pipAudioOwnerValue: 'main' | 'pip' = 'main'
+  private pipStateRevision = 0
   private readonly pendingQualityWaits = new Set<() => void>()
   private readonly revivingBuffer = new Set<SourceRole>()
   private readonly lastBufferRevivalAt: Record<SourceRole, number> = { official: -Infinity, commentary: -Infinity }
@@ -421,8 +424,8 @@ export class Session {
       if (event.topic === 'danmaku-preferences' && event.data && typeof event.data === 'object') {
         this.configureDanmakuProcessing((event.data as { preferences?: unknown }).preferences)
       } else if (event.topic === 'pip' && event.data && typeof event.data === 'object') {
-        const value = event.data as { phase?: string; options?: { lowPower?: boolean } }
-        this.setPresentationReduced(value.phase === 'ready' && value.options?.lowPower === true)
+        this.pipStateRevision += 1
+        this.applyPipState(event.data)
       }
     })
     if (!this.storage && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -447,6 +450,10 @@ export class Session {
 
   get settings(): AppSettings {
     return this.settingsValue
+  }
+
+  get pipAudioOwner(): 'main' | 'pip' {
+    return this.pipAudioOwnerValue
   }
 
   subscribe(listener: (snapshot: SessionSnapshot) => void): () => void {
@@ -490,6 +497,7 @@ export class Session {
       settings: this.settingsValue,
       danmakuPreferences: { ...this.danmakuPreferences },
       pipPresentationReduced: this.pipPresentationReduced,
+      pipAudioOwner: this.pipAudioOwnerValue,
       appliedRewind: { ...this.applied },
       offsetSeconds: offsetFromRewind(this.applied),
       requestedOffsetSeconds: this.requestedOffset,
@@ -807,6 +815,12 @@ export class Session {
     void apiClient.feature('getDanmakuFeatures', undefined).then(result => {
       if (!this.disposed && result?.ok) this.configureDanmakuProcessing(result.value.preferences)
     })
+    const pipRevisionAtBoot = this.pipStateRevision
+    void apiClient.feature('getEnhancedPip', undefined).then(result => {
+      if (!this.disposed && pipRevisionAtBoot === this.pipStateRevision && result?.ok) {
+        this.applyPipState(result.value)
+      }
+    }).catch(() => {})
     // Before the first await, so re-entering the page resumes on the spot instead of
     // waiting on the network. This is also what restores a *persisted* toggle: settings
     // reload with `autoSyncEnabled: true`, but only `setAutoSyncEnabled` ever armed the
@@ -882,23 +896,74 @@ export class Session {
   }
 
   // ------------------------------------------------------------------- audio
+  private static readonly DEFAULT_UNMUTE_VOLUME = 0.6
   private transientMuted: Partial<Record<SourceRole, boolean>> = {}
 
   setVolume(role: SourceRole, volume: number): void {
-    delete this.transientMuted[role]
-    this.engine.setVolume(role, volume)
-    // Dragging to zero is a mute and raising from zero is an unmute. The engine unmutes on
-    // the way up by itself but does not mute on the way down, and the overlay reads its
-    // `muted` — so tell it explicitly rather than only recording it, or the icon and the
-    // next reload would disagree with the slider.
-    this.engine.setMuted(role, volume === 0)
-    this.updateSettings({ volume: { [role]: volume }, muted: { [role]: volume === 0 } })
+    const clamped = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 0
+    // Dragging to zero is a mute and raising from zero is an unmute. Persist the user's
+    // intent while preserving any active session-level transient mute (e.g. LAN cast).
+    this.updateSettings({ volume: { [role]: clamped }, muted: { [role]: clamped === 0 } })
+    this.applyRoleAudio(role)
   }
 
   setMuted(role: SourceRole, muted: boolean): void {
-    delete this.transientMuted[role]
-    this.engine.setMuted(role, muted)
     this.updateSettings({ muted: { [role]: muted } })
+    this.applyRoleAudio(role)
+  }
+
+  private isPersistedAudible(role: SourceRole): boolean {
+    return !this.settingsValue.muted[role] && this.settingsValue.volume[role] > 0
+  }
+
+  private isRolePlayable(role: SourceRole): boolean {
+    const state = this.engine.getState()[role]
+    return state.descriptor !== null && state.status !== 'empty' && state.status !== 'error'
+  }
+
+  private unmuteVolumeFor(role: SourceRole): number {
+    const stored = this.settingsValue.volume[role]
+    return stored > 0 ? stored : Session.DEFAULT_UNMUTE_VOLUME
+  }
+
+  /**
+   * Toggle mute for a single stream based on persisted audio settings. Unmuting at zero
+   * would remain silent, so restore a usable volume instead. Any active transient mute
+   * override (e.g. LAN cast local mute) stays in effect until released by its owner.
+   */
+  toggleMute(role: SourceRole): void {
+    if (this.isPersistedAudible(role)) {
+      this.setMuted(role, true)
+      return
+    }
+    this.setVolume(role, this.unmuteVolumeFor(role))
+  }
+
+  /**
+   * Solo the opposite stream so a viewer with two loaded feeds can switch which stream
+   * they hear in a single action, preserving each side's remembered volume. Returns null
+   * without mutating audio or settings when fewer than two playable sources are loaded.
+   */
+  switchAudioRole(): SourceRole | null {
+    if (!this.isRolePlayable('official') || !this.isRolePlayable('commentary')) return null
+    const officialAudible = this.isPersistedAudible('official')
+    const commentaryAudible = this.isPersistedAudible('commentary')
+    const target: SourceRole = officialAudible && !commentaryAudible
+      ? 'commentary'
+      : !officialAudible && commentaryAudible
+        ? 'official'
+        : this.settingsValue.audioRole === 'official' ? 'commentary' : 'official'
+    const other: SourceRole = target === 'official' ? 'commentary' : 'official'
+    const targetVolume = this.unmuteVolumeFor(target)
+
+    this.updateSettings({
+      audioRole: target,
+      volume: { [target]: targetVolume },
+      muted: { [target]: false, [other]: true },
+    })
+    this.applyRoleAudio(target)
+    this.applyRoleAudio(other)
+    return target
   }
 
   /**
@@ -907,21 +972,29 @@ export class Session {
    */
   setTransientMute(role: SourceRole, muted: boolean | null): void {
     if (this.disposed) return
-    if (muted === null) {
-      delete this.transientMuted[role]
-      this.engine.setMuted(role, this.settingsValue.muted[role])
-    } else {
-      this.transientMuted[role] = muted
-      this.engine.setMuted(role, muted)
-    }
+    if (muted === null) delete this.transientMuted[role]
+    else this.transientMuted[role] = muted
+    this.applyRoleAudio(role)
     this.notify()
+  }
+
+  private applyRoleAudio(role: SourceRole): void {
+    const volume = this.settingsValue.volume[role]
+    const effectiveMuted = this.transientMuted[role] ?? this.settingsValue.muted[role]
+    const element = this.engine.element(role)
+    const state = this.engine.getState()[role]
+    if (element.volume !== volume || state.volume !== volume) {
+      this.engine.setVolume(role, volume, { preserveMuted: true })
+    }
+    if (element.muted !== effectiveMuted || state.muted !== effectiveMuted) {
+      this.engine.setMuted(role, effectiveMuted)
+    }
   }
 
   /** Push stored volumes into freshly created elements. */
   private applyAudioSettings(): void {
     for (const role of SOURCE_ROLES) {
-      this.engine.setVolume(role, this.settingsValue.volume[role])
-      this.engine.setMuted(role, this.transientMuted[role] ?? this.settingsValue.muted[role])
+      this.applyRoleAudio(role)
     }
   }
 
@@ -1358,6 +1431,24 @@ export class Session {
       if (this.settingsValue.autoSyncEnabled) this.startScheduler()
     }
     this.notify()
+  }
+
+  /** Track whether the enhanced PiP window currently owns playback audio. */
+  setPipAudioOwner(owner: 'main' | 'pip'): void {
+    if (this.disposed || this.pipAudioOwnerValue === owner) return
+    this.pipAudioOwnerValue = owner
+    this.notify()
+  }
+
+  private applyPipState(raw: unknown): void {
+    if (!raw || typeof raw !== 'object') return
+    const value = raw as { phase?: unknown; audioOwner?: unknown; options?: { lowPower?: unknown } }
+    this.setPresentationReduced(value.phase === 'ready' && value.options?.lowPower === true)
+    if (value.audioOwner === 'pip' || value.audioOwner === 'main') {
+      this.setPipAudioOwner(value.audioOwner)
+    } else if (value.phase === 'closed' || value.phase === 'failed') {
+      this.setPipAudioOwner('main')
+    }
   }
   /**
    * Pause playback for `seconds` so live local buffers grow by that duration without
