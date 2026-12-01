@@ -1015,6 +1015,7 @@ export class Session {
   }
   endSourceChange(role: SourceRole, generation: number): void {
     if (generation !== this.sourceGeneration[role] || !this.changingSources.delete(role)) return
+    this.refreshMatchCapture()
     this.syncAutoDanmaku()
     this.resetPlaybackObservation()
     this.notify()

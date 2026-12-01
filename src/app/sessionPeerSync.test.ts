@@ -57,6 +57,49 @@ describe('Session peer-sync primitives', () => {
     expect(session.peerReferenceRole()).toBe('official')
   })
 
+  it('resumes local audio capture after source resolution ends and preserves the room reference sampler', async () => {
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage() })
+    sessions.push(session)
+    for (const role of ['official', 'commentary'] as const) {
+      await session.loadSource(role, descriptor())
+      const video = engine.element(role)
+      Object.defineProperties(video, { videoWidth: { value: 1280 }, videoHeight: { value: 720 } })
+      primeMediaElement(video, { duration: 600, currentTime: 120 })
+    }
+    await session.setPlaying(true)
+    const startAudio = vi.fn(() => new Promise<void>(() => {}))
+    const closeAudio = vi.fn(async () => {})
+    vi.stubGlobal('AudioContext', class {
+      audioWorklet = { addModule: startAudio }
+      close = closeAudio
+    })
+    const startWorker = vi.fn()
+    vi.stubGlobal('Worker', class {
+      constructor(_url: URL, options: WorkerOptions) { startWorker(options.name) }
+      postMessage() {}
+      terminate() {}
+    })
+
+    session.updateSettings({ recognitionMode: 'audio' })
+    expect(startAudio).toHaveBeenCalledTimes(1)
+    expect(startWorker).not.toHaveBeenCalled()
+    session.setPeerSyncActive(true)
+    expect(session.isPeerFingerprintCaptureActive()).toBe(true)
+    expect(startWorker.mock.calls).toEqual([['frame-matching']])
+
+    const revision = session.beginSourceChange('commentary')
+    expect(closeAudio).toHaveBeenCalledTimes(1)
+    expect(session.isPeerFingerprintCaptureActive()).toBe(true)
+    // A failed resolver can leave the prior streams intact without a media event.
+    session.endSourceChange('commentary', revision)
+    expect(startAudio).toHaveBeenCalledTimes(2)
+    expect(startWorker.mock.calls).toEqual([['frame-matching']])
+    session.setPeerSyncActive(false)
+    expect(session.isPeerFingerprintCaptureActive()).toBe(false)
+    expect(closeAudio).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps solo peer history during reconnect and other-role changes but clears it for a reference change', async () => {
     vi.useFakeTimers()
     const launchWorker = vi.fn()
