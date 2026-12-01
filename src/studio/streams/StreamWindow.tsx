@@ -79,7 +79,13 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const { id } = view
   const mount = useRef<HTMLDivElement | null>(null)
   const gesture = useRef<Gesture | null>(null)
+  const captureTarget = useRef<HTMLElement | null>(null)
+  const gestureCleanup = useRef<(() => void) | null>(null)
   const latest = useRef<Rect | null>(null)
+  const onRectRef = useRef(onRect)
+  onRectRef.current = onRect
+  const idRef = useRef(id)
+  idRef.current = id
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const attemptedHuyaQuality = useRef<{ requested: string; previous: string } | null>(null)
   const [draft, setDraft] = useState<Rect | null>(null)
@@ -306,13 +312,66 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     video.muted = value === 0
   }
 
+  const clearGesture = (commit: boolean): void => {
+    const active = gesture.current
+    if (!active) return
+    gesture.current = null
+    gestureCleanup.current?.()
+    gestureCleanup.current = null
+    const target = captureTarget.current
+    captureTarget.current = null
+    try {
+      if (target?.hasPointerCapture?.(active.pointerId)) target.releasePointerCapture(active.pointerId)
+    } catch {
+      // Capture may already have been released by the browser.
+    }
+    const value = latest.current
+    latest.current = null
+    if (commit && value) onRectRef.current(idRef.current, value)
+    setDraft(null)
+  }
+
+  useEffect(() => {
+    if (!placement) clearGesture(false)
+  }, [Boolean(placement)])
+
+  useEffect(() => () => {
+    gestureCleanup.current?.()
+    gestureCleanup.current = null
+    gesture.current = null
+    captureTarget.current = null
+    latest.current = null
+  }, [])
+
   const begin = (mode: Gesture['mode']) => (event: React.PointerEvent<HTMLElement>): void => {
     if (!placement || event.button !== 0) return
     if (mode === 'move' && event.target instanceof Element && event.target.closest('button, select, input')) return
     event.preventDefault()
-    event.currentTarget.setPointerCapture?.(event.pointerId)
+    if (gesture.current) clearGesture(false)
+    const target = event.currentTarget
+    try {
+      target.setPointerCapture?.(event.pointerId)
+    } catch {
+      // Fall back to window-level release listeners if pointer capture is rejected.
+    }
+    captureTarget.current = target
     gesture.current = { mode, pointerId: event.pointerId, x: event.clientX, y: event.clientY, start: placement.rect }
     latest.current = null
+    const onWindowUp = (windowEvent: PointerEvent): void => {
+      if (gesture.current?.pointerId === windowEvent.pointerId) clearGesture(true)
+    }
+    const onWindowCancel = (windowEvent: PointerEvent): void => {
+      if (gesture.current?.pointerId === windowEvent.pointerId) clearGesture(false)
+    }
+    const onWindowBlur = (): void => clearGesture(false)
+    window.addEventListener('pointerup', onWindowUp)
+    window.addEventListener('pointercancel', onWindowCancel)
+    window.addEventListener('blur', onWindowBlur)
+    gestureCleanup.current = () => {
+      window.removeEventListener('pointerup', onWindowUp)
+      window.removeEventListener('pointercancel', onWindowCancel)
+      window.removeEventListener('blur', onWindowBlur)
+    }
   }
   const move = (event: React.PointerEvent<HTMLElement>): void => {
     const active = gesture.current
@@ -325,17 +384,17 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     latest.current = next
     setDraft(next)
   }
-  const end = (event: React.PointerEvent<HTMLElement>): void => {
+  const end = (commit: boolean) => (event: React.PointerEvent<HTMLElement>): void => {
     const active = gesture.current
     if (!active || active.pointerId !== event.pointerId) return
-    gesture.current = null
-    event.currentTarget.releasePointerCapture?.(event.pointerId)
-    const value = latest.current
-    latest.current = null
-    if (value) onRect(id, value)
-    setDraft(null)
+    clearGesture(commit)
   }
-  const gestureHandlers = { onPointerMove: move, onPointerUp: end, onPointerCancel: end }
+  const gestureHandlers = {
+    onPointerMove: move,
+    onPointerUp: end(true),
+    onPointerCancel: end(false),
+    onLostPointerCapture: end(true),
+  }
 
   const shown = placement ? draft ?? placement.rect : null
   const title = streamTitle(view)

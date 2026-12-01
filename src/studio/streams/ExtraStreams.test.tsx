@@ -372,6 +372,41 @@ describe('extra stream windows', () => {
     await flush()
     expect(invoke).toHaveBeenCalledWith('restartStreamSession', { id: ID })
   })
+
+  it('clears dragging state when pointer capture is lost, window blurs, or layout switches to split', async () => {
+    vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(1008)
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(608)
+    writeLayoutPreference({ mode: 'floating', direction: 'side-by-side', ratio: 0.5 })
+    renderStreams(true)
+    await flush()
+    const win = windowFor(ID)!
+    const head = win.querySelector('.xs-head') as HTMLElement
+
+    fireEvent.pointerDown(head, { button: 0, pointerId: 1, clientX: 50, clientY: 50 })
+    fireEvent.pointerMove(head, { pointerId: 1, clientX: 90, clientY: 80 })
+    expect(win.getAttribute('data-window-dragging')).toBe('true')
+
+    fireEvent.lostPointerCapture(head, { pointerId: 1 })
+    expect(win.getAttribute('data-window-dragging')).toBeNull()
+
+    fireEvent.pointerDown(head, { button: 0, pointerId: 2, clientX: 50, clientY: 50 })
+    fireEvent.pointerMove(head, { pointerId: 2, clientX: 110, clientY: 95 })
+    expect(win.getAttribute('data-window-dragging')).toBe('true')
+
+    fireEvent(window, new Event('blur'))
+    expect(win.getAttribute('data-window-dragging')).toBeNull()
+
+    const resize = win.querySelector('.xs-resize') as HTMLElement
+    fireEvent.pointerDown(resize, { button: 0, pointerId: 3, clientX: 300, clientY: 200 })
+    fireEvent.pointerMove(resize, { pointerId: 3, clientX: 360, clientY: 250 })
+    expect(win.getAttribute('data-window-dragging')).toBe('true')
+
+    fireEvent.click(screen.getByRole('radio', { name: '左右分屏' }))
+    expect(windowFor(ID)!.getAttribute('data-window-dragging')).toBeNull()
+
+    fireEvent.click(screen.getByRole('radio', { name: '悬浮窗' }))
+    expect(windowFor(ID)!.getAttribute('data-window-dragging')).toBeNull()
+  })
 })
 
 describe('the add form', () => {

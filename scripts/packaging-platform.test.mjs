@@ -299,7 +299,31 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
     const unGenExe = path.join(tempRoot, 'ungen.exe')
     const outUnExe = path.join(tempRoot, 'unharness.exe')
     const outPathFile = path.join(tempRoot, 'resolved-instdir.txt')
+    const stubCmdExe = path.join(tempRoot, 'stub-cmd.exe')
+    const stubCmdScript = path.join(tempRoot, 'stub-cmd.nsi')
+    const stubStateFile = path.join(tempRoot, 'stub-running.state')
+    const afterCheckFile = path.join(tempRoot, 'after-check.txt')
     const scriptPath = path.join(tempRoot, 'harness.nsi')
+    await writeFile(stubCmdScript, [
+      'Unicode true',
+      'RequestExecutionLevel user',
+      'SilentInstall silent',
+      `OutFile "${stubCmdExe}"`,
+      'Section "main"',
+      `  IfFileExists "${stubStateFile}" 0 closed`,
+      `  Delete "${stubStateFile}"`,
+      '  SetErrorLevel 0',
+      '  Quit',
+      'closed:',
+      '  SetErrorLevel 1',
+      'SectionEnd',
+      '',
+    ].join('\n'))
+    const compileStub = spawnSync(makensis, ['-WX', '-INPUTCHARSET', 'UTF8', stubCmdScript], { encoding: 'utf8', windowsHide: true })
+    assert.equal(compileStub.status, 0, `${compileStub.stdout}\n${compileStub.stderr}`)
+
+    const installerSource = await readFile(installerNshPath, 'utf8')
+    assert.doesNotMatch(installerSource, /\b(?:IDOK|IDRETRY)\s+\+\d+/, 'installer.nsh must use named labels instead of numeric relative jumps across System::Call')
     const script = [
       'Unicode true',
       'RequestExecutionLevel user',
@@ -359,9 +383,20 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
       '  FileClose $0',
       'FunctionEnd',
       'Section "noop"',
-      '  StrCpy $CmdPath "$EXEDIR\\missing-cmd.exe"',
+      '  ${StdUtils.TestParameter} $0 "simulate-running"',
+      '  ${If} $0 == "true"',
+      `    StrCpy $CmdPath "${stubCmdExe}"`,
+      '  ${Else}',
+      '    StrCpy $CmdPath "$EXEDIR\\missing-cmd.exe"',
+      '  ${EndIf}',
       '  StrCpy $PowerShellPath "$EXEDIR\\missing-powershell.exe"',
       '  !insertmacro customCheckAppRunning',
+      '  ${StdUtils.TestParameter} $0 "simulate-running"',
+      '  ${If} $0 == "true"',
+      `    FileOpen $0 "${afterCheckFile}" w`,
+      '    FileWrite $0 "continued"',
+      '    FileClose $0',
+      '  ${EndIf}',
       '  ${If} ${isUpdated}',
       '    SetRegView 64',
       '    WriteRegStr HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation "$INSTDIR"',
@@ -482,6 +517,11 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
     assert.equal(runInstaller('--updated', '/S', `/D=${existingCustom}`), 0)
     assert.equal(run(legacyUninstaller, ['/S', `_?=${existingCustom}`]), 0)
     await assert.rejects(stat(appExe), { code: 'ENOENT' })
+
+    // Non-updated running-app prompt (/SD IDOK) must jump cleanly past Quit and continue installation.
+    await writeFile(stubStateFile, 'running')
+    assert.equal(runInstaller('--simulate-running', '/S', '/D=C:\\Fy1Sync'), 0)
+    assert.equal(await readFile(afterCheckFile, 'utf8'), 'continued')
 
     const longDirectory = `C:\\${'a'.repeat(maxDirectoryLength - 10)}\\Fy1Sync`
     assert.equal(longDirectory.length, maxDirectoryLength + 1)

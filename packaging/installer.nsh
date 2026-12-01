@@ -296,9 +296,14 @@ FunctionEnd
     ${If} ${isUpdated}
       Sleep 1000
     ${Else}
-      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(appRunning)" /SD IDOK IDOK +3
+      !define _fy1ContinueClose fy1ContinueClose_${__LINE__}
+      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(appRunning)" /SD IDOK IDOK ${_fy1ContinueClose}
       System::Call 'kernel32::SetEnvironmentVariable(t "FY1SYNC_CHECK_DIR", i 0) i .r0'
+      System::Call 'kernel32::SetEnvironmentVariable(t "FY1SYNC_SELF_PID", i 0) i .r0'
+      System::Call 'kernel32::SetEnvironmentVariable(t "FY1SYNC_UNINSTALL_EXE", i 0) i .r0'
       Quit
+      ${_fy1ContinueClose}:
+      !undef _fy1ContinueClose
     ${EndIf}
 
     DetailPrint "$(appClosing)"
@@ -321,9 +326,14 @@ FunctionEnd
       DetailPrint `Waiting for "${APP_FILENAME}" to close.`
       Sleep 2000
       ${If} $R1 > 1
-        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY +3
+        !define _fy1RetryClose fy1RetryClose_${__LINE__}
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY ${_fy1RetryClose}
         System::Call 'kernel32::SetEnvironmentVariable(t "FY1SYNC_CHECK_DIR", i 0) i .r0'
+        System::Call 'kernel32::SetEnvironmentVariable(t "FY1SYNC_SELF_PID", i 0) i .r0'
+        System::Call 'kernel32::SetEnvironmentVariable(t "FY1SYNC_UNINSTALL_EXE", i 0) i .r0'
         Quit
+        ${_fy1RetryClose}:
+        !undef _fy1RetryClose
       ${EndIf}
     ${Loop}
   ${EndIf}
