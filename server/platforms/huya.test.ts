@@ -290,6 +290,25 @@ describe('Huya resolver token fallback and media boundary', () => {
       expect(result.stream.notes).toEqual([])
     }
   })
+  it.each([undefined, '14000', '4000'])('resolves the requested AVC quality %s when the page tags 2K as HEVC', async quality => {
+    const fetchText = async () => page({}, [sampleLine()], [
+      { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+      { iBitRate: 14100, sDisplayName: '2K HDR', iCodecType: 1 },
+      { iBitRate: 14000, sDisplayName: '2K', iCodecType: 1 },
+      { iBitRate: 0, sDisplayName: '原画', iCodecType: 1 },
+      { iBitRate: 4000, sDisplayName: '蓝光4M', iCodecType: 0 },
+      { iBitRate: 2000, sDisplayName: '超清', iCodecType: 0 },
+    ])
+    const result = await resolveHuya('123456', deps({ fetchText, quality }))
+    const selected = quality ?? '14000'
+    expect(result).toMatchObject({ ok: true, stream: { quality: selected, qualities: [
+      { id: '14000', label: '2K' }, { id: '4000', label: '蓝光4M' }, { id: '2000', label: '超清' },
+    ] } })
+    if (!result.ok) return
+    const url = new URL(result.stream.url)
+    expect(url.searchParams.get('codec')).toBe('264')
+    expect(url.searchParams.get('ratio')).toBe(selected)
+  })
   it('uses WUP Ex before AntiCode, selects the highest-priority eligible line and never probes media', async () => {
     const fetchBytes = vi.fn(async () => Buffer.from(golden.response, 'hex'))
     const fetchText = vi.fn(async () => fixture('live'))

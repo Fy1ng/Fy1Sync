@@ -118,9 +118,12 @@ export function parseHuyaQualities(value: unknown): QualityOption[] {
   return value.flatMap((raw): QualityOption[] => {
     const item = record(raw)
     if (!integer(item.iBitRate, 1_000_000) || seen.has(item.iBitRate)) return []
-    if (item.iCodecType !== undefined && item.iCodecType !== 0) return []
+    const label = text(item.sDisplayName, 80).trim()
+    // Huya can advertise SDR 2K as HEVC while serving the same ratio on its AVC stream.
+    const sdr2k = item.iCodecType === 1 && item.iBitRate > 0 && /^2k$/i.test(label)
+    if (item.iCodecType !== undefined && item.iCodecType !== 0 && !sdr2k) return []
     seen.add(item.iBitRate)
-    return [{ id: String(item.iBitRate), label: text(item.sDisplayName, 80).trim() || (item.iBitRate === 0 ? '原画' : '未知画质') }]
+    return [{ id: String(item.iBitRate), label: label || (item.iBitRate === 0 ? '原画' : '未知画质') }]
   })
 }
 
