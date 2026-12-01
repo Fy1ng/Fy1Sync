@@ -261,6 +261,7 @@ describe('loadSettings', () => {
     ['style-pack', 'frame-hash'],
     ['basic', 'frame-hash'],
     ['frame-hash', 'frame-hash'],
+    ['audio', 'audio'],
   ])('reads stored %s as %s without rewriting the saved blob', (recognitionMode, expectedMode) => {
     const saved = JSON.stringify({ recognitionMode, autoSyncEnabled: true })
     const storage = fakeStorage(saved)

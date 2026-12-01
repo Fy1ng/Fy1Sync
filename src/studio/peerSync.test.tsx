@@ -54,6 +54,11 @@ describe('PeerSyncControl UI', () => {
 
     expect(screen.getByRole('button', { name: '创建对时房间' })).toBeInTheDocument()
     expect(screen.getByLabelText('房间码')).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: '画面匹配' })).toBeChecked()
+    fireEvent.click(screen.getByRole('radio', { name: '音频匹配' }))
+    expect(controller.snapshot.matchMethod).toBe('audio')
+    expect(screen.getByText(/交换参考流的频谱指纹/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: '画面匹配' }))
     // MVP explicitly excludes custom relay address UI.
     expect(screen.queryByText(/自定义中转/)).toBeNull()
 

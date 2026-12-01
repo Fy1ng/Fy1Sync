@@ -19,6 +19,7 @@ import {
   sanitizeNickname,
   type ClientToServerMessage,
   type PeerAnchorPayload,
+  type PeerMatchMethod,
   type PeerRoomMemberSnapshot,
   type ServerToClientMessage,
 } from '../../sync-relay/protocol'
@@ -41,6 +42,7 @@ import {
 } from './peerSyncModel'
 
 const NICKNAME_STORAGE_KEY = 'fy1sync.peerSync.nickname.v1'
+const MATCH_METHOD_STORAGE_KEY = 'fy1sync.peerSync.matchMethod.v1'
 const HEARTBEAT_INTERVAL_MS = 4_000
 const FAST_HEARTBEAT_INTERVAL_MS = 1_000
 const RECHECK_INTERVAL_MS = 180_000
@@ -50,6 +52,7 @@ const FINGERPRINT_CACHE_TTL_MS = 3_000
 const DEFAULT_FINGERPRINT_WINDOW_SECONDS = 60
 const MAX_FINGERPRINT_WINDOW_SECONDS = 60
 const FINGERPRINT_REQUEST_STATUS = '正在请求共同画面指纹…'
+const AUDIO_REQUEST_STATUS = '正在请求共同声音的频谱指纹…'
 const TIMELINE_RECHECK_STATUS = '播源时间轴发生跳变，正在重新标定…'
 const FINGERPRINT_WINDOW_WAIT_MS = 2_000
 const FINGERPRINT_WINDOW_POLL_MS = 250
@@ -72,6 +75,8 @@ export interface PeerSyncControllerSnapshot {
   clock: ClockSyncState
   calibrated: boolean
   matching: boolean
+  matchMethod: PeerMatchMethod
+  relaySupportsAudio: boolean
   statusText: string | null
   error: string | null
   summary: RoomSyncSummary
@@ -109,6 +114,11 @@ export function saveNickname(name: string): void {
   } catch { /* ignore */ }
 }
 
+export function loadPeerMatchMethod(): PeerMatchMethod {
+  try { return localStorage.getItem(MATCH_METHOD_STORAGE_KEY) === 'audio' ? 'audio' : 'frame-hash' }
+  catch { return 'frame-hash' }
+}
+
 interface PendingMark {
   memberId: string
   mediaTimelineEpoch: string
@@ -118,12 +128,14 @@ interface PendingMark {
 }
 
 interface PendingFingerprintRequest {
+  method: PeerMatchMethod
   requestId: string
   roomCode: string
   memberId: string
   targetMemberId: string
   localEpoch: string
   targetEpoch: string
+  skippedAudioMembers: readonly string[]
   silent: boolean
   timer: ReturnType<typeof setTimeout> | null
 }
@@ -141,6 +153,9 @@ export class PeerSyncController {
   private reconnectToken: string | null = null
   private hostId: string | null = null
   private nickname = loadSavedNickname()
+  private matchMethod: PeerMatchMethod = loadPeerMatchMethod()
+  private relaySupportsAudio = false
+  private fingerprintRevision = 0
   private members: PeerRoomMemberSnapshot[] = []
   private mapping: LocalPeerMapping | null = null
   private statusText: string | null = null
@@ -164,6 +179,7 @@ export class PeerSyncController {
   private postShiftAnchorTimer: ReturnType<typeof setTimeout> | null = null
   private lastSessionUiKey = ''
   private encodedWindowCache: { epoch: string; maxSeconds: number; createdAtPerfMs: number; encoded: EncodedPeerWindow } | null = null
+  private pendingAudioExport: { epoch: string; seconds: number; result: Promise<string | null> } | null = null
   private lastFingerprintAttemptAt = -Infinity
 
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
@@ -443,6 +459,26 @@ export class PeerSyncController {
     this.notify()
   }
 
+  setMatchMethod(method: PeerMatchMethod): void {
+    if (this.matchMethod === method) return
+    this.matchMethod = method
+    try { localStorage.setItem(MATCH_METHOD_STORAGE_KEY, method) } catch { /* storage unavailable */ }
+    this.invalidateFingerprintExports()
+    this.clearFingerprintRequest()
+    this.lastFingerprintAttemptAt = -Infinity
+    if (this.roomCode) {
+      if (!this.isHost && this.mapping?.source === 'fingerprint') {
+        this.mapping = null
+        this.clearFollowRate()
+      }
+      this.statusText = null
+      this.session.setPeerAudioActive(method === 'audio' && this.relaySupportsAudio)
+      void this.publishAnchorNow()
+      if (this.mapping?.source !== 'root') void this.requestPeerFingerprint(false)
+    }
+    this.notify()
+  }
+
   resumeAutoFollow(): void {
     if (!this.autoFollowEnabled) return
     this.autoFollowPausedByUser = false
@@ -474,12 +510,14 @@ export class PeerSyncController {
   }
 
   private resetLocalRoomState(): void {
+    this.invalidateFingerprintExports()
     this.clearReconnect()
     this.stopLoops()
     this.clearPendingRequests()
     this.roomCode = null
     this.memberId = null
     this.session.setPeerSyncActive(false)
+    this.session.setPeerAudioActive(false)
     this.session.cancelPeerSyncWait(false)
     this.clearFollowRate()
     this.autoFollowEnabled = false
@@ -499,6 +537,11 @@ export class PeerSyncController {
     this.lastLocalMark = null
     this.lastRemoteMark = null
     this.pendingAnchorPublish = false
+  }
+
+  private invalidateFingerprintExports(): void {
+    this.fingerprintRevision++
+    this.pendingAudioExport = null
     this.encodedWindowCache = null
   }
 
@@ -524,6 +567,7 @@ export class PeerSyncController {
       return false
     }
     this.connectionState = result.value.state
+    this.relaySupportsAudio = result.value.audioFingerprint === true
     this.error = result.value.error
     if (result.value.state === 'connected') {
       if (!this.clockBurstInFlight && !this.clock.state().calibrated) {
@@ -572,6 +616,8 @@ export class PeerSyncController {
     if (event.kind === 'status') {
       const prev = this.connectionState
       this.connectionState = event.status.state
+      this.relaySupportsAudio = event.status.state === 'connected' && event.status.audioFingerprint === true
+      if (prev === 'connected' && event.status.state !== 'connected') this.invalidateFingerprintExports()
       this.error = event.status.error
       if (event.status.state === 'incompatible') {
         // Stop reconnecting on protocol version mismatch.
@@ -596,6 +642,7 @@ export class PeerSyncController {
   private handleServerMessage(msg: ServerToClientMessage): void {
     switch (msg.type) {
       case 'welcome':
+        this.relaySupportsAudio = msg.audioFingerprint === true
         this.welcomeServerOffsetMs = msg.serverNowMs - this.perfNow()
         if (!this.clockBurstInFlight) {
           void this.runClockCalibrationBurst()
@@ -627,6 +674,7 @@ export class PeerSyncController {
         this.error = null
         this.statusText = '已加入房间'
         this.session.setPeerSyncActive(true)
+        this.session.setPeerAudioActive(this.matchMethod === 'audio' && this.relaySupportsAudio)
         const reading = this.session.peerPlaybackReading()
         if (reading && !this.lastPlayback) {
           this.lastPlayback = { reading, perfMs: this.perfNow() }
@@ -729,7 +777,7 @@ export class PeerSyncController {
       this.invalidateStaleFingerprintRequest()
       this.lastLocalMark = null
       this.lastRemoteMark = null
-      this.encodedWindowCache = null
+      this.invalidateFingerprintExports()
       shouldPublish = true
       if (this.mapping && this.mapping.mediaTimelineEpoch !== epoch && (reading || sourceChangedWithoutReading)) {
         const sameSource = reading && previous && reading.role === previous.reading.role
@@ -796,56 +844,63 @@ export class PeerSyncController {
     )
   }
 
-  private pickCalibrationTarget(): PeerRoomMemberSnapshot | null {
+  private pickCalibrationTarget(skipped: readonly string[]): PeerRoomMemberSnapshot | null {
     const candidates = this.members.filter(m =>
-      m.memberId !== this.memberId && m.connected && Boolean(m.anchor?.calibrated && m.anchor.mapping),
+      m.memberId !== this.memberId && !skipped.includes(m.memberId) && m.connected && m.anchor?.calibrated && m.anchor.mapping
+      && (m.anchor.audioFingerprint === true) === (this.matchMethod === 'audio'),
     )
     return candidates.find(m => m.memberId === this.hostId) ?? candidates[0] ?? null
   }
 
-  private async requestPeerFingerprint(silent: boolean): Promise<void> {
+  private async requestPeerFingerprint(silent: boolean, skippedAudioMembers: readonly string[] = []): Promise<void> {
     const { roomCode, memberId } = this
     if (!roomCode || !memberId || this.leavingRoom || this.pendingFingerprintRequest
       || this.connectionState !== 'connected') return
+    const method = this.matchMethod
+    const medium = method === 'audio' ? '音频' : '画面'
+    if (method === 'audio' && (!this.relaySupportsAudio || this.session.peerAudioUnavailable()
+      || (silent && this.mapping?.source === 'root'))) return
     const reading = this.session.peerPlaybackReading()
     if (!reading || !reading.playing) {
       if (!silent) {
-        this.statusText = '请先保持直播画面播放后再尝试画面对时'
+        this.statusText = `请先保持直播播放后再尝试${medium}对时`
         this.notify()
       }
       return
     }
-    const target = this.pickCalibrationTarget()
+    const target = this.pickCalibrationTarget(skippedAudioMembers)
     if (!target?.anchor) {
-      if (!silent) {
-        this.statusText = '等待房主或已标定队友就绪…'
+      if (!silent || !this.mapping) {
+        this.statusText = method === 'audio' ? '等待选择音频匹配的房主或已标定队友…' : '等待使用画面匹配的房主或已标定队友…'
         this.notify()
       }
       return
     }
     const now = this.perfNow()
-    if (silent && now - this.lastFingerprintAttemptAt < 12_000) return
+    if (silent && !skippedAudioMembers.length && now - this.lastFingerprintAttemptAt < 12_000) return
     this.lastFingerprintAttemptAt = now
 
     const requestId = `fp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
     const pending: PendingFingerprintRequest = {
+      method,
       requestId,
       roomCode,
       memberId,
       targetMemberId: target.memberId,
       localEpoch: reading.mediaTimelineEpoch,
       targetEpoch: target.anchor.mediaTimelineEpoch,
+      skippedAudioMembers,
       silent,
       timer: setTimeout(() => {
         if (this.pendingFingerprintRequest !== pending) return
         this.timelineRecheckPending = false
         this.clearFingerprintRequest()
-        this.reportFingerprintFailure(silent, '画面指纹请求超时，可使用「打标对齐」')
+        this.reportFingerprintFailure(silent, `${medium}指纹请求超时，可使用「打标对齐」`)
         this.notify()
       }, 10_000),
     }
     this.pendingFingerprintRequest = pending
-    if (!silent) this.statusText = FINGERPRINT_REQUEST_STATUS
+    if (!silent) this.statusText = method === 'audio' ? AUDIO_REQUEST_STATUS : FINGERPRINT_REQUEST_STATUS
     this.notify()
     if (!this.getFingerprintContext(pending)) return
 
@@ -853,13 +908,14 @@ export class PeerSyncController {
       type: 'request_fingerprint',
       requestId,
       targetMemberId: target.memberId,
+      ...(method === 'audio' ? { method } : {}),
       maxSeconds: DEFAULT_FINGERPRINT_WINDOW_SECONDS,
     })
     if (!this.getFingerprintContext(pending) || pending.timer === null) return
     if (!result.ok || !result.value.sent) {
       this.timelineRecheckPending = false
       this.clearFingerprintRequest()
-      this.reportFingerprintFailure(silent, '画面指纹请求发送失败，请稍后重试')
+      this.reportFingerprintFailure(silent, `${medium}指纹请求发送失败，请稍后重试`)
       this.error = result.ok ? result.value.error ?? '消息发送失败' : result.message
       this.notify()
     }
@@ -873,22 +929,40 @@ export class PeerSyncController {
     const { requestId, fromMemberId, maxSeconds } = msg
     const requester = this.members.find(member => member.memberId === fromMemberId && member.connected)
     if (!requester) return
+    const response = { type: 'fingerprint_response', requestId, toMemberId: fromMemberId } as const
+    if ((msg.method ?? 'frame-hash') !== this.matchMethod
+      || (msg.method === 'audio' && (!this.relaySupportsAudio || (requester.anchor && !requester.anchor.audioFingerprint)))) {
+      await this.transport.send({ ...response, ok: false, reason: 'method-unavailable' })
+      return
+    }
+    const revision = this.fingerprintRevision
     const requesterEpoch = requester.anchor?.mediaTimelineEpoch
     const epoch = this.session.peerPlaybackReading()?.mediaTimelineEpoch
     const isCurrent = () => {
       const peer = this.members.find(member => member.memberId === fromMemberId && member.connected)
-      return !this.leavingRoom && this.connectionState === 'connected'
+      return this.fingerprintRevision === revision && !this.leavingRoom && this.connectionState === 'connected'
         && this.roomCode === roomCode && this.memberId === memberId
         && this.session.peerPlaybackReading()?.mediaTimelineEpoch === epoch
         && Boolean(peer && (requesterEpoch === undefined || peer.anchor?.mediaTimelineEpoch === requesterEpoch))
+        && (msg.method !== 'audio' || !peer?.anchor || peer.anchor.audioFingerprint === true)
     }
-    const response = { type: 'fingerprint_response', requestId, toMemberId: fromMemberId } as const
     if (!isCurrent()) return
     if (!epoch) {
       await this.transport.send({ ...response, ok: false, reason: 'no-source' })
       return
     }
     const clampedSeconds = Math.max(5, Math.min(MAX_FINGERPRINT_WINDOW_SECONDS, maxSeconds))
+    if (msg.method === 'audio') {
+      try {
+        const payloadBase64 = this.session.peerAudioUnavailable() ? null : await this.exportAudioWindow(epoch, clampedSeconds, isCurrent)
+        if (isCurrent()) await this.transport.send(payloadBase64
+          ? { ...response, ok: true, mediaTimelineEpoch: epoch, encoding: 'audio-spectral-v1', payloadBase64 }
+          : { ...response, ok: false, reason: this.session.peerAudioUnavailable() ? 'unsupported-audio' : 'short-window' })
+      } catch {
+        if (isCurrent()) await this.transport.send({ ...response, ok: false, reason: 'encode-failed' })
+      }
+      return
+    }
     const nowPerf = this.perfNow()
     let cached = this.encodedWindowCache
     if (!cached || cached.epoch !== epoch || cached.maxSeconds !== clampedSeconds
@@ -929,13 +1003,28 @@ export class PeerSyncController {
     })
   }
 
+  private async exportAudioWindow(epoch: string, seconds: number, isCurrent: () => boolean): Promise<string | null> {
+    while (this.pendingAudioExport) {
+      const pending = this.pendingAudioExport
+      if (pending.epoch === epoch && pending.seconds === seconds) return pending.result
+      await pending.result.catch(() => null)
+      if (!isCurrent()) return null
+    }
+    const result = this.session.exportPeerAudioFingerprint(seconds).finally(() => {
+      if (this.pendingAudioExport?.result === result) this.pendingAudioExport = null
+    })
+    this.pendingAudioExport = { epoch, seconds, result }
+    return result
+  }
+
   private getFingerprintContext(pending: PendingFingerprintRequest) {
     if (this.pendingFingerprintRequest !== pending || this.leavingRoom || this.connectionState !== 'connected'
       || this.roomCode !== pending.roomCode || this.memberId !== pending.memberId) return null
     const reading = this.session.peerPlaybackReading()
     if (!reading || reading.mediaTimelineEpoch !== pending.localEpoch) return null
     const peer = this.members.find(m => m.memberId === pending.targetMemberId)
-    if (!peer?.connected || !peer.anchor?.calibrated || !peer.anchor.mapping
+    if (pending.method !== this.matchMethod || !peer?.connected || !peer.anchor?.calibrated || !peer.anchor.mapping
+      || (peer.anchor.audioFingerprint === true) !== (pending.method === 'audio')
       || peer.anchor.mediaTimelineEpoch !== pending.targetEpoch) return null
     return { reading, peerMapping: peer.anchor.mapping }
   }
@@ -950,13 +1039,16 @@ export class PeerSyncController {
     if (!pending) return
     if (pending.timer !== null) clearTimeout(pending.timer)
     this.pendingFingerprintRequest = null
-    if (this.statusText === FINGERPRINT_REQUEST_STATUS) this.statusText = null
+    if (this.statusText === FINGERPRINT_REQUEST_STATUS || this.statusText === AUDIO_REQUEST_STATUS) this.statusText = null
   }
 
   private reportFingerprintFailure(silent: boolean, message: string): void {
-    if (!silent) this.statusText = this.mapping ? '画面复核未通过，已保留当前对时基准' : message
+    const medium = this.matchMethod === 'audio' ? '音频' : '画面'
+    if (!silent || (this.matchMethod === 'audio' && !this.mapping)) {
+      this.statusText = this.mapping ? `${medium}复核未通过，已保留当前对时基准` : message
+    }
     else if (!this.mapping && this.statusText === TIMELINE_RECHECK_STATUS) {
-      this.statusText = '播源时间轴发生跳变，请重新进行画面对时或使用「打标对齐」'
+      this.statusText = `播源时间轴发生跳变，请重新进行${medium}对时或使用「打标对齐」`
     }
   }
 
@@ -976,28 +1068,50 @@ export class PeerSyncController {
     clearTimeout(pending.timer)
     pending.timer = null
 
+    const audio = pending.method === 'audio'
+    const medium = audio ? '音频' : '画面'
+    const content = audio ? '声音' : '画面'
     try {
       if (!msg.ok || !msg.encoding || !msg.payloadBase64) {
+        if (audio && msg.reason === 'unsupported-audio') {
+          const skipped = [...pending.skippedAudioMembers, pending.targetMemberId]
+          if (this.pickCalibrationTarget(skipped)) {
+            this.clearFingerprintRequest()
+            void this.requestPeerFingerprint(pending.silent, skipped)
+            return
+          }
+          this.statusText = '队友的参考流没有可用于好友匹配的带时间戳音轨，可切换至画面匹配。'
+          return
+        }
         this.reportFingerprintFailure(pending.silent, msg.reason === 'short-window'
-          ? '对方画面缓冲尚短，请多播几秒后重试或使用「打标对齐」'
-          : '对方暂无法提供画面指纹，可使用「打标对齐」')
+          ? `对方${medium}缓冲尚短，请多播几秒后重试或使用「打标对齐」`
+          : `对方暂无法提供${medium}指纹，可使用「打标对齐」`)
         return
       }
-
-      const remoteFrames = await decodePeerWindow(msg.encoding, msg.payloadBase64)
-      if (!this.getFingerprintContext(pending)) return
-      const matched = await this.session.matchPeerFingerprints(remoteFrames)
+      if ((msg.encoding === 'audio-spectral-v1') !== audio) {
+        this.reportFingerprintFailure(pending.silent, '队友返回了另一种指纹，请确认双方的匹配方式')
+        return
+      }
+      let pairs: { a: number; b: number }[] | null = null
+      if (audio) {
+        pairs = await this.session.matchPeerAudioFingerprint(msg.payloadBase64)
+      } else {
+        const remoteFrames = await decodePeerWindow(msg.encoding, msg.payloadBase64)
+        if (!this.getFingerprintContext(pending)) return
+        const matched = await this.session.matchPeerFingerprints(remoteFrames)
+        if (matched?.match.status === 'ok') pairs = matched.match.pairs ?? null
+      }
       const context = this.getFingerprintContext(pending)
       if (!context) return
       const { reading, peerMapping } = context
-      if (!matched || matched.match.status !== 'ok' || !matched.match.pairs || matched.match.pairs.length < 8) {
-        this.reportFingerprintFailure(pending.silent, '暂未找到共同画面，请多播一会儿重试或点击「打标对齐」')
+      if (!pairs || pairs.length < 8) {
+        this.reportFingerprintFailure(pending.silent, `暂未找到共同${content}，请多播一会儿重试或点击「打标对齐」`)
         return
       }
 
       const nextRev = (this.mapping?.mappingRevision ?? 0) + 1
       const candidate = composePeerMappingFromPairs(
-        matched.match.pairs,
+        pairs,
         pending.localEpoch,
         peerMapping,
         this.nowServerMs(),
@@ -1009,20 +1123,24 @@ export class PeerSyncController {
         const oldC = mediaTimeToContentTime(reading.mediaTime, this.mapping)
         const newC = mediaTimeToContentTime(reading.mediaTime, candidate)
         if (Math.abs(newC - oldC) >= PEER_DRIFT_RECHECK_THRESHOLD_SECONDS) {
+          if (audio && this.mapping.source === 'root') {
+            this.statusText = `队友的音频标定与本机相差 ${Math.abs(newC - oldC).toFixed(1)} 秒，本机保持房间基准`
+            return
+          }
           this.mapping = candidate
           this.statusText = `检测到播源漂移约 ${Math.abs(newC - oldC).toFixed(1)} 秒，已更新差值`
           await this.publishAnchorNow()
         } else if (!pending.silent) {
-          this.statusText = '画面复核一致'
+          this.statusText = `${medium}复核一致`
         }
       } else {
         this.mapping = candidate
-        this.statusText = '已通过共同画面完成对时标定'
+        this.statusText = `已通过共同${content}完成对时标定`
         await this.publishAnchorNow()
       }
     } catch {
       if (this.getFingerprintContext(pending)) {
-        this.reportFingerprintFailure(pending.silent, '画面指纹解析失败，请重试或使用「打标对齐」')
+        this.reportFingerprintFailure(pending.silent, `${medium}指纹解析失败，请重试或使用「打标对齐」`)
       }
     } finally {
       if (this.pendingFingerprintRequest === pending) {
@@ -1151,6 +1269,7 @@ export class PeerSyncController {
       forwardMarginSec: reading.forwardMarginSec,
       calibrated,
       referenceRole: reading.role,
+      ...(this.matchMethod === 'audio' && this.relaySupportsAudio ? { audioFingerprint: true } : {}),
       ...(calibrated && this.mapping ? {
         mapping: {
           originM: this.mapping.originM,
@@ -1334,6 +1453,8 @@ export class PeerSyncController {
       clock: this.clock.state(),
       calibrated: Boolean(this.mapping),
       matching: Boolean(this.pendingFingerprintRequest),
+      matchMethod: this.matchMethod,
+      relaySupportsAudio: this.relaySupportsAudio,
       statusText: this.statusText,
       error: this.error,
       summary,

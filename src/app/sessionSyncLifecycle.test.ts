@@ -49,6 +49,67 @@ async function harness(position = 100) {
 }
 
 describe('frame-matching synchronization lifecycle', () => {
+  it('keeps a verified audio mapping through a peer group seek and wait, then releases it on source change', async () => {
+    vi.useFakeTimers()
+    const { measureFrames } = await harness()
+    session.updateSettings({ recognitionMode: 'audio' })
+    session.setAutoSyncEnabled(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    const measurements = measureFrames.mock.calls.length
+    expect((await session.shiftPlaybackGroup(-4)).ok).toBe(true)
+    expect(session.flush().autoSync.tracking).toBe(true)
+    const wait = session.beginPeerSyncWait(0.5)
+    await vi.advanceTimersByTimeAsync(800)
+    expect(await wait).toBe(true)
+    expect(session.flush().autoSync.tracking).toBe(true)
+    expect(measureFrames.mock.calls).toHaveLength(measurements)
+    session.beginSourceChange('commentary')
+    expect(session.flush().autoSync.tracking).toBe(false)
+  })
+
+  it('releases audio tracking on a mode switch and keeps verified frame matches on the timer', async () => {
+    vi.useFakeTimers()
+    await harness()
+    session.updateSettings({ recognitionMode: 'audio' })
+    session.setAutoSyncInterval(15)
+    session.setAutoSyncEnabled(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    expect(session.flush().autoSync.tracking).toBe(true)
+
+    const picture = session.engine.element('official')
+    primeMediaElement(picture, { currentTime: picture.currentTime + 0.35 })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(picture.playbackRate).toBeLessThan(1)
+
+    session.updateSettings({ recognitionMode: 'frame-hash' })
+    expect(picture.playbackRate).toBe(1)
+    expect(session.flush().autoSync.tracking).toBe(false)
+    expect(session.flush().autoSync.lastResult).toBeNull()
+    expect((await session.syncNow()).phase).toBe('done')
+    expect(session.flush().autoSync.tracking).toBe(false)
+
+    const scheduled = vi.spyOn(session.autoSync, 'run')
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(scheduled).toHaveBeenCalledWith(expect.anything(), 'silent')
+    session.updateSettings({ recognitionMode: 'audio' })
+    expect(session.flush().autoSync.tracking).toBe(false)
+  })
+
+  it('keeps audio tracking locked beyond a 15 s frame scheduler interval', async () => {
+    vi.useFakeTimers()
+    await harness()
+    session.updateSettings({ recognitionMode: 'audio' })
+    session.setAutoSyncInterval(15)
+    session.setAutoSyncEnabled(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    expect(session.flush().autoSync.tracking).toBe(true)
+
+    const scheduled = vi.spyOn(session.autoSync, 'run')
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(scheduled).not.toHaveBeenCalled()
+    expect(session.flush().autoSync.tracking).toBe(true)
+  })
+
   it.each([false, true])('holds both playheads during manual seek and respects a later user pause: %s', async userPauses => {
     await harness()
     const original = session.engine.seek.bind(session.engine)

@@ -28,6 +28,7 @@ import { DanmakuRecords, type RecordsTab } from './records/DanmakuRecords'
 import { Segmented, Sheet, SideTabs, Switch } from './kit'
 import { PipSettings } from './pip/PipSettings'
 import { remember, useRemembered } from '../app/remembered'
+import { MatchMethodSelect } from './sync'
 import { FrameHashSettings } from './FrameHashSettings'
 import { isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { PlatformAccount } from './login/PlatformAccount'
@@ -501,6 +502,7 @@ function AlignPrefs(): React.ReactNode {
   const { settings } = useSessionSnapshot()
   return (
     <Group title="对齐">
+      <div className="field-stack"><span className="field-label">匹配方式</span><MatchMethodSelect /></div>
       <div className="field-stack">
         <span className="field-label">单击步长</span>
         <Segmented label="单击步长" value={settings.largeStepSeconds}

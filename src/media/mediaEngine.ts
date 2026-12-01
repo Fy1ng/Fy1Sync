@@ -19,6 +19,7 @@ import { AUTO_QUALITY, type QualityOption } from './quality'
 import { clampSeek, readTimebase, seekReached, SEEK_TOLERANCE_SECONDS } from './timebase'
 import type { PlaybackDiagnosticInput } from './playbackDiagnostics'
 import { errorDetails } from '../core/errorDetails'
+import { SourceAudioTap, type SourceAudioListener, type SourceAudioStatus } from './sourceAudio'
 
 export type RoleStatus = 'empty' | 'loading' | 'ready' | 'error'
 
@@ -169,6 +170,7 @@ function createElement(role: SourceRole): HTMLVideoElement {
 
 /** Runtime bits that are not part of the observable state. */
 interface RoleRuntime {
+  sourceAudio: SourceAudioTap
   observationRevision: number
   seekRevision: number
   continuity: number | null
@@ -216,6 +218,7 @@ export class MediaEngine {
     for (const role of SOURCE_ROLES) {
       const element = createElement(role)
       const runtime: RoleRuntime = {
+        sourceAudio: new SourceAudioTap(() => this.notify()),
         observationRevision: 0,
         seekRevision: 0,
         continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null,
@@ -390,8 +393,13 @@ export class MediaEngine {
 
     try {
       const attachment = await attachMedia(runtime.element, descriptor, {
+        onSourceAudioAppend: data => { if (current()) runtime.sourceAudio.append(data) },
+        onSourceAudioUnavailable: () => {
+          if (current() && runtime.sourceAudio.status !== 'unavailable') runtime.sourceAudio.reset('unavailable')
+        },
         onPlayingContinuity: cc => {
           if (!current()) return
+          runtime.sourceAudio.selectContinuity(cc)
           if (runtime.switchingLevel && runtime.element.readyState >= runtime.element.HAVE_FUTURE_DATA) {
             runtime.switchingLevel = false
             runtime.observationRevision++
@@ -477,6 +485,7 @@ export class MediaEngine {
         return
       }
       runtime.attachment = attachment
+      if (attachment.mode === 'native') runtime.sourceAudio.reset('unavailable')
       this.state[role] = { ...this.state[role], attachMode: attachment.mode }
       this.readElement(role)
     } catch (error) {
@@ -523,6 +532,7 @@ export class MediaEngine {
   private teardown(role: SourceRole): void {
     const runtime = this.runtime.get(role)
     if (!runtime) return
+    runtime.sourceAudio.reset()
     this.resolveSeek(role, false)
     runtime.playingFragment = null
     runtime.attachmentAbort?.abort()
@@ -550,6 +560,14 @@ export class MediaEngine {
       muted: this.state[role].muted,
     }
     this.notify()
+  }
+
+  subscribeSourceAudio(role: SourceRole, listener: SourceAudioListener): () => void {
+    return this.runtime.get(role)?.sourceAudio.subscribe(listener) ?? (() => {})
+  }
+
+  sourceAudioStatus(role: SourceRole): SourceAudioStatus {
+    return this.runtime.get(role)?.sourceAudio.status ?? 'unavailable'
   }
 
   snapshot(role: SourceRole): MediaSnapshot | null {
@@ -794,6 +812,7 @@ export class MediaEngine {
     for (const role of SOURCE_ROLES) {
       const runtime = this.runtime.get(role)
       if (!runtime) continue
+      runtime.sourceAudio.reset('unavailable')
       this.resolveSeek(role, false)
       runtime.element.playbackRate = 1
       runtime.attachmentAbort?.abort()

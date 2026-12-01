@@ -1,4 +1,5 @@
 import { systemProxyMode } from './systemProxy'
+import { DEBUG_BUILD } from '../src/core/buildMode'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
 import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
@@ -327,6 +328,7 @@ async function start(): Promise<void> {
   let startWindow: BrowserWindow | null = null
   let playerWindow: BrowserWindow | null = null
   let pipWindow: BrowserWindow | null = null
+  let audioMonitor: BrowserWindow | null = null
   let workspace!: WindowWorkspace
   const windowDocumentGenerations = new Map<number, number>()
   const navigatingWindows = new Set<number>()
@@ -1096,7 +1098,8 @@ async function start(): Promise<void> {
       else if (url.pathname.startsWith('/team-logo/')) response = teamLogoResponse(request, userDataDir, bundledLogoDir)
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
       else if (url.pathname === '/bilibili-emote') response = offlineE2e ? new Response(null, { status: 404 }) : await bilibiliEmoteResponse(request)
-      else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/'].includes(url.pathname)) {
+      else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/'].includes(url.pathname)
+        || (DEBUG_BUILD && url.pathname === '/audio-monitor')) {
         response = await serveStatic(new Request(APP_URL, { method: request.method }), { root: clientDir })
       }
       else response = await serveStatic(request, { root: clientDir })
@@ -1187,6 +1190,31 @@ async function start(): Promise<void> {
     },
   }
   handlers = installIpcHandlers(ipcMain, null, scopedService, {
+    openAudioMonitor: DEBUG_BUILD ? async () => {
+      if (audioMonitor && !audioMonitor.isDestroyed()) {
+        if (!hiddenTestWindows) { if (audioMonitor.isMinimized()) audioMonitor.restore(); audioMonitor.focus() }
+        return
+      }
+      const monitor = new BrowserWindow({ show: false, width: 780, height: 820, minWidth: 470, minHeight: 420,
+        title: formatWindowTitle('main', windowTitleTag) + ' - 音频匹配监视器', backgroundColor: '#0d0d0f', icon: join(__dirname, 'icon.png'),
+        skipTaskbar: hiddenTestWindows, focusable: !hiddenTestWindows,
+        webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
+          offscreen: hiddenTestWindows } })
+      audioMonitor = monitor
+      monitor.removeMenu()
+      if (windowTitleTag) monitor.on('page-title-updated', event => event.preventDefault())
+      monitor.on('closed', () => { if (audioMonitor === monitor) audioMonitor = null })
+      const monitorUrl = APP_URL + 'audio-monitor'
+      installExternalNavigation(monitor.webContents, async () => {}, url => url === monitorUrl)
+      monitor.webContents.on('will-attach-webview', event => event.preventDefault())
+      try {
+        await monitor.loadURL(monitorUrl)
+        if (!hiddenTestWindows && !monitor.isDestroyed()) monitor.show()
+      } catch (error) {
+        if (!monitor.isDestroyed()) monitor.destroy()
+        throw error
+      }
+    } : undefined,
     windowForContents: sender => BrowserWindow.fromWebContents(sender),
     onWindowReleased: id => { backend?.watch.releaseSender(id); platformRooms?.releaseSender(id) },
     onMainRoomChanged: room => platformRooms?.select(room),
@@ -1329,7 +1357,10 @@ async function start(): Promise<void> {
       unregisterIpc()
       for (const eventName of runtimeEvents) emitter.removeListener(eventName, refreshRuntime)
       if (isStart && startWindow === created) startWindow = null
-      if (!isStart && playerWindow === created) playerWindow = null
+      if (!isStart && playerWindow === created) {
+        playerWindow = null
+        if (DEBUG_BUILD && audioMonitor && !audioMonitor.isDestroyed()) audioMonitor.destroy()
+      }
       refreshRuntime()
     })
     return {

@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DesktopService } from '../server/api'
 import { installIpcHandlers, type IpcHandlerOptions } from './ipc'
 
+vi.mock('../src/core/buildMode', () => ({ DEBUG_BUILD: true }))
+
 function windowFixture(id: number) {
   const contents = Object.assign(new EventEmitter(), {
     id, mainFrame: { url: 'app://app/' }, isDestroyed: () => false, send: vi.fn(),
@@ -41,6 +43,22 @@ function fixture(options: IpcHandlerOptions = {}) {
 }
 
 describe('window IPC sender ownership', () => {
+  it('opens the read-only audio monitor only for a registered player window with no arguments', async () => {
+    const openAudioMonitor = vi.fn(async () => {})
+    const f = fixture({ openAudioMonitor, allowMethod: () => true })
+    const player = windowFixture(3).contents
+    const start = windowFixture(4).contents
+    f.installed.registerWindow(player, { role: 'player' })
+    f.installed.registerWindow(start, { role: 'start' })
+    f.installed.registerWindow(f.pip.contents)
+    expect(await f.call(start, 'openAudioMonitor')).toMatchObject({ code: 'forbidden' })
+    expect(await f.call(f.pip.contents, 'openAudioMonitor')).toMatchObject({ code: 'forbidden' })
+    expect(await f.call(f.main.contents, 'openAudioMonitor', {})).toMatchObject({ code: 'invalid-arguments' })
+    expect(await f.call(player, 'openAudioMonitor')).toEqual({ ok: true, value: null })
+    expect(openAudioMonitor).toHaveBeenCalledOnce()
+    expect(f.invoke).not.toHaveBeenCalled()
+  })
+
   it('resolves the exact sender and handles state without forwarding to the account service', async () => {
     const f = fixture()
     expect(await f.call(f.main.contents, 'getWindowState')).toEqual({

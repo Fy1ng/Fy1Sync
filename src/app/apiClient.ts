@@ -196,6 +196,7 @@ export class ApiClient {
 
   // The page-drawn title bar's window controls; each acts on the window that asks.
   getWindowState() { return this.request('getWindowState', undefined) }
+  openAudioMonitor() { return this.request('openAudioMonitor', undefined) }
   windowControl(action: DesktopMethods['windowControl']['args']['action']) { return this.request('windowControl', { action }) }
   subscribeWindowState(listener: (state: WindowState) => void): () => void {
     try { return this.bridge().subscribeWindowState?.(listener) ?? (() => {}) } catch { return () => {} }

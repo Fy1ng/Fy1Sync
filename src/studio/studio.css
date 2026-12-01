@@ -1566,6 +1566,13 @@ body,
   width: 300px;
 }
 
+.studio .align-menu > .seg:first-child { width: 100% }
+.studio .align-menu > .seg:first-child label { flex: 1; text-align: center }
+.studio .align-status { display: grid; gap: 3px }
+.studio .align-status strong { font-size: 13px; font-weight: 600; color: var(--chalk) }
+.studio .align-status p { margin: 0; font-size: 12px; color: var(--ash) }
+.studio .align-status[data-tracking] strong { color: var(--lock) }
+
 /* Peer synchronization dock pill & popover */
 .studio .peer-sync {
   position: relative;

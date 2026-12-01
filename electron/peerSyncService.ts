@@ -22,6 +22,7 @@ export interface PeerSyncTransportStatus {
   state: PeerSyncConnectionState
   endpoint: string
   protocolVersion: number
+  audioFingerprint?: true
   error: string | null
 }
 
@@ -48,6 +49,7 @@ export class PeerSyncService {
 
   private socket: PeerSyncSocketLike | null = null
   private state: PeerSyncConnectionState = 'disconnected'
+  private relaySupportsAudio = false
   private error: string | null = null
   private handshakePromise: Promise<PeerSyncTransportStatus> | null = null
   private settleHandshake: ((status: PeerSyncTransportStatus) => void) | null = null
@@ -71,6 +73,7 @@ export class PeerSyncService {
       state: this.state,
       endpoint: this.endpoint,
       protocolVersion: SYNC_PROTOCOL_VERSION,
+      ...(this.relaySupportsAudio ? { audioFingerprint: true } : {}),
       error: this.error,
     }
   }
@@ -81,6 +84,7 @@ export class PeerSyncService {
     if (this.handshakePromise) return this.handshakePromise
 
     this.intentionalDisconnect = false
+    this.relaySupportsAudio = false
     this.closeSocketSilent()
     this.setStatus('connecting', null)
 
@@ -136,6 +140,7 @@ export class PeerSyncService {
         if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') return
 
         if (parsed.type === 'welcome') {
+          this.relaySupportsAudio = parsed.audioFingerprint === true
           this.setStatus('connected', null)
           this.emit({ kind: 'message', message: parsed })
           finish()

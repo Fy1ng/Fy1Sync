@@ -27,6 +27,7 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   sendPlatformMessage: { args: import('../src/core/bilibiliMessage').PlatformMessageInput; result: import('../src/core/bilibiliMessage').PlatformMessageOutcome }
   windowControl: { args: { action: 'minimize' | 'toggle-maximize' | 'close' }; result: WindowState }
   getWindowState: { args: undefined; result: WindowState }
+  openAudioMonitor: { args: undefined; result: null }
   listDouyuAccounts: { args: undefined; result: DouyuAccountsSnapshot }
   addDouyuAccount: { args: undefined; result: DouyuAccountsSnapshot }
   loginDouyuAccount: { args: { id: string }; result: DouyuAccountsSnapshot }

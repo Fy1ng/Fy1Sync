@@ -22,7 +22,7 @@ export const SETTINGS_KEY = 'stream-sync.settings.v1'
 
 export type CameraUpscaleTier = 'off' | 'performance' | 'quality'
 /** Previous saved mode values are normalized to frame-hash when settings are loaded. */
-export type RecognitionMode = 'frame-hash'
+export type RecognitionMode = 'frame-hash' | 'audio'
 
 export interface DanmakuSettings {
   enabled: boolean
@@ -209,7 +209,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     // The sync design fixes the interval choices at 15/30/60 s.
     autoSyncIntervalSeconds: clamp(stored.autoSyncIntervalSeconds, 10, 600, 30),
     savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),
-    recognitionMode: 'frame-hash',
+    recognitionMode: stored.recognitionMode === 'audio' ? 'audio' : 'frame-hash',
     frameHashRegions: {
       official: normalizeBasicClockRoi(stored.frameHashRegions?.official) ?? { x: 0, y: 0, w: 1, h: 1 },
       commentary: normalizeBasicClockRoi(stored.frameHashRegions?.commentary) ?? { x: 0, y: 0, w: 1, h: 1 },

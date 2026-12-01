@@ -1,16 +1,12 @@
 import { FrameGrabber, FULL_FRAME_ROI, startFrameLoop } from '../recognition/frameGrabber'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import type { FrameHashConfig, HashRequest, HashResponse } from './frameHashProtocol'
+import type { MatchMeasurement, MatchRequest, MatchSampler } from './matchSampler'
 import type { HashFrame, HashMatch } from './frameHashCore.mjs'
-import type { OffsetEstimate } from '../core/offsetEstimator'
 import { isContinuousPlaybackPosition } from './peerSyncModel'
 
-export interface FrameMeasurement {
-  estimate?: OffsetEstimate; message?: string; samples: Record<SourceRole, number>
-}
-export interface FrameMeasureRequest {
-  windowMs: number; appliedOffsetSeconds: number; fresh: boolean; signal: { readonly aborted: boolean }
-}
+export type { MatchMeasurement as FrameMeasurement, MatchRequest as FrameMeasureRequest } from './matchSampler'
+
 interface Anchor { media: number; wall: number; rate: number }
 interface CaptureRevision {
   sourceGeneration: number
@@ -58,7 +54,7 @@ function describeRejection(reason: string | undefined, historySpan: Record<Sourc
  * on-demand cross-peer fingerprint export/matching without contending for the
  * per-video `FrameGrabber` readback slot.
  */
-export class FrameHashSampler {
+export class FrameHashSampler implements MatchSampler {
   private worker: Worker | null = null
   private readonly grabbers: Record<SourceRole, FrameGrabber> = {
     official: new FrameGrabber(() => performance.now()), commentary: new FrameGrabber(() => performance.now()),
@@ -261,7 +257,7 @@ export class FrameHashSampler {
       ? { match: response.match, localSpan: response.localSpan } : null
   }
 
-  async measure(request: FrameMeasureRequest): Promise<FrameMeasurement> {
+  async measure(request: MatchRequest): Promise<MatchMeasurement> {
     this.active = true
     const started = performance.now()
     const epochs = SOURCE_ROLES.map(role => this.captureEpochs(role).shortEpoch)

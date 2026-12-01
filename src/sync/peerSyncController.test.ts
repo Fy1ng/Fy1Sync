@@ -205,6 +205,7 @@ afterEach(() => {
   while (cleanup.length) cleanup.pop()!()
   vi.useRealTimers()
   vi.restoreAllMocks()
+  localStorage.removeItem('fy1sync.peerSync.matchMethod.v1')
 })
 
 function deferred<T>() {
@@ -213,7 +214,7 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-async function startFingerprintCalibration() {
+async function startFingerprintCalibration(audio = false) {
   const engine = new MediaEngine()
   const session = new Session({ engine, storage: memoryStorage() })
   cleanup.push(() => session.dispose())
@@ -228,6 +229,7 @@ async function startFingerprintCalibration() {
     mediaTimelineEpoch: 'official:1:0', mediaTime: 100, srvWallMs: 1_000_000, rate: 1, playing: true,
     backMarginSec: 100, forwardMarginSec: 5, calibrated: true, referenceRole: 'official' as const,
     mapping: { originM: 0, originC: 0, slope: 1, mappingRevision: 1 },
+    ...(audio ? { audioFingerprint: true as const } : {}),
   }
   const roomJoined = {
     type: 'room_joined' as const, roomCode, hostId: 'host', memberId: 'guest', reconnectToken: 'guest-token', roomRevision: 1,
@@ -240,10 +242,16 @@ async function startFingerprintCalibration() {
   const emit = (message: ServerToClientMessage) => {
     for (const listener of listeners) listener({ topic: 'peer-sync', data: { kind: 'message', message } })
   }
+  const emitConnection = (state: 'connected' | 'disconnected', audioSupport = false) => {
+    const status = { state, protocolVersion: SYNC_PROTOCOL_VERSION, endpoint: 'ws://127.0.0.1:5082/v1/sync', error: null,
+      ...(audioSupport ? { audioFingerprint: true as const } : {}) }
+    for (const listener of listeners) listener({ topic: 'peer-sync', data: { kind: 'status', status } })
+  }
   const transport: PeerSyncApiTransport = {
     connect: async () => ({
       ok: true,
-      value: { state: 'connected', endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: SYNC_PROTOCOL_VERSION, error: null },
+      value: { state: 'connected', endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: SYNC_PROTOCOL_VERSION, error: null,
+        ...(audio ? { audioFingerprint: true as const } : {}) },
     }),
     send: async msg => {
       sent.push(msg)
@@ -256,6 +264,10 @@ async function startFingerprintCalibration() {
   }
   const controller = new PeerSyncController(session, { transport, perfNow: () => 1_000 })
   cleanup.push(() => controller.dispose())
+  if (audio) {
+    vi.spyOn(session, 'peerAudioUnavailable').mockReturnValue(false)
+    controller.setMatchMethod('audio')
+  }
   await controller.joinRoom(roomCode, '本端')
   const request = sent.find(msg => msg.type === 'request_fingerprint')
   expect(request?.targetMemberId).toBe('host')
@@ -272,10 +284,135 @@ async function startFingerprintCalibration() {
     type: 'anchor_patch', roomCode, memberId: 'host', roomRevision: 2,
     anchor: { ...peerAnchor, mediaTimelineEpoch: 'official:2:0' },
   })
-  return { session, engine, controller, sent, emit, response, result, expirePeerEpoch, roomJoined }
+  return { session, engine, controller, sent, emit, emitConnection, response, result, expirePeerEpoch, roomJoined }
 }
 
 describe('PeerSyncController fingerprint calibration', () => {
+  it('calibrates from spectral fingerprints, revokes pending audio exports on opt-out and rejects mixed methods', async () => {
+    const { session, controller, sent, emit, response, result } = await startFingerprintCalibration(true)
+    expect(sent.find(msg => msg.type === 'request_fingerprint')).toMatchObject({ method: 'audio' })
+    expect(sent.findLast(msg => msg.type === 'anchor_update')?.anchor.audioFingerprint).toBe(true)
+    const match = vi.spyOn(session, 'matchPeerAudioFingerprint').mockResolvedValue(result.match.pairs)
+    const visual = vi.spyOn(session, 'matchPeerFingerprints')
+    emit({ ...response, encoding: 'audio-spectral-v1', payloadBase64: 'YXVkaW8=' })
+    await vi.waitFor(() => expect(controller.snapshot.calibrated).toBe(true))
+    expect(match).toHaveBeenCalledWith('YXVkaW8=')
+    expect(visual).not.toHaveBeenCalled()
+    expect(controller.snapshot.statusText).toContain('共同声音')
+    expect(sent.findLast(msg => msg.type === 'anchor_update')?.anchor.mapping).toMatchObject({ originM: 114.5, originC: 94.5 })
+
+    const exporting = deferred<string | null>()
+    const share = vi.spyOn(session, 'exportPeerAudioFingerprint').mockReturnValue(exporting.promise)
+    const request = { type: 'fingerprint_request' as const, roomCode: '234567', requestId: 'sharing', fromMemberId: 'host',
+      maxSeconds: 40, method: 'audio' as const }
+    emit(request)
+    expect(share).toHaveBeenCalledWith(40)
+    controller.setMatchMethod('frame-hash')
+    exporting.resolve('YXVkaW8=')
+    await exporting.promise
+    expect(sent.some(msg => msg.type === 'fingerprint_response' && msg.ok && msg.requestId === 'sharing')).toBe(false)
+    emit({ ...request, requestId: 'after-opt-out' })
+    expect(share).toHaveBeenCalledTimes(1)
+    expect(sent.findLast(msg => msg.type === 'fingerprint_response')).toMatchObject({ ok: false, reason: 'method-unavailable' })
+  })
+
+  it('never sends audio through a legacy relay and can return to visual calibration', async () => {
+    const { controller, sent } = await startFingerprintCalibration()
+    controller.setMatchMethod('audio')
+    await controller.recheckFingerprint()
+    expect(controller.snapshot.relaySupportsAudio).toBe(false)
+    expect(sent.some(msg => msg.type === 'request_fingerprint' && msg.method === 'audio')).toBe(false)
+    controller.setMatchMethod('frame-hash')
+    expect(sent.filter(msg => msg.type === 'request_fingerprint')).toHaveLength(2)
+  })
+
+  it('encodes a concurrent audio window once for two members, then serves a different window', async () => {
+    const { session, emit, sent } = await startFingerprintCalibration(true)
+    const first = deferred<string | null>()
+    const encode = vi.spyOn(session, 'exportPeerAudioFingerprint').mockReturnValueOnce(first.promise).mockResolvedValueOnce('Qg==')
+    const request = { type: 'fingerprint_request' as const, method: 'audio' as const, maxSeconds: 60, fromMemberId: 'host', requestId: 'host-60' }
+    emit(request)
+    emit({ ...request, fromMemberId: 'other', requestId: 'other-30', maxSeconds: 30 })
+    emit({ ...request, fromMemberId: 'other', requestId: 'other-60' })
+    expect(encode.mock.calls).toEqual([[60]])
+    first.resolve('QQ==')
+    await vi.waitFor(() => expect(sent.filter(msg => msg.type === 'fingerprint_response')).toHaveLength(3))
+    expect(encode.mock.calls).toEqual([[60], [30]])
+    for (const [requestId, toMemberId, payloadBase64] of [['host-60', 'host', 'QQ=='], ['other-60', 'other', 'QQ=='], ['other-30', 'other', 'Qg==']]) {
+      expect(sent).toContainEqual(expect.objectContaining({ type: 'fingerprint_response', ok: true, requestId, toMemberId, payloadBase64 }))
+    }
+  })
+
+  it('drops only the response for the member who switched away from audio during a shared export', async () => {
+    const { session, emit, sent, roomJoined } = await startFingerprintCalibration(true)
+    const first = deferred<string | null>()
+    vi.spyOn(session, 'exportPeerAudioFingerprint').mockReturnValue(first.promise)
+    const request = { type: 'fingerprint_request' as const, method: 'audio' as const, maxSeconds: 60, fromMemberId: 'host', requestId: 'first' }
+    emit(request)
+    emit({ ...request, fromMemberId: 'other', requestId: 'second' })
+    const anchor = { ...roomJoined.members[0]!.anchor!, audioFingerprint: undefined }
+    emit({ type: 'anchor_patch', roomCode: roomJoined.roomCode, memberId: 'host', roomRevision: 2, anchor })
+    first.resolve('QQ==')
+    await vi.waitFor(() => expect(sent).toContainEqual(expect.objectContaining({ type: 'fingerprint_response', ok: true, requestId: 'second' })))
+    expect(sent.some(msg => msg.type === 'fingerprint_response' && msg.requestId === 'first')).toBe(false)
+  })
+
+  it('drops an in-flight audio response after reconnecting to a relay without audio support', async () => {
+    const { session, emit, emitConnection, sent, roomJoined } = await startFingerprintCalibration(true)
+    const first = deferred<string | null>()
+    vi.spyOn(session, 'exportPeerAudioFingerprint').mockReturnValue(first.promise)
+    emit({ type: 'fingerprint_request', method: 'audio', maxSeconds: 60, fromMemberId: 'host', requestId: 'old-connection' })
+    emitConnection('disconnected')
+    emitConnection('connected')
+    emit(roomJoined)
+    first.resolve('QQ==')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(sent.some(msg => msg.type === 'fingerprint_response' && msg.requestId === 'old-connection')).toBe(false)
+  })
+
+  it('identifies an unsupported reference track without requesting or exporting a fingerprint', async () => {
+    const { session, controller, emit, sent, response, roomJoined } = await startFingerprintCalibration(true)
+    emit({ type: 'room_state', roomCode: roomJoined.roomCode, roomRevision: 2, hostId: 'host',
+      members: roomJoined.members.filter(m => m.memberId !== 'other') })
+    emit({ ...response, ok: false, reason: 'unsupported-audio' })
+    expect(controller.snapshot.statusText).toContain('队友的参考流没有')
+    vi.mocked(session.peerAudioUnavailable).mockReturnValue(true)
+    const share = vi.spyOn(session, 'exportPeerAudioFingerprint')
+    emit({ type: 'fingerprint_request', method: 'audio', fromMemberId: 'host', maxSeconds: 60, requestId: 'unsupported' })
+    expect(share).not.toHaveBeenCalled()
+    expect(sent.findLast(msg => msg.type === 'fingerprint_response')).toMatchObject({ ok: false, reason: 'unsupported-audio' })
+    await controller.recheckFingerprint()
+    expect(sent.filter(msg => msg.type === 'request_fingerprint')).toHaveLength(1)
+  })
+
+  it('can calibrate against another member when the host has no supported audio track', async () => {
+    const { session, controller, emit, sent, response, result } = await startFingerprintCalibration(true)
+    emit({ ...response, ok: false, reason: 'unsupported-audio' })
+    const alternative = sent.findLast(msg => msg.type === 'request_fingerprint')!
+    expect(alternative).toMatchObject({ targetMemberId: 'other', method: 'audio' })
+    vi.spyOn(session, 'matchPeerAudioFingerprint').mockResolvedValue(result.match.pairs)
+    emit({ ...response, fromMemberId: 'other', requestId: alternative.requestId, encoding: 'audio-spectral-v1' })
+    await vi.waitFor(() => expect(controller.snapshot.calibrated).toBe(true))
+  })
+
+  it('keeps the room root when an explicit audio recheck disagrees with a calibrated member', async () => {
+    const { session, controller, emit, sent, response, result, roomJoined } = await startFingerprintCalibration(true)
+    emit({ type: 'error', code: 'room-not-found', message: 'expired' })
+    const self = roomJoined.members.find(m => m.memberId === 'guest')!
+    emit({ ...roomJoined, hostId: 'guest', members: [self] })
+    expect(controller.snapshot).toMatchObject({ calibrated: true, isHost: true })
+    emit({ type: 'room_state', roomCode: roomJoined.roomCode, roomRevision: 2, hostId: 'guest', members: roomJoined.members })
+    const initialAnchor = sent.findLast(msg => msg.type === 'anchor_update')!.anchor.mapping
+    expect(initialAnchor).toEqual({ originM: 0, originC: 0, slope: 1, mappingRevision: 1 })
+    await controller.recheckFingerprint()
+    const recheck = sent.findLast(msg => msg.type === 'request_fingerprint')!
+    vi.spyOn(session, 'matchPeerAudioFingerprint').mockResolvedValue(result.match.pairs)
+    emit({ ...response, requestId: recheck.requestId, encoding: 'audio-spectral-v1' })
+    await vi.waitFor(() => expect(controller.snapshot.statusText).toContain('本机保持房间基准'))
+    await controller.publishAnchorNow()
+    expect(sent.findLast(msg => msg.type === 'anchor_update')!.anchor.mapping).toEqual(initialAnchor)
+  })
+
   it('ignores a response from another member, room or source and accepts the matching response', async () => {
     const { session, controller, emit, response, result } = await startFingerprintCalibration()
     const decode = vi.spyOn(peerFingerprintCodec, 'decodePeerWindow').mockResolvedValueOnce([])

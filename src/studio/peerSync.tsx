@@ -9,9 +9,10 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Session } from '../app/session'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
-import { loadSavedNickname, PeerSyncController, type PeerSyncControllerSnapshot } from '../sync/peerSyncController'
+import { loadPeerMatchMethod, loadSavedNickname, PeerSyncController, type PeerSyncControllerSnapshot } from '../sync/peerSyncController'
+import type { PeerMatchMethod } from '../../sync-relay/protocol'
 import type { MemberSyncEvaluation } from '../sync/peerSyncModel'
-import { Icon, Popover, Switch, usePopover } from './kit'
+import { Icon, Popover, Segmented, Switch, usePopover } from './kit'
 
 function createInitialPeerSyncSnapshot(session: Session): PeerSyncControllerSnapshot {
   const media = session.snapshot.media
@@ -27,6 +28,8 @@ function createInitialPeerSyncSnapshot(session: Session): PeerSyncControllerSnap
     clock: { calibrated: false, offsetMs: 0, bestRttMs: null, sampleCount: 0, lastCalibratedAt: null },
     calibrated: false,
     matching: false,
+    matchMethod: loadPeerMatchMethod(),
+    relaySupportsAudio: false,
     statusText: null,
     error: null,
     summary: {
@@ -151,6 +154,19 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
     await controller.joinRoom(codeDraft, nickDraft)
   }
 
+  const audio = state.matchMethod === 'audio'
+  const unsupported = audio && state.inRoom && state.connectionState === 'connected' && !state.relaySupportsAudio
+  const unsupportedSource = audio && state.inRoom && session.peerAudioUnavailable()
+  const matchMethodControl = <>
+    <Segmented<PeerMatchMethod> label="好友匹配方式" value={state.matchMethod}
+      options={[{ value: 'frame-hash', label: '画面匹配' }, { value: 'audio', label: '音频匹配' }]}
+      disabled={!controller} onChange={method => controller?.setMatchMethod(method)} />
+    {audio && <p className="menu-meta">{unsupported
+      ? '当前对时服务器尚未支持音频匹配，可切换至画面匹配。'
+      : unsupportedSource ? '本机参考流没有可用于好友匹配的带时间戳音轨，可切换至画面匹配。'
+        : '双方选择音频匹配后，通过房间交换参考流的频谱指纹。'}</p>}
+  </>
+
   return (
     <div className="peer-sync">
       <button
@@ -181,6 +197,8 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                 onChange={event => { setNickDraft(event.target.value); controller?.setNickname(event.target.value) }}
               />
             </label>
+
+            {matchMethodControl}
 
             <button
               type="button"
@@ -333,14 +351,15 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
 
             <div className="menu-rule" />
 
+            {matchMethodControl}
             <div className="peer-sync-tools">
               <button
                 type="button"
                 className="btn-quiet small"
-                disabled={!state.localHasSource || state.matching}
+                disabled={!state.localHasSource || state.matching || unsupported || unsupportedSource}
                 onClick={() => void controller?.recheckFingerprint()}
               >
-                {state.matching ? '匹配画面中…' : '画面复核'}
+                {audio ? (state.matching ? '匹配声音中…' : '音频复核') : (state.matching ? '匹配画面中…' : '画面复核')}
               </button>
               <button
                 type="button"
