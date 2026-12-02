@@ -31,6 +31,7 @@ export interface PlatformLoginStatus extends LoginResult {
 export interface TemporaryCookieControls {
   invalidate(): void
   sync(): { hadAuth: boolean; hasAuth: boolean; stale?: boolean }
+  reset?(): void
   /** Snapshot the current temporary cookie copy before an optional secondary extraction. */
   checkpoint?(): (options?: { keep?: boolean; allowAuthLoss?: boolean }) => void
   /** Aborts when the owning account logs out, switches, or disposes while holding the cookie lock. */
@@ -782,21 +783,73 @@ export class CookieStore {
     }
 
     let revision = this.revisions.youtube
+    const cleanupRetryMs = [25, 50, 100, 200, 400] as const
+    const transientRmCodes = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'])
     let directory: string | undefined
     let temporary: string | undefined
     let loaded: Awaited<ReturnType<CookieStore['read']>>
     let invalidated = false
     let syncedOutcome: { hadAuth: boolean; hasAuth: boolean; stale?: boolean } | undefined
     let pendingRetry: { cookies: BrowserCookie[]; identity?: BrowserAccountIdentity; loginSource?: LoginSource; expectedRevision: number } | undefined
-    const cleanup = () => {
+    const cleanupSync = () => {
+      if (!directory) return
+      try {
+        if (!fs.existsSync(directory)) { directory = undefined; return }
+        containedPath(this.root, directory)
+        assertRegularPath(directory, true)
+        fs.rmSync(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 })
+        directory = undefined
+      } catch { /* Never log or mask exit errors. */ }
+    }
+    // A normal app exit also removes a copy held by an interrupted extraction or persistent AV lock.
+    const onExit = () => { cleanupSync() }
+    const cleanupAsync = async () => {
       if (!directory) return
       const target = directory
-      directory = undefined
+      for (let attempt = 0; ; attempt++) {
+        try {
+          if (!fs.existsSync(target)) { directory = undefined; return }
+          containedPath(this.root, target)
+          assertRegularPath(target, true)
+          await fs.promises.rm(target, { recursive: true, force: true })
+          directory = undefined
+          return
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code
+          const delay = cleanupRetryMs[attempt]
+          if (delay !== undefined && code !== undefined && transientRmCodes.has(code)) {
+            await new Promise<void>(resolve => setTimeout(resolve, delay))
+            continue
+          }
+          // Transient Windows handle locks must never overwrite the callback's outcome or leak paths.
+          if (directory && fs.existsSync(directory)) process.once('exit', onExit)
+          return
+        }
+      }
+    }
+    const resetTemporary = () => {
+      if (!temporary || !directory || !loaded || invalidated) return
+      let replacement: string | undefined
+      let descriptor: number | undefined
       try {
-        containedPath(this.root, target)
-        assertRegularPath(target, true)
-        fs.rmSync(target, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 })
-      } catch { /* Best-effort cleanup must never mask extraction results or leak paths. */ }
+        containedPath(this.root, directory)
+        assertRegularPath(directory, true)
+        containedPath(this.root, temporary)
+        replacement = containedPath(this.root, path.join(directory, `cookies-${randomUUID()}.tmp`))
+        descriptor = fs.openSync(replacement, 'wx', 0o600)
+        assertRegularPath(replacement, false)
+        fs.writeFileSync(descriptor, loaded.text, 'utf8')
+        fs.fsyncSync(descriptor)
+        fs.closeSync(descriptor)
+        descriptor = undefined
+        fs.renameSync(replacement, temporary)
+        replacement = undefined
+        syncedOutcome = undefined
+      } catch { /* Best-effort rebuild after killed child; never leak paths. */ }
+      finally {
+        if (descriptor !== undefined) { try { fs.closeSync(descriptor) } catch { /* Ignore close errors. */ } }
+        if (replacement !== undefined) { try { fs.rmSync(replacement, { force: true }) } catch { /* Ignore temp cleanup errors. */ } }
+      }
     }
     const syncTemporary = (): { hadAuth: boolean; hasAuth: boolean; stale?: boolean } => {
       if (syncedOutcome) return syncedOutcome
@@ -901,8 +954,6 @@ export class CookieStore {
         syncedOutcome = undefined
       }
     }
-    // A normal app exit also removes a copy held by an interrupted extraction.
-    const onExit = () => { try { cleanup() } catch { /* Never log cookie-related errors. */ } }
     try {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
       if (!current()) throw storageFailure()
@@ -941,6 +992,7 @@ export class CookieStore {
       const controls: TemporaryCookieControls = {
         invalidate: () => { invalidated = true; syncedOutcome = undefined },
         sync: syncTemporary,
+        reset: resetTemporary,
         checkpoint,
       }
       return await callback(temporary, controls)
@@ -952,7 +1004,7 @@ export class CookieStore {
           await this.writeAsync('youtube', pendingRetry.cookies, undefined, current, pendingRetry.identity, pendingRetry.loginSource)
         } catch { /* Never mask extraction results on transient storage errors. */ }
       }
-      try { cleanup() } finally { releaseLock() }
+      try { await cleanupAsync() } finally { releaseLock() }
     }
   }
 

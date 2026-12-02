@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { Agent as HttpAgent, createServer, request, type RequestListener, type Server } from 'node:http'
+import { Agent as HttpAgent, createServer, request, Server, type RequestListener } from 'node:http'
 import { connect } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -407,6 +407,28 @@ describe('FFmpeg controlled media gateway', () => {
     expect(response.body).toBe('recovered-segment')
     expect(calls).toBe(3)
     expect(input.readFailure()).toBeUndefined()
+  })
+
+  it('retains a runtime server error listener after startup and clears failed startup state for retry', async () => {
+    const media = gateway(async () => new Response('ok'))
+    const originalListen = Server.prototype.listen
+    let failOnce = true
+    const listenSpy = vi.spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server, ...args: unknown[]) {
+      if (failOnce) {
+        failOnce = false
+        queueMicrotask(() => this.emit('error', Object.assign(new Error('EADDRINUSE'), { code: 'EADDRINUSE' })))
+        return this
+      }
+      return (originalListen as (...a: unknown[]) => Server).apply(this, args)
+    })
+    try {
+      await expect(media.register('https://fixture.invalid/a.ts', undefined, context())).rejects.toThrow('无法启动本地媒体转发服务')
+      const input = await media.register('https://fixture.invalid/a.ts', undefined, context())
+      expect((await local(input.url)).body).toBe('ok')
+      // Emit a runtime server error: must be absorbed rather than throwing uncaught.
+      const listener = await (media as unknown as { starting: Promise<{ server: Server }> }).starting
+      expect(() => listener.server.emit('error', new Error('runtime accept error'))).not.toThrow()
+    } finally { listenSpy.mockRestore() }
   })
 })
 

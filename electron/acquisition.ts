@@ -381,11 +381,8 @@ export class Acquisition implements AcquisitionService {
           const downgradeToHls = hlsOnly || downgradedToHls
           // Reconnecting a non-adaptive YouTube HLS stream skips the PO token provider and web adaptive extraction.
           const reconnectHlsOnly = downgradeToHls || (detected === 'youtube' && !selection.stream.adaptive)
-          const requestedOption = attemptQuality ? selection.stream.qualities?.find(o => o.id === attemptQuality) : undefined
-          const requestedHeight = requestedOption?.height
-            ?? (attemptQuality ? Number(/^(\d{2,4})p(?:\d{1,3}(?:\.\d+)?)?$/i.exec(attemptQuality)?.[1] ?? Infinity) : Infinity)
           const targetQuality = downgradeToHls && detected === 'youtube'
-            ? (attemptQuality && attemptQuality !== 'auto' && !requestedOption?.adaptive && requestedHeight <= 1080 ? attemptQuality : '1080p')
+            ? youtubeHlsFallbackQuality(attemptQuality, selection.stream.qualities)
             : (downgradeToHls ? 'auto' : attemptQuality)
           resolved = reuse
             ? attemptFirst
@@ -479,9 +476,10 @@ export class Acquisition implements AcquisitionService {
         // Commit HLS downgrade only after media registration and routing succeed.
         if (hlsOnly || droppedAdaptive) downgradedToHls = true
         selection.mediaRelease?.()
-        selection.mediaRelease = (media?.release || audioMedia?.release) ? () => { media?.release?.(); audioMedia?.release?.() } : undefined
+        selection.mediaRelease = createOnceRelease(media?.release, audioMedia?.release)
         selection.readBytes = (media?.readBytes || audioMedia?.readBytes) ? () => (media?.readBytes?.() ?? 0) + (audioMedia?.readBytes?.() ?? 0) : undefined
         selection.mediaRevision = (selection.mediaRevision ?? 0) + 1
+        const directNonAac = runResolvedStream.platform === 'direct' && isLikelyNonAacDirectUrl(runResolvedStream.url)
         const selectedQuality = runResolvedStream.qualities?.find(option => option.id === runResolvedStream.quality)
         const videoCodec = runResolvedStream.videoCodec === 'hevc' || selectedQuality?.videoCodec === 'hevc' ? 'hevc' : undefined
         const applyPublishedRun = (publishedUrl: string, routeGen: string, containerRotated: boolean) => {
@@ -539,6 +537,7 @@ export class Acquisition implements AcquisitionService {
           headers: media ? undefined : runResolvedStream.headers
             ?? (!media && runResolvedStream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined),
           ...(runResolvedStream.platform === 'direct' || runResolvedStream.platform === 'twitch' || runResolvedStream.audioUrl ? { fmp4: true } : {}),
+          ...(directNonAac ? { aacAdtsToAsc: false } : {}),
           ...(runResolvedStream.adaptive ? { adaptive: runResolvedStream.adaptive, refreshAdaptive } : {}),
           ...(videoCodec ? { videoCodec } : {}),
           ...(runResolvedStream.audioCodec ? { audioCodec: runResolvedStream.audioCodec } : {}),
@@ -1458,7 +1457,7 @@ export class Acquisition implements AcquisitionService {
             ? (state.failure.stage === 'http' && !state.failure.source ? { ...state.failure, source: 'media' as const } : state.failure)
             : { stage: 'playback-not-ready' as const, code: state.reason ?? 'buffer-failed', message: '无法获取直播画面，请重试' }
           finish(() => reject(new StreamFailureError(failure)))
-        } else if ((state.state === 'buffering' || state.state === 'ready') && state.hasVideo === true
+        } else if ((state.state === 'buffering' || state.state === 'ready') && (state.hasVideo === true || state.audioOnly === true)
           && (state.completeSegments ?? 0) > 0 && (minBufferSeconds > 0 ? state.seconds >= minBufferSeconds : state.seconds > 0)) {
           finish(() => resolve({ ...state }))
         }
@@ -1567,6 +1566,35 @@ function retainAdaptiveQualities(previous: ResolvedStream | undefined, current: 
     qualities: [...current.qualities ?? [], ...retained]
       .sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.fps ?? 0) - (a.fps ?? 0)),
   }
+}
+
+function createOnceRelease(...callbacks: Array<(() => void) | undefined>): (() => void) | undefined {
+  const active = callbacks.filter((fn): fn is () => void => typeof fn === 'function')
+  if (!active.length) return undefined
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    for (const fn of active) fn()
+  }
+}
+
+/** Map YouTube quality choices for HLS-only fallback so DASH adaptive itags are never requested as HLS. */
+function youtubeHlsFallbackQuality(quality: string | undefined, qualities: ResolvedStream['qualities']): string {
+  if (!quality || quality === 'auto') return '1080p'
+  const matched = qualities?.find(option => option.id === quality)
+  if (matched) {
+    if (matched.adaptive) return matched.height && matched.height <= 1080 ? `${matched.height}p` : '1080p'
+    return (matched.height ?? Infinity) <= 1080 ? quality : '1080p'
+  }
+  const sized = /^(\d{2,4})p(?:\d{1,3}(?:\.\d+)?)?$/i.exec(quality)
+  if (sized) return Number(sized[1]) <= 1080 ? quality : '1080p'
+  return '1080p'
+}
+
+function isLikelyNonAacDirectUrl(raw: string): boolean {
+  try { return /\.(?:webm|opus|ogg|mp3)$/i.test(new URL(raw).pathname) }
+  catch { return false }
 }
 
 function tagPageFailure(failure: StreamFailure): StreamFailure {

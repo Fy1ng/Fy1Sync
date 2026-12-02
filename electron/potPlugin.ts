@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import fs, { mkdir, mkdtemp, open, realpath, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { inflateRawSync } from 'node:zlib'
@@ -10,6 +10,81 @@ const MAX_ARCHIVE_BYTES = 16 * 1_048_576
 const MAX_SOURCE_BYTES = 1_048_576
 const SOURCE_NAMES = ['getpot_bgutil.py', 'getpot_bgutil_script.py'] as const
 const ENTRY_NAMES = SOURCE_NAMES.map(name => `yt_dlp_plugins/extractor/${name}`)
+const GUARD_NAME = 'pot-exit-guard.cjs'
+const CLEANUP_RETRY_MS = [25, 50, 100, 200, 400] as const
+const TRANSIENT_RM_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'])
+
+/** Preload guard for Electron-as-Node PO token script runs so open handles or dead parents cannot hang yt-dlp. */
+export const POT_EXIT_GUARD_SOURCE = `'use strict';
+const path = require('node:path');
+const entry = process.argv[1] ? path.basename(process.argv[1]).toLowerCase() : '';
+if (process.env.ELECTRON_RUN_AS_NODE === '1' && entry === 'generate_once.js') {
+  try { process.stdin.unref(); process.stdin.destroy(); } catch {}
+  const parentPid = process.ppid;
+  if (parentPid > 1) {
+    const watch = setInterval(() => {
+      try { process.kill(parentPid, 0); }
+      catch (error) { if (error && error.code === 'ESRCH') process.exit(1); }
+    }, 500);
+    watch.unref();
+  }
+  let output = '';
+  let exitTimer;
+  const origWrite = process.stdout.write.bind(process.stdout);
+  const isCompleteOutput = (text) => {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    if (/^\\d+\\.\\d+\\.\\d+(?:[-+.\\w]+)?$/.test(trimmed)) return true;
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed));
+      } catch { return false; }
+    }
+    return false;
+  };
+  const exitAfterFlush = () => {
+    const code = typeof process.exitCode === 'number' ? process.exitCode : 0;
+    const hard = setTimeout(() => process.exit(code), 50);
+    hard.unref();
+    try { origWrite('', () => process.exit(code)); } catch { process.exit(code); }
+  };
+  process.stdout.write = function patchedWrite(...args) {
+    const chunk = args[0];
+    if (typeof chunk === 'string' || Buffer.isBuffer(chunk)) {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      output = (output + text).slice(-65536);
+      if (output.includes('\\n') && isCompleteOutput(output)) {
+        clearTimeout(exitTimer);
+        exitTimer = setTimeout(exitAfterFlush, 20);
+        exitTimer.unref();
+      }
+    }
+    return origWrite(...args);
+  };
+  process.once('beforeExit', (code) => { process.exit(code); });
+}
+`
+
+export function hardenPotScriptSource(source: Buffer, guardPath: string): Buffer {
+  const text = source.toString('utf8')
+  const normalizedGuard = guardPath.replace(/\\/g, '/')
+  let patched = text
+  if (patched.includes('def _jsrt_envs(self)') && !patched.includes(GUARD_NAME) && !/["\r\n\0]/.test(normalizedGuard)) {
+    const pythonGuardArg = JSON.stringify(`--require="${normalizedGuard}"`)
+    patched = patched.replace(
+      /(def _jsrt_envs\(self[^\n]*\n)([ \t]+)return os\.environ\.copy\(\)/,
+      `$1$2env = os.environ.copy()\n$2env['NODE_OPTIONS'] = (env.get('NODE_OPTIONS', '') + ' ' + ${pythonGuardArg}).strip()\n$2return env`,
+    )
+  }
+  if (/\bsubprocess\b/.test(patched) && patched.includes('command_args, env=self._jsrt_envs()')) {
+    patched = patched.replace(
+      /command_args,\s*env=self\._jsrt_envs\(\)(?![^)]*\bstdin\s*=)/g,
+      'command_args, env=self._jsrt_envs(), stdin=subprocess.DEVNULL, close_fds=True',
+    )
+  }
+  return patched === text ? source : Buffer.from(patched, 'utf8')
+}
 
 export interface PrivatePotPlugin { pluginDir: string; dispose: () => Promise<void> }
 
@@ -111,8 +186,23 @@ export async function prepareScriptOnlyPotPlugin(pluginDir: string): Promise<Pri
   let temporary: string | undefined
   let tempBase: string | undefined
   const cleanup = async () => {
-    if (temporary && tempBase && path.dirname(temporary) === tempBase && path.basename(temporary).startsWith('stream-syncer-pot-')) {
-      await rm(temporary, { recursive: true, force: true })
+    const target = temporary
+    if (!target || !tempBase || path.dirname(target) !== tempBase || !path.basename(target).startsWith('stream-syncer-pot-')) return
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.rm(target, { recursive: true, force: true })
+        temporary = undefined
+        return
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        const delay = CLEANUP_RETRY_MS[attempt]
+        if (delay !== undefined && code !== undefined && TRANSIENT_RM_CODES.has(code)) {
+          await new Promise<void>(resolve => setTimeout(resolve, delay))
+          continue
+        }
+        if (code !== undefined && TRANSIENT_RM_CODES.has(code)) return
+        throw error
+      }
     }
   }
   try {
@@ -138,10 +228,16 @@ export async function prepareScriptOnlyPotPlugin(pluginDir: string): Promise<Pri
     temporary = await mkdtemp(path.join(tempBase, 'stream-syncer-pot-'))
     const destination = path.join(temporary, 'script', 'yt_dlp_plugins', 'extractor')
     await mkdir(destination, { recursive: true, mode: 0o700 })
-    for (const name of SOURCE_NAMES) await writeFile(path.join(destination, name), files.get(`yt_dlp_plugins/extractor/${name}`)!, { mode: 0o600, flag: 'wx' })
+    const guardPath = path.join(temporary, GUARD_NAME)
+    await writeFile(guardPath, POT_EXIT_GUARD_SOURCE, { mode: 0o600, flag: 'wx' })
+    for (const name of SOURCE_NAMES) {
+      const raw = files.get(`yt_dlp_plugins/extractor/${name}`)!
+      const content = name === 'getpot_bgutil_script.py' ? hardenPotScriptSource(raw, guardPath) : raw
+      await writeFile(path.join(destination, name), content, { mode: 0o600, flag: 'wx' })
+    }
     return { pluginDir: temporary, dispose: cleanup }
   } catch {
-    await cleanup()
+    await cleanup().catch(() => {})
     throw new Error('PO token 脚本插件不可用')
   }
 }

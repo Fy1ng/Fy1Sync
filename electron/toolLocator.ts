@@ -69,6 +69,7 @@ export async function locateYouTubePotProvider(env: NodeJS.ProcessEnv = process.
   if ([pluginDir, serverHome].some(candidate => !path.isAbsolute(candidate) || /[\0\r\n;,]/.test(candidate))) return undefined
   try {
     const [plugin, server] = await Promise.all([realpath(pluginDir), realpath(serverHome)])
+    if ([plugin, server].some(resolved => !path.isAbsolute(resolved) || /[\0\r\n;,]/.test(resolved))) return undefined
     if (!(await stat(plugin)).isDirectory() || !(await stat(server)).isDirectory()) return undefined
     if (!(await stat(path.join(server, 'build', 'generate_once.js'))).isFile()) return undefined
     await Promise.all([access(plugin, constants.R_OK), access(server, constants.R_OK), access(path.join(server, 'build', 'generate_once.js'), constants.R_OK)])

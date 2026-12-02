@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn as nodeSpawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -6,7 +6,7 @@ import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BufferManager, buildFfmpegArgs, cleanProxyEnvironment, parseHlsSegments, type BufferClock, type BufferState, type BufferManagerOptions } from './bufferManager'
+import { BufferManager, buildFfmpegArgs, cleanProxyEnvironment, killProcessTree, parseHlsSegments, type BufferClock, type BufferState, type BufferManagerOptions } from './bufferManager'
 import { ToolError } from './toolLocator'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 
@@ -798,6 +798,84 @@ describe('BufferManager', () => {
       await expect(readdir(lockedDir!)).rejects.toMatchObject({ code: 'ENOENT' })
     }, { timeout: 2000 })
   })
+
+  it('still deletes the session directory during cleanup even if killTree rejects', async () => {
+    const f = await fixture({ killTree: vi.fn(async () => { throw new Error('taskkill failed') }) })
+    await start(f)
+    const directory = path.dirname(f.commands[0]!.args.at(-1)!)
+    await f.manager.stop('official')
+    expect(f.current().state).toBe('stopped')
+    await expect(readdir(directory)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('treats an already-exited child as terminated in killProcessTree instead of rejecting on taskkill 128', async () => {
+    // Case A: child exited naturally while buffered stdout keeps 'close' pending (Windows taskkill 128 race).
+    const child = nodeSpawn(process.execPath, ['-e', 'process.stdout.write("done"); process.exit(0)'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    child.stdout?.pause()
+    await new Promise<void>(resolve => child.once('exit', () => resolve()))
+    const killing = killProcessTree(child)
+    setTimeout(() => { child.stdout?.resume(); child.stderr?.resume() }, 30)
+    await expect(killing).resolves.toBeUndefined()
+
+    // Case B: child has already both exited and closed before killProcessTree is called.
+    const closedChild = nodeSpawn(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    await new Promise<void>(resolve => closedChild.once('close', () => resolve()))
+    await expect(killProcessTree(closedChild)).resolves.toBeUndefined()
+  })
+
+  it('automatically retries without aac_adtstoasc when FFmpeg reports non-AAC audio incompatibility', async () => {
+    const f = await fixture({ maxReconnects: 0 })
+    await start(f, vi.fn(async () => ({ url: 'https://cdn.example/live.mkv', fmp4: true })))
+    expect(f.commands[0]!.args).toContain('aac_adtstoasc')
+    f.children[0]!.stderr.write("Codec 'opus' (86076) is not supported by the bitstream filter 'aac_adtstoasc'.\nError initializing bitstream filter: aac_adtstoasc\n")
+    f.children[0]!.emit('close', 1)
+    await until(() => f.clock.timers.size > 0)
+    await f.clock.advance(0)
+    await until(() => f.children.length === 2)
+    expect(f.commands[1]!.args).not.toContain('aac_adtstoasc')
+    expect(f.commands[1]!.args).toContain('fmp4')
+    expect(f.states.some(state => state.state === 'failed')).toBe(false)
+    await writeManifest(f, 1, [2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+  })
+
+  it('reaches ready for audio-only streams and reconnects mid-stream stalls under DEFAULT_MEDIA_NETWORK', async () => {
+    const f = await fixture({ stallTimeoutMs: 10_000, firstSegmentTimeoutMs: 30_000 })
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    await start(f, vi.fn(async () => ({ url: 'https://cdn.example/audio.m3u8', network })))
+    const command = f.commands[0]!, manifest = command.args.at(-1)!, directory = path.dirname(manifest)
+    await writeFile(path.join(directory, 'segment_0_000000000.ts'), 'audio-seg-1')
+    await writeFile(path.join(directory, 'segment_0_000000001.ts'), 'audio-seg-2')
+    await writeFile(manifest, '#EXTM3U\n#EXTINF:2,\nsegment_0_000000000.ts\n#EXTINF:2,\nsegment_0_000000001.ts\n')
+    f.children[0]!.stdout.write('bitrate=128kbits/s\nout_time_us=4000000\nprogress=continue\n')
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+    expect(f.current()).toMatchObject({ state: 'ready', hasVideo: false, audioOnly: true, completeSegments: 2 })
+    // Mid-stream stall on audio-only stream under DEFAULT_MEDIA_NETWORK still reconnects.
+    await f.clock.advance(25_000)
+    await until(() => f.current().state === 'reconnecting')
+    expect(f.states.some(state => state.state === 'stalled')).toBe(true)
+  })
+
+  it.skipIf(process.platform !== 'win32')('tolerates a transiently locked evicted segment and deletes it on a later poll', async () => {
+    const f = await fixture({ retainSeconds: 4, deleteGraceMs: 0 })
+    await start(f)
+    const directory = await writeManifest(f, 0, [2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+    const firstSegment = path.join(directory, 'segment_0_000000000.ts')
+    const holder = await open(firstSegment, 'r')
+    try {
+      await writeManifest(f, 0, [2, 2, 2])
+      await f.clock.advance(100)
+      expect(f.current().state).toBe('ready')
+      expect(f.states.some(state => state.state === 'failed')).toBe(false)
+    } finally { await holder.close() }
+    await f.clock.advance(1_100)
+    await vi.waitFor(async () => expect(await readdir(directory)).not.toContain('segment_0_000000000.ts'))
+    expect(f.current().state).toBe('ready')
+  })
 })
 
 describe('ffmpeg argument and manifest boundaries', () => {
@@ -891,6 +969,15 @@ describe('ffmpeg argument and manifest boundaries', () => {
   })
   it.each(['NaN', '-1', '0', 'Infinity', '99999999'])('rejects invalid EXTINF duration: %s', value => {
     expect(() => parseHlsSegments(`#EXTM3U\n#EXTINF:${value},\nsegment_0_000000000.ts\n`)).toThrow()
+  })
+  it('uses a relative FFmpeg segment template when directory contains percent signs', () => {
+    const directory = path.resolve('C:/Users/100%dReal/buffer')
+    const args = buildFfmpegArgs({ url: 'https://cdn.example/live.m3u8' }, directory, 2)
+    const segArg = args[args.indexOf('-hls_segment_filename') + 1]!
+    const manifestArg = args.at(-1)!
+    expect(segArg).toBe('segment_2_%09d.ts')
+    expect(manifestArg).toContain('100%dReal')
+    expect(manifestArg).toMatch(/raw_2\.m3u8$/)
   })
 })
 
@@ -1084,6 +1171,29 @@ describe('fMP4 output on the real ffmpeg', () => {
       await rm(directory, { recursive: true, force: true })
     }
   })
+
+  it.skipIf(!available)('remuxes Opus direct streams into fMP4 via automatic aac_adtstoasc fallback even in a %d directory', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'syncer-100%d-opus-'))
+    const manager = new BufferManager({ userDataDir: root, ffmpegPath: ffmpeg, readySeconds: 2, pollIntervalMs: 25, maxReconnects: 0 })
+    const states: BufferState[] = []
+    manager.subscribe(state => { if (state.role === 'official') states.push(state) })
+    try {
+      const input = path.join(root, 'input.mkv')
+      execFileSync(fixtureFfmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=30',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '4.5', '-c:v', 'libx264', '-g', '60', '-c:a', 'libopus', input],
+      { cwd: root, windowsHide: true, timeout: 15_000, stdio: 'pipe' })
+      const { url } = await manager.start('official', async () => ({ url: pathToFileURL(input).href, realtime: true, fmp4: true }))
+      await vi.waitFor(() => expect(states.some(state => state.state === 'ready')).toBe(true), { timeout: 15_000, interval: 25 })
+      const body = await (await manager.handle(new Request(url))).text()
+      const parsed = parseHlsSegments(body)
+      expect(parsed.segments.length).toBeGreaterThanOrEqual(1)
+      expect(parsed.segments.every(segment => segment.uri.endsWith('.m4s'))).toBe(true)
+    } finally {
+      await manager.dispose()
+      if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('syncer-100%d-opus-')) throw new Error('Invalid fixture cleanup path')
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 25_000)
 })
 
 describe('opt-in real long GOP readiness', () => {

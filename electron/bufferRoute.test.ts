@@ -327,4 +327,27 @@ describe('active buffer capability route', () => {
     expect((await segRoute.handle(new Request(segUrl))).status).toBe(403)
     expect(segCloseCalls).toBeGreaterThanOrEqual(1)
   })
+
+  it('serves in-memory playlist snapshots and closes disk playlist handles before returning responses', async () => {
+    const f = await fixture()
+    const { rename } = await import('node:fs/promises')
+    // Disk fallback path: response does not hold the file handle open while unread.
+    const diskResponse = await f.route.handle(new Request(f.url))
+    expect(diskResponse.status).toBe(200)
+    const replacement = path.join(f.directory, 'index.m3u8.tmp')
+    await writeFile(replacement, '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n')
+    await rename(replacement, path.join(f.directory, 'index.m3u8'))
+    expect(await diskResponse.text()).toBe('#EXTM3U\n')
+
+    // In-memory snapshot path: serves updated content and ranges without reopening index.m3u8.
+    f.route.setPlaylist('official', 'generation-1', '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:9\n')
+    await rm(path.join(f.directory, 'index.m3u8'))
+    const memory = await f.route.handle(new Request(f.url))
+    expect(memory.status).toBe(200)
+    expect(await memory.text()).toBe('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:9\n')
+    const ranged = await f.route.handle(new Request(f.url, { headers: { range: 'bytes=0-6' } }))
+    expect(ranged.status).toBe(206)
+    expect(await ranged.text()).toBe('#EXTM3U')
+    expect((await f.route.handle(new Request(f.url, { headers: { range: 'bytes=999-' } }))).status).toBe(416)
+  })
 })

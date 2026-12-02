@@ -555,7 +555,8 @@ export async function pullAdaptive(source: AdaptiveSource, options: AdaptivePull
     })()
     await Promise.race([production, pipeFailure])
   } catch (error) {
-    throw error instanceof AdaptivePullError ? error : new AdaptivePullError('adaptive-request-failed')
+    if (error instanceof AdaptivePullError || error instanceof StreamFailureError) throw error
+    throw new AdaptivePullError('adaptive-request-failed')
   } finally {
     controller.abort()
     await production?.catch(() => {})

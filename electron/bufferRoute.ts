@@ -23,6 +23,7 @@ const TOKEN = /^[a-zA-Z0-9_-]{1,128}$/
 const FILE = /^(?:index\.m3u8|segment_\d+_\d{9}\.(?:ts|m4s)|init_\d+\.mp4)$/
 const MAX_CACHED_SEGMENT_BYTES = 16 * 1_048_576
 const MAX_ROLE_SEGMENT_CACHE_BYTES = 32 * 1_048_576
+const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
 const utf8Encoder = new TextEncoder()
 
 /** A capability route for published files in the current session only. */
@@ -198,8 +199,16 @@ export class BufferRoute {
       }
       if (!handle || !info.isFile() || this.roles.get(role) !== active) { await handle?.close(); return new Response(null, { status: 404 }) }
       const size = Number(info.size)
+      // Read tiny HLS playlists in one shot and close the handle immediately to avoid Windows
+      // file-sharing locks against atomic playlist replacement.
+      if (filePart === 'index.m3u8') {
+        if (size > MAX_PLAYLIST_BYTES) { await handle.close(); return new Response(null, { status: 413 }) }
+        const bytes = await readAllAndClose(handle, size)
+        handle = undefined
+        return bufferedResponse(request, bytes, 'application/vnd.apple.mpegurl')
+      }
       const headers = new Headers({
-        'content-type': filePart === 'index.m3u8' ? 'application/vnd.apple.mpegurl' : filePart.endsWith('.ts') ? 'video/mp2t' : 'video/mp4',
+        'content-type': filePart.endsWith('.ts') ? 'video/mp2t' : 'video/mp4',
         'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'accept-ranges': 'bytes',
       })
       const range = parseRange(request.headers.get('range'), size)
@@ -220,6 +229,43 @@ export class BufferRoute {
       return new Response(null, { status: 404 })
     }
   }
+}
+
+async function readAllAndClose(handle: Awaited<ReturnType<typeof open>>, expectedSize: number): Promise<Buffer> {
+  try {
+    const buffer = Buffer.allocUnsafe(expectedSize)
+    let offset = 0
+    while (offset < expectedSize) {
+      const { bytesRead } = await handle.read(buffer, offset, expectedSize - offset, offset)
+      if (!bytesRead) break
+      offset += bytesRead
+    }
+    return offset === expectedSize ? buffer : buffer.subarray(0, offset)
+  } finally {
+    await handle.close()
+  }
+}
+
+function bufferedResponse(request: Request, bytes: Uint8Array, contentType: string): Response {
+  const headers = new Headers({
+    'content-type': contentType,
+    'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'accept-ranges': 'bytes',
+  })
+  const range = parseRange(request.headers.get('range'), bytes.byteLength)
+  if (range === false) {
+    headers.set('content-range', `bytes */${bytes.byteLength}`)
+    return new Response(null, { status: 416, headers })
+  }
+  const start = range?.start ?? 0
+  const end = range?.end ?? bytes.byteLength - 1
+  const slice = bytes.byteLength === 0 ? Buffer.alloc(0) : bytes.subarray(start, end + 1)
+  headers.set('content-length', String(slice.byteLength))
+  if (range) headers.set('content-range', `bytes ${start}-${end}/${bytes.byteLength}`)
+  const status = range ? 206 : 200
+  if (request.method === 'HEAD' || slice.byteLength === 0 || request.signal.aborted) {
+    return new Response(null, { status, headers })
+  }
+  return new Response(new Uint8Array(slice), { status, headers })
 }
 
 function inside(root: string, candidate: string): boolean {

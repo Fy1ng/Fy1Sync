@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -134,5 +134,17 @@ describe('optional YouTube PO token script locator', () => {
 
   it.each(['relative', 'bad\0path', '/unsafe;path', '/unsafe,path', '/unsafe\npath'])('rejects invalid provider argument path %s', async candidate => {
     expect(await locateYouTubePotProvider({ STREAM_SYNC_POT_PLUGIN_DIR: candidate, STREAM_SYNC_POT_SERVER_HOME: candidate })).toBeUndefined()
+  })
+
+  it('rejects provider symlinks whose realpath contains comma or semicolon characters', async () => {
+    const f = await fixture()
+    const plugin = path.join(f.root, 'plugin')
+    const realServer = path.join(f.root, 'server,unsafe')
+    const linkServer = path.join(f.root, 'server-link')
+    await mkdir(plugin)
+    await mkdir(path.join(realServer, 'build'), { recursive: true })
+    await writeFile(path.join(realServer, 'build', 'generate_once.js'), '// fixture only')
+    await symlink(realServer, linkServer, process.platform === 'win32' ? 'junction' : 'dir')
+    expect(await locateYouTubePotProvider({ STREAM_SYNC_POT_PLUGIN_DIR: plugin, STREAM_SYNC_POT_SERVER_HOME: linkServer })).toBeUndefined()
   })
 })

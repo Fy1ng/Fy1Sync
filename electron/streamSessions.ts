@@ -29,7 +29,7 @@ export class StreamSessionError extends Error {
       'stream-not-found': '直播会话不存在', 'stream-cancelled': '直播会话已关闭', disposed: '直播会话服务已关闭' }[code])
   }
 }
-type Runtime = { view: StreamSessionView; revision: number; fallbackBufferGen: number }
+type Runtime = { view: StreamSessionView; revision: number; fallbackBufferGen: number; source: OpenStreamInput }
 type AcquisitionPort = Pick<Acquisition, 'resolve' | 'switchQuality' | 'restart' | 'stop' | 'subscribe' | 'describe'>
 
 /** Extra streams share acquisition and capability routes, not synchronization state. */
@@ -98,21 +98,35 @@ export class StreamSessions {
     if (limit > 0 && this.sessions.size >= limit) throw new StreamSessionError('stream-limit')
     const id = this.id()
     if (!isExtraStreamId(id) || this.sessions.has(id)) throw new StreamSessionError('invalid-arguments')
-    const runtime: Runtime = { revision: 0, fallbackBufferGen: 0, view: { id, input: displayMediaInput(input.input), phase: 'opening', stream: null, buffer: null, error: null } }
+    const runtime: Runtime = {
+      revision: 0,
+      fallbackBufferGen: 0,
+      source: structuredClone(input),
+      view: { id, input: displayMediaInput(input.input), phase: 'opening', stream: null, buffer: null, error: null },
+    }
     this.sessions.set(id, runtime)
     this.publish()
-    return this.acquire(runtime, () => input.direct
-      ? this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive, input.direct)
-      : this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive))
+    return this.acquire(runtime, () => this.resolveFromSource(id, runtime.source))
   }
   async switchQuality(id: StreamId, quality: string): Promise<StreamSessionView> {
     this.alive()
     if (typeof quality !== 'string' || !quality || quality.length > 128) throw new StreamSessionError('invalid-arguments')
-    return this.acquire(this.require(id), () => this.acquisition.switchQuality(id, quality), { preserveActive: true })
+    const runtime = this.require(id)
+    const view = await this.acquire(runtime, () => this.acquisition.switchQuality(id, quality), { preserveActive: true })
+    if (view.phase === 'ready' && !view.error) runtime.source = { ...runtime.source, quality }
+    return view
   }
   async restart(id: StreamId): Promise<StreamSessionView> {
     this.alive()
-    return this.acquire(this.require(id), () => this.acquisition.restart(id))
+    const runtime = this.require(id)
+    return this.acquire(runtime, () => runtime.view.stream && this.acquisition.describe(id)
+      ? this.acquisition.restart(id)
+      : this.resolveFromSource(id, runtime.source))
+  }
+  private resolveFromSource(id: StreamId, input: OpenStreamInput): Promise<ResolveResult> {
+    return input.direct
+      ? this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive, input.direct)
+      : this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive)
   }
   describe(id: StreamId): ResolvedStream | null {
     if (!isStreamId(id) || this.disposed) return null

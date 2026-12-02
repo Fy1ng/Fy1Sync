@@ -87,17 +87,26 @@ export class MediaGateway {
 
   private start(): Promise<Listener> {
     if (this.starting) return this.starting
-    this.starting = new Promise<Listener>((resolve, reject) => {
+    const pending = new Promise<Listener>((resolve, reject) => {
       let listener: Listener
+      let settled = false
       const server = createServer((request, response) => { void this.handle(listener, request, response) })
       server.maxHeadersCount = 32
       server.keepAliveTimeout = 30_000
       server.headersTimeout = 35_000
       server.requestTimeout = 40_000
-      const failed = () => { server.close(); reject(new Error('无法启动本地媒体转发服务')) }
+      const failed = () => {
+        if (settled) return
+        settled = true
+        if (this.starting === pending) this.starting = undefined
+        server.close()
+        reject(new Error('无法启动本地媒体转发服务'))
+      }
       server.once('error', failed)
       server.listen(0, '127.0.0.1', () => {
         server.removeListener('error', failed)
+        // Retain an error listener after startup so runtime socket/accept errors cannot crash main.
+        server.on('error', () => {})
         const address = server.address()
         if (!address || typeof address === 'string') { failed(); return }
         const host = `127.0.0.1:${address.port}`
@@ -115,10 +124,12 @@ export class MediaGateway {
           },
         })
         listener = { server, registry, origin, host }
+        settled = true
         resolve(listener)
       })
     })
-    return this.starting
+    this.starting = pending
+    return pending
   }
 
   private async handle(listener: Listener, request: IncomingMessage, response: ServerResponse): Promise<void> {

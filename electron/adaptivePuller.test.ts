@@ -1,6 +1,7 @@
 import { Writable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AdaptivePullError, pullAdaptive, type AdaptivePullOptions, type AdaptiveSource } from './adaptivePuller'
+import { StreamFailureError } from '../server/networkFailure'
 
 const source: AdaptiveSource = {
   videoUrl: 'https://r1.example.googlevideo.com/videoplayback?token=PRIVATE_VIDEO',
@@ -646,5 +647,15 @@ describe('adaptive sq acquisition', () => {
     expect(seenTokens.some(entry => entry.startsWith('NEW_AUDIO:'))).toBe(true)
     controller.abort()
     await pending
+  })
+
+  it('preserves StreamFailureError from safeFetch instead of wrapping it as adaptive-request-failed', async () => {
+    vi.useFakeTimers()
+    const proxyFailure = new StreamFailureError({ stage: 'proxy', code: 'proxy-unreachable', message: '无法连接取流代理' })
+    const h = harness(vi.fn(async () => { throw proxyFailure }) as typeof fetch)
+    await vi.advanceTimersByTimeAsync(2_000)
+    const error = await h.pending
+    expect(error).toBeInstanceOf(StreamFailureError)
+    expect(error).toMatchObject({ failure: { stage: 'proxy', code: 'proxy-unreachable' } })
   })
 })

@@ -240,7 +240,7 @@ describe('optional yt-dlp PO token script integration', () => {
     expect(vi.mocked(h.launch).mock.calls[0]![1]).toEqual([
       '--proxy', '', '--ignore-config', '--no-cache-dir', '--no-playlist', '--no-progress',
       '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
-      '--no-js-runtimes', '--js-runtimes', 'node:/electron.exe',
+      '--no-plugin-dirs', '--no-js-runtimes', '--js-runtimes', 'node:/electron.exe',
       '--no-remote-components', '--skip-download', '--print', YOUTUBE_METADATA_TEMPLATE, '--cookies', '/private/copy.txt', '--', url,
     ])
     h.child.stdout!.emit('data', metadataOutput({ is_live: true }))
@@ -1017,5 +1017,104 @@ describe('optional yt-dlp PO token script integration', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it.each([
+    'https://www.huya.com/lpl',
+    'https://huya.com/123456',
+    'https://evil.invalid/watch?v=abcdefghijk',
+    'https://evil.invalid/?r=huya.com',
+    'http://www.youtube.com/watch?v=abcdefghijk',
+  ])('rejects non-allowlisted or non-canonical URLs before touching cookies or tools: %s', async badUrl => {
+    const h = harness()
+    await expect(h.runner.resolve(badUrl)).rejects.toMatchObject({ failure: { stage: 'resolve', code: 'host-not-allowed' } })
+    expect(h.launch).not.toHaveBeenCalled()
+    expect(h.cookies.withTemporaryCookies).not.toHaveBeenCalled()
+    expect(locateYouTubePotProvider).not.toHaveBeenCalled()
+  })
+
+  it('always passes --no-plugin-dirs on plain fallback, resets cookies after failure, and stops retries when aborted', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const reset = vi.fn()
+    const children: { child: ChildProcess; args: string[] }[] = []
+    const launch = vi.fn((_file: string, args: string[]) => {
+      const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+      children.push({ child, args })
+      return child
+    }) as unknown as typeof spawn
+    const runner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies: { withTemporaryCookies: async (_platform, callback) => callback('/private/copy.txt', { invalidate: vi.fn(), sync: () => ({ hadAuth: true, hasAuth: true }), reset }) },
+      spawn: launch,
+      killTree: async child => { child.emit('close', 1) },
+      timeoutMs: 1000,
+    })
+
+    // Provider default fails -> resets temporary cookies and retries plain HLS with --no-plugin-dirs.
+    const first = runner.resolve(url)
+    await vi.waitFor(() => expect(children).toHaveLength(1))
+    children[0]!.child.emit('close', 1)
+    await vi.waitFor(() => expect(children).toHaveLength(2))
+    expect(reset).toHaveBeenCalledTimes(1)
+    expect(children[1]!.args).toContain('--no-plugin-dirs')
+    expect(children[1]!.args).not.toContain('--plugin-dirs')
+    children[1]!.child.stdout!.emit('data', metadataOutput(hlsOnly))
+    children[1]!.child.emit('close', 0)
+    await expect(first).resolves.toEqual(hlsOnly)
+
+    // Aborting during provider run must not launch the plain HLS retry.
+    const controller = new AbortController()
+    const aborted = runner.resolve(url, true, { route: async () => ({ kind: 'direct' }), signal: controller.signal })
+    await vi.waitFor(() => expect(children).toHaveLength(3))
+    controller.abort()
+    await expect(aborted).rejects.toThrow('取消')
+    expect(children).toHaveLength(3)
+    await runner.dispose()
+  })
+
+  it('settles runChild and dispose even when a grandchild keeps pipes open so close never fires', async () => {
+    vi.useFakeTimers()
+    const stdout = Object.assign(new EventEmitter(), { destroy: vi.fn() })
+    const stderr = Object.assign(new EventEmitter(), { destroy: vi.fn() })
+    const child = Object.assign(new EventEmitter(), { stdout, stderr, kill: vi.fn() }) as unknown as ChildProcess
+    const runner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies: { withTemporaryCookies: async (_platform, callback) => callback('/private/copy.txt') },
+      spawn: vi.fn(() => child) as unknown as typeof spawn,
+      // Simulate taskkill finishing without emitting 'close' due to an orphaned grandchild holding pipes.
+      killTree: vi.fn(async () => {}),
+      timeoutMs: 5_000,
+    })
+
+    // Case 1: normal exit with stuck stdio settles via exit grace timer.
+    const resolved = runner.resolve(url)
+    await vi.waitFor(() => expect(stdout.listenerCount('data')).toBe(1))
+    stdout.emit('data', metadataOutput(hlsOnly))
+    child.emit('exit', 0)
+    await vi.advanceTimersByTimeAsync(1_500)
+    await expect(resolved).resolves.toEqual(hlsOnly)
+    expect(stdout.destroy).toHaveBeenCalled()
+
+    // Case 2: dispose() settles promptly even when killTree finishes without emitting 'close'.
+    const stdout2 = Object.assign(new EventEmitter(), { destroy: vi.fn() })
+    const stderr2 = Object.assign(new EventEmitter(), { destroy: vi.fn() })
+    const child2 = Object.assign(new EventEmitter(), { stdout: stdout2, stderr: stderr2, kill: vi.fn() }) as unknown as ChildProcess
+    const runner2 = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies: { withTemporaryCookies: async (_platform, callback) => callback('/private/copy.txt') },
+      spawn: vi.fn(() => child2) as unknown as typeof spawn,
+      killTree: vi.fn(async () => {}),
+      timeoutMs: 5_000,
+    })
+    const pending = runner2.resolve(url)
+    const rejected = expect(pending).rejects.toThrow('取消')
+    await vi.waitFor(() => expect(stdout2.listenerCount('data')).toBe(1))
+    await runner2.dispose()
+    await rejected
+    expect(stdout2.destroy).toHaveBeenCalled()
+    expect(stderr2.destroy).toHaveBeenCalled()
   })
 })

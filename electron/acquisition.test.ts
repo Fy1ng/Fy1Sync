@@ -12,6 +12,7 @@ import { createDesktopService } from '../server/api'
 import * as platformResolvers from '../server/platforms'
 import adaptiveFixture from '../server/platforms/fixtures/youtube-adaptive-live.json'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
+import { StreamFailureError } from '../server/networkFailure'
 import type { LoginPlatform, LoginStatus } from './login'
 
 vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => [{ address: '8.8.8.8', family: 4 }]) }))
@@ -2242,11 +2243,15 @@ describe('domestic acquisition credential boundaries', () => {
       userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
       pollIntervalMs: 15, backoffMs: [10], maxReconnects: 3, deleteGraceMs: 0,
     })
+    let initialUrl = ''
     let rotatedUrl = ''
     const unsub = manager.subscribe(state => {
-      if (state.role === 'official' && state.url && childIdx >= 2 && (state.completeSegments ?? 0) >= 1) {
-        rotatedUrl = state.url
-        rotatedReady()
+      if (state.role === 'official' && state.url) {
+        if (!initialUrl) initialUrl = state.url
+        else if (state.url !== initialUrl && childIdx >= 2 && (state.completeSegments ?? 0) >= 1) {
+          rotatedUrl = state.url
+          rotatedReady()
+        }
       }
     })
     let resolveStep = 0
@@ -2736,6 +2741,129 @@ describe('confirmed Douyu selection pin', () => {
     }
     expect(await h.acquisition.resolve('6657', 'douyu', 'commentary')).toMatchObject({ ok: true, stream: { channel: '9999' } })
     expect(room).toHaveBeenCalledTimes(2)
+    h.acquisition.dispose()
+  })
+})
+
+describe('audit regressions: signal isolation, release hygiene, YouTube fallback and audio-only readiness', () => {
+  it('keeps the active stream signal and mediaRelease intact when a candidate replacement fails resolution', async () => {
+    const signals: AbortSignal[] = []
+    const releases: ReturnType<typeof vi.fn>[] = []
+    const mediaInput = vi.fn(async (_url: string, _headers: Record<string, string> | undefined, network: { signal?: AbortSignal }) => {
+      if (network.signal) signals.push(network.signal)
+      const release = vi.fn()
+      releases.push(release)
+      return { url: `http://127.0.0.1:4321/media/${releases.length}`, proxyUrl: '', release }
+    })
+    const h = harness({
+      mediaInput,
+      network: () => ({ route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK }),
+    })
+    const active = await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official')
+    expect(active.ok).toBe(true)
+    expect(signals).toHaveLength(1)
+    expect(signals[0]!.aborted).toBe(false)
+
+    // Candidate replacement fails during resolution: the playing stream must stay completely intact.
+    h.runYtDlp.mockRejectedValueOnce(new Error('not currently live'))
+    const failed = await h.acquisition.resolve('https://www.youtube.com/watch?v=klmnopqrstu', 'youtube', 'official')
+    expect(failed.ok).toBe(false)
+    expect(signals[0]!.aborted).toBe(false)
+    expect(releases[0]).not.toHaveBeenCalled()
+
+    // Reconnecting the still-playing stream continues on its unaborted signal and releases its prior gateway token.
+    const reconnected = await h.reconnect()
+    expect(reconnected.network?.signal?.aborted).toBe(false)
+    expect(releases[0]).toHaveBeenCalledTimes(1)
+    expect(releases[1]).not.toHaveBeenCalled()
+
+    // Switching to a local fixture releases the active media input and aborts its controller.
+    expect((await h.acquisition.resolve('/test-sources/official.mp4', 'direct', 'official')).ok).toBe(true)
+    expect(signals[0]!.aborted).toBe(true)
+    expect(releases[1]).toHaveBeenCalledTimes(1)
+    h.acquisition.dispose()
+  })
+
+  it('releases media inputs cleanly on stop, dispose and cancellation during readiness', async () => {
+    const releases: ReturnType<typeof vi.fn>[] = []
+    const mediaInput = vi.fn(async () => {
+      const release = vi.fn()
+      releases.push(release)
+      return { url: `http://127.0.0.1:4321/media/${releases.length}`, proxyUrl: '', release }
+    })
+    const h = harness({ mediaInput })
+
+    // stop() releases active selection.
+    expect((await h.acquisition.resolve('https://8.8.8.8/live.flv', 'direct', 'official')).ok).toBe(true)
+    await h.acquisition.stop('official')
+    expect(releases[0]).toHaveBeenCalledTimes(1)
+
+    // Cancellation while waiting for readiness releases the newly registered media input.
+    let started = false
+    h.buffer.start.mockImplementationOnce(async (_role, prepare) => {
+      await prepare()
+      started = true
+      return { url: 'app://app/buffer/pending/index.m3u8' }
+    })
+    const pending = h.acquisition.resolve('https://8.8.8.8/live2.flv', 'direct', 'official')
+    await vi.waitFor(() => expect(started).toBe(true))
+    await h.acquisition.stop('official')
+    expect((await pending).ok).toBe(false)
+    expect(releases[1]).toHaveBeenCalledTimes(1)
+
+    // dispose() releases remaining active selections.
+    expect((await h.acquisition.resolve('https://8.8.8.8/live3.flv', 'direct', 'commentary')).ok).toBe(true)
+    h.acquisition.dispose()
+    expect(releases[2]).toHaveBeenCalledTimes(1)
+  })
+
+  it('maps <=1080p adaptive YouTube itags to height selectors during hlsOnly fallback and catches fallback resolve errors', async () => {
+    const h = harness()
+    const adaptive1080 = {
+      is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+      formats: [
+        { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.640020', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720.m3u8' },
+        { format_id: '303', protocol: 'https', height: 1080, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=303' },
+        { format_id: '247', protocol: 'https', height: 720, fps: 30, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=247' },
+        { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+      ],
+    }
+    const hlsOnly = {
+      is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' },
+        { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.640020', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720.m3u8' },
+      ],
+    }
+    h.runYtDlp.mockResolvedValueOnce(adaptive1080)
+    const opened = await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '303')
+    expect(opened).toMatchObject({ ok: true, stream: { quality: '303' } })
+
+    // Trigger hlsOnly recovery on adaptive 1080p itag '303': must map to '1080p' HLS ('301') instead of failing.
+    h.runYtDlp.mockResolvedValueOnce(hlsOnly)
+    const recovered = await h.reconnect(true)
+    expect(recovered.adaptive).toBeUndefined()
+    expect(recovered.url).toContain('/1080.m3u8')
+    expect(recovered.qualityHeight).toBe(1080)
+
+    // When a previously advertised adaptive id disappears and the fallback resolve throws, return structured failure rather than throwing.
+    h.runYtDlp.mockResolvedValueOnce(hlsOnly)
+    h.runYtDlp.mockRejectedValueOnce(new StreamFailureError({ stage: 'proxy', code: 'proxy-unreachable', message: '无法连接取流代理' }))
+    const failedFallback = await h.acquisition.switchQuality('official', '303')
+    expect(failedFallback).toMatchObject({ ok: false, failure: { stage: 'proxy', reason: 'proxy-unreachable' } })
+    h.acquisition.dispose()
+  })
+
+  it('accepts audio-only buffered streams and marks likely non-AAC direct URLs to skip aac_adtstoasc', async () => {
+    const h = harness()
+    h.buffer.start.mockImplementationOnce(async (role, prepare) => {
+      h.inputs.push(await prepare())
+      h.emit({ role, state: 'buffering', hasVideo: false, audioOnly: true, completeSegments: 1, seconds: 2 })
+      return { url: 'app://app/buffer/audio/index.m3u8' }
+    })
+    const result = await h.acquisition.resolve('https://8.8.8.8/radio.webm', 'direct', 'official')
+    expect(result.ok).toBe(true)
+    expect(h.inputs[0]).toMatchObject({ fmp4: true, aacAdtsToAsc: false })
     h.acquisition.dispose()
   })
 })

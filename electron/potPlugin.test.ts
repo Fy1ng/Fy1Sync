@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import fs, { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BGUTIL_PLUGIN_SHA256, prepareScriptOnlyPotPlugin, readScriptOnlyPluginZip } from './potPlugin'
+import { BGUTIL_PLUGIN_SHA256, hardenPotScriptSource, POT_EXIT_GUARD_SOURCE, prepareScriptOnlyPotPlugin, readScriptOnlyPluginZip } from './potPlugin'
 
 vi.mock('node:crypto', async original => {
   const crypto = await original<typeof import('node:crypto')>()
@@ -176,5 +177,55 @@ describe('private script-only plugin preparation', () => {
     await writeFile(path.join(root, SCRIPT), Buffer.alloc(1_048_577))
     await expect(prepareScriptOnlyPotPlugin(root)).rejects.toThrow(/^PO token 脚本插件不可用$/)
     await expect(prepareScriptOnlyPotPlugin('relative/private/path')).rejects.toThrow(/^PO token 脚本插件不可用$/)
+  })
+
+  it('hardens bgutil script source with DEVNULL/close_fds and forces generate_once.js to exit cleanly even with active handles', async () => {
+    const samplePy = Buffer.from([
+      'import os, subprocess',
+      'class Provider:',
+      '    def _jsrt_envs(self) -> dict:',
+      '        return os.environ.copy()',
+      '    def run(self, command_args):',
+      '        return subprocess.Popen(command_args, env=self._jsrt_envs(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)',
+    ].join('\n'))
+    const patched = hardenPotScriptSource(samplePy, 'C:\\Temp\\dir\\pot-exit-guard.cjs').toString('utf8')
+    expect(patched).toContain('stdin=subprocess.DEVNULL, close_fds=True')
+    expect(patched).toContain('--require=\\"C:/Temp/dir/pot-exit-guard.cjs\\"')
+    expect(patched).not.toContain('f"{')
+
+    // Real Node subprocess test: generate_once.js prints JSON while a keep-alive timer holds the loop open.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'syncer-pot-guard-'))
+    roots.push(dir)
+    const guardPath = path.join(dir, 'pot-exit-guard.cjs')
+    const scriptPath = path.join(dir, 'generate_once.js')
+    await writeFile(guardPath, POT_EXIT_GUARD_SOURCE)
+    await writeFile(scriptPath, 'setInterval(() => {}, 60_000);\nconsole.log(JSON.stringify({ poToken: "fixture-token" }));\n')
+    const outcome = spawnSync(process.execPath, [scriptPath], {
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 5_000,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_OPTIONS: `--require="${guardPath.replace(/\\/g, '/')}"` },
+    })
+    expect(outcome.error).toBeUndefined()
+    expect(outcome.status).toBe(0)
+    expect(JSON.parse(outcome.stdout.trim())).toEqual({ poToken: 'fixture-token' })
+  })
+
+  it('retries transient EBUSY during dispose and never throws to mask a caller result', async () => {
+    const root = await expanded()
+    const prepared = await prepareScriptOnlyPotPlugin(root)
+    roots.push(prepared.pluginDir)
+    const originalRm = fs.rm
+    let calls = 0
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (...args) => {
+      calls++
+      if (calls <= 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      return originalRm(...args)
+    })
+    try {
+      await expect(prepared.dispose()).resolves.toBeUndefined()
+      expect(calls).toBe(3)
+      await expect(stat(prepared.pluginDir)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally { spy.mockRestore() }
   })
 })

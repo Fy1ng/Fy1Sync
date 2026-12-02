@@ -87,14 +87,16 @@ export class MediaCapture {
     if (job.bytes + bytes.byteLength > 96 * 1024 * 1024) throw new CaptureError('invalid-arguments')
     job.accepted++; job.bytes += bytes.byteLength
     const filename = containedPath(job.directory, path.join(job.directory, `frame-${String(index).padStart(4, '0')}.png`))
-    job.work = job.work.then(async () => {
+    const task = job.work.then(async () => {
       this.current(job)
       await fs.writeFile(filename, bytes, { flag: 'wx', mode: 0o600 })
       this.current(job)
       job.view.frames++
     })
-    void job.work.catch(() => {})
-    await job.work
+    // Keep the serialized work queue settled so one failed write never poisons later operations.
+    job.work = task.catch(() => {})
+    try { await task }
+    catch (error) { throw error instanceof CaptureError ? error : new CaptureError('capture-failed') }
     return structuredClone(job.view)
   }
   finish(id: string): Promise<CaptureExport> {
@@ -107,6 +109,7 @@ export class MediaCapture {
       try {
         await job.work
         this.current(job)
+        if (job.view.frames < 2) throw new CaptureError('capture-failed')
         const destination = await this.options.chooseDestination('gif')
         if (destination === null) return { status: 'cancelled', path: null }
         this.destination(destination, '.gif')
@@ -189,24 +192,40 @@ export class MediaCapture {
   }
 }
 
-export function encodeGifWithFfmpeg(executable: string, input: GifEncoderInput, signal: AbortSignal): Promise<void> {
+export interface EncodeGifOptions {
+  spawn?: typeof spawn
+  timeoutMs?: number
+  killTimeoutMs?: number
+}
+
+export function encodeGifWithFfmpeg(executable: string, input: GifEncoderInput, signal: AbortSignal, options: EncodeGifOptions = {}): Promise<void> {
   if (signal.aborted) return Promise.reject(new CaptureError('cancelled'))
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-framerate', String(input.fps),
-      '-i', path.join(input.directory, 'frame-%04d.png'), '-filter_complex',
+    const escapedDir = input.directory.replaceAll('%', '%%')
+    const child = (options.spawn ?? spawn)(executable, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-framerate', String(input.fps),
+      '-i', path.join(escapedDir, 'frame-%04d.png'), '-filter_complex',
       `[0:v]scale=${input.width}:-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=bayer`,
       '-loop', '0', input.output], { windowsHide: true, shell: false, stdio: 'ignore' })
     let settled = false
+    let timedOut = false
+    let killTimer: ReturnType<typeof setTimeout> | undefined
     const finish = (error?: CaptureError) => {
       if (settled) return; settled = true
-      clearTimeout(timer); signal.removeEventListener('abort', abort)
+      clearTimeout(timer); clearTimeout(killTimer); signal.removeEventListener('abort', onAbort)
       if (error) reject(error); else resolve()
     }
-    const abort = () => { child.kill('SIGKILL') }
-    const timer = setTimeout(abort, 60_000)
-    signal.addEventListener('abort', abort, { once: true })
+    const terminate = (error: CaptureError) => {
+      try { child.kill('SIGKILL') } catch { /* Already exited. */ }
+      if (!killTimer) {
+        killTimer = setTimeout(() => finish(error), options.killTimeoutMs ?? 5_000)
+        killTimer.unref?.()
+      }
+    }
+    const onAbort = () => terminate(new CaptureError('cancelled'))
+    const timer = setTimeout(() => { timedOut = true; terminate(new CaptureError('capture-failed')) }, options.timeoutMs ?? 60_000)
+    signal.addEventListener('abort', onAbort, { once: true })
     child.once('error', () => finish(new CaptureError('capture-failed')))
-    child.once('close', code => finish(signal.aborted ? new CaptureError('cancelled') : code === 0 ? undefined : new CaptureError('capture-failed')))
-    if (signal.aborted) abort()
+    child.once('close', code => finish(signal.aborted ? new CaptureError('cancelled') : !timedOut && code === 0 ? undefined : new CaptureError('capture-failed')))
+    if (signal.aborted) onAbort()
   })
 }

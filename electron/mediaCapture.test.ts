@@ -1,8 +1,10 @@
+import { EventEmitter } from 'node:events'
+import type { ChildProcess, spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { MediaCapture } from './mediaCapture'
+import { encodeGifWithFfmpeg, MediaCapture } from './mediaCapture'
 
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jvR0AAAAASUVORK5CYII='
 const roots: string[] = []
@@ -145,5 +147,42 @@ describe('opt-in frame capture', () => {
     expect(f.encode).not.toHaveBeenCalled()
     expect(await fs.readdir(path.join(f.root, 'capture-jobs'))).toEqual([])
     await f.capture.dispose()
+  })
+
+  it('does not poison job.work after a write failure and prevents finish with missing frames', async () => {
+    const f = await fixture(); await f.capture.configure(true)
+    const job = f.capture.begin({ fps: 2, seconds: 2, width: 320 })
+    const writeSpy = vi.spyOn(fs, 'writeFile').mockRejectedValueOnce(Object.assign(new Error('disk full'), { code: 'ENOSPC' }))
+    try {
+      await expect(f.capture.append(job.id, 0, PNG)).rejects.toMatchObject({ code: 'capture-failed' })
+    } finally { writeSpy.mockRestore() }
+    await expect(f.capture.append(job.id, 1, PNG)).resolves.toMatchObject({ frames: 1 })
+    // accepted is 2, but only 1 frame actually wrote to disk -> finish must fail cleanly without invoking encode.
+    await expect(f.capture.finish(job.id)).rejects.toMatchObject({ code: 'capture-failed' })
+    expect(f.encode).not.toHaveBeenCalled()
+    await f.capture.dispose()
+  })
+
+  it('escapes percent signs in GIF input directory paths and bounds close waits after SIGKILL', async () => {
+    vi.useFakeTimers()
+    try {
+      const argsSeen: string[][] = []
+      const child = Object.assign(new EventEmitter(), { kill: vi.fn() }) as unknown as ChildProcess
+      const fakeSpawn = vi.fn((_cmd: string, args: string[]) => { argsSeen.push(args); return child }) as unknown as typeof spawn
+      const controller = new AbortController()
+      const encoding = encodeGifWithFfmpeg('ffmpeg', {
+        directory: 'C:\\Users\\100%Test\\capture-jobs\\id',
+        output: 'C:\\Users\\100%Test\\out.gif',
+        fps: 10,
+        width: 320,
+      }, controller.signal, { spawn: fakeSpawn, timeoutMs: 100, killTimeoutMs: 50 })
+      const rejected = expect(encoding).rejects.toMatchObject({ code: 'capture-failed' })
+      expect(argsSeen[0]![argsSeen[0]!.indexOf('-i') + 1]).toContain('100%%Test')
+      expect(argsSeen[0]!.at(-1)).toBe('C:\\Users\\100%Test\\out.gif')
+      // Child ignores SIGKILL and never emits close -> bounded killTimeoutMs still settles.
+      await vi.advanceTimersByTimeAsync(150)
+      await rejected
+      expect(child.kill).toHaveBeenCalledWith('SIGKILL')
+    } finally { vi.useRealTimers() }
   })
 })

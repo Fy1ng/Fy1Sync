@@ -46,6 +46,7 @@ export interface BufferInput {
   readCommercialBreak?: () => boolean
   gatewayHls?: boolean
   fmp4?: boolean
+  aacAdtsToAsc?: boolean
   videoCodec?: 'hevc'
   audioCodec?: 'aac' | 'eac3'
   inputContainer?: 'fmp4' | 'ts' | 'flv'
@@ -72,6 +73,7 @@ export interface BufferState {
   failure?: StreamFailure
   retriesRemaining?: number
   hasVideo?: boolean
+  audioOnly?: boolean
   completeSegments?: number
   /** Active buffer playback generation id; changes on fresh start/commit or container switch. */
   generation?: string
@@ -140,7 +142,7 @@ interface Run {
   poll?: unknown; watcher?: FSWatcher; watchDebounce?: ReturnType<typeof setTimeout>; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
   abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>
   videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; outputContainer?: 'fmp4' | 'ts'
-  startedAt: number; lastPacketProgress: number; frame: number; outputTime: number; hasVideo: boolean; failure?: StreamFailure; proxy: boolean
+  startedAt: number; lastPacketProgress: number; frame: number; outputTime: number; hasVideo: boolean; seenFrameMetric: boolean; audioOnly: boolean; aacBsfIncompatible: boolean; failure?: StreamFailure; proxy: boolean
   readFailure?: () => StreamFailure | undefined
   readCommercialBreak?: () => boolean
   onUrlRotated?: (url: string, generation: string) => void
@@ -150,8 +152,8 @@ interface RoleSession {
   role: Role; readonly sessionToken: string; generation: string; directory: string; url?: string; resolve: (hlsOnly?: boolean) => Promise<BufferInput>; cancelled: boolean
   staged: boolean; onState?: (state: BufferState) => void; onSessionState?: (state: BufferState) => void; stagedDiscard?: Promise<void>
   run?: Run; nextRun: number; nextSequence: number; removedDiscontinuities: number; segments: Segment[]
-  discarded: { uri: string; deleteAfter: number }[]; attempts: number; retry?: unknown
-  adaptiveHeight?: number; adaptiveAttempts: number; preSegmentAuthFailures: number; lastPreSegmentAuthFailure?: StreamFailure; hlsOnly: boolean; notice?: BufferNotice
+  discarded: { uri: string; deleteAfter: number; retries?: number }[]; attempts: number; retry?: unknown
+  adaptiveHeight?: number; adaptiveAttempts: number; preSegmentAuthFailures: number; lastPreSegmentAuthFailure?: StreamFailure; hlsOnly: boolean; disableAacBsf: boolean; notice?: BufferNotice
   outputContainer?: 'fmp4' | 'ts'
   media?: Readonly<MediaNetworkOptions>
 }
@@ -164,7 +166,9 @@ const GENERATION_TOKEN = /^[a-zA-Z0-9_-]{1,128}$/
 // independently selected by summed EXTINF durations, never by this count.
 const RAW_MANIFEST_SEGMENTS = 8192
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
-const PUBLISH_RETRY_MS = [10, 25, 50, 100] as const
+const PUBLISH_RETRY_MS = [10, 25, 50, 100, 150, 200] as const
+const MAX_DISCARD_RETRIES = 20
+const TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
 const PENDING_CLEANUP_RETRY_MS = 500
 
 export class BufferManager {
@@ -227,7 +231,7 @@ export class BufferManager {
     if (previous) this.cancel(previous)
     const session: RoleSession = {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: false,
-      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false,
+      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
     }
     this.roles.set(role, session)
     this.emit(session, 'starting')
@@ -270,7 +274,7 @@ export class BufferManager {
     const generation = allocateGeneration(options?.generation)
     const session: RoleSession = {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: true, onState,
-      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false,
+      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
     }
     this.stagedSessions.add(session)
     this.triggerPendingCleanupSweep()
@@ -449,7 +453,9 @@ export class BufferManager {
     const commercialBreak = commercialBreakFor(session)
     const payload: BufferState = {
       role: session.role, state, seconds: duration(session.segments),
-      hasVideo: session.run?.hasVideo ?? false, completeSegments: session.segments.length,
+      hasVideo: session.run?.hasVideo ?? false,
+      ...(session.run?.audioOnly ? { audioOnly: true } : {}),
+      completeSegments: session.segments.length,
       generation: session.generation,
       ...(session.url ? { url: session.url } : {}),
       ...(Number.isFinite(this.retryLimit(session)) ? { retriesRemaining: Math.max(0, this.retryLimit(session) - session.attempts)
@@ -521,7 +527,7 @@ export class BufferManager {
     if (!this.current(session)) return
     const now = this.clock.now()
     const run: Run = { id: session.nextRun++, directory: session.directory, published: false, exited: false, finishing: false, lastSequence: -1, lastProgress: now,
-      startedAt: now, lastPacketProgress: now, frame: 0, outputTime: -1, hasVideo: false, proxy: false }
+      startedAt: now, lastPacketProgress: now, frame: 0, outputTime: -1, hasVideo: false, seenFrameMetric: false, audioOnly: false, aacBsfIncompatible: false, proxy: false }
     session.run = run
     try {
       const tool = typeof this.options.ffmpegPath === 'function' ? await this.options.ffmpegPath() : this.options.ffmpegPath ?? await locateTool('ffmpeg')
@@ -562,7 +568,7 @@ export class BufferManager {
         run.targetGeneration = nextGeneration
       }
       let args: string[]
-      try { args = buildFfmpegArgs(input, run.directory, run.id, run.transport?.audioInput, Boolean(session.adaptiveHeight || input.fmp4)) } catch (error) {
+      try { args = buildFfmpegArgs(input, run.directory, run.id, run.transport?.audioInput, Boolean(session.adaptiveHeight || input.fmp4), !session.disableAacBsf && input.aacAdtsToAsc !== false) } catch (error) {
         run.failure = classifyNetworkFailure(error, 'resolve')
         if (input.adaptive) await this.finish(session, run, 'invalid-buffer-input')
         else this.fail(session, 'invalid-buffer-input')
@@ -579,7 +585,7 @@ export class BufferManager {
       run.onUrlRotated = input.onUrlRotated
       run.onRunPublished = input.onRunPublished
       const child: BufferChild = (this.options.spawn ?? spawn)(tool, args, {
-        shell: false, windowsHide: true, detached: process.platform !== 'win32',
+        cwd: run.directory, shell: false, windowsHide: true, detached: process.platform !== 'win32',
         env: cleanProxyEnvironment(process.env),
         stdio: input.adaptive ? ['pipe', 'pipe', 'pipe', ...(run.transport?.extraPipe ? ['pipe' as const] : [])] : ['ignore', 'pipe', 'pipe'],
       })
@@ -587,9 +593,15 @@ export class BufferManager {
       child.once('error', error => { run.failure = classifyNetworkFailure(error); void this.finish(session, run, 'ffmpeg-launch-failed') })
       child.once('close', () => { run.exited = true; void this.finish(session, run, 'upstream-ended') })
       // Raw diagnostics may contain credentials; only bounded, redacted details cross IPC.
+      let stderrTail = ''
       child.stderr?.on?.('data', data => {
         if (!this.current(session, run) || run.finishing) return
-        const failure = classifyFfmpegStderr(String(data))
+        const chunk = String(data)
+        stderrTail = (stderrTail + chunk).slice(-2048)
+        if (!session.disableAacBsf && /(?:bitstream filter[^\r\n]*aac_adtstoasc|aac_adtstoasc[^\r\n]*not supported|Error initializing bitstream filter:\s*aac_adtstoasc)/i.test(stderrTail)) {
+          run.aacBsfIncompatible = true
+        }
+        const failure = classifyFfmpegStderr(chunk)
         if (failure) run.failure = run.proxy && failure.stage === 'connect' && failure.code !== 'tls-certificate'
           ? { ...classifyNetworkFailure(undefined, 'proxy'), detail: failure.detail } : failure
       })
@@ -602,12 +614,25 @@ export class BufferManager {
         const lines = progress.split(/\r?\n/)
         progress = lines.pop() ?? ''
         for (const line of lines) {
-          const match = /^(frame|out_time_us)=(\d{1,16})$/.exec(line)
+          const match = /^(frame|out_time_us|progress)=([^\r\n]+)$/.exec(line)
           if (!match) continue
-          const value = Number(match[2])
-          if (!Number.isSafeInteger(value)) continue
-          if (match[1] === 'frame' && value > run.frame) { run.frame = value; run.hasVideo = true; run.lastPacketProgress = this.clock.now() }
-          else if (match[1] === 'out_time_us' && value > run.outputTime) { run.outputTime = value; run.lastPacketProgress = this.clock.now() }
+          if (match[1] === 'frame') {
+            if (!/^\d{1,16}$/.test(match[2]!)) continue
+            const value = Number(match[2])
+            if (!Number.isSafeInteger(value)) continue
+            run.seenFrameMetric = true
+            run.audioOnly = false
+            if (value > run.frame) { run.frame = value; run.hasVideo = true; run.lastPacketProgress = this.clock.now() }
+          } else if (match[1] === 'out_time_us') {
+            if (!/^\d{1,16}$/.test(match[2]!)) continue
+            const value = Number(match[2])
+            if (!Number.isSafeInteger(value)) continue
+            if (value > run.outputTime) { run.outputTime = value; run.lastPacketProgress = this.clock.now() }
+          } else if (match[1] === 'progress' && (match[2] === 'continue' || match[2] === 'end')) {
+            // FFmpeg always emits `frame=` before `progress=` when any video stream is mapped.
+            // Advancing `out_time_us` with a completed progress block and no `frame=` metric identifies an audio-only stream.
+            if (!run.seenFrameMetric && run.outputTime > 0) run.audioOnly = true
+          }
         }
         this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
       })
@@ -639,7 +664,7 @@ export class BufferManager {
   }
 
   private isReady(session: RoleSession, run: Run): boolean {
-    return run.hasVideo && run.lastSequence >= 0 && session.segments.length > 0 && duration(session.segments) >= this.ready
+    return (run.hasVideo || run.audioOnly) && run.lastSequence >= 0 && session.segments.length > 0 && duration(session.segments) >= this.ready
   }
 
   private schedulePoll(session: RoleSession, run: Run): void {
@@ -652,7 +677,7 @@ export class BufferManager {
       await this.refresh(session, run)
       if (!this.current(session, run) || run.finishing) return
       const now = this.clock.now()
-      const readyBefore = run.hasVideo && run.lastSequence >= 0
+      const readyBefore = (run.hasVideo || run.audioOnly) && run.lastSequence >= 0
       // Copy mode closes a segment only at the next keyframe. Active packet progress
       // protects long GOPs, while a separate sealing deadline bounds broken muxers.
       // Once playback has produced media, always enforce a bounded mid-stream stall check
@@ -661,9 +686,9 @@ export class BufferManager {
       const configuredStall = session.media?.stallTimeoutMs
       const stallMs = configuredStall === undefined ? this.stallMs : configuredStall > 0 ? configuredStall : (readyBefore ? this.stallMs : 0)
       const firstSegmentMs = session.media?.startupTimeoutMs ?? this.firstSegmentMs
-      const sealBudget = run.lastSequence < 0 ? firstSegmentMs : stallMs > 0 ? Math.max(stallMs, lastDuration * 2000 + 10_000) : 0
+      const sealBudget = !readyBefore ? firstSegmentMs : stallMs > 0 ? Math.max(stallMs, lastDuration * 2000 + 10_000) : 0
       const idle = stallMs > 0 && now - Math.max(run.lastProgress, run.lastPacketProgress) >= stallMs
-      const unsealed = sealBudget > 0 && now - (run.lastSequence < 0 ? run.startedAt : run.lastProgress) >= sealBudget
+      const unsealed = sealBudget > 0 && now - (!readyBefore ? run.startedAt : run.lastProgress) >= sealBudget
       if (idle || unsealed) {
         run.failure ??= classifyNetworkFailure(undefined, readyBefore ? 'stall' : 'playback-not-ready')
         this.emit(session, 'stalled', { failure: run.failure })
@@ -687,7 +712,8 @@ export class BufferManager {
       if ((await stat(manifest)).size > MAX_MANIFEST_BYTES) throw new Error('manifest too large')
       raw = await readFile(manifest, 'utf8')
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || (code !== undefined && TRANSIENT_FS_CODES.has(code))) return
       throw error
     }
     if (!this.current(session, run)) return
@@ -709,7 +735,13 @@ export class BufferManager {
       if (segment.init && segment.init !== `init_${run.id}.mp4`) throw new Error('unexpected init generation')
       // A published EXTINF must refer to a real, nonempty file closed by temp_file.
       const sealedPath = path.join(run.directory, segment.uri)
-      const sealed = await stat(sealedPath)
+      let sealed: Awaited<ReturnType<typeof stat>>
+      try { sealed = await stat(sealedPath) }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== undefined && TRANSIENT_FS_CODES.has(code)) break
+        throw error
+      }
       if (!sealed.isFile() || sealed.size === 0) throw new Error('empty or missing sealed segment')
       // Warm the hot-segment memory cache before publishing the playlist so the handle is
       // closed before later retention deletes and immediate player reads hit memory.
@@ -838,10 +870,31 @@ export class BufferManager {
         this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
       }
     }
-    const discarded = session.discarded.filter(item => item.deleteAfter <= this.clock.now())
-    session.discarded = session.discarded.filter(item => item.deleteAfter > this.clock.now())
-    for (const item of discarded) this.route.evictSegment(session.role, session.generation, item.uri)
-    await Promise.all(discarded.map(item => rm(path.join(session.directory, item.uri), { force: true })))
+    const evictNow = this.clock.now()
+    const due: RoleSession['discarded'] = []
+    const retained: RoleSession['discarded'] = []
+    for (const item of session.discarded) {
+      if (item.deleteAfter <= evictNow) due.push(item)
+      else retained.push(item)
+    }
+    session.discarded = retained
+    for (const item of due) this.route.evictSegment(session.role, session.generation, item.uri)
+    if (due.length) {
+      await Promise.all(due.map(async item => {
+        try {
+          await rm(path.join(session.directory, item.uri), { force: true })
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code !== undefined && TRANSIENT_FS_CODES.has(code)) {
+            if ((item.retries ?? 0) < MAX_DISCARD_RETRIES) {
+              session.discarded.push({ uri: item.uri, deleteAfter: evictNow + Math.max(this.pollMs, 1000), retries: (item.retries ?? 0) + 1 })
+            }
+            return
+          }
+          throw error
+        }
+      }))
+    }
   }
   private async writePlaylist(
     session: RoleSession,
@@ -874,7 +927,7 @@ export class BufferManager {
         // Windows playlist readers briefly block replacement. Keep the complete old
         // playlist available while retrying, and bound persistent filesystem failures.
         const delay = PUBLISH_RETRY_MS[attempt]
-        if (delay === undefined || !['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+        if (delay === undefined || !TRANSIENT_FS_CODES.has((error as NodeJS.ErrnoException).code ?? '')) throw error
         await new Promise<void>(resolve => setTimeout(resolve, delay))
       }
     }
@@ -903,15 +956,23 @@ export class BufferManager {
       await this.refresh(session, run)
       if (run.child && !run.exited) await this.kill(run.child)
       if (!this.current(session, run)) return
-      await rm(path.join(run.directory, `raw_${run.id}.m3u8`), { force: true })
+      await rm(path.join(run.directory, `raw_${run.id}.m3u8`), { force: true, maxRetries: 4, retryDelay: 25 }).catch(() => {})
       if (run.directory !== session.directory) {
         this.retireDirectoryInBackground(run.directory)
       }
     } catch { this.fail(session, 'buffer-write-failed'); return }
     if (!this.current(session, run)) return
+    // Non-AAC direct audio tracks (Opus, AC-3, E-AC-3, MP3) reject `-bsf:a aac_adtstoasc`
+    // during muxer init. Retry immediately without that bitstream filter and without burning a reconnect slot.
+    if (run.aacBsfIncompatible && !session.disableAacBsf && !run.hasVideo && !run.audioOnly && run.lastSequence < 0) {
+      session.disableAacBsf = true
+      this.emit(session, 'buffering')
+      session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session) }, 0)
+      return
+    }
     const failure = run.failure ?? classifyNetworkFailure(undefined,
       reason === 'source-resolve-failed' ? 'resolve' : reason === 'upstream-stalled' ? 'stall'
-        : !run.hasVideo || run.lastSequence < 0 ? 'playback-not-ready' : 'connect')
+        : !(run.hasVideo || run.audioOnly) || run.lastSequence < 0 ? 'playback-not-ready' : 'connect')
     // Incompatible codec/container remuxing before any segment will not self-heal on retry.
     if (!session.segments.length && (failure.code === 'media-codec-unsupported' || failure.code === 'media-format-invalid')) {
       this.emit(session, 'failed', { reason, failure, retriesRemaining: 0 })
@@ -1089,7 +1150,8 @@ export function parseHlsSegments(text: string): { sequence: number; segments: Hl
   return { sequence, segments }
 }
 
-export function buildFfmpegArgs(input: BufferInput, directory: string, runId: number, audioInput = 'pipe:3', forceFmp4 = false): string[] {
+export function buildFfmpegArgs(input: BufferInput, directory: string, runId: number, audioInput = 'pipe:3', forceFmp4 = false, useAacAdtsBsf = true): string[] {
+  const aacBsf = useAacAdtsBsf && input.aacAdtsToAsc !== false
   if (input.adaptive) {
     if (!['webm', 'mp4'].includes(input.adaptive.videoContainer)) throw new Error('invalid adaptive input')
     if (audioInput !== 'pipe:3' && !/^\\\\\.\\pipe\\stream-syncer-[a-f0-9-]+$/.test(audioInput)) throw new Error('invalid audio pipe')
@@ -1103,7 +1165,7 @@ export function buildFfmpegArgs(input: BufferInput, directory: string, runId: nu
       '-f', input.adaptive.videoContainer === 'webm' ? 'matroska' : 'mov', '-i', 'pipe:0',
       '-protocol_whitelist', audioInput === 'pipe:3' ? 'pipe' : 'file',
       '-analyzeduration', '1000000', '-probesize', '1048576', '-f', 'mov', '-i', audioInput,
-      '-map', '0:v:0', '-map', '1:a:0', ...hlsOutput(directory, runId, true, true)]
+      '-map', '0:v:0', '-map', '1:a:0', ...hlsOutput(directory, runId, true, true, false, aacBsf)]
   }
   const dual = Boolean(input.audioUrl)
   const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-progress', 'pipe:1', '-stats_period', '0.5']
@@ -1117,6 +1179,7 @@ export function buildFfmpegArgs(input: BufferInput, directory: string, runId: nu
   // Only MPEG-TS / unknown ADTS inputs need aac_adtstoasc when muxing into fMP4;
   // fMP4/FLV inputs already carry AudioSpecificConfig, and E-AC-3 is rejected by aac_adtstoasc.
   const adtsToAsc = useFmp4
+    && aacBsf
     && !eac3
     && input.inputContainer !== 'fmp4'
     && input.inputContainer !== 'flv'
@@ -1171,6 +1234,10 @@ function hlsOutput(directory: string, runId: number, fmp4: boolean, dual: boolea
   // process working directory instead of the buffer, and the player can never load it.
   // Forward slashes are valid Windows paths and keep every output next to the playlist.
   const dir = process.platform === 'win32' ? directory.replace(/\\/g, '/') : directory
+  // FFmpeg's HLS muxer expands `%d`-like sequences in `-hls_segment_filename` without unescaping `%%`.
+  // When `directory` contains `%`, pass a relative segment template and rely on `cwd: run.directory`.
+  const segmentTemplate = `segment_${runId}_%09d.${fmp4 ? 'm4s' : 'ts'}`
+  const segmentFilename = dir.includes('%') ? segmentTemplate : path.posix.join(dir, segmentTemplate)
   // In FFmpeg 9+, -thread_queue_size is an output muxer option (also accepted on output in FFmpeg 8).
   return ['-c', 'copy', '-sn', '-dn',
     ...(dual ? ['-thread_queue_size', '512'] : []),
@@ -1178,7 +1245,7 @@ function hlsOutput(directory: string, runId: number, fmp4: boolean, dual: boolea
     ...(adtsToAsc ? ['-bsf:a', 'aac_adtstoasc'] : []),
     '-f', 'hls', '-hls_time', '2', '-hls_list_size', String(RAW_MANIFEST_SEGMENTS), '-hls_flags', 'temp_file+program_date_time+omit_endlist',
     ...(fmp4 ? ['-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', `init_${runId}.mp4`] : []),
-    '-hls_segment_filename', path.posix.join(dir, `segment_${runId}_%09d.${fmp4 ? 'm4s' : 'ts'}`), path.posix.join(dir, `raw_${runId}.m3u8`)]
+    '-hls_segment_filename', segmentFilename, path.posix.join(dir, `raw_${runId}.m3u8`)]
 }
 function duration(segments: HlsSegment[]): number { return Math.round(segments.reduce((total, segment) => total + segment.duration, 0) * 1_000_000) / 1_000_000 }
 function commercialBreakFor(session: RoleSession): BufferCommercialBreak | undefined {
@@ -1205,9 +1272,31 @@ function allocateGeneration(requested?: string): string {
 }
 function assertRole(role: Role): void { if (!isStreamId(role)) throw new Error('无效的播放会话') }
 
+function isProcessGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH'
+  }
+}
+
+function isChildAlreadyClosed(child: BufferChild): boolean {
+  const proc = child as {
+    exitCode?: number | null
+    signalCode?: NodeJS.Signals | null
+    stdio?: Array<{ readableEnded?: boolean; destroyed?: boolean; closed?: boolean } | null>
+  }
+  if (proc.exitCode == null && proc.signalCode == null) return false
+  if (!Array.isArray(proc.stdio)) return false
+  return proc.stdio.every(stream => !stream || Boolean(stream.destroyed || stream.closed || stream.readableEnded))
+}
+
 /** ffmpeg is detached on POSIX, so the process group is the whole child tree. */
 export async function killProcessTree(child: BufferChild): Promise<void> {
   if (!child.pid) { child.kill('SIGKILL'); return }
+  if (isChildAlreadyClosed(child)) return
+  const pid = child.pid
   let closeTimer: ReturnType<typeof setTimeout>
   let hasClosed = false
   const closed = new Promise<void>((resolve, reject) => {
@@ -1216,21 +1305,23 @@ export async function killProcessTree(child: BufferChild): Promise<void> {
   })
   void closed.catch(() => {})
   try {
-  if (process.platform === 'win32') {
-    await new Promise<void>((resolve, reject) => {
-      const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
-      const killer = spawn(executable, ['/PID', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' })
-      const timer = setTimeout(() => { killer.kill(); child.kill('SIGKILL'); reject(new Error('process tree termination timed out')) }, 5000)
-      killer.once('error', () => { clearTimeout(timer); child.kill('SIGKILL'); reject(new Error('process tree termination failed')) })
-      killer.once('close', (code) => {
-        clearTimeout(timer)
-        if (code !== 0 && !hasClosed) { child.kill('SIGKILL'); reject(new Error('process tree termination failed')) }
-        else resolve()
+    if (process.platform === 'win32') {
+      await new Promise<void>((resolve, reject) => {
+        const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
+        const killer = spawn(executable, ['/PID', String(pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' })
+        const timer = setTimeout(() => { killer.kill(); child.kill('SIGKILL'); reject(new Error('process tree termination timed out')) }, 5000)
+        killer.once('error', () => { clearTimeout(timer); child.kill('SIGKILL'); reject(new Error('process tree termination failed')) })
+        killer.once('close', (code) => {
+          clearTimeout(timer)
+          // taskkill exits 128 when the process exited naturally just before termination;
+          // treat an already-gone PID (ESRCH) as a successful termination rather than an error.
+          if (code !== 0 && !hasClosed && !isProcessGone(pid)) { child.kill('SIGKILL'); reject(new Error('process tree termination failed')) }
+          else resolve()
+        })
       })
-    })
-  } else {
-    try { process.kill(-child.pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
-  }
-  await closed
+    } else {
+      try { process.kill(-pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
+    }
+    if (!hasClosed && !isChildAlreadyClosed(child)) await closed
   } finally { clearTimeout(closeTimer!) }
 }

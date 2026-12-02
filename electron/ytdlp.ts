@@ -6,7 +6,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import path from 'node:path'
 import { locateTool, locateYouTubePotProvider, type ToolSettings, type ToolContext, type YouTubePotProvider } from './toolLocator'
 import { killProcessTree } from './bufferManager'
-import { youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
+import { parseYouTubeUrl, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
 import { prepareScriptOnlyPotPlugin, type PrivatePotPlugin } from './potPlugin'
 import { DIAGNOSTIC_CODES, type DiagnosticCode, type DiagnosticEvent, type DiagnosticFormatSummary } from './diagnosticContracts'
 import { isProxyConnectFailure, markProxyConnectFailure } from '../server/proxyDispatcher'
@@ -46,6 +46,7 @@ export function ytDlpProxyConnectionError(detail?: unknown): StreamFailureError 
 export interface YoutubeCookieControls {
   invalidate(): void
   sync(): { hadAuth: boolean; hasAuth: boolean; stale?: boolean }
+  reset?(): void
   checkpoint?(): (options?: { keep?: boolean; allowAuthLoss?: boolean }) => void
   signal?: AbortSignal
 }
@@ -65,7 +66,26 @@ type DiagnosticContext = {
   sourceUrl?: string
 }
 type ChildStage = 'hls' | 'hls-fallback' | 'adaptive' | 'huya'
+type YtDlpPlatform = 'youtube' | 'huya'
+const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be'])
 const fixedCodes = new Set<string>(DIAGNOSTIC_CODES)
+
+/** Strict URL/domain allowlist so non-YouTube URLs can never enter the credentialed YouTube branch. */
+export function classifyYtDlpTarget(rawUrl: string): YtDlpPlatform | null {
+  if (typeof rawUrl !== 'string' || /[\x00-\x1f\x7f]/.test(rawUrl)) return null
+  let parsed: URL
+  try { parsed = new URL(rawUrl) } catch { return null }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return null
+  const host = parsed.hostname.toLowerCase()
+  if (host === 'www.huya.com' && !parsed.search && !parsed.hash && /^\/[1-9]\d{0,15}$/.test(parsed.pathname)) return 'huya'
+  if (YOUTUBE_HOSTS.has(host) && parseYouTubeUrl(rawUrl) !== null) return 'youtube'
+  return null
+}
+
+function destroyChildStdio(child: ChildProcess): void {
+  try { (child.stdout as { destroy?: () => void } | null)?.destroy?.() } catch { /* Ignore mock streams. */ }
+  try { (child.stderr as { destroy?: () => void } | null)?.destroy?.() } catch { /* Ignore mock streams. */ }
+}
 
 function fixedCode(value: unknown, fallback: DiagnosticCode): DiagnosticCode {
   return typeof value === 'string' && (fixedCodes.has(value) || /^http-[45]\d{2}$/.test(value)) ? value as DiagnosticCode : fallback
@@ -207,6 +227,7 @@ function fatalStderr(stderr: string): string {
 /** Captured metadata is private and bounded; stderr is classified, never returned. */
 export class YtDlpRunner {
   private readonly children = new Set<ChildProcess>()
+  private readonly activeStops = new Map<ChildProcess, () => void>()
   private readonly pending = new Set<Promise<unknown>>()
   private readonly terminations = new WeakMap<ChildProcess, Promise<void>>()
   private readonly disposeController = new AbortController()
@@ -225,17 +246,24 @@ export class YtDlpRunner {
     diagnostic?: (event: YtDlpDiagnostic) => void
   }) {}
 
-  async resolve(url: string, adaptive = true, network: NetworkContext = networkContext(/huya\.com/.test(url) ? 'huya' : 'youtube'), diagnostic?: (event: YtDlpDiagnostic) => void): Promise<unknown> {
+  async resolve(url: string, adaptive = true, network?: NetworkContext, diagnostic?: (event: YtDlpDiagnostic) => void): Promise<unknown> {
     const extractionId = ++this.extractionSequence
     const observers = new Set([this.options.diagnostic, diagnostic])
-    const context: DiagnosticContext = { media: network.media, signal: network.signal, sourceUrl: url, emit: event => {
+    const target = classifyYtDlpTarget(url)
+    const resolvedNetwork = network ?? (target ? networkContext(target) : undefined)
+    const context: DiagnosticContext = { media: resolvedNetwork?.media, signal: resolvedNetwork?.signal, sourceUrl: url, emit: event => {
       // Observers are isolated from both the acquisition and each other's mutable copies.
       for (const observer of observers) {
         try { observer?.(structuredClone({ ...event, extractionId })) } catch { /* Diagnostics must not affect extraction. */ }
       }
     } }
     context.emit({ stage: 'resolve', status: 'started', adaptive })
-    const operation = this.run(url, adaptive, network, context)
+    if (!target || !resolvedNetwork) {
+      const error = new StreamFailureError({ stage: 'resolve', code: 'host-not-allowed', message: '媒体域名未获允许' })
+      context.emit({ stage: 'resolve', status: 'failed', code: errorCode(error, 'extractor-failed') })
+      throw error
+    }
+    const operation = this.run(url, target, adaptive, resolvedNetwork, context)
     this.pending.add(operation)
     try {
       const result = await operation
@@ -249,8 +277,9 @@ export class YtDlpRunner {
     } finally { this.pending.delete(operation) }
   }
 
-  private async run(url: string, adaptive: boolean, network: NetworkContext, context: DiagnosticContext): Promise<unknown> {
+  private async run(url: string, target: YtDlpPlatform, adaptive: boolean, network: NetworkContext, context: DiagnosticContext): Promise<unknown> {
     if (this.disposed) throw new Error('取流服务已关闭')
+    if (context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
     context.emit({ stage: 'route', status: 'started' })
     let route: Awaited<ReturnType<NetworkContext['route']>>
     try { route = await network.route(url) }
@@ -261,22 +290,24 @@ export class YtDlpRunner {
     }
     const candidates = routeCandidates(route)
     for (let index = 0; index < candidates.length; index++) {
+      if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
       const candidate = candidates[index]!
       if (candidate.kind === 'unsupported' && index + 1 < candidates.length) continue
       context.emit({ stage: 'route', status: candidate.kind === 'unsupported' ? 'failed' : 'resolved', route: candidate.kind,
         ...(candidate.reason ? { routeReason: candidate.reason } : {}) })
-      try { return await this.runOnRoute(url, adaptive, ytDlpProxyUrl(candidate), context) }
+      try { return await this.runOnRoute(url, target, adaptive, ytDlpProxyUrl(candidate), context) }
       catch (error) {
-        if (candidate.kind === 'direct' || candidate.kind === 'unsupported' || index + 1 === candidates.length
+        if (this.disposed || context.signal?.aborted
+          || candidate.kind === 'direct' || candidate.kind === 'unsupported' || index + 1 === candidates.length
           || !isProxyConnectFailure(error)) throw error
       }
     }
     throw new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '系统代理没有可用的出网方式' })
   }
 
-  private async runOnRoute(url: string, adaptive: boolean, proxyUrl: string, context: DiagnosticContext): Promise<unknown> {
+  private async runOnRoute(url: string, target: YtDlpPlatform, adaptive: boolean, proxyUrl: string, context: DiagnosticContext): Promise<unknown> {
     const executable = await locateTool('yt-dlp', this.options.settings, this.options.env, this.options.toolContext)
-    if (/^https:\/\/www\.huya\.com\/[1-9]\d{0,15}$/.test(url)) {
+    if (target === 'huya') {
       // Huya's last-resort extractor is anonymous and never loads YouTube cookies,
       // PO providers, external plugins or JavaScript runtimes. Reuse the bounded pipe.
       return this.runChild(executable, [
@@ -311,11 +342,12 @@ export class YtDlpRunner {
           cookiesInvalidated: () => invalidated,
         }
         if (this.disposed) throw new Error('取流服务已关闭')
+        if (context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
         const primaryCheckpoint = controls?.checkpoint?.()
         const args = [
           '--ignore-config', '--no-cache-dir', '--no-playlist', '--no-progress',
           '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
-          '--no-js-runtimes', '--js-runtimes', `node:${this.options.electronPath}`,
+          '--no-plugin-dirs', '--no-js-runtimes', '--js-runtimes', `node:${this.options.electronPath}`,
           '--no-remote-components', '--skip-download', '--print', YOUTUBE_METADATA_TEMPLATE,
           ...(cookiePath ? ['--cookies', cookiePath] : []), '--', url,
         ]
@@ -326,7 +358,7 @@ export class YtDlpRunner {
               plugin = await prepareScriptOnlyPotPlugin(provider.pluginDir)
               context.emit({ stage: 'provider', status: 'prepared', client: 'default', providerConfigured: true, providerOutcome: 'unconfirmed' })
               const providerArgs = [
-                '--no-plugin-dirs', '--plugin-dirs', plugin.pluginDir,
+                '--plugin-dirs', plugin.pluginDir,
                 '--extractor-args', `youtubepot-bgutilscript:server_home=${provider.serverHome}`,
               ]
               // Default clients can return both HLS and adaptive pairs in one extraction.
@@ -339,11 +371,14 @@ export class YtDlpRunner {
               try { info = await extract('default', 'hls') } catch (error) {
                 if (shouldSkipPlainFallback(error) || invalidated) throw error
                 if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
+                // Rebuild temporary cookies in case the failed/killed run left them truncated.
+                controls?.reset?.()
                 // A broken provider must not disable the plain, cookie-aware HLS path.
                 providerFailed = true
                 info = await this.runChild(executable, args, 'hls', proxyUrl, context)
               }
               if (!providerFailed && isLiveMetadata(info) && !youtubeAdaptiveFormats(info, 0).length) {
+                if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
                 const hasPlayableHls = youtubeFormats(info).length > 0 || youtubeSeparatedHlsFormats(info, 0).length > 0
                 // Supplementary web extraction is best-effort for higher qualities:
                 // never let its failure or cookie warning invalidate an already-succeeded stream.
@@ -359,7 +394,8 @@ export class YtDlpRunner {
                   finishCheckpoint?.({ keep: !supplementaryInvalidated, allowAuthLoss: false })
                   info = mergeAdaptiveFormats(info, adaptiveInfo)
                 } catch (error) {
-                  finishCheckpoint?.({ keep: false })
+                  if (finishCheckpoint) finishCheckpoint({ keep: false })
+                  else if (!supplementaryInvalidated) controls?.reset?.()
                   if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
                   if (!hasPlayableHls && shouldSkipPlainFallback(error) && !isCookiesInvalidatedError(error)) throw error
                 }
@@ -371,6 +407,7 @@ export class YtDlpRunner {
               context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', code: 'provider-prepare-failed', providerConfigured: true, providerOutcome: 'warning' })
             } finally { await plugin?.dispose().catch(() => {}) }
           }
+          if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
           context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', providerConfigured: false, providerOutcome: 'not-requested' })
           return await this.recoverHls(executable, args, await this.runChild(executable, args, 'hls', proxyUrl, context), proxyUrl, adaptive, context, undefined, controls)
         } catch (error) {
@@ -428,7 +465,8 @@ export class YtDlpRunner {
           context.emit({ stage: 'provider', status: 'prepared', client: 'web_safari', providerConfigured: true, providerOutcome: 'unconfirmed' })
         } catch { context.emit({ stage: 'provider', status: 'failed', client: 'web_safari', code: 'provider-prepare-failed', providerConfigured: true, providerOutcome: 'warning' }) }
       }
-      const fallbackArgs = ['--no-plugin-dirs',
+      if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
+      const fallbackArgs = [
         ...(plugin && provider ? ['--plugin-dirs', plugin.pluginDir, '--extractor-args', `youtubepot-bgutilscript:server_home=${provider.serverHome}`] : []),
         '--extractor-args', 'youtube:player_client=web_safari']
       const recovered = await this.runChild(executable, [...args.slice(0, -2), ...fallbackArgs, ...args.slice(-2)], 'hls-fallback', proxyUrl, supplementaryContext)
@@ -480,15 +518,17 @@ export class YtDlpRunner {
       event({ status: 'failed', code: 'runtime-unavailable' })
       return Promise.reject(Object.assign(new Error('取流网络运行时不可用'), { code: 'runtime-unavailable' }))
     }
-    // Only this child tree inherits the bootstrap. Forward slashes keep Windows
-    // paths intact in Node's NODE_OPTIONS parser, including paths with spaces.
-    env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --require="${runtime.replace(/\\/g, '/')}"`.trim()
+    // Strip inherited host NODE_OPTIONS (e.g. --trace-warnings / --inspect) so EJS never
+    // receives unexpected stderr noise. Forward slashes keep Windows paths intact with spaces.
+    env.NODE_OPTIONS = `--require="${runtime.replace(/\\/g, '/')}"`
     return new Promise((resolve, reject) => {
       let stdout = ''
       let stdoutBytes = 0
       let stderr = ''
       let stopReason: YtDlpDiagnostic['stopReason']
       let settled = false
+      let exitCode: number | null = null
+      let exitGraceTimer: ReturnType<typeof setTimeout> | undefined
       let child: ChildProcess
       try {
         child = (this.options.spawn ?? spawn)(executable, ['--proxy', proxyUrl, ...args], {
@@ -500,35 +540,14 @@ export class YtDlpRunner {
         return
       }
       this.children.add(child)
-      const stop = (reason: NonNullable<YtDlpDiagnostic['stopReason']>) => {
-        if (stopReason) return
-        stopReason = reason
-        stdout = ''
-        void this.terminate(child)
+      const finish = () => {
+        clearTimeout(timer)
+        clearTimeout(exitGraceTimer)
+        context.signal?.removeEventListener('abort', abort)
+        this.children.delete(child)
+        this.activeStops.delete(child)
       }
-      const configuredTimeoutMs = context.media?.startupTimeoutMs && context.media.startupTimeoutMs > 0
-        ? context.media.startupTimeoutMs : 120_000
-      const timeoutMs = this.options.timeoutMs ?? configuredTimeoutMs
-      const timer = timeoutMs > 0 ? setTimeout(() => stop('timeout'), timeoutMs) : undefined
-      const abort = () => stop('cancelled')
-      context.signal?.addEventListener('abort', abort, { once: true })
-      if (context.signal?.aborted) abort()
-      const finish = () => { clearTimeout(timer); context.signal?.removeEventListener('abort', abort); this.children.delete(child) }
-      child.stdout?.on('data', (chunk: Buffer) => {
-        if (stopReason || this.disposed) return
-        stdoutBytes += chunk.length
-        if (stdoutBytes > MAX_METADATA_BYTES) { stop('output-limit'); return }
-        stdout += chunk.toString('utf8')
-      })
-      child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-32_768) })
-      child.once('error', error => {
-        if (settled) return
-        settled = true
-        finish()
-        event({ status: 'failed', code: 'spawn-failed' })
-        reject(Object.assign(new Error('无法启动 yt-dlp，请检查工具路径'), { code: 'spawn-failed', detail: diagnosticDetails(error) }))
-      })
-      child.once('close', (code) => {
+      const complete = (code: number | null) => {
         if (settled) return
         settled = true
         finish()
@@ -616,7 +635,55 @@ export class YtDlpRunner {
           event({ ...completed, status: 'failed', code: 'invalid-metadata', stopped: false })
           reject(Object.assign(new Error('yt-dlp 返回无效的媒体信息'), { code: 'invalid-metadata', detail: diagnosticDetails(error) }))
         }
+      }
+      const stop = (reason: NonNullable<YtDlpDiagnostic['stopReason']>) => {
+        if (stopReason) return
+        stopReason = reason
+        stdout = ''
+        void this.terminate(child).finally(() => {
+          // If an orphaned grandchild inherited stdio handles on Windows, 'close' may never arrive
+          // after termination. Destroy parent pipe ends and settle so runChild/dispose cannot hang.
+          if (settled) return
+          destroyChildStdio(child)
+          complete(exitCode)
+        })
+      }
+      this.activeStops.set(child, () => stop('cancelled'))
+      const configuredTimeoutMs = context.media?.startupTimeoutMs && context.media.startupTimeoutMs > 0
+        ? context.media.startupTimeoutMs : 120_000
+      const timeoutMs = this.options.timeoutMs ?? configuredTimeoutMs
+      const timer = timeoutMs > 0 ? setTimeout(() => stop('timeout'), timeoutMs) : undefined
+      const abort = () => stop('cancelled')
+      context.signal?.addEventListener('abort', abort, { once: true })
+      if (context.signal?.aborted) abort()
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (stopReason || this.disposed) return
+        stdoutBytes += chunk.length
+        if (stdoutBytes > MAX_METADATA_BYTES) { stop('output-limit'); return }
+        stdout += chunk.toString('utf8')
       })
+      child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-32_768) })
+      child.once('error', error => {
+        if (settled) return
+        settled = true
+        finish()
+        event({ status: 'failed', code: 'spawn-failed' })
+        reject(Object.assign(new Error('无法启动 yt-dlp，请检查工具路径'), { code: 'spawn-failed', detail: diagnosticDetails(error) }))
+      })
+      child.once('exit', (code) => {
+        if (settled) return
+        exitCode = code
+        // Bound waiting for 'close' after yt-dlp itself has already exited, in case a grandchild held pipe handles open.
+        if (!exitGraceTimer) {
+          exitGraceTimer = setTimeout(() => {
+            if (settled) return
+            destroyChildStdio(child)
+            complete(exitCode)
+          }, stopReason ? 200 : 1_500)
+          exitGraceTimer.unref?.()
+        }
+      })
+      child.once('close', (code) => complete(code))
     })
   }
 
@@ -634,6 +701,7 @@ export class YtDlpRunner {
   async dispose(): Promise<void> {
     this.disposed = true
     this.disposeController.abort()
+    for (const stopChild of [...this.activeStops.values()]) stopChild()
     await Promise.allSettled([...this.children].map((child) => this.terminate(child)))
     await Promise.allSettled([...this.pending])
   }

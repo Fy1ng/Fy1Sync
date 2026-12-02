@@ -303,6 +303,41 @@ describe('private cookie storage', () => {
     expect(fs.existsSync(path.dirname(temporary))).toBe(false)
   })
 
+  it('retries transient EBUSY on temp cookie cleanup and never overwrites a successful callback result', async () => {
+    const manager = store()
+    manager.write('youtube', [cookie()])
+    const realRm = fs.promises.rm
+    let attempts = 0
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (...args) => {
+      attempts++
+      if (attempts <= 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      return realRm(...args)
+    })
+    let temporary = ''
+    expect(await manager.withTemporaryCookies('youtube', async file => { temporary = file!; return 'ok' })).toBe('ok')
+    expect(attempts).toBe(3)
+    expect(fs.existsSync(path.dirname(temporary))).toBe(false)
+
+    // Persistent EBUSY must not overwrite the callback result either.
+    vi.mocked(fs.promises.rm).mockRejectedValue(Object.assign(new Error('locked'), { code: 'EBUSY' }))
+    expect(await manager.withTemporaryCookies('youtube', async () => 'still-ok')).toBe('still-ok')
+  })
+
+  it('rebuilds a truncated temp cookie copy via reset()', async () => {
+    const manager = store()
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'active-login', httpOnly: true, expirationDate: now + 600 }),
+      cookie({ name: 'SAPISID', value: 'active-sapisid', expirationDate: now + 600 }),
+    ])
+    await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      fs.writeFileSync(file!, 'corrupted-partial-write', 'utf8')
+      controls!.reset!()
+      const rebuilt = fs.readFileSync(file!, 'utf8')
+      expect(rebuilt).toContain('# Netscape HTTP Cookie File')
+      expect(rebuilt).toContain('active-login')
+    })
+  })
+
   it('does not create or pass a cookie file for anonymous extraction', async () => {
     expect(await store().withTemporaryCookies('youtube', async file => file)).toBeUndefined()
     expect(fs.readdirSync(root)).toEqual([])

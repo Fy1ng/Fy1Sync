@@ -268,4 +268,32 @@ describe('independent stream sessions', () => {
     await manager.dispose()
     await f.manager.dispose()
   })
+
+  it('re-resolves from saved input when restarting a session whose initial open failed', async () => {
+    const f = fixture()
+    f.port.resolve.mockResolvedValueOnce({ ok: false, failure: { code: 'upstream-error', message: '暂时离线' } })
+    const failed = await f.manager.open({
+      input: 'https://user:secret@media.invalid/live.m3u8',
+      platform: 'direct',
+      quality: '1080p',
+      preferAdaptive: true,
+      direct: { label: '自定义直链', headers: { Authorization: 'Bearer PRIVATE' } },
+    })
+    expect(failed).toMatchObject({ phase: 'failed', stream: null, error: expect.any(String) })
+    expect(JSON.stringify(f.manager.snapshot())).not.toMatch(/secret|PRIVATE/)
+
+    const recovered = await f.manager.restart(failed.id)
+    expect(recovered).toMatchObject({ phase: 'ready', error: null })
+    expect(f.port.restart).not.toHaveBeenCalled()
+    expect(f.port.resolve).toHaveBeenCalledTimes(2)
+    expect(f.port.resolve).toHaveBeenLastCalledWith(
+      'https://user:secret@media.invalid/live.m3u8',
+      'direct',
+      failed.id,
+      '1080p',
+      true,
+      { label: '自定义直链', headers: { Authorization: 'Bearer PRIVATE' } },
+    )
+    await f.manager.dispose()
+  })
 })
