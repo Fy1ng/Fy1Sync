@@ -2549,11 +2549,7 @@ export class Session {
           ? afterSnap.timebase.seekableEnd : null
         const rawEndAdvance = entry.beforeEnd !== null && afterEnd !== null
           ? Math.max(0, afterEnd - entry.beforeEnd) : extrapolatedAdvance
-        const targetAdvance = roleResumed
-          ? Math.max(extrapolatedAdvance, rawEndAdvance)
-          : heldRoles.has(entry.role)
-            ? Math.min(extrapolatedAdvance, rawEndAdvance)
-            : 0
+        const targetAdvance = roleResumed ? Math.max(extrapolatedAdvance, rawEndAdvance) : 0
         const remainingGap = Math.max(0, liveAfterTarget - after)
         const ok = reached || (!stale() && after - entry.from - targetAdvance > 0.05 && remainingGap <= LIVE_EDGE_TOLERANCE_SECONDS)
         settled.set(entry.role, { from: entry.from, target: entry.target, beforeEnd: entry.beforeEnd, ok })
