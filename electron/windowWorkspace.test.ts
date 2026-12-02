@@ -443,4 +443,50 @@ describe('WindowWorkspace dual-window lifecycle', () => {
     expect(state).toMatchObject({ startOpen: true, playerOpen: false, playerPresented: false })
     expect(onAllPrimaryClosed).not.toHaveBeenCalled()
   })
+
+  it('cancels queued load-input during playerCleanup without spawning a new player window', async () => {
+    const cleanupGate = deferred()
+    let nextId = 1
+    const starts: ReturnType<typeof mockWindow>[] = []
+    const players: ReturnType<typeof mockWindow>[] = []
+    const workspace = new WindowWorkspace({
+      mode: 'split',
+      present: true,
+      createStartWindow: () => {
+        const created = mockWindow(nextId++)
+        starts.push(created)
+        return created.port
+      },
+      createPlayerWindow: () => {
+        const created = mockWindow(nextId++)
+        players.push(created)
+        return created.port
+      },
+      cleanupPlayback: async () => { await cleanupGate.promise },
+      publish: () => {},
+      onAllPrimaryClosed: () => {},
+    })
+
+    await workspace.openInitial()
+    await workspace.openPlayerWindow()
+    expect(players).toHaveLength(1)
+
+    // Close the first player so playerCleanup stays pending while Start Menu dispatches a load.
+    players[0]!.port.close()
+    const queuedLoad = workspace.dispatchPlayerAction({ kind: 'load-input', role: 'official', input: 'https://live.bilibili.com/1' })
+    const cancelled = await workspace.dispatchPlayerAction({ kind: 'cancel-load', role: 'official' })
+    expect(cancelled).toEqual({ ok: true })
+    await expect(queuedLoad).resolves.toEqual({ ok: false, cancelled: true })
+
+    // Releasing playerCleanup must NOT spawn a second player window since no pending command remains.
+    cleanupGate.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(players).toHaveLength(1)
+    expect(workspace.snapshot()).toMatchObject({ playerOpen: false, playerPresented: false })
+
+    // Cancelling when no player is open and nothing is queued is a clean no-op without spawning a window.
+    await expect(workspace.dispatchPlayerAction({ kind: 'cancel-load', role: 'official' })).resolves.toEqual({ ok: false })
+    expect(players).toHaveLength(1)
+  })
 })

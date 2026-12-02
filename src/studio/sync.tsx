@@ -311,19 +311,22 @@ export function PlaybackRecoveryPrompt(): React.ReactNode {
   const busy = session.autoSync.isRunning || session.offsetBusy || snapshot.liveSyncingForAlign
   const ready = snapshot.autoSync.ready
   if (recovery.kind === 'align-live-lag') {
+    const caughtUp = recovery.behindSeconds <= 0
     const behindRounded = Math.max(1, Math.round(recovery.behindSeconds))
-    const text = recovery.reason === 'offset-out-of-range'
-      ? (recovery.gapSeconds !== null
-          ? `两路相差约 ${Math.round(recovery.gapSeconds)} 秒，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
-          : `两路偏差超出 60 秒，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`)
-      : recovery.reason === 'buffer-limit'
-        ? `缓冲不足且直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
-        : `暂未找到共同画面，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
+    const text = caughtUp
+      ? '已同步到最新直播进度，但画面暂未匹配成功，请稍后重新对齐'
+      : recovery.reason === 'offset-out-of-range'
+        ? (recovery.gapSeconds !== null
+            ? `两路相差约 ${Math.round(recovery.gapSeconds)} 秒，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
+            : `两路偏差超出 60 秒，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`)
+        : recovery.reason === 'buffer-limit'
+          ? `缓冲不足且直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
+          : `暂未找到共同画面，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
     return (
       <div className="prompt" role="status">
         <span className="prompt-text">{text}</span>
         <button type="button" className="btn-solid small" disabled={busy || !ready}
-          onClick={() => void session.syncLiveAndAlign()}>同步时间并重新对齐</button>
+          onClick={() => void session.syncLiveAndAlign()}>{caughtUp ? '重新对齐' : '同步时间并重新对齐'}</button>
         <button type="button" className="btn-quiet small" disabled={busy}
           onClick={() => session.dismissPlaybackRecovery()}>暂不处理</button>
       </div>

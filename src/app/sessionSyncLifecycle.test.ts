@@ -786,4 +786,56 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
     expect(session.flush().liveSyncingForAlign).toBe(false)
     expect(session.flush().playbackRecovery?.kind).toBe('align-live-lag')
   })
+
+  it('deducts paused partial live seek progress even when wall-clock live seal advances', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-01T12:00:00.000Z'))
+    await liveHarness({
+      official: { start: 100, end: 200, current: 197 },
+      commentary: { start: 50, end: 160, current: 157 },
+      measureFrames: async request => okEstimate(0, request.appliedOffsetSeconds),
+    })
+    await session.seekPlayback('official', -10)
+    expect(session.flush().appliedRewind.official).toBe(10)
+
+    // Pause both streams so neither playhead advances naturally during the failed seek.
+    await session.setPlaying(false)
+    const official = session.engine.element('official')
+    expect(official.paused).toBe(true)
+
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async () => {
+      // Wall clock advances +2 s while the sealed buffer tail stays at 200, and the paused seek moves +1.5 s (187 -> 188.5).
+      vi.advanceTimersByTime(2_000)
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 188.5 })
+      return false
+    })
+
+    expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(false)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(8.5, 2)
+  })
+
+  it('preserves a retryable playbackRecovery prompt when post-live-sync alignment temporarily fails with no-match', async () => {
+    const measureFrames = vi.fn(async (): Promise<FrameMeasurement> => ({
+      samples: { official: 120, commentary: 120 },
+      reason: 'no-match',
+      message: '未找到相同画面，请确认两路是同一局同视角比赛（差值不超过 60 秒）',
+    }))
+    await liveHarness({
+      official: { start: 100, end: 200, current: 170 },
+      commentary: { start: 50, end: 160, current: 157 },
+      measureFrames,
+    })
+    await session.syncNow()
+    expect(session.flush().playbackRecovery).toMatchObject({ kind: 'align-live-lag', reason: 'no-match' })
+
+    // Live sync succeeds, then post-live-sync executeSync still returns no-match (differential lag is now 0).
+    const retried = await session.syncLiveAndAlign()
+    expect(retried.failure?.kind).toBe('frame-match')
+    expect(session.flush().playbackRecovery).toEqual({
+      kind: 'align-live-lag',
+      reason: 'no-match',
+      gapSeconds: null,
+      behindSeconds: 0,
+    })
+  })
 })

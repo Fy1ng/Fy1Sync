@@ -80,6 +80,39 @@ describe('explicit yt-dlp and provider route ownership', () => {
     expect(await pending).toBeInstanceOf(Error)
     expect(h.launches[0]!.child.listenerCount('close')).toBe(0)
   })
+  it('keeps explicit startupTimeoutMs: 0 unlimited instead of capping extraction at 120 seconds', async () => {
+    vi.useFakeTimers()
+    try {
+      const launches: { child: ChildProcess }[] = []
+      const launch = (() => {
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        launches.push({ child })
+        return child
+      }) as unknown as typeof spawn
+      const killTree = vi.fn(async (child: ChildProcess) => { child.emit('close', 1) })
+      const runner = new YtDlpRunner({
+        electronPath: '/fixture/electron.exe',
+        networkRuntimePath: path.resolve('.runtime-cache/codex-network-impl-20261030-implementation/network-runtime.cjs'),
+        env: { ...inherited },
+        spawn: launch,
+        killTree,
+        cookies: { withTemporaryCookies: async (_platform, callback) => callback(undefined) },
+      })
+      runners.push(runner)
+      const pending = runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false, {
+        route: async () => ({ kind: 'direct' }),
+        media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 },
+      })
+      await vi.waitFor(() => expect(launches).toHaveLength(1))
+      await vi.advanceTimersByTimeAsync(180_000)
+      expect(killTree).not.toHaveBeenCalled()
+      launches[0]!.child.stdout!.emit('data', Buffer.from(JSON.stringify({ metadata: { id: 'abcdefghijk', is_live: true }, formats: youtubeFixture.formats })))
+      launches[0]!.child.emit('close', 0)
+      await expect(pending).resolves.toMatchObject({ id: 'abcdefghijk' })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
   it.each([
     ['DIRECT', { kind: 'direct' }, ''],
     ['HTTP', { kind: 'http', proxyUrl: 'http://fixture-user:fixture-password@127.0.0.1:3128' }, 'http://fixture-user:fixture-password@127.0.0.1:3128'],

@@ -246,4 +246,54 @@ describe('decoupled Start Menu and Player windows', () => {
     expect(playerSession.settings.preferAdaptive).toBe(false)
     localStorage.removeItem(SETTINGS_KEY)
   })
+
+  it('allows cancel-load before playerOpen and allows retry during buffer reconnecting while local busy is active', async () => {
+    let bufferListener: ((state: import('../../electron/bufferManager').BufferState) => void) | undefined
+    vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation((listener) => {
+      bufferListener = listener
+      return () => { bufferListener = undefined }
+    })
+    const pendingLoad: Array<(value: { ok: true; value: { ok: boolean } }) => void> = []
+    const featureSpy = vi.spyOn(apiClient, 'feature').mockImplementation((method, args) => {
+      if (method === 'getWorkspaceState') return Promise.resolve({ ok: true, value: makeWorkspace() } as never)
+      if (method === 'dispatchPlayerAction' && (args as { kind?: string })?.kind === 'load-input') {
+        return new Promise(resolve => { pendingLoad.push(resolve as never) }) as never
+      }
+      if (method === 'dispatchPlayerAction') return Promise.resolve({ ok: true, value: { ok: true } } as never)
+      return Promise.resolve({ ok: true, value: {} } as never)
+    })
+
+    const session = makeSession()
+    render(<SessionProvider session={session}><StartWindow /></SessionProvider>)
+    fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
+    const field = screen.getByRole('textbox', { name: '直播间链接' })
+    fireEvent.change(field, { target: { value: 'https://www.douyu.com/6979222' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+
+    // Even before playerOpen becomes true, clicking 取消载入 dispatches cancel-load so queued commands abort.
+    fireEvent.click(await screen.findByRole('button', { name: '取消载入' }))
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('dispatchPlayerAction', { kind: 'cancel-load', role: 'official' }))
+    pendingLoad.splice(0).forEach(resolve => resolve({ ok: true, value: { ok: false } }))
+
+    // Start another load while playerOpen is true and buffer enters reconnecting: 重试 must still dispatch retry.
+    fireEvent.change(field, { target: { value: 'https://www.douyu.com/6979222' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'workspace', data: makeWorkspace({ playerOpen: true, playerPresented: false }) })
+      }
+      bufferListener?.({
+        role: 'official',
+        state: 'reconnecting',
+        seconds: 0,
+        attempt: 1,
+        failure: { stage: 'stall', code: 'upstream-stalled', message: '拉流中断，正在重试' },
+      })
+    })
+    const retryBtn = await screen.findByRole('button', { name: '重试' })
+    expect(retryBtn).toBeEnabled()
+    fireEvent.click(retryBtn)
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('dispatchPlayerAction', { kind: 'retry', role: 'official' }))
+    pendingLoad.splice(0).forEach(resolve => resolve({ ok: true, value: { ok: true } }))
+  })
 })

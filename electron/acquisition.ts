@@ -516,13 +516,17 @@ export class Acquisition implements AcquisitionService {
           if (changed) this.scheduleMetadataSync(role, active)
         }
         const refreshAdaptive = runResolvedStream.adaptive
-          ? async () => {
-            if (!stillOwned()) return undefined
+          ? async (refreshSignal: AbortSignal) => {
+            if (!stillOwned() || refreshSignal.aborted) return undefined
+            const refreshNetwork: NetworkContext = {
+              ...network,
+              signal: network.signal ? AbortSignal.any([network.signal, refreshSignal]) : refreshSignal,
+            }
             const refreshed = await this.resolveInput(
               reconnectInput, platform, runResolvedStream.quality, false, false,
-              selection.stream.sourceRoom, network, undefined, selection.direct, 0,
+              selection.stream.sourceRoom, refreshNetwork, undefined, selection.direct, 0,
             ).catch(() => undefined)
-            if (!refreshed?.ok || !stillOwned()) return undefined
+            if (!refreshed?.ok || !stillOwned() || refreshSignal.aborted) return undefined
             return refreshed.stream.adaptive
           }
           : undefined

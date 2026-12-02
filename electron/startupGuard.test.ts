@@ -674,4 +674,38 @@ describe('StartupGuard and transient cache self-healing', () => {
     expect(recovered.snapshot()).not.toHaveProperty('disableSandboxFallback')
     expect(buildSafeRestartArgs(['Fy1Sync.exe', '--no-sandbox', '--no-sandbox=true', '--foo=bar'])).toEqual(['--foo=bar'])
   })
+
+  it('preserves interrupted normal-boot crash evidence across intervening --disable-gpu sessions', () => {
+    // Case A: 2 consecutive interrupted normal boots followed by a --disable-gpu session still arms safe mode.
+    const rootA = makeTempRoot()
+    const boot1 = new StartupGuard(rootA, { appVersion: '0.7.3', now: () => 1_000 })
+    boot1.beginBoot() // interrupted (leaves lastStage='booting', uncleanBoots=0)
+    const boot2 = new StartupGuard(rootA, { appVersion: '0.7.3', now: () => 2_000 })
+    expect(boot2.beginBoot()).toMatchObject({ disableHardwareAcceleration: false, state: { uncleanBoots: 1 } }) // also interrupted
+    const cliRun = new StartupGuard(rootA, { forceDisableGpu: true, appVersion: '0.7.3', now: () => 3_000 })
+    expect(cliRun.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: true,
+      disableReason: 'command-line',
+      state: { disableHardwareAcceleration: true, safeModeReason: 'unclean-boot' },
+    })
+    cliRun.markHealthy()
+    cliRun.markCleanExit()
+    const normalAfter = new StartupGuard(rootA, { appVersion: '0.7.3', now: () => 4_000 })
+    expect(normalAfter.beginBoot()).toMatchObject({ disableHardwareAcceleration: true, disableReason: 'unclean-boot' })
+
+    // Case B: 1 interrupted normal boot + healthy --disable-gpu session + 1 interrupted normal boot -> enters safe mode.
+    const rootB = makeTempRoot()
+    const b1 = new StartupGuard(rootB, { appVersion: '0.7.3', now: () => 1_000 })
+    b1.beginBoot() // interrupted normal boot #1
+    const cli = new StartupGuard(rootB, { forceDisableGpu: true, appVersion: '0.7.3', now: () => 2_000 })
+    expect(cli.beginBoot()).toMatchObject({ disableHardwareAcceleration: true, disableReason: 'command-line', state: { uncleanBoots: 1 } })
+    cli.markHealthy()
+    cli.markCleanExit()
+    expect(cli.snapshot().uncleanBoots).toBe(1)
+
+    const b2 = new StartupGuard(rootB, { appVersion: '0.7.3', now: () => 3_000 })
+    expect(b2.beginBoot()).toMatchObject({ disableHardwareAcceleration: false, state: { uncleanBoots: 1 } }) // interrupted normal boot #2
+    const b3 = new StartupGuard(rootB, { appVersion: '0.7.3', now: () => 4_000 })
+    expect(b3.beginBoot()).toMatchObject({ disableHardwareAcceleration: true, selfHealed: true, disableReason: 'unclean-boot' })
+  })
 })

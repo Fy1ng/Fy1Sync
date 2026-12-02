@@ -2866,4 +2866,35 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
     expect(h.inputs[0]).toMatchObject({ fmp4: true, aacAdtsToAsc: false })
     h.acquisition.dispose()
   })
+
+  it('aborts an in-flight proactive refreshAdaptive extraction when the puller signal aborts', async () => {
+    const h = harness()
+    const adaptive1440 = {
+      is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' },
+        { format_id: '308', protocol: 'https', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=308' },
+        { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+      ],
+    }
+    h.runYtDlp.mockResolvedValueOnce(adaptive1440)
+    const opened = await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '308')
+    expect(opened.ok).toBe(true)
+    const refreshAdaptive = h.inputs[0]?.refreshAdaptive
+    expect(refreshAdaptive).toBeTypeOf('function')
+
+    let observedSignal: AbortSignal | undefined
+    h.runYtDlp.mockImplementationOnce((_url?: string, _retry?: boolean, network?: { signal?: AbortSignal }) => new Promise<never>((_resolve, reject) => {
+      observedSignal = network?.signal
+      network?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    }))
+    const pullerController = new AbortController()
+    const refreshing = refreshAdaptive!(pullerController.signal)
+    await vi.waitFor(() => expect(observedSignal).toBeDefined())
+    expect(observedSignal!.aborted).toBe(false)
+    pullerController.abort()
+    expect(observedSignal!.aborted).toBe(true)
+    await expect(refreshing).resolves.toBeUndefined()
+    h.acquisition.dispose()
+  })
 })

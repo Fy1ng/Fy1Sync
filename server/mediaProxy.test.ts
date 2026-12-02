@@ -567,4 +567,57 @@ describe('media fetch and HLS', () => {
     expect(acceptEncodings.get('https://video-weaver.ttvnw.net/live/seg1.ts')).toBe('identity')
     await f.registry.dispose()
   })
+
+  it('caps global in-flight live segment prefetches and aborts an in-flight prefetch when its consumer disconnects', async () => {
+    const inflightSignals = new Map<string, AbortSignal>()
+    const pendingSegments: Array<() => void> = []
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0], init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('a.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\na1.ts\n#EXTINF:2,\na2.ts\n#EXTINF:2,\na3.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('b.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nb1.ts\n#EXTINF:2,\nb2.ts\n#EXTINF:2,\nb3.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (init.signal) inflightSignals.set(url, init.signal)
+      return await new Promise<Response>((resolve, reject) => {
+        const onAbort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        init.signal?.addEventListener('abort', onAbort, { once: true })
+        pendingSegments.push(() => {
+          init.signal?.removeEventListener('abort', onAbort)
+          resolve(new Response(`bytes:${url}`, { headers: { 'content-type': 'video/mp2t' } }))
+        })
+      })
+    }) as unknown as typeof fetch
+
+    const f = fixture(PLAYLIST, { fetchImpl: upstream, publicOrigin: 'http://127.0.0.1:4321' })
+    try {
+      const urlA = f.registry.register('https://video-weaver.ttvnw.net/live/a.m3u8')
+      const urlB = f.registry.register('https://video-weaver.ttvnw.net/live/b.m3u8')
+      const resA = await f.registry.handle(request(urlA.replace('http://127.0.0.1:4321', 'app://app')))
+      const textA = await resA.text()
+      const resB = await f.registry.handle(request(urlB.replace('http://127.0.0.1:4321', 'app://app')))
+      await resB.text()
+
+      // Two playlists × 3 segments = 6 candidates, but global PREFETCH_MAX_INFLIGHT caps concurrency at 4.
+      await vi.waitFor(() => expect(inflightSignals.size).toBe(4))
+      expect(inflightSignals.size).toBe(4)
+
+      // Consumer requests a1.ts (currently in-flight prefetch) and aborts immediately -> upstream prefetch signal aborts!
+      const segA1 = textA.split('\n').find(line => line.startsWith('http://127.0.0.1:4321/media/'))!
+      const consumerAbort = new AbortController()
+      const segReq = f.registry.handle(new Request(segA1.replace('http://127.0.0.1:4321', 'app://app'), { signal: consumerAbort.signal }))
+      await Promise.resolve()
+      consumerAbort.abort()
+      await segReq
+      expect(inflightSignals.get('https://video-weaver.ttvnw.net/live/a1.ts')?.aborted).toBe(true)
+    } finally {
+      while (pendingSegments.length) pendingSegments.pop()!()
+      await f.registry.dispose()
+    }
+  })
 })

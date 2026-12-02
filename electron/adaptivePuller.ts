@@ -41,7 +41,7 @@ export interface AdaptivePullOptions {
   /** Bounded lookahead segment downloads per track when behind the advertised head. */
   prefetch?: number
   /** Optional proactive URL refresh before signed googlevideo URLs expire. */
-  refreshSource?: () => Promise<AdaptiveSource | null | undefined>
+  refreshSource?: (signal: AbortSignal) => Promise<AdaptiveSource | null | undefined>
   progress?: (event: { track: 'probe' | 'video' | 'audio'; phase: 'received' | 'written'; sq: number; head: number; bytes: number }) => void
 }
 
@@ -307,7 +307,7 @@ export async function pullAdaptive(source: AdaptiveSource, options: AdaptivePull
     if (activeExpireMs - current > EXPIRE_REFRESH_LEAD_MS) return
     if (lastRefreshAttemptAt > 0 && current - lastRefreshAttemptAt < EXPIRE_REFRESH_COOLDOWN_MS) return
     lastRefreshAttemptAt = current
-    refreshInflight = Promise.resolve().then(() => options.refreshSource!()).then(refreshed => {
+    refreshInflight = Promise.resolve().then(() => options.refreshSource!(signal)).then(refreshed => {
       if (!refreshed || signal.aborted || refreshed.videoContainer !== source.videoContainer) return
       requireMediaUrl(refreshed.videoUrl)
       requireMediaUrl(refreshed.audioUrl)

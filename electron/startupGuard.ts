@@ -459,14 +459,20 @@ export class StartupGuard {
     }
 
     const interrupted = previous.lastStage === 'booting' || previous.lastStage === 'window-created'
-    const uncleanBoots = interrupted ? Math.min(10, previous.uncleanBoots + 1) : 0
+    const uncleanBoots = interrupted ? Math.min(10, previous.uncleanBoots + 1) : previous.uncleanBoots
     const wasActiveProbe = previous.hardwareAccelerationProbe === 'active' && !previous.disableHardwareAcceleration
     const wasPendingProbe = previous.hardwareAccelerationProbe === 'pending' && !previous.disableHardwareAcceleration
     const probeFailed = wasActiveProbe && (interrupted || previous.gpuCrashCount > 0 || previous.rendererCrashCount > 0)
 
-    if (this.options.forceDisableGpu && !previous.disableHardwareAcceleration && !probeFailed) {
-      // Command-line/env GPU overrides apply to this launch only: never persist safe mode,
-      // never count interrupted software-only launches toward GPU fallback, and keep any pending
+    const crashTriggered = probeFailed
+      || previous.gpuCrashCount >= CRASH_THRESHOLD
+      || previous.rendererCrashCount >= CRASH_THRESHOLD
+      || uncleanBoots >= CRASH_THRESHOLD
+
+    if (this.options.forceDisableGpu && !previous.disableHardwareAcceleration && !crashTriggered) {
+      // Command-line/env GPU overrides apply to this launch only: never persist safe mode from
+      // this launch itself, never count interrupted software-only launches toward GPU fallback,
+      // yet preserve any unsettled crash count from an earlier normal boot and keep any pending
       // recovery probe intact until a normal launch actually tests hardware acceleration.
       this.bootDisabled = true
       this.bootDisableReason = 'command-line'
@@ -475,7 +481,7 @@ export class StartupGuard {
       const preservedProbe = wasPendingProbe || wasActiveProbe ? 'pending' : undefined
       this.state = {
         version: 1,
-        uncleanBoots: previous.uncleanBoots,
+        uncleanBoots,
         gpuCrashCount: previous.gpuCrashCount,
         rendererCrashCount: previous.rendererCrashCount,
         disableHardwareAcceleration: false,
@@ -494,11 +500,6 @@ export class StartupGuard {
         state: this.snapshot(),
       }
     }
-
-    const crashTriggered = probeFailed
-      || previous.gpuCrashCount >= CRASH_THRESHOLD
-      || previous.rendererCrashCount >= CRASH_THRESHOLD
-      || uncleanBoots >= CRASH_THRESHOLD
 
     if (crashTriggered) {
       const crashReason: SafeModeReason = probeFailed
@@ -764,6 +765,8 @@ export class StartupGuard {
   markHealthy(): StartupState {
     // Never mark a boot healthy or erase counters after a GPU/renderer crash occurred during this boot.
     if (this.crashedThisBoot) return this.snapshot()
+    // A temporary --disable-gpu launch never verified GPU health; preserve prior normal-boot crash evidence.
+    if (this.options.forceDisableGpu && !this.state.disableHardwareAcceleration) return this.snapshot()
     const probeSucceeded = this.bootProbing && !this.bootDisabled && !this.state.disableHardwareAcceleration
     if (probeSucceeded) this.bootProbing = false
     const preservedProbe = !this.state.disableHardwareAcceleration && !probeSucceeded
@@ -786,6 +789,7 @@ export class StartupGuard {
   }
 
   markCleanExit(): StartupState {
+    if (this.options.forceDisableGpu && !this.state.disableHardwareAcceleration) return this.snapshot()
     this.state = {
       ...this.state,
       uncleanBoots: 0,

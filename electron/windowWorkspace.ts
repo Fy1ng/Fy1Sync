@@ -255,7 +255,27 @@ export class WindowWorkspace {
     if (action.kind === 'fill-chat' && (!this.live(this.playerWindow) || !this.playerPresented)) {
       return { ok: false }
     }
-    if ((action.kind === 'retry' || action.kind === 'cancel-load' || action.kind === 'update-tool-and-retry') && !this.live(this.playerWindow)) {
+    if (action.kind === 'cancel-load') {
+      let cancelledQueued = false
+      for (const [id, entry] of this.pending) {
+        const pendingAction = entry.command.action
+        if (
+          entry.generation === null
+          && 'role' in pendingAction
+          && pendingAction.role === action.role
+          && (pendingAction.kind === 'load-input' || pendingAction.kind === 'retry' || pendingAction.kind === 'update-tool-and-retry')
+        ) {
+          if (entry.timer) clearTimeout(entry.timer)
+          this.pending.delete(id)
+          entry.resolve({ ok: false, cancelled: true })
+          cancelledQueued = true
+        }
+      }
+      if (!this.live(this.playerWindow)) {
+        return { ok: cancelledQueued }
+      }
+    }
+    if ((action.kind === 'retry' || action.kind === 'update-tool-and-retry') && !this.live(this.playerWindow)) {
       return { ok: false }
     }
     if (this.pending.size >= MAX_PENDING_COMMANDS) {
@@ -373,7 +393,7 @@ export class WindowWorkspace {
     const opening = (async () => {
       await this.playerCleanup
       if (this.disposed || this.quitting) return null
-      if (this.options.mode === 'split' && !this.playerPendingPresent && !this.live(this.startWindow)) return null
+      if (this.options.mode === 'split' && !this.playerPendingPresent && (!this.live(this.startWindow) || this.pending.size === 0)) return null
       const created = this.options.createPlayerWindow()
       this.allClosedReported = false
       this.playerWindow = created

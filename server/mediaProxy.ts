@@ -16,6 +16,7 @@ const MAX_RETAINED_RESOURCES = 65_536
 const TTL_MS = 10 * 60_000
 const MAX_UPSTREAM_RETRIES = 2
 const PREFETCH_SEGMENT_COUNT = 3
+const PREFETCH_MAX_INFLIGHT = 4
 const PREFETCH_MAX_SEGMENT_BYTES = 16 * 1_048_576
 const PREFETCH_MAX_TOTAL_BYTES = 64 * 1_048_576
 const PREFETCH_TTL_MS = 15_000
@@ -58,6 +59,7 @@ export class MediaRegistry {
   private readonly prefetched = new Map<string, PrefetchEntry>()
   private readonly prefetchedSeen = new Set<string>()
   private prefetchedBytes = 0
+  private prefetchedInflight = 0
   private closed = false
   constructor(private readonly deps: MediaDeps) {
     if (deps.maxResources !== undefined && (!Number.isSafeInteger(deps.maxResources) || deps.maxResources < 1)) throw new Error('Invalid media memory capacity')
@@ -492,8 +494,15 @@ export class MediaRegistry {
     this.prefetchedBytes = Math.max(0, this.prefetchedBytes - entry.bytes)
     try {
       const result = await new Promise<PrefetchedPayload | null>((resolve) => {
-        if (signal.aborted) { resolve(null); return }
-        const onAbort = () => resolve(null)
+        if (signal.aborted) {
+          entry.controller.abort()
+          resolve(null)
+          return
+        }
+        const onAbort = () => {
+          entry.controller.abort()
+          resolve(null)
+        }
         signal.addEventListener('abort', onAbort, { once: true })
         void entry.promise.then(
           value => { signal.removeEventListener('abort', onAbort); resolve(value) },
@@ -509,6 +518,7 @@ export class MediaRegistry {
     this.prunePrefetch(now)
     const candidates = ids.slice(-PREFETCH_SEGMENT_COUNT)
     for (const id of candidates) {
+      if (this.prefetchedInflight >= PREFETCH_MAX_INFLIGHT || this.prefetchedBytes >= PREFETCH_MAX_TOTAL_BYTES) break
       if (this.prefetchedSeen.has(id) || this.prefetched.has(id)) continue
       const resource = this.resources.get(id)
       if (!resource || resource.network?.signal?.aborted) continue
@@ -529,6 +539,7 @@ export class MediaRegistry {
         clearTimeout(timer)
         network?.signal?.removeEventListener('abort', onNetworkAbort)
       }
+      this.prefetchedInflight += 1
       entry.promise = (async (): Promise<PrefetchedPayload | null> => {
         let upstream: Response | undefined
         try {
@@ -552,20 +563,26 @@ export class MediaRegistry {
           upstream = fetched.response
           if (!upstream.ok || !upstream.body) {
             await upstream.body?.cancel().catch(() => {})
+            if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
           }
           const declared = Number(upstream.headers.get('content-length'))
           if (Number.isFinite(declared) && declared > PREFETCH_MAX_SEGMENT_BYTES) {
             await upstream.body.cancel().catch(() => {})
+            if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
           }
           const sniffed = await sniffPlaylist(upstream.body)
           if (sniffed.playlist) {
             await sniffed.body.cancel().catch(() => {})
+            if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
           }
           const bytes = await readBounded(sniffed.body, PREFETCH_MAX_SEGMENT_BYTES)
-          if (controller.signal.aborted || this.closed) return null
+          if (controller.signal.aborted || this.closed) {
+            if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
+            return null
+          }
           const outgoing = new Headers({ 'cache-control': 'no-store' })
           for (const name of RESPONSE_HEADERS) {
             const value = upstream.headers.get(name)
@@ -583,6 +600,7 @@ export class MediaRegistry {
           if (this.prefetched.get(id) === entry) this.dropPrefetch(id)
           return null
         } finally {
+          this.prefetchedInflight = Math.max(0, this.prefetchedInflight - 1)
           cleanupPrefetch()
         }
       })()

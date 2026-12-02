@@ -370,6 +370,7 @@ export class Session {
   private diagnosticProgress = { official: createPlaybackProgress(), commentary: createPlaybackProgress() }
   private readonly diagnostics = new PlaybackDiagnostics()
   private playbackRecovery: SessionSnapshot['playbackRecovery'] = null
+  private recoveryDismissCount = 0
   private observationTimer: ReturnType<typeof setInterval> | null = null
   private observationAt: number | null = null
   private diagnosticNotifyAt = 0
@@ -2424,15 +2425,18 @@ export class Session {
         official: this.engine.snapshot('official')?.currentTime ?? null,
         commentary: this.engine.snapshot('commentary')?.currentTime ?? null,
       }
-      const planned: Array<{ role: SourceRole; from: number; target: number }> = []
+      const planned: Array<{ role: SourceRole; from: number; target: number; rawTarget: number }> = []
       const unmoved: SourceRole[] = []
       for (const role of activeRoles) {
         const before = this.engine.snapshot(role)
         if (!before?.ready) continue
         const target = this.roleLiveTarget(role)
         if (target === null) continue
+        const rawTarget = before.timebase.kind === 'live'
+          ? (liveSyncTarget(before.timebase, this.liveTargetOptions(role, before.currentTime, false)) ?? target)
+          : target
         if (target > before.currentTime + 0.05) {
-          planned.push({ role, from: before.currentTime, target })
+          planned.push({ role, from: before.currentTime, target, rawTarget })
         } else {
           unmoved.push(role)
         }
@@ -2461,26 +2465,36 @@ export class Session {
         video: this.engine.element(candidate),
         generation: this.sourceGeneration[candidate],
       })).filter(item => !item.video.paused)
+      const heldRoles = new Set<SourceRole>(held.map(item => item.role))
       for (const item of held) {
         try { item.video.pause() } catch { /* ignore detached */ }
       }
-      const settled = new Map<SourceRole, { from: number; target: number; ok: boolean }>()
+      const settled = new Map<SourceRole, { from: number; target: number; rawTarget: number; ok: boolean }>()
       const captured = new Set<SourceRole>()
-      const recordRole = (role: SourceRole, from: number, target: number, ok: boolean): void => {
+      const recordRole = (role: SourceRole, from: number, rawTarget: number, ok: boolean): void => {
         if (captured.has(role) || this.disposed || generations[role] !== this.sourceGeneration[role]) return
         captured.add(role)
         const after = this.engine.snapshot(role)?.currentTime ?? from
         if (ok) {
           this.applied = { ...this.applied, [role]: 0 }
         } else {
-          const afterTarget = this.roleLiveTarget(role)
+          const roleVideo = this.engine.element(role)
+          const roleWasPlaying = !roleVideo.paused || heldRoles.has(role)
+          const afterSnap = this.engine.snapshot(role)
+          // Compare non-extrapolated buffer targets only when the role was actively playing so neither
+          // wall-clock seal extrapolation nor a paused live buffer masks real partial-seek displacement.
+          const afterTarget = roleWasPlaying && afterSnap?.ready && afterSnap.timebase.kind === 'live'
+            ? liveSyncTarget(afterSnap.timebase, this.liveTargetOptions(role, afterSnap.currentTime, false))
+            : null
           const targetAdvance = afterTarget !== null && Number.isFinite(afterTarget)
-            ? Math.max(0, afterTarget - target) : 0
+            ? Math.max(0, afterTarget - rawTarget) : 0
           const peer: SourceRole = role === 'official' ? 'commentary' : 'official'
+          const peerVideo = this.engine.element(peer)
+          const peerWasPlaying = !peerVideo.paused || heldRoles.has(peer)
           const peerBefore = peerBeforeByRole[peer]
           const peerAfter = generations[peer] === this.sourceGeneration[peer]
             ? (this.engine.snapshot(peer)?.currentTime ?? null) : null
-          const peerAdvance = !plannedRoleSet.has(peer) && peerBefore !== null && peerAfter !== null
+          const peerAdvance = !plannedRoleSet.has(peer) && peerWasPlaying && peerBefore !== null && peerAfter !== null
             ? Math.max(0, peerAfter - peerBefore) : 0
           const naturalAdvance = Math.max(targetAdvance, peerAdvance)
           const rawMove = after - from
@@ -2504,9 +2518,9 @@ export class Session {
         if (!this.pendingOffset && !this.offsetDrain) this.requestedOffset = offsetFromRewind(this.applied)
       }
       const captureAll = (): void => {
-        for (const [role, entry] of settled) recordRole(role, entry.from, entry.target, entry.ok)
+        for (const [role, entry] of settled) recordRole(role, entry.from, entry.rawTarget, entry.ok)
         for (const entry of planned) {
-          if (!captured.has(entry.role)) recordRole(entry.role, entry.from, entry.target, false)
+          if (!captured.has(entry.role)) recordRole(entry.role, entry.from, entry.rawTarget, false)
         }
       }
       const seeksPromise = Promise.all(planned.map(async entry => {
@@ -2516,10 +2530,10 @@ export class Session {
         const targetAdvance = Math.max(0, liveAfterTarget - entry.target)
         const remainingGap = Math.max(0, liveAfterTarget - after)
         const ok = reached || (after - entry.from - targetAdvance > 0.05 && remainingGap <= LIVE_EDGE_TOLERANCE_SECONDS)
-        settled.set(entry.role, { from: entry.from, target: entry.target, ok })
+        settled.set(entry.role, { from: entry.from, target: entry.target, rawTarget: entry.rawTarget, ok })
         // Always reconcile this role's actual physical movement (even if cancelled/paused mid-seek)
         // before any queued manual offset runs, without overwriting a newer offset's requested target.
-        recordRole(entry.role, entry.from, entry.target, ok)
+        recordRole(entry.role, entry.from, entry.rawTarget, ok)
         return { role: entry.role, ok }
       }))
       const liveSeek = { done: seeksPromise, capture: captureAll }
@@ -2897,6 +2911,7 @@ export class Session {
   }
 
   dismissPlaybackRecovery(): void {
+    this.recoveryDismissCount += 1
     if (!this.playbackRecovery) return
     this.playbackRecovery = null
     this.notify()
@@ -2985,12 +3000,34 @@ export class Session {
           finishedAt: this.now(),
         }
       }
-      this.playbackRecovery = null
+      const previousRecovery = this.playbackRecovery
+      const dismissCount = this.recoveryDismissCount
       this.syncingLiveForAlign = false
       this.notify()
       // Jumping to live resets post-seek frame history; allow the detection window to cover the full
       // worker history horizon (FrameHashSampler exits immediately as soon as common frames overlap).
-      return await this.executeSync(true, synced ? { detectWindowSeconds: POST_LIVE_SYNC_MATCH_WINDOW_SECONDS } : undefined)
+      const syncPromise = this.executeSync(true, synced ? { detectWindowSeconds: POST_LIVE_SYNC_MATCH_WINDOW_SECONDS } : undefined)
+      const alignRevision = this.autoRequestRevision
+      const result = await syncPromise
+      const postAlignValid = !this.disposed
+        && !this.suspended
+        && alignRevision === this.autoRequestRevision
+        && intent === this.playbackIntentRevision
+        && dismissCount === this.recoveryDismissCount
+        && SOURCE_ROLES.every(role => generations[role] === this.sourceGeneration[role])
+      if (
+        result.phase === 'failed'
+        && result.failure?.kind !== 'cancelled'
+        && !this.playbackRecovery
+        && previousRecovery
+        && postAlignValid
+      ) {
+        this.playbackRecovery = previousRecovery.kind === 'align-live-lag'
+          ? { ...previousRecovery, behindSeconds: 0 }
+          : previousRecovery
+        this.notify()
+      }
+      return result
     } finally {
       if (this.syncingLiveForAlign) {
         this.syncingLiveForAlign = false

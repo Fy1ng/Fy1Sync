@@ -100,4 +100,13 @@ describe('playback recovery controls', () => {
     startAutoAlign(session)
     expect(sync).not.toHaveBeenCalled()
   })
+
+  it('shows a retry-align prompt when live sync already succeeded (behindSeconds === 0) but alignment missed', () => {
+    snapshot.playbackRecovery = { kind: 'align-live-lag', reason: 'no-match', gapSeconds: null, behindSeconds: 0 }
+    const retry = vi.spyOn(session, 'syncLiveAndAlign').mockResolvedValue({} as AutoSyncRunResult)
+    render(<PlaybackRecoveryPrompt />)
+    expect(screen.getByRole('status')).toHaveTextContent('已同步到最新直播进度，但画面暂未匹配成功，请稍后重新对齐')
+    fireEvent.click(screen.getByRole('button', { name: '重新对齐' }))
+    expect(retry).toHaveBeenCalledTimes(1)
+  })
 })

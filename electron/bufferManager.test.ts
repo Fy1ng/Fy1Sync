@@ -1,6 +1,6 @@
 import { execFileSync, spawn as nodeSpawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -875,6 +875,30 @@ describe('BufferManager', () => {
     await f.clock.advance(1_100)
     await vi.waitFor(async () => expect(await readdir(directory)).not.toContain('segment_0_000000000.ts'))
     expect(f.current().state).toBe('ready')
+  })
+
+  it('refuses to warm the hot-segment RAM cache or serve segments through a symlinked role directory', async () => {
+    const f = await fixture()
+    const { url } = await start(f)
+    const directory = path.dirname(f.commands[0]!.args.at(-1)!)
+    const outside = await mkdtemp(path.join(os.tmpdir(), 'syncer-outside-hotcache-'))
+    try {
+      await writeFile(path.join(outside, 'segment_0_000000000.ts'), 'secret-outside-0')
+      await writeFile(path.join(outside, 'segment_0_000000001.ts'), 'secret-outside-1')
+      await writeFile(path.join(outside, 'raw_0.m3u8'), '#EXTM3U\n#EXTINF:2,\nsegment_0_000000000.ts\n#EXTINF:2,\nsegment_0_000000001.ts\n')
+      // Replace the role directory with a junction/symlink pointing outside the session root.
+      await rm(directory, { recursive: true, force: true })
+      await symlink(outside, directory, process.platform === 'win32' ? 'junction' : 'dir')
+      await f.clock.advance(100)
+      const segUrl = new URL('segment_0_000000000.ts', url).href
+      const res = await f.manager.handle(new Request(segUrl))
+      expect(res.status).toBe(403)
+      // Also confirm readVerifiedBufferFile did not cache outside bytes into BufferRoute's RAM cache.
+      const routeRoles = (f.manager as unknown as { route: { roles: Map<string, { segments: Map<string, Uint8Array> }> } }).route.roles
+      expect(routeRoles.get('official')?.segments.size ?? 0).toBe(0)
+    } finally {
+      await rm(outside, { recursive: true, force: true })
+    }
   })
 })
 

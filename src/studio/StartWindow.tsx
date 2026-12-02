@@ -60,6 +60,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   onOpenSettings: (target: SettingsTarget) => void
   children: React.ReactNode
 }): React.ReactNode {
+  const session = useSession()
   const [previousSources, setPreviousSources] = useState(loadLastSources)
   const [local, setLocal] = useState<Record<SourceRole, LocalRoleOverride>>({
     official: EMPTY_LOCAL,
@@ -160,15 +161,20 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   }, [patchLocal])
 
   const cancelLoad = useCallback((role: SourceRole) => {
+    const wasBusy = localRef.current[role].busy || workspaceRef.current.slots[role].busy
     ++generations.current[role]
     patchLocal(role, { busy: false, problem: null })
-    if (workspaceRef.current.playerOpen) {
+    if (workspaceRef.current.playerOpen || wasBusy) {
       void apiClient.feature('dispatchPlayerAction', { kind: 'cancel-load', role })
     }
   }, [patchLocal])
 
   const retry = useCallback(async (role: SourceRole): Promise<boolean> => {
-    if (localRef.current[role].busy || localRef.current[role].loggingIn) return false
+    if (localRef.current[role].loggingIn) return false
+    const buffer = session.snapshot.buffers[role]
+    const canRetryWhileBusy = workspaceRef.current.playerOpen
+      && (buffer?.state === 'reconnecting' || buffer?.state === 'failed')
+    if (localRef.current[role].busy && !canRetryWhileBusy) return false
     if (workspaceRef.current.playerOpen) {
       const generation = ++generations.current[role]
       patchLocal(role, { busy: true, problem: null })
@@ -190,7 +196,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
       return loadInput(role, existing.input, roomPlatform)
     }
     return false
-  }, [loadInput, patchLocal])
+  }, [loadInput, patchLocal, session])
 
   const login = useCallback(async (role: SourceRole): Promise<void> => {
     const slot = workspaceRef.current.slots[role]

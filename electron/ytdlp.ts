@@ -649,8 +649,7 @@ export class YtDlpRunner {
         })
       }
       this.activeStops.set(child, () => stop('cancelled'))
-      const configuredTimeoutMs = context.media?.startupTimeoutMs && context.media.startupTimeoutMs > 0
-        ? context.media.startupTimeoutMs : 120_000
+      const configuredTimeoutMs = context.media?.startupTimeoutMs ?? 120_000
       const timeoutMs = this.options.timeoutMs ?? configuredTimeoutMs
       const timer = timeoutMs > 0 ? setTimeout(() => stop('timeout'), timeoutMs) : undefined
       const abort = () => stop('cancelled')
