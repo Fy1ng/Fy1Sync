@@ -144,18 +144,99 @@ describe('active buffer capability route', () => {
     expect((await f.route.handle(new Request(rechecked))).status).toBe(403)
   })
 
-  it('rejects a TOCTOU swap when the opened handle dev/ino diverges from the post-open realpath', async () => {
+  it('allows normal atomic rename() of index.m3u8 while rejecting unmatched inode swaps and segment drift', async () => {
     const f = await fixture()
-    let closeCalls = 0
-    const fakeFs = {
+    // 1a. Real atomic rename() of index.m3u8 between pre-open lstat and open() (works on Windows NTFS & POSIX) -> 200!
+    const tmpPlaylist = path.join(f.directory, 'index.m3u8.tmp')
+    await writeFile(tmpPlaylist, '#EXTM3U\n#REPLACED\n')
+    let renamedBeforeOpen = false
+    const preOpenRenameFs = {
+      lstat,
+      realpath,
+      open: (async (...args: Parameters<typeof open>) => {
+        if (!renamedBeforeOpen && String(args[0]).endsWith('index.m3u8')) {
+          renamedBeforeOpen = true
+          await rename(tmpPlaylist, path.join(f.directory, 'index.m3u8'))
+        }
+        return open(...args)
+      }) as typeof open,
+    }
+    const atomicRoute = new BufferRoute('session-1', f.sessionRoot, preOpenRenameFs)
+    const atomicUrl = atomicRoute.activate('official', 'generation-atomic-pre', f.directory)
+    const atomicRes = await atomicRoute.handle(new Request(atomicUrl))
+    expect(atomicRes.status).toBe(200)
+    expect(await atomicRes.text()).toBe('#EXTM3U\n#REPLACED\n')
+
+    // 1b. Atomic rename() of index.m3u8 between open() and post-open lstat (handle matches preInfo, postInfo has new inode) -> 200!
+    let postRenameLstatCount = 0
+    const postOpenRenameFs = {
       lstat: (async (...args: Parameters<typeof lstat>) => {
         const result = await lstat(...args)
         const target = String(args[0])
-        // Simulate file replaced right after open(): post-open lstat sees a different inode.
         if (target.endsWith('index.m3u8') && (args[1] as { bigint?: boolean } | undefined)?.bigint) {
-          return Object.assign(Object.create(Object.getPrototypeOf(result)), result, {
-            ino: BigInt(result.ino) + 999n,
-          })
+          postRenameLstatCount += 1
+          if (postRenameLstatCount >= 2) {
+            return Object.assign(Object.create(Object.getPrototypeOf(result)), result, {
+              ino: BigInt(result.ino) + 555n,
+            })
+          }
+        }
+        return result
+      }) as typeof lstat,
+      open,
+      realpath,
+    }
+    const postAtomicRoute = new BufferRoute('session-1', f.sessionRoot, postOpenRenameFs)
+    const postAtomicUrl = postAtomicRoute.activate('official', 'generation-atomic-post', f.directory)
+    const postAtomicRes = await postAtomicRoute.handle(new Request(postAtomicUrl))
+    expect(postAtomicRes.status).toBe(200)
+    expect(await postAtomicRes.text()).toBe('#EXTM3U\n#REPLACED\n')
+
+    // 2. Opened index.m3u8 whose handle inode matches NEITHER preInfo NOR postInfo -> 403 + closed handle.
+    let indexCloseCalls = 0
+    const badIndexFs = {
+      lstat,
+      realpath,
+      open: (async (...args: Parameters<typeof open>) => {
+        const handle = await open(...args)
+        const origClose = handle.close.bind(handle)
+        const origStat = handle.stat.bind(handle)
+        vi.spyOn(handle, 'stat').mockImplementation((async (opts?: { bigint?: boolean }) => {
+          const stat = await origStat(opts as never)
+          if (opts?.bigint) {
+            return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+              ino: BigInt(stat.ino) + 999n,
+            })
+          }
+          return stat
+        }) as typeof handle.stat)
+        vi.spyOn(handle, 'close').mockImplementation(async () => {
+          indexCloseCalls += 1
+          return origClose()
+        })
+        return handle
+      }) as typeof open,
+    }
+    const badIndexRoute = new BufferRoute('session-1', f.sessionRoot, badIndexFs)
+    const badIndexUrl = badIndexRoute.activate('official', 'generation-bad-index', f.directory)
+    expect((await badIndexRoute.handle(new Request(badIndexUrl))).status).toBe(403)
+    expect(indexCloseCalls).toBeGreaterThanOrEqual(1)
+
+    // 3. Immutable media segment whose post-open inode drifts from opened handle -> 403 + closed handle.
+    let segCloseCalls = 0
+    let segLstatCount = 0
+    const badSegFs = {
+      lstat: (async (...args: Parameters<typeof lstat>) => {
+        const result = await lstat(...args)
+        const target = String(args[0])
+        if (target.endsWith('segment_0_000000000.ts') && (args[1] as { bigint?: boolean } | undefined)?.bigint) {
+          segLstatCount += 1
+          // preInfo (#1) matches handle, postInfo (#2) drifts!
+          if (segLstatCount >= 2) {
+            return Object.assign(Object.create(Object.getPrototypeOf(result)), result, {
+              ino: BigInt(result.ino) + 777n,
+            })
+          }
         }
         return result
       }) as typeof lstat,
@@ -171,17 +252,16 @@ describe('active buffer capability route', () => {
           return stat
         }) as typeof handle.stat)
         vi.spyOn(handle, 'close').mockImplementation(async () => {
-          closeCalls += 1
+          segCloseCalls += 1
           return origClose()
         })
         return handle
       }) as typeof open,
       realpath,
     }
-    const route = new BufferRoute('session-1', f.sessionRoot, fakeFs)
-    const url = route.activate('official', 'generation-toctou', f.directory)
-    const res = await route.handle(new Request(url))
-    expect(res.status).toBe(403)
-    expect(closeCalls).toBeGreaterThanOrEqual(1)
+    const segRoute = new BufferRoute('session-1', f.sessionRoot, badSegFs)
+    const segUrl = segRoute.activate('official', 'generation-seg', f.directory).replace('index.m3u8', 'segment_0_000000000.ts')
+    expect((await segRoute.handle(new Request(segUrl))).status).toBe(403)
+    expect(segCloseCalls).toBeGreaterThanOrEqual(1)
   })
 })

@@ -196,7 +196,8 @@ type PageResult = { ok: true; room: string; lines: Line[]; qualities: HuyaQualit
 export function normalizeHuyaEndpoint(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl)
-    return `${parsed.protocol.toLowerCase()}//${parsed.hostname.toLowerCase()}${parsed.port ? `:${parsed.port}` : ''}${parsed.pathname}`
+    const normalizedPath = parsed.pathname.replace(/\/{2,}/g, '/')
+    return `${parsed.protocol.toLowerCase()}//${parsed.hostname.toLowerCase()}${parsed.port ? `:${parsed.port}` : ''}${normalizedPath}`
   } catch {
     return rawUrl
   }
@@ -259,7 +260,7 @@ export function parseHuyaPage(rawPage: string, inputRoom: string): PageResult {
     const presenter = uid(line.lPresenterUid)
     if (!/^[A-Z0-9_-]{1,16}$/.test(cdn) || ['HY', 'HUYA', 'HYZJ'].includes(cdn) || !STREAM.test(name)
       || !priorityRate(line.iWebPriorityRate) || line.sFlvUrlSuffix !== 'flv' || !base || base.search || presenter === null) return []
-    return [{ cdn, name, priority: line.iWebPriorityRate, base: base.href.replace(/\/$/, ''), antiCode: text(line.sFlvAntiCode, MAX_TOKEN), presenter }]
+    return [{ cdn, name, priority: line.iWebPriorityRate, base: base.href.replace(/\/+$/, ''), antiCode: text(line.sFlvAntiCode, MAX_TOKEN), presenter }]
   }).sort((a, b) => (a.priority < 0 ? 1 : 0) - (b.priority < 0 ? 1 : 0) || b.priority - a.priority) : []
   return { ok: true, room: canonical, lines, qualities }
 }
@@ -448,7 +449,7 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
       const signed = await signLine(line)
       if (!signed) continue
       const total = deps.excludeEndpoints.size + 1 + countRemainingPotential(untried, index)
-      const url = new URL(`${line.base}/${line.name}.flv?${signed.auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
+      const url = new URL(`${line.base.replace(/\/+$/, '')}/${line.name}.flv?${signed.auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
       return resolved(page.room, url, page.qualities, quality.id, deps, total, quality.videoCodec)
     }
     return {
@@ -480,14 +481,14 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
     if (!signed) continue
     signable.push({ line, auth: signed.auth })
     const remainingSignable = countRemainingPotential(distinctLines, index)
-    const url = new URL(`${line.base}/${line.name}.flv?${signed.auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
+    const url = new URL(`${line.base.replace(/\/+$/, '')}/${line.name}.flv?${signed.auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
     return resolved(page.room, url, page.qualities, quality.id, deps, signable.length + remainingSignable, quality.videoCodec)
   }
   if (signable.length > 0) {
     const chosen = signable[targetAttempt % signable.length]!
     const auth = chosen.auth ?? (await signLine(chosen.line))?.auth
     if (auth) {
-      const url = new URL(`${chosen.line.base}/${chosen.line.name}.flv?${auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
+      const url = new URL(`${chosen.line.base.replace(/\/+$/, '')}/${chosen.line.name}.flv?${auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
       return resolved(page.room, url, page.qualities, quality.id, deps, signable.length, quality.videoCodec)
     }
   }

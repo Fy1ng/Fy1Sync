@@ -73,10 +73,6 @@ const MAX_HUYA_PRE_SEGMENT_CDNS = 3
 const MAX_BILIBILI_CODEC_FALLBACKS = 4
 
 /** Only main-produced, checked inputs can reach the buffer's ffmpeg spawner. */
-type StagedBufferLike = Omit<StagedBuffer, 'commit'> & {
-  commit(): { url: string; generation: string } | Promise<{ url: string; generation: string }>
-}
-
 export class Acquisition implements AcquisitionService {
   private readonly activeSlots = new Map<StreamId, ActiveSlot>()
   private readonly latestGenerations = new Map<StreamId, number>()
@@ -94,7 +90,7 @@ export class Acquisition implements AcquisitionService {
   constructor(private readonly deps: {
     buffer: Pick<BufferManager, 'stop' | 'subscribe'> & {
       start: (role: StreamId, resolve: (hlsOnly?: boolean) => Promise<BufferInput>, options?: BufferStartOptions) => Promise<{ url: string; generation?: string }>
-      stage?: (role: StreamId, resolve: (hlsOnly?: boolean) => Promise<BufferInput>, onState?: (state: BufferState) => void, options?: BufferStartOptions) => Promise<StagedBufferLike>
+      stage?: BufferManager['stage']
       stopGeneration?: BufferManager['stopGeneration']
       stateOf?: BufferManager['stateOf']
     }
@@ -293,6 +289,7 @@ export class Acquisition implements AcquisitionService {
       if (currentQuality && currentQuality !== 'auto') triedBiliQualities.add(currentQuality)
     }
     const biliBudget: FallbackBudget = { remaining: MAX_BILIBILI_CODEC_FALLBACKS }
+    let biliMaxQualityNumeric: number | undefined
     let biliCodecNoticeLabel: string | undefined
 
     for (;;) {
@@ -369,6 +366,19 @@ export class Acquisition implements AcquisitionService {
           })
         }
         const runResolvedStream = resolved.stream
+        // During Bilibili pre-first-segment codec fallback, reject upward quality jumps on
+        // reconnect prepare() as well so upstream cannot bypass the downgrade cap.
+        if (runResolvedStream.platform === 'bilibili' && !hasPublishedSegment && biliMaxQualityNumeric !== undefined) {
+          const actualNumeric = Number(runResolvedStream.quality)
+          if (Number.isFinite(actualNumeric) && actualNumeric > biliMaxQualityNumeric) {
+            if (runResolvedStream.quality) triedBiliQualities.add(runResolvedStream.quality)
+            throw new StreamFailureError({
+              stage: 'playback-not-ready',
+              code: 'media-codec-unsupported',
+              message: '当前媒体编码不受支持，请切换画质或片源',
+            })
+          }
+        }
         lastResolvedStream = runResolvedStream
         if (runResolvedStream.platform === 'huya' && !hasPublishedSegment) {
           triedHuyaEndpoints.add(normalizeHuyaEndpoint(runResolvedStream.url))
@@ -417,6 +427,10 @@ export class Acquisition implements AcquisitionService {
           selection.quality = selection.stream.quality ?? selection.quality
           latestPublishedUrl = publishedUrl
           latestPublishedRouteGen = routeGen
+          const directOwner = this.uncommittedDirectOwners.get(role)
+          if (directOwner?.generation === generation) {
+            directOwner.routeGeneration = routeGen
+          }
           const active = this.activeSlots.get(role)
           if (!active || active.selection !== selection) return
           const prev = active.publicStream
@@ -479,7 +493,7 @@ export class Acquisition implements AcquisitionService {
       const minBufferSeconds = startupBufferSeconds(attemptFirst.stream.platform, Boolean(attemptFirst.stream.adaptive), network)
       const currentLive = this.activeSlots.get(role)
       const useStaged = Boolean(preserveActive && currentLive && this.isActiveSlotHealthy(role, currentLive) && this.deps.buffer.stage)
-      let staged: StagedBufferLike | undefined
+      let staged: StagedBuffer | undefined
       const readiness = useStaged
         ? this.createStateWait(role, generation, Boolean(attemptFirst.stream.adaptive), network.media?.startupTimeoutMs, minBufferSeconds, false)
         : this.createStateWait(role, generation, Boolean(attemptFirst.stream.adaptive), network.media?.startupTimeoutMs, minBufferSeconds, true)
@@ -505,25 +519,11 @@ export class Acquisition implements AcquisitionService {
             await staged.discard()
             return cancelled()
           }
-          const preCommitSlot = this.activeSlots.get(role)
-          // BufferManager.stage().commit() is synchronous (zero await points), making handoff
-          // from `staged.commit()` into `activeSlots.set()` strictly atomic. Async mock commits
-          // remain supported with retired-slot cleanup if superseded while awaiting.
-          const commitResult = staged.commit()
-          const committed = isPromiseLike(commitResult) ? await commitResult : commitResult
+          // Strictly synchronous atomic handoff: zero await points between verifying generation,
+          // committing staged buffer (retiring previous A), releasing old activeSlot, and installing B.
+          const committed = staged.commit()
           localUrl = committed.url
           routeGen = committed.generation ?? extractBufferRouteGeneration(committed.url)
-          if (generation !== this.latestGenerations.get(role) || this.disposed) {
-            attemptActive = false
-            selection.mediaRelease?.()
-            // If an async mock commit already retired `preCommitSlot` while C failed (so activeSlots
-            // still points to retired A), clear A instead of leaving describe() pointing to a 404 URL.
-            if (preCommitSlot && this.activeSlots.get(role) === preCommitSlot) {
-              this.releaseActiveSlot(role)
-            }
-            await this.stopOwnedBuffer(role, generation, routeGen, false)
-            return cancelled()
-          }
           this.releaseActiveSlot(role)
           attemptCommitted = true
         } else {
@@ -692,9 +692,13 @@ export class Acquisition implements AcquisitionService {
         if (canFallbackBili) {
           if (!useStaged) await this.stopUncommittedDirect(role, generation)
           if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
+          const failedNum = Number(lastResolvedStream.quality ?? attemptQuality)
+          if (Number.isFinite(failedNum) && failedNum > 0) {
+            biliMaxQualityNumeric = biliMaxQualityNumeric === undefined ? failedNum : Math.min(biliMaxQualityNumeric, failedNum)
+          }
           const nextStep = await this.nextBilibiliCodecCandidate(
             role, generation, input, platform, attemptQuality, lastResolvedStream, preferAdaptive, confirmedRoom, network, diagnostic, direct,
-            biliDisableDolby, biliExcludeFormats, triedBiliQualities, biliBudget, !preserveActive,
+            biliDisableDolby, biliExcludeFormats, triedBiliQualities, biliBudget, !preserveActive, biliMaxQualityNumeric,
           )
           if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
           if (nextStep.kind === 'abort') {
@@ -737,6 +741,7 @@ export class Acquisition implements AcquisitionService {
     triedQualities: Set<string>,
     budget: FallbackBudget,
     allowLowerTier: boolean,
+    maxQualityNumeric?: number,
   ): Promise<
     | { kind: 'none' }
     | { kind: 'abort'; result: ResolveResult }
@@ -789,7 +794,10 @@ export class Acquisition implements AcquisitionService {
     }
 
     const requested = attemptQuality ?? failedStream.quality
-    const failedNumeric = Number(failedStream.quality ?? attemptQuality)
+    const rawFailedNumeric = Number(failedStream.quality ?? attemptQuality)
+    const failedNumeric = Number.isFinite(rawFailedNumeric) && rawFailedNumeric > 0
+      ? (maxQualityNumeric !== undefined ? Math.min(rawFailedNumeric, maxQualityNumeric) : rawFailedNumeric)
+      : (maxQualityNumeric ?? Number.NaN)
     const hasBound = Number.isFinite(failedNumeric) && failedNumeric > 0
     const isUpwardJump = (resolvedStream: ResolvedStream): boolean => {
       if (!hasBound) return false
@@ -1332,10 +1340,6 @@ export class Acquisition implements AcquisitionService {
     void promise.catch(() => {})
     return { promise, cancel, activate: () => { active = true }, onState }
   }
-}
-
-function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
-  return value !== null && (typeof value === 'object' || typeof value === 'function') && typeof (value as PromiseLike<T>).then === 'function'
 }
 
 function bufferStreamMetadata(stream: ResolvedStream): BufferStreamMetadata {

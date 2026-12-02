@@ -604,4 +604,91 @@ describe('Huya & Bilibili quality fallback notices, sync preservation, and HEVC 
       subSpy.mockRestore()
     }
   })
+
+  it('preserves and flushes newer rotated buffer events arriving both before loadSource(B) and during engine.load(B) on successful quality switch', async () => {
+    const bufferListeners: Array<(state: BufferState) => void> = []
+    const subSpy = vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation(listener => {
+      bufferListeners.push(listener)
+      return () => {
+        const idx = bufferListeners.indexOf(listener)
+        if (idx >= 0) bufferListeners.splice(idx, 1)
+      }
+    })
+    const emitBuffer = (state: BufferState) => {
+      for (const listener of [...bufferListeners]) listener(state)
+    }
+    try {
+      await harness(true)
+      session.unloadSource('commentary')
+      const urlA = 'app://app/buffer/s1/official/g1/index.m3u8'
+      const urlB = 'app://app/buffer/s1/official/g2/index.m3u8'
+      const urlC = 'app://app/buffer/s1/official/g3/index.m3u8'
+      const urlD = 'app://app/buffer/s1/official/g4/index.m3u8'
+      const urlE = 'app://app/buffer/s1/official/g5/index.m3u8'
+      await session.loadSource('official', {
+        kind: 'progressive', url: urlA, label: '哔哩哔哩直播 · 6', input: 'https://live.bilibili.com/6',
+        viaProxy: false, loop: false, platform: 'bilibili', sourceQuality: '250', bufferGeneration: 1,
+        sourceQualities: [{ id: '400', label: '蓝光' }, { id: '250', label: '超清' }],
+      }, { skipHevcRecovery: true })
+
+      // Case 1: Rotation event C (gen 3) arrives BEFORE switchQuality returns B (gen 2) / before loadSource(B).
+      let finishSwitch1!: (value: unknown) => void
+      const switchSpy = vi.spyOn(apiClient, 'switchQuality').mockImplementationOnce(() => new Promise(resolve => {
+        finishSwitch1 = resolve
+      }) as never)
+      const switching1 = session.changeSourceQuality('official', '400')
+      expect(session.flush().qualityBusy.official).toBe(true)
+      emitBuffer({
+        role: 'official', state: 'ready', seconds: 4, url: urlC, generation: 'g3',
+        stream: { quality: '400', bufferGeneration: 3 },
+      })
+      finishSwitch1({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'bilibili', url: urlB, kind: 'progressive', label: '哔哩哔哩直播 · 6',
+            channel: '6', requiresProxy: false, quality: '400', bufferGeneration: 2,
+            qualities: [{ id: '400', label: '蓝光' }, { id: '250', label: '超清' }],
+          },
+        },
+      })
+      await switching1
+      await vi.advanceTimersByTimeAsync(20)
+      expect(session.flush().qualityBusy.official).toBe(false)
+      expect(session.flush().media.official.descriptor).toMatchObject({ url: urlC, sourceQuality: '400', bufferGeneration: 3 })
+
+      // Case 2: Rotation event E (gen 5) arrives DURING await engine.load(D, gen 4) while changingSources & qualityBusy are both true!
+      const origLoad = session.engine.load.bind(session.engine)
+      let emitDuringLoad = true
+      const loadSpy = vi.spyOn(session.engine, 'load').mockImplementation(async (role, desc) => {
+        if (emitDuringLoad && desc.url === urlD) {
+          emitDuringLoad = false
+          emitBuffer({
+            role: 'official', state: 'ready', seconds: 4, url: urlE, generation: 'g5',
+            stream: { quality: '250', bufferGeneration: 5 },
+          })
+        }
+        return origLoad(role, desc)
+      })
+      switchSpy.mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'bilibili', url: urlD, kind: 'progressive', label: '哔哩哔哩直播 · 6',
+            channel: '6', requiresProxy: false, quality: '250', bufferGeneration: 4,
+            qualities: [{ id: '400', label: '蓝光' }, { id: '250', label: '超清' }],
+          },
+        },
+      })
+      await session.changeSourceQuality('official', '250')
+      await vi.advanceTimersByTimeAsync(20)
+      expect(session.flush().qualityBusy.official).toBe(false)
+      expect(session.flush().media.official.descriptor).toMatchObject({ url: urlE, sourceQuality: '250', bufferGeneration: 5 })
+      loadSpy.mockRestore()
+    } finally {
+      subSpy.mockRestore()
+    }
+  })
 })

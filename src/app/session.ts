@@ -836,9 +836,12 @@ export class Session {
   }
 
   private flushDeferredBufferEvent(role: SourceRole): void {
+    // Check busy/changing guards BEFORE popping so endSourceChange() while qualityBusy is still
+    // true never wipes a newly arrived rotation event before releaseQualityBusy() can flush it.
+    if (this.disposed || this.qualityBusy[role] || this.changingSources.has(role) || this.revivingBuffer.has(role)) return
     const deferred = this.deferredBufferEvent[role]
+    if (!deferred) return
     this.deferredBufferEvent[role] = null
-    if (!deferred || this.disposed || this.qualityBusy[role] || this.changingSources.has(role)) return
     this.applyBufferSyncEvent(role, deferred)
   }
 
@@ -1095,7 +1098,22 @@ export class Session {
     this.cancelLiveCatchup()
     this.invalidateOffsetRequests()
     this.invalidateAutomaticWork(role)
-    this.deferredBufferEvent[role] = null
+    const existingDeferred = this.deferredBufferEvent[role]
+    const deferredGen = existingDeferred?.stream?.bufferGeneration
+    const incomingGen = descriptor.bufferGeneration
+    const keepNewerDeferred = Boolean(
+      options?.preserveQualityOp
+      && descriptor.url.includes('/buffer/')
+      && existingDeferred
+      && (
+        (deferredGen !== undefined && incomingGen !== undefined && deferredGen > incomingGen)
+        || (deferredGen !== undefined && incomingGen !== undefined && deferredGen === incomingGen
+          && existingDeferred.url && existingDeferred.url.includes('/buffer/') && existingDeferred.url !== descriptor.url)
+      ),
+    )
+    if (!keepNewerDeferred) {
+      this.deferredBufferEvent[role] = null
+    }
     if (!options?.preserveQualityOp) {
       this.resetQualityState(role)
     }
@@ -1373,6 +1391,12 @@ export class Session {
         let firstFailedLabel: string | undefined
         let switchesMade = 0
         for (;;) {
+          const pendingDeferred = this.deferredBufferEvent[role]
+          if (pendingDeferred?.stream?.bufferGeneration !== undefined
+            && activeStream.bufferGeneration !== undefined
+            && pendingDeferred.stream.bufferGeneration > activeStream.bufferGeneration) {
+            break
+          }
           if (!isHevcRendition(activeStream.videoCodec, activeStream.quality, activeStream.qualities)) break
           const activeOption = activeStream.qualities?.find(option => option.id === activeStream.quality)
             ?? (activeStream.quality === quality ? requested : {

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { buildHuyaAuth, isHuyaRestrictedQuality, orderHuyaFallbackQualities, parseHuyaLiveSummary, parseHuyaPage, parseHuyaQualities, parseHuyaRoom, resolveHuya, rotateHuyaUid } from './huya'
+import { buildHuyaAuth, isHuyaRestrictedQuality, normalizeHuyaEndpoint, orderHuyaFallbackQualities, parseHuyaLiveSummary, parseHuyaPage, parseHuyaQualities, parseHuyaRoom, resolveHuya, rotateHuyaUid } from './huya'
 import { detectPlatform, resolveStream } from './index'
 import type { ResolverDeps } from './types'
 
@@ -662,5 +662,23 @@ describe('Huya resolver token fallback and media boundary', () => {
     }
     expect(hosts).toEqual(['cdn-b.flv.huya.com', 'cdn-c.flv.huya.com', 'cdn-d.flv.huya.com'])
     expect(fetchBytes.mock.calls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('normalizes multi-trailing-slash CDN base paths so resolved URLs match excludeEndpoints cleanly', async () => {
+    const html = page({}, [
+      sampleLine({ sCdnType: 'TX', iWebPriorityRate: 300, sFlvUrl: 'http://multi.flv.huya.com/src///', sStreamName: 'slash-stream' }),
+      sampleLine({ sCdnType: 'AL', iWebPriorityRate: 200, sFlvUrl: 'https://multi.flv.huya.com/src', sStreamName: 'slash-stream' }),
+    ])
+    const first = await resolveHuya('123456', deps({ fetchText: async () => html }))
+    expect(first).toMatchObject({ ok: true, stream: { cdnLineCount: 1 } })
+    if (!first.ok) return
+    expect(new URL(first.stream.url).pathname).toBe('/src/slash-stream.flv')
+    const endpoint = normalizeHuyaEndpoint(first.stream.url)
+    expect(endpoint).toBe('https://multi.flv.huya.com/src/slash-stream.flv')
+    const excluded = await resolveHuya('123456', deps({
+      fetchText: async () => html,
+      excludeEndpoints: new Set([endpoint]),
+    }))
+    expect(excluded).toMatchObject({ ok: false, failure: { reason: 'huya-no-untried-cdn' } })
   })
 })

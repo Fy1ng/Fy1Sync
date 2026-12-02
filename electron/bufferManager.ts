@@ -145,7 +145,7 @@ interface Run {
   onRunPublished?: BufferInput['onRunPublished']
 }
 interface RoleSession {
-  role: Role; generation: string; directory: string; url?: string; resolve: (hlsOnly?: boolean) => Promise<BufferInput>; cancelled: boolean
+  role: Role; readonly sessionToken: string; generation: string; directory: string; url?: string; resolve: (hlsOnly?: boolean) => Promise<BufferInput>; cancelled: boolean
   staged: boolean; onState?: (state: BufferState) => void; onSessionState?: (state: BufferState) => void; stagedDiscard?: Promise<void>
   run?: Run; nextRun: number; nextSequence: number; removedDiscontinuities: number; segments: Segment[]
   discarded: { uri: string; deleteAfter: number }[]; attempts: number; retry?: unknown
@@ -224,7 +224,7 @@ export class BufferManager {
     const previous = this.roles.get(role)
     if (previous) this.cancel(previous)
     const session: RoleSession = {
-      role, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: false,
+      role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: false,
       nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false,
     }
     this.roles.set(role, session)
@@ -267,7 +267,7 @@ export class BufferManager {
     if (this.disposed) throw new Error('缓冲管理器已关闭')
     const generation = allocateGeneration(options?.generation)
     const session: RoleSession = {
-      role, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: true, onState,
+      role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: true, onState,
       nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false,
     }
     this.stagedSessions.add(session)
@@ -323,13 +323,14 @@ export class BufferManager {
     }
   }
 
-  /** Stop only if `role` is still owned by `generation` (never disrupts a newer stream). */
+  /** Stop only if `role` is still owned by `generation` or its immutable initial `sessionToken`. */
   async stopGeneration(role: Role, generation: string): Promise<void> {
     assertRole(role)
+    const matchesToken = (item: RoleSession) => item.generation === generation || item.sessionToken === generation
     const active = this.roles.get(role)
-    const matchedActive = active && active.generation === generation ? active : undefined
+    const matchedActive = active && matchesToken(active) ? active : undefined
     if (matchedActive) { this.cancel(matchedActive); this.roles.delete(role) }
-    const matchedStaged = [...this.stagedSessions].filter(item => item.role === role && item.generation === generation)
+    const matchedStaged = [...this.stagedSessions].filter(item => item.role === role && matchesToken(item))
     for (const item of matchedStaged) {
       this.stagedSessions.delete(item)
       this.cancelDetached(item)
@@ -847,8 +848,8 @@ export class BufferManager {
     // Bounded pre-first-segment media 401/403 budget: allow rotating CDN lines on the same tier
     // up to `preSegmentAuthLimit`, then fail fast so Acquisition can downgrade quality.
     const authLimit = run.preSegmentAuthLimit ?? (run.videoCodec === 'hevc' ? 1 : undefined)
-    if (!session.segments.length && session.lastPreSegmentAuthFailure && failure.code === 'huya-no-untried-cdn') {
-      this.emit(session, 'failed', { reason, failure: session.lastPreSegmentAuthFailure, retriesRemaining: 0 })
+    if (!session.segments.length && failure.code === 'huya-no-untried-cdn') {
+      this.emit(session, 'failed', { reason, failure: session.lastPreSegmentAuthFailure ?? failure, retriesRemaining: 0 })
       return
     }
     if (authLimit !== undefined && !session.segments.length

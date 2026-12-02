@@ -37,6 +37,7 @@ const FIXED_FAILURES: Record<string, { stage: StreamFailureStage; message: strin
   'socks4-unsupported': { stage: 'proxy', message: '当前不支持系统代理的 SOCKS4 类型，请改用 SOCKS5 或 HTTP' },
   'proxy-type-unsupported': { stage: 'proxy', message: '系统代理类型或地址不受支持，请检查代理设置' },
   'source-resolve-failed': { stage: 'resolve', message: '无法获取直播地址' },
+  'huya-no-untried-cdn': { stage: 'resolve', message: '虎牙当前画质暂无其他可用线路' },
   'http-failed': { stage: 'http', message: '媒体服务器请求失败' },
   'upstream-request-failed': { stage: 'connect', message: '媒体服务器请求失败，请稍后重试' },
   'redirect-limit': { stage: 'http', message: '服务器重定向次数过多，请稍后重试' },

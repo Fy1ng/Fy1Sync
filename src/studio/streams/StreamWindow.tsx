@@ -97,8 +97,10 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const manualOpId = useRef(0)
   const autoSwitchingRef = useRef(false)
+  const mountedRef = useRef(true)
   const wasExternalSwitching = useRef(false)
   const hevcAbort = useRef<AbortController | null>(null)
+  const hevcRunKeyRef = useRef<string | null>(null)
   const hevcVerifiedKey = useRef<string | null>(null)
   const hevcRecovery = useRef<{
     failedIds: Set<string>
@@ -212,6 +214,19 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     // The view object changes with every buffer report; only these fields mean a new source.
   }, [id, registry, view.phase, view.bufferGeneration, stream?.url, stream?.kind, stream?.quality, stream?.bufferGeneration])
 
+  // Lifecycle unmount / stream-id change guard declared BEFORE the HEVC verification effect so
+  // real unmounts always mark `mountedRef.current = false` and abort any active auto-recovery loop.
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      autoSwitchingRef.current = false
+      hevcRunKeyRef.current = null
+      hevcAbort.current?.abort()
+      hevcAbort.current = null
+    }
+  }, [id])
+
   // External/manual `view.switching` aborts in-flight HEVC picture waits, while `view.switching`
   // caused by our OWN auto HEVC recovery must never abort the ongoing recovery loop.
   useEffect(() => {
@@ -229,15 +244,22 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
 
   // Independently verify decoded video frames for any active HEVC rendition (initial auto-load,
   // manual switch, downgraded HEVC tier, or HEVC rollback) so StrictMode cleanups cannot skip it.
-  // Only manual operations or external source/key replacements can supersede auto HEVC recovery.
+  // Only manual operations, unmount, or external source/key replacements can supersede auto HEVC recovery.
   useEffect(() => {
+    const entry = registry.peek(id)
+    if (autoSwitchingRef.current && !manualSwitching && hevcAbort.current && !hevcAbort.current.signal.aborted
+      && entry && entry.loadedKey && hevcRunKeyRef.current === entry.loadedKey) {
+      // An auto HEVC recovery switch is already in flight for this stream (e.g. dying old buffer
+      // pushed view.phase='failed' before switchStreamSessionQuality settled): keep it running!
+      return
+    }
     if (manualSwitching || (view.switching && !autoSwitchingRef.current)) {
       hevcAbort.current?.abort()
       hevcAbort.current = null
+      hevcRunKeyRef.current = null
       return
     }
     if (!attached || view.phase !== 'ready' || !stream) return
-    const entry = registry.peek(id)
     if (!entry || !entry.loadedKey) return
     const key = entry.loadedKey
     const isHevc = (stream.platform === 'huya' || stream.platform === 'bilibili')
@@ -252,7 +274,8 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     const opId = manualOpId.current
     hevcAbort.current?.abort()
     hevcAbort.current = controller
-    const stillActive = () => live && !controller.signal.aborted && opId === manualOpId.current && entry.loadedKey === key
+    hevcRunKeyRef.current = key
+    const stillActive = () => live && mountedRef.current && !controller.signal.aborted && opId === manualOpId.current && entry.loadedKey === key
     const verify = async (): Promise<void> => {
       const platformLabel = stream.platform === 'huya' ? '虎牙' : '哔哩哔哩'
       const option = stream.qualities?.find(item => item.id === stream.quality)
@@ -317,6 +340,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
         }
       } finally {
         autoSwitchingRef.current = false
+        if (hevcRunKeyRef.current === key) hevcRunKeyRef.current = null
       }
       if (!switched && stillActive()) {
         hevcVerifiedKey.current = key
@@ -326,9 +350,15 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     }
     void verify()
     return () => {
+      if (autoSwitchingRef.current && mountedRef.current && opId === manualOpId.current && entry.loadedKey === key) {
+        return
+      }
       live = false
       controller.abort()
-      if (hevcAbort.current === controller) hevcAbort.current = null
+      if (hevcAbort.current === controller) {
+        hevcAbort.current = null
+        hevcRunKeyRef.current = null
+      }
     }
   }, [id, registry, attached, view.phase, view.bufferGeneration, stream?.platform, stream?.url, stream?.quality, stream?.videoCodec, stream?.bufferGeneration, manualSwitching, hevcRecheckNonce])
 
@@ -392,9 +422,11 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     const target = (stream?.qualities ?? []).find((option) => option.id === quality)
     if (!target || quality === stream?.quality || sourceQualityUnavailable(target, signedIn, stream?.quality)) return
     const opId = ++manualOpId.current
+    autoSwitchingRef.current = false
     setManualSwitching(true)
     hevcAbort.current?.abort()
     hevcAbort.current = null
+    hevcRunKeyRef.current = null
     const previousQuality = stream?.quality
     const nextRecovery = (stream?.platform === 'huya' || stream?.platform === 'bilibili') && previousQuality
       ? { failedIds: new Set<string>(), attempts: 0, previousQuality }
@@ -430,9 +462,11 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   }
   const restart = (): void => {
     ++manualOpId.current
+    autoSwitchingRef.current = false
     setManualSwitching(false)
     hevcAbort.current?.abort()
     hevcAbort.current = null
+    hevcRunKeyRef.current = null
     hevcRecovery.current = null
     hevcVerifiedKey.current = null
     const entry = media()
@@ -442,9 +476,11 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   }
   const close = (): void => {
     ++manualOpId.current
+    autoSwitchingRef.current = false
     setManualSwitching(false)
     hevcAbort.current?.abort()
     hevcAbort.current = null
+    hevcRunKeyRef.current = null
     void run(() => apiClient.feature('closeStreamSession', { id }), () => onClosed(id))
   }
 

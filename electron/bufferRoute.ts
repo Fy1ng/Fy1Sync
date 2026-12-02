@@ -82,8 +82,8 @@ export class BufferRoute {
       if (!base) return new Response(null, { status: 403 })
       const target = path.join(base.directory, filePart)
       if (!inside(base.directory, target)) return new Response(null, { status: 403 })
-      const [filename, fileInfo] = await Promise.all([this.fsOps.realpath(target), this.fsOps.lstat(target)])
-      if (fileInfo.isSymbolicLink() || !fileInfo.isFile()
+      const [filename, preInfo] = await Promise.all([this.fsOps.realpath(target), this.fsOps.lstat(target, { bigint: true })])
+      if (preInfo.isSymbolicLink() || !preInfo.isFile()
         || path.relative(base.directory, path.dirname(filename)) !== ''
         || !inside(base.directory, filename)) return new Response(null, { status: 403 })
       if (this.roles.get(role) !== active) return new Response(null, { status: 404 })
@@ -94,13 +94,19 @@ export class BufferRoute {
         this.fsOps.realpath(filename),
       ])
       const postInfo = await this.fsOps.lstat(postReal, { bigint: true })
-      const inodeMismatch = (info.ino !== 0n || postInfo.ino !== 0n)
-        && (info.dev !== postInfo.dev || info.ino !== postInfo.ino)
+      const sameFileIdentity = (a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigint }) =>
+        (a.ino === 0n && b.ino === 0n) || (a.dev === b.dev && a.ino === b.ino)
+      // index.m3u8 is atomically replaced via rename() by BufferManager: an in-flight read opened
+      // right before or right after rename() legitimately matches preInfo or postInfo respectively,
+      // while immutable media/init segments must match both pre-open and post-open identities.
+      const identityOk = filePart === 'index.m3u8'
+        ? sameFileIdentity(info, preInfo) || sameFileIdentity(info, postInfo)
+        : sameFileIdentity(info, preInfo) && sameFileIdentity(info, postInfo)
       if (!postBase || path.relative(base.directory, postBase.directory) !== ''
         || postInfo.isSymbolicLink() || !postInfo.isFile()
         || path.relative(postBase.directory, path.dirname(postReal)) !== ''
         || !inside(postBase.directory, postReal)
-        || inodeMismatch) {
+        || !identityOk) {
         await handle.close()
         return new Response(null, { status: 403 })
       }
