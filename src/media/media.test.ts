@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Loader, LoaderCallbacks, LoaderConfiguration, LoaderStats, PlaylistLoaderContext } from 'hls.js'
 
 import type { MediaDescriptor, Timebase } from '../core/types'
-import { attachMedia, hlsLoader, translateHlsError, type MediaError } from './hlsController'
+import { attachMedia, computeHlsBufferLimits, hlsLoader, translateHlsError, type MediaError } from './hlsController'
 import { activeQualityLabel, AUTO_QUALITY, describeLevels } from './quality'
 import {
   clampLiveUserSeek,
@@ -419,6 +419,81 @@ describe('attachMedia HLS precedence', () => {
 
     const { default: RealHls } = await import('hls.js')
     expect(() => new RealHls(fake.configs[0] as ConstructorParameters<typeof RealHls>[0]).destroy()).not.toThrow()
+  })
+
+  it('bounds MSE buffer durations and size tightly for 4K60 local streams and tightens dynamically on bitrate/quota pressure', async () => {
+    const uhdLimits = computeHlsBufferLimits(true, { height: 2160, fps: 60 })
+    const qhdLimits = computeHlsBufferLimits(true, { height: 1440, fps: 60 })
+    const hdLimits = computeHlsBufferLimits(true, { height: 1080, fps: 60 })
+    expect(uhdLimits.maxBufferSize).toBe(48_000_000)
+    expect(uhdLimits.backBufferLength).toBe(12)
+    expect(uhdLimits.maxBufferLength).toBe(12)
+    expect(uhdLimits.maxMaxBufferLength).toBe(18)
+    expect(uhdLimits.frontBufferFlushThreshold).toBe(24)
+    expect(uhdLimits.backBufferLength).toBeLessThan(qhdLimits.backBufferLength)
+    expect(qhdLimits.backBufferLength).toBeLessThan(hdLimits.backBufferLength)
+
+    const handlers = new Map<string, (...args: any[]) => void>()
+    const instances: Array<{ config: Record<string, any> }> = []
+    class FakeHls {
+      static isSupported = () => true
+      static DefaultConfig = { loader: class {} }
+      static Events = {
+        MANIFEST_PARSED: 'manifestParsed', LEVEL_LOADED: 'levelLoaded', LEVEL_SWITCHED: 'levelSwitched',
+        FRAG_LOADING: 'fragLoading', FRAG_LOADED: 'fragLoaded', FRAG_BUFFERED: 'fragBuffered',
+        FRAG_CHANGED: 'fragChanged', LEVEL_SWITCHING: 'levelSwitching', ERROR: 'error',
+      }
+      static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' }
+      levels: unknown[] = []
+      currentLevel = -1
+      nextLevel = -1
+      liveSyncPosition: number | null = null
+      constructor(public config: Record<string, any>) { instances.push(this) }
+      on(event: string, handler: (...args: any[]) => void): void { handlers.set(event, handler) }
+      loadSource(): void {}
+      attachMedia(): void {}
+      destroy(): void {}
+    }
+    hlsLoader.load = () => Promise.resolve({ default: FakeHls } as unknown as Awaited<ReturnType<typeof hlsLoader.load>>)
+
+    const uhdElement = video()
+    const uhdAttachment = await attachMedia(uhdElement, {
+      ...hlsDescriptor(),
+      url: 'app://app/buffer/s/official/index.m3u8',
+      sourceQuality: '315',
+      sourceQualities: [{ id: '315', label: '2160p60', height: 2160, fps: 60, adaptive: true }],
+    })
+    const uhdConfig = instances[0]!.config
+    expect(uhdConfig).toMatchObject({
+      backBufferLength: 12,
+      maxBufferLength: 12,
+      maxMaxBufferLength: 18,
+      maxBufferSize: 48_000_000,
+      frontBufferFlushThreshold: 24,
+    })
+    const { default: RealHls } = await import('hls.js')
+    expect(() => new RealHls(uhdConfig).destroy()).not.toThrow()
+    uhdAttachment.destroy()
+
+    const dynamicElement = video()
+    const dynamicAttachment = await attachMedia(dynamicElement, {
+      ...hlsDescriptor(),
+      url: 'app://app/buffer/s/official/index.m3u8',
+    })
+    const dynConfig = instances[1]!.config
+    expect(dynConfig.backBufferLength).toBe(60)
+    handlers.get('fragLoaded')?.('fragLoaded', {
+      frag: { type: 'main', cc: 0, level: 0, sn: 1, start: 0, duration: 2 },
+      payload: new ArrayBuffer(10 * 1024 * 1024),
+    })
+    expect(dynConfig.backBufferLength).toBeLessThanOrEqual(15)
+    expect(dynConfig.maxBufferLength).toBeLessThanOrEqual(15)
+
+    const backBeforeFull = dynConfig.backBufferLength
+    handlers.get('error')?.('error', { fatal: false, type: 'mediaError', details: 'bufferFullError' })
+    expect(dynConfig.backBufferLength).toBeLessThan(backBeforeFull)
+    expect(dynConfig.backBufferLength).toBeGreaterThanOrEqual(6)
+    dynamicAttachment.destroy()
   })
 
   it('aligns local buffer liveSyncDurationCount with YouTube 8 s startup buffer so initial lag stays within live tolerance', async () => {

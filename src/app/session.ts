@@ -446,9 +446,11 @@ export class Session {
     this.releaseBuffer = apiClient.subscribeBuffer((state) => {
       if (state.role !== 'official' && state.role !== 'commentary') return
       const currentDescriptor = this.engine.getState()[state.role].descriptor
-      // Discard late stopBuffer/reconnect events after switching to a non-buffer source (e.g. local file).
-      if (currentDescriptor && !currentDescriptor.url.includes('/buffer/')) return
-      if (!currentDescriptor && this.bufferStates[state.role] === null && state.state === 'stopped') return
+      // Discard late buffer events after switching to a local file when no new resolve is in flight,
+      // and ignore redundant stopped events when no buffer is tracked for a non-buffer source.
+      if (!this.changingSources.has(state.role) && currentDescriptor?.kind === 'file') return
+      if ((!currentDescriptor || !currentDescriptor.url.includes('/buffer/'))
+        && this.bufferStates[state.role] === null && state.state === 'stopped') return
       const previousState = this.bufferStates[state.role]
       const previousNotice = previousState?.notice
       const notice = state.notice

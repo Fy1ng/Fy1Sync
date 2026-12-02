@@ -207,6 +207,21 @@ describe('adaptive mux boundaries', () => {
     expect(args).toContain('fmp4'); expect(args).toContain('copy')
     expect(args.join(' ')).not.toMatch(/PRIVATE|concat|googlevideo/)
   })
+  it('allocates larger video probesize and analyzeduration for 4K adaptive streams while keeping audio tight', () => {
+    const uhdArgs = buildFfmpegArgs({ ...input, adaptive: { ...source, height: 2160 } }, '/buffer', 1)
+    const videoSectionEnd = uhdArgs.indexOf('pipe:0')
+    const videoSection = uhdArgs.slice(0, videoSectionEnd)
+    const audioSection = uhdArgs.slice(videoSectionEnd, uhdArgs.indexOf('pipe:3'))
+    expect(videoSection[videoSection.indexOf('-probesize') + 1]).toBe('8388608')
+    expect(videoSection[videoSection.indexOf('-analyzeduration') + 1]).toBe('2000000')
+    expect(audioSection[audioSection.indexOf('-probesize') + 1]).toBe('1048576')
+    expect(audioSection[audioSection.indexOf('-analyzeduration') + 1]).toBe('1000000')
+
+    const qhdArgs = buildFfmpegArgs({ ...input, adaptive: { ...source, height: 1440 } }, '/buffer', 1)
+    const qhdVideo = qhdArgs.slice(0, qhdArgs.indexOf('pipe:0'))
+    expect(qhdVideo[qhdVideo.indexOf('-probesize') + 1]).toBe('4194304')
+    expect(qhdVideo[qhdVideo.indexOf('-analyzeduration') + 1]).toBe('1000000')
+  })
   it('supports only a generated Windows local audio pipe', () => {
     const pipe = '\\\\.\\pipe\\stream-syncer-aabb-1234'
     expect(buildFfmpegArgs(input, '/buffer', 0, pipe)).toContain(pipe)

@@ -37,6 +37,7 @@ export interface BufferInput {
   headers?: Record<string, string>
   realtime?: boolean
   adaptive?: AdaptiveSource
+  refreshAdaptive?: () => Promise<AdaptiveSource | undefined>
   qualityHeight?: number
   fallbackFromHeight?: number
   proxyUrl?: string
@@ -617,7 +618,10 @@ export class BufferManager {
         // Pending OS writes can report EPIPE after cancellation has released the puller.
         video.on('error', () => {})
         audio.on('error', () => {})
-        run.pulling = (this.options.pullAdaptive ?? pullAdaptive)(input.adaptive, { video, audio, signal: run.abort!.signal, network: input.network })
+        run.pulling = (this.options.pullAdaptive ?? pullAdaptive)(input.adaptive, {
+          video, audio, signal: run.abort!.signal, network: input.network,
+          ...(input.refreshAdaptive ? { refreshSource: input.refreshAdaptive } : {}),
+        })
           .then(() => this.finish(session, run, 'adaptive-ended'), error => {
             run.failure = classifyNetworkFailure(error)
             return this.finish(session, run, 'adaptive-pull-failed')
@@ -695,6 +699,7 @@ export class BufferManager {
     const stagedRotationSegments: Segment[] = []
     let stagedNextSequence = 0
     let stagedContainer: 'fmp4' | 'ts' | undefined
+    const cachedBlobs = new Map<string, Uint8Array<ArrayBuffer>>()
 
     for (let index = 0; index < parsed.segments.length; index++) {
       const sourceSequence = parsed.sequence + index
@@ -703,8 +708,25 @@ export class BufferManager {
       if (!segment.uri.startsWith(`segment_${run.id}_`)) throw new Error('unexpected segment generation')
       if (segment.init && segment.init !== `init_${run.id}.mp4`) throw new Error('unexpected init generation')
       // A published EXTINF must refer to a real, nonempty file closed by temp_file.
-      const sealed = await stat(path.join(run.directory, segment.uri))
+      const sealedPath = path.join(run.directory, segment.uri)
+      const sealed = await stat(sealedPath)
       if (!sealed.isFile() || sealed.size === 0) throw new Error('empty or missing sealed segment')
+      // Warm the hot-segment memory cache before publishing the playlist so the handle is
+      // closed before later retention deletes and immediate player reads hit memory.
+      if (!session.staged && sealed.size <= 16 * 1_048_576) {
+        try {
+          const data = await readFile(sealedPath)
+          if (this.current(session, run)) cachedBlobs.set(segment.uri, new Uint8Array(data))
+        } catch { /* Fall back to disk reads on cache read failure. */ }
+      }
+      if (!session.staged && segment.init && run.lastSequence < 0) {
+        try {
+          const data = await readFile(path.join(run.directory, segment.init))
+          if (this.current(session, run) && data.byteLength <= 16 * 1_048_576) {
+            cachedBlobs.set(segment.init, new Uint8Array(data))
+          }
+        } catch { /* Fall back to disk reads on cache read failure. */ }
+      }
       const segmentContainer: 'fmp4' | 'ts' = segment.init || segment.uri.endsWith('.m4s') ? 'fmp4' : 'ts'
       if (isolatedRotation) {
         stagedContainer = segmentContainer
@@ -746,6 +768,12 @@ export class BufferManager {
       if (now - run.firstProgress >= 30_000) { session.attempts = 0; session.adaptiveAttempts = 0 }
       const firstPublishOfRun = !run.published
       const candidateUrlFor = (s: RoleSession) => s.url ?? `app://app/buffer/${this.sessionId}/${s.role}/${s.generation}/index.m3u8`
+      const populateSegmentCache = () => {
+        if (session.staged || !this.current(session, run)) return
+        for (const [name, bytes] of cachedBlobs) {
+          this.route.setSegment(session.role, session.generation, name, bytes)
+        }
+      }
       if (isolatedRotation && containerRotated && stagedContainer) {
         // Write the complete new-container manifest inside the isolated generation directory FIRST,
         // so the old URL continues serving its untouched old-container index.m3u8 until route activation.
@@ -763,6 +791,7 @@ export class BufferManager {
         run.published = true
         if (!session.staged) {
           session.url = this.route.activate(session.role, session.generation, session.directory)
+          populateSegmentCache()
           if (rotatedContent !== undefined) this.route.setPlaylist(session.role, session.generation, rotatedContent)
           this.notifySnapshot(session.role, this.snapshot(session.role))
           try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
@@ -787,12 +816,14 @@ export class BufferManager {
           const content = await this.publish(session, false)
           if (!this.current(session, run)) return
           session.url = this.route.activate(session.role, session.generation, session.directory)
+          populateSegmentCache()
           if (content !== undefined) this.route.setPlaylist(session.role, session.generation, content)
           this.notifySnapshot(session.role, this.snapshot(session.role))
           run.published = true
           try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
           try { run.onUrlRotated?.(session.url, session.generation) } catch { /* Isolate observers. */ }
         } else {
+          populateSegmentCache()
           await this.publish(session)
           if (!this.current(session, run)) return
           run.published = true
@@ -809,6 +840,7 @@ export class BufferManager {
     }
     const discarded = session.discarded.filter(item => item.deleteAfter <= this.clock.now())
     session.discarded = session.discarded.filter(item => item.deleteAfter > this.clock.now())
+    for (const item of discarded) this.route.evictSegment(session.role, session.generation, item.uri)
     await Promise.all(discarded.map(item => rm(path.join(session.directory, item.uri), { force: true })))
   }
   private async writePlaylist(
@@ -1061,8 +1093,13 @@ export function buildFfmpegArgs(input: BufferInput, directory: string, runId: nu
   if (input.adaptive) {
     if (!['webm', 'mp4'].includes(input.adaptive.videoContainer)) throw new Error('invalid adaptive input')
     if (audioInput !== 'pipe:3' && !/^\\\\\.\\pipe\\stream-syncer-[a-f0-9-]+$/.test(audioInput)) throw new Error('invalid audio pipe')
+    // 4K60 VP9/AV1 keyframes and initial GOPs easily exceed 1 MB; give the video
+    // demuxer enough probe budget while keeping low-bitrate AAC probing tight.
+    const highBitrate = input.adaptive.height >= 2160
+    const videoAnalyzeUs = highBitrate ? '2000000' : '1000000'
+    const videoProbeBytes = highBitrate ? '8388608' : '4194304'
     return ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-progress', 'pipe:1', '-stats_period', '0.5',
-      '-protocol_whitelist', 'pipe', '-analyzeduration', '1000000', '-probesize', '1048576',
+      '-protocol_whitelist', 'pipe', '-analyzeduration', videoAnalyzeUs, '-probesize', videoProbeBytes,
       '-f', input.adaptive.videoContainer === 'webm' ? 'matroska' : 'mov', '-i', 'pipe:0',
       '-protocol_whitelist', audioInput === 'pipe:3' ? 'pipe' : 'file',
       '-analyzeduration', '1000000', '-probesize', '1048576', '-f', 'mov', '-i', audioInput,

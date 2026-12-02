@@ -403,7 +403,6 @@ describe('media fetch and HLS', () => {
     await aborting.registry.dispose()
   })
 
-<<<<<<< HEAD
   it('preserves data: and skd: key URIs in MediaRegistry without failing with 502', async () => {
     const source = [
       '#EXTM3U',

@@ -59,6 +59,7 @@ type FallbackBudget = { remaining: number }
 type ResolveOptions = {
   preserveActive?: boolean
   preserveOnNoopSwitch?: boolean
+  reuseYoutubeCache?: boolean
   allowHuyaAuthFallback?: boolean
   excludedHuyaQualities?: Set<string>
   huyaFallbackBudget?: FallbackBudget
@@ -68,6 +69,10 @@ type ResolveOptions = {
   excludeFormats?: Set<'fmp4' | 'ts' | 'flv'>
 }
 
+type CachedYouTubeMetadata = { channel: string; info: unknown; expiresAt: number; networkKey: string }
+const YOUTUBE_SWITCH_CACHE_TTL_MS = 10 * 60_000
+const YOUTUBE_URL_EXPIRE_MARGIN_MS = 10 * 60_000
+
 const MAX_HUYA_AUTH_FALLBACKS = 5
 const MAX_HUYA_PRE_SEGMENT_CDNS = 3
 const MAX_BILIBILI_CODEC_FALLBACKS = 4
@@ -75,6 +80,7 @@ const MAX_BILIBILI_CODEC_FALLBACKS = 4
 /** Only main-produced, checked inputs can reach the buffer's ffmpeg spawner. */
 export class Acquisition implements AcquisitionService {
   private readonly activeSlots = new Map<StreamId, ActiveSlot>()
+  private readonly youtubeCache = new Map<StreamId, CachedYouTubeMetadata>()
   private readonly latestGenerations = new Map<StreamId, number>()
   private readonly pendingAttempts = new Map<StreamId, PendingAttempt>()
   private readonly uncommittedDirectOwners = new Map<StreamId, UncommittedDirectOwner>()
@@ -152,6 +158,7 @@ export class Acquisition implements AcquisitionService {
       && (platform === undefined || platform === 'direct')) {
       const previousActive = this.activeSlots.get(role)
       this.releaseActiveSlot(role)
+      this.youtubeCache.delete(role)
       this.uncommittedDirectOwners.delete(role)
       await this.stopOwnedBuffer(role, generation, previousActive?.bufferRouteGeneration, true)
       if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
@@ -172,6 +179,7 @@ export class Acquisition implements AcquisitionService {
     if (!this.deps.proxy.enabled) return refusal('远程媒体读取已关闭')
     const detected = detectPlatform(input, platform)
     if (detected === 'youtube') await this.deps.ensureTools?.(detected)
+    else this.youtubeCache.delete(role)
     if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
 
     const previousSlot = this.activeSlots.get(role)
@@ -200,22 +208,56 @@ export class Acquisition implements AcquisitionService {
       await this.stopUncommittedDirect(role, generation)
     }
 
-    let first: ResolveResult
-    try {
-      first = await this.resolveInput(input, platform, quality, preferAdaptive, false, confirmedRoom, network, diagnostic, direct, 0, {
-        disableDolby: options.disableDolby,
-        excludeFormats: options.excludeFormats,
-      })
-    } catch (error) {
-      await abortAndReleasePending()
-      if (error instanceof ProxyError && error.reason !== 'dns-failed') throw error
-      return failedResult(tagPageFailure(classifyNetworkFailure(error, 'resolve')))
+    const cacheNetworkKey = youtubeCacheKey(network)
+    const reuseYoutubeCache = Boolean(options.reuseYoutubeCache)
+    const cachedEntry = reuseYoutubeCache && detected === 'youtube' ? this.youtubeCache.get(role) : undefined
+    const canTryCache = Boolean(
+      cachedEntry && sameSource?.channel === cachedEntry.channel
+      && cachedEntry.networkKey === cacheNetworkKey && Date.now() < cachedEntry.expiresAt,
+    )
+    let usedYoutubeCache = false
+    let first: ResolveResult | undefined
+    if (canTryCache && cachedEntry) {
+      try {
+        const candidate = await this.resolveInput(input, platform, quality, preferAdaptive, false, confirmedRoom, network, diagnostic, direct, 0, {
+          disableDolby: options.disableDolby,
+          excludeFormats: options.excludeFormats,
+          youtubeMetadata: { info: cachedEntry.info },
+        })
+        if (candidate.ok && hasFreshYouTubeUrls(candidate.stream, Date.now())) {
+          first = candidate
+          usedYoutubeCache = true
+        } else {
+          this.youtubeCache.delete(role)
+        }
+      } catch {
+        this.youtubeCache.delete(role)
+      }
+    }
+    if (!first) {
+      if (detected === 'youtube' && !reuseYoutubeCache) this.youtubeCache.delete(role)
+      let capturedInfo: unknown
+      try {
+        first = await this.resolveInput(input, platform, quality, preferAdaptive, false, confirmedRoom, network, diagnostic, direct, 0, {
+          disableDolby: options.disableDolby,
+          excludeFormats: options.excludeFormats,
+          youtubeMetadata: { onInfo: info => { capturedInfo = info } },
+        })
+      } catch (error) {
+        await abortAndReleasePending()
+        if (error instanceof ProxyError && error.reason !== 'dns-failed') throw error
+        return failedResult(tagPageFailure(classifyNetworkFailure(error, 'resolve')))
+      }
+      if (first.ok && first.stream.platform === 'youtube' && capturedInfo !== undefined) {
+        this.cacheYouTubeMetadata(role, first.stream.channel, capturedInfo, cacheNetworkKey)
+      }
     }
 
     // A previously offered adaptive id can disappear when provider setup falls back
     // to the old extractor mode. Preserve playback instead of rejecting that switch.
     if (!first.ok && first.failure.code === 'unsupported-url' && detected === 'youtube' && requestedAdaptive?.height) {
       fallbackHeight = requestedAdaptive.height
+      this.youtubeCache.delete(role)
       try {
         first = await this.resolveInput(input, platform, 'auto', false, true, undefined, network, diagnostic)
       } catch (error) {
@@ -333,6 +375,8 @@ export class Acquisition implements AcquisitionService {
             : this.latestGenerations.get(role) === generation
         )
         let resolved: ResolveResult
+        let capturedInfo: unknown
+        if (!reuse && detected === 'youtube') this.youtubeCache.delete(role)
         try {
           const downgradeToHls = hlsOnly || downgradedToHls
           // Reconnecting a non-adaptive YouTube HLS stream skips the PO token provider and web adaptive extraction.
@@ -351,6 +395,7 @@ export class Acquisition implements AcquisitionService {
                 ...(attemptFirst.stream.platform === 'huya' && !hasPublishedSegment && triedHuyaEndpoints.size > 0
                   ? { excludeEndpoints: triedHuyaEndpoints }
                   : {}),
+                ...(reconnectHlsOnly ? {} : { youtubeMetadata: { onInfo: info => { capturedInfo = info } } }),
               })
           reconnect?.finish(resolved.ok ? 'resolved' : 'failed', resolved.ok
             ? { stage: 'resolve', status: 'resolved', adaptive: Boolean(resolved.stream.adaptive) }
@@ -372,6 +417,9 @@ export class Acquisition implements AcquisitionService {
             ...(resolved.failure.source ? { source: resolved.failure.source } : resolved.failure.status ? { source: 'page' } : {}),
             detail: resolved.failure.detail,
           })
+        }
+        if (!reuse && !hlsOnly && resolved.stream.platform === 'youtube' && capturedInfo !== undefined) {
+          this.cacheYouTubeMetadata(role, resolved.stream.channel, capturedInfo, cacheNetworkKey)
         }
         const runResolvedStream = resolved.stream
         // During Bilibili pre-first-segment codec fallback, reject both upward quality jumps AND
@@ -469,6 +517,17 @@ export class Acquisition implements AcquisitionService {
           active.publicStream = nextPublic
           if (changed) this.scheduleMetadataSync(role, active)
         }
+        const refreshAdaptive = runResolvedStream.adaptive
+          ? async () => {
+            if (!stillOwned()) return undefined
+            const refreshed = await this.resolveInput(
+              reconnectInput, platform, runResolvedStream.quality, false, false,
+              selection.stream.sourceRoom, network, undefined, selection.direct, 0,
+            ).catch(() => undefined)
+            if (!refreshed?.ok || !stillOwned()) return undefined
+            return refreshed.stream.adaptive
+          }
+          : undefined
         return {
           url: media?.url ?? runResolvedStream.url,
           ...(runResolvedStream.audioUrl ? { audioUrl: audioMedia?.url ?? runResolvedStream.audioUrl } : {}),
@@ -480,7 +539,7 @@ export class Acquisition implements AcquisitionService {
           headers: media ? undefined : runResolvedStream.headers
             ?? (!media && runResolvedStream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined),
           ...(runResolvedStream.platform === 'direct' || runResolvedStream.platform === 'twitch' || runResolvedStream.audioUrl ? { fmp4: true } : {}),
-          ...(runResolvedStream.adaptive ? { adaptive: runResolvedStream.adaptive } : {}),
+          ...(runResolvedStream.adaptive ? { adaptive: runResolvedStream.adaptive, refreshAdaptive } : {}),
           ...(videoCodec ? { videoCodec } : {}),
           ...(runResolvedStream.audioCodec ? { audioCodec: runResolvedStream.audioCodec } : {}),
           ...(runResolvedStream.inputContainer ? { inputContainer: runResolvedStream.inputContainer } : {}),
@@ -506,7 +565,7 @@ export class Acquisition implements AcquisitionService {
         }
       }
 
-      const minBufferSeconds = startupBufferSeconds(attemptFirst.stream.platform, Boolean(attemptFirst.stream.adaptive), network)
+      const minBufferSeconds = startupBufferSeconds(attemptFirst.stream.platform, attemptFirst.stream.adaptive?.height, network)
       const currentLive = this.activeSlots.get(role)
       const useStaged = Boolean(preserveActive && currentLive && this.isActiveSlotHealthy(role, currentLive) && this.deps.buffer.stage)
       let staged: StagedBuffer | undefined
@@ -628,6 +687,19 @@ export class Acquisition implements AcquisitionService {
         }
         if (generation !== this.latestGenerations.get(role) || this.disposed) {
           await this.cleanupSupersededAttempt(role, generation, pending)
+          return cancelled()
+        }
+        if (usedYoutubeCache) {
+          // Cached URLs can be rejected after an external proxy switch (e.g. IP-bound 403).
+          // Evict the cache and transparently retry with a fresh yt-dlp extraction.
+          this.youtubeCache.delete(role)
+          await this.cleanupFailedAttempt(role, generation, pending, !useStaged)
+          if (generation === this.latestGenerations.get(role) && !this.disposed) {
+            return this.resolveAttempt(input, platform, role, quality, preferAdaptive, direct, confirmedRoom, diagnostic, {
+              ...options,
+              reuseYoutubeCache: false,
+            })
+          }
           return cancelled()
         }
         const failure = classifyNetworkFailure(error, 'playback-not-ready')
@@ -956,6 +1028,7 @@ export class Acquisition implements AcquisitionService {
       await this.stopUncommittedDirect(role, generation)
       if (generation === this.latestGenerations.get(role) && !this.activeSlots.has(role)) {
         if (this.directBufferStartedGeneration.get(role) === generation) this.directBufferStartedGeneration.delete(role)
+        this.youtubeCache.delete(role)
         await this.deps.buffer.stop(role)
       }
     }
@@ -991,7 +1064,7 @@ export class Acquisition implements AcquisitionService {
       try {
         const result = stripInternalFailure(await this.resolveAttempt(
           selected.input, selected.platform, role, quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom, diagnostic,
-          { preserveActive: true },
+          { preserveActive: true, reuseYoutubeCache: platform === 'youtube' },
         ))
         diagnostic?.finish(result.ok ? 'resolved' : 'failed', result.ok
           ? { stage: 'buffer', status: 'resolved' }
@@ -1127,6 +1200,7 @@ export class Acquisition implements AcquisitionService {
     this.uncommittedDirectOwners.delete(role)
     const previousActive = this.activeSlots.get(role)
     this.releaseActiveSlot(role)
+    this.youtubeCache.delete(role)
     const oldRouteGens = [...new Set([previousActive?.bufferRouteGeneration, previousDirect?.routeGeneration].filter((v): v is string => Boolean(v)))]
     // Immediately cancel known old route generations BEFORE awaiting discard so an overlapping
     // resolve() (even one that later fails) can never leave an in-flight start() orphaned.
@@ -1198,6 +1272,7 @@ export class Acquisition implements AcquisitionService {
     this.uncommittedDirectOwners.clear()
     this.directBufferStartedGeneration.clear()
     this.latestGenerations.clear()
+    this.youtubeCache.clear()
   }
 
   private enrichBufferState(raw: BufferState): BufferState {
@@ -1263,6 +1338,11 @@ export class Acquisition implements AcquisitionService {
     return this.resolve(selected.input, selected.platform, role, selected.quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom)
   }
 
+  private cacheYouTubeMetadata(role: StreamId, channel: string, info: unknown, networkKey: string): void {
+    if (!/^[A-Za-z0-9_-]{11}$/.test(channel)) return
+    this.youtubeCache.set(role, { channel, info, expiresAt: Date.now() + YOUTUBE_SWITCH_CACHE_TTL_MS, networkKey })
+  }
+
   private async resolveInput(
     input: string,
     platform?: PlatformKind,
@@ -1274,7 +1354,12 @@ export class Acquisition implements AcquisitionService {
     diagnostic?: DiagnosticAttemptSink,
     direct?: DirectStreamOptions,
     lineAttempt = 0,
-    extra: { disableDolby?: boolean; excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'>; excludeEndpoints?: ReadonlySet<string> } = {},
+    extra: {
+      disableDolby?: boolean
+      excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'>
+      excludeEndpoints?: ReadonlySet<string>
+      youtubeMetadata?: { info?: unknown; onInfo?: (info: unknown) => void }
+    } = {},
   ): Promise<ResolveResult> {
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
     const detected = detectPlatform(input, platform)
@@ -1288,7 +1373,12 @@ export class Acquisition implements AcquisitionService {
       ...(direct?.label ? { directLabel: direct.label } : {}),
       resolveDouyuRoom: this.deps.resolveDouyuRoom ?? createDouyuRoomResolver(this.deps.proxy, this.deps.fetchImpl, this.deps.dns, network).resolve,
       ...(confirmedRoom ? { douyuRoomIdentity: { room: confirmedRoom, inputRoom: confirmedRoom } } : {}),
-      runYtDlp: url => diagnostic ? this.deps.runYtDlp(url, !hlsOnly, network, event => diagnostic.record(event)) : this.deps.runYtDlp(url, !hlsOnly, network),
+      runYtDlp: async url => {
+        if (extra.youtubeMetadata?.info !== undefined) return extra.youtubeMetadata.info
+        const info = await (diagnostic ? this.deps.runYtDlp(url, !hlsOnly, network, event => diagnostic.record(event)) : this.deps.runYtDlp(url, !hlsOnly, network))
+        extra.youtubeMetadata?.onInfo?.(info)
+        return info
+      },
       douyuCookie: detected === 'douyu' ? await this.deps.logins.cookieHeader('douyu') : undefined,
       cookieHeader: detected === 'bilibili' || detected === 'huya'
         ? (cookiePlatform, requestUrl) => cookiePlatform === detected ? this.deps.logins.cookieHeader(cookiePlatform, requestUrl) : Promise.resolve('')
@@ -1426,9 +1516,35 @@ function stripInternalFailure(result: ResolveResult): ResolveResult {
   return { ok: false, failure: clean }
 }
 
+function youtubeCacheKey(network: NetworkContext): string {
+  return JSON.stringify([network.media?.routing ?? 'platform', network.media?.proxyUrl ?? ''])
+}
+
+function parseYouTubeUrlExpireMs(raw: string): number | undefined {
+  let url: URL
+  try { url = new URL(raw) } catch { return undefined }
+  const param = url.searchParams.get('expire') ?? /\/expire\/(\d{9,12})(?:\/|$)/i.exec(url.pathname)?.[1] ?? null
+  if (param === null || !/^\d{9,12}$/.test(param)) return undefined
+  const ms = Number(param) * 1000
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined
+}
+
+function hasFreshYouTubeUrls(stream: ResolvedStream, now: number): boolean {
+  const urls = [
+    stream.url,
+    ...(stream.audioUrl ? [stream.audioUrl] : []),
+    ...(stream.adaptive ? [stream.adaptive.videoUrl, stream.adaptive.audioUrl] : []),
+  ]
+  for (const raw of urls) {
+    const expireMs = parseYouTubeUrlExpireMs(raw)
+    if (expireMs !== undefined && expireMs - now < YOUTUBE_URL_EXPIRE_MARGIN_MS) return false
+  }
+  return true
+}
+
 /** Proxied overseas live sources need a small cushion before releasing the player. */
-function startupBufferSeconds(platform: PlatformKind, adaptive: boolean, network: NetworkContext): number {
-  if (adaptive) return 6
+function startupBufferSeconds(platform: PlatformKind, adaptiveHeight: number | undefined, network: NetworkContext): number {
+  if (adaptiveHeight !== undefined) return adaptiveHeight >= 2160 ? 8 : 6
   if (platform === 'youtube' || platform === 'twitch' || network.media?.routing === 'custom') return 4
   return 0
 }

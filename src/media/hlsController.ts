@@ -65,6 +65,64 @@ let hlsModulePromise: Promise<HlsModule> | null = null
 const MAX_HLS_RECOVERIES = 3
 const STABLE_PLAYBACK_MS = 30_000
 const RECOVERY_TIMEOUT_MS = 6_000
+/** Keep Chromium's ~150 MB MSE video SourceBuffer safely below QuotaExceededError. */
+const LOCAL_BACK_BUFFER_BYTES = 60 * 1024 * 1024
+const REMOTE_BACK_BUFFER_BYTES = 64 * 1024 * 1024
+const FORWARD_BUFFER_BYTES = 48 * 1024 * 1024
+const HLS_MAX_BUFFER_SIZE_BYTES = 48 * 1000 * 1000
+
+export interface HlsBufferLimits {
+  backBufferLength: number
+  maxBufferLength: number
+  maxMaxBufferLength: number
+  maxBufferSize: number
+  frontBufferFlushThreshold: number
+  estimatedBandwidthBps: number
+}
+
+function estimateBandwidthBps(height: number, fps: number, localBuffer: boolean): number {
+  if (height >= 2160) return fps >= 50 ? 40_000_000 : 24_000_000
+  if (height >= 1440) return fps >= 50 ? 18_000_000 : 12_000_000
+  if (height >= 1080) return fps >= 50 ? 10_000_000 : 8_000_000
+  return localBuffer ? 8_000_000 : 6_000_000
+}
+
+/**
+ * Bound MSE forward and back buffers by byte budget rather than fixed long durations.
+ * Local `/buffer/` playback retains 180 s on disk via BufferManager, so keeping high-bitrate
+ * 4K/1440p MSE windows compact avoids Chromium QuotaExceededError eviction loops while
+ * preserving full seekability across the local DVR window.
+ */
+export function computeHlsBufferLimits(
+  localBuffer: boolean,
+  options: { height?: number; fps?: number; bitrateBps?: number } = {},
+): HlsBufferLimits {
+  const height = options.height ?? 0
+  const fps = options.fps ?? 0
+  const estimatedBandwidthBps = Math.max(
+    estimateBandwidthBps(height, fps, localBuffer),
+    options.bitrateBps && Number.isFinite(options.bitrateBps) && options.bitrateBps > 0 ? Math.round(options.bitrateBps) : 0,
+  )
+  const bytesPerSecond = estimatedBandwidthBps / 8
+  const backBudget = localBuffer ? LOCAL_BACK_BUFFER_BYTES : REMOTE_BACK_BUFFER_BYTES
+  const backMin = localBuffer ? 12 : 20
+  const backMax = localBuffer ? 60 : 90
+  const backBufferLength = Math.max(backMin, Math.min(backMax, Math.floor(backBudget / bytesPerSecond)))
+
+  const fwdMin = localBuffer ? 12 : 15
+  const fwdMax = localBuffer ? 45 : 30
+  const maxBufferLength = Math.max(fwdMin, Math.min(fwdMax, Math.floor(FORWARD_BUFFER_BYTES / bytesPerSecond)))
+  const maxMaxBufferLength = Math.max(maxBufferLength, Math.min(60, Math.round(maxBufferLength * 1.5)))
+  const frontBufferFlushThreshold = Math.max(maxMaxBufferLength + 6, 24)
+  return {
+    backBufferLength,
+    maxBufferLength,
+    maxMaxBufferLength,
+    maxBufferSize: HLS_MAX_BUFFER_SIZE_BYTES,
+    frontBufferFlushThreshold,
+    estimatedBandwidthBps,
+  }
+}
 
 interface AttachmentOwner {
   current(): boolean
@@ -204,6 +262,11 @@ export async function attachMedia(
   }
 
   const localBuffer = descriptor.url.startsWith('app://app/buffer/') || descriptor.url.startsWith('/buffer/')
+  const selectedQuality = descriptor.sourceQualities?.find(option => option.id === descriptor.sourceQuality)
+  let observedHeight = selectedQuality?.height ?? 0
+  const initialFps = selectedQuality?.fps ?? 0
+  let observedBitrateBps = 0
+  const initialLimits = computeHlsBufferLimits(localBuffer, { height: observedHeight, fps: initialFps })
   const localPlaylistLoader = localBuffer ? class implements Loader<PlaylistLoaderContext> {
     private readonly inner: Loader<PlaylistLoaderContext>
     constructor(config: HlsConfig) {
@@ -219,10 +282,14 @@ export async function attachMedia(
     load(context: PlaylistLoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<PlaylistLoaderContext>): void {
       this.inner.load(context, config, { ...callbacks, onSuccess: (response, stats, loaded, networkDetails) => {
         // A tiny local master keeps hls.js out of its direct-media startup path,
-        // which schedules the first refresh twice in 1.6. The media URL stays unchanged.
+        // which schedules the first refresh twice in 1.6. Use a realistic bandwidth so
+        // hls.js's maxBufferSize / levelBitrate calculation stays byte-bounded.
         if (loaded.type === 'manifest' && typeof response.data === 'string'
           && /^#EXTINF:/m.test(response.data) && !/^#EXT-X-ENDLIST/m.test(response.data)) {
-          callbacks.onSuccess({ ...response, data: `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n${loaded.url}\n` }, stats, loaded, networkDetails)
+          callbacks.onSuccess({
+            ...response,
+            data: `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=${initialLimits.estimatedBandwidthBps}\n${loaded.url}\n`,
+          }, stats, loaded, networkDetails)
         } else callbacks.onSuccess(response, stats, loaded, networkDetails)
       } })
     }
@@ -230,10 +297,10 @@ export async function attachMedia(
   const maxRecoveries = localBuffer ? 12 : MAX_HLS_RECOVERIES
   const hls = new Hls({
     ...(localPlaylistLoader ? { pLoader: localPlaylistLoader } : {}),
-    // Low latency is not the goal: a stable, seekable buffer is, because sync
-    // rewinds up to 60 s and needs the data to still be there.
+    // Low latency is not the goal: a stable, seekable buffer is, while keeping MSE bytes
+    // under Chromium's SourceBuffer quota so 4K/1440p streams avoid QuotaExceededError stalls.
     lowLatencyMode: false,
-    backBufferLength: descriptor.url.includes('/buffer/') ? 180 : 90,
+    backBufferLength: initialLimits.backBufferLength,
     // A deliberately rewound local live buffer must never catch up automatically.
     // Align startup live holdback (~1.65 segments) with our adaptive live sync margin
     // (1.5 * seg + 0.5) and YouTube's 8 s pre-buffer so streams start inside live tolerance
@@ -241,11 +308,32 @@ export async function attachMedia(
     liveSyncDurationCount: localBuffer ? 1.65 : 2,
     liveMaxLatencyDurationCount: Infinity,
     maxLiveSyncPlaybackRate: 1,
-    maxBufferLength: localBuffer ? 90 : 45,
-    maxMaxBufferLength: localBuffer ? 180 : 90,
+    maxBufferLength: initialLimits.maxBufferLength,
+    maxMaxBufferLength: initialLimits.maxMaxBufferLength,
+    maxBufferSize: initialLimits.maxBufferSize,
+    frontBufferFlushThreshold: initialLimits.frontBufferFlushThreshold,
     enableWorker: true,
   })
   owner.cleanups.push(() => hls.destroy())
+  const tightenBufferLimits = (height: number, bitrateBps: number): void => {
+    const config = hls.config
+    if (!config) return
+    const target = computeHlsBufferLimits(localBuffer, { height, fps: initialFps, bitrateBps })
+    if (target.backBufferLength < config.backBufferLength) config.backBufferLength = target.backBufferLength
+    if (target.maxBufferLength < config.maxBufferLength) config.maxBufferLength = target.maxBufferLength
+    if (target.maxMaxBufferLength < config.maxMaxBufferLength) config.maxMaxBufferLength = target.maxMaxBufferLength
+    if (target.frontBufferFlushThreshold < config.frontBufferFlushThreshold) {
+      config.frontBufferFlushThreshold = target.frontBufferFlushThreshold
+    }
+  }
+  const onVideoGeometry = () => {
+    if (!owner.current()) return
+    const height = video.videoHeight
+    if (height > observedHeight) {
+      observedHeight = height
+      tightenBufferLimits(observedHeight, observedBitrateBps)
+    }
+  }
   let recovering = false
   let recoveryTimedOut = false
   let hadNonFatalError = false
@@ -293,11 +381,13 @@ export async function attachMedia(
     if (performance.now() - stableSince >= STABLE_PLAYBACK_MS) recoveries = 0
   }
   for (const event of ['canplay', 'playing']) video.addEventListener(event, onReady)
+  for (const event of ['loadedmetadata', 'resize']) video.addEventListener(event, onVideoGeometry)
   video.addEventListener('timeupdate', onProgress)
   for (const event of ['waiting', 'stalled', 'pause', 'seeking']) video.addEventListener(event, resetStability)
   owner.cleanups.push(() => {
     clearRecoveryTimer()
     for (const event of ['canplay', 'playing']) video.removeEventListener(event, onReady)
+    for (const event of ['loadedmetadata', 'resize']) video.removeEventListener(event, onVideoGeometry)
     video.removeEventListener('timeupdate', onProgress)
     for (const event of ['waiting', 'stalled', 'pause', 'seeking']) video.removeEventListener(event, resetStability)
   })
@@ -357,7 +447,19 @@ export async function attachMedia(
     handlers.onFragment?.(phase, elapsedMs, frag.start, frag.start + frag.duration, fragmentLoadMs)
   }
   hls.on(Hls.Events.FRAG_LOADING, (_event, data) => fragmentPhase('loading', data.frag))
-  hls.on(Hls.Events.FRAG_LOADED, (_event, data) => fragmentPhase('loaded', data.frag))
+  hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
+    fragmentPhase('loaded', data.frag)
+    if (!owner.current() || data.frag.type !== 'main' || data.frag.sn === 'initSegment') return
+    const bytes = data.payload?.byteLength ?? 0
+    const duration = data.frag.duration
+    if (bytes > 0 && Number.isFinite(duration) && duration >= 0.25) {
+      const sampleBps = (bytes * 8) / duration
+      if (Number.isFinite(sampleBps) && sampleBps > 0 && sampleBps <= 200_000_000) {
+        observedBitrateBps = observedBitrateBps > 0 ? observedBitrateBps * 0.7 + sampleBps * 0.3 : sampleBps
+        tightenBufferLimits(observedHeight, observedBitrateBps)
+      }
+    }
+  })
   hls.on(Hls.Events.FRAG_BUFFERED, (_event, data) => fragmentPhase('buffered', data.frag))
   hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
     if (!owner.current()) return
@@ -366,6 +468,16 @@ export async function attachMedia(
   hls.on(Hls.Events.ERROR, (_event, data) => {
     if (!owner.current()) return
     handlers.onDiagnosticError?.(data.type, data.details)
+    if (data.details === 'bufferFullError' && hls.config) {
+      // hls.js reduces maxMaxBufferLength on QuotaExceededError, but leaves backBufferLength
+      // untouched; shrink both so trimBuffers immediately frees SourceBuffer quota.
+      hls.config.backBufferLength = Math.max(localBuffer ? 6 : 12, Math.floor(hls.config.backBufferLength * 0.5))
+      hls.config.maxBufferLength = Math.max(localBuffer ? 8 : 10, Math.floor(hls.config.maxBufferLength * 0.75))
+      hls.config.maxMaxBufferLength = Math.max(hls.config.maxBufferLength, Math.floor(hls.config.maxMaxBufferLength * 0.75))
+      if (Number.isFinite(hls.config.frontBufferFlushThreshold)) {
+        hls.config.frontBufferFlushThreshold = Math.max(hls.config.maxMaxBufferLength + 4, 16)
+      }
+    }
     const error = translateHlsError(Hls, data)
     if (!data.fatal) {
       hadNonFatalError = true

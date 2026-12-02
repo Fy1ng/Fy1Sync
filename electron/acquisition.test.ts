@@ -228,19 +228,26 @@ describe('main acquisition boundary', () => {
   })
 
   it('falls back to HLS when a previously advertised adaptive id disappears after token provider failure', async () => {
-    const h = harness()
-    const metadata = await h.runYtDlp()
-    metadata.formats.push(
-      { format_id: '308', protocol: 'https', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=308' } as typeof metadata.formats[number],
-      { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' } as typeof metadata.formats[number],
-    )
-    h.runYtDlp.mockResolvedValueOnce(metadata)
-    await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official')
-    const switched = await h.acquisition.switchQuality('official', '308')
-    expect(switched).toMatchObject({ ok: true, stream: { quality: '301' } })
-    expect(h.inputs.at(-1)).toMatchObject({ fallbackFromHeight: 1440, qualityHeight: 1080 })
-    expect(h.inputs.at(-1)?.adaptive).toBeUndefined()
-    expect(h.runYtDlp).toHaveBeenLastCalledWith('https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object))
+    vi.useFakeTimers()
+    try {
+      const h = harness()
+      const metadata = await h.runYtDlp()
+      metadata.formats.push(
+        { format_id: '308', protocol: 'https', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=308' } as typeof metadata.formats[number],
+        { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' } as typeof metadata.formats[number],
+      )
+      h.runYtDlp.mockResolvedValueOnce(metadata)
+      await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official')
+      // Expire the short quality-switch cache so switching re-runs extraction and observes provider loss.
+      vi.advanceTimersByTime(11 * 60_000)
+      const switched = await h.acquisition.switchQuality('official', '308')
+      expect(switched).toMatchObject({ ok: true, stream: { quality: '301' } })
+      expect(h.inputs.at(-1)).toMatchObject({ fallbackFromHeight: 1440, qualityHeight: 1080 })
+      expect(h.inputs.at(-1)?.adaptive).toBeUndefined()
+      expect(h.runYtDlp).toHaveBeenLastCalledWith('https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object))
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('returns only a local playlist and quality metadata, never the signed input', async () => {
@@ -286,19 +293,31 @@ describe('main acquisition boundary', () => {
     h.acquisition.dispose()
   })
 
-  it('resolves again on reconnect and on each role quality change', async () => {
+  it('reuses fresh YouTube metadata on quality switch while re-resolving on reconnect, restart and playback fallback', async () => {
     const h = harness()
     await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official')
+    expect(h.runYtDlp).toHaveBeenCalledTimes(1)
+    expect(h.runYtDlp).toHaveBeenNthCalledWith(1, 'https://www.youtube.com/watch?v=abcdefghijk', true, expect.any(Object))
+    // Switching quality within TTL reuses the cached format table without re-running yt-dlp.
+    const fastSwitch = await h.acquisition.switchQuality('official', '300')
+    expect(fastSwitch).toMatchObject({ ok: true, stream: { quality: '300' } })
+    expect(h.inputs.at(-1)?.url).toContain('/low.m3u8')
+    expect(h.runYtDlp).toHaveBeenCalledTimes(1)
+    // Reconnect and explicit restart always re-run yt-dlp.
     await h.reconnect()
     expect(h.runYtDlp).toHaveBeenCalledTimes(2)
-    expect(h.runYtDlp).toHaveBeenNthCalledWith(1, 'https://www.youtube.com/watch?v=abcdefghijk', true, expect.any(Object))
     expect(h.runYtDlp).toHaveBeenNthCalledWith(2, 'https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object))
-    const result = await h.acquisition.switchQuality('official', '300')
-    expect(result).toMatchObject({ ok: true, stream: { quality: '300' } })
-    expect(h.inputs.at(-1)?.url).toContain('/low.m3u8')
+    await h.acquisition.restart('official')
     expect(h.runYtDlp).toHaveBeenCalledTimes(3)
-    await h.reconnect()
-    expect(h.runYtDlp).toHaveBeenNthCalledWith(4, 'https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object))
+    // If cached URLs fail startup (e.g. IP-bound 403 after proxy switch), transparently evict cache and re-run yt-dlp.
+    h.buffer.start.mockImplementationOnce(async (role, prepare) => {
+      await prepare()
+      h.emit({ role, state: 'failed', seconds: 0, failure: { stage: 'http', code: 'http-403', status: 403, message: 'HTTP 403' } })
+      return { url: 'app://app/buffer/failed/index.m3u8' }
+    })
+    const recovered = await h.acquisition.switchQuality('official', '301')
+    expect(recovered).toMatchObject({ ok: true, stream: { quality: '301' } })
+    expect(h.runYtDlp).toHaveBeenCalledTimes(4)
   })
 
   it('uses adaptive=false on non-adaptive YouTube HLS reconnects while preserving adaptive options and reconnect diagnostics', async () => {
@@ -589,6 +608,31 @@ describe('main acquisition boundary', () => {
     }
     h.emit({ role: 'official', state: 'ready', hasVideo: true, completeSegments: 3, seconds: 6 })
     expect((await operation).ok).toBe(true)
+
+    // 4K (2160p) adaptive requires an 8-second startup buffer cushion.
+    const uhd = harness()
+    const uhdMetadata = await uhd.runYtDlp()
+    uhdMetadata.formats.push(
+      { format_id: '315', protocol: 'https', height: 2160, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=315' } as typeof uhdMetadata.formats[number],
+      { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' } as typeof uhdMetadata.formats[number],
+    )
+    uhd.runYtDlp.mockResolvedValue(uhdMetadata)
+    let uhdStarted = false
+    uhd.buffer.start.mockImplementationOnce(async (_role, prepare) => {
+      await prepare(); uhdStarted = true
+      return { url: 'app://app/buffer/youtube-4k/index.m3u8' }
+    })
+    let uhdFinished = false
+    const uhdOp = uhd.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', undefined, true).then(value => { uhdFinished = true; return value })
+    await vi.waitFor(() => expect(uhdStarted).toBe(true))
+    for (const seconds of [2, 4, 6]) {
+      uhd.emit({ role: 'official', state: seconds >= 4 ? 'ready' : 'buffering', hasVideo: true, completeSegments: seconds / 2, seconds })
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(uhdFinished).toBe(false)
+    }
+    uhd.emit({ role: 'official', state: 'ready', hasVideo: true, completeSegments: 4, seconds: 8 })
+    expect((await uhdOp).ok).toBe(true)
+    uhd.acquisition.dispose()
 
     // Custom proxy direct stream waits for 4s cushion and cancels immediately on stop().
     let customStarted = false
