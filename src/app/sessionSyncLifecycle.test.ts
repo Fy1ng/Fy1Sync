@@ -855,8 +855,8 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
     expect(session.flush().appliedRewind.official).toBe(0)
 
     // Case 5: if playback resumes mid-seek (e.g. HLS recovery calls play()) and naturally advances +1 s
-    // alongside +1 s seal extrapolation while seek() fails, gap stayed 1 s -> must NOT mark success.
-    await session.seekPlayback('official', -2)
+    // alongside +1 s seal extrapolation while seek() fails, gap stayed 1 s -> must fail AND preserve rewind.
+    await session.seekPlayback('official', -10)
     primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 196.5 })
     session.flush()
     vi.spyOn(session.engine, 'seek').mockImplementationOnce(async () => {
@@ -866,6 +866,22 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
       return false
     })
     expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(false)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(10, 2)
+
+    // Case 6: if HLS recovery resumes play (+2 s play + +2 s buffer tail) and the user pauses right before
+    // seek() returns false, must neither mark success nor zero out appliedRewind.
+    await session.setPlaying(true)
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 196.1 })
+    session.flush()
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async () => {
+      await official.play()
+      vi.advanceTimersByTime(2_000)
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 204, currentTime: 198.1 })
+      await session.setPlaying(false)
+      return false
+    })
+    expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(false)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(10, 2)
   })
 
   it('preserves a retryable playbackRecovery prompt with the actual post-sync failure reason', async () => {

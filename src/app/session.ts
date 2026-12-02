@@ -2469,9 +2469,18 @@ export class Session {
       for (const item of held) {
         try { item.video.pause() } catch { /* ignore detached */ }
       }
+      // Track if any element actually resumed playing mid-seek (e.g. HLS recovery calling play()),
+      // even if the user pauses again before seek() settles.
+      const resumedDuringSeek = new Set<SourceRole>()
+      const detachPlayListeners = planned.map(entry => {
+        const video = this.engine.element(entry.role)
+        const onPlay = () => { resumedDuringSeek.add(entry.role) }
+        video.addEventListener('play', onPlay)
+        return () => video.removeEventListener('play', onPlay)
+      })
       const settled = new Map<SourceRole, { from: number; target: number; beforeEnd: number | null; ok: boolean }>()
       const captured = new Set<SourceRole>()
-      const recordRole = (role: SourceRole, from: number, beforeEnd: number | null, ok: boolean): void => {
+      const recordRole = (role: SourceRole, from: number, target: number, beforeEnd: number | null, ok: boolean): void => {
         if (captured.has(role) || this.disposed || generations[role] !== this.sourceGeneration[role]) return
         captured.add(role)
         const after = this.engine.snapshot(role)?.currentTime ?? from
@@ -2479,16 +2488,20 @@ export class Session {
           this.applied = { ...this.applied, [role]: 0 }
         } else {
           const roleVideo = this.engine.element(role)
-          const roleWasPlaying = !roleVideo.paused || heldRoles.has(role)
+          const roleResumed = !roleVideo.paused || resumedDuringSeek.has(role)
+          const roleWasPlaying = roleResumed || heldRoles.has(role)
           const afterSnap = this.engine.snapshot(role)
-          // Compare raw live window end (independent of currentTime clamping and wall-clock seal
-          // extrapolation) only when the role was actively playing so neither fixed-tail partial seeks
-          // while held paused nor paused seeks ever mask real seek displacement.
           const afterEnd = roleWasPlaying && afterSnap?.ready && afterSnap.timebase.kind === 'live' && Number.isFinite(afterSnap.timebase.seekableEnd)
             ? afterSnap.timebase.seekableEnd
             : null
-          const targetAdvance = beforeEnd !== null && afterEnd !== null
+          const rawEndAdvance = beforeEnd !== null && afterEnd !== null
             ? Math.max(0, afterEnd - beforeEnd) : 0
+          const liveAfterTarget = roleResumed ? (this.roleLiveTarget(role) ?? target) : target
+          const extrapolatedAdvance = roleResumed ? Math.max(0, liveAfterTarget - target) : 0
+          // When the video actually resumed playing during seek, continuous extrapolated advance
+          // reflects natural playback even on a fixed buffer tail; while held paused, only real
+          // seekableEnd growth counts so wall-clock seal extrapolation never masks partial seeks.
+          const targetAdvance = roleResumed ? Math.max(extrapolatedAdvance, rawEndAdvance) : rawEndAdvance
           const peer: SourceRole = role === 'official' ? 'commentary' : 'official'
           const peerVideo = this.engine.element(peer)
           const peerWasPlaying = !peerVideo.paused || heldRoles.has(peer)
@@ -2519,9 +2532,9 @@ export class Session {
         if (!this.pendingOffset && !this.offsetDrain) this.requestedOffset = offsetFromRewind(this.applied)
       }
       const captureAll = (): void => {
-        for (const [role, entry] of settled) recordRole(role, entry.from, entry.beforeEnd, entry.ok)
+        for (const [role, entry] of settled) recordRole(role, entry.from, entry.target, entry.beforeEnd, entry.ok)
         for (const entry of planned) {
-          if (!captured.has(entry.role)) recordRole(entry.role, entry.from, entry.beforeEnd, false)
+          if (!captured.has(entry.role)) recordRole(entry.role, entry.from, entry.target, entry.beforeEnd, false)
         }
       }
       const seeksPromise = Promise.all(planned.map(async entry => {
@@ -2529,18 +2542,24 @@ export class Session {
         const afterSnap = this.engine.snapshot(entry.role)
         const after = afterSnap?.currentTime ?? entry.from
         const liveAfterTarget = this.roleLiveTarget(entry.role) ?? entry.target
-        // Only subtract continuous live-target advance when the video element actually resumed playing
-        // during seek (e.g. HLS recovery calling play()); while paused/held, wall-clock seal extrapolation
-        // cannot move currentTime naturally.
-        const targetAdvance = !this.engine.element(entry.role).paused
-          ? Math.max(0, liveAfterTarget - entry.target)
-          : 0
+        const roleVideo = this.engine.element(entry.role)
+        const roleResumed = !roleVideo.paused || resumedDuringSeek.has(entry.role)
+        const extrapolatedAdvance = Math.max(0, liveAfterTarget - entry.target)
+        const afterEnd = afterSnap?.ready && afterSnap.timebase.kind === 'live' && Number.isFinite(afterSnap.timebase.seekableEnd)
+          ? afterSnap.timebase.seekableEnd : null
+        const rawEndAdvance = entry.beforeEnd !== null && afterEnd !== null
+          ? Math.max(0, afterEnd - entry.beforeEnd) : extrapolatedAdvance
+        const targetAdvance = roleResumed
+          ? Math.max(extrapolatedAdvance, rawEndAdvance)
+          : heldRoles.has(entry.role)
+            ? Math.min(extrapolatedAdvance, rawEndAdvance)
+            : 0
         const remainingGap = Math.max(0, liveAfterTarget - after)
-        const ok = reached || (after - entry.from - targetAdvance > 0.05 && remainingGap <= LIVE_EDGE_TOLERANCE_SECONDS)
+        const ok = reached || (!stale() && after - entry.from - targetAdvance > 0.05 && remainingGap <= LIVE_EDGE_TOLERANCE_SECONDS)
         settled.set(entry.role, { from: entry.from, target: entry.target, beforeEnd: entry.beforeEnd, ok })
         // Always reconcile this role's actual physical movement (even if cancelled/paused mid-seek)
         // before any queued manual offset runs, without overwriting a newer offset's requested target.
-        recordRole(entry.role, entry.from, entry.beforeEnd, ok)
+        recordRole(entry.role, entry.from, entry.target, entry.beforeEnd, ok)
         return { role: entry.role, ok }
       }))
       const liveSeek = { done: seeksPromise, capture: captureAll }
@@ -2549,6 +2568,7 @@ export class Session {
       try {
         results = await seeksPromise
       } finally {
+        for (const detach of detachPlayListeners) detach()
         if (this.activeLiveSeek === liveSeek) this.activeLiveSeek = null
         if (!this.disposed && intent === this.playbackIntentRevision) {
           await Promise.allSettled(held.filter(item =>
