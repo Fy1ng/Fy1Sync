@@ -2529,13 +2529,12 @@ export class Session {
         const afterSnap = this.engine.snapshot(entry.role)
         const after = afterSnap?.currentTime ?? entry.from
         const liveAfterTarget = this.roleLiveTarget(entry.role) ?? entry.target
-        const roleWasPlaying = !this.engine.element(entry.role).paused || heldRoles.has(entry.role)
-        const extrapolatedAdvance = Math.max(0, liveAfterTarget - entry.target)
-        const afterEnd = afterSnap?.ready && afterSnap.timebase.kind === 'live' && Number.isFinite(afterSnap.timebase.seekableEnd)
-          ? afterSnap.timebase.seekableEnd : null
-        const rawEndAdvance = entry.beforeEnd !== null && afterEnd !== null
-          ? Math.max(0, afterEnd - entry.beforeEnd) : extrapolatedAdvance
-        const targetAdvance = roleWasPlaying ? Math.min(extrapolatedAdvance, rawEndAdvance) : 0
+        // Only subtract continuous live-target advance when the video element actually resumed playing
+        // during seek (e.g. HLS recovery calling play()); while paused/held, wall-clock seal extrapolation
+        // cannot move currentTime naturally.
+        const targetAdvance = !this.engine.element(entry.role).paused
+          ? Math.max(0, liveAfterTarget - entry.target)
+          : 0
         const remainingGap = Math.max(0, liveAfterTarget - after)
         const ok = reached || (after - entry.from - targetAdvance > 0.05 && remainingGap <= LIVE_EDGE_TOLERANCE_SECONDS)
         settled.set(entry.role, { from: entry.from, target: entry.target, beforeEnd: entry.beforeEnd, ok })

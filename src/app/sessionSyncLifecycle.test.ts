@@ -853,6 +853,19 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
     })
     expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(true)
     expect(session.flush().appliedRewind.official).toBe(0)
+
+    // Case 5: if playback resumes mid-seek (e.g. HLS recovery calls play()) and naturally advances +1 s
+    // alongside +1 s seal extrapolation while seek() fails, gap stayed 1 s -> must NOT mark success.
+    await session.seekPlayback('official', -2)
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 196.5 })
+    session.flush()
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async () => {
+      await official.play()
+      vi.advanceTimersByTime(1_000)
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 197.5 })
+      return false
+    })
+    expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(false)
   })
 
   it('preserves a retryable playbackRecovery prompt with the actual post-sync failure reason', async () => {

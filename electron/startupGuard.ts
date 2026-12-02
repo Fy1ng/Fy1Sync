@@ -595,7 +595,7 @@ export class StartupGuard {
 
       const safeModeReason = previous.safeModeReason ?? 'persisted'
       const disabledAppVersion = this.options.forceDisableGpu
-        ? previous.disabledAppVersion
+        ? (previous.disabledAppVersion ?? previous.lastAppVersion)
         : (previous.disabledAppVersion ?? this.appVersion)
       this.bootDisabled = true
       this.bootDisableReason = this.options.forceDisableGpu ? 'command-line' : safeModeReason
@@ -633,6 +633,7 @@ export class StartupGuard {
         gpuCrashCount: wasPendingProbe ? 0 : previous.gpuCrashCount,
         rendererCrashCount: wasPendingProbe ? 0 : previous.rendererCrashCount,
         disableHardwareAcceleration: false,
+        ...(this.appVersion ? { lastAppVersion: this.appVersion } : {}),
         hardwareAccelerationProbe: 'active',
         lastStage: 'booting',
         updatedAt: timestamp,

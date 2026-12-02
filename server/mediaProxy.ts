@@ -758,6 +758,11 @@ async function readBounded(
       chunks.push(next.value)
     }
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
+  if (chunks.length === 0) return new Uint8Array(0)
+  const single = chunks.length === 1 ? chunks[0]! : undefined
+  if (single && single.byteOffset === 0 && single.byteLength === single.buffer.byteLength && single.buffer instanceof ArrayBuffer) {
+    return single as Uint8Array<ArrayBuffer>
+  }
   const bytes = new Uint8Array(total)
   let offset = 0
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
