@@ -53,6 +53,7 @@ export type WorkspacePlayerAction =
   | { kind: 'restore-previous' }
   | { kind: 'retry'; role: SourceRole }
   | { kind: 'clear-problem'; role: SourceRole }
+  | { kind: 'cancel-load'; role: SourceRole }
   | { kind: 'update-tool-and-retry'; role: SourceRole }
   | { kind: 'fill-chat'; text: string }
 
@@ -171,7 +172,7 @@ export function readWorkspacePlayerAction(raw: unknown): WorkspacePlayerAction |
   if (kind === 'open-player' || kind === 'restore-previous') {
     return allowedKeys(raw, ['kind']) ? { kind } : null
   }
-  if (kind === 'retry' || kind === 'clear-problem' || kind === 'update-tool-and-retry') {
+  if (kind === 'retry' || kind === 'clear-problem' || kind === 'cancel-load' || kind === 'update-tool-and-retry') {
     if (!allowedKeys(raw, ['kind', 'role'])) return null
     const role = own(raw, 'role')
     return isRole(role) ? { kind, role } : null

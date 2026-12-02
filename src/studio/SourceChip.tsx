@@ -91,6 +91,7 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
   const [roomPlatform, setRoomPlatform] = useState<RoomPlatform>(state.descriptor?.platform === 'douyin' ? 'douyin' : state.descriptor?.platform === 'huya' ? 'huya' : state.descriptor?.platform === 'bilibili' ? 'bilibili' : 'douyu')
   const bareRoom = parseRoomInput(input)?.platform === null
   const buffer = snapshot.buffers[role]
+  const currentBuffer = buffer && (!load.busy || buffer !== load.staleBuffer) ? buffer : null
   const chat = sourceDanmakuRoom(state.descriptor)
   const activeRoom = snapshot.danmaku.room
   const selectedChat = chat !== null && session.isDanmakuRoom(chat.key)
@@ -99,6 +100,7 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
     <div className="source-panel">
       <form className="link-row" onSubmit={(event) => {
         event.preventDefault()
+        if (load.busy) return
         const parsedDirect = parseDirectDraft(directDraft)
         if (!parsedDirect.ok) {
           setDirectProblem(parsedDirect.message)
@@ -115,9 +117,11 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
       }}>
         <input value={input} onChange={(event) => { setInput(event.target.value); setDirectProblem(null) }} aria-label={`${ROLE_LABEL[role]}链接`}
           placeholder={SOURCE_HINT} spellCheck={false} />
-        <button type="submit" className="btn-solid" disabled={load.busy || input.trim() === ''}>
-          {load.busy ? '载入中' : '载入'}
-        </button>
+        {load.busy
+          ? <button key="cancel" type="button" className="btn-quiet" onClick={() => loader.cancelLoad(role)}>
+            {state.descriptor ? '停止此片源' : '取消载入'}
+          </button>
+          : <button key="submit" type="submit" className="btn-solid" disabled={input.trim() === ''}>载入</button>}
       </form>
       {!bareRoom && (
         <DirectStreamFields
@@ -156,16 +160,16 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
       {!load.problem && !(state.status === 'error' && state.error) && <LoginOffer role={role} />}
       {load.notes.map((note) => <p key={note} className="muted">{note}</p>)}
 
-      {buffer && (buffer.failure || buffer.state === 'failed' ? (
-        <div className="source-issue muted">
-          <p className="source-issue-text">{bufferStatusText(buffer)}</p>
-          <ErrorActionRow error={buffer.failure ?? { reason: buffer.reason, message: bufferStatusText(buffer) }} summary={bufferStatusText(buffer)}>
-            {!load.problem && !(state.status === 'error' && state.error) && (
-              <button type="button" className="btn-quiet small" disabled={load.busy} onClick={() => void loader.retry(role)}>重试</button>
-            )}
-          </ErrorActionRow>
-        </div>
-      ) : <p className="muted">{bufferStatusText(buffer)}</p>)}
+      {currentBuffer && (
+        !currentBuffer.failure && currentBuffer.state !== 'failed'
+          ? <p className="muted">{bufferStatusText(currentBuffer)}</p>
+          : (load.problem || (!load.busy && state.status === 'error' && state.error)) && (
+            <div className="source-issue muted">
+              <p className="source-issue-text">{bufferStatusText(currentBuffer)}</p>
+              <ErrorActionRow error={currentBuffer.failure ?? { reason: currentBuffer.reason, message: bufferStatusText(currentBuffer) }} summary={bufferStatusText(currentBuffer)} />
+            </div>
+          )
+      )}
       {isCommercialBreakActive({
         platform: state.descriptor?.platform,
         status: state.status,

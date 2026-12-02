@@ -638,6 +638,10 @@ function PlayerWorkspaceBridge({ onOpenChat }: { onOpenChat: () => void }): null
             currentLoader.clearProblem(command.action.role)
             ok = true
             break
+          case 'cancel-load':
+            currentLoader.cancelLoad(command.action.role)
+            ok = true
+            break
           case 'update-tool-and-retry':
             await currentLoader.updateToolAndRetry(command.action.role)
             ok = !loaderRef.current.state[command.action.role].problem

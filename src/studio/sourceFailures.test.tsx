@@ -166,7 +166,7 @@ describe('source failure explanations', () => {
 
   it('distinguishes HLS buffer stalls from decode errors when offering decoding settings', () => {
     const fakeHls = { ErrorTypes: { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' } } as unknown as Parameters<typeof translateHlsError>[0]
-    const idleLoad = { busy: false, problem: null, notes: [], login: null, signedIn: false, loggingIn: false, updatingTool: false }
+    const idleLoad = { busy: false, staleBuffer: null, problem: null, notes: [], login: null, signedIn: false, loggingIn: false, updatingTool: false }
 
     for (const details of ['bufferStalledError', 'bufferNudgeOnStall', 'bufferSeekOverHole', 'bufferFullError', 'fragGap']) {
       const nonFatalStall = translateHlsError(fakeHls, { fatal: false, type: 'mediaError', details })

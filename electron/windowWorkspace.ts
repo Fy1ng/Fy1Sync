@@ -255,7 +255,7 @@ export class WindowWorkspace {
     if (action.kind === 'fill-chat' && (!this.live(this.playerWindow) || !this.playerPresented)) {
       return { ok: false }
     }
-    if ((action.kind === 'retry' || action.kind === 'update-tool-and-retry') && !this.live(this.playerWindow)) {
+    if ((action.kind === 'retry' || action.kind === 'cancel-load' || action.kind === 'update-tool-and-retry') && !this.live(this.playerWindow)) {
       return { ok: false }
     }
     if (this.pending.size >= MAX_PENDING_COMMANDS) {

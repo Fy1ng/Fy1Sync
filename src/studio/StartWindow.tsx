@@ -159,6 +159,14 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     }
   }, [patchLocal])
 
+  const cancelLoad = useCallback((role: SourceRole) => {
+    ++generations.current[role]
+    patchLocal(role, { busy: false, problem: null })
+    if (workspaceRef.current.playerOpen) {
+      void apiClient.feature('dispatchPlayerAction', { kind: 'cancel-load', role })
+    }
+  }, [patchLocal])
+
   const retry = useCallback(async (role: SourceRole): Promise<boolean> => {
     if (localRef.current[role].busy || localRef.current[role].loggingIn) return false
     if (workspaceRef.current.playerOpen) {
@@ -274,6 +282,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
       }
       return {
         busy: own.busy || remote.busy,
+        staleBuffer: null,
         problem: own.problem ?? remoteProblem,
         notes: remote.notes,
         login: own.problem ? null : remote.login,
@@ -310,6 +319,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     loadInput,
     loadDescriptor,
     clearProblem,
+    cancelLoad,
     retry,
     login,
     updateToolAndRetry,
@@ -329,6 +339,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     loadInput,
     loadDescriptor,
     clearProblem,
+    cancelLoad,
     retry,
     login,
     updateToolAndRetry,
