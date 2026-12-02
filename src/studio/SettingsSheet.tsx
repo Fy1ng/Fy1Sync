@@ -12,6 +12,7 @@ import { apiClient } from '../app/apiClient'
 import { createFeedbackReport } from '../app/diagnosticReport'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import type { DecoderPreferenceState, DecoderPreferenceUpdate } from '../../electron/decoderPreferences'
+import type { HardwareAccelerationDisableReason, HardwareAccelerationState } from '../../electron/startupGuard'
 import { isWindows } from '../app/platform'
 import type { NetworkPreferencePatch, NetworkPreferenceState } from '../../electron/networkPreferences'
 import { applySourceRuleChanges, DEFAULT_MEDIA_NETWORK, validMediaNetwork, validMediaSourceRule, type MediaNetworkOptions, type MediaSourceRule } from '../../server/mediaNetworkOptions'
@@ -835,26 +836,280 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
   )
 }
 
+const HARDWARE_ACCELERATION_REASON: Record<HardwareAccelerationDisableReason, string> = {
+  'gpu-crash': '此前检测到 GPU 进程多次异常退出',
+  'renderer-crash': '此前检测到渲染进程多次异常退出',
+  'unclean-boot': '此前应用启动连续异常中断',
+  'manual-safe-restart': '此前手动选择了「以兼容模式重启」',
+  'command-line': '本次启动设置了 --disable-gpu 参数或 STREAM_SYNC_DISABLE_GPU 环境变量',
+  persisted: '检测到历史安全兼容模式记录',
+}
+
+function isHardwareAccelerationState(value: unknown): value is HardwareAccelerationState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  return typeof record.enabled === 'boolean'
+    && typeof record.safeModeActive === 'boolean'
+    && typeof record.persistedSafeMode === 'boolean'
+    && typeof record.forcedByCommandLine === 'boolean'
+    && typeof record.recoveryPending === 'boolean'
+}
+
+function HardwareAccelerationSection({ state, verified, loadError, loadErrorDetail, onRetry, onStateChange }: {
+  state: HardwareAccelerationState | null
+  verified: boolean
+  loadError: string
+  loadErrorDetail: unknown
+  onRetry: () => void
+  onStateChange: (next: HardwareAccelerationState) => void
+}): React.ReactNode {
+  const mounted = useMounted()
+  const [busy, setBusy] = useState(false)
+  const [confirmRestart, setConfirmRestart] = useState(false)
+  const [restarting, setRestarting] = useState(false)
+  const [error, setError, errorDetail] = useErrorState()
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const cancelRef = useRef<HTMLButtonElement | null>(null)
+  const restoreFocus = useRef(false)
+
+  const cancelConfirm = (): void => {
+    restoreFocus.current = true
+    setConfirmRestart(false)
+  }
+
+  useEffect(() => {
+    if (confirmRestart) cancelRef.current?.focus()
+    else if (restoreFocus.current) {
+      restoreFocus.current = false
+      triggerRef.current?.focus()
+    }
+  }, [confirmRestart])
+
+  useEffect(() => {
+    const node = rootRef.current
+    if (!confirmRestart || !node) return
+    const dialog = node.closest('dialog')
+    const scope: HTMLElement = dialog ?? node
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || !(event.target instanceof Element)) return
+      if (event.target.closest('dialog') !== dialog) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (!busy && !restarting) cancelConfirm()
+    }
+    scope.addEventListener('keydown', onKey, true)
+    return () => scope.removeEventListener('keydown', onKey, true)
+  }, [confirmRestart, busy, restarting])
+
+  if (!state && !loadError) return null
+
+  const recover = async (restart: boolean): Promise<void> => {
+    if (busy || restarting || !verified) return
+    setBusy(true)
+    setError('')
+    try {
+      const result = await apiClient.recoverHardwareAcceleration(restart)
+      if (!mounted.current) return
+      if (result.ok) {
+        onStateChange(result.value.state)
+        setConfirmRestart(false)
+        if (result.value.restarting) setRestarting(true)
+      } else {
+        setError(result)
+      }
+    } catch (caught) {
+      if (mounted.current) setError(displayError(caught, '硬件加速恢复设置保存失败，请重试'))
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
+  }
+
+  if (!state) {
+    return (
+      <div className="field-stack" ref={rootRef}>
+        <div className="row-split">
+          <span>硬件加速</span>
+          <span className="muted">读取失败</span>
+        </div>
+        <ReadError error={loadError} detail={loadErrorDetail} onRetry={onRetry} />
+      </div>
+    )
+  }
+
+  const reasonText = state.reason ? HARDWARE_ACCELERATION_REASON[state.reason] : HARDWARE_ACCELERATION_REASON.persisted
+  const statusLabel = state.forcedByCommandLine
+    ? '已禁用（启动参数强制）'
+    : state.safeModeActive
+      ? (state.recoveryPending ? '已禁用（待重启恢复）' : '已禁用（安全兼容模式）')
+      : state.persistedSafeMode
+        ? '已启用（下次启动将降级）'
+        : state.probing
+          ? '已启用（正在验证稳定性）'
+          : '已启用'
+  const showCard = state.safeModeActive || state.forcedByCommandLine || state.persistedSafeMode || state.recoveryPending
+  const disabled = busy || restarting || !verified
+
+  return (
+    <div className="field-stack" ref={rootRef}>
+      <div className="row-split">
+        <span>硬件加速</span>
+        <span className={showCard ? 'note-warn' : 'muted'}>{statusLabel}</span>
+      </div>
+      {showCard && (
+        <div className="safe-mode-card">
+          {state.forcedByCommandLine ? (
+            <>
+              <p className="note-warn">本次启动通过启动参数或环境变量禁用了硬件加速，可能导致高 CPU 占用或播放卡顿</p>
+              <p className="muted">请移除 --disable-gpu 参数或 STREAM_SYNC_DISABLE_GPU 环境变量后重启应用以恢复硬件加速。</p>
+              {state.persistedSafeMode && (
+                <>
+                  <p className="muted">同时检测到历史安全兼容模式标记，可先清除该标记，避免移除启动参数后仍保持禁用。</p>
+                  <div className="row-end">
+                    <button type="button" className="btn-quiet small" disabled={disabled} onClick={() => void recover(false)}>
+                      清除安全兼容模式标记
+                    </button>
+                  </div>
+                </>
+              )}
+              {!state.persistedSafeMode && state.recoveryPending && (
+                <p className="muted" role="status">已清除安全兼容模式标记，移除启动参数并重启后即可恢复硬件加速。</p>
+              )}
+            </>
+          ) : state.safeModeActive ? (
+            <>
+              {state.recoveryPending ? (
+                <>
+                  <p className="note-warn">已安排在下次启动时恢复硬件加速，当前会话仍处于安全兼容模式（重启应用后生效）</p>
+                  <p className="muted">若重启后再次发生启动异常，应用仍会自动退回安全兼容模式。</p>
+                </>
+              ) : (
+                <>
+                  <p className="note-warn">当前处于安全兼容模式（已禁用硬件加速），可能导致高 CPU 占用或播放卡顿</p>
+                  <p className="muted">触发原因：{reasonText}。恢复后若再次发生启动异常，应用仍会自动退回安全兼容模式。</p>
+                </>
+              )}
+              {restarting ? (
+                <p className="muted" role="status">正在重启应用以恢复硬件加速…</p>
+              ) : confirmRestart ? (
+                <div className="field-stack" role="group" aria-label="确认重启以恢复硬件加速">
+                  <p className="muted">将结束当前播放并立即重启应用，是否继续？</p>
+                  <div className="row-end">
+                    <button type="button" className="btn-quiet small" ref={cancelRef} disabled={disabled} onClick={cancelConfirm}>取消</button>
+                    <button type="button" className="btn-solid small" disabled={disabled} onClick={() => void recover(true)}>确认立即重启</button>
+                  </div>
+                </div>
+              ) : (
+                <div className="row-end">
+                  {state.canRecover && (
+                    <button type="button" className="btn-quiet small" disabled={disabled} onClick={() => void recover(false)}>
+                      恢复硬件加速（重启后生效）
+                    </button>
+                  )}
+                  {state.canRestartToRecover && (
+                    <button type="button" className="btn-solid small" ref={triggerRef} disabled={disabled} onClick={() => setConfirmRestart(true)}>
+                      {state.recoveryPending ? '立即重启应用' : '重新启用硬件加速并重启'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="note-warn">本次运行检测到异常，下次启动将自动进入安全兼容模式（禁用硬件加速）</p>
+              <p className="muted">触发原因：{reasonText}。若驱动或环境问题已排除，可取消下次降级。</p>
+              <div className="row-end">
+                <button type="button" className="btn-quiet small" disabled={disabled} onClick={() => void recover(false)}>
+                  保持硬件加速（取消下次降级）
+                </button>
+              </div>
+            </>
+          )}
+          {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
+        </div>
+      )}
+      {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={onRetry} />}
+    </div>
+  )
+}
+
 function Decoding(): React.ReactNode {
   const windows = isWindows()
   const mounted = useMounted()
   const [state, setState] = useRemembered<DecoderPreferenceState | null>('decoder', null)
+  const [hwState, setHwState] = useRemembered<HardwareAccelerationState | null>('hardware-acceleration', null)
+  const [hwVerified, setHwVerified] = useState(false)
   const [pending, setPending] = useState(() => state === null)
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
+  const [hwLoadError, setHwLoadError, hwLoadErrorDetail] = useErrorState()
   const refresh = async (): Promise<void> => {
     setPending(true)
+    setHwVerified(false)
     setLoadError('')
+    setHwLoadError('')
     try {
-      const result = await apiClient.getDecoderPreferences()
+      const [decoderSettled, hwSettled] = await Promise.allSettled([
+        apiClient.getDecoderPreferences(),
+        apiClient.getHardwareAccelerationState(),
+      ])
       if (!mounted.current) return
-      if (result.ok) setState(result.value)
-      else setLoadError(result)
-    } catch (caught) {
-      if (mounted.current) setLoadError(displayError(caught, '解码设置读取失败，请重试'))
+      let decoderOk = false
+      if (decoderSettled.status === 'fulfilled') {
+        if (decoderSettled.value.ok) {
+          setState(decoderSettled.value.value)
+          decoderOk = true
+        } else {
+          setLoadError(decoderSettled.value)
+        }
+      } else {
+        setLoadError(displayError(decoderSettled.reason, '解码设置读取失败，请重试'))
+      }
+      if (hwSettled.status === 'fulfilled') {
+        if (hwSettled.value.ok) {
+          if (isHardwareAccelerationState(hwSettled.value.value)) {
+            setHwState(hwSettled.value.value)
+            setHwVerified(true)
+          } else {
+            // Clear stale remembered cache when an unconfigured bridge returns an empty payload.
+            setHwState(null)
+          }
+        } else if (decoderOk) {
+          setHwLoadError(hwSettled.value)
+        }
+      } else if (decoderOk) {
+        setHwLoadError(displayError(hwSettled.reason, '硬件加速状态读取失败，请重试'))
+      }
     } finally { if (mounted.current) setPending(false) }
   }
   useEffect(() => { void refresh() }, [])
+  useEffect(() => {
+    if (!hwVerified || !hwState?.probing) return
+    let polls = 0
+    const timer = setInterval(() => {
+      polls += 1
+      const exhausted = polls >= 6
+      void apiClient.getHardwareAccelerationState().then(result => {
+        if (!mounted.current) return
+        if (result.ok && isHardwareAccelerationState(result.value)) {
+          setHwState(result.value)
+          if (!result.value.probing) { clearInterval(timer); return }
+        }
+        if (exhausted) {
+          clearInterval(timer)
+          setHwVerified(false)
+          setHwLoadError('硬件加速验证状态暂时无法刷新，请重试')
+        }
+      }).catch(() => {
+        if (mounted.current && exhausted) {
+          clearInterval(timer)
+          setHwVerified(false)
+          setHwLoadError('硬件加速验证状态暂时无法刷新，请重试')
+        }
+      })
+    }, 1_000)
+    return () => clearInterval(timer)
+  }, [hwVerified, hwState?.probing, mounted, setHwState, setHwLoadError])
   const save = async (update: DecoderPreferenceUpdate): Promise<void> => {
     if (pending || !state) return
     setPending(true)
@@ -868,13 +1123,20 @@ function Decoding(): React.ReactNode {
       if (mounted.current) setError(displayError(caught, '解码设置保存失败，请重试'))
     } finally { if (mounted.current) setPending(false) }
   }
+  const hwDisabled = hwState?.enabled === false
   return (
     <Group title="解码">
       {!state && !loadError && <p className="muted" role="status">正在读取解码设置</p>}
       <Switch label="软件解码" detail="画面出现花屏、绿屏或黑屏时启用，重启应用后生效"
         checked={state?.mode === 'software'} disabled={pending || !state} onChange={(on) => void save({ mode: on ? 'software' : 'auto' })} />
-      {state?.restartRequired && <p className="note-warn">重启后改为{modeName(state.mode)}，当前仍是{modeName(state.effectiveMode)}</p>}
-      {state?.forcedByCommandLine && <p className="muted">本次启动强制使用软件解码</p>}
+      {state?.forcedByCommandLine ? (
+        <p className="muted">本次启动通过命令行参数强制使用软件解码，移除 --disable-accelerated-video-decode 并重启后按上方设置生效</p>
+      ) : state?.restartRequired && (
+        <p className="note-warn">重启后改为{modeName(state.mode)}，当前仍是{modeName(state.effectiveMode)}</p>
+      )}
+      {hwDisabled && state?.mode === 'software' && !state.restartRequired && !state.forcedByCommandLine && (
+        <p className="muted">已启用软件解码；即使后续恢复硬件加速，也会保持软件解码</p>
+      )}
       {windows && (
         <>
           <Switch
@@ -895,6 +1157,14 @@ function Decoding(): React.ReactNode {
           )}
         </>
       )}
+      <HardwareAccelerationSection
+        state={hwState}
+        verified={hwVerified}
+        loadError={loadError ? '' : hwLoadError}
+        loadErrorDetail={loadError ? undefined : hwLoadErrorDetail}
+        onRetry={() => void refresh()}
+        onStateChange={(next) => { setHwState(next); setHwVerified(true); setHwLoadError('') }}
+      />
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
     </Group>

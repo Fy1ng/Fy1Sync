@@ -12,6 +12,7 @@ import { DEFAULT_SETTINGS, loadSettings } from '../app/settings'
 import { SettingsSheet } from './SettingsSheet'
 import { DEFAULT_MEDIA_NETWORK } from '../../server/mediaNetworkOptions'
 import type { NetworkPreferenceState } from '../../electron/networkPreferences'
+import type { HardwareAccelerationState } from '../../electron/startupGuard'
 
 const anonymous: PlatformLoginStatus = { loggedIn: false, cookieCount: 0, authKeysPresent: [], hasSessionCookies: false, expiresAt: null }
 const accounts: DouyuAccountsSnapshot = { revision: 1, activeAccountId: 'default', accounts: [
@@ -939,5 +940,158 @@ describe('settings account navigation', () => {
     generalPage('解码')
     await waitFor(() => expect(screen.getByRole('switch', { name: /^软件解码/ })).toBeEnabled())
     expect(screen.queryByRole('switch', { name: /^防全屏闪烁兼容模式/ })).toBeNull()
+  })
+})
+
+describe('decoding hardware acceleration safe-mode status and recovery', () => {
+  const defaultDecoder = { mode: 'auto' as const, effectiveMode: 'auto' as const, restartRequired: false, forcedByCommandLine: false }
+  const safeModeState: HardwareAccelerationState = {
+    enabled: false,
+    safeModeActive: true,
+    persistedSafeMode: true,
+    reason: 'gpu-crash',
+    forcedByCommandLine: false,
+    recoveryPending: false,
+    probing: false,
+    probeTrigger: null,
+    canRecover: true,
+    canRestartToRecover: true,
+  }
+
+  it('shows enabled hardware acceleration cleanly without warning cards in normal mode', async () => {
+    vi.spyOn(apiClient, 'getDecoderPreferences').mockResolvedValueOnce({ ok: true, value: defaultDecoder })
+    vi.spyOn(apiClient, 'getHardwareAccelerationState').mockResolvedValueOnce({
+      ok: true,
+      value: {
+        enabled: true,
+        safeModeActive: false,
+        persistedSafeMode: false,
+        reason: null,
+        forcedByCommandLine: false,
+        recoveryPending: false,
+        probing: false,
+        probeTrigger: null,
+        canRecover: false,
+        canRestartToRecover: false,
+      },
+    })
+    mount()
+    generalPage('解码')
+    const region = screen.getByRole('region', { name: '解码' })
+    await within(region).findByText('已启用')
+    expect(region.querySelector('.safe-mode-card')).toBeNull()
+    expect(region.querySelector('.note-warn')).toBeNull()
+  })
+
+  it('surfaces StartupGuard safe mode with deferred recovery and inline-confirmed immediate restart', async () => {
+    const close = vi.fn()
+    vi.spyOn(apiClient, 'getDecoderPreferences').mockResolvedValueOnce({ ok: true, value: defaultDecoder })
+    vi.spyOn(apiClient, 'getHardwareAccelerationState').mockResolvedValueOnce({ ok: true, value: safeModeState })
+    const pendingHw: HardwareAccelerationState = {
+      ...safeModeState,
+      persistedSafeMode: false,
+      recoveryPending: true,
+      canRecover: false,
+    }
+    const recover = vi.spyOn(apiClient, 'recoverHardwareAcceleration')
+      .mockResolvedValueOnce({ ok: true, value: { state: pendingHw, restarting: false } })
+      .mockResolvedValueOnce({ ok: true, value: { state: pendingHw, restarting: true } })
+    mount(null, undefined, close)
+    generalPage('解码')
+    const region = within(screen.getByRole('region', { name: '解码' }))
+    expect(await region.findByText('当前处于安全兼容模式（已禁用硬件加速），可能导致高 CPU 占用或播放卡顿')).toBeInTheDocument()
+    expect(region.getByText(/此前检测到 GPU 进程多次异常退出/)).toBeInTheDocument()
+
+    // Deferred recovery schedules hardware acceleration for next launch without interrupting playback.
+    fireEvent.click(region.getByRole('button', { name: '恢复硬件加速（重启后生效）' }))
+    expect(await region.findByText('已安排在下次启动时恢复硬件加速，当前会话仍处于安全兼容模式（重启应用后生效）')).toBeInTheDocument()
+    expect(recover).toHaveBeenNthCalledWith(1, false)
+
+    // Clicking immediate restart opens an inline confirmation; Escape from elsewhere in the dialog cancels without closing Settings.
+    const restartTrigger = region.getByRole('button', { name: '立即重启应用' })
+    fireEvent.click(restartTrigger)
+    expect(region.getByRole('button', { name: '取消' })).toHaveFocus()
+    const softwareSwitch = region.getByRole('switch', { name: /^软件解码/ })
+    softwareSwitch.focus()
+    fireEvent.keyDown(softwareSwitch, { key: 'Escape', bubbles: true })
+    expect(screen.queryByRole('group', { name: '确认重启以恢复硬件加速' })).toBeNull()
+    expect(close).not.toHaveBeenCalled()
+    expect(region.getByRole('button', { name: '立即重启应用' })).toHaveFocus()
+
+    // Confirming calls recoverHardwareAcceleration(true) and shows restarting status.
+    fireEvent.click(region.getByRole('button', { name: '立即重启应用' }))
+    fireEvent.click(region.getByRole('button', { name: '确认立即重启' }))
+    expect(await region.findByText('正在重启应用以恢复硬件加速…')).toBeInTheDocument()
+    expect(recover).toHaveBeenNthCalledWith(2, true)
+  })
+
+  it('disables stale cached safe-mode actions when re-reading hardware acceleration state fails and retries cleanly', async () => {
+    const readDecoder = vi.spyOn(apiClient, 'getDecoderPreferences')
+      .mockResolvedValue({ ok: true, value: { ...defaultDecoder, effectiveMode: 'software' } })
+    const readHw = vi.spyOn(apiClient, 'getHardwareAccelerationState')
+      .mockResolvedValueOnce({ ok: true, value: safeModeState })
+      .mockResolvedValueOnce({ ok: false, code: 'unavailable', message: '硬件加速状态暂时不可用' })
+      .mockResolvedValueOnce({ ok: true, value: safeModeState })
+    const view = mount()
+    generalPage('解码')
+    const region = within(screen.getByRole('region', { name: '解码' }))
+    expect(await region.findByRole('button', { name: '恢复硬件加速（重启后生效）' })).toBeEnabled()
+
+    // Reopen Decoding when hardware state read fails: cached buttons stay disabled and retry is offered.
+    view.unmount()
+    mount()
+    generalPage('解码')
+    const reopened = within(screen.getByRole('region', { name: '解码' }))
+    expect(await reopened.findByRole('alert')).toHaveTextContent('硬件加速状态暂时不可用')
+    expect(reopened.getByRole('button', { name: '恢复硬件加速（重启后生效）' })).toBeDisabled()
+    fireEvent.click(reopened.getByRole('button', { name: '重试' }))
+    await waitFor(() => expect(reopened.getByRole('button', { name: '恢复硬件加速（重启后生效）' })).toBeEnabled())
+    expect(readDecoder).toHaveBeenCalledTimes(3)
+    expect(readHw).toHaveBeenCalledTimes(3)
+  })
+
+  it('shows command-line GPU disable guidance and allows clearing co-existing persisted safe mode', async () => {
+    const cliWithPersisted: HardwareAccelerationState = {
+      enabled: false,
+      safeModeActive: false,
+      persistedSafeMode: true,
+      reason: 'command-line',
+      forcedByCommandLine: true,
+      recoveryPending: false,
+      probing: false,
+      probeTrigger: null,
+      canRecover: true,
+      canRestartToRecover: false,
+    }
+    vi.spyOn(apiClient, 'getDecoderPreferences').mockResolvedValueOnce({ ok: true, value: defaultDecoder })
+    vi.spyOn(apiClient, 'getHardwareAccelerationState').mockResolvedValueOnce({ ok: true, value: cliWithPersisted })
+    const recover = vi.spyOn(apiClient, 'recoverHardwareAcceleration').mockResolvedValueOnce({
+      ok: true,
+      value: { state: { ...cliWithPersisted, persistedSafeMode: false, recoveryPending: true, canRecover: false }, restarting: false },
+    })
+    mount()
+    generalPage('解码')
+    const region = within(screen.getByRole('region', { name: '解码' }))
+    expect(await region.findByText(/本次启动通过启动参数或环境变量禁用了硬件加速/)).toBeInTheDocument()
+    expect(region.queryByRole('button', { name: /重启/ })).toBeNull()
+    fireEvent.click(region.getByRole('button', { name: '清除安全兼容模式标记' }))
+    expect(await region.findByText(/已清除安全兼容模式标记/)).toBeInTheDocument()
+    expect(recover).toHaveBeenCalledExactlyOnceWith(false)
+  })
+
+  it('shows an error alert when recovery persistence fails without losing safe-mode controls', async () => {
+    vi.spyOn(apiClient, 'getDecoderPreferences').mockResolvedValueOnce({ ok: true, value: defaultDecoder })
+    vi.spyOn(apiClient, 'getHardwareAccelerationState').mockResolvedValueOnce({ ok: true, value: safeModeState })
+    vi.spyOn(apiClient, 'recoverHardwareAcceleration').mockResolvedValueOnce({
+      ok: false,
+      code: 'settings-write-failed',
+      message: '硬件加速恢复设置保存失败，请重试',
+    })
+    mount()
+    generalPage('解码')
+    const region = within(screen.getByRole('region', { name: '解码' }))
+    fireEvent.click(await region.findByRole('button', { name: '恢复硬件加速（重启后生效）' }))
+    expect(await region.findByRole('alert')).toHaveTextContent('硬件加速恢复设置保存失败，请重试')
+    expect(region.getByRole('button', { name: '恢复硬件加速（重启后生效）' })).toBeEnabled()
   })
 })

@@ -1,14 +1,19 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  GPU_SHADER_CACHES,
+  HardwareAccelerationError,
   STARTUP_STATE_FILE,
   StartupGuard,
   TRANSIENT_CHROMIUM_CACHES,
   WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE,
   WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED,
   buildSafeRestartArgs,
+  createHardwareAccelerationService,
+  effectiveDecoderPreferenceState,
+  isVersionUpgrade,
   isWindowsSandboxInitCrash,
   purgeTransientChromiumCaches,
 } from './startupGuard'
@@ -139,6 +144,490 @@ describe('StartupGuard and transient cache self-healing', () => {
 
     const relaunched = new StartupGuard(root)
     expect(relaunched.beginBoot().disableHardwareAcceleration).toBe(true)
+    expect(relaunched.hardwareAccelerationState()).toMatchObject({
+      enabled: false,
+      safeModeActive: true,
+      persistedSafeMode: true,
+      reason: 'manual-safe-restart',
+      canRecover: true,
+      canRestartToRecover: true,
+    })
+  })
+
+  it('recovers hardware acceleration via a single-shot probe and re-engages safe mode on first probe crash', () => {
+    const root = makeTempRoot()
+    const crashing = new StartupGuard(root, { appVersion: '0.6.1', now: () => 1_000 })
+    crashing.beginBoot()
+    crashing.recordGpuCrash()
+    crashing.recordGpuCrash()
+
+    // Safe mode boot on same version stays disabled and exposes recovery metadata.
+    const safeMode = new StartupGuard(root, { appVersion: '0.6.1', now: () => 2_000 })
+    const safeDecision = safeMode.beginBoot()
+    expect(safeDecision.disableHardwareAcceleration).toBe(true)
+    expect(safeDecision.disableReason).toBe('gpu-crash')
+    expect(safeMode.hardwareAccelerationState()).toEqual({
+      enabled: false,
+      safeModeActive: true,
+      persistedSafeMode: true,
+      reason: 'gpu-crash',
+      forcedByCommandLine: false,
+      recoveryPending: false,
+      probing: false,
+      probeTrigger: null,
+      canRecover: true,
+      canRestartToRecover: true,
+    })
+
+    // User arms recovery BEFORE markHealthy() fires; markHealthy() during safe mode must preserve the armed probe.
+    const pendingState = safeMode.prepareHardwareAccelerationRecovery()
+    expect(pendingState).toMatchObject({
+      enabled: false,
+      safeModeActive: true,
+      persistedSafeMode: false,
+      recoveryPending: true,
+      canRecover: false,
+      canRestartToRecover: true,
+    })
+    safeMode.markHealthy()
+    safeMode.markCleanExit()
+    expect(safeMode.snapshot()).toMatchObject({
+      disableHardwareAcceleration: false,
+      hardwareAccelerationProbe: 'pending',
+      lastStage: 'clean-exit',
+    })
+
+    // Create GPU shader cache + HTTP cache to verify recovery probe purges only GPU shader caches.
+    fs.mkdirSync(path.join(root, 'GPUCache'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'Cache'), { recursive: true })
+
+    // Next launch runs the single-shot recovery probe with hardware acceleration enabled.
+    const probeFailed = new StartupGuard(root, { appVersion: '0.6.1', now: () => 3_000 })
+    const probeDecision = probeFailed.beginBoot()
+    expect(probeDecision).toMatchObject({
+      disableHardwareAcceleration: false,
+      hardwareAccelerationProbe: true,
+      probeTrigger: 'user-recovery',
+      disableReason: null,
+    })
+    expect(probeDecision.cachesPurged).toEqual(['GPUCache'])
+    expect(fs.existsSync(path.join(root, 'GPUCache'))).toBe(false)
+    expect(fs.existsSync(path.join(root, 'Cache'))).toBe(true)
+    expect(probeFailed.hardwareAccelerationState()).toMatchObject({
+      enabled: true,
+      safeModeActive: false,
+      probing: true,
+      probeTrigger: 'user-recovery',
+    })
+
+    // Simulate a hard crash during the probe boot (before markHealthy / before-quit).
+    probeFailed.markWindowCreated()
+    const afterCrash = new StartupGuard(root, { appVersion: '0.6.1', now: () => 4_000 })
+    const fallbackDecision = afterCrash.beginBoot()
+    expect(fallbackDecision).toMatchObject({
+      disableHardwareAcceleration: true,
+      selfHealed: true,
+      hardwareAccelerationProbe: false,
+      disableReason: 'unclean-boot',
+    })
+    expect(afterCrash.snapshot()).toMatchObject({
+      disableHardwareAcceleration: true,
+      safeModeReason: 'unclean-boot',
+      disabledAppVersion: '0.6.1',
+    })
+    afterCrash.markHealthy()
+
+    // User retries again after updating drivers and this time reaches markHealthy().
+    afterCrash.prepareHardwareAccelerationRecovery()
+    afterCrash.markCleanExit()
+    const probeSuccess = new StartupGuard(root, { appVersion: '0.6.1', now: () => 5_000 })
+    expect(probeSuccess.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: false,
+      hardwareAccelerationProbe: true,
+      probeTrigger: 'user-recovery',
+    })
+    probeSuccess.markWindowCreated()
+    probeSuccess.markHealthy()
+    expect(probeSuccess.snapshot().hardwareAccelerationProbe).toBeUndefined()
+    expect(probeSuccess.hardwareAccelerationState()).toMatchObject({
+      enabled: true,
+      safeModeActive: false,
+      persistedSafeMode: false,
+      probing: false,
+      canRecover: false,
+      canRestartToRecover: false,
+    })
+    probeSuccess.markCleanExit()
+
+    // Subsequent normal launch runs with hardware acceleration without probing.
+    const normal = new StartupGuard(root, { appVersion: '0.6.1', now: () => 6_000 })
+    expect(normal.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: false,
+      hardwareAccelerationProbe: false,
+      probeTrigger: null,
+    })
+  })
+
+  it('re-engages safe mode immediately on a single GPU or renderer crash during a recovery probe', () => {
+    for (const kind of ['gpu', 'renderer'] as const) {
+      const root = makeTempRoot()
+      const initial = new StartupGuard(root, { appVersion: '0.6.1', now: () => 1_000 })
+      initial.beginBoot()
+      initial.prepareSafeRestart()
+
+      const safe = new StartupGuard(root, { appVersion: '0.6.1', now: () => 2_000 })
+      safe.beginBoot()
+      safe.prepareHardwareAccelerationRecovery()
+      safe.markCleanExit()
+
+      const probing = new StartupGuard(root, { appVersion: '0.6.1', now: () => 3_000 })
+      expect(probing.beginBoot().hardwareAccelerationProbe).toBe(true)
+      if (kind === 'gpu') probing.recordGpuCrash()
+      else probing.recordRendererCrash()
+
+      expect(probing.snapshot()).toMatchObject({
+        disableHardwareAcceleration: true,
+        safeModeReason: kind === 'gpu' ? 'gpu-crash' : 'renderer-crash',
+        disabledAppVersion: '0.6.1',
+      })
+      // Even if markHealthy fires after Chromium internally falls back to SwiftShader, safe mode stays armed for next launch.
+      probing.markHealthy()
+      expect(probing.snapshot().disableHardwareAcceleration).toBe(true)
+      expect(probing.hardwareAccelerationState()).toMatchObject({
+        enabled: true,
+        safeModeActive: false,
+        persistedSafeMode: true,
+        reason: kind === 'gpu' ? 'gpu-crash' : 'renderer-crash',
+        canRecover: true,
+        canRestartToRecover: false,
+      })
+    }
+  })
+
+  it('probes hardware acceleration once on SemVer upgrade for crash-triggered safe mode, preserves legacy/manual safe mode, and rejects downgrades', () => {
+    expect(isVersionUpgrade('0.6.1', '0.6.2')).toBe(true)
+    expect(isVersionUpgrade('0.6.2-beta.1', '0.6.2')).toBe(true)
+    expect(isVersionUpgrade('0.6.2', '0.6.2')).toBe(false)
+    expect(isVersionUpgrade('0.6.2', '0.6.1')).toBe(false)
+    expect(isVersionUpgrade('0.6.2', '0.6.2-beta.1')).toBe(false)
+    expect(isVersionUpgrade(undefined, '0.6.2')).toBe(false)
+    expect(isVersionUpgrade('1.0.0-01', '1.0.0')).toBe(false)
+    expect(isVersionUpgrade('1.0.0', '1.0.0+bad..meta')).toBe(false)
+    expect(isVersionUpgrade('1.0.0-9007199254740992', '1.0.0-9007199254740993')).toBe(true)
+
+    // Legacy v0.6.1 state without safeModeReason or disabledAppVersion stays in safe mode for explicit UI recovery.
+    const legacyRoot = makeTempRoot()
+    fs.writeFileSync(path.join(legacyRoot, STARTUP_STATE_FILE), JSON.stringify({
+      version: 1,
+      uncleanBoots: 0,
+      gpuCrashCount: 0,
+      rendererCrashCount: 0,
+      disableHardwareAcceleration: true,
+      lastStage: 'clean-exit',
+      updatedAt: 1_000,
+    }))
+    const legacyBoot = new StartupGuard(legacyRoot, { appVersion: '0.6.2', now: () => 2_000 })
+    expect(legacyBoot.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: true,
+      hardwareAccelerationProbe: false,
+      disableReason: 'persisted',
+    })
+
+    // Crash-triggered safe mode in 0.6.1 auto-probes once upon upgrading to 0.6.2.
+    const root = makeTempRoot()
+    const crashing = new StartupGuard(root, { appVersion: '0.6.1', now: () => 1_000 })
+    crashing.beginBoot()
+    crashing.recordGpuCrash()
+    crashing.recordGpuCrash()
+    const safeOnOld = new StartupGuard(root, { appVersion: '0.6.1', now: () => 1_500 })
+    expect(safeOnOld.beginBoot().disableHardwareAcceleration).toBe(true)
+    safeOnOld.markHealthy()
+    safeOnOld.markCleanExit()
+
+    for (const cache of GPU_SHADER_CACHES) fs.mkdirSync(path.join(root, cache), { recursive: true })
+    fs.mkdirSync(path.join(root, 'Cache'), { recursive: true })
+
+    // Upgrade to 0.6.2 triggers a single-shot auto-probe and clears only GPU shader caches.
+    const upgraded = new StartupGuard(root, { appVersion: '0.6.2', now: () => 2_000 })
+    const upgradeDecision = upgraded.beginBoot()
+    expect(upgradeDecision).toMatchObject({
+      disableHardwareAcceleration: false,
+      hardwareAccelerationProbe: true,
+      probeTrigger: 'app-upgrade',
+    })
+    expect(upgradeDecision.cachesPurged).toEqual([...GPU_SHADER_CACHES])
+    expect(fs.existsSync(path.join(root, 'Cache'))).toBe(true)
+
+    // If the upgrade probe crashes, 0.6.2 locks safe mode and does NOT keep retrying on 0.6.2 or on downgrade to 0.6.1.
+    const crashedUpgrade = new StartupGuard(root, { appVersion: '0.6.2', now: () => 3_000 })
+    expect(crashedUpgrade.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: true,
+      selfHealed: true,
+      disableReason: 'unclean-boot',
+    })
+    crashedUpgrade.markHealthy()
+    crashedUpgrade.markCleanExit()
+
+    const stableOnSameVersion = new StartupGuard(root, { appVersion: '0.6.2', now: () => 4_000 })
+    expect(stableOnSameVersion.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: true,
+      selfHealed: false,
+      hardwareAccelerationProbe: false,
+    })
+    stableOnSameVersion.markHealthy()
+    stableOnSameVersion.markCleanExit()
+
+    const downgraded = new StartupGuard(root, { appVersion: '0.6.1', now: () => 4_500 })
+    expect(downgraded.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: true,
+      hardwareAccelerationProbe: false,
+    })
+    downgraded.markHealthy()
+    downgraded.markCleanExit()
+
+    // Upgrading strictly higher to 0.6.3 retries once and succeeds after markHealthy().
+    const nextUpgrade = new StartupGuard(root, { appVersion: '0.6.3', now: () => 5_000 })
+    expect(nextUpgrade.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: false,
+      hardwareAccelerationProbe: true,
+      probeTrigger: 'app-upgrade',
+    })
+    nextUpgrade.markHealthy()
+    nextUpgrade.markCleanExit()
+    expect(new StartupGuard(root, { appVersion: '0.6.3', now: () => 6_000 }).beginBoot().disableHardwareAcceleration).toBe(false)
+
+    // Manual safe restart must NOT be silently auto-probed on upgrade.
+    const manualRoot = makeTempRoot()
+    const manual = new StartupGuard(manualRoot, { appVersion: '0.6.2', now: () => 1_000 })
+    manual.prepareSafeRestart()
+    const afterUpgradeManual = new StartupGuard(manualRoot, { appVersion: '0.6.3', now: () => 2_000 })
+    expect(afterUpgradeManual.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: true,
+      hardwareAccelerationProbe: false,
+      disableReason: 'manual-safe-restart',
+    })
+  })
+
+  it('refuses to start a recovery or upgrade probe when persisting the active probe sentinel fails', () => {
+    const root = makeTempRoot()
+    const seed = new StartupGuard(root, { appVersion: '0.6.1', now: () => 1_000 })
+    seed.beginBoot()
+    seed.prepareSafeRestart()
+    const safe = new StartupGuard(root, { appVersion: '0.6.1', now: () => 2_000 })
+    safe.beginBoot()
+    safe.prepareHardwareAccelerationRecovery()
+    safe.markCleanExit()
+
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+    })
+    try {
+      const blockedUserProbe = new StartupGuard(root, { appVersion: '0.6.1', now: () => 3_000 })
+      expect(blockedUserProbe.beginBoot()).toMatchObject({
+        disableHardwareAcceleration: true,
+        hardwareAccelerationProbe: false,
+      })
+
+      const upgradeRoot = makeTempRoot()
+      fs.writeFileSync(path.join(upgradeRoot, STARTUP_STATE_FILE), JSON.stringify({
+        version: 1,
+        uncleanBoots: 0,
+        gpuCrashCount: 0,
+        rendererCrashCount: 0,
+        disableHardwareAcceleration: true,
+        safeModeReason: 'gpu-crash',
+        disabledAppVersion: '0.6.1',
+        lastStage: 'clean-exit',
+        updatedAt: 1_000,
+      }))
+      const blockedUpgradeProbe = new StartupGuard(upgradeRoot, { appVersion: '0.6.2', now: () => 3_000 })
+      expect(blockedUpgradeProbe.beginBoot()).toMatchObject({
+        disableHardwareAcceleration: true,
+        hardwareAccelerationProbe: false,
+      })
+    } finally {
+      renameSpy.mockRestore()
+    }
+  })
+
+  it('does not fail an unrun pending probe when a --disable-gpu session crashes or interrupts', () => {
+    const root = makeTempRoot()
+    const seed = new StartupGuard(root, { appVersion: '0.6.1', now: () => 1_000 })
+    seed.prepareSafeRestart()
+    const safe = new StartupGuard(root, { appVersion: '0.6.1', now: () => 2_000 })
+    safe.beginBoot()
+    safe.prepareHardwareAccelerationRecovery()
+    safe.markCleanExit()
+
+    // Launch with --disable-gpu and encounter repeated interrupted exits + renderer crashes.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const cliRun = new StartupGuard(root, { forceDisableGpu: true, appVersion: '0.6.1', now: () => 3_000 + attempt * 100 })
+      expect(cliRun.beginBoot()).toMatchObject({
+        disableHardwareAcceleration: true,
+        hardwareAccelerationProbe: false,
+        disableReason: 'command-line',
+      })
+      cliRun.markWindowCreated()
+      cliRun.recordRendererCrash()
+      cliRun.recordRendererCrash()
+      expect(cliRun.snapshot()).toMatchObject({
+        hardwareAccelerationProbe: 'pending',
+        disableHardwareAcceleration: false,
+        uncleanBoots: 0,
+        rendererCrashCount: 0,
+      })
+    }
+
+    // Removing --disable-gpu must still execute the pending recovery probe with clean counters,
+    // even across a short-lived clean exit before markHealthy().
+    const realProbe = new StartupGuard(root, { appVersion: '0.6.1', now: () => 4_000 })
+    expect(realProbe.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: false,
+      hardwareAccelerationProbe: true,
+      probeTrigger: 'user-recovery',
+    })
+    realProbe.markCleanExit()
+    const secondProbe = new StartupGuard(root, { appVersion: '0.6.1', now: () => 5_000 })
+    expect(secondProbe.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: false,
+      hardwareAccelerationProbe: true,
+      probeTrigger: 'user-recovery',
+    })
+  })
+
+  it('preserves crash counts and stage recorded during the current boot even if markHealthy runs later', () => {
+    const root = makeTempRoot()
+    const guard = new StartupGuard(root, { appVersion: '0.6.1', now: () => 1_000 })
+    guard.beginBoot()
+    guard.markWindowCreated()
+    guard.recordGpuCrash()
+    expect(guard.snapshot().gpuCrashCount).toBe(1)
+    guard.markHealthy()
+    expect(guard.snapshot()).toMatchObject({
+      gpuCrashCount: 1,
+      lastStage: 'window-created',
+    })
+    guard.recordGpuCrash()
+    expect(guard.snapshot()).toMatchObject({
+      gpuCrashCount: 2,
+      disableHardwareAcceleration: true,
+      safeModeReason: 'gpu-crash',
+    })
+  })
+
+  it('reconciles effectiveDecoderPreferenceState with StartupGuard safe mode without falsely flagging CLI overrides', () => {
+    expect(effectiveDecoderPreferenceState(
+      { mode: 'auto', effectiveMode: 'auto', restartRequired: false, forcedByCommandLine: false },
+      true,
+    )).toEqual({
+      mode: 'auto',
+      effectiveMode: 'software',
+      restartRequired: false,
+      forcedByCommandLine: false,
+    })
+    expect(effectiveDecoderPreferenceState(
+      { mode: 'software', effectiveMode: 'auto', restartRequired: true, forcedByCommandLine: false },
+      true,
+    )).toEqual({
+      mode: 'software',
+      effectiveMode: 'software',
+      restartRequired: false,
+      forcedByCommandLine: false,
+    })
+    expect(effectiveDecoderPreferenceState(
+      { mode: 'auto', effectiveMode: 'software', restartRequired: true, forcedByCommandLine: true },
+      true,
+    )).toEqual({
+      mode: 'auto',
+      effectiveMode: 'software',
+      restartRequired: true,
+      forcedByCommandLine: true,
+    })
+    const normal = { mode: 'software' as const, effectiveMode: 'auto' as const, restartRequired: true, forcedByCommandLine: false }
+    expect(effectiveDecoderPreferenceState(normal, false)).toBe(normal)
+  })
+
+  it('does not persist forceDisableGpu overrides into startup-state.json', () => {
+    const root = makeTempRoot()
+    const forced = new StartupGuard(root, { forceDisableGpu: true, appVersion: '0.6.1', now: () => 1_000 })
+    expect(forced.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: true,
+      disableReason: 'command-line',
+    })
+    expect(forced.hardwareAccelerationState()).toMatchObject({
+      enabled: false,
+      safeModeActive: false,
+      persistedSafeMode: false,
+      forcedByCommandLine: true,
+      reason: 'command-line',
+      canRecover: false,
+      canRestartToRecover: false,
+    })
+    forced.markHealthy()
+    forced.markCleanExit()
+
+    // Removing --disable-gpu restores hardware acceleration automatically on next launch.
+    const normal = new StartupGuard(root, { appVersion: '0.6.1', now: () => 2_000 })
+    expect(normal.beginBoot().disableHardwareAcceleration).toBe(false)
+  })
+
+  it('throws and keeps in-memory state intact when recovery persistence fails', () => {
+    const root = makeTempRoot()
+    const guard = new StartupGuard(root, { appVersion: '0.6.1', now: () => 1_000 })
+    guard.prepareSafeRestart()
+    const safe = new StartupGuard(root, { appVersion: '0.6.1', now: () => 2_000 })
+    safe.beginBoot()
+    // Replace startup-state.json with a directory so atomic write/rename fails cleanly.
+    fs.rmSync(path.join(root, STARTUP_STATE_FILE))
+    fs.mkdirSync(path.join(root, STARTUP_STATE_FILE))
+
+    expect(() => safe.prepareHardwareAccelerationRecovery()).toThrow(HardwareAccelerationError)
+    expect(safe.snapshot().disableHardwareAcceleration).toBe(true)
+    expect(safe.hardwareAccelerationState().persistedSafeMode).toBe(true)
+  })
+
+  it('enforces authorization, CLI guards, idempotency, and restart serialization in HardwareAccelerationService', () => {
+    const root = makeTempRoot()
+    const seed = new StartupGuard(root, { appVersion: '0.6.1', now: () => 1_000 })
+    seed.prepareSafeRestart()
+    const guard = new StartupGuard(root, { appVersion: '0.6.1', now: () => 2_000 })
+    guard.beginBoot()
+    const scheduleRestart = vi.fn()
+    let allowRestart = true
+    const service = createHardwareAccelerationService({
+      guard,
+      isPrimary: id => id === 1,
+      canRestart: () => allowRestart,
+      scheduleRestart,
+    })
+
+    // Non-primary sender is rejected before mutating state.
+    expect(() => service.recover({ restart: false }, { senderId: 2 })).toThrowError(expect.objectContaining({ code: 'forbidden' }))
+    expect(guard.snapshot().disableHardwareAcceleration).toBe(true)
+
+    // Deferred recovery clears safe mode without restarting, and repeated non-restart calls are idempotent.
+    const deferred = service.recover({ restart: false }, { senderId: 1 })
+    expect(deferred).toMatchObject({ restarting: false, state: { recoveryPending: true, persistedSafeMode: false, canRestartToRecover: true } })
+    expect(service.recover({ restart: false }, { senderId: 1 })).toMatchObject({ restarting: false, state: { recoveryPending: true } })
+    expect(scheduleRestart).not.toHaveBeenCalled()
+
+    // Restart blocked while quitting/updating.
+    allowRestart = false
+    expect(() => service.recover({ restart: true }, { senderId: 1 })).toThrowError(expect.objectContaining({ code: 'busy' }))
+    expect(scheduleRestart).not.toHaveBeenCalled()
+
+    // Restart succeeds once and rejects re-entrant calls.
+    allowRestart = true
+    expect(service.recover({ restart: true }, { senderId: 1 })).toMatchObject({ restarting: true, state: { recoveryPending: true } })
+    expect(scheduleRestart).toHaveBeenCalledTimes(1)
+    expect(() => service.recover({ restart: true }, { senderId: 1 })).toThrowError(expect.objectContaining({ code: 'busy' }))
+
+    // CLI-forced GPU disable rejects restart recovery.
+    const cliGuard = new StartupGuard(makeTempRoot(), { forceDisableGpu: true, appVersion: '0.6.1' })
+    cliGuard.beginBoot()
+    const cliService = createHardwareAccelerationService({ guard: cliGuard, scheduleRestart: vi.fn() })
+    expect(() => cliService.recover({ restart: true })).toThrowError(expect.objectContaining({ code: 'forced-by-command-line' }))
+    expect(() => cliService.recover({ restart: false })).toThrowError(expect.objectContaining({ code: 'forced-by-command-line' }))
   })
 
   it.each([WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE, WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED])(

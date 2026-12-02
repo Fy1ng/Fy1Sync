@@ -52,6 +52,16 @@ describe('window controls preload boundary', () => {
       ['stream-syncer:invoke','sendPlatformMessage',biliInput],
     ])
   })
+
+  it('forwards hardware acceleration safe-mode status and recovery methods on the invoke channel', async () => {
+    const bridge = await loadBridge()
+    await bridge.invoke('getHardwareAccelerationState', undefined)
+    await bridge.invoke('recoverHardwareAcceleration', { restart: false })
+    expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
+      ['stream-syncer:invoke', 'getHardwareAccelerationState', undefined],
+      ['stream-syncer:invoke', 'recoverHardwareAcceleration', { restart: false }],
+    ])
+  })
   it('routes embedded login controls separately and never exposes the credential card bridge', async () => {
     const bridge = await loadBridge()
     await bridge.invoke('getEmbeddedLogin', undefined)

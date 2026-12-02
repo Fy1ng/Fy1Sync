@@ -86,6 +86,61 @@ export class ApplicationLifecycle {
   }
 }
 
+export type ProcessExitIntent =
+  | { kind: 'relaunch'; reason: 'frontend-update' | 'frontend-rollback' | 'hardware-acceleration-recovery' }
+  | { kind: 'installer'; userDataDir: string; file: string }
+
+/**
+ * Process-level arbiter ensuring update installs, frontend restarts, and hardware
+ * acceleration recovery restarts cannot overlap or leave orphaned relaunch flags.
+ */
+export class ProcessExitCoordinator {
+  private reserved = false
+  private committed: ProcessExitIntent | null = null
+  private quitting = false
+  private quitTimer: ReturnType<typeof setTimeout> | undefined
+
+  canBegin(): boolean {
+    return !this.quitting && !this.reserved && this.committed === null
+  }
+
+  /** Hold exclusive ownership while awaiting confirmation or preparing an installer. */
+  reserve(): boolean {
+    if (!this.canBegin()) return false
+    this.reserved = true
+    return true
+  }
+
+  release(): void {
+    this.reserved = false
+  }
+
+  /** Commit the single exit intent and schedule app.quit() at process scope. */
+  commit(intent: ProcessExitIntent, requestQuit: () => void, delayMs = 100): boolean {
+    if (this.quitting || this.committed !== null) return false
+    this.reserved = false
+    this.committed = intent
+    this.quitTimer = setTimeout(() => {
+      this.quitTimer = undefined
+      requestQuit()
+    }, delayMs)
+    return true
+  }
+
+  /** Consume the committed intent inside Electron's before-quit handler. */
+  beginQuit(): ProcessExitIntent | null {
+    this.quitting = true
+    this.reserved = false
+    if (this.quitTimer) {
+      clearTimeout(this.quitTimer)
+      this.quitTimer = undefined
+    }
+    const intent = this.committed
+    this.committed = null
+    return intent
+  }
+}
+
 const GENERIC_ERROR_MESSAGES = new Set(['', '操作未完成', '未提供原始错误信息', '[unavailable]', '[redacted]', '[omitted]', '[truncated]'])
 const MAX_STARTUP_REASON_LENGTH = 500
 const SANDBOX_BREAKPOINT_RE = /(?:-2147483645|0x80000003|STATUS_BREAKPOINT)/i

@@ -62,6 +62,9 @@ export class ApiClient {
     return this.request('health', undefined)
   }
 
+  getHardwareAccelerationState() { return this.request('getHardwareAccelerationState', undefined) }
+  recoverHardwareAcceleration(restart: boolean) { return this.request('recoverHardwareAcceleration', { restart }) }
+
   getDecoderPreferences() { return this.request('getDecoderPreferences', undefined) }
   getDouyinSendState(refresh = false) { return this.request('getDouyinSendState', refresh ? { refresh: true } : undefined) }
   sendDouyinMessage(input: DesktopMethods['sendDouyinMessage']['args']) { return this.request('sendDouyinMessage', input) }

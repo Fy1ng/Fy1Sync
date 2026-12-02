@@ -23,7 +23,7 @@ import { APP_URL, CONTENT_SECURITY_POLICY, PLAYER_URL, START_URL, allowsAppPermi
 import { installIpcHandlers, type IpcWindowRole } from './ipc'
 import { formatWindowTitle, getWindowState, resolveWindowMode, resolveWindowTitleTag, setWindowTitleTag, subscribeWindowState } from './windowControls'
 import { applicationMenu, mainWindowChrome } from './applicationMenu'
-import { ApplicationLifecycle, createStartupFailureReporter } from './applicationLifecycle'
+import { ApplicationLifecycle, ProcessExitCoordinator, createStartupFailureReporter } from './applicationLifecycle'
 import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 import { BufferManager } from './bufferManager'
 import { pullAdaptive, AdaptivePullError } from './adaptivePuller'
@@ -95,7 +95,15 @@ import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
 import { PeerSyncService } from './peerSyncService'
 import { launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
 import { createCrashLogger, type CrashLogger } from './crashLogger'
-import { StartupGuard, buildSafeRestartArgs, isWindowsSandboxInitCrash, purgeTransientChromiumCaches } from './startupGuard'
+import {
+  HardwareAccelerationError,
+  StartupGuard,
+  buildSafeRestartArgs,
+  createHardwareAccelerationService,
+  effectiveDecoderPreferenceState,
+  isWindowsSandboxInitCrash,
+  purgeTransientChromiumCaches,
+} from './startupGuard'
 import onlineUpdateSource from '../packaging/online-update-source.json'
 import frontendBuild from '../packaging/frontend-build.json'
 import appPackage from '../package.json'
@@ -145,10 +153,13 @@ if (primaryInstance) {
     })
   }
 }
+// Capture CLI software-video override before StartupGuard safe mode appends its own switch.
+const forcedSoftwareVideoDecode = app.commandLine.hasSwitch('disable-accelerated-video-decode')
 const startupGuard = primaryInstance
   ? new StartupGuard(app.getPath('userData'), {
     forceHardwareAcceleration: app.commandLine.hasSwitch('enable-hardware-acceleration'),
     forceDisableGpu: app.commandLine.hasSwitch('disable-gpu') || process.env.STREAM_SYNC_DISABLE_GPU === '1',
+    appVersion: appPackage.version,
   })
   : null
 let hardwareAccelerationDisabled = false
@@ -166,6 +177,9 @@ if (startupGuard) {
     arch: process.arch,
     packaged: app.isPackaged,
     disableHardwareAcceleration: bootDecision.disableHardwareAcceleration,
+    disableReason: bootDecision.disableReason,
+    hardwareAccelerationProbe: bootDecision.hardwareAccelerationProbe,
+    probeTrigger: bootDecision.probeTrigger,
     selfHealed: bootDecision.selfHealed,
     cachesPurged: bootDecision.cachesPurged,
     uncleanBoots: bootDecision.state.uncleanBoots,
@@ -176,6 +190,7 @@ if (startupGuard) {
     crashLogger.warn('boot-self-healed', undefined, {
       cachesPurged: bootDecision.cachesPurged,
       disableHardwareAcceleration: bootDecision.disableHardwareAcceleration,
+      disableReason: bootDecision.disableReason,
     })
   }
 }
@@ -186,7 +201,7 @@ if (shouldBoot) {
   const forcedDirectCompositionDisabled = app.commandLine.hasSwitch(WINDOWS_DISABLE_DIRECT_COMPOSITION_SWITCH)
   decoderPreferences = new DecoderPreferences(
     app.getPath('userData'),
-    app.commandLine.hasSwitch('disable-accelerated-video-decode'),
+    forcedSoftwareVideoDecode,
     undefined,
     forcedDirectCompositionDisabled,
   )
@@ -213,10 +228,13 @@ let activePrimaryWindow: () => BrowserWindow | null = () => null
 let openMenuWindow: (() => Promise<unknown>) | undefined
 let beginWorkspaceQuit: (() => void) | undefined
 let dispose: (() => Promise<void>) | undefined
-let confirmedInstaller: { userDataDir: string; file: string } | undefined
+const exitCoordinator = new ProcessExitCoordinator()
+let cancelHealthyBootTimer: (() => void) | undefined
+let bootCrashObserved = false
 let quitting = false
 let shutdownComplete = false
 let relaunchAfterQuit = false
+let pendingWillQuitRelaunch = false
 let fatalSessionCrash = false
 let sandboxInitCrashDetected = false
 const lifecycle = new ApplicationLifecycle({
@@ -294,6 +312,8 @@ if (shouldBoot) {
       name: details.name,
     })
     if (details.type === 'GPU' && (details.reason === 'crashed' || details.reason === 'launch-failed' || details.reason === 'oom')) {
+      bootCrashObserved = true
+      cancelHealthyBootTimer?.()
       startupGuard?.recordGpuCrash()
     }
   })
@@ -1008,7 +1028,6 @@ async function start(): Promise<void> {
     owner.webContents.send('stream-syncer:features', { topic: 'startup-update', data: state })
   }
   let frontendBootTimer: ReturnType<typeof setTimeout> | undefined
-  let lifecycleTimer: ReturnType<typeof setTimeout> | undefined
   const confirmUpdate = async (title: string, detail: string) => {
     const owner = resolveOwnerWindow(senderContext.getStore())
     if (!owner || owner.isDestroyed()) return false
@@ -1016,35 +1035,42 @@ async function start(): Promise<void> {
       buttons: ['继续', '取消'], defaultId: 1, cancelId: 1, noLink: true })
     return result.response === 0
   }
-  const restartForFrontend = () => {
-    app.relaunch()
-    lifecycleTimer = setTimeout(() => app.quit(), 100)
-  }
   features.register(createOnlineUpdateHandlers({ service: onlineUpdates,
     isPrimary: id => workspace.isPrimarySender(id),
     apply: async kind => {
-      if (kind === 'frontend') {
-        if (!await confirmUpdate('应用界面更新并重启', '将结束播放并重启。新界面启动失败时会自动回退，本机数据保留。')) return false
-        if (onlineUpdates.state().frontend.phase !== 'ready') return false
-        restartForFrontend()
-      } else {
-        if (!await confirmUpdate('安装完整应用更新', '将结束播放、退出应用并打开安装向导。是否继续？')) return false
-        confirmedInstaller = { userDataDir, file: await onlineUpdates.installerPath() }
-        lifecycleTimer = setTimeout(() => app.quit(), 100)
+      if (!exitCoordinator.reserve()) return false
+      let committed = false
+      try {
+        if (kind === 'frontend') {
+          if (!await confirmUpdate('应用界面更新并重启', '将结束播放并重启。新界面启动失败时会自动回退，本机数据保留。')) return false
+          if (onlineUpdates.state().frontend.phase !== 'ready') return false
+          committed = exitCoordinator.commit({ kind: 'relaunch', reason: 'frontend-update' }, () => app.quit())
+        } else {
+          if (!await confirmUpdate('安装完整应用更新', '将结束播放、退出应用并打开安装向导。是否继续？')) return false
+          const file = await onlineUpdates.installerPath()
+          committed = exitCoordinator.commit({ kind: 'installer', userDataDir, file }, () => app.quit())
+        }
+        return committed
+      } finally {
+        if (!committed) exitCoordinator.release()
       }
-      return true
     },
     rollback: async () => {
-      if (!await confirmUpdate('回退界面并重启', '将结束播放并重启，取消待应用更新并恢复上一版可用界面。本机数据保留。')) return false
-      frontendUpdates.rollbackForRestart()
-      restartForFrontend()
-      return true
+      if (!exitCoordinator.reserve()) return false
+      let committed = false
+      try {
+        if (!await confirmUpdate('回退界面并重启', '将结束播放并重启，取消待应用更新并恢复上一版可用界面。本机数据保留。')) return false
+        frontendUpdates.rollbackForRestart()
+        committed = exitCoordinator.commit({ kind: 'relaunch', reason: 'frontend-rollback' }, () => app.quit())
+        return committed
+      } finally {
+        if (!committed) exitCoordinator.release()
+      }
     },
     healthy: bridgeVersion => {
       const accepted = frontendUpdates.confirmHealthy(bridgeVersion)
       if (accepted) {
         if (frontendBootTimer) { clearTimeout(frontendBootTimer); frontendBootTimer = undefined }
-        startupGuard?.markHealthy()
       }
       publishOnlineUpdate()
       return accepted
@@ -1067,9 +1093,34 @@ async function start(): Promise<void> {
       platformRooms?.sourceChanged(state.role)
     }
   })
+  const hardwareAcceleration = startupGuard
+    ? createHardwareAccelerationService({
+      guard: startupGuard,
+      isPrimary: id => workspace.isPrimarySender(id),
+      canRestart: () => !quitting && exitCoordinator.canBegin(),
+      scheduleRestart: () => {
+        if (!exitCoordinator.commit({ kind: 'relaunch', reason: 'hardware-acceleration-recovery' }, () => app.quit())) {
+          throw new HardwareAccelerationError('busy', '应用正在退出或重启，请稍候')
+        }
+      },
+      onRecovered: ({ restart, state }) => {
+        crashLogger.info('hardware-acceleration-recovery-requested', {
+          restart,
+          recoveryPending: state.recoveryPending,
+          forcedByCommandLine: state.forcedByCommandLine,
+        })
+      },
+    })
+    : undefined
+  const startupHwDisabled = startupGuard ? !startupGuard.hardwareAccelerationState().enabled : false
+  const effectiveDecoderPreferences = {
+    get: () => effectiveDecoderPreferenceState(decoderPreferences.get(), startupHwDisabled),
+    set: async (mode: Parameters<DecoderPreferences['set']>[0]) =>
+      effectiveDecoderPreferenceState(await decoderPreferences.set(mode), startupHwDisabled),
+  }
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
-    registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks, douyuRenewal,
+    registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks, douyuRenewal,
     features, douyinMessages, bilibiliMessages,
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
@@ -1273,18 +1324,21 @@ async function start(): Promise<void> {
       console.error(`Renderer exited (${role}): ${details.reason}, exitCode ${details.exitCode}`)
       const sandboxCrash = isWindowsSandboxInitCrash({ platform: process.platform, reason: details.reason, exitCode: details.exitCode })
       crashLogger.error('render-process-gone', undefined, { role, reason: details.reason, exitCode: details.exitCode, bootCompleted, sandboxCrash })
-      if (quitting) return
       if (details.reason === 'clean-exit' || details.reason === 'killed') {
-        if (!windowClosing) {
+        if (!quitting && !windowClosing) {
           if (!isStart) void workspace.resetPlayerPlayback()
           if (!created.isDestroyed()) created.close()
         }
         return
       }
-      const playbackCleanup = !isStart ? workspace.resetPlayerPlayback() : Promise.resolve()
+      bootCrashObserved = true
+      cancelHealthyBootTimer?.()
       if (healthyBootTimer) { clearTimeout(healthyBootTimer); healthyBootTimer = undefined }
       if (sandboxCrash) sandboxInitCrashDetected = true
+      // Record abnormal renderer crashes even during shutdown so an active probe cannot skip fallback.
       startupGuard?.recordRendererCrash()
+      if (quitting) return
+      const playbackCleanup = !isStart ? workspace.resetPlayerPlayback() : Promise.resolve()
       if (!bootCompleted) {
         if (sandboxCrash && frontendUpdates.snapshot().phase !== 'trial') {
           if (!created.isDestroyed()) created.hide()
@@ -1556,8 +1610,8 @@ async function start(): Promise<void> {
   let cleanup: Promise<void> | undefined
   dispose = () => cleanup ??= (async () => {
     if (frontendBootTimer) clearTimeout(frontendBootTimer)
-    if (healthyBootTimer) clearTimeout(healthyBootTimer)
-    if (lifecycleTimer) clearTimeout(lifecycleTimer)
+    if (healthyBootTimer) { clearTimeout(healthyBootTimer); healthyBootTimer = undefined }
+    cancelHealthyBootTimer = undefined
     activePrimaryWindow = () => null
     openMenuWindow = undefined
     beginWorkspaceQuit = undefined
@@ -1613,15 +1667,25 @@ async function start(): Promise<void> {
   await workspace.openInitial()
   if (fatalSessionCrash) return
   bootCompleted = true
-  healthyBootTimer = setTimeout(() => {
-    healthyBootTimer = undefined
-    startupGuard?.markHealthy()
-    crashLogger.info('boot-healthy')
-    if (trustedOnlineUpdateSource && !e2e && !offlineE2e) {
-      void checkStartupUpdate().catch(error => crashLogger.warn('startup-update-prompt-failed', error))
+  if (!bootCrashObserved) {
+    cancelHealthyBootTimer = () => {
+      if (healthyBootTimer) {
+        clearTimeout(healthyBootTimer)
+        healthyBootTimer = undefined
+      }
     }
-  }, 3_000)
-  healthyBootTimer.unref?.()
+    healthyBootTimer = setTimeout(() => {
+      healthyBootTimer = undefined
+      cancelHealthyBootTimer = undefined
+      if (bootCrashObserved) return
+      startupGuard?.markHealthy()
+      crashLogger.info('boot-healthy')
+      if (trustedOnlineUpdateSource && !e2e && !offlineE2e) {
+        void checkStartupUpdate().catch(error => crashLogger.warn('startup-update-prompt-failed', error))
+      }
+    }, 3_000)
+    healthyBootTimer.unref?.()
+  }
 }
 if (shouldBoot) {
   void app.whenReady().then(() => {
@@ -1631,6 +1695,11 @@ if (shouldBoot) {
     showMainWindow()
   }).catch(reportStartupFailure)
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
+  app.on('will-quit', () => {
+    if (!pendingWillQuitRelaunch) return
+    pendingWillQuitRelaunch = false
+    app.relaunch()
+  })
   app.on('before-quit', (event) => {
     if (shutdownComplete) return
     if (quitting) { event.preventDefault(); return }
@@ -1639,18 +1708,19 @@ if (shouldBoot) {
     beginWorkspaceQuit?.()
     // NSIS may close a running application after a short grace period. Finish all data and
     // media cleanup first; never let an installer race the asynchronous normal shutdown.
-    const installer = confirmedInstaller
-    confirmedInstaller = undefined
+    const intent = exitCoordinator.beginQuit()
     void (async () => {
       await lifecycle.quit()
       if (!fatalSessionCrash) startupGuard?.markCleanExit()
-      if (installer) await launchApplicationInstaller(installer.userDataDir, installer.file)
-      else if (relaunchAfterQuit) app.relaunch()
+      if (intent?.kind === 'installer') await launchApplicationInstaller(intent.userDataDir, intent.file)
+      else if (intent?.kind === 'relaunch' || relaunchAfterQuit) pendingWillQuitRelaunch = true
     })().catch((error) => {
       crashLogger.error('before-quit-error', error)
-      if (installer) {
+      if (intent?.kind === 'installer') {
         dialog.showErrorBox('完整应用更新未启动', '安装向导启动失败，未安装更新。应用将重新启动，请稍后重试。')
-        app.relaunch()
+        pendingWillQuitRelaunch = true
+      } else if (intent?.kind === 'relaunch' || relaunchAfterQuit) {
+        pendingWillQuitRelaunch = true
       }
     }).finally(() => { shutdownComplete = true; app.quit() })
   })

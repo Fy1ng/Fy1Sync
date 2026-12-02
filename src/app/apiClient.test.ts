@@ -92,6 +92,29 @@ describe('ApiClient IPC arguments', () => {
     expect(bridge.invoke).toHaveBeenLastCalledWith('setDecoderPreferences', { mode: 'auto', directComposition: 'disabled' })
   })
 
+  it('forwards hardware acceleration state and recovery requests over the narrow bridge', async () => {
+    const hwState = {
+      enabled: false,
+      safeModeActive: true,
+      persistedSafeMode: true,
+      reason: 'gpu-crash' as const,
+      forcedByCommandLine: false,
+      recoveryPending: false,
+      probing: false,
+      probeTrigger: null,
+      canRecover: true,
+      canRestartToRecover: true,
+    }
+    const bridge = bridgeWith({ ok: true, value: hwState })
+    const client = new ApiClient({ bridge })
+    expect(await client.getHardwareAccelerationState()).toEqual({ ok: true, value: hwState })
+    expect(bridge.invoke).toHaveBeenLastCalledWith('getHardwareAccelerationState', undefined)
+    const recoveryResult = { state: { ...hwState, persistedSafeMode: false, recoveryPending: true }, restarting: true }
+    vi.mocked(bridge.invoke).mockResolvedValueOnce({ ok: true, value: recoveryResult })
+    expect(await client.recoverHardwareAcceleration(true)).toEqual({ ok: true, value: recoveryResult })
+    expect(bridge.invoke).toHaveBeenLastCalledWith('recoverHardwareAcceleration', { restart: true })
+  })
+
   it('registers a remote URL through main and preserves a platform refusal', async () => {
     const refusal = { ok: false, failure: { code: 'offline', message: '未开播' } }
     const bridge = bridgeWith({ ok: true, value: refusal })

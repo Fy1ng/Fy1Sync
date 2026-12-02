@@ -4398,6 +4398,16 @@ body,
   border-radius: var(--r-sm);
 }
 
+.studio .safe-mode-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--drift) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--drift) 36%, transparent);
+  border-radius: var(--r-sm);
+}
+
 .studio .tool-update-card {
   display: flex;
   flex-direction: column;

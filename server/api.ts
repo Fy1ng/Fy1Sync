@@ -40,6 +40,7 @@ import type { DouyinMessageSender } from './douyin/messageSender'
 import { douyinMessageRoom, douyinMessageText } from '../src/core/douyinMessage'
 import type { BilibiliMessageSender } from './bilibili/messageSender'
 import { bilibiliEmoteUnique, bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../src/core/bilibiliMessage'
+import { HardwareAccelerationError, type HardwareAccelerationService } from '../electron/startupGuard'
 
 export interface AcquisitionService {
   resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions): Promise<ResolveResult>
@@ -61,6 +62,7 @@ export type DesktopServiceDeps = {
   resolveHuyaRoom?: (input: string) => Promise<HuyaDanmakuRoom>
   acquisition?: AcquisitionService
   decoderPreferences?: DecoderPreferencesService
+  hardwareAcceleration?: HardwareAccelerationService
   networkPreferences?: NetworkPreferencesService
   tools?: ToolsService
   diagnostics?: AcquisitionDiagnosticsService
@@ -492,6 +494,20 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
           case 'health': {
             if (args !== undefined) return fail('invalid-arguments', '此接口不接受参数')
             return { ok: true, value: { ok: true, version: appPackage.version, proxyEnabled: deps.proxy.enabled, danmakuRooms: relay.roomCount } }
+          }
+          case 'getHardwareAccelerationState': {
+            if (args !== undefined) return fail('invalid-arguments', '此接口不接受参数')
+            if (!deps.hardwareAcceleration) return fail('not-available', '硬件加速状态不可用')
+            return { ok: true, value: deps.hardwareAcceleration.get() }
+          }
+          case 'recoverHardwareAcceleration': {
+            if (!fields(args, ['restart']) || typeof args.restart !== 'boolean') return fail('invalid-arguments', '硬件加速恢复参数无效')
+            if (!deps.hardwareAcceleration) return fail('not-available', '硬件加速恢复功能不可用')
+            try { return { ok: true, value: await deps.hardwareAcceleration.recover({ restart: args.restart }, context) } }
+            catch (error) {
+              if (error instanceof HardwareAccelerationError) return fail(error.code, error.message)
+              return fail('settings-write-failed', '硬件加速恢复设置保存失败，请重试')
+            }
           }
           case 'resolve': {
             if (!fields(args, ['input'], ['platform', 'role', 'quality', 'preferAdaptive', 'direct'])) return fail('invalid-arguments', '媒体解析参数无效')

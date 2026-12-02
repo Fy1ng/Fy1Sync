@@ -17,6 +17,7 @@ import type { DouyuRenewalTargetPage, DouyuRenewalPlan, DouyuRenewalResult, Douy
 import type { FeatureMethods, FeatureEvent } from './featureContracts'
 import type { EmbeddedLoginMethods, EmbeddedLoginState } from './embeddedLoginContracts'
 import type { BrowserImportMethods } from './browserImportContracts'
+import type { HardwareAccelerationRecoveryResult, HardwareAccelerationState } from './startupGuard'
 
 export interface WindowState { maximized: boolean; fullscreen: boolean; focused: boolean; titleTag?: string }
 
@@ -55,6 +56,8 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   cancelYtdlpUpdate: { args: undefined; result: ToolsStatus }
   restoreYtdlp: { args: { target: 'previous' | 'bundled' }; result: ToolsStatus }
   health: { args: undefined; result: HealthInfo }
+  getHardwareAccelerationState: { args: undefined; result: HardwareAccelerationState }
+  recoverHardwareAcceleration: { args: { restart: boolean }; result: HardwareAccelerationRecoveryResult }
   getNetworkPreferences: { args: undefined; result: NetworkPreferenceState }
   setNetworkPreferences: { args: { domesticRouting: DomesticRouting; media?: MediaNetworkOptions } | { patch: NetworkPreferencePatch }; result: NetworkPreferenceState }
   getDecoderPreferences: { args: undefined; result: DecoderPreferenceState }

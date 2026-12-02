@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ApplicationLifecycle, createStartupFailureReporter, formatStartupFailureDialog } from './applicationLifecycle'
+import { ApplicationLifecycle, ProcessExitCoordinator, createStartupFailureReporter, formatStartupFailureDialog } from './applicationLifecycle'
 
 function deferred() {
   let resolve!: () => void
@@ -228,5 +228,36 @@ describe('application window lifecycle', () => {
     expect(seenDialogs).toHaveLength(1)
     expect(seenDialogs[0]).toContain('拦截记录')
     expect(exit).toHaveBeenCalledWith(1)
+  })
+
+  it('arbitrates exclusive process exit intents across updates and hardware acceleration restarts', () => {
+    vi.useFakeTimers()
+    try {
+      const coordinator = new ProcessExitCoordinator()
+      const quit = vi.fn()
+      expect(coordinator.canBegin()).toBe(true)
+
+      // Reserving blocks concurrent intents until released.
+      expect(coordinator.reserve()).toBe(true)
+      expect(coordinator.canBegin()).toBe(false)
+      expect(coordinator.reserve()).toBe(false)
+      coordinator.release()
+      expect(coordinator.canBegin()).toBe(true)
+
+      // Committing an intent schedules quit once and blocks any second commit.
+      expect(coordinator.commit({ kind: 'relaunch', reason: 'hardware-acceleration-recovery' }, quit, 100)).toBe(true)
+      expect(coordinator.canBegin()).toBe(false)
+      expect(coordinator.commit({ kind: 'installer', userDataDir: 'C:/data', file: 'setup.exe' }, quit, 100)).toBe(false)
+
+      vi.advanceTimersByTime(100)
+      expect(quit).toHaveBeenCalledTimes(1)
+
+      // beginQuit consumes the committed intent once and prevents subsequent commits.
+      expect(coordinator.beginQuit()).toEqual({ kind: 'relaunch', reason: 'hardware-acceleration-recovery' })
+      expect(coordinator.beginQuit()).toBeNull()
+      expect(coordinator.commit({ kind: 'relaunch', reason: 'frontend-update' }, quit, 100)).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
