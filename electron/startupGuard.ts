@@ -28,6 +28,8 @@ export interface StartupState {
   safeModeReason?: SafeModeReason
   /** App version in which safe mode was engaged, used for single-shot upgrade probes. */
   disabledAppVersion?: string
+  /** Last app version that actually attempted a hardware-accelerated boot. */
+  lastAppVersion?: string
   /** Single-shot probe lifecycle: 'pending' awaits next eligible launch, 'active' is running now. */
   hardwareAccelerationProbe?: HardwareAccelerationProbeState
   lastStage: StartupStage
@@ -270,6 +272,7 @@ function readState(file: string, now: number): StartupState {
     const disableHardwareAcceleration = record.disableHardwareAcceleration === true
     const safeModeReason = disableHardwareAcceleration ? normalizeSafeModeReason(record.safeModeReason) : undefined
     const disabledAppVersion = disableHardwareAcceleration ? normalizeAppVersion(record.disabledAppVersion) : undefined
+    const lastAppVersion = normalizeAppVersion(record.lastAppVersion)
     const hardwareAccelerationProbe = disableHardwareAcceleration ? undefined : normalizeProbeState(record.hardwareAccelerationProbe)
     return {
       version: 1,
@@ -279,6 +282,7 @@ function readState(file: string, now: number): StartupState {
       disableHardwareAcceleration,
       ...(safeModeReason ? { safeModeReason } : {}),
       ...(disabledAppVersion ? { disabledAppVersion } : {}),
+      ...(lastAppVersion ? { lastAppVersion } : {}),
       ...(hardwareAccelerationProbe ? { hardwareAccelerationProbe } : {}),
       lastStage: typeof record.lastStage === 'string' && STAGES.has(record.lastStage)
         ? record.lastStage as StartupStage
@@ -485,6 +489,7 @@ export class StartupGuard {
         gpuCrashCount: previous.gpuCrashCount,
         rendererCrashCount: previous.rendererCrashCount,
         disableHardwareAcceleration: false,
+        ...(previous.lastAppVersion ? { lastAppVersion: previous.lastAppVersion } : {}),
         ...(preservedProbe ? { hardwareAccelerationProbe: preservedProbe } : {}),
         lastStage: previous.lastStage === 'healthy' ? 'healthy' : 'clean-exit',
         updatedAt: timestamp,
@@ -512,7 +517,9 @@ export class StartupGuard {
       const selfHealed = !previous.disableHardwareAcceleration || interrupted || previous.gpuCrashCount > 0 || previous.rendererCrashCount > 0
       const cachesPurged = selfHealed ? purgeTransientChromiumCaches(this.root) : []
       const safeModeReason = previous.disableHardwareAcceleration ? (previous.safeModeReason ?? crashReason) : crashReason
-      const disabledAppVersion = this.appVersion ?? previous.disabledAppVersion
+      const disabledAppVersion = this.options.forceDisableGpu
+        ? (previous.disabledAppVersion ?? previous.lastAppVersion)
+        : (this.appVersion ?? previous.disabledAppVersion ?? previous.lastAppVersion)
 
       this.bootDisabled = true
       this.bootDisableReason = this.options.forceDisableGpu ? 'command-line' : safeModeReason
@@ -561,6 +568,7 @@ export class StartupGuard {
           gpuCrashCount: 0,
           rendererCrashCount: 0,
           disableHardwareAcceleration: false,
+          ...(this.appVersion ? { lastAppVersion: this.appVersion } : {}),
           hardwareAccelerationProbe: 'active',
           lastStage: 'booting',
           updatedAt: timestamp,
@@ -586,7 +594,9 @@ export class StartupGuard {
       }
 
       const safeModeReason = previous.safeModeReason ?? 'persisted'
-      const disabledAppVersion = previous.disabledAppVersion ?? this.appVersion
+      const disabledAppVersion = this.options.forceDisableGpu
+        ? previous.disabledAppVersion
+        : (previous.disabledAppVersion ?? this.appVersion)
       this.bootDisabled = true
       this.bootDisableReason = this.options.forceDisableGpu ? 'command-line' : safeModeReason
       this.bootProbing = false
@@ -681,6 +691,7 @@ export class StartupGuard {
       gpuCrashCount: previous.gpuCrashCount,
       rendererCrashCount: previous.rendererCrashCount,
       disableHardwareAcceleration: false,
+      ...(this.appVersion ? { lastAppVersion: this.appVersion } : {}),
       lastStage: 'booting',
       updatedAt: timestamp,
     }
@@ -726,6 +737,7 @@ export class StartupGuard {
       disableHardwareAcceleration,
       ...(disableHardwareAcceleration && safeModeReason ? { safeModeReason } : {}),
       ...(disableHardwareAcceleration && disabledAppVersion ? { disabledAppVersion } : {}),
+      ...((this.appVersion ?? this.state.lastAppVersion) ? { lastAppVersion: this.appVersion ?? this.state.lastAppVersion } : {}),
       ...(!disableHardwareAcceleration && this.state.hardwareAccelerationProbe ? { hardwareAccelerationProbe: this.state.hardwareAccelerationProbe } : {}),
       lastStage: this.state.lastStage,
       updatedAt: this.now(),
@@ -756,6 +768,7 @@ export class StartupGuard {
       disableHardwareAcceleration,
       ...(disableHardwareAcceleration && safeModeReason ? { safeModeReason } : {}),
       ...(disableHardwareAcceleration && disabledAppVersion ? { disabledAppVersion } : {}),
+      ...((this.appVersion ?? this.state.lastAppVersion) ? { lastAppVersion: this.appVersion ?? this.state.lastAppVersion } : {}),
       ...(!disableHardwareAcceleration && this.state.hardwareAccelerationProbe ? { hardwareAccelerationProbe: this.state.hardwareAccelerationProbe } : {}),
       lastStage: this.state.lastStage,
       updatedAt: this.now(),

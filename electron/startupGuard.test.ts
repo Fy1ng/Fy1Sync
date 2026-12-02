@@ -708,6 +708,25 @@ describe('StartupGuard and transient cache self-healing', () => {
       probeTrigger: 'app-upgrade',
     })
 
+    // Case A2: 2 interrupted boots on 0.7.3 -> first boot on 0.7.4 with --disable-gpu -> next normal boot on 0.7.4
+    // must NOT stamp disabledAppVersion='0.7.4' and MUST still trigger the 0.7.4 app-upgrade probe.
+    const rootA2 = makeTempRoot()
+    new StartupGuard(rootA2, { appVersion: '0.7.3', now: () => 1_000 }).beginBoot()
+    new StartupGuard(rootA2, { appVersion: '0.7.3', now: () => 2_000 }).beginBoot()
+    const first074Cli = new StartupGuard(rootA2, { forceDisableGpu: true, appVersion: '0.7.4', now: () => 3_000 })
+    expect(first074Cli.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: true,
+      disableReason: 'command-line',
+      state: { disableHardwareAcceleration: true, disabledAppVersion: '0.7.3', uncleanBoots: 0, lastStage: 'clean-exit' },
+    })
+    first074Cli.markCleanExit()
+    const normal074 = new StartupGuard(rootA2, { appVersion: '0.7.4', now: () => 4_000 })
+    expect(normal074.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: false,
+      hardwareAccelerationProbe: true,
+      probeTrigger: 'app-upgrade',
+    })
+
     // Case B: 1 interrupted normal boot + healthy --disable-gpu session + 1 interrupted normal boot -> enters safe mode.
     const rootB = makeTempRoot()
     const b1 = new StartupGuard(rootB, { appVersion: '0.7.3', now: () => 1_000 })

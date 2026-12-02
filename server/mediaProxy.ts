@@ -583,13 +583,7 @@ export class MediaRegistry {
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
           }
-          const sniffed = await sniffPlaylist(upstream.body)
-          if (sniffed.playlist) {
-            await sniffed.body.cancel().catch(() => {})
-            if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
-            return null
-          }
-          const bytes = await readBounded(sniffed.body, PREFETCH_MAX_SEGMENT_BYTES, chunkBytes => {
+          const bytes = await readPrefetchBody(upstream.body, PREFETCH_MAX_SEGMENT_BYTES, chunkBytes => {
             inflightHeld += chunkBytes
             this.prefetchedInflightBytes += chunkBytes
             if (this.prefetchedBytes + this.prefetchedInflightBytes > PREFETCH_MAX_TOTAL_BYTES) {
@@ -608,7 +602,7 @@ export class MediaRegistry {
               }
             }
           })
-          if (controller.signal.aborted || this.closed) {
+          if (!bytes || controller.signal.aborted || this.closed) {
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
           }
@@ -698,11 +692,59 @@ async function sniffPlaylist(body: ReadableStream<Uint8Array>): Promise<{ playli
   }) }
 }
 
+async function readPrefetchBody(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  onChunk: (byteLength: number) => void,
+  beforeAssemble: (totalBytes: number) => void,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let sample = Buffer.alloc(0)
+  let sniffDone = false
+  let total = 0
+  try {
+    for (;;) {
+      const next = await reader.read()
+      if (next.done) break
+      const value = next.value
+      if (!value.byteLength) continue
+      total += value.byteLength
+      if (total > limit) throw new RangeError('prefetch segment limit')
+      onChunk(value.byteLength)
+      if (!sniffDone) {
+        sample = Buffer.concat([sample, value.subarray(0, 512 - sample.length)])
+        const text = new TextDecoder().decode(sample).replace(/^\uFEFF/, '').trimStart()
+        if (text.startsWith('#EXTM3U')) return null
+        if (text && !'#EXTM3U'.startsWith(text) && ![0xef, 0xbb].includes(sample.at(-1)!)) sniffDone = true
+        else if (sample.length >= 512) {
+          if ('#EXTM3U'.startsWith(text)) return null
+          sniffDone = true
+        }
+      }
+      chunks.push(value)
+    }
+  } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
+  if (chunks.length === 0) return new Uint8Array(0)
+  const single = chunks.length === 1 ? chunks[0]! : undefined
+  if (single && single.byteOffset === 0 && single.byteLength === single.buffer.byteLength && single.buffer instanceof ArrayBuffer) {
+    return single as Uint8Array<ArrayBuffer>
+  }
+  beforeAssemble(total)
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  chunks.length = 0
+  return bytes
+}
+
 async function readBounded(
   body: ReadableStream<Uint8Array>,
   limit: number,
-  onChunk?: (byteLength: number) => void,
-  beforeAssemble?: (totalBytes: number) => void,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const reader = body.getReader()
   const chunks: Uint8Array[] = []
@@ -713,24 +755,12 @@ async function readBounded(
       if (next.done) break
       total += next.value.byteLength
       if (total > limit) throw new RangeError('playlist limit')
-      onChunk?.(next.value.byteLength)
       chunks.push(next.value)
     }
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
-  if (chunks.length === 0) return new Uint8Array(0)
-  const single = chunks.length === 1 ? chunks[0]! : undefined
-  if (single && single.byteOffset === 0 && single.byteLength === single.buffer.byteLength && single.buffer instanceof ArrayBuffer) {
-    return single as Uint8Array<ArrayBuffer>
-  }
-  beforeAssemble?.(total)
   const bytes = new Uint8Array(total)
   let offset = 0
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i]!
-    bytes.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  chunks.length = 0
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
   return bytes
 }
 function isRetryableUpstreamError(error: unknown): boolean {

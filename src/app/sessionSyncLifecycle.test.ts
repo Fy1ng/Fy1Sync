@@ -841,6 +841,18 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
     })
     expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(true)
     expect(session.flush().appliedRewind.official).toBe(0)
+
+    // Case 4: fixed buffer tail + 1 s wall-clock seal extrapolation with a +0.25 s seek landing within 1.5 s tolerance still succeeds.
+    await session.seekPlayback('official', -1.3)
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 197.2 })
+    session.flush()
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(1_000)
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 197.45 })
+      return false
+    })
+    expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(true)
+    expect(session.flush().appliedRewind.official).toBe(0)
   })
 
   it('preserves a retryable playbackRecovery prompt with the actual post-sync failure reason', async () => {
