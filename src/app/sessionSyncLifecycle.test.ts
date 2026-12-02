@@ -827,6 +827,20 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
     })
     expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(false)
     expect(session.flush().appliedRewind.official).toBeCloseTo(7.7, 2)
+
+    // Case 3: a newly sealed +2 s segment arriving mid-seek must not fail a seek that lands within 1.5 s live tolerance.
+    await session.setPlaying(true)
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 194.6 })
+    // Prime seal phase (~1.9 s elapsed since last seal at seekableEnd=200), then seal a +2 s segment mid-seek.
+    session.flush()
+    vi.advanceTimersByTime(1_900)
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(100)
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 196.4 })
+      return false
+    })
+    expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(true)
+    expect(session.flush().appliedRewind.official).toBe(0)
   })
 
   it('preserves a retryable playbackRecovery prompt with the actual post-sync failure reason', async () => {

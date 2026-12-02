@@ -379,5 +379,23 @@ describe('active buffer capability route', () => {
     // Normal verified read succeeds and returns exact bytes.
     const valid = await f.route.readVerifiedFile(f.directory, 'segment_0_000000000.ts', 16 * 1_048_576)
     expect(valid && new TextDecoder().decode(valid)).toBe('0123456789')
+
+    // When trustedRoot is configured, redirecting the parent `buffer` directory via a symlink/junction is rejected.
+    const userData = await mkdtemp(path.join(os.tmpdir(), 'syncer-trusted-root-'))
+    const outside = await mkdtemp(path.join(os.tmpdir(), 'syncer-buffer-escape-'))
+    try {
+      const escapedSession = path.join(outside, 'session-1')
+      const escapedOfficial = path.join(escapedSession, 'official')
+      await mkdir(escapedOfficial, { recursive: true })
+      await writeFile(path.join(escapedOfficial, 'segment_0_000000000.ts'), 'escaped')
+      await symlink(outside, path.join(userData, 'buffer'), process.platform === 'win32' ? 'junction' : 'dir')
+      const guardedSession = path.join(userData, 'buffer', 'session-1')
+      const guardedOfficial = path.join(guardedSession, 'official')
+      const guarded = new BufferRoute('session-1', guardedSession, undefined, userData)
+      expect(await guarded.readVerifiedFile(guardedOfficial, 'segment_0_000000000.ts', 16 * 1_048_576)).toBeNull()
+    } finally {
+      await rm(userData, { recursive: true, force: true })
+      await rm(outside, { recursive: true, force: true })
+    }
   })
 })

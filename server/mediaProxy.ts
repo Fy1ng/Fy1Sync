@@ -599,6 +599,14 @@ export class MediaRegistry {
                 throw new RangeError('prefetch memory budget exceeded')
               }
             }
+          }, assemblyBytes => {
+            if (this.prefetchedBytes + this.prefetchedInflightBytes + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
+              this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - assemblyBytes)
+              if (this.prefetchedBytes + this.prefetchedInflightBytes + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
+                controller.abort()
+                throw new RangeError('prefetch memory budget exceeded')
+              }
+            }
           })
           if (controller.signal.aborted || this.closed) {
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
@@ -694,6 +702,7 @@ async function readBounded(
   body: ReadableStream<Uint8Array>,
   limit: number,
   onChunk?: (byteLength: number) => void,
+  beforeAssemble?: (totalBytes: number) => void,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const reader = body.getReader()
   const chunks: Uint8Array[] = []
@@ -708,9 +717,20 @@ async function readBounded(
       chunks.push(next.value)
     }
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
+  if (chunks.length === 0) return new Uint8Array(0)
+  const single = chunks.length === 1 ? chunks[0]! : undefined
+  if (single && single.byteOffset === 0 && single.byteLength === single.buffer.byteLength && single.buffer instanceof ArrayBuffer) {
+    return single as Uint8Array<ArrayBuffer>
+  }
+  beforeAssemble?.(total)
   const bytes = new Uint8Array(total)
   let offset = 0
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  chunks.length = 0
   return bytes
 }
 function isRetryableUpstreamError(error: unknown): boolean {

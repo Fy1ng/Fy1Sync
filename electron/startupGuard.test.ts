@@ -687,14 +687,26 @@ describe('StartupGuard and transient cache self-healing', () => {
     expect(cliRun.beginBoot()).toMatchObject({
       disableHardwareAcceleration: true,
       disableReason: 'command-line',
-      state: { disableHardwareAcceleration: true, safeModeReason: 'unclean-boot', uncleanBoots: 2, gpuCrashCount: 1 },
+      state: { disableHardwareAcceleration: true, safeModeReason: 'unclean-boot', uncleanBoots: 0, gpuCrashCount: 0, lastStage: 'clean-exit' },
     })
-    // markHealthy / markCleanExit during --disable-gpu must NOT wipe prior crash evidence even when safe mode armed.
+    // Window creation, markHealthy, and markCleanExit during --disable-gpu keep clean-exit settled
+    // without falsely incrementing uncleanBoots or blocking future app-upgrade probes.
+    cliRun.markWindowCreated()
+    expect(cliRun.snapshot().lastStage).toBe('clean-exit')
     cliRun.markHealthy()
     cliRun.markCleanExit()
-    expect(cliRun.snapshot()).toMatchObject({ disableHardwareAcceleration: true, uncleanBoots: 2, gpuCrashCount: 1, lastStage: 'clean-exit' })
     const normalAfter = new StartupGuard(rootA, { appVersion: '0.7.3', now: () => 4_000 })
     expect(normalAfter.beginBoot()).toMatchObject({ disableHardwareAcceleration: true, disableReason: 'unclean-boot' })
+    normalAfter.markHealthy()
+    normalAfter.markCleanExit()
+
+    // Upgrading to 0.7.4 after --disable-gpu settled safe mode must still run the single-shot app-upgrade probe.
+    const upgraded = new StartupGuard(rootA, { appVersion: '0.7.4', now: () => 5_000 })
+    expect(upgraded.beginBoot()).toMatchObject({
+      disableHardwareAcceleration: false,
+      hardwareAccelerationProbe: true,
+      probeTrigger: 'app-upgrade',
+    })
 
     // Case B: 1 interrupted normal boot + healthy --disable-gpu session + 1 interrupted normal boot -> enters safe mode.
     const rootB = makeTempRoot()

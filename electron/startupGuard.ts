@@ -518,15 +518,16 @@ export class StartupGuard {
       this.bootDisableReason = this.options.forceDisableGpu ? 'command-line' : safeModeReason
       this.bootProbing = false
       this.bootProbeTrigger = null
+      const settleUnderCli = Boolean(this.options.forceDisableGpu)
       this.state = {
         version: 1,
-        uncleanBoots,
-        gpuCrashCount: previous.gpuCrashCount,
-        rendererCrashCount: previous.rendererCrashCount,
+        uncleanBoots: settleUnderCli ? 0 : uncleanBoots,
+        gpuCrashCount: settleUnderCli ? 0 : previous.gpuCrashCount,
+        rendererCrashCount: settleUnderCli ? 0 : previous.rendererCrashCount,
         disableHardwareAcceleration: true,
         safeModeReason,
         ...(disabledAppVersion ? { disabledAppVersion } : {}),
-        lastStage: this.options.forceDisableGpu ? 'clean-exit' : 'booting',
+        lastStage: settleUnderCli ? 'clean-exit' : 'booting',
         updatedAt: timestamp,
       }
       writeState(this.root, this.file, this.state)
@@ -590,15 +591,16 @@ export class StartupGuard {
       this.bootDisableReason = this.options.forceDisableGpu ? 'command-line' : safeModeReason
       this.bootProbing = false
       this.bootProbeTrigger = null
+      const settleUnderCli = Boolean(this.options.forceDisableGpu)
       this.state = {
         version: 1,
-        uncleanBoots,
-        gpuCrashCount: previous.gpuCrashCount,
-        rendererCrashCount: previous.rendererCrashCount,
+        uncleanBoots: settleUnderCli ? 0 : uncleanBoots,
+        gpuCrashCount: settleUnderCli ? 0 : previous.gpuCrashCount,
+        rendererCrashCount: settleUnderCli ? 0 : previous.rendererCrashCount,
         disableHardwareAcceleration: true,
         safeModeReason,
         ...(disabledAppVersion ? { disabledAppVersion } : {}),
-        lastStage: this.options.forceDisableGpu ? 'clean-exit' : 'booting',
+        lastStage: settleUnderCli ? 'clean-exit' : 'booting',
         updatedAt: timestamp,
       }
       writeState(this.root, this.file, this.state)
@@ -696,7 +698,7 @@ export class StartupGuard {
   }
 
   markWindowCreated(): void {
-    if (this.options.forceDisableGpu && !this.state.disableHardwareAcceleration) return
+    if (this.options.forceDisableGpu) return
     if (this.state.lastStage === 'healthy') return
     this.state = { ...this.state, lastStage: 'window-created', updatedAt: this.now() }
     writeState(this.root, this.file, this.state)

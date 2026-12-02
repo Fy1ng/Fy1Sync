@@ -2529,10 +2529,7 @@ export class Session {
         const afterSnap = this.engine.snapshot(entry.role)
         const after = afterSnap?.currentTime ?? entry.from
         const liveAfterTarget = this.roleLiveTarget(entry.role) ?? entry.target
-        const afterEnd = afterSnap?.ready && afterSnap.timebase.kind === 'live' && Number.isFinite(afterSnap.timebase.seekableEnd)
-          ? afterSnap.timebase.seekableEnd : null
-        const targetAdvance = entry.beforeEnd !== null && afterEnd !== null
-          ? Math.max(0, afterEnd - entry.beforeEnd) : 0
+        const targetAdvance = Math.max(0, liveAfterTarget - entry.target)
         const remainingGap = Math.max(0, liveAfterTarget - after)
         const ok = reached || (after - entry.from - targetAdvance > 0.05 && remainingGap <= LIVE_EDGE_TOLERANCE_SECONDS)
         settled.set(entry.role, { from: entry.from, target: entry.target, beforeEnd: entry.beforeEnd, ok })
@@ -3035,8 +3032,11 @@ export class Session {
               : matchFailure?.reason === 'offset-out-of-range' ? 'offset-out-of-range'
                 : matchFailure?.reason === 'no-match' ? 'no-match'
                   : 'align-failed'
+          const bufferLimitOffset = failure?.kind === 'buffer-limit'
+            ? (failure.targetOffsetSeconds ?? result.estimate?.totalOffsetSeconds)
+            : undefined
           const gapSeconds = reason === 'buffer-limit'
-            ? (result.estimate ? Math.abs(result.estimate.totalOffsetSeconds) : null)
+            ? (bufferLimitOffset !== undefined && Number.isFinite(bufferLimitOffset) ? Math.abs(bufferLimitOffset) : null)
             : reason === 'offset-out-of-range'
               ? (matchFailure?.measuredOffsetSeconds !== undefined && Number.isFinite(matchFailure.measuredOffsetSeconds)
                   ? Math.abs(matchFailure.measuredOffsetSeconds) : null)

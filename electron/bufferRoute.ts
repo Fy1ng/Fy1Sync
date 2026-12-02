@@ -33,6 +33,7 @@ export class BufferRoute {
     private readonly sessionId: string,
     private readonly sessionRoot: string,
     private readonly fsOps: BufferRouteFs = defaultFs,
+    private readonly trustedRoot?: string,
   ) {
     if (!TOKEN.test(sessionId)) throw new Error('invalid buffer session')
   }
@@ -87,22 +88,48 @@ export class BufferRoute {
   clear(): void { this.roles.clear() }
 
   /**
-   * Verify `sessionRoot` and every directory segment up to `directory` sequentially (non-symlink,
-   * canonical parent match, strict containment) so parallel lstat/realpath races cannot slip through.
+   * Verify `trustedRoot` (when supplied), `sessionRoot`, and every directory segment up to
+   * `directory` sequentially (non-symlink, canonical parent match, strict containment) so
+   * neither parent-directory redirection (`<userDataDir>/buffer`) nor parallel lstat/realpath
+   * races can slip through.
    */
   async verifyDirectory(directory: string): Promise<{ sessionRoot: string; directory: string } | null> {
     const resolvedSession = path.resolve(this.sessionRoot)
     const resolvedDir = path.resolve(directory)
     if (!inside(resolvedSession, resolvedDir)) return null
     try {
-      const parentReal = await this.fsOps.realpath(path.dirname(resolvedSession))
-      const sessionInfo = await this.fsOps.lstat(resolvedSession)
-      if (!sessionInfo.isDirectory() || sessionInfo.isSymbolicLink()) return null
-      const sessionReal = await this.fsOps.realpath(resolvedSession)
-      if (path.relative(path.join(parentReal, path.basename(resolvedSession)), sessionReal) !== '') return null
+      let current: string
+      let sessionReal: string
+      if (this.trustedRoot) {
+        const resolvedTrust = path.resolve(this.trustedRoot)
+        if (!inside(resolvedTrust, resolvedSession)) return null
+        const trustParent = await this.fsOps.realpath(path.dirname(resolvedTrust))
+        const trustInfo = await this.fsOps.lstat(resolvedTrust)
+        if (!trustInfo.isDirectory() || trustInfo.isSymbolicLink()) return null
+        const trustReal = await this.fsOps.realpath(resolvedTrust)
+        if (path.relative(path.join(trustParent, path.basename(resolvedTrust)), trustReal) !== '') return null
+        const sessionRel = path.relative(resolvedTrust, resolvedSession)
+        if (!sessionRel || sessionRel.startsWith('..') || path.isAbsolute(sessionRel)) return null
+        current = trustReal
+        for (const part of sessionRel.split(path.sep)) {
+          const next = path.join(current, part)
+          const partInfo = await this.fsOps.lstat(next)
+          if (!partInfo.isDirectory() || partInfo.isSymbolicLink()) return null
+          const realNext = await this.fsOps.realpath(next)
+          if (path.relative(path.join(current, part), realNext) !== '' || !inside(current, realNext)) return null
+          current = realNext
+        }
+        sessionReal = current
+      } else {
+        const parentReal = await this.fsOps.realpath(path.dirname(resolvedSession))
+        const sessionInfo = await this.fsOps.lstat(resolvedSession)
+        if (!sessionInfo.isDirectory() || sessionInfo.isSymbolicLink()) return null
+        sessionReal = await this.fsOps.realpath(resolvedSession)
+        if (path.relative(path.join(parentReal, path.basename(resolvedSession)), sessionReal) !== '') return null
+        current = sessionReal
+      }
       const rel = path.relative(resolvedSession, resolvedDir)
       if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
-      let current = sessionReal
       for (const part of rel.split(path.sep)) {
         const next = path.join(current, part)
         const partInfo = await this.fsOps.lstat(next)

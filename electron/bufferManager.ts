@@ -200,7 +200,7 @@ export class BufferManager {
 
   constructor(private readonly options: BufferManagerOptions) {
     this.sessionRoot = path.resolve(options.userDataDir, 'buffer', this.sessionId)
-    this.route = new BufferRoute(this.sessionId, this.sessionRoot)
+    this.route = new BufferRoute(this.sessionId, this.sessionRoot, undefined, path.resolve(options.userDataDir))
     this.clock = options.clock ?? defaultClock
     this.retention = positive(options.retainSeconds ?? 180)
     this.ready = positive(options.readySeconds ?? 4)
