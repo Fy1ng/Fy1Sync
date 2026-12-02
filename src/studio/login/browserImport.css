@@ -21,6 +21,7 @@
 .studio .browser-import-account-text b { font-size: 13px; }
 .studio .browser-import-account-text span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .studio .browser-import-account-text small { color: var(--ash); line-height: 1.5; }
+.studio .browser-import-account-text small.note-warn { color: var(--drift); }
 .studio .browser-import-account-state { flex-shrink: 0; font-size: 11px; color: var(--ash); }
 .studio .browser-import-target { max-width: 100%; }
 .studio .browser-import-results { display: flex; flex-direction: column; gap: 8px; font-size: 12px; line-height: 1.6; }

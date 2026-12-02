@@ -1094,4 +1094,36 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(await region.findByRole('alert')).toHaveTextContent('硬件加速恢复设置保存失败，请重试')
     expect(region.getByRole('button', { name: '恢复硬件加速（重启后生效）' })).toBeEnabled()
   })
+
+  it('distinguishes YouTube official standalone login from browser-import login and warns on browser-import', async () => {
+    const base = { douyu: anonymous, bilibili: anonymous, huya: anonymous, douyin: anonymous, twitch: anonymous }
+    const statusSpy = vi.spyOn(apiClient, 'loginStatus').mockResolvedValue({
+      ok: true,
+      value: {
+        ...base,
+        youtube: { ...anonymous, loggedIn: true, loginSource: 'browser-import', nickname: '导入频道', cookieCount: 3, authKeysPresent: ['LOGIN_INFO', 'SAPISID'] },
+      },
+    })
+    const view = mount()
+    section('账号')
+    platform('YouTube')
+    expect(await screen.findByText('（浏览器导入，易失效）')).toBeInTheDocument()
+    expect(screen.getByText(/当前登录态来自浏览器导入.*建议点击「重新登录」改用独立窗口登录/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重新登录' })).toBeEnabled()
+    view.unmount()
+    forgetAll()
+
+    statusSpy.mockResolvedValue({
+      ok: true,
+      value: {
+        ...base,
+        youtube: { ...anonymous, loggedIn: true, loginSource: 'official', cookieCount: 3, authKeysPresent: ['LOGIN_INFO', 'SAPISID'] },
+      },
+    })
+    mount()
+    section('账号')
+    platform('YouTube')
+    expect(await screen.findByText('（独立窗口登录）')).toBeInTheDocument()
+    expect(screen.queryByText(/当前登录态来自浏览器导入/)).toBeNull()
+  })
 })

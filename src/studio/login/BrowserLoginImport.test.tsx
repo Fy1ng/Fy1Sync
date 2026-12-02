@@ -15,6 +15,10 @@ const profile = { id: 'e'.repeat(32), browser: 'edge' as const, browserName: 'Mi
 const chromeProfile = { id: 'c'.repeat(32), browser: 'chrome' as const, browserName: 'Google Chrome', name: '工作', isDefault: true }
 const accounts: BrowserImportPreview['accounts'] = [
   { id: 'd'.repeat(32), platform: 'douyu', state: 'ready', username: '测试斗鱼账号', cookieCount: 2 },
+  { id: 'b'.repeat(32), platform: 'bilibili', state: 'ready', username: '测试哔哩哔哩账号', cookieCount: 2 },
+]
+const batchWithYoutube: BrowserImportPreview['accounts'] = [
+  { id: 'd'.repeat(32), platform: 'douyu', state: 'ready', username: '测试斗鱼账号', cookieCount: 2 },
   { id: 'y'.repeat(32), platform: 'youtube', state: 'ready', username: '测试 YouTube 账号', cookieCount: 2 },
 ]
 let finish!: (value: ApiResult<{ outcomes: BrowserImportOutcome[] }>) => void
@@ -57,7 +61,7 @@ describe('browser import cancellation results', () => {
     expect(screen.getByText('正在停止剩余导入，已导入的账号会保留')).toBeInTheDocument()
     await act(async () => finish({ ok: true, value: { outcomes: [
       { platform: 'douyu', imported: true, message: '登录态已导入.' },
-      { platform: 'youtube', imported: false, message: '已取消，未导入' },
+      { platform: 'bilibili', imported: false, message: '已取消，未导入' },
     ] } }))
     expect(dialog).toBeInTheDocument()
     expect(screen.getByText('登录态已导入.', { exact: false })).toBeInTheDocument()
@@ -216,7 +220,7 @@ describe('browser close confirmation in import dialog', () => {
   })
 })
 
-describe('official YouTube login protection in browser import', () => {
+describe('YouTube browser import protection', () => {
   const signedOut = { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false }
   const makeStatus = (youtube: Partial<LoginStatus['youtube']>): LoginStatus => ({
     youtube: { ...signedOut, ...youtube },
@@ -228,6 +232,10 @@ describe('official YouTube login protection in browser import', () => {
   })
 
   it('leaves YouTube unchecked by default when an official login exists and requires secondary confirmation on check', async () => {
+    vi.mocked(apiClient.previewBrowserLogins).mockImplementation(async args => ({
+      ok: true,
+      value: { id: args.requestId, profile, expiresAt: Date.now() + 300000, accounts: batchWithYoutube },
+    }))
     vi.mocked(apiClient.loginStatus).mockResolvedValue({
       ok: true,
       value: makeStatus({ loggedIn: true, loginSource: 'official', cookieCount: 4, authKeysPresent: ['LOGIN_INFO', 'SAPISID'] }),
@@ -242,14 +250,14 @@ describe('official YouTube login protection in browser import', () => {
     const youtubeBox = within(dialog).getByRole('checkbox', { name: '导入YouTube' })
     expect(douyuBox).toBeChecked()
     expect(youtubeBox).not.toBeChecked()
-    expect(within(dialog).getByText('已有官方登录态，不建议使用浏览器导入')).toBeInTheDocument()
+    expect(within(dialog).getByText('已有独立窗口登录态，不建议使用浏览器导入')).toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: '导入所选账号（1）' })).toBeEnabled()
 
     // Clicking YouTube opens secondary confirmation without checking it yet.
     fireEvent.click(youtubeBox)
     expect(youtubeBox).not.toBeChecked()
     const confirmBox = within(dialog).getByRole('alertdialog', { name: '确认勾选 YouTube 浏览器导入' })
-    expect(confirmBox).toHaveTextContent('检测到已有官方登录态，不建议使用浏览器导入')
+    expect(confirmBox).toHaveTextContent('检测到已有独立窗口登录态，不建议使用浏览器导入覆盖')
     expect(within(confirmBox).getByRole('button', { name: '暂不勾选' })).toHaveFocus()
 
     // Escape dismisses only the secondary confirmation and keeps YouTube unchecked.
@@ -273,15 +281,45 @@ describe('official YouTube login protection in browser import', () => {
     expect(within(dialog).getByRole('button', { name: '导入所选账号（2）' })).toBeEnabled()
   })
 
-  it('protects single-platform YouTube import when official login is active, while keeping browser-import sessions checked by default', async () => {
+  it.each([
+    { label: 'signed-out', youtube: {} },
+    { label: 'browser-import', youtube: { loggedIn: true, loginSource: 'browser-import' as const, cookieCount: 4, authKeysPresent: ['LOGIN_INFO', 'SAPISID'] } },
+  ])('leaves YouTube unchecked by default with warning and confirmation in batch import when $label', async ({ youtube }) => {
     vi.mocked(apiClient.previewBrowserLogins).mockImplementation(async args => ({
       ok: true,
-      value: { id: args.requestId, profile, expiresAt: Date.now() + 300000, accounts: [accounts[1]!] },
+      value: { id: args.requestId, profile, expiresAt: Date.now() + 300000, accounts: batchWithYoutube },
     }))
-    vi.mocked(apiClient.loginStatus).mockResolvedValueOnce({
+    vi.mocked(apiClient.loginStatus).mockResolvedValue({
       ok: true,
-      value: makeStatus({ loggedIn: true, loginSource: 'official', cookieCount: 4, authKeysPresent: ['LOGIN_INFO', 'SAPISID'] }),
-    }).mockResolvedValueOnce({
+      value: makeStatus(youtube),
+    })
+    render(<BrowserLoginImportProvider><BrowserImportButton batch /></BrowserLoginImportProvider>)
+    fireEvent.click(screen.getByRole('button', { name: '批量导入账号' }))
+    const dialog = await screen.findByRole('dialog', { name: '批量导入账号' })
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: '识别账号' })).toBeEnabled())
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '识别账号' }))
+    const douyuBox = await within(dialog).findByRole('checkbox', { name: '导入斗鱼' })
+    const youtubeBox = within(dialog).getByRole('checkbox', { name: '导入YouTube' })
+    expect(douyuBox).toBeChecked()
+    expect(youtubeBox).not.toBeChecked()
+    expect(within(dialog).getByText('日常浏览器会轮换凭据，导入后易失效，建议使用独立窗口登录')).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: '导入所选账号（1）' })).toBeEnabled()
+
+    fireEvent.click(youtubeBox)
+    const confirmBox = within(dialog).getByRole('alertdialog', { name: '确认勾选 YouTube 浏览器导入' })
+    expect(confirmBox).toHaveTextContent('不建议从日常浏览器导入 YouTube')
+    fireEvent.click(within(confirmBox).getByRole('button', { name: '确认勾选' }))
+    expect(youtubeBox).toBeChecked()
+    expect(within(dialog).getByRole('button', { name: '导入所选账号（2）' })).toBeEnabled()
+  })
+
+  it('shows upfront risk warning and requires explicit confirmation for single-platform YouTube import in all login states', async () => {
+    vi.mocked(apiClient.previewBrowserLogins).mockImplementation(async args => ({
+      ok: true,
+      value: { id: args.requestId, profile, expiresAt: Date.now() + 300000, accounts: [batchWithYoutube[1]!] },
+    }))
+    vi.mocked(apiClient.loginStatus).mockResolvedValue({
       ok: true,
       value: makeStatus({ loggedIn: true, loginSource: 'official', cookieCount: 4, authKeysPresent: ['LOGIN_INFO', 'SAPISID'] }),
     })
@@ -289,6 +327,7 @@ describe('official YouTube login protection in browser import', () => {
     const { unmount } = render(<BrowserLoginImportProvider><BrowserImportButton platform="youtube" /></BrowserLoginImportProvider>)
     fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
     const dialog = await screen.findByRole('dialog', { name: '从浏览器导入 YouTube 账号' })
+    expect(await within(dialog).findByText(/当前已有独立窗口登录态，不建议使用浏览器导入覆盖/)).toBeInTheDocument()
     await waitFor(() => expect(within(dialog).getByRole('button', { name: '识别账号' })).toBeEnabled())
     fireEvent.click(within(dialog).getByRole('button', { name: '识别账号' }))
 
@@ -304,7 +343,7 @@ describe('official YouTube login protection in browser import', () => {
     unmount()
     forgetAll()
 
-    // When existing YouTube login came from browser-import, default selection stays checked without confirmation.
+    // Even without an official login (e.g. signed out or browser-import), single-platform YouTube import warns upfront and stays unchecked until confirmed.
     vi.mocked(apiClient.loginStatus).mockResolvedValue({
       ok: true,
       value: makeStatus({ loggedIn: true, loginSource: 'browser-import', cookieCount: 4, authKeysPresent: ['LOGIN_INFO', 'SAPISID'] }),
@@ -312,9 +351,16 @@ describe('official YouTube login protection in browser import', () => {
     render(<BrowserLoginImportProvider><BrowserImportButton platform="youtube" /></BrowserLoginImportProvider>)
     fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
     const secondDialog = await screen.findByRole('dialog', { name: '从浏览器导入 YouTube 账号' })
+    expect(within(secondDialog).getByText(/不建议从日常浏览器导入 YouTube/)).toBeInTheDocument()
     await waitFor(() => expect(within(secondDialog).getByRole('button', { name: '识别账号' })).toBeEnabled())
     fireEvent.click(within(secondDialog).getByRole('button', { name: '识别账号' }))
-    expect(await within(secondDialog).findByRole('checkbox', { name: '导入YouTube' })).toBeChecked()
-    expect(within(secondDialog).queryByRole('alertdialog')).toBeNull()
+    const secondBox = await within(secondDialog).findByRole('checkbox', { name: '导入YouTube' })
+    expect(secondBox).not.toBeChecked()
+    expect(within(secondDialog).getByRole('button', { name: '导入账号' })).toBeDisabled()
+    fireEvent.click(secondBox)
+    expect(within(secondDialog).getByRole('alertdialog', { name: '确认勾选 YouTube 浏览器导入' })).toBeInTheDocument()
+    fireEvent.click(within(secondDialog).getByRole('button', { name: '确认勾选' }))
+    expect(secondBox).toBeChecked()
+    expect(within(secondDialog).getByRole('button', { name: '导入账号' })).toBeEnabled()
   })
 })

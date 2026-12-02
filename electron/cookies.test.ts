@@ -463,6 +463,7 @@ describe('private cookie storage', () => {
 
     // Case 3: A newer login completed mid-extraction is never clobbered by stale write-back.
     manager.write('youtube', valid, { username: '旧登录' }, 'browser-import')
+    let staleSync: { hadAuth: boolean; hasAuth: boolean; stale?: boolean } | undefined
     await manager.withTemporaryCookies('youtube', async (file, controls) => {
       controls!.invalidate()
       fs.writeFileSync(file!, `# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tSAPISID\tstale\n`, 'utf8')
@@ -470,13 +471,177 @@ describe('private cookie storage', () => {
         cookie({ name: 'LOGIN_INFO', value: 'fresh-login', expirationDate: now + 900 }),
         cookie({ name: 'SAPISID', value: 'fresh-sapisid', expirationDate: now + 900 }),
       ], { username: '新官方登录' }, 'official')
+      staleSync = controls!.sync()
     })
+    expect(staleSync).toEqual({ hadAuth: true, hasAuth: true, stale: true })
     expect((await manager.status()).youtube).toMatchObject({
       loggedIn: true,
       loginSource: 'official',
       nickname: '新官方登录',
     })
     expect(fs.readFileSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'), 'utf8')).toContain('fresh-login')
+  })
+
+  it('serializes concurrent YouTube temporary cookie consumers so rotated cookies chain cleanly', async () => {
+    const manager = store()
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'orig-login', httpOnly: true, expirationDate: now + 600 }),
+      cookie({ name: 'SAPISID', value: 'orig-sapisid', expirationDate: now + 600 }),
+      cookie({ name: '__Secure-1PSIDTS', value: 'ts-0', httpOnly: true, expirationDate: now + 600 }),
+    ], undefined, 'official')
+
+    const order: string[] = []
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>(resolve => { releaseFirst = resolve })
+
+    const first = manager.withTemporaryCookies('youtube', async file => {
+      order.push('first:start')
+      expect(fs.readFileSync(file!, 'utf8')).toContain('ts-0')
+      await firstHold
+      fs.writeFileSync(file!, [
+        '# Netscape HTTP Cookie File',
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tLOGIN_INFO\torig-login`,
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tSAPISID\torig-sapisid`,
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 900}\t__Secure-1PSIDTS\tts-1`,
+      ].join('\n') + '\n', 'utf8')
+      order.push('first:end')
+      return 'first'
+    })
+
+    const second = manager.withTemporaryCookies('youtube', async file => {
+      order.push('second:start')
+      const text = fs.readFileSync(file!, 'utf8')
+      expect(text).toContain('ts-1')
+      expect(text).not.toContain('ts-0')
+      fs.writeFileSync(file!, [
+        '# Netscape HTTP Cookie File',
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tLOGIN_INFO\torig-login`,
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tSAPISID\torig-sapisid`,
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 1200}\t__Secure-1PSIDTS\tts-2`,
+      ].join('\n') + '\n', 'utf8')
+      order.push('second:end')
+      return 'second'
+    })
+
+    await vi.waitFor(() => expect(order).toEqual(['first:start']))
+    releaseFirst()
+    expect(await Promise.all([first, second])).toEqual(['first', 'second'])
+    expect(order).toEqual(['first:start', 'first:end', 'second:start', 'second:end'])
+    const persisted = fs.readFileSync(path.join(root, 'login-cookies', 'youtube.txt'), 'utf8')
+    expect(persisted).toContain('ts-2')
+    expect(persisted).not.toContain('ts-1')
+    expect((await manager.status()).youtube).toMatchObject({ loggedIn: true, loginSource: 'official' })
+  })
+
+  it('aborts a queued YouTube waiter without overlapping the active consumer or blocking later waiters', async () => {
+    const manager = store()
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'orig-login', expirationDate: now + 600 }),
+      cookie({ name: 'SAPISID', value: 'orig-sapisid', expirationDate: now + 600 }),
+    ], undefined, 'official')
+
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>(resolve => { releaseFirst = resolve })
+    const order: string[] = []
+    const first = manager.withTemporaryCookies('youtube', async () => {
+      order.push('first:start')
+      await firstHold
+      order.push('first:end')
+      return 'first'
+    })
+    await vi.waitFor(() => expect(order).toEqual(['first:start']))
+
+    const controller = new AbortController()
+    const abortedConsumer = vi.fn(async () => 'never')
+    const second = manager.withTemporaryCookies('youtube', abortedConsumer, () => true, controller.signal)
+    const secondRejected = expect(second).rejects.toMatchObject({ name: 'AbortError' })
+    const third = manager.withTemporaryCookies('youtube', async () => {
+      order.push('third:start')
+      return 'third'
+    })
+
+    controller.abort()
+    await secondRejected
+    expect(abortedConsumer).not.toHaveBeenCalled()
+    // Waiter 3 must still remain queued behind active holder 1.
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(order).toEqual(['first:start'])
+
+    releaseFirst()
+    expect(await Promise.all([first, third])).toEqual(['first', 'third'])
+    expect(order).toEqual(['first:start', 'first:end', 'third:start'])
+  })
+
+  it('restores checkpointed YouTube temporary cookies when an optional secondary extraction fails or strips auth', async () => {
+    const manager = store()
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'orig-login', httpOnly: true, expirationDate: now + 600 }),
+      cookie({ name: 'SAPISID', value: 'orig-sapisid', expirationDate: now + 600 }),
+      cookie({ name: '__Secure-1PSIDTS', value: 'ts-0', httpOnly: true, expirationDate: now + 600 }),
+    ], undefined, 'official')
+
+    await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      // Primary extraction rotates __Secure-1PSIDTS while keeping LOGIN_INFO intact.
+      fs.writeFileSync(file!, [
+        '# Netscape HTTP Cookie File',
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tLOGIN_INFO\torig-login`,
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tSAPISID\torig-sapisid`,
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 900}\t__Secure-1PSIDTS\tts-1`,
+      ].join('\n') + '\n', 'utf8')
+
+      // Failed secondary extraction writes stripped cookies and rolls back.
+      const finishFailed = controls!.checkpoint!()
+      fs.writeFileSync(file!, `# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tSAPISID\torig-sapisid\n`, 'utf8')
+      finishFailed({ keep: false })
+      expect(fs.readFileSync(file!, 'utf8')).toContain('LOGIN_INFO\torig-login')
+      expect(fs.readFileSync(file!, 'utf8')).toContain('__Secure-1PSIDTS\tts-1')
+
+      // Secondary extraction that exits cleanly but silently drops LOGIN_INFO is also rolled back.
+      const finishSilentLoss = controls!.checkpoint!()
+      fs.writeFileSync(file!, `# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tSAPISID\torig-sapisid\n`, 'utf8')
+      finishSilentLoss({ keep: true, allowAuthLoss: false })
+      expect(fs.readFileSync(file!, 'utf8')).toContain('LOGIN_INFO\torig-login')
+
+      // Secondary extraction that preserves auth keeps its valid rotation.
+      const finishValid = controls!.checkpoint!()
+      fs.writeFileSync(file!, [
+        '# Netscape HTTP Cookie File',
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tLOGIN_INFO\torig-login`,
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tSAPISID\torig-sapisid`,
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 1200}\t__Secure-1PSIDTS\tts-2`,
+      ].join('\n') + '\n', 'utf8')
+      finishValid({ keep: true, allowAuthLoss: false })
+    })
+
+    const saved = fs.readFileSync(path.join(root, 'login-cookies', 'youtube.txt'), 'utf8')
+    expect(saved).toContain('LOGIN_INFO\torig-login')
+    expect(saved).toContain('__Secure-1PSIDTS\tts-2')
+    expect((await manager.status()).youtube).toMatchObject({ loggedIn: true, loginSource: 'official' })
+  })
+
+  it('retries transient Windows replacement lock during temporary cookie write-back', async () => {
+    const manager = store()
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'orig-login', expirationDate: now + 600 }),
+      cookie({ name: 'SAPISID', value: 'orig-sapisid', expirationDate: now + 600 }),
+      cookie({ name: '__Secure-1PSIDTS', value: 'ts-0', expirationDate: now + 600 }),
+    ], undefined, 'official')
+    const rename = fs.renameSync
+    vi.spyOn(fs, 'renameSync')
+      .mockImplementationOnce(() => { throw Object.assign(new Error('busy'), { code: 'EBUSY' }) })
+      .mockImplementation(rename)
+
+    await manager.withTemporaryCookies('youtube', async file => {
+      fs.writeFileSync(file!, [
+        '# Netscape HTTP Cookie File',
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tLOGIN_INFO\torig-login`,
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 600}\tSAPISID\torig-sapisid`,
+        `.youtube.com\tTRUE\t/\tTRUE\t${now + 900}\t__Secure-1PSIDTS\tts-retried`,
+      ].join('\n') + '\n', 'utf8')
+    })
+
+    expect(fs.readFileSync(path.join(root, 'login-cookies', 'youtube.txt'), 'utf8')).toContain('ts-retried')
+    expect((await manager.status()).youtube).toMatchObject({ loggedIn: true, loginSource: 'official' })
   })
 
   it('resets only the selected browser profile directory while keeping saved cookies', () => {

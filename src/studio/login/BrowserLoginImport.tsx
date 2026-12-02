@@ -15,6 +15,13 @@ export function hasOfficialYoutubeLogin(status: LoginStatus | null | undefined):
   return Boolean(status?.youtube?.loggedIn && status.youtube.loginSource === 'official')
 }
 
+type YoutubeLoginKind = 'official' | 'browser-import' | 'none'
+
+function youtubeLoginKind(status: LoginStatus | null | undefined): YoutubeLoginKind {
+  if (!status?.youtube?.loggedIn) return 'none'
+  return status.youtube.loginSource === 'official' ? 'official' : 'browser-import'
+}
+
 type ImportRequest =
   | { mode: 'browser'; id: string; platform?: LoginPlatform; accountId?: string }
   | { mode: 'manual'; id: string; platform: LoginPlatform; accountId?: string }
@@ -85,7 +92,7 @@ function BrowserImportDialog({ request, onClose }: { request: Extract<ImportRequ
   const [notice, setNotice] = useState('')
   const [confirmClose, setConfirmClose] = useState(false)
   const [confirmYoutubeId, setConfirmYoutubeId] = useState<string | null>(null)
-  const [youtubeOfficialLogin, setYoutubeOfficialLogin] = useState(() => hasOfficialYoutubeLogin(remembered<LoginStatus>('login-status')))
+  const [youtubeLogin, setYoutubeLogin] = useState<YoutubeLoginKind>(() => youtubeLoginKind(remembered<LoginStatus>('login-status')))
   const [outcomes, setOutcomes] = useState<BrowserImportOutcome[]>([])
   const [douyuAccounts, setDouyuAccounts] = useState<DouyuAccountSummary[]>([])
   const [douyuTarget, setDouyuTarget] = useState(request.accountId ?? 'auto')
@@ -103,20 +110,20 @@ function BrowserImportDialog({ request, onClose }: { request: Extract<ImportRequ
   const cancelling = useRef(false)
   const [stopRequested, setStopRequested] = useState(false)
 
-  const readYoutubeOfficialLogin = async (): Promise<boolean> => {
-    if (request.platform && request.platform !== 'youtube') return false
+  const readYoutubeLogin = async (): Promise<YoutubeLoginKind> => {
+    if (request.platform && request.platform !== 'youtube') return 'none'
     try {
       const result = await apiClient.loginStatus()
       if (result.ok && result.value?.youtube) {
         remember('login-status', result.value)
-        const official = hasOfficialYoutubeLogin(result.value)
-        if (live.current) setYoutubeOfficialLogin(official)
-        return official
+        const kind = youtubeLoginKind(result.value)
+        if (live.current) setYoutubeLogin(kind)
+        return kind
       }
     } catch { /* Fall back to last remembered login status. */ }
-    const rememberedOfficial = hasOfficialYoutubeLogin(remembered<LoginStatus>('login-status'))
-    if (live.current) setYoutubeOfficialLogin(rememberedOfficial)
-    return rememberedOfficial
+    const rememberedKind = youtubeLoginKind(remembered<LoginStatus>('login-status'))
+    if (live.current) setYoutubeLogin(rememberedKind)
+    return rememberedKind
   }
 
   const load = async (): Promise<void> => {
@@ -135,7 +142,7 @@ function BrowserImportDialog({ request, onClose }: { request: Extract<ImportRequ
   useEffect(() => {
     live.current = true
     void load()
-    void readYoutubeOfficialLogin()
+    void readYoutubeLogin()
     if (!request.platform || request.platform === 'douyu') void apiClient.listDouyuAccounts().then(result => {
       if (live.current && result.ok) setDouyuAccounts(result.value.accounts)
     })
@@ -240,16 +247,17 @@ function BrowserImportDialog({ request, onClose }: { request: Extract<ImportRequ
     pending.current = true
     setPhase('scanning'); setError(''); setErrorCode(''); setNotice(''); setConfirmClose(false); setConfirmYoutubeId(null); setOutcomes([])
     try {
-      const [result, officialYoutube] = await Promise.all([
+      const [result] = await Promise.all([
         apiClient.previewBrowserLogins({ requestId: request.id, profileId,
           platforms: request.platform ? [request.platform] : [...IMPORT_PLATFORMS] }),
-        readYoutubeOfficialLogin(),
+        readYoutubeLogin(),
       ])
       if (!live.current) { if (result.ok) void apiClient.cancelBrowserImport(result.value.id); return }
       if (!result.ok) { setError(result.message); setErrorCode(result.code); setPhase('choose'); return }
       previewRef.current = result.value; setPreview(result.value)
+      // Never auto-select YouTube: daily browser background cookie rotation invalidates imported sessions.
       setSelected(result.value.accounts
-        .filter(account => account.state === 'ready' && !(account.platform === 'youtube' && officialYoutube))
+        .filter(account => account.state === 'ready' && account.platform !== 'youtube')
         .map(account => account.id))
       setPhase('preview')
     } finally { pending.current = false }
@@ -296,6 +304,11 @@ function BrowserImportDialog({ request, onClose }: { request: Extract<ImportRequ
 
   return <Sheet title={title} onClose={close}>
     <div className="browser-import-dialog" ref={contentRef}>
+      {request.platform === 'youtube' && <p className="note-warn">
+        {youtubeLogin === 'official'
+          ? '当前已有独立窗口登录态，不建议使用浏览器导入覆盖。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易失效并触发真人验证。'
+          : '不建议从日常浏览器导入 YouTube：浏览器在后台会自动轮换 Google 登录凭据，导入后容易频繁失效并触发真人验证。更稳妥的方式是在 YouTube 账号页使用独立窗口登录。'}
+      </p>}
       <div className="browser-import-selectors">
         <label>浏览器<select className="text-input" aria-label="浏览器" value={browserName} disabled={busy || !profiles.length}
           onChange={event => { reset(); setBrowserName(event.target.value); setProfileId(profiles.find(profile => profile.browserName === event.target.value)?.id ?? '') }}>
@@ -342,14 +355,14 @@ function BrowserImportDialog({ request, onClose }: { request: Extract<ImportRequ
         <div className="browser-import-list" aria-label="识别到的平台账号">
           {preview.accounts.map(account => <AccountChoice key={account.id} account={account}
             checked={selected.includes(account.id)} disabled={busy || phase === 'result'}
-            officialWarning={account.platform === 'youtube' && youtubeOfficialLogin}
+            youtubeWarning={account.platform === 'youtube' ? (youtubeLogin === 'official' ? 'official' : 'general') : undefined}
             onChange={(checked, input) => {
               if (!checked) {
                 if (confirmYoutubeId === account.id) setConfirmYoutubeId(null)
                 setSelected(current => current.filter(id => id !== account.id))
                 return
               }
-              if (account.platform === 'youtube' && youtubeOfficialLogin) {
+              if (account.platform === 'youtube') {
                 youtubeCheckboxRef.current = input
                 setConfirmClose(false)
                 setConfirmYoutubeId(account.id)
@@ -359,7 +372,11 @@ function BrowserImportDialog({ request, onClose }: { request: Extract<ImportRequ
             }} />)}
         </div>
         {confirmYoutubeId && phase === 'preview' && <div className="writes-confirm browser-import-close-confirm" role="alertdialog" aria-label="确认勾选 YouTube 浏览器导入">
-          <p className="note-warn">检测到已有官方登录态，不建议使用浏览器导入。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易失效并触发真人验证。</p>
+          <p className="note-warn">
+            {youtubeLogin === 'official'
+              ? '检测到已有独立窗口登录态，不建议使用浏览器导入覆盖。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易失效并触发真人验证。'
+              : '不建议从日常浏览器导入 YouTube。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易频繁失效并触发真人验证；更稳妥的方式是在 YouTube 账号页使用独立窗口登录。'}
+          </p>
           <span className="row-end">
             <button type="button" ref={cancelYoutubeConfirmRef} className="btn-quiet small" disabled={busy} onClick={cancelYoutubeConfirm}>暂不勾选</button>
             <button type="button" className="btn-solid small is-danger" disabled={busy} onClick={confirmYoutubeSelect}>确认勾选</button>
@@ -389,19 +406,22 @@ function BrowserImportDialog({ request, onClose }: { request: Extract<ImportRequ
   </Sheet>
 }
 
-function AccountChoice({ account, checked, disabled, officialWarning = false, onChange }: {
-  account: BrowserImportAccount; checked: boolean; disabled: boolean; officialWarning?: boolean
+function AccountChoice({ account, checked, disabled, youtubeWarning, onChange }: {
+  account: BrowserImportAccount; checked: boolean; disabled: boolean; youtubeWarning?: 'official' | 'general'
   onChange: (checked: boolean, input: HTMLInputElement | null) => void
 }): React.ReactNode {
   const name = IMPORT_PLATFORM_NAMES[account.platform]
   const username = account.username || name
-  const note = account.message ?? (officialWarning && account.state === 'ready' ? '已有官方登录态，不建议使用浏览器导入' : undefined)
+  const warningNote = !account.message && account.state === 'ready' && youtubeWarning
+    ? (youtubeWarning === 'official' ? '已有独立窗口登录态，不建议使用浏览器导入' : '日常浏览器会轮换凭据，导入后易失效，建议使用独立窗口登录')
+    : undefined
+  const note = account.message ?? warningNote
   return <label className={`browser-import-account ${account.state === 'ready' ? '' : 'is-unavailable'}`}>
     <input type="checkbox" aria-label={`导入${name}`} checked={checked} disabled={disabled || account.state !== 'ready'}
       onChange={event => onChange(event.target.checked, event.currentTarget)} />
     <AccountAvatar username={username} avatar={account.avatar} />
     <span className="browser-import-account-text"><b>{name}</b><span>{account.username || (account.state === 'signed-out' ? '未登录' : '暂时无法确认')}</span>
-      {note && <small>{note}</small>}</span>
+      {note && <small className={warningNote ? 'note-warn' : undefined}>{note}</small>}</span>
     <span className="browser-import-account-state">{account.state === 'ready' ? '已验证' : account.state === 'signed-out' ? '未登录' : '不可用'}</span>
   </label>
 }

@@ -45,11 +45,13 @@ export function ytDlpProxyConnectionError(detail?: unknown): StreamFailureError 
 
 export interface YoutubeCookieControls {
   invalidate(): void
-  sync(): { hadAuth: boolean; hasAuth: boolean }
+  sync(): { hadAuth: boolean; hasAuth: boolean; stale?: boolean }
+  checkpoint?(): (options?: { keep?: boolean; allowAuthLoss?: boolean }) => void
+  signal?: AbortSignal
 }
 
 export interface YoutubeCookieAccess {
-  withTemporaryCookies<T>(platform: 'youtube', callback: (path?: string, controls?: YoutubeCookieControls) => Promise<T>): Promise<T>
+  withTemporaryCookies<T>(platform: 'youtube', callback: (path?: string, controls?: YoutubeCookieControls) => Promise<T>, signal?: AbortSignal): Promise<T>
 }
 
 export interface YtDlpDiagnostic extends Omit<DiagnosticEvent, 'at'> {}
@@ -57,7 +59,7 @@ type DiagnosticContext = {
   emit: (event: Omit<YtDlpDiagnostic, 'extractionId'>) => void
   media?: Readonly<MediaNetworkOptions>
   credentialed?: boolean
-  onCookiesInvalidated?: () => void
+  onCookiesInvalidated?: (failed: boolean) => void
   cookiesInvalidated?: () => boolean
   signal?: AbortSignal
   sourceUrl?: string
@@ -135,6 +137,11 @@ function isCookiesInvalidatedError(error: unknown): boolean {
     || Boolean(error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'cookies-invalidated')
 }
 
+const NON_AUTH_YOUTUBE_CODES = new Set<DiagnosticCode>([
+  'not-live',
+  'geo-restricted',
+])
+
 const NON_FALLBACK_CODES = new Set<DiagnosticCode>([
   'timeout',
   'cancelled',
@@ -202,6 +209,7 @@ export class YtDlpRunner {
   private readonly children = new Set<ChildProcess>()
   private readonly pending = new Set<Promise<unknown>>()
   private readonly terminations = new WeakMap<ChildProcess, Promise<void>>()
+  private readonly disposeController = new AbortController()
   private extractionSequence = 0
   private disposed = false
   constructor(private readonly options: {
@@ -281,90 +289,138 @@ export class YtDlpRunner {
     const provider = adaptive ? await locateYouTubePotProvider(this.options.env, this.options.toolContext) : undefined
     context.emit({ stage: 'provider', status: !adaptive ? 'skipped' : provider ? 'available' : 'unavailable',
       providerConfigured: Boolean(provider), providerOutcome: adaptive && provider ? 'unconfirmed' : 'not-requested' })
-    return this.options.cookies.withTemporaryCookies('youtube', async (cookiePath, controls) => {
-      let invalidated = false
-      const markInvalidated = () => {
-        invalidated = true
-        controls?.invalidate()
-      }
-      context = {
-        ...context,
-        credentialed: Boolean(cookiePath),
-        onCookiesInvalidated: markInvalidated,
-        cookiesInvalidated: () => invalidated,
-      }
-      if (this.disposed) throw new Error('取流服务已关闭')
-      const args = [
-        '--ignore-config', '--no-cache-dir', '--no-playlist', '--no-progress',
-        '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
-        '--no-js-runtimes', '--js-runtimes', `node:${this.options.electronPath}`,
-        '--no-remote-components', '--skip-download', '--print', YOUTUBE_METADATA_TEMPLATE,
-        ...(cookiePath ? ['--cookies', cookiePath] : []), '--', url,
-      ]
-      try {
-        if (provider) {
-          let plugin: PrivatePotPlugin | undefined
-          try {
-            plugin = await prepareScriptOnlyPotPlugin(provider.pluginDir)
-            context.emit({ stage: 'provider', status: 'prepared', client: 'default', providerConfigured: true, providerOutcome: 'unconfirmed' })
-            const providerArgs = [
-              '--no-plugin-dirs', '--plugin-dirs', plugin.pluginDir,
-              '--extractor-args', `youtubepot-bgutilscript:server_home=${provider.serverHome}`,
-            ]
-            // Default clients can return both HLS and adaptive pairs in one extraction.
-            // Keep the web-only compatibility retry for clients that still omit the pairs.
-            const extract = (client: 'default' | 'web', stage: ChildStage) => this.runChild(executable,
-              [...args.slice(0, -2), ...providerArgs, '--extractor-args', `youtube:player_client=${client};formats=incomplete`, ...args.slice(-2)],
-              stage, proxyUrl, context)
-            let info: unknown
-            let providerFailed = false
-            try { info = await extract('default', 'hls') } catch (error) {
-              if (shouldSkipPlainFallback(error) || invalidated) throw error
-              if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
-              // A broken provider must not disable the plain, cookie-aware HLS path.
-              providerFailed = true
-              info = await this.runChild(executable, args, 'hls', proxyUrl, context)
-            }
-            if (!providerFailed && isLiveMetadata(info) && !youtubeAdaptiveFormats(info, 0).length) {
-              const hasPlayableHls = youtubeFormats(info).length > 0 || youtubeSeparatedHlsFormats(info, 0).length > 0
-              try { info = mergeAdaptiveFormats(info, await extract('web', 'adaptive')) } catch (error) {
+    const runSignal = context.signal
+      ? AbortSignal.any([context.signal, this.disposeController.signal])
+      : this.disposeController.signal
+    try {
+      return await this.options.cookies.withTemporaryCookies('youtube', async (cookiePath, controls) => {
+        let invalidated = false
+        const markInvalidated = () => {
+          invalidated = true
+          controls?.invalidate()
+        }
+        const activeSignal = controls?.signal
+          ? AbortSignal.any([runSignal, controls.signal])
+          : runSignal
+        context = {
+          ...context,
+          signal: activeSignal,
+          credentialed: Boolean(cookiePath),
+          // Only a failed primary extraction may explicitly strip local authentication.
+          onCookiesInvalidated: (failed) => { if (failed) markInvalidated() },
+          cookiesInvalidated: () => invalidated,
+        }
+        if (this.disposed) throw new Error('取流服务已关闭')
+        const primaryCheckpoint = controls?.checkpoint?.()
+        const args = [
+          '--ignore-config', '--no-cache-dir', '--no-playlist', '--no-progress',
+          '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
+          '--no-js-runtimes', '--js-runtimes', `node:${this.options.electronPath}`,
+          '--no-remote-components', '--skip-download', '--print', YOUTUBE_METADATA_TEMPLATE,
+          ...(cookiePath ? ['--cookies', cookiePath] : []), '--', url,
+        ]
+        try {
+          if (provider) {
+            let plugin: PrivatePotPlugin | undefined
+            try {
+              plugin = await prepareScriptOnlyPotPlugin(provider.pluginDir)
+              context.emit({ stage: 'provider', status: 'prepared', client: 'default', providerConfigured: true, providerOutcome: 'unconfirmed' })
+              const providerArgs = [
+                '--no-plugin-dirs', '--plugin-dirs', plugin.pluginDir,
+                '--extractor-args', `youtubepot-bgutilscript:server_home=${provider.serverHome}`,
+              ]
+              // Default clients can return both HLS and adaptive pairs in one extraction.
+              // Keep the web-only compatibility retry for clients that still omit the pairs.
+              const extract = (client: 'default' | 'web', stage: ChildStage, childContext: DiagnosticContext = context) => this.runChild(executable,
+                [...args.slice(0, -2), ...providerArgs, '--extractor-args', `youtube:player_client=${client};formats=incomplete`, ...args.slice(-2)],
+                stage, proxyUrl, childContext)
+              let info: unknown
+              let providerFailed = false
+              try { info = await extract('default', 'hls') } catch (error) {
+                if (shouldSkipPlainFallback(error) || invalidated) throw error
                 if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
-                if (invalidated || isCookiesInvalidatedError(error)) markInvalidated()
-                if (!hasPlayableHls && (shouldSkipPlainFallback(error) || invalidated)) throw error
+                // A broken provider must not disable the plain, cookie-aware HLS path.
+                providerFailed = true
+                info = await this.runChild(executable, args, 'hls', proxyUrl, context)
               }
-            }
-            return await this.recoverHls(executable, args, info, proxyUrl, adaptive, context, providerFailed ? undefined : provider)
-          } catch (error) {
-            if (plugin) throw error
-            context.emit({ stage: 'provider', status: 'failed', client: 'web', code: 'provider-prepare-failed', providerConfigured: true, providerOutcome: 'warning' })
-            context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', code: 'provider-prepare-failed', providerConfigured: true, providerOutcome: 'warning' })
-          } finally { await plugin?.dispose().catch(() => {}) }
-        }
-        context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', providerConfigured: false, providerOutcome: 'not-requested' })
-        return await this.recoverHls(executable, args, await this.runChild(executable, args, 'hls', proxyUrl, context), proxyUrl, adaptive, context)
-      } catch (error) {
-        if (cookiePath && controls && !isCookiesInvalidatedError(error)) {
-          const synced = controls.sync()
-          if (synced.hadAuth && !synced.hasAuth && error instanceof Error
-            && /^YouTube (?:bot check|sign in required|members only|age restricted)$/.test(error.message)) {
-            throw Object.assign(new Error('YouTube cookies invalidated'), {
-              code: 'cookies-invalidated',
-              ...('detail' in error ? { detail: (error as { detail?: unknown }).detail } : {}),
-            })
+              if (!providerFailed && isLiveMetadata(info) && !youtubeAdaptiveFormats(info, 0).length) {
+                const hasPlayableHls = youtubeFormats(info).length > 0 || youtubeSeparatedHlsFormats(info, 0).length > 0
+                // Supplementary web extraction is best-effort for higher qualities:
+                // never let its failure or cookie warning invalidate an already-succeeded stream.
+                const finishCheckpoint = controls?.checkpoint?.()
+                let supplementaryInvalidated = false
+                const supplementaryContext: DiagnosticContext = {
+                  ...context,
+                  onCookiesInvalidated: () => { supplementaryInvalidated = true },
+                  cookiesInvalidated: () => supplementaryInvalidated,
+                }
+                try {
+                  const adaptiveInfo = await extract('web', 'adaptive', supplementaryContext)
+                  finishCheckpoint?.({ keep: !supplementaryInvalidated, allowAuthLoss: false })
+                  info = mergeAdaptiveFormats(info, adaptiveInfo)
+                } catch (error) {
+                  finishCheckpoint?.({ keep: false })
+                  if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
+                  if (!hasPlayableHls && shouldSkipPlainFallback(error) && !isCookiesInvalidatedError(error)) throw error
+                }
+              }
+              return await this.recoverHls(executable, args, info, proxyUrl, adaptive, context, providerFailed ? undefined : provider, controls)
+            } catch (error) {
+              if (plugin) throw error
+              context.emit({ stage: 'provider', status: 'failed', client: 'web', code: 'provider-prepare-failed', providerConfigured: true, providerOutcome: 'warning' })
+              context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', code: 'provider-prepare-failed', providerConfigured: true, providerOutcome: 'warning' })
+            } finally { await plugin?.dispose().catch(() => {}) }
           }
+          context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', providerConfigured: false, providerOutcome: 'not-requested' })
+          return await this.recoverHls(executable, args, await this.runChild(executable, args, 'hls', proxyUrl, context), proxyUrl, adaptive, context, undefined, controls)
+        } catch (error) {
+          const failureCode = errorCode(error, 'extractor-failed')
+          // Single-stream non-auth errors or transport/cancellation failures must never overwrite persisted auth cookies.
+          if (NON_AUTH_YOUTUBE_CODES.has(failureCode) || failureCode === 'cancelled' || failureCode === 'timeout' || error instanceof StreamFailureError) {
+            primaryCheckpoint?.({ keep: false })
+          }
+          if (cookiePath && controls) {
+            const synced = controls.sync()
+            if (isCookiesInvalidatedError(error)) {
+              if (synced.stale) {
+                throw Object.assign(new Error('YouTube 取流失败，请检查直播状态和网络'), {
+                  code: 'extractor-failed',
+                  ...(error && typeof error === 'object' && 'detail' in error ? { detail: (error as { detail?: unknown }).detail } : {}),
+                })
+              }
+            } else if (!synced.stale && synced.hadAuth && !synced.hasAuth && error instanceof Error
+              && /^YouTube (?:bot check|sign in required|members only|age restricted)$/.test(error.message)) {
+              throw Object.assign(new Error('YouTube cookies invalidated'), {
+                code: 'cookies-invalidated',
+                ...('detail' in error ? { detail: (error as { detail?: unknown }).detail } : {}),
+              })
+            }
+          }
+          throw error
         }
-        throw error
+      }, runSignal)
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        throw new Error('yt-dlp 超时或已取消')
       }
-    })
+      throw error
+    }
   }
 
   /** Retry Safari once only when live metadata has no currently usable playback path. */
-  private async recoverHls(executable: string, args: string[], info: unknown, proxyUrl: string, adaptive: boolean, context: DiagnosticContext, provider?: YouTubePotProvider): Promise<unknown> {
+  private async recoverHls(executable: string, args: string[], info: unknown, proxyUrl: string, adaptive: boolean, context: DiagnosticContext, provider?: YouTubePotProvider, controls?: YoutubeCookieControls): Promise<unknown> {
     if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
     if (!isLiveMetadata(info) || youtubeFormats(info).length
       || youtubeSeparatedHlsFormats(info, 0).length
       || (adaptive && youtubeAdaptiveFormats(info, 0).length)) return info
     let plugin: PrivatePotPlugin | undefined
+    const finishCheckpoint = controls?.checkpoint?.()
+    let supplementaryInvalidated = false
+    const supplementaryContext: DiagnosticContext = {
+      ...context,
+      onCookiesInvalidated: () => { supplementaryInvalidated = true },
+      cookiesInvalidated: () => supplementaryInvalidated,
+    }
     try {
       if (provider) {
         try {
@@ -375,9 +431,11 @@ export class YtDlpRunner {
       const fallbackArgs = ['--no-plugin-dirs',
         ...(plugin && provider ? ['--plugin-dirs', plugin.pluginDir, '--extractor-args', `youtubepot-bgutilscript:server_home=${provider.serverHome}`] : []),
         '--extractor-args', 'youtube:player_client=web_safari']
-      const recovered = await this.runChild(executable, [...args.slice(0, -2), ...fallbackArgs, ...args.slice(-2)], 'hls-fallback', proxyUrl, context)
+      const recovered = await this.runChild(executable, [...args.slice(0, -2), ...fallbackArgs, ...args.slice(-2)], 'hls-fallback', proxyUrl, supplementaryContext)
+      finishCheckpoint?.({ keep: !supplementaryInvalidated, allowAuthLoss: false })
       return mergeAdaptiveFormats(info, recovered)
     } catch (error) {
+      finishCheckpoint?.({ keep: false })
       if (this.disposed || context.signal?.aborted) throw error
       // Retain the original live metadata so the resolver can classify its format limitation.
       return info
@@ -475,9 +533,6 @@ export class YtDlpRunner {
         settled = true
         finish()
         const warnings = warningCodes(stderr)
-        if (stage !== 'huya' && context.credentialed && youtubeCookiesInvalidated(stderr)) {
-          context.onCookiesInvalidated?.()
-        }
         const completed = { exitCode: Number.isSafeInteger(code) ? code : null, warnings,
           providerOutcome: warnings.includes('token-provider') ? 'warning' as const : providerConfigured ? 'unconfirmed' as const : 'not-requested' as const }
         if (stopReason === 'output-limit') {
@@ -502,7 +557,15 @@ export class YtDlpRunner {
             event({ ...completed, status: 'failed', code: fixedCode(failure.code, 'extractor-failed'), stopped: false })
             reject(new StreamFailureError(failure)); return
           }
+          // Single-stream non-auth failures (offline, geo-restricted) take precedence over cookie rotation
+          // warnings so an unrelated stream error never strips persisted YouTube LOGIN_INFO credentials.
+          if (stage !== 'huya' && NON_AUTH_YOUTUBE_CODES.has(ytCode)) {
+            event({ ...completed, status: 'failed', code: ytCode, stopped: false })
+            reject(Object.assign(new Error(youtubeFailureLabel(fatal)), { code: ytCode, detail: diagnosticDetails({ exitCode: code, stderr }) }))
+            return
+          }
           if (stage !== 'huya' && context.credentialed && (youtubeCookiesInvalidated(stderr) || context.cookiesInvalidated?.())) {
+            context.onCookiesInvalidated?.(true)
             event({ ...completed, status: 'failed', code: 'cookies-invalidated', stopped: false })
             reject(Object.assign(new Error('YouTube cookies invalidated'), {
               code: 'cookies-invalidated',
@@ -531,6 +594,9 @@ export class YtDlpRunner {
           }
           reject(Object.assign(new Error(youtubeFailureLabel(fatal)), { code: 'extractor-failed', detail: diagnosticDetails({ exitCode: code, stderr }) }))
           return
+        }
+        if (stage !== 'huya' && context.credentialed && youtubeCookiesInvalidated(stderr)) {
+          context.onCookiesInvalidated?.(false)
         }
         try {
           const result: unknown = JSON.parse(stdout)
@@ -567,6 +633,7 @@ export class YtDlpRunner {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.disposeController.abort()
     await Promise.allSettled([...this.children].map((child) => this.terminate(child)))
     await Promise.allSettled([...this.pending])
   }

@@ -463,6 +463,7 @@ export class LoginManager {
   private readonly identityLookups = new Map<LoginPlatform, Promise<void>>()
   /** Earliest time, in seconds, of the next identity lookup; Infinity once the saved account is settled. */
   private readonly identityRetryAt = new Map<LoginPlatform, number>()
+  private youtubeWaitAbort = new AbortController()
 
   constructor(userDataDirectory: string, private readonly options: LoginManagerOptions = {}) {
     this.store = options.store ?? new CookieStore(userDataDirectory, options)
@@ -553,6 +554,7 @@ export class LoginManager {
             return { ...result, signingReady: ready, ...(this.signingProblem ? { signingProblem: this.signingProblem } : {}) }
           }
           this.revisions[platform]++
+          if (platform === 'youtube') this.cancelYoutubeCookieWaiters()
           return result
         } catch (error) { throw new LoginError('cookie-storage-failed', platform, error) }
       } catch (error) {
@@ -667,6 +669,7 @@ export class LoginManager {
           this.revisions[platform]++
           return { ...result, signingReady: false, ...(this.signingProblem ? { signingProblem: this.signingProblem } : {}) }
         }
+        if (platform === 'youtube') this.cancelYoutubeCookieWaiters()
         return result
       } catch (error) {
         throw new LoginError(controller.signal.aborted || !current() ? 'login-cancelled' : 'cookie-storage-failed', platform, error)
@@ -725,14 +728,26 @@ export class LoginManager {
     }
   }
 
-  async withTemporaryCookies<T>(platform: 'youtube', callback: (file?: string, controls?: TemporaryCookieControls) => Promise<T>): Promise<T> {
+  private cancelYoutubeCookieWaiters(reset = true): void {
+    this.youtubeWaitAbort.abort()
+    if (reset) this.youtubeWaitAbort = new AbortController()
+  }
+
+  async withTemporaryCookies<T>(platform: 'youtube', callback: (file?: string, controls?: TemporaryCookieControls) => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (this.disposed || this.loggingOut.has(platform)) throw new LoginError('login-cancelled')
     const revision = this.revisions[platform]
+    const lifecycleSignal = this.youtubeWaitAbort.signal
     const current = () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform]
-    return await this.store.withTemporaryCookies(platform, async (file, controls) => {
+    const queueSignal = signal ? AbortSignal.any([signal, lifecycleSignal]) : lifecycleSignal
+    try {
+      return await this.store.withTemporaryCookies(platform, async (file, controls) => {
+        if (!current()) throw new LoginError('login-cancelled')
+        return callback(file, controls ? { ...controls, signal: lifecycleSignal } : undefined)
+      }, current, queueSignal)
+    } catch (error) {
       if (!current()) throw new LoginError('login-cancelled')
-      return callback(file, controls)
-    }, current)
+      throw error
+    }
   }
 
   /** Session cookies stay entirely in main and are invalidated by login changes. */
@@ -756,6 +771,7 @@ export class LoginManager {
     this.revisions[platform]++
     this.identityRetryAt.delete(platform)
     this.loggingOut.add(platform)
+    if (platform === 'youtube') this.cancelYoutubeCookieWaiters()
     try {
       const operation = this.operations.get(platform)
       operation?.controller.abort()
@@ -772,6 +788,7 @@ export class LoginManager {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.cancelYoutubeCookieWaiters(false)
     for (const platform of Object.keys(LOGIN_PLATFORMS) as LoginPlatform[]) this.revisions[platform]++
     const operations = [...this.operations.values()]
     for (const operation of operations) operation.controller.abort()

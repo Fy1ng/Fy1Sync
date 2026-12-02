@@ -184,7 +184,7 @@ describe('Douyin current account settings', () => {
       }
       currentStatus = {
         ...currentStatus,
-        youtube: { ...loggedOut, loggedIn: true, cookieCount: 3, authKeysPresent: ['SAPISID'], nickname: '导入 YouTube 号', avatar: 'data:image/png;base64,AQ==' },
+        youtube: { ...loggedOut, loggedIn: true, loginSource: 'browser-import', cookieCount: 3, authKeysPresent: ['LOGIN_INFO', 'SAPISID'], nickname: '导入 YouTube 号', avatar: 'data:image/png;base64,AQ==' },
       }
       return { ok: true, value: { outcomes: [{ platform: 'youtube', imported: true, username: '导入 YouTube 号', message: '已导入账号' }] } }
     })
@@ -214,11 +214,14 @@ describe('Douyin current account settings', () => {
     const youtubeDialog = await screen.findByRole('dialog', { name: '从浏览器导入 YouTube 账号' })
     await waitFor(() => expect(within(youtubeDialog).getByRole('button', { name: '识别账号' })).toBeEnabled())
     fireEvent.click(within(youtubeDialog).getByRole('button', { name: '识别账号' }))
-    fireEvent.click(await within(youtubeDialog).findByRole('button', { name: '导入账号' }))
+    fireEvent.click(await within(youtubeDialog).findByRole('checkbox', { name: '导入YouTube' }))
+    fireEvent.click(within(youtubeDialog).getByRole('button', { name: '确认勾选' }))
+    fireEvent.click(within(youtubeDialog).getByRole('button', { name: '导入账号' }))
     await within(youtubeDialog).findByText(/已导入账号/)
     fireEvent.click(within(youtubeDialog).getByRole('button', { name: '关闭' }))
 
     await waitFor(() => expect(youtubePanel.getByText('已登录')).toBeInTheDocument())
+    expect(youtubePanel.getByText('（浏览器导入，易失效）')).toBeInTheDocument()
     expect(youtubePanel.getByText('导入 YouTube 号')).toBeInTheDocument()
     expect(youtubePanel.getByRole('button', { name: '重新登录' })).toBeEnabled()
     expect(youtubePanel.getByRole('button', { name: '退出' })).toBeEnabled()

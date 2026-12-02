@@ -27,8 +27,7 @@ test('bulk browser import previews names and avatars, imports selected accounts 
   await dialog.getByRole('button', { name: '识别账号', exact: true }).click()
   await expect(dialog.getByText('测试斗鱼账号', { exact: true })).toBeVisible()
   await expect(dialog.getByRole('img', { name: '测试哔哩哔哩账号的头像' })).toBeVisible()
-  await expect(dialog.getByLabel('导入YouTube', { exact: true })).toBeChecked()
-  await dialog.getByLabel('导入YouTube', { exact: true }).uncheck()
+  await expect(dialog.getByLabel('导入YouTube', { exact: true })).not.toBeChecked()
   await dialog.getByLabel('导入抖音', { exact: true }).uncheck()
   await dialog.getByRole('button', { name: '导入所选账号（4）', exact: true }).click()
   await expect(dialog.locator('.browser-import-results')).toContainText('已导入账号')
@@ -54,7 +53,7 @@ test('each platform opens a scoped import and unavailable accounts cannot be imp
     const dialog = page.getByRole('dialog', { name: `从浏览器导入 ${platform} 账号`, exact: true })
     await dialog.getByRole('button', { name: '识别账号', exact: true }).click()
     await expect(dialog.locator('.browser-import-account')).toHaveCount(1)
-    if (platform === '虎牙' || platform === '抖音') await expect(dialog.getByRole('button', { name: '导入账号', exact: true })).toBeDisabled()
+    if (platform === '虎牙' || platform === '抖音' || platform === 'YouTube') await expect(dialog.getByRole('button', { name: '导入账号', exact: true })).toBeDisabled()
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
   }
   const status = await page.evaluate(async () => window.streamSyncer!.invoke('loginStatus', undefined))

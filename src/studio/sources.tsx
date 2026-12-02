@@ -332,7 +332,9 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
           },
         })
         if (platformOf === 'youtube' && failure.reason === 'cookies-invalidated') {
-          void refreshLoginStatus().then(() => notifyLoginStateChanged(['youtube'], 'logout'))
+          void refreshLoginStatus().then((status) => {
+            if (status && !status.youtube.loggedIn) notifyLoginStateChanged(['youtube'], 'logout')
+          })
         }
         const blockedByHardRule = failure.reason === 'geo-restricted' || failure.reason === 'private' || failure.reason === 'room-banned'
         const signInCanHelp = !blockedByHardRule && (

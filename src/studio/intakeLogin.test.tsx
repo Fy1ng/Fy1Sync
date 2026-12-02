@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StreamSyncerBridge } from '../../electron/contracts'
 import { apiClient } from '../app/apiClient'
-import { notifyLoginStateChanged } from '../core/loginEvents'
+import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { Intake } from './Intake'
@@ -120,16 +120,42 @@ describe('the login offer on the intake screen', () => {
       hint: '如从日常浏览器导入，浏览器后台轮换会使登录态失效，建议使用独立窗口登录',
     } } })
     const statusSpy = vi.spyOn(apiClient, 'loginStatus')
-    mount()
-    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
-    const field = screen.getByLabelText('直播间链接')
-    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
-    fireEvent.submit(field.closest('form')!)
-    expect(await screen.findByText(/YouTube 登录状态已失效，请重新登录/)).toBeInTheDocument()
-    expect(screen.getByText(/浏览器后台轮换会使登录态失效/)).toBeInTheDocument()
-    expect(await screen.findByRole('button', { name: '登录 YouTube 并重试' })).toBeInTheDocument()
-    expect(resolve).toHaveBeenCalledTimes(1)
-    expect(statusSpy).toHaveBeenCalled()
+    const events: Array<{ platforms?: readonly string[]; action?: string }> = []
+    const release = subscribeLoginStateChanged(change => events.push(change))
+    try {
+      mount()
+      fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+      const field = screen.getByLabelText('直播间链接')
+      fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+      fireEvent.submit(field.closest('form')!)
+      expect(await screen.findByText(/YouTube 登录状态已失效，请重新登录/)).toBeInTheDocument()
+      expect(screen.getByText(/浏览器后台轮换会使登录态失效/)).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: '登录 YouTube 并重试' })).toBeInTheDocument()
+      expect(resolve).toHaveBeenCalledTimes(1)
+      expect(statusSpy).toHaveBeenCalled()
+      await waitFor(() => expect(events).toContainEqual({ platforms: ['youtube'], action: 'logout' }))
+    } finally { release() }
+  })
+
+  it('does not broadcast a YouTube logout event on stale cookies-invalidated when loginStatus is already signed in', async () => {
+    youtubeSignedIn = true
+    vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: true, value: { ok: false, failure: {
+      code: 'restricted',
+      reason: 'cookies-invalidated',
+      message: 'YouTube 登录状态已失效，请重新登录',
+    } } })
+    const events: Array<{ platforms?: readonly string[]; action?: string }> = []
+    const release = subscribeLoginStateChanged(change => events.push(change))
+    try {
+      mount()
+      fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+      const field = screen.getByLabelText('直播间链接')
+      fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+      fireEvent.submit(field.closest('form')!)
+      expect(await screen.findByText(/YouTube 登录状态已失效，请重新登录/)).toBeInTheDocument()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(events).toEqual([])
+    } finally { release() }
   })
 
   it('offers no login for a region refusal, which signing in cannot lift', async () => {

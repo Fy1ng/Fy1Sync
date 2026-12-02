@@ -272,6 +272,7 @@ function YouTubeAccount(): React.ReactNode {
     } finally { pending.current = false; if (mounted.current) setBusy(false) }
   }
   const youtube = status?.youtube
+  const youtubeSource = youtube?.loggedIn ? youtube.loginSource : undefined
 
   return (
     <Group title="YouTube">
@@ -279,6 +280,8 @@ function YouTubeAccount(): React.ReactNode {
         <span className="account-identity">
           {youtube?.nickname && <><AccountAvatar username={youtube.nickname} avatar={youtube.avatar} /><b>{youtube.nickname}</b></>}
           {loadError ? '登录状态读取失败' : status === null ? '正在检查登录状态' : youtube?.loggedIn ? '已登录' : '未登录'}
+          {youtubeSource === 'official' ? <span className="muted">（独立窗口登录）</span>
+            : youtubeSource === 'browser-import' ? <span className="note-warn">（浏览器导入，易失效）</span> : null}
           {youtube?.loggedIn && youtube.expiresAt ? <span className="muted">，{new Date(youtube.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
         </span>
         <span className="row-end account-row-actions">
@@ -288,7 +291,12 @@ function YouTubeAccount(): React.ReactNode {
           <button type="button" className="btn-solid small" disabled={busy || checking || status === null} onClick={() => void act(false)}>{youtube?.loggedIn ? '重新登录' : '登录'}</button>
         </span>
       </div>
-      <p className="muted">观看会员直播或提示需要验证时，请登录 YouTube（支持系统 Chrome、Edge 或 Firefox 独立窗口）</p>
+      {youtubeSource === 'browser-import' && (
+        <p className="note-warn">
+          当前登录态来自浏览器导入，日常浏览器后台会自动轮换 Google 凭据，容易频繁掉线。建议点击「重新登录」改用独立窗口登录以持久保持登录态。
+        </p>
+      )}
+      <p className="muted">观看会员直播或提示需要验证时，请点击「{youtube?.loggedIn ? '重新登录' : '登录'}」通过独立窗口登录 YouTube（支持系统 Chrome、Edge 或 Firefox，比浏览器导入更稳定）</p>
       {message && <p className="muted" role="status">{message}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}

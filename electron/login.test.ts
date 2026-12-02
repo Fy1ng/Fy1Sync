@@ -327,6 +327,35 @@ describe('LoginManager', () => {
     expect(consumer).not.toHaveBeenCalled()
     expect(fs.readdirSync(path.join(root, LOGIN_COOKIES_DIR))).toEqual(['youtube.txt'])
   })
+
+  it('cancels queued YouTube temporary cookie waiters immediately on logout without waiting for an active extraction', async () => {
+    const { manager } = fixture()
+    await manager.login('youtube')
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>(resolve => { releaseFirst = resolve })
+    let firstEntered!: () => void
+    const entered = new Promise<void>(resolve => { firstEntered = resolve })
+
+    const first = manager.withTemporaryCookies('youtube', async () => {
+      firstEntered()
+      await firstHold
+      return 'first'
+    })
+    await entered
+
+    const queuedConsumer = vi.fn(async () => 'never')
+    const second = manager.withTemporaryCookies('youtube', queuedConsumer)
+    const secondRejected = expect(second).rejects.toMatchObject({ code: 'login-cancelled' })
+
+    await manager.logout('youtube')
+    await secondRejected
+    expect(queuedConsumer).not.toHaveBeenCalled()
+
+    releaseFirst()
+    await first
+    expect((await manager.loginStatus()).youtube.loggedIn).toBe(false)
+    await manager.dispose()
+  })
 })
 
 function fakeChild(pid: number) {
@@ -875,6 +904,49 @@ describe('nickname and avatar of in-app logins', () => {
     })).rejects.toMatchObject({ code: 'cookie-storage-failed' })
     expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, nickname: '原账号' })
     expect(await manager.cookieHeader('huya')).toContain('original-ticket')
+    await manager.dispose()
+  })
+
+  it('aborts an active YouTube cookie holder on logout and re-login so the new account never waits behind the old run', async () => {
+    const store = new CookieStore(root, { now: () => clock })
+    const oldCookies = [
+      { name: 'LOGIN_INFO', value: 'old-account-token', domain: '.youtube.com', path: '/', secure: true, httpOnly: true, expirationDate: clock + 3600 },
+      { name: 'SAPISID', value: 'old-sapisid', domain: '.youtube.com', path: '/', secure: true, httpOnly: false, expirationDate: clock + 3600 },
+    ]
+    const newCookies = [
+      { name: 'LOGIN_INFO', value: 'new-account-token', domain: '.youtube.com', path: '/', secure: true, httpOnly: true, expirationDate: clock + 3600 },
+      { name: 'SAPISID', value: 'new-sapisid', domain: '.youtube.com', path: '/', secure: true, httpOnly: false, expirationDate: clock + 3600 },
+    ]
+    store.write('youtube', oldCookies)
+    const manager = new LoginManager(root, {
+      store,
+      now: () => clock,
+      chromeExecutable: '/fake/chrome',
+      driver: { login: vi.fn(async () => newCookies) },
+    })
+    let holderSignal: AbortSignal | undefined
+    let holderEntered!: () => void
+    const entered = new Promise<void>(resolve => { holderEntered = resolve })
+    const oldRun = manager.withTemporaryCookies('youtube', async (_file, controls) => {
+      holderSignal = controls?.signal
+      holderEntered()
+      await new Promise<void>((_resolve, reject) => {
+        if (controls?.signal?.aborted) { reject(new Error('aborted')); return }
+        controls?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    })
+    await entered
+    expect(holderSignal?.aborted).toBe(false)
+    await manager.logout('youtube')
+    expect(holderSignal?.aborted).toBe(true)
+    await expect(oldRun).rejects.toMatchObject({ code: 'login-cancelled' })
+
+    await manager.login('youtube')
+    const seenNewFile = await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      expect(controls?.signal?.aborted).toBe(false)
+      return file ? fs.readFileSync(file, 'utf8') : ''
+    })
+    expect(seenNewFile).toContain('new-account-token')
     await manager.dispose()
   })
 })
