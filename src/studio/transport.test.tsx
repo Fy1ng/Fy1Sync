@@ -145,6 +145,150 @@ describe('timeline keyboard commits', () => {
     rerender(<Timeline />)
     expect(screen.getByRole('button', { name: '同步中 1.25×' })).toBeInTheDocument()
   })
+
+  it('reflects commentary lag on the timeline when unaligned even if mainRole (official) is at live edge', () => {
+    const syncLive = vi.spyOn(session, 'syncPlaybackToLive').mockResolvedValue(true)
+    snapshot = {
+      ...snapshot,
+      mainRole: 'official',
+      offsetSeconds: 0,
+      requestedOffsetSeconds: 0,
+      media: {
+        official: {
+          ...snapshot.media.official,
+          status: 'ready',
+          isLive: true,
+          currentTime: 197,
+          bufferedEnd: 200,
+          timebase: { kind: 'live', seekableStart: 20, seekableEnd: 200 },
+        },
+        commentary: {
+          ...snapshot.media.commentary,
+          status: 'ready',
+          isLive: true,
+          currentTime: 112,
+          bufferedEnd: 150,
+          timebase: { kind: 'live', seekableStart: 0, seekableEnd: 150 },
+        },
+      },
+    }
+    const { rerender } = render(<Timeline />)
+    const syncBtn = screen.getByRole('button', { name: /同步时间/ })
+    expect(syncBtn).toHaveTextContent('落后 35 秒 · 同步时间')
+    fireEvent.click(syncBtn)
+    expect(syncLive).toHaveBeenCalledWith('official')
+
+    // Once commentary catches up, timeline returns to 直播.
+    snapshot = {
+      ...snapshot,
+      media: {
+        ...snapshot.media,
+        commentary: {
+          ...snapshot.media.commentary,
+          currentTime: 149.3,
+        },
+      },
+    }
+    rerender(<Timeline />)
+    expect(screen.getByRole('button', { name: '直播' })).toBeInTheDocument()
+    expect(screen.queryByText(/落后/)).toBeNull()
+  })
+
+  it('shows live sync control for a lagging live commentary stream even when mainRole (official) is VOD', () => {
+    const syncLive = vi.spyOn(session, 'syncPlaybackToLive').mockResolvedValue(true)
+    snapshot = {
+      ...snapshot,
+      mainRole: 'official',
+      offsetSeconds: 0,
+      requestedOffsetSeconds: 0,
+      media: {
+        official: {
+          ...snapshot.media.official,
+          status: 'ready',
+          isLive: false,
+          currentTime: 100,
+          bufferedEnd: 600,
+          timebase: { kind: 'vod', duration: 600 },
+        },
+        commentary: {
+          ...snapshot.media.commentary,
+          status: 'ready',
+          isLive: true,
+          currentTime: 112,
+          bufferedEnd: 150,
+          timebase: { kind: 'live', seekableStart: 0, seekableEnd: 150 },
+        },
+      },
+    }
+    render(<Timeline />)
+    expect(screen.getByText('10:00')).toBeInTheDocument()
+    const syncBtn = screen.getByRole('button', { name: /同步时间/ })
+    expect(syncBtn).toHaveTextContent('落后 35 秒 · 同步时间')
+    fireEvent.click(syncBtn)
+    expect(syncLive).toHaveBeenCalledWith('official')
+  })
+
+  it('still shows live sync control for a lagging live peer when mainRole has no timebase yet', () => {
+    const syncLive = vi.spyOn(session, 'syncPlaybackToLive').mockResolvedValue(true)
+    snapshot = {
+      ...snapshot,
+      mainRole: 'official',
+      offsetSeconds: 0,
+      requestedOffsetSeconds: 0,
+      media: {
+        official: {
+          ...snapshot.media.official,
+          status: 'loading',
+          isLive: false,
+          timebase: null,
+        },
+        commentary: {
+          ...snapshot.media.commentary,
+          status: 'ready',
+          isLive: true,
+          currentTime: 112,
+          bufferedEnd: 150,
+          timebase: { kind: 'live', seekableStart: 0, seekableEnd: 150 },
+        },
+      },
+    }
+    const { container } = render(<Timeline />)
+    expect(container.querySelector('.timeline')).not.toHaveClass('is-empty')
+    const syncBtn = screen.getByRole('button', { name: /同步时间/ })
+    expect(syncBtn).toHaveTextContent('落后 35 秒 · 同步时间')
+    fireEvent.click(syncBtn)
+    expect(syncLive).toHaveBeenCalledWith('official')
+  })
+
+  it('does not show a misleading sync button when live mainRole is aligned with a VOD peer', () => {
+    snapshot = {
+      ...snapshot,
+      mainRole: 'official',
+      offsetSeconds: 10,
+      requestedOffsetSeconds: 10,
+      media: {
+        official: {
+          ...snapshot.media.official,
+          status: 'ready',
+          isLive: true,
+          currentTime: 189.5,
+          bufferedEnd: 200,
+          timebase: { kind: 'live', seekableStart: 20, seekableEnd: 200 },
+        },
+        commentary: {
+          ...snapshot.media.commentary,
+          status: 'ready',
+          isLive: false,
+          currentTime: 100,
+          bufferedEnd: 600,
+          timebase: { kind: 'vod', duration: 600 },
+        },
+      },
+    }
+    render(<Timeline />)
+    expect(screen.queryByRole('button', { name: /同步时间|直播/ })).toBeNull()
+    expect(screen.getByText('直播')).toBeInTheDocument()
+  })
 })
 
 describe('dock volume controls during cast local mute', () => {

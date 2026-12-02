@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { Session, type SessionSnapshot } from '../app/session'
 import type { AutoSyncRunResult } from '../sync/autoSync'
-import { PlaybackRecoveryPrompt } from './sync'
+import { PlaybackRecoveryPrompt, startAutoAlign } from './sync'
 
 let session: Session
 let snapshot: SessionSnapshot
@@ -48,5 +48,56 @@ describe('playback recovery controls', () => {
     vi.spyOn(session.autoSync, 'isRunning', 'get').mockReturnValue(true)
     render(<PlaybackRecoveryPrompt />)
     expect(screen.getByRole('button', { name: '重新对齐' })).toBeDisabled()
+  })
+
+  it.each([
+    {
+      reason: 'offset-out-of-range' as const,
+      gapSeconds: 75,
+      behindSeconds: 48,
+      expectedText: '两路相差约 75 秒，直播进度落后约 48 秒，建议先同步时间再对齐',
+    },
+    {
+      reason: 'buffer-limit' as const,
+      gapSeconds: 45,
+      behindSeconds: 32,
+      expectedText: '缓冲不足且直播进度落后约 32 秒，建议先同步时间再对齐',
+    },
+    {
+      reason: 'no-match' as const,
+      gapSeconds: null,
+      behindSeconds: 80,
+      expectedText: '暂未找到共同画面，直播进度落后约 80 秒，建议先同步时间再对齐',
+    },
+  ])('renders align-live-lag prompt for $reason and triggers syncLiveAndAlign / dismiss', ({ reason, gapSeconds, behindSeconds, expectedText }) => {
+    snapshot.playbackRecovery = { kind: 'align-live-lag', reason, gapSeconds, behindSeconds }
+    const retry = vi.spyOn(session, 'syncLiveAndAlign').mockResolvedValue({} as AutoSyncRunResult)
+    const dismiss = vi.spyOn(session, 'dismissPlaybackRecovery')
+    render(<PlaybackRecoveryPrompt />)
+    expect(screen.getByRole('status')).toHaveTextContent(expectedText)
+    fireEvent.click(screen.getByRole('button', { name: '同步时间并重新对齐' }))
+    expect(retry).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: '暂不处理' }))
+    expect(dismiss).toHaveBeenCalledTimes(1)
+  })
+
+  it('disables align-live-lag recovery when not ready or while live syncing for align', () => {
+    snapshot.playbackRecovery = { kind: 'align-live-lag', reason: 'buffer-limit', gapSeconds: 30, behindSeconds: 20 }
+    snapshot.liveSyncingForAlign = true
+    const { rerender } = render(<PlaybackRecoveryPrompt />)
+    expect(screen.getByRole('button', { name: '同步时间并重新对齐' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '暂不处理' })).toBeDisabled()
+
+    snapshot = { ...snapshot, liveSyncingForAlign: false, autoSync: { ...snapshot.autoSync, ready: false } }
+    rerender(<PlaybackRecoveryPrompt />)
+    expect(screen.getByRole('button', { name: '同步时间并重新对齐' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '暂不处理' })).toBeEnabled()
+  })
+
+  it('prevents startAutoAlign shortcut from launching a competing run while liveSyncingForAlign is active', () => {
+    snapshot.liveSyncingForAlign = true
+    const sync = vi.spyOn(session, 'syncNow').mockResolvedValue({} as AutoSyncRunResult)
+    startAutoAlign(session)
+    expect(sync).not.toHaveBeenCalled()
   })
 })

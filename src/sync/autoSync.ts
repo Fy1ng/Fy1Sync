@@ -29,7 +29,7 @@ import type {
 } from '../core/types'
 import { MIN_SYNC_CONFIDENCE, SOURCE_ROLES } from '../core/types'
 import { rateNudgeAction, rateNudgeSeekThreshold } from './rateNudge'
-import type { FrameMeasurement, FrameMeasureRequest } from './frameHashSampler'
+import type { FrameMatchFailureReason, FrameMeasurement, FrameMeasureRequest } from './frameHashSampler'
 
 export type AutoSyncMode = 'manual' | 'silent'
 
@@ -43,13 +43,26 @@ export type AutoSyncPhase =
   | 'failed'
 
 export type AutoSyncFailure =
-  | { kind: 'frame-match'; message: string }
+  | {
+      kind: 'frame-match'
+      message: string
+      reason?: FrameMatchFailureReason
+      measuredResidualSeconds?: number
+      measuredOffsetSeconds?: number
+    }
   | { kind: 'rejected'; reason: OffsetRejection; message: string }
   | { kind: 'no-samples'; message: string }
   | { kind: 'not-ready'; message: string }
   | { kind: 'seek-failed'; message: string }
-  | { kind: 'verify-failed'; message: string; divergence: number }
-  | { kind: 'buffer-limit'; message: string }
+  | {
+      kind: 'verify-failed'
+      message: string
+      divergence: number
+      reason?: FrameMatchFailureReason
+      measuredResidualSeconds?: number
+      measuredOffsetSeconds?: number
+    }
+  | { kind: 'buffer-limit'; message: string; clampedRole?: SourceRole; targetOffsetSeconds?: number }
   | { kind: 'rate-unavailable'; message: string }
   | { kind: 'cancelled'; message: string }
   | { kind: 'unauthorized'; message: string }
@@ -196,8 +209,12 @@ export class AutoSyncController {
   }
 
   /** Manual runs seek; only a silent scheduled run may adjust playback speed. */
-  run(applied: AppliedRewind, mode: AutoSyncMode = 'manual'): Promise<AutoSyncRunResult> {
-    return this.execute(applied, false, mode)
+  run(
+    applied: AppliedRewind,
+    mode: AutoSyncMode = 'manual',
+    runOptions?: { detectWindowSeconds?: number },
+  ): Promise<AutoSyncRunResult> {
+    return this.execute(applied, false, mode, runOptions)
   }
 
   /**
@@ -265,7 +282,12 @@ export class AutoSyncController {
     for (const listener of this.listeners) listener(phase)
   }
 
-  private async execute(applied: AppliedRewind, dryRun: boolean, mode: AutoSyncMode): Promise<AutoSyncRunResult> {
+  private async execute(
+    applied: AppliedRewind,
+    dryRun: boolean,
+    mode: AutoSyncMode,
+    runOptions?: { detectWindowSeconds?: number },
+  ): Promise<AutoSyncRunResult> {
     const startedAt = this.now()
     if (this.running) {
       // A refused caller owns no run state and must not unlock the active run.
@@ -320,7 +342,7 @@ export class AutoSyncController {
 
       this.setPhase('sampling')
       const windowMs =
-        (this.options.detectWindowSeconds ?? DEFAULTS.detectWindowSeconds) * 1000
+        (runOptions?.detectWindowSeconds ?? this.options.detectWindowSeconds ?? DEFAULTS.detectWindowSeconds) * 1000
       const evidence = await this.sampleClockEvidence(token, windowMs, samples, jumps, {
         ...this.deps.estimateOptions,
         appliedOffsetSeconds: offsetFromRewind(applied),
@@ -332,8 +354,13 @@ export class AutoSyncController {
         })
       }
 
-      if (evidence.frameFailure) return this.fail(startedAt, dryRun,
-        { kind: 'frame-match', message: evidence.frameFailure }, { samples, jumps })
+      if (evidence.frameFailure) return this.fail(startedAt, dryRun, {
+        kind: 'frame-match',
+        message: evidence.frameFailure,
+        ...(evidence.frameFailureReason ? { reason: evidence.frameFailureReason } : {}),
+        ...(evidence.measuredResidualSeconds !== undefined ? { measuredResidualSeconds: evidence.measuredResidualSeconds } : {}),
+        ...(evidence.measuredOffsetSeconds !== undefined ? { measuredOffsetSeconds: evidence.measuredOffsetSeconds } : {}),
+      }, { samples, jumps })
       if (samples.official === 0 || samples.commentary === 0) {
         return this.fail(
           startedAt,
@@ -452,58 +479,85 @@ export class AutoSyncController {
           planValue = plan
         }
       }
-      for (const seek of needsSeek ? plan.seeks : []) {
-        const beforeSeek = this.collectSnapshots()
-        // The previous role may have spent seconds buffering its seek. Derive
-        // each next target from current media time, not that stale playhead.
-        const currentPlan = planOffsetChange({
-          nextOffset: estimate.totalOffsetSeconds,
-          applied: appliedValue,
-          snapshots: beforeSeek,
-          liveCeilings: this.liveCeilings(),
-        })
-        const currentSeek = currentPlan.seeks.find((entry) => entry.role === seek.role)
-        if (!currentSeek) continue
-        if (currentPlan.limited) {
-          plan.limited = true
-          plan.limitReason = currentPlan.limitReason
-        }
-        const confirmed = await this.seek(seek.role, currentSeek.to, mode)
-        if (this.stale(token)) {
-          return this.fail(startedAt, dryRun, { kind: 'cancelled', message: '已取消自动对齐' }, {
-            samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue,
+      if (needsSeek && plan.seeks.length > 0) {
+        // Recompute executed seeks and limit status from each real pre-seek snapshot so a live window
+        // that grew during an earlier seek does not leave a stale buffer-limit on the plan.
+        const plannedRoles = plan.seeks.map((entry) => entry.role)
+        const executedSeeks: OffsetPlan['seeks'] = []
+        let limited = plan.missingRoles.length > 0
+        let limitReason: OffsetPlan['limitReason'] = plan.missingRoles.length > 0 ? 'not-ready' : undefined
+        for (const role of plannedRoles) {
+          const beforeSeek = this.collectSnapshots()
+          // The previous role may have spent seconds buffering its seek. Derive
+          // each next target from current media time, not that stale playhead.
+          const currentPlan = planOffsetChange({
+            nextOffset: estimate.totalOffsetSeconds,
+            applied: appliedValue,
+            snapshots: beforeSeek,
+            liveCeilings: this.liveCeilings(),
           })
+          const currentSeek = currentPlan.seeks.find((entry) => entry.role === role)
+          if (!currentSeek) {
+            if (currentPlan.missingRoles.includes(role)) {
+              limited = true
+              limitReason = 'not-ready'
+            }
+            continue
+          }
+          executedSeeks.push(currentSeek)
+          if (currentSeek.clamped) {
+            limited = true
+            if (limitReason !== 'not-ready') limitReason = 'buffer-limit'
+          }
+          const confirmed = await this.seek(role, currentSeek.to, mode)
+          if (this.stale(token)) {
+            return this.fail(startedAt, dryRun, { kind: 'cancelled', message: '已取消自动对齐' }, {
+              samples, jumps, estimate, plan: { ...plan, seeks: executedSeeks, limited, ...(limitReason ? { limitReason } : {}) },
+              applied: true, appliedRewind: appliedValue,
+            })
+          }
+          const afterSeek = this.collectSnapshots()
+          const peer: SourceRole = role === 'official' ? 'commentary' : 'official'
+          const from = beforeSeek[role]?.currentTime
+          const to = afterSeek[role]?.currentTime
+          const peerBefore = beforeSeek[peer]?.currentTime
+          const peerAfter = afterSeek[peer]?.currentTime
+          if (from !== undefined && to !== undefined) {
+            const peerAdvance = peerBefore !== undefined && peerAfter !== undefined ? peerAfter - peerBefore : 0
+            const rewind = appliedValue[role] + from - to + peerAdvance
+            publishRewind({
+              ...appliedValue,
+              [role]: round(Math.max(0, rewind)),
+              [peer]: round(appliedValue[peer] + Math.max(0, -rewind)),
+            })
+          }
+          // A live decoder can land at a nearby keyframe. This is not success:
+          // only fresh visual verification below may accept or correct that landing.
+          const movedLive = beforeSeek[role]?.timebase.kind === 'live' && this.deps.playbackState
+            && from !== undefined && to !== undefined && Math.abs(to - from) > 0.05
+          if (!confirmed && !movedLive) {
+            return this.fail(
+              startedAt,
+              dryRun,
+              {
+                kind: 'seek-failed',
+                message: role === 'official' ? '画面未能跳转' : '解说未能跳转',
+              },
+              { samples, jumps, estimate, plan: { ...plan, seeks: executedSeeks, limited, ...(limitReason ? { limitReason } : {}) },
+                applied: true, appliedRewind: appliedValue },
+            )
+          }
         }
-        const afterSeek = this.collectSnapshots()
-        const peer: SourceRole = seek.role === 'official' ? 'commentary' : 'official'
-        const from = beforeSeek[seek.role]?.currentTime
-        const to = afterSeek[seek.role]?.currentTime
-        const peerBefore = beforeSeek[peer]?.currentTime
-        const peerAfter = afterSeek[peer]?.currentTime
-        if (from !== undefined && to !== undefined) {
-          const peerAdvance = peerBefore !== undefined && peerAfter !== undefined ? peerAfter - peerBefore : 0
-          const rewind = appliedValue[seek.role] + from - to + peerAdvance
-          publishRewind({
-            ...appliedValue,
-            [seek.role]: round(Math.max(0, rewind)),
-            [peer]: round(appliedValue[peer] + Math.max(0, -rewind)),
-          })
+        plan = {
+          ...plan,
+          seeks: executedSeeks,
+          rewindAfter: { ...appliedValue },
+          effectiveOffset: offsetFromRewind(appliedValue),
+          limited,
+          ...(limitReason ? { limitReason } : {}),
         }
-        // A live decoder can land at a nearby keyframe. This is not success:
-        // only fresh visual verification below may accept or correct that landing.
-        const movedLive = beforeSeek[seek.role]?.timebase.kind === 'live' && this.deps.playbackState
-          && from !== undefined && to !== undefined && Math.abs(to - from) > 0.05
-        if (!confirmed && !movedLive) {
-          return this.fail(
-            startedAt,
-            dryRun,
-            {
-              kind: 'seek-failed',
-              message: seek.role === 'official' ? '画面未能跳转' : '解说未能跳转',
-            },
-            { samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue },
-          )
-        }
+        if (!limitReason) delete plan.limitReason
+        planValue = plan
       }
       // A confirmed clamped seek only proves that the reachable part was applied.
       // It must not pass verification against that shortened target as success.
@@ -514,10 +568,17 @@ export class AutoSyncController {
         const bufferMessage = missing >= 0.1
           ? `${who}缓冲不足，还差 ${missing.toFixed(1)} 秒未调完，继续播放等一会儿再试（请勿刷新）`
           : `${who}缓冲不足，未完全调整，继续播放等一会儿再试（请勿刷新）`
-        return this.fail(startedAt, dryRun, {
-          kind: plan.limitReason === 'buffer-limit' ? 'buffer-limit' : 'not-ready',
-          message: plan.limitReason === 'buffer-limit' ? bufferMessage : '片源未就绪，未完全调整',
-        }, { samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue })
+        return this.fail(startedAt, dryRun, plan.limitReason === 'buffer-limit'
+          ? {
+              kind: 'buffer-limit',
+              message: bufferMessage,
+              ...(clamped ? { clampedRole: clamped.role } : {}),
+              targetOffsetSeconds: estimate.totalOffsetSeconds,
+            }
+          : {
+              kind: 'not-ready',
+              message: '片源未就绪，未完全调整',
+            }, { samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue })
       }
 
       this.setPhase('verifying')
@@ -525,7 +586,7 @@ export class AutoSyncController {
       const divergence = verification.divergence
       if (verification.failure) {
         return this.fail(startedAt, dryRun, verification.failure, {
-          samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue,
+          samples, jumps, estimate, plan: verification.plan ?? plan, applied: true, appliedRewind: appliedValue,
           ...(divergence !== null ? { divergence } : {}),
         })
       }
@@ -624,8 +685,11 @@ export class AutoSyncController {
     samples: Record<SourceRole, number>,
     allJumps: Record<SourceRole, ClockJumpEvent[]>,
     estimateOptions: EstimateOptions,
-  ): Promise<{ fresh: Record<SourceRole, ClockJumpEvent[]>; interrupted: boolean; ready: boolean; endedEarly: boolean; readingsFresh: boolean;
-    frameEstimate?: OffsetEstimate; frameFailure?: string }> {
+  ): Promise<{
+    fresh: Record<SourceRole, ClockJumpEvent[]>; interrupted: boolean; ready: boolean; endedEarly: boolean; readingsFresh: boolean
+    frameEstimate?: OffsetEstimate; frameFailure?: string; frameFailureReason?: FrameMatchFailureReason
+    measuredResidualSeconds?: number; measuredOffsetSeconds?: number
+  }> {
     const selfForFrames = this
     const frames = this.deps.measureFrames?.({ windowMs, appliedOffsetSeconds: estimateOptions.appliedOffsetSeconds ?? 0,
       fresh: this.phaseValue === 'verifying', signal: { get aborted() { return selfForFrames.stale(token) } } })
@@ -634,7 +698,10 @@ export class AutoSyncController {
       for (const role of SOURCE_ROLES) samples[role] += result.samples[role]
       return { fresh: { official: [], commentary: [] }, interrupted: false, ready: !!result.estimate,
         readingsFresh: !!result.estimate, endedEarly: false, frameEstimate: result.estimate,
-        frameFailure: result.estimate ? undefined : result.message ?? '未找到可靠的共同画面' }
+        frameFailure: result.estimate ? undefined : result.message ?? '未找到可靠的共同画面',
+        frameFailureReason: result.estimate ? undefined : result.reason,
+        measuredResidualSeconds: result.estimate ? undefined : result.measuredResidualSeconds,
+        measuredOffsetSeconds: result.estimate ? undefined : result.measuredOffsetSeconds }
     }
     const detectors = { official: new ClockJumpDetector('official', this.options.jumpOptions),
       commentary: new ClockJumpDetector('commentary', this.options.jumpOptions) }
@@ -723,7 +790,7 @@ export class AutoSyncController {
     samples: Record<SourceRole, number>,
     allJumps: Record<SourceRole, ClockJumpEvent[]>,
     mode: AutoSyncMode,
-  ): Promise<{ divergence: number | null; failure: AutoSyncFailure | null }> {
+  ): Promise<{ divergence: number | null; failure: AutoSyncFailure | null; plan?: OffsetPlan }> {
     let carried = initialApplied
     let divergence: number | null = null
     const update = (rewind: AppliedRewind): void => { carried = rewind; publish(rewind) }
@@ -752,7 +819,17 @@ export class AutoSyncController {
       update(this.progressRewind(carried, beforeSample))
       if (evidence.frameFailure) {
         if (pass < passes) continue
-        return { divergence, failure: failed(`画面复核未通过：${evidence.frameFailure}`) }
+        return {
+          divergence,
+          failure: {
+            kind: 'verify-failed',
+            message: `画面复核未通过：${evidence.frameFailure}`,
+            divergence: divergence ?? Infinity,
+            ...(evidence.frameFailureReason ? { reason: evidence.frameFailureReason } : {}),
+            ...(evidence.measuredResidualSeconds !== undefined ? { measuredResidualSeconds: evidence.measuredResidualSeconds } : {}),
+            ...(evidence.measuredOffsetSeconds !== undefined ? { measuredOffsetSeconds: evidence.measuredOffsetSeconds } : {}),
+          },
+        }
       }
       if (evidence.interrupted || !evidence.readingsFresh || (evidence.endedEarly && !evidence.ready)) {
         if (pass < passes) continue
@@ -788,7 +865,19 @@ export class AutoSyncController {
       for (const planned of plan.seeks) {
         const before = this.collectSnapshots()
         const currentPlan = planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots: before, liveCeilings: this.liveCeilings() })
-        if (currentPlan.limited) return { divergence, failure: { kind: 'buffer-limit', message: '缓存长度不足，无法完成复核校正' } }
+        if (currentPlan.limited) {
+          const clamped = currentPlan.seeks.find(item => item.clamped)
+          return {
+            divergence,
+            plan: currentPlan,
+            failure: {
+              kind: 'buffer-limit',
+              message: '缓存长度不足，无法完成复核校正',
+              ...(clamped ? { clampedRole: clamped.role } : {}),
+              targetOffsetSeconds: targetOffset,
+            },
+          }
+        }
         const seek = currentPlan.seeks.find(item => item.role === planned.role)
         if (!seek) continue
         const confirmed = await this.seek(seek.role, seek.to, mode)

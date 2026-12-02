@@ -96,16 +96,10 @@ export function Timeline(): React.ReactNode {
   const timebase = state.timebase
   const [drag, setDrag] = useState<number | null>(null)
   useEffect(() => setDrag(null), [role])
-  if (!timebase) return <div className="timeline is-empty" />
-
-  const range = seekableRange(timebase)
-  const start = range.start
-  const end = Math.max(range.end, start + 0.1)
-  const position = drag ?? state.currentTime
 
   const roleBehind = (candidate: SourceRole): number | null => {
     const media = snapshot.media[candidate]
-    if (!media.isLive || !media.timebase || media.timebase.kind !== 'live') return null
+    if (media.status !== 'ready' || !media.isLive || !media.timebase || media.timebase.kind !== 'live') return null
     return liveLagBehindTarget(media.currentTime, media.timebase, {
       bufferedEnd: media.bufferedEnd,
       livePosition: media.livePosition,
@@ -122,9 +116,58 @@ export function Timeline(): React.ReactNode {
 
   const officialBehind = roleBehind('official')
   const commentaryBehind = roleBehind('commentary')
-  const behind = pairedAligned && officialBehind !== null && commentaryBehind !== null
-    ? Math.min(officialBehind, commentaryBehind)
-    : (roleBehind(role) ?? 0)
+  const otherRole: SourceRole = role === 'official' ? 'commentary' : 'official'
+  const otherBehind = otherRole === 'official' ? officialBehind : commentaryBehind
+  const pairedLive = officialBehind !== null && commentaryBehind !== null
+  const mixedAligned = pairedAligned && !pairedLive
+  const behind = pairedLive
+    ? (pairedAligned ? Math.min(officialBehind, commentaryBehind) : Math.max(officialBehind, commentaryBehind))
+    : mixedAligned
+      ? 0
+      : (roleBehind(role) ?? (!pairedAligned && otherBehind !== null ? otherBehind : 0))
+  const showPeerLiveControl = !state.isLive && !pairedAligned && otherBehind !== null
+    && (snapshot.liveCatchingUp || otherBehind >= LIVE_EDGE_TOLERANCE_SECONDS)
+
+  const liveControl = snapshot.liveCatchingUp ? (
+    <button type="button" className="live-tag is-catching-up"
+      onClick={() => void session.syncPlaybackToLive(role, { immediate: true })}
+      title="正在加速追赶缓存末端，点击立即跳转">
+      同步中 1.25×
+    </button>
+  ) : mixedAligned ? (
+    <span className="live-tag" title="已与点播片源保持当前对齐进度">
+      直播
+    </span>
+  ) : behind < LIVE_EDGE_TOLERANCE_SECONDS ? (
+    <button type="button" className="live-tag"
+      onClick={() => void session.syncPlaybackToLive(role)}
+      title={pairedAligned ? '两路已在最新同步进度（点击同步时间）'
+        : pairedLive ? '两路已在最新直播进度（点击同步时间）' : '已在最新直播进度（点击同步时间）'}>
+      直播
+    </button>
+  ) : (
+    <button type="button" className="live-tag is-behind"
+      onClick={() => void session.syncPlaybackToLive(role)}
+      title={pairedAligned ? '保持当前对齐差值，两路一起追到最新进度'
+        : pairedLive ? '将两路各自追到已缓存的最新直播进度（4 秒内平滑加速）' : '追到已缓存的最新直播进度（4 秒内平滑加速）'}>
+      落后 {Math.max(1, Math.round(behind))} 秒 · 同步时间
+    </button>
+  )
+
+  if (!timebase) {
+    if (!showPeerLiveControl) return <div className="timeline is-empty" />
+    return (
+      <div className="timeline">
+        <span aria-hidden="true" />
+        <div className="timeline-meta">{liveControl}</div>
+      </div>
+    )
+  }
+
+  const range = seekableRange(timebase)
+  const start = range.start
+  const end = Math.max(range.end, start + 0.1)
+  const position = drag ?? state.currentTime
 
   const pct = (value: number): string => `${Math.min(100, Math.max(0, ((value - start) / (end - start)) * 100))}%`
   // Through the session, so the seek cancels automatic alignment and is counted in the offset.
@@ -149,27 +192,8 @@ export function Timeline(): React.ReactNode {
       </div>
       <div className="timeline-meta">
         <span className="num">{clock(position - start)}</span>
-        {state.isLive ? (
-          snapshot.liveCatchingUp ? (
-            <button type="button" className="live-tag is-catching-up"
-              onClick={() => void session.syncPlaybackToLive(role, { immediate: true })}
-              title="正在加速追赶缓存末端，点击立即跳转">
-              同步中 1.25×
-            </button>
-          ) : behind < LIVE_EDGE_TOLERANCE_SECONDS ? (
-            <button type="button" className="live-tag"
-              onClick={() => void session.syncPlaybackToLive(role)}
-              title={pairedAligned ? '两路已在最新同步进度（点击同步时间）' : '已在最新直播进度（点击同步时间）'}>
-              直播
-            </button>
-          ) : (
-            <button type="button" className="live-tag is-behind"
-              onClick={() => void session.syncPlaybackToLive(role)}
-              title={pairedAligned ? '保持当前对齐差值，两路一起追到最新进度' : '追到已缓存的最新直播进度（4 秒内平滑加速）'}>
-              落后 {Math.max(1, Math.round(behind))} 秒 · 同步时间
-            </button>
-          )
-        ) : <span className="num">{clock(end - start)}</span>}
+        {!state.isLive && <span className="num">{clock(end - start)}</span>}
+        {(state.isLive || showPeerLiveControl) && liveControl}
       </div>
     </div>
   )

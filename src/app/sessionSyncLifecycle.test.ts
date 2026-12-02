@@ -189,3 +189,601 @@ describe('frame-matching synchronization lifecycle', () => {
     expect(await session.syncPlaybackToLive('official')).toBe(false)
   })
 })
+
+describe('auto-align live-lag recovery prompt and one-click retry', () => {
+  async function liveHarness(options: {
+    official: { start: number; end: number; current: number }
+    commentary: { start: number; end: number; current: number }
+    measureFrames: (request: FrameMeasureRequest) => Promise<FrameMeasurement>
+  }) {
+    session = new Session({ measureFrames: options.measureFrames })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    for (const role of ['official', 'commentary'] as const) {
+      const cfg = options[role]
+      Object.defineProperty(session.engine.element(role), 'videoWidth', { configurable: true, value: 1920 })
+      Object.defineProperty(session.engine.element(role), 'videoHeight', { configurable: true, value: 1080 })
+      primeMediaElement(session.engine.element(role), {
+        duration: Infinity,
+        seekableStart: cfg.start,
+        seekableEnd: cfg.end,
+        currentTime: cfg.current,
+      })
+    }
+    await session.setPlaying(true)
+    vi.spyOn(session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(async ms => {
+      for (const role of ['official', 'commentary'] as const) {
+        const video = session.engine.element(role)
+        const cfg = options[role]
+        primeMediaElement(video, {
+          duration: Infinity,
+          seekableStart: cfg.start,
+          seekableEnd: Math.max(cfg.end, video.currentTime + ms / 1000 * video.playbackRate),
+          currentTime: video.currentTime + ms / 1000 * video.playbackRate,
+        })
+      }
+    })
+  }
+
+  function okEstimate(residual: number, appliedOffset: number): FrameMeasurement {
+    const total = appliedOffset + residual
+    return {
+      samples: { official: 24, commentary: 24 },
+      estimate: {
+        status: 'ok',
+        residualSeconds: residual,
+        totalOffsetSeconds: total,
+        direction: Math.abs(total) <= 0.1 ? 'none' : total > 0 ? 'official' : 'commentary',
+        rewindSeconds: Math.abs(total) <= 0.1 ? 0 : Math.abs(total),
+        confidence: 0.96,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 24,
+        commentaryEvents: 24,
+      },
+    }
+  }
+
+  it('offers align-live-lag recovery when >60s failure has commentary live lag, then syncs both to live and aligns', async () => {
+    let call = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      call += 1
+      if (call === 1) {
+        return {
+          samples: { official: 120, commentary: 120 },
+          reason: 'offset-out-of-range',
+          measuredResidualSeconds: 75,
+          measuredOffsetSeconds: 75,
+          message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+        }
+      }
+      const residual = request.fresh ? 0 : 12 - request.appliedOffsetSeconds
+      return okEstimate(residual, request.appliedOffsetSeconds)
+    })
+    await liveHarness({
+      official: { start: 100, end: 200, current: 197 },
+      commentary: { start: 50, end: 160, current: 100 },
+      measureFrames,
+    })
+
+    const failed = await session.syncNow()
+    expect(failed.failure?.kind).toBe('frame-match')
+    const recovery = session.flush().playbackRecovery
+    expect(recovery).toMatchObject({
+      kind: 'align-live-lag',
+      reason: 'offset-out-of-range',
+      gapSeconds: 75,
+    })
+    expect(recovery?.kind === 'align-live-lag' ? recovery.behindSeconds : 0).toBeCloseTo(57, 1)
+
+    const recovered = await session.syncLiveAndAlign()
+    expect(recovered.phase).toBe('done')
+    expect(recovered.applied).toBe(true)
+    expect(measureFrames.mock.calls[1]![0].windowMs).toBeGreaterThanOrEqual(75_000)
+    expect(session.engine.element('commentary').currentTime).toBeGreaterThanOrEqual(156.5)
+    expect(session.flush().offsetSeconds).toBeCloseTo(12, 1)
+    expect(session.flush().playbackRecovery).toBeNull()
+  })
+
+  it('does not offer align-live-lag when >60s failure occurs with both streams already at live edge or wrong side lagging', async () => {
+    const measureFrames = vi.fn(async (): Promise<FrameMeasurement> => ({
+      samples: { official: 120, commentary: 120 },
+      reason: 'offset-out-of-range',
+      measuredResidualSeconds: 75,
+      measuredOffsetSeconds: 75,
+      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+    }))
+    // Official is ahead by +75 s AND official itself is behind live (commentary already at live edge).
+    // Syncing to live would make the gap worse (+95 s), so no live-sync recovery prompt should be offered.
+    await liveHarness({
+      official: { start: 100, end: 200, current: 177 },
+      commentary: { start: 50, end: 150, current: 147 },
+      measureFrames,
+    })
+    await session.syncNow()
+    expect(session.flush().playbackRecovery).toBeNull()
+  })
+
+  it('offers align-live-lag on buffer-limit with peer live lag and clears partial rewind before retrying', async () => {
+    let call = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      call += 1
+      if (call === 1) return okEstimate(45, request.appliedOffsetSeconds)
+      const residual = request.fresh ? 0 : 5 - request.appliedOffsetSeconds
+      return okEstimate(residual, request.appliedOffsetSeconds)
+    })
+    // Official only has 10 s rewind buffer; commentary lagged 40 s behind its safe live target (147).
+    await liveHarness({
+      official: { start: 187, end: 200, current: 197 },
+      commentary: { start: 80, end: 150, current: 107 },
+      measureFrames,
+    })
+
+    const failed = await session.syncNow()
+    expect(failed.failure?.kind).toBe('buffer-limit')
+    expect(session.flush()).toMatchObject({
+      appliedRewind: { official: 10, commentary: 0 },
+      requestedOffsetSeconds: 45,
+      playbackRecovery: {
+        kind: 'align-live-lag',
+        reason: 'buffer-limit',
+      },
+    })
+
+    // Clicking syncLiveAndAlign ignores the partial alignment, jumps BOTH streams to safe live targets, and retries.
+    const recovered = await session.syncLiveAndAlign()
+    expect(recovered.phase).toBe('done')
+    expect(recovered.applied).toBe(true)
+    expect(session.engine.element('commentary').currentTime).toBeGreaterThanOrEqual(146.5)
+    expect(session.flush().offsetSeconds).toBeCloseTo(5, 1)
+    expect(session.flush().playbackRecovery).toBeNull()
+  })
+
+  it('does not offer align-live-lag on buffer-limit when peer is already at live edge', async () => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> =>
+      okEstimate(25, request.appliedOffsetSeconds))
+    // Natural 25 s delay: official only has 10 s buffer, commentary is ALREADY at safe live target (147).
+    await liveHarness({
+      official: { start: 187, end: 200, current: 197 },
+      commentary: { start: 80, end: 150, current: 147 },
+      measureFrames,
+    })
+
+    const failed = await session.syncNow()
+    expect(failed.failure?.kind).toBe('buffer-limit')
+    expect(session.flush().playbackRecovery).toBeNull()
+  })
+
+  it('offers align-live-lag on no-match failure when a live stream lags behind live edge and supports dismiss', async () => {
+    const measureFrames = vi.fn(async (): Promise<FrameMeasurement> => ({
+      samples: { official: 120, commentary: 120 },
+      reason: 'no-match',
+      message: '未找到相同画面，请确认两路是同一局同视角比赛（差值不超过 60 秒）',
+    }))
+    await liveHarness({
+      official: { start: 100, end: 200, current: 197 },
+      commentary: { start: 0, end: 200, current: 110 },
+      measureFrames,
+    })
+
+    await session.syncNow()
+    expect(session.flush().playbackRecovery).toMatchObject({
+      kind: 'align-live-lag',
+      reason: 'no-match',
+    })
+    session.dismissPlaybackRecovery()
+    expect(session.flush().playbackRecovery).toBeNull()
+  })
+
+  it('aborts syncLiveAndAlign cleanly without launching syncNow when cancelled mid-live-seek', async () => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> =>
+      okEstimate(0, request.appliedOffsetSeconds))
+    await liveHarness({
+      official: { start: 100, end: 200, current: 199.5 },
+      commentary: { start: 50, end: 160, current: 100 },
+      measureFrames,
+    })
+    const originalSeek = session.engine.seek.bind(session.engine)
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async (role, target) => {
+      await held
+      return originalSeek(role, target)
+    })
+
+    const running = session.syncLiveAndAlign()
+    for (let i = 0; i < 10; i++) await Promise.resolve()
+    expect(session.flush().liveSyncingForAlign).toBe(true)
+    session.cancelAutoSync()
+    release()
+    const result = await running
+    expect(result.failure?.kind).toBe('cancelled')
+    expect(measureFrames).not.toHaveBeenCalled()
+    expect(session.flush().liveSyncingForAlign).toBe(false)
+  })
+
+  it('waits for an in-flight live seek before applying a manual offset so the manual offset uses the post-live baseline', async () => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> =>
+      okEstimate(0, request.appliedOffsetSeconds))
+    await liveHarness({
+      official: { start: 100, end: 200, current: 197 },
+      commentary: { start: 50, end: 160, current: 100 },
+      measureFrames,
+    })
+    // Official already carries 10 s rewind (at 187).
+    await session.applyOffset(10)
+    expect(session.engine.element('official').currentTime).toBeCloseTo(187, 2)
+
+    const originalSeek = session.engine.seek.bind(session.engine)
+    let releaseOfficial!: () => void
+    const heldOfficial = new Promise<void>(resolve => { releaseOfficial = resolve })
+    let releaseCommentary!: () => void
+    const heldCommentary = new Promise<void>(resolve => { releaseCommentary = resolve })
+    let interceptLive = true
+    vi.spyOn(session.engine, 'seek').mockImplementation(async (role, target) => {
+      if (interceptLive && role === 'official' && target > 194) {
+        await heldOfficial
+        return originalSeek(role, target)
+      }
+      if (interceptLive && role === 'commentary' && target > 150) {
+        await heldCommentary
+        return originalSeek(role, target)
+      }
+      return originalSeek(role, target)
+    })
+
+    const running = session.syncLiveAndAlign()
+    for (let i = 0; i < 10; i++) await Promise.resolve()
+    // While official's live seek has NOT settled yet, user applies manual offset +10 s.
+    const manual = session.applyOffset(10)
+    interceptLive = false
+    releaseOfficial()
+    releaseCommentary()
+    const [result] = await Promise.all([running, manual])
+    expect(result.failure?.kind).toBe('cancelled')
+    expect(measureFrames).not.toHaveBeenCalled()
+    // Official jumped to 197 (applied=0), then manual applyOffset(10) rewound it to 187 (applied=10).
+    expect(session.engine.element('official').currentTime).toBeCloseTo(187, 2)
+    expect(session.flush()).toMatchObject({ appliedRewind: { official: 10, commentary: 0 }, requestedOffsetSeconds: 10 })
+  })
+
+  it.each(['cancel', 'pause', 'suspend', 'source'] as const)('does not issue queued live seeks if %s occurs before playbackDrain runs', async action => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> =>
+      okEstimate(0, request.appliedOffsetSeconds))
+    await liveHarness({
+      official: { start: 100, end: 200, current: 180 },
+      commentary: { start: 50, end: 160, current: 100 },
+      measureFrames,
+    })
+    const originalSeek = session.engine.seek.bind(session.engine)
+    let releaseFirst!: () => void
+    const firstHeld = new Promise<void>(resolve => { releaseFirst = resolve })
+    const seekSpy = vi.spyOn(session.engine, 'seek').mockImplementationOnce(async (role, target) => {
+      await firstHeld
+      return originalSeek(role, target)
+    })
+
+    const prior = session.seekPlayback('official', -2)
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+    const queued = session.syncLiveAndAlign()
+    if (action === 'cancel') session.cancelAutoSync()
+    if (action === 'pause') await session.setPlaying(false)
+    if (action === 'suspend') session.suspend()
+    if (action === 'source') await session.loadSource('official', { ...source, url: 'https://example.test/replaced.mp4' })
+    releaseFirst()
+    await prior
+    const result = await queued
+    expect(result.failure?.kind).toBe('cancelled')
+    expect(seekSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { landed: 171, label: 'only 1 s forward' },
+    { landed: 193.1, label: '3.9 s short of safe live target' },
+  ])('rejects an incomplete live seek landing ($label) and keeps the recovery prompt visible', async ({ landed }) => {
+    const measureFrames = vi.fn(async (): Promise<FrameMeasurement> => ({
+      samples: { official: 120, commentary: 120 },
+      reason: 'offset-out-of-range',
+      measuredResidualSeconds: -75,
+      measuredOffsetSeconds: -75,
+      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+    }))
+    await liveHarness({
+      official: { start: 100, end: 200, current: 170 },
+      commentary: { start: 50, end: 160, current: 157 },
+      measureFrames,
+    })
+    await session.syncNow()
+    expect(session.flush().playbackRecovery?.kind).toBe('align-live-lag')
+    measureFrames.mockClear()
+
+    const official = session.engine.element('official')
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async () => {
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: landed })
+      return false
+    })
+
+    const result = await session.syncLiveAndAlign()
+    expect(result.failure?.kind).toBe('seek-failed')
+    expect(measureFrames).not.toHaveBeenCalled()
+    expect(session.flush().notices[0]?.text).toBe('未能同步到最新直播进度，请稍后重试')
+    expect(session.flush().playbackRecovery?.kind).toBe('align-live-lag')
+  })
+
+  it('does not turn natural live playback during a failed independent live seek into a rewind deduction', async () => {
+    await liveHarness({
+      official: { start: 100, end: 200, current: 197 },
+      commentary: { start: 50, end: 160, current: 157 },
+      measureFrames: async request => okEstimate(0, request.appliedOffsetSeconds),
+    })
+    // Rewind both equally by 10 s (unaligned: net offset 0, each carries 10 s rewind).
+    await session.seekPlayback('official', -10)
+    await session.seekPlayback('commentary', -10)
+    expect(session.flush().appliedRewind).toEqual({ official: 10, commentary: 10 })
+
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    // Official's seek fails after 2 s during which live playback & seekableEnd naturally advanced +2 s;
+    // commentary reaches its live edge cleanly. Official must keep its full 10 s rewind!
+    vi.spyOn(session.engine, 'seek').mockImplementation(async (role, target) => {
+      if (role === 'official') {
+        primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 189 })
+        return false
+      }
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 162, currentTime: target })
+      return true
+    })
+
+    expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(false)
+    expect(session.flush().appliedRewind).toEqual({ official: 10, commentary: 0 })
+  })
+
+  it('rejects align-live-lag on forward VOD clamp, unrecoverable >60 s gaps, mixed VOD residual >60 s, insufficient peer lag, or equal no-match lag', async () => {
+    // 1. >60 s with only 5 s live lag -> post-sync gap still 70 s (> 60 s): no prompt.
+    await liveHarness({
+      official: { start: 100, end: 200, current: 197 },
+      commentary: { start: 50, end: 150, current: 142 },
+      measureFrames: async () => ({
+        samples: { official: 120, commentary: 120 },
+        reason: 'offset-out-of-range',
+        measuredResidualSeconds: 75,
+        measuredOffsetSeconds: 75,
+        message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+      }),
+    })
+    await session.syncNow()
+    expect(session.flush().playbackRecovery).toBeNull()
+    session.dispose()
+
+    // 2. Mixed VOD (official rewound 20 s) + live commentary lagging 10 s, residual 65 s -> post-sync total 75 s (> 60 s): no prompt.
+    session = new Session({
+      measureFrames: async () => ({
+        samples: { official: 120, commentary: 120 },
+        reason: 'offset-out-of-range',
+        measuredResidualSeconds: 65,
+        measuredOffsetSeconds: 85,
+        message: '两路相差约 85 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+      }),
+    })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    primeMediaElement(session.engine.element('official'), { duration: 600, currentTime: 100 })
+    primeMediaElement(session.engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 150, currentTime: 137 })
+    await session.setPlaying(true)
+    await session.applyOffset(20)
+    await session.syncNow()
+    expect(session.flush().playbackRecovery).toBeNull()
+    session.dispose()
+
+    // 2b. Mixed VOD (commentary VOD rewound 30 s) + live official lagging 15 s, residual 65 s ->
+    // post-sync total is 50 s (<= 60 s) BUT post-sync playhead residual is 80 s (> 60 s): no prompt.
+    session = new Session({
+      measureFrames: async () => ({
+        samples: { official: 120, commentary: 120 },
+        reason: 'offset-out-of-range',
+        measuredResidualSeconds: 65,
+        measuredOffsetSeconds: 35,
+        message: '两路相差约 65 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+      }),
+    })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    primeMediaElement(session.engine.element('official'), { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 182 })
+    primeMediaElement(session.engine.element('commentary'), { duration: 600, currentTime: 100 })
+    await session.setPlaying(true)
+    await session.applyOffset(-30)
+    await session.syncNow()
+    expect(session.flush().playbackRecovery).toBeNull()
+    session.dispose()
+
+    // 2c. Mixed VOD (commentary VOD carrying 30 s rewind) + live official lagging 20 s on no-match: no prompt.
+    session = new Session({
+      measureFrames: async () => ({
+        samples: { official: 120, commentary: 120 },
+        reason: 'no-match',
+        message: '未找到相同画面，请确认两路是同一局同视角比赛（差值不超过 60 秒）',
+      }),
+    })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    primeMediaElement(session.engine.element('official'), { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 177 })
+    primeMediaElement(session.engine.element('commentary'), { duration: 600, currentTime: 100 })
+    await session.setPlaying(true)
+    await session.applyOffset(-30)
+    await session.syncNow()
+    expect(session.flush().playbackRecovery).toBeNull()
+    session.dispose()
+
+    // 3. buffer-limit where shortfall is 35 s but commentary only lags 2 s: no prompt.
+    await liveHarness({
+      official: { start: 187, end: 200, current: 197 },
+      commentary: { start: 80, end: 150, current: 145 },
+      measureFrames: async request => okEstimate(45, request.appliedOffsetSeconds),
+    })
+    const limited = await session.syncNow()
+    expect(limited.failure?.kind).toBe('buffer-limit')
+    expect(session.flush().playbackRecovery).toBeNull()
+    session.dispose()
+
+    // 4. Forward clamp on VOD (official at 90/100 unwinding 20 s hits end at 100) with lagging live commentary: no prompt.
+    session = new Session({
+      measureFrames: async request => okEstimate(-20, request.appliedOffsetSeconds),
+    })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    primeMediaElement(session.engine.element('official'), { duration: 100, currentTime: 100 })
+    primeMediaElement(session.engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 150, currentTime: 137 })
+    await session.setPlaying(true)
+    await session.applyOffset(20)
+    // Official moved to 80; advance to 90 so unwinding 20 s asks for 110 > 100 (forward clamp!).
+    primeMediaElement(session.engine.element('official'), { duration: 100, currentTime: 90 })
+    const forwardClamped = await session.syncNow()
+    expect(forwardClamped.failure?.kind).toBe('buffer-limit')
+    expect(session.flush().playbackRecovery).toBeNull()
+    session.dispose()
+
+    // 5. no-match where both live streams lag equally (20 s each -> differential lag 0): no prompt.
+    await liveHarness({
+      official: { start: 100, end: 200, current: 177 },
+      commentary: { start: 50, end: 150, current: 127 },
+      measureFrames: async () => ({
+        samples: { official: 120, commentary: 120 },
+        reason: 'no-match',
+        message: '未找到相同画面，请确认两路是同一局同视角比赛（差值不超过 60 秒）',
+      }),
+    })
+    await session.syncNow()
+    expect(session.flush().playbackRecovery).toBeNull()
+  })
+
+  it('still offers align-live-lag when a forward buffer-limit clamp hits a live stream whose stale rewind can be reset', async () => {
+    // Official live stream carries a stale 20 s rewind while already near seekableEnd (unwinding hits forward clamp);
+    // commentary live stream lags 20 s behind its safe live target -> syncing both resets the live baseline and recovers!
+    await liveHarness({
+      official: { start: 100, end: 200, current: 197 },
+      commentary: { start: 50, end: 180, current: 157 },
+      measureFrames: async request => okEstimate(-20, request.appliedOffsetSeconds),
+    })
+    await session.applyOffset(20)
+    // Simulate official's playhead sitting near the safe live target while still carrying stale applied.official = 20.
+    primeMediaElement(session.engine.element('official'), { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 195.5 })
+    const failed = await session.syncNow()
+    expect(failed.failure?.kind).toBe('buffer-limit')
+    expect(session.flush().playbackRecovery).toMatchObject({ kind: 'align-live-lag', reason: 'buffer-limit' })
+  })
+
+  it('refuses syncLiveAndAlign when playback is paused without moving streams, clearing prompt, or re-authorizing', async () => {
+    const measureFrames = vi.fn(async (): Promise<FrameMeasurement> => ({
+      samples: { official: 120, commentary: 120 },
+      reason: 'offset-out-of-range',
+      measuredResidualSeconds: 75,
+      measuredOffsetSeconds: 75,
+      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+    }))
+    await liveHarness({
+      official: { start: 100, end: 200, current: 197 },
+      commentary: { start: 50, end: 160, current: 100 },
+      measureFrames,
+    })
+    await session.syncNow()
+    expect(session.flush().playbackRecovery?.kind).toBe('align-live-lag')
+    // Revoke authorization and pause playback before clicking the recovery button.
+    session.cancelAutoSync()
+    await session.setPlaying(false)
+    const seekSpy = vi.spyOn(session.engine, 'seek')
+
+    const result = await session.syncLiveAndAlign()
+    expect(result.failure?.kind).toBe('not-ready')
+    expect(seekSpy).not.toHaveBeenCalled()
+    expect(session.flush().playbackRecovery?.kind).toBe('align-live-lag')
+    expect(session.flush().autoSync.authorized).toBe(false)
+  })
+
+  it('does not report a stale buffer-limit when the second role live window grows during the first seek', async () => {
+    let call = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      call += 1
+      return okEstimate(call === 1 ? 10 : 0, request.appliedOffsetSeconds)
+    })
+    await liveHarness({
+      official: { start: 0, end: 110, current: 100 },
+      commentary: { start: 0, end: 110, current: 100 },
+      measureFrames,
+    })
+    // Both streams start rewound by 5 s (at 95 s); shrink commentary seekableEnd to 98 s so initial plan looks clamped.
+    await session.seekPlayback('official', -5)
+    await session.seekPlayback('commentary', -5)
+    primeMediaElement(session.engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 98, currentTime: 95 })
+    const originalSeek = session.engine.seek.bind(session.engine)
+    vi.spyOn(session.engine, 'seek').mockImplementation(async (role, target) => {
+      const ok = await originalSeek(role, target)
+      if (role === 'official') {
+        // Commentary live window grows to 105 s (safe target 102 s) before commentary's forward unwind seek runs.
+        primeMediaElement(session.engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 105, currentTime: 95 })
+      }
+      return ok
+    })
+
+    const result = await session.syncNow()
+    expect(result.phase).toBe('done')
+    expect(result.failure).toBeNull()
+  })
+
+  it('publishes verification-phase buffer-limit plan and target offset and offers recovery when peer lag covers shortfall', async () => {
+    let call = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      call += 1
+      // Initial pass asks for 10 s rewind (fits in 15 s buffer); verification reveals another 20 s needed (total 30 s, shortfall 15 s).
+      if (call === 1) return okEstimate(10, request.appliedOffsetSeconds)
+      return okEstimate(20, request.appliedOffsetSeconds)
+    })
+    await liveHarness({
+      official: { start: 182, end: 200, current: 197 },
+      commentary: { start: 80, end: 150, current: 120 },
+      measureFrames,
+    })
+
+    const failed = await session.syncNow()
+    expect(failed.failure?.kind).toBe('buffer-limit')
+    const snap = session.flush()
+    expect(snap.requestedOffsetSeconds).toBeCloseTo(30, 1)
+    expect(snap.lastPlan?.limitReason).toBe('buffer-limit')
+    expect(snap.playbackRecovery).toMatchObject({ kind: 'align-live-lag', reason: 'buffer-limit' })
+  })
+
+  it('aborts with not-ready while retaining the recovery prompt if post-seek decoding readiness times out', async () => {
+    vi.useFakeTimers()
+    const measureFrames = vi.fn(async (): Promise<FrameMeasurement> => ({
+      samples: { official: 120, commentary: 120 },
+      reason: 'offset-out-of-range',
+      measuredResidualSeconds: 75,
+      measuredOffsetSeconds: 75,
+      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+    }))
+    await liveHarness({
+      official: { start: 100, end: 200, current: 197 },
+      commentary: { start: 50, end: 160, current: 100 },
+      measureFrames,
+    })
+    await session.syncNow()
+    expect(session.flush().playbackRecovery?.kind).toBe('align-live-lag')
+    measureFrames.mockClear()
+    session.cancelAutoSync()
+
+    const originalSeek = session.engine.seek.bind(session.engine)
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async (role, target) => {
+      const ok = await originalSeek(role, target)
+      Object.defineProperty(session.engine.element(role), 'readyState', { configurable: true, value: 2 })
+      return ok
+    })
+
+    const running = session.syncLiveAndAlign()
+    await vi.advanceTimersByTimeAsync(5_500)
+    const result = await running
+    expect(result.failure?.kind).toBe('not-ready')
+    expect(measureFrames).not.toHaveBeenCalled()
+    expect(session.flush().autoSync.authorized).toBe(false)
+    expect(session.flush().liveSyncingForAlign).toBe(false)
+    expect(session.flush().playbackRecovery?.kind).toBe('align-live-lag')
+  })
+})

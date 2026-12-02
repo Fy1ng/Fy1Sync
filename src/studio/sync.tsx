@@ -87,7 +87,7 @@ export function SyncCapsule(): React.ReactNode {
     nudge(direction, nudgeStepFor(modifier.current.current, settings.smallStepSeconds, settings.largeStepSeconds))
   }
 
-  const state: StripState = running || session.offsetBusy ? 'working'
+  const state: StripState = running || session.offsetBusy || snapshot.liveSyncingForAlign ? 'working'
     : bufferLimited ? 'short'
       : incomplete || autoSync.phase === 'failed' ? 'failed'
         : autoSync.phase === 'done' && autoSync.authorized && autoSync.lastResult?.applied && !autoSync.lastResult.dryRun ? 'locked'
@@ -204,7 +204,7 @@ function OffsetEditor({ value, onDone }: { value: number; onDone: () => void }):
 }
 
 export function startAutoAlign(session: Session): void {
-  if (!session.snapshot.autoSync.ready) return
+  if (!session.snapshot.autoSync.ready || session.snapshot.liveSyncingForAlign) return
   void session.syncNow()
 }
 
@@ -214,16 +214,17 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
   const menu = usePopover()
   const { autoSync, settings } = snapshot
   const running = autoSync.phase !== 'idle' && autoSync.phase !== 'done' && autoSync.phase !== 'failed'
-  const busy = running || session.offsetBusy
+  const activeRun = running || snapshot.liveSyncingForAlign
+  const busy = activeRun || session.offsetBusy
   const bothReady = autoSync.ready
   const result = autoSync.lastResult
 
   return (
     <div className="align">
-      {running ? (
+      {activeRun ? (
         <button type="button" className="align-main is-running" onClick={() => session.cancelAutoSync()}
           title="停止对齐">
-          <span className="align-phase">{PHASE[autoSync.phase]}</span>
+          <span className="align-phase">{snapshot.liveSyncingForAlign ? '同步时间…' : PHASE[autoSync.phase]}</span>
           <Icon name="close" />
         </button>
       ) : (
@@ -307,8 +308,27 @@ export function PlaybackRecoveryPrompt(): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const recovery = snapshot.playbackRecovery
   if (!recovery) return null
-  const busy = session.autoSync.isRunning || session.offsetBusy
+  const busy = session.autoSync.isRunning || session.offsetBusy || snapshot.liveSyncingForAlign
   const ready = snapshot.autoSync.ready
+  if (recovery.kind === 'align-live-lag') {
+    const behindRounded = Math.max(1, Math.round(recovery.behindSeconds))
+    const text = recovery.reason === 'offset-out-of-range'
+      ? (recovery.gapSeconds !== null
+          ? `两路相差约 ${Math.round(recovery.gapSeconds)} 秒，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
+          : `两路偏差超出 60 秒，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`)
+      : recovery.reason === 'buffer-limit'
+        ? `缓冲不足且直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
+        : `暂未找到共同画面，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
+    return (
+      <div className="prompt" role="status">
+        <span className="prompt-text">{text}</span>
+        <button type="button" className="btn-solid small" disabled={busy || !ready}
+          onClick={() => void session.syncLiveAndAlign()}>同步时间并重新对齐</button>
+        <button type="button" className="btn-quiet small" disabled={busy}
+          onClick={() => session.dismissPlaybackRecovery()}>暂不处理</button>
+      </div>
+    )
+  }
   return (
     <div className="prompt" role="status">
       <span className="prompt-text">{recovery.kind === 'reconnect'

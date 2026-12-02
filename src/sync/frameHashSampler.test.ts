@@ -184,6 +184,7 @@ describe('FrameHashSampler guidance messages', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     const result = await pending
     expect(result.message).toBe('暂未对上，若两路差几十秒请多播一会儿再试')
+    expect(result.reason).toBe('no-match')
     expect(statuses).toContain('暂未对上，若两路差几十秒请多播一会儿再试')
     sampler.dispose()
   })
@@ -200,6 +201,7 @@ describe('FrameHashSampler guidance messages', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     const result = await pending
     expect(result.message).toBe('未找到相同画面，请确认两路是同一局同视角比赛（差值不超过 60 秒）')
+    expect(result.reason).toBe('no-match')
     sampler.dispose()
   })
 
@@ -219,6 +221,110 @@ describe('FrameHashSampler guidance messages', () => {
     await vi.advanceTimersByTimeAsync(100)
     const result = await pending
     expect(result.message).toBe('两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间')
+    expect(result.reason).toBe('offset-out-of-range')
+    expect(result.measuredResidualSeconds).toBeCloseTo(75, 2)
+    expect(result.measuredOffsetSeconds).toBeCloseTo(75, 2)
+    sampler.dispose()
+  })
+
+  it('preserves non-lag rejection reasons and resets worker history when revision changed before measure', async () => {
+    const videos = { official: makeVideo('official', 120), commentary: makeVideo('commentary', 40) }
+    const revisions = {
+      official: { sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 },
+      commentary: { sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 },
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
+      onStatus: () => {},
+    })
+    const posted: HashRequest[] = []
+    const originalPost = workerInstance!.postMessage.bind(workerInstance!)
+    workerInstance!.postMessage = message => { posted.push(message); originalPost(message) }
+    frameCallbackOfficial?.(120)
+    frameCallbackCommentary?.(40)
+    revisions.commentary.sourceGeneration = 2
+    workerInstance!.nextResponse = {
+      match: { status: 'rejected', reason: 'static-sequence' },
+      counts: { official: 40, commentary: 40 },
+      historySpan: { official: 20, commentary: 20 },
+      coarse: false,
+    }
+    const pending = sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(10_000)
+    const result = await pending
+    expect(result.reason).toBe('static-sequence')
+    expect(posted).toContainEqual({ type: 'reset', role: 'commentary' })
+    sampler.dispose()
+  })
+
+  it('returns interrupted instead of no-match if revision changes while the final worker query is in flight', async () => {
+    const videos = { official: makeVideo('official', 120), commentary: makeVideo('commentary', 40) }
+    const revisions = {
+      official: { sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 },
+      commentary: { sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 },
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
+      onStatus: () => {},
+    })
+    let heldReply: (() => void) | null = null
+    let queryCount = 0
+    workerInstance!.postMessage = message => {
+      if (message.type !== 'match') return
+      queryCount += 1
+      const respond = () => workerInstance!.onmessage?.({
+        data: {
+          type: 'result',
+          id: message.id,
+          match: { status: 'rejected', reason: 'no-candidates' },
+          counts: { official: 40, commentary: 40 },
+          historySpan: { official: 20, commentary: 20 },
+          coarse: false,
+        },
+      } as MessageEvent<HashResponse>)
+      // Let earlier queries settle normally; hold the final query across the 9000 ms window deadline
+      // and reply before the query's own 5000 ms timeout.
+      if (queryCount < 18) queueMicrotask(respond)
+      else heldReply = respond
+    }
+    const pending = sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(9000)
+    expect(heldReply).not.toBeNull()
+    revisions.official.observationRevision = 1
+    await vi.advanceTimersByTimeAsync(200)
+    heldReply!()
+    const result = await pending
+    expect(result.reason).toBe('interrupted')
+    sampler.dispose()
+  })
+
+  it('finds a delayed overlap inside the extended 75 s post-live-sync detection window', async () => {
+    const { sampler } = mount()
+    const pairs = Array.from({ length: 24 }, (_, i) => ({ a: 100 + i * 0.2, b: 100 + i * 0.2, cost: 0.01 }))
+    workerInstance!.nextResponse = {
+      match: { status: 'rejected', reason: 'no-candidates' },
+      counts: { official: 40, commentary: 40 },
+      historySpan: { official: 10, commentary: 10 },
+      coarse: false,
+    }
+    const pending = sampler.measure({ windowMs: 75_000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    // Past the old 9 s window (at 62.45 s), common frames finally overlap at a 60 s natural offset.
+    await vi.advanceTimersByTimeAsync(62_450)
+    workerInstance!.nextResponse = {
+      match: { status: 'ok', offset: 0, residual: 0.01, span: 4.6, pairs, confidence: 0.95 },
+      counts: { official: 200, commentary: 200 },
+      historySpan: { official: 62, commentary: 62 },
+      coarse: true,
+    }
+    frameCallbackOfficial?.(180)
+    frameCallbackCommentary?.(120)
+    await vi.advanceTimersByTimeAsync(100)
+    const result = await pending
+    expect(result.estimate?.totalOffsetSeconds).toBeCloseTo(60, 1)
     sampler.dispose()
   })
 

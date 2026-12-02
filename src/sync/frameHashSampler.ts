@@ -5,8 +5,26 @@ import type { HashFrame, HashMatch } from './frameHashCore.mjs'
 import type { OffsetEstimate } from '../core/offsetEstimator'
 import { isContinuousPlaybackPosition } from './peerSyncModel'
 
+export type FrameMatchFailureReason =
+  | 'offset-out-of-range'
+  | 'no-match'
+  | 'ambiguous-sequence'
+  | 'static-sequence'
+  | 'inconsistent-motion'
+  | 'not-playable'
+  | 'interrupted'
+  | 'cancelled'
+  | 'worker-error'
+
 export interface FrameMeasurement {
-  estimate?: OffsetEstimate; message?: string; samples: Record<SourceRole, number>
+  estimate?: OffsetEstimate
+  message?: string
+  reason?: FrameMatchFailureReason
+  /** Signed playhead gap (official ahead of commentary) when out of range. */
+  measuredResidualSeconds?: number
+  /** Signed total offset when out of range. */
+  measuredOffsetSeconds?: number
+  samples: Record<SourceRole, number>
 }
 export interface FrameMeasureRequest {
   windowMs: number; appliedOffsetSeconds: number; fresh: boolean; signal: { readonly aborted: boolean }
@@ -377,26 +395,38 @@ export class FrameHashSampler {
   async measure(request: FrameMeasureRequest): Promise<FrameMeasurement> {
     this.active = true
     const started = performance.now()
+    for (const role of SOURCE_ROLES) {
+      const video = this.options.video(role)
+      if (this.observations[role] && Number.isFinite(video.currentTime)) {
+        this.observe(role, video.currentTime, started)
+      }
+    }
     const epochs = SOURCE_ROLES.map(role => this.captureEpochs(role).shortEpoch)
     const samples = { official: 0, commentary: 0 }
     let message = '尚未取得足够的共同画面，请继续播放后重试'
+    let failureReason: FrameMatchFailureReason = 'no-match'
     if (request.fresh) this.post({ type: 'fresh', since: started })
     try {
       const duration = Math.max(request.windowMs, request.fresh ? 6000 : 9000)
       while (performance.now() - started < duration) {
-        if (request.signal.aborted || this.disposed) return { samples, message: '画面匹配已取消' }
-        if (!this.playable()) return { samples, message: '两路画面需要保持播放，请等待缓冲完成后重试' }
-        if (this.fatalError) return { samples, message: this.fatalError }
+        if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
+        if (!this.playable()) return { samples, reason: 'not-playable', message: '两路画面需要保持播放，请等待缓冲完成后重试' }
+        if (this.fatalError) return { samples, reason: 'worker-error', message: this.fatalError }
         if (this.softError) message = this.softError
         await new Promise(resolve => setTimeout(resolve, 500))
-        if (request.signal.aborted || this.disposed) return { samples, message: '画面匹配已取消' }
-        if (this.fatalError) return { samples, message: this.fatalError }
+        if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
+        if (this.fatalError) return { samples, reason: 'worker-error', message: this.fatalError }
         if (SOURCE_ROLES.some((role, i) => this.captureEpochs(role).shortEpoch !== epochs[i])) {
-          return { samples, message: '画面匹配期间发生换源或跳转，请重试' }
+          return { samples, reason: 'interrupted', message: '画面匹配期间发生换源或跳转，请重试' }
         }
         if (!this.worker) continue
         const response = await this.query(request.fresh)
-        if (!response || request.signal.aborted || this.disposed) {
+        if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
+        if (this.fatalError) return { samples, reason: 'worker-error', message: this.fatalError }
+        if (SOURCE_ROLES.some((role, i) => this.captureEpochs(role).shortEpoch !== epochs[i])) {
+          return { samples, reason: 'interrupted', message: '画面匹配期间发生换源或跳转，请重试' }
+        }
+        if (!response) {
           if (this.softError) message = this.softError
           continue
         }
@@ -404,6 +434,8 @@ export class FrameHashSampler {
         const match = response.match
         if (match.status !== 'ok' || match.offset === undefined || (match.pairs?.length ?? 0) < 20
           || (match.span ?? 0) < 1.25 || (match.residual ?? Infinity) > (response.coarse ? 0.1 : 0.025)) {
+          failureReason = match.reason === 'ambiguous-sequence' || match.reason === 'static-sequence'
+            || match.reason === 'inconsistent-motion' ? match.reason : 'no-match'
           message = describeRejection(match.reason, response.historySpan ?? { official: 0, commentary: 0 })
           this.options.onStatus(message)
           continue
@@ -416,15 +448,18 @@ export class FrameHashSampler {
         const currentB = b.media + (wall - b.wall) / 1000 * b.rate
         const residual = currentA - currentB - match.offset
         const total = request.appliedOffsetSeconds + residual
-        if (!Number.isFinite(total) || Math.abs(total) > 60) {
+        const round = (value: number): number => Math.round(value * 1000) / 1000
+        if (!Number.isFinite(total) || Math.abs(round(total)) > 60) {
           return {
             samples,
+            reason: 'offset-out-of-range',
+            ...(Number.isFinite(residual) ? { measuredResidualSeconds: round(residual) } : {}),
+            ...(Number.isFinite(total) ? { measuredOffsetSeconds: round(total) } : {}),
             message: Number.isFinite(total)
               ? `两路相差约 ${Math.round(Math.abs(total))} 秒（最多支持 60 秒），请确认是同一局或先同步时间`
               : '两路偏差超出 60 秒可调整范围，请确认是同一局或先同步时间',
           }
         }
-        const round = (value: number): number => Math.round(value * 1000) / 1000
         this.options.onStatus('已找到共同画面')
         return { samples, estimate: {
           status: 'ok', residualSeconds: round(residual), totalOffsetSeconds: round(total),
@@ -434,7 +469,7 @@ export class FrameHashSampler {
           officialEvents: match.pairs!.length, commentaryEvents: match.pairs!.length,
         } }
       }
-      return { samples, message }
+      return { samples, reason: failureReason, message }
     } finally { this.active = false }
   }
 
