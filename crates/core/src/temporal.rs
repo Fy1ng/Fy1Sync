@@ -244,9 +244,27 @@ pub fn plan_offset_change(input: &Value) -> Value {
             continue;
         }
         let range = seekable_range(&snapshot["timebase"]);
+        let start = number(&range["start"]);
+        let end = number(&range["end"]);
         let time = number(&snapshot["currentTime"]);
         let req = time - mov;
-        let to = js_min(number(&range["end"]), js_max(number(&range["start"]), req));
+        let mut upper_bound = end;
+        if snapshot["timebase"]["kind"] == "live" && mov < 0.0 {
+            let explicit = input
+                .get("liveCeilings")
+                .and_then(|ceilings| ceilings.get(role))
+                .filter(|v| !v.is_null())
+                .map(number)
+                .filter(|v| v.is_finite());
+            let margin = n(input, "liveMarginSeconds", 3.0);
+            let safe_end = match explicit {
+                Some(ceiling) => js_min(end, js_max(start, ceiling)),
+                None => js_max(start, end - js_max(0.0, margin)),
+            };
+            // Preserve safety headroom behind live seekableEnd while never snapping backwards.
+            upper_bound = js_min(end, js_max(time, safe_end));
+        }
+        let to = js_min(upper_bound, js_max(start, req));
         let clamped = (to - req).abs() > epsilon;
         if clamped {
             clamped_any = true;
@@ -381,6 +399,24 @@ mod tests {
         let mut i = i;
         i["nextOffset"] = json!(0);
         assert_eq!(plan_offset_change(&i)["seeks"], json!([]));
+
+        // Live unwind respects default 3s safety margin and explicit liveCeilings.
+        let unwind = json!({
+            "nextOffset": 0,
+            "applied": {"official": 10, "commentary": 0},
+            "snapshots": {"official": {"ready": true, "currentTime": 92, "timebase": {"kind": "live", "seekableStart": 0, "seekableEnd": 100}}}
+        });
+        let p_default = plan_offset_change(&unwind);
+        assert_eq!(p_default["seeks"][0]["to"], 97.0);
+        assert_eq!(p_default["effectiveOffset"], 5.0);
+
+        let mut with_ceiling = unwind.clone();
+        with_ceiling["snapshots"]["official"]["currentTime"] = json!(90);
+        with_ceiling["applied"]["official"] = json!(8);
+        with_ceiling["liveCeilings"] = json!({"official": 95});
+        let p_ceiling = plan_offset_change(&with_ceiling);
+        assert_eq!(p_ceiling["seeks"][0]["to"], 95.0);
+        assert_eq!(p_ceiling["effectiveOffset"], 3.0);
     }
     #[test]
     fn rounding_and_steps() {

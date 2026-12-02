@@ -214,18 +214,20 @@ describe('Session peer-sync primitives', () => {
     sessions.push(session)
 
     await session.loadSource('official', descriptor({ url: 'app://app/buffer/official/playlist.m3u8' }))
-    // Live timebase (duration = Infinity): seekable [0, 120], currentTime = 110 -> roleLiveTarget is 119.5 (0.5s margin) -> 9.5s.
+    // Live timebase (duration = Infinity): seekable [0, 120], currentTime = 110 -> local-buffer roleLiveTarget is 115.5 (4.5s margin) -> 5.5s.
     primeMediaElement(engine.element('official'), { duration: Number.POSITIVE_INFINITY, currentTime: 110, seekableStart: 0, seekableEnd: 120 })
+    const liveTarget = session.roleLiveTarget('official')!
+    expect(liveTarget).toBeCloseTo(115.5, 1)
     const reading = session.peerPlaybackReading()
-    expect(reading?.forwardMarginSec).toBeCloseTo(9.5, 1)
+    expect(reading?.forwardMarginSec).toBeCloseTo(liveTarget - 110, 1)
 
-    // Peer 2s behind host at live edge (117.5 vs 119.5) still has 2.0s forward margin to reach host cleanly.
-    primeMediaElement(engine.element('official'), { duration: Number.POSITIVE_INFINITY, currentTime: 117.5, seekableStart: 0, seekableEnd: 120 })
+    // Peer 2s behind host at live edge (113.5 vs 115.5) still has 2.0s forward margin to reach host cleanly.
+    primeMediaElement(engine.element('official'), { duration: Number.POSITIVE_INFINITY, currentTime: liveTarget - 2, seekableStart: 0, seekableEnd: 120 })
     const catchingUp = session.peerPlaybackReading()
     expect(catchingUp?.forwardMarginSec).toBeCloseTo(2.0, 1)
 
-    // At or beyond roleLiveTarget (119.6 >= 119.5), forwardMarginSec drops to 0.
-    primeMediaElement(engine.element('official'), { duration: Number.POSITIVE_INFINITY, currentTime: 119.6, seekableStart: 0, seekableEnd: 120 })
+    // At or beyond roleLiveTarget (115.6 >= 115.5), forwardMarginSec drops to 0.
+    primeMediaElement(engine.element('official'), { duration: Number.POSITIVE_INFINITY, currentTime: liveTarget + 0.1, seekableStart: 0, seekableEnd: 120 })
     const nearEdge = session.peerPlaybackReading()
     expect(nearEdge?.forwardMarginSec).toBe(0)
   })
