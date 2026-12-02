@@ -5,7 +5,12 @@ import { Readable } from 'node:stream'
 import { isStreamId, type StreamId } from './streamIdentity'
 
 export type BufferRole = StreamId
-interface ActiveRole { generation: string; roleDir: string; directory: string }
+interface ActiveRole {
+  generation: string
+  roleDir: string
+  directory: string
+  playlist?: Uint8Array<ArrayBuffer>
+}
 interface BufferRouteFs {
   lstat: typeof lstat
   open: typeof open
@@ -14,6 +19,7 @@ interface BufferRouteFs {
 const defaultFs: BufferRouteFs = { lstat, open, realpath }
 const TOKEN = /^[a-zA-Z0-9_-]{1,128}$/
 const FILE = /^(?:index\.m3u8|segment_\d+_\d{9}\.(?:ts|m4s)|init_\d+\.mp4)$/
+const utf8Encoder = new TextEncoder()
 
 /** A capability route for published files in the current session only. */
 export class BufferRoute {
@@ -34,6 +40,11 @@ export class BufferRoute {
     }
     this.roles.set(role, { generation, roleDir, directory: resolved })
     return `app://app/buffer/${this.sessionId}/${role}/${generation}/index.m3u8`
+  }
+  setPlaylist(role: BufferRole, generation: string, content: string): void {
+    const active = this.roles.get(role)
+    if (!active || active.generation !== generation) return
+    active.playlist = utf8Encoder.encode(content)
   }
   deactivate(role: BufferRole): void { this.roles.delete(role) }
   clear(): void { this.roles.clear() }
@@ -76,6 +87,27 @@ export class BufferRoute {
     const filePart = parts[5]!
     const candidate = path.resolve(active.directory, filePart)
     if (!inside(active.directory, candidate)) return new Response(null, { status: 403 })
+    // Serve published playlists directly from memory after directory verification to avoid
+    // disk contention and Windows file-lock retries with concurrent FFmpeg writes.
+    if (parts[5] === 'index.m3u8' && active.playlist !== undefined) {
+      const base = await this.verifyBase(active)
+      if (!base) return new Response(null, { status: 403 })
+      if (this.roles.get(role) !== active || active.playlist === undefined) return new Response(null, { status: 404 })
+      const bytes = active.playlist
+      const headers = new Headers({
+        'content-type': 'application/vnd.apple.mpegurl',
+        'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'accept-ranges': 'bytes',
+      })
+      const range = parseRange(request.headers.get('range'), bytes.byteLength)
+      if (range === false) { headers.set('content-range', `bytes */${bytes.byteLength}`); return new Response(null, { status: 416, headers }) }
+      const start = range?.start ?? 0
+      const end = range?.end ?? bytes.byteLength - 1
+      headers.set('content-length', String(Math.max(0, end - start + 1)))
+      if (range) headers.set('content-range', `bytes ${start}-${end}/${bytes.byteLength}`)
+      const status = range ? 206 : 200
+      if (request.method === 'HEAD' || bytes.byteLength === 0 || request.signal.aborted) return new Response(null, { status, headers })
+      return new Response(bytes.subarray(start, end + 1), { status, headers })
+    }
     let handle: Awaited<ReturnType<typeof open>> | undefined
     try {
       const maxAttempts = filePart === 'index.m3u8' ? 2 : 1

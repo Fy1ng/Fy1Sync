@@ -1,5 +1,6 @@
 import { spawn, type SpawnOptions } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { watch, type FSWatcher } from 'node:fs'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -135,7 +136,7 @@ interface Segment extends HlsSegment { sequence: number; commercialBreak?: boole
 interface Run {
   id: number; directory: string; targetGeneration?: string; published: boolean
   child?: BufferChild; exited: boolean; finishing: boolean; lastSequence: number
-  poll?: unknown; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
+  poll?: unknown; watcher?: FSWatcher; watchDebounce?: ReturnType<typeof setTimeout>; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
   abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>
   videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; outputContainer?: 'fmp4' | 'ts'
   startedAt: number; lastPacketProgress: number; frame: number; outputTime: number; hasVideo: boolean; failure?: StreamFailure; proxy: boolean
@@ -468,10 +469,39 @@ export class BufferManager {
     this.states.set(state.role, state)
     for (const listener of this.listeners) { try { listener({ ...state }) } catch { /* Isolate observers. */ } }
   }
+  private closeWatcher(run?: Run): void {
+    if (!run) return
+    if (run.watchDebounce !== undefined) { clearTimeout(run.watchDebounce); run.watchDebounce = undefined }
+    if (run.watcher) {
+      try { run.watcher.close() } catch { /* Ignore watcher close failures. */ }
+      run.watcher = undefined
+    }
+  }
+  private attachWatcher(session: RoleSession, run: Run): void {
+    // Only attach real filesystem watchers when using the system clock so deterministic
+    // fake-clock tests stay driven exclusively by scheduled ticks.
+    if (this.options.clock || !this.current(session, run) || run.finishing) return
+    const target = `raw_${run.id}.m3u8`
+    try {
+      const watcher = watch(run.directory, (_event, filename) => {
+        if (!this.current(session, run) || run.finishing) { this.closeWatcher(run); return }
+        if (filename && String(filename) !== target) return
+        if (run.watchDebounce !== undefined) return
+        run.watchDebounce = setTimeout(() => {
+          run.watchDebounce = undefined
+          if (!this.current(session, run) || run.finishing) return
+          void this.refresh(session, run).catch(() => {})
+        }, 40)
+      })
+      watcher.on('error', () => { this.closeWatcher(run) })
+      run.watcher = watcher
+    } catch { /* Fall back cleanly to the polling timer. */ }
+  }
   private cancelDetached(session: RoleSession): void {
     session.cancelled = true
     if (session.retry !== undefined) this.clock.clearTimeout(session.retry)
     if (session.run?.poll !== undefined) this.clock.clearTimeout(session.run.poll)
+    this.closeWatcher(session.run)
     session.run?.abort?.abort()
     session.run?.transport?.close()
   }
@@ -594,6 +624,7 @@ export class BufferManager {
           })
       }
       this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
+      this.attachWatcher(session, run)
       this.schedulePoll(session, run)
     } catch (error) {
       if (!this.current(session, run)) return
@@ -719,7 +750,7 @@ export class BufferManager {
         // Write the complete new-container manifest inside the isolated generation directory FIRST,
         // so the old URL continues serving its untouched old-container index.m3u8 until route activation.
         const nextGeneration = run.targetGeneration ?? randomUUID()
-        await this.writePlaylist(session, run.directory, stagedRotationSegments, stagedNextSequence, 0)
+        const rotatedContent = await this.writePlaylist(session, run.directory, stagedRotationSegments, stagedNextSequence, 0)
         if (!this.current(session, run)) return
         const previousDirectory = session.directory
         session.directory = run.directory
@@ -732,6 +763,7 @@ export class BufferManager {
         run.published = true
         if (!session.staged) {
           session.url = this.route.activate(session.role, session.generation, session.directory)
+          if (rotatedContent !== undefined) this.route.setPlaylist(session.role, session.generation, rotatedContent)
           this.notifySnapshot(session.role, this.snapshot(session.role))
           try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
           try { run.onUrlRotated?.(session.url, session.generation) } catch { /* Isolate observers. */ }
@@ -752,9 +784,10 @@ export class BufferManager {
           }
         }
         if (containerRotated && !session.staged) {
-          await this.publish(session, false)
+          const content = await this.publish(session, false)
           if (!this.current(session, run)) return
           session.url = this.route.activate(session.role, session.generation, session.directory)
+          if (content !== undefined) this.route.setPlaylist(session.role, session.generation, content)
           this.notifySnapshot(session.role, this.snapshot(session.role))
           run.published = true
           try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
@@ -784,8 +817,8 @@ export class BufferManager {
     segments: readonly Segment[],
     nextSequence: number,
     removedDiscontinuities: number,
-  ): Promise<void> {
-    if (!this.current(session)) return
+  ): Promise<string | undefined> {
+    if (!this.current(session)) return undefined
     const target = Math.max(2, ...segments.map(segment => Math.ceil(segment.duration)))
     const lines = ['#EXTM3U', `#EXT-X-VERSION:${segments.some(item => item.init) ? 7 : 3}`, `#EXT-X-TARGETDURATION:${target}`, `#EXT-X-MEDIA-SEQUENCE:${segments[0]?.sequence ?? nextSequence}`, `#EXT-X-DISCONTINUITY-SEQUENCE:${removedDiscontinuities}`]
     let init: string | undefined
@@ -795,12 +828,16 @@ export class BufferManager {
       if (segment.programDateTime) lines.push(`#EXT-X-PROGRAM-DATE-TIME:${segment.programDateTime}`)
       lines.push(`#EXTINF:${segment.duration.toFixed(6)},`, segment.uri)
     }
+    const content = `${lines.join('\n')}\n`
     const temporary = path.join(directory, 'index.m3u8.tmp')
-    await writeFile(temporary, `${lines.join('\n')}\n`, { mode: 0o600 })
+    await writeFile(temporary, content, { mode: 0o600 })
     for (let attempt = 0; this.current(session); attempt++) {
       try {
         await rename(temporary, path.join(directory, 'index.m3u8'))
-        return
+        if (directory === session.directory && !session.staged) {
+          this.route.setPlaylist(session.role, session.generation, content)
+        }
+        return content
       } catch (error) {
         // Windows playlist readers briefly block replacement. Keep the complete old
         // playlist available while retrying, and bound persistent filesystem failures.
@@ -809,11 +846,13 @@ export class BufferManager {
         await new Promise<void>(resolve => setTimeout(resolve, delay))
       }
     }
+    return undefined
   }
-  private async publish(session: RoleSession, notify = true): Promise<void> {
-    if (!this.current(session)) return
-    await this.writePlaylist(session, session.directory, session.segments, session.nextSequence, session.removedDiscontinuities)
+  private async publish(session: RoleSession, notify = true): Promise<string | undefined> {
+    if (!this.current(session)) return undefined
+    const content = await this.writePlaylist(session, session.directory, session.segments, session.nextSequence, session.removedDiscontinuities)
     if (this.current(session) && notify && !session.staged) this.notifySnapshot(session.role, this.snapshot(session.role))
+    return content
   }
 
   private finish(session: RoleSession, run: Run, reason: string): Promise<void> {
@@ -822,6 +861,7 @@ export class BufferManager {
     run.abort?.abort()
     run.transport?.close()
     if (run.poll !== undefined) this.clock.clearTimeout(run.poll)
+    this.closeWatcher(run)
     run.finishTask = this.finishRun(session, run, reason)
     return run.finishTask
   }
@@ -884,6 +924,7 @@ export class BufferManager {
     if (!this.current(session)) return
     if (session.retry !== undefined) this.clock.clearTimeout(session.retry)
     if (session.run?.poll !== undefined) this.clock.clearTimeout(session.run.poll)
+    this.closeWatcher(session.run)
     if (session.run) session.run.finishing = true
     session.run?.abort?.abort()
     session.run?.transport?.close()
@@ -969,6 +1010,7 @@ export class BufferManager {
     }
   }
   private async cleanup(session: RoleSession, bestEffort = false): Promise<void> {
+    this.closeWatcher(session.run)
     session.run?.abort?.abort()
     session.run?.transport?.close()
     if (session.run?.child && !session.run.exited) {
