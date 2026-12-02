@@ -61,6 +61,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   const hostRef = useRef<HTMLDivElement | null>(null)
   const layerRef = useRef<ScrollingLayer<DanmakuMessage> | null>(null)
   const sizeRef = useRef({ width: 0, height: 0 })
+  const needsMeasureRef = useRef(false)
   const settingsRef = useRef(danmaku)
   settingsRef.current = danmaku
   const [menu, setMenu] = useState<Menu | null>(null)
@@ -119,20 +120,36 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     setMenu(null)
   }, [])
 
+  const syncHostSize = useCallback((nowMs: number): void => {
+    const host = hostRef.current
+    if (!host) return
+    const width = host.clientWidth
+    const height = host.clientHeight
+    if (layerRef.current && sizeRef.current.width === width && sizeRef.current.height === height) return
+    sizeRef.current = { width, height }
+    layerRef.current?.setLayout(layoutFor(), nowMs)
+  }, [layoutFor])
+
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
-    const measure = (): void => {
-      sizeRef.current = { width: host.clientWidth, height: host.clientHeight }
-      layerRef.current?.setLayout(layoutFor(), performance.now())
+    const measure = (): void => { syncHostSize(performance.now()) }
+    const markTransition = (): void => {
+      measure()
+      needsMeasureRef.current = true
     }
     measure()
     layerRef.current ??= new ScrollingLayer(host, layoutFor())
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(measure)
-    observer.observe(host)
-    return () => observer.disconnect()
-  }, [layoutFor])
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+    observer?.observe(host)
+    document.addEventListener('fullscreenchange', markTransition)
+    window.addEventListener('resize', markTransition)
+    return () => {
+      observer?.disconnect()
+      document.removeEventListener('fullscreenchange', markTransition)
+      window.removeEventListener('resize', markTransition)
+    }
+  }, [layoutFor, syncHostSize])
 
   useEffect(() => { layerRef.current?.setLayout(layoutFor(), performance.now()) },
     [danmaku.fontSize, danmaku.area, danmaku.maxLines, danmaku.speed, snapshot.danmakuPreferences.verticalGapPx, layoutFor])
@@ -210,6 +227,10 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     const layer = layerRef.current
     if (!settingsRef.current.enabled || !layer) return
     const scrolling = released.filter((message) => !message.system && !message.gift && !message.huyaGift && !message.bilibiliGift && !message.douyin?.gift)
+    if (needsMeasureRef.current || (scrolling.length > 0 && (sizeRef.current.width <= 0 || sizeRef.current.height <= 0))) {
+      needsMeasureRef.current = false
+      syncHostSize(nowMs)
+    }
     if (scrolling.length > 0) layer.spawn(scrolling.map(entryFor), nowMs)
     layer.sweep()
   })

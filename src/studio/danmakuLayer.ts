@@ -66,7 +66,11 @@ export class ScrollingLayer<T> {
       this.allocator.rescale(now, previous.speed / next.speed)
     }
     // A tail that had cleared the old right edge may still be past the new one.
-    if (next.width < previous.width && next.speed > 0) this.allocator.delay((previous.width - next.width) / next.speed)
+    // Ignore transient zero-width measurements (e.g. during fullscreen/window transitions)
+    // so they never delay lane availability by an entire stage width.
+    if (next.width > 0 && previous.width > 0 && next.width < previous.width && next.speed > 0) {
+      this.allocator.delay((previous.width - next.width) / next.speed)
+    }
   }
 
   /** Place as many of this frame's messages as there are lanes for; the rest are dropped. */
@@ -80,8 +84,9 @@ export class ScrollingLayer<T> {
     const start = `translate3d(${width}px, 0, 0)`
     const nodes = taken.map((entry) => {
       const node = entry.build()
+      // Park off the clipped right edge during synchronous measurement instead of toggling
+      // visibility: hidden right before starting a compositor-driven Web Animation.
       node.style.transform = start
-      node.style.visibility = 'hidden'
       return node
     })
     const fragment = document.createDocumentFragment()
@@ -103,12 +108,13 @@ export class ScrollingLayer<T> {
       }
       const from = `translate3d(${width}px, ${assignment.top}px, 0)`
       node.style.transform = from
-      node.style.visibility = ''
       if (typeof node.animate === 'function') {
         const run = node.animate([{ transform: from }, { transform: `translate3d(${-itemWidth}px, ${assignment.top}px, 0)` }],
           { duration: ((width + itemWidth) / speed) * 1000, easing: 'linear', fill: 'forwards' })
-        // Timed from the frame that released it, so lanes stay as far apart as allocated.
-        run.startTime = nowMs
+        // Align startTime with the animation's own timeline when available so frame-clock
+        // drift after fullscreen or display transitions never parks a run offscreen.
+        const timelineCurrent = run.timeline?.currentTime
+        run.startTime = typeof timelineCurrent === 'number' && Number.isFinite(timelineCurrent) ? timelineCurrent : nowMs
         run.onfinish = () => { item.done = true; node.remove() }
         item.run = run
       }
@@ -146,9 +152,17 @@ export class ScrollingLayer<T> {
     item.run?.play()
   }
 
-  /** Drop finished runs from the list; their nodes are already gone. */
+  /** Drop finished runs from the list and remove any completed node whose onfinish lagged. */
   sweep(): void {
-    if (this.items.some((item) => item.done)) this.items = this.items.filter((item) => !item.done)
+    let dirty = false
+    for (const item of this.items) {
+      if (!item.done && !item.held && item.run?.playState === 'finished') {
+        item.done = true
+        item.node.remove()
+      }
+      if (item.done) dirty = true
+    }
+    if (dirty) this.items = this.items.filter((item) => !item.done)
   }
 
   remove(match: (item: LayerItem<T>) => boolean): void {

@@ -6,6 +6,12 @@
   overflow: hidden;
   pointer-events: none;
   z-index: 5;
+  /* Keep scrolling danmaku on its own composited stacking layer above fullscreen video
+     even after top/bottom chrome fades to opacity: 0 and drops backdrop-filter passes. */
+  isolation: isolate;
+  contain: layout style paint;
+  transform: translateZ(0);
+  backface-visibility: hidden;
 }
 
 /* Outer box holds layout coordinates without creating a stacking context, so the picture
@@ -145,6 +151,7 @@
   font-weight: 700;
   text-shadow: 1px 1px 2px rgb(0 0 0 / 90%), 0 0 3px rgb(0 0 0 / 70%);
   will-change: transform;
+  backface-visibility: hidden;
 }
 
 .roi-window {

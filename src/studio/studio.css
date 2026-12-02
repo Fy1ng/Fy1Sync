@@ -499,6 +499,8 @@ body,
 .studio .theater-main {
   position: absolute;
   inset: 0;
+  z-index: 0;
+  isolation: isolate;
 }
 
 .studio .media-element {
@@ -3959,6 +3961,10 @@ body,
 .studio .danmaku-stage .danmaku-item {
   pointer-events: auto;
   cursor: default;
+}
+
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .danmaku-stage .danmaku-item:not(.is-held) {
+  cursor: none;
 }
 
 .studio [data-window-dragging] .danmaku-stage .danmaku-item,
