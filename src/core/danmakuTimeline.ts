@@ -64,31 +64,117 @@ export interface DanmakuTimelineStats {
 }
 
 const DEFAULT_MAX_LAG_SECONDS = 8
-const DEFAULT_CAPACITY = 2000
+/** Enough for ~180 s of delayed replay at busy-match density (65-80 msg/s) without overflowing. */
+export const DEFAULT_DANMAKU_TIMELINE_CAPACITY = 12_000
+const IMMINENT_PROTECT_SECONDS = 5
+
+function isPriorityMessage(message: DanmakuMessage): boolean {
+  return Boolean(message.system || message.gift || message.huyaGift || message.bilibiliGift || message.superChat)
+}
 
 export class DanmakuTimeline {
   private readonly maxLagSeconds: number
   private readonly capacity: number
   private pending: DanmakuMessage[] = []
   private cursor = 0
+  private hasCursor = false
+  private thinStep = 0
   private released = 0
   private expired = 0
   private overflowed = 0
 
   constructor(options: DanmakuTimelineOptions = {}) {
     this.maxLagSeconds = options.maxLagSeconds ?? DEFAULT_MAX_LAG_SECONDS
-    this.capacity = options.capacity ?? DEFAULT_CAPACITY
+    this.capacity = Math.max(1, Math.floor(options.capacity ?? DEFAULT_DANMAKU_TIMELINE_CAPACITY))
   }
 
   /** Park a message. Insertion keeps `pending` sorted by `scheduleTime`. */
   push(message: DanmakuMessage): void {
-    const index = this.upperBound(message.scheduleTime)
-    this.pending.splice(index, 0, message)
-    if (this.pending.length > this.capacity) {
-      const dropped = this.pending.length - this.capacity
-      this.pending.splice(0, dropped)
-      this.overflowed += dropped
+    const last = this.pending.at(-1)
+    if (!last || last.scheduleTime <= message.scheduleTime) {
+      this.pending.push(message)
+    } else {
+      const index = this.upperBound(message.scheduleTime)
+      this.pending.splice(index, 0, message)
     }
+    if (this.pending.length > this.capacity) this.trimOverflow()
+  }
+
+  /**
+   * Evict past capacity without starving messages due at the playhead:
+   * 1. Purge entries already older than the playhead's max-lag expiry window.
+   * 2. If still over capacity, keep imminent messages near the playhead intact and
+   *    thin the distant future tail evenly so delayed playback stays continuous.
+   */
+  private trimOverflow(): void {
+    if (this.hasCursor) {
+      const expireBefore = this.cursor - this.maxLagSeconds
+      let stale = 0
+      while (stale < this.pending.length && this.pending[stale]!.scheduleTime < expireBefore) {
+        stale += 1
+      }
+      if (stale > 0) {
+        this.pending.splice(0, stale)
+        this.expired += stale
+      }
+      if (this.pending.length <= this.capacity) return
+    }
+
+    let protectedCount = 1
+    if (this.hasCursor) {
+      const imminentLimit = this.cursor + IMMINENT_PROTECT_SECONDS
+      const maxProtected = Math.min(
+        this.pending.length - 1,
+        Math.max(1, Math.floor(this.capacity * 0.25)),
+      )
+      while (protectedCount < maxProtected && this.pending[protectedCount]!.scheduleTime <= imminentLimit) {
+        protectedCount += 1
+      }
+    }
+
+    while (this.pending.length > this.capacity) {
+      const tailStart = Math.min(protectedCount, this.pending.length - 1)
+      const victim = this.selectThinningVictim(tailStart)
+      this.pending.splice(victim, 1)
+      this.overflowed += 1
+    }
+  }
+
+  /**
+   * Pick a future-tail message from the locally densest time cluster (smallest neighbor
+   * scheduleTime span), preferring non-priority chat over gifts/system notices.
+   * Sampling up to 64 evenly-spaced candidates keeps overflow O(1) even at 12k capacity.
+   */
+  private selectThinningVictim(tailStart: number): number {
+    const length = this.pending.length
+    const tailLength = length - tailStart
+    if (tailLength <= 1) return tailStart
+    const samples = Math.min(tailLength, 64)
+    const step = tailLength / samples
+    const phase = this.thinStep % tailLength
+    this.thinStep = (this.thinStep + 1) % Math.max(1, tailLength)
+
+    let bestNormal = -1
+    let bestNormalSpan = Number.POSITIVE_INFINITY
+    let bestAny = tailStart
+    let bestAnySpan = Number.POSITIVE_INFINITY
+
+    for (let s = 0; s < samples; s += 1) {
+      const index = tailStart + ((phase + Math.floor(s * step)) % tailLength)
+      const prevTime = index > 0 ? this.pending[index - 1]!.scheduleTime : this.pending[index]!.scheduleTime
+      const curTime = this.pending[index]!.scheduleTime
+      const nextTime = index + 1 < length ? this.pending[index + 1]!.scheduleTime : curTime + (curTime - prevTime)
+      const span = nextTime - prevTime
+      if (span < bestAnySpan) {
+        bestAnySpan = span
+        bestAny = index
+      }
+      if (!isPriorityMessage(this.pending[index]!) && span < bestNormalSpan) {
+        bestNormalSpan = span
+        bestNormal = index
+      }
+    }
+    return bestNormal !== -1 ? bestNormal : bestAny
   }
 
   /**
@@ -113,6 +199,7 @@ export class DanmakuTimeline {
     if (index > 0) this.pending.splice(0, index)
     this.released += ready.length
     this.cursor = mediaTime
+    this.hasCursor = true
     return ready
   }
 
@@ -125,6 +212,7 @@ export class DanmakuTimeline {
   handleSeek(mediaTime: number): void {
     if (!Number.isFinite(mediaTime)) return
     this.cursor = mediaTime
+    this.hasCursor = true
   }
 
   /**
@@ -140,6 +228,7 @@ export class DanmakuTimeline {
 
   clear(): void {
     this.pending = []
+    this.thinStep = 0
   }
 
   updatePending(
@@ -159,6 +248,8 @@ export class DanmakuTimeline {
   reset(): void {
     this.pending = []
     this.cursor = 0
+    this.hasCursor = false
+    this.thinStep = 0
     this.released = 0
     this.expired = 0
     this.overflowed = 0

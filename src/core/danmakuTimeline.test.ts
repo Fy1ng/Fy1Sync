@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { DanmakuTimeline, LiveEdgeClock, scheduleTimeFor, type DanmakuMessage } from './danmakuTimeline'
+import {
+  DEFAULT_DANMAKU_TIMELINE_CAPACITY,
+  DanmakuTimeline,
+  LiveEdgeClock,
+  scheduleTimeFor,
+  type DanmakuMessage,
+} from './danmakuTimeline'
 import {
   DanmakuLaneAllocator,
   PinnedSlotAllocator,
@@ -106,14 +112,68 @@ describe('DanmakuTimeline', () => {
     expect(timeline.stats().expired).toBe(0)
   })
 
-  it('drops the oldest messages past capacity', () => {
+  it('preserves imminent playhead messages and thins distant tail entries past capacity', () => {
     const timeline = new DanmakuTimeline({ capacity: 3 })
+    timeline.advance(0)
     for (let index = 0; index < 5; index += 1) {
       timeline.push(message(`m${index}`, index))
     }
     expect(timeline.stats().pending).toBe(3)
     expect(timeline.stats().overflowed).toBe(2)
-    expect(timeline.advance(10).map((m) => m.id)).toEqual(['m2', 'm3', 'm4'])
+    const released = timeline.advance(5).map((m) => m.id)
+    expect(released).toHaveLength(3)
+    expect(released[0]).toBe('m0')
+  })
+
+  it('uses a default capacity sized for busy delayed live streams', () => {
+    expect(DEFAULT_DANMAKU_TIMELINE_CAPACITY).toBeGreaterThanOrEqual(10_000)
+  })
+
+  it('purges already-expired history before thinning upcoming messages on overflow', () => {
+    const timeline = new DanmakuTimeline({ capacity: 3, maxLagSeconds: 5 })
+    timeline.push(message('old-1', 80))
+    timeline.push(message('old-2', 82))
+    timeline.handleSeek(100)
+    timeline.push(message('due-1', 101))
+    timeline.push(message('due-2', 102))
+    timeline.push(message('due-3', 103))
+
+    expect(timeline.stats()).toMatchObject({ pending: 3, expired: 2, overflowed: 0 })
+    expect(timeline.advance(104).map((m) => m.id)).toEqual(['due-1', 'due-2', 'due-3'])
+  })
+
+  it('prevents playhead starvation under sustained high-density delayed replay', () => {
+    // 60 s delay × 5 msg/s = 300 messages in flight (>2.5x oversubscribed against capacity 120).
+    const timeline = new DanmakuTimeline({ capacity: 120, maxLagSeconds: 8 })
+    const releasedBySecond: number[] = []
+    for (let second = 0; second < 100; second += 1) {
+      for (let i = 0; i < 5; i += 1) {
+        timeline.push(message(`s${second}-${i}`, second + 60 + i * 0.1))
+      }
+      const due = timeline.advance(second)
+      if (second >= 61) releasedBySecond.push(due.length)
+    }
+    expect(timeline.stats().overflowed).toBeGreaterThan(100)
+    expect(releasedBySecond.length).toBeGreaterThan(30)
+    // Every single second after the 60 s delay window must still deliver messages.
+    expect(releasedBySecond.every((count) => count > 0)).toBe(true)
+  })
+
+  it('prefers keeping gift messages over ordinary chat when thinning the tail', () => {
+    const timeline = new DanmakuTimeline({ capacity: 4 })
+    timeline.advance(0)
+    timeline.push(message('imminent', 1))
+    timeline.push({ ...message('gift', 20), system: true, gift: { kind: 'prop', id: '268', count: 1 } })
+    for (let index = 0; index < 8; index += 1) {
+      timeline.push(message(`chat-${index}`, 21 + index))
+    }
+    const released = [
+      ...timeline.advance(1),
+      ...timeline.advance(20),
+      ...timeline.advance(28),
+    ].map((m) => m.id)
+    expect(released).toContain('imminent')
+    expect(released).toContain('gift')
   })
 
   it('reset clears counters and queue', () => {

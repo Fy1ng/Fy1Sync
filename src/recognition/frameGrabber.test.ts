@@ -199,7 +199,7 @@ describe('asynchronous frame acquisition', () => {
     } finally { other.dispose(); h.grabber.dispose(); vi.unstubAllGlobals() }
   })
 
-  it.each(['cancel', 'timeout', 'dispose'] as const)('closes a late bitmap after %s and holds its slot until creation settles', async kind => {
+  it.each(['cancel', 'timeout', 'dispose'] as const)('releases the video slot immediately after %s and still closes a late bitmap', async kind => {
     vi.useFakeTimers()
     const h = harness()
     try {
@@ -210,16 +210,96 @@ describe('asynchronous frame acquisition', () => {
       else h.grabber[kind]()
       expect(await run).toMatchObject(kind === 'timeout' ? { ok: false, reason: 'decode-failed', detail: '抓帧读回超时，请重试' }
         : { ok: false, skipped: true, reason: 'cancelled' })
-      expect(h.grabber.busy).toBe(true)
+      // Video slot must be released immediately so a hung createImageBitmap cannot deadlock inFlightVideos.
+      expect(h.grabber.busy).toBe(false)
+      if (kind !== 'dispose') {
+        const nextBitmap = { close: vi.fn() } as unknown as ImageBitmap
+        h.capture.mockImplementationOnce(() => Promise.resolve(nextBitmap))
+        const next = h.grabber.grabAsync(h.video, FULL_FRAME_ROI, 2)
+        await Promise.resolve()
+        h.reply()
+        expect(await next).toMatchObject({ ok: true, frame: { mediaTime: 2 } })
+        expect(nextBitmap.close).toHaveBeenCalledOnce()
+      }
       finish(h.bitmap)
       await Promise.resolve()
       expect(h.bitmap.close).toHaveBeenCalledOnce()
-      expect(h.postMessage).not.toHaveBeenCalled()
+      if (kind === 'dispose') expect(h.postMessage).not.toHaveBeenCalled()
       expect(h.grabber.busy).toBe(false)
     } finally { h.grabber.dispose(); vi.unstubAllGlobals(); vi.useRealTimers() }
   })
 
-  it.each(['cancel', 'timeout', 'error', 'messageerror', 'transfer'] as const)('releases transferred resources after %s and ignores late results', async kind => {
+  it('caps unresolved createImageBitmap readbacks per video on repeated hangs and resumes once one settles', async () => {
+    vi.useFakeTimers()
+    const h = harness()
+    try {
+      const resolvers: Array<(bitmap: ImageBitmap) => void> = []
+      h.capture.mockImplementation(() => new Promise(resolve => { resolvers.push(resolve) }))
+
+      // Two consecutive hung readbacks time out and fill the per-video unresolved cap (2).
+      const first = h.grabber.grabAsync(h.video, FULL_FRAME_ROI, 1)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(await first).toMatchObject({ ok: false, reason: 'decode-failed' })
+
+      const second = h.grabber.grabAsync(h.video, FULL_FRAME_ROI, 2)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(await second).toMatchObject({ ok: false, reason: 'decode-failed' })
+      expect(h.capture).toHaveBeenCalledTimes(2)
+
+      // Third attempt is backpressured immediately without allocating another hung readback.
+      expect(await h.grabber.grabAsync(h.video, FULL_FRAME_ROI, 3)).toEqual({
+        ok: false, skipped: true, reason: 'backpressure',
+      })
+      expect(h.capture).toHaveBeenCalledTimes(2)
+      expect(h.grabber.getStats().dropped).toBe(1)
+
+      // Once one hung promise finishes, its late bitmap is closed and grabbing resumes cleanly.
+      const lateBitmap1 = { close: vi.fn() } as unknown as ImageBitmap
+      const lateBitmap2 = { close: vi.fn() } as unknown as ImageBitmap
+      resolvers[0]!(lateBitmap1)
+      await Promise.resolve()
+      expect(lateBitmap1.close).toHaveBeenCalledOnce()
+
+      const freshBitmap = { close: vi.fn() } as unknown as ImageBitmap
+      h.capture.mockImplementationOnce(() => Promise.resolve(freshBitmap))
+      const recovered = h.grabber.grabAsync(h.video, FULL_FRAME_ROI, 4)
+      await Promise.resolve()
+      h.reply()
+      expect(await recovered).toMatchObject({ ok: true, frame: { mediaTime: 4 } })
+      expect(freshBitmap.close).toHaveBeenCalledOnce()
+
+      resolvers[1]!(lateBitmap2)
+      await Promise.resolve()
+      expect(lateBitmap2.close).toHaveBeenCalledOnce()
+    } finally { h.grabber.dispose(); vi.unstubAllGlobals(); vi.useRealTimers() }
+  })
+
+  it('soft-cancels an in-flight worker readback without terminating or recreating the worker', async () => {
+    const h = harness()
+    try {
+      const first = h.grabber.grabAsync(h.video, FULL_FRAME_ROI, 1)
+      await Promise.resolve()
+      const firstId = h.postMessage.mock.calls[0]![0].id
+      h.grabber.cancel()
+      expect(await first).toEqual({ ok: false, skipped: true, reason: 'cancelled' })
+      expect(h.terminate).not.toHaveBeenCalled()
+      expect(h.postMessage.mock.calls[1]![0]).toEqual({ type: 'cancel', upToId: firstId })
+      expect(h.grabber.busy).toBe(false)
+      // Late worker reply for the cancelled id is ignored and the same worker handles the next grab.
+      h.reply(firstId)
+      const second = h.grabber.grabAsync(h.video, FULL_FRAME_ROI, 2)
+      await Promise.resolve()
+      const secondId = h.postMessage.mock.calls[2]![0].id
+      expect(secondId).toBeGreaterThan(firstId)
+      h.reply(firstId)
+      expect(h.grabber.busy).toBe(true)
+      h.reply(secondId)
+      expect(await second).toMatchObject({ ok: true, frame: { mediaTime: 2 } })
+      expect(h.terminate).not.toHaveBeenCalled()
+    } finally { h.grabber.dispose(); vi.unstubAllGlobals() }
+  })
+
+  it.each(['timeout', 'error', 'messageerror', 'transfer'] as const)('releases transferred resources after %s and ignores late results', async kind => {
     vi.useFakeTimers()
     const h = harness()
     try {
@@ -227,9 +307,8 @@ describe('asynchronous frame acquisition', () => {
       const run = h.grabber.grabAsync(h.video, FULL_FRAME_ROI, 1)
       await Promise.resolve()
       if (kind === 'timeout') await vi.advanceTimersByTimeAsync(1000)
-      else if (kind === 'cancel') h.grabber.cancel()
       else if (kind !== 'transfer') h.worker.dispatchEvent(new Event(kind))
-      expect(await run).toMatchObject(kind === 'cancel' ? { ok: false, skipped: true, reason: 'cancelled' } : { ok: false, reason: 'decode-failed' })
+      expect(await run).toMatchObject({ ok: false, reason: 'decode-failed' })
       expect(h.bitmap.close).toHaveBeenCalledOnce()
       expect(h.terminate).toHaveBeenCalledOnce()
       expect(h.grabber.busy).toBe(false)

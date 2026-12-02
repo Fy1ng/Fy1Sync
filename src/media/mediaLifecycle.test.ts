@@ -256,6 +256,36 @@ describe('bounded HLS recovery', () => {
     expect(() => hls.error()).not.toThrow()
     expect(hls.destroy).toHaveBeenCalledTimes(1)
     expect(player.getState().official.status).toBe('error')
+    expect(player.getState().official.error?.recovering).toBe(false)
+  })
+
+  it('marks in-place recovery and auto-resumes playback after recoverMediaError leaves video paused', async () => {
+    const { player, video, hls } = await setup()
+    await video.play()
+    const play = vi.spyOn(video, 'play')
+    // Simulate hls.recoverMediaError detaching/reattaching MSE and leaving the element paused.
+    hls.recoverMediaError.mockImplementation(() => { video.pause() })
+    hls.error('mediaError')
+    expect(player.getState().official.error?.recovering).toBe(true)
+    expect(video.paused).toBe(true)
+    play.mockClear()
+    video.dispatchEvent(new Event('canplay'))
+    expect(play).toHaveBeenCalledTimes(1)
+    expect(player.getState().official).toMatchObject({ status: 'ready', error: null })
+  })
+
+  it('clears the recovering flag if in-place HLS recovery stalls past timeout', async () => {
+    vi.useFakeTimers()
+    try {
+      const { player, hls } = await setup()
+      hls.error('mediaError')
+      expect(player.getState().official.error?.recovering).toBe(true)
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(player.getState().official.status).toBe('error')
+      expect(player.getState().official.error?.recovering).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('reports non-fatal bufferStalledError as buffering stall and clears it once playback recovers', async () => {

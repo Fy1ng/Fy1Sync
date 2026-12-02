@@ -40,6 +40,7 @@ export interface GpuDevice {
   createQuerySet(descriptor: Descriptor): GpuQuerySet
   importExternalTexture(descriptor: { source: HTMLVideoElement }): object
   addEventListener(name: string, listener: (event: { error: { message: string } }) => void): void
+  removeEventListener?(name: string, listener: (event: { error: { message: string } }) => void): void
   destroy(): void
 }
 export interface GpuAdapter {

@@ -10,11 +10,12 @@
  */
 
 import type { Timebase } from '../core/types'
+import { DEFAULT_LIVE_SYNC_MARGIN_SECONDS } from '../core/syncPlan'
 
 /** Live streams report Infinity, but some report a very large finite duration. */
 const LIVE_DURATION_THRESHOLD = 4 * 3600
-/** Seeks land within a fragment boundary; anything closer counts as "there". */
-export const SEEK_TOLERANCE_SECONDS = 0.05
+/** Seeks land within a keyframe/audio-frame boundary; anything closer counts as "there". */
+export const SEEK_TOLERANCE_SECONDS = 0.12
 /** How close to the seekable end still counts as watching live. */
 export const LIVE_EDGE_TOLERANCE_SECONDS = 1.5
 
@@ -102,12 +103,12 @@ export function clampSeek(target: number, timebase: Timebase): ClampedSeek {
  */
 const LIVE_FALLBACK_BEHIND_SECONDS = 6
 /** Default safety margin kept ahead of the playhead when syncing to the buffered live tail. */
-export const LIVE_SYNC_MARGIN_SECONDS = 3
+export const LIVE_SYNC_MARGIN_SECONDS = DEFAULT_LIVE_SYNC_MARGIN_SECONDS
 /** Conservative default margin for local copy-muxed HLS buffers before segment duration is known. */
 export const LIVE_LOCAL_BUFFER_MARGIN_SECONDS = 4.5
-/** Bounds when adapting the live sync margin to the observed HLS segment duration. */
+/** Bounds when adapting the live sync margin to the observed HLS segment duration (up to 8 s GOP). */
 export const LIVE_MIN_ADAPTIVE_MARGIN_SECONDS = 2.5
-export const LIVE_MAX_ADAPTIVE_MARGIN_SECONDS = 6.5
+export const LIVE_MAX_ADAPTIVE_MARGIN_SECONDS = 13
 /** Gaps up to this threshold catch up smoothly via playbackRate instead of flushing the decoder. */
 export const LIVE_SMOOTH_CATCHUP_MAX_SECONDS = 4
 /** Playback rate used during smooth live catch-up. */
@@ -121,6 +122,18 @@ export interface LiveSyncTargetOptions {
   /** Observed recent HLS segment duration in seconds (from hls.js LEVEL_LOADED). */
   segmentDuration?: number | null
   marginSeconds?: number
+  /** Seconds elapsed since the newest live segment sealed (for phase extrapolation). */
+  sealElapsedSeconds?: number | null
+}
+
+/** Expected segment sealing cadence in seconds for live phase extrapolation. */
+export function liveSegmentCycleSeconds(
+  options: Pick<LiveSyncTargetOptions, 'localBuffer' | 'segmentDuration'> = {},
+): number {
+  if (options.segmentDuration != null && Number.isFinite(options.segmentDuration) && options.segmentDuration > 0) {
+    return Math.max(1, Math.min(8, options.segmentDuration))
+  }
+  return options.localBuffer ? 4 : 2
 }
 
 /**
@@ -194,6 +207,21 @@ export function liveSyncTarget(timebase: Timebase, options: LiveSyncTargetOption
     target = options.livePosition != null && Number.isFinite(options.livePosition)
       ? Math.min(options.livePosition, edgeTarget)
       : edgeTarget
+  }
+
+  // Between segment seals on segmented live streams, extrapolate the safe target forward
+  // at 1x based on elapsed time since the last seal, capped at one sealing cycle and the
+  // starve floor so neither hard jumps nor 1.25x catch-up either stall or immediately fall
+  // behind when the next segment seals.
+  const segmented = options.localBuffer
+    || (options.segmentDuration != null && Number.isFinite(options.segmentDuration) && options.segmentDuration > 0)
+  const sealElapsed = options.sealElapsedSeconds
+  if (segmented && sealElapsed != null && Number.isFinite(sealElapsed) && sealElapsed > 0) {
+    const cycle = liveSegmentCycleSeconds(options)
+    const floor = liveCatchupFloorSeconds(options)
+    const ceilingEnd = nearEdge ? Math.min(seekableEnd, options.bufferedEnd!) : seekableEnd
+    const safeCap = Math.max(target, ceilingEnd - floor)
+    target = Math.min(safeCap, target + Math.min(sealElapsed, cycle))
   }
 
   const bounded = Math.max(seekableStart, Math.min(seekableEnd, target))

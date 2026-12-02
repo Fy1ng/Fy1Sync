@@ -1,13 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BufferState } from '../../electron/bufferManager'
+import { hlsLoader } from '../media/hlsController'
+import { primeMediaElement } from '../test/setup'
 import { apiClient } from './apiClient'
 import { Session } from './session'
 import type { MediaDescriptor } from '../core/types'
 
 let session: Session | undefined
+const originalHlsLoad = hlsLoader.load
 afterEach(() => {
   session?.dispose()
   session = undefined
+  hlsLoader.load = originalHlsLoad
   vi.restoreAllMocks()
 })
 
@@ -226,5 +230,123 @@ describe('adaptive buffer notices', () => {
     clock += 5_000
     receive({ role: 'official', state: 'reconnecting', seconds: 8 })
     expect(session.flush().huyaFallbackPrompt).toBeNull()
+  })
+
+  it('lets hls.js attempt in-place recovery before reviving a healthy local buffer and clears applied rewind on revival', async () => {
+    const instances: Array<{ emit: (event: string, data?: unknown) => void; recoverMediaError: ReturnType<typeof vi.fn> }> = []
+    class FakeHls {
+      static isSupported = () => true
+      static Events = {
+        MANIFEST_PARSED: 'manifest', LEVEL_LOADED: 'playlist', LEVEL_SWITCHING: 'switching',
+        LEVEL_SWITCHED: 'switched', FRAG_CHANGED: 'changed', FRAG_LOADING: 'loading',
+        FRAG_LOADED: 'loaded', FRAG_BUFFERED: 'buffered', ERROR: 'error',
+      }
+      static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' }
+      handlers = new Map<string, (event: string, data: unknown) => void>()
+      levels = []
+      currentLevel = -1
+      nextLevel = -1
+      autoLevelEnabled = true
+      liveSyncPosition = null
+      recoverMediaError = vi.fn()
+      constructor() { instances.push(this) }
+      on(event: string, handler: (event: string, data: unknown) => void) { this.handlers.set(event, handler) }
+      emit(event: string, data: unknown = {}) { this.handlers.get(event)?.(event, data) }
+      loadSource() {}
+      attachMedia() {}
+      destroy() {}
+      startLoad() {}
+    }
+    hlsLoader.load = async () => ({ default: FakeHls }) as unknown as Awaited<ReturnType<typeof hlsLoader.load>>
+
+    const receive = subscribe()
+    const descriptor: MediaDescriptor = {
+      kind: 'hls', url: 'app://app/buffer/session/official/cap/index.m3u8',
+      input: 'https://www.youtube.com/watch?v=abcdefghijk', label: 'YouTube 直播', platform: 'youtube',
+      viaProxy: false, loop: false,
+    }
+    await session!.loadSource('official', descriptor)
+    await session!.loadSource('commentary', {
+      kind: 'progressive', url: 'https://example.test/c.mp4', input: 'c', label: '解说', viaProxy: false, loop: false,
+    })
+    primeMediaElement(session!.engine.element('official'), { duration: Infinity, seekableStart: 0, seekableEnd: 110, currentTime: 100 })
+    primeMediaElement(session!.engine.element('commentary'), { duration: 600, currentTime: 100 })
+    await session!.applyOffset(5)
+    expect(session!.flush().appliedRewind.official).toBe(5)
+    receive({ role: 'official', state: 'ready', seconds: 20 })
+    await session!.setPlaying(true)
+
+    const loadSpy = vi.spyOn(session!.engine, 'load')
+    vi.useFakeTimers()
+    try {
+      // First fatal MEDIA_ERROR triggers hls.js lightweight recovery (recovering: true); local buffer must NOT be revived.
+      instances[0]!.emit('error', { fatal: true, type: 'mediaError', details: 'bufferStalledError' })
+      expect(instances[0]!.recoverMediaError).toHaveBeenCalledTimes(1)
+      expect(session!.engine.getState().official.error?.recovering).toBe(true)
+      expect(loadSpy).not.toHaveBeenCalled()
+
+      // Once the 6 s hls.js recovery watchdog expires without playback resuming, Session revives and clears applied[role].
+      await vi.advanceTimersByTimeAsync(6_000)
+      for (let i = 0; i < 10; i += 1) await Promise.resolve()
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(session!.flush().appliedRewind.official).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('honors a user pause click while reviveLocalBuffer is in flight', async () => {
+    const receive = subscribe()
+    const descriptor: MediaDescriptor = {
+      kind: 'progressive', url: 'app://app/buffer/session/official/cap/index.m3u8',
+      input: 'https://www.youtube.com/watch?v=abcdefghijk', label: 'YouTube 直播', platform: 'youtube',
+      viaProxy: false, loop: false,
+    }
+    await session!.loadSource('official', descriptor)
+    await session!.setPlaying(true)
+    receive({ role: 'official', state: 'reconnecting', seconds: 8 })
+    const video = session!.engine.element('official')
+    Object.defineProperty(video, 'error', { configurable: true, value: { code: 3, message: 'decode failed' } })
+    video.dispatchEvent(new Event('error'))
+    Object.defineProperty(video, 'error', { configurable: true, value: null })
+
+    let releaseLoad!: () => void
+    const realLoad = session!.engine.load.bind(session!.engine)
+    vi.spyOn(session!.engine, 'load').mockImplementationOnce(async (role, desc) => {
+      await new Promise<void>(resolve => { releaseLoad = resolve })
+      return realLoad(role, desc)
+    })
+
+    receive({ role: 'official', state: 'ready', seconds: 14, hasVideo: true, completeSegments: 4 })
+    await Promise.resolve()
+    // User pauses while buffer revival reload is pending.
+    await session!.setPlaying(false)
+    const playSpy = vi.spyOn(video, 'play')
+    releaseLoad()
+    await vi.waitFor(() => expect(session!.engine.getState().official.status).not.toBe('error'))
+    expect(playSpy).not.toHaveBeenCalled()
+    expect(video.paused).toBe(true)
+  })
+
+  it('ignores late stopBuffer events after switching to a local file source', async () => {
+    const receive = subscribe()
+    await session!.loadSource('official', {
+      kind: 'progressive', url: 'app://app/buffer/session/official/cap/index.m3u8',
+      input: 'https://www.youtube.com/watch?v=abcdefghijk', label: 'YouTube 直播', platform: 'youtube',
+      viaProxy: false, loop: false,
+    })
+    receive({ role: 'official', state: 'ready', seconds: 20 })
+    expect(session!.flush().buffers.official?.state).toBe('ready')
+
+    await session!.loadSource('official', {
+      kind: 'file', url: 'app://app/file/clip.mp4',
+      input: 'clip.mp4', label: '本地视频', viaProxy: false, loop: false,
+    })
+    expect(session!.flush().buffers.official).toBeNull()
+
+    // Late IPC buffer events from the stopped previous source must be discarded.
+    receive({ role: 'official', state: 'stopped', seconds: 0 })
+    receive({ role: 'official', state: 'reconnecting', seconds: 0 })
+    expect(session!.flush().buffers.official).toBeNull()
   })
 })

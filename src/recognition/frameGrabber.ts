@@ -37,6 +37,17 @@ export interface FrameGrabberOptions {
 
 // Discovery and measurement may temporarily share a video, but never a readback slot.
 const inFlightVideos = new WeakMap<HTMLVideoElement, object>()
+// `createImageBitmap` cannot be cancelled once dispatched. Allowing one retry after a
+// single hung promise avoids permanent deadlock, while capping total unresolved promises
+// per video prevents unbounded GPU readback accumulation on sustained hangs.
+const MAX_UNSETTLED_BITMAP_READBACKS = 2
+const unsettledBitmaps = new WeakMap<HTMLVideoElement, number>()
+
+function releaseBitmapSlot(video: HTMLVideoElement): void {
+  const remaining = (unsettledBitmaps.get(video) ?? 0) - 1
+  if (remaining <= 0) unsettledBitmaps.delete(video)
+  else unsettledBitmaps.set(video, remaining)
+}
 
 interface PendingReadback {
   id: number
@@ -80,7 +91,7 @@ export class FrameGrabber {
     if (!width || !height || video.readyState < 2) {
       return Promise.resolve({ ok: false, reason: 'no-video-frame', detail: '视频尚未解码出画面' })
     }
-    if (this.pending || inFlightVideos.has(video)) {
+    if (this.pending || inFlightVideos.has(video) || (unsettledBitmaps.get(video) ?? 0) >= MAX_UNSETTLED_BITMAP_READBACKS) {
       this.dropped += 1
       return Promise.resolve({ ok: false, skipped: true, reason: 'backpressure' })
     }
@@ -103,7 +114,8 @@ export class FrameGrabber {
         width: outputWidth, height: outputHeight, mediaTime, wallTime,
         timer: setTimeout(() => {
           if (this.pending !== pending) return
-          this.terminateWorker()
+          // Only terminate the worker when it is genuinely unresponsive after receiving work.
+          if (!pending.creating) this.terminateWorker()
           this.settle(pending, { ok: false, reason: 'decode-failed', detail: '抓帧读回超时，请重试' })
         }, this.options.timeoutMs ?? 1000),
       }
@@ -119,10 +131,18 @@ export class FrameGrabber {
         this.settle(pending, readbackFailure(error))
         return
       }
+      unsettledBitmaps.set(video, (unsettledBitmaps.get(video) ?? 0) + 1)
+      let bitmapSettled = false
+      const settleBitmap = () => {
+        if (bitmapSettled) return
+        bitmapSettled = true
+        releaseBitmapSlot(video)
+      }
       void bitmapPromise.then(bitmap => {
+        settleBitmap()
         pending.creating = false
         try {
-          if (pending.settled) { this.release(pending); return }
+          if (pending.settled || this.disposed || this.pending !== pending) { this.release(pending); return }
           const worker = this.ensureWorker()
           worker.postMessage({ id: pending.id, source: bitmap,
             rect: { x: 0, y: 0, width: outputWidth, height: outputHeight },
@@ -135,6 +155,7 @@ export class FrameGrabber {
           bitmap.close()
         }
       }, error => {
+        settleBitmap()
         pending.creating = false
         if (pending.settled) this.release(pending)
         else this.settle(pending, readbackFailure(error))
@@ -143,8 +164,15 @@ export class FrameGrabber {
   }
 
   cancel(): void {
-    this.terminateWorker()
-    if (this.pending) this.settle(this.pending, { ok: false, skipped: true, reason: 'cancelled' })
+    const active = this.pending
+    const cancelledId = active ? active.id : this.requestId
+    // Advance request generation so any late worker reply is ignored without killing the worker.
+    this.requestId += 1
+    if (this.worker && active && !active.creating) {
+      try { this.worker.postMessage({ type: 'cancel', upToId: cancelledId }) }
+      catch { this.terminateWorker() }
+    }
+    if (active) this.settle(active, { ok: false, skipped: true, reason: 'cancelled' })
   }
 
   private readonly onReadback = (event: MessageEvent<ReadbackResponse>): void => {
@@ -188,9 +216,9 @@ export class FrameGrabber {
       clearTimeout(pending.timer)
       pending.resolve(result)
     }
-    // ImageBitmap creation cannot be aborted. Keep its slot until a late bitmap is closed,
-    // even after timeout/cancel, rather than accumulating unbounded capture promises.
-    if (!pending.creating) this.release(pending)
+    // Always release the video slot once settled so a hung createImageBitmap promise
+    // cannot permanently deadlock inFlightVideos; its late .then callback still closes it.
+    this.release(pending)
   }
 
   private release(pending: PendingReadback): void {
@@ -280,7 +308,10 @@ export class FrameGrabber {
 
   dispose(): void {
     this.disposed = true
-    this.cancel()
+    const active = this.pending
+    this.requestId += 1
+    if (active) this.settle(active, { ok: false, skipped: true, reason: 'cancelled' })
+    this.terminateWorker()
     this.target = null
   }
 

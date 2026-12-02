@@ -90,6 +90,10 @@ export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeig
       },
       onFailure: (reason) => {
         if (cancelled) return
+        const activeRenderer = owned
+        owned = null
+        renderer.current = null
+        try { activeRenderer?.dispose() } catch { /* ignore lost device */ }
         const entry = limits.get(session)!
         setState({ supported: true, mode: '2d', tier: 'off', reason })
         if (reason === 'device-lost' && entry.retries++ === 0) setRevision(value => value + 1)
@@ -103,7 +107,15 @@ export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeig
         instance.update(getOptions.current())
       }
     }).catch(() => {
-      if (!cancelled) { setSupported(false); setFailed(true) }
+      if (cancelled) return
+      const retriedAfterLoss = (limits.get(session)?.retries ?? 0) > 0
+      if (retriedAfterLoss) {
+        setState({ supported: true, mode: '2d', tier: 'off', reason: 'device-lost' })
+        setFailed(true)
+      } else {
+        setSupported(false)
+        setFailed(true)
+      }
     })
     return () => {
       cancelled = true

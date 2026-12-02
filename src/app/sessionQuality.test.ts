@@ -93,6 +93,27 @@ describe('quality restart synchronization', () => {
     expect(h.sync).not.toHaveBeenCalled()
     expect(session.flush().notices[0]?.text).toContain('恢复两路播放')
   })
+
+  it('honors a user pause click that arrives while switchQuality is in flight', async () => {
+    const h = await harness(true)
+    let settle!: (result: any) => void
+    h.switchQuality.mockImplementationOnce(() => new Promise((resolve) => { settle = resolve }))
+    const pending = session.changeSourceQuality('official', 'low')
+    await session.setPlaying(false)
+    settle({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          platform: 'youtube', kind: 'progressive', url: 'app://app/buffer/new.mp4', label: '新画质', channel: 'id',
+          requiresProxy: false, quality: 'low', qualities: [{ id: 'high', label: '高清' }, { id: 'low', label: '流畅' }],
+        },
+      },
+    })
+    await pending
+    expect(session.engine.element('official').paused).toBe(true)
+    expect(h.sync).not.toHaveBeenCalled()
+  })
 })
 
 

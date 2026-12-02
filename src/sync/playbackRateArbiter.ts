@@ -128,6 +128,13 @@ export class PlaybackRateArbiter {
     this.recomputeAll()
   }
 
+  /** Reset per-role slots (`liveCatchup` and `localNudge`) and recompute effective rate. */
+  resetRole(role: SourceRole): void {
+    this.liveCatchup[role] = null
+    this.localNudge[role] = 1
+    this.recompute(role)
+  }
+
   /** Reset every slot to 1.0 (e.g. on dispose or full reset). */
   resetAll(): void {
     for (const item of SOURCE_ROLES) {

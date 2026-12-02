@@ -84,6 +84,10 @@ export interface AutoSyncDeps {
   snapshot: (role: SourceRole) => MediaSnapshot | null
   /** Playback may already be visible while the synchronization buffer is still growing. */
   canStart?: () => boolean
+  /** Optional gate for scheduled silent runs (e.g. skip during live catch-up or Twitch ads). */
+  canRunSilent?: () => boolean
+  /** Safe forward ceiling for live streams when planning unwind seeks or 1.05x rate catch-up. */
+  liveCeiling?: (role: SourceRole) => number | null
   /**
    * Whether any role has a recognition profile.
    *
@@ -237,7 +241,7 @@ export class AutoSyncController {
     const intervalMs =
       (this.options.schedulerIntervalSeconds ?? DEFAULTS.schedulerIntervalSeconds) * 1000
     this.schedulerTimer = setInterval(() => {
-      if (this.running || !this.authorized) return
+      if (this.running || !this.authorized || this.deps.canRunSilent?.() === false) return
       void this.run(applied(), 'silent')
     }, intervalMs)
   }
@@ -292,6 +296,9 @@ export class AutoSyncController {
     try {
       if (this.deps.canStart && !this.deps.canStart()) {
         return this.fail(startedAt, dryRun, { kind: 'not-ready', message: '请等待两路播放和缓冲就绪' })
+      }
+      if (mode === 'silent' && !dryRun && this.deps.canRunSilent && !this.deps.canRunSilent()) {
+        return this.fail(startedAt, dryRun, { kind: 'not-ready', message: '广告时段或追新期间暂不静默对齐' })
       }
       if (this.deps.hasProfile && !this.deps.hasProfile()) {
         return this.fail(startedAt, dryRun, {
@@ -371,6 +378,7 @@ export class AutoSyncController {
         nextOffset: estimate.totalOffsetSeconds,
         applied,
         snapshots,
+        liveCeilings: this.liveCeilings(),
       })
       planValue = plan
 
@@ -402,6 +410,24 @@ export class AutoSyncController {
       const deadband = this.options.rateDeadbandSeconds ?? DEFAULTS.rateDeadbandSeconds
       const aligned = Math.abs(residual) <= (mode === 'manual'
         ? this.options.maxDivergenceSeconds ?? DEFAULTS.maxDivergenceSeconds : deadband)
+      // A silent check that already measured within deadband changed neither playhead;
+      // skip an extra 6-18 s verification pass so static screens never flip done -> failed.
+      if (mode === 'silent' && aligned) {
+        return this.finish({
+          phase: 'done',
+          dryRun,
+          estimate,
+          plan,
+          applied: true,
+          appliedRewind: appliedValue,
+          failure: null,
+          divergence: Math.abs(residual),
+          samples,
+          jumps: countJumps(jumps),
+          startedAt,
+          finishedAt: this.now(),
+        })
+      }
       let needsSeek = !aligned && (mode === 'manual' || Math.abs(residual) >= threshold || !this.deps.setPlaybackRate)
       if (!aligned && !needsSeek) {
         const nudge = await this.applyRateNudge(residual, snapshots, applied, token, publishRewind)
@@ -422,7 +448,7 @@ export class AutoSyncController {
           // Drift can grow while nudging. Re-plan from the observed media positions
           // and actual rewind, so handing over to seek never re-applies old work.
           snapshots = this.collectSnapshots()
-          plan = planOffsetChange({ nextOffset: estimate.totalOffsetSeconds, applied: appliedValue, snapshots })
+          plan = planOffsetChange({ nextOffset: estimate.totalOffsetSeconds, applied: appliedValue, snapshots, liveCeilings: this.liveCeilings() })
           planValue = plan
         }
       }
@@ -434,6 +460,7 @@ export class AutoSyncController {
           nextOffset: estimate.totalOffsetSeconds,
           applied: appliedValue,
           snapshots: beforeSeek,
+          liveCeilings: this.liveCeilings(),
         })
         const currentSeek = currentPlan.seeks.find((entry) => entry.role === seek.role)
         if (!currentSeek) continue
@@ -455,9 +482,11 @@ export class AutoSyncController {
         const peerAfter = afterSeek[peer]?.currentTime
         if (from !== undefined && to !== undefined) {
           const peerAdvance = peerBefore !== undefined && peerAfter !== undefined ? peerAfter - peerBefore : 0
+          const rewind = appliedValue[seek.role] + from - to + peerAdvance
           publishRewind({
             ...appliedValue,
-            [seek.role]: round(Math.max(0, appliedValue[seek.role] + from - to + peerAdvance)),
+            [seek.role]: round(Math.max(0, rewind)),
+            [peer]: round(appliedValue[peer] + Math.max(0, -rewind)),
           })
         }
         // A live decoder can land at a nearby keyframe. This is not success:
@@ -526,7 +555,8 @@ export class AutoSyncController {
         { samples, jumps, estimate: estimateValue, plan: planValue, applied: applicationStarted, appliedRewind: appliedValue },
       )
     } finally {
-      this.restorePlaybackRates()
+      // Only restore rates if this run still owns the token; cancel() already restored synchronously.
+      if (token === this.runToken) this.restorePlaybackRates()
       this.running = false
     }
   }
@@ -754,10 +784,10 @@ export class AutoSyncController {
       }
 
       const targetOffset = measured.totalOffsetSeconds
-      const plan = planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots })
+      const plan = planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots, liveCeilings: this.liveCeilings() })
       for (const planned of plan.seeks) {
         const before = this.collectSnapshots()
-        const currentPlan = planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots: before })
+        const currentPlan = planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots: before, liveCeilings: this.liveCeilings() })
         if (currentPlan.limited) return { divergence, failure: { kind: 'buffer-limit', message: '缓存长度不足，无法完成复核校正' } }
         const seek = currentPlan.seeks.find(item => item.role === planned.role)
         if (!seek) continue
@@ -773,6 +803,17 @@ export class AutoSyncController {
     return { divergence, failure: failed('复核未完成') }
   }
 
+  private forwardHeadroom(role: SourceRole): number {
+    const snap = this.deps.snapshot(role)
+    if (!snap?.ready || !Number.isFinite(snap.currentTime)) return 0
+    if (snap.timebase.kind === 'vod') return Math.max(0, snap.timebase.duration - snap.currentTime)
+    const ceiling = this.deps.liveCeiling?.(role)
+    const safeEnd = ceiling != null && Number.isFinite(ceiling)
+      ? Math.min(snap.timebase.seekableEnd, ceiling)
+      : snap.timebase.seekableEnd - 3
+    return Math.max(0, safeEnd - snap.currentTime)
+  }
+
   private async applyRateNudge(
     residual: number,
     before: Partial<Record<SourceRole, MediaSnapshot>>,
@@ -780,7 +821,16 @@ export class AutoSyncController {
     token: number,
     publish: (rewind: AppliedRewind) => void,
   ): Promise<{ kind: 'aligned' | 'seek' | 'failed'; error: number }> {
-    const role: SourceRole = residual > 0 ? 'official' : 'commentary'
+    const leadingRole: SourceRole = residual > 0 ? 'official' : 'commentary'
+    const laggingRole: SourceRole = leadingRole === 'official' ? 'commentary' : 'official'
+    const deadband = this.options.rateDeadbandSeconds ?? DEFAULTS.rateDeadbandSeconds
+    const bothPositive = applied.official > deadband && applied.commentary > deadband
+    // Prefer accelerating the lagging role (1.05x) when it already carries rewind headroom
+    // and sits safely behind its live ceiling, draining common lag instead of slowing forever.
+    const canDrainLag = applied[laggingRole] > deadband
+      && (bothPositive || applied[laggingRole] >= Math.abs(residual) - deadband)
+      && this.forwardHeadroom(laggingRole) >= Math.abs(residual) + 0.5
+    let role: SourceRole = canDrainLag ? laggingRole : leadingRole
     const initialOfficial = before.official?.currentTime
     const initialCommentary = before.commentary?.currentTime
     if (initialOfficial === undefined || initialCommentary === undefined) return { kind: 'failed', error: residual }
@@ -812,10 +862,19 @@ export class AutoSyncController {
       for (let poll = 0; poll <= maxPolls; poll += 1) {
         if (this.stale(token)) return { kind: 'failed', error }
         if (!capture()) return { kind: 'failed', error }
-        const action = rateNudgeAction(error, role, {
+        let action = rateNudgeAction(error, role, {
           seekThresholdSeconds: this.options.seekThresholdSeconds,
           deadbandSeconds: this.options.rateDeadbandSeconds,
         })
+        if (action.kind === 'rate' && action.rate > 1 && this.forwardHeadroom(action.role) < 0.25) {
+          // Stop accelerating before touching the safe live edge; switch to slowing the peer.
+          this.deps.setPlaybackRate?.(action.role, 1)
+          role = action.role === 'official' ? 'commentary' : 'official'
+          action = rateNudgeAction(error, role, {
+            seekThresholdSeconds: this.options.seekThresholdSeconds,
+            deadbandSeconds: this.options.rateDeadbandSeconds,
+          })
+        }
         if (action.kind !== 'rate') return { kind: action.kind, error }
         if (poll === maxPolls) return { kind: 'failed', error }
         this.deps.setPlaybackRate?.(action.role, action.rate)
@@ -827,8 +886,16 @@ export class AutoSyncController {
         if (!this.stale(token)) capture()
       } finally {
         this.captureRateProgress = null
-        this.restorePlaybackRates()
+        if (token === this.runToken) this.restorePlaybackRates()
       }
+    }
+  }
+
+  private liveCeilings(): Partial<Record<SourceRole, number | null>> | undefined {
+    if (!this.deps.liveCeiling) return undefined
+    return {
+      official: this.deps.liveCeiling('official'),
+      commentary: this.deps.liveCeiling('commentary'),
     }
   }
 

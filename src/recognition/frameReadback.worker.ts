@@ -1,8 +1,18 @@
 /// <reference lib="webworker" />
-import { FrameReadback, type ReadbackRequest } from './frameReadback'
+import { FrameReadback, type ReadbackWorkerMessage } from './frameReadback'
 
 const readback = new FrameReadback()
-self.addEventListener('message', (event: MessageEvent<ReadbackRequest>) => {
-  const result = readback.read(event.data)
+let cancelledUpToId = 0
+self.addEventListener('message', (event: MessageEvent<ReadbackWorkerMessage>) => {
+  const data = event.data
+  if ('type' in data) {
+    if (data.type === 'cancel') cancelledUpToId = Math.max(cancelledUpToId, data.upToId)
+    return
+  }
+  if (data.id <= cancelledUpToId) {
+    data.source.close()
+    return
+  }
+  const result = readback.read(data)
   self.postMessage(result, result.ok ? [result.pixels.buffer] : [])
 })

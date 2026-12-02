@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { BufferState } from '../../electron/bufferManager'
+import { apiClient } from './apiClient'
 import { Session } from './session'
 import { hlsLoader } from '../media/hlsController'
 import type { FrameMeasureRequest, FrameMeasurement } from '../sync/frameHashSampler'
@@ -287,5 +289,66 @@ describe('hls renderer evidence and continuity', () => {
     expect(h.session.engine.playbackSample('official').fragment?.phase).toBe('buffered')
     await h.step()
     expect(JSON.stringify(h.session.exportPlaybackDiagnostics())).not.toContain('secret-url')
+  })
+
+  it('absorbs Twitch #EXT-X-DISCONTINUITY and suppresses silent autoSync during a live commercial break', async () => {
+    const instances = hlsFixture()
+    let receiveBuffer!: (state: BufferState) => void
+    vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation(listener => {
+      receiveBuffer = listener
+      return () => {}
+    })
+    const measureFrames = vi.fn(async (): Promise<FrameMeasurement> => ({
+      samples: { official: 24, commentary: 24 },
+      estimate: {
+        status: 'ok', residualSeconds: 1, totalOffsetSeconds: 1, direction: 'official', rewindSeconds: 1,
+        confidence: 0.95, officialAnchorSpread: 0.01, commentaryAnchorSpread: 0.01, officialEvents: 24, commentaryEvents: 24,
+      },
+    }))
+    const session = new Session({ measureFrames })
+    sessions.push(session)
+    await session.loadSource('official', {
+      ...source,
+      kind: 'hls',
+      platform: 'twitch',
+      url: 'app://app/buffer/s/official/index.m3u8',
+    })
+    await session.loadSource('commentary', { ...source, kind: 'hls' })
+    for (const role of ['official', 'commentary'] as const) {
+      primeMediaElement(session.engine.element(role), {
+        duration: Infinity, seekableStart: 0, seekableEnd: 120, currentTime: 100,
+      })
+    }
+    await session.setPlaying(true)
+    session.setAutoSyncEnabled(true)
+
+    const step = async () => {
+      for (const role of ['official', 'commentary'] as const) {
+        const video = session.engine.element(role)
+        primeMediaElement(video, { duration: Infinity, seekableStart: 0, seekableEnd: 120, currentTime: video.currentTime + 0.5 })
+      }
+      await vi.advanceTimersByTimeAsync(500)
+      session.flush()
+    }
+    await step()
+
+    receiveBuffer({
+      role: 'official',
+      state: 'ready',
+      seconds: 30,
+      commercialBreak: { live: true, ranges: [[5, 30]] },
+    })
+
+    instances[0]!.emit('changed', { frag: { cc: 1 } })
+    await step()
+    instances[0]!.emit('changed', { frag: { cc: 2 } })
+    await step()
+    instances[0]!.emit('changed', { frag: { cc: 3 } })
+    await step()
+
+    expect(session.flush().playbackRecovery).toBeNull()
+    const silent = await session.autoSync.run({ official: 0, commentary: 0 }, 'silent')
+    expect(silent.failure?.kind).toBe('not-ready')
+    expect(measureFrames).not.toHaveBeenCalled()
   })
 })

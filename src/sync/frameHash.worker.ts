@@ -80,7 +80,7 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
       buffers[role].push(frame)
       while (buffers[role].length > 720 || pts - buffers[role][0]!.pts > 12) buffers[role].shift()
       addHistoryFrame(role, frame)
-      send({ type: 'ack', id: request.id, role })
+      send({ type: 'ack', id: request.id, role, epoch, ...(request.seq !== undefined ? { seq: request.seq } : {}) })
     } else if (request.type === 'export-peer-window') {
       try {
         const list = history[request.role]
@@ -143,6 +143,8 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
     const message = error instanceof Error ? error.message : '画面匹配失败'
     send({ type: 'error', message: message === 'insufficient visible area'
       ? '忽略区域过大，请至少保留四分之一画面' : message })
-    if (request.type === 'frame') send({ type: 'ack', id: request.id, role: request.role })
+    if (request.type === 'frame') {
+      send({ type: 'ack', id: request.id, role: request.role, epoch: request.epoch, ...(request.seq !== undefined ? { seq: request.seq } : {}) })
+    }
   }
 }

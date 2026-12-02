@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_LIVE_SYNC_MARGIN_SECONDS,
   availableRewind,
   clampOffset,
   describeOffset,
@@ -160,6 +161,52 @@ describe('planOffsetChange', () => {
     })
     expect(plan.requestedOffset).toBe(60)
     expect(plan.seeks[0]?.to).toBe(240)
+  })
+
+  it('keeps the default live safety margin when unwinding a live source forward', () => {
+    const plan = planOffsetChange({
+      nextOffset: 0,
+      applied: { official: 10, commentary: 0 },
+      snapshots: {
+        official: live('official', 92, 0, 100),
+        commentary: live('commentary', 97, 0, 100),
+      },
+    })
+    expect(plan.seeks[0]).toMatchObject({
+      role: 'official',
+      from: 92,
+      to: 100 - DEFAULT_LIVE_SYNC_MARGIN_SECONDS,
+      requested: 102,
+      clamped: true,
+      shortfall: 5,
+    })
+    expect(plan.limited).toBe(true)
+    expect(plan.limitReason).toBe('buffer-limit')
+    expect(plan.rewindAfter.official).toBe(5)
+  })
+
+  it('respects explicit liveCeilings and never snaps backwards if already past the safe ceiling', () => {
+    const clamped = planOffsetChange({
+      nextOffset: 0,
+      applied: { official: 8, commentary: 0 },
+      snapshots: {
+        official: live('official', 90, 0, 100),
+        commentary: live('commentary', 95, 0, 100),
+      },
+      liveCeilings: { official: 95 },
+    })
+    expect(clamped.seeks[0]).toMatchObject({ from: 90, to: 95, requested: 98, clamped: true, shortfall: 3 })
+
+    const alreadyAhead = planOffsetChange({
+      nextOffset: 0,
+      applied: { official: 2, commentary: 0 },
+      snapshots: {
+        official: live('official', 97, 0, 100),
+        commentary: live('commentary', 95, 0, 100),
+      },
+      liveCeilings: { official: 95 },
+    })
+    expect(alreadyAhead.seeks[0]).toMatchObject({ from: 97, to: 97, requested: 99, clamped: true, shortfall: 2 })
   })
 })
 

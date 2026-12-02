@@ -26,7 +26,12 @@ vi.mock('../recognition/frameGrabber', () => ({
 class FakeWorker {
   onmessage: ((event: MessageEvent<HashResponse>) => void) | null = null
   onerror: (() => void) | null = null
+  onmessageerror: (() => void) | null = null
   handleWorkerRequest: ((event: MessageEvent<HashRequest>) => void) | null = null
+  posted: HashRequest[] = []
+  terminated = false
+  throwOnPost = false
+  autoAck = true
   nextResponse: Omit<Extract<HashResponse, { type: 'result' }>, 'type' | 'id'> = {
     match: { status: 'rejected', reason: 'no-candidates' },
     counts: { official: 30, commentary: 30 },
@@ -34,19 +39,26 @@ class FakeWorker {
     coarse: false,
   }
   postMessage(message: HashRequest): void {
+    if (this.throwOnPost) throw new Error('postMessage failed')
+    this.posted.push(message)
     if (this.handleWorkerRequest) {
       const handle = this.handleWorkerRequest
       queueMicrotask(() => handle(new MessageEvent('message', { data: message })))
+    } else if (message.type === 'frame' && this.autoAck) {
+      queueMicrotask(() => {
+        this.onmessage?.({ data: { type: 'ack', id: message.id, role: message.role, epoch: message.epoch, seq: message.seq } } as MessageEvent<HashResponse>)
+      })
     } else if (message.type === 'match') {
       queueMicrotask(() => {
         this.onmessage?.({ data: { type: 'result', id: message.id, ...this.nextResponse } } as MessageEvent<HashResponse>)
       })
     }
   }
-  terminate(): void {}
+  terminate(): void { this.terminated = true }
 }
 
 let workerInstance: FakeWorker | null = null
+let workerInstances: FakeWorker[] = []
 
 function makeVideo(role: SourceRole, currentTime: number): HTMLVideoElement {
   const video = document.createElement('video')
@@ -70,9 +82,11 @@ describe('FrameHashSampler guidance messages', () => {
     frameCallbackOfficial = null
     frameCallbackCommentary = null
     grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
+    workerInstances = []
     vi.stubGlobal('Worker', class {
       constructor() {
         workerInstance = new FakeWorker()
+        workerInstances.push(workerInstance)
         return workerInstance
       }
     })
@@ -238,6 +252,108 @@ describe('FrameHashSampler guidance messages', () => {
     await vi.advanceTimersByTimeAsync(100)
     const localResult = await pending
     expect(localResult.estimate?.status).toBe('ok')
+    sampler.dispose()
+  })
+
+  it('automatically rebuilds the worker with backoff after a crash and resumes matching', async () => {
+    const { sampler } = mount()
+    const firstWorker = workerInstance!
+    firstWorker.onerror?.()
+    expect(firstWorker.terminated).toBe(true)
+    expect(workerInstances).toHaveLength(1)
+
+    // Backoff timer spawns a fresh worker at 250 ms.
+    await vi.advanceTimersByTimeAsync(250)
+    expect(workerInstances).toHaveLength(2)
+    const recoveredWorker = workerInstances[1]!
+    const pairs = Array.from({ length: 24 }, (_, i) => ({ a: 100 + i * 0.2, b: 100 + i * 0.2, cost: 0.01 }))
+    recoveredWorker.nextResponse = {
+      match: { status: 'ok', offset: 0, residual: 0.01, span: 4.6, pairs, confidence: 0.96 },
+      counts: { official: 60, commentary: 60 },
+      historySpan: { official: 12, commentary: 12 },
+      coarse: false,
+    }
+    const pending = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(450)
+    frameCallbackOfficial?.(120)
+    frameCallbackCommentary?.(120)
+    await vi.advanceTimersByTimeAsync(100)
+    const result = await pending
+    expect(result.estimate?.status).toBe('ok')
+    sampler.dispose()
+  })
+
+  it('caps repeated rapid worker crashes without an infinite tight restart loop', async () => {
+    const { sampler } = mount()
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      workerInstance!.onerror?.()
+      await vi.advanceTimersByTimeAsync(10_000)
+    }
+    // Initial worker + 5 bounded restarts = 6 total workers, then permanently gives up.
+    expect(workerInstances).toHaveLength(6)
+    const result = await sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    expect(result.message).toBe('画面匹配失败，请重新载入后重试')
+    sampler.dispose()
+  })
+
+  it('recovers cleanly when postMessage throws and ignores stale acks from older epochs', async () => {
+    grabScaledAsync.mockImplementation(async () => ({
+      ok: true,
+      frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: 120, wallTime: performance.now() },
+    }))
+    const { sampler, revision } = mount()
+    const w1 = workerInstance!
+    w1.autoAck = false
+    frameCallbackOfficial?.(120)
+    await Promise.resolve()
+    const firstFrame = w1.posted.find(item => item.type === 'frame')!
+    expect(firstFrame.type).toBe('frame')
+
+    // Bump epoch while first frame is still unacked, send a new frame, then deliver stale ack.
+    revision.sourceGeneration = 2
+    frameCallbackOfficial?.(121)
+    await Promise.resolve()
+    const secondFrame = w1.posted.filter(item => item.type === 'frame')[1]!
+    expect(secondFrame.type === 'frame' && firstFrame.type === 'frame' && secondFrame.seq !== firstFrame.seq).toBe(true)
+    // Stale ack from first epoch must not release the second frame's in-flight slot.
+    if (firstFrame.type === 'frame') {
+      w1.onmessage?.({ data: { type: 'ack', id: firstFrame.id, role: 'official', epoch: firstFrame.epoch, seq: firstFrame.seq } } as MessageEvent<HashResponse>)
+    }
+    frameCallbackOfficial?.(122)
+    await Promise.resolve()
+    expect(w1.posted.filter(item => item.type === 'frame')).toHaveLength(2)
+
+    // Matching ack releases the slot, and a postMessage throw triggers recovery instead of deadlocking.
+    if (secondFrame.type === 'frame') {
+      w1.onmessage?.({ data: { type: 'ack', id: secondFrame.id, role: 'official', epoch: secondFrame.epoch, seq: secondFrame.seq } } as MessageEvent<HashResponse>)
+    }
+    w1.throwOnPost = true
+    frameCallbackOfficial?.(123)
+    await Promise.resolve()
+    expect(w1.terminated).toBe(true)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(workerInstances).toHaveLength(2)
+    sampler.dispose()
+  })
+
+  it('does not permanently lock sampling after a soft worker error message', async () => {
+    const { sampler } = mount()
+    workerInstance!.onmessage?.({ data: { type: 'error', message: '忽略区域过大，请至少保留四分之一画面' } } as MessageEvent<HashResponse>)
+    await vi.advanceTimersByTimeAsync(600)
+    const pairs = Array.from({ length: 24 }, (_, i) => ({ a: 100 + i * 0.2, b: 100 + i * 0.2, cost: 0.01 }))
+    workerInstance!.nextResponse = {
+      match: { status: 'ok', offset: 0, residual: 0.01, span: 4.6, pairs, confidence: 0.96 },
+      counts: { official: 60, commentary: 60 },
+      historySpan: { official: 12, commentary: 12 },
+      coarse: false,
+    }
+    const pending = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(450)
+    frameCallbackOfficial?.(120)
+    frameCallbackCommentary?.(120)
+    await vi.advanceTimersByTimeAsync(100)
+    const result = await pending
+    expect(result.estimate?.status).toBe('ok')
     sampler.dispose()
   })
 })

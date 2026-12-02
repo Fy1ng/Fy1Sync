@@ -117,6 +117,18 @@ describe('camera GPU ownership', () => {
     expect(CameraUpscaler.create).toHaveBeenCalledTimes(2)
   })
 
+  it('falls back to 2d canvas with device-lost reason if reinitialization rejects after device loss', async () => {
+    const view = render(<Probe />)
+    await waitFor(() => expect(pending).toHaveLength(1))
+    await pending[0]!.resolve()
+    vi.mocked(CameraUpscaler.create).mockRejectedValueOnce(new Error('adapter unavailable'))
+    act(() => pending[0]!.config.onFailure?.('device-lost'))
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveAttribute('data-mode', '2d'))
+    expect(screen.getByTestId('state')).toHaveAttribute('data-reason', 'device-lost')
+    expect(pending[0]!.dispose).toHaveBeenCalledTimes(1)
+    expect(view.container.querySelector('canvas')).toBeNull()
+  })
+
   it('preserves an overload cap across hide/show and room changes without changing preferences', async () => {
     const view = render(<Probe />)
     await waitFor(() => expect(pending).toHaveLength(1))

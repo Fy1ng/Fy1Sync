@@ -156,20 +156,34 @@ describe('live edge helpers', () => {
     expect(latencyBehindEdge(100, vod)).toBe(0)
   })
 
-  it('accepts a seek that landed within a fragment boundary', () => {
+  it('accepts a seek that landed within a keyframe/audio-frame boundary', () => {
     expect(seekReached(120.02, 120)).toBe(true)
+    expect(seekReached(120.1, 120)).toBe(true)
     expect(seekReached(120.4, 120)).toBe(false)
   })
 
-  it('adapts live sync margin and catch-up floor to observed GOP segment durations', () => {
+  it('adapts live sync margin and catch-up floor to observed GOP segment durations up to 8 s', () => {
     expect(liveSyncMarginSeconds()).toBe(3)
     expect(liveSyncMarginSeconds({ localBuffer: true })).toBe(4.5)
     expect(liveSyncMarginSeconds({ localBuffer: true, segmentDuration: 2 })).toBe(3.5)
     expect(liveSyncMarginSeconds({ localBuffer: true, segmentDuration: 4 })).toBe(6.5)
-    expect(liveSyncMarginSeconds({ localBuffer: true, segmentDuration: 8 })).toBe(6.5)
+    expect(liveSyncMarginSeconds({ localBuffer: true, segmentDuration: 6 })).toBe(9.5)
+    expect(liveSyncMarginSeconds({ localBuffer: true, segmentDuration: 8 })).toBe(12.5)
+    expect(liveSyncMarginSeconds({ localBuffer: true, segmentDuration: 12 })).toBe(13)
     expect(liveCatchupFloorSeconds()).toBe(1.5)
     expect(liveCatchupFloorSeconds({ localBuffer: true, segmentDuration: 2 })).toBe(1.5)
     expect(liveCatchupFloorSeconds({ localBuffer: true, segmentDuration: 4 })).toBe(2.5)
+    expect(liveCatchupFloorSeconds({ localBuffer: true, segmentDuration: 6 })).toBe(3.5)
+    expect(liveCatchupFloorSeconds({ localBuffer: true, segmentDuration: 8 })).toBe(4.5)
+  })
+
+  it('extrapolates liveSyncTarget across segment seal phase without crossing the starve floor', () => {
+    const sealed = { kind: 'live', seekableStart: 100, seekableEnd: 400 } as const
+    const opts = { bufferedEnd: 400, localBuffer: true, segmentDuration: 4, currentTime: 370 }
+    // 3 s after the 4 s segment sealed: target advances by +3 s (393.5 -> 396.5), leaving 3.5 s headroom.
+    expect(liveSyncTarget(sealed, { ...opts, sealElapsedSeconds: 3 })).toBe(396.5)
+    // Even if upstream stalls for 12 s without sealing, target stops at bufferedEnd - floor (397.5).
+    expect(liveSyncTarget(sealed, { ...opts, sealElapsedSeconds: 12 })).toBe(397.5)
   })
 
   it('keeps liveSyncTarget and isNearLiveEdge consistent across 4 s GOP sealing steps', () => {
@@ -405,6 +419,35 @@ describe('attachMedia HLS precedence', () => {
 
     const { default: RealHls } = await import('hls.js')
     expect(() => new RealHls(fake.configs[0] as ConstructorParameters<typeof RealHls>[0]).destroy()).not.toThrow()
+  })
+
+  it('aligns local buffer liveSyncDurationCount with YouTube 8 s startup buffer so initial lag stays within live tolerance', async () => {
+    const fake = fakeModule(true)
+    hlsLoader.load = () => Promise.resolve(fake.module as Awaited<ReturnType<typeof hlsLoader.load>>)
+    await attachMedia(video(), { ...hlsDescriptor(), platform: 'youtube', url: 'app://app/buffer/s/official/index.m3u8' })
+    const { default: RealHls } = await import('hls.js')
+    const real = new RealHls(fake.configs[0] as ConstructorParameters<typeof RealHls>[0])
+    try {
+      for (const { segDur, targetDuration, edge } of [
+        { segDur: 2, targetDuration: 2, edge: 8 },
+        { segDur: 2.05, targetDuration: 3, edge: 10 },
+        { segDur: 5, targetDuration: 5, edge: 10 },
+        { segDur: 6, targetDuration: 6, edge: 24 },
+      ]) {
+        const details = {
+          live: true, fragmentStart: 0, edge, targetduration: targetDuration,
+          totalduration: edge, holdBack: 0, partHoldBack: 0, partTarget: 0, age: 0, drift: 1,
+        }
+        Object.defineProperty(real, 'latestLevelDetails', { configurable: true, get: () => details })
+        const startPos = real.liveSyncPosition!
+        const lag = liveLagBehindTarget(startPos, { kind: 'live', seekableStart: 0, seekableEnd: edge }, {
+          bufferedEnd: edge, localBuffer: true, segmentDuration: segDur,
+        })
+        expect(lag, `segDur=${segDur} td=${targetDuration}`).toBeLessThan(1.5)
+      }
+    } finally {
+      real.destroy()
+    }
   })
 
   it.each(['vp09.00.51.08', 'av01.0.12M.08'])('accepts a local fMP4 playlist and %s through real hls.js with the app config', async codec => {
@@ -664,6 +707,66 @@ describe('attachMedia HLS precedence', () => {
       },
     })
     expect(seen).toEqual([[0, 10, 4]])
+  })
+
+  it('clears fatal error via onRecovered when playback resumes after the 6s recovery timeout expires', async () => {
+    vi.useFakeTimers()
+    try {
+      const handlers = new Map<string, (...args: unknown[]) => void>()
+      class RecoveryHls {
+        levels: unknown[] = []
+        currentLevel = -1
+        nextLevel = -1
+        liveSyncPosition: number | null = null
+        startLoad = vi.fn()
+        recoverMediaError = vi.fn()
+        on(event: string, listener: (...args: unknown[]) => void): void { handlers.set(event, listener) }
+        loadSource(): void {}
+        attachMedia(): void {}
+        destroy(): void {}
+      }
+      const Hls = Object.assign(RecoveryHls, {
+        isSupported: () => true,
+        Events: {
+          MANIFEST_PARSED: 'manifestParsed',
+          LEVEL_LOADED: 'levelLoaded',
+          FRAG_CHANGED: 'fragChanged',
+          LEVEL_SWITCHING: 'levelSwitching',
+          FRAG_LOADING: 'fragLoading',
+          FRAG_LOADED: 'fragLoaded',
+          FRAG_BUFFERED: 'fragBuffered',
+          LEVEL_SWITCHED: 'levelSwitched',
+          ERROR: 'error',
+        },
+        ErrorTypes: { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' },
+      })
+      hlsLoader.load = () => Promise.resolve({ default: Hls } as unknown as Awaited<ReturnType<typeof hlsLoader.load>>)
+      const element = video()
+      Object.defineProperty(element, 'readyState', { configurable: true, value: 4 })
+      const errors: MediaError[] = []
+      const recovered = vi.fn()
+      const attachment = await attachMedia(element, hlsDescriptor(), {
+        onError: error => errors.push(error),
+        onRecovered: recovered,
+      })
+      handlers.get('error')?.('error', { fatal: true, type: 'networkError', details: 'fragLoadError' })
+      expect(errors).toHaveLength(1)
+      expect(errors[0]?.recovering).toBe(true)
+
+      // After 6s the recovery timer marks recovering=false so callers can escalate if needed.
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(errors).toHaveLength(2)
+      expect(errors[1]?.recovering).toBe(false)
+      expect(recovered).not.toHaveBeenCalled()
+
+      // If the still-attached HLS stream later resumes playback (e.g. during revival cooldown),
+      // `playing` must still fire `onRecovered` instead of leaving the source stuck in error.
+      element.dispatchEvent(new Event('playing'))
+      expect(recovered).toHaveBeenCalledTimes(1)
+      attachment.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('tries native playback when the hls.js chunk fails to load', async () => {

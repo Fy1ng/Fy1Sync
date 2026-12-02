@@ -74,4 +74,31 @@ describe('PlaybackRateArbiter', () => {
     arbiter.setLocalNudge('official', 0.95)
     expect(applied.official).toBeGreaterThanOrEqual(0.92)
   })
+
+  it('prevents local-nudge release from clobbering active live-catchup and restores drifted rate on release', () => {
+    const applied: Record<SourceRole, number> = { official: 1, commentary: 1.05 }
+    const arbiter = new PlaybackRateArbiter((role, rate) => { applied[role] = rate })
+
+    // Releasing local-nudge restores 1x even if an element rate drifted without an active claim.
+    arbiter.clearLocalNudge()
+    expect(applied).toEqual({ official: 1, commentary: 1 })
+
+    arbiter.setLocalNudge('official', 0.95)
+    expect(applied.official).toBe(0.95)
+    arbiter.setLiveCatchup(['official'], 1.25)
+    expect(applied.official).toBe(1.25)
+
+    // Stale auto-sync cleanup releasing local-nudge must not drop live-catchup back to 1x.
+    arbiter.setLocalNudge('official', 1)
+    expect(applied.official).toBe(1.25)
+    arbiter.setLocalNudge('official', 1.05)
+    expect(applied.official).toBe(1.25)
+
+    // Releasing live-catchup hands back to the remaining local-nudge claim.
+    arbiter.clearLiveCatchup()
+    expect(applied.official).toBe(1.05)
+
+    arbiter.resetRole('official')
+    expect(applied.official).toBe(1)
+  })
 })

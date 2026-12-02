@@ -108,6 +108,7 @@ export class CameraUpscaler {
   private adapter: UpscaleDiagnostics['adapter']
   private readonly timing: UpscaleDiagnostics['timing']
   private readonly pausedFrame = (): void => { if (this.config.video.paused) this.frame(performance.now()) }
+  private readonly onUncapturedError = (): void => { this.fail('render-error') }
 
   private constructor(private readonly config: CreateOptions, device: GpuDevice, context: GpuContext, format: string, adapter: UpscaleDiagnostics['adapter']) {
     this.options = config.options
@@ -119,7 +120,7 @@ export class CameraUpscaler {
     this.sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' })
     this.timing = device.features.has('timestamp-query') ? 'timestamp-query' : 'queue-latency'
     device.lost.then(({ reason }) => { if (!this.disposed && reason !== 'destroyed') this.fail('device-lost') }).catch(() => this.fail('device-lost'))
-    device.addEventListener('uncapturederror', () => this.fail('render-error'))
+    device.addEventListener('uncapturederror', this.onUncapturedError)
     config.video.addEventListener('seeked', this.pausedFrame)
     config.video.addEventListener('loadeddata', this.pausedFrame)
     Object.defineProperties(config.canvas, {
@@ -142,6 +143,7 @@ export class CameraUpscaler {
       ? { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description } : null)
     try {
       await renderer.initialize()
+      if (renderer.failed || renderer.disposed) throw new Error('WebGPU device lost during initialization')
       renderer.initialized = true
       renderer.frame(performance.now())
       renderer.schedule()
@@ -358,23 +360,40 @@ export class CameraUpscaler {
     } finally { buffer.destroy() }
   }
 
+  private stopLoop(): void {
+    const handle = this.callback
+    this.callback = 0
+    if (handle) {
+      try {
+        if (this.usesVideoCallback) this.config.video.cancelVideoFrameCallback?.(handle)
+        else cancelAnimationFrame(handle)
+      } catch { /* ignore detached video */ }
+    }
+    this.config.video.removeEventListener('seeked', this.pausedFrame)
+    this.config.video.removeEventListener('loadeddata', this.pausedFrame)
+  }
+
   private fail(reason: 'device-lost' | 'render-error'): void {
     if (this.disposed || this.failed) return
     this.failed = true
+    this.stopLoop()
+    try { this.releaseStages() } catch { /* device may already be lost */ }
     this.config.onFailure?.(reason)
   }
 
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    if (this.usesVideoCallback) this.config.video.cancelVideoFrameCallback(this.callback)
-    else cancelAnimationFrame(this.callback)
-    this.config.video.removeEventListener('seeked', this.pausedFrame)
-    this.config.video.removeEventListener('loadeddata', this.pausedFrame)
-    this.releaseStages()
-    for (const timer of this.timers) { timer.read.destroy(); timer.resolve.destroy(); timer.query.destroy() }
+    this.stopLoop()
+    try { this.device.removeEventListener?.('uncapturederror', this.onUncapturedError) } catch { /* ignore */ }
+    try { this.releaseStages() } catch { /* ignore lost device */ }
+    for (const timer of this.timers) {
+      try { timer.read.destroy() } catch { /* ignore */ }
+      try { timer.resolve.destroy() } catch { /* ignore */ }
+      try { timer.query.destroy() } catch { /* ignore */ }
+    }
     this.timers = []
-    this.context.unconfigure()
-    this.device.destroy()
+    try { this.context.unconfigure() } catch { /* ignore lost device */ }
+    try { this.device.destroy() } catch { /* ignore lost device */ }
   }
 }

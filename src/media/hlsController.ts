@@ -17,6 +17,8 @@ export type AttachMode = 'native' | 'hlsjs'
 
 export interface MediaError {
   fatal: boolean
+  /** True while hls.js is actively running an in-place recovery attempt. */
+  recovering?: boolean
   message: string
   /** What the user can do about it. */
   hint?: string
@@ -62,6 +64,7 @@ type HlsModule = typeof import('hls.js')
 let hlsModulePromise: Promise<HlsModule> | null = null
 const MAX_HLS_RECOVERIES = 3
 const STABLE_PLAYBACK_MS = 30_000
+const RECOVERY_TIMEOUT_MS = 6_000
 
 interface AttachmentOwner {
   current(): boolean
@@ -232,10 +235,10 @@ export async function attachMedia(
     lowLatencyMode: false,
     backBufferLength: descriptor.url.includes('/buffer/') ? 180 : 90,
     // A deliberately rewound local live buffer must never catch up automatically.
-    // hls.js only accepts liveMaxLatencyDurationCount together with an explicit
-    // liveSyncDurationCount below it (it throws on construction otherwise), so the
-    // default of 3 is spelled out.
-    liveSyncDurationCount: localBuffer ? 4 : 3,
+    // Align startup live holdback (~1.65 segments) with our adaptive live sync margin
+    // (1.5 * seg + 0.5) and YouTube's 8 s pre-buffer so streams start inside live tolerance
+    // instead of immediately reporting a false multi-second lag.
+    liveSyncDurationCount: localBuffer ? 1.65 : 2,
     liveMaxLatencyDurationCount: Infinity,
     maxLiveSyncPlaybackRate: 1,
     maxBufferLength: localBuffer ? 90 : 45,
@@ -244,14 +247,33 @@ export async function attachMedia(
   })
   owner.cleanups.push(() => hls.destroy())
   let recovering = false
+  let recoveryTimedOut = false
   let hadNonFatalError = false
+  let resumeAfterRecovery = false
   let recoveries = 0
   let stableSince: number | null = null
   let lastProgressTime = Number.NaN
+  let recoveryTimer: ReturnType<typeof setTimeout> | null = null
+  let lastRecoveryError: MediaError | null = null
+  const clearRecoveryTimer = () => {
+    if (recoveryTimer !== null) {
+      clearTimeout(recoveryTimer)
+      recoveryTimer = null
+    }
+  }
   const notifyRecovered = () => {
-    if (!recovering && !hadNonFatalError) return
+    if (!recovering && !recoveryTimedOut && !hadNonFatalError) return
+    const wasRecovering = recovering
     recovering = false
+    recoveryTimedOut = false
     hadNonFatalError = false
+    clearRecoveryTimer()
+    lastRecoveryError = null
+    const shouldResume = wasRecovering && resumeAfterRecovery
+    resumeAfterRecovery = false
+    if (shouldResume && video.paused && !video.ended) {
+      void video.play().catch(() => {})
+    }
     handlers.onRecovered?.()
   }
   const onReady = () => {
@@ -262,7 +284,7 @@ export async function attachMedia(
   const onProgress = () => {
     if (!owner.current() || recovering || video.error || video.paused || video.seeking
       || video.readyState < video.HAVE_FUTURE_DATA) { resetStability(); return }
-    if (hadNonFatalError && Number.isFinite(video.currentTime) && Number.isFinite(lastProgressTime) && video.currentTime > lastProgressTime) {
+    if ((hadNonFatalError || recoveryTimedOut) && Number.isFinite(video.currentTime) && Number.isFinite(lastProgressTime) && video.currentTime > lastProgressTime) {
       notifyRecovered()
     }
     if (!Number.isFinite(video.currentTime) || video.currentTime <= lastProgressTime) stableSince = null
@@ -274,6 +296,7 @@ export async function attachMedia(
   video.addEventListener('timeupdate', onProgress)
   for (const event of ['waiting', 'stalled', 'pause', 'seeking']) video.addEventListener(event, resetStability)
   owner.cleanups.push(() => {
+    clearRecoveryTimer()
     for (const event of ['canplay', 'playing']) video.removeEventListener(event, onReady)
     video.removeEventListener('timeupdate', onProgress)
     for (const event of ['waiting', 'stalled', 'pause', 'seeking']) video.removeEventListener(event, resetStability)
@@ -353,13 +376,32 @@ export async function attachMedia(
     resetStability()
     const recoverable = data.type === Hls.ErrorTypes.NETWORK_ERROR || data.type === Hls.ErrorTypes.MEDIA_ERROR
     if (!recoverable || recoveries >= maxRecoveries) {
-      handlers.onError?.({ ...error, hint: '自动恢复未成功，请重新载入片源' })
+      recovering = false
+      recoveryTimedOut = false
+      resumeAfterRecovery = false
+      clearRecoveryTimer()
+      lastRecoveryError = null
+      handlers.onError?.({ ...error, recovering: false, hint: '自动恢复未成功，请重新载入片源' })
       owner.destroy()
       return
     }
     recoveries++
     recovering = true
-    handlers.onError?.(error)
+    recoveryTimedOut = false
+    resumeAfterRecovery ||= !video.paused && !video.ended
+    lastRecoveryError = error
+    clearRecoveryTimer()
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = null
+      if (!owner.current() || !recovering) return
+      recovering = false
+      recoveryTimedOut = true
+      resumeAfterRecovery = false
+      const stale = lastRecoveryError
+      lastRecoveryError = null
+      if (stale) handlers.onError?.({ ...stale, recovering: false })
+    }, RECOVERY_TIMEOUT_MS)
+    handlers.onError?.({ ...error, recovering: true })
     if (!owner.current()) return
     // Documented recovery ladder: network errors retry the load, media errors
     // recover the buffer, anything else is unrecoverable.
@@ -367,7 +409,12 @@ export async function attachMedia(
       if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad()
       else hls.recoverMediaError()
     } catch {
-      if (owner.current()) handlers.onError?.({ ...error, hint: '自动恢复未成功，请重新载入片源' })
+      recovering = false
+      recoveryTimedOut = false
+      resumeAfterRecovery = false
+      clearRecoveryTimer()
+      lastRecoveryError = null
+      if (owner.current()) handlers.onError?.({ ...error, recovering: false, hint: '自动恢复未成功，请重新载入片源' })
       owner.destroy()
     }
   })

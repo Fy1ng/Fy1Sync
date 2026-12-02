@@ -191,6 +191,111 @@ describe('backend playback navigation and danmaku processing', () => {
     }
   })
 
+  it('extrapolates hard-jump syncPlaybackToLive from the last segment seal timestamp across a GOP cycle', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(10_000)
+      const h = await harness({ load: false })
+      await h.session.loadSource('official', descriptor({ url: 'app://app/buffer/s/official/index.m3u8' }))
+      const video = h.engine.element('official')
+      const runtime = (h.engine as unknown as { runtime: Map<SourceRole, { segmentDuration: number | null }> }).runtime.get('official')!
+      runtime.segmentDuration = 4
+      // Seal happens at t = 10 s with seekableEnd = 200 (safe base = 193.5, starve floor = 2.5).
+      primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd: 200, currentTime: 185 })
+      expect(h.session.roleLiveTarget('official')).toBeCloseTo(193.5, 2)
+
+      // 3 s after the seal, the user clicks catch-up (gap > 4 s -> hard jump).
+      vi.setSystemTime(13_000)
+      primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd: 200, currentTime: 188 })
+      expect(await h.session.syncPlaybackToLive('official')).toBe(true)
+      // Phase extrapolation advances the hard-jump landing to 196.5 (3.5 s behind tail, above 2.5 s floor).
+      expect(video.currentTime).toBeCloseTo(196.5, 2)
+
+      // 1 s later the next 4 s segment seals at 204 while playback reached 197.5 -> zero rebound lag.
+      vi.setSystemTime(14_000)
+      primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd: 204, currentTime: 197.5 })
+      expect(h.session.roleLiveTarget('official')).toBeCloseTo(197.5, 2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('prevents stale AutoSyncController finally blocks from clobbering 1.25x live catch-up playbackRate', async () => {
+    vi.useFakeTimers()
+    try {
+      const engine = new MediaEngine()
+      const session = new Session({
+        engine,
+        storage: memoryStorage(),
+        createSampler: () => null,
+        measureFrames: async () => ({
+          samples: { official: 24, commentary: 24 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: 0.5,
+            totalOffsetSeconds: 0.5,
+            direction: 'official',
+            rewindSeconds: 0.5,
+            confidence: 0.96,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 24,
+            commentaryEvents: 24,
+          },
+        }),
+      })
+      sessions.push(session)
+      await session.loadSource('official', descriptor())
+      await session.loadSource('commentary', descriptor({ label: '解说直播' }))
+      const official = engine.element('official')
+      const commentary = engine.element('commentary')
+      primeMediaElement(official, { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 214 })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 214 })
+      await session.setPlaying(true)
+
+      let releaseAutoSleep!: () => void
+      vi.spyOn(session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(
+        () => new Promise<void>(resolve => { releaseAutoSleep = resolve }),
+      )
+
+      const autoRun = session.autoSync.run({ official: 0, commentary: 0 }, 'silent')
+      for (let i = 0; i < 10; i += 1) await Promise.resolve()
+      expect(official.playbackRate).toBe(0.95)
+
+      // Live catch-up starts while autoSync is mid-nudge.
+      expect(await session.syncPlaybackToLive('official')).toBe(true)
+      expect(official.playbackRate).toBe(1.25)
+
+      // Stale autoSync sleep resolves and runs its finally block: must NOT reset 1.25x to 1.0x!
+      releaseAutoSleep()
+      await autoRun
+      expect(official.playbackRate).toBe(1.25)
+      expect(session.flush().liveCatchingUp).toBe(true)
+
+      // Once caught up, live catch-up releases its claim and restores 1.0x cleanly.
+      primeMediaElement(official, { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 217 })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(official.playbackRate).toBe(1)
+      expect(session.flush().liveCatchingUp).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('carries negative rewind onto the peer when a single role seeks forward past zero rewind', async () => {
+    const h = await harness()
+    expect(await h.session.seekPlayback('official', 10)).toBe(true)
+    expect(timeOf(h.engine, 'official')).toBe(110)
+    expect(timeOf(h.engine, 'commentary')).toBe(100)
+    expect(h.session.flush().appliedRewind).toEqual({ official: 0, commentary: 10 })
+    expect(h.session.flush().offsetSeconds).toBe(-10)
+
+    // Resetting offset now brings commentary forward to rejoin official at 110.
+    await h.session.resetOffset()
+    expect(timeOf(h.engine, 'commentary')).toBe(110)
+    expect(h.session.flush().appliedRewind).toEqual({ official: 0, commentary: 0 })
+  })
+
   it('moves both streams together on seekLinkedPlayback and syncPlaybackToLive while preserving alignment', async () => {
     const h = await harness()
     const official = h.engine.element('official')

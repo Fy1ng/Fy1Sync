@@ -15,6 +15,7 @@
 
 import { compileDanmakuFilter, type CompiledDanmakuFilter } from '../core/danmakuFilter'
 import { DanmakuTimeline, LiveEdgeClock, scheduleTimeFor, type DanmakuMessage } from '../core/danmakuTimeline'
+import { isCommercialBreakActive } from '../core/commercialBreak'
 import type { MediaDescriptor } from '../core/types'
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { NO_REWIND, SOURCE_ROLES, type AppliedRewind, type SourceRole } from '../core/types'
@@ -297,6 +298,10 @@ export class Session {
   private releaseBuffer: (() => void) | undefined
   private releaseFeatures: (() => void) | undefined
   private releaseStorageSync: (() => void) | undefined
+  private releaseLiveSeal: (() => void) | undefined
+  private releaseRecovered: (() => void) | undefined
+  private readonly liveSealAt: Record<SourceRole, { tail: number; at: number } | null> = { official: null, commentary: null }
+  private readonly bufferReloadRequired = new Set<SourceRole>()
   private danmakuPreferences: DanmakuPreferences = { ...DEFAULT_DANMAKU_PREFERENCES }
   private readonly danmakuProcessor = new DanmakuProcessor()
   private playbackDrain: Promise<unknown> = Promise.resolve()
@@ -306,7 +311,6 @@ export class Session {
     generations: Record<SourceRole, number>
     preserveAlignment: boolean
     startedAt: number
-    baselines: Record<SourceRole, { bufferedEnd: number | null; at: number }>
     timer: ReturnType<typeof setInterval>
   } | null = null
   private pipPresentationReduced = false
@@ -364,7 +368,6 @@ export class Session {
     this.settingsValue = loadSettings(this.storage)
     this.filter = compileDanmakuFilter(this.settingsValue.danmaku.filter)
     this.measureFramesOverride = options.measureFrames
-
     this.rateArbiter = new PlaybackRateArbiter((role, rate) => {
       this.engine.element(role).playbackRate = rate
     })
@@ -379,7 +382,9 @@ export class Session {
         },
         sample: async () => {},
         snapshot: (role) => this.engine.snapshot(role),
-        canStart: () => SOURCE_ROLES.every(role => this.isSyncReady(role)),
+        canStart: () => !this.liveCatchup && SOURCE_ROLES.every(role => this.isSyncReady(role)),
+        canRunSilent: () => !this.liveCatchup && !SOURCE_ROLES.some(role => this.isRoleInCommercialBreak(role)),
+        liveCeiling: role => this.roleLiveTarget(role),
         hasProfile: () => true,
         seek: (role, target) => this.seekAutomatically(role, target, false),
         seekManual: (role, target) => this.seekAutomatically(role, target, true),
@@ -400,6 +405,18 @@ export class Session {
       },
     )
 
+    this.releaseLiveSeal = this.engine.onLiveSeal((role, tail) => {
+      this.liveSealAt[role] = { tail, at: this.now() }
+    })
+    this.releaseRecovered = this.engine.onRecovered(role => {
+      if (this.disposed) return
+      const video = this.engine.element(role)
+      if (this.playingValue && video.paused && !video.ended) {
+        void video.play().catch(() => {})
+      } else if (!this.playingValue && this.playbackIntentRevision > 0 && !video.paused) {
+        try { video.pause() } catch { /* ignore */ }
+      }
+    })
     this.engine.subscribe(() => {
       if (this.pendingAutoDanmaku && !this.suspended && !this.changingSources.has(this.autoDanmakuRole())) this.syncAutoDanmaku()
       for (const role of SOURCE_ROLES) this.maybeReviveLocalBuffer(role)
@@ -408,6 +425,10 @@ export class Session {
     })
     this.releaseBuffer = apiClient.subscribeBuffer((state) => {
       if (state.role !== 'official' && state.role !== 'commentary') return
+      const currentDescriptor = this.engine.getState()[state.role].descriptor
+      // Discard late stopBuffer/reconnect events after switching to a non-buffer source (e.g. local file).
+      if (currentDescriptor && !currentDescriptor.url.includes('/buffer/')) return
+      if (!currentDescriptor && this.bufferStates[state.role] === null && state.state === 'stopped') return
       const previousState = this.bufferStates[state.role]
       const previousNotice = previousState?.notice
       const notice = state.notice
@@ -422,6 +443,11 @@ export class Session {
         }
       }
       this.bufferStates = { ...this.bufferStates, [state.role]: state }
+      if (state.state === 'reconnecting' || state.state === 'stalled' || state.state === 'failed') {
+        this.bufferReloadRequired.add(state.role)
+      } else if (state.state === 'stopped') {
+        this.bufferReloadRequired.delete(state.role)
+      }
       if (previousState?.state === 'ready' && (state.state === 'reconnecting' || state.state === 'stalled')) {
         this.recordProxyInstability(state.role)
       }
@@ -762,9 +788,15 @@ export class Session {
       config: () => ({ regions: this.settingsValue.frameHashRegions, masks: this.settingsValue.frameHashMasks }),
       paused: (role, measuring) => {
         if (this.pipPresentationReduced) return true
-        if (this.peerSyncActive && !measuring) return this.changingSources.has(role) || this.qualityBusy[role]
-        return SOURCE_ROLES.some(candidate => this.changingSources.has(candidate) || this.qualityBusy[candidate]
-          || (this.bufferStates[candidate] !== null && this.bufferStates[candidate]!.state !== 'ready'))
+        const rolePaused = (candidate: SourceRole): boolean => {
+          if (this.changingSources.has(candidate) || this.qualityBusy[candidate] || this.isRoleInCommercialBreak(candidate)) return true
+          const descriptor = this.engine.getState()[candidate].descriptor
+          if (!descriptor?.url.includes('/buffer/')) return false
+          const buffer = this.bufferStates[candidate]
+          return buffer !== null && buffer.state !== 'ready'
+        }
+        if (this.peerSyncActive && !measuring) return rolePaused(role)
+        return SOURCE_ROLES.some(rolePaused)
       },
       onStatus: status => { this.frameStatus = status; this.notify() },
     })
@@ -774,12 +806,29 @@ export class Session {
     return null
   }
 
+  private isRoleInCommercialBreak(role: SourceRole): boolean {
+    const state = this.engine.getState()[role]
+    const buffer = this.bufferStates[role]
+    if (state.descriptor?.platform !== 'twitch' || !buffer?.commercialBreak) return false
+    if (buffer.commercialBreak.live) return true
+    return isCommercialBreakActive({
+      platform: state.descriptor.platform,
+      status: state.status,
+      commercialBreak: buffer.commercialBreak,
+      bufferSeconds: buffer.seconds,
+      currentTime: state.currentTime,
+      timebase: state.timebase,
+    })
+  }
+
   private maybeReviveLocalBuffer(role: SourceRole): void {
     if (this.disposed || this.changingSources.has(role) || this.qualityBusy[role] || this.revivingBuffer.has(role)) return
     const mediaState = this.engine.getState()[role]
     const buffer = this.bufferStates[role]
     const descriptor = this.sourceDescriptor(role)
     if (!descriptor?.url.includes('/buffer/') || mediaState.status !== 'error' || buffer?.state !== 'ready') return
+    // Let hls.js attempt its lightweight in-place recovery first unless the local backend buffer itself faulted.
+    if (mediaState.error?.recovering && !this.bufferReloadRequired.has(role)) return
     if (this.now() - this.lastBufferRevivalAt[role] < BUFFER_REVIVAL_COOLDOWN_MS) return
     void this.reviveLocalBuffer(role, descriptor)
   }
@@ -793,15 +842,29 @@ export class Session {
       ++this.qualityOp[role]
     }
     const generation = this.sourceGeneration[role]
-    const shouldPlay = this.playingValue
+    const intent = this.playbackIntentRevision
+    const shouldPlayBefore = this.playingValue
     this.revivingBuffer.add(role)
+    this.bufferReloadRequired.delete(role)
     this.lastBufferRevivalAt[role] = this.now()
+    this.cancelLiveCatchup(false)
+    this.autoSync.cancel(false)
+    this.rateArbiter.resetRole(role)
     try {
       await this.engine.load(role, descriptor)
       if (this.disposed || generation !== this.sourceGeneration[role]) return
+      // Reloading the local buffer returns this role to its live edge, so clear its prior rewind.
+      this.applied = { ...this.applied, [role]: 0 }
+      this.requestedOffset = offsetFromRewind(this.applied)
+      this.liveSealAt[role] = null
       this.applyAudioSettings()
+      const shouldPlay = intent === this.playbackIntentRevision ? shouldPlayBefore : this.playingValue
       if (shouldPlay && this.engine.getState()[role].status !== 'error') {
         await this.engine.element(role).play().catch(() => {})
+        if (!this.disposed && generation === this.sourceGeneration[role]
+          && this.playbackIntentRevision !== intent && !this.playingValue) {
+          try { this.engine.element(role).pause() } catch { /* ignore */ }
+        }
       }
       this.notify()
     } finally {
@@ -1228,14 +1291,20 @@ export class Session {
     if (!options?.preserveQualityOp) {
       this.resetQualityState(role)
     }
+    this.rateArbiter.resetRole(role)
+    this.liveSealAt[role] = null
+    this.bufferReloadRequired.delete(role)
     const generation = ++this.sourceGeneration[role]
     this.changingSources.add(role)
     this.disconnectAutoDanmakuForChange(role)
     try {
       const usesBuffer = descriptor.url.includes('/buffer/')
-      if (!usesBuffer) await apiClient.stopBuffer(role)
+      if (!usesBuffer) {
+        await apiClient.stopBuffer(role)
+        if (generation !== this.sourceGeneration[role] || this.disposed) return
+        this.bufferStates = { ...this.bufferStates, [role]: null }
+      }
       if (generation !== this.sourceGeneration[role] || this.disposed) return
-      if (!usesBuffer) this.bufferStates = { ...this.bufferStates, [role]: null }
       await this.engine.load(role, descriptor)
       if (generation !== this.sourceGeneration[role] || this.disposed) return
       const state = this.engine.getState()[role]
@@ -1396,6 +1465,9 @@ export class Session {
     this.invalidateOffsetRequests()
     this.invalidateAutomaticWork(role)
     this.resetQualityState(role)
+    this.rateArbiter.resetRole(role)
+    this.liveSealAt[role] = null
+    this.bufferReloadRequired.delete(role)
     ++this.sourceGeneration[role]
     this.changingSources.delete(role)
     this.disconnectAutoDanmakuForChange(role, false)
@@ -1418,6 +1490,7 @@ export class Session {
     const opId = ++this.qualityOp[role]
     // Defer invalidating autoSync/playback until the switch actually produces a new buffer generation.
     const initialGeneration = this.sourceGeneration[role]
+    const intent = this.playbackIntentRevision
     const wasPlaying = !this.engine.element(role).paused
     if (!this.acquireQualityBusy(role, opId)) return
     let ownsBusy = true
@@ -1579,9 +1652,15 @@ export class Session {
         return
       }
       const hasBothSources = SOURCE_ROLES.every(item => this.engine.getState()[item].status !== 'empty')
-      if (wasPlaying) {
-        try { await this.engine.element(role).play() }
-        catch { this.notice('warn', fallbackNotice ?? (hasBothSources ? '请恢复两路播放后点击「自动对齐」' : '画质已切换，请恢复播放')); return }
+      const shouldPlay = intent === this.playbackIntentRevision ? wasPlaying : this.playingValue
+      if (shouldPlay) {
+        try {
+          await this.engine.element(role).play()
+          if (!this.disposed && loadedGeneration === this.sourceGeneration[role]
+            && this.playbackIntentRevision !== intent && !this.playingValue) {
+            try { this.engine.element(role).pause() } catch { /* ignore */ }
+          }
+        } catch { this.notice('warn', fallbackNotice ?? (hasBothSources ? '请恢复两路播放后点击「自动对齐」' : '画质已切换，请恢复播放')); return }
       }
       releaseBusy()
       if (fallbackNotice) this.notice('warn', fallbackNotice)
@@ -1669,15 +1748,33 @@ export class Session {
     return autoLocked || Math.abs(offset) >= 0.05 || Math.abs(this.requestedOffset) >= 0.05
   }
 
-  private liveTargetOptions(role: SourceRole, currentTime: number): LiveSyncTargetOptions {
+  private sealElapsedSeconds(role: SourceRole, bufferedEnd: number | null, seekableEnd: number | null): number | null {
+    const now = this.now()
+    const candidate = Math.max(
+      seekableEnd != null && Number.isFinite(seekableEnd) ? seekableEnd : Number.NEGATIVE_INFINITY,
+      bufferedEnd != null && Number.isFinite(bufferedEnd) ? bufferedEnd : Number.NEGATIVE_INFINITY,
+    )
+    if (!Number.isFinite(candidate)) return null
+    const existing = this.liveSealAt[role]
+    if (!existing || candidate < existing.tail - 1 || candidate > existing.tail + 0.05) {
+      this.liveSealAt[role] = { tail: candidate, at: now }
+      return 0
+    }
+    return Math.max(0, (now - existing.at) / 1000)
+  }
+
+  private liveTargetOptions(role: SourceRole, currentTime: number | null, includeSealPhase = true): LiveSyncTargetOptions {
     const state = this.engine.getState()[role]
     const video = this.engine.element(role)
+    const bufferedEnd = currentBufferedEnd(video)
+    const seekableEnd = state.timebase?.kind === 'live' ? state.timebase.seekableEnd : null
     return {
-      bufferedEnd: currentBufferedEnd(video),
+      bufferedEnd,
       livePosition: this.engine.livePosition(role),
       currentTime,
       localBuffer: Boolean(state.descriptor?.url.includes('/buffer/')),
       segmentDuration: state.segmentDuration,
+      ...(includeSealPhase ? { sealElapsedSeconds: this.sealElapsedSeconds(role, bufferedEnd, seekableEnd) } : {}),
     }
   }
 
@@ -1685,14 +1782,14 @@ export class Session {
   roleLiveTarget(role: SourceRole): number | null {
     const snap = this.engine.snapshot(role)
     if (!snap?.ready || snap.timebase.kind !== 'live') return null
-    return liveSyncTarget(snap.timebase, this.liveTargetOptions(role, snap.currentTime))
+    return liveSyncTarget(snap.timebase, this.liveTargetOptions(role, snap.currentTime, true))
   }
 
   private canSmoothCatchup(roles: SourceRole[], gapSeconds: number): boolean {
     return gapSeconds > 0.15 && gapSeconds <= LIVE_SMOOTH_CATCHUP_MAX_SECONDS && roles.every(role => {
       const state = this.engine.getState()[role]
       const video = this.engine.element(role)
-      const options = this.liveTargetOptions(role, video.currentTime)
+      const options = this.liveTargetOptions(role, video.currentTime, false)
       const bufferedEnd = options.bufferedEnd ?? null
       const floor = liveCatchupFloorSeconds(options)
       return state.status === 'ready' && !video.paused && !video.seeking && !video.ended
@@ -1715,12 +1812,8 @@ export class Session {
     this.rateArbiter.setLiveCatchup(roles, LIVE_SMOOTH_CATCHUP_RATE)
     const startedAt = this.now()
     const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
-    const baselines = {
-      official: { bufferedEnd: currentBufferedEnd(this.engine.element('official')), at: startedAt },
-      commentary: { bufferedEnd: currentBufferedEnd(this.engine.element('commentary')), at: startedAt },
-    }
     const timer = setInterval(() => this.tickLiveCatchup(), 80)
-    this.liveCatchup = { roles, generations, preserveAlignment, startedAt, baselines, timer }
+    this.liveCatchup = { roles, generations, preserveAlignment, startedAt, timer }
     this.notify()
   }
 
@@ -1740,38 +1833,24 @@ export class Session {
     let starved = false
     const gaps = active.roles.map(role => {
       const video = this.engine.element(role)
-      const options = this.liveTargetOptions(role, video.currentTime)
+      // Omit `currentTime` so the static anchor stays pinned to `bufferedEnd - margin`
+      // and seal-phase extrapolation never compounds on top of playhead progress.
+      const options = this.liveTargetOptions(role, null, true)
       const bufferedEnd = options.bufferedEnd ?? null
       const floor = liveCatchupFloorSeconds(options)
       if (bufferedEnd === null || bufferedEnd - video.currentTime <= floor) {
         starved = true
         return 0
       }
-      const baseline = active.baselines[role]
-      if (baseline.bufferedEnd === null || bufferedEnd > baseline.bufferedEnd + 0.05) {
-        active.baselines[role] = { bufferedEnd, at: now }
-      }
       const snap = this.engine.snapshot(role)
-      // Omit `currentTime` so the static anchor stays pinned to `bufferedEnd - margin`
-      // and wall-clock extrapolation never compounds on top of playhead progress.
-      const baseTarget = snap?.ready && snap.timebase.kind === 'live'
-        ? liveSyncTarget(snap.timebase, { ...options, currentTime: null })
+      const effectiveTarget = snap?.ready && snap.timebase.kind === 'live'
+        ? liveSyncTarget(snap.timebase, options)
         : null
-      if (baseTarget === null) return 0
-      // While waiting for the next keyframe-sealed segment, extrapolate the target at 1x
-      // up to one segment cycle (capped by `bufferedEnd - floor`) so 1.25x catch-up does not
-      // exit prematurely mid-segment only to fall behind again as soon as the segment seals.
-      const elapsed = Math.max(0, (now - active.baselines[role].at) / 1000)
-      const maxExtrapolation = options.segmentDuration != null && Number.isFinite(options.segmentDuration) && options.segmentDuration > 0
-        ? Math.max(1, Math.min(8, options.segmentDuration))
-        : (options.localBuffer ? 4 : 2)
-      const extrapolated = baseTarget + Math.min(elapsed, maxExtrapolation)
-      const safeCap = Math.max(baseTarget, bufferedEnd - floor)
-      const effectiveTarget = Math.min(safeCap, extrapolated)
+      if (effectiveTarget === null) return 0
       return Math.max(0, effectiveTarget - video.currentTime)
     })
     const remaining = active.preserveAlignment ? Math.min(...gaps) : (gaps[0] ?? 0)
-    if (remaining <= 0.15 || starved) this.finishLiveCatchup()
+    if (remaining <= 0.05 || starved) this.finishLiveCatchup()
   }
 
   private finishLiveCatchup(): void {
@@ -2159,7 +2238,7 @@ export class Session {
       if (this.disposed || generation !== this.sourceGeneration[role]) return false
       const before = this.engine.snapshot(role)
       if (!before?.ready) return false
-      const liveOptions = this.liveTargetOptions(role, before.currentTime)
+      const liveOptions = this.liveTargetOptions(role, before.currentTime, true)
       const requested = move === 'live' ? liveSyncTarget(before.timebase, liveOptions)
         : typeof move === 'number' ? before.currentTime + move : move.to
       if (requested === null) return false
@@ -2167,11 +2246,11 @@ export class Session {
         ? requested
         : clampLiveUserSeek(requested, before.timebase, liveOptions).target
       if (move === 'live' && target <= before.currentTime + 0.05) return false
-      const capture = this.captureSeekMovement(role)
+      const capture = move === 'live' ? null : this.captureSeekMovement(role)
       const reached = await this.engine.seek(role, target)
       if (this.disposed || generation !== this.sourceGeneration[role]) return false
-      capture()
       if (move === 'live') this.applied = { ...this.applied, [role]: 0 }
+      else capture?.()
       this.requestedOffset = offsetFromRewind(this.applied)
       const commentary = this.engine.snapshot('commentary')
       if (commentary) this.timeline.handleSeek(commentary.currentTime)
@@ -2246,10 +2325,18 @@ export class Session {
   }
 
   private currentOffsetPlan(target: number): OffsetPlan {
-    return planOffsetChange({ nextOffset: target, applied: this.applied, snapshots: this.disposed ? {} : {
-      official: this.engine.snapshot('official') ?? undefined,
-      commentary: this.engine.snapshot('commentary') ?? undefined,
-    } })
+    return planOffsetChange({
+      nextOffset: target,
+      applied: this.applied,
+      snapshots: this.disposed ? {} : {
+        official: this.engine.snapshot('official') ?? undefined,
+        commentary: this.engine.snapshot('commentary') ?? undefined,
+      },
+      liveCeilings: this.disposed ? undefined : {
+        official: this.roleLiveTarget('official'),
+        commentary: this.roleLiveTarget('commentary'),
+      },
+    })
   }
 
   private invalidateOffsetRequests(): void {
@@ -2263,7 +2350,7 @@ export class Session {
     }
   }
 
-  /** Account for the observed move, including the peer's progress during a slow seek. */
+  /** Account for the observed move, including peer progress and negative forward carryover. */
   private captureSeekMovement(role: SourceRole): () => void {
     const peer: SourceRole = role === 'official' ? 'commentary' : 'official'
     const before = this.engine.snapshot(role)
@@ -2271,14 +2358,21 @@ export class Session {
     const generation = this.sourceGeneration[role]
     const peerGeneration = this.sourceGeneration[peer]
     const carried = this.applied[role]
+    const peerCarried = this.applied[peer]
     return () => {
       if (this.disposed || generation !== this.sourceGeneration[role] || !before) return
       const after = this.engine.snapshot(role)
       if (!after) return
-      const peerAfter = this.engine.snapshot(peer)
-      const advance = peerGeneration === this.sourceGeneration[peer] && peerBefore && peerAfter
+      const peerSame = peerGeneration === this.sourceGeneration[peer]
+      const peerAfter = peerSame ? this.engine.snapshot(peer) : null
+      const advance = peerSame && peerBefore && peerAfter
         ? peerAfter.currentTime - peerBefore.currentTime : 0
-      this.applied = { ...this.applied, [role]: Math.round(Math.max(0, carried + before.currentTime - after.currentTime + advance) * 1000) / 1000 }
+      const rewind = carried + before.currentTime - after.currentTime + advance
+      const nextRole = Math.round(Math.max(0, rewind) * 1000) / 1000
+      const nextPeer = peerSame && peerBefore
+        ? Math.round((peerCarried + Math.max(0, -rewind)) * 1000) / 1000
+        : this.applied[peer]
+      this.applied = { ...this.applied, [role]: nextRole, [peer]: nextPeer }
     }
   }
 
@@ -2434,26 +2528,29 @@ export class Session {
     for (const role of SOURCE_ROLES) {
       const sample = samples[role]
       const observing = enabled && media[role].status === 'ready'
+      const inCommercial = this.isRoleInCommercialBreak(role)
       this.diagnostics.record(role, { ...sample, at, timerLateMs, observing, localBuffer: this.bufferStates[role] })
       // A source's diagnostic clock remains useful when its peer is absent or paused.
       const individual = observePlaybackProgress(this.diagnosticProgress[role], { at, official: sample, commentary: sample }, observing)
       this.diagnosticProgress[role] = individual.state
       if (individual.started.length) {
         this.diagnostics.startStall(role)
-        if (observing && this.playingValue && !sample.paused && !sample.seeking && !sample.ended) {
+        if (observing && !inCommercial && this.playingValue && !sample.paused && !sample.seeking && !sample.ended) {
           this.recordProxyInstability(role)
         }
       }
       if (individual.ended.length || !observing || sample.paused || sample.seeking || sample.ended
         || timerLateMs > 1000) this.diagnostics.endStall(role)
-      if (paired && !sample.paused && !sample.seeking && !sample.ended
+      // Known Twitch commercial breaks inject #EXT-X-DISCONTINUITY; absorb without triggering reconnect recovery.
+      if (paired && !inCommercial && !sample.paused && !sample.seeking && !sample.ended
         && sample.discontinuities > this.continuity[role]) this.reconnectPending = true
       this.continuity[role] = sample.discontinuities
       this.observationRevision[role] = sample.observationRevision
     }
-    const result = observePlaybackProgress(this.progress, { at, ...samples }, paired)
+    const anyCommercial = SOURCE_ROLES.some(role => this.isRoleInCommercialBreak(role))
+    const result = observePlaybackProgress(this.progress, { at, ...samples }, paired && !anyCommercial)
     this.progress = result.state
-    if (!paired || SOURCE_ROLES.some(role => samples[role].paused || samples[role].seeking || samples[role].ended)
+    if (!paired || anyCommercial || SOURCE_ROLES.some(role => samples[role].paused || samples[role].seeking || samples[role].ended)
       || timerLateMs > 1000) this.reconnectPending = false
     if (result.recovery || (this.reconnectPending && !result.state.episode)) {
       this.playbackRecovery = this.reconnectPending
@@ -2462,7 +2559,7 @@ export class Session {
       this.reconnectPending = false
       this.notify()
       // Failure keeps the prompt. Neither this call nor a scheduler tick can re-arm it.
-      if (this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized && this.canObservePlayback()) {
+      if (!anyCommercial && this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized && this.canObservePlayback()) {
         this.startScheduler()
         void this.executeSync(false)
       }
@@ -2496,7 +2593,8 @@ export class Session {
 
   /** Recovery shares the controller's scheduler gate, without granting authorization. */
   private async executeSync(authorize: boolean): Promise<AutoSyncRunResult> {
-    if (!authorize && (!this.autoSync.autoApplyAuthorized || this.autoSync.isRunning)) return this.cancelledSyncResult()
+    if (!authorize && (!this.autoSync.autoApplyAuthorized || this.autoSync.isRunning
+      || SOURCE_ROLES.some(role => this.isRoleInCommercialBreak(role)))) return this.cancelledSyncResult()
     this.cancelLiveCatchup(false)
     const revision = ++this.autoRequestRevision
     if (this.offsetDrain) await this.offsetDrain
@@ -2998,14 +3096,17 @@ export class Session {
       this.pausedClock = null
       return []
     }
-    // While paused, media time stands still; the duplicate window keeps counting on the wall
-    // clock from where playback stopped, or one merge group would swallow the whole pause.
+    const useWallClock = snapshot === null || paused
+    // While commentary is absent or paused, media time stands still; keep advancing on
+    // the monotonic wall clock so duplicate suppression windows expire normally.
     let mediaTime = snapshot?.currentTime ?? this.timeline.playhead
-    if (paused) {
-      this.pausedClock ??= { media: mediaTime, wall: this.now() }
-      mediaTime = this.pausedClock.media + (this.now() - this.pausedClock.wall) / 1000
+    if (useWallClock) {
+      const now = this.now()
+      this.pausedClock ??= { media: mediaTime, wall: now }
+      const elapsed = Math.max(0, (now - this.pausedClock.wall) / 1000)
+      mediaTime = this.pausedClock.media + elapsed
     } else this.pausedClock = null
-    const released = paused ? this.timeline.releaseAll() : this.timeline.advance(mediaTime)
+    const released = useWallClock ? this.timeline.releaseAll() : this.timeline.advance(mediaTime)
     const visible: DanmakuMessage[] = []
     let merged = false
     for (const message of released) {
@@ -3107,6 +3208,8 @@ export class Session {
     this.stopPlaybackObservation()
     this.releaseStorageSync?.()
     this.releaseFeatures?.()
+    this.releaseLiveSeal?.()
+    this.releaseRecovered?.()
     this.invalidateOffsetRequests()
     this.disposed = true
     this.releaseBuffer?.()

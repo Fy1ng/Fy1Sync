@@ -512,7 +512,15 @@ body,
 }
 
 .studio .pip-parked {
-  display: none;
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: -1;
 }
 
 /* Chrome fades as a whole, so nothing is ever half there. */

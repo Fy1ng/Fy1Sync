@@ -9,6 +9,10 @@ export interface ReadbackRequest {
   height: number
 }
 
+export type ReadbackWorkerMessage =
+  | ReadbackRequest
+  | { type: 'cancel'; upToId: number }
+
 export type ReadbackResponse = { id: number } & (
   | { ok: true; pixels: Uint8ClampedArray<ArrayBuffer> }
   | { ok: false; reason: RecognitionFailure; detail: string }

@@ -53,6 +53,11 @@ function describeRejection(reason: string | undefined, historySpan: Record<Sourc
   return REASONS[reason ?? ''] ?? '暂未对上，若两路差几十秒请多播一会儿再试'
 }
 
+const WORKER_RESTART_BACKOFF_MS = [250, 1_000, 3_000, 8_000] as const
+const MAX_WORKER_RESTARTS = 5
+const WORKER_STABILITY_MS = 30_000
+const SOFT_ERROR_COOLDOWN_MS = 500
+
 /**
  * Shared single-grabber frame hub feeding both local dual-stream matching and
  * on-demand cross-peer fingerprint export/matching without contending for the
@@ -60,52 +65,36 @@ function describeRejection(reason: string | undefined, historySpan: Record<Sourc
  */
 export class FrameHashSampler {
   private worker: Worker | null = null
+  private workerGeneration = 0
+  private workerStartedAt = 0
+  private restartCount = 0
+  private restartTimer: ReturnType<typeof setTimeout> | null = null
   private readonly grabbers: Record<SourceRole, FrameGrabber> = {
     official: new FrameGrabber(() => performance.now()), commentary: new FrameGrabber(() => performance.now()),
   }
   private readonly stops: (() => void)[] = []
   private readonly observations: Partial<Record<SourceRole, CaptureObservation>> = {}
   private readonly historyVersion = { official: 0, commentary: 0 }
-  private readonly inFlight: Record<SourceRole, number | null> = { official: null, commentary: null }
+  private readonly frameSeq: Record<SourceRole, number> = { official: 0, commentary: 0 }
+  private readonly inFlight: Record<SourceRole, { id: number; seq: number; epoch: string } | null> = { official: null, commentary: null }
   private readonly lastCapture = { official: -Infinity, commentary: -Infinity }
   private readonly anchors: Partial<Record<SourceRole, Anchor>> = {}
   private readonly pending = new Map<number, (response: HashResponse | null) => void>()
   private id = 0
   private active = false
   private disposed = false
-  private error = ''
+  private fatalError = ''
+  private softError = ''
+  private softErrorUntil = -Infinity
 
   constructor(private readonly options: SamplerOptions) {
-    this.worker = new Worker(new URL('./frameHash.worker.ts', import.meta.url), { type: 'module', name: 'frame-matching' })
-    this.worker.onmessage = (event: MessageEvent<HashResponse>) => {
-      if (this.disposed) return
-      const result = event.data
-      if (result.type === 'ack') {
-        if (this.inFlight[result.role] === result.id) this.inFlight[result.role] = null
-      } else if (result.type === 'error') {
-        this.error = result.message
-        this.options.onStatus(result.message)
-        for (const resolve of this.pending.values()) resolve(null)
-        this.pending.clear()
-      } else {
-        const resolve = this.pending.get(result.id)
-        if (resolve) {
-          this.pending.delete(result.id)
-          resolve(result)
-        }
-      }
-    }
-    this.worker.onerror = () => {
-      this.error = '画面匹配失败，请重新载入后重试'
-      for (const resolve of this.pending.values()) resolve(null)
-      this.pending.clear()
-      this.options.onStatus(this.error)
-    }
+    this.spawnWorker()
     for (const role of SOURCE_ROLES) {
       const video = options.video(role)
       this.stops.push(startFrameLoop(video, 60, (media, timing) => {
         const allowed = options.activeRoles?.() ?? SOURCE_ROLES
-        if (!allowed.includes(role) || !this.canCapture(role) || !Number.isFinite(media)) return
+        if (!allowed.includes(role) || !this.canCapture(role) || this.fatalError || !this.worker
+          || performance.now() < this.softErrorUntil || !Number.isFinite(media)) return
         const wall = performance.now()
         const presented = timing ? wall + timing.expectedDisplayTime - timing.callbackTime : wall
         const observation = this.observe(role, media, presented)
@@ -119,25 +108,150 @@ export class FrameHashSampler {
         const roi = regions[role] ?? FULL_FRAME_ROI
         const historyVersion = this.historyVersion[role]
         void this.grabbers[role].grabScaledAsync(video, roi, 128, media).then(result => {
-          if (!result.ok || !this.canCapture(role) || !(options.activeRoles?.() ?? SOURCE_ROLES).includes(role)) return
+          if (!result.ok || !this.canCapture(role) || this.fatalError || !this.worker
+            || !(options.activeRoles?.() ?? SOURCE_ROLES).includes(role)) return
           const latest = this.captureEpochs(role)
           if (latest.shortEpoch !== observation.shortEpoch || this.historyVersion[role] !== historyVersion) return
           const id = ++this.id
-          this.inFlight[role] = id
-          this.post({ type: 'frame', id, role, pts: media, wall: presented, epoch: observation.shortEpoch,
-            width: result.frame.width, height: result.frame.height, pixels: result.frame.pixels, masks },
-          [result.frame.pixels.buffer as ArrayBuffer])
+          const seq = ++this.frameSeq[role]
+          this.inFlight[role] = { id, seq, epoch: observation.shortEpoch }
+          const sent = this.post({
+            type: 'frame', id, role, pts: media, wall: presented, epoch: observation.shortEpoch, seq,
+            width: result.frame.width, height: result.frame.height, pixels: result.frame.pixels, masks,
+          }, [result.frame.pixels.buffer as ArrayBuffer])
+          if (!sent && this.inFlight[role]?.seq === seq) this.inFlight[role] = null
         })
       }))
     }
     this.options.onStatus('正在寻找共同画面')
   }
 
-  private post(message: HashRequest, transfer: Transferable[] = []): void { this.worker?.postMessage(message, transfer) }
+  private resolveAllPendingNull(): void {
+    for (const resolve of this.pending.values()) resolve(null)
+    this.pending.clear()
+  }
+
+  private spawnWorker(): void {
+    if (this.disposed) return
+    if (this.restartTimer !== null) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    if (this.worker) {
+      try { this.worker.terminate() } catch { /* ignore */ }
+      this.worker = null
+    }
+    for (const role of SOURCE_ROLES) {
+      delete this.observations[role]
+      ++this.frameSeq[role]
+      this.inFlight[role] = null
+      this.lastCapture[role] = -Infinity
+      delete this.anchors[role]
+      this.historyVersion[role]++
+    }
+    let worker: Worker
+    try {
+      worker = new Worker(new URL('./frameHash.worker.ts', import.meta.url), { type: 'module', name: 'frame-matching' })
+    } catch {
+      this.handleWorkerCrash()
+      return
+    }
+    const generation = ++this.workerGeneration
+    this.worker = worker
+    this.workerStartedAt = performance.now()
+    worker.onmessage = (event: MessageEvent<HashResponse>) => {
+      if (this.disposed || this.worker !== worker || generation !== this.workerGeneration) return
+      const result = event.data
+      if (result.type === 'ack') {
+        const inflight = this.inFlight[result.role]
+        if (inflight) {
+          const matchesId = result.id === undefined || result.id === inflight.id
+          const matchesSeq = result.seq === undefined || result.seq === inflight.seq
+          const matchesEpoch = result.epoch === undefined || result.epoch === inflight.epoch
+          if (matchesId && matchesSeq && matchesEpoch) this.inFlight[result.role] = null
+        }
+        if (performance.now() - this.workerStartedAt >= WORKER_STABILITY_MS) this.restartCount = 0
+        if (this.softError && performance.now() >= this.softErrorUntil) this.softError = ''
+      } else if (result.type === 'error') {
+        this.softError = result.message
+        this.softErrorUntil = performance.now() + SOFT_ERROR_COOLDOWN_MS
+        this.options.onStatus(result.message)
+        this.resolveAllPendingNull()
+      } else {
+        const resolve = this.pending.get(result.id)
+        if (resolve) {
+          if (performance.now() - this.workerStartedAt >= WORKER_STABILITY_MS) this.restartCount = 0
+          this.softError = ''
+          this.pending.delete(result.id)
+          resolve(result)
+        }
+      }
+    }
+    const onCrash = (): void => {
+      if (this.disposed || this.worker !== worker || generation !== this.workerGeneration) return
+      this.handleWorkerCrash()
+    }
+    worker.onerror = onCrash
+    worker.onmessageerror = onCrash
+  }
+
+  private handleWorkerCrash(): void {
+    if (this.disposed) return
+    const broken = this.worker
+    this.worker = null
+    this.workerGeneration += 1
+    if (broken) {
+      try { broken.terminate() } catch { /* ignore */ }
+    }
+    for (const role of SOURCE_ROLES) {
+      delete this.observations[role]
+      ++this.frameSeq[role]
+      this.inFlight[role] = null
+      this.lastCapture[role] = -Infinity
+      delete this.anchors[role]
+      this.historyVersion[role]++
+      this.grabbers[role].cancel()
+    }
+    this.resolveAllPendingNull()
+    if (this.restartTimer !== null) return
+    if (this.workerStartedAt > 0 && performance.now() - this.workerStartedAt >= WORKER_STABILITY_MS) {
+      this.restartCount = 0
+    }
+    if (this.restartCount >= MAX_WORKER_RESTARTS) {
+      this.fatalError = '画面匹配失败，请重新载入后重试'
+      this.options.onStatus(this.fatalError)
+      return
+    }
+    const delay = WORKER_RESTART_BACKOFF_MS[Math.min(this.restartCount, WORKER_RESTART_BACKOFF_MS.length - 1)]!
+    this.restartCount += 1
+    this.options.onStatus('画面匹配引擎正在自动恢复')
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null
+      if (this.disposed) return
+      this.fatalError = ''
+      this.softError = ''
+      this.softErrorUntil = -Infinity
+      this.spawnWorker()
+      if (this.worker) this.options.onStatus('正在重新寻找共同画面')
+    }, delay)
+  }
+
+  private post(message: HashRequest, transfer: Transferable[] = []): boolean {
+    if (this.disposed || !this.worker) return false
+    try {
+      this.worker.postMessage(message, transfer)
+      return true
+    } catch {
+      this.handleWorkerCrash()
+      return false
+    }
+  }
+
   resetRole(role: SourceRole): void {
     delete this.observations[role]
     delete this.anchors[role]
     this.lastCapture[role] = -Infinity
+    ++this.frameSeq[role]
     this.inFlight[role] = null
     this.historyVersion[role]++
     this.grabbers[role].cancel()
@@ -161,6 +275,8 @@ export class FrameHashSampler {
         this.resetRole(role)
       } else {
         this.lastCapture[role] = -Infinity
+        ++this.frameSeq[role]
+        this.inFlight[role] = null
         delete this.anchors[role]
         this.post({ type: 'reset', role, preserveHistory: true })
       }
@@ -172,13 +288,14 @@ export class FrameHashSampler {
 
   private canCapture(role: SourceRole): boolean {
     const video = this.options.video(role)
-    return !this.disposed && !this.error && !this.options.paused?.(role, this.active)
+    return !this.disposed && !this.options.paused?.(role, this.active)
       && !video.paused && !video.seeking && !video.ended && video.readyState >= (this.active ? 3 : 2)
       && video.videoWidth > 0 && video.videoHeight > 0
   }
 
   isCapturing(role: SourceRole): boolean {
-    return (this.options.activeRoles?.() ?? SOURCE_ROLES).includes(role) && this.canCapture(role)
+    return !this.fatalError && Boolean(this.worker)
+      && (this.options.activeRoles?.() ?? SOURCE_ROLES).includes(role) && this.canCapture(role)
   }
 
   private playable(): boolean {
@@ -197,7 +314,7 @@ export class FrameHashSampler {
     guard: (response: HashResponse) => response is T,
     timeoutMs = 5000,
   ): Promise<T | null> {
-    if (this.disposed || this.error || !this.worker) return Promise.resolve(null)
+    if (this.disposed || this.fatalError || !this.worker) return Promise.resolve(null)
     return new Promise(resolve => {
       const id = ++this.id
       const timer = setTimeout(() => finish(null), timeoutMs)
@@ -207,11 +324,7 @@ export class FrameHashSampler {
         resolve(value)
       }
       this.pending.set(id, response => finish(response && guard(response) ? response : null))
-      try {
-        this.post(build(id))
-      } catch {
-        finish(null)
-      }
+      if (!this.post(build(id))) finish(null)
     })
   }
 
@@ -273,14 +386,20 @@ export class FrameHashSampler {
       while (performance.now() - started < duration) {
         if (request.signal.aborted || this.disposed) return { samples, message: '画面匹配已取消' }
         if (!this.playable()) return { samples, message: '两路画面需要保持播放，请等待缓冲完成后重试' }
-        if (this.error) return { samples, message: this.error }
+        if (this.fatalError) return { samples, message: this.fatalError }
+        if (this.softError) message = this.softError
         await new Promise(resolve => setTimeout(resolve, 500))
         if (request.signal.aborted || this.disposed) return { samples, message: '画面匹配已取消' }
+        if (this.fatalError) return { samples, message: this.fatalError }
         if (SOURCE_ROLES.some((role, i) => this.captureEpochs(role).shortEpoch !== epochs[i])) {
           return { samples, message: '画面匹配期间发生换源或跳转，请重试' }
         }
+        if (!this.worker) continue
         const response = await this.query(request.fresh)
-        if (!response || request.signal.aborted || this.disposed) continue
+        if (!response || request.signal.aborted || this.disposed) {
+          if (this.softError) message = this.softError
+          continue
+        }
         Object.assign(samples, response.counts)
         const match = response.match
         if (match.status !== 'ok' || match.offset === undefined || (match.pairs?.length ?? 0) < 20
@@ -321,11 +440,14 @@ export class FrameHashSampler {
 
   dispose(): void {
     this.disposed = true
+    if (this.restartTimer !== null) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
     for (const stop of this.stops) stop()
     for (const role of SOURCE_ROLES) this.grabbers[role].dispose()
-    for (const resolve of this.pending.values()) resolve(null)
-    this.pending.clear()
-    this.worker?.terminate()
+    this.resolveAllPendingNull()
+    try { this.worker?.terminate() } catch { /* ignore */ }
     this.worker = null
   }
 }

@@ -734,4 +734,38 @@ describe('Session danmaku and sync', () => {
     expect(session.drainDanmaku()).toHaveLength(0)
     expect(session.flush().danmaku.dropped).toBeGreaterThan(0)
   })
+
+  it('advances duplicate-suppression wall clock when only official is loaded or after commentary unloads', async () => {
+    let clock = 10_000
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage(), createSampler: () => null, now: () => clock })
+    sessions.push(session)
+    await readySource(session, 'official', { url: 'https://example.test/official.mp4' })
+    session.configureDanmakuProcessing({ duplicateMode: 'combo', duplicateWindowSeconds: 5 })
+
+    session.pushDanmaku({ text: '666', user: 'u1', color: '#fff' })
+    session.pushDanmaku({ text: '666', user: 'u2', color: '#fff' })
+    const first = session.drainDanmaku()
+    expect(first).toHaveLength(1)
+    expect(first[0]?.duplicateCount).toBe(2)
+
+    clock += 6_000
+    session.pushDanmaku({ text: '666', user: 'u3', color: '#fff' })
+    const second = session.drainDanmaku()
+    expect(second).toHaveLength(1)
+    expect(second[0]?.duplicateCount).toBe(1)
+
+    // Also verify unloading commentary continues advancing duplicate suppression on wall clock.
+    await readySource(session, 'commentary', { url: 'https://example.test/commentary.mp4' })
+    primeMediaElement(engine.element('commentary'), { duration: 600, currentTime: 50 })
+    setPaused(engine.element('commentary'), false)
+    session.pushDanmaku({ text: '好球', user: 'u1', color: '#fff' })
+    expect(session.drainDanmaku()).toHaveLength(1)
+    session.unloadSource('commentary')
+    session.pushDanmaku({ text: '好球', user: 'u2', color: '#fff' })
+    expect(session.drainDanmaku()).toHaveLength(0)
+    clock += 6_000
+    session.pushDanmaku({ text: '好球', user: 'u3', color: '#fff' })
+    expect(session.drainDanmaku()).toHaveLength(1)
+  })
 })

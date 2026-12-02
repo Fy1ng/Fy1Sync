@@ -48,12 +48,19 @@ export type OffsetPlan = {
   missingRoles: SourceRole[]
 }
 
+/** Default safety margin kept behind live seekableEnd when advancing a live stream forward. */
+export const DEFAULT_LIVE_SYNC_MARGIN_SECONDS = 3
+
 export type PlanInput = {
   nextOffset: number
   applied: AppliedRewind
   snapshots: Partial<Record<SourceRole, MediaSnapshot>>
   /** Ignore moves smaller than this many seconds. Defaults to 1ms. */
   epsilon?: number
+  /** Safe forward ceiling per live role (behind seekableEnd to prevent stalling). */
+  liveCeilings?: Partial<Record<SourceRole, number | null>>
+  /** Fallback safety margin behind live seekableEnd when `liveCeilings` omits a role. */
+  liveMarginSeconds?: number
 }
 
 export function clampOffset(offset: number, max = MAX_OFFSET_SECONDS): number {
@@ -118,7 +125,17 @@ export function planOffsetChange(input: PlanInput): OffsetPlan {
 
     const range = seekableRange(snapshot.timebase)
     const requested = snapshot.currentTime - move
-    const to = Math.min(range.end, Math.max(range.start, requested))
+    let upperBound = range.end
+    if (snapshot.timebase.kind === 'live' && move < 0) {
+      const explicitCeiling = input.liveCeilings?.[role]
+      const margin = input.liveMarginSeconds ?? DEFAULT_LIVE_SYNC_MARGIN_SECONDS
+      const safeEnd = explicitCeiling != null && Number.isFinite(explicitCeiling)
+        ? Math.min(range.end, Math.max(range.start, explicitCeiling))
+        : Math.max(range.start, range.end - Math.max(0, margin))
+      // Preserve safety headroom behind live seekableEnd while never snapping backwards.
+      upperBound = Math.min(range.end, Math.max(snapshot.currentTime, safeEnd))
+    }
+    const to = Math.min(upperBound, Math.max(range.start, requested))
     const clamped = Math.abs(to - requested) > epsilon
     if (clamped) clampedAnywhere = true
 

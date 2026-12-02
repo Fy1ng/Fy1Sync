@@ -179,6 +179,7 @@ interface RoleRuntime {
   discontinuities: number
   playlistStart: number | null
   playlistEnd: number | null
+  lastLiveTail: number | null
   segmentDuration: number | null
   fragment: PlaybackDiagnosticInput['fragment']
   fragmentAt: number
@@ -205,6 +206,8 @@ export class MediaEngine {
   private readonly state: EngineState
   private readonly runtime: Map<SourceRole, RoleRuntime> = new Map()
   private readonly listeners = new Set<(state: EngineState) => void>()
+  private readonly liveSealListeners = new Set<(role: SourceRole, tail: number) => void>()
+  private readonly recoveredListeners = new Set<(role: SourceRole) => void>()
   private readonly seekTimeoutMs: number
   private readonly seekTolerance: number
   private notifyQueued = false
@@ -222,7 +225,7 @@ export class MediaEngine {
       const runtime: RoleRuntime = {
         observationRevision: 0,
         seekRevision: 0,
-        continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null, segmentDuration: null,
+        continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null, lastLiveTail: null, segmentDuration: null,
         fragment: null, fragmentAt: 0, diagnosticError: null, diagnosticErrorAt: 0, switchingLevel: false,
         lastPlaybackRate: 1, rateRecoveredAt: 0,
         element,
@@ -279,6 +282,11 @@ export class MediaEngine {
     }
 
     const timebase = readTimebase(element, runtime.liveHint)
+    const bufferedEnd = bufferedEndAt(element.buffered, element.currentTime)
+    if (timebase?.kind === 'live') {
+      const tail = Math.max(runtime.playlistEnd ?? Number.NEGATIVE_INFINITY, timebase.seekableEnd, bufferedEnd)
+      this.observeLiveTail(role, tail)
+    }
     this.state[role] = {
       ...previous,
       timebase,
@@ -287,7 +295,7 @@ export class MediaEngine {
       // `readyState` below HAVE_FUTURE_DATA while unpaused is a stall, not a pause.
       buffering: !element.paused && element.readyState < element.HAVE_FUTURE_DATA,
       seeking: element.seeking,
-      bufferedEnd: bufferedEndAt(element.buffered, element.currentTime),
+      bufferedEnd,
       volume: element.volume,
       muted: element.muted,
       isLive: timebase?.kind === 'live',
@@ -324,6 +332,27 @@ export class MediaEngine {
   subscribe(listener: (state: EngineState) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
+  }
+
+  /** Synchronously notified whenever a live stream's sealed tail advances (for phase extrapolation). */
+  onLiveSeal(listener: (role: SourceRole, tail: number) => void): () => void {
+    this.liveSealListeners.add(listener)
+    return () => this.liveSealListeners.delete(listener)
+  }
+
+  /** Synchronously notified when an in-place HLS recovery resumes usable media. */
+  onRecovered(listener: (role: SourceRole) => void): () => void {
+    this.recoveredListeners.add(listener)
+    return () => this.recoveredListeners.delete(listener)
+  }
+
+  private observeLiveTail(role: SourceRole, candidate: number | null): void {
+    const runtime = this.runtime.get(role)
+    if (!runtime || this.disposed || candidate === null || !Number.isFinite(candidate)) return
+    if (runtime.lastLiveTail === null || candidate < runtime.lastLiveTail - 1 || candidate > runtime.lastLiveTail + 0.05) {
+      runtime.lastLiveTail = candidate
+      for (const listener of this.liveSealListeners) listener(role, candidate)
+    }
   }
 
   /** The recognition sampler grabs frames straight off these. */
@@ -378,6 +407,7 @@ export class MediaEngine {
     runtime.discontinuities = 0
     runtime.playlistStart = null
     runtime.playlistEnd = null
+    runtime.lastLiveTail = null
     runtime.segmentDuration = null
     runtime.fragment = null
     runtime.diagnosticError = null
@@ -427,6 +457,9 @@ export class MediaEngine {
           if (!current()) return
           runtime.playlistStart = start
           runtime.playlistEnd = end
+          if (end !== null && (runtime.liveHint === true || this.state[role].isLive)) {
+            this.observeLiveTail(role, end)
+          }
           const nextDuration = typeof segmentDuration === 'number' && Number.isFinite(segmentDuration) && segmentDuration > 0
             ? segmentDuration : null
           const previousDuration = runtime.segmentDuration
@@ -499,6 +532,7 @@ export class MediaEngine {
             status: previous.status === 'error' ? 'loading' : previous.status,
           }
           this.readElement(role)
+          for (const listener of this.recoveredListeners) listener(role)
         },
       }, controller.signal)
       if (!current()) {
@@ -573,6 +607,7 @@ export class MediaEngine {
     runtime.observationRevision++
     this.teardown(role)
     runtime.liveHint = undefined
+    runtime.lastLiveTail = null
     this.state[role] = {
       ...initialRoleState(role),
       volume: this.state[role].volume,
@@ -834,5 +869,7 @@ export class MediaEngine {
     }
     this.runtime.clear()
     this.listeners.clear()
+    this.liveSealListeners.clear()
+    this.recoveredListeners.clear()
   }
 }

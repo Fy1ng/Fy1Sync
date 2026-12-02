@@ -981,13 +981,74 @@ describe('AutoSyncController rate correction', () => {
     expect(fixture.changes.every((change) => change.rate === 1)).toBe(true)
   })
 
-  it('keeps both carried rewinds when a small correction changes direction', async () => {
+  it('accelerates the lagging carried side to drain rewind headroom instead of slowing forever', async () => {
     const fixture = rateDeps(-0.5)
     const result = await new AutoSyncController(fixture.deps).run({ official: 5, commentary: 0 }, 'silent')
     expect(result.phase).toBe('done')
+    expect(fixture.changes.some((change) => change.role === 'official' && change.rate > 1)).toBe(true)
+    expect(result.appliedRewind?.official).toBeGreaterThanOrEqual(4.4)
+    expect(result.appliedRewind?.official).toBeLessThanOrEqual(4.65)
+    expect(result.appliedRewind?.commentary).toBe(0)
+    expect(fixture.seeks).toEqual([])
+  })
+
+  it('drains shared positive lag on both roles by accelerating the lagging side', async () => {
+    const fixture = rateDeps(0.5)
+    const result = await new AutoSyncController(fixture.deps).run({ official: 5, commentary: 2 }, 'silent')
+    expect(result.phase).toBe('done')
+    expect(fixture.changes.some((change) => change.role === 'commentary' && change.rate > 1)).toBe(true)
+    expect(result.appliedRewind?.official).toBe(5)
+    expect(result.appliedRewind?.commentary).toBeLessThan(1.65)
+    expect(fixture.seeks).toEqual([])
+  })
+
+  it('falls back to slowing the leading side when the lagging live stream has no forward headroom', async () => {
+    const fixture = rateDeps(-0.5)
+    fixture.deps.snapshot = (role) => ({
+      role,
+      currentTime: fixture.positions[role],
+      ready: true,
+      timebase: role === 'official'
+        ? { kind: 'live', seekableStart: 400, seekableEnd: 503 }
+        : { kind: 'vod', duration: 3_600 },
+    })
+    fixture.deps.liveCeiling = (role) => (role === 'official' ? 500 : null)
+    const result = await new AutoSyncController(fixture.deps).run({ official: 5, commentary: 0 }, 'silent')
+    expect(result.phase).toBe('done')
+    expect(fixture.changes.some((change) => change.role === 'commentary' && change.rate < 1)).toBe(true)
+    expect(fixture.changes.every((change) => change.role !== 'official' || change.rate === 1)).toBe(true)
     expect(result.appliedRewind?.official).toBe(5)
     expect(result.appliedRewind?.commentary).toBeGreaterThanOrEqual(0.4)
-    expect(fixture.seeks).toEqual([])
+  })
+
+  it('skips redundant silent re-verification when already aligned so a static screen does not flip done to failed', async () => {
+    let calls = 0
+    const fixture = rateDeps(0)
+    fixture.deps.measureFrames = async (request) => {
+      calls += 1
+      if (calls === 1) {
+        return {
+          samples: { official: 24, commentary: 24 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: 0.04,
+            totalOffsetSeconds: request.appliedOffsetSeconds + 0.04,
+            direction: 'none',
+            rewindSeconds: 0,
+            confidence: 0.95,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 24,
+            commentaryEvents: 24,
+          },
+        }
+      }
+      return { samples: { official: 0, commentary: 0 }, message: '画面静止，无法匹配' }
+    }
+    const result = await new AutoSyncController(fixture.deps).run(applied, 'silent')
+    expect(result.phase).toBe('done')
+    expect(result.failure).toBeNull()
+    expect(calls).toBe(1)
   })
 
   it('fails a stalled pair instead of inferring convergence from elapsed time', async () => {
