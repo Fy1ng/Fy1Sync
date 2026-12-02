@@ -164,4 +164,28 @@ describe('frame-matching synchronization lifecycle', () => {
     await pending
     expect(session.flush().appliedRewind.official).toBe(0)
   })
+
+  it('preserves auto-sync authorization and safe live headroom across linked catch-up after syncNow', async () => {
+    await harness(100)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+
+    const aligned = await session.syncNow()
+    expect(aligned.phase).toBe('done')
+    expect(aligned.applied).toBe(true)
+    expect(session.flush().autoSync.authorized).toBe(true)
+    const offsetBefore = session.flush().offsetSeconds
+    // Place both aligned playheads on live windows where commentary lags its safe target (117) by 12 s.
+    primeMediaElement(official, { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 180 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 120, currentTime: 105 })
+
+    // Linked catch-up jumps both forward +12 s together while keeping offset and authorization intact.
+    expect(await session.syncPlaybackToLive('official')).toBe(true)
+    expect(official.currentTime).toBeCloseTo(192, 2)
+    expect(commentary.currentTime).toBeCloseTo(117, 2)
+    expect(session.flush().offsetSeconds).toBeCloseTo(offsetBefore, 2)
+    expect(session.flush().autoSync.authorized).toBe(true)
+    // Calling again at the safe target is a no-op instead of pushing into the 3 s safety buffer.
+    expect(await session.syncPlaybackToLive('official')).toBe(false)
+  })
 })

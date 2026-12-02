@@ -74,7 +74,9 @@ export function isNearLiveEdge(
   currentTime: number,
   timebase: Timebase,
   tolerance = LIVE_EDGE_TOLERANCE_SECONDS,
+  options?: LiveSyncTargetOptions,
 ): boolean {
+  if (options) return liveLagBehindTarget(currentTime, timebase, options) <= tolerance
   return liveEdge(timebase) - currentTime <= tolerance
 }
 
@@ -99,8 +101,13 @@ export function clampSeek(target: number, timebase: Timebase): ClampedSeek {
  * Behind the newest segment when hls.js has no sync point and no buffered range is known.
  */
 const LIVE_FALLBACK_BEHIND_SECONDS = 6
-/** Safety margin kept ahead of the playhead when syncing to the buffered live tail. */
-export const LIVE_SYNC_MARGIN_SECONDS = 0.5
+/** Default safety margin kept ahead of the playhead when syncing to the buffered live tail. */
+export const LIVE_SYNC_MARGIN_SECONDS = 3
+/** Conservative default margin for local copy-muxed HLS buffers before segment duration is known. */
+export const LIVE_LOCAL_BUFFER_MARGIN_SECONDS = 4.5
+/** Bounds when adapting the live sync margin to the observed HLS segment duration. */
+export const LIVE_MIN_ADAPTIVE_MARGIN_SECONDS = 2.5
+export const LIVE_MAX_ADAPTIVE_MARGIN_SECONDS = 6.5
 /** Gaps up to this threshold catch up smoothly via playbackRate instead of flushing the decoder. */
 export const LIVE_SMOOTH_CATCHUP_MAX_SECONDS = 4
 /** Playback rate used during smooth live catch-up. */
@@ -111,7 +118,42 @@ export interface LiveSyncTargetOptions {
   livePosition?: number | null
   currentTime?: number | null
   localBuffer?: boolean
+  /** Observed recent HLS segment duration in seconds (from hls.js LEVEL_LOADED). */
+  segmentDuration?: number | null
   marginSeconds?: number
+}
+
+/**
+ * Safety margin kept behind the live buffered tail so playback survives the next
+ * segment sealing cycle (and an occasional half-targetduration playlist reload miss)
+ * without running dry and stalling.
+ */
+export function liveSyncMarginSeconds(
+  options: Pick<LiveSyncTargetOptions, 'localBuffer' | 'segmentDuration' | 'marginSeconds'> = {},
+): number {
+  if (options.marginSeconds != null && Number.isFinite(options.marginSeconds) && options.marginSeconds >= 0) {
+    return options.marginSeconds
+  }
+  if (options.segmentDuration != null && Number.isFinite(options.segmentDuration) && options.segmentDuration > 0) {
+    const adapted = options.segmentDuration * 1.5 + 0.5
+    return Math.max(LIVE_MIN_ADAPTIVE_MARGIN_SECONDS, Math.min(LIVE_MAX_ADAPTIVE_MARGIN_SECONDS, adapted))
+  }
+  return options.localBuffer ? LIVE_LOCAL_BUFFER_MARGIN_SECONDS : LIVE_SYNC_MARGIN_SECONDS
+}
+
+/**
+ * Minimum buffered headroom preserved ahead of the playhead during 1.25x smooth catch-up.
+ * Once headroom reaches this floor, catch-up stops cleanly at 1x instead of draining to a stall.
+ */
+export function liveCatchupFloorSeconds(
+  options: Pick<LiveSyncTargetOptions, 'localBuffer' | 'segmentDuration' | 'marginSeconds'> = {},
+): number {
+  const margin = liveSyncMarginSeconds(options)
+  if (margin <= 0.5) return Math.max(0.2, margin * 0.5)
+  const cycle = options.segmentDuration != null && Number.isFinite(options.segmentDuration) && options.segmentDuration > 0
+    ? Math.max(1, Math.min(8, options.segmentDuration))
+    : (options.localBuffer ? 2.5 : 1.5)
+  return Math.max(1.5, Math.min(margin - 0.25, margin - cycle))
 }
 
 /**
@@ -125,30 +167,32 @@ export function latestPlayableTime(timebase: Timebase, livePosition: number | nu
 }
 
 /**
- * Target media time for DouyuEx-style "同步时间": lands near the real buffered tail
- * (or the local buffer's sealed live edge) and never moves backwards behind `currentTime`.
+ * Target media time for DouyuEx-style "同步时间": lands behind the real buffered tail
+ * (or the local buffer's sealed live edge) with enough safety margin to survive the next
+ * keyframe-sealed segment without stalling, and never moves backwards behind `currentTime`.
  */
 export function liveSyncTarget(timebase: Timebase, options: LiveSyncTargetOptions = {}): number | null {
   if (timebase.kind !== 'live') return null
-  const margin = options.marginSeconds ?? LIVE_SYNC_MARGIN_SECONDS
+  const margin = liveSyncMarginSeconds(options)
   const { seekableStart, seekableEnd } = timebase
   const hasBuffered = options.bufferedEnd != null && Number.isFinite(options.bufferedEnd)
     && options.bufferedEnd > seekableStart
   const bufferedTarget = hasBuffered ? Math.min(seekableEnd, options.bufferedEnd! - margin) : null
   const edgeTarget = seekableEnd - margin
+  const nearEdgeWindow = Math.max(4, margin)
+  const nearEdge = bufferedTarget !== null && seekableEnd - options.bufferedEnd! <= nearEdgeWindow
 
   let target: number
   if (options.localBuffer) {
-    target = bufferedTarget !== null && seekableEnd - options.bufferedEnd! <= 4
-      ? bufferedTarget
-      : edgeTarget
-  } else if (bufferedTarget !== null
-    && (options.currentTime == null || !Number.isFinite(options.currentTime) || options.bufferedEnd! > options.currentTime + margin)) {
+    target = nearEdge ? bufferedTarget! : edgeTarget
+  } else if (nearEdge) {
+    target = bufferedTarget!
+  } else if (bufferedTarget !== null) {
     const fallback = latestPlayableTime(timebase, options.livePosition ?? null) ?? edgeTarget
-    target = seekableEnd - options.bufferedEnd! <= 4 ? bufferedTarget : Math.max(bufferedTarget, fallback)
+    target = Math.min(edgeTarget, Math.max(bufferedTarget, fallback))
   } else {
     target = options.livePosition != null && Number.isFinite(options.livePosition)
-      ? Math.min(options.livePosition, seekableEnd)
+      ? Math.min(options.livePosition, edgeTarget)
       : edgeTarget
   }
 
@@ -159,9 +203,21 @@ export function liveSyncTarget(timebase: Timebase, options: LiveSyncTargetOption
   return bounded
 }
 
+/** Seconds the playhead sits behind the safe live sync target; 0 for VODs or when caught up. */
+export function liveLagBehindTarget(
+  currentTime: number,
+  timebase: Timebase,
+  options: LiveSyncTargetOptions = {},
+): number {
+  const target = liveSyncTarget(timebase, { ...options, currentTime })
+  if (target === null) return 0
+  return Math.max(0, target - currentTime)
+}
+
 /**
  * Clamp an explicit user seek on the timeline. Unlike conservative startup sync, the user may
- * seek freely into any already-buffered region on the right without being snapped backwards.
+ * seek freely into buffered live media up to the safe live sync target without snapping back
+ * behind `currentTime` or pushing the playhead into an immediate stall at the sealed tail.
  */
 export function clampLiveUserSeek(
   target: number,
@@ -170,7 +226,7 @@ export function clampLiveUserSeek(
 ): ClampedSeek {
   const next = clampSeek(target, timebase)
   if (timebase.kind !== 'live') return next
-  const syncCeiling = liveSyncTarget(timebase, { ...options, marginSeconds: Math.min(options.marginSeconds ?? 0.25, LIVE_SYNC_MARGIN_SECONDS) }) ?? timebase.seekableEnd
+  const syncCeiling = liveSyncTarget(timebase, options) ?? timebase.seekableEnd
   const ceiling = options.currentTime != null && Number.isFinite(options.currentTime)
     ? Math.min(timebase.seekableEnd, Math.max(syncCeiling, options.currentTime))
     : syncCeiling

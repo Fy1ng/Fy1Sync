@@ -33,7 +33,7 @@ export interface PlayingFragment {
 export interface AttachHandlers {
   onPlayingContinuity?: (cc: number) => void
   onPlayingFragment?: (fragment: PlayingFragment) => void
-  onPlaylist?: (start: number | null, end: number | null) => void
+  onPlaylist?: (start: number | null, end: number | null, segmentDuration?: number | null) => void
   onFragment?: (phase: 'loading' | 'loaded' | 'buffered', elapsedMs: number, start: number, end: number, loadMs: number | null) => void
   onDiagnosticError?: (type: string, details: string) => void
   onLevelSwitching?: () => void
@@ -98,6 +98,29 @@ function ownMedia(video: HTMLVideoElement, signal?: AbortSignal): AttachmentOwne
 
 function emptyAttachment(): MediaAttachment {
   return { mode: 'native', setLevel() {}, livePosition: () => null, destroy() {} }
+}
+
+/**
+ * Derive a bounded recent segment duration from HLS playlist metadata so live catch-up
+ * can keep at least one sealing cycle of headroom without hardcoding a single GOP length.
+ */
+function observedSegmentDuration(
+  fragments: ReadonlyArray<{ duration?: number }>,
+  targetDuration?: number,
+): number | null {
+  let recentMax = 0
+  const start = Math.max(0, fragments.length - 6)
+  for (let index = start; index < fragments.length; index += 1) {
+    const duration = fragments[index]?.duration
+    if (typeof duration === 'number' && Number.isFinite(duration) && duration > 0 && duration <= 30) {
+      if (duration > recentMax) recentMax = duration
+    }
+  }
+  const candidate = recentMax > 0
+    ? recentMax
+    : (typeof targetDuration === 'number' && Number.isFinite(targetDuration) && targetDuration > 0 ? targetDuration : null)
+  if (candidate === null) return null
+  return Math.max(1, Math.min(8, Math.round(candidate * 100) / 100))
 }
 
 function loadHls(): Promise<HlsModule> {
@@ -266,7 +289,11 @@ export async function attachMedia(
     const fragments = data.details.fragments ?? []
     const first = fragments[0]
     const last = fragments.at(-1)
-    handlers.onPlaylist?.(first?.start ?? null, last ? last.start + last.duration : null)
+    handlers.onPlaylist?.(
+      first?.start ?? null,
+      last ? last.start + last.duration : null,
+      observedSegmentDuration(fragments, data.details.targetduration),
+    )
   })
   hls.on(Hls.Events.FRAG_CHANGED, (_event, data) => {
     if (!owner.current()) return

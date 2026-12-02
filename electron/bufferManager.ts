@@ -198,7 +198,7 @@ export class BufferManager {
     this.clock = options.clock ?? defaultClock
     this.retention = positive(options.retainSeconds ?? 180)
     this.ready = positive(options.readySeconds ?? 4)
-    this.pollMs = positive(options.pollIntervalMs ?? 500)
+    this.pollMs = positive(options.pollIntervalMs ?? 250)
     this.stallMs = positive(options.stallTimeoutMs ?? 25_000)
     this.firstSegmentMs = positive(options.firstSegmentTimeoutMs ?? 120_000)
     this.backoff = [...(options.backoffMs ?? [1000, 2000, 5000, 10_000, 15_000])]

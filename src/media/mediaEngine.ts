@@ -52,6 +52,8 @@ export interface RoleState {
   attachMode: AttachMode | null
   /** Where live playback rejoins (hls.js's sync point); null for VOD or before it is known. */
   livePosition: number | null
+  /** Observed recent HLS segment duration in seconds; null for VOD or before playlist metadata arrives. */
+  segmentDuration: number | null
   /**
    * A frame of this source has been presented. Metadata alone (`ready`) can arrive for a
    * stream whose video never decodes, so "is the picture actually there" is asked here.
@@ -135,6 +137,7 @@ function initialRoleState(role: SourceRole): RoleState {
     isLive: false,
     attachMode: null,
     livePosition: null,
+    segmentDuration: null,
     firstFrame: false,
   }
 }
@@ -176,6 +179,7 @@ interface RoleRuntime {
   discontinuities: number
   playlistStart: number | null
   playlistEnd: number | null
+  segmentDuration: number | null
   fragment: PlaybackDiagnosticInput['fragment']
   fragmentAt: number
   diagnosticError: PlaybackDiagnosticInput['error']
@@ -218,7 +222,7 @@ export class MediaEngine {
       const runtime: RoleRuntime = {
         observationRevision: 0,
         seekRevision: 0,
-        continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null,
+        continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null, segmentDuration: null,
         fragment: null, fragmentAt: 0, diagnosticError: null, diagnosticErrorAt: 0, switchingLevel: false,
         lastPlaybackRate: 1, rateRecoveredAt: 0,
         element,
@@ -288,6 +292,7 @@ export class MediaEngine {
       muted: element.muted,
       isLive: timebase?.kind === 'live',
       livePosition: timebase?.kind === 'live' ? runtime.attachment?.livePosition() ?? null : null,
+      segmentDuration: timebase?.kind === 'live' ? runtime.segmentDuration : null,
       // Metadata arriving is what turns a loading source into a usable one.
       status:
         previous.status === 'loading' && element.readyState >= element.HAVE_METADATA
@@ -373,6 +378,7 @@ export class MediaEngine {
     runtime.discontinuities = 0
     runtime.playlistStart = null
     runtime.playlistEnd = null
+    runtime.segmentDuration = null
     runtime.fragment = null
     runtime.diagnosticError = null
     runtime.switchingLevel = false
@@ -391,6 +397,7 @@ export class MediaEngine {
       autoLevel: -1,
       attachMode: null,
       livePosition: null,
+      segmentDuration: null,
       firstFrame: false,
     }
     this.notify()
@@ -416,10 +423,21 @@ export class MediaEngine {
           if (!current()) return
           runtime.playingFragment = fragment
         },
-        onPlaylist: (start, end) => {
+        onPlaylist: (start, end, segmentDuration = null) => {
           if (!current()) return
           runtime.playlistStart = start
           runtime.playlistEnd = end
+          const nextDuration = typeof segmentDuration === 'number' && Number.isFinite(segmentDuration) && segmentDuration > 0
+            ? segmentDuration : null
+          const previousDuration = runtime.segmentDuration
+          runtime.segmentDuration = nextDuration
+          if (this.state[role].isLive && (
+            (previousDuration === null) !== (nextDuration === null)
+            || (previousDuration !== null && nextDuration !== null && Math.abs(previousDuration - nextDuration) >= 0.05)
+          )) {
+            this.state[role] = { ...this.state[role], segmentDuration: nextDuration }
+            this.notify()
+          }
         },
         onFragment: (phase, elapsedMs, start, end, loadMs) => {
           if (!current()) return

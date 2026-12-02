@@ -104,7 +104,9 @@ import {
   LIVE_SMOOTH_CATCHUP_MAX_SECONDS,
   LIVE_SMOOTH_CATCHUP_RATE,
   LIVE_SYNC_MARGIN_SECONDS,
+  liveCatchupFloorSeconds,
   liveSyncTarget,
+  type LiveSyncTargetOptions,
 } from '../media/timebase'
 import { createPlaybackProgress, observePlaybackProgress } from '../media/playbackProgress'
 import { PlaybackDiagnostics, type PlaybackStallSummary } from '../media/playbackDiagnostics'
@@ -304,6 +306,7 @@ export class Session {
     generations: Record<SourceRole, number>
     preserveAlignment: boolean
     startedAt: number
+    baselines: Record<SourceRole, { bufferedEnd: number | null; at: number }>
     timer: ReturnType<typeof setInterval>
   } | null = null
   private pipPresentationReduced = false
@@ -648,14 +651,7 @@ export class Session {
   private roleSeekBounds(role: SourceRole, snap: NonNullable<ReturnType<MediaEngine['snapshot']>>): { start: number; end: number } {
     const range = seekableRange(snap.timebase)
     if (snap.timebase.kind !== 'live') return range
-    const video = this.engine.element(role)
-    const state = this.engine.getState()[role]
-    const end = clampLiveUserSeek(snap.timebase.seekableEnd, snap.timebase, {
-      bufferedEnd: currentBufferedEnd(video),
-      livePosition: this.engine.livePosition(role),
-      currentTime: snap.currentTime,
-      localBuffer: Boolean(state.descriptor?.url.includes('/buffer/')),
-    }).target
+    const end = clampLiveUserSeek(snap.timebase.seekableEnd, snap.timebase, this.liveTargetOptions(role, snap.currentTime)).target
     return { start: range.start, end }
   }
 
@@ -1673,27 +1669,34 @@ export class Session {
     return autoLocked || Math.abs(offset) >= 0.05 || Math.abs(this.requestedOffset) >= 0.05
   }
 
-  /** Real buffered live target for one role; null for VOD or unready media. */
-  roleLiveTarget(role: SourceRole): number | null {
+  private liveTargetOptions(role: SourceRole, currentTime: number): LiveSyncTargetOptions {
     const state = this.engine.getState()[role]
-    const snap = this.engine.snapshot(role)
-    if (!snap?.ready || snap.timebase.kind !== 'live') return null
     const video = this.engine.element(role)
-    return liveSyncTarget(snap.timebase, {
+    return {
       bufferedEnd: currentBufferedEnd(video),
       livePosition: this.engine.livePosition(role),
-      currentTime: snap.currentTime,
+      currentTime,
       localBuffer: Boolean(state.descriptor?.url.includes('/buffer/')),
-    })
+      segmentDuration: state.segmentDuration,
+    }
+  }
+
+  /** Real buffered live target for one role; null for VOD or unready media. */
+  roleLiveTarget(role: SourceRole): number | null {
+    const snap = this.engine.snapshot(role)
+    if (!snap?.ready || snap.timebase.kind !== 'live') return null
+    return liveSyncTarget(snap.timebase, this.liveTargetOptions(role, snap.currentTime))
   }
 
   private canSmoothCatchup(roles: SourceRole[], gapSeconds: number): boolean {
     return gapSeconds > 0.15 && gapSeconds <= LIVE_SMOOTH_CATCHUP_MAX_SECONDS && roles.every(role => {
       const state = this.engine.getState()[role]
       const video = this.engine.element(role)
-      const bufferedEnd = currentBufferedEnd(video)
+      const options = this.liveTargetOptions(role, video.currentTime)
+      const bufferedEnd = options.bufferedEnd ?? null
+      const floor = liveCatchupFloorSeconds(options)
       return state.status === 'ready' && !video.paused && !video.seeking && !video.ended
-        && video.readyState >= 3 && bufferedEnd !== null && bufferedEnd - video.currentTime >= Math.min(gapSeconds, 0.6)
+        && video.readyState >= 3 && bufferedEnd !== null && bufferedEnd - video.currentTime > floor + 0.25
     })
   }
 
@@ -1710,34 +1713,64 @@ export class Session {
       this.invalidateOffsetRequests()
     }
     this.rateArbiter.setLiveCatchup(roles, LIVE_SMOOTH_CATCHUP_RATE)
+    const startedAt = this.now()
     const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
+    const baselines = {
+      official: { bufferedEnd: currentBufferedEnd(this.engine.element('official')), at: startedAt },
+      commentary: { bufferedEnd: currentBufferedEnd(this.engine.element('commentary')), at: startedAt },
+    }
     const timer = setInterval(() => this.tickLiveCatchup(), 80)
-    this.liveCatchup = { roles, generations, preserveAlignment, startedAt: this.now(), timer }
+    this.liveCatchup = { roles, generations, preserveAlignment, startedAt, baselines, timer }
     this.notify()
   }
 
   private tickLiveCatchup(): void {
     const active = this.liveCatchup
     if (!active || this.disposed) { this.cancelLiveCatchup(); return }
+    const now = this.now()
     const invalid = active.roles.some(role => {
       const video = this.engine.element(role)
       return this.sourceGeneration[role] !== active.generations[role]
         || video.paused || video.seeking || video.ended
     })
-    if (invalid || this.now() - active.startedAt > 20_000) {
+    if (invalid || now - active.startedAt > 25_000) {
       this.finishLiveCatchup()
       return
     }
+    let starved = false
     const gaps = active.roles.map(role => {
-      const target = this.roleLiveTarget(role)
-      return target === null ? 0 : Math.max(0, target - this.engine.element(role).currentTime)
+      const video = this.engine.element(role)
+      const options = this.liveTargetOptions(role, video.currentTime)
+      const bufferedEnd = options.bufferedEnd ?? null
+      const floor = liveCatchupFloorSeconds(options)
+      if (bufferedEnd === null || bufferedEnd - video.currentTime <= floor) {
+        starved = true
+        return 0
+      }
+      const baseline = active.baselines[role]
+      if (baseline.bufferedEnd === null || bufferedEnd > baseline.bufferedEnd + 0.05) {
+        active.baselines[role] = { bufferedEnd, at: now }
+      }
+      const snap = this.engine.snapshot(role)
+      // Omit `currentTime` so the static anchor stays pinned to `bufferedEnd - margin`
+      // and wall-clock extrapolation never compounds on top of playhead progress.
+      const baseTarget = snap?.ready && snap.timebase.kind === 'live'
+        ? liveSyncTarget(snap.timebase, { ...options, currentTime: null })
+        : null
+      if (baseTarget === null) return 0
+      // While waiting for the next keyframe-sealed segment, extrapolate the target at 1x
+      // up to one segment cycle (capped by `bufferedEnd - floor`) so 1.25x catch-up does not
+      // exit prematurely mid-segment only to fall behind again as soon as the segment seals.
+      const elapsed = Math.max(0, (now - active.baselines[role].at) / 1000)
+      const maxExtrapolation = options.segmentDuration != null && Number.isFinite(options.segmentDuration) && options.segmentDuration > 0
+        ? Math.max(1, Math.min(8, options.segmentDuration))
+        : (options.localBuffer ? 4 : 2)
+      const extrapolated = baseTarget + Math.min(elapsed, maxExtrapolation)
+      const safeCap = Math.max(baseTarget, bufferedEnd - floor)
+      const effectiveTarget = Math.min(safeCap, extrapolated)
+      return Math.max(0, effectiveTarget - video.currentTime)
     })
     const remaining = active.preserveAlignment ? Math.min(...gaps) : (gaps[0] ?? 0)
-    const starved = active.roles.some(role => {
-      const video = this.engine.element(role)
-      const bufferedEnd = currentBufferedEnd(video)
-      return bufferedEnd === null || bufferedEnd - video.currentTime < 0.2
-    })
     if (remaining <= 0.15 || starved) this.finishLiveCatchup()
   }
 
@@ -2126,14 +2159,7 @@ export class Session {
       if (this.disposed || generation !== this.sourceGeneration[role]) return false
       const before = this.engine.snapshot(role)
       if (!before?.ready) return false
-      const video = this.engine.element(role)
-      const state = this.engine.getState()[role]
-      const liveOptions = {
-        bufferedEnd: currentBufferedEnd(video),
-        livePosition: this.engine.livePosition(role),
-        currentTime: before.currentTime,
-        localBuffer: Boolean(state.descriptor?.url.includes('/buffer/')),
-      }
+      const liveOptions = this.liveTargetOptions(role, before.currentTime)
       const requested = move === 'live' ? liveSyncTarget(before.timebase, liveOptions)
         : typeof move === 'number' ? before.currentTime + move : move.to
       if (requested === null) return false

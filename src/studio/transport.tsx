@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { shortcutTitle } from '../app/shortcuts'
 import { seekableRange } from '../core/syncPlan'
-import { liveSyncTarget } from '../media/timebase'
+import { LIVE_EDGE_TOLERANCE_SECONDS, liveLagBehindTarget } from '../media/timebase'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import { Icon } from './kit'
 import { ROLE_LABEL } from './sources'
@@ -106,13 +106,12 @@ export function Timeline(): React.ReactNode {
   const roleBehind = (candidate: SourceRole): number | null => {
     const media = snapshot.media[candidate]
     if (!media.isLive || !media.timebase || media.timebase.kind !== 'live') return null
-    const target = liveSyncTarget(media.timebase, {
+    return liveLagBehindTarget(media.currentTime, media.timebase, {
       bufferedEnd: media.bufferedEnd,
       livePosition: media.livePosition,
-      currentTime: media.currentTime,
       localBuffer: Boolean(media.descriptor?.url.includes('/buffer/')),
+      segmentDuration: media.segmentDuration,
     })
-    return target === null ? null : Math.max(0, target - media.currentTime)
   }
 
   const autoLocked = snapshot.autoSync.phase === 'done' && snapshot.autoSync.authorized
@@ -157,7 +156,7 @@ export function Timeline(): React.ReactNode {
               title="正在加速追赶缓存末端，点击立即跳转">
               同步中 1.25×
             </button>
-          ) : behind < 1.5 ? (
+          ) : behind < LIVE_EDGE_TOLERANCE_SECONDS ? (
             <button type="button" className="live-tag"
               onClick={() => void session.syncPlaybackToLive(role)}
               title={pairedAligned ? '两路已在最新同步进度（点击同步时间）' : '已在最新直播进度（点击同步时间）'}>

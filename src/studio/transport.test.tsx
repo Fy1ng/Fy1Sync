@@ -71,7 +71,7 @@ describe('timeline keyboard commits', () => {
           ...snapshot.media.official,
           status: 'ready',
           isLive: true,
-          currentTime: 187.5,
+          currentTime: 185,
           bufferedEnd: 200,
           timebase: { kind: 'live', seekableStart: 20, seekableEnd: 200 },
         },
@@ -79,9 +79,38 @@ describe('timeline keyboard commits', () => {
           ...snapshot.media.commentary,
           status: 'ready',
           isLive: true,
-          currentTime: 99.3,
+          currentTime: 97,
           bufferedEnd: 100,
           timebase: { kind: 'live', seekableStart: 0, seekableEnd: 100 },
+        },
+      },
+    }
+    render(<Timeline />)
+    expect(screen.getByRole('button', { name: '直播' })).toBeInTheDocument()
+    expect(screen.queryByText(/落后/)).toBeNull()
+  })
+
+  it('does not falsely report lag when a 4 s GOP local buffer sits at its safe live margin', () => {
+    snapshot = {
+      ...snapshot,
+      media: {
+        ...snapshot.media,
+        official: {
+          ...snapshot.media.official,
+          status: 'ready',
+          isLive: true,
+          descriptor: {
+            kind: 'hls',
+            url: 'app://app/buffer/s/official/index.m3u8',
+            input: 'douyu:100',
+            label: '官方直播',
+            loop: false,
+            viaProxy: false,
+          },
+          segmentDuration: 4,
+          currentTime: 193.5,
+          bufferedEnd: 200,
+          timebase: { kind: 'live', seekableStart: 20, seekableEnd: 200 },
         },
       },
     }
@@ -100,7 +129,7 @@ describe('timeline keyboard commits', () => {
           ...snapshot.media.official,
           status: 'ready',
           isLive: true,
-          currentTime: 193,
+          currentTime: 190,
           bufferedEnd: 200,
           timebase: { kind: 'live', seekableStart: 20, seekableEnd: 200 },
         },

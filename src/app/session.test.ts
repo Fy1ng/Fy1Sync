@@ -98,20 +98,20 @@ describe('backend playback navigation and danmaku processing', () => {
     expect(h.session.flush().autoSync.authorized).toBe(false)
   })
 
-  it('syncs a live source to 0.5 s behind its buffered tail and never rewinds backwards', async () => {
+  it('syncs a live source to a safe margin behind its buffered tail and never rewinds backwards', async () => {
     const h = await harness()
     // A live stream reports an unbounded duration and a moving seekable/buffered end.
     primeMediaElement(h.engine.element('official'), { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 150 })
     expect(await h.session.returnPlaybackToLive('official')).toBe(true)
-    expect(h.engine.element('official').currentTime).toBe(219.5)
-    // Already past the 0.5 s margin: clicking again never snaps the playhead backwards.
-    primeMediaElement(h.engine.element('official'), { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 219.8 })
+    expect(h.engine.element('official').currentTime).toBe(217)
+    // Already past the 3 s safety margin: clicking again never snaps the playhead backwards.
+    primeMediaElement(h.engine.element('official'), { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 218.5 })
     expect(await h.session.returnPlaybackToLive('official')).toBe(false)
-    expect(h.engine.element('official').currentTime).toBe(219.8)
-    // Stepping ahead into buffered media reaches near the buffered tail without snapping 6 s back.
+    expect(h.engine.element('official').currentTime).toBe(218.5)
+    // Stepping ahead into buffered media stops at the safe live target without pushing into a stall.
     primeMediaElement(h.engine.element('official'), { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 210 })
     expect(await h.session.seekPlayback('official', 30)).toBe(true)
-    expect(h.engine.element('official').currentTime).toBe(219.75)
+    expect(h.engine.element('official').currentTime).toBe(217)
   })
 
   it('smoothly accelerates at 1.25x for <= 4 s gaps and restores 1x once caught up', async () => {
@@ -119,13 +119,70 @@ describe('backend playback navigation and danmaku processing', () => {
     try {
       const h = await harness()
       const video = h.engine.element('official')
-      primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 217 })
+      primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 214 })
       await h.session.setPlaying(true)
       expect(await h.session.syncPlaybackToLive('official')).toBe(true)
       expect(video.playbackRate).toBe(1.25)
       expect(h.session.flush().liveCatchingUp).toBe(true)
-      // Simulate playback catching up to the 219.5 target.
-      primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 219.45 })
+      // Simulate playback catching up to the 217 safe live target.
+      primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 217 })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(video.playbackRate).toBe(1)
+      expect(h.session.flush().liveCatchingUp).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('finishes a 1.25x catch-up across 4 s GOP segment seals without stalling or rebounding into a 4 s lag loop', async () => {
+    vi.useFakeTimers()
+    try {
+      const h = await harness({ load: false })
+      await h.session.loadSource('official', descriptor({ url: 'app://app/buffer/s/official/index.m3u8' }))
+      const video = h.engine.element('official')
+      // Set observed 4 s GOP segment duration on engine runtime (margin = 6.5 s, starve floor = 2.5 s).
+      const runtime = (h.engine as unknown as { runtime: Map<SourceRole, { segmentDuration: number | null }> }).runtime.get('official')!
+      runtime.segmentDuration = 4
+      // Segment just sealed at 200 (safe target = 193.5). Playhead lags by 2.5 s at 191.0.
+      let seekableEnd = 200
+      let playhead = 191
+      primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd, currentTime: playhead })
+      expect(h.engine.getState().official.segmentDuration).toBe(4)
+      await h.session.setPlaying(true)
+      expect(await h.session.syncPlaybackToLive('official')).toBe(true)
+      expect(video.playbackRate).toBe(1.25)
+
+      let minHeadroom = Infinity
+      // Simulate 14 s of real playback in 200 ms steps, with a new 4 s segment sealing every 4 s.
+      for (let elapsedMs = 200; elapsedMs <= 14_000; elapsedMs += 200) {
+        playhead += 0.2 * video.playbackRate
+        if (elapsedMs % 4000 === 0) seekableEnd += 4
+        minHeadroom = Math.min(minHeadroom, seekableEnd - playhead)
+        primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd, currentTime: playhead })
+        await vi.advanceTimersByTimeAsync(200)
+      }
+      // Caught up cleanly to 1x, never drained buffer anywhere near 0, and stays caught up after the next seal.
+      expect(video.playbackRate).toBe(1)
+      expect(h.session.flush().liveCatchingUp).toBe(false)
+      expect(minHeadroom).toBeGreaterThanOrEqual(2.5)
+      const targetAfter = h.session.roleLiveTarget('official')!
+      expect(targetAfter - video.currentTime).toBeLessThanOrEqual(0.25)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('brakes 1.25x catch-up back to 1x when upstream stalls before buffer drains dry', async () => {
+    vi.useFakeTimers()
+    try {
+      const h = await harness()
+      const video = h.engine.element('official')
+      primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 214 })
+      await h.session.setPlaying(true)
+      expect(await h.session.syncPlaybackToLive('official')).toBe(true)
+      expect(video.playbackRate).toBe(1.25)
+      // Upstream fails to seal a new segment; playhead approaches the 1.5 s starve floor at 218.5.
+      primeMediaElement(video, { duration: Infinity, seekableStart: 40, seekableEnd: 220, currentTime: 218.5 })
       await vi.advanceTimersByTimeAsync(100)
       expect(video.playbackRate).toBe(1)
       expect(h.session.flush().liveCatchingUp).toBe(false)
@@ -138,33 +195,67 @@ describe('backend playback navigation and danmaku processing', () => {
     const h = await harness()
     const official = h.engine.element('official')
     const commentary = h.engine.element('commentary')
-    primeMediaElement(official, { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 199.5 })
-    primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 100, currentTime: 99.5 })
+    primeMediaElement(official, { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 100, currentTime: 97 })
     h.session.setAutoSyncEnabled(true)
     // Hold official back 10 s to align with commentary.
     await h.session.applyOffset(10, { fromAuto: true })
-    expect(official.currentTime).toBeCloseTo(189.5, 2)
-    expect(commentary.currentTime).toBeCloseTo(99.5, 2)
+    expect(official.currentTime).toBeCloseTo(187, 2)
+    expect(commentary.currentTime).toBeCloseTo(97, 2)
     expect(h.session.flush().autoSync.authorized).toBe(true)
 
-    // At the aligned live edge (commentary at 99.5 / 100), syncPlaybackToLive is a no-op and does NOT break alignment!
+    // At the aligned live edge (commentary at 97 / 100), syncPlaybackToLive is a no-op and does NOT break alignment!
     expect(await h.session.syncPlaybackToLive('official')).toBe(false)
-    expect(official.currentTime).toBeCloseTo(189.5, 2)
+    expect(official.currentTime).toBeCloseTo(187, 2)
     expect(h.session.flush().offsetSeconds).toBeCloseTo(10, 2)
 
     // Linked rewind (-15 s) moves BOTH streams back 15 s while keeping offset = 10 s and autoSync authorized.
     expect(await h.session.seekLinkedPlayback(-15)).toBe(true)
-    expect(official.currentTime).toBeCloseTo(174.5, 2)
-    expect(commentary.currentTime).toBeCloseTo(84.5, 2)
+    expect(official.currentTime).toBeCloseTo(172, 2)
+    expect(commentary.currentTime).toBeCloseTo(82, 2)
     expect(h.session.flush().offsetSeconds).toBeCloseTo(10, 2)
     expect(h.session.flush().autoSync.authorized).toBe(true)
 
     // Now shared lag is 15 s (> 4 s): syncPlaybackToLive jumps BOTH forward +15 s together, keeping offset = 10 s!
     expect(await h.session.syncPlaybackToLive('official')).toBe(true)
-    expect(official.currentTime).toBeCloseTo(189.5, 2)
-    expect(commentary.currentTime).toBeCloseTo(99.5, 2)
+    expect(official.currentTime).toBeCloseTo(187, 2)
+    expect(commentary.currentTime).toBeCloseTo(97, 2)
     expect(h.session.flush().offsetSeconds).toBeCloseTo(10, 2)
     expect(h.session.flush().autoSync.authorized).toBe(true)
+  })
+
+  it('smoothly accelerates both aligned streams together at 1.25x for <= 4 s shared lag and brakes both together', async () => {
+    vi.useFakeTimers()
+    try {
+      const h = await harness()
+      const official = h.engine.element('official')
+      const commentary = h.engine.element('commentary')
+      primeMediaElement(official, { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 197 })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 100, currentTime: 97 })
+      h.session.setAutoSyncEnabled(true)
+      await h.session.applyOffset(10, { fromAuto: true })
+      await h.session.seekLinkedPlayback(-2.5)
+      await h.session.setPlaying(true)
+      expect(official.currentTime).toBeCloseTo(184.5, 2)
+      expect(commentary.currentTime).toBeCloseTo(94.5, 2)
+
+      expect(await h.session.syncPlaybackToLive('official')).toBe(true)
+      expect(official.playbackRate).toBe(1.25)
+      expect(commentary.playbackRate).toBe(1.25)
+      expect(h.session.flush().liveCatchingUp).toBe(true)
+
+      // Commentary reaches its 97 safe target; both streams restore 1x together with offset still 10 s.
+      primeMediaElement(official, { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 187 })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 100, currentTime: 97 })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(official.playbackRate).toBe(1)
+      expect(commentary.playbackRate).toBe(1)
+      expect(h.session.flush().liveCatchingUp).toBe(false)
+      expect(h.session.flush().offsetSeconds).toBeCloseTo(10, 2)
+      expect(h.session.flush().autoSync.authorized).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('moves only the picked side to a time-line point and counts the move in the offset', async () => {

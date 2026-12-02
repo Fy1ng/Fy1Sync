@@ -5,11 +5,16 @@ import type { MediaDescriptor, Timebase } from '../core/types'
 import { attachMedia, hlsLoader, translateHlsError, type MediaError } from './hlsController'
 import { activeQualityLabel, AUTO_QUALITY, describeLevels } from './quality'
 import {
+  clampLiveUserSeek,
   clampSeek,
   isNearLiveEdge,
   lastSeekableRange,
   latencyBehindEdge,
+  liveCatchupFloorSeconds,
   liveEdge,
+  liveLagBehindTarget,
+  liveSyncMarginSeconds,
+  liveSyncTarget,
   planRewind,
   readTimebase,
   seekCeiling,
@@ -154,6 +159,32 @@ describe('live edge helpers', () => {
   it('accepts a seek that landed within a fragment boundary', () => {
     expect(seekReached(120.02, 120)).toBe(true)
     expect(seekReached(120.4, 120)).toBe(false)
+  })
+
+  it('adapts live sync margin and catch-up floor to observed GOP segment durations', () => {
+    expect(liveSyncMarginSeconds()).toBe(3)
+    expect(liveSyncMarginSeconds({ localBuffer: true })).toBe(4.5)
+    expect(liveSyncMarginSeconds({ localBuffer: true, segmentDuration: 2 })).toBe(3.5)
+    expect(liveSyncMarginSeconds({ localBuffer: true, segmentDuration: 4 })).toBe(6.5)
+    expect(liveSyncMarginSeconds({ localBuffer: true, segmentDuration: 8 })).toBe(6.5)
+    expect(liveCatchupFloorSeconds()).toBe(1.5)
+    expect(liveCatchupFloorSeconds({ localBuffer: true, segmentDuration: 2 })).toBe(1.5)
+    expect(liveCatchupFloorSeconds({ localBuffer: true, segmentDuration: 4 })).toBe(2.5)
+  })
+
+  it('keeps liveSyncTarget and isNearLiveEdge consistent across 4 s GOP sealing steps', () => {
+    const sealed = { kind: 'live', seekableStart: 100, seekableEnd: 400 } as const
+    const opts = { bufferedEnd: 400, localBuffer: true, segmentDuration: 4 }
+    // Safe live target leaves 6.5 s of headroom so the next 4 s segment seals without stalling.
+    expect(liveSyncTarget(sealed, { ...opts, currentTime: 380 })).toBe(393.5)
+    expect(liveLagBehindTarget(393.5, sealed, opts)).toBe(0)
+    expect(isNearLiveEdge(393.5, sealed, undefined, opts)).toBe(true)
+    expect(isNearLiveEdge(391, sealed, undefined, opts)).toBe(false)
+    // Even if hls.js reports an aggressive livePosition near the edge, safety margin still wins.
+    expect(liveSyncTarget(sealed, { bufferedEnd: 400, livePosition: 399.8, currentTime: 397.5 })).toBe(397.5)
+    // Explicit user seeks stop at the safe live target instead of draining into a stall.
+    expect(clampLiveUserSeek(399.5, sealed, { ...opts, currentTime: 380 }))
+      .toEqual({ target: 393.5, clamped: true, shortfall: 6 })
   })
 })
 
@@ -587,6 +618,52 @@ describe('attachMedia HLS precedence', () => {
     expect(errors).toHaveLength(1)
     expect(errors[0]?.fatal).toBe(true)
     expect(errors[0]?.message).toContain('不支持')
+  })
+
+  it('reports observed segment duration from LEVEL_LOADED playlists', async () => {
+    const handlers = new Map<string, (...args: unknown[]) => void>()
+    class EventHls {
+      levels: unknown[] = []
+      currentLevel = -1
+      nextLevel = -1
+      liveSyncPosition: number | null = null
+      on(event: string, listener: (...args: unknown[]) => void): void { handlers.set(event, listener) }
+      loadSource(): void {}
+      attachMedia(): void {}
+      destroy(): void {}
+    }
+    const Hls = Object.assign(EventHls, {
+      isSupported: () => true,
+      Events: {
+        MANIFEST_PARSED: 'manifestParsed',
+        LEVEL_LOADED: 'levelLoaded',
+        FRAG_CHANGED: 'fragChanged',
+        LEVEL_SWITCHING: 'levelSwitching',
+        FRAG_LOADING: 'fragLoading',
+        FRAG_LOADED: 'fragLoaded',
+        FRAG_BUFFERED: 'fragBuffered',
+        LEVEL_SWITCHED: 'levelSwitched',
+        ERROR: 'error',
+      },
+      ErrorTypes: { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' },
+    })
+    hlsLoader.load = () => Promise.resolve({ default: Hls } as unknown as Awaited<ReturnType<typeof hlsLoader.load>>)
+    const seen: Array<[number | null, number | null, number | null | undefined]> = []
+    await attachMedia(video(), hlsDescriptor(), {
+      onPlaylist: (start, end, segmentDuration) => seen.push([start, end, segmentDuration]),
+    })
+    handlers.get('levelLoaded')?.('levelLoaded', {
+      details: {
+        live: true,
+        targetduration: 4,
+        fragments: [
+          { start: 0, duration: 2 },
+          { start: 2, duration: 4 },
+          { start: 6, duration: 4 },
+        ],
+      },
+    })
+    expect(seen).toEqual([[0, 10, 4]])
   })
 
   it('tries native playback when the hls.js chunk fails to load', async () => {
