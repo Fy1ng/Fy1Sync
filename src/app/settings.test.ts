@@ -31,17 +31,42 @@ function fakeStorage(initial?: string): SettingsStorage & { value: string | null
 }
 
 describe('mergeSettings', () => {
-  it('uses all of the original player shortcuts by default', () => {
+  it('uses all of the default player shortcuts including audio controls', () => {
     expect(loadSettings(fakeStorage()).shortcuts).toEqual({
       togglePlayback: ['Space'], seekBack: ['ArrowLeft'], seekForward: ['ArrowRight'],
       nudgeBack: ['Comma', 'BracketLeft'], nudgeForward: ['Period', 'BracketRight'],
-      autoAlign: ['KeyA'], toggleDanmaku: ['KeyD'], toggleSidebar: ['KeyC'], toggleFullscreen: ['KeyF'],
+      autoAlign: ['KeyA'],
+      toggleOfficialMute: ['Digit1'], toggleCommentaryMute: ['Digit2'], switchAudioSource: ['KeyS'],
+      toggleDanmaku: ['KeyD'], toggleSidebar: ['KeyC'], toggleFullscreen: ['KeyF'],
     })
+  })
+
+  it('merges legacy shortcut blobs without stealing keys already claimed by the user', () => {
+    const legacy = {
+      togglePlayback: ['Space'], seekBack: ['ArrowLeft'], seekForward: ['ArrowRight'],
+      nudgeBack: ['Comma', 'BracketLeft'], nudgeForward: ['Period', 'BracketRight'],
+      autoAlign: ['KeyA'], toggleDanmaku: ['Digit1'], toggleSidebar: ['KeyC'], toggleFullscreen: ['KeyS'],
+    }
+    expect(mergeSettings({ shortcuts: legacy }).shortcuts).toEqual({
+      ...legacy,
+      toggleOfficialMute: [],
+      toggleCommentaryMute: ['Digit2'],
+      switchAudioSource: [],
+    })
+    const unmodifiedLegacy = { ...legacy, toggleDanmaku: ['KeyD'], toggleFullscreen: ['KeyF'] }
+    expect(mergeSettings({ shortcuts: unmodifiedLegacy }).shortcuts).toEqual(DEFAULT_SETTINGS.shortcuts)
   })
 
   it('round-trips custom and empty shortcut bindings and the shortcuts master toggle', () => {
     const storage = fakeStorage()
-    const shortcuts = { ...DEFAULT_SETTINGS.shortcuts, togglePlayback: ['KeyP', 'Numpad0'], toggleDanmaku: [] }
+    const shortcuts = {
+      ...DEFAULT_SETTINGS.shortcuts,
+      togglePlayback: ['KeyP', 'Numpad0'],
+      toggleOfficialMute: ['Numpad1', 'KeyM'],
+      toggleCommentaryMute: [],
+      switchAudioSource: ['KeyQ'],
+      toggleDanmaku: [],
+    }
     expect(loadSettings(storage).shortcutsEnabled).toBe(true)
     saveSettings({ ...DEFAULT_SETTINGS, shortcutsEnabled: false, shortcuts }, storage)
     expect(loadSettings(storage)).toMatchObject({ shortcutsEnabled: false, shortcuts })

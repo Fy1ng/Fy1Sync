@@ -393,6 +393,226 @@ describe('Session audio', () => {
     await session.loadSource('official', descriptor())
     expect(engine.element('official').volume).toBeCloseTo(0.25, 3)
   })
+
+  it('toggles single-stream mute while preserving remembered low volume across unload/reload and recovering from zero', async () => {
+    const { session, engine, storage } = await harness()
+    // Default official starts muted at 0; unmuting restores a usable 0.6 level.
+    session.toggleMute('official')
+    expect(engine.element('official').muted).toBe(false)
+    expect(engine.element('official').volume).toBeCloseTo(0.6, 3)
+    expect(session.settings.muted.official).toBe(false)
+    expect(session.settings.volume.official).toBeCloseTo(0.6, 3)
+    expect(engine.element('commentary').muted).toBe(false)
+
+    // Muting keeps the remembered volume (including 5% low volume) across unload/reload.
+    session.setVolume('official', 0.05)
+    session.toggleMute('official')
+    expect(engine.element('official').muted).toBe(true)
+    expect(engine.element('official').volume).toBeCloseTo(0.05, 3)
+    session.unloadSource('official')
+    await session.loadSource('official', descriptor())
+    expect(engine.element('official').muted).toBe(true)
+    expect(engine.element('official').volume).toBeCloseTo(0.05, 3)
+    session.toggleMute('official')
+    expect(engine.element('official').muted).toBe(false)
+    expect(engine.element('official').volume).toBeCloseTo(0.05, 3)
+
+    const reloadedEngine = new MediaEngine()
+    const reloaded = new Session({ engine: reloadedEngine, storage, createSampler: () => null })
+    sessions.push(reloaded)
+    expect(reloadedEngine.element('official').muted).toBe(false)
+    expect(reloadedEngine.element('official').volume).toBeCloseTo(0.05, 3)
+  })
+
+  it('keeps transient cast mute active during audio shortcuts and restores latest persisted state on release', async () => {
+    const { session, engine } = await harness()
+    session.setVolume('commentary', 0.85)
+    // Simulate LAN cast muting local output without overwriting persisted settings.
+    session.setTransientMute('official', true)
+    session.setTransientMute('commentary', true)
+    expect(engine.element('official').muted).toBe(true)
+    expect(engine.element('commentary').muted).toBe(true)
+
+    // Toggling commentary twice computes from persisted state without clearing transient mute.
+    session.toggleMute('commentary')
+    expect(session.settings.muted.commentary).toBe(true)
+    expect(session.settings.volume.commentary).toBeCloseTo(0.85, 3)
+    expect(engine.element('commentary').muted).toBe(true)
+    expect(engine.element('official').muted).toBe(true)
+
+    session.toggleMute('commentary')
+    expect(session.settings.muted.commentary).toBe(false)
+    expect(session.settings.volume.commentary).toBeCloseTo(0.85, 3)
+    expect(engine.element('commentary').muted).toBe(true)
+    expect(engine.element('official').muted).toBe(true)
+
+    // Toggling official and switching solo audio both update persisted state while keeping PC silent.
+    session.toggleMute('official')
+    expect(session.settings.muted.official).toBe(false)
+    expect(session.settings.volume.official).toBeCloseTo(0.6, 3)
+    expect(engine.element('official').muted).toBe(true)
+
+    expect(session.switchAudioRole()).toBe('official')
+    expect(session.settings.audioRole).toBe('official')
+    expect(session.settings.muted).toEqual({ official: false, commentary: true })
+    expect(engine.element('official').muted).toBe(true)
+    expect(engine.element('commentary').muted).toBe(true)
+
+    session.setVolume('official', 0.35)
+    expect(session.settings.volume.official).toBeCloseTo(0.35, 3)
+    expect(engine.element('official').muted).toBe(true)
+
+    // Stopping cast / releasing transient mute applies the latest persisted audio state.
+    session.setTransientMute('official', null)
+    session.setTransientMute('commentary', null)
+    expect(engine.element('official').muted).toBe(false)
+    expect(engine.element('official').volume).toBeCloseTo(0.35, 3)
+    expect(engine.element('commentary').muted).toBe(true)
+    expect(engine.element('commentary').volume).toBeCloseTo(0.85, 3)
+  })
+
+  it('switches which stream is soloed across single, dual-audible and all-muted states when both streams are loaded', async () => {
+    const { session, engine } = await harness()
+    // Default: commentary audible (1), official muted (0) -> solo official at 0.6.
+    expect(session.switchAudioRole()).toBe('official')
+    expect(engine.element('official').muted).toBe(false)
+    expect(engine.element('official').volume).toBeCloseTo(0.6, 3)
+    expect(engine.element('commentary').muted).toBe(true)
+    expect(engine.element('commentary').volume).toBeCloseTo(1, 3)
+    expect(session.settings.audioRole).toBe('official')
+
+    // Flipping again solos commentary and preserves official's volume.
+    session.setVolume('official', 0.45)
+    expect(session.switchAudioRole()).toBe('commentary')
+    expect(engine.element('commentary').muted).toBe(false)
+    expect(engine.element('commentary').volume).toBeCloseTo(1, 3)
+    expect(engine.element('official').muted).toBe(true)
+    expect(engine.element('official').volume).toBeCloseTo(0.45, 3)
+    expect(session.settings.audioRole).toBe('commentary')
+
+    // When both are audible, switching solos the opposite side of audioRole and keeps alternating.
+    session.toggleMute('official')
+    expect(engine.element('official').muted).toBe(false)
+    expect(engine.element('commentary').muted).toBe(false)
+    expect(session.switchAudioRole()).toBe('official')
+    expect(engine.element('official').muted).toBe(false)
+    expect(engine.element('commentary').muted).toBe(true)
+
+    // When both are persistently muted, switching solos the opposite side of audioRole.
+    session.toggleMute('official')
+    expect(engine.element('official').muted).toBe(true)
+    expect(engine.element('commentary').muted).toBe(true)
+    expect(session.switchAudioRole()).toBe('commentary')
+    expect(engine.element('commentary').muted).toBe(false)
+    expect(engine.element('official').muted).toBe(true)
+  })
+
+  it('refuses to switch audio role when fewer than two playable sources are loaded', async () => {
+    // Zero sources loaded -> no-op.
+    const emptyHarness = await harness({ load: false })
+    const initialPersisted = emptyHarness.storage.entries.get('stream-sync.settings.v1')
+    expect(emptyHarness.session.switchAudioRole()).toBeNull()
+    expect(emptyHarness.engine.element('commentary').muted).toBe(false)
+    expect(emptyHarness.engine.element('official').muted).toBe(true)
+    expect(emptyHarness.storage.entries.get('stream-sync.settings.v1')).toBe(initialPersisted)
+
+    // Unloading official after dual playback must not switch to the empty slot or mute commentary.
+    const { session, engine, storage } = await harness()
+    session.setVolume('official', 0.5)
+    session.setMuted('official', true)
+    session.unloadSource('official')
+    const savedBefore = storage.entries.get('stream-sync.settings.v1')
+    expect(session.switchAudioRole()).toBeNull()
+    expect(engine.element('commentary').muted).toBe(false)
+    expect(engine.element('commentary').volume).toBeCloseTo(1, 3)
+    expect(engine.element('official').muted).toBe(true)
+    expect(session.settings.muted).toEqual({ official: true, commentary: false })
+    expect(session.settings.audioRole).toBe('commentary')
+    expect(storage.entries.get('stream-sync.settings.v1')).toBe(savedBefore)
+
+    // A slot that is still loading (not ready yet) must not be switched to or silence commentary.
+    const loadingHarness = await harness({ load: false })
+    await loadingHarness.session.loadSource('commentary', descriptor({ label: '解说直播' }))
+    primeMediaElement(loadingHarness.engine.element('commentary'), { duration: 600, currentTime: 100 })
+    await loadingHarness.session.loadSource('official', descriptor({ url: 'https://example.test/loading.mp4' }))
+    const loadingSavedBefore = loadingHarness.storage.entries.get('stream-sync.settings.v1')
+    expect(loadingHarness.engine.getState().official.status).toBe('loading')
+    expect(loadingHarness.engine.getState().commentary.status).toBe('ready')
+    expect(loadingHarness.session.switchAudioRole()).toBeNull()
+    expect(loadingHarness.engine.element('commentary').muted).toBe(false)
+    expect(loadingHarness.session.settings.muted).toEqual({ official: true, commentary: false })
+    expect(loadingHarness.storage.entries.get('stream-sync.settings.v1')).toBe(loadingSavedBefore)
+
+    // A real <video> error event driving official into 'error' must also reject switchAudioRole().
+    const officialVideo = loadingHarness.engine.element('official')
+    Object.defineProperty(officialVideo, 'error', {
+      configurable: true,
+      value: { code: 4, message: 'MEDIA_ERR_SRC_NOT_SUPPORTED' },
+    })
+    officialVideo.dispatchEvent(new Event('error'))
+    expect(loadingHarness.engine.getState().official.status).toBe('error')
+    expect(loadingHarness.session.switchAudioRole()).toBeNull()
+    expect(loadingHarness.engine.element('commentary').muted).toBe(false)
+    expect(loadingHarness.session.settings.muted).toEqual({ official: true, commentary: false })
+    expect(loadingHarness.storage.entries.get('stream-sync.settings.v1')).toBe(loadingSavedBefore)
+  })
+
+  it('tracks pipAudioOwner as pending until boot settles, ignores malformed pushes without audioOwner, and rejects out-of-order boot responses', async () => {
+    const pipReplies: Array<(value: unknown) => void> = []
+    const featureSubscribers = new Set<(event: { topic: string; data: unknown }) => void>()
+    vi.stubGlobal('streamSyncer', {
+      invoke: vi.fn((method: string) => {
+        if (method === 'getEnhancedPip') {
+          return new Promise(resolve => { pipReplies.push(resolve) })
+        }
+        return Promise.resolve({ ok: true, value: {} })
+      }),
+      subscribeDanmaku: () => () => {},
+      subscribeFeatures: (listener: (event: { topic: string; data: unknown }) => void) => {
+        featureSubscribers.add(listener)
+        return () => { featureSubscribers.delete(listener) }
+      },
+    })
+    try {
+      const { session } = await harness({ load: false })
+      expect(session.pipAudioOwner).toBe('pending')
+
+      void session.boot()
+      void session.boot()
+      expect(pipReplies).toHaveLength(2)
+
+      // Newer boot response resolves first as 'pip'; stale earlier response resolving 'main' is ignored.
+      pipReplies[1]!({ ok: true, value: { phase: 'ready', audioOwner: 'pip', options: { lowPower: false } } })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(session.pipAudioOwner).toBe('pip')
+
+      pipReplies[0]!({ ok: true, value: { phase: 'closed', audioOwner: 'main', options: { lowPower: false } } })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(session.pipAudioOwner).toBe('pip')
+
+      // A malformed pip push missing audioOwner must NOT bump revision or leave pending stuck when boot resolves.
+      const pendingBoot = await harness({ load: false })
+      expect(pendingBoot.session.pipAudioOwner).toBe('pending')
+      void pendingBoot.session.boot()
+      for (const listener of featureSubscribers) {
+        listener({ topic: 'pip', data: { phase: 'ready', options: { lowPower: false } } })
+      }
+      expect(pendingBoot.session.pipAudioOwner).toBe('pending')
+      pipReplies[2]!({ ok: true, value: { phase: 'ready', audioOwner: 'pip', options: { lowPower: false } } })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(pendingBoot.session.pipAudioOwner).toBe('pip')
+
+      // A failed getEnhancedPip on a fresh session settles 'pending' back to 'main'.
+      const fresh = await harness({ load: false })
+      expect(fresh.session.pipAudioOwner).toBe('pending')
+      void fresh.session.boot()
+      pipReplies[3]!({ ok: false, code: 'unavailable', message: 'unavailable' })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(fresh.session.pipAudioOwner).toBe('main')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })
 
 describe('Session playback', () => {

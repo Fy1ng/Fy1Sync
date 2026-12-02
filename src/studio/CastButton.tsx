@@ -57,6 +57,10 @@ function resolveSelectedInterface(previous: string, state: CastState | null): st
   return state.selectedInterface ?? state.interfaces[0]?.address ?? ''
 }
 
+function isCastActive(state: CastState | null): boolean {
+  return state !== null && (state.phase === 'active' || state.phase === 'rebuilding' || state.phase === 'starting')
+}
+
 export function CastButton(): React.ReactNode {
   const session = useSession()
   const { media } = useSessionSnapshot()
@@ -74,23 +78,77 @@ export function CastButton(): React.ReactNode {
   const [busy, setBusy] = useState(false)
   const [problem, setProblem, problemDetail] = useErrorState()
   const localMuteAppliedRef = useRef(false)
+  const muteLocalOnCastRef = useRef(muteLocalOnCast)
+  const castRef = useRef<CastState | null>(null)
+  const castOpSeqRef = useRef(0)
+  const castStateRevRef = useRef(0)
+  const querySeqRef = useRef(0)
+  const scanSeqRef = useRef(0)
   const selectedInterfaceRef = useRef('')
   const autoStopInFlightRef = useRef(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastAutoFollowAtRef = useRef(0)
 
+  muteLocalOnCastRef.current = muteLocalOnCast
+  castRef.current = cast
   selectedInterfaceRef.current = selectedInterface
 
   const officialLoaded = media.official.status !== 'empty'
   const commentaryLoaded = media.commentary.status !== 'empty'
   const anyLoaded = officialLoaded || commentaryLoaded
 
-  const applyCastState = useCallback((value: unknown) => {
+  // Restore session-temporary local mute without ever overwriting persisted localStorage settings.
+  const restoreLocalMute = useCallback(() => {
+    if (!localMuteAppliedRef.current) return
+    localMuteAppliedRef.current = false
+    session.setTransientMute('official', null)
+    session.setTransientMute('commentary', null)
+  }, [session])
+
+  const syncLocalMute = useCallback((active: boolean, wantMute: boolean) => {
+    if (active && wantMute) {
+      if (!localMuteAppliedRef.current) {
+        localMuteAppliedRef.current = true
+        session.setTransientMute('official', true)
+        session.setTransientMute('commentary', true)
+      }
+    } else {
+      restoreLocalMute()
+    }
+  }, [session, restoreLocalMute])
+
+  const applyCastState = useCallback((value: unknown, options?: { authoritative?: boolean }) => {
+    if (options?.authoritative) castStateRevRef.current += 1
     const next = readCastState(value)
+    castRef.current = next
     setCast(next)
     setSelectedInterface(prev => resolveSelectedInterface(prev, next))
+    syncLocalMute(isCastActive(next), muteLocalOnCastRef.current)
     return next
-  }, [])
+  }, [syncLocalMute])
+
+  const applyQueryCastState = useCallback((value: unknown, baseRev: number, querySeq: number): CastState | null => {
+    if (baseRev !== castStateRevRef.current || querySeq !== querySeqRef.current) {
+      return castRef.current
+    }
+    return applyCastState(value)
+  }, [applyCastState])
+
+  const applyScanCastState = useCallback((value: unknown, baseRev: number, scanSeq: number): void => {
+    if (scanSeq !== scanSeqRef.current) return
+    if (baseRev === castStateRevRef.current) {
+      applyCastState(value)
+      return
+    }
+    const scanned = readCastState(value)
+    if (!scanned) return
+    setCast(current => {
+      if (!current) return current
+      const merged: CastState = { ...current, devices: scanned.devices, scanning: scanned.scanning }
+      castRef.current = merged
+      return merged
+    })
+  }, [applyCastState])
 
   // Keep default video/audio role valid when only one source is loaded.
   useEffect(() => {
@@ -108,11 +166,13 @@ export function CastButton(): React.ReactNode {
   useEffect(() => {
     let live = true
     const off = apiClient.subscribeFeatures(event => {
-      if (live && event.topic === 'cast') applyCastState(event.data)
+      if (live && event.topic === 'cast') applyCastState(event.data, { authoritative: true })
     })
     const refreshState = () => {
+      const baseRev = castStateRevRef.current
+      const querySeq = ++querySeqRef.current
       void apiClient.feature('getCastState', undefined).then(result => {
-        if (live && result?.ok) applyCastState(result.value)
+        if (live && result?.ok) applyQueryCastState(result.value, baseRev, querySeq)
       }).catch(() => {})
     }
     refreshState()
@@ -125,7 +185,7 @@ export function CastButton(): React.ReactNode {
       window.removeEventListener('online', onNetworkChange)
       window.removeEventListener('offline', onNetworkChange)
     }
-  }, [applyCastState])
+  }, [applyCastState, applyQueryCastState])
 
   // Decision 3 (Option B): refresh LAN interfaces, automatically scan LAN DLNA devices when
   // opening the popover, and query read-only Windows firewall status (no UAC).
@@ -136,18 +196,24 @@ export function CastButton(): React.ReactNode {
     void apiClient.feature('getCastFirewallStatus', undefined).then(res => {
       if (!cancelled && res.ok) setFirewall(res.value)
     }).catch(() => {})
+    const baseRev = castStateRevRef.current
+    const querySeq = ++querySeqRef.current
+    const scanTokenBefore = scanSeqRef.current
     void apiClient.feature('getCastState', undefined).then(result => {
       if (cancelled || !result?.ok) return
-      const next = applyCastState(result.value)
+      const next = applyQueryCastState(result.value, baseRev, querySeq)
+      if (scanTokenBefore !== scanSeqRef.current) return
       const iface = resolveSelectedInterface(selectedInterfaceRef.current, next)
+      const scanBaseRev = castStateRevRef.current
+      const scanSeq = ++scanSeqRef.current
       void apiClient.feature('scanCastDevices', iface ? { bindAddress: iface } : undefined).then(scanRes => {
-        if (!cancelled && scanRes?.ok) applyCastState(scanRes.value)
+        if (!cancelled && scanRes?.ok) applyScanCastState(scanRes.value, scanBaseRev, scanSeq)
       }).catch(() => {})
     }).catch(() => {})
     return () => { cancelled = true }
-  }, [menu.open, applyCastState])
+  }, [menu.open, applyQueryCastState, applyScanCastState])
 
-  const castActive = cast !== null && (cast.phase === 'active' || cast.phase === 'rebuilding' || cast.phase === 'starting')
+  const castActive = isCastActive(cast)
 
   // Continuously sample and report renderer fragment anchors while casting, immediately
   // re-reporting when playbackRate recovers back to 1.0x after a brief micro-nudge.
@@ -185,19 +251,9 @@ export function CastButton(): React.ReactNode {
     }
   }, [cast?.phase, session])
 
-  // Restore session-temporary local mute without ever overwriting persisted localStorage settings.
-  const restoreLocalMute = useCallback(() => {
-    if (!localMuteAppliedRef.current) return
-    localMuteAppliedRef.current = false
-    session.setTransientMute('official', null)
-    session.setTransientMute('commentary', null)
-  }, [session])
-
   useEffect(() => {
-    if (!cast || cast.phase === 'idle' || cast.phase === 'error') {
-      restoreLocalMute()
-    }
-  }, [cast?.phase, restoreLocalMute])
+    syncLocalMute(castActive, muteLocalOnCast)
+  }, [castActive, muteLocalOnCast, syncLocalMute])
 
   // Stop LAN cast automatically when all media sources have been unloaded so ports do not linger.
   useEffect(() => {
@@ -207,13 +263,22 @@ export function CastButton(): React.ReactNode {
     }
     if (autoStopInFlightRef.current) return
     autoStopInFlightRef.current = true
+    const opSeq = ++castOpSeqRef.current
+    // Keep controls busy until auto-stop finishes so the user cannot fire a concurrent stopCast.
+    setBusy(true)
     void apiClient.feature('stopCast', undefined).then(res => {
-      if (res.ok) applyCastState(res.value)
-      restoreLocalMute()
-    }).catch(() => {}).finally(() => {
+      if (opSeq !== castOpSeqRef.current) return
+      if (res.ok) applyCastState(res.value, { authoritative: true })
+      else syncLocalMute(isCastActive(castRef.current), muteLocalOnCastRef.current)
+    }).catch(() => {
+      if (opSeq === castOpSeqRef.current) {
+        syncLocalMute(isCastActive(castRef.current), muteLocalOnCastRef.current)
+      }
+    }).finally(() => {
       autoStopInFlightRef.current = false
+      if (opSeq === castOpSeqRef.current) setBusy(false)
     })
-  }, [anyLoaded, castActive, applyCastState, restoreLocalMute])
+  }, [anyLoaded, castActive, applyCastState, syncLocalMute])
 
   // Optional auto-follow: keep PC video + danmaku aligned with the cast client's reported playhead.
   // Passes `{ internal: true, silentAtEdge: true }` so cross-branch sync does not classify this as manual seek.
@@ -230,6 +295,7 @@ export function CastButton(): React.ReactNode {
   }, [followCastProgress, cast?.phase, cast?.syncStatus.updatedAt, cast?.syncStatus.pcAheadSeconds, cast?.syncStatus.clientState, session])
 
   useEffect(() => () => {
+    castOpSeqRef.current += 1
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
     restoreLocalMute()
   }, [restoreLocalMute])
@@ -243,21 +309,16 @@ export function CastButton(): React.ReactNode {
     return { ...(off ? { official: off } : {}), ...(com ? { commentary: com } : {}) }
   }, [session])
 
-  const applyLocalMuteIfEnabled = useCallback(() => {
-    if (!muteLocalOnCast) return
-    localMuteAppliedRef.current = true
-    session.setTransientMute('official', true)
-    session.setTransientMute('commentary', true)
-  }, [muteLocalOnCast, session])
-
   const startOrPush = async (deviceId?: string | null) => {
+    const opSeq = ++castOpSeqRef.current
     setBusy(true)
     setProblem(null)
     try {
       if (deviceId && cast?.phase === 'active' && cast.endpoints) {
         const res = await apiClient.feature('pushCastDevice', { deviceId, format })
+        if (opSeq !== castOpSeqRef.current) return
         if (!res.ok) { setProblem(res); return }
-        const next = applyCastState(res.value)
+        const next = applyCastState(res.value, { authoritative: true })
         if (next?.error) setProblem(displayError(next.error, next.error))
         return
       }
@@ -272,52 +333,57 @@ export function CastButton(): React.ReactNode {
         ...(deviceId ? { deviceId } : {}),
         ...(anchors ? { anchors } : {}),
       })
+      if (opSeq !== castOpSeqRef.current) return
       if (!res.ok) { setProblem(res); return }
-      const next = applyCastState(res.value)
-      if (next?.phase === 'active' || next?.phase === 'rebuilding') {
-        applyLocalMuteIfEnabled()
-      }
+      const next = applyCastState(res.value, { authoritative: true })
       if (next?.error) setProblem(displayError(next.error, next.error))
     } catch (caught) {
-      setProblem(displayError(caught, '局域网投屏操作失败'))
+      if (opSeq === castOpSeqRef.current) setProblem(displayError(caught, '局域网投屏操作失败'))
     } finally {
-      setBusy(false)
+      if (opSeq === castOpSeqRef.current) setBusy(false)
     }
   }
 
   const stopCast = async () => {
+    const opSeq = ++castOpSeqRef.current
     setBusy(true)
     setProblem(null)
     try {
       const res = await apiClient.feature('stopCast', undefined)
+      if (opSeq !== castOpSeqRef.current) return
       if (!res.ok) { setProblem(res); return }
-      applyCastState(res.value)
-      restoreLocalMute()
+      applyCastState(res.value, { authoritative: true })
     } catch (caught) {
-      setProblem(displayError(caught, '停止投屏失败'))
+      if (opSeq === castOpSeqRef.current) setProblem(displayError(caught, '停止投屏失败'))
     } finally {
-      setBusy(false)
+      if (opSeq === castOpSeqRef.current) setBusy(false)
     }
   }
 
   const triggerScan = async (ifaceOverride?: string) => {
     setProblem(null)
+    const scanSeq = ++scanSeqRef.current
     let iface = ifaceOverride
     if (!iface) {
+      const baseRev = castStateRevRef.current
+      const querySeq = ++querySeqRef.current
       const stateRes = await apiClient.feature('getCastState', undefined).catch(() => null)
+      if (scanSeq !== scanSeqRef.current) return
       if (stateRes?.ok) {
-        const next = applyCastState(stateRes.value)
+        const next = applyQueryCastState(stateRes.value, baseRev, querySeq)
         iface = resolveSelectedInterface(selectedInterfaceRef.current, next) || undefined
       } else {
         iface = selectedInterfaceRef.current || undefined
       }
     }
     try {
+      const scanBaseRev = castStateRevRef.current
       const res = await apiClient.feature('scanCastDevices', iface ? { bindAddress: iface } : undefined)
+      if (scanSeq !== scanSeqRef.current) return
       if (!res.ok) { setProblem(res); return }
-      applyCastState(res.value)
+      applyScanCastState(res.value, scanBaseRev, scanSeq)
     } catch (caught) {
-      setProblem(displayError(caught, '扫描局域网设备失败'))
+      if (scanSeq === scanSeqRef.current) setProblem(displayError(caught, '扫描局域网设备失败'))
     }
   }
 
@@ -473,11 +539,9 @@ export function CastButton(): React.ReactNode {
           detail="避免电脑与电视/平板回声叠音"
           checked={muteLocalOnCast}
           onChange={checked => {
+            muteLocalOnCastRef.current = checked
             setMuteLocalOnCast(checked)
-            if (castActive) {
-              if (checked) applyLocalMuteIfEnabled()
-              else restoreLocalMute()
-            }
+            syncLocalMute(castActive, checked)
           }}
         />
 

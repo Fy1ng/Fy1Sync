@@ -11,7 +11,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { apiClient } from '../app/apiClient'
 import { useChromeInsets, useDockFold, useFullscreen, useMediaMount, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
-import { SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle } from '../app/shortcuts'
+import { SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle, type ShortcutAction } from '../app/shortcuts'
 import { useCamera } from '../app/useCamera'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
 import { errorDetails, errorMessage } from '../core/errorDetails'
@@ -60,6 +60,33 @@ import { useDouyuLottery } from './douyu/douyuLottery'
 import { usePlatformRoomActivities } from './PlatformRoomActivities'
 
 const ZERO_INSETS: StageInsets = { top: 0, bottom: 0 }
+
+const SHIFT_MODIFIER_ACTIONS: ReadonlySet<ShortcutAction> = new Set([
+  'seekBack',
+  'seekForward',
+  'nudgeBack',
+  'nudgeForward',
+])
+
+const INTERACTIVE_CONTROL_SELECTOR = 'button, a[href], summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"]'
+
+function hasOpenOverlay(): boolean {
+  if (typeof document === 'undefined') return false
+  if (document.querySelector('dialog[open], [aria-modal="true"], [role="alertdialog"], [data-popover-open="true"]')) {
+    return true
+  }
+  try {
+    return document.querySelector('[role="dialog"]:popover-open') !== null
+  } catch {
+    return false
+  }
+}
+
+function isInteractiveControlActivation(event: Pick<KeyboardEvent, 'code' | 'key' | 'target'>): boolean {
+  if (event.code !== 'Space' && event.key !== ' ' && event.code !== 'Enter' && event.key !== 'Enter') return false
+  const target = event.target
+  return target instanceof Element && target.closest(INTERACTIVE_CONTROL_SELECTOR) !== null
+}
 
 export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = {}): React.ReactNode {
   const [settingsAt, setSettingsAt] = useState<SettingsTarget | null>(null)
@@ -162,10 +189,12 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   }, [])
 
   const switchingQuality = snapshot.qualityBusy.official || snapshot.qualityBusy.commentary
+  const overlayOpen = embeddedLogin !== null || intake || favorites || scheduleOpen || settingsAt !== null || framing || tuning || addingStream
   const busyChrome = favorites || intake || tuning || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null
   const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome)
   const isSilentAlignKey = (event: React.KeyboardEvent<HTMLElement>): boolean => {
-    if (!snapshot.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.ctrlKey || event.metaKey) return false
+    if (!snapshot.settings.shortcutsEnabled || overlayOpen || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return false
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || hasOpenOverlay() || isInteractiveControlActivation(event.nativeEvent)) return false
     const target = event.target
     if (target instanceof Element && target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], [role="alertdialog"]')) return false
     return shortcutActionFor(snapshot.settings.shortcuts, event.code) === 'autoAlign'
@@ -248,15 +277,28 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     }
   }, [mainRole, mainStatus, otherStatus, session])
 
+  const revealChrome = chrome.handlers.onKeyDown
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
-      if (!session.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return
+      if (!session.settings.shortcutsEnabled || overlayOpen || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return
+      if (event.isComposing || event.keyCode === 229) return
+      if (hasOpenOverlay() || isInteractiveControlActivation(event)) return
       const target = event.target
       if (target instanceof Element && target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], [role="alertdialog"]')) return
       const { shortcuts, smallStepSeconds, largeStepSeconds } = session.settings
       const action = shortcutActionFor(shortcuts, event.code)
       if (!action) return
+      if (event.shiftKey && !SHIFT_MODIFIER_ACTIONS.has(action)) return
       event.preventDefault()
+      const isAudioShortcut = action === 'toggleOfficialMute'
+        || action === 'toggleCommentaryMute'
+        || action === 'switchAudioSource'
+      if (isAudioShortcut && session.pipAudioOwner !== 'main') {
+        if (session.pipAudioOwner === 'pip' && !event.repeat) {
+          session.notice('info', '当前声音由增强画中画小窗控制')
+        }
+        return
+      }
       const step = nudgeStepFor(event.shiftKey, smallStepSeconds, largeStepSeconds)
       const seekStep = event.shiftKey ? SEEK_SHORTCUT_STEPS.shift : SEEK_SHORTCUT_STEPS.normal
       const seek = (seconds: number): void => {
@@ -270,6 +312,23 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
         case 'nudgeBack': nudge('late', step); break
         case 'nudgeForward': nudge('early', step); break
         case 'autoAlign': startAutoAlign(session); break
+        case 'toggleOfficialMute':
+          if (!event.repeat) {
+            session.toggleMute('official')
+            revealChrome()
+          }
+          break
+        case 'toggleCommentaryMute':
+          if (!event.repeat) {
+            session.toggleMute('commentary')
+            revealChrome()
+          }
+          break
+        case 'switchAudioSource':
+          if (!event.repeat && session.switchAudioRole() !== null) {
+            revealChrome()
+          }
+          break
         case 'toggleDanmaku': session.updateDanmakuSettings({ enabled: !session.settings.danmaku.enabled }); break
         case 'toggleSidebar': setChat(!session.settings.sidebarVisible); break
         case 'toggleFullscreen': fullscreen.toggle(); break
@@ -277,7 +336,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [embeddedLogin, fullscreen, nudge, session, setChat])
+  }, [fullscreen, nudge, overlayOpen, revealChrome, session, setChat])
 
   useEffect(() => {
     const ignoreFiles = (event: DragEvent): void => {
