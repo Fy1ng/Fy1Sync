@@ -123,8 +123,10 @@ describe('camera GPU ownership', () => {
     await pending[0]!.resolve()
     vi.mocked(CameraUpscaler.create).mockRejectedValueOnce(new Error('adapter unavailable'))
     act(() => pending[0]!.config.onFailure?.('device-lost'))
-    await waitFor(() => expect(screen.getByTestId('state')).toHaveAttribute('data-mode', '2d'))
-    expect(screen.getByTestId('state')).toHaveAttribute('data-reason', 'device-lost')
+    await waitFor(() => {
+      expect(screen.getByTestId('state')).toHaveAttribute('data-mode', '2d')
+      expect(screen.getByTestId('state')).toHaveAttribute('data-reason', 'device-lost')
+    })
     expect(pending[0]!.dispose).toHaveBeenCalledTimes(1)
     expect(view.container.querySelector('canvas')).toBeNull()
   })

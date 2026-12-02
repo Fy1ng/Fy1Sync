@@ -853,7 +853,8 @@ describe('BufferManager', () => {
     await until(() => f.current().state === 'ready')
     expect(f.current()).toMatchObject({ state: 'ready', hasVideo: false, audioOnly: true, completeSegments: 2 })
     // Mid-stream stall on audio-only stream under DEFAULT_MEDIA_NETWORK still reconnects.
-    await f.clock.advance(25_000)
+    // Stop at the stall deadline (10_000 ms) before the 1_000 ms reconnect timer can fire.
+    await f.clock.advance(10_000)
     await until(() => f.current().state === 'reconnecting')
     expect(f.states.some(state => state.state === 'stalled')).toBe(true)
   })
@@ -897,6 +898,7 @@ describe('BufferManager', () => {
       const routeRoles = (f.manager as unknown as { route: { roles: Map<string, { segments: Map<string, Uint8Array> }> } }).route.roles
       expect(routeRoles.get('official')?.segments.size ?? 0).toBe(0)
     } finally {
+      await f.manager.dispose()
       await rm(outside, { recursive: true, force: true })
     }
   })

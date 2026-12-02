@@ -353,11 +353,14 @@ describe('active buffer capability route', () => {
 
   it('re-verifies the directory chain after open() in readVerifiedFile and rejects swapped directories', async () => {
     const f = await fixture()
+    const resolvedDir = path.resolve(f.directory)
+    const canonicalDir = await realpath(f.directory)
     let dirLstatCalls = 0
     const swappedFs = {
       lstat: (async (...args: Parameters<typeof lstat>) => {
         const result = await lstat(...args)
-        if (path.resolve(String(args[0])) === path.resolve(f.directory)) {
+        const target = path.resolve(String(args[0]))
+        if (target === resolvedDir || target === canonicalDir) {
           dirLstatCalls += 1
           // First verifyDirectory (pre-open) succeeds; second verifyDirectory (post-open) sees a symlink swap!
           if (dirLstatCalls >= 2) {
