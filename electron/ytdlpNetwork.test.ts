@@ -113,6 +113,21 @@ describe('explicit yt-dlp and provider route ownership', () => {
       vi.useRealTimers()
     }
   })
+
+  it('cancels immediately when signal aborts while network.route() is still pending', async () => {
+    const h = harness()
+    const abort = new AbortController()
+    let releaseRoute!: () => void
+    const pending = h.runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false, {
+      route: () => new Promise<NetworkRoute>(resolve => { releaseRoute = () => resolve({ kind: 'direct' }) }),
+      signal: abort.signal,
+    })
+    await Promise.resolve()
+    abort.abort()
+    await expect(pending).rejects.toMatchObject({ code: 'cancelled' })
+    expect(h.launches).toHaveLength(0)
+    releaseRoute()
+  })
   it.each([
     ['DIRECT', { kind: 'direct' }, ''],
     ['HTTP', { kind: 'http', proxyUrl: 'http://fixture-user:fixture-password@127.0.0.1:3128' }, 'http://fixture-user:fixture-password@127.0.0.1:3128'],

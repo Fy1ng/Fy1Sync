@@ -1,7 +1,7 @@
 import { spawn, type SpawnOptions } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { constants, watch, type FSWatcher } from 'node:fs'
-import { lstat, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { watch, type FSWatcher } from 'node:fs'
+import { lstat, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Writable } from 'node:stream'
@@ -726,6 +726,7 @@ export class BufferManager {
     let stagedNextSequence = 0
     let stagedContainer: 'fmp4' | 'ts' | undefined
     const cachedBlobs = new Map<string, Uint8Array<ArrayBuffer>>()
+    const warmStart = Math.max(0, parsed.segments.length - 16)
 
     for (let index = 0; index < parsed.segments.length; index++) {
       const sourceSequence = parsed.sequence + index
@@ -743,14 +744,14 @@ export class BufferManager {
         throw error
       }
       if (sealed.isSymbolicLink() || !sealed.isFile() || sealed.size === 0) throw new Error('empty or missing sealed segment')
-      // Warm the hot-segment memory cache using O_NOFOLLOW + realpath/inode checks matching
-      // BufferRoute so local symlink swaps can never enter the in-memory cache.
-      if (!session.staged && sealed.size <= 16 * 1_048_576) {
-        const data = await readVerifiedBufferFile(this.sessionRoot, run.directory, segment.uri, 16 * 1_048_576)
+      // Warm the hot-segment memory cache through BufferRoute's verified reader (sequential canonical
+      // directory-chain checks before & after O_NOFOLLOW open, inode re-verification, and 16 MiB cap).
+      if (!session.staged && index >= warmStart && sealed.size <= 16 * 1_048_576) {
+        const data = await this.route.readVerifiedFile(run.directory, segment.uri, 16 * 1_048_576)
         if (data && this.current(session, run)) cachedBlobs.set(segment.uri, data)
       }
       if (!session.staged && segment.init && run.lastSequence < 0) {
-        const data = await readVerifiedBufferFile(this.sessionRoot, run.directory, segment.init, 16 * 1_048_576)
+        const data = await this.route.readVerifiedFile(run.directory, segment.init, 16 * 1_048_576)
         if (data && this.current(session, run)) cachedBlobs.set(segment.init, data)
       }
       const segmentContainer: 'fmp4' | 'ts' = segment.init || segment.uri.endsWith('.m4s') ? 'fmp4' : 'ts'
@@ -1240,67 +1241,6 @@ function hlsOutput(directory: string, runId: number, fmp4: boolean, dual: boolea
     '-f', 'hls', '-hls_time', '2', '-hls_list_size', String(RAW_MANIFEST_SEGMENTS), '-hls_flags', 'temp_file+program_date_time+omit_endlist',
     ...(fmp4 ? ['-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', `init_${runId}.mp4`] : []),
     '-hls_segment_filename', segmentFilename, path.posix.join(dir, `raw_${runId}.m3u8`)]
-}
-function sameFileIdentity(a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigint }): boolean {
-  return (a.ino === 0n && b.ino === 0n) || (a.dev === b.dev && a.ino === b.ino)
-}
-
-/** Verify sessionRoot/ancestor containment, non-symlink identity, and bounded size before caching a buffer file in RAM. */
-async function readVerifiedBufferFile(
-  sessionRoot: string,
-  directory: string,
-  filename: string,
-  maxBytes: number,
-): Promise<Uint8Array<ArrayBuffer> | null> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined
-  try {
-    const [rootInfo, realRoot] = await Promise.all([lstat(sessionRoot), realpath(sessionRoot)])
-    if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return null
-    const relDir = path.relative(sessionRoot, directory)
-    if (!relDir || relDir.startsWith('..') || path.isAbsolute(relDir)) return null
-    let current = realRoot
-    for (const part of relDir.split(path.sep)) {
-      const next = path.join(current, part)
-      const [partInfo, realNext] = await Promise.all([lstat(next), realpath(next)])
-      if (partInfo.isSymbolicLink() || !partInfo.isDirectory() || path.dirname(realNext) !== current) return null
-      current = realNext
-    }
-    const realDir = current
-    const candidate = path.join(realDir, filename)
-    if (path.dirname(candidate) !== realDir) return null
-    const [realFile, preInfo] = await Promise.all([realpath(candidate), lstat(candidate, { bigint: true })])
-    if (preInfo.isSymbolicLink() || !preInfo.isFile() || path.dirname(realFile) !== realDir) return null
-    const preSize = Number(preInfo.size)
-    if (!Number.isSafeInteger(preSize) || preSize <= 0 || preSize > maxBytes) return null
-    handle = await open(realFile, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
-    const [openedInfo, postReal] = await Promise.all([handle.stat({ bigint: true }), realpath(realFile)])
-    const postInfo = await lstat(postReal, { bigint: true })
-    if (
-      !openedInfo.isFile()
-      || postInfo.isSymbolicLink()
-      || !postInfo.isFile()
-      || path.dirname(postReal) !== realDir
-      || !sameFileIdentity(openedInfo, preInfo)
-      || !sameFileIdentity(openedInfo, postInfo)
-    ) {
-      return null
-    }
-    const size = Number(openedInfo.size)
-    if (!Number.isSafeInteger(size) || size <= 0 || size > maxBytes) return null
-    const bytes = new Uint8Array(new ArrayBuffer(size))
-    let offset = 0
-    while (offset < size) {
-      const { bytesRead } = await handle.read(bytes, offset, size - offset, offset)
-      if (!bytesRead) break
-      offset += bytesRead
-    }
-    if (offset === 0) return null
-    return offset === size ? bytes : bytes.slice(0, offset)
-  } catch {
-    return null
-  } finally {
-    await handle?.close().catch(() => {})
-  }
 }
 
 function duration(segments: HlsSegment[]): number { return Math.round(segments.reduce((total, segment) => total + segment.duration, 0) * 1_000_000) / 1_000_000 }

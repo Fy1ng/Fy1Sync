@@ -71,7 +71,7 @@ export class WindowWorkspace {
   private detachStart: Array<() => void> = []
   private detachPlayer: Array<() => void> = []
   private startOpening: Promise<ManagedWindowPort | null> | null = null
-  private playerOpening: Promise<ManagedWindowPort | null> | null = null
+  private playerOpening: { promise: Promise<ManagedWindowPort | null>; skippedEmpty: boolean } | null = null
   private playerCleanup: Promise<void> | null = null
   private playerReady = false
   private playerPresented = false
@@ -379,21 +379,40 @@ export class WindowWorkspace {
     if (this.disposed || this.quitting) return null
     if (this.playerOpening) {
       if (presentNow) this.playerPendingPresent = true
-      const win = await this.playerOpening
-      if (win && presentNow && !this.disposed && !this.quitting && !win.isDestroyed()) {
-        this.playerPresented = true
-        this.reveal(win, true)
-        this.lastFocused = 'player'
-        this.publishState()
+      const existing = this.playerOpening
+      const win = await existing.promise
+      if (win) {
+        if (presentNow && !this.disposed && !this.quitting && !win.isDestroyed()) {
+          this.playerPresented = true
+          this.reveal(win, true)
+          this.lastFocused = 'player'
+          this.publishState()
+        }
+        return win
       }
-      return win
+      if (!this.disposed && !this.quitting && existing.skippedEmpty && this.playerOpening !== existing
+        && (presentNow || (this.live(this.startWindow) && this.pending.size > 0))) {
+        return this.ensurePlayerWindow(presentNow)
+      }
+      return null
     }
     if (this.live(this.playerWindow)) return this.playerWindow
     this.playerPendingPresent = presentNow || this.options.mode === 'single'
+    const state: { promise: Promise<ManagedWindowPort | null>; skippedEmpty: boolean } = {
+      promise: Promise.resolve(null),
+      skippedEmpty: false,
+    }
     const opening = (async () => {
       await this.playerCleanup
       if (this.disposed || this.quitting) return null
-      if (this.options.mode === 'split' && !this.playerPendingPresent && (!this.live(this.startWindow) || this.pending.size === 0)) return null
+      if (this.options.mode === 'split' && !this.playerPendingPresent && (!this.live(this.startWindow) || this.pending.size === 0)) {
+        state.skippedEmpty = true
+        if (this.playerOpening === state) {
+          this.playerOpening = null
+          this.playerPendingPresent = false
+        }
+        return null
+      }
       const created = this.options.createPlayerWindow()
       this.allClosedReported = false
       this.playerWindow = created
@@ -441,12 +460,13 @@ export class WindowWorkspace {
       this.publishState()
       return created
     })().finally(() => {
-      if (this.playerOpening === opening) {
+      if (this.playerOpening === state) {
         this.playerOpening = null
         this.playerPendingPresent = false
       }
     })
-    this.playerOpening = opening
+    state.promise = opening
+    this.playerOpening = state
     return opening
   }
 

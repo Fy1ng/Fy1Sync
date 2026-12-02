@@ -314,7 +314,15 @@ export function PlaybackRecoveryPrompt(): React.ReactNode {
     const caughtUp = recovery.behindSeconds <= 0
     const behindRounded = Math.max(1, Math.round(recovery.behindSeconds))
     const text = caughtUp
-      ? '已同步到最新直播进度，但画面暂未匹配成功，请稍后重新对齐'
+      ? recovery.reason === 'buffer-limit'
+        ? '已同步到最新直播进度，但本地缓冲仍不足以完成对齐，请稍后重新对齐'
+        : recovery.reason === 'offset-out-of-range'
+          ? (recovery.gapSeconds !== null
+              ? `已同步到最新直播进度，但两路仍相差约 ${Math.round(recovery.gapSeconds)} 秒（超出 60 秒），请稍后重新对齐`
+              : '已同步到最新直播进度，但两路偏差仍超出 60 秒，请稍后重新对齐')
+          : recovery.reason === 'no-match'
+            ? '已同步到最新直播进度，但画面暂未匹配成功，请稍后重新对齐'
+            : '已同步到最新直播进度，但本次自动对齐未完成，请稍后重新对齐'
       : recovery.reason === 'offset-out-of-range'
         ? (recovery.gapSeconds !== null
             ? `两路相差约 ${Math.round(recovery.gapSeconds)} 秒，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`

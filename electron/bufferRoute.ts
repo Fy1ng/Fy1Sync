@@ -86,29 +86,95 @@ export class BufferRoute {
   deactivate(role: BufferRole): void { this.roles.delete(role) }
   clear(): void { this.roles.clear() }
 
-  private async verifyBase(active: ActiveRole): Promise<{ sessionRoot: string; directory: string } | null> {
+  /**
+   * Verify `sessionRoot` and every directory segment up to `directory` sequentially (non-symlink,
+   * canonical parent match, strict containment) so parallel lstat/realpath races cannot slip through.
+   */
+  async verifyDirectory(directory: string): Promise<{ sessionRoot: string; directory: string } | null> {
     const resolvedSession = path.resolve(this.sessionRoot)
-    const nested = active.directory !== active.roleDir
+    const resolvedDir = path.resolve(directory)
+    if (!inside(resolvedSession, resolvedDir)) return null
     try {
-      const [sessionInfo, sessionRoot, parent, roleInfo, roleDir, nestedInfo, nestedDir] = await Promise.all([
-        this.fsOps.lstat(resolvedSession), this.fsOps.realpath(resolvedSession), this.fsOps.realpath(path.dirname(resolvedSession)),
-        this.fsOps.lstat(active.roleDir), this.fsOps.realpath(active.roleDir),
-        ...(nested ? [this.fsOps.lstat(active.directory), this.fsOps.realpath(active.directory)] as const : []),
-      ])
-      // A system parent may have an alias (macOS /var), but the session, role and generation must be real directories.
-      if (!sessionInfo.isDirectory() || sessionInfo.isSymbolicLink()
-        || path.relative(path.join(parent, path.basename(resolvedSession)), sessionRoot) !== '') return null
-      if (!roleInfo.isDirectory() || roleInfo.isSymbolicLink()
-        || path.relative(path.join(sessionRoot, path.basename(active.roleDir)), roleDir) !== ''
-        || !inside(sessionRoot, roleDir)) return null
-      if (!nested) return { sessionRoot, directory: roleDir }
-      if (!nestedInfo || !nestedDir || !nestedInfo.isDirectory() || nestedInfo.isSymbolicLink()
-        || path.relative(path.join(roleDir, path.basename(active.directory)), nestedDir) !== ''
-        || !inside(roleDir, nestedDir)) return null
-      return { sessionRoot, directory: nestedDir }
+      const parentReal = await this.fsOps.realpath(path.dirname(resolvedSession))
+      const sessionInfo = await this.fsOps.lstat(resolvedSession)
+      if (!sessionInfo.isDirectory() || sessionInfo.isSymbolicLink()) return null
+      const sessionReal = await this.fsOps.realpath(resolvedSession)
+      if (path.relative(path.join(parentReal, path.basename(resolvedSession)), sessionReal) !== '') return null
+      const rel = path.relative(resolvedSession, resolvedDir)
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
+      let current = sessionReal
+      for (const part of rel.split(path.sep)) {
+        const next = path.join(current, part)
+        const partInfo = await this.fsOps.lstat(next)
+        if (!partInfo.isDirectory() || partInfo.isSymbolicLink()) return null
+        const realNext = await this.fsOps.realpath(next)
+        if (path.relative(path.join(current, part), realNext) !== '' || !inside(current, realNext)) return null
+        current = realNext
+      }
+      return { sessionRoot: sessionReal, directory: current }
     } catch {
       return null
     }
+  }
+
+  /**
+   * Read an immutable buffer file for RAM hot-cache warming with full pre-open and post-open
+   * directory-chain, symlink, O_NOFOLLOW, inode, and byte-limit verification matching `handle()`.
+   */
+  async readVerifiedFile(directory: string, filename: string, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | null> {
+    if (!FILE.test(filename) || filename === 'index.m3u8') return null
+    let handle: Awaited<ReturnType<typeof open>> | undefined
+    try {
+      const base = await this.verifyDirectory(directory)
+      if (!base) return null
+      const candidate = path.join(base.directory, filename)
+      if (!inside(base.directory, candidate) || path.relative(base.directory, path.dirname(candidate)) !== '') return null
+      const preInfo = await this.fsOps.lstat(candidate, { bigint: true })
+      if (preInfo.isSymbolicLink() || !preInfo.isFile()) return null
+      const preReal = await this.fsOps.realpath(candidate)
+      if (path.relative(base.directory, path.dirname(preReal)) !== '' || !inside(base.directory, preReal)) return null
+      const preSize = Number(preInfo.size)
+      if (!Number.isSafeInteger(preSize) || preSize <= 0 || preSize > maxBytes) return null
+      handle = await this.fsOps.open(preReal, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      const openedInfo = await handle.stat({ bigint: true })
+      const postBase = await this.verifyDirectory(directory)
+      const postInfo = await this.fsOps.lstat(preReal, { bigint: true })
+      const postReal = await this.fsOps.realpath(preReal)
+      const sameIdentity = (a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigint }) =>
+        (a.ino === 0n && b.ino === 0n) || (a.dev === b.dev && a.ino === b.ino)
+      if (
+        !postBase
+        || path.relative(base.directory, postBase.directory) !== ''
+        || !openedInfo.isFile()
+        || postInfo.isSymbolicLink()
+        || !postInfo.isFile()
+        || path.relative(postBase.directory, path.dirname(postReal)) !== ''
+        || !inside(postBase.directory, postReal)
+        || !sameIdentity(openedInfo, preInfo)
+        || !sameIdentity(openedInfo, postInfo)
+      ) {
+        return null
+      }
+      const size = Number(openedInfo.size)
+      if (!Number.isSafeInteger(size) || size <= 0 || size > maxBytes) return null
+      const bytes = new Uint8Array(new ArrayBuffer(size))
+      let offset = 0
+      while (offset < size) {
+        const { bytesRead } = await handle.read(bytes, offset, size - offset, offset)
+        if (!bytesRead) break
+        offset += bytesRead
+      }
+      if (offset <= 0 || offset > maxBytes) return null
+      return offset === size ? bytes : bytes.slice(0, offset)
+    } catch {
+      return null
+    } finally {
+      await handle?.close().catch(() => {})
+    }
+  }
+
+  private async verifyBase(active: ActiveRole): Promise<{ sessionRoot: string; directory: string } | null> {
+    return this.verifyDirectory(active.directory)
   }
 
   async handle(request: Request): Promise<Response> {

@@ -101,12 +101,20 @@ describe('playback recovery controls', () => {
     expect(sync).not.toHaveBeenCalled()
   })
 
-  it('shows a retry-align prompt when live sync already succeeded (behindSeconds === 0) but alignment missed', () => {
+  it('shows accurate caught-up retry copy for each post-sync failure reason when behindSeconds === 0', () => {
     snapshot.playbackRecovery = { kind: 'align-live-lag', reason: 'no-match', gapSeconds: null, behindSeconds: 0 }
     const retry = vi.spyOn(session, 'syncLiveAndAlign').mockResolvedValue({} as AutoSyncRunResult)
-    render(<PlaybackRecoveryPrompt />)
+    const { rerender } = render(<PlaybackRecoveryPrompt />)
     expect(screen.getByRole('status')).toHaveTextContent('已同步到最新直播进度，但画面暂未匹配成功，请稍后重新对齐')
     fireEvent.click(screen.getByRole('button', { name: '重新对齐' }))
     expect(retry).toHaveBeenCalledTimes(1)
+
+    snapshot = { ...snapshot, playbackRecovery: { kind: 'align-live-lag', reason: 'buffer-limit', gapSeconds: 45, behindSeconds: 0 } }
+    rerender(<PlaybackRecoveryPrompt />)
+    expect(screen.getByRole('status')).toHaveTextContent('已同步到最新直播进度，但本地缓冲仍不足以完成对齐，请稍后重新对齐')
+
+    snapshot = { ...snapshot, playbackRecovery: { kind: 'align-live-lag', reason: 'align-failed', gapSeconds: null, behindSeconds: 0 } }
+    rerender(<PlaybackRecoveryPrompt />)
+    expect(screen.getByRole('status')).toHaveTextContent('已同步到最新直播进度，但本次自动对齐未完成，请稍后重新对齐')
   })
 })

@@ -488,5 +488,38 @@ describe('WindowWorkspace dual-window lifecycle', () => {
     // Cancelling when no player is open and nothing is queued is a clean no-op without spawning a window.
     await expect(workspace.dispatchPlayerAction({ kind: 'cancel-load', role: 'official' })).resolves.toEqual({ ok: false })
     expect(players).toHaveLength(1)
+
+    // Regression: a new load arriving on the microtask right as cleanup finishes after an emptied queue
+    // must NOT inherit the old null playerOpening promise and get falsely cancelled.
+    const cleanupGate2 = deferred()
+    let nextId2 = 10
+    const players2: ReturnType<typeof mockWindow>[] = []
+    const ws2 = new WindowWorkspace({
+      mode: 'split',
+      present: true,
+      createStartWindow: () => mockWindow(nextId2++).port,
+      createPlayerWindow: () => {
+        const created = mockWindow(nextId2++)
+        players2.push(created)
+        return created.port
+      },
+      cleanupPlayback: async () => { await cleanupGate2.promise },
+      publish: () => {},
+      onAllPrimaryClosed: () => {},
+    })
+    await ws2.openInitial()
+    await ws2.openPlayerWindow()
+    players2[0]!.port.close()
+    const first = ws2.dispatchPlayerAction({ kind: 'load-input', role: 'official', input: 'https://live.bilibili.com/1' })
+    await ws2.dispatchPlayerAction({ kind: 'cancel-load', role: 'official' })
+    await expect(first).resolves.toEqual({ ok: false, cancelled: true })
+    cleanupGate2.resolve()
+    // Dispatch immediately on the same tick / microtask boundary as cleanup completion.
+    const second = ws2.dispatchPlayerAction({ kind: 'load-input', role: 'official', input: 'https://live.bilibili.com/2' })
+    await vi.waitFor(() => expect(players2).toHaveLength(2))
+    const queued = ws2.reportPlayerReady()
+    expect(queued).toHaveLength(1)
+    ws2.completePlayerCommand(queued[0]!.id, true)
+    await expect(second).resolves.toEqual({ ok: true })
   })
 })

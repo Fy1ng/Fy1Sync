@@ -682,14 +682,17 @@ describe('StartupGuard and transient cache self-healing', () => {
     boot1.beginBoot() // interrupted (leaves lastStage='booting', uncleanBoots=0)
     const boot2 = new StartupGuard(rootA, { appVersion: '0.7.3', now: () => 2_000 })
     expect(boot2.beginBoot()).toMatchObject({ disableHardwareAcceleration: false, state: { uncleanBoots: 1 } }) // also interrupted
+    boot2.recordGpuCrash() // gpuCrashCount = 1 before interruption
     const cliRun = new StartupGuard(rootA, { forceDisableGpu: true, appVersion: '0.7.3', now: () => 3_000 })
     expect(cliRun.beginBoot()).toMatchObject({
       disableHardwareAcceleration: true,
       disableReason: 'command-line',
-      state: { disableHardwareAcceleration: true, safeModeReason: 'unclean-boot' },
+      state: { disableHardwareAcceleration: true, safeModeReason: 'unclean-boot', uncleanBoots: 2, gpuCrashCount: 1 },
     })
+    // markHealthy / markCleanExit during --disable-gpu must NOT wipe prior crash evidence even when safe mode armed.
     cliRun.markHealthy()
     cliRun.markCleanExit()
+    expect(cliRun.snapshot()).toMatchObject({ disableHardwareAcceleration: true, uncleanBoots: 2, gpuCrashCount: 1, lastStage: 'clean-exit' })
     const normalAfter = new StartupGuard(rootA, { appVersion: '0.7.3', now: () => 4_000 })
     expect(normalAfter.beginBoot()).toMatchObject({ disableHardwareAcceleration: true, disableReason: 'unclean-boot' })
 
@@ -707,5 +710,13 @@ describe('StartupGuard and transient cache self-healing', () => {
     expect(b2.beginBoot()).toMatchObject({ disableHardwareAcceleration: false, state: { uncleanBoots: 1 } }) // interrupted normal boot #2
     const b3 = new StartupGuard(rootB, { appVersion: '0.7.3', now: () => 4_000 })
     expect(b3.beginBoot()).toMatchObject({ disableHardwareAcceleration: true, selfHealed: true, disableReason: 'unclean-boot' })
+
+    // Case C: --enable-hardware-acceleration + --disable-gpu together leaves clean-exit, not a false interrupted boot.
+    const rootC = makeTempRoot()
+    const bothFlags = new StartupGuard(rootC, { forceHardwareAcceleration: true, forceDisableGpu: true, appVersion: '0.7.3', now: () => 1_000 })
+    expect(bothFlags.beginBoot()).toMatchObject({ disableHardwareAcceleration: true, disableReason: 'command-line', state: { lastStage: 'clean-exit' } })
+    bothFlags.markCleanExit()
+    const nextNormal = new StartupGuard(rootC, { appVersion: '0.7.3', now: () => 2_000 })
+    expect(nextNormal.beginBoot()).toMatchObject({ disableHardwareAcceleration: false, state: { uncleanBoots: 0 } })
   })
 })

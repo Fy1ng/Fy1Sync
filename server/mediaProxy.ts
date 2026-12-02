@@ -59,6 +59,7 @@ export class MediaRegistry {
   private readonly prefetched = new Map<string, PrefetchEntry>()
   private readonly prefetchedSeen = new Set<string>()
   private prefetchedBytes = 0
+  private prefetchedInflightBytes = 0
   private prefetchedInflight = 0
   private closed = false
   constructor(private readonly deps: MediaDeps) {
@@ -477,14 +478,22 @@ export class MediaRegistry {
     this.prefetchedBytes = Math.max(0, this.prefetchedBytes - entry.bytes)
     entry.controller.abort()
   }
+  private evictCompletedPrefetch(targetBytes: number): void {
+    const budget = Math.max(0, targetBytes)
+    while (this.prefetchedBytes > budget) {
+      let oldestCompleted: string | undefined
+      for (const [id, entry] of this.prefetched) {
+        if (entry.bytes > 0) { oldestCompleted = id; break }
+      }
+      if (!oldestCompleted) break
+      this.dropPrefetch(oldestCompleted)
+    }
+  }
   private prunePrefetch(now: number): void {
     for (const [id, entry] of this.prefetched) {
       if (entry.expires <= now) this.dropPrefetch(id)
     }
-    while (this.prefetchedBytes > PREFETCH_MAX_TOTAL_BYTES && this.prefetched.size > 0) {
-      const oldest = this.prefetched.keys().next().value!
-      this.dropPrefetch(oldest)
-    }
+    this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes)
   }
   private async consumePrefetch(id: string, signal: AbortSignal): Promise<PrefetchedPayload | null> {
     this.prunePrefetch(this.now())
@@ -518,7 +527,8 @@ export class MediaRegistry {
     this.prunePrefetch(now)
     const candidates = ids.slice(-PREFETCH_SEGMENT_COUNT)
     for (const id of candidates) {
-      if (this.prefetchedInflight >= PREFETCH_MAX_INFLIGHT || this.prefetchedBytes >= PREFETCH_MAX_TOTAL_BYTES) break
+      if (this.prefetchedInflight >= PREFETCH_MAX_INFLIGHT
+        || this.prefetchedBytes + this.prefetchedInflightBytes >= PREFETCH_MAX_TOTAL_BYTES) break
       if (this.prefetchedSeen.has(id) || this.prefetched.has(id)) continue
       const resource = this.resources.get(id)
       if (!resource || resource.network?.signal?.aborted) continue
@@ -542,6 +552,7 @@ export class MediaRegistry {
       this.prefetchedInflight += 1
       entry.promise = (async (): Promise<PrefetchedPayload | null> => {
         let upstream: Response | undefined
+        let inflightHeld = 0
         try {
           const headers: Record<string, string> = { 'user-agent': 'StreamSyncer/0.1 (+desktop)', 'accept-encoding': 'identity' }
           const host = new URL(resource.url).hostname
@@ -578,7 +589,17 @@ export class MediaRegistry {
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
           }
-          const bytes = await readBounded(sniffed.body, PREFETCH_MAX_SEGMENT_BYTES)
+          const bytes = await readBounded(sniffed.body, PREFETCH_MAX_SEGMENT_BYTES, chunkBytes => {
+            inflightHeld += chunkBytes
+            this.prefetchedInflightBytes += chunkBytes
+            if (this.prefetchedBytes + this.prefetchedInflightBytes > PREFETCH_MAX_TOTAL_BYTES) {
+              this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes)
+              if (this.prefetchedBytes + this.prefetchedInflightBytes > PREFETCH_MAX_TOTAL_BYTES) {
+                controller.abort()
+                throw new RangeError('prefetch memory budget exceeded')
+              }
+            }
+          })
           if (controller.signal.aborted || this.closed) {
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
@@ -589,6 +610,8 @@ export class MediaRegistry {
             if (value !== null) outgoing.set(name, value)
           }
           outgoing.set('content-length', String(bytes.byteLength))
+          this.prefetchedInflightBytes = Math.max(0, this.prefetchedInflightBytes - inflightHeld)
+          inflightHeld = 0
           if (this.prefetched.get(id) === entry) {
             entry.bytes = bytes.byteLength
             this.prefetchedBytes += bytes.byteLength
@@ -600,6 +623,9 @@ export class MediaRegistry {
           if (this.prefetched.get(id) === entry) this.dropPrefetch(id)
           return null
         } finally {
+          if (inflightHeld > 0) {
+            this.prefetchedInflightBytes = Math.max(0, this.prefetchedInflightBytes - inflightHeld)
+          }
           this.prefetchedInflight = Math.max(0, this.prefetchedInflight - 1)
           cleanupPrefetch()
         }
@@ -664,7 +690,11 @@ async function sniffPlaylist(body: ReadableStream<Uint8Array>): Promise<{ playli
   }) }
 }
 
-async function readBounded(body: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array<ArrayBuffer>> {
+async function readBounded(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  onChunk?: (byteLength: number) => void,
+): Promise<Uint8Array<ArrayBuffer>> {
   const reader = body.getReader()
   const chunks: Uint8Array[] = []
   let total = 0
@@ -674,6 +704,7 @@ async function readBounded(body: ReadableStream<Uint8Array>, limit: number): Pro
       if (next.done) break
       total += next.value.byteLength
       if (total > limit) throw new RangeError('playlist limit')
+      onChunk?.(next.value.byteLength)
       chunks.push(next.value)
     }
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }

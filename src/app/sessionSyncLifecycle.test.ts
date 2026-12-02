@@ -787,54 +787,93 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
     expect(session.flush().playbackRecovery?.kind).toBe('align-live-lag')
   })
 
-  it('deducts paused partial live seek progress even when wall-clock live seal advances', async () => {
+  it('deducts partial live seek progress on segmented buffers both when paused and when playing against a fixed tail', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-01T12:00:00.000Z'))
-    await liveHarness({
-      official: { start: 100, end: 200, current: 197 },
-      commentary: { start: 50, end: 160, current: 157 },
-      measureFrames: async request => okEstimate(0, request.appliedOffsetSeconds),
-    })
+    const bufferSource = {
+      kind: 'progressive' as const,
+      url: 'app://app/buffer/session-1/official/gen-1/index.m3u8',
+      label: '本地缓冲测试',
+      input: 'https://live.example/official',
+      loop: false,
+      viaProxy: false,
+    }
+    session = new Session({ measureFrames: async request => okEstimate(0, request.appliedOffsetSeconds) })
+    await session.loadSource('official', bufferSource)
+    await session.loadSource('commentary', source)
+    primeMediaElement(session.engine.element('official'), { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 195.5 })
+    primeMediaElement(session.engine.element('commentary'), { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
     await session.seekPlayback('official', -10)
     expect(session.flush().appliedRewind.official).toBe(10)
 
-    // Pause both streams so neither playhead advances naturally during the failed seek.
-    await session.setPlaying(false)
+    // Case 1 (playing, held paused during seek): buffer tail stays fixed at 200 while seek fails after moving +0.8 s.
     const official = session.engine.element('official')
-    expect(official.paused).toBe(true)
-
     vi.spyOn(session.engine, 'seek').mockImplementationOnce(async () => {
-      // Wall clock advances +2 s while the sealed buffer tail stays at 200, and the paused seek moves +1.5 s (187 -> 188.5).
-      vi.advanceTimersByTime(2_000)
-      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 188.5 })
+      vi.advanceTimersByTime(1_000)
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 186.3 })
       return false
     })
-
     expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(false)
-    expect(session.flush().appliedRewind.official).toBeCloseTo(8.5, 2)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(9.2, 2)
+
+    // Case 2 (paused): wall clock advances +2 s while sealed tail stays fixed and paused partial seek moves +1.5 s.
+    await session.setPlaying(false)
+    expect(official.paused).toBe(true)
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(2_000)
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 187.8 })
+      return false
+    })
+    expect(await session.syncPlaybackToLive('official', { immediate: true, independent: true })).toBe(false)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(7.7, 2)
   })
 
-  it('preserves a retryable playbackRecovery prompt when post-live-sync alignment temporarily fails with no-match', async () => {
-    const measureFrames = vi.fn(async (): Promise<FrameMeasurement> => ({
-      samples: { official: 120, commentary: 120 },
-      reason: 'no-match',
-      message: '未找到相同画面，请确认两路是同一局同视角比赛（差值不超过 60 秒）',
-    }))
+  it('preserves a retryable playbackRecovery prompt with the actual post-sync failure reason', async () => {
+    let call = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      call += 1
+      if (call === 1) {
+        return {
+          samples: { official: 120, commentary: 120 },
+          reason: 'no-match',
+          message: '未找到相同画面，请确认两路是同一局同视角比赛（差值不超过 60 秒）',
+        }
+      }
+      if (call === 2) {
+        return {
+          samples: { official: 120, commentary: 120 },
+          reason: 'no-match',
+          message: '未找到相同画面，请确认两路是同一局同视角比赛（差值不超过 60 秒）',
+        }
+      }
+      // Call 3: after live sync, frame match succeeds with 55 s offset that exceeds official's 10 s buffer -> buffer-limit!
+      return okEstimate(55, request.appliedOffsetSeconds)
+    })
     await liveHarness({
-      official: { start: 100, end: 200, current: 170 },
+      official: { start: 190, end: 200, current: 170 },
       commentary: { start: 50, end: 160, current: 157 },
       measureFrames,
     })
     await session.syncNow()
     expect(session.flush().playbackRecovery).toMatchObject({ kind: 'align-live-lag', reason: 'no-match' })
 
-    // Live sync succeeds, then post-live-sync executeSync still returns no-match (differential lag is now 0).
+    // First retry still returns no-match -> keeps reason: 'no-match' with behindSeconds: 0.
     const retried = await session.syncLiveAndAlign()
     expect(retried.failure?.kind).toBe('frame-match')
     expect(session.flush().playbackRecovery).toEqual({
       kind: 'align-live-lag',
       reason: 'no-match',
       gapSeconds: null,
+      behindSeconds: 0,
+    })
+
+    // Second retry hits buffer-limit -> updates reason to 'buffer-limit' instead of misreporting frame-match failure.
+    const limited = await session.syncLiveAndAlign()
+    expect(limited.failure?.kind).toBe('buffer-limit')
+    expect(session.flush().playbackRecovery).toMatchObject({
+      kind: 'align-live-lag',
+      reason: 'buffer-limit',
       behindSeconds: 0,
     })
   })

@@ -282,10 +282,14 @@ export class YtDlpRunner {
     if (context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
     context.emit({ stage: 'route', status: 'started' })
     let route: Awaited<ReturnType<NetworkContext['route']>>
-    try { route = await network.route(url) }
+    try { route = await raceAbort(network.route(url), context.signal) }
     catch (error) {
-      context.emit({ stage: 'route', status: 'failed', route: 'unknown', routeReason: 'proxy-resolution-failed',
-        code: fixedCode(classifyNetworkFailure(error, 'proxy').code, 'proxy-failed') })
+      if (this.disposed || context.signal?.aborted || errorCode(error, 'proxy-failed') === 'cancelled') {
+        context.emit({ stage: 'route', status: 'cancelled', code: 'cancelled' })
+      } else {
+        context.emit({ stage: 'route', status: 'failed', route: 'unknown', routeReason: 'proxy-resolution-failed',
+          code: fixedCode(classifyNetworkFailure(error, 'proxy').code, 'proxy-failed') })
+      }
       throw error
     }
     const candidates = routeCandidates(route)
@@ -751,4 +755,23 @@ export function mergeAdaptiveFormats(hlsInfo: unknown, adaptiveInfo: unknown): u
     ids.has(String(format.format_id)) || format.url === audioUrl)
   const extraIds = new Set(extra.map(format => String(format.format_id)))
   return { ...hls, formats: [...baseFormats.filter(format => !extraIds.has(String(format.format_id))), ...extra] }
+}
+
+async function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    void promise.catch(() => {})
+    throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
+  }
+  return await new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void promise.catch(() => {})
+      reject(Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' }))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
 }

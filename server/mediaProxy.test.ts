@@ -620,4 +620,56 @@ describe('media fetch and HLS', () => {
       await f.registry.dispose()
     }
   })
+
+  it('enforces the combined 64 MiB memory budget across completed and in-flight prefetches', async () => {
+    const chunk16MiB = new Uint8Array(16 * 1_048_576)
+    const chunk8MiB = new Uint8Array(8 * 1_048_576)
+    let holdFourth!: () => void
+    const fourthReady = new Promise<void>(resolve => { holdFourth = resolve })
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input)
+      if (url.endsWith('p1.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nc1.ts\n#EXTINF:2,\nc2.ts\n#EXTINF:2,\nc3.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('p2.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\ni1.ts\n#EXTINF:2,\ni2.ts\n#EXTINF:2,\ni3.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.includes('/c')) {
+        return new Response(chunk16MiB, { headers: { 'content-type': 'video/mp2t' } })
+      }
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(chunk8MiB)
+          controller.enqueue(chunk8MiB)
+          await fourthReady
+          controller.close()
+        },
+      }), { headers: { 'content-type': 'video/mp2t' } })
+    }) as unknown as typeof fetch
+
+    const f = fixture(PLAYLIST, { fetchImpl: upstream, publicOrigin: 'http://127.0.0.1:4321' })
+    try {
+      const p1 = f.registry.register('https://video-weaver.ttvnw.net/live/p1.m3u8')
+      const p2 = f.registry.register('https://video-weaver.ttvnw.net/live/p2.m3u8')
+      await (await f.registry.handle(request(p1.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const state = f.registry as unknown as { prefetchedBytes: number; prefetchedInflightBytes: number }
+      await vi.waitFor(() => expect(state.prefetchedBytes).toBe(48 * 1_048_576))
+
+      // Trigger 3 more 16 MiB streaming prefetches while 48 MiB is already cached:
+      // combined cached + in-flight bytes must stay bounded at <= 64 MiB.
+      await (await f.registry.handle(request(p2.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      await vi.waitFor(() => expect(state.prefetchedInflightBytes).toBeGreaterThan(0))
+      expect(state.prefetchedBytes + state.prefetchedInflightBytes).toBeLessThanOrEqual(64 * 1_048_576)
+      holdFourth()
+      await vi.waitFor(() => expect(state.prefetchedInflightBytes).toBe(0))
+      expect(state.prefetchedBytes).toBeLessThanOrEqual(64 * 1_048_576)
+    } finally {
+      holdFourth()
+      await f.registry.dispose()
+    }
+  })
 })

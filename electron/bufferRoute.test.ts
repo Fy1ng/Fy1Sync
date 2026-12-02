@@ -350,4 +350,34 @@ describe('active buffer capability route', () => {
     expect(await ranged.text()).toBe('#EXTM3U')
     expect((await f.route.handle(new Request(f.url, { headers: { range: 'bytes=999-' } }))).status).toBe(416)
   })
+
+  it('re-verifies the directory chain after open() in readVerifiedFile and rejects swapped directories', async () => {
+    const f = await fixture()
+    let dirLstatCalls = 0
+    const swappedFs = {
+      lstat: (async (...args: Parameters<typeof lstat>) => {
+        const result = await lstat(...args)
+        if (path.resolve(String(args[0])) === path.resolve(f.directory)) {
+          dirLstatCalls += 1
+          // First verifyDirectory (pre-open) succeeds; second verifyDirectory (post-open) sees a symlink swap!
+          if (dirLstatCalls >= 2) {
+            return Object.assign(Object.create(Object.getPrototypeOf(result)), result, {
+              isSymbolicLink: () => true,
+            })
+          }
+        }
+        return result
+      }) as typeof lstat,
+      open,
+      realpath,
+    }
+    const swappedRoute = new BufferRoute('session-1', f.sessionRoot, swappedFs)
+    const bytes = await swappedRoute.readVerifiedFile(f.directory, 'segment_0_000000000.ts', 16 * 1_048_576)
+    expect(bytes).toBeNull()
+    expect(dirLstatCalls).toBe(2)
+
+    // Normal verified read succeeds and returns exact bytes.
+    const valid = await f.route.readVerifiedFile(f.directory, 'segment_0_000000000.ts', 16 * 1_048_576)
+    expect(valid && new TextDecoder().decode(valid)).toBe('0123456789')
+  })
 })

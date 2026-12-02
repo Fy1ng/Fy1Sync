@@ -443,7 +443,7 @@ export class StartupGuard {
         gpuCrashCount: 0,
         rendererCrashCount: 0,
         disableHardwareAcceleration: false,
-        lastStage: 'booting',
+        lastStage: effectiveDisabled ? 'clean-exit' : 'booting',
         updatedAt: timestamp,
       }
       writeState(this.root, this.file, this.state)
@@ -526,7 +526,7 @@ export class StartupGuard {
         disableHardwareAcceleration: true,
         safeModeReason,
         ...(disabledAppVersion ? { disabledAppVersion } : {}),
-        lastStage: 'booting',
+        lastStage: this.options.forceDisableGpu ? 'clean-exit' : 'booting',
         updatedAt: timestamp,
       }
       writeState(this.root, this.file, this.state)
@@ -598,7 +598,7 @@ export class StartupGuard {
         disableHardwareAcceleration: true,
         safeModeReason,
         ...(disabledAppVersion ? { disabledAppVersion } : {}),
-        lastStage: 'booting',
+        lastStage: this.options.forceDisableGpu ? 'clean-exit' : 'booting',
         updatedAt: timestamp,
       }
       writeState(this.root, this.file, this.state)
@@ -765,8 +765,8 @@ export class StartupGuard {
   markHealthy(): StartupState {
     // Never mark a boot healthy or erase counters after a GPU/renderer crash occurred during this boot.
     if (this.crashedThisBoot) return this.snapshot()
-    // A temporary --disable-gpu launch never verified GPU health; preserve prior normal-boot crash evidence.
-    if (this.options.forceDisableGpu && !this.state.disableHardwareAcceleration) return this.snapshot()
+    // A --disable-gpu launch never verified GPU health; preserve prior normal-boot crash evidence.
+    if (this.options.forceDisableGpu) return this.snapshot()
     const probeSucceeded = this.bootProbing && !this.bootDisabled && !this.state.disableHardwareAcceleration
     if (probeSucceeded) this.bootProbing = false
     const preservedProbe = !this.state.disableHardwareAcceleration && !probeSucceeded
@@ -789,7 +789,12 @@ export class StartupGuard {
   }
 
   markCleanExit(): StartupState {
-    if (this.options.forceDisableGpu && !this.state.disableHardwareAcceleration) return this.snapshot()
+    if (this.options.forceDisableGpu) {
+      if (this.state.lastStage !== 'booting' && this.state.lastStage !== 'window-created') return this.snapshot()
+      this.state = { ...this.state, lastStage: 'clean-exit', updatedAt: this.now() }
+      writeState(this.root, this.file, this.state)
+      return this.snapshot()
+    }
     this.state = {
       ...this.state,
       uncleanBoots: 0,
