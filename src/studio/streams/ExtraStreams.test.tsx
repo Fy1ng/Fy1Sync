@@ -826,6 +826,105 @@ describe('extra stream windows', () => {
     }
   })
 
+  it('prevents a late-settling cancelled auto HEVC recovery finally block from clearing a newer recovery loop active flags', async () => {
+    vi.useFakeTimers()
+    try {
+      const qualities = [
+        { id: '10000', label: '原画', videoCodec: 'hevc' as const },
+        { id: '400', label: '蓝光' },
+        { id: '250', label: '超清' },
+      ]
+      const gen1 = view(ID, {
+        bufferGeneration: 1,
+        switching: false,
+        stream: {
+          platform: 'bilibili',
+          url: `/media/${ID}-10000-g1.m3u8`,
+          kind: 'hls',
+          label: '哔哩哔哩 6',
+          channel: '6',
+          requiresProxy: false,
+          qualities,
+          quality: '10000',
+          videoCodec: 'hevc',
+          bufferGeneration: 1,
+        },
+      })
+      const gen2 = view(ID, {
+        bufferGeneration: 2,
+        switching: false,
+        stream: {
+          ...gen1.stream!,
+          url: `/media/${ID}-10000-g2.m3u8`,
+          bufferGeneration: 2,
+        },
+      })
+      sessions = [gen1]
+      const requested: string[] = []
+      let resolveOldA!: (v: unknown) => void
+      let resolveNewB400!: (v: unknown) => void
+      let callIdx = 0
+      invoke.mockImplementation(async (method: string, args: unknown) => {
+        if (method === 'getStreamSessions') return { ok: true, value: snapshot() }
+        if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null } }
+        if (method === 'switchStreamSessionQuality') {
+          const quality = (args as { quality: string }).quality
+          requested.push(quality)
+          callIdx += 1
+          if (callIdx === 1) {
+            return new Promise(resolve => { resolveOldA = resolve })
+          }
+          if (callIdx === 2) {
+            return new Promise(resolve => { resolveNewB400 = resolve })
+          }
+          const recovered = view(ID, {
+            bufferGeneration: 3,
+            phase: 'ready',
+            switching: false,
+            error: null,
+            stream: { ...gen2.stream!, url: `/media/${ID}-250.m3u8`, quality: '250', videoCodec: undefined, bufferGeneration: 3 },
+          })
+          sessions = [recovered]
+          push(snapshot())
+          return { ok: true, value: recovered }
+        }
+        return { ok: false, code: 'unexpected', message: method }
+      })
+
+      renderStreams()
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      const video = fakes.created[0]!.video
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+      // Gen 1 times out and starts hanging recovery A (call #1).
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_500) })
+      expect(requested).toEqual(['400'])
+
+      // New HEVC stream gen 2 replaces gen 1 while A is still pending; gen 2 times out and starts recovery B (call #2).
+      sessions = [gen2]
+      push(snapshot())
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_500) })
+      expect(requested).toEqual(['400', '400'])
+
+      // Now old cancelled A settles LATE (running A's finally block) -> MUST NOT clear B's autoSwitchingRef!
+      await act(async () => {
+        resolveOldA({ ok: false, code: 'stream-cancelled', message: 'cancelled' })
+        await Promise.resolve()
+      })
+      // Dying old buffer pushes phase='failed' on B while B's 400 is still pending -> B MUST survive and continue to 250!
+      sessions = [{ ...gen2, phase: 'failed', switching: true, error: '旧缓冲断开' }]
+      push(snapshot())
+      await act(async () => {
+        resolveNewB400({ ok: true, value: { ...gen2, phase: 'failed', switching: false, error: '蓝光不可用' } })
+        await vi.advanceTimersByTimeAsync(50)
+      })
+
+      expect(requested).toEqual(['400', '400', '250'])
+      expect(screen.getByText(/已自动切换为 超清/)).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('re-triggers HEVC first-frame verification when a manual quality switch fails and preserves the exact same unverified HEVC stream', async () => {
     vi.useFakeTimers()
     try {

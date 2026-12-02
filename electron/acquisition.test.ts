@@ -2275,6 +2275,143 @@ describe('domestic acquisition credential boundaries', () => {
     }
   })
 
+  it('intercepts bounce-back to previously failed Bilibili quality 250 during 150 pre-first-segment reconnect and downgrades to 80', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-bili-bounceback-'))
+    let qn150Calls = 0
+    const spawnedUrls: string[] = []
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const inputUrl = args[args.indexOf('-i') + 1]!
+      spawnedUrls.push(inputUrl)
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4540 + spawnedUrls.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        if (inputUrl.includes('/250.flv')) {
+          child.stderr.write('Unknown decoder / could not find codec parameters\n')
+          child.emit('close', 1)
+          return
+        }
+        if (inputUrl.includes('/150.m3u8')) {
+          child.emit('close', 1)
+          return
+        }
+        const segment = `segment_${run}_000000000.ts`
+        await writeFile(path.join(directory, segment), 'video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 3, deleteGraceMs: 0,
+    })
+    const gQnDesc = [{ qn: 250, desc: '超清' }, { qn: 150, desc: '高清' }, { qn: 80, desc: '流畅' }]
+    const h = harness({
+      buffer: manager,
+      fetchImpl: async (input: string | URL | Request) => {
+        const qn = new URL(String(input)).searchParams.get('qn') ?? ''
+        if (qn === '250') {
+          return Response.json({
+            code: 0,
+            data: { live_status: 1, playurl_info: { playurl: { g_qn_desc: gQnDesc, stream: [{ protocol_name: 'http_stream', format: [{ format_name: 'flv', codec: [{ codec_name: 'hevc', current_qn: 250, accept_qn: [80, 150, 250], base_url: '/250.flv', url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }] } } },
+          })
+        }
+        if (qn === '150') {
+          qn150Calls += 1
+          if (qn150Calls === 1) {
+            return Response.json({
+              code: 0,
+              data: { live_status: 1, playurl_info: { playurl: { g_qn_desc: gQnDesc, stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'ts', codec: [{ codec_name: 'avc', current_qn: 150, accept_qn: [80, 150, 250], base_url: '/150.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }] } } },
+            })
+          }
+          // Pre-segment reconnect for 150 bounces back to previously failed quality 250!
+          return Response.json({
+            code: 0,
+            data: { live_status: 1, playurl_info: { playurl: { g_qn_desc: gQnDesc, stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'ts', codec: [{ codec_name: 'avc', current_qn: 250, accept_qn: [80, 150, 250], base_url: '/250-bounce.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }] } } },
+          })
+        }
+        return Response.json({
+          code: 0,
+          data: { live_status: 1, playurl_info: { playurl: { g_qn_desc: gQnDesc, stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'ts', codec: [{ codec_name: 'avc', current_qn: 80, accept_qn: [80, 150, 250], base_url: '/80.m3u8', url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }] } } },
+        })
+      },
+    })
+    try {
+      const res = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(res).toMatchObject({ ok: true, stream: { quality: '80' } })
+      expect(spawnedUrls.some(url => url.includes('/250-bounce.m3u8'))).toBe(false)
+      expect(spawnedUrls.some(url => url.includes('/80.m3u8'))).toBe(true)
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not install stopped B into activeSlots when a synchronous commit() snapshot observer re-entrantly calls stop()', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-reentrant-commit-stop-'))
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4560, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        const segment = `segment_${run}_000000000.ts`
+        await writeFile(path.join(directory, segment), 'video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 1, deleteGraceMs: 0,
+    })
+    const fetchImpl = async (input: string | URL | Request) => {
+      const qn = Number(new URL(String(input)).searchParams.get('qn') ?? '250')
+      return Response.json({
+        code: 0,
+        data: {
+          live_status: 1,
+          playurl_info: { playurl: { g_qn_desc: [{ qn: 400, desc: '蓝光' }, { qn: 250, desc: '超清' }], stream: [{ protocol_name: 'http_hls', format: [{ format_name: 'ts', codec: [{ codec_name: 'avc', current_qn: qn, accept_qn: [250, 400], base_url: `/q-${qn}.m3u8`, url_info: [{ host: 'https://cdn.bilivideo.com' }] }] }] }] } },
+        },
+      })
+    }
+    const h = harness({ fetchImpl, buffer: manager })
+    let reentrantStopPromise: Promise<void> | undefined
+    let armed = false
+    const unsubSnap = manager.subscribeSnapshots((role, snap) => {
+      if (armed && role === 'official' && snap) {
+        armed = false
+        // Synchronously re-enter stop() right inside staged.commit()'s notifySnapshot callback!
+        reentrantStopPromise = h.acquisition.stop('official')
+      }
+    })
+    try {
+      const a = await h.acquisition.resolve('123456', 'bilibili', 'official', '250')
+      expect(a).toMatchObject({ ok: true, stream: { quality: '250' } })
+      armed = true
+      const b = await h.acquisition.switchQuality('official', '400')
+      await reentrantStopPromise
+      expect(b.ok).toBe(false)
+      expect(h.acquisition.describe('official')).toBeNull()
+      expect(manager.snapshot('official')).toBeNull()
+    } finally {
+      unsubSnap()
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   it.each(['bilibili', 'huya'] as const)('uses anonymous %s metadata when logout invalidates the cookie read', async platform => {
     const requests: Array<string | null> = []
     const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {

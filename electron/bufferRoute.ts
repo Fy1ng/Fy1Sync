@@ -78,39 +78,56 @@ export class BufferRoute {
     if (!inside(active.directory, candidate)) return new Response(null, { status: 403 })
     let handle: Awaited<ReturnType<typeof open>> | undefined
     try {
-      const base = await this.verifyBase(active)
-      if (!base) return new Response(null, { status: 403 })
-      const target = path.join(base.directory, filePart)
-      if (!inside(base.directory, target)) return new Response(null, { status: 403 })
-      const [filename, preInfo] = await Promise.all([this.fsOps.realpath(target), this.fsOps.lstat(target, { bigint: true })])
-      if (preInfo.isSymbolicLink() || !preInfo.isFile()
-        || path.relative(base.directory, path.dirname(filename)) !== ''
-        || !inside(base.directory, filename)) return new Response(null, { status: 403 })
-      if (this.roles.get(role) !== active) return new Response(null, { status: 404 })
-      handle = await this.fsOps.open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
-      const [info, postBase, postReal] = await Promise.all([
-        handle.stat({ bigint: true }),
-        this.verifyBase(active),
-        this.fsOps.realpath(filename),
-      ])
-      const postInfo = await this.fsOps.lstat(postReal, { bigint: true })
-      const sameFileIdentity = (a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigint }) =>
-        (a.ino === 0n && b.ino === 0n) || (a.dev === b.dev && a.ino === b.ino)
-      // index.m3u8 is atomically replaced via rename() by BufferManager: an in-flight read opened
-      // right before or right after rename() legitimately matches preInfo or postInfo respectively,
-      // while immutable media/init segments must match both pre-open and post-open identities.
-      const identityOk = filePart === 'index.m3u8'
-        ? sameFileIdentity(info, preInfo) || sameFileIdentity(info, postInfo)
-        : sameFileIdentity(info, preInfo) && sameFileIdentity(info, postInfo)
-      if (!postBase || path.relative(base.directory, postBase.directory) !== ''
-        || postInfo.isSymbolicLink() || !postInfo.isFile()
-        || path.relative(postBase.directory, path.dirname(postReal)) !== ''
-        || !inside(postBase.directory, postReal)
-        || !identityOk) {
+      const maxAttempts = filePart === 'index.m3u8' ? 2 : 1
+      let info!: Awaited<ReturnType<Awaited<ReturnType<typeof open>>['stat']>>
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const base = await this.verifyBase(active)
+        if (!base) return new Response(null, { status: 403 })
+        const target = path.join(base.directory, filePart)
+        if (!inside(base.directory, target)) return new Response(null, { status: 403 })
+        const [filename, preInfo] = await Promise.all([this.fsOps.realpath(target), this.fsOps.lstat(target, { bigint: true })])
+        if (preInfo.isSymbolicLink() || !preInfo.isFile()
+          || path.relative(base.directory, path.dirname(filename)) !== ''
+          || !inside(base.directory, filename)) return new Response(null, { status: 403 })
+        if (this.roles.get(role) !== active) return new Response(null, { status: 404 })
+        handle = await this.fsOps.open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+        const [openedInfo, postBase, postReal] = await Promise.all([
+          handle.stat({ bigint: true }),
+          this.verifyBase(active),
+          this.fsOps.realpath(filename),
+        ])
+        const postInfo = await this.fsOps.lstat(postReal, { bigint: true })
+        const pathSafe = Boolean(
+          postBase
+          && path.relative(base.directory, postBase.directory) === ''
+          && !postInfo.isSymbolicLink()
+          && postInfo.isFile()
+          && path.relative(postBase.directory, path.dirname(postReal)) === ''
+          && inside(postBase.directory, postReal),
+        )
+        if (!pathSafe) {
+          await handle.close()
+          handle = undefined
+          return new Response(null, { status: 403 })
+        }
+        const sameFileIdentity = (a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigint }) =>
+          (a.ino === 0n && b.ino === 0n) || (a.dev === b.dev && a.ino === b.ino)
+        // index.m3u8 is atomically replaced via rename() by BufferManager: an in-flight read opened
+        // right before or right after rename() legitimately matches preInfo or postInfo respectively;
+        // if a single request spans two back-to-back legitimate renames (A -> B -> C), retry once.
+        // Immutable media/init segments allow zero retries and must match both preInfo and postInfo.
+        const identityOk = filePart === 'index.m3u8'
+          ? sameFileIdentity(openedInfo, preInfo) || sameFileIdentity(openedInfo, postInfo)
+          : sameFileIdentity(openedInfo, preInfo) && sameFileIdentity(openedInfo, postInfo)
+        if (identityOk) {
+          info = openedInfo
+          break
+        }
         await handle.close()
-        return new Response(null, { status: 403 })
+        handle = undefined
+        if (attempt + 1 >= maxAttempts) return new Response(null, { status: 403 })
       }
-      if (!info.isFile() || this.roles.get(role) !== active) { await handle.close(); return new Response(null, { status: 404 }) }
+      if (!handle || !info.isFile() || this.roles.get(role) !== active) { await handle?.close(); return new Response(null, { status: 404 }) }
       const size = Number(info.size)
       const headers = new Headers({
         'content-type': filePart === 'index.m3u8' ? 'application/vnd.apple.mpegurl' : filePart.endsWith('.ts') ? 'video/mp2t' : 'video/mp4',

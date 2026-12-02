@@ -97,6 +97,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const manualOpId = useRef(0)
   const autoSwitchingRef = useRef(false)
+  const autoRecoveryRunRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
   const wasExternalSwitching = useRef(false)
   const hevcAbort = useRef<AbortController | null>(null)
@@ -221,6 +222,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     return () => {
       mountedRef.current = false
       autoSwitchingRef.current = false
+      autoRecoveryRunRef.current = null
       hevcRunKeyRef.current = null
       hevcAbort.current?.abort()
       hevcAbort.current = null
@@ -296,6 +298,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       let activeQualities = stream.qualities ?? []
       let switched = false
       autoSwitchingRef.current = true
+      autoRecoveryRunRef.current = controller
       try {
         while (recovery.attempts < MAX_HEVC_RECOVERY_ATTEMPTS) {
           if (!stillActive()) return
@@ -325,7 +328,10 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
           }
           if (updated.phase === 'ready' && nextStream) {
             hevcVerifiedKey.current = key
-            autoSwitchingRef.current = false
+            if (autoRecoveryRunRef.current === controller) {
+              autoSwitchingRef.current = false
+              autoRecoveryRunRef.current = null
+            }
             onView(updated)
             const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
             setProblem(
@@ -339,8 +345,13 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
           recovery.failedIds.add(nextTarget)
         }
       } finally {
-        autoSwitchingRef.current = false
-        if (hevcRunKeyRef.current === key) hevcRunKeyRef.current = null
+        // Only clear shared auto-recovery flags if THIS run is still the active owner,
+        // so a late-settling cancelled run cannot clobber a newer recovery loop's state.
+        if (autoRecoveryRunRef.current === controller) {
+          autoSwitchingRef.current = false
+          autoRecoveryRunRef.current = null
+          if (hevcRunKeyRef.current === key) hevcRunKeyRef.current = null
+        }
       }
       if (!switched && stillActive()) {
         hevcVerifiedKey.current = key
@@ -350,11 +361,16 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     }
     void verify()
     return () => {
-      if (autoSwitchingRef.current && mountedRef.current && opId === manualOpId.current && entry.loadedKey === key) {
+      if (autoSwitchingRef.current && autoRecoveryRunRef.current === controller
+        && mountedRef.current && opId === manualOpId.current && entry.loadedKey === key) {
         return
       }
       live = false
       controller.abort()
+      if (autoRecoveryRunRef.current === controller) {
+        autoSwitchingRef.current = false
+        autoRecoveryRunRef.current = null
+      }
       if (hevcAbort.current === controller) {
         hevcAbort.current = null
         hevcRunKeyRef.current = null
@@ -423,6 +439,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     if (!target || quality === stream?.quality || sourceQualityUnavailable(target, signedIn, stream?.quality)) return
     const opId = ++manualOpId.current
     autoSwitchingRef.current = false
+    autoRecoveryRunRef.current = null
     setManualSwitching(true)
     hevcAbort.current?.abort()
     hevcAbort.current = null
@@ -463,6 +480,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const restart = (): void => {
     ++manualOpId.current
     autoSwitchingRef.current = false
+    autoRecoveryRunRef.current = null
     setManualSwitching(false)
     hevcAbort.current?.abort()
     hevcAbort.current = null
@@ -477,6 +495,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const close = (): void => {
     ++manualOpId.current
     autoSwitchingRef.current = false
+    autoRecoveryRunRef.current = null
     setManualSwitching(false)
     hevcAbort.current?.abort()
     hevcAbort.current = null

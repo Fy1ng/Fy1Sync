@@ -418,6 +418,13 @@ export class Session {
               ...state,
               ...(mergedUrl !== undefined ? { url: mergedUrl } : {}),
             })
+            // If a strictly newer buffer generation arrived while an in-flight HEVC picture wait
+            // is running on an older generation, abort that wait immediately so it cannot time out
+            // and trigger a stale fallback switch over the already-live newer generation.
+            const mountedGen = this.engine.getState()[state.role].descriptor?.bufferGeneration
+            if (nextGen !== undefined && mountedGen !== undefined && nextGen > mountedGen) {
+              this.hevcRecoveryAbort[state.role]?.abort()
+            }
           }
         }
       } else {
@@ -1382,6 +1389,11 @@ export class Session {
       if (!current()) return
       let fallbackNotice = fallbackNoticeFor(activeStream)
 
+      const hasNewerDeferred = (gen?: number): boolean => {
+        const pendingDeferred = this.deferredBufferEvent[role]
+        const deferredGen = pendingDeferred?.stream?.bufferGeneration
+        return Boolean(deferredGen !== undefined && gen !== undefined && deferredGen > gen)
+      }
       // Verify decoded video frame for any actual HEVC rendition on Huya/Bilibili (including
       // downgraded HEVC tiers and third-tier HEVC rollbacks) with a strict switch-attempt bound.
       // Always verify the last mounted HEVC candidate even after switch budget reaches 0.
@@ -1391,12 +1403,7 @@ export class Session {
         let firstFailedLabel: string | undefined
         let switchesMade = 0
         for (;;) {
-          const pendingDeferred = this.deferredBufferEvent[role]
-          if (pendingDeferred?.stream?.bufferGeneration !== undefined
-            && activeStream.bufferGeneration !== undefined
-            && pendingDeferred.stream.bufferGeneration > activeStream.bufferGeneration) {
-            break
-          }
+          if (hasNewerDeferred(activeStream.bufferGeneration)) break
           if (!isHevcRendition(activeStream.videoCodec, activeStream.quality, activeStream.qualities)) break
           const activeOption = activeStream.qualities?.find(option => option.id === activeStream.quality)
             ?? (activeStream.quality === quality ? requested : {
@@ -1412,6 +1419,9 @@ export class Session {
           if (this.hevcRecoveryAbort[role] === controller) this.hevcRecoveryAbort[role] = null
           if (!current()) return
           if (picture) break
+          // A newer buffer generation arrived while waiting on this HEVC stream: skip fallback
+          // switching on the superseded URL and let releaseBusy() mount the newer generation.
+          if (hasNewerDeferred(activeStream.bufferGeneration)) break
 
           if (activeStream.quality) failedHevcIds.add(activeStream.quality)
           firstFailedLabel ??= activeOption.label
@@ -1456,6 +1466,10 @@ export class Session {
             ? `${platformLabel} ${firstFailedLabel} 未正常出画，已恢复原清晰度`
             : `${platformLabel} ${firstFailedLabel} 未正常出画，已自动切换为 ${qualityDisplayLabel(activeStream.qualities, activeStream.quality)}`
         }
+      }
+      if (hasNewerDeferred(activeStream.bufferGeneration)) {
+        releaseBusy()
+        return
       }
       if (this.engine.getState()[role].status === 'error') {
         this.notice('warn', '画质切换后播放失败，请重新载入片源')

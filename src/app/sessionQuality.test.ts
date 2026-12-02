@@ -691,4 +691,71 @@ describe('Huya & Bilibili quality fallback notices, sync preservation, and HEVC 
       subSpy.mockRestore()
     }
   })
+
+  it('aborts in-flight HEVC picture wait when a newer rotated buffer generation C arrives and mounts C without triggering stale fallback switch', async () => {
+    const bufferListeners: Array<(state: BufferState) => void> = []
+    const subSpy = vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation(listener => {
+      bufferListeners.push(listener)
+      return () => {
+        const idx = bufferListeners.indexOf(listener)
+        if (idx >= 0) bufferListeners.splice(idx, 1)
+      }
+    })
+    const emitBuffer = (state: BufferState) => {
+      for (const listener of [...bufferListeners]) listener(state)
+    }
+    try {
+      await harness(true)
+      session.unloadSource('commentary')
+      const urlA = 'app://app/buffer/s1/official/g1/index.m3u8'
+      const urlB = 'app://app/buffer/s1/official/g2/index.m3u8'
+      const urlC = 'app://app/buffer/s1/official/g3/index.m3u8'
+      const qualities = [
+        { id: '10000', label: '原画', videoCodec: 'hevc' as const },
+        { id: '250', label: '超清' },
+      ]
+      await session.loadSource('official', {
+        kind: 'progressive', url: urlA, label: '哔哩哔哩直播 · 6', input: 'https://live.bilibili.com/6',
+        viaProxy: false, loop: false, platform: 'bilibili', sourceQuality: '250', bufferGeneration: 1,
+        sourceQualities: qualities,
+      }, { skipHevcRecovery: true })
+
+      const video = session.engine.element('official')
+      Object.defineProperty(video, 'videoWidth', { configurable: true, value: 0 })
+      Object.defineProperty(video, 'videoHeight', { configurable: true, value: 0 })
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+
+      const switchSpy = vi.spyOn(apiClient, 'switchQuality').mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'bilibili', url: urlB, kind: 'progressive', label: '哔哩哔哩直播 · 6',
+            channel: '6', requiresProxy: false, quality: '10000', videoCodec: 'hevc', bufferGeneration: 2,
+            qualities,
+          },
+        },
+      })
+
+      const switching = session.changeSourceQuality('official', '10000')
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(session.flush().qualityBusy.official).toBe(true)
+      expect(session.flush().media.official.descriptor).toMatchObject({ url: urlB, bufferGeneration: 2 })
+
+      // Newer rotated AVC generation C arrives while waiting for HEVC picture on B -> MUST abort wait and mount C without fallback switch!
+      emitBuffer({
+        role: 'official', state: 'ready', seconds: 4, url: urlC, generation: 'g3',
+        stream: { quality: '250', bufferGeneration: 3 },
+      })
+      await switching
+      await vi.advanceTimersByTimeAsync(50)
+
+      expect(switchSpy).toHaveBeenCalledTimes(1)
+      expect(session.flush().qualityBusy.official).toBe(false)
+      expect(session.flush().media.official.descriptor).toMatchObject({ url: urlC, sourceQuality: '250', bufferGeneration: 3 })
+      expect(session.flush().media.official.descriptor?.videoCodec).toBeUndefined()
+    } finally {
+      subSpy.mockRestore()
+    }
+  })
 })

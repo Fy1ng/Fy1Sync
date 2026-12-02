@@ -284,6 +284,7 @@ export class Acquisition implements AcquisitionService {
     let biliDisableDolby = Boolean(options.disableDolby)
     const biliExcludeFormats = new Set<'fmp4' | 'ts' | 'flv'>(options.excludeFormats ?? [])
     const triedBiliQualities = new Set<string>()
+    const failedBiliQualities = new Set<string>()
     if (currentFirst.stream.platform === 'bilibili') {
       if (currentFirst.stream.quality !== undefined) triedBiliQualities.add(currentFirst.stream.quality)
       if (currentQuality && currentQuality !== 'auto') triedBiliQualities.add(currentQuality)
@@ -366,12 +367,17 @@ export class Acquisition implements AcquisitionService {
           })
         }
         const runResolvedStream = resolved.stream
-        // During Bilibili pre-first-segment codec fallback, reject upward quality jumps on
-        // reconnect prepare() as well so upstream cannot bypass the downgrade cap.
-        if (runResolvedStream.platform === 'bilibili' && !hasPublishedSegment && biliMaxQualityNumeric !== undefined) {
-          const actualNumeric = Number(runResolvedStream.quality)
-          if (Number.isFinite(actualNumeric) && actualNumeric > biliMaxQualityNumeric) {
-            if (runResolvedStream.quality) triedBiliQualities.add(runResolvedStream.quality)
+        // During Bilibili pre-first-segment codec fallback, reject both upward quality jumps AND
+        // bounce-backs to previously failed codec qualities on reconnect prepare().
+        if (runResolvedStream.platform === 'bilibili' && !hasPublishedSegment) {
+          const actualQuality = runResolvedStream.quality
+          const actualNumeric = Number(actualQuality)
+          const hitFailedTier = actualQuality !== undefined && failedBiliQualities.has(actualQuality)
+          const exceededCap = biliMaxQualityNumeric !== undefined
+            && Number.isFinite(actualNumeric)
+            && actualNumeric > biliMaxQualityNumeric
+          if (hitFailedTier || exceededCap) {
+            if (actualQuality) triedBiliQualities.add(actualQuality)
             throw new StreamFailureError({
               stage: 'playback-not-ready',
               code: 'media-codec-unsupported',
@@ -524,6 +530,14 @@ export class Acquisition implements AcquisitionService {
           const committed = staged.commit()
           localUrl = committed.url
           routeGen = committed.generation ?? extractBufferRouteGeneration(committed.url)
+          // Re-check after commit() in case a synchronous snapshot observer re-entrantly invoked stop()
+          // or started a newer operation while commit() notified listeners.
+          if (generation !== this.latestGenerations.get(role) || this.disposed) {
+            attemptActive = false
+            selection.mediaRelease?.()
+            await this.stopOwnedBuffer(role, generation, routeGen, false)
+            return cancelled()
+          }
           this.releaseActiveSlot(role)
           attemptCommitted = true
         } else {
@@ -709,7 +723,15 @@ export class Acquisition implements AcquisitionService {
             biliDisableDolby = nextStep.disableDolby
             if (nextStep.resetExcludedFormats) biliExcludeFormats.clear()
             if (nextStep.excludeFormat) biliExcludeFormats.add(nextStep.excludeFormat)
-            if (nextStep.downgradedFromLabel) biliCodecNoticeLabel ??= nextStep.downgradedFromLabel
+            if (nextStep.downgradedFromLabel) {
+              biliCodecNoticeLabel ??= nextStep.downgradedFromLabel
+              if (lastResolvedStream.quality) failedBiliQualities.add(lastResolvedStream.quality)
+              if (attemptQuality && attemptQuality !== 'auto') failedBiliQualities.add(attemptQuality)
+              const nextNum = Number(nextStep.resolved.stream.quality ?? nextStep.quality)
+              if (Number.isFinite(nextNum) && nextNum > 0) {
+                biliMaxQualityNumeric = biliMaxQualityNumeric === undefined ? nextNum : Math.min(biliMaxQualityNumeric, nextNum)
+              }
+            }
             currentFirst = nextStep.resolved
             currentQuality = nextStep.quality
             continue

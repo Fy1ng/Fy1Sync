@@ -192,6 +192,58 @@ describe('active buffer capability route', () => {
     expect(postAtomicRes.status).toBe(200)
     expect(await postAtomicRes.text()).toBe('#EXTM3U\n#REPLACED\n')
 
+    // 1c. Back-to-back double atomic rename (A -> B -> C) spanning a single index.m3u8 request:
+    // attempt 0 sees preInfo=A, handle=B, postInfo=C -> closes B and retries once -> attempt 1 matches C -> 200!
+    let doubleRenameLstatCalls = 0
+    let doubleRenameOpenCalls = 0
+    let doubleRenameCloses = 0
+    const doubleRenameFs = {
+      lstat: (async (...args: Parameters<typeof lstat>) => {
+        const result = await lstat(...args)
+        const target = String(args[0])
+        if (target.endsWith('index.m3u8') && (args[1] as { bigint?: boolean } | undefined)?.bigint) {
+          doubleRenameLstatCalls += 1
+          // Attempt 0: preInfo = A (+100), postInfo = C (+300); Attempt 1: preInfo = C (+300), postInfo = C (+300).
+          const offset = doubleRenameLstatCalls === 1 ? 100n : 300n
+          return Object.assign(Object.create(Object.getPrototypeOf(result)), result, {
+            ino: BigInt(result.ino) + offset,
+          })
+        }
+        return result
+      }) as typeof lstat,
+      open: (async (...args: Parameters<typeof open>) => {
+        const handle = await open(...args)
+        const origStat = handle.stat.bind(handle)
+        const origClose = handle.close.bind(handle)
+        doubleRenameOpenCalls += 1
+        const openAttempt = doubleRenameOpenCalls
+        vi.spyOn(handle, 'stat').mockImplementation((async (opts?: { bigint?: boolean }) => {
+          const stat = await origStat(opts as never)
+          if (opts?.bigint) {
+            // Attempt 0 opened B (+200); Attempt 1 opened C (+300).
+            const offset = openAttempt === 1 ? 200n : 300n
+            return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+              ino: BigInt(stat.ino) + offset,
+            })
+          }
+          return stat
+        }) as typeof handle.stat)
+        vi.spyOn(handle, 'close').mockImplementation(async () => {
+          doubleRenameCloses += 1
+          return origClose()
+        })
+        return handle
+      }) as typeof open,
+      realpath,
+    }
+    const doubleRenameRoute = new BufferRoute('session-1', f.sessionRoot, doubleRenameFs)
+    const doubleRenameUrl = doubleRenameRoute.activate('official', 'generation-double-rename', f.directory)
+    const doubleRenameRes = await doubleRenameRoute.handle(new Request(doubleRenameUrl))
+    expect(doubleRenameRes.status).toBe(200)
+    expect(await doubleRenameRes.text()).toBe('#EXTM3U\n#REPLACED\n')
+    expect(doubleRenameOpenCalls).toBe(2)
+    expect(doubleRenameCloses).toBeGreaterThanOrEqual(1)
+
     // 2. Opened index.m3u8 whose handle inode matches NEITHER preInfo NOR postInfo -> 403 + closed handle.
     let indexCloseCalls = 0
     const badIndexFs = {
