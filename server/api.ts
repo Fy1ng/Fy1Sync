@@ -8,7 +8,7 @@ import { types as utilTypes } from 'node:util'
 import { diagnosticDetails } from './errorDetails'
 import { httpErrorDetails } from './httpError'
 import { type NetworkContext } from './networkPolicy'
-import { StreamFailureError, classifyNetworkFailure, httpFailure, streamFailureForCode, streamFailureHint, type StreamFailure } from './networkFailure'
+import { StreamFailureError, classifyNetworkFailure, httpFailure, sanitizeRefusalDetail, streamFailureForCode, streamFailureHint, type StreamFailure } from './networkFailure'
 import appPackage from '../package.json'
 import { createDouyuRoomResolver, type ResolveDouyuRoom } from './platforms/douyuRoom'
 import { resolveHuyaDanmakuRoom, type HuyaDanmakuRoom } from './platforms/huyaDanmaku'
@@ -152,7 +152,11 @@ export function sanitizedFailure(result: ResolveResult): ResolveResult {
   // YouTube's fixed refusal wording says what to do about it; the generic line below would hide that.
   const reason = result.failure.reason
   if (result.failure.code === 'restricted' && isYouTubeRefusal(reason)) {
-    return { ok: false, failure: { code: 'restricted', reason, ...YOUTUBE_REFUSALS[reason], detail } }
+    const refusalDetail = sanitizeRefusalDetail(
+      { stage: 'resolve', code: 'restricted', reason, message: YOUTUBE_REFUSALS[reason].message, nonRetryable: true },
+      result.failure.detail ?? result.failure,
+    )
+    return { ok: false, failure: { code: 'restricted', reason, ...YOUTUBE_REFUSALS[reason], ...(refusalDetail ? { detail: refusalDetail } : {}) } }
   }
   if (result.failure.code === 'needs-manual-url' && isYouTubeFormatFailure(reason)) {
     return { ok: false, failure: { code: 'needs-manual-url', reason, ...YOUTUBE_FORMAT_FAILURES[reason], detail } }
@@ -170,11 +174,29 @@ export function sanitizedFailure(result: ResolveResult): ResolveResult {
     'needs-manual-url': '平台没有提供可播放地址',
   }
   const preservedReason = reason === 'room-banned' || reason === 'sign-in' ? reason : undefined
+  const message = preservedReason === 'room-banned' ? '直播间正在整改或已被封禁' : messages[result.failure.code]
+  const isPlatformRefusal = result.failure.code === 'not-live'
+    || result.failure.code === 'room-not-found'
+    || result.failure.code === 'login-required'
+    || result.failure.code === 'restricted'
+  const outDetail = isPlatformRefusal
+    ? sanitizeRefusalDetail(
+      {
+        stage: 'resolve',
+        code: result.failure.code,
+        ...(preservedReason ? { reason: preservedReason } : {}),
+        message,
+        ...(result.failure.status !== undefined ? { status: result.failure.status } : {}),
+        nonRetryable: true,
+      },
+      result.failure.detail ?? result.failure,
+    )
+    : detail
   return { ok: false, failure: {
     code: result.failure.code,
     ...(preservedReason ? { reason: preservedReason } : {}),
-    message: preservedReason === 'room-banned' ? '直播间正在整改或已被封禁' : messages[result.failure.code],
-    detail,
+    message,
+    ...(outDetail ? { detail: outDetail } : {}),
     hint: preservedReason === 'room-banned'
       ? '请在对应平台官网确认直播间状态'
       : result.failure.code === 'restricted' || result.failure.code === 'login-required'

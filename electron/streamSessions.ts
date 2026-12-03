@@ -55,6 +55,7 @@ export class StreamSessions {
           || meta.audioCodec !== current.audioCodec
           || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== current.bufferGeneration)
           || (meta.qualities !== undefined && JSON.stringify(meta.qualities) !== JSON.stringify(current.qualities))
+          || (meta.notes !== undefined && JSON.stringify(meta.notes) !== JSON.stringify(current.notes ?? []))
         ))
         if (urlChanged || metaChanged) {
           const described = acquisition.describe(state.role)
@@ -72,6 +73,7 @@ export class StreamSessions {
               audioCodec: meta.audioCodec,
               ...(meta.qualities !== undefined ? { qualities: structuredClone(meta.qualities) } : {}),
               ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+              ...(meta.notes !== undefined ? { notes: [...meta.notes] } : {}),
             }
             if (urlChanged) {
               session.view.bufferGeneration = meta.bufferGeneration ?? ++session.fallbackBufferGen

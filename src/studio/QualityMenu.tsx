@@ -113,12 +113,13 @@ export function activeCodecTagsFor(
   descriptor: MediaDescriptor | null,
 ): string[] {
   const tags: string[] = []
+  const label = option?.label ?? ''
   const hevc = descriptor?.videoCodec === 'hevc' || option?.videoCodec === 'hevc'
-  const hdr = Boolean(option?.hdr || (option?.label && /\bHDR\b/i.test(option.label)))
+  const hdr = Boolean(option?.hdr || (label && /\bHDR\b/i.test(label)))
   const eac3 = descriptor?.audioCodec === 'eac3' || option?.audioCodec === 'eac3'
-  if (hevc) tags.push('HEVC')
-  if (hdr) tags.push('HDR')
-  if (eac3) tags.push('杜比 E-AC-3')
+  if (hevc && !/hevc|h\.?265/i.test(label)) tags.push('HEVC')
+  if (hdr && !/\bhdr\b/i.test(label)) tags.push('HDR')
+  if (eac3 && !/杜比|e-?ac-?3/i.test(label)) tags.push('杜比 E-AC-3')
   return tags
 }
 
@@ -536,7 +537,9 @@ function useSides(): Side[] {
         : null
       const downgrade = deriveQualityDowngradeNotice({
         descriptor,
-        notes: matchingDowngrade || (load?.notes.length && !load.busy) ? load?.notes : [],
+        notes: descriptor?.sourceNotes !== undefined
+          ? descriptor.sourceNotes
+          : (matchingDowngrade || (load?.notes.length && !load.busy) ? load?.notes : []),
         bufferNotice: snapshot.buffers[role]?.notice,
         signedIn,
         authKnown,

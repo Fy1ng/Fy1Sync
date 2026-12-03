@@ -13,7 +13,7 @@ import { normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/pla
 import type { DirectStreamOptions } from '../src/core/directStream'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
 import { directNetwork, networkContext, type NetworkContext } from '../server/networkPolicy'
-import { StreamFailureError, classifyNetworkFailure, type StreamFailure } from '../server/networkFailure'
+import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, type StreamFailure } from '../server/networkFailure'
 import { isStreamId, type StreamId } from './streamIdentity'
 import type { BufferInput, BufferManager, BufferStartOptions, BufferState, BufferStreamMetadata, StagedBuffer } from './bufferManager'
 import type { LoginManager } from './login'
@@ -108,6 +108,7 @@ const AUTH_VERIFY_TIMEOUT_MS = 10_000
 const CACHE_WRITE_TIMEOUT_MS = 5_000
 const ZERO_TIMEOUT_NO_PROGRESS_MS = 60_000
 const ZERO_TIMEOUT_ADAPTIVE_NO_PROGRESS_MS = 120_000
+const MAX_UNSEALED_RUN_FAILURES_FOR_PACKET_RENEWAL = 2
 const DETERMINISTIC_REFUSAL_CODES = new Set([
   'cookies-invalidated',
   'bot-check',
@@ -626,8 +627,11 @@ export class Acquisition implements AcquisitionService {
 
     for (;;) {
       const attemptFirst = currentFirst
-      // Pin Huya's actual resolved quality ID across pre-segment CDN rotations so auto never drifts tiers mid-attempt.
-      const attemptQuality = attemptFirst.stream.platform === 'huya'
+      // Pin Huya/Douyin resolved quality ID across reconnect CDN/protocol rotations so auto never drifts tiers mid-attempt.
+      const pinnedDouyinAuto = attemptFirst.stream.platform === 'douyin'
+        && (!currentQuality || currentQuality === 'auto')
+        && Boolean(attemptFirst.stream.quality)
+      const attemptQuality = (attemptFirst.stream.platform === 'huya' || pinnedDouyinAuto)
         && (!currentQuality || currentQuality === 'auto')
         && attemptFirst.stream.quality
         ? attemptFirst.stream.quality
@@ -741,6 +745,26 @@ export class Acquisition implements AcquisitionService {
                 ...(detected === 'youtube' ? { youtubeMetadata: { onInfo: info => { capturedInfo = info } } } : {}),
               }),
             )
+            // When auto-pinned Douyin reconnects and the previously active tier vanished,
+            // fall back explicitly to 'auto' and attach a clear downgrade note rather than looping or silently drifting.
+            if (detected === 'douyin' && pinnedDouyinAuto && targetQuality && targetQuality !== 'auto'
+              && !resolved.ok && resolved.failure.code === 'unsupported-url' && stillOwned()) {
+              const fallbackResolved = await this.runWithExtractionGuard(network, false, guardedNetwork =>
+                this.resolveInput(reconnectInput, platform, 'auto', false, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex),
+              )
+              if (fallbackResolved.ok) {
+                const downgradeNote = `原画质暂不可用，已切换为${qualityLabel(fallbackResolved.stream)}`
+                resolved = {
+                  ok: true,
+                  stream: {
+                    ...fallbackResolved.stream,
+                    notes: [...(fallbackResolved.stream.notes ?? []), downgradeNote],
+                  },
+                }
+              } else {
+                resolved = fallbackResolved
+              }
+            }
             // Normal reconnect of a non-adaptive YouTube HLS stream tries the fast HLS path first,
             // but falls back once to adaptive extraction if HLS vanished while matching adaptive exists.
             // Forced BufferManager HLS-only downgrades strictly stay HLS.
@@ -794,6 +818,7 @@ export class Acquisition implements AcquisitionService {
               const active = this.activeSlots.get(role)
               if (active && active.selection === selection) active.lastDeterministicRefusal = deterministic
             }
+            throw new StreamFailureError(deterministic)
           } else if (attemptCommitted) {
             const active = this.activeSlots.get(role)
             if (active && active.selection === selection) active.lastDeterministicRefusal = undefined
@@ -998,6 +1023,8 @@ export class Acquisition implements AcquisitionService {
           selection.quality = selection.stream.quality ?? selection.quality
           if (!forcedHlsOnly && runResolvedStream.platform === 'youtube' && reconnectCapFallback && selection.stream.quality) {
             reconnectTargetQuality = selection.stream.quality
+          } else if (runResolvedStream.platform === 'douyin' && pinnedDouyinAuto && selection.stream.quality) {
+            reconnectTargetQuality = selection.stream.quality
           }
           publishedDowngradedToHls = downgradedToHls
           publishedReconnectTargetQuality = reconnectTargetQuality
@@ -1018,17 +1045,22 @@ export class Acquisition implements AcquisitionService {
             active.bufferGeneration = ++this.bufferGenerationSequence
             active.bufferRouteGeneration = routeGen
           }
+          const runNotes = sanitizeStreamNotes(runResolvedStream.notes)
+          const nextNotes = runNotes.length > 0
+            ? runNotes
+            : (prev.quality !== selection.stream.quality ? [] : sanitizeStreamNotes(prev.notes))
           const nextPublic = toPublicStream(
             selection.stream,
             publishedUrl,
             active.bufferGeneration,
-            prev.notes ?? [],
+            nextNotes,
           )
           const changed = rotated
             || prev.quality !== nextPublic.quality
             || prev.videoCodec !== nextPublic.videoCodec
             || prev.audioCodec !== nextPublic.audioCodec
             || JSON.stringify(prev.qualities) !== JSON.stringify(nextPublic.qualities)
+            || JSON.stringify(prev.notes ?? []) !== JSON.stringify(nextPublic.notes ?? [])
           active.publicStream = nextPublic
           if (changed) this.scheduleMetadataSync(role, active)
         }
@@ -1977,26 +2009,27 @@ export class Acquisition implements AcquisitionService {
   }
 
   private enrichBufferState(raw: BufferState): BufferState {
-    const active = this.activeSlots.get(raw.role)
-    if (active && (!raw.generation || !active.bufferRouteGeneration || raw.generation === active.bufferRouteGeneration)) {
-      if (raw.state === 'failed' || raw.state === 'stopped') active.healthy = false
-      else if (raw.state === 'buffering' || raw.state === 'ready' || raw.state === 'reconnecting' || raw.state === 'stalled') active.healthy = true
-      if (raw.state === 'buffering' || raw.state === 'ready') active.lastDeterministicRefusal = undefined
-      if (raw.state !== 'stopped') {
-        const restoredRefusal = raw.state === 'reconnecting' || raw.state === 'failed'
-          ? (extractDeterministicRefusalFailure(raw.failure)
-            ?? (raw.reason === 'source-resolve-failed' || raw.failure?.code === 'source-resolve-failed'
+    const { runId: _runId, packetProgress: _packetProgress, ...publicRaw } = raw
+    const active = this.activeSlots.get(publicRaw.role)
+    if (active && (!publicRaw.generation || !active.bufferRouteGeneration || publicRaw.generation === active.bufferRouteGeneration)) {
+      if (publicRaw.state === 'failed' || publicRaw.state === 'stopped') active.healthy = false
+      else if (publicRaw.state === 'buffering' || publicRaw.state === 'ready' || publicRaw.state === 'reconnecting' || publicRaw.state === 'stalled') active.healthy = true
+      if (publicRaw.state === 'buffering' || publicRaw.state === 'ready') active.lastDeterministicRefusal = undefined
+      if (publicRaw.state !== 'stopped') {
+        const restoredRefusal = publicRaw.state === 'reconnecting' || publicRaw.state === 'failed'
+          ? (extractDeterministicRefusalFailure(publicRaw.failure)
+            ?? (publicRaw.reason === 'source-resolve-failed' || publicRaw.failure?.code === 'source-resolve-failed'
               ? active.lastDeterministicRefusal
               : undefined))
           : undefined
         return {
-          ...raw,
+          ...publicRaw,
           ...(restoredRefusal ? { failure: restoredRefusal } : {}),
           stream: bufferStreamMetadata(active.publicStream),
         }
       }
     }
-    return { ...raw }
+    return { ...publicRaw }
   }
 
   private emitSubscriberState(state: BufferState): void {
@@ -2421,6 +2454,10 @@ export class Acquisition implements AcquisitionService {
       let lastCompleteSegments = 0
       let lastSeconds = 0
       let sawPlayableMedia = false
+      let lastPacketRunId: number | undefined
+      let lastPacketProgress = 0
+      let unsealedRunFailures = 0
+      let inUnsealedFailure = false
       let lastFailure: StreamFailure | undefined
       const finish = (outcome: () => void) => {
         if (settled) return
@@ -2480,20 +2517,43 @@ export class Acquisition implements AcquisitionService {
             return
           }
         }
-        if ((state.state === 'stalled' || state.state === 'reconnecting') && state.failure) {
-          lastFailure = normalizeStateFailure(state)
+        if (state.state === 'stalled' || state.state === 'reconnecting') {
+          if (state.failure) lastFailure = normalizeStateFailure(state)
+          if (!inUnsealedFailure && lastCompleteSegments === 0) {
+            unsealedRunFailures += 1
+            inUnsealedFailure = true
+          }
+        } else if (state.state === 'buffering' || state.state === 'ready') {
+          inUnsealedFailure = false
         }
         const completeSegments = state.completeSegments ?? 0
         const playableMedia = state.hasVideo === true || state.audioOnly === true
-        const progressed = completeSegments > lastCompleteSegments
-          || state.seconds > lastSeconds
-          || (playableMedia && !sawPlayableMedia)
+        const sealedProgressed = completeSegments > lastCompleteSegments || state.seconds > lastSeconds
+        let packetAdvanced = false
+        if (state.state === 'buffering'
+          && typeof state.runId === 'number'
+          && typeof state.packetProgress === 'number'
+          && state.packetProgress > 0) {
+          if (state.runId !== lastPacketRunId) {
+            const firstRun = lastPacketRunId === undefined
+            lastPacketRunId = state.runId
+            lastPacketProgress = state.packetProgress
+            if (firstRun && unsealedRunFailures === 0) packetAdvanced = true
+          } else if (state.packetProgress > lastPacketProgress) {
+            lastPacketProgress = state.packetProgress
+            if (unsealedRunFailures <= MAX_UNSEALED_RUN_FAILURES_FOR_PACKET_RENEWAL) packetAdvanced = true
+          }
+        }
+        const progressed = sealedProgressed || (playableMedia && !sawPlayableMedia)
         if (progressed) {
+          if (sealedProgressed) unsealedRunFailures = 0
           lastCompleteSegments = Math.max(lastCompleteSegments, completeSegments)
           lastSeconds = Math.max(lastSeconds, state.seconds)
           if (playableMedia) sawPlayableMedia = true
           if (state.state === 'buffering' || state.state === 'ready') lastFailure = undefined
           if (noProgressGuard) armTimer()
+        } else if (packetAdvanced && noProgressGuard) {
+          armTimer()
         }
         if ((state.state === 'buffering' || state.state === 'ready') && playableMedia
           && completeSegments > 0 && (minBufferSeconds > 0 ? state.seconds >= minBufferSeconds : state.seconds > 0)) {
@@ -2516,6 +2576,20 @@ export class Acquisition implements AcquisitionService {
   }
 }
 
+function sanitizeStreamNotes(notes: readonly string[] | undefined): string[] {
+  if (!notes?.length) return []
+  const cleaned: string[] = []
+  for (const raw of notes) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!trimmed || trimmed.length > 160) continue
+    if (/:\/\/|[/\\]|token=|sig=|cookie|authorization|\.(?:m3u8|flv|mp4|ts|json|log)\b/i.test(trimmed)) continue
+    cleaned.push(trimmed)
+    if (cleaned.length >= 4) break
+  }
+  return cleaned
+}
+
 function bufferStreamMetadata(stream: ResolvedStream): BufferStreamMetadata {
   return {
     ...(stream.quality !== undefined ? { quality: stream.quality } : {}),
@@ -2523,6 +2597,7 @@ function bufferStreamMetadata(stream: ResolvedStream): BufferStreamMetadata {
     ...(stream.audioCodec ? { audioCodec: stream.audioCodec } : {}),
     ...(stream.qualities ? { qualities: structuredClone(stream.qualities) } : {}),
     ...(stream.bufferGeneration !== undefined ? { bufferGeneration: stream.bufferGeneration } : {}),
+    ...(stream.notes !== undefined ? { notes: sanitizeStreamNotes(stream.notes) } : {}),
   }
 }
 
@@ -2586,47 +2661,48 @@ function youtubeReconnectFallbackQuality(
 
 function buildDeterministicRefusalFailure(code: string, detail?: StreamFailure['detail']): StreamFailure | undefined {
   if (!DETERMINISTIC_REFUSAL_CODES.has(code)) return undefined
+  let base: StreamFailure | undefined
   if (isYouTubeRefusal(code)) {
-    return {
+    base = {
       stage: 'resolve',
       code,
+      reason: code,
       message: YOUTUBE_REFUSALS[code].message,
-      ...(detail === undefined ? {} : { detail }),
+      nonRetryable: true,
     }
-  }
-  if (code === 'not-live') {
-    return {
+  } else if (code === 'not-live') {
+    base = {
       stage: 'resolve',
       code: 'not-live',
       message: '直播当前未开始或受限制',
-      ...(detail === undefined ? {} : { detail }),
+      nonRetryable: true,
     }
-  }
-  if (code === 'room-not-found') {
-    return {
+  } else if (code === 'room-not-found') {
+    base = {
       stage: 'resolve',
       code: 'room-not-found',
       message: '未找到该直播间',
-      ...(detail === undefined ? {} : { detail }),
+      nonRetryable: true,
     }
-  }
-  if (code === 'room-banned') {
-    return {
+  } else if (code === 'room-banned') {
+    base = {
       stage: 'resolve',
       code: 'room-banned',
+      reason: 'room-banned',
       message: '直播间正在整改或已被封禁',
-      ...(detail === undefined ? {} : { detail }),
+      nonRetryable: true,
     }
-  }
-  if (code === 'login-required') {
-    return {
+  } else if (code === 'login-required') {
+    base = {
       stage: 'resolve',
       code: 'login-required',
       message: '平台要求登录或登录信息已失效',
-      ...(detail === undefined ? {} : { detail }),
+      nonRetryable: true,
     }
   }
-  return undefined
+  if (!base) return undefined
+  const safeDetail = sanitizeRefusalDetail(base, detail)
+  return safeDetail ? { ...base, detail: safeDetail } : base
 }
 
 function extractDeterministicRefusalFailure(failure: StreamFailure | undefined): StreamFailure | undefined {
@@ -2676,6 +2752,7 @@ function reconnectFailureDetail(failure: ResolveFailure): ResolveFailure['detail
 function deterministicRefusalResult(error: unknown): ResolveResult | undefined {
   if (!(error instanceof StreamFailureError)) return undefined
   const { failure } = error
+  const safeDetail = sanitizeRefusalDetail(failure, failure.detail)
   if (isYouTubeRefusal(failure.code)) {
     return {
       ok: false,
@@ -2684,7 +2761,7 @@ function deterministicRefusalResult(error: unknown): ResolveResult | undefined {
         stage: failure.stage,
         reason: failure.code,
         ...YOUTUBE_REFUSALS[failure.code],
-        ...(failure.detail === undefined ? {} : { detail: failure.detail }),
+        ...(safeDetail === undefined ? {} : { detail: safeDetail }),
       },
     }
   }
@@ -2697,7 +2774,20 @@ function deterministicRefusalResult(error: unknown): ResolveResult | undefined {
         reason: 'not-live',
         message: '直播当前未开始或受限制',
         hint: '请检查地址及开播状态，也可粘贴视频直链',
-        ...(failure.detail === undefined ? {} : { detail: failure.detail }),
+        ...(safeDetail === undefined ? {} : { detail: safeDetail }),
+      },
+    }
+  }
+  if (failure.code === 'room-not-found') {
+    return {
+      ok: false,
+      failure: {
+        code: 'room-not-found',
+        stage: failure.stage,
+        reason: 'room-not-found',
+        message: '未找到该直播间',
+        hint: '请检查地址及开播状态，也可粘贴视频直链',
+        ...(safeDetail === undefined ? {} : { detail: safeDetail }),
       },
     }
   }
@@ -2710,7 +2800,7 @@ function deterministicRefusalResult(error: unknown): ResolveResult | undefined {
         reason: 'room-banned',
         message: '直播间正在整改或已被封禁',
         hint: '请在对应平台官网确认直播间状态',
-        ...(failure.detail === undefined ? {} : { detail: failure.detail }),
+        ...(safeDetail === undefined ? {} : { detail: safeDetail }),
       },
     }
   }
@@ -2723,7 +2813,7 @@ function deterministicRefusalResult(error: unknown): ResolveResult | undefined {
         reason: 'login-required',
         message: '平台要求登录或登录信息已失效',
         hint: '请在「设置 > 账号」登录后重新载入，也可粘贴视频直链',
-        ...(failure.detail === undefined ? {} : { detail: failure.detail }),
+        ...(safeDetail === undefined ? {} : { detail: safeDetail }),
       },
     }
   }

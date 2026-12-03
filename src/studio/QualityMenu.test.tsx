@@ -1186,4 +1186,42 @@ describe('QualityMenu and dock quality feedback', () => {
       statusSpy.mockRestore()
     }
   })
+
+  it('deduplicates HEVC in active quality summary and displays reconnect downgrade sourceNotes', async () => {
+    const session = makeSession()
+    await session.loadSource('official', {
+      url: 'app://app/buffer/official/g2/index.m3u8',
+      kind: 'hls',
+      input: 'https://www.twitch.tv/esl_cs',
+      label: 'Twitch / ESL',
+      loop: false,
+      viaProxy: true,
+      platform: 'twitch',
+      videoCodec: 'hevc',
+      sourceQuality: '1080p60:hevc',
+      bufferGeneration: 2,
+      sourceQualities: [
+        { id: '1440p60:hevc', label: '1440p60 (HEVC)', height: 1440, fps: 60, videoCodec: 'hevc' },
+        { id: '1080p60:hevc', label: '1080p60 (HEVC)', height: 1080, fps: 60, videoCodec: 'hevc' },
+      ],
+      sourceNotes: ['所选画质不可用，已切换为 1080p60 (HEVC)'],
+    })
+
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider>
+          <div className="studio">
+            <QualityMenu />
+          </div>
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '画面清晰度' }))
+    const dialog = screen.getByRole('dialog', { name: '画面清晰度' })
+    // Summary must NOT duplicate '· HEVC' when the label already contains '(HEVC)'.
+    expect(within(dialog).getByText('当前实际：1080p60 (HEVC)')).toBeInTheDocument()
+    // Reconnect downgrade note synced via descriptor.sourceNotes must surface in the menu.
+    expect(within(dialog).getByRole('status')).toHaveTextContent('所选画质不可用，已切换为 1080p60 (HEVC)')
+  })
 })

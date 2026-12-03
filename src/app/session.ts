@@ -935,6 +935,7 @@ export class Session {
           audioCodec: meta.audioCodec,
           ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
           ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+          ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
         } : {}),
       }
       void this.reviveLocalBuffer(role, nextDesc)
@@ -946,6 +947,7 @@ export class Session {
       || meta.audioCodec !== currentDesc.audioCodec
       || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== currentDesc.bufferGeneration)
       || (meta.qualities !== undefined && JSON.stringify(meta.qualities) !== JSON.stringify(currentDesc.sourceQualities))
+      || (meta.notes !== undefined && JSON.stringify(meta.notes) !== JSON.stringify(currentDesc.sourceNotes ?? []))
     ))
     if (metadataChanged && meta) {
       this.engine.patchDescriptor(role, {
@@ -954,6 +956,7 @@ export class Session {
         audioCodec: meta.audioCodec,
         ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
         ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+        ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
       })
       return true
     }

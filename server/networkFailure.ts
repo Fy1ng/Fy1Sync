@@ -195,7 +195,7 @@ function extractStructuredRefusal(node: unknown, depth = 0): StreamFailure | und
  * from deterministic non-retryable failure diagnostics before they cross into BufferState / IPC.
  * Retain only whitelisted refusal codes/reasons and bounded numeric status/exit/platform codes.
  */
-function sanitizeRefusalDetail(failure: StreamFailure, rawDetail: unknown): ErrorDetails | undefined {
+export function sanitizeRefusalDetail(failure: StreamFailure, rawDetail: unknown): ErrorDetails | undefined {
   const safe: ErrorDetails = {}
   const inspect = (node: unknown, depth: number) => {
     if (!node || typeof node !== 'object' || Array.isArray(node) || depth > 8) return

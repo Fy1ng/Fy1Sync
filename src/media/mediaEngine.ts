@@ -413,7 +413,7 @@ export class MediaEngine {
   /** Update descriptor metadata (e.g. refreshed quality options) without reloading media. */
   patchDescriptor(
     role: SourceRole,
-    patch: Partial<Pick<MediaDescriptor, 'sourceQualities' | 'sourceQuality' | 'videoCodec' | 'audioCodec' | 'bufferGeneration'>>,
+    patch: Partial<Pick<MediaDescriptor, 'sourceQualities' | 'sourceQuality' | 'videoCodec' | 'audioCodec' | 'bufferGeneration' | 'sourceNotes'>>,
   ): void {
     const existing = this.state[role].descriptor
     if (!existing || this.disposed) return

@@ -30,6 +30,7 @@ export interface BufferStreamMetadata {
   audioCodec?: 'eac3'
   qualities?: QualityOption[]
   bufferGeneration?: number
+  notes?: string[]
 }
 export interface BufferInput {
   url: string
@@ -77,6 +78,10 @@ export interface BufferState {
   hasVideo?: boolean
   audioOnly?: boolean
   completeSegments?: number
+  /** Internal current run id while buffering (stripped before IPC emission). */
+  runId?: number
+  /** Internal monotonic FFmpeg packet progress count for the current run (stripped before IPC emission). */
+  packetProgress?: number
   /** Active buffer playback generation id; changes on fresh start/commit or container switch. */
   generation?: string
   /** Active local capability playlist URL when published. */
@@ -178,7 +183,7 @@ interface Run {
   poll?: unknown; watcher?: FSWatcher; watchDebounce?: ReturnType<typeof setTimeout>; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
   abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>
   videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; outputContainer?: 'fmp4' | 'ts'
-  startedAt: number; lastBytesProgress?: number; lastPipeWriteProgress?: number; lastPacketProgress: number; packetProgressed: boolean; lastObservedBytes: number; lastTotalSize: number
+  startedAt: number; lastBytesProgress?: number; lastPipeWriteProgress?: number; lastPacketProgress: number; packetProgressed: boolean; packetProgressCount: number; lastObservedBytes: number; lastTotalSize: number
   frame: number; outputTime: number; hasVideo: boolean; seenFrameMetric: boolean; audioOnly: boolean; aacBsfIncompatible: boolean; failure?: StreamFailure; stderrFailure?: StreamFailure; stderrFailureBaselineSeq?: number; stderrFailureVersion: number; stderrFailureSealedCount: number; proxy: boolean
   manifest?: ManifestCursor
   readFailure?: () => StreamFailure | undefined
@@ -498,6 +503,9 @@ export class BufferManager {
       hasVideo: session.run?.hasVideo ?? false,
       ...(session.run?.audioOnly ? { audioOnly: true } : {}),
       completeSegments: session.segments.length,
+      ...(state === 'buffering' && session.run?.packetProgressed
+        ? { runId: session.run.id, packetProgress: session.run.packetProgressCount }
+        : {}),
       generation: session.generation,
       ...(session.url ? { url: session.url } : {}),
       ...(Number.isFinite(this.retryLimit(session)) ? { retriesRemaining: Math.max(0, this.retryLimit(session) - session.attempts)
@@ -569,7 +577,7 @@ export class BufferManager {
     if (!this.current(session)) return
     const now = this.clock.now()
     const run: Run = { id: session.nextRun++, directory: session.directory, published: false, exited: false, finishing: false, lastSequence: -1, lastProgress: now,
-      startedAt: now, lastPacketProgress: now, packetProgressed: false, lastObservedBytes: 0, lastTotalSize: 0, frame: 0, outputTime: -1, hasVideo: false, seenFrameMetric: false, audioOnly: false, aacBsfIncompatible: false, stderrFailureVersion: 0, stderrFailureSealedCount: 0, proxy: false }
+      startedAt: now, lastPacketProgress: now, packetProgressed: false, packetProgressCount: 0, lastObservedBytes: 0, lastTotalSize: 0, frame: 0, outputTime: -1, hasVideo: false, seenFrameMetric: false, audioOnly: false, aacBsfIncompatible: false, stderrFailureVersion: 0, stderrFailureSealedCount: 0, proxy: false }
     session.run = run
     try {
       const tool = typeof this.options.ffmpegPath === 'function' ? await this.options.ffmpegPath() : this.options.ffmpegPath ?? await locateTool('ffmpeg')
@@ -683,12 +691,12 @@ export class BufferManager {
             if (!Number.isSafeInteger(value)) continue
             run.seenFrameMetric = true
             run.audioOnly = false
-            if (value > run.frame) { run.frame = value; run.hasVideo = true; run.packetProgressed = true; run.lastPacketProgress = this.clock.now() }
+            if (value > run.frame) { run.frame = value; run.hasVideo = true; run.packetProgressed = true; run.packetProgressCount += 1; run.lastPacketProgress = this.clock.now() }
           } else if (match[1] === 'out_time_us') {
             if (!/^\d{1,16}$/.test(match[2]!)) continue
             const value = Number(match[2])
             if (!Number.isSafeInteger(value)) continue
-            if (value > run.outputTime) { run.outputTime = value; run.packetProgressed = true; run.lastPacketProgress = this.clock.now() }
+            if (value > run.outputTime) { run.outputTime = value; run.packetProgressed = true; run.packetProgressCount += 1; run.lastPacketProgress = this.clock.now() }
           } else if (match[1] === 'total_size') {
             if (!/^\d{1,16}$/.test(match[2]!)) continue
             const value = Number(match[2])

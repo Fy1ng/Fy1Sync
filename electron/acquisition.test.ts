@@ -4119,4 +4119,170 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
     expect(forcedDecimal.url).toContain('/720p2997.m3u8')
     hDecimalFps.acquisition.dispose()
   })
+
+  it('renews zero-timeout startup on per-run FFmpeg packetProgress while stripping internal fields and bounding crashing loops', async () => {
+    vi.useFakeTimers()
+    try {
+      // 1. Healthy single-run long GOP advancing packetProgress every 30s survives past 60s and succeeds on first sealed segment.
+      const hLongGop = harness({
+        network: () => ({
+          route: async () => ({ kind: 'direct' }),
+          media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 },
+        }),
+      })
+      const emittedStates: BufferState[] = []
+      const unsub = hLongGop.acquisition.subscribe(s => emittedStates.push(s))
+      hLongGop.buffer.start.mockImplementationOnce(async (role, prepare) => {
+        await prepare()
+        hLongGop.emit({ role, state: 'buffering', seconds: 0, hasVideo: true, completeSegments: 0, runId: 0, packetProgress: 1 })
+        return { url: 'app://app/buffer/long-gop/index.m3u8' }
+      })
+      const pendingLong = hLongGop.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      await vi.advanceTimersByTimeAsync(30_000)
+      hLongGop.emit({ role: 'official', state: 'buffering', seconds: 0, hasVideo: true, completeSegments: 0, runId: 0, packetProgress: 2 })
+      await vi.advanceTimersByTimeAsync(45_000)
+      hLongGop.emit({ role: 'official', state: 'buffering', seconds: 0, hasVideo: true, completeSegments: 0, runId: 0, packetProgress: 3 })
+      await vi.advanceTimersByTimeAsync(30_000)
+      // Total 105s > 60s default zero-timeout guard, still alive because packetProgress advanced within run 0.
+      hLongGop.emit({ role: 'official', state: 'ready', seconds: 4, hasVideo: true, completeSegments: 1 })
+      const okLong = await pendingLong
+      expect(okLong).toMatchObject({ ok: true, stream: { quality: '301' } })
+      // Internal runId / packetProgress must never leak to external IPC subscribers.
+      for (const state of emittedStates) {
+        expect(state).not.toHaveProperty('runId')
+        expect(state).not.toHaveProperty('packetProgress')
+      }
+      unsub()
+      hLongGop.acquisition.dispose()
+
+      // 2. Repeated unsealed crash-reconnect loops (> 2 failures) stop renewing on packet-only progress and terminate cleanly.
+      const hCrashLoop = harness({
+        network: () => ({
+          route: async () => ({ kind: 'direct' }),
+          media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 },
+        }),
+      })
+      hCrashLoop.buffer.start.mockImplementationOnce(async (role, prepare) => {
+        await prepare()
+        hCrashLoop.emit({ role, state: 'buffering', seconds: 0, hasVideo: true, completeSegments: 0, runId: 0, packetProgress: 1 })
+        return { url: 'app://app/buffer/crash-loop/index.m3u8' }
+      })
+      const pendingCrash = hCrashLoop.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      // 3 consecutive unsealed run failures exhaust the packet-renewal tolerance (max 2).
+      for (let r = 0; r < 3; r++) {
+        await vi.advanceTimersByTimeAsync(5_000)
+        hCrashLoop.emit({ role: 'official', state: 'reconnecting', seconds: 0, completeSegments: 0, failure: { stage: 'connect', code: 'connect-reset', message: 'reset' } })
+        await vi.advanceTimersByTimeAsync(5_000)
+        hCrashLoop.emit({ role: 'official', state: 'buffering', seconds: 0, hasVideo: true, completeSegments: 0, runId: r + 1, packetProgress: 1 })
+      }
+      // Advancing packetProgress on run 3 after 3 unsealed failures must NOT keep renewing forever.
+      await vi.advanceTimersByTimeAsync(30_000)
+      hCrashLoop.emit({ role: 'official', state: 'buffering', seconds: 0, hasVideo: true, completeSegments: 0, runId: 3, packetProgress: 2 })
+      await vi.advanceTimersByTimeAsync(35_000)
+      const crashRes = await pendingCrash
+      expect(crashRes.ok).toBe(false)
+      hCrashLoop.acquisition.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('strictly whitelist-sanitizes candidate refusal fast-fail details and preserves room-not-found code', async () => {
+    // 1. Bilibili -101 on candidate reconnect must strip upstream message & path-embedded token while preserving numeric -101.
+    let biliCalls = 0
+    const hBili = harness({
+      fetchImpl: vi.fn<typeof fetch>(async () => {
+        biliCalls += 1
+        if (biliCalls === 1) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              room_id: 22637261,
+              live_status: 1,
+              playurl_info: {
+                playurl: {
+                  g_qn_desc: [{ qn: 10000, desc: '原画' }],
+                  stream: [{
+                    protocol_name: 'http_stream',
+                    format: [{
+                      format_name: 'flv',
+                      codec: [{
+                        codec_name: 'avc',
+                        current_qn: 10000,
+                        accept_qn: [10000],
+                        base_url: '/live/stream.flv',
+                        url_info: [{ host: 'https://cn-sh.bilivideo.com', extra: '?token=PUBLIC' }],
+                      }],
+                    }],
+                  }],
+                },
+              },
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({
+          code: -101,
+          message: '账号未登录 https://api.live.bilibili.com/sig/SECRET_PATH_TOKEN/play',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }),
+    })
+    hBili.buffer.start.mockImplementationOnce(async (_role, prepare) => {
+      await prepare()
+      // Simulate pre-first-segment reconnect resolve returning Bilibili -101 refusal.
+      await prepare().catch(() => {})
+      return { url: 'app://app/buffer/bili-refused/index.m3u8' }
+    })
+    const biliRes = await hBili.acquisition.resolve('https://live.bilibili.com/22637261', 'bilibili', 'official')
+    expect(biliRes).toMatchObject({ ok: false, failure: { code: 'login-required', detail: { code: -101 } } })
+    expect(JSON.stringify(biliRes)).not.toMatch(/SECRET_PATH_TOKEN|api\.live\.bilibili\.com|账号未登录/)
+    hBili.acquisition.dispose()
+
+    // 2. room-not-found on candidate reconnect preserves its dedicated public code instead of source-resolve-failed.
+    let roomCalls = 0
+    const hNotFound = harness({
+      fetchImpl: vi.fn<typeof fetch>(async () => {
+        roomCalls += 1
+        if (roomCalls === 1) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              room_id: 22637261,
+              live_status: 1,
+              playurl_info: {
+                playurl: {
+                  g_qn_desc: [{ qn: 10000, desc: '原画' }],
+                  stream: [{
+                    protocol_name: 'http_stream',
+                    format: [{
+                      format_name: 'flv',
+                      codec: [{
+                        codec_name: 'avc',
+                        current_qn: 10000,
+                        accept_qn: [10000],
+                        base_url: '/live/stream.flv',
+                        url_info: [{ host: 'https://cn-sh.bilivideo.com', extra: '?token=PUBLIC' }],
+                      }],
+                    }],
+                  }],
+                },
+              },
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({
+          code: 19002000,
+          message: '房间不存在 https://api.live.bilibili.com/sig/LEAKED_ROOM_PATH',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }),
+    })
+    hNotFound.buffer.start.mockImplementationOnce(async (_role, prepare) => {
+      await prepare()
+      await prepare().catch(() => {})
+      return { url: 'app://app/buffer/bili-not-found/index.m3u8' }
+    })
+    const notFoundRes = await hNotFound.acquisition.resolve('https://live.bilibili.com/22637261', 'bilibili', 'official')
+    expect(notFoundRes).toMatchObject({ ok: false, failure: { code: 'room-not-found', detail: { code: 19002000 } } })
+    expect(JSON.stringify(notFoundRes)).not.toMatch(/LEAKED_ROOM_PATH|api\.live\.bilibili\.com/)
+    hNotFound.acquisition.dispose()
+  })
 })
