@@ -4182,6 +4182,59 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       const crashRes = await pendingCrash
       expect(crashRes.ok).toBe(false)
       hCrashLoop.acquisition.dispose()
+
+      // 3. Partial-buffer crash loop (1 short 2s segment sealed < 4s YouTube cushion, then 3 failing runs with packetProgress)
+      // must still count failures since the last sealed segment and stop renewing packet-only progress.
+      const hPartialLoop = harness({
+        network: () => ({
+          route: async () => ({ kind: 'direct' }),
+          media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 },
+        }),
+      })
+      hPartialLoop.buffer.start.mockImplementationOnce(async (role, prepare) => {
+        await prepare()
+        hPartialLoop.emit({ role, state: 'buffering', seconds: 2, hasVideo: true, completeSegments: 1, runId: 0, packetProgress: 1 })
+        return { url: 'app://app/buffer/partial-loop/index.m3u8' }
+      })
+      const pendingPartial = hPartialLoop.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      for (let r = 0; r < 3; r++) {
+        await vi.advanceTimersByTimeAsync(5_000)
+        hPartialLoop.emit({ role: 'official', state: 'reconnecting', seconds: 2, completeSegments: 1, failure: { stage: 'connect', code: 'connect-reset', message: 'reset' } })
+        await vi.advanceTimersByTimeAsync(5_000)
+        hPartialLoop.emit({ role: 'official', state: 'buffering', seconds: 2, hasVideo: true, completeSegments: 1, runId: r + 1, packetProgress: 1 })
+      }
+      await vi.advanceTimersByTimeAsync(30_000)
+      hPartialLoop.emit({ role: 'official', state: 'buffering', seconds: 2, hasVideo: true, completeSegments: 1, runId: 3, packetProgress: 2 })
+      await vi.advanceTimersByTimeAsync(35_000)
+      const partialRes = await pendingPartial
+      expect(partialRes.ok).toBe(false)
+      hPartialLoop.acquisition.dispose()
+
+      // 4. scheduleMetadataSync reading raw stateOf() with internal runId/packetProgress must strip them before subscriber emission.
+      const hSyncStrip = harness()
+      ;(hSyncStrip.buffer as { stateOf?: (role: string) => BufferState | undefined }).stateOf = () => ({
+        role: 'official',
+        state: 'buffering',
+        seconds: 2,
+        hasVideo: true,
+        completeSegments: 1,
+        runId: 2,
+        packetProgress: 9,
+      })
+      const syncEmitted: BufferState[] = []
+      const unsubSync = hSyncStrip.acquisition.subscribe(s => syncEmitted.push(s))
+      const syncOk = await hSyncStrip.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      expect(syncOk.ok).toBe(true)
+      const reconnectedSync = await hSyncStrip.reconnect(false)
+      reconnectedSync.onRunPublished?.({ url: 'app://app/buffer/session/official/g2/index.m3u8', generation: 'g2', containerRotated: true })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(syncEmitted.some(s => s.url === 'app://app/buffer/session/official/g2/index.m3u8')).toBe(true)
+      for (const s of syncEmitted) {
+        expect(s).not.toHaveProperty('runId')
+        expect(s).not.toHaveProperty('packetProgress')
+      }
+      unsubSync()
+      hSyncStrip.acquisition.dispose()
     } finally {
       vi.useRealTimers()
     }
@@ -4284,5 +4337,114 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
     expect(notFoundRes).toMatchObject({ ok: false, failure: { code: 'room-not-found', detail: { code: 19002000 } } })
     expect(JSON.stringify(notFoundRes)).not.toMatch(/LEAKED_ROOM_PATH|api\.live\.bilibili\.com/)
     hNotFound.acquisition.dispose()
+
+    // 3. Committed active-stream Bilibili -101 refusal through real BufferManager + IPC preserves numeric -101 and strips upstream text.
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'fy1-bili-active-refusal-'))
+    let spawnedChild: (BufferChild & EventEmitter) | undefined
+    const realBuffer = new BufferManager({
+      userDataDir: tmpDir,
+      ffmpegPath: process.execPath,
+      pollIntervalMs: 10,
+      backoffMs: [10],
+      maxReconnects: 5,
+      readySeconds: 1,
+      spawn: (_cmd, _args, opts) => {
+        const stdout = new EventEmitter()
+        const child = Object.assign(new EventEmitter(), {
+          stdout,
+          stderr: Object.assign(new EventEmitter(), { resume: () => {} }),
+          kill: vi.fn(() => true),
+        }) as unknown as BufferChild & EventEmitter
+        spawnedChild = child
+        const dir = String(opts.cwd)
+        void (async () => {
+          const segName = 'segment_0_000000000.ts'
+          await writeFile(path.join(dir, segName), Buffer.alloc(188))
+          await writeFile(path.join(dir, 'raw_0.m3u8'), `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\n${segName}\n`)
+          stdout.emit('data', Buffer.from('frame=30\nout_time_us=1000000\nprogress=continue\n'))
+        })()
+        return child
+      },
+      killTree: async () => {},
+    })
+    let activeBiliCalls = 0
+    const hActiveBili = harness({
+      buffer: realBuffer,
+      fetchImpl: vi.fn<typeof fetch>(async () => {
+        activeBiliCalls += 1
+        if (activeBiliCalls === 1) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              room_id: 22637261,
+              live_status: 1,
+              playurl_info: {
+                playurl: {
+                  g_qn_desc: [{ qn: 10000, desc: '原画' }],
+                  stream: [{
+                    protocol_name: 'http_stream',
+                    format: [{
+                      format_name: 'flv',
+                      codec: [{
+                        codec_name: 'avc',
+                        current_qn: 10000,
+                        accept_qn: [10000],
+                        base_url: '/live/stream.flv',
+                        url_info: [{ host: 'https://cn-sh.bilivideo.com', extra: '?token=PUBLIC' }],
+                      }],
+                    }],
+                  }],
+                },
+              },
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({
+          code: -101,
+          message: '账号未登录 https://api.live.bilibili.com/sig/ACTIVE_SECRET_PATH/play',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }),
+    })
+    const activeService = createDesktopService({ dataDir: tmpDir, proxy: hActiveBili.proxy, registerMedia: () => '', acquisition: hActiveBili.acquisition })
+    let resolveFailedState!: (state: BufferState) => void
+    const failedStatePromise = new Promise<BufferState>(resolve => { resolveFailedState = resolve })
+    const unsubActive = hActiveBili.acquisition.subscribe(state => {
+      if (state.role === 'official' && state.state === 'failed') resolveFailedState(state)
+    })
+    try {
+      const ipcStarted = await activeService.invoke('resolve', {
+        input: 'https://live.bilibili.com/22637261',
+        platform: 'bilibili',
+        role: 'official',
+      })
+      expect(ipcStarted).toMatchObject({ ok: true, value: { ok: true } })
+      // Trigger a committed active-stream reconnect that receives Bilibili -101.
+      spawnedChild!.emit('close', 1)
+      const failedState = await failedStatePromise
+      expect(failedState).toMatchObject({
+        state: 'failed',
+        retriesRemaining: 0,
+        failure: { code: 'login-required', detail: { code: -101 } },
+      })
+      expect(JSON.stringify(failedState)).not.toMatch(/ACTIVE_SECRET_PATH|api\.live\.bilibili\.com|账号未登录/)
+
+      // Also verify direct IPC resolve refusal sanitization path.
+      const ipcDirectRefusal = await activeService.invoke('resolve', {
+        input: 'https://live.bilibili.com/22637261',
+        platform: 'bilibili',
+        role: 'commentary',
+      })
+      expect(ipcDirectRefusal).toMatchObject({
+        ok: true,
+        value: { ok: false, failure: { code: 'login-required', detail: { code: -101 } } },
+      })
+      expect(JSON.stringify(ipcDirectRefusal)).not.toMatch(/ACTIVE_SECRET_PATH|api\.live\.bilibili\.com|账号未登录/)
+    } finally {
+      unsubActive()
+      activeService.dispose()
+      hActiveBili.acquisition.dispose()
+      await realBuffer.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
   })
 })

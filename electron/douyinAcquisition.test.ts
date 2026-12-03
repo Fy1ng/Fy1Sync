@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveConfig } from '../server/config'
+import * as platformResolvers from '../server/platforms'
 import { syntheticDouyinPage, syntheticDouyinRoom } from '../server/platforms/fixtures/douyinFixture'
 import { Acquisition } from './acquisition'
 import type { BufferInput, BufferState } from './bufferManager'
@@ -71,7 +72,7 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
     } finally { acquisition.dispose() }
   })
 
-  it('pins auto-selected Douyin tier on reconnect and falls back explicitly with a propagated note when that tier vanishes', async () => {
+  it('pins auto-selected Douyin tier on reconnect, falls back only on quality-unavailable, and never falls back on invalid share links', async () => {
     type Dependencies = ConstructorParameters<typeof Acquisition>[0]
     const listeners = new Set<(value: BufferState) => void>()
     const subscriberStates: BufferState[] = []
@@ -81,12 +82,20 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
       phase += 1
       const room = syntheticDouyinRoom()
       const pull = JSON.parse(room.stream_url.live_core_sdk_data.pull_data.stream_data) as { data: Record<string, unknown> }
-      if (phase === 2) {
-        // Reconnect #1: a higher tier ('uhd') appears; auto-pinned reconnect must stay on 'origin' and rotate FLV -> HLS.
-        pull.data.uhd = structuredClone(pull.data.origin)
-      } else if (phase >= 3) {
-        // Reconnect #2: 'origin' vanishes; explicit fallback to 'auto' selects 'sd' and emits a downgrade note.
+      if (phase === 1) {
+        // Initial auto load: only 'sd' (rank 40) is offered so auto selects 'sd'.
         delete pull.data.origin
+      } else if (phase === 2) {
+        // Reconnect #1: higher-ranked 'origin' (rank 100) appears; pinned auto must stay on 'sd' (rotating FLV -> HLS) instead of drifting up.
+      } else if (phase === 3) {
+        // Reconnect #2: 'sd' vanishes -> missing-quality failure carries reason='quality-unavailable' and falls back once to 'auto' ('origin').
+        delete pull.data.sd
+      } else if (phase === 4) {
+        // Fallback auto re-resolve still returns 'origin'.
+        delete pull.data.sd
+      } else {
+        // Reconnect #3: invalid share page without room info returns unsupported-url WITHOUT reason='quality-unavailable'; must NOT trigger auto fallback.
+        return new Response('<html>not a douyin room</html>', { status: 200, headers: { 'content-type': 'text/html' } })
       }
       room.stream_url.live_core_sdk_data.pull_data.stream_data = JSON.stringify(pull).replaceAll('SYNTHETIC_', `SYNTHETIC_${phase}_`)
       return new Response(syntheticDouyinPage(room), { headers: { 'set-cookie': 'ttwid=ANONYMOUS_FIXTURE; Path=/' } })
@@ -115,22 +124,39 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
     const unsub = acquisition.subscribe(state => subscriberStates.push(state))
     try {
       const initial = await acquisition.resolve('https://live.douyin.com/100', 'douyin', 'commentary')
-      expect(initial).toMatchObject({ ok: true, stream: { quality: 'origin' } })
+      expect(initial).toMatchObject({ ok: true, stream: { quality: 'sd' } })
 
-      // Reconnect #1 stays pinned on 'origin' (rotated to HLS) instead of drifting to newly-appeared 'uhd'.
+      // Reconnect #1: even though higher-ranked 'origin' appeared, pinned auto stays on 'sd' and rotates FLV -> HLS.
       const r1 = await prepare!()
       r1.onRunPublished?.({ url: 'app://app/buffer/fixture/commentary/g1/index.m3u8', generation: 'g1', containerRotated: false })
-      expect(acquisition.describe('commentary')).toMatchObject({ quality: 'origin' })
-      expect(mediaInput.mock.calls[1]?.[0]).toBe('https://media.douyincdn.com/fixture-high.m3u8?sign=SYNTHETIC_2_HIGH')
+      expect(acquisition.describe('commentary')).toMatchObject({ quality: 'sd' })
+      expect(mediaInput.mock.calls[1]?.[0]).toBe('https://media.douyincdn.com/fixture-low.m3u8?sign=SYNTHETIC_2_LOW')
 
-      // Reconnect #2: 'origin' disappeared -> falls back explicitly to 'sd' with a propagated downgrade note.
+      // Reconnect #2: 'sd' disappeared -> explicit fallback to 'auto' ('origin') with propagated downgrade note.
       const r2 = await prepare!()
       r2.onRunPublished?.({ url: 'app://app/buffer/fixture/commentary/g1/index.m3u8', generation: 'g1', containerRotated: false })
       await new Promise(resolve => setTimeout(resolve, 0))
       const described = acquisition.describe('commentary')
-      expect(described).toMatchObject({ quality: 'sd' })
+      expect(described).toMatchObject({ quality: 'origin' })
       expect(described?.notes?.some(note => note.includes('原画质暂不可用'))).toBe(true)
       expect(subscriberStates.at(-1)?.stream?.notes?.some(note => note.includes('原画质暂不可用'))).toBe(true)
+
+      // Reconnect #3: non-quality unsupported-url (e.g. invalid share link without reason='quality-unavailable')
+      // must NOT trigger an 'auto' fallback re-resolve.
+      const resolveSpy = vi.spyOn(platformResolvers, 'resolveStream').mockResolvedValueOnce({
+        ok: false,
+        failure: {
+          code: 'unsupported-url',
+          message: '无法从抖音分享链接识别直播间',
+          hint: '请检查分享链接',
+        },
+      })
+      try {
+        await expect(prepare!()).rejects.toThrow()
+        expect(resolveSpy).toHaveBeenCalledTimes(1)
+      } finally {
+        resolveSpy.mockRestore()
+      }
     } finally {
       unsub()
       acquisition.dispose()

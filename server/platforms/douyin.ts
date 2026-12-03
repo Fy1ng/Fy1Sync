@@ -96,7 +96,17 @@ function fromRoom(data: DouyinRoomData, deps: ResolverDeps, quality?: string): R
   const choices = choicesFor(data)
   if (!choices.length) return failure('needs-manual-url', '抖音直播间未返回可播放的视频流', '当前仅支持可直接观看的视频直播。可尝试其他房间或可用的媒体直链。')
   const selected = !quality || quality === 'auto' ? choices[0] : choices.find(item => item.id === quality)
-  if (!selected) return failure('unsupported-url', '抖音直播间已不提供所选画质', '请重新载入房间，然后从当前可用画质中选择')
+  if (!selected) {
+    return {
+      ok: false,
+      failure: {
+        code: 'unsupported-url',
+        reason: 'quality-unavailable',
+        message: '抖音直播间已不提供所选画质',
+        hint: '请重新载入房间，然后从当前可用画质中选择',
+      },
+    }
+  }
   const channel = data.webRoom ?? data.roomId
   if (!channel) return failure('upstream-error', '无法确认抖音直播间身份', RETRY_HINT)
   const endpoints: Array<{ url: string; kind: 'progressive' | 'hls' }> = []

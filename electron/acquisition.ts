@@ -748,7 +748,7 @@ export class Acquisition implements AcquisitionService {
             // When auto-pinned Douyin reconnects and the previously active tier vanished,
             // fall back explicitly to 'auto' and attach a clear downgrade note rather than looping or silently drifting.
             if (detected === 'douyin' && pinnedDouyinAuto && targetQuality && targetQuality !== 'auto'
-              && !resolved.ok && resolved.failure.code === 'unsupported-url' && stillOwned()) {
+              && !resolved.ok && resolved.failure.code === 'unsupported-url' && resolved.failure.reason === 'quality-unavailable' && stillOwned()) {
               const fallbackResolved = await this.runWithExtractionGuard(network, false, guardedNetwork =>
                 this.resolveInput(reconnectInput, platform, 'auto', false, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex),
               )
@@ -2033,11 +2033,12 @@ export class Acquisition implements AcquisitionService {
   }
 
   private emitSubscriberState(state: BufferState): void {
-    const serialized = JSON.stringify(state)
-    if (this.lastEmittedStates.get(state.role) === serialized) return
-    this.lastEmittedStates.set(state.role, serialized)
+    const { runId: _runId, packetProgress: _packetProgress, ...publicState } = state
+    const serialized = JSON.stringify(publicState)
+    if (this.lastEmittedStates.get(publicState.role) === serialized) return
+    this.lastEmittedStates.set(publicState.role, serialized)
     for (const listener of this.subscribers) {
-      try { listener(structuredClone(state)) } catch { /* Isolate observers. */ }
+      try { listener(structuredClone(publicState)) } catch { /* Isolate observers. */ }
     }
   }
 
@@ -2519,7 +2520,7 @@ export class Acquisition implements AcquisitionService {
         }
         if (state.state === 'stalled' || state.state === 'reconnecting') {
           if (state.failure) lastFailure = normalizeStateFailure(state)
-          if (!inUnsealedFailure && lastCompleteSegments === 0) {
+          if (!inUnsealedFailure) {
             unsealedRunFailures += 1
             inUnsealedFailure = true
           }

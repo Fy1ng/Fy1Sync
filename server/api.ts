@@ -173,7 +173,11 @@ export function sanitizedFailure(result: ResolveResult): ResolveResult {
     restricted: '平台限制了此媒体的访问',
     'needs-manual-url': '平台没有提供可播放地址',
   }
-  const preservedReason = reason === 'room-banned' || reason === 'sign-in' ? reason : undefined
+  const preservedReason = reason === 'room-banned'
+    || reason === 'sign-in'
+    || (result.failure.code === 'unsupported-url' && reason === 'quality-unavailable')
+    ? reason
+    : undefined
   const message = preservedReason === 'room-banned' ? '直播间正在整改或已被封禁' : messages[result.failure.code]
   const isPlatformRefusal = result.failure.code === 'not-live'
     || result.failure.code === 'room-not-found'

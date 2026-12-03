@@ -200,9 +200,10 @@ export function sanitizeRefusalDetail(failure: StreamFailure, rawDetail: unknown
   const inspect = (node: unknown, depth: number) => {
     if (!node || typeof node !== 'object' || Array.isArray(node) || depth > 8) return
     const obj = node as Record<string, unknown>
-    if (safe.code === undefined || safe.code === 'restricted') {
-      if (typeof obj.code === 'number' && Number.isSafeInteger(obj.code)) safe.code = obj.code
-      else if (typeof obj.code === 'string' && (
+    if (typeof obj.code === 'number' && Number.isSafeInteger(obj.code)) {
+      if (typeof safe.code !== 'number') safe.code = obj.code
+    } else if (safe.code === undefined || safe.code === 'restricted') {
+      if (typeof obj.code === 'string' && (
         Object.hasOwn(STREAM_REFUSAL_REASONS, obj.code)
         || NON_RETRYABLE_FIXED_CODES.has(obj.code)
         || (safe.code === undefined && Object.hasOwn(STREAM_REFUSAL_CODES, obj.code))

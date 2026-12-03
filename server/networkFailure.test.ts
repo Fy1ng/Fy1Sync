@@ -291,5 +291,20 @@ describe('sanitized stream failures', () => {
       nonRetryable: true,
     })
     expect(JSON.stringify(genericFailureWithSpecificCause)).not.toMatch(/SECRET_PATH_TOKEN|stderr/)
+
+    // Nested numeric platform error code (-101) must take precedence over outer wrapper string ('login-required').
+    const wrappedNumeric = classifyNetworkFailure(new StreamFailureError({
+      stage: 'resolve',
+      code: 'login-required',
+      message: '平台要求登录',
+      detail: { code: -101, message: '账号未登录 https://api.live.bilibili.com/sig/SECRET_TOKEN' },
+    }), 'resolve')
+    expect(wrappedNumeric).toMatchObject({
+      stage: 'resolve',
+      code: 'login-required',
+      nonRetryable: true,
+      detail: { code: -101 },
+    })
+    expect(JSON.stringify(wrappedNumeric)).not.toMatch(/SECRET_TOKEN|账号未登录/)
   })
 })
