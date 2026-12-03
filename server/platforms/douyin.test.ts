@@ -207,5 +207,55 @@ describe('Douyin stream resolution', () => {
     if (!result.ok) return
     expect(proxify).toHaveBeenCalledWith('https://pull-hls-l11.douyincdn.com/stage/stream-7777777.m3u8')
     expect(result.stream.url).toBe(`http://127.0.0.1:43210/media?u=${encodeURIComponent('https://pull-hls-l11.douyincdn.com/stage/stream-7777777.m3u8')}`)
+    expect(result.stream.cdnLineCount).toBe(1)
+  })
+
+  it('alternates from FLV to same-tier HLS on reconnect via lineAttempt and sets cdnLineCount=2', async () => {
+    const attempt0 = await resolveDouyin('100', deps({ lineAttempt: 0 }))
+    const attempt1 = await resolveDouyin('100', deps({ lineAttempt: 1 }))
+    const attempt2 = await resolveDouyin('100', deps({ lineAttempt: 2 }))
+    expect(attempt0).toMatchObject({
+      ok: true,
+      stream: { quality: 'origin', kind: 'progressive', cdnLineCount: 2, url: expect.stringContaining('fixture-high.flv') },
+    })
+    expect(attempt1).toMatchObject({
+      ok: true,
+      stream: { quality: 'origin', kind: 'hls', cdnLineCount: 2, url: expect.stringContaining('fixture-high.m3u8') },
+    })
+    expect(attempt2).toMatchObject({
+      ok: true,
+      stream: { quality: 'origin', kind: 'progressive', cdnLineCount: 2, url: expect.stringContaining('fixture-high.flv') },
+    })
+
+    // Single-endpoint tier reports cdnLineCount=1 and stays on the available protocol across attempts.
+    const room = syntheticDouyinRoom()
+    const streams = JSON.parse(room.stream_url.live_core_sdk_data.pull_data.stream_data)
+    streams.data.origin.main.hls = ''
+    room.stream_url.live_core_sdk_data.pull_data.stream_data = JSON.stringify(streams)
+    const flvOnly = await resolveDouyin('100', deps({ lineAttempt: 1, fetchText: async () => syntheticDouyinPage(room) }))
+    expect(flvOnly).toMatchObject({
+      ok: true,
+      stream: { quality: 'origin', kind: 'progressive', cdnLineCount: 1, url: expect.stringContaining('fixture-high.flv') },
+    })
+    if (flvOnly.ok) {
+      expect(flvOnly.stream.mediaAccess?.entry).toBe(false)
+      expect(flvOnly.stream.mediaAccess?.scope.permits(new URL('http://127.0.0.1/live.m3u8'), ['127.0.0.1'], false)).toBe(false)
+    }
+
+    // Backup HLS tagged codec=hev1 or pointing at a loopback host must be excluded from rotation.
+    for (const rejectedHls of [
+      'https://media.douyincdn.com/fixture-high.m3u8?codec=hev1',
+      'http://127.0.0.1:8080/fixture-high.m3u8',
+    ]) {
+      const guardedRoom = syntheticDouyinRoom()
+      const guardedStreams = JSON.parse(guardedRoom.stream_url.live_core_sdk_data.pull_data.stream_data)
+      guardedStreams.data.origin.main.hls = rejectedHls
+      guardedRoom.stream_url.live_core_sdk_data.pull_data.stream_data = JSON.stringify(guardedStreams)
+      const guarded = await resolveDouyin('100', deps({ lineAttempt: 1, fetchText: async () => syntheticDouyinPage(guardedRoom) }))
+      expect(guarded).toMatchObject({
+        ok: true,
+        stream: { quality: 'origin', kind: 'progressive', cdnLineCount: 1, url: expect.stringContaining('fixture-high.flv') },
+      })
+    }
   })
 })

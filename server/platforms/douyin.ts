@@ -1,5 +1,6 @@
 /** Public live acquisition with optional scoped credentials. No page scripts are executed. */
 import { parseDouyinInput, type DouyinInput } from '../../src/core/douyinInput'
+import { localMediaHost, mediaChild, mediaEntry } from '../mediaAccess'
 import { StreamFailureError } from '../networkFailure'
 import { asRecord, parseDouyinPage, parseDouyinWebResponse, type DouyinRoomData, type JsonRecord } from './douyinPage'
 import { failure, type PlatformPage, type QualityOption, type ResolveResult, type ResolverDeps } from './types'
@@ -27,9 +28,10 @@ function mediaUrl(raw: unknown, kind: 'flv' | 'hls'): string | undefined {
   try {
     const url = new URL(raw)
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash
+      || localMediaHost(url.hostname)
       || !(kind === 'flv' ? /\.flv$/i : /\.m3u8$/i).test(url.pathname)) return undefined
     const codec = url.searchParams.get('codec') ?? ''
-    if (/h265|hevc|hvc1|bytevc1/i.test(codec)) return undefined
+    if (/h265|hevc|hvc1|hev1|dvh1|dvhe|bytevc1/i.test(codec)) return undefined
     return url.href
   } catch { return undefined }
 }
@@ -97,9 +99,17 @@ function fromRoom(data: DouyinRoomData, deps: ResolverDeps, quality?: string): R
   if (!selected) return failure('unsupported-url', '抖音直播间已不提供所选画质', '请重新载入房间，然后从当前可用画质中选择')
   const channel = data.webRoom ?? data.roomId
   if (!channel) return failure('upstream-error', '无法确认抖音直播间身份', RETRY_HINT)
+  const endpoints: Array<{ url: string; kind: 'progressive' | 'hls' }> = []
+  if (selected.flv) endpoints.push({ url: selected.flv, kind: 'progressive' })
+  if (selected.hls) endpoints.push({ url: selected.hls, kind: 'hls' })
+  const lineAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
+    ? deps.lineAttempt : 0
+  const active = endpoints[lineAttempt % endpoints.length]!
   return { ok: true, stream: {
     platform: 'douyin', channel, sourceRoom: data.roomId ?? channel,
-    url: deps.proxify(selected.flv ?? selected.hls!), kind: selected.flv ? 'progressive' : 'hls',
+    mediaAccess: mediaChild(mediaEntry(REFERER)),
+    url: deps.proxify(active.url), kind: active.kind,
+    cdnLineCount: endpoints.length,
     requiresProxy: true, headers: { ...HEADERS },
     label: `抖音 / ${cleanText(data.title, 160) || channel}`,
     qualities: choices.map(({ id, label, height, fps }) => ({ id, label, ...(height ? { height } : {}), ...(fps ? { fps } : {}) })),

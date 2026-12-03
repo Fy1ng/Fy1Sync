@@ -58,7 +58,8 @@ describe('Bilibili actual upstream quality', () => {
         Cookie: 'SESSDATA=fixture-private-session; DedeUserID=42',
       },
     })
-    expect(result).toMatchObject({ ok: true, stream: { quality: '150' } })
+    // Higher actual current_qn (HEVC 250) now outranks lower AVC 150 when requested qn=400 is not delivered.
+    expect(result).toMatchObject({ ok: true, stream: { quality: '250', videoCodec: 'hevc' } })
     expect(result.ok && result.stream.notes?.join(' ')).toContain('请检查哔哩哔哩登录状态或该直播间画质限制')
     expect(result.ok && result.stream.notes?.join(' ')).not.toContain('未登录')
     expect(JSON.stringify(result)).not.toMatch(/SESSDATA|DedeUserID|fixture-private-session|Cookie/)
@@ -103,12 +104,13 @@ describe('Bilibili actual upstream quality', () => {
     expect(deps.fetchJson).not.toHaveBeenCalled()
   })
 
-  it('requests the selected qn and reports the actual AVC rendition and advertised options', async () => {
+  it('requests the selected qn and picks the highest playable rendition when exact qn is unavailable', async () => {
     const deps = dependencies('400')
     const result = await resolveBilibili('12345', deps)
     expect(new URL(vi.mocked(deps.fetchJson).mock.calls[0]![0]).searchParams.get('qn')).toBe('400')
+    // HEVC 250 outranks AVC 150 on unmatched requested qn=400; equal-qn ties still prefer AVC.
     expect(result).toMatchObject({ ok: true, stream: {
-      quality: '150', qualities: [
+      quality: '250', videoCodec: 'hevc', qualities: [
         { id: '10000', label: '原画', requiresLogin: true },
         { id: '400', label: '蓝光', requiresLogin: true },
         { id: '250', label: '超清', videoCodec: 'hevc' },
@@ -117,9 +119,17 @@ describe('Bilibili actual upstream quality', () => {
     } })
     expect(result.ok && result.stream.qualities?.[2]).not.toHaveProperty('requiresLogin')
     expect(result.ok && result.stream.qualities?.[3]).not.toHaveProperty('requiresLogin')
-    expect(result.ok && result.stream.url).toBe('https://fixture.bilivideo.com/avc.m3u8?sig=fixture')
-    expect(result.ok && result.stream.notes?.join(' ')).toContain('所选画质不可用，已切换为高清')
+    expect(result.ok && result.stream.url).toBe('https://fixture.bilivideo.com/hevc.m3u8')
+    expect(result.ok && result.stream.notes?.join(' ')).toContain('所选画质不可用，已切换为超清')
     expect(result.ok && result.stream.notes?.join(' ')).not.toContain('未登录')
+
+    // On equal delivered current_qn (both 250), AVC still beats HEVC.
+    const tieResult = await resolveBilibili('12345', dependencies('400', fixture(250)))
+    expect(tieResult).toMatchObject({
+      ok: true,
+      stream: { quality: '250', url: 'https://fixture.bilivideo.com/avc.m3u8?sig=fixture' },
+    })
+    if (tieResult.ok) expect(tieResult.stream.videoCodec).toBeUndefined()
   })
 
   it('uses TS original quality when the preferred fMP4 rendition is capped at super clear', async () => {
@@ -484,8 +494,9 @@ describe('Bilibili actual upstream quality', () => {
     const result = await resolveBilibili('12345', dependencies(undefined, payload))
     expect(result.ok).toBe(true)
     if (!result.ok) return
-    // AVC 250 wins sorting over HEVC 400 and Dolby 401 on anonymous auto load.
-    expect(result.stream.quality).toBe('250')
+    // Higher-qn AAC HEVC 400 outranks lower-qn AVC 250, while compatible AAC still outranks Dolby 401 on auto load.
+    expect(result.stream.quality).toBe('400')
+    expect(result.stream.videoCodec).toBe('hevc')
     const q10000 = result.stream.qualities?.find(q => q.id === '10000')
     const q401 = result.stream.qualities?.find(q => q.id === '401')
     const q400 = result.stream.qualities?.find(q => q.id === '400')
@@ -539,5 +550,306 @@ describe('Bilibili actual upstream quality', () => {
     expect(ids).toEqual(['400', '250', '150'])
     expect(result.stream.qualities?.find(q => q.id === '400')).toMatchObject({ id: '400', videoCodec: 'hevc' })
     expect(result.stream.qualities?.find(q => q.id === '150')?.audioCodec).toBeUndefined()
+  })
+
+  it('prefers higher actual current_qn (HEVC 10000) over lower AVC 250 when requested qn=20000 is not delivered', async () => {
+    const payload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 250, desc: '超清' }, { qn: 10000, desc: '原画' }, { qn: 20000, desc: '4K' }],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [
+                  { codec_name: 'avc', current_qn: 250, accept_qn: [250, 10000, 20000], base_url: '/250-avc.m3u8', url_info: [{ host: 'https://d1--cn-gotcha01.bilivideo.com' }] },
+                  { codec_name: 'hevc', current_qn: 10000, accept_qn: [250, 10000, 20000], base_url: '/10000-hevc.m3u8', url_info: [{ host: 'https://d1--cn-gotcha01.bilivideo.com' }] },
+                ],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    const result = await resolveBilibili('12345', dependencies('20000', payload))
+    expect(result).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '10000',
+        videoCodec: 'hevc',
+        url: 'https://d1--cn-gotcha01.bilivideo.com/10000-hevc.m3u8',
+      },
+    })
+  })
+
+  it('deprioritizes mcdn/PCDN hosts behind official CDNs while retaining them at the tail of the rotation pool', async () => {
+    const payload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 10000, desc: '原画' }],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [{
+                  codec_name: 'avc',
+                  current_qn: 10000,
+                  accept_qn: [10000],
+                  base_url: '/live.m3u8',
+                  url_info: [
+                    { host: 'https://xy112x34x56x78xy.mcdn.bilivideo.cn:486', extra: '?node=mcdn' },
+                    { host: 'https://pcdn-node.szbdyd.com', extra: '?node=pcdn' },
+                    { host: 'https://d1--cn-gotcha04.bilivideo.com', extra: '?node=gotcha' },
+                    { host: 'https://cn-sh-ct-01-12.bilivideo.com', extra: '?node=edge' },
+                  ],
+                }],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    const hosts: string[] = []
+    for (const lineAttempt of [0, 1, 2, 3]) {
+      const deps = dependencies('10000', payload)
+      deps.lineAttempt = lineAttempt
+      const result = await resolveBilibili('12345', deps)
+      expect(result).toMatchObject({ ok: true, stream: { cdnLineCount: 4 } })
+      if (result.ok) hosts.push(new URL(result.stream.url).hostname)
+    }
+    expect(hosts).toEqual([
+      'd1--cn-gotcha04.bilivideo.com',
+      'cn-sh-ct-01-12.bilivideo.com',
+      'xy112x34x56x78xy.mcdn.bilivideo.cn',
+      'pcdn-node.szbdyd.com',
+    ])
+
+    // When only mcdn hosts are returned, playback still succeeds without dropping them.
+    const mcdnOnly = structuredClone(payload)
+    mcdnOnly.data.playurl_info.playurl.stream[0]!.format[0]!.codec[0]!.url_info = [
+      { host: 'https://xy112x34x56x78xy.mcdn.bilivideo.cn:486', extra: '?node=mcdn' },
+    ]
+    expect(await resolveBilibili('12345', dependencies('10000', mcdnOnly))).toMatchObject({
+      ok: true,
+      stream: { cdnLineCount: 1, url: 'https://xy112x34x56x78xy.mcdn.bilivideo.cn:486/live.m3u8?node=mcdn' },
+    })
+  })
+
+  it('surfaces a transparent downgrade notice on authenticated auto load when higher accept_qn tiers exist', async () => {
+    for (const autoQ of [undefined, 'auto'] as const) {
+      const deps = dependencies(autoQ, fixture(250, [150, 250, 400, 10000]))
+      deps.cookieHeader = vi.fn(async () => 'SESSDATA=fixture-expired-cookie; DedeUserID=42')
+      const result = await resolveBilibili('12345', deps)
+      expect(result).toMatchObject({
+        ok: true,
+        stream: {
+          quality: '250',
+          notes: ['请求原画，当前返回超清（请检查哔哩哔哩登录状态或该直播间画质限制）'],
+        },
+      })
+      expect(JSON.stringify(result)).not.toContain('fixture-expired-cookie')
+    }
+
+    // No false warning when the room genuinely advertises no tier higher than the returned qn.
+    const cappedRoomDeps = dependencies('auto', fixture(250, [150, 250]))
+    cappedRoomDeps.cookieHeader = vi.fn(async () => 'SESSDATA=fixture-valid-cookie; DedeUserID=42')
+    const cappedResult = await resolveBilibili('12345', cappedRoomDeps)
+    expect(cappedResult).toMatchObject({ ok: true, stream: { quality: '250', notes: [] } })
+
+    // No false warning when a higher tier (401 Dolby) WAS delivered and unrequested 15000 exceeds auto's 10000 ceiling.
+    const dolbySkipPayload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 250, desc: '超清' }, { qn: 401, desc: '蓝光(杜比)' }, { qn: 15000, desc: '2K' }],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [
+                  { codec_name: 'avc', current_qn: 401, accept_qn: [250, 401, 15000], dolby_type: 1, base_url: '/401.m3u8', url_info: [{ host: 'https://d1--cn-gotcha01.bilivideo.com' }] },
+                  { codec_name: 'avc', current_qn: 250, accept_qn: [250, 401, 15000], base_url: '/250.m3u8', url_info: [{ host: 'https://d1--cn-gotcha01.bilivideo.com' }] },
+                ],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    const dolbySkipDeps = dependencies('auto', dolbySkipPayload)
+    dolbySkipDeps.cookieHeader = vi.fn(async () => 'SESSDATA=fixture-valid-cookie; DedeUserID=42')
+    expect(await resolveBilibili('12345', dolbySkipDeps)).toMatchObject({ ok: true, stream: { quality: '250', notes: [] } })
+  })
+
+  it('keeps lower-tier codec fallback within requested qn budget across audio codecs instead of jumping upward', async () => {
+    const payload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 80, desc: '流畅' }, { qn: 150, desc: '高清' }, { qn: 250, desc: '超清' }, { qn: 400, desc: '蓝光' }, { qn: 401, desc: '蓝光(杜比)' }, { qn: 10000, desc: '原画' }, { qn: 15000, desc: '2K' }],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [
+                  { codec_name: 'hevc', current_qn: 400, accept_qn: [80, 150, 250, 400], base_url: '/400-hevc.m3u8', url_info: [{ host: 'https://d1--cn-gotcha01.bilivideo.com' }] },
+                  { codec_name: 'avc', current_qn: 80, accept_qn: [80, 150, 250, 400], base_url: '/80-avc.m3u8', url_info: [{ host: 'https://d1--cn-gotcha01.bilivideo.com' }] },
+                ],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    // Requesting qn=150 (e.g. during codec fallback capped at 250) must choose 80 AVC (<=150), not jump up to 400 HEVC.
+    expect(await resolveBilibili('12345', dependencies('150', payload))).toMatchObject({
+      ok: true,
+      stream: { quality: '80', url: 'https://d1--cn-gotcha01.bilivideo.com/80-avc.m3u8' },
+    })
+
+    // When all delivered candidates exceed requested qn=150, choose the closest tier (250 over 400).
+    const aboveOnly = structuredClone(payload)
+    aboveOnly.data.playurl_info.playurl.stream[0]!.format[0]!.codec[1]!.current_qn = 250
+    aboveOnly.data.playurl_info.playurl.stream[0]!.format[0]!.codec[1]!.base_url = '/250-avc.m3u8'
+    expect(await resolveBilibili('12345', dependencies('150', aboveOnly))).toMatchObject({
+      ok: true,
+      stream: { quality: '250', url: 'https://d1--cn-gotcha01.bilivideo.com/250-avc.m3u8' },
+    })
+
+    // Across audio codecs: requesting 10000 must stay within budget (401 E-AC-3) instead of jumping up to 15000 AAC,
+    // and requesting 400 with only 401 E-AC-3 + 10000 AAC must pick closer 401 rather than jumping to 10000.
+    const crossAudioJump = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 400, desc: '蓝光' }, { qn: 401, desc: '蓝光(杜比)' }, { qn: 10000, desc: '原画' }, { qn: 15000, desc: '2K' }],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [
+                  { codec_name: 'hevc', current_qn: 401, accept_qn: [401, 15000], dolby_type: 1, base_url: '/401-eac3.m3u8', url_info: [{ host: 'https://d1--cn-gotcha01.bilivideo.com' }] },
+                  { codec_name: 'avc', current_qn: 15000, accept_qn: [401, 15000], base_url: '/15000-aac.m3u8', url_info: [{ host: 'https://d1--cn-gotcha01.bilivideo.com' }] },
+                ],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    expect(await resolveBilibili('12345', dependencies('10000', crossAudioJump))).toMatchObject({
+      ok: true,
+      stream: { quality: '401', audioCodec: 'eac3' },
+    })
+    crossAudioJump.data.playurl_info.playurl.stream[0]!.format[0]!.codec[1]!.current_qn = 10000
+    expect(await resolveBilibili('12345', dependencies('400', crossAudioJump))).toMatchObject({
+      ok: true,
+      stream: { quality: '401', audioCodec: 'eac3' },
+    })
+  })
+
+  it('merges duplicate same-tier codec entries into one official-first rotation pool, preserves all hdr_qn flags, rejects control-char/URL labels, and blocks loopback hosts', async () => {
+    const payload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [
+              { qn: 10000, desc: 'https://signed.invalid/?token=SECRET_DESC' },
+              { qn: 250, desc: 'fixture\u0000label' },
+              { qn: 150, desc: 'fixture\u009blabel' },
+            ],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [
+                  { codec_name: 'avc', current_qn: 250, accept_qn: [150, 250, 10000], base_url: '/live.m3u8', url_info: [{ host: 'https://edge.szbdyd.com.' }, { host: 'http://127.0.0.1:8080' }] },
+                  { codec_name: 'avc', current_qn: 250, accept_qn: [150, 250, 10000], base_url: '/live.m3u8', url_info: [{ host: 'https://d1--cn-gotcha01.bilivideo.com:443' }, { host: 'https://d1--cn-gotcha01.bilivideo.com' }] },
+                ],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    const deps0 = dependencies('auto', payload)
+    deps0.cookieHeader = vi.fn(async () => 'SESSDATA=fixture-cookie; DedeUserID=42')
+    const r0 = await resolveBilibili('12345', deps0)
+    expect(r0).toMatchObject({
+      ok: true,
+      stream: {
+        cdnLineCount: 2,
+        url: 'https://d1--cn-gotcha01.bilivideo.com:443/live.m3u8',
+        notes: ['请求原画，当前返回超清（请检查哔哩哔哩登录状态或该直播间画质限制）'],
+        qualities: [
+          { id: '10000', label: '原画' },
+          { id: '250', label: '超清' },
+          { id: '150', label: '高清' },
+        ],
+      },
+    })
+    expect(JSON.stringify(r0)).not.toMatch(/SECRET_DESC|fixturelabel|\u009b/)
+    if (r0.ok) {
+      expect(r0.stream.mediaAccess?.entry).toBe(false)
+      expect(r0.stream.mediaAccess?.scope.permits(new URL('http://127.0.0.1/live.m3u8'), ['127.0.0.1'], false)).toBe(false)
+    }
+
+    const deps1 = dependencies('auto', payload)
+    deps1.lineAttempt = 1
+    const r1 = await resolveBilibili('12345', deps1)
+    expect(r1).toMatchObject({
+      ok: true,
+      stream: { cdnLineCount: 2, url: 'https://edge.szbdyd.com./live.m3u8' },
+    })
+
+    // Merging two HDR HEVC entries in the same bucket preserves hdr: true for every distinct hdr_qn.
+    const mergedHdrPayload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 10000, desc: '原画' }, { qn: 20000, desc: '4K' }, { qn: 25000, desc: '原画真彩' }],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [
+                  { codec_name: 'hevc', current_qn: 10000, accept_qn: [10000, 20000], hdr_type: 1, hdr_qn: 20000, base_url: '/hdr.m3u8', url_info: [{ host: 'https://edge.szbdyd.com' }] },
+                  { codec_name: 'hevc', current_qn: 10000, accept_qn: [10000, 25000], hdr_type: 1, hdr_qn: 25000, base_url: '/hdr.m3u8', url_info: [{ host: 'https://d1--cn-gotcha01.bilivideo.com' }] },
+                ],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    const mergedHdr = await resolveBilibili('12345', dependencies('10000', mergedHdrPayload))
+    expect(mergedHdr).toMatchObject({
+      ok: true,
+      stream: {
+        cdnLineCount: 2,
+        url: 'https://d1--cn-gotcha01.bilivideo.com/hdr.m3u8',
+        qualities: [
+          { id: '25000', label: '原画真彩', videoCodec: 'hevc', hdr: true },
+          { id: '20000', label: '4K', videoCodec: 'hevc', hdr: true },
+          { id: '10000', label: '原画', videoCodec: 'hevc', hdr: true },
+        ],
+      },
+    })
   })
 })
