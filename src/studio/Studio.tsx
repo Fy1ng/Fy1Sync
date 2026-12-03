@@ -9,7 +9,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
-import { useChromeInsets, useDockFold, useFullscreen, useMediaMount, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
+import { useChromeInsets, useDockFold, useFullscreen, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle, type ShortcutAction } from '../app/shortcuts'
 import { useCamera } from '../app/useCamera'
@@ -42,7 +42,22 @@ import { ErrorText } from '../ui/ErrorDetails'
 import { setNoticeSink, syncLiveNotices } from './douyu/followingNotices'
 import { SettingsSheet, type SettingsSection, type SettingsTarget } from './SettingsSheet'
 import { SourceChip } from './SourceChip'
-import { SourceLoaderProvider, useSourceLoader } from './sources'
+import { ROLE_LABEL, SourceLoaderProvider, useSourceLoader } from './sources'
+import {
+  classifyOfficialHealth,
+  enterQuickSwitch,
+  INITIAL_QUICK_SWITCH_STATE,
+  isOfficialReadyForRecovery,
+  mapManualInterventionReason,
+  nextQuickSwitchTickMs,
+  quickSwitchPipBadge,
+  quickSwitchPromptModel,
+  reconcileQuickSwitch,
+  shouldAutoReturnNow,
+  surrenderQuickSwitch,
+  type QuickSwitchState,
+  type ReconcileQuickSwitchInput,
+} from './cameraQuickSwitch'
 import { ADD_STREAM_POPOVER, ExtraStreams } from './streams/ExtraStreams'
 import { AutoAlign, HuyaFallbackPrompt, nudgeStepFor, PlaybackRecoveryPrompt, startAutoAlign, SyncCapsule, useNudge } from './sync'
 import { PeerSyncControl } from './peerSync'
@@ -148,18 +163,31 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   const [previewHidden, setPreviewHidden] = useState(false)
   const [previewPlaced, setPreviewPlaced] = useState(() => loadPreviewWindow() !== null)
   const [previewResetToken, setPreviewResetToken] = useState(0)
+  const [quickSwitch, setQuickSwitch] = useState<QuickSwitchState>(INITIAL_QUICK_SWITCH_STATE)
+  const quickSwitchRef = useRef<QuickSwitchState>(quickSwitch)
+  const updateQuickSwitchSync = useCallback((updater: QuickSwitchState | ((current: QuickSwitchState) => QuickSwitchState)) => {
+    const next = typeof updater === 'function' ? updater(quickSwitchRef.current) : updater
+    if (next === quickSwitchRef.current) return
+    quickSwitchRef.current = next
+    setQuickSwitch(next)
+  }, [])
   const resetPreviewWindow = useCallback(() => {
     clearPreviewWindow()
     setPreviewPlaced(false)
     setPreviewResetToken((token) => token + 1)
     setPreviewHidden(false)
-  }, [])
+    updateQuickSwitchSync((current) => current.previewDismissedDuringSwitch
+      ? { ...current, previewDismissedDuringSwitch: false }
+      : current)
+  }, [updateQuickSwitchSync])
   const [addingStream, setAddingStream] = useState(false)
   // 赛程 opens over 添加直播间 or the player and closes back to whichever is behind it.
   const [scheduleFrom, setScheduleFrom] = useState<'intake' | 'source' | null>(null)
   const scheduleOpen = scheduleFrom !== null
   const openRecords = useCallback((tab: RecordsTab, uid?: string) => setSettingsAt({ section: 'records', records: { tab, uid } }), [])
   const loader = useSourceLoader()
+  const loaderRef = useRef(loader)
+  loaderRef.current = loader
   const composer = useComposer()
   usePlaybackHeartbeat()
   const theater = useRef<HTMLDivElement | null>(null)
@@ -209,6 +237,213 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   const otherRole: SourceRole = mainRole === 'official' ? 'commentary' : 'official'
   const mainMedia = snapshot.media[mainRole]
   const otherMedia = snapshot.media[otherRole]
+  const officialMedia = snapshot.media.official
+  const officialLoad = loader.state.official
+  const officialBuffer = snapshot.buffers.official
+  const officialCurrentBuffer = officialBuffer && (!officialLoad.busy || officialBuffer !== officialLoad.staleBuffer)
+    ? officialBuffer
+    : null
+  const officialHealth = classifyOfficialHealth({
+    status: officialMedia.status,
+    buffering: officialMedia.buffering,
+    paused: officialMedia.paused,
+    seeking: officialMedia.seeking,
+    hasError: officialMedia.error !== null,
+    bufferState: officialCurrentBuffer?.state ?? null,
+    stallOngoing: snapshot.playbackDiagnostics.official?.ongoing === true,
+    loadingBusy: officialLoad.busy,
+    hasLoadProblem: officialLoad.problem !== null,
+  })
+  const [quickSwitchTick, setQuickSwitchTick] = useState(0)
+  const suppressedRepeatCodesRef = useRef<Set<string>>(new Set())
+  const officialSourceRevision = session.sourceRevision('official')
+  const commentarySourceRevision = session.sourceRevision('commentary')
+  const officialCommercialBreak = isCommercialBreakActive({
+    platform: officialMedia.descriptor?.platform,
+    status: officialMedia.status,
+    commercialBreak: officialBuffer?.commercialBreak,
+    bufferSeconds: officialBuffer?.seconds,
+    currentTime: officialMedia.currentTime,
+    timebase: officialMedia.timebase,
+  })
+  const quickSwitchInput: ReconcileQuickSwitchInput = {
+    mainRole,
+    officialStatus: officialMedia.status,
+    commentaryStatus: snapshot.media.commentary.status,
+    officialLoadingBusy: officialLoad.busy,
+    officialPaused: officialMedia.paused,
+    officialSeeking: officialMedia.seeking,
+    officialQualityBusy: snapshot.qualityBusy.official,
+    officialCommercialBreak,
+    officialHealth,
+    sourceRevisions: { official: officialSourceRevision, commentary: commentarySourceRevision },
+    autoSyncAuthorized: snapshot.autoSync.authorized,
+    autoSyncEnabled: snapshot.settings.autoSyncEnabled,
+    requestedOffsetSeconds: snapshot.requestedOffsetSeconds,
+    playing: snapshot.playing,
+  }
+  const readLiveQuickSwitchInput = useCallback((): ReconcileQuickSwitchInput => {
+    const liveSnap = session.snapshot
+    const liveMedia = session.engine.getState()
+    const liveOfficial = liveMedia.official
+    const officialElement = session.engine.element('official')
+    const liveLoad = loaderRef.current.state.official
+    const liveBuffer = liveSnap.buffers.official
+    const liveCurrentBuffer = liveBuffer && (!liveLoad.busy || liveBuffer !== liveLoad.staleBuffer)
+      ? liveBuffer
+      : null
+    const liveOfficialPaused = liveOfficial.paused || officialElement.paused
+    const liveOfficialSeeking = liveOfficial.seeking || officialElement.seeking
+    const liveHealth = classifyOfficialHealth({
+      status: liveOfficial.status,
+      buffering: liveOfficial.buffering,
+      paused: liveOfficialPaused,
+      seeking: liveOfficialSeeking,
+      hasError: liveOfficial.error !== null,
+      bufferState: liveCurrentBuffer?.state ?? null,
+      stallOngoing: liveSnap.playbackDiagnostics.official?.ongoing === true,
+      loadingBusy: liveLoad.busy,
+      hasLoadProblem: liveLoad.problem !== null,
+    })
+    const liveOfficialCommercialBreak = isCommercialBreakActive({
+      platform: liveOfficial.descriptor?.platform,
+      status: liveOfficial.status,
+      commercialBreak: liveBuffer?.commercialBreak,
+      bufferSeconds: liveBuffer?.seconds,
+      currentTime: liveOfficial.currentTime,
+      timebase: liveOfficial.timebase,
+    })
+    return {
+      mainRole: liveSnap.mainRole,
+      officialStatus: liveOfficial.status,
+      commentaryStatus: liveMedia.commentary.status,
+      officialLoadingBusy: liveLoad.busy,
+      officialPaused: liveOfficialPaused,
+      officialSeeking: liveOfficialSeeking,
+      officialQualityBusy: liveSnap.qualityBusy.official,
+      officialCommercialBreak: liveOfficialCommercialBreak,
+      officialHealth: liveHealth,
+      sourceRevisions: {
+        official: session.sourceRevision('official'),
+        commentary: session.sourceRevision('commentary'),
+      },
+      autoSyncAuthorized: session.autoSync.autoApplyAuthorized,
+      autoSyncEnabled: session.settings.autoSyncEnabled,
+      requestedOffsetSeconds: liveSnap.requestedOffsetSeconds,
+      playing: liveSnap.playing,
+    }
+  }, [session])
+
+  useEffect(() => session.subscribeManualIntervention((reason) => {
+    const mapped = mapManualInterventionReason(reason)
+    if (!mapped) return
+    updateQuickSwitchSync((current) => surrenderQuickSwitch(current, mapped))
+  }), [session, updateQuickSwitchSync])
+
+  useEffect(() => {
+    const currentState = quickSwitchRef.current
+    if (currentState.phase === 'idle') return
+    const nowMs = performance.now()
+    const liveInput = readLiveQuickSwitchInput()
+    const reconciled = reconcileQuickSwitch(currentState, liveInput, nowMs)
+    if (reconciled !== currentState) {
+      updateQuickSwitchSync(reconciled)
+      return
+    }
+    if (shouldAutoReturnNow(reconciled, liveInput, nowMs)) {
+      updateQuickSwitchSync(INITIAL_QUICK_SWITCH_STATE)
+      session.setMainRole('official')
+      session.notice('info', '官方画面已恢复，已自动切回')
+    }
+  }, [
+    quickSwitch,
+    quickSwitchTick,
+    mainRole,
+    officialMedia.status,
+    officialMedia.paused,
+    officialMedia.seeking,
+    snapshot.media.commentary.status,
+    officialLoad.busy,
+    snapshot.qualityBusy.official,
+    officialCommercialBreak,
+    officialHealth.kind,
+    officialSourceRevision,
+    commentarySourceRevision,
+    snapshot.autoSync.authorized,
+    snapshot.settings.autoSyncEnabled,
+    snapshot.requestedOffsetSeconds,
+    snapshot.playing,
+    readLiveQuickSwitchInput,
+    session,
+    updateQuickSwitchSync,
+  ])
+
+  useEffect(() => {
+    const delay = nextQuickSwitchTickMs(quickSwitch, snapshot.playing, performance.now())
+    if (delay === null) return
+    const timer = setTimeout(() => {
+      setQuickSwitchTick((count) => count + 1)
+    }, Math.max(1, delay))
+    return () => clearTimeout(timer)
+  }, [quickSwitch, quickSwitchTick, snapshot.playing])
+
+  const handleCameraQuickSwitch = useCallback((keyCode?: string) => {
+    const liveInput = readLiveQuickSwitchInput()
+    if (
+      liveInput.mainRole !== 'official'
+      || liveInput.officialStatus === 'empty'
+      || liveInput.commentaryStatus !== 'ready'
+    ) {
+      return
+    }
+    if (keyCode) suppressedRepeatCodesRef.current.add(keyCode)
+    const nextState = enterQuickSwitch({
+      officialDegraded: liveInput.officialHealth.degraded,
+      sourceRevisions: liveInput.sourceRevisions,
+      autoSyncAuthorized: liveInput.autoSyncAuthorized,
+      autoSyncEnabled: liveInput.autoSyncEnabled,
+      requestedOffsetSeconds: liveInput.requestedOffsetSeconds,
+      playing: liveInput.playing,
+    }, performance.now())
+    session.setMainRole('commentary')
+    updateQuickSwitchSync(nextState)
+  }, [readLiveQuickSwitchInput, session, updateQuickSwitchSync])
+
+  const handleQuickSwitchReturn = useCallback(() => {
+    updateQuickSwitchSync(INITIAL_QUICK_SWITCH_STATE)
+    session.setMainRole('official')
+  }, [session, updateQuickSwitchSync])
+
+  const handleQuickSwitchDismiss = useCallback(() => {
+    updateQuickSwitchSync((current) => surrenderQuickSwitch(current, 'dismissed'))
+  }, [updateQuickSwitchSync])
+
+  const quickSwitchControlsOfficialPreview = quickSwitch.phase !== 'idle' && otherRole === 'official'
+
+  const handlePreviewHide = useCallback(() => {
+    if (quickSwitchControlsOfficialPreview) {
+      updateQuickSwitchSync((current) => ({ ...current, previewDismissedDuringSwitch: true }))
+      return
+    }
+    setPreviewHidden(true)
+  }, [quickSwitchControlsOfficialPreview, updateQuickSwitchSync])
+
+  const canCameraQuickSwitch = mainRole === 'official'
+    && officialMedia.status !== 'empty'
+    && snapshot.media.commentary.status === 'ready'
+  const showCameraOverlay = camera.available
+    && camera.config !== null
+    && !(mainRole === 'commentary' && (quickSwitch.phase !== 'idle' || officialMedia.status !== 'empty'))
+  const cameraQuickSwitchHint = canCameraQuickSwitch
+    ? (officialHealth.degraded ? officialHealth.cameraHint : '点击切到解说')
+    : null
+  const showPreview = snapshot.media[otherRole].status !== 'empty'
+    && (quickSwitchControlsOfficialPreview ? !quickSwitch.previewDismissedDuringSwitch : !previewHidden)
+  const officialReadyNow = isOfficialReadyForRecovery(quickSwitchInput)
+  const previewStatusBadge = otherRole === 'official'
+    ? quickSwitchPipBadge(quickSwitch, officialHealth, officialReadyNow)
+    : null
+  const quickSwitchPrompt = quickSwitchPromptModel(quickSwitch, snapshot.playing)
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
     status: mainMedia.status,
@@ -229,8 +464,44 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   useEffect(() => {
     if (!mainCommercialBreak) setCommercialDismissed(false)
   }, [mainCommercialBreak, mainRole, mainMedia.descriptor?.url])
-  const mountMain = useMediaMount(mainRole)
-  const mountOther = useMediaMount(otherRole)
+
+  // Keep both `<video>` elements continuously connected across role swaps and PiP show/hide:
+  // relocating directly via `MediaEngine.mount` (`moveBefore`/`appendChild`) never invokes `element.remove()`.
+  const mainHostRef = useRef<HTMLDivElement | null>(null)
+  const pipMountRef = useRef<HTMLDivElement | null>(null)
+  const parkedHostRef = useRef<HTMLSpanElement | null>(null)
+  const otherRoleRef = useRef<SourceRole>(otherRole)
+  otherRoleRef.current = otherRole
+  const showPreviewRef = useRef<boolean>(showPreview)
+  showPreviewRef.current = showPreview
+  const handlePipMount = useCallback((node: HTMLDivElement | null) => {
+    const previous = pipMountRef.current
+    pipMountRef.current = node
+    if (node) {
+      // Restore the secondary `<video>` immediately on React 19 StrictMode child ref replays,
+      // where `ref(null)` -> `ref(node)` runs without re-triggering parent `useLayoutEffect`.
+      if (showPreviewRef.current) {
+        session.engine.mount(otherRoleRef.current, node)
+      }
+      return
+    }
+    if (previous && parkedHostRef.current?.isConnected) {
+      for (const role of SOURCE_ROLES) {
+        if (session.engine.element(role).parentElement === previous) {
+          session.engine.mount(role, parkedHostRef.current)
+        }
+      }
+    }
+  }, [session])
+  useLayoutEffect(() => {
+    const mainHost = mainHostRef.current
+    const secondaryHost = showPreview ? (pipMountRef.current ?? parkedHostRef.current) : parkedHostRef.current
+    if (mainHost) session.engine.mount(mainRole, mainHost)
+    if (secondaryHost) session.engine.mount(otherRole, secondaryHost)
+  }, [mainRole, otherRole, showPreview, session])
+  useEffect(() => () => {
+    for (const role of SOURCE_ROLES) session.engine.mount(role, null)
+  }, [session])
   const empty = snapshot.media.official.status === 'empty' && snapshot.media.commentary.status === 'empty'
 
   useEffect(() => { void session.boot() }, [session])
@@ -280,6 +551,10 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   const revealChrome = chrome.handlers.onKeyDown
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
+      if (event.repeat && suppressedRepeatCodesRef.current.has(event.code)) {
+        event.preventDefault()
+        return
+      }
       if (!session.settings.shortcutsEnabled || overlayOpen || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return
       if (event.isComposing || event.keyCode === 229) return
       if (hasOpenOverlay() || isInteractiveControlActivation(event)) return
@@ -302,16 +577,37 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
       const step = nudgeStepFor(event.shiftKey, smallStepSeconds, largeStepSeconds)
       const seekStep = event.shiftKey ? SEEK_SHORTCUT_STEPS.shift : SEEK_SHORTCUT_STEPS.normal
       const seek = (seconds: number): void => {
+        const media = session.snapshot.media
+        if (media.official.status === 'empty' && media.commentary.status === 'empty') return
+        revealChrome()
+        void session.seekLinkedPlayback(seconds)
+      }
+      const reloadCurrent = (): void => {
+        if (event.repeat) return
         const role = session.snapshot.mainRole
-        if (session.snapshot.media[role].status !== 'empty') void session.seekPlayback(role, seconds)
+        const media = session.snapshot.media[role]
+        const load = loaderRef.current.state[role]
+        if (media.status === 'empty' && !load.problem && !load.busy) return
+        if (media.descriptor?.platform === 'file') return
+        const buffer = session.snapshot.buffers[role]
+        const phase = buffer !== load.staleBuffer ? buffer?.state : undefined
+        const canRetryNow = !load.loggingIn && !load.updatingTool
+          && (!load.busy || phase === 'reconnecting' || phase === 'failed')
+        if (!canRetryNow) return
+        revealChrome()
+        session.notice('info', `正在刷新${ROLE_LABEL[role]}片源…`)
+        void loaderRef.current.retry(role)
       }
       switch (action) {
-        case 'togglePlayback': void session.togglePlaying(); break
+        case 'togglePlayback':
+          if (!event.repeat) void session.togglePlaying()
+          break
         case 'seekBack': seek(-seekStep); break
         case 'seekForward': seek(seekStep); break
         case 'nudgeBack': nudge('late', step); break
         case 'nudgeForward': nudge('early', step); break
         case 'autoAlign': startAutoAlign(session); break
+        case 'reloadMain': reloadCurrent(); break
         case 'toggleOfficialMute':
           if (!event.repeat) {
             session.toggleMute('official')
@@ -334,8 +630,20 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
         case 'toggleFullscreen': fullscreen.toggle(); break
       }
     }
+    const onKeyUp = (event: KeyboardEvent): void => {
+      suppressedRepeatCodesRef.current.delete(event.code)
+    }
+    const onBlur = (): void => {
+      suppressedRepeatCodesRef.current.clear()
+    }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
   }, [fullscreen, nudge, overlayOpen, revealChrome, session, setChat])
 
   useEffect(() => {
@@ -374,13 +682,25 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
               {SOURCE_ROLES.map((role) => (
                 <SourceChip key={role} role={role}
                   onSchedule={role === 'official' ? () => setScheduleFrom('source') : undefined}
-                  onShowPreview={previewHidden && role === otherRole && snapshot.media[role].status !== 'empty'
-                    ? () => setPreviewHidden(false) : null}
+                  onShowPreview={!showPreview && role === otherRole && snapshot.media[role].status !== 'empty'
+                    ? () => {
+                        if (quickSwitchControlsOfficialPreview) {
+                          updateQuickSwitchSync((current) => ({ ...current, previewDismissedDuringSwitch: false }))
+                        } else {
+                          setPreviewHidden(false)
+                        }
+                      } : null}
                   previewToggle={role === otherRole && snapshot.media[role].status !== 'empty'
                     ? {
-                        visible: !previewHidden,
-                        onChange: (visible) => setPreviewHidden(!visible),
-                        canReset: previewPlaced || previewHidden,
+                        visible: showPreview,
+                        onChange: (visible) => {
+                          if (quickSwitchControlsOfficialPreview) {
+                            updateQuickSwitchSync((current) => ({ ...current, previewDismissedDuringSwitch: !visible }))
+                          } else {
+                            setPreviewHidden(!visible)
+                          }
+                        },
+                        canReset: previewPlaced || !showPreview,
                         onReset: resetPreviewWindow,
                       }
                     : null} />
@@ -410,7 +730,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
             {(split) => {
               const stageInsets = split ? ZERO_INSETS : chromeInsets
               return <>
-                <div className="theater-main" ref={mountMain} data-role={mainRole} />
+                <div className="theater-main" ref={mainHostRef} data-role={mainRole} />
                 <DanmakuStage onReply={() => setChat(true)} />
                 {mainCommercialBreak && !commercialDismissed && (
                   <div className="commercial-banner" role="status" aria-live="polite">
@@ -421,24 +741,53 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
                     </button>
                   </div>
                 )}
-                {camera.available && camera.config && <CameraOverlay key={camera.room} config={camera.config} onWindow={camera.setWindow} stageRef={primary} fitStage={split} safeInsets={stageInsets} onUpscaleState={setCameraUpscale} />}
+                {showCameraOverlay && camera.config && (
+                  <CameraOverlay
+                    key={camera.room}
+                    config={camera.config}
+                    onWindow={camera.setWindow}
+                    stageRef={primary}
+                    fitStage={split}
+                    safeInsets={stageInsets}
+                    onUpscaleState={setCameraUpscale}
+                    onQuickSwitch={canCameraQuickSwitch ? handleCameraQuickSwitch : undefined}
+                    quickSwitchHint={cameraQuickSwitchHint}
+                    quickSwitchAlert={canCameraQuickSwitch && officialHealth.degraded}
+                  />
+                )}
 
-                {snapshot.media[otherRole].status !== 'empty' && !previewHidden ? (
+                {showPreview && (
                   <PreviewPip
                     role={otherRole}
-                    mountRef={mountOther}
+                    mountRef={handlePipMount}
                     stageRef={primary}
                     fitStage={split}
                     safeInsets={stageInsets}
                     resetToken={previewResetToken}
                     commercialBreak={otherCommercialBreak}
-                    onSwap={() => session.swapRoles()}
-                    onHide={() => setPreviewHidden(true)}
+                    statusBadge={previewStatusBadge}
+                    onSwap={() => {
+                      if (quickSwitchRef.current.phase !== 'idle') updateQuickSwitchSync(INITIAL_QUICK_SWITCH_STATE)
+                      session.swapRoles()
+                    }}
+                    onHide={handlePreviewHide}
                     onPlacedChange={setPreviewPlaced}
                   />
-                ) : (
-                  // The other element still needs a parent while hidden, or it would be detached.
-                  <span className="pip-parked" ref={mountOther} aria-hidden="true" />
+                )}
+                {/* Always-connected parking container so toggling PreviewPip or swapping roles never detaches a `<video>`. */}
+                <span className="pip-parked" ref={parkedHostRef} aria-hidden="true" />
+
+                {quickSwitchPrompt && (
+                  <div className="quick-switch-banner prompt" role="status" aria-live="polite" aria-label="官方画面恢复提示">
+                    <span className="quick-switch-dot" aria-hidden="true" />
+                    <span className="prompt-text">{quickSwitchPrompt.text}</span>
+                    <button type="button" className="btn-solid small" onClick={handleQuickSwitchReturn}>
+                      {quickSwitchPrompt.primaryLabel}
+                    </button>
+                    <button type="button" className="btn-quiet small" onClick={handleQuickSwitchDismiss}>
+                      {quickSwitchPrompt.dismissLabel}
+                    </button>
+                  </div>
                 )}
 
                 {empty && !intake && (

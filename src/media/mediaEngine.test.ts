@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { MediaDescriptor } from '../core/types'
 import { MediaEngine } from './mediaEngine'
@@ -411,6 +411,129 @@ describe('MediaEngine seek', () => {
     const pending = engine.seek('official', 60)
     engine.unload('official')
     await expect(pending).resolves.toBe(false)
+  })
+
+  it('does not swallow 0.05s or 0.10s fine nudges under the 0.12s coarse tolerance', async () => {
+    const engine = makeEngine()
+    await engine.load('official', descriptor())
+    const element = engine.element('official')
+    primeMediaElement(element, { duration: 600, currentTime: 100 })
+
+    const assigned: number[] = []
+    let time = 100
+    Object.defineProperty(element, 'currentTime', {
+      configurable: true,
+      get: () => time,
+      set: (value: number) => {
+        assigned.push(value)
+        time = value
+        element.dispatchEvent(new Event('seeked'))
+      },
+    })
+
+    await expect(engine.seek('official', 99.95)).resolves.toBe(true)
+    expect(assigned).toEqual([99.95])
+    expect(element.currentTime).toBe(99.95)
+
+    await expect(engine.seek('official', 99.85)).resolves.toBe(true)
+    expect(assigned).toEqual([99.95, 99.85])
+    expect(element.currentTime).toBe(99.85)
+  })
+
+  it('reports failure when a 0.05s fine seek emits seeked without actually moving, while keeping 0.12s keyframe tolerance on coarse seeks', async () => {
+    const engine = makeEngine()
+    await engine.load('official', descriptor())
+    const element = engine.element('official')
+    primeMediaElement(element, { duration: 600, currentTime: 100 })
+    const land = manualSeek(element)
+
+    // Fine 0.05s step where the decoder snapped back to the starting position (0 actual movement).
+    const stuckFine = engine.seek('official', 99.95)
+    land(100)
+    await expect(stuckFine).resolves.toBe(false)
+
+    // Even when element.seeking is already true (in-flight seek), a stale `seeked` arriving while
+    // `seeking === true` must be ignored, and the real `seeked` landing at origin must still fail.
+    let seeking = true
+    Object.defineProperty(element, 'seeking', { configurable: true, get: () => seeking })
+    const stuckWhileSeeking = engine.seek('official', 99.95)
+    let settledEarly = false
+    void stuckWhileSeeking.then(() => { settledEarly = true })
+    // Stale queued seeked from an older seek arrives while the newer seek is still in flight.
+    land(99.95)
+    await Promise.resolve()
+    expect(settledEarly).toBe(false)
+    // Real seeked arrives after seeking finishes, stuck back at 100 -> must fail.
+    seeking = false
+    land(100)
+    await expect(stuckWhileSeeking).resolves.toBe(false)
+
+    // Interleaved A -> B seek: A is superseded; a stale seeked arriving while B is still seeking
+    // cannot prematurely settle B, and B settles true only once seeking clears at B's target.
+    seeking = true
+    const seekA = engine.seek('official', 80)
+    const seekB = engine.seek('official', 70)
+    await expect(seekA).resolves.toBe(false)
+    let bSettled = false
+    void seekB.then(() => { bSettled = true })
+    land(70)
+    await Promise.resolve()
+    expect(bSettled).toBe(false)
+    seeking = false
+    land(70)
+    await expect(seekB).resolves.toBe(true)
+
+    // Exact 0.01s boundary (100.01 - 100 has IEEE-754 residue > 0.01) stays a safe no-op by default,
+    // while explicit toleranceSeconds: 0 enforces strict equality.
+    land(100)
+    await expect(engine.seek('official', 100.01)).resolves.toBe(true)
+    const zeroTol = engine.seek('official', 100.005, { toleranceSeconds: 0 })
+    land(100.005)
+    await expect(zeroTol).resolves.toBe(true)
+
+    // Explicit fine tolerance option enforces exact landing accuracy.
+    const strictFail = engine.seek('official', 99.95, { toleranceSeconds: 0.01 })
+    land(99.97)
+    await expect(strictFail).resolves.toBe(false)
+
+    const strictOk = engine.seek('official', 99.95, { toleranceSeconds: 0.01 })
+    land(99.955)
+    await expect(strictOk).resolves.toBe(true)
+
+    // Coarse jump keeps the 0.12s keyframe landing tolerance.
+    const coarseOk = engine.seek('official', 60)
+    land(60.1)
+    await expect(coarseOk).resolves.toBe(true)
+
+    // True no-op within 0.01s still resolves immediately without hanging.
+    await expect(engine.seek('official', 60.105)).resolves.toBe(true)
+    await expect(engine.seek('official', Number.NaN)).resolves.toBe(false)
+  })
+
+  it('uses state-preserving moveBefore when relocating an already-connected video between connected hosts', () => {
+    const engine = makeEngine()
+    const hostA = document.createElement('div')
+    const hostB = document.createElement('div')
+    document.body.append(hostA, hostB)
+    try {
+      const video = engine.element('official')
+      engine.mount('official', hostA)
+      expect(video.parentElement).toBe(hostA)
+
+      const moveBefore = vi.fn((node: Node, child: Node | null) => {
+        hostB.insertBefore(node, child)
+      })
+      Object.defineProperty(hostB, 'moveBefore', { configurable: true, value: moveBefore })
+      const appendSpy = vi.spyOn(hostB, 'appendChild')
+
+      engine.mount('official', hostB)
+      expect(moveBefore).toHaveBeenCalledExactlyOnceWith(video, null)
+      expect(appendSpy).not.toHaveBeenCalled()
+      expect(video.parentElement).toBe(hostB)
+    } finally {
+      hostA.remove()
+      hostB.remove()
+    }
   })
 })
 

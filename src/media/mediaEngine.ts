@@ -16,7 +16,7 @@ import type { MediaDescriptor, MediaSnapshot, SourceRole, Timebase } from '../co
 import { SOURCE_ROLES } from '../core/types'
 import { attachMedia, type AttachMode, type MediaAttachment, type MediaError, type PlayingFragment } from './hlsController'
 import { AUTO_QUALITY, type QualityOption } from './quality'
-import { clampSeek, readTimebase, seekReached, SEEK_TOLERANCE_SECONDS } from './timebase'
+import { clampSeek, readTimebase, SEEK_TOLERANCE_SECONDS } from './timebase'
 import type { PlaybackDiagnosticInput } from './playbackDiagnostics'
 import { errorDetails } from '../core/errorDetails'
 
@@ -91,6 +91,21 @@ export interface MediaEngineOptions {
   /** How long a seek may take before it is reported as failed. */
   seekTimeoutMs?: number
   seekToleranceSeconds?: number
+}
+
+export interface MediaSeekOptions {
+  /** Override landing tolerance in seconds (defaults to engine `seekToleranceSeconds`, 0.12 s for coarse seeks). */
+  toleranceSeconds?: number
+  /** Override the early-return no-op threshold in seconds (defaults to min(tolerance, 0.01 s)). */
+  noopToleranceSeconds?: number
+}
+
+/** Deltas at or below this threshold are true no-ops that may not emit a `seeked` event. */
+export const SEEK_NOOP_TOLERANCE_SECONDS = 0.01
+const SEEK_FLOAT_EPSILON = 1e-6
+
+function withinSeekThreshold(delta: number, threshold: number): boolean {
+  return threshold === 0 ? delta === 0 : delta <= threshold + SEEK_FLOAT_EPSILON
 }
 
 /** A live stream that has to re-buffer after a rewind can take a while to answer. */
@@ -197,6 +212,7 @@ interface RoleRuntime {
   detach: (() => void) | null
   pendingSeek: {
     target: number
+    tolerance: number
     settle: (ok: boolean) => void
     timer: ReturnType<typeof setTimeout>
   } | null
@@ -243,7 +259,8 @@ export class MediaEngine {
 
   private listen(role: SourceRole, element: HTMLVideoElement): () => void {
     const onEvent = (event: Event) => {
-      if (event.type === 'seeked') this.resolveSeek(role)
+      // Ignore a stale queued `seeked` from an older seek if a newer seek is still in flight.
+      if (event.type === 'seeked' && !element.seeking) this.resolveSeek(role)
       const runtime = this.runtime.get(role)
       if (event.type === 'ratechange' && runtime) {
         const rate = element.playbackRate
@@ -364,7 +381,9 @@ export class MediaEngine {
 
   /**
    * Move a role's element into `container`. Called on every main/preview swap;
-   * `appendChild` relocates the node without tearing down its media state.
+   * uses state-preserving `moveBefore` when available so an already-connected `<video>`
+   * relocates atomically without disconnecting from the document, falling back to
+   * `appendChild` in environments without `moveBefore`.
    */
   mount(role: SourceRole, container: HTMLElement | null): void {
     // Tolerant rather than `element(role)`: React detaches refs while unmounting, so on a
@@ -379,6 +398,15 @@ export class MediaEngine {
       return
     }
     if (element.parentElement === container) return
+    const movable = container as HTMLElement & { moveBefore?: (node: Node, child: Node | null) => void }
+    if (element.isConnected && container.isConnected && typeof movable.moveBefore === 'function') {
+      try {
+        movable.moveBefore(element, null)
+        return
+      } catch {
+        // Fallback when moving across incompatible trees.
+      }
+    }
     container.appendChild(element)
   }
 
@@ -670,20 +698,39 @@ export class MediaEngine {
    * "resolved" has to mean "confirmed by a `seeked` event landing within tolerance",
    * never "we assigned currentTime and hoped". A target outside the DVR window is
    * clamped first — the shortfall is the plan's business, not the element's.
+   *
+   * Early-return uses a strict no-op threshold (default 0.01 s) instead of the coarse
+   * keyframe landing tolerance (0.12 s), so legitimate 0.05 s / 0.10 s manual nudges
+   * still assign `element.currentTime` and report their actual landing accuracy.
    */
-  seek(role: SourceRole, target: number): Promise<boolean> {
+  seek(role: SourceRole, target: number, options?: MediaSeekOptions): Promise<boolean> {
     const runtime = this.runtime.get(role)
-    if (!runtime || this.disposed) return Promise.resolve(false)
+    if (!runtime || this.disposed || !Number.isFinite(target)) return Promise.resolve(false)
     const { element } = runtime
     if (element.readyState < element.HAVE_METADATA) return Promise.resolve(false)
     const timebase = readTimebase(element, runtime.liveHint)
     if (!timebase) return Promise.resolve(false)
 
     const { target: clamped } = clampSeek(target, timebase)
+    const baseTolerance =
+      options?.toleranceSeconds !== undefined && Number.isFinite(options.toleranceSeconds) && options.toleranceSeconds >= 0
+        ? options.toleranceSeconds
+        : this.seekTolerance
+    const noopTolerance =
+      options?.noopToleranceSeconds !== undefined && Number.isFinite(options.noopToleranceSeconds) && options.noopToleranceSeconds >= 0
+        ? options.noopToleranceSeconds
+        : Math.min(baseTolerance, SEEK_NOOP_TOLERANCE_SECONDS)
+    const requestedDelta = Math.abs(element.currentTime - clamped)
     // A no-op seek fires no `seeked` event in some browsers, so it would hang.
-    if (seekReached(element.currentTime, clamped, this.seekTolerance) && !element.seeking) {
+    if (withinSeekThreshold(requestedDelta, noopTolerance) && !element.seeking) {
       return Promise.resolve(true)
     }
+    const landingTolerance =
+      options?.toleranceSeconds !== undefined && Number.isFinite(options.toleranceSeconds) && options.toleranceSeconds >= 0
+        ? baseTolerance
+        : !withinSeekThreshold(requestedDelta, noopTolerance) && requestedDelta < baseTolerance
+          ? Math.max(noopTolerance, requestedDelta * 0.5)
+          : baseTolerance
 
     // A superseded seek is not a success: whoever awaited it asked for a position
     // this element is no longer heading to.
@@ -698,6 +745,7 @@ export class MediaEngine {
       }, this.seekTimeoutMs)
       runtime.pendingSeek = {
         target: clamped,
+        tolerance: landingTolerance,
         timer,
         settle: (ok) => {
           clearTimeout(timer)
@@ -721,7 +769,7 @@ export class MediaEngine {
     if (!runtime || !pending) return
     runtime.pendingSeek = null
     pending.settle(
-      ok ?? seekReached(runtime.element.currentTime, pending.target, this.seekTolerance),
+      ok ?? withinSeekThreshold(Math.abs(runtime.element.currentTime - pending.target), pending.tolerance),
     )
   }
 

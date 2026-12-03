@@ -3,7 +3,7 @@
  * and their non-conflicting coexistence with interactive scrolling danmaku.
  */
 
-import { useRef } from 'react'
+import { StrictMode, useRef } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -260,6 +260,17 @@ describe('camera overlay 8-way resize, menu controls, and danmaku coexistence', 
     expect(updates.length).toBeGreaterThan(0)
     expect(updates.at(-1)!.x).toBeCloseTo(0.22, 2)
     expect(updates.at(-1)!.y).toBeCloseTo(0.2, 2)
+
+    // 3. A pending danmaku pointer cannot clobber another pointer's active resize gesture.
+    const widthBeforeResize = updates.at(-1)!.width
+    const se = overlay.querySelector<HTMLElement>('.camera-handle-se')!
+    fireEvent.pointerDown(item, { button: 0, pointerId: 21, clientX: 160, clientY: 90 })
+    fireEvent.pointerDown(se, { button: 0, pointerId: 22, clientX: 300, clientY: 172 })
+    fireEvent.pointerMove(window, { pointerId: 21, clientX: 220, clientY: 130, buttons: 1 })
+    fireEvent.pointerMove(window, { pointerId: 22, clientX: 380, clientY: 200, buttons: 1 })
+    fireEvent.pointerUp(window, { pointerId: 21, clientX: 220, clientY: 130 })
+    fireEvent.pointerUp(window, { pointerId: 22, clientX: 380, clientY: 200 })
+    expect(updates.at(-1)!.width).toBeGreaterThan(widthBeforeResize + 0.04)
   })
 
   it('keeps camera hover and dragging smooth when danmaku hoverPause is turned off', async () => {
@@ -576,5 +587,383 @@ describe('secondary preview (.pip) drag, 8-way resize, persistence, and concise 
     expect(resetConfig.window.width).toBeCloseTo(DEFAULT_CAMERA_WINDOW.width, 3)
     expect(resetConfig.window.y * 600).toBeGreaterThanOrEqual(safeInsets.top - 0.5)
     expect(container.querySelector('.camera-overlay')).not.toBeNull()
+  })
+})
+
+describe('CameraOverlay click-vs-drag quick-switch and official recovery lifecycle', () => {
+  const initialConfig: CameraConfig = {
+    crop: { x: 0.05, y: 0.5, w: 0.2, h: 0.2 },
+    window: { ...DEFAULT_CAMERA_WINDOW, x: 0.1, y: 0.1, width: 0.2 },
+    enabled: true,
+    updatedAt: 1,
+  }
+
+  function setVideoReadyState(video: HTMLVideoElement, readyState: number, eventName: 'waiting' | 'playing'): void {
+    Object.defineProperty(video, 'readyState', { configurable: true, value: readyState })
+    video.dispatchEvent(new Event(eventName))
+  }
+
+  /** Advance fake timers while moving smoothly playing videos forward so Session.observePlayback does not flag a frozen-clock stall. */
+  async function advanceSmoothPlayback(session: Session, totalMs: number, stepMs = 400): Promise<void> {
+    let remaining = totalMs
+    while (remaining > 0) {
+      const chunk = Math.min(stepMs, remaining)
+      for (const role of ['official', 'commentary'] as const) {
+        const video = session.engine.element(role)
+        if (!video.paused && video.readyState >= 3) {
+          primeMediaElement(video, { duration: 600, currentTime: video.currentTime + chunk / 1000 })
+        }
+      }
+      await vi.advanceTimersByTimeAsync(chunk)
+      remaining -= chunk
+    }
+  }
+
+  it('distinguishes <4px click from >=4px drag, never triggers on resize handles or danmaku click, and supports keyboard Enter/Space without adding a nested button', async () => {
+    const session = makeSession()
+    const store = new CameraStore(null)
+    store.set('douyu:6979222', initialConfig)
+    setCameraStoreForTests(store)
+    await session.loadSource('commentary', {
+      kind: 'test', url: '/test-sources/commentary.mp4', input: '6979222', sourceRoom: '6979222',
+      label: '斗鱼 6979222', loop: true, viaProxy: false, platform: 'douyu',
+    })
+    primeMediaElement(session.engine.element('commentary'))
+    session.flush()
+
+    const onWindow = vi.fn()
+    const onQuickSwitch = vi.fn()
+    function QuickSwitchHarness() {
+      const stageRef = useRef<HTMLDivElement | null>(null)
+      const camera = useCamera()
+      return (
+        <div className="studio">
+          <div className="streams-primary" ref={stageRef}>
+            {camera.config && (
+              <CameraOverlay
+                config={camera.config}
+                onWindow={(w) => { camera.setWindow(w); onWindow(w) }}
+                stageRef={stageRef}
+                onQuickSwitch={onQuickSwitch}
+                quickSwitchHint="画面缓冲中 · 点击切到解说"
+                quickSwitchAlert
+              />
+            )}
+          </div>
+        </div>
+      )
+    }
+
+    const { container } = render(
+      <SessionProvider session={session}>
+        <QuickSwitchHarness />
+      </SessionProvider>,
+    )
+
+    const overlay = await waitFor(() => {
+      const node = container.querySelector<HTMLElement>('.camera-overlay')
+      expect(node).not.toBeNull()
+      return node!
+    })
+    const body = overlay.querySelector<HTMLElement>('.camera-body')!
+
+    // Preserves existing DOM invariant: zero nested buttons, all 8 resize handles intact.
+    expect(within(overlay).queryByRole('button')).toBeNull()
+    expect(overlay.querySelectorAll('.camera-handle')).toHaveLength(8)
+    expect(overlay).toHaveAttribute('data-swappable', 'true')
+    expect(overlay).toHaveAttribute('data-switch-alert', 'true')
+    expect(within(overlay).getByText('画面缓冲中 · 点击切到解说')).toBeInTheDocument()
+
+    // 1. Drag >= 4px moves the overlay and suppresses any trailing click.
+    fireEvent.pointerDown(body, { button: 0, pointerId: 1, clientX: 150, clientY: 90 })
+    fireEvent.pointerMove(body, { pointerId: 1, clientX: 210, clientY: 130 })
+    fireEvent.pointerUp(body, { pointerId: 1, clientX: 210, clientY: 130 })
+    fireEvent.click(body)
+    expect(onWindow).toHaveBeenCalledTimes(1)
+    expect(onQuickSwitch).not.toHaveBeenCalled()
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    // 2. Small jitter (< 4px) followed by click invokes quick-switch without committing a move.
+    fireEvent.pointerDown(body, { button: 0, pointerId: 2, clientX: 210, clientY: 130 })
+    fireEvent.pointerMove(body, { pointerId: 2, clientX: 212, clientY: 131 })
+    fireEvent.pointerUp(body, { pointerId: 2, clientX: 212, clientY: 131 })
+    fireEvent.click(body)
+    expect(onWindow).toHaveBeenCalledTimes(1)
+    expect(onQuickSwitch).toHaveBeenCalledTimes(1)
+
+    // 3. Resize handle drag never triggers quick-switch.
+    const se = overlay.querySelector<HTMLElement>('.camera-handle-se')!
+    fireEvent.pointerDown(se, { button: 0, pointerId: 3, clientX: 300, clientY: 200 })
+    fireEvent.pointerMove(window, { pointerId: 3, clientX: 340, clientY: 220 })
+    fireEvent.pointerUp(window, { pointerId: 3, clientX: 340, clientY: 220 })
+    expect(onWindow).toHaveBeenCalledTimes(2)
+    expect(onQuickSwitch).toHaveBeenCalledTimes(1)
+
+    // 4. Multi-pointer isolation: a second pointer cannot hijack or terminate pointer 1's active drag,
+    // and pointercancel explicitly suppresses any trailing click.
+    fireEvent.pointerDown(body, { button: 0, pointerId: 10, clientX: 200, clientY: 120 })
+    fireEvent.pointerMove(body, { pointerId: 10, clientX: 240, clientY: 140 })
+    fireEvent.pointerDown(body, { button: 0, pointerId: 11, clientX: 210, clientY: 125 })
+    fireEvent.pointerUp(body, { pointerId: 11, clientX: 210, clientY: 125 })
+    expect(onWindow).toHaveBeenCalledTimes(2)
+    fireEvent.pointerUp(body, { pointerId: 10, clientX: 240, clientY: 140 })
+    expect(onWindow).toHaveBeenCalledTimes(3)
+    expect(onQuickSwitch).toHaveBeenCalledTimes(1)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    fireEvent.pointerDown(body, { button: 0, pointerId: 12, clientX: 240, clientY: 140 })
+    fireEvent.pointerCancel(body, { pointerId: 12, clientX: 240, clientY: 140 })
+    fireEvent.click(body)
+    expect(onQuickSwitch).toHaveBeenCalledTimes(1)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    // 5. Keyboard Enter / Space on focused overlay triggers quick-switch (ignoring repeat) while arrow keys still nudge position.
+    fireEvent.keyDown(overlay, { key: 'Enter', code: 'Enter' })
+    fireEvent.keyDown(overlay, { key: ' ', code: 'Space' })
+    fireEvent.keyDown(overlay, { key: ' ', code: 'Space', repeat: true })
+    expect(onQuickSwitch).toHaveBeenCalledTimes(3)
+    fireEvent.keyDown(overlay, { key: 'ArrowRight', code: 'ArrowRight' })
+    expect(onWindow).toHaveBeenCalledTimes(4)
+  })
+
+  it('quick-switches from degraded official via CameraOverlay without remounting <video>, temporarily hides camera and reveals official status badge on PreviewPip, then returns on one-click', async () => {
+    vi.useFakeTimers()
+    try {
+      const session = makeSession()
+      const store = new CameraStore(null)
+      store.set('douyu:6979222', initialConfig)
+      setCameraStoreForTests(store)
+      await session.loadSource('official', {
+        kind: 'test', url: '/test-sources/official.mp4', input: 'official', label: '官方流', loop: true, viaProxy: false, platform: 'test',
+      })
+      await session.loadSource('commentary', {
+        kind: 'test', url: '/test-sources/commentary.mp4', input: '6979222', sourceRoom: '6979222',
+        label: '斗鱼 6979222', loop: true, viaProxy: false, platform: 'douyu',
+      })
+      const officialVideo = session.engine.element('official')
+      const commentaryVideo = session.engine.element('commentary')
+      primeMediaElement(officialVideo, { duration: 600, currentTime: 100 })
+      primeMediaElement(commentaryVideo, { duration: 600, currentTime: 100 })
+      await session.setPlaying(true)
+      session.flush()
+
+      const { container } = render(
+        <StrictMode>
+          <SessionProvider session={session}>
+            <Studio />
+          </SessionProvider>
+        </StrictMode>,
+      )
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+
+      // Hide ordinary commentary PreviewPip (typical daily viewing: only CameraOverlay visible).
+      fireEvent.click(screen.getByRole('button', { name: '隐藏小画面' }))
+      expect(container.querySelector('.pip')).toBeNull()
+      expect(container.querySelector('.camera-overlay')).not.toBeNull()
+
+      // Instrument video.remove and engine.mount to prove neither `<video>` is ever disconnected during swap/return!
+      const officialRemoveSpy = vi.spyOn(officialVideo, 'remove')
+      const commentaryRemoveSpy = vi.spyOn(commentaryVideo, 'remove')
+      const mountSpy = vi.spyOn(session.engine, 'mount')
+
+      // Official enters buffering while playing -> CameraOverlay shows alert highlight + hint.
+      await act(async () => {
+        setVideoReadyState(officialVideo, 2, 'waiting')
+        await vi.advanceTimersByTimeAsync(10)
+      })
+      const overlay = container.querySelector<HTMLElement>('.camera-overlay')!
+      expect(overlay).toHaveAttribute('data-switch-alert', 'true')
+      expect(within(overlay).getByText('画面缓冲中 · 点击切到解说')).toBeInTheDocument()
+
+      // Click CameraOverlay -> commentary takes main stage, <video> nodes stay continuously connected (0 remove() calls!),
+      // CameraOverlay temporarily hides without mutating persisted config, and PreviewPip reveals official badge!
+      fireEvent.click(overlay.querySelector<HTMLElement>('.camera-body')!)
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+
+      expect(session.snapshot.mainRole).toBe('commentary')
+      expect(officialRemoveSpy).not.toHaveBeenCalled()
+      expect(commentaryRemoveSpy).not.toHaveBeenCalled()
+      expect(mountSpy.mock.calls.filter(([, node]) => node === null)).toEqual([])
+      expect(officialVideo.isConnected).toBe(true)
+      expect(commentaryVideo.isConnected).toBe(true)
+      expect(container.querySelector('.theater-main video')).toBe(commentaryVideo)
+      expect(container.querySelector('.pip video')).toBe(officialVideo)
+      expect(container.querySelector('.camera-overlay')).toBeNull()
+      expect(store.get('douyu:6979222')?.enabled).toBe(true)
+      const pip = container.querySelector<HTMLElement>('.pip')!
+      expect(pip).toHaveAttribute('data-status-tone', 'warn')
+      expect(within(pip).getByText('官方画面缓冲中')).toBeInTheDocument()
+
+      // Official recovers smoothly -> after stability window, badge turns ready and one-click return prompt appears.
+      await act(async () => {
+        setVideoReadyState(officialVideo, 4, 'playing')
+        await advanceSmoothPlayback(session, 1600)
+      })
+      expect(pip).toHaveAttribute('data-status-tone', 'ready')
+      expect(within(pip).getByText('官方已恢复 · 点击切回')).toBeInTheDocument()
+      const banner = screen.getByRole('status', { name: '官方画面恢复提示' })
+      expect(banner).toHaveTextContent('官方画面已恢复流畅')
+
+      // With autoSyncEnabled off, it does not auto-steal the screen; clicking 切回官方画面 restores everything with 0 disconnects.
+      await act(async () => { await advanceSmoothPlayback(session, 3000) })
+      expect(session.snapshot.mainRole).toBe('commentary')
+
+      fireEvent.click(within(screen.getByRole('status', { name: '官方画面恢复提示' })).getByRole('button', { name: '切回官方画面' }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      expect(session.snapshot.mainRole).toBe('official')
+      expect(officialRemoveSpy).not.toHaveBeenCalled()
+      expect(commentaryRemoveSpy).not.toHaveBeenCalled()
+      expect(mountSpy.mock.calls.filter(([, node]) => node === null)).toEqual([])
+      expect(container.querySelector('.theater-main video')).toBe(officialVideo)
+      expect(container.querySelector('.camera-overlay')).not.toBeNull()
+      expect(container.querySelector('.pip')).toBeNull()
+
+      // Default-visible PreviewPip can also be closed during quick-switch and restores its visible preference on return.
+      fireEvent.click(screen.getByRole('button', { name: '显示小画面' }))
+      expect(container.querySelector('.pip')).not.toBeNull()
+      fireEvent.click(container.querySelector<HTMLElement>('.camera-overlay .camera-body')!)
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      expect(session.snapshot.mainRole).toBe('commentary')
+      expect(container.querySelector('.pip')).not.toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: '隐藏小画面' }))
+      expect(container.querySelector('.pip')).toBeNull()
+      expect(officialRemoveSpy).not.toHaveBeenCalled()
+      expect(commentaryRemoveSpy).not.toHaveBeenCalled()
+      await act(async () => {
+        session.setMainRole('official')
+        await vi.advanceTimersByTimeAsync(10)
+      })
+      expect(container.querySelector('.pip')).not.toBeNull()
+
+      // Holding a repeatable shortcut key (e.g. Space rebound to seekBack) on focused CameraOverlay
+      // quick-switches once and suppresses subsequent repeat events until keyup.
+      const seekSpy = vi.spyOn(session, 'seekLinkedPlayback').mockResolvedValue(true)
+      await act(async () => {
+        session.updateSettings({ shortcuts: { seekBack: ['Space'] } })
+        await vi.advanceTimersByTimeAsync(10)
+      })
+      const refocusedOverlay = container.querySelector<HTMLElement>('.camera-overlay')!
+      refocusedOverlay.focus()
+      fireEvent.keyDown(refocusedOverlay, { key: ' ', code: 'Space' })
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      expect(session.snapshot.mainRole).toBe('commentary')
+      fireEvent.keyDown(window, { key: ' ', code: 'Space', repeat: true })
+      fireEvent.keyDown(window, { key: ' ', code: 'Space', repeat: true })
+      expect(seekSpy).not.toHaveBeenCalled()
+      fireEvent.keyUp(window, { key: ' ', code: 'Space' })
+      fireEvent.keyDown(window, { key: ' ', code: 'Space' })
+      expect(seekSpy).toHaveBeenCalledExactlyOnceWith(-5)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('auto-returns when opted into auto-sync recovery, and cancels immediately on manual pause, seek, source change, or auth revocation', async () => {
+    vi.useFakeTimers()
+    try {
+      const setupDegradedQuickSwitch = async () => {
+        cleanup()
+        const session = makeSession()
+        const store = new CameraStore(null)
+        store.set('douyu:6979222', initialConfig)
+        setCameraStoreForTests(store)
+        await session.loadSource('official', {
+          kind: 'test', url: '/test-sources/official.mp4', input: 'official', label: '官方流', loop: true, viaProxy: false, platform: 'test',
+        })
+        await session.loadSource('commentary', {
+          kind: 'test', url: '/test-sources/commentary.mp4', input: '6979222', sourceRoom: '6979222',
+          label: '斗鱼 6979222', loop: true, viaProxy: false, platform: 'douyu',
+        })
+        const officialVideo = session.engine.element('official')
+        const commentaryVideo = session.engine.element('commentary')
+        primeMediaElement(officialVideo, { duration: 600, currentTime: 100 })
+        primeMediaElement(commentaryVideo, { duration: 600, currentTime: 100 })
+        session.setAutoSyncEnabled(true)
+        await session.setPlaying(true)
+        session.flush()
+
+        const view = render(
+          <SessionProvider session={session}>
+            <Studio />
+          </SessionProvider>,
+        )
+        await act(async () => {
+          setVideoReadyState(officialVideo, 2, 'waiting')
+          await vi.advanceTimersByTimeAsync(10)
+        })
+        const body = view.container.querySelector<HTMLElement>('.camera-overlay .camera-body')!
+        fireEvent.click(body)
+        await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+        expect(session.snapshot.mainRole).toBe('commentary')
+        return { session, officialVideo, view }
+      }
+
+      // 1. Untouched opted-in viewer smoothly auto-returns after stability (1.5s) + grace delay (2s).
+      {
+        const { session, officialVideo } = await setupDegradedQuickSwitch()
+        await act(async () => {
+          setVideoReadyState(officialVideo, 4, 'playing')
+          await advanceSmoothPlayback(session, 1600)
+        })
+        expect(screen.getByRole('status', { name: '官方画面恢复提示' })).toHaveTextContent('官方画面已恢复流畅，即将自动切回')
+        expect(session.snapshot.mainRole).toBe('commentary')
+        await act(async () => { await advanceSmoothPlayback(session, 2100) })
+        expect(session.snapshot.mainRole).toBe('official')
+      }
+
+      // 2. Manual pause cancels auto-return completely.
+      {
+        const { session, officialVideo } = await setupDegradedQuickSwitch()
+        await act(async () => {
+          await session.setPlaying(false)
+          setVideoReadyState(officialVideo, 4, 'playing')
+          await advanceSmoothPlayback(session, 5000)
+        })
+        expect(session.snapshot.mainRole).toBe('commentary')
+        expect(screen.queryByRole('status', { name: '官方画面恢复提示' })).toBeNull()
+      }
+
+      // 3. Manual seek/timeline drag cancels auto-return completely.
+      {
+        const { session, officialVideo } = await setupDegradedQuickSwitch()
+        await act(async () => {
+          await session.seekPlaybackTo('commentary', 80)
+          setVideoReadyState(officialVideo, 4, 'playing')
+          await advanceSmoothPlayback(session, 5000)
+        })
+        expect(session.snapshot.mainRole).toBe('commentary')
+        expect(screen.queryByRole('status', { name: '官方画面恢复提示' })).toBeNull()
+      }
+
+      // 4. Manual source change cancels auto-return completely.
+      {
+        const { session, officialVideo } = await setupDegradedQuickSwitch()
+        await act(async () => {
+          await session.loadSource('official', {
+            kind: 'test', url: '/test-sources/official-2.mp4', input: 'official-2', label: '官方备用', loop: true, viaProxy: false, platform: 'test',
+          })
+          primeMediaElement(officialVideo, { duration: 600, currentTime: 100 })
+          setVideoReadyState(officialVideo, 4, 'playing')
+          await advanceSmoothPlayback(session, 5000)
+        })
+        expect(session.snapshot.mainRole).toBe('commentary')
+        expect(screen.queryByRole('status', { name: '官方画面恢复提示' })).toBeNull()
+      }
+
+      // 5. Revoking auto-sync authorization cancels auto-return completely.
+      {
+        const { session, officialVideo } = await setupDegradedQuickSwitch()
+        await act(async () => {
+          session.cancelAutoSync()
+          setVideoReadyState(officialVideo, 4, 'playing')
+          await advanceSmoothPlayback(session, 5000)
+        })
+        expect(session.snapshot.mainRole).toBe('commentary')
+        expect(screen.queryByRole('status', { name: '官方画面恢复提示' })).toBeNull()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

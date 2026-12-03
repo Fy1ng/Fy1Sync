@@ -99,7 +99,7 @@ describe('playback diagnostics settings', () => {
 })
 
 describe('player shortcut settings', () => {
-  it('lists all twelve player actions after the alignment tab and shows the actual steps', async () => {
+  it('lists all thirteen player actions after the alignment tab and shows linked-seek guidance and steps', async () => {
     mount()
     const tabs = within(screen.getByRole('tablist', { name: '通用' })).getAllByRole('tab')
     expect(tabs.slice(0, 3).map(tab => tab.textContent)).toEqual(['对齐', '快捷键', '网络'])
@@ -107,9 +107,11 @@ describe('player shortcut settings', () => {
     await act(async () => { fireEvent.click(screen.getByRole('radio', { name: '0.25 秒' })) })
     generalPage('快捷键')
     expect(screen.getByRole('switch', { name: '启用快捷键' })).toBeChecked()
+    expect(screen.getByText(/同步后退／前进会保持两路相对同步一起回看或前进/)).toBeInTheDocument()
     const expected = [
-      ['播放／暂停', '空格'], ['主画面后退', '←'], ['主画面前进', '→'],
+      ['播放／暂停', '空格'], ['同步后退', '←'], ['同步前进', '→'],
       ['回退画面', ',', '['], ['回退解说', '.', ']'], ['自动对齐', 'A'],
+      ['刷新当前片源', 'R'],
       ['开关画面声音', '1'], ['开关解说声音', '2'], ['切换画面／解说声音', 'S'],
       ['开关弹幕', 'D'], ['展开／收起弹幕栏', 'C'], ['全屏', 'F'],
     ] as const
@@ -117,7 +119,7 @@ describe('player shortcut settings', () => {
     for (const [action, ...keys] of expected) {
       for (const key of keys) expect(shortcutRow(action).getByRole('button', { name: `${action}：修改 ${key}` })).toHaveTextContent(key)
     }
-    for (const action of ['主画面后退', '主画面前进']) {
+    for (const action of ['同步后退', '同步前进']) {
       expect(shortcutRow(action).getByText('5 秒')).toBeInTheDocument()
       expect(shortcutRow(action).getByText('Shift：30 秒')).toBeInTheDocument()
     }
