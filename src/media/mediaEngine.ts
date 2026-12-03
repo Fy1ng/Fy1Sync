@@ -685,6 +685,7 @@ export class MediaEngine {
         + (runtime.fragment.phase === 'buffered' ? 0 : Math.max(0, performance.now() - runtime.fragmentAt)) } : null,
       error: runtime.diagnosticError ? { ...runtime.diagnosticError, ageMs: Math.max(0, performance.now() - runtime.diagnosticErrorAt) } : null,
       droppedFrames: quality?.droppedVideoFrames ?? null,
+      totalVideoFrames: quality?.totalVideoFrames ?? null,
       discontinuities: runtime.discontinuities,
       observationRevision: runtime.observationRevision,
       busy: runtime.pendingSeek !== null || runtime.switchingLevel,

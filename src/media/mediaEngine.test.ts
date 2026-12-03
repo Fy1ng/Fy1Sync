@@ -628,4 +628,21 @@ describe('MediaEngine audio and unload', () => {
     engine.dispose()
     expect(host.childElementCount).toBe(0)
   })
+
+  it('includes totalVideoFrames alongside droppedFrames in playbackSample', () => {
+    const engine = makeEngine()
+    const video = engine.element('official')
+    Object.defineProperty(video, 'getVideoPlaybackQuality', {
+      configurable: true,
+      value: () => ({
+        creationTime: 100,
+        totalVideoFrames: 360,
+        droppedVideoFrames: 3,
+        corruptedVideoFrames: 0,
+      }),
+    })
+    const sample = engine.playbackSample('official')
+    expect(sample.droppedFrames).toBe(3)
+    expect(sample.totalVideoFrames).toBe(360)
+  })
 })

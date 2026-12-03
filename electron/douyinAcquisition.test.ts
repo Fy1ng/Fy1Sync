@@ -20,7 +20,11 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
       room.stream_url.live_core_sdk_data.pull_data.stream_data = room.stream_url.live_core_sdk_data.pull_data.stream_data.replaceAll('SYNTHETIC_', `SYNTHETIC_${++revision}_`)
       return new Response(syntheticDouyinPage(room), { headers: { 'set-cookie': 'ttwid=ANONYMOUS_FIXTURE; Path=/' } })
     })
-    const mediaInput = vi.fn<NonNullable<Dependencies['mediaInput']>>(async () => ({ url: 'http://127.0.0.1:19000/media/fixture', proxyUrl: '' }))
+    let mediaCall = 0
+    const mediaInput = vi.fn<NonNullable<Dependencies['mediaInput']>>(async () => {
+      const id = ++mediaCall
+      return { url: 'http://127.0.0.1:19000/media/fixture', proxyUrl: '', readBytes: () => id * 1024 }
+    })
     const runYtDlp = vi.fn<Dependencies['runYtDlp']>()
     const cookieHeader = vi.fn(async (platform: 'douyu' | 'douyin', url?: string) => {
       expect(platform).toBe('douyin')
@@ -46,11 +50,14 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
         url: 'app://app/buffer/fixture/commentary/generation-1/index.m3u8' } })
       const reconnected = await prepare!()
       expect(reconnected.url).toBe('http://127.0.0.1:19000/media/fixture')
+      expect(reconnected.gatewayHls).toBe(true)
+      expect(inputs[0]?.readBytes?.()).toBe(1024)
+      expect(reconnected.readBytes?.()).toBe(2048)
       const lower = await acquisition.switchQuality('commentary', 'sd')
       expect(lower).toMatchObject({ ok: true, stream: { quality: 'sd' } })
       expect(mediaInput.mock.calls.map(call => call[0])).toEqual([
         'https://media.douyincdn.com/fixture-high.flv?sign=SYNTHETIC_1_HIGH',
-        'https://media.douyincdn.com/fixture-high.flv?sign=SYNTHETIC_2_HIGH',
+        'https://media.douyincdn.com/fixture-high.m3u8?sign=SYNTHETIC_2_HIGH',
         'https://media.douyincdn.com/fixture-low.flv?sign=SYNTHETIC_3_LOW',
       ])
       for (const call of mediaInput.mock.calls) {

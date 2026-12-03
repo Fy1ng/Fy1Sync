@@ -118,6 +118,7 @@ const DETERMINISTIC_REFUSAL_CODES = new Set([
   'private',
   'room-banned',
   'not-live',
+  'room-not-found',
   'login-required',
 ])
 
@@ -977,7 +978,10 @@ export class Acquisition implements AcquisitionService {
         }
         selection.mediaRelease?.()
         selection.mediaRelease = createOnceRelease(media?.release, audioMedia?.release, detachThisRunAuthWatcher)
-        selection.readBytes = (media?.readBytes || audioMedia?.readBytes) ? () => (media?.readBytes?.() ?? 0) + (audioMedia?.readBytes?.() ?? 0) : undefined
+        const runReadBytes = (media?.readBytes || audioMedia?.readBytes)
+          ? () => (media?.readBytes?.() ?? 0) + (audioMedia?.readBytes?.() ?? 0)
+          : undefined
+        selection.readBytes = runReadBytes
         selection.mediaRevision = (selection.mediaRevision ?? 0) + 1
         const directNonAac = runResolvedStream.platform === 'direct' && isLikelyNonAacDirectUrl(runResolvedStream.url)
         const selectedQuality = runResolvedStream.qualities?.find(option => option.id === runResolvedStream.quality)
@@ -1098,6 +1102,7 @@ export class Acquisition implements AcquisitionService {
           network: runNetwork,
           proxyUrl: media?.proxyUrl ?? route?.proxyUrl ?? '',
           readFailure: (media?.readFailure || audioMedia?.readFailure) ? () => media?.readFailure?.() ?? audioMedia?.readFailure?.() : undefined,
+          ...(runReadBytes ? { readBytes: runReadBytes } : {}),
           ...(runResolvedStream.platform === 'twitch' && media?.readCommercialBreak ? { readCommercialBreak: media.readCommercialBreak } : {}),
           headers: media ? undefined : runResolvedStream.headers
             ?? (!media && runResolvedStream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined),
@@ -2594,6 +2599,14 @@ function buildDeterministicRefusalFailure(code: string, detail?: StreamFailure['
       stage: 'resolve',
       code: 'not-live',
       message: '直播当前未开始或受限制',
+      ...(detail === undefined ? {} : { detail }),
+    }
+  }
+  if (code === 'room-not-found') {
+    return {
+      stage: 'resolve',
+      code: 'room-not-found',
+      message: '未找到该直播间',
       ...(detail === undefined ? {} : { detail }),
     }
   }
