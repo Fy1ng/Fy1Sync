@@ -180,7 +180,7 @@ function General({ target, networkDraft, requestLeave, leave, onContinue }: Netw
         {page === 'decoding' && <Decoding />}
         {page === 'pip' && <Group title="画中画"><PipSettings /></Group>}
         {page === 'capture' && <Group title="截图与 GIF"><CaptureSettings /></Group>}
-        {page === 'tools' && <Tools />}
+        {page === 'tools' && <Tools onOpenNetwork={() => setPage('network')} />}
         {page === 'about' && <Group title="关于"><AppUpdateSettings /></Group>}
       </div>
     </SideTabs>
@@ -1195,6 +1195,101 @@ function Decoding(): React.ReactNode {
 }
 
 const SOURCE_NAME = { external: '自定义', managed: '已更新', bundled: '内置', PATH: '系统' } as const
+const NETWORK_UPDATE_ERROR_REASONS = new Set([
+  'proxy-unreachable',
+  'proxy-rejected',
+  'proxy-unsupported',
+  'rate-limited',
+  'tls-certificate',
+  'timeout',
+  'network-interrupted',
+  'http-status',
+  'network',
+])
+
+function isNetworkRelatedUpdateError(reason: ToolsStatus['update']['errorReason']): boolean {
+  return !reason || NETWORK_UPDATE_ERROR_REASONS.has(reason)
+}
+
+const VALID_UPDATE_PHASES = new Set([
+  'idle',
+  'checking',
+  'downloading',
+  'verifying',
+  'ready',
+  'current',
+  'restored',
+  'cancelled',
+  'error',
+])
+const VALID_PROVIDER_SOURCES = new Set(['external', 'bundled', 'none'])
+const VALID_UPDATE_ERROR_REASONS = new Set([
+  'proxy-unreachable',
+  'proxy-rejected',
+  'proxy-unsupported',
+  'rate-limited',
+  'tls-certificate',
+  'timeout',
+  'network-interrupted',
+  'http-status',
+  'untrusted-destination',
+  'file-locked',
+  'storage',
+  'checksum',
+  'verification',
+  'release',
+  'limit',
+  'network',
+])
+const VALID_EGRESS_MODES = new Set(['platform', 'system', 'custom', 'direct'])
+const VALID_EGRESS_PROTOCOLS = new Set(['http', 'https', 'socks5', 'direct', 'unsupported', 'unavailable'])
+const VALID_EGRESS_PROBLEMS = new Set(['socks4-unsupported', 'proxy-type-unsupported', 'proxy-resolution-failed'])
+
+function isValidToolsStatus(value: unknown): value is ToolsStatus {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const candidate = value as Partial<ToolsStatus>
+  if (!Array.isArray(candidate.tools)) return false
+  for (const tool of candidate.tools) {
+    if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return false
+    if (typeof tool.name !== 'string' || typeof tool.version !== 'string' || typeof tool.available !== 'boolean'
+      || typeof tool.source !== 'string' || !Object.hasOwn(SOURCE_NAME, tool.source)) return false
+  }
+  const update = candidate.update
+  if (!update || typeof update !== 'object' || Array.isArray(update)) return false
+  if (typeof update.phase !== 'string' || !VALID_UPDATE_PHASES.has(update.phase)
+    || typeof update.message !== 'string'
+    || typeof update.downloadedBytes !== 'number' || !Number.isFinite(update.downloadedBytes)
+    || typeof update.totalBytes !== 'number' || !Number.isFinite(update.totalBytes)
+    || (update.bytesPerSecond !== undefined && (typeof update.bytesPerSecond !== 'number' || !Number.isFinite(update.bytesPerSecond)))
+    || (update.downloadedVersion !== undefined && typeof update.downloadedVersion !== 'string')
+    || (update.activeVersion !== undefined && typeof update.activeVersion !== 'string')
+    || (update.previousVersion !== undefined && typeof update.previousVersion !== 'string')
+    || (update.errorReason !== undefined && (typeof update.errorReason !== 'string' || !VALID_UPDATE_ERROR_REASONS.has(update.errorReason)))
+    || (update.errorHint !== undefined && typeof update.errorHint !== 'string')) return false
+  if (candidate.bundledYtdlpVersion !== undefined && typeof candidate.bundledYtdlpVersion !== 'string') return false
+  if (candidate.canRestoreBundled !== undefined && typeof candidate.canRestoreBundled !== 'boolean') return false
+  if (candidate.bundledAvailable !== undefined && typeof candidate.bundledAvailable !== 'boolean') return false
+  if (candidate.externalYtdlp !== undefined && typeof candidate.externalYtdlp !== 'boolean') return false
+  if (candidate.fixturesAvailable !== undefined && typeof candidate.fixturesAvailable !== 'boolean') return false
+  if (candidate.provider !== undefined) {
+    const provider = candidate.provider
+    if (!provider || typeof provider !== 'object' || Array.isArray(provider)
+      || typeof provider.available !== 'boolean'
+      || typeof provider.source !== 'string' || !VALID_PROVIDER_SOURCES.has(provider.source)
+      || (provider.version !== undefined && typeof provider.version !== 'string')) return false
+  }
+  if (candidate.updateEgress !== undefined) {
+    const egress = candidate.updateEgress
+    if (!egress || typeof egress !== 'object' || Array.isArray(egress)
+      || typeof egress.label !== 'string'
+      || typeof egress.mode !== 'string' || !VALID_EGRESS_MODES.has(egress.mode)
+      || typeof egress.protocol !== 'string' || !VALID_EGRESS_PROTOCOLS.has(egress.protocol)
+      || typeof egress.fallbackDirect !== 'boolean'
+      || (egress.detail !== undefined && typeof egress.detail !== 'string')
+      || (egress.problem !== undefined && (typeof egress.problem !== 'string' || !VALID_EGRESS_PROBLEMS.has(egress.problem)))) return false
+  }
+  return true
+}
 
 function formatToolBytes(bytes: number): string {
   if (bytes < 1_048_576) return `${Math.max(0, Math.round(bytes / 1024))} KB`
@@ -1207,65 +1302,170 @@ function formatToolSpeed(bytesPerSecond: number): string {
   return `${(bytesPerSecond / 1_048_576).toFixed(2)} MB/s`
 }
 
-export function Tools(): React.ReactNode {
+export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): React.ReactNode {
   const session = useSession()
   const { playbackDiagnostics } = useSessionSnapshot()
   const mounted = useMounted()
   const [status, setStatus] = useRemembered<ToolsStatus | null>('tools-status', null)
   const [action, setAction] = useState<'update' | 'restore' | null>(null)
+  const [lastFailedAction, setLastFailedAction] = useRemembered<'update' | 'previous' | 'bundled' | null>('tools-last-failed-action', null)
   const [cancelling, setCancelling] = useState(false)
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
+  const requestRevision = useRef(0)
+  const activeRefreshes = useRef(new Set<Promise<void>>())
+  const actionInFlight = useRef(false)
+  const cancelInFlight = useRef(false)
+  const pendingNetworkRefresh = useRef(false)
   const exportPending = useRef(false)
   const [exporting, setExporting] = useState(false)
   const [exportMessage, setExportMessage] = useState('')
   const [exportError, setExportError, exportErrorDetail] = useErrorState()
   const updating = action === 'update' || (!!status && ['checking', 'downloading', 'verifying'].includes(status.update.phase))
+  const updatingRef = useRef(updating)
+  updatingRef.current = updating
+  const previousUpdating = useRef(updating)
   const running = action !== null || updating
   const refresh = async (): Promise<void> => {
+    const revision = ++requestRevision.current
     setLoadError('')
-    try {
-      const result = await apiClient.getToolsStatus()
-      if (!mounted.current) return
-      if (result.ok && Array.isArray(result.value?.tools) && result.value.update) setStatus(result.value)
-      else setLoadError(result.ok ? '取流工具状态读取失败，请重试' : result)
-    } catch (caught) {
-      if (mounted.current) setLoadError(displayError(caught, '取流工具状态读取失败，请重试'))
-    }
+    let run!: Promise<void>
+    run = (async () => {
+      try {
+        const result = await apiClient.getToolsStatus()
+        if (!mounted.current || revision !== requestRevision.current) return
+        if (result.ok && isValidToolsStatus(result.value)) {
+          setStatus(result.value)
+          if (result.value.update.phase !== 'error') setLastFailedAction(null)
+        } else {
+          setLoadError(result.ok ? '取流工具状态读取失败，请重试' : result)
+        }
+      } catch (caught) {
+        if (mounted.current && revision === requestRevision.current) setLoadError(displayError(caught, '取流工具状态读取失败，请重试'))
+      }
+    })().finally(() => {
+      activeRefreshes.current.delete(run)
+    })
+    activeRefreshes.current.add(run)
+    await run
   }
-  useEffect(() => { void refresh() }, [])
+  useEffect(() => {
+    const unsubscribe = apiClient.subscribeFeatures(event => {
+      if (event.topic !== 'network-preferences-changed') return
+      if (actionInFlight.current || updatingRef.current) pendingNetworkRefresh.current = true
+      else void refresh()
+    })
+    void refresh()
+    return () => { requestRevision.current++; unsubscribe() }
+  }, [])
+  useEffect(() => {
+    if (previousUpdating.current && !updating && pendingNetworkRefresh.current && !actionInFlight.current) {
+      pendingNetworkRefresh.current = false
+      void refresh()
+    }
+    previousUpdating.current = updating
+  }, [updating])
   useEffect(() => {
     if (!updating) return
-    const timer = setInterval(() => {
-      void refresh()
-    }, 400)
-    return () => clearInterval(timer)
+    let active = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const waitIdleRefreshes = async (): Promise<void> => {
+      while (activeRefreshes.current.size > 0) {
+        await Promise.allSettled([...activeRefreshes.current])
+      }
+    }
+    const schedule = (): void => {
+      if (!active || !mounted.current) return
+      timer = setTimeout(() => { void poll() }, 400)
+    }
+    const poll = async (): Promise<void> => {
+      await waitIdleRefreshes()
+      if (!active || !mounted.current) return
+      await refresh()
+      schedule()
+    }
+    if (activeRefreshes.current.size > 0) {
+      void waitIdleRefreshes().finally(() => schedule())
+    } else {
+      schedule()
+    }
+    return () => { active = false; clearTimeout(timer) }
   }, [updating, mounted])
   const act = async (target?: 'previous' | 'bundled'): Promise<void> => {
-    if (running) return
+    if (running || actionInFlight.current) return
+    actionInFlight.current = true
     setAction(target ? 'restore' : 'update')
     setError('')
     try {
       const result = target ? await apiClient.restoreYtdlp(target) : await apiClient.updateYtdlp()
+      if (result.ok && isValidToolsStatus(result.value)) {
+        remember('tools-status', result.value)
+        remember('tools-last-failed-action', result.value.update.phase === 'error' ? (target ?? 'update') : null)
+      }
       if (!mounted.current) return
-      if (result.ok) setStatus(result.value)
-      else setError(result)
-    } finally { if (mounted.current) setAction(null) }
+      requestRevision.current++
+      if (result.ok && isValidToolsStatus(result.value)) {
+        setStatus(result.value)
+        setLoadError('')
+        setLastFailedAction(result.value.update.phase === 'error' ? (target ?? 'update') : null)
+      } else {
+        setError(result.ok ? (target ? '恢复版本结果异常，请重试' : '更新 yt-dlp 结果异常，请重试') : result)
+      }
+    } catch (caught) {
+      if (mounted.current) {
+        requestRevision.current++
+        setError(displayError(caught, target ? '恢复版本失败，请重试' : '更新 yt-dlp 失败，请重试'))
+      }
+    } finally {
+      actionInFlight.current = false
+      if (mounted.current) {
+        setAction(null)
+        if (pendingNetworkRefresh.current) {
+          pendingNetworkRefresh.current = false
+          void refresh()
+        }
+      }
+    }
   }
   const cancel = async (): Promise<void> => {
-    if (!updating || cancelling) return
+    if (!updating || cancelling || cancelInFlight.current) return
+    cancelInFlight.current = true
     setCancelling(true)
     setError('')
     try {
       const result = await apiClient.cancelYtdlpUpdate()
       if (!mounted.current) return
-      if (result.ok) setStatus(result.value)
-      else setError(result)
+      requestRevision.current++
+      if (result.ok && isValidToolsStatus(result.value)) {
+        setStatus(result.value)
+        setLoadError('')
+        setLastFailedAction(null)
+      } else {
+        setError(result.ok ? '取消更新结果异常，请重试' : result)
+      }
     } catch (caught) {
-      if (mounted.current) setError(displayError(caught, '取消更新失败，请重试'))
-    } finally { if (mounted.current) setCancelling(false) }
+      if (mounted.current) {
+        requestRevision.current++
+        setError(displayError(caught, '取消更新失败，请重试'))
+      }
+    } finally {
+      cancelInFlight.current = false
+      if (mounted.current) setCancelling(false)
+    }
   }
   const update = status?.update
+  const egress = status?.updateEgress
+  const showProvider = Boolean(status?.provider && (status.tools.length > 0 || status.provider.version))
+  const rollbackSummary = status?.externalYtdlp
+    ? '当前使用自定义 yt-dlp，在线更新与版本回滚不会覆盖自定义路径'
+    : update?.activeVersion
+      ? `当前已启用更新版 yt-dlp ${update.activeVersion}${update.previousVersion ? `，可恢复上一版本 ${update.previousVersion}` : ''}${status?.bundledAvailable ? `，或恢复内置版本${status.bundledYtdlpVersion ? ` ${status.bundledYtdlpVersion}` : ''}` : ''}`
+      : update?.previousVersion
+        ? `当前使用内置版本${status?.bundledYtdlpVersion ? ` ${status.bundledYtdlpVersion}` : ''}，可随时恢复上一版本 ${update.previousVersion}`
+        : ''
+  const retryRestoreTarget = lastFailedAction === 'previous' || lastFailedAction === 'bundled' ? lastFailedAction : undefined
+  const retryLabel = retryRestoreTarget === 'previous' ? '重试恢复上一版本' : retryRestoreTarget === 'bundled' ? '重试恢复内置版本' : '重试更新'
+  const showNetworkShortcut = Boolean(onOpenNetwork && !retryRestoreTarget && isNetworkRelatedUpdateError(update?.errorReason))
   const determinate = update?.phase === 'verifying' || (update?.phase === 'downloading' && update.totalBytes > 0)
   const percent = update?.phase === 'verifying'
     ? 100
@@ -1310,13 +1510,39 @@ export function Tools(): React.ReactNode {
         {status?.tools.map((tool) => (
           <div key={tool.name}><dt>{tool.name}</dt><dd className="num">{tool.version}<span className="muted"> · {SOURCE_NAME[tool.source]}</span></dd></div>
         ))}
+        {showProvider && status?.provider && (
+          <div>
+            <dt>bgutil-ytdlp-pot-provider</dt>
+            <dd className="num">
+              {status.provider.available ? (
+                status.provider.source === 'external'
+                  ? <>{status.provider.version && status.provider.version !== '外部配置' ? status.provider.version : '已启用'}<span className="muted"> · 外部配置</span></>
+                  : <>{status.provider.version || '已就绪'}<span className="muted"> · 内置</span></>
+              ) : '不可用'}
+            </dd>
+          </div>
+        )}
+        {egress && (
+          <div>
+            <dt>更新代理出口</dt>
+            <dd className={egress.problem ? 'note-warn' : undefined}>{egress.label}</dd>
+          </div>
+        )}
       </dl>
       {status?.tools.some((tool) => tool.name === 'ffmpeg' && tool.source !== 'bundled') && (
         <p className="note-warn">正在使用外部 ffmpeg，请确认它会校验 HTTPS 证书</p>
       )}
+      {egress?.detail && (
+        <p className={egress.problem ? 'note-warn' : 'muted'}>{egress.detail}</p>
+      )}
+      {rollbackSummary && <p className="muted">{rollbackSummary}</p>}
       <div className="row-end">
-        <button type="button" className="btn-quiet small" disabled={running || !update?.previousVersion} onClick={() => void act('previous')}>恢复上一版本</button>
-        <button type="button" className="btn-quiet small" disabled={running || !update?.activeVersion} onClick={() => void act('bundled')}>恢复内置版本</button>
+        <button type="button" className="btn-quiet small" disabled={running || !update?.previousVersion}
+          title={update?.previousVersion ? `恢复至上一版本 ${update.previousVersion}` : undefined}
+          onClick={() => void act('previous')}>恢复上一版本</button>
+        <button type="button" className="btn-quiet small" disabled={running || !update?.activeVersion || status?.canRestoreBundled === false}
+          title={status?.bundledYtdlpVersion ? `恢复至内置版本 ${status.bundledYtdlpVersion}` : undefined}
+          onClick={() => void act('bundled')}>恢复内置版本</button>
         <button type="button" className="btn-solid small" disabled={running || !status} onClick={() => void act()}>更新 yt-dlp</button>
       </div>
       {updating ? (
@@ -1342,17 +1568,37 @@ export function Tools(): React.ReactNode {
                   <span>{formatToolBytes(update.downloadedBytes)}{update.totalBytes > 0 ? ` / ${formatToolBytes(update.totalBytes)}` : ''}</span>
                   {update.bytesPerSecond && update.bytesPerSecond > 0 ? <span className="tool-update-speed">{formatToolSpeed(update.bytesPerSecond)}</span> : null}
                 </>
-              ) : update?.phase === 'verifying' ? '校验签名与可执行版本' : '正在连接 GitHub 官方发布源'}
+              ) : update?.phase === 'verifying' ? '校验 SHA256 与可执行版本' : '正在连接 GitHub 官方发布源'}
             </span>
             <button type="button" className="btn-quiet small" disabled={cancelling} onClick={() => void cancel()}>
               {cancelling ? '正在取消…' : '取消'}
             </button>
           </div>
         </div>
+      ) : update && update.phase === 'error' ? (
+        <div className="tool-update-card">
+          <p className="form-error" role="status">
+            <ErrorText error={update.errorDetail ?? { message: update.message }} message={update.message} />
+          </p>
+          {update.errorHint && <p className="muted">{update.errorHint}</p>}
+          <div className="row-end">
+            {showNetworkShortcut && (
+              <button type="button" className="btn-quiet small" disabled={running} onClick={onOpenNetwork}>
+                前往网络设置
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-quiet small"
+              disabled={running || !status || (retryRestoreTarget === 'previous' && !update.previousVersion) || (retryRestoreTarget === 'bundled' && !update.activeVersion)}
+              onClick={() => void act(retryRestoreTarget)}
+            >
+              {retryLabel}
+            </button>
+          </div>
+        </div>
       ) : update && update.phase !== 'idle' && (
-        <p className="muted" role="status">
-          {update.phase === 'error' ? <ErrorText error={update.errorDetail ?? { message: update.message }} message={update.message} /> : update.message}
-        </p>
+        <p className="muted" role="status">{update.message}</p>
       )}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
