@@ -275,7 +275,7 @@ export function saveSettings(settings: AppSettings, storage?: SettingsStorage): 
 export function youtubeResolveQuality(
   settings: Pick<AppSettings, 'youtubeDefaultQuality' | 'preferAdaptive'>,
 ): { quality?: string; preferAdaptive?: boolean } {
-  if (settings.youtubeDefaultQuality === '1080p') return {}
+  if (settings.youtubeDefaultQuality === '1080p') return { quality: '1080p', preferAdaptive: false }
   if (settings.youtubeDefaultQuality === 'highest') return { preferAdaptive: true }
   return { quality: '1440p', preferAdaptive: true }
 }

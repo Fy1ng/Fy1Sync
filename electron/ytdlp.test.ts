@@ -754,6 +754,55 @@ describe('optional yt-dlp PO token script integration', () => {
     await pending
   })
 
+  it('delivers HLS immediately in adaptive=false fast-start mode without spawning a supplementary web run even when a PO provider exists', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ytdlp-faststart-'))
+    const now = 2_000_000_000
+    try {
+      const store = new CookieStore(tempDir, { now: () => now })
+      store.write('youtube', [
+        { domain: '.youtube.com', path: '/', name: 'LOGIN_INFO', value: 'official-login', secure: true, httpOnly: true, expirationDate: now + 600 },
+        { domain: '.youtube.com', path: '/', name: 'SAPISID', value: 'official-sapisid', secure: true, expirationDate: now + 600 },
+      ], undefined, 'official')
+      const children: { child: ChildProcess; args: string[] }[] = []
+      const launch = vi.fn((_file: string, args: string[]) => {
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        children.push({ child, args })
+        return child
+      }) as unknown as typeof spawn
+      const runner = new YtDlpRunner({
+        electronPath: '/electron.exe',
+        networkRuntimePath: '/application/runtime/network-runtime.cjs',
+        cookies: store,
+        spawn: launch,
+        env: { PATH: 'kept' },
+        timeoutMs: 1000,
+        killTree: vi.fn(async (child: ChildProcess) => { child.emit('close', 1) }),
+      })
+
+      // Two concurrent 1080p fast-start resolves run 1 plain HLS extraction each (never spawning web adaptive).
+      const first = runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false)
+      const second = runner.resolve('https://www.youtube.com/watch?v=klmnopqrstu', false)
+      await vi.waitFor(() => expect(children).toHaveLength(1))
+      children[0]!.child.stdout!.emit('data', metadataOutput(hlsOnly))
+      children[0]!.child.emit('close', 0)
+      expect(await first).toEqual(hlsOnly)
+
+      // Second stream immediately acquires the cookie lock right after the first stream's single HLS run.
+      await vi.waitFor(() => expect(children).toHaveLength(2))
+      children[1]!.child.stdout!.emit('data', metadataOutput({ ...hlsOnly, id: 'klmnopqrstu' }))
+      children[1]!.child.emit('close', 0)
+      expect(await second).toEqual({ ...hlsOnly, id: 'klmnopqrstu' })
+
+      expect(children).toHaveLength(2)
+      expect(children.every(entry => !entry.args.includes('--plugin-dirs') && !entry.args.includes('youtube:player_client=web;formats=incomplete'))).toBe(true)
+      expect(locateYouTubePotProvider).not.toHaveBeenCalled()
+      expect(prepareScriptOnlyPotPlugin).not.toHaveBeenCalled()
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
   it('fast-fails without spawning a plain fallback when provider-enabled default extraction times out', async () => {
     vi.useFakeTimers()
     vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)

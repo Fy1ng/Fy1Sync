@@ -7,6 +7,7 @@ import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { BufferManager, type BufferChild, type BufferInput, type BufferState } from './bufferManager'
 import { Acquisition } from './acquisition'
+import { YtDlpRunner } from './ytdlp'
 import { resolveConfig } from '../server/config'
 import { createDesktopService } from '../server/api'
 import * as platformResolvers from '../server/platforms'
@@ -2896,5 +2897,1226 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
     expect(observedSignal!.aborted).toBe(true)
     await expect(refreshing).resolves.toBeUndefined()
     h.acquisition.dispose()
+  })
+
+  it.each([
+    ['YouTube cookies invalidated Cookie=SECRET', 'cookies-invalidated', 'YouTube 登录状态已失效，请重新登录'],
+    ['Sign in to confirm you are not a bot Cookie=SECRET', 'bot-check', 'YouTube 要求验证不是机器人，当前网络暂时不能观看'],
+    ['Join this channel to get access to members-only content Cookie=SECRET', 'members-only', '此直播仅限频道会员观看'],
+    ['Sign in to confirm your age Cookie=SECRET', 'age-restricted', '此直播有年龄限制'],
+    ['This video is not available in your country Cookie=SECRET', 'geo-restricted', '此直播在当前网络所在的地区不可观看'],
+    ['Private video. Sign in if you have been granted access Cookie=SECRET', 'private', '此直播未公开，无法观看'],
+    ['YouTube sign in required Cookie=SECRET', 'sign-in', 'YouTube 要求登录后才能观看此直播'],
+    ['The channel is not currently live Cookie=SECRET', 'not-live', '直播当前未开始或受限制'],
+  ] as const)('preserves deterministic refusal reason %s on reconnect prepare() without leaking secrets', async (rawError, expectedCode, expectedMessage) => {
+    const h = harness()
+    expect((await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official')).ok).toBe(true)
+    h.runYtDlp.mockRejectedValueOnce(new Error(rawError))
+    const err = await h.reconnect().catch((error: unknown) => error)
+    expect(err).toBeInstanceOf(StreamFailureError)
+    expect(err).toMatchObject({
+      failure: {
+        stage: 'resolve',
+        code: expectedCode,
+        message: expectedMessage,
+      },
+    })
+    expect(JSON.stringify(err)).not.toContain('SECRET')
+    h.acquisition.dispose()
+  })
+
+  it('guards zero startupTimeoutMs against hung candidates while allowing progressing streams and keeping healthy staged streams intact', async () => {
+    vi.useFakeTimers()
+    try {
+      // Case 1: Hung candidate with startupTimeoutMs: 0 fails after bounded no-progress watchdog (never hangs forever).
+      let markHungStarted!: () => void
+      const hungStarted = new Promise<void>(resolve => { markHungStarted = resolve })
+      const hHung = harness({
+        network: () => ({
+          route: async () => ({ kind: 'direct' }),
+          media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 },
+        }),
+      })
+      hHung.buffer.start.mockImplementationOnce(async (role, prepare) => {
+        await prepare()
+        hHung.emit({ role, state: 'starting', seconds: 0 })
+        markHungStarted()
+        return { url: 'app://app/buffer/hung/index.m3u8' }
+      })
+      const hungOp = hHung.acquisition.resolve('https://8.8.8.8/live.flv', 'direct', 'official')
+      await hungStarted
+      await vi.advanceTimersByTimeAsync(59_999)
+      expect(hHung.buffer.stop).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(await hungOp).toMatchObject({ ok: false, failure: { stage: 'playback-not-ready', reason: 'first-video-timeout' } })
+      expect(hHung.buffer.stop).toHaveBeenCalledWith('official')
+      hHung.acquisition.dispose()
+
+      // Case 2: Slowly progressing stream with startupTimeoutMs: 0 resets watchdog on each new segment and succeeds past 60s total.
+      let markSlowStarted!: () => void
+      const slowStarted = new Promise<void>(resolve => { markSlowStarted = resolve })
+      const hSlow = harness({
+        network: () => ({
+          route: async () => ({ kind: 'direct' }),
+          media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 },
+        }),
+      })
+      hSlow.buffer.start.mockImplementationOnce(async (role, prepare) => {
+        await prepare()
+        hSlow.emit({ role, state: 'starting', seconds: 0 })
+        markSlowStarted()
+        return { url: 'app://app/buffer/slow/index.m3u8' }
+      })
+      const slowOp = hSlow.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      await slowStarted
+      await vi.advanceTimersByTimeAsync(45_000)
+      hSlow.emit({ role: 'official', state: 'buffering', hasVideo: true, completeSegments: 1, seconds: 2 })
+      await vi.advanceTimersByTimeAsync(45_000)
+      hSlow.emit({ role: 'official', state: 'ready', hasVideo: true, completeSegments: 2, seconds: 4 })
+      expect(await slowOp).toMatchObject({ ok: true, stream: { quality: '301' } })
+      hSlow.acquisition.dispose()
+
+      // Case 3: Staged switch with startupTimeoutMs: 0 whose candidate hangs/stalls discards candidate and leaves healthy active stream untouched.
+      const discarded = vi.fn(async () => {})
+      let stagedAttempts = 0
+      const stageWaiters: Array<() => void> = []
+      const stageReached = (n: number) => stagedAttempts >= n
+        ? Promise.resolve()
+        : new Promise<void>(resolve => { stageWaiters.push(() => { if (stagedAttempts >= n) resolve() }) })
+      const signals: AbortSignal[] = []
+      const mediaInput = vi.fn(async (_url: string, _headers: Record<string, string> | undefined, network: { signal?: AbortSignal }) => {
+        if (network.signal) signals.push(network.signal)
+        return { url: `http://127.0.0.1:4321/media/${signals.length}`, proxyUrl: '' }
+      })
+      const hStaged = harness({
+        mediaInput,
+        network: () => ({
+          route: async () => ({ kind: 'direct' }),
+          media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', fallbackDirect: false, startupTimeoutMs: 0 },
+        }),
+      })
+      ;(hStaged.buffer as unknown as { stage: unknown }).stage = vi.fn(async (role, prepare, onState) => {
+        await prepare()
+        stagedAttempts++
+        onState?.({ role, state: 'reconnecting', seconds: 0, failure: { stage: 'connect', code: 'connection-timeout', message: '网络连接超时' } })
+        for (const notify of [...stageWaiters]) notify()
+        return {
+          generation: `staged-gen-${stagedAttempts}`,
+          url: `app://app/buffer/staged-${stagedAttempts}/index.m3u8`,
+          commit: vi.fn(),
+          discard: discarded,
+        }
+      })
+      const active = await hStaged.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      expect(active).toMatchObject({ ok: true, stream: { quality: '301' } })
+      const switched = hStaged.acquisition.switchQuality('official', '300')
+      // First staged attempt (from cache) times out at 60s -> evicts cache -> fresh retry also times out at 60s.
+      await stageReached(1)
+      await vi.advanceTimersByTimeAsync(60_000)
+      await stageReached(2)
+      await vi.advanceTimersByTimeAsync(60_000)
+      const switchResult = await switched
+      expect(switchResult).toMatchObject({ ok: false, failure: { stage: 'connect', reason: 'connection-timeout' } })
+      expect(discarded).toHaveBeenCalledTimes(2)
+      expect(signals[0]!.aborted).toBe(false)
+      expect(hStaged.acquisition.describe('official')).toMatchObject({ quality: '301' })
+      hStaged.acquisition.dispose()
+
+      // Case 4: Deterministic refusal on reconnecting during candidate startup fails fast without waiting for watchdog.
+      const hRefused = harness({
+        network: () => ({
+          route: async () => ({ kind: 'direct' }),
+          media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 },
+        }),
+      })
+      hRefused.buffer.start.mockImplementationOnce(async (role, prepare) => {
+        await prepare()
+        hRefused.emit({
+          role,
+          state: 'reconnecting',
+          seconds: 0,
+          failure: { stage: 'resolve', code: 'cookies-invalidated', message: 'YouTube 登录状态已失效，请重新登录' },
+        })
+        return { url: 'app://app/buffer/refused/index.m3u8' }
+      })
+      const refusedRes = await hRefused.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      expect(refusedRes).toMatchObject({ ok: false, failure: { code: 'restricted', reason: 'cookies-invalidated' } })
+      hRefused.acquisition.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('fast-starts YouTube 1080p preference with adaptive=false, caches HLS switches, and triggers adaptive extraction on demand', async () => {
+    const hlsOnlyMetadata = {
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' },
+        { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.640020', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720.m3u8' },
+      ],
+    }
+    const adaptiveMetadata = {
+      ...hlsOnlyMetadata,
+      formats: [
+        ...hlsOnlyMetadata.formats,
+        { format_id: '308', protocol: 'https', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=308' },
+        { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+      ],
+    }
+    const runYtDlp = vi.fn(async (_url: string, adaptive?: boolean) => (adaptive ? adaptiveMetadata : hlsOnlyMetadata))
+    const h = harness({ runYtDlp })
+
+    // 1. Default 1080p preference fast-starts with adaptive=false (skips PO provider & web supplementary extraction).
+    const initial = await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '1080p', false)
+    expect(initial).toMatchObject({ ok: true, stream: { quality: '301' } })
+    expect(runYtDlp).toHaveBeenNthCalledWith(1, 'https://www.youtube.com/watch?v=abcdefghijk', false, expect.any(Object))
+
+    // 2. Switching to another HLS tier (720p) hits the warm HLS cache without invoking yt-dlp.
+    const switchedHls = await h.acquisition.switchQuality('official', '300')
+    expect(switchedHls).toMatchObject({ ok: true, stream: { quality: '300' } })
+    expect(runYtDlp).toHaveBeenCalledTimes(1)
+
+    // 3. Requesting 1440p adaptive on demand triggers adaptive=true extraction.
+    const upgraded = await h.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '1440p', true)
+    expect(upgraded).toMatchObject({ ok: true, stream: { quality: '308' } })
+    expect(runYtDlp).toHaveBeenNthCalledWith(2, 'https://www.youtube.com/watch?v=abcdefghijk', true, expect.any(Object))
+
+    // 4. Adaptive-only broadcast under 1080p preference falls back once from adaptive=false to adaptive=true and delivers 1080p adaptive.
+    const adaptiveOnly = { ...adaptiveFixture, formats: adaptiveFixture.formats.filter(format => format.protocol === 'https') }
+    const emptyFormats = { is_live: true, id: 'abcdefghijk', live_status: 'is_live', formats: [] }
+    const runAdaptiveOnly = vi.fn(async (_url: string, adaptive?: boolean) => (adaptive ? adaptiveOnly : emptyFormats))
+    const hFallback = harness({ runYtDlp: runAdaptiveOnly })
+    const recovered = await hFallback.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '1080p', false)
+    expect(recovered).toMatchObject({ ok: true, stream: { quality: '248' } })
+    expect(runAdaptiveOnly.mock.calls.map(call => call[1])).toEqual([false, true])
+
+    h.acquisition.dispose()
+    hFallback.acquisition.dispose()
+  })
+
+  it('invalidates the YouTube quality-switch cache on account logout/login, external account change, and effective egress route change', async () => {
+    let youtubeStatus: LoginStatus['youtube'] = {
+      loggedIn: true,
+      loginSource: 'official',
+      nickname: 'account-a',
+      cookieCount: 5,
+      authKeysPresent: ['LOGIN_INFO', 'SAPISID'],
+      expiresAt: 2_000_000_000,
+      hasSessionCookies: true,
+    }
+    let effectiveRoute: { kind: 'direct' | 'http' | 'socks5'; proxyUrl?: string } = {
+      kind: 'http',
+      proxyUrl: 'http://127.0.0.1:7890/',
+    }
+    let authRev = 1
+    let runnerCalls = 0
+    let authCtrl = new AbortController()
+    const runner = new YtDlpRunner({
+      electronPath: '/fixture/electron.exe',
+      networkRuntimePath: path.resolve('electron/networkRuntime.cjs'),
+      spawn: (() => {
+        runnerCalls++
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() })
+        queueMicrotask(() => {
+          child.stdout.emit('data', Buffer.from(JSON.stringify({
+            metadata: { id: 'abcdefghijk', is_live: true, live_status: 'is_live' },
+            formats: [
+              { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/live.m3u8?signature=PRIVATE' },
+              { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/low.m3u8' },
+            ],
+          })))
+          child.emit('close', 0)
+        })
+        return child
+      }) as never,
+      cookies: {
+        withTemporaryCookies: async (_platform, cb) => cb('/private/yt-cookies.txt', {
+          invalidate: () => {},
+          sync: () => ({ hadAuth: true, hasAuth: true }),
+          signal: authCtrl.signal,
+        }),
+      },
+      env: {},
+      settings: { ytdlpPath: process.execPath },
+      toolContext: {},
+    })
+    const h = harness({
+      runYtDlp: (url, adaptive, net, diag) => runner.resolve(url, adaptive, net, diag),
+      network: () => ({
+        route: async () => effectiveRoute,
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '' },
+      }),
+    })
+    ;(h.logins as unknown as { youtubeAuthRevision?: () => number }).youtubeAuthRevision = () => authRev
+    h.logins.loginStatus.mockImplementation(async () => {
+      const empty = { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false }
+      return { youtube: { ...youtubeStatus }, twitch: { ...empty }, douyu: { ...empty }, bilibili: { ...empty }, huya: { ...empty }, douyin: { ...empty } }
+    })
+
+    try {
+      expect((await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+      expect(runnerCalls).toBe(1)
+
+      // Same account + same effective egress -> cache HIT!
+      expect((await h.acquisition.switchQuality('official', '300')).ok).toBe(true)
+      expect(runnerCalls).toBe(1)
+
+      // 1. Account logout invalidates cache immediately even if loginStatus stub did not change yet.
+      await h.acquisition.logout('youtube')
+      expect((await h.acquisition.switchQuality('official', '301')).ok).toBe(true)
+      expect(runnerCalls).toBe(2)
+
+      // 2. External account switch (e.g. browser cookie import changing revision/nickname/expiry) invalidates cache automatically.
+      authRev++
+      authCtrl.abort()
+      authCtrl = new AbortController()
+      youtubeStatus = { ...youtubeStatus, loginSource: 'browser-import', nickname: 'account-b', expiresAt: 2_100_000_000 }
+      expect((await h.acquisition.switchQuality('official', '300')).ok).toBe(true)
+      expect(runnerCalls).toBe(3)
+
+      // 3. Effective egress change (system/PAC proxy changes while media.routing='platform' & proxyUrl='' stay identical) invalidates cache!
+      effectiveRoute = { kind: 'socks5', proxyUrl: 'socks5://127.0.0.1:1080/' }
+      expect((await h.acquisition.switchQuality('official', '301')).ok).toBe(true)
+      expect(runnerCalls).toBe(4)
+
+      // Same new egress + same account -> cache HIT again!
+      expect((await h.acquisition.switchQuality('official', '300')).ok).toBe(true)
+      expect(runnerCalls).toBe(4)
+    } finally {
+      h.acquisition.dispose()
+      await runner.dispose()
+    }
+
+    // 4. Credentialed extraction WITHOUT YtDlpRunner authSignal binding AND WITHOUT youtubeAuthRevision fails closed (skips cache).
+    const hUnreliable = harness()
+    hUnreliable.logins.loginStatus.mockImplementation(async () => {
+      const empty = { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false }
+      return { youtube: { ...youtubeStatus }, twitch: { ...empty }, douyu: { ...empty }, bilibili: { ...empty }, huya: { ...empty }, douyin: { ...empty } }
+    })
+    expect((await hUnreliable.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+    expect((await hUnreliable.acquisition.switchQuality('official', '300')).ok).toBe(true)
+    expect(hUnreliable.runYtDlp).toHaveBeenCalledTimes(2)
+    hUnreliable.acquisition.dispose()
+
+    // 5. Dynamic/PAC routing ('platform') WITHOUT YtDlpRunner extraction route binding fails closed (never substitutes post-hoc watch-URL probing).
+    const hNoBindingPac = harness({
+      network: () => ({
+        route: async () => ({ kind: 'http', proxyUrl: 'http://127.0.0.1:7890/' }),
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '' },
+      }),
+    })
+    expect((await hNoBindingPac.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+    expect((await hNoBindingPac.acquisition.switchQuality('official', '300')).ok).toBe(true)
+    expect(hNoBindingPac.runYtDlp).toHaveBeenCalledTimes(2)
+    hNoBindingPac.acquisition.dispose()
+  })
+
+  it('preserves deterministic refusal reasons through real BufferManager classifyNetworkFailure for both staged switches and committed reconnects', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-acq-refusal-'))
+    let childCount = 0
+    const children: Array<{ child: BufferChild & EventEmitter; dir: string }> = []
+    const spawnFake = vi.fn((_file: string, args: string[], opts: { cwd?: string }) => {
+      const idx = childCount++
+      const cwd = String(opts.cwd ?? dir)
+      const stdout = new PassThrough()
+      const child = Object.assign(new EventEmitter(), {
+        stdout,
+        stderr: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', 1); return true }),
+      }) as unknown as BufferChild & EventEmitter
+      children.push({ child, dir: cwd })
+      const rawArg = args[args.length - 1] ?? ''
+      const runMatch = /raw_(\d+)\.m3u8$/.exec(rawArg)
+      const runId = runMatch ? runMatch[1]! : String(idx)
+      void (async () => {
+        const segName = `segment_${runId}_000000000.ts`
+        await writeFile(path.join(cwd, segName), Buffer.alloc(16, 1))
+        await writeFile(path.join(cwd, `raw_${runId}.m3u8`), `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:6.000000,\n${segName}\n`)
+        stdout.write('frame=10\nout_time_us=6000000\nprogress=continue\n')
+      })()
+      return child
+    })
+    const buffer = new BufferManager({
+      userDataDir: dir,
+      ffmpegPath: '/fixture/ffmpeg',
+      spawn: spawnFake as never,
+      killTree: async child => { (child as unknown as EventEmitter).emit('close', 1) },
+      pollIntervalMs: 10,
+      backoffMs: [10, 10],
+      maxReconnects: 1,
+    })
+    let mode: 'ok' | 'invalidated' = 'ok'
+    let failSecondPrepare = false
+    let prepareCalls = 0
+    const runYtDlp = vi.fn(async () => {
+      prepareCalls++
+      if (mode === 'invalidated' || (failSecondPrepare && prepareCalls >= 2)) {
+        throw Object.assign(new Error('YouTube cookies invalidated Cookie=SECRET'), { code: 'cookies-invalidated' })
+      }
+      return {
+        is_live: true,
+        id: 'abcdefghijk',
+        live_status: 'is_live',
+        formats: [
+          { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' },
+          { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.640020', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720.m3u8' },
+        ],
+      }
+    })
+    const acq = new Acquisition({
+      buffer,
+      runYtDlp,
+      logins: { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
+      proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
+      dns: async () => ['8.8.8.8'],
+      network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', fallbackDirect: false, startupTimeoutMs: 0, reconnectAttempts: 1 } }),
+    })
+    const states: BufferState[] = []
+    const unsub = acq.subscribe(state => states.push(state))
+    try {
+      const initial = await acq.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      expect(initial).toMatchObject({ ok: true, stream: { quality: '301' } })
+
+      // 1. Uncommitted staged switch whose prepare() hits cookies-invalidated inside real BufferManager.stage():
+      //    must fail fast via candidate-private channel (NOT degraded to source-resolve-failed) and preserve active stream.
+      const prevSpawnCount = spawnFake.mock.calls.length
+      spawnFake.mockImplementationOnce((_file: string, _args: string[]) => {
+        const child = Object.assign(new EventEmitter(), {
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          kill: vi.fn(() => { child.emit('close', 1); return true }),
+        }) as unknown as BufferChild & EventEmitter
+        // Close immediately without producing segments so BufferManager reconnects and calls prepare() inside staged session.
+        queueMicrotask(() => child.emit('close', 1))
+        return child
+      })
+      mode = 'invalidated'
+      const switched = await acq.switchQuality('official', '300')
+      expect(switched).toMatchObject({ ok: false, failure: { code: 'restricted', reason: 'cookies-invalidated' } })
+      expect(JSON.stringify(switched)).not.toContain('SECRET')
+      expect(spawnFake.mock.calls.length).toBe(prevSpawnCount + 1)
+      expect(acq.describe('official')).toMatchObject({ quality: '301' })
+
+      // 2. Committed active session loses upstream and reconnects through real BufferManager while cookies are invalidated:
+      //    Acquisition.subscribe() must restore cookies-invalidated onto the forwarded reconnecting/failed BufferState.
+      failSecondPrepare = true
+      children[0]!.child.emit('close', 1)
+      await vi.waitFor(() => {
+        expect(states.some(s => (s.state === 'reconnecting' || s.state === 'failed') && s.failure?.code === 'cookies-invalidated')).toBe(true)
+      })
+      const restored = states.find(s => (s.state === 'reconnecting' || s.state === 'failed') && s.failure?.code === 'cookies-invalidated')
+      expect(restored?.failure?.message).toBe('YouTube 登录状态已失效，请重新登录')
+      expect(JSON.stringify(restored)).not.toContain('SECRET')
+    } finally {
+      unsub()
+      acq.dispose()
+      await buffer.dispose()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('bounds zero-timeout extraction and hung stage()/start() handle initialization while cleaning up late handles', async () => {
+    vi.useFakeTimers()
+    try {
+      // Case 1: Hung yt-dlp extraction with startupTimeoutMs: 0 aborts cleanly after 60s without disturbing active stream A.
+      let extractCall = 0
+      let hungSignalAborted = false
+      const hExtract = harness({
+        runYtDlp: vi.fn(async (_url, _adaptive, network) => {
+          extractCall++
+          if (extractCall === 1) {
+            return {
+              is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+              formats: [
+                { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' },
+                { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.640020', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720.m3u8' },
+              ],
+            }
+          }
+          return await new Promise((_resolve, reject) => {
+            network?.signal?.addEventListener('abort', () => {
+              hungSignalAborted = true
+              reject(new Error('aborted'))
+            }, { once: true })
+          })
+        }),
+        network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 } }),
+      })
+      expect((await hExtract.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+      const hungSwitch = hExtract.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1440p', true)
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(await hungSwitch).toMatchObject({ ok: false, failure: { stage: 'connect', reason: 'connection-timeout' } })
+      expect(hungSignalAborted).toBe(true)
+      expect(hExtract.acquisition.describe('official')).toMatchObject({ quality: '301' })
+      hExtract.acquisition.dispose()
+
+      // Case 2: Hung buffer.stage() handle under startupTimeoutMs: 0 rejects via readiness watchdog and discards the late handle.
+      let releaseLateStage!: () => void
+      const lateDiscard = vi.fn(async () => {})
+      const stopGeneration = vi.fn(async () => {})
+      const hStageHang = harness({
+        network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 } }),
+      })
+      ;(hStageHang.buffer as unknown as { stage: unknown; stopGeneration: unknown }).stage = vi.fn(async (_role, _prepare, _onState, opts?: { generation?: string }) => {
+        await new Promise<void>(resolve => { releaseLateStage = resolve })
+        return { generation: opts?.generation ?? 'late-stage', url: 'app://app/buffer/late/index.m3u8', commit: vi.fn(), discard: lateDiscard }
+      })
+      ;(hStageHang.buffer as unknown as { stopGeneration: unknown }).stopGeneration = stopGeneration
+      expect((await hStageHang.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+      // Evict cache via logout so switchQuality only runs once (not cache retry + fresh retry).
+      await hStageHang.acquisition.logout('youtube')
+      const hungStageOp = hStageHang.acquisition.switchQuality('official', '300')
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(await hungStageOp).toMatchObject({ ok: false, failure: { reason: 'first-video-timeout' } })
+      expect(stopGeneration).toHaveBeenCalledTimes(1)
+      expect(hStageHang.acquisition.describe('official')).toMatchObject({ quality: '301' })
+      releaseLateStage()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(lateDiscard).toHaveBeenCalledTimes(1)
+      hStageHang.acquisition.dispose()
+
+      // Case 3: Hung buffer.start() handle under startupTimeoutMs: 0 rejects via readiness watchdog and cleans up the late handle by generation.
+      let releaseLateStart!: () => void
+      const startStopGen = vi.fn(async () => {})
+      const hStartHang = harness({
+        network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 } }),
+      })
+      ;(hStartHang.buffer as unknown as { stopGeneration: unknown }).stopGeneration = startStopGen
+      hStartHang.buffer.start.mockImplementationOnce(async (_role, _prepare, opts?: { generation?: string }) => {
+        await new Promise<void>(resolve => { releaseLateStart = resolve })
+        return { url: `app://app/buffer/s/official/${opts?.generation ?? 'late-start'}/index.m3u8`, generation: opts?.generation ?? 'late-start' }
+      })
+      const hungStartOp = hStartHang.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(await hungStartOp).toMatchObject({ ok: false, failure: { reason: 'first-video-timeout' } })
+      const callsBeforeLate = startStopGen.mock.calls.length
+      releaseLateStart()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(startStopGen.mock.calls.length).toBeGreaterThan(callsBeforeLate)
+      hStartHang.acquisition.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // Case 4: Real BufferManager whose makeDir hangs inside serialized transition(role) queue under startupTimeoutMs: 0:
+    // Acquisition.resolve() MUST NOT deadlock awaiting stopGeneration() behind the same queue, and must clean up once makeDir unblocks.
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-acq-qdeadlock-'))
+    let unblockMakeDir!: () => void
+    const makeDirBlocked = new Promise<void>(resolve => { unblockMakeDir = resolve })
+    const realBuffer = new BufferManager({
+      userDataDir: dir,
+      ffmpegPath: '/fixture/ffmpeg',
+      makeDir: async target => {
+        await makeDirBlocked
+        await mkdir(target, { recursive: true })
+      },
+      spawn: vi.fn() as never,
+      killTree: async () => {},
+    })
+    const acqDeadlock = new Acquisition({
+      buffer: realBuffer,
+      runYtDlp: vi.fn(async () => ({
+        is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+        formats: [{ format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' }],
+      })),
+      logins: { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
+      proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
+      dns: async () => ['8.8.8.8'],
+      readyTimeoutMs: 0,
+      network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 } }),
+    })
+    vi.useFakeTimers()
+    try {
+      const resolveOp = acqDeadlock.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      await vi.advanceTimersByTimeAsync(60_000)
+      // Must return immediately even though makeDirBlocked has NOT been resolved yet!
+      const timedOut = await resolveOp
+      expect(timedOut).toMatchObject({ ok: false, failure: { reason: 'first-video-timeout' } })
+    } finally {
+      vi.useRealTimers()
+      unblockMakeDir()
+      acqDeadlock.dispose()
+      await realBuffer.dispose()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('supports >1080p-only HLS fallback and consecutive reconnects after explicit HLS itag falls back to adaptive', async () => {
+    const hlsOnlyMetadata = {
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' },
+        { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.640020', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720.m3u8' },
+      ],
+    }
+
+    // 1. Fast-start 1080p exposes only genuine upstream format IDs (no synthetic command IDs polluting QualityOption).
+    const hClean = harness({ runYtDlp: vi.fn(async () => hlsOnlyMetadata) })
+    const initClean = await hClean.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '1080p', false)
+    expect(initClean.ok).toBe(true)
+    if (initClean.ok) {
+      expect(initClean.stream.qualities?.map(q => q.id)).toEqual(['301', '300'])
+    }
+    hClean.acquisition.dispose()
+
+    // 2. Broadcast with ONLY 1440p HLS + 1080p adaptive: 1080p fast-start falls back ONCE to adaptive=true and delivers 1080p adaptive;
+    //    deterministic refusals (members-only) do NOT retry.
+    const hls1440Only = {
+      is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+      formats: [
+        { format_id: '308-hls', protocol: 'm3u8_native', height: 1440, fps: 60, vcodec: 'avc1.640032', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1440.m3u8' },
+      ],
+    }
+    const hls1440PlusAdaptive1080 = {
+      ...hls1440Only,
+      formats: [
+        ...hls1440Only.formats,
+        { format_id: '248', protocol: 'https', height: 1080, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=248' },
+        { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+      ],
+    }
+    const runAboveCap = vi.fn(async (_url: string, adaptive?: boolean) => (adaptive ? hls1440PlusAdaptive1080 : hls1440Only))
+    const hAboveCap = harness({ runYtDlp: runAboveCap })
+    const resAboveCap = await hAboveCap.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '1080p', false)
+    expect(resAboveCap).toMatchObject({ ok: true, stream: { quality: '248' } })
+    expect(runAboveCap.mock.calls.map(c => c[1])).toEqual([false, true])
+    hAboveCap.acquisition.dispose()
+
+    const runMembersOnly = vi.fn(async () => { throw new Error('Join this channel to get access to members-only content') })
+    const hMembersOnly = harness({ runYtDlp: runMembersOnly })
+    const resMembers = await hMembersOnly.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '1080p', false)
+    expect(resMembers).toMatchObject({ ok: false, failure: { code: 'restricted', reason: 'members-only' } })
+    expect(runMembersOnly).toHaveBeenCalledTimes(1)
+    hMembersOnly.acquisition.dispose()
+
+    // 3. Explicit HLS itag ('301') vanishes -> reconnect #1 falls back to adaptive '248' ->
+    //    consecutive reconnect #2 succeeds on '248' -> reconnect #3 when '248' rotates to '299' falls back via '1080p60' cap;
+    //    forced hlsOnly reconnect strictly stays HLS.
+    let reconnectPhase: 'hls' | 'adaptive-248' | 'adaptive-299' = 'hls'
+    const runReconnect = vi.fn(async (_url: string, adaptive?: boolean) => {
+      if (reconnectPhase === 'hls') return hlsOnlyMetadata
+      if (!adaptive) return { is_live: true, id: 'abcdefghijk', live_status: 'is_live', formats: [] }
+      const id = reconnectPhase === 'adaptive-248' ? '248' : '299'
+      return {
+        is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+        formats: [
+          { format_id: id, protocol: 'https', height: 1080, fps: 60, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: `https://rr1.googlevideo.com/videoplayback?itag=${id}` },
+          { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+        ],
+      }
+    })
+    const hReconnect = harness({ runYtDlp: runReconnect })
+    expect((await hReconnect.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+    expect((await hReconnect.acquisition.switchQuality('official', '301')).ok).toBe(true)
+    reconnectPhase = 'adaptive-248'
+    const reconnect1 = await hReconnect.reconnect(false)
+    expect(reconnect1.adaptive).toMatchObject({ height: 1080, videoUrl: expect.stringContaining('itag=248') })
+    // Simulate run publication, then perform consecutive reconnect #2 while still adaptive:
+    reconnect1.onRunPublished?.({ url: 'app://app/buffer/r1/index.m3u8', generation: 'g1', containerRotated: true })
+    const reconnect2 = await hReconnect.reconnect(false)
+    expect(reconnect2.adaptive).toMatchObject({ height: 1080, videoUrl: expect.stringContaining('itag=248') })
+    // Reconnect #3: adaptive itag rotates from 248 -> 299 -> preserved 1080p60 cap recovers cleanly!
+    reconnectPhase = 'adaptive-299'
+    const reconnect3 = await hReconnect.reconnect(false)
+    expect(reconnect3.adaptive).toMatchObject({ height: 1080, videoUrl: expect.stringContaining('itag=299') })
+    // Forced hlsOnly downgrade strictly stays HLS and does not retry adaptive:
+    await expect(hReconnect.reconnect(true)).rejects.toMatchObject({ failure: { code: 'needs-manual-url' } })
+    expect(runReconnect.mock.calls.at(-1)?.[1]).toBe(false)
+    hReconnect.acquisition.dispose()
+  })
+
+  it('invalidates YouTube cache on LoginManager authSignal abort (same status summary), watch/CDN route changes, and auth TOCTOU races', async () => {
+    const hlsMetadata = {
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://cdn-a.googlevideo.com/1080.m3u8' },
+        { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.640020', acodec: 'mp4a.40.2', url: 'https://cdn-b.googlevideo.com/720.m3u8' },
+      ],
+    }
+    let authController = new AbortController()
+    let spawnCalls = 0
+    const runner = new YtDlpRunner({
+      electronPath: '/fixture/electron.exe',
+      networkRuntimePath: path.resolve('electron/networkRuntime.cjs'),
+      spawn: (() => {
+        spawnCalls++
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() })
+        queueMicrotask(() => {
+          child.stdout.emit('data', Buffer.from(JSON.stringify({ metadata: { id: 'abcdefghijk', is_live: true, live_status: 'is_live' }, formats: hlsMetadata.formats })))
+          child.emit('close', 0)
+        })
+        return child
+      }) as never,
+      cookies: {
+        withTemporaryCookies: async (_platform, cb) => cb('/private/yt-cookies.txt', {
+          invalidate: () => {},
+          sync: () => ({ hadAuth: true, hasAuth: true }),
+          signal: authController.signal,
+        }),
+      },
+      env: {},
+      settings: { ytdlpPath: process.execPath },
+      toolContext: {},
+    })
+    let watchProxy = 'http://127.0.0.1:7890/'
+    let cdnBProxy = 'http://127.0.0.1:7890/'
+    let delayRouteGate: (() => void) | undefined
+    let holdNextRoute = false
+    const fixedStatus: LoginStatus = {
+      youtube: { loggedIn: true, loginSource: 'browser-import', nickname: 'same-user', cookieCount: 5, authKeysPresent: ['LOGIN_INFO'], expiresAt: 2_000_000_000, hasSessionCookies: true },
+      twitch: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+      douyu: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+      bilibili: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+      huya: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+      douyin: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+    }
+    const h = harness({
+      runYtDlp: (url, adaptive, network, diag) => runner.resolve(url, adaptive, network, diag),
+      network: () => ({
+        route: async (targetUrl: string) => {
+          if (holdNextRoute) {
+            holdNextRoute = false
+            await new Promise<void>(resolve => { delayRouteGate = resolve })
+          }
+          if (targetUrl.includes('youtube.com/watch')) return { kind: 'http', proxyUrl: watchProxy }
+          if (targetUrl.includes('cdn-b.googlevideo.com')) return { kind: 'http', proxyUrl: cdnBProxy }
+          return { kind: 'http', proxyUrl: 'http://127.0.0.1:7890/' }
+        },
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '' },
+      }),
+    })
+    h.logins.loginStatus.mockImplementation(async () => structuredClone(fixedStatus))
+
+    try {
+      expect((await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+      expect(spawnCalls).toBe(1)
+
+      // Cache hit under identical auth + routes:
+      expect((await h.acquisition.switchQuality('official', '300')).ok).toBe(true)
+      expect(spawnCalls).toBe(1)
+
+      // 1. Browser cookie re-import aborts LoginManager's youtubeWaitAbort signal WITHOUT changing loginStatus summary -> cache MISS!
+      authController.abort()
+      authController = new AbortController()
+      expect((await h.acquisition.switchQuality('official', '301')).ok).toBe(true)
+      expect(spawnCalls).toBe(2)
+
+      // 2. Watch URL PAC rule changes while media CDN routes stay identical -> cache MISS!
+      watchProxy = 'http://127.0.0.1:8888/'
+      expect((await h.acquisition.switchQuality('official', '300')).ok).toBe(true)
+      expect(spawnCalls).toBe(3)
+
+      // 3. Target CDN (cdn-b) PAC rule changes while watch URL and cdn-a stay identical -> cache MISS!
+      cdnBProxy = 'http://127.0.0.1:9999/'
+      expect((await h.acquisition.switchQuality('official', '301')).ok).toBe(true)
+      expect(spawnCalls).toBe(4)
+
+      // 4. TOCTOU: logout('youtube') runs while switchQuality is awaiting route check -> must NOT reuse held cache entry!
+      holdNextRoute = true
+      const toctouSwitch = h.acquisition.switchQuality('official', '300')
+      await vi.waitFor(() => expect(delayRouteGate).toBeDefined())
+      await h.acquisition.logout('youtube')
+      delayRouteGate!()
+      expect((await toctouSwitch).ok).toBe(true)
+      expect(spawnCalls).toBe(5)
+    } finally {
+      h.acquisition.dispose()
+      await runner.dispose()
+    }
+
+    // 5. Fresh-extraction TOCTOU: logout('youtube') runs during in-flight yt-dlp extraction ->
+    //    must NOT deliver the stale old-account candidate URL, must re-extract under new auth state.
+    let extractRun = 0
+    let finishFirstExtract!: () => void
+    const hRace = harness({
+      runYtDlp: vi.fn(async () => {
+        const run = ++extractRun
+        if (run === 1) await new Promise<void>(resolve => { finishFirstExtract = resolve })
+        return {
+          is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+          formats: [
+            { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: `https://media.googlevideo.com/run-${run}.m3u8` },
+          ],
+        }
+      }),
+    })
+    const raceOp = hRace.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+    await vi.waitFor(() => expect(finishFirstExtract).toBeDefined())
+    await hRace.acquisition.logout('youtube')
+    finishFirstExtract()
+    expect((await raceOp).ok).toBe(true)
+    expect(extractRun).toBe(2)
+    expect(hRace.inputs[0]?.url).toBe('https://media.googlevideo.com/run-2.m3u8')
+    hRace.acquisition.dispose()
+
+    // 6. Auth change DURING cache route snapshotting, DURING prepare() mediaInput, BEFORE staged.commit(), and DURING refreshAdaptive():
+    //    none may deliver or commit stale-account URLs.
+    let cacheStoreRun = 0
+    let holdCacheStoreRoute = true
+    let releaseCacheStoreRoute!: () => void
+    const hCacheStoreRace = harness({
+      runYtDlp: vi.fn(async () => {
+        const run = ++cacheStoreRun
+        return {
+          is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+          formats: [{ format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: `https://media.googlevideo.com/store-run-${run}.m3u8` }],
+        }
+      }),
+      network: () => ({
+        route: async (url: string) => {
+          if (holdCacheStoreRoute && url.includes('store-run-1.m3u8')) {
+            holdCacheStoreRoute = false
+            await new Promise<void>(resolve => { releaseCacheStoreRoute = resolve })
+          }
+          return { kind: 'direct' }
+        },
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', fallbackDirect: false },
+      }),
+    })
+    const storeRaceOp = hCacheStoreRace.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+    await vi.waitFor(() => expect(releaseCacheStoreRoute).toBeDefined())
+    await hCacheStoreRace.acquisition.logout('youtube')
+    releaseCacheStoreRoute()
+    expect((await storeRaceOp).ok).toBe(true)
+    expect(cacheStoreRun).toBe(2)
+    expect(hCacheStoreRace.inputs[0]?.url).toBe('https://media.googlevideo.com/store-run-2.m3u8')
+    hCacheStoreRace.acquisition.dispose()
+
+    // Auth change during prepare() mediaInput -> aborts candidate and re-extracts under new auth state.
+    let mediaRun = 0
+    let releaseMediaInput!: () => void
+    const hMediaRace = harness({
+      runYtDlp: vi.fn(async () => {
+        const run = ++mediaRun
+        return {
+          is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+          formats: [{ format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: `https://media.googlevideo.com/media-run-${run}.m3u8` }],
+        }
+      }),
+      mediaInput: vi.fn(async (url: string) => {
+        if (url.includes('media-run-1.m3u8')) {
+          await new Promise<void>(resolve => { releaseMediaInput = resolve })
+        }
+        return { url: `http://127.0.0.1:4321/media/${encodeURIComponent(url)}`, proxyUrl: '', release: vi.fn() }
+      }),
+    })
+    const mediaRaceOp = hMediaRace.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+    await vi.waitFor(() => expect(releaseMediaInput).toBeDefined())
+    await hMediaRace.acquisition.logout('youtube')
+    releaseMediaInput()
+    expect((await mediaRaceOp).ok).toBe(true)
+    expect(mediaRun).toBe(2)
+    expect(hMediaRace.inputs.at(-1)?.url).toContain('media-run-2.m3u8')
+    hMediaRace.acquisition.dispose()
+
+    // Auth change during refreshAdaptive() -> returns undefined instead of stale-account URLs.
+    let releaseRefresh!: () => void
+    let refreshCall = 0
+    const hRefreshRace = harness({
+      runYtDlp: vi.fn(async () => {
+        refreshCall++
+        if (refreshCall >= 2) await new Promise<void>(resolve => { releaseRefresh = resolve })
+        return adaptiveFixture
+      }),
+    })
+    expect((await hRefreshRace.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1440p', true)).ok).toBe(true)
+    const refreshPromise = hRefreshRace.inputs[0]!.refreshAdaptive!(new AbortController().signal)
+    await vi.waitFor(() => expect(releaseRefresh).toBeDefined())
+    await hRefreshRace.acquisition.logout('youtube')
+    releaseRefresh()
+    expect(await refreshPromise).toBeUndefined()
+    hRefreshRace.acquisition.dispose()
+
+    // Auth change while a staged quality switch is buffering -> discards stale staged buffer WITHOUT calling commit(),
+    // preserves active stream A during retry, and commits fresh-account extraction cleanly.
+    let stagedRun = 0
+    let firstStagedCommit!: ReturnType<typeof vi.fn>
+    let firstStagedDiscard!: ReturnType<typeof vi.fn>
+    let releaseStagedReady!: () => void
+    const hStagedAuthRace = harness({
+      runYtDlp: vi.fn(async () => {
+        const run = ++stagedRun
+        return {
+          is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+          formats: [
+            { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: `https://media.googlevideo.com/staged-${run}-1080.m3u8` },
+            { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.640020', acodec: 'mp4a.40.2', url: `https://media.googlevideo.com/staged-${run}-720.m3u8` },
+          ],
+        }
+      }),
+    })
+    let stageAttempt = 0
+    ;(hStagedAuthRace.buffer as unknown as { stage: unknown }).stage = vi.fn(async (_role: string, prepare: () => Promise<BufferInput>, onState: (state: BufferState) => void, opts?: { generation?: string }) => {
+      const attempt = ++stageAttempt
+      const input = await prepare()
+      hStagedAuthRace.inputs.push(input)
+      const gen = opts?.generation ?? `stage-${attempt}`
+      const url = `app://app/buffer/s/official/${gen}/index.m3u8`
+      const commit = vi.fn(() => ({ url, generation: gen }))
+      const discard = vi.fn(async () => {})
+      if (attempt === 1) {
+        firstStagedCommit = commit
+        firstStagedDiscard = discard
+        void new Promise<void>(resolve => { releaseStagedReady = resolve }).then(() => {
+          onState({ role: 'official', state: 'ready', url, generation: gen, hasVideo: true, completeSegments: 2, seconds: 6 })
+        })
+      } else {
+        queueMicrotask(() => onState({ role: 'official', state: 'ready', url, generation: gen, hasVideo: true, completeSegments: 2, seconds: 6 }))
+      }
+      return { generation: gen, url, commit, discard }
+    })
+    expect((await hStagedAuthRace.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+    const stagedSwitchOp = hStagedAuthRace.acquisition.switchQuality('official', '300')
+    await vi.waitFor(() => expect(releaseStagedReady).toBeDefined())
+    await hStagedAuthRace.acquisition.logout('youtube')
+    releaseStagedReady()
+    expect((await stagedSwitchOp).ok).toBe(true)
+    expect(firstStagedCommit).not.toHaveBeenCalled()
+    expect(firstStagedDiscard).toHaveBeenCalledTimes(1)
+    expect(stagedRun).toBe(2)
+    expect(hStagedAuthRace.inputs.at(-1)?.url).toBe('https://media.googlevideo.com/staged-2-720.m3u8')
+    hStagedAuthRace.acquisition.dispose()
+
+    // 7. Multi-candidate PAC failover route (alternatives present) skips cache reuse fail-closed.
+    const hMultiRoute = harness({
+      network: () => ({
+        route: async () => ({
+          kind: 'http',
+          proxyUrl: 'http://127.0.0.1:7890/',
+          alternatives: [{ kind: 'direct' }],
+        }),
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '' },
+      }),
+    })
+    expect((await hMultiRoute.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+    expect((await hMultiRoute.acquisition.switchQuality('official', '300')).ok).toBe(true)
+    expect(hMultiRoute.runYtDlp).toHaveBeenCalledTimes(2)
+    hMultiRoute.acquisition.dispose()
+
+    // 8. Cache-hit adaptive stream under PAC (watch URL on proxy A, media CDN on proxy B):
+    //    (a) divergent PAC route on concrete `?sq=105` is rejected before opening any socket;
+    //    (b) container-mismatched refreshAdaptive() returns undefined WITHOUT replacing old CDN matcher;
+    //    (c) compatible refreshAdaptive() uses raw network, preserves in-flight old-CDN route queries,
+    //        and atomically rebinds the cache-bound route wrapper to the refreshed signed URLs.
+    let sq105DifferentProxy = false
+    let sqSpawnCalls = 0
+    let holdOldRouteGate: (() => void) | undefined
+    let holdNextOldRoute = false
+    const sqRunner = new YtDlpRunner({
+      electronPath: '/fixture/electron.exe',
+      networkRuntimePath: path.resolve('electron/networkRuntime.cjs'),
+      spawn: (() => {
+        const call = ++sqSpawnCalls
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() })
+        const formats = adaptiveFixture.formats.map(f => {
+          const withSpaceTag = f.url.includes('?') ? `${f.url}&tag=live%20stream` : `${f.url}?tag=live%20stream`
+          if (call === 2 && f.format_id === '308') {
+            // Simulate container mismatch (webm -> av01/mp4) that pullAdaptive will reject.
+            return { ...f, ext: 'mp4', vcodec: 'av01.0.12M.08', url: withSpaceTag.replace('sn-fixture', 'sn-mismatch') }
+          }
+          if (call === 3) {
+            // Same origin as initial URL, differentiated by query param `&v=2` routed to a different PAC proxy (7777 vs 8888).
+            return { ...f, url: `${withSpaceTag}&v=2` }
+          }
+          return { ...f, url: withSpaceTag }
+        })
+        queueMicrotask(() => {
+          child.stdout.emit('data', Buffer.from(JSON.stringify({
+            metadata: { id: 'abcdefghijk', is_live: true, live_status: 'is_live' },
+            formats,
+          })))
+          child.emit('close', 0)
+        })
+        return child
+      }) as never,
+      cookies: {
+        withTemporaryCookies: async (_platform, cb) => cb(undefined),
+      },
+      env: {},
+      settings: { ytdlpPath: process.execPath },
+      toolContext: {},
+    })
+    const hSqRoute = harness({
+      runYtDlp: (url, adaptive, net, diag) => sqRunner.resolve(url, adaptive, net, diag),
+      network: () => ({
+        route: async (url: string) => {
+          if (holdNextOldRoute && url.includes('sn-fixture.googlevideo.com') && url.includes('sq=104')) {
+            holdNextOldRoute = false
+            await new Promise<void>(resolve => { holdOldRouteGate = resolve })
+          }
+          if (url.includes('youtube.com/watch')) return { kind: 'http', proxyUrl: 'http://127.0.0.1:7890/' }
+          if (sq105DifferentProxy && url.includes('sq=105')) {
+            return { kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' }
+          }
+          if (url.includes('&v=2')) return { kind: 'http', proxyUrl: 'http://127.0.0.1:7777/' }
+          return { kind: 'http', proxyUrl: 'http://127.0.0.1:8888/' }
+        },
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '' },
+      }),
+    })
+    try {
+      expect((await hSqRoute.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '300', true)).ok).toBe(true)
+      expect((await hSqRoute.acquisition.switchQuality('official', '308')).ok).toBe(true)
+      expect(sqSpawnCalls).toBe(1)
+      const cachedSwitchInput = hSqRoute.inputs.at(-1)!
+      const withSq = (base: string, sq: number) => {
+        const u = new URL(base)
+        u.searchParams.set('sq', String(sq))
+        return u.href
+      }
+      const adaptiveSampleBase = 'https://rr1---sn-fixture.googlevideo.com/videoplayback?itag=308&source=yt_live_broadcast&tag=live%20stream'
+      // Same proxy for sq=105 (with URLSearchParams re-encoding %20 -> +) succeeds:
+      expect(withSq(adaptiveSampleBase, 105)).toContain('tag=live+stream&sq=105')
+      expect(await cachedSwitchInput.network!.route(withSq(adaptiveSampleBase, 105))).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:8888/' })
+      // Divergent proxy for sq=105 rejects before any socket opens:
+      sq105DifferentProxy = true
+      await expect(cachedSwitchInput.network!.route(withSq(adaptiveSampleBase, 105))).rejects.toMatchObject({
+        failure: { code: 'proxy-route-changed' },
+      })
+      // Container-mismatched refresh returns undefined and MUST leave existing matcher intact:
+      sq105DifferentProxy = false
+      expect(await cachedSwitchInput.refreshAdaptive!(new AbortController().signal)).toBeUndefined()
+      expect(sqSpawnCalls).toBe(2)
+      expect(await cachedSwitchInput.network!.route(withSq(adaptiveSampleBase, 105))).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:8888/' })
+      // Compatible refresh runs while an old-CDN sq=104 route query is in flight:
+      // both the in-flight old-CDN query AND subsequent refreshed-CDN queries succeed cleanly!
+      holdNextOldRoute = true
+      const inflightOldRoute = cachedSwitchInput.network!.route(withSq(adaptiveSampleBase, 104))
+      await vi.waitFor(() => expect(holdOldRouteGate).toBeDefined())
+      const refreshedAdaptive = await cachedSwitchInput.refreshAdaptive!(new AbortController().signal)
+      expect(refreshedAdaptive?.videoUrl).toContain('&v=2')
+      expect(sqSpawnCalls).toBe(3)
+      holdOldRouteGate!()
+      expect(await inflightOldRoute).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:8888/' })
+      // Delayed hedge for the OLD URL on the SAME origin (proxy 8888 != new URL's proxy 7777) started AFTER refresh
+      // with %20 -> + query re-encoding MUST match previousMatcher's sq=0 key cleanly!
+      expect(await cachedSwitchInput.network!.route(withSq(adaptiveSampleBase, 106))).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:8888/' })
+      const refreshedBase = 'https://rr1---sn-fixture.googlevideo.com/videoplayback?itag=308&source=yt_live_broadcast&tag=live%20stream&v=2'
+      expect(await cachedSwitchInput.network!.route(withSq(refreshedBase, 105))).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:7777/' })
+      sq105DifferentProxy = true
+      await expect(cachedSwitchInput.network!.route(withSq(refreshedBase, 105))).rejects.toMatchObject({
+        failure: { code: 'proxy-route-changed' },
+      })
+    } finally {
+      hSqRoute.acquisition.dispose()
+      await sqRunner.dispose()
+    }
+  })
+
+  it('fails closed when auth snapshot throws, aborts pre-publish committed reconnects on auth change, bounds post-ready auth/cache waits, and preserves fps cap on forced HLS downgrade', async () => {
+    // 1. loginStatus() throwing fails closed (never drops proof or delivers unverified candidate).
+    const hAuthFail = harness()
+    hAuthFail.logins.loginStatus.mockRejectedValue(new Error('cookie store unavailable'))
+    const denied = await hAuthFail.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+    expect(denied.ok).toBe(false)
+    expect(hAuthFail.inputs).toHaveLength(0)
+    hAuthFail.acquisition.dispose()
+
+    // 2. Committed YouTube reconnect run aborts runNetwork.signal, releases gateway media, ignores late stale onRunPublished,
+    //    and rolls back pre-publish downgradedToHls so the next reconnect under the new account is not stuck in HLS mode.
+    let releasedGateway = false
+    let committedReconCall = 0
+    const committedRunYtDlp = vi.fn(async () => {
+      committedReconCall++
+      if (committedReconCall === 2) {
+        // Reconnect #1 temporarily drops adaptive to HLS, then gets invalidated by logout before publishing.
+        return {
+          is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+          formats: [{ format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' }],
+        }
+      }
+      return adaptiveFixture
+    })
+    const hCommittedAuth = harness({
+      runYtDlp: committedRunYtDlp,
+      network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK } }),
+    })
+    expect((await hCommittedAuth.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1440p', true)).ok).toBe(true)
+    const reconAdaptive = await hCommittedAuth.reconnect(false)
+    expect(reconAdaptive.adaptive).toBeUndefined()
+    expect(reconAdaptive.network?.signal?.aborted).toBe(false)
+    await hCommittedAuth.acquisition.logout('youtube')
+    expect(reconAdaptive.network?.signal?.aborted).toBe(true)
+    // Because reconnect #1 was invalidated before publishing, downgradedToHls rolled back -> reconnect #2 still gets adaptive!
+    const reconAfterInvalidated = await hCommittedAuth.reconnect(false)
+    expect(reconAfterInvalidated.adaptive).toMatchObject({ height: 1440 })
+    // Even if reconnect #3 temporarily drops adaptive and fails BEFORE publishing, and then reconnect #4 enters prepare()
+    // (detaching reconnect #3's listener!) and logout('youtube') runs while reconnect #4 awaits loginStatus(),
+    // reconnect #4 MUST still roll back reconnect #3's unpublished downgradedToHls and request adaptive=true!
+    committedReconCall = 1 // Next call (call #2) returns HLS-only (dropping adaptive), call #3+ returns adaptiveFixture.
+    const reconUnpublishedDrop = await hCommittedAuth.reconnect(false)
+    expect(reconUnpublishedDrop.adaptive).toBeUndefined()
+    // Simulate auth change AFTER reconnect #4 detached old listener and while it awaits loginStatus():
+    let holdReconAuth = true
+    let releaseReconAuth!: () => void
+    const origStatus = hCommittedAuth.logins.loginStatus.getMockImplementation()!
+    hCommittedAuth.logins.loginStatus.mockImplementation(async () => {
+      if (holdReconAuth) {
+        holdReconAuth = false
+        await new Promise<void>(resolve => { releaseReconAuth = resolve })
+      }
+      return await origStatus()
+    })
+    const reconAfterDetachOp = hCommittedAuth.reconnect(false)
+    await vi.waitFor(() => expect(releaseReconAuth).toBeDefined())
+    await hCommittedAuth.acquisition.logout('youtube')
+    releaseReconAuth()
+    const reconAfterDetach = await reconAfterDetachOp
+    expect(reconAfterDetach.adaptive).toMatchObject({ height: 1440 })
+    hCommittedAuth.acquisition.dispose()
+
+    const hCommittedHls = harness({
+      mediaInput: vi.fn(async (url: string) => ({
+        url: `http://127.0.0.1:4321/media/${encodeURIComponent(url)}`,
+        proxyUrl: '',
+        release: () => { releasedGateway = true },
+      })),
+      network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK } }),
+    })
+    expect((await hCommittedHls.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+    releasedGateway = false
+    const reconHls = await hCommittedHls.reconnect(false)
+    expect(reconHls.network?.signal?.aborted).toBe(false)
+    await hCommittedHls.acquisition.logout('youtube')
+    expect(releasedGateway).toBe(true)
+    expect(reconHls.network?.signal?.aborted).toBe(true)
+    const urlBeforeStalePublish = hCommittedHls.acquisition.describe('official')?.url
+    reconHls.onRunPublished?.({ url: 'app://app/buffer/s/official/stale-gen/index.m3u8', generation: 'stale-gen', containerRotated: true })
+    expect(hCommittedHls.acquisition.describe('official')?.url).toBe(urlBeforeStalePublish)
+    hCommittedHls.acquisition.dispose()
+
+    // 3. Post-ready hung loginStatus() before staged.commit() times out at AUTH_VERIFY_TIMEOUT_MS, discards candidate, preserves stream A;
+    //    and hung optional cache route snapshot during committed reconnect times out at CACHE_WRITE_TIMEOUT_MS without blocking or writing back late.
+    vi.useFakeTimers()
+    try {
+      let hangAuthNow = false
+      const hPostReadyHang = harness({
+        network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 } }),
+      })
+      const baseLoginStatus = hPostReadyHang.logins.loginStatus.getMockImplementation()!
+      hPostReadyHang.logins.loginStatus.mockImplementation(async () => {
+        if (hangAuthNow) return await new Promise<LoginStatus>(() => {})
+        return await baseLoginStatus()
+      })
+      let stagedCommit = vi.fn()
+      let stagedDiscard = vi.fn(async () => {})
+      ;(hPostReadyHang.buffer as unknown as { stage: unknown }).stage = vi.fn(async (_role: string, prepare: () => Promise<BufferInput>, onState: (state: BufferState) => void, opts?: { generation?: string }) => {
+        await prepare()
+        const gen = opts?.generation ?? 'stage-hang'
+        const url = `app://app/buffer/s/official/${gen}/index.m3u8`
+        stagedCommit = vi.fn(() => ({ url, generation: gen }))
+        stagedDiscard = vi.fn(async () => {})
+        // Trigger hung loginStatus right before emitting ready so pre-commit verification hangs.
+        hangAuthNow = true
+        queueMicrotask(() => onState({ role: 'official', state: 'ready', url, generation: gen, hasVideo: true, completeSegments: 2, seconds: 6 }))
+        return { generation: gen, url, commit: stagedCommit, discard: stagedDiscard }
+      })
+      expect((await hPostReadyHang.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+      const switchHung = hPostReadyHang.acquisition.switchQuality('official', '300')
+      await vi.advanceTimersByTimeAsync(25_000)
+      expect((await switchHung).ok).toBe(false)
+      expect(stagedCommit).not.toHaveBeenCalled()
+      expect(stagedDiscard).toHaveBeenCalledTimes(1)
+      expect(hPostReadyHang.acquisition.describe('official')).toMatchObject({ quality: '301' })
+      hPostReadyHang.acquisition.dispose()
+
+      let releaseSlowCacheRoute!: () => void
+      let blockNextCacheRoute = false
+      const hReconnectCacheTimeout = harness({
+        network: () => ({
+          route: async (url: string) => {
+            if (blockNextCacheRoute && url.includes('/low.m3u8')) {
+              blockNextCacheRoute = false
+              await new Promise<void>(resolve => { releaseSlowCacheRoute = resolve })
+            }
+            return { kind: 'direct' }
+          },
+          media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', fallbackDirect: false, startupTimeoutMs: 0 },
+        }),
+      })
+      expect((await hReconnectCacheTimeout.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)).ok).toBe(true)
+      expect(hReconnectCacheTimeout.runYtDlp).toHaveBeenCalledTimes(1)
+      blockNextCacheRoute = true
+      const reconPromise = hReconnectCacheTimeout.reconnect(false)
+      await vi.advanceTimersByTimeAsync(6_000)
+      // Reconnect MUST succeed without hanging on optional cache write!
+      const reconInput = await reconPromise
+      expect(reconInput.url).toContain('/live.m3u8')
+      // Even when the late route promise later settles, it MUST NOT write back into youtubeCache.
+      releaseSlowCacheRoute()
+      await vi.advanceTimersByTimeAsync(10)
+      expect((await hReconnectCacheTimeout.acquisition.switchQuality('official', '300')).ok).toBe(true)
+      expect(hReconnectCacheTimeout.runYtDlp).toHaveBeenCalledTimes(3)
+      hReconnectCacheTimeout.acquisition.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // 4. Forced HLS downgrade after 720p30 -> adaptive fallback strictly preserves 720p30 fps cap (never upgrades to 720p60).
+    const hls720Mixed = {
+      is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+      formats: [
+        { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.640020', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720p60.m3u8' },
+        { format_id: '95', protocol: 'm3u8_native', height: 720, fps: 30, vcodec: 'avc1.4d401f', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720p30.m3u8' },
+      ],
+    }
+    const adaptive720p30Only = {
+      is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+      formats: [
+        { format_id: '247', protocol: 'https', height: 720, fps: 30, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=247' },
+        { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+      ],
+    }
+    let fpsPhase: 'hls' | 'adaptive' | 'forced-hls' = 'hls'
+    const hFpsCap = harness({
+      runYtDlp: vi.fn(async (_url: string, adaptive?: boolean) => {
+        if (fpsPhase === 'hls') return hls720Mixed
+        if (fpsPhase === 'adaptive') return adaptive ? adaptive720p30Only : { is_live: true, id: 'abcdefghijk', live_status: 'is_live', formats: [] }
+        return hls720Mixed
+      }),
+    })
+    expect((await hFpsCap.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '720p30', false)).ok).toBe(true)
+    expect(hFpsCap.acquisition.describe('official')).toMatchObject({ quality: '95' })
+    fpsPhase = 'adaptive'
+    const fbAdaptive = await hFpsCap.reconnect(false)
+    expect(fbAdaptive.adaptive?.videoUrl).toContain('itag=247')
+    fbAdaptive.onRunPublished?.({ url: 'app://app/buffer/r1/index.m3u8', generation: 'g1', containerRotated: true })
+    fpsPhase = 'forced-hls'
+    const forcedHls = await hFpsCap.reconnect(true)
+    expect(forcedHls.adaptive).toBeUndefined()
+    expect(forcedHls.url).toContain('/720p30.m3u8')
+    hFpsCap.acquisition.dispose()
+
+    // 5. Direct selection of a decimal-fps adaptive itag (720p29.97) without a string cap preserves 29.97 on forced HLS downgrade (never rounds up to 30).
+    const hDecimalFps = harness({
+      runYtDlp: vi.fn(async (_url: string, adaptive?: boolean) => adaptive
+        ? {
+            is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+            formats: [
+              { format_id: '247', protocol: 'https', height: 720, fps: 29.97, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=247' },
+              { format_id: '140', protocol: 'https', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+            ],
+          }
+        : {
+            is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+            formats: [
+              { format_id: '95', protocol: 'm3u8_native', height: 720, fps: 30, vcodec: 'avc1.4d401f', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720p30.m3u8' },
+              { format_id: '94', protocol: 'm3u8_native', height: 720, fps: 29.97, vcodec: 'avc1.4d401f', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720p2997.m3u8' },
+            ],
+          }),
+    })
+    expect((await hDecimalFps.acquisition.resolve('https://youtu.be/abcdefghijk', 'youtube', 'official', '247', true)).ok).toBe(true)
+    const forcedDecimal = await hDecimalFps.reconnect(true)
+    expect(forcedDecimal.adaptive).toBeUndefined()
+    expect(forcedDecimal.url).toContain('/720p2997.m3u8')
+    hDecimalFps.acquisition.dispose()
   })
 })
