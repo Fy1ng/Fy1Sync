@@ -542,8 +542,14 @@ async function start(): Promise<void> {
     session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (_details, callback) => callback({ cancel: true }))
   }
   let fixtureRequest: ((url: string) => Promise<Response>) | undefined
-  const toolUpdateTransport = createOfficialToolTransport({ network: () => network.context() })
-  const managedYtdlp = new ManagedYtdlp(userDataDir, { baselineVersion: app.isPackaged ? toolsLock.ytdlpVersion : undefined,
+  const toolUpdateNetwork = () => offlineE2e ? { route: async () => ({ kind: 'direct' as const }) } : network.mediaContext('youtube')
+  const toolUpdateTransport = createOfficialToolTransport({ network: toolUpdateNetwork })
+  const managedYtdlp = new ManagedYtdlp(userDataDir, {
+    baselineVersion: app.isPackaged ? toolsLock.ytdlpVersion : undefined,
+    baselinePath: app.isPackaged
+      ? () => locateTool('yt-dlp', {}, {}, { bundledDir: join(process.resourcesPath, 'tools') }).catch(() => undefined)
+      : undefined,
+    network: toolUpdateNetwork,
     transport: (url, init) => fixtureRequest ? fixtureRequest(url) : toolUpdateTransport(url, init),
   })
   mkdirSync(userDataDir, { recursive: true })
