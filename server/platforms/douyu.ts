@@ -2,6 +2,7 @@ import { StreamFailureError } from '../networkFailure'
 /** Douyu's PC player seed + iterated MD5 flow. No remote JavaScript is executed. */
 
 import { createHash } from 'node:crypto'
+import { localMediaHost, mediaChild, mediaEntry } from '../mediaAccess'
 import { failure, MANUAL_URL_HINT, type QualityOption, type ResolveResult, type ResolverDeps } from './types'
 
 const REFERER = 'https://www.douyu.com/'
@@ -42,6 +43,40 @@ export function buildDouyuAuth(room: string, timestamp: number, encryption: Douy
   return md5(seed + encryption.key + (encryption.is_special === 1 ? '' : `${room}${timestamp}`))
 }
 
+const CDN_ID = /^[A-Za-z0-9_-]{1,64}$/
+
+/** Bounded CDN identifier list from Douyu's `cdnsWithName`, placing the active default CDN first. */
+export function parseDouyuCdns(value: unknown, currentCdn?: string): string[] {
+  const seen = new Set<string>()
+  const primary: string[] = []
+  const regular: string[] = []
+  const shared: string[] = []
+  const addCdn = (candidate: unknown, bucket: string[]) => {
+    if (typeof candidate !== 'string') return
+    const trimmed = candidate.trim()
+    if (!CDN_ID.test(trimmed) || seen.has(trimmed)) return
+    seen.add(trimmed)
+    bucket.push(trimmed)
+  }
+  if (currentCdn) addCdn(currentCdn, primary)
+  if (Array.isArray(value)) {
+    for (const raw of value.slice(0, 100)) {
+      const item = record(raw)
+      const candidate = typeof item.cdn === 'string' ? item.cdn.trim() : ''
+      if (!candidate) continue
+      addCdn(candidate, /^scdn/i.test(candidate) ? shared : regular)
+    }
+  }
+  return [...primary, ...regular, ...shared]
+}
+
+function safeQualityLabel(raw: unknown, fallback: string, maxLen = 80): string {
+  if (typeof raw !== 'string' || /[\x00-\x1f\x7f-\x9f]/.test(raw)) return fallback
+  const cleaned = raw.trim()
+  if (!cleaned || cleaned.length > maxLen || /[?:&=\/\\]/.test(cleaned)) return fallback
+  return cleaned
+}
+
 /** Labels describe the API's advertised rates, not measured resolution or frame rate. */
 export function parseDouyuQualities(value: unknown): QualityOption[] {
   if (!Array.isArray(value)) return []
@@ -51,8 +86,8 @@ export function parseDouyuQualities(value: unknown): QualityOption[] {
     const rate = item.rate
     if (typeof rate !== 'number' || !Number.isInteger(rate) || rate < 0 || rate > 9999 || seen.has(rate)) return []
     seen.add(rate)
-    const name = typeof item.name === 'string' ? item.name.replace(/[\r\n\x00-\x1f]/g, '').slice(0, 80).trim() : ''
-    return [{ id: String(rate), label: name || (rate === 0 ? '原画' : '未知画质') }]
+    const fallback = rate === 0 ? '原画' : '未知画质'
+    return [{ id: String(rate), label: safeQualityLabel(item.name, fallback) }]
   })
 }
 
@@ -98,34 +133,71 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
     if (error instanceof StreamFailureError) throw error
     return failure('upstream-error', '暂时无法获取斗鱼直播，请重试', roomHint, error)
   }
-  // Generate tt immediately before each play request. The auth must use that same tt.
-  const timestamp = Math.round((deps.now ?? Date.now)() / 1000)
-  const body = new URLSearchParams({
-    enc_data: encryption.enc_data, tt: String(timestamp), did,
-    auth: buildDouyuAuth(room, timestamp, encryption),
-    cdn: '', rate: requestedRate, hevc: '0', fa: '0', ive: '0',
-  })
-  let payload: Record<string, unknown>
-  try {
-    payload = record(await deps.fetchJson(`${PLAY_API}/${room}`, {
-      method: 'POST', headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString(),
-    }))
-  } catch (error) {
-    if (error instanceof StreamFailureError) throw error
-    // The upstream error may contain the request Cookie header or a signed media URL.
-    return failure('upstream-error', '请求斗鱼播放地址失败', roomHint, error)
+  type PlayAttempt =
+    | { ok: true; data: Record<string, unknown>; url: URL; cdn?: string }
+    | { ok: false; result: ResolveResult }
+
+  const requestPlay = async (requestedCdn: string): Promise<PlayAttempt> => {
+    // Generate tt immediately before each play request. The auth must use that same tt.
+    const timestamp = Math.round((deps.now ?? Date.now)() / 1000)
+    const body = new URLSearchParams({
+      enc_data: encryption.enc_data, tt: String(timestamp), did,
+      auth: buildDouyuAuth(room, timestamp, encryption),
+      cdn: requestedCdn, rate: requestedRate, hevc: '0', fa: '0', ive: '0',
+    })
+    let payload: Record<string, unknown>
+    try {
+      payload = record(await deps.fetchJson(`${PLAY_API}/${room}`, {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString(),
+      }))
+    } catch (error) {
+      if (error instanceof StreamFailureError) throw error
+      if (error instanceof Error && error.name === 'AbortError') throw error
+      // The upstream error may contain the request Cookie header or a signed media URL.
+      return { ok: false, result: failure('upstream-error', '请求斗鱼播放地址失败', roomHint, error) }
+    }
+    if (payload.error !== 0) return { ok: false, result: playFailure(payload, roomHint) }
+    const data = record(payload.data)
+    if (data.room_status === '2' || data.live_status === 0) {
+      return { ok: false, result: failure('not-live', '斗鱼房间当前未开播', roomHint) }
+    }
+    const base = typeof data.rtmp_url === 'string' ? data.rtmp_url.trim() : ''
+    const live = typeof data.rtmp_live === 'string' ? data.rtmp_live.trim() : ''
+    let url: URL
+    try {
+      if (!base || !live) throw new Error('missing URL')
+      url = new URL(`${base.replace(/\/$/, '')}/${live.replace(/^\//, '')}`)
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || localMediaHost(url.hostname)) {
+        throw new Error('invalid URL')
+      }
+    } catch { return { ok: false, result: failure('needs-manual-url', '斗鱼未返回可用的 HTTP 直播地址', roomHint) } }
+    const rtmpCdn = typeof data.rtmp_cdn === 'string' ? data.rtmp_cdn.trim() : ''
+    const fallbackCdn = typeof data.cdn === 'string' ? data.cdn.trim() : ''
+    const cdn = CDN_ID.test(rtmpCdn) ? rtmpCdn : CDN_ID.test(fallbackCdn) ? fallbackCdn : undefined
+    return { ok: true, data, url, ...(cdn ? { cdn } : {}) }
   }
-  if (payload.error !== 0) return playFailure(payload, roomHint)
-  const data = record(payload.data)
-  if (data.room_status === '2' || data.live_status === 0) return failure('not-live', '斗鱼房间当前未开播', roomHint)
-  const base = typeof data.rtmp_url === 'string' ? data.rtmp_url.trim() : ''
-  const live = typeof data.rtmp_live === 'string' ? data.rtmp_live.trim() : ''
-  let url: URL
-  try {
-    if (!base || !live) throw new Error('missing URL')
-    url = new URL(`${base.replace(/\/$/, '')}/${live.replace(/^\//, '')}`)
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('invalid URL')
-  } catch { return failure('needs-manual-url', '斗鱼未返回可用的 HTTP 直播地址', roomHint) }
+
+  const first = await requestPlay('')
+  if (!first.ok) return first.result
+
+  const cdns = parseDouyuCdns(first.data.cdnsWithName, first.cdn)
+  let lineCount = Math.max(1, cdns.length)
+  const targetAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
+    ? deps.lineAttempt : 0
+  let active = first
+  if (targetAttempt > 0 && cdns.length > 1) {
+    const targetCdn = cdns[targetAttempt % cdns.length]!
+    if (targetCdn !== first.cdn) {
+      // Transport/abort/policy errors propagate; only API/payload rejections for the alternate CDN fall back.
+      const rotated = await requestPlay(targetCdn)
+      if (rotated.ok) {
+        active = rotated
+        lineCount = Math.max(lineCount, parseDouyuCdns(rotated.data.cdnsWithName, rotated.cdn).length)
+      }
+    }
+  }
+
+  const { data, url, cdn } = active
   const parsedQualities = parseDouyuQualities(data.multirates)
   const returnedRate = typeof data.rate === 'number' && Number.isInteger(data.rate) ? String(data.rate) : requestedRate
   const diamondRates = new Set(Array.isArray(data.multirates) ? data.multirates.slice(0, 100).flatMap((raw) => {
@@ -133,18 +205,35 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
     return item.diamondFan === 1 && typeof item.rate === 'number' && Number.isInteger(item.rate) ? [String(item.rate)] : []
   }) : [])
   const anonymousCapIndex = parsedQualities.findIndex(option => option.id === '4')
-  const qualities = cookie ? parsedQualities : parsedQualities.map((option, index) => (
+  const hasCookie = cookie.trim().length > 0
+  const qualities = hasCookie ? parsedQualities : parsedQualities.map((option, index) => (
     option.id !== returnedRate && ((anonymousCapIndex > 0 && index < anonymousCapIndex) || diamondRates.has(option.id))
       ? { ...option, requiresLogin: true }
       : option
   ))
   const notes: string[] = []
-  const cdn = typeof data.rtmp_cdn === 'string' ? data.rtmp_cdn : typeof data.cdn === 'string' ? data.cdn : undefined
-  if (returnedRate !== requestedRate) notes.push(`所选画质不可用，已切换为${qualities.find(option => option.id === returnedRate)?.label ?? '未知画质'}`)
+  if (returnedRate !== requestedRate) {
+    const returnedLabel = qualities.find(option => option.id === returnedRate)?.label ?? '未知画质'
+    const returnedIndex = qualities.findIndex(option => option.id === returnedRate)
+    const requestedIndex = qualities.findIndex(option => option.id === requestedRate)
+    // Rate 0 (original) is always the top tier regardless of multirates list ordering.
+    const hasHigherTier = (
+      requestedRate === '0' && (qualities.some(option => option.id === '0') || returnedIndex > 0)
+    ) || (requestedIndex >= 0 && returnedIndex > requestedIndex)
+    if (hasCookie && hasHigherTier) {
+      const requestedLabel = qualities.find(option => option.id === requestedRate)?.label ?? (requestedRate === '0' ? '原画' : '所选画质')
+      notes.push(`请求${requestedLabel}，当前返回${returnedLabel}（请检查斗鱼登录状态是否已失效或该房间画质限制）`)
+    } else {
+      notes.push(`所选画质不可用，已切换为${returnedLabel}`)
+    }
+  }
   return { ok: true, stream: {
-    platform: 'douyu', url: deps.proxify(url.toString()), kind: /\.m3u8?$/i.test(url.pathname) ? 'hls' : 'progressive',
+    platform: 'douyu',
+    mediaAccess: mediaChild(mediaEntry(REFERER)),
+    url: deps.proxify(url.toString()), kind: /\.m3u8?$/i.test(url.pathname) ? 'hls' : 'progressive',
+    cdnLineCount: lineCount,
     label: `斗鱼 ${room}`, channel: room, sourceRoom: room, requiresProxy: true, danmakuRoom: room,
     headers: { Referer: REFERER, 'User-Agent': USER_AGENT }, qualities, quality: returnedRate, notes,
-    ...(cdn && /^[A-Za-z0-9_-]{1,64}$/.test(cdn) ? { douyuWatchCdn: cdn } : {}),
+    ...(cdn ? { douyuWatchCdn: cdn } : {}),
   } }
 }

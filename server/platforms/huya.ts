@@ -3,6 +3,7 @@ import { StreamFailureError } from '../networkFailure'
  * Protocol reference: biliup/biliup (MIT), pinned in fixtures/huya-README.md.
  */
 import { createHash, randomBytes } from 'node:crypto'
+import { localMediaHost, mediaChild, mediaEntry } from '../mediaAccess'
 import { decodeHuyaTokenResponse, encodeHuyaTokenRequest } from './huyaWup'
 import { failure, MANUAL_URL_HINT, type QualityOption, type ResolveResult, type ResolverDeps } from './types'
 
@@ -144,31 +145,49 @@ export function isHuyaRestrictedQuality(option: Pick<QualityOption, 'label' | 'h
   return Boolean(option.vip || (option.height !== undefined && option.height >= 2160) || HUYA_4K_LABEL.test(option.label) || HUYA_VIP_LABEL.test(option.label))
 }
 
+function huyaClarityTier(option: Pick<QualityOption, 'id' | 'height'>): number {
+  if (option.height !== undefined && option.height >= 1440) return 5
+  const rate = Number(option.id)
+  if (!Number.isFinite(rate) || rate < 0) return 0
+  // Original bitrate (0) and high-bitrate tiers (>= 8M / 2K) outrank 4M/2M/500K so
+  // auto-selection never drops to 4M AVC when a tournament room moves top tiers to HEVC.
+  if (rate === 0 || rate >= 8000) return 5
+  if (rate > 4000) return 4
+  if (rate > 2000) return 3
+  if (rate > 1000) return 2
+  return 1
+}
+
+function huyaCodecRank(option: Pick<QualityOption, 'videoCodec' | 'hdr'>): number {
+  if (!option.videoCodec) return 3
+  return option.hdr ? 1 : 2
+}
+
 /**
  * Rank Huya qualities for automatic selection and 401/403 fallback:
- * prefer non-4K/VIP AVC, then non-4K/VIP SDR HEVC, then non-4K/VIP HDR HEVC,
- * preserving Huya's advertised bitrate order inside each bucket.
+ * skip 4K/2160p/VIP tiers first; within non-restricted tiers rank by clarity/bitrate
+ * band first (original `0` and high bitrates ahead of 4M/2M), preferring
+ * AVC > SDR HEVC > HDR HEVC only within the same clarity tier, and preserving
+ * Huya's advertised bitrate order on ties.
  */
 export function orderHuyaFallbackQualities<T extends QualityOption>(
   qualities: readonly T[],
   excludedIds: ReadonlySet<string> = new Set(),
   includeRestricted = false,
 ): T[] {
+  const rankBucket = (items: readonly T[]): T[] => items
+    .map((option, index) => ({ option, index }))
+    .sort((a, b) =>
+      huyaClarityTier(b.option) - huyaClarityTier(a.option)
+      || huyaCodecRank(b.option) - huyaCodecRank(a.option)
+      || a.index - b.index,
+    )
+    .map(({ option }) => option)
+
   const candidates = qualities.filter(option => !excludedIds.has(option.id))
-  const nonRestricted = candidates.filter(option => !isHuyaRestrictedQuality(option))
-  const ordered = [
-    ...nonRestricted.filter(option => !option.videoCodec),
-    ...nonRestricted.filter(option => option.videoCodec === 'hevc' && !option.hdr),
-    ...nonRestricted.filter(option => option.videoCodec === 'hevc' && option.hdr),
-  ]
+  const ordered = rankBucket(candidates.filter(option => !isHuyaRestrictedQuality(option)))
   if (!includeRestricted) return ordered
-  const restricted = candidates.filter(option => isHuyaRestrictedQuality(option))
-  return [
-    ...ordered,
-    ...restricted.filter(option => !option.videoCodec),
-    ...restricted.filter(option => option.videoCodec === 'hevc' && !option.hdr),
-    ...restricted.filter(option => option.videoCodec === 'hevc' && option.hdr),
-  ]
+  return [...ordered, ...rankBucket(candidates.filter(option => isHuyaRestrictedQuality(option)))]
 }
 
 export function parseHuyaQualities(value: unknown): HuyaQuality[] {
@@ -181,15 +200,23 @@ export function parseHuyaQualities(value: unknown): HuyaQuality[] {
     const label = text(item.sDisplayName, 80).trim() || (rate === 0 ? '原画' : '未知画质')
     // Huya can advertise SDR 2K (2K / 2K SDR / SDR2K) as HEVC while serving the same ratio on its AVC stream.
     const hevc = item.iCodecType === 1 && !(rate > 0 && /^(?:2k(?:\s*sdr)?|sdr\s*2k)$/i.test(label))
+    const hdr = hevc && /hdr/i.test(label)
+    const vip = isHuyaVipItem(item, label)
+    const height = HUYA_4K_LABEL.test(label) ? 2160 : undefined
+    const restricted = isHuyaRestrictedQuality({ label, height, vip: vip ? true : undefined })
     const previous = qualities.get(rate)
-    if (previous && (!previous.videoCodec || hevc)) continue
+    if (previous) {
+      const prevRank = (isHuyaRestrictedQuality(previous) ? 0 : 10) + huyaCodecRank(previous)
+      const nextRank = (restricted ? 0 : 10) + (!hevc ? 3 : hdr ? 1 : 2)
+      if (nextRank <= prevRank) continue
+    }
     const option: HuyaQuality = { id: String(rate), label }
-    if (HUYA_4K_LABEL.test(label)) option.height = 2160
-    if (isHuyaVipItem(item, label)) option.vip = true
+    if (height !== undefined) option.height = height
+    if (vip) option.vip = true
     if (hevc) {
       option.videoCodec = 'hevc'
       option.hevcRatio = rate > 0 && integer(item.iHEVCBitRate, 1_000_000) && item.iHEVCBitRate > 0 ? item.iHEVCBitRate : rate
-      if (/hdr/i.test(label)) option.hdr = true
+      if (hdr) option.hdr = true
     }
     qualities.set(rate, option)
   }
@@ -218,7 +245,7 @@ function mediaUrl(value: unknown): URL | null {
   if (typeof value !== 'string' || value.length > 32_768 || /[\x00-\x20\x7f]/.test(value)) return null
   try {
     const url = new URL(value)
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) return null
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash || localMediaHost(url.hostname)) return null
     // Preserve the established HTTPS preference for Huya's default CDN origins only.
     if (!url.port && /(^|\.)huya\.com$/i.test(url.hostname)) url.protocol = 'https:'
     return url
@@ -340,6 +367,7 @@ function resolved(
   // Never include raw titles, tokens, headers or extractor output in public metadata.
   return { ok: true, stream: {
     platform: 'huya', url: deps.proxify(url.href), kind: 'progressive', inputContainer: 'flv',
+    mediaAccess: mediaChild(mediaEntry(REFERER)),
     cdnLineCount: Math.max(1, cdnLineCount),
     label: `虎牙 ${room}`, channel: room, sourceRoom: room,
     requiresProxy: true, headers: { ...HEADERS }, qualities: qualities.map(({ hevcRatio: _ratio, ...option }) => option), quality,

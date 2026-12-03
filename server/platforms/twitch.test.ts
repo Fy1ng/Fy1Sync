@@ -111,12 +111,16 @@ describe('Twitch upstream quality selection', () => {
     expect(usherParams.get('platform')).toBe('web')
     expect(result).toMatchObject({ ok: true, stream: {
       quality: '1440p60',
+      videoCodec: 'hevc',
       url: 'https://video.ttvnw.net/1440p60.m3u8?sig=fixture',
       qualities: [
-        { id: '1440p60', label: '1440p60', height: 1440, fps: 60 },
+        { id: '1440p60', label: '1440p60', height: 1440, fps: 60, videoCodec: 'hevc' },
         { id: '1080p60', label: '1080p60', height: 1080, fps: 60 },
       ],
     } })
+    if (result.ok) {
+      expect(result.stream.qualities?.[1]?.videoCodec).toBeUndefined()
+    }
     expect(JSON.stringify(result)).not.toContain('SECRET_TWITCH_OAUTH_TOKEN_0000')
 
     deps.fetchJson = async () => {
@@ -126,5 +130,120 @@ describe('Twitch upstream quality selection', () => {
       ok: false,
       failure: { code: 'login-required' },
     })
+  })
+
+  it('deterministically orders multi-codec variants sharing the same VIDEO id and propagates HEVC/AV1 cleanly', async () => {
+    const multiCodecMaster = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=6200000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="av01.0.08M.08,mp4a.40.2",VIDEO="chunked"',
+      'https://video.ttvnw.net/av1.m3u8?sig=fixture',
+      '#EXT-X-STREAM-INF:BANDWIDTH=6800000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="hev1.1.6.L150.90,mp4a.40.2",VIDEO="chunked"',
+      'https://video.ttvnw.net/hevc.m3u8?sig=fixture',
+      '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="avc1.64002A,mp4a.40.2",VIDEO="chunked"',
+      'https://video.ttvnw.net/avc.m3u8?sig=fixture',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,FRAME-RATE=60,CODECS="avc1.4D4020,mp4a.40.2",VIDEO="720p60"',
+      'https://video.ttvnw.net/720p60.m3u8?sig=fixture',
+    ].join('\n')
+
+    const autoDeps = dependencies()
+    autoDeps.fetchText = vi.fn(async () => multiCodecMaster)
+    const autoResult = await resolveTwitch('fixture_channel', autoDeps)
+    expect(autoResult).toMatchObject({
+      ok: true,
+      stream: {
+        quality: 'chunked',
+        url: 'https://video.ttvnw.net/avc.m3u8?sig=fixture',
+        qualities: [
+          { id: 'chunked', label: '1080p60（原画 · H.264）', height: 1080, fps: 60 },
+          { id: 'chunked:hevc', label: '1080p60（原画 · HEVC）', height: 1080, fps: 60, videoCodec: 'hevc' },
+          { id: 'chunked:av1', label: '1080p60（原画 · AV1）', height: 1080, fps: 60 },
+          { id: '720p60', label: '720p60', height: 720, fps: 60 },
+        ],
+      },
+    })
+    if (autoResult.ok) expect(autoResult.stream.videoCodec).toBeUndefined()
+
+    const hevcDeps = dependencies('chunked:hevc')
+    hevcDeps.fetchText = vi.fn(async () => multiCodecMaster)
+    const hevcResult = await resolveTwitch('fixture_channel', hevcDeps)
+    expect(hevcResult).toMatchObject({
+      ok: true,
+      stream: {
+        quality: 'chunked:hevc',
+        videoCodec: 'hevc',
+        url: 'https://video.ttvnw.net/hevc.m3u8?sig=fixture',
+        notes: [],
+      },
+    })
+
+    // When upstream later serves only HEVC under VIDEO="chunked", a pinned `chunked:hevc` preserves its id
+    // so Acquisition does not overwrite selection.quality back to bare `chunked` before a later restart().
+    const hevcOnlyMaster = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=6800000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="hev1.1.6.L150.90,mp4a.40.2",VIDEO="chunked"',
+      'https://video.ttvnw.net/hevc-renewed.m3u8?sig=fixture',
+    ].join('\n')
+    const renewedDeps = dependencies('chunked:hevc')
+    renewedDeps.fetchText = vi.fn(async () => hevcOnlyMaster)
+    const renewedResult = await resolveTwitch('fixture_channel', renewedDeps)
+    expect(renewedResult).toMatchObject({
+      ok: true,
+      stream: {
+        quality: 'chunked:hevc',
+        videoCodec: 'hevc',
+        url: 'https://video.ttvnw.net/hevc-renewed.m3u8?sig=fixture',
+        qualities: [{ id: 'chunked:hevc', label: '1080p60（原画）', height: 1080, fps: 60, videoCodec: 'hevc' }],
+        notes: [],
+      },
+    })
+    if (renewedResult.ok) {
+      expect(renewedResult.stream.mediaAccess?.entry).toBe(false)
+      expect(renewedResult.stream.mediaAccess?.scope.permits(new URL('http://127.0.0.1/live.m3u8'), ['127.0.0.1'], false)).toBe(false)
+    }
+  })
+
+  it('preserves external audioUrl for paired AUDIO groups and falls back to master URL when unpaired', async () => {
+    const pairedMaster = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-high",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="https://video.ttvnw.net/audio.m3u8?sig=fixture"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=9200000,RESOLUTION=2560x1440,FRAME-RATE=60,CODECS="hev1.1.6.L150.90,mp4a.40.2",AUDIO="audio-high",VIDEO="1440p60"',
+      'https://video.ttvnw.net/1440p60.m3u8?sig=fixture',
+    ].join('\n')
+    const pairedDeps = dependencies()
+    pairedDeps.proxify = url => `/proxy?u=${encodeURIComponent(url)}`
+    pairedDeps.fetchText = vi.fn(async () => pairedMaster)
+    const pairedResult = await resolveTwitch('fixture_channel', pairedDeps)
+    expect(pairedResult).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '1440p60',
+        videoCodec: 'hevc',
+        url: `/proxy?u=${encodeURIComponent('https://video.ttvnw.net/1440p60.m3u8?sig=fixture')}`,
+        audioUrl: 'https://video.ttvnw.net/audio.m3u8?sig=fixture',
+      },
+    })
+
+    const unpairedMaster = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-high",NAME="English",DEFAULT=YES,URI="https://video.ttvnw.net/audio.m3u8?sig=fixture"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="avc1.64002A,mp4a.40.2",VIDEO="chunked"',
+      'https://video.ttvnw.net/1080p60.m3u8?sig=fixture',
+    ].join('\n')
+    const unpairedDeps = dependencies()
+    unpairedDeps.fetchPlaylist = vi.fn(async () => ({
+      text: unpairedMaster,
+      finalUrl: 'https://video.ttvnw.net/live/final/master.m3u8?sig=fixture',
+    }))
+    const unpairedResult = await resolveTwitch('fixture_channel', unpairedDeps)
+    expect(unpairedResult).toMatchObject({
+      ok: true,
+      stream: {
+        url: 'https://video.ttvnw.net/live/final/master.m3u8?sig=fixture',
+      },
+    })
+    if (unpairedResult.ok) {
+      expect(unpairedResult.stream.audioUrl).toBeUndefined()
+      expect(unpairedResult.stream.qualities).toBeUndefined()
+    }
   })
 })

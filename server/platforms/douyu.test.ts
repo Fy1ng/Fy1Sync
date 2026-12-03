@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { buildDouyuAuth, parseDouyuQualities, resolveDouyu, type DouyuEncryption } from './douyu'
+import { StreamFailureError } from '../networkFailure'
+import { buildDouyuAuth, parseDouyuCdns, parseDouyuQualities, resolveDouyu, type DouyuEncryption } from './douyu'
 import { detectPlatform, looksLikeDirectMedia, resolveStream } from './index'
 import type { ResolverDeps } from './types'
 
@@ -199,4 +200,194 @@ it('requires the main-owned bounded identity resolver before making any Douyu re
 it('accepts quality=auto as original bitrate 0 without rejecting the request', async () => {
   const result = await resolveDouyu('6657', deps({ quality: 'auto' }))
   expect(result.ok).toBe(true)
+})
+
+describe('Douyu multi-CDN rotation and cookie downgrade transparency', () => {
+  it('validates and bounds cdnsWithName, putting active CDN first and scdn entries last', () => {
+    expect(parseDouyuCdns([
+      { name: '备用', cdn: 'tct-h5' },
+      { name: '主线路', cdn: 'ws-h5' },
+      { name: '共享', cdn: 'scdncth5' },
+      { name: '备用2', cdn: 'ali-h5' },
+      { name: '非法', cdn: 'bad&rate=0' },
+      { name: '超长', cdn: 'a'.repeat(65) },
+      { name: '重复', cdn: 'tct-h5' },
+    ], 'ws-h5')).toEqual(['ws-h5', 'tct-h5', 'ali-h5', 'scdncth5'])
+    expect(parseDouyuCdns(null, 'https://unsafe.invalid')).toEqual([])
+  })
+
+  it('keeps cdn empty on attempt 0, rotates cdnsWithName on reconnect attempts, and falls back when an alternate CDN fails', async () => {
+    const cdnsWithName = [
+      { name: '主线路', cdn: 'ws-h5' },
+      { name: '备用线路5', cdn: 'tct-h5' },
+      { name: '备用线路6', cdn: 'ali-h5' },
+    ]
+    const playBodies: string[] = []
+    const makeFetch = (failCdn?: string) => vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('getEncryption')) return { error: 0, data: encryption }
+      const params = new URLSearchParams(String(init?.body))
+      const requestedCdn = params.get('cdn') ?? ''
+      playBodies.push(requestedCdn)
+      if (failCdn && requestedCdn === failCdn) return { error: 500, msg: 'cdn unavailable' }
+      const actualCdn = requestedCdn || 'ws-h5'
+      return {
+        error: 0,
+        data: {
+          ...play.data,
+          rtmp_cdn: actualCdn,
+          rtmp_url: `http://${actualCdn}.douyucdn.invalid/live`,
+          rtmp_live: '9999.flv?signature=fixture',
+          cdnsWithName,
+        },
+      }
+    })
+
+    // Attempt 0: single play POST with cdn='' and cdnLineCount=3.
+    const r0 = await resolveDouyu('9999', deps({ fetchJson: makeFetch(), lineAttempt: 0 }))
+    expect(r0).toMatchObject({ ok: true, stream: { cdnLineCount: 3, douyuWatchCdn: 'ws-h5', url: 'http://ws-h5.douyucdn.invalid/live/9999.flv?signature=fixture' } })
+    expect(playBodies).toEqual([''])
+
+    // Attempt 1: discovers cdnsWithName then rotates to tct-h5.
+    playBodies.length = 0
+    const r1 = await resolveDouyu('9999', deps({ fetchJson: makeFetch(), lineAttempt: 1 }))
+    expect(r1).toMatchObject({ ok: true, stream: { cdnLineCount: 3, douyuWatchCdn: 'tct-h5', url: 'http://tct-h5.douyucdn.invalid/live/9999.flv?signature=fixture' } })
+    expect(playBodies).toEqual(['', 'tct-h5'])
+
+    // Attempt 2: rotates to ali-h5.
+    playBodies.length = 0
+    const r2 = await resolveDouyu('9999', deps({ fetchJson: makeFetch(), lineAttempt: 2 }))
+    expect(r2).toMatchObject({ ok: true, stream: { cdnLineCount: 3, douyuWatchCdn: 'ali-h5', url: 'http://ali-h5.douyucdn.invalid/live/9999.flv?signature=fixture' } })
+    expect(playBodies).toEqual(['', 'ali-h5'])
+
+    // Attempt 3: wraps back to default ws-h5 without a redundant second POST.
+    playBodies.length = 0
+    const r3 = await resolveDouyu('9999', deps({ fetchJson: makeFetch(), lineAttempt: 3 }))
+    expect(r3).toMatchObject({ ok: true, stream: { cdnLineCount: 3, douyuWatchCdn: 'ws-h5' } })
+    expect(playBodies).toEqual([''])
+
+    // If alternate CDN fails, gracefully falls back to the valid default stream.
+    playBodies.length = 0
+    const rFallback = await resolveDouyu('9999', deps({ fetchJson: makeFetch('tct-h5'), lineAttempt: 1 }))
+    expect(rFallback).toMatchObject({ ok: true, stream: { cdnLineCount: 3, douyuWatchCdn: 'ws-h5', url: 'http://ws-h5.douyucdn.invalid/live/9999.flv?signature=fixture' } })
+    expect(playBodies).toEqual(['', 'tct-h5'])
+  })
+
+  it('explains requested vs returned quality and hints login expiry when a cookie-bearing source request downgrades to 4M', async () => {
+    const cookie = 'dy_did=abcdef0123456789abcdef0123456789; acf_auth=SECRET_EXPIRED_COOKIE'
+    const downgraded = await resolveDouyu('9999', deps({
+      douyuCookie: cookie,
+      quality: 'auto',
+      fetchJson: async url => url.includes('getEncryption')
+        ? { error: 0, data: encryption }
+        : { ...play, data: { ...play.data, rate: 4 } },
+    }))
+    expect(downgraded).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '4',
+        notes: ['请求原画2K60，当前返回蓝光4M（请检查斗鱼登录状态是否已失效或该房间画质限制）'],
+      },
+    })
+    expect(JSON.stringify(downgraded)).not.toContain('SECRET_EXPIRED_COOKIE')
+
+    // No login-expiry hint when multirates has no tier higher than the returned rate.
+    const noHigherTier = await resolveDouyu('9999', deps({
+      douyuCookie: cookie,
+      quality: '0',
+      fetchJson: async url => url.includes('getEncryption')
+        ? { error: 0, data: encryption }
+        : { ...play, data: { ...play.data, rate: 4, multirates: [{ name: '蓝光4M', rate: 4 }, { name: '超清', rate: 3 }] } },
+    }))
+    expect(noHigherTier).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '4',
+        notes: ['所选画质不可用，已切换为蓝光4M'],
+      },
+    })
+
+    // Out-of-order multirates [4, 0, 3] still detects origin (0) and rejects URL/control-char labels.
+    const reorderedAndDirty = await resolveDouyu('9999', deps({
+      douyuCookie: cookie,
+      quality: '0',
+      fetchJson: async url => url.includes('getEncryption')
+        ? { error: 0, data: encryption }
+        : {
+          ...play,
+          data: {
+            ...play.data,
+            rate: 4,
+            multirates: [
+              { name: 'fixture\u0000label', rate: 4 },
+              { name: 'https://signed.invalid/?token=SECRET_ORIGIN', rate: 0 },
+              { name: 'fixture\u009blabel', rate: 3 },
+            ],
+          },
+        },
+    }))
+    expect(reorderedAndDirty).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '4',
+        qualities: [
+          { id: '4', label: '未知画质' },
+          { id: '0', label: '原画' },
+          { id: '3', label: '未知画质' },
+        ],
+        notes: ['请求原画，当前返回未知画质（请检查斗鱼登录状态是否已失效或该房间画质限制）'],
+      },
+    })
+    expect(JSON.stringify(reorderedAndDirty)).not.toMatch(/SECRET_ORIGIN|fixturelabel|\u009b/)
+  })
+
+  it('falls back from empty rtmp_cdn to cdn, propagates cancellation on rotated POST, rejects loopback URLs, and scopes mediaAccess as public child', async () => {
+    const emptyRtmpCdn = await resolveDouyu('9999', deps({
+      lineAttempt: 1,
+      fetchJson: async (url, init) => {
+        if (url.includes('getEncryption')) return { error: 0, data: encryption }
+        const reqCdn = new URLSearchParams(String(init?.body)).get('cdn') ?? ''
+        return {
+          error: 0,
+          data: {
+            ...play.data,
+            rtmp_cdn: '',
+            cdn: reqCdn || 'ws-h5',
+            rtmp_url: `http://${reqCdn || 'ws-h5'}.douyucdn.invalid/live`,
+            cdnsWithName: [{ name: '备用', cdn: 'tct-h5' }],
+          },
+        }
+      },
+    }))
+    expect(emptyRtmpCdn).toMatchObject({
+      ok: true,
+      stream: { cdnLineCount: 2, douyuWatchCdn: 'tct-h5', url: 'http://tct-h5.douyucdn.invalid/live/9999.flv?signature=fixture' },
+    })
+    if (emptyRtmpCdn.ok) {
+      expect(emptyRtmpCdn.stream.mediaAccess?.entry).toBe(false)
+      expect(emptyRtmpCdn.stream.mediaAccess?.scope.permits(new URL('http://127.0.0.1/live.flv'), ['127.0.0.1'], false)).toBe(false)
+    }
+
+    // Cancellation / wrapped StreamFailureError on the rotated POST must propagate instead of returning stale success.
+    const abortErr = Object.assign(new Error('Aborted'), { name: 'AbortError' })
+    const connectErr = new StreamFailureError({ stage: 'connect', code: 'connection-failed', message: 'cancelled' })
+    for (const err of [abortErr, connectErr]) {
+      let playCount = 0
+      await expect(resolveDouyu('9999', deps({
+        lineAttempt: 1,
+        fetchJson: async url => {
+          if (url.includes('getEncryption')) return { error: 0, data: encryption }
+          if (++playCount === 2) throw err
+          return { ...play, data: { ...play.data, rtmp_cdn: 'ws-h5', cdnsWithName: [{ cdn: 'ws-h5' }, { cdn: 'tct-h5' }] } }
+        },
+      }))).rejects.toBe(err)
+    }
+
+    // Loopback media URL from upstream must be rejected.
+    const loopback = await resolveDouyu('9999', deps({
+      fetchJson: async url => url.includes('getEncryption')
+        ? { error: 0, data: encryption }
+        : { ...play, data: { ...play.data, rtmp_url: 'http://127.0.0.1:8080/live' } },
+    }))
+    expect(loopback).toMatchObject({ ok: false, failure: { code: 'needs-manual-url' } })
+  })
 })

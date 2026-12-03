@@ -681,4 +681,79 @@ describe('Huya resolver token fallback and media boundary', () => {
     }))
     expect(excluded).toMatchObject({ ok: false, failure: { reason: 'huya-no-untried-cdn' } })
   })
+
+  it('auto-selects high-bitrate HEVC origin/10M tiers instead of dropping to 4M AVC in tournament rooms while still skipping 4K/VIP', async () => {
+    const tournamentQualities = [
+      { iBitRate: 22000, sDisplayName: '4KVIP', iCodecType: 1 },
+      { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+      { iBitRate: 16000, sDisplayName: '蓝光16M', iCodecType: 1, iNeedVip: 1 },
+      { iBitRate: 14100, sDisplayName: '2K HDR', iCodecType: 1 },
+      { iBitRate: 10000, sDisplayName: '蓝光10M', iCodecType: 1 },
+      { iBitRate: 0, sDisplayName: '原画', iCodecType: 1 },
+      { iBitRate: 4000, sDisplayName: '蓝光4M', iCodecType: 0 },
+      { iBitRate: 2000, sDisplayName: '超清', iCodecType: 0 },
+    ]
+    const parsed = parseHuyaQualities(tournamentQualities)
+    expect(orderHuyaFallbackQualities(parsed, new Set(), false).map(option => option.id)).toEqual([
+      '10000', '0', '14100', '4000', '2000',
+    ])
+    expect(orderHuyaFallbackQualities(parsed, new Set(), true).map(option => option.id)).toEqual([
+      '10000', '0', '14100', '4000', '2000', '22000', '20000', '16000',
+    ])
+
+    const autoResult = await resolveHuya('123456', deps({
+      fetchText: async () => page({}, [sampleLine()], tournamentQualities),
+    }))
+    expect(autoResult).toMatchObject({ ok: true, stream: { quality: '10000', videoCodec: 'hevc' } })
+    if (autoResult.ok) {
+      expect(new URL(autoResult.stream.url).searchParams.get('codec')).toBe('265')
+      expect(new URL(autoResult.stream.url).searchParams.get('ratio')).toBe('10000')
+    }
+
+    // HEVC origin (0) alone above 4M AVC must pick HEVC origin (0), not 4M AVC.
+    const originHevcRoom = await resolveHuya('123456', deps({
+      quality: 'auto',
+      fetchText: async () => page({}, [sampleLine()], [
+        { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+        { iBitRate: 0, sDisplayName: '原画', iCodecType: 1 },
+        { iBitRate: 4000, sDisplayName: '蓝光4M', iCodecType: 0 },
+      ]),
+    }))
+    expect(originHevcRoom).toMatchObject({ ok: true, stream: { quality: '0', videoCodec: 'hevc' } })
+    if (originHevcRoom.ok) {
+      expect(new URL(originHevcRoom.stream.url).searchParams.get('codec')).toBe('265')
+      expect(new URL(originHevcRoom.stream.url).searchParams.get('ratio')).toBeNull()
+    }
+  })
+
+  it('prefers non-restricted (non-4K/non-VIP) and SDR HEVC over HDR HEVC when deduplicating identical bitrates', () => {
+    expect(parseHuyaQualities([
+      { iBitRate: 14100, sDisplayName: '2K HDR', iCodecType: 1 },
+      { iBitRate: 14100, sDisplayName: '2160p SDR', iCodecType: 1 },
+      { iBitRate: 14100, sDisplayName: '2K 高帧', iCodecType: 1 },
+      { iBitRate: 8000, sDisplayName: '蓝光8M', iCodecType: 0, iNeedVip: 1 },
+      { iBitRate: 8000, sDisplayName: '蓝光8M', iCodecType: 1 },
+    ])).toEqual([
+      { id: '14100', label: '2K 高帧', videoCodec: 'hevc', hevcRatio: 14100 },
+      { id: '8000', label: '蓝光8M', videoCodec: 'hevc', hevcRatio: 8000 },
+    ])
+    // Restricted 2160p SDR must never overwrite non-restricted 2K HDR at the same bitrate.
+    expect(parseHuyaQualities([
+      { iBitRate: 14100, sDisplayName: '2K HDR', iCodecType: 1 },
+      { iBitRate: 14100, sDisplayName: '2160p SDR', iCodecType: 1 },
+    ])).toEqual([
+      { id: '14100', label: '2K HDR', videoCodec: 'hevc', hevcRatio: 14100, hdr: true },
+    ])
+  })
+
+  it('rejects loopback/private CDN hosts and scopes resolved Huya streams as public children', async () => {
+    expect(parseHuyaPage(page({}, [sampleLine({ sFlvUrl: 'http://127.0.0.1:8080/src' })]), '123456'))
+      .toMatchObject({ ok: true, lines: [] })
+    const result = await resolveHuya('123456', deps())
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.stream.mediaAccess?.entry).toBe(false)
+      expect(result.stream.mediaAccess?.scope.permits(new URL('http://127.0.0.1/live.flv'), ['127.0.0.1'], false)).toBe(false)
+    }
+  })
 })

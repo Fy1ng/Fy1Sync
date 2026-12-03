@@ -9,7 +9,8 @@
  */
 
 import { failure, MANUAL_URL_HINT, type ResolveResult, type ResolverDeps } from './types'
-import { hlsVariants } from './hlsVariant'
+import { hlsVariants, type HlsRendition, type HlsVideoCodec } from './hlsVariant'
+import { mediaChild, mediaEntry } from '../mediaAccess'
 import { StreamFailureError } from '../networkFailure'
 
 /** Public client id used by Twitch's own web player; required by their GQL gateway. */
@@ -155,35 +156,122 @@ export async function resolveTwitch(
     if (error instanceof StreamFailureError) throw error
     return failure('upstream-error', '读取 Twitch 画质清单失败', MANUAL_URL_HINT, error)
   }
-  // A media playlist can still be used when the server exposes no variants.
-  // IDs come from VIDEO groups, so renewed signatures never change a selection.
-  const options = variants?.filter((variant, index, all) => all.findIndex(item => item.id === variant.id) === index)
-  const selected = options?.find(variant => variant.id === deps.quality) ?? options?.[0]
+  // A media playlist (or unpairable external-audio master) can still be used directly.
+  // IDs come from VIDEO / STABLE-VARIANT-ID groups so renewed signatures keep the selection stable;
+  // when multiple codecs share one VIDEO id, the highest-ranked rendition keeps the bare id for
+  // single-codec compatibility and secondary codecs get deterministic `id:codec` identifiers.
+  const rawOptions = variants ? buildTwitchOptions(variants) : undefined
+  const selectedMatch = rawOptions ? matchTwitchOption(rawOptions, deps.quality) : undefined
+  // Preserve a caller's pinned codec-qualified id (e.g. `chunked:hevc`) when a transient renewal
+  // only returns that single codec, so Acquisition does not overwrite selection.quality to bare `chunked`.
+  const options = rawOptions && selectedMatch?.preserveId
+    ? rawOptions.map(option => option === selectedMatch.option ? { ...option, id: selectedMatch.preserveId! } : option)
+    : rawOptions
+  const selected = selectedMatch
+    ? (selectedMatch.preserveId ? { ...selectedMatch.option, id: selectedMatch.preserveId } : selectedMatch.option)
+    : options?.[0]
   const notes: string[] = []
-  if (deps.quality && deps.quality !== 'auto' && selected?.id !== deps.quality) {
-    notes.push(`所选画质不可用，已切换为${selected?.height ? ` ${selected.height}p${selected.fps || ''}${selected.id === 'chunked' ? '（原画）' : ''}` : '原画'}`)
+  if (deps.quality && deps.quality !== 'auto' && !selectedMatch) {
+    notes.push(`所选画质不可用，已切换为${selected?.height ? ` ${selected.label}` : '原画'}`)
   }
 
   return {
     ok: true,
     stream: {
       platform: 'twitch',
-      ...(deps.mediaAccess?.() ? { mediaAccess: deps.mediaAccess() } : {}),
+      mediaAccess: deps.mediaAccess?.() ?? mediaChild(mediaEntry('https://usher.ttvnw.net/')),
       url: deps.proxify(selected?.url ?? finalPlaylistUrl),
+      ...(selected?.audioUrl ? { audioUrl: selected.audioUrl } : {}),
       kind: 'hls',
       label: `Twitch · ${channel}`,
       channel,
       requiresProxy: true,
       qualities: options?.map(variant => ({
         id: variant.id,
-        label: variant.height ? `${variant.height}p${variant.fps || ''}${variant.id === 'chunked' ? '（原画）' : ''}` : '原画',
+        label: variant.label,
         ...(variant.height ? { height: variant.height } : {}),
         ...(variant.fps ? { fps: variant.fps } : {}),
+        ...(variant.videoCodec === 'hevc' ? { videoCodec: 'hevc' as const } : {}),
       })),
       quality: selected?.id,
+      ...(selected?.videoCodec === 'hevc' ? { videoCodec: 'hevc' as const } : {}),
       notes,
     },
   }
+}
+
+type TwitchOption = HlsRendition & { rawId: string; label: string }
+
+const TWITCH_CODEC_LABEL: Record<HlsVideoCodec, string> = { avc: 'H.264', hevc: 'HEVC', av1: 'AV1' }
+
+function twitchLabel(variant: HlsRendition, includeCodec: boolean): string {
+  const codecTag = includeCodec && variant.videoCodec ? TWITCH_CODEC_LABEL[variant.videoCodec] : undefined
+  const isSource = variant.id === 'chunked'
+  if (!variant.height) {
+    return codecTag ? `原画（${codecTag}）` : '原画'
+  }
+  const base = `${variant.height}p${variant.fps || ''}`
+  if (isSource) {
+    return codecTag ? `${base}（原画 · ${codecTag}）` : `${base}（原画）`
+  }
+  return codecTag ? `${base}（${codecTag}）` : base
+}
+
+function buildTwitchOptions(variants: readonly HlsRendition[]): TwitchOption[] {
+  // Collapse duplicate bitrates that share both VIDEO id and codec, keeping the top-ranked one.
+  const deduped: HlsRendition[] = []
+  const seenKeys = new Set<string>()
+  for (const variant of variants) {
+    const key = `${variant.id}\0${variant.videoCodec ?? ''}`
+    if (seenKeys.has(key)) continue
+    seenKeys.add(key)
+    deduped.push(variant)
+  }
+
+  const countByRawId = new Map<string, number>()
+  for (const variant of deduped) {
+    countByRawId.set(variant.id, (countByRawId.get(variant.id) ?? 0) + 1)
+  }
+
+  const seenRawIds = new Set<string>()
+  const usedIds = new Set<string>()
+  return deduped.map((variant) => {
+    const multiCodec = (countByRawId.get(variant.id) ?? 0) > 1
+    let id = variant.id
+    if (seenRawIds.has(variant.id)) {
+      const suffix = variant.videoCodec ?? 'alt'
+      id = `${variant.id}:${suffix}`
+      let ordinal = 2
+      while (usedIds.has(id)) id = `${variant.id}:${suffix}${ordinal++}`
+    } else {
+      seenRawIds.add(variant.id)
+      let ordinal = 2
+      while (usedIds.has(id)) id = `${variant.id}:${ordinal++}`
+    }
+    usedIds.add(id)
+    return {
+      ...variant,
+      id,
+      rawId: variant.id,
+      label: twitchLabel(variant, multiCodec),
+    }
+  })
+}
+
+function matchTwitchOption(
+  options: readonly TwitchOption[],
+  requested: string | undefined,
+): { option: TwitchOption; preserveId?: string } | undefined {
+  if (!requested || requested === 'auto') return undefined
+  const exact = options.find(option => option.id === requested)
+  if (exact) return { option: exact }
+  const codecQualified = /^([A-Za-z0-9_.-]{1,64}):(avc|hevc|av1)$/.exec(requested)
+  if (codecQualified) {
+    const [, rawId, codec] = codecQualified
+    const matched = options.find(option => option.rawId === rawId && option.videoCodec === codec)
+    if (matched) return { option: matched, preserveId: requested }
+  }
+  return undefined
 }
 
 function randomHex(length: number): string {
