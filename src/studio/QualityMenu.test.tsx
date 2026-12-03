@@ -1227,7 +1227,7 @@ describe('QualityMenu and dock quality feedback', () => {
       expect(within(dialog).getByText('当前实际：1440p60 (HEVC)')).toBeInTheDocument()
       expect(within(dialog).queryByRole('status')).toBeNull()
 
-      // Reconnect downgrades rendition and publishes a sanitized note through Session buffer sync.
+      // Reconnect rotates buffer URL/generation (exercising reviveLocalBuffer) and publishes a sanitized note.
       act(() => {
         receiveBuffer({
           role: 'official',
@@ -1235,11 +1235,11 @@ describe('QualityMenu and dock quality feedback', () => {
           seconds: 8,
           hasVideo: true,
           completeSegments: 2,
-          url: 'app://app/buffer/official/g1/index.m3u8',
+          url: 'app://app/buffer/official/g2/index.m3u8',
           stream: {
             quality: '1080p60:hevc',
             videoCodec: 'hevc',
-            bufferGeneration: 1,
+            bufferGeneration: 2,
             notes: ['所选画质不可用，已切换为 1080p60 (HEVC)'],
           },
         })
@@ -1247,11 +1247,12 @@ describe('QualityMenu and dock quality feedback', () => {
       })
 
       await waitFor(() => {
+        expect(session.engine.getState().official.descriptor?.url).toBe('app://app/buffer/official/g2/index.m3u8')
         expect(within(dialog).getByText('当前实际：1080p60 (HEVC)')).toBeInTheDocument()
         expect(within(dialog).getByRole('status')).toHaveTextContent('所选画质不可用，已切换为 1080p60 (HEVC)')
       })
 
-      // Subsequent reconnect returning to the requested tier with empty notes clears the stale downgrade notice.
+      // Subsequent reconnect on the rotated generation returning to the requested tier with empty notes clears the stale downgrade notice.
       act(() => {
         receiveBuffer({
           role: 'official',
@@ -1259,11 +1260,11 @@ describe('QualityMenu and dock quality feedback', () => {
           seconds: 12,
           hasVideo: true,
           completeSegments: 3,
-          url: 'app://app/buffer/official/g1/index.m3u8',
+          url: 'app://app/buffer/official/g2/index.m3u8',
           stream: {
             quality: '1440p60:hevc',
             videoCodec: 'hevc',
-            bufferGeneration: 1,
+            bufferGeneration: 2,
             notes: [],
           },
         })

@@ -503,8 +503,11 @@ export class BufferManager {
       hasVideo: session.run?.hasVideo ?? false,
       ...(session.run?.audioOnly ? { audioOnly: true } : {}),
       completeSegments: session.segments.length,
-      ...(state === 'buffering' && session.run?.packetProgressed
-        ? { runId: session.run.id, packetProgress: session.run.packetProgressCount }
+      ...(session.run && (state === 'buffering' || state === 'stalled' || state === 'reconnecting')
+        ? {
+            runId: session.run.id,
+            ...(state === 'buffering' && session.run.packetProgressed ? { packetProgress: session.run.packetProgressCount } : {}),
+          }
         : {}),
       generation: session.generation,
       ...(session.url ? { url: session.url } : {}),

@@ -2458,7 +2458,7 @@ export class Acquisition implements AcquisitionService {
       let lastPacketRunId: number | undefined
       let lastPacketProgress = 0
       let unsealedRunFailures = 0
-      let inUnsealedFailure = false
+      let lastFailureKey: string | undefined
       let lastFailure: StreamFailure | undefined
       const finish = (outcome: () => void) => {
         if (settled) return
@@ -2520,12 +2520,15 @@ export class Acquisition implements AcquisitionService {
         }
         if (state.state === 'stalled' || state.state === 'reconnecting') {
           if (state.failure) lastFailure = normalizeStateFailure(state)
-          if (!inUnsealedFailure) {
+          const failureKey = typeof state.runId === 'number'
+            ? `run:${state.runId}`
+            : typeof state.attempt === 'number'
+              ? `attempt:${state.attempt}`
+              : `event:${lastPacketRunId ?? 'none'}:${lastPacketProgress}:${lastCompleteSegments}`
+          if (failureKey !== lastFailureKey) {
+            lastFailureKey = failureKey
             unsealedRunFailures += 1
-            inUnsealedFailure = true
           }
-        } else if (state.state === 'buffering' || state.state === 'ready') {
-          inUnsealedFailure = false
         }
         const completeSegments = state.completeSegments ?? 0
         const playableMedia = state.hasVideo === true || state.audioOnly === true
@@ -2547,7 +2550,10 @@ export class Acquisition implements AcquisitionService {
         }
         const progressed = sealedProgressed || (playableMedia && !sawPlayableMedia)
         if (progressed) {
-          if (sealedProgressed) unsealedRunFailures = 0
+          if (sealedProgressed) {
+            unsealedRunFailures = 0
+            lastFailureKey = undefined
+          }
           lastCompleteSegments = Math.max(lastCompleteSegments, completeSegments)
           lastSeconds = Math.max(lastSeconds, state.seconds)
           if (playableMedia) sawPlayableMedia = true

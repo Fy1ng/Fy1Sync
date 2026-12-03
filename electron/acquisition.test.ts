@@ -4184,7 +4184,8 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       hCrashLoop.acquisition.dispose()
 
       // 3. Partial-buffer crash loop (1 short 2s segment sealed < 4s YouTube cushion, then 3 failing runs with packetProgress)
-      // must still count failures since the last sealed segment and stop renewing packet-only progress.
+      // must count failures since the last sealed segment, reject packet renewal at t=50s (before 60s deadline),
+      // and settle at the original t=60s deadline.
       const hPartialLoop = harness({
         network: () => ({
           route: async () => ({ kind: 'direct' }),
@@ -4196,19 +4197,60 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
         hPartialLoop.emit({ role, state: 'buffering', seconds: 2, hasVideo: true, completeSegments: 1, runId: 0, packetProgress: 1 })
         return { url: 'app://app/buffer/partial-loop/index.m3u8' }
       })
+      let partialSettled = false
       const pendingPartial = hPartialLoop.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+        .then(res => { partialSettled = true; return res })
+      // 3 consecutive unsealed failures over t=0..30s.
       for (let r = 0; r < 3; r++) {
         await vi.advanceTimersByTimeAsync(5_000)
-        hPartialLoop.emit({ role: 'official', state: 'reconnecting', seconds: 2, completeSegments: 1, failure: { stage: 'connect', code: 'connect-reset', message: 'reset' } })
+        hPartialLoop.emit({ role: 'official', state: 'stalled', seconds: 2, completeSegments: 1, runId: r, failure: { stage: 'connect', code: 'connect-reset', message: 'reset' } })
+        hPartialLoop.emit({ role: 'official', state: 'reconnecting', seconds: 2, completeSegments: 1, runId: r, attempt: r + 1, failure: { stage: 'connect', code: 'connect-reset', message: 'reset' } })
         await vi.advanceTimersByTimeAsync(5_000)
         hPartialLoop.emit({ role: 'official', state: 'buffering', seconds: 2, hasVideo: true, completeSegments: 1, runId: r + 1, packetProgress: 1 })
       }
-      await vi.advanceTimersByTimeAsync(30_000)
+      // At t=50s (10s BEFORE the 60s deadline), inject packetProgress=2; must NOT renew deadline to t=110s.
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(partialSettled).toBe(false)
       hPartialLoop.emit({ role: 'official', state: 'buffering', seconds: 2, hasVideo: true, completeSegments: 1, runId: 3, packetProgress: 2 })
-      await vi.advanceTimersByTimeAsync(35_000)
+      // Advancing 11s to t=61s must settle at the original 60s deadline.
+      await vi.advanceTimersByTimeAsync(11_000)
+      expect(partialSettled).toBe(true)
       const partialRes = await pendingPartial
       expect(partialRes.ok).toBe(false)
       hPartialLoop.acquisition.dispose()
+
+      // 3b. Consecutive prepare() failures emitting only 'reconnecting' (no intermediate 'buffering') must each count by runId.
+      const hPrepareLoop = harness({
+        network: () => ({
+          route: async () => ({ kind: 'direct' }),
+          media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 },
+        }),
+      })
+      hPrepareLoop.buffer.start.mockImplementationOnce(async (role, prepare) => {
+        await prepare()
+        hPrepareLoop.emit({ role, state: 'buffering', seconds: 2, hasVideo: true, completeSegments: 1, runId: 0, packetProgress: 1 })
+        return { url: 'app://app/buffer/prepare-loop/index.m3u8' }
+      })
+      let prepareSettled = false
+      const pendingPrepare = hPrepareLoop.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+        .then(res => { prepareSettled = true; return res })
+      // 3 back-to-back reconnecting events from distinct failed prepare() runs (runId 1, 2, 3) with NO buffering in between.
+      await vi.advanceTimersByTimeAsync(10_000)
+      hPrepareLoop.emit({ role: 'official', state: 'reconnecting', seconds: 2, completeSegments: 1, runId: 1, attempt: 1, failure: { stage: 'resolve', code: 'upstream-failed', message: 'fail 1' } })
+      await vi.advanceTimersByTimeAsync(10_000)
+      hPrepareLoop.emit({ role: 'official', state: 'reconnecting', seconds: 2, completeSegments: 1, runId: 2, attempt: 2, failure: { stage: 'resolve', code: 'upstream-failed', message: 'fail 2' } })
+      await vi.advanceTimersByTimeAsync(10_000)
+      hPrepareLoop.emit({ role: 'official', state: 'reconnecting', seconds: 2, completeSegments: 1, runId: 3, attempt: 3, failure: { stage: 'resolve', code: 'upstream-failed', message: 'fail 3' } })
+      await vi.advanceTimersByTimeAsync(10_000)
+      // Run 4 connects at t=40s and advances packets at t=50s without sealing; must NOT renew past original t=60s deadline.
+      hPrepareLoop.emit({ role: 'official', state: 'buffering', seconds: 2, hasVideo: true, completeSegments: 1, runId: 4, packetProgress: 1 })
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(prepareSettled).toBe(false)
+      hPrepareLoop.emit({ role: 'official', state: 'buffering', seconds: 2, hasVideo: true, completeSegments: 1, runId: 4, packetProgress: 2 })
+      await vi.advanceTimersByTimeAsync(11_000)
+      expect(prepareSettled).toBe(true)
+      expect((await pendingPrepare).ok).toBe(false)
+      hPrepareLoop.acquisition.dispose()
 
       // 4. scheduleMetadataSync reading raw stateOf() with internal runId/packetProgress must strip them before subscriber emission.
       const hSyncStrip = harness()
