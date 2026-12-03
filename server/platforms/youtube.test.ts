@@ -223,6 +223,41 @@ describe('YouTube recorded live formats', () => {
     expect(selectYouTubeFormat(formats, 'missing')).toBeUndefined()
   })
 
+  it('enforces a strict 1080p cap when only >1080p candidates exist and prefers non-adaptive HLS at <=1080p', () => {
+    const highAdaptiveOnly = youtubeAdaptiveFormats(adaptiveFixture, 1080)
+    expect(highAdaptiveOnly.map(item => item.height)).toEqual([2160, 1440])
+    expect(selectYouTubeFormat(highAdaptiveOnly, undefined, false)).toBeUndefined()
+    expect(selectYouTubeFormat(highAdaptiveOnly, 'auto', false)).toBeUndefined()
+    expect(selectYouTubeFormat(highAdaptiveOnly, '1080p', false)).toBeUndefined()
+    expect(selectYouTubeFormat(highAdaptiveOnly, undefined, true)?.format_id).toBe('313')
+    expect(selectYouTubeFormat(highAdaptiveOnly, '1440p', true)?.format_id).toBe('308')
+
+    const highMuxedOnly = [
+      { format_id: '900', url: 'https://media.example.invalid/1440.m3u8', protocol: 'm3u8_native', height: 1440, fps: 60, tbr: 12000, vcodec: 'avc1.640032', acodec: 'mp4a.40.2' },
+    ]
+    expect(selectYouTubeFormat(highMuxedOnly, undefined, false)).toBeUndefined()
+    expect(selectYouTubeFormat(highMuxedOnly, '1080p', false)).toBeUndefined()
+    expect(selectYouTubeFormat(highMuxedOnly, undefined, true)?.format_id).toBe('900')
+
+    const mixedMuxed = [
+      ...highMuxedOnly,
+      { format_id: '301', url: 'https://media.example.invalid/1080.m3u8', protocol: 'm3u8_native', height: 1080, fps: 60, tbr: 6000, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2' },
+    ]
+    expect(selectYouTubeFormat(mixedMuxed, undefined, false)?.format_id).toBe('301')
+    expect(selectYouTubeFormat(mixedMuxed, '1080p', false)?.format_id).toBe('301')
+
+    const adaptive1080AndHls720 = [
+      {
+        format_id: '303', url: 'https://rr1.googlevideo.com/videoplayback?itag=303', protocol: 'https', height: 1080, fps: 60, tbr: 4500, vcodec: 'vp9', acodec: 'none',
+        adaptive: { videoUrl: 'https://rr1.googlevideo.com/videoplayback?itag=303', audioUrl: 'https://rr1.googlevideo.com/videoplayback?itag=140', videoContainer: 'webm' as const, height: 1080 },
+      },
+      { format_id: '300', url: 'https://media.example.invalid/720.m3u8', protocol: 'm3u8_native', height: 720, fps: 60, tbr: 3000, vcodec: 'avc1.640020', acodec: 'mp4a.40.2' },
+    ]
+    expect(selectYouTubeFormat(adaptive1080AndHls720, '1080p', false)?.format_id).toBe('300')
+    expect(selectYouTubeFormat(adaptive1080AndHls720, '1080p', true)?.format_id).toBe('303')
+    expect(selectYouTubeFormat(adaptive1080AndHls720, '303', false)?.format_id).toBe('303')
+  })
+
   it('excludes video-only, audio-only, DASH, unsafe URLs and unsupported copy codecs', () => {
     const format = fixture.formats[5]!
     const formats = [
@@ -312,6 +347,43 @@ describe('YouTube recorded live formats', () => {
         expect(JSON.stringify(detail)).not.toContain('PRIVATE')
         expect(detail?.reason).toBe(reason)
       }
+    }
+  })
+
+  it('falls back to compliant <=1080p adaptive renditions when HLS only exposes >1080p tiers, and reports availableQualities when hlsOnly has no match', async () => {
+    const hls1440PlusAdaptive1080 = {
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '308-hls', protocol: 'm3u8_native', height: 1440, fps: 60, tbr: 12000, vcodec: 'avc1.640032', acodec: 'mp4a.40.2', url: 'https://manifest.googlevideo.com/1440.m3u8' },
+        { format_id: '248', protocol: 'https', height: 1080, fps: 60, tbr: 4500, vcodec: 'vp9', acodec: 'none', ext: 'webm', url: 'https://rr1.googlevideo.com/videoplayback?itag=248' },
+        { format_id: '140', protocol: 'https', height: 0, fps: 0, tbr: 128, vcodec: 'none', acodec: 'mp4a.40.2', ext: 'm4a', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+      ],
+    }
+    const hlsOnlyRes = await resolveYouTube('https://www.youtube.com/watch?v=abcdefghijk', deps({
+      runYtDlp: async () => hls1440PlusAdaptive1080,
+      quality: '1080p',
+      preferAdaptive: false,
+      hlsOnly: true,
+    }))
+    expect(hlsOnlyRes.ok).toBe(false)
+    if (!hlsOnlyRes.ok) {
+      expect(hlsOnlyRes.failure.code).toBe('unsupported-url')
+      expect(hlsOnlyRes.failure.availableQualities?.map(q => q.id)).toEqual(['308-hls'])
+    }
+
+    const withAdaptiveRes = await resolveYouTube('https://www.youtube.com/watch?v=abcdefghijk', deps({
+      runYtDlp: async () => hls1440PlusAdaptive1080,
+      quality: '1080p',
+      preferAdaptive: false,
+      hlsOnly: false,
+    }))
+    expect(withAdaptiveRes.ok).toBe(true)
+    if (withAdaptiveRes.ok) {
+      expect(withAdaptiveRes.stream.quality).toBe('248')
+      expect(withAdaptiveRes.stream.adaptive?.height).toBe(1080)
+      expect(withAdaptiveRes.stream.qualities?.map(q => q.id)).toEqual(['308-hls', '248'])
     }
   })
 })

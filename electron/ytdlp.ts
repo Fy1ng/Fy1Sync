@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { cleanProxyEnvironment, networkContext, routeCandidates, type NetworkContext, type NetworkRoute } from '../server/networkPolicy'
 import { mediaTlsPolicy, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import { StreamFailureError, classifyFfmpegStderr, classifyNetworkFailure } from '../server/networkFailure'
@@ -53,6 +54,35 @@ export interface YoutubeCookieControls {
 
 export interface YoutubeCookieAccess {
   withTemporaryCookies<T>(platform: 'youtube', callback: (path?: string, controls?: YoutubeCookieControls) => Promise<T>, signal?: AbortSignal): Promise<T>
+}
+
+/** Main-process-only extraction provenance attached via WeakMap (never serialized or sent over IPC). */
+export interface YouTubeExtractionBinding {
+  extractionUrl: string
+  /** Non-null only when extraction succeeded on a single deterministic route candidate (no failover chain). */
+  extractionRouteKey: string | null
+  credentialed: boolean
+  authSignal?: AbortSignal
+  authReliable: boolean
+  cookiesInvalidated: boolean
+  adaptiveAttempted: boolean
+}
+
+const youtubeExtractionBindings = new WeakMap<object, YouTubeExtractionBinding>()
+
+export function getYouTubeExtractionBinding(info: unknown): YouTubeExtractionBinding | undefined {
+  return info !== null && typeof info === 'object' ? youtubeExtractionBindings.get(info) : undefined
+}
+
+/** Digest a deterministic single-candidate route; returns null for multi-candidate failover chains. */
+export function youtubeSingleRouteDigest(route: NetworkRoute): string | null {
+  const candidates = routeCandidates(route)
+  if (candidates.length !== 1) return null
+  const sole = candidates[0]!
+  if (sole.kind === 'unsupported') return null
+  return createHash('sha256')
+    .update(JSON.stringify([sole.kind, sole.proxyUrl ?? '', sole.reason ?? '']))
+    .digest('hex')
 }
 
 export interface YtDlpDiagnostic extends Omit<DiagnosticEvent, 'at'> {}
@@ -299,7 +329,8 @@ export class YtDlpRunner {
       if (candidate.kind === 'unsupported' && index + 1 < candidates.length) continue
       context.emit({ stage: 'route', status: candidate.kind === 'unsupported' ? 'failed' : 'resolved', route: candidate.kind,
         ...(candidate.reason ? { routeReason: candidate.reason } : {}) })
-      try { return await this.runOnRoute(url, target, adaptive, ytDlpProxyUrl(candidate), context) }
+      const deterministicRouteKey = candidates.length === 1 && index === 0 ? youtubeSingleRouteDigest(route) : null
+      try { return await this.runOnRoute(url, target, adaptive, ytDlpProxyUrl(candidate), context, deterministicRouteKey) }
       catch (error) {
         if (this.disposed || context.signal?.aborted
           || candidate.kind === 'direct' || candidate.kind === 'unsupported' || index + 1 === candidates.length
@@ -309,7 +340,7 @@ export class YtDlpRunner {
     throw new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '系统代理没有可用的出网方式' })
   }
 
-  private async runOnRoute(url: string, target: YtDlpPlatform, adaptive: boolean, proxyUrl: string, context: DiagnosticContext): Promise<unknown> {
+  private async runOnRoute(url: string, target: YtDlpPlatform, adaptive: boolean, proxyUrl: string, context: DiagnosticContext, extractionRouteKey: string | null): Promise<unknown> {
     const executable = await locateTool('yt-dlp', this.options.settings, this.options.env, this.options.toolContext)
     if (target === 'huya') {
       // Huya's last-resort extractor is anonymous and never loads YouTube cookies,
@@ -355,6 +386,20 @@ export class YtDlpRunner {
           '--no-remote-components', '--skip-download', '--print', YOUTUBE_METADATA_TEMPLATE,
           ...(cookiePath ? ['--cookies', cookiePath] : []), '--', url,
         ]
+        const bindResult = (result: unknown, adaptiveAttempted: boolean): unknown => {
+          if (result !== null && typeof result === 'object') {
+            youtubeExtractionBindings.set(result, {
+              extractionUrl: url,
+              extractionRouteKey,
+              credentialed: Boolean(cookiePath),
+              authSignal: controls?.signal,
+              authReliable: !cookiePath || Boolean(controls?.signal),
+              cookiesInvalidated: invalidated,
+              adaptiveAttempted,
+            })
+          }
+          return result
+        }
         try {
           if (provider) {
             let plugin: PrivatePotPlugin | undefined
@@ -372,6 +417,7 @@ export class YtDlpRunner {
                 stage, proxyUrl, childContext)
               let info: unknown
               let providerFailed = false
+              let supplementaryFailed = false
               try { info = await extract('default', 'hls') } catch (error) {
                 if (shouldSkipPlainFallback(error) || invalidated) throw error
                 if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
@@ -398,13 +444,15 @@ export class YtDlpRunner {
                   finishCheckpoint?.({ keep: !supplementaryInvalidated, allowAuthLoss: false })
                   info = mergeAdaptiveFormats(info, adaptiveInfo)
                 } catch (error) {
+                  supplementaryFailed = true
                   if (finishCheckpoint) finishCheckpoint({ keep: false })
                   else if (!supplementaryInvalidated) controls?.reset?.()
                   if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
                   if (!hasPlayableHls && shouldSkipPlainFallback(error) && !isCookiesInvalidatedError(error)) throw error
                 }
               }
-              return await this.recoverHls(executable, args, info, proxyUrl, adaptive, context, providerFailed ? undefined : provider, controls)
+              const recovered = await this.recoverHls(executable, args, info, proxyUrl, adaptive, context, providerFailed ? undefined : provider, controls)
+              return bindResult(recovered, !providerFailed && !supplementaryFailed)
             } catch (error) {
               if (plugin) throw error
               context.emit({ stage: 'provider', status: 'failed', client: 'web', code: 'provider-prepare-failed', providerConfigured: true, providerOutcome: 'warning' })
@@ -413,7 +461,8 @@ export class YtDlpRunner {
           }
           if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
           context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', providerConfigured: false, providerOutcome: 'not-requested' })
-          return await this.recoverHls(executable, args, await this.runChild(executable, args, 'hls', proxyUrl, context), proxyUrl, adaptive, context, undefined, controls)
+          const recovered = await this.recoverHls(executable, args, await this.runChild(executable, args, 'hls', proxyUrl, context), proxyUrl, adaptive, context, undefined, controls)
+          return bindResult(recovered, false)
         } catch (error) {
           const failureCode = errorCode(error, 'extractor-failed')
           // Single-stream non-auth errors or transport/cancellation failures must never overwrite persisted auth cookies.

@@ -14,6 +14,7 @@ import {
   loadSettings,
   mergeSettings,
   saveSettings,
+  youtubeResolveQuality,
   type SettingsStorage,
 } from './settings'
 
@@ -357,5 +358,25 @@ describe('saveSettings', () => {
       },
     }
     expect(() => saveSettings(DEFAULT_SETTINGS, full)).not.toThrow()
+  })
+})
+
+describe('youtubeResolveQuality', () => {
+  it('maps 1080p to a strict 1080p non-adaptive cap while preserving 1440p and highest adaptive preferences', () => {
+    expect(youtubeResolveQuality({ youtubeDefaultQuality: '1080p', preferAdaptive: false })).toEqual({
+      quality: '1080p',
+      preferAdaptive: false,
+    })
+    expect(youtubeResolveQuality({ youtubeDefaultQuality: '1080p', preferAdaptive: true })).toEqual({
+      quality: '1080p',
+      preferAdaptive: false,
+    })
+    expect(youtubeResolveQuality({ youtubeDefaultQuality: '1440p', preferAdaptive: true })).toEqual({
+      quality: '1440p',
+      preferAdaptive: true,
+    })
+    expect(youtubeResolveQuality({ youtubeDefaultQuality: 'highest', preferAdaptive: true })).toEqual({
+      preferAdaptive: true,
+    })
   })
 })

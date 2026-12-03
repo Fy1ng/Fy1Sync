@@ -174,20 +174,33 @@ export function youtubeAdaptiveFormats(info: unknown, bestHlsHeight: number): Yo
   })
 }
 
+function bestNonAdaptive(candidates: YouTubeFormat[]): YouTubeFormat | undefined {
+  const hls = candidates.filter(item => !item.adaptive)
+  if (!hls.length) return undefined
+  const bestHeight = Math.max(...hls.map(item => item.height))
+  return hls.find(item => !item.audioUrl && item.height === bestHeight)
+    ?? hls.find(item => item.height === bestHeight)
+}
+
 /** A quality can be the exposed format id, or a requested height/fps such as 720p60. */
 export function selectYouTubeFormat(formats: YouTubeFormat[], requested?: string, preferAdaptive = false): YouTubeFormat | undefined {
-  if (!requested || requested === 'auto') return preferAdaptive ? formats[0]
-    : formats.find(item => !item.adaptive && !item.audioUrl)
-      ?? formats.find(item => !item.adaptive && item.height <= 1080)
-      ?? formats.find(item => item.height <= 1080)
-      ?? formats[0]
+  if (!requested || requested === 'auto') {
+    if (preferAdaptive) return formats[0]
+    const capped = formats.filter(item => item.height <= 1080)
+    return bestNonAdaptive(capped) ?? capped[0]
+  }
   const exact = formats.find((item) => item.format_id === requested)
   if (exact) return exact
   const size = requested.match(/^(\d{2,4})p(?:(\d{1,3}(?:\.\d+)?))?$/i)
   if (!size) return undefined
   const height = Number(size[1])
   const fps = size[2] ? Number(size[2]) : Infinity
-  return formats.find((item) => item.height <= height && item.fps <= fps)
+  const matching = formats.filter((item) => item.height <= height && item.fps <= fps)
+  if (!matching.length) return undefined
+  if (!preferAdaptive && height <= 1080) {
+    return bestNonAdaptive(matching) ?? matching[0]
+  }
+  return matching[0]
 }
 
 /** Why YouTube refused a stream, as fixed categories. Extractor text never reaches the UI. */
@@ -278,14 +291,44 @@ export async function resolveYouTube(input: string, deps: ResolverDeps): Promise
   }
   const hlsFormats = youtubeFormats(info)
   const separatedHlsFormats = youtubeSeparatedHlsFormats(info, hlsFormats[0]?.height ?? 0)
-  const bestHlsHeight = Math.max(hlsFormats[0]?.height ?? 0, separatedHlsFormats[0]?.height ?? 0)
-  const adaptiveFormats = deps.hlsOnly ? [] : youtubeAdaptiveFormats(info, bestHlsHeight)
-  if (!hlsFormats.length && !separatedHlsFormats.length && !adaptiveFormats.length) return formatFailure(info)
-  const formats = [...hlsFormats, ...separatedHlsFormats, ...adaptiveFormats]
+  const allHlsFormats = [...hlsFormats, ...separatedHlsFormats]
     .sort((a, b) => b.height - a.height || b.fps - a.fps || b.tbr - a.tbr)
-  const selected = selectYouTubeFormat(formats, deps.quality, deps.preferAdaptive)
-  if (!selected) return failure('unsupported-url', '当前 YouTube 直播不提供所选画质', '请重新载入并选择可用画质')
+  const bestHlsHeight = allHlsFormats[0]?.height ?? 0
+  let adaptiveFormats = deps.hlsOnly ? [] : youtubeAdaptiveFormats(info, bestHlsHeight)
+  if (!allHlsFormats.length && !adaptiveFormats.length) return formatFailure(info)
+  let formats = [...allHlsFormats, ...adaptiveFormats]
+    .sort((a, b) => b.height - a.height || b.fps - a.fps || b.tbr - a.tbr)
+  let selected = selectYouTubeFormat(formats, deps.quality, deps.preferAdaptive)
+  // If HLS only exposed tiers above the requested height/fps ceiling (e.g. 1440p HLS only
+  // when 1080p is requested), include compliant adaptive renditions below bestHlsHeight so
+  // the user's cap can still be satisfied without exceeding it.
+  if (!selected && !deps.hlsOnly) {
+    const allAdaptive = youtubeAdaptiveFormats(info, 0)
+    if (selectYouTubeFormat(allAdaptive, deps.quality, deps.preferAdaptive)) {
+      const existingIds = new Set(formats.map(item => item.format_id))
+      const hlsHeightFps = new Set(allHlsFormats.map(item => `${item.height}:${item.fps}`))
+      const extraAdaptive = allAdaptive.filter(item =>
+        !existingIds.has(item.format_id)
+        && (deps.quality === item.format_id || !hlsHeightFps.has(`${item.height}:${item.fps}`)),
+      )
+      adaptiveFormats = [...adaptiveFormats, ...extraAdaptive]
+      formats = [...allHlsFormats, ...adaptiveFormats]
+        .sort((a, b) => b.height - a.height || b.fps - a.fps || b.tbr - a.tbr)
+      selected = selectYouTubeFormat(formats, deps.quality, deps.preferAdaptive)
+    }
+  }
   const qualities: QualityOption[] = formats.map((item) => ({ id: item.format_id, label: `${item.height}p${item.fps > 30 ? item.fps : ''}`, height: item.height, ...(item.fps ? { fps: item.fps } : {}), ...(item.adaptive ? { adaptive: true } : {}) }))
+  if (!selected) {
+    return {
+      ok: false,
+      failure: {
+        code: 'unsupported-url',
+        message: '当前 YouTube 直播不提供所选画质',
+        hint: '请重新载入并选择可用画质',
+        availableQualities: qualities,
+      },
+    }
+  }
   // Titles and authenticated http_headers are deliberately excluded from IPC metadata.
   return { ok: true, stream: {
     platform: 'youtube', url: deps.proxify(selected.adaptive ? hlsFormats[0]?.url ?? separatedHlsFormats[0]?.url ?? selected.url : selected.url), kind: 'hls', label: 'YouTube 直播',
