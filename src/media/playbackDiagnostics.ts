@@ -1,8 +1,17 @@
 import type { SourceRole } from '../core/types'
 
-type BufferPhase = 'starting' | 'buffering' | 'ready' | 'stalled' | 'reconnecting' | 'failed' | 'stopped'
+export type BufferPhase = 'starting' | 'buffering' | 'ready' | 'stalled' | 'reconnecting' | 'failed' | 'stopped'
 type FragmentPhase = 'loading' | 'loaded' | 'buffered'
 export type PlaybackDiagnosticCategory = 'production' | 'fetch' | 'playback' | 'thread' | 'unknown'
+export type PlaybackSmoothnessIssue = 'smooth' | 'source-low-fps' | 'frame-drops' | 'media-stalled' | 'thread-busy' | 'inactive'
+
+export interface PlaybackSmoothnessDiagnosis {
+  kind: PlaybackSmoothnessIssue
+  hint: string
+  presentedFps: number | null
+  dropRate: number | null
+  frameIntervalP95Ms: number | null
+}
 
 export interface PlaybackDiagnosticInput {
   at: number
@@ -19,6 +28,11 @@ export interface PlaybackDiagnosticInput {
   fragment: { phase: FragmentPhase; elapsedMs: number; start?: number; end?: number; loadMs?: number | null } | null
   error: { type: string; details: string; ageMs?: number } | null
   droppedFrames: number | null
+  totalVideoFrames?: number | null
+  presentedFps?: number | null
+  frameIntervalP95Ms?: number | null
+  playbackRate?: number | null
+  declaredFps?: number | null
   timerLateMs: number
   localBuffer: { state: BufferPhase; seconds: number; completeSegments?: number } | null
   observing: boolean
@@ -47,6 +61,14 @@ export interface PlaybackDiagnosticSnapshot {
   fragment: { phase: FragmentPhase; elapsedMs: number; start: number | null; end: number | null; loadMs: number | null } | null
   error: { type: string | null; details: string | null; ageMs: number } | null
   droppedFramesDelta: number | null
+  totalVideoFrames?: number | null
+  totalVideoFramesDelta?: number | null
+  presentedFps?: number | null
+  frameIntervalP95Ms?: number | null
+  playbackRate?: number | null
+  declaredFps?: number | null
+  sampleWindowMs?: number | null
+  smoothness?: PlaybackSmoothnessIssue
   timerLateMs: number
   localBuffer: { state: BufferPhase; seconds: number; completeSegments: number | null } | null
 }
@@ -67,10 +89,20 @@ interface RoleDiagnostics {
   samples: PlaybackDiagnosticSnapshot[]
   latest: PlaybackDiagnosticSnapshot | null
   droppedFrames: number | null
+  droppedFramesAt: number | null
+  windowDroppedFramesDelta: number | null
+  windowDroppedStartAt: number | null
+  windowDroppedEndAt: number | null
+  totalVideoFrames: number | null
+  totalVideoFramesAt: number | null
+  windowTotalVideoFramesDelta: number | null
+  windowTotalStartAt: number | null
+  windowTotalEndAt: number | null
   seekableChangedAt: number | null
   playlistChangedAt: number | null
   lastStall: Stall | null
   recoveryStart: PlaybackDiagnosticSnapshot | null
+  latestSmoothness: PlaybackSmoothnessDiagnosis | null
 }
 
 const BUFFER_PHASES = new Set(['starting', 'buffering', 'ready', 'stalled', 'reconnecting', 'failed', 'stopped'])
@@ -100,8 +132,25 @@ const nonnegative = (value: number | null | undefined): number | null => {
   const number = finite(value)
   return number === null ? null : Math.max(0, number)
 }
-const emptyRole = (): RoleDiagnostics => ({ samples: [], latest: null, droppedFrames: null,
-  seekableChangedAt: null, playlistChangedAt: null, lastStall: null, recoveryStart: null })
+const emptyRole = (): RoleDiagnostics => ({
+  samples: [],
+  latest: null,
+  droppedFrames: null,
+  droppedFramesAt: null,
+  windowDroppedFramesDelta: null,
+  windowDroppedStartAt: null,
+  windowDroppedEndAt: null,
+  totalVideoFrames: null,
+  totalVideoFramesAt: null,
+  windowTotalVideoFramesDelta: null,
+  windowTotalStartAt: null,
+  windowTotalEndAt: null,
+  seekableChangedAt: null,
+  playlistChangedAt: null,
+  lastStall: null,
+  recoveryStart: null,
+  latestSmoothness: null,
+})
 
 /** Distant ranges do not count as data available at the playhead. */
 export function playbackBufferAt(buffered: number[][], currentTime: number): {
@@ -145,6 +194,138 @@ export function classifyPlaybackStall(snapshot: PlaybackDiagnosticSnapshot): Pla
   return 'unknown'
 }
 
+export interface SmoothnessWindowSpans {
+  windowMs?: number | null
+  droppedWindowMs?: number | null
+  totalFramesWindowMs?: number | null
+}
+
+/**
+ * Distinguish steady low-fps streams (e.g. 30 fps) from local frame-drop judder on high-fps
+ * streams and true media clock stalls, without false positives during pause, seek, or slow-mo.
+ */
+export function classifyPlaybackSmoothness(
+  snapshot: PlaybackDiagnosticSnapshot,
+  windowOrSpans?: number | SmoothnessWindowSpans | null,
+): PlaybackSmoothnessDiagnosis {
+  const spans: SmoothnessWindowSpans = typeof windowOrSpans === 'number'
+    ? { windowMs: windowOrSpans }
+    : (windowOrSpans ?? {})
+  const presentedFps = nonnegative(snapshot.presentedFps)
+  const frameIntervalP95Ms = nonnegative(snapshot.frameIntervalP95Ms)
+  const fallbackWindowMs = nonnegative(spans.windowMs) ?? nonnegative(snapshot.sampleWindowMs) ?? nonnegative(snapshot.intervalMs)
+  const droppedWindowMs = nonnegative(spans.droppedWindowMs) ?? fallbackWindowMs
+  const totalWindowMs = nonnegative(spans.totalFramesWindowMs) ?? fallbackWindowMs
+  const droppedWindowSec = droppedWindowMs !== null && droppedWindowMs > 0 ? droppedWindowMs / 1000 : null
+  const totalWindowSec = totalWindowMs !== null && totalWindowMs > 0 ? totalWindowMs / 1000 : null
+  const dropped = nonnegative(snapshot.droppedFramesDelta)
+  const totalDelta = nonnegative(snapshot.totalVideoFramesDelta)
+
+  let dropRate: number | null = null
+  if (dropped !== null && totalDelta !== null && totalDelta > 0) {
+    if (
+      droppedWindowSec !== null
+      && totalWindowSec !== null
+      && droppedWindowSec !== totalWindowSec
+    ) {
+      // Counters observed over different spans must always be compared by rate, never divided raw.
+      const dropsPerSec = dropped / droppedWindowSec
+      const totalPerSec = totalDelta / totalWindowSec
+      dropRate = totalPerSec > 0 ? Math.min(1, dropsPerSec / totalPerSec) : null
+    } else {
+      dropRate = Math.min(1, dropped / totalDelta)
+    }
+  } else if (dropped !== null && presentedFps !== null && droppedWindowSec !== null) {
+    const estimatedTotal = presentedFps * droppedWindowSec + dropped
+    dropRate = estimatedTotal > 0 ? Math.min(1, dropped / estimatedTotal) : null
+  }
+
+  if (!snapshot.observing || snapshot.paused || snapshot.seeking || snapshot.ended) {
+    return { kind: 'inactive', hint: '未处于连续播放', presentedFps, dropRate, frameIntervalP95Ms }
+  }
+  if (snapshot.timerLateMs >= 1000) {
+    return { kind: 'thread-busy', hint: '应用线程繁忙，画面节奏可能受影响', presentedFps, dropRate, frameIntervalP95Ms }
+  }
+
+  const rawRate = finite(snapshot.playbackRate)
+  const rate = rawRate !== null && rawRate > 0 ? rawRate : 1
+  const progressInterval = nonnegative(snapshot.intervalMs)
+  const mediaStalled = snapshot.mediaProgress !== null && (
+    progressInterval === null || progressInterval >= 400
+      ? snapshot.mediaProgress < 0.1
+      : snapshot.mediaProgress < (progressInterval / 1000) * rate * 0.2
+  )
+  if (mediaStalled) {
+    const stallCategory = classifyPlaybackStall(snapshot)
+    const hint = stallCategory === 'unknown' ? '媒体播放时间停滞' : HINTS[stallCategory]
+    return { kind: 'media-stalled', hint, presentedFps, dropRate, frameIntervalP95Ms }
+  }
+
+  // Require real playback/frame evidence before claiming smooth or steady low-fps presentation.
+  const hasEvidence = snapshot.mediaProgress !== null
+    || presentedFps !== null
+    || totalDelta !== null
+    || frameIntervalP95Ms !== null
+    || (dropped !== null && dropped > 0)
+  if (!hasEvidence) {
+    return { kind: 'inactive', hint: '正在采样…', presentedFps, dropRate, frameIntervalP95Ms }
+  }
+
+  const decodedFps = totalDelta !== null && totalWindowSec !== null ? totalDelta / totalWindowSec : null
+  const declaredFps = nonnegative(snapshot.declaredFps)
+  const normalizedPresentedFps = presentedFps !== null ? presentedFps / rate : null
+  const normalizedDecodedFps = decodedFps !== null ? decodedFps / rate : null
+  const expectedSourceFps = declaredFps !== null && declaredFps > 0 ? declaredFps : normalizedDecodedFps
+  const highFpsSource = expectedSourceFps !== null && expectedSourceFps >= 45
+
+  // Catch both reported drops and silent/uniform drops across all high-fps tiers (60/120 fps etc.).
+  const highDropRate = dropRate !== null && dropRate >= 0.05 && (dropped ?? 0) >= 2
+  const heavyDropsPerSec = dropped !== null && droppedWindowSec !== null && dropped / droppedWindowSec >= 4
+  const highFpsUnderpresented = highFpsSource
+    && normalizedPresentedFps !== null
+    && normalizedPresentedFps < expectedSourceFps! * 0.8
+  const steadySourceUnderpresented = !highFpsSource
+    && expectedSourceFps !== null
+    && expectedSourceFps >= 20
+    && normalizedPresentedFps !== null
+    && normalizedPresentedFps < expectedSourceFps * 0.7
+
+  // Scale the P95 jitter threshold by expected presented frame interval so slow playback (e.g. 24 fps @ 0.5x = 83.3 ms) is never flagged.
+  const targetPresentedFps = Math.max(5, (expectedSourceFps ?? normalizedPresentedFps ?? 30) * rate)
+  const expectedIntervalMs = 1000 / targetPresentedFps
+  const jitterThresholdMs = Math.max(40, expectedIntervalMs * 2.2)
+  const severeJitter = frameIntervalP95Ms !== null && frameIntervalP95Ms >= jitterThresholdMs
+
+  if (highDropRate || heavyDropsPerSec || highFpsUnderpresented || steadySourceUnderpresented || severeJitter) {
+    return {
+      kind: 'frame-drops',
+      hint: highFpsSource ? '源流为高帧率，但本机呈现掉帧或节奏抖动' : '本机画面呈现掉帧或帧间隔抖动',
+      presentedFps,
+      dropRate,
+      frameIntervalP95Ms,
+    }
+  }
+
+  const lowDeclared = declaredFps !== null && declaredFps > 0 && declaredFps <= 36
+  const lowDecoded = normalizedDecodedFps !== null && normalizedDecodedFps > 0 && normalizedDecodedFps <= 36
+  const lowPresentedStable = normalizedPresentedFps !== null
+    && normalizedPresentedFps > 0
+    && normalizedPresentedFps <= 36
+    && !highFpsSource
+  if (lowDeclared || lowDecoded || lowPresentedStable) {
+    const approxFps = Math.max(1, Math.round(normalizedPresentedFps ?? expectedSourceFps ?? 30))
+    return {
+      kind: 'source-low-fps',
+      hint: `源流约 ${approxFps} fps，本机呈现稳定（非本机掉帧）`,
+      presentedFps,
+      dropRate,
+      frameIntervalP95Ms,
+    }
+  }
+
+  return { kind: 'smooth', hint: '播放流畅', presentedFps, dropRate, frameIntervalP95Ms }
+}
+
 /** Bounded renderer-only evidence. Incoming third-party objects are never retained. */
 export class PlaybackDiagnostics {
   private readonly roles: Record<SourceRole, RoleDiagnostics> = { official: emptyRole(), commentary: emptyRole() }
@@ -163,44 +344,164 @@ export class PlaybackDiagnostics {
     else if (state.seekableChangedAt === null || previous?.seekableEnd === null || seekableEnd > (previous?.seekableEnd ?? -Infinity) + 0.01) state.seekableChangedAt = at
     if (playlistEnd === null) state.playlistChangedAt = null
     else if (state.playlistChangedAt === null || previous?.playlistEnd === null || playlistEnd > (previous?.playlistEnd ?? -Infinity) + 0.01) state.playlistChangedAt = at
+
     const dropped = nonnegative(input.droppedFrames)
-    const snapshot: PlaybackDiagnosticSnapshot = {
-      at, intervalMs: previous ? at - previous.at : null,
+    let stepDroppedDelta: number | null = null
+    let stepDroppedSpanMs: number | null = null
+    if (dropped !== null) {
+      if (state.droppedFrames !== null && state.droppedFramesAt !== null) {
+        stepDroppedDelta = Math.max(0, dropped - state.droppedFrames)
+        stepDroppedSpanMs = Math.max(0, at - state.droppedFramesAt)
+        state.windowDroppedFramesDelta = (state.windowDroppedFramesDelta ?? 0) + stepDroppedDelta
+        state.windowDroppedStartAt ??= state.droppedFramesAt
+        state.windowDroppedEndAt = at
+      }
+      state.droppedFrames = dropped
+      state.droppedFramesAt = at
+    }
+
+    const totalFrames = input.totalVideoFrames !== undefined ? nonnegative(input.totalVideoFrames) : undefined
+    let stepTotalFramesDelta: number | null = null
+    let stepTotalSpanMs: number | null = null
+    if (totalFrames !== undefined && totalFrames !== null) {
+      if (state.totalVideoFrames !== null && state.totalVideoFramesAt !== null) {
+        stepTotalFramesDelta = Math.max(0, totalFrames - state.totalVideoFrames)
+        stepTotalSpanMs = Math.max(0, at - state.totalVideoFramesAt)
+        state.windowTotalVideoFramesDelta = (state.windowTotalVideoFramesDelta ?? 0) + stepTotalFramesDelta
+        state.windowTotalStartAt ??= state.totalVideoFramesAt
+        state.windowTotalEndAt = at
+      }
+      state.totalVideoFrames = totalFrames
+      state.totalVideoFramesAt = at
+    }
+
+    const last = state.samples.at(-1)
+    const willSave = !last || at - last.at >= 1000
+    const stepIntervalMs = previous ? at - previous.at : null
+    const presentedFps = input.presentedFps !== undefined ? nonnegative(input.presentedFps) : undefined
+    const frameIntervalP95Ms = input.frameIntervalP95Ms !== undefined ? nonnegative(input.frameIntervalP95Ms) : undefined
+    const playbackRate = input.playbackRate !== undefined ? nonnegative(input.playbackRate) : undefined
+    const declaredFps = input.declaredFps !== undefined ? nonnegative(input.declaredFps) : undefined
+
+    const baseSnapshot: Omit<PlaybackDiagnosticSnapshot, 'droppedFramesDelta'> = {
+      at,
+      intervalMs: stepIntervalMs,
       currentTime: input.currentTime,
       mediaProgress: previous ? input.currentTime - previous.currentTime : null,
-      paused: input.paused === true, seeking: input.seeking === true, ended: input.ended === true,
-      readyState: Math.min(4, Math.max(0, finite(input.readyState) ?? 0)), observing: input.observing === true,
+      paused: input.paused === true,
+      seeking: input.seeking === true,
+      ended: input.ended === true,
+      readyState: Math.min(4, Math.max(0, finite(input.readyState) ?? 0)),
+      observing: input.observing === true,
       ...playbackBufferAt(input.buffered, input.currentTime),
-      seekableStart: finite(input.seekableStart), seekableEnd,
+      seekableStart: finite(input.seekableStart),
+      seekableEnd,
       seekableUnchangedMs: state.seekableChangedAt === null ? null : at - state.seekableChangedAt,
-      playlistStart: finite(input.playlistStart), playlistEnd,
+      playlistStart: finite(input.playlistStart),
+      playlistEnd,
       playlistUnchangedMs: state.playlistChangedAt === null ? null : at - state.playlistChangedAt,
       fragment: input.fragment && FRAGMENT_PHASES.has(input.fragment.phase)
-        ? { phase: input.fragment.phase, elapsedMs: nonnegative(input.fragment.elapsedMs) ?? 0,
-          start: finite(input.fragment.start), end: finite(input.fragment.end), loadMs: nonnegative(input.fragment.loadMs) } : null,
-      error: input.error ? { type: ERROR_TYPES.has(input.error.type) ? input.error.type : null,
-        details: ERROR_DETAILS.has(input.error.details) ? input.error.details : null, ageMs: nonnegative(input.error.ageMs) ?? 0 } : null,
-      droppedFramesDelta: dropped !== null && state.droppedFrames !== null ? Math.max(0, dropped - state.droppedFrames) : null,
+        ? {
+            phase: input.fragment.phase,
+            elapsedMs: nonnegative(input.fragment.elapsedMs) ?? 0,
+            start: finite(input.fragment.start),
+            end: finite(input.fragment.end),
+            loadMs: nonnegative(input.fragment.loadMs),
+          }
+        : null,
+      error: input.error
+        ? {
+            type: ERROR_TYPES.has(input.error.type) ? input.error.type : null,
+            details: ERROR_DETAILS.has(input.error.details) ? input.error.details : null,
+            ageMs: nonnegative(input.error.ageMs) ?? 0,
+          }
+        : null,
+      ...(presentedFps !== undefined ? { presentedFps } : {}),
+      ...(frameIntervalP95Ms !== undefined ? { frameIntervalP95Ms } : {}),
+      ...(playbackRate !== undefined ? { playbackRate } : {}),
+      ...(declaredFps !== undefined ? { declaredFps } : {}),
       timerLateMs: nonnegative(input.timerLateMs) ?? 0,
       localBuffer: input.localBuffer && BUFFER_PHASES.has(input.localBuffer.state)
-        ? { state: input.localBuffer.state, seconds: nonnegative(input.localBuffer.seconds) ?? 0,
-          completeSegments: nonnegative(input.localBuffer.completeSegments) } : null,
+        ? {
+            state: input.localBuffer.state,
+            seconds: nonnegative(input.localBuffer.seconds) ?? 0,
+            completeSegments: nonnegative(input.localBuffer.completeSegments),
+          }
+        : null,
     }
-    state.latest = snapshot
-    state.droppedFrames = dropped
-    const last = state.samples.at(-1)
-    if (!last || at - last.at >= 1000) {
-      state.samples.push(snapshot)
+
+    // `state.latest` always carries consistent single-step deltas aligned with `intervalMs` / `mediaProgress`.
+    const stepWindowMs = stepTotalSpanMs ?? stepDroppedSpanMs ?? stepIntervalMs
+    const latestHasTelemetry = presentedFps !== undefined
+      || frameIntervalP95Ms !== undefined
+      || totalFrames !== undefined
+      || declaredFps !== undefined
+    const latestSnapshot: PlaybackDiagnosticSnapshot = {
+      ...baseSnapshot,
+      droppedFramesDelta: stepDroppedDelta,
+      ...(totalFrames !== undefined ? { totalVideoFrames: totalFrames, totalVideoFramesDelta: stepTotalFramesDelta } : {}),
+      ...(latestHasTelemetry ? { sampleWindowMs: stepWindowMs } : {}),
+    }
+    const latestSmoothness = classifyPlaybackSmoothness(latestSnapshot, {
+      windowMs: stepIntervalMs,
+      droppedWindowMs: stepDroppedSpanMs ?? stepIntervalMs,
+      totalFramesWindowMs: stepTotalSpanMs ?? stepIntervalMs,
+    })
+    if (latestHasTelemetry) {
+      latestSnapshot.smoothness = latestSmoothness.kind
+    }
+
+    state.latest = latestSnapshot
+    state.latestSmoothness = latestSmoothness
+
+    if (willSave) {
+      // Exported samples accumulate deltas across unsaved sub-second ticks and preserve each counter's true observed span.
+      const savedTotalSpanMs = state.windowTotalStartAt !== null && state.windowTotalEndAt !== null
+        ? Math.max(0, state.windowTotalEndAt - state.windowTotalStartAt)
+        : null
+      const savedDroppedSpanMs = state.windowDroppedStartAt !== null && state.windowDroppedEndAt !== null
+        ? Math.max(0, state.windowDroppedEndAt - state.windowDroppedStartAt)
+        : null
+      const savedWindowMs = savedTotalSpanMs ?? savedDroppedSpanMs ?? (last ? at - last.at : stepIntervalMs)
+      const includeTotal = totalFrames !== undefined || state.windowTotalVideoFramesDelta !== null
+      const savedHasTelemetry = latestHasTelemetry || includeTotal
+      const savedSnapshot: PlaybackDiagnosticSnapshot = {
+        ...baseSnapshot,
+        droppedFramesDelta: state.windowDroppedFramesDelta,
+        ...(includeTotal
+          ? {
+              totalVideoFrames: totalFrames ?? state.totalVideoFrames,
+              totalVideoFramesDelta: state.windowTotalVideoFramesDelta,
+            }
+          : {}),
+        ...(savedHasTelemetry ? { sampleWindowMs: savedWindowMs } : {}),
+      }
+      const savedSmoothness = classifyPlaybackSmoothness(savedSnapshot, {
+        windowMs: last ? at - last.at : stepIntervalMs,
+        droppedWindowMs: savedDroppedSpanMs ?? (last ? at - last.at : stepIntervalMs),
+        totalFramesWindowMs: savedTotalSpanMs ?? (last ? at - last.at : stepIntervalMs),
+      })
+      if (savedHasTelemetry) {
+        savedSnapshot.smoothness = savedSmoothness.kind
+      }
+      state.samples.push(savedSnapshot)
+      state.windowDroppedFramesDelta = null
+      state.windowDroppedStartAt = null
+      state.windowDroppedEndAt = null
+      state.windowTotalVideoFramesDelta = null
+      state.windowTotalStartAt = null
+      state.windowTotalEndAt = null
       if (state.samples.length > 120) state.samples.shift()
     }
+
     // Also expire old samples after a scheduling gap, without fabricating missing seconds.
     while (state.samples.length && at - state.samples[0]!.at >= 120_000) state.samples.shift()
     if (state.lastStall?.ongoing) {
-      if (snapshot.mediaProgress !== null && snapshot.mediaProgress >= 0.1 && snapshot.observing
-        && !snapshot.paused && !snapshot.seeking && !snapshot.ended) state.recoveryStart ??= snapshot
+      if (latestSnapshot.mediaProgress !== null && latestSnapshot.mediaProgress >= 0.1 && latestSnapshot.observing
+        && !latestSnapshot.paused && !latestSnapshot.seeking && !latestSnapshot.ended) state.recoveryStart ??= latestSnapshot
       else state.recoveryStart = null
-      state.lastStall.durationMs = (state.recoveryStart ?? snapshot).at - state.lastStall.start.at
-      this.updateEvidence(state.lastStall, snapshot)
+      state.lastStall.durationMs = (state.recoveryStart ?? latestSnapshot).at - state.lastStall.start.at
+      this.updateEvidence(state.lastStall, latestSnapshot)
     }
   }
 
@@ -243,6 +544,16 @@ export class PlaybackDiagnostics {
   summary(role: SourceRole): PlaybackStallSummary | null {
     const stall = this.roles[role].lastStall
     return stall ? { durationMs: stall.durationMs, category: stall.category, hint: stall.hint, ongoing: stall.ongoing } : null
+  }
+
+  smoothness(role: SourceRole): PlaybackSmoothnessDiagnosis | null {
+    const diagnosis = this.roles[role].latestSmoothness
+    return diagnosis ? { ...diagnosis } : null
+  }
+
+  latest(role: SourceRole): PlaybackDiagnosticSnapshot | null {
+    const latest = this.roles[role].latest
+    return latest ? JSON.parse(JSON.stringify(latest)) : null
   }
 
   export(): { version: 1; official: { samples: PlaybackDiagnosticSnapshot[]; lastStall: Stall | null }; commentary: { samples: PlaybackDiagnosticSnapshot[]; lastStall: Stall | null } } {

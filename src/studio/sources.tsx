@@ -8,6 +8,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
+import { useRemembered } from '../app/remembered'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { youtubeResolveQuality } from '../app/settings'
 import { hasDirectOptions, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
@@ -17,7 +18,7 @@ import { douyinDanmakuRoom, parseRoomInput, roomFromInput, type RoomPlatform } f
 import { SOURCE_ROLES, type MediaDescriptor, type PlatformId, type SourceRole } from '../core/types'
 import { LAST_SOURCES_STORAGE_KEY, lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
 import type { BufferState } from '../../electron/bufferManager'
-import type { LoginPlatform } from '../../electron/login'
+import type { LoginPlatform, LoginStatus } from '../../electron/login'
 import { streamFailureHint } from '../../server/networkFailure'
 import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
 import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
@@ -39,6 +40,15 @@ export interface RoleProblem {
   detail?: ErrorDetails
 }
 
+export interface RoleQualityDowngrade {
+  platform: LoginPlatform
+  sourceUrl: string
+  sourceQuality?: string
+  sourceRevision: number
+  authState: 'signed-in' | 'signed-out' | 'unknown'
+  steppedDown: boolean
+}
+
 export interface RoleLoad {
   busy: boolean
   /** Snapshot of `buffers[role]` when the current load started, ignored until replaced. */
@@ -53,6 +63,8 @@ export interface RoleLoad {
   loggingIn: boolean
   /** Updating managed `yt-dlp` in place before retrying this role. */
   updatingTool: boolean
+  /** Resolved quality step-down / note context bound to a specific attached stream revision. */
+  qualityDowngrade?: RoleQualityDowngrade | null
 }
 
 const IDLE: RoleLoad = {
@@ -65,7 +77,8 @@ const IDLE: RoleLoad = {
   loggingIn: false,
   updatingTool: false,
 }
-const LOGIN_PLATFORMS: ReadonlySet<PlatformId> = new Set(['douyu', 'youtube', 'twitch', 'bilibili', 'huya', 'douyin'])
+const ALL_LOGIN_PLATFORMS: readonly LoginPlatform[] = ['douyu', 'youtube', 'twitch', 'bilibili', 'huya', 'douyin']
+const LOGIN_PLATFORMS: ReadonlySet<PlatformId> = new Set(ALL_LOGIN_PLATFORMS)
 const canLogin = (platform: PlatformId): platform is LoginPlatform => LOGIN_PLATFORMS.has(platform)
 
 export const LOGIN_LABEL: Record<LoginPlatform, string> = { douyu: '斗鱼', youtube: 'YouTube', twitch: 'Twitch', bilibili: '哔哩哔哩', huya: '虎牙', douyin: '抖音' }
@@ -150,8 +163,8 @@ export interface Loader {
   cancelLoad: (role: SourceRole) => void
   /** Retry the last input submitted for `role`. */
   retry: (role: SourceRole) => Promise<boolean>
-  /** Sign in for `state[role].login`, then load the same input again. */
-  login: (role: SourceRole) => Promise<void>
+  /** Sign in for `state[role].login` (or an explicit platform), then reload the role's source. */
+  login: (role: SourceRole, overridePlatform?: LoginPlatform) => Promise<void>
   /** Update managed `yt-dlp`, then retry the same input when the update succeeds. */
   updateToolAndRetry: (role: SourceRole) => Promise<void>
   openSettings?: (target: SettingsTarget) => void
@@ -178,12 +191,78 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
   const [restoreProblem, setRestoreProblem] = useState<string | null>(null)
   const live = useRef(state)
   const loads = useRef<Partial<Record<SourceRole, object>>>({})
+  const loginGuards = useRef<Record<SourceRole, boolean>>({ official: false, commentary: false })
+  const authEpochs = useRef<Partial<Record<LoginPlatform, number>>>({})
+  const inFlightVerifyEpochs = useRef<Partial<Record<LoginPlatform, number>>>({})
+  const confirmedAuthState = useRef<Partial<Record<LoginPlatform, { epoch: number; signedIn: boolean }>>>({})
+  const unconfirmedVerifyPlatforms = useRef<Set<LoginPlatform>>(new Set())
+  const retryVerifyAfterFailure = useRef<Set<LoginPlatform>>(new Set())
+  const postBusyRetriedEpoch = useRef<Partial<Record<LoginPlatform, number>>>({})
+  const deferredVerifyPlatforms = useRef<Set<LoginPlatform>>(new Set())
+  const scheduleVerifyRef = useRef<((targets: readonly LoginPlatform[], invalidateFirst: boolean) => void) | null>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+  const notesRevision = useRef<Record<SourceRole, number>>({ official: 0, commentary: 0 })
   // What each side last asked for, so a login or retry can run it again as typed.
   const asked = useRef<Partial<Record<SourceRole, { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions }>>>({})
   const patch = useCallback((role: SourceRole, next: Partial<RoleLoad>) => {
     live.current = { ...live.current, [role]: { ...live.current[role], ...next } }
     setState(live.current)
   }, [])
+
+  useEffect(() => {
+    for (const role of SOURCE_ROLES) {
+      const current = live.current[role]
+      if (current.busy) continue
+      const media = snapshot.media[role]
+      const revision = session.sourceRevision(role)
+      const downgrade = current.qualityDowngrade
+      const revisionMoved = revision !== notesRevision.current[role]
+      const descriptorChanged = Boolean(
+        downgrade
+        && (
+          revision !== downgrade.sourceRevision
+          || (media.descriptor !== null && (
+            media.descriptor.url !== downgrade.sourceUrl
+            || media.descriptor.sourceQuality !== downgrade.sourceQuality
+          ))
+        ),
+      )
+      const unloadedAfterAttach = media.status === 'empty' && revisionMoved
+      if (unloadedAfterAttach) {
+        if (!current.problem) delete asked.current[role]
+        if (current.notes.length > 0 || downgrade || (!current.problem && current.login)) {
+          patch(role, {
+            notes: [],
+            qualityDowngrade: null,
+            ...(!current.problem ? { login: null, signedIn: false } : {}),
+          })
+        }
+        continue
+      }
+      if ((revisionMoved || descriptorChanged) && (current.notes.length > 0 || downgrade || (!current.problem && current.login))) {
+        patch(role, {
+          notes: [],
+          qualityDowngrade: null,
+          ...(!current.problem ? { login: null, signedIn: false } : {}),
+        })
+      }
+    }
+  }, [
+    patch,
+    session,
+    state.official.busy,
+    state.commentary.busy,
+    snapshot.media.official.status,
+    snapshot.media.official.descriptor?.sourceQuality,
+    snapshot.media.official.descriptor?.url,
+    snapshot.media.commentary.status,
+    snapshot.media.commentary.descriptor?.sourceQuality,
+    snapshot.media.commentary.descriptor?.url,
+  ])
 
   useEffect(() => {
     const next = { ...previous.current }
@@ -237,11 +316,12 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
   const loadDescriptor = useCallback(async (role: SourceRole, descriptor: MediaDescriptor) => {
     const request = {}
     loads.current[role] = request
-    patch(role, { busy: true, staleBuffer: session.snapshot.buffers[role], problem: null, notes: [], login: null })
+    patch(role, { busy: true, staleBuffer: session.snapshot.buffers[role], problem: null, notes: [], login: null, qualityDowngrade: null })
     try {
       onSourceAttaching?.(role)
       const loading = session.loadSource(role, descriptor)
       const generation = session.sourceRevision(role)
+      notesRevision.current[role] = generation
       await loading
       if (!await finishAttachment(role, generation, request) || generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
       return true
@@ -251,22 +331,97 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     } finally { if (loads.current[role] === request) patch(role, { busy: false, staleBuffer: null }) }
   }, [finishAttachment, onSourceAttaching, patch, session])
 
+  const syncDowngradeAuthForPlatform = useCallback((platform: LoginPlatform, signedIn: boolean, skipRole?: SourceRole) => {
+    const targetAuth = signedIn ? 'signed-in' : 'signed-out'
+    for (const r of SOURCE_ROLES) {
+      if (r === skipRole) continue
+      const currentLoad = live.current[r]
+      if (currentLoad.loggingIn) {
+        if (currentLoad.qualityDowngrade?.platform === platform || currentLoad.login === platform) {
+          deferredVerifyPlatforms.current.add(platform)
+        }
+        continue
+      }
+      const downgrade = currentLoad.qualityDowngrade
+      if (downgrade?.platform !== platform) continue
+      if (downgrade.authState !== targetAuth || (!signedIn && currentLoad.signedIn)) {
+        patch(r, {
+          ...(!signedIn ? { signedIn: false } : {}),
+          qualityDowngrade: { ...downgrade, authState: targetAuth },
+        })
+      }
+    }
+  }, [patch])
+
   /**
    * Offer a login for the load that asked. A step-down only needs one from someone not signed in;
    * a refusal may need a fresh login even when stored cookies are still there, except for hard
    * entitlement walls such as `members-only` where an already-signed-in account lacks membership.
    */
-  const offerLogin = useCallback(async (role: SourceRole, platform: LoginPlatform, generation: number, refused: boolean, onlyWhenSignedOut = false) => {
-    try {
-      const status = await apiClient.loginStatus()
-      if (generation !== session.sourceRevision(role)) return
-      const signedIn = status.ok && Boolean(status.value[platform]?.loggedIn)
+  const offerLogin = useCallback(async (
+    role: SourceRole,
+    platform: LoginPlatform,
+    generation: number,
+    refused: boolean,
+    onlyWhenSignedOut = false,
+    downgradeContext?: Pick<RoleQualityDowngrade, 'sourceUrl' | 'sourceQuality' | 'steppedDown'>,
+  ) => {
+    const updateDowngradeAuth = (authState: RoleQualityDowngrade['authState']): void => {
+      if (!downgradeContext) return
+      const existing = live.current[role].qualityDowngrade
+      if (!existing || existing.sourceRevision !== generation || existing.sourceUrl !== downgradeContext.sourceUrl) return
+      // Never overwrite an already-confirmed authState with `unknown` when a concurrent check already succeeded.
+      if (authState === 'unknown' && existing.authState !== 'unknown') return
+      if (existing.authState === authState) return
+      patch(role, { qualityDowngrade: { ...existing, authState } })
+    }
+    const applyConfirmed = (signedIn: boolean): void => {
+      updateDowngradeAuth(signedIn ? 'signed-in' : 'signed-out')
       if (signedIn && (!refused || onlyWhenSignedOut)) return
       patch(role, { login: platform, signedIn })
-    } catch {
-      if (refused && generation === session.sourceRevision(role)) patch(role, { login: platform, signedIn: false })
     }
-  }, [patch, session])
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const startAuthEpoch = authEpochs.current[platform] ?? 0
+      const confirmedBefore = confirmedAuthState.current[platform]
+      if (attempt > 0 && confirmedBefore && confirmedBefore.epoch === startAuthEpoch) {
+        applyConfirmed(confirmedBefore.signedIn)
+        return
+      }
+      try {
+        const status = await apiClient.loginStatus()
+        if (!mountedRef.current || generation !== session.sourceRevision(role)) return
+        if (startAuthEpoch !== (authEpochs.current[platform] ?? 0)) continue
+        if (!status.ok) {
+          const confirmedAfter = confirmedAuthState.current[platform]
+          if (confirmedAfter && confirmedAfter.epoch === startAuthEpoch) {
+            applyConfirmed(confirmedAfter.signedIn)
+            return
+          }
+          updateDowngradeAuth('unknown')
+          if (refused) patch(role, { login: platform, signedIn: false })
+          return
+        }
+        const signedIn = Boolean(status.value[platform]?.loggedIn)
+        confirmedAuthState.current[platform] = { epoch: startAuthEpoch, signedIn }
+        unconfirmedVerifyPlatforms.current.delete(platform)
+        retryVerifyAfterFailure.current.delete(platform)
+        applyConfirmed(signedIn)
+        syncDowngradeAuthForPlatform(platform, signedIn, role)
+        return
+      } catch {
+        if (!mountedRef.current || generation !== session.sourceRevision(role)) return
+        if (startAuthEpoch !== (authEpochs.current[platform] ?? 0)) continue
+        const confirmedAfter = confirmedAuthState.current[platform]
+        if (confirmedAfter && confirmedAfter.epoch === startAuthEpoch) {
+          applyConfirmed(confirmedAfter.signedIn)
+          return
+        }
+        updateDowngradeAuth('unknown')
+        if (refused) patch(role, { login: platform, signedIn: false })
+        return
+      }
+    }
+  }, [patch, session, syncDowngradeAuthForPlatform])
 
   const loadInput = useCallback(async (role: SourceRole, input: string, platform?: RoomPlatform, rawDirect?: DirectStreamOptions): Promise<boolean> => {
     const validatedDirect = validateDirectOptions(rawDirect)
@@ -295,7 +450,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
 
     const request = {}
     loads.current[role] = request
-    patch(role, { busy: true, staleBuffer: session.snapshot.buffers[role], problem: null, notes: [], login: null })
+    patch(role, { busy: true, staleBuffer: session.snapshot.buffers[role], problem: null, notes: [], login: null, qualityDowngrade: null })
     let generation = session.beginSourceChange(role)
     const platformOf = parsed.platform
     try {
@@ -357,19 +512,12 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         return false
       }
       const stream = result.value.stream
-      patch(role, { notes: stream.notes ?? [] })
+      const hasNotes = Boolean(stream.notes?.length)
+      const steppedDown = (stream.platform === 'douyu' && stream.quality !== undefined && stream.quality !== '0')
+        || (stream.platform === 'bilibili' && stream.quality !== undefined && Number(stream.quality) > 0 && Number(stream.quality) < 10000)
+        || (stream.platform === 'huya' && stream.quality !== undefined && stream.quality !== '0')
       const sharedDouyin = parsed.platform === 'douyin' && parseDouyinInput(parsed.url)?.kind !== 'room'
       const webRoom = sharedDouyin ? douyinDanmakuRoom({ input: parsed.url, danmakuRoom: stream.danmakuRoom })?.slice('douyin:'.length) : null
-      // Offer sign-in when an anonymous viewer receives a stepped-down quality, or on Twitch where top quality requires login.
-      if (stream.platform === 'twitch') {
-        void offerLogin(role, 'twitch', generation, false)
-      } else if (stream.platform === 'douyu' && stream.quality !== undefined && stream.quality !== '0') {
-        void offerLogin(role, 'douyu', generation, false)
-      } else if (stream.platform === 'bilibili' && stream.quality !== undefined && Number(stream.quality) > 0 && Number(stream.quality) < 10000) {
-        void offerLogin(role, 'bilibili', generation, false)
-      } else if (stream.platform === 'huya' && stream.quality !== undefined && stream.quality !== '0') {
-        void offerLogin(role, 'huya', generation, false)
-      }
       const descriptor: MediaDescriptor = {
         ...toDescriptor(
           { ...parsed, platform: stream.platform, kind: stream.kind, label: stream.label },
@@ -390,6 +538,28 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       onSourceAttaching?.(role)
       const loading = session.loadSource(role, descriptor)
       generation = session.sourceRevision(role)
+      notesRevision.current[role] = generation
+      const qualityDowngrade: RoleQualityDowngrade | null = canLogin(stream.platform) && (hasNotes || steppedDown)
+        ? {
+            platform: stream.platform,
+            sourceUrl: descriptor.url,
+            sourceQuality: descriptor.sourceQuality,
+            sourceRevision: generation,
+            authState: 'unknown',
+            steppedDown,
+          }
+        : null
+      patch(role, { notes: stream.notes ?? [], qualityDowngrade })
+      // Offer sign-in using the post-attach revision so `session.loadSource` bumping the revision never drops the offer.
+      if (stream.platform === 'twitch') {
+        void offerLogin(role, 'twitch', generation, false)
+      } else if (qualityDowngrade) {
+        void offerLogin(role, qualityDowngrade.platform, generation, false, false, {
+          sourceUrl: descriptor.url,
+          sourceQuality: descriptor.sourceQuality,
+          steppedDown,
+        })
+      }
       await loading
       // Removal and a newer source both invalidate any room that accompanied this load.
       if (!await finishAttachment(role, generation, request) || generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
@@ -413,7 +583,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     if (!live.current[role].busy) return
     delete loads.current[role]
     session.unloadSource(role)
-    patch(role, { busy: false, staleBuffer: null, problem: null, notes: [], login: null })
+    patch(role, { busy: false, staleBuffer: null, problem: null, notes: [], login: null, qualityDowngrade: null })
   }, [patch, session])
 
   const retry = useCallback(async (role: SourceRole): Promise<boolean> => {
@@ -439,25 +609,50 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     return false
   }, [cancelLoad, loadInput, session])
 
-  const login = useCallback(async (role: SourceRole) => {
-    const platform = live.current[role].login
-    const again = asked.current[role]
-    if (!platform || live.current[role].loggingIn) return
+  const login = useCallback(async (role: SourceRole, overridePlatform?: LoginPlatform) => {
+    const readSnapshot = () => (typeof session.flush === 'function' ? session.flush() : session.snapshot)
+    const platform = overridePlatform ?? live.current[role].login
+    const currentSnapshot = readSnapshot()
+    const existing = currentSnapshot.media[role].descriptor
+    const fallbackAgain: { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions } | undefined = existing?.input ? {
+      input: existing.input,
+      platform: existing.platform === 'douyu' || existing.platform === 'bilibili' || existing.platform === 'huya' || existing.platform === 'douyin'
+        ? existing.platform as RoomPlatform
+        : undefined,
+    } : undefined
+    const askedEntry = asked.current[role]
+    const again = askedEntry ?? fallbackAgain
+    if (!platform || live.current[role].loggingIn || loginGuards.current[role] || currentSnapshot.qualityBusy[role]) return
+    loginGuards.current[role] = true
     const generation = session.sourceRevision(role)
-    const stillCurrent = (): boolean => generation === session.sourceRevision(role) && asked.current[role] === again
-    patch(role, { loggingIn: true, problem: null })
+    const initialUrl = existing?.url
+    const initialQuality = existing?.sourceQuality
+    const stillCurrent = (): boolean => {
+      const latest = readSnapshot()
+      const currentDescriptor = latest.media[role].descriptor
+      return generation === session.sourceRevision(role)
+        && asked.current[role] === askedEntry
+        && !latest.qualityBusy[role]
+        && currentDescriptor?.url === initialUrl
+        && currentDescriptor?.sourceQuality === initialQuality
+    }
     try {
-      const result = await apiClient.login(platform)
-      if (!result.ok) {
-        if (stillCurrent()) patch(role, { problem: result.code === 'login-cancelled' ? null : { ...displayError(result), code: result.code, platform } })
+      patch(role, { loggingIn: true, problem: null })
+      try {
+        const result = await apiClient.login(platform)
+        if (!result.ok) {
+          if (stillCurrent()) patch(role, { problem: result.code === 'login-cancelled' ? null : { ...displayError(result), code: result.code, platform } })
+          return
+        }
+        void refreshLoginStatus()
+      } catch (error) {
+        if (stillCurrent()) patch(role, { problem: { ...displayError(error, '登录暂时失败，请重试'), code: 'login-failed', platform } })
         return
-      }
-      void refreshLoginStatus()
-    } catch (error) {
-      if (stillCurrent()) patch(role, { problem: { ...displayError(error, '登录暂时失败，请重试'), code: 'login-failed', platform } })
-      return
-    } finally { patch(role, { loggingIn: false }) }
-    if (again && stillCurrent()) await loadInput(role, again.input, again.platform, ...(again.direct ? [again.direct] : []))
+      } finally { patch(role, { loggingIn: false }) }
+      if (again && stillCurrent()) await loadInput(role, again.input, again.platform, ...(again.direct ? [again.direct] : []))
+    } finally {
+      loginGuards.current[role] = false
+    }
   }, [loadInput, patch, session])
 
   const updateToolAndRetry = useCallback(async (role: SourceRole) => {
@@ -502,6 +697,17 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     let active = true
     let queued = false
     let pendingPlatforms: Set<LoginPlatform> | 'all' | null = null
+    const enqueuePlatforms = (targets: readonly LoginPlatform[]): void => {
+      if (targets === ALL_LOGIN_PLATFORMS) pendingPlatforms = 'all'
+      else if (pendingPlatforms !== 'all') {
+        pendingPlatforms ??= new Set()
+        for (const platform of targets) pendingPlatforms.add(platform)
+      }
+      if (!queued) {
+        queued = true
+        queueMicrotask(() => { void flush() })
+      }
+    }
     const flush = async (): Promise<void> => {
       const scope = pendingPlatforms
       pendingPlatforms = null
@@ -509,36 +715,208 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       if (!active || !scope) return
       const candidates = SOURCE_ROLES.flatMap((role) => {
         const currentLoad = live.current[role]
-        const platform = currentLoad.login
-        if (!platform || currentLoad.busy || currentLoad.loggingIn) return []
+        const platform = currentLoad.login ?? currentLoad.qualityDowngrade?.platform ?? null
+        if (!platform) return []
         if (scope !== 'all' && !scope.has(platform)) return []
-        return [{ role, platform, generation: session.sourceRevision(role), again: asked.current[role] }]
+        if (currentLoad.loggingIn) {
+          deferredVerifyPlatforms.current.add(platform)
+          return []
+        }
+        const epoch = authEpochs.current[platform] ?? 0
+        inFlightVerifyEpochs.current[platform] = epoch
+        return [{
+          role,
+          platform,
+          generation: session.sourceRevision(role),
+          again: asked.current[role],
+          epoch,
+          startedBusy: currentLoad.busy,
+        }]
       })
       if (!candidates.length) return
       const status = await apiClient.loginStatus().catch(() => null)
-      if (!active || !status?.ok) return
-      for (const { role, platform, generation, again } of candidates) {
-        if (!status.value?.[platform]?.loggedIn) continue
-        if (generation !== session.sourceRevision(role) || asked.current[role] !== again) continue
+      for (const { platform, epoch } of candidates) {
+        if (inFlightVerifyEpochs.current[platform] === epoch) delete inFlightVerifyEpochs.current[platform]
+      }
+      if (!active) return
+      const applyCandidateAuth = (
+        role: SourceRole,
+        platform: LoginPlatform,
+        generation: number,
+        again: { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions } | undefined,
+        isSignedIn: boolean,
+      ): void => {
+        if (generation !== session.sourceRevision(role) || asked.current[role] !== again) return
         const currentLoad = live.current[role]
-        if (currentLoad.login !== platform || currentLoad.busy || currentLoad.loggingIn) continue
-        if (currentLoad.problem && again) void loadInput(role, again.input, again.platform, ...(again.direct ? [again.direct] : []))
-        else patch(role, { login: null, signedIn: true })
+        if (currentLoad.loggingIn) {
+          deferredVerifyPlatforms.current.add(platform)
+          return
+        }
+        if (isSignedIn) {
+          const nextDowngrade = currentLoad.qualityDowngrade?.platform === platform
+            ? { ...currentLoad.qualityDowngrade, authState: 'signed-in' as const }
+            : currentLoad.qualityDowngrade
+          if (currentLoad.login === platform) {
+            if (currentLoad.problem && again) {
+              if (currentLoad.busy) deferredVerifyPlatforms.current.add(platform)
+              else void loadInput(role, again.input, again.platform, ...(again.direct ? [again.direct] : []))
+            } else {
+              patch(role, { login: null, signedIn: true, qualityDowngrade: nextDowngrade })
+            }
+          } else if (nextDowngrade && currentLoad.qualityDowngrade?.authState !== 'signed-in') {
+            patch(role, { qualityDowngrade: nextDowngrade })
+          }
+          return
+        }
+        const nextDowngrade = currentLoad.qualityDowngrade?.platform === platform
+          ? { ...currentLoad.qualityDowngrade, authState: 'signed-out' as const }
+          : currentLoad.qualityDowngrade
+        if (
+          (nextDowngrade && currentLoad.qualityDowngrade?.authState !== 'signed-out')
+          || (currentLoad.signedIn && (currentLoad.login === platform || currentLoad.qualityDowngrade?.platform === platform))
+        ) {
+          patch(role, {
+            signedIn: false,
+            ...(nextDowngrade ? { qualityDowngrade: nextDowngrade } : {}),
+          })
+        }
+      }
+      if (!status?.ok) {
+        const immediateRetries: LoginPlatform[] = []
+        for (const { role, platform, generation, again, epoch, startedBusy } of candidates) {
+          if ((authEpochs.current[platform] ?? 0) !== epoch) continue
+          const confirmed = confirmedAuthState.current[platform]
+          if (confirmed && confirmed.epoch === epoch) {
+            applyCandidateAuth(role, platform, generation, again, confirmed.signedIn)
+            continue
+          }
+          const nowLoad = live.current[role]
+          if (nowLoad.busy || nowLoad.loggingIn) {
+            deferredVerifyPlatforms.current.add(platform)
+            continue
+          }
+          if (startedBusy && postBusyRetriedEpoch.current[platform] !== epoch) {
+            postBusyRetriedEpoch.current[platform] = epoch
+            immediateRetries.push(platform)
+          } else if (retryVerifyAfterFailure.current.has(platform)) {
+            retryVerifyAfterFailure.current.delete(platform)
+            immediateRetries.push(platform)
+          }
+        }
+        if (immediateRetries.length > 0) enqueuePlatforms(immediateRetries)
+        return
+      }
+      for (const { role, platform, generation, again, epoch } of candidates) {
+        if ((authEpochs.current[platform] ?? 0) !== epoch) continue
+        const isSignedIn = Boolean(status.value?.[platform]?.loggedIn)
+        confirmedAuthState.current[platform] = { epoch, signedIn: isSignedIn }
+        unconfirmedVerifyPlatforms.current.delete(platform)
+        retryVerifyAfterFailure.current.delete(platform)
+        applyCandidateAuth(role, platform, generation, again, isSignedIn)
       }
     }
-    return subscribeLoginStateChanged(({ platforms, action }) => {
-      if (action === 'logout') return
-      if (!platforms) pendingPlatforms = 'all'
-      else if (pendingPlatforms !== 'all') {
-        pendingPlatforms ??= new Set()
-        for (const platform of platforms) pendingPlatforms.add(platform)
+    const scheduleVerify = (targets: readonly LoginPlatform[], invalidateFirst: boolean): void => {
+      if (targets.length === 0) return
+      for (const platform of targets) {
+        authEpochs.current[platform] = (authEpochs.current[platform] ?? 0) + 1
+        unconfirmedVerifyPlatforms.current.add(platform)
       }
-      if (!queued) {
-        queued = true
-        queueMicrotask(() => { void flush() })
+      if (invalidateFirst) {
+        for (const role of SOURCE_ROLES) {
+          const currentLoad = live.current[role]
+          const downgrade = currentLoad.qualityDowngrade
+          if (!downgrade || !targets.includes(downgrade.platform)) continue
+          if (downgrade.authState !== 'unknown' || currentLoad.signedIn) {
+            patch(role, {
+              signedIn: false,
+              qualityDowngrade: { ...downgrade, authState: 'unknown' },
+            })
+          }
+        }
       }
+      enqueuePlatforms(targets)
+    }
+    scheduleVerifyRef.current = scheduleVerify
+    const releaseLogin = subscribeLoginStateChanged(({ platforms, action }) => {
+      const targets = platforms ? platforms.filter(canLogin) : ALL_LOGIN_PLATFORMS
+      scheduleVerify(targets, action === 'logout' || action === 'account')
     })
+    let activeEmbedded = false
+    let embeddedPlatform: LoginPlatform | null = null
+    const releaseEmbedded = apiClient.subscribeEmbeddedLogin((embedded) => {
+      const isLoginSession = Boolean(embedded && embedded.purpose === 'login')
+      if (isLoginSession && embedded && canLogin(embedded.platform)) embeddedPlatform = embedded.platform
+      if (activeEmbedded && !isLoginSession) {
+        const targets = embeddedPlatform ? [embeddedPlatform] : ALL_LOGIN_PLATFORMS
+        embeddedPlatform = null
+        scheduleVerify(targets, false)
+      }
+      activeEmbedded = isLoginSession
+    })
+    const releaseDouyu = apiClient.subscribeDouyuAccounts((douyuSnapshot) => {
+      const activeAccount = douyuSnapshot.activeAccountId
+        ? douyuSnapshot.accounts.find((account) => account.id === douyuSnapshot.activeAccountId)
+        : douyuSnapshot.accounts.find((account) => account.active)
+      scheduleVerify(['douyu'], !activeAccount?.login?.loggedIn)
+    })
+    return () => {
+      active = false
+      scheduleVerifyRef.current = null
+      releaseLogin()
+      releaseEmbedded()
+      releaseDouyu()
+    }
   }, [loadInput, patch, session])
+
+  const [sharedLoginStatus] = useRemembered<LoginStatus | null>('login-status', null)
+  const lastSharedLoginStatusRef = useRef<LoginStatus | null>(sharedLoginStatus)
+  useEffect(() => {
+    if (sharedLoginStatus === lastSharedLoginStatusRef.current) return
+    lastSharedLoginStatusRef.current = sharedLoginStatus
+    if (!sharedLoginStatus || unconfirmedVerifyPlatforms.current.size === 0) return
+    const activePlatforms = new Set<LoginPlatform>()
+    for (const role of SOURCE_ROLES) {
+      const currentLoad = live.current[role]
+      if (currentLoad.login) activePlatforms.add(currentLoad.login)
+      if (currentLoad.qualityDowngrade) activePlatforms.add(currentLoad.qualityDowngrade.platform)
+    }
+    const ready: LoginPlatform[] = []
+    for (const platform of [...unconfirmedVerifyPlatforms.current]) {
+      if (!activePlatforms.has(platform)) {
+        unconfirmedVerifyPlatforms.current.delete(platform)
+        continue
+      }
+      if (!Object.hasOwn(sharedLoginStatus, platform)) continue
+      const currentEpoch = authEpochs.current[platform] ?? 0
+      const confirmed = confirmedAuthState.current[platform]
+      if (confirmed && confirmed.epoch === currentEpoch) {
+        syncDowngradeAuthForPlatform(platform, confirmed.signedIn)
+        unconfirmedVerifyPlatforms.current.delete(platform)
+        continue
+      }
+      if (inFlightVerifyEpochs.current[platform] === currentEpoch) {
+        retryVerifyAfterFailure.current.add(platform)
+      } else {
+        ready.push(platform)
+      }
+    }
+    if (ready.length > 0) scheduleVerifyRef.current?.(ready, false)
+  }, [sharedLoginStatus, syncDowngradeAuthForPlatform])
+
+  useEffect(() => {
+    if (deferredVerifyPlatforms.current.size === 0) return
+    const ready: LoginPlatform[] = []
+    for (const role of SOURCE_ROLES) {
+      const currentLoad = live.current[role]
+      if (currentLoad.busy || currentLoad.loggingIn) continue
+      const platform = currentLoad.login ?? currentLoad.qualityDowngrade?.platform ?? null
+      if (platform && deferredVerifyPlatforms.current.has(platform)) {
+        deferredVerifyPlatforms.current.delete(platform)
+        ready.push(platform)
+      }
+    }
+    if (ready.length > 0) scheduleVerifyRef.current?.(ready, false)
+  }, [state.official.busy, state.official.loggingIn, state.commentary.busy, state.commentary.loggingIn])
 
   const clearProblem = useCallback((role: SourceRole) => patch(role, { problem: null }), [patch])
 
@@ -658,9 +1036,40 @@ export function deriveProblemActions(problem: RoleProblem | null, mediaError: Pi
  * domestic original quality), or standalone login retry when mounted directly.
  */
 export function LoginOffer({ role }: { role: SourceRole }): React.ReactNode {
+  const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
   const load = loader.state[role]
-  if (!load.login || load.busy || load.loggingIn) return null
+  if (load.busy || load.loggingIn || snapshot.qualityBusy[role]) return null
+  if (!load.login) {
+    // Only offer signed-in account check / re-login when auth was explicitly confirmed signed in and the source still matches.
+    const downgrade = load.qualityDowngrade
+    const media = snapshot.media[role]
+    if (
+      load.problem
+      || !downgrade
+      || downgrade.authState !== 'signed-in'
+      || load.notes.length === 0
+      || media.status === 'empty'
+      || media.descriptor?.url !== downgrade.sourceUrl
+      || media.descriptor?.sourceQuality !== downgrade.sourceQuality
+    ) {
+      return null
+    }
+    const platform = downgrade.platform
+    const name = spaced(LOGIN_LABEL[platform])
+    return (
+      <span className="slot-login">
+        {loader.openSettings && (
+          <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'accounts', account: platform })}>
+            检查账号
+          </button>
+        )}
+        <button type="button" className="btn-solid small" onClick={() => void loader.login(role, platform)}>
+          重新登录{name}
+        </button>
+      </span>
+    )
+  }
   const name = spaced(LOGIN_LABEL[load.login])
   const qualityHint = !load.problem
     ? load.login === 'twitch'
