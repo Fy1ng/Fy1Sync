@@ -865,6 +865,79 @@ body,
   border-radius: 4px;
 }
 
+.studio .pip[data-status-tone='warn'] .pip-swap {
+  border-color: color-mix(in srgb, var(--drift) 62%, transparent);
+}
+
+.studio .pip[data-status-tone='error'] .pip-swap {
+  border-color: color-mix(in srgb, var(--tally) 62%, transparent);
+}
+
+.studio .pip[data-status-tone='ready'] .pip-swap {
+  border-color: color-mix(in srgb, var(--lock) 68%, transparent);
+}
+
+.studio .pip-status-badge {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  max-width: calc(100% - 44px);
+  padding: 1px 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--smoke-deep);
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+.studio .pip-status-badge[data-offset='true'] {
+  top: 32px;
+}
+
+.studio .pip-status-badge[data-tone='warn'] {
+  color: var(--drift);
+  border: 1px solid color-mix(in srgb, var(--drift) 42%, transparent);
+}
+
+.studio .pip-status-badge[data-tone='error'] {
+  color: var(--tally);
+  border: 1px solid color-mix(in srgb, var(--tally) 45%, transparent);
+}
+
+.studio .pip-status-badge[data-tone='ready'] {
+  color: var(--lock);
+  border: 1px solid color-mix(in srgb, var(--lock) 45%, transparent);
+}
+
+.studio .quick-switch-banner {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--bar-clearance, 120px) + 12px);
+  z-index: 26;
+  max-width: min(560px, calc(100% - 32px));
+  border: 1px solid color-mix(in srgb, var(--lock) 40%, var(--line-2));
+  box-shadow: 0 8px 24px rgb(0 0 0 / 48%);
+  transform: translateX(-50%);
+  transition: bottom 220ms var(--ease);
+  animation: pop-in 180ms var(--ease);
+}
+
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .quick-switch-banner,
+.studio .streams-stage[data-split] .quick-switch-banner {
+  bottom: 20px;
+}
+
+.studio .quick-switch-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--lock);
+}
+
 .studio .commercial-banner {
   position: absolute;
   top: 60px;
@@ -4204,6 +4277,11 @@ body,
 
 .studio .settings-page > .group:first-child {
   border-top: 0;
+}
+
+.studio .shortcut-guide {
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .studio .shortcut-table {

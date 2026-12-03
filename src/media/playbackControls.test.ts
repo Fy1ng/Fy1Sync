@@ -75,6 +75,79 @@ describe('headless playback controls', () => {
     expect(await pending).toMatchObject({ ok: false, reason: 'cancelled' })
     expect(await controls.seekBy(5)).toMatchObject({ ok: false, reason: 'unavailable' })
   })
+  it('assigns currentTime for 0.05s and 0.10s fine seeks and supports explicit tolerance options', async () => {
+    const { video, controls } = fixture()
+    const assigned: number[] = []
+    let time = 120
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get: () => time,
+      set: (value: number) => {
+        assigned.push(value)
+        time = value
+        video.dispatchEvent(new Event('seeked'))
+      },
+    })
+
+    expect(await controls.seekBy(-0.05)).toMatchObject({ ok: true, target: expect.closeTo(119.95, 6), clamped: false, reason: null })
+    expect(await controls.seekBy(-0.1)).toMatchObject({ ok: true, target: expect.closeTo(119.85, 6), clamped: false, reason: null })
+    expect(assigned).toHaveLength(2)
+    expect(assigned[0]).toBeCloseTo(119.95, 6)
+    expect(assigned[1]).toBeCloseTo(119.85, 6)
+
+    // Sub-10ms and exact 0.01s IEEE-754 boundary no-ops resolve immediately without touching currentTime.
+    expect(await controls.seekTo(119.854)).toMatchObject({ ok: true, target: 119.854, reason: null })
+    expect(await controls.seekTo(119.86)).toMatchObject({ ok: true, target: 119.86, reason: null })
+    expect(assigned).toHaveLength(2)
+
+    // Explicit tolerance rejects a seek that snaps back to the starting frame instead of landing near target.
+    let seeking = false
+    Object.defineProperty(video, 'seeking', { configurable: true, get: () => seeking })
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get: () => time,
+      set: () => {
+        video.dispatchEvent(new Event('seeked'))
+      },
+    })
+    expect(await controls.seekTo(119.8, { toleranceSeconds: 0.01 })).toMatchObject({ ok: false, reason: 'timeout' })
+
+    // Interleaved A/B seek: a stale `seeked` arriving while `video.seeking === true` must NOT
+    // prematurely settle Seek B even if `video.currentTime` already holds B's target value.
+    let manualTime = 120
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get: () => manualTime,
+      set: (value: number) => {
+        manualTime = value
+        seeking = true
+      },
+    })
+    const pendingA = controls.seekTo(115)
+    const pendingB = controls.seekTo(110)
+    expect(await pendingA).toMatchObject({ ok: false, reason: 'cancelled' })
+    let bDone = false
+    void pendingB.then(() => { bDone = true })
+    video.dispatchEvent(new Event('seeked'))
+    await Promise.resolve()
+    expect(bDone).toBe(false)
+    seeking = false
+    video.dispatchEvent(new Event('seeked'))
+    expect(await pendingB).toMatchObject({ ok: true, target: 110, reason: null })
+
+    // Even when starting while video.seeking === true, a fine 0.05s seek landing back at origin must fail.
+    seeking = true
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get: () => manualTime,
+      set: () => {
+        seeking = false
+        video.dispatchEvent(new Event('seeked'))
+      },
+    })
+    expect(await controls.seekBy(-0.05)).toMatchObject({ ok: false, reason: 'timeout' })
+    controls.dispose()
+  })
   it('reports native PiP capability and transient activation errors accurately', async () => {
     const { video, controls } = fixture()
     expect(await controls.toggleNativePip()).toMatchObject({ ok: false, reason: 'unsupported' })

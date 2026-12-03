@@ -481,25 +481,27 @@ describe('the studio', () => {
     expect(apply.mock.calls.at(-1)![0]).toBeGreaterThan(apply.mock.calls[0]![0] as number)
   })
 
-  it('seeks the main screen on ←/→, nudges the alignment on , and ., and respects the shortcuts toggle', async () => {
+  it('seeks both streams together on ←/→, nudges the alignment on , and ., and respects the shortcuts toggle', async () => {
     const session = makeSession()
     for (const role of ['official', 'commentary'] as const) {
       await session.loadSource(role, { kind: 'test', url: `/test-sources/${role}.mp4`, input: role, label: role, loop: true, viaProxy: false, platform: 'test' })
     }
     session.flush()
-    const seek = vi.spyOn(session, 'seekPlayback').mockResolvedValue(true)
+    const seek = vi.spyOn(session, 'seekLinkedPlayback').mockResolvedValue(true)
+    const singleSeek = vi.spyOn(session, 'seekPlayback')
     const apply = vi.spyOn(session, 'applyOffset')
     renderStudio(session)
     await flush()
 
     fireEvent.keyDown(window, { code: 'ArrowLeft' })
-    expect(seek.mock.calls).toEqual([['official', -5]])
+    expect(seek.mock.calls).toEqual([[-5]])
     fireEvent.keyDown(window, { code: 'ArrowRight', shiftKey: true })
-    expect(seek).toHaveBeenLastCalledWith('official', 30)
+    expect(seek).toHaveBeenLastCalledWith(30)
     await act(async () => session.swapRoles())
     fireEvent.keyDown(window, { code: 'ArrowLeft' })
-    expect(seek).toHaveBeenLastCalledWith('commentary', -5)
+    expect(seek).toHaveBeenLastCalledWith(-5)
     expect(seek).toHaveBeenCalledTimes(3)
+    expect(singleSeek).not.toHaveBeenCalled()
     expect(apply).not.toHaveBeenCalled()
 
     // , is 回退画面: the picture is held back, a positive offset.
@@ -531,7 +533,7 @@ describe('the studio', () => {
     expect(seek).toHaveBeenCalledTimes(3)
     expect(apply).toHaveBeenCalledTimes(4)
     fireEvent.keyDown(window, { code: 'KeyJ', shiftKey: true })
-    expect(seek).toHaveBeenLastCalledWith('commentary', -30)
+    expect(seek).toHaveBeenLastCalledWith(-30)
     const beforeFine = Number(apply.mock.calls.at(-1)![0])
     fireEvent.keyDown(window, { code: 'KeyK', shiftKey: true })
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(5))
@@ -543,6 +545,93 @@ describe('the studio', () => {
     fireEvent.keyDown(window, { code: 'KeyK', shiftKey: true })
     expect(seek).toHaveBeenCalledTimes(4)
     expect(apply).toHaveBeenCalledTimes(5)
+  })
+
+  it('keeps paired streams aligned and autoSync authorized when pressing ←/→, and reloads the active main stream on KeyR with guards', async () => {
+    const session = makeSession()
+    await session.loadSource('official', {
+      kind: 'progressive', url: 'https://example.test/official.mp4', input: 'https://live.bilibili.com/1001',
+      label: '哔哩哔哩 1001', loop: false, viaProxy: false, platform: 'bilibili', sourceRoom: '1001',
+    })
+    await session.loadSource('commentary', {
+      kind: 'progressive', url: 'https://example.test/commentary.mp4', input: '6979222',
+      label: '斗鱼 6979222', loop: false, viaProxy: false, platform: 'douyu', sourceRoom: '6979222',
+    })
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 100, currentTime: 97 })
+    session.setAutoSyncEnabled(true)
+    await session.applyOffset(10, { fromAuto: true })
+    session.flush()
+
+    const resolveSpy = vi.spyOn(apiClient, 'resolve').mockResolvedValue({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          kind: 'progressive',
+          url: 'https://example.test/reloaded.mp4',
+          label: '哔哩哔哩 1001',
+          platform: 'bilibili',
+          channel: '1001',
+          requiresProxy: false,
+          sourceRoom: '1001',
+        },
+      },
+    })
+
+    renderStudio(session)
+    await flush()
+
+    // Pressing ← moves BOTH streams together (-5 s), preserving offset = 10 s and autoSync authorization.
+    await act(async () => {
+      fireEvent.keyDown(window, { code: 'ArrowLeft' })
+      await flush()
+    })
+    await waitFor(() => expect(official.currentTime).toBeCloseTo(182, 2))
+    expect(commentary.currentTime).toBeCloseTo(92, 2)
+    expect(session.flush().offsetSeconds).toBeCloseTo(10, 2)
+    expect(session.flush().autoSync.authorized).toBe(true)
+
+    // KeyR is blocked by input focus, IME composition, modifier chords, and repeat events.
+    render(<input aria-label="刷新守卫输入" />)
+    const input = screen.getByRole('textbox', { name: '刷新守卫输入' })
+    input.focus()
+    fireEvent.keyDown(input, { code: 'KeyR' })
+    input.blur()
+    const composing = new KeyboardEvent('keydown', { code: 'KeyR', isComposing: true, bubbles: true, cancelable: true })
+    window.dispatchEvent(composing)
+    fireEvent.keyDown(window, { code: 'KeyR', ctrlKey: true })
+    fireEvent.keyDown(window, { code: 'KeyR', shiftKey: true })
+    fireEvent.keyDown(window, { code: 'KeyR', repeat: true })
+    await flush()
+    expect(resolveSpy).not.toHaveBeenCalled()
+
+    // A clean KeyR press reloads the current mainRole ('official') once without starting any polling loop.
+    await act(async () => {
+      fireEvent.keyDown(window, { code: 'KeyR' })
+      await flush()
+    })
+    await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
+    expect(resolveSpy).toHaveBeenLastCalledWith('https://live.bilibili.com/1001', 'bilibili', 'official', undefined, true)
+
+    // Swapping mainRole to commentary and rebinding reloadMain immediately reloads commentary via the new key.
+    await act(async () => {
+      session.swapRoles()
+      session.updateSettings({ shortcuts: { reloadMain: ['KeyU'] } })
+      await flush()
+    })
+    fireEvent.keyDown(window, { code: 'KeyR' })
+    await flush()
+    expect(resolveSpy).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      fireEvent.keyDown(window, { code: 'KeyU' })
+      await flush()
+    })
+    await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2))
+    expect(resolveSpy).toHaveBeenLastCalledWith('6979222', 'douyu', 'commentary', undefined, true)
   })
 
   it('consumes a recorded key before player dispatch and immediately uses the new binding and tooltip', async () => {
@@ -919,7 +1008,7 @@ describe('the studio', () => {
       primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
     }
     session.flush()
-    const seek = vi.spyOn(session, 'seekPlayback').mockResolvedValue(true)
+    const seek = vi.spyOn(session, 'seekLinkedPlayback').mockResolvedValue(true)
     renderStudio(session)
     await flush()
 
@@ -932,9 +1021,9 @@ describe('the studio', () => {
     expect(session.settings.muted).toEqual({ official: true, commentary: false })
     expect(session.settings.audioRole).toBe('commentary')
 
-    // Legitimate Shift+ArrowRight (30 s seek) still works.
+    // Legitimate Shift+ArrowRight (30 s linked seek) still works.
     await act(async () => { fireEvent.keyDown(window, { code: 'ArrowRight', shiftKey: true }) })
-    expect(seek).toHaveBeenLastCalledWith('official', 30)
+    expect(seek).toHaveBeenLastCalledWith(30)
 
     // Even if an audio shortcut is rebound to Space, pressing Space on a focused button keeps native activation.
     await act(async () => session.updateSettings({ shortcuts: { toggleOfficialMute: ['Space'] } }))

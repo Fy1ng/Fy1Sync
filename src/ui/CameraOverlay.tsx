@@ -32,6 +32,18 @@ import { useCameraUpscale, type CameraUpscaleState } from './useCameraUpscale'
 
 const CAMERA_WIDTH_BOUNDS = { min: 0.08, max: 0.6 } as const
 
+function hasOpenModalOrPopover(): boolean {
+  if (typeof document === 'undefined') return false
+  if (document.querySelector('dialog[open], [aria-modal="true"], [role="alertdialog"], [data-popover-open="true"]')) {
+    return true
+  }
+  try {
+    return document.querySelector('[role="dialog"]:popover-open') !== null
+  } catch {
+    return false
+  }
+}
+
 interface Props {
   config: CameraConfig
   onWindow: (window: CameraWindow) => void
@@ -40,9 +52,25 @@ interface Props {
   fitStage?: boolean
   safeInsets?: StageInsets
   onUpscaleState?: (state: CameraUpscaleState) => void
+  /** Clicking without dragging (>= 4px threshold) or pressing Enter/Space swaps commentary to main. */
+  onQuickSwitch?: (keyCode?: string) => void
+  /** Compact status/action pill displayed over the camera crop. */
+  quickSwitchHint?: string | null
+  /** Highlight the overlay when the official stream is buffering, stalled, reconnecting or errored. */
+  quickSwitchAlert?: boolean
 }
 
-export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, safeInsets, onUpscaleState }: Props): React.ReactNode {
+export function CameraOverlay({
+  config,
+  onWindow,
+  stageRef,
+  fitStage = false,
+  safeInsets,
+  onUpscaleState,
+  onQuickSwitch,
+  quickSwitchHint = null,
+  quickSwitchAlert = false,
+}: Props): React.ReactNode {
   const session = useSession()
   const { settings } = useSessionSnapshot()
   const belowDanmaku = settings.danmaku.danmakuOverCamera
@@ -52,12 +80,17 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
   const box = useRef<HTMLDivElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const handlesRef = useRef<HTMLDivElement | null>(null)
+  const suppressClick = useRef(false)
+  const suppressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingDanmaku = useRef<{ pointerId: number; x: number; y: number; origin: CameraWindow } | null>(null)
   const drag = useRef<{
     mode: 'move' | ResizeHandle
     pointerId: number
     x: number
     y: number
     origin: CameraWindow
+    /** True once a resize starts or a move crosses `DRAG_THRESHOLD_PX`. */
+    started: boolean
     /** Where the window would land now; committed on release. */
     next: CameraWindow | null
     frame: number | null
@@ -70,6 +103,7 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
 
   useEffect(() => () => {
     if (drag.current?.frame != null) cancelAnimationFrame(drag.current.frame)
+    if (suppressTimer.current !== null) clearTimeout(suppressTimer.current)
     drag.current = null
     clearStageDragging()
   }, [clearStageDragging])
@@ -128,11 +162,24 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
     if (handlesRef.current) handlesRef.current.style.transform = value
   }
 
+  const markDragging = useCallback((): void => {
+    stageRef.current?.setAttribute('data-window-dragging', 'true')
+    box.current?.setAttribute('data-dragging', 'true')
+    window.dispatchEvent(new Event(RELEASE_DANMAKU_HOVER_EVENT))
+  }, [stageRef])
+
   const stepGesture = useCallback((clientX: number, clientY: number): void => {
     const state = drag.current
     if (!state || stage.width <= 0 || stage.height <= 0) return
     const dxPx = clientX - state.x
     const dyPx = clientY - state.y
+    if (!state.started) {
+      if (Math.hypot(dxPx, dyPx) < DRAG_THRESHOLD_PX) return
+      state.started = true
+      suppressClick.current = true
+      try { bodyRef.current?.setPointerCapture?.(state.pointerId) } catch { /* Window listeners stay active. */ }
+      markDragging()
+    }
     const next = state.mode === 'move'
       ? clampWindow({ ...state.origin, x: state.origin.x + dxPx / stage.width, y: state.origin.y + dyPx / stage.height }, stage, screenAspect, safeInsets)
       : clampWindow(resizeAspectWindow(state.origin, state.mode, dxPx, dyPx, stage, screenAspect, CAMERA_WIDTH_BOUNDS, safeInsets), stage, screenAspect, safeInsets)
@@ -145,33 +192,44 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
       state.frame = null
       if (drag.current === state && state.next) setDraft(state.next)
     })
-  }, [safeInsets, screenAspect, stage])
+  }, [markDragging, safeInsets, screenAspect, stage])
 
-  const end = useCallback((): void => {
+  const end = useCallback((pointerId: number, cancelled = false, releasePoint?: { x: number; y: number }): void => {
     const state = drag.current
-    if (!state) return
+    if (!state || state.pointerId !== pointerId) return
+    if (!cancelled && !state.started && releasePoint && Math.hypot(releasePoint.x - state.x, releasePoint.y - state.y) >= DRAG_THRESHOLD_PX) {
+      stepGesture(releasePoint.x, releasePoint.y)
+    }
     drag.current = null
     if (state.frame !== null) cancelAnimationFrame(state.frame)
     // Left and top take over from the transform before the next paint, so nothing jumps.
     applyTranslate(0, 0)
     clearStageDragging()
     setDraft(null)
-    if (state.next) onWindow(state.next)
-  }, [clearStageDragging, onWindow])
-
-  const markDragging = useCallback((): void => {
-    stageRef.current?.setAttribute('data-window-dragging', 'true')
-    box.current?.setAttribute('data-dragging', 'true')
-    window.dispatchEvent(new Event(RELEASE_DANMAKU_HOVER_EVENT))
-  }, [stageRef])
+    if (state.started || cancelled) {
+      suppressClick.current = true
+      if (suppressTimer.current !== null) clearTimeout(suppressTimer.current)
+      suppressTimer.current = setTimeout(() => {
+        suppressClick.current = false
+        suppressTimer.current = null
+      }, 0)
+    }
+    if (state.started && state.next) onWindow(state.next)
+  }, [clearStageDragging, onWindow, stepGesture])
 
   const begin = (gestureMode: 'move' | ResizeHandle) => (event: React.PointerEvent<HTMLElement>): void => {
-    if (event.button !== 0) return
-    event.preventDefault()
+    if (event.button !== 0 || drag.current) return
+    pendingDanmaku.current = null
     event.stopPropagation()
-    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* Synthetic pointer in tests. */ }
-    markDragging()
-    drag.current = { mode: gestureMode, pointerId: event.pointerId, x: event.clientX, y: event.clientY, origin: win, next: null, frame: null }
+    if (gestureMode !== 'move') {
+      event.preventDefault()
+      suppressClick.current = true
+      try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* Synthetic pointer in tests. */ }
+      markDragging()
+      drag.current = { mode: gestureMode, pointerId: event.pointerId, x: event.clientX, y: event.clientY, origin: win, started: true, next: null, frame: null }
+      return
+    }
+    drag.current = { mode: 'move', pointerId: event.pointerId, x: event.clientX, y: event.clientY, origin: win, started: false, next: null, frame: null }
   }
 
   const move = (event: React.PointerEvent<HTMLElement>): void => {
@@ -185,8 +243,6 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
   useEffect(() => {
     const stageNode = stageRef.current
     if (!stageNode || !config.enabled || stage.width <= 0) return
-
-    let pending: { pointerId: number; x: number; y: number; origin: CameraWindow } | null = null
 
     const insideCamera = (clientX: number, clientY: number): boolean => {
       const rect = box.current?.getBoundingClientRect()
@@ -212,13 +268,18 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
     }
 
     const onWindowMove = (event: PointerEvent): void => {
+      const pending = pendingDanmaku.current
       if (pending && event.pointerId === pending.pointerId) {
+        if (drag.current) {
+          pendingDanmaku.current = null
+          return
+        }
         if (Math.hypot(event.clientX - pending.x, event.clientY - pending.y) < DRAG_THRESHOLD_PX) return
-        const started = pending
-        pending = null
+        pendingDanmaku.current = null
+        suppressClick.current = true
         markDragging()
         try { bodyRef.current?.setPointerCapture?.(event.pointerId) } catch { /* Fallback window listeners stay active. */ }
-        drag.current = { mode: 'move', pointerId: event.pointerId, x: started.x, y: started.y, origin: started.origin, next: null, frame: null }
+        drag.current = { mode: 'move', pointerId: event.pointerId, x: pending.x, y: pending.y, origin: pending.origin, started: true, next: null, frame: null }
         stepGesture(event.clientX, event.clientY)
         return
       }
@@ -228,20 +289,21 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
     }
 
     const onWindowEnd = (event: PointerEvent): void => {
-      if (pending && event.pointerId === pending.pointerId) {
-        pending = null
+      if (pendingDanmaku.current && event.pointerId === pendingDanmaku.current.pointerId) {
+        pendingDanmaku.current = null
       }
       if (drag.current && drag.current.pointerId === event.pointerId) {
-        end()
+        const cancelled = event.type === 'pointercancel'
+        end(event.pointerId, cancelled, cancelled ? undefined : { x: event.clientX, y: event.clientY })
       }
     }
 
     const onStagePointerDown = (event: PointerEvent): void => {
-      if (!belowDanmaku || event.button !== 0 || drag.current) return
+      if (!belowDanmaku || event.button !== 0 || drag.current || pendingDanmaku.current) return
       const target = event.target
       if (!(target instanceof Element) || !target.closest('.danmaku-item') || target.closest('.dm-menu')) return
       if (!insideCamera(event.clientX, event.clientY)) return
-      pending = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, origin: latestWin.current }
+      pendingDanmaku.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, origin: latestWin.current }
     }
 
     stageNode.addEventListener('pointermove', syncPointerInside)
@@ -251,7 +313,7 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
     window.addEventListener('pointerup', onWindowEnd)
     window.addEventListener('pointercancel', onWindowEnd)
     return () => {
-      pending = null
+      pendingDanmaku.current = null
       clearPointerInside()
       stageNode.removeEventListener('pointermove', syncPointerInside)
       stageNode.removeEventListener('pointerleave', clearPointerInside)
@@ -263,6 +325,19 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
   }, [belowDanmaku, config.enabled, end, markDragging, stage.width, stageRef, stepGesture])
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (
+      onQuickSwitch
+      && !event.repeat
+      && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey
+      && (event.key === 'Enter' || event.key === ' ' || event.code === 'Space')
+    ) {
+      if (hasOpenModalOrPopover()) return
+      event.preventDefault()
+      event.stopPropagation()
+      onQuickSwitch(event.code || (event.key === ' ' ? 'Space' : event.key))
+      return
+    }
     if (event.key === '+' || event.key === '=' || event.key === '-' || event.key === '_') {
       const grow = event.key === '+' || event.key === '='
       const step = event.shiftKey ? 0.04 : 0.015
@@ -292,16 +367,23 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
 
   if (!config.enabled || stage.width <= 0) return null
   const innerRadius = Math.max(0, win.radius - win.border)
+  const bodyTitle = quickSwitchHint
+    ? (quickSwitchAlert ? quickSwitchHint : `${quickSwitchHint}，拖动可移动`)
+    : onQuickSwitch ? '点击切到解说主画面，拖动可移动' : undefined
   return (
     <div
       ref={box}
       className="camera-overlay"
       data-below-danmaku={belowDanmaku || undefined}
+      data-swappable={onQuickSwitch ? 'true' : undefined}
+      data-switch-alert={quickSwitchAlert ? 'true' : undefined}
       data-upscale-mode={mode}
       data-upscale-tier={tier}
       data-upscale-reason={reason}
       role="group"
-      aria-label="主播摄像头小窗，拖动移动，四边或四角缩放，方向键微调"
+      aria-label={onQuickSwitch
+        ? '主播摄像头小窗，点击切到解说主画面，拖动移动，四边或四角缩放，方向键微调'
+        : '主播摄像头小窗，拖动移动，四边或四角缩放，方向键微调'}
       tabIndex={0}
       style={{
         left: `${win.x * stage.width}px`,
@@ -314,19 +396,35 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
       <div
         ref={bodyRef}
         className="camera-body"
+        title={bodyTitle}
         style={{
           borderRadius: `${win.radius}px`,
           borderWidth: `${win.border}px`,
         }}
         onPointerDown={begin('move')}
         onPointerMove={move}
-        onPointerUp={end}
-        onPointerCancel={end}
-        onLostPointerCapture={end}
+        onPointerUp={(event) => end(event.pointerId, false, { x: event.clientX, y: event.clientY })}
+        onPointerCancel={(event) => end(event.pointerId, true)}
+        onLostPointerCapture={(event) => end(event.pointerId, true)}
+        onClick={(event) => {
+          if (suppressClick.current) {
+            suppressClick.current = false
+            event.preventDefault()
+            return
+          }
+          if (!onQuickSwitch) return
+          event.stopPropagation()
+          onQuickSwitch()
+        }}
       >
         <canvas ref={canvas} className="camera-canvas" style={{ visibility: mode === 'webgpu' ? 'hidden' : undefined, borderRadius: `${innerRadius}px` }} />
         {upscale.active && <canvas key={upscale.canvasKey} ref={upscale.canvas} className="camera-canvas camera-canvas-gpu"
           style={{ visibility: mode === 'webgpu' ? undefined : 'hidden', borderRadius: `${innerRadius}px` }} />}
+        {quickSwitchHint && (
+          <span className="camera-switch-badge" data-alert={quickSwitchAlert ? 'true' : undefined}>
+            {quickSwitchHint}
+          </span>
+        )}
       </div>
       <div ref={handlesRef} className="camera-handles" aria-hidden="true">
         {RESIZE_HANDLES.map((handle) => (
@@ -336,9 +434,9 @@ export function CameraOverlay({ config, onWindow, stageRef, fitStage = false, sa
             data-handle={handle}
             onPointerDown={begin(handle)}
             onPointerMove={move}
-            onPointerUp={end}
-            onPointerCancel={end}
-            onLostPointerCapture={end}
+            onPointerUp={(event) => end(event.pointerId, false, { x: event.clientX, y: event.clientY })}
+            onPointerCancel={(event) => end(event.pointerId, true)}
+            onLostPointerCapture={(event) => end(event.pointerId, true)}
           />
         ))}
       </div>

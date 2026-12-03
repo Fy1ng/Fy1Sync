@@ -32,11 +32,11 @@ function fakeStorage(initial?: string): SettingsStorage & { value: string | null
 }
 
 describe('mergeSettings', () => {
-  it('uses all of the default player shortcuts including audio controls', () => {
+  it('uses all of the default player shortcuts including audio controls and reload', () => {
     expect(loadSettings(fakeStorage()).shortcuts).toEqual({
       togglePlayback: ['Space'], seekBack: ['ArrowLeft'], seekForward: ['ArrowRight'],
       nudgeBack: ['Comma', 'BracketLeft'], nudgeForward: ['Period', 'BracketRight'],
-      autoAlign: ['KeyA'],
+      autoAlign: ['KeyA'], reloadMain: ['KeyR'],
       toggleOfficialMute: ['Digit1'], toggleCommentaryMute: ['Digit2'], switchAudioSource: ['KeyS'],
       toggleDanmaku: ['KeyD'], toggleSidebar: ['KeyC'], toggleFullscreen: ['KeyF'],
     })
@@ -50,10 +50,13 @@ describe('mergeSettings', () => {
     }
     expect(mergeSettings({ shortcuts: legacy }).shortcuts).toEqual({
       ...legacy,
+      reloadMain: ['KeyR'],
       toggleOfficialMute: [],
       toggleCommentaryMute: ['Digit2'],
       switchAudioSource: [],
     })
+    const legacyUsingR = { ...legacy, toggleDanmaku: ['KeyR'] }
+    expect(mergeSettings({ shortcuts: legacyUsingR }).shortcuts.reloadMain).toEqual([])
     const unmodifiedLegacy = { ...legacy, toggleDanmaku: ['KeyD'], toggleFullscreen: ['KeyF'] }
     expect(mergeSettings({ shortcuts: unmodifiedLegacy }).shortcuts).toEqual(DEFAULT_SETTINGS.shortcuts)
   })

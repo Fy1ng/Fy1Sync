@@ -1,10 +1,11 @@
 export const SHORTCUT_LABELS = {
   togglePlayback: '播放／暂停',
-  seekBack: '主画面后退',
-  seekForward: '主画面前进',
+  seekBack: '同步后退',
+  seekForward: '同步前进',
   nudgeBack: '回退画面',
   nudgeForward: '回退解说',
   autoAlign: '自动对齐',
+  reloadMain: '刷新当前片源',
   toggleOfficialMute: '开关画面声音',
   toggleCommentaryMute: '开关解说声音',
   switchAudioSource: '切换画面／解说声音',
@@ -15,6 +16,14 @@ export const SHORTCUT_LABELS = {
 
 export type ShortcutAction = keyof typeof SHORTCUT_LABELS
 export type ShortcutBindings = Readonly<Record<ShortcutAction, readonly string[]>>
+
+export const SHORTCUT_HINTS: Readonly<Partial<Record<ShortcutAction, string>>> = {
+  seekBack: '双路配对时保持相对同步一起回看；单路时移动当前画面',
+  seekForward: '双路配对时保持相对同步一起前进；单路时移动当前画面',
+  nudgeBack: '仅延后官方画面，微调两路相对快慢',
+  nudgeForward: '仅延后解说画面，微调两路相对快慢',
+  reloadMain: '重新载入当前主画面直播流',
+}
 
 export const SHORTCUT_ACTIONS = Object.keys(SHORTCUT_LABELS) as ShortcutAction[]
 export const MAX_SHORTCUT_KEYS = 2
@@ -27,6 +36,7 @@ export const DEFAULT_SHORTCUTS: ShortcutBindings = {
   nudgeBack: ['Comma', 'BracketLeft'],
   nudgeForward: ['Period', 'BracketRight'],
   autoAlign: ['KeyA'],
+  reloadMain: ['KeyR'],
   toggleOfficialMute: ['Digit1'],
   toggleCommentaryMute: ['Digit2'],
   switchAudioSource: ['KeyS'],

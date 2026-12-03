@@ -30,6 +30,12 @@ export const PREVIEW_WIDTH_BOUNDS = { min: 0.12, max: 0.6 } as const
 
 export type PreviewStorage = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>
 
+export interface PreviewStatusBadge {
+  text: string
+  tone: 'warn' | 'error' | 'ready'
+  title?: string
+}
+
 function defaultStorage(): PreviewStorage | null {
   try {
     return typeof window === 'undefined' ? null : window.localStorage
@@ -81,6 +87,7 @@ export function PreviewPip({
   safeInsets,
   resetToken = 0,
   commercialBreak = false,
+  statusBadge = null,
   onSwap,
   onHide,
   onPlacedChange,
@@ -92,6 +99,7 @@ export function PreviewPip({
   safeInsets?: StageInsets
   resetToken?: number
   commercialBreak?: boolean
+  statusBadge?: PreviewStatusBadge | null
   onSwap: () => void
   onHide: () => void
   onPlacedChange?: (placed: boolean) => void
@@ -346,6 +354,7 @@ export function PreviewPip({
       className="pip"
       data-role={role}
       data-placed={placed ? 'true' : undefined}
+      data-status-tone={statusBadge?.tone}
       style={placed}
       onKeyDown={onKeyDown}
     >
@@ -364,11 +373,21 @@ export function PreviewPip({
           onSwap()
         }}
         aria-label={`将${ROLE_LABEL[role]}切换为主画面`}
-        title="切换为主画面"
+        title={statusBadge?.title ?? statusBadge?.text ?? '切换为主画面'}
       >
         <span className="pip-mount" ref={mountRef} />
         {commercialBreak && (
           <span className="pip-ad-badge" title={TWITCH_COMMERCIAL_BREAK_NOTICE}>{TWITCH_COMMERCIAL_BREAK_BADGE}</span>
+        )}
+        {statusBadge && (
+          <span
+            className="pip-status-badge"
+            data-tone={statusBadge.tone}
+            data-offset={commercialBreak || undefined}
+            title={statusBadge.title ?? statusBadge.text}
+          >
+            {statusBadge.text}
+          </span>
         )}
         <span className="pip-label">{ROLE_LABEL[role]}</span>
       </button>

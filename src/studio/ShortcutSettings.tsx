@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import {
   DEFAULT_SHORTCUTS, isShortcutCode, MAX_SHORTCUT_KEYS, SEEK_SHORTCUT_STEPS, SHORTCUT_ACTIONS,
-  SHORTCUT_LABELS, shortcutActionFor, shortcutKeyLabel, type ShortcutAction,
+  SHORTCUT_HINTS, SHORTCUT_LABELS, shortcutActionFor, shortcutKeyLabel, type ShortcutAction,
 } from '../app/shortcuts'
 import { Icon, Switch } from './kit'
 
@@ -74,16 +74,20 @@ export function ShortcutSettings(): React.ReactNode {
     </div>
     <Switch label="启用快捷键" checked={settings.shortcutsEnabled}
       onChange={(shortcutsEnabled) => { setEdit(null); session.updateSettings({ shortcutsEnabled }) }} />
+    <p className="muted shortcut-guide">
+      同步后退／前进会保持两路相对同步一起回看或前进；回退画面／解说用于微调两路偏移；刷新当前片源可重载当前主画面。
+    </p>
     <table className="shortcut-table">
       <thead><tr><th scope="col">动作</th><th scope="col">按键</th><th scope="col">步长</th></tr></thead>
       <tbody>{SHORTCUT_ACTIONS.map(action => {
         const label = SHORTCUT_LABELS[action]
+        const hint = SHORTCUT_HINTS[action]
         const codes = shortcuts[action]
         const active = edit?.action === action ? edit : null
         const steps = action === 'seekBack' || action === 'seekForward' ? SEEK_SHORTCUT_STEPS
           : action === 'nudgeBack' || action === 'nudgeForward' ? { normal: settings.largeStepSeconds, shift: settings.smallStepSeconds } : null
         return <tr key={action}>
-          <th scope="row">{label}</th>
+          <th scope="row" title={hint}>{label}</th>
           <td>
             <div className="shortcut-keys">
               {Array.from({ length: Math.min(codes.length + 1, MAX_SHORTCUT_KEYS) }, (_, index) => {
