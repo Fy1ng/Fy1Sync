@@ -21,6 +21,8 @@ const PREFETCH_MAX_SEGMENT_BYTES = 16 * 1_048_576
 const PREFETCH_MAX_TOTAL_BYTES = 64 * 1_048_576
 const PREFETCH_TTL_MS = 15_000
 const MAX_SEEN_SEGMENTS = 1024
+const SHARED_RESPONSE_CHUNK_BYTES = 64 * 1024
+const SHARED_ERROR_BODY_LIMIT = 64 * 1024
 const TRANSIENT_UPSTREAM_STATUSES = new Set([500, 502, 503, 504])
 const TRANSIENT_SOCKET_CODES = new Set(['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_CLOSED', 'ERR_SOCKET_CLOSED', 'ERR_STREAM_PREMATURE_CLOSE'])
 const RESPONSE_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']
@@ -33,20 +35,48 @@ export interface MediaDeps {
   network?: NetworkContext
   publicOrigin?: string
   maxResources?: number
-  onFailure?: (failure: StreamFailure, network?: NetworkContext) => void
+  onFailure?: (failure: StreamFailure, network?: NetworkContext, meta?: { seq: number }) => void
   /** Observed media bytes delivered to the consumer, excluding rewritten playlists. */
-  onBytes?: (bytes: number, network?: NetworkContext) => void
+  onBytes?: (bytes: number, network?: NetworkContext, meta?: { responseSeq: number }) => void
   /** Decoded HLS playlist body before URI rewriting, scoped to the request's network context. */
   onPlaylist?: (playlist: { url: string | URL; body: string }, network?: NetworkContext) => void
 }
 type Resource = { url: string; touched: number; headers?: Record<string,string>; network?: NetworkContext; access: MediaAccess; identity: string; children: Set<string>; readers: number }
-type PrefetchedPayload = { status: number; headers: Headers; bytes: Uint8Array<ArrayBuffer> }
+type PrefetchedPayload = {
+  status: number
+  ok: boolean
+  headers: Headers
+  bytes: Uint8Array<ArrayBuffer>
+  responseSeq: number
+  refs: number
+  countedBytes: number
+}
+type SharedFallbackResult =
+  | { kind: 'payload'; payload: PrefetchedPayload }
+  | { kind: 'error'; error: unknown; timedOut: boolean }
+  | { kind: 'bypass' }
+type SharedFallback = {
+  controller: AbortController
+  waiters: number
+  settled: boolean
+  releaseHandoff?: () => void
+  promise: Promise<SharedFallbackResult>
+}
 type PrefetchEntry = {
   controller: AbortController
   expires: number
   bytes: number
+  waiters: number
+  settled: boolean
+  payload?: PrefetchedPayload
+  releaseHandoff?: () => void
+  fallback?: SharedFallback
   promise: Promise<PrefetchedPayload | null>
 }
+type ConsumedPrefetch =
+  | { kind: 'payload'; payload: PrefetchedPayload; release: () => void }
+  | { kind: 'error'; error: unknown; timedOut: boolean }
+  | null
 
 export class MediaRegistry {
   private readonly resources = new Map<string, Resource>()
@@ -57,10 +87,13 @@ export class MediaRegistry {
   private readonly owners = new Map<AbortSignal, { ids: Set<string>; abort: () => void }>()
   private readonly maxResources: number
   private readonly prefetched = new Map<string, PrefetchEntry>()
+  private readonly sharedFallbacks = new Map<string, SharedFallback>()
   private readonly prefetchedSeen = new Set<string>()
   private prefetchedBytes = 0
   private prefetchedInflightBytes = 0
+  private prefetchedDeliveryBytes = 0
   private prefetchedInflight = 0
+  private eventSeq = 0
   private closed = false
   constructor(private readonly deps: MediaDeps) {
     if (deps.maxResources !== undefined && (!Number.isSafeInteger(deps.maxResources) || deps.maxResources < 1)) throw new Error('Invalid media memory capacity')
@@ -154,6 +187,7 @@ export class MediaRegistry {
     for (const controller of this.requests) controller.abort()
     for (const [signal, owner] of this.owners) signal.removeEventListener('abort', owner.abort)
     for (const id of [...this.prefetched.keys()]) this.dropPrefetch(id)
+    for (const id of [...this.sharedFallbacks.keys()]) this.dropSharedFallback(id)
     this.prefetchedSeen.clear()
     this.owners.clear(); this.roots.clear(); this.resources.clear(); this.ids.clear()
   }
@@ -188,7 +222,7 @@ export class MediaRegistry {
     const configuredTimeout = (resource.network ?? this.deps.network)?.media?.requestTimeoutMs
     const timeoutMs = configuredTimeout === undefined ? this.deps.config.requestTimeoutMs
       : configuredTimeout > 0 ? configuredTimeout : 20_000
-    let timeout = timeoutMs > 0 ? setTimeout(timeoutAbort, timeoutMs) : undefined
+    let timeout: ReturnType<typeof setTimeout> | undefined
     let cleaned = false
     const cleanup = () => {
       if (cleaned) return
@@ -198,43 +232,46 @@ export class MediaRegistry {
     let upstream: Response | undefined
     const notifyFailure = (error: unknown) => {
       if (request.signal.aborted) return
-      this.deps.onFailure?.(classifyNetworkFailure(controller.signal.reason?.name === 'TimeoutError' ? controller.signal.reason : error), resource.network ?? this.deps.network)
+      const seq = ++this.eventSeq
+      this.deps.onFailure?.(classifyNetworkFailure(controller.signal.reason?.name === 'TimeoutError' ? controller.signal.reason : error), resource.network ?? this.deps.network, { seq })
     }
-    const notifyBytes = (bytes: number) => this.deps.onBytes?.(bytes, resource.network ?? this.deps.network)
+    const notifyBytes = (bytes: number, responseSeq: number) => this.deps.onBytes?.(bytes, resource.network ?? this.deps.network, { responseSeq })
     try {
-      if (request.method === 'GET' && !request.headers.get('range') && !request.headers.get('if-none-match')) {
-        const cached = await this.consumePrefetch(resourceId, controller.signal)
-        if (cached) {
+      const acceptHeader = request.headers.get('accept')?.trim()
+      const hasSpecificAccept = Boolean(acceptHeader && acceptHeader !== '*/*')
+      if (request.method === 'GET' && !request.headers.get('range') && !request.headers.get('if-none-match') && !hasSpecificAccept) {
+        const cached = await this.consumePrefetch(resourceId, resource, timeoutMs, controller.signal)
+        if (cached?.kind === 'payload') {
+          const { payload, release } = cached
+          const onDelivered = payload.ok
+            ? (chunkBytes: number) => {
+                if (chunkBytes > 0) {
+                  try { notifyBytes(chunkBytes, payload.responseSeq) } catch { /* Metrics cannot interrupt media delivery. */ }
+                }
+              }
+            : undefined
+          return this.buildSharedResponse(payload, release, controller.signal, cleanup, onDelivered)
+        }
+        if (cached?.kind === 'error') {
           cleanup()
-          try { notifyBytes(cached.bytes.byteLength) } catch { /* Metrics cannot interrupt media delivery. */ }
-          return new Response(cached.bytes, { status: cached.status, headers: cached.headers })
+          if (cached.error instanceof ProxyError) return errorResponse(cached.error.status, cached.error.reason, classifyNetworkFailure(cached.error).message)
+          if (cached.error instanceof MediaCapacityError) return errorResponse(503, 'media-capacity', '媒体登记内存容量已用尽，请关闭不用的片源')
+          if (cached.error instanceof RangeError) return errorResponse(413, 'too-large', '媒体清单超过大小上限')
+          return errorResponse(cached.timedOut ? 504 : 502, cached.timedOut ? 'upstream-timeout' : 'upstream-failed', '媒体读取失败')
+        }
+        if (controller.signal.aborted) {
+          throw controller.signal.reason ?? new DOMException('Aborted', 'AbortError')
         }
       }
+      // Arm the request timeout only after waiting on any shared prefetch entry so a failed
+      // or evicted prefetch never consumes the fallback upstream fetch's timeout budget.
+      timeout = timeoutMs > 0 ? setTimeout(timeoutAbort, timeoutMs) : undefined
       const knownPlaylist = request.method === 'GET' && shouldRewrite(resource.url, null)
-      const headers: Record<string, string> = {
-        'user-agent': 'StreamSyncer/0.1 (+desktop)',
-        // Allow gzip/br compression for HLS playlists while keeping binary segments uncompressed for byte ranges.
-        'accept-encoding': knownPlaylist ? 'gzip, deflate, br' : 'identity',
-      }
-      for (const name of ['range', 'accept', 'if-none-match']) {
-        const value = request.headers.get(name)
-        if (value) headers[name] = value
-      }
-      const host = new URL(resource.url).hostname
-      if (/(^|\.)(douyucdn[23]?\.cn|dyscdn\.com|douyu\.com)$/i.test(host)) headers.referer = 'https://www.douyu.com/'
-      if (/(^|\.)(bilivideo\.com|hdslb\.com)$/i.test(host)) headers.referer = 'https://live.bilibili.com/'
-      if (/(^|\.)huya\.com$/i.test(host)) headers.referer = 'https://www.huya.com/'
-      for (const [name, value] of Object.entries(resource.headers ?? {})) {
-        for (const existing of Object.keys(headers)) {
-          if (existing.toLowerCase() === name.toLowerCase()) delete headers[existing]
-        }
-        headers[name] = value
-      }
+      const headers = buildUpstreamHeaders(resource, request, knownPlaylist)
       // FFmpeg probes HTTP inputs with Range. Playlists need a complete body so
       // every nested URL can be replaced before reaching the local consumer.
       if (knownPlaylist) delete headers.range
-      const connectionScope = JSON.stringify([this.contextId(resource.network ?? this.deps.network),
-        createHash('sha256').update(JSON.stringify(Object.entries(resource.headers ?? {}).sort(([a], [b]) => a.localeCompare(b)))).digest('hex')])
+      const connectionScope = this.connectionScopeFor(resource)
       const fetchResource = (usePool: boolean) => safeFetch(resource.url, mediaRequestPolicy(this.deps.config), {
         method: request.method, headers, signal: controller.signal, resolve: this.deps.resolve, fetchImpl: this.deps.fetchImpl, network: resource.network ?? this.deps.network,
         mediaAccess: resource.access, ...(usePool ? { dispatcherPool: this.pool, connectionScope } : {}),
@@ -259,6 +296,9 @@ export class MediaRegistry {
       }
       let result = await fetchWithRetry()
       upstream = result.response
+      // Assign responseSeq immediately when upstream headers arrive (before sniffing body bytes)
+      // so a slow older 200 response can never outrank a newer request's 403/404 failure.
+      let responseSeq = upstream.ok ? ++this.eventSeq : 0
       let upstreamBody: ReadableStream<Uint8Array> | null = upstream.body
       let playlist = false
       if (request.method === 'GET' && upstream.ok && upstreamBody) {
@@ -269,6 +309,7 @@ export class MediaRegistry {
           delete headers.range
           result = await fetchWithRetry()
           upstream = result.response
+          responseSeq = upstream.ok ? ++this.eventSeq : 0
           if (upstream.body) {
             sniffed = await sniffPlaylist(upstream.body)
             upstreamBody = sniffed.body
@@ -280,7 +321,8 @@ export class MediaRegistry {
           throw new ProxyError('upstream-failed', '媒体服务器未返回完整的 HLS 播放列表', 502)
         }
       }
-      if (!upstream.ok) notifyFailure(new StreamFailureError(httpFailure(upstream.status, undefined, 'media')))
+      const upstreamOk = upstream.ok
+      if (!upstreamOk) notifyFailure(new StreamFailureError(httpFailure(upstream.status, undefined, 'media')))
       const outgoing = new Headers({ 'cache-control': 'no-store' })
       for (const name of RESPONSE_HEADERS) {
         const value = upstream.headers.get(name)
@@ -339,7 +381,9 @@ export class MediaRegistry {
         }
         cleanup()
         outgoing.set('content-length', String(bytes.byteLength))
-        try { notifyBytes(bytes.byteLength) } catch { /* Metrics cannot interrupt media delivery. */ }
+        if (upstreamOk) {
+          try { notifyBytes(bytes.byteLength, responseSeq) } catch { /* Metrics cannot interrupt media delivery. */ }
+        }
         return new Response(bytes, { status: upstream.status, headers: outgoing })
       }
       const reader = upstreamBody.getReader()
@@ -356,7 +400,9 @@ export class MediaRegistry {
         releaseReader()
         if (!downstreamCancelled && !streamEnded) {
           streamEnded = true
-          notifyFailure(controller.signal.reason ?? new Error('媒体读取中断'))
+          // If upstream already returned a non-2xx status (reported at header arrival),
+          // timing out while draining its error body must not overwrite newer gateway state.
+          if (upstreamOk) notifyFailure(controller.signal.reason ?? new Error('媒体读取中断'))
           cleanup()
           try { streamController?.error(new Error('媒体读取中断')) } catch { /* Stream already closed or errored. */ }
         } else {
@@ -406,7 +452,9 @@ export class MediaRegistry {
               finishStream()
               stream.close()
             } else {
-              try { notifyBytes(chunk.value.byteLength) } catch { /* Metrics cannot interrupt media delivery. */ }
+              if (upstreamOk) {
+                try { notifyBytes(chunk.value.byteLength, responseSeq) } catch { /* Metrics cannot interrupt media delivery. */ }
+              }
               stream.enqueue(chunk.value)
             }
           } catch (error) {
@@ -414,7 +462,9 @@ export class MediaRegistry {
             releaseReader()
             if (!streamEnded) {
               streamEnded = true
-              notifyFailure(error)
+              // If upstream already returned a non-2xx status (reported at header arrival),
+              // a later error draining its error body must not overwrite newer gateway state.
+              if (upstreamOk) notifyFailure(error)
               finishStream()
               try { stream.error(new Error('媒体读取中断')) } catch { /* Already errored. */ }
             }
@@ -445,6 +495,7 @@ export class MediaRegistry {
   private now(): number { return this.deps.now?.() ?? Date.now() }
   private remove(id: string): void {
     this.dropPrefetch(id)
+    this.dropSharedFallback(id)
     this.prefetchedSeen.delete(id)
     const resource = this.resources.get(id)
     if (resource) this.ids.delete(resource.identity)
@@ -471,12 +522,111 @@ export class MediaRegistry {
       }
     }
   }
+  private connectionScopeFor(resource: Resource): string {
+    return JSON.stringify([this.contextId(resource.network ?? this.deps.network),
+      createHash('sha256').update(JSON.stringify(Object.entries(resource.headers ?? {}).sort(([a], [b]) => a.localeCompare(b)))).digest('hex')])
+  }
+  private retainSharedDelivery(payload: PrefetchedPayload): () => void {
+    if (payload.refs === 0 && payload.bytes.byteLength > 0) {
+      payload.countedBytes = payload.bytes.byteLength
+      this.prefetchedDeliveryBytes += payload.countedBytes
+    }
+    payload.refs += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      payload.refs = Math.max(0, payload.refs - 1)
+      if (payload.refs === 0 && payload.countedBytes > 0) {
+        this.prefetchedDeliveryBytes = Math.max(0, this.prefetchedDeliveryBytes - payload.countedBytes)
+        payload.countedBytes = 0
+      }
+    }
+  }
+  private buildSharedResponse(
+    payload: PrefetchedPayload,
+    releaseRef: () => void,
+    signal: AbortSignal,
+    cleanup: () => void,
+    onDelivered?: (chunkBytes: number) => void,
+  ): Response {
+    const headers = new Headers(payload.headers)
+    if (payload.bytes.byteLength === 0 || [204, 205, 304].includes(payload.status)) {
+      releaseRef()
+      cleanup()
+      return new Response([204, 205, 304].includes(payload.status) ? null : new Uint8Array(0), {
+        status: payload.status,
+        headers,
+      })
+    }
+    let offset = 0
+    let finished = false
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined
+    const finish = () => {
+      if (finished) return
+      finished = true
+      signal.removeEventListener('abort', onAbort)
+      releaseRef()
+      cleanup()
+    }
+    const onAbort = () => {
+      finish()
+      try { streamController?.error(signal.reason ?? new DOMException('Aborted', 'AbortError')) } catch { /* Already closed. */ }
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) onAbort()
+    const body = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        streamController = ctrl
+        if (finished) {
+          try { ctrl.error(signal.reason ?? new DOMException('Aborted', 'AbortError')) } catch { /* Already errored. */ }
+        }
+      },
+      pull(ctrl) {
+        if (finished) return
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        if (offset >= payload.bytes.byteLength) {
+          finish()
+          ctrl.close()
+          return
+        }
+        const end = Math.min(payload.bytes.byteLength, offset + SHARED_RESPONSE_CHUNK_BYTES)
+        const chunk = payload.bytes.subarray(offset, end)
+        offset = end
+        // Enqueue bounded zero-copy views over the budget-accounted shared buffer so concurrent
+        // consumers never duplicate a full 16 MiB segment in memory. Keep the refcount and abort
+        // listener live until EOF pull, cancel(), or abort so the final chunk never outlives budget.
+        ctrl.enqueue(chunk)
+        onDelivered?.(chunk.byteLength)
+      },
+      cancel() {
+        finish()
+      },
+    }, { highWaterMark: 0 })
+    return new Response(body, { status: payload.status, headers })
+  }
+  private totalPrefetchMemoryBytes(): number {
+    return this.prefetchedBytes + this.prefetchedInflightBytes + this.prefetchedDeliveryBytes
+  }
   private dropPrefetch(id: string): void {
     const entry = this.prefetched.get(id)
     if (!entry) return
     this.prefetched.delete(id)
-    this.prefetchedBytes = Math.max(0, this.prefetchedBytes - entry.bytes)
+    if (entry.bytes > 0) {
+      this.prefetchedBytes = Math.max(0, this.prefetchedBytes - entry.bytes)
+      entry.bytes = 0
+    }
+    entry.payload = undefined
     entry.controller.abort()
+  }
+  private dropSharedFallback(id: string): void {
+    const fallback = this.sharedFallbacks.get(id)
+    if (!fallback) return
+    this.sharedFallbacks.delete(id)
+    fallback.controller.abort()
   }
   private evictCompletedPrefetch(targetBytes: number): void {
     const budget = Math.max(0, targetBytes)
@@ -491,35 +641,316 @@ export class MediaRegistry {
   }
   private prunePrefetch(now: number): void {
     for (const [id, entry] of this.prefetched) {
-      if (entry.expires <= now) this.dropPrefetch(id)
+      if (entry.expires <= now && entry.waiters === 0) this.dropPrefetch(id)
     }
-    this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes)
+    this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes)
   }
-  private async consumePrefetch(id: string, signal: AbortSignal): Promise<PrefetchedPayload | null> {
+  private startSharedFallback(id: string, resource: Resource, timeoutMs: number): SharedFallback {
+    const controller = new AbortController()
+    this.requests.add(controller)
+    const network = resource.network ?? this.deps.network
+    const timeoutAbort = () => controller.abort(new DOMException('媒体读取超时', 'TimeoutError'))
+    const timer = timeoutMs > 0 ? setTimeout(timeoutAbort, timeoutMs) : undefined
+    const onNetworkAbort = () => controller.abort()
+    network?.signal?.addEventListener('abort', onNetworkAbort, { once: true })
+    if (network?.signal?.aborted) controller.abort()
+    const fallback: SharedFallback = {
+      controller,
+      waiters: 0,
+      settled: false,
+      promise: Promise.resolve({ kind: 'bypass' }),
+    }
+    this.sharedFallbacks.set(id, fallback)
+    const cleanupFallback = () => {
+      clearTimeout(timer)
+      network?.signal?.removeEventListener('abort', onNetworkAbort)
+      this.requests.delete(controller)
+    }
+    fallback.promise = (async (): Promise<SharedFallbackResult> => {
+      let upstream: Response | undefined
+      let inflightHeld = 0
+      let httpFailureReported = false
+      const admitChunk = (chunkBytes: number) => {
+        if (this.totalPrefetchMemoryBytes() + chunkBytes > PREFETCH_MAX_TOTAL_BYTES) {
+          this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes - chunkBytes)
+          if (this.totalPrefetchMemoryBytes() + chunkBytes > PREFETCH_MAX_TOTAL_BYTES) {
+            throw new RangeError('prefetch memory budget exceeded')
+          }
+        }
+        inflightHeld += chunkBytes
+        this.prefetchedInflightBytes += chunkBytes
+      }
+      const admitAssembly = (assemblyBytes: number) => {
+        if (this.totalPrefetchMemoryBytes() + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
+          this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes - assemblyBytes)
+          if (this.totalPrefetchMemoryBytes() + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
+            throw new RangeError('prefetch memory budget exceeded')
+          }
+        }
+      }
+      try {
+        const knownPlaylist = shouldRewrite(resource.url, null)
+        if (knownPlaylist) return { kind: 'bypass' }
+        const headers = buildUpstreamHeaders(resource, undefined, false)
+        const connectionScope = this.connectionScopeFor(resource)
+        const fetchOnce = (usePool: boolean) => safeFetch(resource.url, mediaRequestPolicy(this.deps.config), {
+          method: 'GET', headers, signal: controller.signal, resolve: this.deps.resolve, fetchImpl: this.deps.fetchImpl,
+          network, mediaAccess: resource.access, ...(usePool ? { dispatcherPool: this.pool, connectionScope } : {}),
+        })
+        let result: Awaited<ReturnType<typeof safeFetch>>
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const fetched = await fetchOnce(attempt === 0)
+            if (TRANSIENT_UPSTREAM_STATUSES.has(fetched.response.status)
+              && attempt < MAX_UPSTREAM_RETRIES && !controller.signal.aborted) {
+              await fetched.response.body?.cancel().catch(() => {})
+              await abortableDelay(150 * (attempt + 1), controller.signal)
+              continue
+            }
+            result = fetched
+            break
+          } catch (error) {
+            if (attempt >= MAX_UPSTREAM_RETRIES || controller.signal.aborted || !isRetryableUpstreamError(error)) throw error
+            await abortableDelay(attempt === 0 ? 0 : 150 * attempt, controller.signal)
+          }
+        }
+        upstream = result.response
+        const responseSeq = upstream.ok ? ++this.eventSeq : 0
+        if (!upstream.ok && fallback.waiters > 0) {
+          // Record HTTP failure at header arrival (before buffering the error body) so a newer
+          // 2xx response delivering media bytes cannot be overwritten by an older slow error body.
+          httpFailureReported = true
+          const seq = ++this.eventSeq
+          this.deps.onFailure?.(classifyNetworkFailure(new StreamFailureError(httpFailure(upstream.status, undefined, 'media'))), network, { seq })
+        }
+        const outgoing = new Headers({ 'cache-control': 'no-store' })
+        for (const name of RESPONSE_HEADERS) {
+          const value = upstream.headers.get(name)
+          if (value !== null) outgoing.set(name, value)
+        }
+        if (upstream.headers.has('content-encoding')) outgoing.delete('content-length')
+        if (!upstream.body || [204, 205, 304].includes(upstream.status)) {
+          await upstream.body?.cancel().catch(() => {})
+          const payload: PrefetchedPayload = { status: upstream.status, ok: upstream.ok, headers: outgoing, bytes: new Uint8Array(0), responseSeq, refs: 0, countedBytes: 0 }
+          return { kind: 'payload', payload }
+        }
+        if (!upstream.ok) {
+          const declaredErr = Number(upstream.headers.get('content-length'))
+          if (Number.isFinite(declaredErr) && declaredErr > SHARED_ERROR_BODY_LIMIT) {
+            await upstream.body.cancel().catch(() => {})
+            return { kind: 'bypass' }
+          }
+          const errBytes = await readPrefetchBody(upstream.body, SHARED_ERROR_BODY_LIMIT, admitChunk, admitAssembly, false)
+          if (!errBytes) return { kind: 'bypass' }
+          outgoing.set('content-length', String(errBytes.byteLength))
+          this.prefetchedInflightBytes = Math.max(0, this.prefetchedInflightBytes - inflightHeld)
+          inflightHeld = 0
+          const payload: PrefetchedPayload = { status: upstream.status, ok: false, headers: outgoing, bytes: errBytes, responseSeq: 0, refs: 0, countedBytes: 0 }
+          if (fallback.waiters > 0 && errBytes.byteLength > 0) fallback.releaseHandoff = this.retainSharedDelivery(payload)
+          return { kind: 'payload', payload }
+        }
+        const declared = Number(upstream.headers.get('content-length'))
+        if (Number.isFinite(declared) && declared > PREFETCH_MAX_SEGMENT_BYTES) {
+          await upstream.body.cancel().catch(() => {})
+          return { kind: 'bypass' }
+        }
+        const bytes = await readPrefetchBody(upstream.body, PREFETCH_MAX_SEGMENT_BYTES, admitChunk, admitAssembly, true)
+        if (!bytes) {
+          // Body sniffed as HLS playlist; let consumers run the playlist rewrite path.
+          return { kind: 'bypass' }
+        }
+        outgoing.set('content-length', String(bytes.byteLength))
+        this.prefetchedInflightBytes = Math.max(0, this.prefetchedInflightBytes - inflightHeld)
+        inflightHeld = 0
+        const payload: PrefetchedPayload = { status: upstream.status, ok: true, headers: outgoing, bytes, responseSeq, refs: 0, countedBytes: 0 }
+        if (fallback.waiters > 0) fallback.releaseHandoff = this.retainSharedDelivery(payload)
+        return { kind: 'payload', payload }
+      } catch (error) {
+        await upstream?.body?.cancel().catch(() => {})
+        if (error instanceof RangeError && /prefetch (?:segment limit|memory budget exceeded)/.test(error.message)) {
+          return { kind: 'bypass' }
+        }
+        const timedOut = controller.signal.aborted
+        if (fallback.waiters > 0 && !httpFailureReported) {
+          const seq = ++this.eventSeq
+          this.deps.onFailure?.(
+            classifyNetworkFailure(controller.signal.reason?.name === 'TimeoutError' ? controller.signal.reason : error),
+            network,
+            { seq },
+          )
+        }
+        return { kind: 'error', error, timedOut }
+      } finally {
+        fallback.settled = true
+        if (this.sharedFallbacks.get(id) === fallback) this.sharedFallbacks.delete(id)
+        if (inflightHeld > 0) {
+          this.prefetchedInflightBytes = Math.max(0, this.prefetchedInflightBytes - inflightHeld)
+        }
+        cleanupFallback()
+      }
+    })()
+    void fallback.promise.catch(() => {})
+    return fallback
+  }
+  private awaitSharedFallback(fallback: SharedFallback, signal: AbortSignal): Promise<ConsumedPrefetch> {
+    let released = false
+    const releaseWaiter = (aborted: boolean) => {
+      if (released) return
+      released = true
+      fallback.waiters = Math.max(0, fallback.waiters - 1)
+      if (aborted && !fallback.settled && fallback.waiters === 0) {
+        fallback.controller.abort()
+      }
+      if (fallback.settled && fallback.waiters === 0 && fallback.releaseHandoff) {
+        const dropHandoff = fallback.releaseHandoff
+        fallback.releaseHandoff = undefined
+        dropHandoff()
+      }
+    }
+    return new Promise<ConsumedPrefetch>((resolve) => {
+      if (signal.aborted) {
+        releaseWaiter(true)
+        resolve(null)
+        return
+      }
+      const onAbort = () => {
+        releaseWaiter(true)
+        resolve(null)
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      void fallback.promise.then(
+        outcome => {
+          signal.removeEventListener('abort', onAbort)
+          if (signal.aborted) {
+            releaseWaiter(true)
+            resolve(null)
+            return
+          }
+          if (outcome.kind === 'payload') {
+            const release = this.retainSharedDelivery(outcome.payload)
+            releaseWaiter(false)
+            resolve({ kind: 'payload', payload: outcome.payload, release })
+            return
+          }
+          releaseWaiter(false)
+          if (outcome.kind === 'error') {
+            resolve({ kind: 'error', error: outcome.error, timedOut: outcome.timedOut })
+            return
+          }
+          resolve(null)
+        },
+        () => {
+          signal.removeEventListener('abort', onAbort)
+          releaseWaiter(false)
+          resolve(null)
+        },
+      )
+    })
+  }
+  private async consumePrefetch(
+    id: string,
+    resource: Resource,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<ConsumedPrefetch> {
+    if (signal.aborted) return null
     this.prunePrefetch(this.now())
+    const inflightFallback = this.sharedFallbacks.get(id)
+    if (inflightFallback && !inflightFallback.settled && !inflightFallback.controller.signal.aborted) {
+      inflightFallback.waiters += 1
+      return await this.awaitSharedFallback(inflightFallback, signal)
+    }
     const entry = this.prefetched.get(id)
     if (!entry) return null
-    this.prefetched.delete(id)
-    this.prefetchedBytes = Math.max(0, this.prefetchedBytes - entry.bytes)
+    if (entry.settled) {
+      this.prefetched.delete(id)
+      if (entry.bytes > 0) {
+        this.prefetchedBytes = Math.max(0, this.prefetchedBytes - entry.bytes)
+        entry.bytes = 0
+      }
+      const result = entry.payload
+      entry.payload = undefined
+      if (!result || signal.aborted) return null
+      const release = this.retainSharedDelivery(result)
+      return { kind: 'payload', payload: result, release }
+    }
+    // Keep the in-flight entry registered in `this.prefetched` while active consumers await
+    // its single upstream fetch so concurrent GETs join instead of duplicating upstream requests.
+    entry.waiters += 1
+    let released = false
+    const releaseWaiter = (aborted: boolean) => {
+      if (released) return
+      released = true
+      entry.waiters = Math.max(0, entry.waiters - 1)
+      if (aborted && !entry.settled && entry.waiters === 0 && this.prefetched.get(id) === entry) {
+        this.dropPrefetch(id)
+      }
+      if (entry.settled && entry.waiters === 0 && entry.releaseHandoff) {
+        const dropHandoff = entry.releaseHandoff
+        entry.releaseHandoff = undefined
+        dropHandoff()
+      }
+    }
     try {
-      const result = await new Promise<PrefetchedPayload | null>((resolve) => {
+      const joined = await new Promise<
+        | { kind: 'payload'; payload: PrefetchedPayload; release: () => void }
+        | { kind: 'fallback'; fallback: SharedFallback }
+        | null
+      >((resolve) => {
         if (signal.aborted) {
-          entry.controller.abort()
+          releaseWaiter(true)
           resolve(null)
           return
         }
         const onAbort = () => {
-          entry.controller.abort()
+          releaseWaiter(true)
           resolve(null)
         }
         signal.addEventListener('abort', onAbort, { once: true })
         void entry.promise.then(
-          value => { signal.removeEventListener('abort', onAbort); resolve(value) },
-          () => { signal.removeEventListener('abort', onAbort); resolve(null) },
+          value => {
+            signal.removeEventListener('abort', onAbort)
+            if (signal.aborted) {
+              releaseWaiter(true)
+              resolve(null)
+              return
+            }
+            if (value) {
+              const release = this.retainSharedDelivery(value)
+              releaseWaiter(false)
+              resolve({ kind: 'payload', payload: value, release })
+              return
+            }
+            // When multiple concurrent GETs witness the same failed prefetch, coalesce their
+            // fallback into one shared upstream request with a fresh full timeoutMs budget.
+            const registeredFallback = this.sharedFallbacks.get(id)
+            const candidateFallback = registeredFallback ?? entry.fallback
+            const activeFallback = candidateFallback && !candidateFallback.settled && !candidateFallback.controller.signal.aborted
+              ? candidateFallback : undefined
+            if (!this.closed && (activeFallback !== undefined || entry.waiters >= 2)) {
+              const fallback = activeFallback ?? (entry.fallback = this.startSharedFallback(id, resource, timeoutMs))
+              fallback.waiters += 1
+              releaseWaiter(false)
+              resolve({ kind: 'fallback', fallback })
+              return
+            }
+            releaseWaiter(false)
+            resolve(null)
+          },
+          () => {
+            signal.removeEventListener('abort', onAbort)
+            releaseWaiter(false)
+            resolve(null)
+          },
         )
       })
-      return signal.aborted ? null : result
-    } catch { return null }
+      if (!joined) return null
+      if (joined.kind === 'payload') return joined
+      return await this.awaitSharedFallback(joined.fallback, signal)
+    } catch {
+      releaseWaiter(signal.aborted)
+      return null
+    }
   }
   private prefetchLiveSegments(ids: string[]): void {
     if (this.closed || !ids.length) return
@@ -528,7 +959,7 @@ export class MediaRegistry {
     const candidates = ids.slice(-PREFETCH_SEGMENT_COUNT)
     for (const id of candidates) {
       if (this.prefetchedInflight >= PREFETCH_MAX_INFLIGHT
-        || this.prefetchedBytes + this.prefetchedInflightBytes >= PREFETCH_MAX_TOTAL_BYTES) break
+        || this.totalPrefetchMemoryBytes() >= PREFETCH_MAX_TOTAL_BYTES) break
       if (this.prefetchedSeen.has(id) || this.prefetched.has(id)) continue
       const resource = this.resources.get(id)
       if (!resource || resource.network?.signal?.aborted) continue
@@ -544,7 +975,7 @@ export class MediaRegistry {
       const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined
       const onNetworkAbort = () => controller.abort()
       network?.signal?.addEventListener('abort', onNetworkAbort, { once: true })
-      const entry: PrefetchEntry = { controller, expires: now + PREFETCH_TTL_MS, bytes: 0, promise: Promise.resolve(null) }
+      const entry: PrefetchEntry = { controller, expires: now + PREFETCH_TTL_MS, bytes: 0, waiters: 0, settled: false, promise: Promise.resolve(null) }
       const cleanupPrefetch = () => {
         clearTimeout(timer)
         network?.signal?.removeEventListener('abort', onNetworkAbort)
@@ -554,19 +985,8 @@ export class MediaRegistry {
         let upstream: Response | undefined
         let inflightHeld = 0
         try {
-          const headers: Record<string, string> = { 'user-agent': 'StreamSyncer/0.1 (+desktop)', 'accept-encoding': 'identity' }
-          const host = new URL(resource.url).hostname
-          if (/(^|\.)(douyucdn[23]?\.cn|dyscdn\.com|douyu\.com)$/i.test(host)) headers.referer = 'https://www.douyu.com/'
-          if (/(^|\.)(bilivideo\.com|hdslb\.com)$/i.test(host)) headers.referer = 'https://live.bilibili.com/'
-          if (/(^|\.)huya\.com$/i.test(host)) headers.referer = 'https://www.huya.com/'
-          for (const [name, value] of Object.entries(resource.headers ?? {})) {
-            for (const existing of Object.keys(headers)) {
-              if (existing.toLowerCase() === name.toLowerCase()) delete headers[existing]
-            }
-            headers[name] = value
-          }
-          const connectionScope = JSON.stringify([this.contextId(network),
-            createHash('sha256').update(JSON.stringify(Object.entries(resource.headers ?? {}).sort(([a], [b]) => a.localeCompare(b)))).digest('hex')])
+          const headers = buildUpstreamHeaders(resource, undefined, false)
+          const connectionScope = this.connectionScopeFor(resource)
           const fetched = await safeFetch(resource.url, mediaRequestPolicy(this.deps.config), {
             method: 'GET', headers, signal: controller.signal, resolve: this.deps.resolve, fetchImpl: this.deps.fetchImpl,
             network, mediaAccess: resource.access, dispatcherPool: this.pool, connectionScope,
@@ -574,35 +994,41 @@ export class MediaRegistry {
           upstream = fetched.response
           if (!upstream.ok || !upstream.body) {
             await upstream.body?.cancel().catch(() => {})
+            entry.settled = true
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
           }
+          // Capture responseSeq when upstream 2xx headers arrive so later delivery of an older
+          // prefetch can never falsely clear a failure from a newer upstream request.
+          const responseSeq = ++this.eventSeq
           const declared = Number(upstream.headers.get('content-length'))
           if (Number.isFinite(declared) && declared > PREFETCH_MAX_SEGMENT_BYTES) {
             await upstream.body.cancel().catch(() => {})
+            entry.settled = true
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
           }
           const bytes = await readPrefetchBody(upstream.body, PREFETCH_MAX_SEGMENT_BYTES, chunkBytes => {
-            inflightHeld += chunkBytes
-            this.prefetchedInflightBytes += chunkBytes
-            if (this.prefetchedBytes + this.prefetchedInflightBytes > PREFETCH_MAX_TOTAL_BYTES) {
-              this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes)
-              if (this.prefetchedBytes + this.prefetchedInflightBytes > PREFETCH_MAX_TOTAL_BYTES) {
+            if (this.totalPrefetchMemoryBytes() + chunkBytes > PREFETCH_MAX_TOTAL_BYTES) {
+              this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes - chunkBytes)
+              if (this.totalPrefetchMemoryBytes() + chunkBytes > PREFETCH_MAX_TOTAL_BYTES) {
                 controller.abort()
                 throw new RangeError('prefetch memory budget exceeded')
               }
             }
+            inflightHeld += chunkBytes
+            this.prefetchedInflightBytes += chunkBytes
           }, assemblyBytes => {
-            if (this.prefetchedBytes + this.prefetchedInflightBytes + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
-              this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - assemblyBytes)
-              if (this.prefetchedBytes + this.prefetchedInflightBytes + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
+            if (this.totalPrefetchMemoryBytes() + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
+              this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes - assemblyBytes)
+              if (this.totalPrefetchMemoryBytes() + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
                 controller.abort()
                 throw new RangeError('prefetch memory budget exceeded')
               }
             }
           })
           if (!bytes || controller.signal.aborted || this.closed) {
+            entry.settled = true
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
           }
@@ -614,17 +1040,29 @@ export class MediaRegistry {
           outgoing.set('content-length', String(bytes.byteLength))
           this.prefetchedInflightBytes = Math.max(0, this.prefetchedInflightBytes - inflightHeld)
           inflightHeld = 0
+          entry.settled = true
+          const payload: PrefetchedPayload = { status: upstream.status, ok: true, headers: outgoing, bytes, responseSeq, refs: 0, countedBytes: 0 }
           if (this.prefetched.get(id) === entry) {
-            entry.bytes = bytes.byteLength
-            this.prefetchedBytes += bytes.byteLength
-            this.prunePrefetch(this.now())
+            if (entry.waiters > 0) {
+              // Active concurrent consumer(s) are awaiting this promise; transfer memory budget
+              // into `prefetchedDeliveryBytes` immediately and detach from the idle cache map.
+              entry.releaseHandoff = this.retainSharedDelivery(payload)
+              this.prefetched.delete(id)
+            } else {
+              entry.payload = payload
+              entry.bytes = bytes.byteLength
+              this.prefetchedBytes += bytes.byteLength
+              this.prunePrefetch(this.now())
+            }
           }
-          return { status: upstream.status, headers: outgoing, bytes }
+          return payload
         } catch {
+          entry.settled = true
           await upstream?.body?.cancel().catch(() => {})
           if (this.prefetched.get(id) === entry) this.dropPrefetch(id)
           return null
         } finally {
+          entry.settled = true
           if (inflightHeld > 0) {
             this.prefetchedInflightBytes = Math.max(0, this.prefetchedInflightBytes - inflightHeld)
           }
@@ -697,11 +1135,12 @@ async function readPrefetchBody(
   limit: number,
   onChunk: (byteLength: number) => void,
   beforeAssemble: (totalBytes: number) => void,
+  sniff = true,
 ): Promise<Uint8Array<ArrayBuffer> | null> {
   const reader = body.getReader()
   const chunks: Uint8Array[] = []
   let sample = Buffer.alloc(0)
-  let sniffDone = false
+  let sniffDone = !sniff
   let total = 0
   try {
     for (;;) {
@@ -808,6 +1247,31 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
     const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
     signal.addEventListener('abort', onAbort, { once: true })
   })
+}
+
+function buildUpstreamHeaders(resource: Resource, request: Request | undefined, knownPlaylist: boolean): Record<string, string> {
+  const headers: Record<string, string> = {
+    'user-agent': 'StreamSyncer/0.1 (+desktop)',
+    // Allow gzip/br compression for HLS playlists while keeping binary segments uncompressed for byte ranges.
+    'accept-encoding': knownPlaylist ? 'gzip, deflate, br' : 'identity',
+  }
+  if (request) {
+    for (const name of ['range', 'accept', 'if-none-match']) {
+      const value = request.headers.get(name)
+      if (value) headers[name] = value
+    }
+  }
+  const host = new URL(resource.url).hostname
+  if (/(^|\.)(douyucdn[23]?\.cn|dyscdn\.com|douyu\.com)$/i.test(host)) headers.referer = 'https://www.douyu.com/'
+  if (/(^|\.)(bilivideo\.com|hdslb\.com)$/i.test(host)) headers.referer = 'https://live.bilibili.com/'
+  if (/(^|\.)huya\.com$/i.test(host)) headers.referer = 'https://www.huya.com/'
+  for (const [name, value] of Object.entries(resource.headers ?? {})) {
+    for (const existing of Object.keys(headers)) {
+      if (existing.toLowerCase() === name.toLowerCase()) delete headers[existing]
+    }
+    headers[name] = value
+  }
+  return headers
 }
 
 function errorResponse(status: number, code: string, message: string): Response {

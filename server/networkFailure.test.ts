@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifyFfmpegStderr, classifyNetworkFailure, StreamFailureError, streamFailureForCode, streamFailureHint } from './networkFailure'
+import { classifyFfmpegStderr, classifyNetworkFailure, isNonRetryableStreamFailure, StreamFailureError, streamFailureForCode, streamFailureHint } from './networkFailure'
 
 describe('sanitized stream failures', () => {
   it.each([
@@ -76,5 +76,220 @@ describe('sanitized stream failures', () => {
     expect(streamFailureForCode('http-200')).toBeUndefined()
     expect(streamFailureForCode('toString')).toBeUndefined()
     expect(streamFailureForCode('PRIVATE https://signed.invalid')).toBeUndefined()
+  })
+
+  it.each([
+    ['restricted', 'cookies-invalidated', 'YouTube 登录状态已失效'],
+    ['restricted', 'bot-check', '机器人'],
+    ['restricted', 'sign-in', '登录'],
+    ['restricted', 'members-only', '会员'],
+    ['restricted', 'age-restricted', '年龄'],
+    ['restricted', 'geo-restricted', '地区'],
+    ['restricted', 'private', '未公开'],
+    ['restricted', 'room-banned', '封禁'],
+  ])('preserves deterministic refusal code %s and reason %s as non-retryable without leaking raw text', (code, reason, expectedMessage) => {
+    const wrapped = new StreamFailureError({
+      stage: 'resolve',
+      code,
+      reason,
+      message: 'untrusted https://private.invalid/?sig=PRIVATE Cookie=PRIVATE',
+      detail: { raw: 'Cookie=PRIVATE' },
+    })
+    const classified = classifyNetworkFailure(wrapped, 'resolve')
+    expect(classified).toMatchObject({
+      stage: 'resolve',
+      code,
+      reason,
+      nonRetryable: true,
+    })
+    expect(classified.message).toContain(expectedMessage)
+    expect(classified.message).not.toMatch(/PRIVATE|private\.invalid|Cookie/)
+    expect(JSON.stringify(classified.detail)).not.toContain('PRIVATE')
+    expect(isNonRetryableStreamFailure(classified)).toBe(true)
+    // Re-classifying through another StreamFailureError stays idempotent.
+    expect(classifyNetworkFailure(new StreamFailureError(classified), 'playback-not-ready')).toMatchObject({
+      stage: 'resolve',
+      code,
+      reason,
+      nonRetryable: true,
+    })
+  })
+
+  it.each(['not-live', 'room-not-found', 'login-required', 'restricted'])('preserves refusal code %s as non-retryable even without a sub-reason', code => {
+    const classified = classifyNetworkFailure(new StreamFailureError({ stage: 'resolve', code, message: 'raw untrusted' }), 'resolve')
+    expect(classified).toMatchObject({ stage: 'resolve', code, nonRetryable: true })
+    expect(isNonRetryableStreamFailure(classified)).toBe(true)
+  })
+
+  it('recovers whitelisted detail.reason on restricted failures and rejects untrusted reasons', () => {
+    const banned = classifyNetworkFailure(new StreamFailureError({
+      stage: 'resolve',
+      code: 'restricted',
+      message: 'raw',
+      detail: { code: 'restricted', reason: 'room-banned' },
+    }), 'resolve')
+    expect(banned).toMatchObject({ stage: 'resolve', code: 'restricted', reason: 'room-banned', nonRetryable: true })
+
+    const spoofed = classifyNetworkFailure(new StreamFailureError({
+      stage: 'resolve',
+      code: 'restricted',
+      reason: 'PRIVATE https://evil.invalid/?token=SECRET',
+      message: 'raw',
+    }), 'resolve')
+    expect(spoofed.reason).toBeUndefined()
+    expect(spoofed).toMatchObject({ stage: 'resolve', code: 'restricted', nonRetryable: true })
+    expect(JSON.stringify(spoofed.message)).not.toContain('PRIVATE')
+  })
+
+  it('keeps platform refusals out of streamFailureForCode/streamFailureHint and keeps transient errors retryable', () => {
+    for (const token of ['not-live', 'login-required', 'restricted', 'cookies-invalidated', 'bot-check', 'room-banned']) {
+      expect(streamFailureForCode(token)).toBeUndefined()
+      expect(streamFailureHint(token)).toBeUndefined()
+    }
+    for (const transient of [
+      classifyNetworkFailure({ status: 403 }),
+      classifyNetworkFailure({ status: 404 }),
+      classifyNetworkFailure({ status: 503 }),
+      classifyNetworkFailure({ code: 'ETIMEDOUT' }),
+      classifyNetworkFailure(undefined, 'resolve'),
+      classifyNetworkFailure(undefined, 'stall'),
+      classifyNetworkFailure(undefined, 'connect'),
+    ]) {
+      expect(transient.nonRetryable).toBeUndefined()
+      expect(isNonRetryableStreamFailure(transient)).toBe(false)
+    }
+    expect(isNonRetryableStreamFailure(classifyNetworkFailure(new StreamFailureError({
+      stage: 'proxy', code: 'socks4-unsupported', message: 'raw',
+    }), 'proxy'))).toBe(true)
+  })
+
+  it('strips raw stderr, upstream text, and path-embedded URL tokens from platform refusal detail while recovering YouTube nested detail.code', () => {
+    // Matches the real yt-dlp -> youtube.ts -> sanitizedFailure -> acquisition.ts wrapper shape.
+    const wrapped = new StreamFailureError({
+      stage: 'resolve',
+      code: 'restricted',
+      message: 'YouTube 触发了人机验证 https://rr1.googlevideo.com/sig/SECRET_PATH_TOKEN/videoplayback',
+      detail: {
+        code: 'bot-check',
+        message: 'Sign in to confirm you are not a bot https://rr1.googlevideo.com/sig/SECRET_PATH_TOKEN/videoplayback',
+        detail: {
+          exitCode: 1,
+          stderr: 'ERROR: [youtube] Sign in to confirm you are not a bot. https://rr1.googlevideo.com/sig/SECRET_PATH_TOKEN/videoplayback Cookie=PRIVATE_COOKIE',
+          raw: 'https://cdn.example/path/SECRET_PATH_TOKEN/live.m3u8',
+        },
+      },
+    })
+    const classified = classifyNetworkFailure(wrapped, 'resolve')
+    expect(classified).toMatchObject({
+      stage: 'resolve',
+      code: 'restricted',
+      reason: 'bot-check',
+      nonRetryable: true,
+      detail: {
+        code: 'bot-check',
+        reason: 'bot-check',
+        exitCode: 1,
+      },
+    })
+    expect(classified.message).toContain('机器人')
+    const serialized = JSON.stringify(classified)
+    expect(serialized).not.toContain('SECRET_PATH_TOKEN')
+    expect(serialized).not.toContain('PRIVATE_COOKIE')
+    expect(serialized).not.toContain('googlevideo.com')
+    expect(serialized).not.toContain('stderr')
+    expect(classified.detail).not.toHaveProperty('stderr')
+    expect(classified.detail).not.toHaveProperty('message')
+    expect(classified.detail).not.toHaveProperty('raw')
+  })
+
+  it('sanitizes all deterministic non-retryable failures and prioritizes structured refusals over TLS wording or outer upstream-failed', () => {
+    const socks4 = classifyNetworkFailure(new StreamFailureError({
+      stage: 'proxy',
+      code: 'socks4-unsupported',
+      message: 'raw https://proxy.invalid/path/SECRET_PATH_TOKEN',
+      detail: {
+        code: 'socks4-unsupported',
+        stderr: 'SOCKS4 https://rr1.googlevideo.com/sig/SECRET_PATH_TOKEN',
+        raw: 'Cookie=PRIVATE_COOKIE',
+      },
+    }), 'proxy')
+    expect(socks4).toMatchObject({ stage: 'proxy', code: 'socks4-unsupported', nonRetryable: true, detail: { code: 'socks4-unsupported' } })
+    expect(JSON.stringify(socks4)).not.toMatch(/SECRET_PATH_TOKEN|PRIVATE_COOKIE|stderr|raw/)
+
+    const wrappedInTlsText = classifyNetworkFailure({
+      message: 'certificate check failed during resolve',
+      cause: {
+        code: 'restricted',
+        detail: {
+          code: 'bot-check',
+          stderr: 'https://rr1.googlevideo.com/sig/SECRET_PATH_TOKEN',
+        },
+      },
+    }, 'resolve')
+    expect(wrappedInTlsText).toMatchObject({ stage: 'resolve', code: 'restricted', reason: 'bot-check', nonRetryable: true })
+    expect(JSON.stringify(wrappedInTlsText)).not.toMatch(/SECRET_PATH_TOKEN|stderr/)
+
+    const wrappedInUpstreamFailed = classifyNetworkFailure({
+      code: 'upstream-failed',
+      cause: {
+        code: 'socks4-unsupported',
+        stderr: 'https://proxy.invalid/sig/SECRET_PATH_TOKEN',
+      },
+    }, 'connect')
+    expect(wrappedInUpstreamFailed).toMatchObject({ stage: 'proxy', code: 'socks4-unsupported', nonRetryable: true })
+    expect(JSON.stringify(wrappedInUpstreamFailed)).not.toMatch(/SECRET_PATH_TOKEN|stderr/)
+
+    const nestedSubReason = classifyNetworkFailure({
+      code: 'restricted',
+      cause: { code: 'bot-check' },
+    }, 'resolve')
+    expect(nestedSubReason).toMatchObject({ stage: 'resolve', code: 'restricted', reason: 'bot-check', nonRetryable: true })
+
+    // Generic wrappers (`StreamFailureError` or plain objects with `upstream-failed`) must not mask
+    // nested structured refusals in `detail` or bypass refusal detail sanitization.
+    const streamWrappedUpstream = classifyNetworkFailure(new StreamFailureError({
+      stage: 'resolve',
+      code: 'upstream-failed',
+      message: 'raw https://rr1.googlevideo.com/sig/SECRET_PATH_TOKEN',
+      detail: {
+        code: 'cookies-invalidated',
+        stderr: 'https://rr1.googlevideo.com/sig/SECRET_PATH_TOKEN Cookie=PRIVATE_COOKIE',
+      },
+    }), 'resolve')
+    expect(streamWrappedUpstream).toMatchObject({
+      stage: 'resolve',
+      code: 'cookies-invalidated',
+      reason: 'cookies-invalidated',
+      nonRetryable: true,
+    })
+    expect(JSON.stringify(streamWrappedUpstream)).not.toMatch(/SECRET_PATH_TOKEN|PRIVATE_COOKIE|stderr/)
+
+    const plainWrappedUpstream = classifyNetworkFailure({
+      code: 'upstream-failed',
+      detail: {
+        code: 'cookies-invalidated',
+        stderr: 'https://rr1.googlevideo.com/sig/SECRET_PATH_TOKEN',
+      },
+    }, 'connect')
+    expect(plainWrappedUpstream).toMatchObject({
+      stage: 'resolve',
+      code: 'cookies-invalidated',
+      reason: 'cookies-invalidated',
+      nonRetryable: true,
+    })
+    expect(JSON.stringify(plainWrappedUpstream)).not.toMatch(/SECRET_PATH_TOKEN|stderr/)
+
+    // Generic `restricted` in `failure` must not short-circuit a specific `bot-check` in `cause`.
+    const genericFailureWithSpecificCause = classifyNetworkFailure({
+      failure: { stage: 'resolve', code: 'restricted', message: 'raw' },
+      cause: { code: 'bot-check', stderr: 'https://rr1.googlevideo.com/sig/SECRET_PATH_TOKEN' },
+    }, 'resolve')
+    expect(genericFailureWithSpecificCause).toMatchObject({
+      stage: 'resolve',
+      code: 'restricted',
+      reason: 'bot-check',
+      nonRetryable: true,
+    })
+    expect(JSON.stringify(genericFailureWithSpecificCause)).not.toMatch(/SECRET_PATH_TOKEN|stderr/)
   })
 })

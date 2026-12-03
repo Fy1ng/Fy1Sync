@@ -9,9 +9,13 @@ export interface StreamFailure {
   stage: StreamFailureStage
   code: string
   message: string
+  /** Optional structured platform refusal sub-reason (e.g. 'cookies-invalidated', 'bot-check', 'room-banned'). */
+  reason?: string
   status?: number
   /** Distinguishes room-page/API HTTP errors from media CDN playback errors. */
   source?: StreamFailureSource
+  /** True when automatic retry without user intervention will not self-heal. */
+  nonRetryable?: boolean
   detail?: ErrorDetails
 }
 
@@ -53,6 +57,187 @@ const FIXED_FAILURES: Record<string, { stage: StreamFailureStage; message: strin
   'bad-port': { stage: 'resolve', message: '媒体地址端口未获允许' },
   'host-not-allowed': { stage: 'resolve', message: '媒体域名未获允许' },
   'credentials-cross-origin': { stage: 'resolve', message: '请求被安全策略拒绝，平台登录信息不能发送到其他来源' },
+}
+
+/**
+ * Deterministic platform/business refusals that require user intervention (re-login,
+ * proxy region switch, room status check) rather than endless automatic reconnects.
+ * Kept distinct from `FIXED_FAILURES` so `streamFailureForCode` / `streamFailureHint`
+ * keep handling transport failures without altering platform-specific sanitization or hints.
+ */
+const STREAM_REFUSAL_CODES: Record<string, { stage: StreamFailureStage; message: string }> = {
+  'not-live': { stage: 'resolve', message: '直播当前未开始或已结束' },
+  'room-not-found': { stage: 'resolve', message: '未找到该直播间' },
+  'login-required': { stage: 'resolve', message: '平台要求登录或登录信息已失效' },
+  restricted: { stage: 'resolve', message: '平台限制了此媒体的访问' },
+}
+
+const STREAM_REFUSAL_REASONS: Record<string, { message: string }> = {
+  'cookies-invalidated': { message: 'YouTube 登录状态已失效，请重新登录' },
+  'bot-check': { message: 'YouTube 要求验证不是机器人，当前网络暂时不能观看' },
+  'sign-in': { message: '平台要求登录后才能观看此直播' },
+  'members-only': { message: '此直播仅限频道会员观看' },
+  'age-restricted': { message: '此直播有年龄限制' },
+  'geo-restricted': { message: '此直播在当前网络所在的地区不可观看' },
+  private: { message: '此直播未公开，无法观看' },
+  'room-banned': { message: '直播间正在整改或已被封禁' },
+}
+
+const NON_RETRYABLE_FIXED_CODES = new Set(['socks4-unsupported', 'proxy-type-unsupported'])
+
+function refusalReasonFor(value: unknown): string | undefined {
+  return typeof value === 'string' && Object.hasOwn(STREAM_REFUSAL_REASONS, value) ? value : undefined
+}
+
+function streamRefusalFor(code: unknown, reason?: unknown): StreamFailure | undefined {
+  const safeReason = refusalReasonFor(reason)
+  if (typeof code === 'string') {
+    if (Object.hasOwn(STREAM_REFUSAL_CODES, code)) {
+      const base = STREAM_REFUSAL_CODES[code]!
+      return {
+        stage: base.stage,
+        code,
+        ...(safeReason ? { reason: safeReason } : {}),
+        message: safeReason ? STREAM_REFUSAL_REASONS[safeReason]!.message : base.message,
+        nonRetryable: true,
+      }
+    }
+    const codeAsReason = refusalReasonFor(code)
+    if (codeAsReason) {
+      const resolvedReason = safeReason ?? codeAsReason
+      return {
+        stage: 'resolve',
+        code: codeAsReason,
+        reason: resolvedReason,
+        message: STREAM_REFUSAL_REASONS[resolvedReason]!.message,
+        nonRetryable: true,
+      }
+    }
+  }
+  if (safeReason) {
+    return {
+      stage: 'resolve',
+      code: 'restricted',
+      reason: safeReason,
+      message: STREAM_REFUSAL_REASONS[safeReason]!.message,
+      nonRetryable: true,
+    }
+  }
+  return undefined
+}
+
+function isPlatformRefusalFailure(failure: StreamFailure | undefined): boolean {
+  if (!failure) return false
+  return Object.hasOwn(STREAM_REFUSAL_CODES, failure.code)
+    || Object.hasOwn(STREAM_REFUSAL_REASONS, failure.code)
+    || (typeof failure.reason === 'string' && Object.hasOwn(STREAM_REFUSAL_REASONS, failure.reason))
+}
+
+function extractStructuredRefusal(node: unknown, depth = 0): StreamFailure | undefined {
+  if (!node || typeof node !== 'object' || Array.isArray(node) || depth > 6) return undefined
+  const obj = node as Record<string, unknown>
+  const source = obj.source === 'page' || obj.source === 'media' ? obj.source : undefined
+
+  let direct: StreamFailure | undefined
+  if (obj.name === 'ProxyError') {
+    const proxyFailure = streamFailureForCode(obj.reason)
+    if (proxyFailure && isNonRetryableStreamFailure(proxyFailure)) {
+      direct = { ...proxyFailure, nonRetryable: true }
+    }
+  }
+  if (!direct) {
+    const code = typeof obj.code === 'string' ? obj.code : ''
+    const refusal = streamRefusalFor(code, obj.reason)
+    if (refusal) {
+      direct = source ? { ...refusal, source } : refusal
+    } else {
+      const known = streamFailureForCode(code)
+      if (known && isNonRetryableStreamFailure(known)) {
+        direct = { ...known, ...(source ? { source } : {}), nonRetryable: true }
+      }
+    }
+  }
+
+  const isSpecific = (candidate: StreamFailure | undefined): boolean =>
+    candidate !== undefined && (candidate.reason !== undefined || candidate.code !== 'restricted')
+
+  // Return immediately once a concrete refusal (specific reason or non-generic code) is found.
+  if (isSpecific(direct)) return direct
+
+  // Scan bounded structured children (`failure`, `detail`, `cause`) without letting a generic
+  // `restricted` in one branch short-circuit a specific sub-reason in another branch.
+  let nested: StreamFailure | undefined
+  for (const child of [obj.failure, obj.detail, obj.cause]) {
+    const candidate = extractStructuredRefusal(child, depth + 1)
+    if (!candidate) continue
+    if (!nested) nested = candidate
+    else if (!isSpecific(nested) && isSpecific(candidate)) {
+      const refinedReason = candidate.reason ?? refusalReasonFor(candidate.code)
+      nested = nested.code === 'restricted' && refinedReason
+        ? streamRefusalFor('restricted', refinedReason)!
+        : candidate
+    }
+    if (isSpecific(nested)) break
+  }
+  if (direct && nested) {
+    const refinedReason = nested.reason ?? refusalReasonFor(nested.code)
+    if (refinedReason) {
+      const combined = streamRefusalFor(direct.code, refinedReason)!
+      return source ? { ...combined, source } : combined
+    }
+    return direct
+  }
+  return nested ?? direct
+}
+
+/**
+ * Strip raw `stderr`, freeform upstream text, and URLs (including path-embedded signatures)
+ * from deterministic non-retryable failure diagnostics before they cross into BufferState / IPC.
+ * Retain only whitelisted refusal codes/reasons and bounded numeric status/exit/platform codes.
+ */
+function sanitizeRefusalDetail(failure: StreamFailure, rawDetail: unknown): ErrorDetails | undefined {
+  const safe: ErrorDetails = {}
+  const inspect = (node: unknown, depth: number) => {
+    if (!node || typeof node !== 'object' || Array.isArray(node) || depth > 8) return
+    const obj = node as Record<string, unknown>
+    if (safe.code === undefined || safe.code === 'restricted') {
+      if (typeof obj.code === 'number' && Number.isSafeInteger(obj.code)) safe.code = obj.code
+      else if (typeof obj.code === 'string' && (
+        Object.hasOwn(STREAM_REFUSAL_REASONS, obj.code)
+        || NON_RETRYABLE_FIXED_CODES.has(obj.code)
+        || (safe.code === undefined && Object.hasOwn(STREAM_REFUSAL_CODES, obj.code))
+      )) {
+        safe.code = obj.code
+      }
+    }
+    if (safe.reason === undefined) {
+      const reason = refusalReasonFor(obj.reason)
+      if (reason) safe.reason = reason
+    }
+    if (safe.status === undefined) {
+      const status = obj.statusCode ?? obj.status
+      if (typeof status === 'number' && Number.isSafeInteger(status) && status >= 100 && status <= 599) safe.status = status
+    }
+    if (safe.exitCode === undefined && typeof obj.exitCode === 'number' && Number.isSafeInteger(obj.exitCode)) {
+      safe.exitCode = obj.exitCode
+    }
+    if (obj.failure !== undefined) inspect(obj.failure, depth + 1)
+    if (obj.detail !== undefined) inspect(obj.detail, depth + 1)
+    if (obj.cause !== undefined) inspect(obj.cause, depth + 1)
+  }
+  inspect(rawDetail, 0)
+  if (safe.code === undefined) safe.code = failure.reason ?? failure.code
+  if (failure.reason && safe.reason === undefined) safe.reason = failure.reason
+  if (failure.status !== undefined && safe.status === undefined) safe.status = failure.status
+  return Object.keys(safe).length > 0 ? safe : undefined
+}
+
+/** True when retrying the exact same stream without user intervention cannot self-heal. */
+export function isNonRetryableStreamFailure(failure: StreamFailure | undefined): boolean {
+  if (!failure) return false
+  if (failure.nonRetryable === true) return true
+  if (isPlatformRefusalFailure(failure)) return true
+  return NON_RETRYABLE_FIXED_CODES.has(failure.code)
 }
 
 /** Rebuild public failures from fixed codes, never from a provider's message or URL. */
@@ -129,25 +314,42 @@ export function classifyNetworkFailure(error: unknown, fallbackStage: StreamFail
   if (error === undefined) return classifyNetworkDetails(undefined, fallbackStage)
   const detail = diagnosticDetails(error)
   const failure = classifyNetworkDetails(detail, fallbackStage)
-  // Avoid growing another wrapper whenever a classified failure is transported again.
   const wrapped = detail.failure
+  if (isNonRetryableStreamFailure(failure)) {
+    const safeDetail = sanitizeRefusalDetail(failure, detail)
+    const { detail: _ignored, ...clean } = failure
+    return safeDetail ? { ...clean, detail: safeDetail } : clean
+  }
+  // Avoid growing another wrapper whenever a classified failure is transported again.
   return { ...failure, detail: wrapped && typeof wrapped === 'object' && !Array.isArray(wrapped) && wrapped.detail
     ? diagnosticDetails(wrapped.detail) : detail }
 }
 function classifyNetworkDetails(error: unknown, fallbackStage: StreamFailureStage = 'connect'): StreamFailure {
+  // Identify structured deterministic refusals across bounded `failure`/`detail`/`cause` wrappers
+  // before falling back to generic `StreamFailureError` wrappers (`upstream-failed`) or TLS wording.
+  const structuredRefusal = extractStructuredRefusal(error)
+  if (structuredRefusal) return structuredRefusal
+
   let current = error
-  const chain: { code?: unknown; status?: unknown; statusCode?: unknown; message?: unknown; cause?: unknown; name?: unknown; reason?: unknown }[] = []
+  const chain: { code?: unknown; status?: unknown; statusCode?: unknown; message?: unknown; cause?: unknown; name?: unknown; reason?: unknown; detail?: unknown; failure?: unknown }[] = []
   for (let depth = 0; current && depth < 8; depth++) {
     if (typeof current !== 'object') break
     const item = current as typeof chain[number]
     chain.push(item)
     if (item.name === 'StreamFailureError' && 'failure' in item) {
-      const failure = (item as { failure?: unknown }).failure
+      const failure = item.failure
       if (failure && typeof failure === 'object') {
         const original = failure as StreamFailure
-        const safe = streamFailureForCode(original.code) ?? classifyNetworkDetails(undefined, original.stage)
+        const fixed = streamFailureForCode(original.code)
+        const safe = fixed ?? classifyNetworkDetails(undefined, original.stage)
         const source = original.source === 'page' || original.source === 'media' ? original.source : undefined
-        return { ...safe, ...(source ? { source } : {}), ...(original.detail === undefined ? {} : { detail: diagnosticDetails(original.detail) }) }
+        const nonRetryable = original.nonRetryable === true || isNonRetryableStreamFailure(safe)
+        return {
+          ...safe,
+          ...(source ? { source } : {}),
+          ...(nonRetryable ? { nonRetryable: true } : {}),
+          ...(original.detail === undefined || nonRetryable ? {} : { detail: diagnosticDetails(original.detail) }),
+        }
       }
     }
     current = item.cause
@@ -162,9 +364,11 @@ function classifyNetworkDetails(error: unknown, fallbackStage: StreamFailureStag
   for (const item of chain) {
     if (item.name === 'ProxyError') {
       const failure = streamFailureForCode(item.reason)
-      if (failure) return failure
+      if (failure) return isNonRetryableStreamFailure(failure) ? { ...failure, nonRetryable: true } : failure
     }
     const code = typeof item.code === 'string' ? item.code : ''
+    const refusal = streamRefusalFor(code, item.reason)
+    if (refusal) return refusal
     const status = item.statusCode ?? item.status
     if (code === 'UND_ERR_PROXY_HANDSHAKE_TIMEOUT') return { stage: 'proxy', code: 'proxy-unreachable', message: '取流代理连接超时' }
     if (status === 407 || /PROXY|PRX_/i.test(code)) return { stage: 'proxy', code: 'proxy-rejected', message: '代理不可达或拒绝连接' }
@@ -178,7 +382,7 @@ function classifyNetworkDetails(error: unknown, fallbackStage: StreamFailureStag
     }
     if (/ERR_TLS|ERR_SSL|TLS_FAILED/i.test(code)) return streamFailureForCode('tls-failed')!
     const known = streamFailureForCode(code)
-    if (known) return known
+    if (known) return isNonRetryableStreamFailure(known) ? { ...known, nonRetryable: true } : known
     const classified = typeof item.message === 'string' ? classifyFfmpegStderr(item.message) : undefined
     if (classified?.stage === 'connect' && fallbackStage === 'proxy' && ['dns-failed', 'connection-refused', 'connection-timeout'].includes(classified.code)) return unreachable()
     if (classified) return classified

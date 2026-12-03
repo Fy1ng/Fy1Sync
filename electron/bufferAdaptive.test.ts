@@ -6,7 +6,9 @@ import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BufferManager, buildFfmpegArgs, parseHlsSegments, type BufferClock, type BufferState, type BufferInput } from './bufferManager'
-import { AdaptivePullError } from './adaptivePuller'
+import { AdaptivePullError, type AdaptivePullOptions } from './adaptivePuller'
+import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
+import { StreamFailureError } from '../server/networkFailure'
 
 const source = { videoUrl: 'https://rr1.googlevideo.com/v?sig=PRIVATE_VIDEO', audioUrl: 'https://rr1.googlevideo.com/a?sig=PRIVATE_AUDIO', videoContainer: 'webm' as const, height: 1440 }
 const input: BufferInput = { url: 'https://rr1.googlevideo.com/hls?sig=PRIVATE_HLS', adaptive: source }
@@ -30,13 +32,13 @@ async function fixture(retainSeconds = 180) {
     callbacks.forEach(fn => fn())
     await new Promise<void>(resolve => setTimeout(resolve, 10))
   }
-  const pulls: { fail: (error: Error) => void; signal: AbortSignal }[] = []
+  const pulls: { fail: (error: Error) => void; signal: AbortSignal; progress?: AdaptivePullOptions['progress'] }[] = []
   const close = vi.fn()
   const manager = new BufferManager({ userDataDir: root, ffmpegPath: 'ffmpeg', clock, retainSeconds, deleteGraceMs: 0,
     adaptiveTransport: async () => ({ audioInput: 'pipe:3', extraPipe: true, close }),
     spawn: (_file, command) => { const child = new Child(); children.push(child); args.push(command); return child },
     pullAdaptive: async (_source, options) => new Promise<void>((_resolve, reject) => {
-      pulls.push({ fail: reject, signal: options.signal })
+      pulls.push({ fail: reject, signal: options.signal, progress: options.progress })
       options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
     }), killTree: async child => { child.kill() },
   })
@@ -196,6 +198,123 @@ describe('adaptive producer in the existing buffer state machine', () => {
       await manager.dispose()
       await rm(root, { recursive: true, force: true })
     }
+  })
+
+  it('tracks pullAdaptive received/written progress under DEFAULT_MEDIA_NETWORK to keep slow startups alive while recovering silent hangs', async () => {
+    const f = await fixture()
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    await f.manager.start('official', async () => ({ ...input, network }))
+    await settle(() => f.pulls.length === 1)
+    expect(typeof f.pulls[0]!.progress).toBe('function')
+
+    // Continuously report received/written progress for 65s (beyond the 50s zero-config idle limit)
+    // before any segment seals -> slow startup must NOT be falsely stalled!
+    f.pulls[0]!.progress!({ track: 'probe', phase: 'received', sq: 0, head: 10, bytes: 0 })
+    for (let step = 1; step <= 65; step++) {
+      if (step % 5 === 0) {
+        f.pulls[0]!.progress!({ track: 'video', phase: 'received', sq: step, head: step + 2, bytes: 65536 })
+        f.pulls[0]!.progress!({ track: 'video', phase: 'written', sq: step, head: step + 2, bytes: 65536 })
+      }
+      await f.advance()
+    }
+    expect(f.children).toHaveLength(1)
+    expect(f.states.some(s => s.state === 'stalled' || s.state === 'reconnecting' || s.state === 'failed')).toBe(false)
+
+    // Once silent (no progress, no packets, no sealed segment) for the bounded zero-config idle window (50s),
+    // BufferManager must stall, abort pullAdaptive, and reconnect.
+    for (let step = 0; step < 52; step++) await f.advance()
+    await settle(() => f.states.some(s => s.state === 'stalled'))
+    expect(f.pulls[0]!.signal.aborted).toBe(true)
+    await settle(() => f.pulls.length >= 2)
+  })
+
+  it('terminates immediately on mid-stream deterministic refusal under DEFAULT_MEDIA_NETWORK without falling back to HLS or looping', async () => {
+    const f = await fixture()
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    let calls = 0
+    const resolve = vi.fn(async () => {
+      calls++
+      if (calls === 1) return { ...input, network }
+      throw new StreamFailureError({
+        stage: 'resolve',
+        code: 'restricted',
+        reason: 'cookies-invalidated',
+        message: 'raw untrusted',
+      })
+    })
+    await f.manager.start('official', resolve)
+    await settle(() => f.pulls.length === 1)
+    await manifest(f, 0)
+    await f.advance()
+    await settle(() => f.current().state === 'ready')
+
+    f.pulls[0]!.fail(new AdaptivePullError('adaptive-expired', 403))
+    await settle(() => f.current().state === 'reconnecting')
+    await f.advance()
+    await settle(() => f.current().state === 'failed')
+    expect(f.current()).toMatchObject({
+      state: 'failed',
+      reason: 'cookies-invalidated',
+      retriesRemaining: 0,
+      failure: { stage: 'resolve', code: 'restricted', reason: 'cookies-invalidated', nonRetryable: true },
+    })
+    for (let i = 0; i < 5; i++) await f.advance()
+    expect(resolve).toHaveBeenCalledTimes(2)
+  })
+
+  it('preserves playback-not-ready/stall failure when aborting pullAdaptive during stall recovery', async () => {
+    const f = await fixture()
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    await f.manager.start('official', async () => ({ ...input, network }))
+    await settle(() => f.pulls.length === 1)
+    // Simulate real pullAdaptive rejecting with a generic abort/network error as soon as run.abort fires.
+    f.pulls[0]!.signal.addEventListener('abort', () => {
+      f.pulls[0]!.fail(Object.assign(new Error('aborted by stall'), { code: 'ECONNRESET' }))
+    }, { once: true })
+
+    for (let step = 0; step < 52; step++) await f.advance()
+    await settle(() => f.states.some(s => s.state === 'reconnecting'))
+    const reconnecting = f.states.find(s => s.state === 'reconnecting')
+    expect(reconnecting?.failure).toMatchObject({ stage: 'playback-not-ready', code: 'playback-not-ready' })
+    expect(reconnecting?.failure?.code).not.toBe('connection-failed')
+  })
+
+  it('never lets final exit refresh clearing an old stderr 404 wipe out a newer adaptive deterministic refusal', async () => {
+    const f = await fixture()
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    await f.manager.start('official', async () => ({ ...input, network }))
+    await settle(() => f.pulls.length === 1)
+    await manifest(f, 0)
+    await f.advance()
+    await settle(() => f.current().state === 'ready')
+
+    // 1. Old transient stderr 404 arrives.
+    f.children[0]!.stderr.write('Server returned 404 Not Found\n')
+    await f.advance()
+
+    // 2. Two unpublished recovery segments are written, then pullAdaptive fails with deterministic login-required.
+    const raw = f.args[0]!.at(-1)!
+    const dir = path.dirname(raw)
+    await writeFile(path.join(dir, 'segment_0_000000002.m4s'), 'm4s-2')
+    await writeFile(path.join(dir, 'segment_0_000000003.m4s'), 'm4s-3')
+    await writeFile(raw, [
+      '#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-MAP:URI="init_0.mp4"',
+      '#EXTINF:2,', 'segment_0_000000000.m4s',
+      '#EXTINF:2,', 'segment_0_000000001.m4s',
+      '#EXTINF:2,', 'segment_0_000000002.m4s',
+      '#EXTINF:2,', 'segment_0_000000003.m4s',
+    ].join('\n') + '\n')
+    f.pulls[0]!.fail(new StreamFailureError({ stage: 'resolve', code: 'login-required', message: 'raw SECRET' }))
+
+    await settle(() => f.current().state === 'failed')
+    expect(f.current()).toMatchObject({
+      state: 'failed',
+      reason: 'login-required',
+      retriesRemaining: 0,
+      failure: { stage: 'resolve', code: 'login-required', nonRetryable: true },
+    })
+    expect(f.states.some(s => s.state === 'reconnecting')).toBe(false)
+    expect(JSON.stringify(f.current())).not.toContain('SECRET')
   })
 })
 

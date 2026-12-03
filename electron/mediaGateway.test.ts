@@ -7,7 +7,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveConfig } from '../server/config'
 import type { NetworkContext } from '../server/networkPolicy'
-import { buildFfmpegArgs, parseHlsSegments } from './bufferManager'
+import { BufferManager, buildFfmpegArgs, parseHlsSegments } from './bufferManager'
 import { MediaGateway } from './mediaGateway'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 
@@ -429,6 +429,232 @@ describe('FFmpeg controlled media gateway', () => {
       const listener = await (media as unknown as { starting: Promise<{ server: Server }> }).starting
       expect(() => listener.server.emit('error', new Error('runtime accept error'))).not.toThrow()
     } finally { listenSpy.mockRestore() }
+  })
+
+  it('clears a stale transient 404 once a subsequent successful media response delivers bytes, and never counts error bodies as media bytes', async () => {
+    let segCalls = 0
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input)
+      if (url === target) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nseg1.ts\n#EXTINF:2,\nseg2.ts\n#EXT-X-ENDLIST\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('seg1.ts')) {
+        return new Response('Not Found body that must not count as media', { status: 404 })
+      }
+      segCalls++
+      if (segCalls === 1) {
+        return new Response('valid-media-bytes', { status: 200, headers: { 'content-type': 'video/mp2t' } })
+      }
+      throw Object.assign(new Error('connection reset'), { code: 'ECONNRESET' })
+    }) as typeof fetch
+
+    const input = await gateway(upstream).register(target, undefined, context())
+    const playlist = await local(input.url)
+    const caps = playlist.body.match(/http:\/\/127\.0\.0\.1:\d+\/media\/[0-9a-f-]{36}/g)!
+    expect(caps).toHaveLength(2)
+
+    // 1. Transient 404 with non-empty body records http-404 and does NOT count error body bytes.
+    expect((await local(caps[0]!)).status).toBe(404)
+    expect(input.readFailure()).toMatchObject({ stage: 'http', code: 'http-404', status: 404 })
+    expect(input.readBytes()).toBe(0)
+
+    // 2. Subsequent successful segment delivers media bytes -> clears stale http-404!
+    const recovered = await local(caps[1]!)
+    expect(recovered.status).toBe(200)
+    expect(recovered.body).toBe('valid-media-bytes')
+    expect(input.readBytes()).toBe(Buffer.byteLength('valid-media-bytes'))
+    expect(input.readFailure()).toBeUndefined()
+
+    // 3. A later connection reset records the real new cause instead of any old 404.
+    expect((await local(caps[1]!)).status).toBe(502)
+    expect(input.readFailure()).toMatchObject({ stage: 'connect', code: 'connection-failed' })
+  })
+
+  it('does not clear an unrecovered segment 403 on a 200 playlist reload or on leftover bytes from an older in-flight response', async () => {
+    let releaseTail!: () => void
+    const tailGate = new Promise<void>(resolve => { releaseTail = resolve })
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input)
+      if (url === target) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nold.ts\n#EXTINF:2,\nblocked.ts\n#EXT-X-ENDLIST\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('old.ts')) {
+        return new Response(new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(new TextEncoder().encode('head-'))
+            await tailGate
+            controller.enqueue(new TextEncoder().encode('tail'))
+            controller.close()
+          },
+        }), { status: 200, headers: { 'content-type': 'video/mp2t' } })
+      }
+      return new Response('Forbidden', { status: 403 })
+    }) as typeof fetch
+
+    const input = await gateway(upstream).register(target, undefined, context())
+    const playlist = await local(input.url)
+    const [oldCap, blockedCap] = playlist.body.match(/http:\/\/127\.0\.0\.1:\d+\/media\/[0-9a-f-]{36}/g)!
+
+    // Start streaming old.ts (responseSeq = 1) and wait until its first chunk arrives.
+    const oldRes = await fetch(oldCap!)
+    const reader = oldRes.body!.getReader()
+    await reader.read()
+
+    // While old.ts is still draining, blocked.ts fails with 403 (seq = 2).
+    expect((await local(blockedCap!)).status).toBe(403)
+    expect(input.readFailure()).toMatchObject({ stage: 'http', code: 'http-403', status: 403 })
+
+    // Leftover bytes from the older in-flight old.ts (responseSeq 1 < seq 2) must NOT clear the 403.
+    releaseTail()
+    while (!(await reader.read()).done) { /* drain */ }
+    expect(input.readFailure()).toMatchObject({ stage: 'http', code: 'http-403', status: 403 })
+
+    // A 200 OK playlist reload alone must also NOT clear an unrecovered segment 403.
+    expect((await local(input.url)).status).toBe(200)
+    expect(input.readFailure()).toMatchObject({ stage: 'http', code: 'http-403', status: 403 })
+  })
+
+  it('assigns responseSeq at upstream header arrival so delayed first bytes or earlier prefetches cannot clear a newer 403', async () => {
+    let releaseFirstByte!: () => void
+    const firstByteGate = new Promise<void>(resolve => { releaseFirstByte = resolve })
+    let releaseBlocked!: () => void
+    const blockedDone = new Promise<void>(resolve => { releaseBlocked = resolve })
+    let slowHeadersReturned = false
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input)
+      if (url === target) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nslow.ts\n#EXTINF:2,\nblocked.ts\n#EXT-X-ENDLIST\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('slow.ts')) {
+        slowHeadersReturned = true
+        return new Response(new ReadableStream<Uint8Array>({
+          async start(controller) {
+            // Wait until blocked.ts has returned 403 BEFORE emitting even the first body byte!
+            await firstByteGate
+            controller.enqueue(new TextEncoder().encode('delayed-first-byte-payload'))
+            controller.close()
+          },
+        }), { status: 200, headers: { 'content-type': 'video/mp2t' } })
+      }
+      releaseBlocked()
+      return new Response('Forbidden', { status: 403 })
+    }) as typeof fetch
+
+    const input = await gateway(upstream).register(target, undefined, context())
+    const playlist = await local(input.url)
+    const [slowCap, blockedCap] = playlist.body.match(/http:\/\/127\.0\.0\.1:\d+\/media\/[0-9a-f-]{36}/g)!
+
+    // Request A (slow.ts) receives 200 headers FIRST, but blocks inside sniffPlaylist before emitting byte 0.
+    const slowPromise = local(slowCap!)
+    await vi.waitFor(() => expect(slowHeadersReturned).toBe(true))
+
+    // Request B (blocked.ts) runs AFTER slow.ts headers arrived and returns 403.
+    expect((await local(blockedCap!)).status).toBe(403)
+    await blockedDone
+    expect(input.readFailure()).toMatchObject({ stage: 'http', code: 'http-403', status: 403 })
+
+    // Now release slow.ts's first byte: its responseSeq was captured at header arrival (< 403 seq),
+    // so delivering slow.ts bytes must NOT erase the newer 403.
+    releaseFirstByte()
+    const slowRes = await slowPromise
+    expect(slowRes.status).toBe(200)
+    expect(slowRes.body).toBe('delayed-first-byte-payload')
+    expect(input.readFailure()).toMatchObject({ stage: 'http', code: 'http-403', status: 403 })
+
+    // Also verify an earlier-prefetched segment consumed AFTER a newer 403 does NOT clear the newer 403.
+    let prefetchedReady = false
+    const prefetchUpstream = vi.fn(async (inputUrl: Parameters<typeof fetch>[0]) => {
+      const url = String(inputUrl)
+      if (url === target) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nfail.ts\n#EXTINF:2,\nprefetched.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('prefetched.ts')) {
+        prefetchedReady = true
+        return new Response('prefetched-media-bytes', { status: 200, headers: { 'content-type': 'video/mp2t' } })
+      }
+      return new Response('Forbidden', { status: 403 })
+    }) as typeof fetch
+    const prefetchedInput = await gateway(prefetchUpstream).register(target, undefined, context())
+    const livePlaylist = await local(prefetchedInput.url)
+    const [failCap, prefetchedCap] = livePlaylist.body.match(/http:\/\/127\.0\.0\.1:\d+\/media\/[0-9a-f-]{36}/g)!
+    // Wait until background prefetch of prefetched.ts has completed (responseSeq captured before fail.ts consumer GET).
+    await vi.waitFor(() => expect(prefetchedReady).toBe(true))
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect((await local(failCap!)).status).toBe(403)
+    expect(prefetchedInput.readFailure()).toMatchObject({ stage: 'http', code: 'http-403', status: 403 })
+    // Consuming the older prefetched.ts cache hit must NOT clear the newer fail.ts 403!
+    const hit = await local(prefetchedCap!)
+    expect(hit.status).toBe(200)
+    expect(hit.body).toBe('prefetched-media-bytes')
+    expect(prefetchedInput.readFailure()).toMatchObject({ stage: 'http', code: 'http-403', status: 403 })
+  })
+
+  it('prevents a recovered gateway 404 from overriding a later BufferManager exit failure', async () => {
+    const { EventEmitter } = await import('node:events')
+    const { PassThrough } = await import('node:stream')
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input)
+      if (url === target) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nmiss.ts\n#EXTINF:2,\nok.ts\n#EXT-X-ENDLIST\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('miss.ts')) return new Response('missing', { status: 404 })
+      return new Response('recovered-video', { status: 200, headers: { 'content-type': 'video/mp2t' } })
+    }) as typeof fetch
+
+    const input = await gateway(upstream).register(target, undefined, context())
+    const playlist = await local(input.url)
+    const [missCap, okCap] = playlist.body.match(/http:\/\/127\.0\.0\.1:\d+\/media\/[0-9a-f-]{36}/g)!
+
+    const root = await mkdtemp(path.join(os.tmpdir(), 'syncer-gw-bm-'))
+    const child = Object.assign(new EventEmitter(), {
+      pid: 99999,
+      stderr: new PassThrough(),
+      stdout: new PassThrough(),
+      kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+    })
+    const states: Array<{ state: string; failure?: { stage: string; code: string } }> = []
+    const manager = new BufferManager({
+      userDataDir: root,
+      ffmpegPath: 'fake-ffmpeg',
+      spawn: () => child,
+      killTree: async proc => { proc.kill('SIGKILL') },
+      maxReconnects: 0,
+      pollIntervalMs: 1000,
+    })
+    manager.subscribe(state => { if (state.role === 'official') states.push(state) })
+    try {
+      await manager.start('official', async () => ({
+        url: input.url,
+        gatewayHls: true,
+        proxyUrl: input.proxyUrl,
+        readFailure: input.readFailure,
+      }))
+      await vi.waitFor(() => expect(states.some(s => s.state === 'buffering')).toBe(true))
+      // Transient 404 happens, then recovers on ok.ts before child exits with a connection reset.
+      expect((await local(missCap!)).status).toBe(404)
+      expect(input.readFailure()?.code).toBe('http-404')
+      expect((await local(okCap!)).status).toBe(200)
+      expect(input.readFailure()).toBeUndefined()
+
+      child.stderr.write('Connection reset by peer\n')
+      child.emit('close', 1)
+      await vi.waitFor(() => expect(states.at(-1)?.state).toBe('failed'))
+      expect(states.at(-1)?.failure).toMatchObject({ stage: 'connect', code: 'connection-failed' })
+      expect(states.at(-1)?.failure?.code).not.toBe('http-404')
+    } finally {
+      await manager.dispose()
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })
 
