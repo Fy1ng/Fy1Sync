@@ -143,10 +143,10 @@ describe('schedule streams', () => {
     expect(tabs[1]).toHaveTextContent('IEM Cologne 2026')
     expect(within(tabs[1]!).getByLabelText('S 级赛事')).toHaveAttribute('data-tier', '1')
 
-    // Heading shows "Major" (not "Major 级").
+    // Heading shows "Valve Major" plate (not "Major 级").
     const heading = screen.getByRole('heading', { level: 3 })
     expect(heading).toHaveTextContent('PGL Major Singapore 2026')
-    expect(heading).toHaveTextContent('Major')
+    expect(heading).toHaveTextContent('Valve Major')
     expect(heading).not.toHaveTextContent('Major 级')
 
     const row = screen.getByRole('listitem', { name: 'MOUZ 对 100 Thieves' })

@@ -196,8 +196,9 @@ export function ScheduleSheet({ onClose, onWatch }: {
       badge: (tier || group.live.length > 0) ? (
         <span className="sched-badges">
           {group.live.length > 0 && <span className="sched-live-dot" aria-label={`${group.live.length} 场进行中`} />}
-          {tier && <span className="sched-tier" data-tier={major ? 'major' : group.tier}
-            aria-label={major ? 'Major 赛事' : `${tier} 级赛事`}>{tier}</span>}
+          {tier && (major
+            ? <MajorBadge label={tier} ariaLabel="Major 赛事" />
+            : <span className="sched-tier" data-tier={group.tier} aria-label={`${tier} 级赛事`}>{tier}</span>)}
         </span>
       ) : undefined,
     }
@@ -314,8 +315,10 @@ function EventPane({ group, titles, now, onWatch }: {
     <div className="sched-pane">
       <h3 className="sched-event display">
         {group.logo && <EventIcon src={group.logo} />}
-        {group.name}
-        {tier && <span className="sched-tier" data-tier={major ? 'major' : group.tier}>{major ? tier : `${tier} 级`}</span>}
+        <span className="sched-event-name">{group.name}</span>
+        {tier && (major
+          ? <MajorBadge label="Valve Major" />
+          : <span className="sched-tier" data-tier={group.tier}>{`${tier} 级`}</span>)}
       </h3>
       {sections.map((section) => group[section.id].length > 0 && (
         <section key={section.id} className="sched-section" aria-label={section.label}>
@@ -405,6 +408,19 @@ function MatchRow({ match, group, titles, now, onWatch }: {
           })}
       </div>
     </li>
+  )
+}
+
+function MajorBadge({ label, ariaLabel }: { label: string; ariaLabel?: string }): React.ReactNode {
+  return (
+    <span className="sched-tier sched-major-plate" data-tier="major" aria-label={ariaLabel}>
+      <span className="sched-major-emblem" aria-hidden="true">
+        <svg viewBox="0 0 12 12" fill="currentColor">
+          <path d="M6 0.8 7.55 4.45 11.2 6 7.55 7.55 6 11.2 4.45 7.55 0.8 6 4.45 4.45Z" />
+        </svg>
+      </span>
+      <span className="sched-major-label">{label}</span>
+    </span>
   )
 }
 

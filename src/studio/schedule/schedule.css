@@ -22,7 +22,7 @@
 }
 
 .studio .sched .side-tabs {
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: 236px minmax(0, 1fr);
 }
 
 .studio .sched .side-nav [role='tab'] {
@@ -37,6 +37,35 @@
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
+}
+
+/* Give Major events a two-row sidebar layout so the full tournament name never gets squeezed by the plate. */
+.studio .sched .side-nav [role='tab']:has(.sched-tier[data-tier='major']) {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  align-items: center;
+  column-gap: 9px;
+  row-gap: 5px;
+  padding-block: 8px;
+}
+
+.studio .sched .side-nav [role='tab']:has(.sched-tier[data-tier='major']) .sched-icon {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  align-self: center;
+}
+
+.studio .sched .side-nav [role='tab']:has(.sched-tier[data-tier='major']) .side-tab-label {
+  grid-column: 2;
+  grid-row: 1;
+  -webkit-line-clamp: 3;
+}
+
+.studio .sched .side-nav [role='tab']:has(.sched-tier[data-tier='major']) .sched-badges {
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: start;
 }
 
 /*
@@ -347,7 +376,7 @@
 
 @media (max-width: 1100px) {
   .studio .sched .side-tabs {
-    grid-template-columns: 180px minmax(0, 1fr);
+    grid-template-columns: 204px minmax(0, 1fr);
   }
 
   .studio .match {
@@ -382,10 +411,88 @@
 }
 
 .studio .sched-tier[data-tier='major'] {
-  color: var(--ink);
-  background: var(--drift);
-  box-shadow: none;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  height: 19px;
+  padding: 0;
+  margin-inline: 2px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  text-transform: uppercase;
+  border-radius: 3px;
+  border: 1px solid rgb(240 186 78 / 62%);
+  background: linear-gradient(180deg, #241d11 0%, #15120d 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 232 166 / 22%),
+    0 0 10px rgb(240 176 63 / 15%);
+  transform: skewX(-10deg);
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.studio .sched-major-plate::after {
+  content: '';
+  position: absolute;
+  inset: -40% auto -40% -65%;
+  width: 48%;
+  background: linear-gradient(
+    105deg,
+    transparent 0%,
+    rgb(255 248 220 / 5%) 30%,
+    rgb(255 248 220 / 55%) 50%,
+    rgb(255 248 220 / 5%) 70%,
+    transparent 100%
+  );
+  transform: translateX(-120%) skewX(-18deg);
+  pointer-events: none;
+  animation: sched-major-sheen 4.6s cubic-bezier(0.3, 0.7, 0.25, 1) infinite;
+}
+
+.studio .sched-major-emblem {
+  display: inline-grid;
+  place-items: center;
+  align-self: stretch;
+  padding: 0 5px;
+  background: linear-gradient(160deg, #fde49e 0%, #df9d28 100%);
+  color: #161004;
+}
+
+.studio .sched-major-emblem svg {
+  width: 10px;
+  height: 10px;
+  transform: skewX(10deg);
+}
+
+.studio .sched-major-label {
+  display: inline-block;
   padding: 0 6px;
+  color: #f8db8c;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
+  transform: skewX(10deg);
+}
+
+@keyframes sched-major-sheen {
+  0%,
+  74% {
+    transform: translateX(-120%) skewX(-18deg);
+  }
+
+  94%,
+  100% {
+    transform: translateX(460%) skewX(-18deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studio .sched-major-plate::after {
+    animation: none;
+    opacity: 0;
+  }
 }
 
 .studio .sched-tier[data-tier='1'] {
@@ -401,12 +508,37 @@
 
 .studio .sched-event {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 12px;
+}
+
+.studio .sched-event-name {
+  min-width: 0;
 }
 
 .studio .sched-event .sched-tier {
   font-family: var(--cjk);
   height: 22px;
   font-size: 12px;
+}
+
+.studio .sched-event .sched-tier[data-tier='major'] {
+  font-family: var(--mono);
+  height: 24px;
+  font-size: 12px;
+  letter-spacing: 0.1em;
+}
+
+.studio .sched-event .sched-major-emblem {
+  padding: 0 6px;
+}
+
+.studio .sched-event .sched-major-emblem svg {
+  width: 12px;
+  height: 12px;
+}
+
+.studio .sched-event .sched-major-label {
+  padding: 0 8px;
 }
