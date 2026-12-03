@@ -672,4 +672,645 @@ describe('media fetch and HLS', () => {
       await f.registry.dispose()
     }
   })
+
+  it('deduplicates concurrent GETs joining an in-flight prefetch and cleans up single-use cache state after delivery', async () => {
+    let releaseSeg!: () => void
+    const segGate = new Promise<void>(resolve => { releaseSeg = resolve })
+    const segFetches: string[] = []
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input)
+      if (url.endsWith('.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nshared.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      segFetches.push(url)
+      await segGate
+      return new Response('shared-segment-bytes', { headers: { 'content-type': 'video/mp2t' } })
+    }) as unknown as typeof fetch
+
+    const f = fixture(PLAYLIST, { fetchImpl: upstream, publicOrigin: 'http://127.0.0.1:4321' })
+    try {
+      const pl = await (await f.registry.handle(request(f.url.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const segCap = pl.split('\n').find(line => line.startsWith('http://127.0.0.1:4321/media/'))!
+      const appUrl = segCap.replace('http://127.0.0.1:4321', 'app://app')
+      await vi.waitFor(() => expect(segFetches).toHaveLength(1))
+
+      // Two concurrent GETs arrive while the prefetch is still in-flight.
+      const req1 = f.registry.handle(request(appUrl))
+      const req2 = f.registry.handle(request(appUrl))
+      await Promise.resolve()
+      expect(segFetches).toHaveLength(1)
+
+      releaseSeg()
+      const [res1, res2] = await Promise.all([req1, req2])
+      expect(res1.status).toBe(200)
+      expect(res2.status).toBe(200)
+      expect(await res1.text()).toBe('shared-segment-bytes')
+      expect(await res2.text()).toBe('shared-segment-bytes')
+      // Only a single upstream fetch ever happened!
+      expect(segFetches).toHaveLength(1)
+      // Once delivered to concurrent waiters, the entry must not remain pinned in RAM.
+      const state = f.registry as unknown as { prefetched: Map<string, unknown>; prefetchedBytes: number; prefetchedInflight: number }
+      expect(state.prefetched.size).toBe(0)
+      expect(state.prefetchedBytes).toBe(0)
+      expect(state.prefetchedInflight).toBe(0)
+    } finally {
+      releaseSeg()
+      await f.registry.dispose()
+    }
+  })
+
+  it('keeps an in-flight shared prefetch alive when only one of two concurrent GETs aborts, and aborts once all waiters cancel', async () => {
+    const signals: AbortSignal[] = []
+    const pending: Array<() => void> = []
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0], init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\ns1.ts\n#EXTINF:2,\ns2.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (init.signal) signals.push(init.signal)
+      return await new Promise<Response>((resolve, reject) => {
+        const onAbort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        init.signal?.addEventListener('abort', onAbort, { once: true })
+        pending.push(() => {
+          init.signal?.removeEventListener('abort', onAbort)
+          resolve(new Response(`ok:${url}`, { headers: { 'content-type': 'video/mp2t' } }))
+        })
+      })
+    }) as unknown as typeof fetch
+
+    const f = fixture(PLAYLIST, { fetchImpl: upstream, publicOrigin: 'http://127.0.0.1:4321' })
+    try {
+      const pl = await (await f.registry.handle(request(f.url.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const caps = pl.split('\n').filter(line => line.startsWith('http://127.0.0.1:4321/media/'))
+      await vi.waitFor(() => expect(signals).toHaveLength(2))
+
+      // s1.ts: two concurrent GETs; abort first -> prefetch stays alive -> second succeeds without duplicate fetch.
+      const s1Url = caps[0]!.replace('http://127.0.0.1:4321', 'app://app')
+      const abort1 = new AbortController()
+      const get1 = f.registry.handle(new Request(s1Url, { signal: abort1.signal }))
+      const get2 = f.registry.handle(request(s1Url))
+      await Promise.resolve()
+      abort1.abort()
+      const r1 = await get1
+      expect(r1.status).toBe(504)
+      expect(signals[0]!.aborted).toBe(false)
+      pending[0]!()
+      const r2 = await get2
+      expect(r2.status).toBe(200)
+      expect(await r2.text()).toContain('s1.ts')
+      expect(signals).toHaveLength(2)
+
+      // s2.ts: two concurrent GETs; both abort -> upstream prefetch signal aborts and map cleans up.
+      const s2Url = caps[1]!.replace('http://127.0.0.1:4321', 'app://app')
+      const abortA = new AbortController()
+      const abortB = new AbortController()
+      const gA = f.registry.handle(new Request(s2Url, { signal: abortA.signal }))
+      const gB = f.registry.handle(new Request(s2Url, { signal: abortB.signal }))
+      await Promise.resolve()
+      abortA.abort()
+      await gA
+      expect(signals[1]!.aborted).toBe(false)
+      abortB.abort()
+      await gB
+      expect(signals[1]!.aborted).toBe(true)
+      const state = f.registry as unknown as { prefetched: Map<string, unknown>; prefetchedBytes: number; prefetchedInflight: number }
+      await vi.waitFor(() => expect(state.prefetchedInflight).toBe(0))
+      expect(state.prefetched.size).toBe(0)
+      expect(state.prefetchedBytes).toBe(0)
+    } finally {
+      while (pending.length) pending.pop()!()
+      await f.registry.dispose()
+    }
+  })
+
+  it('preserves the full consumer timeout budget for fallback fetches after a slow failing prefetch', async () => {
+    let segAttempts = 0
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0], init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nslow.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      const attempt = ++segAttempts
+      // Attempt 1 (prefetch): waits 70ms (almost the entire 90ms budget) then returns 500 -> prefetch returns null.
+      // Attempt 2 (consumer fallback): waits 55ms -> total wall time ~125ms > 90ms, must still succeed!
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => { clearTimeout(timer); reject(Object.assign(new Error('aborted'), { name: 'AbortError' })) }
+        const timer = setTimeout(() => { init.signal?.removeEventListener('abort', onAbort); resolve() }, attempt === 1 ? 70 : 55)
+        init.signal?.addEventListener('abort', onAbort, { once: true })
+      })
+      if (attempt === 1) return new Response('prefetch failed', { status: 500 })
+      return new Response('fallback-ok', { status: 200, headers: { 'content-type': 'video/mp2t' } })
+    }) as unknown as typeof fetch
+
+    const f = fixture(PLAYLIST, {
+      config: { ...resolveConfig({}).proxy, requestTimeoutMs: 90 },
+      fetchImpl: upstream,
+      publicOrigin: 'http://127.0.0.1:4321',
+    })
+    try {
+      const pl = await (await f.registry.handle(request(f.url.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const segCap = pl.split('\n').find(line => line.startsWith('http://127.0.0.1:4321/media/'))!
+      await vi.waitFor(() => expect(segAttempts).toBe(1))
+      const res = await f.registry.handle(request(segCap.replace('http://127.0.0.1:4321', 'app://app')))
+      expect(res.status).toBe(200)
+      expect(await res.text()).toBe('fallback-ok')
+      expect(segAttempts).toBe(2)
+    } finally {
+      await f.registry.dispose()
+    }
+  })
+
+  it('accounts shared prefetched delivery buffers inside the 64 MiB budget until the last consumer finishes or cancels', async () => {
+    const segSize = 16 * 1_048_576
+    const sharedBytes = new Uint8Array(segSize)
+    sharedBytes.fill(0x5a)
+    let releaseSeg!: () => void
+    const segGate = new Promise<void>(resolve => { releaseSeg = resolve })
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input)
+      if (url.endsWith('.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nlarge.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      await segGate
+      return new Response(sharedBytes, { headers: { 'content-type': 'video/mp2t' } })
+    }) as unknown as typeof fetch
+
+    const f = fixture(PLAYLIST, { fetchImpl: upstream, publicOrigin: 'http://127.0.0.1:4321' })
+    const state = f.registry as unknown as {
+      prefetchedBytes: number
+      prefetchedInflightBytes: number
+      prefetchedDeliveryBytes: number
+    }
+    try {
+      const pl = await (await f.registry.handle(request(f.url.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const segCap = pl.split('\n').find(line => line.startsWith('http://127.0.0.1:4321/media/'))!
+      const appUrl = segCap.replace('http://127.0.0.1:4321', 'app://app')
+
+      // Two concurrent GETs join the in-flight 16 MiB prefetch.
+      const p1 = f.registry.handle(request(appUrl))
+      const p2 = f.registry.handle(request(appUrl))
+      await Promise.resolve()
+      releaseSeg()
+      const [r1, r2] = await Promise.all([p1, p2])
+      expect(r1.status).toBe(200)
+      expect(r2.status).toBe(200)
+      // Shared buffer must be counted ONCE in prefetchedDeliveryBytes (16 MiB, not duplicated to 32 MiB and not 0).
+      expect(state.prefetchedBytes).toBe(0)
+      expect(state.prefetchedDeliveryBytes).toBe(segSize)
+
+      // Draining only consumer 1 keeps the shared 16 MiB accounted while consumer 2 is still reading.
+      const reader1 = r1.body!.getReader()
+      let total1 = 0
+      let chunks1 = 0
+      while (chunks1 < 255) {
+        const chunk = await reader1.read()
+        expect(chunk.done).toBe(false)
+        total1 += chunk.value!.byteLength
+        chunks1++
+      }
+      // After reading 255 of 256 chunks, budget must STILL hold the full 16 MiB (no premature release).
+      expect(state.prefetchedDeliveryBytes).toBe(segSize)
+      const finalChunk = await reader1.read()
+      expect(finalChunk.done).toBe(false)
+      total1 += finalChunk.value!.byteLength
+      expect(total1).toBe(segSize)
+      // Still accounted until EOF pull or cancel!
+      expect(state.prefetchedDeliveryBytes).toBe(segSize)
+      const eof1 = await reader1.read()
+      expect(eof1.done).toBe(true)
+      // Consumer 2 still holds a reference.
+      expect(state.prefetchedDeliveryBytes).toBe(segSize)
+
+      // Cancelling consumer 2 releases the last reference and drops prefetchedDeliveryBytes back to 0.
+      const reader2 = r2.body!.getReader()
+      const firstChunk = await reader2.read()
+      expect(firstChunk.done).toBe(false)
+      expect(firstChunk.value!.byteLength).toBeGreaterThan(0)
+      await reader2.cancel()
+      expect(state.prefetchedDeliveryBytes).toBe(0)
+      expect(state.prefetchedInflightBytes).toBe(0)
+    } finally {
+      releaseSeg()
+      await f.registry.dispose()
+    }
+  })
+
+  it('prevents premature abort-bypass on the final shared chunk, withholds onBytes on aborted pre-read hits, and enforces the 64 MiB budget on shared error bodies', async () => {
+    const segSize = 16 * 1_048_576
+    const segPayload = new Uint8Array(segSize)
+    segPayload.fill(0x33)
+    const errBody64KiB = new Uint8Array(64 * 1024).fill(0x45)
+    let holdErrPrefetch!: () => void
+    const errPrefetchGate = new Promise<void>(resolve => { holdErrPrefetch = resolve })
+    let errAttempts = 0
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input)
+      if (url.endsWith('main.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\ns1.ts\n#EXTINF:2,\ns2.ts\n#EXTINF:2,\ns3.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('extra.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\ns4.ts\n#EXTINF:2,\ne1.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('e1.ts')) {
+        const attempt = ++errAttempts
+        if (attempt === 1) {
+          await errPrefetchGate
+          return new Response('prefetch fail', { status: 500 })
+        }
+        return new Response(errBody64KiB, { status: 403, headers: { 'content-type': 'text/plain' } })
+      }
+      return new Response(segPayload, { status: 200, headers: { 'content-type': 'video/mp2t' } })
+    }) as unknown as typeof fetch
+
+    const deliveredBytes: number[] = []
+    const f = fixture(PLAYLIST, {
+      fetchImpl: upstream,
+      publicOrigin: 'http://127.0.0.1:4321',
+      onBytes: bytes => deliveredBytes.push(bytes),
+    })
+    const state = f.registry as unknown as {
+      prefetchedBytes: number
+      prefetchedInflightBytes: number
+      prefetchedDeliveryBytes: number
+    }
+    const openReaders: ReadableStreamDefaultReader<Uint8Array>[] = []
+    try {
+      const mainUrl = f.registry.register('https://video-weaver.ttvnw.net/live/main.m3u8')
+      const pl1 = await (await f.registry.handle(request(mainUrl.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const caps1 = pl1.split('\n').filter(line => line.startsWith('http://127.0.0.1:4321/media/'))
+      await vi.waitFor(() => expect(state.prefetchedBytes).toBe(48 * 1_048_576))
+
+      // 1. Aborting immediately after consumePrefetch (before reading chunk 0) must NOT fire onBytes.
+      const preReadAbort = new AbortController()
+      const abortedRes = await f.registry.handle(new Request(caps1[0]!.replace('http://127.0.0.1:4321', 'app://app'), { signal: preReadAbort.signal }))
+      expect(deliveredBytes).toHaveLength(0)
+      preReadAbort.abort()
+      await expect(abortedRes.body!.getReader().read()).rejects.toThrow()
+      expect(deliveredBytes).toHaveLength(0)
+      expect(state.prefetchedDeliveryBytes).toBe(0)
+
+      // 2. Reading 255 of 256 chunks keeps delivery bytes accounted and rejects chunk 256 on abort.
+      const midAbort = new AbortController()
+      const midRes = await f.registry.handle(new Request(caps1[1]!.replace('http://127.0.0.1:4321', 'app://app'), { signal: midAbort.signal }))
+      const midReader = midRes.body!.getReader()
+      for (let i = 0; i < 255; i++) {
+        const next = await midReader.read()
+        expect(next.done).toBe(false)
+      }
+      expect(state.prefetchedDeliveryBytes).toBe(segSize)
+      midAbort.abort()
+      await expect(midReader.read()).rejects.toThrow()
+      expect(state.prefetchedDeliveryBytes).toBe(0)
+
+      // 3. Pin 64 MiB (4 × 16 MiB) in active shared deliveries + cache, then trigger a shared fallback
+      //    403 with a 64 KiB body: total prefetch memory must NEVER exceed 64 MiB (error body bypasses).
+      const r3 = await f.registry.handle(request(caps1[2]!.replace('http://127.0.0.1:4321', 'app://app')))
+      openReaders.push(r3.body!.getReader())
+      await openReaders.at(-1)!.read()
+      const extraUrl = f.registry.register('https://video-weaver.ttvnw.net/live/extra.m3u8')
+      const pl2 = await (await f.registry.handle(request(extraUrl.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const caps2 = pl2.split('\n').filter(line => line.startsWith('http://127.0.0.1:4321/media/'))
+      await vi.waitFor(() => expect(errAttempts).toBe(1))
+      // Pin 3 more 16 MiB shared deliveries so prefetchedDeliveryBytes reaches 64 MiB.
+      // (Re-fetch main/s1, s2 via direct streaming won't pin delivery, so pin via 3 distinct prefetched roots.)
+      const extraRoots = ['x1.m3u8', 'x2.m3u8'].map(name => f.registry.register(`https://video-weaver.ttvnw.net/live/${name}`))
+      const extraUpstream = vi.mocked(upstream)
+      const baseImpl = extraUpstream.getMockImplementation()!
+      extraUpstream.mockImplementation(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const url = String(input)
+        if (url.endsWith('x1.m3u8')) return new Response('#EXTM3U\n#EXTINF:2,\nx1.ts\n', { headers: { 'content-type': 'application/vnd.apple.mpegurl' } })
+        if (url.endsWith('x2.m3u8')) return new Response('#EXTM3U\n#EXTINF:2,\nx2.ts\n', { headers: { 'content-type': 'application/vnd.apple.mpegurl' } })
+        return baseImpl(input, init)
+      })
+      for (const rootUrl of [caps2[0]!, ...(await Promise.all(extraRoots.map(async u => {
+        const text = await (await f.registry.handle(request(u.replace('http://127.0.0.1:4321', 'app://app')))).text()
+        return text.split('\n').find(line => line.startsWith('http://127.0.0.1:4321/media/'))!
+      })))]) {
+        const res = await f.registry.handle(request(rootUrl.replace('http://127.0.0.1:4321', 'app://app')))
+        const reader = res.body!.getReader()
+        openReaders.push(reader)
+        await reader.read()
+      }
+      expect(state.prefetchedDeliveryBytes).toBe(64 * 1_048_576)
+
+      // Now 2 concurrent GETs join failing e1.ts prefetch -> shared fallback receives 403 + 64 KiB body,
+      // which must be rejected by the 64 MiB budget and bypass cleanly without exceeding 64 MiB.
+      const e1AppUrl = caps2[1]!.replace('http://127.0.0.1:4321', 'app://app')
+      const eReq1 = f.registry.handle(request(e1AppUrl))
+      const eReq2 = f.registry.handle(request(e1AppUrl))
+      await Promise.resolve()
+      holdErrPrefetch()
+      const [eRes1, eRes2] = await Promise.all([eReq1, eReq2])
+      expect(state.prefetchedBytes + state.prefetchedInflightBytes + state.prefetchedDeliveryBytes).toBeLessThanOrEqual(64 * 1_048_576)
+      expect(eRes1.status).toBe(403)
+      expect(eRes2.status).toBe(403)
+      expect((await eRes1.arrayBuffer()).byteLength).toBe(64 * 1024)
+      expect((await eRes2.arrayBuffer()).byteLength).toBe(64 * 1024)
+    } finally {
+      holdErrPrefetch()
+      for (const reader of openReaders) await reader.cancel().catch(() => {})
+      await f.registry.dispose()
+      expect(state.prefetchedDeliveryBytes).toBe(0)
+    }
+  })
+
+  it('coalesces concurrent GET fallbacks into a single upstream request after a failed in-flight prefetch with per-waiter abort isolation', async () => {
+    let segAttempts = 0
+    const signals: AbortSignal[] = []
+    let releasePrefetch!: () => void
+    const prefetchGate = new Promise<void>(resolve => { releasePrefetch = resolve })
+    let releaseFallback!: () => void
+    const fallbackGate = new Promise<void>(resolve => { releaseFallback = resolve })
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0], init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\ncoalesce.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      const attempt = ++segAttempts
+      if (init.signal) signals.push(init.signal)
+      if (attempt === 1) {
+        // Prefetch fails with HTTP 404 after consumers have joined.
+        await prefetchGate
+        return new Response('missing on prefetch', { status: 404 })
+      }
+      // Single shared fallback fetch serves all surviving waiters.
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        init.signal?.addEventListener('abort', onAbort, { once: true })
+        void fallbackGate.then(() => { init.signal?.removeEventListener('abort', onAbort); resolve() })
+      })
+      return new Response('coalesced-fallback-body', { status: 200, headers: { 'content-type': 'video/mp2t' } })
+    }) as unknown as typeof fetch
+
+    const f = fixture(PLAYLIST, {
+      config: { ...resolveConfig({}).proxy, requestTimeoutMs: 500 },
+      fetchImpl: upstream,
+      publicOrigin: 'http://127.0.0.1:4321',
+    })
+    try {
+      const pl = await (await f.registry.handle(request(f.url.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const segCap = pl.split('\n').find(line => line.startsWith('http://127.0.0.1:4321/media/'))!
+      const appUrl = segCap.replace('http://127.0.0.1:4321', 'app://app')
+      await vi.waitFor(() => expect(segAttempts).toBe(1))
+
+      // Three concurrent GETs join the failing prefetch; waiter 1 aborts during shared fallback,
+      // while waiters 2 & 3 both receive the single coalesced fallback response (only 2 upstream fetches total).
+      const abort1 = new AbortController()
+      const g1 = f.registry.handle(new Request(appUrl, { signal: abort1.signal }))
+      const g2 = f.registry.handle(request(appUrl))
+      const g3 = f.registry.handle(request(appUrl))
+      await Promise.resolve()
+
+      releasePrefetch()
+      await vi.waitFor(() => expect(segAttempts).toBe(2))
+      expect(segAttempts).toBe(2)
+
+      // A late-arriving 4th concurrent GET arriving while the shared fallback is still in-flight
+      // must join the SAME shared fallback without issuing a 3rd upstream request.
+      const g4 = f.registry.handle(request(appUrl))
+      await Promise.resolve()
+      expect(segAttempts).toBe(2)
+
+      abort1.abort()
+      const r1 = await g1
+      expect(r1.status).toBe(504)
+      expect(signals[1]!.aborted).toBe(false)
+
+      releaseFallback()
+      const [r2, r3, r4] = await Promise.all([g2, g3, g4])
+      expect(r2.status).toBe(200)
+      expect(r3.status).toBe(200)
+      expect(r4.status).toBe(200)
+      expect(await r2.text()).toBe('coalesced-fallback-body')
+      expect(await r3.text()).toBe('coalesced-fallback-body')
+      expect(await r4.text()).toBe('coalesced-fallback-body')
+      expect(segAttempts).toBe(2)
+      const state = f.registry as unknown as { prefetchedDeliveryBytes: number; prefetchedInflightBytes: number }
+      expect(state.prefetchedDeliveryBytes).toBe(0)
+      expect(state.prefetchedInflightBytes).toBe(0)
+    } finally {
+      releasePrefetch()
+      releaseFallback()
+      await f.registry.dispose()
+    }
+  })
+
+  it('assigns shared fallback 403 failure seq at header arrival and bypasses headerless sharing for specific Accept negotiation headers', async () => {
+    let releaseErrPrefetch!: () => void
+    const errPrefetchGate = new Promise<void>(resolve => { releaseErrPrefetch = resolve })
+    let releaseErrBody!: () => void
+    const errBodyGate = new Promise<void>(resolve => { releaseErrBody = resolve })
+    let errHeadersSent = false
+    let errAttempts = 0
+    const upstream = vi.fn(async (input: Parameters<typeof fetch>[0], init: RequestInit = {}) => {
+      const url = String(input)
+      if (url.endsWith('.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\ngood.ts\n#EXTINF:2,\nfill.ts\n#EXTINF:2,\nbad.ts\n#EXTINF:2,\nneg.mp4\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('bad.ts')) {
+        const attempt = ++errAttempts
+        if (attempt === 1) {
+          await errPrefetchGate
+          return new Response('prefetch miss', { status: 500 })
+        }
+        errHeadersSent = true
+        return new Response(new ReadableStream<Uint8Array>({
+          async start(controller) {
+            await errBodyGate
+            controller.enqueue(new TextEncoder().encode('slow-403-error-body'))
+            controller.close()
+          },
+        }), { status: 403, headers: { 'content-type': 'text/plain' } })
+      }
+      if (url.endsWith('neg.mp4')) {
+        const hdrs = new Headers(init.headers as HeadersInit | undefined)
+        if (hdrs.get('accept') !== 'video/mp4') {
+          return new Response('Not Acceptable', { status: 406 })
+        }
+        return new Response('mp4-negotiated', { status: 200, headers: { 'content-type': 'video/mp4' } })
+      }
+      return new Response('fresh-200-media', { status: 200, headers: { 'content-type': 'video/mp2t' } })
+    }) as unknown as typeof fetch
+
+    const events: Array<{ kind: 'failure' | 'bytes'; seq: number }> = []
+    const f = fixture(PLAYLIST, {
+      fetchImpl: upstream,
+      publicOrigin: 'http://127.0.0.1:4321',
+      onFailure: (_failure, _net, meta) => events.push({ kind: 'failure', seq: meta?.seq ?? 0 }),
+      onBytes: (_bytes, _net, meta) => events.push({ kind: 'bytes', seq: meta?.responseSeq ?? 0 }),
+    })
+    try {
+      const pl = await (await f.registry.handle(request(f.url.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const [goodCap, _fillCap, badCap, negCap] = pl.split('\n').filter(line => line.startsWith('http://127.0.0.1:4321/media/'))
+      await vi.waitFor(() => expect(errAttempts).toBe(1))
+
+      // 1. Two concurrent GETs trigger shared fallback on bad.ts -> 403 headers arrive BEFORE good.ts 200.
+      const badUrl = badCap!.replace('http://127.0.0.1:4321', 'app://app')
+      const b1 = f.registry.handle(request(badUrl))
+      const b2 = f.registry.handle(request(badUrl))
+      await Promise.resolve()
+      releaseErrPrefetch()
+      await vi.waitFor(() => expect(errHeadersSent).toBe(true))
+      // Ensure 403 failure was recorded immediately at header arrival, before error body completes.
+      await vi.waitFor(() => expect(events.some(e => e.kind === 'failure')).toBe(true))
+
+      // Newer good.ts 200 arrives and delivers bytes while bad.ts error body is still pending.
+      const goodRes = await f.registry.handle(request(goodCap!.replace('http://127.0.0.1:4321', 'app://app')))
+      expect(await goodRes.text()).toBe('fresh-200-media')
+      const failureSeq = events.find(e => e.kind === 'failure')!.seq
+      const goodBytesSeq = events.find(e => e.kind === 'bytes')!.seq
+      expect(goodBytesSeq).toBeGreaterThan(failureSeq)
+
+      // Now finish draining bad.ts's slow 403 error body: must NOT emit a newer failure seq!
+      const failureCountBefore = events.filter(e => e.kind === 'failure').length
+      releaseErrBody()
+      const [br1, br2] = await Promise.all([b1, b2])
+      expect(br1.status).toBe(403)
+      expect(br2.status).toBe(403)
+      expect(await br1.text()).toBe('slow-403-error-body')
+      expect(await br2.text()).toBe('slow-403-error-body')
+      expect(events.filter(e => e.kind === 'failure')).toHaveLength(failureCountBefore)
+
+      // 2. Concurrent GETs with specific Accept: video/mp4 bypass headerless prefetch/fallback and succeed with 200.
+      const negUrl = negCap!.replace('http://127.0.0.1:4321', 'app://app')
+      const [nr1, nr2] = await Promise.all([
+        f.registry.handle(new Request(negUrl, { headers: { accept: 'video/mp4' } })),
+        f.registry.handle(new Request(negUrl, { headers: { accept: 'video/mp4' } })),
+      ])
+      expect(nr1.status).toBe(200)
+      expect(nr2.status).toBe(200)
+      expect(await nr1.text()).toBe('mp4-negotiated')
+      expect(await nr2.text()).toBe('mp4-negotiated')
+
+      // 3. If a shared fallback 403 error body later throws ECONNRESET after a newer 200 has
+      //    delivered media bytes, it must NOT emit a second onFailure with a higher seq.
+      let releaseResetPrefetch!: () => void
+      const resetPrefetchGate = new Promise<void>(resolve => { releaseResetPrefetch = resolve })
+      let failResetBody!: () => void
+      const resetBodyGate = new Promise<void>(resolve => { failResetBody = resolve })
+      let resetHeadersSent = false
+      let resetAttempts = 0
+      const baseUpstream = vi.mocked(upstream).getMockImplementation()!
+      vi.mocked(upstream).mockImplementation(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const url = String(input)
+        if (url.endsWith('reset.m3u8')) {
+          return new Response('#EXTM3U\n#EXTINF:2,\nok2.ts\n#EXTINF:2,\nf1.ts\n#EXTINF:2,\nf2.ts\n#EXTINF:2,\nbadreset.ts\n', {
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          })
+        }
+        if (url.endsWith('badreset.ts')) {
+          const attempt = ++resetAttempts
+          if (attempt === 1) {
+            await resetPrefetchGate
+            return new Response('prefetch miss', { status: 500 })
+          }
+          resetHeadersSent = true
+          return new Response(new ReadableStream<Uint8Array>({
+            async start(controller) {
+              await resetBodyGate
+              controller.error(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }))
+            },
+          }), { status: 403, headers: { 'content-type': 'text/plain' } })
+        }
+        return baseUpstream(input, init)
+      })
+      const resetPlUrl = f.registry.register('https://video-weaver.ttvnw.net/live/reset.m3u8')
+      const resetPl = await (await f.registry.handle(request(resetPlUrl.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const resetCaps = resetPl.split('\n').filter(line => line.startsWith('http://127.0.0.1:4321/media/'))
+      const ok2Cap = resetCaps[0]!
+      const badResetCap = resetCaps[3]!
+      await vi.waitFor(() => expect(resetAttempts).toBe(1))
+
+      const badResetUrl = badResetCap.replace('http://127.0.0.1:4321', 'app://app')
+      const rReset1 = f.registry.handle(request(badResetUrl))
+      const rReset2 = f.registry.handle(request(badResetUrl))
+      await Promise.resolve()
+      const failuresBeforeReset = events.filter(e => e.kind === 'failure').length
+      releaseResetPrefetch()
+      await vi.waitFor(() => expect(resetHeadersSent).toBe(true))
+      await vi.waitFor(() => expect(events.filter(e => e.kind === 'failure')).toHaveLength(failuresBeforeReset + 1))
+
+      const ok2Res = await f.registry.handle(request(ok2Cap.replace('http://127.0.0.1:4321', 'app://app')))
+      expect(await ok2Res.text()).toBe('fresh-200-media')
+      const resetFailureSeq = events.filter(e => e.kind === 'failure').at(-1)!.seq
+      const ok2BytesSeq = events.filter(e => e.kind === 'bytes').at(-1)!.seq
+      expect(ok2BytesSeq).toBeGreaterThan(resetFailureSeq)
+
+      // Now error the slow 403 body stream: consumers get 502, but NO new onFailure event fires.
+      failResetBody()
+      const [rr1, rr2] = await Promise.all([rReset1, rReset2])
+      expect(rr1.status).toBe(502)
+      expect(rr2.status).toBe(502)
+      expect(events.filter(e => e.kind === 'failure')).toHaveLength(failuresBeforeReset + 1)
+
+      // 4. Non-shared streaming 403 whose error body later TIMES OUT after a newer 200 delivered
+      //    media bytes must ALSO NOT emit a second connection-timeout failure on onStreamAbort.
+      const timeoutEvents: Array<{ kind: 'failure' | 'bytes'; seq: number; code?: string }> = []
+      const timeoutUpstream = vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const url = String(input)
+        if (url.endsWith('t.m3u8')) {
+          return new Response('#EXTM3U\n#EXTINF:2,\nstall403.ts\n#EXTINF:2,\nhealthy.ts\n#EXT-X-ENDLIST\n', {
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          })
+        }
+        if (url.endsWith('stall403.ts')) {
+          return new Response(new ReadableStream<Uint8Array>({
+            start(controller) {
+              init?.signal?.addEventListener('abort', () => {
+                try { controller.error(new Error('aborted')) } catch { /* Closed. */ }
+              }, { once: true })
+            },
+          }), { status: 403, headers: { 'content-type': 'text/plain' } })
+        }
+        return new Response('healthy-200-bytes', { status: 200, headers: { 'content-type': 'video/mp2t' } })
+      }) as unknown as typeof fetch
+      const tf = fixture(PLAYLIST, {
+        config: { ...resolveConfig({}).proxy, requestTimeoutMs: 60 },
+        fetchImpl: timeoutUpstream,
+        publicOrigin: 'http://127.0.0.1:4321',
+        onFailure: (failure, _net, meta) => timeoutEvents.push({ kind: 'failure', seq: meta?.seq ?? 0, code: failure.code }),
+        onBytes: (_bytes, _net, meta) => timeoutEvents.push({ kind: 'bytes', seq: meta?.responseSeq ?? 0 }),
+      })
+      try {
+        const tplUrl = tf.registry.register('https://video-weaver.ttvnw.net/live/t.m3u8')
+        const tpl = await (await tf.registry.handle(request(tplUrl.replace('http://127.0.0.1:4321', 'app://app')))).text()
+        const [stall403Cap, healthyCap] = tpl.split('\n').filter(line => line.startsWith('http://127.0.0.1:4321/media/'))
+        // Request stall403.ts (403 headers recorded immediately) and begin reading its stalling error body.
+        const stall403Res = await tf.registry.handle(request(stall403Cap!.replace('http://127.0.0.1:4321', 'app://app')))
+        expect(stall403Res.status).toBe(403)
+        expect(timeoutEvents).toEqual([{ kind: 'failure', seq: expect.any(Number), code: 'http-403' }])
+        const stall403Drain = stall403Res.arrayBuffer().catch(() => undefined)
+        // Newer healthy.ts 200 delivers media bytes with a higher responseSeq.
+        const healthyRes = await tf.registry.handle(request(healthyCap!.replace('http://127.0.0.1:4321', 'app://app')))
+        expect(await healthyRes.text()).toBe('healthy-200-bytes')
+        // Wait for stall403.ts error body to hit its 60ms idle timeout (onStreamAbort).
+        await stall403Drain
+        // Only the original header-arrival http-403 failure should exist — NO later connection-timeout!
+        expect(timeoutEvents.filter(e => e.kind === 'failure')).toHaveLength(1)
+        expect(timeoutEvents.find(e => e.kind === 'bytes')!.seq).toBeGreaterThan(timeoutEvents.find(e => e.kind === 'failure')!.seq)
+      } finally {
+        await tf.registry.dispose()
+      }
+    } finally {
+      releaseErrPrefetch()
+      releaseErrBody()
+      await f.registry.dispose()
+    }
+  })
 })

@@ -6,9 +6,10 @@ import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BufferManager, buildFfmpegArgs, cleanProxyEnvironment, killProcessTree, parseHlsSegments, type BufferClock, type BufferState, type BufferManagerOptions } from './bufferManager'
+import { BufferManager, buildFfmpegArgs, cleanProxyEnvironment, killProcessTree, parseHlsSegments, readIncrementalManifest, type BufferClock, type BufferState, type BufferManagerOptions } from './bufferManager'
 import { ToolError } from './toolLocator'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
+import { StreamFailureError } from '../server/networkFailure'
 
 class FakeChild extends EventEmitter {
   pid = 12345
@@ -901,6 +902,602 @@ describe('BufferManager', () => {
       await f.manager.dispose()
       await rm(outside, { recursive: true, force: true })
     }
+  })
+
+  it.each([
+    { code: 'restricted', reason: 'cookies-invalidated', expectedReason: 'cookies-invalidated' },
+    { code: 'restricted', reason: 'bot-check', expectedReason: 'bot-check' },
+    { code: 'restricted', reason: 'members-only', expectedReason: 'members-only' },
+    { code: 'restricted', reason: 'age-restricted', expectedReason: 'age-restricted' },
+    { code: 'restricted', reason: 'geo-restricted', expectedReason: 'geo-restricted' },
+    { code: 'restricted', reason: 'private', expectedReason: 'private' },
+    { code: 'restricted', detail: { code: 'restricted', reason: 'room-banned' }, expectedReason: 'room-banned' },
+    { code: 'not-live', expectedReason: 'not-live' },
+    { code: 'login-required', expectedReason: 'login-required' },
+    { code: 'restricted', expectedReason: 'restricted' },
+  ])('terminates mid-stream reconnect immediately on deterministic refusal $expectedReason even under DEFAULT_MEDIA_NETWORK', async ({ code, reason, detail, expectedReason }) => {
+    const f = await fixture({ backoffMs: [100] })
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    let calls = 0
+    const resolve = vi.fn(async () => {
+      if (++calls === 1) return { url: 'https://cdn.example/live.m3u8', network }
+      throw new StreamFailureError({
+        stage: 'resolve',
+        code,
+        ...(reason ? { reason } : {}),
+        message: 'raw https://private.invalid/?token=SECRET Cookie=SECRET',
+        ...(detail ? { detail } : {}),
+      })
+    })
+    await start(f, resolve)
+    await writeManifest(f, 0, [2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+
+    // Stream drops mid-playback; reconnect hits a deterministic platform refusal.
+    f.children[0]!.emit('close', 1)
+    await until(() => f.current().state === 'reconnecting')
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'failed')
+
+    expect(f.current()).toMatchObject({
+      state: 'failed',
+      reason: expectedReason,
+      retriesRemaining: 0,
+      failure: {
+        stage: 'resolve',
+        code,
+        nonRetryable: true,
+        ...(reason ? { reason } : {}),
+      },
+    })
+    expect(JSON.stringify(f.states)).not.toContain('SECRET')
+    // Must never schedule another reconnect despite reconnectAttempts=0.
+    await f.clock.advance(60_000)
+    expect(resolve).toHaveBeenCalledTimes(2)
+    expect(f.children).toHaveLength(1)
+  })
+
+  it('gives deterministic refusals precedence over retryable gateway 403 and AAC bitstream-filter fallback', async () => {
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+
+    // 1. Local deterministic refusal (`login-required` from child error / failure) must NOT be overridden by gateway 403.
+    const f1 = await fixture({ backoffMs: [500] })
+    const resolve1 = vi.fn(async () => ({
+      url: 'https://cdn.example/live.flv',
+      network,
+      readFailure: () => ({ stage: 'http' as const, code: 'http-403', status: 403, source: 'media' as const, message: '服务器返回 HTTP 403' }),
+    }))
+    await start(f1, resolve1)
+    await writeManifest(f1, 0, [2, 2])
+    await f1.clock.advance(100)
+    await until(() => f1.current().state === 'ready')
+    f1.children[0]!.emit('error', new StreamFailureError({ stage: 'resolve', code: 'login-required', message: 'raw SECRET' }))
+    await until(() => f1.current().state === 'failed')
+    expect(f1.current()).toMatchObject({
+      state: 'failed',
+      reason: 'login-required',
+      retriesRemaining: 0,
+      failure: { stage: 'resolve', code: 'login-required', nonRetryable: true },
+    })
+    expect(JSON.stringify(f1.current())).not.toContain('SECRET')
+    await f1.clock.advance(10_000)
+    expect(resolve1).toHaveBeenCalledTimes(1)
+
+    // 2. Deterministic refusal from gateway must terminate BEFORE scheduling AAC bitstream-filter fallback retry.
+    const f2 = await fixture({ backoffMs: [500] })
+    const resolve2 = vi.fn(async () => ({
+      url: 'https://cdn.example/opus.flv',
+      network,
+      readFailure: () => ({ stage: 'proxy' as const, code: 'socks4-unsupported', message: 'raw SECRET', detail: { stderr: 'SECRET' } }),
+    }))
+    await start(f2, resolve2)
+    f2.children[0]!.stderr.write('Error initializing bitstream filter: aac_adtstoasc\n')
+    f2.children[0]!.emit('close', 1)
+    await until(() => f2.current().state === 'failed')
+    expect(f2.current()).toMatchObject({
+      state: 'failed',
+      reason: 'socks4-unsupported',
+      retriesRemaining: 0,
+      failure: { stage: 'proxy', code: 'socks4-unsupported', nonRetryable: true },
+    })
+    expect(JSON.stringify(f2.current())).not.toContain('SECRET')
+    await f2.clock.advance(10_000)
+    expect(resolve2).toHaveBeenCalledTimes(1)
+
+    // 3. Even if finishRun's killTree/refresh throws and enters fail(), a deterministic gateway
+    //    refusal (`socks4-unsupported`) still beats a local stderr `http-503`.
+    const f3 = await fixture({
+      backoffMs: [500],
+      killTree: async () => { throw new Error('kill failed') },
+    })
+    await start(f3, vi.fn(async () => ({
+      url: 'https://cdn.example/proxy.flv',
+      network,
+      readFailure: () => ({ stage: 'proxy' as const, code: 'socks4-unsupported', message: 'raw SECRET', detail: { stderr: 'SECRET' } }),
+    })))
+    f3.children[0]!.stderr.write('Server returned 503 Service Unavailable\n')
+    // Trigger finish while child is still alive so killTree throws and enters fail().
+    await f3.clock.advance(20_000)
+    await until(() => f3.current().state === 'failed')
+    expect(f3.current().failure).toMatchObject({ stage: 'proxy', code: 'socks4-unsupported', nonRetryable: true })
+    expect(JSON.stringify(f3.current())).not.toContain('SECRET')
+  })
+
+  it('uses tight stallTimeoutMs (not cold-start 2x) on pre-first-segment retries under DEFAULT_MEDIA_NETWORK', async () => {
+    const f = await fixture({ stallTimeoutMs: 10_000, firstSegmentTimeoutMs: 120_000, backoffMs: [500] })
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    await start(f, vi.fn(async () => ({ url: 'https://cdn.example/flaky.flv', network })))
+    // Run 0 fails immediately before sealing any segment.
+    f.children[0]!.emit('close', 1)
+    await until(() => f.current().state === 'reconnecting')
+    await f.clock.advance(500)
+    await until(() => f.children.length === 2)
+
+    // Run 1 (a retry with still 0 published segments) hangs silently -> must recover at stallTimeoutMs (10s), not 20s.
+    await f.clock.advance(10_000)
+    await until(() => f.current().state === 'reconnecting')
+    expect(f.killTree).toHaveBeenCalledWith(f.children[1])
+  })
+
+  it('bounds silent half-open cold starts and reconnects under DEFAULT_MEDIA_NETWORK while preserving slow progressing streams and staged switches', async () => {
+    // 1. Cold start half-open under DEFAULT_MEDIA_NETWORK: silent beyond 2 * stallTimeoutMs recovers.
+    const cold = await fixture({ stallTimeoutMs: 10_000, firstSegmentTimeoutMs: 120_000, backoffMs: [500] })
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    await start(cold, vi.fn(async () => ({ url: 'https://cdn.example/half-open.flv', network })))
+    await cold.clock.advance(15_000)
+    expect(cold.children).toHaveLength(1)
+    await cold.clock.advance(5_000)
+    await until(() => cold.current().state === 'reconnecting')
+    expect(cold.states.some(s => s.state === 'stalled')).toBe(true)
+    expect(cold.killTree).toHaveBeenCalledWith(cold.children[0])
+    await cold.clock.advance(500)
+    await until(() => cold.children.length === 2)
+
+    // 2. Reconnect half-open after segments exist recovers within stallTimeoutMs (10s) before DVR drains.
+    const reconnect = await fixture({ stallTimeoutMs: 10_000, firstSegmentTimeoutMs: 120_000, backoffMs: [500] })
+    await start(reconnect, vi.fn(async () => ({ url: 'https://cdn.example/live.flv', network })))
+    await writeManifest(reconnect, 0, [2, 2])
+    await reconnect.clock.advance(100)
+    await until(() => reconnect.current().state === 'ready')
+    reconnect.children[0]!.emit('close', 1)
+    await until(() => reconnect.current().state === 'reconnecting')
+    await reconnect.clock.advance(500)
+    await until(() => reconnect.children.length === 2)
+    // New run produces zero bytes / packets / segments -> stalls at 10s and reconnects to run 2.
+    await reconnect.clock.advance(10_000)
+    await until(() => reconnect.current().state === 'reconnecting')
+    expect(reconnect.killTree).toHaveBeenCalledWith(reconnect.children[1])
+    await reconnect.clock.advance(500)
+    await until(() => reconnect.children.length === 3)
+
+    // 3. Slow but continuously progressing startup (readBytes + packets) is NOT falsely killed under DEFAULT_MEDIA_NETWORK.
+    const slow = await fixture({ stallTimeoutMs: 10_000, firstSegmentTimeoutMs: 120_000, backoffMs: [500] })
+    let observedBytes = 0
+    await start(slow, vi.fn(async () => ({
+      url: 'https://cdn.example/slow-start.flv',
+      network,
+      readBytes: () => observedBytes,
+    })))
+    for (let sec = 1; sec <= 35; sec++) {
+      if (sec <= 20) observedBytes += 4096
+      else slow.children[0]!.stdout.write(`frame=${sec * 10}\nout_time_us=${sec * 1_000_000}\n`)
+      await slow.clock.advance(1000)
+    }
+    expect(slow.children).toHaveLength(1)
+    expect(slow.killTree).not.toHaveBeenCalled()
+    expect(slow.states.some(s => s.state === 'stalled' || s.state === 'reconnecting' || s.state === 'failed')).toBe(false)
+    await writeManifest(slow, 0, [2, 2])
+    await slow.clock.advance(100)
+    await until(() => slow.current().state === 'ready')
+
+    // 4. Staged switch half-open hits bounded stall recovery without disturbing the active healthy stream.
+    const active = await fixture({ stallTimeoutMs: 10_000, firstSegmentTimeoutMs: 120_000, backoffMs: [500] })
+    const first = await start(active, vi.fn(async () => ({ url: 'https://cdn.example/active.flv', network })))
+    await writeManifest(active, 0, [2, 2])
+    await active.clock.advance(100)
+    await until(() => active.current().state === 'ready')
+    const stagedStates: BufferState[] = []
+    const staged = await active.manager.stage(
+      'official',
+      vi.fn(async () => ({ url: 'https://cdn.example/hung-candidate.flv', network: { ...network, media: { ...DEFAULT_MEDIA_NETWORK, reconnectAttempts: 1 } } })),
+      state => stagedStates.push(state),
+    )
+    await until(() => active.children.length === 2)
+    // Keep active stream progressing (packets + sealed segments) while staged candidate hangs silently.
+    let activeSegCount = 2
+    for (let sec = 1; sec <= 21; sec++) {
+      active.children[0]!.stdout.write(`frame=${120 + sec * 30}\nout_time_us=${(4 + sec) * 1_000_000}\n`)
+      if (sec % 4 === 0) {
+        activeSegCount++
+        await writeManifest(active, 0, Array(activeSegCount).fill(2))
+      }
+      await active.clock.advance(1000)
+      if (sec % 4 === 0) await until(() => active.current().completeSegments === activeSegCount)
+    }
+    await until(() => stagedStates.some(s => s.state === 'stalled'))
+    expect((await active.manager.handle(new Request(first.url))).status).toBe(200)
+    expect(active.current().state).toBe('ready')
+    await staged.discard()
+  })
+
+  it('clears a stale transient stderr 404 after subsequent sealed segments so a later exit reports the real cause', async () => {
+    const f = await fixture({ maxReconnects: 0 })
+    await start(f)
+    await writeManifest(f, 0, [2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+
+    // Transient 404 logged to stderr, followed by two distinct subsequent segment refreshes.
+    f.children[0]!.stderr.write('Server returned 404 Not Found\n')
+    await f.clock.advance(100)
+    await writeManifest(f, 0, [2, 2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().seconds === 6)
+    await writeManifest(f, 0, [2, 2, 2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().seconds === 8)
+
+    // Now the stream ends cleanly without any new HTTP error -> must not misreport stale 404.
+    f.children[0]!.emit('close', 0)
+    await until(() => f.current().state === 'failed')
+    expect(f.current().failure?.code).not.toBe('http-404')
+    expect(f.current().failure).toMatchObject({ stage: 'connect', code: 'connection-failed' })
+  })
+
+  it('clears a stale transient stderr 404 when 2+ recovery segments seal within a single batched poll', async () => {
+    const f = await fixture({ maxReconnects: 0 })
+    await start(f)
+    await writeManifest(f, 0, [2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+
+    f.children[0]!.stderr.write('Server returned 404 Not Found\n')
+    await f.clock.advance(100)
+    // Two newly sealed segments arrive together in a single refresh batch.
+    await writeManifest(f, 0, [2, 2, 2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().seconds === 8)
+
+    f.children[0]!.emit('close', 0)
+    await until(() => f.current().state === 'failed')
+    expect(f.current().failure?.code).not.toBe('http-404')
+    expect(f.current().failure).toMatchObject({ stage: 'connect', code: 'connection-failed' })
+  })
+
+  it('clears a stale transient stderr 404 during final exit refresh and never lets an older batch clear a newer stderr 403', async () => {
+    // Direction A: 2 recovery segments sealed strictly after a transient 404, observed only during final exit refresh.
+    const f1 = await fixture({ maxReconnects: 0 })
+    await start(f1)
+    await writeManifest(f1, 0, [2, 2])
+    await f1.clock.advance(100)
+    await until(() => f1.current().state === 'ready')
+    f1.children[0]!.stderr.write('Server returned 404 Not Found\n')
+    // Advance clock past the 404 timestamp, then write 2 recovery segments and exit before the next poll.
+    await f1.clock.advance(100)
+    await writeManifest(f1, 0, [2, 2, 2, 2])
+    f1.children[0]!.emit('close', 0)
+    await until(() => f1.current().state === 'failed')
+    expect(f1.current().failure?.code).not.toBe('http-404')
+    expect(f1.current().failure).toMatchObject({ stage: 'connect', code: 'connection-failed' })
+
+    // Direction B: A newer stderr 403 arriving while an older manifest batch is being read must NOT be cleared.
+    const f2 = await fixture({ maxReconnects: 0 })
+    await start(f2)
+    await writeManifest(f2, 0, [2, 2])
+    await f2.clock.advance(100)
+    await until(() => f2.current().state === 'ready')
+    // Stage 2 new segments, start poll/refresh, and inject stderr 403 immediately before the async refresh finishes.
+    await writeManifest(f2, 0, [2, 2, 2, 2])
+    const pollPromise = f2.clock.advance(100)
+    f2.children[0]!.stderr.write('Server returned 403 Forbidden\n')
+    await pollPromise
+    await until(() => f2.current().seconds === 8)
+    f2.children[0]!.emit('close', 1)
+    await until(() => f2.current().state === 'failed')
+    expect(f2.current().failure).toMatchObject({ stage: 'http', code: 'http-403', status: 403 })
+
+    // Direction C: Two segments already sealed BEFORE a stderr 403 (unread until final exit refresh)
+    // must NOT falsely clear that unrecovered 403.
+    const f3 = await fixture({ maxReconnects: 0 })
+    await start(f3)
+    await writeManifest(f3, 0, [2, 2])
+    await f3.clock.advance(100)
+    await until(() => f3.current().state === 'ready')
+    // Write 2 segments BEFORE the 403 occurs, without polling yet.
+    await writeManifest(f3, 0, [2, 2, 2, 2])
+    f3.children[0]!.stderr.write('Server returned 403 Forbidden\n')
+    // Exit immediately (even after advancing clock without an intermediate baseline poll):
+    // final refresh establishes the post-403 baseline and must preserve http-403!
+    f3.children[0]!.emit('close', 1)
+    await until(() => f3.current().state === 'failed')
+    expect(f3.current().failure).toMatchObject({ stage: 'http', code: 'http-403', status: 403 })
+
+    // Direction D: After baseline is established, if recovery segment 2 verifies while segment 3 hits
+    // a transient EBUSY in the same scan, segment 2's verified count must not be lost on the next scan.
+    const { lstat: realLstat } = await import('node:fs/promises')
+    let blockSeg3Once = true
+    const f4 = await fixture({
+      maxReconnects: 0,
+      statSegment: (async (target: Parameters<typeof realLstat>[0], opts?: Parameters<typeof realLstat>[1]) => {
+        if (blockSeg3Once && String(target).endsWith('segment_0_000000003.ts')) {
+          blockSeg3Once = false
+          throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+        }
+        return realLstat(target, opts as undefined)
+      }) as typeof realLstat,
+    })
+    await start(f4)
+    await writeManifest(f4, 0, [2, 2])
+    await f4.clock.advance(100)
+    await until(() => f4.current().state === 'ready')
+    f4.children[0]!.stderr.write('Server returned 404 Not Found\n')
+    await f4.clock.advance(100) // Establish post-404 baseline at segment 1.
+    await writeManifest(f4, 0, [2, 2, 2, 2])
+    await f4.clock.advance(100) // Segment 2 verifies (+1), segment 3 throws transient EBUSY (partial scan).
+    await until(() => f4.current().seconds === 6)
+    expect(blockSeg3Once).toBe(false)
+    await f4.clock.advance(100) // Segment 3 now verifies (+1 -> total 2 >= 2, clears stale 404!).
+    await until(() => f4.current().seconds === 8)
+    f4.children[0]!.emit('close', 0)
+    await until(() => f4.current().state === 'failed')
+    expect(f4.current().failure?.code).not.toBe('http-404')
+    expect(f4.current().failure).toMatchObject({ stage: 'connect', code: 'connection-failed' })
+  })
+
+  it('protects long-GOP streams with active FFmpeg packets past firstSegmentTimeoutMs under startupTimeoutMs=0 while bounding packetless hangs', async () => {
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+
+    // 1. Active FFmpeg frame/out_time_us progress under startupTimeoutMs=0 survives past firstSegmentTimeoutMs (30s).
+    const longGop = await fixture({ stallTimeoutMs: 10_000, firstSegmentTimeoutMs: 30_000, backoffMs: [500] })
+    await start(longGop, vi.fn(async () => ({ url: 'https://cdn.example/long-gop.flv', network })))
+    for (let sec = 1; sec <= 40; sec++) {
+      longGop.children[0]!.stdout.write(`frame=${sec * 25}\nout_time_us=${sec * 1_000_000}\nprogress=continue\n`)
+      await longGop.clock.advance(1000)
+    }
+    expect(longGop.children).toHaveLength(1)
+    expect(longGop.killTree).not.toHaveBeenCalled()
+    expect(longGop.states.some(s => s.state === 'stalled' || s.state === 'reconnecting' || s.state === 'failed')).toBe(false)
+
+    // 2. Packetless demuxer (only FFmpeg total_size= / bytes progressing, zero decoded frames/out_time_us)
+    // survives stallMs idle window via total_size= tracking, then hits bounded firstSegmentTimeoutMs (30s).
+    const packetless = await fixture({ stallTimeoutMs: 10_000, firstSegmentTimeoutMs: 30_000, backoffMs: [500] })
+    await start(packetless, vi.fn(async () => ({ url: 'https://cdn.example/stuck-demux.flv', network })))
+    for (let sec = 1; sec <= 25; sec++) {
+      packetless.children[0]!.stdout.write(`total_size=${sec * 65536}\nprogress=continue\n`)
+      await packetless.clock.advance(1000)
+    }
+    // Still alive past 2 * stallTimeoutMs (20s) because total_size= counts as byte progress.
+    expect(packetless.children).toHaveLength(1)
+    // Advancing to firstSegmentTimeoutMs (30s) with no decoded packets triggers bounded stall recovery.
+    for (let sec = 26; sec <= 30; sec++) {
+      packetless.children[0]!.stdout.write(`total_size=${sec * 65536}\nprogress=continue\n`)
+      await packetless.clock.advance(1000)
+    }
+    await until(() => packetless.current().state === 'reconnecting')
+    expect(packetless.killTree).toHaveBeenCalledWith(packetless.children[0])
+    await packetless.clock.advance(500)
+    await until(() => packetless.children.length === 2)
+  })
+
+  it('short-circuits unchanged polls and incrementally parses 8192-segment growing and rolling private manifests with EXT-X-MAP and discontinuity', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'syncer-manifest-inc-'))
+    const manifestPath = path.join(dir, 'raw_0.m3u8')
+    const buildManifest = (
+      startSeq: number,
+      count: number,
+      options: { targetDuration?: number; includeInit?: boolean; discontinuityAt?: Set<number> } = {},
+    ) => {
+      const targetDuration = options.targetDuration ?? 2
+      const includeInit = options.includeInit ?? true
+      const lines = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        `#EXT-X-TARGETDURATION:${targetDuration}`,
+        `#EXT-X-MEDIA-SEQUENCE:${startSeq}`,
+        ...(includeInit ? ['#EXT-X-MAP:URI="init_0.mp4"'] : []),
+      ]
+      for (let i = 0; i < count; i++) {
+        const seq = startSeq + i
+        if (options.discontinuityAt?.has(seq)) lines.push('#EXT-X-DISCONTINUITY')
+        lines.push(`#EXT-X-PROGRAM-DATE-TIME:2026-12-03T10:00:${String(seq % 60).padStart(2, '0')}.000Z`)
+        lines.push('#EXTINF:2.000000,')
+        lines.push(`segment_0_${String(seq).padStart(9, '0')}.m4s`)
+      }
+      return `${lines.join('\n')}\n`
+    }
+
+    try {
+      // 1. Initial full parse of an 8192-segment fMP4 manifest (~680 KB).
+      const initial = buildManifest(0, 8192)
+      await writeFile(manifestPath, initial)
+      const first = await readIncrementalManifest(manifestPath, undefined)
+      expect(first.unchanged).toBe(false)
+      expect(first.mode).toBe('full')
+      expect(first.startSequence).toBe(0)
+      expect(first.segments).toHaveLength(8192)
+      expect(first.segments[0]!.init).toBe('init_0.mp4')
+
+      // 2. Unchanged file short-circuits on stat without reading or parsing.
+      const unchanged = await readIncrementalManifest(manifestPath, first.cursor)
+      expect(unchanged.unchanged).toBe(true)
+      expect(unchanged.mode).toBe('unchanged')
+      expect(unchanged.segments).toHaveLength(0)
+
+      // 3. Pure append of 2 segments (including discontinuity + program-date-time) uses append fast path.
+      const appendedSuffix = [
+        '#EXT-X-DISCONTINUITY',
+        '#EXT-X-PROGRAM-DATE-TIME:2026-12-03T14:33:04.500Z',
+        '#EXTINF:2.500000,',
+        'segment_0_000008192.m4s',
+        '#EXT-X-PROGRAM-DATE-TIME:2026-12-03T14:33:07.000Z',
+        '#EXTINF:2.000000,',
+        'segment_0_000008193.m4s',
+      ].join('\n') + '\n'
+      await writeFile(manifestPath, initial + appendedSuffix)
+      const second = await readIncrementalManifest(manifestPath, first.cursor)
+      expect(second.unchanged).toBe(false)
+      expect(second.mode).toBe('append')
+      expect(second.startSequence).toBe(8192)
+      expect(second.segments).toEqual([
+        {
+          uri: 'segment_0_000008192.m4s',
+          duration: 2.5,
+          programDateTime: '2026-12-03T14:33:04.500Z',
+          discontinuity: true,
+          init: 'init_0.mp4',
+        },
+        {
+          uri: 'segment_0_000008193.m4s',
+          duration: 2,
+          programDateTime: '2026-12-03T14:33:07.000Z',
+          discontinuity: false,
+          init: 'init_0.mp4',
+        },
+      ])
+
+      // 4. Rolling 8192-segment window (EXT-X-MEDIA-SEQUENCE advances 0 -> 4, oldest 4 dropped, 2 new added,
+      // plus TARGETDURATION width shift 2 -> 10) uses tail-anchor fast path and preserves map + discontinuity.
+      const rolled = buildManifest(4, 8192, { targetDuration: 10, discontinuityAt: new Set([8194]) })
+      await writeFile(manifestPath, rolled)
+      const third = await readIncrementalManifest(manifestPath, second.cursor)
+      expect(third.unchanged).toBe(false)
+      expect(third.mode).toBe('tail')
+      expect(third.startSequence).toBe(8194)
+      expect(third.segments).toHaveLength(2)
+      expect(third.segments[0]).toMatchObject({
+        uri: 'segment_0_000008194.m4s',
+        init: 'init_0.mp4',
+        discontinuity: true,
+      })
+      expect(third.segments[1]).toMatchObject({
+        uri: 'segment_0_000008195.m4s',
+        init: 'init_0.mp4',
+        discontinuity: false,
+      })
+
+      // 5. Multi-roll crossing a 128-segment block boundary still hits `tail` and advances block hashes.
+      const rolledFar = buildManifest(130, 8192, { targetDuration: 10, discontinuityAt: new Set([8320]) })
+      await writeFile(manifestPath, rolledFar)
+      const fourth = await readIncrementalManifest(manifestPath, third.cursor)
+      expect(fourth.mode).toBe('tail')
+      expect(fourth.startSequence).toBe(8196)
+      expect(fourth.segments).toHaveLength(126)
+      expect(fourth.segments.at(-2)).toMatchObject({ uri: 'segment_0_000008320.m4s', discontinuity: true, init: 'init_0.mp4' })
+      expect(fourth.cursor.lastSequence).toBe(8321)
+      expect(fourth.cursor.blocks.length).toBeGreaterThanOrEqual(62)
+
+      // 6. Adversarial mid-manifest mutations are cryptographically detected with exact parseHlsSegments parity:
+      // 6a. Middle EXTINF:0 corruption on an append-like write rejects identically to parseHlsSegments.
+      const corruptedAppend = (initial + appendedSuffix).replace(
+        '#EXTINF:2.000000,\nsegment_0_000004000.m4s',
+        '#EXTINF:0,\nsegment_0_000004000.m4s',
+      )
+      await writeFile(manifestPath, corruptedAppend)
+      await expect(readIncrementalManifest(manifestPath, first.cursor)).rejects.toThrow('invalid segment duration')
+
+      // 6b. Middle EXTINF:0 corruption inside a rolled manifest also rejects.
+      const corruptedRolled = rolled.replace(
+        '#EXTINF:2.000000,\nsegment_0_000004000.m4s',
+        '#EXTINF:0,\nsegment_0_000004000.m4s',
+      )
+      await writeFile(manifestPath, corruptedRolled)
+      await expect(readIncrementalManifest(manifestPath, second.cursor)).rejects.toThrow('invalid segment duration')
+
+      // 6c. Mid-manifest EXT-X-MAP rotation (both inside leading <128 and inside a middle block) propagates init_1.mp4.
+      for (const anchorSeg of ['segment_0_000000050.m4s', 'segment_0_000004000.m4s']) {
+        const rotatedInit = rolled.replace(
+          `#EXTINF:2.000000,\n${anchorSeg}`,
+          `#EXT-X-MAP:URI="init_1.mp4"\n#EXTINF:2.000000,\n${anchorSeg}`,
+        )
+        await writeFile(manifestPath, rotatedInit)
+        const parsedRotated = await readIncrementalManifest(manifestPath, second.cursor)
+        const expectedRotated = parseHlsSegments(rotatedInit)
+        expect(parsedRotated.cursor.lastInit).toBe('init_1.mp4')
+        expect(parsedRotated.segments.at(-1)).toEqual(expectedRotated.segments.at(-1))
+        expect(parsedRotated.segments.at(-1)?.init).toBe('init_1.mp4')
+      }
+
+      // 6d. Deleting a segment before the tail in a rolled manifest preserves exact sequence numbering vs parseHlsSegments.
+      const deletedMid = rolled.replace(
+        /#EXT-X-PROGRAM-DATE-TIME:[^\n]+\n#EXTINF:2\.000000,\nsegment_0_000004000\.m4s\n/,
+        '',
+      )
+      await writeFile(manifestPath, deletedMid)
+      const parsedDeleted = await readIncrementalManifest(manifestPath, second.cursor)
+      const expectedDeleted = parseHlsSegments(deletedMid)
+      expect(parsedDeleted.cursor.segmentCount).toBe(expectedDeleted.segments.length)
+      expect(parsedDeleted.cursor.lastSequence).toBe(expectedDeleted.sequence + expectedDeleted.segments.length - 1)
+      expect(parsedDeleted.startSequence + parsedDeleted.segments.length - 1).toBe(expectedDeleted.sequence + expectedDeleted.segments.length - 1)
+
+      // 7. Validation contract remains strict on incremental/tail updates (missing init or invalid URI still throws).
+      await writeFile(manifestPath, buildManifest(5, 8192, { includeInit: false }))
+      await expect(readIncrementalManifest(manifestPath, third.cursor)).rejects.toThrow('missing init URI')
+
+      await writeFile(manifestPath, rolled + '#EXTINF:2,\n../escape.m4s\n')
+      await expect(readIncrementalManifest(manifestPath, third.cursor)).rejects.toThrow('invalid segment URI')
+
+      // 8. Parity on MAX_SAFE_INTEGER end-sequence overflow and trailing lone CR without LF.
+      const overflowManifest = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        `#EXT-X-MEDIA-SEQUENCE:${Number.MAX_SAFE_INTEGER}`,
+        '#EXTINF:2.000000,',
+        'segment_0_000000000.ts',
+        '#EXTINF:2.000000,',
+        'segment_0_000000001.ts',
+      ].join('\n') + '\n'
+      expect(() => parseHlsSegments(overflowManifest)).toThrow('invalid HLS sequence')
+      await writeFile(manifestPath, overflowManifest)
+      await expect(readIncrementalManifest(manifestPath, undefined)).rejects.toThrow('invalid HLS sequence')
+
+      const loneCrManifest = '#EXTM3U\n#EXTINF:2,\nsegment_0_000000000.ts\r'
+      expect(() => parseHlsSegments(loneCrManifest)).toThrow('invalid segment URI')
+      await writeFile(manifestPath, loneCrManifest)
+      await expect(readIncrementalManifest(manifestPath, undefined)).rejects.toThrow('invalid segment URI')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('publishes EXT-X-MAP, discontinuity and program-date-time accurately across incremental appends inside BufferManager', async () => {
+    const f = await fixture({ retainSeconds: 10 })
+    const { url } = await start(f, vi.fn(async () => ({ url: 'https://cdn.example/live.m3u8', fmp4: true })))
+    const manifestPath = f.commands[0]!.args.at(-1)!
+    const directory = path.dirname(manifestPath)
+    await writeFile(path.join(directory, 'init_0.mp4'), 'init-box')
+
+    // Write 30 initial fMP4 segments (> 2 KB so incremental append path engages on next write).
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-MAP:URI="init_0.mp4"']
+    for (let i = 0; i < 30; i++) {
+      const seg = `segment_0_${String(i).padStart(9, '0')}.m4s`
+      await writeFile(path.join(directory, seg), `m4s-${i}`)
+      lines.push(`#EXT-X-PROGRAM-DATE-TIME:2026-12-03T12:00:${String(i).padStart(2, '0')}.000Z`, '#EXTINF:2.000000,', seg)
+    }
+    const baseText = `${lines.join('\n')}\n`
+    await writeFile(manifestPath, baseText)
+    f.children[0]!.stdout.write('frame=180\nout_time_us=60000000\nprogress=continue\n')
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready' && f.current().completeSegments === 5)
+
+    // Append 1 new segment carrying EXT-X-DISCONTINUITY and EXT-X-PROGRAM-DATE-TIME.
+    const nextSeg = 'segment_0_000000030.m4s'
+    await writeFile(path.join(directory, nextSeg), 'm4s-30')
+    await writeFile(manifestPath, baseText + [
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-PROGRAM-DATE-TIME:2026-12-03T12:01:05.500Z',
+      '#EXTINF:2.000000,',
+      nextSeg,
+    ].join('\n') + '\n')
+    await f.clock.advance(100)
+    await vi.waitFor(async () => {
+      const published = await (await f.manager.handle(new Request(url))).text()
+      expect(published).toContain(nextSeg)
+      expect(published).toContain('#EXT-X-MAP:URI="init_0.mp4"')
+      expect(published).toContain('#EXT-X-DISCONTINUITY')
+      expect(published).toContain('#EXT-X-PROGRAM-DATE-TIME:2026-12-03T12:01:05.500Z')
+      expect(published).toContain('#EXT-X-MEDIA-SEQUENCE:26')
+    }, { timeout: 2000, interval: 10 })
   })
 })
 

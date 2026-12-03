@@ -47,7 +47,7 @@ export class MediaGateway {
   private starting?: Promise<Listener>
   private closed = false
   private readonly requests = new Set<AbortController>()
-  private readonly failures = new WeakMap<NetworkContext, StreamFailure>()
+  private readonly failures = new WeakMap<NetworkContext, { failure: StreamFailure; seq: number }>()
   private readonly byteCounts = new WeakMap<NetworkContext, number>()
   private readonly commercialBreaks = new WeakMap<NetworkContext, boolean>()
   constructor(private readonly config: ProxyConfig, private readonly options: MediaGatewayOptions = {}) {}
@@ -64,7 +64,7 @@ export class MediaGateway {
       url: listener.registry.register(url, headers ? { ...headers } : undefined, inputNetwork, access),
       // The upstream policy belongs to the Node gateway, never FFmpeg's environment.
       proxyUrl: '',
-      readFailure: () => { const failure = this.failures.get(inputNetwork); return failure ? { ...failure } : undefined },
+      readFailure: () => { const recorded = this.failures.get(inputNetwork); return recorded ? { ...recorded.failure } : undefined },
       readBytes: () => this.byteCounts.get(inputNetwork) ?? 0,
       readCommercialBreak: () => this.commercialBreaks.get(inputNetwork) === true,
       release: () => lifetime.abort(),
@@ -113,9 +113,20 @@ export class MediaGateway {
         const origin = `http://${host}`
         const registry = new MediaRegistry({
           config: this.config, ...this.options, publicOrigin: origin,
-          onFailure: (failure, network) => { if (network) this.failures.set(network, { ...failure }) },
-          onBytes: (bytes, network) => {
-            if (network) this.byteCounts.set(network, Math.min(Number.MAX_SAFE_INTEGER, (this.byteCounts.get(network) ?? 0) + bytes))
+          onFailure: (failure, network, meta) => {
+            if (!network) return
+            this.failures.set(network, { failure: { ...failure }, seq: meta?.seq ?? Number.MAX_SAFE_INTEGER })
+          },
+          onBytes: (bytes, network, meta) => {
+            if (!network || bytes <= 0) return
+            this.byteCounts.set(network, Math.min(Number.MAX_SAFE_INTEGER, (this.byteCounts.get(network) ?? 0) + bytes))
+            // Clear stale failures only once a subsequent successful media response delivers
+            // real bytes, so an earlier recovered 404/glitch cannot mask a later exit cause
+            // while leftover chunks from an older in-flight stream never wipe a newer failure.
+            const recorded = this.failures.get(network)
+            if (recorded && (meta === undefined || meta.responseSeq > recorded.seq)) {
+              this.failures.delete(network)
+            }
           },
           onPlaylist: ({ body }, network) => {
             if (!network) return

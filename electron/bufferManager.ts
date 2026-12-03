@@ -1,7 +1,7 @@
 import { spawn, type SpawnOptions } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
-import { lstat, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Writable } from 'node:stream'
@@ -10,7 +10,7 @@ import { locateTool, ToolError } from './toolLocator'
 import { pullAdaptive, type AdaptiveSource } from './adaptivePuller'
 import { adaptiveTransport, type AdaptiveTransport } from './adaptiveTransport'
 import { isStreamId } from './streamIdentity'
-import { classifyFfmpegStderr, classifyNetworkFailure, type StreamFailure } from '../server/networkFailure'
+import { classifyFfmpegStderr, classifyNetworkFailure, isNonRetryableStreamFailure, StreamFailureError, type StreamFailure } from '../server/networkFailure'
 import { cleanProxyEnvironment, type NetworkContext } from '../server/networkPolicy'
 import type { MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import type { QualityOption } from '../server/platforms/types'
@@ -43,6 +43,8 @@ export interface BufferInput {
   proxyUrl?: string
   network?: NetworkContext
   readFailure?: () => StreamFailure | undefined
+  /** Optional cumulative observed media bytes for pre-first-segment progress tracking. */
+  readBytes?: () => number
   readCommercialBreak?: () => boolean
   gatewayHls?: boolean
   fmp4?: boolean
@@ -124,6 +126,8 @@ export interface BufferManagerOptions {
   makeDir?: (target: string) => Promise<void>
   /** Optional directory remover override for testing EBUSY / cleanup resilience. */
   removeDir?: (target: string) => Promise<void>
+  /** Optional sealed-segment lstat override for testing transient EBUSY partial-scan recovery. */
+  statSegment?: typeof lstat
 }
 export interface HlsSegment { uri: string; duration: number; programDateTime?: string; discontinuity?: boolean; init?: string }
 export interface BufferSegmentSnapshot extends HlsSegment { sequence: number }
@@ -135,6 +139,38 @@ export interface BufferRoleSnapshot {
   nextSequence: number
   removedDiscontinuities: number
 }
+export interface ManifestBlock {
+  firstSequence: number
+  count: number
+  byteLength: number
+  hash: Buffer
+  startInit?: string
+  endInit?: string
+}
+export interface ManifestCursor {
+  size: bigint
+  mtimeNs: bigint
+  ctimeNs: bigint
+  ino: bigint
+  dev: bigint
+  fullHash: Buffer
+  sequence: number
+  segmentCount: number
+  lastSequence: number
+  lastInit?: string
+  tailBlockStart: number
+  tailBlockStartInit?: string
+  tailBlockCount: number
+  blocks: ManifestBlock[]
+  cleanEof: boolean
+}
+export interface ManifestReadResult {
+  unchanged: boolean
+  mode: 'unchanged' | 'append' | 'tail' | 'full'
+  startSequence: number
+  segments: HlsSegment[]
+  cursor: ManifestCursor
+}
 interface Segment extends HlsSegment { sequence: number; commercialBreak?: boolean }
 interface Run {
   id: number; directory: string; targetGeneration?: string; published: boolean
@@ -142,8 +178,12 @@ interface Run {
   poll?: unknown; watcher?: FSWatcher; watchDebounce?: ReturnType<typeof setTimeout>; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
   abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>
   videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; outputContainer?: 'fmp4' | 'ts'
-  startedAt: number; lastPacketProgress: number; frame: number; outputTime: number; hasVideo: boolean; seenFrameMetric: boolean; audioOnly: boolean; aacBsfIncompatible: boolean; failure?: StreamFailure; proxy: boolean
+  startedAt: number; lastBytesProgress?: number; lastPipeWriteProgress?: number; lastPacketProgress: number; packetProgressed: boolean; lastObservedBytes: number; lastTotalSize: number
+  frame: number; outputTime: number; hasVideo: boolean; seenFrameMetric: boolean; audioOnly: boolean; aacBsfIncompatible: boolean; failure?: StreamFailure; stderrFailure?: StreamFailure; stderrFailureBaselineSeq?: number; stderrFailureVersion: number; stderrFailureSealedCount: number; proxy: boolean
+  manifest?: ManifestCursor
   readFailure?: () => StreamFailure | undefined
+  /** Optional cumulative observed media bytes for pre-first-segment progress tracking. */
+  readBytes?: () => number
   readCommercialBreak?: () => boolean
   onUrlRotated?: (url: string, generation: string) => void
   onRunPublished?: BufferInput['onRunPublished']
@@ -159,13 +199,15 @@ interface RoleSession {
 }
 const defaultClock: BufferClock = { now: Date.now, setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) }
 const ROLES: Role[] = ['official', 'commentary']
-const SEGMENT = /^segment_\d+_\d{9}\.(?:ts|m4s)$/
+const SEGMENT = /^segment_\d+_(\d{9})\.(?:ts|m4s)$/
 const INIT = /^init_\d+\.mp4$/
 const GENERATION_TOKEN = /^[a-zA-Z0-9_-]{1,128}$/
 // This limits ffmpeg's private manifest memory only. The published window is
 // independently selected by summed EXTINF durations, never by this count.
 const RAW_MANIFEST_SEGMENTS = 8192
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+const MANIFEST_INCREMENTAL_MIN_BYTES = 1024
+const MANIFEST_BLOCK_SEGMENTS = 128
 const PUBLISH_RETRY_MS = [10, 25, 50, 100, 150, 200] as const
 const MAX_DISCARD_RETRIES = 20
 const TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
@@ -527,7 +569,7 @@ export class BufferManager {
     if (!this.current(session)) return
     const now = this.clock.now()
     const run: Run = { id: session.nextRun++, directory: session.directory, published: false, exited: false, finishing: false, lastSequence: -1, lastProgress: now,
-      startedAt: now, lastPacketProgress: now, frame: 0, outputTime: -1, hasVideo: false, seenFrameMetric: false, audioOnly: false, aacBsfIncompatible: false, proxy: false }
+      startedAt: now, lastPacketProgress: now, packetProgressed: false, lastObservedBytes: 0, lastTotalSize: 0, frame: 0, outputTime: -1, hasVideo: false, seenFrameMetric: false, audioOnly: false, aacBsfIncompatible: false, stderrFailureVersion: 0, stderrFailureSealedCount: 0, proxy: false }
     session.run = run
     try {
       const tool = typeof this.options.ffmpegPath === 'function' ? await this.options.ffmpegPath() : this.options.ffmpegPath ?? await locateTool('ffmpeg')
@@ -581,6 +623,13 @@ export class BufferManager {
       run.preSegmentAuthLimit = input.preSegmentAuthLimit
       run.outputContainer = nextContainer
       run.readFailure = input.readFailure
+      run.readBytes = input.readBytes
+      if (input.readBytes) {
+        try {
+          const initialBytes = input.readBytes()
+          if (Number.isFinite(initialBytes) && initialBytes > 0) run.lastObservedBytes = initialBytes
+        } catch { /* Metrics cannot interrupt startup. */ }
+      }
       run.readCommercialBreak = input.readCommercialBreak
       run.onUrlRotated = input.onUrlRotated
       run.onRunPublished = input.onRunPublished
@@ -590,7 +639,11 @@ export class BufferManager {
         stdio: input.adaptive ? ['pipe', 'pipe', 'pipe', ...(run.transport?.extraPipe ? ['pipe' as const] : [])] : ['ignore', 'pipe', 'pipe'],
       })
       run.child = child
-      child.once('error', error => { run.failure = classifyNetworkFailure(error); void this.finish(session, run, 'ffmpeg-launch-failed') })
+      child.once('error', error => {
+        if (!this.current(session, run) || run.finishing) return
+        run.failure = classifyNetworkFailure(error)
+        void this.finish(session, run, 'ffmpeg-launch-failed')
+      })
       child.once('close', () => { run.exited = true; void this.finish(session, run, 'upstream-ended') })
       // Raw diagnostics may contain credentials; only bounded, redacted details cross IPC.
       let stderrTail = ''
@@ -602,8 +655,16 @@ export class BufferManager {
           run.aacBsfIncompatible = true
         }
         const failure = classifyFfmpegStderr(chunk)
-        if (failure) run.failure = run.proxy && failure.stage === 'connect' && failure.code !== 'tls-certificate'
-          ? { ...classifyNetworkFailure(undefined, 'proxy'), detail: failure.detail } : failure
+        if (failure) {
+          const nextFailure = run.proxy && failure.stage === 'connect' && failure.code !== 'tls-certificate'
+            ? { ...classifyNetworkFailure(undefined, 'proxy'), detail: failure.detail } : failure
+          if (!isNonRetryableStreamFailure(run.stderrFailure) || isNonRetryableStreamFailure(nextFailure)) {
+            run.stderrFailure = nextFailure
+            run.stderrFailureVersion += 1
+            run.stderrFailureBaselineSeq = undefined
+            run.stderrFailureSealedCount = 0
+          }
+        }
       })
       child.stderr?.resume()
       let progress = ''
@@ -614,7 +675,7 @@ export class BufferManager {
         const lines = progress.split(/\r?\n/)
         progress = lines.pop() ?? ''
         for (const line of lines) {
-          const match = /^(frame|out_time_us|progress)=([^\r\n]+)$/.exec(line)
+          const match = /^(frame|out_time_us|total_size|progress)=([^\r\n]+)$/.exec(line)
           if (!match) continue
           if (match[1] === 'frame') {
             if (!/^\d{1,16}$/.test(match[2]!)) continue
@@ -622,12 +683,17 @@ export class BufferManager {
             if (!Number.isSafeInteger(value)) continue
             run.seenFrameMetric = true
             run.audioOnly = false
-            if (value > run.frame) { run.frame = value; run.hasVideo = true; run.lastPacketProgress = this.clock.now() }
+            if (value > run.frame) { run.frame = value; run.hasVideo = true; run.packetProgressed = true; run.lastPacketProgress = this.clock.now() }
           } else if (match[1] === 'out_time_us') {
             if (!/^\d{1,16}$/.test(match[2]!)) continue
             const value = Number(match[2])
             if (!Number.isSafeInteger(value)) continue
-            if (value > run.outputTime) { run.outputTime = value; run.lastPacketProgress = this.clock.now() }
+            if (value > run.outputTime) { run.outputTime = value; run.packetProgressed = true; run.lastPacketProgress = this.clock.now() }
+          } else if (match[1] === 'total_size') {
+            if (!/^\d{1,16}$/.test(match[2]!)) continue
+            const value = Number(match[2])
+            if (!Number.isSafeInteger(value)) continue
+            if (value > run.lastTotalSize) { run.lastTotalSize = value; run.lastBytesProgress = this.clock.now() }
           } else if (match[1] === 'progress' && (match[2] === 'continue' || match[2] === 'end')) {
             // FFmpeg always emits `frame=` before `progress=` when any video stream is mapped.
             // Advancing `out_time_us` with a completed progress block and no `frame=` metric identifies an audio-only stream.
@@ -646,8 +712,21 @@ export class BufferManager {
         run.pulling = (this.options.pullAdaptive ?? pullAdaptive)(input.adaptive, {
           video, audio, signal: run.abort!.signal, network: input.network,
           ...(input.refreshAdaptive ? { refreshSource: input.refreshAdaptive } : {}),
+          progress: event => {
+            if (!this.current(session, run) || run.finishing) return
+            const ts = this.clock.now()
+            if (event.phase === 'received' && (event.bytes > 0 || event.track === 'probe')) {
+              run.lastBytesProgress = ts
+            } else if (event.phase === 'written' && event.bytes > 0) {
+              run.lastPipeWriteProgress = ts
+            }
+          },
         })
-          .then(() => this.finish(session, run, 'adaptive-ended'), error => {
+          .then(() => {
+            if (!this.current(session, run) || run.finishing) return
+            return this.finish(session, run, 'adaptive-ended')
+          }, error => {
+            if (!this.current(session, run) || run.finishing) return
             run.failure = classifyNetworkFailure(error)
             return this.finish(session, run, 'adaptive-pull-failed')
           })
@@ -677,21 +756,64 @@ export class BufferManager {
       await this.refresh(session, run)
       if (!this.current(session, run) || run.finishing) return
       const now = this.clock.now()
+      if (run.readBytes) {
+        try {
+          const bytes = run.readBytes()
+          if (Number.isFinite(bytes) && bytes > run.lastObservedBytes) {
+            run.lastObservedBytes = bytes
+            run.lastBytesProgress = now
+          }
+        } catch { /* Metrics cannot interrupt polling. */ }
+      }
       const readyBefore = (run.hasVideo || run.audioOnly) && run.lastSequence >= 0
-      // Copy mode closes a segment only at the next keyframe. Active packet progress
-      // protects long GOPs, while a separate sealing deadline bounds broken muxers.
-      // Once playback has produced media, always enforce a bounded mid-stream stall check
-      // even when startup/request limits are set to 0 (unlimited), so half-open connections reconnect.
+      const isReconnectOrRetry = session.segments.length > 0 || run.id > 0 || session.attempts > 0
+      // Copy mode closes a segment only at the next keyframe. Active progress across
+      // bytes, pipe writes and FFmpeg packets protects slow startups and long GOPs,
+      // while a bounded idle check + sealing deadline prevent zero-config half-open
+      // runs from spinning forever without sealing a first segment.
       const lastDuration = session.segments.at(-1)?.duration ?? 0
       const configuredStall = session.media?.stallTimeoutMs
-      const stallMs = configuredStall === undefined ? this.stallMs : configuredStall > 0 ? configuredStall : (readyBefore ? this.stallMs : 0)
-      const firstSegmentMs = session.media?.startupTimeoutMs ?? this.firstSegmentMs
-      const sealBudget = !readyBefore ? firstSegmentMs : stallMs > 0 ? Math.max(stallMs, lastDuration * 2000 + 10_000) : 0
-      const idle = stallMs > 0 && now - Math.max(run.lastProgress, run.lastPacketProgress) >= stallMs
+      const configuredStartup = session.media?.startupTimeoutMs
+      const zeroConfigPreSegmentIdleMs = isReconnectOrRetry
+        ? this.stallMs
+        : Math.min(this.firstSegmentMs, this.stallMs * 2)
+      const stallMs = configuredStall === undefined
+        ? this.stallMs
+        : configuredStall > 0
+          ? configuredStall
+          : (readyBefore ? this.stallMs : zeroConfigPreSegmentIdleMs)
+      const explicitStartup = configuredStartup === undefined || configuredStartup > 0
+      const firstSegmentMs = configuredStartup === undefined
+        ? this.firstSegmentMs
+        : configuredStartup > 0
+          ? configuredStartup
+          : Math.max(this.firstSegmentMs, stallMs)
+      // Under zero-config startupTimeoutMs=0, actively advancing FFmpeg packet progress protects
+      // ultra-long GOP copy-mode streams waiting for their first keyframe; silent/half-open runs
+      // are bounded by `idle`, and packetless/stuck demuxers remain bounded by `firstSegmentMs`.
+      const activePacketProgress = run.packetProgressed && stallMs > 0 && now - run.lastPacketProgress < stallMs
+      const sealBudget = !readyBefore
+        ? (explicitStartup || !activePacketProgress ? firstSegmentMs : 0)
+        : stallMs > 0 ? Math.max(stallMs, lastDuration * 2000 + 10_000) : 0
+      const lastActivity = !readyBefore
+        ? Math.max(
+          run.startedAt,
+          run.lastProgress,
+          run.lastPacketProgress,
+          run.lastBytesProgress ?? run.startedAt,
+          run.lastPipeWriteProgress ?? run.startedAt,
+        )
+        : Math.max(
+          run.lastProgress,
+          run.lastPacketProgress,
+          run.lastPipeWriteProgress ?? run.startedAt,
+        )
+      const idle = stallMs > 0 && now - lastActivity >= stallMs
       const unsealed = sealBudget > 0 && now - (!readyBefore ? run.startedAt : run.lastProgress) >= sealBudget
       if (idle || unsealed) {
-        run.failure ??= classifyNetworkFailure(undefined, readyBefore ? 'stall' : 'playback-not-ready')
-        this.emit(session, 'stalled', { failure: run.failure })
+        const stallFailure = classifyNetworkFailure(undefined, readyBefore ? 'stall' : 'playback-not-ready')
+        if (!run.stderrFailure) run.failure ??= stallFailure
+        this.emit(session, 'stalled', { failure: run.failure ?? run.stderrFailure ?? stallFailure })
         await this.finish(session, run, readyBefore ? 'upstream-stalled' : 'playback-not-ready')
       } else {
         if (run.readCommercialBreak) this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
@@ -699,28 +821,49 @@ export class BufferManager {
       }
     } catch { this.fail(session, 'buffer-write-failed') }
   }
-  private refresh(session: RoleSession, run: Run): Promise<void> {
-    if (run.refresh) return run.refresh
-    run.refresh = this.readAndPublish(session, run).finally(() => { run.refresh = undefined })
+  private refresh(session: RoleSession, run: Run, force = false): Promise<void> {
+    if (run.refresh) {
+      if (!force) return run.refresh
+      return run.refresh.then(() => this.refresh(session, run, true))
+    }
+    run.refresh = this.readAndPublish(session, run, force).finally(() => { run.refresh = undefined })
     return run.refresh
   }
-  private async readAndPublish(session: RoleSession, run: Run): Promise<void> {
+  private async readAndPublish(session: RoleSession, run: Run, force = false): Promise<void> {
     if (!this.current(session, run)) return
+    const readStartVersion = run.stderrFailureVersion
     const manifest = path.join(run.directory, `raw_${run.id}.m3u8`)
-    let raw: string
+    let parsed: ManifestReadResult
     try {
-      if ((await stat(manifest)).size > MAX_MANIFEST_BYTES) throw new Error('manifest too large')
-      raw = await readFile(manifest, 'utf8')
+      parsed = await readIncrementalManifest(manifest, run.manifest, force)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOENT' || (code !== undefined && TRANSIENT_FS_CODES.has(code))) return
+      if (code === 'ENOENT') {
+        if (run.stderrFailure && run.stderrFailureBaselineSeq === undefined && run.stderrFailureVersion === readStartVersion) {
+          run.stderrFailureBaselineSeq = run.lastSequence
+        }
+        await this.evictDiscarded(session)
+        return
+      }
+      if (code !== undefined && TRANSIENT_FS_CODES.has(code)) {
+        await this.evictDiscarded(session)
+        return
+      }
       throw error
     }
     if (!this.current(session, run)) return
-    const parsed = parseHlsSegments(raw)
+    if (parsed.unchanged) {
+      if (run.stderrFailure && run.stderrFailureBaselineSeq === undefined && run.stderrFailureVersion === readStartVersion) {
+        run.stderrFailureBaselineSeq = run.lastSequence
+      }
+      await this.evictDiscarded(session)
+      return
+    }
     const inCommercialBreak = run.readCommercialBreak?.() === true
     const isolatedRotation = run.directory !== session.directory
     let added = false
+    let postBaselineSealedCount = 0
+    let incomplete = false
     let containerRotated = false
     const stagedRotationSegments: Segment[] = []
     let stagedNextSequence = 0
@@ -729,7 +872,7 @@ export class BufferManager {
     const warmStart = Math.max(0, parsed.segments.length - 16)
 
     for (let index = 0; index < parsed.segments.length; index++) {
-      const sourceSequence = parsed.sequence + index
+      const sourceSequence = parsed.startSequence + index
       if (sourceSequence <= run.lastSequence) continue
       const segment = parsed.segments[index]!
       if (!segment.uri.startsWith(`segment_${run.id}_`)) throw new Error('unexpected segment generation')
@@ -737,10 +880,10 @@ export class BufferManager {
       // A published EXTINF must refer to a real, nonempty file closed by temp_file.
       const sealedPath = path.join(run.directory, segment.uri)
       let sealed: Awaited<ReturnType<typeof lstat>>
-      try { sealed = await lstat(sealedPath) }
+      try { sealed = await (this.options.statSegment ?? lstat)(sealedPath) }
       catch (error) {
         const code = (error as NodeJS.ErrnoException).code
-        if (code !== undefined && TRANSIENT_FS_CODES.has(code)) break
+        if (code !== undefined && TRANSIENT_FS_CODES.has(code)) { incomplete = true; break }
         throw error
       }
       if (sealed.isSymbolicLink() || !sealed.isFile() || sealed.size === 0) throw new Error('empty or missing sealed segment')
@@ -760,6 +903,7 @@ export class BufferManager {
         stagedRotationSegments.push({ ...segment, sequence: stagedNextSequence++, discontinuity: Boolean(segment.discontinuity), ...(inCommercialBreak ? { commercialBreak: true } : {}) })
         run.lastSequence = sourceSequence
         added = true
+        if (run.stderrFailureBaselineSeq !== undefined && sourceSequence > run.stderrFailureBaselineSeq) postBaselineSealedCount++
         containerRotated = true
         continue
       }
@@ -784,6 +928,29 @@ export class BufferManager {
       session.segments.push({ ...segment, sequence: session.nextSequence++, discontinuity: segment.discontinuity || (run.lastSequence < 0 && session.nextSequence > 1), ...(inCommercialBreak ? { commercialBreak: true } : {}) })
       run.lastSequence = sourceSequence
       added = true
+      if (run.stderrFailureBaselineSeq !== undefined && sourceSequence > run.stderrFailureBaselineSeq) postBaselineSealedCount++
+    }
+    if (!incomplete) run.manifest = parsed.cursor
+    else run.manifest = undefined
+    // First complete manifest observation strictly after a stderr error establishes the baseline;
+    // once a baseline exists, every verified newly sealed segment beyond it counts toward recovery
+    // even if a later segment in the same scan hit a transient EBUSY/EPERM (since run.lastSequence
+    // already advanced past the verified segment).
+    if (
+      run.stderrFailure
+      && !isNonRetryableStreamFailure(run.stderrFailure)
+      && run.stderrFailureVersion === readStartVersion
+    ) {
+      if (run.stderrFailureBaselineSeq === undefined) {
+        if (!incomplete) run.stderrFailureBaselineSeq = run.lastSequence
+      } else if (postBaselineSealedCount > 0) {
+        run.stderrFailureSealedCount += postBaselineSealedCount
+        if (run.stderrFailureSealedCount >= 2) {
+          run.stderrFailure = undefined
+          run.stderrFailureBaselineSeq = undefined
+          run.stderrFailureSealedCount = 0
+        }
+      }
     }
     if (added) {
       session.lastPreSegmentAuthFailure = undefined
@@ -861,10 +1028,13 @@ export class BufferManager {
       }
       // Fast HTTP sources can exit before the first poll. Publish their sealed
       // video evidence before the existing reconnect path advances the state.
-      if (!run.finishing || (run.exited && !run.failure && this.isReady(session, run))) {
+      if (!run.finishing || (run.exited && !run.failure && !run.stderrFailure && this.isReady(session, run))) {
         this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
       }
     }
+    await this.evictDiscarded(session)
+  }
+  private async evictDiscarded(session: RoleSession): Promise<void> {
     const evictNow = this.clock.now()
     const due: RoleSession['discarded'] = []
     const retained: RoleSession['discarded'] = []
@@ -946,17 +1116,33 @@ export class BufferManager {
     return run.finishTask
   }
   private async finishRun(session: RoleSession, run: Run, reason: string): Promise<void> {
-    run.failure = run.readFailure?.() ?? run.failure
+    const gatewayFailureBeforeKill = run.readFailure?.()
     try {
-      await this.refresh(session, run)
+      await this.refresh(session, run, true)
       if (run.child && !run.exited) await this.kill(run.child)
       if (!this.current(session, run)) return
       await rm(path.join(run.directory, `raw_${run.id}.m3u8`), { force: true, maxRetries: 4, retryDelay: 25 }).catch(() => {})
       if (run.directory !== session.directory) {
         this.retireDirectoryInBackground(run.directory)
       }
-    } catch { this.fail(session, 'buffer-write-failed'); return }
+    } catch { this.fail(session, 'buffer-write-failed', gatewayFailureBeforeKill); return }
     if (!this.current(session, run)) return
+    const gatewayFailureAfterKill = run.readFailure?.()
+    const gatewayFailure = isNonRetryableStreamFailure(gatewayFailureBeforeKill)
+      ? gatewayFailureBeforeKill
+      : gatewayFailureAfterKill
+    const mergedFailure = selectRunFailure(run.failure, run.stderrFailure, gatewayFailure)
+    run.failure = mergedFailure
+    const failure = mergedFailure ?? classifyNetworkFailure(undefined,
+      reason === 'source-resolve-failed' ? 'resolve' : reason === 'upstream-stalled' ? 'stall'
+        : !(run.hasVideo || run.audioOnly) || run.lastSequence < 0 ? 'playback-not-ready' : 'connect')
+    // Deterministic platform/account/room refusals and unsupported proxy configurations
+    // require user action; stop reconnecting immediately even after playback has started,
+    // before any AAC fallback or unlimited reconnectAttempts=0 retry.
+    if (isNonRetryableStreamFailure(failure)) {
+      this.emit(session, 'failed', { reason: failure.reason ?? failure.code, failure, retriesRemaining: 0 })
+      return
+    }
     // Non-AAC direct audio tracks (Opus, AC-3, E-AC-3, MP3) reject `-bsf:a aac_adtstoasc`
     // during muxer init. Retry immediately without that bitstream filter and without burning a reconnect slot.
     if (run.aacBsfIncompatible && !session.disableAacBsf && !run.hasVideo && !run.audioOnly && run.lastSequence < 0) {
@@ -965,9 +1151,6 @@ export class BufferManager {
       session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session) }, 0)
       return
     }
-    const failure = run.failure ?? classifyNetworkFailure(undefined,
-      reason === 'source-resolve-failed' ? 'resolve' : reason === 'upstream-stalled' ? 'stall'
-        : !(run.hasVideo || run.audioOnly) || run.lastSequence < 0 ? 'playback-not-ready' : 'connect')
     // Incompatible codec/container remuxing before any segment will not self-heal on retry.
     if (!session.segments.length && (failure.code === 'media-codec-unsupported' || failure.code === 'media-format-invalid')) {
       this.emit(session, 'failed', { reason, failure, retriesRemaining: 0 })
@@ -1008,7 +1191,7 @@ export class BufferManager {
   }
   private retryLimit(session: RoleSession): number { return session.media ? session.media.reconnectAttempts || Infinity : this.maxReconnects }
 
-  private fail(session: RoleSession, reason: string): void {
+  private fail(session: RoleSession, reason: string, extraGatewayFailure?: StreamFailure): void {
     if (!this.current(session)) return
     if (session.retry !== undefined) this.clock.clearTimeout(session.retry)
     if (session.run?.poll !== undefined) this.clock.clearTimeout(session.run.poll)
@@ -1016,7 +1199,16 @@ export class BufferManager {
     if (session.run) session.run.finishing = true
     session.run?.abort?.abort()
     session.run?.transport?.close()
-    this.emit(session, 'failed', { reason, failure: session.run?.failure ?? classifyNetworkFailure(undefined, 'playback-not-ready'), retriesRemaining: 0 })
+    let liveGatewayFailure: StreamFailure | undefined
+    try { liveGatewayFailure = session.run?.readFailure?.() } catch { /* Isolate failure readers. */ }
+    const gatewayFailure = isNonRetryableStreamFailure(extraGatewayFailure)
+      ? extraGatewayFailure
+      : liveGatewayFailure ?? extraGatewayFailure
+    this.emit(session, 'failed', {
+      reason,
+      failure: selectRunFailure(session.run?.failure, session.run?.stderrFailure, gatewayFailure) ?? classifyNetworkFailure(undefined, 'playback-not-ready'),
+      retriesRemaining: 0,
+    })
     if (session.run?.child && !session.run.exited) void this.kill(session.run.child).catch(() => {})
   }
   private kill(child: BufferChild): Promise<void> {
@@ -1112,37 +1304,527 @@ export class BufferManager {
   }
 }
 
+function selectRunFailure(
+  localFailure: StreamFailure | undefined,
+  stderrFailure: StreamFailure | undefined,
+  gatewayFailure: StreamFailure | undefined,
+): StreamFailure | undefined {
+  for (const candidate of [localFailure, stderrFailure, gatewayFailure]) {
+    if (!candidate) continue
+    const normalized = classifyNetworkFailure(new StreamFailureError(candidate), candidate.stage)
+    if (isNonRetryableStreamFailure(normalized)) return normalized
+  }
+  return gatewayFailure ?? localFailure ?? stderrFailure
+}
+
+const EXTM3U_PREFIX = Buffer.from('#EXTM3U')
+
+interface HlsLineState {
+  pending?: number
+  programDateTime?: string
+  discontinuity: boolean
+  init?: string
+  sequence?: number
+  seenSegment: boolean
+  trailingDirective: boolean
+  midPlaylistSequenceTag: boolean
+}
+
+function sha256(buf: Buffer): Buffer {
+  return createHash('sha256').update(buf).digest()
+}
+
+function endedWithNewline(buf: Buffer): boolean {
+  return buf.length > 0 && buf[buf.length - 1] === 0x0a
+}
+
+function sameManifestStat(
+  a: { size: bigint; mtimeNs: bigint; ctimeNs: bigint; ino: bigint; dev: bigint },
+  b: ManifestCursor,
+): boolean {
+  return a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.ino === b.ino && a.dev === b.dev
+}
+
+function parseHlsLine(line: string, state: HlsLineState): HlsSegment | undefined {
+  if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+    if (state.seenSegment) {
+      state.midPlaylistSequenceTag = true
+      state.trailingDirective = true
+    }
+    const match = /^#EXT-X-MEDIA-SEQUENCE:(\d+)\s*$/.exec(line)
+    if (match && state.sequence === undefined) {
+      const value = Number(match[1])
+      if (!Number.isSafeInteger(value)) throw new Error('invalid HLS sequence')
+      state.sequence = value
+    }
+    return undefined
+  }
+  if (line.startsWith('#EXTINF:')) {
+    state.pending = Number(line.slice(8).split(',')[0])
+    if (!Number.isFinite(state.pending) || state.pending <= 0 || state.pending > 86_400) throw new Error('invalid segment duration')
+    state.trailingDirective = true
+    return undefined
+  }
+  if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+    const value = line.slice(25)
+    if (!/^\d{4}-\d{2}-\d{2}T[\d:.+-]+Z?$/.test(value) || !Number.isFinite(Date.parse(value))) throw new Error('invalid program date')
+    state.programDateTime = value
+    state.trailingDirective = true
+    return undefined
+  }
+  if (line.startsWith('#EXT-X-MAP:')) {
+    const match = /^#EXT-X-MAP:URI="(init_\d+\.mp4)"$/.exec(line)
+    if (!match || !INIT.test(match[1]!)) throw new Error('invalid init URI')
+    state.init = match[1]
+    state.trailingDirective = true
+    return undefined
+  }
+  if (line === '#EXT-X-DISCONTINUITY') {
+    state.discontinuity = true
+    state.trailingDirective = true
+    return undefined
+  }
+  if (line.startsWith('#')) {
+    if (state.seenSegment) state.trailingDirective = true
+    return undefined
+  }
+  if (!line) return undefined
+  if (state.pending === undefined || !SEGMENT.test(line)) throw new Error('invalid segment URI')
+  if (line.endsWith('.m4s') && !state.init) throw new Error('missing init URI')
+  const segment: HlsSegment = {
+    uri: line,
+    duration: state.pending,
+    programDateTime: state.programDateTime,
+    discontinuity: state.discontinuity,
+    ...(state.init ? { init: state.init } : {}),
+  }
+  state.seenSegment = true
+  state.pending = undefined
+  state.programDateTime = undefined
+  state.discontinuity = false
+  state.trailingDirective = false
+  return segment
+}
+
+function validateSequenceRange(startSequence: number, segmentCount: number): number {
+  if (!Number.isSafeInteger(startSequence) || startSequence < 0) throw new Error('invalid HLS sequence')
+  if (segmentCount === 0) return startSequence - 1
+  const lastOffset = segmentCount - 1
+  if (lastOffset > Number.MAX_SAFE_INTEGER - startSequence) throw new Error('invalid HLS sequence')
+  return startSequence + lastOffset
+}
+
 export function parseHlsSegments(text: string): { sequence: number; segments: HlsSegment[] } {
   if (!text.startsWith('#EXTM3U')) throw new Error('invalid HLS manifest')
-  const sequence = Number(/^#EXT-X-MEDIA-SEQUENCE:(\d+)\s*$/m.exec(text)?.[1] ?? 0)
-  if (!Number.isSafeInteger(sequence)) throw new Error('invalid HLS sequence')
-  const segments: HlsSegment[] = []
-  let pending: number | undefined
-  let programDateTime: string | undefined
-  let discontinuity = false
-  let init: string | undefined
-  for (const line of text.split(/\r?\n/)) {
-    if (line.startsWith('#EXTINF:')) {
-      pending = Number(line.slice(8).split(',')[0])
-      if (!Number.isFinite(pending) || pending <= 0 || pending > 86_400) throw new Error('invalid segment duration')
-    } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
-      const value = line.slice(25)
-      if (!/^\d{4}-\d{2}-\d{2}T[\d:.+-]+Z?$/.test(value) || !Number.isFinite(Date.parse(value))) throw new Error('invalid program date')
-      programDateTime = value
-    } else if (line.startsWith('#EXT-X-MAP:')) {
-      const match = /^#EXT-X-MAP:URI="(init_\d+\.mp4)"$/.exec(line)
-      if (!match || !INIT.test(match[1]!)) throw new Error('invalid init URI')
-      init = match[1]
-    } else if (line === '#EXT-X-DISCONTINUITY') discontinuity = true
-    else if (line && !line.startsWith('#')) {
-      if (pending === undefined || !SEGMENT.test(line)) throw new Error('invalid segment URI')
-      if (line.endsWith('.m4s') && !init) throw new Error('missing init URI')
-      segments.push({ uri: line, duration: pending, programDateTime, discontinuity, ...(init ? { init } : {}) })
-      pending = undefined; programDateTime = undefined; discontinuity = false
-    }
+  const state: HlsLineState = {
+    discontinuity: false,
+    seenSegment: false,
+    trailingDirective: false,
+    midPlaylistSequenceTag: false,
   }
-  if (pending !== undefined) throw new Error('incomplete segment')
+  const segments: HlsSegment[] = []
+  let pos = 0
+  while (pos <= text.length) {
+    const nl = text.indexOf('\n', pos)
+    const rawEnd = nl === -1 ? text.length : nl
+    const lineEnd = nl !== -1 && rawEnd > pos && text.charCodeAt(rawEnd - 1) === 0x0d ? rawEnd - 1 : rawEnd
+    const segment = parseHlsLine(text.slice(pos, lineEnd), state)
+    if (segment) segments.push(segment)
+    if (nl === -1) break
+    pos = nl + 1
+  }
+  if (state.pending !== undefined) throw new Error('incomplete segment')
+  const sequence = state.sequence ?? 0
+  validateSequenceRange(sequence, segments.length)
   return { sequence, segments }
+}
+
+interface ManifestStatFields {
+  size: bigint
+  mtimeNs: bigint
+  ctimeNs: bigint
+  ino: bigint
+  dev: bigint
+}
+
+function tryAppendManifest(
+  fullBuf: Buffer,
+  previous: ManifestCursor,
+  fullHash: Buffer,
+  cursorStat: ManifestStatFields,
+): ManifestReadResult | undefined {
+  const prevSize = Number(previous.size)
+  const state: HlsLineState = {
+    discontinuity: false,
+    init: previous.lastInit,
+    sequence: previous.sequence,
+    seenSegment: true,
+    trailingDirective: false,
+    midPlaylistSequenceTag: false,
+  }
+  const segments: HlsSegment[] = []
+  const nextBlocks = [...previous.blocks]
+  let tailBlockStart = previous.tailBlockStart
+  let tailBlockStartInit = previous.tailBlockStartInit
+  let tailBlockCount = previous.tailBlockCount
+  let currentSeq = previous.lastSequence + 1
+  let pos = prevSize
+  while (pos <= fullBuf.length) {
+    const nl = fullBuf.indexOf(0x0a, pos)
+    const rawEnd = nl === -1 ? fullBuf.length : nl
+    const lineEnd = nl !== -1 && rawEnd > pos && fullBuf[rawEnd - 1] === 0x0d ? rawEnd - 1 : rawEnd
+    const afterLine = nl === -1 ? fullBuf.length : nl + 1
+    const segment = parseHlsLine(fullBuf.toString('utf8', pos, lineEnd), state)
+    if (state.midPlaylistSequenceTag) return undefined
+    if (segment) {
+      segments.push(segment)
+      const nextCount = previous.segmentCount + segments.length
+      const segLastSeq = validateSequenceRange(previous.sequence, nextCount)
+      currentSeq = segLastSeq + 1
+      if (tailBlockStart < 0) {
+        if (nl !== -1 && Number.isSafeInteger(currentSeq) && currentSeq % MANIFEST_BLOCK_SEGMENTS === 0) {
+          tailBlockStart = afterLine
+          tailBlockStartInit = state.init
+          tailBlockCount = 0
+        }
+      } else {
+        tailBlockCount++
+        if (tailBlockCount === MANIFEST_BLOCK_SEGMENTS) {
+          if (nl !== -1 && Number.isSafeInteger(currentSeq)) {
+            nextBlocks.push({
+              firstSequence: currentSeq - MANIFEST_BLOCK_SEGMENTS,
+              count: MANIFEST_BLOCK_SEGMENTS,
+              byteLength: afterLine - tailBlockStart,
+              hash: sha256(fullBuf.subarray(tailBlockStart, afterLine)),
+              startInit: tailBlockStartInit,
+              endInit: state.init,
+            })
+            tailBlockStart = afterLine
+            tailBlockStartInit = state.init
+            tailBlockCount = 0
+          } else {
+            tailBlockStart = -1
+            tailBlockStartInit = undefined
+            tailBlockCount = 0
+          }
+        }
+      }
+    }
+    if (nl === -1) break
+    pos = nl + 1
+  }
+  if (state.pending !== undefined) throw new Error('incomplete segment')
+  const segmentCount = previous.segmentCount + segments.length
+  const lastSequence = validateSequenceRange(previous.sequence, segmentCount)
+  const cursor: ManifestCursor = {
+    ...cursorStat,
+    fullHash,
+    sequence: previous.sequence,
+    segmentCount,
+    lastSequence,
+    lastInit: state.init,
+    tailBlockStart,
+    tailBlockStartInit,
+    tailBlockCount,
+    blocks: nextBlocks,
+    cleanEof: !state.trailingDirective && !state.discontinuity && state.programDateTime === undefined && state.pending === undefined && endedWithNewline(fullBuf),
+  }
+  return { unchanged: false, mode: 'append', startSequence: previous.lastSequence + 1, segments, cursor }
+}
+
+function tryTailManifest(
+  fullBuf: Buffer,
+  previous: ManifestCursor,
+  fullHash: Buffer,
+  cursorStat: ManifestStatFields,
+): ManifestReadResult | undefined {
+  if (previous.blocks.length === 0) return undefined
+  const state: HlsLineState = {
+    discontinuity: false,
+    seenSegment: false,
+    trailingDirective: false,
+    midPlaylistSequenceTag: false,
+  }
+  let headerSequence: number | undefined
+  let currentSeq = 0
+  let leadingSegments = 0
+  let firstSurvivingIdx = -1
+  let targetFirstSeq = -1
+  let bytePos = 0
+  let reachedBlockBoundary = false
+
+  // Step 1: Parse header + leading segments (< 128) until reaching the first surviving block boundary.
+  while (bytePos <= fullBuf.length) {
+    const nl = fullBuf.indexOf(0x0a, bytePos)
+    const rawEnd = nl === -1 ? fullBuf.length : nl
+    const lineEnd = nl !== -1 && rawEnd > bytePos && fullBuf[rawEnd - 1] === 0x0d ? rawEnd - 1 : rawEnd
+    const afterLine = nl === -1 ? fullBuf.length : nl + 1
+    const segment = parseHlsLine(fullBuf.toString('utf8', bytePos, lineEnd), state)
+    if (state.midPlaylistSequenceTag) return undefined
+    if (segment) {
+      if (leadingSegments === 0) {
+        headerSequence = state.sequence ?? 0
+        firstSurvivingIdx = previous.blocks.findIndex(block => block.firstSequence > headerSequence!)
+        if (firstSurvivingIdx === -1) return undefined
+        targetFirstSeq = previous.blocks[firstSurvivingIdx]!.firstSequence
+        if (targetFirstSeq - headerSequence > MANIFEST_BLOCK_SEGMENTS) return undefined
+        currentSeq = headerSequence
+      }
+      leadingSegments++
+      currentSeq++
+      if (currentSeq === targetFirstSeq) {
+        if (nl === -1) return undefined
+        bytePos = afterLine
+        reachedBlockBoundary = true
+        break
+      }
+      if (currentSeq > targetFirstSeq) return undefined
+    }
+    if (nl === -1) break
+    bytePos = nl + 1
+  }
+  if (!reachedBlockBoundary || headerSequence === undefined || firstSurvivingIdx < 0) return undefined
+
+  // Step 2: Cryptographically verify every surviving 128-segment block in order.
+  const nextBlocks: ManifestBlock[] = []
+  let verifiedSegments = leadingSegments
+  for (let i = firstSurvivingIdx; i < previous.blocks.length; i++) {
+    const block = previous.blocks[i]!
+    if (block.firstSequence !== currentSeq || block.startInit !== state.init) return undefined
+    if (bytePos + block.byteLength > fullBuf.length) return undefined
+    const digest = sha256(fullBuf.subarray(bytePos, bytePos + block.byteLength))
+    if (!digest.equals(block.hash)) return undefined
+    nextBlocks.push(block)
+    bytePos += block.byteLength
+    verifiedSegments += block.count
+    currentSeq += block.count
+    state.init = block.endInit
+  }
+
+  // Step 3: Parse all trailing bytes after the last verified block and index any newly completed blocks.
+  const trailingStartSeq = currentSeq
+  const trailingSegments: HlsSegment[] = []
+  let tailBlockStart = bytePos
+  let tailBlockStartInit = state.init
+  let tailBlockCount = 0
+  let pos = bytePos
+  while (pos <= fullBuf.length) {
+    const nl = fullBuf.indexOf(0x0a, pos)
+    const rawEnd = nl === -1 ? fullBuf.length : nl
+    const lineEnd = nl !== -1 && rawEnd > pos && fullBuf[rawEnd - 1] === 0x0d ? rawEnd - 1 : rawEnd
+    const afterLine = nl === -1 ? fullBuf.length : nl + 1
+    const segment = parseHlsLine(fullBuf.toString('utf8', pos, lineEnd), state)
+    if (state.midPlaylistSequenceTag) return undefined
+    if (segment) {
+      trailingSegments.push(segment)
+      const totalCount = verifiedSegments + trailingSegments.length
+      const segLastSeq = validateSequenceRange(headerSequence, totalCount)
+      currentSeq = segLastSeq + 1
+      tailBlockCount++
+      if (tailBlockCount === MANIFEST_BLOCK_SEGMENTS) {
+        if (nl !== -1 && Number.isSafeInteger(currentSeq)) {
+          nextBlocks.push({
+            firstSequence: currentSeq - MANIFEST_BLOCK_SEGMENTS,
+            count: MANIFEST_BLOCK_SEGMENTS,
+            byteLength: afterLine - tailBlockStart,
+            hash: sha256(fullBuf.subarray(tailBlockStart, afterLine)),
+            startInit: tailBlockStartInit,
+            endInit: state.init,
+          })
+          tailBlockStart = afterLine
+          tailBlockStartInit = state.init
+          tailBlockCount = 0
+        } else {
+          tailBlockStart = -1
+          tailBlockStartInit = undefined
+          tailBlockCount = 0
+        }
+      }
+    }
+    if (nl === -1) break
+    pos = nl + 1
+  }
+  if (state.pending !== undefined) throw new Error('incomplete segment')
+
+  const segmentCount = verifiedSegments + trailingSegments.length
+  const lastSequence = validateSequenceRange(headerSequence, segmentCount)
+  const offset = Math.max(0, previous.lastSequence + 1 - trailingStartSeq)
+  if (offset > trailingSegments.length) return undefined
+
+  const segments = offset > 0 ? trailingSegments.slice(offset) : trailingSegments
+  const startSequence = trailingStartSeq + offset
+  const cursor: ManifestCursor = {
+    ...cursorStat,
+    fullHash,
+    sequence: headerSequence,
+    segmentCount,
+    lastSequence,
+    lastInit: state.init,
+    tailBlockStart,
+    tailBlockStartInit,
+    tailBlockCount,
+    blocks: nextBlocks,
+    cleanEof: !state.trailingDirective && !state.discontinuity && state.programDateTime === undefined && state.pending === undefined && endedWithNewline(fullBuf),
+  }
+  return { unchanged: false, mode: 'tail', startSequence, segments, cursor }
+}
+
+function parseFullManifest(
+  fullBuf: Buffer,
+  fullHash: Buffer,
+  cursorStat: ManifestStatFields,
+): ManifestReadResult {
+  const state: HlsLineState = {
+    discontinuity: false,
+    seenSegment: false,
+    trailingDirective: false,
+    midPlaylistSequenceTag: false,
+  }
+  const segments: HlsSegment[] = []
+  const blocks: ManifestBlock[] = []
+  let baseSequence = 0
+  let tailBlockStart = -1
+  let tailBlockStartInit: string | undefined
+  let tailBlockCount = 0
+  let pos = 0
+  while (pos <= fullBuf.length) {
+    const nl = fullBuf.indexOf(0x0a, pos)
+    const rawEnd = nl === -1 ? fullBuf.length : nl
+    const lineEnd = nl !== -1 && rawEnd > pos && fullBuf[rawEnd - 1] === 0x0d ? rawEnd - 1 : rawEnd
+    const afterLine = nl === -1 ? fullBuf.length : nl + 1
+    const segment = parseHlsLine(fullBuf.toString('utf8', pos, lineEnd), state)
+    if (segment) {
+      if (segments.length === 0) baseSequence = state.sequence ?? 0
+      segments.push(segment)
+      const segLastSeq = validateSequenceRange(baseSequence, segments.length)
+      const nextSeq = segLastSeq + 1
+      if (!state.midPlaylistSequenceTag) {
+        if (tailBlockStart < 0) {
+          if (nl !== -1 && Number.isSafeInteger(nextSeq) && nextSeq % MANIFEST_BLOCK_SEGMENTS === 0) {
+            tailBlockStart = afterLine
+            tailBlockStartInit = state.init
+            tailBlockCount = 0
+          }
+        } else {
+          tailBlockCount++
+          if (tailBlockCount === MANIFEST_BLOCK_SEGMENTS) {
+            if (nl !== -1 && Number.isSafeInteger(nextSeq)) {
+              blocks.push({
+                firstSequence: nextSeq - MANIFEST_BLOCK_SEGMENTS,
+                count: MANIFEST_BLOCK_SEGMENTS,
+                byteLength: afterLine - tailBlockStart,
+                hash: sha256(fullBuf.subarray(tailBlockStart, afterLine)),
+                startInit: tailBlockStartInit,
+                endInit: state.init,
+              })
+              tailBlockStart = afterLine
+              tailBlockStartInit = state.init
+              tailBlockCount = 0
+            } else {
+              tailBlockStart = -1
+              tailBlockStartInit = undefined
+              tailBlockCount = 0
+            }
+          }
+        }
+      }
+    }
+    if (nl === -1) break
+    pos = nl + 1
+  }
+  if (state.pending !== undefined) throw new Error('incomplete segment')
+
+  const sequence = state.sequence ?? 0
+  const lastSequence = validateSequenceRange(sequence, segments.length)
+  const allowBlocks = !state.midPlaylistSequenceTag
+  const cursor: ManifestCursor = {
+    ...cursorStat,
+    fullHash,
+    sequence,
+    segmentCount: segments.length,
+    lastSequence,
+    lastInit: state.init,
+    tailBlockStart: allowBlocks ? tailBlockStart : -1,
+    tailBlockStartInit: allowBlocks ? tailBlockStartInit : undefined,
+    tailBlockCount: allowBlocks ? tailBlockCount : 0,
+    blocks: allowBlocks ? blocks : [],
+    cleanEof: allowBlocks && !state.trailingDirective && !state.discontinuity && state.programDateTime === undefined && state.pending === undefined && endedWithNewline(fullBuf),
+  }
+  return { unchanged: false, mode: 'full', startSequence: sequence, segments, cursor }
+}
+
+/**
+ * Incrementally read FFmpeg's private `raw_<id>.m3u8` manifest with cryptographic validation parity:
+ * 1. Short-circuit unchanged polls via `stat({ bigint: true })`.
+ * 2. On append-only growth, prove the entire existing prefix via SHA-256 and parse only newly appended bytes.
+ * 3. On rolling 8192-segment windows (or header-width shifts), parse <= 128 leading segments, verify all
+ *    surviving 128-segment middle blocks via SHA-256 + `EXT-X-MAP` init continuity, and parse only trailing bytes.
+ * 4. Fall back to a full parse whenever any hash or structural invariant fails.
+ */
+export async function readIncrementalManifest(
+  manifestPath: string,
+  previous: ManifestCursor | undefined,
+  force = false,
+): Promise<ManifestReadResult> {
+  const st = await stat(manifestPath, { bigint: true })
+  if (st.size > BigInt(MAX_MANIFEST_BYTES)) throw new Error('manifest too large')
+  if (!force && previous && sameManifestStat(st, previous)) {
+    return { unchanged: true, mode: 'unchanged', startSequence: previous.lastSequence + 1, segments: [], cursor: previous }
+  }
+  const handle = await open(manifestPath, 'r')
+  try {
+    const fdStat = await handle.stat({ bigint: true })
+    if (fdStat.size > BigInt(MAX_MANIFEST_BYTES)) throw new Error('manifest too large')
+    if (!force && previous && sameManifestStat(fdStat, previous)) {
+      return { unchanged: true, mode: 'unchanged', startSequence: previous.lastSequence + 1, segments: [], cursor: previous }
+    }
+
+    const fullBuf = await handle.readFile()
+    if (fullBuf.length > MAX_MANIFEST_BYTES) throw new Error('manifest too large')
+    if (fullBuf.length < EXTM3U_PREFIX.length || !fullBuf.subarray(0, EXTM3U_PREFIX.length).equals(EXTM3U_PREFIX)) {
+      throw new Error('invalid HLS manifest')
+    }
+    const statMatchesBuf = BigInt(fullBuf.length) === fdStat.size
+    const cursorStat: ManifestStatFields = {
+      size: BigInt(fullBuf.length),
+      mtimeNs: statMatchesBuf ? fdStat.mtimeNs : -1n,
+      ctimeNs: fdStat.ctimeNs,
+      ino: fdStat.ino,
+      dev: fdStat.dev,
+    }
+
+    let fullHash: Buffer
+    // Fast Path 1: pure append proven by full-prefix SHA-256 (common before the 8192-segment window rolls).
+    if (
+      previous
+      && previous.cleanEof
+      && previous.segmentCount > 0
+      && previous.size >= BigInt(MANIFEST_INCREMENTAL_MIN_BYTES)
+      && fullBuf.length > Number(previous.size)
+    ) {
+      const prevSize = Number(previous.size)
+      const prefixHasher = createHash('sha256').update(fullBuf.subarray(0, prevSize))
+      const prefixMatched = prefixHasher.copy().digest().equals(previous.fullHash)
+      fullHash = prefixHasher.update(fullBuf.subarray(prevSize)).digest()
+      if (prefixMatched) {
+        const appended = tryAppendManifest(fullBuf, previous, fullHash, cursorStat)
+        if (appended) return appended
+      }
+    } else {
+      fullHash = sha256(fullBuf)
+    }
+
+    // Fast Path 2: rolling window or header-width shift verified via 128-segment block SHA-256 hashes.
+    if (previous && previous.blocks.length > 0) {
+      const tailed = tryTailManifest(fullBuf, previous, fullHash, cursorStat)
+      if (tailed) return tailed
+    }
+
+    // Fallback: full parse with exact block indexing.
+    return parseFullManifest(fullBuf, fullHash, cursorStat)
+  } finally {
+    await handle.close().catch(() => {})
+  }
 }
 
 export function buildFfmpegArgs(input: BufferInput, directory: string, runId: number, audioInput = 'pipe:3', forceFmp4 = false, useAacAdtsBsf = true): string[] {
