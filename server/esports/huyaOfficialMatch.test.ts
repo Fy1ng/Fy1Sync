@@ -90,6 +90,11 @@ describe('Huya official tournament stream matching', () => {
   it('matches team names and shorthand abbreviations accurately', () => {
     expect(titleMatchesTeam('NIP vs Liquid PGL新加坡Major2026 Stage1', { name: 'Team Liquid', short: 'Liquid', logo: null })).toBe(true)
     expect(titleMatchesTeam('BC.G vs CW PGL新加坡Major2026 Stage1', { name: 'BC.Game Esports', short: 'BC.Game', logo: null })).toBe(true)
+    expect(titleMatchesTeam('MOUZ vs 100T PGL新加坡Major2026 Stage3', { name: '100 Thieves', short: null, logo: null })).toBe(true)
+    expect(titleMatchesTeam('MOUZ vs 100th Anniversary Cup', { name: '100 Thieves', short: null, logo: null })).toBe(false)
+    expect(titleMatchesTeam('Spirit Academy vs NAVI Junior', { name: 'Team Spirit', short: 'Spirit', logo: null })).toBe(false)
+    expect(titleMatchesTeam('Spirit Academy vs NAVI Junior', { name: 'Team Spirit Academy', short: 'Spirit Academy', logo: null })).toBe(true)
+    expect(titleMatchesTeam('FURIA fe vs Imperial fe', { name: 'FURIA', short: 'FURIA', logo: null })).toBe(false)
     expect(titleMatchesTeam('NIP vs Liquid PGL新加坡Major2026 Stage1', { name: 'BC.Game Esports', short: 'BC.Game', logo: null })).toBe(false)
   })
 

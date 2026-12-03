@@ -6,8 +6,8 @@ import fixture from './fixtures/liquipedia-matches.json'
 import tickerFixture from './fixtures/liquipedia-match-ticker.json'
 import { parseSchedule } from './parser'
 import { ATTRIBUTION, EsportsService } from './schedule'
-import { fromRelaySchedule, parseRelaySchedule, toRelaySchedule, RELAY_MAX_BEST_OF, RELAY_MAX_CHANNEL_LENGTH,
-  RELAY_MAX_ENTRY_LENGTH, RELAY_MAX_ID_LENGTH, RELAY_MAX_MATCHES, RELAY_MAX_SCORE, RELAY_MAX_STREAMS,
+import { fitRelayWireBudget, fromRelaySchedule, parseRelaySchedule, toRelaySchedule, RELAY_MAX_BEST_OF, RELAY_MAX_CHANNEL_LENGTH,
+  RELAY_MAX_ENTRY_LENGTH, RELAY_MAX_HUYA_ROOMS, RELAY_MAX_ID_LENGTH, RELAY_MAX_MATCHES, RELAY_MAX_SCORE, RELAY_MAX_STREAMS,
   RELAY_MAX_TEXT_LENGTH, RELAY_MAX_URL_LENGTH, type RelaySchedule, type RelayStream } from './relayProtocol'
 import type { Cs2Schedule } from './types'
 
@@ -415,5 +415,102 @@ describe('relay schedule validation', () => {
     expect(fromRelaySchedule(relay).matches[0]!.streams.map(stream => stream.url)).toEqual([
       'https://www.youtube.com/watch?v=sx5tneE-ILg', 'https://www.twitch.tv/pgl_cs2',
     ])
+  })
+
+  it('roundtrips Major metadata, event huyaRooms and Huya streams via extraStreams while staying backward-compatible with legacy v1 clients', () => {
+    const source = schedule()
+    const first = source.matches[0]!
+    first.tournament.tier = 1
+    first.tournament.major = true
+    first.tournament.huyaRooms = ['825801', '825802']
+    first.streams.push({
+      platform: 'huya',
+      entry: '825802',
+      channel: '825802',
+      url: 'https://www.huya.com/825802',
+      missing: null,
+      videoId: null,
+    })
+
+    const relay = toRelaySchedule(source, NOW, null)
+    expect(relay.skipped).toEqual({ matches: 0, streams: 0 })
+    const serialized = JSON.parse(JSON.stringify(relay.schedule)) as RelaySchedule
+
+    // Legacy v1 clients strictly require streams[].platform to be youtube|twitch and tier to be 1|2|3|4|-1|null,
+    // while ignoring unknown fields (`major`, `huyaRooms`, `extraStreams`).
+    for (const match of serialized.matches) {
+      expect([1, 2, 3, 4, -1, null]).toContain(match.tournament.tier)
+      expect(match.streams.every(stream => stream.platform === 'youtube' || stream.platform === 'twitch')).toBe(true)
+    }
+    expect(serialized.matches[0]!.tournament.major).toBe(true)
+    expect(serialized.matches[0]!.tournament.huyaRooms).toEqual(['825801', '825802'])
+    expect(serialized.matches[0]!.extraStreams).toEqual([
+      { platform: 'huya', entry: '825802', channel: '825802', videoId: null, missing: null },
+    ])
+
+    const decoded = fromRelaySchedule(parseRelaySchedule(serialized))
+    expect(decoded).toEqual(source)
+  })
+
+  it('rejects malformed Major, huyaRooms and extraStreams wire fields and drops invalid Huya streams without polluting legacy streams', () => {
+    const base = wire()
+    base.matches[0]!.tournament.tier = 2
+    expect(() => parseRelaySchedule({ ...base, matches: [{ ...base.matches[0]!, tournament: { ...base.matches[0]!.tournament, major: true } }] })).toThrow('Invalid relay schedule')
+    expect(() => parseRelaySchedule(changed(['matches', 0, 'tournament', 'major'], 'yes'))).toThrow('Invalid relay schedule')
+    expect(() => parseRelaySchedule(changed(['matches', 0, 'tournament', 'huyaRooms'], ['https://www.huya.com/825801']))).toThrow('Invalid relay schedule')
+    expect(() => parseRelaySchedule(changed(['matches', 0, 'tournament', 'huyaRooms'], ['825801', '825801']))).toThrow('Invalid relay schedule')
+    expect(() => parseRelaySchedule(changed(['matches', 0, 'tournament', 'huyaRooms'], Array.from({ length: RELAY_MAX_HUYA_ROOMS + 1 }, (_, i) => String(i + 1))))).toThrow('Invalid relay schedule')
+    expect(() => parseRelaySchedule(changed(['matches', 0, 'extraStreams'], [{ platform: 'kick', entry: '825801', channel: '825801', videoId: null, missing: null }]))).toThrow('Invalid relay schedule')
+    expect(() => parseRelaySchedule(changed(['matches', 0, 'extraStreams'], [{ platform: 'huya', entry: '../bad', channel: '825801', videoId: null, missing: null }]))).toThrow('Invalid relay schedule')
+    expect(() => parseRelaySchedule(changed(['matches', 0, 'extraStreams'], [{ platform: 'huya', entry: '825801', channel: '825801', videoId: 'sx5tneE-ILg', missing: null }]))).toThrow('Invalid relay schedule')
+    expect(() => parseRelaySchedule(changed(['matches', 0, 'extraStreams'], [
+      { platform: 'huya', entry: '825801', channel: '825801', videoId: null, missing: null },
+      { platform: 'huya', entry: '825801', channel: '825801', videoId: null, missing: null },
+    ]))).toThrow('Invalid relay schedule')
+
+    const source = schedule()
+    source.matches[0]!.tournament.huyaRooms = ['825801', '825801', 'https://evil.example/bad']
+    source.matches[0]!.streams.push({ platform: 'huya', entry: '825801', channel: null, url: null, missing: 'unmatched', videoId: null })
+    const converted = toRelaySchedule(source, NOW, null)
+    expect(converted.skipped).toEqual({ matches: 0, streams: 1 })
+    expect(converted.schedule.matches[0]!.tournament.huyaRooms).toEqual(['825801'])
+    expect(converted.schedule.matches[0]!.streams.every(stream => stream.platform === 'youtube' || stream.platform === 'twitch')).toBe(true)
+    expect(converted.schedule.matches[0]!.extraStreams).toBeUndefined()
+  })
+
+  it('preserves legacy stream quota ahead of leading Huya streams and sheds optional fields to stay under the wire byte cap', () => {
+    const source = schedule()
+    const first = source.matches[0]!
+    first.tournament.tier = 1
+    first.tournament.major = true
+    first.tournament.huyaRooms = ['825801', '825802']
+    const legacy = Array.from({ length: RELAY_MAX_STREAMS }, (_, i) => ({
+      platform: 'twitch' as const, entry: `ch${i}`, channel: `ch_${i}`, url: `https://www.twitch.tv/ch_${i}`, missing: null, videoId: null,
+    }))
+    first.streams = [
+      { platform: 'huya', entry: '825801', channel: '825801', url: 'https://www.huya.com/825801', missing: null, videoId: null },
+      ...legacy,
+    ]
+    const converted = toRelaySchedule(source, NOW, null)
+    expect(converted.schedule.matches[0]!.streams).toHaveLength(RELAY_MAX_STREAMS)
+    expect(converted.schedule.matches[0]!.extraStreams).toBeUndefined()
+    expect(converted.skipped).toEqual({ matches: 0, streams: 1 })
+
+    const rich = schedule()
+    rich.matches[0]!.tournament.tier = 1
+    rich.matches[0]!.tournament.major = true
+    rich.matches[0]!.tournament.huyaRooms = ['825801', '825802']
+    rich.matches[0]!.streams.push({ platform: 'huya', entry: '825801', channel: '825801', url: 'https://www.huya.com/825801', missing: null, videoId: null })
+    const full = toRelaySchedule(rich, NOW, null).schedule
+    const baseWithoutOptional = structuredClone(full)
+    delete baseWithoutOptional.matches[0]!.tournament.huyaRooms
+    delete baseWithoutOptional.matches[0]!.extraStreams
+    delete baseWithoutOptional.matches[0]!.tournament.major
+    const cap = Buffer.byteLength(JSON.stringify(baseWithoutOptional)) + 30
+    const fitted = fitRelayWireBudget(full, cap)
+    expect(Buffer.byteLength(JSON.stringify(fitted))).toBeLessThanOrEqual(cap)
+    expect(fitted.matches[0]!.tournament.huyaRooms).toBeUndefined()
+    expect(fitted.matches[0]!.streams).toEqual(full.matches[0]!.streams)
+    expect(() => parseRelaySchedule(fitted)).not.toThrow()
   })
 })

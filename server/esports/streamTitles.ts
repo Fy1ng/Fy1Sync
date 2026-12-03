@@ -1,12 +1,27 @@
 import { metadataUserAgent } from '../appIdentity'
-import { metadataConfig } from '../config'
+import { metadataConfig, type ProxyConfig } from '../config'
 import { FeatureApiError } from '../featureApiError'
-import { safeFetch, type PinnedDispatcherPool, type Resolver } from '../safeFetch'
-import { object, readJson } from './metadataIo'
+import { localMediaAddress } from '../mediaAccess'
+import { directNetwork } from '../networkPolicy'
+import { parseHuyaRoomStatus } from '../platforms/huya'
+import { dnsResolver, safeFetch, type PinnedDispatcherPool, type Resolver } from '../safeFetch'
+import { object, readBody, readJson } from './metadataIo'
 import { validEntry, validTwitchLogin } from './parser'
 import type { StreamTitle, StreamTitleInput } from './types'
 
 export const TITLE_TTL_MS = 120_000
+const HUYA_ROOM = /^[A-Za-z0-9_-]{1,64}$/
+const MAX_HUYA_PAGE_BYTES = 2 * 1_048_576
+const HUYA_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36'
+const HUYA_PRIMARY_STAGE_RE = /(?:频道一|主舞台|1台|一台)/i
+const HUYA_SECONDARY_STAGE_RE = /(?:频道二|副舞台|2台|二台)/i
+const huyaTitlePolicy: ProxyConfig = {
+  enabled: true,
+  hosts: ['www.huya.com', 'huya.com', 'm.huya.com'],
+  allowNonStandardPorts: false,
+  maxRedirects: 2,
+  requestTimeoutMs: 10_000,
+}
 let titleActive = 0
 const titleWaiters: Array<() => void> = []
 async function titleSlot<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
@@ -30,6 +45,17 @@ export function titleStage(title: string): string | null {
   return markers.size === 1 ? [...markers][0]! : null
 }
 
+function huyaStage(nickname: string, title: string): string | null {
+  const fromTitle = title ? titleStage(title) : null
+  if (fromTitle) return fromTitle
+  const combined = `${nickname} ${title}`
+  const primary = HUYA_PRIMARY_STAGE_RE.test(combined)
+  const secondary = HUYA_SECONDARY_STAGE_RE.test(combined)
+  if (primary && !secondary) return '主舞台'
+  if (secondary && !primary) return '副舞台'
+  return null
+}
+
 function cleanTitle(raw: unknown): string | null {
   return typeof raw === 'string' && raw.trim() && raw.length <= 2_000 && !/[\x00-\x1f\x7f]/.test(raw) ? raw.trim() : null
 }
@@ -39,10 +65,12 @@ export function streamTitleArguments(raw: unknown): { streams: StreamTitleInput[
   if (!object(raw) || Object.keys(raw).length !== 1 || !Array.isArray(raw.streams) || raw.streams.length > 12) return invalid()
   const streams = raw.streams.map(value => {
     if (!object(value) || Object.keys(value).length !== 3 || !Object.hasOwn(value, 'videoId')
-      || (value.platform !== 'youtube' && value.platform !== 'twitch')
-      || !(value.platform === 'twitch' ? validTwitchLogin(value.channel) : validEntry(value.channel))
+      || (value.platform !== 'youtube' && value.platform !== 'twitch' && value.platform !== 'huya')
+      || !(value.platform === 'twitch' ? validTwitchLogin(value.channel)
+        : value.platform === 'huya' ? typeof value.channel === 'string' && HUYA_ROOM.test(value.channel)
+          : validEntry(value.channel))
       || (value.videoId !== null && (typeof value.videoId !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(value.videoId)))
-      || (value.platform === 'twitch' && value.videoId !== null)) return invalid()
+      || (value.platform !== 'youtube' && value.videoId !== null)) return invalid()
     return { platform: value.platform, channel: value.channel, videoId: value.videoId } as StreamTitleInput
   })
   return { streams }
@@ -79,6 +107,40 @@ export class StreamTitles {
     const fallback: StreamTitle = { ...stream, title: null, stage: null, live: null }
     if (stream.platform === 'youtube' && stream.videoId === null) return fallback
     try {
+      if (stream.platform === 'huya') {
+        const signal = AbortSignal.any([this.signal, AbortSignal.timeout(10_000)])
+        const baseResolve = this.options.resolve ?? dnsResolver
+        const resolvePublic: Resolver = async (hostname) => {
+          const addresses = await baseResolve(hostname)
+          if (!addresses.length || addresses.some(localMediaAddress)) {
+            throw new Error('Refused private address for Huya room title')
+          }
+          return addresses
+        }
+        const baseFetch = this.options.request ?? fetch
+        const httpsOnlyFetch: typeof fetch = (input, init) => {
+          const requestUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+          if (new URL(requestUrl).protocol !== 'https:') {
+            throw new Error('Refused non-HTTPS redirect for Huya room title')
+          }
+          return baseFetch(input, init)
+        }
+        const result = await safeFetch(`https://www.huya.com/${stream.channel}`, huyaTitlePolicy, {
+          signal, network: directNetwork, resolve: resolvePublic, dispatcherPool: this.pool,
+          fetchImpl: httpsOnlyFetch,
+          headers: { 'User-Agent': HUYA_UA, Referer: 'https://www.huya.com/' },
+        })
+        if (!result.response.ok) {
+          void result.response.body?.cancel().catch(() => {})
+          return fallback
+        }
+        const html = (await readBody(result.response, MAX_HUYA_PAGE_BYTES)).toString('utf8')
+        const status = parseHuyaRoomStatus(html, stream.channel)
+        if (!status) return fallback
+        if (!status.live) return { ...fallback, live: false }
+        const title = cleanTitle(status.title)
+        return { ...fallback, title, stage: huyaStage(status.nickname, title ?? ''), live: true }
+      }
       const url = stream.platform === 'youtube'
         ? 'https://www.youtube.com/oembed?' + new URLSearchParams({ url: `https://www.youtube.com/watch?v=${stream.videoId}`, format: 'json' })
         : 'https://gql.twitch.tv/gql'

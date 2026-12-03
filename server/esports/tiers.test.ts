@@ -4,6 +4,7 @@ import { normalizeTournamentPath, queryTournamentTiers } from './tiers'
 const page = (title: string, categories?: string[]) => ({ title, ...(categories ? { categories: categories.map(title => ({ title })) } : {}) })
 const category = (tier: string) => `Category:${tier}-Tier Tournaments`
 const tournamentCategory = 'Category:Tournaments'
+const valveSponsoredCategory = 'Category:Valve Sponsored Tournaments'
 const response = (...pages: unknown[]) => ({ query: { pages } })
 const titles = (url: string) => new URL(url).searchParams.get('titles')!.split('|')
 
@@ -21,7 +22,7 @@ describe('Liquipedia tournament category queries', () => {
       expect(new URL(url).origin).toBe('https://liquipedia.net')
       expect(Object.fromEntries(new URL(url).searchParams)).toMatchObject({ action: 'query', format: 'json', formatversion: '2',
         prop: 'categories', redirects: '1', cllimit: 'max',
-        clcategories: [tournamentCategory, ...['S', 'A', 'B', 'C'].map(category)].join('|') })
+        clcategories: [tournamentCategory, valveSponsoredCategory, ...['S', 'A', 'B', 'C'].map(category)].join('|') })
     }
   })
 
@@ -156,6 +157,52 @@ describe('Liquipedia tournament category queries', () => {
     const result = await queryTournamentTiers(['Cup'], request)
     expect(result.failed).toEqual(['Cup'])
     expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('marks only S-tier Valve-sponsored tournaments as Majors and inherits Major status onto stage subpages', async () => {
+    const request = vi.fn(async (url: string) => response(...titles(url).map(title => {
+      if (title === 'PGL/2026/Singapore') return page(title, [tournamentCategory, category('S'), valveSponsoredCategory])
+      if (title === 'PGL/2026/Singapore/RMR') return page(title, [tournamentCategory, category('A'), valveSponsoredCategory])
+      if (title.startsWith('PGL/2026/Singapore/')) return page(title, ['Category:Pages storing into original match table'])
+      if (title === 'IEM/2026/Cologne') return page(title, [tournamentCategory, category('S')])
+      return page(title, [tournamentCategory, category('S'), category('A'), valveSponsoredCategory])
+    })))
+    const result = await queryTournamentTiers([
+      'PGL/2026/Singapore/Stage_3',
+      'PGL/2026/Singapore',
+      'IEM/2026/Cologne',
+      'PGL/2026/Singapore/RMR',
+      'Conflicting/Major',
+    ], request)
+    expect(result.tiers.get('PGL/2026/Singapore/Stage_3')).toBe(1)
+    expect(result.tiers.get('PGL/2026/Singapore')).toBe(1)
+    expect(result.tiers.get('IEM/2026/Cologne')).toBe(1)
+    expect(result.tiers.get('PGL/2026/Singapore/RMR')).toBe(2)
+    expect(result.tiers.get('Conflicting/Major')).toBeNull()
+    expect([...result.majors].sort()).toEqual(['PGL/2026/Singapore', 'PGL/2026/Singapore/Stage_3'])
+    expect(result.failed).toEqual([])
+  })
+
+  it('inherits Major status from the parent when a stage subpage has S-tier itself, and retains S-tier if parent fails', async () => {
+    const request = vi.fn(async (url: string) => {
+      const batch = titles(url)
+      if (batch.includes('Broken/2026')) throw new Error('offline')
+      return response(...batch.map(title => {
+        if (title === 'PGL/2026/Singapore/Stage_3') return page(title, [tournamentCategory, category('S')])
+        if (title === 'PGL/2026/Singapore') return page(title, [tournamentCategory, category('S'), valveSponsoredCategory])
+        if (title === 'Broken/2026/Playoffs') return page(title, [tournamentCategory, category('S')])
+        return { title, missing: true }
+      }))
+    })
+    const inherited = await queryTournamentTiers(['PGL/2026/Singapore/Stage_3'], request)
+    expect(inherited.tiers.get('PGL/2026/Singapore/Stage_3')).toBe(1)
+    expect(inherited.majors.has('PGL/2026/Singapore/Stage_3')).toBe(true)
+    expect(inherited.failed).toEqual([])
+
+    const failedParent = await queryTournamentTiers(['Broken/2026/Playoffs'], request)
+    expect(failedParent.tiers.get('Broken/2026/Playoffs')).toBe(1)
+    expect(failedParent.majors.has('Broken/2026/Playoffs')).toBe(false)
+    expect(failedParent.failed).toEqual([])
   })
 
   it('does not query an empty title list or unsafe title parameters', async () => {

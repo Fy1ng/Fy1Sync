@@ -11,8 +11,11 @@ import { PinnedDispatcherPool, safeFetch, type Resolver } from '../safeFetch'
 import { DispatchTurns, LiquipediaRateLimit } from './liquipediaRateLimit'
 import { liquipediaConfig, object, readBody, readJson } from './metadataIo'
 import { channelLinksUrl, eventHuyaRooms } from './streamChannels'
+import { titleMatchesTeam } from './teamMatch'
 import { normalizeTournamentPath } from './tiers'
-import type { Cs2Match, Cs2Schedule, Cs2Team, HuyaOfficialLookupInput, HuyaOfficialMatch } from './types'
+import type { Cs2Match, Cs2Schedule, HuyaOfficialLookupInput, HuyaOfficialMatch } from './types'
+
+export { titleMatchesTeam } from './teamMatch'
 
 const LINKS_TTL_MS = 24 * 60 * 60_000
 const LINKS_RETRY_MS = 5 * 60_000
@@ -77,36 +80,6 @@ function extractStreamQuery(lookup: HuyaOfficialLookupInput): { videoId: string 
     }
   }
   return { videoId, channelKey }
-}
-
-function teamTokens(team: Cs2Team): string[] {
-  const raw = [team.short, team.name].filter((item): item is string => Boolean(item && item.trim() && item !== 'TBD'))
-  const tokens = new Set<string>()
-  for (const item of raw) {
-    const cleaned = item.trim().toLowerCase()
-    const compact = plain(cleaned)
-    if (compact.length >= 2) tokens.add(compact)
-    const stripped = plain(cleaned.replace(/\b(?:team|esports|gaming|clan|club|cs2|cs)\b/gi, ''))
-    if (stripped.length >= 2) tokens.add(stripped)
-    // Common broadcast shorthand such as "BC.Game" -> "bc.g" / "bcg".
-    const dotPrefix = /^([a-z0-9]{2,6})\.([a-z])/i.exec(cleaned)
-    if (dotPrefix) tokens.add(`${dotPrefix[1]!.toLowerCase()}${dotPrefix[2]!.toLowerCase()}`)
-  }
-  return [...tokens]
-}
-
-export function titleMatchesTeam(title: string, team: Cs2Team): boolean {
-  const lower = title.toLowerCase()
-  const compactTitle = plain(title)
-  for (const token of teamTokens(team)) {
-    if (token.length <= 3 && /^[a-z0-9]+$/.test(token)) {
-      const boundary = new RegExp(`(?:^|[^a-z0-9])${token.split('').join('\\.?')}(?:$|[^a-z0-9])`, 'i')
-      if (boundary.test(lower)) return true
-    } else if (compactTitle.includes(token)) {
-      return true
-    }
-  }
-  return false
 }
 
 interface MatchedScheduleEntry {

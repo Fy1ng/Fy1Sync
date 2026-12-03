@@ -73,4 +73,157 @@ describe('schedule streams', () => {
     fireEvent.error(icons()[0]!)
     expect(icons()).toHaveLength(1)
   })
+
+  it('renders a dedicated Major badge ahead of S-tier and places Huya rightmost with live room verification', async () => {
+    const majorLive: Cs2Match = {
+      id: 'major-live',
+      startsAt: NOW - 600_000,
+      state: 'live',
+      teams: [
+        { name: 'MOUZ', short: 'MOUZ', logo: null },
+        { name: '100 Thieves', short: null, logo: null },
+      ],
+      score: [1, 0],
+      bestOf: 3,
+      tournament: {
+        name: 'PGL Major Singapore 2026',
+        stage: 'Round 2',
+        tier: 1,
+        major: true,
+        huyaRooms: ['825801', '825802'],
+        url: 'https://liquipedia.net/counterstrike/PGL/2026/Singapore/Stage_3#Round_2',
+        logo: ICON,
+      },
+      streams: [
+        { platform: 'twitch', entry: 'PGL_CS2', channel: 'pgl_cs2', url: 'https://www.twitch.tv/pgl_cs2', missing: null, videoId: null },
+        { platform: 'youtube', entry: 'PGL', channel: 'PGL', url: 'https://www.youtube.com/watch?v=mouzVideo11', missing: null, videoId: 'mouzVideo11' },
+        { platform: 'huya', entry: '825802', channel: '825802', url: 'https://www.huya.com/825802', missing: null, videoId: null },
+      ],
+    }
+    const regularS: Cs2Match = {
+      id: 's-live',
+      startsAt: NOW - 900_000,
+      state: 'live',
+      teams: [{ name: 'NAVI', short: 'NAVI', logo: null }, { name: 'FaZe', short: 'FaZe', logo: null }],
+      score: [0, 0],
+      bestOf: 3,
+      tournament: {
+        name: 'IEM Cologne 2026',
+        stage: 'Group A',
+        tier: 1,
+        url: 'https://liquipedia.net/counterstrike/IEM/2026/Cologne',
+        logo: null,
+      },
+      streams: [],
+    }
+    reply = schedule([regularS, majorLive])
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getCs2Schedule') return { ok: true, value: reply }
+      if (method === 'getStreamTitles') {
+        return {
+          ok: true,
+          value: [
+            { platform: 'youtube', channel: 'PGL', videoId: 'mouzVideo11', title: '[B] MOUZ vs. 100 Thieves', stage: 'B', live: null },
+            { platform: 'huya', channel: '825801', videoId: null, title: 'MOUZ vs 100T PGL新加坡Major2026 Stage3', stage: '主舞台', live: true },
+            { platform: 'huya', channel: '825802', videoId: null, title: 'Spirit vs Nemiga PGL新加坡Major2026 Stage3', stage: '副舞台', live: true },
+          ],
+        }
+      }
+      return { ok: true, value: [] }
+    })
+
+    const onWatch = vi.fn(), onClose = vi.fn()
+    render(<ScheduleSheet onClose={onClose} onWatch={onWatch} />)
+    await settle()
+
+    const tabs = screen.getAllByRole('tab')
+    expect(tabs[0]).toHaveTextContent('PGL Major Singapore 2026')
+    expect(tabs[0]).toHaveTextContent('Major')
+    expect(within(tabs[0]!).getByLabelText('Major 赛事')).toHaveAttribute('data-tier', 'major')
+    expect(tabs[1]).toHaveTextContent('IEM Cologne 2026')
+    expect(within(tabs[1]!).getByLabelText('S 级赛事')).toHaveAttribute('data-tier', '1')
+
+    // Heading shows "Major" (not "Major 级").
+    const heading = screen.getByRole('heading', { level: 3 })
+    expect(heading).toHaveTextContent('PGL Major Singapore 2026')
+    expect(heading).toHaveTextContent('Major')
+    expect(heading).not.toHaveTextContent('Major 级')
+
+    const row = screen.getByRole('listitem', { name: 'MOUZ 对 100 Thieves' })
+    const buttons = within(row).getAllByRole('button')
+    expect(buttons.map((button) => button.textContent)).toEqual(['YouTube', 'Twitch', '虎牙'])
+    // Live Huya title matched MOUZ vs 100T on room 825801, overriding initial 825802.
+    fireEvent.click(buttons[2]!)
+    expect(onWatch).toHaveBeenCalledWith('https://www.huya.com/825801')
+    expect(onClose).toHaveBeenCalled()
+  })
+
+  it('refreshes live Huya titles periodically while open and keeps upcoming rows from borrowing live Huya titles', async () => {
+    const upcomingMatch: Cs2Match = {
+      id: 'major-upcoming',
+      startsAt: NOW + 3_600_000,
+      state: 'upcoming',
+      teams: [{ name: 'Team Spirit', short: 'Spirit', logo: null }, { name: 'Nemiga Gaming', short: 'Nemiga', logo: null }],
+      score: null,
+      bestOf: 3,
+      tournament: {
+        name: 'PGL Major Singapore 2026',
+        stage: 'Round 2',
+        tier: 1,
+        major: true,
+        huyaRooms: ['825801', '825802'],
+        url: 'https://liquipedia.net/counterstrike/PGL/2026/Singapore/Stage_3#Round_2',
+        logo: ICON,
+      },
+      streams: [
+        { platform: 'twitch', entry: 'PGL_CS2', channel: 'pgl_cs2', url: 'https://www.twitch.tv/pgl_cs2', missing: null, videoId: null },
+        { platform: 'huya', entry: '825802', channel: '825802', url: 'https://www.huya.com/825802', missing: null, videoId: null },
+      ],
+    }
+    const liveMatch: Cs2Match = {
+      id: 'major-live-swap',
+      startsAt: NOW - 600_000,
+      state: 'live',
+      teams: [{ name: 'MOUZ', short: 'MOUZ', logo: null }, { name: '100 Thieves', short: null, logo: null }],
+      score: [1, 0],
+      bestOf: 3,
+      tournament: upcomingMatch.tournament,
+      streams: [
+        { platform: 'twitch', entry: 'PGL', channel: 'pgl', url: 'https://www.twitch.tv/pgl', missing: null, videoId: null },
+        { platform: 'huya', entry: '825801', channel: '825801', url: 'https://www.huya.com/825801', missing: null, videoId: null },
+      ],
+    }
+    reply = schedule([liveMatch, upcomingMatch])
+    let swapped = false
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getCs2Schedule') return { ok: true, value: reply }
+      if (method === 'getStreamTitles') {
+        return {
+          ok: true,
+          value: [
+            { platform: 'huya', channel: '825801', videoId: null, title: swapped ? 'FaZe vs Vitality' : 'MOUZ vs 100T', stage: '主舞台', live: true },
+            { platform: 'huya', channel: '825802', videoId: null, title: swapped ? 'MOUZ vs 100T' : 'FaZe vs Vitality', stage: '副舞台', live: true },
+          ],
+        }
+      }
+      return { ok: true, value: [] }
+    })
+
+    const onWatch = vi.fn()
+    render(<ScheduleSheet onClose={() => {}} onWatch={onWatch} />)
+    await settle()
+
+    // Upcoming row keeps Huya rightmost without borrowing the live room's "FaZe vs Vitality" title or "副舞台".
+    const upRow = screen.getByRole('listitem', { name: 'Team Spirit 对 Nemiga Gaming' })
+    expect(within(upRow).getAllByRole('button').map((button) => button.textContent)).toEqual(['Twitch', '虎牙'])
+    expect(within(upRow).queryByText(/FaZe vs Vitality/)).toBeNull()
+    expect(within(upRow).queryByText('副舞台')).toBeNull()
+
+    // After 120s while sheet stays open, title refresh picks up the stage swap from 825801 to 825802.
+    swapped = true
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000) })
+    const liveRow = screen.getByRole('listitem', { name: 'MOUZ 对 100 Thieves' })
+    fireEvent.click(within(liveRow).getByRole('button', { name: /虎牙/ }))
+    expect(onWatch).toHaveBeenCalledWith('https://www.huya.com/825802')
+  })
 })

@@ -1,14 +1,25 @@
 /** Grouping the schedule by event and telling the two stages of one event apart. */
 import { describe, expect, it } from 'vitest'
 import type { Cs2Match, Cs2Schedule, StreamTitle } from '../../../electron/featureContracts'
-import { createRefreshThrottle, eventPath, formatStart, formatUtcOffset, groupEvents, isBeijingTimeZone, isScheduleOvernight, isScheduleStale, matchStage, orderedStreams, SCHEDULE_OVERNIGHT_MS, SCHEDULE_STALE_MS, stageLabel, streamTitle, tierLabel, titleKey, titleRequests } from './model'
+import { createRefreshThrottle, eventPath, formatStart, formatUtcOffset, groupEvents, isBeijingTimeZone, isScheduleOvernight, isScheduleStale, matchStage, orderedStreams, resolvedMatchStreams, SCHEDULE_OVERNIGHT_MS, SCHEDULE_STALE_MS, stageLabel, streamTitle, tierLabel, tierRank, titleKey, titleRequests } from './model'
 
 const at = Date.parse('2026-10-27T10:00:00Z')
-function match(id: string, over: Partial<Cs2Match> & { event?: string; tier?: Cs2Match['tournament']['tier']; logo?: string | null } = {}): Cs2Match {
-  const { event = 'PGL/2026/Masters', tier = null, logo = null, ...rest } = over
+function match(id: string, over: Partial<Cs2Match> & {
+  event?: string
+  tier?: Cs2Match['tournament']['tier']
+  major?: boolean
+  huyaRooms?: string[]
+  logo?: string | null
+} = {}): Cs2Match {
+  const { event = 'PGL/2026/Masters', tier = null, major, huyaRooms, logo = null, ...rest } = over
   return {
     id, startsAt: at, state: 'upcoming', teams: [{ name: 'A', short: null, logo: null }, { name: 'B', short: null, logo: null }], score: null, bestOf: 3,
-    tournament: { name: event.replace(/\//g, ' '), stage: 'Round 3', tier, url: `https://liquipedia.net/counterstrike/${event}#Round_3`, logo },
+    tournament: {
+      name: event.replace(/\//g, ' '), stage: 'Round 3', tier,
+      ...(major ? { major: true } : {}),
+      ...(huyaRooms ? { huyaRooms } : {}),
+      url: `https://liquipedia.net/counterstrike/${event}#Round_3`, logo,
+    },
     streams: [], ...rest,
   }
 }
@@ -93,8 +104,23 @@ describe('groupEvents', () => {
     ])
   })
 
-  it('labels tiers the way Liquipedia names them', () => {
+  it('labels tiers the way Liquipedia names them and gives Valve Majors their own top rank', () => {
     expect([1, 2, 3, 4, -1, null].map((tier) => tierLabel(tier as never))).toEqual(['S', 'A', 'B', 'C', '其他', null])
+    expect(tierLabel(1, true)).toBe('Major')
+    expect(tierLabel(2, true)).toBe('A')
+    expect(tierRank(1, true)).toBeLessThan(tierRank(1, false))
+    const groups = groupEvents(schedule([
+      match('s-live', { event: 'IEM/2026', tier: 1, state: 'live', startsAt: at - 900_000 }),
+      match('major-live', { event: 'PGL/2026/Singapore', tier: 1, major: true, state: 'live', startsAt: at - 100_000 }),
+      match('s-up', { event: 'BLAST/2026', tier: 1, startsAt: at + 600_000 }),
+      match('major-up', { event: 'StarLadder/Major', tier: 1, major: true, startsAt: at + 3_600_000 }),
+    ]))
+    expect(groups.map((group) => [group.name, group.major])).toEqual([
+      ['PGL 2026 Singapore', true],
+      ['IEM 2026', false],
+      ['StarLadder Major', true],
+      ['BLAST 2026', false],
+    ])
   })
 
   it('is empty without a schedule', () => {
@@ -136,8 +162,112 @@ describe('stages', () => {
     expect(stageLabel(null)).toBeNull()
   })
 
-  it('offers YouTube before Twitch', () => {
-    expect(orderedStreams(match('m', { streams: [tw, yt] })).map((stream) => stream.platform)).toEqual(['youtube', 'twitch'])
+  it('offers YouTube, then Twitch, with Huya pinned rightmost', () => {
+    const hy = { platform: 'huya' as const, entry: '825801', channel: '825801', url: 'https://www.huya.com/825801', missing: null, videoId: null }
+    expect(orderedStreams(match('m', { streams: [hy, tw, yt] })).map((stream) => stream.platform)).toEqual(['youtube', 'twitch', 'huya'])
+  })
+
+  it('includes event Huya rooms in titleRequests and cross-checks live Huya titles to pin the matching room', () => {
+    const mouz = match('mouz', {
+      state: 'live',
+      huyaRooms: ['825801', '825802'],
+      teams: [{ name: 'MOUZ', short: 'MOUZ', logo: null }, { name: '100 Thieves', short: null, logo: null }],
+      streams: [
+        tw,
+        yt,
+        { platform: 'huya', entry: '825802', channel: '825802', url: 'https://www.huya.com/825802', missing: null, videoId: null },
+      ],
+    })
+    const spirit = match('spirit', {
+      state: 'live',
+      huyaRooms: ['825801', '825802'],
+      teams: [{ name: 'Team Spirit', short: 'Spirit', logo: null }, { name: 'Nemiga Gaming', short: 'Nemiga', logo: null }],
+      streams: [
+        { platform: 'youtube', entry: 'PGL', channel: null, url: 'https://www.youtube.com/watch?v=spiritVid11', missing: null, videoId: 'spiritVid11' },
+      ],
+    })
+    const upcoming = match('up', {
+      state: 'upcoming',
+      startsAt: at + 3_600_000,
+      huyaRooms: ['825801', '825802'],
+      streams: [yt],
+    })
+    const unregistered = match('none', { state: 'upcoming', huyaRooms: ['825801', '825802'], streams: [] })
+    const [group] = groupEvents(schedule([mouz, spirit, upcoming, unregistered]))
+    expect(titleRequests(group)).toContainEqual({ platform: 'huya', channel: '825801', videoId: null })
+    expect(titleRequests(group)).toContainEqual({ platform: 'huya', channel: '825802', videoId: null })
+
+    // Live Huya rooms swapped relative to initial pairing: 825801 shows MOUZ vs 100T, 825802 shows Spirit vs Nemiga.
+    const titles = new Map<string, StreamTitle>([
+      [titleKey({ platform: 'huya', channel: '825801', videoId: null }), {
+        platform: 'huya', channel: '825801', videoId: null, title: 'MOUZ vs 100T PGL新加坡Major2026 Stage3', stage: '主舞台', live: true,
+      }],
+      [titleKey({ platform: 'huya', channel: '825802', videoId: null }), {
+        platform: 'huya', channel: '825802', videoId: null, title: 'Spirit vs Nemiga PGL新加坡Major2026 Stage3', stage: '副舞台', live: true,
+      }],
+      [titleKey({ platform: 'youtube', channel: 'PGL', videoId: 'sx5tneE-ILg' }), {
+        platform: 'youtube', channel: 'PGL', videoId: 'sx5tneE-ILg', title: '[B] MOUZ vs. 100 Thieves', stage: 'B', live: null,
+      }],
+    ])
+    const mouzStreams = resolvedMatchStreams(mouz, group!, titles)
+    expect(mouzStreams.map((stream) => [stream.platform, stream.url])).toEqual([
+      ['youtube', 'https://www.youtube.com/watch?v=sx5tneE-ILg'],
+      ['twitch', 'https://www.twitch.tv/pgl_cs2'],
+      ['huya', 'https://www.huya.com/825801'],
+    ])
+    // YT-only live match resolves its live Huya room via team cross-check.
+    expect(resolvedMatchStreams(spirit, group!, titles).map((stream) => [stream.platform, stream.url])).toEqual([
+      ['youtube', 'https://www.youtube.com/watch?v=spiritVid11'],
+      ['huya', 'https://www.huya.com/825802'],
+    ])
+    // Upcoming match uses the broadcast stage (`[B]` -> 副舞台 -> 825802) instead of matching live teams.
+    expect(resolvedMatchStreams(upcoming, group!, titles).map((stream) => [stream.platform, stream.url])).toEqual([
+      ['youtube', 'https://www.youtube.com/watch?v=sx5tneE-ILg'],
+      ['huya', 'https://www.huya.com/825802'],
+    ])
+    // Unregistered match stays empty.
+    expect(resolvedMatchStreams(unregistered, group!, titles)).toEqual([])
+  })
+
+  it('reserves titleRequest budget for official Huya rooms and refuses live rooms known to air another matchup', () => {
+    const manyLive = Array.from({ length: 12 }, (_, index) => match(`l-${index}`, {
+      state: 'live',
+      huyaRooms: ['825801', '825802'],
+      streams: [{
+        platform: 'youtube', entry: `YT${index}`, channel: `YT${index}`,
+        url: `https://www.youtube.com/watch?v=vid000000${String(index).padStart(2, '0')}`, missing: null,
+        videoId: `vid000000${String(index).padStart(2, '0')}`,
+      }],
+    }))
+    const [busyGroup] = groupEvents(schedule(manyLive))
+    const requests = titleRequests(busyGroup, 12)
+    expect(requests).toHaveLength(12)
+    expect(requests).toContainEqual({ platform: 'huya', channel: '825801', videoId: null })
+    expect(requests).toContainEqual({ platform: 'huya', channel: '825802', videoId: null })
+
+    const mouz = match('mouz-conflict', {
+      state: 'live',
+      huyaRooms: ['825801', '825802'],
+      teams: [{ name: 'MOUZ', short: 'MOUZ', logo: null }, { name: '100 Thieves', short: null, logo: null }],
+      streams: [
+        yt,
+        { platform: 'huya', entry: '825802', channel: '825802', url: 'https://www.huya.com/825802', missing: null, videoId: null },
+      ],
+    })
+    const [conflictGroup] = groupEvents(schedule([mouz]))
+    const conflictTitles = new Map<string, StreamTitle>([
+      [titleKey({ platform: 'youtube', channel: 'PGL', videoId: 'sx5tneE-ILg' }), {
+        platform: 'youtube', channel: 'PGL', videoId: 'sx5tneE-ILg', title: '[B] MOUZ vs. 100 Thieves', stage: 'B', live: null,
+      }],
+      [titleKey({ platform: 'huya', channel: '825801', videoId: null }), {
+        platform: 'huya', channel: '825801', videoId: null, title: 'Spirit vs Nemiga', stage: '主舞台', live: true,
+      }],
+      [titleKey({ platform: 'huya', channel: '825802', videoId: null }), {
+        platform: 'huya', channel: '825802', videoId: null, title: 'NAVI vs FaZe', stage: '副舞台', live: true,
+      }],
+    ])
+    // Neither stage fallback nor server-paired fallback should pick a room confirmed to air NAVI vs FaZe.
+    expect(resolvedMatchStreams(mouz, conflictGroup!, conflictTitles).map((stream) => stream.platform)).toEqual(['youtube'])
   })
 
   it('asks for titles of live and next matches only, de-duplicated', () => {

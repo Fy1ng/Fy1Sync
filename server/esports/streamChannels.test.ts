@@ -1,6 +1,6 @@
 /** Finding the channel behind a Liquipedia stream entry among an event page's links. */
 import { describe, expect, it } from 'vitest'
-import { channelFromLink, channelLinksUrl, eventChannels, matchChannel, type StreamChannel } from './streamChannels'
+import { channelFromLink, channelLinksUrl, eventChannels, matchChannel, matchHuyaRoom, type StreamChannel } from './streamChannels'
 
 const twitch = (name: string): StreamChannel => ({ platform: 'twitch', name, url: `https://www.twitch.tv/${name}` })
 /** The links the real PGL Masters Bucharest 2026 page gave on 2026-11-01, a few VODs and Kick kept as noise. */
@@ -24,6 +24,19 @@ describe('channel links', () => {
       twitch: [twitch('pgl'), twitch('cs2_maincast'), twitch('pgl_cs2')],
       youtube: [{ platform: 'youtube', name: 'PGL', url: 'https://www.youtube.com/PGL/live' },
         { platform: 'youtube', name: '@cs2_maincast', url: 'https://www.youtube.com/@cs2_maincast/live' }],
+      huya: [],
+    })
+  })
+
+  it('extracts canonical Huya rooms alongside Twitch and YouTube links in page order', () => {
+    const withHuya = { query: { pages: [{ extlinks: [
+      'https://www.twitch.tv/PGL', 'https://www.twitch.tv/pgl_cs2',
+      'https://www.huya.com/825801', 'https://www.huya.com/825802', 'https://m.huya.com/825801',
+    ].map(url => ({ url })) }] } }
+    expect(eventChannels(withHuya)).toEqual({
+      twitch: [twitch('pgl'), twitch('pgl_cs2')],
+      youtube: [],
+      huya: ['825801', '825802'],
     })
   })
 
@@ -41,7 +54,7 @@ describe('channel links', () => {
   })
 
   it('reads a missing page as no channels and refuses anything that is not a page listing', () => {
-    expect(eventChannels({ query: { pages: [{ ns: 0, title: 'Nowhere', missing: true }] } })).toEqual({ twitch: [], youtube: [] })
+    expect(eventChannels({ query: { pages: [{ ns: 0, title: 'Nowhere', missing: true }] } })).toEqual({ twitch: [], youtube: [], huya: [] })
     expect(() => eventChannels({ error: { code: 'badvalue' } })).toThrow()
     expect(() => eventChannels({ query: { pages: [{ extlinks: 'x' }] } })).toThrow()
     expect(() => eventChannels(null)).toThrow()
@@ -87,5 +100,38 @@ describe('pairing an entry with a channel', () => {
   it('falls back to the event\'s only channel, and finds nothing among none', () => {
     expect(matchChannel('MCG', [twitch('gluck_esports')])?.name).toBe('gluck_esports')
     expect(matchChannel('Anything', [])).toBeNull()
+  })
+})
+
+describe('pairing a match with an official Huya room', () => {
+  const pglChannels = {
+    twitch: [twitch('pgl'), twitch('cs2_maincast'), twitch('pgl_cs2')],
+    youtube: [{ platform: 'youtube' as const, name: 'PGL', url: 'https://www.youtube.com/PGL/live' }],
+    huya: ['825801', '825802'],
+  }
+
+  it('pairs primary and secondary PGL streams accurately even with third-party Twitch channels in between', () => {
+    expect(matchHuyaRoom([
+      { platform: 'youtube', entry: 'PGL', channel: 'PGL' },
+      { platform: 'twitch', entry: 'PGL', channel: 'pgl' },
+    ], pglChannels)).toBe('825801')
+    expect(matchHuyaRoom([
+      { platform: 'youtube', entry: 'PGL', channel: 'PGL' },
+      { platform: 'twitch', entry: 'PGL_CS2', channel: 'pgl_cs2' },
+    ], pglChannels)).toBe('825802')
+  })
+
+  it('pairs ESL A/B/C stages and single-room events, while leaving unregistered or ambiguous YT-only matches unassigned', () => {
+    const eslChannels = {
+      twitch: [twitch('eslcs'), twitch('eslcsb'), twitch('eslcsc')],
+      youtube: [],
+      huya: ['660101', '660102', '660103'],
+    }
+    expect(matchHuyaRoom([{ platform: 'twitch', entry: 'ESL_Counter-Strike', channel: 'eslcs' }], eslChannels)).toBe('660101')
+    expect(matchHuyaRoom([{ platform: 'twitch', entry: 'ESL_Counter-Strike_B', channel: 'eslcsb' }], eslChannels)).toBe('660102')
+    expect(matchHuyaRoom([{ platform: 'twitch', entry: 'ESL_Counter-Strike_C', channel: 'eslcsc' }], eslChannels)).toBe('660103')
+    expect(matchHuyaRoom([], pglChannels)).toBeNull()
+    expect(matchHuyaRoom([{ platform: 'youtube', entry: 'PGL', channel: null }], pglChannels)).toBeNull()
+    expect(matchHuyaRoom([{ platform: 'youtube', entry: 'BLAST', channel: null }], { twitch: [], youtube: [], huya: ['660729'] })).toBe('660729')
   })
 })

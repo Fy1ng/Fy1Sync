@@ -11,6 +11,7 @@
 import { parseHuyaRoom } from '../platforms/huya'
 import { parseTwitchChannel } from '../platforms/twitch'
 import { parseYouTubeUrl } from '../platforms/youtube'
+import type { Cs2Stream } from './types'
 
 export interface StreamChannel {
   platform: 'twitch' | 'youtube'
@@ -19,7 +20,7 @@ export interface StreamChannel {
   /** The channel's live page. */
   url: string
 }
-export interface EventChannels { twitch: StreamChannel[]; youtube: StreamChannel[] }
+export interface EventChannels { twitch: StreamChannel[]; youtube: StreamChannel[]; huya: string[] }
 
 const API_URL = 'https://liquipedia.net/counterstrike/api.php'
 const TWITCH_HOSTS = new Set(['twitch.tv', 'www.twitch.tv', 'm.twitch.tv'])
@@ -56,7 +57,7 @@ export function channelFromLink(link: string): StreamChannel | null {
 export function eventChannels(payload: unknown): EventChannels {
   const pages = (payload as { query?: { pages?: unknown } } | null)?.query?.pages
   if (!Array.isArray(pages) || (payload as { error?: unknown }).error !== undefined) throw new Error('Invalid channel links response')
-  const result: EventChannels = { twitch: [], youtube: [] }
+  const result: EventChannels = { twitch: [], youtube: [], huya: eventHuyaRooms(payload) }
   const seen = new Set<string>()
   for (const page of pages) {
     const links = (page as { extlinks?: unknown } | null)?.extlinks
@@ -129,4 +130,62 @@ export function matchChannel(entry: string, channels: readonly StreamChannel[]):
     if (found.length > 1) return null
   }
   return !alias && channels.length === 1 ? channels[0]! : null
+}
+
+function explicitStageIndex(value: string, channels: EventChannels): number | null {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const normalized = plain(trimmed)
+  if (/(?:[_ -](?:2|b)$|\b(?:stream|stage)[_ -]?(?:2|b)\b)/i.test(trimmed)
+    || normalized === 'eslcsb' || normalized === 'eslcounterstrikeb') return 1
+  if (/(?:[_ -](?:3|c)$|\b(?:stream|stage)[_ -]?(?:3|c)\b)/i.test(trimmed)
+    || normalized === 'eslcsc' || normalized === 'eslcounterstrikec') return 2
+  if (/(?:[_ -](?:4|d)$|\b(?:stream|stage)[_ -]?(?:4|d)\b)/i.test(trimmed)
+    || normalized === 'eslcsd' || normalized === 'eslcounterstriked') return 3
+  const cs2Base = /^(.+?)[_ -]cs2$/i.exec(trimmed)?.[1]
+  if (cs2Base) {
+    const baseKey = plain(cs2Base)
+    if (baseKey && [...channels.twitch, ...channels.youtube].some(item => plain(item.name) === baseKey)) return 1
+  }
+  if (/(?:[_ -](?:1|a)$|\b(?:stream|stage)[_ -]?(?:1|a)\b)/i.test(trimmed)
+    || normalized === 'eslcs' || normalized === 'eslcounterstrike') return 0
+  return null
+}
+
+/**
+ * Pair a match's registered streams with the event's official Huya room.
+ * Matches with no registered streams stay unassigned; explicit non-primary stage markers
+ * take precedence over shared channel entries (such as one YouTube channel hosting multiple stages).
+ */
+export function matchHuyaRoom(
+  streams: readonly Pick<Cs2Stream, 'platform' | 'entry' | 'channel'>[],
+  channels: EventChannels,
+): string | null {
+  const base = streams.filter(stream => stream.platform !== 'huya')
+  if (!base.length || !channels.huya.length) return null
+  if (channels.huya.length === 1) return channels.huya[0]!
+  for (const stream of base) {
+    for (const value of [stream.channel, stream.entry]) {
+      if (!value) continue
+      const index = explicitStageIndex(value, channels)
+      if (index !== null && index > 0 && index < channels.huya.length) return channels.huya[index]!
+    }
+  }
+  const primaryTwitch = channels.twitch[0] ? plain(channels.twitch[0].name) : null
+  for (const stream of base) {
+    for (const value of [stream.channel, stream.entry]) {
+      if (!value) continue
+      if (explicitStageIndex(value, channels) === 0) return channels.huya[0]!
+    }
+    if (stream.platform === 'twitch' && primaryTwitch) {
+      const candidate = plain(stream.channel ?? stream.entry)
+      if (candidate === primaryTwitch || ENTRY_CHANNEL_NAMES.get(candidate) === primaryTwitch) return channels.huya[0]!
+    }
+  }
+  for (const stream of base) {
+    if (stream.platform !== 'twitch' || !stream.channel) continue
+    const index = channels.twitch.findIndex(item => plain(item.name) === plain(stream.channel!))
+    if (index >= 0 && index < channels.huya.length) return channels.huya[index]!
+  }
+  return null
 }

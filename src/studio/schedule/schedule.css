@@ -299,6 +299,11 @@
   gap: 6px;
 }
 
+.studio .match-watch button {
+  flex: none;
+  white-space: nowrap;
+}
+
 .studio .sched-foot {
   display: flex;
   flex-wrap: wrap;
@@ -354,7 +359,7 @@
   }
 }
 
-/* Tier: S filled, A outlined, the rest quiet. Read as a label, not a state, so no colour. */
+/* Tier: Major gold-accented, S filled, A outlined, the rest quiet. */
 .studio .sched-badges {
   display: inline-flex;
   flex: none;
@@ -374,6 +379,13 @@
   color: var(--ash);
   border-radius: 4px;
   box-shadow: inset 0 0 0 1px var(--line-2);
+}
+
+.studio .sched-tier[data-tier='major'] {
+  color: var(--ink);
+  background: var(--drift);
+  box-shadow: none;
+  padding: 0 6px;
 }
 
 .studio .sched-tier[data-tier='1'] {

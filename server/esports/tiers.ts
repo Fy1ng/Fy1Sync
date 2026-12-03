@@ -1,14 +1,25 @@
 export type TournamentTier = 1 | 2 | 3 | 4
 
 const TOURNAMENT_CATEGORY = 'Category:Tournaments'
+const VALVE_SPONSORED_CATEGORY = 'Category:Valve Sponsored Tournaments'
 const CATEGORY_TIERS = { S: 1, A: 2, B: 3, C: 4 } as const
-const CATEGORIES = [TOURNAMENT_CATEGORY, ...Object.keys(CATEGORY_TIERS).map(tier => `Category:${tier}-Tier Tournaments`)].join('|')
+const STAGE_SUBPAGE_SEGMENT = /^(?:stage(?:[_ -]?\d+|[_ -]?[a-z]+)|group[_ -]?stage|groups?|playoffs?|play[_ -]?in|opening(?:[_ -]?stage)?|elimination(?:[_ -]?stage)?|swiss(?:[_ -]?stage)?|main[_ -]?event|finals?|closed[_ -]?qualifier|open[_ -]?qualifier)$/i
+const CATEGORIES = [
+  TOURNAMENT_CATEGORY,
+  VALVE_SPONSORED_CATEGORY,
+  ...Object.keys(CATEGORY_TIERS).map(tier => `Category:${tier}-Tier Tournaments`),
+].join('|')
 const API_URL = 'https://liquipedia.net/counterstrike/api.php'
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 const titleKey = (title: string): string => title.replaceAll('_', ' ')
 const validTitle = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 2_000
   && !/[\x00-\x1f\x7f\\|#?]/.test(value) && !value.split('/').some(segment => !segment || segment === '.' || segment === '..')
   && !value.split('/')[0]!.includes(':')
+
+export function isStageSubpagePath(path: string): boolean {
+  const slash = path.lastIndexOf('/')
+  return slash >= 0 && STAGE_SUBPAGE_SEGMENT.test(path.slice(slash + 1))
+}
 
 export { CATEGORY_TIERS, validTitle as validTournamentTitle }
 
@@ -27,8 +38,8 @@ export function normalizeTournamentPath(value: string): string | null {
   } catch { return null }
 }
 
-interface PageCategories { missing: boolean; tournament: boolean; tiers: Set<TournamentTier> }
-interface TierPage { standalone: boolean; tier: TournamentTier | null }
+interface PageCategories { missing: boolean; tournament: boolean; valveSponsored: boolean; tiers: Set<TournamentTier> }
+interface TierPage { standalone: boolean; tier: TournamentTier | null; major: boolean }
 
 /** Consume every category continuation before deciding whether a page is unclassified or conflicting. */
 async function queryBatch(paths: readonly string[], request: (url: string) => Promise<unknown>): Promise<Map<string, TierPage>> {
@@ -62,10 +73,11 @@ async function queryBatch(paths: readonly string[], request: (url: string) => Pr
       const key = titleKey(page.title), missing = page.missing === true
       let current = pages.get(key)
       if (current && current.missing !== missing) throw new Error('Inconsistent tier query page')
-      if (!current) { current = { missing, tournament: false, tiers: new Set() }; pages.set(key, current) }
+      if (!current) { current = { missing, tournament: false, valveSponsored: false, tiers: new Set() }; pages.set(key, current) }
       for (const category of page.categories ?? []) {
         if (!object(category) || typeof category.title !== 'string') throw new Error('Invalid tier query category')
         if (category.title === TOURNAMENT_CATEGORY) { current.tournament = true; continue }
+        if (category.title === VALVE_SPONSORED_CATEGORY) { current.valveSponsored = true; continue }
         const match = /^Category:([SABC])-Tier Tournaments$/.exec(category.title)
         if (match) current.tiers.add(CATEGORY_TIERS[match[1] as keyof typeof CATEGORY_TIERS])
       }
@@ -91,17 +103,18 @@ async function queryBatch(paths: readonly string[], request: (url: string) => Pr
     const page = pages.get(key)
     if (!page) throw new Error('Missing requested tier query page')
     const standalone = !page.missing && (page.tournament || page.tiers.size > 0)
-    result.set(titleKey(path), { standalone, tier: page.tiers.size === 1 ? [...page.tiers][0]! : null })
+    const tier = page.tiers.size === 1 ? [...page.tiers][0]! : null
+    result.set(titleKey(path), { standalone, tier, major: tier === 1 && page.valveSponsored })
   }
   return result
 }
 
 /** Missing pages and non-tournament stage subpages inherit a parent, at most two segments above the original path. */
 export async function queryTournamentTiers(paths: readonly string[], request: (url: string) => Promise<unknown>): Promise<{
-  tiers: Map<string, TournamentTier | null>; failed: string[]
+  tiers: Map<string, TournamentTier | null>; majors: Set<string>; failed: string[]
 }> {
-  const tiers = new Map<string, TournamentTier | null>(), failed = new Set<string>()
-  const pending = new Map<string, { path: string; depth: number }>()
+  const tiers = new Map<string, TournamentTier | null>(), majors = new Set<string>(), failed = new Set<string>()
+  const pending = new Map<string, { path: string; depth: number; inheritedTier?: TournamentTier }>()
   const known = new Map<string, TierPage | null>()
   for (const path of new Set(paths)) {
     if (!validTitle(path)) { failed.add(path); continue }
@@ -117,12 +130,41 @@ export async function queryTournamentTiers(paths: readonly string[], request: (u
     }
     for (const [original, state] of pending) {
       const page = known.get(titleKey(state.path))
-      if (!page) { failed.add(original); pending.delete(original); continue }
-      if (page.standalone) { tiers.set(original, page.tier); pending.delete(original); continue }
+      if (!page) {
+        if (state.inheritedTier !== undefined) tiers.set(original, state.inheritedTier)
+        else failed.add(original)
+        pending.delete(original)
+        continue
+      }
+      if (state.inheritedTier !== undefined) {
+        if (page.standalone) {
+          tiers.set(original, state.inheritedTier)
+          if (page.major) majors.add(original)
+          pending.delete(original)
+          continue
+        }
+        const slash = state.path.lastIndexOf('/')
+        if (state.depth >= 2 || slash < 0) { tiers.set(original, state.inheritedTier); pending.delete(original); continue }
+        pending.set(original, { path: state.path.slice(0, slash), depth: state.depth + 1, inheritedTier: state.inheritedTier })
+        continue
+      }
+      if (page.standalone) {
+        if (page.tier === 1 && !page.major && isStageSubpagePath(state.path)) {
+          const slash = state.path.lastIndexOf('/')
+          if (state.depth < 2 && slash >= 0) {
+            pending.set(original, { path: state.path.slice(0, slash), depth: state.depth + 1, inheritedTier: 1 })
+            continue
+          }
+        }
+        tiers.set(original, page.tier)
+        if (page.major) majors.add(original)
+        pending.delete(original)
+        continue
+      }
       const slash = state.path.lastIndexOf('/')
       if (state.depth >= 2 || slash < 0) { tiers.set(original, null); pending.delete(original); continue }
       pending.set(original, { path: state.path.slice(0, slash), depth: state.depth + 1 })
     }
   }
-  return { tiers, failed: [...failed] }
+  return { tiers, majors, failed: [...failed] }
 }

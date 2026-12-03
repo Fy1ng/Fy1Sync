@@ -17,7 +17,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../../app/apiClient'
 import type { Cs2Match, Cs2Schedule, Cs2Stream, StreamTitle } from '../../../electron/featureContracts'
 import { Icon, Sheet, SideTabs } from '../kit'
-import { createRefreshThrottle, eventPath, formatFullStart, formatStart, formatUtcOffset, groupEvents, isBeijingTimeZone, isScheduleOvernight, isScheduleStale, matchStage, MISSING_TEXT, orderedStreams, PLATFORM_NAME, streamKey, streamTitle, tierLabel, titleKey, titleRequests, type EventGroup } from './model'
+import { createRefreshThrottle, eventPath, formatFullStart, formatStart, formatUtcOffset, groupEvents, isBeijingTimeZone, isScheduleOvernight, isScheduleStale, matchStage, MISSING_TEXT, PLATFORM_NAME, resolvedMatchStreams, streamKey, streamTitle, tierLabel, titleKey, titleRequests, type EventGroup } from './model'
 import { lastSchedule, onSchedule, readSchedule, refreshScheduleAfterVerification, scheduleChanged } from './store'
 import './schedule.css'
 import { useRemembered } from '../../app/remembered'
@@ -26,6 +26,12 @@ import { displayError } from '../../core/errorDetails'
 
 /** How often the open sheet asks again. Main serves its cache in between, so this is cheap. */
 const POLL_MS = 60_000
+/** Refresh live stream titles on the server's two-minute cache boundary while the sheet stays open. */
+const TITLE_REFRESH_MS = 120_000
+/** Discard remembered titles older than five minutes so stage swaps never reuse stale labels. */
+const TITLE_FRESH_MS = 5 * 60_000
+
+interface TimedStreamTitle { value: StreamTitle; at: number }
 
 export function ScheduleSheet({ onClose, onWatch }: {
   onClose: () => void
@@ -41,9 +47,10 @@ export function ScheduleSheet({ onClose, onWatch }: {
   const [refreshing, setRefreshing] = useState(false)
   const [verifying, setVerifying] = useState(false)
   const [refreshMessage, setRefreshMessage] = useState<string | null>(null)
-  // The chosen event and the titles read so far survive closing the sheet.
+  // The chosen event and recent titles survive closing the sheet; stale titles expire automatically.
   const [eventKey, setEventKey] = useRemembered<string | null>('schedule:event', null)
-  const [titles, setTitles] = useRemembered<Map<string, StreamTitle>>('schedule:titles', new Map())
+  const [timedTitles, setTimedTitles] = useRemembered<Map<string, TimedStreamTitle>>('schedule:titles:v2', new Map())
+  const [titleTick, setTitleTick] = useState(0)
   const [now, setNow] = useState(Date.now)
   const alive = useRef(true)
   const refreshingRef = useRef(false)
@@ -138,21 +145,39 @@ export function ScheduleSheet({ onClose, onWatch }: {
   useEffect(() => { void apiClient.feature('setCs2ScheduleFocus', { eventPath: focus }) }, [focus])
   useEffect(() => () => { void apiClient.feature('setCs2ScheduleFocus', { eventPath: null }) }, [])
 
-  // Titles for the chosen event's live and next streams, read in one batch per change.
+  // Titles for the chosen event's live and next streams, refreshed periodically while the sheet stays open.
   const requestKey = JSON.stringify(titleRequests(current))
+  useEffect(() => {
+    if (requestKey === '[]') return
+    const timer = window.setInterval(() => setTitleTick((tick) => tick + 1), TITLE_REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [requestKey])
   useEffect(() => {
     const streams = JSON.parse(requestKey) as ReturnType<typeof titleRequests>
     if (streams.length === 0) return
     const run = ++titleRun.current
     void apiClient.feature('getStreamTitles', { streams }).then((result) => {
       if (!alive.current || run !== titleRun.current || !result.ok) return
-      setTitles((previous) => {
+      const fetchedAt = Date.now()
+      setNow(fetchedAt)
+      setTimedTitles((previous) => {
         const next = new Map(previous)
-        for (const title of result.value) next.set(titleKey(title), title)
+        for (const [key, entry] of next) {
+          if (fetchedAt < entry.at || fetchedAt - entry.at > TITLE_FRESH_MS) next.delete(key)
+        }
+        for (const title of result.value) next.set(titleKey(title), { value: title, at: fetchedAt })
         return next
       })
     })
-  }, [requestKey])
+  }, [requestKey, titleTick])
+
+  const titles = useMemo(() => {
+    const fresh = new Map<string, StreamTitle>()
+    for (const [key, entry] of timedTitles) {
+      if (now >= entry.at && now - entry.at <= TITLE_FRESH_MS) fresh.set(key, entry.value)
+    }
+    return fresh
+  }, [timedTitles, now])
 
   // The pick closes the sheet at once; 添加直播间 or the source chip behind it shows the load.
   const watch = (stream: Cs2Stream): void => {
@@ -162,7 +187,8 @@ export function ScheduleSheet({ onClose, onWatch }: {
   }
 
   const tabs = events.map((group) => {
-    const tier = tierLabel(group.tier)
+    const major = group.tier === 1 && group.major
+    const tier = tierLabel(group.tier, major)
     return {
       id: group.key,
       label: group.name,
@@ -170,7 +196,8 @@ export function ScheduleSheet({ onClose, onWatch }: {
       badge: (tier || group.live.length > 0) ? (
         <span className="sched-badges">
           {group.live.length > 0 && <span className="sched-live-dot" aria-label={`${group.live.length} 场进行中`} />}
-          {tier && <span className="sched-tier" data-tier={group.tier} aria-label={`${tier} 级赛事`}>{tier}</span>}
+          {tier && <span className="sched-tier" data-tier={major ? 'major' : group.tier}
+            aria-label={major ? 'Major 赛事' : `${tier} 级赛事`}>{tier}</span>}
         </span>
       ) : undefined,
     }
@@ -281,20 +308,21 @@ function EventPane({ group, titles, now, onWatch }: {
     { id: 'upcoming', label: '即将开始' },
     { id: 'finished', label: '已结束' },
   ]
+  const major = group.tier === 1 && group.major
+  const tier = tierLabel(group.tier, major)
   return (
     <div className="sched-pane">
       <h3 className="sched-event display">
         {group.logo && <EventIcon src={group.logo} />}
         {group.name}
-        {tierLabel(group.tier) && <span className="sched-tier" data-tier={group.tier}>{tierLabel(group.tier)} 级</span>}
+        {tier && <span className="sched-tier" data-tier={major ? 'major' : group.tier}>{major ? tier : `${tier} 级`}</span>}
       </h3>
       {sections.map((section) => group[section.id].length > 0 && (
         <section key={section.id} className="sched-section" aria-label={section.label}>
           <h4>{section.label}</h4>
           <ul className="sched-list">
             {group[section.id].map((match) => (
-              <MatchRow key={match.id} match={match} titles={titles} now={now}
-                siblingsLive={group.live.length} onWatch={onWatch} />
+              <MatchRow key={match.id} match={match} group={group} titles={titles} now={now} onWatch={onWatch} />
             ))}
           </ul>
         </section>
@@ -303,17 +331,22 @@ function EventPane({ group, titles, now, onWatch }: {
   )
 }
 
-function MatchRow({ match, titles, now, siblingsLive, onWatch }: {
+function MatchRow({ match, group, titles, now, onWatch }: {
   match: Cs2Match
+  group: EventGroup
   titles: ReadonlyMap<string, StreamTitle>
   now: number
-  siblingsLive: number
   onWatch: (stream: Cs2Stream) => void
 }): React.ReactNode {
   const [left, right] = match.teams
-  const stage = matchStage(match, titles, siblingsLive)
-  const streams = orderedStreams(match)
-  const title = streams.map((stream) => streamTitle(titles, stream)?.title).find(Boolean)
+  const streams = resolvedMatchStreams(match, group, titles)
+  const nonHuyaStreams = match.streams.filter((stream) => stream.platform !== 'huya')
+  const resolvedHuya = streams.filter((stream) => stream.platform === 'huya')
+  // Only live rows may fall back to a Huya room's live title/stage; upcoming/finished rows keep the Huya button without borrowing another live match's title.
+  const stageStreams = match.state === 'live' ? [...nonHuyaStreams, ...resolvedHuya] : nonHuyaStreams
+  const stage = matchStage({ ...match, streams: stageStreams }, titles, group.live.length)
+  const titleSources = match.state === 'live' ? streams : streams.filter((stream) => stream.platform !== 'huya')
+  const title = titleSources.map((stream) => streamTitle(titles, stream)?.title).find(Boolean)
   const label = `${left.name} 对 ${right.name}`
   const winner = match.state === 'finished' && match.score ? (match.score[0] > match.score[1] ? 0 : match.score[1] > match.score[0] ? 1 : -1) : -1
   const awaitingScore = match.state === 'live' && match.score?.[0] === 0 && match.score[1] === 0

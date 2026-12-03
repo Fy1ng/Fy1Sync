@@ -4,9 +4,10 @@ import { metadataUserAgent } from '../appIdentity'
 import { isProxyConnectFailure } from '../proxyDispatcher'
 import { dnsResolver, PinnedDispatcherPool, ProxyError, safeFetch, type Resolver } from '../safeFetch'
 import { currentMatches, parseSchedule, ScheduleFormatError } from './parser'
-import { normalizeTournamentPath, queryTournamentTiers, type TournamentTier } from './tiers'
+import { isStageSubpagePath, normalizeTournamentPath, queryTournamentTiers, type TournamentTier } from './tiers'
 import { cooldownRound, DispatchTurns, LiquipediaCoolingDown, LiquipediaRateLimit, pause, verificationNotBefore, VerificationRoundEnded } from './liquipediaRateLimit'
-import { channelLinksUrl, eventChannels, matchChannel, type EventChannels } from './streamChannels'
+import { RELAY_MAX_HUYA_ROOMS } from './relayProtocol'
+import { channelLinksUrl, eventChannels, matchChannel, matchHuyaRoom, type EventChannels } from './streamChannels'
 import type { Cs2ScheduleEvent } from '../../electron/featureContracts'
 import type { Cs2Match, Cs2Schedule, StreamTitle, StreamTitleInput } from './types'
 import { TeamLogoCache } from './teamLogos'
@@ -39,12 +40,12 @@ const SCHEDULE_REQUEST_TIMEOUT_MS = 60_000
 /** Refused for the 30-second parse quota; `at` is when the quota frees. */
 class RateLimited extends Error { constructor(readonly at: number) { super('Liquipedia parse quota') } }
 
-const TIER_CACHE_SCHEMA = 3
+const TIER_CACHE_SCHEMA = 4
 const MAX_TIER_CACHE_ENTRIES = 2_000
 const MAX_TIER_CACHE_BYTES = 1_500_000
 const MAX_CHANNEL_CACHE_ENTRIES = 256
 interface CachedSchedule { fetchedAt: number; matches: Cs2Match[]; logoPaths: Map<string, string> }
-interface CachedTier { tier: TournamentTier | null; fetchedAt: number | null; retryAt?: number }
+interface CachedTier { tier: TournamentTier | null; major?: boolean; fetchedAt: number | null; retryAt?: number }
 interface CachedTiers { schema: typeof TIER_CACHE_SCHEMA; entries: Record<string, CachedTier> }
 interface CachedChannels extends EventChannels { at: number; failed: boolean; errorDetail?: import('../../src/core/errorDetails').ErrorDetails }
 const emptyTiers = (): CachedTiers => ({ schema: TIER_CACHE_SCHEMA, entries: Object.create(null) as Record<string, CachedTier> })
@@ -86,15 +87,23 @@ class ScheduleDisk {
   loadTiers(): CachedTiers {
     const result = emptyTiers()
     try {
-      const value = JSON.parse(readBounded(join(this.directory, 'tiers.json'))) as CachedTiers
-      if (value.schema !== TIER_CACHE_SCHEMA || !value.entries || typeof value.entries !== 'object' || Array.isArray(value.entries)) return result
+      const value = JSON.parse(readBounded(join(this.directory, 'tiers.json'))) as { schema?: unknown; entries?: Record<string, CachedTier> }
+      const migratingV3 = value.schema === 3
+      if ((value.schema !== TIER_CACHE_SCHEMA && !migratingV3) || !value.entries || typeof value.entries !== 'object' || Array.isArray(value.entries)) return result
       for (const [path, entry] of Object.entries(value.entries)) {
-        // Ignore malformed entries independently. Older schema tables are never reused.
+        // Ignore malformed entries independently. Schemas older than v3 are never reused;
+        // v3 tiers are kept for fallback display while marked due (fetchedAt: null) so Major metadata backfills immediately.
         if (path.length > 2_000 || normalizeTournamentPath('/counterstrike/' + path.split('/').map(encodeURIComponent).join('/')) !== path
           || !entry || (entry.tier !== null && ![1, 2, 3, 4].includes(entry.tier))
+          || (!migratingV3 && entry.major !== undefined && (typeof entry.major !== 'boolean' || (entry.major && entry.tier !== 1)))
           || (entry.fetchedAt !== null && (!Number.isSafeInteger(entry.fetchedAt) || entry.fetchedAt < 0))
           || (entry.retryAt !== undefined && (!Number.isSafeInteger(entry.retryAt) || entry.retryAt < 0))) continue
-        result.entries[path] = entry
+        result.entries[path] = {
+          tier: entry.tier,
+          ...(!migratingV3 && entry.major ? { major: true } : {}),
+          fetchedAt: migratingV3 ? null : entry.fetchedAt,
+          ...(!migratingV3 && entry.retryAt !== undefined ? { retryAt: entry.retryAt } : {}),
+        }
       }
     } catch { /* Missing, legacy and damaged caches are rebuilt in the background. */ }
     return result
@@ -154,6 +163,9 @@ export class EsportsService {
   /** The channels linked from each event page, by normalized event path, in memory only. */
   private readonly channels = new Map<string, CachedChannels>()
   private readonly channelFlights = new Map<string, Promise<void>>()
+  /** Per-wiki-page extlinks cache & in-flight deduplication so sibling stages share parent lookups. */
+  private readonly pageChannels = new Map<string, CachedChannels>()
+  private readonly pageChannelFlights = new Map<string, Promise<CachedChannels>>()
   constructor(private readonly options: Dependencies) {
     this.now = options.now ?? Date.now
     this.titles = new StreamTitles(options, this.now, this.lifetime.signal, this.pool)
@@ -183,7 +195,10 @@ export class EsportsService {
     if (!this.options.offline) this.updateActiveLogos(matches)
     for (const match of matches) {
       const path = normalizeTournamentPath(match.tournament.url)
-      match.tournament.tier = path === null ? null : cached.entries[path]?.tier ?? null
+      const tierEntry = path === null ? undefined : cached.entries[path]
+      match.tournament.tier = tierEntry?.tier ?? null
+      if (tierEntry?.major && match.tournament.tier === 1) match.tournament.major = true
+      else delete match.tournament.major
       match.tournament.logo = this.logos?.get(this.cache?.logoPaths.get(`${match.id}:event`), false) ?? null
       match.teams.forEach((team, index) => { team.logo = this.logos?.get(this.cache?.logoPaths.get(`${match.id}:${index}`), false) ?? null })
       this.resolveStreams(match, path)
@@ -295,21 +310,47 @@ export class EsportsService {
    * that links none (a stage page under the event) passes the look to its parent, at most two
    * levels up. Kept a day; a failed read may be tried again after five minutes.
    */
-  private rememberChannels(path: string, entry: CachedChannels): void {
-    this.channels.delete(path)
+  private rememberInMap(cache: Map<string, CachedChannels>, path: string, entry: CachedChannels): void {
+    cache.delete(path)
     const now = this.now()
-    if (this.channels.size >= MAX_CHANNEL_CACHE_ENTRIES) {
-      for (const [key, item] of this.channels) {
+    if (cache.size >= MAX_CHANNEL_CACHE_ENTRIES) {
+      for (const [key, item] of cache) {
         const ttl = item.failed ? CHANNEL_RETRY_MS : CHANNEL_TTL_MS
-        if (now - item.at >= ttl) this.channels.delete(key)
+        if (now - item.at >= ttl) cache.delete(key)
       }
-      while (this.channels.size >= MAX_CHANNEL_CACHE_ENTRIES) {
-        const oldest = this.channels.keys().next().value
+      while (cache.size >= MAX_CHANNEL_CACHE_ENTRIES) {
+        const oldest = cache.keys().next().value
         if (oldest === undefined) break
-        this.channels.delete(oldest)
+        cache.delete(oldest)
       }
     }
-    this.channels.set(path, entry)
+    cache.set(path, entry)
+  }
+  private rememberChannels(path: string, entry: CachedChannels): void {
+    this.rememberInMap(this.channels, path, entry)
+  }
+  private fetchPageChannels(page: string): Promise<CachedChannels> {
+    const cached = this.pageChannels.get(page), now = this.now()
+    if (cached && now >= cached.at && now - cached.at < (cached.failed ? CHANNEL_RETRY_MS : CHANNEL_TTL_MS)) {
+      this.pageChannels.delete(page)
+      this.pageChannels.set(page, cached)
+      return Promise.resolve(cached)
+    }
+    const existing = this.pageChannelFlights.get(page)
+    if (existing) return existing
+    const work = this.fetchMetadata(channelLinksUrl(page), 'channel')
+      .then(payload => {
+        const entry: CachedChannels = { ...eventChannels(payload), at: this.now(), failed: false }
+        this.rememberInMap(this.pageChannels, page, entry)
+        return entry
+      }, error => {
+        const entry: CachedChannels = { twitch: [], youtube: [], huya: [], at: this.now(), failed: true, errorDetail: diagnosticDetails(error) }
+        if (!this.lifetime.signal.aborted) this.rememberInMap(this.pageChannels, page, entry)
+        return entry
+      })
+      .finally(() => { this.pageChannelFlights.delete(page) })
+    this.pageChannelFlights.set(page, work)
+    return work
   }
   private findChannels(path: string): void {
     if (this.lifetime.signal.aborted || this.channelFlights.has(path)) return
@@ -320,19 +361,34 @@ export class EsportsService {
       return
     }
     const waiting = currentMatches(this.cache?.matches ?? [], now)
-      .some(match => normalizeTournamentPath(match.tournament.url) === path && match.streams.some(stream => stream.url === null))
+      .some(match => normalizeTournamentPath(match.tournament.url) === path && match.streams.length > 0)
     if (!waiting) return
     const work = (async () => {
+      let twitch: EventChannels['twitch'] = []
+      let youtube: EventChannels['youtube'] = []
+      let huya: string[] = []
+      let anySucceeded = false
       for (let page = path, depth = 0; ; depth++) {
-        const found = eventChannels(await this.fetchMetadata(channelLinksUrl(page), 'channel'))
+        const entry = await this.fetchPageChannels(page)
+        if (entry.failed) {
+          if (anySucceeded) break
+          throw entry.errorDetail ?? new Error('Liquipedia stream channel lookup failed')
+        }
+        anySucceeded = true
+        if (!twitch.length && entry.twitch.length) twitch = entry.twitch
+        if (!youtube.length && entry.youtube.length) youtube = entry.youtube
+        if (!huya.length && entry.huya.length) huya = [...entry.huya]
         const slash = page.lastIndexOf('/')
-        if (found.twitch.length || found.youtube.length || depth >= 2 || slash < 0) return found
+        const hasMain = twitch.length > 0 || youtube.length > 0
+        const climbForHuya = hasMain && huya.length === 0 && isStageSubpagePath(page)
+        if ((hasMain && !climbForHuya) || depth >= 2 || slash < 0) break
         page = page.slice(0, slash)
       }
+      return { twitch, youtube, huya }
     })().then(found => { this.rememberChannels(path, { ...found, at: this.now(), failed: false }) }, error => {
       if (this.lifetime.signal.aborted) return
       ;(this.options.log ?? console.warn)('Liquipedia stream channel lookup failed')
-      this.rememberChannels(path, { twitch: [], youtube: [], at: this.now(), failed: true, errorDetail: diagnosticDetails(error) })
+      this.rememberChannels(path, { twitch: [], youtube: [], huya: [], at: this.now(), failed: true, errorDetail: diagnosticDetails(error) })
     }).finally(() => {
       this.channelFlights.delete(path)
       this.notify('streams-updated')
@@ -343,7 +399,7 @@ export class EsportsService {
   private resolveStreams(match: Cs2Match, path: string | null): void {
     const found = path === null ? undefined : this.channels.get(path)
     for (const stream of match.streams) {
-      if (stream.url !== null) continue
+      if (stream.url !== null || stream.platform === 'huya') continue
       if (path !== null && (!found || found.failed)) {
         // A failed read being tried again shows as finding, not as failed.
         stream.missing = found && !this.channelFlights.has(path) ? 'failed' : 'finding'
@@ -353,6 +409,24 @@ export class EsportsService {
       const channel = found ? matchChannel(stream.entry, found[stream.platform]) : null
       if (channel) Object.assign(stream, { channel: channel.name, url: channel.url, missing: null })
       else stream.missing = 'unmatched'
+    }
+    if (found && !found.failed && found.huya.length) {
+      match.tournament.huyaRooms = found.huya.slice(0, RELAY_MAX_HUYA_ROOMS)
+      if (!match.streams.some(stream => stream.platform === 'huya')) {
+        const room = matchHuyaRoom(match.streams, found)
+        if (room) {
+          match.streams.push({
+            platform: 'huya',
+            entry: room,
+            channel: room,
+            url: `https://www.huya.com/${room}`,
+            missing: null,
+            videoId: null,
+          })
+        }
+      }
+    } else {
+      delete match.tournament.huyaRooms
     }
   }
   private tournamentPaths(): string[] {
@@ -556,12 +630,19 @@ export class EsportsService {
     const previous = this.disk.loadTiers()
     let changed = false
     for (const [path, tier] of result.tiers) {
-      if ((previous.entries[path]?.tier ?? null) !== tier) changed = true
-      updates[path] = { tier, fetchedAt: this.now() }
+      const major = tier === 1 && result.majors.has(path)
+      const prev = previous.entries[path]
+      if ((prev?.tier ?? null) !== tier || Boolean(prev?.major) !== major) changed = true
+      updates[path] = { tier, ...(major ? { major: true } : {}), fetchedAt: this.now() }
     }
     for (const path of result.failed) {
-      updates[path] = { tier: previous.entries[path]?.tier ?? null, fetchedAt: previous.entries[path]?.fetchedAt ?? null,
-        retryAt: this.now() + TIER_RETRY_MS }
+      const prev = previous.entries[path]
+      updates[path] = {
+        tier: prev?.tier ?? null,
+        ...(prev?.major && prev.tier === 1 ? { major: true } : {}),
+        fetchedAt: prev?.fetchedAt ?? null,
+        retryAt: this.now() + TIER_RETRY_MS,
+      }
     }
     this.disk.saveTiers(updates)
     if (result.failed.length) (this.options.log ?? console.warn)(`Liquipedia tier query failed for ${result.failed.length} tournament paths`)
@@ -618,7 +699,8 @@ export class EsportsService {
     this.pendingEvents.clear()
     await this.logos?.dispose()
     await this.pool.dispose()
-    await Promise.allSettled([this.flight, this.tierFlight, this.titles.dispose(), ...this.channelFlights.values()])
+    await Promise.allSettled([this.flight, this.tierFlight, this.titles.dispose(), ...this.channelFlights.values(), ...this.pageChannelFlights.values()])
     this.channels.clear()
+    this.pageChannels.clear()
   }
 }

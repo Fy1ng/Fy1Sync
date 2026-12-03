@@ -335,6 +335,47 @@ describe('shared schedule service', () => {
     expect(results.map(r => [r.title, r.live])).toEqual([[null, null], [null, false], [null, null]])
     expect(request).toHaveBeenCalledTimes(2)
   })
+  it('reads Huya room titles directly, distinguishes offline/replay (including long brackets) from live, cancels error bodies and blocks private DNS / HTTP downgrades', async () => {
+    const huyaHtml = (room: number, nick: string, introduction: string, state: 'ON' | 'OFF' | 'REPLAY' = 'ON') =>
+      `<script>var TT_ROOM_DATA = ${JSON.stringify({ state, profileRoom: room, introduction })};`
+      + `var hyPlayerConfig = { stream: ${JSON.stringify({ data: [{ gameLiveInfo: { nick, introduction }, gameStreamInfoList: [] }], vMultiStreamInfo: [] })} };</script>`
+    const cancelled = vi.fn(async () => {})
+    const request = vi.fn<typeof fetch>().mockImplementation(async input => {
+      const url = String(input)
+      if (url === 'https://www.huya.com/825801') return new Response(huyaHtml(825801, '完美世界电竞频道一', 'Spirit vs Nemiga PGL新加坡Major2026 Stage3'))
+      if (url === 'https://www.huya.com/825802') return new Response(huyaHtml(825802, '完美世界电竞频道二', '【赛事回放】MOUZ vs 100T'))
+      if (url === 'https://www.huya.com/825803') return new Response(huyaHtml(825803, '官方频道', '未开播', 'OFF'))
+      if (url === 'https://www.huya.com/825805') return new Response(null, { status: 302, headers: { location: 'http://www.huya.com/825801' } })
+      return new Response(new ReadableStream({ cancel: cancelled }), { status: 500 })
+    })
+    const { service } = create(request)
+    const results = await service.getStreamTitles({ streams: [
+      { platform: 'huya', channel: '825801', videoId: null },
+      { platform: 'huya', channel: '825802', videoId: null },
+      { platform: 'huya', channel: '825803', videoId: null },
+      { platform: 'huya', channel: '825804', videoId: null },
+      { platform: 'huya', channel: '825805', videoId: null },
+    ] })
+    expect(results).toEqual([
+      { platform: 'huya', channel: '825801', videoId: null, title: 'Spirit vs Nemiga PGL新加坡Major2026 Stage3', stage: '主舞台', live: true },
+      { platform: 'huya', channel: '825802', videoId: null, title: null, stage: null, live: false },
+      { platform: 'huya', channel: '825803', videoId: null, title: null, stage: null, live: false },
+      { platform: 'huya', channel: '825804', videoId: null, title: null, stage: null, live: null },
+      { platform: 'huya', channel: '825805', videoId: null, title: null, stage: null, live: null },
+    ])
+    expect(cancelled).toHaveBeenCalledOnce()
+
+    // Loopback/private DNS answers must never reach fetch for Huya room titles.
+    const privateFetch = vi.fn<typeof fetch>()
+    const privateService = new EsportsService({
+      userDataDir: directory, version: '0.1.3', logos: null, request: privateFetch, now: () => now,
+      resolve: async () => ['127.0.0.1'], log: () => {},
+    })
+    services.push(privateService)
+    expect(await privateService.getStreamTitles({ streams: [{ platform: 'huya', channel: '825801', videoId: null }] }))
+      .toEqual([{ platform: 'huya', channel: '825801', videoId: null, title: null, stage: null, live: null }])
+    expect(privateFetch).not.toHaveBeenCalled()
+  })
   it('limits concurrent title requests across calls to four', async () => {
     let active = 0, peak = 0
     const pending: Array<() => void> = []
@@ -386,7 +427,7 @@ describe('background tournament query cache', () => {
   const seed = async (tier: number | null, fetchedAt = Date.now()) => {
     const { mkdir } = await import('node:fs/promises')
     await mkdir(join(directory, 'events'), { recursive: true })
-    await writeFile(join(directory, 'events', 'tiers.json'), JSON.stringify({ schema: 3,
+    await writeFile(join(directory, 'events', 'tiers.json'), JSON.stringify({ schema: 4,
       entries: Object.fromEntries([...new Set(parseSchedule(fixture).map(match => normalizeTournamentPath(match.tournament.url)!))].map(path => [path, { tier, fetchedAt }])) }))
   }
   beforeEach(async () => {
@@ -414,7 +455,7 @@ describe('background tournament query cache', () => {
     expect(enriched.fetchedAt).toBe(first.fetchedAt)
     expect(first.matches[0]!.tournament.tier).toBeNull()
     expect(events).toEqual([{ topic: 'cs2-schedule', data: { type: 'tiers-updated' }, at: NOW + 2_000 }])
-    expect((await stored()).schema).toBe(3)
+    expect((await stored()).schema).toBe(4)
   })
   it.each([[1, TIER_TTL_MS], [null, TIER_NULL_TTL_MS]] as const)('expires %s results at their exact TTL and keeps fresh entries across restarts', async (tier, ttl) => {
     await seed(tier)
@@ -440,7 +481,10 @@ describe('background tournament query cache', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     expect(calls).toHaveLength(1)
     await first.service.dispose()
-    for (const legacy of [{ schema: 1, nextPage: 0, pages: {} }, { schema: 2, entries: { 'PGL/2026/Masters': { tier: null, fetchedAt: NOW } } }]) {
+    for (const legacy of [
+      { schema: 1, nextPage: 0, pages: {} },
+      { schema: 2, entries: { 'PGL/2026/Masters': { tier: null, fetchedAt: NOW } } },
+    ]) {
       calls.length = 0
       await writeFile(join(directory, 'events', 'tiers.json'), JSON.stringify(legacy))
       await rm(join(directory, 'events', 'liquipedia.json'), { force: true })
@@ -449,12 +493,27 @@ describe('background tournament query cache', () => {
       const next = create()
       expect((await next.service.getCs2Schedule()).matches.every(match => match.tournament.tier === null)).toBe(true)
       await vi.advanceTimersByTimeAsync(2_000)
-      expect((await stored()).schema).toBe(3)
+      expect((await stored()).schema).toBe(4)
       expect(calls.filter(call => call.action === 'query')).toHaveLength(1)
       await next.service.dispose()
     }
+    // Schema 3 preserves known tiers immediately for resilience while backfilling Major metadata to schema 4.
+    calls.length = 0
+    await writeFile(join(directory, 'events', 'tiers.json'), JSON.stringify({
+      schema: 3,
+      entries: { 'PGL/2026/Masters': { tier: 2, fetchedAt: NOW } },
+    }))
+    await rm(join(directory, 'events', 'liquipedia.json'), { force: true })
+    await rm(join(directory, 'events', 'liquipedia-attempt.json'), { force: true })
+    await rm(join(directory, 'events', 'liquipedia-http-attempt.json'), { force: true })
+    const migrated = create()
+    expect((await migrated.service.getCs2Schedule()).matches.find(m => m.tournament.url.includes('PGL/2026/Masters'))?.tournament.tier).toBe(2)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect((await stored()).schema).toBe(4)
+    expect(calls.filter(call => call.action === 'query')).toHaveLength(1)
+    await migrated.service.dispose()
   })
-  it('inherits the parent tournament tier for an existing stage subpage such as PGL Major Singapore Stage 1', async () => {
+  it('inherits the parent tournament tier and Major status for an existing stage subpage such as PGL Major Singapore Stage 1', async () => {
     vi.setSystemTime(1795496400_000)
     const request = vi.fn<typeof fetch>(async input => {
       const params = new URL(String(input)).searchParams
@@ -464,7 +523,11 @@ describe('background tournament query cache', () => {
         normalized: titles.includes('PGL/2026/Singapore/Stage_1') ? [{ from: 'PGL/2026/Singapore/Stage_1', to: 'PGL/2026/Singapore/Stage 1' }] : [],
         pages: titles.map(title => title === 'PGL/2026/Singapore/Stage_1'
           ? { title: 'PGL/2026/Singapore/Stage 1', categories: [{ title: 'Category:Pages storing into original match table' }] }
-          : { title, categories: [{ title: 'Category:Tournaments' }, { title: title === 'PGL/2026/Singapore' ? 'Category:S-Tier Tournaments' : 'Category:C-Tier Tournaments' }] }),
+          : { title, categories: [
+            { title: 'Category:Tournaments' },
+            { title: title === 'PGL/2026/Singapore' ? 'Category:S-Tier Tournaments' : 'Category:C-Tier Tournaments' },
+            ...(title === 'PGL/2026/Singapore' ? [{ title: 'Category:Valve Sponsored Tournaments' }] : []),
+          ] }),
       } })
     })
     const service = new EsportsService({ userDataDir: directory, version: '0.1.3', request, logos: null,
@@ -474,7 +537,8 @@ describe('background tournament query cache', () => {
     await vi.advanceTimersByTimeAsync(4_000)
     const major = (await service.getCs2Schedule()).matches.find(item => item.tournament.name === 'PGL Major Singapore 2026')
     expect(major?.tournament.tier).toBe(1)
-    expect((await stored()).entries['PGL/2026/Singapore/Stage_1']).toMatchObject({ tier: 1 })
+    expect(major?.tournament.major).toBe(true)
+    expect((await stored()).entries['PGL/2026/Singapore/Stage_1']).toMatchObject({ tier: 1, major: true })
   })
   it('retains old values on failure and retries the same paths only after five minutes', async () => {
     await seed(2, NOW - TIER_TTL_MS)
@@ -946,6 +1010,38 @@ describe('channels behind the streams of the event 赛程 shows', () => {
     expect(asked).toHaveLength(2)
     expect((await twitchStreams(service)).map(stream => stream.missing)).toEqual([null, null])
   })
+  it('pairs official Huya rooms onto PGL matches from the same extlinks lookup without touching streamless events', async () => {
+    pages = { 'PGL/2026/Masters': [...pgl, 'https://www.huya.com/825801', 'https://www.huya.com/825802'] }
+    const { service } = create()
+    await service.getCs2Schedule()
+    focusPgl(service)
+    await vi.advanceTimersByTimeAsync(6_000)
+    const livePgl = (await service.getCs2Schedule()).matches
+      .filter(match => match.tournament.url.includes('/PGL/2026/Masters#Round_3') && match.state === 'live')
+    expect(livePgl.map(match => match.tournament.huyaRooms)).toEqual([['825801', '825802'], ['825801', '825802']])
+    expect(livePgl.map(match => match.streams.find(stream => stream.platform === 'huya'))).toEqual([
+      { platform: 'huya', entry: '825802', channel: '825802', url: 'https://www.huya.com/825802', missing: null, videoId: null },
+      { platform: 'huya', entry: '825801', channel: '825801', url: 'https://www.huya.com/825801', missing: null, videoId: null },
+    ])
+  })
+  it('discovers Huya rooms for YouTube-only events and climbs from stage subpages to a shared parent once', async () => {
+    const ytOnlyHtml = fixture.parse.text['*']
+      .replaceAll('/counterstrike/PGL/2026/Masters#Round_3', '/counterstrike/PGL/2026/Singapore/Stage_3#Round_3')
+      .replaceAll('/counterstrike/Special:Stream/twitch/PGL_CS2', '/counterstrike/Special:Stream/kick/PGL_CS2')
+      .replaceAll('/counterstrike/Special:Stream/twitch/PGL', '/counterstrike/Special:Stream/kick/PGL')
+    pages = {
+      'PGL/2026/Singapore/Stage_3': ['https://www.youtube.com/PGL/streams'],
+      'PGL/2026/Singapore': ['https://www.youtube.com/PGL/streams', 'https://www.huya.com/825801', 'https://www.huya.com/825802'],
+    }
+    const { service, asked } = create({ parse: { text: { '*': ytOnlyHtml } } })
+    await service.getCs2Schedule()
+    service.setScheduleFocus({ eventPath: '/counterstrike/PGL/2026/Singapore/Stage_3' })
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(asked).toEqual(['PGL/2026/Singapore/Stage_3', 'PGL/2026/Singapore'])
+    const stageMatch = (await service.getCs2Schedule()).matches
+      .find(match => match.tournament.url.includes('/PGL/2026/Singapore/Stage_3') && match.state === 'live')
+    expect(stageMatch?.tournament.huyaRooms).toEqual(['825801', '825802'])
+  })
   it('asks nothing for an event whose streams all play as given', async () => {
     const { service, asked } = create()
     await service.getCs2Schedule()
@@ -970,6 +1066,8 @@ describe('title markers and IPC arguments', () => {
   })
   it.each([
     { ...youtube, channel: '../private' }, { ...youtube, videoId: '../../' }, { ...twitch, videoId: 'abcdefghijk' },
+    { platform: 'huya', channel: '../825801', videoId: null }, { platform: 'huya', channel: 'https://www.huya.com/825801', videoId: null },
+    { platform: 'huya', channel: '825801', videoId: 'abcdefghijk' },
     { ...youtube, platform: 'kick' }, { ...youtube, url: 'http://localhost' }, { platform: 'youtube', channel: 'PGL' },
   ])('rejects untrusted stream addresses and malformed input %#', value => {
     expect(() => streamTitleArguments({ streams: [value] })).toThrow()

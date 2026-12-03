@@ -108,8 +108,15 @@ export function parseHuyaJson(rawPage: string, marker: RegExp, max: number): unk
 }
 
 function replayTitle(value: unknown): boolean {
-  const title = Array.from(decodeHuyaHtmlEntities(text(value, 1024)).trim())
-  return /回放|重播/.test(title.slice(0, 3).join('')) || /回放|重播/.test(title.slice(-3).join(''))
+  const title = decodeHuyaHtmlEntities(text(value, 1024)).trim()
+  if (!title) return false
+  const chars = Array.from(title)
+  if (/回放|重播/.test(chars.slice(0, 3).join('')) || /回放|重播/.test(chars.slice(-3).join(''))) return true
+  const leadingBracket = /^[【\[（(][^】\]）)]{1,16}[】\]）)]/.exec(title)?.[0]
+  if (leadingBracket && /回放|重播/.test(leadingBracket)) return true
+  const trailingBracket = /[【\[（(][^】\]）)]{1,16}[】\]）)]$/.exec(title)?.[0]
+  if (trailingBracket && /回放|重播/.test(trailingBracket)) return true
+  return false
 }
 
 // The original bitrate remains the stable menu id; HEVC may have a different CDN ratio.
@@ -219,22 +226,35 @@ function mediaUrl(value: unknown): URL | null {
 }
 
 export type HuyaLiveSummary = { room: string; nickname: string; title: string }
+export type HuyaRoomStatus =
+  | { live: true; room: string; nickname: string; title: string }
+  | { live: false; room: string | null; nickname: string; title: string }
 
-/** Lightweight live status & title summary for matching tournament stages without exposing stream tokens. */
-export function parseHuyaLiveSummary(rawPage: string, inputRoom: string): HuyaLiveSummary | null {
+/** Lightweight room status & title parser distinguishing live, offline/replay and unreadable pages. */
+export function parseHuyaRoomStatus(rawPage: string, inputRoom: string): HuyaRoomStatus | null {
   if (typeof rawPage !== 'string' || rawPage.length > MAX_PAGE) return null
-  if (rawPage.includes('找不到这个主播') || /正在整改中|房间已被封禁|主播已被封禁/.test(rawPage)) return null
+  if (rawPage.includes('找不到这个主播') || /正在整改中|房间已被封禁|主播已被封禁/.test(rawPage)) {
+    return { live: false, room: null, nickname: '', title: '' }
+  }
   const room = record(parseHuyaJson(rawPage, /\bTT_ROOM_DATA\s*=\s*/, 65_536))
-  if (room.state !== 'ON' || room.isReplay === true || replayTitle(room.introduction)) return null
+  if (room.state !== 'ON' && room.state !== 'OFF' && room.state !== 'REPLAY') return null
   const canonical = roomId(room.profileRoom) ?? (/^[1-9]\d{0,15}$/.test(inputRoom) ? inputRoom : null)
-  if (!canonical) return null
   const stream = record(parseHuyaJson(rawPage, /\bstream\s*:\s*/, 1_048_576))
   const data = Array.isArray(stream.data) && stream.data.length <= 100 ? record(stream.data[0]) : {}
   const live = record(data.gameLiveInfo)
-  if (replayTitle(live.introduction) || replayTitle(live.roomName)) return null
   const nickname = decodeHuyaHtmlEntities(text(live.nick, 120) || text(room.nick, 120)).trim()
   const title = decodeHuyaHtmlEntities(text(live.introduction, 300) || text(room.introduction, 300) || text(live.roomName, 300)).trim()
-  return { room: canonical, nickname, title }
+  const isReplay = room.state === 'REPLAY' || room.isReplay === true
+    || replayTitle(room.introduction) || replayTitle(live.introduction) || replayTitle(live.roomName)
+  if (room.state !== 'ON' || isReplay) return { live: false, room: canonical, nickname, title }
+  if (!canonical) return null
+  return { live: true, room: canonical, nickname, title }
+}
+
+/** Lightweight live status & title summary for matching tournament stages without exposing stream tokens. */
+export function parseHuyaLiveSummary(rawPage: string, inputRoom: string): HuyaLiveSummary | null {
+  const status = parseHuyaRoomStatus(rawPage, inputRoom)
+  return status?.live ? { room: status.room, nickname: status.nickname, title: status.title } : null
 }
 
 /** Page fixtures are reduced and anonymized; raw pages/tokens must never be logged. */

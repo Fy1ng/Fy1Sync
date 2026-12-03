@@ -6,6 +6,8 @@ import type { Cs2Match, Cs2Schedule, Cs2Stream, Cs2Team } from './types'
 
 export const RELAY_MAX_MATCHES = 500
 export const RELAY_MAX_STREAMS = 32
+export const RELAY_MAX_HUYA_ROOMS = 8
+export const RELAY_MAX_WIRE_BYTES = 4_000_000
 export const RELAY_MAX_TEXT_LENGTH = 500
 export const RELAY_MAX_ID_LENGTH = 100
 export const RELAY_MAX_ENTRY_LENGTH = 100
@@ -15,6 +17,7 @@ export const RELAY_MAX_SCORE = 99
 export const RELAY_MAX_BEST_OF = 99
 export const RELAY_SHA256 = /^[a-fA-F0-9]{64}$/
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
+const HUYA_ROOM = /^[A-Za-z0-9_-]{1,64}$/
 const YOUTUBE_HANDLE = /^@[\p{L}\p{N}\p{M}_.\-\u00b7]{1,100}$/u
 const YOUTUBE_NAME = /^[A-Za-z0-9_-]{3,100}$/
 const YOUTUBE_PATH = /^(?:channel|c|user)\/[A-Za-z0-9_-]{1,100}$/
@@ -23,11 +26,23 @@ const MAX_DATE = 8_640_000_000_000_000
 
 export interface RelayLogo { key: string; sha256: string }
 export interface RelayTeam extends Omit<Cs2Team, 'logo'> { logo: RelayLogo | null }
-export type RelayStream = Pick<Cs2Stream, 'platform' | 'entry' | 'channel' | 'videoId' | 'missing'>
+/** Legacy v1 wire streams stay strictly youtube/twitch so shipped clients never reject the schedule. */
+export type RelayStream = Omit<Pick<Cs2Stream, 'platform' | 'entry' | 'channel' | 'videoId' | 'missing'>, 'platform'> & {
+  platform: 'youtube' | 'twitch'
+}
+/** Additive v1 wire streams (currently Huya) carried alongside `streams` and ignored by older clients. */
+export interface RelayExtraStream {
+  platform: 'huya'
+  entry: string
+  channel: string
+  videoId: null
+  missing: null
+}
 export interface RelayMatch extends Omit<Cs2Match, 'teams' | 'tournament' | 'streams'> {
   teams: [RelayTeam, RelayTeam]
   tournament: Omit<Cs2Match['tournament'], 'logo'> & { logo: RelayLogo | null }
   streams: RelayStream[]
+  extraStreams?: RelayExtraStream[]
 }
 export interface RelaySchedule {
   schema: 1
@@ -103,6 +118,49 @@ function parseStream(value: unknown): RelayStream {
   if ((streamUrl(result) === null) !== (missing !== null)) return invalid()
   return result
 }
+function parseExtraStream(value: unknown): RelayExtraStream {
+  const stream = record(value)
+  const platform = enumeration(stream.platform, ['huya'] as const)
+  const entry = text(stream.entry, 64)
+  const channel = text(stream.channel, 64)
+  if (!HUYA_ROOM.test(entry) || !HUYA_ROOM.test(channel) || stream.videoId !== null || stream.missing !== null) return invalid()
+  return { platform, entry, channel, videoId: null, missing: null }
+}
+function parseExtraStreams(value: unknown): RelayExtraStream[] | undefined {
+  if (value === undefined) return undefined
+  const extras = list(value, RELAY_MAX_HUYA_ROOMS).map(parseExtraStream)
+  const seen = new Set<string>()
+  for (const stream of extras) {
+    const key = `${stream.platform}:${stream.channel.toLowerCase()}`
+    if (seen.has(key)) return invalid()
+    seen.add(key)
+  }
+  return extras.length ? extras : undefined
+}
+function parseHuyaRooms(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined
+  const rooms = list(value, RELAY_MAX_HUYA_ROOMS).map(item => {
+    const room = text(item, 64)
+    if (!HUYA_ROOM.test(room)) return invalid()
+    return room
+  })
+  if (new Set(rooms.map(room => room.toLowerCase())).size !== rooms.length) return invalid()
+  return rooms.length ? rooms : undefined
+}
+function sanitizeHuyaRooms(value: readonly string[] | undefined): string[] | undefined {
+  if (!Array.isArray(value) || !value.length) return undefined
+  const rooms: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string' || !HUYA_ROOM.test(item)) continue
+    const key = item.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    rooms.push(item)
+    if (rooms.length >= RELAY_MAX_HUYA_ROOMS) break
+  }
+  return rooms.length ? rooms : undefined
+}
 function parseTeam(value: unknown): RelayTeam {
   const team = record(value)
   return { name: text(team.name), short: nullableText(team.short), logo: parseLogo(team.logo) }
@@ -113,16 +171,42 @@ function parseMatch(value: unknown): RelayMatch {
   const score = match.score === null ? null : list(match.score, 2, 2)
   const url = text(tournament.url, RELAY_MAX_URL_LENGTH)
   if (normalizeTournamentPath(url) === null) return invalid()
+  const tier = enumeration(tournament.tier, [1, 2, 3, 4, -1, null] as const)
+  if (tournament.major !== undefined && (typeof tournament.major !== 'boolean' || (tournament.major && tier !== 1))) return invalid()
+  const huyaRooms = parseHuyaRooms(tournament.huyaRooms)
+  const streams = list(match.streams, RELAY_MAX_STREAMS).map(parseStream)
+  const extraStreams = parseExtraStreams(match.extraStreams)
+  if (extraStreams && streams.length + extraStreams.length > RELAY_MAX_STREAMS) return invalid()
   return {
     id: text(match.id, RELAY_MAX_ID_LENGTH), startsAt: integer(match.startsAt, MAX_DATE),
     state: enumeration(match.state, ['live', 'upcoming', 'finished'] as const),
     teams: [parseTeam(teams[0]), parseTeam(teams[1])],
     score: score === null ? null : [integer(score[0], RELAY_MAX_SCORE), integer(score[1], RELAY_MAX_SCORE)],
     bestOf: match.bestOf === null ? null : integer(match.bestOf, RELAY_MAX_BEST_OF, 1),
-    tournament: { name: text(tournament.name), stage: nullableText(tournament.stage),
-      tier: enumeration(tournament.tier, [1, 2, 3, 4, -1, null] as const), url, logo: parseLogo(tournament.logo) },
-    streams: list(match.streams, RELAY_MAX_STREAMS).map(parseStream),
+    tournament: {
+      name: text(tournament.name), stage: nullableText(tournament.stage), tier,
+      ...(tournament.major ? { major: true } : {}),
+      ...(huyaRooms ? { huyaRooms } : {}),
+      url, logo: parseLogo(tournament.logo),
+    },
+    streams,
+    ...(extraStreams ? { extraStreams } : {}),
   }
+}
+
+/**
+ * Keep the serialized v1 schedule within shipped clients' 4 MB uncompressed read cap by shedding
+ * additive optional fields first if a huge schedule ever approaches the boundary.
+ */
+export function fitRelayWireBudget(schedule: RelaySchedule, maxBytes = RELAY_MAX_WIRE_BYTES): RelaySchedule {
+  if (Buffer.byteLength(JSON.stringify(schedule)) <= maxBytes) return schedule
+  const trimmed = structuredClone(schedule)
+  for (const match of trimmed.matches) delete match.tournament.huyaRooms
+  if (Buffer.byteLength(JSON.stringify(trimmed)) <= maxBytes) return trimmed
+  for (const match of trimmed.matches) delete match.extraStreams
+  if (Buffer.byteLength(JSON.stringify(trimmed)) <= maxBytes) return trimmed
+  for (const match of trimmed.matches) delete match.tournament.major
+  return trimmed
 }
 
 export function toRelaySchedule(schedule: Cs2Schedule, generatedAt: number, limitedUntil: number | null): {
@@ -137,12 +221,19 @@ export function toRelaySchedule(schedule: Cs2Schedule, generatedAt: number, limi
   for (const match of schedule.matches) {
     if (relay.matches.length >= RELAY_MAX_MATCHES) { skipped.matches++; continue }
     let result: RelayMatch
+    const major = match.tournament.tier === 1 && match.tournament.major === true ? true : undefined
+    const huyaRooms = sanitizeHuyaRooms(match.tournament.huyaRooms)
     try {
       result = parseMatch({
         id: match.id, startsAt: match.startsAt, state: match.state, score: match.score, bestOf: match.bestOf,
         teams: match.teams.map(team => ({ name: team.name, short: team.short, logo: localLogo(team.logo) })),
-        tournament: { name: match.tournament.name, stage: match.tournament.stage, tier: match.tournament.tier,
-          url: match.tournament.url, logo: localLogo(match.tournament.logo) }, streams: [],
+        tournament: {
+          name: match.tournament.name, stage: match.tournament.stage, tier: match.tournament.tier,
+          ...(major ? { major: true } : {}),
+          ...(huyaRooms ? { huyaRooms } : {}),
+          url: match.tournament.url, logo: localLogo(match.tournament.logo),
+        },
+        streams: [],
       })
     } catch {
       skipped.matches++
@@ -150,7 +241,10 @@ export function toRelaySchedule(schedule: Cs2Schedule, generatedAt: number, limi
     }
     if (ids.has(result.id)) { skipped.matches++; continue }
     ids.add(result.id)
+    // Preserve legacy youtube/twitch streams and their quota first; additive Huya streams take remaining room.
+    const extraCandidates: Cs2Stream[] = []
     for (const stream of match.streams) {
+      if (stream.platform === 'huya') { extraCandidates.push(stream); continue }
       if (result.streams.length >= RELAY_MAX_STREAMS) { skipped.streams++; continue }
       try {
         result.streams.push(parseStream({ platform: stream.platform, entry: stream.entry, channel: wireChannel(stream),
@@ -163,9 +257,27 @@ export function toRelaySchedule(schedule: Cs2Schedule, generatedAt: number, limi
         } catch {}
       }
     }
+    const seenExtra = new Set<string>()
+    for (const stream of extraCandidates) {
+      const totalStreams = result.streams.length + (result.extraStreams?.length ?? 0)
+      if (totalStreams >= RELAY_MAX_STREAMS || (result.extraStreams?.length ?? 0) >= RELAY_MAX_HUYA_ROOMS) {
+        skipped.streams++
+        continue
+      }
+      try {
+        const extra = parseExtraStream({ platform: stream.platform, entry: stream.entry, channel: stream.channel,
+          videoId: stream.videoId, missing: stream.missing })
+        const key = `${extra.platform}:${extra.channel.toLowerCase()}`
+        if (seenExtra.has(key)) { skipped.streams++; continue }
+        seenExtra.add(key)
+        ;(result.extraStreams ??= []).push(extra)
+      } catch {
+        skipped.streams++
+      }
+    }
     relay.matches.push(result)
   }
-  return { schedule: relay, skipped }
+  return { schedule: fitRelayWireBudget(relay), skipped }
 }
 
 export function parseRelaySchedule(input: unknown): RelaySchedule {
@@ -188,9 +300,17 @@ export function fromRelaySchedule(wire: RelaySchedule, logoUrl: (logo: RelayLogo
     matches: schedule.matches.map(match => ({
       id: match.id, startsAt: match.startsAt, state: match.state, score: match.score, bestOf: match.bestOf,
       teams: match.teams.map(team => ({ name: team.name, short: team.short, logo: localUrl(team.logo) })) as [Cs2Team, Cs2Team],
-      tournament: { ...match.tournament, logo: localUrl(match.tournament.logo) },
-      streams: match.streams.map(stream => ({ ...stream, url: streamUrl(stream),
-        channel: stream.platform === 'youtube' && stream.channel ? youtubeChannel(stream.channel)?.name ?? null : stream.channel })),
+      tournament: {
+        name: match.tournament.name, stage: match.tournament.stage, tier: match.tournament.tier,
+        ...(match.tournament.major ? { major: true } : {}),
+        ...(match.tournament.huyaRooms?.length ? { huyaRooms: [...match.tournament.huyaRooms] } : {}),
+        url: match.tournament.url, logo: localUrl(match.tournament.logo),
+      },
+      streams: [
+        ...match.streams.map(stream => ({ ...stream, url: streamUrl(stream),
+          channel: stream.platform === 'youtube' && stream.channel ? youtubeChannel(stream.channel)?.name ?? null : stream.channel })),
+        ...(match.extraStreams ?? []).map(stream => ({ ...stream, url: `https://www.huya.com/${stream.channel}` })),
+      ],
     })),
   }
 }
