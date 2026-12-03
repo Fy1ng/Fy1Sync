@@ -198,7 +198,7 @@ export function ScheduleSheet({ onClose, onWatch }: {
           {group.live.length > 0 && <span className="sched-live-dot" aria-label={`${group.live.length} 场进行中`} />}
           {tier && (major
             ? <MajorBadge label={tier} ariaLabel="Major 赛事" />
-            : <span className="sched-tier" data-tier={group.tier} aria-label={`${tier} 级赛事`}>{tier}</span>)}
+            : <TierBadge tier={group.tier} label={tier} ariaLabel={group.tier === -1 ? '其他赛事' : `${tier} 级赛事`} />)}
         </span>
       ) : undefined,
     }
@@ -318,7 +318,7 @@ function EventPane({ group, titles, now, onWatch }: {
         <span className="sched-event-name">{group.name}</span>
         {tier && (major
           ? <MajorBadge label="Valve Major" />
-          : <span className="sched-tier" data-tier={group.tier}>{`${tier} 级`}</span>)}
+          : <TierBadge tier={group.tier} label={group.tier === -1 ? tier : `${tier} 级`} />)}
       </h3>
       {sections.map((section) => group[section.id].length > 0 && (
         <section key={section.id} className="sched-section" aria-label={section.label}>
@@ -408,6 +408,18 @@ function MatchRow({ match, group, titles, now, onWatch }: {
           })}
       </div>
     </li>
+  )
+}
+
+function TierBadge({ tier, label, ariaLabel }: {
+  tier: EventGroup['tier']
+  label: string
+  ariaLabel?: string
+}): React.ReactNode {
+  return (
+    <span className="sched-tier" data-tier={tier} aria-label={ariaLabel}>
+      <span className="sched-tier-text">{label}</span>
+    </span>
   )
 }
 

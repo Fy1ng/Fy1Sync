@@ -22,50 +22,26 @@
 }
 
 .studio .sched .side-tabs {
-  grid-template-columns: 236px minmax(0, 1fr);
+  grid-template-columns: 268px minmax(0, 1fr);
+}
+
+.studio .sched .side-nav {
+  padding-inline: 8px;
 }
 
 .studio .sched .side-nav [role='tab'] {
   min-height: 40px;
-  padding-block: 6px;
-  line-height: 1.35;
+  padding: 6px 9px;
+  gap: 8px;
+  line-height: 1.32;
 }
 
-/* Event names are long and distinguish themselves at the end (2026, Season 13); wrap to two lines. */
+/* Event names are long and distinguish themselves at the end (2026, Season 13); wrap cleanly without cutting off. */
 .studio .sched .side-nav .side-tab-label {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
-}
-
-/* Give Major events a two-row sidebar layout so the full tournament name never gets squeezed by the plate. */
-.studio .sched .side-nav [role='tab']:has(.sched-tier[data-tier='major']) {
-  display: grid;
-  grid-template-columns: 28px minmax(0, 1fr);
-  grid-template-rows: auto auto;
-  align-items: center;
-  column-gap: 9px;
-  row-gap: 5px;
-  padding-block: 8px;
-}
-
-.studio .sched .side-nav [role='tab']:has(.sched-tier[data-tier='major']) .sched-icon {
-  grid-column: 1;
-  grid-row: 1 / span 2;
-  align-self: center;
-}
-
-.studio .sched .side-nav [role='tab']:has(.sched-tier[data-tier='major']) .side-tab-label {
-  grid-column: 2;
-  grid-row: 1;
   -webkit-line-clamp: 3;
-}
-
-.studio .sched .side-nav [role='tab']:has(.sched-tier[data-tier='major']) .sched-badges {
-  grid-column: 2;
-  grid-row: 2;
-  justify-self: start;
+  overflow: hidden;
 }
 
 /*
@@ -376,7 +352,7 @@
 
 @media (max-width: 1100px) {
   .studio .sched .side-tabs {
-    grid-template-columns: 204px minmax(0, 1fr);
+    grid-template-columns: 224px minmax(0, 1fr);
   }
 
   .studio .match {
@@ -388,49 +364,52 @@
   }
 }
 
-/* Tier: Major gold-accented, S filled, A outlined, the rest quiet. */
+/* Unified broadcast slanted-plate tier hierarchy: Major (gold) -> S (platinum) -> A (titanium) -> B (jade) -> C (graphite) -> Misc. */
 .studio .sched-badges {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
 
 .studio .sched-tier {
-  display: inline-grid;
-  place-items: center;
-  min-width: 20px;
-  height: 18px;
-  padding: 0 5px;
-  font-family: var(--mono);
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--ash);
-  border-radius: 4px;
-  box-shadow: inset 0 0 0 1px var(--line-2);
-}
-
-.studio .sched-tier[data-tier='major'] {
   position: relative;
   display: inline-flex;
   align-items: center;
-  min-width: 0;
+  justify-content: center;
+  min-width: 22px;
   height: 19px;
-  padding: 0;
+  padding: 0 6px;
   margin-inline: 2px;
   font-family: var(--mono);
   font-size: 11px;
   font-weight: 800;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.04em;
   line-height: 1;
-  text-transform: uppercase;
+  color: var(--ash);
   border-radius: 3px;
-  border: 1px solid rgb(240 186 78 / 62%);
+  border: 1px solid rgb(255 255 255 / 14%);
+  background: linear-gradient(180deg, rgb(255 255 255 / 5%) 0%, rgb(255 255 255 / 2%) 100%);
+  transform: skewX(-10deg);
+  white-space: nowrap;
+  flex: none;
+}
+
+.studio .sched-tier-text {
+  display: inline-block;
+  transform: skewX(10deg);
+}
+
+.studio .sched-tier[data-tier='major'] {
+  min-width: 0;
+  padding: 0;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border-color: rgb(240 186 78 / 65%);
   background: linear-gradient(180deg, #241d11 0%, #15120d 100%);
   box-shadow:
-    inset 0 1px 0 rgb(255 232 166 / 22%),
-    0 0 10px rgb(240 176 63 / 15%);
-  transform: skewX(-10deg);
+    inset 0 1px 0 rgb(255 232 166 / 24%),
+    0 0 10px rgb(240 176 63 / 16%);
   overflow: hidden;
   isolation: isolate;
 }
@@ -457,20 +436,20 @@
   display: inline-grid;
   place-items: center;
   align-self: stretch;
-  padding: 0 5px;
+  padding: 0 4px;
   background: linear-gradient(160deg, #fde49e 0%, #df9d28 100%);
   color: #161004;
 }
 
 .studio .sched-major-emblem svg {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   transform: skewX(10deg);
 }
 
 .studio .sched-major-label {
   display: inline-block;
-  padding: 0 6px;
+  padding: 0 5px;
   color: #f8db8c;
   text-shadow: 0 1px 2px rgb(0 0 0 / 70%);
   transform: skewX(10deg);
@@ -495,15 +474,52 @@
   }
 }
 
+/* S-tier: burnished metallic platinum plate. */
 .studio .sched-tier[data-tier='1'] {
-  color: var(--ink);
-  background: var(--chalk);
-  box-shadow: none;
+  color: #111114;
+  border-color: rgb(255 255 255 / 70%);
+  background: linear-gradient(155deg, #ffffff 0%, #e7e4de 56%, #c6c2b9 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 85%),
+    inset 0 -1px 0 rgb(0 0 0 / 24%),
+    0 0 8px rgb(243 240 234 / 16%);
+  text-shadow: 0 1px 0 rgb(255 255 255 / 45%);
 }
 
+/* A-tier: deep titanium-cyan plate with crisp left accent edge. */
 .studio .sched-tier[data-tier='2'] {
-  color: var(--chalk);
-  box-shadow: inset 0 0 0 1px var(--chalk);
+  color: #9be0ff;
+  border-color: rgb(110 198 242 / 54%);
+  background: linear-gradient(180deg, #162632 0%, #0f1922 100%);
+  box-shadow:
+    inset 2px 0 0 #6fd0fa,
+    inset 0 1px 0 rgb(186 234 255 / 18%),
+    0 0 8px rgb(102 204 248 / 12%);
+}
+
+/* B-tier: restrained studio-jade plate echoing the app's lock emerald. */
+.studio .sched-tier[data-tier='3'] {
+  color: #84dbb5;
+  border-color: rgb(111 211 168 / 42%);
+  background: linear-gradient(180deg, #13221c 0%, #0e1814 100%);
+  box-shadow:
+    inset 2px 0 0 rgb(111 211 168 / 80%),
+    inset 0 1px 0 rgb(186 245 220 / 12%);
+}
+
+/* C-tier: quiet brushed-graphite plate. */
+.studio .sched-tier[data-tier='4'] {
+  color: #a7a59f;
+  border-color: rgb(255 255 255 / 18%);
+  background: linear-gradient(180deg, #222227 0%, #19191d 100%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+}
+
+/* Misc (-1): low-emphasis ghost plate. */
+.studio .sched-tier[data-tier='-1'] {
+  color: #82807a;
+  border-color: rgb(255 255 255 / 12%);
+  background: transparent;
 }
 
 .studio .sched-event {
@@ -519,14 +535,17 @@
 
 .studio .sched-event .sched-tier {
   font-family: var(--cjk);
-  height: 22px;
+  height: 24px;
+  padding: 0 9px;
   font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
 }
 
 .studio .sched-event .sched-tier[data-tier='major'] {
   font-family: var(--mono);
-  height: 24px;
-  font-size: 12px;
+  padding: 0;
+  font-weight: 800;
   letter-spacing: 0.1em;
 }
 
