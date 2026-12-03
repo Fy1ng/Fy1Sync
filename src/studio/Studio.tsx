@@ -49,6 +49,7 @@ import { PeerSyncControl } from './peerSync'
 import { useComposer } from './composer'
 import { Toasts } from './Toasts'
 import { QualityMenu } from './QualityMenu'
+import { PlaybackStatsHud, PlaybackStatsToggle } from './PlaybackStatsHud'
 import { DanmakuSwitch, PlayButton, Timeline, Volumes } from './transport'
 import './studio.css'
 import { remember, remembered } from '../app/remembered'
@@ -155,6 +156,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     setPreviewHidden(false)
   }, [])
   const [addingStream, setAddingStream] = useState(false)
+  const [statsHudOpen, setStatsHudOpen] = useState(false)
   // 赛程 opens over 添加直播间 or the player and closes back to whichever is behind it.
   const [scheduleFrom, setScheduleFrom] = useState<'intake' | 'source' | null>(null)
   const scheduleOpen = scheduleFrom !== null
@@ -390,6 +392,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
                 aria-label="同屏观看其他直播间" title="同屏观看其他直播间">
                 <Icon name="plus" />
               </button>
+              <PlaybackStatsToggle open={statsHudOpen} onToggle={() => setStatsHudOpen((open) => !open)} />
             </div>
             {/* With the chat open, 设置 lives in its header; without it, here. */}
             {!chatOpen && (
@@ -450,6 +453,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
             }}
           </ExtraStreams>
 
+          <PlaybackStatsHud open={statsHudOpen} onOpenChange={setStatsHudOpen} />
           <Toasts />
           {fullscreen.error && <p className="toast is-error floating-error" role="alert"><ErrorText error={fullscreen.errorDetail ?? fullscreen.error} message={fullscreen.error} /></p>}
 
