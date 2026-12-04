@@ -87,12 +87,12 @@ export class ApplicationLifecycle {
 }
 
 export type ProcessExitIntent =
-  | { kind: 'relaunch'; reason: 'frontend-update' | 'frontend-rollback' | 'hardware-acceleration-recovery' }
+  | { kind: 'relaunch'; reason: 'hardware-acceleration-recovery' }
   | { kind: 'installer'; userDataDir: string; file: string }
 
 /**
- * Process-level arbiter ensuring update installs, frontend restarts, and hardware
- * acceleration recovery restarts cannot overlap or leave orphaned relaunch flags.
+ * Process-level arbiter ensuring update installs and hardware acceleration
+ * recovery restarts cannot overlap or leave orphaned relaunch flags.
  */
 export class ProcessExitCoordinator {
   private reserved = false

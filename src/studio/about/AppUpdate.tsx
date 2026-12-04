@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient, type ApiResult } from '../../app/apiClient'
-import type { OnlineUpdateItemState, OnlineUpdateKind, OnlineUpdateSourceId, OnlineUpdateState } from '../../../electron/onlineUpdateContracts'
+import type { OnlineUpdateItemState, OnlineUpdateSourceId, OnlineUpdateState } from '../../../electron/onlineUpdateContracts'
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
 import { displayError } from '../../core/errorDetails'
 import { Icon, Sheet } from '../kit'
@@ -10,7 +10,7 @@ const SOURCE: Record<OnlineUpdateSourceId, string> = { github: 'GitHub', gitcode
 const RELEASE_PAGE: Record<OnlineUpdateSourceId, string> = {
   github: 'https://github.com/Fy1ng/Fy1Sync/releases', gitcode: 'https://gitcode.com/Fy1ng/Fy1Sync/releases',
 }
-type Operation = 'source' | 'check' | 'download-frontend' | 'download-application' | 'apply' | 'rollback' | 'read'
+type Operation = 'source' | 'check' | 'download-application' | 'apply' | 'read'
 type UpdateResult = ApiResult<OnlineUpdateState | { accepted: boolean }>
 
 function formatTime(ms: number): string {
@@ -45,15 +45,10 @@ export function StartupUpdatePrompt(): React.ReactNode {
 }
 
 function isDownloading(state: OnlineUpdateState | null): boolean {
-  return state?.frontend.phase === 'downloading' || state?.application.phase === 'downloading'
+  return state?.application.phase === 'downloading'
 }
-function updateKind(state: OnlineUpdateState): OnlineUpdateKind | null {
-  for (const phase of [['downloading'], ['available', 'ready'], ['error']]) {
-    for (const kind of ['application', 'frontend'] as const) {
-      if (state[kind].version !== null && phase.includes(state[kind].phase)) return kind
-    }
-  }
-  return null
+function hasActionableApplication(state: OnlineUpdateState): boolean {
+  return state.application.version !== null && ['downloading', 'available', 'ready', 'error'].includes(state.application.phase)
 }
 
 export function AppUpdateSettings(): React.ReactNode {
@@ -95,7 +90,7 @@ export function AppUpdateSettings(): React.ReactNode {
     const owner = lifetime.current
     if (!owner || pending.current || cancelPending.current) return
     if (operation !== 'read' && (!state || state.phase === 'checking' || isDownloading(state))) return
-    if (state?.phase === 'unconfigured' && (operation === 'source' || operation === 'check' || operation.startsWith('download-'))) return
+    if (state?.phase === 'unconfigured' && (operation === 'source' || operation === 'check' || operation === 'download-application')) return
     const token = {}
     pending.current = token
     const submittedRevision = ++revision.current
@@ -128,8 +123,7 @@ export function AppUpdateSettings(): React.ReactNode {
 
   const cancel = async (): Promise<void> => {
     const owner = lifetime.current
-    if (!owner || cancelPending.current || (!isDownloading(state) && busy !== 'download-frontend' && busy !== 'download-application')) return
-    const target = busy === 'download-frontend' || state?.frontend.phase === 'downloading' ? 'frontend' : 'application'
+    if (!owner || cancelPending.current || (!isDownloading(state) && busy !== 'download-application')) return
     const token = {}
     cancelPending.current = token
     const submittedRevision = ++revision.current
@@ -140,7 +134,7 @@ export function AppUpdateSettings(): React.ReactNode {
       if (lifetime.current !== owner || cancelPending.current !== token) return
       if (result.ok) {
         if (submittedRevision === revision.current) setState(result.value)
-        if (result.value.phase === 'idle' && result.value[target].phase === 'available') setNotice('已取消下载')
+        if (result.value.phase === 'idle' && result.value.application.phase === 'available') setNotice('已取消下载')
       } else { setError(result); await reread(owner) }
     } catch (caught) {
       if (lifetime.current === owner && cancelPending.current === token) {
@@ -159,29 +153,28 @@ export function AppUpdateSettings(): React.ReactNode {
     if ((source !== 'github' && source !== 'gitcode') || !state?.availableSources.includes(source) || source === state.source) return
     void perform('source', () => apiClient.feature('setOnlineUpdateSource', { source }))
   }
-  const downloading = isDownloading(state) || busy === 'download-frontend' || busy === 'download-application'
+  const downloading = isDownloading(state) || busy === 'download-application'
   const checking = busy === 'check' || state?.phase === 'checking'
   const disabled = !state || busy !== null || cancelling || checking || downloading
   const networkDisabled = disabled || state?.phase === 'unconfigured'
-  const kind = state ? busy === 'download-frontend' ? 'frontend' : busy === 'download-application' ? 'application' : updateKind(state) : null
-  const item = state && kind ? state[kind] : null
+  const actionable = state ? busy === 'download-application' || hasActionableApplication(state) : false
+  const item = state && actionable ? state.application : null
   const total = item?.totalBytes != null && item.totalBytes > 0 ? item.totalBytes : null
   const status = busy === 'source' ? '正在保存来源…' : checking ? '正在检查更新…'
     : state?.phase === 'unconfigured' ? '此版本不支持在线更新' : state?.phase === 'error' ? state.message || '更新未完成'
       : downloading ? '正在下载并校验更新' : item?.phase === 'ready' ? '已下载并校验'
-        : kind ? '有可用更新' : state?.frontend.phase === 'trial' ? '正在检查新界面'
-          : state?.frontend.phase === 'rolled-back' ? state.frontend.message || '已回退到可用界面'
-            : state && (state.frontend.phase === 'error' || state.application.phase === 'error') ? '更新未完成'
-              : state && (state.frontend.phase === 'incompatible' || state.application.phase === 'incompatible') ? '在线更新不适用于当前应用'
-                : state ? state.checkedAt === null ? '尚未检查更新' : '已是最新版本' : '正在读取更新状态…'
-  const consequence = kind === 'application'
-    ? item?.phase === 'ready' ? '将结束播放、退出应用并打开安装向导' : '下载后需退出应用并打开安装向导'
-    : item?.phase === 'ready' ? '将结束播放并重启应用，启用新界面' : '下载后下次启动生效，也可立即重启应用'
-  const incompatible = state && (state.application.phase === 'incompatible' ? state.application
-    : !kind && state.frontend.phase === 'incompatible' ? state.frontend : null)
-  const channelError = Boolean(
-    !checking && !downloading && (state?.frontend.phase === 'error' || state?.application.phase === 'error'),
-  )
+        : actionable ? '有可用更新'
+          : state?.application.phase === 'error' ? '更新未完成'
+            : state?.application.phase === 'incompatible' ? '在线更新不适用于当前应用'
+              : state ? state.checkedAt === null ? '尚未检查更新' : '已是最新版本' : '正在读取更新状态…'
+  const consequence = item?.phase === 'ready'
+    ? '将结束播放、退出应用并打开安装向导'
+    : '下载后需退出应用并打开安装向导'
+  const incompatible = state?.application.phase === 'incompatible' ? state.application : null
+  const failedApplication = state?.application.phase === 'error'
+    ? state.application as OnlineUpdateItemState & { errorDetail?: unknown }
+    : null
+  const channelError = Boolean(!checking && !downloading && failedApplication)
 
   return (
     <>
@@ -207,11 +200,11 @@ export function AppUpdateSettings(): React.ReactNode {
           <button type="button" className="btn-quiet small" disabled={networkDisabled}
             onClick={() => void perform('check', () => apiClient.feature('checkOnlineUpdate', undefined))}>{checking ? '正在检查…' : '检查更新'}</button>
         </div>
-        {kind && item && <div className="about-update-action">
+        {actionable && item && <div className="about-update-action">
           <button type="button" className="btn-solid small" disabled={disabled}
             onClick={() => void (item.phase === 'ready'
-              ? perform('apply', () => apiClient.feature('applyOnlineUpdate', { kind }))
-              : perform(`download-${kind}`, () => apiClient.feature('downloadOnlineUpdate', { kind })))}>更新到 {item.version}</button>
+              ? perform('apply', () => apiClient.feature('applyOnlineUpdate', { kind: 'application' }))
+              : perform('download-application', () => apiClient.feature('downloadOnlineUpdate', { kind: 'application' })))}>更新到 {item.version}</button>
           <p className="muted">{consequence}</p>
         </div>}
         {downloading && <div className="about-update-progress">
@@ -221,17 +214,12 @@ export function AppUpdateSettings(): React.ReactNode {
           <button type="button" className="btn-quiet small" disabled={cancelling}
             onClick={() => void cancel()}>{cancelling ? '正在取消…' : '取消下载'}</button>
         </div>}
-        {state && (['frontend', 'application'] as const).map(failedKind => {
-          const failed = state[failedKind] as OnlineUpdateItemState & { errorDetail?: unknown }
-          if (failed.phase !== 'error') return null
-          const summary = `${failedKind === 'frontend' ? '界面更新' : '完整应用更新'}失败：${failed.message || '请重试'}`
-          return <p key={failedKind} className="form-error" role="alert">
-            <ErrorText error={failed.errorDetail ?? { message: summary }} message={summary} />
+        {failedApplication && (() => {
+          const summary = `完整应用更新失败：${failedApplication.message || '请重试'}`
+          return <p className="form-error" role="alert">
+            <ErrorText error={failedApplication.errorDetail ?? { message: summary }} message={summary} />
           </p>
-        })}
-        {kind && state && (state.frontend.phase === 'trial' || state.frontend.phase === 'rolled-back') && <p className="about-status" role="status">
-          {state.frontend.phase === 'trial' ? '正在检查新界面' : state.frontend.message || '已回退到可用界面'}
-        </p>}
+        })()}
         {(state?.phase === 'unconfigured' || (!checking && state?.phase === 'error') || channelError || incompatible) && <p className="muted">
           {incompatible && <>{incompatible.message || '此更新不适用于当前应用'} </>}
           <a href={RELEASE_PAGE[state?.source ?? 'github']} target="_blank" rel="noreferrer">从发布页下载完整应用</a>
@@ -241,11 +229,6 @@ export function AppUpdateSettings(): React.ReactNode {
           <pre>{item.notes}</pre>
         </details>}
       </section>
-      {state?.canRollbackFrontend && <div className="row-split">
-        <p className="muted">回退会重启应用，本机数据保留</p>
-        <button type="button" className="btn-quiet small" disabled={disabled}
-          onClick={() => void perform('rollback', () => apiClient.feature('rollbackFrontendUpdate', undefined))}>回退界面</button>
-      </div>}
       {notice && <p className="muted" role="status">{notice}</p>}
       {error && <div className="about-update-error">
         <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>

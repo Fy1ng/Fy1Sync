@@ -21,7 +21,7 @@ export interface RunningApplication {
 
 /** Launch the built application with a disposable profile and data directory. */
 export async function launchApplication(label: string, options: { softwareVideo?: boolean; liveNetwork?: boolean
-  onlineUpdates?: { source: OnlineUpdateSource; responses: Record<string, string> }
+  onlineUpdates?: { source: OnlineUpdateSource; responses: Record<string, string>; autoCheck?: boolean }
   seedUserData?: (userDataDir: string) => Promise<void> | void
 } = {}): Promise<RunningApplication> {
   const dataDir = path.join(testDataRoot, randomUUID().slice(0, 12))
@@ -42,7 +42,12 @@ export async function launchApplication(label: string, options: { softwareVideo?
   })
   const setOnlineUpdateResponses = async (responses: Record<string, string>, fail = false) => {
     if (!options.onlineUpdates || env.STREAM_SYNC_OFFLINE_E2E !== '1') throw new Error('Online update fixture requires an offline test profile')
-    const content = JSON.stringify({ source: options.onlineUpdates.source, responses, fail })
+    const content = JSON.stringify({
+      source: options.onlineUpdates.source,
+      responses,
+      fail,
+      ...(options.onlineUpdates.autoCheck ? { autoCheck: true } : {}),
+    })
     if (Buffer.byteLength(content) > 96 * 1_048_576) throw new Error('Online update fixture exceeds the offline transport limit')
     await mkdir(env.STREAM_SYNC_DATA_DIR!, { recursive: true })
     const fixture = path.join(env.STREAM_SYNC_DATA_DIR!, 'online-update-fixture.json')

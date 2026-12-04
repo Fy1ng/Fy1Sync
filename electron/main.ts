@@ -88,9 +88,8 @@ import type { PlatformId } from '../src/core/types'
 import { teamLogoResponse } from './teamLogoRoute'
 import { parseAppUpdateSource, type AppUpdateSource } from './appUpdateService'
 import { FeatureApi } from '../server/featureApi'
-import { FrontendUpdates } from './frontendUpdates'
 import { parseOnlineUpdateSource } from './onlineUpdateManifest'
-import { OnlineUpdateService } from './onlineUpdateService'
+import { cleanupLegacyFrontendUpdates, OnlineUpdateService } from './onlineUpdateService'
 import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
 import { PeerSyncService } from './peerSyncService'
 import { launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
@@ -105,7 +104,6 @@ import {
   purgeTransientChromiumCaches,
 } from './startupGuard'
 import onlineUpdateSource from '../packaging/online-update-source.json'
-import frontendBuild from '../packaging/frontend-build.json'
 import appPackage from '../package.json'
 
 const networkRuntimePath = app.isPackaged
@@ -141,6 +139,7 @@ const primaryInstance = app.requestSingleInstanceLock()
 if (!primaryInstance) app.quit()
 const noopCrashLogger: CrashLogger = { logDir: '', logFilePath: '', info() {}, warn() {}, error() {} }
 const crashLogger: CrashLogger = primaryInstance ? createCrashLogger(app.getPath('userData')) : noopCrashLogger
+const legacyFrontendCleanupAbort = new AbortController()
 if (primaryInstance) {
   // Migrate legacy `<userData>/cookies/` before Chromium initializes its network sandbox so
   // Windows NTFS never collides with Chromium's case-insensitive `Cookies` database file.
@@ -152,6 +151,14 @@ if (primaryInstance) {
       removedLegacyDir: migration.removedLegacyDir,
     })
   }
+  const legacyCleanupTimer = setTimeout(() => {
+    void cleanupLegacyFrontendUpdates(app.getPath('userData'), { signal: legacyFrontendCleanupAbort.signal }).then(cleaned => {
+      if (cleaned.removedFiles || cleaned.removedDirs || cleaned.skipped || cleaned.budgetExceeded || cleaned.anchorFailed) {
+        crashLogger.info('legacy-frontend-updates-cleaned', { ...cleaned })
+      }
+    }).catch(() => { /* Best-effort cleanup never affects startup. */ })
+  }, 0)
+  legacyCleanupTimer.unref?.()
 }
 // Capture CLI software-video override before StartupGuard safe mode appends its own switch.
 const forcedSoftwareVideoDecode = app.commandLine.hasSwitch('disable-accelerated-video-decode')
@@ -328,8 +335,7 @@ if (shouldBoot) {
 }
 
 async function start(): Promise<void> {
-  const bundledClientDir = resolve(__dirname, '../client')
-  let clientDir = bundledClientDir
+  const clientDir = resolve(__dirname, '../client')
   const config = resolveConfig(process.env, resolve(__dirname, '../..'))
   // All routes retain domain, protocol and port validation.
   const proxy = { ...config.proxy, allowNonStandardPorts: false }
@@ -980,6 +986,7 @@ async function start(): Promise<void> {
   })
   let trustedOnlineUpdateSource: ReturnType<typeof parseOnlineUpdateSource> = null
   let onlineUpdateFixture: string | undefined
+  let onlineUpdateAutoCheck = false
   try {
     trustedOnlineUpdateSource = parseOnlineUpdateSource(e2e ? null : onlineUpdateSource)
     if (!app.isPackaged && offlineE2e) {
@@ -990,16 +997,15 @@ async function start(): Promise<void> {
       })
       if (text) {
         if (text.length > 96 * 1_048_576) throw new Error('Large online update fixture')
-        trustedOnlineUpdateSource = parseOnlineUpdateSource(JSON.parse(text).source)
+        const parsed = JSON.parse(text) as { source?: unknown; autoCheck?: unknown }
+        trustedOnlineUpdateSource = parseOnlineUpdateSource(parsed.source)
         onlineUpdateFixture = fixture
+        onlineUpdateAutoCheck = parsed.autoCheck === true
       }
     }
-  } catch { console.error('签名在线更新来源无效, 将保留安装包内置界面.'); trustedOnlineUpdateSource = null }
-  const frontendUpdates = new FrontendUpdates({ userDataDir, bundledClientDir, source: trustedOnlineUpdateSource,
-    currentAppVersion: appPackage.version, bridgeVersion: frontendBuild.bridgeVersion, bundledRevision: frontendBuild.revision })
-  clientDir = frontendUpdates.beginBoot()
-  const onlineUpdates = new OnlineUpdateService({ userDataDir, source: trustedOnlineUpdateSource, frontend: frontendUpdates,
-    currentAppVersion: appPackage.version, bridgeVersion: frontendBuild.bridgeVersion,
+  } catch { console.error('签名在线更新来源无效, 将停用在线更新.'); trustedOnlineUpdateSource = null }
+  const onlineUpdates = new OnlineUpdateService({ userDataDir, source: trustedOnlineUpdateSource,
+    currentAppVersion: appPackage.version,
     installSupported: supportsApplicationInstall({ packaged: app.isPackaged, platform: process.platform, arch: process.arch, executable: process.execPath }),
     ...(onlineUpdateFixture ? { resolve: async () => ['93.184.216.34'], request: (async input => {
       const text = await readFile(onlineUpdateFixture!, 'utf8')
@@ -1033,7 +1039,6 @@ async function start(): Promise<void> {
     if (!isValidAppWindow(owner)) return
     owner.webContents.send('stream-syncer:features', { topic: 'startup-update', data: state })
   }
-  let frontendBootTimer: ReturnType<typeof setTimeout> | undefined
   const confirmUpdate = async (title: string, detail: string) => {
     const owner = resolveOwnerWindow(senderContext.getStore())
     if (!owner || owner.isDestroyed()) return false
@@ -1043,43 +1048,17 @@ async function start(): Promise<void> {
   }
   features.register(createOnlineUpdateHandlers({ service: onlineUpdates,
     isPrimary: id => workspace.isPrimarySender(id),
-    apply: async kind => {
+    apply: async () => {
       if (!exitCoordinator.reserve()) return false
       let committed = false
       try {
-        if (kind === 'frontend') {
-          if (!await confirmUpdate('应用界面更新并重启', '将结束播放并重启。新界面启动失败时会自动回退，本机数据保留。')) return false
-          if (onlineUpdates.state().frontend.phase !== 'ready') return false
-          committed = exitCoordinator.commit({ kind: 'relaunch', reason: 'frontend-update' }, () => app.quit())
-        } else {
-          if (!await confirmUpdate('安装完整应用更新', '将结束播放、退出应用并打开安装向导。是否继续？')) return false
-          const file = await onlineUpdates.installerPath()
-          committed = exitCoordinator.commit({ kind: 'installer', userDataDir, file }, () => app.quit())
-        }
+        if (!await confirmUpdate('安装完整应用更新', '将结束播放、退出应用并打开安装向导。是否继续？')) return false
+        const file = await onlineUpdates.installerPath()
+        committed = exitCoordinator.commit({ kind: 'installer', userDataDir, file }, () => app.quit())
         return committed
       } finally {
         if (!committed) exitCoordinator.release()
       }
-    },
-    rollback: async () => {
-      if (!exitCoordinator.reserve()) return false
-      let committed = false
-      try {
-        if (!await confirmUpdate('回退界面并重启', '将结束播放并重启，取消待应用更新并恢复上一版可用界面。本机数据保留。')) return false
-        frontendUpdates.rollbackForRestart()
-        committed = exitCoordinator.commit({ kind: 'relaunch', reason: 'frontend-rollback' }, () => app.quit())
-        return committed
-      } finally {
-        if (!committed) exitCoordinator.release()
-      }
-    },
-    healthy: bridgeVersion => {
-      const accepted = frontendUpdates.confirmHealthy(bridgeVersion)
-      if (accepted) {
-        if (frontendBootTimer) { clearTimeout(frontendBootTimer); frontendBootTimer = undefined }
-      }
-      publishOnlineUpdate()
-      return accepted
     },
   }))
   if (backend) platformRooms = registerPlatformRoomFeatures({
@@ -1169,27 +1148,17 @@ async function start(): Promise<void> {
   const windowRecoveries = new Map<number, Promise<void>>()
   const retriedBundledWindows = new Set<number>()
   let sharedRecoveryPrep: Promise<void> | null = null
-  const recoverFrontend = (target: WebContents, targetUrl: string): Promise<void> | null => {
+  const recoverRenderer = (target: WebContents, targetUrl: string): Promise<void> | null => {
     if (target.isDestroyed()) return null
     const existing = windowRecoveries.get(target.id)
     if (existing) return existing
-    const rolledBack = frontendUpdates.failBoot() || frontendUpdates.fallbackToBundledOnCrash()
-    if (!rolledBack && retriedBundledWindows.has(target.id)) return null
-    if (frontendBootTimer) { clearTimeout(frontendBootTimer); frontendBootTimer = undefined }
-    if (rolledBack) {
-      clientDir = frontendUpdates.clientDir()
-      publishOnlineUpdate()
-      crashLogger.warn('frontend-rolled-back-on-failure', undefined, {
-        client: clientDir === bundledClientDir ? 'bundled' : 'cached',
-      })
-    } else {
-      retriedBundledWindows.add(target.id)
-      crashLogger.warn('bundled-frontend-cache-clear-retry')
-    }
-    const prep = rolledBack ? Promise.resolve() : (sharedRecoveryPrep ??= (async () => {
+    if (retriedBundledWindows.has(target.id)) return null
+    retriedBundledWindows.add(target.id)
+    crashLogger.warn('bundled-frontend-cache-clear-retry')
+    const prep = sharedRecoveryPrep ??= (async () => {
       await session.defaultSession.clearCache().catch(() => {})
       purgeTransientChromiumCaches(userDataDir, ['Code Cache', 'Cache'])
-    })().finally(() => { sharedRecoveryPrep = null }))
+    })().finally(() => { sharedRecoveryPrep = null })
     const attempt = (async () => {
       await prep
       if (!target.isDestroyed()) await target.loadURL(targetUrl)
@@ -1197,7 +1166,7 @@ async function start(): Promise<void> {
     windowRecoveries.set(target.id, attempt)
     void attempt.catch(error => {
       crashLogger.error('frontend-recovery-load-failed', error)
-      console.error('回退界面加载失败, 请重新启动应用.')
+      console.error('界面恢复加载失败, 请重新启动应用.')
     }).finally(() => {
       if (windowRecoveries.get(target.id) === attempt) windowRecoveries.delete(target.id)
     })
@@ -1320,7 +1289,7 @@ async function start(): Promise<void> {
     winContents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
       if (!isMainFrame || code === -3) return
       crashLogger.warn('did-fail-load', undefined, { role, code, description })
-      if (bootCompleted) void recoverFrontend(winContents, targetUrl)
+      if (bootCompleted) void recoverRenderer(winContents, targetUrl)
     })
     let windowClosing = false
     created.on('close', () => { windowClosing = true })
@@ -1346,7 +1315,7 @@ async function start(): Promise<void> {
       if (quitting) return
       const playbackCleanup = !isStart ? workspace.resetPlayerPlayback() : Promise.resolve()
       if (!bootCompleted) {
-        if (sandboxCrash && frontendUpdates.snapshot().phase !== 'trial') {
+        if (sandboxCrash) {
           if (!created.isDestroyed()) created.hide()
           reportStartupFailure(new Error(`渲染进程异常退出（${details.reason}，退出码 ${details.exitCode}）`))
         }
@@ -1359,7 +1328,7 @@ async function start(): Promise<void> {
       }
       void playbackCleanup.then(() => {
         if (quitting || created.isDestroyed()) return
-        const recovery = recoverFrontend(winContents, targetUrl)
+        const recovery = recoverRenderer(winContents, targetUrl)
         if (!recovery) {
           if (isStart && windowMode === 'split' && playerWindow && !playerWindow.isDestroyed()) {
             created.close()
@@ -1407,7 +1376,7 @@ async function start(): Promise<void> {
           await created.loadURL(targetUrl)
         } catch (error) {
           if (created.isDestroyed() || fatalSessionCrash) return
-          const recovery = recoverFrontend(winContents, targetUrl)
+          const recovery = recoverRenderer(winContents, targetUrl)
           if (recovery) await recovery
           else throw error
         }
@@ -1615,7 +1584,6 @@ async function start(): Promise<void> {
   }
   let cleanup: Promise<void> | undefined
   dispose = () => cleanup ??= (async () => {
-    if (frontendBootTimer) clearTimeout(frontendBootTimer)
     if (healthyBootTimer) { clearTimeout(healthyBootTimer); healthyBootTimer = undefined }
     cancelHealthyBootTimer = undefined
     activePrimaryWindow = () => null
@@ -1625,7 +1593,6 @@ async function start(): Promise<void> {
     releaseOnlineUpdate()
     peerSync.dispose()
     onlineUpdates.dispose()
-    frontendUpdates.dispose()
     powerMonitor.removeListener('lock-screen', lock)
     powerMonitor.removeListener('unlock-screen', unlock)
     powerMonitor.removeListener('suspend', suspend)
@@ -1661,15 +1628,6 @@ async function start(): Promise<void> {
     if (offlineE2e) session.defaultSession.webRequest.onBeforeRequest(null)
     dispose = undefined
   })()
-  if (frontendUpdates.snapshot().phase === 'trial') {
-    frontendBootTimer = setTimeout(() => {
-      const target = startWindow && !startWindow.isDestroyed() ? startWindow : playerWindow
-      if (target && !target.isDestroyed()) {
-        const targetUrl = target === startWindow ? START_URL : windowMode === 'split' ? PLAYER_URL : APP_URL
-        void recoverFrontend(target.webContents, targetUrl)
-      }
-    }, 30_000)
-  }
   await workspace.openInitial()
   if (fatalSessionCrash) return
   bootCompleted = true
@@ -1686,7 +1644,7 @@ async function start(): Promise<void> {
       if (bootCrashObserved) return
       startupGuard?.markHealthy()
       crashLogger.info('boot-healthy')
-      if (trustedOnlineUpdateSource && !e2e && !offlineE2e) {
+      if (trustedOnlineUpdateSource && ((!e2e && !offlineE2e) || onlineUpdateAutoCheck)) {
         void checkStartupUpdate().catch(error => crashLogger.warn('startup-update-prompt-failed', error))
       }
     }, 3_000)
@@ -1711,6 +1669,7 @@ if (shouldBoot) {
     if (quitting) { event.preventDefault(); return }
     event.preventDefault()
     quitting = true
+    legacyFrontendCleanupAbort.abort()
     beginWorkspaceQuit?.()
     // NSIS may close a running application after a short grace period. Finish all data and
     // media cleanup first; never let an installer race the asynchronous normal shutdown.

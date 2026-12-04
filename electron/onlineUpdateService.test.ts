@@ -1,10 +1,18 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
-import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, opendir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { OnlineUpdateService, readVerifiedUpdateArchive, type OnlineUpdateServiceOptions } from './onlineUpdateService'
-import type { FrontendBundle, FrontendSnapshot, FrontendUpdateEntry, FrontendUpdatePort, OnlineUpdateCatalog, OnlineUpdateSource, SignedUpdateCatalog } from './onlineUpdateContracts'
+import { cleanupLegacyFrontendUpdates, OnlineUpdateService, readVerifiedUpdateArchive, type OnlineUpdateServiceOptions } from './onlineUpdateService'
+import type { ApplicationUpdateEntry, OnlineUpdateSource, SignedUpdateCatalog } from './onlineUpdateContracts'
+
+interface WireCatalog {
+  kind: 'fy1sync-update-catalog'
+  schemaVersion: 1
+  revision: number
+  frontend: Record<string, unknown> | null
+  application: ApplicationUpdateEntry | null
+}
 
 const roots: string[] = [], services: OnlineUpdateService[] = []
 afterEach(async () => {
@@ -17,17 +25,6 @@ afterEach(async () => {
   vi.useRealTimers()
 })
 
-function artifact(revision = 2) {
-  const bundle: FrontendBundle = { kind: 'fy1sync-frontend-bundle', schemaVersion: 1, revision, version: `0.2.0+ui.${revision}`, bridgeVersion: 1, files: [
-    { path: 'index.html', content: Buffer.from('<html><script src="/assets/app.js"></script></html>').toString('base64') },
-    { path: 'assets/app.js', content: Buffer.from(`console.log(${revision})`).toString('base64') },
-  ] }
-  const bytes = Buffer.from(JSON.stringify(bundle)), sha256 = createHash('sha256').update(bytes).digest('hex')
-  const entry: FrontendUpdateEntry = { revision, version: bundle.version, bridgeVersion: 1, minAppVersion: '0.2.0', maxAppVersion: '0.2.0',
-    bytes: bytes.length, sha256, path: `frontends/${sha256}.json`, notes: `界面更新 ${revision}` }
-  return { bundle, bytes, entry }
-}
-
 async function fixture(overrides: Partial<OnlineUpdateServiceOptions> = {}, manifestExtension = 'json') {
   const root = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-'))
   roots.push(root)
@@ -36,43 +33,43 @@ async function fixture(overrides: Partial<OnlineUpdateServiceOptions> = {}, mani
     { id: 'github', manifestUrl: `https://updates.example.org/updates/manifest.${manifestExtension}` },
     { id: 'gitcode', manifestUrl: `https://mirror.example.org/updates/manifest.${manifestExtension}` },
   ] }
-  const frontend = artifact()
   const installer = Buffer.alloc(300_000, 0x41)
   installer.write('MZ')
   const installerHash = createHash('sha256').update(installer).digest('hex')
-  const catalog: OnlineUpdateCatalog = { kind: 'fy1sync-update-catalog', schemaVersion: 1, revision: 1, frontend: frontend.entry, application: {
-    platform: 'win32', arch: 'x64', version: '0.3.0', sha256: installerHash, bytes: installer.length, notes: '完整应用更新', downloads: {
-      github: { url: 'https://downloads.example.org/github/setup.exe', redirectOrigins: [] },
-      gitcode: { url: 'https://downloads.example.org/gitcode/setup.exe', redirectOrigins: [] },
+  const catalog: WireCatalog = {
+    kind: 'fy1sync-update-catalog',
+    schemaVersion: 1,
+    revision: 1,
+    frontend: null,
+    application: {
+      platform: 'win32', arch: 'x64', version: '0.3.0', sha256: installerHash, bytes: installer.length, notes: '完整应用更新',
+      downloads: {
+        github: { url: 'https://downloads.example.org/github/setup.exe', redirectOrigins: [] },
+        gitcode: { url: 'https://downloads.example.org/gitcode/setup.exe', redirectOrigins: [] },
+      },
     },
-  } }
-  const snapshot: FrontendSnapshot = { currentRevision: 1, currentVersion: '0.2.0', phase: 'bundled', staged: null, canRollback: false, blockedRevision: 0, message: '' }
-  const stage = vi.fn(async (entry: FrontendUpdateEntry, _envelope: SignedUpdateCatalog, _bytes: Uint8Array) => { snapshot.staged = structuredClone(entry) })
-  const discardStaged = vi.fn(async () => { snapshot.staged = null })
-  const port: FrontendUpdatePort = { snapshot: () => structuredClone(snapshot), stage, discardStaged }
+  }
   const replies = new Map<string, () => Response | Promise<Response>>()
-  const signCatalog = (value: OnlineUpdateCatalog): SignedUpdateCatalog => {
+  const signCatalog = (value: WireCatalog): SignedUpdateCatalog => {
     const payload = Buffer.from(JSON.stringify(value))
     return { payload: payload.toString('base64'), signature: sign(null, payload, keys.privateKey).toString('base64') }
   }
-  const serve = (value: OnlineUpdateCatalog) => {
+  const serve = (value: WireCatalog) => {
     const signed = signCatalog(value)
     for (const mirror of source.mirrors) replies.set(mirror.manifestUrl, () => Response.json(signed))
     return signed
   }
-  const serveArtifact = (value: ReturnType<typeof artifact>) => {
-    for (const mirror of source.mirrors) replies.set(new URL(value.entry.path, mirror.manifestUrl).href, () => new Response(new Uint8Array(value.bytes)))
-  }
   serve(catalog)
-  serveArtifact(frontend)
   for (const download of Object.values(catalog.application!.downloads)) replies.set(download.url, () => new Response(new Uint8Array(installer)))
   const request = vi.fn(async (input: Parameters<typeof fetch>[0], _init?: RequestInit) => {
     const response = replies.get(String(input))
     if (!response) throw new Error('Internal fixture request with token=do-not-expose')
     return response()
   })
-  const options: OnlineUpdateServiceOptions = { userDataDir: root, source, currentAppVersion: '0.2.0', bridgeVersion: 1, frontend: port,
-    installSupported: true, request, resolve: async () => ['93.184.216.34'], now: () => 1_793_000_000_000, ...overrides }
+  const options: OnlineUpdateServiceOptions = {
+    userDataDir: root, source, currentAppVersion: '0.2.0',
+    installSupported: true, request, resolve: async () => ['93.184.216.34'], now: () => 1_793_000_000_000, ...overrides,
+  }
   const service = new OnlineUpdateService(options)
   services.push(service)
   const restart = () => {
@@ -81,7 +78,7 @@ async function fixture(overrides: Partial<OnlineUpdateServiceOptions> = {}, mani
     services.push(next)
     return next
   }
-  return { root, source, catalog, frontend, installer, snapshot, stage, discardStaged, replies, request, service, options, serve, serveArtifact, signCatalog, restart }
+  return { root, source, catalog, installer, replies, request, service, options, serve, signCatalog, restart }
 }
 
 describe('signed online update service', () => {
@@ -93,8 +90,8 @@ describe('signed online update service', () => {
     expect(result).toMatchObject({ phase: 'error', errorDetail: { status: 429, statusText: 'Too Many Requests',
       retryAfter: '30', upstream: { message: 'Request limit exceeded' } } })
     expect(JSON.stringify(result)).not.toContain('SIGNED_UPDATE_SECRET')
-    expect(f.stage).not.toHaveBeenCalled()
   })
+
   it('explains unpublished 404 manifests without claiming the app is up to date', async () => {
     const f = await fixture()
     f.replies.set(f.source.mirrors[0]!.manifestUrl, () => new Response('404: Not Found', { status: 404, statusText: 'Not Found' }))
@@ -106,31 +103,30 @@ describe('signed online update service', () => {
       errorDetail: { status: 404, statusText: 'Not Found' },
     })
   })
-  it('uses the same signature, rollback and compatibility checks for a legacy JSON manifest', async () => {
+
+  it('uses the same signature and anti-rollback checks for a legacy JSON manifest alias', async () => {
     const f = await fixture({}, 'txt')
     f.service.setSource('gitcode')
     const primary = f.source.mirrors[1]!.manifestUrl
     const legacy = new URL('manifest.json', primary).href
     f.replies.set(primary, () => new Response(null, { status: 404 }))
-    const latest = { ...f.catalog, revision: 3, frontend: { ...f.frontend.entry, minAppVersion: '0.3.0', maxAppVersion: '0.3.0' } }
+    const latest: WireCatalog = { ...f.catalog, revision: 3, frontend: { revision: 2, opaque: true } }
     f.replies.set(legacy, () => Response.json(f.signCatalog(latest)))
-    expect(await f.service.check()).toMatchObject({ phase: 'idle', frontend: { phase: 'incompatible' }, application: { phase: 'available' } })
+    expect(await f.service.check()).toMatchObject({ phase: 'idle', application: { phase: 'available', version: '0.3.0' } })
     expect(f.request.mock.calls.map(([url]) => String(url))).toEqual([primary, legacy])
-    expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog).toEqual(latest)
-    await f.service.download('frontend')
-    expect(f.request).toHaveBeenCalledTimes(2)
-    expect(f.stage).not.toHaveBeenCalled()
+    expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog).toEqual({
+      kind: 'fy1sync-update-catalog', schemaVersion: 1, revision: 3, hasLegacyFrontend: true, application: f.catalog.application,
+    })
 
     const { payload } = f.signCatalog({ ...latest, revision: 4 })
     for (const invalid of [
       { payload },
       f.signCatalog(f.catalog),
-      f.signCatalog({ ...latest, revision: 4, frontend: { ...f.frontend.entry, revision: 1 } }),
       f.signCatalog({ ...latest, revision: 4, application: { ...f.catalog.application!, version: '0.2.5' } }),
     ]) {
       f.replies.set(legacy, () => Response.json(invalid))
       expect((await f.service.check()).phase).toBe('error')
-      expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog).toEqual(latest)
+      expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog.revision).toBe(3)
     }
   })
 
@@ -144,113 +140,33 @@ describe('signed online update service', () => {
     expect(readVerifiedUpdateArchive(f.root, f.source)).toBeNull()
   })
 
-  it.each(['json', 'txt'])('verifies the sibling frontend resource when the signed %s URL is unavailable', async extension => {
-    const f = await fixture({}, 'txt')
-    f.service.setSource('gitcode')
-    const entry = { ...f.frontend.entry, path: `frontends/${f.frontend.entry.sha256}.${extension}` }
-    f.serve({ ...f.catalog, frontend: entry })
-    const base = f.source.mirrors[1]!.manifestUrl
-    const signedUrl = new URL(entry.path, base).href
-    const alias = new URL(`frontends/${entry.sha256}.${extension === 'json' ? 'txt' : 'json'}`, base).href
-    f.replies.set(signedUrl, () => new Response(null, { status: 403 }))
-    f.replies.set(alias, () => new Response(new Uint8Array(Buffer.alloc(entry.bytes))))
-    expect((await f.service.check()).frontend.phase).toBe('available')
-    expect((await f.service.download('frontend')).phase).toBe('error')
-    expect(f.stage).not.toHaveBeenCalled()
-
-    f.replies.set(alias, () => new Response(new Uint8Array(f.frontend.bytes)))
-    expect((await f.service.download('frontend')).frontend.phase).toBe('ready')
-    expect(f.request.mock.calls.slice(-2).map(([url]) => String(url))).toEqual([signedUrl, alias])
-    expect(f.stage).toHaveBeenCalledWith(entry, f.signCatalog({ ...f.catalog, frontend: entry }), f.frontend.bytes)
-  })
-
   it('does not contact the network until a manual check and never downloads as part of checking', async () => {
     const f = await fixture()
     expect(f.request).not.toHaveBeenCalled()
-    expect(f.service.state()).toMatchObject({ phase: 'idle', source: 'github', currentFrontendRevision: 1 })
+    expect(f.service.state()).toMatchObject({ phase: 'idle', source: 'github', currentAppVersion: '0.2.0' })
     const events = vi.fn()
     f.service.subscribe(events)
     const checked = await f.service.check()
-    expect(checked).toMatchObject({ phase: 'idle', frontend: { phase: 'available', revision: 2 }, application: { phase: 'available', version: '0.3.0' } })
+    expect(checked).toMatchObject({ phase: 'idle', application: { phase: 'available', version: '0.3.0' } })
     expect(f.request).toHaveBeenCalledTimes(1)
-    expect(f.stage).not.toHaveBeenCalled()
     expect(events.mock.lastCall?.[0]).toEqual(checked)
-    expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog).toEqual(f.catalog)
+    expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog.application).toEqual(f.catalog.application)
   })
 
-  it('stages a valid frontend, publishes the final ready state, and keeps it available after a network failure', async () => {
-    const f = await fixture()
-    await f.service.check()
-    const events = vi.fn()
-    f.service.subscribe(events)
-    const ready = await f.service.download('frontend')
-    expect(ready.frontend).toMatchObject({ phase: 'ready', revision: 2 })
-    expect(f.stage).toHaveBeenCalledWith(f.frontend.entry, f.signCatalog(f.catalog), expect.any(Uint8Array))
-    expect(events.mock.lastCall?.[0]).toEqual(ready)
-    f.replies.clear()
-    expect(await f.service.check()).toMatchObject({ phase: 'error', frontend: { phase: 'ready' } })
-    expect(f.discardStaged).not.toHaveBeenCalled()
-    expect(JSON.stringify(f.service.state())).not.toContain('do-not-expose')
-  })
-
-  it('validates frontend contents before handing them to the staging port', async () => {
-    const f = await fixture()
-    await f.service.check()
-    const url = new URL(f.frontend.entry.path, f.source.mirrors[0]!.manifestUrl).href
-    f.replies.set(url, () => new Response(new Uint8Array(Buffer.alloc(f.frontend.bytes.length, 0x41))))
-    expect((await f.service.download('frontend')).phase).toBe('error')
-    expect(f.stage).not.toHaveBeenCalled()
-    const broken = { ...f.frontend.bundle, files: [...f.frontend.bundle.files, { path: '../main.cjs', content: 'YQ==' }] }
-    const bytes = Buffer.from(JSON.stringify(broken)), hash = createHash('sha256').update(bytes).digest('hex')
-    const entry = { ...f.frontend.entry, revision: 3, sha256: hash, bytes: bytes.length, path: `frontends/${hash}.json` }
-    f.serve({ ...f.catalog, revision: 2, frontend: entry })
-    await f.service.check()
-    f.replies.set(new URL(entry.path, f.source.mirrors[0]!.manifestUrl).href, () => new Response(new Uint8Array(bytes)))
-    expect((await f.service.download('frontend')).phase).toBe('error')
-    expect(f.stage).not.toHaveBeenCalled()
-  })
-
-  it('deduplicates requests and refuses a concurrent different download', async () => {
+  it('deduplicates check and download requests and prevents switching sources mid-download', async () => {
     const f = await fixture()
     const first = f.service.check(), second = f.service.check()
     expect(first).toBe(second)
     await first
     let release: ((value: Response) => void) | undefined
-    f.replies.set(new URL(f.frontend.entry.path, f.source.mirrors[0]!.manifestUrl).href, () => new Promise<Response>(resolve => { release = resolve }))
-    const download = f.service.download('frontend')
-    expect(f.service.download('application')).toBe(download)
+    f.replies.set(f.catalog.application!.downloads.github!.url, () => new Promise<Response>(resolve => { release = resolve }))
+    const download = f.service.download()
+    expect(f.service.download()).toBe(download)
     await vi.waitFor(() => expect(release).toBeDefined())
     expect(() => f.service.setSource('gitcode')).toThrow()
-    release!(new Response(new Uint8Array(f.frontend.bytes)))
-    expect((await download).frontend.phase).toBe('ready')
+    release!(new Response(new Uint8Array(f.installer)))
+    expect((await download).application.phase).toBe('ready')
     expect(f.request).toHaveBeenCalledTimes(2)
-  })
-
-  it('cancels an uncooperative download promptly without replacing an older staged artifact', async () => {
-    const f = await fixture()
-    await f.service.check()
-    f.replies.set(new URL(f.frontend.entry.path, f.source.mirrors[0]!.manifestUrl).href, async () => new Promise<Response>(() => {}))
-    const download = f.service.download('frontend')
-    await vi.waitFor(() => expect(f.service.state().frontend.phase).toBe('downloading'))
-    const cancelled = await f.service.cancel()
-    expect(cancelled.phase).toBe('idle')
-    expect(cancelled.message).toContain('已取消')
-    expect(await download).toEqual(cancelled)
-    expect(f.stage).not.toHaveBeenCalled()
-    expect(f.snapshot.staged).toBeNull()
-  })
-
-  it('does not claim cancellation after an atomic staging commit has started', async () => {
-    const f = await fixture()
-    await f.service.check()
-    let release: (() => void) | undefined
-    f.stage.mockImplementationOnce(async entry => { await new Promise<void>(resolve => { release = resolve }); f.snapshot.staged = entry })
-    const pending = f.service.download('frontend')
-    await vi.waitFor(() => expect(release).toBeDefined())
-    const cancellation = f.service.cancel()
-    release!()
-    expect((await pending).frontend.phase).toBe('ready')
-    expect((await cancellation).message).not.toContain('已取消')
   })
 
   it('selects only embedded sources, makes selection itself offline, and persists it', async () => {
@@ -279,85 +195,83 @@ describe('signed online update service', () => {
     f.serve({ ...f.catalog, revision: 3 })
     expect((await f.service.check()).phase).toBe('error')
     const restored = f.restart()
-    f.serve({ ...f.catalog, revision: 4, frontend: null })
+    f.serve({ ...f.catalog, revision: 4, application: null })
     expect((await restored.check()).phase).toBe('error')
     expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog.revision).toBe(4)
     f.serve({ ...f.catalog, revision: 5 })
     expect((await restored.check()).phase).toBe('idle')
   })
 
-  it('retains channel high-water marks even after a signed withdrawal', async () => {
+  it('retains application high-water mark even after a signed withdrawal', async () => {
     const f = await fixture()
     await f.service.check()
-    f.serve({ ...f.catalog, revision: 2, frontend: null, application: null })
+    f.serve({ ...f.catalog, revision: 2, application: null })
     await f.service.check()
     const cached = readVerifiedUpdateArchive(f.root, f.source)!
-    expect(cached.frontendHigh?.catalog.frontend?.revision).toBe(2)
     expect(cached.applicationHigh?.catalog.application?.version).toBe('0.3.0')
     for (const changes of [
-      { frontend: { ...f.frontend.entry, revision: 1 } }, { frontend: { ...f.frontend.entry, notes: 'changed without bump' } },
-      { application: { ...f.catalog.application!, version: '0.2.5' } }, { application: { ...f.catalog.application!, notes: 'changed without bump' } },
+      { application: { ...f.catalog.application!, version: '0.2.5' } },
+      { application: { ...f.catalog.application!, notes: 'changed without bump' } },
     ]) {
       f.serve({ ...f.catalog, revision: 3, ...changes })
       expect((await f.service.check()).phase).toBe('error')
     }
   })
 
-  it('withdraws a staged frontend only after the new catalog is persisted and verified', async () => {
+  it('migrates valid legacy 5-key catalog.json on next check while enforcing applicationHigh across frontendHigh', async () => {
     const f = await fixture()
-    await f.service.check()
-    await f.service.download('frontend')
-    f.discardStaged.mockImplementationOnce(async () => {
-      expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog.frontend).toBeNull()
-      f.snapshot.staged = null
-    })
-    f.serve({ ...f.catalog, revision: 2, frontend: null })
-    expect((await f.service.check()).frontend.phase).toBe('current')
-    expect(f.discardStaged).toHaveBeenCalledOnce()
-  })
+    await mkdir(path.join(f.root, 'online-updates'), { recursive: true })
+    const catalogFile = path.join(f.root, 'online-updates', 'catalog.json')
+    const rev1 = f.signCatalog({ ...f.catalog, revision: 1, frontend: { revision: 2 } })
+    const rev2Withdrawn = f.signCatalog({ ...f.catalog, revision: 2, frontend: null, application: null })
 
-  it('retains crash-safe withdrawal evidence if the frontend port cannot discard pending state', async () => {
-    const f = await fixture()
-    await f.service.check()
-    await f.service.download('frontend')
-    f.discardStaged.mockRejectedValueOnce(new Error('disk failure'))
-    f.serve({ ...f.catalog, revision: 2, frontend: null })
-    expect((await f.service.check()).phase).toBe('error')
-    expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog.frontend).toBeNull()
-    const count = f.request.mock.calls.length
-    await f.service.check()
-    expect(f.request).toHaveBeenCalledTimes(count)
-  })
+    // Valid legacy 5-key archive loads cleanly and preserves application high-water mark.
+    await writeFile(catalogFile, JSON.stringify({
+      schemaVersion: 1, latest: rev2Withdrawn, frontendHigh: rev1, applicationHigh: rev1, checkedAt: 100,
+    }))
+    const valid = readVerifiedUpdateArchive(f.root, f.source)!
+    expect(valid.latest.catalog.revision).toBe(2)
+    expect(valid.applicationHigh?.catalog.application?.version).toBe('0.3.0')
 
-  it.each([
-    { bridgeVersion: 2 }, { minAppVersion: '0.3.0', maxAppVersion: '0.3.0' }, { minAppVersion: '0.1.0', maxAppVersion: '0.1.9' },
-  ])('does not download an incompatible frontend %j', async change => {
-    const f = await fixture()
-    f.serve({ ...f.catalog, frontend: { ...f.frontend.entry, ...change } })
-    expect((await f.service.check()).frontend.phase).toBe('incompatible')
-    await f.service.download('frontend')
-    expect(f.request).toHaveBeenCalledTimes(1)
-    expect(f.stage).not.toHaveBeenCalled()
-  })
+    // Next check rewrites catalog.json cleanly into the 4-key format without losing high-water marks.
+    const nextApp = { ...f.catalog.application!, version: '0.4.0' }
+    f.serve({ ...f.catalog, revision: 3, frontend: null, application: nextApp })
+    const migrated = f.restart()
+    expect((await migrated.check()).application).toMatchObject({ phase: 'available', version: '0.4.0' })
+    const written = JSON.parse(await readFile(catalogFile, 'utf8')) as Record<string, unknown>
+    expect(Object.keys(written).sort()).toEqual(['applicationHigh', 'checkedAt', 'latest', 'schemaVersion'])
 
-  it('does not offer quarantined frontend revisions again but allows a higher revision', async () => {
-    const f = await fixture()
-    f.snapshot.phase = 'rolled-back'
-    f.snapshot.blockedRevision = 2
-    expect((await f.service.check()).frontend.phase).toBe('rolled-back')
-    await f.service.download('frontend')
-    expect(f.stage).not.toHaveBeenCalled()
-    const next = artifact(3)
-    f.serveArtifact(next)
-    f.serve({ ...f.catalog, revision: 2, frontend: next.entry })
-    expect((await f.service.check()).frontend.phase).toBe('available')
-    expect((await f.service.download('frontend')).frontend.phase).toBe('ready')
+    // Legacy 5-key archive where frontendHigh carries a higher/different application than applicationHigh must be rejected.
+    const higherApp = { ...f.catalog.application!, version: '0.5.0' }
+    const rev1Higher = f.signCatalog({ ...f.catalog, revision: 1, frontend: { revision: 2 }, application: higherApp })
+    const rev2Lower = f.signCatalog({ ...f.catalog, revision: 2, frontend: null, application: f.catalog.application })
+    for (const badArchive of [
+      // Missing applicationHigh even though frontendHigh carried an application.
+      { schemaVersion: 1, latest: rev2Withdrawn, frontendHigh: rev1Higher, applicationHigh: null, checkedAt: 100 },
+      // applicationHigh version lower than frontendHigh.application.
+      { schemaVersion: 1, latest: rev2Lower, frontendHigh: rev1Higher, applicationHigh: rev2Lower, checkedAt: 100 },
+      // Same application version with different content between frontendHigh and applicationHigh.
+      {
+        schemaVersion: 1,
+        latest: rev2Withdrawn,
+        frontendHigh: f.signCatalog({ ...f.catalog, revision: 1, frontend: { revision: 2 }, application: { ...f.catalog.application!, notes: 'other' } }),
+        applicationHigh: f.signCatalog({ ...f.catalog, revision: 2, frontend: null, application: f.catalog.application }),
+        checkedAt: 100,
+      },
+      // frontendHigh equivocating at same catalog revision as latest.
+      { schemaVersion: 1, latest: rev2Withdrawn, frontendHigh: f.signCatalog({ ...f.catalog, revision: 2, frontend: { revision: 2 } }), applicationHigh: null, checkedAt: 100 },
+      // frontendHigh with frontend === null.
+      { schemaVersion: 1, latest: rev2Withdrawn, frontendHigh: rev2Withdrawn, applicationHigh: null, checkedAt: 100 },
+    ]) {
+      await writeFile(catalogFile, JSON.stringify(badArchive))
+      expect(() => readVerifiedUpdateArchive(f.root, f.source)).toThrow()
+    }
   })
 
   it('streams, verifies and persists an installer, then revalidates it offline before execution', async () => {
     const f = await fixture()
     await f.service.check()
-    expect((await f.service.download('application')).application.phase).toBe('ready')
+    expect((await f.service.download()).application.phase).toBe('ready')
     const file = await f.service.installerPath()
     expect(await readFile(file)).toEqual(f.installer)
     expect((await readdir(path.dirname(file))).filter(name => name.endsWith('.tmp'))).toEqual([])
@@ -375,7 +289,7 @@ describe('signed online update service', () => {
   it('retains an already verified installer when a later metadata check fails', async () => {
     const f = await fixture()
     await f.service.check()
-    await f.service.download('application')
+    await f.service.download()
     f.replies.clear()
     expect(await f.service.check()).toMatchObject({ phase: 'error', application: { phase: 'ready' } })
     expect(await f.service.installerPath()).toContain(f.catalog.application!.sha256)
@@ -384,7 +298,7 @@ describe('signed online update service', () => {
   it('does not execute withdrawn installers, including after restart', async () => {
     const f = await fixture()
     await f.service.check()
-    await f.service.download('application')
+    await f.service.download()
     f.serve({ ...f.catalog, revision: 2, application: null })
     expect((await f.service.check()).application.phase).toBe('unavailable')
     await expect(f.service.installerPath()).rejects.toThrow()
@@ -400,7 +314,7 @@ describe('signed online update service', () => {
       controller.enqueue(new Uint8Array(f.installer.subarray(0, 1024)))
       if (mode === 'partial') controller.close()
     } })))
-    const pending = f.service.download('application')
+    const pending = f.service.download()
     if (mode === 'cancel') {
       await vi.waitFor(() => expect(f.service.state().application.downloadedBytes).toBe(1024))
       await f.service.cancel()
@@ -415,7 +329,7 @@ describe('signed online update service', () => {
   it('does not download or execute installers in an unsupported runtime', async () => {
     const f = await fixture({ installSupported: false })
     expect((await f.service.check()).application.phase).toBe('incompatible')
-    await f.service.download('application')
+    await f.service.download()
     expect(f.request).toHaveBeenCalledTimes(1)
     await expect(f.service.installerPath()).rejects.toThrow()
   })
@@ -425,7 +339,7 @@ describe('signed online update service', () => {
     f.serve({ ...f.catalog, application: { ...f.catalog.application!, downloads: { github: f.catalog.application!.downloads.github } } })
     f.service.setSource('gitcode')
     expect((await f.service.check()).application.phase).toBe('incompatible')
-    await f.service.download('application')
+    await f.service.download()
     expect(f.request).toHaveBeenCalledTimes(1)
   })
 
@@ -436,7 +350,7 @@ describe('signed online update service', () => {
     roots.push(outside)
     await writeFile(path.join(outside, 'sentinel'), 'keep')
     await symlink(outside, path.join(f.root, 'online-updates', 'installers'), 'junction')
-    expect((await f.service.download('application')).phase).toBe('error')
+    expect((await f.service.download()).phase).toBe('error')
     expect(await readdir(outside)).toEqual(['sentinel'])
     expect(await readFile(path.join(outside, 'sentinel'), 'utf8')).toBe('keep')
   })
@@ -453,23 +367,10 @@ describe('signed online update service', () => {
     expect(await readFile(file, 'utf8')).toBe('{bad-json')
   })
 
-  it('rejects locally mixed signed proofs that equivocate at the same catalog revision', async () => {
-    const f = await fixture()
-    await f.service.check()
-    f.serve({ ...f.catalog, revision: 2, frontend: null, application: null })
-    await f.service.check()
-    const file = path.join(f.root, 'online-updates', 'catalog.json')
-    const record = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
-    record.frontendHigh = f.signCatalog({ ...f.catalog, revision: 2 })
-    await writeFile(file, JSON.stringify(record))
-    expect(() => readVerifiedUpdateArchive(f.root, f.source)).toThrow()
-    expect(f.restart().state().phase).toBe('error')
-  })
-
   it('has no writes or requests for an unconfigured source and stops future operations after disposal', async () => {
     const f = await fixture({ source: null })
     expect((await f.service.check()).phase).toBe('unconfigured')
-    expect((await f.service.download('frontend')).phase).toBe('unconfigured')
+    expect((await f.service.download()).phase).toBe('unconfigured')
     expect(f.request).not.toHaveBeenCalled()
     expect(await readdir(f.root)).toEqual([])
     f.service.dispose()
@@ -480,18 +381,16 @@ describe('signed online update service', () => {
   it('cleans up stale installers after upgrade or withdrawal and quarantines old cache on signing key rotation', async () => {
     const f = await fixture()
     await f.service.check()
-    await f.service.download('application')
+    await f.service.download()
     const installersDir = path.join(f.root, 'online-updates', 'installers')
     const staleExe = path.join(installersDir, `${'b'.repeat(64)}.exe`)
     await writeFile(staleExe, 'old-installer')
 
-    // Starting on the upgraded app version prunes superseded installer.json and old .exe files.
     const upgraded = new OnlineUpdateService({ ...f.options, currentAppVersion: '0.3.0' })
     services.push(upgraded)
     await vi.waitFor(async () => expect(await readdir(installersDir)).toEqual([]))
     expect(await readdir(path.join(f.root, 'online-updates'))).not.toContain('installer.json')
 
-    // Rotating the embedded signing public key quarantines the old-key catalog instead of deadlocking forever.
     const rotatedKeys = generateKeyPairSync('ed25519')
     const rotatedSource: OnlineUpdateSource = {
       publicKey: rotatedKeys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
@@ -507,5 +406,188 @@ describe('signed online update service', () => {
     services.push(rotated)
     expect(rotated.state().phase).toBe('idle')
     expect((await rotated.check()).phase).toBe('idle')
+  })
+})
+
+describe('legacy frontend cache background cleanup', () => {
+  const hashA = 'a'.repeat(64)
+  const tempRelease = `.${'b'.repeat(64)}-12345678-1234-4123-8123-123456789abc.tmp`
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+
+  it('removes a complete legacy frontend tree and partial staging dir while preserving catalog.json, installer.json and installers/', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-cleanup-'))
+    roots.push(root)
+    const updatesDir = path.join(root, 'online-updates')
+    const frontendDir = path.join(updatesDir, 'frontend')
+    const releaseAssets = path.join(frontendDir, 'releases', hashA, 'client', 'assets')
+    const partialDir = path.join(frontendDir, 'releases', tempRelease, 'client')
+    const installersDir = path.join(updatesDir, 'installers')
+    await mkdir(releaseAssets, { recursive: true })
+    await mkdir(partialDir, { recursive: true })
+    await mkdir(installersDir, { recursive: true })
+
+    await writeFile(path.join(updatesDir, 'catalog.json'), '{"keep":"catalog"}')
+    await writeFile(path.join(updatesDir, 'installer.json'), '{"keep":"installer"}')
+    await writeFile(path.join(installersDir, `${hashA}.exe`), 'MZ-keep')
+    await writeFile(path.join(frontendDir, 'selection.json'), '{}')
+    await writeFile(path.join(frontendDir, '.selection.json-12345678-1234-4123-8123-123456789abc.tmp'), '{}')
+    await writeFile(path.join(frontendDir, 'selection.json.corrupt-1700000000000-abcdef01.bak'), '{}')
+    await writeFile(path.join(frontendDir, 'releases', hashA, 'proof.json'), '{}')
+    await writeFile(path.join(frontendDir, 'releases', hashA, 'bundle.json'), '{}')
+    await writeFile(path.join(frontendDir, 'releases', hashA, 'client', 'index.html'), '<html/>')
+    await writeFile(path.join(releaseAssets, 'app.js'), 'console.log(1)')
+    await writeFile(path.join(releaseAssets, 'app.css'), 'body{}')
+    await writeFile(path.join(partialDir, 'index.html'), '<html/>')
+
+    const result = await cleanupLegacyFrontendUpdates(root)
+    expect(result).toMatchObject({ removedRoot: true, skipped: 0, budgetExceeded: false, aborted: false, anchorFailed: false })
+    expect(result.removedFiles).toBe(9)
+    expect(await readdir(updatesDir)).toEqual(['catalog.json', 'installer.json', 'installers'])
+    expect(await readFile(path.join(updatesDir, 'catalog.json'), 'utf8')).toBe('{"keep":"catalog"}')
+    expect(await readFile(path.join(updatesDir, 'installer.json'), 'utf8')).toBe('{"keep":"installer"}')
+    expect(await readFile(path.join(installersDir, `${hashA}.exe`), 'utf8')).toBe('MZ-keep')
+  })
+
+  it('preserves unknown files, nested dirs under assets, >180-char asset names, and hardlinks without touching external targets', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-cleanup-'))
+    const outside = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-outside-'))
+    roots.push(root, outside)
+    const frontendDir = path.join(root, 'online-updates', 'frontend')
+    const assetsDir = path.join(frontendDir, 'releases', hashA, 'client', 'assets')
+    await mkdir(path.join(assetsDir, 'nested'), { recursive: true })
+    await writeFile(path.join(frontendDir, 'selection.json'), '{}')
+    await writeFile(path.join(frontendDir, 'user-note.txt'), 'keep-me')
+    await writeFile(path.join(assetsDir, 'app.js'), 'delete-me')
+    await writeFile(path.join(assetsDir, `${'a'.repeat(171)}.js`), 'too-long-keep')
+    await writeFile(path.join(assetsDir, 'nested', 'sub.js'), 'nested-keep')
+    const outsideFile = path.join(outside, 'sentinel.js')
+    await writeFile(outsideFile, 'hardlink-target')
+    await link(outsideFile, path.join(assetsDir, 'linked.js'))
+
+    const result = await cleanupLegacyFrontendUpdates(root)
+    expect(result.removedRoot).toBe(false)
+    expect(result.removedFiles).toBe(2) // selection.json + app.js
+    expect(result.skipped).toBeGreaterThanOrEqual(4)
+    expect(await readFile(path.join(frontendDir, 'user-note.txt'), 'utf8')).toBe('keep-me')
+    expect(await readFile(path.join(assetsDir, `${'a'.repeat(171)}.js`), 'utf8')).toBe('too-long-keep')
+    expect(await readFile(path.join(assetsDir, 'nested', 'sub.js'), 'utf8')).toBe('nested-keep')
+    expect(await readFile(outsideFile, 'utf8')).toBe('hardlink-target')
+    expect(await readFile(path.join(assetsDir, 'linked.js'), 'utf8')).toBe('hardlink-target')
+  })
+
+  it('never follows symlinks or junctions at frontend/ or nested directories and keeps external sentinel intact', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-cleanup-'))
+    const outside = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-outside-'))
+    roots.push(root, outside)
+    await writeFile(path.join(outside, 'selection.json'), 'sentinel-selection')
+    await writeFile(path.join(outside, 'app.js'), 'sentinel-js')
+
+    await mkdir(path.join(root, 'online-updates'), { recursive: true })
+    await symlink(outside, path.join(root, 'online-updates', 'frontend'), linkType)
+    const first = await cleanupLegacyFrontendUpdates(root)
+    expect(first.removedFiles).toBe(0)
+    expect(await readFile(path.join(outside, 'selection.json'), 'utf8')).toBe('sentinel-selection')
+
+    // Also test a junction nested inside client/assets.
+    await rm(path.join(root, 'online-updates', 'frontend'), { force: true })
+    const clientDir = path.join(root, 'online-updates', 'frontend', 'releases', hashA, 'client')
+    await mkdir(clientDir, { recursive: true })
+    await symlink(outside, path.join(clientDir, 'assets'), linkType)
+    const second = await cleanupLegacyFrontendUpdates(root)
+    expect(second.removedFiles).toBe(0)
+    expect(second.skipped).toBeGreaterThanOrEqual(1)
+    expect(await readFile(path.join(outside, 'app.js'), 'utf8')).toBe('sentinel-js')
+  })
+
+  it('aborts cleanup without touching external sentinel if an ancestor directory is swapped mid-walk before delete', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-cleanup-'))
+    const outside = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-outside-'))
+    const moved = path.join(root, 'moved-frontend')
+    roots.push(root, outside)
+    const frontendDir = path.join(root, 'online-updates', 'frontend')
+    await mkdir(frontendDir, { recursive: true })
+    await writeFile(path.join(frontendDir, 'selection.json'), '{}')
+    await writeFile(path.join(outside, 'selection.json'), 'external-sentinel')
+
+    let swapped = false
+    const result = await cleanupLegacyFrontendUpdates(root, {
+      onBeforeDelete: async () => {
+        if (swapped) return
+        swapped = true
+        await rename(frontendDir, moved)
+        await symlink(outside, frontendDir, linkType)
+      },
+    })
+    expect(result.anchorFailed).toBe(true)
+    expect(result.removedFiles).toBe(0)
+    expect(await readFile(path.join(outside, 'selection.json'), 'utf8')).toBe('external-sentinel')
+    expect(await readFile(path.join(moved, 'selection.json'), 'utf8')).toBe('{}')
+  })
+
+  it('stops enumerating directories once entry budget is exhausted and aborts delete if cancelled or timed out during validation', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-cleanup-'))
+    roots.push(root)
+    const frontendDir = path.join(root, 'online-updates', 'frontend')
+    const assetsDir = path.join(frontendDir, 'releases', hashA, 'client', 'assets')
+    await mkdir(assetsDir, { recursive: true })
+    await writeFile(path.join(frontendDir, 'a-unknown.txt'), '1')
+    await writeFile(path.join(frontendDir, 'b-unknown.txt'), '2')
+    await writeFile(path.join(frontendDir, 'selection.json'), '{}')
+    await writeFile(path.join(assetsDir, 'app.js'), 'keep')
+
+    let openedDirs = 0
+    let readCalls = 0
+    let closedDirs = 0
+    const trackedOpenDir = async (target: string) => {
+      openedDirs += 1
+      const real = await opendir(target)
+      const collected: string[] = []
+      for await (const item of real) collected.push(item.name)
+      // Deterministic lexical order so maxEntries: 2 hits the two unknown files first on every OS/FS.
+      collected.sort()
+      let index = 0
+      return {
+        read: async () => {
+          readCalls += 1
+          const name = collected[index++]
+          return name === undefined ? null : { name }
+        },
+        close: async () => { closedDirs += 1 },
+      }
+    }
+    const budgeted = await cleanupLegacyFrontendUpdates(root, { maxEntries: 2, openDir: trackedOpenDir })
+    expect(budgeted.budgetExceeded).toBe(true)
+    expect(budgeted.removedFiles).toBe(0)
+    // Budget exhausted after 2 reads: no further dir.read() calls, no nested dirs opened, handle closed cleanly.
+    expect(openedDirs).toBe(1)
+    expect(readCalls).toBe(2)
+    expect(closedDirs).toBe(1)
+    expect(await readFile(path.join(assetsDir, 'app.js'), 'utf8')).toBe('keep')
+
+    // Abort triggered AFTER final async verification right before unlink must prevent file deletion.
+    const abortFile = new AbortController()
+    const abortedFile = await cleanupLegacyFrontendUpdates(root, {
+      signal: abortFile.signal,
+      onAfterVerify: (_target, kind) => { if (kind === 'file') abortFile.abort() },
+    })
+    expect(abortedFile.aborted).toBe(true)
+    expect(abortedFile.removedFiles).toBe(0)
+    expect(await readFile(path.join(frontendDir, 'selection.json'), 'utf8')).toBe('{}')
+    expect(await readFile(path.join(assetsDir, 'app.js'), 'utf8')).toBe('keep')
+
+    // Time budget expiring AFTER final async verification right before rmdir must prevent directory removal.
+    const emptyRoot = await mkdtemp(path.join(tmpdir(), 'fy1sync-online-tests-cleanup-'))
+    roots.push(emptyRoot)
+    const emptyAssets = path.join(emptyRoot, 'online-updates', 'frontend', 'releases', hashA, 'client', 'assets')
+    await mkdir(emptyAssets, { recursive: true })
+    let clock = 1000
+    const timedOutDir = await cleanupLegacyFrontendUpdates(emptyRoot, {
+      timeBudgetMs: 10,
+      now: () => clock,
+      onAfterVerify: (_target, kind) => { if (kind === 'dir') clock += 50 },
+    })
+    expect(timedOutDir.budgetExceeded).toBe(true)
+    expect(timedOutDir.removedDirs).toBe(0)
+    expect(await readdir(emptyAssets)).toEqual([])
   })
 })

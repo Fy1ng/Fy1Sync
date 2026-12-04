@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, createPrivateKey, sign } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test, { after, before } from 'node:test'
-import { generateOnlineUpdateKeys, isMacSystemRootLink, loadOnlineUpdateValidators, prepareOnlineUpdateRelease } from './online-update-release.mjs'
+import { generateOnlineUpdateKeys, isMacSystemRootLink, loadOnlineUpdateValidators } from './online-update-release.mjs'
 import { prepareAppUpdateBranch, probeDownloadMirror, sanitizeReleaseNotes } from './publish-app-update.mjs'
 
 let tempRoot
@@ -29,6 +29,16 @@ async function createFakeInstaller(dir, name = 'Fy1Sync-0.6.0-win-x64-nsis.exe',
   bytes.write('PE\0\0', 128)
   await writeFile(filePath, bytes)
   return { filePath, bytes, sha256: createHash('sha256').update(bytes).digest('hex') }
+}
+
+function signWireCatalog(wireCatalog, privateKeyPem) {
+  const payload = Buffer.from(JSON.stringify(wireCatalog))
+  const envelope = {
+    payload: payload.toString('base64'),
+    signature: sign(null, payload, createPrivateKey(privateKeyPem)).toString('base64'),
+  }
+  const historyName = `${wireCatalog.revision}-${createHash('sha256').update(payload).digest('hex')}.json`
+  return { envelope, historyName }
 }
 
 test('recognizes only macOS system root links to ordinary private directories', async () => {
@@ -166,7 +176,7 @@ test('probeDownloadMirror follows allowed redirects, records origins, and reject
   assert.match(timedOut.reason, /aborted|timeout/i)
 })
 
-test('prepareAppUpdateBranch publishes dual manifest.txt/manifest.json, skips missing gitcode cleanly, stays idempotent, and bumps history on upgrade', async () => {
+test('prepareAppUpdateBranch publishes dual manifests, enforces full history on fast & slow paths, withdraws legacy frontend, and preserves existing history bytes', async () => {
   const work = await mkdtemp(path.join(tempRoot, 'case-'))
   const keyDir = path.join(work, 'keys')
   const keys = await generateOnlineUpdateKeys(keyDir)
@@ -186,66 +196,52 @@ test('prepareAppUpdateBranch publishes dual manifest.txt/manifest.json, skips mi
   const notes060 = path.join(work, '0.6.0.md')
   await writeFile(notes060, '# Fy1Sync 0.6.0\n\n## 更新内容\n\n- 首个签名应用清单')
   const installer060 = await createFakeInstaller(work, 'Fy1Sync-0.6.0-win-x64-nsis.exe', 70_000)
+  const notes070 = path.join(work, '0.7.0.md')
+  await writeFile(notes070, '# Fy1Sync 0.7.0\n\n## 更新内容\n\n- 双镜像完整发布')
+  const installer070 = await createFakeInstaller(work, 'Fy1Sync-0.7.0-win-x64-nsis.exe', 72_000)
+  const notes080 = path.join(work, '0.8.0.md')
+  await writeFile(notes080, '# Fy1Sync 0.8.0\n\n## 更新内容\n\n- 升版发布')
+  const installer080 = await createFakeInstaller(work, 'Fy1Sync-0.8.0-win-x64-nsis.exe', 74_000)
   const branchDir = path.join(work, 'branch')
 
   let gitcodeAvailable = false
   const fetchImpl = async url => {
-    if (url === 'https://github.com/Fy1ng/Fy1Sync/releases/download/v0.6.0/Fy1Sync-0.6.0-win-x64-nsis.exe') {
-      return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/a.exe' } })
+    const map = {
+      'https://github.com/Fy1ng/Fy1Sync/releases/download/v0.6.0/Fy1Sync-0.6.0-win-x64-nsis.exe': ['https://release-assets.githubusercontent.com/a.exe', 70_000],
+      'https://gitcode.com/Fy1ng/Fy1Sync/releases/download/v0.6.0/Fy1Sync-0.6.0-win-x64-nsis.exe': gitcodeAvailable ? ['https://file-cdn.gitcode.com/a.exe', 70_000] : null,
+      'https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe': ['https://release-assets.githubusercontent.com/b.exe', 72_000],
+      'https://gitcode.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe': ['https://file-cdn.gitcode.com/b.exe', 72_000],
+      'https://github.com/Fy1ng/Fy1Sync/releases/download/v0.8.0/Fy1Sync-0.8.0-win-x64-nsis.exe': ['https://release-assets.githubusercontent.com/c.exe', 74_000],
+      'https://gitcode.com/Fy1ng/Fy1Sync/releases/download/v0.8.0/Fy1Sync-0.8.0-win-x64-nsis.exe': ['https://file-cdn.gitcode.com/c.exe', 74_000],
     }
-    if (url === 'https://release-assets.githubusercontent.com/a.exe') {
-      return new Response(new Uint8Array([0x4d]), { status: 206, headers: { 'content-range': 'bytes 0-0/70000' } })
+    if (url in map) {
+      const target = map[url]
+      return target ? new Response(null, { status: 302, headers: { location: target[0] } }) : new Response('Unauthorized', { status: 401 })
     }
-    if (url === 'https://gitcode.com/Fy1ng/Fy1Sync/releases/download/v0.6.0/Fy1Sync-0.6.0-win-x64-nsis.exe') {
-      return gitcodeAvailable
-        ? new Response(null, { status: 302, headers: { location: 'https://file-cdn.gitcode.com/a.exe' } })
-        : new Response('Unauthorized', { status: 401 })
+    const sizes = {
+      'https://release-assets.githubusercontent.com/a.exe': 70_000,
+      'https://file-cdn.gitcode.com/a.exe': 70_000,
+      'https://release-assets.githubusercontent.com/b.exe': 72_000,
+      'https://file-cdn.gitcode.com/b.exe': 72_000,
+      'https://release-assets.githubusercontent.com/c.exe': 74_000,
+      'https://file-cdn.gitcode.com/c.exe': 74_000,
     }
-    if (url === 'https://file-cdn.gitcode.com/a.exe') {
-      return new Response(new Uint8Array([0x4d]), { status: 206, headers: { 'content-range': 'bytes 0-0/70000' } })
-    }
-    if (url === 'https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe') {
-      return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/b.exe' } })
-    }
-    if (url === 'https://release-assets.githubusercontent.com/b.exe') {
-      return new Response(new Uint8Array([0x4d]), { status: 206, headers: { 'content-range': 'bytes 0-0/72000' } })
-    }
-    if (url === 'https://gitcode.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe') {
-      return new Response(null, { status: 302, headers: { location: 'https://file-cdn.gitcode.com/b.exe' } })
-    }
-    if (url === 'https://file-cdn.gitcode.com/b.exe') {
-      return new Response(new Uint8Array([0x4d]), { status: 206, headers: { 'content-range': 'bytes 0-0/72000' } })
+    if (url in sizes) {
+      return new Response(new Uint8Array([0x4d]), { status: 206, headers: { 'content-range': `bytes 0-0/${sizes[url]}` } })
     }
     throw new Error(`Unexpected URL: ${url}`)
   }
 
   // 1. Missing GitCode fails when requireGitcode is true
   await assert.rejects(() => prepareAppUpdateBranch({
-    version: '0.6.0',
-    installerPath: installer060.filePath,
-    notesPath: notes060,
-    sourcePath,
-    privateKeyPem,
-    branchDir,
-    requireGitcode: true,
-    fetchImpl,
-    retries: 1,
-    retryDelayMs: 0,
-    validators,
+    version: '0.6.0', installerPath: installer060.filePath, notesPath: notes060, sourcePath, privateKeyPem,
+    branchDir, requireGitcode: true, fetchImpl, retries: 1, retryDelayMs: 0, validators,
   }), /GitCode 安装包直链校验失败/)
 
-  // 2. Initial publish succeeds with GitHub only when GitCode is unavailable and writes both manifest.txt & manifest.json
+  // 2. Initial publish succeeds with GitHub only and writes byte-identical manifest.txt & manifest.json with frontend: null
   const first = await prepareAppUpdateBranch({
-    version: '0.6.0',
-    installerPath: installer060.filePath,
-    notesPath: notes060,
-    sourcePath,
-    privateKeyPem,
-    branchDir,
-    fetchImpl,
-    retries: 1,
-    retryDelayMs: 0,
-    validators,
+    version: '0.6.0', installerPath: installer060.filePath, notesPath: notes060, sourcePath, privateKeyPem,
+    branchDir, fetchImpl, retries: 1, retryDelayMs: 0, validators,
   })
   assert.equal(first.changed, true)
   assert.equal(first.catalogRevision, 1)
@@ -254,22 +250,13 @@ test('prepareAppUpdateBranch publishes dual manifest.txt/manifest.json, skips mi
   const manifestJsonRaw = await readFile(path.join(branchDir, 'manifest.json'), 'utf8')
   const manifestTxtRaw = await readFile(path.join(branchDir, 'manifest.txt'), 'utf8')
   assert.equal(manifestTxtRaw, manifestJsonRaw)
-  const verified1 = validators.verifyOnlineUpdateCatalog(JSON.parse(manifestTxtRaw), source)
-  assert.equal(verified1.application?.sha256, installer060.sha256)
-  assert.equal(verified1.application?.downloads.gitcode, undefined)
+  const wire1 = JSON.parse(Buffer.from(JSON.parse(manifestTxtRaw).payload, 'base64').toString('utf8'))
+  assert.equal(wire1.frontend, null)
 
-  // 3. Re-run with identical state is idempotent and backfills either missing manifest without bumping revision.
+  // 3. Re-run is idempotent and backfills missing alias without bumping revision
   const rerun = await prepareAppUpdateBranch({
-    version: '0.6.0',
-    installerPath: installer060.filePath,
-    notesPath: notes060,
-    sourcePath,
-    privateKeyPem,
-    branchDir,
-    fetchImpl,
-    retries: 1,
-    retryDelayMs: 0,
-    validators,
+    version: '0.6.0', installerPath: installer060.filePath, notesPath: notes060, sourcePath, privateKeyPem,
+    branchDir, fetchImpl, retries: 1, retryDelayMs: 0, validators,
   })
   assert.equal(rerun.changed, false)
   assert.equal(rerun.catalogRevision, 1)
@@ -278,87 +265,195 @@ test('prepareAppUpdateBranch publishes dual manifest.txt/manifest.json, skips mi
     const missing = path.join(branchDir, name)
     await rm(missing)
     const backfilled = await prepareAppUpdateBranch({
-      version: '0.6.0',
-      installerPath: installer060.filePath,
-      notesPath: notes060,
-      sourcePath,
-      privateKeyPem,
-      branchDir,
-      fetchImpl,
-      retries: 1,
-      retryDelayMs: 0,
-      validators,
+      version: '0.6.0', installerPath: installer060.filePath, notesPath: notes060, sourcePath, privateKeyPem,
+      branchDir, fetchImpl, retries: 1, retryDelayMs: 0, validators,
     })
     assert.equal(backfilled.changed, true)
     assert.equal(backfilled.catalogRevision, 1)
     assert.equal(await readFile(missing, 'utf8'), manifestJsonRaw)
   }
 
-  // 4. Subsequent version bumps revision, includes both mirrors, and preserves history
+  // 4. Existing CRLF / compact JSON history file bytes are preserved intact across subsequent publish
+  const historyDir = path.join(branchDir, 'history')
+  const [firstHistoryName] = await readdir(historyDir)
+  const firstHistoryPath = path.join(historyDir, firstHistoryName)
+  const firstHistoryCompactCrlf = `${JSON.stringify(JSON.parse(await readFile(firstHistoryPath, 'utf8')))}\r\n`
+  await writeFile(firstHistoryPath, firstHistoryCompactCrlf, 'utf8')
+
   gitcodeAvailable = true
-  const notes070 = path.join(work, '0.7.0.md')
-  await writeFile(notes070, '# Fy1Sync 0.7.0\n\n## 更新内容\n\n- 双镜像完整发布')
-  const installer070 = await createFakeInstaller(work, 'Fy1Sync-0.7.0-win-x64-nsis.exe', 72_000)
   const second = await prepareAppUpdateBranch({
-    version: '0.7.0',
-    installerPath: installer070.filePath,
-    notesPath: notes070,
-    sourcePath,
-    privateKeyPem,
-    branchDir,
-    fetchImpl,
-    retries: 1,
-    retryDelayMs: 0,
-    validators,
+    version: '0.7.0', installerPath: installer070.filePath, notesPath: notes070, sourcePath, privateKeyPem,
+    branchDir, fetchImpl, retries: 1, retryDelayMs: 0, validators,
   })
   assert.equal(second.changed, true)
   assert.equal(second.catalogRevision, 2)
-  assert.deepEqual(second.includedMirrors, ['github', 'gitcode'])
-  assert.equal((await readdir(path.join(branchDir, 'history'))).length, 2)
-  const verified2 = validators.verifyOnlineUpdateCatalog(JSON.parse(await readFile(path.join(branchDir, 'manifest.txt'), 'utf8')), source)
-  assert.deepEqual(verified2.application?.downloads.gitcode, {
-    url: 'https://gitcode.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe',
-    redirectOrigins: ['https://file-cdn.gitcode.com'],
-  })
+  assert.equal(await readFile(firstHistoryPath, 'utf8'), firstHistoryCompactCrlf)
 
-  // 5. Incompatible or superseded frontend channel (maxAppVersion, bridgeVersion, or revision) is dropped
-  const clientDir = path.join(work, 'client')
-  await mkdir(path.join(clientDir, 'assets'), { recursive: true })
-  await writeFile(path.join(clientDir, 'index.html'), '<!doctype html><html><head><script type="module" src="/assets/index.js"></script></head><body><div id="root"></div></body></html>')
-  await writeFile(path.join(clientDir, 'assets/index.js'), 'console.log("ok")')
+  // 5. Fast path MUST reject alias backfill if history/ has a same-revision payload conflict
+  const conflict = signWireCatalog({
+    kind: 'fy1sync-update-catalog', schemaVersion: 1, revision: 2, frontend: null, application: null,
+  }, privateKeyPem)
+  const conflictPath = path.join(historyDir, conflict.historyName)
+  await writeFile(conflictPath, JSON.stringify(conflict.envelope), 'utf8')
+  await rm(path.join(branchDir, 'manifest.json'))
+  await assert.rejects(() => prepareAppUpdateBranch({
+    version: '0.7.0', installerPath: installer070.filePath, notesPath: notes070, sourcePath, privateKeyPem,
+    branchDir, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+  }), /同版本不同签名/)
+  assert.equal((await readdir(branchDir)).includes('manifest.json'), false)
+  await rm(conflictPath)
 
-  for (const scenario of [
-    { name: 'version-range', revision: 99, maxAppVersion: '0.6.0', frontendBuild: { revision: 1, bridgeVersion: 1 } },
-    { name: 'superseded-revision', revision: 5, maxAppVersion: '0.7.0', frontendBuild: { revision: 5, bridgeVersion: 1 } },
-    { name: 'bridge-mismatch', revision: 99, maxAppVersion: '0.7.0', frontendBuild: { revision: 1, bridgeVersion: 2 } },
-  ]) {
-    const frontendBranch = path.join(work, `frontend-branch-${scenario.name}`)
-    await prepareOnlineUpdateRelease({
-      destination: frontendBranch,
-      privateKeyPath: keys.privatePath,
-      sourcePath,
-      clientDirectory: clientDir,
-      revision: scenario.revision,
-      catalogRevision: 1,
-      minAppVersion: '0.6.0',
-      maxAppVersion: scenario.maxAppVersion,
-      validators,
-    })
-    const upgraded = await prepareAppUpdateBranch({
-      version: '0.7.0',
-      installerPath: installer070.filePath,
-      notesPath: notes070,
-      sourcePath,
-      frontendBuild: scenario.frontendBuild,
-      privateKeyPem,
-      branchDir: frontendBranch,
-      fetchImpl,
-      retries: 1,
-      retryDelayMs: 0,
-      validators,
-    })
-    assert.equal(upgraded.catalogRevision, 2, scenario.name)
-    assert.equal(upgraded.catalog.frontend, null, scenario.name)
-    assert.equal(upgraded.catalog.application?.version, '0.7.0', scenario.name)
+  // 6. History-only branch (both manifest.json and manifest.txt missing) still rejects downgrades and withdrawn reuse
+  const historyOnlyBranch = path.join(work, 'history-only-branch')
+  await mkdir(path.join(historyOnlyBranch, 'history'), { recursive: true })
+  const withdrawnRev3 = signWireCatalog({
+    kind: 'fy1sync-update-catalog', schemaVersion: 1, revision: 3, frontend: null, application: null,
+  }, privateKeyPem)
+  for (const name of await readdir(historyDir)) {
+    await writeFile(path.join(historyOnlyBranch, 'history', name), await readFile(path.join(historyDir, name)))
   }
+  await writeFile(path.join(historyOnlyBranch, 'history', withdrawnRev3.historyName), JSON.stringify(withdrawnRev3.envelope))
+  await assert.rejects(() => prepareAppUpdateBranch({
+    version: '0.6.0', installerPath: installer060.filePath, notesPath: notes060, sourcePath, privateKeyPem,
+    branchDir: historyOnlyBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+  }), /提高应用版本/)
+  await assert.rejects(() => prepareAppUpdateBranch({
+    version: '0.7.0', installerPath: installer070.filePath, notesPath: notes070, sourcePath, privateKeyPem,
+    branchDir: historyOnlyBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+  }), /提高应用版本/)
+
+  // 7. Same-version legacy frontend withdrawal:
+  //    a) Canonical mirror key order (`gitcode`, `github`) bypasses fast path, signs rev+1 with `frontend: null`, and second run is idempotent.
+  const canonicalLegacyBranch = path.join(work, 'legacy-canonical')
+  await mkdir(path.join(canonicalLegacyBranch, 'history'), { recursive: true })
+  const canonicalLegacy = signWireCatalog({
+    application: {
+      arch: 'x64',
+      bytes: installer070.bytes.length,
+      downloads: {
+        gitcode: { redirectOrigins: ['https://file-cdn.gitcode.com'], url: 'https://gitcode.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe' },
+        github: { redirectOrigins: ['https://release-assets.githubusercontent.com'], url: 'https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe' },
+      },
+      notes: sanitizeReleaseNotes(await readFile(notes070, 'utf8')),
+      platform: 'win32',
+      sha256: installer070.sha256,
+      version: '0.7.0',
+    },
+    frontend: { revision: 5, version: '0.7.0+ui.5' },
+    kind: 'fy1sync-update-catalog',
+    revision: 1,
+    schemaVersion: 1,
+  }, privateKeyPem)
+  await writeFile(path.join(canonicalLegacyBranch, 'manifest.txt'), JSON.stringify(canonicalLegacy.envelope))
+  await writeFile(path.join(canonicalLegacyBranch, 'history', canonicalLegacy.historyName), JSON.stringify(canonicalLegacy.envelope))
+
+  const withdrawnFrontend = await prepareAppUpdateBranch({
+    version: '0.7.0', installerPath: installer070.filePath, notesPath: notes070, sourcePath, privateKeyPem,
+    branchDir: canonicalLegacyBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+  })
+  assert.equal(withdrawnFrontend.changed, true)
+  assert.equal(withdrawnFrontend.catalogRevision, 2)
+  assert.equal(withdrawnFrontend.catalog.hasLegacyFrontend, false)
+  assert.equal(await readFile(path.join(canonicalLegacyBranch, 'manifest.json'), 'utf8'), await readFile(path.join(canonicalLegacyBranch, 'manifest.txt'), 'utf8'))
+  const rerunAfterWithdraw = await prepareAppUpdateBranch({
+    version: '0.7.0', installerPath: installer070.filePath, notesPath: notes070, sourcePath, privateKeyPem,
+    branchDir: canonicalLegacyBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+  })
+  assert.equal(rerunAfterWithdraw.changed, false)
+  assert.equal(rerunAfterWithdraw.catalogRevision, 2)
+
+  //    b) Non-canonical mirror key order (`github`, `gitcode`) rejects same-version re-sign and recovers cleanly on version bump.
+  const nonCanonicalLegacyBranch = path.join(work, 'legacy-non-canonical')
+  await mkdir(path.join(nonCanonicalLegacyBranch, 'history'), { recursive: true })
+  const nonCanonicalLegacy = signWireCatalog({
+    kind: 'fy1sync-update-catalog',
+    schemaVersion: 1,
+    revision: 1,
+    frontend: { revision: 5, version: '0.7.0+ui.5' },
+    application: {
+      version: '0.7.0',
+      platform: 'win32',
+      arch: 'x64',
+      sha256: installer070.sha256,
+      bytes: installer070.bytes.length,
+      notes: sanitizeReleaseNotes(await readFile(notes070, 'utf8')),
+      downloads: {
+        github: { url: 'https://github.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe', redirectOrigins: ['https://release-assets.githubusercontent.com'] },
+        gitcode: { url: 'https://gitcode.com/Fy1ng/Fy1Sync/releases/download/v0.7.0/Fy1Sync-0.7.0-win-x64-nsis.exe', redirectOrigins: ['https://file-cdn.gitcode.com'] },
+      },
+    },
+  }, privateKeyPem)
+  await writeFile(path.join(nonCanonicalLegacyBranch, 'manifest.json'), JSON.stringify(nonCanonicalLegacy.envelope))
+  await writeFile(path.join(nonCanonicalLegacyBranch, 'manifest.txt'), JSON.stringify(nonCanonicalLegacy.envelope))
+  await writeFile(path.join(nonCanonicalLegacyBranch, 'history', nonCanonicalLegacy.historyName), JSON.stringify(nonCanonicalLegacy.envelope))
+
+  await assert.rejects(() => prepareAppUpdateBranch({
+    version: '0.7.0', installerPath: installer070.filePath, notesPath: notes070, sourcePath, privateKeyPem,
+    branchDir: nonCanonicalLegacyBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+  }), /提高应用版本/)
+
+  const bumpedAfterNonCanonical = await prepareAppUpdateBranch({
+    version: '0.8.0', installerPath: installer080.filePath, notesPath: notes080, sourcePath, privateKeyPem,
+    branchDir: nonCanonicalLegacyBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+  })
+  assert.equal(bumpedAfterNonCanonical.changed, true)
+  assert.equal(bumpedAfterNonCanonical.catalogRevision, 2)
+  assert.equal(bumpedAfterNonCanonical.catalog.hasLegacyFrontend, false)
+  assert.equal(bumpedAfterNonCanonical.catalog.application?.version, '0.8.0')
+
+  // 8. History byte-cap boundary accounts for actual preserved on-disk bytes (e.g. extra whitespace)
+  const capBranch = path.join(work, 'history-cap-branch')
+  await prepareAppUpdateBranch({
+    version: '0.6.0', installerPath: installer060.filePath, notesPath: notes060, sourcePath, privateKeyPem,
+    branchDir: capBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+  })
+  const capHistoryDir = path.join(capBranch, 'history')
+  const [capFirstName] = await readdir(capHistoryDir)
+  const capFirstPath = path.join(capHistoryDir, capFirstName)
+  const capFirstRaw = JSON.parse(await readFile(capFirstPath, 'utf8'))
+  // Pad existing history file with legitimate JSON whitespace so preserved on-disk size exceeds formatted size.
+  const paddedFirst = `${JSON.stringify(capFirstRaw, null, 2)}${' '.repeat(4096)}\r\n`
+  await writeFile(capFirstPath, paddedFirst, 'utf8')
+  const paddedLen = Buffer.byteLength(paddedFirst)
+  // Pick a cap that fits the reformatted size of both entries, but NOT paddedFirst + new entry.
+  const formattedLen = Buffer.byteLength(`${JSON.stringify(capFirstRaw, null, 2)}\n`)
+  const tightCap = Math.max(paddedLen + 100, formattedLen * 2 + 256)
+  assert.ok(tightCap < paddedLen + formattedLen, 'test cap must fall between reformatted sum and actual preserved+new sum')
+  await assert.rejects(() => prepareAppUpdateBranch({
+    version: '0.7.0', installerPath: installer070.filePath, notesPath: notes070, sourcePath, privateKeyPem,
+    branchDir: capBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators, maxHistoryBytes: tightCap,
+  }), /上限/)
+  assert.deepEqual(await readdir(capHistoryDir), [capFirstName])
+  assert.equal(await readFile(capFirstPath, 'utf8'), paddedFirst)
+
+  // 9. Interrupted history temp write leaves branch history clean, verifiable, and retryable
+  const retryBranch = path.join(work, 'history-retry-branch')
+  await prepareAppUpdateBranch({
+    version: '0.6.0', installerPath: installer060.filePath, notesPath: notes060, sourcePath, privateKeyPem,
+    branchDir: retryBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+  })
+  const retryHistoryDir = path.join(retryBranch, 'history')
+  const historyBeforeFail = await readdir(retryHistoryDir)
+  const manifestBeforeFail = await readFile(path.join(retryBranch, 'manifest.txt'), 'utf8')
+  await assert.rejects(() => prepareAppUpdateBranch({
+    version: '0.7.0', installerPath: installer070.filePath, notesPath: notes070, sourcePath, privateKeyPem,
+    branchDir: retryBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+    writeHistoryTempFile: async (tempPath, bytes) => {
+      // Simulate partial/truncated write failure outside history/.
+      await writeFile(tempPath, bytes.subarray(0, 16))
+      throw new Error('simulated ENOSPC during history write')
+    },
+  }), /simulated ENOSPC/)
+  // No partial/tmp file left in history/ or branch root, and old manifest remains untouched.
+  assert.deepEqual(await readdir(retryHistoryDir), historyBeforeFail)
+  assert.equal((await readdir(retryBranch)).some(name => name.endsWith('.tmp')), false)
+  assert.equal(await readFile(path.join(retryBranch, 'manifest.txt'), 'utf8'), manifestBeforeFail)
+  // Retrying succeeds cleanly on the next run.
+  const retried = await prepareAppUpdateBranch({
+    version: '0.7.0', installerPath: installer070.filePath, notesPath: notes070, sourcePath, privateKeyPem,
+    branchDir: retryBranch, fetchImpl, retries: 1, retryDelayMs: 0, validators,
+  })
+  assert.equal(retried.changed, true)
+  assert.equal(retried.catalogRevision, 2)
+  assert.equal((await readdir(retryHistoryDir)).length, 2)
 })

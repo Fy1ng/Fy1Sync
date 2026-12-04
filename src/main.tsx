@@ -6,7 +6,6 @@ import { SessionProvider } from './app/SessionContext'
 import { Studio } from './studio/Studio'
 import { StartWindow } from './studio/StartWindow'
 import { TitleBar } from './studio/TitleBar'
-import { FrontendReady } from './app/FrontendReady'
 import './studio/titlebar.css'
 
 const PipPage = lazy(() => import('./studio/pip/PipPage'))
@@ -32,7 +31,6 @@ function App(): React.ReactNode {
       <SessionProvider session={sharedSession()}>
         <TitleBar detail="开始菜单" />
         <StartWindow />
-        <FrontendReady />
       </SessionProvider>
     )
   }
@@ -41,7 +39,6 @@ function App(): React.ReactNode {
       <SessionProvider session={sharedSession()}>
         <TitleBar detail="播放画面" />
         <Studio windowMode="split" />
-        <FrontendReady />
       </SessionProvider>
     )
   }
@@ -49,7 +46,6 @@ function App(): React.ReactNode {
     <SessionProvider session={sharedSession()}>
       <TitleBar />
       <Studio />
-      <FrontendReady />
     </SessionProvider>
   )
 }

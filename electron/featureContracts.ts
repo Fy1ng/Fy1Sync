@@ -128,8 +128,6 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   downloadOnlineUpdate: { args: { kind: OnlineUpdateKind }; result: OnlineUpdateState }
   cancelOnlineUpdate: { args: undefined; result: OnlineUpdateState }
   applyOnlineUpdate: { args: { kind: OnlineUpdateKind }; result: { accepted: boolean } }
-  rollbackFrontendUpdate: { args: undefined; result: { accepted: boolean } }
-  reportFrontendReady: { args: { bridgeVersion: number }; result: { accepted: boolean } }
   peerSyncConnect: { args: undefined; result: PeerSyncTransportStatus }
   peerSyncSend: { args: ClientToServerMessage; result: { sent: boolean; error?: string } }
   peerSyncDisconnect: { args: undefined; result: { disconnected: true } }
@@ -155,7 +153,7 @@ export const FEATURE_METHODS = [
   'getDouyinLottery', 'openDouyinLotteryRoom', 'openHuyaOnTvRoom', 'openPlatformRoomInfo',
   'checkAppUpdate', 'getAppUpdateState',
   'getOnlineUpdateState', 'setOnlineUpdateSource', 'checkOnlineUpdate', 'downloadOnlineUpdate',
-  'cancelOnlineUpdate', 'applyOnlineUpdate', 'rollbackFrontendUpdate', 'reportFrontendReady',
+  'cancelOnlineUpdate', 'applyOnlineUpdate',
   ...WORKSPACE_METHODS,
   'peerSyncConnect', 'peerSyncSend', 'peerSyncDisconnect', 'peerSyncStatus',
 ] as const satisfies readonly FeatureMethod[]
