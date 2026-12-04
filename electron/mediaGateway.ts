@@ -58,7 +58,7 @@ export class MediaGateway {
     if (this.closed) throw new Error('媒体转发服务已关闭')
     // Isolate diagnostics per FFmpeg input while preserving its frozen route decisions.
     const lifetime = new AbortController()
-    const inputNetwork: NetworkContext = { route: target => network.route(target), media: network.media,
+    const inputNetwork: NetworkContext = { route: (target, options) => network.route(target, options), media: network.media,
       signal: network.signal ? AbortSignal.any([network.signal, lifetime.signal]) : lifetime.signal }
     return {
       url: listener.registry.register(url, headers ? { ...headers } : undefined, inputNetwork, access),

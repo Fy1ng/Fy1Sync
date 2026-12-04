@@ -74,13 +74,17 @@ describe('network preference service validation', () => {
     expect(f.set).toHaveBeenCalledWith('direct', media)
     await expect(f.service.invoke('setNetworkPreferences', { domesticRouting: 'direct', media: { ...media, accountCookies: true } }))
       .resolves.toMatchObject({ ok: false, code: 'invalid-arguments' })
-    // Step-2 fields must be rejected in both set and patch payloads.
-    await expect(f.service.invoke('setNetworkPreferences', { domesticRouting: 'direct', media: { ...media, twitchDirectSegments: true } }))
+    // Step-2 boolean flags accept valid booleans and reject non-boolean values in both set and patch payloads.
+    await expect(f.service.invoke('setNetworkPreferences', { domesticRouting: 'direct', media: { ...media, twitchDirectSegments: true, youtubePreferLowBitrate: true } }))
+      .resolves.toMatchObject({ ok: true })
+    await expect(f.service.invoke('setNetworkPreferences', { patch: { media: { twitchDirectSegments: false, youtubePreferLowBitrate: true } } }))
+      .resolves.toMatchObject({ ok: true })
+    await expect(f.service.invoke('setNetworkPreferences', { domesticRouting: 'direct', media: { ...media, twitchDirectSegments: 'true' } }))
       .resolves.toMatchObject({ ok: false, code: 'invalid-arguments' })
-    await expect(f.service.invoke('setNetworkPreferences', { patch: { media: { youtubePreferLowBitrate: true } } }))
+    await expect(f.service.invoke('setNetworkPreferences', { patch: { media: { youtubePreferLowBitrate: 1 } } }))
       .resolves.toMatchObject({ ok: false, code: 'invalid-arguments' })
-    expect(f.set).toHaveBeenCalledOnce()
-    expect(f.patch).not.toHaveBeenCalled()
+    expect(f.set).toHaveBeenCalledTimes(2)
+    expect(f.patch).toHaveBeenCalledOnce()
   })
 
   it('patches, masks, round-trips and clears per-platform proxy URLs through IPC while rejecting forged sentinels', async () => {

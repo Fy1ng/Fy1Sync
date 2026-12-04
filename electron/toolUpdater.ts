@@ -144,12 +144,13 @@ function validateProxyUrl(raw?: string): { ok: true; protocol: 'http' | 'https' 
 }
 
 function sanitizeRouteCandidate(route: NetworkRoute): NetworkRoute {
-  if (route.kind !== 'http' && route.kind !== 'socks5') return route
+  if (route.kind === 'direct') return { kind: 'direct' }
+  if (route.kind === 'unsupported') return { kind: 'unsupported', ...(route.reason ? { reason: route.reason } : {}) }
   const check = validateProxyUrl(route.proxyUrl)
   if (!check.ok) return { kind: 'unsupported', reason: 'proxy-type-unsupported' }
   if (route.kind === 'socks5' && check.protocol !== 'socks5') return { kind: 'unsupported', reason: 'proxy-type-unsupported' }
   if (route.kind === 'http' && check.protocol === 'socks5') return { kind: 'unsupported', reason: 'proxy-type-unsupported' }
-  return route
+  return { kind: route.kind, proxyUrl: route.proxyUrl }
 }
 
 function sanitizeNetworkRoute(route: NetworkRoute): NetworkRoute {

@@ -578,12 +578,19 @@ function withSourceRule(media: MediaNetworkOptions, rule: MediaSourceRule): Medi
 
 type NetworkDraftValues = { domesticRouting: NetworkPreferenceState['domesticRouting']; media: MediaNetworkOptions }
 
-function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetworkOptions & { youtubeProxyUrl: string; twitchProxyUrl: string } {
+function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetworkOptions & {
+  youtubeProxyUrl: string
+  twitchProxyUrl: string
+  twitchDirectSegments: boolean
+  youtubePreferLowBitrate: boolean
+} {
   return {
     ...DEFAULT_MEDIA_NETWORK,
     ...media,
     youtubeProxyUrl: media?.youtubeProxyUrl ?? '',
     twitchProxyUrl: media?.twitchProxyUrl ?? '',
+    twitchDirectSegments: media?.twitchDirectSegments ?? false,
+    youtubePreferLowBitrate: media?.youtubePreferLowBitrate ?? false,
   }
 }
 
@@ -926,6 +933,20 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
             onChange={value => change('twitchProxyUrl', value)}
           />
         </>}
+        <Switch
+          label="Twitch 视频分片尝试直连"
+          detail="控制面走代理，视频分片优先直连以节省代理流量；直连失败或超时自动回退代理"
+          checked={draft.twitchDirectSegments}
+          disabled={pending || !state}
+          onChange={value => change('twitchDirectSegments', value)}
+        />
+        <Switch
+          label="YouTube 省流编码优先（AV1／VP9）"
+          detail="同画质优先选用低码率 AV1 或 VP9 编码（约省 25%–35% 流量），默认关闭以保持 1080p 快启；不可用或无法解码时自动回退兼容流"
+          checked={draft.youtubePreferLowBitrate}
+          disabled={pending || !state}
+          onChange={value => change('youtubePreferLowBitrate', value)}
+        />
         <Switch label="代理连接失败后允许直连" checked={draft.fallbackDirect} disabled={pending || !state}
           onChange={value => change('fallbackDirect', value)} />
         <Switch label="校验取流服务器证书" checked={draft.verifyTls} disabled={pending || !state}

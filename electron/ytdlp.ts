@@ -482,7 +482,7 @@ export class YtDlpRunner {
                 try {
                   const adaptiveInfo = await extract('web', 'adaptive', supplementaryContext)
                   finishCheckpoint?.({ keep: !supplementaryInvalidated, allowAuthLoss: false })
-                  info = mergeAdaptiveFormats(info, adaptiveInfo)
+                  info = mergeAdaptiveFormats(info, adaptiveInfo, Boolean(context.media?.youtubePreferLowBitrate))
                 } catch (error) {
                   supplementaryFailed = true
                   if (finishCheckpoint) finishCheckpoint({ keep: false })
@@ -564,7 +564,7 @@ export class YtDlpRunner {
         '--extractor-args', 'youtube:player_client=web_safari']
       const recovered = await this.runChild(executable, [...args.slice(0, -2), ...fallbackArgs, ...args.slice(-2)], 'hls-fallback', proxyUrl, supplementaryContext)
       finishCheckpoint?.({ keep: !supplementaryInvalidated, allowAuthLoss: false })
-      return mergeAdaptiveFormats(info, recovered)
+      return mergeAdaptiveFormats(info, recovered, Boolean(context.media?.youtubePreferLowBitrate))
     } catch (error) {
       finishCheckpoint?.({ keep: false })
       if (this.disposed || context.signal?.aborted) throw error
@@ -880,10 +880,9 @@ export class YtDlpRunner {
 }
 
 /**
- * Keep default-client HLS when available, otherwise recover compatible HLS from the
- * same broadcast's web extraction. Append only supported adaptive video/audio pairs.
+ * Recover HLS and adaptive tracks for the same broadcast while retaining explicit format IDs.
  */
-export function mergeAdaptiveFormats(hlsInfo: unknown, adaptiveInfo: unknown): unknown {
+export function mergeAdaptiveFormats(hlsInfo: unknown, adaptiveInfo: unknown, preferLowBitrate = false): unknown {
   const hls = hlsInfo && typeof hlsInfo === 'object' ? hlsInfo as Record<string, unknown> : null
   const adaptive = adaptiveInfo && typeof adaptiveInfo === 'object' ? adaptiveInfo as Record<string, unknown> : null
   if (!hls || !adaptive || !Array.isArray(hls.formats) || !Array.isArray(adaptive.formats)) return hlsInfo
@@ -903,25 +902,25 @@ export function mergeAdaptiveFormats(hlsInfo: unknown, adaptiveInfo: unknown): u
     ]
     best = recovered[0]
   }
-  let bestSeparated = best ? undefined : youtubeSeparatedHlsFormats({ ...hls, formats: baseFormats }, 0)[0]
-  if (!best && !bestSeparated) {
-    const recoveredSeparated = youtubeSeparatedHlsFormats(adaptiveInfo, 0)
-    if (recoveredSeparated.length) {
-      const recoveredIds = new Set(recoveredSeparated.map(format => format.format_id))
-      const audioUrl = recoveredSeparated[0]!.audioUrl
-      const extraSeparated = (adaptive.formats as Record<string, unknown>[]).filter(format =>
-        recoveredIds.has(String(format?.format_id)) || format?.url === audioUrl)
-      const extraSeparatedIds = new Set(extraSeparated.map(format => String(format?.format_id)))
-      baseFormats = [...baseFormats.filter(format => !extraSeparatedIds.has(String(format?.format_id))), ...extraSeparated]
-      bestSeparated = recoveredSeparated[0]
-    }
-  }
-  const accepted = youtubeAdaptiveFormats(adaptiveInfo, Math.max(best?.height ?? 0, bestSeparated?.height ?? 0))
-  if (!accepted.length) return baseFormats === hls.formats ? hlsInfo : { ...hls, formats: baseFormats }
-  const ids = new Set(accepted.flatMap((format) => [format.format_id]))
-  const audioUrl = accepted[0]!.adaptive!.audioUrl
-  const extra = (adaptive.formats as Record<string, unknown>[]).filter((format) =>
-    ids.has(String(format.format_id)) || format.url === audioUrl)
+  const recoveredSeparated = youtubeSeparatedHlsFormats(adaptiveInfo, 0, preferLowBitrate, true)
+  const bestSeparatedHeight = best
+    ? 0
+    : Math.max(
+        youtubeSeparatedHlsFormats({ ...hls, formats: baseFormats }, 0)[0]?.height ?? 0,
+        recoveredSeparated[0]?.height ?? 0,
+      )
+  const accepted = youtubeAdaptiveFormats(
+    adaptiveInfo,
+    preferLowBitrate ? 0 : Math.max(best?.height ?? 0, bestSeparatedHeight),
+    preferLowBitrate,
+    true,
+  )
+  const renditions = [...recoveredSeparated, ...accepted]
+  if (!renditions.length) return baseFormats === hls.formats ? hlsInfo : { ...hls, formats: baseFormats }
+  const videoIds = new Set(renditions.map(format => format.format_id))
+  const audioUrls = new Set(renditions.map(format => format.audioUrl ?? format.adaptive?.audioUrl).filter(Boolean))
+  const extra = (adaptive.formats as Record<string, unknown>[]).filter(format =>
+    videoIds.has(String(format?.format_id)) || (typeof format?.url === 'string' && audioUrls.has(format.url)))
   const extraIds = new Set(extra.map(format => String(format.format_id)))
   return { ...hls, formats: [...baseFormats.filter(format => !extraIds.has(String(format.format_id))), ...extra] }
 }

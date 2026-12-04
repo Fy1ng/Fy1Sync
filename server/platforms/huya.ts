@@ -121,7 +121,7 @@ function replayTitle(value: unknown): boolean {
 }
 
 // The original bitrate remains the stable menu id; HEVC may have a different CDN ratio.
-type HuyaQuality = QualityOption & { hevcRatio?: number }
+type HuyaQuality = Omit<QualityOption, 'videoCodec'> & { videoCodec?: 'hevc'; hevcRatio?: number }
 
 const HUYA_4K_LABEL = /(?:(?<![0-9a-z])|(?<=(?<![a-z])(?:hdr|sdr|uhd|vip|svip|hevc|avc)))(?:4k(?!bps)(?=$|[^a-z]|vip|svip|hdr|sdr|uhd|hevc|avc)|2160p(?=$|[^a-z]|vip|svip|hdr|sdr|uhd|hevc|avc))/i
 const HUYA_VIP_LABEL = /(?:(?<![a-z])|(?<=4k|2k|hdr|sdr|1080p|2160p|[0-9]m|[0-9]p))s?vip(?=$|[^a-z]|hdr|sdr|4k|2k|hevc|avc)|(?<!非)会员|(?<!非)付费/i
@@ -159,7 +159,7 @@ function huyaClarityTier(option: Pick<QualityOption, 'id' | 'height'>): number {
 }
 
 function huyaCodecRank(option: Pick<QualityOption, 'videoCodec' | 'hdr'>): number {
-  if (!option.videoCodec) return 3
+  if (option.videoCodec !== 'hevc') return 3
   return option.hdr ? 1 : 2
 }
 

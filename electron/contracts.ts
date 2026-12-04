@@ -4,7 +4,7 @@ import type { NetworkPreferencePatch, NetworkPreferenceState } from './networkPr
 import type {
   ApiResult, HealthInfo,
 } from '../src/app/apiClient'
-import type { ResolveResult } from '../server/platforms/types'
+import type { ResolveResult, YouTubeLowBitrateCodec } from '../server/platforms/types'
 import type { DirectStreamOptions } from '../src/core/directStream'
 import type { SourceRole } from '../src/core/types'
 import type { BufferState } from './bufferManager'
@@ -62,7 +62,7 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   setNetworkPreferences: { args: { domesticRouting: DomesticRouting; media?: MediaNetworkOptions } | { patch: NetworkPreferencePatch }; result: NetworkPreferenceState }
   getDecoderPreferences: { args: undefined; result: DecoderPreferenceState }
   setDecoderPreferences: { args: DecoderPreferenceUpdate; result: DecoderPreferenceState }
-  resolve: { args: { input: string; platform?: string; role?: SourceRole; quality?: string; preferAdaptive?: boolean; direct?: DirectStreamOptions }; result: ResolveResult }
+  resolve: { args: { input: string; platform?: string; role?: SourceRole; quality?: string; preferAdaptive?: boolean; direct?: DirectStreamOptions; excludeVideoCodecs?: YouTubeLowBitrateCodec[] }; result: ResolveResult }
   switchQuality: { args: { role: SourceRole; quality: string }; result: ResolveResult }
   stopBuffer: { args: { role: SourceRole }; result: { ok: true } }
   reconnectDanmaku: { args: { room: string }; result: { room: string } }

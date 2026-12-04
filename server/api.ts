@@ -1,7 +1,7 @@
 /** Main-process services without Electron imports or a network listener. */
 
 import { InvalidNetworkPreferencePatch, isDomesticRouting, type NetworkPreferencePatch, type NetworkPreferencesService } from '../electron/networkPreferences'
-import { DEFAULT_MEDIA_NETWORK, isOptionalMediaProxyKey, timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, isOptionalMediaBooleanKey, isOptionalMediaOptionKey, timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
 import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
 import { MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
 import { isRtmpScheme } from '../src/core/rtmpUrl'
@@ -20,6 +20,7 @@ import { mediaRequestPolicy, type ProxyConfig } from './config'
 import { mediaChild, mediaEntry, type MediaAccess } from './mediaAccess'
 import { DanmakuRelay } from './danmaku/relay'
 import { detectPlatform, resolveStream, type PlatformKind, type ResolveResult } from './platforms'
+import { parseExcludeVideoCodecs, type YouTubeLowBitrateCodec } from './platforms/types'
 import { isYouTubeFormatFailure, isYouTubeRefusal, YOUTUBE_FORMAT_FAILURES, YOUTUBE_REFUSALS } from './platforms/youtube'
 import { checkUrlSyntax, ProxyError, safeFetch } from './safeFetch'
 import type { SourceRole } from '../src/core/types'
@@ -44,7 +45,7 @@ import { bilibiliEmoteUnique, bilibiliMessageReply, bilibiliMessageRoom, bilibil
 import { HardwareAccelerationError, type HardwareAccelerationService } from '../electron/startupGuard'
 
 export interface AcquisitionService {
-  resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions): Promise<ResolveResult>
+  resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions, confirmedRoom?: string, excludeVideoCodecs?: YouTubeLowBitrateCodec[]): Promise<ResolveResult>
   switchQuality(role: SourceRole, quality: string): Promise<ResolveResult>
   stop(role: SourceRole): Promise<void>
   subscribe(listener: (state: BufferState) => void): () => void
@@ -130,7 +131,10 @@ function isNetworkPreferencePatch(value: unknown): value is NetworkPreferencePat
   const { domesticRouting, media, sourceRules } = value
   if (domesticRouting !== undefined && !isDomesticRouting(domesticRouting)) return false
   if (media !== undefined && (!record(media) || Object.entries(media).some(([key, field]) =>
-    key === 'sourceRules' || (!Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaProxyKey(key)) || field === undefined))) return false
+    key === 'sourceRules'
+    || (!Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaOptionKey(key))
+    || field === undefined
+    || (isOptionalMediaBooleanKey(key) && typeof field !== 'boolean')))) return false
   return sourceRules === undefined || (fields(sourceRules, ['upsert', 'remove'])
     && validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, sourceRules: sourceRules.upsert }) && Array.isArray(sourceRules.upsert)
     && Array.isArray(sourceRules.remove) && sourceRules.remove.every(origin => typeof origin === 'string'))
@@ -553,9 +557,13 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             }
           }
           case 'resolve': {
-            if (!fields(args, ['input'], ['platform', 'role', 'quality', 'preferAdaptive', 'direct'])) return fail('invalid-arguments', '媒体解析参数无效')
+            if (!fields(args, ['input'], ['platform', 'role', 'quality', 'preferAdaptive', 'direct', 'excludeVideoCodecs'])) return fail('invalid-arguments', '媒体解析参数无效')
             if (typeof args.input !== 'string' || args.input.trim().length === 0) {
               return fail('missing-input', '缺少要解析的地址或频道名')
+            }
+            const excludeVideoCodecs = parseExcludeVideoCodecs(args.excludeVideoCodecs)
+            if (excludeVideoCodecs === null) {
+              return fail('invalid-arguments', '视频编码排除参数无效')
             }
             if (args.input.length > MAX_MEDIA_INPUT_LENGTH || (args.platform !== undefined && !isPlatform(args.platform))
               || (args.role !== undefined && !isRole(args.role))
@@ -581,11 +589,13 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               const role = args.role as SourceRole ?? 'official'
               const platform = args.platform as PlatformKind | undefined
               const quality = args.quality as string | undefined
-              const resolved = directOptions
-                ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions)
-                : args.preferAdaptive !== undefined
-                  ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean)
-                  : await deps.acquisition.resolve(input, platform, role, quality)
+              const resolved = excludeVideoCodecs
+                ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions, undefined, excludeVideoCodecs)
+                : directOptions
+                  ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions)
+                  : args.preferAdaptive !== undefined
+                    ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean)
+                    : await deps.acquisition.resolve(input, platform, role, quality)
               return { ok: true, value: sanitizedFailure(resolved) }
             }
             if (fixturePath(input) && (args.platform === undefined || args.platform === 'direct')) {

@@ -39,7 +39,7 @@ export interface DecoderRuntimeSummary {
 export interface RoleCodecSummary {
   qualityLabel: string | null
   declaredFps: number | null
-  videoCodec: 'AVC' | 'HEVC' | 'AV1' | null
+  videoCodec: 'AVC' | 'HEVC' | 'AV1' | 'VP9' | null
   audioCodec: 'AAC' | 'E-AC-3' | 'Opus' | null
   hdr: boolean
   attachMode: string | null
@@ -118,7 +118,7 @@ const VALID_BUFFER_PHASES: ReadonlySet<BufferPhase> = new Set([
 ])
 
 // Strict allowlist for known platform quality tokens (blocks URLs, protocol-relative paths, domains, tokens, and file paths).
-const SAFE_QUALITY_LABEL_RE = /^(?:自动|原画|蓝光|超清|高清|流畅|标清|极速|杜比|真彩|臻彩|HDR|SDR|HEVC|AVC|AV1|(?:2K|4K|8K)(?:(?:120|60|50|30|25)(?:fps|FPS|帧)?)?|\d{3,4}[pP](?:(?:120|60|50|30|25)(?:fps|FPS|帧)?)?|\d+(?:\.\d+)?[MK]|\d+(?:fps|FPS|帧)|[\s()（）·+-])+$/
+const SAFE_QUALITY_LABEL_RE = /^(?:自动|原画|蓝光|超清|高清|流畅|标清|极速|杜比|真彩|臻彩|HDR|SDR|HEVC|AVC|AV1|VP9|(?:2K|4K|8K)(?:(?:120|60|50|30|25)(?:fps|FPS|帧)?)?|\d{3,4}[pP](?:(?:120|60|50|30|25)(?:fps|FPS|帧)?)?|\d+(?:\.\d+)?[MK]|\d+(?:fps|FPS|帧)|[\s()（）·+-])+$/
 const SAFE_HLS_LABEL_RE = /^(?:自动(?:（(?:\d{3,4}[pP]|\d+\s*kbps)）)?|\d{3,4}[pP](?:\s*\(\d+×\d+(?:\s*·\s*\d+\s*kbps)?\))?|\d+\s*kbps)$/
 const FORBIDDEN_LABEL_CHARS_RE = /[/:\\?=&@#%<>"'`~|;]/
 
@@ -290,8 +290,10 @@ export function describeRoleCodec(state: RoleState): RoleCodecSummary {
   let videoCodec: RoleCodecSummary['videoCodec'] = null
   if (descriptor.videoCodec === 'hevc' || selectedSource?.videoCodec === 'hevc' || /\bHEVC\b/i.test(qualityLabel ?? '')) {
     videoCodec = 'HEVC'
-  } else if (/\bAV1\b/i.test(qualityLabel ?? '')) {
+  } else if (descriptor.videoCodec === 'av1' || selectedSource?.videoCodec === 'av1' || /\bAV1\b/i.test(qualityLabel ?? '')) {
     videoCodec = 'AV1'
+  } else if (descriptor.videoCodec === 'vp9' || selectedSource?.videoCodec === 'vp9' || /\bVP9\b/i.test(qualityLabel ?? '')) {
+    videoCodec = 'VP9'
   } else if (descriptor.platform && AVC_DEFAULT_PLATFORMS.has(descriptor.platform) && (selectedSource || state.status === 'ready')) {
     videoCodec = 'AVC'
   }

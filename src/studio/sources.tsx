@@ -24,6 +24,7 @@ import { streamFailureHint } from '../../server/networkFailure'
 import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
 import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
 import { isHlsNonDecodeMediaError, type MediaError } from '../media/hlsController'
+import { detectUnsupportedYoutubeCodecs } from '../media/quality'
 import { ErrorActionRow } from '../ui/ErrorDetails'
 import { bufferStatusText } from '../ui/bufferStatus'
 import { refreshLoginStatus } from './login/status'
@@ -460,11 +461,19 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     const platformOf = parsed.platform
     try {
       const youtubeQuality = parsed.platform === 'youtube' ? youtubeResolveQuality(session.settings) : null
-      const result = await apiClient.resolve(
-        parsed.url, parsed.platform, role, youtubeQuality?.quality,
-        youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
-        ...(hasDirectOptions(direct) ? [direct] : []),
-      )
+      const excludeVideoCodecs = parsed.platform === 'youtube' ? detectUnsupportedYoutubeCodecs() : []
+      const result = excludeVideoCodecs.length > 0
+        ? await apiClient.resolve(
+            parsed.url, parsed.platform, role, youtubeQuality?.quality,
+            youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
+            hasDirectOptions(direct) ? direct : undefined,
+            excludeVideoCodecs,
+          )
+        : await apiClient.resolve(
+            parsed.url, parsed.platform, role, youtubeQuality?.quality,
+            youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
+            ...(hasDirectOptions(direct) ? [direct] : []),
+          )
       if (generation !== session.sourceRevision(role)) return false
       if (!result.ok) {
         const detail = errorDetails(result)

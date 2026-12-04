@@ -41,6 +41,7 @@ const FIXED_FAILURES: Record<string, { stage: StreamFailureStage; message: strin
   'socks4-unsupported': { stage: 'proxy', message: '当前不支持系统代理的 SOCKS4 类型，请改用 SOCKS5 或 HTTP' },
   'proxy-type-unsupported': { stage: 'proxy', message: '系统代理类型或地址不受支持，请检查代理设置' },
   'source-resolve-failed': { stage: 'resolve', message: '无法获取直播地址' },
+  'youtube-fallback-exhausted': { stage: 'resolve', message: 'YouTube 省流与兼容直播流均不可用，请切换画质或稍后重试' },
   'huya-no-untried-cdn': { stage: 'resolve', message: '虎牙当前画质暂无其他可用线路' },
   'http-failed': { stage: 'http', message: '媒体服务器请求失败' },
   'upstream-request-failed': { stage: 'connect', message: '媒体服务器请求失败，请稍后重试' },
@@ -92,6 +93,7 @@ const NON_RETRYABLE_FIXED_CODES = new Set([
   'socks4-unsupported',
   'proxy-type-unsupported',
   'rtmp-encrypted-unsupported',
+  'youtube-fallback-exhausted',
 ])
 
 function refusalReasonFor(value: unknown): string | undefined {

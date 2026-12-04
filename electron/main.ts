@@ -830,6 +830,12 @@ async function start(): Promise<void> {
   const acquisition = new Acquisition({ buffer, logins: playbackLogins, diagnostics,
     runYtDlp: (url, adaptive, context, diagnostic) => ytdlp.resolve(url, adaptive, context, diagnostic), network: platform => network.mediaContext(platform),
     mediaInput: (url, headers, context, access) => gateway.register(url, headers, context, access), proxy, resolveDouyuRoom: offlineE2e ? roomResolver.resolve : undefined,
+    preferHardwareCodecs: () => {
+      const startupDisabled = startupGuard ? !startupGuard.hardwareAccelerationState().enabled : false
+      return !hardwareAccelerationDisabled
+        && !startupDisabled
+        && effectiveDecoderPreferenceState(decoderPreferences.get(), startupDisabled).effectiveMode !== 'software'
+    },
     ensureTools: async (platform) => {
       if (offlineE2e) throw new Error('默认离线测试禁止真实平台取流')
       await locateTool('ffmpeg', toolSettings, process.env, toolContext)
