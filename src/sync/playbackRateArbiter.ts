@@ -40,6 +40,11 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
 }
 
+function quantizeArbitratedRate(raw: number): number {
+  if (!Number.isFinite(raw) || Math.abs(raw - 1) < 1e-4) return 1
+  return Math.round(clamp(raw, MIN_ARBITRATED_RATE, MAX_ARBITRATED_RATE) * 1000) / 1000
+}
+
 export class PlaybackRateArbiter {
   private readonly liveCatchup: Record<SourceRole, number | null> = { official: null, commentary: null }
   private peerGroupRate = 1
@@ -148,9 +153,21 @@ export class PlaybackRateArbiter {
   effectiveRate(role: SourceRole): number {
     const catchup = this.liveCatchup[role]
     if (catchup !== null) return catchup
-    const combined = this.peerGroupRate * this.localNudge[role]
-    if (Math.abs(combined - 1) < 1e-4) return 1
-    return Math.round(clamp(combined, MIN_ARBITRATED_RATE, MAX_ARBITRATED_RATE) * 1000) / 1000
+    return quantizeArbitratedRate(this.peerGroupRate * this.localNudge[role])
+  }
+
+  /**
+   * Projected inter-stream rate differential (seconds/second) assuming the target role applies
+   * `nudgeRate` and the sibling carries no local nudge (`localNudge = 1`) under the current
+   * `peerGroupRate`. Returns `0` while exclusive live catch-up is active to signal that local
+   * nudging is disallowed (not the live catch-up differential itself).
+   */
+  projectedNudgeSpeed(_role: SourceRole, nudgeRate: number): number {
+    if (this.liveCatchup.official !== null || this.liveCatchup.commentary !== null) return 0
+    const clampedNudge = clamp(nudgeRate, 0.95, 1.05)
+    const peerEffective = quantizeArbitratedRate(this.peerGroupRate)
+    const roleEffective = quantizeArbitratedRate(this.peerGroupRate * clampedNudge)
+    return Math.round(Math.abs(roleEffective - peerEffective) * 1000) / 1000
   }
 
   snapshot(): RateArbiterSnapshot {

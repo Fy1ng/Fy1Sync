@@ -32,15 +32,31 @@ export interface FrameMeasureRequest {
 interface Anchor { media: number; wall: number; rate: number }
 interface CaptureRevision {
   sourceGeneration: number
+  attachmentGeneration?: number
   observationRevision: number
   continuity: string
   seekRevision: number
+  nativeSeekRevision?: number
 }
 interface CaptureObservation extends Anchor {
   historyEpoch: string
   shortEpoch: string
   continuity: string
   seekRevision: number
+  nativeSeekRevision: number
+}
+interface PendingExternalJump {
+  historyEpoch: string
+  continuity: string
+  confirmedJump: boolean
+  preJump: Anchor
+  atWall: number
+}
+interface RecentContinuityChange {
+  historyEpoch: string
+  continuity: string
+  preBoundary: Anchor
+  atWall: number
 }
 interface SamplerOptions {
   video(role: SourceRole): HTMLVideoElement
@@ -75,6 +91,7 @@ const WORKER_RESTART_BACKOFF_MS = [250, 1_000, 3_000, 8_000] as const
 const MAX_WORKER_RESTARTS = 5
 const WORKER_STABILITY_MS = 30_000
 const SOFT_ERROR_COOLDOWN_MS = 500
+const BOUNDARY_CORRELATION_WINDOW_MS = 5_000
 
 /**
  * Shared single-grabber frame hub feeding both local dual-stream matching and
@@ -93,6 +110,9 @@ export class FrameHashSampler {
   private readonly stops: (() => void)[] = []
   private readonly observations: Partial<Record<SourceRole, CaptureObservation>> = {}
   private readonly historyVersion = { official: 0, commentary: 0 }
+  private readonly shortWindowVersion = { official: 0, commentary: 0 }
+  private readonly pendingExternalJump: Record<SourceRole, PendingExternalJump | null> = { official: null, commentary: null }
+  private readonly recentContinuityChange: Record<SourceRole, RecentContinuityChange | null> = { official: null, commentary: null }
   private readonly frameSeq: Record<SourceRole, number> = { official: 0, commentary: 0 }
   private readonly inFlight: Record<SourceRole, { id: number; seq: number; epoch: string } | null> = { official: null, commentary: null }
   private readonly lastCapture = { official: -Infinity, commentary: -Infinity }
@@ -125,11 +145,16 @@ export class FrameHashSampler {
         const { regions, masks } = options.config()
         const roi = regions[role] ?? FULL_FRAME_ROI
         const historyVersion = this.historyVersion[role]
+        const shortWindowVersion = this.shortWindowVersion[role]
         void this.grabbers[role].grabScaledAsync(video, roi, 128, media).then(result => {
           if (!result.ok || !this.canCapture(role) || this.fatalError || !this.worker
             || !(options.activeRoles?.() ?? SOURCE_ROLES).includes(role)) return
           const latest = this.captureEpochs(role)
-          if (latest.shortEpoch !== observation.shortEpoch || this.historyVersion[role] !== historyVersion) return
+          if (
+            latest.shortEpoch !== observation.shortEpoch
+            || this.historyVersion[role] !== historyVersion
+            || this.shortWindowVersion[role] !== shortWindowVersion
+          ) return
           const id = ++this.id
           const seq = ++this.frameSeq[role]
           this.inFlight[role] = { id, seq, epoch: observation.shortEpoch }
@@ -161,11 +186,14 @@ export class FrameHashSampler {
     }
     for (const role of SOURCE_ROLES) {
       delete this.observations[role]
+      this.pendingExternalJump[role] = null
+      this.recentContinuityChange[role] = null
       ++this.frameSeq[role]
       this.inFlight[role] = null
       this.lastCapture[role] = -Infinity
       delete this.anchors[role]
       this.historyVersion[role]++
+      this.shortWindowVersion[role]++
     }
     let worker: Worker
     try {
@@ -223,11 +251,14 @@ export class FrameHashSampler {
     }
     for (const role of SOURCE_ROLES) {
       delete this.observations[role]
+      this.pendingExternalJump[role] = null
+      this.recentContinuityChange[role] = null
       ++this.frameSeq[role]
       this.inFlight[role] = null
       this.lastCapture[role] = -Infinity
       delete this.anchors[role]
       this.historyVersion[role]++
+      this.shortWindowVersion[role]++
       this.grabbers[role].cancel()
     }
     this.resolveAllPendingNull()
@@ -268,37 +299,126 @@ export class FrameHashSampler {
   resetRole(role: SourceRole): void {
     delete this.observations[role]
     delete this.anchors[role]
+    this.pendingExternalJump[role] = null
+    this.recentContinuityChange[role] = null
     this.lastCapture[role] = -Infinity
     ++this.frameSeq[role]
     this.inFlight[role] = null
     this.historyVersion[role]++
+    this.shortWindowVersion[role]++
     this.grabbers[role].cancel()
     this.post({ type: 'reset', role })
   }
 
+  private resetShortWindow(role: SourceRole, clearInFlight = true): void {
+    this.lastCapture[role] = -Infinity
+    ++this.frameSeq[role]
+    if (clearInFlight) this.inFlight[role] = null
+    delete this.anchors[role]
+    this.shortWindowVersion[role]++
+    this.grabbers[role].cancel()
+    this.post({ type: 'reset', role, preserveHistory: true })
+  }
+
   private captureEpochs(role: SourceRole) {
     const video = this.options.video(role)
-    const { sourceGeneration, observationRevision, continuity, seekRevision } = this.options.revision(role)
-    const historyEpoch = `${sourceGeneration}:${video.videoWidth}x${video.videoHeight}`
-    return { historyEpoch, shortEpoch: `${historyEpoch}:${observationRevision}:${continuity}`, continuity, seekRevision }
+    const {
+      sourceGeneration,
+      attachmentGeneration = 0,
+      observationRevision,
+      continuity,
+      seekRevision,
+      nativeSeekRevision = 0,
+    } = this.options.revision(role)
+    const historyEpoch = `${sourceGeneration}:${attachmentGeneration}:${video.videoWidth}x${video.videoHeight}`
+    return {
+      historyEpoch,
+      shortEpoch: `${historyEpoch}:${observationRevision}:${continuity}:${nativeSeekRevision}`,
+      continuity,
+      seekRevision,
+      nativeSeekRevision,
+    }
   }
 
   private observe(role: SourceRole, media: number, wall: number): CaptureObservation {
     const previous = this.observations[role]
     const next = { ...this.captureEpochs(role), media, wall, rate: this.options.video(role).playbackRate }
-    if (previous && previous.shortEpoch !== next.shortEpoch) {
-      const jumpedAtBoundary = previous.continuity !== next.continuity && previous.seekRevision === next.seekRevision
-        && !isContinuousPlaybackPosition(previous.media, media, wall - previous.wall, previous.rate)
-      if (previous.historyEpoch !== next.historyEpoch || jumpedAtBoundary) {
+    const existingPending = this.pendingExternalJump[role]
+    if (existingPending && (existingPending.historyEpoch !== next.historyEpoch || wall - existingPending.atWall > BOUNDARY_CORRELATION_WINDOW_MS)) {
+      this.pendingExternalJump[role] = null
+    }
+    const existingRecent = this.recentContinuityChange[role]
+    if (existingRecent && (existingRecent.historyEpoch !== next.historyEpoch || wall - existingRecent.atWall > BOUNDARY_CORRELATION_WINDOW_MS)) {
+      this.recentContinuityChange[role] = null
+    }
+    if (previous) {
+      if (previous.historyEpoch !== next.historyEpoch) {
         this.resetRole(role)
+        this.options.onStatus('正在重新寻找共同画面')
       } else {
-        this.lastCapture[role] = -Infinity
-        ++this.frameSeq[role]
-        this.inFlight[role] = null
-        delete this.anchors[role]
-        this.post({ type: 'reset', role, preserveHistory: true })
+        const engineSeeked = previous.seekRevision !== next.seekRevision
+        const nativeSeeked = previous.nativeSeekRevision !== next.nativeSeekRevision
+        const continuityChanged = previous.continuity !== next.continuity
+        const discontinuous = !isContinuousPlaybackPosition(previous.media, media, wall - previous.wall, previous.rate)
+
+        // Isolate unconfirmed displacement anchors across an attributable active engine seek
+        // while keeping any already-latched confirmed jump intact.
+        if (engineSeeked) {
+          this.recentContinuityChange[role] = null
+          if (this.pendingExternalJump[role] && !this.pendingExternalJump[role]!.confirmedJump) {
+            this.pendingExternalJump[role] = null
+          }
+        }
+
+        const pending = this.pendingExternalJump[role]
+        const recent = this.recentContinuityChange[role]
+        const orderAJump = continuityChanged && (
+          pending?.confirmedJump === true
+          || (!engineSeeked && (
+            discontinuous
+            || (pending !== null && !isContinuousPlaybackPosition(pending.preJump.media, media, wall - pending.preJump.wall, pending.preJump.rate))
+          ))
+        )
+        const orderBJump = !continuityChanged
+          && recent !== null
+          && recent.continuity === next.continuity
+          && !engineSeeked
+          && (
+            discontinuous
+            || (nativeSeeked && !isContinuousPlaybackPosition(recent.preBoundary.media, media, wall - recent.preBoundary.wall, recent.preBoundary.rate))
+          )
+
+        if (orderAJump || orderBJump) {
+          this.resetRole(role)
+          this.options.onStatus('正在重新寻找共同画面')
+        } else if (previous.shortEpoch !== next.shortEpoch || (!engineSeeked && discontinuous)) {
+          if (continuityChanged && !engineSeeked) {
+            this.recentContinuityChange[role] = {
+              historyEpoch: next.historyEpoch,
+              continuity: next.continuity,
+              preBoundary: { media: previous.media, wall: previous.wall, rate: previous.rate },
+              atWall: wall,
+            }
+          }
+          if (!engineSeeked && (discontinuous || nativeSeeked)) {
+            const currentPending = this.pendingExternalJump[role]
+            if (currentPending && currentPending.continuity === next.continuity) {
+              currentPending.confirmedJump = currentPending.confirmedJump || discontinuous
+              currentPending.atWall = wall
+            } else {
+              this.pendingExternalJump[role] = {
+                historyEpoch: next.historyEpoch,
+                continuity: next.continuity,
+                confirmedJump: discontinuous,
+                preJump: { media: previous.media, wall: previous.wall, rate: previous.rate },
+                atWall: wall,
+              }
+            }
+          }
+          this.resetShortWindow(role, previous.shortEpoch !== next.shortEpoch)
+          this.options.onStatus('正在重新寻找共同画面')
+        }
       }
-      this.options.onStatus('正在重新寻找共同画面')
     }
     this.observations[role] = next
     return next
@@ -401,7 +521,9 @@ export class FrameHashSampler {
         this.observe(role, video.currentTime, started)
       }
     }
-    const epochs = SOURCE_ROLES.map(role => this.captureEpochs(role).shortEpoch)
+    const measureEpoch = (role: SourceRole): string =>
+      `${this.captureEpochs(role).shortEpoch}:${this.shortWindowVersion[role]}`
+    const epochs = SOURCE_ROLES.map(measureEpoch)
     const samples = { official: 0, commentary: 0 }
     let message = '尚未取得足够的共同画面，请继续播放后重试'
     let failureReason: FrameMatchFailureReason = 'no-match'
@@ -416,14 +538,14 @@ export class FrameHashSampler {
         await new Promise(resolve => setTimeout(resolve, 500))
         if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
         if (this.fatalError) return { samples, reason: 'worker-error', message: this.fatalError }
-        if (SOURCE_ROLES.some((role, i) => this.captureEpochs(role).shortEpoch !== epochs[i])) {
+        if (SOURCE_ROLES.some((role, i) => measureEpoch(role) !== epochs[i])) {
           return { samples, reason: 'interrupted', message: '画面匹配期间发生换源或跳转，请重试' }
         }
         if (!this.worker) continue
         const response = await this.query(request.fresh)
         if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
         if (this.fatalError) return { samples, reason: 'worker-error', message: this.fatalError }
-        if (SOURCE_ROLES.some((role, i) => this.captureEpochs(role).shortEpoch !== epochs[i])) {
+        if (SOURCE_ROLES.some((role, i) => measureEpoch(role) !== epochs[i])) {
           return { samples, reason: 'interrupted', message: '画面匹配期间发生换源或跳转，请重试' }
         }
         if (!response) {
@@ -443,7 +565,7 @@ export class FrameHashSampler {
         const a = this.anchors.official, b = this.anchors.commentary
         const wall = performance.now()
         if (!a || !b || wall - a.wall > 350 || wall - b.wall > 350 || !this.playable()
-          || SOURCE_ROLES.some((role, i) => this.captureEpochs(role).shortEpoch !== epochs[i])) continue
+          || SOURCE_ROLES.some((role, i) => measureEpoch(role) !== epochs[i])) continue
         const currentA = a.media + (wall - a.wall) / 1000 * a.rate
         const currentB = b.media + (wall - b.wall) / 1000 * b.rate
         const residual = currentA - currentB - match.offset

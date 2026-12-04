@@ -28,8 +28,16 @@ import type {
   SourceRole,
 } from '../core/types'
 import { MIN_SYNC_CONFIDENCE, SOURCE_ROLES } from '../core/types'
-import { rateNudgeAction, rateNudgeSeekThreshold } from './rateNudge'
+import type { MediaSeekOutcome } from '../media/mediaEngine'
+import { SEEK_TOLERANCE_SECONDS } from '../media/timebase'
+import {
+  estimateRateNudgeSeconds,
+  RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
+  rateNudgeAction,
+  rateNudgeSeekThreshold,
+} from './rateNudge'
 import type { FrameMatchFailureReason, FrameMeasurement, FrameMeasureRequest } from './frameHashSampler'
+import { hasTimelineJump, type TimelineStamp } from './timelineRevision'
 
 export type AutoSyncMode = 'manual' | 'silent'
 
@@ -113,16 +121,28 @@ export interface AutoSyncDeps {
   seek: (role: SourceRole, target: number) => Promise<boolean>
   /** Manual seeks may hold the pair so decoder wait cannot consume the correction. */
   seekManual?: (role: SourceRole, target: number) => Promise<boolean>
+  /** Optional detailed seek returning settlement & cleanliness metadata for accounting. */
+  seekDetailed?: (role: SourceRole, target: number) => Promise<MediaSeekOutcome>
+  /** Optional detailed manual seek holding the pair during decoder settle. */
+  seekManualDetailed?: (role: SourceRole, target: number) => Promise<MediaSeekOutcome>
   /** Apply a bounded playback-rate correction to the real media element. */
   setPlaybackRate?: (role: SourceRole, rate: number) => void
+  /** Optional arbitrated inter-stream rate differential (seconds/second) for a proposed nudge rate. */
+  effectiveNudgeSpeed?: (role: SourceRole, rate: number) => number
   /** Read live playback health, independently of metadata/seek completion. */
   playbackState?: (role: SourceRole) => {
     paused: boolean; seeking: boolean; ended: boolean; readyState: number
     busy: boolean; observationRevision: number; discontinuities: number
+    generation?: number; continuityRevision?: number
+    seekRevision?: number; nativeSeekRevision?: number; playbackRate?: number
   }
   /** Keep session bookkeeping current even for scheduled or interrupted runs. */
   onAppliedRewind?: (rewind: AppliedRewind) => void
+  /** Notifies callers when smooth playback-rate nudging starts or stops. */
+  onRateNudgeChange?: (nudging: boolean) => void
   now?: () => number
+  /** Monotonic millisecond clock used for settle and rate-nudge deadlines; defaults to `performance.now()`. */
+  monotonicNow?: () => number
   /** Clock sharing RecognitionOutcome.reading.wallTime's epoch; defaults to now. */
   readingClock?: () => number
   sleep?: (ms: number) => Promise<void>
@@ -164,12 +184,14 @@ export class AutoSyncController {
   private runToken = 0
   private aborted = false
   private running = false
+  private nudgingValue = false
   private schedulerTimer: ReturnType<typeof setInterval> | null = null
   /** Auto-apply must be re-authorized after any manual input. */
   private authorized = true
   private lastResult: AutoSyncRunResult | null = null
   private readonly listeners = new Set<(phase: AutoSyncPhase) => void>()
   private readonly now: () => number
+  private readonly monotonicNow: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private captureRateProgress: (() => void) | null = null
 
@@ -178,6 +200,7 @@ export class AutoSyncController {
     private readonly options: AutoSyncOptions = {},
   ) {
     this.now = deps.now ?? (() => Date.now())
+    this.monotonicNow = deps.monotonicNow ?? (() => performance.now())
     this.sleep =
       deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
   }
@@ -188,6 +211,15 @@ export class AutoSyncController {
 
   get isRunning(): boolean {
     return this.running
+  }
+
+  /** True only while a run is actively executing and has not been cancelled. */
+  get isActive(): boolean {
+    return this.running && !this.aborted
+  }
+
+  get isRateNudging(): boolean {
+    return this.nudgingValue
   }
 
   get autoApplyAuthorized(): boolean {
@@ -208,7 +240,7 @@ export class AutoSyncController {
     return this.execute(applied, true, 'manual')
   }
 
-  /** Manual runs seek; only a silent scheduled run may adjust playback speed. */
+  /** Manual runs seek first and may converge sub-GOP residuals via bounded rate nudge. */
   run(
     applied: AppliedRewind,
     mode: AutoSyncMode = 'manual',
@@ -223,12 +255,17 @@ export class AutoSyncController {
    * overwrite that choice.
    */
   cancel(revokeAuthorization = true): void {
+    // Detach the capture hook synchronously before invoking it so repeated cancel() calls
+    // before an active sleep wakes up can never publish stale progress over newer state.
+    const capture = this.captureRateProgress
+    this.captureRateProgress = null
     try {
-      this.captureRateProgress?.()
+      capture?.()
     } finally {
       this.aborted = true
       this.runToken += 1
       if (revokeAuthorization) this.authorized = false
+      this.setRateNudging(false)
       this.restorePlaybackRates()
       if (this.running) this.setPhase('idle')
     }
@@ -280,6 +317,12 @@ export class AutoSyncController {
     if (this.phaseValue === phase) return
     this.phaseValue = phase
     for (const listener of this.listeners) listener(phase)
+  }
+
+  private setRateNudging(nudging: boolean): void {
+    if (this.nudgingValue === nudging) return
+    this.nudgingValue = nudging
+    this.deps.onRateNudgeChange?.(nudging)
   }
 
   private async execute(
@@ -428,7 +471,22 @@ export class AutoSyncController {
       this.setPhase('applying')
       applicationStarted = true
       appliedValue = { ...applied }
+      const actualPlan = (
+        base: OffsetPlan | undefined,
+        overrides?: Partial<Pick<OffsetPlan, 'seeks' | 'limited' | 'limitReason'>>,
+      ): OffsetPlan | undefined => {
+        if (!base || !appliedValue) return base
+        const next: OffsetPlan = {
+          ...base,
+          ...overrides,
+          rewindAfter: { ...appliedValue },
+          effectiveOffset: offsetFromRewind(appliedValue),
+        }
+        if (overrides && !overrides.limitReason) delete next.limitReason
+        return next
+      }
       const publishRewind = (rewind: AppliedRewind): void => {
+        if (this.stale(token)) return
         appliedValue = rewind
         this.deps.onAppliedRewind?.({ ...rewind })
       }
@@ -444,7 +502,7 @@ export class AutoSyncController {
           phase: 'done',
           dryRun,
           estimate,
-          plan,
+          plan: actualPlan(plan, { seeks: [], limited: false, limitReason: undefined }) ?? plan,
           applied: true,
           appliedRewind: appliedValue,
           failure: null,
@@ -456,20 +514,26 @@ export class AutoSyncController {
         })
       }
       let needsSeek = !aligned && (mode === 'manual' || Math.abs(residual) >= threshold || !this.deps.setPlaybackRate)
+      const impreciseLiveRoles = new Set<SourceRole>()
       if (!aligned && !needsSeek) {
         const nudge = await this.applyRateNudge(residual, snapshots, applied, token, publishRewind)
+        const ratePlan = actualPlan(plan, { seeks: [], limited: false, limitReason: undefined }) ?? plan
         if (this.stale(token)) {
           return this.fail(startedAt, dryRun, { kind: 'cancelled', message: '已取消自动对齐' }, {
-            samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue,
+            samples, jumps, estimate, plan: ratePlan, applied: true, appliedRewind: appliedValue,
           })
         }
         if (nudge.kind === 'failed') {
           return this.fail(startedAt, dryRun, {
             kind: 'verify-failed',
-            message: '未能对齐，请等播放恢复后重试',
+            message: nudge.reason === 'paused'
+              ? '播放已暂停，自动对齐微调已停止，请恢复播放后重试'
+              : '未能对齐，请等播放恢复后重试',
             divergence: Math.abs(nudge.error),
-          }, { samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue, divergence: Math.abs(nudge.error) })
+          }, { samples, jumps, estimate, plan: ratePlan, applied: true, appliedRewind: appliedValue, divergence: Math.abs(nudge.error) })
         }
+        // An external seek/discontinuity invalidated the pre-nudge estimate; skip seeking on
+        // stale numbers and fall straight into verification for a fresh visual measurement.
         needsSeek = nudge.kind === 'seek'
         if (needsSeek) {
           // Drift can grow while nudging. Re-plan from the observed media positions
@@ -477,8 +541,12 @@ export class AutoSyncController {
           snapshots = this.collectSnapshots()
           plan = planOffsetChange({ nextOffset: estimate.totalOffsetSeconds, applied: appliedValue, snapshots, liveCeilings: this.liveCeilings() })
           planValue = plan
+        } else {
+          plan = ratePlan
+          planValue = plan
         }
       }
+      let stageASeekInterrupted = false
       if (needsSeek && plan.seeks.length > 0) {
         // Recompute executed seeks and limit status from each real pre-seek snapshot so a live window
         // that grew during an earlier seek does not leave a stale buffer-limit on the plan.
@@ -488,6 +556,7 @@ export class AutoSyncController {
         let limitReason: OffsetPlan['limitReason'] = plan.missingRoles.length > 0 ? 'not-ready' : undefined
         for (const role of plannedRoles) {
           const beforeSeek = this.collectSnapshots()
+          const beforeSeekStates = this.capturePlaybackStates()
           // The previous role may have spent seconds buffering its seek. Derive
           // each next target from current media time, not that stale playhead.
           const currentPlan = planOffsetChange({
@@ -509,33 +578,19 @@ export class AutoSyncController {
             limited = true
             if (limitReason !== 'not-ready') limitReason = 'buffer-limit'
           }
-          const confirmed = await this.seek(role, currentSeek.to, mode)
+          const seekTarget = currentSeek.exactTo ?? currentSeek.to
+          const outcome = await this.seekWithOutcome(role, seekTarget, mode)
           if (this.stale(token)) {
             return this.fail(startedAt, dryRun, { kind: 'cancelled', message: '已取消自动对齐' }, {
-              samples, jumps, estimate, plan: { ...plan, seeks: executedSeeks, limited, ...(limitReason ? { limitReason } : {}) },
+              samples, jumps, estimate,
+              plan: actualPlan(plan, { seeks: executedSeeks, limited, limitReason }),
               applied: true, appliedRewind: appliedValue,
             })
           }
           const afterSeek = this.collectSnapshots()
+          const afterSeekStates = this.capturePlaybackStates()
           const peer: SourceRole = role === 'official' ? 'commentary' : 'official'
-          const from = beforeSeek[role]?.currentTime
-          const to = afterSeek[role]?.currentTime
-          const peerBefore = beforeSeek[peer]?.currentTime
-          const peerAfter = afterSeek[peer]?.currentTime
-          if (from !== undefined && to !== undefined) {
-            const peerAdvance = peerBefore !== undefined && peerAfter !== undefined ? peerAfter - peerBefore : 0
-            const rewind = appliedValue[role] + from - to + peerAdvance
-            publishRewind({
-              ...appliedValue,
-              [role]: round(Math.max(0, rewind)),
-              [peer]: round(appliedValue[peer] + Math.max(0, -rewind)),
-            })
-          }
-          // A live decoder can land at a nearby keyframe. This is not success:
-          // only fresh visual verification below may accept or correct that landing.
-          const movedLive = beforeSeek[role]?.timebase.kind === 'live' && this.deps.playbackState
-            && from !== undefined && to !== undefined && Math.abs(to - from) > 0.05
-          if (!confirmed && !movedLive) {
+          if (!outcome.settled) {
             return this.fail(
               startedAt,
               dryRun,
@@ -543,25 +598,78 @@ export class AutoSyncController {
                 kind: 'seek-failed',
                 message: role === 'official' ? '画面未能跳转' : '解说未能跳转',
               },
-              { samples, jumps, estimate, plan: { ...plan, seeks: executedSeeks, limited, ...(limitReason ? { limitReason } : {}) },
-                applied: true, appliedRewind: appliedValue },
+              {
+                samples, jumps, estimate,
+                plan: actualPlan(plan, { seeks: executedSeeks, limited, limitReason }),
+                applied: true, appliedRewind: appliedValue,
+              },
+            )
+          }
+          const targetInterrupted = !outcome.clean
+            || (beforeSeekStates !== null && afterSeekStates !== null
+              && hasTimelineJump(beforeSeekStates[role], afterSeekStates[role], { allowActiveSeek: outcome.dispatched }))
+          const peerInterrupted = beforeSeekStates !== null && afterSeekStates !== null
+            && hasTimelineJump(beforeSeekStates[peer], afterSeekStates[peer])
+          if (targetInterrupted || peerInterrupted) {
+            // Unconfirmed/interrupted landing: discard stale target seeks and fall into fresh verification.
+            stageASeekInterrupted = true
+            limited = false
+            limitReason = undefined
+            break
+          }
+          const from = beforeSeek[role]?.currentTime
+          const to = afterSeek[role]?.currentTime
+          const peerBefore = beforeSeek[peer]?.currentTime
+          const peerAfter = afterSeek[peer]?.currentTime
+          let landingMiss = 0
+          if (from !== undefined && to !== undefined) {
+            const peerAdvance = peerBefore !== undefined && peerAfter !== undefined ? peerAfter - peerBefore : 0
+            landingMiss = Math.abs((to - peerAdvance) - seekTarget)
+            const rewind = appliedValue[role] + from - to + peerAdvance
+            publishRewind({
+              ...appliedValue,
+              [role]: round(Math.max(0, rewind)),
+              [peer]: round(appliedValue[peer] + Math.max(0, -rewind)),
+            })
+          }
+          const isLiveRole = beforeSeek[role]?.timebase.kind === 'live'
+          if (isLiveRole && (!outcome.ok || landingMiss > SEEK_TOLERANCE_SECONDS)) {
+            impreciseLiveRoles.add(role)
+          }
+          // A live decoder can land at a nearby keyframe. This is not success:
+          // only fresh visual verification below may accept or correct that landing.
+          const movedLive = isLiveRole && this.deps.playbackState
+            && !afterSeekStates?.[role].seeking
+            && from !== undefined && to !== undefined && Math.abs(to - from) > 0.05
+          const snappedLiveSubGop = !outcome.ok && !movedLive
+            && this.canRecoverLiveKeyframeSnap(
+              role,
+              beforeSeek[role],
+              afterSeek[role],
+              seekTarget - (from ?? currentSeek.from),
+            )
+          if (!outcome.ok && !movedLive && !snappedLiveSubGop) {
+            return this.fail(
+              startedAt,
+              dryRun,
+              {
+                kind: 'seek-failed',
+                message: role === 'official' ? '画面未能跳转' : '解说未能跳转',
+              },
+              {
+                samples, jumps, estimate,
+                plan: actualPlan(plan, { seeks: executedSeeks, limited, limitReason }),
+                applied: true, appliedRewind: appliedValue,
+              },
             )
           }
         }
-        plan = {
-          ...plan,
-          seeks: executedSeeks,
-          rewindAfter: { ...appliedValue },
-          effectiveOffset: offsetFromRewind(appliedValue),
-          limited,
-          ...(limitReason ? { limitReason } : {}),
-        }
-        if (!limitReason) delete plan.limitReason
+        plan = actualPlan(plan, { seeks: executedSeeks, limited, limitReason }) ?? plan
         planValue = plan
       }
       // A confirmed clamped seek only proves that the reachable part was applied.
       // It must not pass verification against that shortened target as success.
-      if (needsSeek && plan.limited) {
+      if (needsSeek && !stageASeekInterrupted && plan.limited) {
         const clamped = plan.seeks.find((entry) => entry.clamped)
         const who = clamped ? (clamped.role === 'official' ? '画面' : '解说') : ''
         const missing = Math.abs(estimate.totalOffsetSeconds - offsetFromRewind(appliedValue))
@@ -578,15 +686,18 @@ export class AutoSyncController {
           : {
               kind: 'not-ready',
               message: '片源未就绪，未完全调整',
-            }, { samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue })
+            }, { samples, jumps, estimate, plan: actualPlan(plan), applied: true, appliedRewind: appliedValue })
       }
 
       this.setPhase('verifying')
-      const verification = await this.verifyAndCorrect(token, appliedValue, publishRewind, samples, jumps, mode)
+      const verification = await this.verifyAndCorrect(
+        token, appliedValue, publishRewind, samples, jumps, mode, impreciseLiveRoles,
+      )
       const divergence = verification.divergence
+      const finalPlan = actualPlan(verification.plan ?? plan) ?? plan
       if (verification.failure) {
         return this.fail(startedAt, dryRun, verification.failure, {
-          samples, jumps, estimate, plan: verification.plan ?? plan, applied: true, appliedRewind: appliedValue,
+          samples, jumps, estimate, plan: finalPlan, applied: true, appliedRewind: appliedValue,
           ...(divergence !== null ? { divergence } : {}),
         })
       }
@@ -595,7 +706,7 @@ export class AutoSyncController {
         phase: 'done',
         dryRun,
         estimate,
-        plan,
+        plan: finalPlan,
         applied: true,
         appliedRewind: appliedValue,
         failure: null,
@@ -606,6 +717,9 @@ export class AutoSyncController {
         finishedAt: this.now(),
       })
     } catch (error) {
+      const errorPlan = applicationStarted && planValue && appliedValue
+        ? { ...planValue, rewindAfter: { ...appliedValue }, effectiveOffset: offsetFromRewind(appliedValue) }
+        : planValue
       return this.fail(
         startedAt,
         dryRun,
@@ -613,11 +727,14 @@ export class AutoSyncController {
           kind: 'seek-failed',
           message: error instanceof Error ? error.message : String(error),
         },
-        { samples, jumps, estimate: estimateValue, plan: planValue, applied: applicationStarted, appliedRewind: appliedValue },
+        { samples, jumps, estimate: estimateValue, plan: errorPlan, applied: applicationStarted, appliedRewind: appliedValue },
       )
     } finally {
       // Only restore rates if this run still owns the token; cancel() already restored synchronously.
-      if (token === this.runToken) this.restorePlaybackRates()
+      if (token === this.runToken) {
+        this.setRateNudging(false)
+        this.restorePlaybackRates()
+      }
       this.running = false
     }
   }
@@ -641,26 +758,86 @@ export class AutoSyncController {
     })
   }
 
-  /** Require observed progress, not just seeked or elapsed wall time. */
+  private capturePlaybackStates(): Record<SourceRole, TimelineStamp & { observationRevision: number }> | null {
+    if (!this.deps.playbackState) return null
+    const read = (role: SourceRole) => {
+      const state = this.deps.playbackState!(role)
+      return {
+        generation: state.generation,
+        discontinuities: state.discontinuities,
+        continuityRevision: state.continuityRevision,
+        seekRevision: state.seekRevision,
+        nativeSeekRevision: state.nativeSeekRevision,
+        seeking: state.seeking,
+        observationRevision: state.observationRevision,
+      }
+    }
+    return { official: read('official'), commentary: read('commentary') }
+  }
+
+  private hasAnyTimelineInterrupt(
+    before: Record<SourceRole, TimelineStamp & { observationRevision: number }> | null,
+    after: Record<SourceRole, TimelineStamp & { observationRevision: number }> | null,
+    options: { checkObservation?: boolean; requireNotSeeking?: boolean } = {},
+  ): boolean {
+    if (!before || !after) return false
+    return SOURCE_ROLES.some(role =>
+      hasTimelineJump(before[role], after[role], { requireNotSeeking: options.requireNotSeeking ?? true })
+      || (Boolean(options.checkObservation) && after[role].observationRevision !== before[role].observationRevision),
+    )
+  }
+
+  /** Require observed progress on a monotonic deadline, not just seeked or poll counts. */
   private async settlePlayback(token: number): Promise<boolean> {
     const settleMs = Math.max(200, (this.options.settleSeconds ?? DEFAULTS.settleSeconds) * 1000)
+    const maxWaitMs = 8_000
+    const maxStepMs = 1_000
+    const startedAt = this.monotonicNow()
     if (!this.deps.playbackState) {
       await this.sleep(settleMs)
-      return !this.stale(token) && this.playable()
+      const elapsed = this.monotonicNow() - startedAt
+      return !this.stale(token) && Number.isFinite(elapsed) && elapsed < maxWaitMs && this.playable()
     }
     let previous = this.collectSnapshots()
+    let lastAt = startedAt
     let stableMs = 0
-    for (let elapsed = 0; elapsed < 8000; elapsed += 100) {
+    let stableSamples = 0
+    const maxIterations = Math.ceil(maxWaitMs / 100) * 4
+    let iterations = 0
+    while (this.monotonicNow() - startedAt < maxWaitMs && iterations < maxIterations) {
+      iterations += 1
       if (this.stale(token)) return false
       await this.sleep(100)
       if (this.stale(token)) return false
+      const nowAt = this.monotonicNow()
+      const totalElapsed = nowAt - startedAt
+      const stepMs = nowAt - lastAt
+      lastAt = nowAt
+      if (!Number.isFinite(totalElapsed) || totalElapsed >= maxWaitMs) return false
       const current = this.collectSnapshots()
+      // Reject throttled oversized wakes as stable progress while still counting them against the 8s deadline.
+      if (!Number.isFinite(stepMs) || stepMs <= 0 || stepMs > maxStepMs) {
+        stableMs = 0
+        stableSamples = 0
+        previous = current
+        continue
+      }
+      const stepSec = stepMs / 1000
       const advancing = this.playable() && SOURCE_ROLES.every(role => {
         const delta = (current[role]?.currentTime ?? NaN) - (previous[role]?.currentTime ?? NaN)
-        return delta >= 0.025 && delta <= 0.25
+        const rawRate = this.deps.playbackState!(role).playbackRate
+        const rate = rawRate !== undefined && Number.isFinite(rawRate) && rawRate > 0
+          ? Math.max(0.5, Math.min(2, rawRate)) : 1
+        return delta >= stepSec * rate * 0.25 && delta <= stepSec * rate * 2.5
       })
-      stableMs = advancing ? stableMs + 100 : 0
-      if (stableMs >= settleMs) return true
+      if (advancing) {
+        stableMs += stepMs
+        stableSamples += 1
+      } else {
+        stableMs = 0
+        stableSamples = 0
+      }
+      if (stableSamples >= 2 && stableMs >= settleMs) return true
       previous = current
     }
     return false
@@ -690,12 +867,30 @@ export class AutoSyncController {
     frameEstimate?: OffsetEstimate; frameFailure?: string; frameFailureReason?: FrameMatchFailureReason
     measuredResidualSeconds?: number; measuredOffsetSeconds?: number
   }> {
+    const beforeStates = this.capturePlaybackStates()
     const selfForFrames = this
     const frames = this.deps.measureFrames?.({ windowMs, appliedOffsetSeconds: estimateOptions.appliedOffsetSeconds ?? 0,
       fresh: this.phaseValue === 'verifying', signal: { get aborted() { return selfForFrames.stale(token) } } })
     if (frames) {
       const result = await frames
       for (const role of SOURCE_ROLES) samples[role] += result.samples[role]
+      const afterStates = this.capturePlaybackStates()
+      const timelineInterrupted = result.reason === 'interrupted'
+        || this.hasAnyTimelineInterrupt(beforeStates, afterStates, { checkObservation: true })
+        || (Boolean(result.estimate) && !this.playable())
+      if (timelineInterrupted) {
+        return {
+          fresh: { official: [], commentary: [] },
+          interrupted: true,
+          ready: false,
+          readingsFresh: false,
+          endedEarly: false,
+          frameFailure: result.reason === 'interrupted'
+            ? (result.message ?? '画面匹配期间发生换源或跳转，请重试')
+            : '画面匹配期间发生换源或跳转，请重试',
+          frameFailureReason: 'interrupted',
+        }
+      }
       return { fresh: { official: [], commentary: [] }, interrupted: false, ready: !!result.estimate,
         readingsFresh: !!result.estimate, endedEarly: false, frameEstimate: result.estimate,
         frameFailure: result.estimate ? undefined : result.message ?? '未找到可靠的共同画面',
@@ -706,7 +901,6 @@ export class AutoSyncController {
     const detectors = { official: new ClockJumpDetector('official', this.options.jumpOptions),
       commentary: new ClockJumpDetector('commentary', this.options.jumpOptions) }
     const fresh: Record<SourceRole, ClockJumpEvent[]> = { official: [], commentary: [] }
-    const revisions = SOURCE_ROLES.map(role => this.deps.playbackState?.(role))
     const lastReadingAt: Record<SourceRole, number> = { official: -Infinity, commentary: -Infinity }
     const lastSeconds: Record<SourceRole, number | null> = { official: null, commentary: null }
     const lastMediaTime: Record<SourceRole, number | null> = { official: null, commentary: null }
@@ -715,11 +909,9 @@ export class AutoSyncController {
       estimateOptions.minConfidence ?? MIN_SYNC_CONFIDENCE)
     let interrupted = false, endedEarly = false
     const inspectPlayback = (): void => {
-      interrupted ||= !this.playable() || SOURCE_ROLES.some((role, index) => {
-        const current = this.deps.playbackState?.(role), before = revisions[index]
-        return !!before && !!current && (before.observationRevision !== current.observationRevision
-          || before.discontinuities !== current.discontinuities)
-      })
+      const currentStates = this.capturePlaybackStates()
+      interrupted ||= !this.playable()
+        || this.hasAnyTimelineInterrupt(beforeStates, currentStates, { checkObservation: true })
     }
     const readingsFresh = (): boolean => SOURCE_ROLES.every(role => {
       const age = this.now() - lastReadingAt[role]
@@ -790,23 +982,67 @@ export class AutoSyncController {
     samples: Record<SourceRole, number>,
     allJumps: Record<SourceRole, ClockJumpEvent[]>,
     mode: AutoSyncMode,
+    initialImpreciseLiveRoles: ReadonlySet<SourceRole> = new Set(),
   ): Promise<{ divergence: number | null; failure: AutoSyncFailure | null; plan?: OffsetPlan }> {
     let carried = initialApplied
     let divergence: number | null = null
+    const impreciseLiveRoles = new Set<SourceRole>(initialImpreciseLiveRoles)
+    let alreadySettled = false
     const update = (rewind: AppliedRewind): void => { carried = rewind; publish(rewind) }
     const cancelled = (): AutoSyncFailure => ({ kind: 'cancelled', message: '已取消自动对齐' })
     const failed = (message: string): AutoSyncFailure => ({ kind: 'verify-failed', message, divergence: divergence ?? Infinity })
     const tolerance = this.options.maxDivergenceSeconds ?? DEFAULTS.maxDivergenceSeconds
     const passes = Math.max(0, Math.min(3, this.options.maxCorrectionPasses ?? DEFAULTS.maxCorrectionPasses))
+    const nudgeFailureMessage = (error: number, reason?: 'paused' | 'timeout' | 'not-ready'): string => {
+      if (reason === 'paused') return '播放已暂停，自动对齐微调已停止，请恢复播放后重试'
+      if (mode === 'manual') {
+        return `微调对齐超时（仍相差约 ${Math.abs(error).toFixed(2)} 秒），请确认播放正常后重试或手动调整`
+      }
+      return '未能确认对齐结果'
+    }
+    const nudgeTuning = (
+      currentSnapshots?: Partial<Record<SourceRole, MediaSnapshot>>,
+    ): { seekThresholdSeconds?: number; deadbandSeconds?: number; gain?: number; allowedRoles?: ReadonlySet<SourceRole> } | undefined => {
+      if (mode !== 'manual') return undefined
+      const configuredDeadband = this.options.rateDeadbandSeconds ?? DEFAULTS.rateDeadbandSeconds
+      const allowedRoles = currentSnapshots
+        ? new Set<SourceRole>(SOURCE_ROLES.filter(role => currentSnapshots[role]?.timebase.kind === 'live'))
+        : undefined
+      return {
+        seekThresholdSeconds: RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
+        deadbandSeconds: Math.min(configuredDeadband, 0.06),
+        gain: 0.5,
+        ...(allowedRoles ? { allowedRoles } : {}),
+      }
+    }
     for (let pass = 0; pass <= passes; pass++) {
       this.setPhase('verifying')
-      const beforeSettle = this.collectSnapshots()
-      const stable = await this.settlePlayback(token)
-      if (this.stale(token)) return { divergence, failure: cancelled() }
-      update(this.progressRewind(carried, beforeSettle))
-      if (!stable) return { divergence, failure: failed('复核时播放仍在暂停或缓冲，尚未确认对齐') }
+      if (!alreadySettled) {
+        const beforeSettle = this.collectSnapshots()
+        const beforeSettleState = this.capturePlaybackStates()
+        const offsetBeforeSettle = offsetFromRewind(carried)
+        const stable = await this.settlePlayback(token)
+        if (this.stale(token)) return { divergence, failure: cancelled() }
+        const afterSettle = this.collectSnapshots()
+        const afterSettleState = this.capturePlaybackStates()
+        const settleInterrupted = this.hasAnyTimelineInterrupt(beforeSettleState, afterSettleState)
+        if (!settleInterrupted) {
+          update(this.progressRewind(carried, beforeSettle))
+          const settleDelta = offsetFromRewind(carried) - offsetBeforeSettle
+          if (Math.abs(settleDelta) > tolerance) {
+            // Positive settleDelta means commentary advanced further than official (official stalled).
+            const driftedRole: SourceRole = settleDelta > 0 ? 'official' : 'commentary'
+            if (afterSettle[driftedRole]?.timebase.kind === 'live') {
+              impreciseLiveRoles.add(driftedRole)
+            }
+          }
+        }
+        if (!stable) return { divergence, failure: failed('复核时播放仍在暂停或缓冲，尚未确认对齐') }
+      }
+      alreadySettled = false
 
       const beforeSample = this.collectSnapshots()
+      const beforeSampleState = this.capturePlaybackStates()
       const estimateOptions = {
         ...this.deps.estimateOptions,
         appliedOffsetSeconds: offsetFromRewind(carried),
@@ -816,7 +1052,13 @@ export class AutoSyncController {
         Math.max(3, this.options.verificationWindowSeconds ?? DEFAULTS.verificationWindowSeconds) * 1000,
         samples, allJumps, estimateOptions)
       if (this.stale(token)) return { divergence, failure: cancelled() }
-      update(this.progressRewind(carried, beforeSample))
+      const afterSampleState = this.capturePlaybackStates()
+      const sampleTimelineInterrupted = evidence.interrupted
+        || evidence.frameFailureReason === 'interrupted'
+        || this.hasAnyTimelineInterrupt(beforeSampleState, afterSampleState, { checkObservation: true })
+      if (!sampleTimelineInterrupted) {
+        update(this.progressRewind(carried, beforeSample))
+      }
       if (evidence.frameFailure) {
         if (pass < passes) continue
         return {
@@ -831,7 +1073,7 @@ export class AutoSyncController {
           },
         }
       }
-      if (evidence.interrupted || !evidence.readingsFresh || (evidence.endedEarly && !evidence.ready)) {
+      if (sampleTimelineInterrupted || !evidence.readingsFresh || (evidence.endedEarly && !evidence.ready)) {
         if (pass < passes) continue
         return { divergence, failure: failed('复核期间播放发生缓冲或跳转，尚未确认对齐') }
       }
@@ -849,21 +1091,54 @@ export class AutoSyncController {
       if (pass === passes) return { divergence, failure: failed(`对齐后仍相差约 ${divergence.toFixed(2)} 秒，可手动调整`) }
 
       this.setPhase('applying')
-      const snapshots = this.collectSnapshots()
-      const threshold = rateNudgeSeekThreshold(this.options.seekThresholdSeconds)
-      if (mode === 'silent' && divergence < threshold && this.deps.setPlaybackRate) {
-        const correction = await this.applyRateNudge(measured.residualSeconds, snapshots, carried, token, update)
+      let snapshots = this.collectSnapshots()
+      const silentThreshold = rateNudgeSeekThreshold(this.options.seekThresholdSeconds)
+      const plannedCorrection = mode === 'manual'
+        ? planOffsetChange({ nextOffset: measured.totalOffsetSeconds, applied: carried, snapshots, liveCeilings: this.liveCeilings() })
+        : null
+      const plannedTargetRoles = plannedCorrection?.seeks.map(entry => entry.role) ?? []
+      const targetsLiveRole = plannedTargetRoles.length > 0
+        && plannedTargetRoles.every(role => snapshots[role]?.timebase.kind === 'live')
+      const targetHadLiveImprecision = plannedTargetRoles.some(role => impreciseLiveRoles.has(role))
+      const useRateNudge = Boolean(this.deps.setPlaybackRate) && (
+        mode === 'silent'
+          ? divergence < silentThreshold
+          : targetsLiveRole && (targetHadLiveImprecision || pass >= 1) && divergence < RATE_NUDGE_SEEK_BOUNDARY_SECONDS
+      )
+      let targetOffset = measured.totalOffsetSeconds
+      if (useRateNudge) {
+        const correction = await this.applyRateNudge(
+          measured.residualSeconds,
+          snapshots,
+          carried,
+          token,
+          update,
+          nudgeTuning(snapshots),
+        )
         if (this.stale(token)) return { divergence, failure: cancelled() }
-        if (correction.kind === 'failed') return { divergence: Math.abs(correction.error),
-          failure: failed('未能确认对齐结果') }
-        // Re-measure if a new stall changed the required correction during a nudge.
-        continue
+        if (correction.kind === 'failed') {
+          divergence = Math.abs(correction.error)
+          return {
+            divergence,
+            failure: failed(nudgeFailureMessage(correction.error, correction.reason)),
+          }
+        }
+        if (correction.kind !== 'seek') {
+          // Converged or interrupted by an external timeline jump: re-measure freshly on the next pass.
+          continue
+        }
+        // Rate nudge handed off to seek (residual crossed boundary or arbitrated rate cannot meet budget).
+        snapshots = this.collectSnapshots()
+        targetOffset = offsetFromRewind(carried) + correction.error
       }
 
-      const targetOffset = measured.totalOffsetSeconds
       const plan = planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots, liveCeilings: this.liveCeilings() })
+      const fallbackThreshold = mode === 'manual' ? RATE_NUDGE_SEEK_BOUNDARY_SECONDS : silentThreshold
+      const executedLiveRoles = new Set<SourceRole>()
+      let verificationSeekInterrupted = false
       for (const planned of plan.seeks) {
         const before = this.collectSnapshots()
+        const beforeSeekStates = this.capturePlaybackStates()
         const currentPlan = planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots: before, liveCeilings: this.liveCeilings() })
         if (currentPlan.limited) {
           const clamped = currentPlan.seeks.find(item => item.clamped)
@@ -880,16 +1155,124 @@ export class AutoSyncController {
         }
         const seek = currentPlan.seeks.find(item => item.role === planned.role)
         if (!seek) continue
-        const confirmed = await this.seek(seek.role, seek.to, mode)
+        const seekTarget = seek.exactTo ?? seek.to
+        const outcome = await this.seekWithOutcome(seek.role, seekTarget, mode)
         if (this.stale(token)) return { divergence, failure: cancelled() }
+        const afterSnapshots = this.collectSnapshots()
+        const afterSeekStates = this.capturePlaybackStates()
+        if (!outcome.settled) {
+          return { divergence, failure: { kind: 'seek-failed', message: '复核校正跳转未生效' } }
+        }
+        const peer: SourceRole = seek.role === 'official' ? 'commentary' : 'official'
+        const targetInterrupted = !outcome.clean
+          || (beforeSeekStates !== null && afterSeekStates !== null
+            && hasTimelineJump(beforeSeekStates[seek.role], afterSeekStates[seek.role], { allowActiveSeek: outcome.dispatched }))
+        const peerInterrupted = beforeSeekStates !== null && afterSeekStates !== null
+          && hasTimelineJump(beforeSeekStates[peer], afterSeekStates[peer])
+        if (targetInterrupted || peerInterrupted) {
+          verificationSeekInterrupted = true
+          break
+        }
         update(this.progressRewind(carried, before))
-        const after = this.deps.snapshot(seek.role)
-        const movedLive = before[seek.role]?.timebase.kind === 'live' && this.deps.playbackState
-          && after && Math.abs(after.currentTime - seek.from) > 0.05
-        if (!confirmed && !movedLive) return { divergence, failure: { kind: 'seek-failed', message: '复核校正跳转未生效' } }
+        const after = afterSnapshots[seek.role]
+        const peerBefore = before[peer]?.currentTime
+        const peerAfter = afterSnapshots[peer]?.currentTime
+        const peerAdvance = peerBefore !== undefined && peerAfter !== undefined ? peerAfter - peerBefore : 0
+        const landingMiss = after ? Math.abs((after.currentTime - peerAdvance) - seekTarget) : Infinity
+        const seekMissed = !outcome.ok || landingMiss > SEEK_TOLERANCE_SECONDS
+        const isLiveSeek = before[seek.role]?.timebase.kind === 'live'
+        if (isLiveSeek) {
+          executedLiveRoles.add(seek.role)
+          if (seekMissed) impreciseLiveRoles.add(seek.role)
+        }
+        const movedLive = isLiveSeek && this.deps.playbackState
+          && !afterSeekStates?.[seek.role].seeking
+          && after && Math.abs(after.currentTime - (before[seek.role]?.currentTime ?? seek.from)) > 0.05
+        const snappedSubGop = !outcome.ok && !movedLive
+          && this.canRecoverLiveKeyframeSnap(
+            seek.role,
+            before[seek.role],
+            after,
+            seekTarget - (before[seek.role]?.currentTime ?? seek.from),
+          )
+        if (!outcome.ok && !movedLive && !snappedSubGop) {
+          return { divergence, failure: { kind: 'seek-failed', message: '复核校正跳转未生效' } }
+        }
+        if (snappedSubGop) break
+      }
+      if (verificationSeekInterrupted) {
+        // Unconfirmed/interrupted seek invalidated targetOffset; re-sample fresh visual evidence next pass.
+        continue
+      }
+      // After a live verification seek, settle playback before closing the pass so both keyframe
+      // snap misses and post-seek decoder warmup stalls can be absorbed smoothly in the same pass,
+      // leaving the following pass free for an independent fresh visual verification.
+      if (executedLiveRoles.size > 0 && this.deps.setPlaybackRate) {
+        const beforePostSettle = this.collectSnapshots()
+        const beforePostState = this.capturePlaybackStates()
+        const postSettled = await this.settlePlayback(token)
+        if (this.stale(token)) return { divergence, failure: cancelled() }
+        const settledSnapshots = this.collectSnapshots()
+        const afterPostState = this.capturePlaybackStates()
+        const postInterrupted = this.hasAnyTimelineInterrupt(beforePostState, afterPostState)
+        if (postInterrupted) {
+          // External timeline jump during post-seek settling invalidated targetOffset; discard
+          // the jump delta and re-sample fresh visual evidence on the next pass.
+          continue
+        }
+        update(this.progressRewind(carried, beforePostSettle))
+        if (!postSettled) return { divergence, failure: failed('复核时播放仍在暂停或缓冲，尚未确认对齐') }
+        const remaining = targetOffset - offsetFromRewind(carried)
+        if (Math.abs(remaining) > tolerance) {
+          for (const role of executedLiveRoles) impreciseLiveRoles.add(role)
+          const remainingPlan = mode === 'manual'
+            ? planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots: settledSnapshots, liveCeilings: this.liveCeilings() })
+            : null
+          const remainingTargetsLive = mode === 'silent'
+            || ((remainingPlan?.seeks.length ?? 0) > 0
+              && remainingPlan!.seeks.every(entry => settledSnapshots[entry.role]?.timebase.kind === 'live'))
+          const roleHealthy = !this.deps.playbackState || SOURCE_ROLES.every(r => {
+            const st = this.deps.playbackState!(r)
+            return !st.paused && !st.ended && !st.seeking
+          })
+          if (remainingTargetsLive && roleHealthy && Math.abs(remaining) < fallbackThreshold) {
+            const correction = await this.applyRateNudge(
+              remaining,
+              settledSnapshots,
+              carried,
+              token,
+              update,
+              nudgeTuning(settledSnapshots),
+            )
+            if (this.stale(token)) return { divergence, failure: cancelled() }
+            if (correction.kind === 'failed') {
+              divergence = Math.abs(correction.error)
+              return {
+                divergence,
+                failure: failed(nudgeFailureMessage(correction.error, correction.reason)),
+              }
+            }
+          }
+        } else {
+          alreadySettled = true
+        }
       }
     }
     return { divergence, failure: failed('复核未完成') }
+  }
+
+  private canRecoverLiveKeyframeSnap(
+    role: SourceRole,
+    before: MediaSnapshot | undefined,
+    after: MediaSnapshot | undefined,
+    requestedDelta: number,
+  ): boolean {
+    if (before?.timebase.kind !== 'live' || !after?.ready || !this.deps.playbackState || !this.deps.setPlaybackRate) {
+      return false
+    }
+    if (Math.abs(requestedDelta) >= RATE_NUDGE_SEEK_BOUNDARY_SECONDS) return false
+    const state = this.deps.playbackState(role)
+    return !state.paused && !state.ended && !state.seeking
   }
 
   private forwardHeadroom(role: SourceRole): number {
@@ -909,23 +1292,64 @@ export class AutoSyncController {
     applied: AppliedRewind,
     token: number,
     publish: (rewind: AppliedRewind) => void,
-  ): Promise<{ kind: 'aligned' | 'seek' | 'failed'; error: number }> {
+    tuning?: { seekThresholdSeconds?: number; deadbandSeconds?: number; gain?: number; allowedRoles?: ReadonlySet<SourceRole> },
+  ): Promise<{ kind: 'aligned' | 'seek' | 'interrupted' | 'failed'; error: number; reason?: 'paused' | 'timeout' | 'not-ready' }> {
     const leadingRole: SourceRole = residual > 0 ? 'official' : 'commentary'
     const laggingRole: SourceRole = leadingRole === 'official' ? 'commentary' : 'official'
-    const deadband = this.options.rateDeadbandSeconds ?? DEFAULTS.rateDeadbandSeconds
+    const deadband = tuning?.deadbandSeconds ?? this.options.rateDeadbandSeconds ?? DEFAULTS.rateDeadbandSeconds
+    const seekThreshold = tuning?.seekThresholdSeconds ?? this.options.seekThresholdSeconds
+    const isRoleAllowed = (candidate: SourceRole): boolean => !tuning?.allowedRoles || tuning.allowedRoles.has(candidate)
+    const allowLag = isRoleAllowed(laggingRole)
+    const allowLead = isRoleAllowed(leadingRole)
     const bothPositive = applied.official > deadband && applied.commentary > deadband
     // Prefer accelerating the lagging role (1.05x) when it already carries rewind headroom
     // and sits safely behind its live ceiling, draining common lag instead of slowing forever.
     const canDrainLag = applied[laggingRole] > deadband
       && (bothPositive || applied[laggingRole] >= Math.abs(residual) - deadband)
       && this.forwardHeadroom(laggingRole) >= Math.abs(residual) + 0.5
-    let role: SourceRole = canDrainLag ? laggingRole : leadingRole
+    let role: SourceRole
+    if (canDrainLag && allowLag) {
+      role = laggingRole
+    } else if (allowLead) {
+      role = leadingRole
+    } else if (allowLag && applied[laggingRole] > deadband && this.forwardHeadroom(laggingRole) >= Math.abs(residual) + 0.25) {
+      role = laggingRole
+    } else {
+      return { kind: 'seek', error: residual }
+    }
     const initialOfficial = before.official?.currentTime
     const initialCommentary = before.commentary?.currentTime
-    if (initialOfficial === undefined || initialCommentary === undefined) return { kind: 'failed', error: residual }
+    if (initialOfficial === undefined || initialCommentary === undefined) {
+      return { kind: 'failed', error: residual, reason: 'not-ready' }
+    }
+    const initialStates = this.capturePlaybackStates()
+    let baseApplied: AppliedRewind = { ...applied }
+    let baseOfficial = initialOfficial
+    let baseCommentary = initialCommentary
+    let segmentResidual = residual
+    let latestApplied: AppliedRewind = { ...applied }
+    let latestOfficial = initialOfficial
+    let latestCommentary = initialCommentary
+    let timelineInterrupted = false
+    const hasTimelineInterrupt = (): boolean => {
+      if (timelineInterrupted) return true
+      if (!initialStates) return false
+      return this.hasAnyTimelineInterrupt(initialStates, this.capturePlaybackStates())
+    }
     const pollMs = 100
-    const maxPolls = Math.max(1, Math.ceil((this.options.rateTimeoutSeconds ?? DEFAULTS.rateTimeoutSeconds) * 1000 / pollMs))
+    const rawConfigured = this.options.rateTimeoutSeconds
+    const hasConfiguredTimeout = rawConfigured !== undefined && Number.isFinite(rawConfigured)
+    const baseTimeoutMs = hasConfiguredTimeout
+      ? Math.max(pollMs, Math.round(Math.max(0, rawConfigured) * 1000))
+      : DEFAULTS.rateTimeoutSeconds * 1000
+    const maxAllowedTimeoutMs = hasConfiguredTimeout ? baseTimeoutMs : 65_000
+    let timeoutMs = baseTimeoutMs
+    const startedAt = this.monotonicNow()
+    let firstPoll = true
+    let peakObservedError = Math.abs(residual)
     let error = residual
+    const maxIterations = Math.ceil(maxAllowedTimeoutMs / pollMs) * 4
+    let iterations = 0
     const capture = (): boolean => {
       const official = this.deps.snapshot('official')
       const commentary = this.deps.snapshot('commentary')
@@ -934,48 +1358,105 @@ export class AutoSyncController {
       }
       // Equal natural progress cancels. Waiting while paused or stalled changes
       // no media time and therefore can never be mistaken for convergence.
-      const corrected = commentary.currentTime - initialCommentary - (official.currentTime - initialOfficial)
-      error = residual - corrected
+      latestOfficial = official.currentTime
+      latestCommentary = commentary.currentTime
+      const corrected = latestCommentary - baseCommentary - (latestOfficial - baseOfficial)
+      error = segmentResidual - corrected
       const roleCorrection = role === 'official' ? corrected : -corrected
       const peer: SourceRole = role === 'official' ? 'commentary' : 'official'
-      const rewind = applied[role] + roleCorrection
-      publish({
-        ...applied,
+      const rewind = baseApplied[role] + roleCorrection
+      latestApplied = {
+        ...baseApplied,
         [role]: round(Math.max(0, rewind)),
-        [peer]: round(applied[peer] + Math.max(0, -rewind)),
-      })
+        [peer]: round(baseApplied[peer] + Math.max(0, -rewind)),
+      }
+      publish(latestApplied)
       return true
     }
-    this.captureRateProgress = () => { capture() }
+    this.captureRateProgress = () => { if (!hasTimelineInterrupt()) capture() }
+    this.setRateNudging(true)
     try {
-      for (let poll = 0; poll <= maxPolls; poll += 1) {
+      while (true) {
         if (this.stale(token)) return { kind: 'failed', error }
-        if (!capture()) return { kind: 'failed', error }
+        iterations += 1
+        if (this.deps.playbackState) {
+          for (const candidate of SOURCE_ROLES) {
+            const state = this.deps.playbackState(candidate)
+            if (state.paused || state.ended) {
+              return { kind: 'failed', error, reason: 'paused' }
+            }
+          }
+          if (hasTimelineInterrupt()) {
+            timelineInterrupted = true
+            return { kind: 'interrupted', error }
+          }
+        }
+        if (!capture()) return { kind: 'failed', error, reason: 'not-ready' }
+        const elapsedMs = Math.max(0, this.monotonicNow() - startedAt)
+        // Enforce monotonic deadline BEFORE checking convergence or expanding budget after a late wake.
+        if (!firstPoll && (elapsedMs >= timeoutMs || iterations > maxIterations)) {
+          return { kind: 'failed', error, reason: 'timeout' }
+        }
         let action = rateNudgeAction(error, role, {
-          seekThresholdSeconds: this.options.seekThresholdSeconds,
-          deadbandSeconds: this.options.rateDeadbandSeconds,
+          seekThresholdSeconds: seekThreshold,
+          deadbandSeconds: deadband,
+          gain: tuning?.gain,
         })
         if (action.kind === 'rate' && action.rate > 1 && this.forwardHeadroom(action.role) < 0.25) {
+          const nextRole: SourceRole = action.role === 'official' ? 'commentary' : 'official'
+          if (!isRoleAllowed(nextRole)) {
+            return { kind: 'seek', error }
+          }
           // Stop accelerating before touching the safe live edge; switch to slowing the peer.
           this.deps.setPlaybackRate?.(action.role, 1)
-          role = action.role === 'official' ? 'commentary' : 'official'
+          baseApplied = { ...latestApplied }
+          baseOfficial = latestOfficial
+          baseCommentary = latestCommentary
+          segmentResidual = error
+          role = nextRole
           action = rateNudgeAction(error, role, {
-            seekThresholdSeconds: this.options.seekThresholdSeconds,
-            deadbandSeconds: this.options.rateDeadbandSeconds,
+            seekThresholdSeconds: seekThreshold,
+            deadbandSeconds: deadband,
+            gain: tuning?.gain,
           })
         }
         if (action.kind !== 'rate') return { kind: action.kind, error }
-        if (poll === maxPolls) return { kind: 'failed', error }
+        peakObservedError = Math.max(peakObservedError, Math.abs(error))
+        if (this.deps.effectiveNudgeSpeed) {
+          const peakRate = action.rate < 1 ? 0.95 : 1.05
+          const peakSpeed = this.deps.effectiveNudgeSpeed(action.role, peakRate)
+          if (peakSpeed < 0.01) return { kind: 'seek', error }
+          const estimatedSec = estimateRateNudgeSeconds(error, peakSpeed, {
+            deadbandSeconds: deadband,
+            gain: tuning?.gain,
+          })
+          if (!hasConfiguredTimeout && peakSpeed < 0.05) {
+            const boundedEst = estimateRateNudgeSeconds(peakObservedError, peakSpeed, {
+              deadbandSeconds: deadband,
+              gain: tuning?.gain,
+            })
+            const scaledMs = Math.min(maxAllowedTimeoutMs, Math.max(baseTimeoutMs, Math.ceil((boundedEst + 8) * 1000)))
+            timeoutMs = Math.max(timeoutMs, scaledMs)
+          }
+          const remainingBudgetSec = Math.max(0, (timeoutMs - elapsedMs) / 1000)
+          if (firstPoll && estimatedSec > remainingBudgetSec) {
+            return { kind: 'seek', error }
+          }
+        }
+        if (elapsedMs >= timeoutMs) return { kind: 'failed', error, reason: 'timeout' }
+        firstPoll = false
         this.deps.setPlaybackRate?.(action.role, action.rate)
         await this.sleep(pollMs)
       }
-      return { kind: 'failed', error }
     } finally {
       try {
-        if (!this.stale(token)) capture()
+        if (!this.stale(token) && !hasTimelineInterrupt()) capture()
       } finally {
         this.captureRateProgress = null
-        if (token === this.runToken) this.restorePlaybackRates()
+        if (token === this.runToken) {
+          this.setRateNudging(false)
+          this.restorePlaybackRates()
+        }
       }
     }
   }
@@ -990,6 +1471,26 @@ export class AutoSyncController {
 
   private seek(role: SourceRole, target: number, mode: AutoSyncMode): Promise<boolean> {
     return mode === 'manual' && this.deps.seekManual ? this.deps.seekManual(role, target) : this.deps.seek(role, target)
+  }
+
+  private async seekWithOutcome(role: SourceRole, target: number, mode: AutoSyncMode): Promise<MediaSeekOutcome> {
+    if (mode === 'manual' && this.deps.seekManualDetailed) {
+      return this.deps.seekManualDetailed(role, target)
+    }
+    if (this.deps.seekDetailed) {
+      return this.deps.seekDetailed(role, target)
+    }
+    const ok = await this.seek(role, target, mode)
+    const state = this.deps.playbackState?.(role)
+    const stillSeeking = state?.seeking === true
+    return {
+      ok,
+      dispatched: true,
+      settled: !stillSeeking,
+      clean: !stillSeeking,
+      generation: state?.generation ?? 0,
+      reason: stillSeeking ? 'timeout' : ok ? 'landed' : 'keyframe-miss',
+    }
   }
 
   private collectSnapshots(): Partial<Record<SourceRole, MediaSnapshot>> {

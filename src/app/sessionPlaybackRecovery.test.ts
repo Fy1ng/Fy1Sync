@@ -47,7 +47,12 @@ afterEach(() => {
 })
 
 async function harness(options: { hls?: boolean; measureFrames?: (request: FrameMeasureRequest) => Promise<FrameMeasurement>; readingClock?: () => number } = {}) {
-  const session = new Session({ measureFrames: options.measureFrames, readingClock: options.readingClock })
+  let extraMono = 0
+  const session = new Session({
+    measureFrames: options.measureFrames,
+    readingClock: options.readingClock,
+    monotonicNow: () => performance.now() + extraMono,
+  })
   sessions.push(session)
   for (const role of ['official', 'commentary'] as const) {
     await session.loadSource(role, { ...source, kind: options.hls ? 'hls' : 'progressive' })
@@ -65,7 +70,7 @@ async function harness(options: { hls?: boolean; measureFrames?: (request: Frame
   const stall = async () => { for (let i = 0; i < 4; i++) await step(0, 0.5) }
   const recover = async () => { await step(); await step() }
   await step()
-  return { session, step, stall, recover }
+  return { session, step, stall, recover, advanceMono: (ms: number) => { extraMono += ms } }
 }
 
 describe('playback recovery authorization', () => {
@@ -160,6 +165,7 @@ describe('playback recovery authorization', () => {
     }
     const h = await harness({ measureFrames })
     vi.spyOn(h.session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(async ms => {
+      h.advanceMono(ms)
       for (const role of ['official', 'commentary'] as const) {
         const video = h.session.engine.element(role)
         primeMediaElement(video, { currentTime: video.currentTime + ms / 1000 * video.playbackRate })

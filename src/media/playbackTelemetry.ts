@@ -82,7 +82,16 @@ export interface PlaybackTelemetrySnapshot {
 }
 
 export interface PlaybackTelemetrySource {
-  getEngine(): Pick<MediaEngine, 'element' | 'getState'> & Partial<Pick<MediaEngine, 'playbackRevisions'>>
+  getEngine(): Pick<MediaEngine, 'element' | 'getState'> & {
+    playbackRevisions?: (role: SourceRole) => {
+      generation: number
+      observationRevision: number
+      discontinuities: number
+      continuityRevision?: number
+      seekRevision: number
+      nativeSeekRevision?: number
+    }
+  }
   getBuffers(): Record<SourceRole, BufferState | null>
   getDiagnostics(): Record<SourceRole, PlaybackStallSummary | null>
   /** Optional direct diagnostics instance for richer latest-sample context. */
@@ -707,7 +716,7 @@ export class PlaybackTelemetryCollector {
     const meter = this.meters[role]
     const revisions = typeof engine.playbackRevisions === 'function' ? engine.playbackRevisions(role) : null
     const revKey = revisions
-      ? `${revisions.generation}:${revisions.seekRevision}:${revisions.observationRevision}`
+      ? `${revisions.generation}:${revisions.seekRevision}:${revisions.nativeSeekRevision ?? 0}:${revisions.observationRevision}`
       : ''
     const sourceKey = `${roleState.status}:${roleState.descriptor?.url ?? ''}:${roleState.descriptor?.sourceQuality ?? ''}:${revKey}`
 

@@ -101,4 +101,28 @@ describe('PlaybackRateArbiter', () => {
     arbiter.resetRole('official')
     expect(applied.official).toBe(1)
   })
+
+  it('reports projected inter-stream nudge speed accurately under peerGroupRate clamping, quantization, and liveCatchup', () => {
+    const applied: Record<SourceRole, number> = { official: 1, commentary: 1 }
+    const arbiter = new PlaybackRateArbiter((role, rate) => { applied[role] = rate })
+    expect(arbiter.projectedNudgeSpeed('official', 0.95)).toBeCloseTo(0.05, 4)
+
+    // peerGroupRate 0.96 * 0.95 = 0.912 clamps to 0.92 -> 0.04 s/s differential; accelerating gives 0.048 s/s.
+    arbiter.setPeerGroupRate(0.96)
+    expect(arbiter.projectedNudgeSpeed('official', 0.95)).toBeCloseTo(0.04, 4)
+    expect(arbiter.projectedNudgeSpeed('commentary', 1.05)).toBeCloseTo(0.048, 4)
+
+    // Projected differential must match quantized effectiveRate() when peerGroupRate has >3 decimals.
+    arbiter.setPeerGroupRate(1.0314)
+    expect(arbiter.projectedNudgeSpeed('official', 1)).toBe(0)
+    arbiter.setLocalNudge('official', 0.95)
+    expect(arbiter.projectedNudgeSpeed('official', 0.95)).toBeCloseTo(
+      Math.abs(applied.official - applied.commentary),
+      6,
+    )
+
+    // Exclusive live catch-up blocks local nudge differential.
+    arbiter.setLiveCatchup(['official'], 1.25)
+    expect(arbiter.projectedNudgeSpeed('official', 0.95)).toBe(0)
+  })
 })

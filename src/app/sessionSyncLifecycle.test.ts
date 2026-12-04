@@ -1,11 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Session } from './session'
+import { hlsLoader } from '../media/hlsController'
 import { primeMediaElement } from '../test/setup'
 import type { AutoSyncRunResult } from '../sync/autoSync'
 import type { FrameMeasureRequest, FrameMeasurement } from '../sync/frameHashSampler'
 
+const originalHlsLoader = hlsLoader.load
 let session: Session
-afterEach(() => { session?.dispose(); vi.useRealTimers(); vi.restoreAllMocks() })
+afterEach(() => {
+  session?.dispose()
+  hlsLoader.load = originalHlsLoader
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
 const source = { kind: 'progressive' as const, url: 'https://example.test/source.mp4', label: '测试', input: '测试', loop: false, viaProxy: false }
 
 async function harness(position = 100) {
@@ -29,7 +36,8 @@ async function harness(position = 100) {
       },
     }
   })
-  session = new Session({ measureFrames })
+  let mono = 10_000
+  session = new Session({ measureFrames, monotonicNow: () => mono })
   await session.loadSource('official', source)
   await session.loadSource('commentary', source)
   for (const role of ['official', 'commentary'] as const) {
@@ -40,6 +48,7 @@ async function harness(position = 100) {
   await session.setPlaying(true)
   // jsdom has no decoder clock. Advance its real test elements during settling.
   vi.spyOn(session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(async ms => {
+    mono += ms
     for (const role of ['official', 'commentary'] as const) {
       const video = session.engine.element(role)
       primeMediaElement(video, { currentTime: video.currentTime + ms / 1000 * video.playbackRate })
@@ -196,7 +205,8 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
     commentary: { start: number; end: number; current: number }
     measureFrames: (request: FrameMeasureRequest) => Promise<FrameMeasurement>
   }) {
-    session = new Session({ measureFrames: options.measureFrames })
+    let mono = 10_000
+    session = new Session({ measureFrames: options.measureFrames, monotonicNow: () => mono })
     await session.loadSource('official', source)
     await session.loadSource('commentary', source)
     for (const role of ['official', 'commentary'] as const) {
@@ -212,6 +222,7 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
     }
     await session.setPlaying(true)
     vi.spyOn(session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(async ms => {
+      mono += ms
       for (const role of ['official', 'commentary'] as const) {
         const video = session.engine.element(role)
         const cfg = options[role]
@@ -942,5 +953,1823 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
       reason: 'buffer-limit',
       behindSeconds: 0,
     })
+  })
+})
+
+describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery', () => {
+  /**
+   * Simulates a clean keyframe snap through real `MediaEngine.seekDetailed()` by dispatching
+   * exactly one `seeking` and one `seeked` at `landAt` without touching prototype descriptors twice.
+   */
+  function installKeyframeLandingStub(
+    video: HTMLVideoElement,
+    onAssign: (requested: number) => { landAt: number; readyStateAfter?: number; seekableStart?: number; seekableEnd?: number } | null,
+  ): () => void {
+    const ownBefore = Object.getOwnPropertyDescriptor(video, 'currentTime')
+    const protoDesc = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'currentTime')!
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get: () => protoDesc.get!.call(video) as number,
+      set: (requested: number) => {
+        const plan = onAssign(requested)
+        if (!plan) {
+          protoDesc.set!.call(video, requested)
+          return
+        }
+        const duration = video.duration
+        const seekableStart = plan.seekableStart ?? (video.seekable.length ? video.seekable.start(0) : 0)
+        const seekableEnd = plan.seekableEnd ?? (video.seekable.length ? video.seekable.end(video.seekable.length - 1) : 0)
+        primeMediaElement(video, {
+          duration,
+          seekableStart,
+          seekableEnd,
+          currentTime: plan.landAt,
+        })
+        if (plan.readyStateAfter !== undefined) {
+          Object.defineProperty(video, 'readyState', { configurable: true, value: plan.readyStateAfter })
+        }
+        video.dispatchEvent(new Event('seeking'))
+        video.dispatchEvent(new Event('seeked'))
+        video.dispatchEvent(new Event('timeupdate'))
+      },
+    })
+    return () => {
+      if (ownBefore) Object.defineProperty(video, 'currentTime', ownBefore)
+      else delete (video as unknown as { currentTime?: number }).currentTime
+    }
+  }
+
+  async function playingLivePair(options: {
+    official?: { start: number; end: number; current: number }
+    commentary?: { start: number; end: number; current: number }
+  } = {}) {
+    let clock = 10_000
+    session = new Session({ createSampler: () => null, now: () => clock, monotonicNow: () => clock })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    const o = { start: 100, end: 200, current: 197, ...options.official }
+    const c = { start: 50, end: 160, current: 157, ...options.commentary }
+    primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: o.current })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: c.current })
+    await session.setPlaying(true)
+
+    const stepPlayback = async (ms: number, stepMs = 100) => {
+      let remaining = ms
+      while (remaining > 0) {
+        const chunk = Math.min(stepMs, remaining)
+        remaining -= chunk
+        clock += chunk
+        for (const [video, cfg] of [[official, o], [commentary, c]] as const) {
+          // Real live broadcast edges advance at 1.0x wall clock regardless of local playbackRate.
+          cfg.end += chunk / 1000
+          if (!video.paused && !video.ended) {
+            const nextTime = video.currentTime + (chunk / 1000) * video.playbackRate
+            cfg.end = Math.max(cfg.end, nextTime + 3)
+            primeMediaElement(video, {
+              duration: Infinity,
+              seekableStart: cfg.start,
+              seekableEnd: cfg.end,
+              currentTime: nextTime,
+            })
+          }
+        }
+        await vi.advanceTimersByTimeAsync(chunk)
+      }
+    }
+
+    return { official, commentary, o, c, stepPlayback, advanceClock: (ms: number) => { clock += ms } }
+  }
+
+  it('converges sub-GOP manual steps (0.5s, -0.5s) smoothly via playbackRate without seeking on a playing live pair', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, stepPlayback } = await playingLivePair()
+    const seekSpy = vi.spyOn(session.engine, 'seek')
+
+    // +0.5s manual nudge on playing live stream -> direct smooth nudge at 0.95x, zero seeks.
+    await session.nudgeOffset(0.5)
+    expect(seekSpy).not.toHaveBeenCalled()
+    expect(official.playbackRate).toBe(0.95)
+    expect(commentary.playbackRate).toBe(1)
+    expect(session.flush()).toMatchObject({ manualNudging: true, requestedOffsetSeconds: 0.5 })
+
+    await stepPlayback(12_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(commentary.playbackRate).toBe(1)
+    expect(Math.abs(session.flush().offsetSeconds - 0.5)).toBeLessThanOrEqual(0.05)
+    expect(session.flush().notices.filter(n => n.kind !== 'info')).toEqual([])
+
+    // Now unwind -0.25s while official carries 5s rewind headroom -> accelerates official at 1.05x without seeking.
+    await session.applyOffset(5)
+    expect(seekSpy).toHaveBeenCalledTimes(1)
+    seekSpy.mockClear()
+
+    await session.nudgeOffset(-0.25)
+    expect(seekSpy).not.toHaveBeenCalled()
+    expect(official.playbackRate).toBe(1.05)
+    expect(session.flush().manualNudging).toBe(true)
+
+    await stepPlayback(8_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(Math.abs(session.flush().offsetSeconds - 4.75)).toBeLessThanOrEqual(0.05)
+  })
+
+  it('automatically recovers keyframe-snapped coarse manual seek residuals through real MediaEngine.seekDetailed without false seek-failed toast', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, o, stepPlayback } = await playingLivePair({
+      official: { start: 100, end: 200, current: 196 },
+    })
+
+    // Simulate 2s-GOP keyframe snap through real MediaEngine.seekDetailed():
+    // requesting -5s (196 -> 191) snaps to keyframe 192 (1s short, ok=false, clean=true, readyState=2).
+    let snapped = false
+    const restore = installKeyframeLandingStub(official, () => {
+      if (snapped) return null
+      snapped = true
+      return { landAt: 192, readyStateAfter: 2 }
+    })
+
+    await session.applyOffset(5)
+    restore()
+    expect(session.flush()).toMatchObject({
+      manualNudging: true,
+      requestedOffsetSeconds: 5,
+      offsetSeconds: 4,
+    })
+    // Holds 1x while post-seek decoder is still warming up (readyState=2), then engages 0.95x once advancing.
+    expect(official.playbackRate).toBe(1)
+    expect(session.flush().notices.some(n => n.text.includes('未能跳转'))).toBe(false)
+
+    // Restore normal readyState as decoder resumes and advance playback to converge the remaining 1s.
+    Object.defineProperty(official, 'readyState', { configurable: true, value: 4 })
+    primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: 192 })
+    await stepPlayback(200)
+    expect(official.playbackRate).toBe(0.95)
+    await stepPlayback(22_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(commentary.playbackRate).toBe(1)
+    expect(Math.abs(session.flush().offsetSeconds - 5)).toBeLessThanOrEqual(0.05)
+  })
+
+  it('coalesces repeated manual fine steps, switches to coarse seek above threshold, and preserves peerGroupRate/liveCatchup priorities', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, stepPlayback } = await playingLivePair()
+    const seekSpy = vi.spyOn(session.engine, 'seek')
+
+    session.setPeerFollowRate(0.98)
+    expect(official.playbackRate).toBe(0.98)
+    expect(commentary.playbackRate).toBe(0.98)
+
+    await session.nudgeOffset(0.5)
+    expect(official.playbackRate).toBeCloseTo(0.98 * 0.95, 3)
+    await stepPlayback(2_000)
+    expect(session.flush().offsetSeconds).toBeGreaterThan(0.05)
+
+    await session.nudgeOffset(0.5)
+    expect(seekSpy).not.toHaveBeenCalled()
+    expect(session.flush()).toMatchObject({ manualNudging: true, requestedOffsetSeconds: 1 })
+
+    await stepPlayback(22_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(Math.abs(session.flush().offsetSeconds - 1)).toBeLessThanOrEqual(0.05)
+    expect(official.playbackRate).toBe(0.98)
+    expect(commentary.playbackRate).toBe(0.98)
+
+    session.clearPeerFollowRate()
+    await session.applyOffset(1.5)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.95)
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 230, currentTime: 225 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 190, currentTime: 185 })
+    expect(await session.syncPlaybackToLive('official')).toBe(true)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(session.flush().liveCatchingUp).toBe(true)
+    expect(official.playbackRate).toBe(1.25)
+    expect(commentary.playbackRate).toBe(1.25)
+  })
+
+  it('stops manual nudging cleanly on pause or prolonged stall and restores 1x playback rate', async () => {
+    vi.useFakeTimers()
+    const { official, stepPlayback, advanceClock } = await playingLivePair()
+
+    await session.nudgeOffset(0.5)
+    await stepPlayback(4_000)
+    await session.setPlaying(false)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(session.flush().offsetSeconds).toBeGreaterThan(0.15)
+    expect(session.flush().offsetSeconds).toBeLessThan(0.35)
+    expect(session.flush().requestedOffsetSeconds).toBe(0.5)
+
+    await session.setPlaying(true)
+    await session.applyOffset(1.0)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.95)
+    for (let i = 0; i < 85; i += 1) {
+      advanceClock(100)
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+  })
+
+  it('enforces exclusive localNudge ownership between syncNow and manualNudge in both preemption directions', async () => {
+    vi.useFakeTimers()
+    let releaseMeasure!: () => void
+    let failMeasure = false
+    const measureFrames = vi.fn(() => new Promise<FrameMeasurement>(resolve => {
+      releaseMeasure = () => resolve(failMeasure
+        ? { samples: { official: 0, commentary: 0 }, reason: 'no-match', message: '未找到共同画面' }
+        : { samples: { official: 0, commentary: 0 }, reason: 'cancelled', message: '画面匹配已取消' })
+    }))
+    let clock = 10_000
+    session = new Session({ measureFrames, now: () => clock, monotonicNow: () => clock })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 196 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+
+    // Direction A: syncNow called while coarse manual seek is in flight and spawns residual manualNudge.
+    let releaseSeek!: () => void
+    const seekHeld = new Promise<void>(resolve => { releaseSeek = resolve })
+    const origSeek = session.engine.seek.bind(session.engine)
+    let snappedOnce = false
+    const restoreSnap = installKeyframeLandingStub(official, () => {
+      if (snappedOnce) return null
+      snappedOnce = true
+      return { landAt: 192 }
+    })
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async (role, target) => {
+      await seekHeld
+      return origSeek(role, target)
+    })
+    const coarse = session.applyOffset(5)
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    failMeasure = true
+    const syncRun = session.syncNow()
+    releaseSeek()
+    await coarse
+    restoreSnap()
+    for (let i = 0; i < 10; i += 1) await Promise.resolve()
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    releaseMeasure()
+    await syncRun
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+
+    // Direction B: while autoSync is running, user inputs +0.1s (< 0.12s seek tolerance).
+    failMeasure = false
+    const runningAuto = session.syncNow()
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const targetBefore = session.flush().offsetSeconds
+    await session.applyOffset(targetBefore + 0.1)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.95)
+    releaseMeasure()
+    await runningAuto
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.95)
+  })
+
+  it('prevents a queued playback navigation behind offsetDrain from overwriting a newer manual offset', async () => {
+    vi.useFakeTimers()
+    const { official } = await playingLivePair({ official: { start: 100, end: 200, current: 196 } })
+    let releaseSeek!: () => void
+    const held = new Promise<void>(resolve => { releaseSeek = resolve })
+    const origSeek = session.engine.seek.bind(session.engine)
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async (role, target) => {
+      await held
+      return origSeek(role, target)
+    })
+
+    const firstOffset = session.applyOffset(5)
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const staleNav = session.seekPlayback('official', -2)
+    const newerOffset = session.applyOffset(5.5)
+    releaseSeek()
+    const [, navOk] = await Promise.all([firstOffset, staleNav, newerOffset])
+    expect(navOk).toBe(false)
+    expect(session.flush().requestedOffsetSeconds).toBe(5.5)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.95)
+  })
+
+  it('does not treat a one-sided stall during manualNudge as convergence and catches post-seek warmup stalls', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, o, c, stepPlayback, advanceClock } = await playingLivePair({
+      official: { start: 100, end: 200, current: 196 },
+    })
+
+    await session.nudgeOffset(0.5)
+    expect(session.flush().manualNudging).toBe(true)
+    for (let i = 0; i < 5; i += 1) {
+      advanceClock(100)
+      c.end = Math.max(c.end, commentary.currentTime + 3.1)
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: commentary.currentTime + 0.1 })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(1)
+    for (let i = 0; i < 4; i += 1) {
+      advanceClock(100)
+      c.end = Math.max(c.end, commentary.currentTime + 3.1)
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: commentary.currentTime + 0.1 })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(session.flush().offsetSeconds).toBeCloseTo(0.9, 1)
+    await stepPlayback(12_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(Math.abs(session.flush().offsetSeconds - 0.5)).toBeLessThanOrEqual(0.05)
+
+    await session.applyOffset(5)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    for (let i = 0; i < 8; i += 1) {
+      advanceClock(100)
+      o.end += 0.1
+      c.end += 0.1
+      primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: official.currentTime })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: commentary.currentTime + 0.1 })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(session.flush().offsetSeconds).toBeCloseTo(5.8, 1)
+    await stepPlayback(300)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(1.05)
+    await stepPlayback(20_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(Math.abs(session.flush().offsetSeconds - 5)).toBeLessThanOrEqual(0.05)
+  })
+
+  it('unwinds carried rewind to zero before slowing peer when crossing zero offset via manualNudge', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, stepPlayback } = await playingLivePair({
+      official: { start: 100, end: 205, current: 197 },
+      commentary: { start: 50, end: 165, current: 157 },
+    })
+
+    await session.applyOffset(0.5)
+    await stepPlayback(12_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(0.5, 1)
+    expect(session.flush().appliedRewind.commentary).toBe(0)
+
+    await session.applyOffset(-0.5)
+    expect(official.playbackRate).toBe(1.05)
+    expect(commentary.playbackRate).toBe(1)
+    await stepPlayback(25_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(commentary.playbackRate).toBe(1)
+    expect(session.flush().appliedRewind.official).toBeLessThanOrEqual(0.05)
+    expect(Math.abs(session.flush().offsetSeconds - (-0.5))).toBeLessThanOrEqual(0.05)
+  })
+
+  it('aborts manualNudge without crediting progress on a same-continuity external seeking event', async () => {
+    vi.useFakeTimers()
+    const { official, advanceClock } = await playingLivePair()
+    await session.nudgeOffset(0.5)
+    expect(session.flush().manualNudging).toBe(true)
+    const beforeApplied = { ...session.flush().appliedRewind }
+
+    // External fast seek completing between polls (bumps nativeSeekRevision only, same continuity).
+    official.dispatchEvent(new Event('seeking'))
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: official.currentTime - 0.5 })
+    official.dispatchEvent(new Event('seeked'))
+    advanceClock(100)
+    await vi.advanceTimersByTimeAsync(100)
+
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(session.flush().appliedRewind).toEqual(beforeApplied)
+  })
+
+  it('does not write back stale rewind from a cancelled autoSync after reviveLocalBuffer zeroes the role', async () => {
+    let releaseNudge!: () => void
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => ({
+      samples: { official: 24, commentary: 24 },
+      estimate: {
+        status: 'ok',
+        residualSeconds: 5.0,
+        totalOffsetSeconds: request.appliedOffsetSeconds + 5.0,
+        direction: 'official',
+        rewindSeconds: Math.abs(request.appliedOffsetSeconds + 5.0),
+        confidence: 0.96,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 24,
+        commentaryEvents: 24,
+      },
+    }))
+    let mono = 10_000
+    session = new Session({ measureFrames, monotonicNow: () => mono })
+    const localBuf = { ...source, url: 'app://app/buffer/s/official/gen1/index.m3u8' }
+    await session.loadSource('official', localBuf)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 196 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+
+    let snapped = false
+    const restoreSnap = installKeyframeLandingStub(official, () => {
+      if (snapped) return null
+      snapped = true
+      return { landAt: 192 }
+    })
+    vi.spyOn(session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(
+      (ms: number) => {
+        mono += ms
+        return new Promise<void>(resolve => { releaseNudge = resolve })
+      },
+    )
+    const syncRun = session.syncNow()
+    for (let i = 0; i < 30; i += 1) await Promise.resolve()
+    restoreSnap()
+    expect(session.flush().appliedRewind.official).toBeCloseTo(4, 1)
+
+    await (session as unknown as { reviveLocalBuffer(role: 'official', d: typeof localBuf): Promise<void> })
+      .reviveLocalBuffer('official', localBuf)
+    expect(session.flush().appliedRewind.official).toBe(0)
+
+    releaseNudge()
+    const result = await syncRun
+    expect(result.failure?.kind).toBe('cancelled')
+    expect(session.flush().appliedRewind.official).toBe(0)
+  })
+
+  it('keeps pure VOD manual coarse seeks on seek-only path without invoking live residual nudging', async () => {
+    session = new Session({ createSampler: () => null })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: 600, currentTime: 100 })
+    primeMediaElement(commentary, { duration: 600, currentTime: 100 })
+    await session.setPlaying(true)
+
+    const origSeek = session.engine.seek.bind(session.engine)
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async (role, target) => {
+      primeMediaElement(commentary, { duration: 600, currentTime: 100.6 })
+      return origSeek(role, target)
+    })
+    await session.applyOffset(5)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(commentary.playbackRate).toBe(1)
+    expect(session.flush().offsetSeconds).toBeCloseTo(5.6, 2)
+  })
+
+  it('waits for an in-flight navigation seek before running a newer manual offset without clobbering requestedOffset', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, o, stepPlayback } = await playingLivePair({
+      official: { start: 100, end: 205, current: 196 },
+      commentary: { start: 50, end: 165, current: 157 },
+    })
+
+    let releaseNavSeek!: () => void
+    const held = new Promise<void>(resolve => { releaseNavSeek = resolve })
+    const origSeek = session.engine.seek.bind(session.engine)
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async (role, target) => {
+      await held
+      o.end = Math.max(o.end, target + 10)
+      return origSeek(role, target)
+    })
+
+    const navPromise = session.seekPlayback('official', -1)
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const offsetPromise = session.applyOffset(0.5)
+    releaseNavSeek()
+    await Promise.all([navPromise, offsetPromise])
+
+    expect(session.flush().requestedOffsetSeconds).toBe(0.5)
+    expect(session.flush().offsetSeconds).toBeCloseTo(1.0, 1)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(1.05)
+
+    await stepPlayback(15_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(commentary.playbackRate).toBe(1)
+    expect(session.flush().requestedOffsetSeconds).toBe(0.5)
+    expect(Math.abs(session.flush().offsetSeconds - 0.5)).toBeLessThanOrEqual(0.05)
+  })
+
+  it('catches delayed post-seek stalls after 300ms normal playback and pauses rate/boundary exits during single-role stalls', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, o, c, stepPlayback, advanceClock } = await playingLivePair({
+      official: { start: 100, end: 205, current: 196 },
+      commentary: { start: 50, end: 165, current: 157 },
+    })
+
+    await session.applyOffset(5)
+    expect(session.flush().manualNudging).toBe(false)
+    await stepPlayback(300)
+    for (let i = 0; i < 8; i += 1) {
+      advanceClock(100)
+      o.end += 0.1
+      c.end += 0.1
+      primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: official.currentTime })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: commentary.currentTime + 0.1 })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(session.flush().offsetSeconds).toBeCloseTo(5.8, 1)
+    await stepPlayback(200)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(1.05)
+    await stepPlayback(20_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(Math.abs(session.flush().offsetSeconds - 5)).toBeLessThanOrEqual(0.05)
+
+    await session.applyOffset(5.8)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.95)
+    for (let i = 0; i < 13; i += 1) {
+      advanceClock(100)
+      o.end += 0.1
+      c.end += 0.1
+      primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: official.currentTime + 0.1 * official.playbackRate })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: commentary.currentTime })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(1)
+    expect(commentary.playbackRate).toBe(1)
+    for (let i = 0; i < 4; i += 1) {
+      advanceClock(100)
+      o.end += 0.1
+      c.end += 0.1
+      primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: official.currentTime })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: commentary.currentTime + 0.1 })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    await stepPlayback(38_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(Math.abs(session.flush().offsetSeconds - 5.8)).toBeLessThanOrEqual(0.05)
+  })
+
+  it('does not let duplicate autoSync.cancel overwrite a newer manual offset target before cancelled sleep unwinds', async () => {
+    vi.useFakeTimers()
+    let releaseNudgeSleep!: () => void
+    let measureCalls = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      measureCalls += 1
+      return {
+        samples: { official: 24, commentary: 24 },
+        estimate: {
+          status: 'ok',
+          residualSeconds: measureCalls === 1 ? 5.0 : 1.0,
+          totalOffsetSeconds: request.appliedOffsetSeconds + (measureCalls === 1 ? 5.0 : 1.0),
+          direction: 'official',
+          rewindSeconds: Math.abs(request.appliedOffsetSeconds + (measureCalls === 1 ? 5.0 : 1.0)),
+          confidence: 0.96,
+          officialAnchorSpread: 0.01,
+          commentaryAnchorSpread: 0.01,
+          officialEvents: 24,
+          commentaryEvents: 24,
+        },
+      }
+    })
+    let clock = 10_000
+    session = new Session({ measureFrames, now: () => clock, monotonicNow: () => clock })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    const o = { start: 100, end: 200 }
+    const c = { start: 50, end: 160 }
+    primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: 196 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: 157 })
+    await session.setPlaying(true)
+
+    let snapped = false
+    const restoreSnap = installKeyframeLandingStub(official, () => {
+      if (snapped) return null
+      snapped = true
+      return { landAt: 192 }
+    })
+    const autoPriv = session.autoSync as unknown as { sleep(ms: number): Promise<void>; settlePlayback(t: number): Promise<boolean> }
+    vi.spyOn(autoPriv, 'settlePlayback').mockResolvedValue(true)
+    vi.spyOn(autoPriv, 'sleep').mockImplementation(() => new Promise<void>(resolve => { releaseNudgeSleep = resolve }))
+
+    const syncRun = session.syncNow()
+    for (let i = 0; i < 20; i += 1) await Promise.resolve()
+    restoreSnap()
+    expect(session.flush().autoSync.nudging).toBe(true)
+    expect(session.flush().offsetSeconds).toBeCloseTo(4.0, 1)
+
+    await session.applyOffset(4.1)
+    expect(session.flush().requestedOffsetSeconds).toBe(4.1)
+    expect(session.flush().manualNudging).toBe(true)
+    session.updateSettings({ detectWindowSeconds: 10 })
+    session.autoSync.cancel()
+
+    expect(session.flush().requestedOffsetSeconds).toBe(4.1)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.95)
+
+    releaseNudgeSleep()
+    await syncRun
+    expect(session.flush().requestedOffsetSeconds).toBe(4.1)
+    expect(session.flush().manualNudging).toBe(true)
+  })
+
+  it('converges a 1.99s live residual cleanly under peerGroupRate=0.96 clamping without timing out at 45s', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, stepPlayback } = await playingLivePair({
+      official: { start: 100, end: 205, current: 196 },
+      commentary: { start: 50, end: 165, current: 157 },
+    })
+
+    session.setPeerFollowRate(0.96)
+    expect(official.playbackRate).toBe(0.96)
+    expect(commentary.playbackRate).toBe(0.96)
+
+    let snapped = false
+    const restoreSnap = installKeyframeLandingStub(official, () => {
+      if (snapped) return null
+      snapped = true
+      return { landAt: 192.99 }
+    })
+    await session.applyOffset(5)
+    restoreSnap()
+    expect(session.flush().manualNudging).toBe(true)
+
+    await stepPlayback(200)
+    expect(official.playbackRate).toBe(0.92)
+    expect(commentary.playbackRate).toBe(0.96)
+
+    await stepPlayback(54_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(Math.abs(session.flush().offsetSeconds - 5)).toBeLessThanOrEqual(0.05)
+    expect(official.playbackRate).toBe(0.96)
+    expect(commentary.playbackRate).toBe(0.96)
+  })
+
+  it('consumes a rejected interrupted navigation seek once and still settles a queued applyOffset without looping', async () => {
+    const { official } = await playingLivePair({ official: { start: 100, end: 205, current: 196 } })
+    let rejectNav!: (err: Error) => void
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(() => new Promise<boolean>((_resolve, reject) => {
+      rejectNav = reject
+    }))
+
+    const navPromise = session.seekPlayback('official', -1).catch(() => false)
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const offsetPromise = session.applyOffset(0.5)
+    rejectNav(new Error('seek aborted'))
+
+    await navPromise
+    const plan = await offsetPromise
+    expect(plan).toBeDefined()
+    expect(session.flush().requestedOffsetSeconds).toBe(0.5)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.95)
+  })
+
+  it('accounts for relative playback advance during linked navigation play restoration before running a queued applyOffset', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, o, stepPlayback } = await playingLivePair({
+      official: { start: 100, end: 205, current: 196 },
+      commentary: { start: 50, end: 165, current: 157 },
+    })
+
+    let releaseCommentaryPlay!: () => void
+    const playHeld = new Promise<void>(resolve => { releaseCommentaryPlay = resolve })
+    const origPlayO = official.play.bind(official)
+    const origPlayC = commentary.play.bind(commentary)
+    let firstShiftPlay = true
+    vi.spyOn(official, 'play').mockImplementation(async () => {
+      await origPlayO()
+      if (firstShiftPlay) {
+        firstShiftPlay = false
+        primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: official.currentTime + 0.5 })
+      }
+    })
+    vi.spyOn(commentary, 'play').mockImplementationOnce(async () => {
+      await playHeld
+      await origPlayC()
+    })
+
+    const shiftPromise = session.shiftPlaybackGroup(-1)
+    for (let i = 0; i < 10; i += 1) await Promise.resolve()
+    const offsetPromise = session.applyOffset(0)
+    releaseCommentaryPlay()
+    await Promise.all([shiftPromise, offsetPromise])
+
+    expect(session.flush().requestedOffsetSeconds).toBe(0)
+    expect(session.flush().offsetSeconds).toBeCloseTo(-0.5, 1)
+    expect(session.flush().manualNudging).toBe(true)
+    await stepPlayback(15_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(Math.abs(session.flush().offsetSeconds)).toBeLessThanOrEqual(0.05)
+    expect(Math.abs((official.currentTime - 196) - (commentary.currentTime - 157))).toBeLessThanOrEqual(0.08)
+  })
+
+  it('captures plausible sub-100ms post-seek stall drift even when a new manual step arrives before the first settle tick', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, o, c, advanceClock } = await playingLivePair({
+      official: { start: 100, end: 205, current: 196 },
+      commentary: { start: 50, end: 165, current: 157 },
+    })
+
+    await session.applyOffset(5)
+    advanceClock(99)
+    o.end += 0.099
+    c.end += 0.099
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: commentary.currentTime + 0.099 })
+
+    await session.nudgeOffset(0.1)
+    expect(session.flush().requestedOffsetSeconds).toBeCloseTo(5.1, 3)
+    expect(session.flush().offsetSeconds).toBeCloseTo(5.099, 2)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+  })
+
+  it('waits for the sibling seek to settle before releasing applyOffset when one dual-stream seek rejects or throws synchronously', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, o, c } = await playingLivePair({
+      official: { start: 100, end: 205, current: 196 },
+      commentary: { start: 50, end: 165, current: 157 },
+    })
+
+    // Case 1: linked shiftPlaybackGroup where official rejects immediately while commentary seek is still pending.
+    let releaseSiblingLinked!: () => void
+    const siblingLinkedHeld = new Promise<void>(resolve => { releaseSiblingLinked = resolve })
+    const origSeek = session.engine.seek.bind(session.engine)
+    const seekSpy = vi.spyOn(session.engine, 'seek')
+      .mockImplementationOnce(async () => Promise.reject(new Error('official seek aborted')))
+      .mockImplementationOnce(async (role, target) => {
+        await siblingLinkedHeld
+        return origSeek(role, target)
+      })
+
+    const shiftRun = session.shiftPlaybackGroup(-1).catch(() => null)
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+    let offsetSettled = false
+    const offsetRun = session.applyOffset(0.5).then(plan => { offsetSettled = true; return plan })
+    for (let i = 0; i < 12; i += 1) await Promise.resolve()
+    expect(offsetSettled).toBe(false)
+    expect(session.flush().manualNudging).toBe(false)
+
+    releaseSiblingLinked()
+    await Promise.all([shiftRun, offsetRun])
+    expect(offsetSettled).toBe(true)
+    expect(session.flush().requestedOffsetSeconds).toBe(0.5)
+    expect(Math.abs(session.flush().offsetSeconds - 0.5)).toBeLessThanOrEqual(1.6)
+    seekSpy.mockRestore()
+
+    // Case 2: independent navigateLiveRoles where official rejects while commentary live seek is still pending.
+    session.cancelManualNudge(false)
+    o.end = 220; c.end = 180
+    primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: 196 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: 157 })
+    let releaseSiblingLive!: () => void
+    const siblingLiveHeld = new Promise<void>(resolve => { releaseSiblingLive = resolve })
+    const liveSpy = vi.spyOn(session.engine, 'seek')
+      .mockImplementationOnce(async () => Promise.reject(new Error('live official aborted')))
+      .mockImplementationOnce(async (role, target) => {
+        await siblingLiveHeld
+        return origSeek(role, target)
+      })
+
+    const liveRun = session.syncPlaybackToLive('official', { immediate: true, independent: true }).catch(() => false)
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+    let offset2Settled = false
+    const offset2Run = session.applyOffset(0.5).then(plan => { offset2Settled = true; return plan })
+    for (let i = 0; i < 12; i += 1) await Promise.resolve()
+    expect(offset2Settled).toBe(false)
+    expect(session.flush().manualNudging).toBe(false)
+
+    releaseSiblingLive()
+    await Promise.all([liveRun, offset2Run])
+    expect(offset2Settled).toBe(true)
+    expect(session.flush().requestedOffsetSeconds).toBe(0.5)
+    liveSpy.mockRestore()
+
+    // Case 3: linked shiftPlaybackGroup where official is pending and commentary throws synchronously!
+    session.cancelManualNudge(false)
+    let releasePendingOfficial!: () => void
+    const pendingOfficialHeld = new Promise<void>(resolve => { releasePendingOfficial = resolve })
+    const syncThrowSpy = vi.spyOn(session.engine, 'seek')
+      .mockImplementationOnce(async (role, target) => {
+        await pendingOfficialHeld
+        return origSeek(role, target)
+      })
+      .mockImplementationOnce(() => { throw new Error('sync commentary seek error') })
+
+    const shiftSyncThrow = session.shiftPlaybackGroup(-1).catch(() => null)
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+    let offset3Settled = false
+    const offset3Run = session.applyOffset(0.5).then(plan => { offset3Settled = true; return plan })
+    for (let i = 0; i < 12; i += 1) await Promise.resolve()
+    expect(offset3Settled).toBe(false)
+    expect(session.flush().manualNudging).toBe(false)
+
+    releasePendingOfficial()
+    await Promise.all([shiftSyncThrow, offset3Run])
+    expect(offset3Settled).toBe(true)
+    expect(session.flush().requestedOffsetSeconds).toBe(0.5)
+    syncThrowSpy.mockRestore()
+  })
+
+  it('rejects mixed VOD/live nudge admission when live usableRewind cannot finish and falls back via one-shot VOD seek if headroom drops mid-run', async () => {
+    vi.useFakeTimers()
+    let clock = 10_000
+    session = new Session({ createSampler: () => null, now: () => clock, monotonicNow: () => clock })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    const vodRates: number[] = []
+    const origDesc = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'playbackRate')
+    let vodRate = 1
+    Object.defineProperty(official, 'playbackRate', {
+      configurable: true,
+      get: () => vodRate,
+      set: (value: number) => {
+        vodRate = value
+        vodRates.push(value)
+        origDesc?.set?.call(official, value)
+      },
+    })
+
+    // Official is VOD; commentary is live carrying 0.16s rewind (usableRewind = 0.12s).
+    // Requesting +0.20s step (targetOffset = +0.04, neededCorrection = 0.16s > 0.12s) MUST reject direct nudge admission!
+    primeMediaElement(official, { duration: 600, currentTime: 100 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 165, currentTime: 157 })
+    await session.setPlaying(true)
+    await session.applyOffset(-0.16)
+    // Wait for -0.16s live nudge on commentary to finish cleanly (commentary is live!).
+    for (let i = 0; i < 50; i += 1) {
+      clock += 100
+      primeMediaElement(official, { duration: 600, currentTime: official.currentTime + 0.1 * official.playbackRate })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: commentary.currentTime + 8, currentTime: commentary.currentTime + 0.1 * commentary.playbackRate })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(session.flush().manualNudging).toBe(false)
+    expect(session.flush().appliedRewind.commentary).toBeCloseTo(0.16, 1)
+    expect(vodRates.every(r => r === 1)).toBe(true)
+
+    const seekSpy = vi.spyOn(session.engine, 'seek')
+    await session.applyOffset(0.04)
+    expect(seekSpy).toHaveBeenCalled()
+    expect(vodRates.every(r => r === 1)).toBe(true)
+    expect(session.flush().offsetSeconds).toBeCloseTo(0.04, 2)
+    seekSpy.mockRestore()
+
+    // Case 2: Mid-run headroom exhaustion on live lagging role (commentary carries 2s rewind, official is VOD).
+    // Requesting +0.5s (from -2.0s to -1.5s) admits commentary at 1.05x; when commentary's live ceiling
+    // tightens mid-run, manualNudge must exit WITHOUT touching VOD playbackRate and enqueue a one-shot VOD seek fallback.
+    await session.applyOffset(-2)
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: commentary.currentTime + 6, currentTime: commentary.currentTime })
+    await session.applyOffset(-1.5)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(commentary.playbackRate).toBe(1.05)
+    expect(official.playbackRate).toBe(1)
+
+    // Advance 200ms normally, then pull commentary's live ceiling to currentTime (zero forward headroom!).
+    for (let i = 0; i < 2; i += 1) {
+      clock += 100
+      primeMediaElement(official, { duration: 600, currentTime: official.currentTime + 0.1 })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: commentary.currentTime + 6, currentTime: commentary.currentTime + 0.1 * commentary.playbackRate })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: commentary.currentTime + 3.05, currentTime: commentary.currentTime })
+    clock += 100
+    primeMediaElement(official, { duration: 600, currentTime: official.currentTime + 0.1 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: commentary.currentTime + 3.05, currentTime: commentary.currentTime + 0.1 })
+    await vi.advanceTimersByTimeAsync(100)
+    for (let i = 0; i < 10; i += 1) await Promise.resolve()
+
+    expect(vodRates.every(r => r === 1)).toBe(true)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(Math.abs(session.flush().offsetSeconds - (-1.5))).toBeLessThanOrEqual(0.05)
+    expect(session.flush().lastPlan?.limited).toBe(false)
+  })
+
+  it('absorbs clamped live forward unwind via compensating VOD seek and clears false buffer-limit warning', async () => {
+    session = new Session({ createSampler: () => null })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: 600, currentTime: 100 })
+    // Rewind live official by 5s while paused (seek path), then pin live seekableEnd so official cannot unwind forward.
+    await session.applyOffset(5)
+    expect(session.flush().appliedRewind).toEqual({ official: 5, commentary: 0 })
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 195, currentTime: 192 })
+
+    // Non-zero manual adjustment (5 -> 4) compensates on ready VOD commentary and clears buffer-limit.
+    const plan = await session.applyOffset(4)
+    expect(plan.limited).toBe(false)
+    expect(plan.limitReason).toBeUndefined()
+    expect(plan.effectiveOffset).toBeCloseTo(4, 2)
+    expect(session.flush().appliedRewind).toEqual({ official: 5, commentary: 1 })
+    expect(commentary.currentTime).toBeCloseTo(99, 2)
+    expect(session.flush().notices.some(n => n.text.includes('缓冲不足'))).toBe(false)
+
+    // Explicit resetOffset() (target 0) still reports buffer-limit instead of silently rewinding VOD.
+    const resetPlan = await session.resetOffset()
+    expect(resetPlan.limited).toBe(true)
+    expect(resetPlan.limitReason).toBe('buffer-limit')
+  })
+
+  it('scales manualDirectNudgeThreshold down to 0.55 s for 1 s HLS segments (0.50 s nudges, 0.60 s seeks)', async () => {
+    vi.useFakeTimers()
+    const instances: Array<{ emitLevelLoaded(duration: number): void }> = []
+    class FakeHls {
+      static isSupported = () => true
+      static Events = { MANIFEST_PARSED: 'manifestParsed', LEVEL_LOADED: 'levelLoaded', LEVEL_SWITCHED: 'levelSwitched', ERROR: 'error' }
+      static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' }
+      handlers = new Map<string, (...args: any[]) => void>()
+      levels: unknown[] = []
+      media: HTMLVideoElement | null = null
+      currentLevel = -1
+      nextLevel = -1
+      liveSyncPosition: number | null = null
+      destroy = vi.fn()
+      constructor() { instances.push(this) }
+      on(event: string, handler: (...args: any[]) => void) { this.handlers.set(event, handler) }
+      loadSource() {}
+      attachMedia(video: HTMLVideoElement) { this.media = video }
+      emitLevelLoaded(duration: number) {
+        this.handlers.get('levelLoaded')?.('levelLoaded', {
+          details: { live: true, totalduration: 100, fragments: [{ start: 100, duration }, { start: 100 + duration, duration }] },
+        })
+      }
+    }
+    hlsLoader.load = async () => ({ default: FakeHls }) as unknown as Awaited<ReturnType<typeof hlsLoader.load>>
+    let clock = 10_000
+    session = new Session({ createSampler: () => null, now: () => clock, monotonicNow: () => clock })
+    const hlsSource = { ...source, kind: 'hls' as const, url: 'https://example.test/low-latency.m3u8' }
+    await session.loadSource('official', hlsSource)
+    await session.loadSource('commentary', hlsSource)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 196 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    instances[0]!.emitLevelLoaded(1.0)
+    instances[1]!.emitLevelLoaded(1.0)
+    await session.setPlaying(true)
+    expect(session.flush().media.official.segmentDuration).toBe(1.0)
+
+    const seekSpy = vi.spyOn(session.engine, 'seek')
+    // 0.50 s <= 0.55 s -> direct smooth rate nudge (zero seeks).
+    await session.applyOffset(0.5)
+    expect(seekSpy).not.toHaveBeenCalled()
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.95)
+
+    // Cancel nudge back to 0, then request 0.60 s (> 0.55 s) -> must seek instead of direct nudging!
+    session.cancelManualNudge(false)
+    await session.applyOffset(0.6)
+    expect(seekSpy).toHaveBeenCalledTimes(1)
+    expect(session.flush().offsetSeconds).toBeCloseTo(0.6, 2)
+  })
+
+  it('preserves S5 micro-step precision from non-zero baselines and dual-carried-rewind without starting manualNudge or unwinding common lag', async () => {
+    vi.useFakeTimers()
+    const { official, commentary } = await playingLivePair({
+      official: { start: 0, end: 200, current: 100.0004 },
+      commentary: { start: 0, end: 200, current: 100 },
+    })
+
+    // 1. 100.0004 - 0.01 s -> true S5 no-op: element.currentTime stays 100.0004, zero seeking events, zero manualNudge.
+    let seekingEvents = 0
+    official.addEventListener('seeking', () => { seekingEvents += 1 })
+    await session.applyOffset(0.01)
+    expect(official.currentTime).toBeCloseTo(100.0004, 6)
+    expect(seekingEvents).toBe(0)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+
+    // 1b. 100.0004 - 0.0104 s = 99.99 s (> 0.01 s threshold) -> MUST NOT round 0.0104 to 0.01 and swallow as no-op!
+    await session.applyOffset(0.0104)
+    expect(official.currentTime).toBeCloseTo(99.99, 6)
+    expect(seekingEvents).toBe(1)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+
+    // 2. Non-zero baseline 1.10 -> 1.12 (+0.02 s) and 1.10 -> 1.14 (IEEE-754 1.14 - 1.10 > 0.04!):
+    // both execute via S5 single-role native seek on a playing live pair with zero manualNudge/settling.
+    await session.setPlaying(false)
+    await session.applyOffset(1.1)
+    await session.setPlaying(true)
+    expect(session.flush().offsetSeconds).toBeCloseTo(1.1, 2)
+
+    await session.applyOffset(1.12)
+    expect(session.flush().offsetSeconds).toBeCloseTo(1.12, 3)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+
+    await session.applyOffset(1.1)
+    await session.applyOffset(1.14)
+    expect(session.flush().offsetSeconds).toBeCloseTo(1.14, 3)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+
+    // 3. Dual-carried-rewind { official: 0.20, commentary: 0.40 } (offset = -0.20):
+    // -0.19 (+0.01 s) -> S5 no-op; -0.18 (+0.02 s) and -0.16 (+0.04 s) -> single-role net-delta seek
+    // without unwinding the 0.20 s common carried lag!
+    ;(session as unknown as { applied: { official: number; commentary: number }; requestedOffset: number }).applied = {
+      official: 0.2,
+      commentary: 0.4,
+    }
+    ;(session as unknown as { requestedOffset: number }).requestedOffset = -0.2
+    const cBefore = commentary.currentTime
+    const oBefore = official.currentTime
+    let cSeeking = 0
+    commentary.addEventListener('seeking', () => { cSeeking += 1 })
+
+    await session.applyOffset(-0.19)
+    expect(commentary.currentTime).toBe(cBefore)
+    expect(official.currentTime).toBe(oBefore)
+    expect(cSeeking).toBe(0)
+    expect(session.flush().appliedRewind).toEqual({ official: 0.2, commentary: 0.4 })
+
+    await session.applyOffset(-0.18)
+    expect(session.flush().appliedRewind).toEqual({ official: 0.2, commentary: 0.38 })
+    expect(session.flush().manualNudging).toBe(false)
+
+    await session.applyOffset(-0.16)
+    expect(session.flush().appliedRewind).toEqual({ official: 0.2, commentary: 0.36 })
+    expect(session.flush().manualNudging).toBe(false)
+  })
+
+  it('aborts manualNudge without crediting progress on a reverse HLS continuity change (3 -> 2) without seeking', async () => {
+    vi.useFakeTimers()
+    const instances: Array<{ emitCc(cc: number, sn: number): void }> = []
+    class FakeHls {
+      static isSupported = () => true
+      static Events = { MANIFEST_PARSED: 'manifestParsed', LEVEL_LOADED: 'levelLoaded', FRAG_CHANGED: 'fragChanged', ERROR: 'error' }
+      static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' }
+      handlers = new Map<string, (...args: any[]) => void>()
+      levels: unknown[] = []
+      media: HTMLVideoElement | null = null
+      currentLevel = -1
+      nextLevel = -1
+      liveSyncPosition: number | null = null
+      destroy = vi.fn()
+      constructor() { instances.push(this) }
+      on(event: string, handler: (...args: any[]) => void) { this.handlers.set(event, handler) }
+      loadSource() {}
+      attachMedia(video: HTMLVideoElement) { this.media = video }
+      emitCc(cc: number, sn: number) {
+        this.handlers.get('fragChanged')?.('fragChanged', { frag: { cc, sn, start: sn * 2, duration: 2 } })
+      }
+    }
+    hlsLoader.load = async () => ({ default: FakeHls }) as unknown as Awaited<ReturnType<typeof hlsLoader.load>>
+    let clock = 10_000
+    session = new Session({ createSampler: () => null, now: () => clock, monotonicNow: () => clock })
+    const hlsSource = { ...source, kind: 'hls' as const, url: 'https://example.test/live-cc.m3u8' }
+    await session.loadSource('official', hlsSource)
+    await session.loadSource('commentary', hlsSource)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 196 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    instances[0]!.emitCc(3, 10)
+    await session.setPlaying(true)
+
+    await session.nudgeOffset(0.5)
+    expect(session.flush().manualNudging).toBe(true)
+    const beforeApplied = { ...session.flush().appliedRewind }
+
+    // Reverse CC 3 -> 2 without dispatching DOM `seeking`: discontinuities stays 0, continuityRevision increments!
+    instances[0]!.emitCc(2, 11)
+    expect(session.engine.playbackRevisions('official')).toMatchObject({ discontinuities: 0, continuityRevision: 1 })
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 195.5 })
+    clock += 100
+    await vi.advanceTimersByTimeAsync(100)
+
+    expect(session.flush().manualNudging).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(session.flush().appliedRewind).toEqual(beforeApplied)
+  })
+
+  it('notifies and invalidates offset work on no-seek independent syncPlaybackToLive and forces independent takeover after an unclean timed-out predecessor seek', async () => {
+    vi.useFakeTimers()
+    await playingLivePair({
+      official: { start: 100, end: 200, current: 197 },
+      commentary: { start: 50, end: 160, current: 157 },
+    })
+
+    // 1. No-seek independent syncPlaybackToLive (both already at live edge) still cancels manualNudge,
+    // invalidates offset state, clears applied rewind, and notifies subscribers.
+    await session.applyOffset(0.5)
+    expect(session.flush().manualNudging).toBe(true)
+    let notified = 0
+    const off = session.subscribe(() => { notified += 1 })
+    const moved = await session.syncPlaybackToLive('official', { independent: true })
+    await Promise.resolve()
+    off()
+    expect(moved).toBe(false)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(session.flush().appliedRewind).toEqual({ official: 0, commentary: 0 })
+    expect(session.flush().requestedOffsetSeconds).toBe(0)
+    expect(notified).toBeGreaterThan(0)
+
+    // 2. Unclean predecessor seek (timed-out offset seek) while syncPlaybackToLive takes over:
+    // serialized takeover MUST forbid alignment-preserving mode and jump live roles independently!
+    session.dispose()
+    const engine = new (await import('../media/mediaEngine')).MediaEngine({ seekTimeoutMs: 25 })
+    let clock = 10_000
+    session = new Session({ engine, createSampler: () => null, now: () => clock, monotonicNow: () => clock })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const oEl = session.engine.element('official')
+    const cEl = session.engine.element('commentary')
+    primeMediaElement(oEl, { duration: Infinity, seekableStart: 100, seekableEnd: 210, currentTime: 197 })
+    primeMediaElement(cEl, { duration: Infinity, seekableStart: 50, seekableEnd: 170, currentTime: 157 })
+    await session.setPlaying(true)
+
+    // Make the first seek on official hang until timeout (no seeked event).
+    let hangFirst = true
+    const protoDesc = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'currentTime')!
+    let oTime = 197
+    let oSeeking = false
+    Object.defineProperty(oEl, 'currentTime', {
+      configurable: true,
+      get: () => oTime,
+      set: (value: number) => {
+        if (hangFirst) {
+          hangFirst = false
+          oTime = value
+          oSeeking = true
+          oEl.dispatchEvent(new Event('seeking'))
+          return
+        }
+        oTime = value
+        oSeeking = false
+        protoDesc.set!.call(oEl, value)
+      },
+    })
+    Object.defineProperty(oEl, 'seeking', { configurable: true, get: () => oSeeking })
+
+    const hangingOffset = session.applyOffset(5)
+    for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    // While hangingOffset is mid-seek, trigger non-independent syncPlaybackToLive:
+    const takeover = session.syncPlaybackToLive('official', { immediate: true })
+    await vi.advanceTimersByTimeAsync(40)
+    oSeeking = false
+    await Promise.all([hangingOffset, takeover])
+    // Because predecessor timed out (clean=false), takeover was forced independent -> autoSync authorization revoked!
+    expect(session.flush().autoSync.authorized).toBe(false)
+    expect(session.flush().manualNudging).toBe(false)
+  })
+
+  it('never rewinds VOD on resetOffset() for sub-deadband live remainder or mid-run manualNudge headroom loss', async () => {
+    vi.useFakeTimers()
+    let clock = 10_000
+    session = new Session({ createSampler: () => null, now: () => clock, monotonicNow: () => clock })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+
+    // Case 1: Sub-deadband 0.03 s live rewind pinned at live ceiling + VOD peer.
+    // Explicit resetOffset() must NOT enter the net-delta micro-step path to rewind VOD 0.03 s.
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: 600, currentTime: 120 })
+    await session.applyOffset(0.03)
+    expect(session.flush().appliedRewind).toEqual({ official: 0.03, commentary: 0 })
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 199.97, currentTime: 196.97 })
+
+    const microResetPlan = await session.resetOffset()
+    expect(microResetPlan.limited).toBe(true)
+    expect(microResetPlan.limitReason).toBe('buffer-limit')
+    expect(commentary.currentTime).toBeCloseTo(120, 3)
+    expect(session.flush().appliedRewind.commentary).toBe(0)
+
+    // Case 2: resetOffset() from 0.5 s live rewind enters direct manualNudge on live official,
+    // then live headroom drops mid-run -> fallback must NOT touch VOD rate or rewind VOD.
+    const vodRates: number[] = []
+    const rateDesc = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'playbackRate')!
+    Object.defineProperty(commentary, 'playbackRate', {
+      configurable: true,
+      get: () => rateDesc.get!.call(commentary),
+      set: (value: number) => {
+        vodRates.push(value)
+        rateDesc.set!.call(commentary, value)
+      },
+    })
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 197 })
+    primeMediaElement(commentary, { duration: 600, currentTime: 120 })
+    await session.applyOffset(0.5)
+    expect(session.flush().appliedRewind).toEqual({ official: 0.5, commentary: 0 })
+    await session.setPlaying(true)
+    // Give official ample live headroom so resetOffset() enters live 1.05x manualNudge.
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 196.5 })
+
+    const resetPromise = session.resetOffset()
+    await resetPromise
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(1.05)
+    expect(commentary.playbackRate).toBe(1)
+
+    // Advance 200ms normally, then collapse official's live ceiling AND stall official (deltaO = 0)
+    // while VOD commentary keeps playing (+0.1 s), forcing `!bothAdvancing`!
+    for (let i = 0; i < 2; i += 1) {
+      clock += 100
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: official.currentTime + 0.1 * official.playbackRate })
+      primeMediaElement(commentary, { duration: 600, currentTime: commentary.currentTime + 0.1 })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    const stalledOfficial = official.currentTime
+    const vodBeforeFallback = commentary.currentTime + 0.1
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: stalledOfficial + 3.05, currentTime: stalledOfficial })
+    clock += 100
+    // Official stalls at live ceiling (deltaO = 0) while VOD continues advancing (+0.1 s).
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: stalledOfficial + 3.05, currentTime: stalledOfficial })
+    primeMediaElement(commentary, { duration: 600, currentTime: vodBeforeFallback })
+    await vi.advanceTimersByTimeAsync(100)
+    for (let i = 0; i < 10; i += 1) await Promise.resolve()
+
+    expect(vodRates.every(r => r === 1)).toBe(true)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(commentary.currentTime).toBeCloseTo(vodBeforeFallback, 2)
+    expect(session.flush().appliedRewind.commentary).toBe(0)
+    expect(session.flush().lastPlan?.limited).toBe(true)
+    expect(session.flush().lastPlan?.limitReason).toBe('buffer-limit')
+  })
+
+  it('rejects a second native seek that occurs during play() restoration after an active syncNow seek settled', async () => {
+    vi.useFakeTimers()
+    const makeEstimate = (residual: number, appliedOffsetSeconds: number): FrameMeasurement => ({
+      samples: { official: 40, commentary: 40 },
+      estimate: {
+        status: 'ok',
+        residualSeconds: residual,
+        totalOffsetSeconds: appliedOffsetSeconds + residual,
+        direction: Math.abs(residual) <= 0.15 ? 'none' : residual > 0 ? 'official' : 'commentary',
+        rewindSeconds: Math.abs(residual),
+        confidence: 0.95,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 40,
+        commentaryEvents: 40,
+      },
+    })
+    const observedAppliedOffsets: number[] = []
+    let measureCalls = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      measureCalls += 1
+      observedAppliedOffsets.push(request.appliedOffsetSeconds)
+      if (measureCalls === 1) return makeEstimate(3, request.appliedOffsetSeconds)
+      return makeEstimate(0, request.appliedOffsetSeconds)
+    })
+    let clock = 10_000
+    session = new Session({
+      createSampler: () => null,
+      measureFrames,
+      now: () => clock,
+      monotonicNow: () => clock,
+    })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 205, currentTime: 196 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 165, currentTime: 157 })
+    await session.setPlaying(true)
+
+    // Hold official.play() restoration after MediaEngine.seekDetailed() settles cleanly (seekDelta=1, nativeSeekDelta=1),
+    // then fire a 2nd native seeking+seeked jumping official +2 s (nativeSeekDelta=2) before play() resolves.
+    const origPlayO = official.play.bind(official)
+    let injectedSecondNativeSeek = false
+    vi.spyOn(official, 'play').mockImplementation(async () => {
+      if (!injectedSecondNativeSeek) {
+        injectedSecondNativeSeek = true
+        official.dispatchEvent(new Event('seeking'))
+        primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 205, currentTime: official.currentTime + 2 })
+        official.dispatchEvent(new Event('seeked'))
+      }
+      return origPlayO()
+    })
+
+    const running = session.syncNow()
+    // Advance playback steadily for settle + verification sampling.
+    for (let i = 0; i < 60; i += 1) {
+      clock += 100
+      if (!official.paused) {
+        primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 205 + i * 0.1, currentTime: official.currentTime + 0.1 * official.playbackRate })
+      }
+      if (!commentary.paused) {
+        primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 165 + i * 0.1, currentTime: commentary.currentTime + 0.1 * commentary.playbackRate })
+      }
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    const result = await running
+    expect(injectedSecondNativeSeek).toBe(true)
+    expect(result.phase).toBe('done')
+    // Because the 2nd native seek during play() restoration contaminated the landing,
+    // AutoSyncController MUST NOT have accounted the contaminated landing (~1 s) before verification!
+    expect(observedAppliedOffsets[0]).toBe(0)
+    expect(observedAppliedOffsets[1]).toBe(0)
+  })
+
+  it('refuses peer-relative partial deduction in runLiveRolesInner when the non-planned peer suffers a native seek jump', async () => {
+    session = new Session({ createSampler: () => null })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 196 })
+    // Make commentary a playing VOD stream (not planned in live jump) and rewind official by 10 s.
+    primeMediaElement(commentary, { duration: 600, currentTime: 100 })
+    await session.setPlaying(true)
+    await session.seekPlayback('official', -10)
+    expect(session.flush().appliedRewind.official).toBe(10)
+
+    // Partial live seek on official (+3 s, returns false) while commentary natively seeks forward +1 s.
+    // Without peer timeline validation, netMove = 3 - 1 = +2 s would wrongly deduct appliedRewind to 8 s.
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async () => {
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 189 })
+      commentary.dispatchEvent(new Event('seeking'))
+      primeMediaElement(commentary, { duration: 600, currentTime: 101 })
+      commentary.dispatchEvent(new Event('seeked'))
+      return false
+    })
+
+    const ok = await session.syncPlaybackToLive('official', { immediate: true, independent: true })
+    expect(ok).toBe(false)
+    // Peer jumped natively -> relative accounting MUST be rejected (appliedRewind stays 10, not corrupted by peer jump).
+    expect(session.flush().appliedRewind.official).toBe(10)
+  })
+
+  it('fails syncLiveAndAlign with seek-failed instead of aligning on stale appliedRewind after an unclean live seek landing at the edge', async () => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => ({
+      samples: { official: 40, commentary: 40 },
+      estimate: {
+        status: 'ok',
+        residualSeconds: 0,
+        totalOffsetSeconds: request.appliedOffsetSeconds,
+        direction: 'none',
+        rewindSeconds: 0,
+        confidence: 0.95,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 40,
+        commentaryEvents: 40,
+      },
+    }))
+    session = new Session({ createSampler: () => null, measureFrames })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+    await session.applyOffset(10)
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    expect(session.offsetBusy).toBe(false)
+    expect(session.flush().appliedRewind.official).toBe(10)
+    expect(official.currentTime).toBeCloseTo(187, 2)
+
+    // Inject an extra native `seeking` during official's live seek while landing right at 197:
+    // MediaEngine.seekDetailed() settles with ok: true, clean: false (nativeSeekDelta === 2).
+    const protoDesc = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'currentTime')!
+    let injectDirty = true
+    Object.defineProperty(official, 'currentTime', {
+      configurable: true,
+      get: () => protoDesc.get!.call(official),
+      set: (value: number) => {
+        if (injectDirty) {
+          injectDirty = false
+          official.dispatchEvent(new Event('seeking'))
+        }
+        protoDesc.set!.call(official, value)
+      },
+    })
+
+    const result = await session.syncLiveAndAlign()
+    expect(injectDirty).toBe(false)
+    expect(official.currentTime).toBeCloseTo(197, 2)
+    expect(result.phase).toBe('failed')
+    expect(result.failure?.kind).toBe('seek-failed')
+    expect(measureFrames).not.toHaveBeenCalled()
+    // Unclean live seek did not falsely zero appliedRewind or launch alignment on a dirty baseline.
+    expect(session.flush().appliedRewind.official).toBe(10)
+  })
+
+  it('defers runLiveRolesInner rewind clearing until after play() restoration and preserves rewind on a 2nd native seek during play()', async () => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => ({
+      samples: { official: 40, commentary: 40 },
+      estimate: {
+        status: 'ok',
+        residualSeconds: 0,
+        totalOffsetSeconds: request.appliedOffsetSeconds,
+        direction: 'none',
+        rewindSeconds: 0,
+        confidence: 0.95,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 40,
+        commentaryEvents: 40,
+      },
+    }))
+    session = new Session({ createSampler: () => null, measureFrames })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+    await session.applyOffset(10)
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    expect(session.offsetBusy).toBe(false)
+    expect(session.flush().appliedRewind.official).toBe(10)
+
+    // Let MediaEngine.seekDetailed() settle cleanly at 197 (seekDelta=1, nativeSeekDelta=1),
+    // then inject a 2nd native seeking+seeked jumping official back to 187 during play() restoration!
+    const origPlayO = official.play.bind(official)
+    let injectedDuringPlay = false
+    vi.spyOn(official, 'play').mockImplementation(async () => {
+      if (!injectedDuringPlay) {
+        injectedDuringPlay = true
+        official.dispatchEvent(new Event('seeking'))
+        primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 187 })
+        official.dispatchEvent(new Event('seeked'))
+      }
+      return origPlayO()
+    })
+
+    const result = await session.syncLiveAndAlign()
+    expect(injectedDuringPlay).toBe(true)
+    expect(result.phase).toBe('failed')
+    expect(result.failure?.kind).toBe('seek-failed')
+    expect(measureFrames).not.toHaveBeenCalled()
+    // Deferred commit MUST NOT have zeroed appliedRewind before play() restoration re-verification!
+    expect(session.flush().appliedRewind.official).toBe(10)
+  })
+
+  it('preserves unclean predecessor status during dual-live serialized takeover when both streams already sit at the live edge', async () => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => ({
+      samples: { official: 40, commentary: 40 },
+      estimate: {
+        status: 'ok',
+        residualSeconds: 0,
+        totalOffsetSeconds: request.appliedOffsetSeconds,
+        direction: 'none',
+        rewindSeconds: 0,
+        confidence: 0.95,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 40,
+        commentaryEvents: 40,
+      },
+    }))
+    session = new Session({ createSampler: () => null, measureFrames })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+    await session.applyOffset(10)
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    expect(session.offsetBusy).toBe(false)
+    expect(session.flush().appliedRewind.official).toBe(10)
+
+    // Hold official's seekPlaybackTo(197) mid-seek while injecting an extra native `seeking`
+    // so it lands right at the live edge (197) with `clean: false` while commentary is also at 157.
+    const originalSeek = session.engine.seek.bind(session.engine)
+    let releasePredecessor!: () => void
+    const heldPredecessor = new Promise<void>(resolve => { releasePredecessor = resolve })
+    const protoDesc = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'currentTime')!
+    let injectDirty = true
+    Object.defineProperty(official, 'currentTime', {
+      configurable: true,
+      get: () => protoDesc.get!.call(official),
+      set: (value: number) => {
+        if (injectDirty) {
+          injectDirty = false
+          official.dispatchEvent(new Event('seeking'))
+        }
+        protoDesc.set!.call(official, value)
+      },
+    })
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async (role, target, opts) => {
+      await heldPredecessor
+      return originalSeek(role, target, opts)
+    })
+
+    const prior = session.seekPlaybackTo('official', 197)
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const alignPromise = session.syncLiveAndAlign()
+    releasePredecessor()
+    const [, result] = await Promise.all([prior, alignPromise])
+    expect(injectDirty).toBe(false)
+    expect(official.currentTime).toBeCloseTo(197, 2)
+    expect(result.phase).toBe('failed')
+    expect(result.failure?.kind).toBe('seek-failed')
+    expect(measureFrames).not.toHaveBeenCalled()
+    // No-lag takeover branch MUST NOT wipe appliedRewind or mask the dirty predecessor!
+    expect(session.flush().appliedRewind.official).toBe(10)
+  })
+
+  it('rejects syncLiveAndAlign and preserves rewind when an unmoved live peer jumps during play() restoration in runLiveRolesInner', async () => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => ({
+      samples: { official: 40, commentary: 40 },
+      estimate: {
+        status: 'ok',
+        residualSeconds: 0,
+        totalOffsetSeconds: request.appliedOffsetSeconds,
+        direction: 'none',
+        rewindSeconds: 0,
+        confidence: 0.95,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 40,
+        commentaryEvents: 40,
+      },
+    }))
+    session = new Session({ createSampler: () => null, measureFrames })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+    // Official lags at 187 (planned), while commentary sits at 157 (unmoved) with stale carried rewind 1 s.
+    ;(session as unknown as { applied: { official: number; commentary: number }; requestedOffset: number }).applied = {
+      official: 10,
+      commentary: 1,
+    }
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 187 })
+
+    // Official seeks cleanly to 197, but unmoved commentary suffers a native seek back 10 s during play() restoration!
+    const origPlayC = commentary.play.bind(commentary)
+    let jumpedUnmoved = false
+    vi.spyOn(commentary, 'play').mockImplementation(async () => {
+      if (!jumpedUnmoved) {
+        jumpedUnmoved = true
+        commentary.dispatchEvent(new Event('seeking'))
+        primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 147 })
+        commentary.dispatchEvent(new Event('seeked'))
+      }
+      return origPlayC()
+    })
+
+    const result = await session.syncLiveAndAlign()
+    expect(jumpedUnmoved).toBe(true)
+    expect(result.phase).toBe('failed')
+    expect(result.failure?.kind).toBe('seek-failed')
+    expect(measureFrames).not.toHaveBeenCalled()
+    expect(session.flush().appliedRewind.commentary).toBe(1)
+  })
+
+  it('still runs resetOffset serialized fallback when a delayed tick both exhausts live headroom and pushes error past the seek boundary', async () => {
+    vi.useFakeTimers()
+    let clock = 10_000
+    session = new Session({ createSampler: () => null, now: () => clock, monotonicNow: () => clock })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    const vodRates: number[] = []
+    const rateDesc = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'playbackRate')!
+    Object.defineProperty(commentary, 'playbackRate', {
+      configurable: true,
+      get: () => rateDesc.get!.call(commentary),
+      set: (value: number) => {
+        vodRates.push(value)
+        rateDesc.set!.call(commentary, value)
+      },
+    })
+
+    // Mixed live official (1.0 s rewind, ample initial headroom) + VOD commentary.
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 204, currentTime: 197 })
+    primeMediaElement(commentary, { duration: 600, currentTime: 120 })
+    await session.applyOffset(1.0)
+    expect(session.flush().appliedRewind).toEqual({ official: 1.0, commentary: 0 })
+    await session.setPlaying(true)
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 204, currentTime: 196 })
+
+    await session.resetOffset()
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(1.05)
+
+    // Simulate a single delayed 1.2 s tick: live official stalls at live ceiling (0 headroom)
+    // while VOD advances +1.2 s -> |error| jumps from 1.0 s to 2.2 s (>= 2.0 s seek boundary)!
+    clock += 1_200
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 199.05, currentTime: 196 })
+    primeMediaElement(commentary, { duration: 600, currentTime: 121.2 })
+    await vi.advanceTimersByTimeAsync(100)
+    for (let i = 0; i < 10; i += 1) await Promise.resolve()
+
+    expect(vodRates.every(r => r === 1)).toBe(true)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(commentary.currentTime).toBeCloseTo(121.2, 2)
+    expect(session.flush().appliedRewind.commentary).toBe(0)
+    expect(session.flush().lastPlan?.limited).toBe(true)
+    expect(session.flush().lastPlan?.limitReason).toBe('buffer-limit')
+  })
+
+  it('preserves dirty predecessor state when a waiting syncPlaybackToLive is superseded by syncLiveAndAlign on offsetDrain completion', async () => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => ({
+      samples: { official: 40, commentary: 40 },
+      estimate: {
+        status: 'ok',
+        residualSeconds: 0,
+        totalOffsetSeconds: request.appliedOffsetSeconds,
+        direction: 'none',
+        rewindSeconds: 0,
+        confidence: 0.95,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 40,
+        commentaryEvents: 40,
+      },
+    }))
+    session = new Session({ createSampler: () => null, measureFrames })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+    await session.applyOffset(10)
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    expect(session.offsetBusy).toBe(false)
+    expect(session.flush().appliedRewind.official).toBe(10)
+
+    // Hold a dirty offset seek back to 0 (landing at live edge 197 with extra native seeking -> clean=false).
+    const originalSeek = session.engine.seek.bind(session.engine)
+    let releaseDirtyOffset!: () => void
+    const heldDirtyOffset = new Promise<void>(resolve => { releaseDirtyOffset = resolve })
+    const protoDesc = Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'currentTime')!
+    let injectDirty = true
+    Object.defineProperty(official, 'currentTime', {
+      configurable: true,
+      get: () => protoDesc.get!.call(official),
+      set: (value: number) => {
+        if (injectDirty) {
+          injectDirty = false
+          official.dispatchEvent(new Event('seeking'))
+        }
+        protoDesc.set!.call(official, value)
+      },
+    })
+    vi.spyOn(session.engine, 'seek').mockImplementationOnce(async (role, target, opts) => {
+      await heldDirtyOffset
+      return originalSeek(role, target, opts)
+    })
+
+    // 1. Start dirty offset seek; 2. Queue syncPlaybackToLive() waiting on it;
+    // 3. Inside offsetDrain completion notify (offsetBusy === false, activeOffsetSeek === null),
+    //    launch syncLiveAndAlign() which supersedes the waiting syncPlaybackToLive()!
+    const dirtyOffsetPromise = session.resetOffset()
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const firstTakeover = session.syncPlaybackToLive('official', { immediate: true })
+    let alignPromise: Promise<AutoSyncRunResult> | null = null
+    const off = session.subscribe(() => {
+      if (!alignPromise && !session.offsetBusy) {
+        alignPromise = session.syncLiveAndAlign()
+      }
+    })
+    releaseDirtyOffset()
+    await Promise.all([dirtyOffsetPromise, firstTakeover])
+    off()
+    expect(alignPromise).not.toBeNull()
+    const alignResult = await alignPromise!
+    expect(injectDirty).toBe(false)
+    expect(official.currentTime).toBeCloseTo(197, 2)
+    expect(alignResult.phase).toBe('failed')
+    expect(alignResult.failure?.kind).toBe('seek-failed')
+    expect(measureFrames).not.toHaveBeenCalled()
+    expect(session.flush().appliedRewind.official).toBe(10)
+  })
+
+  it('rejects syncLiveAndAlign and preserves rewind when a live stream is already mid-seek at baseline (fast path and unmoved play() path)', async () => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => ({
+      samples: { official: 40, commentary: 40 },
+      estimate: {
+        status: 'ok',
+        residualSeconds: 0,
+        totalOffsetSeconds: request.appliedOffsetSeconds,
+        direction: 'none',
+        rewindSeconds: 0,
+        confidence: 0.95,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 40,
+        commentaryEvents: 40,
+      },
+    }))
+    session = new Session({ createSampler: () => null, measureFrames })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+
+    let cSeeking = true
+    Object.defineProperty(commentary, 'seeking', { configurable: true, get: () => cSeeking })
+
+    // Case A: Both report currentTime at the live edge (fast path lagging.length === 0),
+    // but commentary is already mid-seek (`seeking === true`) -> must NOT clear rewind or align.
+    ;(session as unknown as { applied: { official: number; commentary: number }; requestedOffset: number }).applied = {
+      official: 0,
+      commentary: 2,
+    }
+    const fastResult = await session.syncLiveAndAlign()
+    expect(fastResult.phase).toBe('failed')
+    expect(fastResult.failure?.kind).toBe('seek-failed')
+    expect(measureFrames).not.toHaveBeenCalled()
+    expect(session.flush().appliedRewind.commentary).toBe(2)
+
+    // Case B: Official lags at 187 (planned), commentary sits at 157 (unmoved) with pre-existing `seeking === true`
+    // that clears to `false` (with zero revision change) BEFORE official.play() resolves!
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 187 })
+    ;(session as unknown as { applied: { official: number; commentary: number }; requestedOffset: number }).applied = {
+      official: 10,
+      commentary: 2,
+    }
+    const origPlayO = official.play.bind(official)
+    vi.spyOn(official, 'play').mockImplementationOnce(async () => {
+      cSeeking = false
+      return origPlayO()
+    })
+    const unmovedResult = await session.syncLiveAndAlign()
+    expect(cSeeking).toBe(false)
+    expect(unmovedResult.phase).toBe('failed')
+    expect(unmovedResult.failure?.kind).toBe('seek-failed')
+    expect(measureFrames).not.toHaveBeenCalled()
+    expect(session.flush().appliedRewind.commentary).toBe(2)
+  })
+
+  it('fails syncLiveAndAlign when a queued predecessor moves official behind the edge and takeover lands short even though pre-queue hadLag was false', async () => {
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => ({
+      samples: { official: 40, commentary: 40 },
+      estimate: {
+        status: 'ok',
+        residualSeconds: 0,
+        totalOffsetSeconds: request.appliedOffsetSeconds,
+        direction: 'none',
+        rewindSeconds: 0,
+        confidence: 0.95,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 40,
+        commentaryEvents: 40,
+      },
+    }))
+    session = new Session({ createSampler: () => null, measureFrames })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    // Both streams start right at the live edge (pre-queue hadLag === false!).
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+
+    const originalSeek = session.engine.seek.bind(session.engine)
+    let releasePredecessor!: () => void
+    const heldPredecessor = new Promise<void>(resolve => { releasePredecessor = resolve })
+    let seekCall = 0
+    vi.spyOn(session.engine, 'seek').mockImplementation(async (role, target, opts) => {
+      seekCall += 1
+      if (seekCall === 1) {
+        // Predecessor seekPlaybackTo('official', 187) settles cleanly at 187 AFTER syncLiveAndAlign queued.
+        await heldPredecessor
+        return originalSeek(role, target, opts)
+      }
+      // Takeover live seek back to 197 lands cleanly but partially at 188 (synced=false, unclean=false, still lagging).
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 188 })
+      return false
+    })
+
+    const prior = session.seekPlaybackTo('official', 187)
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    // At queue time official is STILL at 197 (no live lag yet!).
+    expect(official.currentTime).toBeCloseTo(197, 2)
+    const alignPromise = session.syncLiveAndAlign()
+    releasePredecessor()
+    const [, alignResult] = await Promise.all([prior, alignPromise])
+    expect(seekCall).toBe(2)
+    expect(official.currentTime).toBeCloseTo(188, 2)
+    expect(alignResult.phase).toBe('failed')
+    expect(alignResult.failure?.kind).toBe('seek-failed')
+    expect(measureFrames).not.toHaveBeenCalled()
   })
 })
