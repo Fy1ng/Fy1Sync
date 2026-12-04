@@ -24,7 +24,9 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import type { WindowState } from '../../electron/contracts'
 import { apiClient } from '../app/apiClient'
+import { isMacOS } from '../app/platform'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { SEEK_SHORTCUT_STEPS, shortcutActionFor, type ShortcutAction } from '../app/shortcuts'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
@@ -43,6 +45,7 @@ const RVFC_STALE_FALLBACK_MS = 120
 const MIN_TIME_ONLY_INTERVAL_MS = 15
 const BACKUP_TICK_INTERVAL_MS = 33
 const BACKUP_TICK_STALE_MS = 45
+const FULLSCREEN_BAR_IDLE_MS = 2_000
 
 const SHIFT_MODIFIER_ACTIONS: ReadonlySet<ShortcutAction> = new Set([
   'seekBack',
@@ -60,8 +63,28 @@ export function formatPopoutDocumentTitle(role: SourceRole, titleTag?: string): 
     : `Fy1Sync - ${ROLE_LABEL[role]}（独立副屏）`
 }
 
+const INITIAL_WINDOW_STATE: WindowState = {
+  maximized: false,
+  fullscreen: false,
+  focused: true,
+}
+
+function isValidWindowState(value: unknown): value is WindowState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  if (
+    typeof record.maximized !== 'boolean'
+    || typeof record.fullscreen !== 'boolean'
+    || typeof record.focused !== 'boolean'
+  ) {
+    return false
+  }
+  return record.titleTag === undefined || typeof record.titleTag === 'string'
+}
+
 const POPOUT_STYLES = `
   :root {
+    --titlebar-h: 32px;
     --ink: #0d0d0f;
     --smoke: rgb(22 22 25 / 78%);
     --smoke-deep: rgb(16 16 18 / 92%);
@@ -71,7 +94,7 @@ const POPOUT_STYLES = `
     --drift: #f0b03f;
     --tally: #e05252;
     --ready: #52c987;
-    --cjk: 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
+    --cjk: 'Studio Sans', -apple-system, 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
     --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   }
   html, body {
@@ -80,7 +103,7 @@ const POPOUT_STYLES = `
     width: 100%;
     height: 100%;
     overflow: hidden;
-    background: #000;
+    background: var(--ink);
     color: var(--chalk);
     font-family: var(--cjk);
     user-select: none;
@@ -97,67 +120,77 @@ const POPOUT_STYLES = `
     width: 100%;
     height: 100%;
     overflow: hidden;
-    background: #000;
+    background: var(--ink);
   }
   * { box-sizing: border-box; }
-  .popout-stage {
+  .popout-shell {
     position: relative;
     width: 100%;
     height: 100%;
-    background: #000;
     overflow: hidden;
+    background: var(--ink);
   }
-  .popout-canvas {
-    display: block;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    background: #000;
-  }
-  .popout-bar {
+  /* Unified custom title bar matching the main Studio / Player window chrome. */
+  .popout-titlebar {
     position: absolute;
     top: 0;
     left: 0;
     right: 0;
+    height: var(--titlebar-h);
+    z-index: 20;
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: 10px;
-    padding: 10px 12px 22px;
-    background: linear-gradient(rgb(0 0 0 / 72%), transparent);
-    opacity: 0;
-    transition: opacity 180ms var(--ease);
-    pointer-events: none;
+    padding: 0 0 0 12px;
+    color: var(--ash);
+    background: var(--ink);
+    font: 500 12px/1 var(--cjk);
+    -webkit-app-region: drag;
+    user-select: none;
   }
-  .popout-stage:hover .popout-bar,
-  .popout-stage:focus-within .popout-bar,
-  .popout-stage[data-empty='true'] .popout-bar,
-  .popout-stage[data-status-notice='true'] .popout-bar {
-    opacity: 1;
+  .popout-titlebar[data-platform='mac'] {
+    padding-left: 82px;
+    padding-right: 12px;
   }
-  .popout-bar > * {
-    pointer-events: auto;
+  .popout-titlebar[data-focused='false'] :is(
+    .popout-titlebar-mark,
+    .popout-titlebar-name,
+    .popout-titlebar-tag,
+    .popout-role,
+    .popout-titlebar-detail,
+    .popout-ad,
+    .popout-tool-btn,
+    .popout-caption-btn
+  ) {
+    opacity: 0.5;
   }
-  .popout-meta {
-    display: inline-flex;
+  .popout-titlebar-info {
+    display: flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
   }
-  .popout-role {
+  .popout-titlebar-mark {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    background: linear-gradient(135deg, #f3f0ea 50%, #6fd3a8 50%);
     flex: none;
-    padding: 2px 8px;
-    font-size: 11px;
-    font-weight: 700;
-    color: var(--ink);
-    background: var(--chalk);
-    border-radius: 4px;
   }
-  .popout-stage[data-focused='false'] .popout-role {
-    opacity: 0.72;
-  }
-  .popout-tag {
+  .popout-titlebar-name {
+    color: var(--chalk);
+    font-family: 'Studio Display', 'Studio Sans', sans-serif;
+    font-size: 14px;
+    font-weight: 400;
+    font-synthesis: none;
+    letter-spacing: 0.02em;
     flex: none;
+  }
+  .popout-titlebar-tag {
+    flex: 0 1 auto;
+    min-width: 0;
     padding: 2px 7px;
     border-radius: 4px;
     border: 1px solid rgb(240 176 63 / 42%);
@@ -169,26 +202,216 @@ const POPOUT_STYLES = `
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 240px;
+    max-width: 220px;
   }
-  .popout-note {
+  .popout-role {
+    flex: none;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.2;
+    color: var(--ink);
+    background: var(--chalk);
+    border-radius: 4px;
+  }
+  .popout-titlebar-detail {
+    color: var(--ash);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+  .popout-ad {
+    flex: none;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.2;
+    color: var(--drift);
+    background: rgb(240 176 63 / 12%);
+    border: 1px solid rgb(240 176 63 / 40%);
+    border-radius: 4px;
+    white-space: nowrap;
+  }
+  .popout-titlebar-right {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    flex: none;
+    margin-left: auto;
+    -webkit-app-region: no-drag;
+  }
+  .popout-titlebar-tools {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 100%;
+    padding: 0 6px;
+    -webkit-app-region: no-drag;
+  }
+  .popout-tool-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: #c7c4be;
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+    white-space: nowrap;
+    -webkit-app-region: no-drag;
+    transition: background 90ms linear, color 90ms linear;
+  }
+  .popout-tool-btn:hover {
+    background: rgb(255 255 255 / 10%);
+    color: var(--chalk);
+  }
+  .popout-tool-btn:active {
+    background: rgb(255 255 255 / 18%);
+    color: var(--chalk);
+  }
+  .popout-tool-btn:focus-visible {
+    outline: 1px solid var(--chalk);
+    outline-offset: -1px;
+  }
+  .popout-tool-btn .icon {
+    display: block;
+    width: 13px;
+    height: 13px;
+    flex: none;
+  }
+  .popout-titlebar-sep {
+    width: 1px;
+    height: 14px;
+    background: rgb(255 255 255 / 12%);
+    flex: none;
+    margin: 0 2px;
+  }
+  .popout-titlebar-controls {
+    display: flex;
+    height: 100%;
+    -webkit-app-region: no-drag;
+  }
+  .popout-caption-btn {
+    display: grid;
+    place-items: center;
+    width: 46px;
+    height: 100%;
+    padding: 0;
+    color: var(--chalk);
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+    transition: background 90ms linear;
+  }
+  .popout-caption-btn svg {
+    width: 10px;
+    height: 10px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1;
+    shape-rendering: crispEdges;
+  }
+  .popout-caption-btn.is-close svg {
+    shape-rendering: geometricPrecision;
+  }
+  .popout-caption-btn:hover {
+    background: rgb(255 255 255 / 10%);
+  }
+  .popout-caption-btn:active {
+    background: rgb(255 255 255 / 18%);
+  }
+  .popout-caption-btn.is-close:hover {
+    color: #fff;
+    background: #c42b1c;
+  }
+  .popout-caption-btn.is-close:active {
+    background: #b22a1d;
+  }
+  .popout-caption-btn:focus-visible {
+    outline: 1px solid var(--chalk);
+    outline-offset: -3px;
+  }
+  .popout-stage {
+    position: absolute;
+    top: var(--titlebar-h);
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: #000;
+    overflow: hidden;
+  }
+  /* Hide the 32px custom title bar immediately during HTML or native fullscreen. */
+  .popout-shell:fullscreen .popout-titlebar,
+  .popout-shell[data-fullscreen='true'] .popout-titlebar {
+    display: none;
+  }
+  .popout-shell:fullscreen .popout-stage,
+  .popout-shell[data-fullscreen='true'] .popout-stage {
+    top: 0;
+  }
+  .popout-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+  }
+  /* Fullscreen-only auto-hiding bar rendered inside the fullscreen element. */
+  .popout-fs-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 15;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px 22px;
+    background: linear-gradient(rgb(0 0 0 / 72%), transparent);
+    opacity: 0;
+    transition: opacity 180ms var(--ease);
+    pointer-events: none;
+  }
+  .popout-fs-bar:focus-within,
+  .popout-stage[data-fs-bar-visible='true'] .popout-fs-bar,
+  .popout-stage[data-empty='true'] .popout-fs-bar,
+  .popout-stage[data-status-notice='true'] .popout-fs-bar {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .popout-fs-bar > * {
+    pointer-events: none;
+  }
+  .popout-fs-bar:focus-within > *,
+  .popout-stage[data-fs-bar-visible='true'] .popout-fs-bar > *,
+  .popout-stage[data-empty='true'] .popout-fs-bar > *,
+  .popout-stage[data-status-notice='true'] .popout-fs-bar > * {
+    pointer-events: auto;
+  }
+  .popout-fs-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .popout-fs-note {
     font-size: 12px;
     color: var(--chalk);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .popout-ad {
-    flex: none;
-    padding: 2px 7px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--drift);
-    background: var(--smoke-deep);
-    border: 1px solid rgb(240 176 63 / 40%);
-    border-radius: 4px;
-  }
-  .popout-actions {
+  .popout-fs-actions {
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -223,7 +446,7 @@ const POPOUT_STYLES = `
     height: 14px;
     flex: none;
   }
-  /* Always-visible quick-switch recovery badge kept outside the auto-hiding top toolbar. */
+  /* Always-visible quick-switch recovery badge kept outside the fullscreen toolbar. */
   .popout-status-badge {
     position: absolute;
     left: 12px;
@@ -296,6 +519,48 @@ const POPOUT_STYLES = `
     border: 1px solid var(--line-2);
     color: inherit;
   }
+  @media (max-width: 560px) {
+    .popout-tool-label {
+      display: none;
+    }
+    .popout-tool-btn {
+      padding: 0 6px;
+    }
+    .popout-titlebar-tag {
+      max-width: 110px;
+    }
+  }
+  @media (max-width: 380px) {
+    .popout-titlebar {
+      gap: 6px;
+      padding-left: 8px;
+    }
+    .popout-titlebar-name,
+    .popout-titlebar-detail,
+    .popout-titlebar-tag,
+    .popout-ad {
+      display: none;
+    }
+    .popout-titlebar-tools {
+      padding: 0 3px;
+      gap: 1px;
+    }
+    .popout-tool-btn {
+      padding: 0 5px;
+    }
+    .popout-caption-btn {
+      width: 36px;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .popout-tool-btn,
+    .popout-caption-btn,
+    .popout-fs-bar,
+    .popout-btn,
+    .popout-status-badge {
+      transition: none;
+    }
+  }
 `
 
 export interface SecondaryPopoutHandle {
@@ -345,6 +610,8 @@ function ensurePopoutMount(childWindow: Window, title: string): HTMLDivElement |
 }
 
 function PopoutContent({
+  attachmentId,
+  isCurrentAttachment,
   role,
   label,
   titleTag,
@@ -358,6 +625,8 @@ function PopoutContent({
   onDock,
   onNudge,
 }: {
+  attachmentId: number
+  isCurrentAttachment: (id: number) => boolean
   role: SourceRole
   label: string
   titleTag?: string
@@ -368,34 +637,146 @@ function PopoutContent({
   commercialBreak: boolean
   childWindow: Window
   onSwap: () => void
-  onDock: () => void
+  onDock: (attachmentId: number) => void
   onNudge?: (direction: 'early' | 'late', size: number) => void
 }): React.ReactNode {
+  const mac = isMacOS()
   const session = useSession()
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const stageRef = useRef<HTMLDivElement | null>(null)
-  const [fullscreen, setFullscreen] = useState(false)
-  const [focused, setFocused] = useState(() => {
+  const shellRef = useRef<HTMLDivElement | null>(null)
+  const [htmlFullscreen, setHtmlFullscreen] = useState(false)
+  const [windowControlsAvailable, setWindowControlsAvailable] = useState(false)
+  const [windowState, setWindowState] = useState<WindowState>(INITIAL_WINDOW_STATE)
+  const [fsPointerAwake, setFsPointerAwake] = useState(false)
+  const [fsBarHovered, setFsBarHovered] = useState(false)
+  const [domFocused, setDomFocused] = useState(() => {
     try {
       return typeof childWindow.document.hasFocus === 'function' ? childWindow.document.hasFocus() : true
     } catch {
       return true
     }
   })
+  const isMountedRef = useRef(true)
+  const closingRequestRef = useRef(false)
+  const pushRevisionRef = useRef(0)
+  const requestSeqRef = useRef(0)
+  const lastAppliedRequestSeqRef = useRef(0)
+  const fsIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastFsPointerRef = useRef<{ x: number; y: number } | null>(null)
+  const isCurrentAttachmentRef = useRef(isCurrentAttachment)
+  isCurrentAttachmentRef.current = isCurrentAttachment
+  const windowControlsAvailableRef = useRef(windowControlsAvailable)
+  windowControlsAvailableRef.current = windowControlsAvailable
+  const windowStateRef = useRef(windowState)
+  windowStateRef.current = windowState
   const onNudgeRef = useRef(onNudge)
   onNudgeRef.current = onNudge
 
   useEffect(() => {
-    try {
-      childWindow.document.title = formatPopoutDocumentTitle(role, titleTag)
-    } catch { /* Window closing. */ }
-  }, [childWindow, role, titleTag])
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      if (fsIdleTimerRef.current !== null) {
+        clearTimeout(fsIdleTimerRef.current)
+        fsIdleTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const applyWindowState = useCallback((next: WindowState): void => {
+    setWindowState((previous) =>
+      previous.maximized === next.maximized
+      && previous.fullscreen === next.fullscreen
+      && previous.focused === next.focused
+      && previous.titleTag === next.titleTag
+        ? previous
+        : next,
+    )
+  }, [])
 
   useEffect(() => {
-    const onFocus = (): void => setFocused(true)
-    const onBlur = (): void => setFocused(false)
+    let live = true
+    const requestAttachmentId = attachmentId
+    const reqPushRevision = pushRevisionRef.current
+    const reqSeq = ++requestSeqRef.current
+    const off = apiClient.subscribeFeatures((event) => {
+      if (!live || !isCurrentAttachmentRef.current(requestAttachmentId)) return
+      if (event.topic !== 'secondary-popout-window-state') return
+      if (event.data === null) {
+        pushRevisionRef.current += 1
+        setWindowControlsAvailable(false)
+        return
+      }
+      if (isValidWindowState(event.data)) {
+        pushRevisionRef.current += 1
+        setWindowControlsAvailable(true)
+        applyWindowState(event.data)
+      }
+    })
+    void apiClient.feature('getSecondaryPopoutWindowState', undefined).then((result) => {
+      if (
+        !live
+        || !isCurrentAttachmentRef.current(requestAttachmentId)
+        || pushRevisionRef.current !== reqPushRevision
+        || reqSeq < lastAppliedRequestSeqRef.current
+      ) {
+        return
+      }
+      lastAppliedRequestSeqRef.current = reqSeq
+      if (!result.ok || result.value === null) {
+        setWindowControlsAvailable(false)
+        return
+      }
+      if (isValidWindowState(result.value)) {
+        setWindowControlsAvailable(true)
+        applyWindowState(result.value)
+      }
+    })
+    return () => {
+      live = false
+      off()
+    }
+  }, [applyWindowState, attachmentId])
+
+  const effectiveTitleTag = windowState.titleTag ?? titleTag
+  const effectiveFocused = windowControlsAvailable ? windowState.focused : domFocused
+  const isFullscreen = htmlFullscreen || (windowControlsAvailable && windowState.fullscreen)
+  const fsBarVisible = isFullscreen && (fsPointerAwake || fsBarHovered)
+
+  const clearFsIdleTimer = useCallback((): void => {
+    if (fsIdleTimerRef.current !== null) {
+      clearTimeout(fsIdleTimerRef.current)
+      fsIdleTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleFsBarHide = useCallback((): void => {
+    clearFsIdleTimer()
+    fsIdleTimerRef.current = setTimeout(() => {
+      fsIdleTimerRef.current = null
+      setFsPointerAwake(false)
+    }, FULLSCREEN_BAR_IDLE_MS)
+  }, [clearFsIdleTimer])
+
+  useEffect(() => {
+    // Entering or leaving fullscreen always starts with the overlay bar tucked away until pointer motion or focus.
+    clearFsIdleTimer()
+    lastFsPointerRef.current = null
+    setFsPointerAwake(false)
+    setFsBarHovered(false)
+  }, [clearFsIdleTimer, isFullscreen])
+
+  useEffect(() => {
     try {
-      setFocused(typeof childWindow.document.hasFocus === 'function' ? childWindow.document.hasFocus() : true)
+      childWindow.document.title = formatPopoutDocumentTitle(role, effectiveTitleTag)
+    } catch { /* Window closing. */ }
+  }, [childWindow, effectiveTitleTag, role])
+
+  useEffect(() => {
+    const onFocus = (): void => setDomFocused(true)
+    const onBlur = (): void => setDomFocused(false)
+    try {
+      setDomFocused(typeof childWindow.document.hasFocus === 'function' ? childWindow.document.hasFocus() : true)
       childWindow.addEventListener('focus', onFocus)
       childWindow.addEventListener('blur', onBlur)
     } catch {
@@ -418,9 +799,9 @@ function PopoutContent({
     }
     const syncFullscreen = (): void => {
       try {
-        setFullscreen(Boolean(doc.fullscreenElement))
+        setHtmlFullscreen(Boolean(doc.fullscreenElement))
       } catch {
-        setFullscreen(false)
+        setHtmlFullscreen(false)
       }
     }
     syncFullscreen()
@@ -430,16 +811,89 @@ function PopoutContent({
     }
   }, [childWindow])
 
-  const toggleFullscreen = useCallback((): void => {
+  const runWindowControl = useCallback(async (action: 'minimize' | 'toggle-maximize'): Promise<void> => {
+    const requestAttachmentId = attachmentId
+    const reqPushRevision = pushRevisionRef.current
+    const reqSeq = ++requestSeqRef.current
+    const result = await apiClient.feature('controlSecondaryPopoutWindow', { action })
+    if (
+      !isMountedRef.current
+      || !isCurrentAttachmentRef.current(requestAttachmentId)
+      || pushRevisionRef.current !== reqPushRevision
+      || reqSeq < lastAppliedRequestSeqRef.current
+    ) {
+      return
+    }
+    if (result.ok && isValidWindowState(result.value)) {
+      lastAppliedRequestSeqRef.current = reqSeq
+      setWindowControlsAvailable(true)
+      applyWindowState(result.value)
+    }
+  }, [applyWindowState, attachmentId])
+
+  const handleCaptionClose = useCallback(async (): Promise<void> => {
+    const requestAttachmentId = attachmentId
+    if (closingRequestRef.current) return
+    closingRequestRef.current = true
     try {
-      const doc = childWindow.document
-      if (doc.fullscreenElement) {
-        void doc.exitFullscreen?.().catch(() => {})
-      } else {
-        void stageRef.current?.requestFullscreen?.().catch(() => {})
+      const result = await apiClient.feature('controlSecondaryPopoutWindow', { action: 'close' })
+      if (!isMountedRef.current || !isCurrentAttachmentRef.current(requestAttachmentId)) return
+      if (!result.ok) {
+        onDock(requestAttachmentId)
+        return
       }
+      try {
+        if (childWindow.closed) onDock(requestAttachmentId)
+      } catch {
+        onDock(requestAttachmentId)
+      }
+    } finally {
+      closingRequestRef.current = false
+    }
+  }, [attachmentId, childWindow, onDock])
+
+  const toggleFullscreen = useCallback(async (): Promise<void> => {
+    const requestAttachmentId = attachmentId
+    let doc: Document
+    try {
+      doc = childWindow.document
+    } catch {
+      return
+    }
+    const inHtmlFullscreen = Boolean(doc.fullscreenElement)
+    const inNativeFullscreen = windowControlsAvailableRef.current && windowStateRef.current.fullscreen
+    if (inHtmlFullscreen || inNativeFullscreen) {
+      if (inHtmlFullscreen) {
+        try {
+          await doc.exitFullscreen?.()
+        } catch { /* Continue checking native fullscreen exit. */ }
+      }
+      if (!isMountedRef.current || !isCurrentAttachmentRef.current(requestAttachmentId)) return
+      const stillNativeFullscreen = windowControlsAvailableRef.current && windowStateRef.current.fullscreen
+      if (inNativeFullscreen || stillNativeFullscreen) {
+        const reqPushRevision = pushRevisionRef.current
+        const reqSeq = ++requestSeqRef.current
+        const result = await apiClient.feature('controlSecondaryPopoutWindow', { action: 'exit-fullscreen' })
+        if (
+          !isMountedRef.current
+          || !isCurrentAttachmentRef.current(requestAttachmentId)
+          || pushRevisionRef.current !== reqPushRevision
+          || reqSeq < lastAppliedRequestSeqRef.current
+        ) {
+          return
+        }
+        if (result.ok && isValidWindowState(result.value)) {
+          lastAppliedRequestSeqRef.current = reqSeq
+          setWindowControlsAvailable(true)
+          applyWindowState(result.value)
+        }
+      }
+      return
+    }
+    try {
+      await shellRef.current?.requestFullscreen?.()
     } catch { /* Ignore fullscreen denial in restricted environments. */ }
-  }, [childWindow])
+  }, [applyWindowState, attachmentId, childWindow])
 
   // Support core playback, alignment, and popout fullscreen shortcuts while focused on the popout window.
   useEffect(() => {
@@ -462,7 +916,7 @@ function PopoutContent({
       switch (action) {
         case 'toggleFullscreen':
           event.preventDefault()
-          if (!event.repeat) toggleFullscreen()
+          if (!event.repeat) void toggleFullscreen()
           break
         case 'togglePlayback':
           event.preventDefault()
@@ -696,113 +1150,270 @@ function PopoutContent({
     }
   }, [childWindow, empty, role, session])
 
+  const detailText = label || '同步副画面（音频由主窗口控制）'
+
   return (
     <div
-      ref={stageRef}
-      className="popout-stage"
-      data-role={role}
-      data-focused={focused ? 'true' : 'false'}
-      data-empty={empty ? 'true' : undefined}
-      data-status-notice={statusNotice ? 'true' : undefined}
-      data-status-tone={statusBadge?.tone}
-      onPointerDown={(event) => {
-        // Clicking the video surface drops focus from toolbar buttons so chrome can auto-hide.
-        if (targetClosest(event.target, '.popout-bar, button')) return
-        try {
-          const active = childWindow.document.activeElement as { blur?: () => void } | null
-          active?.blur?.()
-        } catch { /* Ignore closed document. */ }
-      }}
-      onDoubleClick={(event) => {
-        if (targetClosest(event.target, '.popout-bar, button')) return
-        toggleFullscreen()
-      }}
+      ref={shellRef}
+      className="popout-shell"
+      data-fullscreen={isFullscreen ? 'true' : undefined}
+      data-focused={effectiveFocused ? 'true' : 'false'}
     >
-      <canvas ref={canvasRef} className="popout-canvas" aria-label={`${ROLE_LABEL[role]}独立画面`} />
-      {empty && <p className="popout-empty" role="status">当前没有副画面片源，可在主窗口载入后自动显示</p>}
-      {!empty && statusNotice && (
-        <p className="popout-status" data-tone={statusTone} role="status">
-          <span className="popout-status-pill">{statusNotice}</span>
-        </p>
-      )}
-      {!empty && statusBadge && (
-        <button
-          type="button"
-          className="popout-status-badge"
-          data-tone={statusBadge.tone}
-          onClick={(event) => {
-            event.stopPropagation()
-            if (event.detail > 0) event.currentTarget.blur()
-            onSwap()
-          }}
-          onDoubleClick={(event) => event.stopPropagation()}
-          aria-label={statusBadge.title ?? statusBadge.text}
-          title={statusBadge.title ?? statusBadge.text}
-        >
-          <span className="popout-status-badge-dot" aria-hidden="true" />
-          <span>{statusBadge.text}</span>
-        </button>
-      )}
       <header
-        className="popout-bar"
-        role="toolbar"
-        aria-label="独立副画面控制"
-        onDoubleClick={(event) => event.stopPropagation()}
+        className="popout-titlebar"
+        data-focused={effectiveFocused ? 'true' : 'false'}
+        data-platform={mac ? 'mac' : 'other'}
+        aria-label="独立副画面标题栏"
       >
-        <div className="popout-meta">
+        <div className="popout-titlebar-info">
+          <span className="popout-titlebar-mark" aria-hidden="true" />
+          <span className="popout-titlebar-name">Fy1Sync</span>
+          {effectiveTitleTag && (
+            <span className="popout-titlebar-tag" title={effectiveTitleTag}>{effectiveTitleTag}</span>
+          )}
           <span className="popout-role">{ROLE_LABEL[role]}</span>
-          {titleTag && <span className="popout-tag">{titleTag}</span>}
-          <span className="popout-note">{label || '同步副画面（音频由主窗口控制）'}</span>
+          <span className="popout-titlebar-detail" title={detailText}>{detailText}</span>
           {commercialBreak && (
             <span className="popout-ad" title={TWITCH_COMMERCIAL_BREAK_NOTICE}>广告时段</span>
           )}
         </div>
-        <div className="popout-actions">
-          {!empty && (
+        <div
+          className="popout-titlebar-right"
+          onDoubleClick={(event) => event.stopPropagation()}
+        >
+          <div className="popout-titlebar-tools" role="toolbar" aria-label="独立副画面控制">
+            {!empty && (
+              <button
+                type="button"
+                className="popout-tool-btn"
+                onClick={(event) => {
+                  if (event.detail > 0) event.currentTarget.blur()
+                  onSwap()
+                }}
+                aria-label={`将${ROLE_LABEL[role]}切换为主画面`}
+                title="与主画面互换"
+              >
+                <Icon name="swap" />
+                <span className="popout-tool-label">互换主副</span>
+              </button>
+            )}
             <button
               type="button"
-              className="popout-btn"
+              className="popout-tool-btn"
               onClick={(event) => {
                 if (event.detail > 0) event.currentTarget.blur()
-                onSwap()
+                void toggleFullscreen()
               }}
-              aria-label={`将${ROLE_LABEL[role]}切换为主画面`}
-              title="与主画面互换"
+              aria-label={isFullscreen ? '退出全屏' : '全屏'}
+              title={isFullscreen ? '退出全屏' : '全屏显示'}
             >
-              <Icon name="swap" />
-              <span>互换主副</span>
+              <Icon name={isFullscreen ? 'shrink' : 'expand'} />
+              <span className="popout-tool-label">{isFullscreen ? '退出全屏' : '全屏'}</span>
             </button>
+            <button
+              type="button"
+              className="popout-tool-btn"
+              onClick={(event) => {
+                if (event.detail > 0) event.currentTarget.blur()
+                onDock(attachmentId)
+              }}
+              aria-label="收回主窗口"
+              title="关闭独立窗口并收回小画面"
+            >
+              <Icon name="dockBack" />
+              <span className="popout-tool-label">收回主窗口</span>
+            </button>
+          </div>
+          {!mac && windowControlsAvailable && (
+            <>
+              <span className="popout-titlebar-sep" aria-hidden="true" />
+              <div className="popout-titlebar-controls">
+                <button
+                  type="button"
+                  className="popout-caption-btn"
+                  aria-label="最小化"
+                  title="最小化"
+                  onClick={(event) => {
+                    if (event.detail > 0) event.currentTarget.blur()
+                    void runWindowControl('minimize')
+                  }}
+                >
+                  <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10" /></svg>
+                </button>
+                <button
+                  type="button"
+                  className="popout-caption-btn"
+                  aria-label={windowState.maximized ? '向下还原' : '最大化'}
+                  title={windowState.maximized ? '向下还原' : '最大化'}
+                  onClick={(event) => {
+                    if (event.detail > 0) event.currentTarget.blur()
+                    void runWindowControl('toggle-maximize')
+                  }}
+                >
+                  {windowState.maximized
+                    ? <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0.5 2.5h7v7h-7zM2.5 2.5v-2h7v7h-2" /></svg>
+                    : <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0.5 0.5h9v9h-9z" /></svg>}
+                </button>
+                <button
+                  type="button"
+                  className="popout-caption-btn is-close"
+                  aria-label="关闭"
+                  title="关闭"
+                  onClick={(event) => {
+                    if (event.detail > 0) event.currentTarget.blur()
+                    void handleCaptionClose()
+                  }}
+                >
+                  <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0.5 0.5l9 9M9.5 0.5l-9 9" /></svg>
+                </button>
+              </div>
+            </>
           )}
-          <button
-            type="button"
-            className="popout-btn"
-            onClick={(event) => {
-              if (event.detail > 0) event.currentTarget.blur()
-              toggleFullscreen()
-            }}
-            aria-label={fullscreen ? '退出全屏' : '全屏'}
-            title={fullscreen ? '退出全屏' : '全屏显示'}
-          >
-            <Icon name={fullscreen ? 'shrink' : 'expand'} />
-            <span>{fullscreen ? '退出全屏' : '全屏'}</span>
-          </button>
-          <button
-            type="button"
-            className="popout-btn"
-            onClick={onDock}
-            aria-label="收回主窗口"
-            title="关闭独立窗口并收回小画面"
-          >
-            <Icon name="dockBack" />
-            <span>收回主窗口</span>
-          </button>
         </div>
       </header>
+      <div
+        className="popout-stage"
+        data-role={role}
+        data-focused={effectiveFocused ? 'true' : 'false'}
+        data-empty={empty ? 'true' : undefined}
+        data-status-notice={statusNotice ? 'true' : undefined}
+        data-status-tone={statusBadge?.tone}
+        data-fs-bar-visible={fsBarVisible ? 'true' : undefined}
+        onPointerMove={(event) => {
+          if (!isFullscreen) return
+          const prev = lastFsPointerRef.current
+          if (prev && prev.x === event.clientX && prev.y === event.clientY) return
+          lastFsPointerRef.current = { x: event.clientX, y: event.clientY }
+          const inTopZone = targetClosest(event.target, '.popout-fs-bar') !== null || event.clientY <= 56
+          setFsPointerAwake(true)
+          if (inTopZone) {
+            setFsBarHovered(true)
+            clearFsIdleTimer()
+          } else {
+            setFsBarHovered(false)
+            scheduleFsBarHide()
+          }
+        }}
+        onPointerLeave={() => {
+          if (!isFullscreen) return
+          clearFsIdleTimer()
+          lastFsPointerRef.current = null
+          setFsPointerAwake(false)
+          setFsBarHovered(false)
+        }}
+        onPointerDown={(event) => {
+          // Clicking the video surface drops focus from toolbar buttons so fullscreen chrome can auto-hide.
+          if (targetClosest(event.target, '.popout-fs-bar, .popout-titlebar, button')) return
+          try {
+            const active = childWindow.document.activeElement as { blur?: () => void } | null
+            active?.blur?.()
+          } catch { /* Ignore closed document. */ }
+        }}
+        onDoubleClick={(event) => {
+          if (targetClosest(event.target, '.popout-fs-bar, .popout-titlebar, button')) return
+          void toggleFullscreen()
+        }}
+      >
+        <canvas ref={canvasRef} className="popout-canvas" aria-label={`${ROLE_LABEL[role]}独立画面`} />
+        {empty && <p className="popout-empty" role="status">当前没有副画面片源，可在主窗口载入后自动显示</p>}
+        {!empty && statusNotice && (
+          <p className="popout-status" data-tone={statusTone} role="status">
+            <span className="popout-status-pill">{statusNotice}</span>
+          </p>
+        )}
+        {!empty && statusBadge && (
+          <button
+            type="button"
+            className="popout-status-badge"
+            data-tone={statusBadge.tone}
+            onClick={(event) => {
+              event.stopPropagation()
+              if (event.detail > 0) event.currentTarget.blur()
+              onSwap()
+            }}
+            onDoubleClick={(event) => event.stopPropagation()}
+            aria-label={statusBadge.title ?? statusBadge.text}
+            title={statusBadge.title ?? statusBadge.text}
+          >
+            <span className="popout-status-badge-dot" aria-hidden="true" />
+            <span>{statusBadge.text}</span>
+          </button>
+        )}
+        {isFullscreen && (
+          <div
+            className="popout-fs-bar"
+            role="toolbar"
+            aria-label="全屏副画面控制"
+            onPointerEnter={() => {
+              setFsBarHovered(true)
+              clearFsIdleTimer()
+            }}
+            onPointerLeave={() => {
+              setFsBarHovered(false)
+              if (fsPointerAwake) scheduleFsBarHide()
+            }}
+            onDoubleClick={(event) => event.stopPropagation()}
+          >
+            <div className="popout-fs-meta">
+              <span className="popout-role">{ROLE_LABEL[role]}</span>
+              {effectiveTitleTag && <span className="popout-titlebar-tag">{effectiveTitleTag}</span>}
+              <span className="popout-fs-note">{detailText}</span>
+              {commercialBreak && (
+                <span className="popout-ad" title={TWITCH_COMMERCIAL_BREAK_NOTICE}>广告时段</span>
+              )}
+            </div>
+            <div className="popout-fs-actions">
+              {!empty && (
+                <button
+                  type="button"
+                  className="popout-btn"
+                  onClick={(event) => {
+                    if (event.detail > 0) event.currentTarget.blur()
+                    onSwap()
+                  }}
+                  aria-label={`将${ROLE_LABEL[role]}切换为主画面`}
+                  title="与主画面互换"
+                >
+                  <Icon name="swap" />
+                  <span>互换主副</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="popout-btn"
+                onClick={(event) => {
+                  if (event.detail > 0) event.currentTarget.blur()
+                  void toggleFullscreen()
+                }}
+                aria-label="退出全屏"
+                title="退出全屏"
+              >
+                <Icon name="shrink" />
+                <span>退出全屏</span>
+              </button>
+              <button
+                type="button"
+                className="popout-btn"
+                onClick={(event) => {
+                  if (event.detail > 0) event.currentTarget.blur()
+                  onDock(attachmentId)
+                }}
+                aria-label="收回主窗口"
+                title="关闭独立窗口并收回小画面"
+              >
+                <Icon name="dockBack" />
+                <span>收回主窗口</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   )
 }
 
 interface AttachedPopout {
+  id: number
   win: Window
   mount: HTMLDivElement
   cleanupListeners: () => void
@@ -827,14 +1438,18 @@ export function useSecondaryPopout(options: {
   const [titleTag, setTitleTag] = useState<string | undefined>(undefined)
   const titleTagRef = useRef<string | undefined>(undefined)
   titleTagRef.current = titleTag
+  // Managed strictly by attach/detach lifecycle transitions (never overwritten during render)
+  // so high-priority external-store re-renders cannot resurrect a detached attachmentId.
   const popoutRef = useRef<AttachedPopout | null>(null)
-  popoutRef.current = popout
+  const attachmentSeqRef = useRef(0)
   const pendingRef = useRef<{ win: Window; cleanup: () => void } | null>(null)
   const closingFromCode = useRef(false)
   const onDockBackRef = useRef(options.onDockBack)
   onDockBackRef.current = options.onDockBack
   const roleRef = useRef(options.role)
   roleRef.current = options.role
+
+  const isCurrentAttachment = useCallback((id: number): boolean => popoutRef.current?.id === id, [])
 
   useEffect(() => {
     let live = true
@@ -857,7 +1472,16 @@ export function useSecondaryPopout(options: {
     pendingRef.current = null
   }, [])
 
-  const detach = useCallback((notifyDockBack: boolean): void => {
+  const detach = useCallback((notifyDockBack: boolean, expectedId?: number): void => {
+    if (expectedId !== undefined) {
+      const current = popoutRef.current
+      if (!current || current.id !== expectedId) return
+      popoutRef.current = null
+      current.cleanupListeners()
+      setPopout(null)
+      if (notifyDockBack) onDockBackRef.current()
+      return
+    }
     clearPending()
     setPendingOpen(false)
     const current = popoutRef.current
@@ -870,6 +1494,21 @@ export function useSecondaryPopout(options: {
     setPopout(null)
     if (notifyDockBack) onDockBackRef.current()
   }, [clearPending])
+
+  const closeAttachment = useCallback((expectedId: number): void => {
+    const current = popoutRef.current
+    if (!current || current.id !== expectedId) return
+    popoutRef.current = null
+    current.cleanupListeners()
+    setPopout(null)
+    closingFromCode.current = true
+    try {
+      if (!current.win.closed) current.win.close()
+    } catch { /* Window may already be gone. */ } finally {
+      closingFromCode.current = false
+    }
+    onDockBackRef.current()
+  }, [])
 
   const closePopout = useCallback((): void => {
     const pendingWin = pendingRef.current?.win ?? null
@@ -891,10 +1530,12 @@ export function useSecondaryPopout(options: {
   }, [clearPending])
 
   const focusPopout = useCallback((): void => {
-    const target = popoutRef.current?.win ?? pendingRef.current?.win ?? null
+    const current = popoutRef.current
+    const target = current?.win ?? pendingRef.current?.win ?? null
     if (!target) return
     if (target.closed) {
-      detach(true)
+      if (current) detach(true, current.id)
+      else detach(true)
       return
     }
     try { target.focus() } catch { /* Ignore focus errors. */ }
@@ -982,17 +1623,18 @@ export function useSecondaryPopout(options: {
       if (!mount) return false
       clearPending()
       setPendingOpen(false)
+      const attachmentId = ++attachmentSeqRef.current
       const mountedDoc = mount.ownerDocument
       const onUnload = (): void => {
-        if (popoutRef.current?.win !== win) return
+        if (popoutRef.current?.id !== attachmentId) return
         if (closingFromCode.current) {
-          detach(false)
+          detach(false, attachmentId)
           return
         }
         let isClosed = true
         try { isClosed = win.closed } catch { isClosed = true }
         if (isClosed) {
-          detach(true)
+          detach(true, attachmentId)
           return
         }
         // Same-route child reload or `window.open` named-window reuse unloads the old Document
@@ -1015,7 +1657,7 @@ export function useSecondaryPopout(options: {
         win.addEventListener('unload', onUnload)
         win.addEventListener('pagehide', onUnload)
       } catch { /* Ignore closing window. */ }
-      const next: AttachedPopout = { win, mount, cleanupListeners }
+      const next: AttachedPopout = { id: attachmentId, win, mount, cleanupListeners }
       popoutRef.current = next
       setPopout(next)
       return true
@@ -1032,11 +1674,11 @@ export function useSecondaryPopout(options: {
     return true
   }, [clearPending, detach])
 
-  // Watch for user closing the popout via OS titlebar close button, even if unload was skipped.
+  // Watch for user closing the popout via OS/caption close action, even if unload was skipped.
   useEffect(() => {
     if (!popout) return
     const timer = setInterval(() => {
-      if (popout.win.closed) detach(true)
+      if (popout.win.closed) detach(true, popout.id)
     }, 500)
     return () => clearInterval(timer)
   }, [detach, popout])
@@ -1109,6 +1751,9 @@ export function useSecondaryPopout(options: {
   const portal = activePopout
     ? createPortal(
       <PopoutContent
+        key={activePopout.id}
+        attachmentId={activePopout.id}
+        isCurrentAttachment={isCurrentAttachment}
         role={options.role}
         label={options.label}
         titleTag={titleTag}
@@ -1119,7 +1764,7 @@ export function useSecondaryPopout(options: {
         commercialBreak={commercialBreak}
         childWindow={activePopout.win}
         onSwap={options.onSwap}
-        onDock={closePopout}
+        onDock={closeAttachment}
         onNudge={options.onNudge}
       />,
       activePopout.mount,

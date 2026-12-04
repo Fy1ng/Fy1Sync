@@ -1,8 +1,14 @@
+import { types as utilTypes } from 'node:util'
 import type { BrowserWindow, BrowserWindowConstructorOptions, HandlerDetails, WebContents, WindowOpenHandlerResponse } from 'electron'
+import type { ApiResult } from '../src/app/apiClient'
+import { mainWindowChrome } from './applicationMenu'
+import type { WindowState } from './contracts'
+import type { SecondaryPopoutWindowControlAction } from './featureContracts'
 import { isPlayerDocument, isSecondaryPopoutDocument, SECONDARY_POPOUT_PATH } from './security'
 import { formatWindowTitle } from './windowControls'
 
 export { isPlayerDocument, isSecondaryPopoutDocument, SECONDARY_POPOUT_PATH }
+export type { SecondaryPopoutWindowControlAction }
 export const SECONDARY_POPOUT_URL = `app://app${SECONDARY_POPOUT_PATH}`
 export const SECONDARY_POPOUT_FRAME = 'fy1sync-secondary-preview'
 export const SECONDARY_POPOUT_DEFAULT_SIZE = { width: 640, height: 360 } as const
@@ -12,6 +18,33 @@ const DEFAULT_CLOSE_FORCE_DESTROY_MS = 1_500
 // which slightly overhangs into adjacent monitors even when legitimately maximized.
 const MAXIMIZED_FRAME_SLACK_PX = 32
 const ICONIC_COORDINATE_FLOOR = -30_000
+const POPOUT_WINDOW_CONTROL_ACTIONS = new Set<string>(['minimize', 'toggle-maximize', 'exit-fullscreen', 'close'])
+
+export function parsePopoutWindowControlAction(args: unknown): SecondaryPopoutWindowControlAction | null {
+  try {
+    if (!args || typeof args !== 'object' || utilTypes.isProxy(args) || Array.isArray(args)) return null
+    const proto = Object.getPrototypeOf(args) as object | null
+    if (proto !== Object.prototype && proto !== null) return null
+    const keys = Reflect.ownKeys(args)
+    if (keys.length !== 1 || keys[0] !== 'action') return null
+    const descriptor = Object.getOwnPropertyDescriptor(args, 'action')
+    if (!descriptor || !('value' in descriptor) || typeof descriptor.value !== 'string') return null
+    return POPOUT_WINDOW_CONTROL_ACTIONS.has(descriptor.value)
+      ? (descriptor.value as SecondaryPopoutWindowControlAction)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function sameWindowState(a: WindowState | null, b: WindowState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.maximized === b.maximized
+    && a.fullscreen === b.fullscreen
+    && a.focused === b.focused
+    && a.titleTag === b.titleTag
+}
 
 export function formatSecondaryPopoutTitle(titleTag?: string, suffix = '副画面'): string {
   const normalized = titleTag?.trim()
@@ -230,6 +263,7 @@ export interface SecondaryPopoutWindowOptions {
   hiddenTestWindows: boolean
   icon?: string
   titleTag?: string
+  platform?: NodeJS.Platform
   closeTimeoutMs?: number
   screen?: ScreenLike
   ownerWindow?: () => BrowserWindow | null
@@ -238,6 +272,7 @@ export interface SecondaryPopoutWindowOptions {
   getOwnerGeneration?: () => number
   onActiveChange?: (active: boolean) => void
   onWindowActivity?: () => void
+  onWindowStateChange?: (state: WindowState | null) => void
   overrideBrowserWindowOptions?: Partial<BrowserWindowConstructorOptions>
 }
 
@@ -247,6 +282,8 @@ export interface SecondaryPopoutController {
   attachCreatedWindow: (win: BrowserWindow, details?: { url: string; frameName?: string }) => void
   rejectUnexpectedWindow: (win: BrowserWindow) => void
   currentWindow: () => BrowserWindow | null
+  getWindowState: () => WindowState | null
+  invokeWindowControl: (action: SecondaryPopoutWindowControlAction) => ApiResult<WindowState>
   close: (force?: boolean) => void
   dispose: () => void
   isPopoutContents: (contents: WebContents | null | undefined) => boolean
@@ -293,6 +330,7 @@ export function createSecondaryPopoutController(
   let detachActiveHooks: (() => void) | null = null
   let disposed = false
   let lastReportedActive = false
+  let lastReportedWindowState: WindowState | null | undefined = undefined
   let ownerGeneration = 0
   let pendingPermit: PendingCreationPermit | null = null
   const closeTimeoutMs = typeof options.closeTimeoutMs === 'number' && options.closeTimeoutMs >= 0
@@ -308,6 +346,22 @@ export function createSecondaryPopoutController(
 
   const notifyWindowActivity = (): void => {
     try { options.onWindowActivity?.() } catch { /* Isolate observer callbacks. */ }
+  }
+
+  const readWindowState = (win: BrowserWindow): WindowState => {
+    const titleTag = options.titleTag?.trim()
+    return {
+      maximized: typeof win.isMaximized === 'function' ? Boolean(win.isMaximized()) : false,
+      fullscreen: typeof win.isFullScreen === 'function' ? Boolean(win.isFullScreen()) : false,
+      focused: typeof win.isFocused === 'function' ? Boolean(win.isFocused()) : false,
+      ...(titleTag ? { titleTag } : {}),
+    }
+  }
+
+  const emitWindowState = (next: WindowState | null): void => {
+    if (lastReportedWindowState !== undefined && sameWindowState(lastReportedWindowState, next)) return
+    lastReportedWindowState = next ? { ...next } : null
+    try { options.onWindowStateChange?.(next ? { ...next } : null) } catch { /* Isolate observer callbacks. */ }
   }
 
   const isOwnerAllowed = (): boolean => {
@@ -503,6 +557,7 @@ export function createSecondaryPopoutController(
     if (wasActive) {
       activeWindow = null
       releaseActiveHooks()
+      emitWindowState(null)
       syncActiveState()
     }
 
@@ -631,7 +686,15 @@ export function createSecondaryPopoutController(
     }
 
     const { displays, primary } = readDisplays()
-    const { webPreferences: _ignoredWebPreferences, ...safeOverride } = options.overrideBrowserWindowOptions ?? {}
+    const {
+      webPreferences: _ignoredWebPreferences,
+      titleBarStyle: _ignoredTitleBarStyle,
+      frame: _ignoredFrame,
+      thickFrame: _ignoredThickFrame,
+      trafficLightPosition: _ignoredTrafficLightPosition,
+      titleBarOverlay: _ignoredTitleBarOverlay,
+      ...safeOverride
+    } = options.overrideBrowserWindowOptions ?? {}
     const initialBounds = displays.length > 0 || primary
       ? chooseInitialPopoutBounds({
           lastBounds: boundsStore.get(),
@@ -655,6 +718,7 @@ export function createSecondaryPopoutController(
     const baseOptions: BrowserWindowConstructorOptions = {
       ...safeOverride,
       ...initialBounds,
+      ...mainWindowChrome(options.platform ?? process.platform),
       minWidth: SECONDARY_POPOUT_MIN_SIZE.width,
       minHeight: SECONDARY_POPOUT_MIN_SIZE.height,
       show: !options.hiddenTestWindows,
@@ -763,8 +827,21 @@ export function createSecondaryPopoutController(
       // without recursively invoking `win.close()`.
       beginClosingWindow(win, { force: false, callClose: false })
     }
+    const onWindowStateEvent = (): void => {
+      if (activeWindow !== win) return
+      try {
+        if (win.isDestroyed()) return
+        emitWindowState(readWindowState(win))
+      } catch { /* Ignore destroyed window race. */ }
+    }
     const activityEvents = ['focus', 'blur', 'minimize', 'hide', 'maximize', 'enter-full-screen', 'enter-html-full-screen'] as const
     const recoveryEvents = ['restore', 'show', 'unmaximize', 'leave-full-screen', 'leave-html-full-screen'] as const
+    const windowStateEvents = [
+      'maximize', 'unmaximize',
+      'enter-full-screen', 'leave-full-screen',
+      'enter-html-full-screen', 'leave-html-full-screen',
+      'focus', 'blur',
+    ] as const
     const winEmitter: NodeJS.EventEmitter = win
 
     if (typeof win.on === 'function') {
@@ -774,6 +851,7 @@ export function createSecondaryPopoutController(
       if (titleTag) win.on('page-title-updated', onPageTitleUpdated)
       for (const eventName of recoveryEvents) winEmitter.on(eventName, onWindowRestoredOrUnfullscreened)
       for (const eventName of activityEvents) winEmitter.on(eventName, notifyWindowActivity)
+      for (const eventName of windowStateEvents) winEmitter.on(eventName, onWindowStateEvent)
     }
     options.screen?.on?.('display-removed', onDisplayChanged)
     options.screen?.on?.('display-metrics-changed', onDisplayChanged)
@@ -793,6 +871,9 @@ export function createSecondaryPopoutController(
         for (const eventName of activityEvents) {
           try { winEmitter.removeListener(eventName, notifyWindowActivity) } catch { /* Destroyed window. */ }
         }
+        for (const eventName of windowStateEvents) {
+          try { winEmitter.removeListener(eventName, onWindowStateEvent) } catch { /* Destroyed window. */ }
+        }
       }
       options.screen?.removeListener?.('display-removed', onDisplayChanged)
       options.screen?.removeListener?.('display-metrics-changed', onDisplayChanged)
@@ -802,6 +883,11 @@ export function createSecondaryPopoutController(
     ensureActiveWindowVisible()
     recordBounds()
     syncActiveState()
+    if (activeWindow === win) {
+      try {
+        if (!win.isDestroyed()) emitWindowState(readWindowState(win))
+      } catch { /* Ignore destroyed window race. */ }
+    }
 
     if (typeof win.once === 'function') {
       win.once('closed', () => {
@@ -809,11 +895,66 @@ export function createSecondaryPopoutController(
         if (activeWindow === win) {
           activeWindow = null
           releaseActiveHooks()
+          emitWindowState(null)
           syncActiveState()
         } else {
           notifyWindowActivity()
         }
       })
+    }
+  }
+
+  const getWindowState = (): WindowState | null => {
+    const win = activeWindow
+    if (!win) return null
+    try {
+      if (win.isDestroyed()) return null
+      return readWindowState(win)
+    } catch {
+      return null
+    }
+  }
+
+  const invokeWindowControl = (action: SecondaryPopoutWindowControlAction): ApiResult<WindowState> => {
+    if (!POPOUT_WINDOW_CONTROL_ACTIONS.has(action)) {
+      return { ok: false, code: 'invalid-arguments', message: '窗口控制参数无效' }
+    }
+    const win = activeWindow
+    if (!win) return { ok: false, code: 'not-available', message: '副画面窗口已关闭或不可用' }
+    let destroyed = false
+    try { destroyed = win.isDestroyed() } catch { destroyed = true }
+    if (destroyed) {
+      beginClosingWindow(win, { force: true, callClose: false })
+      return { ok: false, code: 'not-available', message: '副画面窗口已关闭或不可用' }
+    }
+    if (action === 'close') {
+      const snapshot = readWindowState(win)
+      close(false)
+      return { ok: true, value: snapshot }
+    }
+    if (action === 'minimize') {
+      win.minimize()
+    } else if (action === 'toggle-maximize') {
+      if (win.isMaximized()) win.unmaximize()
+      else win.maximize()
+    } else if (action === 'exit-fullscreen') {
+      if (typeof win.isFullScreen === 'function' && win.isFullScreen() && typeof win.setFullScreen === 'function') {
+        win.setFullScreen(false)
+      }
+    }
+    if (activeWindow !== win) {
+      return { ok: false, code: 'not-available', message: '副画面窗口已关闭或不可用' }
+    }
+    try {
+      if (win.isDestroyed()) {
+        beginClosingWindow(win, { force: true, callClose: false })
+        return { ok: false, code: 'not-available', message: '副画面窗口已关闭或不可用' }
+      }
+      const next = readWindowState(win)
+      emitWindowState(next)
+      return { ok: true, value: next }
+    } catch {
+      return { ok: false, code: 'not-available', message: '副画面窗口已关闭或不可用' }
     }
   }
 
@@ -823,6 +964,8 @@ export function createSecondaryPopoutController(
     attachCreatedWindow,
     rejectUnexpectedWindow,
     currentWindow: () => (activeWindow && !activeWindow.isDestroyed() ? activeWindow : null),
+    getWindowState,
+    invokeWindowControl,
     close,
     dispose,
     isPopoutContents: (contents) => {

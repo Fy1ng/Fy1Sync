@@ -13,11 +13,12 @@ import { CameraStore, DEFAULT_CAMERA_WINDOW } from '../app/camera'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { setCameraStoreForTests } from '../app/useCamera'
-import type { StreamSyncerBridge } from '../../electron/contracts'
+import type { StreamSyncerBridge, WindowState } from '../../electron/contracts'
+import type { FeatureEvent } from '../../electron/featureContracts'
 import type { WindowMode } from '../../electron/workspaceContracts'
 import { primeMediaElement } from '../test/setup'
 import { loadPreviewWindow, PREVIEW_WINDOW_STORAGE_KEY, savePreviewWindow } from './PreviewPip'
-import { SECONDARY_POPOUT_FRAME, SECONDARY_POPOUT_PATH, SECONDARY_POPOUT_READY_EVENT, SECONDARY_POPOUT_ROOT_ID } from './SecondaryPopout'
+import { SECONDARY_POPOUT_FRAME, SECONDARY_POPOUT_PATH, SECONDARY_POPOUT_READY_EVENT, SECONDARY_POPOUT_ROOT_ID, useSecondaryPopout } from './SecondaryPopout'
 import { Studio } from './Studio'
 
 const sessions: Session[] = []
@@ -419,13 +420,15 @@ describe('secondary preview popout window', () => {
       expect(container.querySelector('.pip')).toBeNull()
       expect(parkedNode.contains(officialVideo)).toBe(true)
 
-      // Popout displays the official quick-switch badge OUTSIDE the auto-hiding `.popout-bar`, visible with no hover/focus.
+      // Popout displays the official quick-switch badge OUTSIDE the custom titlebar, with no stacked `.popout-fs-bar` in windowed mode.
       const popoutStage = firstPopout.document.querySelector<HTMLElement>('.popout-stage')!
-      const popoutBar = firstPopout.document.querySelector<HTMLElement>('.popout-bar')!
+      const popoutTitlebar = firstPopout.document.querySelector<HTMLElement>('.popout-titlebar')!
       const warnBadge = firstPopout.document.querySelector<HTMLButtonElement>('.popout-status-badge')!
       expect(popoutStage).toHaveAttribute('data-focused', 'false')
+      expect(popoutTitlebar).not.toBeNull()
+      expect(firstPopout.document.querySelector('.popout-fs-bar')).toBeNull()
       expect(warnBadge).not.toBeNull()
-      expect(popoutBar.contains(warnBadge)).toBe(false)
+      expect(popoutTitlebar.contains(warnBadge)).toBe(false)
       expect(warnBadge).toHaveAttribute('data-tone', 'warn')
       expect(warnBadge).toHaveTextContent('官方画面缓冲中')
       const styleText = firstPopout.document.getElementById('secondary-popout-style')?.textContent ?? ''
@@ -673,16 +676,18 @@ describe('secondary preview popout window', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
     const popoutScope = within(fakePopout.document.body)
-    const stage = fakePopout.document.querySelector<HTMLElement>('.popout-stage')!
+    const shell = fakePopout.document.querySelector<HTMLElement>('.popout-shell')!
+    const titlebar = fakePopout.document.querySelector<HTMLElement>('.popout-titlebar')!
     const requestFullscreen = vi.fn(async () => {})
-    stage.requestFullscreen = requestFullscreen
+    shell.requestFullscreen = requestFullscreen
 
-    // Double-clicking a toolbar button must NOT trigger fullscreen.
+    // Double-clicking a toolbar button or the custom titlebar must NOT trigger canvas fullscreen.
     const swapBtn = popoutScope.getByRole('button', { name: '将解说切换为主画面' })
     fireEvent.doubleClick(swapBtn)
+    fireEvent.doubleClick(titlebar)
     expect(requestFullscreen).not.toHaveBeenCalled()
 
-    // Double-clicking the video canvas triggers popout fullscreen.
+    // Double-clicking the video canvas triggers popout fullscreen on `.popout-shell`.
     const canvas = fakePopout.getCanvas()!
     fireEvent.doubleClick(canvas)
     expect(requestFullscreen).toHaveBeenCalledOnce()
@@ -873,5 +878,546 @@ describe('secondary preview popout window', () => {
     await waitFor(() => expect(session.snapshot.pipPresentationReduced).toBe(true))
 
     unmount()
+  })
+
+  it('renders unified Windows/macOS custom title bar controls, syncs window state pushes, and distinguishes null vs malformed payloads', async () => {
+    const featureListeners = new Set<(event: FeatureEvent) => void>()
+    const popoutControlCalls: Array<unknown> = []
+    let currentPopoutState: WindowState | null = {
+      maximized: false,
+      fullscreen: false,
+      focused: true,
+      titleTag: '测试 · 统一标题栏',
+    }
+    const stubDesktopBridge = (platform: 'win32' | 'darwin') => {
+      vi.stubGlobal('streamSyncer', {
+        platform,
+        invoke: vi.fn(async (method: string, args: unknown) => {
+          if (method === 'getWindowState') {
+            return { ok: true, value: { maximized: false, fullscreen: false, focused: true, titleTag: '测试 · 统一标题栏' } }
+          }
+          if (method === 'getSecondaryPopoutWindowState') {
+            return { ok: true, value: currentPopoutState }
+          }
+          if (method === 'controlSecondaryPopoutWindow') {
+            popoutControlCalls.push(args)
+            const action = (args as { action?: string })?.action
+            if (action === 'toggle-maximize' && currentPopoutState) {
+              currentPopoutState = { ...currentPopoutState, maximized: !currentPopoutState.maximized }
+              return { ok: true, value: currentPopoutState }
+            }
+            if (currentPopoutState) return { ok: true, value: currentPopoutState }
+            return { ok: false, code: 'not-available', message: 'closed' }
+          }
+          if (method === 'getToolsStatus') return { ok: true, value: { tools: [], fixturesAvailable: false } }
+          if (method === 'getEmbeddedLogin') return { ok: true, value: null }
+          if (method === 'loginStatus') return { ok: true, value: { douyu: { loggedIn: false }, youtube: { loggedIn: false }, bilibili: { loggedIn: false }, huya: { loggedIn: false } } }
+          if (method === 'getStreamSessions') return { ok: true, value: { maxExtraStreams: 4, sessions: [] } }
+          if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null, audioOwner: 'main', recoveryRevision: 0, options: { lowPower: false, recoverStalls: true, width: 480, height: 270 }, sendContext: { room: null, accountId: null, canAttempt: false } } }
+          if (method === 'reportPlayerReady') return { ok: true, value: [] }
+          if (method === 'reportPlayerWorkspace') return { ok: true, value: {} }
+          return { ok: true, value: { presets: [] } }
+        }) as StreamSyncerBridge['invoke'],
+        subscribeDanmaku: () => () => {},
+        subscribeFeatures: (listener) => {
+          featureListeners.add(listener)
+          return () => { featureListeners.delete(listener) }
+        },
+        subscribeEmbeddedLogin: () => () => {},
+      } satisfies StreamSyncerBridge)
+    }
+
+    // 1. Windows: custom titlebar includes brand, tag, role, business tools, and Windows caption buttons; no dual top bar.
+    stubDesktopBridge('win32')
+    const winPopout = createFakePopoutWindow()
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(winPopout.window)
+    const { container, unmount } = await mountDualSources()
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+    const winScope = within(winPopout.document.body)
+    expect(await winScope.findByRole('button', { name: '最小化' })).toBeInTheDocument()
+    expect(winScope.getByRole('button', { name: '最大化' })).toBeInTheDocument()
+    expect(winScope.getByRole('button', { name: '关闭' })).toBeInTheDocument()
+    expect(winPopout.document.querySelector('.popout-titlebar')).toHaveAttribute('data-platform', 'other')
+    expect(winPopout.document.querySelector('.popout-fs-bar')).toBeNull()
+    expect(winScope.getByText('Fy1Sync')).toBeInTheDocument()
+    expect(winScope.getByText('测试 · 统一标题栏')).toBeInTheDocument()
+
+    // Minimize & maximize/restore actions invoke Player-only feature and update caption glyph label.
+    fireEvent.click(winScope.getByRole('button', { name: '最小化' }))
+    fireEvent.click(winScope.getByRole('button', { name: '最大化' }))
+    await waitFor(() => expect(winScope.getByRole('button', { name: '向下还原' })).toBeInTheDocument())
+    expect(popoutControlCalls).toEqual([{ action: 'minimize' }, { action: 'toggle-maximize' }])
+
+    // Malformed feature payload is ignored cleanly on its own without mutating window state or caption buttons.
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'secondary-popout-window-state', data: { presets: [] } })
+      }
+    })
+    expect(winPopout.document.querySelector('.popout-titlebar')).toHaveAttribute('data-focused', 'true')
+    expect(winScope.getByRole('button', { name: '向下还原' })).toBeInTheDocument()
+
+    // Subsequent valid push event updates unfocused dimming and restore/maximize glyph.
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'secondary-popout-window-state', data: { maximized: false, fullscreen: false, focused: false, titleTag: '测试 · 统一标题栏' } })
+      }
+    })
+    expect(winPopout.document.querySelector('.popout-titlebar')).toHaveAttribute('data-focused', 'false')
+    expect(winScope.getByRole('button', { name: '最大化' })).toBeInTheDocument()
+
+    // Valid `null` hides desktop caption buttons without unconditionally docking back or closing the window.
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'secondary-popout-window-state', data: null })
+      }
+    })
+    expect(winScope.queryByRole('button', { name: '最小化' })).toBeNull()
+    expect(container.querySelector('.pip')).toBeNull()
+    expect(winPopout.close).not.toHaveBeenCalled()
+
+    unmount()
+    openSpy.mockRestore()
+
+    // 2. macOS: reserves traffic-light space (`data-platform="mac"`) and never draws Windows caption buttons.
+    stubDesktopBridge('darwin')
+    const macPopout = createFakePopoutWindow()
+    vi.spyOn(window, 'open').mockReturnValue(macPopout.window)
+    const macRender = await mountDualSources()
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+    const macScope = within(macPopout.document.body)
+    await waitFor(() => expect(macPopout.document.querySelector('.popout-titlebar')).toHaveAttribute('data-platform', 'mac'))
+    expect(macScope.queryByRole('button', { name: '最小化' })).toBeNull()
+    expect(macScope.queryByRole('button', { name: '最大化' })).toBeNull()
+    expect(macScope.queryByRole('button', { name: '关闭' })).toBeNull()
+    expect(macScope.getByRole('button', { name: '收回主窗口' })).toBeInTheDocument()
+    macRender.unmount()
+  })
+
+  it('handles HTML-only, native-only, and combined fullscreen exits identically via exit button, double-click, and KeyF', async () => {
+    const featureListeners = new Set<(event: FeatureEvent) => void>()
+    const callOrder: string[] = []
+    let popoutState: WindowState = { maximized: false, fullscreen: false, focused: true }
+
+    vi.stubGlobal('streamSyncer', {
+      platform: 'win32',
+      invoke: vi.fn(async (method: string, args: unknown) => {
+        if (method === 'getSecondaryPopoutWindowState') return { ok: true, value: popoutState }
+        if (method === 'controlSecondaryPopoutWindow') {
+          const action = (args as { action?: string })?.action
+          callOrder.push(`ipc:${action}`)
+          if (action === 'exit-fullscreen') {
+            popoutState = { ...popoutState, fullscreen: false }
+          }
+          return { ok: true, value: popoutState }
+        }
+        if (method === 'getToolsStatus') return { ok: true, value: { tools: [], fixturesAvailable: false } }
+        if (method === 'getEmbeddedLogin') return { ok: true, value: null }
+        if (method === 'loginStatus') return { ok: true, value: { douyu: { loggedIn: false }, youtube: { loggedIn: false }, bilibili: { loggedIn: false }, huya: { loggedIn: false } } }
+        if (method === 'getStreamSessions') return { ok: true, value: { maxExtraStreams: 4, sessions: [] } }
+        if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null, audioOwner: 'main', recoveryRevision: 0, options: { lowPower: false, recoverStalls: true, width: 480, height: 270 }, sendContext: { room: null, accountId: null, canAttempt: false } } }
+        return { ok: true, value: { presets: [] } }
+      }) as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeFeatures: (listener) => {
+        featureListeners.add(listener)
+        return () => { featureListeners.delete(listener) }
+      },
+      subscribeEmbeddedLogin: () => () => {},
+    } satisfies StreamSyncerBridge)
+
+    const fakePopout = createFakePopoutWindow()
+    vi.spyOn(window, 'open').mockReturnValue(fakePopout.window)
+    const { unmount } = await mountDualSources()
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+    const popoutScope = within(fakePopout.document.body)
+    await popoutScope.findByRole('button', { name: '最小化' })
+
+    const shell = fakePopout.document.querySelector<HTMLElement>('.popout-shell')!
+    let activeFullscreenEl: Element | null = null
+    Object.defineProperty(fakePopout.document, 'fullscreenElement', {
+      configurable: true,
+      get: () => activeFullscreenEl,
+    })
+    const requestFullscreen = vi.fn(async () => {
+      callOrder.push('html:request')
+      activeFullscreenEl = shell
+      fakePopout.document.dispatchEvent(new Event('fullscreenchange'))
+    })
+    const exitFullscreen = vi.fn(async () => {
+      callOrder.push('html:exit')
+      activeFullscreenEl = null
+      fakePopout.document.dispatchEvent(new Event('fullscreenchange'))
+    })
+    shell.requestFullscreen = requestFullscreen
+    fakePopout.document.exitFullscreen = exitFullscreen
+
+    // Case 1: HTML-only fullscreen renders `.popout-fs-bar` inside `.popout-shell` and exits via `exitFullscreen()` only.
+    activeFullscreenEl = shell
+    act(() => { fakePopout.document.dispatchEvent(new Event('fullscreenchange')) })
+    expect(shell).toHaveAttribute('data-fullscreen', 'true')
+    const fsBar = fakePopout.document.querySelector<HTMLElement>('.popout-fs-bar')!
+    expect(fsBar).not.toBeNull()
+    expect(shell.contains(fsBar)).toBe(true)
+    callOrder.length = 0
+    fireEvent.click(within(fsBar).getByRole('button', { name: '退出全屏' }))
+    await waitFor(() => expect(shell).not.toHaveAttribute('data-fullscreen'))
+    expect(callOrder).toEqual(['html:exit'])
+
+    // Case 2: Native-only fullscreen (`windowState.fullscreen === true`, `fullscreenElement === null`)
+    // exits via `exit-fullscreen` IPC and NEVER calls `requestFullscreen()` across button, double-click, and KeyF.
+    const emitNativeFullscreen = (enabled: boolean) => {
+      popoutState = { ...popoutState, fullscreen: enabled }
+      act(() => {
+        for (const listener of featureListeners) {
+          listener({ topic: 'secondary-popout-window-state', data: popoutState })
+        }
+      })
+    }
+    emitNativeFullscreen(true)
+    expect(shell).toHaveAttribute('data-fullscreen', 'true')
+    expect(fakePopout.document.querySelector('.popout-fs-bar')).not.toBeNull()
+    callOrder.length = 0
+    fireEvent.click(within(fakePopout.document.querySelector<HTMLElement>('.popout-fs-bar')!).getByRole('button', { name: '退出全屏' }))
+    await waitFor(() => expect(shell).not.toHaveAttribute('data-fullscreen'))
+    expect(callOrder).toEqual(['ipc:exit-fullscreen'])
+
+    emitNativeFullscreen(true)
+    callOrder.length = 0
+    fireEvent.doubleClick(fakePopout.getCanvas()!)
+    await waitFor(() => expect(shell).not.toHaveAttribute('data-fullscreen'))
+    expect(callOrder).toEqual(['ipc:exit-fullscreen'])
+
+    emitNativeFullscreen(true)
+    callOrder.length = 0
+    act(() => {
+      fakePopout.window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyF', key: 'f', cancelable: true }))
+    })
+    await waitFor(() => expect(shell).not.toHaveAttribute('data-fullscreen'))
+    expect(callOrder).toEqual(['ipc:exit-fullscreen'])
+    expect(requestFullscreen).not.toHaveBeenCalled()
+
+    // Case 3: Combined HTML + Native fullscreen exits HTML first, then invokes `exit-fullscreen` IPC.
+    emitNativeFullscreen(true)
+    activeFullscreenEl = shell
+    act(() => { fakePopout.document.dispatchEvent(new Event('fullscreenchange')) })
+    callOrder.length = 0
+    fireEvent.click(within(fakePopout.document.querySelector<HTMLElement>('.popout-fs-bar')!).getByRole('button', { name: '退出全屏' }))
+    await waitFor(() => expect(shell).not.toHaveAttribute('data-fullscreen'))
+    expect(callOrder).toEqual(['html:exit', 'ipc:exit-fullscreen'])
+
+    unmount()
+  })
+
+  it('prevents a stale async caption-close failure from Popout A from closing a newly opened Popout B and docks at most once per instance', async () => {
+    let resolveCloseA!: (result: { ok: false; code: string; message: string }) => void
+    let resolveCloseB!: (result: { ok: true; value: WindowState }) => void
+    let closeCalls = 0
+    vi.stubGlobal('streamSyncer', {
+      platform: 'win32',
+      invoke: vi.fn((method: string, args: unknown) => {
+        if (method === 'getSecondaryPopoutWindowState') {
+          return Promise.resolve({ ok: true, value: { maximized: false, fullscreen: false, focused: true } })
+        }
+        if (method === 'controlSecondaryPopoutWindow' && (args as { action?: string })?.action === 'close') {
+          closeCalls += 1
+          if (closeCalls === 1) {
+            return new Promise((resolve) => { resolveCloseA = resolve })
+          }
+          return new Promise((resolve) => { resolveCloseB = resolve })
+        }
+        if (method === 'getToolsStatus') return Promise.resolve({ ok: true, value: { tools: [], fixturesAvailable: false } })
+        if (method === 'getEmbeddedLogin') return Promise.resolve({ ok: true, value: null })
+        if (method === 'loginStatus') return Promise.resolve({ ok: true, value: { douyu: { loggedIn: false }, youtube: { loggedIn: false }, bilibili: { loggedIn: false }, huya: { loggedIn: false } } })
+        if (method === 'getStreamSessions') return Promise.resolve({ ok: true, value: { maxExtraStreams: 4, sessions: [] } })
+        if (method === 'getEnhancedPip') return Promise.resolve({ ok: true, value: { phase: 'closed', streamId: null, audioOwner: 'main', recoveryRevision: 0, options: { lowPower: false, recoverStalls: true, width: 480, height: 270 }, sendContext: { room: null, accountId: null, canAttempt: false } } })
+        return Promise.resolve({ ok: true, value: { presets: [] } })
+      }) as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeFeatures: () => () => {},
+      subscribeEmbeddedLogin: () => () => {},
+    } satisfies StreamSyncerBridge)
+
+    const popoutA = createFakePopoutWindow()
+    const popoutB = createFakePopoutWindow()
+    vi.spyOn(window, 'open')
+      .mockReturnValueOnce(popoutA.window)
+      .mockReturnValueOnce(popoutB.window)
+
+    const { container, unmount } = await mountDualSources()
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    // 1. Open Popout A and click caption close (leaving its IPC promise pending).
+    fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+    const scopeA = within(popoutA.document.body)
+    const closeBtnA = await scopeA.findByRole('button', { name: '关闭' })
+    fireEvent.click(closeBtnA)
+    expect(closeCalls).toBe(1)
+
+    // 2. Before Popout A's IPC fails, user docks A back via topbar and immediately opens Popout B.
+    fireEvent.click(screen.getByRole('button', { name: '收回独立小画面' }))
+    expect(popoutA.close).toHaveBeenCalledOnce()
+    await waitFor(() => expect(container.querySelector('.pip')).not.toBeNull())
+
+    fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+    const scopeB = within(popoutB.document.body)
+    const closeBtnB = await scopeB.findByRole('button', { name: '关闭' })
+    expect(container.querySelector('.pip')).toBeNull()
+
+    // 3. Now Popout A's stale caption-close IPC settles with failure: Popout B MUST stay alive and untouched.
+    await act(async () => {
+      resolveCloseA({ ok: false, code: 'not-available', message: 'stale-popout-a' })
+      await Promise.resolve()
+    })
+    expect(popoutB.close).not.toHaveBeenCalled()
+    expect(container.querySelector('.pip')).toBeNull()
+    expect(within(popoutB.document.body).getByText('解说')).toBeInTheDocument()
+
+    // 4. Interleaved caption close + native unload on Popout B closes cleanly without duplicate dock-back errors.
+    fireEvent.click(closeBtnB)
+    expect(closeCalls).toBe(2)
+    act(() => { popoutB.triggerUserClose() })
+    await act(async () => {
+      resolveCloseB({ ok: true, value: { maximized: false, fullscreen: false, focused: true } })
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(container.querySelector('.pip')).not.toBeNull())
+    expect(popoutB.close).not.toHaveBeenCalled()
+
+    unmount()
+  })
+
+  it('invokes onDockBack at most once per popout instance across interleaved caption-close, unload, and closed-poll paths', async () => {
+    vi.useFakeTimers()
+    try {
+      let resolveClose!: (result: { ok: false; code: string; message: string }) => void
+      vi.stubGlobal('streamSyncer', {
+        platform: 'win32',
+        invoke: vi.fn((method: string, args: unknown) => {
+          if (method === 'getSecondaryPopoutWindowState') {
+            return Promise.resolve({ ok: true, value: { maximized: false, fullscreen: false, focused: true } })
+          }
+          if (method === 'controlSecondaryPopoutWindow' && (args as { action?: string })?.action === 'close') {
+            return new Promise((resolve) => { resolveClose = resolve })
+          }
+          return Promise.resolve({ ok: true, value: { presets: [] } })
+        }) as StreamSyncerBridge['invoke'],
+        subscribeDanmaku: () => () => {},
+        subscribeFeatures: () => () => {},
+        subscribeEmbeddedLogin: () => () => {},
+      } satisfies StreamSyncerBridge)
+
+      const fakePopout = createFakePopoutWindow()
+      vi.spyOn(window, 'open').mockReturnValue(fakePopout.window)
+
+      const session = makeSession()
+      const onDockBack = vi.fn()
+      function Harness() {
+        const popout = useSecondaryPopout({
+          role: 'commentary',
+          label: '解说流',
+          empty: false,
+          onSwap: () => {},
+          onDockBack,
+        })
+        return (
+          <>
+            <button type="button" onClick={() => popout.openPopout()}>open-popout</button>
+            {popout.portal}
+          </>
+        )
+      }
+
+      const { unmount } = render(
+        <SessionProvider session={session}>
+          <Harness />
+        </SessionProvider>,
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: 'open-popout' }))
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      const scope = within(fakePopout.document.body)
+      fireEvent.click(scope.getByRole('button', { name: '关闭' }))
+
+      // Interleave native OS close + synchronous external-store re-render before state commit + 500ms closed poll + late failed IPC fallback.
+      act(() => {
+        fakePopout.triggerUserClose()
+        // Trigger a synchronous `useSyncExternalStore` update before React finishes committing `setPopout(null)`
+        // to ensure render never resurrects the invalidated `attachmentId` in `popoutRef`.
+        session.notice('info', 'sync-rerender-during-close')
+        session.flush()
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600)
+        resolveClose({ ok: false, code: 'not-available', message: 'already-closed' })
+        await Promise.resolve()
+      })
+      expect(onDockBack).toHaveBeenCalledTimes(1)
+
+      unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores stale window-control responses arriving after newer null or fullscreen-exit state pushes', async () => {
+    const featureListeners = new Set<(event: FeatureEvent) => void>()
+    let resolveMaximize!: (result: { ok: true; value: WindowState }) => void
+    let resolveExitFs!: (result: { ok: true; value: WindowState }) => void
+    const initialState: WindowState = { maximized: false, fullscreen: false, focused: true }
+
+    vi.stubGlobal('streamSyncer', {
+      platform: 'win32',
+      invoke: vi.fn((method: string, args: unknown) => {
+        if (method === 'getSecondaryPopoutWindowState') return Promise.resolve({ ok: true, value: initialState })
+        if (method === 'controlSecondaryPopoutWindow') {
+          const action = (args as { action?: string })?.action
+          if (action === 'toggle-maximize') {
+            return new Promise((resolve) => { resolveMaximize = resolve })
+          }
+          if (action === 'exit-fullscreen') {
+            return new Promise((resolve) => { resolveExitFs = resolve })
+          }
+        }
+        if (method === 'getToolsStatus') return Promise.resolve({ ok: true, value: { tools: [], fixturesAvailable: false } })
+        if (method === 'getEmbeddedLogin') return Promise.resolve({ ok: true, value: null })
+        if (method === 'loginStatus') return Promise.resolve({ ok: true, value: { douyu: { loggedIn: false }, youtube: { loggedIn: false }, bilibili: { loggedIn: false }, huya: { loggedIn: false } } })
+        if (method === 'getStreamSessions') return Promise.resolve({ ok: true, value: { maxExtraStreams: 4, sessions: [] } })
+        if (method === 'getEnhancedPip') return Promise.resolve({ ok: true, value: { phase: 'closed', streamId: null, audioOwner: 'main', recoveryRevision: 0, options: { lowPower: false, recoverStalls: true, width: 480, height: 270 }, sendContext: { room: null, accountId: null, canAttempt: false } } })
+        return Promise.resolve({ ok: true, value: { presets: [] } })
+      }) as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeFeatures: (listener) => {
+        featureListeners.add(listener)
+        return () => { featureListeners.delete(listener) }
+      },
+      subscribeEmbeddedLogin: () => () => {},
+    } satisfies StreamSyncerBridge)
+
+    const fakePopout = createFakePopoutWindow()
+    vi.spyOn(window, 'open').mockReturnValue(fakePopout.window)
+    const { unmount } = await mountDualSources()
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+    const scope = within(fakePopout.document.body)
+    const shell = fakePopout.document.querySelector<HTMLElement>('.popout-shell')!
+
+    // 1. Start native fullscreen, request exit-fullscreen (deferred), then receive newer `fullscreen: false` push:
+    //    late response returning stale `fullscreen: true` MUST NOT flip the UI back into fullscreen.
+    await scope.findByRole('button', { name: '最大化' })
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'secondary-popout-window-state', data: { maximized: false, fullscreen: true, focused: true } })
+      }
+    })
+    expect(shell).toHaveAttribute('data-fullscreen', 'true')
+    fireEvent.click(within(fakePopout.document.querySelector<HTMLElement>('.popout-fs-bar')!).getByRole('button', { name: '退出全屏' }))
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'secondary-popout-window-state', data: { maximized: false, fullscreen: false, focused: true } })
+      }
+    })
+    expect(shell).not.toHaveAttribute('data-fullscreen')
+    await act(async () => {
+      resolveExitFs({ ok: true, value: { maximized: false, fullscreen: true, focused: true } })
+      await Promise.resolve()
+    })
+    expect(shell).not.toHaveAttribute('data-fullscreen')
+
+    // 2. Start toggle-maximize (deferred), then receive closing `null` push:
+    //    late maximize response MUST NOT re-enable caption buttons on a closing window.
+    fireEvent.click(scope.getByRole('button', { name: '最大化' }))
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'secondary-popout-window-state', data: null })
+      }
+    })
+    expect(scope.queryByRole('button', { name: '最小化' })).toBeNull()
+    await act(async () => {
+      resolveMaximize({ ok: true, value: { maximized: true, fullscreen: false, focused: true } })
+      await Promise.resolve()
+    })
+    expect(scope.queryByRole('button', { name: '最小化' })).toBeNull()
+    expect(scope.queryByRole('button', { name: '向下还原' })).toBeNull()
+
+    unmount()
+  })
+
+  it('auto-hides the fullscreen control bar when the cursor rests on the canvas and keeps it visible in the top reveal zone', async () => {
+    vi.useFakeTimers()
+    try {
+      const featureListeners = new Set<(event: FeatureEvent) => void>()
+      vi.stubGlobal('streamSyncer', {
+        platform: 'win32',
+        invoke: vi.fn(async (method: string) => {
+          if (method === 'getSecondaryPopoutWindowState') {
+            return { ok: true, value: { maximized: false, fullscreen: false, focused: true } }
+          }
+          if (method === 'getToolsStatus') return { ok: true, value: { tools: [], fixturesAvailable: false } }
+          if (method === 'getEmbeddedLogin') return { ok: true, value: null }
+          if (method === 'loginStatus') return { ok: true, value: { douyu: { loggedIn: false }, youtube: { loggedIn: false }, bilibili: { loggedIn: false }, huya: { loggedIn: false } } }
+          if (method === 'getStreamSessions') return { ok: true, value: { maxExtraStreams: 4, sessions: [] } }
+          if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null, audioOwner: 'main', recoveryRevision: 0, options: { lowPower: false, recoverStalls: true, width: 480, height: 270 }, sendContext: { room: null, accountId: null, canAttempt: false } } }
+          return { ok: true, value: { presets: [] } }
+        }) as StreamSyncerBridge['invoke'],
+        subscribeDanmaku: () => () => {},
+        subscribeFeatures: (listener) => {
+          featureListeners.add(listener)
+          return () => { featureListeners.delete(listener) }
+        },
+        subscribeEmbeddedLogin: () => () => {},
+      } satisfies StreamSyncerBridge)
+
+      const fakePopout = createFakePopoutWindow()
+      vi.spyOn(window, 'open').mockReturnValue(fakePopout.window)
+      const { unmount } = await mountDualSources()
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+
+      fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+
+      // Injected CSS must NEVER pin `.popout-fs-bar` open via whole-stage `:hover`.
+      const css = fakePopout.document.getElementById('secondary-popout-style')?.textContent ?? ''
+      expect(css).not.toContain('.popout-stage:hover .popout-fs-bar')
+      expect(css).toContain('.popout-fs-bar:focus-within')
+      expect(css).toContain(".popout-stage[data-fs-bar-visible='true'] .popout-fs-bar")
+
+      const stage = fakePopout.document.querySelector<HTMLElement>('.popout-stage')!
+      act(() => {
+        for (const listener of featureListeners) {
+          listener({ topic: 'secondary-popout-window-state', data: { maximized: false, fullscreen: true, focused: true } })
+        }
+      })
+
+      // Entering fullscreen starts with the overlay bar hidden even if the cursor rests on the canvas.
+      expect(stage).not.toHaveAttribute('data-fs-bar-visible')
+
+      // Moving the cursor on the canvas reveals the bar transiently, then auto-hides after 2s of stillness.
+      fireEvent.pointerMove(stage, { clientX: 400, clientY: 300 })
+      expect(stage).toHaveAttribute('data-fs-bar-visible', 'true')
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_100) })
+      expect(stage).not.toHaveAttribute('data-fs-bar-visible')
+
+      // Moving into the top reveal zone keeps the bar visible indefinitely until the pointer moves away.
+      fireEvent.pointerMove(stage, { clientX: 300, clientY: 20 })
+      expect(stage).toHaveAttribute('data-fs-bar-visible', 'true')
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+      expect(stage).toHaveAttribute('data-fs-bar-visible', 'true')
+
+      // Moving back to the middle of the canvas resumes 2s idle auto-hide.
+      fireEvent.pointerMove(stage, { clientX: 300, clientY: 320 })
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_100) })
+      expect(stage).not.toHaveAttribute('data-fs-bar-visible')
+
+      unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

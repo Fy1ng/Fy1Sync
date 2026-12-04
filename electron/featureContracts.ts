@@ -19,7 +19,10 @@ import type { DouyinLotterySnapshot, DouyinLotteryTarget } from '../src/core/dou
 import { WORKSPACE_METHODS, type WorkspaceMethods } from './workspaceContracts'
 import type { ClientToServerMessage } from '../sync-relay/protocol'
 import type { PeerSyncTransportStatus } from './peerSyncService'
+import type { WindowState } from './contracts'
 export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
+
+export type SecondaryPopoutWindowControlAction = 'minimize' | 'toggle-maximize' | 'exit-fullscreen' | 'close'
 
 /** This context is constructed by trusted IPC, never read from renderer arguments. */
 export interface FeatureCallContext { readonly senderId?: number }
@@ -132,6 +135,8 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   peerSyncSend: { args: ClientToServerMessage; result: { sent: boolean; error?: string } }
   peerSyncDisconnect: { args: undefined; result: { disconnected: true } }
   peerSyncStatus: { args: undefined; result: PeerSyncTransportStatus }
+  getSecondaryPopoutWindowState: { args: undefined; result: WindowState | null }
+  controlSecondaryPopoutWindow: { args: { action: SecondaryPopoutWindowControlAction }; result: WindowState }
 }
 
 export type FeatureMethod = keyof FeatureMethods
@@ -156,4 +161,5 @@ export const FEATURE_METHODS = [
   'cancelOnlineUpdate', 'applyOnlineUpdate',
   ...WORKSPACE_METHODS,
   'peerSyncConnect', 'peerSyncSend', 'peerSyncDisconnect', 'peerSyncStatus',
+  'getSecondaryPopoutWindowState', 'controlSecondaryPopoutWindow',
 ] as const satisfies readonly FeatureMethod[]

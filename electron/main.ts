@@ -2,7 +2,7 @@ import { systemProxyMode } from './systemProxy'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
 import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
-import { createPopoutBoundsStore, createSecondaryPopoutController, SECONDARY_POPOUT_PATH, type SecondaryPopoutController } from './secondaryPopout'
+import { createPopoutBoundsStore, createSecondaryPopoutController, parsePopoutWindowControlAction, SECONDARY_POPOUT_PATH, type SecondaryPopoutController } from './secondaryPopout'
 import { MediaGateway } from './mediaGateway'
 import './networkRuntime'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
@@ -88,7 +88,7 @@ import { PLATFORM_LABEL } from '../src/core/mediaSources'
 import type { PlatformId } from '../src/core/types'
 import { teamLogoResponse } from './teamLogoRoute'
 import { parseAppUpdateSource, type AppUpdateSource } from './appUpdateService'
-import { FeatureApi } from '../server/featureApi'
+import { FeatureApi, FeatureApiError } from '../server/featureApi'
 import { parseOnlineUpdateSource } from './onlineUpdateManifest'
 import { cleanupLegacyFrontendUpdates, OnlineUpdateService } from './onlineUpdateService'
 import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
@@ -1296,9 +1296,9 @@ async function start(): Promise<void> {
     const releaseState = subscribeWindowState(created)
     const unregisterIpc = handlers!.registerWindow(winContents, { role })
     let windowClosing = false
-    const popout = isStart
-      ? null
-      : createSecondaryPopoutController(winContents, {
+    let popout: SecondaryPopoutController | null = null
+    if (!isStart) {
+      popout = createSecondaryPopoutController(winContents, {
         hiddenTestWindows,
         icon: join(__dirname, 'icon.png'),
         titleTag: windowTitleTag,
@@ -1316,13 +1316,19 @@ async function start(): Promise<void> {
         getOwnerGeneration: () => windowDocumentGenerations.get(winContents.id) ?? -1,
         onActiveChange: () => syncPlayerBackgroundThrottling(),
         onWindowActivity: refreshRuntime,
+        onWindowStateChange: state => {
+          if (activeSecondaryPopout === popout) {
+            features.publish({ topic: 'secondary-popout-window-state', data: state })
+          }
+        },
       })
+    }
     if (popout) {
       activeSecondaryPopout = popout
       secondaryPopouts.add(popout)
       winContents.on('did-create-window', (childWindow, details) => {
-        if (popout.isPopoutOpenDetails(details)) popout.attachCreatedWindow(childWindow, details)
-        else popout.rejectUnexpectedWindow(childWindow)
+        if (popout!.isPopoutOpenDetails(details)) popout!.attachCreatedWindow(childWindow, details)
+        else popout!.rejectUnexpectedWindow(childWindow)
       })
     }
     installExternalNavigation(winContents, url => shell.openExternal(url), undefined, undefined, popout?.windowOpenHandler)
@@ -1477,6 +1483,40 @@ async function start(): Promise<void> {
     },
   })
   features.register(createWorkspaceHandlers(workspace))
+  const requireAuthorizedPopoutController = (senderId: number | undefined): SecondaryPopoutController | null => {
+    const scope = senderContext.getStore()
+    if (
+      !scope
+      || senderId === undefined
+      || scope.senderId !== senderId
+      || !workspace.isPlayerSender(senderId)
+    ) {
+      throw new FeatureApiError('forbidden')
+    }
+    const owner = resolveOwnerWindow(scope)
+    if (!owner || owner !== playerWindow) {
+      throw new FeatureApiError('forbidden')
+    }
+    return activeSecondaryPopout
+  }
+  features.register({
+    getSecondaryPopoutWindowState: (args, context) => {
+      const controller = requireAuthorizedPopoutController(context.senderId)
+      if (args !== undefined) throw new FeatureApiError('invalid-arguments')
+      return controller?.getWindowState() ?? null
+    },
+    controlSecondaryPopoutWindow: (args, context) => {
+      const controller = requireAuthorizedPopoutController(context.senderId)
+      const action = parsePopoutWindowControlAction(args)
+      if (!action) throw new FeatureApiError('invalid-arguments')
+      if (!controller) throw new FeatureApiError('not-available')
+      const result = controller.invokeWindowControl(action)
+      if (!result.ok) {
+        throw new FeatureApiError(result.code === 'invalid-arguments' ? 'invalid-arguments' : 'not-available')
+      }
+      return result.value
+    },
+  })
   activePrimaryWindow = () => {
     const active = workspace.activePrimaryWindow()
     return active ? primaryWindowById(active.id) : null

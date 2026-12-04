@@ -63,14 +63,24 @@ test.describe('独立副画面弹窗', () => {
       expect(popoutState).toMatchObject({ visible: false, focused: false, focusable: false })
     }
 
-    // 2. Real layout & canvas rendering: #root must not push #secondary-popout-root off-screen.
+    // 2. Real layout, unified custom title bar & canvas rendering:
+    //    #root must not push #secondary-popout-root off-screen, and windowed mode renders one custom titlebar (no stacked floating bar).
     await expect(popout.locator('#secondary-popout-root')).toBeVisible()
+    await expect(popout.locator('.popout-titlebar')).toBeVisible()
+    await expect(popout.locator('.popout-fs-bar')).toHaveCount(0)
     await expect(popout.locator('.popout-role')).toHaveText('解说')
+    if (process.platform !== 'darwin') {
+      await expect(popout.getByRole('button', { name: '最小化', exact: true })).toBeVisible()
+      await expect(popout.getByRole('button', { name: '最大化', exact: true })).toBeVisible()
+      await expect(popout.getByRole('button', { name: '关闭', exact: true })).toBeVisible()
+    }
     const sampleCanvas = () => popout.evaluate(() => {
       const root = document.getElementById('secondary-popout-root')
+      const titlebar = document.querySelector<HTMLElement>('.popout-titlebar')
       const canvas = document.querySelector<HTMLCanvasElement>('.popout-canvas')
-      if (!root || !canvas) return null
+      if (!root || !titlebar || !canvas) return null
       const rootRect = root.getBoundingClientRect()
+      const titlebarRect = titlebar.getBoundingClientRect()
       const canvasRect = canvas.getBoundingClientRect()
       const ctx = canvas.getContext('2d')
       let nonBlack = false
@@ -88,15 +98,19 @@ test.describe('独立副画面弹窗', () => {
       return {
         rootTop: Math.round(rootRect.top),
         rootHeight: Math.round(rootRect.height),
+        titlebarHeight: Math.round(titlebarRect.height),
+        canvasTop: Math.round(canvasRect.top),
         canvasWidth: canvas.width,
         canvasHeight: canvas.height,
-        canvasVisible: canvasRect.width > 0 && canvasRect.height > 0 && canvasRect.top >= 0,
+        canvasVisible: canvasRect.width > 0 && canvasRect.height > 0 && canvasRect.top >= 32,
         nonBlack,
         hash,
       }
     })
     await expect.poll(sampleCanvas, { timeout: 15_000 }).toMatchObject({
       rootTop: 0,
+      titlebarHeight: 32,
+      canvasTop: 32,
       canvasVisible: true,
       nonBlack: true,
     })
@@ -121,8 +135,7 @@ test.describe('独立副画面弹窗', () => {
     const firstFrame = await sampleCanvas()
     await expect.poll(async () => (await sampleCanvas())?.hash, { timeout: 10_000 }).not.toBe(firstFrame?.hash)
 
-    // 3. Swap roles inside the popout: main switches to commentary, popout mirrors official, audio stays untouched.
-    await popout.locator('.popout-stage').hover()
+    // 3. Swap roles directly from the custom title bar (no hover needed): main switches to commentary, popout mirrors official, audio stays untouched.
     await popout.getByRole('button', { name: '将解说切换为主画面', exact: true }).click()
     await expect(page.locator('.theater-main')).toHaveAttribute('data-role', 'commentary')
     await expect(popout.locator('.popout-role')).toHaveText('画面')

@@ -10,6 +10,7 @@ import {
   createSecondaryPopoutController,
   formatSecondaryPopoutTitle,
   isSecondaryPopoutDocument,
+  parsePopoutWindowControlAction,
   SECONDARY_POPOUT_FRAME,
   SECONDARY_POPOUT_URL,
   type DisplayInfo,
@@ -17,6 +18,7 @@ import {
   type ScreenLike,
   type SecondaryPopoutController,
 } from './secondaryPopout'
+import type { WindowState } from './contracts'
 
 function ownerFixture(
   url = 'app://app/',
@@ -83,7 +85,10 @@ function childWindowFixture(
   }) as unknown as WebContents
   const setBounds = vi.fn((next: DisplayRect) => { bounds = { ...next } })
   const setTitle = vi.fn((next: string) => { title = next })
+  const minimize = vi.fn(() => { minimized = true })
+  const maximize = vi.fn(() => { maximized = true })
   const unmaximize = vi.fn(() => { maximized = false })
+  const setFullScreen = vi.fn((next: boolean) => { fullscreen = next })
   const emitClosed = () => {
     winDestroyed = true
     winEvents.emit('closed')
@@ -121,7 +126,10 @@ function childWindowFixture(
     setBounds,
     setTitle,
     getTitle: () => title,
+    minimize,
+    maximize,
     unmaximize,
+    setFullScreen,
     destroy,
     close,
   }) as unknown as BrowserWindow
@@ -133,7 +141,10 @@ function childWindowFixture(
     setBounds,
     setTitle,
     getTitle: () => title,
+    minimize,
+    maximize,
     unmaximize,
+    setFullScreen,
     destroy,
     close,
     emitClosed,
@@ -781,5 +792,221 @@ describe('secondary preview popout window boundary', () => {
     expect(child.winEvents.listenerCount('focus')).toBe(0)
     expect(child.winEvents.listenerCount('blur')).toBe(0)
     expect(child.winEvents.listenerCount('page-title-updated')).toBe(0)
+  })
+
+  it('applies unified mainWindowChrome per platform and strips caller chrome/preload overrides', () => {
+    const cases: Array<{ platform: NodeJS.Platform; expected: Record<string, unknown>; absent?: string[] }> = [
+      { platform: 'win32', expected: { titleBarStyle: 'hidden', frame: true, thickFrame: true }, absent: ['trafficLightPosition', 'titleBarOverlay'] },
+      { platform: 'darwin', expected: { titleBarStyle: 'hidden', frame: true, trafficLightPosition: { x: 12, y: 9 } }, absent: ['thickFrame', 'titleBarOverlay'] },
+      { platform: 'linux', expected: { titleBarStyle: 'hidden', frame: true }, absent: ['thickFrame', 'trafficLightPosition', 'titleBarOverlay'] },
+    ]
+    for (const item of cases) {
+      const owner = ownerFixture('app://app/player')
+      const controller = createSecondaryPopoutController(owner.contents, {
+        hiddenTestWindows: false,
+        platform: item.platform,
+        overrideBrowserWindowOptions: {
+          frame: false,
+          titleBarStyle: 'default',
+          thickFrame: false,
+          trafficLightPosition: { x: 99, y: 99 },
+          titleBarOverlay: true,
+          webPreferences: { preload: '/evil.cjs', nodeIntegration: true },
+        },
+      })
+      const resp = controller.windowOpenHandler({
+        url: SECONDARY_POPOUT_URL,
+        frameName: SECONDARY_POPOUT_FRAME,
+      } as HandlerDetails) as {
+        action: string
+        outlivesOpener?: boolean
+        overrideBrowserWindowOptions?: Record<string, unknown> & { webPreferences?: Record<string, unknown> }
+      }
+      expect(resp.action).toBe('allow')
+      expect(resp.outlivesOpener).toBe(false)
+      expect(resp.overrideBrowserWindowOptions).toMatchObject({
+        ...item.expected,
+        autoHideMenuBar: true,
+        backgroundColor: '#0d0d0f',
+      })
+      for (const key of item.absent ?? []) {
+        expect(resp.overrideBrowserWindowOptions).not.toHaveProperty(key)
+      }
+      expect(resp.overrideBrowserWindowOptions?.webPreferences).not.toHaveProperty('preload')
+      expect(resp.overrideBrowserWindowOptions?.webPreferences).toMatchObject({
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        offscreen: false,
+      })
+      controller.dispose()
+    }
+  })
+
+  it('strictly validates popout window control action payloads without invoking getters or accepting proxies/extra fields', () => {
+    expect(parsePopoutWindowControlAction({ action: 'minimize' })).toBe('minimize')
+    expect(parsePopoutWindowControlAction({ action: 'toggle-maximize' })).toBe('toggle-maximize')
+    expect(parsePopoutWindowControlAction({ action: 'exit-fullscreen' })).toBe('exit-fullscreen')
+    expect(parsePopoutWindowControlAction({ action: 'close' })).toBe('close')
+    const nullProto = Object.assign(Object.create(null), { action: 'close' })
+    expect(parsePopoutWindowControlAction(nullProto)).toBe('close')
+
+    let getterRan = false
+    const withGetter = Object.defineProperty({}, 'action', {
+      enumerable: true,
+      get() {
+        getterRan = true
+        return 'close'
+      },
+    })
+    class CustomPayload { action = 'close' }
+    const sym = Symbol('extra')
+    const invalidInputs: unknown[] = [
+      undefined,
+      null,
+      'close',
+      123,
+      [],
+      ['close'],
+      {},
+      { action: 'destroy' },
+      { action: 'enter-fullscreen' },
+      { action: 'close', windowId: 1 },
+      { action: 'close', [sym]: true },
+      Object.create({ action: 'close' }),
+      new CustomPayload(),
+      new Proxy({ action: 'close' }, {}),
+      withGetter,
+    ]
+    for (const payload of invalidInputs) {
+      expect(parsePopoutWindowControlAction(payload)).toBeNull()
+    }
+    expect(getterRan).toBe(false)
+  })
+
+  it('handles minimize, toggle-maximize, exit-fullscreen, hung-close security retention, deduplicated state pushes, and never leaks stale null onto a newer popout', () => {
+    vi.useFakeTimers()
+    try {
+      const owner = ownerFixture('app://app/player')
+      const stateEvents: Array<WindowState | null> = []
+      const controller = createSecondaryPopoutController(owner.contents, {
+        hiddenTestWindows: false,
+        titleTag: '测试 · 自绘标题栏',
+        closeTimeoutMs: 1_500,
+        onWindowStateChange: (state) => stateEvents.push(state),
+      })
+
+      // Before any popout exists, queries return null and controls return not-available.
+      expect(controller.getWindowState()).toBeNull()
+      expect(controller.invokeWindowControl('minimize')).toMatchObject({ ok: false, code: 'not-available' })
+
+      const first = childWindowFixture({ x: 100, y: 100, width: 640, height: 360 }, { hangOnClose: true })
+      first.setState({ focused: true })
+      openAndAttach(controller, first)
+      expect(stateEvents).toEqual([
+        { maximized: false, fullscreen: false, focused: true, titleTag: '测试 · 自绘标题栏' },
+      ])
+      expect(controller.getWindowState()).toEqual({
+        maximized: false,
+        fullscreen: false,
+        focused: true,
+        titleTag: '测试 · 自绘标题栏',
+      })
+
+      // Repeated unchanged state events are deduplicated.
+      first.winEvents.emit('focus')
+      expect(stateEvents).toHaveLength(1)
+
+      // Minimize, toggle-maximize (maximize & unmaximize), and exit-fullscreen update and emit state.
+      expect(controller.invokeWindowControl('minimize')).toEqual({
+        ok: true,
+        value: { maximized: false, fullscreen: false, focused: true, titleTag: '测试 · 自绘标题栏' },
+      })
+      expect(first.minimize).toHaveBeenCalledOnce()
+
+      expect(controller.invokeWindowControl('toggle-maximize')).toEqual({
+        ok: true,
+        value: { maximized: true, fullscreen: false, focused: true, titleTag: '测试 · 自绘标题栏' },
+      })
+      expect(first.maximize).toHaveBeenCalledOnce()
+      expect(stateEvents.at(-1)).toMatchObject({ maximized: true })
+
+      expect(controller.invokeWindowControl('toggle-maximize')).toEqual({
+        ok: true,
+        value: { maximized: false, fullscreen: false, focused: true, titleTag: '测试 · 自绘标题栏' },
+      })
+      expect(first.unmaximize).toHaveBeenCalledOnce()
+      expect(stateEvents.at(-1)).toMatchObject({ maximized: false })
+
+      // Native fullscreen entry via window event and exit via `exit-fullscreen`.
+      first.setState({ fullscreen: true })
+      first.winEvents.emit('enter-full-screen')
+      expect(stateEvents.at(-1)).toMatchObject({ fullscreen: true })
+
+      expect(controller.invokeWindowControl('exit-fullscreen')).toEqual({
+        ok: true,
+        value: { maximized: false, fullscreen: false, focused: true, titleTag: '测试 · 自绘标题栏' },
+      })
+      expect(first.setFullScreen).toHaveBeenCalledExactlyOnceWith(false)
+      expect(stateEvents.at(-1)).toMatchObject({ fullscreen: false })
+
+      // Calling exit-fullscreen when already not fullscreen is a safe no-op.
+      first.setFullScreen.mockClear()
+      expect(controller.invokeWindowControl('exit-fullscreen')).toMatchObject({ ok: true, value: { fullscreen: false } })
+      expect(first.setFullScreen).not.toHaveBeenCalled()
+
+      // Closing via `invokeWindowControl('close')` routes through `beginClosingWindow`:
+      // emits `null`, detaches all 8 state listeners, preserves lifetime security guards while hung,
+      // and rejects further control calls immediately.
+      const closeRes = controller.invokeWindowControl('close')
+      expect(closeRes).toEqual({
+        ok: true,
+        value: { maximized: false, fullscreen: false, focused: true, titleTag: '测试 · 自绘标题栏' },
+      })
+      expect(first.close).toHaveBeenCalledOnce()
+      expect(controller.currentWindow()).toBeNull()
+      expect(controller.getWindowState()).toBeNull()
+      expect(stateEvents.at(-1)).toBeNull()
+      expect(controller.invokeWindowControl('minimize')).toMatchObject({ ok: false, code: 'not-available' })
+      for (const evt of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'enter-html-full-screen', 'leave-html-full-screen', 'focus', 'blur']) {
+        expect(first.winEvents.listenerCount(evt)).toBe(0)
+      }
+      // Hung closing window still blocks all navigation until actual destruction.
+      const blockedHungNav = { preventDefault: vi.fn() }
+      first.wcEvents.emit('will-navigate', blockedHungNav, SECONDARY_POPOUT_URL)
+      expect(blockedHungNav.preventDefault).toHaveBeenCalledOnce()
+
+      // Open replacement popout B while popout A is still hung in closing state.
+      const second = childWindowFixture()
+      second.setState({ focused: true })
+      openAndAttach(controller, second)
+      expect(stateEvents.at(-1)).toEqual({
+        maximized: false,
+        fullscreen: false,
+        focused: true,
+        titleTag: '测试 · 自绘标题栏',
+      })
+      const countBeforeFirstDestruction = stateEvents.length
+
+      // When popout A's force-destroy timer fires and emits `closed`, it MUST NOT emit stale `null` over popout B.
+      vi.advanceTimersByTime(1_500)
+      expect(first.destroy).toHaveBeenCalledOnce()
+      expect(stateEvents).toHaveLength(countBeforeFirstDestruction)
+      expect(controller.currentWindow()).toBe(second.win)
+      expect(controller.getWindowState()).toEqual({
+        maximized: false,
+        fullscreen: false,
+        focused: true,
+        titleTag: '测试 · 自绘标题栏',
+      })
+
+      controller.dispose()
+      expect(stateEvents.at(-1)).toBeNull()
+      for (const evt of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'enter-html-full-screen', 'leave-html-full-screen', 'focus', 'blur']) {
+        expect(second.winEvents.listenerCount(evt)).toBe(0)
+      }
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
