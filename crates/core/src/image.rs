@@ -86,14 +86,58 @@ pub fn normalize_roi(r: &RoiRect) -> RoiRect {
         h: clamp01(r.h.abs()).min(1.0 - y),
     }
 }
+pub const MAX_IMAGE_PIXELS: usize = 16_777_216;
+pub const MAX_PROJECTION_WIDTH: usize = 65_536;
+
+pub fn validate_dimensions(width: usize, height: usize) -> Result<usize, String> {
+    if width > MAX_IMAGE_PIXELS || height > MAX_IMAGE_PIXELS {
+        return Err(format!("image dimensions {width}x{height} exceed limit"));
+    }
+    width
+        .checked_mul(height)
+        .filter(|&pixels| pixels <= MAX_IMAGE_PIXELS)
+        .ok_or_else(|| format!("image dimensions {width}x{height} overflow or exceed limit"))
+}
+
+pub fn validate_image(image: &Image) -> Result<usize, String> {
+    let pixels = validate_dimensions(image.width, image.height)?;
+    if image.data.len() != pixels {
+        return Err(format!(
+            "image data length {} does not match {}x{}",
+            image.data.len(),
+            image.width,
+            image.height
+        ));
+    }
+    Ok(pixels)
+}
+
+pub fn validate_rgba(rgba: &[u8], width: usize, height: usize) -> Result<usize, String> {
+    let pixels = validate_dimensions(width, height)?;
+    let required = pixels
+        .checked_mul(4)
+        .ok_or_else(|| format!("RGBA byte size overflow for {width}x{height}"))?;
+    if rgba.len() < required {
+        return Err(format!(
+            "RGBA data length {} is shorter than required {required}",
+            rgba.len()
+        ));
+    }
+    Ok(pixels)
+}
+
 pub fn to_grayscale(rgba: &[u8], w: usize, h: usize) -> Image {
-    let data = (0..w * h)
+    let Ok(pixels) = validate_rgba(rgba, w, h) else {
+        return Image {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+    };
+    let data = (0..pixels)
         .map(|i| {
             let j = i * 4;
-            ((rgba.get(j).copied().unwrap_or(0) as u32 * 77
-                + rgba.get(j + 1).copied().unwrap_or(0) as u32 * 150
-                + rgba.get(j + 2).copied().unwrap_or(0) as u32 * 29)
-                >> 8) as u8
+            ((rgba[j] as u32 * 77 + rgba[j + 1] as u32 * 150 + rgba[j + 2] as u32 * 29) >> 8) as u8
         })
         .collect();
     Image {
@@ -102,7 +146,59 @@ pub fn to_grayscale(rgba: &[u8], w: usize, h: usize) -> Image {
         height: h,
     }
 }
+
+/// Convert only the pixels inside `r` from packed RGBA to BT.601 grayscale.
+pub fn to_grayscale_roi(rgba: &[u8], w: usize, h: usize, r: &Rect) -> Image {
+    if validate_rgba(rgba, w, h).is_err()
+        || w == 0
+        || h == 0
+        || ![r.x, r.y, r.width, r.height].into_iter().all(f64::is_finite)
+    {
+        return Image {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+    }
+    let x0_f = r.x.floor().max(0.0);
+    let y0_f = r.y.floor().max(0.0);
+    if x0_f >= w as f64 || y0_f >= h as f64 {
+        return Image {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+    }
+    let x0 = x0_f as usize;
+    let y0 = y0_f as usize;
+    let width = (r.width.floor().max(1.0) as usize).min(w - x0);
+    let height = (r.height.floor().max(1.0) as usize).min(h - y0);
+    let mut data = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let row_start = (y0 + y) * w + x0;
+        for x in 0..width {
+            let j = (row_start + x) * 4;
+            data.push(
+                ((rgba[j] as u32 * 77 + rgba[j + 1] as u32 * 150 + rgba[j + 2] as u32 * 29) >> 8)
+                    as u8,
+            );
+        }
+    }
+    Image {
+        data,
+        width,
+        height,
+    }
+}
+
 pub fn binarize(image: &Image, s: &PreprocessSettings) -> Image {
+    if validate_image(image).is_err() {
+        return Image {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+    }
     Image {
         data: image
             .data
@@ -132,10 +228,14 @@ pub fn ink_ratio(image: &Image) -> f64 {
     }
 }
 pub fn bounding_box(image: &Image) -> Option<Rect> {
+    if validate_image(image).is_err() || image.width == 0 || image.height == 0 {
+        return None;
+    }
     let (mut minx, mut miny, mut maxx, mut maxy) = (image.width, image.height, None, None);
     for y in 0..image.height {
+        let row = y * image.width;
         for x in 0..image.width {
-            if image.data.get(y * image.width + x).copied().unwrap_or(0) != 0 {
+            if image.data[row + x] != 0 {
                 minx = minx.min(x);
                 miny = miny.min(y);
                 maxx = Some(maxx.unwrap_or(0).max(x));
@@ -151,21 +251,35 @@ pub fn bounding_box(image: &Image) -> Option<Rect> {
     })
 }
 pub fn crop_binary(image: &Image, r: &Rect) -> Image {
-    let x0 = r.x.floor().max(0.0) as usize;
-    let y0 = r.y.floor().max(0.0) as usize;
-    let width = r.width.floor().min(image.width as f64 - x0 as f64).max(1.0) as usize;
-    let height = r
-        .height
-        .floor()
-        .min(image.height as f64 - y0 as f64)
-        .max(1.0) as usize;
+    if validate_image(image).is_err()
+        || image.width == 0
+        || image.height == 0
+        || ![r.x, r.y, r.width, r.height].into_iter().all(f64::is_finite)
+    {
+        return Image {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+    }
+    let x0_f = r.x.floor().max(0.0);
+    let y0_f = r.y.floor().max(0.0);
+    if x0_f >= image.width as f64 || y0_f >= image.height as f64 {
+        return Image {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+    }
+    let x0 = x0_f as usize;
+    let y0 = y0_f as usize;
+    let width = (r.width.floor().max(1.0) as usize).min(image.width - x0);
+    let height = (r.height.floor().max(1.0) as usize).min(image.height - y0);
     let mut data = vec![0; width * height];
     for y in 0..height {
         let start = (y0 + y) * image.width + x0;
-        let end = (start + width).min(image.data.len());
-        if start < end {
-            data[y * width..y * width + end - start].copy_from_slice(&image.data[start..end]);
-        }
+        let end = start + width;
+        data[y * width..(y + 1) * width].copy_from_slice(&image.data[start..end]);
     }
     Image {
         data,
@@ -179,6 +293,9 @@ pub fn normalize_glyph_coverage(glyph: &Image) -> Vec<u8> {
         return out;
     };
     let tight = crop_binary(glyph, &box_);
+    if tight.width == 0 || tight.height == 0 {
+        return out;
+    }
     let scale = 48.0 / tight.height as f64;
     let tw = js_round(tight.width as f64 * scale).clamp(1.0, 32.0) as usize;
     let ox = (32 - tw) / 2;
@@ -227,10 +344,18 @@ pub fn normalize_glyph(g: &Image) -> Vec<u8> {
     threshold_coverage(&normalize_glyph_coverage(g))
 }
 pub fn column_projection(image: &Image) -> Vec<usize> {
+    if validate_image(image).is_err()
+        || image.width == 0
+        || image.height == 0
+        || image.width > MAX_PROJECTION_WIDTH
+    {
+        return Vec::new();
+    }
     let mut p = vec![0; image.width];
     for y in 0..image.height {
+        let row = y * image.width;
         for (x, col) in p.iter_mut().enumerate() {
-            if image.data.get(y * image.width + x).copied().unwrap_or(0) != 0 {
+            if image.data[row + x] != 0 {
                 *col += 1;
             }
         }
@@ -238,12 +363,26 @@ pub fn column_projection(image: &Image) -> Vec<usize> {
     p
 }
 pub fn segment_glyphs(image: &Image, opt: &serde_json::Value) -> SegmentResult {
+    segment_glyphs_inner(image, opt, None).unwrap_or_else(|result| result)
+}
+pub fn segment_glyphs_bounded(
+    image: &Image,
+    opt: &serde_json::Value,
+    max_runs: usize,
+) -> Result<SegmentResult, SegmentResult> {
+    segment_glyphs_inner(image, opt, Some(max_runs))
+}
+fn segment_glyphs_inner(
+    image: &Image,
+    opt: &serde_json::Value,
+    max_runs: Option<usize>,
+) -> Result<SegmentResult, SegmentResult> {
     let mc = crate::field_number(opt, "minColumnInk", 1.0);
     let mw = crate::field_number(opt, "minGlyphWidth", 2.0);
     let mg = crate::field_number(opt, "minGapWidth", 1.0);
     let mi = crate::field_number(opt, "minInkRatio", 0.08);
     let projection = column_projection(image);
-    let ct = mc.max(1.0);
+    let ct = crate::js_max(1.0, mc);
     let mut runs = Vec::new();
     let (mut start, mut gap) = (-1isize, 0usize);
     for (x, &n) in projection.iter().enumerate() {
@@ -252,6 +391,13 @@ pub fn segment_glyphs(image: &Image, opt: &serde_json::Value) -> SegmentResult {
                 start = x as isize;
             } else if gap > 0 && gap as f64 >= mg {
                 runs.push((start as usize, x - gap - 1));
+                if max_runs.is_some_and(|limit| runs.len() > limit) {
+                    return Err(SegmentResult {
+                        boxes: Vec::new(),
+                        projection,
+                        column_threshold: ct,
+                    });
+                }
                 start = x as isize;
             }
             gap = 0;
@@ -263,6 +409,13 @@ pub fn segment_glyphs(image: &Image, opt: &serde_json::Value) -> SegmentResult {
         let end = projection.len() as isize - 1 - if gap as f64 >= mg { gap as isize } else { 0 };
         if end >= start {
             runs.push((start as usize, end as usize));
+            if max_runs.is_some_and(|limit| runs.len() > limit) {
+                return Err(SegmentResult {
+                    boxes: Vec::new(),
+                    projection,
+                    column_threshold: ct,
+                });
+            }
         }
     }
     let mut candidates = Vec::new();
@@ -296,11 +449,11 @@ pub fn segment_glyphs(image: &Image, opt: &serde_json::Value) -> SegmentResult {
         .into_iter()
         .filter(|b| max == 0.0 || b.ink >= max * mi)
         .collect();
-    SegmentResult {
+    Ok(SegmentResult {
         boxes,
         projection,
         column_threshold: ct,
-    }
+    })
 }
 pub fn merge_glyph_boxes(boxes: &[GlyphBox], from: isize, to: isize) -> Vec<GlyphBox> {
     let low = from.min(to).max(0) as usize;
@@ -488,5 +641,125 @@ mod tests {
             1.0
         );
         assert_eq!(exclude_glyph_box(&b, 1).len(), 1);
+    }
+
+    #[test]
+    fn rejects_overflow_mismatched_buffers_zero_axes_and_out_of_bounds_crops() {
+        let overflow = to_grayscale(&[], 65_536, 65_536);
+        assert_eq!((overflow.width, overflow.height, overflow.data.len()), (0, 0, 0));
+        let max_overflow = to_grayscale(&[], usize::MAX, 2);
+        assert_eq!((max_overflow.width, max_overflow.height, max_overflow.data.len()), (0, 0, 0));
+        assert!(validate_dimensions(MAX_IMAGE_PIXELS + 1, 0).is_err());
+        assert!(validate_dimensions(0, MAX_IMAGE_PIXELS + 1).is_err());
+        assert!(validate_dimensions(65_536, 65_536).is_err());
+
+        let short = to_grayscale(&[255; 8], 3, 1);
+        assert_eq!((short.width, short.height, short.data.len()), (0, 0, 0));
+
+        let bad_image = Image {
+            data: vec![255; 5],
+            width: 3,
+            height: 2,
+        };
+        assert!(bounding_box(&bad_image).is_none());
+        assert!(column_projection(&bad_image).is_empty());
+        assert!(crop_binary(
+            &bad_image,
+            &Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0
+            }
+        )
+        .data
+        .is_empty());
+
+        // Zero-height / zero-width huge dimensions must short-circuit before allocation on both axes.
+        let wide_zero_h = Image {
+            data: Vec::new(),
+            width: MAX_IMAGE_PIXELS,
+            height: 0,
+        };
+        let zero_w_tall = Image {
+            data: Vec::new(),
+            width: 0,
+            height: MAX_IMAGE_PIXELS,
+        };
+        assert!(column_projection(&wide_zero_h).is_empty());
+        assert!(column_projection(&zero_w_tall).is_empty());
+        assert!(bounding_box(&wide_zero_h).is_none());
+        assert!(bounding_box(&zero_w_tall).is_none());
+
+        // Projection width limit rejects non-empty ultra-wide images before allocating projection.
+        let over_wide = Image {
+            data: vec![255; MAX_PROJECTION_WIDTH + 1],
+            width: MAX_PROJECTION_WIDTH + 1,
+            height: 1,
+        };
+        assert!(column_projection(&over_wide).is_empty());
+        assert!(segment_glyphs(&over_wide, &json!({})).boxes.is_empty());
+
+        // Bounded segmentation aborts mid-scan when run count exceeds cap.
+        let mut alternating = vec![0u8; 40];
+        for x in (0..40).step_by(2) {
+            alternating[x] = 255;
+        }
+        let alt_img = Image {
+            data: alternating,
+            width: 40,
+            height: 1,
+        };
+        assert!(segment_glyphs_bounded(&alt_img, &json!({"minGlyphWidth": 1}), 5).is_err());
+
+        // Row 0 is blank, row 1 is inked; cropping at x >= width must return empty, never row 1.
+        let two_row = Image {
+            data: vec![0, 0, 0, 255, 255, 255],
+            width: 3,
+            height: 2,
+        };
+        let oob_x = crop_binary(
+            &two_row,
+            &Rect {
+                x: 3.0,
+                y: 0.0,
+                width: 2.0,
+                height: 1.0,
+            },
+        );
+        assert_eq!((oob_x.width, oob_x.height, oob_x.data.len()), (0, 0, 0));
+        let oob_y = crop_binary(
+            &two_row,
+            &Rect {
+                x: 0.0,
+                y: 2.0,
+                width: 2.0,
+                height: 1.0,
+            },
+        );
+        assert_eq!((oob_y.width, oob_y.height, oob_y.data.len()), (0, 0, 0));
+        let nan_rect = crop_binary(
+            &two_row,
+            &Rect {
+                x: f64::NAN,
+                y: 0.0,
+                width: 2.0,
+                height: 1.0,
+            },
+        );
+        assert_eq!((nan_rect.width, nan_rect.height, nan_rect.data.len()), (0, 0, 0));
+
+        // to_grayscale_roi must match crop_binary(to_grayscale(...)).
+        let rgba: Vec<u8> = (0..6 * 4 * 4).map(|i| (i * 17 % 256) as u8).collect();
+        let rect = Rect {
+            x: 1.0,
+            y: 1.0,
+            width: 3.0,
+            height: 2.0,
+        };
+        assert_eq!(
+            to_grayscale_roi(&rgba, 6, 4, &rect),
+            crop_binary(&to_grayscale(&rgba, 6, 4), &rect)
+        );
     }
 }

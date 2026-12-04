@@ -41,7 +41,18 @@ const DEFAULTS: Required<SegmentOptions> = {
   minInkRatio: 0.08,
 }
 
+export const MAX_PROJECTION_WIDTH = 65_536
+export const MAX_SEGMENT_RUNS = 4096
+
 export function columnProjection(image: BinaryImage): number[] {
+  if (
+    image.width <= 0 ||
+    image.height <= 0 ||
+    image.width > MAX_PROJECTION_WIDTH ||
+    image.data.length !== image.width * image.height
+  ) {
+    return []
+  }
   const projection = new Array<number>(image.width).fill(0)
   for (let y = 0; y < image.height; y += 1) {
     const row = y * image.width
@@ -67,6 +78,9 @@ export function segmentGlyphs(image: BinaryImage, options: SegmentOptions = {}):
         start = x
       } else if (gap > 0 && gap >= config.minGapWidth) {
         runs.push({ start, end: x - gap - 1 })
+        if (runs.length > MAX_SEGMENT_RUNS) {
+          throw new Error(`segmented runs exceed limit (${MAX_SEGMENT_RUNS})`)
+        }
         start = x
       }
       gap = 0
@@ -76,7 +90,12 @@ export function segmentGlyphs(image: BinaryImage, options: SegmentOptions = {}):
   }
   if (start >= 0) {
     const end = projection.length - 1 - (gap >= config.minGapWidth ? gap : 0)
-    if (end >= start) runs.push({ start, end })
+    if (end >= start) {
+      runs.push({ start, end })
+      if (runs.length > MAX_SEGMENT_RUNS) {
+        throw new Error(`segmented runs exceed limit (${MAX_SEGMENT_RUNS})`)
+      }
+    }
   }
 
   const candidates: GlyphBox[] = []
@@ -101,6 +120,7 @@ export function segmentGlyphs(image: BinaryImage, options: SegmentOptions = {}):
 
 /** Merge a contiguous index range into one box (e.g. a colon split in two). */
 export function mergeGlyphBoxes(boxes: GlyphBox[], from: number, to: number): GlyphBox[] {
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) return [...boxes]
   const low = Math.max(0, Math.min(from, to))
   const high = Math.min(boxes.length - 1, Math.max(from, to))
   if (high <= low) return [...boxes]
@@ -120,6 +140,7 @@ export function mergeGlyphBoxes(boxes: GlyphBox[], from: number, to: number): Gl
 
 /** Split one box at an absolute x coordinate. */
 export function splitGlyphBox(boxes: GlyphBox[], index: number, atX: number): GlyphBox[] {
+  if (!Number.isSafeInteger(index)) return [...boxes]
   const box = boxes[index]
   if (!box) return [...boxes]
   const cut = Math.round(atX)
@@ -138,7 +159,7 @@ export function splitGlyphBox(boxes: GlyphBox[], index: number, atX: number): Gl
 }
 
 export function excludeGlyphBox(boxes: GlyphBox[], index: number): GlyphBox[] {
-  if (index < 0 || index >= boxes.length) return [...boxes]
+  if (!Number.isSafeInteger(index) || index < 0 || index >= boxes.length) return [...boxes]
   return [...boxes.slice(0, index), ...boxes.slice(index + 1)]
 }
 
@@ -150,6 +171,7 @@ export function adjustGlyphBox(
   delta: number,
   bounds: { width: number; height: number },
 ): GlyphBox[] {
+  if (!Number.isSafeInteger(index)) return [...boxes]
   const box = boxes[index]
   if (!box) return [...boxes]
   const next = { ...box }

@@ -97,11 +97,17 @@ export class ClockJumpDetector {
   push(outcome: RecognitionOutcome): PushResult {
     if (outcome.status !== 'success') return { event: null }
     const reading = outcome.reading
-    if (reading.confidence < this.minConfidence) return { event: null, dropped: 'low-confidence' }
+    if (!Number.isFinite(reading.confidence) || reading.confidence < this.minConfidence) {
+      return { event: null, dropped: 'low-confidence' }
+    }
 
     const seconds = parseCountdown(reading.text, this.format)
     if (seconds === null || seconds !== reading.seconds) {
       return { event: null, dropped: 'unparsable' }
+    }
+
+    if (!Number.isFinite(reading.mediaTime) || !Number.isFinite(reading.wallTime)) {
+      return { event: null, dropped: 'abnormal-interval' }
     }
 
     if (this.candidate && this.candidate.text === reading.text) {
@@ -132,10 +138,14 @@ export class ClockJumpDetector {
     }
 
     const mediaTime = candidate.first.mediaTime
+    const wallTime = candidate.first.wallTime
+    if (!Number.isFinite(mediaTime) || !Number.isFinite(wallTime)) {
+      return { event: null, dropped: 'abnormal-interval' }
+    }
     if (this.lastJumpMediaTime !== null) {
       const interval = mediaTime - this.lastJumpMediaTime
       const [min, max] = this.jumpIntervalRange
-      if (interval < min || interval > max) {
+      if (!Number.isFinite(interval) || interval < min || interval > max) {
         this.lastJumpMediaTime = mediaTime
         return { event: null, dropped: 'abnormal-interval' }
       }
@@ -149,7 +159,7 @@ export class ClockJumpDetector {
         to: candidate.text,
         toSeconds: candidate.seconds,
         mediaTime,
-        wallTime: candidate.first.wallTime,
+        wallTime,
         confidence: candidate.bestConfidence,
         frameIndex: candidate.first.frameIndex,
       },

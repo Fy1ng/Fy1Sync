@@ -153,4 +153,35 @@ describe('estimateOffset', () => {
     expect(result.officialEvents).toBe(3)
     expect(result.commentaryAnchorSpread).toBeGreaterThan(0)
   })
+
+  it('rejects NaN and non-finite event fields, mixed +Infinity confidence, or bad options', () => {
+    const validOfficial = [jump('official', 45, 10)]
+    const validCommentary = [jump('commentary', 45, 12)]
+    expect(
+      estimateOffset([{ ...jump('official', 45, 10), wallTime: Number.NaN }], validCommentary),
+    ).toEqual({ status: 'rejected', reason: 'unstable-official' })
+    expect(
+      estimateOffset(validOfficial, [{ ...jump('commentary', 45, 12), toSeconds: Number.POSITIVE_INFINITY }]),
+    ).toEqual({ status: 'rejected', reason: 'unstable-commentary' })
+    expect(
+      estimateOffset([{ ...jump('official', 45, 10), confidence: Number.NaN }], validCommentary),
+    ).toEqual({ status: 'rejected', reason: 'low-confidence' })
+    // +Infinity confidence on one event must not be masked by a finite minimum on another event.
+    expect(
+      estimateOffset(
+        [jump('official', 45, 10, 0.95), jump('official', 44, 11, Number.POSITIVE_INFINITY)],
+        validCommentary,
+      ),
+    ).toEqual({ status: 'rejected', reason: 'low-confidence' })
+    expect(
+      estimateOffset(
+        validOfficial,
+        [jump('commentary', 45, 12, 0.95), jump('commentary', 44, 13, Number.POSITIVE_INFINITY)],
+      ),
+    ).toEqual({ status: 'rejected', reason: 'low-confidence' })
+    expect(
+      estimateOffset(validOfficial, validCommentary, { appliedOffsetSeconds: Number.NaN }),
+    ).toEqual({ status: 'rejected', reason: 'out-of-range' })
+    expect(Number.isNaN(median([1, Number.NaN, 3]))).toBe(true)
+  })
 })

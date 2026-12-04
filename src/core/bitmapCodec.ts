@@ -80,10 +80,17 @@ export function packBitmap(mask: Uint8Array | Uint8ClampedArray): string {
   return bytesToBase64(bytes)
 }
 
+export const MAX_BITMAP_PIXELS = 4_194_304
+const MAX_BITMAP_ENCODED_CHARS = Math.ceil(Math.ceil(MAX_BITMAP_PIXELS / 8) / 3) * 4
+
 /** Unpack into a mask of 0/255 values with exactly `pixelCount` entries. */
 export function unpackBitmap(encoded: string, pixelCount: number): Uint8Array {
-  if (!Number.isInteger(pixelCount) || pixelCount < 0) {
+  if (!Number.isInteger(pixelCount) || pixelCount < 0 || pixelCount > MAX_BITMAP_PIXELS) {
     throw new Error(`invalid pixel count: ${pixelCount}`)
+  }
+  const clean = encoded.replace(/[\s=]+$/u, '')
+  if (clean.length > MAX_BITMAP_ENCODED_CHARS) {
+    throw new Error('bitmap encoding exceeds limit')
   }
   const bytes = base64ToBytes(encoded)
   if (bytes.length < Math.ceil(pixelCount / 8)) {

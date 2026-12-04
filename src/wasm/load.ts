@@ -1,27 +1,42 @@
-import init, { BasicClockRecognizer } from './pkg/stream_syncer_wasm.js'
+import init, { BasicClockRecognizer, tighten_camera } from './pkg/stream_syncer_wasm.js'
 import wasmUrl from './pkg/stream_syncer_wasm_bg.wasm?url'
 import type { WasmEngine } from '../recognition/backend'
 
+let initPromise: Promise<unknown> | null = null
+
+function ensureWasmInitialized(): Promise<unknown> {
+  if (!initPromise) {
+    const pending = Promise.resolve()
+      .then(() => init({ module_or_path: wasmUrl }))
+      .catch((error) => {
+        if (initPromise === pending) initPromise = null
+        throw error
+      })
+    initPromise = pending
+  }
+  return initPromise
+}
+
 export async function loadWasmEngine(): Promise<WasmEngine> {
-  await init({ module_or_path: wasmUrl })
+  await ensureWasmInitialized()
   return {
     createBasicClockRecognizer: (templates) => {
       const basic = new BasicClockRecognizer(templates)
-      return { push: (...args) => basic.push(...args), reset: () => basic.reset(), resetTiming: () => basic.reset_timing(), free: () => basic.free(),
-        setRoi: roi => basic.set_roi(roi), setSearchRoi: roi => basic.set_search_roi(roi),
-        setRoiPreservingCache: roi => basic.set_roi_preserving_layout(roi) }
+      return {
+        push: (...args) => basic.push(...args),
+        reset: () => basic.reset(),
+        resetTiming: () => basic.reset_timing(),
+        free: () => basic.free(),
+        setRoi: roi => basic.set_roi(roi),
+        setSearchRoi: roi => basic.set_search_roi(roi),
+        setRoiPreservingCache: roi => basic.set_roi_preserving_layout(roi),
+      }
     },
   }
 }
 
-let cameraModule: Promise<(frames: Uint8Array, width: number, height: number, rough: string) => string> | null = null
-
 /** Camera workers load the matching RGBA detector and WASM from the same frontend bundle. */
-export function loadCameraTighten(): Promise<(frames: Uint8Array, width: number, height: number, rough: string) => string> {
-  cameraModule ??= (async () => {
-    const module = await import('./pkg/stream_syncer_wasm.js')
-    await module.default({ module_or_path: wasmUrl })
-    return module.tighten_camera
-  })()
-  return cameraModule
+export async function loadCameraTighten(): Promise<(frames: Uint8Array, width: number, height: number, rough: string) => string> {
+  await ensureWasmInitialized()
+  return tighten_camera
 }
