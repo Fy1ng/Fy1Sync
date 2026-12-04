@@ -3,6 +3,8 @@
  * (optional display label and origin/stream HTTP headers such as Referer and User-Agent).
  */
 
+import { isRtmpScheme } from './rtmpUrl'
+
 export interface DirectStreamOptions {
   label?: string
   headers?: Record<string, string>
@@ -97,6 +99,13 @@ export function validateDirectOptions(raw: unknown): DirectStreamOptions | null 
   return { ...(label ? { label } : {}), ...(headers ? { headers } : {}) }
 }
 
+/** Getter-safe check for whether raw options explicitly specify a `headers` property (including `{}`). */
+export function hasExplicitDirectHeaders(raw: unknown): boolean {
+  if (!isPlainRecord(raw)) return false
+  const descriptor = Object.getOwnPropertyDescriptor(raw, 'headers')
+  return Boolean(descriptor && (!('value' in descriptor) || descriptor.value !== undefined))
+}
+
 export function hasDirectOptions(options?: DirectStreamOptions | null): boolean {
   return Boolean(options?.label || (options?.headers && Object.keys(options.headers).length > 0))
 }
@@ -107,10 +116,14 @@ export function hasDirectDraft(draft: DirectStreamDraft): boolean {
 
 export function parseDirectDraft(
   draft: DirectStreamDraft,
+  input = '',
 ): { ok: true; options?: DirectStreamOptions } | { ok: false; message: string } {
   const label = normalizeDirectLabel(draft.label)
   if (label === null) {
     return { ok: false, message: `片源名称不能超过 ${MAX_DIRECT_LABEL_LENGTH} 个字符或包含控制字符` }
+  }
+  if (isRtmpScheme(input)) {
+    return { ok: true, ...(label ? { options: { label } } : {}) }
   }
 
   const pairs: Array<[string, string]> = []

@@ -17,6 +17,7 @@ export const DIAGNOSTIC_CODES = [
   'adaptive-expired', 'adaptive-request-failed', 'adaptive-invalid-head', 'adaptive-unsafe-url',
   'adaptive-segment-too-large', 'adaptive-pipe-failed', 'adaptive-aborted',
   'invalid-url', 'host-not-allowed', 'port-not-allowed', 'private-address', 'redirect-limit',
+  'rtmp-handshake-failed', 'rtmp-encrypted-unsupported', 'rtmp-rejected', 'rtmp-stream-not-found', 'rtmp-protocol-error',
   'cancelled', 'unknown',
 ] as const
 export type DiagnosticCode = typeof DIAGNOSTIC_CODES[number] | `http-${number}`

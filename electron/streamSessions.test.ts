@@ -296,4 +296,22 @@ describe('independent stream sessions', () => {
     )
     await f.manager.dispose()
   })
+
+  it('redacts RTMP stream keys in snapshots while passing raw URL to resolve, and rejects control chars or explicit headers', async () => {
+    const f = fixture()
+    const raw = 'rtmps://edge.example.com:8443/live/SECRET_KEY_999?auth=TOKEN'
+    const opened = await f.manager.open({ input: raw, platform: 'direct', direct: { label: '二路 RTMP' } })
+    expect(opened.phase).toBe('ready')
+    expect(opened.input).toBe('rtmps://edge.example.com:8443/')
+    expect(JSON.stringify(f.manager.snapshot())).not.toMatch(/SECRET_KEY_999|TOKEN/)
+    expect(f.port.resolve).toHaveBeenCalledWith(raw, 'direct', opened.id, undefined, undefined, { label: '二路 RTMP' })
+
+    await expect(f.manager.open({ input: 'rtmp://edge.example.com/live/key\r\n', platform: 'direct' }))
+      .rejects.toMatchObject({ code: 'invalid-arguments' })
+    await expect(f.manager.open({ input: 'rtmp://edge.example.com/live/key', platform: 'direct', direct: { headers: {} } }))
+      .rejects.toMatchObject({ code: 'invalid-arguments' })
+    await expect(f.manager.open({ input: 'rtmp://edge.example.com/live/key', platform: 'direct', direct: { headers: { Referer: 'https://example.com/' } } }))
+      .rejects.toMatchObject({ code: 'invalid-arguments' })
+    await f.manager.dispose()
+  })
 })

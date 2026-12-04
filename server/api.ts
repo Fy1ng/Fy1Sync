@@ -2,8 +2,9 @@
 
 import { InvalidNetworkPreferencePatch, isDomesticRouting, type NetworkPreferencePatch, type NetworkPreferencesService } from '../electron/networkPreferences'
 import { DEFAULT_MEDIA_NETWORK, timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
-import { validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
+import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
 import { MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
+import { isRtmpScheme } from '../src/core/rtmpUrl'
 import { types as utilTypes } from 'node:util'
 import { diagnosticDetails } from './errorDetails'
 import { httpErrorDetails } from './httpError'
@@ -546,11 +547,17 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               || (args.quality !== undefined && (typeof args.quality !== 'string' || args.quality.length > 128))) {
               return fail('invalid-arguments', '媒体地址过长或平台参数无效')
             }
+            const input = args.input.trim()
+            if (isRtmpScheme(input) && /[\x00-\x1f\x7f]/.test(args.input)) {
+              return fail('invalid-arguments', '媒体地址包含无效控制字符')
+            }
+            if (isRtmpScheme(input) && hasExplicitDirectHeaders(args.direct)) {
+              return fail('invalid-arguments', 'RTMP 直播流不支持自定义 HTTP 请求头')
+            }
             const directOptions = validateDirectOptions(args.direct)
             if (directOptions === null) {
               return fail('invalid-arguments', '直链参数或请求头格式无效')
             }
-            const input = args.input.trim()
             if (directOptions && detectPlatform(input, args.platform as PlatformKind | undefined) !== 'direct') {
               return fail('invalid-arguments', '仅纯直播流直链支持自定义请求头与名称')
             }
@@ -587,6 +594,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             const result = await resolveStream(input, resolverDeps, args.platform as PlatformKind | undefined)
             if (!result.ok) return { ok: true, value: sanitizedFailure(result) }
             const rawUrl = registered.get(result.stream.url) ?? result.stream.url
+            if (isRtmpScheme(rawUrl)) return fail('not-available', 'RTMP 直播流需要本地媒体缓冲服务支持')
             const target = checkUrlSyntax(rawUrl, mediaRequestPolicy(deps.proxy))
             if (!target.ok) return fail(target.reason, streamFailureForCode(target.reason)?.message ?? '媒体地址被应用的安全策略拒绝')
             if (target.url.username || target.url.password) return fail('invalid-url', '媒体地址不能包含登录凭据')

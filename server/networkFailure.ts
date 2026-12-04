@@ -53,10 +53,15 @@ const FIXED_FAILURES: Record<string, { stage: StreamFailureStage; message: strin
   'upstream-stalled': { stage: 'stall', message: '直播数据暂未更新，正在重试' },
   'policy-rejected': { stage: 'resolve', message: '媒体地址被应用的安全策略拒绝' },
   'invalid-url': { stage: 'resolve', message: '媒体地址格式无效' },
-  'bad-scheme': { stage: 'resolve', message: '媒体地址协议不受支持，仅支持 HTTP/HTTPS' },
+  'bad-scheme': { stage: 'resolve', message: '媒体地址协议不受支持，仅支持 HTTP/HTTPS 或 RTMP/RTMPS' },
   'bad-port': { stage: 'resolve', message: '媒体地址端口未获允许' },
   'host-not-allowed': { stage: 'resolve', message: '媒体域名未获允许' },
   'credentials-cross-origin': { stage: 'resolve', message: '请求被安全策略拒绝，平台登录信息不能发送到其他来源' },
+  'rtmp-handshake-failed': { stage: 'connect', message: 'RTMP 握手失败，请确认流地址与协议正确' },
+  'rtmp-encrypted-unsupported': { stage: 'connect', message: '暂不支持加密 RTMPE 协议，请使用 RTMP 或 RTMPS' },
+  'rtmp-rejected': { stage: 'connect', message: 'RTMP 服务器拒绝连接，请检查流地址或鉴权参数' },
+  'rtmp-stream-not-found': { stage: 'resolve', message: '未找到该 RTMP 直播流或主播尚未开播' },
+  'rtmp-protocol-error': { stage: 'connect', message: 'RTMP 协议数据异常，请检查服务器兼容性' },
 }
 
 /**
@@ -83,7 +88,11 @@ const STREAM_REFUSAL_REASONS: Record<string, { message: string }> = {
   'room-banned': { message: '直播间正在整改或已被封禁' },
 }
 
-const NON_RETRYABLE_FIXED_CODES = new Set(['socks4-unsupported', 'proxy-type-unsupported'])
+const NON_RETRYABLE_FIXED_CODES = new Set([
+  'socks4-unsupported',
+  'proxy-type-unsupported',
+  'rtmp-encrypted-unsupported',
+])
 
 function refusalReasonFor(value: unknown): string | undefined {
   return typeof value === 'string' && Object.hasOwn(STREAM_REFUSAL_REASONS, value) ? value : undefined
@@ -256,6 +265,10 @@ export function streamFailureHint(code: unknown): string | undefined {
   const failure = streamFailureForCode(code)
   if (!failure) return undefined
   if (failure.code === 'media-network-boundary') return '如需播放该本地来源，请直接添加它的媒体地址，授权不会扩展到其他本地服务'
+  if (failure.code === 'rtmp-stream-not-found') return '请确认推流端已开始推流，或核对 RTMP 应用名与流名称后重试'
+  if (failure.code === 'rtmp-rejected') return '请核对 RTMP 地址中的鉴权参数或服务器访问权限后重试'
+  if (failure.code === 'rtmp-encrypted-unsupported') return '请改用未加密的 rtmp:// 或标准 TLS 的 rtmps:// 地址'
+  if (failure.code === 'rtmp-handshake-failed' || failure.code === 'rtmp-protocol-error') return '请确认目标服务器支持标准 RTMP/RTMPS 协议后重试'
   if (failure.stage === 'proxy') return '请在「设置 > 通用 > 网络」检查代理设置'
   if (failure.code === 'dns-failed') return '请检查网络与 DNS 设置后重新载入'
   if (failure.code === 'tls-certificate' || failure.code === 'tls-failed') return '请检查系统时间和网络证书设置后重试'

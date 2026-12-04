@@ -3,10 +3,24 @@
  * crop is saved for it, and the actions the overlay bar and dialog call.
  */
 
-import { useCallback, useMemo, useState } from 'react'
-import { useSessionSnapshot } from './SessionContext'
-import { CameraStore, cameraRoomKey, cameraLegacyKeys, DEFAULT_CAMERA_WINDOW, type CameraConfig, type CameraWindow } from './camera'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useSession, useSessionSnapshot } from './SessionContext'
+import type { Session } from './session'
+import { CameraStore, cameraRoomKey, cameraLegacyKeys, DEFAULT_CAMERA_WINDOW, EPHEMERAL_RTMP_CAMERA_PREFIX, type CameraConfig, type CameraWindow } from './camera'
 import type { RoiRect } from '../core/profileSchema'
+import { isRtmpScheme } from '../core/rtmpUrl'
+
+const sessionIds = new WeakMap<Session, number>()
+let nextSessionId = 0
+
+function sessionIdentity(session: Session): number {
+  let id = sessionIds.get(session)
+  if (id === undefined) {
+    id = ++nextSessionId
+    sessionIds.set(session, id)
+  }
+  return id
+}
 
 let sharedStore: CameraStore | null = null
 function store(): CameraStore {
@@ -35,18 +49,34 @@ export interface CameraControls {
 }
 
 export function useCamera(): CameraControls {
+  const session = useSession()
   const snapshot = useSessionSnapshot()
   const descriptor = snapshot.media.commentary.descriptor
-  const room = cameraRoomKey(descriptor ? {
+  const stableRoom = cameraRoomKey(descriptor ? {
     platform: descriptor.platform,
     sourceRoom: descriptor.sourceRoom,
     danmakuRoom: descriptor.danmakuRoom ?? (['direct', 'file', 'test'].includes(descriptor.platform ?? '') ? snapshot.danmaku.room : null),
     label: descriptor.label,
     input: descriptor.input,
   } : null)
+  // Bind unpersisted RTMP camera mounts to MediaEngine's real load generation so the key stays
+  // stable across failed switches (`beginSourceChange`) and `patchDescriptor`, yet isolates new loads.
+  const playbackGeneration = typeof session.engine?.playbackRevisions === 'function'
+    ? session.engine.playbackRevisions('commentary').generation
+    : 0
+  const ephemeralRoom = descriptor && !stableRoom && isRtmpScheme(descriptor.input)
+    ? `${EPHEMERAL_RTMP_CAMERA_PREFIX}${sessionIdentity(session)}:${playbackGeneration}`
+    : null
+  const room = stableRoom ?? ephemeralRoom
   const [revision, setRevision] = useState(0)
   const config = useMemo(() => store().getCompatible(room, cameraLegacyKeys(descriptor)), [room, descriptor, revision])
   const available = snapshot.media.commentary.status === 'ready'
+
+  useEffect(() => {
+    if (!ephemeralRoom) return
+    const activeStore = store()
+    return () => { activeStore.clearEphemeral(ephemeralRoom) }
+  }, [ephemeralRoom])
 
   const write = useCallback((next: CameraConfig) => {
     if (!room) return

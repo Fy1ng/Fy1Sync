@@ -1,4 +1,22 @@
 import { isIP } from 'node:net'
+import { isRtmpScheme, parseRtmpAuthority } from '../src/core/rtmpUrl'
+
+/** Canonical origin and hostname supporting both HTTP(S) and non-special RTMP(S) schemes. */
+export function mediaAuthority(raw: string | URL): { origin: string; hostname: string } {
+  const text = typeof raw === 'string' ? raw : raw.href
+  if (isRtmpScheme(text)) {
+    const authority = parseRtmpAuthority(text, { allowCredentials: false, requireTerminator: false })
+    if (!authority) throw new TypeError('Invalid RTMP URL')
+    return { origin: authority.origin, hostname: authority.hostname }
+  }
+  const url = typeof raw === 'string' ? new URL(raw) : raw
+  return { origin: url.origin, hostname: url.hostname.toLowerCase() }
+}
+
+/** Canonical origin supporting both HTTP(S) and non-special RTMP(S) schemes. */
+export function mediaOrigin(raw: string | URL): string {
+  return mediaAuthority(raw).origin
+}
 
 /** One explicit source authorizes its origin, never every private service in a playlist. */
 export class MediaAccessScope {
@@ -7,21 +25,25 @@ export class MediaAccessScope {
   private localOrigin: boolean | undefined
 
   constructor(raw: string) {
-    const parsed = new URL(raw)
-    this.origin = parsed.origin
-    this.explicitLocalHost = localMediaHost(parsed.hostname)
+    const authority = mediaAuthority(raw)
+    this.origin = authority.origin
+    this.explicitLocalHost = localMediaHost(authority.hostname)
   }
 
+  get isExplicitLocalHost(): boolean { return this.explicitLocalHost }
+  get classifiedPublic(): boolean { return this.localOrigin === false }
+
   permits(url: URL, addresses: readonly string[], entry: boolean, commit = true): boolean {
-    const local = localMediaHost(url.hostname) || addresses.some(localMediaAddress)
-    if (entry && url.origin === this.origin && this.localOrigin === undefined) {
+    const authority = mediaAuthority(url)
+    const local = localMediaHost(authority.hostname) || addresses.some(localMediaAddress)
+    if (entry && authority.origin === this.origin && this.localOrigin === undefined) {
       // A public hostname resolving to a loopback/private address on hop 0 must not elevate localOrigin.
       if (local && !this.explicitLocalHost) return false
       if (commit) this.localOrigin = local && this.explicitLocalHost
       return true
     }
     // A source first reached publicly cannot rebind into the local network later.
-    if (url.origin === this.origin && this.localOrigin === true) return true
+    if (authority.origin === this.origin && this.localOrigin === true) return true
     return !local
   }
 }

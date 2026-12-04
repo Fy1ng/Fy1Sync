@@ -1221,4 +1221,20 @@ describe('split layout', () => {
     localStorage.setItem('studio.extraStreams.view.v1', JSON.stringify({ mode: 'grid', ratio: 2 }))
     expect(readLayoutPreference()).toEqual(initial)
   })
+
+  it('strips HTTP headers from RTMP extra-stream inputs while preserving custom labels', () => {
+    expect(openInputFor('rtmps://edge.example.com/live/SECRET_KEY', 'douyu', {
+      label: '同屏 RTMP',
+      headers: { Referer: 'https://should-not-send.example/' },
+    })).toEqual({
+      input: 'rtmps://edge.example.com/live/SECRET_KEY',
+      platform: 'direct',
+      direct: { label: '同屏 RTMP' },
+    })
+    expect(openInputFor('rtmp://edge.example.com/live/SECRET_KEY', 'douyu', {
+      headers: { Referer: 'https://should-not-send.example/' },
+    })).toEqual({
+      input: 'rtmp://edge.example.com/live/SECRET_KEY',
+    })
+  })
 })

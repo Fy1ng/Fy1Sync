@@ -115,3 +115,67 @@ it('restores the legacy room fallback for a local source without confirmed sourc
   expect(hook.result.current.room).toBe('direct:6979222')
   expect(hook.result.current.config?.crop).toEqual(crop)
 })
+
+it('uses an ephemeral in-memory camera key for RTMP commentary without writing to storage, survives failed source changes and patches, isolates reloads, and cleans up on unmount', async () => {
+  const values = new Map<string, string>()
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value) },
+  }
+  await setup()
+  const store = new CameraStore(storage)
+  setCameraStoreForTests(store)
+
+  await session.loadSource('commentary', {
+    platform: 'direct',
+    input: 'rtmps://edge.example.com/live/SECRET_STREAM_KEY',
+    label: 'RTMP 解说',
+    kind: 'progressive',
+    url: 'app://app/media/rtmp-fixture',
+    loop: false,
+    viaProxy: false,
+  })
+  const view = () => renderHook(useCamera, { wrapper: ({ children }) => <SessionProvider session={session}>{children}</SessionProvider> })
+  const hook = view()
+
+  const firstRoom = hook.result.current.room
+  expect(firstRoom).toMatch(/^direct:rtmp-session:\d+:\d+$/)
+  expect(firstRoom).not.toContain('SECRET_STREAM_KEY')
+
+  act(() => hook.result.current.save(crop))
+  expect(hook.result.current.config?.crop).toEqual(crop)
+  expect(values.size).toBe(0)
+
+  // Failed source change and metadata patch keep the same generation and preserve the in-memory crop.
+  act(() => {
+    const ticket = session.beginSourceChange('commentary')
+    session.endSourceChange('commentary', ticket)
+    session.engine.patchDescriptor('commentary', { videoCodec: 'hevc' })
+    session.flush()
+  })
+  expect(hook.result.current.room).toBe(firstRoom)
+  expect(hook.result.current.config?.crop).toEqual(crop)
+
+  // Loading a new RTMP stream bumps generation and isolates camera state.
+  await act(() => session.loadSource('commentary', {
+    platform: 'direct',
+    input: 'rtmps://edge.example.com/live/SECOND_SECRET_KEY',
+    label: 'RTMP 二路',
+    kind: 'progressive',
+    url: 'app://app/media/rtmp-fixture-2',
+    loop: false,
+    viaProxy: false,
+  }))
+  const secondRoom = hook.result.current.room
+  expect(secondRoom).toMatch(/^direct:rtmp-session:\d+:\d+$/)
+  expect(secondRoom).not.toBe(firstRoom)
+  expect(hook.result.current.config).toBeNull()
+  act(() => hook.result.current.save(crop))
+  expect(store.get(secondRoom!)).not.toBeNull()
+  expect(values.size).toBe(0)
+
+  // Unmounting cleans up ephemeral in-memory entries.
+  hook.unmount()
+  expect(store.get(secondRoom!)).toBeNull()
+  expect(values.size).toBe(0)
+})

@@ -458,4 +458,43 @@ describe('favorite rooms panel', () => {
     expect(remaining[1]).not.toHaveClass('is-drop-after')
     expect(remaining[1]).not.toHaveClass('is-drop-before')
   })
+
+  it('redacts RTMP stream keys in Favorites summary, saves RTMP without HTTP headers, and loads raw URL on click', async () => {
+    rooms = [{
+      id: 'rtmp-one',
+      role: 'official',
+      platform: 'direct',
+      input: 'rtmps://edge.example.com:8443/live/SECRET_FAV_KEY?auth=1',
+      label: 'RTMP 收藏源',
+      savedAt: NOW - 500,
+    }]
+    render(<Favorites onClose={() => {}} />)
+    await screen.findByText('RTMP 收藏源')
+    expect(screen.getByText('rtmps://edge.example.com:8443/')).toBeInTheDocument()
+    expect(document.body.textContent).not.toContain('SECRET_FAV_KEY')
+
+    fireEvent.click(screen.getByRole('button', { name: '载入画面' }))
+    await waitFor(() => expect(loadInput).toHaveBeenCalledWith(
+      'official',
+      'rtmps://edge.example.com:8443/live/SECRET_FAV_KEY?auth=1',
+      undefined,
+      { label: 'RTMP 收藏源' },
+    ))
+
+    // Adding a new RTMP favorite hides HTTP headers and sends no headers property.
+    fireEvent.change(screen.getByLabelText('收藏平台'), { target: { value: 'direct' } })
+    fireEvent.change(screen.getByLabelText('收藏直播间链接或房间号'), {
+      target: { value: 'rtmp://push.example.com/live/NEW_KEY' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '纯流选项' }))
+    expect(screen.queryByLabelText('直链 Referer')).toBeNull()
+    fireEvent.change(screen.getByLabelText('直链名称'), { target: { value: '新增 RTMP' } })
+    fireEvent.click(screen.getByRole('button', { name: '收藏房间' }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('saveRoom', {
+      platform: 'direct',
+      input: 'rtmp://push.example.com/live/NEW_KEY',
+      role: 'official',
+      label: '新增 RTMP',
+    }))
+  })
 })

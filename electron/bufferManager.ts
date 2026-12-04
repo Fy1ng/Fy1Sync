@@ -1,7 +1,7 @@
 import { spawn, type SpawnOptions } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
-import { lstat, mkdir, open, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Writable } from 'node:stream'
@@ -9,12 +9,14 @@ import { BufferRoute, type BufferRole } from './bufferRoute'
 import { locateTool, ToolError } from './toolLocator'
 import { pullAdaptive, type AdaptiveSource } from './adaptivePuller'
 import { adaptiveTransport, type AdaptiveTransport } from './adaptiveTransport'
+import { pullRtmp, type RtmpMediaHint, type RtmpMediaInfo, type RtmpSource } from './rtmpClient'
 import { isStreamId } from './streamIdentity'
+import { parseRtmpUrl } from '../src/core/rtmpUrl'
 import { classifyFfmpegStderr, classifyNetworkFailure, isNonRetryableStreamFailure, StreamFailureError, type StreamFailure } from '../server/networkFailure'
 import { cleanProxyEnvironment, type NetworkContext } from '../server/networkPolicy'
 import type { MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import type { QualityOption } from '../server/platforms/types'
-import { hasSensitiveHeaders } from '../server/safeFetch'
+import { hasSensitiveHeaders, type Resolver } from '../server/safeFetch'
 export { cleanProxyEnvironment } from '../server/networkPolicy'
 
 export type Role = BufferRole
@@ -38,6 +40,7 @@ export interface BufferInput {
   headers?: Record<string, string>
   realtime?: boolean
   adaptive?: AdaptiveSource
+  rtmp?: RtmpSource
   refreshAdaptive?: (signal: AbortSignal) => Promise<AdaptiveSource | undefined>
   qualityHeight?: number
   fallbackFromHeight?: number
@@ -127,6 +130,8 @@ export interface BufferManagerOptions {
   adaptiveFailures?: number
   pullAdaptive?: typeof pullAdaptive
   adaptiveTransport?: typeof adaptiveTransport
+  pullRtmp?: typeof pullRtmp
+  dns?: Resolver
   /** Optional directory creator override for testing async mkdir/stop/dispose races. */
   makeDir?: (target: string) => Promise<void>
   /** Optional directory remover override for testing EBUSY / cleanup resilience. */
@@ -179,7 +184,8 @@ export interface ManifestReadResult {
 interface Segment extends HlsSegment { sequence: number; commercialBreak?: boolean }
 interface Run {
   id: number; directory: string; targetGeneration?: string; published: boolean
-  child?: BufferChild; exited: boolean; finishing: boolean; lastSequence: number
+  child?: BufferChild; exited: boolean; exitCode: number | null; exitSignal: NodeJS.Signals | null; finishing: boolean; lastSequence: number
+  isRtmp: boolean; expectVideo: boolean; rtmpMediaHintRelaunch: boolean; rtmpMissingVideo: boolean
   poll?: unknown; watcher?: FSWatcher; watchDebounce?: ReturnType<typeof setTimeout>; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
   abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>
   videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; outputContainer?: 'fmp4' | 'ts'
@@ -199,9 +205,16 @@ interface RoleSession {
   run?: Run; nextRun: number; nextSequence: number; removedDiscontinuities: number; segments: Segment[]
   discarded: { uri: string; deleteAfter: number; retries?: number }[]; attempts: number; retry?: unknown
   adaptiveHeight?: number; adaptiveAttempts: number; preSegmentAuthFailures: number; lastPreSegmentAuthFailure?: StreamFailure; hlsOnly: boolean; disableAacBsf: boolean; notice?: BufferNotice
+  rtmpExpectVideo: boolean; rtmpExpectAudio: boolean; rtmpVideoCodecHint?: 'hevc'; rtmpHintRelaunches: number
   outputContainer?: 'fmp4' | 'ts'
   media?: Readonly<MediaNetworkOptions>
 }
+const NON_RETRYABLE_RTMP_BUFFER_CODES = new Set([
+  'media-network-boundary',
+  'bad-scheme',
+  'invalid-url',
+  'tls-certificate',
+])
 const defaultClock: BufferClock = { now: Date.now, setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) }
 const ROLES: Role[] = ['official', 'commentary']
 const SEGMENT = /^segment_\d+_(\d{9})\.(?:ts|m4s)$/
@@ -279,6 +292,7 @@ export class BufferManager {
     const session: RoleSession = {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: false,
       nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
+      rtmpExpectVideo: false, rtmpExpectAudio: false, rtmpHintRelaunches: 0,
     }
     this.roles.set(role, session)
     this.emit(session, 'starting')
@@ -322,6 +336,7 @@ export class BufferManager {
     const session: RoleSession = {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: true, onState,
       nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
+      rtmpExpectVideo: false, rtmpExpectAudio: false, rtmpHintRelaunches: 0,
     }
     this.stagedSessions.add(session)
     this.triggerPendingCleanupSweep()
@@ -501,7 +516,7 @@ export class BufferManager {
     const payload: BufferState = {
       role: session.role, state, seconds: duration(session.segments),
       hasVideo: session.run?.hasVideo ?? false,
-      ...(session.run?.audioOnly ? { audioOnly: true } : {}),
+      ...(session.run?.audioOnly && !session.run.expectVideo ? { audioOnly: true } : {}),
       completeSegments: session.segments.length,
       ...(session.run && (state === 'buffering' || state === 'stalled' || state === 'reconnecting')
         ? {
@@ -576,10 +591,109 @@ export class BufferManager {
     }
   }
 
+  private spawnAndAttachFfmpeg(
+    session: RoleSession,
+    run: Run,
+    tool: string,
+    args: string[],
+    input: BufferInput,
+  ): BufferChild {
+    const child: BufferChild = (this.options.spawn ?? spawn)(tool, args, {
+      cwd: run.directory, shell: false, windowsHide: true, detached: process.platform !== 'win32',
+      env: cleanProxyEnvironment(process.env),
+      stdio: input.adaptive ? ['pipe', 'pipe', 'pipe', ...(run.transport?.extraPipe ? ['pipe' as const] : [])]
+        : input.rtmp ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
+    })
+    run.child = child
+    child.once('error', error => {
+      if (!this.current(session, run) || run.finishing) return
+      run.failure = classifyNetworkFailure(error)
+      void this.finish(session, run, 'ffmpeg-launch-failed')
+    })
+    child.once('close', (code, signal) => {
+      run.exited = true
+      run.exitCode = typeof code === 'number' ? code : null
+      run.exitSignal = typeof signal === 'string' ? signal : null
+      void this.finish(session, run, 'upstream-ended')
+    })
+    // Raw diagnostics may contain credentials; only bounded, redacted details cross IPC.
+    let stderrTail = ''
+    child.stderr?.on?.('data', data => {
+      // Keep collecting stderr while the child is still closing during finishRun so real FFmpeg errors
+      // arriving on stderr after an audio-only progress event are never discarded.
+      if (!this.current(session, run) || run.exited) return
+      const chunk = String(data)
+      stderrTail = (stderrTail + chunk).slice(-2048)
+      if (!session.disableAacBsf && /(?:bitstream filter[^\r\n]*aac_adtstoasc|aac_adtstoasc[^\r\n]*not supported|Error initializing bitstream filter:\s*aac_adtstoasc)/i.test(stderrTail)) {
+        run.aacBsfIncompatible = true
+      }
+      const failure = classifyFfmpegStderr(chunk)
+      if (failure) {
+        const nextFailure = run.proxy && failure.stage === 'connect' && failure.code !== 'tls-certificate'
+          ? { ...classifyNetworkFailure(undefined, 'proxy'), detail: failure.detail } : failure
+        if (!isNonRetryableStreamFailure(run.stderrFailure) || isNonRetryableStreamFailure(nextFailure)) {
+          run.stderrFailure = nextFailure
+          run.stderrFailureVersion += 1
+          run.stderrFailureBaselineSeq = undefined
+          run.stderrFailureSealedCount = 0
+        }
+      }
+    })
+    child.stderr?.resume()
+    let progress = ''
+    child.stdout?.on('data', data => {
+      if (!this.current(session, run) || run.finishing) return
+      const hadVideo = run.hasVideo
+      // FFmpeg's progress pipe contains generated keys and numbers, never upstream URLs.
+      progress = (progress + String(data)).slice(-4096)
+      const lines = progress.split(/\r?\n/)
+      progress = lines.pop() ?? ''
+      for (const line of lines) {
+        const match = /^(frame|out_time_us|total_size|progress)=([^\r\n]+)$/.exec(line)
+        if (!match) continue
+        if (match[1] === 'frame') {
+          if (!/^\d{1,16}$/.test(match[2]!)) continue
+          const value = Number(match[2])
+          if (!Number.isSafeInteger(value)) continue
+          run.seenFrameMetric = true
+          run.audioOnly = false
+          if (value > run.frame) { run.frame = value; run.hasVideo = true; run.packetProgressed = true; run.packetProgressCount += 1; run.lastPacketProgress = this.clock.now() }
+        } else if (match[1] === 'out_time_us') {
+          if (!/^\d{1,16}$/.test(match[2]!)) continue
+          const value = Number(match[2])
+          if (!Number.isSafeInteger(value)) continue
+          if (value > run.outputTime) { run.outputTime = value; run.packetProgressed = true; run.packetProgressCount += 1; run.lastPacketProgress = this.clock.now() }
+        } else if (match[1] === 'total_size') {
+          if (!/^\d{1,16}$/.test(match[2]!)) continue
+          const value = Number(match[2])
+          if (!Number.isSafeInteger(value)) continue
+          if (value > run.lastTotalSize) { run.lastTotalSize = value; run.lastBytesProgress = this.clock.now() }
+        } else if (match[1] === 'progress' && (match[2] === 'continue' || match[2] === 'end')) {
+          // FFmpeg always emits `frame=` before `progress=` when any video stream is mapped.
+          // Advancing `out_time_us` with a completed progress block and no `frame=` metric identifies an audio-only stream.
+          if (!run.seenFrameMetric && run.outputTime > 0) run.audioOnly = true
+        }
+      }
+      if (!hadVideo && run.hasVideo && run.expectVideo) {
+        // Publish any sealed segments that were withheld while waiting for FFmpeg video confirmation.
+        void this.refresh(session, run, true).catch(() => {})
+      }
+      if (run.expectVideo && run.audioOnly && !run.hasVideo) {
+        // Record missing-video separately without writing `run.failure` so real stderr/gateway failures keep priority.
+        run.rtmpMissingVideo = true
+        void this.finish(session, run, 'rtmp-missing-video')
+        return
+      }
+      this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
+    })
+    return child
+  }
+
   private async launch(session: RoleSession): Promise<void> {
     if (!this.current(session)) return
     const now = this.clock.now()
-    const run: Run = { id: session.nextRun++, directory: session.directory, published: false, exited: false, finishing: false, lastSequence: -1, lastProgress: now,
+    const run: Run = { id: session.nextRun++, directory: session.directory, published: false, exited: false, exitCode: null, exitSignal: null, finishing: false, lastSequence: -1, lastProgress: now,
+      isRtmp: false, expectVideo: false, rtmpMediaHintRelaunch: false, rtmpMissingVideo: false,
       startedAt: now, lastPacketProgress: now, packetProgressed: false, packetProgressCount: 0, lastObservedBytes: 0, lastTotalSize: 0, frame: 0, outputTime: -1, hasVideo: false, seenFrameMetric: false, audioOnly: false, aacBsfIncompatible: false, stderrFailureVersion: 0, stderrFailureSealedCount: 0, proxy: false }
     session.run = run
     try {
@@ -604,8 +718,13 @@ export class BufferManager {
         run.abort = new AbortController()
         run.transport = await (this.options.adaptiveTransport ?? adaptiveTransport)(run.abort.signal)
         if (!this.current(session, run)) { run.transport.close(); return }
+      } else if (input.rtmp) {
+        run.isRtmp = true
+        // Snapshot expectVideo immutably at run launch so Run 0's media-hint update never misclassifies Run 0 itself.
+        run.expectVideo = Boolean(input.rtmp.expectVideo || session.rtmpExpectVideo)
+        run.abort = new AbortController()
       }
-      const useFmp4 = Boolean(session.adaptiveHeight || input.fmp4 || input.audioUrl || input.videoCodec === 'hevc' || input.audioCodec === 'eac3' || input.adaptive)
+      const useFmp4 = Boolean(session.adaptiveHeight || input.fmp4 || input.audioUrl || input.videoCodec === 'hevc' || input.audioCodec === 'eac3' || input.adaptive || input.rtmp)
       const nextContainer: 'fmp4' | 'ts' = useFmp4 ? 'fmp4' : 'ts'
       if (session.outputContainer !== undefined && session.outputContainer !== nextContainer) {
         // Isolate cross-container reconnect output in its own generation directory so the active
@@ -623,7 +742,7 @@ export class BufferManager {
       let args: string[]
       try { args = buildFfmpegArgs(input, run.directory, run.id, run.transport?.audioInput, Boolean(session.adaptiveHeight || input.fmp4), !session.disableAacBsf && input.aacAdtsToAsc !== false) } catch (error) {
         run.failure = classifyNetworkFailure(error, 'resolve')
-        if (input.adaptive) await this.finish(session, run, 'invalid-buffer-input')
+        if (input.adaptive || input.rtmp) await this.finish(session, run, 'invalid-buffer-input')
         else this.fail(session, 'invalid-buffer-input')
         return
       }
@@ -644,75 +763,98 @@ export class BufferManager {
       run.readCommercialBreak = input.readCommercialBreak
       run.onUrlRotated = input.onUrlRotated
       run.onRunPublished = input.onRunPublished
-      const child: BufferChild = (this.options.spawn ?? spawn)(tool, args, {
-        cwd: run.directory, shell: false, windowsHide: true, detached: process.platform !== 'win32',
-        env: cleanProxyEnvironment(process.env),
-        stdio: input.adaptive ? ['pipe', 'pipe', 'pipe', ...(run.transport?.extraPipe ? ['pipe' as const] : [])] : ['ignore', 'pipe', 'pipe'],
-      })
-      run.child = child
-      child.once('error', error => {
-        if (!this.current(session, run) || run.finishing) return
-        run.failure = classifyNetworkFailure(error)
-        void this.finish(session, run, 'ffmpeg-launch-failed')
-      })
-      child.once('close', () => { run.exited = true; void this.finish(session, run, 'upstream-ended') })
-      // Raw diagnostics may contain credentials; only bounded, redacted details cross IPC.
-      let stderrTail = ''
-      child.stderr?.on?.('data', data => {
-        if (!this.current(session, run) || run.finishing) return
-        const chunk = String(data)
-        stderrTail = (stderrTail + chunk).slice(-2048)
-        if (!session.disableAacBsf && /(?:bitstream filter[^\r\n]*aac_adtstoasc|aac_adtstoasc[^\r\n]*not supported|Error initializing bitstream filter:\s*aac_adtstoasc)/i.test(stderrTail)) {
-          run.aacBsfIncompatible = true
+
+      if (input.rtmp) {
+        const effectiveCodecHint = input.rtmp.videoCodecHint ?? session.rtmpVideoCodecHint
+        const rtmpSource: RtmpSource = {
+          ...input.rtmp,
+          ...(run.expectVideo ? { expectVideo: true } : {}),
+          ...(input.rtmp.expectAudio || session.rtmpExpectAudio ? { expectAudio: true } : {}),
+          ...(effectiveCodecHint ? { videoCodecHint: effectiveCodecHint } : {}),
+          onMediaHint: (hint: RtmpMediaHint) => {
+            input.rtmp?.onMediaHint?.(hint)
+            if (!this.current(session, run) || run.finishing) return
+            if (hint.expectVideo !== undefined) session.rtmpExpectVideo = hint.expectVideo
+            if (hint.expectAudio !== undefined) session.rtmpExpectAudio = hint.expectAudio
+            if (hint.videoCodec === 'hevc') session.rtmpVideoCodecHint = 'hevc'
+            else if (hint.videoCodec === null) session.rtmpVideoCodecHint = undefined
+            if (hint.relaunch) run.rtmpMediaHintRelaunch = true
+          },
         }
-        const failure = classifyFfmpegStderr(chunk)
-        if (failure) {
-          const nextFailure = run.proxy && failure.stage === 'connect' && failure.code !== 'tls-certificate'
-            ? { ...classifyNetworkFailure(undefined, 'proxy'), detail: failure.detail } : failure
-          if (!isNonRetryableStreamFailure(run.stderrFailure) || isNonRetryableStreamFailure(nextFailure)) {
-            run.stderrFailure = nextFailure
-            run.stderrFailureVersion += 1
-            run.stderrFailureBaselineSeq = undefined
-            run.stderrFailureSealedCount = 0
+        const configuredStall = session.media?.stallTimeoutMs
+        const rtmpIdleTimeoutMs = configuredStall !== undefined && configuredStall > 0
+          ? configuredStall
+          : (session.media?.requestTimeoutMs && session.media.requestTimeoutMs > 0 ? session.media.requestTimeoutMs : this.stallMs)
+        let spawned = false
+        let mediaPipe: Writable | undefined
+        const createOutput = (info: RtmpMediaInfo): Writable => {
+          if (spawned || !this.current(session, run) || run.finishing) {
+            throw new StreamFailureError({ stage: 'playback-not-ready', code: 'buffer-failed', message: 'RTMP 缓冲会话已结束' })
           }
-        }
-      })
-      child.stderr?.resume()
-      let progress = ''
-      child.stdout?.on('data', data => {
-        if (!this.current(session, run) || run.finishing) return
-        // FFmpeg's progress pipe contains generated keys and numbers, never upstream URLs.
-        progress = (progress + String(data)).slice(-4096)
-        const lines = progress.split(/\r?\n/)
-        progress = lines.pop() ?? ''
-        for (const line of lines) {
-          const match = /^(frame|out_time_us|total_size|progress)=([^\r\n]+)$/.exec(line)
-          if (!match) continue
-          if (match[1] === 'frame') {
-            if (!/^\d{1,16}$/.test(match[2]!)) continue
-            const value = Number(match[2])
-            if (!Number.isSafeInteger(value)) continue
-            run.seenFrameMetric = true
-            run.audioOnly = false
-            if (value > run.frame) { run.frame = value; run.hasVideo = true; run.packetProgressed = true; run.packetProgressCount += 1; run.lastPacketProgress = this.clock.now() }
-          } else if (match[1] === 'out_time_us') {
-            if (!/^\d{1,16}$/.test(match[2]!)) continue
-            const value = Number(match[2])
-            if (!Number.isSafeInteger(value)) continue
-            if (value > run.outputTime) { run.outputTime = value; run.packetProgressed = true; run.packetProgressCount += 1; run.lastPacketProgress = this.clock.now() }
-          } else if (match[1] === 'total_size') {
-            if (!/^\d{1,16}$/.test(match[2]!)) continue
-            const value = Number(match[2])
-            if (!Number.isSafeInteger(value)) continue
-            if (value > run.lastTotalSize) { run.lastTotalSize = value; run.lastBytesProgress = this.clock.now() }
-          } else if (match[1] === 'progress' && (match[2] === 'continue' || match[2] === 'end')) {
-            // FFmpeg always emits `frame=` before `progress=` when any video stream is mapped.
-            // Advancing `out_time_us` with a completed progress block and no `frame=` metric identifies an audio-only stream.
-            if (!run.seenFrameMetric && run.outputTime > 0) run.audioOnly = true
+          spawned = true
+          if (info.hasVideo) {
+            run.expectVideo = true
+            session.rtmpExpectVideo = true
           }
+          if (info.hasAudio) {
+            session.rtmpExpectAudio = true
+          }
+          const resolvedVideoCodec: BufferInput['videoCodec'] = info.videoCodec === 'hevc' ? 'hevc' : undefined
+          const spawnInput: BufferInput = { ...input, videoCodec: resolvedVideoCodec }
+          run.videoCodec = resolvedVideoCodec
+          const spawnArgs = buildFfmpegArgs(spawnInput, run.directory, run.id, undefined, true, false)
+          const child = this.spawnAndAttachFfmpeg(session, run, tool, spawnArgs, spawnInput)
+          const stdin = child.stdin
+          if (!stdin) {
+            throw new StreamFailureError({ stage: 'playback-not-ready', code: 'buffer-failed', message: '无法创建 RTMP 媒体管道' })
+          }
+          // Pending OS writes can report EPIPE after cancellation or early ffmpeg exit.
+          stdin.on('error', () => {})
+          mediaPipe = stdin
+          this.attachWatcher(session, run)
+          return stdin
         }
+        // Start polling BEFORE pullRtmp spawns FFmpeg so pre-media connection/handshake stalls stay bounded.
         this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
-      })
+        this.schedulePoll(session, run)
+        run.pulling = (this.options.pullRtmp ?? pullRtmp)(rtmpSource, {
+          createOutput,
+          signal: run.abort!.signal,
+          network: input.network,
+          resolve: this.options.dns,
+          ...(input.rtmp.maxRedirects !== undefined ? { maxRedirects: input.rtmp.maxRedirects } : {}),
+          idleTimeoutMs: rtmpIdleTimeoutMs,
+          backpressureTimeoutMs: 0,
+          ignoreOutputEpipe: true,
+          onBytes: bytes => {
+            if (bytes > 0 && this.current(session, run) && !run.finishing) {
+              run.lastBytesProgress = this.clock.now()
+            }
+          },
+          onPipeWrite: bytes => {
+            if (bytes > 0 && this.current(session, run) && !run.finishing) {
+              run.lastPipeWriteProgress = this.clock.now()
+            }
+          },
+        }).then(result => {
+          if (result?.kind === 'media-hint-relaunch') run.rtmpMediaHintRelaunch = true
+          if (mediaPipe && !mediaPipe.destroyed && !mediaPipe.writableEnded) mediaPipe.end()
+          if (!this.current(session, run) || run.finishing) return
+          if (result?.kind === 'media-hint-relaunch') return this.finish(session, run, 'rtmp-media-hint-relaunch')
+          if (!run.child) return this.finish(session, run, 'rtmp-ended')
+        }, error => {
+          // Record failure BEFORE destroying mediaPipe so any synchronous child close observes run.failure.
+          if (this.current(session, run) && !run.finishing) {
+            run.failure = classifyNetworkFailure(error)
+          }
+          if (mediaPipe && !mediaPipe.destroyed) mediaPipe.destroy()
+          if (!this.current(session, run) || run.finishing) return
+          return this.finish(session, run, 'rtmp-pull-failed')
+        })
+        return
+      }
+
+      const child = this.spawnAndAttachFfmpeg(session, run, tool, args, input)
       if (input.adaptive) {
         const video = child.stdin
         const audio = run.transport?.audio ?? child.stdio?.[3] as Writable | undefined
@@ -754,7 +896,8 @@ export class BufferManager {
   }
 
   private isReady(session: RoleSession, run: Run): boolean {
-    return (run.hasVideo || run.audioOnly) && run.lastSequence >= 0 && session.segments.length > 0 && duration(session.segments) >= this.ready
+    const playable = run.hasVideo || (run.audioOnly && !run.expectVideo)
+    return playable && run.lastSequence >= 0 && session.segments.length > 0 && duration(session.segments) >= this.ready
   }
 
   private schedulePoll(session: RoleSession, run: Run): void {
@@ -776,7 +919,7 @@ export class BufferManager {
           }
         } catch { /* Metrics cannot interrupt polling. */ }
       }
-      const readyBefore = (run.hasVideo || run.audioOnly) && run.lastSequence >= 0
+      const readyBefore = (run.hasVideo || (run.audioOnly && !run.expectVideo)) && run.lastSequence >= 0
       const isReconnectOrRetry = session.segments.length > 0 || run.id > 0 || session.attempts > 0
       // Copy mode closes a segment only at the next keyframe. Active progress across
       // bytes, pipe writes and FFmpeg packets protects slow startups and long GOPs,
@@ -802,7 +945,7 @@ export class BufferManager {
       // Under zero-config startupTimeoutMs=0, actively advancing FFmpeg packet progress protects
       // ultra-long GOP copy-mode streams waiting for their first keyframe; silent/half-open runs
       // are bounded by `idle`, and packetless/stuck demuxers remain bounded by `firstSegmentMs`.
-      const activePacketProgress = run.packetProgressed && stallMs > 0 && now - run.lastPacketProgress < stallMs
+      const activePacketProgress = run.packetProgressed && (!run.expectVideo || run.hasVideo) && stallMs > 0 && now - run.lastPacketProgress < stallMs
       const sealBudget = !readyBefore
         ? (explicitStartup || !activePacketProgress ? firstSegmentMs : 0)
         : stallMs > 0 ? Math.max(stallMs, lastDuration * 2000 + 10_000) : 0
@@ -842,6 +985,11 @@ export class BufferManager {
   }
   private async readAndPublish(session: RoleSession, run: Run, force = false): Promise<void> {
     if (!this.current(session, run)) return
+    // When video is required for this run, withhold manifest/segment publication until FFmpeg confirms video frames.
+    if (run.expectVideo && !run.hasVideo) {
+      await this.evictDiscarded(session)
+      return
+    }
     const readStartVersion = run.stderrFailureVersion
     const manifest = path.join(run.directory, `raw_${run.id}.m3u8`)
     let parsed: ManifestReadResult
@@ -970,7 +1118,7 @@ export class BufferManager {
       run.firstProgress ??= now
       // A genuinely stable run resets the consecutive-failure budget. A brief
       // successful reconnect must not create an endless rapid restart loop.
-      if (now - run.firstProgress >= 30_000) { session.attempts = 0; session.adaptiveAttempts = 0 }
+      if (now - run.firstProgress >= 30_000) { session.attempts = 0; session.adaptiveAttempts = 0; session.rtmpHintRelaunches = 0 }
       const firstPublishOfRun = !run.published
       const candidateUrlFor = (s: RoleSession) => s.url ?? `app://app/buffer/${this.sessionId}/${s.role}/${s.generation}/index.m3u8`
       const populateSegmentCache = () => {
@@ -1135,6 +1283,26 @@ export class BufferManager {
       await rm(path.join(run.directory, `raw_${run.id}.m3u8`), { force: true, maxRetries: 4, retryDelay: 25 }).catch(() => {})
       if (run.directory !== session.directory) {
         this.retireDirectoryInBackground(run.directory)
+      } else {
+        // Remove unpublished init/segment/temp artifacts produced by this run (e.g. video-gated RTMP runs)
+        // while preserving every segment and init still referenced by the active playlist or grace queue.
+        const retained = new Set<string>()
+        for (const seg of session.segments) {
+          retained.add(seg.uri)
+          if (seg.init) retained.add(seg.init)
+        }
+        for (const disc of session.discarded) retained.add(disc.uri)
+        const initPrefix = `init_${run.id}.mp4`
+        const segPrefix = `segment_${run.id}_`
+        const rawPrefix = `raw_${run.id}.m3u8`
+        const entries = await readdir(run.directory).catch(() => [] as string[])
+        await Promise.all(entries.map(name => {
+          if (retained.has(name)) return Promise.resolve()
+          if (name === initPrefix || name.startsWith(`${initPrefix}.`) || name.startsWith(segPrefix) || name.startsWith(rawPrefix)) {
+            return rm(path.join(run.directory, name), { force: true, maxRetries: 4, retryDelay: 25 }).catch(() => {})
+          }
+          return Promise.resolve()
+        }))
       }
     } catch { this.fail(session, 'buffer-write-failed', gatewayFailureBeforeKill); return }
     if (!this.current(session, run)) return
@@ -1144,13 +1312,49 @@ export class BufferManager {
       : gatewayFailureAfterKill
     const mergedFailure = selectRunFailure(run.failure, run.stderrFailure, gatewayFailure)
     run.failure = mergedFailure
+    // Planned RTMP media-hint relaunch (e.g. late video or HEVC/AVC mismatch) takes priority when no real error occurred.
+    if (run.isRtmp && !mergedFailure && (reason === 'rtmp-media-hint-relaunch' || run.rtmpMediaHintRelaunch)) {
+      if (session.rtmpHintRelaunches < 2) {
+        session.rtmpHintRelaunches += 1
+        this.emit(session, session.segments.length > 0 ? 'reconnecting' : 'buffering')
+        session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session) }, 0)
+        return
+      }
+      const hintFailure: StreamFailure = {
+        stage: 'connect',
+        code: 'media-format-invalid',
+        message: 'RTMP 媒体参数反复变化，无法稳定解码',
+        nonRetryable: true,
+      }
+      run.failure = hintFailure
+      this.emit(session, 'failed', { reason: hintFailure.code, failure: hintFailure, retriesRemaining: 0 })
+      return
+    }
+    // Missing-video inference applies ONLY when no real failure was recorded in run.failure / stderrFailure / gatewayFailure.
+    if (
+      run.isRtmp
+      && !mergedFailure
+      && run.expectVideo
+      && !run.hasVideo
+      && (run.rtmpMissingVideo || reason === 'rtmp-missing-video' || run.audioOnly || (Boolean(run.child) && run.exited && run.exitCode === 0 && run.exitSignal === null))
+    ) {
+      const missingVideoFailure: StreamFailure = {
+        stage: 'connect',
+        code: 'media-format-invalid',
+        message: 'RTMP 流未能产出视频画面，已停止重试',
+        nonRetryable: true,
+      }
+      run.failure = missingVideoFailure
+      this.emit(session, 'failed', { reason: missingVideoFailure.code, failure: missingVideoFailure, retriesRemaining: 0 })
+      return
+    }
     const failure = mergedFailure ?? classifyNetworkFailure(undefined,
       reason === 'source-resolve-failed' ? 'resolve' : reason === 'upstream-stalled' ? 'stall'
-        : !(run.hasVideo || run.audioOnly) || run.lastSequence < 0 ? 'playback-not-ready' : 'connect')
+        : !(run.hasVideo || (run.audioOnly && !run.expectVideo)) || run.lastSequence < 0 ? 'playback-not-ready' : 'connect')
     // Deterministic platform/account/room refusals and unsupported proxy configurations
     // require user action; stop reconnecting immediately even after playback has started,
     // before any AAC fallback or unlimited reconnectAttempts=0 retry.
-    if (isNonRetryableStreamFailure(failure)) {
+    if (isNonRetryableStreamFailure(failure) || (run.isRtmp && NON_RETRYABLE_RTMP_BUFFER_CODES.has(failure.code))) {
       this.emit(session, 'failed', { reason: failure.reason ?? failure.code, failure, retriesRemaining: 0 })
       return
     }
@@ -1839,6 +2043,7 @@ export async function readIncrementalManifest(
 }
 
 export function buildFfmpegArgs(input: BufferInput, directory: string, runId: number, audioInput = 'pipe:3', forceFmp4 = false, useAacAdtsBsf = true): string[] {
+  if (input.adaptive && input.rtmp) throw new Error('invalid buffer input')
   const aacBsf = useAacAdtsBsf && input.aacAdtsToAsc !== false
   if (input.adaptive) {
     if (!['webm', 'mp4'].includes(input.adaptive.videoContainer)) throw new Error('invalid adaptive input')
@@ -1854,6 +2059,16 @@ export function buildFfmpegArgs(input: BufferInput, directory: string, runId: nu
       '-protocol_whitelist', audioInput === 'pipe:3' ? 'pipe' : 'file',
       '-analyzeduration', '1000000', '-probesize', '1048576', '-f', 'mov', '-i', audioInput,
       '-map', '0:v:0', '-map', '1:a:0', ...hlsOutput(directory, runId, true, true, false, aacBsf)]
+  }
+  if (input.rtmp) {
+    if (!parseRtmpUrl(input.rtmp.url).ok || (input.url && !parseRtmpUrl(input.url).ok)) throw new Error('invalid rtmp input')
+    const hevc = input.videoCodec === 'hevc'
+    // Always output fMP4 for RTMP (supports H.264/HEVC/AV1/VP9 and init rotation)
+    // and omit `aac_adtstoasc` because FLV carries AudioSpecificConfig.
+    return ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-progress', 'pipe:1', '-stats_period', '0.5',
+      '-protocol_whitelist', 'pipe', '-analyzeduration', '2000000', '-probesize', '2097152',
+      '-f', 'flv', '-i', 'pipe:0',
+      '-map', '0:v:0?', '-map', '0:a:0?', ...hlsOutput(directory, runId, true, false, hevc, false)]
   }
   const dual = Boolean(input.audioUrl)
   const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-progress', 'pipe:1', '-stats_period', '0.5']

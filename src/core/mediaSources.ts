@@ -9,6 +9,7 @@
 
 import type { MediaDescriptor, MediaKind, PlatformId } from './types'
 import { parseDouyinInput } from './douyinInput'
+import { isRtmpScheme, parseRtmpUrl } from './rtmpUrl'
 
 export const PLATFORM_LABEL: Record<PlatformId, string> = {
   youtube: 'YouTube', twitch: 'Twitch', douyu: '斗鱼', bilibili: '哔哩哔哩', huya: '虎牙', douyin: '抖音',
@@ -75,7 +76,28 @@ export function parseSourceInput(raw: string): SourceParseResult {
     return {
       ok: false,
       reason: 'unsupported-scheme',
-      message: '请使用 HTTP/HTTPS 链接',
+      message: '请使用 HTTP/HTTPS 或 RTMP/RTMPS 链接',
+    }
+  }
+
+  if (isRtmpScheme(input)) {
+    // Pass raw untrimmed input so leading/trailing control characters are rejected.
+    const rtmp = parseRtmpUrl(raw)
+    if (!rtmp.ok) {
+      return {
+        ok: false,
+        reason: rtmp.reason === 'bad-scheme' ? 'unsupported-scheme' : 'not-a-url',
+        message: rtmp.message,
+      }
+    }
+    return {
+      ok: true,
+      platform: 'direct',
+      kind: 'progressive',
+      url: rtmp.url.href,
+      needsResolve: true,
+      suggestProxy: true,
+      label: rtmp.url.hostname,
     }
   }
 
@@ -90,7 +112,7 @@ export function parseSourceInput(raw: string): SourceParseResult {
     return {
       ok: false,
       reason: 'unsupported-scheme',
-      message: `不支持 ${url.protocol} 协议，请使用 HTTP/HTTPS 链接`,
+      message: `不支持 ${url.protocol} 协议，请使用 HTTP/HTTPS 或 RTMP/RTMPS 链接`,
     }
   }
 
