@@ -15,7 +15,7 @@ import { AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS, DEFA
 import { StreamFailureError, classifyNetworkFailure } from './networkFailure'
 import { hostAllowed, type RequestPolicy } from './config'
 import { mediaEntry, type MediaAccess } from './mediaAccess'
-import { mediaSourceRule, mediaTlsPolicy, timeoutSignal } from './mediaNetworkOptions'
+import { credentialedHttpsProxy, mediaSourceRule, mediaTlsPolicy, timeoutSignal } from './mediaNetworkOptions'
 import { mediaUrlCredentials, sensitiveHeader, withoutSourceCredentials } from './mediaCredentials'
 
 export type UrlRejection =
@@ -303,6 +303,8 @@ export async function safeFetch(
         throw new StreamFailureError({ stage: 'proxy', code: route.reason === 'socks4-unsupported' ? 'socks4-unsupported' : 'proxy-type-unsupported',
           message: route.reason === 'socks4-unsupported' ? '系统代理要求 SOCKS4，当前不支持，请在代理软件中改用 SOCKS5 或 HTTP' : '系统代理类型不受支持，请检查代理设置' })
       }
+      const routeTls = route.kind === 'http' && credentialedHttpsProxy(route.proxyUrl)
+        ? { ...tls, verifyProxyTls: true } : tls
       const check = await withSignal(() => resolveTarget(syntax.url, resolve, routeUsesRemoteDns(route)), signal)
       if (!check.ok) throw new ProxyError(check.reason, check.detail, 403)
       if (access && !media?.allowPrivate && !access.scope.permits(check.url, check.addresses, access.entry && hop === 0, false)) {
@@ -310,9 +312,9 @@ export async function safeFetch(
       }
       signal.throwIfAborted()
       const pooled = options.dispatcherPool !== undefined
-      const dispatcher = options.dispatcherPool?.get(check.url, check.addresses, timeoutMs, route, options.connectionScope, tls, options.maxHeaderSize)
-        ?? (route.kind !== 'direct' ? createProxyDispatcher(route, timeoutMs, 1, tls, options.maxHeaderSize, 4_000)
-          : createPinnedDispatcher(check.url.hostname, check.addresses, timeoutMs, 4000, 1, tls.verifyTls, options.maxHeaderSize))
+      const dispatcher = options.dispatcherPool?.get(check.url, check.addresses, timeoutMs, route, options.connectionScope, routeTls, options.maxHeaderSize)
+        ?? (route.kind !== 'direct' ? createProxyDispatcher(route, timeoutMs, 1, routeTls, options.maxHeaderSize, 4_000)
+          : createPinnedDispatcher(check.url.hostname, check.addresses, timeoutMs, 4000, 1, routeTls.verifyTls, options.maxHeaderSize))
       const abort = () => { void dispatcher.destroy().catch(() => {}) }
       if (!pooled) signal.addEventListener('abort', abort, { once: true })
       try {

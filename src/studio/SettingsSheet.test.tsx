@@ -10,7 +10,7 @@ import { apiClient } from '../app/apiClient'
 import { forgetAll, remember } from '../app/remembered'
 import { DEFAULT_SETTINGS, loadSettings } from '../app/settings'
 import { SettingsSheet } from './SettingsSheet'
-import { DEFAULT_MEDIA_NETWORK } from '../../server/mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, MASKED_PROXY_PREFIX } from '../../server/mediaNetworkOptions'
 import type { NetworkPreferenceState } from '../../electron/networkPreferences'
 import type { HardwareAccelerationState } from '../../electron/startupGuard'
 
@@ -530,6 +530,83 @@ describe('network settings draft', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
     await screen.findByText('网络设置已保存')
     expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { sourceRules: { upsert: [], remove: [rule.origin] } } })
+  })
+
+  it('edits, masks, toggles visibility, validates and clears YouTube/Twitch dedicated proxies without Step-2 switches', async () => {
+    const maskedYoutube = `${MASKED_PROXY_PREFIX}http://127.0.0.1:7891`
+    const initial: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: {
+        ...DEFAULT_MEDIA_NETWORK,
+        routing: 'platform',
+        youtubeProxyUrl: maskedYoutube,
+        twitchProxyUrl: 'socks5://127.0.0.1:7892',
+      },
+    }
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+    mount()
+    generalPage('网络')
+
+    const ytInput = await screen.findByLabelText('YouTube 专用代理地址') as HTMLInputElement
+    const twInput = screen.getByLabelText('Twitch 专用代理地址') as HTMLInputElement
+    // Untouched masked sentinel shows in text mode with saved-credential hint; untouched plain proxy shows in text mode.
+    expect(ytInput.type).toBe('text')
+    expect(ytInput.value).toBe(maskedYoutube)
+    expect(screen.getByText(/已保存带账号凭据的代理地址/)).toBeInTheDocument()
+    expect(twInput.type).toBe('text')
+    expect(twInput.value).toBe('socks5://127.0.0.1:7892')
+    // Step-2 switches must not exist in Step 1.
+    expect(screen.queryByRole('switch', { name: /Twitch 视频分片尝试直连/ })).toBeNull()
+    expect(screen.queryByRole('switch', { name: /YouTube 省流编码优先/ })).toBeNull()
+
+    // Unrelated change does NOT resend untouched masked youtubeProxyUrl.
+    save.mockResolvedValueOnce({ ok: true, value: { ...initial, media: { ...initial.media!, fallbackDirect: true } } })
+    fireEvent.click(screen.getByRole('switch', { name: '代理连接失败后允许直连' }))
+    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { fallbackDirect: true } } })
+
+    // Editing the masked sentinel switches to password input, hides saved hint, and blocks saving.
+    fireEvent.change(ytInput, { target: { value: `${MASKED_PROXY_PREFIX}http://alice:123` } })
+    expect(ytInput.type).toBe('password')
+    expect(screen.queryByText(/已保存带账号凭据的代理地址/)).toBeNull()
+    const revealYt = screen.getByRole('button', { name: '显示YouTube 专用代理地址' })
+    fireEvent.click(revealYt)
+    expect(ytInput.type).toBe('text')
+    expect(screen.getByRole('button', { name: '隐藏YouTube 专用代理地址' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('请重新输入完整的代理地址和凭据，或清空该地址')
+    expect(save).toHaveBeenCalledTimes(1)
+
+    // Typing a partial numeric password defaults to password input (after clearing resets reveal state).
+    fireEvent.change(ytInput, { target: { value: '' } })
+    fireEvent.change(ytInput, { target: { value: 'http://alice:123' } })
+    expect(ytInput.type).toBe('password')
+
+    // Invalid dedicated proxy stays blocked even after switching routing away from platform.
+    fireEvent.change(ytInput, { target: { value: 'socks4://127.0.0.1:1080' } })
+    fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'direct' } })
+    expect(screen.queryByLabelText('YouTube 专用代理地址')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('请检查 YouTube 专用代理地址，仅支持 HTTP、HTTPS 和 SOCKS5')
+    expect(save).toHaveBeenCalledTimes(1)
+
+    // Switching back to platform preserves the draft; single-sided credentials save cleanly, and clearing sends ''.
+    fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'platform' } })
+    const restoredYt = screen.getByLabelText('YouTube 专用代理地址') as HTMLInputElement
+    expect(restoredYt.value).toBe('socks4://127.0.0.1:1080')
+    fireEvent.change(restoredYt, { target: { value: 'http://user:@127.0.0.1:7891' } })
+    fireEvent.change(screen.getByLabelText('Twitch 专用代理地址'), { target: { value: '' } })
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...initial, media: { ...initial.media!, fallbackDirect: true, youtubeProxyUrl: maskedYoutube, twitchProxyUrl: undefined } },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenLastCalledWith({
+      patch: { media: { youtubeProxyUrl: 'http://user:@127.0.0.1:7891', twitchProxyUrl: '' } },
+    })
   })
 })
 

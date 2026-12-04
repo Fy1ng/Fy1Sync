@@ -3,7 +3,26 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CookieStore } from './cookies'
-import { containedPath, LEGACY_COOKIES_DIR, LOGIN_COOKIES_DIR, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
+import {
+  containedPath,
+  ensurePrivateDirectory,
+  LEGACY_COOKIES_DIR,
+  LOGIN_COOKIES_DIR,
+  migrateLegacyCookieDirectory,
+  parseWindowsSddl,
+  privateDirectory,
+  validateWindowsAncestorReport,
+  validateWindowsExistingUnmodifiedTarget,
+  validateWindowsPrivateReport,
+  verifyAndHardenExistingPrivateFile,
+  verifyAndHardenExistingPrivateFileSync,
+  verifyPrivateFilePermissions,
+  WINDOWS_ADMINISTRATORS_SID,
+  WINDOWS_SYSTEM_SID,
+  WINDOWS_TRUSTED_INSTALLER_SID,
+  writePrivateFileAtomic,
+  type WindowsAclReport,
+} from './privateStorage'
 
 let root: string
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'app-storage-test-')) })
@@ -336,4 +355,177 @@ describe('legacy cookies directory migration', () => {
       renameSpy.mockRestore()
     }
   })
+})
+
+describe('private ACL parsing and kernel-atomic storage verification', () => {
+  const userSid = 'S-1-5-21-1000-2000-3000-1001'
+  const otherUserSid = 'S-1-5-21-1000-2000-3000-1002'
+  const fullRights = 0x1f01ff
+
+  const report = (overrides: Partial<WindowsAclReport>): WindowsAclReport => ({
+    reparse: false,
+    ownerSid: userSid,
+    protected: true,
+    rules: [
+      { sid: userSid, type: 'Allow', rights: fullRights, inheritance: 0, propagation: 0, inherited: false },
+      { sid: WINDOWS_SYSTEM_SID, type: 'Allow', rights: fullRights, inheritance: 0, propagation: 0, inherited: false },
+    ],
+    sddl: `O:${userSid}D:P(A;;FA;;;${userSid})(A;;FA;;;SY)`,
+    ...overrides,
+  })
+
+  it('parses valid protected SDDL and fails closed on unknown ACE types, flags or trustees', () => {
+    const parsed = parseWindowsSddl(`O:${userSid}G:SYD:P(A;OICI;FA;;;${userSid})(A;OICI;FA;;;SY)`)
+    expect(parsed.ownerSid).toBe(userSid)
+    expect(parsed.protected).toBe(true)
+    expect(parsed.aces).toHaveLength(2)
+    expect(parsed.aces[1]?.trusteeSid).toBe(WINDOWS_SYSTEM_SID)
+
+    for (const invalid of [
+      '',
+      'D:P(A;;FA;;;SY)',
+      `O:ZZD:P(A;;FA;;;${userSid})`,
+      `O:${userSid}D:P(XA;;FA;;;${userSid};(Member_of {SID(WD)}))`,
+      `O:${userSid}D:P(A;ZZ;FA;;;${userSid})`,
+      `O:${userSid}D:P(A;;ZZ;;;${userSid})`,
+      `O:${userSid}D:P(A;;FA;;;ZZ)`,
+    ]) {
+      expect(() => parseWindowsSddl(invalid)).toThrow('私有存储权限校验失败')
+    }
+  })
+
+  it('validates protected file and directory reports while rejecting inheritance, foreign owners or broad trustees', () => {
+    expect(() => validateWindowsPrivateReport(report({}), 'file', userSid, userSid)).not.toThrow()
+    expect(() => validateWindowsPrivateReport(report({
+      rules: [
+        { sid: userSid, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+        { sid: WINDOWS_SYSTEM_SID, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+      ],
+      sddl: `O:${userSid}D:P(A;OICI;FA;;;${userSid})(A;OICI;FA;;;SY)`,
+    }), 'directory', userSid, userSid)).not.toThrow()
+
+    // Missing OI/CI on directory is rejected.
+    expect(() => validateWindowsPrivateReport(report({}), 'directory', userSid, userSid)).toThrow('私有存储权限校验失败')
+    // Unprotected DACL or inherited ACE is rejected.
+    expect(() => validateWindowsPrivateReport(report({ protected: false, sddl: `O:${userSid}D:(A;;FA;;;${userSid})` }), 'file', userSid, userSid)).toThrow('私有存储权限校验失败')
+    expect(() => validateWindowsPrivateReport(report({ sddl: `O:${userSid}D:P(A;ID;FA;;;${userSid})(A;;FA;;;SY)` }), 'file', userSid, userSid)).toThrow('私有存储权限校验失败')
+    // Broad trustee (Everyone / Authenticated Users / another user) is rejected.
+    expect(() => validateWindowsPrivateReport(report({
+      sddl: `O:${userSid}D:P(A;;FA;;;${userSid})(A;;FR;;;WD)`,
+    }), 'file', userSid, userSid)).toThrow('私有存储权限校验失败')
+    expect(() => validateWindowsPrivateReport(report({
+      sddl: `O:${userSid}D:P(A;;FA;;;${userSid})(A;;FR;;;${otherUserSid})`,
+    }), 'file', userSid, userSid)).toThrow('私有存储权限校验失败')
+    // Foreign owner is rejected.
+    expect(() => validateWindowsPrivateReport(report({
+      ownerSid: otherUserSid,
+      sddl: `O:${otherUserSid}D:P(A;;FA;;;${userSid})(A;;FA;;;SY)`,
+    }), 'file', userSid, userSid)).toThrow('私有存储权限校验失败')
+    // Reparse point is rejected.
+    expect(() => validateWindowsPrivateReport(report({ reparse: true }), 'file', userSid, userSid)).toThrow('私有存储权限校验失败')
+  })
+
+  it('validates ancestor chains including stock C:\\ and rejects shared writable parents', () => {
+    // Stock Windows C:\ owned by TrustedInstaller with Authenticated Users AppendData (LC = 0x4) only.
+    const volumeRoot: WindowsAclReport = {
+      isRoot: true,
+      reparse: false,
+      ownerSid: WINDOWS_TRUSTED_INSTALLER_SID,
+      protected: false,
+      rules: [
+        { sid: WINDOWS_SYSTEM_SID, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+        { sid: WINDOWS_ADMINISTRATORS_SID, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+        { sid: 'S-1-5-11', type: 'Allow', rights: 0x4, inheritance: 0, propagation: 0, inherited: false },
+      ],
+      sddl: `O:${WINDOWS_TRUSTED_INSTALLER_SID}D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;LC;;;AU)`,
+    }
+    expect(() => validateWindowsAncestorReport(volumeRoot, 'root', userSid, userSid)).not.toThrow()
+    // The same LC (AppendData) on a non-root directory (e.g. C:\Shared) must be rejected.
+    expect(() => validateWindowsAncestorReport({ ...volumeRoot, isRoot: false }, 'operationDir', userSid, userSid)).toThrow('私有存储权限校验失败')
+    expect(() => validateWindowsAncestorReport({ ...volumeRoot, isRoot: false }, 'ancestor', userSid, userSid)).toThrow('私有存储权限校验失败')
+
+    // Read-only peer accounts on parent/profile directories (RX / LO) are permitted.
+    const userTempParent: WindowsAclReport = {
+      reparse: false,
+      ownerSid: userSid,
+      protected: false,
+      rules: [
+        { sid: userSid, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+        { sid: otherUserSid, type: 'Allow', rights: 0x1200a9, inheritance: 3, propagation: 0, inherited: false },
+      ],
+      sddl: `O:${userSid}D:(A;OICI;FA;;;${userSid})(A;OICI;0x1200a9;;;${otherUserSid})`,
+    }
+    expect(() => validateWindowsAncestorReport(userTempParent, 'operationDir', userSid, userSid)).not.toThrow()
+
+    // Non-trusted principal with DeleteSubdirectoriesAndFiles (DC) or WriteData on ancestor is rejected.
+    const sharedParent: WindowsAclReport = {
+      reparse: false,
+      ownerSid: WINDOWS_ADMINISTRATORS_SID,
+      protected: false,
+      rules: [
+        { sid: 'S-1-5-32-545', type: 'Allow', rights: 0x40, inheritance: 0, propagation: 0, inherited: false },
+      ],
+      sddl: `O:BAD:(A;;DC;;;BU)`,
+    }
+    expect(() => validateWindowsAncestorReport(sharedParent, 'ancestor', userSid, userSid)).toThrow('私有存储权限校验失败')
+    // Untrusted owner on ancestor is rejected.
+    expect(() => validateWindowsAncestorReport({
+      ...userTempParent,
+      ownerSid: otherUserSid,
+      sddl: `O:${otherUserSid}D:(A;OICI;FA;;;${userSid})`,
+    }, 'ancestor', userSid, userSid)).toThrow('私有存储权限校验失败')
+  })
+
+  it('validates existing unmodified targets before trusting or hardening them', () => {
+    const inheritedReadable: WindowsAclReport = {
+      reparse: false,
+      ownerSid: userSid,
+      protected: false,
+      rules: [
+        { sid: userSid, type: 'Allow', rights: fullRights, inheritance: 0, propagation: 0, inherited: true },
+        { sid: otherUserSid, type: 'Allow', rights: 0x1200a9, inheritance: 0, propagation: 0, inherited: true },
+      ],
+      sddl: `O:${userSid}D:(A;ID;FA;;;${userSid})(A;ID;0x1200a9;;;${otherUserSid})`,
+    }
+    expect(() => validateWindowsExistingUnmodifiedTarget(inheritedReadable, userSid, userSid)).not.toThrow()
+
+    const peerWritable: WindowsAclReport = {
+      ...inheritedReadable,
+      rules: [
+        { sid: userSid, type: 'Allow', rights: fullRights, inheritance: 0, propagation: 0, inherited: true },
+        { sid: otherUserSid, type: 'Allow', rights: 0x1201bf, inheritance: 0, propagation: 0, inherited: true },
+      ],
+      sddl: `O:${userSid}D:(A;ID;FA;;;${userSid})(A;ID;0x1201bf;;;${otherUserSid})`,
+    }
+    expect(() => validateWindowsExistingUnmodifiedTarget(peerWritable, userSid, userSid)).toThrow('私有存储权限校验失败')
+  })
+
+  it('creates private directories and kernel-atomic files whose permissions survive atomic rename', async () => {
+    const privateDir = path.join(root, 'private-dir')
+    await ensurePrivateDirectory(privateDir)
+    await ensurePrivateDirectory(privateDir)
+
+    const tempFile = path.join(privateDir, 'payload.tmp')
+    const finalFile = path.join(privateDir, 'payload.json')
+    await writePrivateFileAtomic(tempFile, '{"secret":"ok"}')
+    expect(fs.readFileSync(tempFile, 'utf8')).toBe('{"secret":"ok"}')
+    // Exclusive CreateNew must refuse overwriting an existing file without deleting it.
+    await expect(writePrivateFileAtomic(tempFile, '{"overwrite":true}')).rejects.toThrow()
+    expect(fs.readFileSync(tempFile, 'utf8')).toBe('{"secret":"ok"}')
+
+    fs.renameSync(tempFile, finalFile)
+    await expect(verifyPrivateFilePermissions(finalFile)).resolves.toBeUndefined()
+    await expect(verifyAndHardenExistingPrivateFile(finalFile)).resolves.toBe(true)
+    expect(verifyAndHardenExistingPrivateFileSync(finalFile)).toBe(true)
+    expect(verifyAndHardenExistingPrivateFileSync(path.join(privateDir, 'missing.json'))).toBe(false)
+
+    // Rejects directory junction / symlink targets.
+    const linkDir = path.join(root, 'linked-private')
+    fs.symlinkSync(privateDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+    await expect(ensurePrivateDirectory(linkDir)).rejects.toThrow('私有存储权限校验失败')
+    // Even when the target config file does not exist (ENOENT), junction ancestors must still fail closed.
+    const missingUnderLink = path.join(linkDir, 'network-preferences.json')
+    await expect(verifyAndHardenExistingPrivateFile(missingUnderLink)).rejects.toThrow('私有存储权限校验失败')
+    expect(() => verifyAndHardenExistingPrivateFileSync(missingUnderLink)).toThrow('私有存储权限校验失败')
+  }, 20_000)
 })

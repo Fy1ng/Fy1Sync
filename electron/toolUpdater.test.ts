@@ -809,6 +809,47 @@ describe('tool updater proxy routing, strict TLS and error diagnostics', () => {
     expect(await describeToolUpdateEgress(directOnly.mediaContext('youtube'))).toMatchObject({ mode: 'direct', protocol: 'direct', label: '直接连接' })
   })
 
+  it('describes YouTube dedicated proxy egress without leaking credentials and fails closed on invalid youtubeProxyUrl even with fallbackDirect', async () => {
+    const f = await fixture()
+    for (const [youtubeProxyUrl, protocol, label] of [
+      ['http://alice:secret@127.0.0.1:7890', 'http', 'YouTube 专用 HTTP 代理'],
+      ['https://alice:secret@127.0.0.1:8443', 'https', 'YouTube 专用 HTTPS 代理'],
+      ['socks5://alice:secret@127.0.0.1:1080', 'socks5', 'YouTube 专用 SOCKS5 代理'],
+    ] as const) {
+      const policy = new NetworkPolicy(async () => 'DIRECT', () => 'direct', Date.now, 15_000, undefined, () => ({
+        ...DEFAULT_MEDIA_NETWORK,
+        routing: 'platform',
+        youtubeProxyUrl,
+        fallbackDirect: true,
+      }))
+      const egress = await describeToolUpdateEgress(policy.mediaContext('youtube'))
+      expect(egress).toMatchObject({ mode: 'platform', protocol, fallbackDirect: true, label: `${label}（代理不可达时可直连）` })
+      expect(JSON.stringify(egress)).not.toMatch(/alice|secret|127\.0\.0\.1|7890|8443|1080/)
+    }
+
+    // Invalid youtubeProxyUrl must never bypass to direct even when fallbackDirect is enabled.
+    const invalidPolicy = new NetworkPolicy(async () => 'DIRECT', () => 'direct', Date.now, 15_000, undefined, () => ({
+      ...DEFAULT_MEDIA_NETWORK,
+      routing: 'platform',
+      youtubeProxyUrl: 'http://user%ZZ:pass@127.0.0.1:7890',
+      fallbackDirect: true,
+    }))
+    const invalidEgress = await describeToolUpdateEgress(invalidPolicy.mediaContext('youtube'))
+    expect(invalidEgress).toMatchObject({
+      mode: 'platform',
+      protocol: 'unsupported',
+      problem: 'proxy-type-unsupported',
+      label: 'YouTube 专用代理配置无效',
+    })
+    expect(JSON.stringify(invalidEgress)).not.toMatch(/user%ZZ|pass|127\.0\.0\.1|7890/)
+
+    const updater = new ManagedYtdlp(f.root, { ...f.options, network: () => invalidPolicy.mediaContext('youtube'), verify: f.verify })
+    const result = await updater.update()
+    expect(result.phase).toBe('error')
+    expect(result.errorReason).toBe('proxy-unsupported')
+    expect(JSON.stringify(result)).not.toMatch(/user%ZZ|pass|127\.0\.0\.1|7890/)
+  })
+
   it('distinguishes plain HTTP 403 forbidden from rate-limited HTTP 403 and excludes arbitrary HTTP body text from errorDetail', async () => {
     const f = await fixture()
     await f.updater.update()

@@ -1,7 +1,7 @@
 /** Main-process services without Electron imports or a network listener. */
 
 import { InvalidNetworkPreferencePatch, isDomesticRouting, type NetworkPreferencePatch, type NetworkPreferencesService } from '../electron/networkPreferences'
-import { DEFAULT_MEDIA_NETWORK, timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, isOptionalMediaProxyKey, timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
 import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
 import { MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
 import { isRtmpScheme } from '../src/core/rtmpUrl'
@@ -130,7 +130,7 @@ function isNetworkPreferencePatch(value: unknown): value is NetworkPreferencePat
   const { domesticRouting, media, sourceRules } = value
   if (domesticRouting !== undefined && !isDomesticRouting(domesticRouting)) return false
   if (media !== undefined && (!record(media) || Object.entries(media).some(([key, field]) =>
-    key === 'sourceRules' || !Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) || field === undefined))) return false
+    key === 'sourceRules' || (!Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaProxyKey(key)) || field === undefined))) return false
   return sourceRules === undefined || (fields(sourceRules, ['upsert', 'remove'])
     && validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, sourceRules: sourceRules.upsert }) && Array.isArray(sourceRules.upsert)
     && Array.isArray(sourceRules.remove) && sourceRules.remove.every(origin => typeof origin === 'string'))
@@ -486,14 +486,30 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               if (!deps.networkPreferences) return fail('not-available', '网络设置不可用')
               try { return { ok: true, value: await deps.networkPreferences.patch(args.patch) } }
               catch (error) {
-                if (error instanceof InvalidNetworkPreferencePatch) return fail('invalid-arguments', '合并后的网络设置无效，请检查代理地址和来源规则')
+                if (error instanceof InvalidNetworkPreferencePatch) {
+                  const message = error.message && error.message !== 'Invalid network preferences'
+                    ? error.message
+                    : '合并后的网络设置无效，请检查代理地址和来源规则'
+                  return fail('invalid-arguments', message)
+                }
                 throw error
               }
             }
             if (!fields(args, ['domesticRouting'], ['media']) || !isDomesticRouting(args.domesticRouting)
-              || args.media !== undefined && !validMediaNetwork(args.media)) return fail('invalid-arguments', '网络设置无效')
-            return deps.networkPreferences ? { ok: true, value: await deps.networkPreferences.set(args.domesticRouting,
-              ...(args.media === undefined ? [] : [args.media])) } : fail('not-available', '网络设置不可用')
+              || args.media !== undefined && !validMediaNetwork(args.media, { allowMaskedProxy: true })) return fail('invalid-arguments', '网络设置无效')
+            if (!deps.networkPreferences) return fail('not-available', '网络设置不可用')
+            try {
+              return { ok: true, value: await deps.networkPreferences.set(args.domesticRouting,
+                ...(args.media === undefined ? [] : [args.media])) }
+            } catch (error) {
+              if (error instanceof InvalidNetworkPreferencePatch) {
+                const message = error.message && error.message !== 'Invalid network preferences'
+                  ? error.message
+                  : '网络设置无效'
+                return fail('invalid-arguments', message)
+              }
+              throw error
+            }
           }
           case 'getDecoderPreferences': {
             if (args !== undefined) return fail('invalid-arguments', '此接口不接受参数')

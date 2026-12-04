@@ -13,7 +13,7 @@ import { normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/pla
 import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/directStream'
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
-import { directNetwork, networkContext, type NetworkContext } from '../server/networkPolicy'
+import { directNetwork, networkContext, parseCustomProxyRoute, type NetworkContext } from '../server/networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, type StreamFailure } from '../server/networkFailure'
 import { isStreamId, type StreamId } from './streamIdentity'
 import type { BufferInput, BufferManager, BufferStartOptions, BufferState, BufferStreamMetadata, StagedBuffer } from './bufferManager'
@@ -2953,6 +2953,7 @@ function mediaNetworkConfigKey(network: NetworkContext): string {
     .update(JSON.stringify([
       network.media?.routing ?? 'platform',
       network.media?.proxyUrl ?? '',
+      network.media?.youtubeProxyUrl ?? '',
       Boolean(network.media?.fallbackDirect),
     ]))
     .digest('hex')
@@ -2979,13 +2980,14 @@ function fixedPolicyRouteDigest(network: NetworkContext): string | null {
   if (network === directNetwork) return DIRECT_ROUTE_DIGEST
   if (network.media?.fallbackDirect) return null
   if (network.media?.routing === 'direct') return DIRECT_ROUTE_DIGEST
-  if (network.media?.routing === 'custom' && network.media.proxyUrl) {
+  const fixedProxy = network.media?.routing === 'custom'
+    ? network.media.proxyUrl
+    : network.media?.routing === 'platform'
+      ? network.media.youtubeProxyUrl
+      : undefined
+  if (fixedProxy) {
     try {
-      const proxy = new URL(network.media.proxyUrl)
-      if (proxy.protocol === 'socks5:' && !proxy.port) proxy.port = '1080'
-      const kind = proxy.protocol === 'socks5:' ? 'socks5' : (proxy.protocol === 'http:' || proxy.protocol === 'https:' ? 'http' : null)
-      if (!kind) return null
-      return youtubeSingleRouteDigest({ kind, proxyUrl: proxy.href })
+      return youtubeSingleRouteDigest(parseCustomProxyRoute(fixedProxy))
     } catch {
       return null
     }

@@ -21,6 +21,8 @@ export interface MediaNetworkOptions {
   reconnectAttempts: number
   sourceRules?: MediaSourceRule[]
   maxExtraStreams?: number
+  youtubeProxyUrl?: string
+  twitchProxyUrl?: string
 }
 
 export const DEFAULT_MEDIA_NETWORK: Readonly<MediaNetworkOptions> = Object.freeze({
@@ -30,13 +32,73 @@ export const DEFAULT_MEDIA_NETWORK: Readonly<MediaNetworkOptions> = Object.freez
   sourceRules: [], maxExtraStreams: 0,
 })
 
-export function validMediaNetwork(value: unknown): value is MediaNetworkOptions {
+export const OPTIONAL_MEDIA_PROXY_KEYS = ['youtubeProxyUrl', 'twitchProxyUrl'] as const
+export type OptionalMediaProxyKey = (typeof OPTIONAL_MEDIA_PROXY_KEYS)[number]
+export const PROXY_URL_KEYS = ['proxyUrl', 'youtubeProxyUrl', 'twitchProxyUrl'] as const
+export type ProxyUrlKey = (typeof PROXY_URL_KEYS)[number]
+
+/** Unambiguous display sentinel (contains space, which validMediaProxyUrl strictly forbids). */
+export const MASKED_PROXY_PREFIX = '[已保存凭据] '
+
+export function isOptionalMediaProxyKey(key: string): key is OptionalMediaProxyKey {
+  return key === 'youtubeProxyUrl' || key === 'twitchProxyUrl'
+}
+
+export function proxyUrlHasCredentials(raw: string): boolean {
+  const url = URL.parse(raw)
+  return Boolean(url?.username || url?.password)
+}
+
+export function maskProxyUrlCredentials(raw: string): string {
+  const url = URL.parse(raw)
+  if (!url || (!url.username && !url.password)) return raw
+  url.username = ''
+  url.password = ''
+  const display = (url.protocol === 'http:' || url.protocol === 'https:') && url.pathname === '/' && !url.search && !url.hash
+    ? url.href.slice(0, -1)
+    : url.href
+  return `${MASKED_PROXY_PREFIX}${display}`
+}
+
+export function isMaskedProxyUrl(raw: string): boolean {
+  if (!raw.startsWith(MASKED_PROXY_PREFIX)) return false
+  const rest = raw.slice(MASKED_PROXY_PREFIX.length)
+  return validMediaProxyUrl(rest) && !proxyUrlHasCredentials(rest)
+}
+
+export function credentialedHttpsProxy(raw?: string): boolean {
+  return raw !== undefined && URL.parse(raw)?.protocol === 'https:' && proxyUrlHasCredentials(raw)
+}
+
+export function validMediaProxyUrl(raw: string): boolean {
+  if (raw.length > 8192 || /[\s\x00-\x1f\x7f]/.test(raw)) return false
+  try {
+    const url = new URL(raw)
+    return ['http:', 'https:', 'socks5:'].includes(url.protocol) && Boolean(url.hostname)
+      && ['', '/'].includes(url.pathname) && !url.search && !url.hash
+  } catch { return false }
+}
+
+export function normalizeMediaNetwork(media: MediaNetworkOptions): MediaNetworkOptions {
+  const normalized: MediaNetworkOptions = { ...media }
+  for (const key of OPTIONAL_MEDIA_PROXY_KEYS) {
+    if (!normalized[key]) delete normalized[key]
+  }
+  return normalized
+}
+
+export function validMediaNetwork(value: unknown, options: { allowMaskedProxy?: boolean } = {}): value is MediaNetworkOptions {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const item = value as Record<string, unknown>
-  if (Object.keys(item).some(key => !Object.hasOwn(DEFAULT_MEDIA_NETWORK, key))
+  if (Object.keys(item).some(key => !Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaProxyKey(key))
     || !Object.keys(DEFAULT_MEDIA_NETWORK).filter(key => !['sourceRules', 'maxExtraStreams'].includes(key)).every(key => Object.hasOwn(item, key))) return false
   if (typeof item.routing !== 'string' || !['platform', 'system', 'direct', 'custom'].includes(item.routing)
-    || typeof item.proxyUrl !== 'string' || item.proxyUrl.length > 8192) return false
+    || typeof item.proxyUrl !== 'string') return false
+  const validProxy = (raw: string): boolean => validMediaProxyUrl(raw) || (options.allowMaskedProxy === true && isMaskedProxyUrl(raw))
+  for (const key of OPTIONAL_MEDIA_PROXY_KEYS) {
+    const proxy = item[key]
+    if (Object.hasOwn(item, key) && (typeof proxy !== 'string' || (proxy !== '' && !validProxy(proxy)))) return false
+  }
   for (const key of ['fallbackDirect', 'verifyTls', 'verifyProxyTls', 'allowPrivate']) if (typeof item[key] !== 'boolean') return false
   for (const key of ['maxRedirects', 'requestTimeoutMs', 'startupTimeoutMs', 'stallTimeoutMs', 'reconnectAttempts']) {
     if (!Number.isSafeInteger(item[key]) || Number(item[key]) < 0 || Number(item[key]) > 2_147_483_647) return false
@@ -51,12 +113,7 @@ export function validMediaNetwork(value: unknown): value is MediaNetworkOptions 
     }
     if (JSON.stringify(item.sourceRules).length > 512 * 1024) return false
   }
-  if (!item.proxyUrl) return item.routing !== 'custom'
-  try {
-    const url = new URL(item.proxyUrl)
-    return ['http:', 'https:', 'socks5:'].includes(url.protocol) && Boolean(url.hostname)
-      && ['', '/'].includes(url.pathname) && !url.search && !url.hash && !/[\s\x00-\x1f\x7f]/.test(item.proxyUrl)
-  } catch { return false }
+  return item.proxyUrl ? validProxy(item.proxyUrl) : item.routing !== 'custom'
 }
 
 export interface MediaSourceRuleChanges { upsert: MediaSourceRule[]; remove: string[] }
