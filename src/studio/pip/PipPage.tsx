@@ -113,6 +113,8 @@ function statusText(state: PipState | null, error: string | null, ready: boolean
   return null
 }
 
+const DEFAULT_RESTORE_VOLUME = 0.5
+
 function PipControls({ video, state, apply }: {
   video: HTMLVideoElement | null
   state: PipState | null
@@ -121,16 +123,19 @@ function PipControls({ video, state, apply }: {
   const [paused, setPaused] = useState(true)
   const [volume, setVolume] = useState(1)
   const [muted, setMuted] = useState(false)
+  const lastAudibleVolume = useRef<number | null>(null)
   const [problem, setProblem, problemDetail] = useErrorState()
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
 
   useEffect(() => {
+    lastAudibleVolume.current = null
     if (!video) return
     const sync = (): void => {
       setPaused(video.paused)
       setVolume(video.volume)
       setMuted(video.muted)
+      if (!video.muted && video.volume > 0) lastAudibleVolume.current = video.volume
     }
     sync()
     const events = ['play', 'pause', 'playing', 'ended', 'volumechange', 'emptied']
@@ -144,6 +149,20 @@ function PipControls({ video, state, apply }: {
     else video.pause()
   }
 
+  const toggleMute = (): void => {
+    if (!video) return
+    if (video.muted || video.volume === 0) {
+      if (video.volume === 0) {
+        const restored = lastAudibleVolume.current
+        video.volume = restored !== null && restored > 0 ? restored : DEFAULT_RESTORE_VOLUME
+      }
+      video.muted = false
+    } else {
+      if (video.volume > 0) lastAudibleVolume.current = video.volume
+      video.muted = true
+    }
+  }
+
   const call = async (method: 'recoverEnhancedPip' | 'closeEnhancedPip'): Promise<void> => {
     setProblem(null)
     const result = await apiClient.feature(method, undefined).catch(caught => ({ ok: false as const, ...displayError(caught, '画中画操作失败') }))
@@ -154,22 +173,25 @@ function PipControls({ video, state, apply }: {
   }
 
   const live = state?.phase === 'ready'
+  const silent = muted || volume === 0
   return (
     <div className="pip-controls" role="toolbar" aria-label="画中画控制">
       <button type="button" className="pip-icon" disabled={!video || !live} onClick={toggle}
         aria-label={paused ? '播放' : '暂停'} title={paused ? '播放' : '暂停'}>
         <Icon name={paused ? 'play' : 'pause'} />
       </button>
-      <button type="button" className="pip-icon" disabled={!video} aria-label={muted ? '取消静音' : '静音'}
-        title={muted ? '取消静音' : '静音'} onClick={() => { if (video) video.muted = !video.muted }}>
-        <Icon name={muted || volume === 0 ? 'mute' : 'volume'} />
+      <button type="button" className="pip-icon" disabled={!video} aria-pressed={silent}
+        aria-label={silent ? '取消静音' : '静音'} title={silent ? '取消静音' : '静音'} onClick={toggleMute}>
+        <Icon name={silent ? 'mute' : 'volume'} />
       </button>
       <input type="range" className="pip-volume" min={0} max={1} step={0.05} aria-label="音量"
-        value={muted ? 0 : volume} disabled={!video}
+        value={silent ? 0 : volume} disabled={!video}
         onChange={(event) => {
           if (!video) return
-          video.volume = Number(event.target.value)
-          video.muted = video.volume === 0
+          const next = Number(event.target.value)
+          if (next > 0) lastAudibleVolume.current = next
+          video.volume = next
+          video.muted = next === 0
         }} />
       <span className="pip-spacer" />
       {problem && <span className="pip-control-note" role="alert"><ErrorText error={problemDetail ?? problem} message={problem} /></span>}

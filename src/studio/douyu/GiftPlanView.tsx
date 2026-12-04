@@ -4,7 +4,7 @@
  * form above it, so what is confirmed is exactly what will run.
  */
 
-import type { DouyuGiftMoney, DouyuGiftResult, DouyuInventoryItem } from '../../../server/douyu/inventoryTypes'
+import type { DouyuGiftMoney, DouyuGiftResult, DouyuInventorySnapshot } from '../../../server/douyu/inventoryTypes'
 import { ErrorDetailsButton, ErrorText } from '../../ui/ErrorDetails'
 import { GIFT_RESULT, type GiftPlanHandle } from './giftPlan'
 import { UNKNOWN, dateTime, expiry, money, secondsLeft, validMoney } from './giftFormat'
@@ -38,22 +38,26 @@ function sumByCurrency(values: (DouyuGiftMoney | null)[]): { known: DouyuGiftMon
   return { known: [...known.values()], unknown }
 }
 
-export function GiftPlanView({ gift, accountLabel, currentRoom, ready, inventory }: {
+export function GiftPlanView({ gift, accountId, accountLabel, authorizedRoom, ready, inventory }: {
   gift: GiftPlanHandle
+  accountId: string | null
   accountLabel: string
-  currentRoom: string | null
+  authorizedRoom: string | null
   ready: boolean
-  inventory: DouyuInventoryItem[] | null
+  inventory: DouyuInventorySnapshot | null
 }): React.ReactNode {
   const { plan, used, result, busy, stopping, error, errorDetail, expired, now } = gift
   if (!plan && !result && !error) return null
 
-  const canGive = ready && !!plan && !used && !expired && plan.totalQuantity > 0 && !busy
+  const planAuthorized = !!plan && !!accountId && !!authorizedRoom && plan.accountId === accountId && plan.room === authorizedRoom
+  const canGive = ready && planAuthorized && !used && !expired && plan.totalQuantity > 0 && !busy
   const purchase = plan?.kind === 'purchase'
   const row = plan?.rows[0]
+  const matchedItems = plan && inventory && inventory.accountId === plan.accountId && inventory.room === plan.room
+    ? inventory.items : null
   const rowExpiry = (propId: string | null, expiresAt: number | null): string => {
     if (typeof expiresAt === 'number') return dateTime(expiresAt)
-    const item = inventory?.find((entry) => entry.propId === propId)
+    const item = matchedItems?.find((entry) => entry.propId === propId)
     return item ? expiry(item.expiration) : UNKNOWN
   }
   const value = plan && !purchase ? sumByCurrency(plan.rows.map((entry) => entry.total)) : null
@@ -66,7 +70,7 @@ export function GiftPlanView({ gift, accountLabel, currentRoom, ready, inventory
           <h4>{purchase ? '购买并赠送确认单' : '背包赠送确认单'}</h4>
           <dl className="gift-facts">
             <dt>账号</dt><dd>{accountLabel}</dd>
-            <dt>目标</dt><dd className="num">房间 {plan.room}{currentRoom === plan.room ? <span className="muted">（当前直播间）</span> : null}</dd>
+            <dt>目标</dt><dd className="num">房间 {plan.room}{authorizedRoom === plan.room ? <span className="muted">（当前直播间）</span> : null}</dd>
             {purchase && row ? (
               <>
                 <dt>礼物</dt><dd>{row.name}</dd>
@@ -130,7 +134,7 @@ export function GiftPlanView({ gift, accountLabel, currentRoom, ready, inventory
           <div className="gift-actions">
             {/* The confirm button stays mounted and disabled while running, so the second
                 click of a double click cannot land on 停止剩余 in its place. */}
-            <button key="give" type="button" className="btn-solid small" disabled={!canGive} onClick={() => void gift.give()}>确认赠送</button>
+            <button key="give" type="button" className="btn-solid small" disabled={!canGive} onClick={() => { if (canGive) void gift.give(authorizedRoom) }}>确认赠送</button>
             {busy === 'give' && (
               <button key="stop" type="button" className="btn-quiet small" disabled={stopping} onClick={() => void gift.stop()}>
                 {stopping ? '正在停止…' : '停止剩余'}

@@ -109,6 +109,21 @@ export function useGiftPlan(accountId: string | null) {
     setPlan(null); setUsed(false); setResult(null); setBusy(null); setError('')
   }, [])
 
+  /** Retire any unexecuted plan or in-flight preview without erasing a completed execution result. */
+  const discardPending = useCallback(() => {
+    if (running.current) return
+    generation.current++
+    if (live.current && !live.current.used) {
+      retire(live.current.id)
+      live.current = null
+      setPlan(null); setUsed(false); setError('')
+    }
+    if (phase.current === 'plan') {
+      phase.current = null
+      setBusy(null)
+    }
+  }, [])
+
   const preview = useCallback(async (
     run: () => Promise<ApiResult<DouyuGiftPlan>>,
     accepts: (value: unknown) => value is DouyuGiftPlan,
@@ -135,9 +150,10 @@ export function useGiftPlan(accountId: string | null) {
     }
   }, [accountId, discard])
 
-  const give = useCallback(async (): Promise<void> => {
+  const give = useCallback(async (expectedRoom: string | null): Promise<void> => {
     const current = live.current
     if (!plan || !current || current.used || current.id !== plan.id || plan.accountId !== accountId
+      || !expectedRoom || plan.room !== expectedRoom
       || plan.expiresAt <= Date.now() || phase.current || running.current) return
     // Marked before anything awaits, so a second click cannot send a second execute.
     current.used = true
@@ -173,7 +189,7 @@ export function useGiftPlan(accountId: string | null) {
     }
   }, [stopping])
 
-  return { plan, used, result, busy, stopping, error, errorDetail, expired, now, preview, discard, reset, give, stop }
+  return { plan, used, result, busy, stopping, error, errorDetail, expired, now, preview, discard, discardPending, reset, give, stop }
 }
 
 export type GiftPlanHandle = ReturnType<typeof useGiftPlan>

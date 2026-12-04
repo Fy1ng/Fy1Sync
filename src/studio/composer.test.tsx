@@ -85,7 +85,7 @@ function Probe(): React.ReactNode {
       <button type="button" onClick={() => composer.setDraft('测试\u0000')}>draft-invalid</button>
       <button type="button" onClick={() => void composer.sendDraft()}>send</button>
       <button type="button" onClick={() => void composer.repeat('原文')}>repeat</button>
-      <button type="button" onClick={() => actions.mute({ id: 'm', text: '刷屏', user: '某观众', color: '', scheduleTime: 0, receivedAt: 0, sender: { uid: '42' } })}>mute</button>
+      <button type="button" onClick={() => actions.mute({ id: 'm', text: '刷屏', user: '某观众', color: '', scheduleTime: 0, receivedAt: 0, room: '288016', sender: { uid: '42' } })}>mute</button>
     </>
   )
 }

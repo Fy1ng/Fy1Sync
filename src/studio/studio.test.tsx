@@ -1146,6 +1146,7 @@ describe('the studio', () => {
     await flush()
 
     const line = screen.getByRole('slider', { name: '播放进度' })
+    fireEvent.pointerDown(line)
     fireEvent.change(line, { target: { value: '40' } })
     fireEvent.pointerUp(line)
     expect(seekTo).toHaveBeenCalledWith('official', 40)

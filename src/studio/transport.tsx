@@ -3,7 +3,7 @@
  * danmaku and fullscreen. Alignment sits in the middle of the same bar (see sync.tsx).
  */
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { shortcutTitle } from '../app/shortcuts'
 import { seekableRange } from '../core/syncPlan'
@@ -88,14 +88,150 @@ function Volume({ role }: { role: SourceRole }): React.ReactNode {
  * snapping back. "同步时间" catches up smoothly at 1.25x within 4 s or jumps above 4 s,
  * and preserves the relative offset when both streams are already aligned.
  */
+const TIMELINE_SEEK_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End']
+
+interface GestureTarget {
+  role: SourceRole
+  sourceRevision: number
+  sourceUrl: string | null
+  startValue: number
+  lastValue: number | null
+}
+
+interface PointerGesture extends GestureTarget {
+  pointerId: number | null
+  cancelled: boolean
+  windowBlurred: boolean
+}
+
 export function Timeline(): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
   const role = snapshot.mainRole
   const state = snapshot.media[role]
   const timebase = state.timebase
-  const [drag, setDrag] = useState<number | null>(null)
-  useEffect(() => setDrag(null), [role])
+  const hasTimebase = timebase !== null
+  const sourceRevision = session.sourceRevision(role)
+  const sourceUrl = state.descriptor?.url ?? null
+  const [gesture, setGesture] = useState<number | null>(null)
+  const [pendingSeek, setPendingSeek] = useState<number | null>(null)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const sliderValueRef = useRef<number | null>(null)
+  const pointerGesture = useRef<PointerGesture | null>(null)
+  const keyboardGesture = useRef<GestureTarget | null>(null)
+  const commitSeq = useRef(0)
+  const latestRef = useRef({ role, sourceRevision, sourceUrl, hasTimebase })
+  latestRef.current = { role, sourceRevision, sourceUrl, hasTimebase }
+  const scopeRef = useRef({ role, sourceRevision, sourceUrl, hasTimebase })
+
+  useLayoutEffect(() => {
+    const prev = scopeRef.current
+    const changed = prev.role !== role
+      || prev.sourceRevision !== sourceRevision
+      || prev.sourceUrl !== sourceUrl
+      || (!hasTimebase && prev.hasTimebase)
+    scopeRef.current = { role, sourceRevision, sourceUrl, hasTimebase }
+    if (changed) {
+      commitSeq.current++
+      if (pointerGesture.current !== null) pointerGesture.current.cancelled = true
+      keyboardGesture.current = null
+      setGesture(null)
+      setPendingSeek(null)
+    }
+  }, [role, sourceRevision, sourceUrl, hasTimebase])
+
+  useLayoutEffect(() => {
+    if (inputRef.current && (pointerGesture.current === null || pointerGesture.current.cancelled) && keyboardGesture.current === null) {
+      sliderValueRef.current = Number(inputRef.current.value)
+    }
+  })
+
+  useEffect(() => () => {
+    commitSeq.current++
+    pointerGesture.current = null
+    keyboardGesture.current = null
+  }, [])
+
+  // Through the session, so the seek cancels automatic alignment and is counted in the offset.
+  // The thumb stays where it was dropped until the seek settles, unless a newer seek or source change took over.
+  const commit = useCallback((active: GestureTarget): void => {
+    const target = active.lastValue
+    if (target === null || target === active.startValue) return
+    const latest = latestRef.current
+    if (
+      !latest.hasTimebase
+      || latest.role !== active.role
+      || latest.sourceRevision !== active.sourceRevision
+      || latest.sourceUrl !== active.sourceUrl
+    ) return
+    const live = session.flush()
+    const liveMedia = live.media[active.role]
+    if (
+      live.mainRole !== active.role
+      || !liveMedia.timebase
+      || (liveMedia.descriptor?.url ?? null) !== active.sourceUrl
+      || session.sourceRevision(active.role) !== active.sourceRevision
+    ) return
+    const seq = ++commitSeq.current
+    setPendingSeek(target)
+    try {
+      void Promise.resolve(session.seekPlaybackTo(active.role, target))
+        .catch(() => false)
+        .finally(() => {
+          if (commitSeq.current !== seq) return
+          setPendingSeek(null)
+        })
+    } catch {
+      if (commitSeq.current === seq) setPendingSeek(null)
+    }
+  }, [session])
+
+  const finishPointer = useCallback((pointerId?: number): void => {
+    const active = pointerGesture.current
+    if (!active) return
+    if (active.pointerId !== null && typeof pointerId === 'number' && pointerId !== active.pointerId) return
+    pointerGesture.current = null
+    setGesture(null)
+    if (active.cancelled) return
+    commit(active)
+  }, [commit])
+
+  const cancelPointer = useCallback((pointerId?: number): void => {
+    const active = pointerGesture.current
+    if (!active) return
+    if (active.pointerId !== null && typeof pointerId === 'number' && pointerId !== active.pointerId) return
+    pointerGesture.current = null
+    setGesture(null)
+  }, [])
+
+  useEffect(() => {
+    const onPointerUp = (event: PointerEvent): void => finishPointer(event.pointerId)
+    const onPointerCancel = (event: PointerEvent): void => cancelPointer(event.pointerId)
+    const onWindowBlur = (): void => {
+      if (pointerGesture.current !== null) {
+        pointerGesture.current.cancelled = true
+        pointerGesture.current.windowBlurred = true
+        setGesture(null)
+      }
+      if (keyboardGesture.current !== null) {
+        keyboardGesture.current = null
+        setGesture(null)
+      }
+    }
+    const onWindowFocus = (): void => {
+      if (pointerGesture.current?.windowBlurred) pointerGesture.current = null
+    }
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
+    window.addEventListener('blur', onWindowBlur)
+    window.addEventListener('focus', onWindowFocus)
+    return () => {
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      window.removeEventListener('blur', onWindowBlur)
+      window.removeEventListener('focus', onWindowFocus)
+    }
+  }, [finishPointer, cancelPointer])
 
   const roleBehind = (candidate: SourceRole): number | null => {
     const media = snapshot.media[candidate]
@@ -167,27 +303,97 @@ export function Timeline(): React.ReactNode {
   const range = seekableRange(timebase)
   const start = range.start
   const end = Math.max(range.end, start + 0.1)
-  const position = drag ?? state.currentTime
+  const position = gesture ?? pendingSeek ?? state.currentTime
 
   const pct = (value: number): string => `${Math.min(100, Math.max(0, ((value - start) / (end - start)) * 100))}%`
-  // Through the session, so the seek cancels automatic alignment and is counted in the offset.
-  // The thumb stays where it was dropped until the seek settles, unless a newer drag took over.
-  const commit = (value: number): void => {
-    setDrag(value)
-    void session.seekPlaybackTo(role, value).finally(() => setDrag((current) => current === value ? null : current))
-  }
 
   return (
     <div className="timeline">
       <div className="timeline-track">
         <span className="timeline-buffer" style={{ width: pct(state.bufferedEnd) }} />
         <span className="timeline-played" style={{ width: pct(position) }} />
-        <input type="range" min={start} max={end} step={0.1} value={position} aria-label="播放进度"
-          onChange={(event) => setDrag(Number(event.target.value))}
-          onPointerUp={(event) => commit(Number(event.currentTarget.value))}
+        <input key={`${role}:${sourceRevision}:${sourceUrl ?? ''}`} ref={inputRef} type="range" min={start} max={end} step={0.1} value={position} aria-label="播放进度"
+          onPointerDown={(event) => {
+            if (event.button !== 0 || (pointerGesture.current !== null && !pointerGesture.current.cancelled)) return
+            const latest = latestRef.current
+            if (!latest.hasTimebase) return
+            keyboardGesture.current = null
+            pointerGesture.current = {
+              pointerId: typeof event.pointerId === 'number' ? event.pointerId : null,
+              role: latest.role,
+              sourceRevision: latest.sourceRevision,
+              sourceUrl: latest.sourceUrl,
+              startValue: Number(event.currentTarget.value),
+              lastValue: null,
+              cancelled: false,
+              windowBlurred: false,
+            }
+          }}
+          onChange={(event) => {
+            const next = Number(event.target.value)
+            const activePointer = pointerGesture.current
+            const latest = latestRef.current
+            if (activePointer !== null) {
+              if (activePointer.cancelled) return
+              if (
+                !latest.hasTimebase
+                || activePointer.role !== latest.role
+                || activePointer.sourceRevision !== latest.sourceRevision
+                || activePointer.sourceUrl !== latest.sourceUrl
+              ) {
+                activePointer.cancelled = true
+                setGesture(null)
+                return
+              }
+              activePointer.lastValue = next
+              setGesture(next)
+              return
+            }
+            if (!latest.hasTimebase) return
+            if (!keyboardGesture.current) {
+              keyboardGesture.current = {
+                role: latest.role,
+                sourceRevision: latest.sourceRevision,
+                sourceUrl: latest.sourceUrl,
+                startValue: sliderValueRef.current ?? Number(event.currentTarget.value),
+                lastValue: next,
+              }
+            } else {
+              keyboardGesture.current.lastValue = next
+            }
+            setGesture(next)
+          }}
+          onPointerUp={(event) => finishPointer(event.pointerId)}
+          onPointerCancel={(event) => cancelPointer(event.pointerId)}
+          onBlur={() => {
+            if (pointerGesture.current !== null) {
+              pointerGesture.current.cancelled = true
+              setGesture(null)
+            }
+            if (keyboardGesture.current !== null) {
+              keyboardGesture.current = null
+              setGesture(null)
+            }
+          }}
           onKeyUp={(event) => {
-            if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)
-              && drag !== null && Number(event.currentTarget.value) !== state.currentTime) commit(Number(event.currentTarget.value))
+            if (event.key === 'Escape') {
+              if (pointerGesture.current !== null) {
+                pointerGesture.current.cancelled = true
+                setGesture(null)
+              }
+              if (keyboardGesture.current !== null) {
+                keyboardGesture.current = null
+                setGesture(null)
+              }
+              return
+            }
+            if (pointerGesture.current !== null && !pointerGesture.current.cancelled) return
+            if (TIMELINE_SEEK_KEYS.includes(event.key) && keyboardGesture.current !== null) {
+              const active = keyboardGesture.current
+              keyboardGesture.current = null
+              setGesture(null)
+              commit(active)
+            }
           }} />
       </div>
       <div className="timeline-meta">
