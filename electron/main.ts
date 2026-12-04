@@ -4,7 +4,7 @@ import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
 import { MediaGateway } from './mediaGateway'
 import './networkRuntime'
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, watchFile, unwatchFile } from 'node:fs'
@@ -23,6 +23,8 @@ import { APP_URL, CONTENT_SECURITY_POLICY, PLAYER_URL, START_URL, allowsAppPermi
 import { installIpcHandlers, type IpcWindowRole } from './ipc'
 import { formatWindowTitle, getWindowState, resolveWindowMode, resolveWindowTitleTag, setWindowTitleTag, subscribeWindowState } from './windowControls'
 import { applicationMenu, mainWindowChrome } from './applicationMenu'
+import { installContextMenu } from './contextMenu'
+import { LocalLoginCard } from './loginCardView'
 import { ApplicationLifecycle, ProcessExitCoordinator, createStartupFailureReporter } from './applicationLifecycle'
 import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 import { BufferManager } from './bufferManager'
@@ -478,6 +480,8 @@ async function start(): Promise<void> {
   const douyinHttpLoginFixtures = !app.isPackaged && offlineE2e ? new DouyinHttpLoginFixtures() : null
   const embeddedLogin = new EmbeddedLoginController({ owner: () => resolveOwnerWindow(senderContext.getStore()), domesticRouting: preferences.domesticRouting,
     cardPreload: join(__dirname, 'login-card-preload.cjs'),
+    createCard: options => new LocalLoginCard({ ...options, installContextMenu }),
+    attachContextMenu: installContextMenu,
     // Douyin logins run on the official login page, which follows the platform's own protocol
     // changes. The main-owned HTTP flow is kept, but only the offline suite still drives it.
     ...(douyinHttpLoginFixtures ? { douyinHttp: { createSession: (signal: AbortSignal) => new DouyinHttpLogin({ signal, proxy, network: () => network.context('douyin'),
@@ -976,13 +980,14 @@ async function start(): Promise<void> {
       if (hiddenTestWindows) { contents.setFrameRate(60); contents.startPainting() }
       contents.setAudioMuted(true)
       const unregister = handlers?.registerWindow(contents)
+      const contextMenu = installContextMenu(contents, { window: created })
       const pipDocument = (url: string) => isAppOrigin(url) && ['/pip', '/pip/'].includes(new URL(url).pathname)
       installExternalNavigation(contents, url => shell.openExternal(url), pipDocument)
       contents.on('will-attach-webview', event => event.preventDefault())
       contents.on('render-process-gone', (_event, details) => backend?.pip.handleCrash(contents.id, details))
       created.on('focus', () => refreshRuntime())
       created.on('blur', () => refreshRuntime())
-      created.on('closed', () => { unregister?.(); if (pipWindow === created) pipWindow = null; refreshRuntime() })
+      created.on('closed', () => { contextMenu.dispose(); unregister?.(); if (pipWindow === created) pipWindow = null; refreshRuntime() })
       return { id: contents.id, load: () => created.loadURL('app://app/pip'), show: () => { if (!hiddenTestWindows && !created.isDestroyed()) created.show() },
         close: () => { if (!created.isDestroyed()) created.close() },
         resize: (width, height) => {
@@ -1292,6 +1297,7 @@ async function start(): Promise<void> {
     if (hiddenTestWindows) { winContents.setFrameRate(60); winContents.startPainting() }
     const releaseState = subscribeWindowState(created)
     const unregisterIpc = handlers!.registerWindow(winContents, { role })
+    const contextMenu = installContextMenu(winContents, { window: created })
     installExternalNavigation(winContents, url => shell.openExternal(url))
     winContents.on('will-attach-webview', event => event.preventDefault())
     const runtimeEvents = ['focus', 'blur', 'minimize', 'restore', 'show', 'hide'] as const
@@ -1366,6 +1372,7 @@ async function start(): Promise<void> {
       windowDocumentGenerations.delete(winContents.id)
       retriedBundledWindows.delete(winContents.id)
       windowRecoveries.delete(winContents.id)
+      contextMenu.dispose()
       releaseState()
       unregisterIpc()
       for (const eventName of runtimeEvents) emitter.removeListener(eventName, refreshRuntime)
@@ -1665,6 +1672,7 @@ async function start(): Promise<void> {
 }
 if (shouldBoot) {
   void app.whenReady().then(() => {
+    nativeTheme.themeSource = 'dark'
     if (hiddenTestWindows && process.platform === 'darwin') app.setActivationPolicy('prohibited')
     const template = applicationMenu(process.platform, showMenuOrMainWindow)
     Menu.setApplicationMenu(template ? Menu.buildFromTemplate(template) : null)

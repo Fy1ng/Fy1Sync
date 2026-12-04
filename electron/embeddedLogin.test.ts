@@ -5,9 +5,16 @@ import type { BrowserCookie } from './cookies'
 import type { EmbeddedLoginPlatform, LoginCookieSession } from './embeddedLoginContracts'
 import type { LoginCardAction, LoginPageActionResult, LoginPageSnapshot } from './loginCardContracts'
 import type { LocalLoginCard, LoginCardViewOptions } from './loginCardView'
+import type { ContextMenuInstaller } from './contextMenu'
 
 vi.mock('electron', () => ({ session: {}, WebContentsView: class {}, View: class {
-  setBounds = vi.fn(); setVisible = vi.fn(); setBackgroundColor = vi.fn(); setBorderRadius = vi.fn(); addChildView = vi.fn(); removeChildView = vi.fn()
+  _bounds = { x: 0, y: 0, width: 0, height: 0 }
+  _visible = false
+  setBounds = vi.fn((rect: Electron.Rectangle) => { this._bounds = rect })
+  getBounds = vi.fn(() => this._bounds)
+  setVisible = vi.fn((visible: boolean) => { this._visible = visible })
+  getVisible = vi.fn(() => this._visible)
+  setBackgroundColor = vi.fn(); setBorderRadius = vi.fn(); addChildView = vi.fn(); removeChildView = vi.fn()
 }, nativeImage: { createFromBuffer: vi.fn(() => ({
   isEmpty: () => false, getSize: () => ({ width: 160, height: 160 }), toDataURL: () => 'data:image/png;base64,c3ludGhldGljLXFyLWltYWdl',
 })) } }))
@@ -69,7 +76,17 @@ function setup(captchaReady = true) {
       return { result: { value: action ? await action(expression) : { ok: true } } }
     }) },
   })
-  const view = { webContents: remoteContents, setVisible: vi.fn(), setBackgroundColor: vi.fn(), setBorderRadius: vi.fn(), setBounds: vi.fn() }
+  const view = {
+    webContents: remoteContents,
+    _bounds: { x: 0, y: 0, width: 0, height: 0 },
+    _visible: false,
+    setVisible: vi.fn((visible: boolean) => { view._visible = visible }),
+    getVisible: vi.fn(() => view._visible),
+    setBackgroundColor: vi.fn(),
+    setBorderRadius: vi.fn(),
+    setBounds: vi.fn((rect: Electron.Rectangle) => { view._bounds = rect }),
+    getBounds: vi.fn(() => view._bounds),
+  }
   const createSession = vi.fn((_partition: string) => browserSession as unknown as Session)
   const createView = vi.fn((_options: Electron.WebContentsViewConstructorOptions) => view as unknown as WebContentsView)
   const cardContents = Object.assign(new EventEmitter(), { mainFrame: { url: '' }, isDestroyed: () => false, close: vi.fn() })
@@ -80,8 +97,10 @@ function setup(captchaReady = true) {
     cardContents.mainFrame.url = card.url
     return card as unknown as LocalLoginCard
   })
+  const contextMenuHandle = { dispose: vi.fn(), closePopup: vi.fn() }
+  const attachContextMenu = vi.fn<ContextMenuInstaller>(() => contextMenuHandle)
   const controller = new EmbeddedLoginController({ owner: () => owner as unknown as BrowserWindow,
-    domesticRouting: () => 'direct', createSession, createView, createCard, cardPreload: '/synthetic/login-card-preload.cjs', pollMs: 20, checkTimeoutMs: 500, timeoutMs: 5000 })
+    domesticRouting: () => 'direct', createSession, createView, createCard, attachContextMenu, cardPreload: '/synthetic/login-card-preload.cjs', pollMs: 20, checkTimeoutMs: 500, timeoutMs: 5000 })
   controllers.push(controller)
   const begin = (selected: EmbeddedLoginPlatform = 'bilibili', signal = new AbortController().signal) => {
     if (!controller.state()) platform = selected
@@ -96,7 +115,7 @@ function setup(captchaReady = true) {
     startCaptchaPreflight(id)
     completedHandler?.({ id, webContentsId: 42, statusCode: 200 })
   }
-  return { controller, owner, ownerContents, view, remoteContents, browserSession, jar, createSession, createView, createCard, card, cardContents, begin,
+  return { controller, owner, ownerContents, view, remoteContents, browserSession, jar, createSession, createView, createCard, attachContextMenu, contextMenuHandle, card, cardContents, begin,
     startCaptchaPreflight, completeCaptchaPreflight,
     endCaptchaPreflight: (id = 101, statusCode = 200, webContentsId = 42) => completedHandler?.({ id, statusCode, webContentsId }),
     failCaptchaPreflight: (id = 101) => errorHandler?.({ id, webContentsId: 42 }),
@@ -899,5 +918,34 @@ describe('private local login-card transitions', () => {
     f.browserSession.fetch.mockImplementation(async () => new Response(JSON.stringify(identity('bilibili'))))
     const result = await f.begin('bilibili')
     expect(result.map(item => item.name)).toEqual(valid.map(item => item.name))
+  })
+
+  it('sums challengeHost and view bounds for nested captcha context menu offsets and cleans up on hide/reparent/cancel', async () => {
+    const f = setup()
+    const login = f.begin('bilibili')
+    await vi.waitFor(() => expect(f.controller.cardState()?.stage).toBe('form'))
+    f.setSnapshot({ page: 'challenge', challenge: { x: 120, y: 80, width: 320, height: 240 } })
+    await vi.waitFor(() => expect(f.controller.state()?.presentation).toBe('captcha'))
+    expect(f.attachContextMenu).toHaveBeenCalledOnce()
+    const [, options] = f.attachContextMenu.mock.calls[0]!
+
+    const id = f.controller.state()!.id
+    // Owner zoom is 1.25; slot rect (80, 40, 560, 400) -> window rect (100, 50, 700, 500).
+    // Challenge host is centered inside (100, 50, 700, 500) at (100 + 190 = 290, 50 + 130 = 180);
+    // nested view is negatively offset to (-120, -80), so net content offset is (170, 100).
+    f.controller.setViewport({ id, visible: true, rect: { x: 80, y: 40, width: 560, height: 400 } })
+    expect(options.isViewVisible!()).toBe(true)
+    expect(options.getViewOffset!()).toEqual({ x: 170, y: 100 })
+    const closeCallsBeforeHide = f.contextMenuHandle.closePopup.mock.calls.length
+
+    // Hiding the viewport closes/invalidates pending context menu requests.
+    f.controller.setViewport({ id, visible: false, rect: { x: 80, y: 40, width: 560, height: 400 } })
+    expect(options.isViewVisible!()).toBe(false)
+    expect(f.contextMenuHandle.closePopup.mock.calls.length).toBeGreaterThan(closeCallsBeforeHide)
+
+    await f.controller.cancel(id)
+    await expect(login).rejects.toMatchObject({ code: 'login-cancelled' })
+    expect(f.contextMenuHandle.dispose).toHaveBeenCalledOnce()
+    expect(options.getViewOffset!()).toBeNull()
   })
 })

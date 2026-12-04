@@ -1,4 +1,5 @@
 import { session, WebContentsView, type BrowserWindow, type Session, type WebContents } from 'electron'
+import type { ContextMenuHandle, ContextMenuInstaller } from './contextMenu'
 import type { LoginCardState } from './loginCardContracts'
 import { loginCardHtml, LOGIN_CARD_CSS, LOGIN_CARD_SCRIPT } from './loginCardDocument'
 
@@ -9,6 +10,7 @@ export interface LoginCardViewOptions {
   escape: () => void
   createSession?: (partition: string) => Session
   createView?: (options: Electron.WebContentsViewConstructorOptions) => WebContentsView
+  installContextMenu?: ContextMenuInstaller
 }
 
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; font-src 'none'; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'"
@@ -19,6 +21,7 @@ export class LocalLoginCard {
   readonly url: string
   private view: WebContentsView | null = null
   private session: Session | null = null
+  private contextMenu: ContextMenuHandle | null = null
   private readonly onDownload = (event: Electron.Event) => event.preventDefault()
   private closed = false
 
@@ -69,6 +72,15 @@ export class LocalLoginCard {
         if (key === 'escape') { event.preventDefault(); this.options.escape(); return }
         if (['f5', 'f12'].includes(key) || (input.control || input.meta) && ['r', 'o', 'p', 's'].includes(key)) event.preventDefault()
       })
+      this.contextMenu = this.options.installContextMenu?.(contents, {
+        window: this.options.owner,
+        getViewOffset: () => {
+          if (this.closed || !this.view) return null
+          const { x, y } = this.view.getBounds()
+          return { x, y }
+        },
+        isViewVisible: () => !this.closed && !!this.view && this.view.getVisible(),
+      }) ?? null
       await contents.loadURL(this.url)
     } catch (error) {
       await this.close()
@@ -82,13 +94,23 @@ export class LocalLoginCard {
   }
   setBounds(rect: Electron.Rectangle, visible: boolean): void {
     if (this.closed || !this.view) return
+    const shown = visible && rect.width > 0 && rect.height > 0
+    if (!shown) this.contextMenu?.closePopup()
     this.view.setBounds(rect)
-    this.view.setVisible(visible && rect.width > 0 && rect.height > 0)
+    this.view.setVisible(shown)
   }
-  hide(): void { if (!this.closed) this.view?.setVisible(false) }
+  hide(): void {
+    if (!this.closed) {
+      this.contextMenu?.closePopup()
+      this.view?.setVisible(false)
+    }
+  }
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    const contextMenu = this.contextMenu
+    this.contextMenu = null
+    try { contextMenu?.dispose() } catch { /* Keep clearing the isolated credential session. */ }
     const view = this.view
     this.view = null
     if (view) {

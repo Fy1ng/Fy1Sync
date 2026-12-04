@@ -87,33 +87,68 @@
   backface-visibility: hidden;
 }
 
+/* ---------- overlay & bounded diagnostic scroll region ---------- */
+
+.pip-page .pip-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+}
+
+.pip-page .pip-send {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+}
+
+.pip-page .pip-scroll-region {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 2px 8px;
+  pointer-events: none;
+}
+
+.pip-page .pip-scroll-region:is([data-scrollable='true'], :has([data-error='true'], .pip-control-note, .pip-outcome.is-bad, .error-details)) {
+  pointer-events: auto;
+}
+
+.pip-page .pip-scroll-region .error-details-code {
+  max-height: none;
+  overflow: visible;
+}
+
+.pip-page .pip-scroll-content {
+  margin: auto 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+
 /* ---------- status ---------- */
 
 .pip-page .pip-status {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  z-index: 2;
-  max-width: calc(100% - 32px);
+  max-width: 100%;
   margin: 0;
   padding: 6px 12px;
-  transform: translate(-50%, -50%);
   border-radius: var(--r);
   background: var(--smoke-deep);
   color: var(--chalk);
   text-align: center;
-  pointer-events: none;
+  overflow-wrap: anywhere;
 }
 
 .pip-page[data-phase='failed'] .pip-status {
   color: var(--drift);
-}
-
-.pip-page .pip-status:has(.error-details) {
-  pointer-events: auto;
-  z-index: 4;
-  max-height: calc(100% - 72px);
-  overflow: auto;
 }
 
 .pip-page .pip-diagnostic,
@@ -121,57 +156,55 @@
   display: block;
 }
 
-.pip-page .pip-control-note:has(.error-details) {
-  overflow: visible;
-  white-space: normal;
-  max-width: 100%;
+.pip-page .pip-send-block {
+  margin: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--smoke-deep);
+  color: var(--ash);
+  font-size: 11px;
+  text-align: center;
+  opacity: 0;
+  transition: opacity 160ms var(--ease);
 }
 
-.pip-page .pip-controls:has(.error-details-panel) {
-  align-items: flex-start;
-  max-height: calc(100% - 56px);
-  overflow: auto;
-}
-
-.pip-page .pip-outcome:has(.error-details) {
-  white-space: normal;
-  max-height: calc(100vh - 72px);
-  overflow: auto;
+.pip-page .pip-status-error,
+.pip-page .pip-diagnostic,
+.pip-page .pip-control-note,
+.pip-page .pip-outcome.is-bad {
+  user-select: text;
 }
 
 /* ---------- chrome ---------- */
 
 .pip-page .pip-controls,
-.pip-page .pip-send {
-  position: absolute;
-  left: 0;
-  right: 0;
-  z-index: 3;
+.pip-page .pip-send-footer {
+  flex: none;
+  pointer-events: auto;
   opacity: 0;
   transition: opacity 160ms var(--ease);
 }
 
-.pip-page:hover :is(.pip-controls, .pip-send),
-.pip-page:focus-within :is(.pip-controls, .pip-send),
-.pip-page .pip-send[data-outcome='shown'] {
+.pip-page:hover :is(.pip-controls, .pip-send-footer, .pip-send-block),
+.pip-page:focus-within :is(.pip-controls, .pip-send-footer, .pip-send-block),
+.pip-page .pip-send[data-outcome='shown'] .pip-send-footer {
   opacity: 1;
 }
 
 .pip-page .pip-controls {
-  top: 0;
+  height: 36px;
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 8px 14px;
+  padding: 4px 8px;
   background: linear-gradient(rgb(0 0 0 / 62%), transparent);
 }
 
-.pip-page .pip-send {
-  bottom: 0;
+.pip-page .pip-send-footer {
+  height: 40px;
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 14px 8px 8px;
+  align-items: center;
+  padding: 4px 8px 6px;
   background: linear-gradient(transparent, rgb(0 0 0 / 62%));
 }
 
@@ -184,6 +217,7 @@
 .pip-page button {
   border: 0;
   cursor: pointer;
+  user-select: none;
 }
 
 .pip-page button:disabled {
@@ -236,15 +270,20 @@
 }
 
 .pip-page .pip-control-note {
-  overflow: hidden;
+  max-width: 100%;
+  margin: 0;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--smoke-deep);
   color: var(--drift);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  text-align: center;
+  overflow-wrap: anywhere;
 }
 
 .pip-page .pip-send-row {
   display: flex;
   gap: 6px;
+  width: 100%;
 }
 
 .pip-page .pip-input {
@@ -277,7 +316,6 @@
 }
 
 .pip-page .pip-outcome {
-  align-self: flex-start;
   max-width: 100%;
   margin: 0;
   padding: 2px 8px;
@@ -291,6 +329,10 @@
 
 .pip-page .pip-outcome.is-bad {
   color: var(--drift);
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* ---------- settings sheet ---------- */
@@ -299,4 +341,8 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.studio .pip-settings .pip-error {
+  user-select: text;
 }
