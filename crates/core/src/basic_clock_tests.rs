@@ -1657,3 +1657,93 @@ fn slashed_zero_keeps_shape_competition_and_native_topology() {
         "8"
     );
 }
+
+#[test]
+fn source_topology_row_sum_avoids_u32_overflow() {
+    // 3x100_000 image with a single enclosed 1x99_998 hole at x=1, y=1..99_999.
+    // Row sum = sum_{y=1..=99_998} y = 4_999_850_001 > u32::MAX (4_294_967_295).
+    // On 32-bit targets (wasm32), usize summation would wrap to 704_882_705 and yield center=7;
+    // u64 summation yields exact center=48.
+    let width = 3usize;
+    let height = 100_000usize;
+    let mut data = vec![255u8; width * height];
+    for y in 1..(height - 1) {
+        data[y * width + 1] = 0;
+    }
+    let image = Image {
+        data,
+        width,
+        height,
+    };
+    let (count, centers) = source_topology(&image);
+    assert_eq!(count, 1);
+    assert_eq!(centers[0], 48);
+}
+
+#[test]
+fn want_debug_bounds_extreme_preview_and_preserves_multi_threshold_failure_ranking() {
+    // 1. Narrow-tall 16x100_000 frame must bound preview on both axes (<= 320x320 pixels).
+    let mut tall_recognizer = BasicClockRecognizer::new(&templates()).unwrap();
+    let tall_rgba = vec![16u8; 16 * 100_000 * 4];
+    let tall_res = tall_recognizer.push(&tall_rgba, 16, 100_000, 0.0, 1000.0, 0.0, true);
+    let preview = &tall_res["basic"]["preview"];
+    assert!(preview.is_object(), "preview should exist for valid tall frame");
+    let pw = preview["width"].as_u64().unwrap() as usize;
+    let ph = preview["height"].as_u64().unwrap() as usize;
+    assert!(pw <= MAX_DEBUG_PREVIEW_DIM && ph <= MAX_DEBUG_PREVIEW_DIM);
+    assert!(pw * ph <= MAX_DEBUG_PREVIEW_PIXELS);
+    assert_eq!(preview["data"].as_array().unwrap().len(), pw * ph);
+
+    // 2. Multi-threshold failing digits: draw "9:99" (invalid seconds -> invalid-format at luma 160,
+    //    visible at threshold 135 but blank/no-candidates at thresholds 180 and 215).
+    //    Compare a normal-sized ROI vs an oversized full-frame ROI (> MAX_DEBUG_BINARY_PIXELS):
+    //    outcome.reason and basic.threshold must match identically while debug is omitted only when oversized.
+    let draw_at_luma = |width: usize, height: usize, text: &str, x: usize, y: usize, luma: u8| -> Vec<u8> {
+        let mut img = Image {
+            data: vec![12; width * height],
+            width,
+            height,
+        };
+        let mut left = x;
+        for ch in text.chars() {
+            let symbol = if ch == ':' {
+                10
+            } else {
+                ch.to_digit(10).unwrap() as usize
+            };
+            let g = glyph(symbol, 4);
+            for dy in 0..g.height {
+                for dx in 0..g.width {
+                    if g.data[dy * g.width + dx] != 0 {
+                        img.data[(y + dy) * img.width + left + dx] = luma;
+                    }
+                }
+            }
+            left += g.width + 8;
+        }
+        img.data.into_iter().flat_map(|v| [v, v, v, 255]).collect()
+    };
+
+    let (w, h) = (1024usize, 512usize); // 524_288 pixels > MAX_DEBUG_BINARY_PIXELS (262_144)
+    let rgba = draw_at_luma(w, h, "9:99", 200, 100, 160);
+
+    let mut small_roi_rec = BasicClockRecognizer::new(&templates()).unwrap();
+    small_roi_rec
+        .set_roi(&json!({"x": 180.0 / w as f64, "y": 80.0 / h as f64, "w": 220.0 / w as f64, "h": 90.0 / h as f64}).to_string())
+        .unwrap();
+    let small_res = small_roi_rec.push(&rgba, w, h, 0.0, 1000.0, 0.0, true);
+    assert!(small_res["debug"].is_object());
+    assert_eq!(small_res["outcome"]["status"], "failed");
+    assert_eq!(small_res["outcome"]["reason"], "invalid-format");
+    assert_eq!(small_res["basic"]["threshold"], 135);
+
+    let mut full_roi_rec = BasicClockRecognizer::new(&templates()).unwrap();
+    full_roi_rec
+        .set_roi(&json!({"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}).to_string())
+        .unwrap();
+    let full_res = full_roi_rec.push(&rgba, w, h, 0.0, 1000.0, 0.0, true);
+    assert!(full_res["debug"].is_null(), "oversized ROI debug JSON must be omitted");
+    assert_eq!(full_res["outcome"]["status"], small_res["outcome"]["status"]);
+    assert_eq!(full_res["outcome"]["reason"], small_res["outcome"]["reason"]);
+    assert_eq!(full_res["basic"]["threshold"], small_res["basic"]["threshold"]);
+}

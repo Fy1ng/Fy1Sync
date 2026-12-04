@@ -160,4 +160,34 @@ describe('ClockJumpDetector', () => {
     detector.reset()
     expect(feed(detector, '00:45', 30, 3).some((result) => result.event)).toBe(false)
   })
+
+  it('drops readings with NaN or non-finite confidence and timestamps without mutating state', () => {
+    const detector = new ClockJumpDetector('official')
+    feed(detector, '00:46', 0, 3)
+    expect(detector.push(reading('00:45', 30, { confidence: Number.NaN }))).toEqual({
+      event: null,
+      dropped: 'low-confidence',
+    })
+    for (let i = 0; i < 3; i += 1) {
+      expect(detector.push(reading('00:45', 30 + i, { mediaTime: Number.NaN }))).toEqual({
+        event: null,
+        dropped: 'abnormal-interval',
+      })
+    }
+    for (let i = 0; i < 3; i += 1) {
+      expect(detector.push(reading('00:45', 35 + i, { wallTime: Number.POSITIVE_INFINITY }))).toEqual({
+        event: null,
+        dropped: 'abnormal-interval',
+      })
+    }
+    // Confirmed value stayed at 00:46, so 00:44 must be dropped as not-decrement rather than emitting a fake 00:45 -> 00:44 jump.
+    const skipped = feed(detector, '00:44', 60, 3)
+    expect(skipped.every((result) => result.event === null)).toBe(true)
+    expect(skipped[1]?.dropped).toBe('not-decrement')
+
+    // Subsequent valid 00:43 recovers cleanly from 00:44.
+    const recovered = feed(detector, '00:43', 90, 3)
+    expect(recovered[1]?.event?.from).toBe('00:44')
+    expect(recovered[1]?.event?.to).toBe('00:43')
+  })
 })

@@ -13,6 +13,9 @@ const MAX_FORMAL_SECONDS: f64 = 115.0;
 const SEARCH_INTERVAL: f64 = 0.25;
 const LOCKED_SEARCH_INTERVAL: f64 = 0.75;
 const MAX_CANDIDATES: usize = 32;
+const MAX_DEBUG_PREVIEW_DIM: usize = 320;
+const MAX_DEBUG_PREVIEW_PIXELS: usize = MAX_DEBUG_PREVIEW_DIM * MAX_DEBUG_PREVIEW_DIM;
+const MAX_DEBUG_BINARY_PIXELS: usize = 262_144;
 
 #[derive(Clone, PartialEq, Eq)]
 struct PackedMask {
@@ -133,7 +136,7 @@ fn source_topology(image: &Image) -> (u8, [u8; 4]) {
     let image = crop_binary(image, &bounds);
     let mut seen = vec![false; image.data.len()];
     let mut queue = Vec::new();
-    let mut count = 0;
+    let mut count: u8 = 0;
     let mut centers = [0; 4];
     let minimum = ((image.data.len() as f64) * 0.005).ceil().max(2.0) as usize;
     for start in 0..image.data.len() {
@@ -168,14 +171,14 @@ fn source_topology(image: &Image) -> (u8, [u8; 4]) {
         }
         if !edge && queue.len() >= minimum {
             if count < 4 {
-                centers[count as usize] =
-                    (queue.iter().map(|index| index / image.width).sum::<usize>() as f64
-                        / queue.len() as f64
-                        * 96.0
-                        / image.height as f64)
-                        .round() as u8;
+                let y_sum: u64 = queue.iter().map(|&index| (index / image.width) as u64).sum();
+                centers[count as usize] = (y_sum as f64
+                    / queue.len() as f64
+                    * 96.0
+                    / image.height as f64)
+                    .round() as u8;
             }
-            count += 1;
+            count = count.saturating_add(1);
         }
     }
     centers[..(count as usize).min(4)].sort_unstable();
@@ -267,6 +270,7 @@ struct Reading {
 struct ReadAttempt {
     reading: Option<Reading>,
     debug: Value,
+    quality: f64,
     threshold: Option<u8>,
     reason: &'static str,
 }
@@ -460,14 +464,20 @@ impl BasicClockRecognizer {
                 .collect::<Vec<_>>());
             if width
                 .checked_mul(height)
-                .is_some_and(|count| count > 0 && count <= 16_777_216 && rgba.len() >= count * 4)
+                .filter(|&count| count > 0 && count <= crate::MAX_IMAGE_PIXELS)
+                .and_then(|count| count.checked_mul(4))
+                .is_some_and(|required| rgba.len() >= required)
             {
-                result["basic"]["preview"] = json!(scaled_gray(rgba, width, height, 320));
+                let preview = scaled_preview_gray(rgba, width, height, MAX_DEBUG_PREVIEW_DIM);
+                if preview.data.len() <= MAX_DEBUG_PREVIEW_PIXELS {
+                    result["basic"]["preview"] = json!(preview);
+                }
             }
         }
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_frame(
         &mut self,
         rgba: &[u8],
@@ -478,14 +488,15 @@ impl BasicClockRecognizer {
         frame_index: f64,
         want_debug: bool,
     ) -> Value {
-        let Some(count) = width
+        let Some(required) = width
             .checked_mul(height)
-            .filter(|&n| n > 0 && n <= 16_777_216)
+            .filter(|&n| n > 0 && n <= crate::MAX_IMAGE_PIXELS)
+            .and_then(|n| n.checked_mul(4))
         else {
             self.reset();
             return failed("searching", "decode-failed", "帧尺寸无效", None);
         };
-        if rgba.len() < count * 4
+        if rgba.len() < required
             || !media_time.is_finite()
             || !wall_time.is_finite()
             || !frame_index.is_finite()
@@ -833,9 +844,9 @@ impl BasicClockRecognizer {
                     break;
                 }
             } else if want_debug
-                && failure.as_ref().is_none_or(|previous| {
-                    debug_quality(&attempt.debug) > debug_quality(&previous.debug)
-                })
+                && failure
+                    .as_ref()
+                    .is_none_or(|previous| attempt.quality > previous.quality)
             {
                 failure = Some(attempt);
             }
@@ -872,6 +883,7 @@ impl BasicClockRecognizer {
             return ReadAttempt {
                 reading: None,
                 debug: Value::Null,
+                quality: 0.0,
                 threshold: None,
                 reason: "decode-failed",
             };
@@ -879,6 +891,7 @@ impl BasicClockRecognizer {
         let gray = native_gray(rgba, width, &rect);
         let mut best: Option<(String, f64, f64, Vec<f64>, Value, u8, Rect)> = None;
         let mut failed_debug = Value::Null;
+        let mut failed_quality = 0.0_f64;
         let mut failed_threshold = None;
         let mut failed_reason = "no-candidates";
         let segment_options = json!({"minGlyphWidth":1,"minInkRatio":0.02});
@@ -914,6 +927,7 @@ impl BasicClockRecognizer {
                 .filter(|(index, _)| *index != colon_index)
                 .map(|(_, glyph)| glyph.height)
                 .fold(0.0_f64, f64::max);
+            let emit_debug_json = want_debug && binary.data.len() <= MAX_DEBUG_BINARY_PIXELS;
             for (index, glyph) in segmented.boxes.iter().enumerate().take(if want_debug {
                 32
             } else if count_valid {
@@ -934,7 +948,7 @@ impl BasicClockRecognizer {
                 }
                 text.push_str(char);
                 scores.push(score);
-                if want_debug {
+                if emit_debug_json {
                     normalized.push(mask);
                     matches.push(
                         json!({"char":char,"score":score,"runnerUpScore":runner,"sampleIndex":0}),
@@ -946,7 +960,8 @@ impl BasicClockRecognizer {
             } else {
                 None
             };
-            let debug = if want_debug {
+            let quality = attempt_quality(segmented.boxes.len(), &scores);
+            let debug = if emit_debug_json {
                 json!({"roiPixels":rect,"binary":binary,"boxes":segmented.boxes,
                 "projection":segmented.projection,"inkRatio":crate::ink_ratio(&binary),"matches":matches,"normalized":normalized})
             } else {
@@ -965,11 +980,9 @@ impl BasicClockRecognizer {
                 if !want_debug {
                     failed_reason = reason;
                 }
-                if want_debug
-                    && (failed_threshold.is_none()
-                        || debug_quality(&debug) > debug_quality(&failed_debug))
-                {
+                if want_debug && (failed_threshold.is_none() || quality > failed_quality) {
                     failed_debug = debug;
+                    failed_quality = quality;
                     failed_threshold = Some(threshold);
                     failed_reason = reason;
                 }
@@ -1004,6 +1017,7 @@ impl BasicClockRecognizer {
                     glyph_rect,
                 }),
                 debug: Value::Null,
+                quality: 0.0,
                 threshold: Some(threshold),
                 reason: "low-confidence",
             }
@@ -1011,6 +1025,7 @@ impl BasicClockRecognizer {
             ReadAttempt {
                 reading: None,
                 debug: failed_debug,
+                quality: failed_quality,
                 threshold: failed_threshold,
                 reason: failed_reason,
             }
@@ -1211,26 +1226,20 @@ fn sub_glyph(
     })
 }
 
-fn debug_quality(debug: &Value) -> f64 {
-    let count = debug["boxes"].as_array().map(Vec::len).unwrap_or(0);
-    let count_score = if matches!(count, 4 | 5) {
+fn attempt_quality(box_count: usize, match_scores: &[f64]) -> f64 {
+    let count_score = if matches!(box_count, 4 | 5) {
         2.0
-    } else if count > 0 {
+    } else if box_count > 0 {
         1.0
     } else {
         0.0
     };
-    let matches = debug["matches"].as_array();
     count_score
-        + matches
-            .map(|matches| {
-                matches
-                    .iter()
-                    .map(|item| item["score"].as_f64().unwrap_or(0.0))
-                    .sum::<f64>()
-                    / matches.len().max(1) as f64
-            })
-            .unwrap_or(0.0)
+        + if match_scores.is_empty() {
+            0.0
+        } else {
+            match_scores.iter().copied().sum::<f64>() / match_scores.len() as f64
+        }
 }
 fn with_attempt(mut result: Value, attempt: Option<ReadAttempt>) -> Value {
     if let Some(attempt) = attempt {
@@ -1409,10 +1418,41 @@ fn native_gray(rgba: &[u8], width: usize, rect: &Rect) -> Image {
         height: h,
     }
 }
+fn scaled_preview_gray(rgba: &[u8], width: usize, height: usize, max_dim: usize) -> Image {
+    let scale = (width as f64 / max_dim as f64)
+        .max(height as f64 / max_dim as f64)
+        .max(1.0);
+    let w = (width as f64 / scale).round().max(1.0) as usize;
+    let h = (height as f64 / scale).round().max(1.0) as usize;
+    let mut data = Vec::with_capacity(w * h);
+    let x_offsets: Vec<_> = (0..w)
+        .map(|x| ((((2 * x as u64 + 1) * width as u64) / (2 * w as u64)) as usize).min(width - 1) * 4)
+        .collect();
+    for y in 0..h {
+        let source_y =
+            ((((2 * y as u64 + 1) * height as u64) / (2 * h as u64)) as usize).min(height - 1);
+        let row = source_y * width * 4;
+        for x_offset in &x_offsets {
+            let index = row + x_offset;
+            data.push(
+                ((rgba[index] as u32 * 77
+                    + rgba[index + 1] as u32 * 150
+                    + rgba[index + 2] as u32 * 29)
+                    >> 8) as u8,
+            );
+        }
+    }
+    Image {
+        data,
+        width: w,
+        height: h,
+    }
+}
 #[cfg(test)]
 fn discovery_gray(rgba: &[u8], width: usize, height: usize) -> Image {
     scaled_gray(rgba, width, height, 960)
 }
+#[cfg(test)]
 fn scaled_gray(rgba: &[u8], width: usize, height: usize, max_width: usize) -> Image {
     scaled_region_gray(
         rgba,

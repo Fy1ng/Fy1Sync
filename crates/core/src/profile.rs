@@ -81,8 +81,21 @@ pub fn pack_bitmap(mask: &[u8]) -> String {
     }
     out
 }
+pub const MAX_BITMAP_PIXELS: usize = 4_194_304;
+pub const MAX_BITMAP_ENCODED_CHARS: usize = MAX_BITMAP_PIXELS.div_ceil(8).div_ceil(3) * 4;
+
 pub fn unpack_bitmap(encoded: &str, count: usize) -> Result<Vec<u8>, String> {
+    if count > MAX_BITMAP_PIXELS {
+        return Err(format!("invalid pixel count: {count}"));
+    }
     let clean = encoded.trim_end_matches(|c: char| crate::js_whitespace(c) || c == '=');
+    let mut utf16_len = 0usize;
+    for c in clean.chars() {
+        utf16_len += c.len_utf16();
+        if utf16_len > MAX_BITMAP_ENCODED_CHARS {
+            return Err("bitmap encoding exceeds limit".into());
+        }
+    }
     let mut bytes = Vec::new();
     let (mut acc, mut bits) = (0u32, 0);
     for (i, c) in clean.chars().enumerate() {
@@ -138,6 +151,12 @@ mod tests {
             .unwrap_err()
             .contains("invalid base64"));
         assert!(unpack_bitmap("AA", 4096).is_err());
+        assert_eq!(
+            unpack_bitmap("", MAX_BITMAP_PIXELS + 1).unwrap_err(),
+            format!("invalid pixel count: {}", MAX_BITMAP_PIXELS + 1)
+        );
+        let huge = "A".repeat(MAX_BITMAP_ENCODED_CHARS + 4);
+        assert!(unpack_bitmap(&huge, 8).is_err());
     }
     #[test]
     fn readiness() {

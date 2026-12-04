@@ -57,7 +57,7 @@ export function clockAnchorMs(event: Pick<ClockJumpEvent, 'wallTime' | 'toSecond
 }
 
 export function median(values: readonly number[]): number {
-  if (values.length === 0) return Number.NaN
+  if (values.length === 0 || values.some((value) => Number.isNaN(value))) return Number.NaN
   const sorted = [...values].sort((a, b) => a - b)
   const middle = sorted.length >> 1
   if (sorted.length % 2 === 1) return sorted[middle]!
@@ -65,6 +65,7 @@ export function median(values: readonly number[]): number {
 }
 
 function spread(values: readonly number[]): number {
+  if (values.some((value) => !Number.isFinite(value))) return Number.NaN
   if (values.length < 2) return 0
   let min = values[0]!
   let max = values[0]!
@@ -91,23 +92,40 @@ export function estimateOffset(
 
   const officialAnchors = officialEvents.map(clockAnchorMs)
   const commentaryAnchors = commentaryEvents.map(clockAnchorMs)
+  if (officialAnchors.some((anchor) => !Number.isFinite(anchor))) {
+    return { status: 'rejected', reason: 'unstable-official' }
+  }
+  if (commentaryAnchors.some((anchor) => !Number.isFinite(anchor))) {
+    return { status: 'rejected', reason: 'unstable-commentary' }
+  }
   const officialSpread = spread(officialAnchors) / 1000
   const commentarySpread = spread(commentaryAnchors) / 1000
 
-  if (officialSpread > maxSpread) return { status: 'rejected', reason: 'unstable-official' }
-  if (commentarySpread > maxSpread) return { status: 'rejected', reason: 'unstable-commentary' }
+  if (!Number.isFinite(officialSpread) || !(officialSpread <= maxSpread)) {
+    return { status: 'rejected', reason: 'unstable-official' }
+  }
+  if (!Number.isFinite(commentarySpread) || !(commentarySpread <= maxSpread)) {
+    return { status: 'rejected', reason: 'unstable-commentary' }
+  }
 
-  const confidence = Math.min(
-    Math.min(...officialEvents.map((event) => event.confidence)),
-    Math.min(...commentaryEvents.map((event) => event.confidence)),
-  )
-  if (confidence < minConfidence) return { status: 'rejected', reason: 'low-confidence' }
+  let confidence = Infinity
+  for (const event of [...officialEvents, ...commentaryEvents]) {
+    if (!Number.isFinite(event.confidence)) {
+      return { status: 'rejected', reason: 'low-confidence' }
+    }
+    confidence = Math.min(confidence, event.confidence)
+  }
+  if (!Number.isFinite(confidence) || !(confidence >= minConfidence)) {
+    return { status: 'rejected', reason: 'low-confidence' }
+  }
 
   const residual = (median(commentaryAnchors) - median(officialAnchors)) / 1000
   const total = applied + residual
-  if (Math.abs(total) > maxOffset) return { status: 'rejected', reason: 'out-of-range' }
+  if (!Number.isFinite(residual) || !Number.isFinite(total) || !(Math.abs(total) <= maxOffset)) {
+    return { status: 'rejected', reason: 'out-of-range' }
+  }
 
-  const aligned = Math.abs(total) <= deadband
+  const aligned = Number.isFinite(deadband) && Math.abs(total) <= deadband
   return {
     status: 'ok',
     residualSeconds: round(residual),

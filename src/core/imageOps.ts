@@ -140,10 +140,21 @@ export function boundingBox(image: BinaryImage): Rect | null {
 }
 
 export function cropBinary(image: BinaryImage, rect: Rect): BinaryImage {
+  if (
+    image.width <= 0 ||
+    image.height <= 0 ||
+    image.data.length !== image.width * image.height ||
+    ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)
+  ) {
+    return { data: new Uint8Array(0), width: 0, height: 0 }
+  }
   const x0 = Math.max(0, Math.floor(rect.x))
   const y0 = Math.max(0, Math.floor(rect.y))
-  const width = Math.max(1, Math.min(image.width - x0, Math.floor(rect.width)))
-  const height = Math.max(1, Math.min(image.height - y0, Math.floor(rect.height)))
+  if (x0 >= image.width || y0 >= image.height) {
+    return { data: new Uint8Array(0), width: 0, height: 0 }
+  }
+  const width = Math.min(image.width - x0, Math.max(1, Math.floor(rect.width)))
+  const height = Math.min(image.height - y0, Math.max(1, Math.floor(rect.height)))
   const data = new Uint8Array(width * height)
   for (let y = 0; y < height; y += 1) {
     const source = (y0 + y) * image.width + x0

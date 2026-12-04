@@ -1,11 +1,10 @@
 use crate::{field_number as n, js_max, js_min, js_round, number, numeric, round_millis as round};
 use serde_json::{json, Value};
+pub const MAX_CLOCK_JUMP_SOURCE_BYTES: usize = 64;
+
 pub fn parse_countdown(text: &str, format: &str) -> Option<f64> {
     let s = text.trim_matches(crate::js_whitespace);
-    let parts: Vec<_> = s.split(':').collect();
-    if parts.len() == 2 {
-        let a = parts[0];
-        let b = parts[1];
+    if let Some((a, b)) = s.split_once(':') {
         if format == "ss"
             || !(1..=2).contains(&a.len())
             || b.len() != 2
@@ -47,8 +46,17 @@ pub struct ClockJumpDetector {
 }
 impl ClockJumpDetector {
     pub fn new(source: &str, options: Value) -> Self {
+        let bounded_source = if source.len() > MAX_CLOCK_JUMP_SOURCE_BYTES {
+            let mut end = MAX_CLOCK_JUMP_SOURCE_BYTES;
+            while end > 0 && !source.is_char_boundary(end) {
+                end -= 1;
+            }
+            &source[..end]
+        } else {
+            source
+        };
         Self {
-            source: source.into(),
+            source: bounded_source.into(),
             min_confidence: n(&options, "minConfidence", 0.82),
             stable_frames: js_max(1.0, n(&options, "stableFrames", 2.0)),
             range: [
@@ -78,7 +86,7 @@ impl ClockJumpDetector {
         }
         let reading = &outcome["reading"];
         let confidence = n(reading, "confidence", f64::NAN);
-        if confidence < self.min_confidence {
+        if !confidence.is_finite() || confidence < self.min_confidence {
             return json!({"event":null,"dropped":"low-confidence"});
         }
         let text = reading["text"].as_str().unwrap_or("");
@@ -87,6 +95,11 @@ impl ClockJumpDetector {
         else {
             return json!({"event":null,"dropped":"unparsable"});
         };
+        let reading_mt = number(&reading["mediaTime"]);
+        let reading_wt = number(&reading["wallTime"]);
+        if !reading_mt.is_finite() || !reading_wt.is_finite() {
+            return json!({"event":null,"dropped":"abnormal-interval"});
+        }
         if let Some(c) = self.candidate.as_mut().filter(|c| c.text == text) {
             c.count += 1;
             c.best = js_max(c.best, confidence);
@@ -114,22 +127,26 @@ impl ClockJumpDetector {
             return json!({"event":null,"dropped":"not-decrement"});
         }
         let mt = number(&c.first["mediaTime"]);
+        let wt = number(&c.first["wallTime"]);
+        if !mt.is_finite() || !wt.is_finite() {
+            return json!({"event":null,"dropped":"abnormal-interval"});
+        }
         if let Some(last) = self.last {
             let interval = mt - last;
-            if interval < self.range[0] || interval > self.range[1] {
+            if !interval.is_finite() || interval < self.range[0] || interval > self.range[1] {
                 self.last = Some(mt);
                 return json!({"event":null,"dropped":"abnormal-interval"});
             }
         }
         self.last = Some(mt);
-        json!({"event":{"source":self.source,"from":prev.0,"to":c.text,"toSeconds":c.seconds,"mediaTime":mt,"wallTime":c.first["wallTime"],"confidence":c.best,"frameIndex":c.first["frameIndex"]}})
+        json!({"event":{"source":self.source,"from":prev.0,"to":c.text,"toSeconds":c.seconds,"mediaTime":mt,"wallTime":wt,"confidence":c.best,"frameIndex":c.first["frameIndex"]}})
     }
 }
 pub fn clock_anchor_ms(e: &Value) -> f64 {
     number(&e["wallTime"]) + number(&e["toSeconds"]) * 1000.0
 }
 pub fn median(v: &[f64]) -> f64 {
-    if v.is_empty() {
+    if v.is_empty() || v.iter().any(|x| x.is_nan()) {
         return f64::NAN;
     }
     let mut a = v.to_vec();
@@ -142,6 +159,9 @@ pub fn median(v: &[f64]) -> f64 {
     }
 }
 fn spread(v: &[f64]) -> f64 {
+    if v.iter().any(|x| !x.is_finite()) {
+        return f64::NAN;
+    }
     if v.len() < 2 {
         return 0.0;
     }
@@ -166,29 +186,42 @@ pub fn estimate_offset(official: &[Value], commentary: &[Value], options: &Value
     }
     let oa: Vec<_> = official.iter().map(clock_anchor_ms).collect();
     let ca: Vec<_> = commentary.iter().map(clock_anchor_ms).collect();
+    if oa.iter().any(|x| !x.is_finite()) {
+        return reject("unstable-official");
+    }
+    if ca.iter().any(|x| !x.is_finite()) {
+        return reject("unstable-commentary");
+    }
     let os = spread(&oa) / 1000.0;
     let cs = spread(&ca) / 1000.0;
     let max = n(options, "maxAnchorSpreadSeconds", 0.35);
-    if os > max {
+    if !os.is_finite() || max.is_nan() || os > max {
         return reject("unstable-official");
     }
-    if cs > max {
+    if !cs.is_finite() || max.is_nan() || cs > max {
         return reject("unstable-commentary");
     }
-    let conf = official
-        .iter()
-        .chain(commentary)
-        .map(|e| number(&e["confidence"]))
-        .fold(f64::INFINITY, js_min);
-    if conf < n(options, "minConfidence", 0.82) {
+    let mut conf = f64::INFINITY;
+    for e in official.iter().chain(commentary) {
+        let c = number(&e["confidence"]);
+        if !c.is_finite() {
+            return reject("low-confidence");
+        }
+        conf = js_min(conf, c);
+    }
+    let min_conf = n(options, "minConfidence", 0.82);
+    if !conf.is_finite() || min_conf.is_nan() || conf < min_conf {
         return reject("low-confidence");
     }
     let residual = (median(&ca) - median(&oa)) / 1000.0;
     let total = n(options, "appliedOffsetSeconds", 0.0) + residual;
-    if total.abs() > n(options, "maxOffsetSeconds", 60.0) {
+    let max_offset = n(options, "maxOffsetSeconds", 60.0);
+    if !residual.is_finite() || !total.is_finite() || max_offset.is_nan() || total.abs() > max_offset
+    {
         return reject("out-of-range");
     }
-    let aligned = total.abs() <= n(options, "deadbandSeconds", 0.1);
+    let deadband = n(options, "deadbandSeconds", 0.1);
+    let aligned = deadband.is_finite() && total.abs() <= deadband;
     json!({"status":"ok","residualSeconds":round(residual),"totalOffsetSeconds":round(total),"direction":if aligned{"none"}else if total>0.0{"official"}else{"commentary"},"rewindSeconds":if aligned{0.0}else{round(total.abs())},"confidence":round(conf),"officialAnchorSpread":round(os),"commentaryAnchorSpread":round(cs),"officialEvents":official.len(),"commentaryEvents":commentary.len()})
 }
 pub fn clamp_offset(offset: f64, max: f64) -> f64 {
@@ -388,6 +421,71 @@ mod tests {
             estimate_offset(&[], &c, &json!({}))["reason"],
             "no-official-jump"
         );
+    }
+    #[test]
+    fn non_finite_inputs_are_rejected_without_mutating_state() {
+        let mut d = ClockJumpDetector::new("official", json!({}));
+        feed(&mut d, "00:46", 0, 3);
+        let mut nan_conf = reading("00:45", 30);
+        nan_conf["reading"]["confidence"] = json!({"$number":"NaN"});
+        assert_eq!(d.push(nan_conf)["dropped"], "low-confidence");
+
+        // Bad timestamps on 00:45 must be dropped before updating candidate/confirmed state.
+        let mut nan_mt = reading("00:45", 30);
+        nan_mt["reading"]["mediaTime"] = json!({"$number":"NaN"});
+        for _ in 0..3 {
+            assert_eq!(d.push(nan_mt.clone())["dropped"], "abnormal-interval");
+        }
+        let mut inf_wt = reading("00:45", 31);
+        inf_wt["reading"]["wallTime"] = json!({"$number":"Infinity"});
+        for _ in 0..3 {
+            assert_eq!(d.push(inf_wt.clone())["dropped"], "abnormal-interval");
+        }
+        // Confirmed remains 00:46, so 00:44 is a 2-second skip (not-decrement), NOT a fake 00:45->00:44 jump.
+        let skipped = feed(&mut d, "00:44", 60, 3);
+        assert!(skipped.iter().all(|v| v["event"].is_null()));
+        assert_eq!(skipped[1]["dropped"], "not-decrement");
+        // Subsequent valid 00:43 recovers cleanly from 00:44.
+        let recovered = feed(&mut d, "00:43", 90, 3);
+        assert_eq!(recovered[1]["event"]["from"], "00:44");
+        assert_eq!(recovered[1]["event"]["to"], "00:43");
+
+        let valid = vec![json!({"wallTime":10000,"toSeconds":45,"confidence":0.95})];
+        let nan_wall = vec![json!({"wallTime":{"$number":"NaN"},"toSeconds":45,"confidence":0.95})];
+        let nan_c = vec![json!({"wallTime":10000,"toSeconds":45,"confidence":{"$number":"NaN"}})];
+        let mixed_inf_c = vec![
+            json!({"wallTime":10000,"toSeconds":45,"confidence":0.95}),
+            json!({"wallTime":11000,"toSeconds":44,"confidence":{"$number":"Infinity"}}),
+        ];
+        assert_eq!(
+            estimate_offset(&nan_wall, &valid, &json!({}))["reason"],
+            "unstable-official"
+        );
+        assert_eq!(
+            estimate_offset(&valid, &nan_wall, &json!({}))["reason"],
+            "unstable-commentary"
+        );
+        assert_eq!(
+            estimate_offset(&nan_c, &valid, &json!({}))["reason"],
+            "low-confidence"
+        );
+        // +Infinity confidence must not be masked by a finite minimum from another event.
+        assert_eq!(
+            estimate_offset(&mixed_inf_c, &valid, &json!({}))["reason"],
+            "low-confidence"
+        );
+        assert_eq!(
+            estimate_offset(&valid, &mixed_inf_c, &json!({}))["reason"],
+            "low-confidence"
+        );
+        assert_eq!(
+            estimate_offset(&valid, &valid, &json!({"appliedOffsetSeconds":{"$number":"NaN"}}))
+                ["reason"],
+            "out-of-range"
+        );
+        assert!(median(&[1.0, f64::NAN, 3.0]).is_nan());
+        // Multi-colon input is rejected without collecting segments.
+        assert_eq!(parse_countdown("1:23:45", "auto"), None);
     }
     #[test]
     fn plan_limits_and_noop() {
