@@ -70,6 +70,7 @@ function makeDeps(
   const initialPositions = { ...positions }
   const seeks: Array<{ role: SourceRole; to: number }> = []
   let readingNow = 1000
+  let monoClock = 1000
 
   const deps: AutoSyncDeps = {
     sample: async (_windowMs, onOutcome) => {
@@ -94,8 +95,9 @@ function makeDeps(
       return true
     },
     now: () => 1_000,
+    monotonicNow: () => monoClock,
     readingClock: () => readingNow,
-    sleep: async () => {},
+    sleep: async (ms) => { monoClock += ms },
     ...overrides,
   }
   const sample = deps.sample
@@ -931,21 +933,25 @@ describe('AutoSyncController rate correction', () => {
     rates: Positions
     changes: Array<{ role: SourceRole; rate: number }>
     rewinds: AppliedRewind[]
+    advanceMono: (ms: number) => void
   } {
     const fixture = makeDeps({}, { commentaryWallOffsetMs: residual * 1000 })
     const rates: Positions = { official: 1, commentary: 1 }
     const changes: Array<{ role: SourceRole; rate: number }> = []
     const rewinds: AppliedRewind[] = []
+    let monoClock = 1_000
+    fixture.deps.monotonicNow = () => monoClock
     fixture.deps.setPlaybackRate = (role, rate) => {
       rates[role] = rate
       changes.push({ role, rate })
     }
     fixture.deps.onAppliedRewind = (rewind) => rewinds.push(rewind)
     fixture.deps.sleep = async (ms) => {
+      monoClock += ms
       fixture.positions.official += ms / 1000 * rates.official
       fixture.positions.commentary += ms / 1000 * rates.commentary
     }
-    return { ...fixture, rates, changes, rewinds }
+    return { ...fixture, rates, changes, rewinds, advanceMono: (ms: number) => { monoClock += ms } }
   }
 
   it.each([1.99, 1.5, 0.5, -0.5, -1.99])('silently converges from %s seconds using actual media progress without seeking', async (residual) => {
@@ -1053,7 +1059,7 @@ describe('AutoSyncController rate correction', () => {
 
   it('fails a stalled pair instead of inferring convergence from elapsed time', async () => {
     const fixture = rateDeps(0.5)
-    fixture.deps.sleep = async () => {}
+    fixture.deps.sleep = async (ms) => { fixture.advanceMono(ms) }
     const result = await new AutoSyncController(fixture.deps, { rateTimeoutSeconds: 0.2 }).run(applied, 'silent')
     expect(result.failure?.kind).toBe('verify-failed')
     expect(result.divergence).toBe(0.5)
@@ -1066,6 +1072,7 @@ describe('AutoSyncController rate correction', () => {
     const fixture = rateDeps(0.5)
     const gate = deferred()
     fixture.deps.sleep = async (ms) => {
+      fixture.advanceMono(ms)
       fixture.positions.official += ms / 1000 * fixture.rates.official
       fixture.positions.commentary += ms / 1000 * fixture.rates.commentary
       await gate.promise
@@ -1099,6 +1106,7 @@ describe('AutoSyncController rate correction', () => {
     const fixture = rateDeps(0.5)
     let drifted = false
     fixture.deps.sleep = async (ms) => {
+      fixture.advanceMono(ms)
       fixture.positions.official += ms / 1000 * fixture.rates.official
       fixture.positions.commentary += ms / 1000 * fixture.rates.commentary
       if (!drifted) {

@@ -25,8 +25,10 @@ import {
 export type SeekPlanEntry = {
   role: SourceRole
   from: number
-  /** Target after clamping to the source's real seekable range. */
+  /** Target after clamping to the source's real seekable range (rounded to ms for display). */
   to: number
+  /** Unrounded clamped target passed to MediaEngine so 0.01s no-op thresholds stay exact. */
+  exactTo?: number
   /** Target before clamping. */
   requested: number
   clamped: boolean
@@ -143,6 +145,7 @@ export function planOffsetChange(input: PlanInput): OffsetPlan {
       role,
       from: round(snapshot.currentTime),
       to: round(to),
+      exactTo: to,
       requested: round(requested),
       clamped,
       shortfall: round(Math.abs(requested - to)),

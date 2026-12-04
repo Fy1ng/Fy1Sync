@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { Session, type SessionSnapshot } from '../app/session'
-import { SyncCapsule } from './sync'
+import { AutoAlign, SyncCapsule } from './sync'
 
 let session: Session
 let snapshot: SessionSnapshot
@@ -86,5 +86,23 @@ describe('manual offset result feedback', () => {
     render(<SyncCapsule />)
     expect(screen.queryByText(/缓冲不足/)).toBeNull()
     expect(screen.getByText('片源未就绪，未完全调整')).toBeInTheDocument()
+  })
+
+  it('shows smooth fine-tuning progress on SyncCapsule while manualNudging is active', () => {
+    snapshot.manualNudging = true
+    snapshot.requestedOffsetSeconds = 1.0
+    snapshot.offsetSeconds = 0.6
+    render(<SyncCapsule />)
+    expect(screen.getByRole('group', { name: '对齐' })).toHaveAttribute('data-state', 'working')
+    expect(screen.getByText('微调中… 剩 0.4 秒')).toBeInTheDocument()
+    expect(screen.queryByText(/未调/)).toBeNull()
+  })
+
+  it('shows fine-tuning phase label on SyncCapsule and AutoAlign while automatic rate nudge runs', () => {
+    snapshot.autoSync = { ...snapshot.autoSync, ready: true, phase: 'applying', nudging: true }
+    render(<><SyncCapsule /><AutoAlign /></>)
+    expect(screen.getByRole('group', { name: '对齐' })).toHaveAttribute('data-state', 'working')
+    expect(screen.getByText('微调对齐中…')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '微调中…' })).toHaveAttribute('title', '正在微调播放速度对齐，点击停止')
   })
 })

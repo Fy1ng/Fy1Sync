@@ -116,6 +116,7 @@ describe('FrameHashSampler guidance messages', () => {
     const origOnMessage = self.onmessage
     const worker = workerInstance!
     vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    vi.resetModules()
     await import('./frameHash.worker')
     worker.handleWorkerRequest = self.onmessage
     const video = videos.official
@@ -461,5 +462,240 @@ describe('FrameHashSampler guidance messages', () => {
     const result = await pending
     expect(result.estimate?.status).toBe('ok')
     sampler.dispose()
+  })
+})
+
+describe('FrameHashSampler split seekRevision/nativeSeekRevision and boundary correlation', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    frameCallbackOfficial = null
+    frameCallbackCommentary = null
+    grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
+    workerInstances = []
+    vi.stubGlobal('Worker', class {
+      constructor() {
+        workerInstance = new FakeWorker()
+        workerInstances.push(workerInstance)
+        return workerInstance
+      }
+    })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  async function mountWithRealWorker() {
+    const videos = { official: makeVideo('official', 100), commentary: makeVideo('commentary', 40) }
+    const rev = {
+      sourceGeneration: 1,
+      attachmentGeneration: 1,
+      observationRevision: 0,
+      continuity: '1:0:0',
+      seekRevision: 0,
+      nativeSeekRevision: 0,
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => rev,
+      activeRoles: () => ['official'],
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
+      onStatus: () => {},
+    })
+    const origOnMessage = self.onmessage
+    const worker = workerInstance!
+    vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    vi.resetModules()
+    await import('./frameHash.worker')
+    worker.handleWorkerRequest = self.onmessage
+    const video = videos.official
+    grabScaledAsync.mockImplementation(async () => ({
+      ok: true,
+      frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: video.currentTime, wallTime: performance.now() },
+    }))
+    const present = async (media: number, elapsedMs = 200) => {
+      await vi.advanceTimersByTimeAsync(elapsedMs)
+      Object.defineProperty(video, 'currentTime', { configurable: true, value: media })
+      frameCallbackOfficial!(media)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    const seed = async (start = 100, count = 8) => {
+      for (let i = 0; i < count; i += 1) {
+        await present(start + i * 0.2)
+      }
+    }
+    const cleanup = () => {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+    return { sampler, video, rev, present, seed, cleanup }
+  }
+
+  it('clears long history on discontinuity + native DOM seeking while preserving history on active engine seek across continuity', async () => {
+    const h = await mountWithRealWorker()
+    try {
+      await h.seed(100, 10)
+      const before = await h.sampler.exportPeerWindow('official')
+      expect(before.length).toBeGreaterThanOrEqual(8)
+
+      // Active engine seek across continuity (seekRevision + nativeSeekRevision + continuity all change):
+      // long history MUST be preserved!
+      h.rev.seekRevision += 1
+      h.rev.nativeSeekRevision += 1
+      h.rev.continuity = '1:1:1'
+      await h.present(95)
+      const afterEngineSeek = await h.sampler.exportPeerWindow('official')
+      expect(afterEngineSeek.length).toBeGreaterThanOrEqual(before.length)
+
+      // Discontinuity + external DOM seeking (nativeSeekRevision bumps, seekRevision stays unchanged) + pts jump:
+      // long history MUST be cleared!
+      h.rev.nativeSeekRevision += 1
+      h.rev.continuity = '1:2:2'
+      await h.present(15)
+      expect((await h.sampler.exportPeerWindow('official')).map(f => f.pts)).toEqual([15])
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('clears long history on attachmentGeneration remount and reverse CC + pts jump without seeking', async () => {
+    const h = await mountWithRealWorker()
+    try {
+      await h.seed(100, 8)
+      expect((await h.sampler.exportPeerWindow('official')).length).toBeGreaterThanOrEqual(7)
+
+      // Attachment remount (same sourceGeneration, bumped attachmentGeneration) clears history immediately.
+      h.rev.attachmentGeneration += 1
+      expect(await h.sampler.exportPeerWindow('official')).toEqual([])
+
+      // Seed again, then reverse CC (continuityRevision bumps without forward discontinuity or seeking) + pts jump.
+      await h.seed(50, 8)
+      expect((await h.sampler.exportPeerWindow('official')).length).toBeGreaterThanOrEqual(7)
+      h.rev.continuity = '2:1:2'
+      await h.present(12)
+      expect((await h.sampler.exportPeerWindow('official')).map(f => f.pts)).toEqual([12])
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('correlates Order A (jump before CC) and Order B (CC before jump) across a 3 s stall within the 5 s window', async () => {
+    const h = await mountWithRealWorker()
+    try {
+      // Order A: external jump first, 3 s stall, then continuity change -> clears history!
+      await h.seed(100, 8)
+      const beforeA = await h.sampler.exportPeerWindow('official')
+      expect(beforeA.length).toBeGreaterThanOrEqual(7)
+      await h.present(20, 200)
+      await vi.advanceTimersByTimeAsync(3_000)
+      h.rev.continuity = '1:1:1'
+      await h.present(20.2, 200)
+      expect((await h.sampler.exportPeerWindow('official')).map(f => f.pts)).toEqual([20.2])
+
+      // Order B: start from a clean baseline, continuity change first, 3 s stall, then external jump -> clears history!
+      h.sampler.resetRole('official')
+      await vi.advanceTimersByTimeAsync(0)
+      await h.seed(40, 8)
+      expect((await h.sampler.exportPeerWindow('official')).length).toBeGreaterThanOrEqual(7)
+      h.rev.continuity = '1:2:2'
+      await h.present(41.6, 200)
+      await vi.advanceTimersByTimeAsync(3_000)
+      await h.present(5, 200)
+      expect((await h.sampler.exportPeerWindow('official')).map(f => f.pts)).toEqual([5])
+
+      // Order B with simultaneous CC + nativeSeekRevision bump on a continuous frame,
+      // followed by a 3 s stall and delayed PTS jump -> must STILL preserve CC anchor and clear history!
+      h.sampler.resetRole('official')
+      await vi.advanceTimersByTimeAsync(0)
+      await h.seed(70, 8)
+      expect((await h.sampler.exportPeerWindow('official')).length).toBeGreaterThanOrEqual(7)
+      h.rev.continuity = '1:3:3'
+      h.rev.nativeSeekRevision += 1
+      await h.present(71.6, 200)
+      await vi.advanceTimersByTimeAsync(3_000)
+      await h.present(15, 200)
+      expect((await h.sampler.exportPeerWindow('official')).map(f => f.pts)).toEqual([15])
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('does not falsely clear long history after seamless CC -> active engine seek -> revision-only native event', async () => {
+    const h = await mountWithRealWorker()
+    try {
+      await h.seed(100, 8)
+      const seededLen = (await h.sampler.exportPeerWindow('official')).length
+      expect(seededLen).toBeGreaterThanOrEqual(7)
+
+      // 1. Seamless continuity boundary (no pts jump).
+      h.rev.continuity = '1:1:1'
+      await h.present(101.6, 200)
+
+      // 2. Active engine seek backward 101.6 -> 96 (clears unconfirmed recentContinuityChange).
+      h.rev.seekRevision += 1
+      h.rev.nativeSeekRevision += 1
+      await h.present(96, 200)
+
+      // 3. Revision-only native event with continuous pts (96.2) -> must NOT clear history!
+      h.rev.nativeSeekRevision += 1
+      await h.present(96.2, 200)
+      expect((await h.sampler.exportPeerWindow('official')).length).toBeGreaterThanOrEqual(seededLen)
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('drops an in-flight async grab and interrupts measure() on same-shortEpoch jump or nativeSeekRevision bump without new frames', async () => {
+    const videos = { official: makeVideo('official', 120), commentary: makeVideo('commentary', 40) }
+    const revisions = {
+      official: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0 },
+      commentary: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0 },
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
+      onStatus: () => {},
+    })
+    try {
+      // 1. Hold grabScaledAsync on frame 1; trigger a same-shortEpoch pts jump on frame 2 -> frame 1 must be dropped!
+      let releaseGrab!: () => void
+      const grabPromise = new Promise<AsyncGrabResult>(resolve => {
+        releaseGrab = () => resolve({
+          ok: true,
+          frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: 120, wallTime: performance.now() },
+        })
+      })
+      grabScaledAsync.mockImplementationOnce(() => grabPromise)
+      const worker = workerInstance!
+      worker.posted.length = 0
+
+      frameCallbackOfficial?.(120)
+      // Same shortEpoch, pts jumps backward to 50 before first grab resolves.
+      await vi.advanceTimersByTimeAsync(200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 50 })
+      frameCallbackOfficial?.(50)
+      releaseGrab()
+      await vi.advanceTimersByTimeAsync(0)
+      // The stale in-flight grab at pts=120 must NOT be posted after shortWindowVersion bumped!
+      expect(worker.posted.some(msg => msg.type === 'frame' && msg.pts === 120)).toBe(false)
+
+      // 2. nativeSeekRevision bump during measure() with ZERO new frames must return `interrupted`.
+      worker.nextResponse = {
+        match: { status: 'rejected', reason: 'no-candidates' },
+        counts: { official: 40, commentary: 40 },
+        historySpan: { official: 20, commentary: 20 },
+        coarse: false,
+      }
+      const pending = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+      await vi.advanceTimersByTimeAsync(300)
+      revisions.official.nativeSeekRevision += 1
+      await vi.advanceTimersByTimeAsync(300)
+      const res = await pending
+      expect(res.reason).toBe('interrupted')
+    } finally {
+      sampler.dispose()
+    }
   })
 })

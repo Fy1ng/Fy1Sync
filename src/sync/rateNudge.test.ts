@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { rateNudgeAction } from './rateNudge'
+import { estimateRateNudgeSeconds, rateNudgeAction } from './rateNudge'
 
 describe('rateNudgeAction', () => {
   it('requires seek at the exclusive two second rate boundary', () => {
@@ -33,5 +33,34 @@ describe('rateNudgeAction', () => {
     expect(rateNudgeAction(0.5, 'official').rate).toBe(0.95)
     expect(rateNudgeAction(-0.5, 'official').rate).toBe(1.05)
     expect(rateNudgeAction(-0.5, 'commentary').rate).toBe(0.95)
+  })
+
+  it('supports faster bounded proportional gain for tight fine-convergence deadbands', () => {
+    expect(rateNudgeAction(0.12, 'official', { deadbandSeconds: 0.04, gain: 0.5 })).toEqual({
+      kind: 'rate',
+      role: 'official',
+      rate: 0.95,
+    })
+    expect(rateNudgeAction(0.06, 'official', { deadbandSeconds: 0.04, gain: 0.5 })).toEqual({
+      kind: 'rate',
+      role: 'official',
+      rate: 0.97,
+    })
+    expect(rateNudgeAction(0.04, 'official', { deadbandSeconds: 0.04, gain: 0.5 })).toEqual({
+      kind: 'aligned',
+      rate: 1,
+    })
+    // Extreme gain is still strictly clamped to [0.95, 1.05].
+    expect(rateNudgeAction(0.5, 'official', { gain: 10 }).rate).toBe(0.95)
+    expect(rateNudgeAction(-0.5, 'official', { gain: 10 }).rate).toBe(1.05)
+  })
+
+  it('estimates convergence duration conservatively under normal and clamped arbitrated speeds', () => {
+    expect(estimateRateNudgeSeconds(0.03, 0.05, { deadbandSeconds: 0.04, gain: 0.5 })).toBe(0)
+    expect(estimateRateNudgeSeconds(1.99, 0.05, { deadbandSeconds: 0.04, gain: 0.5 })).toBeGreaterThan(39)
+    expect(estimateRateNudgeSeconds(1.99, 0.05, { deadbandSeconds: 0.04, gain: 0.5 })).toBeLessThan(41)
+    expect(estimateRateNudgeSeconds(1.99, 0.04, { deadbandSeconds: 0.04, gain: 0.5 })).toBeGreaterThan(49)
+    expect(estimateRateNudgeSeconds(1.99, 0.04, { deadbandSeconds: 0.04, gain: 0.5 })).toBeLessThan(51)
+    expect(estimateRateNudgeSeconds(1.0, 0, { deadbandSeconds: 0.04, gain: 0.5 })).toBe(Infinity)
   })
 })

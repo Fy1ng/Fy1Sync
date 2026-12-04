@@ -491,6 +491,7 @@ describe('PlaybackTelemetryCollector', () => {
     let clock = 1000
     let generation = 1
     let seekRevision = 0
+    let nativeSeekRevision = 0
     const official = makeMockVideo({ withRvfc: false })
     const commentary = makeMockVideo({ withRvfc: false })
     official.setSize(0, 0)
@@ -503,7 +504,7 @@ describe('PlaybackTelemetryCollector', () => {
         official: officialState,
         commentary: makeRoleState('commentary', { status: 'empty', descriptor: null }),
       }),
-      playbackRevisions: () => ({ generation, observationRevision: 0, discontinuities: 0, seekRevision }),
+      playbackRevisions: () => ({ generation, observationRevision: 0, discontinuities: 0, seekRevision, nativeSeekRevision }),
     }
     const collector = new PlaybackTelemetryCollector({
       getEngine: () => engine,
@@ -559,6 +560,21 @@ describe('PlaybackTelemetryCollector', () => {
     official.setTime(1)
     official.setQuality(0, 0)
     expect(collector.sampleNow().roles.official.presentedFps).toBeNull()
+
+    // Establish steady FPS again, then bump ONLY nativeSeekRevision (external DOM seek):
+    // collector must still reset its window without counting the seek pause as frame drops.
+    clock = 7000
+    official.setTime(2)
+    official.setQuality(60, 0)
+    expect(collector.sampleNow().roles.official.presentedFps).toBe(60)
+
+    nativeSeekRevision += 1
+    clock = 7500
+    official.setTime(20)
+    official.setQuality(60, 0)
+    const afterNativeSeek = collector.sampleNow()
+    expect(afterNativeSeek.roles.official.presentedFps).toBeNull()
+    expect(afterNativeSeek.roles.official.smoothness.kind).toBe('inactive')
   })
 
   it('resets quality counter window when a brief pause+resume occurs between 500ms polls', () => {

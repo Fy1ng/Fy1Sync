@@ -100,9 +100,38 @@ export interface MediaSeekOptions {
   noopToleranceSeconds?: number
 }
 
+export type MediaSeekOutcomeReason =
+  | 'noop'
+  | 'landed'
+  | 'keyframe-miss'
+  | 'timeout'
+  | 'superseded'
+  | 'aborted'
+  | 'ambiguous'
+  | 'refused'
+
+export interface MediaSeekOutcome {
+  /** S5 boolean landing confirmation (true on no-op or landing within landingTolerance). */
+  ok: boolean
+  /** True when `element.currentTime` was actually assigned (false on no-op or refused). */
+  dispatched: boolean
+  /** True when the seek settled via a real `seeked` event with `!element.seeking` (or clean no-op). */
+  settled: boolean
+  /**
+   * Conservative accounting/keyframe-snap eligibility gate: true only when there was no overlap,
+   * no prior unsettled seek on the current source, strictly one `seeking` event fired for this
+   * seek, and no HLS internal hole/stall seek error occurred while in flight.
+   */
+  clean: boolean
+  /** Attachment generation when the seek was initiated. */
+  generation: number
+  reason: MediaSeekOutcomeReason
+}
+
 /** Deltas at or below this threshold are true no-ops that may not emit a `seeked` event. */
 export const SEEK_NOOP_TOLERANCE_SECONDS = 0.01
 const SEEK_FLOAT_EPSILON = 1e-6
+const HLS_INTERNAL_SEEK_ERRORS = new Set(['bufferSeekOverHole', 'bufferNudgeOnStall'])
 
 function withinSeekThreshold(delta: number, threshold: number): boolean {
   return threshold === 0 ? delta === 0 : delta <= threshold + SEEK_FLOAT_EPSILON
@@ -188,7 +217,18 @@ function createElement(role: SourceRole): HTMLVideoElement {
 /** Runtime bits that are not part of the observable state. */
 interface RoleRuntime {
   observationRevision: number
+  /** Incremented ONLY by active `MediaEngine.seek()` / `seekDetailed()` calls. */
   seekRevision: number
+  /** Incremented on every native DOM `seeking` event on `<video>`. */
+  nativeSeekRevision: number
+  /** Incremented on any HLS continuity counter change (both forward and reverse CC). */
+  continuityRevision: number
+  /** Incremented when hls.js reports an internal hole/stall seek (`bufferSeekOverHole`/`bufferNudgeOnStall`). */
+  hlsSeekErrorRevision: number
+  /** Latched on timeout, superseded unfinished seek, or starting while `element.seeking`; cleared on source reload/unload. */
+  hadUnsettledSeek: boolean
+  seekOutcomeSeq: number
+  lastSeekOutcome: { seq: number; outcome: MediaSeekOutcome } | null
   continuity: number | null
   playingFragment: PlayingFragment | null
   discontinuities: number
@@ -211,9 +251,13 @@ interface RoleRuntime {
   liveHint: boolean | undefined
   detach: (() => void) | null
   pendingSeek: {
+    generation: number
     target: number
     tolerance: number
-    settle: (ok: boolean) => void
+    wasOverlapping: boolean
+    nativeSeekBefore: number
+    hlsSeekErrorBefore: number
+    settle: (outcome: MediaSeekOutcome) => void
     timer: ReturnType<typeof setTimeout>
   } | null
 }
@@ -224,6 +268,7 @@ export class MediaEngine {
   private readonly listeners = new Set<(state: EngineState) => void>()
   private readonly liveSealListeners = new Set<(role: SourceRole, tail: number) => void>()
   private readonly recoveredListeners = new Set<(role: SourceRole) => void>()
+  private readonly seekOutcomeByPromise = new WeakMap<Promise<boolean>, MediaSeekOutcome>()
   private readonly seekTimeoutMs: number
   private readonly seekTolerance: number
   private notifyQueued = false
@@ -241,6 +286,12 @@ export class MediaEngine {
       const runtime: RoleRuntime = {
         observationRevision: 0,
         seekRevision: 0,
+        nativeSeekRevision: 0,
+        continuityRevision: 0,
+        hlsSeekErrorRevision: 0,
+        hadUnsettledSeek: false,
+        seekOutcomeSeq: 0,
+        lastSeekOutcome: null,
         continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null, lastLiveTail: null, segmentDuration: null,
         fragment: null, fragmentAt: 0, diagnosticError: null, diagnosticErrorAt: 0, switchingLevel: false,
         lastPlaybackRate: 1, rateRecoveredAt: 0,
@@ -262,6 +313,9 @@ export class MediaEngine {
       // Ignore a stale queued `seeked` from an older seek if a newer seek is still in flight.
       if (event.type === 'seeked' && !element.seeking) this.resolveSeek(role)
       const runtime = this.runtime.get(role)
+      if (event.type === 'seeking' && runtime) {
+        runtime.nativeSeekRevision++
+      }
       if (event.type === 'ratechange' && runtime) {
         const rate = element.playbackRate
         if (Math.abs(runtime.lastPlaybackRate - 1) > 1e-3 && Math.abs(rate - 1) <= 1e-3) {
@@ -429,6 +483,7 @@ export class MediaEngine {
     this.teardown(role)
     const controller = new AbortController()
     runtime.attachmentAbort = controller
+    runtime.hadUnsettledSeek = false
     runtime.liveHint = undefined
     runtime.continuity = null
     runtime.playingFragment = null
@@ -472,10 +527,12 @@ export class MediaEngine {
             runtime.switchingLevel = false
             runtime.observationRevision++
           }
-          const changed = runtime.continuity !== null && cc > runtime.continuity
-          if (changed) runtime.discontinuities++
+          const forwardChanged = runtime.continuity !== null && cc > runtime.continuity
+          const anyChanged = runtime.continuity !== null && cc !== runtime.continuity
+          if (forwardChanged) runtime.discontinuities++
+          if (anyChanged) runtime.continuityRevision++
           runtime.continuity = cc
-          if (changed) this.notify()
+          if (anyChanged) this.notify()
         },
         onPlayingFragment: fragment => {
           if (!current()) return
@@ -509,6 +566,9 @@ export class MediaEngine {
           if (!current()) return
           runtime.diagnosticError = { type, details }
           runtime.diagnosticErrorAt = performance.now()
+          if (HLS_INTERNAL_SEEK_ERRORS.has(details)) {
+            runtime.hlsSeekErrorRevision++
+          }
         },
         onLevelSwitching: () => {
           if (!current()) return
@@ -614,7 +674,7 @@ export class MediaEngine {
   private teardown(role: SourceRole): void {
     const runtime = this.runtime.get(role)
     if (!runtime) return
-    this.resolveSeek(role, false)
+    this.resolveSeek(role, 'aborted')
     runtime.playingFragment = null
     runtime.attachmentAbort?.abort()
     runtime.attachmentAbort = null
@@ -634,6 +694,9 @@ export class MediaEngine {
     runtime.generation += 1
     runtime.observationRevision++
     this.teardown(role)
+    runtime.hadUnsettledSeek = false
+    runtime.continuity = null
+    runtime.discontinuities = 0
     runtime.liveHint = undefined
     runtime.lastLiveTail = null
     this.state[role] = {
@@ -661,13 +724,34 @@ export class MediaEngine {
 
   /** Timing revisions used on the frame path without reading or allocating buffered ranges. */
   playbackRevisions(role: SourceRole) {
-    const { generation, observationRevision, discontinuities, seekRevision } = this.runtime.get(role)!
-    return { generation, observationRevision, discontinuities, seekRevision }
+    const {
+      generation,
+      observationRevision,
+      discontinuities,
+      continuityRevision,
+      seekRevision,
+      nativeSeekRevision,
+    } = this.runtime.get(role)!
+    return {
+      generation,
+      observationRevision,
+      discontinuities,
+      continuityRevision,
+      seekRevision,
+      nativeSeekRevision,
+    }
   }
 
   /** Read the actual elements, including fields that do not emit media events reliably. */
   playbackSample(role: SourceRole): Omit<PlaybackDiagnosticInput, 'at' | 'timerLateMs' | 'localBuffer' | 'observing'> & {
-    discontinuities: number; busy: boolean; observationRevision: number
+    generation: number
+    discontinuities: number
+    continuityRevision: number
+    busy: boolean
+    observationRevision: number
+    seekRevision: number
+    nativeSeekRevision: number
+    playbackRate: number
   } {
     const runtime = this.runtime.get(role)!
     const video = runtime.element
@@ -686,10 +770,133 @@ export class MediaEngine {
       error: runtime.diagnosticError ? { ...runtime.diagnosticError, ageMs: Math.max(0, performance.now() - runtime.diagnosticErrorAt) } : null,
       droppedFrames: quality?.droppedVideoFrames ?? null,
       totalVideoFrames: quality?.totalVideoFrames ?? null,
+      generation: runtime.generation,
       discontinuities: runtime.discontinuities,
+      continuityRevision: runtime.continuityRevision,
       observationRevision: runtime.observationRevision,
+      seekRevision: runtime.seekRevision,
+      nativeSeekRevision: runtime.nativeSeekRevision,
+      playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
       busy: runtime.pendingSeek !== null || runtime.switchingLevel,
     }
+  }
+
+  seekOutcomeSequence(role: SourceRole): number {
+    return this.runtime.get(role)?.seekOutcomeSeq ?? 0
+  }
+
+  seekOutcomeFor(role: SourceRole, promise: Promise<boolean>, seqBefore: number): MediaSeekOutcome | null {
+    const exact = this.seekOutcomeByPromise.get(promise)
+    if (exact) return exact
+    const last = this.runtime.get(role)?.lastSeekOutcome
+    return last && last.seq === seqBefore + 1 ? last.outcome : null
+  }
+
+  /**
+   * Seek and report both S5 landing accuracy (`ok`) and conservative settlement/cleanliness
+   * metadata for rewind accounting and live keyframe-snap recovery.
+   */
+  seekDetailed(role: SourceRole, target: number, options?: MediaSeekOptions): Promise<MediaSeekOutcome> {
+    const runtime = this.runtime.get(role)
+    const recordOutcome = (outcome: MediaSeekOutcome): MediaSeekOutcome => {
+      if (runtime) {
+        runtime.seekOutcomeSeq++
+        runtime.lastSeekOutcome = { seq: runtime.seekOutcomeSeq, outcome }
+      }
+      return outcome
+    }
+    const refused = (generation = runtime?.generation ?? 0): MediaSeekOutcome => recordOutcome({
+      ok: false,
+      dispatched: false,
+      settled: false,
+      clean: false,
+      generation,
+      reason: 'refused',
+    })
+    if (!runtime || this.disposed || !Number.isFinite(target)) return Promise.resolve(refused())
+    const { element } = runtime
+    if (element.readyState < element.HAVE_METADATA) return Promise.resolve(refused(runtime.generation))
+    const timebase = readTimebase(element, runtime.liveHint)
+    if (!timebase) return Promise.resolve(refused(runtime.generation))
+
+    const { target: clamped } = clampSeek(target, timebase)
+    const baseTolerance =
+      options?.toleranceSeconds !== undefined && Number.isFinite(options.toleranceSeconds) && options.toleranceSeconds >= 0
+        ? options.toleranceSeconds
+        : this.seekTolerance
+    const noopTolerance =
+      options?.noopToleranceSeconds !== undefined && Number.isFinite(options.noopToleranceSeconds) && options.noopToleranceSeconds >= 0
+        ? options.noopToleranceSeconds
+        : Math.min(baseTolerance, SEEK_NOOP_TOLERANCE_SECONDS)
+    const requestedDelta = Math.abs(element.currentTime - clamped)
+    // A no-op seek fires no `seeked` event in some browsers, so it would hang.
+    if (withinSeekThreshold(requestedDelta, noopTolerance) && !element.seeking) {
+      const clean = !runtime.hadUnsettledSeek && runtime.pendingSeek === null
+      return Promise.resolve(recordOutcome({
+        ok: true,
+        dispatched: false,
+        settled: true,
+        clean,
+        generation: runtime.generation,
+        reason: clean ? 'noop' : 'ambiguous',
+      }))
+    }
+    const landingTolerance =
+      options?.toleranceSeconds !== undefined && Number.isFinite(options.toleranceSeconds) && options.toleranceSeconds >= 0
+        ? baseTolerance
+        : !withinSeekThreshold(requestedDelta, noopTolerance) && requestedDelta < baseTolerance
+          ? Math.max(noopTolerance, requestedDelta * 0.5)
+          : baseTolerance
+
+    const wasOverlapping = runtime.pendingSeek !== null || element.seeking || runtime.hadUnsettledSeek
+    if (runtime.pendingSeek !== null || element.seeking) {
+      runtime.hadUnsettledSeek = true
+    }
+
+    // A superseded seek is not a success: whoever awaited it asked for a position
+    // this element is no longer heading to.
+    this.resolveSeek(role, 'superseded')
+
+    runtime.observationRevision++
+    runtime.seekRevision++
+    const generation = runtime.generation
+    const nativeSeekBefore = runtime.nativeSeekRevision
+    const hlsSeekErrorBefore = runtime.hlsSeekErrorRevision
+    return new Promise<MediaSeekOutcome>((resolve) => {
+      const finish = (outcome: MediaSeekOutcome) => resolve(recordOutcome(outcome))
+      const timer = setTimeout(() => {
+        runtime.pendingSeek = null
+        runtime.hadUnsettledSeek = true
+        finish({
+          ok: false,
+          dispatched: true,
+          settled: false,
+          clean: false,
+          generation,
+          reason: 'timeout',
+        })
+      }, this.seekTimeoutMs)
+      runtime.pendingSeek = {
+        generation,
+        target: clamped,
+        tolerance: landingTolerance,
+        wasOverlapping,
+        nativeSeekBefore,
+        hlsSeekErrorBefore,
+        timer,
+        settle: (outcome) => {
+          clearTimeout(timer)
+          finish(outcome)
+        },
+      }
+      try {
+        element.currentTime = clamped
+      } catch {
+        runtime.pendingSeek = null
+        clearTimeout(timer)
+        resolve(refused(generation))
+      }
+    })
   }
 
   /**
@@ -705,73 +912,47 @@ export class MediaEngine {
    * still assign `element.currentTime` and report their actual landing accuracy.
    */
   seek(role: SourceRole, target: number, options?: MediaSeekOptions): Promise<boolean> {
-    const runtime = this.runtime.get(role)
-    if (!runtime || this.disposed || !Number.isFinite(target)) return Promise.resolve(false)
-    const { element } = runtime
-    if (element.readyState < element.HAVE_METADATA) return Promise.resolve(false)
-    const timebase = readTimebase(element, runtime.liveHint)
-    if (!timebase) return Promise.resolve(false)
-
-    const { target: clamped } = clampSeek(target, timebase)
-    const baseTolerance =
-      options?.toleranceSeconds !== undefined && Number.isFinite(options.toleranceSeconds) && options.toleranceSeconds >= 0
-        ? options.toleranceSeconds
-        : this.seekTolerance
-    const noopTolerance =
-      options?.noopToleranceSeconds !== undefined && Number.isFinite(options.noopToleranceSeconds) && options.noopToleranceSeconds >= 0
-        ? options.noopToleranceSeconds
-        : Math.min(baseTolerance, SEEK_NOOP_TOLERANCE_SECONDS)
-    const requestedDelta = Math.abs(element.currentTime - clamped)
-    // A no-op seek fires no `seeked` event in some browsers, so it would hang.
-    if (withinSeekThreshold(requestedDelta, noopTolerance) && !element.seeking) {
-      return Promise.resolve(true)
-    }
-    const landingTolerance =
-      options?.toleranceSeconds !== undefined && Number.isFinite(options.toleranceSeconds) && options.toleranceSeconds >= 0
-        ? baseTolerance
-        : !withinSeekThreshold(requestedDelta, noopTolerance) && requestedDelta < baseTolerance
-          ? Math.max(noopTolerance, requestedDelta * 0.5)
-          : baseTolerance
-
-    // A superseded seek is not a success: whoever awaited it asked for a position
-    // this element is no longer heading to.
-    this.resolveSeek(role, false)
-
-    runtime.observationRevision++
-    runtime.seekRevision++
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        runtime.pendingSeek = null
-        resolve(false)
-      }, this.seekTimeoutMs)
-      runtime.pendingSeek = {
-        target: clamped,
-        tolerance: landingTolerance,
-        timer,
-        settle: (ok) => {
-          clearTimeout(timer)
-          resolve(ok)
-        },
-      }
-      try {
-        element.currentTime = clamped
-      } catch {
-        runtime.pendingSeek = null
-        clearTimeout(timer)
-        resolve(false)
-      }
+    let promise!: Promise<boolean>
+    promise = this.seekDetailed(role, target, options).then((outcome) => {
+      this.seekOutcomeByPromise.set(promise, outcome)
+      return outcome.ok
     })
+    return promise
   }
 
-  /** Settle a pending seek. `ok` omitted means "judge it by where we landed". */
-  private resolveSeek(role: SourceRole, ok?: boolean): void {
+  /** Settle a pending seek. `overrideReason` omitted means "judge it by where we landed". */
+  private resolveSeek(role: SourceRole, overrideReason?: 'superseded' | 'aborted'): void {
     const runtime = this.runtime.get(role)
     const pending = runtime?.pendingSeek
     if (!runtime || !pending) return
     runtime.pendingSeek = null
-    pending.settle(
-      ok ?? withinSeekThreshold(Math.abs(runtime.element.currentTime - pending.target), pending.tolerance),
-    )
+    if (overrideReason) {
+      pending.settle({
+        ok: false,
+        dispatched: true,
+        settled: false,
+        clean: false,
+        generation: pending.generation,
+        reason: overrideReason,
+      })
+      return
+    }
+    const ok = withinSeekThreshold(Math.abs(runtime.element.currentTime - pending.target), pending.tolerance)
+    const nativeSeekDelta = runtime.nativeSeekRevision - pending.nativeSeekBefore
+    const hlsErrorDuringSeek = runtime.hlsSeekErrorRevision !== pending.hlsSeekErrorBefore
+    const clean =
+      !pending.wasOverlapping
+      && nativeSeekDelta === 1
+      && !hlsErrorDuringSeek
+      && pending.generation === runtime.generation
+    pending.settle({
+      ok,
+      dispatched: true,
+      settled: true,
+      clean,
+      generation: pending.generation,
+      reason: !clean ? 'ambiguous' : ok ? 'landed' : 'keyframe-miss',
+    })
   }
 
   /**
@@ -908,7 +1089,7 @@ export class MediaEngine {
     for (const role of SOURCE_ROLES) {
       const runtime = this.runtime.get(role)
       if (!runtime) continue
-      this.resolveSeek(role, false)
+      this.resolveSeek(role, 'aborted')
       runtime.element.playbackRate = 1
       runtime.attachmentAbort?.abort()
       runtime.attachmentAbort = null

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { MediaDescriptor } from '../core/types'
+import { hlsLoader } from './hlsController'
 import { MediaEngine } from './mediaEngine'
 import { primeMediaElement } from '../test/setup'
 
@@ -644,5 +645,188 @@ describe('MediaEngine audio and unload', () => {
     const sample = engine.playbackSample('official')
     expect(sample.droppedFrames).toBe(3)
     expect(sample.totalVideoFrames).toBe(360)
+  })
+})
+
+describe('MediaEngine seek revision split, bidirectional CC, and seekDetailed cleanliness', () => {
+  const originalHlsLoader = hlsLoader.load
+  afterEach(() => {
+    hlsLoader.load = originalHlsLoader
+  })
+
+  function asyncSeekControl(element: HTMLMediaElement) {
+    let time = element.currentTime
+    let seeking = false
+    Object.defineProperty(element, 'currentTime', {
+      configurable: true,
+      get: () => time,
+      set: (next: number) => {
+        time = next
+        seeking = true
+        element.dispatchEvent(new Event('seeking'))
+      },
+    })
+    Object.defineProperty(element, 'seeking', {
+      configurable: true,
+      get: () => seeking,
+    })
+    return {
+      land(at: number, clearSeeking = true) {
+        time = at
+        if (clearSeeking) seeking = false
+        element.dispatchEvent(new Event('seeked'))
+      },
+      emitExternalSeeking() {
+        element.dispatchEvent(new Event('seeking'))
+      },
+      setSeeking(value: boolean) {
+        seeking = value
+      },
+    }
+  }
+
+  function makeFakeHlsModule() {
+    const instances: FakeHls[] = []
+    class FakeHls {
+      static isSupported = () => true
+      static Events = {
+        MANIFEST_PARSED: 'manifestParsed',
+        LEVEL_LOADED: 'levelLoaded',
+        LEVEL_SWITCHING: 'levelSwitching',
+        LEVEL_SWITCHED: 'levelSwitched',
+        FRAG_CHANGED: 'fragChanged',
+        ERROR: 'error',
+      }
+      static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' }
+      handlers = new Map<string, (...args: any[]) => void>()
+      levels: unknown[] = []
+      media: HTMLVideoElement | null = null
+      currentLevel = -1
+      nextLevel = -1
+      liveSyncPosition: number | null = null
+      destroy = vi.fn(() => { this.media?.removeAttribute('src'); this.media = null })
+      constructor() { instances.push(this) }
+      on(event: string, handler: (...args: any[]) => void) { this.handlers.set(event, handler) }
+      loadSource() {}
+      attachMedia(video: HTMLVideoElement) { this.media = video; video.src = 'blob:fake-hls' }
+      emitFragChanged(cc: number, sn = 1) {
+        this.handlers.get('fragChanged')?.('fragChanged', {
+          frag: { cc, sn, start: sn * 2, duration: 2 },
+        })
+      }
+      emitError(details: string, fatal = false) {
+        this.handlers.get('error')?.('error', { type: 'mediaError', fatal, details })
+      }
+    }
+    return {
+      instances,
+      module: { default: FakeHls } as unknown as Awaited<ReturnType<typeof hlsLoader.load>>,
+    }
+  }
+
+  it('splits active seekRevision from nativeSeekRevision across engine seeks and external DOM seeking', async () => {
+    const engine = makeEngine()
+    await engine.load('official', descriptor())
+    const element = engine.element('official')
+    primeMediaElement(element, { duration: 600, currentTime: 100 })
+    const ctrl = asyncSeekControl(element)
+
+    expect(engine.playbackRevisions('official')).toMatchObject({ seekRevision: 0, nativeSeekRevision: 0 })
+
+    // External DOM `seeking` (e.g. browser/HLS internal seek) MUST NOT bump active `seekRevision`.
+    ctrl.emitExternalSeeking()
+    expect(engine.playbackRevisions('official')).toMatchObject({ seekRevision: 0, nativeSeekRevision: 1 })
+    expect(engine.playbackSample('official')).toMatchObject({ seekRevision: 0, nativeSeekRevision: 1 })
+
+    // Active engine seek bumps `seekRevision` once and `nativeSeekRevision` once via the DOM `seeking` event.
+    const pending = engine.seekDetailed('official', 80)
+    ctrl.land(80)
+    const outcome = await pending
+    expect(outcome).toMatchObject({ ok: true, dispatched: true, settled: true, clean: true, reason: 'landed' })
+    expect(engine.playbackRevisions('official')).toMatchObject({ seekRevision: 1, nativeSeekRevision: 2 })
+  })
+
+  it('tracks reverse HLS continuity changes in continuityRevision without inflating forward discontinuities', async () => {
+    const fake = makeFakeHlsModule()
+    hlsLoader.load = async () => fake.module
+    const engine = makeEngine()
+    await engine.load('official', descriptor({ kind: 'hls', url: 'https://example.test/live.m3u8' }))
+    const hls = fake.instances[0]!
+
+    hls.emitFragChanged(1, 1)
+    expect(engine.playbackRevisions('official')).toMatchObject({ discontinuities: 0, continuityRevision: 0 })
+
+    // Forward continuity change 1 -> 3 increments both `discontinuities` and `continuityRevision`.
+    hls.emitFragChanged(3, 2)
+    expect(engine.playbackRevisions('official')).toMatchObject({ discontinuities: 1, continuityRevision: 1 })
+
+    // Reverse continuity change 3 -> 2 increments `continuityRevision` while keeping `discontinuities` forward-only.
+    hls.emitFragChanged(2, 3)
+    expect(engine.playbackRevisions('official')).toMatchObject({ discontinuities: 1, continuityRevision: 2 })
+    expect(engine.playbackSample('official')).toMatchObject({ discontinuities: 1, continuityRevision: 2 })
+  })
+
+  it('enforces conservative seekDetailed cleanliness gates across keyframe-miss, timeout/overlap, extra seeking, HLS hole-seek errors, and reload reset', async () => {
+    const fake = makeFakeHlsModule()
+    hlsLoader.load = async () => fake.module
+    const engine = makeEngine({ seekTimeoutMs: 15 })
+    await engine.load('official', descriptor({ kind: 'hls', url: 'https://example.test/live.m3u8' }))
+    const element = engine.element('official')
+    primeMediaElement(element, { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 196 })
+    const ctrl = asyncSeekControl(element)
+
+    // 1. Clean no-op within 0.01 s.
+    await expect(engine.seekDetailed('official', 196.005)).resolves.toMatchObject({
+      ok: true, dispatched: false, settled: true, clean: true, reason: 'noop',
+    })
+
+    // 2. Clean keyframe miss (single seeking + seeked, outside landing tolerance).
+    const missRun = engine.seekDetailed('official', 191)
+    ctrl.land(192)
+    await expect(missRun).resolves.toMatchObject({
+      ok: false, dispatched: true, settled: true, clean: true, reason: 'keyframe-miss',
+    })
+
+    // 3. Extra native `seeking` during seek B (nativeSeekDelta === 2) -> clean: false, reason: 'ambiguous'.
+    const extraSeekRun = engine.seekDetailed('official', 185)
+    ctrl.emitExternalSeeking()
+    ctrl.land(185)
+    await expect(extraSeekRun).resolves.toMatchObject({
+      ok: true, dispatched: true, settled: true, clean: false, reason: 'ambiguous',
+    })
+
+    // 4. HLS `bufferSeekOverHole` error during seek -> clean: false, reason: 'ambiguous'.
+    const hlsHoleRun = engine.seekDetailed('official', 180)
+    fake.instances[0]!.emitError('bufferSeekOverHole')
+    ctrl.land(180)
+    await expect(hlsHoleRun).resolves.toMatchObject({
+      ok: true, dispatched: true, settled: true, clean: false, reason: 'ambiguous',
+    })
+
+    // 5. Seek A times out -> latches `hadUnsettledSeek`, so subsequent seek B (and even a no-op) report `clean: false`
+    // until source reload clears the latch.
+    const timedOut = await engine.seekDetailed('official', 170)
+    expect(timedOut).toMatchObject({ ok: false, dispatched: true, settled: false, clean: false, reason: 'timeout' })
+
+    // Clear seeking flag and run seek B: still ambiguous because A timed out on this source.
+    ctrl.setSeeking(false)
+    const afterTimeout = engine.seekDetailed('official', 160)
+    ctrl.land(160)
+    await expect(afterTimeout).resolves.toMatchObject({
+      ok: true, dispatched: true, settled: true, clean: false, reason: 'ambiguous',
+    })
+    await expect(engine.seekDetailed('official', 160)).resolves.toMatchObject({
+      ok: true, dispatched: false, settled: true, clean: false, reason: 'ambiguous',
+    })
+
+    // Reloading source resets `hadUnsettledSeek = false`, restoring clean accounting.
+    await engine.load('official', descriptor({ kind: 'hls', url: 'https://example.test/live-2.m3u8' }))
+    primeMediaElement(element, { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 196 })
+    const ctrl2 = asyncSeekControl(element)
+    const afterReload = engine.seekDetailed('official', 190)
+    ctrl2.land(190)
+    await expect(afterReload).resolves.toMatchObject({
+      ok: true, dispatched: true, settled: true, clean: true, reason: 'landed',
+    })
   })
 })
