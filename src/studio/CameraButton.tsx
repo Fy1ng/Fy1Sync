@@ -82,14 +82,30 @@ export function CameraButton({
           <Switch label="弹幕浮于小窗上方" checked={settings.danmaku.danmakuOverCamera}
             onChange={danmakuOverCamera => session.updateDanmakuSettings({ danmakuOverCamera })} />
         </div>
-        {upscale?.supported && <div className="camera-upscale">
+        {upscale && <div className="camera-upscale">
           <span>小窗画质增强</span>
-          <Segmented value={settings.cameraUpscale} label="小窗画质增强" options={[
+          {upscale.supported && <Segmented value={settings.cameraUpscale} label="小窗画质增强" options={[
             { value: 'off', label: '关' }, { value: 'performance', label: '省电' }, { value: 'quality', label: '画质' },
-          ]} onChange={cameraUpscale => session.updateSettings({ cameraUpscale })} />
+          ]} onChange={cameraUpscale => session.updateSettings({ cameraUpscale })} />}
+          {upscale.sourceWidth > 0 && upscale.sourceHeight > 0 ? <>
+            <small>源裁剪: {upscale.sourceWidth} x {upscale.sourceHeight} px</small>
+            <small>输出物理: {upscale.outputWidth} x {upscale.outputHeight} px</small>
+            <small>实际倍率: {upscale.scale.toFixed(2)}x{upscale.scale <= 1 ? ', 无需放大' : ''}</small>
+          </> : <small>等待视频尺寸</small>}
+          {upscale.mode === 'webgpu' && <>
+            {upscale.effectiveTier === 'quality' && <small>实际画质: SPAN, 最高 30 fps</small>}
+            {upscale.effectiveTier === 'performance' && <small>{settings.cameraUpscale === 'quality' ? '画质档当前走省电路径: FSR 1' : '实际省电: FSR 1'}</small>}
+            {upscale.effectiveTier === 'off' && (
+              <small>{upscale.passes?.includes('temporal') ? '仅时域清理, 不做超分' : '原生绘制, 不做超分'}</small>
+            )}
+            <small>按住小窗或聚焦后按住 O 看同帧原图, 松开恢复</small>
+          </>}
           {upscale.reason === 'overload' && <small>{upscale.tier === 'off' ? '负载过高，已关闭增强' : '已切到省电'}</small>}
+          {upscale.reason === 'span-unavailable' && <small>画质模型不可用，已切到省电</small>}
           {upscale.reason === 'low-power' && settings.cameraUpscale !== 'off' && <small>画中画低功耗时暂停增强</small>}
           {(upscale.reason === 'device-lost' || upscale.reason === 'render-error') && <small>已回退原画</small>}
+          {upscale.reason === 'unsupported' && <small>{upscale.retry ? 'WebGPU 设备暂不可用，已回退原画' : '设备不支持 WebGPU, 保持原画'}</small>}
+          {upscale.retry && <button type="button" className="menu-item" onClick={() => { menu.close(); upscale.retry?.() }}>重试画质增强</button>}
         </div>}
       </Popover>
     </div>

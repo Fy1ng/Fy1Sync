@@ -82,11 +82,18 @@ test.describe('摄像头超分', () => {
     await frameCamera(page)
     const overlay = page.locator('.camera-overlay')
     await expect(overlay).not.toHaveAttribute('data-upscale-reason', 'initializing', { timeout: 30_000 })
-    if (await overlay.getAttribute('data-upscale-reason') === 'unsupported') {
+    // Independently probe WebGPU adapter capability so app init regressions are never silently treated as environment skips.
+    const envHasWebGpu = await page.evaluate(async () => {
+      const gpu = (navigator as Navigator & { gpu?: { requestAdapter(opts?: unknown): Promise<unknown> } }).gpu
+      try { return Boolean(await gpu?.requestAdapter({ powerPreference: 'high-performance' })) } catch { return false }
+    })
+    if (!envHasWebGpu) {
+      await expect(overlay).toHaveAttribute('data-upscale-reason', 'unsupported')
       await expect(overlay).toHaveAttribute('data-upscale-mode', '2d')
       await writeFile(path.join(evidence, 'fallback.json'), JSON.stringify({ reason: '默认 Electron 无 WebGPU adapter, 已验证2D回退' }))
       return
     }
+    await expect(overlay).not.toHaveAttribute('data-upscale-reason', 'unsupported')
     const reports: unknown[] = []
     await selectTier(page, '关')
     await expect(overlay).toHaveAttribute('data-upscale-mode', '2d')
@@ -95,6 +102,12 @@ test.describe('摄像头超分', () => {
       await selectTier(page, label)
       await expect(overlay).toHaveAttribute('data-upscale-mode', 'webgpu', { timeout: 30_000 })
       await expect(overlay).toHaveAttribute('data-upscale-tier', tier)
+      await expect(overlay).toHaveAttribute('data-upscale-effective-tier', tier, { timeout: 30_000 })
+      if (tier === 'quality') {
+        await expect.poll(async () => overlay.locator('.camera-canvas-gpu').evaluate((node: HTMLCanvasElement) => (
+          (node as HTMLCanvasElement & { upscaleDiagnostics?: UpscaleDiagnostics }).upscaleDiagnostics?.inferenceFrames ?? 0
+        )), { timeout: 30_000 }).toBeGreaterThan(0)
+      }
       const report = await overlay.locator('.camera-canvas-gpu').evaluate(async (node: HTMLCanvasElement) => {
         const gpu = node as HTMLCanvasElement & {
           upscaleDiagnostics: UpscaleDiagnostics
@@ -137,6 +150,7 @@ test.describe('摄像头超分', () => {
           width: node.width, height: node.height,
           expectedWidth: Math.round(node.clientWidth * devicePixelRatio), expectedHeight: Math.round(node.clientHeight * devicePixelRatio),
           meanAbsoluteDifference: absolute / (a.length * 0.75), psnr: 10 * Math.log10(255 ** 2 / (square / (a.length * 0.75))),
+          outputGradient: gradient(output.pixels),
           gradientRatio: gradient(output.pixels) / gradient(bilinear),
           referencePng: reference.toDataURL().split(',')[1]!, outputPng: rendered.toDataURL().split(',')[1]!,
         }
@@ -148,11 +162,11 @@ test.describe('摄像头超分', () => {
       await writeFile(path.join(evidence, 'metrics.json'), JSON.stringify(reports, null, 2))
       expect(report.width).toBe(report.expectedWidth)
       expect(report.height).toBe(report.expectedHeight)
-      // Native-size downsampling must preserve the source's structure despite sharpening.
+      // Preserve structural fidelity and non-flat output without assuming synthetic checkerboard sharpening.
+      expect(report.outputGradient).toBeGreaterThan(0)
       expect(report.meanAbsoluteDifference).toBeLessThan(15)
       expect(report.psnr).toBeGreaterThan(22)
-      expect(report.gradientRatio).toBeGreaterThan(1.01)
-      expect(report.diagnostics.passes.includes('pixel_shuffle')).toBe(tier === 'quality')
+      expect(report.diagnostics.passes.includes('span')).toBe(tier === 'quality')
     }
     await page.evaluate(() => {
       const gpu = document.querySelector('.camera-canvas-gpu')!

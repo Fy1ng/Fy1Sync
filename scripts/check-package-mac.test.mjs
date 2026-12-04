@@ -4,8 +4,9 @@ import path from 'node:path'
 import os from 'node:os'
 import { crc32 } from 'node:zlib'
 import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
 import test from 'node:test'
-import { assertMacBundleSignature, checkSignedTool, compareMacTrees, preflightMacZip, verifyQuarantineClearance } from './check-package-mac.mjs'
+import { assertMacAsarEntries, assertMacBundleSignature, checkSignedTool, compareMacTrees, preflightMacZip, verifyQuarantineClearance } from './check-package-mac.mjs'
 
 function zip(entries) {
   const local = [], central = []
@@ -136,4 +137,22 @@ test('quarantine clearance and tool signature checks verify strict codesign on e
   } finally {
     await rm(temporary, { recursive: true, force: true })
   }
+})
+
+test('macOS ASAR allowlist and electron-builder rules require exactly one hashed SPAN weights .bin and reject unlisted .bin assets', () => {
+  const require = createRequire(import.meta.url)
+  const builderConfig = require('../electron-builder.config.cjs')
+  assert.ok(builderConfig.files.includes('client/assets/live-action-span-*.bin'), 'electron-builder files must pack client/assets/live-action-span-*.bin')
+  const valid = [
+    'package.json', 'electron', 'electron/main.cjs', 'electron/preload.cjs', 'electron/login-card-preload.cjs',
+    'electron/network-runtime.cjs', 'electron/icon.png', 'client', 'client/index.html', 'client/assets',
+    'client/assets/index-abc123.js', 'client/assets/live-action-span-B1x2c3.bin',
+  ]
+  const verified = []
+  assertMacAsarEntries(valid, entry => verified.push(entry))
+  assert.deepEqual(verified, ['client/assets/live-action-span-B1x2c3.bin'])
+  assert.throws(() => assertMacAsarEntries(valid.filter(entry => !entry.endsWith('.bin'))), /Expected exactly 1 packaged SPAN weights/)
+  assert.throws(() => assertMacAsarEntries([...valid, 'client/assets/live-action-span-Dup999.bin']), /Expected exactly 1 packaged SPAN weights/)
+  assert.throws(() => assertMacAsarEntries([...valid, 'client/assets/other-123.bin']), /Unexpected macOS ASAR entry/)
+  assert.throws(() => assertMacAsarEntries(valid, () => { throw new Error('checksum mismatch') }), /checksum mismatch/)
 })
