@@ -675,12 +675,13 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
             chrome.handlers.onPointerMove()
           }}
           onKeyDown={(event) => { if (!isSilentAlignKey(event)) chrome.handlers.onKeyDown() }}>
-          <header className="topbar" ref={topbar} {...chromeHover}>
+          <header className="topbar" ref={topbar} aria-hidden={intake || undefined} inert={intake} {...chromeHover}>
             <div className="topbar-sources">
               {splitWindow && (
                 <button type="button" className="icon-btn glass small" aria-label="开始菜单" title="开始菜单" onClick={openStartMenu}><Icon name="home" /></button>
               )}
               <button type="button" className="icon-btn glass small" aria-label="收藏直播间" title="收藏直播间" onClick={() => setFavorites(true)}><Icon name="star" /></button>
+              <button type="button" className="icon-btn glass small" aria-label="CS2 赛程" title="CS2 赛程" onClick={() => setScheduleFrom('source')}><Icon name="trophy" /></button>
               {SOURCE_ROLES.map((role) => (
                 <SourceChip key={role} role={role}
                   onSchedule={role === 'official' ? () => setScheduleFrom('source') : undefined}

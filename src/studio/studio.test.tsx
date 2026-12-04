@@ -1172,4 +1172,90 @@ describe('the studio', () => {
     await flush()
     expect(screen.getByRole('button', { name: /未调整/ })).toBeInTheDocument()
   })
+
+  it('opens the CS2 schedule from the top bar whether chat is open or closed and loads a picked stream into official', async () => {
+    const now = Date.now()
+    const streamUrl = 'https://www.twitch.tv/pgl_cs2'
+    const originalFeature = apiClient.feature.bind(apiClient)
+    const feature = vi.spyOn(apiClient, 'feature').mockImplementation(((method: string, args: unknown) => {
+      if (method === 'getCs2Schedule') {
+        return Promise.resolve({
+          ok: true,
+          value: {
+            fetchedAt: now,
+            source: 'liquipedia',
+            attribution: '赛程数据来自 Liquipedia（CC-BY-SA 3.0）',
+            stale: false,
+            matches: [{
+              id: 'topbar-schedule-match',
+              startsAt: now - 600_000,
+              state: 'live',
+              teams: [{ name: 'G2 Esports', short: 'G2', logo: null }, { name: 'Natus Vincere', short: 'NAVI', logo: null }],
+              score: [1, 0],
+              bestOf: 3,
+              streams: [{ platform: 'twitch', entry: 'PGL_CS2', channel: 'pgl_cs2', url: streamUrl, missing: null, videoId: null }],
+              tournament: { name: 'PGL Masters Bucharest 2026', stage: 'Playoffs', tier: 1, url: 'https://liquipedia.net/counterstrike/PGL/2026/Masters', logo: null },
+            }],
+          },
+        })
+      }
+      if (method === 'getStreamTitles') return Promise.resolve({ ok: true, value: [] })
+      if (method === 'setCs2ScheduleFocus') return Promise.resolve({ ok: true, value: undefined })
+      return originalFeature(method as never, args as never)
+    }) as typeof apiClient.feature)
+    const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: true, value: { ok: false, failure: { code: 'not-live', message: '未开播' } } })
+    try {
+      const session = makeSession()
+      const { container } = renderStudio(session)
+      await flush()
+      // While 添加直播间 covers the player, only its own CS2 赛程 entry is exposed to assistive queries.
+      expect(screen.getByRole('dialog', { name: '添加直播间' })).toBeInTheDocument()
+      expect(screen.getAllByRole('button', { name: /^CS2 赛程/ })).toHaveLength(1)
+      fireEvent.click(screen.getByRole('button', { name: '跳过' }))
+
+      await act(async () => {
+        await session.loadSource('official', {
+          kind: 'test', url: '/test-sources/official.mp4', input: 'official', label: 'official', loop: true, viaProxy: false, platform: 'test',
+        })
+        session.connectDanmaku('288016')
+        session.updateSettings({ sidebarVisible: false })
+        session.flush()
+      })
+
+      const studio = container.querySelector('.studio') as HTMLElement
+      const topbar = container.querySelector('header.topbar') as HTMLElement
+      expect(studio).toHaveAttribute('data-chat', 'closed')
+      expect(topbar.querySelector('.topbar-tools')).not.toBeNull()
+      expect(within(topbar).getByRole('button', { name: '展开弹幕' })).toBeVisible()
+
+      const openSchedule = () => within(topbar).getByRole('button', { name: 'CS2 赛程' })
+      expect(openSchedule()).toBeVisible()
+      expect(openSchedule()).toHaveAttribute('title', 'CS2 赛程')
+
+      fireEvent.click(openSchedule())
+      const closedChatSheet = await screen.findByRole('dialog', { name: '赛程' })
+      expect(within(closedChatSheet).getByRole('listitem', { name: 'G2 Esports 对 Natus Vincere' })).toBeInTheDocument()
+      fireEvent.click(within(closedChatSheet).getByRole('button', { name: '关闭' }))
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: '赛程' })).toBeNull())
+
+      await act(async () => {
+        session.updateSettings({ sidebarVisible: true })
+        session.flush()
+      })
+      expect(studio).toHaveAttribute('data-chat', 'open')
+      expect(topbar.querySelector('.topbar-tools')).toBeNull()
+      expect(openSchedule()).toBeVisible()
+
+      fireEvent.click(openSchedule())
+      const openChatSheet = await screen.findByRole('dialog', { name: '赛程' })
+      const pick = await within(openChatSheet).findByRole('button', { name: '在 Twitch 观看 G2 Esports 对 Natus Vincere（pgl_cs2）' })
+      fireEvent.click(pick)
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: '赛程' })).toBeNull())
+      await waitFor(() => expect(resolve).toHaveBeenCalled())
+      expect(resolve.mock.calls[0]!.slice(0, 3)).toEqual([streamUrl, 'twitch', 'official'])
+    } finally {
+      feature.mockRestore()
+      resolve.mockRestore()
+    }
+  })
 })
