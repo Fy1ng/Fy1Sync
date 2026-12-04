@@ -1925,7 +1925,7 @@ describe('BufferManager RTMP direct streams', () => {
     })
     const f = await fixture({ pullRtmp, maxReconnects: 0 })
     const started = await f.manager.start('official', async () => rtmpInput({
-      onRunPublished: info => published.push(info),
+      onRunPublished: info => { published.push(info) },
     }))
     await until(() => f.children.length === 1)
 

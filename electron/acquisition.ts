@@ -7,16 +7,16 @@ import { mediaChild, mediaEntry, type MediaAccess } from '../server/mediaAccess'
 import { probeMediaKind } from '../server/mediaProbe'
 import { inspectDirectHlsStream } from '../server/platforms/directHls'
 import { detectPlatform, resolveStream, type PlatformKind, type QualityOption, type ResolveResult, type ResolvedStream } from '../server/platforms'
-import type { ResolveFailure } from '../server/platforms/types'
+import type { ResolveFailure, YouTubeLowBitrateCodec } from '../server/platforms/types'
 import { isYouTubeRefusal, YOUTUBE_REFUSALS, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
 import { normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
 import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/directStream'
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
 import { directNetwork, networkContext, parseCustomProxyRoute, type NetworkContext } from '../server/networkPolicy'
-import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, type StreamFailure } from '../server/networkFailure'
+import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, streamFailureForCode, type StreamFailure } from '../server/networkFailure'
 import { isStreamId, type StreamId } from './streamIdentity'
-import type { BufferInput, BufferManager, BufferStartOptions, BufferState, BufferStreamMetadata, StagedBuffer } from './bufferManager'
+import type { BufferInput, BufferManager, BufferResolveOptions, BufferStartOptions, BufferState, BufferStreamMetadata, StagedBuffer } from './bufferManager'
 import { createRtmpRedirectState, type RtmpRedirectState } from './rtmpClient'
 import type { LoginManager } from './login'
 import { getYouTubeExtractionBinding, youtubeSingleRouteDigest, type YtDlpDiagnostic } from './ytdlp'
@@ -28,6 +28,7 @@ type Selection = {
   platform?: PlatformKind
   quality?: string
   preferAdaptive?: boolean
+  excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
   direct?: DirectStreamOptions
   stream: ResolvedStream
   readBytes?: () => number
@@ -73,6 +74,7 @@ type ResolveOptions = {
   allowBilibiliCodecFallback?: boolean
   disableDolby?: boolean
   excludeFormats?: Set<'fmp4' | 'ts' | 'flv'>
+  excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
 }
 
 type YouTubeAuthProof = {
@@ -149,7 +151,7 @@ export class Acquisition implements AcquisitionService {
 
   constructor(private readonly deps: {
     buffer: Pick<BufferManager, 'stop' | 'subscribe'> & {
-      start: (role: StreamId, resolve: (hlsOnly?: boolean) => Promise<BufferInput>, options?: BufferStartOptions) => Promise<{ url: string; generation?: string }>
+      start: (role: StreamId, resolve: (hlsOnly?: boolean, options?: BufferResolveOptions) => Promise<BufferInput>, options?: BufferStartOptions) => Promise<{ url: string; generation?: string }>
       stage?: BufferManager['stage']
       stopGeneration?: BufferManager['stopGeneration']
       stateOf?: BufferManager['stateOf']
@@ -167,13 +169,33 @@ export class Acquisition implements AcquisitionService {
     resolveDouyuRoom?: ResolveDouyuRoom
     dns?: Resolver
     readyTimeoutMs?: number
+    preferHardwareCodecs?: () => boolean
     ensureTools?: (platform: PlatformKind | null) => Promise<void>
   }) {}
 
-  async resolve(input: string, platform: PlatformKind | undefined, role: StreamId, quality?: string, preferAdaptive = false, direct?: DirectStreamOptions, confirmedRoom?: string): Promise<ResolveResult> {
+  async resolve(
+    input: string,
+    platform: PlatformKind | undefined,
+    role: StreamId,
+    quality?: string,
+    preferAdaptive = false,
+    direct?: DirectStreamOptions,
+    confirmedRoom?: string,
+    excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[],
+  ): Promise<ResolveResult> {
     const diagnostic = detectPlatform(input, platform) === 'youtube' ? this.deps.diagnostics?.begin(role) : undefined
     try {
-      const result = stripInternalFailure(await this.resolveAttempt(input, platform, role, quality, preferAdaptive, direct, confirmedRoom, diagnostic))
+      const result = stripInternalFailure(await this.resolveAttempt(
+        input,
+        platform,
+        role,
+        quality,
+        preferAdaptive,
+        direct,
+        confirmedRoom,
+        diagnostic,
+        excludeVideoCodecs?.length ? { excludeVideoCodecs } : {},
+      ))
       diagnostic?.finish(result.ok ? 'resolved' : 'failed', result.ok
         ? { stage: 'buffer', status: 'resolved' }
         : { stage: 'resolve', status: 'failed', code: diagnosticCode(result.failure.reason ?? result.failure.code) })
@@ -243,13 +265,19 @@ export class Acquisition implements AcquisitionService {
     const requestedNonAdaptiveOption = Boolean(
       quality && sameSource?.qualities?.some(option => option.id === quality && !option.adaptive),
     )
+    const routeNetwork = this.deps.network?.(detected) ?? networkContext(detected)
+    const preferHardwareCodecs = this.deps.preferHardwareCodecs?.() ?? true
+    const excludedCodecs = new Set<YouTubeLowBitrateCodec>(options.excludeVideoCodecs ?? [])
+    const effectiveLowBitrate = Boolean(routeNetwork.media?.youtubePreferLowBitrate)
+      && !(excludedCodecs.has('av1') && excludedCodecs.has('vp9'))
+    const cacheExtra = { preferHardwareCodecs, excludeVideoCodecs: options.excludeVideoCodecs }
     // Skip PO provider and supplementary web extraction on initial <=1080p HLS-capped requests
-    // (or switching to a known non-adaptive HLS tier); higher/adaptive tiers extract on demand.
-    const fastHlsOnlyProbe = detected === 'youtube' && !preferAdaptive && !requestedAdaptive
+    // (or switching to a known non-adaptive HLS tier) unless explicit low-bitrate codec preference
+    // needs adaptive AV1/VP9 candidates; higher/adaptive tiers extract on demand.
+    const fastHlsOnlyProbe = detected === 'youtube' && !preferAdaptive && !effectiveLowBitrate && !requestedAdaptive
       && (isYouTubeHlsCappedQuality(quality) || requestedNonAdaptiveOption)
     const needsAdaptiveExtraction = detected === 'youtube' && !fastHlsOnlyProbe
     let fallbackHeight: number | undefined
-    const routeNetwork = this.deps.network?.(detected) ?? networkContext(detected)
     let network = routeNetwork
     let attemptController: AbortController | undefined
     if (routeNetwork.media) {
@@ -294,7 +322,7 @@ export class Acquisition implements AcquisitionService {
     if (cachedEntry) {
       const preCheckOk = this.isYouTubeCacheEntryLive(role, cachedEntry)
         && sameSource?.channel === cachedEntry.channel
-        && mediaNetworkConfigKey(network) === cachedEntry.mediaConfigKey
+        && mediaNetworkConfigKey(network, cacheExtra) === cachedEntry.mediaConfigKey
       if (!preCheckOk) {
         this.youtubeCache.delete(role)
       } else {
@@ -304,7 +332,7 @@ export class Acquisition implements AcquisitionService {
           [authNow, preRoutesOk] = await this.awaitWithDeadline(
             Promise.all([
               this.youtubeAuthKey(),
-              verifyYouTubeCachedRoutes(network, cachedEntry, cachedEntry.streamUrls),
+              verifyYouTubeCachedRoutes(network, cachedEntry, cachedEntry.streamUrls, cacheExtra),
             ]),
             AUTH_VERIFY_TIMEOUT_MS,
             network.signal,
@@ -329,6 +357,8 @@ export class Acquisition implements AcquisitionService {
             const candidate = await this.resolveInput(input, platform, quality, preferAdaptive, false, confirmedRoom, network, diagnostic, direct, 0, {
               disableDolby: options.disableDolby,
               excludeFormats: options.excludeFormats,
+              preferHardwareCodecs,
+              excludeVideoCodecs: options.excludeVideoCodecs,
               youtubeMetadata: { info: cachedEntry.info },
             })
             if (generation !== this.latestGenerations.get(role) || this.disposed) {
@@ -340,7 +370,7 @@ export class Acquisition implements AcquisitionService {
               const [authAfterHit, targetRoutesOk] = await this.awaitWithDeadline(
                 Promise.all([
                   this.youtubeAuthKey(),
-                  verifyYouTubeCachedRoutes(network, cachedEntry, targetUrls),
+                  verifyYouTubeCachedRoutes(network, cachedEntry, targetUrls, cacheExtra),
                 ]),
                 AUTH_VERIFY_TIMEOUT_MS,
                 network.signal,
@@ -410,6 +440,8 @@ export class Acquisition implements AcquisitionService {
             this.resolveInput(input, platform, quality, preferAdaptive, false, confirmedRoom, guardedNetwork, diagnostic, direct, 0, {
               disableDolby: options.disableDolby,
               excludeFormats: options.excludeFormats,
+              preferHardwareCodecs,
+              excludeVideoCodecs: options.excludeVideoCodecs,
               ...(detected === 'youtube' ? { youtubeAdaptive: usedAdaptiveExtraction } : {}),
               youtubeMetadata: { onInfo: info => { capturedInfo = info } },
             }),
@@ -425,6 +457,8 @@ export class Acquisition implements AcquisitionService {
               this.resolveInput(input, platform, quality, preferAdaptive, false, confirmedRoom, guardedNetwork, diagnostic, direct, 0, {
                 disableDolby: options.disableDolby,
                 excludeFormats: options.excludeFormats,
+                preferHardwareCodecs,
+                excludeVideoCodecs: options.excludeVideoCodecs,
                 youtubeAdaptive: true,
                 youtubeMetadata: { onInfo: info => { capturedInfo = info } },
               }),
@@ -480,6 +514,7 @@ export class Acquisition implements AcquisitionService {
             youtubeAuthBefore,
             effectiveAdaptiveExtracted,
             () => generation === this.latestGenerations.get(role) && !this.disposed,
+            cacheExtra,
           )
           if (generation !== this.latestGenerations.get(role) || this.disposed) {
             await abortAndReleasePending()
@@ -526,6 +561,8 @@ export class Acquisition implements AcquisitionService {
       try {
         first = await this.runWithExtractionGuard(network, false, guardedNetwork =>
           this.resolveInput(input, platform, 'auto', false, true, undefined, guardedNetwork, diagnostic, undefined, 0, {
+            preferHardwareCodecs,
+            excludeVideoCodecs: options.excludeVideoCodecs,
             youtubeMetadata: { onInfo: info => { fallbackInfo = info } },
           }),
         )
@@ -657,6 +694,8 @@ export class Acquisition implements AcquisitionService {
       }
       let hasPublishedSegment = false
       const triedHuyaEndpoints = new Set<string>()
+      const failedFormatIds = new Set<string>()
+      let lastResolvedFormatId: string | undefined = attemptFirst.stream.platform === 'youtube' ? attemptFirst.stream.quality : undefined
       let latestPublishedUrl: string | undefined
       let latestPublishedRouteGen: string | undefined
       let lastResolvedStream: ResolvedStream = attemptFirst.stream
@@ -666,6 +705,7 @@ export class Acquisition implements AcquisitionService {
         platform,
         quality: attemptQuality,
         preferAdaptive,
+        ...(options.excludeVideoCodecs?.length ? { excludeVideoCodecs: [...options.excludeVideoCodecs] } : {}),
         ...(direct ? { direct } : {}),
         stream: retainAdaptiveQualities(sameSource, attemptFirst.stream),
       }
@@ -687,9 +727,14 @@ export class Acquisition implements AcquisitionService {
       let rtmpTargetUrl: string | undefined = initialRtmpParsed?.ok ? initialRtmpParsed.url.href : undefined
       let rtmpRedirected = false
 
-      const prepare = async (hlsOnly = false): Promise<BufferInput> => {
+      const prepare = async (hlsOnly = false, resolveOptions?: BufferResolveOptions): Promise<BufferInput> => {
         detachRunAuthWatcher?.()
         detachRunAuthWatcher = undefined
+        if (resolveOptions?.resetFailures) {
+          failedFormatIds.clear()
+        } else if (hlsOnly && resolveOptions?.excludeFailed && lastResolvedFormatId) {
+          failedFormatIds.add(lastResolvedFormatId)
+        }
         const reuse = initial && !hlsOnly
         const attemptIndex = reuse ? 0 : ++reconnectAttempt
         const reconnect = !reuse && detected === 'youtube' ? this.deps.diagnostics?.begin(role, hlsOnly ? 'hls-recovery' : 'reconnect') : undefined
@@ -713,7 +758,7 @@ export class Acquisition implements AcquisitionService {
           restorePublishedStrategy()
         }
         let forcedHlsOnly = hlsOnly || downgradedToHls
-        let preferFastHlsReconnect = !forcedHlsOnly && detected === 'youtube' && !selection.stream.adaptive
+        let preferFastHlsReconnect = !forcedHlsOnly && detected === 'youtube' && !selection.stream.adaptive && !effectiveLowBitrate
         let usedAdaptiveReconnect = detected === 'youtube' && !forcedHlsOnly && !preferFastHlsReconnect
         try {
           if (reuse && detected === 'youtube') {
@@ -737,12 +782,12 @@ export class Acquisition implements AcquisitionService {
             )) {
               restorePublishedStrategy()
               forcedHlsOnly = hlsOnly || downgradedToHls
-              preferFastHlsReconnect = !forcedHlsOnly && detected === 'youtube' && !selection.stream.adaptive
+              preferFastHlsReconnect = !forcedHlsOnly && detected === 'youtube' && !selection.stream.adaptive && !effectiveLowBitrate
               usedAdaptiveReconnect = detected === 'youtube' && !forcedHlsOnly && !preferFastHlsReconnect
             }
           }
           const targetQuality = forcedHlsOnly && detected === 'youtube'
-            ? youtubeHlsFallbackQuality(reconnectTargetQuality, selection.stream.qualities, reconnectCapFallback)
+            ? youtubeHlsFallbackQuality(reconnectTargetQuality, selection.stream.qualities, reconnectCapFallback, failedFormatIds)
             : (forcedHlsOnly ? 'auto' : reconnectTargetQuality)
           if (reuse) {
             resolved = attemptFirst
@@ -751,6 +796,11 @@ export class Acquisition implements AcquisitionService {
               this.resolveInput(reconnectInput, platform, targetQuality, forcedHlsOnly ? false : preferAdaptive, forcedHlsOnly, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
                 disableDolby: biliDisableDolby,
                 excludeFormats: biliExcludeFormats,
+                preferHardwareCodecs,
+                excludeVideoCodecs: options.excludeVideoCodecs,
+                ...(detected === 'youtube' && forcedHlsOnly && failedFormatIds.size > 0
+                  ? { excludeFormatIds: failedFormatIds }
+                  : {}),
                 ...(attemptFirst.stream.platform === 'huya' && !hasPublishedSegment && triedHuyaEndpoints.size > 0
                   ? { excludeEndpoints: triedHuyaEndpoints }
                   : {}),
@@ -789,6 +839,8 @@ export class Acquisition implements AcquisitionService {
                 this.resolveInput(reconnectInput, platform, usedFallbackTarget, false, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
                   disableDolby: biliDisableDolby,
                   excludeFormats: biliExcludeFormats,
+                  preferHardwareCodecs,
+                  excludeVideoCodecs: options.excludeVideoCodecs,
                   youtubeAdaptive: true,
                   youtubeMetadata: { onInfo: info => { capturedInfo = info } },
                 }),
@@ -803,6 +855,8 @@ export class Acquisition implements AcquisitionService {
                 this.resolveInput(reconnectInput, platform, reconnectCapFallback, false, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
                   disableDolby: biliDisableDolby,
                   excludeFormats: biliExcludeFormats,
+                  preferHardwareCodecs,
+                  excludeVideoCodecs: options.excludeVideoCodecs,
                   youtubeAdaptive: true,
                   youtubeMetadata: { onInfo: info => { capturedInfo = info } },
                 }),
@@ -819,6 +873,11 @@ export class Acquisition implements AcquisitionService {
         initial = false
         if (!stillOwned()) throw new Error('片源操作已取消')
         if (!resolved.ok) {
+          if (forcedHlsOnly && detected === 'youtube' && failedFormatIds.size > 0
+            && (resolved.failure.code === 'unsupported-url' || resolved.failure.code === 'needs-manual-url')) {
+            const exhausted = streamFailureForCode('youtube-fallback-exhausted')!
+            throw new StreamFailureError({ ...exhausted, nonRetryable: true })
+          }
           const code = reconnectFailureCode(resolved.failure)
           const detail = reconnectFailureDetail(resolved.failure)
           const deterministic = buildDeterministicRefusalFailure(code, detail)
@@ -875,6 +934,7 @@ export class Acquisition implements AcquisitionService {
               reconnectAuthBefore,
               reconnectAdaptiveExtracted,
               stillOwned,
+              cacheExtra,
             )
             if (!stillOwned()) throw new Error('片源操作已取消')
             if (!(await this.verifyYouTubeAuthProof(runAuthProof, network.signal, AUTH_VERIFY_TIMEOUT_MS))) {
@@ -901,6 +961,9 @@ export class Acquisition implements AcquisitionService {
           }
         }
         lastResolvedStream = runResolvedStream
+        if (runResolvedStream.platform === 'youtube') {
+          lastResolvedFormatId = runResolvedStream.quality
+        }
         if (runResolvedStream.platform === 'huya' && !hasPublishedSegment) {
           triedHuyaEndpoints.add(normalizeHuyaEndpoint(runResolvedStream.url))
         }
@@ -1025,10 +1088,31 @@ export class Acquisition implements AcquisitionService {
         selection.mediaRevision = (selection.mediaRevision ?? 0) + 1
         const directNonAac = runResolvedStream.platform === 'direct' && isLikelyNonAacDirectUrl(runResolvedStream.url)
         const selectedQuality = runResolvedStream.qualities?.find(option => option.id === runResolvedStream.quality)
-        const videoCodec = runResolvedStream.videoCodec === 'hevc' || selectedQuality?.videoCodec === 'hevc' ? 'hevc' : undefined
-        const applyPublishedRun = (publishedUrl: string, routeGen: string, containerRotated: boolean) => {
-          if (runAuthInvalidated || (runResolvedStream.platform === 'youtube' && !this.isYouTubeAuthProofLive(runAuthProof))) {
-            return
+        const videoCodec = runResolvedStream.videoCodec ?? selectedQuality?.videoCodec
+        const runFallbackHeight = !fallbackHeight
+          && !forcedHlsOnly
+          && effectiveLowBitrate
+          && runResolvedStream.platform === 'youtube'
+          && !runResolvedStream.adaptive
+          && (videoCodec === 'av1' || videoCodec === 'vp9')
+          ? (selectedQuality?.height ?? 1080)
+          : undefined
+        const toCodecHint = runResolvedStream.platform === 'youtube'
+          ? (videoCodec === 'av1' || videoCodec === 'vp9' ? videoCodec : 'h264')
+          : undefined
+        const canPublishRun = (): boolean => {
+          if (!stillOwned() || runAuthInvalidated || (runResolvedStream.platform === 'youtube' && !this.isYouTubeAuthProofLive(runAuthProof))) {
+            return false
+          }
+          if (attemptCommitted) {
+            const active = this.activeSlots.get(role)
+            if (!active || active.selection !== selection) return false
+          }
+          return true
+        }
+        const applyPublishedRun = (publishedUrl: string, routeGen: string, containerRotated: boolean): boolean => {
+          if (!canPublishRun()) {
+            return false
           }
           runPublished = true
           if (attemptCommitted) detachThisRunAuthWatcher()
@@ -1051,14 +1135,18 @@ export class Acquisition implements AcquisitionService {
           if (directOwner?.generation === generation) {
             directOwner.routeGeneration = routeGen
           }
+          if (!attemptCommitted) {
+            return true
+          }
           const active = this.activeSlots.get(role)
-          if (!active || active.selection !== selection) return
+          if (!active || active.selection !== selection) return false
           active.lastDeterministicRefusal = undefined
           const prev = active.publicStream
           const rotated = containerRotated || prev.url !== publishedUrl
-          if (rotated) {
+          const codecChanged = prev.videoCodec !== selection.stream.videoCodec || prev.audioCodec !== selection.stream.audioCodec
+          if (rotated || codecChanged) {
             active.bufferGeneration = ++this.bufferGenerationSequence
-            active.bufferRouteGeneration = routeGen
+            if (rotated) active.bufferRouteGeneration = routeGen
           }
           const runNotes = sanitizeStreamNotes(runResolvedStream.notes)
           const nextNotes = runNotes.length > 0
@@ -1071,13 +1159,13 @@ export class Acquisition implements AcquisitionService {
             nextNotes,
           )
           const changed = rotated
+            || codecChanged
             || prev.quality !== nextPublic.quality
-            || prev.videoCodec !== nextPublic.videoCodec
-            || prev.audioCodec !== nextPublic.audioCodec
             || JSON.stringify(prev.qualities) !== JSON.stringify(nextPublic.qualities)
             || JSON.stringify(prev.notes ?? []) !== JSON.stringify(nextPublic.notes ?? [])
           active.publicStream = nextPublic
           if (changed) this.scheduleMetadataSync(role, active)
+          return true
         }
         const refreshAdaptive = runResolvedStream.adaptive
           ? async (refreshSignal: AbortSignal) => {
@@ -1096,7 +1184,11 @@ export class Acquisition implements AcquisitionService {
             const refreshed = await this.resolveInput(
               reconnectInput, platform, runResolvedStream.quality, false, false,
               selection.stream.sourceRoom, refreshNetwork, undefined, selection.direct, 0,
-              { youtubeMetadata: { onInfo: info => { refreshInfo = info } } },
+              {
+                preferHardwareCodecs,
+                excludeVideoCodecs: options.excludeVideoCodecs,
+                youtubeMetadata: { onInfo: info => { refreshInfo = info } },
+              },
             ).catch(() => undefined)
             if (!refreshed?.ok || !refreshed.stream.adaptive || !stillOwned() || refreshNetwork.signal?.aborted) return undefined
             // Verify the refreshed adaptive pair will be accepted by pullAdaptive BEFORE updating any route binding.
@@ -1175,9 +1267,9 @@ export class Acquisition implements AcquisitionService {
             aacAdtsToAsc: false,
             network: runNetwork,
             proxyUrl: '',
-            onRunPublished: ({ url: publishedUrl, generation: routeGen, containerRotated }) => {
-              applyPublishedRun(publishedUrl, routeGen, containerRotated)
-            },
+            canPublishRun,
+            onRunPublished: ({ url: publishedUrl, generation: routeGen, containerRotated }) =>
+              applyPublishedRun(publishedUrl, routeGen, containerRotated),
             onUrlRotated: (rotatedUrl, routeGen) => {
               const active = this.activeSlots.get(role)
               if (active && active.selection === selection && active.publicStream.url === rotatedUrl) return
@@ -1208,12 +1300,13 @@ export class Acquisition implements AcquisitionService {
           ...(videoCodec ? { videoCodec } : {}),
           ...(runResolvedStream.audioCodec ? { audioCodec: runResolvedStream.audioCodec } : {}),
           ...(runResolvedStream.inputContainer ? { inputContainer: runResolvedStream.inputContainer } : {}),
+          ...(runResolvedStream.platform === 'youtube' ? { youtubeCodecFallback: true } : {}),
           ...(runResolvedStream.platform === 'huya'
             ? { preSegmentAuthLimit: Math.min(Math.max(1, runResolvedStream.cdnLineCount ?? 1), MAX_HUYA_PRE_SEGMENT_CDNS) }
             : {}),
-          onRunPublished: ({ url: publishedUrl, generation: routeGen, containerRotated }) => {
-            applyPublishedRun(publishedUrl, routeGen, containerRotated)
-          },
+          canPublishRun,
+          onRunPublished: ({ url: publishedUrl, generation: routeGen, containerRotated }) =>
+            applyPublishedRun(publishedUrl, routeGen, containerRotated),
           onUrlRotated: (rotatedUrl, routeGen) => {
             const active = this.activeSlots.get(role)
             if (active && active.selection === selection && active.publicStream.url === rotatedUrl) return
@@ -1226,7 +1319,9 @@ export class Acquisition implements AcquisitionService {
             else active.healthy = true
           },
           qualityHeight: selectedQuality?.height,
+          ...(runFallbackHeight ? { fallbackHeight: runFallbackHeight } : {}),
           ...(fallbackHeight ? { fallbackFromHeight: fallbackHeight } : {}),
+          ...(toCodecHint ? { toCodecHint } : {}),
         }
       }
 
@@ -1714,7 +1809,7 @@ export class Acquisition implements AcquisitionService {
           const optionNumeric = Number(option.id)
           return Number.isFinite(optionNumeric) && optionNumeric <= failedNumeric
         })
-        .sort((a, b) => Number(Boolean(a.videoCodec)) - Number(Boolean(b.videoCodec))
+        .sort((a, b) => Number(a.videoCodec === 'hevc') - Number(b.videoCodec === 'hevc')
           || Number(Boolean(a.hdr)) - Number(Boolean(b.hdr))
           || Number(b.id) - Number(a.id))
       for (const candidate of lowerCandidates) {
@@ -1840,7 +1935,11 @@ export class Acquisition implements AcquisitionService {
       try {
         const result = stripInternalFailure(await this.resolveAttempt(
           selected.input, selected.platform, role, quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom, diagnostic,
-          { preserveActive: true, reuseYoutubeCache: platform === 'youtube' },
+          {
+            preserveActive: true,
+            reuseYoutubeCache: platform === 'youtube',
+            ...(selected.excludeVideoCodecs?.length ? { excludeVideoCodecs: selected.excludeVideoCodecs } : {}),
+          },
         ))
         diagnostic?.finish(result.ok ? 'resolved' : 'failed', result.ok
           ? { stage: 'buffer', status: 'resolved' }
@@ -2142,10 +2241,30 @@ export class Acquisition implements AcquisitionService {
     }
   }
 
-  async restart(role: StreamId): Promise<ResolveResult> {
+  async restart(role: StreamId, options?: { excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[] }): Promise<ResolveResult> {
     const selected = this.activeSlots.get(role)?.selection
     if (!selected) return refusal('播放会话尚未就绪')
-    return this.resolve(selected.input, selected.platform, role, selected.quality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom)
+    const excludeVideoCodecs = mergeExcludeVideoCodecs(selected.excludeVideoCodecs, options?.excludeVideoCodecs)
+    let targetQuality = selected.quality
+    if (selected.stream.platform === 'youtube' && excludeVideoCodecs?.length) {
+      const excludedSet = new Set<string>(excludeVideoCodecs)
+      const matched = selected.stream.qualities?.find(option => option.id === (selected.quality ?? selected.stream.quality))
+      const currentCodec = matched?.videoCodec ?? selected.stream.videoCodec
+      const isExactFormatId = Boolean(targetQuality && targetQuality !== 'auto' && !/^\d{2,4}p(?:\d{1,3}(?:\.\d+)?)?$/i.test(targetQuality))
+      if (isExactFormatId && currentCodec && excludedSet.has(currentCodec)) {
+        targetQuality = youtubeReconnectFallbackQuality(selected.quality, selected.stream.quality, selected.stream.qualities)
+      }
+    }
+    return this.resolve(
+      selected.input,
+      selected.platform,
+      role,
+      targetQuality,
+      selected.preferAdaptive,
+      selected.direct,
+      selected.stream.sourceRoom,
+      excludeVideoCodecs,
+    )
   }
 
   private isYouTubeAuthProofLive(proof: YouTubeAuthProof | undefined): boolean {
@@ -2219,6 +2338,7 @@ export class Acquisition implements AcquisitionService {
     expectedAuthKey: string | null,
     adaptiveExtracted: boolean,
     isCurrent: () => boolean,
+    cacheExtra?: MediaConfigKeyExtra,
   ): Promise<void> {
     let writeActive = true
     const writeTask = this.storeYouTubeMetadataCache(
@@ -2230,6 +2350,7 @@ export class Acquisition implements AcquisitionService {
       expectedAuthKey,
       adaptiveExtracted,
       () => writeActive && isCurrent(),
+      cacheExtra,
     )
     try {
       await this.awaitWithDeadline(writeTask, CACHE_WRITE_TIMEOUT_MS, network.signal)
@@ -2250,6 +2371,7 @@ export class Acquisition implements AcquisitionService {
     expectedAuthKey: string | null,
     adaptiveExtracted: boolean,
     isCurrent: () => boolean,
+    cacheExtra?: MediaConfigKeyExtra,
   ): Promise<void> {
     if (!/^[A-Za-z0-9_-]{11}$/.test(stream.channel)
       || expectedAuthKey === null
@@ -2289,7 +2411,7 @@ export class Acquisition implements AcquisitionService {
       channel: stream.channel,
       info,
       expiresAt: Date.now() + YOUTUBE_SWITCH_CACHE_TTL_MS,
-      mediaConfigKey: mediaNetworkConfigKey(network),
+      mediaConfigKey: mediaNetworkConfigKey(network, cacheExtra),
       fixedRoute,
       ...(extractionUrl ? { extractionUrl } : {}),
       extractionRouteKey,
@@ -2430,6 +2552,9 @@ export class Acquisition implements AcquisitionService {
       disableDolby?: boolean
       excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'>
       excludeEndpoints?: ReadonlySet<string>
+      preferHardwareCodecs?: boolean
+      excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
+      excludeFormatIds?: ReadonlySet<string>
       youtubeAdaptive?: boolean
       youtubeMetadata?: { info?: unknown; onInfo?: (info: unknown) => void }
     } = {},
@@ -2440,8 +2565,13 @@ export class Acquisition implements AcquisitionService {
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
     const detected = detectPlatform(input, platform)
     const adaptiveExtraction = extra.youtubeAdaptive ?? !hlsOnly
+    const preferLowBitrateCodec = Boolean(network.media?.youtubePreferLowBitrate)
     const result = await resolveStream(input, {
       ...resolver, quality, preferAdaptive, hlsOnly,
+      ...(preferLowBitrateCodec ? { preferLowBitrateCodec: true } : {}),
+      ...(extra.preferHardwareCodecs === false ? { preferHardwareCodecs: false } : {}),
+      ...(extra.excludeVideoCodecs?.length ? { excludeVideoCodecs: extra.excludeVideoCodecs } : {}),
+      ...(extra.excludeFormatIds?.size ? { excludeFormatIds: [...extra.excludeFormatIds] } : {}),
       ...(lineAttempt > 0 ? { lineAttempt } : {}),
       ...(extra.disableDolby ? { disableDolby: true } : {}),
       ...(extra.excludeFormats?.size ? { excludeFormats: extra.excludeFormats } : {}),
@@ -2948,13 +3078,22 @@ function youtubeInfoMediaUrls(stream: ResolvedStream, info: unknown): string[] {
   return [...urls].sort()
 }
 
-function mediaNetworkConfigKey(network: NetworkContext): string {
+type MediaConfigKeyExtra = {
+  preferHardwareCodecs?: boolean
+  excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
+}
+
+function mediaNetworkConfigKey(network: NetworkContext, extra?: MediaConfigKeyExtra): string {
+  const excluded = [...new Set(extra?.excludeVideoCodecs ?? [])].sort()
   return createHash('sha256')
     .update(JSON.stringify([
       network.media?.routing ?? 'platform',
       network.media?.proxyUrl ?? '',
       network.media?.youtubeProxyUrl ?? '',
       Boolean(network.media?.fallbackDirect),
+      Boolean(network.media?.youtubePreferLowBitrate),
+      extra?.preferHardwareCodecs ?? true,
+      excluded,
     ]))
     .digest('hex')
 }
@@ -3108,8 +3247,9 @@ async function verifyYouTubeCachedRoutes(
   network: NetworkContext,
   entry: CachedYouTubeMetadata,
   targetUrls: readonly string[],
+  cacheExtra?: MediaConfigKeyExtra,
 ): Promise<boolean> {
-  if (mediaNetworkConfigKey(network) !== entry.mediaConfigKey) return false
+  if (mediaNetworkConfigKey(network, cacheExtra) !== entry.mediaConfigKey) return false
   if (!targetUrls.length) return false
   try {
     if (entry.extractionUrl) {
@@ -3201,11 +3341,24 @@ function clampYouTubeHlsCap(selector: string): string | undefined {
   return `${height}p${fps}`
 }
 
+function mergeExcludeVideoCodecs(
+  first?: readonly YouTubeLowBitrateCodec[],
+  second?: readonly YouTubeLowBitrateCodec[],
+): YouTubeLowBitrateCodec[] | undefined {
+  const merged = new Set<YouTubeLowBitrateCodec>([...(first ?? []), ...(second ?? [])])
+  if (!merged.size) return undefined
+  const ordered: YouTubeLowBitrateCodec[] = []
+  if (merged.has('av1')) ordered.push('av1')
+  if (merged.has('vp9')) ordered.push('vp9')
+  return ordered
+}
+
 /** Map YouTube quality choices for HLS-only fallback while preserving original height and fps caps. */
 function youtubeHlsFallbackQuality(
   quality: string | undefined,
   qualities: ResolvedStream['qualities'],
   fallbackCap?: string,
+  failedFormatIds?: ReadonlySet<string>,
 ): string {
   if (fallbackCap) {
     const clampedCap = clampYouTubeHlsCap(fallbackCap)
@@ -3217,7 +3370,7 @@ function youtubeHlsFallbackQuality(
   const matched = qualities?.find(option => option.id === quality)
   if (matched) {
     const fpsSuffix = matched.fps && matched.fps > 0 ? String(matched.fps) : ''
-    if (matched.adaptive) {
+    if (matched.adaptive || failedFormatIds?.has(quality)) {
       const height = matched.height && matched.height <= 1080 ? matched.height : 1080
       return `${height}p${fpsSuffix}`
     }

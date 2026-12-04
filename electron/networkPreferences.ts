@@ -8,9 +8,10 @@ import {
   applySourceRuleChanges,
   DEFAULT_MEDIA_NETWORK,
   isMaskedProxyUrl,
-  isOptionalMediaProxyKey,
+  isOptionalMediaOptionKey,
   maskProxyUrlCredentials,
   normalizeMediaNetwork,
+  OPTIONAL_MEDIA_BOOLEAN_KEYS,
   OPTIONAL_MEDIA_PROXY_KEYS,
   PROXY_URL_KEYS,
   validMediaNetwork,
@@ -83,7 +84,7 @@ function canonicalHttpOrigin(raw: unknown): string | undefined {
 function recoverPersistedV2Media(rawMedia: Record<string, unknown>): { validCore: boolean; media: MediaNetworkOptions } {
   const core: Record<string, unknown> = {}
   for (const [key, field] of Object.entries(rawMedia)) {
-    if (!isOptionalMediaProxyKey(key)) core[key] = field
+    if (!isOptionalMediaOptionKey(key)) core[key] = field
   }
   if (validMediaNetwork(core)) {
     const media: MediaNetworkOptions = { ...DEFAULT_MEDIA_NETWORK, ...core }
@@ -91,6 +92,11 @@ function recoverPersistedV2Media(rawMedia: Record<string, unknown>): { validCore
       const proxy = rawMedia[key]
       if (typeof proxy === 'string' && proxy !== '' && validMediaProxyUrl(proxy)) {
         media[key] = proxy
+      }
+    }
+    for (const key of OPTIONAL_MEDIA_BOOLEAN_KEYS) {
+      if (rawMedia[key] === true) {
+        media[key] = true
       }
     }
     return { validCore: true, media: normalizeMediaNetwork(media) }

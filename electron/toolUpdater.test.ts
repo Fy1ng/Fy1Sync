@@ -1838,4 +1838,28 @@ describe('tool updater proxy routing, strict TLS and error diagnostics', () => {
     expect(JSON.stringify(blockedVerify)).not.toContain(path.basename(f.root))
     expect(await f.updater.activePath()).toBe(selected)
   })
+
+  it('strips direct-fallback route attributes and ignores media twitchDirectSegments/verifyTls relaxations in createStrictToolNetwork', async () => {
+    const onFallback = vi.fn()
+    const baseProxy = { kind: 'http' as const, proxyUrl: 'http://127.0.0.1:7890/' }
+    const dirtyRoute = {
+      kind: 'direct' as const,
+      allowFallbackOnFailure: true,
+      dnsProxyRoute: baseProxy,
+      connectTimeoutMs: 4_000,
+      onFallback,
+      alternatives: [baseProxy],
+    }
+    const { createStrictToolNetwork } = await import('./toolUpdater')
+    const strict = createStrictToolNetwork({
+      media: { ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true, youtubePreferLowBitrate: true, verifyTls: false, verifyProxyTls: false, allowPrivate: true },
+      route: async () => dirtyRoute,
+    })
+    expect(strict.media).toBeUndefined()
+    const resolved = await strict.route('https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest')
+    expect(resolved).toEqual({ kind: 'direct', alternatives: [{ kind: 'http', proxyUrl: 'http://127.0.0.1:7890/' }] })
+    expect('allowFallbackOnFailure' in resolved).toBe(false)
+    expect('dnsProxyRoute' in resolved).toBe(false)
+    expect('onFallback' in resolved).toBe(false)
+  })
 })

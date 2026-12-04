@@ -167,10 +167,11 @@ describe('user-owned playback networking', () => {
   it('validates executable transport capabilities and timer ranges without accepting foreign fields', () => {
     expect(validMediaNetwork(DEFAULT_MEDIA_NETWORK)).toBe(true)
     expect(validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, youtubeProxyUrl: 'http://user:@127.0.0.1:7890', twitchProxyUrl: 'socks5://:token@127.0.0.1:1080' })).toBe(true)
+    expect(validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true, youtubePreferLowBitrate: true })).toBe(true)
     for (const patch of [{ routing: 'custom' }, { proxyUrl: 'file:///tmp/proxy' }, { verifyTls: 'false' },
       { requestTimeoutMs: -1 }, { startupTimeoutMs: 2_147_483_648 }, { maxRedirects: NaN }, { host: '*' },
       { youtubeProxyUrl: 'ftp://127.0.0.1:21' }, { twitchProxyUrl: 'http://127.0.0.1:7890/path' },
-      { twitchDirectSegments: true }, { youtubePreferLowBitrate: true }]) {
+      { twitchDirectSegments: 'true' }, { youtubePreferLowBitrate: 1 }]) {
       expect(validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, ...patch })).toBe(false)
     }
   })

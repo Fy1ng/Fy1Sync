@@ -94,11 +94,16 @@ export function qualityCodecTags(
   options: { disambiguate?: boolean } = {},
 ): string[] {
   const tags: string[] = []
-  const hevc = option.videoCodec === 'hevc' || activeDescriptor?.videoCodec === 'hevc'
+  const codec = option.videoCodec ?? activeDescriptor?.videoCodec
+  const hevc = codec === 'hevc'
+  const av1 = codec === 'av1'
+  const vp9 = codec === 'vp9'
   const hdr = Boolean(option.hdr)
   const eac3 = option.audioCodec === 'eac3' || activeDescriptor?.audioCodec === 'eac3'
   if (hevc && !/hevc|h\.?265/i.test(option.label)) tags.push('HEVC')
-  else if (options.disambiguate && !hevc && !/avc|h\.?264/i.test(option.label)) tags.push('AVC')
+  else if (av1 && !/\bav1\b/i.test(option.label)) tags.push('AV1')
+  else if (vp9 && !/\bvp9\b/i.test(option.label)) tags.push('VP9')
+  else if (options.disambiguate && !hevc && !av1 && !vp9 && !/avc|h\.?264/i.test(option.label)) tags.push('AVC')
   if (hdr && !/hdr/i.test(option.label)) tags.push('HDR')
   if (eac3 && !/杜比|e-?ac-?3/i.test(option.label)) tags.push('杜比')
   if (options.disambiguate && option.fps && !new RegExp(`${option.fps}\\s*(?:fps|帧)|p${option.fps}`, 'i').test(option.label)) {
@@ -114,10 +119,15 @@ export function activeCodecTagsFor(
 ): string[] {
   const tags: string[] = []
   const label = option?.label ?? ''
-  const hevc = descriptor?.videoCodec === 'hevc' || option?.videoCodec === 'hevc'
+  const codec = descriptor?.videoCodec ?? option?.videoCodec
+  const hevc = codec === 'hevc'
+  const av1 = codec === 'av1'
+  const vp9 = codec === 'vp9'
   const hdr = Boolean(option?.hdr || (label && /\bHDR\b/i.test(label)))
   const eac3 = descriptor?.audioCodec === 'eac3' || option?.audioCodec === 'eac3'
   if (hevc && !/hevc|h\.?265/i.test(label)) tags.push('HEVC')
+  else if (av1 && !/\bav1\b/i.test(label)) tags.push('AV1')
+  else if (vp9 && !/\bvp9\b/i.test(label)) tags.push('VP9')
   if (hdr && !/\bhdr\b/i.test(label)) tags.push('HDR')
   if (eac3 && !/杜比|e-?ac-?3/i.test(label)) tags.push('杜比 E-AC-3')
   return tags
@@ -162,8 +172,16 @@ export function deriveQualityDowngradeNotice(input: {
   const actualLabel = selectedOption?.label ?? (selected === '0' ? '原画' : selected || '当前清晰度')
 
   if (bufferNotice?.code === 'youtube-adaptive-fallback') {
+    const sameHeight = bufferNotice.fromHeight === bufferNotice.toHeight
+    const message = sameHeight
+      ? (bufferNotice.toCodec === 'h264'
+        ? '省流编码取流失败，已自动回退为兼容 H.264 直播流'
+        : bufferNotice.toCodec === 'vp9'
+          ? '省流编码取流失败，已自动回退为兼容 VP9 直播流'
+          : `已自动回退为 ${bufferNotice.toHeight}p 兼容直播流`)
+      : `已自动回退为 ${bufferNotice.toHeight}p 以保证流畅播放`
     return {
-      message: `已自动回退为 ${bufferNotice.toHeight}p 以保证流畅播放`,
+      message,
       platform: null,
       signedIn,
       offerAccountCheck: false,

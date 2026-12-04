@@ -328,4 +328,68 @@ describe('persistent domestic network preferences', () => {
       await expect(mediaCtx.route('https://www.youtube.com/')).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'proxy-type-unsupported' } })
     }
   }, 20_000)
+
+  it('persists twitchDirectSegments and youtubePreferLowBitrate in the single atomic file and omits false defaults', async () => {
+    const location = await directory()
+    const preferences = await NetworkPreferences.open(location)
+    const saved = await preferences.patch({
+      media: { twitchDirectSegments: true, youtubePreferLowBitrate: true },
+    })
+    expect(saved.media).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+    expect(await readdir(location)).toEqual(['network-preferences.json'])
+    const onDisk = JSON.parse(await readFile(path.join(location, 'network-preferences.json'), 'utf8'))
+    expect(onDisk.media).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+
+    const reloaded = await NetworkPreferences.open(location)
+    expect(reloaded.mediaOptions()).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+
+    await reloaded.patch({ media: { twitchDirectSegments: false, youtubePreferLowBitrate: false } })
+    expect(reloaded.mediaOptions()).toEqual(DEFAULT_MEDIA_NETWORK)
+    const cleared = JSON.parse(await readFile(path.join(location, 'network-preferences.json'), 'utf8'))
+    expect('twitchDirectSegments' in cleared.media).toBe(false)
+    expect('youtubePreferLowBitrate' in cleared.media).toBe(false)
+    expect(await readdir(location)).toEqual(['network-preferences.json'])
+  }, 20_000)
+
+  it.each([
+    { twitchDirectSegments: 'true' },
+    { twitchDirectSegments: 0 },
+    { twitchDirectSegments: '' },
+    { twitchDirectSegments: null },
+    { youtubePreferLowBitrate: 1 },
+    { youtubePreferLowBitrate: 'false' },
+    { youtubePreferLowBitrate: 0 },
+    { youtubePreferLowBitrate: null },
+  ])('rejects invalid non-boolean optional flags %j without silently stripping them', async invalid => {
+    const location = await directory()
+    const preferences = await NetworkPreferences.open(location)
+    await expect(preferences.patch({ media: invalid as never })).rejects.toBeInstanceOf(InvalidNetworkPreferencePatch)
+    expect(preferences.mediaOptions()).toEqual(DEFAULT_MEDIA_NETWORK)
+    expect(await readdir(location)).toEqual([])
+  })
+
+  it('ignores only corrupted optional boolean fields on disk without relaxing strict core settings or valid siblings', async () => {
+    const location = await directory()
+    await writeFile(path.join(location, 'network-preferences.json'), JSON.stringify({
+      version: 2,
+      domesticRouting: 'system',
+      media: {
+        ...DEFAULT_MEDIA_NETWORK,
+        allowPrivate: false,
+        verifyTls: true,
+        verifyProxyTls: true,
+        twitchDirectSegments: 'yes',
+        youtubePreferLowBitrate: true,
+      },
+    }))
+    const loaded = await NetworkPreferences.open(location)
+    expect(loaded.domesticRouting()).toBe('system')
+    expect(loaded.mediaOptions()).toMatchObject({
+      allowPrivate: false,
+      verifyTls: true,
+      verifyProxyTls: true,
+      youtubePreferLowBitrate: true,
+    })
+    expect(loaded.mediaOptions().twitchDirectSegments).toBeUndefined()
+  })
 })

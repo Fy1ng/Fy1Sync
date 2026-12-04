@@ -314,4 +314,67 @@ describe('independent stream sessions', () => {
       .rejects.toMatchObject({ code: 'invalid-arguments' })
     await f.manager.dispose()
   })
+
+  it('validates and forwards excludeVideoCodecs on open/restart and bumps bufferGeneration on same-URL codec fallback', async () => {
+    const f = fixture()
+    let listener: ((state: import('./bufferManager').BufferState) => void) | undefined
+    let describeNull = false
+    const port = {
+      ...f.port,
+      subscribe: vi.fn((cb: (state: import('./bufferManager').BufferState) => void) => {
+        listener = cb
+        return () => { listener = undefined }
+      }),
+      describe: (id: StreamId) => (describeNull ? null : f.port.describe(id)),
+    }
+    const manager = new StreamSessions(port, 4, () => `stream-${'c'.repeat(32)}`)
+    const opened = await manager.open({
+      input: 'https://www.youtube.com/watch?v=abcdefghijk',
+      platform: 'youtube',
+      quality: '1080p',
+      excludeVideoCodecs: ['av1'],
+    })
+    expect(opened.phase).toBe('ready')
+    expect(f.port.resolve).toHaveBeenCalledWith(
+      'https://www.youtube.com/watch?v=abcdefghijk',
+      'youtube',
+      opened.id,
+      '1080p',
+      undefined,
+      undefined,
+      undefined,
+      ['av1'],
+    )
+
+    // Invalid codec exclusions are rejected strictly.
+    await expect(manager.open({
+      input: 'https://www.youtube.com/watch?v=abcdefghijk',
+      platform: 'youtube',
+      excludeVideoCodecs: ['h264' as unknown as 'av1'],
+    })).rejects.toMatchObject({ code: 'invalid-arguments' })
+    await expect(manager.restart(opened.id, { excludeVideoCodecs: ['hevc' as unknown as 'av1'] }))
+      .rejects.toMatchObject({ code: 'invalid-arguments' })
+
+    // Restart merges newly excluded codec (`vp9`) onto stored exclusion (`av1`).
+    await manager.restart(opened.id, { excludeVideoCodecs: ['vp9'] })
+    expect(f.port.restart).toHaveBeenCalledWith(opened.id, { excludeVideoCodecs: ['av1', 'vp9'] })
+
+    // Same-URL bufferGeneration bump in BufferState updates view.bufferGeneration even when describe() is null.
+    const beforeGen = manager.snapshot().sessions.find(s => s.id === opened.id)?.bufferGeneration
+    describeNull = true
+    const nextGen = (beforeGen ?? 1) + 5
+    listener?.({
+      role: opened.id,
+      state: 'ready',
+      seconds: 12,
+      url: opened.stream!.url,
+      stream: { quality: '301', videoCodec: undefined, bufferGeneration: nextGen },
+    })
+    expect(manager.snapshot().sessions.find(s => s.id === opened.id)).toMatchObject({
+      bufferGeneration: nextGen,
+      stream: { bufferGeneration: nextGen },
+    })
+    await manager.dispose()
+    await f.manager.dispose()
+  })
 })

@@ -2,6 +2,7 @@ import { StreamFailureError } from './networkFailure'
 import type { PlatformKind } from './platforms/types'
 import { DEFAULT_MEDIA_NETWORK, validMediaProxyUrl, type MediaNetworkOptions } from './mediaNetworkOptions'
 import { SCHEDULE_RELAY_HOST, SYNC_RELAY_HOST } from './config'
+import type { HlsResourceKind } from './hlsRewrite'
 
 export type DomesticRouting = 'direct' | 'system'
 export interface NetworkRoute {
@@ -9,8 +10,12 @@ export interface NetworkRoute {
   proxyUrl?: string
   reason?: 'socks4-unsupported' | 'proxy-type-unsupported'
   alternatives?: readonly NetworkRoute[]
+  readonly allowFallbackOnFailure?: boolean
+  readonly dnsProxyRoute?: NetworkRoute
+  readonly connectTimeoutMs?: number
+  readonly onFallback?: () => void
 }
-export interface NetworkContext { route(url: string): Promise<NetworkRoute>; media?: Readonly<MediaNetworkOptions>; signal?: AbortSignal }
+export interface NetworkContext { route(url: string, options?: { resourceKind?: HlsResourceKind }): Promise<NetworkRoute>; media?: Readonly<MediaNetworkOptions>; signal?: AbortSignal }
 export interface ProxySummary { type: 'direct' | 'HTTP' | 'SOCKS' | 'PAC'; fallbackReason?: string }
 export const directNetwork: NetworkContext = { route: async () => ({ kind: 'direct' }) }
 const STRICT_FAIL_CLOSED_MEDIA: Readonly<MediaNetworkOptions> = Object.freeze({
@@ -31,6 +36,11 @@ export function syncRelayTarget(raw: string): boolean {
 export function domesticTarget(raw: string): boolean {
   try { const { hostname } = new URL(raw); return DOMESTIC.test(hostname) }
   catch { return false }
+}
+
+export function twitchDirectSegmentTarget(raw: string): boolean {
+  const url = URL.parse(raw)
+  return url?.protocol === 'https:' && url.hostname.toLowerCase().endsWith('.hls.ttvnw.net')
 }
 
 export function parseCustomProxyRoute(raw: string): NetworkRoute {
@@ -148,8 +158,9 @@ export class NetworkPolicy {
     }
     const platformNetwork = this.context(platform)
     const memo = new Map<string, Promise<NetworkRoute>>()
+    const directCooldown = new Map<string, number>()
     const platformProxy = platform === 'youtube' ? media.youtubeProxyUrl : platform === 'twitch' ? media.twitchProxyUrl : undefined
-    return { media, route: (url) => {
+    const baseRouteFor = (url: string): Promise<NetworkRoute> => {
       let route = memo.get(url)
       if (!route) {
         route = (async (): Promise<NetworkRoute> => {
@@ -169,6 +180,23 @@ export class NetworkPolicy {
         void route.catch(() => { if (memo.get(url) === route) memo.delete(url) })
       }
       return route
+    }
+    return { media, route: (url, options) => {
+      const base = baseRouteFor(url)
+      if (platform !== 'twitch' || !media.twitchDirectSegments || options?.resourceKind !== 'segment' || !twitchDirectSegmentTarget(url)) return base
+      const hostname = new URL(url).hostname.toLowerCase()
+      return base.then(baseRoute => {
+        if (!routeUsesRemoteDns(baseRoute) || (directCooldown.get(hostname) ?? 0) > this.now()) return baseRoute
+        return {
+          kind: 'direct', allowFallbackOnFailure: true, dnsProxyRoute: baseRoute, connectTimeoutMs: 4_000,
+          onFallback: () => {
+            directCooldown.delete(hostname)
+            if (directCooldown.size >= 64) directCooldown.delete(directCooldown.keys().next().value!)
+            directCooldown.set(hostname, this.now() + 120_000)
+          },
+          alternatives: [baseRoute],
+        }
+      })
     } }
   }
 }

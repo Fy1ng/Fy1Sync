@@ -12,10 +12,10 @@ import { adaptiveTransport, type AdaptiveTransport } from './adaptiveTransport'
 import { pullRtmp, type RtmpMediaHint, type RtmpMediaInfo, type RtmpSource } from './rtmpClient'
 import { isStreamId } from './streamIdentity'
 import { parseRtmpUrl } from '../src/core/rtmpUrl'
-import { classifyFfmpegStderr, classifyNetworkFailure, isNonRetryableStreamFailure, StreamFailureError, type StreamFailure } from '../server/networkFailure'
+import { classifyFfmpegStderr, classifyNetworkFailure, isNonRetryableStreamFailure, streamFailureForCode, StreamFailureError, type StreamFailure } from '../server/networkFailure'
 import { cleanProxyEnvironment, type NetworkContext } from '../server/networkPolicy'
 import type { MediaNetworkOptions } from '../server/mediaNetworkOptions'
-import type { QualityOption } from '../server/platforms/types'
+import type { QualityOption, VideoCodec } from '../server/platforms/types'
 import { hasSensitiveHeaders, type Resolver } from '../server/safeFetch'
 export { cleanProxyEnvironment } from '../server/networkPolicy'
 
@@ -28,11 +28,15 @@ export interface BufferCommercialBreak {
 }
 export interface BufferStreamMetadata {
   quality?: string
-  videoCodec?: 'hevc'
+  videoCodec?: VideoCodec
   audioCodec?: 'eac3'
   qualities?: QualityOption[]
   bufferGeneration?: number
   notes?: string[]
+}
+export interface BufferResolveOptions {
+  excludeFailed?: boolean
+  resetFailures?: boolean
 }
 export interface BufferInput {
   url: string
@@ -43,7 +47,13 @@ export interface BufferInput {
   rtmp?: RtmpSource
   refreshAdaptive?: (signal: AbortSignal) => Promise<AdaptiveSource | undefined>
   qualityHeight?: number
+  /** Height of a non-adaptive low-bitrate primary stream (e.g. separated AV1/VP9 HLS) eligible for HLS fallback. */
+  fallbackHeight?: number
   fallbackFromHeight?: number
+  /** True for YouTube inputs eligible for bounded per-run codec/HLS candidate fallback. */
+  youtubeCodecFallback?: boolean
+  /** Confirmed codec of a fallback candidate for accurate user notice wording. */
+  toCodecHint?: 'av1' | 'vp9' | 'h264'
   proxyUrl?: string
   network?: NetworkContext
   readFailure?: () => StreamFailure | undefined
@@ -53,19 +63,26 @@ export interface BufferInput {
   gatewayHls?: boolean
   fmp4?: boolean
   aacAdtsToAsc?: boolean
-  videoCodec?: 'hevc'
+  videoCodec?: VideoCodec
   audioCodec?: 'aac' | 'eac3'
   inputContainer?: 'fmp4' | 'ts' | 'flv'
   /** Max consecutive pre-first-segment media 401/403 failures before failing fast (1 = immediate, >1 = rotate CDNs first). */
   preSegmentAuthLimit?: number
   /** Invoked when a reconnect changes output container and rotates the buffer playlist URL. */
   onUrlRotated?: (url: string, generation: string) => void
-  /** Invoked when a run seals & publishes its first segment (same-container or cross-container reconnect). */
-  onRunPublished?: (info: { url: string; generation: string; containerRotated: boolean }) => void
+  /** Optional synchronous pre-publish gate; returning false prevents publishing segments, playlist, route, or notice. */
+  canPublishRun?: () => boolean
+  /** Invoked when a run seals & publishes its first segment; returning false aborts publication cleanly. */
+  onRunPublished?: (info: { url: string; generation: string; containerRotated: boolean }) => boolean | void
   /** Invoked whenever this session emits a BufferState transition. */
   onStateChange?: (state: BufferState) => void
 }
-export interface BufferNotice { code: 'youtube-adaptive-fallback'; fromHeight: number; toHeight: number }
+export interface BufferNotice {
+  code: 'youtube-adaptive-fallback'
+  fromHeight: number
+  toHeight: number
+  toCodec?: 'av1' | 'vp9' | 'h264'
+}
 export type BufferPhase = 'starting' | 'buffering' | 'ready' | 'stalled' | 'reconnecting' | 'failed' | 'stopped'
 export interface BufferState {
   role: Role
@@ -183,12 +200,12 @@ export interface ManifestReadResult {
 }
 interface Segment extends HlsSegment { sequence: number; commercialBreak?: boolean }
 interface Run {
-  id: number; directory: string; targetGeneration?: string; published: boolean
+  id: number; directory: string; targetGeneration?: string; published: boolean; resolved: boolean; stable?: boolean
   child?: BufferChild; exited: boolean; exitCode: number | null; exitSignal: NodeJS.Signals | null; finishing: boolean; lastSequence: number
   isRtmp: boolean; expectVideo: boolean; rtmpMediaHintRelaunch: boolean; rtmpMissingVideo: boolean
   poll?: unknown; watcher?: FSWatcher; watchDebounce?: ReturnType<typeof setTimeout>; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
   abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>
-  videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; outputContainer?: 'fmp4' | 'ts'
+  videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; outputContainer?: 'fmp4' | 'ts'; pendingNotice?: BufferNotice
   startedAt: number; lastBytesProgress?: number; lastPipeWriteProgress?: number; lastPacketProgress: number; packetProgressed: boolean; packetProgressCount: number; lastObservedBytes: number; lastTotalSize: number
   frame: number; outputTime: number; hasVideo: boolean; seenFrameMetric: boolean; audioOnly: boolean; aacBsfIncompatible: boolean; failure?: StreamFailure; stderrFailure?: StreamFailure; stderrFailureBaselineSeq?: number; stderrFailureVersion: number; stderrFailureSealedCount: number; proxy: boolean
   manifest?: ManifestCursor
@@ -197,18 +214,22 @@ interface Run {
   readBytes?: () => number
   readCommercialBreak?: () => boolean
   onUrlRotated?: (url: string, generation: string) => void
+  canPublishRun?: BufferInput['canPublishRun']
   onRunPublished?: BufferInput['onRunPublished']
+  publishRejected?: boolean
 }
 interface RoleSession {
-  role: Role; readonly sessionToken: string; generation: string; directory: string; url?: string; resolve: (hlsOnly?: boolean) => Promise<BufferInput>; cancelled: boolean
+  role: Role; readonly sessionToken: string; generation: string; directory: string; url?: string; resolve: (hlsOnly?: boolean, options?: BufferResolveOptions) => Promise<BufferInput>; cancelled: boolean
   staged: boolean; onState?: (state: BufferState) => void; onSessionState?: (state: BufferState) => void; stagedDiscard?: Promise<void>
   run?: Run; nextRun: number; nextSequence: number; removedDiscontinuities: number; segments: Segment[]
   discarded: { uri: string; deleteAfter: number; retries?: number }[]; attempts: number; retry?: unknown
-  adaptiveHeight?: number; adaptiveAttempts: number; preSegmentAuthFailures: number; lastPreSegmentAuthFailure?: StreamFailure; hlsOnly: boolean; disableAacBsf: boolean; notice?: BufferNotice
+  fallbackHeight?: number; adaptiveAttempts: number; youtubeCodecFallback: boolean; youtubeCodecFallbackSteps: number; hlsCandidateAttempts: number
+  preSegmentAuthFailures: number; lastPreSegmentAuthFailure?: StreamFailure; hlsOnly: boolean; disableAacBsf: boolean; notice?: BufferNotice
   rtmpExpectVideo: boolean; rtmpExpectAudio: boolean; rtmpVideoCodecHint?: 'hevc'; rtmpHintRelaunches: number
   outputContainer?: 'fmp4' | 'ts'
   media?: Readonly<MediaNetworkOptions>
 }
+const MAX_YOUTUBE_CODEC_FALLBACK_STEPS = 4
 const NON_RETRYABLE_RTMP_BUFFER_CODES = new Set([
   'media-network-boundary',
   'bad-scheme',
@@ -281,7 +302,7 @@ export class BufferManager {
   /** Resolving and buffering continue asynchronously; events report readiness. */
   async start(
     role: Role,
-    resolve: (hlsOnly?: boolean) => Promise<BufferInput>,
+    resolve: (hlsOnly?: boolean, options?: BufferResolveOptions) => Promise<BufferInput>,
     options?: BufferStartOptions,
   ): Promise<{ url: string; generation: string }> {
     assertRole(role)
@@ -291,7 +312,7 @@ export class BufferManager {
     if (previous) this.cancel(previous)
     const session: RoleSession = {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: false,
-      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
+      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, youtubeCodecFallback: false, youtubeCodecFallbackSteps: 0, hlsCandidateAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
       rtmpExpectVideo: false, rtmpExpectAudio: false, rtmpHintRelaunches: 0,
     }
     this.roles.set(role, session)
@@ -326,7 +347,7 @@ export class BufferManager {
    */
   async stage(
     role: Role,
-    resolve: (hlsOnly?: boolean) => Promise<BufferInput>,
+    resolve: (hlsOnly?: boolean, options?: BufferResolveOptions) => Promise<BufferInput>,
     onState?: (state: BufferState) => void,
     options?: BufferStartOptions,
   ): Promise<StagedBuffer> {
@@ -335,7 +356,7 @@ export class BufferManager {
     const generation = allocateGeneration(options?.generation)
     const session: RoleSession = {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: true, onState,
-      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
+      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, youtubeCodecFallback: false, youtubeCodecFallbackSteps: 0, hlsCandidateAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
       rtmpExpectVideo: false, rtmpExpectAudio: false, rtmpHintRelaunches: 0,
     }
     this.stagedSessions.add(session)
@@ -527,7 +548,7 @@ export class BufferManager {
       generation: session.generation,
       ...(session.url ? { url: session.url } : {}),
       ...(Number.isFinite(this.retryLimit(session)) ? { retriesRemaining: Math.max(0, this.retryLimit(session) - session.attempts)
-        + (session.adaptiveHeight && !session.hlsOnly ? Math.max(0, this.adaptiveFailures - session.adaptiveAttempts) : 0) } : {}),
+        + (session.fallbackHeight && !session.hlsOnly ? Math.max(0, this.adaptiveFailures - session.adaptiveAttempts) : 0) } : {}),
       ...(session.notice ? { notice: session.notice } : {}),
       ...(commercialBreak ? { commercialBreak } : {}),
       ...extra,
@@ -689,10 +710,10 @@ export class BufferManager {
     return child
   }
 
-  private async launch(session: RoleSession): Promise<void> {
+  private async launch(session: RoleSession, resolveOptions?: BufferResolveOptions): Promise<void> {
     if (!this.current(session)) return
     const now = this.clock.now()
-    const run: Run = { id: session.nextRun++, directory: session.directory, published: false, exited: false, exitCode: null, exitSignal: null, finishing: false, lastSequence: -1, lastProgress: now,
+    const run: Run = { id: session.nextRun++, directory: session.directory, published: false, resolved: false, exited: false, exitCode: null, exitSignal: null, finishing: false, lastSequence: -1, lastProgress: now,
       isRtmp: false, expectVideo: false, rtmpMediaHintRelaunch: false, rtmpMissingVideo: false,
       startedAt: now, lastPacketProgress: now, packetProgressed: false, packetProgressCount: 0, lastObservedBytes: 0, lastTotalSize: 0, frame: 0, outputTime: -1, hasVideo: false, seenFrameMetric: false, audioOnly: false, aacBsfIncompatible: false, stderrFailureVersion: 0, stderrFailureSealedCount: 0, proxy: false }
     session.run = run
@@ -700,31 +721,49 @@ export class BufferManager {
       const tool = typeof this.options.ffmpegPath === 'function' ? await this.options.ffmpegPath() : this.options.ffmpegPath ?? await locateTool('ffmpeg')
       if (!this.current(session, run)) return
       let input: BufferInput
-      try { input = await session.resolve(session.hlsOnly) } catch (error) {
+      try {
+        input = resolveOptions
+          ? await session.resolve(session.hlsOnly, resolveOptions)
+          : await session.resolve(session.hlsOnly)
+      } catch (error) {
         run.failure = classifyNetworkFailure(error, 'resolve')
         await this.finish(session, run, 'source-resolve-failed'); return
       }
       if (!this.current(session, run)) return
+      run.resolved = true
       if (input.onStateChange) session.onSessionState = input.onStateChange
+      if (input.youtubeCodecFallback) session.youtubeCodecFallback = true
       session.media = input.network?.media
-      session.adaptiveHeight ??= input.fallbackFromHeight
-      if (session.adaptiveHeight && !input.adaptive && !session.notice) {
+      session.fallbackHeight ??= input.fallbackFromHeight ?? input.fallbackHeight ?? input.adaptive?.height
+      const nextHeight = input.qualityHeight ?? 1080
+      if (session.fallbackHeight && !input.adaptive && !input.fallbackHeight
+        && (!session.notice
+          || session.notice.toHeight !== nextHeight
+          || (input.toCodecHint !== undefined && session.notice.toCodec !== input.toCodecHint))) {
         session.hlsOnly = true
         session.attempts = 0
-        session.notice = { code: 'youtube-adaptive-fallback', fromHeight: session.adaptiveHeight, toHeight: input.qualityHeight ?? 1080 }
+        // Defer notice commit until this run seals and publishes a real segment (and auth/ownership accepts it).
+        run.pendingNotice = {
+          code: 'youtube-adaptive-fallback',
+          fromHeight: session.fallbackHeight,
+          toHeight: nextHeight,
+          ...(input.toCodecHint ? { toCodec: input.toCodecHint } : {}),
+        }
       }
       if (input.adaptive) {
-        session.adaptiveHeight = input.adaptive.height
+        session.fallbackHeight = input.adaptive.height
         run.abort = new AbortController()
         run.transport = await (this.options.adaptiveTransport ?? adaptiveTransport)(run.abort.signal)
         if (!this.current(session, run)) { run.transport.close(); return }
+      } else if (input.fallbackHeight) {
+        session.fallbackHeight = input.fallbackHeight
       } else if (input.rtmp) {
         run.isRtmp = true
         // Snapshot expectVideo immutably at run launch so Run 0's media-hint update never misclassifies Run 0 itself.
         run.expectVideo = Boolean(input.rtmp.expectVideo || session.rtmpExpectVideo)
         run.abort = new AbortController()
       }
-      const useFmp4 = Boolean(session.adaptiveHeight || input.fmp4 || input.audioUrl || input.videoCodec === 'hevc' || input.audioCodec === 'eac3' || input.adaptive || input.rtmp)
+      const useFmp4 = requiresFmp4Output(input, Boolean(session.fallbackHeight))
       const nextContainer: 'fmp4' | 'ts' = useFmp4 ? 'fmp4' : 'ts'
       if (session.outputContainer !== undefined && session.outputContainer !== nextContainer) {
         // Isolate cross-container reconnect output in its own generation directory so the active
@@ -740,9 +779,9 @@ export class BufferManager {
         run.targetGeneration = nextGeneration
       }
       let args: string[]
-      try { args = buildFfmpegArgs(input, run.directory, run.id, run.transport?.audioInput, Boolean(session.adaptiveHeight || input.fmp4), !session.disableAacBsf && input.aacAdtsToAsc !== false) } catch (error) {
+      try { args = buildFfmpegArgs(input, run.directory, run.id, run.transport?.audioInput, useFmp4, !session.disableAacBsf && input.aacAdtsToAsc !== false) } catch (error) {
         run.failure = classifyNetworkFailure(error, 'resolve')
-        if (input.adaptive || input.rtmp) await this.finish(session, run, 'invalid-buffer-input')
+        if (session.fallbackHeight || input.adaptive || input.rtmp || input.youtubeCodecFallback) await this.finish(session, run, 'invalid-buffer-input')
         else this.fail(session, 'invalid-buffer-input')
         return
       }
@@ -762,6 +801,7 @@ export class BufferManager {
       }
       run.readCommercialBreak = input.readCommercialBreak
       run.onUrlRotated = input.onUrlRotated
+      run.canPublishRun = input.canPublishRun
       run.onRunPublished = input.onRunPublished
 
       if (input.rtmp) {
@@ -984,7 +1024,7 @@ export class BufferManager {
     return run.refresh
   }
   private async readAndPublish(session: RoleSession, run: Run, force = false): Promise<void> {
-    if (!this.current(session, run)) return
+    if (!this.current(session, run) || run.publishRejected) return
     // When video is required for this run, withhold manifest/segment publication until FFmpeg confirms video frames.
     if (run.expectVideo && !run.hasVideo) {
       await this.evictDiscarded(session)
@@ -1027,12 +1067,19 @@ export class BufferManager {
     const stagedRotationSegments: Segment[] = []
     let stagedNextSequence = 0
     let stagedContainer: 'fmp4' | 'ts' | undefined
+    let pendingLastSequence = run.lastSequence
+    let pendingNextSequence = session.nextSequence
+    let pendingRemovedDiscontinuities = session.removedDiscontinuities
+    let pendingOutputContainer = session.outputContainer
+    let pendingSegments: Segment[] = [...session.segments]
+    const pendingDiscarded: RoleSession['discarded'] = []
+    let pendingGeneration = session.generation
     const cachedBlobs = new Map<string, Uint8Array<ArrayBuffer>>()
     const warmStart = Math.max(0, parsed.segments.length - 16)
 
     for (let index = 0; index < parsed.segments.length; index++) {
       const sourceSequence = parsed.startSequence + index
-      if (sourceSequence <= run.lastSequence) continue
+      if (sourceSequence <= pendingLastSequence) continue
       const segment = parsed.segments[index]!
       if (!segment.uri.startsWith(`segment_${run.id}_`)) throw new Error('unexpected segment generation')
       if (segment.init && segment.init !== `init_${run.id}.mp4`) throw new Error('unexpected init generation')
@@ -1052,7 +1099,7 @@ export class BufferManager {
         const data = await this.route.readVerifiedFile(run.directory, segment.uri, 16 * 1_048_576)
         if (data && this.current(session, run)) cachedBlobs.set(segment.uri, data)
       }
-      if (!session.staged && segment.init && run.lastSequence < 0) {
+      if (!session.staged && segment.init && pendingLastSequence < 0) {
         const data = await this.route.readVerifiedFile(run.directory, segment.init, 16 * 1_048_576)
         if (data && this.current(session, run)) cachedBlobs.set(segment.init, data)
       }
@@ -1060,67 +1107,106 @@ export class BufferManager {
       if (isolatedRotation) {
         stagedContainer = segmentContainer
         stagedRotationSegments.push({ ...segment, sequence: stagedNextSequence++, discontinuity: Boolean(segment.discontinuity), ...(inCommercialBreak ? { commercialBreak: true } : {}) })
-        run.lastSequence = sourceSequence
+        pendingLastSequence = sourceSequence
         added = true
         if (run.stderrFailureBaselineSeq !== undefined && sourceSequence > run.stderrFailureBaselineSeq) postBaselineSealedCount++
         containerRotated = true
         continue
       }
-      if (session.outputContainer !== undefined && session.outputContainer !== segmentContainer) {
+      if (pendingOutputContainer !== undefined && pendingOutputContainer !== segmentContainer) {
         // Fallback safety if a run switched container inside the same directory.
         const now = this.clock.now()
         const retiredInits = new Set<string>()
-        for (const old of session.segments) {
-          session.discarded.push({ uri: old.uri, deleteAfter: now + this.deleteGraceMs })
-          if (old.init && !retiredInits.has(old.init) && !session.discarded.some(item => item.uri === old.init)) {
+        for (const old of pendingSegments) {
+          pendingDiscarded.push({ uri: old.uri, deleteAfter: now + this.deleteGraceMs })
+          if (old.init && !retiredInits.has(old.init)
+            && !session.discarded.some(item => item.uri === old.init)
+            && !pendingDiscarded.some(item => item.uri === old.init)) {
             retiredInits.add(old.init)
-            session.discarded.push({ uri: old.init, deleteAfter: now + this.deleteGraceMs })
+            pendingDiscarded.push({ uri: old.init, deleteAfter: now + this.deleteGraceMs })
           }
         }
-        session.segments = []
-        session.nextSequence = 0
-        session.removedDiscontinuities = 0
-        session.generation = randomUUID()
+        pendingSegments = []
+        pendingNextSequence = 0
+        pendingRemovedDiscontinuities = 0
+        pendingGeneration = randomUUID()
         containerRotated = true
       }
-      session.outputContainer = segmentContainer
-      session.segments.push({ ...segment, sequence: session.nextSequence++, discontinuity: segment.discontinuity || (run.lastSequence < 0 && session.nextSequence > 1), ...(inCommercialBreak ? { commercialBreak: true } : {}) })
-      run.lastSequence = sourceSequence
+      pendingOutputContainer = segmentContainer
+      pendingSegments.push({ ...segment, sequence: pendingNextSequence++, discontinuity: segment.discontinuity || (pendingLastSequence < 0 && pendingNextSequence > 1), ...(inCommercialBreak ? { commercialBreak: true } : {}) })
+      pendingLastSequence = sourceSequence
       added = true
       if (run.stderrFailureBaselineSeq !== undefined && sourceSequence > run.stderrFailureBaselineSeq) postBaselineSealedCount++
     }
     if (!incomplete) run.manifest = parsed.cursor
     else run.manifest = undefined
-    // First complete manifest observation strictly after a stderr error establishes the baseline;
-    // once a baseline exists, every verified newly sealed segment beyond it counts toward recovery
-    // even if a later segment in the same scan hit a transient EBUSY/EPERM (since run.lastSequence
-    // already advanced past the verified segment).
-    if (
-      run.stderrFailure
-      && !isNonRetryableStreamFailure(run.stderrFailure)
-      && run.stderrFailureVersion === readStartVersion
-    ) {
-      if (run.stderrFailureBaselineSeq === undefined) {
-        if (!incomplete) run.stderrFailureBaselineSeq = run.lastSequence
-      } else if (postBaselineSealedCount > 0) {
-        run.stderrFailureSealedCount += postBaselineSealedCount
-        if (run.stderrFailureSealedCount >= 2) {
-          run.stderrFailure = undefined
-          run.stderrFailureBaselineSeq = undefined
-          run.stderrFailureSealedCount = 0
+    if (added) {
+      const firstPublishOfRun = !run.published
+      const rejectPublish = () => {
+        run.publishRejected = true
+        run.pendingNotice = undefined
+        run.manifest = undefined
+        if (run.directory !== session.directory) {
+          this.retireDirectoryInBackground(run.directory)
+        }
+        if (!run.finishing) void this.finish(session, run, 'publish-rejected')
+      }
+      const authorizePublish = (publishedUrl: string, generation: string, containerRotatedFlag: boolean): boolean => {
+        if (!firstPublishOfRun) return true
+        try {
+          if (run.canPublishRun?.() === false) return false
+          if (run.onRunPublished?.({ url: publishedUrl, generation, containerRotated: containerRotatedFlag }) === false) return false
+        } catch { /* Isolate observers. */ }
+        return true
+      }
+      const commitAcceptedProgress = () => {
+        session.lastPreSegmentAuthFailure = undefined
+        const now = this.clock.now()
+        run.lastProgress = now
+        run.firstProgress ??= now
+        // A genuinely stable run resets the consecutive-failure budget. A brief
+        // successful reconnect must not create an endless rapid restart loop.
+        if (now - run.firstProgress >= 30_000) {
+          run.stable = true
+          session.attempts = 0
+          session.adaptiveAttempts = 0
+          session.rtmpHintRelaunches = 0
+        }
+        session.youtubeCodecFallbackSteps = 0
+        session.hlsCandidateAttempts = 0
+        run.lastSequence = pendingLastSequence
+        run.published = true
+        if (run.pendingNotice) {
+          session.notice = run.pendingNotice
+          run.pendingNotice = undefined
+        }
+        if (
+          run.stderrFailure
+          && !isNonRetryableStreamFailure(run.stderrFailure)
+          && run.stderrFailureVersion === readStartVersion
+        ) {
+          if (run.stderrFailureBaselineSeq === undefined) {
+            if (!incomplete) run.stderrFailureBaselineSeq = run.lastSequence
+          } else if (postBaselineSealedCount > 0) {
+            run.stderrFailureSealedCount += postBaselineSealedCount
+            if (run.stderrFailureSealedCount >= 2) {
+              run.stderrFailure = undefined
+              run.stderrFailureBaselineSeq = undefined
+              run.stderrFailureSealedCount = 0
+            }
+          }
         }
       }
-    }
-    if (added) {
-      session.lastPreSegmentAuthFailure = undefined
-      const now = this.clock.now()
-      run.lastProgress = now
-      run.firstProgress ??= now
-      // A genuinely stable run resets the consecutive-failure budget. A brief
-      // successful reconnect must not create an endless rapid restart loop.
-      if (now - run.firstProgress >= 30_000) { session.attempts = 0; session.adaptiveAttempts = 0; session.rtmpHintRelaunches = 0 }
-      const firstPublishOfRun = !run.published
-      const candidateUrlFor = (s: RoleSession) => s.url ?? `app://app/buffer/${this.sessionId}/${s.role}/${s.generation}/index.m3u8`
+      // Early synchronous permission gate before touching any playlist file, cache, or session state.
+      if (firstPublishOfRun && run.canPublishRun) {
+        let allowed = true
+        try { if (run.canPublishRun() === false) allowed = false } catch { allowed = false }
+        if (!allowed) {
+          rejectPublish()
+          await this.evictDiscarded(session)
+          return
+        }
+      }
       const populateSegmentCache = () => {
         if (session.staged || !this.current(session, run)) return
         for (const [name, bytes] of cachedBlobs) {
@@ -1129,10 +1215,16 @@ export class BufferManager {
       }
       if (isolatedRotation && containerRotated && stagedContainer) {
         // Write the complete new-container manifest inside the isolated generation directory FIRST,
-        // so the old URL continues serving its untouched old-container index.m3u8 until route activation.
+        // so the old URL continues serving its untouched old-container index.m3u8 until authorization + route activation.
         const nextGeneration = run.targetGeneration ?? randomUUID()
+        const targetUrl = `app://app/buffer/${this.sessionId}/${session.role}/${nextGeneration}/index.m3u8`
         const rotatedContent = await this.writePlaylist(session, run.directory, stagedRotationSegments, stagedNextSequence, 0)
-        if (!this.current(session, run)) return
+        if (!this.current(session, run) || run.publishRejected) return
+        if (!authorizePublish(targetUrl, nextGeneration, true)) {
+          rejectPublish()
+          await this.evictDiscarded(session)
+          return
+        }
         const previousDirectory = session.directory
         session.directory = run.directory
         session.generation = nextGeneration
@@ -1141,47 +1233,71 @@ export class BufferManager {
         session.nextSequence = stagedNextSequence
         session.removedDiscontinuities = 0
         session.discarded = []
-        run.published = true
+        commitAcceptedProgress()
         if (!session.staged) {
           session.url = this.route.activate(session.role, session.generation, session.directory)
           populateSegmentCache()
           if (rotatedContent !== undefined) this.route.setPlaylist(session.role, session.generation, rotatedContent)
           this.notifySnapshot(session.role, this.snapshot(session.role))
-          try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
           try { run.onUrlRotated?.(session.url, session.generation) } catch { /* Isolate observers. */ }
-        } else {
-          try { run.onRunPublished?.({ url: candidateUrlFor(session), generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
         }
         this.retireDirectoryInBackground(previousDirectory)
       } else {
-        let seconds = duration(session.segments)
-        while (session.segments.length > 1 && seconds - session.segments[0]!.duration >= this.retention) {
-          const removed = session.segments.shift()!
+        const trimNow = this.clock.now()
+        let seconds = duration(pendingSegments)
+        while (pendingSegments.length > 1 && seconds - pendingSegments[0]!.duration >= this.retention) {
+          const removed = pendingSegments.shift()!
           seconds -= removed.duration
-          if (removed.discontinuity) session.removedDiscontinuities++
-          session.discarded.push({ uri: removed.uri, deleteAfter: now + this.deleteGraceMs })
-          if (removed.init && !session.segments.some(item => item.init === removed.init)
-            && !session.discarded.some(item => item.uri === removed.init)) {
-            session.discarded.push({ uri: removed.init, deleteAfter: now + this.deleteGraceMs })
+          if (removed.discontinuity) pendingRemovedDiscontinuities++
+          pendingDiscarded.push({ uri: removed.uri, deleteAfter: trimNow + this.deleteGraceMs })
+          if (removed.init && !pendingSegments.some(item => item.init === removed.init)
+            && !session.discarded.some(item => item.uri === removed.init)
+            && !pendingDiscarded.some(item => item.uri === removed.init)) {
+            pendingDiscarded.push({ uri: removed.init, deleteAfter: trimNow + this.deleteGraceMs })
           }
         }
+        const targetGeneration = pendingGeneration
+        const targetUrl = containerRotated && !session.staged
+          ? `app://app/buffer/${this.sessionId}/${session.role}/${targetGeneration}/index.m3u8`
+          : (session.url ?? `app://app/buffer/${this.sessionId}/${session.role}/${targetGeneration}/index.m3u8`)
+        const stagedPlaylist = await this.stagePlaylistFile(
+          session,
+          session.directory,
+          pendingSegments,
+          pendingNextSequence,
+          pendingRemovedDiscontinuities,
+        )
+        if (!stagedPlaylist) return
+        if (!this.current(session, run) || run.publishRejected) {
+          await rm(stagedPlaylist.temporary, { force: true }).catch(() => {})
+          return
+        }
+        if (!authorizePublish(targetUrl, targetGeneration, containerRotated)) {
+          await rm(stagedPlaylist.temporary, { force: true }).catch(() => {})
+          rejectPublish()
+          await this.evictDiscarded(session)
+          return
+        }
+        session.segments = pendingSegments
+        session.outputContainer = pendingOutputContainer
+        session.nextSequence = pendingNextSequence
+        session.removedDiscontinuities = pendingRemovedDiscontinuities
+        session.generation = targetGeneration
+        if (pendingDiscarded.length) session.discarded.push(...pendingDiscarded)
+        commitAcceptedProgress()
         if (containerRotated && !session.staged) {
-          const content = await this.publish(session, false)
-          if (!this.current(session, run)) return
           session.url = this.route.activate(session.role, session.generation, session.directory)
-          populateSegmentCache()
-          if (content !== undefined) this.route.setPlaylist(session.role, session.generation, content)
+        }
+        populateSegmentCache()
+        if (!session.staged) {
+          this.route.setPlaylist(session.role, session.generation, stagedPlaylist.content)
+        }
+        await this.commitStagedPlaylistFile(session, session.directory, stagedPlaylist.temporary, stagedPlaylist.content)
+        if (!this.current(session, run)) return
+        if (!session.staged) {
           this.notifySnapshot(session.role, this.snapshot(session.role))
-          run.published = true
-          try { run.onRunPublished?.({ url: session.url, generation: session.generation, containerRotated: true }) } catch { /* Isolate observers. */ }
-          try { run.onUrlRotated?.(session.url, session.generation) } catch { /* Isolate observers. */ }
-        } else {
-          populateSegmentCache()
-          await this.publish(session)
-          if (!this.current(session, run)) return
-          run.published = true
-          if (firstPublishOfRun) {
-            try { run.onRunPublished?.({ url: candidateUrlFor(session), generation: session.generation, containerRotated }) } catch { /* Isolate observers. */ }
+          if (containerRotated) {
+            try { run.onUrlRotated?.(session.url!, session.generation) } catch { /* Isolate observers. */ }
           }
         }
       }
@@ -1190,6 +1306,14 @@ export class BufferManager {
       if (!run.finishing || (run.exited && !run.failure && !run.stderrFailure && this.isReady(session, run))) {
         this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
       }
+    } else if (
+      run.stderrFailure
+      && !isNonRetryableStreamFailure(run.stderrFailure)
+      && run.stderrFailureVersion === readStartVersion
+      && run.stderrFailureBaselineSeq === undefined
+      && !incomplete
+    ) {
+      run.stderrFailureBaselineSeq = run.lastSequence
     }
     await this.evictDiscarded(session)
   }
@@ -1220,13 +1344,13 @@ export class BufferManager {
       }))
     }
   }
-  private async writePlaylist(
+  private async stagePlaylistFile(
     session: RoleSession,
     directory: string,
     segments: readonly Segment[],
     nextSequence: number,
     removedDiscontinuities: number,
-  ): Promise<string | undefined> {
+  ): Promise<{ content: string; temporary: string } | undefined> {
     if (!this.current(session)) return undefined
     const target = Math.max(2, ...segments.map(segment => Math.ceil(segment.duration)))
     const lines = ['#EXTM3U', `#EXT-X-VERSION:${segments.some(item => item.init) ? 7 : 3}`, `#EXT-X-TARGETDURATION:${target}`, `#EXT-X-MEDIA-SEQUENCE:${segments[0]?.sequence ?? nextSequence}`, `#EXT-X-DISCONTINUITY-SEQUENCE:${removedDiscontinuities}`]
@@ -1240,6 +1364,14 @@ export class BufferManager {
     const content = `${lines.join('\n')}\n`
     const temporary = path.join(directory, 'index.m3u8.tmp')
     await writeFile(temporary, content, { mode: 0o600 })
+    return { content, temporary }
+  }
+  private async commitStagedPlaylistFile(
+    session: RoleSession,
+    directory: string,
+    temporary: string,
+    content: string,
+  ): Promise<string | undefined> {
     for (let attempt = 0; this.current(session); attempt++) {
       try {
         await rename(temporary, path.join(directory, 'index.m3u8'))
@@ -1256,6 +1388,17 @@ export class BufferManager {
       }
     }
     return undefined
+  }
+  private async writePlaylist(
+    session: RoleSession,
+    directory: string,
+    segments: readonly Segment[],
+    nextSequence: number,
+    removedDiscontinuities: number,
+  ): Promise<string | undefined> {
+    const staged = await this.stagePlaylistFile(session, directory, segments, nextSequence, removedDiscontinuities)
+    if (!staged) return undefined
+    return this.commitStagedPlaylistFile(session, directory, staged.temporary, staged.content)
   }
   private async publish(session: RoleSession, notify = true): Promise<string | undefined> {
     if (!this.current(session)) return undefined
@@ -1277,7 +1420,7 @@ export class BufferManager {
   private async finishRun(session: RoleSession, run: Run, reason: string): Promise<void> {
     const gatewayFailureBeforeKill = run.readFailure?.()
     try {
-      await this.refresh(session, run, true)
+      if (!run.publishRejected) await this.refresh(session, run, true)
       if (run.child && !run.exited) await this.kill(run.child)
       if (!this.current(session, run)) return
       await rm(path.join(run.directory, `raw_${run.id}.m3u8`), { force: true, maxRetries: 4, retryDelay: 25 }).catch(() => {})
@@ -1348,8 +1491,9 @@ export class BufferManager {
       this.emit(session, 'failed', { reason: missingVideoFailure.code, failure: missingVideoFailure, retriesRemaining: 0 })
       return
     }
+    const effectiveReason = run.publishRejected ? 'publish-rejected' : reason
     const failure = mergedFailure ?? classifyNetworkFailure(undefined,
-      reason === 'source-resolve-failed' ? 'resolve' : reason === 'upstream-stalled' ? 'stall'
+      effectiveReason === 'source-resolve-failed' ? 'resolve' : effectiveReason === 'upstream-stalled' ? 'stall'
         : !(run.hasVideo || (run.audioOnly && !run.expectVideo)) || run.lastSequence < 0 ? 'playback-not-ready' : 'connect')
     // Deterministic platform/account/room refusals and unsupported proxy configurations
     // require user action; stop reconnecting immediately even after playback has started,
@@ -1360,49 +1504,112 @@ export class BufferManager {
     }
     // Non-AAC direct audio tracks (Opus, AC-3, E-AC-3, MP3) reject `-bsf:a aac_adtstoasc`
     // during muxer init. Retry immediately without that bitstream filter and without burning a reconnect slot.
-    if (run.aacBsfIncompatible && !session.disableAacBsf && !run.hasVideo && !run.audioOnly && run.lastSequence < 0) {
+    if (!run.publishRejected && run.aacBsfIncompatible && !session.disableAacBsf && !run.hasVideo && !run.audioOnly && run.lastSequence < 0) {
       session.disableAacBsf = true
       this.emit(session, 'buffering')
       session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session) }, 0)
       return
     }
-    // Incompatible codec/container remuxing before any segment will not self-heal on retry.
-    if (!session.segments.length && (failure.code === 'media-codec-unsupported' || failure.code === 'media-format-invalid')) {
-      this.emit(session, 'failed', { reason, failure, retriesRemaining: 0 })
+    // Incompatible codec/container remuxing before any segment will not self-heal on retry,
+    // except YouTube codec-fallback runs which step cleanly under the unified 4-step budget.
+    if (!run.publishRejected && session.youtubeCodecFallback && !run.published
+      && (effectiveReason === 'invalid-buffer-input' || failure.code === 'media-codec-unsupported' || failure.code === 'media-format-invalid')) {
+      this.stepOrExhaustYoutubeCodecFallback(session, run, effectiveReason, failure, Boolean(session.fallbackHeight && !session.hlsOnly))
+      return
+    }
+    if (!run.publishRejected && !session.segments.length && (failure.code === 'media-codec-unsupported' || failure.code === 'media-format-invalid')) {
+      this.emit(session, 'failed', { reason: effectiveReason, failure, retriesRemaining: 0 })
       return
     }
     // Bounded pre-first-segment media 401/403 budget: allow rotating CDN lines on the same tier
     // up to `preSegmentAuthLimit`, then fail fast so Acquisition can downgrade quality.
     const authLimit = run.preSegmentAuthLimit ?? (run.videoCodec === 'hevc' ? 1 : undefined)
-    if (!session.segments.length && failure.code === 'huya-no-untried-cdn') {
-      this.emit(session, 'failed', { reason, failure: session.lastPreSegmentAuthFailure ?? failure, retriesRemaining: 0 })
+    if (!run.publishRejected && !session.segments.length && failure.code === 'huya-no-untried-cdn') {
+      this.emit(session, 'failed', { reason: effectiveReason, failure: session.lastPreSegmentAuthFailure ?? failure, retriesRemaining: 0 })
       return
     }
-    if (authLimit !== undefined && !session.segments.length
+    if (!run.publishRejected && authLimit !== undefined && !session.segments.length
       && failure.stage === 'http' && failure.source !== 'page'
       && (failure.status === 401 || failure.status === 403)) {
       session.lastPreSegmentAuthFailure = failure
       session.preSegmentAuthFailures++
       if (session.preSegmentAuthFailures >= authLimit) {
-        this.emit(session, 'failed', { reason, failure, retriesRemaining: 0 })
+        this.emit(session, 'failed', { reason: effectiveReason, failure, retriesRemaining: 0 })
         return
       }
     }
-    if (session.adaptiveHeight && !session.hlsOnly) {
+    if (!run.publishRejected && session.fallbackHeight && !session.hlsOnly) {
       session.adaptiveAttempts++
       if (session.adaptiveAttempts >= this.adaptiveFailures) {
+        if (session.youtubeCodecFallback) {
+          this.stepOrExhaustYoutubeCodecFallback(session, run, effectiveReason, failure, true)
+          return
+        }
         session.hlsOnly = true
         session.attempts = 0
-        this.emit(session, 'reconnecting', { attempt: 0, retryInMs: 0, reason, failure })
-        session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session) }, 0)
+        const nextOpts: BufferResolveOptions | undefined = run.resolved ? { excludeFailed: true } : undefined
+        this.emit(session, 'reconnecting', { attempt: 0, retryInMs: 0, reason: effectiveReason, failure })
+        session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session, nextOpts) }, 0)
         return
       }
     }
-    if ((!session.adaptiveHeight || session.hlsOnly) && session.attempts >= this.retryLimit(session)) { this.emit(session, 'failed', { reason, failure, retriesRemaining: 0 }); return }
+    // Unified per-run pre-publish candidate switching for YouTube HLS-only runs (even when reconnectAttempts === 0):
+    // count both resolved candidate failures and repeated resolve failures toward the 4-step budget,
+    // while excluding ONLY actually-resolved format IDs.
+    if (!run.publishRejected && session.youtubeCodecFallback && session.hlsOnly && !run.published) {
+      const deterministicHttp = run.resolved && failure.stage === 'http' && failure.source !== 'page'
+        && (failure.status === 401 || failure.status === 403)
+      if (!deterministicHttp && session.hlsCandidateAttempts < 1) {
+        session.hlsCandidateAttempts++
+        const delay = this.backoff[Math.min(session.attempts, this.backoff.length - 1)]!
+        session.attempts++
+        this.emit(session, 'reconnecting', { attempt: session.attempts, retryInMs: delay, reason: effectiveReason, failure })
+        session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session) }, delay)
+        return
+      }
+      this.stepOrExhaustYoutubeCodecFallback(session, run, effectiveReason, failure, false)
+      return
+    }
+    if ((!session.fallbackHeight || session.hlsOnly) && session.attempts >= this.retryLimit(session)) { this.emit(session, 'failed', { reason: effectiveReason, failure, retriesRemaining: 0 }); return }
     const delay = this.backoff[Math.min(session.attempts, this.backoff.length - 1)]!
     session.attempts++
-    this.emit(session, 'reconnecting', { attempt: session.attempts, retryInMs: delay, reason, failure })
-    session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session) }, delay)
+    const postStableOpts: BufferResolveOptions | undefined = !run.publishRejected && session.youtubeCodecFallback && session.hlsOnly && run.stable
+      ? { resetFailures: true, excludeFailed: false }
+      : undefined
+    this.emit(session, 'reconnecting', { attempt: session.attempts, retryInMs: delay, reason: effectiveReason, failure })
+    session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session, postStableOpts) }, delay)
+  }
+  private stepOrExhaustYoutubeCodecFallback(
+    session: RoleSession,
+    run: Run,
+    reason: string,
+    failure: StreamFailure,
+    forceHlsOnly: boolean,
+  ): void {
+    if (session.youtubeCodecFallbackSteps >= MAX_YOUTUBE_CODEC_FALLBACK_STEPS) {
+      const exhausted: StreamFailure = {
+        ...(streamFailureForCode('youtube-fallback-exhausted') ?? {
+          stage: 'resolve',
+          code: 'youtube-fallback-exhausted',
+          message: 'YouTube 省流与兼容直播流均不可用，请切换画质或稍后重试',
+        }),
+        nonRetryable: true,
+      }
+      run.failure = exhausted
+      this.emit(session, 'failed', { reason: exhausted.code, failure: exhausted, retriesRemaining: 0 })
+      return
+    }
+    session.youtubeCodecFallbackSteps++
+    session.hlsCandidateAttempts = 0
+    if (forceHlsOnly) {
+      session.hlsOnly = true
+      session.attempts = 0
+    }
+    const nextOpts: BufferResolveOptions | undefined = run.resolved ? { excludeFailed: true } : undefined
+    const retryDelay = run.resolved ? 0 : this.backoff[Math.min(session.attempts, this.backoff.length - 1)]!
+    if (!run.resolved) session.attempts++
+    this.emit(session, 'reconnecting', { attempt: run.resolved ? 0 : session.attempts, retryInMs: retryDelay, reason, failure })
+    session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session, nextOpts) }, retryDelay)
   }
   private retryLimit(session: RoleSession): number { return session.media ? session.media.reconnectAttempts || Infinity : this.maxReconnects }
 
@@ -2042,6 +2249,18 @@ export async function readIncrementalManifest(
   }
 }
 
+function requiresFmp4Output(input: BufferInput, forceFmp4 = false): boolean {
+  return Boolean(
+    forceFmp4
+    || input.fmp4
+    || input.audioUrl
+    || input.videoCodec === 'hevc'
+    || input.videoCodec === 'av1'
+    || input.videoCodec === 'vp9'
+    || input.audioCodec === 'eac3',
+  )
+}
+
 export function buildFfmpegArgs(input: BufferInput, directory: string, runId: number, audioInput = 'pipe:3', forceFmp4 = false, useAacAdtsBsf = true): string[] {
   if (input.adaptive && input.rtmp) throw new Error('invalid buffer input')
   const aacBsf = useAacAdtsBsf && input.aacAdtsToAsc !== false
@@ -2076,9 +2295,8 @@ export function buildFfmpegArgs(input: BufferInput, directory: string, runId: nu
   if (input.audioUrl) args.push(...buildInputArgs(input.audioUrl, input))
   const hevc = input.videoCodec === 'hevc'
   const eac3 = input.audioCodec === 'eac3'
-  // hls.js rejects EC-3 (PMT stream type 0x87) inside MPEG-TS, so Dolby E-AC-3 must also
-  // use fMP4 output regardless of whether the video track is AVC or HEVC.
-  const useFmp4 = forceFmp4 || dual || hevc || eac3
+  // hls.js rejects EC-3 (PMT stream type 0x87) inside MPEG-TS, and AV1/VP9/HEVC require fMP4 output.
+  const useFmp4 = requiresFmp4Output(input, forceFmp4)
   // Only MPEG-TS / unknown ADTS inputs need aac_adtstoasc when muxing into fMP4;
   // fMP4/FLV inputs already carry AudioSpecificConfig, and E-AC-3 is rejected by aac_adtstoasc.
   const adtsToAsc = useFmp4

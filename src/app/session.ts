@@ -35,7 +35,7 @@ import { FrameHashSampler, type FrameMeasureRequest, type FrameMeasurement } fro
 import type { HashFrame, HashMatch } from '../sync/frameHashCore.mjs'
 import { apiClient } from './apiClient'
 import type { AppSettings, DanmakuSettings } from './settings'
-import { DEFAULT_SETTINGS, SETTINGS_KEY, loadSettings, readStoredSettings, saveSettings } from './settings'
+import { DEFAULT_SETTINGS, SETTINGS_KEY, loadSettings, readStoredSettings, saveSettings, youtubeResolveQuality } from './settings'
 import type { ShortcutAction, ShortcutBindings } from './shortcuts'
 
 export type AppSettingsPatch = Partial<Omit<AppSettings, 'volume' | 'muted' | 'shortcuts' | 'frameHashRegions' | 'danmaku'>> & {
@@ -84,13 +84,17 @@ function applySettingsPatch(base: AppSettings, patch: AppSettingsPatch): AppSett
 }
 import {
   isHevcRendition,
+  isYoutubeLowBitrateCodec,
   MAX_HEVC_RECOVERY_ATTEMPTS,
+  MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS,
   pickHevcFallbackQuality,
   qualityDisplayLabel,
   waitForHevcPicture,
+  waitForYoutubeCodecPicture,
 } from '../media/quality'
 import type { HuyaOfficialMatch } from '../../electron/featureContracts'
-import type { BufferState } from '../../electron/bufferManager'
+import type { BufferState, BufferStreamMetadata } from '../../electron/bufferManager'
+import type { YouTubeLowBitrateCodec } from '../../server/platforms/types'
 import { colorForIndex } from '../../server/danmaku/douyuProtocol'
 import { danmakuRoom, isReadOnlyDanmakuPlatform, type ChatMessage } from '../../server/danmaku/types'
 import { bilibiliColor, bilibiliId, copyBilibiliMetadata, type BilibiliMetadata } from '../core/bilibiliMetadata'
@@ -305,6 +309,13 @@ export class Session {
   private qualityBusyOwner: Record<SourceRole, number | null> = { official: null, commentary: null }
   private qualityOp: Record<SourceRole, number> = { official: 0, commentary: 0 }
   private hevcRecoveryAbort: Record<SourceRole, AbortController | null> = { official: null, commentary: null }
+  private youtubeCodecRecoveryAbort: Record<SourceRole, AbortController | null> = { official: null, commentary: null }
+  private youtubeCodecRecovery: Record<SourceRole, {
+    excluded: Set<YouTubeLowBitrateCodec>
+    attempts: number
+    firstFailedCodec?: YouTubeLowBitrateCodec
+    sourceInput: string
+  } | null> = { official: null, commentary: null }
   private sourceGeneration: Record<SourceRole, number> = { official: 0, commentary: 0 }
   private offsetBoundary = 0
   private offsetDrain: Promise<void> | null = null
@@ -340,7 +351,7 @@ export class Session {
   private readonly pendingQualityWaits = new Set<() => void>()
   private readonly revivingBuffer = new Set<SourceRole>()
   private readonly lastBufferRevivalAt: Record<SourceRole, number> = { official: -Infinity, commentary: -Infinity }
-  private readonly pendingCodecFallbackRemount = new Set<SourceRole>()
+  private readonly pendingCodecFallbackRemount = new Map<SourceRole, { targetGen: number | null; meta?: BufferStreamMetadata }>()
   private readonly proxyInstabilityAt: Record<SourceRole, number[]> = { official: [], commentary: [] }
   private huyaFallbackPromptValue: SessionSnapshot['huyaFallbackPrompt'] = null
   private readonly dismissedHuyaPrompts = new Set<string>()
@@ -452,18 +463,30 @@ export class Session {
       if (!this.changingSources.has(state.role) && currentDescriptor?.kind === 'file') return
       if ((!currentDescriptor || !currentDescriptor.url.includes('/buffer/'))
         && this.bufferStates[state.role] === null && state.state === 'stopped') return
+      const meta = state.stream
+      const busyOrChanging = this.qualityBusy[state.role] || this.changingSources.has(state.role)
+      if (!busyOrChanging && currentDescriptor?.url.includes('/buffer/')) {
+        const pendingTarget = this.pendingCodecFallbackRemount.get(state.role)
+        const minGen = maxDefined(currentDescriptor.bufferGeneration, pendingTarget?.targetGen ?? undefined)
+        const incomingGen = meta?.bufferGeneration
+        const rotatedUrl = Boolean(state.url && state.url.includes('/buffer/') && currentDescriptor.url !== state.url)
+        if (incomingGen !== undefined && minGen !== undefined && incomingGen < minGen) {
+          return
+        }
+        if (!rotatedUrl && incomingGen === undefined && pendingTarget && pendingTarget.targetGen !== null) {
+          return
+        }
+      }
       const previousState = this.bufferStates[state.role]
       const previousNotice = previousState?.notice
       const notice = state.notice
       const isNewFallback = notice?.code === 'youtube-adaptive-fallback'
-        && (previousNotice?.code !== notice.code || previousNotice.fromHeight !== notice.fromHeight
-          || previousNotice.toHeight !== notice.toHeight)
+        && (previousNotice?.code !== notice.code
+          || previousNotice.fromHeight !== notice.fromHeight
+          || previousNotice.toHeight !== notice.toHeight
+          || previousNotice.toCodec !== notice.toCodec)
       if (isNewFallback && notice) {
-        this.notice('warn', `${notice.fromHeight}p 取流失败，已回退到 ${notice.toHeight}p`)
-        const current = this.engine.getState()[state.role].descriptor
-        if (current?.kind === 'hls' && current.url.includes('/buffer/')) {
-          this.pendingCodecFallbackRemount.add(state.role)
-        }
+        this.notice('warn', formatYoutubeFallbackNotice(notice))
       }
       this.bufferStates = { ...this.bufferStates, [state.role]: state }
       if (state.state === 'reconnecting' || state.state === 'stalled' || state.state === 'failed') {
@@ -474,37 +497,34 @@ export class Session {
       if (previousState?.state === 'ready' && (state.state === 'reconnecting' || state.state === 'stalled')) {
         this.recordProxyInstability(state.role)
       }
-      const meta = state.stream
-      const busyOrChanging = this.qualityBusy[state.role] || this.changingSources.has(state.role)
       if (busyOrChanging) {
-        if ((state.url && state.url.includes('/buffer/')) || meta) {
+        if ((state.url && state.url.includes('/buffer/')) || meta || isNewFallback
+          || (state.state === 'ready' && this.pendingCodecFallbackRemount.has(state.role))) {
           const prev = this.deferredBufferEvent[state.role]
           const prevGen = prev?.stream?.bufferGeneration
           const nextGen = meta?.bufferGeneration
           if (prevGen === undefined || nextGen === undefined || nextGen >= prevGen) {
             const mergedUrl = state.url && state.url.includes('/buffer/') ? state.url : prev?.url
+            const mergedStream = meta ?? prev?.stream
             this.deferredBufferEvent[state.role] = structuredClone({
               ...state,
               ...(mergedUrl !== undefined ? { url: mergedUrl } : {}),
+              ...(mergedStream !== undefined ? { stream: mergedStream } : {}),
             })
-            // If a strictly newer buffer generation arrived while an in-flight HEVC picture wait
+            // If a strictly newer buffer generation arrived while an in-flight codec/HEVC picture wait
             // is running on an older generation, abort that wait immediately so it cannot time out
             // and trigger a stale fallback switch over the already-live newer generation.
             const mountedGen = this.engine.getState()[state.role].descriptor?.bufferGeneration
             if (nextGen !== undefined && mountedGen !== undefined && nextGen > mountedGen) {
               this.hevcRecoveryAbort[state.role]?.abort()
+              this.youtubeCodecRecoveryAbort[state.role]?.abort()
             }
           }
         }
       } else {
-        const applied = this.applyBufferSyncEvent(state.role, state)
-        if (!applied) {
-          if (state.state === 'ready' && this.pendingCodecFallbackRemount.delete(state.role)) {
-            const descriptor = this.sourceDescriptor(state.role)
-            if (descriptor) void this.reviveLocalBuffer(state.role, descriptor)
-          } else {
-            this.maybeReviveLocalBuffer(state.role)
-          }
+        const outcome = this.applyBufferSyncEvent(state.role, state, isNewFallback)
+        if (outcome === 'none') {
+          this.maybeReviveLocalBuffer(state.role)
         }
       }
       this.notify()
@@ -864,13 +884,84 @@ export class Session {
     void this.reviveLocalBuffer(role, descriptor)
   }
 
-  private async reviveLocalBuffer(role: SourceRole, descriptor: MediaDescriptor): Promise<void> {
-    if (this.revivingBuffer.has(role) || this.disposed) return
-    const previousUrl = this.engine.getState()[role].descriptor?.url
-    if (previousUrl && previousUrl !== descriptor.url) {
-      // Cross-generation URL rotation supersedes any in-flight HEVC picture wait on the old URL.
+  private hasNewerPendingIdentity(role: SourceRole, currentGen?: number, currentUrl?: string): boolean {
+    const pending = this.pendingCodecFallbackRemount.get(role)
+    if (pending) {
+      if (pending.targetGen === null) return true
+      if (currentGen === undefined || pending.targetGen > currentGen) return true
+    }
+    const deferred = this.deferredBufferEvent[role]
+    if (!deferred) return false
+    const deferredGen = deferred.stream?.bufferGeneration
+    if (deferredGen !== undefined && currentGen !== undefined && deferredGen > currentGen) return true
+    if (deferred.url && deferred.url.includes('/buffer/') && currentUrl && deferred.url !== currentUrl) {
+      if (deferredGen === undefined || currentGen === undefined || deferredGen >= currentGen) return true
+    }
+    return false
+  }
+
+  private recordPendingCodecFallbackRemount(
+    role: SourceRole,
+    incomingGen: number | undefined,
+    meta?: BufferStreamMetadata,
+  ): boolean {
+    const existing = this.pendingCodecFallbackRemount.get(role)
+    const nextGen = incomingGen ?? null
+    if (existing && existing.targetGen !== null) {
+      if (nextGen === null || nextGen < existing.targetGen) return false
+      if (nextGen === existing.targetGen) {
+        this.pendingCodecFallbackRemount.set(role, {
+          targetGen: existing.targetGen,
+          meta: meta ? structuredClone(meta) : existing.meta,
+        })
+        this.cancelYoutubeCodecRecovery(role)
+        return true
+      }
+      this.pendingCodecFallbackRemount.set(role, {
+        targetGen: nextGen,
+        ...(meta ? { meta: structuredClone(meta) } : {}),
+      })
+      this.cancelYoutubeCodecRecovery(role)
       this.cancelHevcRecovery(role)
+      return true
+    }
+    this.pendingCodecFallbackRemount.set(role, {
+      targetGen: nextGen,
+      meta: meta ? structuredClone(meta) : existing?.meta,
+    })
+    this.cancelYoutubeCodecRecovery(role)
+    const mountedGen = this.engine.getState()[role].descriptor?.bufferGeneration
+    if (nextGen !== null && mountedGen !== undefined && nextGen > mountedGen) {
+      this.cancelHevcRecovery(role)
+    }
+    return true
+  }
+
+  private async reviveLocalBuffer(
+    role: SourceRole,
+    descriptor: MediaDescriptor,
+    prevIdentity?: Pick<MediaDescriptor, 'url' | 'videoCodec' | 'audioCodec' | 'bufferGeneration'>,
+  ): Promise<void> {
+    if (this.revivingBuffer.has(role) || this.disposed) return
+    const prev = prevIdentity ?? this.engine.getState()[role].descriptor
+    const identityChanged = Boolean(
+      prev && (
+        prev.url !== descriptor.url
+        || prev.videoCodec !== descriptor.videoCodec
+        || prev.audioCodec !== descriptor.audioCodec
+        || (descriptor.bufferGeneration !== undefined && prev.bufferGeneration !== undefined && descriptor.bufferGeneration !== prev.bufferGeneration)
+      ),
+    )
+    if (identityChanged) {
+      // Cross-generation URL/codec rotation supersedes any in-flight picture wait on the old stream.
+      this.cancelHevcRecovery(role)
+      this.cancelYoutubeCodecRecovery(role)
       ++this.qualityOp[role]
+    }
+    const pending = this.pendingCodecFallbackRemount.get(role)
+    if (pending && (pending.targetGen === null
+      || (descriptor.bufferGeneration !== undefined && descriptor.bufferGeneration >= pending.targetGen))) {
+      this.pendingCodecFallbackRemount.delete(role)
     }
     const generation = this.sourceGeneration[role]
     const intent = this.playbackIntentRevision
@@ -900,51 +991,123 @@ export class Session {
       this.notify()
     } finally {
       this.revivingBuffer.delete(role)
-      this.flushDeferredBufferEvent(role)
+      const flushedOutcome = this.flushDeferredBufferEvent(role)
+      const flushedRemount = flushedOutcome === 'revived'
+      if (!flushedRemount
+        && !this.disposed
+        && generation === this.sourceGeneration[role]
+        && !this.qualityBusy[role]
+        && !this.changingSources.has(role)
+        && !this.hasNewerPendingIdentity(role, descriptor.bufferGeneration, descriptor.url)) {
+        const mounted = this.engine.getState()[role].descriptor
+        if (mounted
+          && mounted.platform === 'youtube'
+          && mounted.url.includes('/buffer/')
+          && isYoutubeLowBitrateCodec(mounted.videoCodec)
+          && mounted.url === descriptor.url
+          && mounted.bufferGeneration === descriptor.bufferGeneration) {
+          const immediateFailure = this.engine.getState()[role].status === 'error'
+          void this.verifyYoutubeCodec(role, generation, this.qualityOp[role], mounted, { immediateFailure })
+        } else if (mounted && (!isYoutubeLowBitrateCodec(mounted.videoCodec) || mounted.platform !== 'youtube')) {
+          this.youtubeCodecRecovery[role] = null
+        }
+      }
     }
   }
 
-  private applyBufferSyncEvent(role: SourceRole, state: BufferState): boolean {
+  private applyBufferSyncEvent(
+    role: SourceRole,
+    state: BufferState,
+    isNewFallback = false,
+  ): 'deferred' | 'stale' | 'revived' | 'patched' | 'pending' | 'none' {
     if (this.revivingBuffer.has(role)) {
-      if ((state.url && state.url.includes('/buffer/')) || state.stream) {
+      if ((state.url && state.url.includes('/buffer/')) || state.stream || isNewFallback
+        || (state.state === 'ready' && this.pendingCodecFallbackRemount.has(role))) {
         const prev = this.deferredBufferEvent[role]
         const prevGen = prev?.stream?.bufferGeneration
         const nextGen = state.stream?.bufferGeneration
-        if (prevGen === undefined || nextGen === undefined || nextGen >= prevGen) {
-          this.deferredBufferEvent[role] = structuredClone(state)
+        if (prevGen !== undefined && nextGen !== undefined && nextGen < prevGen) {
+          return 'stale'
+        }
+        const mergedUrl = state.url && state.url.includes('/buffer/') ? state.url : prev?.url
+        const mergedStream = state.stream ?? prev?.stream
+        this.deferredBufferEvent[role] = structuredClone({
+          ...state,
+          ...(mergedUrl !== undefined ? { url: mergedUrl } : {}),
+          ...(mergedStream !== undefined ? { stream: mergedStream } : {}),
+        })
+        const mountedGen = this.engine.getState()[role].descriptor?.bufferGeneration
+        if (nextGen !== undefined && mountedGen !== undefined && nextGen > mountedGen) {
+          this.hevcRecoveryAbort[role]?.abort()
+          this.youtubeCodecRecoveryAbort[role]?.abort()
         }
       }
-      return true
+      return 'deferred'
     }
     const currentDesc = this.engine.getState()[role].descriptor
-    if (!currentDesc || !currentDesc.url.includes('/buffer/')) return false
+    if (!currentDesc || !currentDesc.url.includes('/buffer/')) return 'none'
     const meta = state.stream
-    // Never regress to an older buffer generation than the currently mounted descriptor.
-    if (meta?.bufferGeneration !== undefined && currentDesc.bufferGeneration !== undefined
-      && meta.bufferGeneration < currentDesc.bufferGeneration) {
-      return false
-    }
+    const incomingGen = meta?.bufferGeneration
+    const pending = this.pendingCodecFallbackRemount.get(role)
+    const effectiveMinGen = maxDefined(currentDesc.bufferGeneration, pending?.targetGen ?? undefined)
     const rotatedBufferUrl = Boolean(state.url && state.url.includes('/buffer/') && currentDesc.url !== state.url)
+    // Reject stale generations below the mounted descriptor or pending remount target, as well as
+    // unknown generations on non-rotated same-URL events while a known pending target exists.
+    if (incomingGen !== undefined && effectiveMinGen !== undefined && incomingGen < effectiveMinGen) {
+      return 'stale'
+    }
+    if (!rotatedBufferUrl && incomingGen === undefined && pending && pending.targetGen !== null) {
+      return 'stale'
+    }
+    const prevIdentity = {
+      url: currentDesc.url,
+      videoCodec: currentDesc.videoCodec,
+      audioCodec: currentDesc.audioCodec,
+      bufferGeneration: currentDesc.bufferGeneration,
+    }
     if (rotatedBufferUrl && state.url) {
-      const nextDesc: MediaDescriptor = {
-        ...currentDesc,
-        url: state.url,
-        ...(meta ? {
-          sourceQuality: meta.quality,
-          videoCodec: meta.videoCodec,
-          audioCodec: meta.audioCodec,
-          ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
-          ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
-          ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
-        } : {}),
+      const effectiveMeta = meta ?? pending?.meta
+      const nextDesc = mergeBufferStreamMeta({ ...currentDesc, url: state.url }, effectiveMeta)
+      void this.reviveLocalBuffer(role, nextDesc, prevIdentity)
+      return 'revived'
+    }
+    const codecChanged = Boolean(meta && (
+      meta.videoCodec !== currentDesc.videoCodec
+      || meta.audioCodec !== currentDesc.audioCodec
+    ))
+    if (codecChanged || (isNewFallback && currentDesc.kind === 'hls')) {
+      if (!this.recordPendingCodecFallbackRemount(role, incomingGen, meta)) {
+        return 'stale'
       }
-      void this.reviveLocalBuffer(role, nextDesc)
-      return true
+      const updatedPending = this.pendingCodecFallbackRemount.get(role)
+      const canRemountNow = state.state === 'ready'
+        && updatedPending !== undefined
+        && (updatedPending.targetGen === null || (incomingGen !== undefined && incomingGen >= updatedPending.targetGen))
+      if (canRemountNow) {
+        const baseDesc = this.sourceDescriptor(role) ?? currentDesc
+        const nextDesc = mergeBufferStreamMeta(baseDesc, meta ?? updatedPending.meta)
+        void this.reviveLocalBuffer(role, nextDesc, prevIdentity)
+        return 'revived'
+      }
+      return 'pending'
+    }
+    if (pending) {
+      if (state.state === 'ready') {
+        const targetSatisfied = pending.targetGen === null
+          || (incomingGen !== undefined && incomingGen >= pending.targetGen)
+        if (!targetSatisfied) return 'stale'
+        const baseDesc = this.sourceDescriptor(role) ?? currentDesc
+        const nextDesc = mergeBufferStreamMeta(baseDesc, meta ?? pending.meta)
+        void this.reviveLocalBuffer(role, nextDesc, prevIdentity)
+        return 'revived'
+      }
+      if (incomingGen !== undefined && (pending.targetGen === null || incomingGen >= pending.targetGen)) {
+        this.recordPendingCodecFallbackRemount(role, incomingGen, meta)
+      }
+      return 'pending'
     }
     const metadataChanged = Boolean(meta && (
       meta.quality !== currentDesc.sourceQuality
-      || meta.videoCodec !== currentDesc.videoCodec
-      || meta.audioCodec !== currentDesc.audioCodec
       || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== currentDesc.bufferGeneration)
       || (meta.qualities !== undefined && JSON.stringify(meta.qualities) !== JSON.stringify(currentDesc.sourceQualities))
       || (meta.notes !== undefined && JSON.stringify(meta.notes) !== JSON.stringify(currentDesc.sourceNotes ?? []))
@@ -958,19 +1121,19 @@ export class Session {
         ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
         ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
       })
-      return true
+      return 'patched'
     }
-    return false
+    return 'none'
   }
 
-  private flushDeferredBufferEvent(role: SourceRole): void {
+  private flushDeferredBufferEvent(role: SourceRole): 'deferred' | 'stale' | 'revived' | 'patched' | 'pending' | 'none' {
     // Check busy/changing guards BEFORE popping so endSourceChange() while qualityBusy is still
     // true never wipes a newly arrived rotation event before releaseQualityBusy() can flush it.
-    if (this.disposed || this.qualityBusy[role] || this.changingSources.has(role) || this.revivingBuffer.has(role)) return
+    if (this.disposed || this.qualityBusy[role] || this.changingSources.has(role) || this.revivingBuffer.has(role)) return 'none'
     const deferred = this.deferredBufferEvent[role]
-    if (!deferred) return
+    if (!deferred) return 'none'
     this.deferredBufferEvent[role] = null
-    this.applyBufferSyncEvent(role, deferred)
+    return this.applyBufferSyncEvent(role, deferred, deferred.notice?.code === 'youtube-adaptive-fallback')
   }
 
   private acquireQualityBusy(role: SourceRole, opId: number): boolean {
@@ -994,8 +1157,11 @@ export class Session {
 
   private resetQualityState(role: SourceRole): void {
     this.cancelHevcRecovery(role)
+    this.cancelYoutubeCodecRecovery(role)
+    this.youtubeCodecRecovery[role] = null
     ++this.qualityOp[role]
     this.deferredBufferEvent[role] = null
+    this.pendingCodecFallbackRemount.delete(role)
     this.releaseQualityBusy(role, undefined, false)
   }
 
@@ -1281,6 +1447,11 @@ export class Session {
     this.hevcRecoveryAbort[role] = null
   }
 
+  private cancelYoutubeCodecRecovery(role: SourceRole): void {
+    this.youtubeCodecRecoveryAbort[role]?.abort()
+    this.youtubeCodecRecoveryAbort[role] = null
+  }
+
   beginSourceChange(role: SourceRole): number {
     this.cancelLiveCatchup()
     this.invalidateAutomaticWork(role)
@@ -1301,11 +1472,14 @@ export class Session {
   async loadSource(
     role: SourceRole,
     descriptor: MediaDescriptor,
-    options?: { skipHevcRecovery?: boolean; preserveQualityOp?: boolean },
+    options?: { skipHevcRecovery?: boolean; skipYoutubeCodecRecovery?: boolean; preserveQualityOp?: boolean },
   ): Promise<void> {
     this.cancelLiveCatchup()
     this.invalidateOffsetRequests()
-    this.invalidateAutomaticWork(role)
+    this.invalidateAutomaticWork(
+      role,
+      options?.preserveQualityOp && descriptor.url.includes('/buffer/') ? descriptor.bufferGeneration : undefined,
+    )
     const existingDeferred = this.deferredBufferEvent[role]
     const deferredGen = existingDeferred?.stream?.bufferGeneration
     const incomingGen = descriptor.bufferGeneration
@@ -1331,6 +1505,7 @@ export class Session {
     const generation = ++this.sourceGeneration[role]
     this.changingSources.add(role)
     this.disconnectAutoDanmakuForChange(role)
+    let pendingYoutubeVerify: { opId: number; immediateFailure: boolean } | null = null
     try {
       const usesBuffer = descriptor.url.includes('/buffer/')
       if (!usesBuffer) {
@@ -1342,8 +1517,17 @@ export class Session {
       await this.engine.load(role, descriptor)
       if (generation !== this.sourceGeneration[role] || this.disposed) return
       const state = this.engine.getState()[role]
+      const canVerifyYoutubeCodec = !options?.skipYoutubeCodecRecovery
+        && !this.qualityBusy[role]
+        && descriptor.platform === 'youtube'
+        && descriptor.url.includes('/buffer/')
+        && isYoutubeLowBitrateCodec(descriptor.videoCodec)
       if (state.status === 'error') {
-        this.notice('error', `${roleName(role)}载入失败：${state.error?.message ?? '未知错误'}`, state.error)
+        if (canVerifyYoutubeCodec) {
+          pendingYoutubeVerify = { opId: this.qualityOp[role], immediateFailure: true }
+        } else {
+          this.notice('error', `${roleName(role)}载入失败：${state.error?.message ?? '未知错误'}`, state.error)
+        }
         return
       }
       // A new source starts at its own position, so whatever rewind the old one carried is
@@ -1361,12 +1545,201 @@ export class Session {
         && (descriptor.sourceQualities?.length ?? 0) > 1
       if (verifyInitialHevc) {
         void this.verifyInitialHevc(role, generation, this.qualityOp[role], descriptor)
+      } else if (canVerifyYoutubeCodec) {
+        pendingYoutubeVerify = { opId: this.qualityOp[role], immediateFailure: false }
       } else {
         this.watchPicture(role, generation)
       }
       this.applyAudioSettings()
       this.notify()
-    } finally { this.endSourceChange(role, generation) }
+    } finally {
+      this.endSourceChange(role, generation)
+      if (pendingYoutubeVerify
+        && !this.disposed
+        && generation === this.sourceGeneration[role]
+        && this.qualityOp[role] === pendingYoutubeVerify.opId
+        && !this.qualityBusy[role]
+        && !this.revivingBuffer.has(role)
+        && !this.changingSources.has(role)
+        && !this.hasNewerPendingIdentity(role, descriptor.bufferGeneration, descriptor.url)) {
+        const mounted = this.engine.getState()[role].descriptor
+        if (mounted
+          && mounted.platform === 'youtube'
+          && mounted.url.includes('/buffer/')
+          && isYoutubeLowBitrateCodec(mounted.videoCodec)
+          && mounted.url === descriptor.url
+          && mounted.bufferGeneration === descriptor.bufferGeneration) {
+          void this.verifyYoutubeCodec(role, generation, pendingYoutubeVerify.opId, mounted, {
+            immediateFailure: pendingYoutubeVerify.immediateFailure,
+          })
+        }
+      }
+    }
+  }
+
+  private async waitForYoutubePictureOrError(role: SourceRole, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted || this.engine.getState()[role].status === 'error') return false
+    const video = this.engine.element(role)
+    return new Promise<boolean>(resolve => {
+      let settled = false
+      const finish = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        offEngine()
+        resolve(ok)
+      }
+      const offEngine = this.engine.subscribe(() => {
+        if (this.engine.getState()[role].status === 'error') finish(false)
+      })
+      void waitForYoutubeCodecPicture(video, signal).then(finish)
+    })
+  }
+
+  private async verifyYoutubeCodec(
+    role: SourceRole,
+    initialGeneration: number,
+    opId: number,
+    initialDescriptor: MediaDescriptor,
+    options: { immediateFailure?: boolean } = {},
+  ): Promise<void> {
+    const existingRecovery = this.youtubeCodecRecovery[role]
+    const recovery = existingRecovery && existingRecovery.sourceInput === initialDescriptor.input
+      ? existingRecovery
+      : {
+          excluded: new Set<YouTubeLowBitrateCodec>(),
+          attempts: 0,
+          sourceInput: initialDescriptor.input,
+        }
+    this.youtubeCodecRecovery[role] = recovery
+    const { excluded } = recovery
+    const clearRecovery = () => {
+      if (this.youtubeCodecRecovery[role] === recovery) this.youtubeCodecRecovery[role] = null
+    }
+    let activeGen = initialGeneration
+    let activeDesc = initialDescriptor
+    let iteration = 0
+    const stillOwnsRole = () => !this.disposed
+      && this.qualityOp[role] === opId
+      && this.sourceGeneration[role] === activeGen
+      && this.engine.getState()[role].descriptor !== null
+    const stillCurrent = () => stillOwnsRole()
+      && !this.hasNewerPendingIdentity(role, activeDesc.bufferGeneration, activeDesc.url)
+
+    for (;;) {
+      if (!stillCurrent()) return
+      if (activeDesc.platform !== 'youtube'
+        || !activeDesc.url.includes('/buffer/')
+        || !isYoutubeLowBitrateCodec(activeDesc.videoCodec)) {
+        clearRecovery()
+        return
+      }
+      const currentCodec = activeDesc.videoCodec
+      const skipWait = (iteration === 0 && Boolean(options.immediateFailure))
+        || this.engine.getState()[role].status === 'error'
+      iteration++
+      let picture = false
+      if (!skipWait) {
+        const controller = new AbortController()
+        this.youtubeCodecRecoveryAbort[role] = controller
+        picture = await this.waitForYoutubePictureOrError(role, controller.signal)
+        if (this.youtubeCodecRecoveryAbort[role] === controller) this.youtubeCodecRecoveryAbort[role] = null
+        if (!stillCurrent()) return
+      }
+      if (picture) {
+        if (recovery.firstFailedCodec) {
+          const failedName = recovery.firstFailedCodec === 'av1' ? 'AV1' : 'VP9'
+          const actualName = currentCodec === 'vp9' ? 'VP9' : '兼容 H.264'
+          this.notice('warn', `YouTube ${failedName} 解码异常，已自动回退到 ${actualName}`)
+        }
+        clearRecovery()
+        return
+      }
+
+      excluded.add(currentCodec)
+      recovery.firstFailedCodec ??= currentCodec
+      if (recovery.attempts >= MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS) {
+        clearRecovery()
+        this.notice('warn', 'YouTube 省流编码未正常出画，请尝试在设置中关闭省流编码或重新载入')
+        return
+      }
+
+      if (!this.acquireQualityBusy(role, opId)) return
+      let mounted = false
+      try {
+        while (recovery.attempts < MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS) {
+          if (!stillCurrent()) return
+          recovery.attempts++
+          const target = youtubeFallbackQualityTarget(activeDesc, this.settingsValue)
+          const resolved = await apiClient.resolve(
+            activeDesc.input,
+            'youtube',
+            role,
+            target.quality,
+            target.preferAdaptive,
+            undefined,
+            [...excluded],
+          )
+          if (!stillOwnsRole()) return
+          if (!resolved.ok || !resolved.value.ok) {
+            if (!stillCurrent()) return
+            break
+          }
+          const nextStream = resolved.value.stream
+          // Distinguish THIS resolve's own ready/buffering event from a genuinely newer external operation:
+          // yield only if deferred/pending state is strictly newer than the returned stream itself.
+          if (this.hasNewerPendingIdentity(role, nextStream.bufferGeneration, nextStream.url)) return
+          if (isYoutubeLowBitrateCodec(nextStream.videoCodec)
+            && excluded.has(nextStream.videoCodec)
+            && nextStream.url === activeDesc.url
+            && nextStream.bufferGeneration === activeDesc.bufferGeneration) {
+            break
+          }
+          const wasPlaying = !this.engine.element(role).paused || this.playingValue
+          const replacement: MediaDescriptor = {
+            ...activeDesc,
+            url: nextStream.url,
+            kind: nextStream.kind,
+            label: nextStream.label,
+            sourceQualities: nextStream.qualities,
+            sourceQuality: nextStream.quality,
+            videoCodec: nextStream.videoCodec,
+            audioCodec: nextStream.audioCodec,
+            bufferGeneration: nextStream.bufferGeneration,
+            sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
+            danmakuRoom: nextStream.danmakuRoom ?? activeDesc.danmakuRoom,
+            sourceChannel: nextStream.channel ?? activeDesc.sourceChannel,
+          }
+          await this.loadSource(role, replacement, {
+            skipHevcRecovery: true,
+            skipYoutubeCodecRecovery: true,
+            preserveQualityOp: true,
+          })
+          activeDesc = replacement
+          activeGen = this.sourceGeneration[role]
+          if (!stillCurrent()) return
+          if (wasPlaying && this.engine.getState()[role].status !== 'error') {
+            void this.engine.element(role).play().catch(() => {})
+          }
+          mounted = true
+          if (!isYoutubeLowBitrateCodec(nextStream.videoCodec)) {
+            const failedName = recovery.firstFailedCodec === 'av1' ? 'AV1' : 'VP9'
+            clearRecovery()
+            this.notice('warn', `YouTube ${failedName} 解码异常，已自动回退到兼容 H.264`)
+            return
+          }
+          break
+        }
+      } finally {
+        this.releaseQualityBusy(role, opId, true)
+      }
+      if (!mounted) {
+        if (stillCurrent()) {
+          clearRecovery()
+          this.notice('warn', 'YouTube 省流编码未正常出画，请尝试在设置中关闭省流编码或重新载入')
+        }
+        return
+      }
+    }
   }
 
   private async verifyInitialHevc(
@@ -1519,8 +1892,10 @@ export class Session {
     const descriptor = this.sourceDescriptor(role)
     const requested = descriptor?.sourceQualities?.find(option => option.id === quality)
     if (this.qualityBusy[role] || !descriptor || !requested || descriptor.sourceQuality === quality) return
-    // Cancel any in-flight initial HEVC check before taking ownership of this role's switch.
+    // Cancel any in-flight initial HEVC / YouTube codec check before taking ownership of this role's switch.
     this.cancelHevcRecovery(role)
+    this.cancelYoutubeCodecRecovery(role)
+    this.youtubeCodecRecovery[role] = null
     const opId = ++this.qualityOp[role]
     // Defer invalidating autoSync/playback until the switch actually produces a new buffer generation.
     const initialGeneration = this.sourceGeneration[role]
@@ -1570,7 +1945,7 @@ export class Session {
         return
       }
       // A new buffer generation is replacing this role: invalidate prior timing evidence now.
-      this.invalidateAutomaticWork(role)
+      this.invalidateAutomaticWork(role, stream.bufferGeneration)
       const attach = async (source: typeof stream) => {
         const replacement: MediaDescriptor = {
           ...descriptor,
@@ -1586,7 +1961,11 @@ export class Session {
           danmakuRoom: source.danmakuRoom ?? descriptor.danmakuRoom,
           sourceChannel: source.channel ?? descriptor.sourceChannel,
         }
-        await this.loadSource(role, replacement, { skipHevcRecovery: true, preserveQualityOp: true })
+        await this.loadSource(role, replacement, {
+          skipHevcRecovery: true,
+          skipYoutubeCodecRecovery: true,
+          preserveQualityOp: true,
+        })
         return replacement
       }
       let activeStream = stream
@@ -1599,11 +1978,8 @@ export class Session {
       if (!current()) return
       let fallbackNotice = fallbackNoticeFor(activeStream)
 
-      const hasNewerDeferred = (gen?: number): boolean => {
-        const pendingDeferred = this.deferredBufferEvent[role]
-        const deferredGen = pendingDeferred?.stream?.bufferGeneration
-        return Boolean(deferredGen !== undefined && gen !== undefined && deferredGen > gen)
-      }
+      const hasNewerDeferred = (gen?: number, url?: string): boolean =>
+        this.hasNewerPendingIdentity(role, gen, url)
       // Verify decoded video frame for any actual HEVC rendition on Huya/Bilibili (including
       // downgraded HEVC tiers and third-tier HEVC rollbacks) with a strict switch-attempt bound.
       // Always verify the last mounted HEVC candidate even after switch budget reaches 0.
@@ -1677,7 +2053,69 @@ export class Session {
             : `${platformLabel} ${firstFailedLabel} 未正常出画，已自动切换为 ${qualityDisplayLabel(activeStream.qualities, activeStream.quality)}`
         }
       }
-      if (hasNewerDeferred(activeStream.bufferGeneration)) {
+      if (activeStream.platform === 'youtube' && activeStream.url.includes('/buffer/')) {
+        const excludedYoutube = new Set<YouTubeLowBitrateCodec>()
+        let firstFailedCodec: YouTubeLowBitrateCodec | undefined
+        let ytAttempts = 0
+        for (;;) {
+          if (hasNewerDeferred(activeStream.bufferGeneration, activeStream.url)) break
+          if (!isYoutubeLowBitrateCodec(activeStream.videoCodec)) break
+          const currentCodec = activeStream.videoCodec
+          const video = this.engine.element(role)
+          if (wasPlaying && this.engine.getState()[role].status !== 'error') void video.play().catch(() => {})
+          let picture = false
+          if (this.engine.getState()[role].status !== 'error') {
+            const controller = new AbortController()
+            this.youtubeCodecRecoveryAbort[role] = controller
+            picture = await this.waitForYoutubePictureOrError(role, controller.signal)
+            if (this.youtubeCodecRecoveryAbort[role] === controller) this.youtubeCodecRecoveryAbort[role] = null
+            if (!current()) return
+          }
+          if (picture) break
+          if (hasNewerDeferred(activeStream.bufferGeneration, activeStream.url)) break
+          excludedYoutube.add(currentCodec)
+          firstFailedCodec ??= currentCodec
+          if (ytAttempts >= MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS) {
+            this.notice('warn', 'YouTube 省流编码未正常出画，请尝试在设置中关闭省流编码或重新载入')
+            return
+          }
+          ytAttempts++
+          const currentDesc = this.engine.getState()[role].descriptor ?? descriptor
+          const target = youtubeFallbackQualityTarget(currentDesc, this.settingsValue)
+          const recovered = await apiClient.resolve(
+            descriptor.input,
+            'youtube',
+            role,
+            target.quality,
+            target.preferAdaptive,
+            undefined,
+            [...excludedYoutube],
+          )
+          if (!current()) return
+          if (!recovered.ok || !recovered.value.ok) {
+            this.notice('warn', 'YouTube 省流编码未正常出画，请尝试在设置中关闭省流编码或重新载入')
+            return
+          }
+          const nextStream = recovered.value.stream
+          if (hasNewerDeferred(nextStream.bufferGeneration, nextStream.url)) break
+          if (isYoutubeLowBitrateCodec(nextStream.videoCodec)
+            && excludedYoutube.has(nextStream.videoCodec)
+            && nextStream.url === activeStream.url
+            && nextStream.bufferGeneration === activeStream.bufferGeneration) {
+            this.notice('warn', 'YouTube 省流编码未正常出画，请尝试在设置中关闭省流编码或重新载入')
+            return
+          }
+          activeStream = nextStream
+          await attach(activeStream)
+          loadedGeneration = this.sourceGeneration[role]
+          if (!current()) return
+          const failedName = firstFailedCodec === 'av1' ? 'AV1' : 'VP9'
+          fallbackNotice = activeStream.videoCodec === 'vp9'
+            ? `YouTube ${failedName} 解码异常，已自动回退到 VP9`
+            : `YouTube ${failedName} 解码异常，已自动回退到兼容 H.264`
+        }
+      }
+      if (hasNewerDeferred(activeStream.bufferGeneration, activeStream.url)) {
         releaseBusy()
         return
       }
@@ -3304,7 +3742,7 @@ export class Session {
     this.autoSync.configure({ seekThresholdSeconds: threshold })
   }
 
-  private invalidateAutomaticWork(role: SourceRole): void {
+  private invalidateAutomaticWork(role: SourceRole, preserveNewerThanGen?: number): void {
     this.cancelPeerSyncWait(false)
     this.emitManualIntervention('source-change')
     const peerRef = this.peerSyncActive ? this.peerReferenceRole() : null
@@ -3314,7 +3752,12 @@ export class Session {
       this.frameSampler?.dispose()
       this.frameSampler = null
     }
-    this.pendingCodecFallbackRemount.delete(role)
+    const pendingRemount = this.pendingCodecFallbackRemount.get(role)
+    if (pendingRemount && (preserveNewerThanGen === undefined
+      || pendingRemount.targetGen === null
+      || pendingRemount.targetGen <= preserveNewerThanGen)) {
+      this.pendingCodecFallbackRemount.delete(role)
+    }
     this.proxyInstabilityAt[role] = []
     if (this.huyaFallbackPromptValue?.role === role) this.huyaFallbackPromptValue = null
     this.playbackRecovery = null
@@ -3874,6 +4317,56 @@ export class Session {
 
 export function roleName(role: SourceRole): string {
   return role === 'official' ? '画面' : '解说'
+}
+
+function maxDefined(a?: number, b?: number): number | undefined {
+  if (a === undefined) return b
+  if (b === undefined) return a
+  return Math.max(a, b)
+}
+
+function mergeBufferStreamMeta(base: MediaDescriptor, meta?: BufferStreamMetadata): MediaDescriptor {
+  if (!meta) return base
+  return {
+    ...base,
+    sourceQuality: meta.quality,
+    videoCodec: meta.videoCodec,
+    audioCodec: meta.audioCodec,
+    ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
+    ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+    ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
+  }
+}
+
+function formatYoutubeFallbackNotice(notice: NonNullable<BufferState['notice']>): string {
+  if (notice.fromHeight === notice.toHeight) {
+    if (notice.toCodec === 'h264') return `${notice.fromHeight}p 省流编码取流失败，已回退到兼容 H.264 直播流`
+    if (notice.toCodec === 'vp9') return `${notice.fromHeight}p 省流编码取流失败，已回退到兼容 VP9 直播流`
+    return `${notice.fromHeight}p 省流编码取流失败，已回退到同画质兼容直播流`
+  }
+  return `${notice.fromHeight}p 取流失败，已回退到 ${notice.toHeight}p`
+}
+
+function youtubeFallbackQualityTarget(
+  descriptor: MediaDescriptor,
+  settings: AppSettings,
+): { quality?: string; preferAdaptive?: boolean } {
+  const matched = descriptor.sourceQualities?.find(option => option.id === descriptor.sourceQuality)
+  if (matched?.height && matched.height > 0) {
+    const fps = matched.fps && matched.fps > 0 ? String(matched.fps) : ''
+    return {
+      quality: `${matched.height}p${fps}`,
+      ...(matched.adaptive || matched.height > 1080 ? { preferAdaptive: true } : {}),
+    }
+  }
+  if (descriptor.sourceQuality && /^\d{2,4}p(?:\d{1,3}(?:\.\d+)?)?$/i.test(descriptor.sourceQuality)) {
+    return { quality: descriptor.sourceQuality }
+  }
+  const configured = youtubeResolveQuality(settings)
+  return {
+    ...(configured.quality ? { quality: configured.quality } : {}),
+    ...(configured.preferAdaptive ? { preferAdaptive: true } : {}),
+  }
 }
 
 function currentBufferedEnd(video: HTMLVideoElement): number | null {

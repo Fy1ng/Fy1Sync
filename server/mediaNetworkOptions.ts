@@ -23,6 +23,8 @@ export interface MediaNetworkOptions {
   maxExtraStreams?: number
   youtubeProxyUrl?: string
   twitchProxyUrl?: string
+  twitchDirectSegments?: boolean
+  youtubePreferLowBitrate?: boolean
 }
 
 export const DEFAULT_MEDIA_NETWORK: Readonly<MediaNetworkOptions> = Object.freeze({
@@ -34,6 +36,8 @@ export const DEFAULT_MEDIA_NETWORK: Readonly<MediaNetworkOptions> = Object.freez
 
 export const OPTIONAL_MEDIA_PROXY_KEYS = ['youtubeProxyUrl', 'twitchProxyUrl'] as const
 export type OptionalMediaProxyKey = (typeof OPTIONAL_MEDIA_PROXY_KEYS)[number]
+export const OPTIONAL_MEDIA_BOOLEAN_KEYS = ['twitchDirectSegments', 'youtubePreferLowBitrate'] as const
+export type OptionalMediaBooleanKey = (typeof OPTIONAL_MEDIA_BOOLEAN_KEYS)[number]
 export const PROXY_URL_KEYS = ['proxyUrl', 'youtubeProxyUrl', 'twitchProxyUrl'] as const
 export type ProxyUrlKey = (typeof PROXY_URL_KEYS)[number]
 
@@ -42,6 +46,14 @@ export const MASKED_PROXY_PREFIX = '[已保存凭据] '
 
 export function isOptionalMediaProxyKey(key: string): key is OptionalMediaProxyKey {
   return key === 'youtubeProxyUrl' || key === 'twitchProxyUrl'
+}
+
+export function isOptionalMediaBooleanKey(key: string): key is OptionalMediaBooleanKey {
+  return key === 'twitchDirectSegments' || key === 'youtubePreferLowBitrate'
+}
+
+export function isOptionalMediaOptionKey(key: string): key is OptionalMediaProxyKey | OptionalMediaBooleanKey {
+  return isOptionalMediaProxyKey(key) || isOptionalMediaBooleanKey(key)
 }
 
 export function proxyUrlHasCredentials(raw: string): boolean {
@@ -82,7 +94,10 @@ export function validMediaProxyUrl(raw: string): boolean {
 export function normalizeMediaNetwork(media: MediaNetworkOptions): MediaNetworkOptions {
   const normalized: MediaNetworkOptions = { ...media }
   for (const key of OPTIONAL_MEDIA_PROXY_KEYS) {
-    if (!normalized[key]) delete normalized[key]
+    if (normalized[key] === '' || normalized[key] === undefined) delete normalized[key]
+  }
+  for (const key of OPTIONAL_MEDIA_BOOLEAN_KEYS) {
+    if (normalized[key] === false || normalized[key] === undefined) delete normalized[key]
   }
   return normalized
 }
@@ -90,7 +105,7 @@ export function normalizeMediaNetwork(media: MediaNetworkOptions): MediaNetworkO
 export function validMediaNetwork(value: unknown, options: { allowMaskedProxy?: boolean } = {}): value is MediaNetworkOptions {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const item = value as Record<string, unknown>
-  if (Object.keys(item).some(key => !Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaProxyKey(key))
+  if (Object.keys(item).some(key => !Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaOptionKey(key))
     || !Object.keys(DEFAULT_MEDIA_NETWORK).filter(key => !['sourceRules', 'maxExtraStreams'].includes(key)).every(key => Object.hasOwn(item, key))) return false
   if (typeof item.routing !== 'string' || !['platform', 'system', 'direct', 'custom'].includes(item.routing)
     || typeof item.proxyUrl !== 'string') return false
@@ -98,6 +113,9 @@ export function validMediaNetwork(value: unknown, options: { allowMaskedProxy?: 
   for (const key of OPTIONAL_MEDIA_PROXY_KEYS) {
     const proxy = item[key]
     if (Object.hasOwn(item, key) && (typeof proxy !== 'string' || (proxy !== '' && !validProxy(proxy)))) return false
+  }
+  for (const key of OPTIONAL_MEDIA_BOOLEAN_KEYS) {
+    if (Object.hasOwn(item, key) && typeof item[key] !== 'boolean') return false
   }
   for (const key of ['fallbackDirect', 'verifyTls', 'verifyProxyTls', 'allowPrivate']) if (typeof item[key] !== 'boolean') return false
   for (const key of ['maxRedirects', 'requestTimeoutMs', 'startupTimeoutMs', 'stallTimeoutMs', 'reconnectAttempts']) {

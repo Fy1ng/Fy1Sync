@@ -349,4 +349,319 @@ describe('adaptive buffer notices', () => {
     receive({ role: 'official', state: 'reconnecting', seconds: 0 })
     expect(session!.flush().buffers.official).toBeNull()
   })
+
+  it('formats same-height YouTube codec fallback notices accurately by toCodec while keeping cross-height wording intact', () => {
+    const receive = subscribe()
+    receive({
+      role: 'official', state: 'ready', seconds: 10,
+      notice: { code: 'youtube-adaptive-fallback', fromHeight: 1080, toHeight: 1080, toCodec: 'h264' },
+    })
+    expect(session!.flush().notices[0]?.text).toBe('1080p 省流编码取流失败，已回退到兼容 H.264 直播流')
+
+    receive({
+      role: 'official', state: 'ready', seconds: 12,
+      notice: { code: 'youtube-adaptive-fallback', fromHeight: 1080, toHeight: 1080, toCodec: 'vp9' },
+    })
+    expect(session!.flush().notices[0]?.text).toBe('1080p 省流编码取流失败，已回退到兼容 VP9 直播流')
+
+    receive({
+      role: 'official', state: 'ready', seconds: 14,
+      notice: { code: 'youtube-adaptive-fallback', fromHeight: 1080, toHeight: 1080 },
+    })
+    expect(session!.flush().notices[0]?.text).toBe('1080p 省流编码取流失败，已回退到同画质兼容直播流')
+
+    receive({
+      role: 'official', state: 'ready', seconds: 16,
+      notice: { code: 'youtube-adaptive-fallback', fromHeight: 1440, toHeight: 1080, toCodec: 'h264' },
+    })
+    expect(session!.flush().notices[0]?.text).toBe('1440p 取流失败，已回退到 1080p')
+  })
+
+  it('rejects out-of-order stale generation ready(2, VP9) after buffering(3, H.264) and remounts gen 3 once on ready(3)', async () => {
+    const receive = subscribe()
+    const url = 'app://app/buffer/session/official/genA/index.m3u8'
+    await session!.loadSource('official', {
+      kind: 'hls', url,
+      input: 'https://www.youtube.com/watch?v=abcdefghijk', label: 'YouTube 直播', platform: 'youtube',
+      viaProxy: false, loop: false, sourceQuality: '399', videoCodec: 'av1', bufferGeneration: 1,
+      sourceQualities: [
+        { id: '399', label: '1080p60', height: 1080, fps: 60, adaptive: true, videoCodec: 'av1' },
+        { id: '301', label: '1080p60', height: 1080, fps: 60 },
+      ],
+    }, { skipYoutubeCodecRecovery: true })
+    const loadSpy = vi.spyOn(session!.engine, 'load')
+    const patchSpy = vi.spyOn(session!.engine, 'patchDescriptor')
+
+    // buffering(3, H.264) arrives first: records pending remount target gen=3 without patching descriptor or remounting yet.
+    receive({
+      role: 'official', state: 'buffering', seconds: 12, url,
+      notice: { code: 'youtube-adaptive-fallback', fromHeight: 1080, toHeight: 1080, toCodec: 'h264' },
+      stream: { quality: '301', videoCodec: undefined, bufferGeneration: 3 },
+    })
+    expect(loadSpy).not.toHaveBeenCalled()
+    expect(patchSpy).not.toHaveBeenCalled()
+    expect(session!.engine.getState().official.descriptor).toMatchObject({ videoCodec: 'av1', bufferGeneration: 1 })
+
+    // Out-of-order stale ready(2, VP9) arrives: MUST be rejected completely (no remount, no patch, no stale notice).
+    receive({
+      role: 'official', state: 'ready', seconds: 12, url,
+      notice: { code: 'youtube-adaptive-fallback', fromHeight: 1080, toHeight: 1080, toCodec: 'vp9' },
+      stream: { quality: '616', videoCodec: 'vp9', bufferGeneration: 2 },
+    })
+    await Promise.resolve()
+    expect(loadSpy).not.toHaveBeenCalled()
+    expect(patchSpy).not.toHaveBeenCalled()
+    expect(session!.flush().notices.filter(n => n.text.includes('VP9'))).toHaveLength(0)
+
+    // Matching ready(3, H.264) arrives: remounts gen 3 cleanly ONCE.
+    receive({
+      role: 'official', state: 'ready', seconds: 14, url,
+      notice: { code: 'youtube-adaptive-fallback', fromHeight: 1080, toHeight: 1080, toCodec: 'h264' },
+      stream: { quality: '301', videoCodec: undefined, bufferGeneration: 3 },
+    })
+    await vi.waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(1))
+    expect(loadSpy).toHaveBeenCalledWith('official', expect.objectContaining({
+      url, sourceQuality: '301', videoCodec: undefined, bufferGeneration: 3,
+    }))
+  })
+
+  it('prevents A (reviveLocalBuffer AV1 immediate error) from calling resolve when B ready(2) or buffering(2) is deferred', async () => {
+    const receive = subscribe()
+    const url = 'app://app/buffer/session/official/same/index.m3u8'
+    const resolveSpy = vi.spyOn(apiClient, 'resolve')
+
+    // Case 1: B's ready(2, H.264) arrives while A's reviveLocalBuffer(gen=1, AV1) is in flight and errors.
+    await session!.loadSource('official', {
+      kind: 'hls', url,
+      input: 'https://www.youtube.com/watch?v=abcdefghijk', label: 'YouTube 直播', platform: 'youtube',
+      viaProxy: false, loop: false, sourceQuality: '301', bufferGeneration: 0,
+    }, { skipYoutubeCodecRecovery: true })
+    let releaseA!: () => void
+    const realLoad = session!.engine.load.bind(session!.engine)
+    const loadSpy = vi.spyOn(session!.engine, 'load').mockImplementationOnce(async (role, desc) => {
+      await new Promise<void>(resolve => { releaseA = resolve })
+      await realLoad(role, desc)
+      const video = session!.engine.element(role)
+      Object.defineProperty(video, 'error', { configurable: true, value: { code: 3, message: 'av1 decode error' } })
+      video.dispatchEvent(new Event('error'))
+      Object.defineProperty(video, 'error', { configurable: true, value: null })
+    })
+
+    // Trigger A via ready(1, AV1) codec change.
+    receive({
+      role: 'official', state: 'ready', seconds: 10, url,
+      stream: { quality: '399', videoCodec: 'av1', bufferGeneration: 1 },
+    })
+    await Promise.resolve()
+    // While A is loading, B's ready(2, H.264) arrives and is deferred.
+    receive({
+      role: 'official', state: 'ready', seconds: 12, url,
+      stream: { quality: '301', videoCodec: undefined, bufferGeneration: 2 },
+    })
+    releaseA()
+    await vi.waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(2))
+    await new Promise<void>(resolve => setTimeout(resolve, 20))
+    expect(resolveSpy).not.toHaveBeenCalled()
+    expect(session!.engine.getState().official.descriptor).toMatchObject({ bufferGeneration: 2, videoCodec: undefined })
+
+    // Case 2: B's buffering(4, H.264) arrives while A2's reviveLocalBuffer(gen=3, AV1) is in flight and errors.
+    let releaseA2!: () => void
+    loadSpy.mockImplementationOnce(async (role, desc) => {
+      await new Promise<void>(resolve => { releaseA2 = resolve })
+      await realLoad(role, desc)
+      const video = session!.engine.element(role)
+      Object.defineProperty(video, 'error', { configurable: true, value: { code: 3, message: 'av1 decode error' } })
+      video.dispatchEvent(new Event('error'))
+      Object.defineProperty(video, 'error', { configurable: true, value: null })
+    })
+    receive({
+      role: 'official', state: 'ready', seconds: 14, url,
+      stream: { quality: '399', videoCodec: 'av1', bufferGeneration: 3 },
+    })
+    await Promise.resolve()
+    // B's buffering(4, H.264) is deferred, then flushed into pendingCodecFallbackRemount (not ready yet).
+    receive({
+      role: 'official', state: 'buffering', seconds: 16, url,
+      stream: { quality: '301', videoCodec: undefined, bufferGeneration: 4 },
+    })
+    releaseA2()
+    await new Promise<void>(resolve => setTimeout(resolve, 30))
+    // A2 MUST NOT start YouTube codec recovery while B(gen=4) is pending!
+    expect(resolveSpy).not.toHaveBeenCalled()
+    expect(loadSpy).toHaveBeenCalledTimes(3)
+
+    // Subsequent ready(4, H.264) mounts B ONCE.
+    receive({
+      role: 'official', state: 'ready', seconds: 18, url,
+      stream: { quality: '301', videoCodec: undefined, bufferGeneration: 4 },
+    })
+    await vi.waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(4))
+    expect(resolveSpy).not.toHaveBeenCalled()
+    expect(session!.engine.getState().official.descriptor).toMatchObject({ bufferGeneration: 4, videoCodec: undefined })
+  })
+
+  it('auto-falls back AV1 -> VP9 -> H.264 on immediate loadSource error and on background reviveLocalBuffer decode failure within 2 attempts', async () => {
+    const receive = subscribe()
+    const resolveSpy = vi.spyOn(apiClient, 'resolve')
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'youtube', kind: 'hls', channel: 'abcdefghijk', label: 'YouTube 直播', requiresProxy: false,
+            url: 'app://app/buffer/session/official/vp9/index.m3u8',
+            quality: '303', videoCodec: 'vp9', bufferGeneration: 2,
+            qualities: [
+              { id: '303', label: '1080p60', height: 1080, fps: 60, adaptive: true, videoCodec: 'vp9' },
+              { id: '301', label: '1080p60', height: 1080, fps: 60 },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'youtube', kind: 'hls', channel: 'abcdefghijk', label: 'YouTube 直播', requiresProxy: false,
+            url: 'app://app/buffer/session/official/h264/index.m3u8',
+            quality: '301', bufferGeneration: 3,
+            qualities: [{ id: '301', label: '1080p60', height: 1080, fps: 60 }],
+          },
+        },
+      })
+
+    const realLoad = session!.engine.load.bind(session!.engine)
+    vi.spyOn(session!.engine, 'load').mockImplementation(async (role, desc) => {
+      await realLoad(role, desc)
+      if (desc.videoCodec === 'av1' || desc.videoCodec === 'vp9') {
+        const video = session!.engine.element(role)
+        Object.defineProperty(video, 'error', { configurable: true, value: { code: 3, message: 'codec unsupported' } })
+        video.dispatchEvent(new Event('error'))
+        Object.defineProperty(video, 'error', { configurable: true, value: null })
+      }
+    })
+
+    // 1. loadSource immediate status === 'error' on AV1 -> steps AV1 -> VP9 -> H.264 cleanly in 2 attempts.
+    await session!.loadSource('official', {
+      kind: 'hls', url: 'app://app/buffer/session/official/av1/index.m3u8',
+      input: 'https://www.youtube.com/watch?v=abcdefghijk', label: 'YouTube 直播', platform: 'youtube',
+      viaProxy: false, loop: false, sourceQuality: '399', videoCodec: 'av1', bufferGeneration: 1,
+      sourceQualities: [
+        { id: '399', label: '1080p60', height: 1080, fps: 60, adaptive: true, videoCodec: 'av1' },
+        { id: '301', label: '1080p60', height: 1080, fps: 60 },
+      ],
+    })
+    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2))
+    expect(resolveSpy.mock.calls[0]).toEqual([
+      'https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p60', true, undefined, ['av1'],
+    ])
+    expect(resolveSpy.mock.calls[1]).toEqual([
+      'https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p60', true, undefined, ['av1', 'vp9'],
+    ])
+    await vi.waitFor(() => expect(session!.engine.getState().official.descriptor).toMatchObject({
+      sourceQuality: '301', videoCodec: undefined, bufferGeneration: 3,
+    }))
+
+    // 2. Background reconnect via reviveLocalBuffer mounting AV1 that fails -> also auto-recovers within budget.
+    resolveSpy.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          platform: 'youtube', kind: 'hls', channel: 'abcdefghijk', label: 'YouTube 直播', requiresProxy: false,
+          url: 'app://app/buffer/session/official/h264-bg/index.m3u8',
+          quality: '301', bufferGeneration: 5,
+          qualities: [{ id: '301', label: '1080p60', height: 1080, fps: 60 }],
+        },
+      },
+    })
+    receive({
+      role: 'official', state: 'ready', seconds: 20,
+      url: 'app://app/buffer/session/official/av1-bg/index.m3u8',
+      stream: { quality: '399', videoCodec: 'av1', bufferGeneration: 4 },
+    })
+    await vi.waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(3))
+    expect(resolveSpy.mock.calls[2]?.[6]).toEqual(['av1'])
+    await vi.waitFor(() => expect(session!.engine.getState().official.descriptor).toMatchObject({
+      sourceQuality: '301', videoCodec: undefined, bufferGeneration: 5,
+    }))
+  })
+
+  it('does not reset YouTube codec recovery budget or oscillate exclusions when resolve delivers its own ready event before resolving', async () => {
+    const receive = subscribe()
+    const exclusionsSeen: Array<unknown> = []
+    let gen = 1
+    const resolveSpy = vi.spyOn(apiClient, 'resolve').mockImplementation(async (_input, _platform, _role, _quality, _adaptive, _direct, exclude) => {
+      exclusionsSeen.push(exclude ? [...exclude] : [])
+      const nextGen = ++gen
+      const excludedSet = new Set(exclude ?? [])
+      if (!excludedSet.has('vp9')) {
+        const vp9Url = `app://app/buffer/session/official/vp9-${nextGen}/index.m3u8`
+        // Deliver this resolve's OWN ready event BEFORE the resolve promise returns!
+        receive({
+          role: 'official', state: 'ready', seconds: 12, url: vp9Url,
+          stream: { quality: '303', videoCodec: 'vp9', bufferGeneration: nextGen },
+        })
+        return {
+          ok: true,
+          value: {
+            ok: true,
+            stream: {
+              platform: 'youtube', kind: 'hls', channel: 'abcdefghijk', label: 'YouTube 直播', requiresProxy: false,
+              url: vp9Url, quality: '303', videoCodec: 'vp9', bufferGeneration: nextGen,
+              qualities: [
+                { id: '303', label: '1080p60', height: 1080, fps: 60, adaptive: true, videoCodec: 'vp9' },
+                { id: '301', label: '1080p60', height: 1080, fps: 60 },
+              ],
+            },
+          },
+        }
+      }
+      const h264Url = `app://app/buffer/session/official/h264-${nextGen}/index.m3u8`
+      receive({
+        role: 'official', state: 'ready', seconds: 14, url: h264Url,
+        stream: { quality: '301', videoCodec: undefined, bufferGeneration: nextGen },
+      })
+      return {
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'youtube', kind: 'hls', channel: 'abcdefghijk', label: 'YouTube 直播', requiresProxy: false,
+            url: h264Url, quality: '301', bufferGeneration: nextGen,
+            qualities: [{ id: '301', label: '1080p60', height: 1080, fps: 60 }],
+          },
+        },
+      }
+    })
+
+    const realLoad = session!.engine.load.bind(session!.engine)
+    vi.spyOn(session!.engine, 'load').mockImplementation(async (role, desc) => {
+      await realLoad(role, desc)
+      if (desc.videoCodec === 'av1' || desc.videoCodec === 'vp9') {
+        const video = session!.engine.element(role)
+        Object.defineProperty(video, 'error', { configurable: true, value: { code: 3, message: 'decode failed' } })
+        video.dispatchEvent(new Event('error'))
+        Object.defineProperty(video, 'error', { configurable: true, value: null })
+      }
+    })
+
+    await session!.loadSource('official', {
+      kind: 'hls', url: 'app://app/buffer/session/official/av1-1/index.m3u8',
+      input: 'https://www.youtube.com/watch?v=abcdefghijk', label: 'YouTube 直播', platform: 'youtube',
+      viaProxy: false, loop: false, sourceQuality: '399', videoCodec: 'av1', bufferGeneration: 1,
+      sourceQualities: [
+        { id: '399', label: '1080p60', height: 1080, fps: 60, adaptive: true, videoCodec: 'av1' },
+        { id: '301', label: '1080p60', height: 1080, fps: 60 },
+      ],
+    })
+
+    await vi.waitFor(() => expect(session!.engine.getState().official.descriptor).toMatchObject({
+      sourceQuality: '301', videoCodec: undefined,
+    }))
+    await new Promise<void>(resolve => setTimeout(resolve, 40))
+    expect(resolveSpy).toHaveBeenCalledTimes(2)
+    expect(exclusionsSeen).toEqual([['av1'], ['av1', 'vp9']])
+  })
 })

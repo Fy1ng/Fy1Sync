@@ -4604,4 +4604,193 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       h.acquisition.dispose()
     }
   })
+
+  it('preserves S2 1080p fast-start by default and activates AV1/VP9 low-bitrate codec selection + exclusions only when explicitly enabled', async () => {
+    const multiCodecInfo = {
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, tbr: 6200, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/301.m3u8' },
+        { format_id: '140', protocol: 'https', ext: 'm4a', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+        { format_id: '399', protocol: 'https', ext: 'mp4', height: 1080, fps: 60, tbr: 2400, vcodec: 'av01.0.08M.08', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=399' },
+        { format_id: '303', protocol: 'https', ext: 'webm', height: 1080, fps: 60, tbr: 3400, vcodec: 'vp9', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=303' },
+      ],
+    }
+
+    // 1. Default (`youtubePreferLowBitrate: false`): keeps S2 1080p fast-start (`adaptive === false` on initial AND reconnect).
+    const defaultRunYtDlp = vi.fn(async (_url: string, _adaptive?: boolean) => multiCodecInfo)
+    const hDefault = harness({
+      runYtDlp: defaultRunYtDlp,
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: false },
+      }),
+    })
+    try {
+      const first = await hDefault.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      expect(first).toMatchObject({ ok: true, stream: { quality: '301' } })
+      if (first.ok) expect(first.stream.videoCodec).toBeUndefined()
+      expect(defaultRunYtDlp.mock.calls[0]?.[1]).toBe(false)
+      await hDefault.reconnect()
+      expect(defaultRunYtDlp.mock.calls[1]?.[1]).toBe(false)
+    } finally {
+      hDefault.acquisition.dispose()
+    }
+
+    // 2. Explicit `youtubePreferLowBitrate: true`: extracts adaptive on initial + reconnect, picks AV1, and steps down on restart exclusion.
+    let hardware = true
+    const lowRunYtDlp = vi.fn(async (_url: string, _adaptive?: boolean) => multiCodecInfo)
+    const hLow = harness({
+      runYtDlp: lowRunYtDlp,
+      preferHardwareCodecs: () => hardware,
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: true },
+      }),
+    })
+    try {
+      const av1 = await hLow.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      expect(av1).toMatchObject({ ok: true, stream: { quality: '399', videoCodec: 'av1' } })
+      expect(lowRunYtDlp.mock.calls[0]?.[1]).toBe(true)
+      expect(hLow.inputs[0]).toMatchObject({ youtubeCodecFallback: true, videoCodec: 'av1' })
+
+      // Reconnect stays on adaptive extraction when low-bitrate is enabled.
+      await hLow.reconnect()
+      expect(lowRunYtDlp.mock.calls[1]?.[1]).toBe(true)
+
+      // Restart with excludeVideoCodecs: ['av1'] maps pinned format '399' back to 1080p60 cap and picks VP9 ('303').
+      const vp9 = await hLow.acquisition.restart('official', { excludeVideoCodecs: ['av1'] })
+      expect(vp9).toMatchObject({ ok: true, stream: { quality: '303', videoCodec: 'vp9' } })
+
+      // Restart excluding both ['av1', 'vp9'] falls back to fast-start H.264 HLS ('301') with adaptive === false.
+      const beforeBoth = lowRunYtDlp.mock.calls.length
+      const h264 = await hLow.acquisition.restart('official', { excludeVideoCodecs: ['vp9'] })
+      expect(h264).toMatchObject({ ok: true, stream: { quality: '301' } })
+      if (h264.ok) expect(h264.stream.videoCodec).toBeUndefined()
+      expect(lowRunYtDlp.mock.calls[beforeBoth]?.[1]).toBe(false)
+
+      // Software decode mode (`preferHardwareCodecs: () => false`) prefers VP9 over AV1 directly.
+      hardware = false
+      const soft = await hLow.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'commentary', '1080p', false)
+      expect(soft).toMatchObject({ ok: true, stream: { quality: '303', videoCodec: 'vp9' } })
+    } finally {
+      hLow.acquisition.dispose()
+    }
+  })
+
+  it('defers active.publicStream and fallback notice publication until segment commit, and rejects pre-publish YouTube auth invalidation', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'syncer-acq-deferred-pub-'))
+    const children: Array<EventEmitter & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; stdio: unknown[]; kill: () => boolean }> = []
+    const args: string[][] = []
+    const pulls: Array<{ fail: (error: Error) => void }> = []
+    const states: BufferState[] = []
+    const manager = new BufferManager({
+      userDataDir: root,
+      ffmpegPath: 'ffmpeg',
+      pollIntervalMs: 20,
+      readySeconds: 2,
+      deleteGraceMs: 0,
+      adaptiveTransport: async () => ({ audioInput: 'pipe:3', extraPipe: true, close: vi.fn() }),
+      spawn: (_file, command) => {
+        const ee = new EventEmitter()
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const stderr = new PassThrough()
+        const child = Object.assign(ee, {
+          stdin, stdout, stderr, stdio: [stdin, stdout, stderr, new PassThrough()],
+          kill() { ee.emit('close', 1); return true },
+        })
+        children.push(child)
+        args.push(command)
+        return child as unknown as BufferChild
+      },
+      pullAdaptive: async (_source, options) => new Promise<void>((_resolve, reject) => {
+        pulls.push({ fail: reject })
+        options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      }),
+      killTree: async child => { child.kill() },
+    })
+    const writeRunSegments = async (runIndex: number) => {
+      const dir = path.dirname(args[runIndex]!.at(-1)!)
+      await writeFile(path.join(dir, `init_${runIndex}.mp4`), 'init')
+      const lines = ['#EXTM3U', '#EXT-X-VERSION:7', `#EXT-X-MAP:URI="init_${runIndex}.mp4"`, '#EXT-X-MEDIA-SEQUENCE:0']
+      for (let i = 0; i < 3; i++) {
+        const uri = `segment_${runIndex}_${String(i).padStart(9, '0')}.m4s`
+        await writeFile(path.join(dir, uri), 'frag')
+        lines.push('#EXTINF:2,', uri)
+      }
+      await writeFile(path.join(dir, `raw_${runIndex}.m3u8`), lines.join('\n') + '\n')
+      children[runIndex]!.stdout.write('frame=180\nout_time_us=6000000\n')
+    }
+    const multiCodecInfo = {
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, tbr: 6200, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/301.m3u8' },
+        { format_id: '140', protocol: 'https', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+        { format_id: '399', protocol: 'https', ext: 'mp4', height: 1080, fps: 60, tbr: 2400, vcodec: 'av01.0.08M.08', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=399' },
+      ],
+    }
+    let authRev = 1
+    const logins = {
+      cookieHeader: vi.fn(async () => ''),
+      twitchAuthorization: vi.fn(async () => ''),
+      login: vi.fn(async () => ({ cookieCount: 2, authKeysPresent: [] as string[] })),
+      logout: vi.fn(async () => { authRev++ }),
+      youtubeAuthRevision: () => authRev,
+      loginStatus: vi.fn(async (): Promise<LoginStatus> => {
+        const empty = { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false }
+        return { youtube: { ...empty }, twitch: { ...empty }, douyu: { ...empty }, bilibili: { ...empty }, huya: { ...empty }, douyin: { ...empty } }
+      }),
+    }
+    const acquisition = new Acquisition({
+      buffer: manager,
+      logins,
+      runYtDlp: vi.fn(async () => multiCodecInfo),
+      proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
+      dns: async () => ['8.8.8.8'],
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: true },
+      }),
+    })
+    acquisition.subscribe(s => states.push(s))
+    try {
+      // 1. Initial AV1 adaptive run publishes segments and commits activeSlot.
+      const opening = acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      await vi.waitFor(() => expect(children).toHaveLength(1))
+      await writeRunSegments(0)
+      const first = await opening
+      expect(first).toMatchObject({ ok: true, stream: { quality: '399', videoCodec: 'av1' } })
+      const initialGen = acquisition.describe('official')!.bufferGeneration!
+
+      // 2. Adaptive fails twice -> BufferManager steps to hlsOnly ('301', H.264) in prepare().
+      // BEFORE Run 2 publishes a segment, active.publicStream MUST still show AV1 ('399') and NO notice!
+      pulls[0]!.fail(new Error('adaptive drop 1'))
+      await vi.waitFor(() => expect(pulls).toHaveLength(2), { timeout: 3_000 })
+      pulls[1]!.fail(new Error('adaptive drop 2'))
+      await vi.waitFor(() => expect(children).toHaveLength(3), { timeout: 3_000 })
+      expect(acquisition.describe('official')).toMatchObject({ quality: '399', videoCodec: 'av1', bufferGeneration: initialGen })
+      expect(states.at(-1)?.notice).toBeUndefined()
+
+      // 3. Invalidate YouTube auth BEFORE Run 2 publishes -> canPublishRun/onRunPublished returns false,
+      // leaving active.publicStream AND the live playlist untouched (no segment_2_*) and discarding pendingNotice!
+      await acquisition.logout('youtube')
+      await writeRunSegments(2)
+      await new Promise<void>(resolve => setTimeout(resolve, 120))
+      expect(acquisition.describe('official')).toMatchObject({ quality: '399', videoCodec: 'av1', bufferGeneration: initialGen })
+      expect(states.some(s => s.notice?.code === 'youtube-adaptive-fallback')).toBe(false)
+      if (first.ok) {
+        const livePlaylist = await (await manager.handle(new Request(first.stream.url))).text()
+        expect(livePlaylist).toContain('segment_0_')
+        expect(livePlaylist).not.toContain('segment_2_')
+      }
+    } finally {
+      acquisition.dispose()
+      await manager.dispose()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })

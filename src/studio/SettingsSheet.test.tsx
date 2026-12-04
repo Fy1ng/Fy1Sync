@@ -556,9 +556,9 @@ describe('network settings draft', () => {
     expect(screen.getByText(/已保存带账号凭据的代理地址/)).toBeInTheDocument()
     expect(twInput.type).toBe('text')
     expect(twInput.value).toBe('socks5://127.0.0.1:7892')
-    // Step-2 switches must not exist in Step 1.
-    expect(screen.queryByRole('switch', { name: /Twitch 视频分片尝试直连/ })).toBeNull()
-    expect(screen.queryByRole('switch', { name: /YouTube 省流编码优先/ })).toBeNull()
+    // Step-2 low-traffic switches default to unchecked.
+    expect(screen.getByRole('switch', { name: /Twitch 视频分片尝试直连/ })).not.toBeChecked()
+    expect(screen.getByRole('switch', { name: /YouTube 省流编码优先/ })).not.toBeChecked()
 
     // Unrelated change does NOT resend untouched masked youtubeProxyUrl.
     save.mockResolvedValueOnce({ ok: true, value: { ...initial, media: { ...initial.media!, fallbackDirect: true } } })
@@ -607,6 +607,52 @@ describe('network settings draft', () => {
     expect(save).toHaveBeenLastCalledWith({
       patch: { media: { youtubeProxyUrl: 'http://user:@127.0.0.1:7891', twitchProxyUrl: '' } },
     })
+  })
+
+  it('toggles, saves, and resets twitchDirectSegments and youtubePreferLowBitrate without resending masked proxies', async () => {
+    const maskedYoutube = `${MASKED_PROXY_PREFIX}http://127.0.0.1:7890`
+    const initial: NetworkPreferenceState = {
+      domesticRouting: 'direct',
+      systemProxy: { type: 'HTTP' },
+      media: { ...DEFAULT_MEDIA_NETWORK, youtubeProxyUrl: maskedYoutube },
+    }
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+      .mockResolvedValueOnce({
+        ok: true,
+        value: { ...initial, media: { ...initial.media!, twitchDirectSegments: true, youtubePreferLowBitrate: true } },
+      })
+      .mockResolvedValueOnce({ ok: true, value: initial })
+    mount()
+    generalPage('网络')
+    const directSwitch = await screen.findByRole('switch', { name: /^Twitch 视频分片尝试直连/ })
+    const lowBitrateSwitch = screen.getByRole('switch', { name: /^YouTube 省流编码优先/ })
+    const saveButton = screen.getByRole('button', { name: '保存取流网络设置' })
+    expect(directSwitch).not.toBeChecked()
+    expect(lowBitrateSwitch).not.toBeChecked()
+    expect(saveButton).toBeDisabled()
+
+    fireEvent.click(directSwitch)
+    fireEvent.click(directSwitch)
+    expect(saveButton).toBeDisabled()
+
+    fireEvent.click(directSwitch)
+    fireEvent.click(lowBitrateSwitch)
+    fireEvent.click(saveButton)
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenNthCalledWith(1, {
+      patch: { media: { twitchDirectSegments: true, youtubePreferLowBitrate: true } },
+    })
+    expect(saveButton).toBeDisabled()
+
+    fireEvent.click(directSwitch)
+    fireEvent.click(lowBitrateSwitch)
+    fireEvent.click(saveButton)
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenNthCalledWith(2, {
+      patch: { media: { twitchDirectSegments: false, youtubePreferLowBitrate: false } },
+    })
+    expect(saveButton).toBeDisabled()
   })
 })
 

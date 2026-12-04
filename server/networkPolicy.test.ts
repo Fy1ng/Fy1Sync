@@ -1,6 +1,55 @@
 import { describe, expect, it, vi } from 'vitest'
 import { DEFAULT_MEDIA_NETWORK, type MediaNetworkOptions } from './mediaNetworkOptions'
-import { NetworkPolicy, parseProxyResult, routeCandidates, routeUsesRemoteDns, type DomesticRouting } from './networkPolicy'
+import { NetworkPolicy, parseProxyResult, routeCandidates, routeUsesRemoteDns, twitchDirectSegmentTarget, type DomesticRouting } from './networkPolicy'
+
+describe('twitch direct segment routing', () => {
+  const segment = 'https://cdn-a.hls.ttvnw.net/live/segment.ts'
+
+  it.each(['https://gql.twitch.tv/gql', 'https://usher.ttvnw.net/live.m3u8', 'https://twitch.tv/cdn', 'https://hls.ttvnw.net/segment.ts',
+    'https://cdn.hls.ttvnw.net.evil.invalid/segment.ts', 'http://cdn.hls.ttvnw.net/segment.ts', 'broken'])('excludes %s from segment routing', url => {
+    expect(twitchDirectSegmentTarget(url)).toBe(false)
+  })
+
+  it('tries direct only for Twitch segment hosts, tracks cooldown per session and reuses the base route', async () => {
+    let now = 0
+    const lookup = vi.fn(async (_url: string) => 'PROXY system.invalid:3128; SOCKS5 backup.invalid')
+    const policy = new NetworkPolicy(lookup, () => 'direct', () => now, undefined, undefined, () => ({ ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true }))
+    const context = policy.mediaContext('twitch')
+    const segmentOptions = { resourceKind: 'segment' } as const
+    for (const kind of ['playlist', 'key', 'other'] as const) {
+      expect(await context.route(segment, { resourceKind: kind })).toMatchObject({ kind: 'http' })
+    }
+    expect(await context.route(segment)).toMatchObject({ kind: 'http' })
+    const direct = await context.route(segment, segmentOptions)
+    expect(twitchDirectSegmentTarget('https://CDN-A.HLS.TTVNW.NET/a')).toBe(true)
+    expect(direct).toMatchObject({ kind: 'direct', allowFallbackOnFailure: true, connectTimeoutMs: 4000, dnsProxyRoute: { kind: 'http' } })
+    const [candidate, proxy, backup] = routeCandidates(direct)
+    expect(candidate?.onFallback).toBe(direct.onFallback)
+    expect(candidate?.dnsProxyRoute).toBe(direct.dnsProxyRoute)
+    expect(proxy).toMatchObject({ proxyUrl: 'http://system.invalid:3128/' })
+    expect(backup).toMatchObject({ proxyUrl: 'socks5://backup.invalid:1080' })
+    candidate?.onFallback?.()
+    expect(await context.route(segment, segmentOptions)).toBe(direct.dnsProxyRoute)
+    expect(await context.route(segment.replace('segment.ts', 'next.ts'), segmentOptions)).toMatchObject({ kind: 'http' })
+    expect(await context.route(segment.replace('cdn-a', 'cdn-b'), segmentOptions)).toMatchObject({ kind: 'direct' })
+    for (const target of ['https://gql.twitch.tv/gql', 'https://usher.ttvnw.net/live.m3u8']) {
+      expect(await context.route(target, segmentOptions)).toMatchObject({ kind: 'http' })
+    }
+    expect(await policy.mediaContext('twitch').route(segment, segmentOptions)).toMatchObject({ kind: 'direct' })
+    expect(await policy.mediaContext('youtube').route(segment, segmentOptions)).toMatchObject({ kind: 'http' })
+    now = 119_999
+    expect(await context.route(segment, segmentOptions)).toMatchObject({ kind: 'http' })
+    now = 120_000
+    expect(await context.route(segment, segmentOptions)).toMatchObject({ kind: 'direct' })
+    expect(lookup.mock.calls.filter(([url]) => url === segment)).toHaveLength(1)
+  })
+
+  it.each(['DIRECT', 'SOCKS4 proxy.invalid'])('keeps the original %s route for Twitch segments', async result => {
+    const policy = new NetworkPolicy(async () => result, () => 'direct', undefined, undefined, undefined,
+      () => ({ ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true }))
+    expect(await policy.mediaContext('twitch').route(segment, { resourceKind: 'segment' })).toEqual(parseProxyResult(result))
+  })
+})
 
 describe('system proxy route policy', () => {
   it.each([

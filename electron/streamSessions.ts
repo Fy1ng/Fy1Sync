@@ -3,13 +3,21 @@ import type { Acquisition } from './acquisition'
 import type { BufferState } from './bufferManager'
 import { isExtraStreamId, isStreamId, type StreamId } from './streamIdentity'
 import { detectPlatform, type PlatformKind, type ResolvedStream, type ResolveResult } from '../server/platforms'
+import { parseExcludeVideoCodecs, type YouTubeLowBitrateCodec } from '../server/platforms/types'
 import { sanitizedFailure } from '../server/api'
 import { classifyNetworkFailure } from '../server/networkFailure'
 import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
 import { displayMediaInput, MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
 import { isRtmpScheme } from '../src/core/rtmpUrl'
 
-export interface OpenStreamInput { input: string; platform?: PlatformKind; quality?: string; preferAdaptive?: boolean; direct?: DirectStreamOptions }
+export interface OpenStreamInput {
+  input: string
+  platform?: PlatformKind
+  quality?: string
+  preferAdaptive?: boolean
+  direct?: DirectStreamOptions
+  excludeVideoCodecs?: YouTubeLowBitrateCodec[]
+}
 export interface StreamSessionView {
   id: StreamId
   input: string
@@ -76,7 +84,7 @@ export class StreamSessions {
               ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
               ...(meta.notes !== undefined ? { notes: [...meta.notes] } : {}),
             }
-            if (urlChanged) {
+            if (urlChanged || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== session.view.bufferGeneration)) {
               session.view.bufferGeneration = meta.bufferGeneration ?? ++session.fallbackBufferGen
             }
           }
@@ -119,14 +127,25 @@ export class StreamSessions {
     if (view.phase === 'ready' && !view.error) runtime.source = { ...runtime.source, quality }
     return view
   }
-  async restart(id: StreamId): Promise<StreamSessionView> {
+  async restart(id: StreamId, options?: { excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[] }): Promise<StreamSessionView> {
     this.alive()
     const runtime = this.require(id)
+    const validatedExclusions = options?.excludeVideoCodecs !== undefined
+      ? parseExcludeVideoCodecs(options.excludeVideoCodecs)
+      : undefined
+    if (validatedExclusions === null) throw new StreamSessionError('invalid-arguments')
+    const mergedExclusions = mergeExcludeVideoCodecs(runtime.source.excludeVideoCodecs, validatedExclusions)
+    if (mergedExclusions) {
+      runtime.source = { ...runtime.source, excludeVideoCodecs: mergedExclusions }
+    }
     return this.acquire(runtime, () => runtime.view.stream && this.acquisition.describe(id)
-      ? this.acquisition.restart(id)
+      ? (mergedExclusions ? this.acquisition.restart(id, { excludeVideoCodecs: mergedExclusions }) : this.acquisition.restart(id))
       : this.resolveFromSource(id, runtime.source))
   }
   private resolveFromSource(id: StreamId, input: OpenStreamInput): Promise<ResolveResult> {
+    if (input.excludeVideoCodecs?.length) {
+      return this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive, input.direct, undefined, input.excludeVideoCodecs)
+    }
     return input.direct
       ? this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive, input.direct)
       : this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive)
@@ -231,14 +250,28 @@ export class StreamSessions {
   }
 }
 
+function mergeExcludeVideoCodecs(
+  first?: readonly YouTubeLowBitrateCodec[],
+  second?: readonly YouTubeLowBitrateCodec[],
+): YouTubeLowBitrateCodec[] | undefined {
+  const merged = new Set<YouTubeLowBitrateCodec>([...(first ?? []), ...(second ?? [])])
+  if (!merged.size) return undefined
+  const ordered: YouTubeLowBitrateCodec[] = []
+  if (merged.has('av1')) ordered.push('av1')
+  if (merged.has('vp9')) ordered.push('vp9')
+  return ordered
+}
+
 export function readOpenStream(raw: unknown): OpenStreamInput {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new StreamSessionError('invalid-arguments')
   const value = raw as Record<string, unknown>
-  if (Object.keys(value).some(k => !['input', 'platform', 'quality', 'preferAdaptive', 'direct'].includes(k))
+  if (Object.keys(value).some(k => !['input', 'platform', 'quality', 'preferAdaptive', 'direct', 'excludeVideoCodecs'].includes(k))
     || typeof value.input !== 'string' || !value.input.trim() || value.input.length > MAX_MEDIA_INPUT_LENGTH
     || (value.platform !== undefined && !['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct'].includes(String(value.platform)))
     || (value.quality !== undefined && (typeof value.quality !== 'string' || !value.quality || value.quality.length > 128))
     || (value.preferAdaptive !== undefined && typeof value.preferAdaptive !== 'boolean')) throw new StreamSessionError('invalid-arguments')
+  const excludeVideoCodecs = parseExcludeVideoCodecs(value.excludeVideoCodecs)
+  if (excludeVideoCodecs === null) throw new StreamSessionError('invalid-arguments')
   const trimmed = value.input.trim()
   if (isRtmpScheme(trimmed) && (/[\x00-\x1f\x7f]/.test(value.input) || hasExplicitDirectHeaders(value.direct))) {
     throw new StreamSessionError('invalid-arguments')
@@ -250,5 +283,6 @@ export function readOpenStream(raw: unknown): OpenStreamInput {
   return { input: trimmed, ...(platform ? { platform } : {}),
     ...(value.quality ? { quality: value.quality as string } : {}),
     ...(value.preferAdaptive !== undefined ? { preferAdaptive: value.preferAdaptive as boolean } : {}),
-    ...(direct ? { direct } : {}) }
+    ...(direct ? { direct } : {}),
+    ...(excludeVideoCodecs ? { excludeVideoCodecs } : {}) }
 }

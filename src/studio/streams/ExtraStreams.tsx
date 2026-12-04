@@ -16,6 +16,7 @@ import { loadSettings, youtubeResolveQuality, type AppSettings } from '../../app
 import { EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft, type DirectStreamOptions } from '../../core/directStream'
 import { parseSourceInput } from '../../core/mediaSources'
 import { isRtmpScheme } from '../../core/rtmpUrl'
+import { detectUnsupportedYoutubeCodecs } from '../../media/quality'
 import type { PipState } from '../../../electron/pipManager'
 import type { OpenStreamInput, StreamSessionView, StreamSessionsSnapshot } from '../../../electron/streamSessions'
 import type { StageInsets } from '../../ui/floatingWindow'
@@ -286,12 +287,14 @@ export function openInputFor(
       ...(hasDirectOptions(effectiveDirect) ? { direct: effectiveDirect } : {}),
     }
   }
-  if (parsed.ok && parsed.platform === 'youtube' && youtubeSettings) {
-    const resolved = youtubeResolveQuality(youtubeSettings)
+  if (parsed.ok && parsed.platform === 'youtube') {
+    const excludeVideoCodecs = detectUnsupportedYoutubeCodecs()
+    const resolved = youtubeSettings ? youtubeResolveQuality(youtubeSettings) : null
     return {
       input: trimmed,
-      ...(resolved.quality ? { quality: resolved.quality } : {}),
-      ...(resolved.preferAdaptive ? { preferAdaptive: true } : {}),
+      ...(resolved?.quality ? { quality: resolved.quality } : {}),
+      ...(resolved?.preferAdaptive ? { preferAdaptive: true } : {}),
+      ...(excludeVideoCodecs.length > 0 ? { excludeVideoCodecs } : {}),
     }
   }
   return { input: trimmed }

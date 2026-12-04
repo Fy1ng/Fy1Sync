@@ -2,10 +2,17 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mediaRequestPolicy, type ProxyConfig } from './config'
 import { mediaChild, mediaEntry, type MediaAccess, type MediaAccessScope } from './mediaAccess'
-import { rewritePlaylist, shouldRewrite } from './hlsRewrite'
+import { rewritePlaylist, shouldRewrite, type HlsResourceKind } from './hlsRewrite'
 import type { NetworkContext } from './networkPolicy'
 import { classifyNetworkFailure, httpFailure, StreamFailureError, type StreamFailure } from './networkFailure'
-import { hasSensitiveHeaders, PinnedDispatcherPool, ProxyError, safeFetch, type Resolver } from './safeFetch'
+import {
+  hasSensitiveHeaders,
+  PinnedDispatcherPool,
+  ProxyError,
+  safeFetch,
+  type DirectSegmentBudget,
+  type Resolver,
+} from './safeFetch'
 import { mediaUrlCredentials, withoutSourceCredentials } from './mediaCredentials'
 
 export const MEDIA_ORIGIN = 'app://app'
@@ -41,7 +48,7 @@ export interface MediaDeps {
   /** Decoded HLS playlist body before URI rewriting, scoped to the request's network context. */
   onPlaylist?: (playlist: { url: string | URL; body: string }, network?: NetworkContext) => void
 }
-type Resource = { url: string; touched: number; headers?: Record<string,string>; network?: NetworkContext; access: MediaAccess; identity: string; children: Set<string>; readers: number }
+type Resource = { url: string; touched: number; headers?: Record<string,string>; network?: NetworkContext; access: MediaAccess; resourceKind: HlsResourceKind; identity: string; children: Set<string>; readers: number }
 type PrefetchedPayload = {
   status: number
   ok: boolean
@@ -92,9 +99,23 @@ export class MediaRegistry {
   private prefetchedBytes = 0
   private prefetchedInflightBytes = 0
   private prefetchedDeliveryBytes = 0
+  private directFallbackBytes = 0
   private prefetchedInflight = 0
   private eventSeq = 0
   private closed = false
+  private readonly directSegmentBudget: DirectSegmentBudget = {
+    maxSingleBytes: PREFETCH_MAX_SEGMENT_BYTES,
+    reserve: (bytes: number): boolean => {
+      if (bytes <= 0) return true
+      if (bytes > PREFETCH_MAX_SEGMENT_BYTES || !this.ensureBufferBudget(bytes)) return false
+      this.directFallbackBytes += bytes
+      return true
+    },
+    release: (bytes: number): void => {
+      if (bytes <= 0) return
+      this.directFallbackBytes = Math.max(0, this.directFallbackBytes - bytes)
+    },
+  }
   constructor(private readonly deps: MediaDeps) {
     if (deps.maxResources !== undefined && (!Number.isSafeInteger(deps.maxResources) || deps.maxResources < 1)) throw new Error('Invalid media memory capacity')
     this.maxResources = Math.min(deps.maxResources ?? MAX_RESOURCES, MAX_RETAINED_RESOURCES)
@@ -109,6 +130,7 @@ export class MediaRegistry {
     access: MediaAccess | undefined,
     root = false,
     batch?: { now: number; createdIds: Set<string> },
+    resourceKind: HlsResourceKind = 'other',
   ): string {
     if (this.closed) throw new Error('媒体读取服务已关闭')
     // Only extract user:pass@ credentials from caller-registered root URLs, never from playlist children.
@@ -119,7 +141,7 @@ export class MediaRegistry {
     url.hash = ''
     const value = url.toString()
     const resolvedAccess = access ?? mediaEntry(value)
-    const identity = JSON.stringify([value, headers, this.contextId(network), resolvedAccess.entry ? 'entry' : this.scopeId(resolvedAccess.scope)])
+    const identity = JSON.stringify([value, headers, this.contextId(network), resolvedAccess.entry ? 'entry' : this.scopeId(resolvedAccess.scope), resourceKind])
     const now = batch?.now ?? this.now()
     if (!batch) this.prune(now)
     const existing = this.ids.get(identity)
@@ -135,7 +157,7 @@ export class MediaRegistry {
     }
     const id = randomUUID()
     this.ids.set(identity, id)
-    this.resources.set(id, { url: value, touched: now, headers, network, access: resolvedAccess, identity, children: new Set(), readers: 0 })
+    this.resources.set(id, { url: value, touched: now, headers, network, access: resolvedAccess, resourceKind, identity, children: new Set(), readers: 0 })
     batch?.createdIds?.add(id)
     if (network?.signal) {
       const signal = network.signal
@@ -230,6 +252,7 @@ export class MediaRegistry {
       clearTimeout(timeout); request.signal.removeEventListener('abort', abort); this.requests.delete(controller)
     }
     let upstream: Response | undefined
+    let directTaken: { chunks: Uint8Array[]; bytes: number; release(): void } | null = null
     const notifyFailure = (error: unknown) => {
       if (request.signal.aborted) return
       const seq = ++this.eventSeq
@@ -265,6 +288,7 @@ export class MediaRegistry {
       }
       // Arm the request timeout only after waiting on any shared prefetch entry so a failed
       // or evicted prefetch never consumes the fallback upstream fetch's timeout budget.
+      const requestDeadlineAt = timeoutMs > 0 ? Date.now() + timeoutMs : undefined
       timeout = timeoutMs > 0 ? setTimeout(timeoutAbort, timeoutMs) : undefined
       const knownPlaylist = request.method === 'GET' && shouldRewrite(resource.url, null)
       const headers = buildUpstreamHeaders(resource, request, knownPlaylist)
@@ -274,7 +298,9 @@ export class MediaRegistry {
       const connectionScope = this.connectionScopeFor(resource)
       const fetchResource = (usePool: boolean) => safeFetch(resource.url, mediaRequestPolicy(this.deps.config), {
         method: request.method, headers, signal: controller.signal, resolve: this.deps.resolve, fetchImpl: this.deps.fetchImpl, network: resource.network ?? this.deps.network,
-        mediaAccess: resource.access, ...(usePool ? { dispatcherPool: this.pool, connectionScope } : {}),
+        mediaAccess: resource.access, resourceKind: resource.resourceKind, deadlineAt: requestDeadlineAt,
+        directSegmentBudget: this.directSegmentBudget,
+        ...(usePool ? { dispatcherPool: this.pool, connectionScope } : {}),
       })
       const fetchWithRetry = async () => {
         for (let attempt = 0; ; attempt++) {
@@ -283,6 +309,7 @@ export class MediaRegistry {
             const fetched = await fetchResource(attempt === 0)
             if (TRANSIENT_UPSTREAM_STATUSES.has(fetched.response.status)
               && attempt < MAX_UPSTREAM_RETRIES && !controller.signal.aborted) {
+              fetched.directSegmentHold?.release()
               await fetched.response.body?.cancel().catch(() => {})
               await abortableDelay(150 * (attempt + 1), controller.signal)
               continue
@@ -294,32 +321,60 @@ export class MediaRegistry {
           }
         }
       }
+      const inspectFetched = async (fetched: Awaited<ReturnType<typeof safeFetch>>): Promise<{
+        playlist: boolean
+        body: ReadableStream<Uint8Array> | null
+        direct: { chunks: Uint8Array[]; bytes: number; release(): void } | null
+      }> => {
+        const resp = fetched.response
+        if (fetched.directSegmentHold) {
+          const taken = fetched.directSegmentHold.takeBytes()
+          await resp.body?.cancel().catch(() => {})
+          if (!taken) return { playlist: false, body: null, direct: null }
+          if (request.method !== 'GET' || !resp.ok || [204, 205, 304].includes(resp.status)) {
+            return { playlist: false, body: null, direct: taken }
+          }
+          const sniffed = sniffChunksPlaylist(taken.chunks)
+          if (sniffed.oversizedHeader) {
+            taken.release()
+            throw new ProxyError('upstream-failed', '媒体响应头部超过可识别范围', 502)
+          }
+          return { playlist: sniffed.playlist, body: null, direct: taken }
+        }
+        if (request.method === 'GET' && resp.ok && resp.body) {
+          const sniffed = await sniffPlaylist(resp.body)
+          return { playlist: sniffed.playlist, body: sniffed.body, direct: null }
+        }
+        return { playlist: false, body: resp.body, direct: null }
+      }
       let result = await fetchWithRetry()
       upstream = result.response
       // Assign responseSeq immediately when upstream headers arrive (before sniffing body bytes)
       // so a slow older 200 response can never outrank a newer request's 403/404 failure.
       let responseSeq = upstream.ok ? ++this.eventSeq : 0
-      let upstreamBody: ReadableStream<Uint8Array> | null = upstream.body
-      let playlist = false
-      if (request.method === 'GET' && upstream.ok && upstreamBody) {
-        let sniffed = await sniffPlaylist(upstreamBody)
-        upstreamBody = sniffed.body
-        if (sniffed.playlist && upstream.status === 206 && headers.range) {
-          await upstreamBody.cancel().catch(() => {})
-          delete headers.range
-          result = await fetchWithRetry()
-          upstream = result.response
-          responseSeq = upstream.ok ? ++this.eventSeq : 0
-          if (upstream.body) {
-            sniffed = await sniffPlaylist(upstream.body)
-            upstreamBody = sniffed.body
-          } else { upstreamBody = null; sniffed.playlist = false }
-        }
-        playlist = sniffed.playlist && upstream.ok
-        if (playlist && upstream.status === 206) {
-          await upstreamBody?.cancel().catch(() => {})
-          throw new ProxyError('upstream-failed', '媒体服务器未返回完整的 HLS 播放列表', 502)
-        }
+      let inspected = await inspectFetched(result)
+      directTaken = inspected.direct
+      let upstreamBody: ReadableStream<Uint8Array> | null = inspected.body
+      let playlist = inspected.playlist && upstream.ok
+      if (playlist && upstream.status === 206 && headers.range) {
+        directTaken?.release()
+        directTaken = null
+        await upstreamBody?.cancel().catch(() => {})
+        upstreamBody = null
+        delete headers.range
+        result = await fetchWithRetry()
+        upstream = result.response
+        responseSeq = upstream.ok ? ++this.eventSeq : 0
+        inspected = await inspectFetched(result)
+        directTaken = inspected.direct
+        upstreamBody = inspected.body
+        playlist = inspected.playlist && upstream.ok
+      }
+      if (playlist && upstream.status === 206) {
+        directTaken?.release()
+        directTaken = null
+        await upstreamBody?.cancel().catch(() => {})
+        throw new ProxyError('upstream-failed', '媒体服务器未返回完整的 HLS 播放列表', 502)
       }
       const upstreamOk = upstream.ok
       if (!upstreamOk) notifyFailure(new StreamFailureError(httpFailure(upstream.status, undefined, 'media')))
@@ -329,14 +384,33 @@ export class MediaRegistry {
         if (value !== null) outgoing.set(name, value)
       }
       if (upstream.headers.has('content-encoding')) outgoing.delete('content-length')
-      if (request.method === 'HEAD' || !upstreamBody || [204, 205, 304].includes(upstream.status)) {
+      if (request.method === 'HEAD' || (!upstreamBody && !directTaken) || [204, 205, 304].includes(upstream.status)) {
+        directTaken?.release()
+        directTaken = null
         await upstreamBody?.cancel()
         cleanup()
         return new Response(null, { status: upstream.status, headers: outgoing })
       }
       const type = upstream.headers.get('content-type') ?? ''
       if (playlist) {
-        const bytes = await readBounded(upstreamBody, MAX_PLAYLIST_BYTES)
+        let bytes: Uint8Array<ArrayBuffer>
+        if (directTaken) {
+          if (directTaken.bytes > MAX_PLAYLIST_BYTES) {
+            directTaken.release()
+            directTaken = null
+            throw new RangeError('playlist body limit')
+          }
+          bytes = new Uint8Array(directTaken.bytes)
+          let offset = 0
+          for (const chunk of directTaken.chunks) {
+            bytes.set(chunk, offset)
+            offset += chunk.byteLength
+          }
+          directTaken.release()
+          directTaken = null
+        } else {
+          bytes = await readBounded(upstreamBody!, MAX_PLAYLIST_BYTES)
+        }
         const body = new TextDecoder().decode(bytes)
         if (shouldRewrite(result.finalUrl, type, body)) {
           try { this.deps.onPlaylist?.({ url: result.finalUrl, body }, resource.network ?? this.deps.network) } catch { /* Diagnostics cannot interrupt media delivery. */ }
@@ -350,13 +424,13 @@ export class MediaRegistry {
           let uriCount = 0
           let rewritten: string
           try {
-            rewritten = rewritePlaylist(body, { baseUrl: result.finalUrl, register: raw => {
+            rewritten = rewritePlaylist(body, { baseUrl: result.finalUrl, register: (raw, kind) => {
               if (++uriCount > MAX_PLAYLIST_URIS) throw new RangeError('playlist URI limit')
               // Never boomerang original credentials back to resourceOrigin through a cross-origin redirector.
               const crossOrigin = redirectedCrossOrigin || new URL(raw).origin !== resourceOrigin
               if (crossOrigin && hasSensitiveHeaders(resource.headers) && !resource.network?.media) throw new ProxyError('cross-origin-credentials', '禁止将平台登录信息发送到其他来源', 403)
               const childHeaders = crossOrigin ? withoutSourceCredentials(resource.headers) : resource.headers
-              const capability = this.registerResource(raw, childHeaders, resource.network, mediaChild(resource.access), false, batch)
+              const capability = this.registerResource(raw, childHeaders, resource.network, mediaChild(resource.access), false, batch, kind)
               const id = capability.slice(capability.lastIndexOf('/') + 1)
               nextChildren.add(id)
               if (!shouldRewrite(raw, null)) segmentIds.push(id)
@@ -386,7 +460,40 @@ export class MediaRegistry {
         }
         return new Response(bytes, { status: upstream.status, headers: outgoing })
       }
-      const reader = upstreamBody.getReader()
+      if (directTaken) {
+        // Complete buffered segment acquired: clear upstream request timeout immediately so
+        // downstream slow-consumer backpressure never aborts delivery, and transfer reservation
+        // atomically from directFallbackBytes -> prefetchedDeliveryBytes.
+        clearTimeout(timeout)
+        timeout = undefined
+        const ownedChunks = directTaken.chunks.slice()
+        const byteCount = directTaken.bytes
+        directTaken.release()
+        directTaken = null
+        this.prefetchedDeliveryBytes += byteCount
+        const ownerSignal = (resource.network ?? this.deps.network)?.signal
+        const onDelivered = upstreamOk
+          ? (chunkBytes: number) => {
+              if (chunkBytes > 0) {
+                try { notifyBytes(chunkBytes, responseSeq) } catch { /* Metrics cannot interrupt media delivery. */ }
+              }
+            }
+          : undefined
+        return this.buildBufferedChunksResponse(
+          ownedChunks,
+          byteCount,
+          upstream.status,
+          outgoing,
+          controller.signal,
+          ownerSignal,
+          () => {
+            this.prefetchedDeliveryBytes = Math.max(0, this.prefetchedDeliveryBytes - byteCount)
+          },
+          cleanup,
+          onDelivered,
+        )
+      }
+      const reader = upstreamBody!.getReader()
       const idleTimeoutMs = timeoutMs
       // Continuous FLV has no end-of-body. Limit upstream inactivity only while
       // awaiting bytes; downstream backpressure must not consume that budget.
@@ -481,6 +588,8 @@ export class MediaRegistry {
       })
       return new Response(body, { status: upstream.status, headers: outgoing })
     } catch (error) {
+      directTaken?.release()
+      directTaken = null
       notifyFailure(error)
       const timedOut = controller.signal.aborted
       controller.abort()
@@ -608,8 +717,100 @@ export class MediaRegistry {
     }, { highWaterMark: 0 })
     return new Response(body, { status: payload.status, headers })
   }
-  private totalPrefetchMemoryBytes(): number {
-    return this.prefetchedBytes + this.prefetchedInflightBytes + this.prefetchedDeliveryBytes
+  private buildBufferedChunksResponse(
+    chunks: Uint8Array[],
+    totalBytes: number,
+    status: number,
+    headers: Headers,
+    requestSignal: AbortSignal,
+    ownerSignal: AbortSignal | undefined,
+    releaseBudget: () => void,
+    cleanup: () => void,
+    onDelivered?: (chunkBytes: number) => void,
+  ): Response {
+    if (totalBytes === 0 || [204, 205, 304].includes(status)) {
+      chunks.length = 0
+      releaseBudget()
+      cleanup()
+      return new Response([204, 205, 304].includes(status) ? null : new Uint8Array(0), { status, headers })
+    }
+    let chunkIndex = 0
+    let chunkOffset = 0
+    let finished = false
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined
+    const abortReason = () => requestSignal.aborted
+      ? (requestSignal.reason ?? new DOMException('Aborted', 'AbortError'))
+      : (ownerSignal?.reason ?? new DOMException('Aborted', 'AbortError'))
+    const finish = () => {
+      if (finished) return
+      finished = true
+      chunks.length = 0
+      requestSignal.removeEventListener('abort', onAbort)
+      ownerSignal?.removeEventListener('abort', onAbort)
+      releaseBudget()
+      cleanup()
+    }
+    const onAbort = () => {
+      finish()
+      try { streamController?.error(abortReason()) } catch { /* Already closed or errored. */ }
+    }
+    requestSignal.addEventListener('abort', onAbort, { once: true })
+    ownerSignal?.addEventListener('abort', onAbort, { once: true })
+    if (requestSignal.aborted || ownerSignal?.aborted) onAbort()
+    const body = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        streamController = ctrl
+        if (finished) {
+          try { ctrl.error(abortReason()) } catch { /* Already errored. */ }
+        }
+      },
+      pull(ctrl) {
+        if (finished) return
+        if (requestSignal.aborted || ownerSignal?.aborted) {
+          onAbort()
+          return
+        }
+        while (chunkIndex < chunks.length && chunkOffset >= chunks[chunkIndex]!.byteLength) {
+          chunkIndex += 1
+          chunkOffset = 0
+        }
+        if (chunkIndex >= chunks.length) {
+          // Release delivery reservation only after the final consumer pulls EOF.
+          finish()
+          ctrl.close()
+          return
+        }
+        const current = chunks[chunkIndex]!
+        const end = Math.min(current.byteLength, chunkOffset + SHARED_RESPONSE_CHUNK_BYTES)
+        const slice = current.subarray(chunkOffset, end)
+        chunkOffset = end
+        if (chunkOffset >= current.byteLength) {
+          chunkIndex += 1
+          chunkOffset = 0
+        }
+        ctrl.enqueue(slice)
+        onDelivered?.(slice.byteLength)
+      },
+      cancel() {
+        finish()
+      },
+    }, { highWaterMark: 0 })
+    return new Response(body, { status, headers })
+  }
+  private totalBufferedMemoryBytes(): number {
+    return this.prefetchedBytes + this.prefetchedInflightBytes + this.prefetchedDeliveryBytes + this.directFallbackBytes
+  }
+  private ensureBufferBudget(neededBytes: number): boolean {
+    if (neededBytes <= 0) return true
+    if (this.totalBufferedMemoryBytes() + neededBytes > PREFETCH_MAX_TOTAL_BYTES) {
+      this.evictCompletedPrefetch(
+        PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes - this.directFallbackBytes - neededBytes,
+      )
+      if (this.totalBufferedMemoryBytes() + neededBytes > PREFETCH_MAX_TOTAL_BYTES) {
+        return false
+      }
+    }
+    return true
   }
   private dropPrefetch(id: string): void {
     const entry = this.prefetched.get(id)
@@ -643,13 +844,16 @@ export class MediaRegistry {
     for (const [id, entry] of this.prefetched) {
       if (entry.expires <= now && entry.waiters === 0) this.dropPrefetch(id)
     }
-    this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes)
+    this.evictCompletedPrefetch(
+      PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes - this.directFallbackBytes,
+    )
   }
   private startSharedFallback(id: string, resource: Resource, timeoutMs: number): SharedFallback {
     const controller = new AbortController()
     this.requests.add(controller)
     const network = resource.network ?? this.deps.network
     const timeoutAbort = () => controller.abort(new DOMException('媒体读取超时', 'TimeoutError'))
+    const requestDeadlineAt = timeoutMs > 0 ? Date.now() + timeoutMs : undefined
     const timer = timeoutMs > 0 ? setTimeout(timeoutAbort, timeoutMs) : undefined
     const onNetworkAbort = () => controller.abort()
     network?.signal?.addEventListener('abort', onNetworkAbort, { once: true })
@@ -671,21 +875,15 @@ export class MediaRegistry {
       let inflightHeld = 0
       let httpFailureReported = false
       const admitChunk = (chunkBytes: number) => {
-        if (this.totalPrefetchMemoryBytes() + chunkBytes > PREFETCH_MAX_TOTAL_BYTES) {
-          this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes - chunkBytes)
-          if (this.totalPrefetchMemoryBytes() + chunkBytes > PREFETCH_MAX_TOTAL_BYTES) {
-            throw new RangeError('prefetch memory budget exceeded')
-          }
+        if (!this.ensureBufferBudget(chunkBytes)) {
+          throw new RangeError('prefetch memory budget exceeded')
         }
         inflightHeld += chunkBytes
         this.prefetchedInflightBytes += chunkBytes
       }
       const admitAssembly = (assemblyBytes: number) => {
-        if (this.totalPrefetchMemoryBytes() + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
-          this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes - assemblyBytes)
-          if (this.totalPrefetchMemoryBytes() + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
-            throw new RangeError('prefetch memory budget exceeded')
-          }
+        if (!this.ensureBufferBudget(assemblyBytes)) {
+          throw new RangeError('prefetch memory budget exceeded')
         }
       }
       try {
@@ -695,7 +893,9 @@ export class MediaRegistry {
         const connectionScope = this.connectionScopeFor(resource)
         const fetchOnce = (usePool: boolean) => safeFetch(resource.url, mediaRequestPolicy(this.deps.config), {
           method: 'GET', headers, signal: controller.signal, resolve: this.deps.resolve, fetchImpl: this.deps.fetchImpl,
-          network, mediaAccess: resource.access, ...(usePool ? { dispatcherPool: this.pool, connectionScope } : {}),
+          network, mediaAccess: resource.access, resourceKind: resource.resourceKind, deadlineAt: requestDeadlineAt,
+          directSegmentBudget: this.directSegmentBudget,
+          ...(usePool ? { dispatcherPool: this.pool, connectionScope } : {}),
         })
         let result: Awaited<ReturnType<typeof safeFetch>>
         for (let attempt = 0; ; attempt++) {
@@ -703,6 +903,7 @@ export class MediaRegistry {
             const fetched = await fetchOnce(attempt === 0)
             if (TRANSIENT_UPSTREAM_STATUSES.has(fetched.response.status)
               && attempt < MAX_UPSTREAM_RETRIES && !controller.signal.aborted) {
+              fetched.directSegmentHold?.release()
               await fetched.response.body?.cancel().catch(() => {})
               await abortableDelay(150 * (attempt + 1), controller.signal)
               continue
@@ -729,18 +930,20 @@ export class MediaRegistry {
           if (value !== null) outgoing.set(name, value)
         }
         if (upstream.headers.has('content-encoding')) outgoing.delete('content-length')
-        if (!upstream.body || [204, 205, 304].includes(upstream.status)) {
+        if ((!upstream.body && !result.directSegmentHold) || [204, 205, 304].includes(upstream.status)) {
+          result.directSegmentHold?.release()
           await upstream.body?.cancel().catch(() => {})
           const payload: PrefetchedPayload = { status: upstream.status, ok: upstream.ok, headers: outgoing, bytes: new Uint8Array(0), responseSeq, refs: 0, countedBytes: 0 }
           return { kind: 'payload', payload }
         }
         if (!upstream.ok) {
+          result.directSegmentHold?.release()
           const declaredErr = Number(upstream.headers.get('content-length'))
           if (Number.isFinite(declaredErr) && declaredErr > SHARED_ERROR_BODY_LIMIT) {
-            await upstream.body.cancel().catch(() => {})
+            await upstream.body?.cancel().catch(() => {})
             return { kind: 'bypass' }
           }
-          const errBytes = await readPrefetchBody(upstream.body, SHARED_ERROR_BODY_LIMIT, admitChunk, admitAssembly, false)
+          const errBytes = await readPrefetchBody(upstream.body!, SHARED_ERROR_BODY_LIMIT, admitChunk, admitAssembly, false)
           if (!errBytes) return { kind: 'bypass' }
           outgoing.set('content-length', String(errBytes.byteLength))
           this.prefetchedInflightBytes = Math.max(0, this.prefetchedInflightBytes - inflightHeld)
@@ -751,10 +954,32 @@ export class MediaRegistry {
         }
         const declared = Number(upstream.headers.get('content-length'))
         if (Number.isFinite(declared) && declared > PREFETCH_MAX_SEGMENT_BYTES) {
-          await upstream.body.cancel().catch(() => {})
+          result.directSegmentHold?.release()
+          await upstream.body?.cancel().catch(() => {})
           return { kind: 'bypass' }
         }
-        const bytes = await readPrefetchBody(upstream.body, PREFETCH_MAX_SEGMENT_BYTES, admitChunk, admitAssembly, true)
+        let bytes: Uint8Array<ArrayBuffer> | null
+        if (result.directSegmentHold) {
+          const taken = result.directSegmentHold.takeBytes()
+          await upstream.body?.cancel().catch(() => {})
+          if (!taken || taken.bytes > PREFETCH_MAX_SEGMENT_BYTES) {
+            taken?.release()
+            return { kind: 'bypass' }
+          }
+          const ownedChunks = taken.chunks.slice()
+          const byteCount = taken.bytes
+          taken.release()
+          inflightHeld += byteCount
+          this.prefetchedInflightBytes += byteCount
+          const sniffed = sniffChunksPlaylist(ownedChunks)
+          if (sniffed.playlist || sniffed.oversizedHeader) {
+            ownedChunks.length = 0
+            return { kind: 'bypass' }
+          }
+          bytes = assemblePrefetchedChunks(ownedChunks, byteCount, admitAssembly)
+        } else {
+          bytes = await readPrefetchBody(upstream.body!, PREFETCH_MAX_SEGMENT_BYTES, admitChunk, admitAssembly, true)
+        }
         if (!bytes) {
           // Body sniffed as HLS playlist; let consumers run the playlist rewrite path.
           return { kind: 'bypass' }
@@ -959,7 +1184,7 @@ export class MediaRegistry {
     const candidates = ids.slice(-PREFETCH_SEGMENT_COUNT)
     for (const id of candidates) {
       if (this.prefetchedInflight >= PREFETCH_MAX_INFLIGHT
-        || this.totalPrefetchMemoryBytes() >= PREFETCH_MAX_TOTAL_BYTES) break
+        || this.totalBufferedMemoryBytes() >= PREFETCH_MAX_TOTAL_BYTES) break
       if (this.prefetchedSeen.has(id) || this.prefetched.has(id)) continue
       const resource = this.resources.get(id)
       if (!resource || resource.network?.signal?.aborted) continue
@@ -972,6 +1197,7 @@ export class MediaRegistry {
       const configuredTimeout = network?.media?.requestTimeoutMs
       const timeoutMs = configuredTimeout === undefined ? this.deps.config.requestTimeoutMs
         : configuredTimeout > 0 ? configuredTimeout : 20_000
+      const requestDeadlineAt = timeoutMs > 0 ? Date.now() + timeoutMs : undefined
       const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined
       const onNetworkAbort = () => controller.abort()
       network?.signal?.addEventListener('abort', onNetworkAbort, { once: true })
@@ -989,10 +1215,12 @@ export class MediaRegistry {
           const connectionScope = this.connectionScopeFor(resource)
           const fetched = await safeFetch(resource.url, mediaRequestPolicy(this.deps.config), {
             method: 'GET', headers, signal: controller.signal, resolve: this.deps.resolve, fetchImpl: this.deps.fetchImpl,
-            network, mediaAccess: resource.access, dispatcherPool: this.pool, connectionScope,
+            network, mediaAccess: resource.access, resourceKind: resource.resourceKind, deadlineAt: requestDeadlineAt,
+            directSegmentBudget: this.directSegmentBudget, dispatcherPool: this.pool, connectionScope,
           })
           upstream = fetched.response
-          if (!upstream.ok || !upstream.body) {
+          if (!upstream.ok || (!upstream.body && !fetched.directSegmentHold)) {
+            fetched.directSegmentHold?.release()
             await upstream.body?.cancel().catch(() => {})
             entry.settled = true
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
@@ -1003,30 +1231,52 @@ export class MediaRegistry {
           const responseSeq = ++this.eventSeq
           const declared = Number(upstream.headers.get('content-length'))
           if (Number.isFinite(declared) && declared > PREFETCH_MAX_SEGMENT_BYTES) {
-            await upstream.body.cancel().catch(() => {})
+            fetched.directSegmentHold?.release()
+            await upstream.body?.cancel().catch(() => {})
             entry.settled = true
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
             return null
           }
-          const bytes = await readPrefetchBody(upstream.body, PREFETCH_MAX_SEGMENT_BYTES, chunkBytes => {
-            if (this.totalPrefetchMemoryBytes() + chunkBytes > PREFETCH_MAX_TOTAL_BYTES) {
-              this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes - chunkBytes)
-              if (this.totalPrefetchMemoryBytes() + chunkBytes > PREFETCH_MAX_TOTAL_BYTES) {
-                controller.abort()
-                throw new RangeError('prefetch memory budget exceeded')
-              }
+          const admitPrefetchChunk = (chunkBytes: number) => {
+            if (!this.ensureBufferBudget(chunkBytes)) {
+              controller.abort()
+              throw new RangeError('prefetch memory budget exceeded')
             }
             inflightHeld += chunkBytes
             this.prefetchedInflightBytes += chunkBytes
-          }, assemblyBytes => {
-            if (this.totalPrefetchMemoryBytes() + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
-              this.evictCompletedPrefetch(PREFETCH_MAX_TOTAL_BYTES - this.prefetchedInflightBytes - this.prefetchedDeliveryBytes - assemblyBytes)
-              if (this.totalPrefetchMemoryBytes() + assemblyBytes > PREFETCH_MAX_TOTAL_BYTES) {
-                controller.abort()
-                throw new RangeError('prefetch memory budget exceeded')
-              }
+          }
+          const admitPrefetchAssembly = (assemblyBytes: number) => {
+            if (!this.ensureBufferBudget(assemblyBytes)) {
+              controller.abort()
+              throw new RangeError('prefetch memory budget exceeded')
             }
-          })
+          }
+          let bytes: Uint8Array<ArrayBuffer> | null
+          if (fetched.directSegmentHold) {
+            const taken = fetched.directSegmentHold.takeBytes()
+            await upstream.body?.cancel().catch(() => {})
+            if (!taken || taken.bytes > PREFETCH_MAX_SEGMENT_BYTES) {
+              taken?.release()
+              entry.settled = true
+              if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
+              return null
+            }
+            const ownedChunks = taken.chunks.slice()
+            const byteCount = taken.bytes
+            taken.release()
+            inflightHeld += byteCount
+            this.prefetchedInflightBytes += byteCount
+            const sniffed = sniffChunksPlaylist(ownedChunks)
+            if (sniffed.playlist || sniffed.oversizedHeader) {
+              ownedChunks.length = 0
+              entry.settled = true
+              if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
+              return null
+            }
+            bytes = assemblePrefetchedChunks(ownedChunks, byteCount, admitPrefetchAssembly)
+          } else {
+            bytes = await readPrefetchBody(upstream.body!, PREFETCH_MAX_SEGMENT_BYTES, admitPrefetchChunk, admitPrefetchAssembly)
+          }
           if (!bytes || controller.signal.aborted || this.closed) {
             entry.settled = true
             if (this.prefetched.get(id) === entry) this.prefetched.delete(id)
@@ -1130,6 +1380,45 @@ async function sniffPlaylist(body: ReadableStream<Uint8Array>): Promise<{ playli
   }) }
 }
 
+function sniffChunksPlaylist(chunks: readonly Uint8Array[]): { playlist: boolean; oversizedHeader: boolean } {
+  let sample: Buffer = Buffer.alloc(0)
+  for (const chunk of chunks) {
+    if (!chunk.byteLength) continue
+    sample = Buffer.concat([sample, chunk.subarray(0, 512 - sample.length)])
+    const text = new TextDecoder().decode(sample).replace(/^\uFEFF/, '').trimStart()
+    if (text.startsWith('#EXTM3U')) return { playlist: true, oversizedHeader: false }
+    if (text && !'#EXTM3U'.startsWith(text) && ![0xef, 0xbb].includes(sample.at(-1)!)) {
+      return { playlist: false, oversizedHeader: false }
+    }
+    if (sample.length >= 512) {
+      return { playlist: false, oversizedHeader: '#EXTM3U'.startsWith(text) }
+    }
+  }
+  return { playlist: false, oversizedHeader: false }
+}
+
+function assemblePrefetchedChunks(
+  chunks: Uint8Array[],
+  total: number,
+  beforeAssemble: (totalBytes: number) => void,
+): Uint8Array<ArrayBuffer> {
+  if (chunks.length === 0) return new Uint8Array(0)
+  const single = chunks.length === 1 ? chunks[0]! : undefined
+  if (single && single.byteOffset === 0 && single.byteLength === single.buffer.byteLength && single.buffer instanceof ArrayBuffer) {
+    return single as Uint8Array<ArrayBuffer>
+  }
+  beforeAssemble(total)
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  chunks.length = 0
+  return bytes
+}
+
 async function readPrefetchBody(
   body: ReadableStream<Uint8Array>,
   limit: number,
@@ -1164,21 +1453,7 @@ async function readPrefetchBody(
       chunks.push(value)
     }
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
-  if (chunks.length === 0) return new Uint8Array(0)
-  const single = chunks.length === 1 ? chunks[0]! : undefined
-  if (single && single.byteOffset === 0 && single.byteLength === single.buffer.byteLength && single.buffer instanceof ArrayBuffer) {
-    return single as Uint8Array<ArrayBuffer>
-  }
-  beforeAssemble(total)
-  const bytes = new Uint8Array(total)
-  let offset = 0
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i]!
-    bytes.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  chunks.length = 0
-  return bytes
+  return assemblePrefetchedChunks(chunks, total, beforeAssemble)
 }
 
 async function readBounded(
