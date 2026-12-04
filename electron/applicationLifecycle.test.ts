@@ -255,7 +255,7 @@ describe('application window lifecycle', () => {
       // beginQuit consumes the committed intent once and prevents subsequent commits.
       expect(coordinator.beginQuit()).toEqual({ kind: 'relaunch', reason: 'hardware-acceleration-recovery' })
       expect(coordinator.beginQuit()).toBeNull()
-      expect(coordinator.commit({ kind: 'relaunch', reason: 'frontend-update' }, quit, 100)).toBe(false)
+      expect(coordinator.commit({ kind: 'relaunch', reason: 'hardware-acceleration-recovery' }, quit, 100)).toBe(false)
     } finally {
       vi.useRealTimers()
     }

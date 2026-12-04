@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises'
+import { cp, link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { loadOnlineUpdateValidators, MANIFEST_FILENAMES, prepareOnlineUpdateRelease } from './online-update-release.mjs'
+import { loadOnlineUpdateValidators, loadVerifiedBranchHistory, MANIFEST_FILENAMES, MAX_HISTORY_BYTES, MAX_HISTORY_ENTRIES, MAX_METADATA_BYTES, prepareOnlineUpdateRelease } from './online-update-release.mjs'
 import { extractChangelogSections, validateReleaseVersion } from './render-release-notes.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -244,50 +244,109 @@ export async function probeDownloadMirror({
   return { ok: false, reason: lastReason }
 }
 
-export async function readExistingBranchState(branchDir, validators, source) {
-  let previousManifest
-  let existingCatalog = null
-  let existingEnvelope = null
-  let maxRevision = 0
-  const presentManifestNames = []
+export async function readExistingBranchState(branchDir, validators, source, maxHistoryBytes = MAX_HISTORY_BYTES) {
+  return loadVerifiedBranchHistory(branchDir, validators, source, maxHistoryBytes)
+}
 
-  for (const name of MANIFEST_FILENAMES) {
-    const candidatePath = path.join(branchDir, name)
-    let text
-    try {
-      text = await readFile(candidatePath, 'utf8')
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue
-      throw error
+async function writeFullTempFile(tempPath, bytes) {
+  const handle = await open(tempPath, 'wx', 0o644)
+  try {
+    await handle.writeFile(bytes)
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * Sync newly created history entries into the branch without overwriting existing files
+ * (preserving original CRLF/compact JSON bytes). Writes and fsyncs outside `history/` on
+ * the same filesystem before committing with atomic non-overwriting `link()`, so interrupted
+ * writes never leave empty/truncated files inside `history/`.
+ */
+export async function syncImmutableHistoryFiles(
+  stageHistoryDir,
+  branchDir,
+  validators,
+  source,
+  { maxHistoryBytes = MAX_HISTORY_BYTES, writeTempFile = writeFullTempFile } = {},
+) {
+  const branchHistoryDir = path.join(branchDir, 'history')
+  const stagedNames = (await readdir(stageHistoryDir)).sort()
+  const stagedMap = new Map()
+  for (const name of stagedNames) {
+    const stagedBytes = await readFile(path.join(stageHistoryDir, name))
+    if (stagedBytes.length < 1 || stagedBytes.length > MAX_METADATA_BYTES) {
+      throw new Error('待同步历史签名清单超过 256 KiB 单文件上限，拒绝写入')
     }
-    const raw = JSON.parse(text)
-    const verified = validators.verifyOnlineUpdateCatalog(raw, source)
-    presentManifestNames.push(name)
-    if (!existingCatalog) {
-      existingCatalog = verified
-      existingEnvelope = raw
-      previousManifest = candidatePath
-      maxRevision = Math.max(maxRevision, verified.revision)
-    } else if (!sameJson(existingEnvelope, raw) || !sameJson(existingCatalog, verified)) {
-      throw new Error('分支内 manifest.json 与 manifest.txt 签名内容不一致')
-    }
+    const stagedEnvelope = JSON.parse(stagedBytes.toString('utf8'))
+    stagedMap.set(name, { stagedBytes, stagedEnvelope })
   }
 
-  const historyDir = path.join(branchDir, 'history')
-  let historyNames = []
+  let existingNames = []
   try {
-    historyNames = (await readdir(historyDir)).sort()
+    existingNames = (await readdir(branchHistoryDir)).sort()
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
   }
-  for (const name of historyNames) {
-    if (!name.endsWith('.json')) continue
-    const raw = JSON.parse(await readFile(path.join(historyDir, name), 'utf8'))
-    const catalog = validators.verifyOnlineUpdateCatalog(raw, source)
-    maxRevision = Math.max(maxRevision, catalog.revision)
+
+  // Validate post-sync capacity using actual preserved on-disk bytes plus newly added staged bytes.
+  const existingSet = new Set(existingNames)
+  let totalEntries = existingNames.length
+  let totalBytes = 0
+  for (const name of existingNames) {
+    const existingBytes = await readFile(path.join(branchHistoryDir, name))
+    if (existingBytes.length < 1 || existingBytes.length > MAX_METADATA_BYTES) {
+      throw new Error('分支内既有历史签名清单超过 256 KiB 单文件上限')
+    }
+    totalBytes += existingBytes.length
+    const staged = stagedMap.get(name)
+    if (staged) {
+      const existingEnvelope = JSON.parse(existingBytes.toString('utf8'))
+      const verified = validators.verifyOnlineUpdateCatalog(existingEnvelope, source)
+      const expectedName = `${verified.revision}-${createHash('sha256').update(Buffer.from(existingEnvelope.payload, 'base64')).digest('hex')}.json`
+      if (expectedName !== name
+        || existingEnvelope.payload !== staged.stagedEnvelope.payload
+        || existingEnvelope.signature !== staged.stagedEnvelope.signature) {
+        throw new Error(`分支内既有历史签名清单 ${name} 与待同步内容不一致，拒绝覆盖`)
+      }
+    }
+  }
+  const toAdd = []
+  for (const [name, staged] of stagedMap.entries()) {
+    if (existingSet.has(name)) continue
+    totalEntries += 1
+    totalBytes += staged.stagedBytes.length
+    toAdd.push({ name, ...staged })
+  }
+  if (totalEntries > MAX_HISTORY_ENTRIES || totalBytes > maxHistoryBytes) {
+    throw new Error('签名发布历史超过数量或大小上限, 不会丢弃历史或继续签名.')
   }
 
-  return { previousManifest, existingCatalog, existingEnvelope, presentManifestNames, maxRevision }
+  await mkdir(branchHistoryDir, { recursive: true })
+  for (const item of toAdd) {
+    const targetPath = path.join(branchHistoryDir, item.name)
+    const tempPath = path.join(branchDir, `.history-sync-${randomUUID()}.tmp`)
+    try {
+      await writeTempFile(tempPath, item.stagedBytes)
+      try {
+        await link(tempPath, targetPath)
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error
+        const existingBytes = await readFile(targetPath)
+        const existingEnvelope = JSON.parse(existingBytes.toString('utf8'))
+        const verified = validators.verifyOnlineUpdateCatalog(existingEnvelope, source)
+        const expectedName = `${verified.revision}-${createHash('sha256').update(Buffer.from(existingEnvelope.payload, 'base64')).digest('hex')}.json`
+        if (expectedName !== item.name
+          || existingEnvelope.payload !== item.stagedEnvelope.payload
+          || existingEnvelope.signature !== item.stagedEnvelope.signature) {
+          throw new Error(`分支内既有历史签名清单 ${item.name} 与待同步内容不一致，拒绝覆盖`)
+        }
+      }
+    } finally {
+      await unlink(tempPath).catch(() => {})
+    }
+  }
 }
 
 export function renderAppUpdatesReadme({ version, catalogRevision, includedMirrors }) {
@@ -302,7 +361,7 @@ export function renderAppUpdatesReadme({ version, catalogRevision, includedMirro
 - 最新 Windows x64 安装版：\`${version}\`
 - 已收录下载镜像：${mirrorText}
 
-客户端通过内置公钥校验 \`manifest.txt\`（与 \`manifest.json\` 字节一致）的 Ed25519 签名与版本号，再按各镜像的精确来源白名单与 SHA-256 流式下载验证安装包或前端资源包，不依赖代码托管平台登录态。
+客户端通过内置公钥校验 \`manifest.txt\`（与 \`manifest.json\` 字节一致）的 Ed25519 签名与版本号，再按各镜像的精确来源白名单与 SHA-256 流式下载验证完整应用安装包，不依赖代码托管平台登录态。
 
 ## 分发文件
 
@@ -311,9 +370,6 @@ manifest.txt          # 主签名清单（兼容 raw.gitcode.com 与 raw.githubu
 manifest.json         # 同内容签名清单（兼容旧客户端）
 history/
   <revision>-<payload-sha256>.json
-frontends/            # 仅在发布独立前端更新时存在
-  <sha256>.json
-  <sha256>.txt
 \`\`\`
 
 - \`manifest.txt\` 与 \`manifest.json\` 为同一份最新签名目录，GitHub 与 GitCode 镜像保持字节一致。
@@ -332,8 +388,6 @@ export async function prepareAppUpdateBranch({
   installerPath,
   notesPath,
   sourcePath,
-  frontendBuildPath = path.join(root, 'packaging', 'frontend-build.json'),
-  frontendBuild,
   privateKeyPath,
   privateKeyPem,
   branchDir,
@@ -350,6 +404,8 @@ export async function prepareAppUpdateBranch({
   requestTimeoutMs = 20_000,
   validators: providedValidators,
   workDir,
+  maxHistoryBytes = MAX_HISTORY_BYTES,
+  writeHistoryTempFile,
 }) {
   validateReleaseVersion(version)
   if (!branchDir) throw new Error('必须指定 --branch-dir')
@@ -361,17 +417,6 @@ export async function prepareAppUpdateBranch({
     throw new Error('安装包必须是有效的普通文件')
   }
   const installerSize = installerInfo.size
-
-  const baselineFrontend = frontendBuild ?? JSON.parse(await readFile(frontendBuildPath, 'utf8'))
-  if (
-    !object(baselineFrontend)
-    || !Number.isSafeInteger(baselineFrontend.revision)
-    || baselineFrontend.revision < 1
-    || !Number.isSafeInteger(baselineFrontend.bridgeVersion)
-    || baselineFrontend.bridgeVersion < 1
-  ) {
-    throw new Error('无效的 packaging/frontend-build.json 配置')
-  }
 
   const tempRoot = await mkdtemp(path.join(await realpath(os.tmpdir()), 'fy1sync-app-update-'))
   let createdTempKeyPath = null
@@ -410,7 +455,7 @@ export async function prepareAppUpdateBranch({
       existingCatalog,
       presentManifestNames,
       maxRevision,
-    } = await readExistingBranchState(resolvedBranchDir, validators, source)
+    } = await readExistingBranchState(resolvedBranchDir, validators, source, maxHistoryBytes)
 
     const installerName = `Fy1Sync-${version}-win-x64-nsis.exe`
     const githubUrl = `https://github.com/${githubOwner}/${githubRepo}/releases/download/v${version}/${installerName}`
@@ -457,16 +502,8 @@ export async function prepareAppUpdateBranch({
     }
 
     const notes = sanitizeReleaseNotes(await readFile(notesPath, 'utf8'))
-    const dropFrontend = Boolean(
-      existingCatalog?.frontend && (
-        validators.compareAppVersions(version, existingCatalog.frontend.maxAppVersion) > 0
-        || validators.compareAppVersions(version, existingCatalog.frontend.minAppVersion) < 0
-        || existingCatalog.frontend.bridgeVersion !== baselineFrontend.bridgeVersion
-        || existingCatalog.frontend.revision <= baselineFrontend.revision
-      ),
-    )
 
-    if (existingCatalog?.application?.version === version && !dropFrontend) {
+    if (existingCatalog?.application?.version === version && !existingCatalog.hasLegacyFrontend) {
       const sha256 = await fileSha256(installerPath)
       const candidate = {
         version,
@@ -517,16 +554,17 @@ export async function prepareAppUpdateBranch({
       sourcePath: path.resolve(sourcePath),
       catalogRevision: maxRevision + 1,
       previousManifest,
+      previousHistoryDir: resolvedBranchDir,
       applicationDescriptorPath,
       installerPath: path.resolve(installerPath),
-      dropFrontend,
       validators,
+      maxHistoryBytes,
     })
 
-    if (result.catalog.frontend) {
-      await cp(path.join(stageDir, 'frontends'), path.join(resolvedBranchDir, 'frontends'), { recursive: true })
-    }
-    await cp(path.join(stageDir, 'history'), path.join(resolvedBranchDir, 'history'), { recursive: true })
+    await syncImmutableHistoryFiles(path.join(stageDir, 'history'), resolvedBranchDir, validators, source, {
+      maxHistoryBytes,
+      ...(writeHistoryTempFile ? { writeTempFile: writeHistoryTempFile } : {}),
+    })
     for (const name of MANIFEST_FILENAMES) {
       await cp(path.join(stageDir, name), path.join(resolvedBranchDir, name))
     }

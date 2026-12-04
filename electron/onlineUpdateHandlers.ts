@@ -6,9 +6,7 @@ import type { OnlineUpdateService } from './onlineUpdateService'
 interface Options {
   service: Pick<OnlineUpdateService, 'state' | 'setSource' | 'check' | 'download' | 'cancel'>
   isPrimary: (senderId: number | undefined) => boolean
-  apply: (kind: OnlineUpdateKind) => Promise<boolean>
-  rollback: () => Promise<boolean>
-  healthy: (bridgeVersion: number) => boolean
+  apply: () => Promise<boolean>
 }
 const invalid = (): never => { throw new FeatureApiError('invalid-arguments') }
 function noArgs(value: unknown): void { if (value !== undefined) invalid() }
@@ -19,7 +17,7 @@ function field(raw: unknown, key: string): unknown {
 }
 function kind(raw: unknown): OnlineUpdateKind {
   const value = field(raw, 'kind')
-  return value === 'frontend' || value === 'application' ? value : invalid()
+  return value === 'application' ? value : invalid()
 }
 
 /** Downloads and native lifecycle changes are available only to the primary app frame. */
@@ -42,7 +40,7 @@ export function createOnlineUpdateHandlers(options: Options): FeatureHandlers {
   }
   const quiescent = () => {
     const state = options.service.state()
-    if (state.phase === 'checking' || state.frontend.phase === 'downloading' || state.application.phase === 'downloading') throw new FeatureApiError('busy')
+    if (state.phase === 'checking' || state.application.phase === 'downloading') throw new FeatureApiError('busy')
     return state
   }
   return {
@@ -54,24 +52,17 @@ export function createOnlineUpdateHandlers(options: Options): FeatureHandlers {
       return options.service.setSource(id)
     },
     checkOnlineUpdate: (args, context) => { mutable(context); noArgs(args); return options.service.check() },
-    downloadOnlineUpdate: (args, context) => { mutable(context); return options.service.download(kind(args)) },
+    downloadOnlineUpdate: (args, context) => {
+      mutable(context)
+      kind(args)
+      return options.service.download()
+    },
     cancelOnlineUpdate: (args, context) => { mutable(context); noArgs(args); return options.service.cancel() },
     applyOnlineUpdate: (args, context) => {
       mutable(context)
-      const target = kind(args)
-      if (quiescent()[target].phase !== 'ready') throw new FeatureApiError('not-available')
-      return transition(() => options.apply(target))
-    },
-    rollbackFrontendUpdate: (args, context) => {
-      mutable(context); noArgs(args)
-      if (!quiescent().canRollbackFrontend) throw new FeatureApiError('not-available')
-      return transition(options.rollback)
-    },
-    reportFrontendReady: (args, context) => {
-      primary(context)
-      const bridgeVersion = field(args, 'bridgeVersion')
-      if (typeof bridgeVersion !== 'number' || !Number.isSafeInteger(bridgeVersion) || bridgeVersion < 1) return invalid()
-      return { accepted: options.healthy(bridgeVersion) }
+      kind(args)
+      if (quiescent().application.phase !== 'ready') throw new FeatureApiError('not-available')
+      return transition(options.apply)
     },
   }
 }

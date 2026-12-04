@@ -334,9 +334,6 @@ jobs:
             --key "$key_file" \
             "${extra_flags[@]}"
           git -C "$branch_dir" add manifest.json manifest.txt history README.md
-          if [ -d "$branch_dir/frontends" ]; then
-            git -C "$branch_dir" add frontends
-          fi
           if ! git -C "$branch_dir" diff --cached --quiet; then
             git -C "$branch_dir" commit -m "release: publish signed app update manifest for v${version}"
           fi
