@@ -13,6 +13,7 @@ import { StreamFailureError } from '../server/networkFailure'
 
 class FakeChild extends EventEmitter {
   pid = 12345
+  stdin = new PassThrough()
   stderr = new PassThrough()
   stdout = new PassThrough()
   kill = vi.fn(() => { this.emit('close', null, 'SIGKILL'); return true })
@@ -1848,4 +1849,337 @@ describe('opt-in real long GOP readiness', () => {
       await manager.dispose()
     }
   }, 50_000)
+})
+
+describe('BufferManager RTMP direct streams', () => {
+  const rtmpInput = (overrides: Partial<import('./bufferManager').BufferInput> = {}): import('./bufferManager').BufferInput => ({
+    url: 'rtmp://live.example.com/live/secret-key',
+    rtmp: { url: 'rtmp://live.example.com/live/secret-key' },
+    ...overrides,
+  })
+
+  async function writeFmp4Manifest(
+    f: Awaited<ReturnType<typeof fixture>>,
+    commandIndex: number,
+    durations: number[],
+    options: { emitVideoProgress?: boolean; emitAudioOnlyProgress?: boolean } = {},
+  ) {
+    const command = f.commands[commandIndex]!, manifest = command.args.at(-1)!, directory = path.dirname(manifest)
+    const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]
+    await writeFile(path.join(directory, `init_${run}.mp4`), 'init')
+    const lines = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:7',
+      '#EXT-X-TARGETDURATION:60',
+      '#EXT-X-MEDIA-SEQUENCE:0',
+      `#EXT-X-MAP:URI="init_${run}.mp4"`,
+    ]
+    for (let index = 0; index < durations.length; index++) {
+      const filename = `segment_${run}_${String(index).padStart(9, '0')}.m4s`
+      await writeFile(path.join(directory, filename), `m4s ${index}`)
+      lines.push(`#EXTINF:${durations[index]},`, filename)
+    }
+    await writeFile(manifest, lines.join('\n') + '\n')
+    if (options.emitVideoProgress) {
+      f.children[commandIndex]!.stdout.write('frame=60\nout_time_us=4000000\nprogress=continue\n')
+    } else if (options.emitAudioOnlyProgress) {
+      f.children[commandIndex]!.stdout.write('out_time_us=4000000\nprogress=continue\n')
+    }
+    return directory
+  }
+
+  it('builds RTMP fMP4 copy-mux arguments with optional HEVC hvc1 tag and without aac_adtstoasc', () => {
+    const avcArgs = buildFfmpegArgs(rtmpInput(), '/tmp/buf', 0)
+    expect(avcArgs).toContain('-f')
+    expect(avcArgs).toContain('flv')
+    expect(avcArgs).toContain('pipe:0')
+    expect(avcArgs).toContain('fmp4')
+    expect(avcArgs).not.toContain('hvc1')
+    expect(avcArgs).not.toContain('aac_adtstoasc')
+
+    const hevcArgs = buildFfmpegArgs(rtmpInput({ videoCodec: 'hevc' }), '/tmp/buf', 1)
+    expect(hevcArgs).toContain('-tag:v')
+    expect(hevcArgs).toContain('hvc1')
+    expect(hevcArgs).not.toContain('aac_adtstoasc')
+
+    expect(() => buildFfmpegArgs({
+      ...rtmpInput(),
+      adaptive: {
+        videoUrl: 'https://v.example/video',
+        audioUrl: 'https://a.example/audio',
+        videoContainer: 'mp4',
+        height: 1080,
+      },
+    }, '/tmp/buf', 0)).toThrow()
+    expect(() => buildFfmpegArgs(rtmpInput({ url: 'http://not-rtmp.example/live.flv' }), '/tmp/buf', 0)).toThrow()
+  })
+
+  it('withholds RTMP publication and audioOnly state when expectVideo=true until video frame progress arrives', async () => {
+    const published: Array<{ url: string; generation: string; containerRotated: boolean }> = []
+    let releasePull!: () => void
+    const pullDone = new Promise<void>(resolve => { releasePull = resolve })
+    const pullRtmp: NonNullable<BufferManagerOptions['pullRtmp']> = vi.fn(async (_source, options) => {
+      options.createOutput?.({ hasVideo: true, hasAudio: true, videoCodec: 'other' })
+      await pullDone
+      return { kind: 'ended' as const }
+    })
+    const f = await fixture({ pullRtmp, maxReconnects: 0 })
+    const started = await f.manager.start('official', async () => rtmpInput({
+      onRunPublished: info => published.push(info),
+    }))
+    await until(() => f.children.length === 1)
+
+    // Seal fMP4 segments BEFORE any frame>0 arrives -> must NOT publish or mark ready/audioOnly.
+    await writeFmp4Manifest(f, 0, [2, 2], { emitVideoProgress: false })
+    await f.clock.advance(100)
+    await drain()
+    expect(published).toHaveLength(0)
+    expect(f.current().state).toBe('buffering')
+    expect(f.current().audioOnly).toBeUndefined()
+    expect((await f.manager.handle(new Request(started.url))).status).toBe(200)
+    expect(await (await f.manager.handle(new Request(started.url))).text()).not.toContain('.m4s')
+
+    // Once frame>0 arrives, immediately publishes & transitions to ready.
+    f.children[0]!.stdout.write('frame=1\nout_time_us=4000000\nprogress=continue\n')
+    await until(() => f.current().state === 'ready')
+    expect(published).toHaveLength(1)
+    expect(f.current()).toMatchObject({ state: 'ready', hasVideo: true, completeSegments: 2 })
+    expect(await (await f.manager.handle(new Request(started.url))).text()).toContain('segment_0_000000000.m4s')
+    releasePull()
+  })
+
+  it('relaunches cleanly without emitting failed when delayed video arrives on an audio-only RTMP run', async () => {
+    let call = 0
+    const releaseRun1 = { fn: () => {} }
+    const pullRtmp: NonNullable<BufferManagerOptions['pullRtmp']> = vi.fn(async (source, options) => {
+      call += 1
+      if (call === 1) {
+        const out = options.createOutput?.({ hasVideo: false, hasAudio: true })
+        out?.end()
+        source.onMediaHint?.({ expectVideo: true, relaunch: true })
+        return { kind: 'media-hint-relaunch' as const }
+      }
+      options.createOutput?.({ hasVideo: true, hasAudio: true, videoCodec: 'other' })
+      await new Promise<void>(resolve => { releaseRun1.fn = resolve })
+      return { kind: 'ended' as const }
+    })
+    const f = await fixture({ pullRtmp, maxReconnects: 0 })
+    await f.manager.start('official', async () => rtmpInput())
+    await until(() => f.children.length === 1 && f.clock.timers.size > 0)
+    await f.clock.advance(10)
+    await until(() => f.children.length === 2)
+
+    expect(f.states.some(state => state.state === 'failed')).toBe(false)
+    await writeFmp4Manifest(f, 1, [2, 2], { emitVideoProgress: true })
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+    expect(f.current()).toMatchObject({ state: 'ready', hasVideo: true })
+    releaseRun1.fn()
+  })
+
+  it('preserves real stderrFailure instead of overwriting with missing-video media-format-invalid when expectVideo=true', async () => {
+    const pullRtmp: NonNullable<BufferManagerOptions['pullRtmp']> = vi.fn(async (_source, options) => {
+      const out = options.createOutput?.({ hasVideo: true, hasAudio: true, videoCodec: 'other' })
+      out?.end()
+      return { kind: 'ended' as const }
+    })
+    const f = await fixture({ pullRtmp, maxReconnects: 0 })
+    await f.manager.start('official', async () => rtmpInput())
+    await until(() => f.children.length === 1)
+
+    // Write real TLS certificate failure on stderr BEFORE audio-only progress=continue.
+    f.children[0]!.stderr.write('certificate verify failed\n')
+    f.children[0]!.stdout.write('out_time_us=2000000\nprogress=continue\n')
+    f.children[0]!.emit('close', 1, null)
+    await until(() => f.current().state === 'failed')
+    expect(f.current().failure?.code).toBe('tls-certificate')
+
+    // Reverse arrival order: audio-only progress=continue arrives FIRST (triggering finishRun),
+    // THEN real stderr failure arrives before child close completes -> real stderrFailure must STILL win!
+    let releaseKill!: () => void
+    const reversePull: NonNullable<BufferManagerOptions['pullRtmp']> = vi.fn(async (_source, options) => {
+      options.createOutput?.({ hasVideo: true, hasAudio: true, videoCodec: 'other' })
+      await new Promise<void>(() => {})
+      return { kind: 'ended' as const }
+    })
+    const fRev = await fixture({
+      pullRtmp: reversePull,
+      maxReconnects: 0,
+      killTree: vi.fn(async child => {
+        await new Promise<void>(resolve => { releaseKill = resolve })
+        child.kill('SIGKILL')
+      }),
+    })
+    await fRev.manager.start('official', async () => rtmpInput())
+    await until(() => fRev.children.length === 1)
+    fRev.children[0]!.stdout.write('out_time_us=2000000\nprogress=continue\n')
+    await until(() => Boolean(releaseKill))
+    // Deliver stderr error while run.finishing is already true, before child closes.
+    fRev.children[0]!.stderr.write('certificate verify failed\n')
+    releaseKill()
+    await until(() => fRev.current().state === 'failed')
+    expect(fRev.current().failure?.code).toBe('tls-certificate')
+  })
+
+  it('cleans up unpublished video-gated RTMP artifacts on disk without deleting active published segments, and honors rtmp.maxRedirects=0 through BufferManager', async () => {
+    let runIndex = 0
+    let releaseRun0!: () => void
+    const seenMaxRedirects: Array<number | undefined> = []
+    const pullRtmp: NonNullable<BufferManagerOptions['pullRtmp']> = vi.fn(async (_source, options) => {
+      seenMaxRedirects.push(options.maxRedirects)
+      runIndex += 1
+      if (runIndex === 1) {
+        options.createOutput?.({ hasVideo: true, hasAudio: true, videoCodec: 'other' })
+        await new Promise<void>(resolve => { releaseRun0 = resolve })
+        return { kind: 'ended' as const }
+      }
+      options.createOutput?.({ hasVideo: true, hasAudio: true, videoCodec: 'other' })
+      await new Promise<void>(() => {})
+      return { kind: 'ended' as const }
+    })
+    const f = await fixture({ pullRtmp, maxReconnects: 1, backoffMs: [50] })
+    await f.manager.start('official', async () => rtmpInput({
+      rtmp: { url: 'rtmp://live.example.com/live/secret-key', maxRedirects: 0 },
+    }))
+    await until(() => f.children.length === 1)
+    expect(seenMaxRedirects[0]).toBe(0)
+
+    // Run 0 publishes init_0.mp4 + segment_0_000000000.m4s cleanly.
+    const dir = await writeFmp4Manifest(f, 0, [2, 2], { emitVideoProgress: true })
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+
+    // Run 0 disconnects -> Run 1 writes video-gated init_1.mp4 + segment_1_000000000.m4s WITHOUT frame>0, then exits.
+    releaseRun0()
+    f.children[0]!.emit('close', 1, null)
+    await until(() => f.current().state === 'reconnecting')
+    await f.clock.advance(50)
+    await until(() => f.children.length === 2)
+    await writeFmp4Manifest(f, 1, [2], { emitVideoProgress: false })
+    await f.clock.advance(100)
+    f.children[1]!.emit('close', 1, null)
+    await until(() => f.current().state === 'failed')
+
+    // Unpublished Run 1 files are removed while Run 0's published files stay intact.
+    const remaining = await readdir(dir)
+    expect(remaining).toContain('init_0.mp4')
+    expect(remaining).toContain('segment_0_000000000.m4s')
+    expect(remaining).not.toContain('init_1.mp4')
+    expect(remaining).not.toContain('segment_1_000000000.m4s')
+    expect(remaining).not.toContain('raw_1.m3u8')
+  })
+
+  it('clears a stale HEVC codec hint and respawns without -tag:v hvc1 when delayed AVC arrives after HEVC reconnect', async () => {
+    let call = 0
+    const seenCodecHints: Array<'hevc' | undefined> = []
+    let releaseFinal!: () => void
+    let releaseRun0!: () => void
+    const pullRtmp: NonNullable<BufferManagerOptions['pullRtmp']> = vi.fn(async (source, options) => {
+      call += 1
+      seenCodecHints.push(source.videoCodecHint)
+      if (call === 1) {
+        options.createOutput?.({ hasVideo: true, hasAudio: true, videoCodec: 'hevc' })
+        source.onMediaHint?.({ expectVideo: true, videoCodec: 'hevc', relaunch: false })
+        await new Promise<void>(resolve => { releaseRun0 = resolve })
+        return { kind: 'ended' as const }
+      }
+      if (call === 2) {
+        // Reconnect starts with stale hevc hint, then sees delayed AVC -> clears hint & requests relaunch.
+        options.createOutput?.({ hasVideo: false, hasAudio: true, ...(source.videoCodecHint ? { videoCodec: source.videoCodecHint } : {}) })
+        source.onMediaHint?.({ expectVideo: true, videoCodec: null, relaunch: true })
+        return { kind: 'media-hint-relaunch' as const }
+      }
+      options.createOutput?.({ hasVideo: true, hasAudio: true, videoCodec: 'other' })
+      await new Promise<void>(resolve => { releaseFinal = resolve })
+      return { kind: 'ended' as const }
+    })
+    const f = await fixture({ pullRtmp, maxReconnects: 3, backoffMs: [50] })
+    await f.manager.start('official', async () => rtmpInput())
+    await until(() => f.children.length === 1)
+    expect(f.commands[0]!.args).toContain('hvc1')
+
+    // Publish run 0 and trigger reconnect -> Run 1 inherits stale hevc hint.
+    await writeFmp4Manifest(f, 0, [2, 2], { emitVideoProgress: true })
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+    releaseRun0()
+    f.children[0]!.emit('close', 1, null)
+    await until(() => f.current().state === 'reconnecting')
+    await f.clock.advance(50)
+    await until(() => f.children.length === 2)
+    expect(seenCodecHints[1]).toBe('hevc')
+    expect(f.commands[1]!.args).toContain('hvc1')
+
+    // Run 1 finishes with media-hint-relaunch after signaling videoCodec: null -> Run 2 spawns WITHOUT hvc1!
+    await until(() => f.clock.timers.size > 0)
+    await f.clock.advance(10)
+    await until(() => f.children.length === 3)
+    expect(seenCodecHints[2]).toBeUndefined()
+    expect(f.commands[2]!.args).not.toContain('hvc1')
+    releaseFinal()
+  })
+
+  it('supports staged RTMP commit and discard while preserving the active stream', async () => {
+    const releases: Array<() => void> = []
+    const pullRtmp: NonNullable<BufferManagerOptions['pullRtmp']> = vi.fn(async (_source, options) => {
+      options.createOutput?.({ hasVideo: true, hasAudio: true, videoCodec: 'other' })
+      await new Promise<void>(resolve => { releases.push(resolve) })
+      return { kind: 'ended' as const }
+    })
+    const f = await fixture({ pullRtmp })
+    const active = await start(f, vi.fn(async () => ({ url: 'https://cdn.example/active.flv' })))
+    await writeManifest(f, 0, [2, 2])
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+
+    // Stage RTMP candidate 1 and discard -> active stream stays alive.
+    const cand1 = await f.manager.stage('official', async () => rtmpInput())
+    await until(() => f.children.length === 2)
+    await cand1.discard()
+    expect(f.children[1]!.kill).toHaveBeenCalled()
+    expect((await f.manager.handle(new Request(active.url))).status).toBe(200)
+
+    // Stage RTMP candidate 2, wait for ready, commit -> swaps atomically.
+    const stagedStates: BufferState[] = []
+    const cand2 = await f.manager.stage('official', async () => rtmpInput(), state => stagedStates.push(state))
+    await until(() => f.children.length === 3)
+    await writeFmp4Manifest(f, 2, [2, 2], { emitVideoProgress: true })
+    await f.clock.advance(100)
+    await until(() => stagedStates.some(state => state.state === 'ready'))
+    const committed = cand2.commit()
+    expect(committed.url).not.toBe(active.url)
+    expect((await f.manager.handle(new Request(committed.url))).status).toBe(200)
+    expect((await f.manager.handle(new Request(active.url))).status).toBe(404)
+    for (const release of releases) release()
+  })
+
+  it('fails fast on deterministic RTMP failures while retrying transient rtmp-rejected errors', async () => {
+    for (const failure of [
+      { stage: 'connect' as const, code: 'rtmp-encrypted-unsupported', message: '不支持加密 RTMP', nonRetryable: true },
+      { stage: 'connect' as const, code: 'media-network-boundary', message: '拒绝私网访问' },
+      { stage: 'connect' as const, code: 'tls-certificate', message: '证书校验失败' },
+      { stage: 'connect' as const, code: 'rtmp-rejected', message: '鉴权拒绝', nonRetryable: true },
+    ]) {
+      const pullRtmp: NonNullable<BufferManagerOptions['pullRtmp']> = vi.fn(async () => { throw new StreamFailureError(failure) })
+      const f = await fixture({ pullRtmp, maxReconnects: 3, backoffMs: [50] })
+      await f.manager.start('official', async () => rtmpInput())
+      await until(() => f.current().state === 'failed')
+      expect(f.current()).toMatchObject({ retriesRemaining: 0, failure: { code: failure.code } })
+      await f.clock.advance(500)
+      expect(pullRtmp).toHaveBeenCalledTimes(1)
+    }
+
+    // Transient rtmp-rejected (without nonRetryable) still retries.
+    let attempts = 0
+    const pullTransient: NonNullable<BufferManagerOptions['pullRtmp']> = vi.fn(async () => {
+      attempts += 1
+      throw new StreamFailureError({ stage: 'connect', code: 'rtmp-rejected', message: '临时拒绝' })
+    })
+    const fRetry = await fixture({ pullRtmp: pullTransient, maxReconnects: 1, backoffMs: [50] })
+    await fRetry.manager.start('official', async () => rtmpInput())
+    await until(() => fRetry.current().state === 'reconnecting')
+    await fRetry.clock.advance(50)
+    await until(() => fRetry.current().state === 'failed')
+    expect(attempts).toBe(2)
+  })
 })

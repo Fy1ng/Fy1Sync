@@ -34,9 +34,96 @@ describe('last loaded sources', () => {
     expect(lastSource({ ...descriptor, input, platform: 'direct' })).toBeNull()
   })
 
-  it('does not retain local files, but accepts a reusable media URL with a custom port', () => {
+  it('does not retain local files or RTMP/RTMPS URLs (with or without query), and actively scrubs pre-existing RTMP entries', () => {
     expect(lastSource({ ...descriptor, platform: 'file', kind: 'file', input: 'video.mp4' })).toBeNull()
     expect(lastSource({ ...descriptor, platform: 'direct', input: 'http://localhost:8080/live.m3u8' })?.input).toBe('http://localhost:8080/live.m3u8')
+    expect(lastSource({ ...descriptor, platform: 'direct', input: 'rtmp://127.0.0.1/live/STREAM_KEY' })).toBeNull()
+    expect(lastSource({ ...descriptor, platform: 'direct', input: 'rtmps://pull.example.com/live/STREAM_KEY?token=1' })).toBeNull()
+
+    // Direct saveLastSources call must also refuse to persist RTMP entries.
+    const storage = memory()
+    saveLastSources({
+      official: { input: 'rtmp://127.0.0.1/live/SECRET_KEY', platform: 'direct', label: 'RTMP' },
+      commentary: lastSource(descriptor)!,
+    }, storage)
+    expect(storage.getItem()).not.toContain('SECRET_KEY')
+    expect(storage.getItem()).not.toContain('rtmp://')
+    expect(loadLastSources(storage)).toEqual({ commentary: lastSource(descriptor) })
+
+    // Pre-existing RTMP entry alongside a valid role is actively scrubbed from storage on load.
+    storage.setItem(LAST_SOURCES_STORAGE_KEY, JSON.stringify({
+      version: 1,
+      sources: {
+        official: { input: 'rtmps://pull.example.com/live/LEGACY_SECRET', platform: 'direct', label: 'Legacy' },
+        commentary: lastSource(descriptor),
+      },
+    }))
+    expect(loadLastSources(storage)).toEqual({ commentary: lastSource(descriptor) })
+    expect(storage.getItem()).not.toContain('LEGACY_SECRET')
+
+    // Read-only storage write failure during scrub must still return valid sibling roles.
+    const readOnly = {
+      getItem: () => JSON.stringify({
+        version: 1,
+        sources: {
+          official: lastSource(descriptor),
+          commentary: { input: 'rtmp://127.0.0.1/live/RO_SECRET', platform: 'direct', label: 'RO' },
+        },
+      }),
+      setItem: () => { throw new Error('quota exceeded') },
+    }
+    expect(loadLastSources(readOnly)).toEqual({ official: lastSource(descriptor) })
+
+    // Oversized (>32 KiB) or corrupt JSON containing rtmp:// is actively scrubbed.
+    storage.setItem(LAST_SOURCES_STORAGE_KEY, `{"broken":"rtmp://host/live/CORRUPT_SECRET`)
+    expect(loadLastSources(storage)).toEqual({})
+    expect(storage.getItem()).not.toContain('CORRUPT_SECRET')
+
+    storage.setItem(LAST_SOURCES_STORAGE_KEY, `rtmp://host/live/HUGE_SECRET/${'x'.repeat(33_000)}`)
+    expect(loadLastSources(storage)).toEqual({})
+    expect(storage.getItem()).not.toContain('HUGE_SECRET')
+
+    // Valid HTTP source carrying an RTMP URL/key inside its custom label is scrubbed on both save and load.
+    const httpWithRtmpLabel: MediaDescriptor = {
+      platform: 'direct',
+      kind: 'hls',
+      url: 'app://app/buffer/direct/index.m3u8',
+      input: 'https://cdn.example.com/live/main.m3u8',
+      label: '主路 rtmps://edge.example.com:8443/live/LABEL_SECRET_KEY?token=1',
+      customLabel: true,
+      loop: false,
+      viaProxy: false,
+    }
+    const sanitized = lastSource(httpWithRtmpLabel)
+    expect(sanitized).toEqual({
+      input: 'https://cdn.example.com/live/main.m3u8',
+      platform: 'direct',
+      label: '主路',
+      customLabel: true,
+    })
+    saveLastSources({ official: { input: 'https://cdn.example.com/live/main.m3u8', platform: 'direct', label: '备份 rtmp://push.example/live/SAVE_SECRET', customLabel: true } }, storage)
+    expect(storage.getItem()).not.toMatch(/SAVE_SECRET|rtmp:\/\//i)
+
+    storage.setItem(LAST_SOURCES_STORAGE_KEY, JSON.stringify({
+      version: 1,
+      sources: {
+        official: {
+          input: 'https://cdn.example.com/live/main.m3u8',
+          platform: 'direct',
+          label: '旧标签 rtmps://edge.example.com/live/LEGACY_LABEL_SECRET',
+          customLabel: true,
+        },
+      },
+    }))
+    expect(loadLastSources(storage)).toEqual({
+      official: {
+        input: 'https://cdn.example.com/live/main.m3u8',
+        platform: 'direct',
+        label: '旧标签',
+        customLabel: true,
+      },
+    })
+    expect(storage.getItem()).not.toMatch(/LEGACY_LABEL_SECRET|rtmps?:\/\//i)
   })
 
   it('retains valid slots when the other slot is invalid, and tolerates corrupt storage', () => {

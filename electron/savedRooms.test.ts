@@ -651,4 +651,62 @@ describe('saved room validation', () => {
       expect(() => fixture().store.remove(input)).toThrow('收藏信息无效')
     },
   )
+
+  it('allows valid RTMP/RTMPS direct favorites, rejects explicit headers on save, and strips legacy RTMP headers on disk load', () => {
+    const f = fixture()
+    const saved = f.store.save({
+      role: 'official',
+      platform: 'direct',
+      input: 'rtmps://live.example.com/app/stream-key',
+      label: 'RTMP 收藏',
+    })
+    expect(saved).toMatchObject({ platform: 'direct', input: 'rtmps://live.example.com/app/stream-key', label: 'RTMP 收藏' })
+    expect(saved.headers).toBeUndefined()
+
+    expect(() => f.store.save({
+      role: 'official',
+      platform: 'direct',
+      input: 'rtmp://live.example.com/app/with-headers',
+      label: '带头 RTMP',
+      headers: { Referer: 'https://example.com/' },
+    })).toThrow('收藏信息无效')
+    expect(() => f.store.save({
+      role: 'official',
+      platform: 'direct',
+      input: 'rtmp://live.example.com/app/empty-headers',
+      label: '空头 RTMP',
+      headers: {},
+    })).toThrow('收藏信息无效')
+
+    // Legacy on-disk RTMP room carrying HTTP headers strips headers while preserving the room and sibling rooms.
+    const legacyFile = fixture()
+    fs.mkdirSync(path.dirname(legacyFile.file), { recursive: true })
+    fs.writeFileSync(legacyFile.file, JSON.stringify({
+      version: 1,
+      rooms: [
+        {
+          id: 'rtmp-legacy',
+          role: 'official',
+          platform: 'direct',
+          input: 'rtmp://legacy.example.com/live/key',
+          label: '旧版 RTMP',
+          headers: { Referer: 'https://legacy.example.com/' },
+          savedAt: 2000,
+        },
+        {
+          id: 'http-direct',
+          role: 'official',
+          platform: 'direct',
+          input: 'https://cdn.example.com/live.flv',
+          label: 'HTTP 直链',
+          headers: { Referer: 'https://cdn.example.com/' },
+          savedAt: 1000,
+        },
+      ],
+    }))
+    const loaded = legacyFile.create().list()
+    expect(loaded).toHaveLength(2)
+    expect(loaded.find(room => room.id === 'rtmp-legacy')?.headers).toBeUndefined()
+    expect(loaded.find(room => room.id === 'http-direct')?.headers).toEqual({ Referer: 'https://cdn.example.com/' })
+  })
 })

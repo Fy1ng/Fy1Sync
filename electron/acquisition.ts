@@ -3,19 +3,21 @@ import { createDouyuRoomResolver, type ResolveDouyuRoom } from '../server/platfo
 import type { AcquisitionService } from '../server/api'
 import { createResolverDeps, sanitizedFailure } from '../server/api'
 import { mediaRequestPolicy, type ProxyConfig } from '../server/config'
-import type { MediaAccess } from '../server/mediaAccess'
+import { mediaChild, mediaEntry, type MediaAccess } from '../server/mediaAccess'
 import { probeMediaKind } from '../server/mediaProbe'
 import { inspectDirectHlsStream } from '../server/platforms/directHls'
 import { detectPlatform, resolveStream, type PlatformKind, type QualityOption, type ResolveResult, type ResolvedStream } from '../server/platforms'
 import type { ResolveFailure } from '../server/platforms/types'
 import { isYouTubeRefusal, YOUTUBE_REFUSALS, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
 import { normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
-import type { DirectStreamOptions } from '../src/core/directStream'
+import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/directStream'
+import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
 import { directNetwork, networkContext, type NetworkContext } from '../server/networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, type StreamFailure } from '../server/networkFailure'
 import { isStreamId, type StreamId } from './streamIdentity'
 import type { BufferInput, BufferManager, BufferStartOptions, BufferState, BufferStreamMetadata, StagedBuffer } from './bufferManager'
+import { createRtmpRedirectState, type RtmpRedirectState } from './rtmpClient'
 import type { LoginManager } from './login'
 import { getYouTubeExtractionBinding, youtubeSingleRouteDigest, type YtDlpDiagnostic } from './ytdlp'
 import type { AcquisitionDiagnosticRecorder, DiagnosticAttemptSink } from './diagnosticContracts'
@@ -673,6 +675,17 @@ export class Acquisition implements AcquisitionService {
       let notifyDeterministicRefusal: ((failure: StreamFailure) => void) | undefined
       let notifyAuthChanged: (() => void) | undefined
       let detachRunAuthWatcher: (() => void) | undefined
+      const initialRtmpParsed = attemptFirst.stream.platform === 'direct' && isRtmpScheme(attemptFirst.stream.url)
+        ? parseRtmpUrl(attemptFirst.stream.url)
+        : undefined
+      const rtmpAccess: MediaAccess | undefined = initialRtmpParsed?.ok
+        ? (attemptFirst.stream.mediaAccess ?? mediaEntry(initialRtmpParsed.url.href))
+        : undefined
+      const rtmpRedirectState: RtmpRedirectState | undefined = initialRtmpParsed?.ok
+        ? createRtmpRedirectState(initialRtmpParsed.url)
+        : undefined
+      let rtmpTargetUrl: string | undefined = initialRtmpParsed?.ok ? initialRtmpParsed.url.href : undefined
+      let rtmpRedirected = false
 
       const prepare = async (hlsOnly = false): Promise<BufferInput> => {
         detachRunAuthWatcher?.()
@@ -910,9 +923,11 @@ export class Acquisition implements AcquisitionService {
             }
           : baseRunNetwork
 
-        const headers = runResolvedStream.headers
-          ?? (runResolvedStream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined)
-        const media = !runResolvedStream.adaptive && this.deps.mediaInput
+        const isRtmpRun = runResolvedStream.platform === 'direct' && isRtmpScheme(runResolvedStream.url)
+        const headers = isRtmpRun
+          ? undefined
+          : (runResolvedStream.headers ?? (runResolvedStream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined))
+        const media = !isRtmpRun && !runResolvedStream.adaptive && this.deps.mediaInput
           ? await this.deps.mediaInput(runResolvedStream.url, headers, runNetwork, runResolvedStream.mediaAccess)
           : undefined
         if (!stillOwned()) {
@@ -920,7 +935,7 @@ export class Acquisition implements AcquisitionService {
           throw new Error('片源操作已取消')
         }
         let audioMedia: typeof media
-        if (!runResolvedStream.adaptive && runResolvedStream.audioUrl && this.deps.mediaInput) {
+        if (!isRtmpRun && !runResolvedStream.adaptive && runResolvedStream.audioUrl && this.deps.mediaInput) {
           try { audioMedia = await this.deps.mediaInput(runResolvedStream.audioUrl, headers, runNetwork, runResolvedStream.mediaAccess) }
           catch (error) { media?.release?.(); throw error }
           if (!stillOwned()) {
@@ -929,7 +944,7 @@ export class Acquisition implements AcquisitionService {
             throw new Error('片源操作已取消')
           }
         }
-        const route = media ? undefined : await runNetwork.route(runResolvedStream.url)
+        const route = isRtmpRun || media ? undefined : await runNetwork.route(runResolvedStream.url)
         if (!stillOwned()) {
           audioMedia?.release?.()
           media?.release?.()
@@ -1127,6 +1142,55 @@ export class Acquisition implements AcquisitionService {
             return refreshed.stream.adaptive
           }
           : undefined
+        if (isRtmpRun) {
+          const currentRtmpUrl = rtmpTargetUrl ?? runResolvedStream.url
+          const parsedRtmp = parseRtmpUrl(currentRtmpUrl)
+          if (!parsedRtmp.ok) {
+            throw new StreamFailureError({
+              stage: 'resolve',
+              code: parsedRtmp.reason === 'bad-scheme' ? 'bad-scheme' : 'invalid-url',
+              message: parsedRtmp.message,
+              nonRetryable: true,
+            })
+          }
+          const access = rtmpAccess
+            ? (rtmpRedirected ? mediaChild(rtmpAccess) : rtmpAccess)
+            : mediaEntry(parsedRtmp.url.href)
+          const redirectState = rtmpRedirectState ?? createRtmpRedirectState(parsedRtmp.url)
+          return {
+            url: parsedRtmp.url.href,
+            rtmp: {
+              url: parsedRtmp.url.href,
+              mediaAccess: access,
+              redirectState,
+              onRedirect: nextUrl => {
+                const parsed = parseRtmpUrl(nextUrl)
+                if (parsed.ok) {
+                  rtmpTargetUrl = parsed.url.href
+                  rtmpRedirected = true
+                }
+              },
+            },
+            fmp4: true,
+            aacAdtsToAsc: false,
+            network: runNetwork,
+            proxyUrl: '',
+            onRunPublished: ({ url: publishedUrl, generation: routeGen, containerRotated }) => {
+              applyPublishedRun(publishedUrl, routeGen, containerRotated)
+            },
+            onUrlRotated: (rotatedUrl, routeGen) => {
+              const active = this.activeSlots.get(role)
+              if (active && active.selection === selection && active.publicStream.url === rotatedUrl) return
+              applyPublishedRun(rotatedUrl, routeGen, true)
+            },
+            onStateChange: (state) => {
+              const active = this.activeSlots.get(role)
+              if (!active || active.selection !== selection) return
+              if (state.state === 'failed' || state.state === 'stopped') active.healthy = false
+              else active.healthy = true
+            },
+          }
+        }
         return {
           url: media?.url ?? runResolvedStream.url,
           ...(runResolvedStream.audioUrl ? { audioUrl: audioMedia?.url ?? runResolvedStream.audioUrl } : {}),
@@ -2370,6 +2434,9 @@ export class Acquisition implements AcquisitionService {
       youtubeMetadata?: { info?: unknown; onInfo?: (info: unknown) => void }
     } = {},
   ): Promise<ResolveResult> {
+    if (isRtmpScheme(input) && hasExplicitDirectHeaders(direct)) {
+      return { ok: false, failure: { code: 'unsupported-url', message: 'RTMP 直播流不支持自定义 HTTP 请求头' } }
+    }
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
     const detected = detectPlatform(input, platform)
     const adaptiveExtraction = extra.youtubeAdaptive ?? !hlsOnly
@@ -2408,7 +2475,8 @@ export class Acquisition implements AcquisitionService {
       }
       return sanitized
     }
-    if (network.media && result.stream.platform === 'direct') {
+    const isRtmp = result.stream.platform === 'direct' && isRtmpScheme(result.stream.url)
+    if (network.media && result.stream.platform === 'direct' && !isRtmp) {
       if (!/\.(?:m3u8?|mp4|m4v|m4s|webm|ogv|mov|mkv|flv|xs|ts|m2ts|aac)$/i.test(new URL(result.stream.url).pathname)) {
         result.stream.kind = await probeMediaKind(result.stream.url, result.stream.headers, this.deps.proxy, network, this.deps.fetchImpl)
       }
@@ -2418,6 +2486,11 @@ export class Acquisition implements AcquisitionService {
     }
     // Actual media connections own DNS and route validation; do not resolve the same target here.
     for (const raw of [result.stream.url, ...(result.stream.audioUrl ? [result.stream.audioUrl] : [])]) {
+      if (isRtmpScheme(raw)) {
+        const parsed = parseRtmpUrl(raw)
+        if (!parsed.ok) throw new ProxyError(parsed.reason === 'bad-scheme' ? 'bad-scheme' : 'invalid-url', parsed.message)
+        continue
+      }
       const checked = checkUrlSyntax(raw, mediaRequestPolicy(this.deps.proxy))
       if (!checked.ok) throw new ProxyError(checked.reason, '媒体地址未通过安全检查')
       if (checked.url.username || checked.url.password) throw new ProxyError('invalid-url', '媒体地址不能包含登录凭据')

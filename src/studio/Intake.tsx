@@ -11,6 +11,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft } from '../core/directStream'
+import { isRtmpScheme } from '../core/rtmpUrl'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import { DirectStreamFields } from './DirectStreamFields'
 import { Icon } from './kit'
@@ -79,7 +80,7 @@ export function Intake({ onClose, onSchedule, onFavorites, mode = 'overlay', pla
   }
   const submit = (): void => {
     if (!canSubmit || !role) return
-    const parsedDirect = parseDirectDraft(directDraft)
+    const parsedDirect = parseDirectDraft(directDraft, text)
     if (!parsedDirect.ok) {
       setDirectProblem(parsedDirect.message)
       setDirectOpen(true)
@@ -98,7 +99,7 @@ export function Intake({ onClose, onSchedule, onFavorites, mode = 'overlay', pla
     setPendingSubmissions(count => count + 1)
     void loader.loadInput(
       side,
-      submittedText.trim(),
+      isRtmpScheme(submittedText) ? submittedText : submittedText.trim(),
       bare !== null ? submittedPlatform! : undefined,
       ...(hasDirectOptions(parsedDirect.options) ? [parsedDirect.options] : []),
     ).then((ok) => {

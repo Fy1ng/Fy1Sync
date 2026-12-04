@@ -4489,4 +4489,92 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       await rm(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('acquires RTMP/RTMPS with shared access scope and redirect state, never probes HTTP, and rejects explicit headers', async () => {
+    const fetchImpl = vi.fn(async () => { throw new Error('RTMP must never trigger HTTP fetch/probe') })
+    const h = harness({ fetchImpl })
+    try {
+      const rtmpUrl = 'rtmps://stream.example.com/live/SECRET_STREAM_KEY?token=PRIVATE'
+      const first = await h.acquisition.resolve(rtmpUrl, 'direct', 'official', undefined, true, { label: '主舞台 RTMP' })
+      expect(first).toMatchObject({
+        ok: true,
+        stream: {
+          platform: 'direct',
+          kind: 'hls',
+          label: '主舞台 RTMP',
+          url: expect.stringContaining('app://app/buffer/'),
+        },
+      })
+      expect(JSON.stringify(first)).not.toMatch(/SECRET_STREAM_KEY|PRIVATE/)
+      expect(fetchImpl).not.toHaveBeenCalled()
+      expect(h.inputs[0]).toMatchObject({
+        url: rtmpUrl,
+        rtmp: { url: rtmpUrl },
+      })
+      expect(h.inputs[0]?.rtmp?.mediaAccess).toBeDefined()
+      expect(h.inputs[0]?.rtmp?.redirectState).toBeDefined()
+
+      // Reconnect shares the same MediaAccessScope and RtmpRedirectState across runs.
+      const reconnected = await h.reconnect()
+      expect(reconnected.rtmp?.mediaAccess).toBe(h.inputs[0]?.rtmp?.mediaAccess)
+      expect(reconnected.rtmp?.redirectState).toBe(h.inputs[0]?.rtmp?.redirectState)
+
+      // Explicit direct headers (even an empty object) are rejected for RTMP/RTMPS.
+      const rejectedWithHeader = await h.acquisition.resolve(rtmpUrl, 'direct', 'commentary', undefined, true, {
+        headers: { Referer: 'https://example.com/' },
+      })
+      expect(rejectedWithHeader).toMatchObject({ ok: false, failure: { code: 'unsupported-url' } })
+      const rejectedWithEmptyHeaders = await h.acquisition.resolve(rtmpUrl, 'direct', 'commentary', undefined, true, {
+        headers: {},
+      })
+      expect(rejectedWithEmptyHeaders).toMatchObject({ ok: false, failure: { code: 'unsupported-url' } })
+
+      // Service API also refuses raw control chars and explicit headers on RTMP.
+      const service = createDesktopService({ dataDir: '.', proxy: h.proxy, registerMedia: () => '', acquisition: h.acquisition })
+      expect(await service.invoke('resolve', {
+        input: 'rtmp://stream.example.com/live/key\n',
+        platform: 'direct',
+        role: 'commentary',
+      })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      expect(await service.invoke('resolve', {
+        input: 'rtmp://stream.example.com/live/key',
+        platform: 'direct',
+        role: 'commentary',
+        direct: { headers: {} },
+      })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      service.dispose()
+    } finally {
+      h.acquisition.dispose()
+    }
+  })
+
+  it('replaces an active stream with RTMP cleanly, updates redirect target across reconnects, and cancels/stops cleanly', async () => {
+    const h = harness()
+    try {
+      const initial = await h.acquisition.resolve('https://8.8.8.8/live.flv', 'direct', 'official')
+      expect(initial.ok).toBe(true)
+
+      const switched = await h.acquisition.resolve('rtmp://live.example.com/app/stream', 'direct', 'official')
+      expect(switched).toMatchObject({ ok: true, stream: { platform: 'direct', kind: 'hls', url: expect.stringContaining('app://app/buffer/') } })
+      const firstInput = h.inputs.at(-1)!
+      expect(firstInput.rtmp?.url).toBe('rtmp://live.example.com/app/stream')
+      // Simulate mid-playback 302 redirect callback -> next reconnect targets redirected URL on the same scope/state.
+      firstInput.rtmp?.onRedirect?.('rtmp://edge2.example.com/app/stream')
+      const reconnected = await h.reconnect()
+      expect(reconnected.rtmp?.url).toBe('rtmp://edge2.example.com/app/stream')
+      expect(reconnected.rtmp?.mediaAccess?.scope).toBe(firstInput.rtmp?.mediaAccess?.scope)
+      expect(reconnected.rtmp?.mediaAccess?.entry).toBe(false)
+      expect(reconnected.rtmp?.redirectState).toBe(firstInput.rtmp?.redirectState)
+
+      // Failed RTMP resolution (invalid URL) while active keeps the existing active RTMP slot intact.
+      const invalid = await h.acquisition.resolve('rtmp://live.example.com/missing-playpath', 'direct', 'official')
+      expect(invalid.ok).toBe(false)
+      expect(h.acquisition.describe('official')).toMatchObject({ platform: 'direct', kind: 'hls' })
+
+      await h.acquisition.stop('official')
+      expect(h.buffer.stop).toHaveBeenCalledWith('official')
+    } finally {
+      h.acquisition.dispose()
+    }
+  })
 })

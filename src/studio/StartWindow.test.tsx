@@ -296,4 +296,38 @@ describe('decoupled Start Menu and Player windows', () => {
     await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('dispatchPlayerAction', { kind: 'retry', role: 'official' }))
     pendingLoad.splice(0).forEach(resolve => resolve({ ok: true, value: { ok: true } }))
   })
+
+  it('does not reload a redacted RTMP origin-only descriptor from workspace snapshot on retry', async () => {
+    const featureSpy = vi.spyOn(apiClient, 'feature').mockImplementation(async (method) => {
+      if (method === 'getWorkspaceState') return { ok: true, value: makeWorkspace() } as never
+      return { ok: true, value: { ok: true } } as never
+    })
+    render(<SessionProvider session={makeSession()}><StartWindow /></SessionProvider>)
+    fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
+
+    const rtmpSlots = createEmptyWorkspaceSlots()
+    rtmpSlots.official = {
+      ...rtmpSlots.official,
+      status: 'error',
+      descriptor: {
+        kind: 'hls',
+        url: 'app://app/buffer/official/index.m3u8',
+        input: 'rtmps://edge.example.com:8443/',
+        label: 'RTMP 主舞台',
+        loop: false,
+        viaProxy: false,
+        platform: 'direct',
+      },
+      problem: { message: 'RTMP 连接中断', code: 'connection-failed' },
+    }
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'workspace', data: makeWorkspace({ playerOpen: false, playerPresented: false, slots: rtmpSlots }) })
+      }
+    })
+    const retryBtn = await screen.findByRole('button', { name: '重试' })
+    fireEvent.click(retryBtn)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(featureSpy).not.toHaveBeenCalledWith('dispatchPlayerAction', expect.objectContaining({ kind: 'load-input' }))
+  })
 })

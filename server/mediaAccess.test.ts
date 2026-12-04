@@ -33,6 +33,30 @@ describe('per-source media network authority', () => {
     expect(scope.permits(new URL('https://evil.example:8080/segment.ts'), ['127.0.0.1'], false)).toBe(false)
     expect(scope.permits(new URL('https://evil.example:8080/live.m3u8'), ['192.168.1.5'], true)).toBe(false)
   })
+  it('enforces the same hop-0 private IP protection, canonical default ports, and rebinding guard for RTMP/RTMPS', () => {
+    // Public RTMP/RTMPS hostname resolving to private IP on hop 0 MUST be rejected.
+    const rtmpPublic = new MediaAccessScope('rtmp://evil-rtmp.example/live/key')
+    expect(rtmpPublic.isExplicitLocalHost).toBe(false)
+    expect(rtmpPublic.origin).toBe('rtmp://evil-rtmp.example')
+    expect(rtmpPublic.permits(new URL('rtmp://evil-rtmp.example:1935/live/key'), ['127.0.0.1'], true)).toBe(false)
+    expect(rtmpPublic.permits(new URL('rtmp://evil-rtmp.example/live/key'), ['192.168.1.2'], true)).toBe(false)
+    expect(rtmpPublic.permits(new URL('rtmp://evil-rtmp.example:1935/live/key'), ['93.184.216.34'], true)).toBe(true)
+    expect(rtmpPublic.classifiedPublic).toBe(true)
+    expect(rtmpPublic.permits(new URL('rtmp://evil-rtmp.example/live/key'), ['127.0.0.1'], true)).toBe(false)
+
+    // Explicit local RTMP host allows its canonical origin (1935 === default), rejects other ports/hosts.
+    const rtmpLocal = new MediaAccessScope('rtmp://127.0.0.1:1935/live/obs')
+    expect(rtmpLocal.isExplicitLocalHost).toBe(true)
+    expect(rtmpLocal.origin).toBe('rtmp://127.0.0.1')
+    expect(rtmpLocal.permits(new URL('rtmp://127.0.0.1/live/obs'), ['127.0.0.1'], true)).toBe(true)
+    expect(rtmpLocal.permits(new URL('rtmp://127.0.0.1:1936/live/obs'), ['127.0.0.1'], false)).toBe(false)
+
+    // Non-default port :80 on rtmp:// stays distinct from default port 1935.
+    const rtmpPort80 = new MediaAccessScope('rtmp://127.0.0.1:80/live/obs')
+    expect(rtmpPort80.origin).toBe('rtmp://127.0.0.1:80')
+    expect(rtmpPort80.permits(new URL('rtmp://127.0.0.1:80/live/obs'), ['127.0.0.1'], true)).toBe(true)
+    expect(rtmpPort80.permits(new URL('rtmp://127.0.0.1:1935/live/obs'), ['127.0.0.1'], false)).toBe(false)
+  })
   it.each([
     '::1', '::', 'fc00::1', 'fe80::1', 'fec0::1',
     '::ffff:127.0.0.1', '::ffff:c0a8:101', '::ffff:0:127.0.0.1', '::ffff:0:c0a8:101',

@@ -5,8 +5,9 @@ import { isExtraStreamId, isStreamId, type StreamId } from './streamIdentity'
 import { detectPlatform, type PlatformKind, type ResolvedStream, type ResolveResult } from '../server/platforms'
 import { sanitizedFailure } from '../server/api'
 import { classifyNetworkFailure } from '../server/networkFailure'
-import { validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
+import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
 import { displayMediaInput, MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
+import { isRtmpScheme } from '../src/core/rtmpUrl'
 
 export interface OpenStreamInput { input: string; platform?: PlatformKind; quality?: string; preferAdaptive?: boolean; direct?: DirectStreamOptions }
 export interface StreamSessionView {
@@ -238,9 +239,12 @@ export function readOpenStream(raw: unknown): OpenStreamInput {
     || (value.platform !== undefined && !['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct'].includes(String(value.platform)))
     || (value.quality !== undefined && (typeof value.quality !== 'string' || !value.quality || value.quality.length > 128))
     || (value.preferAdaptive !== undefined && typeof value.preferAdaptive !== 'boolean')) throw new StreamSessionError('invalid-arguments')
+  const trimmed = value.input.trim()
+  if (isRtmpScheme(trimmed) && (/[\x00-\x1f\x7f]/.test(value.input) || hasExplicitDirectHeaders(value.direct))) {
+    throw new StreamSessionError('invalid-arguments')
+  }
   const direct = validateDirectOptions(value.direct)
   if (direct === null) throw new StreamSessionError('invalid-arguments')
-  const trimmed = value.input.trim()
   const platform = value.platform as PlatformKind | undefined
   if (direct && detectPlatform(trimmed, platform) !== 'direct') throw new StreamSessionError('invalid-arguments')
   return { input: trimmed, ...(platform ? { platform } : {}),

@@ -1,4 +1,5 @@
 import { parseSourceInput } from '../core/mediaSources'
+import { isRtmpScheme } from '../core/rtmpUrl'
 import { savedRoomInput } from '../core/savedRoomIdentity'
 import type { MediaDescriptor, PlatformId, SourceRole } from '../core/types'
 
@@ -7,6 +8,7 @@ export interface LastSource { input: string; platform: PlatformId; label: string
 export type LastSources = Partial<Record<SourceRole, LastSource>>
 type StoragePort = Pick<Storage, 'getItem' | 'setItem'>
 const PLATFORMS = new Set(['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct', 'test'])
+const RTMP_SCHEME_TEXT = /rtmps?:\/\//i
 
 function storage(): StoragePort | null {
   try { return typeof localStorage === 'undefined' ? null : localStorage } catch { return null }
@@ -17,7 +19,10 @@ function validate(raw: unknown): LastSource | null {
   const value = raw as Partial<LastSource>
   if (typeof value.input !== 'string' || !value.input.trim() || value.input.length > 8192 || /[\x00-\x1f\x7f]/.test(value.input)
     || typeof value.platform !== 'string' || !PLATFORMS.has(value.platform) || typeof value.label !== 'string' || value.label.length > 200) return null
+  // Never persist RTMP/RTMPS URLs in localStorage because playpath/query commonly carry stream keys.
+  if (isRtmpScheme(value.input)) return null
   let input = savedRoomInput(value.platform, value.input)
+  if (isRtmpScheme(input)) return null
   // Renderer capabilities, file paths and blob URLs cannot survive an application restart.
   if (value.platform === 'test') {
     if (!/^\/test-sources\/(?:[\w-]+\/)*[\w.-]+\.(?:mp4|m3u8|webm|mov|mkv|ts)$/.test(input)) return null
@@ -34,12 +39,18 @@ function validate(raw: unknown): LastSource | null {
   const parsed = parseSourceInput(input)
   if (!parsed.ok || parsed.platform !== value.platform) return null
   const customLabel = value.platform === 'direct' && value.customLabel === true ? true : undefined
-  return { input, platform: value.platform, label: value.label.replace(/[\x00-\x1f\x7f]/g, ''), ...(customLabel ? { customLabel } : {}) }
+  // Strip control characters and any embedded RTMP/RTMPS URLs (which may carry stream keys) from persisted labels.
+  const label = value.label
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/rtmps?:\/\/[^\r\n]*/gi, '')
+    .trim()
+  return { input, platform: value.platform, label, ...(customLabel ? { customLabel } : {}) }
 }
 
-/** Store only reusable user inputs, never resolved media URLs, headers or session cookies. */
+/** Store only reusable user inputs, never resolved media URLs, RTMP keys, headers or session cookies. */
 export function lastSource(descriptor: MediaDescriptor): LastSource | null {
   if (descriptor.platform === 'file' || descriptor.kind === 'file') return null
+  if (isRtmpScheme(descriptor.input) || isRtmpScheme(descriptor.url)) return null
   const parsed = parseSourceInput(descriptor.input)
   const platform = descriptor.platform ?? (parsed.ok ? parsed.platform : 'direct')
   const input = platform === 'youtube' && /^UC[A-Za-z0-9_-]{22}$/.test(descriptor.sourceRoom ?? '')
@@ -52,22 +63,55 @@ export function lastSource(descriptor: MediaDescriptor): LastSource | null {
   })
 }
 
+function scrubStorage(port: StoragePort | null, clean: LastSources): void {
+  try { port?.setItem(LAST_SOURCES_STORAGE_KEY, JSON.stringify({ version: 1, sources: clean })) }
+  catch { /* Read-only storage must not prevent returning valid roles. */ }
+}
+
 export function loadLastSources(port: StoragePort | null = storage()): LastSources {
+  let text: string | null | undefined
   try {
-    const text = port?.getItem(LAST_SOURCES_STORAGE_KEY)
-    if (!text || text.length > 32_768) return {}
-    const data = JSON.parse(text) as { version?: unknown; sources?: LastSources }
-    if (data.version !== 1 || !data.sources || typeof data.sources !== 'object') return {}
+    text = port?.getItem(LAST_SOURCES_STORAGE_KEY)
+  } catch {
+    return {}
+  }
+  if (!text) return {}
+  const containsRtmp = RTMP_SCHEME_TEXT.test(text)
+  if (text.length > 32_768) {
+    if (containsRtmp) scrubStorage(port, {})
+    return {}
+  }
+  try {
+    const data = JSON.parse(text) as { version?: unknown; sources?: Record<string, unknown> }
+    if (data.version !== 1 || !data.sources || typeof data.sources !== 'object' || Array.isArray(data.sources)) {
+      if (containsRtmp) scrubStorage(port, {})
+      return {}
+    }
     const result: LastSources = {}
+    let needsScrub = containsRtmp
+    for (const key of Object.keys(data.sources)) {
+      if (key !== 'official' && key !== 'commentary') needsScrub = true
+    }
     for (const role of ['official', 'commentary'] as const) {
+      if (!Object.hasOwn(data.sources, role) || data.sources[role] === undefined) continue
       const source = validate(data.sources[role])
       if (source) result[role] = source
+      else needsScrub = true
     }
+    if (needsScrub) scrubStorage(port, result)
     return result
-  } catch { return {} }
+  } catch {
+    if (containsRtmp) scrubStorage(port, {})
+    return {}
+  }
 }
 
 export function saveLastSources(sources: LastSources, port: StoragePort | null = storage()): void {
-  try { port?.setItem(LAST_SOURCES_STORAGE_KEY, JSON.stringify({ version: 1, sources })) }
+  const safe: LastSources = {}
+  for (const role of ['official', 'commentary'] as const) {
+    const validated = validate(sources[role])
+    if (validated) safe[role] = validated
+  }
+  try { port?.setItem(LAST_SOURCES_STORAGE_KEY, JSON.stringify({ version: 1, sources: safe })) }
   catch { /* Storage failure must not interrupt playback. */ }
 }

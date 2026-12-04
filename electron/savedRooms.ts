@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { types as utilTypes } from 'node:util'
-import { validateDirectHeaders } from '../src/core/directStream'
+import { hasExplicitDirectHeaders, validateDirectHeaders } from '../src/core/directStream'
 import { parseSourceInput } from '../src/core/mediaSources'
 import { parseDouyinInput } from '../src/core/douyinInput'
+import { isRtmpScheme } from '../src/core/rtmpUrl'
 import type { SavedRoom, SavedRoomMetadata, SaveRoomInput } from './featureContracts'
 import { savedRoomCanonicalKey, savedRoomInput, savedRoomKey } from '../src/core/savedRoomIdentity'
 import { PrivateJsonStore } from './privateJsonStore'
@@ -58,16 +59,12 @@ function fields(raw: unknown, allowed: readonly string[]): Record<string, unknow
   } catch { throw new SavedRoomsError('invalid-arguments') }
 }
 
-function content(raw: unknown): SaveRoomInput {
+function content(raw: unknown, options: { stripLegacyRtmpHeaders?: boolean } = {}): SaveRoomInput {
   const value = fields(raw, ['role', 'input', 'platform', 'label', 'headers'])
   if ((value.role !== 'official' && value.role !== 'commentary')
     || typeof value.platform !== 'string' || !PLATFORMS.has(value.platform)
     || !text(value.input, value.platform === 'direct' ? 4096 : 500)
     || !text(value.label, 100)) {
-    throw new SavedRoomsError('invalid-arguments')
-  }
-  const headers = validateDirectHeaders(value.headers)
-  if (headers === null || (value.headers !== undefined && value.platform !== 'direct')) {
     throw new SavedRoomsError('invalid-arguments')
   }
   let input = value.input.trim()
@@ -76,9 +73,27 @@ function content(raw: unknown): SaveRoomInput {
     if (!selected) throw new SavedRoomsError('invalid-arguments')
     input = selected.url
   }
+  const rtmp = isRtmpScheme(input)
+  if (rtmp && value.platform !== 'direct') {
+    throw new SavedRoomsError('invalid-arguments')
+  }
+  let headers: Record<string, string> | undefined
+  if (rtmp && options.stripLegacyRtmpHeaders) {
+    // Tolerate and strip legacy RTMP headers on disk load without discarding the user's saved list.
+    headers = undefined
+  } else {
+    if (rtmp && hasExplicitDirectHeaders(value)) {
+      throw new SavedRoomsError('invalid-arguments')
+    }
+    const validated = validateDirectHeaders(value.headers)
+    if (validated === null || (value.headers !== undefined && value.platform !== 'direct')) {
+      throw new SavedRoomsError('invalid-arguments')
+    }
+    headers = validated
+  }
   // Only reusable network sources are eligible. In-app fixtures and filesystem paths are not.
   if (/^(?:[\\/]|\.{1,2}[\\/]|~[\\/]|[a-z]:[\\/])/i.test(input)
-    || (/^[a-z][a-z0-9+.-]*:/i.test(input) && !/^https?:\/\//i.test(input))) {
+    || (/^[a-z][a-z0-9+.-]*:/i.test(input) && !/^(?:https?|rtmps?):\/\//i.test(input))) {
     throw new SavedRoomsError('invalid-arguments')
   }
   const parsed = parseSourceInput(savedRoomInput(value.platform, input))
@@ -113,7 +128,7 @@ function storedRooms(raw: unknown): { rooms: SavedRoom[]; legacyOrder?: boolean 
       platform: record.platform,
       label: record.label,
       ...(record.headers !== undefined ? { headers: record.headers } : {}),
-    })
+    }, { stripLegacyRtmpHeaders: true })
     const key = JSON.stringify([source.role, source.platform, source.input])
     if (!text(record.id, 160) || ids.has(record.id) || sources.has(key)
       || typeof record.savedAt !== 'number' || !Number.isSafeInteger(record.savedAt) || record.savedAt < 0) throw new Error()

@@ -277,4 +277,78 @@ describe('pure live stream loading, options, favorites, and manual danmaku', () 
       error: null,
     })).toEqual({ platform: '直链', room: '同屏副舞台' })
   })
+
+  it('handles RTMP in Intake and SourceChip without exposing stream keys in inputs or persisting to lastSources', async () => {
+    const session = makeSession()
+    readyOnLoad(session)
+    const rtmpUrl = 'rtmps://edge.example.com:8443/live/SECRET_STREAM_KEY_42'
+    const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          platform: 'direct',
+          kind: 'hls',
+          url: 'app://app/buffer/s/official/g/index.m3u8',
+          label: '主舞台 RTMP',
+          channel: 'edge.example.com',
+          requiresProxy: false,
+        },
+      },
+    })
+
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider>
+          <Intake onClose={() => {}} onSchedule={() => {}} />
+          <SourceChip role="official" />
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const intakeInput = screen.getByLabelText('直播间链接')
+    fireEvent.change(intakeInput, { target: { value: rtmpUrl } })
+    expect(screen.getByText('已识别 RTMP 直播流')).toBeInTheDocument()
+
+    // DirectStreamFields hides HTTP header fields for RTMP/RTMPS while keeping custom name.
+    fireEvent.click(screen.getByRole('button', { name: '纯流选项' }))
+    expect(screen.queryByLabelText('直链 Referer')).toBeNull()
+    expect(screen.queryByLabelText('直链 User-Agent')).toBeNull()
+    expect(screen.queryByLabelText('直链其他请求头')).toBeNull()
+    fireEvent.change(screen.getByLabelText('直链名称'), { target: { value: '主舞台 RTMP' } })
+    fireEvent.submit(intakeInput.closest('form')!)
+
+    await waitFor(() => expect(resolve).toHaveBeenCalledWith(
+      rtmpUrl,
+      'direct',
+      'official',
+      undefined,
+      true,
+      { label: '主舞台 RTMP' },
+    ))
+    await waitFor(() => expect(screen.getByRole('button', { name: '画面：主舞台 RTMP' })).toBeInTheDocument())
+
+    // Must NEVER persist RTMP URL or stream key into localStorage lastSources.
+    expect(loadLastSources().official).toBeUndefined()
+    expect(localStorage.getItem(LAST_SOURCES_STORAGE_KEY) ?? '').not.toContain('SECRET_STREAM_KEY_42')
+
+    // Opening SourceChip must NOT prefill raw RTMP stream key into the input control; shows redacted origin placeholder instead.
+    fireEvent.click(screen.getByRole('button', { name: '画面：主舞台 RTMP' }))
+    const chipInput = screen.getByRole('textbox', { name: '画面链接' }) as HTMLInputElement
+    expect(chipInput.value).toBe('')
+    expect(chipInput.placeholder).toContain('rtmps://edge.example.com:8443/')
+    expect(chipInput.placeholder).not.toContain('SECRET_STREAM_KEY_42')
+
+    // SaveButton still works to explicitly favorite the active RTMP stream (without headers).
+    fireEvent.click(await screen.findByRole('button', { name: '收藏' }))
+    await waitFor(() => expect(savedRooms).toHaveLength(1))
+    expect(savedRooms[0]).toMatchObject({
+      role: 'official',
+      platform: 'direct',
+      input: rtmpUrl,
+      label: '主舞台 RTMP',
+    })
+    expect(savedRooms[0]?.headers).toBeUndefined()
+  })
 })

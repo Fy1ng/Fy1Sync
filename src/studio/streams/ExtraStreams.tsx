@@ -15,6 +15,7 @@ import { useOptionalSession } from '../../app/SessionContext'
 import { loadSettings, youtubeResolveQuality, type AppSettings } from '../../app/settings'
 import { EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft, type DirectStreamOptions } from '../../core/directStream'
 import { parseSourceInput } from '../../core/mediaSources'
+import { isRtmpScheme } from '../../core/rtmpUrl'
 import type { PipState } from '../../../electron/pipManager'
 import type { OpenStreamInput, StreamSessionView, StreamSessionsSnapshot } from '../../../electron/streamSessions'
 import type { StageInsets } from '../../ui/floatingWindow'
@@ -272,13 +273,17 @@ export function openInputFor(
   const typed = parseRoomInput(text)
   if (typed) return { input: typed.room, platform: typed.platform ?? roomPlatform }
   const trimmed = text.trim()
-  const parsed = parseSourceInput(trimmed)
+  const isRtmp = isRtmpScheme(trimmed)
+  const effectiveDirect = isRtmp
+    ? (direct?.label ? { label: direct.label } : undefined)
+    : direct
+  const parsed = parseSourceInput(isRtmp ? text : trimmed)
   if (parsed.ok && parsed.platform === 'direct') {
     const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : parsed.url
     return {
       input: normalized,
-      ...(normalized !== trimmed || hasDirectOptions(direct) ? { platform: 'direct' } : {}),
-      ...(hasDirectOptions(direct) ? { direct } : {}),
+      ...(normalized !== trimmed || hasDirectOptions(effectiveDirect) ? { platform: 'direct' } : {}),
+      ...(hasDirectOptions(effectiveDirect) ? { direct: effectiveDirect } : {}),
     }
   }
   if (parsed.ok && parsed.platform === 'youtube' && youtubeSettings) {
@@ -311,7 +316,11 @@ function AddStreamForm({ full, mode, onModeChange, onOpened }: {
     <form className="xs-add-form" onSubmit={(event) => {
       event.preventDefault()
       if (busy || full || !text.trim()) return
-      const parsedDirect = parseDirectDraft(directDraft)
+      if (isRtmpScheme(text) && /[\x00-\x1f\x7f]/.test(text)) {
+        setProblem('RTMP 直播流地址格式无效，请检查是否包含非法控制字符')
+        return
+      }
+      const parsedDirect = parseDirectDraft(directDraft, text)
       if (!parsedDirect.ok) {
         setProblem(parsedDirect.message)
         setDirectOpen(true)
@@ -331,7 +340,7 @@ function AddStreamForm({ full, mode, onModeChange, onOpened }: {
           { value: 'custom', label: '自定义' }, { value: 'floating', label: '悬浮窗' }]} />
       <div className="link-row">
         <input value={text} autoFocus spellCheck={false} onChange={(event) => { setText(event.target.value); setProblem(null) }}
-          aria-label="直播间房间号或链接" placeholder="直播间链接、房间号或 m3u8 / flv 直链" />
+          aria-label="直播间房间号或链接" placeholder="直播间链接、房间号或 HTTP / RTMP 直链" />
         <button type="submit" className="btn-solid" disabled={busy || full || text.trim() === ''}>
           {busy ? '打开中' : '打开'}
         </button>

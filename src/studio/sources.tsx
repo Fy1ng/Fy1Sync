@@ -11,9 +11,10 @@ import { apiClient } from '../app/apiClient'
 import { useRemembered } from '../app/remembered'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { youtubeResolveQuality } from '../app/settings'
-import { hasDirectOptions, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
+import { hasDirectOptions, hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
 import { parseSourceInput, PLATFORM_LABEL, toDescriptor } from '../core/mediaSources'
 import { parseDouyinInput } from '../core/douyinInput'
+import { isRtmpScheme } from '../core/rtmpUrl'
 import { douyinDanmakuRoom, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
 import { SOURCE_ROLES, type MediaDescriptor, type PlatformId, type SourceRole } from '../core/types'
 import { LAST_SOURCES_STORAGE_KEY, lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
@@ -93,7 +94,7 @@ const NETWORK_SETTING_CODES = new Set([
   'bot-check', 'geo-restricted', 'socks4-unsupported', 'proxy-type-unsupported',
   'media-network-boundary', 'proxy-resolution-failed', 'proxy-unreachable', 'proxy-rejected',
   'proxy-failed', 'dns-failed', 'connection-refused', 'connection-timeout', 'connection-failed',
-  'tls-certificate', 'tls-failed',
+  'tls-certificate', 'tls-failed', 'rtmp-handshake-failed', 'rtmp-protocol-error',
 ])
 
 const DECODE_SETTING_CODES = new Set(['media-codec-unsupported', 'media-format-invalid'])
@@ -101,7 +102,7 @@ const DECODE_SETTING_CODES = new Set(['media-codec-unsupported', 'media-format-i
 const NON_RETRYABLE_UPSTREAM_REASONS = new Set([
   'socks4-unsupported', 'proxy-type-unsupported', 'media-network-boundary',
   'policy-rejected', 'invalid-url', 'bad-scheme', 'bad-port', 'host-not-allowed',
-  'credentials-cross-origin',
+  'credentials-cross-origin', 'rtmp-encrypted-unsupported',
 ])
 
 const TOOL_ERROR_CODES = new Set(['tool-missing', 'tool-invalid-path', 'tool-not-executable'])
@@ -112,7 +113,7 @@ export { PLATFORM_LABEL } from '../core/mediaSources'
 export { douyinDanmakuRoom, parseDanmakuRoomInput, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
 
 /** What either side accepts: any side may play any source, so both say the same. */
-export const SOURCE_HINT = '粘贴直播间链接、房间号或 m3u8 / flv 直播流地址'
+export const SOURCE_HINT = '粘贴直播间链接、房间号或 HTTP / RTMP 直播流地址'
 export const SOURCE_KINDS = '未添加'
 
 /** How a loaded source is named in the top bar and on the intake screen. */
@@ -424,6 +425,10 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
   }, [patch, session, syncDowngradeAuthForPlatform])
 
   const loadInput = useCallback(async (role: SourceRole, input: string, platform?: RoomPlatform, rawDirect?: DirectStreamOptions): Promise<boolean> => {
+    if (isRtmpScheme(input) && hasExplicitDirectHeaders(rawDirect)) {
+      patch(role, { problem: { message: 'RTMP 直播流不支持自定义 HTTP 请求头', code: 'invalid-arguments' }, login: null })
+      return false
+    }
     const validatedDirect = validateDirectOptions(rawDirect)
     if (validatedDirect === null) {
       patch(role, { problem: { message: '直链名称或请求头格式无效，请检查后重试', code: 'invalid-arguments' }, login: null })

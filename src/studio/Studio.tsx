@@ -72,6 +72,8 @@ import { EmbeddedLoginOverlay, useEmbeddedLoginState } from './login/EmbeddedLog
 import { Favorites } from './favorites/Favorites'
 import { LiveNotices } from './favorites/LiveNotices'
 import { StartupUpdatePrompt } from './about/AppUpdate'
+import { displayMediaInput } from '../core/mediaInput'
+import { isRtmpScheme } from '../core/rtmpUrl'
 import { useDouyuLottery } from './douyu/douyuLottery'
 import { usePlatformRoomActivities } from './PlatformRoomActivities'
 
@@ -886,8 +888,8 @@ function buildWorkspaceSlot(
 ): WorkspaceSlotSnapshot {
   const descriptor = media.descriptor ? {
     kind: media.descriptor.kind,
-    url: media.descriptor.url,
-    input: media.descriptor.input,
+    url: isRtmpScheme(media.descriptor.url) ? displayMediaInput(media.descriptor.url) : media.descriptor.url,
+    input: isRtmpScheme(media.descriptor.input) ? displayMediaInput(media.descriptor.input) : media.descriptor.input,
     label: media.descriptor.label,
     loop: media.descriptor.loop,
     viaProxy: media.descriptor.viaProxy,
