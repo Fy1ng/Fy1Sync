@@ -18,7 +18,7 @@ module.exports = {
   npmRebuild: false,
   files: [
     'package.json', 'electron/main.cjs', 'electron/preload.cjs', 'electron/login-card-preload.cjs', 'electron/network-runtime.cjs', 'electron/icon.png', 'client/index.html',
-    'client/assets/**/*.js', 'client/assets/**/*.css', 'client/assets/**/*.wasm', 'client/assets/**/*.woff2',
+    'client/assets/**/*.js', 'client/assets/**/*.css', 'client/assets/**/*.wasm', 'client/assets/**/*.woff2', 'client/assets/live-action-span-*.bin',
     '!node_modules', '!node_modules/**/*',
   ],
   extraResources: [

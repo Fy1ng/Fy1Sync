@@ -117,6 +117,16 @@ export async function checkSignedTool(file, entry, temporary, run = macRun) {
   return 'verified-signature-change'
 }
 
+export const MAC_ASAR_ENTRY = /^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|network-runtime)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/(?:[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2)|live-action-span-[A-Za-z0-9_-]+\.bin))$/
+export const SPAN_WEIGHTS_ASAR_ENTRY = /^client\/assets\/live-action-span-[A-Za-z0-9_-]+\.bin$/
+
+export function assertMacAsarEntries(entries, verifySpanPayload) {
+  for (const name of entries) assert(MAC_ASAR_ENTRY.test(name), 'Unexpected macOS ASAR entry: ' + name)
+  const spanEntries = entries.filter(name => SPAN_WEIGHTS_ASAR_ENTRY.test(name))
+  assert(spanEntries.length === 1, `Expected exactly 1 packaged SPAN weights entry in macOS ASAR, found ${spanEntries.length}`)
+  if (verifySpanPayload) verifySpanPayload(spanEntries[0])
+}
+
 export async function checkMacPackage() {
   const target = nativeMacArch(process.argv.slice(2))
   const { version } = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'))
@@ -128,7 +138,11 @@ export async function checkMacPackage() {
   const asar = listPackage(asarPath).map(name => name.replaceAll('\\', '/').replace(/^\//, ''))
   const metadata = JSON.parse(extractFile(asarPath, 'package.json').toString('utf8'))
   assert(metadata.name === 'fy1sync' && metadata.version === version, 'Unexpected macOS application metadata')
-  for (const name of asar) assert(/^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|network-runtime)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2))$/.test(name), 'Unexpected macOS ASAR entry: ' + name)
+  const spanManifest = JSON.parse(await readFile(path.join(root, 'src', 'media', 'upscale', 'models', 'live-action-span.json'), 'utf8'))
+  assertMacAsarEntries(asar, entry => {
+    const payload = extractFile(asarPath, entry)
+    assert(payload.length === spanManifest.bytes && digest(payload) === spanManifest.sha256, 'macOS packaged SPAN weights differ from live-action-span.json')
+  })
   assert(extractFile(asarPath, 'electron/icon.png').equals(await readFile(path.join(root, 'packaging', 'icon.png'))), 'macOS runtime icon differs from release artwork')
   const network = statFile(asarPath, 'electron/network-runtime.cjs'), physical = await lstat(path.join(resources, 'app.asar.unpacked', 'electron', 'network-runtime.cjs'))
   assert(network.unpacked && physical.isFile() && !physical.isSymbolicLink() && physical.size === network.size && physical.size > 0, 'Physical macOS network runtime differs from ASAR')

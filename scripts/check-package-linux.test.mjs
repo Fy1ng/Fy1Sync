@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { compareLinuxPayloadFiles } from './check-package-linux.mjs'
+import { assertLinuxAsarEntries, compareLinuxPayloadFiles } from './check-package-linux.mjs'
 
 const payload = () => new Map([
   ['fy1sync', { size: 4, sha256: 'a'.repeat(64) }],
@@ -41,4 +41,19 @@ test('DEB and TAR reject undeclared payload files', () => {
     actual.set('unexpected-file', { size: 1, sha256: 'e'.repeat(64) })
     assert.throws(() => compareLinuxPayloadFiles(payload(), actual, format))
   }
+})
+
+test('Linux ASAR checks require exactly one hashed SPAN weights .bin and reject unlisted .bin assets', () => {
+  const valid = [
+    'package.json', 'electron', 'electron/main.cjs', 'electron/preload.cjs', 'electron/login-card-preload.cjs',
+    'electron/network-runtime.cjs', 'electron/icon.png', 'client', 'client/index.html', 'client/assets',
+    'client/assets/index-abc123.js', 'client/assets/live-action-span-B1x2c3.bin',
+  ]
+  const verified = []
+  assertLinuxAsarEntries(valid, entry => verified.push(entry))
+  assert.deepEqual(verified, ['client/assets/live-action-span-B1x2c3.bin'])
+  assert.throws(() => assertLinuxAsarEntries(valid.filter(entry => !entry.endsWith('.bin'))), /Expected exactly 1 packaged SPAN weights/)
+  assert.throws(() => assertLinuxAsarEntries([...valid, 'client/assets/live-action-span-Dup999.bin']), /Expected exactly 1 packaged SPAN weights/)
+  assert.throws(() => assertLinuxAsarEntries([...valid, 'client/assets/evil.bin']), /Unexpected Linux ASAR entry/)
+  assert.throws(() => assertLinuxAsarEntries(valid, () => { throw new Error('checksum mismatch') }), /checksum mismatch/)
 })
