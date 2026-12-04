@@ -35,6 +35,7 @@ import { Icon, popoverTrigger } from './kit'
 import { PipButton } from './PipButton'
 import { CastButton } from './CastButton'
 import { clearPreviewWindow, loadPreviewWindow, PreviewPip } from './PreviewPip'
+import { useSecondaryPopout } from './SecondaryPopout'
 import type { RecordsTab } from './records/DanmakuRecords'
 import { ScheduleSheet } from './schedule/ScheduleSheet'
 import { prefetchSchedule } from './schedule/store'
@@ -42,7 +43,7 @@ import { ErrorText } from '../ui/ErrorDetails'
 import { setNoticeSink, syncLiveNotices } from './douyu/followingNotices'
 import { SettingsSheet, type SettingsSection, type SettingsTarget } from './SettingsSheet'
 import { SourceChip } from './SourceChip'
-import { ROLE_LABEL, SourceLoaderProvider, useSourceLoader } from './sources'
+import { ROLE_LABEL, SourceLoaderProvider, sourceTitle, useSourceLoader } from './sources'
 import {
   classifyOfficialHealth,
   enterQuickSwitch,
@@ -172,15 +173,6 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     quickSwitchRef.current = next
     setQuickSwitch(next)
   }, [])
-  const resetPreviewWindow = useCallback(() => {
-    clearPreviewWindow()
-    setPreviewPlaced(false)
-    setPreviewResetToken((token) => token + 1)
-    setPreviewHidden(false)
-    updateQuickSwitchSync((current) => current.previewDismissedDuringSwitch
-      ? { ...current, previewDismissedDuringSwitch: false }
-      : current)
-  }, [updateQuickSwitchSync])
   const [addingStream, setAddingStream] = useState(false)
   const [statsHudOpen, setStatsHudOpen] = useState(false)
   // 赛程 opens over 添加直播间 or the player and closes back to whichever is behind it.
@@ -439,13 +431,57 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   const cameraQuickSwitchHint = canCameraQuickSwitch
     ? (officialHealth.degraded ? officialHealth.cameraHint : '点击切到解说')
     : null
-  const showPreview = snapshot.media[otherRole].status !== 'empty'
-    && (quickSwitchControlsOfficialPreview ? !quickSwitch.previewDismissedDuringSwitch : !previewHidden)
   const officialReadyNow = isOfficialReadyForRecovery(quickSwitchInput)
   const previewStatusBadge = otherRole === 'official'
     ? quickSwitchPipBadge(quickSwitch, officialHealth, officialReadyNow)
     : null
   const quickSwitchPrompt = quickSwitchPromptModel(quickSwitch, snapshot.playing)
+  const otherRoleRef = useRef<SourceRole>(otherRole)
+  otherRoleRef.current = otherRole
+  const handleSwapRoles = useCallback(() => {
+    if (quickSwitchRef.current.phase !== 'idle') {
+      updateQuickSwitchSync(INITIAL_QUICK_SWITCH_STATE)
+    }
+    session.swapRoles()
+  }, [session, updateQuickSwitchSync])
+  const handleShowPreview = useCallback(() => {
+    if (quickSwitchRef.current.phase !== 'idle' && otherRoleRef.current === 'official') {
+      updateQuickSwitchSync((current) => current.previewDismissedDuringSwitch
+        ? { ...current, previewDismissedDuringSwitch: false }
+        : current)
+    } else {
+      setPreviewHidden(false)
+    }
+  }, [updateQuickSwitchSync])
+  const otherLabel = otherMedia.descriptor ? sourceTitle(otherMedia.descriptor) : ''
+  const secondaryPopout = useSecondaryPopout({
+    role: otherRole,
+    label: otherLabel,
+    empty: otherMedia.status === 'empty',
+    statusBadge: previewStatusBadge,
+    onSwap: handleSwapRoles,
+    onDockBack: handleShowPreview,
+    onNudge: nudge,
+  })
+  const openSecondaryPopout = useCallback(() => {
+    const opened = secondaryPopout.openPopout()
+    if (!opened) {
+      session.notice('warn', '无法弹出副画面独立窗口，请重试')
+    }
+  }, [secondaryPopout, session])
+  const resetPreviewWindow = useCallback(() => {
+    if (secondaryPopout.open) secondaryPopout.closePopout()
+    clearPreviewWindow()
+    setPreviewPlaced(false)
+    setPreviewResetToken((token) => token + 1)
+    setPreviewHidden(false)
+    updateQuickSwitchSync((current) => current.previewDismissedDuringSwitch
+      ? { ...current, previewDismissedDuringSwitch: false }
+      : current)
+  }, [secondaryPopout, updateQuickSwitchSync])
+  const showPreview = snapshot.media[otherRole].status !== 'empty'
+    && !secondaryPopout.open
+    && (quickSwitchControlsOfficialPreview ? !quickSwitch.previewDismissedDuringSwitch : !previewHidden)
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
     status: mainMedia.status,
@@ -472,8 +508,6 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   const mainHostRef = useRef<HTMLDivElement | null>(null)
   const pipMountRef = useRef<HTMLDivElement | null>(null)
   const parkedHostRef = useRef<HTMLSpanElement | null>(null)
-  const otherRoleRef = useRef<SourceRole>(otherRole)
-  otherRoleRef.current = otherRole
   const showPreviewRef = useRef<boolean>(showPreview)
   showPreviewRef.current = showPreview
   const handlePipMount = useCallback((node: HTMLDivElement | null) => {
@@ -685,18 +719,13 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
               {SOURCE_ROLES.map((role) => (
                 <SourceChip key={role} role={role}
                   onSchedule={role === 'official' ? () => setScheduleFrom('source') : undefined}
-                  onShowPreview={!showPreview && role === otherRole && snapshot.media[role].status !== 'empty'
-                    ? () => {
-                        if (quickSwitchControlsOfficialPreview) {
-                          updateQuickSwitchSync((current) => ({ ...current, previewDismissedDuringSwitch: false }))
-                        } else {
-                          setPreviewHidden(false)
-                        }
-                      } : null}
+                  onShowPreview={!showPreview && !secondaryPopout.open && role === otherRole && snapshot.media[role].status !== 'empty'
+                    ? handleShowPreview : null}
                   previewToggle={role === otherRole && snapshot.media[role].status !== 'empty'
                     ? {
                         visible: showPreview,
                         onChange: (visible) => {
+                          if (visible && secondaryPopout.open) secondaryPopout.closePopout()
                           if (quickSwitchControlsOfficialPreview) {
                             updateQuickSwitchSync((current) => ({ ...current, previewDismissedDuringSwitch: !visible }))
                           } else {
@@ -705,6 +734,13 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
                         },
                         canReset: previewPlaced || !showPreview,
                         onReset: resetPreviewWindow,
+                      }
+                    : null}
+                  popoutControl={role === otherRole && (snapshot.media[role].status !== 'empty' || secondaryPopout.open)
+                    ? {
+                        active: secondaryPopout.open,
+                        onOpen: openSecondaryPopout,
+                        onDock: secondaryPopout.closePopout,
                       }
                     : null} />
               ))}
@@ -770,16 +806,14 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
                     resetToken={previewResetToken}
                     commercialBreak={otherCommercialBreak}
                     statusBadge={previewStatusBadge}
-                    onSwap={() => {
-                      if (quickSwitchRef.current.phase !== 'idle') updateQuickSwitchSync(INITIAL_QUICK_SWITCH_STATE)
-                      session.swapRoles()
-                    }}
+                    onSwap={handleSwapRoles}
+                    onPopout={openSecondaryPopout}
                     onHide={handlePreviewHide}
                     onPlacedChange={setPreviewPlaced}
                   />
                 )}
-                {/* Always-connected parking container so toggling PreviewPip or swapping roles never detaches a `<video>`. */}
-                <span className="pip-parked" ref={parkedHostRef} aria-hidden="true" />
+                {/* Always-connected parking container so toggling PreviewPip, popping out, or swapping roles never detaches a `<video>`. */}
+                <span className={secondaryPopout.open ? 'pip-parked is-live' : 'pip-parked'} ref={parkedHostRef} aria-hidden="true" />
 
                 {quickSwitchPrompt && (
                   <div className="quick-switch-banner prompt" role="status" aria-live="polite" aria-label="官方画面恢复提示">
@@ -871,6 +905,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
         )}
         <EmbeddedLoginOverlay state={embeddedLogin} />
         {splitWindow && <PlayerWorkspaceBridge onOpenChat={() => setChat(true)} />}
+        {secondaryPopout.portal}
       </DanmakuActionsProvider>
     </div>
   )

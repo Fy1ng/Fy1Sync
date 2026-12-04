@@ -2,6 +2,7 @@ import { systemProxyMode } from './systemProxy'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
 import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
+import { createPopoutBoundsStore, createSecondaryPopoutController, SECONDARY_POPOUT_PATH, type SecondaryPopoutController } from './secondaryPopout'
 import { MediaGateway } from './mediaGateway'
 import './networkRuntime'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
@@ -353,6 +354,9 @@ async function start(): Promise<void> {
   let startWindow: BrowserWindow | null = null
   let playerWindow: BrowserWindow | null = null
   let pipWindow: BrowserWindow | null = null
+  let activeSecondaryPopout: SecondaryPopoutController | null = null
+  const secondaryPopouts = new Set<SecondaryPopoutController>()
+  const secondaryPopoutBoundsStore = createPopoutBoundsStore()
   let workspace!: WindowWorkspace
   const windowDocumentGenerations = new Map<number, number>()
   const navigatingWindows = new Set<number>()
@@ -387,6 +391,8 @@ async function start(): Promise<void> {
       primaryContents().includes(target)
       || (!!pipWindow && !pipWindow.isDestroyed() && target === pipWindow.webContents)
     )
+  const isSecondaryPopoutContents = (target: WebContents | null | undefined): boolean =>
+    activeSecondaryPopout?.isPopoutContents(target) === true
   let handlers: ReturnType<typeof installIpcHandlers> | undefined
   let releaseEmbeddedLoginIpc: (() => void) | undefined
   let releaseLoginCardIpc: (() => void) | undefined
@@ -1110,14 +1116,14 @@ async function start(): Promise<void> {
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsAppPermission(permission, {
-      trustedWindow: isTrustedAppContents(contents),
+      trustedWindow: isTrustedAppContents(contents) || (isSecondaryPopoutContents(contents) && permission === 'fullscreen'),
       documentUrl: contents.isDestroyed() ? '' : contents.mainFrame.url,
       requestingUrl: details.requestingUrl, isMainFrame: details.isMainFrame,
     }))
   })
   session.defaultSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
     return allowsAppPermission(permission, {
-      trustedWindow: isTrustedAppContents(contents),
+      trustedWindow: isTrustedAppContents(contents) || (isSecondaryPopoutContents(contents) && permission === 'fullscreen'),
       documentUrl: !contents || contents.isDestroyed() ? '' : contents.mainFrame.url,
       requestingUrl: details.requestingUrl, requestingOrigin, isMainFrame: details.isMainFrame,
     })
@@ -1132,7 +1138,7 @@ async function start(): Promise<void> {
       else if (url.pathname.startsWith('/team-logo/')) response = teamLogoResponse(request, userDataDir, bundledLogoDir)
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
       else if (url.pathname === '/bilibili-emote') response = offlineE2e ? new Response(null, { status: 404 }) : await bilibiliEmoteResponse(request)
-      else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/'].includes(url.pathname)) {
+      else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/', SECONDARY_POPOUT_PATH, `${SECONDARY_POPOUT_PATH}/`].includes(url.pathname)) {
         response = await serveStatic(new Request(APP_URL, { method: request.method }), { root: clientDir })
       }
       else response = await serveStatic(request, { root: clientDir })
@@ -1172,10 +1178,17 @@ async function start(): Promise<void> {
     })
     return attempt
   }
+  const syncPlayerBackgroundThrottling = () => {
+    if (!playerWindow || playerWindow.isDestroyed() || playerWindow.webContents.isDestroyed()) return
+    const pipState = backend?.pip.state()
+    const pipLowPower = pipState?.phase === 'ready' && pipState.options.lowPower
+    const popoutActive = activeSecondaryPopout?.currentWindow() !== null && activeSecondaryPopout !== null
+    playerWindow.webContents.backgroundThrottling = Boolean(pipLowPower && !popoutActive)
+  }
   const applyPipPresentation = (state: ReturnType<NonNullable<typeof backend>['pip']['state']>) => {
     if (playerWindow && !playerWindow.isDestroyed() && !playerWindow.webContents.isDestroyed()) {
       playerWindow.webContents.setAudioMuted(state.audioOwner === 'pip')
-      playerWindow.webContents.backgroundThrottling = state.phase === 'ready' && state.options.lowPower
+      syncPlayerBackgroundThrottling()
     }
     if (pipWindow && !pipWindow.isDestroyed() && !pipWindow.webContents.isDestroyed()) {
       pipWindow.webContents.setAudioMuted(state.audioOwner !== 'pip')
@@ -1187,8 +1200,10 @@ async function start(): Promise<void> {
   }
   const runtime: DouyuRuntimeState = { foreground: false, locked: isLocked(), suspended: false }
   const refreshRuntime = () => {
+    const popoutWindow = activeSecondaryPopout?.currentWindow() ?? null
     runtime.foreground = primaryWindows().some(win => win.isFocused() && !win.isMinimized())
       || (!!pipWindow && !pipWindow.isDestroyed() && pipWindow.isFocused() && !pipWindow.isMinimized())
+      || (!!popoutWindow && !popoutWindow.isDestroyed() && popoutWindow.isFocused() && !popoutWindow.isMinimized())
     douyuTasks?.setRuntime({ ...runtime })
   }
   const lock = () => { runtime.locked = true; refreshRuntime() }
@@ -1280,7 +1295,37 @@ async function start(): Promise<void> {
     if (hiddenTestWindows) { winContents.setFrameRate(60); winContents.startPainting() }
     const releaseState = subscribeWindowState(created)
     const unregisterIpc = handlers!.registerWindow(winContents, { role })
-    installExternalNavigation(winContents, url => shell.openExternal(url))
+    let windowClosing = false
+    const popout = isStart
+      ? null
+      : createSecondaryPopoutController(winContents, {
+        hiddenTestWindows,
+        icon: join(__dirname, 'icon.png'),
+        titleTag: windowTitleTag,
+        screen,
+        ownerWindow: () => created,
+        boundsStore: secondaryPopoutBoundsStore,
+        isAuthorizedOwner: () => !quitting
+          && !windowClosing
+          && playerWindow === created
+          && !created.isDestroyed()
+          && !winContents.isDestroyed()
+          && !navigatingWindows.has(winContents.id)
+          && workspace.isPlayerSender(winContents.id)
+          && workspace.isPlayerPresented(),
+        getOwnerGeneration: () => windowDocumentGenerations.get(winContents.id) ?? -1,
+        onActiveChange: () => syncPlayerBackgroundThrottling(),
+        onWindowActivity: refreshRuntime,
+      })
+    if (popout) {
+      activeSecondaryPopout = popout
+      secondaryPopouts.add(popout)
+      winContents.on('did-create-window', (childWindow, details) => {
+        if (popout.isPopoutOpenDetails(details)) popout.attachCreatedWindow(childWindow, details)
+        else popout.rejectUnexpectedWindow(childWindow)
+      })
+    }
+    installExternalNavigation(winContents, url => shell.openExternal(url), undefined, undefined, popout?.windowOpenHandler)
     winContents.on('will-attach-webview', event => event.preventDefault())
     const runtimeEvents = ['focus', 'blur', 'minimize', 'restore', 'show', 'hide'] as const
     const emitter: NodeJS.EventEmitter = created
@@ -1291,9 +1336,12 @@ async function start(): Promise<void> {
       crashLogger.warn('did-fail-load', undefined, { role, code, description })
       if (bootCompleted) void recoverRenderer(winContents, targetUrl)
     })
-    let windowClosing = false
-    created.on('close', () => { windowClosing = true })
+    created.on('close', () => {
+      windowClosing = true
+      popout?.close()
+    })
     winContents.on('render-process-gone', (_event, details) => {
+      popout?.close(true)
       navigatingWindows.delete(winContents.id)
       bumpWindowGeneration(winContents.id)
       console.error(`Renderer exited (${role}): ${details.reason}, exitCode ${details.exitCode}`)
@@ -1350,6 +1398,11 @@ async function start(): Promise<void> {
       })
     })
     created.once('closed', () => {
+      if (popout) {
+        popout.dispose()
+        secondaryPopouts.delete(popout)
+        if (activeSecondaryPopout === popout) activeSecondaryPopout = null
+      }
       navigatingWindows.delete(winContents.id)
       windowDocumentGenerations.delete(winContents.id)
       retriedBundledWindows.delete(winContents.id)
@@ -1359,6 +1412,7 @@ async function start(): Promise<void> {
       for (const eventName of runtimeEvents) emitter.removeListener(eventName, refreshRuntime)
       if (isStart && startWindow === created) startWindow = null
       if (!isStart && playerWindow === created) playerWindow = null
+      syncPlayerBackgroundThrottling()
       refreshRuntime()
     })
     return {
@@ -1404,6 +1458,7 @@ async function start(): Promise<void> {
     createStartWindow: () => createManagedWindow('start'),
     createPlayerWindow: () => createManagedWindow('player'),
     cleanupPlayback: async () => {
+      try { activeSecondaryPopout?.close() } catch { /* Ignore close errors. */ }
       try { backend?.pip.close() } catch { /* Ignore close errors. */ }
       await Promise.allSettled([
         stopPlayerConnections(backend, peerSync),
@@ -1589,6 +1644,11 @@ async function start(): Promise<void> {
     activePrimaryWindow = () => null
     openMenuWindow = undefined
     beginWorkspaceQuit = undefined
+    for (const controller of [...secondaryPopouts]) {
+      try { controller.dispose() } catch { /* Ignore popout shutdown errors. */ }
+    }
+    secondaryPopouts.clear()
+    activeSecondaryPopout = null
     await workspace.dispose()
     releaseOnlineUpdate()
     peerSync.dispose()

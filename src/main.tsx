@@ -1,14 +1,40 @@
-import { StrictMode, Suspense, lazy } from 'react'
+import { StrictMode, Suspense, lazy, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ErrorBoundary } from './ui/ErrorBoundary'
 import { Session } from './app/session'
 import { SessionProvider } from './app/SessionContext'
+import { SECONDARY_POPOUT_PATH, SECONDARY_POPOUT_READY_EVENT, SECONDARY_POPOUT_ROOT_ID } from './studio/SecondaryPopout'
 import { Studio } from './studio/Studio'
 import { StartWindow } from './studio/StartWindow'
 import { TitleBar } from './studio/TitleBar'
 import './studio/titlebar.css'
 
 const PipPage = lazy(() => import('./studio/pip/PipPage'))
+
+function SecondaryPopoutBootstrap(): React.ReactNode {
+  useEffect(() => {
+    let openerAlive = false
+    try {
+      if (window.opener && !window.opener.closed) {
+        openerAlive = true
+        window.opener.dispatchEvent(new Event(SECONDARY_POPOUT_READY_EVENT))
+      }
+    } catch {
+      openerAlive = false
+    }
+    if (!openerAlive) {
+      try { window.close() } catch { /* Ignore close errors on orphaned windows. */ }
+      return
+    }
+    const timer = window.setTimeout(() => {
+      if (!document.getElementById(SECONDARY_POPOUT_ROOT_ID)) {
+        try { window.close() } catch { /* Ignore close errors on unclaimed popouts. */ }
+      }
+    }, 3_000)
+    return () => window.clearTimeout(timer)
+  }, [])
+  return null
+}
 
 /** The session outlives every render, so it is created once, and only for pages that use it. */
 let session: Session | null = null
@@ -25,6 +51,10 @@ function App(): React.ReactNode {
         <PipPage />
       </Suspense>
     )
+  }
+  if (pathname === SECONDARY_POPOUT_PATH) {
+    // The parent Studio/Player window renders directly into this window via a same-origin portal.
+    return <SecondaryPopoutBootstrap />
   }
   if (pathname === '/start') {
     return (

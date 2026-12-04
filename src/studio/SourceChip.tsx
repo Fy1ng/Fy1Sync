@@ -30,12 +30,19 @@ export interface PreviewToggleOptions {
   onReset?: () => void
 }
 
-export function SourceChip({ role, onSchedule, onShowPreview = null, previewToggle = null }: {
+export interface PopoutControlOptions {
+  active: boolean
+  onOpen: () => void
+  onDock: () => void
+}
+
+export function SourceChip({ role, onSchedule, onShowPreview = null, previewToggle = null, popoutControl = null }: {
   role: SourceRole
   /** Open 赛程; offered on the picture's panel. */
   onSchedule?: () => void
   onShowPreview?: (() => void) | null
   previewToggle?: PreviewToggleOptions | null
+  popoutControl?: PopoutControlOptions | null
 }): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
@@ -59,18 +66,24 @@ export function SourceChip({ role, onSchedule, onShowPreview = null, previewTogg
           <Icon name="pip" />
         </button>
       )}
+      {popoutControl?.active && (
+        <button type="button" className="icon-btn glass small is-active" aria-label="收回独立小画面" title="收回独立小画面" onClick={popoutControl.onDock}>
+          <Icon name="dockBack" />
+        </button>
+      )}
       <Popover {...panel.popover} className="source-pop" label={`${ROLE_LABEL[role]}片源`}>
-        <SourcePanel role={role} onDone={panel.close} onSchedule={onSchedule} previewToggle={previewToggle} />
+        <SourcePanel role={role} onDone={panel.close} onSchedule={onSchedule} previewToggle={previewToggle} popoutControl={popoutControl} />
       </Popover>
     </div>
   )
 }
 
-function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
+function SourcePanel({ role, onDone, onSchedule, previewToggle, popoutControl }: {
   role: SourceRole
   onSchedule?: () => void
   onDone: () => void
   previewToggle: PreviewToggleOptions | null
+  popoutControl: PopoutControlOptions | null
 }): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
@@ -204,6 +217,22 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
               </button>
             </div>
           )}
+        </div>
+      )}
+      {popoutControl && (
+        <div className="row-split">
+          <span className="muted">{popoutControl.active ? '小画面已在独立窗口中显示' : '独立副屏对照双路对齐'}</span>
+          <button
+            type="button"
+            className="btn-quiet small"
+            onClick={() => {
+              if (popoutControl.active) popoutControl.onDock()
+              else popoutControl.onOpen()
+              onDone()
+            }}
+          >
+            {popoutControl.active ? '收回主窗口' : '弹出到独立窗口'}
+          </button>
         </div>
       )}
       <div className="row-split panel-foot">

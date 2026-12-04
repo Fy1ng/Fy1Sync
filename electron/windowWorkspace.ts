@@ -115,6 +115,10 @@ export class WindowWorkspace {
     return senderId !== undefined && senderId === this.playerWindowId()
   }
 
+  isPlayerPresented(): boolean {
+    return this.live(this.playerWindow) && this.playerPresented
+  }
+
   /** Returns the primary window that should respond to activate/second-instance, or null if none is alive. */
   activePrimaryWindow(): ManagedWindowPort | null {
     const start = this.live(this.startWindow) ? this.startWindow : null

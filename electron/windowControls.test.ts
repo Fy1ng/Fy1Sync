@@ -202,6 +202,8 @@ describe('window state delivery and lifetime', () => {
     expect(formatWindowTitle('start', '测试 · 双窗')).toBe('Fy1Sync [测试 · 双窗] - 开始菜单')
     expect(formatWindowTitle('player', '测试 · 双窗')).toBe('Fy1Sync [测试 · 双窗] - 播放画面')
     expect(formatWindowTitle('pip', '测试 · 双窗')).toBe('Fy1Sync [测试 · 双窗] - 画中画')
+    expect(formatWindowTitle('popout')).toBe('Fy1Sync - 副画面')
+    expect(formatWindowTitle('popout', '测试 · 双窗')).toBe('Fy1Sync [测试 · 双窗] - 副画面')
 
     const f = fixture()
     setWindowTitleTag(f.win, '测试 · 双窗')
