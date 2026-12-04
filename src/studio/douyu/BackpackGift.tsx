@@ -17,26 +17,37 @@ import './backpack.css'
 type Source = 'pick' | 'all'
 const MAX_OPERATIONS = 10_000
 const MAX_SPAN_MS = 86_400_000
+const EMPTY_PICKS: Record<string, string> = {}
 
-export function BackpackGift({ accountId, room, inventory, gift, locked }: {
+export function BackpackGift({ accountId, room, inventory, gift, locked, canGiftRoom }: {
   accountId: string
   room: string
   inventory: DouyuInventorySnapshot | null
   gift: GiftPlanHandle
   locked: boolean
+  canGiftRoom: boolean
 }): React.ReactNode {
   const [source, setSource] = useState<Source>('pick')
-  const [picks, setPicks] = useState<Record<string, string>>({})
+  const [picksByRoom, setPicksByRoom] = useState<Record<string, Record<string, string>>>({})
   const [gap, setGap] = useState(() => formatMsAsSeconds(1_000))
 
+  const picks = roomOk(room) ? (picksByRoom[room] ?? EMPTY_PICKS) : EMPTY_PICKS
   const giftable = inventory?.items.filter((item) => item.canGift && item.quantity > 0) ?? []
 
   // A fresh read can drop items; a pick for an item that is gone is not a selection.
+  // Keep each room's draft isolated so editing target room never leaks quantities across rooms.
   useEffect(() => {
-    const ids = new Set(inventory?.items.filter((item) => item.canGift).map((item) => item.propId) ?? [])
-    setPicks((current) => {
+    if (!inventory) return
+    const ids = new Set(inventory.items.filter((item) => item.canGift).map((item) => item.propId))
+    setPicksByRoom((all) => {
+      const current = all[inventory.room]
+      if (!current) return all
       const kept = Object.fromEntries(Object.entries(current).filter(([propId]) => ids.has(propId)))
-      return Object.keys(kept).length === Object.keys(current).length ? current : kept
+      if (Object.keys(kept).length === Object.keys(current).length) return all
+      const next = { ...all }
+      if (Object.keys(kept).length === 0) delete next[inventory.room]
+      else next[inventory.room] = kept
+      return next
     })
   }, [inventory])
 
@@ -46,12 +57,12 @@ export function BackpackGift({ accountId, room, inventory, gift, locked }: {
   const selection = chosen.map((item) => ({ propId: item.propId, quantity: wholeIn(picks[item.propId]!, 1, item.quantity) ?? 0 }))
   const operations = chosen.reduce((sum, item) => sum + (item.batchSupported ? 1 : wholeIn(picks[item.propId]!, 1, item.quantity) ?? 0), 0)
   const tooLong = source === 'pick' && intervalMs !== null && (operations > MAX_OPERATIONS || operations * intervalMs > MAX_SPAN_MS)
-  const formOk = roomOk(room) && intervalMs !== null && (source === 'all' || (chosen.length > 0 && !badPick && !tooLong))
+  const formOk = canGiftRoom && roomOk(room) && intervalMs !== null && (source === 'all' || (chosen.length > 0 && !badPick && !tooLong))
 
   const edit = (apply: () => void): void => { if (locked) return; gift.discard(); apply() }
 
   const preview = (): void => {
-    if (!formOk || intervalMs === null || locked) return
+    if (!formOk || !canGiftRoom || intervalMs === null || locked) return
     const asked = source === 'all' ? 'all' as const : selection
     const accepts = (value: unknown): value is DouyuGiftPlan => {
       if (!planShapeOk(value, accountId, room, 'inventory') || value.intervalMs !== intervalMs) return false
@@ -102,12 +113,16 @@ export function BackpackGift({ accountId, room, inventory, gift, locked }: {
                 <input className="text-input num gift-qty" inputMode="numeric" value={text} placeholder="0" disabled={locked}
                   aria-label={`${item.name} 赠送数量`} aria-invalid={bad}
                   onChange={(event) => {
+                    if (!roomOk(room)) return
                     const next = event.target.value
-                    edit(() => setPicks((current) => {
-                      const copy = { ...current }
+                    edit(() => setPicksByRoom((all) => {
+                      const copy = { ...(all[room] ?? EMPTY_PICKS) }
                       if (next === '' || next === '0') delete copy[item.propId]
                       else copy[item.propId] = next
-                      return copy
+                      const updated = { ...all }
+                      if (Object.keys(copy).length === 0) delete updated[room]
+                      else updated[room] = copy
+                      return updated
                     }))
                   }} />
               </li>

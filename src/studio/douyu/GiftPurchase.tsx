@@ -18,12 +18,13 @@ import './backpack.css'
 const MAX_REPEAT = 10_000
 const MAX_SPAN_MS = 86_400_000
 
-export function GiftPurchase({ accountId, room, gift, locked, ready }: {
+export function GiftPurchase({ accountId, room, gift, locked, ready, canGiftRoom }: {
   accountId: string
   room: string
   gift: GiftPlanHandle
   locked: boolean
   ready: boolean
+  canGiftRoom: boolean
 }): React.ReactNode {
   const [catalog, setCatalog] = useState<DouyuGiftCatalog | null>(null)
   const [reading, setReading] = useState(false)
@@ -34,6 +35,8 @@ export function GiftPurchase({ accountId, room, gift, locked, ready }: {
   const [gap, setGap] = useState(() => formatMsAsSeconds(1_000))
   const mounted = useRef(false)
   const generation = useRef(0)
+  const giftIdRef = useRef(giftId)
+  giftIdRef.current = giftId
 
   useEffect(() => {
     mounted.current = true
@@ -52,8 +55,9 @@ export function GiftPurchase({ accountId, room, gift, locked, ready }: {
       const value = response.value
       if (!value || value.room !== asked || !Array.isArray(value.items)) throw new Error('bad catalog', { cause: response })
       setCatalog(value)
-      if (!value.items.some((item) => item.giftId === giftId && item.available)) {
-        if (giftId) gift.discard()
+      const currentGiftId = giftIdRef.current
+      if (currentGiftId && !value.items.some((item) => item.giftId === currentGiftId && item.available)) {
+        gift.discardPending()
         setGiftId('')
       }
     } catch (caught) {
@@ -70,12 +74,12 @@ export function GiftPurchase({ accountId, room, gift, locked, ready }: {
   const intervalMs = parseSecondsToMs(gap)
   const tooLong = times !== null && intervalMs !== null && intervalMs * (times - 1) > MAX_SPAN_MS
   const tooMany = perSend !== null && times !== null && !Number.isSafeInteger(perSend * times)
-  const formOk = roomOk(room) && !!chosen?.available && perSend !== null && times !== null && intervalMs !== null && !tooLong && !tooMany
+  const formOk = canGiftRoom && roomOk(room) && !!chosen?.available && perSend !== null && times !== null && intervalMs !== null && !tooLong && !tooMany
 
   const edit = (apply: () => void): void => { if (locked) return; gift.discard(); apply() }
 
   const preview = (): void => {
-    if (!formOk || !chosen || perSend === null || times === null || intervalMs === null || locked) return
+    if (!formOk || !canGiftRoom || !chosen || perSend === null || times === null || intervalMs === null || locked) return
     const input = { room, giftId: chosen.giftId, quantity: perSend, repeat: times, intervalMs }
     const accepts = (value: unknown): value is DouyuGiftPlan => {
       if (!planShapeOk(value, accountId, room, 'purchase')) return false

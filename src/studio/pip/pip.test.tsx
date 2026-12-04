@@ -317,6 +317,103 @@ describe('the PiP window', () => {
     expect(video.isConnected).toBe(false)
   })
 
+  it('restores remembered audible volume when unmuting after dragging to zero (including 0.05)', async () => {
+    install(pipState({ phase: 'ready', audioOwner: 'pip' }))
+    const { container } = render(<PipPage />)
+    await flush()
+    const video = container.querySelector('video')!
+    const slider = screen.getByRole('slider', { name: '音量' })
+
+    fireEvent.change(slider, { target: { value: '0.65' } })
+    act(() => { video.dispatchEvent(new Event('volumechange')) })
+    fireEvent.change(slider, { target: { value: '0' } })
+    act(() => { video.dispatchEvent(new Event('volumechange')) })
+    expect(slider).toHaveValue('0')
+    expect(screen.getByRole('button', { name: '取消静音' })).toHaveAttribute('aria-pressed', 'true')
+
+    fireEvent.click(screen.getByRole('button', { name: '取消静音' }))
+    act(() => { video.dispatchEvent(new Event('volumechange')) })
+    expect(video.muted).toBe(false)
+    expect(video.volume).toBeCloseTo(0.65, 3)
+    expect(slider).toHaveValue('0.65')
+    expect(screen.getByRole('button', { name: '静音' })).toHaveAttribute('aria-pressed', 'false')
+
+    // Smallest non-zero slider step (0.05) must also be remembered and restored.
+    fireEvent.change(slider, { target: { value: '0.05' } })
+    act(() => { video.dispatchEvent(new Event('volumechange')) })
+    fireEvent.change(slider, { target: { value: '0' } })
+    act(() => { video.dispatchEvent(new Event('volumechange')) })
+    fireEvent.click(screen.getByRole('button', { name: '取消静音' }))
+    act(() => { video.dispatchEvent(new Event('volumechange')) })
+    expect(video.muted).toBe(false)
+    expect(video.volume).toBeCloseTo(0.05, 3)
+    expect(slider).toHaveValue('0.05')
+  })
+
+  it.each([true, false])('restores default audible volume 0.5 only on unmute click when starting at zero volume (muted=%s)', async (initialMuted) => {
+    install(pipState({ phase: 'ready', audioOwner: 'pip' }))
+    const { container } = render(<PipPage />)
+    await flush()
+    const video = container.querySelector('video')!
+    // Reset to zero before unmuting by mounting a fresh PipPage whose video starts at 0.
+    cleanup()
+    const origCreate = document.createElement.bind(document)
+    const spy = vi.spyOn(document, 'createElement').mockImplementation(((tagName: string, options?: ElementCreationOptions) => {
+      const element = origCreate(tagName, options)
+      if (tagName.toLowerCase() === 'video') {
+        ;(element as HTMLVideoElement).volume = 0
+        ;(element as HTMLVideoElement).muted = initialMuted
+      }
+      return element
+    }) as typeof document.createElement)
+    try {
+      const view = render(<PipPage />)
+      await flush()
+      const freshVideo = view.container.querySelector('video')!
+      if (initialMuted) {
+        act(() => {
+          freshVideo.muted = true
+          freshVideo.dispatchEvent(new Event('volumechange'))
+        })
+      }
+      // Before user clicks unmute, zero volume must stay untouched.
+      expect(freshVideo.volume).toBe(0)
+      expect(freshVideo.muted).toBe(initialMuted)
+      const slider = screen.getByRole('slider', { name: '音量' })
+      expect(slider).toHaveValue('0')
+      const unmuteBtn = screen.getByRole('button', { name: '取消静音' })
+      expect(unmuteBtn).toHaveAttribute('aria-pressed', 'true')
+
+      fireEvent.click(unmuteBtn)
+      act(() => { freshVideo.dispatchEvent(new Event('volumechange')) })
+      expect(freshVideo.volume).toBeCloseTo(0.5, 3)
+      expect(freshVideo.muted).toBe(false)
+      expect(slider).toHaveValue('0.5')
+      expect(screen.getByRole('button', { name: '静音' })).toHaveAttribute('aria-pressed', 'false')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(video).toBeTruthy()
+  })
+
+  it('preserves existing non-zero volume when unmuting a muted video', async () => {
+    install(pipState({ phase: 'ready', audioOwner: 'pip' }))
+    const { container } = render(<PipPage />)
+    await flush()
+    const video = container.querySelector('video')!
+    act(() => {
+      video.volume = 0.3
+      video.muted = true
+      video.dispatchEvent(new Event('volumechange'))
+    })
+    expect(screen.getByRole('slider', { name: '音量' })).toHaveValue('0')
+    fireEvent.click(screen.getByRole('button', { name: '取消静音' }))
+    act(() => { video.dispatchEvent(new Event('volumechange')) })
+    expect(video.muted).toBe(false)
+    expect(video.volume).toBeCloseTo(0.3, 3)
+    expect(screen.getByRole('slider', { name: '音量' })).toHaveValue('0.3')
+  })
+
   it('shows the failure main reports', async () => {
     install(pipState({ phase: 'failed', message: '画中画窗口已失去响应' }))
     render(<PipPage />)

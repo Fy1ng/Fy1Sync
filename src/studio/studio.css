@@ -4180,7 +4180,54 @@ body,
 .studio .settings-body {
   display: flex;
   flex: 1;
+  min-width: 0;
   min-height: 0;
+}
+
+.studio .settings-body > .settings-page {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.studio .settings-body > .settings-page > :not(.settings-empty) {
+  flex-shrink: 0;
+}
+
+.studio .settings-body[aria-label='房间数据'] {
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.studio .settings-body[aria-label='房间数据'] > :not(.settings-empty) {
+  flex: none;
+}
+
+.studio .settings-body[aria-label='房间数据'] > .settings-page {
+  overflow-y: visible;
+}
+
+.studio .settings-body[aria-label='房间数据'] > .side-tabs {
+  flex: 1 0 auto;
+}
+
+.studio .settings-body[aria-label='房间数据'] > .side-tabs > .side-nav,
+.studio .settings-body[aria-label='房间数据'] > .side-tabs > .side-panel {
+  overflow-y: visible;
+}
+
+.studio .settings-body[aria-label='房间数据'] > .huya-on-tv-card {
+  max-height: none;
+  overflow-y: visible;
+  padding: 18px 24px 24px;
+  border-bottom: 0;
+}
+
+.studio .settings-body[aria-label='房间数据'] > :not(.settings-empty) + :not(.settings-empty) {
+  border-top: 1px solid var(--line);
 }
 
 .studio .side-tabs {

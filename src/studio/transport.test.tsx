@@ -1,23 +1,37 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import userEvent from '@testing-library/user-event'
 import { Session, type SessionSnapshot } from '../app/session'
+import { SessionProvider } from '../app/SessionContext'
+import { primeMediaElement } from '../test/setup'
 import { Timeline, Volumes } from './transport'
 
 let session: Session
 let snapshot: SessionSnapshot
-vi.mock('../app/SessionContext', () => ({ useSession: () => session, useSessionSnapshot: () => snapshot }))
+let useRealSession = false
+vi.mock('../app/SessionContext', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../app/SessionContext')>()
+  return {
+    ...actual,
+    useSession: () => (useRealSession ? actual.useSession() : session),
+    useSessionSnapshot: () => (useRealSession ? actual.useSessionSnapshot() : snapshot),
+  }
+})
 
 beforeEach(() => {
+  useRealSession = false
   session = new Session({ createSampler: () => null })
   const initial = session.flush()
   snapshot = { ...initial, media: { ...initial.media,
     official: { ...initial.media.official, currentTime: 100, bufferedEnd: 600, timebase: { kind: 'vod', duration: 600 } } } }
   vi.spyOn(session, 'seekPlaybackTo').mockResolvedValue(true)
 })
-afterEach(() => { cleanup(); session.dispose() })
+afterEach(() => { useRealSession = false; cleanup(); session.dispose() })
 
 describe('timeline keyboard commits', () => {
+  beforeEach(() => {
+    vi.spyOn(session, 'flush').mockImplementation(() => snapshot)
+  })
   it('keeps automatic alignment authorized when Tab moves focus onto the slider', async () => {
     render(<><button type="button">前一项</button><Timeline /></>)
     const user = userEvent.setup()
@@ -44,21 +58,335 @@ describe('timeline keyboard commits', () => {
     expect(session.seekPlaybackTo).not.toHaveBeenCalled()
   })
 
-  it('does not seek for an adjustment key without an actual value change', () => {
-    render(<Timeline />)
+  it('does not seek for an adjustment key without an actual value change and releases drag state', () => {
+    const { rerender } = render(<Timeline />)
     const slider = screen.getByRole('slider', { name: '播放进度' })
     fireEvent.keyUp(slider, { key: 'ArrowRight' })
+    fireEvent.change(slider, { target: { value: '40' } })
     fireEvent.change(slider, { target: { value: '100' } })
     fireEvent.keyUp(slider, { key: 'Home' })
     expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+
+    snapshot = {
+      ...snapshot,
+      media: { ...snapshot.media, official: { ...snapshot.media.official, currentTime: 135 } },
+    }
+    rerender(<Timeline />)
+    expect(slider).toHaveValue('135')
   })
 
-  it('still commits pointer dragging through the session', () => {
+  it('still commits pointer dragging through the session and does not double-commit on bubble to window', () => {
+    render(<Timeline />)
+    const slider = screen.getByRole('slider', { name: '播放进度' })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 1 })
+    fireEvent.change(slider, { target: { value: '40' } })
+    fireEvent.pointerUp(slider, { pointerId: 1 })
+    expect(session.seekPlaybackTo).toHaveBeenCalledExactlyOnceWith('official', 40)
+  })
+
+  it('ignores pointerup without an active pointerdown gesture', () => {
     render(<Timeline />)
     const slider = screen.getByRole('slider', { name: '播放进度' })
     fireEvent.change(slider, { target: { value: '40' } })
-    fireEvent.pointerUp(slider)
-    expect(session.seekPlaybackTo).toHaveBeenCalledExactlyOnceWith('official', 40)
+    fireEvent.pointerUp(slider, { pointerId: 1 })
+    fireEvent.pointerUp(window, { pointerId: 1 })
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+  })
+
+  it('commits once when pointer is released outside on window and releases pending thumb after settlement', async () => {
+    const { rerender } = render(<Timeline />)
+    const slider = screen.getByRole('slider', { name: '播放进度' })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 1 })
+    fireEvent.change(slider, { target: { value: '42' } })
+    fireEvent.pointerUp(window, { pointerId: 1 })
+    expect(session.seekPlaybackTo).toHaveBeenCalledExactlyOnceWith('official', 42)
+    await act(async () => { await Promise.resolve() })
+
+    snapshot = {
+      ...snapshot,
+      media: { ...snapshot.media, official: { ...snapshot.media.official, currentTime: 180 } },
+    }
+    rerender(<Timeline />)
+    expect(slider).toHaveValue('180')
+  })
+
+  it('does not seek on pointerdown/pointerup with no value change even while live window slides', () => {
+    snapshot = {
+      ...snapshot,
+      media: {
+        ...snapshot.media,
+        official: {
+          ...snapshot.media.official,
+          status: 'ready',
+          isLive: true,
+          currentTime: 150,
+          bufferedEnd: 200,
+          timebase: { kind: 'live', seekableStart: 20, seekableEnd: 200 },
+        },
+      },
+    }
+    const { rerender } = render(<Timeline />)
+    const slider = screen.getByRole('slider', { name: '播放进度' })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 1 })
+    // Live window slides forward while pointer stays down without dragging.
+    snapshot = {
+      ...snapshot,
+      media: {
+        ...snapshot.media,
+        official: {
+          ...snapshot.media.official,
+          currentTime: 156,
+          bufferedEnd: 206,
+          timebase: { kind: 'live', seekableStart: 26, seekableEnd: 206 },
+        },
+      },
+    }
+    rerender(<Timeline />)
+    fireEvent.pointerUp(window, { pointerId: 1 })
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+    expect(slider).toHaveValue('156')
+  })
+
+  it('ignores mismatched pointerIds and second pointerdowns while original pointer finishes cleanly', () => {
+    render(<Timeline />)
+    const slider = screen.getByRole('slider', { name: '播放进度' })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 1 })
+    fireEvent.change(slider, { target: { value: '48' } })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 2 })
+    fireEvent.pointerUp(window, { pointerId: 2 })
+    fireEvent.pointerCancel(window, { button: -1, pointerId: 2 })
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+
+    fireEvent.pointerUp(window, { pointerId: 1 })
+    expect(session.seekPlaybackTo).toHaveBeenCalledExactlyOnceWith('official', 48)
+  })
+
+  it('cancels pointer drags on pointercancel (without button=0), slider blur, and window blur without seeking', async () => {
+    const { rerender } = render(<Timeline />)
+    const slider = screen.getByRole('slider', { name: '播放进度' })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 3 })
+    fireEvent.change(slider, { target: { value: '60' } })
+    fireEvent.pointerCancel(slider, { button: -1, pointerId: 3 })
+    fireEvent.pointerUp(window, { pointerId: 3 })
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+
+    snapshot = {
+      ...snapshot,
+      media: { ...snapshot.media, official: { ...snapshot.media.official, currentTime: 190 } },
+    }
+    rerender(<Timeline />)
+    expect(slider).toHaveValue('190')
+
+    // Slider blur mid-pointer-drag clears preview, ignores stray change, does not seek on release, and allows next drag.
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 31 })
+    fireEvent.change(slider, { target: { value: '65' } })
+    fireEvent.blur(slider)
+    expect(slider).toHaveValue('190')
+    fireEvent.change(slider, { target: { value: '70' } })
+    fireEvent.pointerUp(window, { pointerId: 31 })
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+
+    // Window blur mid-pointer-drag cancels even if pointerup is lost outside the window;
+    // once the window regains focus, both keyboard and the next pointer drag work normally.
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 32 })
+    fireEvent.change(slider, { target: { value: '75' } })
+    fireEvent.blur(window)
+    expect(slider).toHaveValue('190')
+    fireEvent.change(slider, { target: { value: '80' } })
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+
+    // Window regains focus without ever receiving pointerup for pointer 32.
+    fireEvent.focus(window)
+    fireEvent.change(slider, { target: { value: '120' } })
+    fireEvent.keyUp(slider, { key: 'ArrowRight' })
+    expect(session.seekPlaybackTo).toHaveBeenCalledExactlyOnceWith('official', 120)
+    await act(async () => { await Promise.resolve() })
+    vi.mocked(session.seekPlaybackTo).mockClear()
+
+    // Keyboard uncommitted draft clears on blur without seeking.
+    fireEvent.change(slider, { target: { value: '55' } })
+    fireEvent.blur(slider)
+    snapshot = {
+      ...snapshot,
+      media: { ...snapshot.media, official: { ...snapshot.media.official, currentTime: 210 } },
+    }
+    rerender(<Timeline />)
+    expect(slider).toHaveValue('210')
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+
+    // Next normal drag after blur cancellations commits cleanly.
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 33 })
+    fireEvent.change(slider, { target: { value: '88' } })
+    fireEvent.pointerUp(window, { pointerId: 33 })
+    expect(session.seekPlaybackTo).toHaveBeenCalledExactlyOnceWith('official', 88)
+  })
+
+  it('cancels an active pointer drag on Escape, ignores arrow keys and remaining drag changes until release, and allows the next drag', () => {
+    render(<Timeline />)
+    const slider = screen.getByRole('slider', { name: '播放进度' })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 4 })
+    fireEvent.change(slider, { target: { value: '50' } })
+    fireEvent.keyUp(slider, { key: 'Escape' })
+    expect(slider).toHaveValue('100')
+    // Pressing an arrow key while the cancelled pointer is still held must NOT turn subsequent drag changes into a keyboard commit.
+    fireEvent.keyDown(slider, { key: 'ArrowRight' })
+    fireEvent.change(slider, { target: { value: '60' } })
+    fireEvent.keyUp(slider, { key: 'ArrowRight' })
+    fireEvent.pointerUp(window, { pointerId: 4 })
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+
+    // Next normal drag works as expected.
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 5 })
+    fireEvent.change(slider, { target: { value: '75' } })
+    fireEvent.pointerUp(window, { pointerId: 5 })
+    expect(session.seekPlaybackTo).toHaveBeenCalledExactlyOnceWith('official', 75)
+  })
+
+  it('keeps pointer and keyboard gestures mutually exclusive and uses pointerdown DOM value as startValue', () => {
+    render(<Timeline />)
+    const slider = screen.getByRole('slider', { name: '播放进度' })
+    // Keyboard moves preview 100 -> 110; pointer starts at 110, drags to 60 and back to 110 -> no seek.
+    fireEvent.change(slider, { target: { value: '110' } })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 6 })
+    fireEvent.change(slider, { target: { value: '60' } })
+    fireEvent.change(slider, { target: { value: '110' } })
+    fireEvent.keyUp(slider, { key: 'ArrowRight' })
+    fireEvent.pointerUp(window, { pointerId: 6 })
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+    expect(slider).toHaveValue('100')
+
+    // Keyboard moves preview 100 -> 110; pointer takes over and drags to 45 -> commits once.
+    fireEvent.change(slider, { target: { value: '110' } })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 61 })
+    fireEvent.change(slider, { target: { value: '45' } })
+    fireEvent.keyUp(slider, { key: 'ArrowRight' })
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+    fireEvent.pointerUp(window, { pointerId: 61 })
+    expect(session.seekPlaybackTo).toHaveBeenCalledExactlyOnceWith('official', 45)
+  })
+
+  it('ignores stale same-value seek completion and recovers from sync throws and async rejections', async () => {
+    let resolveFirst!: (ok: boolean) => void
+    let resolveThird!: (ok: boolean) => void
+    const seekMock = vi.mocked(session.seekPlaybackTo)
+    seekMock
+      .mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+      .mockResolvedValueOnce(true)
+      .mockImplementationOnce(() => new Promise(resolve => { resolveThird = resolve }))
+    const { rerender } = render(<Timeline />)
+    const slider = screen.getByRole('slider', { name: '播放进度' })
+
+    // Seek #1 to 40 (slow), Seek #2 to 60 (fast), Seek #3 back to 40 (slow):
+    // stale Seek #1 settling with the same target value 40 must NOT clear Seek #3's pending thumb.
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 7 })
+    fireEvent.change(slider, { target: { value: '40' } })
+    fireEvent.pointerUp(slider, { pointerId: 7 })
+    expect(slider).toHaveValue('40')
+
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 8 })
+    fireEvent.change(slider, { target: { value: '60' } })
+    fireEvent.pointerUp(slider, { pointerId: 8 })
+    await act(async () => { await Promise.resolve() })
+    expect(slider).toHaveValue('100')
+
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 13 })
+    fireEvent.change(slider, { target: { value: '40' } })
+    fireEvent.pointerUp(slider, { pointerId: 13 })
+    expect(slider).toHaveValue('40')
+
+    await act(async () => { resolveFirst(true); await Promise.resolve() })
+    expect(slider).toHaveValue('40')
+    await act(async () => { resolveThird(true); await Promise.resolve() })
+    expect(slider).toHaveValue('100')
+
+    // Sync throw clears pending thumb cleanly.
+    seekMock.mockImplementationOnce(() => { throw new Error('sync seek crash') })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 9 })
+    fireEvent.change(slider, { target: { value: '30' } })
+    fireEvent.pointerUp(slider, { pointerId: 9 })
+    expect(slider).toHaveValue('100')
+
+    // Async rejection clears pending thumb cleanly without unhandled rejection.
+    seekMock.mockRejectedValueOnce(new Error('async seek fail'))
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 10 })
+    fireEvent.change(slider, { target: { value: '35' } })
+    fireEvent.pointerUp(slider, { pointerId: 10 })
+    await act(async () => { await Promise.resolve() })
+    rerender(<Timeline />)
+    expect(slider).toHaveValue('100')
+  })
+
+  it('invalidates gesture on source reload or role swap so continued drag events neither seek nor freeze playback', () => {
+    const { rerender } = render(<Timeline />)
+    let slider = screen.getByRole('slider', { name: '播放进度' })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 11 })
+    fireEvent.change(slider, { target: { value: '42' } })
+    session.beginSourceChange('official')
+    rerender(<Timeline />)
+    slider = screen.getByRole('slider', { name: '播放进度' })
+    // Continued drag change + release after source reload must not create a keyboard gesture or seek.
+    fireEvent.change(slider, { target: { value: '48' } })
+    fireEvent.pointerUp(window, { pointerId: 11 })
+    expect(session.seekPlaybackTo).not.toHaveBeenCalled()
+
+    snapshot = {
+      ...snapshot,
+      media: { ...snapshot.media, official: { ...snapshot.media.official, currentTime: 165 } },
+    }
+    rerender(<Timeline />)
+    expect(screen.getByRole('slider', { name: '播放进度' })).toHaveValue('165')
+  })
+
+  it('clears active gesture and pending seek when timebase disappears and ignores stale seek settlement', async () => {
+    let resolveSeek!: (ok: boolean) => void
+    vi.mocked(session.seekPlaybackTo).mockImplementationOnce(() => new Promise(resolve => { resolveSeek = resolve }))
+    const { rerender } = render(<Timeline />)
+    const slider = screen.getByRole('slider', { name: '播放进度' })
+    fireEvent.pointerDown(slider, { button: 0, pointerId: 14 })
+    fireEvent.change(slider, { target: { value: '42' } })
+    fireEvent.pointerUp(slider, { pointerId: 14 })
+    expect(slider).toHaveValue('42')
+
+    // Timebase disappears while seek is still pending, then returns at currentTime 250.
+    snapshot = {
+      ...snapshot,
+      media: { ...snapshot.media, official: { ...snapshot.media.official, timebase: null } },
+    }
+    rerender(<Timeline />)
+    expect(screen.queryByRole('slider', { name: '播放进度' })).toBeNull()
+
+    snapshot = {
+      ...snapshot,
+      media: { ...snapshot.media, official: { ...snapshot.media.official, currentTime: 250, timebase: { kind: 'vod', duration: 600 } } },
+    }
+    rerender(<Timeline />)
+    expect(screen.getByRole('slider', { name: '播放进度' })).toHaveValue('250')
+    await act(async () => { resolveSeek(true); await Promise.resolve() })
+    expect(screen.getByRole('slider', { name: '播放进度' })).toHaveValue('250')
+  })
+
+  it('aborts commit if swapRoles happens synchronously in the same call stack before release', async () => {
+    useRealSession = true
+    const real = new Session({ createSampler: () => null })
+    try {
+      await real.loadSource('official', { kind: 'test', url: '/test-sources/official.mp4', input: 'o', label: 'o', loop: true, viaProxy: false, platform: 'test' })
+      await real.loadSource('commentary', { kind: 'test', url: '/test-sources/commentary.mp4', input: 'c', label: 'c', loop: true, viaProxy: false, platform: 'test' })
+      primeMediaElement(real.engine.element('official'), { duration: 600, currentTime: 100 })
+      primeMediaElement(real.engine.element('commentary'), { duration: 600, currentTime: 200 })
+      real.flush()
+      const seekSpy = vi.spyOn(real, 'seekPlaybackTo').mockResolvedValue(true)
+
+      render(<SessionProvider session={real}><Timeline /></SessionProvider>)
+      const slider = screen.getByRole('slider', { name: '播放进度' })
+      fireEvent.pointerDown(slider, { button: 0, pointerId: 12 })
+      fireEvent.change(slider, { target: { value: '42' } })
+      // Swap roles synchronously WITHOUT waiting for React re-render or microtask notify.
+      real.swapRoles()
+      fireEvent.pointerUp(window, { pointerId: 12 })
+      expect(seekSpy).not.toHaveBeenCalled()
+    } finally {
+      real.dispose()
+    }
   })
 
   it('does not falsely report lag when official is held back for alignment while commentary is at live edge', () => {

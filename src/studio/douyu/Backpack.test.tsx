@@ -15,6 +15,9 @@ import type { DouyuData } from './useDouyu'
 type Call = { method: string; args: unknown }
 let calls: Call[] = []
 let executeReply: () => Promise<unknown>
+let inventoryReply: (args: { accountId: string; room?: string; refresh?: boolean }) => Promise<unknown> | unknown
+let previewReply: ((args: unknown) => Promise<unknown> | unknown) | null = null
+let catalogReply: ((args: unknown) => Promise<unknown> | unknown) | null = null
 
 const inventory: DouyuInventorySnapshot = {
   accountId: 'a1', room: '100', checkedAt: 1_700_000_000_000, message: '',
@@ -53,16 +56,22 @@ beforeEach(() => {
   calls = []
   let plans = 0
   executeReply = async () => ({ status: 'completed', rows: [], submittedQuantity: 1, confirmedQuantity: 1, message: '' })
+  inventoryReply = (args) => ({ ok: true, value: { ...inventory, accountId: args.accountId, room: args.room ?? '100' } })
+  previewReply = null
+  catalogReply = null
   vi.stubGlobal('streamSyncer', {
     invoke: vi.fn(async (method: string, args: unknown) => {
       calls.push({ method, args })
-      if (method === 'getDouyuInventory') return { ok: true, value: inventory }
+      if (method === 'getDouyuInventory') return await inventoryReply(args as { accountId: string; room?: string; refresh?: boolean })
       if (method === 'previewDouyuInventoryGift') {
-        const { input } = args as { input: { selection: 'all' | { quantity: number }[]; intervalMs: number } }
-        return { ok: true, value: inventoryPlan(`g${++plans}`, input.selection === 'all' ? 5 : input.selection[0]!.quantity, input.intervalMs) }
+        if (previewReply) return await previewReply(args)
+        const { input } = args as { input: { room: string; selection: 'all' | { quantity: number }[]; intervalMs: number } }
+        return { ok: true, value: { ...inventoryPlan(`g${++plans}`, input.selection === 'all' ? 5 : input.selection[0]!.quantity, input.intervalMs), room: input.room } }
       }
       if (method === 'getDouyuGiftCatalog') {
-        return { ok: true, value: { room: '100', checkedAt: 1, onceLimit: null, items: [
+        if (catalogReply) return await catalogReply(args)
+        const { room } = args as { room: string }
+        return { ok: true, value: { room, checkedAt: 1, onceLimit: null, items: [
           { giftId: '195', name: '飞机', unitPrice: { currency: 'YUCHI', amountMinor: 1000, scale: 100 }, skinId: 0, available: true, unavailableReason: null, countLimit: 0 },
           { giftId: '196', name: '火箭', unitPrice: { currency: 'YUCHI', amountMinor: 50000, scale: 100 }, skinId: 0, available: false, unavailableReason: '本房间不可赠', countLimit: null },
         ] } }
@@ -138,7 +147,99 @@ describe('backpack inventory', () => {
     expect(refresh).toBeEnabled()
     fireEvent.click(refresh)
     await screen.findByText('神秘道具')
-    expect(named('getDouyuInventory')).toEqual([{ method: 'getDouyuInventory', args: { accountId: 'a1', room: '100' } }])
+    expect(named('getDouyuInventory')).toEqual([{ method: 'getDouyuInventory', args: { accountId: 'a1', room: '100', refresh: true } }])
+  })
+
+  it('rejects inventory snapshots whose room or accountId does not match the requested scope', async () => {
+    inventoryReply = () => ({ ok: true, value: { ...inventory, accountId: 'a1', room: '999' } })
+    render(<Backpack data={dataFor()} room="100" />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('背包读取失败，请重试')
+    expect(screen.queryByText('神秘道具')).toBeNull()
+
+    cleanup()
+    inventoryReply = () => ({ ok: true, value: { ...inventory, accountId: 'other', room: '100' } })
+    render(<Backpack data={dataFor()} room="100" />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('背包读取失败，请重试')
+    expect(screen.queryByText('神秘道具')).toBeNull()
+  })
+
+  it('ignores late success and late failure from a superseded room read', async () => {
+    let settleFirst!: (value: unknown) => void
+    let callCount = 0
+    inventoryReply = (args) => {
+      callCount++
+      if (callCount === 1) return new Promise(resolve => { settleFirst = resolve })
+      return { ok: true, value: { ...inventory, accountId: args.accountId, room: args.room ?? '200' } }
+    }
+    render(<Backpack data={dataFor()} room="100" />)
+    fireEvent.change(screen.getByRole('textbox', { name: '目标房间号' }), { target: { value: '200' } })
+    expect(screen.getByRole('button', { name: '刷新库存' })).toBeEnabled()
+    await act(async () => { settleFirst({ ok: false, code: 'OLD_ERR', message: '旧房读取失败' }) })
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // Now test late success from an earlier room after switching rooms.
+    cleanup()
+    calls = []
+    callCount = 0
+    inventoryReply = (args) => {
+      callCount++
+      if (callCount === 1) return new Promise(resolve => { settleFirst = resolve })
+      return { ok: true, value: { ...inventory, accountId: args.accountId, room: args.room ?? '200' } }
+    }
+    render(<Backpack data={dataFor()} room="100" />)
+    fireEvent.change(screen.getByRole('textbox', { name: '目标房间号' }), { target: { value: '200' } })
+    await act(async () => { settleFirst({ ok: true, value: { ...inventory, accountId: 'a1', room: '100' } }) })
+    expect(screen.queryByText('神秘道具')).toBeNull()
+  })
+
+  it('clears manual room draft on A -> B -> A account switches and auto-reads once even when manual room matched default', async () => {
+    const dataForAccount = (id: string, label: string, currentRoom: string | null = '100'): DouyuData => ({
+      active: { id, label, active: true, busy: false, login: { loggedIn: true } },
+      accountsBusy: false,
+      tasks: { activeAccountId: id, currentRoom, retainedRooms: [], tasks: [] },
+    } as unknown as DouyuData)
+
+    const view = render(<Backpack data={dataForAccount('a1', '主号')} room="100" />)
+    await screen.findByText('神秘道具')
+    // Actually trigger React onChange (100 -> 200 -> 100) so manualDraft is created matching default room '100',
+    // then switch to a2: a2 must reset manualDraft and auto-read exactly once.
+    const roomInput = screen.getByRole('textbox', { name: '目标房间号' })
+    fireEvent.change(roomInput, { target: { value: '200' } })
+    fireEvent.change(roomInput, { target: { value: '100' } })
+    calls = []
+    view.rerender(<Backpack data={dataForAccount('a2', '小号')} room="100" />)
+    await waitFor(() => expect(named('getDouyuInventory')).toEqual([{ method: 'getDouyuInventory', args: { accountId: 'a2', room: '100' } }]))
+
+    // Type another room '200' under a2 -> hides stale inventory -> switch to a1 -> switch back to a2:
+    // a2 must NOT restore the stale manual '200' draft and must auto-read '100'.
+    fireEvent.change(screen.getByRole('textbox', { name: '目标房间号' }), { target: { value: '200' } })
+    expect(screen.queryByText('神秘道具')).toBeNull()
+    expect(screen.getByText('目标房间已变更，请点击「刷新库存」核对该房间库存')).toBeInTheDocument()
+
+    view.rerender(<Backpack data={dataForAccount('a1', '主号')} room="100" />)
+    expect(screen.getByRole('textbox', { name: '目标房间号' })).toHaveValue('100')
+    await waitFor(() => expect(named('getDouyuInventory').at(-1)?.args).toEqual({ accountId: 'a1', room: '100' }))
+
+    calls = []
+    view.rerender(<Backpack data={dataForAccount('a2', '小号')} room="100" />)
+    expect(screen.getByRole('textbox', { name: '目标房间号' })).toHaveValue('100')
+    await waitFor(() => expect(named('getDouyuInventory')).toEqual([{ method: 'getDouyuInventory', args: { accountId: 'a2', room: '100' } }]))
+  })
+
+  it('re-reads inventory on same-room disconnect and reconnect', async () => {
+    const make = (currentRoom: string | null): DouyuData => ({
+      ...dataFor(),
+      tasks: { activeAccountId: 'a1', currentRoom, retainedRooms: [], tasks: [] } as unknown as DouyuData['tasks'],
+    })
+    const view = render(<Backpack data={make('100')} room="100" />)
+    await screen.findByText('神秘道具')
+    expect(named('getDouyuInventory')).toHaveLength(1)
+
+    view.rerender(<Backpack data={make(null)} room={null} />)
+    expect(screen.getByRole('textbox', { name: '目标房间号' })).toHaveValue('')
+
+    view.rerender(<Backpack data={make('100')} room="100" />)
+    await waitFor(() => expect(named('getDouyuInventory')).toHaveLength(2))
   })
 })
 
@@ -297,5 +398,238 @@ describe('buying and sending gifts', () => {
     fireEvent.change(screen.getByRole('textbox', { name: '赠送次数' }), { target: { value: '10001' } })
     expect(screen.getByText('次数须为 1 到 10000 的整数')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '生成确认单' })).toBeDisabled()
+  })
+
+  it('keeps completed purchase result visible if a late catalog refresh marks the gift unavailable', async () => {
+    let releaseCatalog!: (value: unknown) => void
+    let catalogCalls = 0
+    catalogReply = () => {
+      catalogCalls++
+      if (catalogCalls === 1) {
+        return { ok: true, value: { room: '100', checkedAt: 1, onceLimit: null, items: [
+          { giftId: '195', name: '飞机', unitPrice: { currency: 'YUCHI', amountMinor: 1000, scale: 100 }, skinId: 0, available: true, unavailableReason: null, countLimit: 0 },
+          { giftId: '196', name: '火箭', unitPrice: { currency: 'YUCHI', amountMinor: 50000, scale: 100 }, skinId: 0, available: false, unavailableReason: '本房间不可赠', countLimit: null },
+        ] } }
+      }
+      return new Promise(resolve => { releaseCatalog = resolve })
+    }
+    const plan = await toPurchasePlan()
+    // Kick off a second catalog read before confirming; let it land after execution completes.
+    fireEvent.click(screen.getByRole('button', { name: '重新读取礼物目录' }))
+    fireEvent.click(within(plan).getByRole('button', { name: '确认赠送' }))
+    await screen.findByRole('region', { name: '赠送结果' })
+    await act(async () => {
+      releaseCatalog({ ok: true, value: { room: '100', checkedAt: 2, onceLimit: null, items: [
+        { giftId: '195', name: '飞机', unitPrice: { currency: 'YUCHI', amountMinor: 1000, scale: 100 }, skinId: 0, available: false, unavailableReason: '已下架', countLimit: 0 },
+      ] } })
+    })
+    expect(screen.getByRole('region', { name: '赠送结果' })).toBeInTheDocument()
+  })
+
+  it('checks the latest selected gift when a late catalog refresh resolves (both A->B invalidation orders)', async () => {
+    const giftA = { giftId: '195', name: '飞机', unitPrice: { currency: 'YUCHI', amountMinor: 1000, scale: 100 }, skinId: 0, available: true, unavailableReason: null, countLimit: 0 }
+    const giftB = { giftId: '197', name: '办卡', unitPrice: { currency: 'YUCHI', amountMinor: 600, scale: 100 }, skinId: 0, available: true, unavailableReason: null, countLimit: 0 }
+
+    // Order 1: start refresh while A is selected -> switch to B and build plan for B -> refresh marks A unavailable & B available:
+    // B's plan and selection MUST stay intact.
+    let releaseCatalog!: (value: unknown) => void
+    let catalogCalls = 0
+    catalogReply = () => {
+      catalogCalls++
+      if (catalogCalls === 1) return { ok: true, value: { room: '100', checkedAt: 1, onceLimit: null, items: [giftA, giftB] } }
+      return new Promise(resolve => { releaseCatalog = resolve })
+    }
+    await openPack()
+    fireEvent.click(screen.getByRole('radio', { name: '购买礼物' }))
+    fireEvent.click(screen.getByRole('button', { name: '读取礼物目录' }))
+    fireEvent.click(await screen.findByRole('radio', { name: '飞机' }))
+    fireEvent.click(screen.getByRole('button', { name: '重新读取礼物目录' }))
+    fireEvent.click(screen.getByRole('radio', { name: '办卡' }))
+    fireEvent.change(screen.getByRole('textbox', { name: '每次数量' }), { target: { value: '1' } })
+    fireEvent.change(screen.getByRole('textbox', { name: '赠送次数' }), { target: { value: '1' } })
+    fireEvent.click(screen.getByRole('button', { name: '生成确认单' }))
+    await screen.findByRole('region', { name: '赠送确认单' })
+    await act(async () => {
+      releaseCatalog({ ok: true, value: { room: '100', checkedAt: 2, onceLimit: null, items: [{ ...giftA, available: false }, giftB] } })
+    })
+    expect(screen.getByRole('region', { name: '赠送确认单' })).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: '办卡' })).toBeChecked()
+
+    // Order 2: start refresh while A is selected -> switch to B and build plan for B -> refresh marks A available & B unavailable:
+    // B's unexecuted plan MUST be retired and B deselected.
+    cleanup()
+    calls = []
+    catalogCalls = 0
+    await openPack()
+    fireEvent.click(screen.getByRole('radio', { name: '购买礼物' }))
+    fireEvent.click(screen.getByRole('button', { name: '读取礼物目录' }))
+    fireEvent.click(await screen.findByRole('radio', { name: '飞机' }))
+    fireEvent.click(screen.getByRole('button', { name: '重新读取礼物目录' }))
+    fireEvent.click(screen.getByRole('radio', { name: '办卡' }))
+    fireEvent.change(screen.getByRole('textbox', { name: '每次数量' }), { target: { value: '1' } })
+    fireEvent.change(screen.getByRole('textbox', { name: '赠送次数' }), { target: { value: '1' } })
+    fireEvent.click(screen.getByRole('button', { name: '生成确认单' }))
+    await screen.findByRole('region', { name: '赠送确认单' })
+    await act(async () => {
+      releaseCatalog({ ok: true, value: { room: '100', checkedAt: 3, onceLimit: null, items: [giftA, { ...giftB, available: false }] } })
+    })
+    expect(screen.queryByRole('region', { name: '赠送确认单' })).toBeNull()
+    expect(named('cancelDouyuGiftPlan')).toHaveLength(1)
+    expect(screen.getByRole('radio', { name: '办卡' })).not.toBeChecked()
+  })
+})
+
+describe('room authorization and cross-room safety', () => {
+  it('allows reading inventory but blocks all gifting modes when tasks.currentRoom is null or conflicts with danmaku room', async () => {
+    const nullTaskRoom: DouyuData = {
+      ...dataFor(),
+      tasks: { activeAccountId: 'a1', currentRoom: null, retainedRooms: [], tasks: [] } as unknown as DouyuData['tasks'],
+    }
+    const view = render(<Backpack data={nullTaskRoom} room="100" />)
+    await screen.findByText('神秘道具')
+    expect(screen.getByText(/暂时无法赠送/)).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('textbox', { name: '荧光棒 赠送数量' }), { target: { value: '2' } })
+    expect(screen.getByRole('button', { name: '生成确认单' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('radio', { name: '全部可赠道具' }))
+    expect(screen.getByRole('button', { name: '生成确认单' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('radio', { name: '购买礼物' }))
+    fireEvent.click(screen.getByRole('button', { name: '读取礼物目录' }))
+    fireEvent.click(await screen.findByRole('radio', { name: '飞机' }))
+    fireEvent.change(screen.getByRole('textbox', { name: '每次数量' }), { target: { value: '1' } })
+    fireEvent.change(screen.getByRole('textbox', { name: '赠送次数' }), { target: { value: '1' } })
+    expect(screen.getByRole('button', { name: '生成确认单' })).toBeDisabled()
+    expect(named('previewDouyuInventoryGift')).toEqual([])
+    expect(named('previewDouyuPurchaseGift')).toEqual([])
+    expect(named('executeDouyuGiftPlan')).toEqual([])
+
+    // Explicit conflict between tasks.currentRoom ('100') and danmaku room ('200') also disables gifting.
+    view.rerender(<Backpack data={dataFor()} room="200" />)
+    expect(screen.getByText('当前直播间状态同步中，请稍候再赠送')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '生成确认单' })).toBeDisabled()
+  })
+
+  it('isolates quantity drafts per room so refreshing another room with the same propId never reuses old quantities', async () => {
+    await openPack()
+    fireEvent.change(screen.getByRole('textbox', { name: '荧光棒 赠送数量' }), { target: { value: '3' } })
+    fireEvent.change(screen.getByRole('textbox', { name: '目标房间号' }), { target: { value: '200' } })
+    fireEvent.click(screen.getByRole('button', { name: '刷新库存' }))
+    await screen.findByText('房间 200 ·', { exact: false })
+    expect(screen.getByRole('textbox', { name: '荧光棒 赠送数量' })).toHaveValue('')
+
+    // Switching back to 100 and refreshing restores room 100's own draft.
+    fireEvent.change(screen.getByRole('textbox', { name: '目标房间号' }), { target: { value: '100' } })
+    fireEvent.click(screen.getByRole('button', { name: '刷新库存' }))
+    await screen.findByText('房间 100 ·', { exact: false })
+    expect(screen.getByRole('textbox', { name: '荧光棒 赠送数量' })).toHaveValue('3')
+  })
+
+  it('retires existing plans and late previews on authorized room 100 -> 200 -> 100 even when target room was manually fixed', async () => {
+    const make = (currentRoom: string): DouyuData => ({
+      ...dataFor(),
+      tasks: { activeAccountId: 'a1', currentRoom, retainedRooms: [], tasks: [] } as unknown as DouyuData['tasks'],
+    })
+    const view = render(<Backpack data={make('100')} room="100" />)
+    await screen.findByText('神秘道具')
+    // Trigger a real edit (100 -> 200 -> 100) so manualDraft !== null with target room fixed to '100'.
+    const roomInput = screen.getByRole('textbox', { name: '目标房间号' })
+    fireEvent.change(roomInput, { target: { value: '200' } })
+    fireEvent.change(roomInput, { target: { value: '100' } })
+    fireEvent.change(screen.getByRole('textbox', { name: '荧光棒 赠送数量' }), { target: { value: '2' } })
+    fireEvent.click(screen.getByRole('button', { name: '生成确认单' }))
+    await screen.findByRole('region', { name: '赠送确认单' })
+
+    // Authorized room changes 100 -> 200 -> 100: old plan must be retired and never revived.
+    view.rerender(<Backpack data={make('200')} room="200" />)
+    expect(screen.queryByRole('region', { name: '赠送确认单' })).toBeNull()
+    expect(named('cancelDouyuGiftPlan')).toEqual([{ method: 'cancelDouyuGiftPlan', args: { planId: 'g1' } }])
+    view.rerender(<Backpack data={make('100')} room="100" />)
+    expect(screen.queryByRole('region', { name: '赠送确认单' })).toBeNull()
+
+    // Also verify an in-flight preview started before 100 -> 200 -> 100 is rejected and retired on arrival.
+    let resolvePreview!: (value: unknown) => void
+    previewReply = () => new Promise(resolve => { resolvePreview = resolve })
+    fireEvent.click(screen.getByRole('button', { name: '生成确认单' }))
+    view.rerender(<Backpack data={make('200')} room="200" />)
+    view.rerender(<Backpack data={make('100')} room="100" />)
+    await act(async () => { resolvePreview({ ok: true, value: inventoryPlan('g-late', 2, 1000) }) })
+    expect(screen.queryByRole('region', { name: '赠送确认单' })).toBeNull()
+    expect(named('cancelDouyuGiftPlan').map(c => c.args)).toContainEqual({ planId: 'g-late' })
+  })
+
+  it('defers auto-read during active gifting across 100 -> 200 -> 100, runs once after completion, and keeps execution result visible', async () => {
+    let releaseGive!: (value: unknown) => void
+    executeReply = () => new Promise(resolve => { releaseGive = resolve })
+    const make = (currentRoom: string): DouyuData => ({
+      ...dataFor(),
+      tasks: { activeAccountId: 'a1', currentRoom, retainedRooms: [], tasks: [] } as unknown as DouyuData['tasks'],
+    })
+    const view = render(<Backpack data={make('100')} room="100" />)
+    await screen.findByText('神秘道具')
+    fireEvent.change(screen.getByRole('textbox', { name: '荧光棒 赠送数量' }), { target: { value: '2' } })
+    fireEvent.click(screen.getByRole('button', { name: '生成确认单' }))
+    await screen.findByRole('region', { name: '赠送确认单' })
+    fireEvent.click(screen.getByRole('button', { name: '确认赠送' }))
+
+    // Room switches 100 -> 200 -> 100 while giving: stop button remains and no inventory read starts yet.
+    calls = []
+    view.rerender(<Backpack data={make('200')} room="200" />)
+    expect(screen.getByRole('button', { name: '停止剩余' })).toBeEnabled()
+    view.rerender(<Backpack data={make('100')} room="100" />)
+    expect(named('getDouyuInventory')).toEqual([])
+
+    // Giving completes: one deferred auto-read runs and the execution result stays visible.
+    await act(async () => { releaseGive({ status: 'completed', rows: [], submittedQuantity: 2, confirmedQuantity: 2, message: '送达完成' }) })
+    await waitFor(() => expect(named('getDouyuInventory')).toEqual([{ method: 'getDouyuInventory', args: { accountId: 'a1', room: '100' } }]))
+    const result = screen.getByRole('region', { name: '赠送结果' })
+    expect(result).toHaveTextContent('送达完成')
+  })
+
+  it('does not borrow another room inventory expiry into a retained completed plan while keeping the result visible', async () => {
+    inventoryReply = (args) => ({
+      ok: true,
+      value: {
+        ...inventory,
+        accountId: args.accountId,
+        room: args.room ?? '100',
+        items: [
+          {
+            ...inventory.items[0]!,
+            expiration: args.room === '200'
+              ? { kind: 'permanent', expiresAt: null, dayBucket: null }
+              : { kind: 'timestamp', expiresAt: 1_800_000_000_000, dayBucket: null },
+          },
+          inventory.items[1]!,
+        ],
+      },
+    })
+    previewReply = () => ({
+      ok: true,
+      value: {
+        ...inventoryPlan('g-exp', 2, 1000),
+        rows: [{ ...inventoryPlan('g-exp', 2, 1000).rows[0]!, expiresAt: null }],
+      },
+    })
+    const make = (currentRoom: string): DouyuData => ({
+      ...dataFor(),
+      tasks: { activeAccountId: 'a1', currentRoom, retainedRooms: [], tasks: [] } as unknown as DouyuData['tasks'],
+    })
+    const view = render(<Backpack data={make('100')} room="100" />)
+    await screen.findByText('神秘道具')
+    fireEvent.change(screen.getByRole('textbox', { name: '荧光棒 赠送数量' }), { target: { value: '2' } })
+    fireEvent.click(screen.getByRole('button', { name: '生成确认单' }))
+    const planRegion = await screen.findByRole('region', { name: '赠送确认单' })
+    expect(within(planRegion).queryByText('未知')).toBeNull()
+
+    fireEvent.click(within(planRegion).getByRole('button', { name: '确认赠送' }))
+    await screen.findByRole('region', { name: '赠送结果' })
+
+    // Switch to room 200 and auto-read room 200's inventory (where prop 268 is marked 永久):
+    // retained room-100 plan must NOT borrow room-200's 永久 expiry and must display 未知 instead.
+    view.rerender(<Backpack data={make('200')} room="200" />)
+    await waitFor(() => expect(within(screen.getByRole('region', { name: '背包库存' })).getByText('永久')).toBeInTheDocument())
+    const retainedPlan = screen.getByRole('region', { name: '赠送确认单' })
+    expect(within(retainedPlan).queryByText('永久')).toBeNull()
+    expect(within(retainedPlan).getByText('未知')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: '赠送结果' })).toBeInTheDocument()
   })
 })

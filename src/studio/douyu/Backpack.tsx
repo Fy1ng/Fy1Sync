@@ -25,9 +25,9 @@ import { useRemembered } from '../../app/remembered'
 
 type Mode = 'inventory' | 'purchase'
 
-const snapshotOk = (value: unknown, accountId: string): value is DouyuInventorySnapshot => {
+const snapshotOk = (value: unknown, accountId: string, room: string): value is DouyuInventorySnapshot => {
   const snapshot = value as DouyuInventorySnapshot | null
-  return !!snapshot && snapshot.accountId === accountId && Array.isArray(snapshot.items)
+  return !!snapshot && snapshot.accountId === accountId && snapshot.room === room && Array.isArray(snapshot.items)
     && !!snapshot.totals && Array.isArray(snapshot.totals.knownValue)
 }
 
@@ -36,66 +36,84 @@ export function Backpack({ data, room, canGive = true }: { data: DouyuData; room
   const accountId = active?.id ?? null
   const loggedIn = !!active?.login.loggedIn
   const ready = loggedIn && !data.accountsBusy
-  const currentRoom = data.tasks?.currentRoom ?? room ?? null
-  const connectedRoom = currentRoom && roomOk(currentRoom) ? currentRoom : null
+  const taskRoom = data.tasks?.currentRoom && roomOk(data.tasks.currentRoom) ? data.tasks.currentRoom : null
+  const danmakuRoom = room && roomOk(room) ? room : null
+  const defaultInventoryRoom = taskRoom ?? danmakuRoom
+  const roomConflict = Boolean(taskRoom && danmakuRoom && taskRoom !== danmakuRoom)
+  const tasksAccountMatch = Boolean(data.tasks && accountId && data.tasks.activeAccountId === accountId)
+  const authorizedGiftRoom = ready && tasksAccountMatch && taskRoom && !roomConflict ? taskRoom : null
 
   const gift = useGiftPlan(accountId)
-  const [roomText, setRoomText] = useState(connectedRoom ?? '')
-  const targetRoom = roomText === '' ? connectedRoom : roomOk(roomText) ? roomText : null
+  const [roomDraft, setRoomDraft] = useState<{ accountId: string | null; text: string } | null>(null)
+  const manualDraft = roomDraft && roomDraft.accountId === accountId ? roomDraft : null
+  const roomText = manualDraft ? manualDraft.text : (defaultInventoryRoom ?? '')
+  const targetRoom = roomOk(roomText) ? roomText : null
+  const canGiftTarget = Boolean(authorizedGiftRoom && targetRoom && targetRoom === authorizedGiftRoom)
   // Per account: reopening shows the last backpack at once; it is read again on open as before.
   const [inventory, setInventory] = useRemembered<DouyuInventorySnapshot | null>(accountId ? `douyu:inventory:${accountId}` : null, null)
   const [reading, setReading] = useState(false)
   const [readError, setReadError, readErrorDetail] = useErrorState('')
   const [mode, setMode] = useState<Mode>('inventory')
-  const edited = useRef(false)
   const mounted = useRef(false)
   const generation = useRef(0)
   const owner = useRef(accountId)
+  const readScope = useRef<{ accountId: string | null; targetRoom: string | null }>({ accountId, targetRoom })
+  const prevAuthorizedRoom = useRef<string | null>(authorizedGiftRoom)
   const autoRead = useRef<string | null>(null)
 
-  const locked = !ready || gift.busy === 'give'
-  const { discard, reset } = gift
+  const giving = gift.busy === 'give'
+  const locked = !ready || giving
+  const { discard, discardPending, reset } = gift
 
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false; generation.current++ }
   }, [])
 
-  // A different account owns a different backpack: nothing read for the old one stays.
+  // A different account owns a different backpack: nothing read or typed for the old one stays.
   useLayoutEffect(() => {
     if (owner.current === accountId) return
     owner.current = accountId
     generation.current++
     autoRead.current = null
+    setRoomDraft(null)
     setReading(false); setReadError('')
   }, [accountId])
+
+  // Invalidate in-flight inventory reads and auto-read dedup when the active read scope changes.
+  useLayoutEffect(() => {
+    if (readScope.current.accountId === accountId && readScope.current.targetRoom === targetRoom) return
+    readScope.current = { accountId, targetRoom }
+    generation.current++
+    autoRead.current = null
+    setReading(false); setReadError('')
+  }, [accountId, targetRoom])
+
+  // Retire any unexecuted plan or in-flight preview immediately when gifting authorization changes.
+  useLayoutEffect(() => {
+    if (prevAuthorizedRoom.current === authorizedGiftRoom) return
+    prevAuthorizedRoom.current = authorizedGiftRoom
+    discardPending()
+  }, [authorizedGiftRoom, discardPending])
 
   // Signing out invalidates any plan made while signed in.
   useEffect(() => { if (!loggedIn) reset() }, [loggedIn, reset])
 
-  // Follow the connected room until the viewer types their own.
-  const shownRoom = useRef(roomText)
-  shownRoom.current = roomText
-  const giving = gift.busy === 'give'
-  useEffect(() => {
-    const next = connectedRoom ?? ''
-    if (edited.current || giving || shownRoom.current === next) return
-    discard()
-    setRoomText(next)
-  }, [connectedRoom, giving, discard])
-
-  const load = async (roomOverride?: string): Promise<void> => {
+  const load = async (roomOverride?: string, refresh = false, options?: { keepResult?: boolean }): Promise<void> => {
     const askedRoom = roomOverride ?? targetRoom
     if (!accountId || !ready || !askedRoom || gift.busy === 'give') return
-    discard()
+    if (options?.keepResult) discardPending()
+    else discard()
     const mine = ++generation.current
     const asked = accountId
     setReading(true); setReadError('')
     try {
-      const response = await apiClient.feature('getDouyuInventory', { accountId: asked, room: askedRoom })
+      const response = await apiClient.feature('getDouyuInventory', refresh
+        ? { accountId: asked, room: askedRoom, refresh: true }
+        : { accountId: asked, room: askedRoom })
       if (!mounted.current || mine !== generation.current) return
       if (!response.ok) { setReadError(response); return }
-      if (!snapshotOk(response.value, asked)) throw new Error('bad snapshot', { cause: response })
+      if (!snapshotOk(response.value, asked, askedRoom)) throw new Error('bad snapshot', { cause: response })
       setInventory(response.value)
     } catch (caught) {
       if (mounted.current && mine === generation.current) setReadError(displayError(caught, '背包读取失败，请重试'))
@@ -104,20 +122,25 @@ export function Backpack({ data, room, canGive = true }: { data: DouyuData; room
     }
   }
 
-  const autoTarget = !edited.current ? connectedRoom : null
+  const autoTarget = manualDraft === null ? defaultInventoryRoom : null
   const readKey = accountId && ready && autoTarget ? `${accountId}:${active?.login.nickname ?? ''}:${active?.login.expiresAt ?? ''}:${autoTarget}` : null
   // Reading is harmless, so the backpack is read once when a connected room is available for an account.
   useEffect(() => {
-    if (!readKey || !autoTarget) { if (!accountId || !ready) autoRead.current = null; return }
+    if (!readKey || !autoTarget) { autoRead.current = null; return }
+    if (giving) return
     if (autoRead.current === readKey) return
+    if (!accountId || !ready) return
     autoRead.current = readKey
-    void load(autoTarget)
-  }, [readKey, autoTarget, accountId, ready]) // load reads the latest room; it is not a trigger
+    void load(autoTarget, false, { keepResult: true })
+  }, [readKey, autoTarget, accountId, ready, giving]) // load reads the latest room; it is not a trigger
 
   if (!active) return <div className="desk-pane"><p className="desk-empty">未设置当前账号。请在「账号」中设置。</p></div>
   if (!loggedIn) return <div className="desk-pane"><p className="desk-empty">当前账号未登录。请在「账号」中登录后使用背包。</p></div>
 
-  const totals = inventory?.totals
+  const matchingInventory = inventory && accountId && targetRoom
+    && inventory.accountId === accountId && inventory.room === targetRoom
+    ? inventory : null
+  const totals = matchingInventory?.totals
 
   return (
     <div className="desk-pane backpack">
@@ -128,34 +151,41 @@ export function Backpack({ data, room, canGive = true }: { data: DouyuData; room
             aria-label="目标房间号" aria-invalid={roomText !== '' && !roomOk(roomText)}
             onChange={(event) => {
               if (locked) return
-              edited.current = true
               discard()
-              setRoomText(event.target.value.trim())
+              setRoomDraft({ accountId, text: event.target.value.trim() })
             }} />
         </label>
-        <button type="button" className="btn-quiet small" disabled={!ready || !targetRoom || reading || gift.busy === 'give'} onClick={() => void load()}>
+        <button type="button" className="btn-quiet small" disabled={!ready || !targetRoom || reading || giving} onClick={() => void load(undefined, true)}>
           {reading ? '读取中…' : '刷新库存'}
         </button>
         <span className="muted">账号 <b>{active.label}</b></span>
       </div>
-      {currentRoom && roomOk(roomText) && roomText !== currentRoom && (
-        <p className="note-warn">只能向当前直播间 {currentRoom} 赠送，请修改目标房间</p>
+      {targetRoom && !canGiftTarget && (
+        <p className="note-warn">
+          {roomConflict
+            ? '当前直播间状态同步中，请稍候再赠送'
+            : !tasksAccountMatch
+              ? '当前账号状态同步中，请稍候再赠送'
+              : taskRoom
+                ? `只能向当前直播间 ${taskRoom} 赠送，请修改目标房间`
+                : '当前未连接有效直播间，暂时无法赠送（仍可刷新查看库存）'}
+        </p>
       )}
       {roomText === '' && <p className="muted">请填写目标房间号，或先连接直播间</p>}
 
       <section aria-label="背包库存" className="pack-stock">
         {readError && <p className="form-error" role="alert"><ErrorText error={readErrorDetail ?? readError} message={readError} /></p>}
-        {!inventory ? (!readError && <p className="muted">{reading ? '正在读取背包…' : '尚未读取背包'}</p>) : (
+        {!matchingInventory ? (!readError && <p className="muted">{reading ? '正在读取背包…' : inventory && accountId && targetRoom && inventory.accountId === accountId && inventory.room !== targetRoom ? '目标房间已变更，请点击「刷新库存」核对该房间库存' : '尚未读取背包'}</p>) : (
           <>
-            <p className="muted num">房间 {inventory.room} · 读取于 {dateTime(inventory.checkedAt)}</p>
-            {inventory.items.length === 0 ? <p className="muted">背包中没有道具</p> : (
+            <p className="muted num">房间 {matchingInventory.room} · 读取于 {dateTime(matchingInventory.checkedAt)}</p>
+            {matchingInventory.items.length === 0 ? <p className="muted">背包中没有道具</p> : (
               <div className="pack-scroll">
                 <table className="pack-table">
                   <thead>
                     <tr><th>道具</th><th>数量</th><th>到期</th><th>单价</th><th>总价值</th><th>亲密度</th><th>赠送</th></tr>
                   </thead>
                   <tbody>
-                    {inventory.items.map((item) => (
+                    {matchingInventory.items.map((item) => (
                       <tr key={item.propId} data-off={!item.canGift}>
                         <td>{item.name}</td>
                         <td className="num">{item.quantity}</td>
@@ -182,7 +212,7 @@ export function Backpack({ data, room, canGive = true }: { data: DouyuData; room
                 <div><dt>亲密度未知</dt><dd className="num">{totals.unknownIntimacyItems} 项</dd></div>
               </dl>
             )}
-            {inventory.message && <p className="muted">{inventory.message}</p>}
+            {matchingInventory.message && <p className="muted">{matchingInventory.message}</p>}
           </>
         )}
       </section>
@@ -195,9 +225,9 @@ export function Backpack({ data, room, canGive = true }: { data: DouyuData; room
             onChange={(value) => { if (locked) return; discard(); setMode(value) }} />
         </div>
         {mode === 'inventory'
-          ? <BackpackGift key={accountId} accountId={active.id} room={roomText} inventory={inventory} gift={gift} locked={locked} />
-          : <GiftPurchase key={`${accountId}:${roomText}`} accountId={active.id} room={roomText} gift={gift} locked={locked} ready={ready} />}
-        <GiftPlanView gift={gift} accountLabel={active.label} currentRoom={currentRoom} ready={ready} inventory={inventory?.items ?? null} />
+          ? <BackpackGift key={accountId} accountId={active.id} room={targetRoom ?? ''} inventory={matchingInventory} gift={gift} locked={locked} canGiftRoom={canGiftTarget} />
+          : <GiftPurchase key={`${accountId}:${targetRoom ?? ''}`} accountId={active.id} room={targetRoom ?? ''} gift={gift} locked={locked} ready={ready} canGiftRoom={canGiftTarget} />}
+        <GiftPlanView gift={gift} accountId={active.id} accountLabel={active.label} authorizedRoom={authorizedGiftRoom} ready={ready} inventory={matchingInventory} />
       </section>}
     </div>
   )

@@ -50,8 +50,8 @@ export function DanmakuActionsProvider({ children, onOpenRecords }: {
 }): React.ReactNode {
   const session = useSession()
   const { danmaku, danmakuPreferences } = useSessionSnapshot()
-  const [details, setDetails] = useState<DanmakuMessage | null>(null)
-  const [muting, setMuting] = useState<DanmakuMessage | null>(null)
+  const [details, setDetails] = useState<{ room: string; message: DanmakuMessage } | null>(null)
+  const [muting, setMuting] = useState<{ room: string; message: DanmakuMessage } | null>(null)
   const [copying, setCopying] = useState(false)
   const copyPending = useRef<Promise<void> | null>(null)
   const mounted = useRef(false)
@@ -62,6 +62,12 @@ export function DanmakuActionsProvider({ children, onOpenRecords }: {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
+
+  // Never carry sender details or a moderation confirmation across room switches.
+  useEffect(() => {
+    setDetails((current) => (current && current.room === room ? current : null))
+    setMuting((current) => (current && current.room === room ? current : null))
+  }, [room])
 
   const favorite = useCallback(async (message: DanmakuMessage): Promise<string | DisplayError> => {
     const uid = message.sender?.uid
@@ -101,18 +107,22 @@ export function DanmakuActionsProvider({ children, onOpenRecords }: {
 
   const value = useMemo<Actions>(() => ({
     favorite, copy, copying, block,
-    showDetails: danmakuPreferences.showUserDetails ? (message) => setDetails(message) : null,
-    mute: (message) => setMuting(message),
+    showDetails: danmakuPreferences.showUserDetails
+      ? (message) => { if (room && message.room && message.room === room) setDetails({ room: message.room, message }) }
+      : null,
+    mute: (message) => { if (room && message.room && message.room === room) setMuting({ room: message.room, message }) },
     history: (uid) => onOpenRecords('history', uid),
-  }), [block, copy, copying, danmakuPreferences.showUserDetails, favorite, onOpenRecords])
+  }), [block, copy, copying, danmakuPreferences.showUserDetails, favorite, onOpenRecords, room])
 
   return (
     <ActionsContext.Provider value={value}>
       {children}
-      {details && room && details.sender?.uid && (
-        <SenderDetails room={room} uid={details.sender.uid} name={details.user} onClose={() => setDetails(null)} />
+      {details && room && details.room === room && details.message.sender?.uid && (
+        <SenderDetails key={`${details.room}:${details.message.id}`} room={details.room} uid={details.message.sender.uid} name={details.message.user} onClose={() => setDetails(null)} />
       )}
-      {muting && room && <MuteDialog room={room} message={muting} onClose={() => setMuting(null)} />}
+      {muting && room && muting.room === room && (
+        <MuteDialog key={`${muting.room}:${muting.message.id}`} room={muting.room} message={muting.message} onClose={() => setMuting(null)} />
+      )}
     </ActionsContext.Provider>
   )
 }
@@ -159,22 +169,38 @@ function SenderDetails({ room, uid, name, onClose }: { room: string; uid: string
 const MINUTE_LABEL = (minutes: number): string =>
   minutes < 60 ? `${minutes} 分钟` : minutes < 1440 ? `${minutes / 60} 小时` : `${minutes / 1440} 天`
 
+type ComposerAccount = ReturnType<typeof useComposer>['account']
+
 function MuteDialog({ room, message, onClose }: { room: string; message: DanmakuMessage; onClose: () => void }): React.ReactNode {
-  const composer = useComposer()
-  const account = composer.account
+  const { account } = useComposer()
+  return (
+    <Sheet title="禁言" onClose={onClose}>
+      <MuteDialogBody
+        key={`${room}:${message.id}:${account?.id ?? ''}:${account?.loggedIn ? '1' : '0'}`}
+        room={room}
+        message={message}
+        account={account}
+      />
+    </Sheet>
+  )
+}
+
+function MuteDialogBody({ room, message, account }: { room: string; message: DanmakuMessage; account: ComposerAccount }): React.ReactNode {
   const [minutes, setMinutes] = useState<number>(10)
   const [permission, setPermission] = useState<DouyuModerationPermission | null>(null)
   const [outcome, setOutcome] = useState<DouyuModerationOutcome | null>(null)
   const [permissionFailure, setPermissionFailure] = useState<unknown>(null)
   const [outcomeFailure, setOutcomeFailure] = useState<unknown>(null)
   const [busy, setBusy] = useState(false)
+  const submitted = useRef(false)
   const generation = useRef(0)
 
   useEffect(() => {
     const mine = ++generation.current
     let live = true
+    submitted.current = false
     setPermission(null); setPermissionFailure(null); setOutcome(null); setOutcomeFailure(null); setBusy(false)
-    if (!account?.loggedIn) return () => { generation.current++ }
+    if (!account?.loggedIn) return () => { live = false; generation.current++ }
     void apiClient.feature('previewDouyuMute', { accountId: account.id, room }).then((result) => {
       if (!live || mine !== generation.current) return
       setPermissionFailure(result.ok ? null : result)
@@ -188,10 +214,16 @@ function MuteDialog({ room, message, onClose }: { room: string; message: Danmaku
   }, [account?.id, account?.loggedIn, room])
 
   const submit = async (): Promise<void> => {
-    if (!account || busy || outcome) return
+    if (!account?.loggedIn || !permission?.allowed || submitted.current || busy || outcome) return
+    submitted.current = true
     const mine = generation.current
     setBusy(true)
-    const result = await apiClient.feature('muteDouyuUser', { accountId: account.id, room, username: message.user, minutes }).catch(caught => ({ ok: false as const, ...displayError(caught, '禁言结果未确认') }))
+    let result: Awaited<ReturnType<typeof apiClient.feature<'muteDouyuUser'>>> | ({ ok: false } & DisplayError)
+    try {
+      result = await apiClient.feature('muteDouyuUser', { accountId: account.id, room, username: message.user, minutes })
+    } catch (caught) {
+      result = { ok: false as const, ...displayError(caught, '禁言结果未确认') }
+    }
     if (mine !== generation.current) return
     setOutcomeFailure(result.ok ? null : result)
     setOutcome(result.ok ? result.value : { status: 'failed', code: 'request-failed', message: result.message, submitted: false })
@@ -199,33 +231,31 @@ function MuteDialog({ room, message, onClose }: { room: string; message: Danmaku
   }
 
   return (
-    <Sheet title="禁言" onClose={onClose}>
-      <div className="sheet-body">
-        <dl className="facts">
-          <dt>房间</dt><dd className="num">{room}</dd>
-          <dt>账号</dt><dd>{account?.label ?? '未设置'}</dd>
-          <dt>用户</dt><dd>{message.user}</dd>
-        </dl>
-        {!account?.loggedIn ? <p className="form-error"><ErrorText error="请先登录斗鱼账号并设为当前账号" /></p>
-          : permission === null ? <p className="muted">正在向斗鱼确认管理权限…</p>
-            : !permission.allowed ? <p className="form-error" role="alert"><ErrorText error={permissionFailure ?? permission} message={permission.message} /></p> : (
-              <>
-                <label className="field-row">
-                  <span>时长</span>
-                  <select value={minutes} disabled={busy || !!outcome} aria-label="禁言时长"
-                    onChange={(event) => setMinutes(Number(event.target.value))}>
-                    {MUTE_MINUTES.map((value) => <option key={value} value={value}>{MINUTE_LABEL(value)}</option>)}
-                  </select>
-                </label>
-                {!outcome && (
-                  <button type="button" className="btn-solid is-danger" disabled={busy} onClick={() => void submit()}>
-                    {busy ? '正在提交…' : `确认禁言 ${MINUTE_LABEL(minutes)}`}
-                  </button>
-                )}
-              </>
-            )}
-        {outcome && <p className={outcome.status === 'succeeded' ? 'lane' : 'form-error'} role="status">{outcome.status === 'succeeded' ? outcome.message : <ErrorText error={outcomeFailure ?? outcome} message={outcome.message} />}</p>}
-      </div>
-    </Sheet>
+    <div className="sheet-body">
+      <dl className="facts">
+        <dt>房间</dt><dd className="num">{room}</dd>
+        <dt>账号</dt><dd>{account?.label ?? '未设置'}</dd>
+        <dt>用户</dt><dd>{message.user}</dd>
+      </dl>
+      {!account?.loggedIn ? <p className="form-error"><ErrorText error="请先登录斗鱼账号并设为当前账号" /></p>
+        : permission === null ? <p className="muted">正在向斗鱼确认管理权限…</p>
+          : !permission.allowed ? <p className="form-error" role="alert"><ErrorText error={permissionFailure ?? permission} message={permission.message} /></p> : (
+            <>
+              <label className="field-row">
+                <span>时长</span>
+                <select value={minutes} disabled={busy || !!outcome} aria-label="禁言时长"
+                  onChange={(event) => setMinutes(Number(event.target.value))}>
+                  {MUTE_MINUTES.map((value) => <option key={value} value={value}>{MINUTE_LABEL(value)}</option>)}
+                </select>
+              </label>
+              {!outcome && (
+                <button type="button" className="btn-solid is-danger" disabled={busy} onClick={() => void submit()}>
+                  {busy ? '正在提交…' : `确认禁言 ${MINUTE_LABEL(minutes)}`}
+                </button>
+              )}
+            </>
+          )}
+      {outcome && <p className={outcome.status === 'succeeded' ? 'lane' : 'form-error'} role="status">{outcome.status === 'succeeded' ? outcome.message : <ErrorText error={outcomeFailure ?? outcome} message={outcome.message} />}</p>}
+    </div>
   )
 }

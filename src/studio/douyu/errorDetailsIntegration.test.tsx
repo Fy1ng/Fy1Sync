@@ -90,7 +90,7 @@ describe('operation-owned error fields', () => {
       await result.current.preview(async () => ({ ok: false, code: 'PREVIEW_503', message: '处理失败', detail: { status: 503, traceId: 'gift-preview', token: 'private-session' } }), (_value): _value is never => false)
     })
     expect(result.current.errorDetail).toEqual({ ok: false, code: 'PREVIEW_503', message: '处理失败', detail: { status: 503, traceId: 'gift-preview', token: '[redacted]' } })
-    render(<GiftPlanView gift={result.current} accountLabel="主号" currentRoom="100" ready inventory={null} />)
+    render(<GiftPlanView gift={result.current} accountId="a1" accountLabel="主号" authorizedRoom="100" ready inventory={null} />)
     fireEvent.click(screen.getByRole('button', { name: '查看原始错误' }))
     expect(fields(screen.getByRole('region', { name: '原始错误信息' }))).toMatchObject({ code: 'PREVIEW_503', detail: { traceId: 'gift-preview' } })
   })
