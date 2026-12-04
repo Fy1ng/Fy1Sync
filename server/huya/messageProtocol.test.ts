@@ -1,0 +1,435 @@
+import { createHash } from 'node:crypto'
+import { describe, expect, it } from 'vitest'
+import { HuyaTarsReader, HuyaTarsWriter } from '../platforms/huyaWup'
+import fixtures from './fixtures/huya-send-fixtures.json'
+import {
+  decodeHuyaSendFrame,
+  encodeHuyaSendMessageRequest,
+  encodeHuyaVerifyCookieRequest,
+  HUYA_WS_CMD,
+  HUYA_WS_UA,
+  MAX_HUYA_COOKIE_BYTES,
+  MAX_HUYA_SEND_FRAME,
+} from './messageProtocol'
+
+function fromHex(hex: string): Uint8Array {
+  return new Uint8Array(Buffer.from(hex, 'hex'))
+}
+
+function readFields(bytes: Uint8Array, nested = false): Map<number, unknown> {
+  const reader = new HuyaTarsReader(bytes, MAX_HUYA_SEND_FRAME)
+  const fields = new Map<number, unknown>()
+  while (!reader.done) {
+    const [tag, type] = reader.head()
+    if (type === 11) {
+      if (!nested) throw new Error('Unexpected struct end')
+      break
+    }
+    if (type <= 3 || type === 12) fields.set(tag, reader.int(type))
+    else if (type === 6 || type === 7) fields.set(tag, reader.string(type))
+    else if (type === 13) fields.set(tag, reader.bytes(type))
+    else if (type === 10) fields.set(tag, readNested(reader))
+    else if (type === 9) {
+      const count = reader.size()
+      const items: unknown[] = []
+      for (let i = 0; i < count; i++) {
+        const [, itemType] = reader.head()
+        reader.skip(itemType)
+        items.push(itemType)
+      }
+      fields.set(tag, items)
+    } else if (type === 8) {
+      const count = reader.size()
+      const entries: Array<[string, Uint8Array]> = []
+      for (let i = 0; i < count; i++) {
+        const [, kt] = reader.head()
+        const key = reader.string(kt)
+        const [, vt] = reader.head()
+        entries.push([key, reader.bytes(vt)])
+      }
+      fields.set(tag, entries)
+    } else {
+      reader.skip(type)
+    }
+  }
+  return fields
+}
+
+function readNested(reader: HuyaTarsReader): Map<number, unknown> {
+  const fields = new Map<number, unknown>()
+  while (!reader.done) {
+    const [tag, type] = reader.head()
+    if (type === 11) return fields
+    if (type <= 3 || type === 12) fields.set(tag, reader.int(type))
+    else if (type === 6 || type === 7) fields.set(tag, reader.string(type))
+    else if (type === 13) fields.set(tag, reader.bytes(type))
+    else if (type === 10) fields.set(tag, readNested(reader))
+    else if (type === 9) {
+      const count = reader.size()
+      const items: unknown[] = []
+      for (let i = 0; i < count; i++) {
+        const [, itemType] = reader.head()
+        reader.skip(itemType)
+        items.push(itemType)
+      }
+      fields.set(tag, items)
+    } else {
+      reader.skip(type)
+    }
+  }
+  throw new Error('Unterminated struct')
+}
+
+function makeWupResponse(options: {
+  servant?: string
+  func?: string
+  version?: number
+  requestId?: number
+  statusMap?: Record<string, string>
+  rpcCode?: number
+  includeRsp?: boolean
+  rspKey?: 'tRsp' | 'tResp'
+  status?: number
+  toast?: string
+  notice?: { uid?: bigint; topSid?: bigint; subSid?: bigint; content?: string; presenterUid?: bigint; messageId?: string }
+}): Uint8Array {
+  const entries: Array<[string, Uint8Array]> = []
+  if (options.rpcCode !== undefined) {
+    const w = new HuyaTarsWriter()
+    w.int(0, options.rpcCode)
+    entries.push(['', w.finish()])
+  }
+  if (options.includeRsp !== false) {
+    const rsp = new HuyaTarsWriter()
+    rsp.head(0, 10)
+    if (options.status !== undefined) rsp.int(0, options.status)
+    if (options.notice) {
+      rsp.head(1, 10)
+      if (options.notice.uid !== undefined) {
+        rsp.head(0, 10)
+        rsp.int64(0, options.notice.uid)
+        rsp.head(0, 11)
+      }
+      if (options.notice.topSid !== undefined) rsp.int64(1, options.notice.topSid)
+      if (options.notice.subSid !== undefined) rsp.int64(2, options.notice.subSid)
+      if (options.notice.content !== undefined) rsp.string(3, options.notice.content)
+      if (options.notice.presenterUid !== undefined) rsp.int64(11, options.notice.presenterUid)
+      if (options.notice.messageId !== undefined) rsp.string(20, options.notice.messageId)
+      rsp.head(0, 11)
+    }
+    if (options.toast !== undefined) rsp.string(2, options.toast)
+    rsp.head(0, 11)
+    entries.push([options.rspKey ?? 'tRsp', rsp.finish()])
+  }
+
+  const map = new HuyaTarsWriter()
+  map.head(0, 8)
+  map.int(0, entries.length)
+  for (const [key, value] of entries) {
+    map.string(0, key)
+    map.bytes(1, value)
+  }
+
+  const packet = new HuyaTarsWriter()
+  packet.int(1, options.version ?? 3)
+  packet.int(2, 0)
+  packet.int(3, 0)
+  packet.int(4, options.requestId ?? 7)
+  packet.string(5, options.servant ?? 'liveui')
+  packet.string(6, options.func ?? 'sendMessage')
+  packet.bytes(7, map.finish())
+  packet.int(8, 0)
+  packet.head(9, 8)
+  packet.int(0, 0)
+  const statusEntries = Object.entries(options.statusMap ?? {})
+  packet.head(10, 8)
+  packet.int(0, statusEntries.length)
+  for (const [k, v] of statusEntries) {
+    packet.string(0, k)
+    packet.string(1, v)
+  }
+  const body = packet.finish()
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(body.length + 4)
+  const wup = Buffer.concat([len, body])
+
+  const cmd = new HuyaTarsWriter()
+  cmd.int(0, HUYA_WS_CMD.WUP_RSP)
+  cmd.bytes(1, wup)
+  return new Uint8Array(cmd.finish())
+}
+
+describe('Huya authenticated send TARS/WUP codec', () => {
+  it('encodes VerifyCookieReq with exact WSVerifyCookieReq tags inside WebSocketCommand cmd 10', () => {
+    const packet = encodeHuyaVerifyCookieRequest({
+      uid: 0x1234567890abcdn,
+      cookie: 'udb_uid=54321; udb_biztoken=fixture-token',
+      guid: 'fixture-guid',
+    })
+    const outer = readFields(packet)
+    expect(outer.get(0)).toBe(BigInt(HUYA_WS_CMD.VERIFY_COOKIE_REQ))
+    expect(outer.get(2)).toBe(0n)
+    const inner = readFields(outer.get(1) as Uint8Array)
+    expect(inner.get(0)).toBe(0x1234567890abcdn)
+    expect(inner.get(1)).toBe(HUYA_WS_UA)
+    expect(inner.get(2)).toBe('udb_uid=54321; udb_biztoken=fixture-token')
+    expect(inner.get(3)).toBe('fixture-guid')
+    expect(inner.get(4)).toBe(1n)
+    expect(inner.get(5)).toBe('')
+  })
+
+  it('encodes SendMessageReq with verified tags, negative format defaults, distinct 64-bit IDs and WUP MD5', () => {
+    const packet = encodeHuyaSendMessageRequest({
+      uid: 9007199254740993n,
+      cookie: 'udb_uid=9007199254740993; udb_biztoken=fixture-token',
+      guid: 'fixture-guid',
+      topSid: 100001n,
+      subSid: 100002n,
+      presenterUid: 100003n,
+      content: '666 精彩操作 😀',
+      requestId: 42,
+    })
+    const outer = readFields(packet)
+    expect(outer.get(0)).toBe(BigInt(HUYA_WS_CMD.WUP_REQ))
+    const wup = outer.get(1) as Uint8Array
+    expect(Buffer.from(wup.subarray(0, 4)).readUInt32BE()).toBe(wup.length)
+    expect(outer.get(6)).toBe(createHash('md5').update(wup).digest('hex'))
+
+    const reqPacket = readFields(wup.subarray(4))
+    expect(reqPacket.get(1)).toBe(3n)
+    expect(reqPacket.get(4)).toBe(42n)
+    expect(reqPacket.get(5)).toBe('liveui')
+    expect(reqPacket.get(6)).toBe('sendMessage')
+
+    const sBuffer = readFields(reqPacket.get(7) as Uint8Array)
+    const entries = sBuffer.get(0) as Array<[string, Uint8Array]>
+    expect(entries).toHaveLength(1)
+    expect(entries[0]![0]).toBe('tReq')
+
+    const wrapped = readFields(entries[0]![1])
+    const req = wrapped.get(0) as Map<number, unknown>
+    const userId = req.get(0) as Map<number, unknown>
+    expect(userId.get(0)).toBe(9007199254740993n)
+    expect(userId.get(1)).toBe('fixture-guid')
+    expect(userId.get(2)).toBe('')
+    expect(userId.get(3)).toBe(HUYA_WS_UA)
+    expect(userId.get(4)).toBe('udb_uid=9007199254740993; udb_biztoken=fixture-token')
+    expect(userId.get(5)).toBe(0n)
+    expect(userId.get(6)).toBe('Chrome')
+    expect(userId.get(7)).toBe('')
+
+    expect(req.get(1)).toBe(100001n)
+    expect(req.get(2)).toBe(100002n)
+    expect(req.get(3)).toBe('666 精彩操作 😀')
+    expect(req.get(4)).toBe(0n)
+    const contentFormat = req.get(5) as Map<number, unknown>
+    expect(contentFormat.get(0)).toBe(-1n)
+    expect(contentFormat.get(1)).toBe(4n)
+    const bulletFormat = req.get(6) as Map<number, unknown>
+    expect(bulletFormat.get(0)).toBe(-1n)
+    expect(bulletFormat.get(1)).toBe(4n)
+    expect(bulletFormat.get(3)).toBe(1n)
+    expect(bulletFormat.get(8)).toBe(-1n)
+    expect(req.get(7)).toEqual([])
+    expect(req.get(8)).toBe(100003n)
+    expect(req.get(9)).toEqual([])
+    expect(req.get(11)).toBe(0n)
+  })
+
+  it('decodes independent TARS hex fixture vectors with explicit presence tracking', () => {
+    const v = fixtures.wireVectorsHex
+    expect(decodeHuyaSendFrame(fromHex(v.verifyCookieRspExplicitZero))).toEqual({
+      kind: 'verify-cookie',
+      validate: 0,
+      explicitValidate: true,
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.verifyCookieRspOmittedDefaultZero))).toEqual({
+      kind: 'verify-cookie',
+      validate: 0,
+      explicitValidate: false,
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.verifyCookieRspNonZero))).toEqual({
+      kind: 'verify-cookie',
+      validate: 3,
+      explicitValidate: true,
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.sendMessageRspExplicitAccepted))).toEqual({
+      kind: 'send-message',
+      requestId: 1,
+      rpcCode: 0,
+      status: 0,
+      explicitStatus: true,
+      hasToast: false,
+      toast: '',
+      notice: {
+        uid: 54321n,
+        topSid: 100001n,
+        subSid: 100002n,
+        presenterUid: 100003n,
+        content: '好球',
+        messageId: 'msg-synthetic-1',
+      },
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.sendMessageRspEmptyTRspWithRpcZero))).toEqual({
+      kind: 'send-message',
+      requestId: 1,
+      rpcCode: 0,
+      status: 0,
+      explicitStatus: false,
+      hasToast: false,
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.sendMessageRspEmptyTRspWithNonZeroRpc))).toEqual({
+      kind: 'send-message',
+      requestId: 1,
+      rpcCode: -1,
+      status: 0,
+      explicitStatus: false,
+      hasToast: false,
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.sendMessageRspExplicitZeroWithNonZeroFramework))).toEqual({
+      kind: 'send-message',
+      requestId: 1,
+      frameworkCode: -7,
+      rpcCode: 0,
+      status: 0,
+      explicitStatus: true,
+      hasToast: false,
+      toast: '',
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.sendMessageRspOmittedStatusWithNoticeAndRpcZero))).toMatchObject({
+      kind: 'send-message',
+      requestId: 1,
+      rpcCode: 0,
+      status: 0,
+      explicitStatus: false,
+      notice: { uid: 54321n, topSid: 100001n, subSid: 100002n, presenterUid: 100003n, content: '好球' },
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.sendMessageRspOmittedStatusWithNoticeNoCode))).toEqual({
+      kind: 'send-message',
+      requestId: 1,
+      status: 0,
+      explicitStatus: false,
+      hasToast: false,
+      notice: {
+        uid: 54321n,
+        topSid: 100001n,
+        subSid: 100002n,
+        presenterUid: 100003n,
+        content: '好球',
+        messageId: 'msg-synthetic-1',
+      },
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.sendMessageRspEmptyTRspNoCode))).toEqual({
+      kind: 'send-message',
+      requestId: 1,
+      status: 0,
+      explicitStatus: false,
+      hasToast: false,
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.sendMessageRspMissingTRspWithRpcZero))).toEqual({
+      kind: 'send-message',
+      requestId: 1,
+      rpcCode: 0,
+      explicitStatus: false,
+      hasToast: false,
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.sendMessageRspBindPhone905))).toMatchObject({
+      kind: 'send-message',
+      requestId: 1,
+      rpcCode: 0,
+      status: 905,
+      explicitStatus: true,
+      hasToast: true,
+      toast: '请绑定手机号',
+    })
+    expect(decodeHuyaSendFrame(fromHex(v.sendMessageRspRateLimited))).toMatchObject({
+      kind: 'send-message',
+      requestId: 1,
+      rpcCode: 0,
+      status: 1001,
+      explicitStatus: true,
+      hasToast: true,
+      toast: '发言太频繁',
+    })
+  })
+
+  it('rejects out-of-range IDs, invalid content, control characters and oversized cookies', () => {
+    const base = {
+      uid: 123n,
+      cookie: 'udb_uid=123; udb_biztoken=fixture',
+      topSid: 10n,
+      subSid: 20n,
+      presenterUid: 30n,
+      content: '测试',
+      requestId: 1,
+    }
+    expect(() => encodeHuyaVerifyCookieRequest({ uid: 0n, cookie: base.cookie })).toThrow()
+    expect(() => encodeHuyaVerifyCookieRequest({ uid: 1n << 63n, cookie: base.cookie })).toThrow()
+    expect(() => encodeHuyaVerifyCookieRequest({ uid: 1n, cookie: '' })).toThrow()
+    expect(() => encodeHuyaVerifyCookieRequest({ uid: 1n, cookie: 'a'.repeat(MAX_HUYA_COOKIE_BYTES + 1) })).toThrow()
+    expect(() => encodeHuyaVerifyCookieRequest({ uid: 1n, cookie: 'udb_uid=1\r\n' })).toThrow()
+    expect(() => encodeHuyaSendMessageRequest({ ...base, content: ' 两侧空格 ' })).toThrow()
+    expect(() => encodeHuyaSendMessageRequest({ ...base, content: '长'.repeat(31) })).toThrow()
+    expect(() => encodeHuyaSendMessageRequest({ ...base, topSid: 0n })).toThrow()
+    expect(() => encodeHuyaSendMessageRequest({ ...base, requestId: 0 })).toThrow()
+  })
+
+  it('ignores empty frames and unrelated commands, and fails closed on missing VerifyCookie body or malformed statusMap', () => {
+    expect(decodeHuyaSendFrame(new Uint8Array())).toEqual({ kind: 'empty' })
+
+    const missingBodyVerify = new HuyaTarsWriter()
+    missingBodyVerify.int(0, HUYA_WS_CMD.VERIFY_COOKIE_RSP)
+    expect(decodeHuyaSendFrame(new Uint8Array(missingBodyVerify.finish()))).toEqual({ kind: 'invalid' })
+
+    const heartbeat = makeWupResponse({ servant: 'onlineui', func: 'OnUserHeartBeat', requestId: 1, rpcCode: 0, includeRsp: false })
+    expect(decodeHuyaSendFrame(heartbeat)).toEqual({ kind: 'other', cmd: HUYA_WS_CMD.WUP_RSP })
+
+    const push = new HuyaTarsWriter()
+    push.int(0, 7)
+    push.bytes(1, Buffer.from([0x00]))
+    expect(decodeHuyaSendFrame(new Uint8Array(push.finish()))).toEqual({ kind: 'other', cmd: 7 })
+
+    const badFramework = makeWupResponse({ requestId: 14, rpcCode: 0, status: 0, statusMap: { STATUS_RESULT_CODE: 'not-a-code' } })
+    expect(decodeHuyaSendFrame(badFramework)).toEqual({ kind: 'invalid' })
+  })
+
+  it('classifies truncated, oversized and malformed frames as invalid without throwing', () => {
+    const valid = makeWupResponse({ requestId: 1, rpcCode: 0, status: 0, toast: '' })
+    for (let length = 1; length < valid.length; length++) {
+      expect(decodeHuyaSendFrame(valid.subarray(0, length))).toEqual({ kind: 'invalid' })
+    }
+    expect(decodeHuyaSendFrame(new Uint8Array(MAX_HUYA_SEND_FRAME + 1))).toEqual({ kind: 'invalid' })
+    const wrongVerifyType = new HuyaTarsWriter()
+    const badBody = new HuyaTarsWriter()
+    badBody.string(0, 'not-an-int')
+    wrongVerifyType.int(0, HUYA_WS_CMD.VERIFY_COOKIE_RSP)
+    wrongVerifyType.bytes(1, badBody.finish())
+    expect(decodeHuyaSendFrame(new Uint8Array(wrongVerifyType.finish()))).toEqual({ kind: 'invalid' })
+
+    // int64 wire type (type 3) is rejected for int32 fields, and wrong-typed tNotice is rejected.
+    const int64Verify = new HuyaTarsWriter()
+    int64Verify.int(0, HUYA_WS_CMD.VERIFY_COOKIE_RSP)
+    int64Verify.bytes(1, Buffer.concat([Buffer.from([0x03]), Buffer.alloc(8)]))
+    expect(decodeHuyaSendFrame(new Uint8Array(int64Verify.finish()))).toEqual({ kind: 'invalid' })
+
+    const badNoticeRsp = new HuyaTarsWriter()
+    badNoticeRsp.head(0, 10)
+    badNoticeRsp.int(0, 0)
+    badNoticeRsp.string(1, 'not-a-struct')
+    badNoticeRsp.head(0, 11)
+    const badMap = new HuyaTarsWriter()
+    badMap.head(0, 8)
+    badMap.int(0, 1)
+    badMap.string(0, 'tRsp')
+    badMap.bytes(1, badNoticeRsp.finish())
+    const badPacket = new HuyaTarsWriter()
+    badPacket.int(1, 3); badPacket.int(2, 0); badPacket.int(3, 0); badPacket.int(4, 9)
+    badPacket.string(5, 'liveui'); badPacket.string(6, 'sendMessage'); badPacket.bytes(7, badMap.finish())
+    badPacket.int(8, 0); badPacket.head(9, 8); badPacket.int(0, 0); badPacket.head(10, 8); badPacket.int(0, 0)
+    const badBodyBuf = badPacket.finish()
+    const badLen = Buffer.alloc(4); badLen.writeUInt32BE(badBodyBuf.length + 4)
+    const badCmd = new HuyaTarsWriter()
+    badCmd.int(0, HUYA_WS_CMD.WUP_RSP); badCmd.bytes(1, Buffer.concat([badLen, badBodyBuf]))
+    expect(decodeHuyaSendFrame(new Uint8Array(badCmd.finish()))).toEqual({ kind: 'invalid' })
+  })
+})

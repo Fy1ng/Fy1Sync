@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import { CookieStore, filterStorableBrowserCookies, hasAuthenticationCookies, isLoginPlatform, isStorableBrowserCookie, LOGIN_PLATFORMS, douyinBrowserCookieFingerprint, validAccountIdentity } from './cookies'
-import type { BrowserCookie, BrowserAccountIdentity, CookieHeaderPlatform, CookieStoreOptions, LoginBrowserKind, LoginCookieSession, LoginPlatform, LoginResult, LoginStatus, TemporaryCookieControls, YoutubeCookieSession } from './cookies'
+import type { BrowserCookie, BrowserAccountIdentity, CookieHeaderPlatform, CookieScopeProvenance, CookieStoreOptions, LoginBrowserKind, LoginCookieSession, LoginPlatform, LoginResult, LoginStatus, TemporaryCookieControls, YoutubeCookieSession } from './cookies'
 import { assertRegularPath, containedPath, powershellEnvironment } from './privateStorage'
 import type { EmbeddedLoginDriver } from './embeddedLoginContracts'
 import { diagnosticDetails } from '../server/errorDetails'
@@ -527,7 +527,7 @@ export class LoginManager {
         this.identityRetryAt.set(platform, identity ? Infinity : this.seconds() + IDENTITY_RETRY_SECONDS)
         try {
           const result = await this.store.writeAsync(platform, cookies, controller.signal,
-            () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform], identity, 'official')
+            () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform], identity, 'official', 'verified')
           if (platform === 'douyin' && signing) {
             const current = () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform]
             this.signingBlocked = true
@@ -623,7 +623,8 @@ export class LoginManager {
 
   /** Only a main-owned, online-verified import reaches this writer; it shares login/logout ownership. */
   importCookies(platform: LoginPlatform, cookies: BrowserCookie[], identity: BrowserAccountIdentity,
-    signal?: AbortSignal, douyinSigning?: DouyinSigningSnapshot | null): Promise<LoginResult> {
+    signal?: AbortSignal, douyinSigning?: DouyinSigningSnapshot | null,
+    cookieScope: CookieScopeProvenance = 'unverified'): Promise<LoginResult> {
     if (!isLoginPlatform(platform) || this.disposed || signal?.aborted) return Promise.reject(new LoginError('login-cancelled'))
     if (this.loginInProgress(platform)) return Promise.reject(new LoginError('login-busy'))
     if (!hasAuthenticationCookies(cookies, platform, this.options.now?.())) return Promise.reject(new LoginError('login-incomplete'))
@@ -637,7 +638,7 @@ export class LoginManager {
     const current = () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform]
     const promise = (async () => {
       try {
-        const result = await this.store.writeAsync(platform, cookies, controller.signal, current, safeIdentity, 'browser-import')
+        const result = await this.store.writeAsync(platform, cookies, controller.signal, current, safeIdentity, 'browser-import', cookieScope)
         if (platform === 'douyin' && this.options.douyinSigning) {
           this.signingBlocked = true
           this.signingProblem = undefined

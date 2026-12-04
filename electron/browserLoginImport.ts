@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { cookieDomainAllowed, douyinBrowserCookieFingerprint, douyinBrowserSigningServerProofs,
-  hasAuthenticationCookies, type BrowserCookie, type LoginPlatform } from './cookies'
+  hasAuthenticationCookies, type BrowserCookie, type CookieScopeProvenance, type LoginPlatform } from './cookies'
 import type { BrowserCookieReadFunction } from './browserCookieReader'
 import { eraseBrowserWebStorage } from './browserWebStorage'
 import { browserCloser, type BrowserCloseFunction } from './browserCloser'
@@ -20,6 +20,7 @@ interface Candidate {
   platform: LoginPlatform
   cookies: BrowserCookie[]
   identity: ImportedIdentity
+  cookieScope: CookieScopeProvenance
   douyinSigning?: DouyinSigningSnapshot | null
 }
 interface Preview {
@@ -32,6 +33,7 @@ interface Preview {
 }
 export interface BrowserImportWriteOptions {
   douyinSigning?: DouyinSigningSnapshot | null
+  cookieScope?: CookieScopeProvenance
 }
 export interface BrowserLoginImportOptions {
   supported?: boolean
@@ -134,7 +136,7 @@ export class BrowserLoginImport {
               }, douyinBrowserSigningServerProofs(cookies, nowSeconds))
             } catch { douyinSigning = null }
           }
-          candidates.push({ id, platform, cookies, identity, ...(douyinSigning ? { douyinSigning } : {}) })
+          candidates.push({ id, platform, cookies, identity, cookieScope: 'verified', ...(douyinSigning ? { douyinSigning } : {}) })
           return { id, platform, state: 'ready' as const, cookieCount: cookies.length,
             username: identity.username, ...(identity.avatar ? { avatar: identity.avatar } : {}) }
         } catch (error) {
@@ -179,7 +181,7 @@ export class BrowserLoginImport {
       importAbort(controller.signal)
       if (!identity) throw new BrowserImportError('manual-cookie-expired')
       const candidateId = randomUUID()
-      const candidate: Candidate = { id: candidateId, platform, cookies, identity }
+      const candidate: Candidate = { id: candidateId, platform, cookies, identity, cookieScope: parsed.cookieScope }
       const expiresAt = this.now() + 5 * 60 * 1000
       const result: ManualCookieImportPreview = {
         id: operation.id,
@@ -241,14 +243,21 @@ export class BrowserLoginImport {
               !identity && preview.kind === 'manual' ? 'manual-cookie-expired' : 'browser-import-verification-failed',
             )
           }
-          const saved = candidate.douyinSigning
-            ? await this.options.write(candidate.platform, candidate.cookies, identity, douyuTarget, operation.controller.signal, { douyinSigning: candidate.douyinSigning })
-            : await this.options.write(candidate.platform, candidate.cookies, identity, douyuTarget, operation.controller.signal)
+          const writeOptions: BrowserImportWriteOptions = {
+            ...(candidate.douyinSigning ? { douyinSigning: candidate.douyinSigning } : {}),
+            cookieScope: candidate.cookieScope,
+          }
+          const saved = await this.options.write(candidate.platform, candidate.cookies, identity, douyuTarget, operation.controller.signal, writeOptions)
           const douyinMessage = preview.kind === 'manual'
             ? '已导入账号。仅导入 Cookie 无法补全弹幕发送所需的设备签名授权，需通过应用内登录补全'
             : '已导入账号，但暂时不能发送弹幕，请重新登录'
+          const huyaScopeMessage = '已导入虎牙账号。当前导入方式缺少 Cookie 域名作用域信息，暂不支持虎牙弹幕发送；如需发弹幕请使用应用内登录、浏览器数据库导入或 Netscape/含完整作用域的 JSON 导入'
           outcomes.push({ platform: candidate.platform, imported: true, username: identity.username, ...saved,
-            message: candidate.platform === 'douyin' && saved.signingReady === false ? douyinMessage : '已导入账号' })
+            message: candidate.platform === 'douyin' && saved.signingReady === false
+              ? douyinMessage
+              : candidate.platform === 'huya' && candidate.cookieScope === 'unverified'
+                ? huyaScopeMessage
+                : '已导入账号' })
         } catch (error) {
           outcomes.push({ platform: candidate.platform, imported: false, username: candidate.identity.username,
             message: operation.controller.signal.aborted ? '已取消，未导入'

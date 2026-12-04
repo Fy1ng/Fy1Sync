@@ -275,14 +275,16 @@ describe('app origin and document boundary', async () => {
       expect(await f.callFrom(owner, 'invoke', 'setNetworkPreferences', { patch: { domesticRouting: 'direct' } })).toMatchObject({ ok: true })
     }
 
-    // Renderer crash/exit immediately clears subscriptions and closes idle rooms.
+    // Renderer crash/exit immediately clears subscriptions, closes idle rooms, and stays locked until recovery commits.
     await f.callFrom(player, 'subscribe', '288016', '2')
     player.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
     expect(closeIdleRoom).toHaveBeenCalledWith('288016')
+    expect(await f.callFrom(player, 'subscribe', '6979222', '3')).toMatchObject({ ok: false, code: 'forbidden' })
     closeIdleRoom.mockClear()
 
-    // Destroying the player window immediately closes idle rooms on its subscriptions.
-    await f.callFrom(player, 'subscribe', '6979222', '3')
+    // After recovery navigation commits an allowed app document, destroying the player window closes idle rooms.
+    player.emit('did-navigate', {}, 'app://app/player')
+    expect(await f.callFrom(player, 'subscribe', '6979222', '3')).toMatchObject({ ok: true })
     player.emit('destroyed')
     expect(closeIdleRoom).toHaveBeenCalledWith('6979222')
     f.installed.dispose()
@@ -514,7 +516,10 @@ describe('IPC routing and subscription lifecycle', async () => {
     f.contents.emit('did-start-navigation', {}, 'app://app/admin', false, true)
     expect(f.release).toHaveBeenCalledTimes(1)
     expect(f.setRoom).toHaveBeenLastCalledWith(null)
-    await f.call('subscribe', '288016', '2')
+    // While navigation has not committed an allowed app document, the old document stays locked (H2).
+    expect(await f.call('subscribe', '288016', '2')).toMatchObject({ ok: false, code: 'forbidden' })
+    f.contents.emit('did-navigate', {}, 'app://app/')
+    expect(await f.call('subscribe', '288016', '2')).toMatchObject({ ok: true })
     f.contents.emit('destroyed')
     expect(f.release).toHaveBeenCalledTimes(2)
     expect(f.setRoom.mock.calls).toEqual([['288016'], [null], ['288016'], [null]])
@@ -919,5 +924,153 @@ describe('canonical room activation ownership', () => {
     await pending
     expect(await f.call('invoke', 'activateDouyuRoom', { room: '100', senderId: 2 })).toMatchObject({ code: 'invalid-arguments' })
     f.installed.dispose()
+  })
+})
+
+describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
+  it('authorizes Huya sends on the active connected Player subscription (single-window) and keeps sendPlatformMessage rejecting huya:', async () => {
+    let relayState = 'connected'
+    const f = fixture()
+    ;(f.service.relay as unknown as { stateOf: () => string }).stateOf = () => relayState
+    const input = { room: 'huya:660002', expectedUid: '54321', text: '测试弹幕' }
+    try {
+      expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: false, code: 'room-not-subscribed' })
+      expect(await f.call('invoke', 'sendHuyaMessage', { ...input, room: 'douyin:660002' })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      expect(await f.call('invoke', 'sendPlatformMessage', input)).toMatchObject({ ok: false, code: 'invalid-arguments' })
+
+      // Canonicalizes short alias 'huya:kpl' -> 'huya:660002' and authorizes sendHuyaMessage with live signal & isCurrent.
+      expect(await f.call('subscribe', 'huya:kpl', '1')).toMatchObject({ ok: true, value: { room: 'huya:660002' } })
+      expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: true })
+      const ctx = vi.mocked(f.service.invoke).mock.calls[0]![2]!
+      expect(ctx.isCurrent?.()).toBe(true)
+      expect(ctx.signal?.aborted).toBe(false)
+
+      // Disconnected relay revokes send permission.
+      relayState = 'reconnecting'
+      expect(ctx.isCurrent?.()).toBe(false)
+      expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: false, code: 'room-not-subscribed' })
+      relayState = 'connected'
+
+      // Unsubscribing aborts signal and revokes send permission.
+      await f.call('unsubscribe', '1')
+      expect(ctx.signal?.aborted).toBe(true)
+      expect(ctx.isCurrent?.()).toBe(false)
+    } finally {
+      f.installed.dispose()
+    }
+  })
+
+  it('supports null-initialized split-window dynamic Player registration, rejects Start and Restricted windows, and handles Player close/reopen', async () => {
+    const handlers = new Map<string, (...args: any[]) => any>()
+    const ipc = {
+      handle: (name: string, fn: (...args: any[]) => any) => handlers.set(name, fn),
+      removeHandler: (name: string) => handlers.delete(name),
+    } as unknown as IpcMain
+    const release = vi.fn()
+    let pendingSend: { resolve: (v: unknown) => void; signal?: AbortSignal; isCurrent?: () => boolean } | undefined
+    const service = {
+      resolveDouyuRoom: vi.fn(async (room: string) => ({ ok: true, identity: { room, inputRoom: room } })),
+      resolveHuyaRoom: vi.fn(async (room: string) => ({ room, presenterUid: 100003n, topSid: 100001n, subSid: 100002n })),
+      invoke: vi.fn(async (method: unknown, _args: unknown, ctx?: { isCurrent?: () => boolean; signal?: AbortSignal }) => {
+        if (method === 'sendHuyaMessage' && pendingSend === undefined) {
+          return await new Promise(resolve => { pendingSend = { resolve, signal: ctx?.signal, isCurrent: ctx?.isCurrent } })
+        }
+        return { ok: true, value: { method } }
+      }),
+      relay: { subscribe: vi.fn(() => release), reconnectRoom: vi.fn(() => true), stateOf: () => 'connected', closeIdleRoom: vi.fn() },
+      dispose: vi.fn(),
+    } as unknown as DesktopService
+
+    // Exact production main.ts initialization: installIpcHandlers(ipcMain, null, ...)
+    const installed = installIpcHandlers(ipc, null, service, { allowMethod: () => true, allowRoom: () => true })
+    const startWin = windowFixture(10, 'app://app/start')
+    const player1 = windowFixture(11, 'app://app/player')
+    const pipWin = windowFixture(12, 'app://app/pip')
+    const call = (win: WebContents, channel: string, ...args: unknown[]) =>
+      handlers.get(`stream-syncer:${channel}`)!(eventFor(win), ...args)
+    const input = { room: 'huya:660000', expectedUid: '54321', text: '分窗测试' }
+
+    try {
+      installed.registerWindow(startWin, { role: 'start' })
+      const unregisterPlayer1 = installed.registerWindow(player1, { role: 'player' })
+      installed.registerWindow(pipWin, { role: 'restricted' })
+
+      // Start window can read state but is strictly denied sendHuyaMessage and subscribe.
+      expect(await call(startWin, 'invoke', 'getHuyaSendState', undefined)).toMatchObject({ ok: true })
+      expect(await call(startWin, 'invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: false, code: 'forbidden' })
+      expect(await call(startWin, 'subscribe', 'huya:660000', '1')).toMatchObject({ ok: false, code: 'forbidden' })
+
+      // Player 1 subscribes and starts an in-flight sendHuyaMessage.
+      expect(await call(player1, 'subscribe', 'huya:660000', '1')).toMatchObject({ ok: true })
+      // Restricted (PiP) window is STILL refused sendHuyaMessage even when allowMethod/allowRoom return true.
+      expect(await call(pipWin, 'subscribe', 'huya:660000', '1')).toMatchObject({ ok: true })
+      expect(await call(pipWin, 'invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: false, code: 'room-not-subscribed' })
+
+      const inFlight = call(player1, 'invoke', 'sendHuyaMessage', input)
+      await vi.waitFor(() => expect(pendingSend).toBeDefined())
+      expect(pendingSend!.signal?.aborted).toBe(false)
+      expect(pendingSend!.isCurrent?.()).toBe(true)
+
+      // Closing Player 1 aborts the in-flight send signal and revokes currency.
+      unregisterPlayer1()
+      expect(pendingSend!.signal?.aborted).toBe(true)
+      expect(pendingSend!.isCurrent?.()).toBe(false)
+      pendingSend!.resolve({ ok: true, value: { status: 'failed' } })
+      expect(await inFlight).toMatchObject({ ok: false, code: 'forbidden' })
+
+      // Reopening a new Player 2 window registers dynamically and succeeds cleanly.
+      const player2 = windowFixture(13, 'app://app/player')
+      installed.registerWindow(player2, { role: 'player' })
+      expect(await call(player2, 'subscribe', 'huya:660000', '1')).toMatchObject({ ok: true })
+      expect(await call(player2, 'invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: true })
+    } finally {
+      installed.dispose()
+    }
+  })
+
+  it('keeps old document locked across failed navigation + did-stop-loading until a valid app did-navigate commits (H2)', async () => {
+    const f = fixture()
+    const input = { room: 'huya:660000', expectedUid: '54321', text: '导航锁测试' }
+    try {
+      await f.call('subscribe', 'huya:660000', '1')
+      expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: true })
+      const firstCtx = vi.mocked(f.service.invoke).mock.calls[0]![2]!
+      expect(firstCtx.isCurrent?.()).toBe(true)
+
+      // Same-document hash and subframe navigations must NOT lock or cancel subscriptions.
+      f.contents.emit('did-start-navigation', {}, 'app://app/#chat', true, true)
+      f.contents.emit('did-start-navigation', {}, 'https://subframe.invalid/', false, false)
+      expect(firstCtx.isCurrent?.()).toBe(true)
+      expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: true })
+
+      // Cross-document main-frame navigation starts -> aborts sendRoom & locks window.
+      f.contents.emit('did-start-navigation', {}, 'app://app/player', false, true)
+      expect(firstCtx.signal?.aborted).toBe(true)
+      expect(firstCtx.isCurrent?.()).toBe(false)
+      expect(await f.call('invoke', 'getHuyaSendState', undefined)).toMatchObject({ ok: false, code: 'forbidden' })
+      expect(await f.call('subscribe', 'huya:660000', '2')).toMatchObject({ ok: false, code: 'forbidden' })
+      expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: false, code: 'forbidden' })
+
+      // Failed/cancelled navigation emits did-fail-load and did-stop-loading WITHOUT did-navigate -> old document MUST stay locked!
+      f.contents.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'app://app/player', true)
+      f.contents.emit('did-stop-loading')
+      expect(await f.call('invoke', 'getHuyaSendState', undefined)).toMatchObject({ ok: false, code: 'forbidden' })
+      expect(await f.call('subscribe', 'huya:660000', '2')).toMatchObject({ ok: false, code: 'forbidden' })
+      expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: false, code: 'forbidden' })
+
+      // Committing a non-app URL (e.g. chrome-error:// or external origin) MUST stay locked!
+      f.contents.emit('did-navigate', {}, 'chrome-error://chromewebdata/')
+      expect(await f.call('invoke', 'getHuyaSendState', undefined)).toMatchObject({ ok: false, code: 'forbidden' })
+      expect(await f.call('subscribe', 'huya:660000', '2')).toMatchObject({ ok: false, code: 'forbidden' })
+
+      // Only a committed did-navigate to an allowed app document unlocks IPC and bumps generation.
+      Object.assign(f.contents.mainFrame, { url: 'app://app/player' })
+      f.contents.emit('did-navigate', {}, 'app://app/player')
+      expect(firstCtx.isCurrent?.()).toBe(false)
+      expect(await f.call('subscribe', 'huya:660000', '2')).toMatchObject({ ok: true })
+      expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: true })
+    } finally {
+      f.installed.dispose()
+    }
   })
 })

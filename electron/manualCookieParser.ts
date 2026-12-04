@@ -1,4 +1,4 @@
-import { cookieDomainAllowed, hasAuthenticationCookies, type BrowserCookie, type LoginPlatform } from './cookies'
+import { cookieDomainAllowed, hasAuthenticationCookies, type BrowserCookie, type CookieScopeProvenance, type LoginPlatform } from './cookies'
 import { BrowserImportError } from './browserImportError'
 
 export type ManualCookieFormat = 'header' | 'json' | 'netscape'
@@ -7,6 +7,7 @@ export interface ManualCookieParseResult {
   format: ManualCookieFormat
   cookies: BrowserCookie[]
   skipped: number
+  cookieScope: CookieScopeProvenance
 }
 
 /** Maximum accepted payload size for manual paste or file import (1 MiB UTF-8). */
@@ -179,6 +180,7 @@ interface ParsedBatch {
   cookies: BrowserCookie[]
   expiredCandidates: BrowserCookie[]
   skipped: number
+  cookieScope: CookieScopeProvenance
 }
 
 function stripPairedQuotes(value: string): string {
@@ -277,7 +279,7 @@ function parseHeader(trimmed: string, platform: LoginPlatform): ParsedBatch {
       }
     }
     if (parsedPairs === 0) throw invalidFormat()
-    return { cookies, expiredCandidates: [], skipped }
+    return { cookies, expiredCandidates: [], skipped, cookieScope: 'unverified' }
   } catch (error) {
     eraseCookies(cookies)
     throw error
@@ -294,7 +296,7 @@ function parseJson(trimmed: string, platform: LoginPlatform, now: number): Parse
 
   if (entries.length > MAX_MANUAL_COOKIE_RECORDS) throw new BrowserImportError('manual-cookie-too-large')
 
-  const cookiesByKey = new Map<string, BrowserCookie>()
+  const cookiesByKey = new Map<string, { cookie: BrowserCookie; inferredRootScope: boolean }>()
   const expiredCandidates: BrowserCookie[] = []
   let skipped = 0
 
@@ -322,6 +324,7 @@ function parseJson(trimmed: string, platform: LoginPlatform, now: number): Parse
       const cookiePath = normalizePath(entry.path)
       const normalizedHost = rawDomain.replace(/^\./, '').toLowerCase()
       const hasHostOnly = entry.hostOnly !== undefined && entry.hostOnly !== null
+      const inferredRootScope = !hasHostOnly && !rawDomain.startsWith('.') && isPlatformRootDomain(normalizedHost, platform)
       const hostOnly = hasHostOnly
         ? normalizeBoolean(entry.hostOnly, false)
         : !rawDomain.startsWith('.') && !isPlatformRootDomain(normalizedHost, platform)
@@ -371,20 +374,22 @@ function parseJson(trimmed: string, platform: LoginPlatform, now: number): Parse
       const existing = cookiesByKey.get(dedupeKey)
       if (existing) {
         // For JSON exports, later entries supersede earlier duplicates, matching cookie jar semantics.
-        existing.value = ''
+        existing.cookie.value = ''
         skipped++
-        cookiesByKey.set(dedupeKey, nextCookie)
+        cookiesByKey.set(dedupeKey, { cookie: nextCookie, inferredRootScope })
         continue
       }
       if (cookiesByKey.size >= MAX_MANUAL_COOKIE_COUNT) {
         nextCookie.value = ''
         throw new BrowserImportError('manual-cookie-too-large')
       }
-      cookiesByKey.set(dedupeKey, nextCookie)
+      cookiesByKey.set(dedupeKey, { cookie: nextCookie, inferredRootScope })
     }
-    return { cookies: [...cookiesByKey.values()], expiredCandidates, skipped }
+    const retained = [...cookiesByKey.values()]
+    const cookieScope: CookieScopeProvenance = retained.some(item => item.inferredRootScope) ? 'unverified' : 'verified'
+    return { cookies: retained.map(item => item.cookie), expiredCandidates, skipped, cookieScope }
   } catch (error) {
-    eraseCookies([...cookiesByKey.values()])
+    eraseCookies([...cookiesByKey.values()].map(item => item.cookie))
     eraseCookies(expiredCandidates)
     throw error
   }
@@ -483,7 +488,7 @@ function parseNetscape(text: string, platform: LoginPlatform, now: number): Pars
       cookiesByKey.set(dedupeKey, nextCookie)
     }
     if (!hasHeader && validRecordCount === 0) throw invalidFormat()
-    return { cookies: [...cookiesByKey.values()], expiredCandidates, skipped }
+    return { cookies: [...cookiesByKey.values()], expiredCandidates, skipped, cookieScope: 'verified' }
   } catch (error) {
     eraseCookies([...cookiesByKey.values()])
     eraseCookies(expiredCandidates)
@@ -519,7 +524,7 @@ export function parseManualCookies(rawText: string, platform: LoginPlatform, now
       eraseCookies(batch.cookies)
       throw new BrowserImportError(expiredAuth ? 'manual-cookie-expired' : 'manual-cookie-missing-auth')
     }
-    return { format, cookies: batch.cookies, skipped: batch.skipped }
+    return { format, cookies: batch.cookies, skipped: batch.skipped, cookieScope: batch.cookieScope }
   } finally {
     eraseCookies(batch.expiredCandidates)
   }

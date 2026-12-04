@@ -4,6 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { _electron, expect, test as baseTest, type ElectronApplication, type Page } from '@playwright/test'
 import type { OnlineUpdateSource } from '../electron/onlineUpdateContracts'
+import { assertStrictOfflineLaunch } from './offlineGuard'
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url))
 const testDataRoot = process.env.STREAM_SYNC_E2E_DATA_ROOT || path.join(projectRoot, 'e2e', '.data')
@@ -21,23 +22,42 @@ export interface RunningApplication {
 
 /** Launch the built application with a disposable profile and data directory. */
 export async function launchApplication(label: string, options: { softwareVideo?: boolean; liveNetwork?: boolean
+  strictOffline?: boolean
+  windowMode?: 'single' | 'split'
+  extraEnv?: Record<string, string>
   onlineUpdates?: { source: OnlineUpdateSource; responses: Record<string, string>; autoCheck?: boolean }
   seedUserData?: (userDataDir: string) => Promise<void> | void
 } = {}): Promise<RunningApplication> {
   const dataDir = path.join(testDataRoot, randomUUID().slice(0, 12))
+  const strict = options.strictOffline === true
+    ? assertStrictOfflineLaunch({
+      projectRoot,
+      dataRoot: testDataRoot,
+      dataDir,
+      env: process.env,
+      extraEnv: options.extraEnv,
+      liveNetwork: options.liveNetwork,
+    })
+    : null
   await mkdir(dataDir, { recursive: true })
   const temporaryDir = path.join(dataDir, 'temp')
   await mkdir(temporaryDir)
-  const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && key !== 'ELECTRON_RUN_AS_NODE') env[key] = value
+  const env: Record<string, string> = strict ? { ...strict.sanitizedEnv } : {}
+  if (!strict) {
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined && key !== 'ELECTRON_RUN_AS_NODE') env[key] = value
+    }
   }
   Object.assign(env, {
+    ...(strict ? {} : (options.extraEnv ?? {})),
     STREAM_SYNC_E2E: '1',
     STREAM_SYNC_E2E_VISIBLE: visibleE2eWindows ? '1' : '0',
     STREAM_SYNC_USER_DATA_DIR: path.join(dataDir, 'userData'),
     STREAM_SYNC_DATA_DIR: path.join(dataDir, 'data'),
-    STREAM_SYNC_OFFLINE_E2E: options.liveNetwork || process.env.STREAM_SYNC_LIVE_TESTS === '1' || process.env.STREAM_SYNC_YOUTUBE_ADAPTIVE === '1' ? '0' : '1',
+    ...(options.windowMode ? { STREAM_SYNC_WINDOW_MODE: options.windowMode } : {}),
+    STREAM_SYNC_OFFLINE_E2E: strict
+      ? '1'
+      : (options.liveNetwork || process.env.STREAM_SYNC_LIVE_TESTS === '1' || process.env.STREAM_SYNC_YOUTUBE_ADAPTIVE === '1' ? '0' : '1'),
     TEMP: temporaryDir, TMP: temporaryDir, TMPDIR: temporaryDir,
   })
   const setOnlineUpdateResponses = async (responses: Record<string, string>, fail = false) => {
@@ -64,9 +84,13 @@ export async function launchApplication(label: string, options: { softwareVideo?
   let application: ElectronApplication | undefined
   let page: Page
   const launch = async () => {
+    const useExecutable = !strict && Boolean(process.env.STREAM_SYNC_E2E_EXECUTABLE)
+    const entryArg = strict
+      ? strict.mainEntry
+      : path.join(process.env.STREAM_SYNC_E2E_APP_DIR || path.join(projectRoot, 'dist'), 'electron', 'main.cjs')
     application = await _electron.launch({
-      ...(process.env.STREAM_SYNC_E2E_EXECUTABLE ? { executablePath: process.env.STREAM_SYNC_E2E_EXECUTABLE } : {}),
-      args: [...(process.env.STREAM_SYNC_E2E_EXECUTABLE ? [] : [path.join(process.env.STREAM_SYNC_E2E_APP_DIR || path.join(projectRoot, 'dist'), 'electron', 'main.cjs')]), '--autoplay-policy=no-user-gesture-required', '--mute-audio',
+      ...(useExecutable ? { executablePath: process.env.STREAM_SYNC_E2E_EXECUTABLE } : {}),
+      args: [...(useExecutable ? [] : [entryArg]), '--autoplay-policy=no-user-gesture-required', '--mute-audio',
         ...((options.softwareVideo ?? process.env.STREAM_SYNC_E2E_SOFTWARE_VIDEO === '1') ? ['--disable-accelerated-video-decode'] : [])],
       cwd: projectRoot,
       env,

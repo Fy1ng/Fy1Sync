@@ -3,6 +3,7 @@ import type { DesktopService } from '../server/api'
 import { parseDouyuRoom } from '../server/platforms'
 import { danmakuRoom, isReadOnlyDanmakuRoom } from '../server/danmaku/types'
 import { bilibiliMessageRoom } from '../src/core/bilibiliMessage'
+import { huyaMessageRoom } from '../src/core/huyaMessage'
 import type { FeatureEvent } from './featureContracts'
 import { isAppDocument } from './security'
 import { invokeWindowMethod } from './windowControls'
@@ -29,8 +30,8 @@ export interface IpcHandlerOptions {
   onMainRoomChanged?: (room: string | null) => void
 }
 export type IpcWindowRole = 'player' | 'start' | 'restricted'
-interface WindowEntry { contents: WebContents; role: IpcWindowRole; generation: number; unregister: () => void; detach: () => void }
-interface Subscription { owner: WindowEntry; id: string; room: string | null; release: () => void }
+interface WindowEntry { contents: WebContents; role: IpcWindowRole; generation: number; navigating: boolean; unregister: () => void; detach: () => void }
+interface Subscription { owner: WindowEntry; id: string; room: string | null; generation: number; release: () => void }
 
 /** Playback-owning methods are restricted to the Player window so closing it tears down all media resources. */
 const PLAYER_ONLY_METHODS = new Set<string>([
@@ -40,6 +41,7 @@ const PLAYER_ONLY_METHODS = new Set<string>([
   'reconnectDanmaku',
   'activateDouyuRoom',
   'sendDouyinMessage',
+  'sendHuyaMessage',
   'sendPlatformMessage',
   'getBilibiliEmoteCatalog',
   'openStreamSession',
@@ -110,12 +112,12 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
   const sender = (event: IpcMainInvokeEvent): WindowEntry | undefined => {
     try {
       const owner = windows.get(event.sender.id)
-      return owner && registered(owner) && trustedSender(event, owner.contents) ? owner : undefined
+      return owner && registered(owner) && !owner.navigating && trustedSender(event, owner.contents) ? owner : undefined
     } catch { return undefined }
   }
   const send = (owner: WindowEntry, channel: string, data: unknown): boolean => {
     try {
-      if (!registered(owner) || owner.contents.isDestroyed() || !isAppDocument(owner.contents.mainFrame.url)) return false
+      if (!registered(owner) || owner.navigating || owner.contents.isDestroyed() || !isAppDocument(owner.contents.mainFrame.url)) return false
       owner.contents.send(channel, data)
       return true
     } catch { return false }
@@ -169,14 +171,29 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       if (previous.contents !== window) throw new Error('A different app window already owns this ID')
       return previous.unregister
     }
-    const owner: WindowEntry = { contents: window, role, generation: 0, unregister: () => {}, detach: () => {} }
-    const reset = () => { owner.generation++; clear(owner); options.onWindowReleased?.(owner.contents.id) }
-    const navigated = (_event: unknown, _url: string, inPlace: boolean, mainFrame: boolean) => {
-      if (mainFrame && !inPlace) reset()
+    const owner: WindowEntry = { contents: window, role, generation: 0, navigating: false, unregister: () => {}, detach: () => {} }
+    const reset = (lockNavigation = false) => {
+      if (lockNavigation) owner.navigating = true
+      owner.generation++
+      clear(owner)
+      options.onWindowReleased?.(owner.contents.id)
     }
+    const startNavigation = (_event: unknown, _url: string, inPlace: boolean, mainFrame: boolean) => {
+      if (mainFrame && !inPlace) reset(true)
+    }
+    const commitNavigation = (_event: unknown, url: string) => {
+      owner.generation++
+      clear(owner)
+      options.onWindowReleased?.(owner.contents.id)
+      // Only unlock IPC when a main-frame navigation commits an allowed app document.
+      owner.navigating = !(typeof url === 'string' && isAppDocument(url)
+        && !owner.contents.isDestroyed() && isAppDocument(owner.contents.mainFrame.url))
+    }
+    const rendererGone = () => reset(true)
     const unregister = () => {
       if (windows.get(window.id) !== owner) return
       windows.delete(window.id)
+      owner.navigating = true
       owner.generation++
       owner.detach()
       clear(owner)
@@ -184,13 +201,15 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     }
     owner.unregister = unregister
     owner.detach = () => {
-      window.removeListener('did-start-navigation', navigated)
-      window.removeListener('render-process-gone', reset)
+      window.removeListener('did-start-navigation', startNavigation)
+      window.removeListener('did-navigate', commitNavigation)
+      window.removeListener('render-process-gone', rendererGone)
       window.removeListener('destroyed', unregister)
     }
     windows.set(window.id, owner)
-    window.on('did-start-navigation', navigated)
-    window.on('render-process-gone', reset)
+    window.on('did-start-navigation', startNavigation)
+    window.on('did-navigate', commitNavigation)
+    window.on('render-process-gone', rendererGone)
     window.once('destroyed', unregister)
     return unregister
   }
@@ -211,26 +230,38 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     }
     const generation = owner.generation
     const current = () => sender(event) === owner && owner.generation === generation && allowMethod(owner, method, args)
-    if (method === 'sendDouyinMessage' || method === 'sendPlatformMessage') {
+    if (method === 'sendDouyinMessage' || method === 'sendHuyaMessage' || method === 'sendPlatformMessage') {
       const isDouyin = method === 'sendDouyinMessage'
+      const isHuya = method === 'sendHuyaMessage'
       const field = args && typeof args === 'object' && !Array.isArray(args)
         ? Object.getOwnPropertyDescriptor(args, 'room') : undefined
       const room = field && 'value' in field ? field.value : undefined
       const validRoom = isDouyin
         ? typeof room === 'string' && /^douyin:[1-9]\d{0,19}$/.test(room)
-        : bilibiliMessageRoom(room)
+        : isHuya
+          ? huyaMessageRoom(room)
+          : bilibiliMessageRoom(room)
       if (!validRoom) {
-        return { ok: false, code: 'invalid-arguments', message: isDouyin ? '抖音发送房间无效' : '发送房间参数无效' }
+        return {
+          ok: false,
+          code: 'invalid-arguments',
+          message: isDouyin ? '抖音发送房间无效' : isHuya ? '虎牙发送房间无效' : '发送房间参数无效',
+        }
       }
       const selected = sendRoom
       const canSend = () => !!selected && selected === sendRoom && selected.entry.owner === owner
-        && selected.entry.room === room && current() && isPlayer(owner) && allowRoom(owner, room)
+        && selected.entry.room === room && selected.entry.generation === owner.generation
+        && !owner.navigating && current() && isPlayer(owner) && allowRoom(owner, room)
         && service.relay.stateOf(room) === 'connected'
       if (!selected || !canSend()) {
         return {
           ok: false,
           code: 'room-not-subscribed',
-          message: isDouyin ? '请先在当前窗口连接目标抖音房间' : '请先在当前窗口连接目标直播间',
+          message: isDouyin
+            ? '请先在当前窗口连接目标抖音房间'
+            : isHuya
+              ? '请先在当前窗口连接目标虎牙房间'
+              : '请先在当前窗口连接目标直播间',
         }
       }
       try {
@@ -244,7 +275,9 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
           code: 'internal-error',
           message: isDouyin
             ? '抖音发送结果无法确认，请在官方房间核对。本次不会自动重发。'
-            : '弹幕发送结果无法确认，请在官方直播间核对。本次不会自动重发。',
+            : isHuya
+              ? '虎牙发送结果无法确认，请在官方直播间核对。本次不会自动重发。'
+              : '弹幕发送结果无法确认，请在官方直播间核对。本次不会自动重发。',
           detail: diagnosticDetails(error),
         }
       }
@@ -314,11 +347,11 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     const ownedCount = [...subscriptions.values()].filter(entry => entry.owner === owner).length
     if (subscriptions.has(key) || ownedCount >= 16) return { ok: false, code: 'subscription-limit', message: '订阅数量超过限制' }
     // Reserve before awaiting identity, so cancellation and duplicate IDs cover pending work.
-    const entry: Subscription = { owner, id: subscriptionId, room: null, release: () => {} }
+    const generation = owner.generation
+    const entry: Subscription = { owner, id: subscriptionId, room: null, generation, release: () => {} }
     subscriptions.set(key, entry)
     syncSendRoom()
-    const generation = owner.generation
-    const current = () => subscriptions.get(key) === entry && owner.generation === generation && sender(event) === owner
+    const current = () => subscriptions.get(key) === entry && owner.generation === generation && !owner.navigating && sender(event) === owner
     const discard = () => {
       if (subscriptions.get(key) === entry) subscriptions.delete(key)
       syncSendRoom()

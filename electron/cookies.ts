@@ -14,6 +14,7 @@ export type LoginPlatform = 'youtube' | 'twitch' | 'douyu' | 'bilibili' | 'huya'
 export type LoginBrowserKind = 'chrome' | 'edge' | 'firefox'
 export type CookieHeaderPlatform = Exclude<LoginPlatform, 'youtube' | 'twitch'>
 export type LoginSource = 'official' | 'browser-import'
+export type CookieScopeProvenance = 'verified' | 'unverified'
 export interface LoginResult { cookieCount: number; authKeysPresent: string[]; signingReady?: boolean; signingProblem?: string }
 export interface PlatformLoginStatus extends LoginResult {
   loggedIn: boolean
@@ -54,6 +55,7 @@ interface StoredCookie extends BrowserCookie { subdomains: boolean; expires: num
 export interface BrowserAccountIdentity { username: string; uid?: string; avatar?: string }
 const ACCOUNT_PREFIX = '# Fy1Sync-Account\t'
 const LOGIN_SOURCE_PREFIX = '# Fy1Sync-Login-Source\t'
+const COOKIE_SCOPE_PREFIX = '# Fy1Sync-Cookie-Scope\t'
 
 function accountIdentity(value: unknown): BrowserAccountIdentity {
   if (!value || typeof value !== 'object' || Array.isArray(value)
@@ -82,6 +84,17 @@ function readLoginSource(text: string): LoginSource | undefined {
   const value = lines[0]!.slice(LOGIN_SOURCE_PREFIX.length)
   if (value !== 'official' && value !== 'browser-import') throw storageFailure()
   return value
+}
+function readCookieScope(text: string): CookieScopeProvenance | undefined {
+  const lines = text.split(/\r?\n/).filter(line => line.startsWith('# Fy1Sync-Cookie-Scope'))
+  if (lines.length > 1 || lines.length === 1 && !lines[0]!.startsWith(COOKIE_SCOPE_PREFIX)) throw storageFailure()
+  if (!lines.length) return undefined
+  const value = lines[0]!.slice(COOKIE_SCOPE_PREFIX.length)
+  if (value !== 'verified' && value !== 'unverified') throw storageFailure()
+  return value
+}
+function huyaSendScopeTrusted(loginSource?: LoginSource, cookieScope?: CookieScopeProvenance): boolean {
+  return cookieScope === 'verified' || (cookieScope === undefined && loginSource === 'official')
 }
 
 /** The one cookie value allowed out of main: a display name, decoded and bounded. */
@@ -186,7 +199,7 @@ const HEADER_HOSTS: Record<CookieHeaderPlatform, readonly string[]> = {
   douyin: ['live.douyin.com'],
   douyu: ['douyu.com', 'www.douyu.com', 'yuba.douyu.com', 'mapi-yuba.douyu.com', 'passport.douyu.com'],
   bilibili: ['bilibili.com', 'www.bilibili.com', 'api.bilibili.com', 'passport.bilibili.com', 'live.bilibili.com', 'api.live.bilibili.com'],
-  huya: ['huya.com', 'www.huya.com', 'l.huya.com', 'udblgn.huya.com'],
+  huya: ['huya.com', 'www.huya.com', 'l.huya.com', 'udblgn.huya.com', 'cdnws.api.huya.com'],
 }
 const ATTRIBUTE_PREFIX = '# Fy1Sync-Cookie-Attributes\t'
 const SAME_SITES = ['unspecified', 'no_restriction', 'lax', 'strict'] as const
@@ -471,7 +484,13 @@ export class CookieStore {
     return containedPath(this.root, path.join(this.root, LOGIN_COOKIES_DIR, `${platform}.txt`))
   }
 
-  private async read(platform: LoginPlatform): Promise<{ text: string; cookies: StoredCookie[]; identity?: BrowserAccountIdentity; loginSource?: LoginSource } | undefined> {
+  private async read(platform: LoginPlatform): Promise<{
+    text: string
+    cookies: StoredCookie[]
+    identity?: BrowserAccountIdentity
+    loginSource?: LoginSource
+    cookieScope?: CookieScopeProvenance
+  } | undefined> {
     try {
       const revision = this.revisions[platform]
       const file = this.target(platform)
@@ -500,21 +519,35 @@ export class CookieStore {
       containedPath(this.root, file)
       if (!sameFile(before, fs.lstatSync(file))) throw storageFailure()
       const decoded = decodeStoredCookiePayload(text, this.protection)
-      return { text: decoded, cookies: parseCookies(decoded, platform, this.now()), identity: readAccountIdentity(decoded), loginSource: readLoginSource(decoded) }
+      return {
+        text: decoded,
+        cookies: parseCookies(decoded, platform, this.now()),
+        identity: readAccountIdentity(decoded),
+        loginSource: readLoginSource(decoded),
+        cookieScope: readCookieScope(decoded),
+      }
     } catch { throw storageFailure() }
   }
 
-  write(platform: LoginPlatform, cookies: BrowserCookie[], identity?: BrowserAccountIdentity, loginSource?: LoginSource): LoginResult {
+  write(
+    platform: LoginPlatform,
+    cookies: BrowserCookie[],
+    identity?: BrowserAccountIdentity,
+    loginSource?: LoginSource,
+    cookieScope?: CookieScopeProvenance,
+  ): LoginResult {
     let temporary: string | undefined
     let descriptor: number | undefined
     try {
       if (!isLoginPlatform(platform) || !Array.isArray(cookies) || cookies.length > 50_000
-        || (loginSource !== undefined && loginSource !== 'official' && loginSource !== 'browser-import')) throw storageFailure()
+        || (loginSource !== undefined && loginSource !== 'official' && loginSource !== 'browser-import')
+        || (cookieScope !== undefined && cookieScope !== 'verified' && cookieScope !== 'unverified')) throw storageFailure()
       this.revisions[platform]++
       const lines = ['# Netscape HTTP Cookie File', '# Fy1Sync private login data. Do not share this file.', '']
       const headers: string[] = []
       if (identity) headers.push(ACCOUNT_PREFIX + JSON.stringify(accountIdentity(identity)))
       if (loginSource) headers.push(LOGIN_SOURCE_PREFIX + loginSource)
+      if (cookieScope) headers.push(COOKIE_SCOPE_PREFIX + cookieScope)
       if (headers.length) lines.splice(2, 0, ...headers)
       for (const cookie of cookies) {
         if (!cookie || typeof cookie.domain !== 'string' || !cookieDomainAllowed(cookie.domain, platform)) continue
@@ -561,7 +594,7 @@ export class CookieStore {
       }
       temporary = undefined
       assertRegularPath(target, false)
-      const { cookieCount, authKeysPresent } = this.summary(platform, selected)
+      const { cookieCount, authKeysPresent } = this.summary(platform, selected, identity, loginSource, cookieScope)
       return { cookieCount, authKeysPresent }
     } catch (error) { throw error instanceof CookieReplacementBusy ? error : storageFailure() }
     finally {
@@ -571,15 +604,24 @@ export class CookieStore {
   }
 
   /** Bounded local persistence retry. This never repeats a platform login or account action. */
-  async writeAsync(platform: LoginPlatform, cookies: BrowserCookie[], signal?: AbortSignal, current: () => boolean = () => true, identity?: BrowserAccountIdentity, loginSource?: LoginSource): Promise<LoginResult> {
+  async writeAsync(
+    platform: LoginPlatform,
+    cookies: BrowserCookie[],
+    signal?: AbortSignal,
+    current: () => boolean = () => true,
+    identity?: BrowserAccountIdentity,
+    loginSource?: LoginSource,
+    cookieScope?: CookieScopeProvenance,
+  ): Promise<LoginResult> {
     if (!isLoginPlatform(platform) || !Array.isArray(cookies) || cookies.length > 50_000
-      || (loginSource !== undefined && loginSource !== 'official' && loginSource !== 'browser-import')) throw storageFailure()
+      || (loginSource !== undefined && loginSource !== 'official' && loginSource !== 'browser-import')
+      || (cookieScope !== undefined && cookieScope !== 'verified' && cookieScope !== 'unverified')) throw storageFailure()
     let snapshot: BrowserCookie[]
     try { snapshot = structuredClone(cookies) } catch { throw storageFailure() }
     let revision = this.revisions[platform]
     for (let attempt = 0; attempt < 6; attempt++) {
       if (signal?.aborted || !current() || revision !== this.revisions[platform]) throw storageFailure()
-      try { return this.write(platform, snapshot, identity, loginSource) }
+      try { return this.write(platform, snapshot, identity, loginSource, cookieScope) }
       catch (error) {
         if (!(error instanceof CookieReplacementBusy) || attempt === 5) throw error
         revision++
@@ -608,11 +650,17 @@ export class CookieStore {
     if (!identity || !current() || revision !== this.revisions[platform]) return false
     // A recorded identity is only ever completed with an avatar, never swapped for another account.
     if (known && (!identity.avatar || known.uid !== undefined && identity.uid !== undefined && known.uid !== identity.uid)) return false
-    this.write(platform, loaded.cookies, identity, loaded.loginSource)
+    this.write(platform, loaded.cookies, identity, loaded.loginSource, loaded.cookieScope)
     return true
   }
 
-  private summary(platform: LoginPlatform, cookies: StoredCookie[], identity?: BrowserAccountIdentity, loginSource?: LoginSource): PlatformLoginStatus {
+  private summary(
+    platform: LoginPlatform,
+    cookies: StoredCookie[],
+    identity?: BrowserAccountIdentity,
+    loginSource?: LoginSource,
+    cookieScope?: CookieScopeProvenance,
+  ): PlatformLoginStatus {
     const known: readonly string[] = LOGIN_PLATFORMS[platform].authKeys
     const auth = cookies.filter(cookie => platform === 'douyin' ? isDouyinAuthenticationCookie(cookie, this.now())
       : platform === 'twitch' ? cookie.name === 'auth-token' && /^[A-Za-z0-9]{20,128}$/.test(cookie.value)
@@ -636,6 +684,25 @@ export class CookieStore {
             }
           })()
         : {}),
+      ...(platform === 'huya' && loggedIn
+        ? (() => {
+            if (!huyaSendScopeTrusted(loginSource, cookieScope)) {
+              return { canSend: false, missingCredentialFields: ['cookie_scope'] }
+            }
+            const selected = new Map(
+              selectedCookies(cookies, new URL('https://cdnws.api.huya.com/'))
+                .filter(cookie => cookie.value.length > 0 && !/[^\x21-\x7e]|;/.test(cookie.value) && !/^(null|undefined)$/i.test(cookie.value))
+                .map(cookie => [cookie.name, cookie.value]),
+            )
+            const missing: string[] = []
+            if (!/^[1-9][0-9]{0,19}$/.test(selected.get('udb_uid') ?? '')) missing.push('udb_uid')
+            if (!selected.has('udb_biztoken')) missing.push('udb_biztoken')
+            return {
+              canSend: missing.length === 0,
+              ...(missing.length > 0 ? { missingCredentialFields: missing } : {}),
+            }
+          })()
+        : {}),
       ...(identity ? { nickname: identity.username, ...(identity.avatar ? { avatar: identity.avatar } : {}) } : {}),
       // Douyu keeps the current display name in its own cookie; a recorded identity adds the avatar.
       ...(platform === 'douyu' && loggedIn ? douyuNickname(cookies) : {}) }
@@ -644,7 +711,7 @@ export class CookieStore {
   async status(): Promise<LoginStatus> {
     return Object.fromEntries(await Promise.all((Object.keys(LOGIN_PLATFORMS) as LoginPlatform[]).map(async platform => {
       const loaded = await this.read(platform)
-      return [platform, this.summary(platform, loaded?.cookies ?? [], loaded?.identity, loaded?.loginSource)]
+      return [platform, this.summary(platform, loaded?.cookies ?? [], loaded?.identity, loaded?.loginSource, loaded?.cookieScope)]
     }))) as LoginStatus
   }
 
@@ -713,6 +780,10 @@ export class CookieStore {
     const revision = this.revisions[platform]
     const loaded = await this.read(platform)
     if (revision !== this.revisions[platform]) throw storageFailure()
+    if (platform === 'huya' && target.hostname === 'cdnws.api.huya.com'
+      && !huyaSendScopeTrusted(loaded?.loginSource, loaded?.cookieScope)) {
+      return ''
+    }
     return platformHeader(loaded?.cookies ?? [], target)
   }
 
@@ -790,7 +861,7 @@ export class CookieStore {
     let loaded: Awaited<ReturnType<CookieStore['read']>>
     let invalidated = false
     let syncedOutcome: { hadAuth: boolean; hasAuth: boolean; stale?: boolean } | undefined
-    let pendingRetry: { cookies: BrowserCookie[]; identity?: BrowserAccountIdentity; loginSource?: LoginSource; expectedRevision: number } | undefined
+    let pendingRetry: { cookies: BrowserCookie[]; identity?: BrowserAccountIdentity; loginSource?: LoginSource; cookieScope?: CookieScopeProvenance; expectedRevision: number } | undefined
     const cleanupSync = () => {
       if (!directory) return
       try {
@@ -896,12 +967,13 @@ export class CookieStore {
           && revision === this.revisions.youtube && current()) {
           const nextIdentity = hasAuth ? loaded.identity : undefined
           const nextSource = hasAuth ? loaded.loginSource : undefined
+          const nextScope = hasAuth ? loaded.cookieScope : undefined
           try {
-            this.write('youtube', merged, nextIdentity, nextSource)
+            this.write('youtube', merged, nextIdentity, nextSource, nextScope)
             revision = this.revisions.youtube
           } catch (error) {
             if (error instanceof CookieReplacementBusy) {
-              pendingRetry = { cookies: merged, identity: nextIdentity, loginSource: nextSource, expectedRevision: this.revisions.youtube }
+              pendingRetry = { cookies: merged, identity: nextIdentity, loginSource: nextSource, cookieScope: nextScope, expectedRevision: this.revisions.youtube }
             }
           }
         }
@@ -1001,7 +1073,7 @@ export class CookieStore {
       syncTemporary()
       if (pendingRetry && pendingRetry.expectedRevision === this.revisions.youtube && current()) {
         try {
-          await this.writeAsync('youtube', pendingRetry.cookies, undefined, current, pendingRetry.identity, pendingRetry.loginSource)
+          await this.writeAsync('youtube', pendingRetry.cookies, undefined, current, pendingRetry.identity, pendingRetry.loginSource, pendingRetry.cookieScope)
         } catch { /* Never mask extraction results on transient storage errors. */ }
       }
       try { await cleanupAsync() } finally { releaseLock() }

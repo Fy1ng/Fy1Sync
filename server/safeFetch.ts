@@ -11,7 +11,7 @@ import { lookup } from 'node:dns/promises'
 import { isIP, type LookupFunction } from 'node:net'
 import { Agent, buildConnector, type Dispatcher } from 'undici'
 import { networkContext, routeCandidates, routeUsesRemoteDns, type NetworkContext, type NetworkRoute } from './networkPolicy'
-import { AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS, createProxyDispatcher, isProxyConnectFailure } from './proxyDispatcher'
+import { AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS, createProxyDispatcher, isProxyConnectFailure, normalizeWebSocketLimits, type WebSocketLimits } from './proxyDispatcher'
 import { StreamFailureError, classifyNetworkFailure } from './networkFailure'
 import { hostAllowed, type RequestPolicy } from './config'
 import { mediaEntry, type MediaAccess } from './mediaAccess'
@@ -151,9 +151,26 @@ function validAddresses(addresses: unknown): addresses is string[] {
     && addresses.every(address => typeof address === 'string' && isIP(address) !== 0)
 }
 
+export interface PinnedDispatcherOptions {
+  timeoutMs?: number
+  keepAliveTimeout?: number
+  connections?: number
+  verifyTls?: boolean
+  maxHeaderSize?: number
+  allowH2?: boolean
+  webSocket?: WebSocketLimits
+}
+
 /** The caller has already applied its HTTP or WebSocket address policy. */
-export function createPinnedDispatcher(hostname: string, addresses: readonly string[], timeoutMs = 15_000, keepAliveTimeout = 4_000, connections = 1, verifyTls = true, maxHeaderSize?: number, allowH2 = false): Agent {
+export function createPinnedDispatcher(hostname: string, addresses: readonly string[], options: PinnedDispatcherOptions = {}): Agent {
   if (!validAddresses(addresses)) throw new ProxyError('dns-failed', '无法固定已校验的连接地址', 403)
+  const timeoutMs = options.timeoutMs ?? 15_000
+  const keepAliveTimeout = options.keepAliveTimeout ?? 4_000
+  const connections = options.connections ?? 1
+  const verifyTls = options.verifyTls ?? true
+  const maxHeaderSize = options.maxHeaderSize
+  const allowH2 = options.allowH2 === true
+  const webSocket = normalizeWebSocketLimits(options.webSocket)
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
   const records = [...new Set(addresses)].map(address => ({ address, family: isIP(address) }))
   const reject = () => Object.assign(new Error('Unvalidated connection target'), { code: 'ENOTFOUND' })
@@ -176,6 +193,7 @@ export function createPinnedDispatcher(hostname: string, addresses: readonly str
     connections, maxOrigins: 1, headersTimeout: timeoutMs, bodyTimeout: 0,
     ...(allowH2 ? { allowH2: true } : {}),
     ...(maxHeaderSize === undefined ? {} : { maxHeaderSize }),
+    ...(webSocket ? { webSocket } : {}),
     keepAliveTimeout, keepAliveMaxTimeout: Math.max(keepAliveTimeout, 60_000),
     connect: (options, callback) => {
       // Literal addresses bypass Node's lookup callback, so validate the connect
@@ -213,8 +231,21 @@ export class PinnedDispatcherPool {
       }
       const allowH2 = this.options.allowH2 === true
       agent = route && route.kind !== 'direct'
-        ? createProxyDispatcher(route, timeoutMs, this.options.connections ?? 1, tls, maxHeaderSize, DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS, allowH2)
-        : createPinnedDispatcher(url.hostname, addresses, timeoutMs, DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS, this.options.connections ?? 1, tls.verifyTls, maxHeaderSize, allowH2)
+        ? createProxyDispatcher(route, timeoutMs, {
+          connections: this.options.connections ?? 1,
+          tls,
+          maxHeaderSize,
+          keepAliveTimeout: DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS,
+          allowH2,
+        })
+        : createPinnedDispatcher(url.hostname, addresses, {
+          timeoutMs,
+          keepAliveTimeout: DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS,
+          connections: this.options.connections ?? 1,
+          verifyTls: tls.verifyTls,
+          maxHeaderSize,
+          allowH2,
+        })
       this.agents.set(key, agent)
     }
     return agent
@@ -311,8 +342,11 @@ export async function safeFetch(
       signal.throwIfAborted()
       const pooled = options.dispatcherPool !== undefined
       const dispatcher = options.dispatcherPool?.get(check.url, check.addresses, timeoutMs, route, options.connectionScope, tls, options.maxHeaderSize)
-        ?? (route.kind !== 'direct' ? createProxyDispatcher(route, timeoutMs, 1, tls, options.maxHeaderSize, 4_000)
-          : createPinnedDispatcher(check.url.hostname, check.addresses, timeoutMs, 4000, 1, tls.verifyTls, options.maxHeaderSize))
+        ?? (route.kind !== 'direct'
+          ? createProxyDispatcher(route, timeoutMs, { connections: 1, tls, maxHeaderSize: options.maxHeaderSize, keepAliveTimeout: 4_000 })
+          : createPinnedDispatcher(check.url.hostname, check.addresses, {
+            timeoutMs, keepAliveTimeout: 4_000, connections: 1, verifyTls: tls.verifyTls, maxHeaderSize: options.maxHeaderSize,
+          }))
       const abort = () => { void dispatcher.destroy().catch(() => {}) }
       if (!pooled) signal.addEventListener('abort', abort, { once: true })
       try {

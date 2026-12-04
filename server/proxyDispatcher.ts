@@ -7,6 +7,46 @@ export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
 export const DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS = 60_000
 export const AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS = 300
 
+export interface WebSocketLimits {
+  maxPayloadSize?: number
+  maxFragments?: number
+}
+
+export interface ProxyDispatcherOptions {
+  connections?: number
+  tls?: { verifyTls?: boolean; verifyProxyTls?: boolean }
+  maxHeaderSize?: number
+  keepAliveTimeout?: number
+  allowH2?: boolean
+  webSocket?: WebSocketLimits
+}
+
+interface DispatcherWithWebSocketOptions {
+  webSocketOptions?: { maxPayloadSize?: number; maxFragments?: number }
+}
+
+/** Validate and clone optional WebSocket bounds; rejects invalid or non-positive limits. */
+export function normalizeWebSocketLimits(limits?: WebSocketLimits): WebSocketLimits | undefined {
+  if (limits === undefined) return undefined
+  if (!limits || typeof limits !== 'object' || Array.isArray(limits)) {
+    throw new Error('WebSocket limits must be an object')
+  }
+  const normalized: WebSocketLimits = {}
+  if (limits.maxPayloadSize !== undefined) {
+    if (!Number.isSafeInteger(limits.maxPayloadSize) || limits.maxPayloadSize <= 0) {
+      throw new Error('Invalid WebSocket maxPayloadSize')
+    }
+    normalized.maxPayloadSize = limits.maxPayloadSize
+  }
+  if (limits.maxFragments !== undefined) {
+    if (!Number.isSafeInteger(limits.maxFragments) || limits.maxFragments <= 0) {
+      throw new Error('Invalid WebSocket maxFragments')
+    }
+    normalized.maxFragments = limits.maxFragments
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined
+}
+
 const connectFailures = new WeakSet<Error>()
 const CONNECT_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'])
 interface PendingConnection { sockets: Set<Socket>; cancelled?: Error }
@@ -245,7 +285,20 @@ class ManagedProxyDispatcher extends Dispatcher {
     private readonly connectTimeoutMs: number,
     private readonly requestTimeoutMs: number,
     private readonly pending: AsyncLocalStorage<PendingConnection>,
+    private readonly webSocketLimits?: WebSocketLimits,
   ) { super() }
+  get webSocketOptions(): { maxPayloadSize: number; maxFragments: number } | undefined {
+    const innerOptions = (this.inner as unknown as DispatcherWithWebSocketOptions).webSocketOptions
+    if (!this.webSocketLimits) {
+      return innerOptions && typeof innerOptions.maxPayloadSize === 'number' && typeof innerOptions.maxFragments === 'number'
+        ? { maxPayloadSize: innerOptions.maxPayloadSize, maxFragments: innerOptions.maxFragments }
+        : undefined
+    }
+    return {
+      maxPayloadSize: this.webSocketLimits.maxPayloadSize ?? innerOptions?.maxPayloadSize ?? 134_217_728,
+      maxFragments: this.webSocketLimits.maxFragments ?? innerOptions?.maxFragments ?? 131_072,
+    }
+  }
   override dispatch(options: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler): boolean {
     const owner: PendingConnection = { sockets: new Set() }
     let completed = false
@@ -334,13 +387,15 @@ class ManagedProxyDispatcher extends Dispatcher {
 export function createProxyDispatcher(
   route: NetworkRoute,
   timeoutMs: number,
-  connections = 1,
-  tls: { verifyTls?: boolean; verifyProxyTls?: boolean } = {},
-  maxHeaderSize?: number,
-  keepAliveTimeout = DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS,
-  allowH2 = false,
+  options: ProxyDispatcherOptions = {},
 ): Dispatcher {
   if ((route.kind !== 'http' && route.kind !== 'socks5') || !route.proxyUrl) throw new Error('系统代理类型不受支持')
+  const connections = options.connections ?? 1
+  const tls = options.tls ?? {}
+  const maxHeaderSize = options.maxHeaderSize
+  const keepAliveTimeout = options.keepAliveTimeout ?? DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS
+  const allowH2 = options.allowH2 === true
+  const webSocket = normalizeWebSocketLimits(options.webSocket)
   const proxy = new URL(route.proxyUrl)
   if (!(route.kind === 'http' ? ['http:', 'https:'] : ['socks5:']).includes(proxy.protocol)
     || !proxy.hostname || !['', '/'].includes(proxy.pathname) || proxy.search || proxy.hash) throw new Error('系统代理地址无效')
@@ -397,6 +452,7 @@ export function createProxyDispatcher(
     })
     inner = new Agent({
       ...sharedPoolSettings,
+      ...(webSocket ? { webSocket } : {}),
       connect: (opts, callback) => {
         const owner = pending.getStore()
         if (owner?.cancelled) { queueMicrotask(() => callback(owner.cancelled!, null)); return }
@@ -448,5 +504,5 @@ export function createProxyDispatcher(
       }),
     })
   }
-  return new ManagedProxyDispatcher(inner, sockets, connectTimeoutMs, timeoutMs, pending)
+  return new ManagedProxyDispatcher(inner, sockets, connectTimeoutMs, timeoutMs, pending, webSocket)
 }

@@ -38,6 +38,8 @@ import type { FeatureApi } from './featureApi'
 import type { FeatureCallContext, FeatureEvent } from '../electron/featureContracts'
 import type { DouyinMessageSender } from './douyin/messageSender'
 import { douyinMessageRoom, douyinMessageText } from '../src/core/douyinMessage'
+import type { HuyaMessageSender } from './huya/messageSender'
+import { huyaMessageRoom, huyaMessageText } from '../src/core/huyaMessage'
 import type { BilibiliMessageSender } from './bilibili/messageSender'
 import { bilibiliEmoteUnique, bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../src/core/bilibiliMessage'
 import { HardwareAccelerationError, type HardwareAccelerationService } from '../electron/startupGuard'
@@ -70,6 +72,7 @@ export type DesktopServiceDeps = {
   douyuTasks?: DouyuTaskManager
   douyuRenewal?: DouyuRenewalService
   douyinMessages?: Pick<DouyinMessageSender, 'state' | 'send'>
+  huyaMessages?: Pick<HuyaMessageSender, 'state' | 'send'>
   bilibiliMessages?: Pick<BilibiliMessageSender, 'state' | 'send'>
   features?: FeatureApi
 }
@@ -268,6 +271,32 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (!context?.isCurrent?.()) return fail('room-changed', '请先在当前窗口连接目标抖音房间')
             if (!deps.douyinMessages) return fail('not-available', '抖音发送服务不可用')
             return { ok:true, value:await deps.douyinMessages.send({ room:args.room, text:douyinMessageText(args.text)!, expectedUid:args.expectedUid }, undefined, context.isCurrent) }
+          }
+          case 'getHuyaSendState': {
+            if (args !== undefined && (!args || typeof args !== 'object' || Array.isArray(args)
+              || Object.keys(args).length !== 1 || (args as { refresh?: unknown }).refresh !== true)) {
+              return fail('invalid-arguments', '虎牙账号刷新参数无效')
+            }
+            if (!deps.huyaMessages) return fail('not-available', '虎牙发送服务不可用')
+            return { ok: true, value: await deps.huyaMessages.state(undefined, args !== undefined) }
+          }
+          case 'sendHuyaMessage': {
+            const text = fields(args, ['room', 'text', 'expectedUid']) ? huyaMessageText(args.text) : null
+            if (!fields(args, ['room', 'text', 'expectedUid']) || !huyaMessageRoom(args.room) || !text
+              || typeof args.expectedUid !== 'string' || !/^[1-9]\d{0,19}$/.test(args.expectedUid)
+              || BigInt(args.expectedUid) > 0x7fff_ffff_ffff_ffffn) {
+              return fail('invalid-arguments', '虎牙发送参数无效')
+            }
+            if (!context?.isCurrent?.()) return fail('room-changed', '请先在当前窗口连接目标虎牙房间')
+            if (!deps.huyaMessages) return fail('not-available', '虎牙发送服务不可用')
+            return {
+              ok: true,
+              value: await deps.huyaMessages.send(
+                { room: args.room, text, expectedUid: args.expectedUid },
+                context.signal,
+                context.isCurrent,
+              ),
+            }
           }
           case 'getPlatformSendState': {
             if (!fields(args, ['room'], ['refresh']) || typeof args.room !== 'string'

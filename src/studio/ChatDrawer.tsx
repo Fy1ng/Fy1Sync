@@ -27,6 +27,7 @@ import { deliveryText } from './useStudioComposer'
 import { remember } from '../app/remembered'
 import { useChatFollow } from './useChatFollow'
 import { DouyinComposer } from './DouyinComposer'
+import { HuyaComposer } from './HuyaComposer'
 import { PlatformComposer } from './PlatformComposer'
 import { usePlatformComposer } from './platformComposerContext'
 import { bilibiliReplyTargetFor, canRepeatBilibiliMessage, isBilibiliSendRoom } from './platformChatSupport'
@@ -218,6 +219,8 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
 
       {danmaku.room?.startsWith('douyin:') && <DouyinComposer key={danmaku.room} room={danmaku.room} connected={danmaku.connected}
         onLogin={() => onOpenSettings('accounts', 'douyin')} />}
+      {danmaku.room?.startsWith('huya:') && <HuyaComposer key={danmaku.room} room={danmaku.room} connected={danmaku.connected}
+        onLogin={() => onOpenSettings('accounts', 'huya')} />}
       {isBilibiliSendRoom(danmaku.room) && <PlatformComposer onLogin={() => onOpenSettings('accounts', 'bilibili')} />}
       {writes && !readOnly && <form className="say" onSubmit={(event) => { event.preventDefault(); if (!composing.current) void composer.sendDraft() }}>
         <textarea ref={box} rows={1} value={composer.draft} disabled={!composer.canEdit} aria-label="弹幕内容"
