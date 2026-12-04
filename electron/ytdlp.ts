@@ -1,6 +1,8 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { cleanProxyEnvironment, networkContext, routeCandidates, type NetworkContext, type NetworkRoute } from '../server/networkPolicy'
-import { mediaTlsPolicy, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
+import { credentialedHttpsProxy, mediaTlsPolicy, proxyUrlHasCredentials, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import { StreamFailureError, classifyFfmpegStderr, classifyNetworkFailure } from '../server/networkFailure'
 import { diagnosticDetails } from '../server/errorDetails'
 import { spawn, type ChildProcess } from 'node:child_process'
@@ -11,23 +13,56 @@ import { parseYouTubeUrl, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparat
 import { prepareScriptOnlyPotPlugin, type PrivatePotPlugin } from './potPlugin'
 import { DIAGNOSTIC_CODES, type DiagnosticCode, type DiagnosticEvent, type DiagnosticFormatSummary } from './diagnosticContracts'
 import { isProxyConnectFailure, markProxyConnectFailure } from '../server/proxyDispatcher'
+import { ensurePrivateDirectory, writePrivateFileAtomic } from './privateStorage'
 
 // Keep the fields consumed by the selectors, without huge fragment/subtitle histories.
 // yt-dlp's dictionary projection runs before the data reaches the bounded parent pipe.
 export const YOUTUBE_METADATA_TEMPLATE = '{"metadata":%(.{id,is_live,live_status})j,"formats":%(formats.:.{format_id,url,protocol,height,fps,tbr,vcodec,acodec,ext,source_preference,language_preference})j}'
 const MAX_METADATA_BYTES = 16 * 1_048_576
+const CONFIG_CLEANUP_RETRY_MS = [25, 50, 100] as const
+const TRANSIENT_RM_CODES = new Set(['EBUSY', 'EPERM', 'EACCES'])
+
+export async function cleanupStaleYtDlpConfigs(configDir: string): Promise<void> {
+  const entries = await readdir(configDir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
+  await Promise.all(entries.filter(entry => entry.isFile() && entry.name.startsWith('fy1sync-ytdlp-') && entry.name.endsWith('.conf'))
+    .map(entry => rm(path.join(configDir, entry.name), { force: true })))
+}
+
+async function removeConfigFileBestEffort(configPath: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rm(configPath, { force: true })
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      const delay = CONFIG_CLEANUP_RETRY_MS[attempt]
+      if (delay !== undefined && code !== undefined && TRANSIENT_RM_CODES.has(code)) {
+        await new Promise<void>(resolve => setTimeout(resolve, delay))
+        continue
+      }
+      return
+    }
+  }
+}
 
 /** yt-dlp uses socks5h to keep destination DNS at the proxy. */
 export function ytDlpProxyUrl(route: NetworkRoute): string {
   if (route.kind === 'direct') return ''
   if (route.kind === 'unsupported') throw new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '系统代理类型不受支持，请改用 HTTP 或 SOCKS5 代理' })
   try {
-    const url = new URL(route.proxyUrl ?? '')
+    const raw = route.proxyUrl ?? ''
+    if (/[\s\x00-\x1f\x7f]/.test(raw)) throw new Error()
+    const url = new URL(raw)
     if (route.kind === 'socks5') {
       if (url.protocol !== 'socks5:' && url.protocol !== 'socks5h:') throw new Error()
       url.protocol = 'socks5h:'
     } else if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error()
-    return route.kind === 'socks5' ? url.href : route.proxyUrl!
+    if (/[\s\p{Cc}\u2028\u2029]/u.test(url.href)) throw new Error()
+    // Normalize any raw C1 control characters (e.g. \u0085) via url.href so .conf never contains raw control bytes.
+    return route.kind === 'socks5' || /[\p{Cc}\u2028\u2029]/u.test(raw) ? url.href : raw
   } catch { throw new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '系统代理地址无效，请检查代理设置' }) }
 }
 
@@ -261,6 +296,7 @@ export class YtDlpRunner {
   private readonly pending = new Set<Promise<unknown>>()
   private readonly terminations = new WeakMap<ChildProcess, Promise<void>>()
   private readonly disposeController = new AbortController()
+  private fallbackConfigDir?: Promise<string>
   private extractionSequence = 0
   private disposed = false
   constructor(private readonly options: {
@@ -274,6 +310,10 @@ export class YtDlpRunner {
     timeoutMs?: number
     killTree?: (child: ChildProcess) => Promise<void>
     diagnostic?: (event: YtDlpDiagnostic) => void
+    privateStorage?: {
+      ensureDirectory?: typeof ensurePrivateDirectory
+      writeFileAtomic?: typeof writePrivateFileAtomic
+    }
   }) {}
 
   async resolve(url: string, adaptive = true, network?: NetworkContext, diagnostic?: (event: YtDlpDiagnostic) => void): Promise<unknown> {
@@ -533,10 +573,36 @@ export class YtDlpRunner {
     } finally { await plugin?.dispose().catch(() => {}) }
   }
 
-  private runChild(executable: string, args: string[], stage: ChildStage, proxyUrl: string, context: DiagnosticContext): Promise<unknown> {
+  private async ensureConfigDirectory(): Promise<string> {
+    const ensureDirectory = this.options.privateStorage?.ensureDirectory ?? ensurePrivateDirectory
+    const configured = this.options.toolContext?.ytdlpConfigDir
+    if (configured === null) {
+      throw Object.assign(new Error('无法创建私有取流配置文件'), { code: 'spawn-failed' })
+    }
+    if (configured !== undefined) {
+      await ensureDirectory(configured)
+      return configured
+    }
+    if (!this.fallbackConfigDir) {
+      const candidate = path.join(tmpdir(), `fy1sync-ytdlp-${randomUUID()}`)
+      const pending = ensureDirectory(candidate).then(() => candidate).catch(async error => {
+        if (this.fallbackConfigDir === pending) this.fallbackConfigDir = undefined
+        await rm(candidate, { recursive: true, force: true }).catch(() => {})
+        throw error
+      })
+      this.fallbackConfigDir = pending
+      return await pending
+    }
+    const directory = await this.fallbackConfigDir
+    await ensureDirectory(directory)
+    return directory
+  }
+
+  private async runChild(executable: string, args: string[], stage: ChildStage, proxyUrl: string, context: DiagnosticContext): Promise<unknown> {
     if (context.media) {
       const media = context.media
       const tls = mediaTlsPolicy(media, context.sourceUrl ?? '', Boolean(context.credentialed))
+      if (credentialedHttpsProxy(proxyUrl)) tls.verifyProxyTls = true
       const filtered: string[] = []
       for (let index = 0; index < args.length; index++) {
         if (['--socket-timeout', '--retries', '--extractor-retries'].includes(args[index]!)) { index++; continue }
@@ -556,7 +622,7 @@ export class YtDlpRunner {
     const event = (value: Omit<YtDlpDiagnostic, 'stage' | 'client' | 'extractionId'>) => context.emit({ ...value, stage, client, providerConfigured })
     if (this.disposed || context.signal?.aborted) {
       event({ status: 'cancelled', code: 'cancelled', stopReason: 'cancelled', stopped: true })
-      return Promise.reject(Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' }))
+      throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
     }
     event({ status: 'started', providerOutcome: providerConfigured ? 'unconfirmed' : 'not-requested' })
     // Only this child (and its JS runtime) inherits Electron's Node mode.
@@ -569,11 +635,59 @@ export class YtDlpRunner {
     const runtime = this.options.networkRuntimePath
     if (!path.isAbsolute(runtime) || /["\r\n\0]/.test(runtime)) {
       event({ status: 'failed', code: 'runtime-unavailable' })
-      return Promise.reject(Object.assign(new Error('取流网络运行时不可用'), { code: 'runtime-unavailable' }))
+      throw Object.assign(new Error('取流网络运行时不可用'), { code: 'runtime-unavailable' })
     }
     // Strip inherited host NODE_OPTIONS (e.g. --trace-warnings / --inspect) so EJS never
     // receives unexpected stderr noise. Forward slashes keep Windows paths intact with spaces.
     env.NODE_OPTIONS = `--require="${runtime.replace(/\\/g, '/')}"`
+    if (!proxyUrlHasCredentials(proxyUrl)) {
+      return this.spawnChild(executable, ['--proxy', proxyUrl, ...args], stage, proxyUrl, context, env, event, providerConfigured)
+    }
+    let configPath: string | undefined
+    let spawned = false
+    try {
+      const configDir = await this.ensureConfigDirectory()
+      if (this.disposed || context.signal?.aborted) {
+        event({ status: 'cancelled', code: 'cancelled', stopReason: 'cancelled', stopped: true })
+        throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
+      }
+      const writeAtomic = this.options.privateStorage?.writeFileAtomic ?? writePrivateFileAtomic
+      const candidate = path.join(configDir, `fy1sync-ytdlp-${randomUUID()}.conf`)
+      // Keep credentialed proxy URLs in a private config file so process argv never exposes secrets.
+      const quoted = `'${proxyUrl.replaceAll("'", `'"'"'`)}'`
+      await writeAtomic(candidate, `--proxy ${quoted}\n`)
+      configPath = candidate
+      if (this.disposed || context.signal?.aborted) {
+        event({ status: 'cancelled', code: 'cancelled', stopReason: 'cancelled', stopped: true })
+        throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
+      }
+      spawned = true
+      return await this.spawnChild(executable, ['--config-locations', configPath, ...args], stage, proxyUrl, context, env, event, providerConfigured)
+    } catch (error) {
+      if (!spawned && !(error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'cancelled')) {
+        if (this.disposed || context.signal?.aborted) {
+          event({ status: 'cancelled', code: 'cancelled', stopReason: 'cancelled', stopped: true })
+          throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
+        }
+        event({ status: 'failed', code: 'spawn-failed' })
+        throw Object.assign(new Error('无法创建私有取流配置文件'), { code: 'spawn-failed', detail: diagnosticDetails(error) })
+      }
+      throw error
+    } finally {
+      if (configPath) await removeConfigFileBestEffort(configPath)
+    }
+  }
+
+  private spawnChild(
+    executable: string,
+    childArgs: string[],
+    stage: ChildStage,
+    proxyUrl: string,
+    context: DiagnosticContext,
+    env: NodeJS.ProcessEnv,
+    event: (value: Omit<YtDlpDiagnostic, 'stage' | 'client' | 'extractionId'>) => void,
+    providerConfigured: boolean,
+  ): Promise<unknown> {
     return new Promise((resolve, reject) => {
       let stdout = ''
       let stdoutBytes = 0
@@ -584,7 +698,7 @@ export class YtDlpRunner {
       let exitGraceTimer: ReturnType<typeof setTimeout> | undefined
       let child: ChildProcess
       try {
-        child = (this.options.spawn ?? spawn)(executable, ['--proxy', proxyUrl, ...args], {
+        child = (this.options.spawn ?? spawn)(executable, childArgs, {
           env, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'],
         })
       } catch (error) {
@@ -756,6 +870,12 @@ export class YtDlpRunner {
     for (const stopChild of [...this.activeStops.values()]) stopChild()
     await Promise.allSettled([...this.children].map((child) => this.terminate(child)))
     await Promise.allSettled([...this.pending])
+    const fallbackDir = this.fallbackConfigDir
+    this.fallbackConfigDir = undefined
+    if (fallbackDir) {
+      const directory = await fallbackDir.catch(() => undefined)
+      if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {})
+    }
   }
 }
 

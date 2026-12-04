@@ -1,6 +1,6 @@
 import { StreamFailureError } from './networkFailure'
 import type { PlatformKind } from './platforms/types'
-import { DEFAULT_MEDIA_NETWORK, type MediaNetworkOptions } from './mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, validMediaProxyUrl, type MediaNetworkOptions } from './mediaNetworkOptions'
 import { SCHEDULE_RELAY_HOST, SYNC_RELAY_HOST } from './config'
 
 export type DomesticRouting = 'direct' | 'system'
@@ -13,6 +13,12 @@ export interface NetworkRoute {
 export interface NetworkContext { route(url: string): Promise<NetworkRoute>; media?: Readonly<MediaNetworkOptions>; signal?: AbortSignal }
 export interface ProxySummary { type: 'direct' | 'HTTP' | 'SOCKS' | 'PAC'; fallbackReason?: string }
 export const directNetwork: NetworkContext = { route: async () => ({ kind: 'direct' }) }
+const STRICT_FAIL_CLOSED_MEDIA: Readonly<MediaNetworkOptions> = Object.freeze({
+  ...DEFAULT_MEDIA_NETWORK,
+  allowPrivate: false,
+  verifyTls: true,
+  verifyProxyTls: true,
+})
 const DOMESTIC = /(^|\.)(douyu\.com|douyucdn[23]?\.cn|dyscdn\.com|edgesrv\.com|douyuscdn\.com|bytefcdnrd\.com|bilibili\.com|bilivideo\.com|hdslb\.com|huya\.com|msstatic\.com|douyin\.com|amemv\.com|douyincdn\.com)$/i
 export function scheduleRelayTarget(raw: string): boolean {
   try { return new URL(raw).hostname.toLowerCase() === SCHEDULE_RELAY_HOST }
@@ -25,6 +31,15 @@ export function syncRelayTarget(raw: string): boolean {
 export function domesticTarget(raw: string): boolean {
   try { const { hostname } = new URL(raw); return DOMESTIC.test(hostname) }
   catch { return false }
+}
+
+export function parseCustomProxyRoute(raw: string): NetworkRoute {
+  if (!validMediaProxyUrl(raw)) {
+    throw new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '取流代理地址无效，请检查网络设置' })
+  }
+  const proxy = new URL(raw)
+  if (proxy.protocol === 'socks5:' && !proxy.port) proxy.port = '1080'
+  return { kind: proxy.protocol === 'socks5:' ? 'socks5' : 'http', proxyUrl: proxy.href }
 }
 
 /** Preserve Chromium's ordered alternatives. Never invent a DIRECT fallback. */
@@ -93,7 +108,14 @@ export class NetworkPolicy {
   }
   /** Freeze the preference and decisions per concrete URL across resolve/pull/reconnect. */
   context(platform?: PlatformKind | null): NetworkContext {
-    const domesticMode = this.mode()
+    let domesticMode: DomesticRouting
+    try { domesticMode = this.mode() }
+    catch (error) {
+      const failure = error instanceof StreamFailureError
+        ? error
+        : new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '网络配置文件安全校验失败，已阻止网络连接' })
+      return { route: async () => { throw failure } }
+    }
     const memo = new Map<string, Promise<NetworkRoute>>()
     const domesticPlatform = platform === 'douyu' || platform === 'bilibili' || platform === 'huya' || platform === 'douyin'
     return { route: (url) => {
@@ -116,20 +138,26 @@ export class NetworkPolicy {
 
   /** Playback opts in explicitly; login, account operations and updates use context(). */
   mediaContext(platform?: PlatformKind | null): NetworkContext {
-    const media = Object.freeze({ ...this.mediaOptions() })
+    let media: Readonly<MediaNetworkOptions>
+    try { media = Object.freeze({ ...this.mediaOptions() }) }
+    catch (error) {
+      const failure = error instanceof StreamFailureError
+        ? error
+        : new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '网络配置文件安全校验失败，已阻止网络连接' })
+      return { media: STRICT_FAIL_CLOSED_MEDIA, route: async () => { throw failure } }
+    }
     const platformNetwork = this.context(platform)
     const memo = new Map<string, Promise<NetworkRoute>>()
+    const platformProxy = platform === 'youtube' ? media.youtubeProxyUrl : platform === 'twitch' ? media.twitchProxyUrl : undefined
     return { media, route: (url) => {
       let route = memo.get(url)
       if (!route) {
         route = (async (): Promise<NetworkRoute> => {
           let selected: NetworkRoute
           if (media.routing === 'direct') selected = { kind: 'direct' }
-          else if (media.routing === 'custom') {
-            const proxy = new URL(media.proxyUrl)
-            if (proxy.protocol === 'socks5:' && !proxy.port) proxy.port = '1080'
-            selected = { kind: proxy.protocol === 'socks5:' ? 'socks5' : 'http', proxyUrl: proxy.href }
-          } else {
+          else if (media.routing === 'custom') selected = parseCustomProxyRoute(media.proxyUrl)
+          else if (media.routing === 'platform' && platformProxy) selected = parseCustomProxyRoute(platformProxy)
+          else {
             try { selected = await (media.routing === 'system' ? this.system(url) : platformNetwork.route(url)) }
             catch (error) { if (media.fallbackDirect) return { kind: 'direct' }; throw error }
           }

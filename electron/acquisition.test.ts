@@ -322,6 +322,33 @@ describe('main acquisition boundary', () => {
     expect(h.runYtDlp).toHaveBeenCalledTimes(4)
   })
 
+  it('invalidates the YouTube quality-switch cache when youtubeProxyUrl changes and reuses it while unchanged', async () => {
+    let youtubeProxyUrl = 'http://127.0.0.1:7891'
+    const h = harness({
+      network: () => ({
+        route: async () => ({ kind: 'http', proxyUrl: `${youtubeProxyUrl}/` }),
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', youtubeProxyUrl },
+      }),
+    })
+    try {
+      await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official')
+      expect(h.runYtDlp).toHaveBeenCalledTimes(1)
+
+      // Unchanged platform + youtubeProxyUrl reuses cached format table on switchQuality.
+      const sameProxySwitch = await h.acquisition.switchQuality('official', '300')
+      expect(sameProxySwitch).toMatchObject({ ok: true, stream: { quality: '300' } })
+      expect(h.runYtDlp).toHaveBeenCalledTimes(1)
+
+      // Changing youtubeProxyUrl invalidates the cache and forces a fresh yt-dlp extraction.
+      youtubeProxyUrl = 'http://127.0.0.1:7892'
+      const changedProxySwitch = await h.acquisition.switchQuality('official', '301')
+      expect(changedProxySwitch).toMatchObject({ ok: true, stream: { quality: '301' } })
+      expect(h.runYtDlp).toHaveBeenCalledTimes(2)
+    } finally {
+      h.acquisition.dispose()
+    }
+  })
+
   it('uses adaptive=false on non-adaptive YouTube HLS reconnects while preserving adaptive options and reconnect diagnostics', async () => {
     const operations: Array<string | undefined> = []
     const diagnostics = {

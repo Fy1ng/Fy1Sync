@@ -1,9 +1,12 @@
 import { createServer, type RequestListener } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import { createServer as createTlsServer } from 'node:tls'
 import { connect, type Socket } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { resolveConfig } from './config'
-import { safeFetch } from './safeFetch'
+import { mediaRequestPolicy, resolveConfig } from './config'
+import { DEFAULT_MEDIA_NETWORK } from './mediaNetworkOptions'
+import { TEST_TLS_CERT, TEST_TLS_KEY } from './networkTls.testFixture'
+import { PinnedDispatcherPool, safeFetch } from './safeFetch'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -167,5 +170,49 @@ describe('safeFetch actual DNS-bound connections', () => {
     if (!address || typeof address === 'string') throw new Error('Fixture listener has no address')
     await expect(safeFetch(`https://fixture.invalid:${address.port}/`, config, { resolve: async () => ['127.0.0.1'] })).rejects.toBeDefined()
     expect(names).toEqual(['fixture.invalid'])
+  })
+
+  it.each(['unpooled', 'pooled'] as const)('forces verifyProxyTls for credentialed HTTPS proxies even under relaxed sourceRules without falling back to direct (%s)', async mode => {
+    const directHits: string[] = []
+    const directTarget = await listen('127.0.0.1', (request, response) => {
+      directHits.push(request.url ?? '')
+      response.end('direct-bypass')
+    })
+    const proxy = createHttpsServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT })
+    const proxyPeers = new Set<Socket>()
+    proxy.on('connection', peer => { proxyPeers.add(peer); peer.on('close', () => proxyPeers.delete(peer)) })
+    proxy.on('tlsClientError', () => {})
+    proxy.on('connect', (_request, socket) => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      socket.end()
+    })
+    await new Promise<void>((resolve, reject) => { proxy.once('error', reject); proxy.listen(0, '127.0.0.1', resolve) })
+    cleanups.push(async () => {
+      for (const peer of proxyPeers) peer.destroy()
+      await new Promise<void>(resolve => proxy.close(() => resolve()))
+    })
+    const proxyPort = (proxy.address() as { port: number }).port
+    const targetUrl = `http://fixture.invalid:${directTarget.port}/live.ts`
+    const pool = mode === 'pooled' ? new PinnedDispatcherPool() : undefined
+    if (pool) cleanups.push(() => pool.dispose())
+    await expect(safeFetch(targetUrl, mediaRequestPolicy(config), {
+      resolve: async () => ['127.0.0.1'],
+      dispatcherPool: pool,
+      signal: AbortSignal.timeout(3_000),
+      network: {
+        route: async () => ({
+          kind: 'http',
+          proxyUrl: `https://alice:secret@127.0.0.1:${proxyPort}`,
+          alternatives: [{ kind: 'direct' }],
+        }),
+        media: {
+          ...DEFAULT_MEDIA_NETWORK,
+          verifyTls: false,
+          verifyProxyTls: false,
+          sourceRules: [{ origin: `http://fixture.invalid:${directTarget.port}`, headers: {}, verifyTls: false, verifyProxyTls: false }],
+        },
+      },
+    })).rejects.toThrow()
+    expect(directHits).toEqual([])
   })
 })

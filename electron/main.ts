@@ -42,7 +42,7 @@ import { BrowserImportFixtures } from './browserImportFixtures'
 import { safeFetch } from '../server/safeFetch'
 import type { EmbeddedLoginPlatform } from './embeddedLoginContracts'
 import { Acquisition } from './acquisition'
-import { YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
+import { cleanupStaleYtDlpConfigs, YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
 import { AcquisitionDiagnostics } from './acquisitionDiagnostics'
 import { locateTool, type ToolSettings } from './toolLocator'
 import { DecoderPreferences } from './decoderPreferences'
@@ -51,7 +51,7 @@ import { createOfficialToolTransport, ManagedYtdlp } from './toolUpdater'
 import { ytdlpReleaseAsset } from './toolPlatform'
 import { DesktopTools } from './toolsService'
 import toolsLock from '../packaging/tools-lock.json'
-import { migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
+import { containedPath, ensurePrivateDirectory, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 import { createHash } from 'node:crypto'
 import { DouyuAccountError, DouyuAccountManager, type AccountStorage as DouyuAccountStorage } from './douyuAccounts'
 import { DouyuTaskManager } from './douyuTasks'
@@ -339,13 +339,14 @@ async function start(): Promise<void> {
   const config = resolveConfig(process.env, resolve(__dirname, '../..'))
   // All routes retain domain, protocol and port validation.
   const proxy = { ...config.proxy, allowNonStandardPorts: false }
-  const preferences = new NetworkPreferences(app.getPath('userData'))
+  const userDataDir = app.getPath('userData')
+  const preferences = await NetworkPreferences.open(userDataDir)
+  if (preferences.storageError) crashLogger.error('network-preferences-untrusted', preferences.storageError)
   const network = new NetworkPolicy(url => session.defaultSession.resolveProxy(url), preferences.domesticRouting, Date.now, 15_000, systemProxyMode, preferences.mediaOptions)
   preferences.attach(network)
   installNetworkPolicy(network)
   const media = new MediaRegistry({ config: proxy })
   const gateway = new MediaGateway(proxy)
-  const userDataDir = app.getPath('userData')
   const bundledLogoDir = app.isPackaged ? join(process.resourcesPath, 'team-logos') : undefined
   let danmakuFeatures: DanmakuFeatures
   let activityPreferences: ActivityPreferencesStore
@@ -723,11 +724,22 @@ async function start(): Promise<void> {
   let providerCacheHome: string | undefined
   try { providerCacheHome = privateDirectory(userDataDir, join(userDataDir, 'provider-cache')) }
   catch (error) { crashLogger.warn('provider-cache-dir-unavailable', error) }
+  let ytdlpConfigDir: string | null = null
+  try {
+    const candidate = containedPath(userDataDir, join(userDataDir, 'ytdlp-config'))
+    await ensurePrivateDirectory(candidate)
+    await cleanupStaleYtDlpConfigs(candidate)
+    ytdlpConfigDir = candidate
+  } catch (error) {
+    ytdlpConfigDir = null
+    crashLogger.warn('ytdlp-config-dir-unavailable', error)
+  }
   const toolContext = {
     ...(app.isPackaged ? { bundledDir: join(process.resourcesPath, 'tools') }
       : { providerDir: resolve(__dirname, '../../.packaging/tools/provider') }),
     managedYtdlp: () => managedYtdlp.activePath(),
     providerCacheHome,
+    ytdlpConfigDir,
   }
   const tools = new DesktopTools(toolSettings, toolContext, managedYtdlp, process.env, !app.isPackaged)
   const diagnostics = new AcquisitionDiagnostics({

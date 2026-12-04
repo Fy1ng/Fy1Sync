@@ -66,24 +66,136 @@ if (process.env.ELECTRON_RUN_AS_NODE === '1' && entry === 'generate_once.js') {
 }
 `
 
+export function protectProxyArguments(bytes: Buffer): Buffer {
+  const source = bytes.toString('utf8').replaceAll('\r\n', '\n')
+  const forwarding = ["        if proxy := request.request_proxy:", "            command_args.extend(['-p', proxy])"].join('\n')
+  const spawn = 'command_args, env=self._jsrt_envs(), timeout=self._GETPOT_TIMEOUT,'
+  if (source.split(forwarding).length !== 2 || source.split(spawn).length !== 2) invalid()
+  const patched = source.replace(forwarding, [
+    '        process_env = self._jsrt_envs()',
+    '        if proxy := request.request_proxy:',
+    "            authority = proxy.split('://', 1)[-1].split('/', 1)[0].split('?', 1)[0].split('#', 1)[0]",
+    "            if '@' in authority:",
+    "                for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):",
+    '                    process_env[key] = proxy',
+    '            else:',
+    "                command_args.extend(['-p', proxy])",
+  ].join('\n')).replace(spawn, 'command_args, env=process_env, timeout=self._GETPOT_TIMEOUT,')
+  return Buffer.from(patched, 'utf8')
+}
+
+interface ParsedSafePythonCall {
+  openParen: number
+  closeParen: number
+  envArgEnd: number
+  kwargs: Map<string, string>
+}
+
+function parseSafePythonSpawnCall(source: string, openParen: number): ParsedSafePythonCall {
+  if (source[openParen] !== '(') invalid()
+  const rawArgs: Array<{ text: string; end: number }> = []
+  const expectedClosers: string[] = []
+  let start = openParen + 1
+  let closeParen = -1
+  for (let index = openParen + 1; index < source.length; index += 1) {
+    const ch = source[index]!
+    // Reject string literals, escapes, comments, and statement separators inside the spawn call so
+    // delimiter balancing and keyword-value checks can never be spoofed.
+    if (ch === "'" || ch === '"' || ch === '\\' || ch === '#' || ch === ';') invalid()
+    if (ch === '(') { expectedClosers.push(')'); continue }
+    if (ch === '[') { expectedClosers.push(']'); continue }
+    if (ch === '{') { expectedClosers.push('}'); continue }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      if (expectedClosers.length === 0) {
+        if (ch !== ')') invalid()
+        rawArgs.push({ text: source.slice(start, index), end: index })
+        closeParen = index
+        break
+      }
+      if (expectedClosers.pop() !== ch) invalid()
+      continue
+    }
+    if (ch === ',' && expectedClosers.length === 0) {
+      rawArgs.push({ text: source.slice(start, index), end: index })
+      start = index + 1
+    }
+  }
+  if (closeParen < 0 || expectedClosers.length !== 0 || rawArgs.length < 2) invalid()
+
+  const first = rawArgs[0]!.text.trim()
+  if (first !== 'command_args') invalid()
+
+  const kwargs = new Map<string, string>()
+  let envArgEnd = -1
+  for (let index = 1; index < rawArgs.length; index += 1) {
+    const entry = rawArgs[index]!
+    const trimmed = entry.text.trim()
+    if (!trimmed) {
+      // Allow a single trailing comma before ')'.
+      if (index === rawArgs.length - 1) continue
+      invalid()
+    }
+    // Reject *args / **kwargs unpacking and positional arguments after command_args.
+    if (trimmed.startsWith('*')) invalid()
+    const kv = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]+)$/.exec(trimmed)
+    if (!kv) invalid()
+    const key = kv[1]!
+    const value = kv[2]!.trim()
+    if (!value || kwargs.has(key)) invalid()
+    kwargs.set(key, value)
+    if (index === 1) {
+      if (key !== 'env' || (value !== 'self._jsrt_envs()' && value !== 'process_env')) invalid()
+      envArgEnd = entry.end
+    }
+  }
+  if (envArgEnd < 0) invalid()
+  return { openParen, closeParen, envArgEnd, kwargs }
+}
+
 export function hardenPotScriptSource(source: Buffer, guardPath: string): Buffer {
-  const text = source.toString('utf8')
+  const text = source.toString('utf8').replaceAll('\r\n', '\n')
   const normalizedGuard = guardPath.replace(/\\/g, '/')
-  let patched = text
-  if (patched.includes('def _jsrt_envs(self)') && !patched.includes(GUARD_NAME) && !/["\r\n\0]/.test(normalizedGuard)) {
-    const pythonGuardArg = JSON.stringify(`--require="${normalizedGuard}"`)
-    patched = patched.replace(
-      /(def _jsrt_envs\(self[^\n]*\n)([ \t]+)return os\.environ\.copy\(\)/,
-      `$1$2env = os.environ.copy()\n$2env['NODE_OPTIONS'] = (env.get('NODE_OPTIONS', '') + ' ' + ${pythonGuardArg}).strip()\n$2return env`,
-    )
+  if (!normalizedGuard || /["\r\n\0]/.test(normalizedGuard) || text.includes(GUARD_NAME)) invalid()
+
+  const envAnchor = /^(([ \t]*)def _jsrt_envs\(self\)[ \t]*(?:->[ \t]*dict)?[ \t]*:[ \t]*(?:#[^\n]*)?\n)([ \t]+)return os\.environ\.copy\(\)[ \t]*(?:#[^\n]*)?(?=\n|$)/gm
+  const envMatches = [...text.matchAll(envAnchor)]
+  if (envMatches.length !== 1) invalid()
+  const envMatch = envMatches[0]!
+  const defIndent = envMatch[2]!
+  const bodyIndent = envMatch[3]!
+  if (bodyIndent.length <= defIndent.length || !bodyIndent.startsWith(defIndent)) invalid()
+
+  const pythonGuardArg = JSON.stringify(`--require="${normalizedGuard}"`)
+  const guardedEnvBlock = `${envMatch[1]!}${bodyIndent}env = os.environ.copy()\n${bodyIndent}env['NODE_OPTIONS'] = (env.get('NODE_OPTIONS', '') + ' ' + ${pythonGuardArg}).strip()\n${bodyIndent}return env`
+  let patched = text.slice(0, envMatch.index!) + guardedEnvBlock + text.slice(envMatch.index! + envMatch[0].length)
+
+  if (!/\bsubprocess\b/.test(patched)) invalid()
+  if ([...patched.matchAll(/\bcommand_args\s*,\s*env\s*=/g)].length !== 1) invalid()
+  const callHeadRegex = /\b(?:subprocess\.Popen|Popen\.run)\(\s*command_args\s*,\s*env\s*=\s*(?:self\._jsrt_envs\(\)|process_env)(?=[,\s)])/g
+  const callHeads = [...patched.matchAll(callHeadRegex)]
+  if (callHeads.length !== 1) invalid()
+  const callHead = callHeads[0]!
+  const openParen = callHead.index! + callHead[0].indexOf('(')
+  const parsedCall = parseSafePythonSpawnCall(patched, openParen)
+
+  const existingStdin = parsedCall.kwargs.get('stdin')
+  if (existingStdin !== undefined && existingStdin !== 'subprocess.DEVNULL') invalid()
+  const existingCloseFds = parsedCall.kwargs.get('close_fds')
+  if (existingCloseFds !== undefined && existingCloseFds !== 'True') invalid()
+
+  const additions: string[] = []
+  if (existingStdin === undefined) additions.push('stdin=subprocess.DEVNULL')
+  if (existingCloseFds === undefined) additions.push('close_fds=True')
+  if (additions.length) {
+    patched = `${patched.slice(0, parsedCall.envArgEnd)}, ${additions.join(', ')}${patched.slice(parsedCall.envArgEnd)}`
   }
-  if (/\bsubprocess\b/.test(patched) && patched.includes('command_args, env=self._jsrt_envs()')) {
-    patched = patched.replace(
-      /command_args,\s*env=self\._jsrt_envs\(\)(?![^)]*\bstdin\s*=)/g,
-      'command_args, env=self._jsrt_envs(), stdin=subprocess.DEVNULL, close_fds=True',
-    )
+
+  // Re-parse the patched spawn call directly rather than relying on global substring presence.
+  const verifiedCall = parseSafePythonSpawnCall(patched, openParen)
+  if (verifiedCall.kwargs.get('stdin') !== 'subprocess.DEVNULL' || verifiedCall.kwargs.get('close_fds') !== 'True') {
+    invalid()
   }
-  return patched === text ? source : Buffer.from(patched, 'utf8')
+  return Buffer.from(patched, 'utf8')
 }
 
 export interface PrivatePotPlugin { pluginDir: string; dispose: () => Promise<void> }
@@ -232,7 +344,7 @@ export async function prepareScriptOnlyPotPlugin(pluginDir: string): Promise<Pri
     await writeFile(guardPath, POT_EXIT_GUARD_SOURCE, { mode: 0o600, flag: 'wx' })
     for (const name of SOURCE_NAMES) {
       const raw = files.get(`yt_dlp_plugins/extractor/${name}`)!
-      const content = name === 'getpot_bgutil_script.py' ? hardenPotScriptSource(raw, guardPath) : raw
+      const content = name === 'getpot_bgutil_script.py' ? hardenPotScriptSource(protectProxyArguments(raw), guardPath) : raw
       await writeFile(path.join(destination, name), content, { mode: 0o600, flag: 'wx' })
     }
     return { pluginDir: temporary, dispose: cleanup }

@@ -3,7 +3,17 @@ import { createServer as createHttpsServer } from 'node:https'
 import { connect, type Socket } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveConfig, mediaRequestPolicy } from './config'
-import { DEFAULT_MEDIA_NETWORK, validMediaNetwork, type MediaNetworkOptions } from './mediaNetworkOptions'
+import {
+  credentialedHttpsProxy,
+  DEFAULT_MEDIA_NETWORK,
+  isMaskedProxyUrl,
+  MASKED_PROXY_PREFIX,
+  maskProxyUrlCredentials,
+  proxyUrlHasCredentials,
+  validMediaNetwork,
+  validMediaProxyUrl,
+  type MediaNetworkOptions,
+} from './mediaNetworkOptions'
 import { NetworkPolicy, type NetworkContext } from './networkPolicy'
 import { mediaChild, mediaEntry } from './mediaAccess'
 import { PinnedDispatcherPool, safeFetch } from './safeFetch'
@@ -156,9 +166,50 @@ describe('user-owned playback networking', () => {
 
   it('validates executable transport capabilities and timer ranges without accepting foreign fields', () => {
     expect(validMediaNetwork(DEFAULT_MEDIA_NETWORK)).toBe(true)
+    expect(validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, youtubeProxyUrl: 'http://user:@127.0.0.1:7890', twitchProxyUrl: 'socks5://:token@127.0.0.1:1080' })).toBe(true)
     for (const patch of [{ routing: 'custom' }, { proxyUrl: 'file:///tmp/proxy' }, { verifyTls: 'false' },
-      { requestTimeoutMs: -1 }, { startupTimeoutMs: 2_147_483_648 }, { maxRedirects: NaN }, { host: '*' }]) {
+      { requestTimeoutMs: -1 }, { startupTimeoutMs: 2_147_483_648 }, { maxRedirects: NaN }, { host: '*' },
+      { youtubeProxyUrl: 'ftp://127.0.0.1:21' }, { twitchProxyUrl: 'http://127.0.0.1:7890/path' },
+      { twitchDirectSegments: true }, { youtubePreferLowBitrate: true }]) {
       expect(validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, ...patch })).toBe(false)
     }
+  })
+
+  it('validates and masks single-sided credentials, C1 chars, and literal *** usernames unambiguously', () => {
+    for (const valid of [
+      'http://127.0.0.1:7890',
+      'http://user:@127.0.0.1:7890',
+      'https://:token@127.0.0.1:8443',
+      'socks5://user@127.0.0.1:1080',
+      'http://user:p\u0085s@127.0.0.1:7890',
+      'http://***:pass@127.0.0.1:7890',
+    ]) {
+      expect(validMediaProxyUrl(valid)).toBe(true)
+    }
+    for (const invalid of [
+      '',
+      'http://127.0.0.1:7890/path',
+      'http://127.0.0.1:7890?a=1',
+      'http://127.0.0.1:7890#hash',
+      'http://user:pa ss@127.0.0.1:7890',
+      `${MASKED_PROXY_PREFIX}http://127.0.0.1:7890`,
+    ]) {
+      expect(validMediaProxyUrl(invalid)).toBe(false)
+    }
+
+    expect(proxyUrlHasCredentials('http://127.0.0.1:7890')).toBe(false)
+    expect(proxyUrlHasCredentials('http://user:@127.0.0.1:7890')).toBe(true)
+    expect(proxyUrlHasCredentials('https://:token@127.0.0.1:8443')).toBe(true)
+    expect(credentialedHttpsProxy('https://:token@127.0.0.1:8443')).toBe(true)
+    expect(credentialedHttpsProxy('http://user:pass@127.0.0.1:7890')).toBe(false)
+    expect(credentialedHttpsProxy('https://127.0.0.1:8443')).toBe(false)
+
+    const masked = maskProxyUrlCredentials('http://***:secret@127.0.0.1:7890')
+    expect(masked).toBe(`${MASKED_PROXY_PREFIX}http://127.0.0.1:7890`)
+    expect(isMaskedProxyUrl(masked)).toBe(true)
+    expect(isMaskedProxyUrl('http://***:secret@127.0.0.1:7890')).toBe(false)
+    expect(maskProxyUrlCredentials('http://127.0.0.1:7890')).toBe('http://127.0.0.1:7890')
+    expect(validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, youtubeProxyUrl: masked })).toBe(false)
+    expect(validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, youtubeProxyUrl: masked }, { allowMaskedProxy: true })).toBe(true)
   })
 })
