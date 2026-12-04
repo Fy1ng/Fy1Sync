@@ -13,6 +13,7 @@ import type { FeatureEvent } from '../../../electron/featureContracts'
 import type { PipState } from '../../../electron/pipManager'
 import { primeMediaElement } from '../../test/setup'
 import { SETTINGS_KEY } from '../../app/settings'
+import { DEFAULT_DANMAKU_PREFERENCES } from '../../core/danmakuProcessing'
 import PipPage, { sendBlock } from './PipPage'
 import { PipSettings } from './PipSettings'
 
@@ -418,7 +419,47 @@ describe('the PiP window', () => {
     install(pipState({ phase: 'failed', message: '画中画窗口已失去响应' }))
     render(<PipPage />)
     await flush()
-    expect(screen.getByRole('status')).toHaveTextContent('画中画窗口已失去响应')
+    const status = screen.getByRole('status')
+    expect(status).toHaveTextContent('画中画窗口已失去响应')
+    expect(status).toHaveAttribute('data-error', 'true')
+    expect(status.querySelector('.pip-status-error')).toHaveTextContent('画中画窗口已失去响应')
+  })
+
+  it('marks plain-text source errors without details as selectable errors, separates loading text from coexisting diagnostics, and keeps pure loading non-error', async () => {
+    // 1. Pure opening/loading state has no data-error marker.
+    install(pipState({ phase: 'opening' }), {
+      getDanmakuFeatures: () => ({ preferences: DEFAULT_DANMAKU_PREFERENCES }),
+    })
+    const view = render(<PipPage />)
+    await flush()
+    const loadingStatus = screen.getByRole('status')
+    expect(loadingStatus).toHaveTextContent('正在载入画面')
+    expect(loadingStatus).not.toHaveAttribute('data-error')
+    expect(loadingStatus.querySelector('.pip-status-error')).toBeNull()
+
+    // 2. Loading text coexisting with preferenceError marks container data-error="true" while keeping loading span non-error and diagnostic span selectable.
+    view.unmount()
+    install(pipState({ phase: 'opening' }))
+    const withDiag = render(<PipPage />)
+    await flush()
+    const mixedStatus = screen.getByRole('status')
+    expect(mixedStatus).toHaveAttribute('data-error', 'true')
+    expect(mixedStatus.querySelector('.pip-status-error')).toBeNull()
+    expect(mixedStatus.querySelector('.pip-diagnostic')).not.toBeNull()
+
+    // 3. Plain-text sourceProblem without sourceDetail still marks data-error="true" and .pip-status-error.
+    withDiag.unmount()
+    install(pipState({ phase: 'ready', source: null }), {
+      getDanmakuFeatures: () => ({ preferences: DEFAULT_DANMAKU_PREFERENCES }),
+      getStreamPlayback: () => null,
+    })
+    render(<PipPage />)
+    await flush()
+    const sourceErrorStatus = screen.getByRole('status')
+    expect(sourceErrorStatus).toHaveTextContent('画面来源尚未就绪')
+    expect(sourceErrorStatus).toHaveAttribute('data-error', 'true')
+    expect(sourceErrorStatus.querySelector('.pip-status-error')).toHaveTextContent('画面来源尚未就绪')
+    expect(screen.queryByRole('button', { name: '查看原始错误' })).toBeNull()
   })
 })
 

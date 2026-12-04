@@ -27,6 +27,23 @@ body,
   background: #0d0d0f;
 }
 
+html,
+body,
+dialog,
+[popover] {
+  user-select: none;
+}
+
+input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='button']):not([type='submit']):not([type='reset']):not([type='file']):not([type='color']),
+textarea,
+[contenteditable]:not([contenteditable='false']) {
+  user-select: text;
+}
+
+button {
+  user-select: none;
+}
+
 .studio {
   --ink: #0d0d0f;
   --smoke: rgb(22 22 25 / 78%);
@@ -294,6 +311,11 @@ body,
 .studio .form-error {
   color: #ff8a80;
   font-size: 12px;
+  user-select: text;
+}
+
+.studio .cli-hint {
+  user-select: text;
 }
 
 .studio .note-warn {
@@ -1754,6 +1776,7 @@ body,
   font-size: 16px;
   font-weight: 700;
   letter-spacing: 0.12em;
+  user-select: text;
 }
 
 .studio .peer-sync-field {
@@ -1949,6 +1972,11 @@ body,
   height: 6px;
   border-radius: 50%;
   background: var(--chalk);
+}
+
+.studio .toast.is-warn,
+.studio .toast.is-error {
+  user-select: text;
 }
 
 .studio .toast.is-warn::before {
@@ -2528,6 +2556,10 @@ body,
   pointer-events: auto;
 }
 
+.studio .drawer .bili-sc-card {
+  user-select: text;
+}
+
 /* The lottery cards are styled as a floating group; mounted in the drawer they join its flow
    instead of being drawn over the picture. */
 .studio .drawer > .bilibili-lottery-cards {
@@ -2544,6 +2576,7 @@ body,
   color: var(--ash);
   text-overflow: ellipsis;
   white-space: nowrap;
+  user-select: text;
 }
 
 .studio .msg-text {
@@ -2551,6 +2584,7 @@ body,
   min-width: 0;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+  user-select: text;
 }
 
 .studio .msg.is-gift .msg-text {
@@ -2945,6 +2979,7 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  user-select: text;
 }
 
 .studio .framing {
@@ -4043,6 +4078,10 @@ body,
   background: #0d0d0f;
   font-family: 'Studio Sans', 'Microsoft YaHei UI', sans-serif;
   text-align: center;
+}
+
+.crash-message {
+  user-select: text;
 }
 
 @media (prefers-reduced-motion: reduce) {

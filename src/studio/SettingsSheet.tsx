@@ -984,7 +984,7 @@ function HardwareAccelerationSection({ state, verified, loadError, loadErrorDeta
           {state.forcedByCommandLine ? (
             <>
               <p className="note-warn">本次启动通过启动参数或环境变量禁用了硬件加速，可能导致高 CPU 占用或播放卡顿</p>
-              <p className="muted">请移除 --disable-gpu 参数或 STREAM_SYNC_DISABLE_GPU 环境变量后重启应用以恢复硬件加速。</p>
+              <p className="muted cli-hint">请移除 --disable-gpu 参数或 STREAM_SYNC_DISABLE_GPU 环境变量后重启应用以恢复硬件加速。</p>
               {state.persistedSafeMode && (
                 <>
                   <p className="muted">同时检测到历史安全兼容模式标记，可先清除该标记，避免移除启动参数后仍保持禁用。</p>
@@ -1153,7 +1153,7 @@ function Decoding(): React.ReactNode {
       <Switch label="软件解码" detail="画面出现花屏、绿屏或黑屏时启用，重启应用后生效"
         checked={state?.mode === 'software'} disabled={pending || !state} onChange={(on) => void save({ mode: on ? 'software' : 'auto' })} />
       {state?.forcedByCommandLine ? (
-        <p className="muted">本次启动通过命令行参数强制使用软件解码，移除 --disable-accelerated-video-decode 并重启后按上方设置生效</p>
+        <p className="muted cli-hint">本次启动通过命令行参数强制使用软件解码，移除 --disable-accelerated-video-decode 并重启后按上方设置生效</p>
       ) : state?.restartRequired && (
         <p className="note-warn">重启后改为{modeName(state.mode)}，当前仍是{modeName(state.effectiveMode)}</p>
       )}
@@ -1170,7 +1170,7 @@ function Decoding(): React.ReactNode {
             onChange={(on) => void save({ directComposition: on ? 'disabled' : 'auto' })}
           />
           {state?.directCompositionForcedByCommandLine ? (
-            <p className="muted">本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成，移除该启动参数并重启后按上方设置生效</p>
+            <p className="muted cli-hint">本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成，移除该启动参数并重启后按上方设置生效</p>
           ) : state?.directCompositionRestartRequired && (
             <p className="note-warn">
               {state.directComposition === 'disabled'
