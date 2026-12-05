@@ -4,6 +4,8 @@ import type { MessageAffixes, MessageSelection } from '../../src/core/messageCom
 export interface DouyuAccountSummary {
   id: string
   label: string
+  /** Public numeric Douyu UID (`acf_uid`) when signed in; never authentication material. */
+  uid?: string
   active: boolean
   busy: boolean
   login: PlatformLoginStatus

@@ -2,6 +2,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apiClient } from '../app/apiClient'
 import { DouyinComposer } from './DouyinComposer'
+import { Session } from '../app/session'
+import { SessionProvider } from '../app/SessionContext'
+import { notifyLoginStateChanged } from '../core/loginEvents'
+import type { StreamSyncerBridge } from '../../electron/contracts'
 import type { ApiResult } from '../app/apiClient'
 import type { DouyinMessageOutcome } from '../core/douyinMessage'
 import { DOUYIN_LOGIN_CHANGED_EVENT } from '../core/douyinMessage'
@@ -194,5 +198,59 @@ describe('explicit Douyin message composer', () => {
     expect(input).toHaveValue('')
     await act(async () => resolve({ ok:true, value:{ status:'accepted',message:'旧回执',nextAllowedAt:null } }))
     expect(screen.queryByText('旧回执')).toBeNull()
+  })
+  it('still attributes an accepted Douyin receipt to a real Session after unmount mid-flight, but rejects it if a non-logout account transition occurs while unmounted', async () => {
+    const listeners = new Set<(event: { event: string; data: unknown }) => void>()
+    const emitDanmaku = (event: string, data: unknown) => { for (const fn of listeners) fn({ event, data }) }
+    vi.stubGlobal('streamSyncer', {
+      invoke: vi.fn(async () => ({ ok: true, value: { presets: [] } })),
+      subscribeDanmaku: (_room: string, listener: (event: { event: string; data: unknown }) => void) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    } as unknown as StreamSyncerBridge)
+    const session = new Session({ createSampler: () => null })
+    try {
+      session.connectDanmaku('douyin:100')
+      emitDanmaku('state', { room: 'douyin:100', state: 'connected' })
+
+      // 1) Drawer unmounts while in-flight -> accepted receipt STILL attributes selfSent: true in real Session!
+      let resolve1!: (result: ApiResult<DouyinMessageOutcome>) => void
+      vi.mocked(apiClient.sendDouyinMessage).mockReturnValueOnce(new Promise(done => { resolve1 = done }))
+      const view1 = render(
+        <SessionProvider session={session}>
+          <DouyinComposer room="douyin:100" connected onLogin={() => {}} />
+        </SessionProvider>,
+      )
+      const input1 = screen.getByRole('textbox', { name: '抖音弹幕内容' })
+      await waitFor(() => expect(input1).toBeEnabled())
+      fireEvent.change(input1, { target: { value: '卸载后回执' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+      view1.unmount()
+      await act(async () => resolve1({ ok: true, value: { status: 'accepted', message: '已受理', nextAllowedAt: null, messageId: '77771' } }))
+      emitDanmaku('danmaku', { id: 'douyin:555:77771', room: 'douyin:100', platform: 'douyin', text: '卸载后回执', username: '我', receivedAt: 1000, douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true } })
+      expect(session.drainDanmaku()).toMatchObject([{ text: '卸载后回执', selfSent: true }])
+
+      // 2) Drawer unmounts while in-flight AND a non-logout account switch happens (login/import without logout) -> real Session MUST reject stale receipt!
+      let resolve2!: (result: ApiResult<DouyinMessageOutcome>) => void
+      vi.mocked(apiClient.sendDouyinMessage).mockReturnValueOnce(new Promise(done => { resolve2 = done }))
+      const view2 = render(
+        <SessionProvider session={session}>
+          <DouyinComposer room="douyin:100" connected onLogin={() => {}} />
+        </SessionProvider>,
+      )
+      const input2 = screen.getByRole('textbox', { name: '抖音弹幕内容' })
+      await waitFor(() => expect(input2).toBeEnabled())
+      fireEvent.change(input2, { target: { value: '切号前发送' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+      view2.unmount()
+      act(() => { notifyLoginStateChanged(['douyin'], 'login') })
+      await act(async () => resolve2({ ok: true, value: { status: 'accepted', message: '旧号已受理', nextAllowedAt: null, messageId: '77772' } }))
+      emitDanmaku('danmaku', { id: 'douyin:555:77772', room: 'douyin:100', platform: 'douyin', text: '切号前发送', username: '旧号', receivedAt: 1001, douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true } })
+      expect(session.drainDanmaku()[0]?.selfSent).toBeUndefined()
+    } finally {
+      session.dispose()
+      vi.unstubAllGlobals()
+    }
   })
 })

@@ -18,23 +18,26 @@ function tempRoot(): string {
   roots.push(root)
   return root
 }
-function fakeLogin(loggedIn = false, nickname?: string) {
+function fakeLogin(loggedIn = false, nickname?: string, uid?: string) {
   const empty = { cookieCount: 0, authKeysPresent: [] as string[], loggedIn: false, expiresAt: null, hasSessionCookies: false }
   const status: LoginStatus = {
     youtube: { ...empty }, twitch: { ...empty },
     douyu: { ...empty, loggedIn, ...(loggedIn && nickname ? { nickname } : {}) },
     bilibili: { ...empty }, huya: { ...empty }, douyin: { ...empty },
   }
+  let currentUid = loggedIn ? uid : undefined
   return {
-    login: vi.fn(async () => { status.douyu = { ...empty, cookieCount: 1, loggedIn: true, authKeysPresent: ['acf_uid'], ...(nickname ? { nickname } : {}) }; return { cookieCount: 1, authKeysPresent: ['acf_uid'] } }),
+    login: vi.fn(async () => { status.douyu = { ...empty, cookieCount: 1, loggedIn: true, authKeysPresent: ['acf_uid'], ...(nickname ? { nickname } : {}) }; currentUid = uid ?? '42001'; return { cookieCount: 1, authKeysPresent: ['acf_uid'] } }),
     loginStatus: vi.fn(async () => structuredClone(status)),
-    logout: vi.fn(async () => { status.douyu = { ...empty } }),
+    savedUserId: vi.fn(async () => (status.douyu.loggedIn ? currentUid : undefined)),
+    logout: vi.fn(async () => { status.douyu = { ...empty }; currentUid = undefined }),
     cookieHeader: vi.fn(async (_platform: CookieHeaderPlatform, _url?: string) => 'synthetic=value'),
     dispose: vi.fn(async () => {}),
     setNickname(next?: string) {
       if (next) status.douyu.nickname = next
       else delete status.douyu.nickname
     },
+    setUid(next?: string) { currentUid = next },
   }
 }
 function fixture(initial?: unknown) {
@@ -74,7 +77,10 @@ describe('Douyu account isolation', () => {
     expect((await f.manager.snapshot()).accounts.map(item => item.label)).toEqual(['默认账号', '账号 2'])
     f.defaultLogin.setNickname('解说甲')
     expect((await f.manager.snapshot()).accounts.map(item => item.label)).toEqual(['解说甲', '账号 2'])
+    f.defaultLogin.setUid('889900')
+    expect((await f.manager.snapshot()).accounts[0]?.uid).toBe('889900')
     await f.manager.logout('default')
+    expect((await f.manager.snapshot()).accounts[0]?.uid).toBeUndefined()
     expect((await f.manager.snapshot()).accounts.map(item => item.label)).toEqual(['默认账号', '账号 2'])
     await f.manager.login('default')
     expect(f.defaultLogin.login).toHaveBeenCalledExactlyOnceWith('douyu', undefined, '默认账号')

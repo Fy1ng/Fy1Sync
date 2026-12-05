@@ -93,6 +93,23 @@ const HUYA_OPTIMISTIC_MAX = 16
 const HUYA_ECHO_TTL_MS = 30_000
 const HUYA_ECHO_MAX = 64
 const HUYA_DELIVERY_MAP_MAX = 256
+const SELF_CANDIDATE_MAX = 64
+const SELF_CANDIDATE_TTL_MS = 20_000
+
+export interface DouyinSendHandle {
+  room: string
+  roomGeneration: number
+  accountEpoch: number
+}
+
+interface DroppedSelfCandidate {
+  stage: 'pre-timeline' | 'post-drain'
+  message: DanmakuMessage
+  room: string
+  roomGeneration: number
+  accountEpoch: number
+  at: number
+}
 
 export type AppSettingsPatch = Partial<Omit<AppSettings, 'volume' | 'muted' | 'shortcuts' | 'frameHashRegions' | 'danmaku'>> & {
   volume?: Partial<AppSettings['volume']>
@@ -174,6 +191,7 @@ import {
 import { createPlaybackProgress, observePlaybackProgress } from '../media/playbackProgress'
 import { PlaybackDiagnostics, type PlaybackStallSummary } from '../media/playbackDiagnostics'
 import { errorDetails, type ErrorDetails } from '../core/errorDetails'
+import { DOUYIN_LOGIN_CHANGED_EVENT } from '../core/douyinMessage'
 
 /** Released danmaku kept for the chat list. */
 export const CHAT_HISTORY_LIMIT = 2000
@@ -243,6 +261,7 @@ export interface SessionSnapshot {
     huyaOnTv?: HuyaOnTvSnapshot | null
     bilibiliSuperChats?: ReturnType<typeof createBilibiliSuperChatState>
     connectionRevision?: number
+    roomGeneration?: number
   }
   profiles: Record<SourceRole, ActiveProfile | null>
   notices: Notice[]
@@ -572,6 +591,11 @@ export class Session {
   private chatTotal = 0
   private readonly chatListeners = new Set<() => void>()
   private selfBilibiliIdentity: { room: string; uid: string; inFlight: boolean } | null = null
+  private selfDouyuIdentity: { room: string; uid: string } | null = null
+  private douyinAccountEpoch = 1
+  private readonly activeDouyinSendHandles = new Set<DouyinSendHandle>()
+  private readonly echoedDouyinMessageIds = new Set<string>()
+  private readonly droppedDouyinCandidates = new Map<string, DroppedSelfCandidate>()
   private readonly echoedBilibiliDmids = new Set<string>()
   private readonly observedBilibiliDmids = new Set<string>()
   private readonly bilibiliEchoListeners = new Set<(event: { room: string; dmid: string }) => void>()
@@ -581,6 +605,7 @@ export class Session {
   private huyaIdentityUid: string | null = null
   private huyaRoomNotice: { room: string; roomGeneration: number; accountSessionId: number; notice: import('../core/huyaMessage').HuyaMessageOutcome & { detail?: ErrorDetails } } | null = null
   private releaseLoginEvents: (() => void) | null = null
+  private releaseDouyinLoginEvent: (() => void) | null = null
   private readonly huyaAccountListeners = new Set<(epoch: number) => void>()
   private readonly huyaCooldownListeners = new Set<(nextAllowedAt: number | null) => void>()
   private readonly huyaNoticeListeners = new Set<() => void>()
@@ -588,6 +613,8 @@ export class Session {
   private readonly pendingImmediateOverlay: DanmakuMessage[] = []
   private readonly pendingHuyaSends = new Map<string, PendingHuyaSend>()
   private readonly huyaDeliveryToLocal = new Map<number, { localId: string; accountEpoch: number }>()
+  private readonly localIdToHuyaDeliveryToken = new Map<string, { token: number; accountEpoch: number }>()
+  private readonly droppedHuyaCandidates = new Map<number, DroppedSelfCandidate>()
   private readonly huyaEchoStates = new Map<string, HuyaEchoRecord>()
   private readonly localIdToHuyaEchoKey = new Map<string, string>()
   private readonly spawnedRealHuyaIds = new Set<string>()
@@ -857,10 +884,26 @@ export class Session {
         if (action === 'logout') {
           this.huyaAccountSessionId++
           this.huyaIdentityUid = null
+          this.droppedHuyaCandidates.clear()
           this.clearHuyaRoomNotice()
         }
       }
+      if (!platforms || platforms.includes('douyu')) {
+        if (action === 'logout' || action === 'account') this.selfDouyuIdentity = null
+      }
+      if (!platforms || platforms.includes('douyin')) {
+        this.clearDouyinSelfHistory()
+      }
     })
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onDouyinLoginChanged = (): void => {
+        if (!this.disposed) this.clearDouyinSelfHistory()
+      }
+      window.addEventListener(DOUYIN_LOGIN_CHANGED_EVENT, onDouyinLoginChanged)
+      this.releaseDouyinLoginEvent = () => {
+        window.removeEventListener(DOUYIN_LOGIN_CHANGED_EVENT, onDouyinLoginChanged)
+      }
+    }
     if (!this.storage && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       const onStorage = (event: StorageEvent): void => {
         if (this.disposed || (event.key !== SETTINGS_KEY && event.key !== null)) return
@@ -959,7 +1002,7 @@ export class Session {
       manualNudging: this.manualNudge !== null && (this.manualNudge.mode === 'nudging' || this.manualNudge.residualPending),
       liveCatchingUp: this.liveCatchup !== null,
       liveSyncingForAlign: this.syncingLiveForAlign,
-      danmaku: { ...this.danmakuState, pending: stats.pending, dropped: stats.expired },
+      danmaku: { ...this.danmakuState, pending: stats.pending, dropped: stats.expired, roomGeneration: this.danmakuGeneration },
       profiles: { official: null, commentary: null },
       notices: this.noticeList,
       buffers: { ...this.bufferStates },
@@ -7006,6 +7049,10 @@ export class Session {
     this.pausedClock = null
     this.chatLog = []
     this.selfBilibiliIdentity = null
+    this.selfDouyuIdentity = null
+    this.activeDouyinSendHandles.clear()
+    this.echoedDouyinMessageIds.clear()
+    this.droppedDouyinCandidates.clear()
     this.echoedBilibiliDmids.clear()
     this.observedBilibiliDmids.clear()
     this.clearHuyaOptimisticRoomState()
@@ -7120,6 +7167,8 @@ export class Session {
     const ids = [...this.pendingHuyaSends.keys()]
     for (const id of ids) this.retractHuyaOptimisticSend(id)
     this.huyaDeliveryToLocal.clear()
+    this.localIdToHuyaDeliveryToken.clear()
+    this.droppedHuyaCandidates.clear()
     this.huyaEchoStates.clear()
     this.localIdToHuyaEchoKey.clear()
     this.spawnedRealHuyaIds.clear()
@@ -7133,6 +7182,8 @@ export class Session {
     this.pendingHuyaSends.clear()
     this.pendingImmediateOverlay.length = 0
     this.huyaDeliveryToLocal.clear()
+    this.localIdToHuyaDeliveryToken.clear()
+    this.droppedHuyaCandidates.clear()
     this.huyaEchoStates.clear()
     this.localIdToHuyaEchoKey.clear()
     this.spawnedRealHuyaIds.clear()
@@ -7153,10 +7204,18 @@ export class Session {
     if (hadPrevious) {
       this.huyaAccountSessionId++
       this.huyaDeliveryToLocal.clear()
+      this.localIdToHuyaDeliveryToken.clear()
+      this.droppedHuyaCandidates.clear()
       this.clearHuyaRoomNotice()
     } else {
       for (const [token, entry] of this.huyaDeliveryToLocal) {
-        if (entry.accountEpoch !== epoch) this.huyaDeliveryToLocal.delete(token)
+        if (entry.accountEpoch !== epoch) {
+          this.huyaDeliveryToLocal.delete(token)
+          this.localIdToHuyaDeliveryToken.delete(entry.localId)
+        }
+      }
+      for (const [token, candidate] of this.droppedHuyaCandidates) {
+        if (candidate.accountEpoch !== epoch) this.droppedHuyaCandidates.delete(token)
       }
     }
     for (const pending of [...this.pendingHuyaSends.values()]) {
@@ -7309,16 +7368,67 @@ export class Session {
     }
   }
 
-  private settlePendingAgainstCommittedReal(pending: PendingHuyaSend, echo: HuyaEchoRecord): void {
+  private commitMatchedHuyaPending(
+    pending: PendingHuyaSend,
+    finalMessage: DanmakuMessage,
+    overlayOut?: DanmakuMessage[],
+  ): void {
+    if (pending.timer !== null) clearTimeout(pending.timer)
+    this.pendingHuyaSends.delete(pending.localId)
+    const pendingIdx = this.pendingImmediateOverlay.findIndex(item => item.id === pending.localId)
+    if (pendingIdx >= 0) this.pendingImmediateOverlay.splice(pendingIdx, 1)
+    if (overlayOut) {
+      const queuedIdx = overlayOut.findIndex(item => item.id === pending.localId)
+      if (queuedIdx >= 0) overlayOut.splice(queuedIdx, 1)
+    }
+    const tempIndex = this.chatLog.findIndex(item => item.id === pending.localId)
+    if (tempIndex >= 0) {
+      const copy = this.chatLog.slice()
+      copy[tempIndex] = finalMessage
+      this.chatLog = this.trimChatLog(copy)
+    } else {
+      this.chatLog = this.trimChatLog(this.chatLog.concat(finalMessage))
+    }
+    this.chatTotal += 1
+    if (pending.overlaySpawned) {
+      this.emitHuyaOverlayEvent({ kind: 'upgrade', id: pending.localId, message: finalMessage })
+    } else {
+      (overlayOut ?? this.pendingImmediateOverlay).push(finalMessage)
+    }
+  }
+
+  private settlePendingAgainstCommittedReal(
+    pending: PendingHuyaSend,
+    echo: HuyaEchoRecord,
+    options: { upgradeReal?: boolean } = {},
+  ): void {
     if (!echo.chatMessageId || !echo.chatMessage) return
+    const wasSelf = Boolean(echo.chatMessage.selfSent)
+    const realMessage = wasSelf ? echo.chatMessage : { ...echo.chatMessage, selfSent: true }
+    echo.chatMessage = realMessage
     if (echo.overlaySpawned) {
-      // Real bullet already entered a lane: retract temp item from both chat and overlay without upgrading/respawning.
+      // Real bullet already entered a lane: retract temp item and upgrade the flying real bullet if it lacked selfSent.
+      if (options.upgradeReal ?? !wasSelf) {
+        this.emitHuyaOverlayEvent({ kind: 'upgrade', id: realMessage.id, message: realMessage })
+      }
       this.retractHuyaOptimisticSend(pending.localId)
+      return
+    }
+    const queuedRealIdx = this.pendingImmediateOverlay.findIndex(item => item.id === realMessage.id)
+    if (queuedRealIdx >= 0) {
+      if (pending.overlaySpawned) {
+        // Optimistic bullet is already flying; drop duplicate queued real bullet and upgrade the flying node in-place.
+        this.pendingImmediateOverlay.splice(queuedRealIdx, 1)
+        this.retractHuyaOptimisticSend(pending.localId, { keepOverlay: true })
+        this.emitHuyaOverlayEvent({ kind: 'upgrade', id: pending.localId, message: realMessage })
+      } else {
+        // Neither bullet has spawned yet; retract temp item and let the queued real bullet spawn once.
+        this.retractHuyaOptimisticSend(pending.localId)
+      }
       return
     }
     // Real row is in chatLog, but real bullet did NOT enter a lane (e.g. full lanes):
     // keep the real chat row, remove temp from chatLog, and upgrade any still-flying temp overlay in-place.
-    const realMessage = echo.chatMessage
     this.retractHuyaOptimisticSend(pending.localId, { keepOverlay: true })
     this.emitHuyaOverlayEvent({ kind: 'upgrade', id: pending.localId, message: realMessage })
   }
@@ -7404,6 +7514,21 @@ export class Session {
     return record
   }
 
+  private rememberDroppedCandidate<K>(map: Map<K, DroppedSelfCandidate>, key: K, candidate: DroppedSelfCandidate): void {
+    const now = this.now()
+    for (const [existingKey, existing] of map) {
+      if (now >= existing.at && now - existing.at < SELF_CANDIDATE_TTL_MS) break
+      map.delete(existingKey)
+    }
+    if (map.has(key)) map.delete(key)
+    while (map.size >= SELF_CANDIDATE_MAX) {
+      const oldestKey = map.keys().next().value
+      if (oldestKey === undefined) break
+      map.delete(oldestKey)
+    }
+    map.set(key, candidate)
+  }
+
   private ingestHuyaEchoMeta(data: unknown): void {
     if (!data || typeof data !== 'object') return
     const payload = data as { room?: unknown; huyaDeliveryToken?: unknown; huyaAccountEpoch?: unknown; huyaEchoKey?: unknown }
@@ -7417,6 +7542,53 @@ export class Session {
     if (typeof echoKey !== 'string' || !echoKey || echoKey.length > 64) return
     if (this.huyaAccountEpochValue !== null && epoch !== this.huyaAccountEpochValue) return
 
+    const dropped = this.droppedHuyaCandidates.get(token)
+    if (dropped) {
+      this.droppedHuyaCandidates.delete(token)
+      const now = this.now()
+      const fresh = now >= dropped.at && now - dropped.at < SELF_CANDIDATE_TTL_MS
+      if (fresh && dropped.room === activeRoom && dropped.roomGeneration === this.danmakuGeneration && dropped.accountEpoch === epoch) {
+        const recovered: DanmakuMessage = { ...dropped.message, selfSent: true }
+        const echo = this.registerHuyaEchoObservation(activeRoom, epoch, echoKey, recovered.id)
+        if (echo.settled || echo.localDanmakuId !== recovered.id) return
+        if (dropped.stage === 'pre-timeline') {
+          if (this.huyaDeliveryToLocal.size >= HUYA_DELIVERY_MAP_MAX) {
+            const oldestToken = this.huyaDeliveryToLocal.keys().next().value
+            if (oldestToken !== undefined) {
+              const evicted = this.huyaDeliveryToLocal.get(oldestToken)
+              this.huyaDeliveryToLocal.delete(oldestToken)
+              if (evicted) this.localIdToHuyaDeliveryToken.delete(evicted.localId)
+            }
+          }
+          this.huyaDeliveryToLocal.set(token, { localId: recovered.id, accountEpoch: epoch })
+          this.localIdToHuyaDeliveryToken.set(recovered.id, { token, accountEpoch: epoch })
+          this.timeline.push(recovered)
+          return
+        }
+        echo.chatMessageId = recovered.id
+        echo.chatMessage = recovered
+        echo.settled = true
+        let matchedPending: PendingHuyaSend | null = null
+        for (const pending of this.pendingHuyaSends.values()) {
+          if (pending.status === 'accepted'
+            && pending.room === activeRoom
+            && pending.accountEpoch === epoch
+            && pending.echoKey === echoKey) {
+            matchedPending = pending
+            break
+          }
+        }
+        if (matchedPending) {
+          this.commitMatchedHuyaPending(matchedPending, recovered)
+          for (const listener of this.chatListeners) listener()
+        } else {
+          this.recordChat([recovered])
+          this.pendingImmediateOverlay.push(recovered)
+        }
+        return
+      }
+    }
+
     const mapped = this.huyaDeliveryToLocal.get(token)
     if (!mapped || mapped.accountEpoch !== epoch) return
 
@@ -7424,20 +7596,116 @@ export class Session {
     if (echo.localDanmakuId !== mapped.localId) return
     if (this.spawnedRealHuyaIds.has(mapped.localId)) echo.overlaySpawned = true
 
-    const existingRow = this.chatLog.find(item => item.id === mapped.localId && !item.optimisticHuya)
-    if (existingRow) {
-      echo.chatMessageId = existingRow.id
-      echo.chatMessage = existingRow
+    // If still parked on the timeline, mark selfSent before drainDanmaku releases it.
+    this.timeline.updatePending(
+      item => item.id === mapped.localId,
+      item => (item.selfSent ? item : { ...item, selfSent: true }),
+    )
+
+    const existingIndex = this.chatLog.findIndex(item => item.id === mapped.localId && !item.optimisticHuya)
+    if (existingIndex >= 0) {
+      const existingRow = this.chatLog[existingIndex]!
+      const upgradedRow = existingRow.selfSent ? existingRow : { ...existingRow, selfSent: true }
+      if (!existingRow.selfSent) {
+        const copy = this.chatLog.slice()
+        copy[existingIndex] = upgradedRow
+        this.chatLog = copy
+        for (const listener of this.chatListeners) listener()
+      }
+      echo.chatMessageId = upgradedRow.id
+      echo.chatMessage = upgradedRow
       echo.settled = true
+      let matched = false
       for (const pending of this.pendingHuyaSends.values()) {
         if (pending.status === 'accepted'
           && pending.room === activeRoom
           && pending.accountEpoch === epoch
           && pending.echoKey === echoKey) {
-          this.settlePendingAgainstCommittedReal(pending, echo)
+          this.settlePendingAgainstCommittedReal(pending, echo, { upgradeReal: !existingRow.selfSent })
+          matched = true
           break
         }
       }
+      if (!matched && echo.overlaySpawned && !existingRow.selfSent) {
+        this.emitHuyaOverlayEvent({ kind: 'upgrade', id: upgradedRow.id, message: upgradedRow })
+      }
+    }
+  }
+
+  setDouyuSelfAccount(room: string | null, uid: string | null): void {
+    const validRoom = typeof room === 'string' && /^[1-9]\d{0,11}$/.test(room) ? room : null
+    const validUid = typeof uid === 'string' && /^[1-9]\d{0,19}$/.test(uid) ? uid : null
+    this.selfDouyuIdentity = validRoom && validUid ? { room: validRoom, uid: validUid } : null
+  }
+
+  clearDouyinSelfHistory(): void {
+    this.douyinAccountEpoch += 1
+    this.activeDouyinSendHandles.clear()
+    this.echoedDouyinMessageIds.clear()
+    this.droppedDouyinCandidates.clear()
+  }
+
+  beginDouyinSend(room: string): DouyinSendHandle | null {
+    if (!room.startsWith('douyin:') || this.danmakuState.room !== room) return null
+    const handle: DouyinSendHandle = {
+      room,
+      roomGeneration: this.danmakuGeneration,
+      accountEpoch: this.douyinAccountEpoch,
+    }
+    this.activeDouyinSendHandles.add(handle)
+    return handle
+  }
+
+  finishDouyinSend(handle: DouyinSendHandle, receipt?: { messageId?: string }): void {
+    const active = this.activeDouyinSendHandles.delete(handle)
+    if (!active) return
+    const activeRoom = this.danmakuState.room
+    if (!activeRoom || handle.room !== activeRoom
+      || handle.roomGeneration !== this.danmakuGeneration
+      || handle.accountEpoch !== this.douyinAccountEpoch) return
+    const messageId = typeof receipt?.messageId === 'string' && /^[1-9]\d{0,19}$/.test(receipt.messageId)
+      ? receipt.messageId
+      : null
+    if (!messageId) return
+    const key = `${activeRoom}:${messageId}`
+    this.rememberBoundedSet(this.echoedDouyinMessageIds, key, 128)
+
+    const updatedPending = this.timeline.updatePending(
+      item => item.platform === 'douyin' && item.room === activeRoom && item.douyinMessageId === messageId,
+      item => (item.selfSent ? item : { ...item, selfSent: true }),
+    )
+
+    let foundInHistory = false
+    let upgradedHistory: DanmakuMessage | null = null
+    this.chatLog = this.chatLog.map(item => {
+      if (item.platform !== 'douyin' || item.room !== activeRoom || item.douyinMessageId !== messageId) return item
+      foundInHistory = true
+      if (item.selfSent) return item
+      upgradedHistory = { ...item, selfSent: true }
+      return upgradedHistory
+    })
+    if (upgradedHistory) {
+      for (const listener of this.chatListeners) listener()
+      const msg: DanmakuMessage = upgradedHistory
+      this.emitHuyaOverlayEvent({ kind: 'upgrade', id: msg.id, message: msg })
+    }
+    if (updatedPending || foundInHistory) {
+      this.droppedDouyinCandidates.delete(key)
+      return
+    }
+
+    const dropped = this.droppedDouyinCandidates.get(key)
+    if (!dropped) return
+    this.droppedDouyinCandidates.delete(key)
+    const now = this.now()
+    if (now < dropped.at || now - dropped.at >= SELF_CANDIDATE_TTL_MS) return
+    if (dropped.room !== activeRoom || dropped.roomGeneration !== this.danmakuGeneration || dropped.accountEpoch !== this.douyinAccountEpoch) return
+    const recovered: DanmakuMessage = { ...dropped.message, selfSent: true }
+    if (dropped.stage === 'pre-timeline') {
+      this.timeline.push(recovered)
+    } else {
+      this.recordChat([recovered])
+      this.pendingImmediateOverlay.push(recovered)
     }
   }
 
@@ -7526,8 +7794,11 @@ export class Session {
     this.notify()
   }
 
-  pushDanmaku(message: Pick<DanmakuMessage, 'text' | 'user' | 'color' | 'sender' | 'gift' | 'dms' | 'platform' | 'huyaGift' | 'system'
-    | 'douyuLotteryActivityId' | 'platformActivityKey' | 'huyaChat' | 'douyin' | 'selfSent'> & BilibiliMetadata & Partial<Pick<DanmakuMessage, 'receivedAt'>>): string | null {
+  pushDanmaku(
+    message: Pick<DanmakuMessage, 'text' | 'user' | 'color' | 'sender' | 'gift' | 'dms' | 'platform' | 'huyaGift' | 'system'
+      | 'douyuLotteryActivityId' | 'platformActivityKey' | 'huyaChat' | 'douyin' | 'selfSent' | 'douyinMessageId'> & BilibiliMetadata & Partial<Pick<DanmakuMessage, 'receivedAt'>>,
+    options?: { onDropped?: (candidate: DanmakuMessage) => void },
+  ): string | null {
     const huya = message.platform === 'huya'
     const readOnly = isReadOnlyDanmakuPlatform(message.platform)
     const sender = readOnly ? null : normalizeDouyuSender(message.sender)
@@ -7540,6 +7811,10 @@ export class Session {
     if (message.huyaGift !== undefined && !huyaGift) return null
     const bilibili = message.platform === 'bilibili' ? copyBilibiliMetadata(message) : {}
     const activeRoom = this.danmakuState.room ?? ''
+    const douyinMessageId = message.platform === 'douyin' && typeof message.douyinMessageId === 'string'
+      && /^[1-9]\d{0,19}$/.test(message.douyinMessageId)
+      ? message.douyinMessageId
+      : undefined
     const echoKey = message.platform === 'bilibili' && bilibili.bilibiliDmid && activeRoom
       ? `${activeRoom}:${bilibili.bilibiliDmid}`
       : null
@@ -7572,27 +7847,37 @@ export class Session {
         if (updatedPending || updatedHistory) return null
       }
     }
-    const isSelfBilibili = Boolean(
-      message.selfSent
-      || (message.platform === 'bilibili'
-        && this.selfBilibiliIdentity
-        && this.selfBilibiliIdentity.room === activeRoom
-        && bilibili.bilibiliUid !== undefined
-        && bilibili.bilibiliUid === this.selfBilibiliIdentity.uid),
-    )
     const isGift = !!gift || !!huyaGift || !!bilibili.bilibiliGift || message.douyin?.method === 'WebcastGiftMessage'
     const announcement = message.douyin?.method === 'WebcastRoomMessage'
     if (message.system && !isGift && !bilibili.superChat && !announcement) return null
-    if (isGift) {
-      if (!this.settingsValue.danmaku.showGifts) return null
-      // Gift notices keep media-time alignment and user blocking, but are not chat text.
-      const user = message.user.trim().toLowerCase()
-      if (this.settingsValue.danmaku.filter.blockedUsers.some(blocked => blocked.trim().toLowerCase() === user)) return null
-    } else if (!isSelfBilibili && this.filter.reject(message)) return null
-    const density = this.settingsValue.danmaku.density
-    // Sampling on arrival, not on render: a dropped message never occupies a lane, so
-    // density behaves as a real load control rather than a visual one. Self-sent danmaku is exempt.
-    if (!isGift && !isSelfBilibili && density < 1 && Math.random() > density) return null
+    const isSelfBilibili = Boolean(
+      message.platform === 'bilibili'
+      && !isGift
+      && !message.system
+      && (message.selfSent
+        || (this.selfBilibiliIdentity
+          && this.selfBilibiliIdentity.room === activeRoom
+          && bilibili.bilibiliUid !== undefined
+          && bilibili.bilibiliUid === this.selfBilibiliIdentity.uid)),
+    )
+    const isSelfDouyu = Boolean(
+      (message.platform === undefined || message.platform === 'douyu')
+      && !isGift
+      && !message.system
+      && this.selfDouyuIdentity
+      && this.selfDouyuIdentity.room === activeRoom
+      && sender?.uid !== undefined
+      && sender.uid === this.selfDouyuIdentity.uid,
+    )
+    const isSelfDouyin = Boolean(
+      message.platform === 'douyin'
+      && !isGift
+      && !message.system
+      && douyinMessageId !== undefined
+      && activeRoom !== ''
+      && this.echoedDouyinMessageIds.has(`${activeRoom}:${douyinMessageId}`),
+    )
+    const isSelfSent = Boolean(message.selfSent || isSelfBilibili || isSelfDouyu || isSelfDouyin)
     const snapshot = this.engine.snapshot('commentary')
     const immediateSelfEcho = isSelfBilibili && Boolean(this.selfBilibiliIdentity?.inFlight || (echoKey && this.echoedBilibiliDmids.has(echoKey)))
     const scheduleTime = immediateSelfEcho
@@ -7600,15 +7885,15 @@ export class Session {
       : snapshot
         ? scheduleTimeFor(snapshot, { clock: this.liveEdge, nowMs: this.now() })
         : this.timeline.playhead
-    const id = `d${++this.noticeSeq}`
-    this.timeline.push({
+    const buildEntry = (id: string): DanmakuMessage => ({
       id,
       text: message.text,
       user: message.user,
       color: message.color,
       ...(message.platform ? { platform: message.platform } : {}),
       ...(isGift || announcement ? { system: true } : {}),
-      ...(isSelfBilibili ? { selfSent: true } : {}),
+      ...(isSelfSent ? { selfSent: true } : {}),
+      ...(douyinMessageId ? { douyinMessageId } : {}),
       ...(sender ? { sender } : {}),
       ...(gift ? { gift } : {}),
       ...(huyaGift ? { huyaGift } : {}),
@@ -7622,6 +7907,22 @@ export class Session {
       room: this.danmakuState.room ?? undefined,
       receivedAt: message.receivedAt ?? this.now(),
     })
+    if (isGift) {
+      if (!this.settingsValue.danmaku.showGifts) return null
+      // Gift notices keep media-time alignment and user blocking, but are not chat text.
+      const user = message.user.trim().toLowerCase()
+      if (this.settingsValue.danmaku.filter.blockedUsers.some(blocked => blocked.trim().toLowerCase() === user)) return null
+    } else if (!isSelfSent) {
+      const density = this.settingsValue.danmaku.density
+      // Sampling on arrival, not on render: a dropped message never occupies a lane, so
+      // density behaves as a real load control rather than a visual one. Self-sent danmaku is exempt.
+      if (this.filter.reject(message) || (density < 1 && Math.random() > density)) {
+        if (options?.onDropped) options.onDropped(buildEntry(`d${++this.noticeSeq}`))
+        return null
+      }
+    }
+    const id = `d${++this.noticeSeq}`
+    this.timeline.push(buildEntry(id))
     return id
   }
 
@@ -7662,8 +7963,40 @@ export class Session {
       const bilibili = platform === 'bilibili' ? copyBilibiliMetadata(payload) : {}
       const huya = platform === 'huya' ? readHuyaChatMetadata(payload.huyaChat) : null
       const douyin = platform === 'douyin' && payload.douyin ? payload.douyin : undefined
+      const douyinMessageId = platform === 'douyin' && !payload.system && !douyin?.gift && typeof payload.id === 'string'
+        ? (/^douyin:[1-9]\d{0,19}:([1-9]\d{0,19})$/.exec(payload.id)?.[1] ?? undefined)
+        : undefined
       const platformActivityKey = this.danmakuState.connected && receivedAt !== undefined && typeof payload.room === 'string'
         ? this.matchPlatformActivity?.(payload as ChatMessage) : null
+      const huyaSelfSent = platform === 'huya' && Boolean(huyaEchoKey && epochEligible && !payload.system && payload.huyaGift === undefined)
+      const retainDroppedHuya = platform === 'huya' && huyaDeliveryToken !== undefined && !huyaEchoKey
+        && epochEligible && huyaAccountEpoch !== undefined && !payload.system && payload.huyaGift === undefined && Boolean(activeRoom)
+      const retainDroppedDouyin = platform === 'douyin' && douyinMessageId !== undefined
+        && this.activeDouyinSendHandles.size > 0 && Boolean(activeRoom)
+        && !this.echoedDouyinMessageIds.has(`${activeRoom}:${douyinMessageId}`)
+      const onDropped = retainDroppedHuya
+        ? (candidate: DanmakuMessage) => {
+            this.rememberDroppedCandidate(this.droppedHuyaCandidates, huyaDeliveryToken!, {
+              stage: 'pre-timeline',
+              message: candidate,
+              room: activeRoom,
+              roomGeneration: this.danmakuGeneration,
+              accountEpoch: huyaAccountEpoch!,
+              at: this.now(),
+            })
+          }
+        : retainDroppedDouyin
+          ? (candidate: DanmakuMessage) => {
+              this.rememberDroppedCandidate(this.droppedDouyinCandidates, `${activeRoom}:${douyinMessageId}`, {
+                stage: 'pre-timeline',
+                message: candidate,
+                room: activeRoom,
+                roomGeneration: this.danmakuGeneration,
+                accountEpoch: this.douyinAccountEpoch,
+                at: this.now(),
+              })
+            }
+          : undefined
       const localId = this.pushDanmaku({
         text: payload.text,
         user: typeof payload.username === 'string' ? payload.username.trim() || '匿名' : '匿名',
@@ -7671,17 +8004,24 @@ export class Session {
         ...bilibili,
         ...(huya ? { huyaChat: huya } : {}),
         ...(douyin ? { douyin } : {}),
+        ...(douyinMessageId ? { douyinMessageId } : {}),
+        ...(huyaSelfSent ? { selfSent: true } : {}),
         ...(platformActivityKey ? { platformActivityKey } : {}),
         ...(payload.system === true ? { system: true } : {}),
         ...(platform === 'huya' && payload.huyaGift !== undefined ? { huyaGift: payload.huyaGift } : {}),
-      })
+      }, onDropped ? { onDropped } : undefined)
       if (platform === 'huya' && localId !== null && epochEligible && huyaAccountEpoch !== undefined && activeRoom) {
         if (huyaDeliveryToken !== undefined) {
           if (this.huyaDeliveryToLocal.size >= HUYA_DELIVERY_MAP_MAX) {
             const oldestToken = this.huyaDeliveryToLocal.keys().next().value
-            if (oldestToken !== undefined) this.huyaDeliveryToLocal.delete(oldestToken)
+            if (oldestToken !== undefined) {
+              const evicted = this.huyaDeliveryToLocal.get(oldestToken)
+              this.huyaDeliveryToLocal.delete(oldestToken)
+              if (evicted) this.localIdToHuyaDeliveryToken.delete(evicted.localId)
+            }
           }
           this.huyaDeliveryToLocal.set(huyaDeliveryToken, { localId, accountEpoch: huyaAccountEpoch })
+          this.localIdToHuyaDeliveryToken.set(localId, { token: huyaDeliveryToken, accountEpoch: huyaAccountEpoch })
         }
         if (huyaEchoKey) {
           this.registerHuyaEchoObservation(activeRoom, huyaAccountEpoch, huyaEchoKey, localId)
@@ -7775,13 +8115,39 @@ export class Session {
         continue
       }
       const result = this.danmakuProcessor.process(message, mediaTime)
-      if (result.kind === 'hide') continue
-      if (result.kind === 'merge') {
-        const update = (value: DanmakuMessage) => value.duplicateGroupId === result.groupId ? { ...value, duplicateCount: result.count } : value
-        for (let i = 0; i < visibleForChat.length; i++) visibleForChat[i] = update(visibleForChat[i]!)
-        for (let i = 0; i < overlayOut.length; i++) overlayOut[i] = update(overlayOut[i]!)
-        this.chatLog = this.chatLog.map(update)
-        merged = true
+      if (result.kind === 'hide' || result.kind === 'merge') {
+        if (result.kind === 'merge') {
+          const update = (value: DanmakuMessage) => value.duplicateGroupId === result.groupId ? { ...value, duplicateCount: result.count } : value
+          for (let i = 0; i < visibleForChat.length; i++) visibleForChat[i] = update(visibleForChat[i]!)
+          for (let i = 0; i < overlayOut.length; i++) overlayOut[i] = update(overlayOut[i]!)
+          this.chatLog = this.chatLog.map(update)
+          merged = true
+        }
+        const activeRoom = this.danmakuState.room
+        if (!message.selfSent && activeRoom) {
+          if (message.platform === 'huya') {
+            const tokenEntry = this.localIdToHuyaDeliveryToken.get(message.id)
+            if (tokenEntry) {
+              this.rememberDroppedCandidate(this.droppedHuyaCandidates, tokenEntry.token, {
+                stage: 'post-drain',
+                message,
+                room: activeRoom,
+                roomGeneration: this.danmakuGeneration,
+                accountEpoch: tokenEntry.accountEpoch,
+                at: this.now(),
+              })
+            }
+          } else if (message.platform === 'douyin' && message.douyinMessageId && this.activeDouyinSendHandles.size > 0) {
+            this.rememberDroppedCandidate(this.droppedDouyinCandidates, `${activeRoom}:${message.douyinMessageId}`, {
+              stage: 'post-drain',
+              message,
+              room: activeRoom,
+              roomGeneration: this.danmakuGeneration,
+              accountEpoch: this.douyinAccountEpoch,
+              at: this.now(),
+            })
+          }
+        }
         continue
       }
       const finalMessage: DanmakuMessage = result.groupId
@@ -7792,9 +8158,10 @@ export class Session {
         const echo = this.huyaEchoStates.get(compositeKey)
         if (echo) {
           if (echo.settled) continue
+          const settledMessage = finalMessage.selfSent ? finalMessage : { ...finalMessage, selfSent: true }
           echo.settled = true
-          echo.chatMessageId = finalMessage.id
-          echo.chatMessage = finalMessage
+          echo.chatMessageId = settledMessage.id
+          echo.chatMessage = settledMessage
           let matchedPending: PendingHuyaSend | null = null
           for (const pending of this.pendingHuyaSends.values()) {
             if (pending.status === 'accepted'
@@ -7806,27 +8173,13 @@ export class Session {
             }
           }
           if (matchedPending) {
-            if (matchedPending.timer !== null) clearTimeout(matchedPending.timer)
-            this.pendingHuyaSends.delete(matchedPending.localId)
-            const queuedIdx = overlayOut.findIndex(item => item.id === matchedPending!.localId)
-            if (queuedIdx >= 0) overlayOut.splice(queuedIdx, 1)
-            const tempIndex = this.chatLog.findIndex(item => item.id === matchedPending!.localId)
-            if (tempIndex >= 0) {
-              const copy = this.chatLog.slice()
-              copy[tempIndex] = finalMessage
-              this.chatLog = this.trimChatLog(copy)
-            } else {
-              this.chatLog = this.trimChatLog(this.chatLog.concat(finalMessage))
-            }
-            this.chatTotal += 1
+            this.commitMatchedHuyaPending(matchedPending, settledMessage, overlayOut)
             chatMutated = true
-            if (matchedPending.overlaySpawned) {
-              this.emitHuyaOverlayEvent({ kind: 'upgrade', id: matchedPending.localId, message: finalMessage })
-            } else {
-              overlayOut.push(finalMessage)
-            }
             continue
           }
+          visibleForChat.push(settledMessage)
+          overlayOut.push(settledMessage)
+          continue
         }
       }
       visibleForChat.push(finalMessage)
@@ -7915,6 +8268,7 @@ export class Session {
     this.releaseStorageSync?.()
     this.releaseFeatures?.()
     this.releaseLoginEvents?.()
+    this.releaseDouyinLoginEvent?.()
     this.releaseLiveSeal?.()
     this.releaseRecovered?.()
     this.releaseReadinessDrop?.()

@@ -867,13 +867,15 @@ describe('Session danmaku and sync', () => {
       expect(session.chatHistory().find(m => m.id === idTtl)).toBeUndefined()
       expect(session.chatCount()).toBe(2)
 
-      // 4) Merged duplicate real message NEVER borrows another user's row or double-increments chatTotal.
+      // 4a) Inline huyaEchoKey self-sent message is exempt from combo-merge, keeps selfSent: true, and settles cleanly without mutating another user's row.
       session.configureDanmakuProcessing({ duplicateMode: 'combo', duplicateWindowSeconds: 10 })
       sub.emit('danmaku', { room: 'huya:660000', platform: 'huya', text: '666', username: '路人甲', receivedAt: clock })
       expect(session.drainDanmaku()).toHaveLength(1)
       const countBeforeMerge = session.chatCount()
-      const idMerged = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '666', user: '回执真昵称', accountEpoch: 1 })!
-      session.confirmHuyaOptimisticSend({ localId: idMerged, accountEpoch: 1, echoKey: 'ek-merged' })
+      const idSelf666 = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '666', user: '回执真昵称', accountEpoch: 1 })!
+      expect(session.drainDanmaku().map(m => m.id)).toEqual([idSelf666])
+      session.markHuyaOverlaySpawned(idSelf666)
+      session.confirmHuyaOptimisticSend({ localId: idSelf666, accountEpoch: 1, echoKey: 'ek-self-666' })
       sub.emit('danmaku', {
         room: 'huya:660000',
         platform: 'huya',
@@ -882,17 +884,52 @@ describe('Session danmaku and sync', () => {
         receivedAt: clock,
         huyaDeliveryToken: 30,
         huyaAccountEpoch: 1,
-        huyaEchoKey: 'ek-merged',
+        huyaEchoKey: 'ek-self-666',
       })
-      expect(session.drainDanmaku()).toHaveLength(1) // Only the queued optimistic item; merged real message does not spawn standalone row.
-      expect(session.chatCount()).toBe(countBeforeMerge)
-      expect(session.chatHistory().find(m => m.user === '路人甲')?.duplicateCount).toBe(2)
+      expect(session.drainDanmaku()).toEqual([])
+      expect(session.chatCount()).toBe(countBeforeMerge + 1)
+      expect(session.chatHistory().find(m => m.user === '路人甲')?.duplicateCount).toBe(1)
+      expect(session.chatHistory().find(m => m.user === '回执真昵称' && m.text === '666')).toMatchObject({ selfSent: true })
+
+      // 4b) Slice message arriving WITHOUT inline huyaEchoKey gets combo-merged into 路人甲 (never marking 路人甲 selfSent),
+      // then late huya-echo-meta recovers the user's own standalone selfSent message and consumes pendingHuyaSends cleanly.
+      sub.emit('danmaku', { room: 'huya:660000', platform: 'huya', text: '777', username: '路人甲', receivedAt: clock })
+      expect(session.drainDanmaku()).toHaveLength(1)
+      const countBeforeLateMerge = session.chatCount()
+      const idLateMerged = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '777', user: '回执真昵称', accountEpoch: 1 })!
+      session.confirmHuyaOptimisticSend({ localId: idLateMerged, accountEpoch: 1, echoKey: 'ek-late-merged' })
+      sub.emit('danmaku', {
+        room: 'huya:660000',
+        platform: 'huya',
+        text: '777',
+        username: '回执真昵称',
+        receivedAt: clock,
+        huyaDeliveryToken: 31,
+        huyaAccountEpoch: 1,
+      })
+      // Drain merges unattributed 777 into 路人甲 while idLateMerged stays queued (not yet spawned).
+      expect(session.drainDanmaku().map(m => m.id)).toEqual([idLateMerged])
+      expect(session.chatHistory().find(m => m.user === '路人甲' && m.text === '777')).toMatchObject({ duplicateCount: 2 })
+      expect(session.chatHistory().find(m => m.user === '路人甲' && m.text === '777')?.selfSent).toBeUndefined()
+      // Late meta recovers user's own standalone row & bullet and consumes idLateMerged cleanly without double-spawning.
+      sub.emit('huya-echo-meta', {
+        room: 'huya:660000',
+        huyaDeliveryToken: 31,
+        huyaAccountEpoch: 1,
+        huyaEchoKey: 'ek-late-merged',
+      })
+      expect(session.chatCount()).toBe(countBeforeLateMerge + 1)
+      expect(session.chatHistory().find(m => m.id === idLateMerged)).toBeUndefined()
+      expect(session.chatHistory().find(m => m.user === '回执真昵称' && m.text === '777')).toMatchObject({ selfSent: true })
+      expect(session.drainDanmaku().map(m => ({ text: m.text, selfSent: m.selfSent }))).toEqual([{ text: '777', selfSent: true }])
 
       // 5) Account epoch advance retracts pending optimistic sends from older epoch cleanly.
-      expect(session.chatHistory().find(m => m.id === idMerged)).toBeDefined()
+      const idEpochStale = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '切号撤回', user: '回执真昵称', accountEpoch: 1 })!
+      const countBeforeEpoch = session.chatCount()
+      expect(session.chatHistory().find(m => m.id === idEpochStale)).toBeDefined()
       session.advanceHuyaAccountEpoch(2)
-      expect(session.chatHistory().find(m => m.id === idMerged)).toBeUndefined()
-      expect(session.chatCount()).toBe(countBeforeMerge)
+      expect(session.chatHistory().find(m => m.id === idEpochStale)).toBeUndefined()
+      expect(session.chatCount()).toBe(countBeforeEpoch)
 
       // 6) peerWaitHold holds temporary optimistic floating overlay too.
       await readySource(session, 'commentary', { url: 'https://example.test/commentary.mp4' })
@@ -935,5 +972,196 @@ describe('Session danmaku and sync', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('attributes selfSent across Douyu, Huya late-meta recovery, and Douyin both arrival orders without bypassing media scheduling', async () => {
+    let clock = 100_000
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage(), createSampler: () => null, now: () => clock })
+    sessions.push(session)
+
+    // --- 1) Douyu: UID-based selfSent attribution + filter/density/combo exemption + logout/switch clear ---
+    session.connectDanmaku('288016')
+    const douyuSub = StubDanmakuSubscription.instances.at(-1)!
+    douyuSub.emit('state', { room: '288016', state: 'connected' })
+    session.setDouyuSelfAccount('288016', '778899')
+    session.updateDanmakuSettings({ density: 0, filter: { blockedPatterns: ['屏蔽词'], blockedUsers: [] } })
+    session.configureDanmakuProcessing({ duplicateMode: 'combo', duplicateWindowSeconds: 10 })
+    douyuSub.emit('danmaku', { room: '288016', platform: 'douyu', text: '屏蔽词', username: '别人', sender: { uid: '111111' }, receivedAt: clock })
+    douyuSub.emit('danmaku', { room: '288016', platform: 'douyu', text: '屏蔽词', username: '我自己', sender: { uid: '778899' }, receivedAt: clock })
+    const douyuOut = session.drainDanmaku()
+    expect(douyuOut).toHaveLength(1)
+    expect(douyuOut[0]).toMatchObject({ user: '我自己', text: '屏蔽词', selfSent: true })
+
+    // Switching Douyu UID stops attributing old UID.
+    session.setDouyuSelfAccount('288016', '999999')
+    session.updateDanmakuSettings({ density: 1, filter: { blockedPatterns: [], blockedUsers: [] } })
+    douyuSub.emit('danmaku', { room: '288016', platform: 'douyu', text: '非当前号', username: '旧号', sender: { uid: '778899' }, receivedAt: clock })
+    expect(session.drainDanmaku()[0]?.selfSent).toBeUndefined()
+
+    // --- 2) Huya: pre-timeline filter drop respects scheduleTime on late meta; confirm->meta upgrades flying real bullet; post-drain before confirm avoids duplicate ---
+    await readySource(session, 'commentary', { url: 'https://example.test/commentary.mp4' })
+    const commentary = engine.element('commentary')
+    // Live-like rewind: commentary is at 10s while live seekableEnd is at 15s -> scheduleTime is 15s (future!).
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 15, currentTime: 10 })
+    setPaused(commentary, false)
+    session.connectDanmaku('huya:660000')
+    const huyaSub = StubDanmakuSubscription.instances.at(-1)!
+    huyaSub.emit('state', { room: 'huya:660000', state: 'connected' })
+    const overlayEvents: Array<{ kind: string; id: string; message?: { id: string; selfSent?: boolean } }> = []
+    session.subscribeHuyaOverlayEvents(event => overlayEvents.push(event))
+
+    // 2a) Pre-timeline filtered message recovers onto timeline (NOT immediate overlay) and waits until playhead reaches scheduleTime.
+    // Two delivery tokens carrying the same echoKey must stay idempotent and produce only ONE recovered message!
+    session.updateDanmakuSettings({ density: 0, filter: { blockedPatterns: ['过滤词'], blockedUsers: [] } })
+    huyaSub.emit('danmaku', {
+      room: 'huya:660000', platform: 'huya', text: '过滤词', username: '虎牙自己', receivedAt: clock,
+      huyaDeliveryToken: 701, huyaAccountEpoch: 1,
+    })
+    huyaSub.emit('danmaku', {
+      room: 'huya:660000', platform: 'huya', text: '过滤词', username: '虎牙自己', receivedAt: clock,
+      huyaDeliveryToken: 704, huyaAccountEpoch: 1,
+    })
+    expect(session.drainDanmaku()).toEqual([])
+    huyaSub.emit('huya-echo-meta', { room: 'huya:660000', huyaDeliveryToken: 701, huyaAccountEpoch: 1, huyaEchoKey: 'ek-pre-tl' })
+    huyaSub.emit('huya-echo-meta', { room: 'huya:660000', huyaDeliveryToken: 704, huyaAccountEpoch: 1, huyaEchoKey: 'ek-pre-tl' })
+    // Still at mediaTime=10 < scheduleTime=15: must NOT leak early!
+    expect(session.drainDanmaku()).toEqual([])
+    expect(session.chatHistory()).toHaveLength(0)
+    // Advance commentary to 15s -> now releases ONCE with selfSent: true!
+    commentary.currentTime = 15
+    const releasedPreTl = session.drainDanmaku()
+    expect(releasedPreTl).toHaveLength(1)
+    expect(releasedPreTl[0]).toMatchObject({ text: '过滤词', selfSent: true })
+    expect(session.chatHistory()).toHaveLength(1)
+
+    // 2b) Real bullet spawns without echoKey -> confirm arrives -> late meta upgrades ALREADY-FLYING real bullet AND retracts temp!
+    session.updateDanmakuSettings({ density: 1, filter: { blockedPatterns: [], blockedUsers: [] } })
+    const tempFlying = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '飞出后晚到meta', user: '虎牙自己', accountEpoch: 1 })!
+    expect(session.drainDanmaku().map(m => m.id)).toEqual([tempFlying])
+    session.markHuyaOverlaySpawned(tempFlying)
+    huyaSub.emit('danmaku', {
+      room: 'huya:660000', platform: 'huya', text: '飞出后晚到meta', username: '虎牙自己', receivedAt: clock,
+      huyaDeliveryToken: 702, huyaAccountEpoch: 1,
+    })
+    const realFlying = session.drainDanmaku()
+    expect(realFlying).toHaveLength(1)
+    expect(realFlying[0]?.selfSent).toBeUndefined()
+    session.markHuyaOverlaySpawned(realFlying[0]!.id)
+    session.confirmHuyaOptimisticSend({ localId: tempFlying, accountEpoch: 1, echoKey: 'ek-flying-late' })
+    overlayEvents.length = 0
+    huyaSub.emit('huya-echo-meta', { room: 'huya:660000', huyaDeliveryToken: 702, huyaAccountEpoch: 1, huyaEchoKey: 'ek-flying-late' })
+    expect(overlayEvents).toEqual([
+      expect.objectContaining({ kind: 'upgrade', id: realFlying[0]!.id, message: expect.objectContaining({ id: realFlying[0]!.id, selfSent: true }) }),
+      { kind: 'retract', id: tempFlying },
+    ])
+
+    // 2c) Post-drain combo-merge recovered BEFORE confirm (queued in pendingImmediateOverlay): subsequent confirm must NOT double-spawn!
+    session.configureDanmakuProcessing({ duplicateMode: 'combo', duplicateWindowSeconds: 10 })
+    huyaSub.emit('danmaku', { room: 'huya:660000', platform: 'huya', text: '双发防重', username: '路人乙', receivedAt: clock })
+    expect(session.drainDanmaku()).toHaveLength(1)
+    const tempDupGuard = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '双发防重', user: '虎牙自己', accountEpoch: 1 })!
+    expect(session.drainDanmaku().map(m => m.id)).toEqual([tempDupGuard])
+    session.markHuyaOverlaySpawned(tempDupGuard)
+    huyaSub.emit('danmaku', {
+      room: 'huya:660000', platform: 'huya', text: '双发防重', username: '虎牙自己', receivedAt: clock,
+      huyaDeliveryToken: 703, huyaAccountEpoch: 1,
+    })
+    expect(session.drainDanmaku()).toEqual([]) // Merged into 路人乙
+    huyaSub.emit('huya-echo-meta', { room: 'huya:660000', huyaDeliveryToken: 703, huyaAccountEpoch: 1, huyaEchoKey: 'ek-nodup' })
+    // Confirm runs BEFORE next drainDanmaku -> must drop queued duplicate and upgrade flying temp in-place!
+    overlayEvents.length = 0
+    session.confirmHuyaOptimisticSend({ localId: tempDupGuard, accountEpoch: 1, echoKey: 'ek-nodup' })
+    expect(session.drainDanmaku()).toEqual([])
+    expect(overlayEvents).toEqual([
+      expect.objectContaining({ kind: 'upgrade', id: tempDupGuard, message: expect.objectContaining({ text: '双发防重', selfSent: true }) }),
+    ])
+
+    // --- 3) Douyin: HTTP-first, WS-first, pre-timeline filter/density recovery, post-drain combo recovery, and generation/epoch guards ---
+    session.connectDanmaku('douyin:100')
+    const dySub = StubDanmakuSubscription.instances.at(-1)!
+    dySub.emit('state', { room: 'douyin:100', state: 'connected' })
+    session.configureDanmakuProcessing({ duplicateMode: 'combo', duplicateWindowSeconds: 10 })
+    session.updateDanmakuSettings({ density: 1, filter: { blockedPatterns: [], blockedUsers: [] } })
+
+    // 3a) HTTP-first
+    const h1 = session.beginDouyinSend('douyin:100')!
+    session.finishDouyinSend(h1, { messageId: '9001' })
+    dySub.emit('danmaku', {
+      id: 'douyin:555:9001', room: 'douyin:100', platform: 'douyin', text: '抖音先回执', username: '我', receivedAt: clock,
+      douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true },
+    })
+    expect(session.drainDanmaku()[0]).toMatchObject({ text: '抖音先回执', selfSent: true })
+
+    // 3b) WS-first (already flying on screen -> finishDouyinSend upgrades row + emits overlay upgrade)
+    const h2 = session.beginDouyinSend('douyin:100')!
+    dySub.emit('danmaku', {
+      id: 'douyin:555:9002', room: 'douyin:100', platform: 'douyin', text: '抖音先回传', username: '我', receivedAt: clock,
+      douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true },
+    })
+    const dyFlying = session.drainDanmaku()
+    expect(dyFlying).toHaveLength(1)
+    expect(dyFlying[0]?.selfSent).toBeUndefined()
+    overlayEvents.length = 0
+    session.finishDouyinSend(h2, { messageId: '9002' })
+    expect(session.chatHistory().find(m => m.id === dyFlying[0]!.id)?.selfSent).toBe(true)
+    expect(overlayEvents).toEqual([
+      expect.objectContaining({ kind: 'upgrade', id: dyFlying[0]!.id, message: expect.objectContaining({ id: dyFlying[0]!.id, selfSent: true }) }),
+    ])
+
+    // 3c) WS-first pre-timeline filter/density drop while in-flight -> restores onto timeline respecting scheduleTime
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 26, currentTime: 20 })
+    setPaused(commentary, false)
+    session.updateDanmakuSettings({ density: 0, filter: { blockedPatterns: ['屏蔽抖音'], blockedUsers: [] } })
+    const h3 = session.beginDouyinSend('douyin:100')!
+    dySub.emit('danmaku', {
+      id: 'douyin:555:9003', room: 'douyin:100', platform: 'douyin', text: '屏蔽抖音', username: '我', receivedAt: clock,
+      douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true },
+    })
+    expect(session.drainDanmaku()).toEqual([])
+    session.finishDouyinSend(h3, { messageId: '9003' })
+    expect(session.drainDanmaku()).toEqual([]) // Still at 20s < 26s!
+    commentary.currentTime = 26
+    expect(session.drainDanmaku()).toMatchObject([{ text: '屏蔽抖音', selfSent: true }])
+
+    // 3d) WS-first post-drain combo-merge while in-flight -> recovers standalone selfSent row without marking other user's row
+    session.updateDanmakuSettings({ density: 1, filter: { blockedPatterns: [], blockedUsers: [] } })
+    dySub.emit('danmaku', {
+      id: 'douyin:555:9010', room: 'douyin:100', platform: 'douyin', text: '牛啊', username: '路人丙', receivedAt: clock,
+      douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true },
+    })
+    expect(session.drainDanmaku()).toHaveLength(1)
+    const h4 = session.beginDouyinSend('douyin:100')!
+    dySub.emit('danmaku', {
+      id: 'douyin:555:9011', room: 'douyin:100', platform: 'douyin', text: '牛啊', username: '我', receivedAt: clock,
+      douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true },
+    })
+    expect(session.drainDanmaku()).toEqual([])
+    expect(session.chatHistory().find(m => m.user === '路人丙')?.duplicateCount).toBe(2)
+    session.finishDouyinSend(h4, { messageId: '9011' })
+    expect(session.chatHistory().find(m => m.user === '路人丙')?.selfSent).toBeUndefined()
+    expect(session.drainDanmaku()).toMatchObject([{ text: '牛啊', user: '我', selfSent: true }])
+
+    // 3e) Stale handle rejected after clearDouyinSelfHistory() AND after leaving + re-entering SAME room
+    const hCleared = session.beginDouyinSend('douyin:100')!
+    session.clearDouyinSelfHistory()
+    session.finishDouyinSend(hCleared, { messageId: '9020' })
+    dySub.emit('danmaku', {
+      id: 'douyin:555:9020', room: 'douyin:100', platform: 'douyin', text: '旧号回执', username: '旧', receivedAt: clock,
+      douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true },
+    })
+    expect(session.drainDanmaku()[0]?.selfSent).toBeUndefined()
+
+    const hReenter = session.beginDouyinSend('douyin:100')!
+    session.disconnectDanmaku()
+    session.connectDanmaku('douyin:100')
+    const dySub2 = StubDanmakuSubscription.instances.at(-1)!
+    dySub2.emit('state', { room: 'douyin:100', state: 'connected' })
+    session.finishDouyinSend(hReenter, { messageId: '9021' })
+    dySub2.emit('danmaku', {
+      id: 'douyin:555:9021', room: 'douyin:100', platform: 'douyin', text: '重进同房旧回执', username: '旧', receivedAt: clock,
+      douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true },
+    })
+    expect(session.drainDanmaku()[0]?.selfSent).toBeUndefined()
   })
 })

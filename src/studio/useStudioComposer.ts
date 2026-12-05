@@ -30,7 +30,7 @@ import { subscribeLoginStateChanged } from '../core/loginEvents'
  * `canSend` is main's own check of the send credentials, which is stricter than the website
  * login `loggedIn` reports. Absent (an older main) means unknown, treated as able to try.
  */
-type ActiveAccount = { id: string; label: string; loggedIn: boolean; busy: boolean; canSend: boolean | null; missing: string[] }
+type ActiveAccount = { id: string; label: string; uid: string | null; loggedIn: boolean; busy: boolean; canSend: boolean | null; missing: string[] }
 type SendMode = 'message' | 'repeat'
 type SendOperation = { context: number; draftVersion: number | null }
 
@@ -94,7 +94,9 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
   const applyAccountsSnapshot = useCallback((snapshot: DouyuAccountsSnapshot) => {
     const selected = snapshot.accounts.find((item) => item.id === snapshot.activeAccountId)
     const current = selected && typeof selected.id === 'string' && typeof selected.label === 'string'
-      ? { id: selected.id, label: selected.label, loggedIn: selected.login?.loggedIn === true, busy: selected.busy === true,
+      ? { id: selected.id, label: selected.label,
+        uid: selected.login?.loggedIn === true && typeof selected.uid === 'string' && /^[1-9][0-9]{0,19}$/.test(selected.uid) ? selected.uid : null,
+        loggedIn: selected.login?.loggedIn === true, busy: selected.busy === true,
         canSend: typeof selected.login?.canSend === 'boolean' ? selected.login.canSend : null,
         missing: Array.isArray(selected.login?.missingCredentialFields)
           ? selected.login.missingCredentialFields.filter((name: unknown): name is string => typeof name === 'string' && /^[A-Za-z_]{1,32}$/.test(name))

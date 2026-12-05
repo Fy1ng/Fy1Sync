@@ -5,7 +5,7 @@
  * second box. Nothing here sends on its own: a reply or a filled favorite is a draft.
  */
 
-import { createContext, useCallback, useContext, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { buildReplyDraft } from '../core/messageComposition'
 import { useStudioComposer, type StudioComposer } from './useStudioComposer'
@@ -27,6 +27,13 @@ export function ComposerProvider({ children }: { children: React.ReactNode }): R
   const composer = useStudioComposer({ connected: danmaku.connected, room: danmaku.room })
   const [focusRequest, setFocusRequest] = useState(0)
   const { draft, setDraft } = composer
+  const douyuRoom = danmaku.room && /^[1-9]\d{0,11}$/.test(danmaku.room) ? danmaku.room : null
+  const douyuUid = composer.account?.loggedIn ? composer.account.uid : null
+  const roomGeneration = danmaku.roomGeneration
+  useEffect(() => {
+    session.setDouyuSelfAccount(douyuRoom, douyuUid)
+    return () => { session.setDouyuSelfAccount(null, null) }
+  }, [session, douyuRoom, douyuUid, roomGeneration])
   const reply = useCallback((user: string) => {
     let mention: string
     try { mention = buildReplyDraft(user, '') } catch (caught) { session.notice('warn', '回复对象无效，请检查用户名', caught); return }

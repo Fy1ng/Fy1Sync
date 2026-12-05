@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ErrorText } from '../ui/ErrorDetails'
 import { errorDetails, displayError, type ErrorDetails } from '../core/errorDetails'
 import { apiClient } from '../app/apiClient'
+import { useOptionalSession } from '../app/SessionContext'
 import { DOUYIN_LOGIN_CHANGED_EVENT, DOUYIN_MESSAGE_LIMIT, douyinMessageText, type DouyinMessageOutcome, type DouyinSendState } from '../core/douyinMessage'
 
 type AccountState = DouyinSendState & { detail?: ErrorDetails }
@@ -9,6 +10,7 @@ type MessageNotice = DouyinMessageOutcome & { detail?: ErrorDetails }
 
 /** Independent of Douyu accounts, affixes, automation and write preferences. */
 export function DouyinComposer({ room, connected, onLogin }: { room: string; connected: boolean; onLogin: () => void }): React.ReactNode {
+  const session = useOptionalSession()
   const [account, setAccount] = useState<AccountState | null>(null)
   const [accountFailure, setAccountFailure] = useState<unknown>(null)
   const [draft, setDraft] = useState('')
@@ -37,11 +39,12 @@ export function DouyinComposer({ room, connected, onLogin }: { room: string; con
     // a different verified identity or an explicit local logout establishes a change.
     if (identity.current !== null && (uid !== null && identity.current !== uid || signedOut)) {
       context.current++; version.current++; setDraft(''); setNotice(null)
+      session?.clearDouyinSelfHistory()
     }
     if (uid !== null || signedOut) identity.current = uid
     setAccount(next)
     setAccountFailure(result.ok ? next.detail ?? null : result)
-  }, [])
+  }, [session])
 
   useEffect(() => {
     mounted.current = true
@@ -71,8 +74,20 @@ export function DouyinComposer({ room, connected, onLogin }: { room: string; con
     inFlight.current = true
     setPending(true); setNotice(null)
     const operation = context.current, draftVersion = version.current
+    const sendHandle = session?.beginDouyinSend(current.room) ?? null
+    let finalized = false
+    const finalizeSend = (messageId?: string) => {
+      if (finalized) return
+      finalized = true
+      if (sendHandle) session?.finishDouyinSend(sendHandle, messageId ? { messageId } : undefined)
+    }
     try {
       const result = await apiClient.sendDouyinMessage({ room:current.room, expectedUid:current.account.uid, text })
+      const acceptedMessageId = result.ok && result.value?.status === 'accepted' && typeof result.value.messageId === 'string'
+        ? result.value.messageId
+        : undefined
+      // Attribute before UI mount/context guards: Session validates room generation and account epoch independently.
+      finalizeSend(acceptedMessageId)
       if (!mounted.current || context.current !== operation || latest.current.room !== current.room) return
       const value = result.ok ? result.value : { status:'waiting-user' as const, message:result.message, nextAllowedAt:null, detail:errorDetails(result) }
       if (!value || !['accepted','waiting-user','failed'].includes(value.status) || typeof value.message !== 'string') throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
@@ -81,8 +96,9 @@ export function DouyinComposer({ room, connected, onLogin }: { room: string; con
       if (value.status === 'accepted' && version.current === draftVersion) { version.current++; setDraft('') }
       else if (value.status !== 'accepted') void refresh(true)
     } catch (caught) {
+      finalizeSend()
       if (mounted.current && context.current === operation) setNotice({ status:'waiting-user', message:'未能确认发送结果。请先到官方直播间核对，不要重复发送。', nextAllowedAt:null, detail:errorDetails(caught) })
-    } finally { inFlight.current = false; if (mounted.current) setPending(false) }
+    } finally { finalizeSend(); inFlight.current = false; if (mounted.current) setPending(false) }
   }
   const editable = connected && account?.loggedIn === true && account?.canSend === true
   const invalid = draft.length > 0 && !douyinMessageText(draft)
