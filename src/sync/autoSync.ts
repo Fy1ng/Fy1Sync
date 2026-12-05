@@ -961,22 +961,30 @@ export class AutoSyncController {
       samples[role]++
       inspectPlayback()
       lastReadingAt[role] = -Infinity
-      if (outcome.status === 'success' && outcome.reading.confidence >= minConfidence
+      if (outcome.status === 'success'
+        && Number.isFinite(outcome.reading.confidence)
+        && outcome.reading.confidence >= minConfidence
         && parseCountdown(outcome.reading.text, this.options.jumpOptions?.format) === outcome.reading.seconds) {
-        const value = outcome.reading.seconds, mediaTime = outcome.reading.mediaTime
+        const value = outcome.reading.seconds, mediaTime = outcome.reading.mediaTime, wallTime = outcome.reading.wallTime
         const previous = lastSeconds[role], previousMedia = lastMediaTime[role]
+        const finiteMediaTime = Number.isFinite(mediaTime)
+        const finiteWallTime = Number.isFinite(wallTime)
         // Invalidate on the first contrary frame, before the detector waits for
         // confirmation. Otherwise a peer callback could finish on the old chain.
         if ((previous !== null && (value > previous || previous - value > 1))
-          || (previousMedia !== null && (mediaTime < previousMedia
+          || (finiteMediaTime && previousMedia !== null && (mediaTime < previousMedia
             || mediaTime - previousMedia > (this.options.jumpOptions?.jumpIntervalRange?.[1] ?? 2.5)))) resetEvidence()
+        if (!finiteMediaTime || !finiteWallTime) return
         lastSeconds[role] = value
         lastMediaTime[role] = mediaTime
         const receivedAt = this.now()
-        const capturedAge = (this.deps.readingClock?.() ?? receivedAt) - outcome.reading.wallTime
+        const capturedAge = (this.deps.readingClock?.() ?? receivedAt) - wallTime
         // Capture age is measured in the frame clock's epoch, then translated
         // onto the run clock. Time since arrival must still age the evidence.
         if (Number.isFinite(capturedAge) && capturedAge >= 0) lastReadingAt[role] = receivedAt - capturedAge
+      } else if (outcome.status === 'success'
+        && (!Number.isFinite(outcome.reading.mediaTime) || !Number.isFinite(outcome.reading.wallTime))) {
+        return
       }
       const pushed = detectors[role].push(outcome)
       if (pushed.dropped === 'not-decrement' || pushed.dropped === 'abnormal-interval') {
