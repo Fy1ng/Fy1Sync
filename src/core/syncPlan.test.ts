@@ -208,6 +208,21 @@ describe('planOffsetChange', () => {
     })
     expect(alreadyAhead.seeks[0]).toMatchObject({ from: 97, to: 97, requested: 99, clamped: true, shortfall: 2 })
   })
+
+  it('preserves unrounded exactTo targets for sub-millisecond seek deltas alongside rounded display fields', () => {
+    const plan = planOffsetChange({
+      nextOffset: 0.01,
+      applied: NO_REWIND,
+      snapshots: {
+        official: vod('official', 100.0004),
+        commentary: vod('commentary', 100),
+      },
+    })
+    expect(plan.seeks).toHaveLength(1)
+    expect(plan.seeks[0]?.to).toBe(99.99)
+    expect(plan.seeks[0]?.exactTo).toBeCloseTo(99.9904, 6)
+    expect(Math.abs(100.0004 - plan.seeks[0]!.exactTo!)).toBeCloseTo(0.01, 6)
+  })
 })
 
 describe('helpers', () => {

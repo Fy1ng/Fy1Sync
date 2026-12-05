@@ -46,7 +46,14 @@ const applicationMetadata = JSON.parse(extractFile(path.join(resources, 'app.asa
 if (applicationMetadata.name !== 'fy1sync' || applicationMetadata.version !== version) throw new Error('Unexpected Fy1Sync application metadata')
 if (!(await stat(path.join(directory, 'Fy1Sync.exe'))).isFile()) throw new Error('Fy1Sync executable is missing')
 for (const name of asar) {
-  if (!/^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|network-runtime)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2))$/.test(name)) throw new Error('Unexpected ASAR entry: ' + name)
+  if (!/^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|network-runtime)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/(?:[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2)|live-action-span-[A-Za-z0-9_-]+\.bin))$/.test(name)) throw new Error('Unexpected ASAR entry: ' + name)
+}
+const spanAsarEntries = asar.filter(name => /^client\/assets\/live-action-span-[A-Za-z0-9_-]+\.bin$/.test(name))
+if (spanAsarEntries.length !== 1) throw new Error(`Expected exactly 1 packaged SPAN weights entry in ASAR, found ${spanAsarEntries.length}`)
+const spanManifest = JSON.parse(await readFile(path.join(root, 'src', 'media', 'upscale', 'models', 'live-action-span.json'), 'utf8'))
+const spanAsarBytes = extractFile(path.join(resources, 'app.asar'), spanAsarEntries[0])
+if (spanAsarBytes.length !== spanManifest.bytes || createHash('sha256').update(spanAsarBytes).digest('hex') !== spanManifest.sha256) {
+  throw new Error('Packaged SPAN weights in ASAR differ from live-action-span.json')
 }
 const loginCardEntry = extractFile(path.join(resources, 'app.asar'), 'electron/login-card-preload.cjs')
 if (!loginCardEntry.length || !loginCardEntry.equals(await readFile(path.join(root, 'dist', 'electron', 'login-card-preload.cjs')))) throw new Error('The isolated login preload is missing or differs from the verified build')

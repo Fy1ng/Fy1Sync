@@ -1,5 +1,5 @@
 /**
- * Hand port of AMD FidelityFX FSR 1.0.2, RGB EASU + RCAS (0.2 stops, denoise on).
+ * Hand port of AMD FidelityFX FSR 1.0.2, RGB EASU + RCAS (1.0 stops, denoise on).
  * Reference mpv hook: agyild, FSR.glsl, revision f1794d720013ccd9c5c86a0f20fddd71e0375f94:
  * https://gist.github.com/agyild/82219c545228d70c5604f865ce0b0ce5
  * RGB reference: GPUOpen-Effects/FidelityFX-FSR, ffx-fsr/ffx_fsr1.h,
@@ -12,6 +12,8 @@
  * params.outputSize. EASU positions are integer output pixel coordinates. Sampling
  * the crop into its own texture keeps every kernel tap inside the selected region.
  */
+
+export const RCAS_STOPS = 1.0
 
 export const FSR_WGSL = /* wgsl */ `
 fn fsrLuma(c: vec3f) -> f32 {
@@ -122,7 +124,7 @@ fn rcas(position: vec2i) -> vec3f {
   let hitMin = min(minimum, e) / max(4.0 * maximum, vec3f(0.000001));
   let hitMax = (vec3f(1.0) - max(maximum, e)) / min(4.0 * minimum - vec3f(4.0), vec3f(-0.000001));
   let lobes = max(-hitMin, hitMax);
-  let lobe = max(-0.1875, min(max(max(lobes.r, lobes.g), lobes.b), 0.0)) * exp2(-0.2) * denoise;
+  let lobe = max(-0.1875, min(max(max(lobes.r, lobes.g), lobes.b), 0.0)) * exp2(-${RCAS_STOPS.toFixed(1)}) * denoise;
   return clamp((lobe * (b + d + h + f) + e) * fsrMedRcp(4.0 * lobe + 1.0), vec3f(0.0), vec3f(1.0));
 }
 `

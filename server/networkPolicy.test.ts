@@ -1,5 +1,55 @@
 import { describe, expect, it, vi } from 'vitest'
-import { NetworkPolicy, parseProxyResult, routeCandidates, routeUsesRemoteDns, type DomesticRouting } from './networkPolicy'
+import { DEFAULT_MEDIA_NETWORK, type MediaNetworkOptions } from './mediaNetworkOptions'
+import { NetworkPolicy, parseProxyResult, routeCandidates, routeUsesRemoteDns, twitchDirectSegmentTarget, type DomesticRouting } from './networkPolicy'
+
+describe('twitch direct segment routing', () => {
+  const segment = 'https://cdn-a.hls.ttvnw.net/live/segment.ts'
+
+  it.each(['https://gql.twitch.tv/gql', 'https://usher.ttvnw.net/live.m3u8', 'https://twitch.tv/cdn', 'https://hls.ttvnw.net/segment.ts',
+    'https://cdn.hls.ttvnw.net.evil.invalid/segment.ts', 'http://cdn.hls.ttvnw.net/segment.ts', 'broken'])('excludes %s from segment routing', url => {
+    expect(twitchDirectSegmentTarget(url)).toBe(false)
+  })
+
+  it('tries direct only for Twitch segment hosts, tracks cooldown per session and reuses the base route', async () => {
+    let now = 0
+    const lookup = vi.fn(async (_url: string) => 'PROXY system.invalid:3128; SOCKS5 backup.invalid')
+    const policy = new NetworkPolicy(lookup, () => 'direct', () => now, undefined, undefined, () => ({ ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true }))
+    const context = policy.mediaContext('twitch')
+    const segmentOptions = { resourceKind: 'segment' } as const
+    for (const kind of ['playlist', 'key', 'other'] as const) {
+      expect(await context.route(segment, { resourceKind: kind })).toMatchObject({ kind: 'http' })
+    }
+    expect(await context.route(segment)).toMatchObject({ kind: 'http' })
+    const direct = await context.route(segment, segmentOptions)
+    expect(twitchDirectSegmentTarget('https://CDN-A.HLS.TTVNW.NET/a')).toBe(true)
+    expect(direct).toMatchObject({ kind: 'direct', allowFallbackOnFailure: true, connectTimeoutMs: 4000, dnsProxyRoute: { kind: 'http' } })
+    const [candidate, proxy, backup] = routeCandidates(direct)
+    expect(candidate?.onFallback).toBe(direct.onFallback)
+    expect(candidate?.dnsProxyRoute).toBe(direct.dnsProxyRoute)
+    expect(proxy).toMatchObject({ proxyUrl: 'http://system.invalid:3128/' })
+    expect(backup).toMatchObject({ proxyUrl: 'socks5://backup.invalid:1080' })
+    candidate?.onFallback?.()
+    expect(await context.route(segment, segmentOptions)).toBe(direct.dnsProxyRoute)
+    expect(await context.route(segment.replace('segment.ts', 'next.ts'), segmentOptions)).toMatchObject({ kind: 'http' })
+    expect(await context.route(segment.replace('cdn-a', 'cdn-b'), segmentOptions)).toMatchObject({ kind: 'direct' })
+    for (const target of ['https://gql.twitch.tv/gql', 'https://usher.ttvnw.net/live.m3u8']) {
+      expect(await context.route(target, segmentOptions)).toMatchObject({ kind: 'http' })
+    }
+    expect(await policy.mediaContext('twitch').route(segment, segmentOptions)).toMatchObject({ kind: 'direct' })
+    expect(await policy.mediaContext('youtube').route(segment, segmentOptions)).toMatchObject({ kind: 'http' })
+    now = 119_999
+    expect(await context.route(segment, segmentOptions)).toMatchObject({ kind: 'http' })
+    now = 120_000
+    expect(await context.route(segment, segmentOptions)).toMatchObject({ kind: 'direct' })
+    expect(lookup.mock.calls.filter(([url]) => url === segment)).toHaveLength(1)
+  })
+
+  it.each(['DIRECT', 'SOCKS4 proxy.invalid'])('keeps the original %s route for Twitch segments', async result => {
+    const policy = new NetworkPolicy(async () => result, () => 'direct', undefined, undefined, undefined,
+      () => ({ ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true }))
+    expect(await policy.mediaContext('twitch').route(segment, { resourceKind: 'segment' })).toEqual(parseProxyResult(result))
+  })
+})
 
 describe('system proxy route policy', () => {
   it.each([
@@ -146,5 +196,40 @@ describe('system proxy route policy', () => {
       .toEqual({ type: 'SOCKS', fallbackReason: 'socks4-unsupported' })
     expect(await new NetworkPolicy(async () => 'SOCKS5 proxy.invalid:1080; PROXY other.invalid:8080; DIRECT', () => 'system').summary())
       .toEqual({ type: 'PAC' })
+  })
+
+  it('routes YouTube and Twitch media through dedicated platform proxies in platform mode without bleeding into domestic or service contexts', async () => {
+    const resolve = vi.fn(async () => 'PROXY 127.0.0.1:9999')
+    let media: MediaNetworkOptions = {
+      ...DEFAULT_MEDIA_NETWORK,
+      routing: 'platform',
+      youtubeProxyUrl: 'http://yt-user:yt-pass@127.0.0.1:7891',
+      twitchProxyUrl: 'socks5://127.0.0.1:7892',
+      fallbackDirect: true,
+    }
+    const policy = new NetworkPolicy(resolve, () => 'direct', Date.now, 15_000, undefined, () => media)
+
+    expect(await policy.mediaContext('youtube').route('https://www.youtube.com/watch?v=1')).toEqual({
+      kind: 'http',
+      proxyUrl: 'http://yt-user:yt-pass@127.0.0.1:7891/',
+      alternatives: [{ kind: 'direct' }],
+    })
+    expect(await policy.mediaContext('twitch').route('https://gql.twitch.tv/gql')).toEqual({
+      kind: 'socks5',
+      proxyUrl: 'socks5://127.0.0.1:7892',
+      alternatives: [{ kind: 'direct' }],
+    })
+    // Domestic platforms, direct, null and non-media service contexts must never use YouTube/Twitch dedicated proxies.
+    for (const domestic of ['douyu', 'bilibili', 'huya', 'douyin'] as const) {
+      expect(await policy.mediaContext(domestic).route(`https://www.${domestic}.com/`)).toEqual({ kind: 'direct' })
+    }
+    expect(await policy.mediaContext('direct').route('https://example.invalid/live.flv')).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/', alternatives: [{ kind: 'direct' }] })
+    expect(await policy.context('youtube').route('https://www.youtube.com/')).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
+    expect(await policy.context('twitch').route('https://gql.twitch.tv/')).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
+
+    // Leaving youtubeProxyUrl empty falls back cleanly to system proxy while twitchProxyUrl still applies.
+    media = { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', twitchProxyUrl: 'socks5://127.0.0.1:7892' }
+    expect(await policy.mediaContext('youtube').route('https://www.youtube.com/')).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
+    expect(await policy.mediaContext('twitch').route('https://gql.twitch.tv/')).toEqual({ kind: 'socks5', proxyUrl: 'socks5://127.0.0.1:7892' })
   })
 })

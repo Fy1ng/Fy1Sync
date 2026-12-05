@@ -1,6 +1,6 @@
 /** Shared domain types for Stream Sync Player. */
 
-import type { QualityOption as SourceQualityOption } from '../../server/platforms/types'
+import type { QualityOption as SourceQualityOption, VideoCodec } from '../../server/platforms/types'
 
 /** The two media roles the app aligns. */
 export type SourceRole = 'official' | 'commentary'
@@ -30,12 +30,14 @@ export type MediaDescriptor = {
   /** Resolver quality choices restart acquisition; they are not hls.js ABR levels. */
   sourceQualities?: SourceQualityOption[]
   sourceQuality?: string
-  /** Actual video codec of the attached rendition when it requires HEVC verification. */
-  videoCodec?: 'hevc'
+  /** Actual video codec of the attached rendition when it requires codec-aware verification. */
+  videoCodec?: VideoCodec
   /** Actual audio codec when the attached rendition carries Dolby E-AC-3 audio. */
   audioCodec?: 'eac3'
   /** Local buffer generation of the attached stream; unchanged on buffer-preserving no-ops. */
   bufferGeneration?: number
+  /** Immutable Acquisition producer identity; constant across internal reconnects and URL/codec rotations. */
+  producerId?: number
   /** Latest sanitized resolver/downgrade notes bound to this attached rendition. */
   sourceNotes?: string[]
   /** Confirmed room of this video, independent of the danmaku subscription. */

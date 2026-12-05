@@ -32,4 +32,30 @@ describe('camera load adaptation', () => {
     for (let i = 0; i < 120; i++) expect(controller.observe(20, 1000 / 30)).toBeNull()
     expect(controller.tier).toBe('quality')
   })
+
+  it('ignores normal 60fps IPC queue-latency without frame drops, but downgrades on real drops or severe stalls', () => {
+    const steady = new DegradeController('quality')
+    for (let i = 0; i < 120; i++) {
+      expect(steady.observe(28, 1000 / 60, { timing: 'queue-latency', droppedFrame: false, queueDepth: 1 })).toBeNull()
+    }
+    expect(steady.tier).toBe('quality')
+
+    const dropping = new DegradeController('quality')
+    for (let i = 0; i < 59; i++) {
+      expect(dropping.observe(30, 1000 / 60, { timing: 'queue-latency', droppedFrame: true, queueDepth: 1 })).toBeNull()
+    }
+    expect(dropping.observe(30, 1000 / 60, { timing: 'queue-latency', droppedFrame: true, queueDepth: 1 })).toBe('performance')
+
+    const stalled = new DegradeController('performance')
+    for (let i = 0; i < 59; i++) {
+      expect(stalled.observe(65, 1000 / 60, { timing: 'queue-latency', droppedFrame: false, queueDepth: 1 })).toBeNull()
+    }
+    expect(stalled.observe(65, 1000 / 60, { timing: 'queue-latency', droppedFrame: false, queueDepth: 1 })).toBe('off')
+
+    const forced = new DegradeController('quality')
+    expect(forced.force('performance')).toBe(true)
+    expect(forced.tier).toBe('performance')
+    expect(forced.force('quality')).toBe(false)
+    expect(forced.tier).toBe('performance')
+  })
 })

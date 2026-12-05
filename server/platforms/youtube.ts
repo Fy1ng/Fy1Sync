@@ -2,7 +2,7 @@ import { StreamFailureError } from '../networkFailure'
 import { diagnosticDetails } from '../errorDetails'
 /** YouTube live metadata is acquired by the main process's isolated yt-dlp runner. */
 
-import { failure, MANUAL_URL_HINT, type QualityOption, type ResolvedStream, type ResolveResult, type ResolverDeps } from './types'
+import { failure, MANUAL_URL_HINT, type QualityOption, type ResolvedStream, type ResolveResult, type ResolverDeps, type YouTubeLowBitrateCodec } from './types'
 
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com'])
 const SHORT_HOSTS = new Set(['youtu.be', 'www.youtu.be'])
@@ -75,11 +75,51 @@ function httpUrl(value: unknown): value is string {
   } catch { return false }
 }
 
-function separatedVideoCodecRank(vcodec: string, height: number): number {
-  if (/^(?:avc1|h264)/i.test(vcodec)) return height <= 1080 ? 3 : 2
-  if (/^vp0?9(?:\.|$)/i.test(vcodec)) return height <= 1080 ? 2 : 3
-  if (/^av01(?:\.|$)/i.test(vcodec)) return 1
+export type YouTubeCodecName = 'av1' | 'vp9' | 'h264'
+
+export function youtubeVideoCodec(vcodec: string): YouTubeCodecName | undefined {
+  if (/^(?:avc1|h264)/i.test(vcodec)) return 'h264'
+  if (/^vp0?9(?:\.|$)/i.test(vcodec)) return 'vp9'
+  if (/^av01(?:\.|$)/i.test(vcodec)) return 'av1'
+  return undefined
+}
+
+function publicYoutubeCodec(vcodec: string): YouTubeLowBitrateCodec | undefined {
+  const codec = youtubeVideoCodec(vcodec)
+  return codec === 'av1' || codec === 'vp9' ? codec : undefined
+}
+
+function compatibleCodecRank(vcodec: string): number {
+  const codec = youtubeVideoCodec(vcodec)
+  return codec === 'h264' ? 3 : codec === 'vp9' ? 2 : codec === 'av1' ? 1 : 0
+}
+
+function separatedVideoCodecRank(vcodec: string, height: number, preferLowBitrate = false, preferHardwareCodecs = true): number {
+  const codec = youtubeVideoCodec(vcodec)
+  if (codec === 'h264') return preferLowBitrate ? 1 : height <= 1080 ? 3 : 2
+  if (codec === 'vp9') return preferLowBitrate ? (preferHardwareCodecs ? 2 : 3) : height <= 1080 ? 2 : 3
+  if (codec === 'av1') return preferLowBitrate ? (preferHardwareCodecs ? 3 : 2) : 1
   return 0
+}
+
+function bitrateOrder(a: number, b: number, preferLowBitrate: boolean): number {
+  return preferLowBitrate ? (a || Infinity) - (b || Infinity) : b - a
+}
+
+function formatLabel({ height, fps }: YouTubeFormat): string {
+  return `${height}p${fps > 30 ? Math.round(fps) : ''}`
+}
+
+function qualityOptionFor(item: YouTubeFormat, label = formatLabel(item)): QualityOption {
+  const codec = publicYoutubeCodec(item.vcodec)
+  return {
+    id: item.format_id,
+    label,
+    height: item.height,
+    ...(item.fps ? { fps: item.fps } : {}),
+    ...(item.adaptive ? { adaptive: true } : {}),
+    ...(codec ? { videoCodec: codec } : {}),
+  }
 }
 
 /** P2 uses muxed H.264/AAC HLS so one copy-only ffmpeg input retains both tracks. */
@@ -100,7 +140,13 @@ export function youtubeFormats(info: unknown): YouTubeFormat[] {
 }
 
 /** Pair separated HLS video/audio renditions (e.g. visionos) for copy-only dual-input fMP4 muxing. */
-export function youtubeSeparatedHlsFormats(info: unknown, bestMuxedHeight: number): YouTubeFormat[] {
+export function youtubeSeparatedHlsFormats(
+  info: unknown,
+  bestMuxedHeight: number,
+  preferLowBitrate = false,
+  retainAlternatives = false,
+  preferHardwareCodecs = true,
+): YouTubeFormat[] {
   const source = record(info).formats
   if (!Array.isArray(source)) return []
   const hls = source.map(record).filter(item => validFormatId(item.format_id)
@@ -117,16 +163,17 @@ export function youtubeSeparatedHlsFormats(info: unknown, bestMuxedHeight: numbe
   const audioUrl = audio.url
   const audioCodec = typeof audio.acodec === 'string' && audio.acodec && audio.acodec !== 'unknown' ? audio.acodec : 'mp4a'
   const candidates = hls.filter(item => number(item.height) > bestMuxedHeight && item.acodec === 'none'
-    && typeof item.vcodec === 'string' && separatedVideoCodecRank(item.vcodec, number(item.height)) > 0)
+    && typeof item.vcodec === 'string' && separatedVideoCodecRank(item.vcodec, number(item.height), preferLowBitrate, preferHardwareCodecs) > 0)
     .sort((a, b) => number(b.height) - number(a.height) || number(b.fps) - number(a.fps)
-      || separatedVideoCodecRank(String(b.vcodec), number(b.height)) - separatedVideoCodecRank(String(a.vcodec), number(a.height))
-      || number(b.tbr) - number(a.tbr))
+      || separatedVideoCodecRank(String(b.vcodec), number(b.height), preferLowBitrate, preferHardwareCodecs)
+        - separatedVideoCodecRank(String(a.vcodec), number(a.height), preferLowBitrate, preferHardwareCodecs)
+      || bitrateOrder(number(a.tbr), number(b.tbr), preferLowBitrate))
   const seenKeys = new Set<string>()
   const seenIds = new Set<string>()
   return candidates.flatMap((item): YouTubeFormat[] => {
     const id = item.format_id as string
     const key = `${number(item.height)}:${number(item.fps)}`
-    if (seenKeys.has(key) || seenIds.has(id) || !httpUrl(item.url)) return []
+    if ((!retainAlternatives && seenKeys.has(key)) || seenIds.has(id) || !httpUrl(item.url)) return []
     seenKeys.add(key)
     seenIds.add(id)
     return [{ format_id: id, url: item.url, protocol: item.protocol as string,
@@ -146,8 +193,14 @@ function adaptiveUrl(value: unknown): value is string {
   } catch { return false }
 }
 
-/** Expose higher-than-HLS renditions, or all supported pairs when HLS is absent. */
-export function youtubeAdaptiveFormats(info: unknown, bestHlsHeight: number): YouTubeFormat[] {
+/** Expose higher-than-HLS renditions, or all supported pairs when HLS is absent or low-bitrate mode is enabled. */
+export function youtubeAdaptiveFormats(
+  info: unknown,
+  bestHlsHeight: number,
+  preferLowBitrate = false,
+  retainAlternatives = false,
+  preferHardwareCodecs = true,
+): YouTubeFormat[] {
   const source = record(info).formats
   if (!Array.isArray(source)) return []
   const formats = source.map(record).filter(item => typeof item.format_id === 'string'
@@ -158,17 +211,23 @@ export function youtubeAdaptiveFormats(info: unknown, bestHlsHeight: number): Yo
     && (item.ext === 'm4a' || item.ext === 'mp4'))
     .sort((a, b) => Number(b.format_id === '140') - Number(a.format_id === '140') || number(b.tbr) - number(a.tbr))[0]
   if (!audio || !adaptiveUrl(audio.url)) return []
-  const candidates = formats.filter(item => number(item.height) > bestHlsHeight && item.acodec === 'none'
+  const adaptiveCodecRank = (item: Record<string, unknown>): number => preferLowBitrate
+    ? separatedVideoCodecRank(String(item.vcodec), number(item.height), true, preferHardwareCodecs)
+    : Number(/^vp0?9/i.test(String(item.vcodec)))
+  const candidates = formats.filter(item => number(item.height) > (preferLowBitrate ? 0 : bestHlsHeight) && item.acodec === 'none'
     && typeof item.vcodec === 'string' && ((/^vp0?9(?:\.|$)/i.test(item.vcodec) && item.ext === 'webm')
       || (/^av01(?:\.|$)/i.test(item.vcodec) && item.ext === 'mp4')))
     .sort((a, b) => number(b.height) - number(a.height) || number(b.fps) - number(a.fps)
-      || Number(/^vp0?9/i.test(String(b.vcodec))) - Number(/^vp0?9/i.test(String(a.vcodec))) || number(b.tbr) - number(a.tbr))
+      || adaptiveCodecRank(b) - adaptiveCodecRank(a) || bitrateOrder(number(a.tbr), number(b.tbr), preferLowBitrate))
   const seen = new Set<string>()
+  const seenIds = new Set<string>()
   return candidates.flatMap(item => {
+    const id = item.format_id as string
     const key = `${number(item.height)}:${number(item.fps)}`
-    if (seen.has(key) || !adaptiveUrl(item.url)) return []
+    if ((!retainAlternatives && seen.has(key)) || seenIds.has(id) || !adaptiveUrl(item.url)) return []
     seen.add(key)
-    return [{ format_id: item.format_id as string, url: item.url, protocol: item.protocol as string,
+    seenIds.add(id)
+    return [{ format_id: id, url: item.url, protocol: item.protocol as string,
       height: number(item.height), fps: number(item.fps), tbr: number(item.tbr), vcodec: item.vcodec as string, acodec: 'none',
       adaptive: { videoUrl: item.url, audioUrl: audio.url as string, videoContainer: item.ext as 'webm' | 'mp4', height: number(item.height) } }]
   })
@@ -183,10 +242,16 @@ function bestNonAdaptive(candidates: YouTubeFormat[]): YouTubeFormat | undefined
 }
 
 /** A quality can be the exposed format id, or a requested height/fps such as 720p60. */
-export function selectYouTubeFormat(formats: YouTubeFormat[], requested?: string, preferAdaptive = false): YouTubeFormat | undefined {
+export function selectYouTubeFormat(
+  formats: YouTubeFormat[],
+  requested?: string,
+  preferAdaptive = false,
+  preferLowBitrate = false,
+): YouTubeFormat | undefined {
   if (!requested || requested === 'auto') {
     if (preferAdaptive) return formats[0]
     const capped = formats.filter(item => item.height <= 1080)
+    if (preferLowBitrate) return capped[0] ?? formats[0]
     return bestNonAdaptive(capped) ?? capped[0]
   }
   const exact = formats.find((item) => item.format_id === requested)
@@ -197,7 +262,7 @@ export function selectYouTubeFormat(formats: YouTubeFormat[], requested?: string
   const fps = size[2] ? Number(size[2]) : Infinity
   const matching = formats.filter((item) => item.height <= height && item.fps <= fps)
   if (!matching.length) return undefined
-  if (!preferAdaptive && height <= 1080) {
+  if (!preferAdaptive && !preferLowBitrate && height <= 1080) {
     return bestNonAdaptive(matching) ?? matching[0]
   }
   return matching[0]
@@ -289,36 +354,133 @@ export async function resolveYouTube(input: string, deps: ResolverDeps): Promise
   if (data.is_live !== true || (typeof data.live_status === 'string' && data.live_status !== 'is_live')) {
     return failure('not-live', '该 YouTube 视频当前不是直播，暂不支持点播或直播回放', MANUAL_URL_HINT)
   }
-  const hlsFormats = youtubeFormats(info)
-  const separatedHlsFormats = youtubeSeparatedHlsFormats(info, hlsFormats[0]?.height ?? 0)
+  const excludedIds = new Set(deps.hlsOnly ? deps.excludeFormatIds : undefined)
+  const excludedCodecs = new Set(deps.excludeVideoCodecs)
+  const preferHardwareCodecs = deps.preferHardwareCodecs !== false
+  const preferLowBitrate = Boolean(deps.preferLowBitrateCodec) && !(excludedCodecs.has('av1') && excludedCodecs.has('vp9'))
+  const rankLowBitrate = preferLowBitrate && !deps.hlsOnly
+  const available = (format: YouTubeFormat): boolean => {
+    if (excludedIds.has(format.format_id)) return false
+    const codec = publicYoutubeCodec(format.vcodec)
+    return !(codec && excludedCodecs.has(codec))
+  }
+
+  const hlsFormats = youtubeFormats(info).filter(available)
+  const fullHls = preferLowBitrate || deps.hlsOnly === true
+  const allSeparatedHls = youtubeSeparatedHlsFormats(info, 0, rankLowBitrate, true, preferHardwareCodecs).filter(available)
+  const separatedHlsFormats = fullHls
+    ? allSeparatedHls
+    : allSeparatedHls.filter(format => format.height > (hlsFormats[0]?.height ?? 0))
   const allHlsFormats = [...hlsFormats, ...separatedHlsFormats]
     .sort((a, b) => b.height - a.height || b.fps - a.fps || b.tbr - a.tbr)
   const bestHlsHeight = allHlsFormats[0]?.height ?? 0
-  let adaptiveFormats = deps.hlsOnly ? [] : youtubeAdaptiveFormats(info, bestHlsHeight)
+  let adaptiveFormats = deps.hlsOnly
+    ? []
+    : youtubeAdaptiveFormats(info, bestHlsHeight, rankLowBitrate, true, preferHardwareCodecs).filter(available)
   if (!allHlsFormats.length && !adaptiveFormats.length) return formatFailure(info)
-  let formats = [...allHlsFormats, ...adaptiveFormats]
-    .sort((a, b) => b.height - a.height || b.fps - a.fps || b.tbr - a.tbr)
-  let selected = selectYouTubeFormat(formats, deps.quality, deps.preferAdaptive)
-  // If HLS only exposed tiers above the requested height/fps ceiling (e.g. 1440p HLS only
-  // when 1080p is requested), include compliant adaptive renditions below bestHlsHeight so
-  // the user's cap can still be satisfied without exceeding it.
-  if (!selected && !deps.hlsOnly) {
-    const allAdaptive = youtubeAdaptiveFormats(info, 0)
-    if (selectYouTubeFormat(allAdaptive, deps.quality, deps.preferAdaptive)) {
-      const existingIds = new Set(formats.map(item => item.format_id))
-      const hlsHeightFps = new Set(allHlsFormats.map(item => `${item.height}:${item.fps}`))
-      const extraAdaptive = allAdaptive.filter(item =>
-        !existingIds.has(item.format_id)
-        && (deps.quality === item.format_id || !hlsHeightFps.has(`${item.height}:${item.fps}`)),
-      )
-      adaptiveFormats = [...adaptiveFormats, ...extraAdaptive]
-      formats = [...allHlsFormats, ...adaptiveFormats]
-        .sort((a, b) => b.height - a.height || b.fps - a.fps || b.tbr - a.tbr)
-      selected = selectYouTubeFormat(formats, deps.quality, deps.preferAdaptive)
+
+  const sortCandidates = (list: YouTubeFormat[]): YouTubeFormat[] => [...list].sort((a, b) => {
+    const heightOrder = b.height - a.height
+    if (deps.hlsOnly) {
+      return compatibleCodecRank(b.vcodec) - compatibleCodecRank(a.vcodec)
+        || heightOrder || b.fps - a.fps
+        || Number(Boolean(a.audioUrl)) - Number(Boolean(b.audioUrl))
+        || b.tbr - a.tbr
     }
+    const qualityOrder = heightOrder || b.fps - a.fps
+    if (rankLowBitrate) {
+      return qualityOrder
+        || separatedVideoCodecRank(b.vcodec, b.height, true, preferHardwareCodecs)
+          - separatedVideoCodecRank(a.vcodec, a.height, true, preferHardwareCodecs)
+        || Number(Boolean(a.adaptive)) - Number(Boolean(b.adaptive))
+        || bitrateOrder(a.tbr, b.tbr, true)
+    }
+    if (a.adaptive && b.adaptive) {
+      return qualityOrder || Number(youtubeVideoCodec(b.vcodec) === 'vp9') - Number(youtubeVideoCodec(a.vcodec) === 'vp9') || b.tbr - a.tbr
+    }
+    if (a.audioUrl && b.audioUrl) {
+      return qualityOrder
+        || separatedVideoCodecRank(b.vcodec, b.height) - separatedVideoCodecRank(a.vcodec, a.height)
+        || b.tbr - a.tbr
+    }
+    return qualityOrder || b.tbr - a.tbr
+  })
+
+  if (!rankLowBitrate && !deps.hlsOnly) {
+    // Preserve S2 default selection and >1080p-only HLS -> <=1080p adaptive fallback identically when low-bitrate is off.
+    let formats = sortCandidates([...allHlsFormats, ...adaptiveFormats])
+    const explicitLookupPool = [...hlsFormats, ...allSeparatedHls, ...adaptiveFormats]
+    const requested = deps.quality
+    const explicit = requested && requested !== 'auto'
+      ? formats.find(item => item.format_id === requested) ?? explicitLookupPool.find(item => item.format_id === requested)
+      : undefined
+    let selected = explicit ?? selectYouTubeFormat(formats, requested, deps.preferAdaptive, false)
+    if (!selected) {
+      const allAdaptive = youtubeAdaptiveFormats(info, 0, false, true, preferHardwareCodecs).filter(available)
+      if (selectYouTubeFormat(allAdaptive, requested, deps.preferAdaptive, false)) {
+        const existingIds = new Set(formats.map(item => item.format_id))
+        const hlsHeightFps = new Set(allHlsFormats.map(item => `${item.height}:${item.fps}`))
+        const extraAdaptive = allAdaptive.filter(item =>
+          !existingIds.has(item.format_id)
+          && (requested === item.format_id || !hlsHeightFps.has(`${item.height}:${item.fps}`)),
+        )
+        adaptiveFormats = [...adaptiveFormats, ...extraAdaptive]
+        formats = sortCandidates([...allHlsFormats, ...adaptiveFormats])
+        selected = selectYouTubeFormat(formats, requested, deps.preferAdaptive, false)
+      }
+    }
+    const byLabel = new Map<string, YouTubeFormat>()
+    for (const item of formats) {
+      const label = formatLabel(item)
+      if (!byLabel.has(label)) byLabel.set(label, item)
+    }
+    if (selected) byLabel.set(formatLabel(selected), selected)
+    const qualities: QualityOption[] = [...byLabel].map(([label, item]) => qualityOptionFor(item, label))
+    if (!selected) {
+      return {
+        ok: false,
+        failure: {
+          code: 'unsupported-url',
+          message: '当前 YouTube 直播不提供所选画质',
+          hint: '请重新载入并选择可用画质',
+          availableQualities: qualities,
+        },
+      }
+    }
+    const selectedCodec = publicYoutubeCodec(selected.vcodec)
+    // Titles and authenticated http_headers are deliberately excluded from IPC metadata.
+    return { ok: true, stream: {
+      platform: 'youtube', url: deps.proxify(selected.adaptive ? hlsFormats[0]?.url ?? separatedHlsFormats[0]?.url ?? selected.url : selected.url), kind: 'hls', label: 'YouTube 直播',
+      channel: typeof data.id === 'string' && VIDEO_ID.test(data.id) ? data.id : url,
+      ...(typeof data.channel_id === 'string' && /^UC[A-Za-z0-9_-]{22}$/.test(data.channel_id) ? { sourceRoom: data.channel_id } : {}),
+      requiresProxy: true, qualities, quality: selected.format_id,
+      ...(selectedCodec ? { videoCodec: selectedCodec } : {}),
+      ...(selected.audioUrl ? { audioUrl: selected.audioUrl } : {}),
+      ...(selected.adaptive ? { adaptive: selected.adaptive } : {}),
+      notes: [],
+    } }
   }
-  const qualities: QualityOption[] = formats.map((item) => ({ id: item.format_id, label: `${item.height}p${item.fps > 30 ? item.fps : ''}`, height: item.height, ...(item.fps ? { fps: item.fps } : {}), ...(item.adaptive ? { adaptive: true } : {}) }))
+
+  const allFormats = sortCandidates([...hlsFormats, ...separatedHlsFormats, ...adaptiveFormats])
+  const byLabel = new Map<string, YouTubeFormat>()
+  for (const item of allFormats) {
+    const label = formatLabel(item)
+    if (!byLabel.has(label)) byLabel.set(label, item)
+  }
+  const displayFormats = [...byLabel.values()]
+  const requested = deps.quality
+  const explicitLookupPool = [...hlsFormats, ...allSeparatedHls, ...adaptiveFormats]
+  const explicit = requested && requested !== 'auto'
+    ? displayFormats.find(item => item.format_id === requested) ?? explicitLookupPool.find(item => item.format_id === requested)
+    : undefined
+  const selected = explicit ?? selectYouTubeFormat(
+    requested && requested !== 'auto' ? allFormats : displayFormats,
+    requested,
+    Boolean(deps.hlsOnly || deps.preferAdaptive),
+    rankLowBitrate,
+  )
   if (!selected) {
+    const qualities: QualityOption[] = [...byLabel].map(([label, item]) => qualityOptionFor(item, label))
     return {
       ok: false,
       failure: {
@@ -329,12 +491,16 @@ export async function resolveYouTube(input: string, deps: ResolverDeps): Promise
       },
     }
   }
+  byLabel.set(formatLabel(selected), selected)
+  const qualities: QualityOption[] = [...byLabel].map(([label, item]) => qualityOptionFor(item, label))
+  const selectedCodec = publicYoutubeCodec(selected.vcodec)
   // Titles and authenticated http_headers are deliberately excluded from IPC metadata.
   return { ok: true, stream: {
     platform: 'youtube', url: deps.proxify(selected.adaptive ? hlsFormats[0]?.url ?? separatedHlsFormats[0]?.url ?? selected.url : selected.url), kind: 'hls', label: 'YouTube 直播',
     channel: typeof data.id === 'string' && VIDEO_ID.test(data.id) ? data.id : url,
     ...(typeof data.channel_id === 'string' && /^UC[A-Za-z0-9_-]{22}$/.test(data.channel_id) ? { sourceRoom: data.channel_id } : {}),
     requiresProxy: true, qualities, quality: selected.format_id,
+    ...(selectedCodec ? { videoCodec: selectedCodec } : {}),
     ...(selected.audioUrl ? { audioUrl: selected.audioUrl } : {}),
     ...(selected.adaptive ? { adaptive: selected.adaptive } : {}),
     notes: [],

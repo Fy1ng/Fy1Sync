@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   draftFromDirectOptions,
   EMPTY_DIRECT_DRAFT,
+  hasExplicitDirectHeaders,
   parseDirectDraft,
   validateDirectHeaders,
   validateDirectOptions,
@@ -79,6 +80,29 @@ describe('directStream options and draft validation', () => {
     const withGetter = {}
     Object.defineProperty(withGetter, 'Referer', { enumerable: true, get: () => 'https://example.com/' })
     expect(validateDirectHeaders(withGetter)).toBeNull()
+  })
+
+  it('detects explicit headers including empty objects safely and ignores HTTP headers for RTMP drafts', () => {
+    expect(hasExplicitDirectHeaders(undefined)).toBe(false)
+    expect(hasExplicitDirectHeaders({ label: 'RTMP' })).toBe(false)
+    expect(hasExplicitDirectHeaders({ headers: undefined })).toBe(false)
+    expect(hasExplicitDirectHeaders({ headers: {} })).toBe(true)
+    expect(hasExplicitDirectHeaders({ headers: { Referer: 'https://example.com/' } })).toBe(true)
+    let getterCalled = false
+    const withHeadersGetter = {}
+    Object.defineProperty(withHeadersGetter, 'headers', { enumerable: true, get: () => { getterCalled = true; return {} } })
+    expect(hasExplicitDirectHeaders(withHeadersGetter)).toBe(true)
+    expect(getterCalled).toBe(false)
+
+    expect(parseDirectDraft({
+      label: '主舞台 RTMP',
+      referer: 'https://ignored.example/',
+      userAgent: 'IgnoredUA/1.0',
+      customHeaders: 'MalformedLineWithoutColon',
+    }, 'rtmps://edge.example.com/live/secret-key')).toEqual({
+      ok: true,
+      options: { label: '主舞台 RTMP' },
+    })
   })
 })
 

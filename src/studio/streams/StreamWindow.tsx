@@ -16,12 +16,16 @@ import type { PlaybackSeekResult } from '../../media/playbackControls'
 import { readTimebase } from '../../media/timebase'
 import {
   isHevcRendition,
+  isYoutubeLowBitrateCodec,
   MAX_HEVC_RECOVERY_ATTEMPTS,
+  MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS,
   pickHevcFallbackQuality,
   qualityDisplayLabel,
   sourceQualityUnavailable,
   waitForHevcPicture,
+  waitForYoutubeCodecPicture,
 } from '../../media/quality'
+import type { YouTubeLowBitrateCodec } from '../../../server/platforms/types'
 import type { PipState } from '../../../electron/pipManager'
 import type { StreamSessionView } from '../../../electron/streamSessions'
 import type { StageInsets } from '../../ui/floatingWindow'
@@ -108,6 +112,14 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     attempts: number
     previousQuality?: string
     firstFailedLabel?: string
+  } | null>(null)
+  const ytCodecAbort = useRef<AbortController | null>(null)
+  const ytCodecRunKeyRef = useRef<string | null>(null)
+  const ytCodecVerifiedKey = useRef<string | null>(null)
+  const ytCodecRecovery = useRef<{
+    excluded: Set<YouTubeLowBitrateCodec>
+    attempts: number
+    firstFailedCodec?: YouTubeLowBitrateCodec
   } | null>(null)
   const [manualSwitching, setManualSwitching] = useState(false)
   const [hevcRecheckNonce, setHevcRecheckNonce] = useState(0)
@@ -226,6 +238,9 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       hevcRunKeyRef.current = null
       hevcAbort.current?.abort()
       hevcAbort.current = null
+      ytCodecRunKeyRef.current = null
+      ytCodecAbort.current?.abort()
+      ytCodecAbort.current = null
     }
   }, [id])
 
@@ -236,6 +251,8 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       wasExternalSwitching.current = true
       hevcAbort.current?.abort()
       hevcAbort.current = null
+      ytCodecAbort.current?.abort()
+      ytCodecAbort.current = null
     } else if (!view.switching && wasExternalSwitching.current) {
       wasExternalSwitching.current = false
       if (!autoSwitchingRef.current && !manualSwitching) {
@@ -378,6 +395,128 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     }
   }, [id, registry, attached, view.phase, view.bufferGeneration, stream?.platform, stream?.url, stream?.quality, stream?.videoCodec, stream?.bufferGeneration, manualSwitching, hevcRecheckNonce])
 
+  // Verify decoded frames for YouTube low-bitrate AV1/VP9 renditions and fall back in-place via
+  // `restartStreamSession` with `excludeVideoCodecs` (bounded to AV1 -> VP9 -> H.264).
+  useEffect(() => {
+    const entry = registry.peek(id)
+    if (autoSwitchingRef.current && !manualSwitching && ytCodecAbort.current && !ytCodecAbort.current.signal.aborted
+      && entry && entry.loadedKey && ytCodecRunKeyRef.current === entry.loadedKey) {
+      return
+    }
+    if (manualSwitching || (view.switching && !autoSwitchingRef.current)) {
+      ytCodecAbort.current?.abort()
+      ytCodecAbort.current = null
+      ytCodecRunKeyRef.current = null
+      return
+    }
+    if (!attached || view.phase !== 'ready' || !stream) return
+    if (!entry || !entry.loadedKey) return
+    const key = entry.loadedKey
+    const codec = stream.platform === 'youtube' && isYoutubeLowBitrateCodec(stream.videoCodec)
+      ? stream.videoCodec
+      : undefined
+    if (!codec) {
+      ytCodecRecovery.current = null
+      return
+    }
+    if (ytCodecVerifiedKey.current === key) return
+    let live = true
+    const controller = new AbortController()
+    const opId = manualOpId.current
+    ytCodecAbort.current?.abort()
+    ytCodecAbort.current = controller
+    ytCodecRunKeyRef.current = key
+    const stillActive = () => live && mountedRef.current && !controller.signal.aborted && opId === manualOpId.current && entry.loadedKey === key
+    const verify = async (): Promise<void> => {
+      const recovery = ytCodecRecovery.current ?? { excluded: new Set<YouTubeLowBitrateCodec>(), attempts: 0 }
+      const picture = playbackFailed
+        ? false
+        : await new Promise<boolean>(resolve => {
+            let settled = false
+            const done = (ok: boolean) => {
+              if (settled) return
+              settled = true
+              offFatal()
+              resolve(ok)
+            }
+            const offFatal = entry.media.subscribeErrors(err => {
+              if (err?.fatal) done(false)
+            })
+            void waitForYoutubeCodecPicture(entry.media.video, controller.signal).then(done)
+          })
+      if (!stillActive()) return
+      if (picture) {
+        ytCodecVerifiedKey.current = key
+        ytCodecRecovery.current = null
+        return
+      }
+      recovery.excluded.add(codec)
+      recovery.firstFailedCodec ??= codec
+      if (recovery.attempts >= MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS) {
+        ytCodecVerifiedKey.current = key
+        ytCodecRecovery.current = null
+        setProblem('YouTube 省流编码未正常出画，请尝试关闭省流编码或重试')
+        return
+      }
+      recovery.attempts += 1
+      ytCodecRecovery.current = recovery
+      autoSwitchingRef.current = true
+      autoRecoveryRunRef.current = controller
+      try {
+        const excludedList = [...recovery.excluded]
+        const result = await apiClient.feature('restartStreamSession', { id, excludeVideoCodecs: excludedList })
+        if (!stillActive()) return
+        if (!result.ok) {
+          ytCodecVerifiedKey.current = key
+          if (result.code === 'stream-not-found') onClosed(id)
+          else setProblem(displayError(result, 'YouTube 省流编码回退失败，请重试'))
+          return
+        }
+        ytCodecVerifiedKey.current = key
+        if (autoRecoveryRunRef.current === controller) {
+          autoSwitchingRef.current = false
+          autoRecoveryRunRef.current = null
+        }
+        onView(result.value)
+        const nextCodec = result.value.stream?.videoCodec
+        const failedName = recovery.firstFailedCodec === 'av1' ? 'AV1' : 'VP9'
+        setProblem(
+          nextCodec === 'vp9'
+            ? `YouTube ${failedName} 解码异常，已自动回退到 VP9`
+            : `YouTube ${failedName} 解码异常，已自动回退到兼容 H.264`,
+        )
+      } catch (caught) {
+        if (stillActive()) {
+          ytCodecVerifiedKey.current = key
+          setProblem(displayError(caught, 'YouTube 省流编码回退失败，请重试'))
+        }
+      } finally {
+        if (autoRecoveryRunRef.current === controller) {
+          autoSwitchingRef.current = false
+          autoRecoveryRunRef.current = null
+          if (ytCodecRunKeyRef.current === key) ytCodecRunKeyRef.current = null
+        }
+      }
+    }
+    void verify()
+    return () => {
+      if (autoSwitchingRef.current && autoRecoveryRunRef.current === controller
+        && mountedRef.current && opId === manualOpId.current && entry.loadedKey === key) {
+        return
+      }
+      live = false
+      controller.abort()
+      if (autoRecoveryRunRef.current === controller) {
+        autoSwitchingRef.current = false
+        autoRecoveryRunRef.current = null
+      }
+      if (ytCodecAbort.current === controller) {
+        ytCodecAbort.current = null
+        ytCodecRunKeyRef.current = null
+      }
+    }
+  }, [id, registry, attached, view.phase, view.bufferGeneration, stream?.platform, stream?.url, stream?.quality, stream?.videoCodec, stream?.bufferGeneration, manualSwitching, hevcRecheckNonce, playbackFailed])
+
   useEffect(() => () => { if (noticeTimer.current) clearTimeout(noticeTimer.current) }, [])
 
   const commercialBreak = view.buffer?.commercialBreak
@@ -444,6 +583,10 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     hevcAbort.current?.abort()
     hevcAbort.current = null
     hevcRunKeyRef.current = null
+    ytCodecAbort.current?.abort()
+    ytCodecAbort.current = null
+    ytCodecRunKeyRef.current = null
+    ytCodecRecovery.current = null
     const previousQuality = stream?.quality
     const nextRecovery = (stream?.platform === 'huya' || stream?.platform === 'bilibili') && previousQuality
       ? { failedIds: new Set<string>(), attempts: 0, previousQuality }
@@ -485,8 +628,13 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     hevcAbort.current?.abort()
     hevcAbort.current = null
     hevcRunKeyRef.current = null
+    ytCodecAbort.current?.abort()
+    ytCodecAbort.current = null
+    ytCodecRunKeyRef.current = null
+    ytCodecRecovery.current = null
     hevcRecovery.current = null
     hevcVerifiedKey.current = null
+    ytCodecVerifiedKey.current = null
     const entry = media()
     if (entry) entry.loadedKey = null
     setHevcRecheckNonce(n => n + 1)
@@ -500,6 +648,10 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     hevcAbort.current?.abort()
     hevcAbort.current = null
     hevcRunKeyRef.current = null
+    ytCodecAbort.current?.abort()
+    ytCodecAbort.current = null
+    ytCodecRunKeyRef.current = null
+    ytCodecRecovery.current = null
     void run(() => apiClient.feature('closeStreamSession', { id }), () => onClosed(id))
   }
 

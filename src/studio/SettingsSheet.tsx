@@ -7,7 +7,7 @@ import { displayError } from '../core/errorDetails'
  * Frame matching regions are configured in place while both streams stay loaded.
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { createFeedbackReport } from '../app/diagnosticReport'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
@@ -15,7 +15,7 @@ import type { DecoderPreferenceState, DecoderPreferenceUpdate } from '../../elec
 import type { HardwareAccelerationDisableReason, HardwareAccelerationState } from '../../electron/startupGuard'
 import { isWindows } from '../app/platform'
 import type { NetworkPreferencePatch, NetworkPreferenceState } from '../../electron/networkPreferences'
-import { applySourceRuleChanges, DEFAULT_MEDIA_NETWORK, validMediaNetwork, validMediaSourceRule, type MediaNetworkOptions, type MediaSourceRule } from '../../server/mediaNetworkOptions'
+import { applySourceRuleChanges, DEFAULT_MEDIA_NETWORK, isMaskedProxyUrl, MASKED_PROXY_PREFIX, proxyUrlHasCredentials, validMediaNetwork, validMediaProxyUrl, validMediaSourceRule, type MediaNetworkOptions, type MediaSourceRule } from '../../server/mediaNetworkOptions'
 import type { LoginPlatform, LoginStatus } from '../../electron/login'
 import type { ToolsStatus } from '../../electron/toolsService'
 import { DOUYIN_LOGIN_CHANGED_EVENT, type DouyinSendState } from '../core/douyinMessage'
@@ -525,6 +525,13 @@ function AlignPrefs(): React.ReactNode {
   const { settings } = useSessionSnapshot()
   return (
     <Group title="对齐">
+      <Switch label="画面不一致时自动切解说" detail="对齐后若两路画面持续不一致，自动切换到解说画面"
+        checked={settings.autoSwitchCommentary}
+        onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
+      <Switch label="画面恢复后自动切回主画面" detail="两路重新回到同一比赛画面时，自动切回主画面"
+        disabled={!settings.autoSwitchCommentary}
+        checked={settings.autoSwitchBackToOfficial}
+        onChange={(checked) => session.updateSettings({ autoSwitchBackToOfficial: checked })} />
       <div className="field-stack">
         <span className="field-label">单击步长</span>
         <Segmented label="单击步长" value={settings.largeStepSeconds}
@@ -578,6 +585,22 @@ function withSourceRule(media: MediaNetworkOptions, rule: MediaSourceRule): Medi
 
 type NetworkDraftValues = { domesticRouting: NetworkPreferenceState['domesticRouting']; media: MediaNetworkOptions }
 
+function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetworkOptions & {
+  youtubeProxyUrl: string
+  twitchProxyUrl: string
+  twitchDirectSegments: boolean
+  youtubePreferLowBitrate: boolean
+} {
+  return {
+    ...DEFAULT_MEDIA_NETWORK,
+    ...media,
+    youtubeProxyUrl: media?.youtubeProxyUrl ?? '',
+    twitchProxyUrl: media?.twitchProxyUrl ?? '',
+    twitchDirectSegments: media?.twitchDirectSegments ?? false,
+    youtubePreferLowBitrate: media?.youtubePreferLowBitrate ?? false,
+  }
+}
+
 function sameSourceRule(first: MediaSourceRule, second: MediaSourceRule): boolean {
   const headers = Object.entries(first.headers)
   return first.origin === second.origin && first.verifyTls === second.verifyTls && first.verifyProxyTls === second.verifyProxyTls
@@ -586,8 +609,8 @@ function sameSourceRule(first: MediaSourceRule, second: MediaSourceRule): boolea
 }
 
 function networkPatch(saved: NetworkPreferenceState, { domesticRouting, media }: NetworkDraftValues): NetworkPreferencePatch {
-  const { sourceRules: previousRules = [], ...previousMedia } = { ...DEFAULT_MEDIA_NETWORK, ...saved.media }
-  const { sourceRules = [], ...nextMedia } = media
+  const { sourceRules: previousRules = [], ...previousMedia } = withNetworkDefaults(saved.media)
+  const { sourceRules = [], ...nextMedia } = withNetworkDefaults(media)
   const fields = Object.entries(nextMedia).filter(([key, value]) => value !== previousMedia[key as keyof typeof previousMedia])
   const previousByOrigin = new Map(previousRules.map(rule => [rule.origin, rule]))
   const origins = new Set(sourceRules.map(rule => rule.origin))
@@ -601,6 +624,57 @@ function networkPatch(saved: NetworkPreferenceState, { domesticRouting, media }:
     ...(fields.length ? { media: Object.fromEntries(fields) } : {}),
     ...(upsert.length || remove.length ? { sourceRules: { upsert, remove } } : {}),
   }
+}
+
+function ProxyAddressField({ label, value, savedValue, placeholder, hint, disabled, onChange }: {
+  label: string
+  value: string
+  savedValue: string
+  placeholder: string
+  hint: string
+  disabled: boolean
+  onChange: (next: string) => void
+}): React.ReactNode {
+  const inputId = useId()
+  const [revealed, setRevealed] = useState(false)
+  useEffect(() => { setRevealed(false) }, [savedValue])
+  useEffect(() => { if (!value) setRevealed(false) }, [value])
+  const untouchedMasked = isMaskedProxyUrl(value) && value === savedValue
+  const editableSensitive = !untouchedMasked && (proxyUrlHasCredentials(value) || (value !== '' && value !== savedValue))
+  const hidden = editableSensitive && !revealed
+  return (
+    <div className="field-stack">
+      <div className="row-split">
+        <label htmlFor={inputId}>{label}</label>
+        {editableSensitive && (
+          <button
+            className="btn-quiet small"
+            type="button"
+            disabled={disabled}
+            aria-pressed={revealed}
+            aria-label={`${revealed ? '隐藏' : '显示'}${label}`}
+            onClick={() => setRevealed(current => !current)}
+          >
+            {revealed ? '隐藏' : '显示'}
+          </button>
+        )}
+      </div>
+      <input
+        id={inputId}
+        className="text-input"
+        type={hidden ? 'password' : 'text'}
+        aria-label={label}
+        value={value}
+        placeholder={placeholder}
+        disabled={disabled}
+        autoComplete="off"
+        spellCheck={false}
+        onChange={event => onChange(event.target.value)}
+      />
+      <small>{hint}</small>
+      {untouchedMasked && <small>已保存带账号凭据的代理地址；未修改将保留原凭据，清空可移除</small>}
+    </div>
+  )
 }
 
 function sourceEditorFor(rule?: MediaSourceRule): SourceRuleDraft {
@@ -654,12 +728,12 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
   const readVersion = useRef(0)
   const refreshAfterSave = useRef(false)
   const state = values?.saved
-  const draft = values?.draft.media ?? DEFAULT_MEDIA_NETWORK
+  const draft = values ? withNetworkDefaults(values.draft.media) : withNetworkDefaults()
   const domesticRouting = values?.draft.domesticRouting ?? 'direct'
   const selectedRule = draft.sourceRules?.find(rule => rule.origin === selectedOrigin)
   const editor = editedSource?.editor ?? sourceEditorFor(selectedRule)
   const hasSourceDraft = !!editor.origin.trim() || !!editor.headers.trim() || !editor.verifyTls || !editor.verifyProxyTls
-  let candidate = draft
+  let candidate: MediaNetworkOptions = draft
   let invalidSource = false
   if (editedSource && hasSourceDraft) {
     try {
@@ -674,7 +748,7 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
   const setSaved = (saved: NetworkPreferenceState, preserveDraft: boolean): void => {
     setValues(previous => {
       const edits = preserveDraft && previous ? networkPatch(previous.saved, previous.draft) : {}
-      const media = { ...DEFAULT_MEDIA_NETWORK, ...saved.media, ...edits.media }
+      const media = withNetworkDefaults({ ...saved.media, ...edits.media })
       if (edits.sourceRules) media.sourceRules = applySourceRuleChanges(media.sourceRules ?? [], edits.sourceRules)
       return { saved, draft: { domesticRouting: edits.domesticRouting ?? saved.domesticRouting, media } }
     })
@@ -737,7 +811,28 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
     if (!validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, sourceRules: candidate.sourceRules })) {
       setSourceProblem('来源设置总大小超出限制，请减少请求头内容'); originInput.current?.focus(); return false
     }
-    if (!validMediaNetwork(candidate)) { setError('请检查代理地址和网络参数'); return false }
+    const modifiedMedia = patch.media
+    if (modifiedMedia) {
+      for (const key of ['proxyUrl', 'youtubeProxyUrl', 'twitchProxyUrl'] as const) {
+        const next = modifiedMedia[key]
+        if (typeof next === 'string' && (next.startsWith(MASKED_PROXY_PREFIX) || isMaskedProxyUrl(next))) {
+          setError('请重新输入完整的代理地址和凭据，或清空该地址')
+          return false
+        }
+      }
+    }
+    if (!validMediaNetwork(candidate, { allowMaskedProxy: true })) {
+      const invalidPlatformProxy = (['youtubeProxyUrl', 'twitchProxyUrl'] as const).find(key => {
+        const value = candidate[key]
+        return typeof value === 'string' && value !== '' && !isMaskedProxyUrl(value) && !validMediaProxyUrl(value)
+      })
+      setError(invalidPlatformProxy === 'youtubeProxyUrl'
+        ? '请检查 YouTube 专用代理地址，仅支持 HTTP、HTTPS 和 SOCKS5'
+        : invalidPlatformProxy === 'twitchProxyUrl'
+          ? '请检查 Twitch 专用代理地址，仅支持 HTTP、HTTPS 和 SOCKS5'
+          : '请检查代理地址和网络参数')
+      return false
+    }
     saving.current = true
     networkDraft.current = { dirty, pending: true }
     setPending(true)
@@ -800,7 +895,7 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
         <p className="note-warn">不支持当前系统代理，请改用 HTTP 或 SOCKS5 代理</p>
       )}
       {proxy?.fallbackReason === 'proxy-resolution-failed' && <p className="note-warn">无法读取系统代理，请检查系统代理设置</p>}
-      <p className="muted">选择「按平台连接」时，YouTube 和 Twitch 使用系统代理</p>
+      <p className="muted">选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理。</p>
       {state && <>
       <Switch label="国内平台直接连接" detail="适用于按平台连接，保存后下次载入直播间生效"
         checked={domesticRouting === 'direct'} disabled={pending} onChange={on => updateDraft(previous => ({ ...previous, domesticRouting: on ? 'direct' : 'system' }))} />
@@ -814,12 +909,51 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
             <option value="direct">全部直接连接</option><option value="custom">自定义代理</option>
           </select>
         </label>
-        {draft.routing === 'custom' && <label className="field-stack">
-          <span>取流代理地址</span>
-          <input className="text-input" aria-label="取流代理地址" value={draft.proxyUrl} placeholder="http://127.0.0.1:7890" disabled={pending || !state}
-            onChange={event => change('proxyUrl', event.target.value)} />
-          <small>支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号</small>
-        </label>}
+        {draft.routing === 'custom' && (
+          <ProxyAddressField
+            label="取流代理地址"
+            value={draft.proxyUrl}
+            savedValue={state.media?.proxyUrl ?? ''}
+            placeholder="http://127.0.0.1:7890"
+            hint="支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号"
+            disabled={pending || !state}
+            onChange={value => change('proxyUrl', value)}
+          />
+        )}
+        {draft.routing === 'platform' && <>
+          <ProxyAddressField
+            label="YouTube 专用代理地址"
+            value={draft.youtubeProxyUrl}
+            savedValue={state.media?.youtubeProxyUrl ?? ''}
+            placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
+            hint="仅用于 YouTube 解析、拉流与取流工具更新；支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号"
+            disabled={pending || !state}
+            onChange={value => change('youtubeProxyUrl', value)}
+          />
+          <ProxyAddressField
+            label="Twitch 专用代理地址"
+            value={draft.twitchProxyUrl}
+            savedValue={state.media?.twitchProxyUrl ?? ''}
+            placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
+            hint="仅用于 Twitch 解析与拉流；支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号"
+            disabled={pending || !state}
+            onChange={value => change('twitchProxyUrl', value)}
+          />
+        </>}
+        <Switch
+          label="Twitch 视频分片尝试直连"
+          detail="控制面走代理，视频分片优先直连以节省代理流量；直连失败或超时自动回退代理"
+          checked={draft.twitchDirectSegments}
+          disabled={pending || !state}
+          onChange={value => change('twitchDirectSegments', value)}
+        />
+        <Switch
+          label="YouTube 省流编码优先（AV1／VP9）"
+          detail="同画质优先选用低码率 AV1 或 VP9 编码（约省 25%–35% 流量），默认关闭以保持 1080p 快启；不可用或无法解码时自动回退兼容流"
+          checked={draft.youtubePreferLowBitrate}
+          disabled={pending || !state}
+          onChange={value => change('youtubePreferLowBitrate', value)}
+        />
         <Switch label="代理连接失败后允许直连" checked={draft.fallbackDirect} disabled={pending || !state}
           onChange={value => change('fallbackDirect', value)} />
         <Switch label="校验取流服务器证书" checked={draft.verifyTls} disabled={pending || !state}
@@ -984,7 +1118,7 @@ function HardwareAccelerationSection({ state, verified, loadError, loadErrorDeta
           {state.forcedByCommandLine ? (
             <>
               <p className="note-warn">本次启动通过启动参数或环境变量禁用了硬件加速，可能导致高 CPU 占用或播放卡顿</p>
-              <p className="muted">请移除 --disable-gpu 参数或 STREAM_SYNC_DISABLE_GPU 环境变量后重启应用以恢复硬件加速。</p>
+              <p className="muted cli-hint">请移除 --disable-gpu 参数或 STREAM_SYNC_DISABLE_GPU 环境变量后重启应用以恢复硬件加速。</p>
               {state.persistedSafeMode && (
                 <>
                   <p className="muted">同时检测到历史安全兼容模式标记，可先清除该标记，避免移除启动参数后仍保持禁用。</p>
@@ -1153,7 +1287,7 @@ function Decoding(): React.ReactNode {
       <Switch label="软件解码" detail="画面出现花屏、绿屏或黑屏时启用，重启应用后生效"
         checked={state?.mode === 'software'} disabled={pending || !state} onChange={(on) => void save({ mode: on ? 'software' : 'auto' })} />
       {state?.forcedByCommandLine ? (
-        <p className="muted">本次启动通过命令行参数强制使用软件解码，移除 --disable-accelerated-video-decode 并重启后按上方设置生效</p>
+        <p className="muted cli-hint">本次启动通过命令行参数强制使用软件解码，移除 --disable-accelerated-video-decode 并重启后按上方设置生效</p>
       ) : state?.restartRequired && (
         <p className="note-warn">重启后改为{modeName(state.mode)}，当前仍是{modeName(state.effectiveMode)}</p>
       )}
@@ -1170,7 +1304,7 @@ function Decoding(): React.ReactNode {
             onChange={(on) => void save({ directComposition: on ? 'disabled' : 'auto' })}
           />
           {state?.directCompositionForcedByCommandLine ? (
-            <p className="muted">本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成，移除该启动参数并重启后按上方设置生效</p>
+            <p className="muted cli-hint">本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成，移除该启动参数并重启后按上方设置生效</p>
           ) : state?.directCompositionRestartRequired && (
             <p className="note-warn">
               {state.directComposition === 'disabled'

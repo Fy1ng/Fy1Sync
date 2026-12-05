@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { cp, lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -56,9 +57,31 @@ if (target.platform === 'win32') {
 await cp(path.join(root, 'dist', 'client', 'index.html'), path.join(destination, 'client', 'index.html'))
 const assets = path.join(root, 'dist', 'client', 'assets')
 const clientAssetPaths = ['resources/app.asar']
+const spanManifest = JSON.parse(await readFile(path.join(root, 'src', 'media', 'upscale', 'models', 'live-action-span.json'), 'utf8'))
+const spanWeightFiles = []
+const stagedJsFiles = []
 for (const entry of await readdir(assets, { withFileTypes: true })) {
-  if (!entry.isFile() || !/^[A-Za-z0-9_.-]+\.(js|css|wasm|woff2)$/.test(entry.name)) continue
+  if (!entry.isFile() || !/^(?:[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2)|live-action-span-[A-Za-z0-9_-]+\.bin)$/.test(entry.name)) continue
+  if (/^live-action-span-[A-Za-z0-9_-]+\.bin$/.test(entry.name)) spanWeightFiles.push(entry.name)
+  if (entry.name.endsWith('.js')) stagedJsFiles.push(entry.name)
   await cp(path.join(assets, entry.name), path.join(destination, 'client', 'assets', entry.name))
+}
+if (spanWeightFiles.length !== 1) {
+  throw new Error(`Expected exactly 1 packaged SPAN weights asset in dist/client/assets, found ${spanWeightFiles.length}`)
+}
+const spanWeightName = spanWeightFiles[0]
+const spanWeightBytes = await readFile(path.join(destination, 'client', 'assets', spanWeightName))
+const spanWeightSha = createHash('sha256').update(spanWeightBytes).digest('hex')
+if (spanWeightBytes.length !== spanManifest.bytes || spanWeightSha !== spanManifest.sha256) {
+  throw new Error(`Packaged SPAN weights hash/size mismatch for ${spanWeightName}`)
+}
+let spanReferenced = false
+for (const jsName of stagedJsFiles) {
+  const jsText = await readFile(path.join(destination, 'client', 'assets', jsName), 'utf8')
+  if (jsText.includes(spanWeightName)) { spanReferenced = true; break }
+}
+if (!spanReferenced) {
+  throw new Error(`Packaged JS bundles do not reference staged SPAN weights asset ${spanWeightName}`)
 }
 const toolInventory = JSON.parse(await readFile(path.join(root, '.packaging', 'tools', 'inventory.json'), 'utf8'))
 const teamLogosDir = path.join(root, '.packaging', 'team-logos')

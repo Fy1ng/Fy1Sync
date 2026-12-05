@@ -5,7 +5,7 @@ import { installExternalNavigation } from './externalNavigation'
 import { createPopoutBoundsStore, createSecondaryPopoutController, parsePopoutWindowControlAction, SECONDARY_POPOUT_PATH, type SecondaryPopoutController } from './secondaryPopout'
 import { MediaGateway } from './mediaGateway'
 import './networkRuntime'
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { join, resolve } from 'node:path'
 import { existsSync, mkdirSync, watchFile, unwatchFile } from 'node:fs'
@@ -24,6 +24,8 @@ import { APP_URL, CONTENT_SECURITY_POLICY, PLAYER_URL, START_URL, allowsAppPermi
 import { installIpcHandlers, type IpcWindowRole } from './ipc'
 import { formatWindowTitle, getWindowState, resolveWindowMode, resolveWindowTitleTag, setWindowTitleTag, subscribeWindowState } from './windowControls'
 import { applicationMenu, mainWindowChrome } from './applicationMenu'
+import { installContextMenu } from './contextMenu'
+import { LocalLoginCard } from './loginCardView'
 import { ApplicationLifecycle, ProcessExitCoordinator, createStartupFailureReporter } from './applicationLifecycle'
 import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 import { BufferManager } from './bufferManager'
@@ -43,7 +45,7 @@ import { BrowserImportFixtures } from './browserImportFixtures'
 import { safeFetch } from '../server/safeFetch'
 import type { EmbeddedLoginPlatform } from './embeddedLoginContracts'
 import { Acquisition } from './acquisition'
-import { YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
+import { cleanupStaleYtDlpConfigs, YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
 import { AcquisitionDiagnostics } from './acquisitionDiagnostics'
 import { locateTool, type ToolSettings } from './toolLocator'
 import { DecoderPreferences } from './decoderPreferences'
@@ -52,7 +54,7 @@ import { createOfficialToolTransport, ManagedYtdlp } from './toolUpdater'
 import { ytdlpReleaseAsset } from './toolPlatform'
 import { DesktopTools } from './toolsService'
 import toolsLock from '../packaging/tools-lock.json'
-import { migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
+import { containedPath, ensurePrivateDirectory, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 import { createHash } from 'node:crypto'
 import { DouyuAccountError, DouyuAccountManager, type AccountStorage as DouyuAccountStorage } from './douyuAccounts'
 import { DouyuTaskManager } from './douyuTasks'
@@ -340,13 +342,14 @@ async function start(): Promise<void> {
   const config = resolveConfig(process.env, resolve(__dirname, '../..'))
   // All routes retain domain, protocol and port validation.
   const proxy = { ...config.proxy, allowNonStandardPorts: false }
-  const preferences = new NetworkPreferences(app.getPath('userData'))
+  const userDataDir = app.getPath('userData')
+  const preferences = await NetworkPreferences.open(userDataDir)
+  if (preferences.storageError) crashLogger.error('network-preferences-untrusted', preferences.storageError)
   const network = new NetworkPolicy(url => session.defaultSession.resolveProxy(url), preferences.domesticRouting, Date.now, 15_000, systemProxyMode, preferences.mediaOptions)
   preferences.attach(network)
   installNetworkPolicy(network)
   const media = new MediaRegistry({ config: proxy })
   const gateway = new MediaGateway(proxy)
-  const userDataDir = app.getPath('userData')
   const bundledLogoDir = app.isPackaged ? join(process.resourcesPath, 'team-logos') : undefined
   let danmakuFeatures: DanmakuFeatures
   let activityPreferences: ActivityPreferencesStore
@@ -483,6 +486,8 @@ async function start(): Promise<void> {
   const douyinHttpLoginFixtures = !app.isPackaged && offlineE2e ? new DouyinHttpLoginFixtures() : null
   const embeddedLogin = new EmbeddedLoginController({ owner: () => resolveOwnerWindow(senderContext.getStore()), domesticRouting: preferences.domesticRouting,
     cardPreload: join(__dirname, 'login-card-preload.cjs'),
+    createCard: options => new LocalLoginCard({ ...options, installContextMenu }),
+    attachContextMenu: installContextMenu,
     // Douyin logins run on the official login page, which follows the platform's own protocol
     // changes. The main-owned HTTP flow is kept, but only the offline suite still drives it.
     ...(douyinHttpLoginFixtures ? { douyinHttp: { createSession: (signal: AbortSignal) => new DouyinHttpLogin({ signal, proxy, network: () => network.context('douyin'),
@@ -729,11 +734,22 @@ async function start(): Promise<void> {
   let providerCacheHome: string | undefined
   try { providerCacheHome = privateDirectory(userDataDir, join(userDataDir, 'provider-cache')) }
   catch (error) { crashLogger.warn('provider-cache-dir-unavailable', error) }
+  let ytdlpConfigDir: string | null = null
+  try {
+    const candidate = containedPath(userDataDir, join(userDataDir, 'ytdlp-config'))
+    await ensurePrivateDirectory(candidate)
+    await cleanupStaleYtDlpConfigs(candidate)
+    ytdlpConfigDir = candidate
+  } catch (error) {
+    ytdlpConfigDir = null
+    crashLogger.warn('ytdlp-config-dir-unavailable', error)
+  }
   const toolContext = {
     ...(app.isPackaged ? { bundledDir: join(process.resourcesPath, 'tools') }
       : { providerDir: resolve(__dirname, '../../.packaging/tools/provider') }),
     managedYtdlp: () => managedYtdlp.activePath(),
     providerCacheHome,
+    ytdlpConfigDir,
   }
   const tools = new DesktopTools(toolSettings, toolContext, managedYtdlp, process.env, !app.isPackaged)
   const diagnostics = new AcquisitionDiagnostics({
@@ -820,6 +836,12 @@ async function start(): Promise<void> {
   const acquisition = new Acquisition({ buffer, logins: playbackLogins, diagnostics,
     runYtDlp: (url, adaptive, context, diagnostic) => ytdlp.resolve(url, adaptive, context, diagnostic), network: platform => network.mediaContext(platform),
     mediaInput: (url, headers, context, access) => gateway.register(url, headers, context, access), proxy, resolveDouyuRoom: offlineE2e ? roomResolver.resolve : undefined,
+    preferHardwareCodecs: () => {
+      const startupDisabled = startupGuard ? !startupGuard.hardwareAccelerationState().enabled : false
+      return !hardwareAccelerationDisabled
+        && !startupDisabled
+        && effectiveDecoderPreferenceState(decoderPreferences.get(), startupDisabled).effectiveMode !== 'software'
+    },
     ensureTools: async (platform) => {
       if (offlineE2e) throw new Error('默认离线测试禁止真实平台取流')
       await locateTool('ffmpeg', toolSettings, process.env, toolContext)
@@ -970,13 +992,14 @@ async function start(): Promise<void> {
       if (hiddenTestWindows) { contents.setFrameRate(60); contents.startPainting() }
       contents.setAudioMuted(true)
       const unregister = handlers?.registerWindow(contents)
+      const contextMenu = installContextMenu(contents, { window: created })
       const pipDocument = (url: string) => isAppOrigin(url) && ['/pip', '/pip/'].includes(new URL(url).pathname)
       installExternalNavigation(contents, url => shell.openExternal(url), pipDocument)
       contents.on('will-attach-webview', event => event.preventDefault())
       contents.on('render-process-gone', (_event, details) => backend?.pip.handleCrash(contents.id, details))
       created.on('focus', () => refreshRuntime())
       created.on('blur', () => refreshRuntime())
-      created.on('closed', () => { unregister?.(); if (pipWindow === created) pipWindow = null; refreshRuntime() })
+      created.on('closed', () => { contextMenu.dispose(); unregister?.(); if (pipWindow === created) pipWindow = null; refreshRuntime() })
       return { id: contents.id, load: () => created.loadURL('app://app/pip'), show: () => { if (!hiddenTestWindows && !created.isDestroyed()) created.show() },
         close: () => { if (!created.isDestroyed()) created.close() },
         resize: (width, height) => {
@@ -1295,6 +1318,7 @@ async function start(): Promise<void> {
     if (hiddenTestWindows) { winContents.setFrameRate(60); winContents.startPainting() }
     const releaseState = subscribeWindowState(created)
     const unregisterIpc = handlers!.registerWindow(winContents, { role })
+    const contextMenu = installContextMenu(winContents, { window: created })
     let windowClosing = false
     let popout: SecondaryPopoutController | null = null
     if (!isStart) {
@@ -1413,6 +1437,7 @@ async function start(): Promise<void> {
       windowDocumentGenerations.delete(winContents.id)
       retriedBundledWindows.delete(winContents.id)
       windowRecoveries.delete(winContents.id)
+      contextMenu.dispose()
       releaseState()
       unregisterIpc()
       for (const eventName of runtimeEvents) emitter.removeListener(eventName, refreshRuntime)
@@ -1753,6 +1778,7 @@ async function start(): Promise<void> {
 }
 if (shouldBoot) {
   void app.whenReady().then(() => {
+    nativeTheme.themeSource = 'dark'
     if (hiddenTestWindows && process.platform === 'darwin') app.setActivationPolicy('prohibited')
     const template = applicationMenu(process.platform, showMenuOrMainWindow)
     Menu.setApplicationMenu(template ? Menu.buildFromTemplate(template) : null)

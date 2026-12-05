@@ -15,7 +15,7 @@ describe('FSR WGSL module contract', () => {
     expect(easu.match(/fsrEasuTap\(/g)).toHaveLength(12)
     expect(easu.match(/fsrEasuSet\(/g)).toHaveLength(4)
     expect(easu).toContain('clamp(sum.rgb / sum.a, minimum, maximum)')
-    expect(FSR_WGSL).toContain('exp2(-0.2) * denoise')
+    expect(FSR_WGSL).toContain('exp2(-1.0) * denoise')
     expect(FSR_WGSL).toContain('max(-0.1875,')
   })
 })

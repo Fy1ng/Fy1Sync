@@ -307,4 +307,31 @@ describe('sanitized stream failures', () => {
     })
     expect(JSON.stringify(wrappedNumeric)).not.toMatch(/SECRET_TOKEN|账号未登录/)
   })
+
+  it('recognizes RTMP failure codes and hints, marks rtmp-encrypted-unsupported non-retryable, and keeps HTTP tls-certificate retryable', () => {
+    for (const code of [
+      'rtmp-encrypted-unsupported',
+      'rtmp-handshake-failed',
+      'rtmp-rejected',
+      'rtmp-stream-not-found',
+      'rtmp-protocol-error',
+      'redirect-limit',
+    ]) {
+      expect(streamFailureForCode(code)).toMatchObject({ code })
+      expect(streamFailureHint(code)).toBeTruthy()
+    }
+    const rtmpe = classifyNetworkFailure(new StreamFailureError({
+      stage: 'connect',
+      code: 'rtmp-encrypted-unsupported',
+      message: 'raw rtmpe://secret.example/live/KEY',
+    }), 'connect')
+    expect(rtmpe).toMatchObject({ code: 'rtmp-encrypted-unsupported', nonRetryable: true })
+    expect(isNonRetryableStreamFailure(rtmpe)).toBe(true)
+    expect(JSON.stringify(rtmpe)).not.toContain('KEY')
+
+    // Global HTTP/TLS certificate error remains retryable outside RTMP-specific buffer checks.
+    const tls = classifyNetworkFailure({ cause: { code: 'CERT_HAS_EXPIRED' } }, 'connect')
+    expect(tls.code).toBe('tls-certificate')
+    expect(isNonRetryableStreamFailure(tls)).toBe(false)
+  })
 })

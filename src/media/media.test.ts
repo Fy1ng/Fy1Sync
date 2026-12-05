@@ -3,6 +3,7 @@ import type { Loader, LoaderCallbacks, LoaderConfiguration, LoaderStats, Playlis
 
 import type { MediaDescriptor, Timebase } from '../core/types'
 import { attachMedia, computeHlsBufferLimits, hlsLoader, translateHlsError, type MediaError } from './hlsController'
+import { MediaEngine } from './mediaEngine'
 import { activeQualityLabel, AUTO_QUALITY, describeLevels } from './quality'
 import {
   clampLiveUserSeek,
@@ -858,5 +859,142 @@ describe('attachMedia HLS precedence', () => {
     expect(attachment.mode).toBe('native')
     expect(element.src).toContain('live.m3u8')
     expect(errors).toEqual([])
+  })
+
+  it('R3-High #4: marks HLS audio inactive on muxed->video-only BUFFER_CODECS (despite stale tracks) and external audio-track removal (despite decoded bytes)', async () => {
+    const handlers = new Map<string, (...args: unknown[]) => void>()
+    let activeHls: AudioStateHls | null = null
+    class AudioStateHls {
+      levels: unknown[] = []
+      currentLevel = -1
+      nextLevel = -1
+      liveSyncPosition: number | null = null
+      audioTracks: Array<{ id: number; name?: string; url?: string }> = []
+      audioTrack = -1
+      recoverMediaError = vi.fn()
+      constructor() { activeHls = this }
+      on(event: string, listener: (...args: unknown[]) => void): void { handlers.set(event, listener) }
+      loadSource(): void {}
+      attachMedia(): void {}
+      destroy(): void {}
+    }
+    const Hls = Object.assign(AudioStateHls, {
+      isSupported: () => true,
+      Events: {
+        MANIFEST_PARSED: 'manifestParsed',
+        BUFFER_RESET: 'bufferReset',
+        BUFFER_CREATED: 'bufferCreated',
+        BUFFER_CODECS: 'bufferCodecs',
+        AUDIO_TRACKS_UPDATED: 'audioTracksUpdated',
+        AUDIO_TRACK_SWITCHING: 'audioTrackSwitching',
+        AUDIO_TRACK_SWITCHED: 'audioTrackSwitched',
+        LEVEL_LOADED: 'levelLoaded',
+        FRAG_CHANGED: 'fragChanged',
+        LEVEL_SWITCHING: 'levelSwitching',
+        FRAG_LOADING: 'fragLoading',
+        FRAG_LOADED: 'fragLoaded',
+        FRAG_BUFFERED: 'fragBuffered',
+        LEVEL_SWITCHED: 'levelSwitched',
+        ERROR: 'error',
+      },
+      ErrorTypes: { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' },
+    })
+    hlsLoader.load = () => Promise.resolve({ default: Hls } as unknown as Awaited<ReturnType<typeof hlsLoader.load>>)
+
+    const engine = new MediaEngine()
+    try {
+      const video = engine.element('commentary')
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 4 })
+      Object.defineProperty(video, 'webkitAudioDecodedByteCount', { configurable: true, value: 4096 })
+      await engine.load('commentary', hlsDescriptor())
+      // Mark ready via playing event.
+      video.dispatchEvent(new Event('playing'))
+
+      // Case 1: Muxed stream -> video-only init segment while `data.tracks` retains old audiovideo buffer + decoded bytes stay > 0.
+      handlers.get('bufferCreated')?.('bufferCreated', { tracks: { audiovideo: {} } })
+      handlers.get('bufferCodecs')?.('bufferCodecs', { audiovideo: {}, tracks: { audiovideo: {} } })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(true)
+
+      handlers.get('bufferCodecs')?.('bufferCodecs', { video: {}, tracks: { video: {}, audiovideo: {} } })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+
+      // R4-High #3 + R5-High #2: Even when main track PREVIOUSLY had muxed audio (`mainStreamHasAudio = true`),
+      // switching to external track and then back to main track (`url: ''`) MUST immediately invalidate prior
+      // main-stream audio evidence on SWITCHING/SWITCHED BEFORE any new video-only BUFFER_CODECS arrives!
+      handlers.get('bufferCodecs')?.('bufferCodecs', { audiovideo: {}, tracks: { audiovideo: {} } })
+      activeHls!.audioTracks = [{ id: 0, name: 'ext', url: 'https://example.com/audio.m3u8' }, { id: 1, name: 'main', url: '' }]
+      activeHls!.audioTrack = 0
+      handlers.get('audioTracksUpdated')?.('audioTracksUpdated', { audioTracks: activeHls!.audioTracks })
+      handlers.get('bufferCodecs')?.('bufferCodecs', { audio: {}, tracks: { video: {}, audio: {} } })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(true)
+
+      activeHls!.audioTrack = 1
+      handlers.get('audioTrackSwitching')?.('audioTrackSwitching', { id: 1, url: '' })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+      handlers.get('audioTrackSwitched')?.('audioTrackSwitched', { id: 1, url: '' })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+      handlers.get('bufferCodecs')?.('bufferCodecs', { video: {}, tracks: { video: {}, audio: {} } })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+
+      // Switching back to external track 0 requires fresh audio codec confirmation (invalidated on switch).
+      activeHls!.audioTrack = 0
+      handlers.get('audioTrackSwitched')?.('audioTrackSwitched', { id: 0, url: 'https://example.com/audio.m3u8' })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+      handlers.get('bufferCodecs')?.('bufferCodecs', { audio: {}, tracks: { video: {}, audio: {} } })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(true)
+
+      // Deselecting all tracks (`audioTrack = -1`) and then re-selecting main track (`url: ''`)
+      // MUST NOT borrow prior mainStreamHasAudio=true before a new muxed init segment arrives!
+      handlers.get('bufferCodecs')?.('bufferCodecs', { audiovideo: {}, tracks: { audiovideo: {} } })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(true)
+      activeHls!.audioTrack = -1
+      handlers.get('audioTracksUpdated')?.('audioTracksUpdated', { audioTracks: activeHls!.audioTracks })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+      activeHls!.audioTrack = 1
+      handlers.get('audioTrackSwitched')?.('audioTrackSwitched', { id: 1, url: '' })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+      handlers.get('bufferCodecs')?.('bufferCodecs', { audiovideo: {}, tracks: { audiovideo: {} } })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(true)
+
+      // External audio tracks disappear while stale `audio` buffer & decoded bytes remain.
+      activeHls!.audioTracks = []
+      activeHls!.audioTrack = -1
+      handlers.get('audioTracksUpdated')?.('audioTracksUpdated', { audioTracks: [] })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+
+      // Startup sequence in real hls.js: AUDIO_TRACKS_UPDATED with audioTrack = -1 -> fresh muxed BUFFER_CODECS
+      // -> immediate AUDIO_TRACK_SWITCHING to main track (`url: ''`) MUST preserve the fresh main audio confirmation!
+      activeHls!.audioTracks = [{ id: 0, name: 'main', url: '' }]
+      activeHls!.audioTrack = -1
+      handlers.get('audioTracksUpdated')?.('audioTracksUpdated', { audioTracks: activeHls!.audioTracks })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+      handlers.get('bufferCodecs')?.('bufferCodecs', { audiovideo: {}, tracks: { audiovideo: {} } })
+      activeHls!.audioTrack = 0
+      handlers.get('audioTrackSwitching')?.('audioTrackSwitching', { id: 0, url: '' })
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(true)
+
+      // BUFFER_RESET / fatal MEDIA_ERROR (recoverMediaError) MUST invalidate stale audio confirmation AND stale
+      // `firstFrame`, re-arming `watchFirstFrame` so audio-only black-screen recovery stays `firstFrame: false`
+      // until a fresh decoded frame arrives.
+      Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1280 })
+      video.dispatchEvent(new Event('loadeddata'))
+      expect(engine.getState().commentary.firstFrame).toBe(true)
+
+      handlers.get('error')?.('error', { fatal: true, type: 'mediaError', details: 'bufferAppendError' })
+      expect(engine.getState().commentary.firstFrame).toBe(false)
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+      // `canplay` without a new decoded frame clears the error to `ready`, while keeping `firstFrame: false` and audio `false`.
+      video.dispatchEvent(new Event('canplay'))
+      expect(engine.getState().commentary.status).toBe('ready')
+      expect(engine.getState().commentary.firstFrame).toBe(false)
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(false)
+      // Fresh `BUFFER_CODECS` + decoded frame restores both.
+      handlers.get('bufferCodecs')?.('bufferCodecs', { audiovideo: {}, tracks: { audiovideo: {} } })
+      video.dispatchEvent(new Event('loadeddata'))
+      expect(engine.getState().commentary.firstFrame).toBe(true)
+      expect(engine.hasActiveAudioTrack('commentary')).toBe(true)
+    } finally {
+      engine.dispose()
+    }
   })
 })

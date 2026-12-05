@@ -399,6 +399,8 @@ describe('QualityMenu and dock quality feedback', () => {
     session.flush()
 
     expect(qualityCodecTags({ id: '14100', label: '2K', videoCodec: 'hevc', hdr: true })).toEqual(['HEVC', 'HDR'])
+    expect(qualityCodecTags({ id: '399', label: '1080p60', videoCodec: 'av1' })).toEqual(['AV1'])
+    expect(qualityCodecTags({ id: '303', label: '1080p60', videoCodec: 'vp9' })).toEqual(['VP9'])
     expect(qualityCodecTags({ id: '30000', label: '超清', audioCodec: 'eac3' })).toEqual(['杜比'])
 
     render(<StrictMode><SessionProvider session={session}><div className="studio"><QualityMenu /></div></SessionProvider></StrictMode>)
@@ -664,6 +666,40 @@ describe('QualityMenu and dock quality feedback', () => {
       signedIn: false,
       offerAccountCheck: false,
     })
+
+    const ytSameHeightH264 = deriveQualityDowngradeNotice({
+      descriptor: {
+        kind: 'hls',
+        url: 'app://app/buffer/official/index.m3u8',
+        input: 'https://www.youtube.com/watch?v=abcdefghijk',
+        label: 'YouTube 直播',
+        loop: false,
+        viaProxy: false,
+        platform: 'youtube',
+        sourceQuality: '301',
+        sourceQualities: [{ id: '301', label: '1080p60', height: 1080 }],
+      },
+      bufferNotice: { code: 'youtube-adaptive-fallback', fromHeight: 1080, toHeight: 1080, toCodec: 'h264' },
+      signedIn: false,
+    })
+    expect(ytSameHeightH264?.message).toBe('省流编码取流失败，已自动回退为兼容 H.264 直播流')
+
+    const ytSameHeightVp9 = deriveQualityDowngradeNotice({
+      descriptor: {
+        kind: 'hls',
+        url: 'app://app/buffer/official/index.m3u8',
+        input: 'https://www.youtube.com/watch?v=abcdefghijk',
+        label: 'YouTube 直播',
+        loop: false,
+        viaProxy: false,
+        platform: 'youtube',
+        sourceQuality: '616',
+        sourceQualities: [{ id: '616', label: '1080p60', height: 1080, videoCodec: 'vp9' }],
+      },
+      bufferNotice: { code: 'youtube-adaptive-fallback', fromHeight: 1080, toHeight: 1080, toCodec: 'vp9' },
+      signedIn: false,
+    })
+    expect(ytSameHeightVp9?.message).toBe('省流编码取流失败，已自动回退为兼容 VP9 直播流')
   })
 
   it('gives duplicate quality labels distinct accessible names even when codecs also match', async () => {

@@ -5,13 +5,30 @@ import { diagnosticDetails } from '../errorDetails'
 
 export type PlatformKind = 'youtube' | 'twitch' | 'douyu' | 'bilibili' | 'huya' | 'douyin' | 'direct'
 
+export type VideoCodec = 'hevc' | 'av1' | 'vp9'
+export type YouTubeLowBitrateCodec = 'av1' | 'vp9'
+
+export function parseExcludeVideoCodecs(raw: unknown): YouTubeLowBitrateCodec[] | null | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.length > 2) return null
+  const seen = new Set<YouTubeLowBitrateCodec>()
+  const out: YouTubeLowBitrateCodec[] = []
+  for (const item of raw) {
+    if (item !== 'av1' && item !== 'vp9') return null
+    if (seen.has(item)) return null
+    seen.add(item)
+    out.push(item)
+  }
+  return out.length ? out : undefined
+}
+
 export type QualityOption = {
   id: string
   label: string
   height?: number
   fps?: number
   adaptive?: boolean
-  videoCodec?: 'hevc'
+  videoCodec?: VideoCodec
   audioCodec?: 'eac3'
   hdr?: true
   /** True when the platform marks this rendition as VIP/paid so auto-selection skips it. */
@@ -47,12 +64,14 @@ export type ResolvedStream = {
   qualities?: QualityOption[]
   /** The rendition actually returned, which may differ from the requested quality. */
   quality?: string
-  /** Actual video codec of the selected rendition when it requires HEVC handling (fMP4 + hvc1). */
-  videoCodec?: 'hevc'
+  /** Actual video codec of the selected rendition when it requires codec-aware handling (HEVC/AV1/VP9). */
+  videoCodec?: VideoCodec
   /** Actual audio codec when the selected rendition carries Dolby E-AC-3 audio. */
   audioCodec?: 'eac3'
   /** Monotonic local buffer generation assigned by Acquisition; unchanged on buffer-preserving no-ops. */
   bufferGeneration?: number
+  /** Immutable Acquisition producer identity; constant across internal reconnects and URL/codec rotations. */
+  producerId?: number
   /** Main-process-only input headers. Strip these before crossing IPC. */
   headers?: Record<string, string>
   /** Main-process-only companion HLS audio playlist URL. Strip before crossing IPC. */
@@ -118,12 +137,20 @@ export type ResolverDeps = {
   twitchAuthorization?: (requestUrl: string) => Promise<string>
   quality?: string
   preferAdaptive?: boolean
+  /** Explicitly opt into low-bitrate YouTube codec ranking (AV1/VP9). Default false preserves S2 fast-start. */
+  preferLowBitrateCodec?: boolean
+  /** False in software decode mode so VP9 is ranked ahead of heavier software AV1. */
+  preferHardwareCodecs?: boolean
+  /** Renderer-detected or runtime-failed YouTube video codecs to exclude. */
+  excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
   /** User-supplied headers for an explicit direct media stream. */
   directHeaders?: Record<string, string>
   /** User-supplied display name for an explicit direct media stream. */
   directLabel?: string
   /** Internal retry constraint after adaptive playback fails, never accepted from IPC. */
   hlsOnly?: boolean
+  /** Internal retry constraint to exclude failed YouTube format IDs during HLS fallback. */
+  excludeFormatIds?: readonly string[]
   /** Internal retry constraint to omit Dolby audio request when remux/playback is incompatible. */
   disableDolby?: boolean
   /** Internal retry constraint to skip container formats that failed remuxing on this tier. */

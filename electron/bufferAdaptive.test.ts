@@ -49,8 +49,11 @@ async function fixture(retainSeconds = 180) {
   return f
 }
 afterEach(async () => { for (const f of fixtures.splice(0)) { await f.manager.dispose(); await rm(f.root, { recursive: true, force: true }) } })
-async function manifest(f: Awaited<ReturnType<typeof fixture>>, run: number, durations = [2, 2]) {
-  const directory = path.dirname(f.args[run]!.at(-1)!)
+async function manifest(f: Awaited<ReturnType<typeof fixture>>, childIndex: number, durations = [2, 2]) {
+  const rawPath = f.args[childIndex]!.at(-1)!
+  const directory = path.dirname(rawPath)
+  const runMatch = /^raw_(\d+)\.m3u8$/.exec(path.basename(rawPath))
+  const run = runMatch ? Number(runMatch[1]) : childIndex
   const lines = ['#EXTM3U', '#EXT-X-VERSION:7', `#EXT-X-MAP:URI="init_${run}.mp4"`, '#EXT-X-MEDIA-SEQUENCE:0']
   await writeFile(path.join(directory, `init_${run}.mp4`), 'init')
   for (let n = 0; n < durations.length; n++) {
@@ -58,8 +61,8 @@ async function manifest(f: Awaited<ReturnType<typeof fixture>>, run: number, dur
     await writeFile(path.join(directory, uri), 'fragment')
     lines.push(`#EXTINF:${durations[n]},`, uri)
   }
-  await writeFile(path.join(directory, `raw_${run}.m3u8`), lines.join('\n') + '\n')
-  f.children[run]!.stdout.write('frame=120\nout_time_us=4000000\n')
+  await writeFile(rawPath, lines.join('\n') + '\n')
+  f.children[childIndex]!.stdout.write('frame=120\nout_time_us=4000000\n')
   return directory
 }
 
@@ -145,7 +148,247 @@ describe('adaptive producer in the existing buffer state machine', () => {
     await settle(() => f.current().state === 'reconnecting')
     await f.advance(); await settle(() => f.current().retryInMs === 0)
     await f.advance(); await settle(() => f.children.length === 2)
+    // Deferred notice publication: fallback notice must NOT commit before the fallback run seals a segment.
+    expect(f.current().notice).toBeUndefined()
+    await manifest(f, 1)
+    await f.advance(); await settle(() => f.current().notice !== undefined)
     expect(f.current().notice).toEqual({ code: 'youtube-adaptive-fallback', fromHeight: 1440, toHeight: 720 })
+  })
+
+  it('rejects publication completely (no segments, playlist, ready, or notice) when onRunPublished returns false, then updates notice across subsequent fallbacks', async () => {
+    const f = await fixture()
+    let accepted = false
+    let hlsCalls = 0
+    const { url } = await f.manager.start('official', async hlsOnly => {
+      if (!hlsOnly) return input
+      hlsCalls++
+      return {
+        url: input.url,
+        qualityHeight: hlsCalls === 3 ? 720 : 1080,
+        toCodecHint: hlsCalls === 1 ? 'vp9' : hlsCalls === 2 ? 'vp9' : 'h264',
+        onRunPublished: () => accepted,
+      }
+    })
+    await settle(() => f.pulls.length === 1)
+    f.pulls[0]!.fail(new AdaptivePullError('adaptive-expired', 403))
+    await settle(() => f.current().state === 'reconnecting')
+    await f.advance(); await settle(() => f.pulls.length === 2)
+    f.pulls[1]!.fail(new AdaptivePullError('adaptive-expired', 403))
+    await settle(() => f.current().retryInMs === 0)
+    await f.advance(); await settle(() => f.children.length === 3)
+    expect(f.current().notice).toBeUndefined()
+
+    // Publication rejected by onRunPublished (e.g. auth invalidated before commit):
+    // must NOT commit notice, must NOT enter ready, must NOT publish segment_2_* into playlist, and must enter cleanup/retry.
+    await manifest(f, 2)
+    await f.advance()
+    await settle(() => f.current().state === 'reconnecting' && f.current().reason === 'publish-rejected')
+    expect(f.current().notice).toBeUndefined()
+    expect(f.states.some(s => s.state === 'ready')).toBe(false)
+    const rejectedPlaylistRes = await f.manager.handle(new Request(url))
+    if (rejectedPlaylistRes.status === 200) {
+      expect(await rejectedPlaylistRes.text()).not.toContain('segment_2_')
+    }
+
+    // Advance to Run 3 (accepted = true, VP9 @ 1080p) -> publishes segments and commits VP9 notice.
+    accepted = true
+    await f.advance(); await settle(() => f.children.length === 4)
+    expect(f.current().notice).toBeUndefined()
+    await manifest(f, 3)
+    await f.advance()
+    await settle(() => f.current().notice?.toCodec === 'vp9')
+    expect(f.current().notice).toEqual({ code: 'youtube-adaptive-fallback', fromHeight: 1440, toHeight: 1080, toCodec: 'vp9' })
+    const vp9Playlist = await (await f.manager.handle(new Request(url))).text()
+    expect(vp9Playlist).toContain('segment_3_')
+    expect(vp9Playlist).not.toContain('segment_2_')
+
+    // Subsequent fallback run (H.264 @ 720p) updates committed notice once published and accepted.
+    f.children[3]!.emit('close', 1)
+    await settle(() => f.current().state === 'reconnecting')
+    await f.advance(); await settle(() => f.children.length === 5)
+    // Notice still stays at prior VP9 before Run 4 seals & publishes!
+    expect(f.current().notice).toEqual({ code: 'youtube-adaptive-fallback', fromHeight: 1440, toHeight: 1080, toCodec: 'vp9' })
+    await manifest(f, 4)
+    await f.advance()
+    await settle(() => f.current().notice?.toCodec === 'h264')
+    expect(f.current().notice).toEqual({ code: 'youtube-adaptive-fallback', fromHeight: 1440, toHeight: 720, toCodec: 'h264' })
+  })
+
+  it('bounds repeated HLS-only resolve failures under reconnectAttempts=0 to youtube-fallback-exhausted without marking unresolved formats excluded', async () => {
+    const f = await fixture()
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    const resolveCalls: Array<{ hlsOnly: boolean | undefined; options: unknown }> = []
+    let call = 0
+    await f.manager.start('official', async (hlsOnly, options) => {
+      resolveCalls.push({ hlsOnly, options })
+      call++
+      if (call === 1) return { ...input, network, youtubeCodecFallback: true }
+      if (call === 2) return { ...input, network, youtubeCodecFallback: true }
+      // All subsequent HLS-only resolves fail with a retryable error (run.resolved === false).
+      throw new Error('transient extractor outage')
+    })
+    await settle(() => f.pulls.length === 1)
+    await manifest(f, 0)
+    await f.advance()
+    await settle(() => f.current().state === 'ready')
+
+    // Adaptive fails twice -> enters HLS-only fallback (step 1 of 4).
+    f.pulls[0]!.fail(new AdaptivePullError('adaptive-expired', 403))
+    await settle(() => f.current().state === 'reconnecting')
+    await f.advance(); await settle(() => f.pulls.length === 2)
+    f.pulls[1]!.fail(new AdaptivePullError('adaptive-expired', 403))
+    await settle(() => f.current().retryInMs === 0)
+
+    // Repeated unresolved HLS-only failures MUST still exhaust the 4-step budget cleanly instead of looping forever.
+    for (let tick = 0; tick < 25 && f.current().state !== 'failed'; tick++) {
+      await f.advance()
+    }
+    await settle(() => f.current().state === 'failed')
+    expect(f.current()).toMatchObject({
+      state: 'failed',
+      reason: 'youtube-fallback-exhausted',
+      retriesRemaining: 0,
+      failure: { code: 'youtube-fallback-exhausted', nonRetryable: true },
+    })
+    // Every retry after an unresolved run (index >= 3) must NOT pass excludeFailed: true.
+    for (const entry of resolveCalls.slice(3)) {
+      expect(entry.options).toBeUndefined()
+    }
+  })
+
+  it('does not burn fallback steps or pass excludeFailed when publish rejection is first discovered in finishRun final refresh after FFmpeg exits', async () => {
+    const f = await fixture()
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    const resolveCalls: Array<{ hlsOnly: boolean | undefined; options: unknown }> = []
+    let allowPublish = true
+    const { url } = await f.manager.start('official', async (hlsOnly, options) => {
+      resolveCalls.push({ hlsOnly, options })
+      if (!hlsOnly) return { ...input, network, youtubeCodecFallback: true }
+      return {
+        url: 'https://rr1.googlevideo.com/compat-1080.m3u8',
+        network,
+        youtubeCodecFallback: true,
+        qualityHeight: 1080,
+        toCodecHint: 'h264',
+        canPublishRun: () => allowPublish,
+      }
+    })
+    // Run 0 (adaptive): publish segments so session is already playing.
+    await settle(() => f.pulls.length === 1)
+    await manifest(f, 0)
+    await f.advance()
+    await settle(() => f.current().state === 'ready')
+
+    // Fail adaptive twice -> enters HLS-only fallback (youtubeCodecFallbackSteps = 1).
+    f.pulls[0]!.fail(new AdaptivePullError('adaptive-expired', 403))
+    await settle(() => f.current().state === 'reconnecting')
+    await f.advance(); await settle(() => f.pulls.length === 2)
+    f.pulls[1]!.fail(new AdaptivePullError('adaptive-expired', 403))
+    await settle(() => f.current().retryInMs === 0)
+    await f.advance(); await settle(() => f.children.length === 3)
+
+    // Run 2 (HLS-only): fail once before publishing so hlsCandidateAttempts becomes 1.
+    f.children[2]!.emit('close', 1)
+    await settle(() => f.current().state === 'reconnecting')
+    await f.advance(); await settle(() => f.children.length === 4)
+
+    // Run 3 (HLS-only, hlsCandidateAttempts === 1): writes sealed segments, auth invalidates,
+    // and FFmpeg exits BEFORE the next poll so finishRun()'s final refresh discovers publish rejection!
+    allowPublish = false
+    await manifest(f, 3)
+    f.children[3]!.emit('close', 1)
+    await settle(() => f.current().state === 'reconnecting' && f.current().reason === 'publish-rejected')
+
+    // Rejected Run 3 segments must NOT appear in the live playlist.
+    const livePlaylist = await (await f.manager.handle(new Request(url))).text()
+    expect(livePlaylist).toContain('segment_0_')
+    expect(livePlaylist).not.toContain('segment_3_')
+    expect(f.current().notice).toBeUndefined()
+
+    // Next resolve (Run 4) MUST NOT receive { excludeFailed: true }!
+    allowPublish = true
+    await f.advance(); await settle(() => f.children.length === 5)
+    expect(resolveCalls.at(-1)).toEqual({ hlsOnly: true, options: undefined })
+
+    // With auth restored, the same compatible HLS format publishes cleanly and commits notice.
+    await manifest(f, 4)
+    await f.advance()
+    await settle(() => f.current().state === 'ready' && f.current().notice?.toCodec === 'h264')
+    const recoveredPlaylist = await (await f.manager.handle(new Request(url))).text()
+    expect(recoveredPlaylist).toContain('segment_4_')
+    expect(recoveredPlaylist).not.toContain('segment_3_')
+  })
+
+  it('steps an already-playing YouTube HLS-only session under reconnectAttempts=0 across 403, timeout, and resolve errors to youtube-fallback-exhausted', async () => {
+    const f = await fixture()
+    const network = { route: async () => ({ kind: 'direct' as const }), media: DEFAULT_MEDIA_NETWORK }
+    const resolveCalls: Array<{ hlsOnly: boolean | undefined; options: unknown }> = []
+    let step = 0
+    await f.manager.start('official', async (hlsOnly, options) => {
+      resolveCalls.push({ hlsOnly, options })
+      step++
+      if (step === 1) {
+        // Initial adaptive run publishes segments first so session.segments.length > 0.
+        return { ...input, network, youtubeCodecFallback: true }
+      }
+      if (step === 2) {
+        // Fallback step 1 (hlsOnly): separated VP9 HLS, will fail with HTTP 403.
+        return {
+          url: 'https://rr1.googlevideo.com/vp9.m3u8',
+          network,
+          youtubeCodecFallback: true,
+          videoCodec: 'vp9',
+          qualityHeight: 1080,
+          toCodecHint: 'vp9',
+          readFailure: () => ({ stage: 'http', source: 'media', status: 403, code: 'http-403', message: 'HTTP 403' }),
+        }
+      }
+      if (step === 3) {
+        // Intervening resolve failure: must NOT burn a format exclusion or exhaust prematurely.
+        throw new Error('temporary dns blip')
+      }
+      // Subsequent HLS candidates fail before publishing with non-403 error / exit until 4-step budget exhausts.
+      return {
+        url: `https://rr1.googlevideo.com/hls-${step}.m3u8`,
+        network,
+        youtubeCodecFallback: true,
+        qualityHeight: 1080,
+        toCodecHint: 'h264',
+      }
+    })
+
+    await settle(() => f.pulls.length === 1)
+    await manifest(f, 0)
+    await f.advance()
+    await settle(() => f.current().state === 'ready')
+
+    // Adaptive fails twice -> steps to HLS-only (step 1 of 4).
+    f.pulls[0]!.fail(new AdaptivePullError('adaptive-expired', 403))
+    await settle(() => f.current().state === 'reconnecting')
+    await f.advance(); await settle(() => f.children.length >= 2)
+    // Run 1 (still adaptive? wait: step 2 returned HLS with resetFailures=true after published run 0!)
+    // Actually because run 0 published, adaptiveAttempts was 1 (< 2) and run 1 received resetFailures=true;
+    // Now run 1 fails with HTTP 403 before publishing -> triggers step to hlsOnly with excludeFailed: true!
+    f.children[1]!.emit('close', 1)
+    await settle(() => f.current().state === 'reconnecting')
+    // Drive through the remaining fallback steps until exhausted.
+    for (let tick = 0; tick < 20 && f.current().state !== 'failed'; tick++) {
+      await f.advance()
+      const latestChild = f.children.at(-1)
+      if (latestChild && f.current().state === 'buffering') {
+        latestChild.emit('close', 1)
+        await new Promise<void>(resolve => setTimeout(resolve, 15))
+      }
+    }
+    await settle(() => f.current().state === 'failed')
+    expect(f.current()).toMatchObject({
+      state: 'failed',
+      reason: 'youtube-fallback-exhausted',
+      retriesRemaining: 0,
+      failure: { code: 'youtube-fallback-exhausted', nonRetryable: true },
+    })
+    // Intervening source-resolve-failed (step 3) must NOT pass excludeFailed: true on its retry (step 4).
+    expect(resolveCalls[3]?.options).toBeUndefined()
   })
 
   it('keeps the adaptive producer alive without reconnecting when pullAdaptive recovers from early 404s', async () => {
@@ -351,6 +594,28 @@ describe('adaptive mux boundaries', () => {
   })
   it('requires an initialization section for fragmented MP4', () => {
     expect(() => parseHlsSegments('#EXTM3U\n#EXTINF:2,\nsegment_0_000000000.m4s\n')).toThrow()
+  })
+  it('forces fMP4 for AV1/VP9 without -tag:v hvc1 while preserving HEVC, E-AC-3, and RTMP output flags', () => {
+    for (const codec of ['av1', 'vp9'] as const) {
+      const args = buildFfmpegArgs({ url: 'https://manifest.googlevideo.com/v.m3u8', videoCodec: codec }, '/buffer', 1)
+      expect(args).toContain('-hls_segment_type')
+      expect(args[args.indexOf('-hls_segment_type') + 1]).toBe('fmp4')
+      expect(args).not.toContain('hvc1')
+    }
+    const hevcArgs = buildFfmpegArgs({ url: 'https://live.example.invalid/hevc.m3u8', videoCodec: 'hevc' }, '/buffer', 1)
+    expect(hevcArgs[hevcArgs.indexOf('-hls_segment_type') + 1]).toBe('fmp4')
+    expect(hevcArgs).toContain('hvc1')
+
+    const eac3Args = buildFfmpegArgs({ url: 'https://live.example.invalid/dolby.m3u8', audioCodec: 'eac3' }, '/buffer', 1)
+    expect(eac3Args[eac3Args.indexOf('-hls_segment_type') + 1]).toBe('fmp4')
+    expect(eac3Args).not.toContain('hvc1')
+
+    const rtmpArgs = buildFfmpegArgs({
+      url: 'rtmp://live.example.com/app/stream',
+      rtmp: { url: 'rtmp://live.example.com/app/stream' },
+    }, '/buffer', 1)
+    expect(rtmpArgs[rtmpArgs.indexOf('-hls_segment_type') + 1]).toBe('fmp4')
+    expect(rtmpArgs).not.toContain('aac_adtstoasc')
   })
 })
 

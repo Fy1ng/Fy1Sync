@@ -11,6 +11,6 @@
 .bilibili-lottery-countdown { font-variant-numeric: tabular-nums; }
 .bilibili-lottery-reminders { display: flex; gap: 6px; align-items: center; margin: 12px 0; }
 .bilibili-lottery-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.bilibili-lottery-command { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bilibili-lottery-command { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .bilibili-lottery-message-clue { font-size: 12px; padding: 6px; border: 1px solid rgba(128, 128, 128, .4); border-radius: 6px; }
 .bilibili-lottery-message-clue summary { cursor: pointer; }

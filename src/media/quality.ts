@@ -7,9 +7,30 @@
  * here as a pure function instead of inline in the component.
  */
 
-import type { QualityOption as SourceQualityOption } from '../../server/platforms/types'
+import type { QualityOption as SourceQualityOption, VideoCodec, YouTubeLowBitrateCodec } from '../../server/platforms/types'
 
 export const MAX_HEVC_RECOVERY_ATTEMPTS = 3
+export const MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS = 2
+
+export function isYoutubeLowBitrateCodec(codec: VideoCodec | undefined): codec is YouTubeLowBitrateCodec {
+  return codec === 'av1' || codec === 'vp9'
+}
+
+export function detectUnsupportedYoutubeCodecs(
+  isTypeSupported: ((mime: string) => boolean) | undefined = typeof globalThis.MediaSource?.isTypeSupported === 'function'
+    ? mime => globalThis.MediaSource.isTypeSupported(mime)
+    : undefined,
+): YouTubeLowBitrateCodec[] {
+  if (!isTypeSupported) return []
+  const excluded: YouTubeLowBitrateCodec[] = []
+  const av1Supported = isTypeSupported('video/mp4; codecs="av01.0.08M.08"')
+    || isTypeSupported('video/mp4; codecs="av01.0.04M.08"')
+  if (!av1Supported) excluded.push('av1')
+  const vp9Supported = isTypeSupported('video/mp4; codecs="vp09.00.41.08"')
+    || isTypeSupported('video/webm; codecs="vp9"')
+  if (!vp9Supported) excluded.push('vp9')
+  return excluded
+}
 
 export function sourceQualityUnavailable(option: SourceQualityOption, signedIn: boolean, current?: string): string | undefined {
   if (option.id === current) return undefined
@@ -27,7 +48,7 @@ export function sourceQualityUnavailable(option: SourceQualityOption, signedIn: 
 }
 
 export function isHevcRendition(
-  videoCodec: 'hevc' | undefined,
+  videoCodec: VideoCodec | undefined,
   qualityId: string | undefined,
   qualities: readonly SourceQualityOption[] | undefined,
 ): boolean {
@@ -58,12 +79,40 @@ export function pickHevcFallbackQuality(
     return preferredId
   }
   const eligible = list.filter(option => !excludedIds.has(option.id) && !option.requiresLogin)
-  const pick = eligible.find(option => !option.videoCodec && !option.vip && (option.height ?? 0) < 2160 && option.audioCodec !== 'eac3')
-    ?? eligible.find(option => !option.videoCodec && option.audioCodec !== 'eac3')
-    ?? eligible.find(option => !option.videoCodec)
+  const pick = eligible.find(option => option.videoCodec !== 'hevc' && !option.vip && (option.height ?? 0) < 2160 && option.audioCodec !== 'eac3')
+    ?? eligible.find(option => option.videoCodec !== 'hevc' && option.audioCodec !== 'eac3')
+    ?? eligible.find(option => option.videoCodec !== 'hevc')
     ?? eligible.find(option => option.videoCodec === 'hevc' && !option.hdr && !option.vip && (option.height ?? 0) < 2160)
     ?? eligible[0]
   return pick?.id ?? null
+}
+
+/** Wait for actual decoded video frames on a YouTube low-bitrate codec (AV1/VP9) stream. */
+export function waitForYoutubeCodecPicture(
+  video: HTMLVideoElement,
+  signal?: AbortSignal,
+  timeoutMs = 10_000,
+): Promise<boolean> {
+  const pictureReady = () => video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0
+  if (signal?.aborted || video.error) return Promise.resolve(false)
+  if (pictureReady()) return Promise.resolve(true)
+  return new Promise(resolve => {
+    const finish = (ready: boolean) => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', fail)
+      video.removeEventListener('loadeddata', onData)
+      video.removeEventListener('canplay', onData)
+      video.removeEventListener('error', fail)
+      resolve(ready)
+    }
+    const onData = () => { if (pictureReady()) finish(true) }
+    const fail = () => finish(false)
+    const timer = setTimeout(fail, timeoutMs)
+    signal?.addEventListener('abort', fail, { once: true })
+    video.addEventListener('loadeddata', onData)
+    video.addEventListener('canplay', onData)
+    video.addEventListener('error', fail, { once: true })
+  })
 }
 
 /** Wait for actual decoded data before accepting a buffered HEVC quality switch. */

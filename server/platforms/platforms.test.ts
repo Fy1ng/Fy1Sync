@@ -246,6 +246,8 @@ describe('detectPlatform', () => {
   it('recognises direct media URLs', () => {
     expect(detectPlatform('https://cdn.example.com/live/index.m3u8')).toBe('direct')
     expect(detectPlatform('http://127.0.0.1:5173/test-sources/clock.mp4')).toBe('direct')
+    expect(detectPlatform('rtmp://127.0.0.1:1935/live/stream')).toBe('direct')
+    expect(detectPlatform('rtmps://pull.example.com/live/stream')).toBe('direct')
   })
 
   it('honours an explicit override', () => {
@@ -261,9 +263,13 @@ describe('detectPlatform', () => {
 })
 
 describe('looksLikeDirectMedia', () => {
-  it('requires an http(s) scheme and a media extension', () => {
+  it('requires an http(s) scheme with media extension or valid rtmp(s) URL', () => {
     expect(looksLikeDirectMedia('https://a.example/x.m3u8')).toBe(true)
     expect(looksLikeDirectMedia('https://a.example/x.mp4?token=1')).toBe(true)
+    expect(looksLikeDirectMedia('rtmp://127.0.0.1/live/stream')).toBe(true)
+    expect(looksLikeDirectMedia('rtmps://pull.example.com/live/stream')).toBe(true)
+    expect(looksLikeDirectMedia('rtmp://127.0.0.1/live')).toBe(false)
+    expect(looksLikeDirectMedia('\nrtmp://127.0.0.1/live/stream')).toBe(false)
     expect(looksLikeDirectMedia('a.example/x.mp4')).toBe(false)
     expect(looksLikeDirectMedia('https://a.example/x')).toBe(false)
     expect(looksLikeDirectMedia('file:///c:/x.mp4')).toBe(false)
@@ -288,6 +294,29 @@ describe('resolveStream', () => {
   it('marks a direct m3u8 as hls', async () => {
     const result = await resolveStream('https://cdn.example.com/live/index.m3u8', deps())
     expect(result.ok && result.stream.kind).toBe('hls')
+  })
+
+  it('resolves valid direct rtmp and rtmps URLs and rejects invalid ones or explicit HTTP headers', async () => {
+    const rtmp = await resolveStream('rtmp://127.0.0.1:1935/live/main?token=1', deps({ directLabel: '导播视角' }))
+    expect(rtmp).toEqual({
+      ok: true,
+      stream: {
+        platform: 'direct',
+        url: 'rtmp://127.0.0.1:1935/live/main?token=1',
+        kind: 'progressive',
+        label: '导播视角',
+        channel: '127.0.0.1',
+        requiresProxy: false,
+        notes: [],
+      },
+    })
+    const rtmps = await resolveStream('rtmps://Pull.Example.com/live/cam1', deps())
+    expect(rtmps).toMatchObject({ ok: true, stream: { platform: 'direct', url: 'rtmps://pull.example.com/live/cam1', label: 'pull.example.com' } })
+    expect(await resolveStream('rtmp://127.0.0.1:1935/live/main', deps({ directHeaders: { Referer: 'https://x.example/' } }))).toMatchObject({ ok: false, failure: { code: 'unsupported-url' } })
+    expect(await resolveStream('rtmp://127.0.0.1:1935/live/main', deps({ directHeaders: {} }))).toMatchObject({ ok: false, failure: { code: 'unsupported-url' } })
+    expect(await resolveStream('rtmp://127.0.0.1/live', deps())).toMatchObject({ ok: false, failure: { code: 'unsupported-url' } })
+    expect(await resolveStream('rtmp://user:pass@127.0.0.1/live/cam1', deps())).toMatchObject({ ok: false, failure: { code: 'unsupported-url' } })
+    expect(await resolveStream('\nrtmp://127.0.0.1/live/cam1', deps())).toMatchObject({ ok: false, failure: { code: 'unsupported-url' } })
   })
 
   it('rejects a non-http direct URL', async () => {

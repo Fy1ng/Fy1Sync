@@ -323,4 +323,20 @@ describe('camera quick-switch recovery state machine', () => {
     expect(shouldAutoReturnNow(state, baseReconcile({ officialHealth: healthy, officialCommercialBreak: true }), 10_000)).toBe(false)
     expect(reconcileQuickSwitch(state, baseReconcile({ officialHealth: healthy, officialSeeking: true }), 4000).phase).toBe('waiting')
   })
+
+  it('reconciles immediately to idle when session ownership token no longer matches', () => {
+    const state = enterQuickSwitch({
+      officialDegraded: true,
+      sourceRevisions: { official: 1, commentary: 1 },
+      autoSyncAuthorized: true,
+      autoSyncEnabled: true,
+      requestedOffsetSeconds: 0,
+      playing: true,
+    }, 1000, 7)
+    expect(state.token).toBe(7)
+    const degraded = classifyOfficialHealth(baseHealth({ buffering: true }))
+    expect(reconcileQuickSwitch(state, baseReconcile({ activeQuickSwitchToken: 7, officialHealth: degraded }), 1100).phase).toBe('waiting')
+    expect(reconcileQuickSwitch(state, baseReconcile({ activeQuickSwitchToken: null, officialHealth: degraded }), 1200)).toEqual(INITIAL_QUICK_SWITCH_STATE)
+    expect(reconcileQuickSwitch(state, baseReconcile({ activeQuickSwitchToken: 8, officialHealth: degraded }), 1200)).toEqual(INITIAL_QUICK_SWITCH_STATE)
+  })
 })

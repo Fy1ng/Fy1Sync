@@ -66,6 +66,7 @@ export default function PipPage(): React.ReactNode {
   const [reportProblem, setReportProblem, reportDetail] = useErrorState()
   const ready = usePipReporter(media, active, apply, setReportProblem)
   const [danmakuProblem, setDanmakuProblem, danmakuDetail] = useErrorState()
+  const [controlProblem, setControlProblem, controlProblemDetail] = useErrorState()
 
   useEffect(() => { media?.mount(hostRef.current) }, [media])
 
@@ -81,24 +82,49 @@ export default function PipPage(): React.ReactNode {
   const statusError = state?.phase === 'failed' ? pipFailure(state) : !state && error ? errorDetail ?? error
     : active && sourceProblem && sourceDetail ? sourceDetail : active && loadProblem ? loadProblem.detail ?? loadProblem
       : !status && active && danmakuProblem ? danmakuDetail ?? danmakuProblem : null
+  const primaryErrorSource = !state
+    ? Boolean(error)
+    : state.phase === 'failed'
+      ? true
+      : state.phase !== 'closed' && Boolean(sourceProblem ?? loadProblem?.message)
+  const primaryIsError = status ? primaryErrorSource : Boolean(danmakuProblem && active)
+  const hasDiagnosticError = Boolean((status && danmakuProblem && active) || preferenceError || reportProblem)
+  const hasStatusError = primaryIsError || hasDiagnosticError
+  const showSendBar = writes && source?.platform === 'douyu'
 
-  return (
-    <div className="pip-page" data-phase={state?.phase ?? 'loading'}>
-      <div className="pip-video" ref={hostRef} />
+  const statusNodes = (
+    <>
       {source?.platform === 'youtube' && <p className="pip-status">YouTube 聊天不可用</p>}
       {source?.platform === 'twitch' && <p className="pip-status">Twitch 聊天不可用</p>}
-      <PipDanmaku video={media?.video ?? null} room={room} preferences={preferences}
-        drawing={!reduced} resetKey={reloads} onProblem={setDanmakuProblem} />
       {(status || (danmakuProblem && active) || preferenceError || reportProblem) && (
-        <p className="pip-status" role="status">
-          {(status || (danmakuProblem && active)) && (statusError ? <ErrorText error={statusError} message={status ?? danmakuProblem} /> : status ?? danmakuProblem)}
+        <p className="pip-status" role="status" data-error={hasStatusError ? 'true' : undefined}>
+          {(status || (danmakuProblem && active)) && (
+            <span className={primaryIsError ? 'pip-status-error' : undefined}>
+              {statusError ? <ErrorText error={statusError} message={status ?? danmakuProblem} /> : status ?? danmakuProblem}
+            </span>
+          )}
           {status && danmakuProblem && active && <span className="pip-diagnostic"><ErrorText error={danmakuDetail ?? danmakuProblem} message={danmakuProblem} /></span>}
           {preferenceError && <span className="pip-diagnostic"><ErrorText error={preferenceDetail ?? preferenceError} message={preferenceError} /></span>}
           {reportProblem && <span className="pip-diagnostic"><ErrorText error={reportDetail ?? reportProblem} message={reportProblem} /></span>}
         </p>
       )}
-      <PipControls video={media?.video ?? null} state={state} apply={apply} />
-      {writes && source?.platform === 'douyu' && <SendBar context={state?.sendContext ?? null} apply={apply} />}
+      {controlProblem && <p className="pip-control-note" role="alert"><ErrorText error={controlProblemDetail ?? controlProblem} message={controlProblem} /></p>}
+    </>
+  )
+
+  return (
+    <div className="pip-page" data-phase={state?.phase ?? 'loading'}>
+      <div className="pip-video" ref={hostRef} />
+      <PipDanmaku video={media?.video ?? null} room={room} preferences={preferences}
+        drawing={!reduced} resetKey={reloads} onProblem={setDanmakuProblem} />
+      <div className="pip-overlay">
+        <PipControls video={media?.video ?? null} state={state} apply={apply} onProblem={setControlProblem} />
+        {showSendBar ? (
+          <SendBar context={state?.sendContext ?? null} apply={apply}>{statusNodes}</SendBar>
+        ) : (
+          <PipScrollRegion>{statusNodes}</PipScrollRegion>
+        )}
+      </div>
     </div>
   )
 }
@@ -115,16 +141,16 @@ function statusText(state: PipState | null, error: string | null, ready: boolean
 
 const DEFAULT_RESTORE_VOLUME = 0.5
 
-function PipControls({ video, state, apply }: {
+function PipControls({ video, state, apply, onProblem }: {
   video: HTMLVideoElement | null
   state: PipState | null
   apply: (state: PipState) => void
+  onProblem: (value: unknown) => void
 }): React.ReactNode {
   const [paused, setPaused] = useState(true)
   const [volume, setVolume] = useState(1)
   const [muted, setMuted] = useState(false)
   const lastAudibleVolume = useRef<number | null>(null)
-  const [problem, setProblem, problemDetail] = useErrorState()
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
 
@@ -145,7 +171,7 @@ function PipControls({ video, state, apply }: {
 
   const toggle = (): void => {
     if (!video) return
-    if (video.paused) void video.play().catch(caught => { if (mounted.current) setProblem(displayError(caught, '画面播放失败')) })
+    if (video.paused) void video.play().catch(caught => { if (mounted.current) onProblem(displayError(caught, '画面播放失败')) })
     else video.pause()
   }
 
@@ -164,12 +190,12 @@ function PipControls({ video, state, apply }: {
   }
 
   const call = async (method: 'recoverEnhancedPip' | 'closeEnhancedPip'): Promise<void> => {
-    setProblem(null)
+    onProblem(null)
     const result = await apiClient.feature(method, undefined).catch(caught => ({ ok: false as const, ...displayError(caught, '画中画操作失败') }))
     if (!mounted.current) return
-    if (!result.ok) setProblem(result)
+    if (!result.ok) onProblem(result)
     else if (isPipState(result.value)) apply(result.value)
-    else setProblem(displayError({ code: 'invalid-pip-state' }, '无法读取画中画状态'))
+    else onProblem(displayError({ code: 'invalid-pip-state' }, '无法读取画中画状态'))
   }
 
   const live = state?.phase === 'ready'
@@ -194,7 +220,6 @@ function PipControls({ video, state, apply }: {
           video.muted = next === 0
         }} />
       <span className="pip-spacer" />
-      {problem && <span className="pip-control-note" role="alert"><ErrorText error={problemDetail ?? problem} message={problem} /></span>}
       <button type="button" className="pip-text-btn" disabled={!live} onClick={() => void call('recoverEnhancedPip')}>恢复画面</button>
       <button type="button" className="pip-icon" aria-label="关闭画中画" title="关闭画中画"
         onClick={() => void call('closeEnhancedPip')}>
@@ -204,13 +229,43 @@ function PipControls({ video, state, apply }: {
   )
 }
 
-function SendBar({ context, apply }: {
+function PipScrollRegion({ children }: { children: React.ReactNode }): React.ReactNode {
+  const regionRef = useRef<HTMLDivElement | null>(null)
+  const contentRef = useRef<HTMLDivElement | null>(null)
+  const [scrollable, setScrollable] = useState(false)
+
+  useEffect(() => {
+    const region = regionRef.current
+    const content = contentRef.current
+    if (!region || !content) return
+    const measure = (): void => {
+      setScrollable(region.scrollHeight > region.clientHeight + 1)
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(region)
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [children])
+
+  return (
+    <div className="pip-scroll-region" ref={regionRef} data-scrollable={scrollable ? 'true' : undefined}>
+      <div className="pip-scroll-content" ref={contentRef}>{children}</div>
+    </div>
+  )
+}
+
+function SendBar({ context, apply, children }: {
   context: PipState['sendContext'] | null
   apply: (state: PipState) => void
+  children?: React.ReactNode
 }): React.ReactNode {
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [outcome, setOutcome] = useState<{ text: string; ok: boolean; detail?: unknown } | null>(null)
+  const outcomeRef = useRef<HTMLParagraphElement | null>(null)
+  const validationRef = useRef<HTMLParagraphElement | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mounted = useRef(true)
   useEffect(() => {
@@ -232,6 +287,18 @@ function SendBar({ context, apply }: {
   const block = sendBlock(context)
   let validation: ReturnType<typeof displayError> | null = null
   if (text) { try { composeMessage(text) } catch (caught) { validation = displayError(caught) } }
+
+  useEffect(() => {
+    if (outcome && typeof outcomeRef.current?.scrollIntoView === 'function') {
+      outcomeRef.current.scrollIntoView({ block: 'nearest' })
+    }
+  }, [outcome])
+
+  useEffect(() => {
+    if (validation && typeof validationRef.current?.scrollIntoView === 'function') {
+      validationRef.current.scrollIntoView({ block: 'nearest' })
+    }
+  }, [validation?.message])
 
   const send = async (): Promise<void> => {
     const draft = text
@@ -268,21 +335,26 @@ function SendBar({ context, apply }: {
   return (
     <form className="pip-send" data-outcome={outcome ? 'shown' : undefined}
       onSubmit={(event) => { event.preventDefault(); void send() }}>
-      {outcome && <p className={`pip-outcome ${outcome.ok ? '' : 'is-bad'}`.trim()} role="status">{outcome.ok ? outcome.text : <ErrorText error={outcome.detail ?? outcome.text} message={outcome.text} />}</p>}
-      {validation && <p className="pip-outcome is-bad" role="alert">{validation.message}</p>}
-      {block && context && <p className="pip-send-block">{block}</p>}
-      <div className="pip-send-row">
-        <input className="pip-input" type="text" aria-label="发送弹幕" maxLength={500}
-          placeholder={block ?? '发送弹幕'} value={text} disabled={!!block}
-          onChange={(event) => setText(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter') return
-            // Enter that confirms an IME candidate is not a send.
-            if (event.nativeEvent.isComposing || event.keyCode === 229) return
-            event.preventDefault()
-            void send()
-          }} />
-        <button type="submit" className="pip-send-btn" disabled={!!block || busy || !!validation || !text.trim()}>发送</button>
+      <PipScrollRegion>
+        {children}
+        {outcome && <p ref={outcomeRef} className={`pip-outcome ${outcome.ok ? '' : 'is-bad'}`.trim()} role="status">{outcome.ok ? outcome.text : <ErrorText error={outcome.detail ?? outcome.text} message={outcome.text} />}</p>}
+        {validation && <p ref={validationRef} className="pip-outcome is-bad" role="alert">{validation.message}</p>}
+        {block && context && <p className="pip-send-block">{block}</p>}
+      </PipScrollRegion>
+      <div className="pip-send-footer">
+        <div className="pip-send-row">
+          <input className="pip-input" type="text" aria-label="发送弹幕" maxLength={500}
+            placeholder={block ?? '发送弹幕'} value={text} disabled={!!block}
+            onChange={(event) => setText(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter') return
+              // Enter that confirms an IME candidate is not a send.
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return
+              event.preventDefault()
+              void send()
+            }} />
+          <button type="submit" className="pip-send-btn" disabled={!!block || busy || !!validation || !text.trim()}>发送</button>
+        </div>
       </div>
     </form>
   )

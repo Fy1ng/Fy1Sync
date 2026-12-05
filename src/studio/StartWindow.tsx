@@ -8,10 +8,11 @@ import { apiClient } from '../app/apiClient'
 import { LAST_SOURCES_STORAGE_KEY, loadLastSources } from '../app/lastSources'
 import { remembered } from '../app/remembered'
 import { useSession } from '../app/SessionContext'
-import { hasDirectOptions, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
+import { hasDirectOptions, hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
 import { displayError } from '../core/errorDetails'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
 import { parseSourceInput } from '../core/mediaSources'
+import { isRtmpScheme } from '../core/rtmpUrl'
 import { parseRoomInput, type RoomPlatform } from '../core/sourceDanmaku'
 import { SOURCE_ROLES, type MediaDescriptor, type SourceRole } from '../core/types'
 import {
@@ -101,6 +102,10 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     platform?: RoomPlatform,
     rawDirect?: DirectStreamOptions,
   ): Promise<boolean> => {
+    if (isRtmpScheme(input) && hasExplicitDirectHeaders(rawDirect)) {
+      patchLocal(role, { problem: { message: 'RTMP 直播流不支持自定义 HTTP 请求头', code: 'invalid-arguments' } })
+      return false
+    }
     const validatedDirect = validateDirectOptions(rawDirect)
     if (validatedDirect === null) {
       patchLocal(role, { problem: { message: '直链名称或请求头格式无效，请检查后重试', code: 'invalid-arguments' } })
@@ -147,10 +152,14 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     const roomPlatform = descriptor.platform === 'douyu' || descriptor.platform === 'bilibili'
       || descriptor.platform === 'huya' || descriptor.platform === 'douyin'
       ? descriptor.platform : undefined
+    const target = descriptor.input || descriptor.url
     const direct = descriptor.platform === 'direct'
-      ? { ...(descriptor.customLabel && descriptor.label ? { label: descriptor.label } : {}), ...(descriptor.directHeaders ? { headers: descriptor.directHeaders } : {}) }
+      ? {
+          ...(descriptor.customLabel && descriptor.label ? { label: descriptor.label } : {}),
+          ...(!isRtmpScheme(target) && descriptor.directHeaders ? { headers: descriptor.directHeaders } : {}),
+        }
       : undefined
-    return loadInput(role, descriptor.input || descriptor.url, roomPlatform, direct)
+    return loadInput(role, target, roomPlatform, direct)
   }, [loadInput])
 
   const clearProblem = useCallback((role: SourceRole) => {
@@ -189,7 +198,8 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     const again = asked.current[role]
     if (again) return loadInput(role, again.input, again.platform, ...(again.direct ? [again.direct] : []))
     const existing = workspaceRef.current.slots[role].descriptor
-    if (existing?.input) {
+    // Workspace snapshots redact RTMP descriptors to origin-only strings; never reload a redacted RTMP URL.
+    if (existing?.input && !isRtmpScheme(existing.input)) {
       const roomPlatform = existing.platform === 'douyu' || existing.platform === 'bilibili'
         || existing.platform === 'huya' || existing.platform === 'douyin'
         ? existing.platform : undefined

@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { Sheet, Icon, Switch } from '../kit'
 import { useSession, useSessionSnapshot } from '../../app/SessionContext'
 import { EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft } from '../../core/directStream'
+import { displayMediaInput } from '../../core/mediaInput'
 import { parseSourceInput } from '../../core/mediaSources'
+import { isRtmpScheme } from '../../core/rtmpUrl'
 import { PLATFORM_LABEL, ROLE_LABEL, useSourceLoader, type RoomPlatform } from '../sources'
 import { addSavedRoom, refreshSavedRooms, removeSavedRoom, reorderSavedRoomIds, reorderSavedRooms, setSavedRoomNotify, setSavedRoomsPanelOpen, useSavedRoomsState, type SavedRoom } from '../savedRooms'
 import type { PlatformId, SourceRole } from '../../core/types'
@@ -57,7 +59,7 @@ export function RoomSummary({ room, showTimes = true }: { room: SavedRoom; showT
       : <span className="favorite-avatar favorite-placeholder" aria-hidden="true">{(metadata?.nickname || room.label).slice(0, 1)}</span>}
     <span className="favorite-copy">
       <span className="favorite-name">{metadata?.nickname || room.label} <small>{PLATFORM_LABEL[room.platform as PlatformId] ?? '其他平台'}</small></span>
-      <span className="favorite-title">{isDirect ? room.input : (metadata?.title || room.label)}</span>
+      <span className="favorite-title">{isDirect ? displayMediaInput(room.input) : (metadata?.title || room.label)}</span>
       <span className="favorite-facts">
         <span className={`favorite-status ${isDirect ? '' : `is-${status}`}`.trim()}>
           {isDirect ? '直链片源' : room.refreshError && metadata ? `上次更新时${STATUS[status]}` : STATUS[status]}
@@ -106,7 +108,7 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
   const watch = async (room: SavedRoom, target: SourceRole): Promise<void> => {
     const source = savedRoomTarget(room)
     const directOptions = room.platform === 'direct'
-      ? { ...(room.label ? { label: room.label } : {}), ...(room.headers ? { headers: room.headers } : {}) }
+      ? { ...(room.label ? { label: room.label } : {}), ...(!isRtmpScheme(source) && room.headers ? { headers: room.headers } : {}) }
       : undefined
     const ok = await loader.loadInput(
       target,
@@ -124,7 +126,7 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
   const search = query.trim().toLocaleLowerCase()
   const isFiltered = filter !== 'all' || search.length > 0
   const filtered = (rooms ?? []).filter(room => (filter === 'all' || room.platform === filter)
-    && [room.label, room.input, room.metadata?.nickname, room.metadata?.title, room.metadata?.roomId].some(value => value?.toLocaleLowerCase().includes(search)))
+    && [room.label, isRtmpScheme(room.input) ? displayMediaInput(room.input) : room.input, room.metadata?.nickname, room.metadata?.title, room.metadata?.roomId].some(value => value?.toLocaleLowerCase().includes(search)))
   const hasMultiple = (rooms?.length ?? 0) > 1
   const canReorder = hasMultiple && !isFiltered
   const reorderBusy = working.has('reorder') || working.has('add') || [...working].some(key => key.startsWith('remove:'))
@@ -154,12 +156,15 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
         void run('add', async () => {
           const trimmed = input.trim()
           if (platform === 'direct') {
-            const parsedDirect = parseDirectDraft(directDraft)
+            if (isRtmpScheme(trimmed) && /[\x00-\x1f\x7f]/.test(input)) {
+              return 'RTMP 直播流地址格式无效，请检查是否包含非法控制字符'
+            }
+            const parsedDirect = parseDirectDraft(directDraft, trimmed)
             if (!parsedDirect.ok) {
               setDirectOpen(true)
               return parsedDirect.message
             }
-            const parsedSource = parseSourceInput(trimmed)
+            const parsedSource = parseSourceInput(isRtmpScheme(trimmed) ? input : trimmed)
             const fallbackLabel = parsedSource.ok ? parsedSource.label : trimmed.slice(0, 100)
             const label = (parsedDirect.options?.label ?? fallbackLabel).slice(0, 100)
             const problem = await addSavedRoom({
@@ -167,7 +172,7 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
               platform,
               input: trimmed,
               label,
-              ...(parsedDirect.options?.headers ? { headers: parsedDirect.options.headers } : {}),
+              ...(!isRtmpScheme(trimmed) && parsedDirect.options?.headers ? { headers: parsedDirect.options.headers } : {}),
             })
             if (!problem) {
               setInput('')
@@ -185,7 +190,7 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
           {PLATFORMS.map(value => <option key={value} value={value}>{PLATFORM_LABEL[value]}</option>)}
         </select></label>
         <label className="favorites-input">{platform === 'direct' ? '直播流地址' : '直播间'}<input aria-label="收藏直播间链接或房间号" value={input} maxLength={platform === 'direct' ? 4096 : 500} onChange={event => setInput(event.target.value)}
-          placeholder={platform === 'youtube' ? 'YouTube 频道或直播链接，视频 ID' : platform === 'direct' ? 'm3u8、flv、ts 等 HTTP/HTTPS 直播流地址' : '直播间链接或房间号'} spellCheck={false} /></label>
+          placeholder={platform === 'youtube' ? 'YouTube 频道或直播链接，视频 ID' : platform === 'direct' ? 'm3u8、flv、ts、rtmp/rtmps 等直播流地址' : '直播间链接或房间号'} spellCheck={false} /></label>
         <label>默认载入<select aria-label="收藏默认载入位置" value={role} onChange={event => setRole(event.target.value as SourceRole)}>
           <option value="official">画面</option><option value="commentary">解说</option>
         </select></label>

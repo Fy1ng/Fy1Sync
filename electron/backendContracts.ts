@@ -1,5 +1,5 @@
 import type { StreamId } from './streamIdentity'
-import type { ResolvedStream } from '../server/platforms'
+import type { ResolvedStream, YouTubeLowBitrateCodec } from '../server/platforms'
 import type { OpenStreamInput, StreamSessionView, StreamSessionsSnapshot } from './streamSessions'
 import type { PipOptions, PipReport, PipState } from './pipManager'
 import type { CaptureExport, GifOptions, GifRecording, MediaCapture } from './mediaCapture'
@@ -16,7 +16,7 @@ export interface BackendMethods {
   openStreamSession: { args: OpenStreamInput; result: StreamSessionView }
   closeStreamSession: { args: { id: StreamId }; result: StreamSessionsSnapshot }
   switchStreamSessionQuality: { args: { id: StreamId; quality: string }; result: StreamSessionView }
-  restartStreamSession: { args: { id: StreamId }; result: StreamSessionView }
+  restartStreamSession: { args: { id: StreamId; excludeVideoCodecs?: YouTubeLowBitrateCodec[] }; result: StreamSessionView }
   getStreamPlayback: { args: { id: StreamId }; result: ResolvedStream | null }
   getEnhancedPip: { args: undefined; result: PipState }
   openEnhancedPip: { args: { id: StreamId; options?: Partial<PipOptions> }; result: PipState }

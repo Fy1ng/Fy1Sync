@@ -7,6 +7,7 @@ import { loginRequestAllowed } from './embeddedLoginPolicy'
 import { LOGIN_ADAPTERS } from './loginAdapters'
 import { LoginPageBroker } from './loginPageBroker'
 import { LocalLoginCard, type LoginCardViewOptions } from './loginCardView'
+import type { ContextMenuHandle, ContextMenuInstaller } from './contextMenu'
 import { diagnosticDetails } from '../server/errorDetails'
 import type { LoginCardAction, LoginCardResult, LoginCardState, LoginChallengeRegion, LoginPageSnapshot, LoginSmsState } from './loginCardContracts'
 import { loginIdentityUrl, parseLoginIdentity } from './loginIdentity'
@@ -22,6 +23,7 @@ interface Attempt {
   owner: BrowserWindow
   session: Session | null
   view: WebContentsView | null
+  contextMenu: ContextMenuHandle | null
   card: LocalLoginCard | null
   cardValue: LoginCardState
   broker: LoginPageBroker | null
@@ -80,6 +82,7 @@ export interface EmbeddedLoginOptions {
   createView?: (options: Electron.WebContentsViewConstructorOptions) => WebContentsView
   cardPreload: string
   createCard?: (options: LoginCardViewOptions) => LocalLoginCard
+  attachContextMenu?: ContextMenuInstaller
   douyinHttp?: Pick<DouyinHttpLoginOptions, 'createSession' | 'pollMs' | 'timeoutMs'>
   timeoutMs?: number
   pollMs?: number
@@ -163,7 +166,7 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
     let resolve!: Attempt['resolve'], reject!: Attempt['reject']
     const result = new Promise<BrowserCookie[]>((yes, no) => { resolve = yes; reject = no })
     const attempt: Attempt = {
-      id, request, owner, session: null, view: null, card: null, broker: null,
+      id, request, owner, session: null, view: null, contextMenu: null, card: null, broker: null,
       cardValue: { platform: request.platform, stage: 'loading', mode: 'password', qr: { status: 'loading' }, sms: unavailableSms(), busy: false },
       showingOfficial: Boolean(request.destination), explicitOfficial: false, qrPaused: false, lastQrSource: null,
       returnedToForm: false, challenge: null, challengeHost: null, brokerSize: request.platform === 'douyin' ? { width: 1280, height: 900 } : { width: 760, height: 520 }, pendingAction: null, verificationCompleted: false, nativeVerification: false,
@@ -307,6 +310,27 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
       view.setVisible(false)
       attempt.owner.contentView.addChildView(view)
       const contents = view.webContents
+      const contextMenu = this.options.attachContextMenu?.(contents, {
+        window: attempt.owner,
+        getViewOffset: () => {
+          if (!this.current(attempt) || !attempt.view) return null
+          const viewBounds = attempt.view.getBounds()
+          if (attempt.challengeHost) {
+            const hostBounds = attempt.challengeHost.getBounds()
+            return { x: hostBounds.x + viewBounds.x, y: hostBounds.y + viewBounds.y }
+          }
+          return { x: viewBounds.x, y: viewBounds.y }
+        },
+        isViewVisible: () => this.current(attempt) && !!attempt.view && attempt.view.getVisible()
+          && (!attempt.challengeHost || attempt.challengeHost.getVisible()),
+      }) ?? null
+      attempt.contextMenu = contextMenu
+      if (contextMenu) {
+        attempt.initListeners.push(() => {
+          if (attempt.contextMenu === contextMenu) attempt.contextMenu = null
+          contextMenu.dispose()
+        })
+      }
       if (attempt.request.platform === 'douyin') {
         const userAgent = douyinBrowserUserAgent(contents.getUserAgent())
         contents.setUserAgent(userAgent)
@@ -644,6 +668,7 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
       this.clearPageTimeout(attempt)
       if (previousPage === 'unknown' && !attempt.submittedAt && !attempt.cardValue.verification) attempt.qrPaused = false
       attempt.showingOfficial = false
+      attempt.contextMenu?.closePopup()
       attempt.view?.setVisible(false)
       attempt.challengeHost?.setVisible(false)
       const qr = attempt.qrPaused ? { status: 'paused' as const } : await this.readQr(attempt, snapshot)
@@ -840,7 +865,7 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
   private applyViewport(attempt: Attempt): void {
     if (!attempt.view || attempt.owner.isDestroyed()) return
     const viewport = attempt.viewport
-    if (!viewport) { attempt.view.setVisible(false); attempt.card?.hide(); return }
+    if (!viewport) { attempt.contextMenu?.closePopup(); attempt.view.setVisible(false); attempt.card?.hide(); return }
     const zoom = attempt.owner.webContents.getZoomFactor()
     const [width = 0, height = 0] = attempt.owner.getContentSize()
     const { rect } = viewport
@@ -853,6 +878,7 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
     if (attempt.showingOfficial) {
       attempt.card?.hide()
       if (!attempt.challenge && !attempt.explicitOfficial && attempt.card) {
+        attempt.contextMenu?.closePopup()
         attempt.view.setVisible(false)
         attempt.challengeHost?.setVisible(false)
         attempt.card.setBounds(rectInWindow, visible)
@@ -862,6 +888,7 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
         if (this.challengeViewport(attempt, rectInWindow, visible)) return
         // A clipped or oversized challenge never silently turns into the complete website.
         this.restoreRemoteParent(attempt)
+        attempt.contextMenu?.closePopup()
         attempt.view.setVisible(false)
         if (visible) this.cardUpdate(attempt, { message: '当前窗口无法完整显示人机验证，请放大窗口或使用官方验证页面' })
         attempt.card?.setBounds(rectInWindow, visible)
@@ -873,10 +900,12 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
         attempt.brokerSize = { width: rectInWindow.width, height: rectInWindow.height }
         void attempt.view.webContents.debugger.sendCommand('Emulation.setDeviceMetricsOverride', { ...attempt.brokerSize, deviceScaleFactor: 0, mobile: false }).catch(() => {})
       }
+      if (!visible) attempt.contextMenu?.closePopup()
       attempt.view.setBounds(rectInWindow)
       attempt.view.setVisible(visible)
     } else {
       this.restoreRemoteParent(attempt)
+      attempt.contextMenu?.closePopup()
       attempt.view.setVisible(false)
       attempt.card?.setBounds(rectInWindow, visible)
     }
@@ -892,6 +921,7 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
     const height = Math.floor((region.y + region.height) * zoom) - top
     if (width > slot.width || height > slot.height || width < 64 || height < 40) return false
     if (!attempt.challengeHost) {
+      attempt.contextMenu?.closePopup()
       attempt.view.setVisible(false)
       const host = new View()
       host.setBackgroundColor('#18181b')
@@ -901,6 +931,7 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
       attempt.owner.contentView.addChildView(host)
       attempt.challengeHost = host
     }
+    if (!visible) attempt.contextMenu?.closePopup()
     attempt.challengeHost.setBounds({ x: slot.x + Math.floor((slot.width - width) / 2), y: slot.y + Math.floor((slot.height - height) / 2), width, height })
     attempt.view.setBounds({ x: -left, y: -top, ...attempt.brokerSize })
     attempt.challengeHost.setVisible(visible)
@@ -910,6 +941,7 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
 
   private restoreRemoteParent(attempt: Attempt): void {
     if (!attempt.challengeHost || !attempt.view || attempt.owner.isDestroyed()) return
+    attempt.contextMenu?.closePopup()
     attempt.view.setVisible(false)
     attempt.challengeHost.setVisible(false)
     attempt.challengeHost.removeChildView(attempt.view)
@@ -937,6 +969,7 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
       attempt.actionBusy = false
       attempt.explicitOfficial = true
       attempt.returnedToForm = false
+      attempt.contextMenu?.closePopup()
       attempt.view?.setVisible(false)
       attempt.challengeHost?.setVisible(false)
       const restored = await attempt.broker.presentChallenge(false)

@@ -60,6 +60,10 @@ export interface AppSettings {
   danmaku: DanmakuSettings
   autoSyncEnabled: boolean
   autoSyncIntervalSeconds: number
+  /** Automatically switch to commentary when aligned streams diverge for a sustained period. */
+  autoSwitchCommentary: boolean
+  /** Automatically return to official once diverged streams consistently match again. */
+  autoSwitchBackToOfficial: boolean
   recognitionMode: RecognitionMode
   /** A favourite going live also raises a system notification, besides the card in the window. */
   savedRoomSystemNotice: boolean
@@ -106,6 +110,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   autoSyncEnabled: false,
   autoSyncIntervalSeconds: 30,
+  autoSwitchCommentary: false,
+  autoSwitchBackToOfficial: true,
   recognitionMode: 'frame-hash',
   savedRoomSystemNotice: true,
   frameHashRegions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
@@ -220,6 +226,8 @@ export function mergeSettings(raw: unknown): AppSettings {
     autoSyncEnabled: boolean(stored.autoSyncEnabled, defaults.autoSyncEnabled),
     // The sync design fixes the interval choices at 15/30/60 s.
     autoSyncIntervalSeconds: clamp(stored.autoSyncIntervalSeconds, 10, 600, 30),
+    autoSwitchCommentary: boolean(stored.autoSwitchCommentary, defaults.autoSwitchCommentary),
+    autoSwitchBackToOfficial: boolean(stored.autoSwitchBackToOfficial, defaults.autoSwitchBackToOfficial),
     savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),
     recognitionMode: 'frame-hash',
     frameHashRegions: {

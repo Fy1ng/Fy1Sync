@@ -1,3 +1,5 @@
+import { parseRtmpAuthority } from './rtmpUrl'
+
 /** Bounded diagnostic fields for local error inspection, shared by main and renderer. */
 export type ErrorDetailValue = string | number | boolean | null | ErrorDetailValue[] | { [key: string]: ErrorDetailValue }
 export type ErrorDetails = { [key: string]: ErrorDetailValue }
@@ -11,6 +13,10 @@ const REDACTED = '[redacted]'
 /** Keep the host and path useful while removing credentials and every query/fragment value. */
 export function redactErrorText(value: string): string {
   return value
+    .replace(/\brtmps?:\/\/[^\r\n]*/gi, raw => {
+      const authority = parseRtmpAuthority(raw, { allowCredentials: true, requireTerminator: true })
+      return authority ? `${authority.origin}/ ${REDACTED}` : '[invalid RTMP URL omitted]'
+    })
     .replace(/\b(?:https?|wss?|socks(?:4a?|5h?)?):\/\/[^\s<>"'`]+/gi, raw => {
       try {
         const url = new URL(raw)

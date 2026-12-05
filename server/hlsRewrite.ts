@@ -16,24 +16,26 @@
  *   - `#EXT-X-PART` / `#EXT-X-PRELOAD-HINT` URI= (LL-HLS)
  */
 
+export type HlsResourceKind = 'playlist' | 'segment' | 'key' | 'other'
+
 export type RewriteOptions = {
   /** Absolute URL the playlist was actually loaded from, after redirects. */
   baseUrl: string | URL
   /** Main-owned capability registration; never returns a renderer-supplied target. */
-  register: (absoluteUrl: string) => string
+  register: (absoluteUrl: string, kind?: HlsResourceKind) => string
 }
 
 /** Tags whose `URI="..."` attribute points at something the proxy must also serve. */
-const URI_ATTRIBUTE_TAGS = [
-  '#EXT-X-KEY',
-  '#EXT-X-SESSION-KEY',
-  '#EXT-X-MAP',
-  '#EXT-X-MEDIA',
-  '#EXT-X-I-FRAME-STREAM-INF',
-  '#EXT-X-PART',
-  '#EXT-X-PRELOAD-HINT',
-  '#EXT-X-RENDITION-REPORT',
-]
+const URI_ATTRIBUTE_KINDS: Readonly<Record<string, HlsResourceKind>> = {
+  '#EXT-X-KEY': 'key',
+  '#EXT-X-SESSION-KEY': 'key',
+  '#EXT-X-MAP': 'segment',
+  '#EXT-X-MEDIA': 'playlist',
+  '#EXT-X-I-FRAME-STREAM-INF': 'playlist',
+  '#EXT-X-PART': 'segment',
+  '#EXT-X-PRELOAD-HINT': 'other',
+  '#EXT-X-RENDITION-REPORT': 'playlist',
+}
 
 /**
  * Whether a body is an HLS playlist, by its mandatory first line.
@@ -48,14 +50,16 @@ export function isPlaylistContent(body: string): boolean {
   return body.replace(/^﻿/, '').trimStart().startsWith('#EXTM3U')
 }
 
-export function registeredUrlFor(target: string, options: RewriteOptions): string {
-  return options.register(new URL(target, options.baseUrl).toString())
+export function registeredUrlFor(target: string, options: RewriteOptions, kind?: HlsResourceKind): string {
+  const absoluteUrl = new URL(target, options.baseUrl).toString()
+  return kind ? options.register(absoluteUrl, kind) : options.register(absoluteUrl)
 }
 
 /** Rewrite every URI in an HLS playlist to route through the proxy. */
 export function rewritePlaylist(body: string, options: RewriteOptions): string {
   const lines = body.split(/\r?\n/)
   const out: string[] = []
+  let nextKind: HlsResourceKind = 'other'
 
   for (const line of lines) {
     const trimmed = line.trim()
@@ -64,22 +68,29 @@ export function rewritePlaylist(body: string, options: RewriteOptions): string {
       continue
     }
     if (trimmed.startsWith('#')) {
-      out.push(rewriteTagLine(trimmed, options))
+      const tagName = trimmed.split(':', 1)[0]!
+      if (tagName === '#EXT-X-STREAM-INF') nextKind = 'playlist'
+      else if (tagName === '#EXTINF') nextKind = 'segment'
+      out.push(rewriteTagLine(trimmed, options, tagName))
       continue
     }
-    // A bare line is a segment or a sub-playlist; both go through the proxy.
-    out.push(registeredUrlFor(trimmed, options))
+    out.push(registeredUrlFor(trimmed, options, nextKind))
+    nextKind = 'other'
   }
 
   return out.join('\n')
 }
 
-const PASSTHROUGH_KEY_TAGS = new Set(['#EXT-X-KEY', '#EXT-X-SESSION-KEY'])
+const attributePattern = /(^|[,:])([A-Z0-9-]+)=("[^"]*"|[^,]*)/g
 
-function rewriteTagLine(line: string, options: RewriteOptions): string {
-  const tagName = line.split(':', 1)[0]!
-  if (!URI_ATTRIBUTE_TAGS.includes(tagName)) return line
-  return rewriteUriAttribute(line, options, PASSTHROUGH_KEY_TAGS.has(tagName))
+function rewriteTagLine(line: string, options: RewriteOptions, tagName: string): string {
+  if (!Object.hasOwn(URI_ATTRIBUTE_KINDS, tagName)) return line
+  let kind = URI_ATTRIBUTE_KINDS[tagName]!
+  if (tagName === '#EXT-X-PRELOAD-HINT') {
+    const type = [...line.matchAll(attributePattern)].find(([, , name]) => name === 'TYPE')?.[3]
+    if (type === 'PART' || type === 'MAP') kind = 'segment'
+  }
+  return rewriteUriAttribute(line, options, kind === 'key', kind)
 }
 
 /**
@@ -87,11 +98,12 @@ function rewriteTagLine(line: string, options: RewriteOptions): string {
  * quoting, ordering and unknown attributes are preserved so players that depend on
  * them (and CDNs that sign them) keep working.
  */
-export function rewriteUriAttribute(line: string, options: RewriteOptions, preserveInlineKeySchemes = false): string {
-  return line.replace(/(^|[,:])URI="([^"]*)"/g, (_match, prefix: string, uri: string) => {
-    if (uri.length === 0) return `${prefix}URI=""`
-    if (preserveInlineKeySchemes && /^(?:data|skd):/i.test(uri)) return `${prefix}URI="${uri}"`
-    return `${prefix}URI="${escapeAttribute(registeredUrlFor(uri, options))}"`
+export function rewriteUriAttribute(line: string, options: RewriteOptions, preserveInlineKeySchemes = false, kind?: HlsResourceKind): string {
+  return line.replace(attributePattern, (match, prefix: string, name: string, value: string) => {
+    if (name !== 'URI' || !value.startsWith('"') || !value.endsWith('"') || value.length <= 2) return match
+    const uri = value.slice(1, -1)
+    if (preserveInlineKeySchemes && /^(?:data|skd):/i.test(uri)) return match
+    return `${prefix}URI="${escapeAttribute(registeredUrlFor(uri, options, kind))}"`
   })
 }
 

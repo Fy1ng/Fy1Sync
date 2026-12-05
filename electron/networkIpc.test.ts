@@ -10,7 +10,7 @@ import type { DouyuAccountManager } from './douyuAccounts'
 import { installIpcHandlers, type IpcHandlerOptions } from './ipc'
 import type { DesktopMethod, StreamSyncerBridge } from './contracts'
 import { NetworkPreferences, type NetworkPreferencePatch, type NetworkPreferenceState, type NetworkPreferencesService } from './networkPreferences'
-import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, MASKED_PROXY_PREFIX } from '../server/mediaNetworkOptions'
 
 const electron = vi.hoisted(() => ({
   contextBridge: { exposeInMainWorld: vi.fn() },
@@ -74,8 +74,66 @@ describe('network preference service validation', () => {
     expect(f.set).toHaveBeenCalledWith('direct', media)
     await expect(f.service.invoke('setNetworkPreferences', { domesticRouting: 'direct', media: { ...media, accountCookies: true } }))
       .resolves.toMatchObject({ ok: false, code: 'invalid-arguments' })
-    expect(f.set).toHaveBeenCalledOnce()
+    // Step-2 boolean flags accept valid booleans and reject non-boolean values in both set and patch payloads.
+    await expect(f.service.invoke('setNetworkPreferences', { domesticRouting: 'direct', media: { ...media, twitchDirectSegments: true, youtubePreferLowBitrate: true } }))
+      .resolves.toMatchObject({ ok: true })
+    await expect(f.service.invoke('setNetworkPreferences', { patch: { media: { twitchDirectSegments: false, youtubePreferLowBitrate: true } } }))
+      .resolves.toMatchObject({ ok: true })
+    await expect(f.service.invoke('setNetworkPreferences', { domesticRouting: 'direct', media: { ...media, twitchDirectSegments: 'true' } }))
+      .resolves.toMatchObject({ ok: false, code: 'invalid-arguments' })
+    await expect(f.service.invoke('setNetworkPreferences', { patch: { media: { youtubePreferLowBitrate: 1 } } }))
+      .resolves.toMatchObject({ ok: false, code: 'invalid-arguments' })
+    expect(f.set).toHaveBeenCalledTimes(2)
+    expect(f.patch).toHaveBeenCalledOnce()
   })
+
+  it('patches, masks, round-trips and clears per-platform proxy URLs through IPC while rejecting forged sentinels', async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'network-ipc-platform-'))
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
+    const store = await NetworkPreferences.open(directory)
+    const f = ipcFixture({}, store)
+
+    const saved = await f.invoke(f.main, 'setNetworkPreferences', {
+      patch: {
+        media: {
+          youtubeProxyUrl: 'http://alice:secret@127.0.0.1:7890',
+          twitchProxyUrl: 'socks5://user@127.0.0.1:1080',
+        },
+      },
+    })
+    expect(saved).toMatchObject({
+      ok: true,
+      value: {
+        media: {
+          youtubeProxyUrl: `${MASKED_PROXY_PREFIX}http://127.0.0.1:7890`,
+          twitchProxyUrl: `${MASKED_PROXY_PREFIX}socks5://127.0.0.1:1080`,
+        },
+      },
+    })
+    expect(JSON.stringify(saved)).not.toMatch(/alice|secret/)
+
+    // Legacy set() accepts masked sentinel returned by get() and preserves real credentials.
+    const current = await f.invoke(f.main, 'getNetworkPreferences', undefined)
+    expect(await f.invoke(f.main, 'setNetworkPreferences', {
+      domesticRouting: 'system',
+      media: current.value.media,
+    })).toMatchObject({ ok: true, value: { domesticRouting: 'system' } })
+    expect(store.mediaOptions().youtubeProxyUrl).toBe('http://alice:secret@127.0.0.1:7890')
+
+    // Forged sentinel is rejected cleanly with invalid-arguments.
+    await expect(f.invoke(f.main, 'setNetworkPreferences', {
+      domesticRouting: 'system',
+      media: { ...current.value.media, youtubeProxyUrl: `${MASKED_PROXY_PREFIX}http://127.0.0.1:9999` },
+    })).resolves.toMatchObject({ ok: false, code: 'invalid-arguments' })
+
+    // Clearing empties both fields cleanly.
+    const cleared = await f.invoke(f.main, 'setNetworkPreferences', {
+      patch: { media: { youtubeProxyUrl: '', twitchProxyUrl: '' } },
+    })
+    expect(cleared).toMatchObject({ ok: true })
+    expect(store.mediaOptions().youtubeProxyUrl).toBeUndefined()
+    expect(store.mediaOptions().twitchProxyUrl).toBeUndefined()
+  }, 20_000)
   it('returns the proxy summary and persists only the two supported domestic modes', async () => {
     const f = serviceFixture()
     await expect(f.service.invoke('getNetworkPreferences', undefined)).resolves.toEqual({ ok: true, value: preferences })

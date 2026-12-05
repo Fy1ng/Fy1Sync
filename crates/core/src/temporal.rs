@@ -302,7 +302,7 @@ pub fn plan_offset_change(input: &Value) -> Value {
         if clamped {
             clamped_any = true;
         }
-        seeks.push(json!({"role":role,"from":numeric(round(time)),"to":numeric(round(to)),"requested":numeric(round(req)),"clamped":clamped,"shortfall":numeric(round((req-to).abs()))}));
+        seeks.push(json!({"role":role,"from":numeric(round(time)),"to":numeric(round(to)),"exactTo":numeric(to),"requested":numeric(round(req)),"clamped":clamped,"shortfall":numeric(round((req-to).abs()))}));
         after[role] = numeric(round(js_max(current + (time - to), 0.0)));
     }
     let mut plan = json!({"requestedOffset":round(requested),"effectiveOffset":numeric(offset_from_rewind(&after)),"seeks":seeks,"rewindAfter":after,"limited":clamped_any||!missing.is_empty(),"missingRoles":missing});
@@ -514,7 +514,17 @@ mod tests {
         with_ceiling["liveCeilings"] = json!({"official": 95});
         let p_ceiling = plan_offset_change(&with_ceiling);
         assert_eq!(p_ceiling["seeks"][0]["to"], 95.0);
+        assert_eq!(p_ceiling["seeks"][0]["exactTo"], 95.0);
         assert_eq!(p_ceiling["effectiveOffset"], 3.0);
+
+        let sub_ms = json!({
+            "nextOffset": 0.01,
+            "applied": {"official": 0, "commentary": 0},
+            "snapshots": {"official": {"ready": true, "currentTime": 100.0004, "timebase": {"kind": "vod", "duration": 600}}}
+        });
+        let p_sub_ms = plan_offset_change(&sub_ms);
+        assert_eq!(p_sub_ms["seeks"][0]["to"], 99.99);
+        assert_eq!(p_sub_ms["seeks"][0]["exactTo"], 99.9904);
     }
     #[test]
     fn rounding_and_steps() {

@@ -116,8 +116,24 @@ describe('parseSourceInput', () => {
     if (!result.ok) expect(result.reason).toBe('empty')
   })
 
-  it('rejects unsupported schemes', () => {
-    const result = parseSourceInput('rtmp://example.com/live/key')
+  it('accepts valid rtmp/rtmps direct streams and rejects unsupported schemes or raw control characters', () => {
+    expect(expectOk('rtmp://127.0.0.1/live/key')).toMatchObject({
+      platform: 'direct',
+      kind: 'progressive',
+      url: 'rtmp://127.0.0.1/live/key',
+      needsResolve: true,
+      suggestProxy: true,
+      label: '127.0.0.1',
+    })
+    expect(expectOk('rtmps://Pull.Example.com:8443/live/stream?sig=1')).toMatchObject({
+      platform: 'direct',
+      url: 'rtmps://pull.example.com:8443/live/stream?sig=1',
+      label: 'pull.example.com',
+    })
+    expect(parseSourceInput('\nrtmp://127.0.0.1/live/key')).toMatchObject({ ok: false, reason: 'not-a-url' })
+    expect(parseSourceInput('rtmp://127.0.0.1/live')).toMatchObject({ ok: false, reason: 'not-a-url' })
+
+    const result = parseSourceInput('rtmpe://example.com/live/key')
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.reason).toBe('unsupported-scheme')
   })

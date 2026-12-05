@@ -87,7 +87,7 @@ export function SyncCapsule(): React.ReactNode {
     nudge(direction, nudgeStepFor(modifier.current.current, settings.smallStepSeconds, settings.largeStepSeconds))
   }
 
-  const state: StripState = running || session.offsetBusy || snapshot.liveSyncingForAlign ? 'working'
+  const state: StripState = running || session.offsetBusy || snapshot.manualNudging || snapshot.liveSyncingForAlign ? 'working'
     : bufferLimited ? 'short'
       : incomplete || autoSync.phase === 'failed' ? 'failed'
         : autoSync.phase === 'done' && autoSync.authorized && autoSync.lastResult?.applied && !autoSync.lastResult.dryRun ? 'locked'
@@ -95,6 +95,14 @@ export function SyncCapsule(): React.ReactNode {
 
   const magnitude = Math.abs(requested)
   const caption = magnitude < 0.005 ? '未调整' : requested > 0 ? '画面延后' : '解说延后'
+  const statusCaption = snapshot.manualNudging
+    ? (Math.abs(shortfall) >= 0.05 ? `微调中… 剩 ${Math.abs(shortfall).toFixed(1)} 秒` : '微调中…')
+    : autoSync.phase === 'applying' && autoSync.nudging
+      ? '微调对齐中…'
+      : state === 'short' ? `缓冲不足，还差 ${Math.abs(shortfall).toFixed(1)} 秒未调`
+        : state === 'failed' && incomplete ? snapshot.lastPlan?.limitReason === 'not-ready'
+          ? '片源未就绪，未完全调整' : `还差 ${Math.abs(shortfall).toFixed(1)} 秒未调`
+          : state === 'locked' ? '已对齐' : caption
 
   return (
     <div className="capsule" data-state={state} role="group" aria-label="对齐">
@@ -120,12 +128,7 @@ export function SyncCapsule(): React.ReactNode {
         <button type="button" className="capsule-readout" {...editor.trigger} disabled={!paired}
           aria-label={`${caption} ${magnitude.toFixed(1)} 秒，点击输入`}>
           <span className="capsule-value">{magnitude.toFixed(1)}</span>
-          <span className="capsule-caption">
-            {state === 'short' ? `缓冲不足，还差 ${Math.abs(shortfall).toFixed(1)} 秒未调`
-              : state === 'failed' && incomplete ? snapshot.lastPlan?.limitReason === 'not-ready'
-                ? '片源未就绪，未完全调整' : `还差 ${Math.abs(shortfall).toFixed(1)} 秒未调`
-                : state === 'locked' ? '已对齐' : caption}
-          </span>
+          <span className="capsule-caption">{statusCaption}</span>
         </button>
         <Popover {...editor.popover} className="offset-editor" label="输入画面偏移">
           <OffsetEditor value={requested} onDone={editor.close} />
@@ -223,8 +226,14 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
     <div className="align">
       {activeRun ? (
         <button type="button" className="align-main is-running" onClick={() => session.cancelAutoSync()}
-          title="停止对齐">
-          <span className="align-phase">{snapshot.liveSyncingForAlign ? '同步时间…' : PHASE[autoSync.phase]}</span>
+          title={autoSync.phase === 'applying' && autoSync.nudging ? '正在微调播放速度对齐，点击停止' : '停止对齐'}>
+          <span className="align-phase">
+            {snapshot.liveSyncingForAlign
+              ? '同步时间…'
+              : autoSync.phase === 'applying' && autoSync.nudging
+                ? '微调中…'
+                : PHASE[autoSync.phase]}
+          </span>
           <Icon name="close" />
         </button>
       ) : (
@@ -248,6 +257,9 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
         {settings.autoSyncEnabled && !autoSync.authorized && (
           <p className="note-warn">已手动调整，自动对齐已暂停。点击「自动对齐」恢复。</p>
         )}
+        <Switch label="画面不一致时自动切解说"
+          checked={settings.autoSwitchCommentary}
+          onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
 
         <div className="menu-rule" />
         <div className="menu-meta" role="status"><p>两路需有相同视角，可在「画面匹配」设置中调整范围</p>

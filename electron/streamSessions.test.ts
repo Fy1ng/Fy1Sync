@@ -296,4 +296,85 @@ describe('independent stream sessions', () => {
     )
     await f.manager.dispose()
   })
+
+  it('redacts RTMP stream keys in snapshots while passing raw URL to resolve, and rejects control chars or explicit headers', async () => {
+    const f = fixture()
+    const raw = 'rtmps://edge.example.com:8443/live/SECRET_KEY_999?auth=TOKEN'
+    const opened = await f.manager.open({ input: raw, platform: 'direct', direct: { label: '二路 RTMP' } })
+    expect(opened.phase).toBe('ready')
+    expect(opened.input).toBe('rtmps://edge.example.com:8443/')
+    expect(JSON.stringify(f.manager.snapshot())).not.toMatch(/SECRET_KEY_999|TOKEN/)
+    expect(f.port.resolve).toHaveBeenCalledWith(raw, 'direct', opened.id, undefined, undefined, { label: '二路 RTMP' })
+
+    await expect(f.manager.open({ input: 'rtmp://edge.example.com/live/key\r\n', platform: 'direct' }))
+      .rejects.toMatchObject({ code: 'invalid-arguments' })
+    await expect(f.manager.open({ input: 'rtmp://edge.example.com/live/key', platform: 'direct', direct: { headers: {} } }))
+      .rejects.toMatchObject({ code: 'invalid-arguments' })
+    await expect(f.manager.open({ input: 'rtmp://edge.example.com/live/key', platform: 'direct', direct: { headers: { Referer: 'https://example.com/' } } }))
+      .rejects.toMatchObject({ code: 'invalid-arguments' })
+    await f.manager.dispose()
+  })
+
+  it('validates and forwards excludeVideoCodecs on open/restart and bumps bufferGeneration on same-URL codec fallback', async () => {
+    const f = fixture()
+    let listener: ((state: import('./bufferManager').BufferState) => void) | undefined
+    let describeNull = false
+    const port = {
+      ...f.port,
+      subscribe: vi.fn((cb: (state: import('./bufferManager').BufferState) => void) => {
+        listener = cb
+        return () => { listener = undefined }
+      }),
+      describe: (id: StreamId) => (describeNull ? null : f.port.describe(id)),
+    }
+    const manager = new StreamSessions(port, 4, () => `stream-${'c'.repeat(32)}`)
+    const opened = await manager.open({
+      input: 'https://www.youtube.com/watch?v=abcdefghijk',
+      platform: 'youtube',
+      quality: '1080p',
+      excludeVideoCodecs: ['av1'],
+    })
+    expect(opened.phase).toBe('ready')
+    expect(f.port.resolve).toHaveBeenCalledWith(
+      'https://www.youtube.com/watch?v=abcdefghijk',
+      'youtube',
+      opened.id,
+      '1080p',
+      undefined,
+      undefined,
+      undefined,
+      ['av1'],
+    )
+
+    // Invalid codec exclusions are rejected strictly.
+    await expect(manager.open({
+      input: 'https://www.youtube.com/watch?v=abcdefghijk',
+      platform: 'youtube',
+      excludeVideoCodecs: ['h264' as unknown as 'av1'],
+    })).rejects.toMatchObject({ code: 'invalid-arguments' })
+    await expect(manager.restart(opened.id, { excludeVideoCodecs: ['hevc' as unknown as 'av1'] }))
+      .rejects.toMatchObject({ code: 'invalid-arguments' })
+
+    // Restart merges newly excluded codec (`vp9`) onto stored exclusion (`av1`).
+    await manager.restart(opened.id, { excludeVideoCodecs: ['vp9'] })
+    expect(f.port.restart).toHaveBeenCalledWith(opened.id, { excludeVideoCodecs: ['av1', 'vp9'] })
+
+    // Same-URL bufferGeneration bump in BufferState updates view.bufferGeneration even when describe() is null.
+    const beforeGen = manager.snapshot().sessions.find(s => s.id === opened.id)?.bufferGeneration
+    describeNull = true
+    const nextGen = (beforeGen ?? 1) + 5
+    listener?.({
+      role: opened.id,
+      state: 'ready',
+      seconds: 12,
+      url: opened.stream!.url,
+      stream: { quality: '301', videoCodec: undefined, bufferGeneration: nextGen },
+    })
+    expect(manager.snapshot().sessions.find(s => s.id === opened.id)).toMatchObject({
+      bufferGeneration: nextGen,
+      stream: { bufferGeneration: nextGen },
+    })
+    await manager.dispose()
+    await f.manager.dispose()
+  })
 })

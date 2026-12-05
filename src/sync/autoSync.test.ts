@@ -70,6 +70,7 @@ function makeDeps(
   const initialPositions = { ...positions }
   const seeks: Array<{ role: SourceRole; to: number }> = []
   let readingNow = 1000
+  let monoClock = 1000
 
   const deps: AutoSyncDeps = {
     sample: async (_windowMs, onOutcome) => {
@@ -94,8 +95,9 @@ function makeDeps(
       return true
     },
     now: () => 1_000,
+    monotonicNow: () => monoClock,
     readingClock: () => readingNow,
-    sleep: async () => {},
+    sleep: async (ms) => { monoClock += ms },
     ...overrides,
   }
   const sample = deps.sample
@@ -301,6 +303,166 @@ describe('AutoSyncController evidence completion', () => {
     })
     const result = await new AutoSyncController(fixture.deps).run(applied)
     expect(result.failure?.kind).toBe('not-ready')
+    expect(fixture.seeks).toEqual([])
+  })
+
+  it.each([Number.NaN, Infinity, -Infinity])('rejects a late non-finite mediaTime %s after completion without poisoning baselines', async mediaTime => {
+    let frameNow = 1000
+    const fixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        emit('official', reading('1:57', 117, mediaTime, frameNow))
+        expect(signal.completed).toBe(false)
+      },
+    })
+    const result = await new AutoSyncController(fixture.deps).run(applied)
+    expect(result.failure?.kind).toBe('not-ready')
+    expect(fixture.seeks).toEqual([])
+  })
+
+  it.each([Number.NaN, Infinity, -Infinity])('rejects a late non-finite confidence %s after completion without refreshing baseline', async confidence => {
+    let frameNow = 1000
+    const fixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        const base = reading('1:57', 117, 102.066, frameNow)
+        emit('official', base.status === 'success' ? { status: 'success', reading: { ...base.reading, confidence } } : base)
+        expect(signal.completed).toBe(false)
+      },
+    })
+    const result = await new AutoSyncController(fixture.deps).run(applied)
+    expect(result.failure?.kind).toBe('not-ready')
+    expect(fixture.seeks).toEqual([])
+  })
+
+  it('recovers cleanly after a transient non-finite timestamp frame while preserving media-gap detection', async () => {
+    let frameNow = 1000
+    const recoverFixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        emit('official', reading('1:57', 117, Number.NaN, frameNow))
+        expect(signal.completed).toBe(false)
+        deliver('official', reading('1:57', 117, 102.066, frameNow))
+        expect(signal.completed).toBe(true)
+      },
+    })
+    const recovered = await new AutoSyncController(recoverFixture.deps).dryRun(applied)
+    expect(recovered.phase).toBe('done')
+
+    frameNow = 1000
+    const gapFixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        emit('official', reading('1:57', 117, Number.NaN, frameNow))
+        expect(signal.completed).toBe(false)
+        // Must compare against the pre-NaN baseline (102.033), so 120 triggers resetEvidence().
+        deliver('official', reading('1:57', 117, 120, frameNow))
+        expect(signal.completed).toBe(false)
+      },
+    })
+    const gapped = await new AutoSyncController(gapFixture.deps).run(applied)
+    expect(gapped.phase).toBe('failed')
+    expect(gapFixture.seeks).toEqual([])
+  })
+
+  it.each(['reverse', 'skip', 'media-gap'] as const)('still resets common epoch when a non-finite wallTime frame carries a %s break', async kind => {
+    let frameNow = 1000
+    const fixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        const seconds = kind === 'reverse' ? 118 : kind === 'skip' ? 114 : 117
+        const mediaTime = kind === 'media-gap' ? 120 : 102.066
+        emit('official', reading(`1:${seconds - 60}`, seconds, mediaTime, Number.NaN))
+        expect(signal.completed).toBe(false)
+        // A single valid frame after the break must NOT reuse old jumps.
+        deliver('official', reading('1:57', 117, 103, frameNow))
+        expect(signal.completed).toBe(false)
+      },
+    })
+    const result = await new AutoSyncController(fixture.deps).run(applied)
+    expect(result.phase).toBe('failed')
+    expect(fixture.seeks).toEqual([])
+  })
+
+  it('preserves evidence across a non-finite timestamp frame when estimateOptions.minConfidence exceeds jumpOptions.minConfidence', async () => {
+    let frameNow = 1000
+    const fixture = makeDeps({
+      now: () => 1_800_000_000_000,
+      readingClock: () => frameNow,
+      estimateOptions: { minConfidence: 0.9 },
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        const mid = reading('1:57', 117, 102.066, Number.NaN)
+        emit('official', mid.status === 'success' ? { status: 'success', reading: { ...mid.reading, confidence: 0.8 } } : mid)
+        expect(signal.completed).toBe(false)
+        deliver('official', reading('1:57', 117, 102.099, frameNow))
+        expect(signal.completed).toBe(true)
+      },
+    })
+    const result = await new AutoSyncController(fixture.deps, { jumpOptions: { minConfidence: 0.7 } }).dryRun(applied)
+    expect(result.phase).toBe('done')
+  })
+
+  it('fails verification instead of confirming alignment when a late non-finite frame arrives during verify', async () => {
+    let windows = 0
+    let frameNow = 1000
+    const fixture = makeDeps({
+      now: () => 1_800_000_000_000,
+      readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        windows++
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        if (windows > 1) {
+          emit('official', reading('1:57', 117, 102.066, Number.NaN))
+          expect(signal.completed).toBe(false)
+        }
+      },
+    })
+    const result = await new AutoSyncController(fixture.deps, { maxCorrectionPasses: 0 }).run(applied)
+    expect(result.failure?.kind).toBe('verify-failed')
+    expect(windows).toBe(2)
     expect(fixture.seeks).toEqual([])
   })
 
@@ -931,21 +1093,25 @@ describe('AutoSyncController rate correction', () => {
     rates: Positions
     changes: Array<{ role: SourceRole; rate: number }>
     rewinds: AppliedRewind[]
+    advanceMono: (ms: number) => void
   } {
     const fixture = makeDeps({}, { commentaryWallOffsetMs: residual * 1000 })
     const rates: Positions = { official: 1, commentary: 1 }
     const changes: Array<{ role: SourceRole; rate: number }> = []
     const rewinds: AppliedRewind[] = []
+    let monoClock = 1_000
+    fixture.deps.monotonicNow = () => monoClock
     fixture.deps.setPlaybackRate = (role, rate) => {
       rates[role] = rate
       changes.push({ role, rate })
     }
     fixture.deps.onAppliedRewind = (rewind) => rewinds.push(rewind)
     fixture.deps.sleep = async (ms) => {
+      monoClock += ms
       fixture.positions.official += ms / 1000 * rates.official
       fixture.positions.commentary += ms / 1000 * rates.commentary
     }
-    return { ...fixture, rates, changes, rewinds }
+    return { ...fixture, rates, changes, rewinds, advanceMono: (ms: number) => { monoClock += ms } }
   }
 
   it.each([1.99, 1.5, 0.5, -0.5, -1.99])('silently converges from %s seconds using actual media progress without seeking', async (residual) => {
@@ -1053,7 +1219,7 @@ describe('AutoSyncController rate correction', () => {
 
   it('fails a stalled pair instead of inferring convergence from elapsed time', async () => {
     const fixture = rateDeps(0.5)
-    fixture.deps.sleep = async () => {}
+    fixture.deps.sleep = async (ms) => { fixture.advanceMono(ms) }
     const result = await new AutoSyncController(fixture.deps, { rateTimeoutSeconds: 0.2 }).run(applied, 'silent')
     expect(result.failure?.kind).toBe('verify-failed')
     expect(result.divergence).toBe(0.5)
@@ -1066,6 +1232,7 @@ describe('AutoSyncController rate correction', () => {
     const fixture = rateDeps(0.5)
     const gate = deferred()
     fixture.deps.sleep = async (ms) => {
+      fixture.advanceMono(ms)
       fixture.positions.official += ms / 1000 * fixture.rates.official
       fixture.positions.commentary += ms / 1000 * fixture.rates.commentary
       await gate.promise
@@ -1099,6 +1266,7 @@ describe('AutoSyncController rate correction', () => {
     const fixture = rateDeps(0.5)
     let drifted = false
     fixture.deps.sleep = async (ms) => {
+      fixture.advanceMono(ms)
       fixture.positions.official += ms / 1000 * fixture.rates.official
       fixture.positions.commentary += ms / 1000 * fixture.rates.commentary
       if (!drifted) {

@@ -1,5 +1,6 @@
-import { validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
-import { MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
+import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
+import { displayMediaInput, MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
+import { isRtmpScheme } from '../src/core/rtmpUrl'
 import type { RoomPlatform } from '../src/core/sourceDanmaku'
 import type { MediaDescriptor, PlatformId, SourceRole } from '../src/core/types'
 import type { LoginPlatform } from './cookies'
@@ -189,13 +190,15 @@ export function readWorkspacePlayerAction(raw: unknown): WorkspacePlayerAction |
     const platform = own(raw, 'platform')
     const rawDirect = own(raw, 'direct')
     if (!isRole(role) || input === null || !input.trim()) return null
+    const trimmed = input.trim()
+    if (isRtmpScheme(trimmed) && (/[\x00-\x1f\x7f]/.test(input) || hasExplicitDirectHeaders(rawDirect))) return null
     if (platform !== undefined && (typeof platform !== 'string' || !ROOM_PLATFORMS.has(platform))) return null
     const direct = validateDirectOptions(rawDirect)
     if (direct === null) return null
     return {
       kind,
       role,
-      input: input.trim(),
+      input: trimmed,
       ...(platform ? { platform: platform as RoomPlatform } : {}),
       ...(direct ? { direct } : {}),
     }
@@ -226,8 +229,8 @@ function readDescriptor(raw: unknown): MediaDescriptor | null | undefined {
   if (customLabel !== undefined && typeof customLabel !== 'boolean') return undefined
   return {
     kind: kind as MediaDescriptor['kind'],
-    url,
-    input,
+    url: isRtmpScheme(url) ? displayMediaInput(url) : url,
+    input: isRtmpScheme(input) ? displayMediaInput(input) : input,
     label,
     loop,
     viaProxy,
