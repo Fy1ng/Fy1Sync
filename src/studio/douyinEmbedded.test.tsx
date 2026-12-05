@@ -23,6 +23,7 @@ function mount(): Session {
   const session = new Session({ createSampler: () => null })
   sessions.push(session)
   render(<SessionProvider session={session}><Studio /></SessionProvider>)
+  fireEvent.click(screen.getByRole('button', { name: '跳过' }))
   fireEvent.click(screen.getByRole('button', { name: '设置' }))
   fireEvent.click(screen.getByRole('tab', { name: '账号' }))
   fireEvent.click(screen.getByRole('tab', { name: '抖音' }))
