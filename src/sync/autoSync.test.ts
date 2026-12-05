@@ -306,6 +306,166 @@ describe('AutoSyncController evidence completion', () => {
     expect(fixture.seeks).toEqual([])
   })
 
+  it.each([Number.NaN, Infinity, -Infinity])('rejects a late non-finite mediaTime %s after completion without poisoning baselines', async mediaTime => {
+    let frameNow = 1000
+    const fixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        emit('official', reading('1:57', 117, mediaTime, frameNow))
+        expect(signal.completed).toBe(false)
+      },
+    })
+    const result = await new AutoSyncController(fixture.deps).run(applied)
+    expect(result.failure?.kind).toBe('not-ready')
+    expect(fixture.seeks).toEqual([])
+  })
+
+  it.each([Number.NaN, Infinity, -Infinity])('rejects a late non-finite confidence %s after completion without refreshing baseline', async confidence => {
+    let frameNow = 1000
+    const fixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        const base = reading('1:57', 117, 102.066, frameNow)
+        emit('official', base.status === 'success' ? { status: 'success', reading: { ...base.reading, confidence } } : base)
+        expect(signal.completed).toBe(false)
+      },
+    })
+    const result = await new AutoSyncController(fixture.deps).run(applied)
+    expect(result.failure?.kind).toBe('not-ready')
+    expect(fixture.seeks).toEqual([])
+  })
+
+  it('recovers cleanly after a transient non-finite timestamp frame while preserving media-gap detection', async () => {
+    let frameNow = 1000
+    const recoverFixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        emit('official', reading('1:57', 117, Number.NaN, frameNow))
+        expect(signal.completed).toBe(false)
+        deliver('official', reading('1:57', 117, 102.066, frameNow))
+        expect(signal.completed).toBe(true)
+      },
+    })
+    const recovered = await new AutoSyncController(recoverFixture.deps).dryRun(applied)
+    expect(recovered.phase).toBe('done')
+
+    frameNow = 1000
+    const gapFixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        emit('official', reading('1:57', 117, Number.NaN, frameNow))
+        expect(signal.completed).toBe(false)
+        // Must compare against the pre-NaN baseline (102.033), so 120 triggers resetEvidence().
+        deliver('official', reading('1:57', 117, 120, frameNow))
+        expect(signal.completed).toBe(false)
+      },
+    })
+    const gapped = await new AutoSyncController(gapFixture.deps).run(applied)
+    expect(gapped.phase).toBe('failed')
+    expect(gapFixture.seeks).toEqual([])
+  })
+
+  it.each(['reverse', 'skip', 'media-gap'] as const)('still resets common epoch when a non-finite wallTime frame carries a %s break', async kind => {
+    let frameNow = 1000
+    const fixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        const seconds = kind === 'reverse' ? 118 : kind === 'skip' ? 114 : 117
+        const mediaTime = kind === 'media-gap' ? 120 : 102.066
+        emit('official', reading(`1:${seconds - 60}`, seconds, mediaTime, Number.NaN))
+        expect(signal.completed).toBe(false)
+        // A single valid frame after the break must NOT reuse old jumps.
+        deliver('official', reading('1:57', 117, 103, frameNow))
+        expect(signal.completed).toBe(false)
+      },
+    })
+    const result = await new AutoSyncController(fixture.deps).run(applied)
+    expect(result.phase).toBe('failed')
+    expect(fixture.seeks).toEqual([])
+  })
+
+  it('preserves evidence across a non-finite timestamp frame when estimateOptions.minConfidence exceeds jumpOptions.minConfidence', async () => {
+    let frameNow = 1000
+    const fixture = makeDeps({
+      now: () => 1_800_000_000_000,
+      readingClock: () => frameNow,
+      estimateOptions: { minConfidence: 0.9 },
+      sample: async (_window, emit, signal) => {
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        const mid = reading('1:57', 117, 102.066, Number.NaN)
+        emit('official', mid.status === 'success' ? { status: 'success', reading: { ...mid.reading, confidence: 0.8 } } : mid)
+        expect(signal.completed).toBe(false)
+        deliver('official', reading('1:57', 117, 102.099, frameNow))
+        expect(signal.completed).toBe(true)
+      },
+    })
+    const result = await new AutoSyncController(fixture.deps, { jumpOptions: { minConfidence: 0.7 } }).dryRun(applied)
+    expect(result.phase).toBe('done')
+  })
+
+  it('fails verification instead of confirming alignment when a late non-finite frame arrives during verify', async () => {
+    let windows = 0
+    let frameNow = 1000
+    const fixture = makeDeps({
+      now: () => 1_800_000_000_000,
+      readingClock: () => frameNow,
+      sample: async (_window, emit, signal) => {
+        windows++
+        const deliver = (role: SourceRole, outcome: RecognitionOutcome): void => {
+          if (outcome.status === 'success') frameNow = outcome.reading.wallTime
+          emit(role, outcome)
+        }
+        countdown('official', [119, 118, 117], 0, deliver)
+        countdown('commentary', [119, 118, 117], 0, deliver)
+        expect(signal.completed).toBe(true)
+        if (windows > 1) {
+          emit('official', reading('1:57', 117, 102.066, Number.NaN))
+          expect(signal.completed).toBe(false)
+        }
+      },
+    })
+    const result = await new AutoSyncController(fixture.deps, { maxCorrectionPasses: 0 }).run(applied)
+    expect(result.failure?.kind).toBe('verify-failed')
+    expect(windows).toBe(2)
+    expect(fixture.seeks).toEqual([])
+  })
+
   it('rejects a late future frame timestamp instead of clamping its captured age to zero', async () => {
     let frameNow = 1000
     const fixture = makeDeps({ now: () => 1_800_000_000_000, readingClock: () => frameNow,
