@@ -1,10 +1,20 @@
 // Pure signature matching, shared in behavior with the isolated feasibility experiment.
 export const WIDTH = 128
 export const HEIGHT = 72
+export const MAX_SCENE_EXTRA_MASK_AREA = 0.45
 const GRID_X = 4
 const GRID_Y = 3
+const MAX_CHAIN_GAP_SEC = 1.2
+const MAX_CHAIN_OFFSET_SPREAD_SEC = 0.45
+const OVERLAP_WINDOW_HALF_WIDTH_SEC = 0.35
+const COVERAGE_PAIR_HALF_WIDTH_SEC = 0.25
+const DEFAULT_MAX_SCENE_WORK_MS = 40
+const DEFAULT_MAX_COMPARE_CALLS = 12_000
 const COS = Array.from({ length: 4 }, (_, k) =>
   Array.from({ length: 8 }, (_, x) => Math.cos(Math.PI * (2 * x + 1) * k / 16)))
+
+function maskWidth(r) { return Math.max(0, r.width ?? r.w ?? 0) }
+function maskHeight(r) { return Math.max(0, r.height ?? r.h ?? 0) }
 
 export function median(values) {
   const sorted = [...values].sort((a, b) => a - b)
@@ -17,10 +27,11 @@ export function fingerprint(gray, masks = []) {
   const detail = new Float32Array(WIDTH * HEIGHT / 4)
   const valid = new Uint8Array(detail.length)
   const hashes = []
+  const luma = new Float32Array(GRID_X * GRID_Y)
   let mean = 0
   let count = 0
   const visible = (x, y) => !masks.some(r => x >= r.x * WIDTH && y >= r.y * HEIGHT
-    && x < (r.x + r.width) * WIDTH && y < (r.y + r.height) * HEIGHT)
+    && x < (r.x + maskWidth(r)) * WIDTH && y < (r.y + maskHeight(r)) * HEIGHT)
   for (let y = 0; y < HEIGHT; y += 2) for (let x = 0; x < WIDTH; x += 2) {
     const i = y / 2 * WIDTH / 2 + x / 2
     if (!visible(x, y)) continue
@@ -33,19 +44,22 @@ export function fingerprint(gray, masks = []) {
   mean /= count
   for (let i = 0; i < detail.length; i++) if (valid[i]) detail[i] -= mean
   for (let by = 0; by < GRID_Y; by++) for (let bx = 0; bx < GRID_X; bx++) {
+    const blockIndex = by * GRID_X + bx
     const tile = new Float64Array(64)
     let visibleCount = 0
+    let visibleSum = 0
     for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
       let sum = 0
       // Each 32x24 block is reduced to 8x8 with box averaging.
       for (let yy = 0; yy < 3; yy++) for (let xx = 0; xx < 4; xx++) {
         const sx = bx * 32 + x * 4 + xx
         const sy = by * 24 + y * 3 + yy
-        if (visible(sx, sy)) { sum += gray[sy * WIDTH + sx]; visibleCount++ }
+        if (visible(sx, sy)) { const v = gray[sy * WIDTH + sx]; sum += v; visibleSum += v; visibleCount++ }
         else sum += 128
       }
       tile[y * 8 + x] = sum / 12
     }
+    luma[blockIndex] = visibleCount >= 32 * 24 * 0.5 ? visibleSum / visibleCount / 255 : -1
     if (visibleCount < 32 * 24 * 0.9) { hashes.push(null); continue }
     const coefficients = []
     for (let v = 0; v < 4; v++) for (let u = 0; u < 4; u++) {
@@ -57,7 +71,7 @@ export function fingerprint(gray, masks = []) {
     const threshold = median(coefficients)
     hashes.push(coefficients.reduce((bits, c, i) => bits | (c > threshold ? 1 << i : 0), 0))
   }
-  return { hashes, detail, valid }
+  return { hashes, detail, valid, mean, luma }
 }
 
 function popcount(bits) {
@@ -235,4 +249,1668 @@ export class FingerprintWindow {
     this.frames.push(frame)
     while (this.frames.length > this.maxFrames || frame.pts - this.frames[0].pts > this.seconds) this.frames.shift()
   }
+}
+
+const DW = WIDTH / 2
+const DH = HEIGHT / 2
+const DETAIL_PIXELS = DW * DH
+const BLOCK_COUNT = GRID_X * GRID_Y
+
+function frameTime(frame) {
+  return frame.capturedAt !== undefined ? frame.capturedAt : frame.wall
+}
+
+function trimmedMean(values) {
+  const sorted = [...values].sort((x, y) => x - y)
+  const drop = Math.min(3, Math.floor(sorted.length * 0.25))
+  const keep = Math.max(1, sorted.length - drop)
+  let sum = 0
+  for (let i = 0; i < keep; i++) sum += sorted[i]
+  return sum / keep
+}
+
+function normalizeSceneMasks(extraMasks) {
+  if (!extraMasks || !extraMasks.length) return []
+  const valid = []
+  let area = 0
+  for (let i = 0; i < extraMasks.length; i++) {
+    const r = extraMasks[i]
+    const w = maskWidth(r)
+    const h = maskHeight(r)
+    if (w <= 0 || h <= 0) continue
+    valid.push({ x: r.x, y: r.y, width: w, height: h })
+    area += w * h
+  }
+  return area < MAX_SCENE_EXTRA_MASK_AREA ? valid : []
+}
+
+function buildExtraMaskBitmap(activeMasks) {
+  if (!activeMasks.length) return null
+  const bitmap = new Uint8Array(DETAIL_PIXELS)
+  for (let dy = 0; dy < DH; dy++) {
+    const sy = dy * 2
+    const row = dy * DW
+    for (let dx = 0; dx < DW; dx++) {
+      const sx = dx * 2
+      for (let m = 0; m < activeMasks.length; m++) {
+        const r = activeMasks[m]
+        if (sx >= r.x * WIDTH && sy >= r.y * HEIGHT
+          && sx < (r.x + r.width) * WIDTH && sy < (r.y + r.height) * HEIGHT) {
+          bitmap[row + dx] = 1
+          break
+        }
+      }
+    }
+  }
+  return bitmap
+}
+
+function trimmedMeanFromScratch(buf, len) {
+  for (let i = 1; i < len; i++) {
+    const v = buf[i]
+    let j = i - 1
+    while (j >= 0 && buf[j] > v) {
+      buf[j + 1] = buf[j]
+      j--
+    }
+    buf[j + 1] = v
+  }
+  const trim = len > 4 ? Math.floor(len * 0.2) : 0
+  let sum = 0
+  const end = len - trim
+  for (let i = trim; i < end; i++) sum += buf[i]
+  return sum / (end - trim)
+}
+
+function createSceneCompareContext(bitmap) {
+  const blockExtraCounts = new Int32Array(BLOCK_COUNT)
+  if (bitmap) {
+    for (let by = 0; by < GRID_Y; by++) {
+      const y0 = by * 12
+      const y1 = y0 + 12
+      for (let bx = 0; bx < GRID_X; bx++) {
+        const bi = by * GRID_X + bx
+        const x0 = bx * 16
+        const x1 = x0 + 16
+        let extra = 0
+        for (let dy = y0; dy < y1; dy++) {
+          const row = dy * DW
+          for (let dx = x0; dx < x1; dx++) {
+            if (bitmap[row + dx]) extra++
+          }
+        }
+        blockExtraCounts[bi] = extra
+      }
+    }
+  }
+  return {
+    bitmap,
+    blockExtraCounts,
+    validGroups: [],
+    frameStats: new Map(),
+    strictCache: new Map(),
+    scratchLuma: new Float64Array(BLOCK_COUNT),
+    scratchCoarse: new Float64Array(BLOCK_COUNT),
+    scratchDetail: new Float64Array(BLOCK_COUNT),
+    scratchSorted: new Float64Array(BLOCK_COUNT),
+  }
+}
+
+function getValidGroup(valid, ctx) {
+  const groups = ctx.validGroups
+  const u32 = (valid.byteOffset & 3) === 0 && valid.byteLength === DETAIL_PIXELS
+    ? new Uint32Array(valid.buffer, valid.byteOffset, DETAIL_PIXELS >> 2)
+    : null
+  for (let g = 0; g < groups.length; g++) {
+    const group = groups[g]
+    if (u32 && group.u32) {
+      let same = true
+      const gu = group.u32
+      for (let i = 0; i < gu.length; i++) {
+        if (u32[i] !== gu[i]) { same = false; break }
+      }
+      if (same) return group
+    } else {
+      let same = true
+      const gv = group.valid
+      for (let i = 0; i < DETAIL_PIXELS; i++) {
+        if ((valid[i] ? 1 : 0) !== gv[i]) { same = false; break }
+      }
+      if (same) return group
+    }
+  }
+  const normalizedValid = new Uint8Array(DETAIL_PIXELS)
+  const blockPixelIndices = new Array(BLOCK_COUNT)
+  const blockPixelSubCells = new Array(BLOCK_COUNT)
+  const blockPixelParity = new Array(BLOCK_COUNT)
+  const blockPixelParity4 = new Array(BLOCK_COUNT)
+  const subCellCounts = new Int32Array(BLOCK_COUNT * 12)
+  const parityCounts = new Int32Array(BLOCK_COUNT * 4)
+  const parity4Counts = new Int32Array(BLOCK_COUNT * 4)
+  const validBlocksList = []
+  let commonCount = 0
+  const bitmap = ctx.bitmap
+  for (let by = 0; by < GRID_Y; by++) {
+    const y0 = by * 12
+    const y1 = y0 + 12
+    for (let bx = 0; bx < GRID_X; bx++) {
+      const bi = by * GRID_X + bx
+      const x0 = bx * 16
+      const x1 = x0 + 16
+      const subBase = bi * 12
+      const parBase = bi * 4
+      const indices = []
+      const subCells = []
+      const parities = []
+      const parities4 = []
+      for (let dy = y0; dy < y1; dy++) {
+        const row = dy * DW
+        const sy = (dy - y0) >> 2
+        const py = (dy & 1) << 1
+        const py4 = dy & 2
+        for (let dx = x0; dx < x1; dx++) {
+          const idx = row + dx
+          const v = valid[idx] ? 1 : 0
+          normalizedValid[idx] = v
+          if (v && !(bitmap && bitmap[idx])) {
+            const sub = sy * 4 + ((dx - x0) >> 2)
+            const par = py | (dx & 1)
+            const par4 = py4 | ((dx & 2) >> 1)
+            indices.push(idx)
+            subCells.push(sub)
+            parities.push(par)
+            parities4.push(par4)
+            subCellCounts[subBase + sub]++
+            parityCounts[parBase + par]++
+            parity4Counts[parBase + par4]++
+          }
+        }
+      }
+      const typed = Int32Array.from(indices)
+      blockPixelIndices[bi] = typed
+      blockPixelSubCells[bi] = Uint8Array.from(subCells)
+      blockPixelParity[bi] = Uint8Array.from(parities)
+      blockPixelParity4[bi] = Uint8Array.from(parities4)
+      commonCount += typed.length
+      if (typed.length >= 96) validBlocksList.push(bi)
+    }
+  }
+  const group = {
+    valid: normalizedValid,
+    u32: new Uint32Array(normalizedValid.buffer, normalizedValid.byteOffset, DETAIL_PIXELS >> 2),
+    commonCount,
+    blockPixelIndices,
+    blockPixelSubCells,
+    blockPixelParity,
+    blockPixelParity4,
+    subCellCounts,
+    parityCounts,
+    parity4Counts,
+    validBlocks: Int32Array.from(validBlocksList),
+  }
+  groups.push(group)
+  return group
+}
+
+function getFrameStats(fp, ctx) {
+  let stats = ctx.frameStats.get(fp)
+  if (stats) return stats
+  const group = getValidGroup(fp.valid, ctx)
+  const hasMean = Number.isFinite(fp.mean)
+  const mean = hasMean ? fp.mean : 0
+  const detail = fp.detail
+  const blockAvgGray = new Float64Array(BLOCK_COUNT)
+  const hashVals = new Int32Array(BLOCK_COUNT)
+  let totalDetailSum = 0
+  let usableCoarseMask = 0
+  for (let bi = 0; bi < BLOCK_COUNT; bi++) {
+    const indices = group.blockPixelIndices[bi]
+    const len = indices.length
+    let sum = 0
+    for (let i = 0; i < len; i++) {
+      sum += detail[indices[i]]
+    }
+    totalDetailSum += sum
+    if (len >= 96) {
+      blockAvgGray[bi] = sum / len + mean
+      if (ctx.blockExtraCounts[bi] <= 19 && fp.hashes[bi] !== null) {
+        usableCoarseMask |= 1 << bi
+        hashVals[bi] = fp.hashes[bi]
+      }
+    }
+  }
+  stats = { group, hasMean, totalDetailSum, blockAvgGray, subCellCentered: null, parityCentered: null, parity4Centered: null, usableCoarseMask, hashVals }
+  ctx.frameStats.set(fp, stats)
+  return stats
+}
+
+function getSubCellCentered(fp, stats) {
+  if (stats.subCellCentered) return stats.subCellCentered
+  const group = stats.group
+  const detail = fp.detail
+  const subCellCentered = new Float64Array(BLOCK_COUNT * 12)
+  for (let bi = 0; bi < BLOCK_COUNT; bi++) {
+    const subBase = bi * 12
+    const indices = group.blockPixelIndices[bi]
+    const subCells = group.blockPixelSubCells[bi]
+    const len = indices.length
+    for (let i = 0; i < len; i++) {
+      subCellCentered[subBase + subCells[i]] += detail[indices[i]]
+    }
+  }
+  const visMean = group.commonCount > 0 ? stats.totalDetailSum / group.commonCount : 0
+  const subCounts = group.subCellCounts
+  for (let c = 0; c < BLOCK_COUNT * 12; c++) {
+    const count = subCounts[c]
+    subCellCentered[c] = count > 0 ? subCellCentered[c] - count * visMean : 0
+  }
+  stats.subCellCentered = subCellCentered
+  return subCellCentered
+}
+
+function getParityCentered(fp, stats) {
+  if (stats.parityCentered) return stats.parityCentered
+  const group = stats.group
+  const detail = fp.detail
+  const parityCentered = new Float64Array(BLOCK_COUNT * 4)
+  for (let bi = 0; bi < BLOCK_COUNT; bi++) {
+    const parBase = bi * 4
+    const indices = group.blockPixelIndices[bi]
+    const parities = group.blockPixelParity[bi]
+    const len = indices.length
+    for (let i = 0; i < len; i++) {
+      parityCentered[parBase + parities[i]] += detail[indices[i]]
+    }
+  }
+  const visMean = group.commonCount > 0 ? stats.totalDetailSum / group.commonCount : 0
+  const parCounts = group.parityCounts
+  for (let c = 0; c < BLOCK_COUNT * 4; c++) {
+    const count = parCounts[c]
+    parityCentered[c] = count > 0 ? parityCentered[c] - count * visMean : 0
+  }
+  stats.parityCentered = parityCentered
+  return parityCentered
+}
+
+function getParity4Centered(fp, stats) {
+  if (stats.parity4Centered) return stats.parity4Centered
+  const group = stats.group
+  const detail = fp.detail
+  const parity4Centered = new Float64Array(BLOCK_COUNT * 4)
+  for (let bi = 0; bi < BLOCK_COUNT; bi++) {
+    const parBase = bi * 4
+    const indices = group.blockPixelIndices[bi]
+    const parities = group.blockPixelParity4[bi]
+    const len = indices.length
+    for (let i = 0; i < len; i++) {
+      parity4Centered[parBase + parities[i]] += detail[indices[i]]
+    }
+  }
+  const visMean = group.commonCount > 0 ? stats.totalDetailSum / group.commonCount : 0
+  const parCounts = group.parity4Counts
+  for (let c = 0; c < BLOCK_COUNT * 4; c++) {
+    const count = parCounts[c]
+    parity4Centered[c] = count > 0 ? parity4Centered[c] - count * visMean : 0
+  }
+  stats.parity4Centered = parity4Centered
+  return parity4Centered
+}
+
+function hasCommonPairablePixels(a, b, bitmap, ctx = null) {
+  if (!Number.isFinite(a.mean) || !Number.isFinite(b.mean)) return false
+  if (ctx) {
+    const statsA = getFrameStats(a, ctx)
+    const statsB = getFrameStats(b, ctx)
+    if (statsA.group === statsB.group) {
+      return statsA.group.commonCount >= 96 * 4 && statsA.group.validBlocks.length >= 4
+    }
+  }
+  let commonCount = 0
+  let validBlocks = 0
+  for (let by = 0; by < GRID_Y; by++) {
+    const y0 = by * 12
+    const y1 = y0 + 12
+    for (let bx = 0; bx < GRID_X; bx++) {
+      const x0 = bx * 16
+      const x1 = x0 + 16
+      let validCount = 0
+      for (let dy = y0; dy < y1; dy++) {
+        const row = dy * DW
+        for (let dx = x0; dx < x1; dx++) {
+          const idx = row + dx
+          if (bitmap && bitmap[idx]) continue
+          if (a.valid[idx] && b.valid[idx]) validCount++
+        }
+      }
+      commonCount += validCount
+      if (validCount >= 96) validBlocks++
+    }
+  }
+  return commonCount >= 96 * 4 && validBlocks >= 4
+}
+
+function comparePairWithBitmap(a, b, bitmap, ctx = null) {
+  if (!Number.isFinite(a.mean) || !Number.isFinite(b.mean)) return null
+  if (ctx) {
+    const statsA = getFrameStats(a, ctx)
+    const statsB = getFrameStats(b, ctx)
+    if (statsA.group === statsB.group) {
+      const group = statsA.group
+      const validBlocks = group.validBlocks
+      const k = validBlocks.length
+      if (group.commonCount < 96 * 4 || k < 4) return null
+      const deltaMean = (statsA.totalDetailSum - statsB.totalDetailSum) / group.commonCount
+      const detailA = a.detail
+      const detailB = b.detail
+      const avgA = statsA.blockAvgGray
+      const avgB = statsB.blockAvgGray
+      const sharedCoarseMask = statsA.usableCoarseMask & statsB.usableCoarseMask
+      const hashA = statsA.hashVals
+      const hashB = statsB.hashVals
+      const scratchDetail = ctx.scratchDetail
+      const scratchLuma = ctx.scratchLuma
+      const scratchCoarse = ctx.scratchCoarse
+      let coarseCount = 0
+      for (let i = 0; i < k; i++) {
+        const bi = validBlocks[i]
+        const indices = group.blockPixelIndices[bi]
+        const len = indices.length
+        let detailSum = 0
+        for (let p = 0; p < len; p++) {
+          const idx = indices[p]
+          detailSum += Math.abs((detailA[idx] - detailB[idx]) - deltaMean)
+        }
+        scratchDetail[i] = detailSum / len / 255
+        scratchLuma[i] = Math.abs(avgA[bi] - avgB[bi]) / 255
+        if ((sharedCoarseMask & (1 << bi)) !== 0) {
+          scratchCoarse[coarseCount++] = popcount(hashA[bi] ^ hashB[bi]) / 15
+        }
+      }
+      const detail = trimmedMeanFromScratch(scratchDetail, k)
+      const luma = trimmedMeanFromScratch(scratchLuma, k)
+      const coarse = coarseCount > 0
+        ? trimmedMeanFromScratch(scratchCoarse, coarseCount)
+        : Math.min(0.5, detail * 4.5)
+      return { coarse, detail, luma, cost: detail + coarse * 0.08 + luma * 0.05, blocks: k }
+    }
+  }
+  const blockValidCounts = new Int32Array(BLOCK_COUNT)
+  const blockExtraCounts = new Int32Array(BLOCK_COUNT)
+  const blockSumA = new Float64Array(BLOCK_COUNT)
+  const blockSumB = new Float64Array(BLOCK_COUNT)
+  let diffMeanSum = 0
+  let commonCount = 0
+
+  for (let by = 0; by < GRID_Y; by++) {
+    const y0 = by * 12
+    const y1 = y0 + 12
+    for (let bx = 0; bx < GRID_X; bx++) {
+      const bi = by * GRID_X + bx
+      const x0 = bx * 16
+      const x1 = x0 + 16
+      let validCount = 0
+      let extraCount = 0
+      let sumA = 0
+      let sumB = 0
+      for (let dy = y0; dy < y1; dy++) {
+        const row = dy * DW
+        for (let dx = x0; dx < x1; dx++) {
+          const idx = row + dx
+          if (bitmap && bitmap[idx]) { extraCount++; continue }
+          if (!a.valid[idx] || !b.valid[idx]) continue
+          const da = a.detail[idx]
+          const db = b.detail[idx]
+          validCount++
+          sumA += da
+          sumB += db
+          diffMeanSum += da - db
+        }
+      }
+      blockValidCounts[bi] = validCount
+      blockExtraCounts[bi] = extraCount
+      blockSumA[bi] = sumA
+      blockSumB[bi] = sumB
+      commonCount += validCount
+    }
+  }
+  if (commonCount < 96 * 4) return null
+  const deltaMean = diffMeanSum / commonCount
+
+  const blockDetails = []
+  const blockCoarses = []
+  const blockLumas = []
+  for (let by = 0; by < GRID_Y; by++) {
+    const y0 = by * 12
+    const y1 = y0 + 12
+    for (let bx = 0; bx < GRID_X; bx++) {
+      const bi = by * GRID_X + bx
+      const validCount = blockValidCounts[bi]
+      if (validCount < 96) continue
+      const x0 = bx * 16
+      const x1 = x0 + 16
+      let detailSum = 0
+      for (let dy = y0; dy < y1; dy++) {
+        const row = dy * DW
+        for (let dx = x0; dx < x1; dx++) {
+          const idx = row + dx
+          if (bitmap && bitmap[idx]) continue
+          if (!a.valid[idx] || !b.valid[idx]) continue
+          detailSum += Math.abs((a.detail[idx] - b.detail[idx]) - deltaMean)
+        }
+      }
+      blockDetails.push(detailSum / validCount / 255)
+      const avgGrayA = blockSumA[bi] / validCount + a.mean
+      const avgGrayB = blockSumB[bi] / validCount + b.mean
+      blockLumas.push(Math.abs(avgGrayA - avgGrayB) / 255)
+      if (blockExtraCounts[bi] <= 19 && a.hashes[bi] !== null && b.hashes[bi] !== null) {
+        blockCoarses.push(popcount(a.hashes[bi] ^ b.hashes[bi]) / 15)
+      }
+    }
+  }
+  if (blockDetails.length < 4 || blockLumas.length === 0) return null
+  const detail = trimmedMean(blockDetails)
+  const luma = trimmedMean(blockLumas)
+  const coarse = blockCoarses.length ? trimmedMean(blockCoarses) : Math.min(0.5, detail * 4.5)
+  return { coarse, detail, luma, cost: detail + coarse * 0.08 + luma * 0.05, blocks: blockDetails.length }
+}
+
+/**
+ * Exact zero-false-negative 0-pixel lower-bound rejection for a single pair `(a, b)`.
+ * Uses exact luma, coarse Hamming, 4x4 sub-cell, and 2x2 parity triangle-inequality bounds.
+ * Returns `true` ONLY when `isStrictShiftedPair(a, b, ctx)` is mathematically guaranteed `false`.
+ */
+function canFastRejectPair(a, b, statsA, statsB, ctx) {
+  const cacheFalse = () => {
+    let row = ctx.strictCache.get(a)
+    if (!row) { row = new Map(); ctx.strictCache.set(a, row) }
+    row.set(b, false)
+    return true
+  }
+  if (!statsA.hasMean || !statsB.hasMean) return cacheFalse()
+  if (statsA.group !== statsB.group) return false
+  const group = statsA.group
+  const validBlocks = group.validBlocks
+  const k = validBlocks.length
+  if (group.commonCount < 96 * 4 || k < 4) return cacheFalse()
+
+  const avgA = statsA.blockAvgGray
+  const avgB = statsB.blockAvgGray
+  const scratchLuma = ctx.scratchLuma
+  for (let i = 0; i < k; i++) {
+    const bi = validBlocks[i]
+    scratchLuma[i] = Math.abs(avgA[bi] - avgB[bi]) / 255
+  }
+  const luma = trimmedMeanFromScratch(scratchLuma, k)
+  if (luma > 0.18 + 1e-12) return cacheFalse()
+
+  const sharedCoarseMask = statsA.usableCoarseMask & statsB.usableCoarseMask
+  let hasCoarse = false
+  let coarse = 0
+  if (sharedCoarseMask !== 0) {
+    const hashA = statsA.hashVals
+    const hashB = statsB.hashVals
+    const scratchCoarse = ctx.scratchCoarse
+    let coarseCount = 0
+    for (let i = 0; i < k; i++) {
+      const bi = validBlocks[i]
+      if ((sharedCoarseMask & (1 << bi)) !== 0) {
+        scratchCoarse[coarseCount++] = popcount(hashA[bi] ^ hashB[bi]) / 15
+      }
+    }
+    if (coarseCount > 0) {
+      hasCoarse = true
+      coarse = trimmedMeanFromScratch(scratchCoarse, coarseCount)
+      if (luma > 0.07 + 1e-12 && coarse > 0.24 + 1e-12) return cacheFalse()
+    }
+  }
+
+  const detailLimit = hasCoarse && coarse > 0.24 + 1e-12 ? 0.028 : 0.052
+  const subCenteredA = getSubCellCentered(a, statsA)
+  const subCenteredB = getSubCellCentered(b, statsB)
+  const blockLb = ctx.scratchDetail
+  const sortBuf = ctx.scratchSorted
+  const trimmedMeanOfBlockLb = () => {
+    for (let i = 0; i < k; i++) sortBuf[i] = blockLb[i]
+    return trimmedMeanFromScratch(sortBuf, k)
+  }
+  for (let i = 0; i < k; i++) {
+    const bi = validBlocks[i]
+    const base = bi * 12
+    let lbSum = 0
+    for (let s = 0; s < 12; s++) {
+      lbSum += Math.abs(subCenteredA[base + s] - subCenteredB[base + s])
+    }
+    blockLb[i] = lbSum / group.blockPixelIndices[bi].length / 255
+  }
+  if (trimmedMeanOfBlockLb() > detailLimit + 1e-12) return cacheFalse()
+
+  const parCenteredA = getParityCentered(a, statsA)
+  const parCenteredB = getParityCentered(b, statsB)
+  for (let i = 0; i < k; i++) {
+    const bi = validBlocks[i]
+    const base = bi * 4
+    let lbSum = 0
+    for (let s = 0; s < 4; s++) {
+      lbSum += Math.abs(parCenteredA[base + s] - parCenteredB[base + s])
+    }
+    const parLb = lbSum / group.blockPixelIndices[bi].length / 255
+    if (parLb > blockLb[i]) blockLb[i] = parLb
+  }
+  if (trimmedMeanOfBlockLb() > detailLimit + 1e-12) return cacheFalse()
+
+  const par4CenteredA = getParity4Centered(a, statsA)
+  const par4CenteredB = getParity4Centered(b, statsB)
+  for (let i = 0; i < k; i++) {
+    const bi = validBlocks[i]
+    const base = bi * 4
+    let lbSum = 0
+    for (let s = 0; s < 4; s++) {
+      lbSum += Math.abs(par4CenteredA[base + s] - par4CenteredB[base + s])
+    }
+    const par4Lb = lbSum / group.blockPixelIndices[bi].length / 255
+    if (par4Lb > blockLb[i]) blockLb[i] = par4Lb
+  }
+  if (trimmedMeanOfBlockLb() > detailLimit + 1e-12) return cacheFalse()
+  return false
+}
+
+/**
+ * Exact zero-false-negative predicate equivalent to `Boolean(comp && isStrictShiftedMetric(comp))`.
+ * Uses precomputed frame stats for O(1) exact luma/coarse gates and exact lower-bound early block exit.
+ */
+function isStrictShiftedPair(a, b, ctx) {
+  let row = ctx.strictCache.get(a)
+  if (row && row.has(b)) return row.get(b)
+  let matched = false
+  if (Number.isFinite(a.mean) && Number.isFinite(b.mean)) {
+    const statsA = getFrameStats(a, ctx)
+    const statsB = getFrameStats(b, ctx)
+    if (statsA.group === statsB.group) {
+      const group = statsA.group
+      const validBlocks = group.validBlocks
+      const k = validBlocks.length
+      if (group.commonCount >= 96 * 4 && k >= 4) {
+        const avgA = statsA.blockAvgGray
+        const avgB = statsB.blockAvgGray
+        const scratchLuma = ctx.scratchLuma
+        for (let i = 0; i < k; i++) {
+          const bi = validBlocks[i]
+          scratchLuma[i] = Math.abs(avgA[bi] - avgB[bi]) / 255
+        }
+        const luma = trimmedMeanFromScratch(scratchLuma, k)
+        if (luma <= 0.18) {
+          const sharedCoarseMask = statsA.usableCoarseMask & statsB.usableCoarseMask
+          let hasCoarse = false
+          let coarse = 0
+          if (sharedCoarseMask !== 0) {
+            const hashA = statsA.hashVals
+            const hashB = statsB.hashVals
+            const scratchCoarse = ctx.scratchCoarse
+            let coarseCount = 0
+            for (let i = 0; i < k; i++) {
+              const bi = validBlocks[i]
+              if ((sharedCoarseMask & (1 << bi)) !== 0) {
+                scratchCoarse[coarseCount++] = popcount(hashA[bi] ^ hashB[bi]) / 15
+              }
+            }
+            if (coarseCount > 0) {
+              hasCoarse = true
+              coarse = trimmedMeanFromScratch(scratchCoarse, coarseCount)
+            }
+          }
+          if (!(luma > 0.07 && hasCoarse && coarse > 0.24)) {
+            const detailLimit = luma <= 0.07 && hasCoarse && coarse > 0.24 ? 0.028 : 0.052
+            const deltaMean = (statsA.totalDetailSum - statsB.totalDetailSum) / group.commonCount
+            // Exact triangle-inequality lower bound over zero-centered 4x4 sub-cells: sum(|sum_cell|) <= sum(|pixel|).
+            const subCenteredA = getSubCellCentered(a, statsA)
+            const subCenteredB = getSubCellCentered(b, statsB)
+            const scratchDetail = ctx.scratchDetail
+            for (let i = 0; i < k; i++) {
+              const bi = validBlocks[i]
+              const base = bi * 12
+              let lbSum = 0
+              for (let s = 0; s < 12; s++) {
+                lbSum += Math.abs(subCenteredA[base + s] - subCenteredB[base + s])
+              }
+              scratchDetail[i] = lbSum / group.blockPixelIndices[bi].length / 255
+            }
+            if (trimmedMeanFromScratch(scratchDetail, k) <= detailLimit + 1e-12) {
+              const detailA = a.detail
+              const detailB = b.detail
+              const trim = k > 4 ? Math.floor(k * 0.2) : 0
+              const midLen = k - 2 * trim
+              const thresholdSum = detailLimit * midLen + 1e-12
+              const sorted = ctx.scratchSorted
+              let aborted = false
+              for (let m = 0; m < k; m++) {
+                const bi = validBlocks[m]
+                const indices = group.blockPixelIndices[bi]
+                const len = indices.length
+                let detailSum = 0
+                for (let p = 0; p < len; p++) {
+                  const idx = indices[p]
+                  detailSum += Math.abs((detailA[idx] - detailB[idx]) - deltaMean)
+                }
+                const bd = detailSum / len / 255
+                let ins = m
+                while (ins > 0 && sorted[ins - 1] > bd) {
+                  sorted[ins] = sorted[ins - 1]
+                  ins--
+                }
+                sorted[ins] = bd
+                const done = m + 1
+                const endC = done - trim - 1
+                if (endC >= 0) {
+                  const rem = k - done
+                  const startC = trim > rem ? trim - rem : 0
+                  let minSum = 0
+                  for (let s = startC; s <= endC; s++) minSum += sorted[s]
+                  if (minSum > thresholdSum) {
+                    aborted = true
+                    break
+                  }
+                }
+              }
+              if (!aborted) {
+                let midSum = 0
+                for (let s = trim; s < k - trim; s++) midSum += sorted[s]
+                const detail = midSum / midLen
+                const finalCoarse = hasCoarse ? coarse : Math.min(0.5, detail * 4.5)
+                matched = isStrictShiftedMetric({ coarse: finalCoarse, detail, luma })
+              }
+            }
+          }
+        }
+      }
+    } else {
+      const comp = comparePairWithBitmap(a, b, ctx.bitmap)
+      matched = Boolean(comp && isStrictShiftedMetric(comp))
+    }
+  }
+  if (!row) {
+    row = new Map()
+    ctx.strictCache.set(a, row)
+  }
+  row.set(b, matched)
+  return matched
+}
+
+export function comparePair(a, b, extraMasks = []) {
+  const activeMasks = normalizeSceneMasks(extraMasks)
+  const bitmap = buildExtraMaskBitmap(activeMasks)
+  return comparePairWithBitmap(a, b, bitmap)
+}
+
+function isSameSceneMetric(comp) {
+  return (comp.coarse <= 0.26 && comp.detail <= 0.058 && comp.luma <= 0.20)
+    || (comp.detail <= 0.032 && comp.luma <= 0.09)
+}
+
+function isStrictShiftedMetric(comp) {
+  return (comp.coarse <= 0.24 && comp.detail <= 0.052 && comp.luma <= 0.18)
+    || (comp.detail <= 0.028 && comp.luma <= 0.07)
+}
+
+function selectTail(frames, nowWall, windowMs, maxCount) {
+  if (!frames.length) return []
+  const recent = frames.filter(f => nowWall - frameTime(f) <= windowMs)
+  if (recent.length <= maxCount) return recent
+  const picked = []
+  const step = (recent.length - 1) / (maxCount - 1)
+  for (let i = 0; i < maxCount; i++) picked.push(recent[Math.round(i * step)])
+  return picked
+}
+
+function measureSharedTemporalMotion(pairs, bitmap) {
+  if (pairs.length < 3) return { isStatic: true, correlation: 0 }
+  const step = pairs.length >= 5 ? 2 : 1
+  const corrs = []
+  const rmsAs = []
+  const rmsBs = []
+  for (let i = step; i < pairs.length; i++) {
+    const prev = pairs[i - step]
+    const cur = pairs[i]
+    const ap = prev.a
+    const ac = cur.a
+    const bp = prev.b
+    const bc = cur.b
+    const useMeanA = ap.mean !== undefined && ac.mean !== undefined
+    const useMeanB = bp.mean !== undefined && bc.mean !== undefined
+    let dot = 0
+    let energyA = 0
+    let energyB = 0
+    let count = 0
+    for (let idx = 0; idx < DETAIL_PIXELS; idx++) {
+      if (bitmap && bitmap[idx]) continue
+      if (!ap.valid[idx] || !ac.valid[idx] || !bp.valid[idx] || !bc.valid[idx]) continue
+      const da = useMeanA ? (ac.detail[idx] + ac.mean) - (ap.detail[idx] + ap.mean) : ac.detail[idx] - ap.detail[idx]
+      const db = useMeanB ? (bc.detail[idx] + bc.mean) - (bp.detail[idx] + bp.mean) : bc.detail[idx] - bp.detail[idx]
+      dot += da * db
+      energyA += da * da
+      energyB += db * db
+      count++
+    }
+    if (count < 96 * 4) return { isStatic: true, correlation: 0 }
+    rmsAs.push(Math.sqrt(energyA / count))
+    rmsBs.push(Math.sqrt(energyB / count))
+    corrs.push(energyA > 0 && energyB > 0 ? dot / Math.sqrt(energyA * energyB) : 0)
+  }
+  if (!corrs.length) return { isStatic: true, correlation: 0 }
+  if (median(rmsAs) < 2.0 || median(rmsBs) < 2.0) {
+    return { isStatic: true, correlation: 0 }
+  }
+  return { isStatic: false, correlation: median(corrs) }
+}
+
+function findBestMonotoneChain(candidates, needed, minSpan, budget = null, stopOnFirst = false) {
+  if (candidates.length < needed) return null
+  const sorted = [...candidates].sort((x, y) => x.ti - y.ti || x.pi - y.pi)
+  const n = sorted.length
+
+  // Exact maximal offset-band decomposition: any valid chain has offsets inside `[o*, o* + MAX_CHAIN_OFFSET_SPREAD_SEC]`
+  // for some candidate's offset `o*`, so inside each band the spread constraint holds automatically and
+  // per-(node, length) minimum `startPts` is strictly dominating (monotonic under adding candidate frames).
+  const rawOffsets = sorted.map(c => c.offset).sort((x, y) => x - y)
+  const uniqueOffsets = []
+  for (let i = 0; i < rawOffsets.length; i++) {
+    if (!uniqueOffsets.length || rawOffsets[i] - uniqueOffsets[uniqueOffsets.length - 1] > 1e-9) {
+      uniqueOffsets.push(rawOffsets[i])
+    }
+  }
+  const bands = []
+  let right = 0
+  let prevRight = -1
+  for (let left = 0; left < uniqueOffsets.length; left++) {
+    if (right < left) right = left
+    while (
+      right + 1 < uniqueOffsets.length
+      && uniqueOffsets[right + 1] - uniqueOffsets[left] <= MAX_CHAIN_OFFSET_SPREAD_SEC + 1e-9
+    ) {
+      right++
+    }
+    if (right === prevRight) continue
+    prevRight = right
+    bands.push([uniqueOffsets[left], uniqueOffsets[right]])
+    if (right === uniqueOffsets.length - 1) break
+  }
+
+  let bestChain = null
+  let bestLen = 0
+  let bestSpan = -1
+
+  for (let bi = 0; bi < bands.length; bi++) {
+    if (budget) {
+      budget.workSteps++
+      if (checkBudget(budget, false)) return null
+    }
+    const bandMin = bands[bi][0] - 1e-12
+    const bandMax = bands[bi][1] + 1e-12
+    const band = []
+    let distinctTi = 0
+    let lastTi = -1
+    for (let i = 0; i < n; i++) {
+      const c = sorted[i]
+      if (c.offset >= bandMin && c.offset <= bandMax) {
+        band.push(c)
+        if (c.ti !== lastTi) {
+          distinctTi++
+          lastTi = c.ti
+        }
+      }
+    }
+    const m = band.length
+    if (m < needed || distinctTi < needed) continue
+    const maxL = stopOnFirst ? needed : distinctTi
+    const stride = maxL + 1
+    const dpStart = new Float64Array(m * stride).fill(Infinity)
+    const dpPrev = new Int32Array(m * stride).fill(-1)
+    const dpPrevL = new Int32Array(m * stride).fill(0)
+
+    let bandBestNode = -1
+    let bandBestL = 0
+    let bandBestSpan = -1
+
+    for (let i = 0; i < m; i++) {
+      if (budget) {
+        budget.workSteps++
+        if (checkBudget(budget, false)) return null
+      }
+      const cur = band[i]
+      const iBase = i * stride
+      dpStart[iBase + 1] = cur.tPts
+      for (let j = i - 1; j >= 0; j--) {
+        if (budget) {
+          budget.workSteps++
+          if (checkBudget(budget, false)) return null
+        }
+        const prev = band[j]
+        if (prev.ti >= cur.ti || prev.pi >= cur.pi) continue
+        if (cur.tPts <= prev.tPts || cur.pPts <= prev.pPts) continue
+        if (cur.tPts - prev.tPts > MAX_CHAIN_GAP_SEC || cur.pPts - prev.pPts > MAX_CHAIN_GAP_SEC) continue
+        const jBase = j * stride
+        for (let pl = 1; pl <= maxL; pl++) {
+          const pStart = dpStart[jBase + pl]
+          if (!Number.isFinite(pStart)) continue
+          const nl = pl < maxL ? pl + 1 : maxL
+          if (pStart < dpStart[iBase + nl] - 1e-12) {
+            dpStart[iBase + nl] = pStart
+            dpPrev[iBase + nl] = j
+            dpPrevL[iBase + nl] = pl
+          }
+        }
+      }
+      for (let l = needed; l <= maxL; l++) {
+        const startPts = dpStart[iBase + l]
+        if (!Number.isFinite(startPts)) continue
+        const span = cur.tPts - startPts
+        if (span + 1e-12 < minSpan) continue
+        if (stopOnFirst) {
+          const chain = []
+          let node = i
+          let curL = l
+          while (node >= 0) {
+            chain.push(band[node])
+            const idx = node * stride + curL
+            node = dpPrev[idx]
+            curL = dpPrevL[idx]
+          }
+          chain.reverse()
+          return chain
+        }
+        if (l > bandBestL || (l === bandBestL && span > bandBestSpan)) {
+          bandBestL = l
+          bandBestSpan = span
+          bandBestNode = i
+        }
+      }
+    }
+
+    if (bandBestNode >= 0 && (bandBestL > bestLen || (bandBestL === bestLen && bandBestSpan > bestSpan))) {
+      const chain = []
+      let node = bandBestNode
+      let curL = bandBestL
+      while (node >= 0) {
+        chain.push(band[node])
+        const idx = node * stride + curL
+        node = dpPrev[idx]
+        curL = dpPrevL[idx]
+      }
+      chain.reverse()
+      bestChain = chain
+      bestLen = bandBestL
+      bestSpan = bandBestSpan
+    }
+  }
+  return bestChain
+}
+
+function checkBudget(budget, checkCalls = true) {
+  if (budget.exceeded) return true
+  if (checkCalls && budget.calls >= budget.maxCalls) {
+    budget.exceeded = true
+    return true
+  }
+  if (budget.workSteps >= budget.maxWorkSteps) {
+    budget.exceeded = true
+    return true
+  }
+  if (((budget.calls + budget.workSteps) & 63) === 0 && budget.now() - budget.startMs >= budget.maxMs) {
+    budget.exceeded = true
+    return true
+  }
+  return false
+}
+
+function mergePoolsBySeq(history, liveBuffer) {
+  const merged = []
+  const seenSeq = new Set()
+  const seenRef = new Set()
+  const add = (frames) => {
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i]
+      if (f.seq !== undefined) {
+        if (seenSeq.has(f.seq)) continue
+        seenSeq.add(f.seq)
+      } else {
+        if (seenRef.has(f)) continue
+        seenRef.add(f)
+      }
+      merged.push(f)
+    }
+  }
+  add(history)
+  add(liveBuffer)
+  merged.sort((x, y) => x.pts - y.pts || frameTime(x) - frameTime(y))
+  return merged
+}
+
+function selectSimultaneousCandidatesForFrame(ta, liveB) {
+  const inRange = []
+  for (let bi = 0; bi < liveB.length; bi++) {
+    if (Math.abs(ta - frameTime(liveB[bi])) <= 650) inRange.push(bi)
+  }
+  if (inRange.length <= 24) return inRange
+  // High-density short windows (e.g. 60 fps bursts): keep the 12 closest-in-time frames plus
+  // 12 evenly spaced samples across the remaining +/-650 ms window so nearest matches are never lost.
+  const byDist = [...inRange].sort((x, y) => Math.abs(ta - frameTime(liveB[x])) - Math.abs(ta - frameTime(liveB[y])))
+  const pickedSet = new Set(byDist.slice(0, 12))
+  const rest = inRange.filter(bi => !pickedSet.has(bi))
+  const extra = Math.min(12, rest.length)
+  if (extra > 0) {
+    const step = extra === 1 ? 0 : (rest.length - 1) / (extra - 1)
+    for (let i = 0; i < extra; i++) pickedSet.add(rest[Math.round(i * step)])
+  }
+  return [...pickedSet].sort((x, y) => x - y)
+}
+
+function matchSimultaneousPairs(recentA, liveB, ctx, budget) {
+  const candidates = []
+  for (let ai = 0; ai < recentA.length; ai++) {
+    const fa = recentA[ai]
+    const ta = frameTime(fa)
+    const bIndices = selectSimultaneousCandidatesForFrame(ta, liveB)
+    for (let k = 0; k < bIndices.length; k++) {
+      const bi = bIndices[k]
+      const fb = liveB[bi]
+      if (checkBudget(budget, true)) return { pairs: [], budgeted: true }
+      budget.calls++
+      const comp = comparePairWithBitmap(fa.fp, fb.fp, ctx.bitmap, ctx)
+      if (comp) candidates.push({ ai, bi, fa, fb, comp })
+    }
+  }
+  if (!candidates.length) return { pairs: [], budgeted: false }
+  // Strictly 1-to-1 monotone pairing maximizing matched count and minimizing total cost.
+  candidates.sort((x, y) => x.ai - y.ai || x.bi - y.bi)
+  const n = candidates.length
+  const dpLen = new Int32Array(n)
+  const dpCost = new Float64Array(n)
+  const dpPrev = new Int32Array(n).fill(-1)
+  let bestIdx = 0
+  for (let i = 0; i < n; i++) {
+    const cur = candidates[i]
+    dpLen[i] = 1
+    dpCost[i] = cur.comp.cost
+    for (let j = i - 1; j >= 0; j--) {
+      budget.workSteps++
+      if (checkBudget(budget, false)) return { pairs: [], budgeted: true }
+      const prev = candidates[j]
+      if (prev.ai >= cur.ai || prev.bi >= cur.bi) continue
+      const nextLen = dpLen[j] + 1
+      const nextCost = dpCost[j] + cur.comp.cost
+      if (nextLen > dpLen[i] || (nextLen === dpLen[i] && nextCost < dpCost[i])) {
+        dpLen[i] = nextLen
+        dpCost[i] = nextCost
+        dpPrev[i] = j
+      }
+    }
+    if (dpLen[i] > dpLen[bestIdx] || (dpLen[i] === dpLen[bestIdx] && dpCost[i] < dpCost[bestIdx])) {
+      bestIdx = i
+    }
+  }
+  const pairs = []
+  for (let idx = bestIdx; idx >= 0; idx = dpPrev[idx]) pairs.push(candidates[idx])
+  pairs.reverse()
+  return { pairs, budgeted: false }
+}
+
+const SHIFTED_CHUNK_MAX_SPAN_SEC = 1.0
+const SHIFTED_CHUNK_MAX_FRAMES = 12
+const SHIFTED_CHUNK_MAX_JOIN_DETAIL = 0.075
+
+function measureBlockMetricsSameGroup(statsA, statsB, fpA, fpB, ctx, outLuma, outDetail, outCoarse) {
+  const group = statsA.group
+  const validBlocks = group.validBlocks
+  const k = validBlocks.length
+  const deltaMean = (statsA.totalDetailSum - statsB.totalDetailSum) / group.commonCount
+  const detailA = fpA.detail
+  const detailB = fpB.detail
+  const avgA = statsA.blockAvgGray
+  const avgB = statsB.blockAvgGray
+  const sharedCoarseMask = statsA.usableCoarseMask & statsB.usableCoarseMask
+  const hashA = statsA.hashVals
+  const hashB = statsB.hashVals
+  for (let i = 0; i < k; i++) {
+    const bi = validBlocks[i]
+    const indices = group.blockPixelIndices[bi]
+    const len = indices.length
+    let detailSum = 0
+    for (let p = 0; p < len; p++) {
+      const idx = indices[p]
+      detailSum += Math.abs((detailA[idx] - detailB[idx]) - deltaMean)
+    }
+    outDetail[i] = detailSum / len / 255
+    outLuma[i] = Math.abs(avgA[bi] - avgB[bi]) / 255
+    outCoarse[i] = (sharedCoarseMask & (1 << bi)) !== 0 ? popcount(hashA[bi] ^ hashB[bi]) / 15 : -1
+  }
+  return sharedCoarseMask
+}
+
+function buildPoolChunks(pool, liveSet, ctx, budget) {
+  const chunks = []
+  const tmpLuma = new Float64Array(BLOCK_COUNT)
+  const tmpDetail = new Float64Array(BLOCK_COUNT)
+  const tmpCoarse = new Float64Array(BLOCK_COUNT)
+  let pi = 0
+  while (pi < pool.length) {
+    budget.workSteps++
+    if (checkBudget(budget, false)) return null
+    const first = pool[pi]
+    const firstStats = getFrameStats(first.fp, ctx)
+    const group = firstStats.group
+    const canChunk = firstStats.hasMean && group.commonCount >= 96 * 4 && group.validBlocks.length >= 4
+    let end = pi + 1
+    let minWall = frameTime(first)
+    let maxWall = minWall
+    let hasLive = liveSet ? liveSet.has(first) : true
+    let radiusLuma = null
+    let radiusDetail = null
+    let radiusCoarse = null
+    if (canChunk) {
+      const k = group.validBlocks.length
+      const trim = k > 4 ? Math.floor(k * 0.2) : 0
+      const scratchJoin = ctx.scratchDetail
+      while (end < pool.length && end - pi < SHIFTED_CHUNK_MAX_FRAMES) {
+        const next = pool[end]
+        if (next.pts - first.pts > SHIFTED_CHUNK_MAX_SPAN_SEC) break
+        budget.workSteps++
+        if (checkBudget(budget, false)) return null
+        const nextStats = getFrameStats(next.fp, ctx)
+        if (!nextStats.hasMean || nextStats.group !== group || nextStats.usableCoarseMask !== firstStats.usableCoarseMask) break
+        measureBlockMetricsSameGroup(firstStats, nextStats, first.fp, next.fp, ctx, tmpLuma, tmpDetail, tmpCoarse)
+        // Allow up to `trim` flickering/HUD blocks to exceed the join threshold as long as the
+        // trimmed block-radius mean stays tight; per-block exact radii preserve 0% false negatives.
+        let exceedCount = 0
+        for (let b = 0; b < k; b++) {
+          const r = radiusDetail && radiusDetail[b] > tmpDetail[b] ? radiusDetail[b] : tmpDetail[b]
+          scratchJoin[b] = r
+          if (r > SHIFTED_CHUNK_MAX_JOIN_DETAIL) exceedCount++
+        }
+        if (exceedCount > trim || trimmedMeanFromScratch(scratchJoin, k) > SHIFTED_CHUNK_MAX_JOIN_DETAIL) break
+        if (!radiusLuma) {
+          radiusLuma = new Float64Array(k)
+          radiusDetail = new Float64Array(k)
+          radiusCoarse = new Float64Array(k)
+        }
+        for (let b = 0; b < k; b++) {
+          if (tmpLuma[b] > radiusLuma[b]) radiusLuma[b] = tmpLuma[b]
+          if (tmpDetail[b] > radiusDetail[b]) radiusDetail[b] = tmpDetail[b]
+          if (tmpCoarse[b] >= 0 && tmpCoarse[b] > radiusCoarse[b]) radiusCoarse[b] = tmpCoarse[b]
+        }
+        const w = frameTime(next)
+        if (w < minWall) minWall = w
+        if (w > maxWall) maxWall = w
+        if (liveSet && !hasLive && liveSet.has(next)) hasLive = true
+        end++
+      }
+    }
+    const count = end - pi
+    chunks.push({
+      startPi: pi,
+      count,
+      pivotPi: pi,
+      midPts: count === 1 ? first.pts : (first.pts + pool[end - 1].pts) * 0.5,
+      minWall,
+      maxWall,
+      hasLive,
+      group: count > 1 ? group : null,
+      usableCoarseMask: count > 1 ? firstStats.usableCoarseMask : 0,
+      radiusLuma,
+      radiusDetail,
+      radiusCoarse,
+    })
+    pi = end
+  }
+  return chunks
+}
+
+function orderChunksNearTarget(chunks, targetPoolPts, liveOnly) {
+  const filtered = liveOnly ? chunks.filter(c => c.hasLive) : chunks
+  if (targetPoolPts === null || !Number.isFinite(targetPoolPts)) return filtered
+  const near = []
+  const far = []
+  for (let i = 0; i < filtered.length; i++) {
+    if (Math.abs(filtered[i].midPts - targetPoolPts) <= 4.0) near.push(filtered[i])
+    else far.push(filtered[i])
+  }
+  return near.concat(far)
+}
+
+/**
+ * Exact zero-false-negative metric-ball prune for a temporal chunk against a tail frame.
+ * Runs 0-pixel luma & coarse gates first, then block-by-block L1 detail with exact lower-bound
+ * early exit so diverged chunks abort after ~4 blocks while never missing a match.
+ */
+function canPruneChunkByPivot(ft, statsT, chunk, pool, tailIsOfficial, ctx) {
+  const group = chunk.group
+  if (!group || !statsT.hasMean || statsT.group !== group) return false
+  const pivot = pool[chunk.pivotPi]
+  const pivotStats = getFrameStats(pivot.fp, ctx)
+  const validBlocks = group.validBlocks
+  const k = validBlocks.length
+
+  const fpA = tailIsOfficial ? ft.fp : pivot.fp
+  const fpB = tailIsOfficial ? pivot.fp : ft.fp
+  const stA = tailIsOfficial ? statsT : pivotStats
+  const stB = tailIsOfficial ? pivotStats : statsT
+  const avgA = stA.blockAvgGray
+  const avgB = stB.blockAvgGray
+  const radLuma = chunk.radiusLuma
+  const scratchLuma = ctx.scratchLuma
+  for (let i = 0; i < k; i++) {
+    const bi = validBlocks[i]
+    const d = Math.abs(avgA[bi] - avgB[bi]) / 255 - radLuma[i]
+    scratchLuma[i] = d > 0 ? d : 0
+  }
+  const minLuma = trimmedMeanFromScratch(scratchLuma, k)
+  if (minLuma > 0.18 + 1e-9) {
+    let row = ctx.strictCache.get(fpA)
+    if (!row) { row = new Map(); ctx.strictCache.set(fpA, row) }
+    row.set(fpB, false)
+    return true
+  }
+
+  const sharedCoarseMask = stA.usableCoarseMask & stB.usableCoarseMask
+  let hasCoarse = false
+  let minCoarse = 0
+  if (sharedCoarseMask !== 0) {
+    const hashA = stA.hashVals
+    const hashB = stB.hashVals
+    const radCoarse = chunk.radiusCoarse
+    const scratchCoarse = ctx.scratchCoarse
+    let coarseCount = 0
+    for (let i = 0; i < k; i++) {
+      const bi = validBlocks[i]
+      if ((sharedCoarseMask & (1 << bi)) !== 0) {
+        const d = popcount(hashA[bi] ^ hashB[bi]) / 15 - radCoarse[i]
+        scratchCoarse[coarseCount++] = d > 0 ? d : 0
+      }
+    }
+    if (coarseCount > 0) {
+      hasCoarse = true
+      minCoarse = trimmedMeanFromScratch(scratchCoarse, coarseCount)
+      if (minLuma > 0.07 + 1e-9 && minCoarse > 0.24 + 1e-9) {
+        let row = ctx.strictCache.get(fpA)
+        if (!row) { row = new Map(); ctx.strictCache.set(fpA, row) }
+        row.set(fpB, false)
+        return true
+      }
+    }
+  }
+
+  const detailLimit = hasCoarse && minCoarse > 0.24 + 1e-9 ? 0.028 : 0.052
+  const deltaMean = (stA.totalDetailSum - stB.totalDetailSum) / group.commonCount
+  const detailA = fpA.detail
+  const detailB = fpB.detail
+  const radDetail = chunk.radiusDetail
+  const trim = k > 4 ? Math.floor(k * 0.2) : 0
+  const midLen = k - 2 * trim
+  const thresholdSum = detailLimit * midLen + 1e-9
+  const sorted = ctx.scratchSorted
+  for (let m = 0; m < k; m++) {
+    const bi = validBlocks[m]
+    const indices = group.blockPixelIndices[bi]
+    const len = indices.length
+    let detailSum = 0
+    for (let p = 0; p < len; p++) {
+      const idx = indices[p]
+      detailSum += Math.abs((detailA[idx] - detailB[idx]) - deltaMean)
+    }
+    const lb = detailSum / len / 255 - radDetail[m]
+    const val = lb > 0 ? lb : 0
+    let ins = m
+    while (ins > 0 && sorted[ins - 1] > val) {
+      sorted[ins] = sorted[ins - 1]
+      ins--
+    }
+    sorted[ins] = val
+    const done = m + 1
+    const endC = done - trim - 1
+    if (endC >= 0) {
+      const rem = k - done
+      const startC = trim > rem ? trim - rem : 0
+      let minSum = 0
+      for (let s = startC; s <= endC; s++) minSum += sorted[s]
+      if (minSum > thresholdSum) {
+        let row = ctx.strictCache.get(fpA)
+        if (!row) { row = new Map(); ctx.strictCache.set(fpA, row) }
+        row.set(fpB, false)
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function hasShiftedSceneMatch(
+  tail,
+  pool,
+  chunks,
+  liveSet,
+  tailIsOfficial,
+  ctx,
+  minSpan,
+  budget,
+  preferredOffset = null,
+) {
+  const needed = Math.max(3, Math.ceil(tail.length * 0.6))
+  if (tail.length < needed || pool.length < needed) return { status: 'none' }
+
+  const targetPoolPts = preferredOffset !== null && Number.isFinite(preferredOffset)
+    ? (tailIsOfficial ? tail[tail.length >> 1].pts - preferredOffset : tail[tail.length >> 1].pts + preferredOffset)
+    : null
+  const orderedChunks = orderChunksNearTarget(chunks, targetPoolPts, liveSet !== null)
+  const tailStats = tail.map(ft => getFrameStats(ft.fp, ctx))
+  const tailWalls = tail.map(ft => frameTime(ft))
+
+  const matches = []
+  for (let ci = 0; ci < orderedChunks.length; ci++) {
+    const chunk = orderedChunks[ci]
+    if (chunk.count === 1) {
+      const pi = chunk.startPi
+      const fp = pool[pi]
+      if (liveSet && !liveSet.has(fp)) continue
+      const tp = chunk.minWall
+      const fpStats = getFrameStats(fp.fp, ctx)
+      for (let ti = 0; ti < tail.length; ti++) {
+        if (Math.abs(tailWalls[ti] - tp) <= 650) continue
+        const ft = tail[ti]
+        const fpA = tailIsOfficial ? ft.fp : fp.fp
+        const fpB = tailIsOfficial ? fp.fp : ft.fp
+        const cachedRow = ctx.strictCache.get(fpA)
+        let matched
+        if (cachedRow && cachedRow.has(fpB)) {
+          budget.workSteps++
+          if (checkBudget(budget, false)) return { status: 'budgeted' }
+          matched = cachedRow.get(fpB)
+        } else {
+          budget.workSteps++
+          if (checkBudget(budget, false)) return { status: 'budgeted' }
+          const stA = tailIsOfficial ? tailStats[ti] : fpStats
+          const stB = tailIsOfficial ? fpStats : tailStats[ti]
+          if (canFastRejectPair(fpA, fpB, stA, stB, ctx)) continue
+          if (checkBudget(budget, true)) return { status: 'budgeted' }
+          budget.calls++
+          matched = isStrictShiftedPair(fpA, fpB, ctx)
+        }
+        if (!matched) continue
+        const offset = tailIsOfficial ? ft.pts - fp.pts : fp.pts - ft.pts
+        matches.push({ ti, pi, tPts: ft.pts, pPts: fp.pts, offset, ft, fp })
+      }
+      continue
+    }
+
+    for (let ti = 0; ti < tail.length; ti++) {
+      const tw = tailWalls[ti]
+      // Skip entire chunk if all its frames fall inside the +/-650 ms simultaneous exclusion band.
+      if (chunk.minWall >= tw - 650 && chunk.maxWall <= tw + 650) continue
+      if (checkBudget(budget, true)) return { status: 'budgeted' }
+      budget.calls++
+      const ft = tail[ti]
+      if (canPruneChunkByPivot(ft, tailStats[ti], chunk, pool, tailIsOfficial, ctx)) continue
+      const endPi = chunk.startPi + chunk.count
+      for (let pi = chunk.startPi; pi < endPi; pi++) {
+        const fp = pool[pi]
+        if (liveSet && !liveSet.has(fp)) continue
+        if (Math.abs(tw - frameTime(fp)) <= 650) continue
+        const fpA = tailIsOfficial ? ft.fp : fp.fp
+        const fpB = tailIsOfficial ? fp.fp : ft.fp
+        const cachedRow = ctx.strictCache.get(fpA)
+        let matched
+        if (cachedRow && cachedRow.has(fpB)) {
+          budget.workSteps++
+          if (checkBudget(budget, false)) return { status: 'budgeted' }
+          matched = cachedRow.get(fpB)
+        } else {
+          if (checkBudget(budget, true)) return { status: 'budgeted' }
+          budget.calls++
+          matched = isStrictShiftedPair(fpA, fpB, ctx)
+        }
+        if (!matched) continue
+        const offset = tailIsOfficial ? ft.pts - fp.pts : fp.pts - ft.pts
+        matches.push({ ti, pi, tPts: ft.pts, pPts: fp.pts, offset, ft, fp })
+      }
+    }
+  }
+  if (matches.length < needed) return { status: 'none' }
+
+  // Overlapping windows centered on each distinct candidate offset eliminate fixed-grid boundary splits.
+  const centers = []
+  const sortedOffsets = matches.map(m => m.offset).sort((x, y) => x - y)
+  for (let i = 0; i < sortedOffsets.length; i++) {
+    const o = sortedOffsets[i]
+    if (!centers.length || o - centers[centers.length - 1] >= 0.02) centers.push(o)
+  }
+
+  let foundStaticAmbiguity = false
+  for (let c = 0; c < centers.length; c++) {
+    budget.workSteps++
+    if (checkBudget(budget, false)) return { status: 'budgeted' }
+    const center = centers[c]
+    const local = matches.filter(m => Math.abs(m.offset - center) <= OVERLAP_WINDOW_HALF_WIDTH_SEC)
+    const chain = findBestMonotoneChain(local, needed, minSpan, budget)
+    if (budget.exceeded) return { status: 'budgeted' }
+    if (!chain) continue
+    const motionPairs = chain.map(item => tailIsOfficial
+      ? { a: item.ft.fp, b: item.fp.fp }
+      : { a: item.fp.fp, b: item.ft.fp })
+    const motion = measureSharedTemporalMotion(motionPairs, ctx.bitmap)
+    if (!motion.isStatic && motion.correlation >= 0.80) {
+      const last = chain[chain.length - 1]
+      return {
+        status: 'drifted',
+        evidence: {
+          direction: tailIsOfficial ? 'official-in-commentary' : 'commentary-in-official',
+          tailLatestSeq: last.ft.seq ?? -1,
+          tailLatestCapturedAt: frameTime(last.ft),
+          matchedCount: chain.length,
+          spanSeconds: Math.round((last.tPts - chain[0].tPts) * 1000) / 1000,
+          offsetSeconds: Math.round(median(chain.map(item => item.offset)) * 1000) / 1000,
+        },
+      }
+    }
+    if (motion.isStatic) {
+      foundStaticAmbiguity = true
+    }
+  }
+  return foundStaticAmbiguity ? { status: 'static-ambiguous' } : { status: 'none' }
+}
+
+function tryClosestCoverageChain(byTi, d, tol, needed, minSpan) {
+  const picked = []
+  for (let ti = 0; ti < byTi.length; ti++) {
+    const list = byTi[ti]
+    if (!list.length) continue
+    // Binary search for candidate in `list` (sorted by ascending `offset`) closest to `d`.
+    let lo = 0
+    let hi = list.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (list[mid].offset < d) lo = mid + 1
+      else hi = mid
+    }
+    let best = list[lo]
+    if (lo > 0 && Math.abs(list[lo - 1].offset - d) < Math.abs(best.offset - d)) {
+      best = list[lo - 1]
+    }
+    if (Math.abs(best.offset - d) <= tol) picked.push(best)
+  }
+  if (picked.length < needed) return false
+  return findBestMonotoneChain(picked, needed, minSpan) !== null
+}
+
+function hasContinuousMappedCoverage(tailA, poolB, tailB, poolA, mapping, ctx, minSpan, budget) {
+  const delta = mapping.delta
+  const uncertainty = Math.max(0.15, mapping.uncertainty ?? 0.15)
+  const low = delta - uncertainty
+  const high = delta + uncertainty
+  const eps = COVERAGE_PAIR_HALF_WIDTH_SEC
+
+  const neededA = Math.max(3, Math.ceil(tailB.length * 0.6))
+  const neededB = Math.max(3, Math.ceil(tailA.length * 0.6))
+  const dirA = []
+  const dirB = []
+  const byTiA = Array.from({ length: tailB.length }, () => [])
+  const byTiB = Array.from({ length: tailA.length }, () => [])
+  const events = [low, high]
+
+  // Direction A: tailB mapped to poolA via offset d = ptsA - ptsB.
+  if (tailB.length >= neededA && poolA.length >= neededA) {
+    for (let ti = 0; ti < tailB.length; ti++) {
+      const ft = tailB[ti]
+      for (let pi = 0; pi < poolA.length; pi++) {
+        budget.workSteps++
+        if (checkBudget(budget, false)) return false
+        const fp = poolA[pi]
+        const offset = fp.pts - ft.pts
+        if (offset + eps < low || offset - eps > high) continue
+        if (!hasCommonPairablePixels(fp.fp, ft.fp, ctx.bitmap, ctx)) continue
+        const cand = { ti, pi, tPts: ft.pts, pPts: fp.pts, offset }
+        dirA.push(cand)
+        byTiA[ti].push(cand)
+        if (offset - eps > low && offset - eps < high) events.push(offset - eps)
+        if (offset + eps > low && offset + eps < high) events.push(offset + eps)
+      }
+      byTiA[ti].sort((x, y) => x.offset - y.offset)
+    }
+  }
+
+  // Direction B: tailA mapped to poolB via offset d = ptsA - ptsB.
+  if (tailA.length >= neededB && poolB.length >= neededB) {
+    for (let ti = 0; ti < tailA.length; ti++) {
+      const ft = tailA[ti]
+      for (let pi = 0; pi < poolB.length; pi++) {
+        budget.workSteps++
+        if (checkBudget(budget, false)) return false
+        const fp = poolB[pi]
+        const offset = ft.pts - fp.pts
+        if (offset + eps < low || offset - eps > high) continue
+        if (!hasCommonPairablePixels(ft.fp, fp.fp, ctx.bitmap, ctx)) continue
+        const cand = { ti, pi, tPts: ft.pts, pPts: fp.pts, offset }
+        dirB.push(cand)
+        byTiB[ti].push(cand)
+        if (offset - eps > low && offset - eps < high) events.push(offset - eps)
+        if (offset + eps > low && offset + eps < high) events.push(offset + eps)
+      }
+      byTiB[ti].sort((x, y) => x.offset - y.offset)
+    }
+  }
+
+  if (dirA.length < neededA && dirB.length < neededB) return false
+
+  events.sort((x, y) => x - y)
+  const unique = []
+  for (let i = 0; i < events.length; i++) {
+    if (!unique.length || events[i] - unique[unique.length - 1] > 1e-9) unique.push(events[i])
+  }
+
+  const testPoints = []
+  for (let i = 0; i < unique.length; i++) {
+    testPoints.push(unique[i])
+    if (i + 1 < unique.length) testPoints.push((unique[i] + unique[i + 1]) / 2)
+  }
+
+  const tol = eps + 1e-9
+  for (let i = 0; i < testPoints.length; i++) {
+    budget.workSteps++
+    if (checkBudget(budget, false)) return false
+    const d = testPoints[i]
+    if (dirA.length >= neededA) {
+      if (tryClosestCoverageChain(byTiA, d, tol, neededA, minSpan)) continue
+      const activeA = dirA.filter(c => Math.abs(c.offset - d) <= tol)
+      const okA = activeA.length >= neededA && findBestMonotoneChain(activeA, neededA, minSpan, budget, true) !== null
+      if (budget.exceeded) return false
+      if (okA) continue
+    }
+    if (dirB.length >= neededB) {
+      if (tryClosestCoverageChain(byTiB, d, tol, neededB, minSpan)) continue
+      const activeB = dirB.filter(c => Math.abs(c.offset - d) <= tol)
+      const okB = activeB.length >= neededB && findBestMonotoneChain(activeB, neededB, minSpan, budget, true) !== null
+      if (budget.exceeded) return false
+      if (okB) continue
+    }
+    return false
+  }
+  return true
+}
+
+function buildLiveEvidence(alignedPairs) {
+  const last = alignedPairs[alignedPairs.length - 1]
+  if (!last) return undefined
+  return {
+    officialSeq: last.fa.seq ?? -1,
+    officialCapturedAt: frameTime(last.fa),
+    commentarySeq: last.fb.seq ?? -1,
+    commentaryCapturedAt: frameTime(last.fb),
+  }
+}
+
+function extractVerifiedMappingFromMatched(alignedPairs, bitmap) {
+  if (alignedPairs.length < 4) return undefined
+  const span = alignedPairs[alignedPairs.length - 1].fa.pts - alignedPairs[0].fa.pts
+  if (span < 0.5) return undefined
+  const offsets = alignedPairs.map(p => p.fa.pts - p.fb.pts)
+  let minOff = Infinity
+  let maxOff = -Infinity
+  for (let i = 0; i < offsets.length; i++) {
+    if (offsets[i] < minOff) minOff = offsets[i]
+    if (offsets[i] > maxOff) maxOff = offsets[i]
+  }
+  if (maxOff - minOff > 0.15) return undefined
+  const motion = measureSharedTemporalMotion(alignedPairs.map(p => ({ a: p.fa.fp, b: p.fb.fp })), bitmap)
+  if (motion.isStatic || motion.correlation < 0.85) return undefined
+  const delta = median(offsets)
+  const residual = median(offsets.map(o => Math.abs(o - delta)))
+  const stepA = alignedPairs.length >= 2
+    ? median(alignedPairs.slice(1).map((p, i) => p.fa.pts - alignedPairs[i].fa.pts))
+    : 0.2
+  const uncertainty = Math.max(0.15, residual + stepA / 2)
+  return { delta, uncertainty }
+}
+
+export function evaluateSceneRelation(a, b, options = {}) {
+  const minCapturedAt = Number.isFinite(options.minCapturedAt) ? options.minCapturedAt : Number.NEGATIVE_INFINITY
+  const liveA = Number.isFinite(minCapturedAt) ? a.filter(f => frameTime(f) > minCapturedAt) : a
+  const liveB = Number.isFinite(minCapturedAt) ? b.filter(f => frameTime(f) > minCapturedAt) : b
+  if (!liveA.length || !liveB.length) return { status: 'insufficient' }
+
+  const lastA = liveA[liveA.length - 1]
+  const lastB = liveB[liveB.length - 1]
+  const refWall = Number.isFinite(options.nowWall)
+    ? options.nowWall
+    : Math.max(frameTime(lastA), frameTime(lastB))
+  if (refWall - frameTime(lastA) > 900 || refWall - frameTime(lastB) > 900) return { status: 'insufficient' }
+
+  const recentA = selectTail(liveA, refWall, 850, 10)
+  const recentB = selectTail(liveB, refWall, 850, 10)
+  if (recentA.length < 3 || recentB.length < 3) return { status: 'insufficient' }
+
+  const activeMasks = normalizeSceneMasks(options.commentaryMasks ?? [])
+  const bitmap = buildExtraMaskBitmap(activeMasks)
+  const ctx = createSceneCompareContext(bitmap)
+  const monotonicNow = options.monotonicNow ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
+  const maxCalls = options.maxCompareCalls ?? DEFAULT_MAX_COMPARE_CALLS
+  const budget = {
+    calls: 0,
+    maxCalls,
+    workSteps: 0,
+    maxWorkSteps: Math.max(maxCalls * 16, 200_000),
+    startMs: monotonicNow(),
+    maxMs: options.maxWorkMs ?? DEFAULT_MAX_SCENE_WORK_MS,
+    now: monotonicNow,
+    exceeded: false,
+  }
+
+  const simultaneous = matchSimultaneousPairs(recentA, liveB, ctx, budget)
+  if (simultaneous.budgeted) return { status: 'insufficient', budgeted: true }
+  const alignedPairs = simultaneous.pairs
+  if (alignedPairs.length < 3) return { status: 'insufficient' }
+
+  const liveEvidence = buildLiveEvidence(alignedPairs)
+  const coarse = median(alignedPairs.map(p => p.comp.coarse))
+  const detail = median(alignedPairs.map(p => p.comp.detail))
+  const luma = median(alignedPairs.map(p => p.comp.luma))
+
+  if (isSameSceneMetric({ coarse, detail, luma })) {
+    const verifiedMapping = extractVerifiedMappingFromMatched(alignedPairs, bitmap)
+    return {
+      status: 'matched',
+      coarse,
+      detail,
+      luma,
+      ...(liveEvidence ? { liveEvidence } : {}),
+      ...(verifiedMapping ? { verifiedMapping } : {}),
+    }
+  }
+
+  const preferredOffset = options.verifiedMapping?.delta ?? null
+  let staticAmbiguous = false
+
+  // Build combined history+live pools and exact metric-ball chunk indices ONCE per side so
+  // short live searches and extended history searches reuse the exact same index and cache.
+  const poolA = mergePoolsBySeq(options.historyA ?? [], a)
+  const poolB = mergePoolsBySeq(options.historyB ?? [], b)
+  const liveSetA = new Set(a)
+  const liveSetB = new Set(b)
+  // Include history entries whose seq also appears in `a`/`b` (deduped by mergePoolsBySeq).
+  const liveSeqA = new Set()
+  for (let i = 0; i < a.length; i++) if (a[i].seq !== undefined) liveSeqA.add(a[i].seq)
+  for (let i = 0; i < poolA.length; i++) if (poolA[i].seq !== undefined && liveSeqA.has(poolA[i].seq)) liveSetA.add(poolA[i])
+  const liveSeqB = new Set()
+  for (let i = 0; i < b.length; i++) if (b[i].seq !== undefined) liveSeqB.add(b[i].seq)
+  for (let i = 0; i < poolB.length; i++) if (poolB[i].seq !== undefined && liveSeqB.has(poolB[i].seq)) liveSetB.add(poolB[i])
+
+  const chunksB = buildPoolChunks(poolB, liveSetB, ctx, budget)
+  if (!chunksB) return { status: 'insufficient', coarse, detail, luma, budgeted: true, ...(liveEvidence ? { liveEvidence } : {}) }
+  const chunksA = buildPoolChunks(poolA, liveSetA, ctx, budget)
+  if (!chunksA) return { status: 'insufficient', coarse, detail, luma, budgeted: true, ...(liveEvidence ? { liveEvidence } : {}) }
+
+  // 1. Short live-buffer shifted search (uses bounded 6-frame live tails vs full unfiltered live buffers).
+  const shortTailA = selectTail(liveA, refWall, 850, 6)
+  const shortTailB = selectTail(liveB, refWall, 850, 6)
+  const shortA = hasShiftedSceneMatch(shortTailA, poolB, chunksB, liveSetB, true, ctx, 0.25, budget, preferredOffset)
+  if (shortA.status === 'budgeted') return { status: 'insufficient', coarse, detail, luma, budgeted: true, ...(liveEvidence ? { liveEvidence } : {}) }
+  if (shortA.status === 'drifted') {
+    return { status: 'drifted', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}), shiftedEvidence: shortA.evidence }
+  }
+  if (shortA.status === 'static-ambiguous') staticAmbiguous = true
+
+  const shortB = hasShiftedSceneMatch(shortTailB, poolA, chunksA, liveSetA, false, ctx, 0.25, budget, preferredOffset)
+  if (shortB.status === 'budgeted') return { status: 'insufficient', coarse, detail, luma, budgeted: true, ...(liveEvidence ? { liveEvidence } : {}) }
+  if (shortB.status === 'drifted') {
+    return { status: 'drifted', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}), shiftedEvidence: shortB.evidence }
+  }
+  if (shortB.status === 'static-ambiguous') staticAmbiguous = true
+
+  // 2. Extended combined history search (reusing the same metric-ball chunk indices and strictCache).
+  const tailA = selectTail(liveA, refWall, 2000, 6)
+  const tailB = selectTail(liveB, refWall, 2000, 6)
+
+  const extA = hasShiftedSceneMatch(tailA, poolB, chunksB, null, true, ctx, 0.6, budget, preferredOffset)
+  if (extA.status === 'budgeted') return { status: 'insufficient', coarse, detail, luma, budgeted: true, ...(liveEvidence ? { liveEvidence } : {}) }
+  if (extA.status === 'drifted') {
+    return { status: 'drifted', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}), shiftedEvidence: extA.evidence }
+  }
+  if (extA.status === 'static-ambiguous') staticAmbiguous = true
+
+  const extB = hasShiftedSceneMatch(tailB, poolA, chunksA, null, false, ctx, 0.6, budget, preferredOffset)
+  if (extB.status === 'budgeted') return { status: 'insufficient', coarse, detail, luma, budgeted: true, ...(liveEvidence ? { liveEvidence } : {}) }
+  if (extB.status === 'drifted') {
+    return { status: 'drifted', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}), shiftedEvidence: extB.evidence }
+  }
+  if (extB.status === 'static-ambiguous') staticAmbiguous = true
+
+  if (staticAmbiguous) {
+    return { status: 'uncertain', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }
+  }
+
+  // 3. Before declaring `diverged`, prove continuous mapped coverage across the credible mapping interval.
+  const signedOffset = Number.isFinite(options.appliedOffsetSeconds) ? options.appliedOffsetSeconds : 0
+  const hasLargeAppliedOffset = Math.abs(signedOffset) > 0.5
+  const mapping = options.verifiedMapping ?? null
+  if (mapping !== null) {
+    const coverageMinSpan = Math.min(
+      0.6,
+      Math.max(
+        0.25,
+        Math.min(
+          tailA.length >= 2 ? tailA[tailA.length - 1].pts - tailA[0].pts : 0,
+          tailB.length >= 2 ? tailB[tailB.length - 1].pts - tailB[0].pts : 0,
+        ) * 0.5,
+      ),
+    )
+    const covered = hasContinuousMappedCoverage(tailA, poolB, tailB, poolA, mapping, ctx, coverageMinSpan, budget)
+    if (budget.exceeded) {
+      return { status: 'insufficient', coarse, detail, luma, budgeted: true, ...(liveEvidence ? { liveEvidence } : {}) }
+    }
+    if (!covered) {
+      return { status: 'insufficient', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }
+    }
+  } else if (hasLargeAppliedOffset || options.requireVerifiedMapping) {
+    return { status: 'insufficient', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }
+  }
+
+  if ((coarse >= 0.33 && detail >= 0.068) || detail >= 0.095 || luma >= 0.26) {
+    return { status: 'diverged', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }
+  }
+  return { status: 'uncertain', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }
 }

@@ -47,7 +47,7 @@ import { HardwareAccelerationError, type HardwareAccelerationService } from '../
 export interface AcquisitionService {
   resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions, confirmedRoom?: string, excludeVideoCodecs?: YouTubeLowBitrateCodec[]): Promise<ResolveResult>
   switchQuality(role: SourceRole, quality: string): Promise<ResolveResult>
-  stop(role: SourceRole): Promise<void>
+  stop(role: SourceRole, expected?: { expectedProducerId?: number; expectedBufferGeneration?: number; expectedUrl?: string }): Promise<void>
   subscribe(listener: (state: BufferState) => void): () => void
   login(platform: LoginPlatform): Promise<LoginResult>
   loginStatus(): Promise<LoginStatus>
@@ -635,8 +635,29 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             return { ok: true, value: sanitizedFailure(await deps.acquisition.switchQuality(args.role, args.quality)) }
           }
           case 'stopBuffer': {
-            if (!fields(args, ['role']) || !isRole(args.role)) return fail('invalid-arguments', '片源角色无效')
-            await deps.acquisition?.stop(args.role)
+            if (!fields(args, ['role'], ['expectedProducerId', 'expectedBufferGeneration', 'expectedUrl']) || !isRole(args.role)) {
+              return fail('invalid-arguments', '片源角色无效')
+            }
+            const expectedProducerId = args.expectedProducerId
+            if (expectedProducerId !== undefined
+              && (typeof expectedProducerId !== 'number' || !Number.isInteger(expectedProducerId) || expectedProducerId < 0)) {
+              return fail('invalid-arguments', '生产者标识无效')
+            }
+            const expectedBufferGeneration = args.expectedBufferGeneration
+            if (expectedBufferGeneration !== undefined
+              && (typeof expectedBufferGeneration !== 'number' || !Number.isInteger(expectedBufferGeneration) || expectedBufferGeneration < 0)) {
+              return fail('invalid-arguments', '缓冲代次无效')
+            }
+            const expectedUrl = args.expectedUrl
+            if (expectedUrl !== undefined && (typeof expectedUrl !== 'string' || expectedUrl.length === 0 || expectedUrl.length > 512)) {
+              return fail('invalid-arguments', '缓冲地址无效')
+            }
+            await deps.acquisition?.stop(
+              args.role,
+              (expectedProducerId !== undefined || expectedBufferGeneration !== undefined || expectedUrl !== undefined)
+                ? { expectedProducerId, expectedBufferGeneration, expectedUrl }
+                : undefined,
+            )
             return { ok: true, value: { ok: true } }
           }
           case 'loginStatus': {

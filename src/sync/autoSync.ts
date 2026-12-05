@@ -140,6 +140,8 @@ export interface AutoSyncDeps {
   onAppliedRewind?: (rewind: AppliedRewind) => void
   /** Notifies callers when smooth playback-rate nudging starts or stops. */
   onRateNudgeChange?: (nudging: boolean) => void
+  /** Notifies callers whenever a non-busy alignment attempt starts or settles (including fast `not-ready`). */
+  onRunLifecycle?: () => void
   now?: () => number
   /** Monotonic millisecond clock used for settle and rate-nudge deadlines; defaults to `performance.now()`. */
   monotonicNow?: () => number
@@ -244,9 +246,18 @@ export class AutoSyncController {
   run(
     applied: AppliedRewind,
     mode: AutoSyncMode = 'manual',
-    runOptions?: { detectWindowSeconds?: number },
+    runOptions?: { detectWindowSeconds?: number; onAccepted?: (runToken: number) => void },
   ): Promise<AutoSyncRunResult> {
     return this.execute(applied, false, mode, runOptions)
+  }
+
+  /**
+   * Cancel only the specific active run identified by `runToken`, leaving any newer run untouched.
+   */
+  cancelRun(runToken: number, revokeAuthorization = false): boolean {
+    if (!this.running || this.runToken !== runToken) return false
+    this.cancel(revokeAuthorization)
+    return true
   }
 
   /**
@@ -329,7 +340,7 @@ export class AutoSyncController {
     applied: AppliedRewind,
     dryRun: boolean,
     mode: AutoSyncMode,
-    runOptions?: { detectWindowSeconds?: number },
+    runOptions?: { detectWindowSeconds?: number; onAccepted?: (runToken: number) => void },
   ): Promise<AutoSyncRunResult> {
     const startedAt = this.now()
     if (this.running) {
@@ -342,6 +353,7 @@ export class AutoSyncController {
       }
     }
     if (!dryRun && !this.authorized) {
+      this.deps.onRunLifecycle?.()
       return this.fail(startedAt, dryRun, {
         kind: 'unauthorized',
         message: '请点击「自动对齐」恢复',
@@ -350,6 +362,7 @@ export class AutoSyncController {
 
     this.running = true
     this.aborted = false
+    this.deps.onRunLifecycle?.()
     const token = ++this.runToken
     const jumps: Record<SourceRole, ClockJumpEvent[]> = { official: [], commentary: [] }
     const samples: Record<SourceRole, number> = { official: 0, commentary: 0 }
@@ -381,6 +394,14 @@ export class AutoSyncController {
             message: role === 'official' ? '画面尚未就绪' : '解说尚未就绪',
           })
         }
+      }
+
+      runOptions?.onAccepted?.(token)
+      if (this.stale(token)) {
+        return this.fail(startedAt, dryRun, { kind: 'cancelled', message: '已取消自动对齐' }, {
+          samples,
+          jumps,
+        })
       }
 
       this.setPhase('sampling')
@@ -736,6 +757,7 @@ export class AutoSyncController {
         this.restorePlaybackRates()
       }
       this.running = false
+      this.deps.onRunLifecycle?.()
     }
   }
 

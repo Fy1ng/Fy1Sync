@@ -111,7 +111,14 @@ export class ApiClient {
 
   resolveDouyuRoom(input: string) { return this.request('resolveDouyuRoom', { input }) }
   switchQuality(role: SourceRole, quality: string) { return this.request('switchQuality', { role, quality }) }
-  stopBuffer(role: SourceRole) { return this.request('stopBuffer', { role }) }
+  stopBuffer(role: SourceRole, expected?: { expectedProducerId?: number; expectedBufferGeneration?: number; expectedUrl?: string }) {
+    return this.request('stopBuffer', {
+      role,
+      ...(expected?.expectedProducerId !== undefined ? { expectedProducerId: expected.expectedProducerId } : {}),
+      ...(expected?.expectedBufferGeneration !== undefined ? { expectedBufferGeneration: expected.expectedBufferGeneration } : {}),
+      ...(expected?.expectedUrl !== undefined ? { expectedUrl: expected.expectedUrl } : {}),
+    })
+  }
   reconnectDanmaku(room: string) { return this.request('reconnectDanmaku', { room }) }
   async login(platform: LoginPlatform) {
     const result = await this.request('login', { platform })

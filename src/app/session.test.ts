@@ -1018,6 +1018,34 @@ describe('Session audio', () => {
       pipReplies[3]!({ ok: false, code: 'unavailable', message: 'unavailable' })
       await new Promise(resolve => setTimeout(resolve, 0))
       expect(fresh.session.pipAudioOwner).toBe('main')
+
+      // Interleaved raw-phase ordering: opening/main -> ready (missing audioOwner) -> stale opening/main query reply discarded -> stays 'pending'!
+      const interleaved = await harness({ load: false })
+      void interleaved.session.boot()
+      for (const listener of featureSubscribers) {
+        listener({ topic: 'pip', data: { phase: 'opening', audioOwner: 'main', options: { lowPower: false } } })
+      }
+      expect(interleaved.session.pipAudioOwner).toBe('main')
+      for (const listener of featureSubscribers) {
+        listener({ topic: 'pip', data: { phase: 'ready', options: { lowPower: false } } })
+      }
+      // Post-merge invariant forces 'pending' because audioOwner came from 'opening', not 'ready'.
+      expect(interleaved.session.pipAudioOwner).toBe('pending')
+      // Stale query reply with mismatched raw phase ('opening' vs live 'ready') is discarded wholesale.
+      pipReplies[4]!({ ok: true, value: { phase: 'opening', audioOwner: 'main', options: { lowPower: false } } })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(interleaved.session.pipAudioOwner).toBe('pending')
+
+      // Failed getEnhancedPip when live phase is ALREADY 'ready' must NOT fall back 'pending' to 'main'.
+      const readyFail = await harness({ load: false })
+      void readyFail.session.boot()
+      for (const listener of featureSubscribers) {
+        listener({ topic: 'pip', data: { phase: 'ready', options: { lowPower: false } } })
+      }
+      expect(readyFail.session.pipAudioOwner).toBe('pending')
+      pipReplies[5]!({ ok: false, code: 'unavailable', message: 'unavailable' })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(readyFail.session.pipAudioOwner).toBe('pending')
     } finally {
       vi.unstubAllGlobals()
     }

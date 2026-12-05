@@ -32,6 +32,7 @@ export interface BufferStreamMetadata {
   audioCodec?: 'eac3'
   qualities?: QualityOption[]
   bufferGeneration?: number
+  producerId?: number
   notes?: string[]
 }
 export interface BufferResolveOptions {

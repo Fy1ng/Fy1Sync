@@ -257,6 +257,9 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
         {settings.autoSyncEnabled && !autoSync.authorized && (
           <p className="note-warn">已手动调整，自动对齐已暂停。点击「自动对齐」恢复。</p>
         )}
+        <Switch label="画面不一致时自动切解说"
+          checked={settings.autoSwitchCommentary}
+          onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
 
         <div className="menu-rule" />
         <div className="menu-meta" role="status"><p>两路需有相同视角，可在「画面匹配」设置中调整范围</p>

@@ -58,7 +58,9 @@ export type QuickSwitchSurrenderReason =
 
 export interface QuickSwitchState {
   phase: QuickSwitchPhase
-  /** True between calling `setMainRole('commentary')` and receiving the async microtask snapshot. */
+  /** Opaque ownership token issued by `Session.enterCameraQuickSwitch()` for this episode. */
+  token: number | null
+  /** True between calling `enterCameraQuickSwitch()` and receiving the async microtask snapshot. */
   awaitingCommentaryMain: boolean
   /** Monotonic timestamp (ms) when quick-switch was entered (bounds `awaitingCommentaryMain`). */
   enteredAtMs: number
@@ -87,6 +89,8 @@ export interface EnterQuickSwitchParams {
 
 export interface ReconcileQuickSwitchInput {
   mainRole: SourceRole
+  /** Currently active quick-switch ownership token held by `Session` (if provided). */
+  activeQuickSwitchToken?: number | null
   officialStatus: RoleStatus
   commentaryStatus: RoleStatus
   officialLoadingBusy: boolean
@@ -118,6 +122,7 @@ export const ENTER_CONFIRM_TIMEOUT_MS = 1_000
 
 export const INITIAL_QUICK_SWITCH_STATE: QuickSwitchState = {
   phase: 'idle',
+  token: null,
   awaitingCommentaryMain: false,
   enteredAtMs: 0,
   previewDismissedDuringSwitch: false,
@@ -197,9 +202,14 @@ export function isOfficialReadyForRecovery(
   )
 }
 
-export function enterQuickSwitch(params: EnterQuickSwitchParams, nowMs = 0): QuickSwitchState {
+export function enterQuickSwitch(
+  params: EnterQuickSwitchParams,
+  nowMs = 0,
+  token: number | null = null,
+): QuickSwitchState {
   return {
     phase: params.officialDegraded ? 'waiting' : 'watching',
+    token,
     awaitingCommentaryMain: true,
     enteredAtMs: nowMs,
     previewDismissedDuringSwitch: false,
@@ -249,6 +259,13 @@ export function reconcileQuickSwitch(
   nowMs: number,
 ): QuickSwitchState {
   if (state.phase === 'idle') return state
+  if (
+    input.activeQuickSwitchToken !== undefined
+    && state.token !== null
+    && input.activeQuickSwitchToken !== state.token
+  ) {
+    return INITIAL_QUICK_SWITCH_STATE
+  }
   if (input.mainRole !== 'commentary') {
     if (!state.awaitingCommentaryMain) return INITIAL_QUICK_SWITCH_STATE
     const stale =

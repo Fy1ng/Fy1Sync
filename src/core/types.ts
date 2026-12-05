@@ -36,6 +36,8 @@ export type MediaDescriptor = {
   audioCodec?: 'eac3'
   /** Local buffer generation of the attached stream; unchanged on buffer-preserving no-ops. */
   bufferGeneration?: number
+  /** Immutable Acquisition producer identity; constant across internal reconnects and URL/codec rotations. */
+  producerId?: number
   /** Latest sanitized resolver/downgrade notes bound to this attached rendition. */
   sourceNotes?: string[]
   /** Confirmed room of this video, independent of the danmaku subscription. */

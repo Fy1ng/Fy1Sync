@@ -201,6 +201,31 @@ describe('mergeSettings', () => {
     expect(merged.detectWindowSeconds).toBe(2)
   })
 
+  it('defaults auto-switch commentary off and return-to-official on, and repairs malformed values', () => {
+    expect(DEFAULT_SETTINGS.autoSwitchCommentary).toBe(false)
+    expect(DEFAULT_SETTINGS.autoSwitchBackToOfficial).toBe(true)
+    expect(mergeSettings({})).toMatchObject({
+      autoSwitchCommentary: false,
+      autoSwitchBackToOfficial: true,
+    })
+    expect(mergeSettings({ autoSwitchCommentary: true, autoSwitchBackToOfficial: false })).toMatchObject({
+      autoSwitchCommentary: true,
+      autoSwitchBackToOfficial: false,
+    })
+    for (const bad of [null, 'true', 1, {}, []]) {
+      expect(mergeSettings({ autoSwitchCommentary: bad, autoSwitchBackToOfficial: bad } as unknown)).toMatchObject({
+        autoSwitchCommentary: false,
+        autoSwitchBackToOfficial: true,
+      })
+    }
+    const storage = fakeStorage()
+    saveSettings({ ...DEFAULT_SETTINGS, autoSwitchCommentary: true, autoSwitchBackToOfficial: false }, storage)
+    expect(loadSettings(storage)).toMatchObject({
+      autoSwitchCommentary: true,
+      autoSwitchBackToOfficial: false,
+    })
+  })
+
   it('keeps optional adaptive acquisition disabled for old and malformed settings', () => {
     expect(DEFAULT_SETTINGS.preferAdaptive).toBe(true)
     expect(DEFAULT_SETTINGS.youtubeDefaultQuality).toBe('1440p')
