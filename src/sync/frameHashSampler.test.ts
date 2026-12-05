@@ -6,7 +6,7 @@ import type { AsyncGrabResult } from '../recognition/frameGrabber'
 
 let frameCallbackOfficial: ((media: number) => void) | null = null
 let frameCallbackCommentary: ((media: number) => void) | null = null
-const grabScaledAsync = vi.hoisted(() => vi.fn<() => Promise<AsyncGrabResult>>())
+const grabScaledAsync = vi.hoisted(() => vi.fn<(video?: HTMLVideoElement) => Promise<AsyncGrabResult>>())
 
 vi.mock('../recognition/frameGrabber', () => ({
   FULL_FRAME_ROI: { x: 0, y: 0, w: 1, h: 1 },
@@ -116,6 +116,7 @@ describe('FrameHashSampler guidance messages', () => {
     const origOnMessage = self.onmessage
     const worker = workerInstance!
     vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    vi.resetModules()
     await import('./frameHash.worker')
     worker.handleWorkerRequest = self.onmessage
     const video = videos.official
@@ -461,5 +462,702 @@ describe('FrameHashSampler guidance messages', () => {
     const result = await pending
     expect(result.estimate?.status).toBe('ok')
     sampler.dispose()
+  })
+})
+
+describe('FrameHashSampler split seekRevision/nativeSeekRevision and boundary correlation', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    frameCallbackOfficial = null
+    frameCallbackCommentary = null
+    grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
+    workerInstances = []
+    vi.stubGlobal('Worker', class {
+      constructor() {
+        workerInstance = new FakeWorker()
+        workerInstances.push(workerInstance)
+        return workerInstance
+      }
+    })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  async function mountWithRealWorker() {
+    const videos = { official: makeVideo('official', 100), commentary: makeVideo('commentary', 40) }
+    const rev = {
+      sourceGeneration: 1,
+      attachmentGeneration: 1,
+      observationRevision: 0,
+      continuity: '1:0:0',
+      seekRevision: 0,
+      nativeSeekRevision: 0,
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => rev,
+      activeRoles: () => ['official'],
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
+      onStatus: () => {},
+    })
+    const origOnMessage = self.onmessage
+    const worker = workerInstance!
+    vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    vi.resetModules()
+    await import('./frameHash.worker')
+    worker.handleWorkerRequest = self.onmessage
+    const video = videos.official
+    grabScaledAsync.mockImplementation(async () => ({
+      ok: true,
+      frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: video.currentTime, wallTime: performance.now() },
+    }))
+    const present = async (media: number, elapsedMs = 200) => {
+      await vi.advanceTimersByTimeAsync(elapsedMs)
+      Object.defineProperty(video, 'currentTime', { configurable: true, value: media })
+      frameCallbackOfficial!(media)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    const seed = async (start = 100, count = 8) => {
+      for (let i = 0; i < count; i += 1) {
+        await present(start + i * 0.2)
+      }
+    }
+    const cleanup = () => {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+    return { sampler, video, rev, present, seed, cleanup }
+  }
+
+  it('clears long history on discontinuity + native DOM seeking while preserving history on active engine seek across continuity', async () => {
+    const h = await mountWithRealWorker()
+    try {
+      await h.seed(100, 10)
+      const before = await h.sampler.exportPeerWindow('official')
+      expect(before.length).toBeGreaterThanOrEqual(8)
+
+      // Active engine seek across continuity (seekRevision + nativeSeekRevision + continuity all change):
+      // long history MUST be preserved!
+      h.rev.seekRevision += 1
+      h.rev.nativeSeekRevision += 1
+      h.rev.continuity = '1:1:1'
+      await h.present(95)
+      const afterEngineSeek = await h.sampler.exportPeerWindow('official')
+      expect(afterEngineSeek.length).toBeGreaterThanOrEqual(before.length)
+
+      // Discontinuity + external DOM seeking (nativeSeekRevision bumps, seekRevision stays unchanged) + pts jump:
+      // long history MUST be cleared!
+      h.rev.nativeSeekRevision += 1
+      h.rev.continuity = '1:2:2'
+      await h.present(15)
+      expect((await h.sampler.exportPeerWindow('official')).map(f => f.pts)).toEqual([15])
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('clears long history on attachmentGeneration remount and reverse CC + pts jump without seeking', async () => {
+    const h = await mountWithRealWorker()
+    try {
+      await h.seed(100, 8)
+      expect((await h.sampler.exportPeerWindow('official')).length).toBeGreaterThanOrEqual(7)
+
+      // Attachment remount (same sourceGeneration, bumped attachmentGeneration) clears history immediately.
+      h.rev.attachmentGeneration += 1
+      expect(await h.sampler.exportPeerWindow('official')).toEqual([])
+
+      // Seed again, then reverse CC (continuityRevision bumps without forward discontinuity or seeking) + pts jump.
+      await h.seed(50, 8)
+      expect((await h.sampler.exportPeerWindow('official')).length).toBeGreaterThanOrEqual(7)
+      h.rev.continuity = '2:1:2'
+      await h.present(12)
+      expect((await h.sampler.exportPeerWindow('official')).map(f => f.pts)).toEqual([12])
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('correlates Order A (jump before CC) and Order B (CC before jump) across a 3 s stall within the 5 s window', async () => {
+    const h = await mountWithRealWorker()
+    try {
+      // Order A: external jump first, 3 s stall, then continuity change -> clears history!
+      await h.seed(100, 8)
+      const beforeA = await h.sampler.exportPeerWindow('official')
+      expect(beforeA.length).toBeGreaterThanOrEqual(7)
+      await h.present(20, 200)
+      await vi.advanceTimersByTimeAsync(3_000)
+      h.rev.continuity = '1:1:1'
+      await h.present(20.2, 200)
+      expect((await h.sampler.exportPeerWindow('official')).map(f => f.pts)).toEqual([20.2])
+
+      // Order B: start from a clean baseline, continuity change first, 3 s stall, then external jump -> clears history!
+      h.sampler.resetRole('official')
+      await vi.advanceTimersByTimeAsync(0)
+      await h.seed(40, 8)
+      expect((await h.sampler.exportPeerWindow('official')).length).toBeGreaterThanOrEqual(7)
+      h.rev.continuity = '1:2:2'
+      await h.present(41.6, 200)
+      await vi.advanceTimersByTimeAsync(3_000)
+      await h.present(5, 200)
+      expect((await h.sampler.exportPeerWindow('official')).map(f => f.pts)).toEqual([5])
+
+      // Order B with simultaneous CC + nativeSeekRevision bump on a continuous frame,
+      // followed by a 3 s stall and delayed PTS jump -> must STILL preserve CC anchor and clear history!
+      h.sampler.resetRole('official')
+      await vi.advanceTimersByTimeAsync(0)
+      await h.seed(70, 8)
+      expect((await h.sampler.exportPeerWindow('official')).length).toBeGreaterThanOrEqual(7)
+      h.rev.continuity = '1:3:3'
+      h.rev.nativeSeekRevision += 1
+      await h.present(71.6, 200)
+      await vi.advanceTimersByTimeAsync(3_000)
+      await h.present(15, 200)
+      expect((await h.sampler.exportPeerWindow('official')).map(f => f.pts)).toEqual([15])
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('does not falsely clear long history after seamless CC -> active engine seek -> revision-only native event', async () => {
+    const h = await mountWithRealWorker()
+    try {
+      await h.seed(100, 8)
+      const seededLen = (await h.sampler.exportPeerWindow('official')).length
+      expect(seededLen).toBeGreaterThanOrEqual(7)
+
+      // 1. Seamless continuity boundary (no pts jump).
+      h.rev.continuity = '1:1:1'
+      await h.present(101.6, 200)
+
+      // 2. Active engine seek backward 101.6 -> 96 (clears unconfirmed recentContinuityChange).
+      h.rev.seekRevision += 1
+      h.rev.nativeSeekRevision += 1
+      await h.present(96, 200)
+
+      // 3. Revision-only native event with continuous pts (96.2) -> must NOT clear history!
+      h.rev.nativeSeekRevision += 1
+      await h.present(96.2, 200)
+      expect((await h.sampler.exportPeerWindow('official')).length).toBeGreaterThanOrEqual(seededLen)
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('drops an in-flight async grab and interrupts measure() on same-shortEpoch jump or nativeSeekRevision bump without new frames', async () => {
+    const videos = { official: makeVideo('official', 120), commentary: makeVideo('commentary', 40) }
+    const revisions = {
+      official: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0 },
+      commentary: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0 },
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
+      onStatus: () => {},
+    })
+    try {
+      // 1. Hold grabScaledAsync on frame 1; trigger a same-shortEpoch pts jump on frame 2 -> frame 1 must be dropped!
+      let releaseGrab!: () => void
+      const grabPromise = new Promise<AsyncGrabResult>(resolve => {
+        releaseGrab = () => resolve({
+          ok: true,
+          frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: 120, wallTime: performance.now() },
+        })
+      })
+      grabScaledAsync.mockImplementationOnce(() => grabPromise)
+      const worker = workerInstance!
+      worker.posted.length = 0
+
+      frameCallbackOfficial?.(120)
+      // Same shortEpoch, pts jumps backward to 50 before first grab resolves.
+      await vi.advanceTimersByTimeAsync(200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 50 })
+      frameCallbackOfficial?.(50)
+      releaseGrab()
+      await vi.advanceTimersByTimeAsync(0)
+      // The stale in-flight grab at pts=120 must NOT be posted after shortWindowVersion bumped!
+      expect(worker.posted.some(msg => msg.type === 'frame' && msg.pts === 120)).toBe(false)
+
+      // 2. nativeSeekRevision bump during measure() with ZERO new frames must return `interrupted`.
+      worker.nextResponse = {
+        match: { status: 'rejected', reason: 'no-candidates' },
+        counts: { official: 40, commentary: 40 },
+        historySpan: { official: 20, commentary: 20 },
+        coarse: false,
+      }
+      const pending = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+      await vi.advanceTimersByTimeAsync(300)
+      revisions.official.nativeSeekRevision += 1
+      await vi.advanceTimersByTimeAsync(300)
+      const res = await pending
+      expect(res.reason).toBe('interrupted')
+    } finally {
+      sampler.dispose()
+    }
+  })
+})
+
+describe('FrameHashSampler scene checks & real-worker invariants', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    frameCallbackOfficial = null
+    frameCallbackCommentary = null
+    grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
+    workerInstances = []
+    vi.stubGlobal('Worker', class {
+      constructor() {
+        workerInstance = new FakeWorker()
+        workerInstances.push(workerInstance)
+        return workerInstance
+      }
+    })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  function renderPatternRgba(phase: number, different = false, camBox = false): Uint8ClampedArray {
+    const w = 128
+    const h = 72
+    const out = new Uint8ClampedArray(w * h * 4)
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const nx = x / w
+        const ny = y / h
+        let v: number
+        if (camBox && nx >= 0.72 && ny >= 0.68) {
+          v = 240 - ((x * 7 + y * 5 + Math.round(phase * 30)) % 90)
+        } else if (different) {
+          v = 128 + 90 * Math.cos((nx * 9 - ny * 7) * Math.PI + phase * 1.7) * Math.sin((ny * 5 + phase) * Math.PI)
+        } else {
+          const wave1 = Math.sin((nx * 6 + phase * 0.65) * Math.PI) * 58
+          const wave2 = Math.cos((ny * 4.5 - phase * 0.45) * Math.PI) * 46
+          const bar = Math.abs(nx - ((phase * 0.13) % 1)) < 0.08 ? 42 : -12
+          v = 128 + wave1 + wave2 + bar
+        }
+        const clamped = Math.max(0, Math.min(255, Math.round(v)))
+        const idx = (y * w + x) * 4
+        out[idx] = clamped
+        out[idx + 1] = clamped
+        out[idx + 2] = clamped
+        out[idx + 3] = 255
+      }
+    }
+    return out
+  }
+
+  it('runs real-worker scene checks across 55s drifted history, dynamic camera masking, peer export wire purity, and strict seq advance', async () => {
+    let monoClock = 1_000
+    const videos = { official: makeVideo('official', 0), commentary: makeVideo('commentary', 0) }
+    const revisions = {
+      official: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+      commentary: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+    }
+    let cameraCrop: { x: number; y: number; w: number; h: number } | null = { x: 0.72, y: 0.68, w: 0.28, h: 0.32 }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      monotonicNow: () => monoClock,
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+        commentaryCameraCrop: cameraCrop,
+      }),
+      onStatus: () => {},
+    })
+    const origOnMessage = self.onmessage
+    const worker = workerInstance!
+    vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    vi.resetModules()
+    await import('./frameHash.worker')
+    worker.handleWorkerRequest = self.onmessage
+
+    let nextPixelsOfficial = renderPatternRgba(0)
+    let nextPixelsCommentary = renderPatternRgba(0, false, true)
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: {
+        width: 128,
+        height: 72,
+        pixels: (video?.dataset.role === 'official' ? nextPixelsOfficial : nextPixelsCommentary).slice(),
+        mediaTime: video?.currentTime ?? 0,
+        wallTime: performance.now(),
+      },
+    }))
+
+    const feedPair = async (ptsO: number, ptsC: number, phaseO: number, phaseC: number, opts: { differentC?: boolean; elapsedMs?: number } = {}) => {
+      const elapsed = opts.elapsedMs ?? 200
+      monoClock += elapsed
+      await vi.advanceTimersByTimeAsync(elapsed)
+      nextPixelsOfficial = renderPatternRgba(phaseO, false, false)
+      nextPixelsCommentary = renderPatternRgba(phaseC, Boolean(opts.differentC), true)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: ptsO })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: ptsC })
+      frameCallbackOfficial!(ptsO)
+      frameCallbackCommentary!(ptsC)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    try {
+      // 1. Seed 58 s of aligned frames so worker builds verifiedMapping & full history; frame messages carry static masks only.
+      for (let i = 0; i < 290; i++) {
+        const t = 10 + i * 0.2
+        await feedPair(t, t, t, t)
+      }
+      const sentFrames = worker.posted.filter(m => m.type === 'frame')
+      expect(sentFrames.length).toBeGreaterThan(20)
+      expect(sentFrames.every(m => m.type === 'frame' && m.masks.length === 0)).toBe(true)
+
+      // Matched scene check succeeds with commentary webcam masked out!
+      const matched = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(matched.status).toBe('matched')
+      expect(matched.evidenceAt).toBeDefined()
+
+      // Calling checkScene again WITHOUT new frames on both roles MUST return insufficient (strict seq advance).
+      const repeated = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(repeated.status).toBe('insufficient')
+
+      // 2. Peer export wire format must strictly keep only { hashes, detail, valid } (no mean/luma/seq/capturedAt leakage).
+      const exported = await sampler.exportPeerWindow('official')
+      expect(exported.length).toBeGreaterThan(100)
+      for (const frame of exported.slice(0, 5)) {
+        expect(Object.keys(frame).sort()).toEqual(['fp', 'pts'])
+        expect(Object.keys(frame.fp).sort()).toEqual(['detail', 'hashes', 'valid'])
+      }
+
+      // 3. Now commentary replays content from 55 s earlier -> real worker detects 'drifted' across 75 s history!
+      for (let i = 0; i < 12; i++) {
+        const t = 68 + i * 0.2
+        await feedPair(t, t, t, t - 55)
+      }
+      const drifted = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(drifted.status).toBe('drifted')
+
+      // 4. Now commentary switches to completely different content -> real worker proves coverage and returns 'diverged'!
+      for (let i = 0; i < 8; i++) {
+        const t = 70.4 + i * 0.2
+        await feedPair(t, t, t, t, { differentC: true })
+      }
+      const diverged = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(diverged.status).toBe('diverged')
+
+      // 5. Filtering with minCapturedAt === current monoClock rejects stale live evidence.
+      const stale = await sampler.checkScene(0, { minCapturedAt: monoClock })
+      expect(stale.status).toBe('insufficient')
+      cameraCrop = null
+    } finally {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+  })
+
+  it('enforces single in-flight scene slot (never cleared on timeout or generic error) and ignores non-accepted ACKs', async () => {
+    let monoClock = 10_000
+    const videos = { official: makeVideo('official', 10), commentary: makeVideo('commentary', 10) }
+    const rev = { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => rev,
+      monotonicNow: () => monoClock,
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
+      onStatus: () => {},
+    })
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: video?.currentTime ?? 0, wallTime: performance.now() },
+    }))
+    const worker = workerInstance!
+    worker.autoAck = false
+    try {
+      // 1. Legacy/non-accepted ACK clears inFlight slot but MUST NOT arm lastAckedFrame.
+      frameCallbackOfficial!(10)
+      frameCallbackCommentary!(10)
+      await vi.advanceTimersByTimeAsync(0)
+      for (const msg of worker.posted) {
+        if (msg.type === 'frame') {
+          worker.onmessage?.({ data: { type: 'ack', id: msg.id, role: msg.role, epoch: msg.epoch, seq: msg.seq, accepted: false } } as MessageEvent<HashResponse>)
+        }
+      }
+      expect((await sampler.checkScene(0)).status).toBe('insufficient')
+      expect(worker.posted.filter(m => m.type === 'scene')).toHaveLength(0)
+
+      // 2. Strictly accepted ACKs arm lastAckedFrame and allow a single scene request.
+      monoClock += 200
+      await vi.advanceTimersByTimeAsync(200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 10.2 })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: 10.2 })
+      frameCallbackOfficial!(10.2)
+      frameCallbackCommentary!(10.2)
+      await vi.advanceTimersByTimeAsync(0)
+      for (const msg of worker.posted.slice(-2)) {
+        if (msg.type === 'frame') {
+          worker.onmessage?.({ data: { type: 'ack', id: msg.id, role: msg.role, epoch: msg.epoch, seq: msg.seq, accepted: true } } as MessageEvent<HashResponse>)
+        }
+      }
+
+      // First checkScene posts one 'scene' request; hold reply past timeout AND send generic error -> slot stays locked!
+      const p1 = sampler.checkScene(0)
+      expect(worker.posted.filter(m => m.type === 'scene')).toHaveLength(1)
+      const sceneReq = worker.posted.find(m => m.type === 'scene')!
+
+      // Concurrent checkScene is rejected immediately while slot is busy.
+      expect((await sampler.checkScene(0)).status).toBe('insufficient')
+      expect(worker.posted.filter(m => m.type === 'scene')).toHaveLength(1)
+
+      // Generic id-less error resolves pending promise null, but MUST NOT unlock sceneRequestInFlightId.
+      worker.onmessage?.({ data: { type: 'error', message: 'soft err' } } as MessageEvent<HashResponse>)
+      expect((await p1).status).toBe('insufficient')
+      expect((await sampler.checkScene(0)).status).toBe('insufficient')
+      expect(worker.posted.filter(m => m.type === 'scene')).toHaveLength(1)
+
+      // ID-matched 'scene' reply unlocks the slot cleanly so the next checkScene dispatches.
+      if (sceneReq.type === 'scene') {
+        worker.onmessage?.({ data: { type: 'scene', id: sceneReq.id, relation: { status: 'insufficient' } } } as MessageEvent<HashResponse>)
+      }
+      const p2 = sampler.checkScene(0)
+      expect(worker.posted.filter(m => m.type === 'scene')).toHaveLength(2)
+      const sceneReq2 = worker.posted.filter(m => m.type === 'scene')[1]!
+      if (sceneReq2.type === 'scene') {
+        worker.onmessage?.({ data: { type: 'scene', id: sceneReq2.id, relation: { status: 'insufficient' } } } as MessageEvent<HashResponse>)
+      }
+      await p2
+    } finally {
+      sampler.dispose()
+    }
+  })
+
+  it('does not commit verifiedMapping when a crop change rejects an in-flight scene check, and isolates mapping by crop config', async () => {
+    let monoClock = 1_000
+    const videos = { official: makeVideo('official', 0), commentary: makeVideo('commentary', 0) }
+    const revisions = {
+      official: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+      commentary: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+    }
+    let cameraCrop: { x: number; y: number; w: number; h: number } | null = { x: 0.72, y: 0.68, w: 0.28, h: 0.32 }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      monotonicNow: () => monoClock,
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+        commentaryCameraCrop: cameraCrop,
+      }),
+      onStatus: () => {},
+    })
+    const origOnMessage = self.onmessage
+    const worker = workerInstance!
+    let interceptSceneReply: ((data: HashResponse) => void) | null = null
+    vi.stubGlobal('postMessage', (data: HashResponse) => {
+      if (data.type === 'scene' && interceptSceneReply) {
+        const fn = interceptSceneReply
+        interceptSceneReply = null
+        fn(data)
+        return
+      }
+      worker.onmessage?.(new MessageEvent('message', { data }))
+    })
+    vi.resetModules()
+    await import('./frameHash.worker')
+    worker.handleWorkerRequest = self.onmessage
+
+    let nextPixelsOfficial = renderPatternRgba(0)
+    let nextPixelsCommentary = renderPatternRgba(0, false, true)
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: {
+        width: 128,
+        height: 72,
+        pixels: (video?.dataset.role === 'official' ? nextPixelsOfficial : nextPixelsCommentary).slice(),
+        mediaTime: video?.currentTime ?? 0,
+        wallTime: performance.now(),
+      },
+    }))
+
+    const feedPair = async (pts: number, opts: { differentC?: boolean } = {}) => {
+      monoClock += 200
+      await vi.advanceTimersByTimeAsync(200)
+      nextPixelsOfficial = renderPatternRgba(pts, false, false)
+      nextPixelsCommentary = renderPatternRgba(pts, Boolean(opts.differentC), true)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: pts })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: pts })
+      frameCallbackOfficial!(pts)
+      frameCallbackCommentary!(pts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    try {
+      for (let i = 0; i < 12; i++) {
+        await feedPair(10 + i * 0.2)
+      }
+
+      // 1. Trigger a matched scene check under cropA, but mutate crop -> cropB BEFORE delivering its reply!
+      const heldReplies: Array<Extract<HashResponse, { type: 'scene' }>> = []
+      interceptSceneReply = (data) => {
+        if (data.type === 'scene') heldReplies.push(data)
+      }
+      const rejectedPromise = sampler.checkScene(0, { requireVerifiedMapping: true })
+      await Promise.resolve()
+      expect(heldReplies).toHaveLength(1)
+      const heldReply = heldReplies[0]!
+      expect(heldReply.relation.status).toBe('matched')
+      expect(heldReply.relation.verifiedMapping).toBeDefined()
+      cameraCrop = { x: 0.70, y: 0.66, w: 0.30, h: 0.34 }
+      worker.onmessage?.(new MessageEvent('message', { data: heldReply }))
+      const rejected = await rejectedPromise
+      expect(rejected.status).toBe('insufficient')
+
+      // 2. Immediately feed diverged frames under cropB -> MUST remain 'insufficient' (rejected cropA mapping NOT committed!).
+      for (let i = 0; i < 8; i++) {
+        await feedPair(12.4 + i * 0.2, { differentC: true })
+      }
+      const noLeak = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(noLeak.status).toBe('insufficient')
+
+      // 3. Now establish a verified matched check under cropB -> commits mapping for cropB ONLY.
+      for (let i = 0; i < 10; i++) {
+        await feedPair(14.0 + i * 0.2)
+      }
+      const matchedCropB = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(matchedCropB.status).toBe('matched')
+
+      // 4. Diverged under the SAME cropB now proves coverage and succeeds!
+      for (let i = 0; i < 8; i++) {
+        await feedPair(16.0 + i * 0.2, { differentC: true })
+      }
+      const divergedCropB = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(divergedCropB.status).toBe('diverged')
+
+      // 5. Mutating cropB -> cropC isolates the previously committed cropB mapping -> 'insufficient' until re-verified.
+      cameraCrop = { x: 0.68, y: 0.65, w: 0.32, h: 0.35 }
+      await feedPair(17.6, { differentC: true })
+      const isolatedCropC = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(isolatedCropC.status).toBe('insufficient')
+    } finally {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+  })
+
+  it('does not treat unmasked measure() match as verified under an active commentary camera crop, and verifies 29.97fps standalone checkScene mapping', async () => {
+    let monoClock = 1_000
+    const videos = { official: makeVideo('official', 0), commentary: makeVideo('commentary', 0) }
+    const revisions = {
+      official: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+      commentary: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+    }
+    const cameraCrop: { x: number; y: number; w: number; h: number } | null = { x: 0.5, y: 0.5, w: 0.5, h: 0.5 }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      monotonicNow: () => monoClock,
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+        commentaryCameraCrop: cameraCrop,
+      }),
+      onStatus: () => {},
+    })
+    const origOnMessage = self.onmessage
+    const worker = workerInstance!
+    vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    vi.resetModules()
+    await import('./frameHash.worker')
+    worker.handleWorkerRequest = self.onmessage
+
+    // Motion lives ONLY inside the bottom-right masked crop (x >= 64, y >= 36); outside the mask both frames are static!
+    const renderCropOnlyMotion = (phase: number): Uint8ClampedArray => {
+      const out = new Uint8ClampedArray(128 * 72 * 4)
+      for (let y = 0; y < 72; y++) {
+        for (let x = 0; x < 128; x++) {
+          const inCrop = x >= 64 && y >= 36
+          const base = inCrop
+            ? Math.round(128 + 90 * Math.sin((x + phase * 18) * 0.28) * Math.cos((y + phase * 14) * 0.25))
+            : Math.round(120 + 60 * Math.sin(x * 0.14) * Math.cos(y * 0.18))
+          const v = Math.max(0, Math.min(255, base))
+          const i = (y * 128 + x) * 4
+          out[i] = v; out[i + 1] = v; out[i + 2] = v; out[i + 3] = 255
+        }
+      }
+      return out
+    }
+
+    let nextO = renderCropOnlyMotion(0)
+    let nextC = renderCropOnlyMotion(0)
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: {
+        width: 128,
+        height: 72,
+        pixels: (video?.dataset.role === 'official' ? nextO : nextC).slice(),
+        mediaTime: video?.currentTime ?? 0,
+        wallTime: performance.now(),
+      },
+    }))
+
+    const feed = async (pts: number, imgO: Uint8ClampedArray, imgC: Uint8ClampedArray, stepMs = 100) => {
+      monoClock += stepMs
+      await vi.advanceTimersByTimeAsync(stepMs)
+      nextO = imgO
+      nextC = imgC
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: pts })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: pts })
+      frameCallbackOfficial!(pts)
+      frameCallbackCommentary!(pts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    try {
+      // 1. Seed 3 s of crop-only shared motion, then keep feeding during measure() so anchors stay fresh (< 350 ms).
+      for (let i = 0; i < 30; i++) {
+        const pts = 10 + i * 0.1
+        const img = renderCropOnlyMotion(pts)
+        await feed(pts, img, img, 100)
+      }
+      const ac = new AbortController()
+      const measurePromise = sampler.measure({ windowMs: 2500, appliedOffsetSeconds: 0, fresh: false, signal: ac.signal })
+      let settledMeasure = false
+      void measurePromise.finally(() => { settledMeasure = true })
+      for (let i = 30; i < 65 && !settledMeasure; i++) {
+        const pts = 10 + i * 0.1
+        const img = renderCropOnlyMotion(pts)
+        await feed(pts, img, img, 100)
+      }
+      const measured = await measurePromise
+      expect(measured.estimate?.status).toBe('ok')
+
+      // 2. Now diverge outside the crop -> checkScene MUST NOT inherit unmasked measure()'s mapping under active cameraCrop!
+      for (let i = 0; i < 8; i++) {
+        const pts = 18.0 + i * 0.2
+        await feed(pts, renderPatternRgba(pts, false, false), renderPatternRgba(pts, true, true), 200)
+      }
+      const unverified = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(unverified.status).toBe('insufficient')
+
+      // 3. Standalone 29.97 fps (~66.733 ms cadence) dynamic matched frames under cameraCrop DO establish a verified mapping without measure()!
+      const dt29 = 2 / 29.97
+      for (let i = 0; i < 18; i++) {
+        const pts = 20.0 + i * dt29
+        await feed(pts, renderPatternRgba(pts, false, false), renderPatternRgba(pts, false, true), Math.round(dt29 * 1000))
+      }
+      const matched29 = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(matched29.status).toBe('matched')
+      expect(matched29.verifiedMapping).toBeDefined()
+
+      for (let i = 0; i < 12; i++) {
+        const pts = 21.5 + i * dt29
+        await feed(pts, renderPatternRgba(pts, false, false), renderPatternRgba(pts, true, true), Math.round(dt29 * 1000))
+      }
+      const diverged29 = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(diverged29.status).toBe('diverged')
+    } finally {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
   })
 })

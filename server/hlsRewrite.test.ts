@@ -53,6 +53,24 @@ describe('registeredUrlFor', () => {
 })
 
 describe('rewritePlaylist', () => {
+  it('classifies each URI by its HLS tag and treats bare and unknown hints conservatively', () => {
+    const classified: [string, string | undefined][] = []
+    rewritePlaylist([
+      '#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=1', '# comment', 'variant',
+      '#EXTINF:2,', '#EXT-X-BYTERANGE:100@0', 'segment', 'bare',
+      '#EXT-X-MAP:URI="init"', '#EXT-X-PART:DURATION=0.5,URI="part"',
+      '#EXT-X-PRELOAD-HINT:TYPE=PART,URI="preload-part"', '#EXT-X-PRELOAD-HINT:URI="preload-map",TYPE=MAP',
+      '#EXT-X-PRELOAD-HINT:TYPE=RENDITION,URI="rendition"', '#EXT-X-PRELOAD-HINT:URI="quoted",NAME="a,TYPE=PART"',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key"', '#EXT-X-SESSION-KEY:METHOD=AES-128,URI="session-key"',
+      '#EXT-X-MEDIA:TYPE=AUDIO,URI="audio"', '#EXT-X-I-FRAME-STREAM-INF:URI="iframe"', '#EXT-X-RENDITION-REPORT:URI="report"',
+    ].join('\n'), { ...options, register: (url, kind) => { classified.push([new URL(url).pathname.split('/').at(-1)!, kind]); return url } })
+    expect(classified).toEqual([
+      ['variant', 'playlist'], ['segment', 'segment'], ['bare', 'other'], ['init', 'segment'], ['part', 'segment'],
+      ['preload-part', 'segment'], ['preload-map', 'segment'], ['rendition', 'other'], ['quoted', 'other'],
+      ['key', 'key'], ['session-key', 'key'], ['audio', 'playlist'], ['iframe', 'playlist'], ['report', 'playlist'],
+    ])
+  })
+
   it('rewrites media segment lines and leaves tags alone', () => {
     const input = [
       '#EXTM3U',

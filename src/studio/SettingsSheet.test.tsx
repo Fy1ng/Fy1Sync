@@ -10,7 +10,7 @@ import { apiClient } from '../app/apiClient'
 import { forgetAll, remember } from '../app/remembered'
 import { DEFAULT_SETTINGS, loadSettings } from '../app/settings'
 import { SettingsSheet } from './SettingsSheet'
-import { DEFAULT_MEDIA_NETWORK } from '../../server/mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, MASKED_PROXY_PREFIX } from '../../server/mediaNetworkOptions'
 import type { NetworkPreferenceState } from '../../electron/networkPreferences'
 import type { HardwareAccelerationState } from '../../electron/startupGuard'
 
@@ -530,6 +530,129 @@ describe('network settings draft', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
     await screen.findByText('网络设置已保存')
     expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { sourceRules: { upsert: [], remove: [rule.origin] } } })
+  })
+
+  it('edits, masks, toggles visibility, validates and clears YouTube/Twitch dedicated proxies without Step-2 switches', async () => {
+    const maskedYoutube = `${MASKED_PROXY_PREFIX}http://127.0.0.1:7891`
+    const initial: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: {
+        ...DEFAULT_MEDIA_NETWORK,
+        routing: 'platform',
+        youtubeProxyUrl: maskedYoutube,
+        twitchProxyUrl: 'socks5://127.0.0.1:7892',
+      },
+    }
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+    mount()
+    generalPage('网络')
+
+    const ytInput = await screen.findByLabelText('YouTube 专用代理地址') as HTMLInputElement
+    const twInput = screen.getByLabelText('Twitch 专用代理地址') as HTMLInputElement
+    // Untouched masked sentinel shows in text mode with saved-credential hint; untouched plain proxy shows in text mode.
+    expect(ytInput.type).toBe('text')
+    expect(ytInput.value).toBe(maskedYoutube)
+    expect(screen.getByText(/已保存带账号凭据的代理地址/)).toBeInTheDocument()
+    expect(twInput.type).toBe('text')
+    expect(twInput.value).toBe('socks5://127.0.0.1:7892')
+    // Step-2 low-traffic switches default to unchecked.
+    expect(screen.getByRole('switch', { name: /Twitch 视频分片尝试直连/ })).not.toBeChecked()
+    expect(screen.getByRole('switch', { name: /YouTube 省流编码优先/ })).not.toBeChecked()
+
+    // Unrelated change does NOT resend untouched masked youtubeProxyUrl.
+    save.mockResolvedValueOnce({ ok: true, value: { ...initial, media: { ...initial.media!, fallbackDirect: true } } })
+    fireEvent.click(screen.getByRole('switch', { name: '代理连接失败后允许直连' }))
+    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { fallbackDirect: true } } })
+
+    // Editing the masked sentinel switches to password input, hides saved hint, and blocks saving.
+    fireEvent.change(ytInput, { target: { value: `${MASKED_PROXY_PREFIX}http://alice:123` } })
+    expect(ytInput.type).toBe('password')
+    expect(screen.queryByText(/已保存带账号凭据的代理地址/)).toBeNull()
+    const revealYt = screen.getByRole('button', { name: '显示YouTube 专用代理地址' })
+    fireEvent.click(revealYt)
+    expect(ytInput.type).toBe('text')
+    expect(screen.getByRole('button', { name: '隐藏YouTube 专用代理地址' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('请重新输入完整的代理地址和凭据，或清空该地址')
+    expect(save).toHaveBeenCalledTimes(1)
+
+    // Typing a partial numeric password defaults to password input (after clearing resets reveal state).
+    fireEvent.change(ytInput, { target: { value: '' } })
+    fireEvent.change(ytInput, { target: { value: 'http://alice:123' } })
+    expect(ytInput.type).toBe('password')
+
+    // Invalid dedicated proxy stays blocked even after switching routing away from platform.
+    fireEvent.change(ytInput, { target: { value: 'socks4://127.0.0.1:1080' } })
+    fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'direct' } })
+    expect(screen.queryByLabelText('YouTube 专用代理地址')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('请检查 YouTube 专用代理地址，仅支持 HTTP、HTTPS 和 SOCKS5')
+    expect(save).toHaveBeenCalledTimes(1)
+
+    // Switching back to platform preserves the draft; single-sided credentials save cleanly, and clearing sends ''.
+    fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'platform' } })
+    const restoredYt = screen.getByLabelText('YouTube 专用代理地址') as HTMLInputElement
+    expect(restoredYt.value).toBe('socks4://127.0.0.1:1080')
+    fireEvent.change(restoredYt, { target: { value: 'http://user:@127.0.0.1:7891' } })
+    fireEvent.change(screen.getByLabelText('Twitch 专用代理地址'), { target: { value: '' } })
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...initial, media: { ...initial.media!, fallbackDirect: true, youtubeProxyUrl: maskedYoutube, twitchProxyUrl: undefined } },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenLastCalledWith({
+      patch: { media: { youtubeProxyUrl: 'http://user:@127.0.0.1:7891', twitchProxyUrl: '' } },
+    })
+  })
+
+  it('toggles, saves, and resets twitchDirectSegments and youtubePreferLowBitrate without resending masked proxies', async () => {
+    const maskedYoutube = `${MASKED_PROXY_PREFIX}http://127.0.0.1:7890`
+    const initial: NetworkPreferenceState = {
+      domesticRouting: 'direct',
+      systemProxy: { type: 'HTTP' },
+      media: { ...DEFAULT_MEDIA_NETWORK, youtubeProxyUrl: maskedYoutube },
+    }
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+      .mockResolvedValueOnce({
+        ok: true,
+        value: { ...initial, media: { ...initial.media!, twitchDirectSegments: true, youtubePreferLowBitrate: true } },
+      })
+      .mockResolvedValueOnce({ ok: true, value: initial })
+    mount()
+    generalPage('网络')
+    const directSwitch = await screen.findByRole('switch', { name: /^Twitch 视频分片尝试直连/ })
+    const lowBitrateSwitch = screen.getByRole('switch', { name: /^YouTube 省流编码优先/ })
+    const saveButton = screen.getByRole('button', { name: '保存取流网络设置' })
+    expect(directSwitch).not.toBeChecked()
+    expect(lowBitrateSwitch).not.toBeChecked()
+    expect(saveButton).toBeDisabled()
+
+    fireEvent.click(directSwitch)
+    fireEvent.click(directSwitch)
+    expect(saveButton).toBeDisabled()
+
+    fireEvent.click(directSwitch)
+    fireEvent.click(lowBitrateSwitch)
+    fireEvent.click(saveButton)
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenNthCalledWith(1, {
+      patch: { media: { twitchDirectSegments: true, youtubePreferLowBitrate: true } },
+    })
+    expect(saveButton).toBeDisabled()
+
+    fireEvent.click(directSwitch)
+    fireEvent.click(lowBitrateSwitch)
+    fireEvent.click(saveButton)
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenNthCalledWith(2, {
+      patch: { media: { twitchDirectSegments: false, youtubePreferLowBitrate: false } },
+    })
+    expect(saveButton).toBeDisabled()
   })
 })
 
@@ -1143,5 +1266,28 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     platform('YouTube')
     expect(await screen.findByText('（独立窗口登录）')).toBeInTheDocument()
     expect(screen.queryByText(/当前登录态来自浏览器导入/)).toBeNull()
+  })
+
+  it('exposes auto-switch commentary and return-to-official toggles under 对齐 settings', async () => {
+    const { session } = mount()
+    generalPage('对齐')
+    const master = screen.getByRole('switch', { name: /画面不一致时自动切解说/ })
+    const back = screen.getByRole('switch', { name: /画面恢复后自动切回主画面/ })
+    expect(master).not.toBeChecked()
+    expect(back).toBeDisabled()
+    expect(back).toBeChecked()
+
+    await act(async () => { fireEvent.click(master) })
+    expect(session.settings.autoSwitchCommentary).toBe(true)
+    expect(master).toBeChecked()
+    expect(back).toBeEnabled()
+
+    await act(async () => { fireEvent.click(back) })
+    expect(session.settings.autoSwitchBackToOfficial).toBe(false)
+    expect(back).not.toBeChecked()
+
+    await act(async () => { fireEvent.click(master) })
+    expect(session.settings.autoSwitchCommentary).toBe(false)
+    expect(back).toBeDisabled()
   })
 })

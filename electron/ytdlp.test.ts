@@ -10,6 +10,7 @@ import { locateYouTubePotProvider } from './toolLocator'
 import adaptiveFixture from '../server/platforms/fixtures/youtube-adaptive-live.json'
 import { prepareScriptOnlyPotPlugin } from './potPlugin'
 import { youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
+import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 
 vi.mock('./toolLocator', async (actual) => ({ ...await actual<object>(), locateTool: vi.fn(async () => '/tools/yt-dlp.exe'), locateYouTubePotProvider: vi.fn(async () => undefined) }))
 vi.mock('./potPlugin', () => ({ prepareScriptOnlyPotPlugin: vi.fn() }))
@@ -1165,5 +1166,54 @@ describe('optional yt-dlp PO token script integration', () => {
     await rejected
     expect(stdout2.destroy).toHaveBeenCalled()
     expect(stderr2.destroy).toHaveBeenCalled()
+  })
+
+  it('preserves <=1080p adaptive and separated AV1/VP9 HLS candidates when youtubePreferLowBitrate is enabled', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const hls1080 = {
+      id: 'abcdefghijk',
+      is_live: true,
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, tbr: 6000, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.example.invalid/youtube/301.m3u8' },
+      ],
+    }
+    const webLowBitrate = {
+      id: 'abcdefghijk',
+      is_live: true,
+      live_status: 'is_live',
+      formats: [
+        { format_id: '140', protocol: 'https', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+        { format_id: '399', protocol: 'https', ext: 'mp4', height: 1080, fps: 60, tbr: 2400, vcodec: 'av01.0.08M.08', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=399' },
+        { format_id: '234', protocol: 'm3u8_native', ext: 'mp4', vcodec: 'none', acodec: null, source_preference: 1, url: 'https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8' },
+        { format_id: '616', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, tbr: 3600, vcodec: 'vp09.00.41.08', acodec: 'none', url: 'https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/616/index.m3u8' },
+      ],
+    }
+
+    // Default (youtubePreferLowBitrate: false) keeps S2 behavior: omits <=1080p adaptive pairs when HLS covers 1080p.
+    const hDefault = forked()
+    const pDefault = hDefault.runner.resolve(url, true, {
+      route: async () => ({ kind: 'direct' }),
+      media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: false },
+    })
+    await vi.waitFor(() => expect(hDefault.children).toHaveLength(1))
+    hDefault.finish('hls', 0, hls1080)
+    await vi.waitFor(() => expect(hDefault.children).toHaveLength(2))
+    hDefault.finish('adaptive', 0, webLowBitrate)
+    const defaultMerged = await pDefault as { formats: Array<{ format_id: string }> }
+    expect(defaultMerged.formats.map(f => f.format_id)).not.toContain('399')
+
+    // Explicit youtubePreferLowBitrate: true preserves 1080p AV1 adaptive and separated VP9 HLS formats.
+    const hLow = forked()
+    const pLow = hLow.runner.resolve(url, true, {
+      route: async () => ({ kind: 'direct' }),
+      media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: true },
+    })
+    await vi.waitFor(() => expect(hLow.children).toHaveLength(1))
+    hLow.finish('hls', 0, hls1080)
+    await vi.waitFor(() => expect(hLow.children).toHaveLength(2))
+    hLow.finish('adaptive', 0, webLowBitrate)
+    const lowMerged = await pLow as { formats: Array<{ format_id: string }> }
+    expect(lowMerged.formats.map(f => f.format_id)).toEqual(expect.arrayContaining(['301', '399', '140', '616', '234']))
   })
 })

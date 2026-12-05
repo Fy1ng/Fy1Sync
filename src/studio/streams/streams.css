@@ -100,6 +100,12 @@
   background: var(--panel);
   color: var(--drift);
   z-index: 3;
+  user-select: text;
+}
+
+.studio .xs-notice[role='alert'] {
+  pointer-events: auto;
+  user-select: text;
 }
 
 .studio .xs-notice:has(.error-details) {

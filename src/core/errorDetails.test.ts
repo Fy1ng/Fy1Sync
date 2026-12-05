@@ -114,4 +114,21 @@ describe('local error details', () => {
   ])('treats manual cookie validation error %s as self-explanatory', (code) => {
     expect(isBasicSelfExplanatoryError({ ok: false, code, message: '手动导入提示' })).toBe(true)
   })
+
+  it('redacts RTMP/RTMPS credentials, stream keys, query tails, and truncated RTMP strings in error details', () => {
+    const detail = errorDetails({
+      message: [
+        'connect rtmps://alice:secret@edge.example.com:8443/live/STREAM_KEY_123?auth=TOK failed',
+        'bad rtmp://user:truncated-secret-without-slash',
+        'port80 rtmp://edge.example.com:80/live/ANOTHER_SECRET',
+      ].join('\n'),
+    })
+    const serialized = JSON.stringify(detail)
+    for (const secret of ['alice', 'secret', 'STREAM_KEY_123', 'TOK', 'truncated-secret-without-slash', 'ANOTHER_SECRET']) {
+      expect(serialized).not.toContain(secret)
+    }
+    expect(serialized).toContain('rtmps://edge.example.com:8443/ [redacted]')
+    expect(serialized).toContain('[invalid RTMP URL omitted]')
+    expect(serialized).toContain('rtmp://edge.example.com:80/ [redacted]')
+  })
 })

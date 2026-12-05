@@ -74,6 +74,12 @@ const PLAYER_ONLY_METHODS = new Set<string>([
   'peerSyncStatus',
 ])
 
+/** Window controls for the Player-owned secondary popout are never delegated to start or restricted windows. */
+const STRICT_PLAYER_ONLY_METHODS = new Set<string>([
+  'getSecondaryPopoutWindowState',
+  'controlSecondaryPopoutWindow',
+])
+
 /** Install one set of handlers and explicitly register each additional native window. */
 export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'>, contents: WebContents | null,
   service: DesktopService, options: IpcHandlerOptions = {}) {
@@ -93,6 +99,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
   const safeRelease = (release: (() => void) | undefined) => { try { release?.() } catch { /* Continue releasing other owners. */ } }
   const allowMethod = (owner: WindowEntry, method: unknown, args: unknown): boolean => {
     if (!registered(owner) || typeof method !== 'string') return false
+    if (STRICT_PLAYER_ONLY_METHODS.has(method)) return isPlayer(owner)
     if (isPlayer(owner)) return true
     if (owner.role === 'start') return !PLAYER_ONLY_METHODS.has(method)
     try { return options.allowMethod?.(owner.contents.id, method, args) === true } catch { return false }
@@ -105,7 +112,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
   }
   const allowEvent = (owner: WindowEntry, event: FeatureEvent): boolean => {
     if (!registered(owner)) return false
-    if (event.topic === 'workspace-command') return isPlayer(owner)
+    if (event.topic === 'workspace-command' || event.topic === 'secondary-popout-window-state') return isPlayer(owner)
     if (isPrimary(owner)) return true
     try { return options.allowEvent?.(owner.contents.id, event) === true } catch { return false }
   }

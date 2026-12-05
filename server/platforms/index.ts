@@ -4,13 +4,14 @@ import { resolveBilibili, parseBilibiliRoom } from './bilibili'
 import { resolveDouyu, parseDouyuRoom } from './douyu'
 import { resolveDouyin } from './douyin'
 import { parseDouyinInput } from '../../src/core/douyinInput'
+import { isRtmpScheme, isRtmpUrl, parseRtmpUrl } from '../../src/core/rtmpUrl'
 import { resolveHuya, parseHuyaRoom } from './huya'
 import { resolveTwitch, parseTwitchChannel } from './twitch'
 import { resolveYouTube, parseYouTubeUrl } from './youtube'
 import { failure, type PlatformKind, type ResolveResult, type ResolverDeps } from './types'
 import { mediaUrlCredentials } from '../mediaCredentials'
 
-export type { PlatformKind, QualityOption, ResolveResult, ResolvedStream, ResolverDeps } from './types'
+export type { PlatformKind, QualityOption, ResolveResult, ResolvedStream, ResolverDeps, VideoCodec, YouTubeLowBitrateCodec } from './types'
 export { parseBilibiliRoom, parseDouyuRoom, parseHuyaRoom, parseTwitchChannel, parseYouTubeUrl }
 
 const MEDIA_EXTENSIONS = ['.m3u8', '.m3u', '.mp4', '.m4v', '.m4s', '.flv', '.xs', '.webm', '.mov', '.mkv', '.ts', '.m2ts', '.aac']
@@ -21,6 +22,7 @@ export function detectPlatform(input: string, explicit?: PlatformKind): Platform
   const trimmed = input.trim()
   if (trimmed.length === 0) return null
 
+  if (isRtmpScheme(trimmed)) return 'direct'
   if (looksLikeDirectMedia(trimmed)) return 'direct'
   if (!/^\d+$/.test(trimmed) && parseDouyinInput(trimmed)) return 'douyin'
 
@@ -39,6 +41,7 @@ export function detectPlatform(input: string, explicit?: PlatformKind): Platform
 }
 
 export function looksLikeDirectMedia(input: string): boolean {
+  if (isRtmpUrl(input)) return true
   const trimmed = input.trim()
   if (!/^https?:\/\//i.test(trimmed)) return false
   let path: string
@@ -88,6 +91,26 @@ export async function resolveStream(
  */
 function resolveDirect(input: string, deps?: Partial<Pick<ResolverDeps, 'directHeaders' | 'directLabel'>>): ResolveResult {
   const raw = input.trim()
+  if (isRtmpScheme(raw)) {
+    const parsed = parseRtmpUrl(input)
+    if (!parsed.ok) return failure('unsupported-url', parsed.message)
+    if (deps?.directHeaders !== undefined) {
+      return failure('unsupported-url', 'RTMP 直播流不支持自定义 HTTP 请求头')
+    }
+    const label = deps?.directLabel?.trim() || parsed.url.hostname
+    return {
+      ok: true,
+      stream: {
+        platform: 'direct',
+        url: parsed.url.href,
+        kind: 'progressive',
+        label,
+        channel: parsed.url.hostname,
+        requiresProxy: false,
+        notes: [],
+      },
+    }
+  }
   const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : (!raw.startsWith('/') && raw.includes('/') ? `https://${raw}` : raw)
   let url: URL
   let headers: Record<string, string>
@@ -97,7 +120,7 @@ function resolveDirect(input: string, deps?: Partial<Pick<ResolverDeps, 'directH
     return failure('unsupported-url', '不是合法的媒体地址')
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    return failure('unsupported-url', `仅支持 http/https 地址，收到 ${url.protocol}`)
+    return failure('unsupported-url', `仅支持 http/https/rtmp/rtmps 地址，收到 ${url.protocol}`)
   }
   const path = url.pathname.toLowerCase()
   const isHls = path.endsWith('.m3u8') || path.endsWith('.m3u')

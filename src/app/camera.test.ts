@@ -92,6 +92,43 @@ describe('camera configuration', () => {
 })
 
 
+it('never persists RTMP keys in camera storage, scrubs legacy RTMP entries, and isolates ephemeral RTMP mounts in memory', () => {
+  expect(cameraRoomKey({ platform: 'direct', input: 'rtmp://pull.example.com/live/SECRET_KEY', label: '推流' })).toBeNull()
+  expect(cameraRoomKey({ platform: 'direct', input: 'rtmps://pull.example.com/live/SECRET_KEY', danmakuRoom: 'douyu:6979222' }))
+    .toBe('direct:douyu:6979222')
+  expect(cameraLegacyKeys({ platform: 'direct', input: 'rtmp://pull.example.com/live/SECRET_KEY' })).toEqual([])
+
+  // Pre-existing legacy RTMP key in localStorage is scrubbed on CameraStore load while valid entries stay intact.
+  const seeded = memory(JSON.stringify({
+    'douyu:1': { crop, window: DEFAULT_CAMERA_WINDOW, enabled: true, updatedAt: 1 },
+    'direct:rtmp://pull.example.com/live/OLD_SECRET': { crop, window: DEFAULT_CAMERA_WINDOW, enabled: true, updatedAt: 2 },
+  }))
+  const store = new CameraStore(seeded)
+  expect(store.get('douyu:1')?.crop).toEqual(crop)
+  expect(store.get('direct:rtmp://pull.example.com/live/OLD_SECRET')).toBeNull()
+  expect(seeded.getItem(CAMERA_STORAGE_KEY)).not.toContain('OLD_SECRET')
+  expect(seeded.getItem(CAMERA_STORAGE_KEY)).not.toContain('rtmp://')
+
+  // Direct set() with raw RTMP key is refused and never written to storage.
+  store.set('direct:rtmps://pull.example.com/live/NEW_SECRET', { crop, window: DEFAULT_CAMERA_WINDOW, enabled: true, updatedAt: 3 })
+  expect(seeded.getItem(CAMERA_STORAGE_KEY)).not.toContain('NEW_SECRET')
+
+  // Ephemeral RTMP session key lives strictly in memory, preserves tombstones, and stays bounded at 32 entries.
+  const ephemKey = 'direct:rtmp-session:1:4'
+  store.set(ephemKey, { crop, window: DEFAULT_CAMERA_WINDOW, enabled: true, updatedAt: 10 })
+  expect(store.getCompatible(ephemKey, ['douyu:1'])?.crop).toEqual(crop)
+  expect(seeded.getItem(CAMERA_STORAGE_KEY)).not.toContain('rtmp-session')
+  expect(store.remove(ephemKey)).toBe(true)
+  expect(store.getCompatible(ephemKey, ['douyu:1'])).toBeNull()
+
+  for (let i = 0; i < 40; i++) {
+    store.set(`direct:rtmp-session:1:${100 + i}`, { crop, window: DEFAULT_CAMERA_WINDOW, enabled: true, updatedAt: 100 + i })
+  }
+  expect(store.get('direct:rtmp-session:1:100')).toBeNull()
+  expect(store.get('direct:rtmp-session:1:139')?.crop).toEqual(crop)
+  expect(seeded.getItem(CAMERA_STORAGE_KEY)).not.toContain('rtmp-session')
+})
+
 it('remembers canonical deletion across alias/canonical inputs and store reload', () => {
   const storage = memory()
   const store = new CameraStore(storage)

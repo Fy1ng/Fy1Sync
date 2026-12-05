@@ -10,6 +10,8 @@ import { ErrorActionRow, ErrorText } from '../ui/ErrorDetails'
 import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { draftFromDirectOptions, EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft } from '../core/directStream'
+import { displayMediaInput } from '../core/mediaInput'
+import { isRtmpScheme } from '../core/rtmpUrl'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
 import type { SourceRole } from '../core/types'
 import { bufferStatusText } from '../ui/bufferStatus'
@@ -30,12 +32,19 @@ export interface PreviewToggleOptions {
   onReset?: () => void
 }
 
-export function SourceChip({ role, onSchedule, onShowPreview = null, previewToggle = null }: {
+export interface PopoutControlOptions {
+  active: boolean
+  onOpen: () => void
+  onDock: () => void
+}
+
+export function SourceChip({ role, onSchedule, onShowPreview = null, previewToggle = null, popoutControl = null }: {
   role: SourceRole
   /** Open 赛程; offered on the picture's panel. */
   onSchedule?: () => void
   onShowPreview?: (() => void) | null
   previewToggle?: PreviewToggleOptions | null
+  popoutControl?: PopoutControlOptions | null
 }): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
@@ -59,29 +68,38 @@ export function SourceChip({ role, onSchedule, onShowPreview = null, previewTogg
           <Icon name="pip" />
         </button>
       )}
+      {popoutControl?.active && (
+        <button type="button" className="icon-btn glass small is-active" aria-label="收回独立小画面" title="收回独立小画面" onClick={popoutControl.onDock}>
+          <Icon name="dockBack" />
+        </button>
+      )}
       <Popover {...panel.popover} className="source-pop" label={`${ROLE_LABEL[role]}片源`}>
-        <SourcePanel role={role} onDone={panel.close} onSchedule={onSchedule} previewToggle={previewToggle} />
+        <SourcePanel role={role} onDone={panel.close} onSchedule={onSchedule} previewToggle={previewToggle} popoutControl={popoutControl} />
       </Popover>
     </div>
   )
 }
 
-function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
+function SourcePanel({ role, onDone, onSchedule, previewToggle, popoutControl }: {
   role: SourceRole
   onSchedule?: () => void
   onDone: () => void
   previewToggle: PreviewToggleOptions | null
+  popoutControl: PopoutControlOptions | null
 }): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
   const state = snapshot.media[role]
   const load = loader.state[role]
-  const [input, setInput] = useState(state.descriptor?.input ?? '')
+  const activeIsRtmp = Boolean(state.descriptor?.input && isRtmpScheme(state.descriptor.input))
+  const rtmpPlaceholder = activeIsRtmp && state.descriptor ? displayMediaInput(state.descriptor.input) : null
+  // Never prefill raw RTMP URLs/stream keys into the visible input control.
+  const [input, setInput] = useState(() => activeIsRtmp ? '' : (state.descriptor?.input ?? ''))
   const initialDirect = state.descriptor?.platform === 'direct'
     ? draftFromDirectOptions({
         ...(state.descriptor.customLabel ? { label: state.descriptor.label } : {}),
-        ...(state.descriptor.directHeaders ? { headers: state.descriptor.directHeaders } : {}),
+        ...(!activeIsRtmp && state.descriptor.directHeaders ? { headers: state.descriptor.directHeaders } : {}),
       })
     : { ...EMPTY_DIRECT_DRAFT }
   const [directDraft, setDirectDraft] = useState<DirectStreamDraft>(initialDirect)
@@ -101,7 +119,7 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
       <form className="link-row" onSubmit={(event) => {
         event.preventDefault()
         if (load.busy) return
-        const parsedDirect = parseDirectDraft(directDraft)
+        const parsedDirect = parseDirectDraft(directDraft, input)
         if (!parsedDirect.ok) {
           setDirectProblem(parsedDirect.message)
           setDirectOpen(true)
@@ -116,7 +134,7 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
         ).then((ok) => { if (ok) onDone() })
       }}>
         <input value={input} onChange={(event) => { setInput(event.target.value); setDirectProblem(null) }} aria-label={`${ROLE_LABEL[role]}链接`}
-          placeholder={SOURCE_HINT} spellCheck={false} />
+          placeholder={rtmpPlaceholder ? `当前：${rtmpPlaceholder}（粘贴新地址以更换）` : SOURCE_HINT} spellCheck={false} />
         {load.busy
           ? <button key="cancel" type="button" className="btn-quiet" onClick={() => loader.cancelLoad(role)}>
             {state.descriptor ? '停止此片源' : '取消载入'}
@@ -136,11 +154,13 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
       {directProblem && <p className="form-error" role="alert">{directProblem}</p>}
       <SavedList role={role} onPick={(room) => {
         const platform = room.platform === 'douyu' || room.platform === 'bilibili' || room.platform === 'huya' || room.platform === 'douyin' ? room.platform : undefined
-        const directOptions = room.platform === 'direct'
-          ? { ...(room.label ? { label: room.label } : {}), ...(room.headers ? { headers: room.headers } : {}) }
-          : undefined
         const target = room.platform === 'youtube' ? savedRoomTarget(room) : room.input
-        setInput(target)
+        const targetIsRtmp = isRtmpScheme(target)
+        const directOptions = room.platform === 'direct'
+          ? { ...(room.label ? { label: room.label } : {}), ...(!targetIsRtmp && room.headers ? { headers: room.headers } : {}) }
+          : undefined
+        // Never echo saved RTMP stream keys into the visible text input.
+        setInput(targetIsRtmp ? '' : target)
         if (platform) setRoomPlatform(platform)
         if (directOptions) setDirectDraft(draftFromDirectOptions(directOptions))
         void loader.loadInput(role, target, platform, ...(hasDirectOptions(directOptions) ? [directOptions] : []))
@@ -204,6 +224,22 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
               </button>
             </div>
           )}
+        </div>
+      )}
+      {popoutControl && (
+        <div className="row-split">
+          <span className="muted">{popoutControl.active ? '小画面已在独立窗口中显示' : '独立副屏对照双路对齐'}</span>
+          <button
+            type="button"
+            className="btn-quiet small"
+            onClick={() => {
+              if (popoutControl.active) popoutControl.onDock()
+              else popoutControl.onOpen()
+              onDone()
+            }}
+          >
+            {popoutControl.active ? '收回主窗口' : '弹出到独立窗口'}
+          </button>
         </div>
       )}
       <div className="row-split panel-foot">

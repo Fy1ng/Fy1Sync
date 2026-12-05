@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BGUTIL_PLUGIN_SHA256, hardenPotScriptSource, POT_EXIT_GUARD_SOURCE, prepareScriptOnlyPotPlugin, readScriptOnlyPluginZip } from './potPlugin'
+import { BGUTIL_PLUGIN_SHA256, hardenPotScriptSource, POT_EXIT_GUARD_SOURCE, prepareScriptOnlyPotPlugin, protectProxyArguments, readScriptOnlyPluginZip } from './potPlugin'
 
 vi.mock('node:crypto', async original => {
   const crypto = await original<typeof import('node:crypto')>()
@@ -19,7 +19,19 @@ afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, {
 const BASE = 'yt_dlp_plugins/extractor/getpot_bgutil.py'
 const SCRIPT = 'yt_dlp_plugins/extractor/getpot_bgutil_script.py'
 const HTTP = 'yt_dlp_plugins/extractor/getpot_bgutil_http.py'
-const contents = [{ name: BASE, data: Buffer.from('# base source\n') }, { name: SCRIPT, data: Buffer.from('# one-shot script\n') }]
+const proxyScript = [
+  'import os, subprocess',
+  'class Provider:',
+  '    _GETPOT_TIMEOUT = 20',
+  '    def _jsrt_envs(self) -> dict:',
+  '        return os.environ.copy()',
+  '    def _run(self, request, command_args):',
+  '        if proxy := request.request_proxy:',
+  "            command_args.extend(['-p', proxy])",
+  '        return subprocess.Popen(command_args, env=self._jsrt_envs(), timeout=self._GETPOT_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)',
+  '',
+].join('\n')
+const contents = [{ name: BASE, data: Buffer.from('# base source\n') }, { name: SCRIPT, data: Buffer.from(proxyScript) }]
 
 function checksum(bytes: Buffer): number {
   let crc = 0xffffffff
@@ -131,6 +143,10 @@ describe('private script-only plugin preparation', () => {
     const files = (await readdir(prepared.pluginDir, { recursive: true })).filter(name => name.endsWith('.py')).map(name => name.replaceAll(path.sep, '/'))
     expect(files.sort()).toEqual([`script/${BASE}`, `script/${SCRIPT}`].sort())
     expect(await readFile(path.join(prepared.pluginDir, 'script', BASE))).toEqual(contents[0]!.data)
+    const preparedScript = await readFile(path.join(prepared.pluginDir, 'script', SCRIPT), 'utf8')
+    expect(preparedScript).toContain('process_env = self._jsrt_envs()')
+    expect(preparedScript).toContain('command_args, env=process_env, stdin=subprocess.DEVNULL, close_fds=True, timeout=self._GETPOT_TIMEOUT,')
+    expect(preparedScript).toContain('pot-exit-guard.cjs')
     expect(await readFile(path.join(root, HTTP), 'utf8')).toContain('HTTP')
     await prepared.dispose()
     await prepared.dispose()
@@ -192,6 +208,116 @@ describe('private script-only plugin preparation', () => {
     expect(patched).toContain('stdin=subprocess.DEVNULL, close_fds=True')
     expect(patched).toContain('--require=\\"C:/Temp/dir/pot-exit-guard.cjs\\"')
     expect(patched).not.toContain('f"{')
+
+    // Composed protectProxyArguments + hardenPotScriptSource applies all 3 patches including CRLF inputs.
+    const crlfComposed = hardenPotScriptSource(
+      protectProxyArguments(Buffer.from(proxyScript.replaceAll('\n', '\r\n'))),
+      'C:\\Temp\\dir\\pot-exit-guard.cjs',
+    ).toString('utf8')
+    expect(crlfComposed).toContain('process_env = self._jsrt_envs()')
+    expect(crlfComposed).toContain("for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):")
+    expect(crlfComposed).toContain('command_args, env=process_env, stdin=subprocess.DEVNULL, close_fds=True, timeout=self._GETPOT_TIMEOUT,')
+    expect(crlfComposed).toContain('--require=\\"C:/Temp/dir/pot-exit-guard.cjs\\"')
+
+    // Missing or duplicated proxy/spawn fragments fail closed.
+    expect(() => protectProxyArguments(Buffer.from('# missing fragments\n'))).toThrow('Invalid PO token script plugin')
+    expect(() => protectProxyArguments(Buffer.from(proxyScript + proxyScript))).toThrow('Invalid PO token script plugin')
+
+    // Upstream script that already sets stdin=subprocess.DEVNULL (even after nested calls like text=bool(1)) adds close_fds=True without duplicating stdin.
+    const upstreamLikeScript = [
+      'import os, subprocess',
+      'class Provider:',
+      '    _GETPOT_TIMEOUT = 20',
+      '    def _jsrt_envs(self) -> dict:',
+      '        return os.environ.copy()',
+      '    def _run(self, request, command_args):',
+      '        if proxy := request.request_proxy:',
+      "            command_args.extend(['-p', proxy])",
+      '        return subprocess.Popen(',
+      '            command_args, env=self._jsrt_envs(), timeout=self._GETPOT_TIMEOUT,',
+      '            text=bool(1), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)',
+      '',
+    ].join('\n')
+    const upstreamPatched = hardenPotScriptSource(
+      protectProxyArguments(Buffer.from(upstreamLikeScript)),
+      'C:\\Temp\\dir\\pot-exit-guard.cjs',
+    ).toString('utf8')
+    expect(upstreamPatched).toContain('command_args, env=process_env, close_fds=True, timeout=self._GETPOT_TIMEOUT,')
+    expect(upstreamPatched.match(/stdin=subprocess\.DEVNULL/g)).toHaveLength(1)
+    expect(upstreamPatched).toContain('pot-exit-guard.cjs')
+
+    // Drifted _jsrt_envs() (equivalent rewrite or conditional return), conditional/invalid stdin or close_fds, **kwargs unpacking,
+    // positional extra args, unsafe guard path, or missing spawn call must ALL fail closed.
+    const driftedEnvScript = proxyScript.replace('return os.environ.copy()', 'env = os.environ.copy()\n        return env')
+    expect(() => hardenPotScriptSource(protectProxyArguments(Buffer.from(driftedEnvScript)), 'C:\\Temp\\dir\\pot-exit-guard.cjs'))
+      .toThrow('Invalid PO token script plugin')
+    const conditionalReturnScript = proxyScript.replace('return os.environ.copy()', 'return os.environ.copy() if False else {}')
+    expect(() => hardenPotScriptSource(protectProxyArguments(Buffer.from(conditionalReturnScript)), 'C:\\Temp\\dir\\pot-exit-guard.cjs'))
+      .toThrow('Invalid PO token script plugin')
+    const badStdinScript = upstreamLikeScript.replace('stdin=subprocess.DEVNULL', 'stdin=subprocess.PIPE')
+    expect(() => hardenPotScriptSource(protectProxyArguments(Buffer.from(badStdinScript)), 'C:\\Temp\\dir\\pot-exit-guard.cjs'))
+      .toThrow('Invalid PO token script plugin')
+    const conditionalStdinScript = upstreamLikeScript.replace('stdin=subprocess.DEVNULL', 'stdin=subprocess.DEVNULL if False else subprocess.PIPE')
+    expect(() => hardenPotScriptSource(protectProxyArguments(Buffer.from(conditionalStdinScript)), 'C:\\Temp\\dir\\pot-exit-guard.cjs'))
+      .toThrow('Invalid PO token script plugin')
+    const badCloseFdsScript = upstreamLikeScript.replace('stdout=subprocess.PIPE)', 'close_fds=False, stdout=subprocess.PIPE)')
+    expect(() => hardenPotScriptSource(protectProxyArguments(Buffer.from(badCloseFdsScript)), 'C:\\Temp\\dir\\pot-exit-guard.cjs'))
+      .toThrow('Invalid PO token script plugin')
+    const conditionalCloseFdsScript = upstreamLikeScript.replace('stdout=subprocess.PIPE)', 'close_fds=True if False else False, stdout=subprocess.PIPE)')
+    expect(() => hardenPotScriptSource(protectProxyArguments(Buffer.from(conditionalCloseFdsScript)), 'C:\\Temp\\dir\\pot-exit-guard.cjs'))
+      .toThrow('Invalid PO token script plugin')
+    const kwargsUnpackScript = upstreamLikeScript.replace('stdout=subprocess.PIPE)', 'stdout=subprocess.PIPE, **extra)')
+    expect(() => hardenPotScriptSource(protectProxyArguments(Buffer.from(kwargsUnpackScript)), 'C:\\Temp\\dir\\pot-exit-guard.cjs'))
+      .toThrow('Invalid PO token script plugin')
+    const missingSpawnForHarden = [
+      'import os, subprocess',
+      'class Provider:',
+      '    def _jsrt_envs(self) -> dict:',
+      '        return os.environ.copy()',
+      '',
+    ].join('\n')
+    expect(() => hardenPotScriptSource(Buffer.from(missingSpawnForHarden), 'C:\\Temp\\dir\\pot-exit-guard.cjs'))
+      .toThrow('Invalid PO token script plugin')
+    expect(() => hardenPotScriptSource(Buffer.from(proxyScript), 'C:\\Temp\\bad"guard.cjs'))
+      .toThrow('Invalid PO token script plugin')
+
+    // End-to-end expanded directory with drifted _jsrt_envs() fails closed in prepareScriptOnlyPotPlugin.
+    const driftedRoot = await expanded()
+    await writeFile(path.join(driftedRoot, SCRIPT), driftedEnvScript)
+    await expect(prepareScriptOnlyPotPlugin(driftedRoot)).rejects.toThrow(/^PO token 脚本插件不可用$/)
+
+    // Real Python execution verification when Python 3 is available on the host.
+    const pyCheck = spawnSync('python', ['--version'], { windowsHide: true, encoding: 'utf8', timeout: 5_000 })
+    if (pyCheck.status === 0 && /Python 3\./.test(pyCheck.stdout + pyCheck.stderr)) {
+      const pyTest = [
+        crlfComposed,
+        'captured = []',
+        'subprocess.Popen = lambda args, **kw: captured.append((list(args), dict(kw["env"]), kw["stdin"], kw["close_fds"]))',
+        'class Req:',
+        '    def __init__(self, p): self.request_proxy = p',
+        'p = Provider()',
+        'p._run(Req("http://alice:secret@127.0.0.1:7890"), ["node", "generate_once.js"])',
+        'p._run(Req("http://127.0.0.1:7890"), ["node", "generate_once.js"])',
+        'assert "-p" not in captured[0][0] and "secret" not in " ".join(captured[0][0])',
+        'assert captured[0][1]["HTTPS_PROXY"] == "http://alice:secret@127.0.0.1:7890"',
+        'assert "pot-exit-guard.cjs" in captured[0][1]["NODE_OPTIONS"]',
+        'assert captured[0][2] == subprocess.DEVNULL and captured[0][3] is True',
+        'assert captured[1][0][-2:] == ["-p", "http://127.0.0.1:7890"]',
+        'assert captured[1][2] == subprocess.DEVNULL and captured[1][3] is True',
+      ].join('\n')
+      const pyOutcome = spawnSync('python', ['-c', pyTest], { windowsHide: true, encoding: 'utf8', timeout: 5_000 })
+      expect(pyOutcome.stderr).toBe('')
+      expect(pyOutcome.status).toBe(0)
+
+      // Also verify patched upstream-like script (already carrying stdin=subprocess.DEVNULL) compiles & executes cleanly without duplicate kwargs.
+      const pyUpstreamOutcome = spawnSync('python', ['-c', `compile(${JSON.stringify(upstreamPatched)}, 'getpot_bgutil_script.py', 'exec')`], {
+        windowsHide: true,
+        encoding: 'utf8',
+        timeout: 5_000,
+      })
+      expect(pyUpstreamOutcome.stderr).toBe('')
+      expect(pyUpstreamOutcome.status).toBe(0)
+    }
 
     // Real Node subprocess test: generate_once.js prints JSON while a keep-alive timer holds the loop open.
     const dir = await mkdtemp(path.join(os.tmpdir(), 'syncer-pot-guard-'))

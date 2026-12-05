@@ -3,6 +3,8 @@ import type { SourceRole } from '../core/types'
 export interface RateNudgeOptions {
   seekThresholdSeconds?: number
   deadbandSeconds?: number
+  /** Proportional gain mapping seconds of error to rate offset; defaults to 0.25. */
+  gain?: number
 }
 
 export type RateNudgeAction =
@@ -34,6 +36,29 @@ export function rateNudgeAction(
   // Keep controlling the original role after a small overshoot, rather than
   // accumulating needless rewind on both sources by changing roles each poll.
   const direction = role === 'official' ? 1 : -1
-  const adjustment = Math.max(-0.05, Math.min(0.05, errorSeconds * direction * 0.25))
+  const gain = Number.isFinite(options.gain) && options.gain! > 0 ? Math.min(1, options.gain!) : 0.25
+  const adjustment = Math.max(-0.05, Math.min(0.05, errorSeconds * direction * gain))
   return { kind: 'rate', role, rate: Math.max(0.95, Math.min(1.05, 1 - adjustment)) }
+}
+
+/**
+ * Conservative convergence-time estimate (seconds) to close `errorSeconds` down to
+ * `deadbandSeconds` given the actual arbitrated peak inter-stream rate differential.
+ */
+export function estimateRateNudgeSeconds(
+  errorSeconds: number,
+  peakDifferential: number,
+  options: Pick<RateNudgeOptions, 'deadbandSeconds' | 'gain'> = {},
+): number {
+  const magnitude = Math.abs(errorSeconds)
+  const deadband = Math.max(1e-3, options.deadbandSeconds ?? 0.1)
+  if (!Number.isFinite(magnitude)) return Infinity
+  if (magnitude <= deadband) return 0
+  if (!Number.isFinite(peakDifferential) || peakDifferential <= 1e-4) return Infinity
+  const gain = Number.isFinite(options.gain) && options.gain! > 0 ? Math.min(1, options.gain!) : 0.25
+  const effectiveGain = gain * Math.min(1, peakDifferential / 0.05)
+  const knee = Math.min(magnitude, 0.05 / gain)
+  const linearSeconds = Math.max(0, magnitude - knee) / peakDifferential
+  const taperSeconds = knee > deadband ? Math.log(knee / deadband) / effectiveGain : 0
+  return linearSeconds + taperSeconds
 }

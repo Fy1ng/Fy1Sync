@@ -1,7 +1,7 @@
 /** Typed renderer seam for the allow-listed Electron preload API. */
 
 import type { DesktopMethods, StreamSyncerBridge, WindowState } from '../../electron/contracts'
-import type { ResolveFailure, ResolvedStream } from '../../server/platforms/types'
+import type { ResolveFailure, ResolvedStream, YouTubeLowBitrateCodec } from '../../server/platforms/types'
 import type { DirectStreamOptions } from '../core/directStream'
 import type { SourceRole } from '../core/types'
 import type { BufferState } from '../../electron/bufferManager'
@@ -101,17 +101,26 @@ export class ApiClient {
     quality?: string,
     preferAdaptive?: boolean,
     direct?: DirectStreamOptions,
+    excludeVideoCodecs?: YouTubeLowBitrateCodec[],
   ): Promise<ApiResult<{ ok: true; stream: ResolvedStream } | { ok: false; failure: ResolveFailure }>> {
     return this.request('resolve', {
       input, platform, ...(role ? { role } : {}), ...(quality ? { quality } : {}),
       ...(preferAdaptive !== undefined ? { preferAdaptive } : {}),
       ...(direct ? { direct } : {}),
+      ...(excludeVideoCodecs?.length ? { excludeVideoCodecs } : {}),
     })
   }
 
   resolveDouyuRoom(input: string) { return this.request('resolveDouyuRoom', { input }) }
   switchQuality(role: SourceRole, quality: string) { return this.request('switchQuality', { role, quality }) }
-  stopBuffer(role: SourceRole) { return this.request('stopBuffer', { role }) }
+  stopBuffer(role: SourceRole, expected?: { expectedProducerId?: number; expectedBufferGeneration?: number; expectedUrl?: string }) {
+    return this.request('stopBuffer', {
+      role,
+      ...(expected?.expectedProducerId !== undefined ? { expectedProducerId: expected.expectedProducerId } : {}),
+      ...(expected?.expectedBufferGeneration !== undefined ? { expectedBufferGeneration: expected.expectedBufferGeneration } : {}),
+      ...(expected?.expectedUrl !== undefined ? { expectedUrl: expected.expectedUrl } : {}),
+    })
+  }
   reconnectDanmaku(room: string) { return this.request('reconnectDanmaku', { room }) }
   async login(platform: LoginPlatform) {
     const result = await this.request('login', { platform })

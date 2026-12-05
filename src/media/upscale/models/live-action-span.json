@@ -1,0 +1,245 @@
+{
+  "model": "2xLiveActionV1_SPAN_490000",
+  "format": "SPN1-HWIO-F32LE",
+  "version": 1,
+  "sourceUrl": "https://raw.githubusercontent.com/jcj83429/upscaling/main/2xLiveActionV1_SPAN/2xLiveActionV1_SPAN_490000.onnx",
+  "sourceSha256": "bfa72f3c6347076aed140d0836cee30c27ea434c047beeaf9466469483836ecc",
+  "sha256": "c6ab984a9116d0bbda3e5ed9a6743f9dc241a63ff15fd2ac233a696fae005305",
+  "bytes": 1642816,
+  "parameters": 410700,
+  "channels": 48,
+  "scale": 2,
+  "concat": [
+    0,
+    19,
+    3,
+    16
+  ],
+  "depthToSpace": "CRD",
+  "clip": [
+    0,
+    1
+  ],
+  "layers": [
+    {
+      "index": 0,
+      "inputChannels": 3,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 0,
+      "biasOffset": 1296,
+      "activation": "linear",
+      "residual": -1
+    },
+    {
+      "index": 1,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 1344,
+      "biasOffset": 22080,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 2,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 22128,
+      "biasOffset": 42864,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 3,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 42912,
+      "biasOffset": 63648,
+      "activation": "attention",
+      "residual": 0
+    },
+    {
+      "index": 4,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 63696,
+      "biasOffset": 84432,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 5,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 84480,
+      "biasOffset": 105216,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 6,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 105264,
+      "biasOffset": 126000,
+      "activation": "attention",
+      "residual": 3
+    },
+    {
+      "index": 7,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 126048,
+      "biasOffset": 146784,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 8,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 146832,
+      "biasOffset": 167568,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 9,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 167616,
+      "biasOffset": 188352,
+      "activation": "attention",
+      "residual": 6
+    },
+    {
+      "index": 10,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 188400,
+      "biasOffset": 209136,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 11,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 209184,
+      "biasOffset": 229920,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 12,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 229968,
+      "biasOffset": 250704,
+      "activation": "attention",
+      "residual": 9
+    },
+    {
+      "index": 13,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 250752,
+      "biasOffset": 271488,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 14,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 271536,
+      "biasOffset": 292272,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 15,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 292320,
+      "biasOffset": 313056,
+      "activation": "attention",
+      "residual": 12
+    },
+    {
+      "index": 16,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 313104,
+      "biasOffset": 333840,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 17,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 333888,
+      "biasOffset": 354624,
+      "activation": "silu",
+      "residual": -1
+    },
+    {
+      "index": 18,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 354672,
+      "biasOffset": 375408,
+      "activation": "attention",
+      "residual": 15
+    },
+    {
+      "index": 19,
+      "inputChannels": 48,
+      "outputChannels": 48,
+      "kernel": 3,
+      "weightsOffset": 375456,
+      "biasOffset": 396192,
+      "activation": "linear",
+      "residual": -1
+    },
+    {
+      "index": 20,
+      "inputChannels": 192,
+      "outputChannels": 48,
+      "kernel": 1,
+      "weightsOffset": 396240,
+      "biasOffset": 405456,
+      "activation": "linear",
+      "residual": -1
+    },
+    {
+      "index": 21,
+      "inputChannels": 48,
+      "outputChannels": 12,
+      "kernel": 3,
+      "weightsOffset": 405504,
+      "biasOffset": 410688,
+      "activation": "linear",
+      "residual": -1
+    }
+  ]
+}

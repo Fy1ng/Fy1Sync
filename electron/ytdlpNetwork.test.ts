@@ -1,13 +1,15 @@
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import type { ChildProcess, SpawnOptions, spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { NetworkContext, NetworkRoute } from '../server/networkPolicy'
-import { locateYouTubePotProvider } from './toolLocator'
+import { locateYouTubePotProvider, type ToolContext } from './toolLocator'
 import { prepareScriptOnlyPotPlugin, readScriptOnlyPluginZip } from './potPlugin'
-import { YtDlpRunner } from './ytdlp'
+import { verifyPrivateFilePermissions } from './privateStorage'
+import { cleanupStaleYtDlpConfigs, YtDlpRunner } from './ytdlp'
 import youtubeFixture from '../server/platforms/fixtures/youtube-live.json'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 
@@ -16,11 +18,15 @@ vi.mock('./toolLocator', async actual => ({ ...await actual<object>(), locateToo
 vi.mock('./potPlugin', async actual => ({ ...await actual<object>(), prepareScriptOnlyPotPlugin: vi.fn() }))
 
 const runners: YtDlpRunner[] = []
+const tempDirs: string[] = []
 beforeEach(() => {
   vi.mocked(locateYouTubePotProvider).mockReset().mockResolvedValue(undefined)
   vi.mocked(prepareScriptOnlyPotPlugin).mockReset().mockResolvedValue({ pluginDir: '/fixture/script-only', dispose: async () => {} })
 })
-afterEach(async () => { await Promise.all(runners.splice(0).map(runner => runner.dispose())) })
+afterEach(async () => {
+  await Promise.all(runners.splice(0).map(runner => runner.dispose()))
+  await Promise.all(tempDirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })))
+})
 
 const inherited: NodeJS.ProcessEnv = {
   PATH: 'fixture-path', NODE_OPTIONS: '--trace-warnings',
@@ -30,7 +36,7 @@ const inherited: NodeJS.ProcessEnv = {
   all_proxy: 'socks5://inherited.invalid:1005', ALL_PROXY: 'socks5://inherited.invalid:1006',
   no_proxy: '*', NO_PROXY: '*', Http_Proxy: 'http://inherited.invalid:1007',
 }
-function harness(cookiePath?: string) {
+function harness(cookiePath?: string, overrides: { toolContext?: ToolContext; privateStorage?: ConstructorParameters<typeof YtDlpRunner>[0]['privateStorage'] } = {}) {
   const launches: { file: string; args: string[]; options: SpawnOptions; child: ChildProcess }[] = []
   const launch = ((file: string, args: string[], options: SpawnOptions) => {
     const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
@@ -40,7 +46,7 @@ function harness(cookiePath?: string) {
   const env = { ...inherited }
   const runner = new YtDlpRunner({ electronPath: '/fixture/electron.exe', networkRuntimePath: path.resolve('.runtime-cache/codex-network-impl-20261030-implementation/network-runtime.cjs'),
     env, spawn: launch, killTree: async child => { child.emit('close', 1) },
-    cookies: { withTemporaryCookies: async (_platform, callback) => callback(cookiePath) }, timeoutMs: 2000 })
+    cookies: { withTemporaryCookies: async (_platform, callback) => callback(cookiePath) }, timeoutMs: 2000, ...overrides })
   runners.push(runner)
   const finish = () => {
     for (const { child } of launches) {
@@ -129,17 +135,31 @@ describe('explicit yt-dlp and provider route ownership', () => {
     releaseRoute()
   })
   it.each([
-    ['DIRECT', { kind: 'direct' }, ''],
-    ['HTTP', { kind: 'http', proxyUrl: 'http://fixture-user:fixture-password@127.0.0.1:3128' }, 'http://fixture-user:fixture-password@127.0.0.1:3128'],
-    ['SOCKS5', { kind: 'socks5', proxyUrl: 'socks5://fixture-user:fixture-password@127.0.0.1:1080' }, 'socks5h://fixture-user:fixture-password@127.0.0.1:1080'],
-  ] as const)('passes %s explicitly and removes inherited proxy variables', async (_label, selected, expected) => {
-    const h = harness()
+    ['DIRECT', { kind: 'direct' }, '', false],
+    ['HTTP-plain', { kind: 'http', proxyUrl: 'http://127.0.0.1:3128' }, 'http://127.0.0.1:3128', false],
+    ['SOCKS5-plain', { kind: 'socks5', proxyUrl: 'socks5://127.0.0.1:1080' }, 'socks5h://127.0.0.1:1080', false],
+    ['HTTP-credentialed', { kind: 'http', proxyUrl: 'http://fixture-user:fixture-password@127.0.0.1:3128' }, 'http://fixture-user:fixture-password@127.0.0.1:3128', true],
+    ['SOCKS5-credentialed', { kind: 'socks5', proxyUrl: 'socks5://fixture-user:fixture-password@127.0.0.1:1080' }, 'socks5h://fixture-user:fixture-password@127.0.0.1:1080', true],
+  ] as const)('passes %s explicitly (keeping credentials off argv) and removes inherited proxy variables', async (_label, selected, expected, credentialed) => {
+    const configDir = await mkdtemp(path.join(os.tmpdir(), 'ytdlp-conf-'))
+    tempDirs.push(configDir)
+    const h = harness(undefined, { toolContext: { ytdlpConfigDir: configDir } })
     const route = vi.fn(async (): Promise<NetworkRoute> => selected)
     const pending = h.runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false, { route })
-    await vi.waitFor(() => expect(h.launches).toHaveLength(1))
+    await vi.waitFor(() => expect(h.launches).toHaveLength(1), { timeout: 10_000 })
     const { args, options } = h.launches[0]!
-    expect(args.slice(0, 2)).toEqual(['--proxy', expected])
-    expect(args.filter(value => value === '--proxy')).toHaveLength(1)
+    let configFile: string | undefined
+    if (credentialed) {
+      expect(args[0]).toBe('--config-locations')
+      configFile = args[1]!
+      expect(path.dirname(configFile)).toBe(configDir)
+      expect(args.join(' ')).not.toMatch(/fixture-user|fixture-password|--proxy/)
+      expect(await readFile(configFile, 'utf8')).toBe(`--proxy '${expected}'\n`)
+      await expect(verifyPrivateFilePermissions(configFile)).resolves.toBeUndefined()
+    } else {
+      expect(args.slice(0, 2)).toEqual(['--proxy', expected])
+      expect(args.filter(value => value === '--proxy')).toHaveLength(1)
+    }
     expect(route).toHaveBeenCalledExactlyOnceWith('https://www.youtube.com/watch?v=abcdefghijk')
     const env = options.env!
     expect(env.PATH).toBe('fixture-path')
@@ -154,7 +174,62 @@ describe('explicit yt-dlp and provider route ownership', () => {
     expect(JSON.stringify(env)).not.toContain('inherited.invalid')
     expect(h.env).toEqual(inherited)
     h.finish(); await pending
-  })
+    if (configFile) expect(existsSync(configFile)).toBe(false)
+  }, 20_000)
+
+  it('fails closed when ytdlpConfigDir is null or private storage refuses, normalizes C1 proxy chars, and cleans up fallback dirs', async () => {
+    // Explicit null configDir must fail closed without spawning or falling back to os.tmpdir().
+    const nullHarness = harness(undefined, { toolContext: { ytdlpConfigDir: null } })
+    await expect(nullHarness.runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false, {
+      route: async () => ({ kind: 'http', proxyUrl: 'http://alice:secret@127.0.0.1:7890' }),
+    })).rejects.toMatchObject({ code: 'spawn-failed' })
+    expect(nullHarness.launches).toHaveLength(0)
+
+    // ACL/storage failure must also fail closed without spawning.
+    const aclFail = harness(undefined, {
+      toolContext: { ytdlpConfigDir: path.join(os.tmpdir(), 'unused-dir') },
+      privateStorage: { ensureDirectory: async () => { throw new Error('acl denied') } },
+    })
+    await expect(aclFail.runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false, {
+      route: async () => ({ kind: 'http', proxyUrl: 'http://alice:secret@127.0.0.1:7890' }),
+    })).rejects.toMatchObject({ code: 'spawn-failed' })
+    expect(aclFail.launches).toHaveLength(0)
+
+    // Omitted ytdlpConfigDir creates a private fallback temp dir, normalizes \u0085 to %C2%85, keeps TLS strict on credentialed HTTPS proxy, and removes the dir on dispose().
+    const fallbackHarness = harness(undefined)
+    const pending = fallbackHarness.runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false, {
+      route: async () => ({ kind: 'http', proxyUrl: 'https://alice:p\u0085s@127.0.0.1:8443' }),
+      media: {
+        ...DEFAULT_MEDIA_NETWORK,
+        verifyTls: false,
+        verifyProxyTls: false,
+        sourceRules: [{ origin: 'https://www.youtube.com', headers: {}, verifyTls: false, verifyProxyTls: false }],
+      },
+    })
+    await vi.waitFor(() => expect(fallbackHarness.launches).toHaveLength(1), { timeout: 10_000 })
+    const launchArgs = fallbackHarness.launches[0]!.args
+    expect(launchArgs).not.toContain('--no-check-certificates')
+    expect(launchArgs[0]).toBe('--config-locations')
+    const tempConf = launchArgs[1]!
+    const tempDir = path.dirname(tempConf)
+    expect(await readFile(tempConf, 'utf8')).toBe("--proxy 'https://alice:p%C2%85s@127.0.0.1:8443/'\n")
+    fallbackHarness.finish()
+    await pending
+    expect(existsSync(tempConf)).toBe(false)
+    await fallbackHarness.runner.dispose()
+    expect(existsSync(tempDir)).toBe(false)
+
+    // cleanupStaleYtDlpConfigs deletes only fy1sync-ytdlp-*.conf regular files.
+    const staleDir = await mkdtemp(path.join(os.tmpdir(), 'ytdlp-stale-'))
+    tempDirs.push(staleDir)
+    await writeFile(path.join(staleDir, 'fy1sync-ytdlp-old.conf'), '--proxy http://127.0.0.1:7890\n')
+    await writeFile(path.join(staleDir, 'keep.txt'), 'keep')
+    const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'ytdlp-outside-'))
+    tempDirs.push(outsideDir)
+    await symlink(outsideDir, path.join(staleDir, 'fy1sync-ytdlp-link.conf'), process.platform === 'win32' ? 'junction' : 'dir')
+    await cleanupStaleYtDlpConfigs(staleDir)
+    expect((await readdir(staleDir)).sort()).toEqual(['fy1sync-ytdlp-link.conf', 'keep.txt'])
+  }, 20_000)
 
   it.each([
     { kind: 'direct' as const },

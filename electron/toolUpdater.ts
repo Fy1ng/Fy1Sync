@@ -144,12 +144,13 @@ function validateProxyUrl(raw?: string): { ok: true; protocol: 'http' | 'https' 
 }
 
 function sanitizeRouteCandidate(route: NetworkRoute): NetworkRoute {
-  if (route.kind !== 'http' && route.kind !== 'socks5') return route
+  if (route.kind === 'direct') return { kind: 'direct' }
+  if (route.kind === 'unsupported') return { kind: 'unsupported', ...(route.reason ? { reason: route.reason } : {}) }
   const check = validateProxyUrl(route.proxyUrl)
   if (!check.ok) return { kind: 'unsupported', reason: 'proxy-type-unsupported' }
   if (route.kind === 'socks5' && check.protocol !== 'socks5') return { kind: 'unsupported', reason: 'proxy-type-unsupported' }
   if (route.kind === 'http' && check.protocol === 'socks5') return { kind: 'unsupported', reason: 'proxy-type-unsupported' }
-  return route
+  return { kind: route.kind, proxyUrl: route.proxyUrl }
 }
 
 function sanitizeNetworkRoute(route: NetworkRoute): NetworkRoute {
@@ -168,9 +169,12 @@ function proxyProtocolLabel(protocol: 'http' | 'https' | 'socks5'): string {
  */
 export function createStrictToolNetwork(network: NetworkContext): NetworkContext {
   const invalidCustomProxy = network.media?.routing === 'custom' && !validateProxyUrl(network.media.proxyUrl).ok
+  const invalidPlatformProxy = network.media?.routing === 'platform'
+    && Boolean(network.media.youtubeProxyUrl)
+    && !validateProxyUrl(network.media.youtubeProxyUrl).ok
   return {
     route: async (url) => {
-      if (invalidCustomProxy) {
+      if (invalidCustomProxy || invalidPlatformProxy) {
         return { kind: 'unsupported', reason: 'proxy-type-unsupported' }
       }
       try {
@@ -225,6 +229,26 @@ export async function describeToolUpdateEgress(network: NetworkContext): Promise
       fallbackDirect: prefFallbackDirect,
       label: `自定义 ${proxyProtocolLabel(protocol)} 代理${prefFallbackDirect ? '（代理不可达时可直连）' : ''}`,
       detail: '与海外取流共用自定义代理，始终校验官方域名与 TLS 证书。',
+    }
+  }
+  if (mode === 'platform' && network.media?.youtubeProxyUrl) {
+    const validated = validateProxyUrl(network.media.youtubeProxyUrl)
+    if (!validated.ok) {
+      return {
+        mode: 'platform',
+        protocol: 'unsupported',
+        fallbackDirect: false,
+        problem: 'proxy-type-unsupported',
+        label: 'YouTube 专用代理配置无效',
+        detail: '请在「设置 > 通用 > 网络」检查 YouTube 专用代理地址或账号编码后重试。',
+      }
+    }
+    return {
+      mode: 'platform',
+      protocol: validated.protocol,
+      fallbackDirect: prefFallbackDirect,
+      label: `YouTube 专用 ${proxyProtocolLabel(validated.protocol)} 代理${prefFallbackDirect ? '（代理不可达时可直连）' : ''}`,
+      detail: '与 YouTube 取流共用专用代理，始终校验官方域名与 TLS 证书。',
     }
   }
   try {

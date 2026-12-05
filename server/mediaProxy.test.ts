@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { resolveConfig } from './config'
+import { DEFAULT_MEDIA_NETWORK } from './mediaNetworkOptions'
 import { MediaRegistry, type MediaDeps } from './mediaProxy'
 import { StreamFailureError } from './networkFailure'
 import { directNetwork } from './networkPolicy'
@@ -449,7 +450,7 @@ describe('media fetch and HLS', () => {
       const previous = capabilities(await (await f.registry.handle(request(root))).text())
       expect(previous).toHaveLength(count)
       const scan = vi.spyOn(f.registry as unknown as { evictForCapacity: (size: number) => void }, 'evictForCapacity')
-      body = playlist(count, 'new', 'old-0.ts\n')
+      body = playlist(count, 'new', '#EXTINF:2,\nold-0.ts\n')
       const response = await f.registry.handle(request(root))
       expect(response.status).toBe(200)
       const next = capabilities(await response.text())
@@ -1310,6 +1311,269 @@ describe('media fetch and HLS', () => {
     } finally {
       releaseErrPrefetch()
       releaseErrBody()
+      await f.registry.dispose()
+    }
+  })
+
+  it('enforces unified 16/64 MiB budget across Mode B direct segments, preserves reservation through final chunk + long backpressure, and aborts on network owner signal', async () => {
+    const segSize = 16 * 1_048_576
+    const seg1 = new Uint8Array(segSize).fill(0x41)
+    const seg2 = new Uint8Array(segSize).fill(0x42)
+    const proxyRoute = { kind: 'http' as const, proxyUrl: 'http://proxy.invalid:3128/' }
+    const owner = new AbortController()
+    const directNetwork = {
+      media: { ...DEFAULT_MEDIA_NETWORK, requestTimeoutMs: 4_000, allowPrivate: false, verifyTls: true, verifyProxyTls: true },
+      signal: owner.signal,
+      route: async (_url: string, opts?: { resourceKind?: string }) => opts?.resourceKind === 'segment'
+        ? { kind: 'direct' as const, allowFallbackOnFailure: true, connectTimeoutMs: 2_000, alternatives: [proxyRoute] }
+        : proxyRoute,
+    }
+    const fetchImpl = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input)
+      if (url.endsWith('live.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nseg-1.ts\n#EXTINF:2,\nseg-2.ts\n#EXT-X-ENDLIST\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('seg-1.ts')) return new Response(seg1, { headers: { 'content-type': 'video/mp2t' } })
+      return new Response(seg2, { headers: { 'content-type': 'video/mp2t' } })
+    }) as unknown as typeof fetch
+    const f = fixture(PLAYLIST, {
+      config: { ...resolveConfig({}).proxy, requestTimeoutMs: 4_000 },
+      fetchImpl,
+      resolve: async () => ['8.8.8.8'],
+    })
+    const state = f.registry as unknown as {
+      prefetchedBytes: number
+      prefetchedInflightBytes: number
+      prefetchedDeliveryBytes: number
+      directFallbackBytes: number
+      resources: Map<string, { readers: number }>
+    }
+    try {
+      const rootCap = f.registry.register('https://video-weaver.ttvnw.net/live.m3u8', undefined, directNetwork)
+      const rewritten = await (await f.registry.handle(request(rootCap))).text()
+      const [cap1, cap2] = capabilities(rewritten)
+
+      // 1. Mode B direct-buffered 16 MiB segment holds full prefetchedDeliveryBytes through chunk 255 & 256, releasing only on EOF pull.
+      const r1 = await f.registry.handle(request(cap1!))
+      expect(r1.status).toBe(200)
+      expect(state.directFallbackBytes).toBe(0)
+      expect(state.prefetchedDeliveryBytes).toBe(segSize)
+      const reader1 = r1.body!.getReader()
+      let readBytes = 0
+      for (let i = 0; i < 255; i++) {
+        const chunk = await reader1.read()
+        expect(chunk.done).toBe(false)
+        readBytes += chunk.value!.byteLength
+      }
+      expect(state.prefetchedDeliveryBytes).toBe(segSize)
+      const lastChunk = await reader1.read()
+      expect(lastChunk.done).toBe(false)
+      readBytes += lastChunk.value!.byteLength
+      expect(readBytes).toBe(segSize)
+      expect(state.prefetchedDeliveryBytes).toBe(segSize)
+      const eof = await reader1.read()
+      expect(eof.done).toBe(true)
+      expect(state.prefetchedDeliveryBytes).toBe(0)
+      expect(state.directFallbackBytes).toBe(0)
+
+      // 2. Owner network.signal abort (while request.signal stays open) immediately releases Mode B delivery bytes & readers.
+      const r2 = await f.registry.handle(request(cap2!))
+      expect(r2.status).toBe(200)
+      expect(state.prefetchedDeliveryBytes).toBe(segSize)
+      const reader2 = r2.body!.getReader()
+      const first2 = await reader2.read()
+      expect(first2.done).toBe(false)
+      owner.abort(new Error('gateway-released'))
+      expect(state.prefetchedDeliveryBytes).toBe(0)
+      expect(state.directFallbackBytes).toBe(0)
+      const id2 = cap2!.slice(cap2!.lastIndexOf('/') + 1)
+      expect(state.resources.get(id2)?.readers ?? 0).toBe(0)
+      await expect(reader2.read()).rejects.toThrow()
+    } finally {
+      await f.registry.dispose()
+    }
+  })
+
+  it('clears Mode B upstream timeout after buffering so slow downstream backpressure completes cleanly', async () => {
+    const proxyRoute = { kind: 'http' as const, proxyUrl: 'http://proxy.invalid:3128/' }
+    // requestTimeoutMs=2_100 allows direct attempt (>=2000ms budget), then we advance fake timers past 2_100ms during downstream read.
+    vi.useFakeTimers()
+    const directNetwork = {
+      media: { ...DEFAULT_MEDIA_NETWORK, requestTimeoutMs: 2_100, allowPrivate: false, verifyTls: true, verifyProxyTls: true },
+      route: async (_url: string, opts?: { resourceKind?: string }) => opts?.resourceKind === 'segment'
+        ? { kind: 'direct' as const, allowFallbackOnFailure: true, connectTimeoutMs: 1_000, alternatives: [proxyRoute] }
+        : proxyRoute,
+    }
+    const payload = new Uint8Array(128 * 1024).fill(0x2a)
+    const f = fixture(PLAYLIST, {
+      config: { ...resolveConfig({}).proxy, requestTimeoutMs: 2_100 },
+      fetchImpl: (async (input: Parameters<typeof fetch>[0]) => {
+        if (String(input).endsWith('live.m3u8')) {
+          return new Response('#EXTM3U\n#EXTINF:2,\nslow.ts\n#EXT-X-ENDLIST\n', {
+            headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+          })
+        }
+        return new Response(payload, { headers: { 'content-type': 'video/mp2t' } })
+      }) as unknown as typeof fetch,
+      resolve: async () => ['8.8.8.8'],
+    })
+    try {
+      const rootCap = f.registry.register('https://video-weaver.ttvnw.net/live.m3u8', undefined, directNetwork)
+      const [segCap] = capabilities(await (await f.registry.handle(request(rootCap))).text())
+      const res = await f.registry.handle(request(segCap!))
+      expect(res.status).toBe(200)
+      const reader = res.body!.getReader()
+      const c1 = await reader.read()
+      expect(c1.value!.byteLength).toBe(64 * 1024)
+      // Advance far past the 2_100ms upstream request timeout while consumer pauses.
+      await vi.advanceTimersByTimeAsync(10_000)
+      const c2 = await reader.read()
+      expect(c2.value!.byteLength).toBe(64 * 1024)
+      expect((await reader.read()).done).toBe(true)
+    } finally {
+      vi.useRealTimers()
+      await f.registry.dispose()
+    }
+  })
+
+  it('preserves 206 Range playlist full refetch parity on Mode B directSegmentHold without leaking reservation bytes', async () => {
+    const proxyRoute = { kind: 'http' as const, proxyUrl: 'http://proxy.invalid:3128/' }
+    const directNetwork = {
+      media: { ...DEFAULT_MEDIA_NETWORK, requestTimeoutMs: 4_000, allowPrivate: false, verifyTls: true, verifyProxyTls: true },
+      route: async (_url: string, opts?: { resourceKind?: string }) => opts?.resourceKind === 'segment'
+        ? { kind: 'direct' as const, allowFallbackOnFailure: true, connectTimeoutMs: 2_000, alternatives: [proxyRoute] }
+        : proxyRoute,
+    }
+    const partialPlaylist = '#EXTM3U\n#EXTINF:2,\nseg-a.ts\n'
+    const fullPlaylist = '#EXTM3U\n#EXTINF:2,\nseg-a.ts\n#EXTINF:2,\nseg-b.ts\n#EXT-X-ENDLIST\n'
+    const rangesSeen: Array<string | null> = []
+    const fetchImpl = vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('outer.m3u8')) {
+        // Tagged as #EXTINF so resourceKind='segment', triggering directSegmentHold even though target returns a playlist.
+        return new Response('#EXTM3U\n#EXTINF:2,\nmislabeled-playlist\n#EXT-X-ENDLIST\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      const range = new Headers(init?.headers).get('range')
+      rangesSeen.push(range)
+      if (range) {
+        return new Response(partialPlaylist, {
+          status: 206,
+          headers: { 'content-range': `bytes 0-${partialPlaylist.length - 1}/${fullPlaylist.length}` },
+        })
+      }
+      return new Response(fullPlaylist, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } })
+    }) as unknown as typeof fetch
+    const f = fixture(PLAYLIST, {
+      config: { ...resolveConfig({}).proxy, requestTimeoutMs: 4_000 },
+      fetchImpl,
+      resolve: async () => ['8.8.8.8'],
+    })
+    const state = f.registry as unknown as { directFallbackBytes: number; prefetchedDeliveryBytes: number }
+    try {
+      const rootCap = f.registry.register('https://video-weaver.ttvnw.net/outer.m3u8', undefined, directNetwork)
+      const [childCap] = capabilities(await (await f.registry.handle(request(rootCap))).text())
+      const probeRange = `bytes=0-${partialPlaylist.length - 1}`
+      const res = await f.registry.handle(new Request(childCap!, { headers: { Range: probeRange } }))
+      expect(res.status).toBe(200)
+      const text = await res.text()
+      expect(capabilities(text)).toHaveLength(2)
+      expect(rangesSeen).toEqual([probeRange, null])
+      expect(state.directFallbackBytes).toBe(0)
+      expect(state.prefetchedDeliveryBytes).toBe(0)
+    } finally {
+      await f.registry.dispose()
+    }
+  })
+
+  it('transfers Mode A directSegmentHold atomically into prefetch cache, copies sliced subarrays to exact ArrayBuffers, and evicts idle cache under 64 MiB direct pressure', async () => {
+    const segSize = 16 * 1_048_576
+    const oversizedBacking = new ArrayBuffer(1024)
+    const smallView = new Uint8Array(oversizedBacking, 128, 32).fill(0x77)
+    const proxyRoute = { kind: 'http' as const, proxyUrl: 'http://proxy.invalid:3128/' }
+    const directNetwork = {
+      media: { ...DEFAULT_MEDIA_NETWORK, requestTimeoutMs: 4_000, allowPrivate: false, verifyTls: true, verifyProxyTls: true },
+      route: async (_url: string, opts?: { resourceKind?: string }) => opts?.resourceKind === 'segment'
+        ? { kind: 'direct' as const, allowFallbackOnFailure: true, connectTimeoutMs: 2_000, alternatives: [proxyRoute] }
+        : proxyRoute,
+    }
+    const fetchImpl = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input)
+      if (url.endsWith('subarray.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nsliced.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('sliced.ts')) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(smallView)
+            controller.close()
+          },
+        }))
+      }
+      if (url.endsWith('big.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nb1.ts\n#EXTINF:2,\nb2.ts\n#EXTINF:2,\nb3.ts\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      if (url.endsWith('big2.m3u8')) {
+        return new Response('#EXTM3U\n#EXTINF:2,\nb4.ts\n#EXTINF:2,\nb5.ts\n#EXT-X-ENDLIST\n', {
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      }
+      return new Response(new Uint8Array(segSize).fill(0x66))
+    }) as unknown as typeof fetch
+    const f = fixture(PLAYLIST, {
+      config: { ...resolveConfig({}).proxy, requestTimeoutMs: 4_000 },
+      fetchImpl,
+      resolve: async () => ['8.8.8.8'],
+      publicOrigin: 'http://127.0.0.1:4321',
+    })
+    const state = f.registry as unknown as {
+      prefetched: Map<string, { payload?: { bytes: Uint8Array } }>
+      prefetchedBytes: number
+      prefetchedInflightBytes: number
+      prefetchedDeliveryBytes: number
+      directFallbackBytes: number
+    }
+    try {
+      // 1. Sliced subarray single chunk in Mode A prefetch must be copied into an exact-length ArrayBuffer (32 bytes, not 1024).
+      const subRoot = f.registry.register('https://video-weaver.ttvnw.net/subarray.m3u8', undefined, directNetwork)
+      const subText = await (await f.registry.handle(request(subRoot.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const [slicedCap] = subText.split('\n').filter(line => line.startsWith('http://127.0.0.1:4321/media/'))
+      const slicedId = slicedCap!.slice(slicedCap!.lastIndexOf('/') + 1)
+      await vi.waitFor(() => expect(state.prefetched.get(slicedId)?.payload).toBeDefined())
+      const cachedBytes = state.prefetched.get(slicedId)!.payload!.bytes
+      expect(cachedBytes.byteLength).toBe(32)
+      expect(cachedBytes.buffer.byteLength).toBe(32)
+      expect(state.directFallbackBytes).toBe(0)
+      expect(state.prefetchedInflightBytes).toBe(0)
+
+      // 2. Unified 64 MiB budget: 3x16 MiB idle prefetched segments (48 MiB) + 2x16 MiB Mode B direct delivery (32 MiB)
+      //    evicts idle prefetched cache so total buffered memory NEVER exceeds 64 MiB.
+      const bigRoot = f.registry.register('https://video-weaver.ttvnw.net/big.m3u8', undefined, directNetwork)
+      await (await f.registry.handle(request(bigRoot.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      await vi.waitFor(() => expect(state.prefetchedBytes).toBe(3 * segSize + 32))
+
+      const big2Root = f.registry.register('https://video-weaver.ttvnw.net/big2.m3u8', undefined, directNetwork)
+      const big2Text = await (await f.registry.handle(request(big2Root.replace('http://127.0.0.1:4321', 'app://app')))).text()
+      const [b4Cap, b5Cap] = big2Text.split('\n').filter(line => line.startsWith('http://127.0.0.1:4321/media/'))
+      const r4 = await f.registry.handle(request(b4Cap!.replace('http://127.0.0.1:4321', 'app://app')))
+      const r5 = await f.registry.handle(request(b5Cap!.replace('http://127.0.0.1:4321', 'app://app')))
+      expect(r4.status).toBe(200)
+      expect(r5.status).toBe(200)
+      const total = state.prefetchedBytes + state.prefetchedInflightBytes + state.prefetchedDeliveryBytes + state.directFallbackBytes
+      expect(total).toBeLessThanOrEqual(64 * 1_048_576)
+      expect(state.prefetchedDeliveryBytes).toBe(2 * segSize)
+      expect(state.prefetchedBytes).toBeLessThanOrEqual(2 * segSize)
+      await r4.body!.cancel()
+      await r5.body!.cancel()
+      expect(state.prefetchedDeliveryBytes).toBe(0)
+    } finally {
       await f.registry.dispose()
     }
   })

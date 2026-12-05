@@ -482,9 +482,18 @@ export function createProxyDispatcher(
       },
     })
   } else {
+    let token: string | undefined
+    if (proxy.username || proxy.password) {
+      const user = decodeURIComponent(proxy.username)
+      const pass = decodeURIComponent(proxy.password)
+      token = `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`
+      proxy.username = ''
+      proxy.password = ''
+    }
     inner = new ProxyAgent({
       ...sharedPoolSettings,
       uri: proxy.href,
+      ...(token ? { token } : {}),
       requestTls: {
         rejectUnauthorized: tls.verifyTls !== false,
         timeout: connectTimeoutMs,

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { FeatureEvent } from './featureContracts'
-import { createEmptyWorkspaceSlots, type WorkspacePlayerCommand } from './workspaceContracts'
+import { createEmptyWorkspaceSlots, readWorkspacePlayerAction, readWorkspacePlayerReport, type WorkspacePlayerCommand } from './workspaceContracts'
 import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 
 function deferred<T = void>() {
@@ -521,5 +521,58 @@ describe('WindowWorkspace dual-window lifecycle', () => {
     expect(queued).toHaveLength(1)
     ws2.completePlayerCommand(queued[0]!.id, true)
     await expect(second).resolves.toEqual({ ok: true })
+  })
+
+  it('rejects RTMP control chars and explicit headers in workspace actions and redacts RTMP descriptors in workspace reports', () => {
+    expect(readWorkspacePlayerAction({
+      kind: 'load-input',
+      role: 'official',
+      input: 'rtmps://edge.example.com/live/SECRET_KEY',
+      direct: { label: 'RTMP 主舞台' },
+    })).toEqual({
+      kind: 'load-input',
+      role: 'official',
+      input: 'rtmps://edge.example.com/live/SECRET_KEY',
+      direct: { label: 'RTMP 主舞台' },
+    })
+    expect(readWorkspacePlayerAction({
+      kind: 'load-input',
+      role: 'official',
+      input: 'rtmp://edge.example.com/live/key\n',
+    })).toBeNull()
+    expect(readWorkspacePlayerAction({
+      kind: 'load-input',
+      role: 'official',
+      input: 'rtmp://edge.example.com/live/key',
+      direct: { headers: {} },
+    })).toBeNull()
+    expect(readWorkspacePlayerAction({
+      kind: 'load-input',
+      role: 'official',
+      input: 'rtmp://edge.example.com/live/key',
+      direct: { headers: { Referer: 'https://example.com/' } },
+    })).toBeNull()
+
+    const slots = createEmptyWorkspaceSlots()
+    slots.official = {
+      ...slots.official,
+      status: 'ready',
+      firstFrame: true,
+      descriptor: {
+        kind: 'hls',
+        url: 'rtmps://alice:pass@edge.example.com:8443/live/SECRET_URL_KEY',
+        input: 'rtmp://bob:pw@edge.example.com:80/live/SECRET_INPUT_KEY?token=1',
+        label: 'RTMP 主舞台',
+        loop: false,
+        viaProxy: false,
+        platform: 'direct',
+      },
+    }
+    const report = readWorkspacePlayerReport({ restoring: false, restoreProblem: null, slots })
+    expect(report?.slots.official.descriptor).toMatchObject({
+      url: 'rtmps://edge.example.com:8443/',
+      input: 'rtmp://edge.example.com:80/',
+    })
+    expect(JSON.stringify(report)).not.toMatch(/SECRET_URL_KEY|SECRET_INPUT_KEY|alice|bob|token=1/)
   })
 })

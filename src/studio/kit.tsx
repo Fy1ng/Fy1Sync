@@ -362,6 +362,8 @@ const PATHS = {
   back: <path d="m14.5 6-6 6 6 6" />,
   forward: <path d="m9.5 6 6 6-6 6" />,
   pip: <><rect x="3.5" y="5" width="17" height="14" rx="1.5" /><rect x="12" y="11.5" width="6.5" height="5" rx="0.8" fill="currentColor" stroke="none" /></>,
+  popout: <><path d="M14 4.5h5.5V10M19.5 4.5l-7.5 7.5" /><path d="M18 13.5v4.5a1.5 1.5 0 0 1-1.5 1.5h-10A1.5 1.5 0 0 1 5 18V8a1.5 1.5 0 0 1 1.5-1.5H11" /></>,
+  dockBack: <><path d="M10 19.5H4.5V14M4.5 19.5l7.5-7.5" /><path d="M6 10.5V6A1.5 1.5 0 0 1 7.5 4.5h10A1.5 1.5 0 0 1 19 6v10a1.5 1.5 0 0 1-1.5 1.5H13" /></>,
   cast: <><path d="M3.5 9V6.5A1.5 1.5 0 0 1 5 5h14a1.5 1.5 0 0 1 1.5 1.5v11A1.5 1.5 0 0 1 19 19h-4.5" /><path d="M3.5 18.5a.6.6 0 1 1 0 .01M3.5 15a4 4 0 0 1 4 4M3.5 11.5A7.5 7.5 0 0 1 11 19" /></>,
   camera: <><path d="M4.5 8h3l1.5-2.5h6L16.5 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z" /><circle cx="12" cy="13.2" r="3.3" /></>,
   record: <><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3.6" fill="currentColor" stroke="none" /></>,

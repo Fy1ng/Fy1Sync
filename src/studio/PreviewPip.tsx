@@ -89,6 +89,7 @@ export function PreviewPip({
   commercialBreak = false,
   statusBadge = null,
   onSwap,
+  onPopout,
   onHide,
   onPlacedChange,
 }: {
@@ -101,6 +102,7 @@ export function PreviewPip({
   commercialBreak?: boolean
   statusBadge?: PreviewStatusBadge | null
   onSwap: () => void
+  onPopout?: () => void
   onHide: () => void
   onPlacedChange?: (placed: boolean) => void
 }): React.ReactNode {
@@ -391,9 +393,22 @@ export function PreviewPip({
         )}
         <span className="pip-label">{ROLE_LABEL[role]}</span>
       </button>
-      <button type="button" className="pip-hide" onClick={onHide} aria-label="隐藏小画面" title="隐藏小画面">
-        <Icon name="close" />
-      </button>
+      <div className="pip-actions">
+        {onPopout && (
+          <button
+            type="button"
+            className="pip-action pip-popout"
+            onClick={onPopout}
+            aria-label="弹出到独立窗口"
+            title="弹出到独立窗口（可拖至副屏）"
+          >
+            <Icon name="popout" />
+          </button>
+        )}
+        <button type="button" className="pip-action pip-hide" onClick={onHide} aria-label="隐藏小画面" title="隐藏小画面">
+          <Icon name="close" />
+        </button>
+      </div>
       <div className="pip-handles" aria-hidden="true">
         {RESIZE_HANDLES.map((handle) => (
           <span

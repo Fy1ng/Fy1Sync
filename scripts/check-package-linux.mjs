@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import path from 'node:path'
@@ -32,6 +33,16 @@ async function comparePayload(expected, directory, format) {
   compareLinuxPayloadFiles(expected.files, actual.files, format)
 }
 
+export const LINUX_ASAR_ENTRY = /^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|network-runtime)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/(?:[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2)|live-action-span-[A-Za-z0-9_-]+\.bin))$/
+export const SPAN_WEIGHTS_ASAR_ENTRY = /^client\/assets\/live-action-span-[A-Za-z0-9_-]+\.bin$/
+
+export function assertLinuxAsarEntries(entries, verifySpanPayload) {
+  for (const name of entries) assert(LINUX_ASAR_ENTRY.test(name), 'Unexpected Linux ASAR entry: ' + name)
+  const spanEntries = entries.filter(name => SPAN_WEIGHTS_ASAR_ENTRY.test(name))
+  assert(spanEntries.length === 1, `Expected exactly 1 packaged SPAN weights entry in Linux ASAR, found ${spanEntries.length}`)
+  if (verifySpanPayload) verifySpanPayload(spanEntries[0])
+}
+
 export async function checkLinuxPackage() {
   const target = packagingTarget()
   assert(target.platform === 'linux', 'Linux 包检查必须在原生 Linux 主机执行')
@@ -42,9 +53,12 @@ export async function checkLinuxPackage() {
   assert(metadata.name === 'fy1sync' && metadata.version === version, 'Linux app metadata differs')
   assert(elfArchitecture(await readFile(path.join(directory, 'fy1sync'))) === target.arch, 'Linux app CPU differs')
   assert((await stat(path.join(directory, 'fy1sync'))).mode & 0o111, 'Linux app is not executable')
-  for (const name of listPackage(asarFile).map(name => name.replaceAll('\\', '/').replace(/^\//, ''))) {
-    assert(/^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|network-runtime)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2))$/.test(name), 'Unexpected Linux ASAR entry: ' + name)
-  }
+  const spanManifest = JSON.parse(await readFile(path.join(root, 'src', 'media', 'upscale', 'models', 'live-action-span.json'), 'utf8'))
+  assertLinuxAsarEntries(listPackage(asarFile).map(name => name.replaceAll('\\', '/').replace(/^\//, '')), entry => {
+    const payload = extractFile(asarFile, entry)
+    assert(payload.length === spanManifest.bytes && createHash('sha256').update(payload).digest('hex') === spanManifest.sha256,
+      'Linux packaged SPAN weights differ from live-action-span.json')
+  })
   const network = statFile(asarFile, 'electron/network-runtime.cjs')
   const physical = await lstat(path.join(resources, 'app.asar.unpacked', 'electron', 'network-runtime.cjs'))
   assert(network.unpacked && physical.isFile() && !physical.isSymbolicLink() && physical.size === network.size, 'Linux physical network runtime differs')

@@ -1,17 +1,21 @@
-import { fingerprint, matchFrames, WIDTH, HEIGHT, type HashFrame } from './frameHashCore.mjs'
+import { evaluateSceneRelation, fingerprint, matchFrames, WIDTH, HEIGHT, type HashFrame } from './frameHashCore.mjs'
 import type { HashRequest, HashResponse } from './frameHashProtocol'
 import type { SourceRole } from '../core/types'
 
-interface Frame extends HashFrame { wall: number }
+interface Frame extends HashFrame { wall: number; capturedAt: number; seq: number }
 const buffers = { official: [] as Frame[], commentary: [] as Frame[] }
 const history = { official: [] as Frame[], commentary: [] as Frame[] }
+const historyGen: Record<SourceRole, number> = { official: 0, commentary: 0 }
 const epochs = { official: '', commentary: '' }
 let since = -Infinity
 function send(message: HashResponse): void { postMessage(message) }
 function reset(role: SourceRole, preserveHistory = false): void {
   buffers[role] = []
   epochs[role] = ''
-  if (!preserveHistory) history[role] = []
+  if (!preserveHistory) {
+    history[role] = []
+    historyGen[role] += 1
+  }
 }
 
 const HISTORY_SECONDS = 75
@@ -21,7 +25,10 @@ function addHistoryFrame(role: SourceRole, frame: Frame): void {
   const list = history[role]
   const { pts } = frame
   const last = list.at(-1)
-  if (last && pts < last.pts - HISTORY_SECONDS) list.length = 0
+  if (last && pts < last.pts - HISTORY_SECONDS) {
+    list.length = 0
+    historyGen[role] += 1
+  }
   // Rewinding on the same timeline can fill gaps without duplicating samples or discarding newer frames.
   if (!list.length || pts > list.at(-1)!.pts) {
     if (!list.length || pts - list.at(-1)!.pts >= HISTORY_FRAME_INTERVAL) list.push(frame)
@@ -76,11 +83,42 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
           + Math.min(width - 1, Math.floor((x + 0.5) * width / WIDTH))) * 4
         gray[y * WIDTH + x] = Math.round(pixels[index]! * 0.299 + pixels[index + 1]! * 0.587 + pixels[index + 2]! * 0.114)
       }
-      const frame = { pts, wall, fp: fingerprint(gray, request.masks.map(r => ({ x: r.x, y: r.y, width: r.w, height: r.h }))) }
+      const frame: Frame = {
+        pts,
+        wall,
+        capturedAt: request.capturedAt ?? wall,
+        seq: request.seq ?? request.id,
+        fp: fingerprint(gray, request.masks.map(r => ({ x: r.x, y: r.y, width: r.w, height: r.h }))),
+      }
       buffers[role].push(frame)
       while (buffers[role].length > 720 || pts - buffers[role][0]!.pts > 12) buffers[role].shift()
       addHistoryFrame(role, frame)
-      send({ type: 'ack', id: request.id, role, epoch, ...(request.seq !== undefined ? { seq: request.seq } : {}) })
+      send({ type: 'ack', id: request.id, role, epoch, accepted: true, ...(request.seq !== undefined ? { seq: request.seq } : {}) })
+    } else if (request.type === 'scene') {
+      try {
+        const commentaryMasks = request.commentaryMasks.map(r => ({ x: r.x, y: r.y, width: r.w, height: r.h }))
+        const mappingGen = request.verifiedMappingHistoryGen
+        const usableMapping = request.verifiedMapping && (
+          !mappingGen
+          || (mappingGen.official === historyGen.official && mappingGen.commentary === historyGen.commentary)
+        )
+          ? request.verifiedMapping
+          : null
+        const relation = evaluateSceneRelation(buffers.official, buffers.commentary, {
+          commentaryMasks,
+          historyA: history.official,
+          historyB: history.commentary,
+          appliedOffsetSeconds: request.appliedOffsetSeconds,
+          verifiedMapping: usableMapping,
+          requireVerifiedMapping: request.requireVerifiedMapping,
+          nowWall: request.nowWall,
+          minCapturedAt: request.minCapturedAt,
+        })
+        send({ type: 'scene', id: request.id, relation, historyGen: { ...historyGen } })
+      } catch {
+        // Always settle scene requests with an ID-matched terminal response; never fall through to id-less 'error'.
+        send({ type: 'scene', id: request.id, relation: { status: 'insufficient' }, historyGen: { ...historyGen } })
+      }
     } else if (request.type === 'export-peer-window') {
       try {
         const list = history[request.role]
@@ -90,15 +128,16 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
         }
         const latestPts = list.at(-1)!.pts
         const cutoff = latestPts - Math.max(5, Math.min(75, request.maxSeconds))
+        // Keep scene-only fields (`mean`, `luma`, `seq`, `capturedAt`) strictly worker-internal.
         const slice = list
           .filter(f => f.pts >= cutoff)
+          .slice(-MAX_REMOTE_PEER_FRAMES)
           .map(f => ({
             pts: f.pts,
             fp: {
               hashes: [...f.fp.hashes],
               detail: new Float32Array(f.fp.detail),
               valid: new Uint8Array(f.fp.valid),
-              ...(f.fp.luma ? { luma: new Float32Array(f.fp.luma) } : {}),
             },
           }))
         send({ type: 'peer-window', id: request.id, role: request.role, frames: slice })
@@ -137,14 +176,15 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
       send({ type: 'result', id: request.id, match: result,
         counts: { official: a.length, commentary: b.length },
         historySpan: { official: spanOf(history.official), commentary: spanOf(history.commentary) },
-        coarse })
+        coarse,
+        historyGen: { ...historyGen } })
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : '画面匹配失败'
     send({ type: 'error', message: message === 'insufficient visible area'
       ? '忽略区域过大，请至少保留四分之一画面' : message })
     if (request.type === 'frame') {
-      send({ type: 'ack', id: request.id, role: request.role, epoch: request.epoch, ...(request.seq !== undefined ? { seq: request.seq } : {}) })
+      send({ type: 'ack', id: request.id, role: request.role, epoch: request.epoch, accepted: false, ...(request.seq !== undefined ? { seq: request.seq } : {}) })
     }
   }
 }

@@ -1259,4 +1259,121 @@ describe('the studio', () => {
       resolve.mockRestore()
     }
   })
+
+  it('toggles auto-switch commentary from the align menu, keeps both videos connected via .pip-parked, and arbitrates S5 quick-switch & Volume UI', async () => {
+    const session = makeSession()
+    session.updateSettings({
+      volume: { official: 0.7, commentary: 0.9 },
+      muted: { official: false, commentary: false },
+    })
+    const { container } = renderStudio(session)
+    await flush()
+
+    // 1. Align options popover exposes the master auto-switch toggle.
+    fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
+    const toggle = screen.getByRole('switch', { name: '画面不一致时自动切解说' })
+    expect(toggle).not.toBeChecked()
+    await act(async () => { fireEvent.click(toggle) })
+    expect(session.settings.autoSwitchCommentary).toBe(true)
+
+    // 2. Load both sources, hide the secondary preview -> secondary video stays connected in `.pip-parked`
+    // across auto-switch to commentary and return to official (zero unmount/detach).
+    await act(async () => {
+      await session.loadSource('official', { kind: 'test', url: '/test-sources/official.mp4', input: 'o', label: 'o', loop: true, viaProxy: false, platform: 'test' })
+      await session.loadSource('commentary', { kind: 'test', url: '/test-sources/commentary.mp4', input: 'c', label: 'c', loop: true, viaProxy: false, platform: 'test' })
+      primeMediaElement(session.engine.element('official'), { duration: 600, currentTime: 100 })
+      primeMediaElement(session.engine.element('commentary'), { duration: 600, currentTime: 100 })
+      session.flush()
+    })
+    const hideBtn = screen.getByRole('button', { name: '隐藏小画面' })
+    fireEvent.click(hideBtn)
+    await flush()
+    const officialVideo = session.engine.element('official')
+    const commentaryVideo = session.engine.element('commentary')
+    expect(officialVideo.isConnected).toBe(true)
+    expect(commentaryVideo.isConnected).toBe(true)
+    expect(commentaryVideo.parentElement?.classList.contains('pip-parked')).toBe(true)
+
+    // Simulate auto-switch taking over mainRole to commentary & returning to official.
+    await act(async () => {
+      session.setMainRole('commentary', { source: 'auto-switch' })
+      session.flush()
+    })
+    expect(officialVideo.isConnected).toBe(true)
+    expect(commentaryVideo.isConnected).toBe(true)
+    expect(officialVideo.parentElement?.classList.contains('pip-parked')).toBe(true)
+    expect(commentaryVideo.parentElement?.classList.contains('theater-main')).toBe(true)
+
+    // 3. S5 quick-switch takes ownership cleanly without mutating audio, and return releases ownership cleanly.
+    await act(async () => {
+      session.setMainRole('official')
+      session.flush()
+    })
+    const muteSpy = vi.spyOn(session.engine, 'setMuted')
+    let token: number | null = null
+    await act(async () => {
+      token = session.enterCameraQuickSwitch()
+      session.flush()
+    })
+    expect(token).not.toBeNull()
+    expect(session.snapshot.mainRole).toBe('commentary')
+    expect(session.snapshot.mainRoleOwner).toBe('quick-switch')
+    expect(muteSpy).not.toHaveBeenCalled()
+    await act(async () => {
+      session.returnCameraQuickSwitch(token)
+      session.flush()
+    })
+    expect(session.snapshot.mainRole).toBe('official')
+    expect(session.snapshot.mainRoleOwner).toBe('default')
+    expect(container.querySelector('.pip-parked')).not.toBeNull()
+  })
+
+  it('reflects autoSwitchMutedOfficial in transport Volume UI without overwriting persisted mute or LAN cast transientMuted', async () => {
+    const session = makeSession()
+    session.updateSettings({
+      autoSwitchCommentary: true,
+      volume: { official: 0.8, commentary: 0.9 },
+      muted: { official: false, commentary: false },
+    })
+    renderStudio(session)
+    await flush()
+    await act(async () => {
+      await session.loadSource('official', { kind: 'test', url: '/test-sources/official.mp4', input: 'o', label: 'o', loop: true, viaProxy: false, platform: 'test' })
+      await session.loadSource('commentary', { kind: 'test', url: '/test-sources/commentary.mp4', input: 'c', label: 'c', loop: true, viaProxy: false, platform: 'test' })
+      primeMediaElement(session.engine.element('official'), { duration: 600, currentTime: 100 })
+      primeMediaElement(session.engine.element('commentary'), { duration: 600, currentTime: 100 })
+      Object.defineProperty(session.engine.element('commentary'), 'webkitAudioDecodedByteCount', { configurable: true, value: 4096 })
+      await session.setPlaying(true)
+      // Step the real auto-switch controller into commentary ownership so Volume UI exercises real autoSwitchMutedOfficial.
+      const internal = session as unknown as {
+        autoSwitch: { markAligned: () => void; step: (input: Record<string, unknown>) => unknown }
+        handleAutoSwitchAction: (a: unknown) => void
+      }
+      internal.autoSwitch.markAligned()
+      let switchAction: unknown = { type: 'none' }
+      for (let t = 10_000; t <= 17_000; t += 500) {
+        switchAction = internal.autoSwitch.step({
+          at: t, relation: 'diverged', mainRole: 'official', enabled: true,
+          backToOfficial: true, playable: true, canAutoRealign: false, suppressed: false,
+        })
+        if ((switchAction as { type?: string })?.type === 'switch') break
+      }
+      internal.handleAutoSwitchAction(switchAction)
+      session.flush()
+    })
+    expect(session.snapshot.autoSwitchMutedOfficial).toBe(true)
+    const officialMuteBtn = screen.getByRole('button', { name: '取消画面静音' })
+    expect(officialMuteBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(officialMuteBtn.getAttribute('title')).toContain('自动切至解说期间暂静音')
+
+    // First click on Volume mute button clears autoSwitchMutedOfficial and restores sound immediately without mutating persisted settings.
+    await act(async () => {
+      fireEvent.click(officialMuteBtn)
+      session.flush()
+    })
+    expect(session.snapshot.autoSwitchMutedOfficial).toBe(false)
+    expect(session.engine.element('official').muted).toBe(false)
+    expect(session.settings.muted.official).toBe(false)
+    expect(screen.getByRole('button', { name: '画面静音' })).toHaveAttribute('aria-pressed', 'false')
+  })
 })

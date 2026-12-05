@@ -57,8 +57,8 @@ describe('YouTube optional adaptive formats', () => {
     expect(result.ok).toBe(true)
     if (!result.ok) return
     expect(result.stream.qualities).toEqual([
-      { id: '313', label: '2160p', height: 2160, fps: 30, adaptive: true },
-      { id: '308', label: '1440p60', height: 1440, fps: 60, adaptive: true },
+      { id: '313', label: '2160p', height: 2160, fps: 30, adaptive: true, videoCodec: 'vp9' },
+      { id: '308', label: '1440p60', height: 1440, fps: 60, adaptive: true, videoCodec: 'vp9' },
       { id: '301', label: '1080p60', height: 1080, fps: 60 },
       { id: '300', label: '720p60', height: 720, fps: 60 },
     ])
@@ -154,7 +154,7 @@ describe('YouTube separated HLS formats', () => {
     expect(result.stream.audioUrl).toContain('/itag/234/')
     expect(result.stream.adaptive).toBeUndefined()
     expect(result.stream.qualities).toEqual([
-      { id: '620', label: '1440p60', height: 1440, fps: 60 },
+      { id: '620', label: '1440p60', height: 1440, fps: 60, videoCodec: 'vp9' },
       { id: '270', label: '1080p', height: 1080, fps: 30 },
       { id: '232', label: '720p', height: 720, fps: 30 },
     ])
@@ -385,5 +385,124 @@ describe('YouTube recorded live formats', () => {
       expect(withAdaptiveRes.stream.adaptive?.height).toBe(1080)
       expect(withAdaptiveRes.stream.qualities?.map(q => q.id)).toEqual(['308-hls', '248'])
     }
+  })
+})
+
+describe('YouTube explicit low-bitrate codec preference (AV1/VP9)', () => {
+  const multiCodecInfo = {
+    id: 'abcdefghijk',
+    is_live: true,
+    live_status: 'is_live',
+    formats: [
+      { format_id: '301', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, tbr: 6200, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.example.invalid/youtube/301.m3u8' },
+      { format_id: '300', protocol: 'm3u8_native', ext: 'mp4', height: 720, fps: 60, tbr: 3200, vcodec: 'avc1.4d4020', acodec: 'mp4a.40.2', url: 'https://media.example.invalid/youtube/300.m3u8' },
+      { format_id: '234', protocol: 'm3u8_native', ext: 'mp4', vcodec: 'none', acodec: null, source_preference: 1, url: 'https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8' },
+      { format_id: '616', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, tbr: 3800, vcodec: 'vp09.00.41.08', acodec: 'none', url: 'https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/616/index.m3u8' },
+      { format_id: '140', protocol: 'https', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+      { format_id: '399', protocol: 'https', ext: 'mp4', height: 1080, fps: 60, tbr: 2400, vcodec: 'av01.0.08M.08', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=399' },
+      { format_id: '303', protocol: 'https', ext: 'webm', height: 1080, fps: 60, tbr: 3400, vcodec: 'vp9', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=303' },
+      { format_id: '398', protocol: 'https', ext: 'mp4', height: 720, fps: 60, tbr: 1400, vcodec: 'av01.0.05M.08', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=398' },
+      { format_id: '302', protocol: 'https', ext: 'webm', height: 720, fps: 60, tbr: 1900, vcodec: 'vp9', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=302' },
+    ],
+  }
+
+  it('keeps S2 default H.264 muxed HLS when preferLowBitrateCodec is false', async () => {
+    const auto = await resolveYouTube('youtu.be/abcdefghijk', deps({ runYtDlp: async () => multiCodecInfo }))
+    expect(auto).toMatchObject({ ok: true, stream: { quality: '301' } })
+    if (auto.ok) {
+      expect(auto.stream.videoCodec).toBeUndefined()
+      expect(auto.stream.adaptive).toBeUndefined()
+    }
+
+    const cap1080 = await resolveYouTube('youtu.be/abcdefghijk', deps({ quality: '1080p', runYtDlp: async () => multiCodecInfo }))
+    expect(cap1080).toMatchObject({ ok: true, stream: { quality: '301' } })
+    if (cap1080.ok) expect(cap1080.stream.videoCodec).toBeUndefined()
+  })
+
+  it('prefers AV1 > VP9 > H.264 on auto, 1080p and 720p60 when preferLowBitrateCodec is true under hardware decode', async () => {
+    for (const [quality, expectedId, expectedHeight] of [['auto', '399', 1080], ['1080p', '399', 1080], ['720p60', '398', 720]] as const) {
+      const res = await resolveYouTube('youtu.be/abcdefghijk', deps({
+        quality,
+        preferLowBitrateCodec: true,
+        preferHardwareCodecs: true,
+        runYtDlp: async () => multiCodecInfo,
+      }))
+      expect(res).toMatchObject({
+        ok: true,
+        stream: { quality: expectedId, videoCodec: 'av1', adaptive: { videoContainer: 'mp4', height: expectedHeight } },
+      })
+    }
+  })
+
+  it('prefers VP9 over AV1 when preferHardwareCodecs is false (software decode)', async () => {
+    const res = await resolveYouTube('youtu.be/abcdefghijk', deps({
+      quality: '1080p',
+      preferLowBitrateCodec: true,
+      preferHardwareCodecs: false,
+      runYtDlp: async () => multiCodecInfo,
+    }))
+    expect(res).toMatchObject({ ok: true, stream: { videoCodec: 'vp9' } })
+    if (res.ok) expect(['616', '303']).toContain(res.stream.quality)
+  })
+
+  it('honors excludeVideoCodecs step-down AV1 -> VP9 -> H.264 and excludeFormatIds on hlsOnly recovery', async () => {
+    const noAv1 = await resolveYouTube('youtu.be/abcdefghijk', deps({
+      quality: '1080p',
+      preferLowBitrateCodec: true,
+      excludeVideoCodecs: ['av1'],
+      runYtDlp: async () => multiCodecInfo,
+    }))
+    expect(noAv1).toMatchObject({ ok: true, stream: { videoCodec: 'vp9' } })
+
+    const noLowBitrate = await resolveYouTube('youtu.be/abcdefghijk', deps({
+      quality: '1080p',
+      preferLowBitrateCodec: true,
+      excludeVideoCodecs: ['av1', 'vp9'],
+      runYtDlp: async () => multiCodecInfo,
+    }))
+    expect(noLowBitrate).toMatchObject({ ok: true, stream: { quality: '301' } })
+    if (noLowBitrate.ok) {
+      expect(noLowBitrate.stream.videoCodec).toBeUndefined()
+      expect(noLowBitrate.stream.adaptive).toBeUndefined()
+    }
+
+    const hlsOnlyWithExclusion = await resolveYouTube('youtu.be/abcdefghijk', deps({
+      quality: '1080p',
+      hlsOnly: true,
+      preferLowBitrateCodec: true,
+      excludeFormatIds: ['616'],
+      runYtDlp: async () => multiCodecInfo,
+    }))
+    expect(hlsOnlyWithExclusion).toMatchObject({ ok: true, stream: { quality: '301' } })
+    if (hlsOnlyWithExclusion.ok) expect(hlsOnlyWithExclusion.stream.videoCodec).toBeUndefined()
+  })
+
+  it('retains adaptive AV1 fallback when HLS only exposes >1080p and VP9 is excluded while preferLowBitrateCodec is false', async () => {
+    const hls1440WithAdaptive1080Codecs = {
+      id: 'abcdefghijk',
+      is_live: true,
+      live_status: 'is_live',
+      formats: [
+        { format_id: '308-hls', protocol: 'm3u8_native', ext: 'mp4', height: 1440, fps: 60, tbr: 12000, vcodec: 'avc1.640032', acodec: 'mp4a.40.2', url: 'https://manifest.googlevideo.com/1440.m3u8' },
+        { format_id: '140', protocol: 'https', ext: 'm4a', height: 0, fps: 0, tbr: 128, vcodec: 'none', acodec: 'mp4a.40.2', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+        { format_id: '303', protocol: 'https', ext: 'webm', height: 1080, fps: 60, tbr: 3400, vcodec: 'vp9', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=303' },
+        { format_id: '399', protocol: 'https', ext: 'mp4', height: 1080, fps: 60, tbr: 2400, vcodec: 'av01.0.08M.08', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=399' },
+      ],
+    }
+
+    const defaultPick = await resolveYouTube('youtu.be/abcdefghijk', deps({
+      quality: '1080p60',
+      preferLowBitrateCodec: false,
+      runYtDlp: async () => hls1440WithAdaptive1080Codecs,
+    }))
+    expect(defaultPick).toMatchObject({ ok: true, stream: { quality: '303', videoCodec: 'vp9' } })
+
+    const withoutVp9 = await resolveYouTube('youtu.be/abcdefghijk', deps({
+      quality: '1080p60',
+      preferLowBitrateCodec: false,
+      excludeVideoCodecs: ['vp9'],
+      runYtDlp: async () => hls1440WithAdaptive1080Codecs,
+    }))
+    expect(withoutVp9).toMatchObject({ ok: true, stream: { quality: '399', videoCodec: 'av1', adaptive: { videoContainer: 'mp4', height: 1080 } } })
   })
 })

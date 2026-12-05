@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import type { BrowserWindow, Session, WebContentsView } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
+import type { ContextMenuInstaller } from './contextMenu'
 
 vi.mock('electron', () => ({ session: {}, WebContentsView: class {} }))
 import { LocalLoginCard, LOGIN_CARD_PARTITION } from './loginCardView'
@@ -11,7 +12,17 @@ function fixture() {
     loadURL: vi.fn(async (url: string) => { contents.mainFrame.url = url }), close: vi.fn(), send: vi.fn(),
     setWindowOpenHandler: vi.fn((_handler: (request: { url: string }) => { action: string }) => {}), setIgnoreMenuShortcuts: vi.fn(),
   })
-  const view = { webContents: contents, setBounds: vi.fn(), setVisible: vi.fn(), setBackgroundColor: vi.fn(), setBorderRadius: vi.fn() }
+  const view = {
+    webContents: contents,
+    _bounds: { x: 0, y: 0, width: 0, height: 0 },
+    _visible: false,
+    setBounds: vi.fn((rect: Electron.Rectangle) => { view._bounds = rect }),
+    getBounds: vi.fn(() => view._bounds),
+    setVisible: vi.fn((visible: boolean) => { view._visible = visible }),
+    getVisible: vi.fn(() => view._visible),
+    setBackgroundColor: vi.fn(),
+    setBorderRadius: vi.fn(),
+  }
   const browserSession = Object.assign(new EventEmitter(), { setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(), setDevicePermissionHandler: vi.fn(),
     protocol: { handle: vi.fn(async (_scheme: string, _handler: (request: Request) => Response) => {}), unhandle: vi.fn() },
     webRequest: { onBeforeRequest: vi.fn((_handler: ((details: { url: string }, callback: (result: { cancel: boolean }) => void) => void) | null) => {}) },
@@ -20,9 +31,11 @@ function fixture() {
   const createSession = vi.fn(() => browserSession as unknown as Session)
   const createView = vi.fn((_options: Electron.WebContentsViewConstructorOptions) => view as unknown as WebContentsView)
   const escape = vi.fn()
+  const contextMenuHandle = { dispose: vi.fn(), closePopup: vi.fn() }
+  const installContextMenu = vi.fn<ContextMenuInstaller>(() => contextMenuHandle)
   const card = new LocalLoginCard({ id: '00000000-0000-4000-8000-000000000001', owner: owner as unknown as BrowserWindow,
-    preload: '/synthetic/login-card-preload.cjs', createSession, createView, escape })
-  return { owner, contents, view, browserSession, createSession, createView, escape, card }
+    preload: '/synthetic/login-card-preload.cjs', createSession, createView, escape, installContextMenu })
+  return { owner, contents, view, browserSession, createSession, createView, escape, installContextMenu, contextMenuHandle, card }
 }
 
 describe('isolated network-disabled local login card', () => {
@@ -86,5 +99,35 @@ describe('isolated network-disabled local login card', () => {
     const response = vi.fn()
     handler({ url: f.card.url }, response)
     expect(response).toHaveBeenCalledWith({ cancel: true })
+  })
+
+  it('wires context menu visibility, offsets, hide/zero-size popup dismissal, and non-blocking disposal', async () => {
+    const f = fixture()
+    await f.card.open()
+    expect(f.installContextMenu).toHaveBeenCalledOnce()
+    const [, options] = f.installContextMenu.mock.calls[0]!
+    expect(options.window).toBe(f.owner)
+    expect(options.isViewVisible!()).toBe(false)
+
+    f.card.setBounds({ x: 80, y: 40, width: 640, height: 420 }, true)
+    expect(options.isViewVisible!()).toBe(true)
+    expect(options.getViewOffset!()).toEqual({ x: 80, y: 40 })
+    expect(f.contextMenuHandle.closePopup).not.toHaveBeenCalled()
+
+    // Zero-size bounds hide the view and dismiss/invalidate any context menu request.
+    f.card.setBounds({ x: 80, y: 40, width: 0, height: 420 }, true)
+    expect(options.isViewVisible!()).toBe(false)
+    expect(f.contextMenuHandle.closePopup).toHaveBeenCalledTimes(1)
+
+    f.card.setBounds({ x: 80, y: 40, width: 640, height: 420 }, true)
+    f.card.hide()
+    expect(f.contextMenuHandle.closePopup).toHaveBeenCalledTimes(2)
+
+    f.contextMenuHandle.dispose.mockImplementationOnce(() => { throw new Error('menu teardown failed') })
+    await f.card.close()
+    expect(f.contextMenuHandle.dispose).toHaveBeenCalledOnce()
+    expect(f.contents.close).toHaveBeenCalledOnce()
+    expect(options.getViewOffset!()).toBeNull()
+    expect(options.isViewVisible!()).toBe(false)
   })
 })

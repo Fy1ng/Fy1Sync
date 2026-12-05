@@ -49,6 +49,7 @@ import { CastManager, type CastAnchorsInput, type CastStartInput, type CastStrea
 import type { CastBufferSource } from './cast/castMuxer'
 import type { CastRoleAnchor } from './cast/castAnchor'
 import { allowCastFirewall, getCastFirewallStatus, removeCastFirewall } from './cast/windowsFirewall'
+import { parseExcludeVideoCodecs } from '../server/platforms/types'
 import { types as utilTypes } from 'node:util'
 
 export interface BackendRuntimeOptions {
@@ -433,7 +434,12 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       return streams.close(id)
     },
     switchStreamSessionQuality: args => { const v = fields(args, ['id', 'quality']); return streams.switchQuality(streamId(v.id), string(v.quality, 128)) },
-    restartStreamSession: args => streams.restart(streamId(fields(args, ['id']).id)),
+    restartStreamSession: args => {
+      const value = fields(args, ['id'], ['excludeVideoCodecs'])
+      const excludeVideoCodecs = parseExcludeVideoCodecs(value.excludeVideoCodecs)
+      if (excludeVideoCodecs === null) throw new FeatureApiError('invalid-arguments')
+      return streams.restart(streamId(value.id), excludeVideoCodecs ? { excludeVideoCodecs } : undefined)
+    },
     getStreamPlayback: args => streams.describe(streamId(fields(args, ['id']).id)),
     getEnhancedPip: args => { noArgs(args); return pip.state() },
     openEnhancedPip: args => { fields(args, ['id'], ['options']); return pip.open(streamId(args.id), args.options) },

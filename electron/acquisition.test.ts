@@ -322,6 +322,33 @@ describe('main acquisition boundary', () => {
     expect(h.runYtDlp).toHaveBeenCalledTimes(4)
   })
 
+  it('invalidates the YouTube quality-switch cache when youtubeProxyUrl changes and reuses it while unchanged', async () => {
+    let youtubeProxyUrl = 'http://127.0.0.1:7891'
+    const h = harness({
+      network: () => ({
+        route: async () => ({ kind: 'http', proxyUrl: `${youtubeProxyUrl}/` }),
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', youtubeProxyUrl },
+      }),
+    })
+    try {
+      await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official')
+      expect(h.runYtDlp).toHaveBeenCalledTimes(1)
+
+      // Unchanged platform + youtubeProxyUrl reuses cached format table on switchQuality.
+      const sameProxySwitch = await h.acquisition.switchQuality('official', '300')
+      expect(sameProxySwitch).toMatchObject({ ok: true, stream: { quality: '300' } })
+      expect(h.runYtDlp).toHaveBeenCalledTimes(1)
+
+      // Changing youtubeProxyUrl invalidates the cache and forces a fresh yt-dlp extraction.
+      youtubeProxyUrl = 'http://127.0.0.1:7892'
+      const changedProxySwitch = await h.acquisition.switchQuality('official', '301')
+      expect(changedProxySwitch).toMatchObject({ ok: true, stream: { quality: '301' } })
+      expect(h.runYtDlp).toHaveBeenCalledTimes(2)
+    } finally {
+      h.acquisition.dispose()
+    }
+  })
+
   it('uses adaptive=false on non-adaptive YouTube HLS reconnects while preserving adaptive options and reconnect diagnostics', async () => {
     const operations: Array<string | undefined> = []
     const diagnostics = {
@@ -4487,6 +4514,322 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       hActiveBili.acquisition.dispose()
       await realBuffer.dispose()
       await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('acquires RTMP/RTMPS with shared access scope and redirect state, never probes HTTP, and rejects explicit headers', async () => {
+    const fetchImpl = vi.fn(async () => { throw new Error('RTMP must never trigger HTTP fetch/probe') })
+    const h = harness({ fetchImpl })
+    try {
+      const rtmpUrl = 'rtmps://stream.example.com/live/SECRET_STREAM_KEY?token=PRIVATE'
+      const first = await h.acquisition.resolve(rtmpUrl, 'direct', 'official', undefined, true, { label: '主舞台 RTMP' })
+      expect(first).toMatchObject({
+        ok: true,
+        stream: {
+          platform: 'direct',
+          kind: 'hls',
+          label: '主舞台 RTMP',
+          url: expect.stringContaining('app://app/buffer/'),
+        },
+      })
+      expect(JSON.stringify(first)).not.toMatch(/SECRET_STREAM_KEY|PRIVATE/)
+      expect(fetchImpl).not.toHaveBeenCalled()
+      expect(h.inputs[0]).toMatchObject({
+        url: rtmpUrl,
+        rtmp: { url: rtmpUrl },
+      })
+      expect(h.inputs[0]?.rtmp?.mediaAccess).toBeDefined()
+      expect(h.inputs[0]?.rtmp?.redirectState).toBeDefined()
+
+      // Reconnect shares the same MediaAccessScope and RtmpRedirectState across runs.
+      const reconnected = await h.reconnect()
+      expect(reconnected.rtmp?.mediaAccess).toBe(h.inputs[0]?.rtmp?.mediaAccess)
+      expect(reconnected.rtmp?.redirectState).toBe(h.inputs[0]?.rtmp?.redirectState)
+
+      // Explicit direct headers (even an empty object) are rejected for RTMP/RTMPS.
+      const rejectedWithHeader = await h.acquisition.resolve(rtmpUrl, 'direct', 'commentary', undefined, true, {
+        headers: { Referer: 'https://example.com/' },
+      })
+      expect(rejectedWithHeader).toMatchObject({ ok: false, failure: { code: 'unsupported-url' } })
+      const rejectedWithEmptyHeaders = await h.acquisition.resolve(rtmpUrl, 'direct', 'commentary', undefined, true, {
+        headers: {},
+      })
+      expect(rejectedWithEmptyHeaders).toMatchObject({ ok: false, failure: { code: 'unsupported-url' } })
+
+      // Service API also refuses raw control chars and explicit headers on RTMP.
+      const service = createDesktopService({ dataDir: '.', proxy: h.proxy, registerMedia: () => '', acquisition: h.acquisition })
+      expect(await service.invoke('resolve', {
+        input: 'rtmp://stream.example.com/live/key\n',
+        platform: 'direct',
+        role: 'commentary',
+      })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      expect(await service.invoke('resolve', {
+        input: 'rtmp://stream.example.com/live/key',
+        platform: 'direct',
+        role: 'commentary',
+        direct: { headers: {} },
+      })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      service.dispose()
+    } finally {
+      h.acquisition.dispose()
+    }
+  })
+
+  it('replaces an active stream with RTMP cleanly, updates redirect target across reconnects, and cancels/stops cleanly', async () => {
+    const h = harness()
+    try {
+      const initial = await h.acquisition.resolve('https://8.8.8.8/live.flv', 'direct', 'official')
+      expect(initial.ok).toBe(true)
+
+      const switched = await h.acquisition.resolve('rtmp://live.example.com/app/stream', 'direct', 'official')
+      expect(switched).toMatchObject({ ok: true, stream: { platform: 'direct', kind: 'hls', url: expect.stringContaining('app://app/buffer/') } })
+      const firstInput = h.inputs.at(-1)!
+      expect(firstInput.rtmp?.url).toBe('rtmp://live.example.com/app/stream')
+      // Simulate mid-playback 302 redirect callback -> next reconnect targets redirected URL on the same scope/state.
+      firstInput.rtmp?.onRedirect?.('rtmp://edge2.example.com/app/stream')
+      const reconnected = await h.reconnect()
+      expect(reconnected.rtmp?.url).toBe('rtmp://edge2.example.com/app/stream')
+      expect(reconnected.rtmp?.mediaAccess?.scope).toBe(firstInput.rtmp?.mediaAccess?.scope)
+      expect(reconnected.rtmp?.mediaAccess?.entry).toBe(false)
+      expect(reconnected.rtmp?.redirectState).toBe(firstInput.rtmp?.redirectState)
+
+      // Failed RTMP resolution (invalid URL) while active keeps the existing active RTMP slot intact.
+      const invalid = await h.acquisition.resolve('rtmp://live.example.com/missing-playpath', 'direct', 'official')
+      expect(invalid.ok).toBe(false)
+      expect(h.acquisition.describe('official')).toMatchObject({ platform: 'direct', kind: 'hls' })
+
+      await h.acquisition.stop('official')
+      expect(h.buffer.stop).toHaveBeenCalledWith('official')
+    } finally {
+      h.acquisition.dispose()
+    }
+  })
+
+  it('preserves S2 1080p fast-start by default and activates AV1/VP9 low-bitrate codec selection + exclusions only when explicitly enabled', async () => {
+    const multiCodecInfo = {
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, tbr: 6200, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/301.m3u8' },
+        { format_id: '140', protocol: 'https', ext: 'm4a', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+        { format_id: '399', protocol: 'https', ext: 'mp4', height: 1080, fps: 60, tbr: 2400, vcodec: 'av01.0.08M.08', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=399' },
+        { format_id: '303', protocol: 'https', ext: 'webm', height: 1080, fps: 60, tbr: 3400, vcodec: 'vp9', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=303' },
+      ],
+    }
+
+    // 1. Default (`youtubePreferLowBitrate: false`): keeps S2 1080p fast-start (`adaptive === false` on initial AND reconnect).
+    const defaultRunYtDlp = vi.fn(async (_url: string, _adaptive?: boolean) => multiCodecInfo)
+    const hDefault = harness({
+      runYtDlp: defaultRunYtDlp,
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: false },
+      }),
+    })
+    try {
+      const first = await hDefault.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      expect(first).toMatchObject({ ok: true, stream: { quality: '301' } })
+      if (first.ok) expect(first.stream.videoCodec).toBeUndefined()
+      expect(defaultRunYtDlp.mock.calls[0]?.[1]).toBe(false)
+      await hDefault.reconnect()
+      expect(defaultRunYtDlp.mock.calls[1]?.[1]).toBe(false)
+    } finally {
+      hDefault.acquisition.dispose()
+    }
+
+    // 2. Explicit `youtubePreferLowBitrate: true`: extracts adaptive on initial + reconnect, picks AV1, and steps down on restart exclusion.
+    let hardware = true
+    const lowRunYtDlp = vi.fn(async (_url: string, _adaptive?: boolean) => multiCodecInfo)
+    const hLow = harness({
+      runYtDlp: lowRunYtDlp,
+      preferHardwareCodecs: () => hardware,
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: true },
+      }),
+    })
+    try {
+      const av1 = await hLow.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      expect(av1).toMatchObject({ ok: true, stream: { quality: '399', videoCodec: 'av1' } })
+      expect(lowRunYtDlp.mock.calls[0]?.[1]).toBe(true)
+      expect(hLow.inputs[0]).toMatchObject({ youtubeCodecFallback: true, videoCodec: 'av1' })
+
+      // Reconnect stays on adaptive extraction when low-bitrate is enabled.
+      await hLow.reconnect()
+      expect(lowRunYtDlp.mock.calls[1]?.[1]).toBe(true)
+
+      // Restart with excludeVideoCodecs: ['av1'] maps pinned format '399' back to 1080p60 cap and picks VP9 ('303').
+      const vp9 = await hLow.acquisition.restart('official', { excludeVideoCodecs: ['av1'] })
+      expect(vp9).toMatchObject({ ok: true, stream: { quality: '303', videoCodec: 'vp9' } })
+
+      // Restart excluding both ['av1', 'vp9'] falls back to fast-start H.264 HLS ('301') with adaptive === false.
+      const beforeBoth = lowRunYtDlp.mock.calls.length
+      const h264 = await hLow.acquisition.restart('official', { excludeVideoCodecs: ['vp9'] })
+      expect(h264).toMatchObject({ ok: true, stream: { quality: '301' } })
+      if (h264.ok) expect(h264.stream.videoCodec).toBeUndefined()
+      expect(lowRunYtDlp.mock.calls[beforeBoth]?.[1]).toBe(false)
+
+      // Software decode mode (`preferHardwareCodecs: () => false`) prefers VP9 over AV1 directly.
+      hardware = false
+      const soft = await hLow.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'commentary', '1080p', false)
+      expect(soft).toMatchObject({ ok: true, stream: { quality: '303', videoCodec: 'vp9' } })
+    } finally {
+      hLow.acquisition.dispose()
+    }
+  })
+
+  it('defers active.publicStream and fallback notice publication until segment commit, and rejects pre-publish YouTube auth invalidation', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'syncer-acq-deferred-pub-'))
+    const children: Array<EventEmitter & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; stdio: unknown[]; kill: () => boolean }> = []
+    const args: string[][] = []
+    const pulls: Array<{ fail: (error: Error) => void }> = []
+    const states: BufferState[] = []
+    const manager = new BufferManager({
+      userDataDir: root,
+      ffmpegPath: 'ffmpeg',
+      pollIntervalMs: 20,
+      readySeconds: 2,
+      deleteGraceMs: 0,
+      adaptiveTransport: async () => ({ audioInput: 'pipe:3', extraPipe: true, close: vi.fn() }),
+      spawn: (_file, command) => {
+        const ee = new EventEmitter()
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const stderr = new PassThrough()
+        const child = Object.assign(ee, {
+          stdin, stdout, stderr, stdio: [stdin, stdout, stderr, new PassThrough()],
+          kill() { ee.emit('close', 1); return true },
+        })
+        children.push(child)
+        args.push(command)
+        return child as unknown as BufferChild
+      },
+      pullAdaptive: async (_source, options) => new Promise<void>((_resolve, reject) => {
+        pulls.push({ fail: reject })
+        options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      }),
+      killTree: async child => { child.kill() },
+    })
+    const writeRunSegments = async (runIndex: number) => {
+      const dir = path.dirname(args[runIndex]!.at(-1)!)
+      await writeFile(path.join(dir, `init_${runIndex}.mp4`), 'init')
+      const lines = ['#EXTM3U', '#EXT-X-VERSION:7', `#EXT-X-MAP:URI="init_${runIndex}.mp4"`, '#EXT-X-MEDIA-SEQUENCE:0']
+      for (let i = 0; i < 3; i++) {
+        const uri = `segment_${runIndex}_${String(i).padStart(9, '0')}.m4s`
+        await writeFile(path.join(dir, uri), 'frag')
+        lines.push('#EXTINF:2,', uri)
+      }
+      await writeFile(path.join(dir, `raw_${runIndex}.m3u8`), lines.join('\n') + '\n')
+      children[runIndex]!.stdout.write('frame=180\nout_time_us=6000000\n')
+    }
+    const multiCodecInfo = {
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, tbr: 6200, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/301.m3u8' },
+        { format_id: '140', protocol: 'https', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+        { format_id: '399', protocol: 'https', ext: 'mp4', height: 1080, fps: 60, tbr: 2400, vcodec: 'av01.0.08M.08', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=399' },
+      ],
+    }
+    let authRev = 1
+    const logins = {
+      cookieHeader: vi.fn(async () => ''),
+      twitchAuthorization: vi.fn(async () => ''),
+      login: vi.fn(async () => ({ cookieCount: 2, authKeysPresent: [] as string[] })),
+      logout: vi.fn(async () => { authRev++ }),
+      youtubeAuthRevision: () => authRev,
+      loginStatus: vi.fn(async (): Promise<LoginStatus> => {
+        const empty = { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false }
+        return { youtube: { ...empty }, twitch: { ...empty }, douyu: { ...empty }, bilibili: { ...empty }, huya: { ...empty }, douyin: { ...empty } }
+      }),
+    }
+    const acquisition = new Acquisition({
+      buffer: manager,
+      logins,
+      runYtDlp: vi.fn(async () => multiCodecInfo),
+      proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
+      dns: async () => ['8.8.8.8'],
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: true },
+      }),
+    })
+    acquisition.subscribe(s => states.push(s))
+    try {
+      // 1. Initial AV1 adaptive run publishes segments and commits activeSlot.
+      const opening = acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', false)
+      await vi.waitFor(() => expect(children).toHaveLength(1))
+      await writeRunSegments(0)
+      const first = await opening
+      expect(first).toMatchObject({ ok: true, stream: { quality: '399', videoCodec: 'av1' } })
+      const initialGen = acquisition.describe('official')!.bufferGeneration!
+
+      // 2. Adaptive fails twice -> BufferManager steps to hlsOnly ('301', H.264) in prepare().
+      // BEFORE Run 2 publishes a segment, active.publicStream MUST still show AV1 ('399') and NO notice!
+      pulls[0]!.fail(new Error('adaptive drop 1'))
+      await vi.waitFor(() => expect(pulls).toHaveLength(2), { timeout: 3_000 })
+      pulls[1]!.fail(new Error('adaptive drop 2'))
+      await vi.waitFor(() => expect(children).toHaveLength(3), { timeout: 3_000 })
+      expect(acquisition.describe('official')).toMatchObject({ quality: '399', videoCodec: 'av1', bufferGeneration: initialGen })
+      expect(states.at(-1)?.notice).toBeUndefined()
+
+      // 3. Invalidate YouTube auth BEFORE Run 2 publishes -> canPublishRun/onRunPublished returns false,
+      // leaving active.publicStream AND the live playlist untouched (no segment_2_*) and discarding pendingNotice!
+      await acquisition.logout('youtube')
+      await writeRunSegments(2)
+      await new Promise<void>(resolve => setTimeout(resolve, 120))
+      expect(acquisition.describe('official')).toMatchObject({ quality: '399', videoCodec: 'av1', bufferGeneration: initialGen })
+      expect(states.some(s => s.notice?.code === 'youtube-adaptive-fallback')).toBe(false)
+      if (first.ok) {
+        const livePlaylist = await (await manager.handle(new Request(first.stream.url))).text()
+        expect(livePlaylist).toContain('segment_0_')
+        expect(livePlaylist).not.toContain('segment_2_')
+      }
+    } finally {
+      acquisition.dispose()
+      await manager.dispose()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('R4-Medium #4 + R5-Medium #3: producer-scoped stopBuffer stops only the matching producerId (invariant across reconnects) and leaves newer/other producers untouched', async () => {
+    const h = harness()
+    const service = createDesktopService({ dataDir: '.', proxy: h.proxy, registerMedia: () => '', acquisition: h.acquisition })
+    try {
+      const resolved = await h.acquisition.resolve('https://8.8.8.8/live.flv', 'direct', 'commentary')
+      expect(resolved.ok).toBe(true)
+      const stream = resolved.ok ? resolved.stream : null
+      expect(stream).not.toBeNull()
+      const activeProducerId = stream!.producerId!
+      const activeGen = stream!.bufferGeneration!
+      const activeUrl = stream!.url
+      expect(activeProducerId).toBeGreaterThan(0)
+      h.buffer.stop.mockClear()
+
+      // Invalid producer/generation/url arguments rejected at desktop service boundary.
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedProducerId: -1 })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedBufferGeneration: -1 })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedUrl: '' })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+
+      // Mismatched producerId, generation, or URL MUST NOT stop the active healthy buffer!
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedProducerId: activeProducerId + 1 })).toMatchObject({ ok: true })
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedBufferGeneration: activeGen + 1, expectedUrl: activeUrl })).toMatchObject({ ok: true })
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedBufferGeneration: activeGen, expectedUrl: 'app://app/buffer/other/index.m3u8' })).toMatchObject({ ok: true })
+      expect(h.buffer.stop).not.toHaveBeenCalled()
+      expect(h.acquisition.describe('commentary')?.url).toBe(activeUrl)
+
+      // Exact matching producerId cleanly stops the candidate buffer even without URL/bufferGeneration!
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedProducerId: activeProducerId })).toMatchObject({ ok: true })
+      expect(h.buffer.stop).toHaveBeenCalledWith('commentary')
+      expect(h.acquisition.describe('commentary')).toBeNull()
+
+      // Plain `{ role }` call without optional fields remains backwards-compatible!
+      expect(await service.invoke('stopBuffer', { role: 'commentary' })).toMatchObject({ ok: true })
+    } finally {
+      service.dispose()
+      h.acquisition.dispose()
     }
   })
 })

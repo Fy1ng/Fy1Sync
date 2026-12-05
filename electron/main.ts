@@ -2,9 +2,10 @@ import { systemProxyMode } from './systemProxy'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
 import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
+import { createPopoutBoundsStore, createSecondaryPopoutController, parsePopoutWindowControlAction, SECONDARY_POPOUT_PATH, type SecondaryPopoutController } from './secondaryPopout'
 import { MediaGateway } from './mediaGateway'
 import './networkRuntime'
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -24,6 +25,8 @@ import { APP_URL, CONTENT_SECURITY_POLICY, PLAYER_URL, START_URL, allowsAppPermi
 import { installIpcHandlers, type IpcWindowRole } from './ipc'
 import { formatWindowTitle, getWindowState, resolveWindowMode, resolveWindowTitleTag, setWindowTitleTag, subscribeWindowState } from './windowControls'
 import { applicationMenu, mainWindowChrome } from './applicationMenu'
+import { installContextMenu } from './contextMenu'
+import { LocalLoginCard } from './loginCardView'
 import { ApplicationLifecycle, ProcessExitCoordinator, createStartupFailureReporter } from './applicationLifecycle'
 import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 import { BufferManager } from './bufferManager'
@@ -44,7 +47,7 @@ import { BrowserImportFixtures } from './browserImportFixtures'
 import { safeFetch } from '../server/safeFetch'
 import type { EmbeddedLoginPlatform } from './embeddedLoginContracts'
 import { Acquisition } from './acquisition'
-import { YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
+import { cleanupStaleYtDlpConfigs, YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
 import { AcquisitionDiagnostics } from './acquisitionDiagnostics'
 import { locateTool, type ToolSettings } from './toolLocator'
 import { DecoderPreferences } from './decoderPreferences'
@@ -53,7 +56,7 @@ import { createOfficialToolTransport, ManagedYtdlp } from './toolUpdater'
 import { ytdlpReleaseAsset } from './toolPlatform'
 import { DesktopTools } from './toolsService'
 import toolsLock from '../packaging/tools-lock.json'
-import { migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
+import { containedPath, ensurePrivateDirectory, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 import { createHash } from 'node:crypto'
 import { DouyuAccountError, DouyuAccountManager, type AccountStorage as DouyuAccountStorage } from './douyuAccounts'
 import { DouyuTaskManager } from './douyuTasks'
@@ -91,7 +94,7 @@ import { PLATFORM_LABEL } from '../src/core/mediaSources'
 import type { PlatformId } from '../src/core/types'
 import { teamLogoResponse } from './teamLogoRoute'
 import { parseAppUpdateSource, type AppUpdateSource } from './appUpdateService'
-import { FeatureApi } from '../server/featureApi'
+import { FeatureApi, FeatureApiError } from '../server/featureApi'
 import { parseOnlineUpdateSource } from './onlineUpdateManifest'
 import { cleanupLegacyFrontendUpdates, OnlineUpdateService } from './onlineUpdateService'
 import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
@@ -357,13 +360,14 @@ async function start(): Promise<void> {
   const config = resolveConfig(process.env, resolve(__dirname, '../..'))
   // All routes retain domain, protocol and port validation.
   const proxy = { ...config.proxy, allowNonStandardPorts: false }
-  const preferences = new NetworkPreferences(app.getPath('userData'))
+  const userDataDir = app.getPath('userData')
+  const preferences = await NetworkPreferences.open(userDataDir)
+  if (preferences.storageError) crashLogger.error('network-preferences-untrusted', preferences.storageError)
   const network = new NetworkPolicy(url => session.defaultSession.resolveProxy(url), preferences.domesticRouting, Date.now, 15_000, systemProxyMode, preferences.mediaOptions)
   preferences.attach(network)
   installNetworkPolicy(network)
   const media = new MediaRegistry({ config: proxy })
   const gateway = new MediaGateway(proxy)
-  const userDataDir = app.getPath('userData')
   const bundledLogoDir = app.isPackaged ? join(process.resourcesPath, 'team-logos') : undefined
   let danmakuFeatures: DanmakuFeatures
   let activityPreferences: ActivityPreferencesStore
@@ -371,6 +375,9 @@ async function start(): Promise<void> {
   let startWindow: BrowserWindow | null = null
   let playerWindow: BrowserWindow | null = null
   let pipWindow: BrowserWindow | null = null
+  let activeSecondaryPopout: SecondaryPopoutController | null = null
+  const secondaryPopouts = new Set<SecondaryPopoutController>()
+  const secondaryPopoutBoundsStore = createPopoutBoundsStore()
   let workspace!: WindowWorkspace
   const windowDocumentGenerations = new Map<number, number>()
   const navigatingWindows = new Set<number>()
@@ -405,6 +412,8 @@ async function start(): Promise<void> {
       primaryContents().includes(target)
       || (!!pipWindow && !pipWindow.isDestroyed() && target === pipWindow.webContents)
     )
+  const isSecondaryPopoutContents = (target: WebContents | null | undefined): boolean =>
+    activeSecondaryPopout?.isPopoutContents(target) === true
   let handlers: ReturnType<typeof installIpcHandlers> | undefined
   let releaseEmbeddedLoginIpc: (() => void) | undefined
   let releaseLoginCardIpc: (() => void) | undefined
@@ -495,6 +504,8 @@ async function start(): Promise<void> {
   const douyinHttpLoginFixtures = !app.isPackaged && offlineE2e ? new DouyinHttpLoginFixtures() : null
   const embeddedLogin = new EmbeddedLoginController({ owner: () => resolveOwnerWindow(senderContext.getStore()), domesticRouting: preferences.domesticRouting,
     cardPreload: join(__dirname, 'login-card-preload.cjs'),
+    createCard: options => new LocalLoginCard({ ...options, installContextMenu }),
+    attachContextMenu: installContextMenu,
     // Douyin logins run on the official login page, which follows the platform's own protocol
     // changes. The main-owned HTTP flow is kept, but only the offline suite still drives it.
     ...(douyinHttpLoginFixtures ? { douyinHttp: { createSession: (signal: AbortSignal) => new DouyinHttpLogin({ signal, proxy, network: () => network.context('douyin'),
@@ -787,11 +798,22 @@ async function start(): Promise<void> {
   let providerCacheHome: string | undefined
   try { providerCacheHome = privateDirectory(userDataDir, join(userDataDir, 'provider-cache')) }
   catch (error) { crashLogger.warn('provider-cache-dir-unavailable', error) }
+  let ytdlpConfigDir: string | null = null
+  try {
+    const candidate = containedPath(userDataDir, join(userDataDir, 'ytdlp-config'))
+    await ensurePrivateDirectory(candidate)
+    await cleanupStaleYtDlpConfigs(candidate)
+    ytdlpConfigDir = candidate
+  } catch (error) {
+    ytdlpConfigDir = null
+    crashLogger.warn('ytdlp-config-dir-unavailable', error)
+  }
   const toolContext = {
     ...(app.isPackaged ? { bundledDir: join(process.resourcesPath, 'tools') }
       : { providerDir: resolve(__dirname, '../../.packaging/tools/provider') }),
     managedYtdlp: () => managedYtdlp.activePath(),
     providerCacheHome,
+    ytdlpConfigDir,
   }
   const tools = new DesktopTools(toolSettings, toolContext, managedYtdlp, process.env, !app.isPackaged)
   const diagnostics = new AcquisitionDiagnostics({
@@ -878,6 +900,12 @@ async function start(): Promise<void> {
   const acquisition = new Acquisition({ buffer, logins: playbackLogins, diagnostics,
     runYtDlp: (url, adaptive, context, diagnostic) => ytdlp.resolve(url, adaptive, context, diagnostic), network: platform => network.mediaContext(platform),
     mediaInput: (url, headers, context, access) => gateway.register(url, headers, context, access), proxy, resolveDouyuRoom: offlineE2e ? roomResolver.resolve : undefined,
+    preferHardwareCodecs: () => {
+      const startupDisabled = startupGuard ? !startupGuard.hardwareAccelerationState().enabled : false
+      return !hardwareAccelerationDisabled
+        && !startupDisabled
+        && effectiveDecoderPreferenceState(decoderPreferences.get(), startupDisabled).effectiveMode !== 'software'
+    },
     ensureTools: async (platform) => {
       if (offlineE2e) throw new Error('默认离线测试禁止真实平台取流')
       await locateTool('ffmpeg', toolSettings, process.env, toolContext)
@@ -1022,13 +1050,14 @@ async function start(): Promise<void> {
       if (hiddenTestWindows) { contents.setFrameRate(60); contents.startPainting() }
       contents.setAudioMuted(true)
       const unregister = handlers?.registerWindow(contents)
+      const contextMenu = installContextMenu(contents, { window: created })
       const pipDocument = (url: string) => isAppOrigin(url) && ['/pip', '/pip/'].includes(new URL(url).pathname)
       installExternalNavigation(contents, url => shell.openExternal(url), pipDocument)
       contents.on('will-attach-webview', event => event.preventDefault())
       contents.on('render-process-gone', (_event, details) => backend?.pip.handleCrash(contents.id, details))
       created.on('focus', () => refreshRuntime())
       created.on('blur', () => refreshRuntime())
-      created.on('closed', () => { unregister?.(); if (pipWindow === created) pipWindow = null; refreshRuntime() })
+      created.on('closed', () => { contextMenu.dispose(); unregister?.(); if (pipWindow === created) pipWindow = null; refreshRuntime() })
       return { id: contents.id, load: () => created.loadURL('app://app/pip'), show: () => { if (!hiddenTestWindows && !created.isDestroyed()) created.show() },
         close: () => { if (!created.isDestroyed()) created.close() },
         resize: (width, height) => {
@@ -1169,14 +1198,14 @@ async function start(): Promise<void> {
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsAppPermission(permission, {
-      trustedWindow: isTrustedAppContents(contents),
+      trustedWindow: isTrustedAppContents(contents) || (isSecondaryPopoutContents(contents) && permission === 'fullscreen'),
       documentUrl: contents.isDestroyed() ? '' : contents.mainFrame.url,
       requestingUrl: details.requestingUrl, isMainFrame: details.isMainFrame,
     }))
   })
   session.defaultSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
     return allowsAppPermission(permission, {
-      trustedWindow: isTrustedAppContents(contents),
+      trustedWindow: isTrustedAppContents(contents) || (isSecondaryPopoutContents(contents) && permission === 'fullscreen'),
       documentUrl: !contents || contents.isDestroyed() ? '' : contents.mainFrame.url,
       requestingUrl: details.requestingUrl, requestingOrigin, isMainFrame: details.isMainFrame,
     })
@@ -1191,7 +1220,7 @@ async function start(): Promise<void> {
       else if (url.pathname.startsWith('/team-logo/')) response = teamLogoResponse(request, userDataDir, bundledLogoDir)
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
       else if (url.pathname === '/bilibili-emote') response = offlineE2e ? new Response(null, { status: 404 }) : await bilibiliEmoteResponse(request)
-      else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/'].includes(url.pathname)) {
+      else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/', SECONDARY_POPOUT_PATH, `${SECONDARY_POPOUT_PATH}/`].includes(url.pathname)) {
         response = await serveStatic(new Request(APP_URL, { method: request.method }), { root: clientDir })
       }
       else response = await serveStatic(request, { root: clientDir })
@@ -1231,10 +1260,17 @@ async function start(): Promise<void> {
     })
     return attempt
   }
+  const syncPlayerBackgroundThrottling = () => {
+    if (!playerWindow || playerWindow.isDestroyed() || playerWindow.webContents.isDestroyed()) return
+    const pipState = backend?.pip.state()
+    const pipLowPower = pipState?.phase === 'ready' && pipState.options.lowPower
+    const popoutActive = activeSecondaryPopout?.currentWindow() !== null && activeSecondaryPopout !== null
+    playerWindow.webContents.backgroundThrottling = Boolean(pipLowPower && !popoutActive)
+  }
   const applyPipPresentation = (state: ReturnType<NonNullable<typeof backend>['pip']['state']>) => {
     if (playerWindow && !playerWindow.isDestroyed() && !playerWindow.webContents.isDestroyed()) {
       playerWindow.webContents.setAudioMuted(state.audioOwner === 'pip')
-      playerWindow.webContents.backgroundThrottling = state.phase === 'ready' && state.options.lowPower
+      syncPlayerBackgroundThrottling()
     }
     if (pipWindow && !pipWindow.isDestroyed() && !pipWindow.webContents.isDestroyed()) {
       pipWindow.webContents.setAudioMuted(state.audioOwner !== 'pip')
@@ -1246,8 +1282,10 @@ async function start(): Promise<void> {
   }
   const runtime: DouyuRuntimeState = { foreground: false, locked: isLocked(), suspended: false }
   const refreshRuntime = () => {
+    const popoutWindow = activeSecondaryPopout?.currentWindow() ?? null
     runtime.foreground = primaryWindows().some(win => win.isFocused() && !win.isMinimized())
       || (!!pipWindow && !pipWindow.isDestroyed() && pipWindow.isFocused() && !pipWindow.isMinimized())
+      || (!!popoutWindow && !popoutWindow.isDestroyed() && popoutWindow.isFocused() && !popoutWindow.isMinimized())
     douyuTasks?.setRuntime({ ...runtime })
   }
   const lock = () => { runtime.locked = true; refreshRuntime() }
@@ -1340,7 +1378,44 @@ async function start(): Promise<void> {
     if (hiddenTestWindows) { winContents.setFrameRate(60); winContents.startPainting() }
     const releaseState = subscribeWindowState(created)
     const unregisterIpc = handlers!.registerWindow(winContents, { role })
-    installExternalNavigation(winContents, url => shell.openExternal(url))
+    const contextMenu = installContextMenu(winContents, { window: created })
+    let windowClosing = false
+    let popout: SecondaryPopoutController | null = null
+    if (!isStart) {
+      popout = createSecondaryPopoutController(winContents, {
+        hiddenTestWindows,
+        icon: join(__dirname, 'icon.png'),
+        titleTag: windowTitleTag,
+        screen,
+        ownerWindow: () => created,
+        boundsStore: secondaryPopoutBoundsStore,
+        isAuthorizedOwner: () => !quitting
+          && !windowClosing
+          && playerWindow === created
+          && !created.isDestroyed()
+          && !winContents.isDestroyed()
+          && !navigatingWindows.has(winContents.id)
+          && workspace.isPlayerSender(winContents.id)
+          && workspace.isPlayerPresented(),
+        getOwnerGeneration: () => windowDocumentGenerations.get(winContents.id) ?? -1,
+        onActiveChange: () => syncPlayerBackgroundThrottling(),
+        onWindowActivity: refreshRuntime,
+        onWindowStateChange: state => {
+          if (activeSecondaryPopout === popout) {
+            features.publish({ topic: 'secondary-popout-window-state', data: state })
+          }
+        },
+      })
+    }
+    if (popout) {
+      activeSecondaryPopout = popout
+      secondaryPopouts.add(popout)
+      winContents.on('did-create-window', (childWindow, details) => {
+        if (popout!.isPopoutOpenDetails(details)) popout!.attachCreatedWindow(childWindow, details)
+        else popout!.rejectUnexpectedWindow(childWindow)
+      })
+    }
+    installExternalNavigation(winContents, url => shell.openExternal(url), undefined, undefined, popout?.windowOpenHandler)
     winContents.on('will-attach-webview', event => event.preventDefault())
     const runtimeEvents = ['focus', 'blur', 'minimize', 'restore', 'show', 'hide'] as const
     const emitter: NodeJS.EventEmitter = created
@@ -1351,9 +1426,12 @@ async function start(): Promise<void> {
       crashLogger.warn('did-fail-load', undefined, { role, code, description })
       if (bootCompleted) void recoverRenderer(winContents, targetUrl)
     })
-    let windowClosing = false
-    created.on('close', () => { windowClosing = true })
+    created.on('close', () => {
+      windowClosing = true
+      popout?.close()
+    })
     winContents.on('render-process-gone', (_event, details) => {
+      popout?.close(true)
       navigatingWindows.add(winContents.id)
       bumpWindowGeneration(winContents.id)
       console.error(`Renderer exited (${role}): ${details.reason}, exitCode ${details.exitCode}`)
@@ -1410,15 +1488,22 @@ async function start(): Promise<void> {
       })
     })
     created.once('closed', () => {
+      if (popout) {
+        popout.dispose()
+        secondaryPopouts.delete(popout)
+        if (activeSecondaryPopout === popout) activeSecondaryPopout = null
+      }
       navigatingWindows.delete(winContents.id)
       windowDocumentGenerations.delete(winContents.id)
       retriedBundledWindows.delete(winContents.id)
       windowRecoveries.delete(winContents.id)
+      contextMenu.dispose()
       releaseState()
       unregisterIpc()
       for (const eventName of runtimeEvents) emitter.removeListener(eventName, refreshRuntime)
       if (isStart && startWindow === created) startWindow = null
       if (!isStart && playerWindow === created) playerWindow = null
+      syncPlayerBackgroundThrottling()
       refreshRuntime()
     })
     return {
@@ -1464,6 +1549,7 @@ async function start(): Promise<void> {
     createStartWindow: () => createManagedWindow('start'),
     createPlayerWindow: () => createManagedWindow('player'),
     cleanupPlayback: async () => {
+      try { activeSecondaryPopout?.close() } catch { /* Ignore close errors. */ }
       try { backend?.pip.close() } catch { /* Ignore close errors. */ }
       await Promise.allSettled([
         stopPlayerConnections(backend, peerSync),
@@ -1482,6 +1568,40 @@ async function start(): Promise<void> {
     },
   })
   features.register(createWorkspaceHandlers(workspace))
+  const requireAuthorizedPopoutController = (senderId: number | undefined): SecondaryPopoutController | null => {
+    const scope = senderContext.getStore()
+    if (
+      !scope
+      || senderId === undefined
+      || scope.senderId !== senderId
+      || !workspace.isPlayerSender(senderId)
+    ) {
+      throw new FeatureApiError('forbidden')
+    }
+    const owner = resolveOwnerWindow(scope)
+    if (!owner || owner !== playerWindow) {
+      throw new FeatureApiError('forbidden')
+    }
+    return activeSecondaryPopout
+  }
+  features.register({
+    getSecondaryPopoutWindowState: (args, context) => {
+      const controller = requireAuthorizedPopoutController(context.senderId)
+      if (args !== undefined) throw new FeatureApiError('invalid-arguments')
+      return controller?.getWindowState() ?? null
+    },
+    controlSecondaryPopoutWindow: (args, context) => {
+      const controller = requireAuthorizedPopoutController(context.senderId)
+      const action = parsePopoutWindowControlAction(args)
+      if (!action) throw new FeatureApiError('invalid-arguments')
+      if (!controller) throw new FeatureApiError('not-available')
+      const result = controller.invokeWindowControl(action)
+      if (!result.ok) {
+        throw new FeatureApiError(result.code === 'invalid-arguments' ? 'invalid-arguments' : 'not-available')
+      }
+      return result.value
+    },
+  })
   activePrimaryWindow = () => {
     const active = workspace.activePrimaryWindow()
     return active ? primaryWindowById(active.id) : null
@@ -1663,6 +1783,11 @@ async function start(): Promise<void> {
     activePrimaryWindow = () => null
     openMenuWindow = undefined
     beginWorkspaceQuit = undefined
+    for (const controller of [...secondaryPopouts]) {
+      try { controller.dispose() } catch { /* Ignore popout shutdown errors. */ }
+    }
+    secondaryPopouts.clear()
+    activeSecondaryPopout = null
     await workspace.dispose()
     releaseOnlineUpdate()
     peerSync.dispose()
@@ -1728,6 +1853,7 @@ async function start(): Promise<void> {
 }
 if (shouldBoot) {
   void app.whenReady().then(() => {
+    nativeTheme.themeSource = 'dark'
     if (hiddenTestWindows && process.platform === 'darwin') app.setActivationPolicy('prohibited')
     const template = applicationMenu(process.platform, showMenuOrMainWindow)
     Menu.setApplicationMenu(template ? Menu.buildFromTemplate(template) : null)

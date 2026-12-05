@@ -48,4 +48,31 @@ describe('external web navigation without app privileges', () => {
     await vi.waitFor(() => expect(f.failure).toHaveBeenCalledOnce())
     expect(f.failure).toHaveBeenCalledWith()
   })
+
+  it('delegates controlled popups to allowWindowOpen without falling back to external browser launch on allow or explicit deny', async () => {
+    const events = new EventEmitter()
+    let popup!: (details: { url: string; frameName?: string }) => { action: string }
+    const contents = Object.assign(events, {
+      getURL: () => 'app://app/player',
+      setWindowOpenHandler: (handler: typeof popup) => { popup = handler },
+    }) as unknown as WebContents
+    const open = vi.fn(async (_url: string) => {})
+    const allowWindowOpen = vi.fn((details: { url: string; frameName?: string }) => {
+      if (details.url === 'app://app/secondary-preview' && details.frameName === 'fy1sync-secondary-preview') {
+        return { action: 'allow' as const }
+      }
+      if (details.frameName === 'fy1sync-secondary-preview') {
+        return { action: 'deny' as const }
+      }
+      return null
+    })
+    installExternalNavigation(contents, open, undefined, undefined, allowWindowOpen as never)
+
+    expect(popup({ url: 'app://app/secondary-preview', frameName: 'fy1sync-secondary-preview' })).toEqual({ action: 'allow' })
+    expect(popup({ url: 'https://blocked.invalid/', frameName: 'fy1sync-secondary-preview' })).toEqual({ action: 'deny' })
+    expect(popup({ url: 'https://external.invalid/', frameName: '_blank' })).toEqual({ action: 'deny' })
+
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1))
+    expect(open).toHaveBeenCalledWith('https://external.invalid/')
+  })
 })

@@ -10,6 +10,7 @@ import type { SavedRoom, SavedRoomLiveEvent } from '../../electron/featureContra
 import type { MediaDescriptor, SourceRole } from '../core/types'
 import { sourceTitle } from './sources'
 import { savedRoomCanonicalKey, savedRoomKey } from '../core/savedRoomIdentity'
+import { isRtmpScheme } from '../core/rtmpUrl'
 import { displayError } from '../core/errorDetails'
 
 export type { SavedRoom }
@@ -159,7 +160,7 @@ export async function saveRoom(role: SourceRole, descriptor: MediaDescriptor): P
     input: descriptor.input,
     platform: descriptor.platform!,
     label,
-    ...(descriptor.platform === 'direct' && descriptor.directHeaders ? { headers: descriptor.directHeaders } : {}),
+    ...(descriptor.platform === 'direct' && !isRtmpScheme(descriptor.input) && descriptor.directHeaders ? { headers: descriptor.directHeaders } : {}),
   })
   if (!result.ok) return result.message
   orderGeneration++

@@ -8,13 +8,14 @@ export default defineConfig(({ command }) => ({
   root: rootDir,
   appType: 'spa',
   plugins: [react()],
+  assetsInclude: ['**/*.bin'],
   build: {
     outDir: 'dist/client',
     emptyOutDir: true,
     sourcemap: command === 'build' ? 'hidden' : false,
     chunkSizeWarningLimit: 700,
-    // The CSP allows fonts from the app only, not data: URLs, so no font may be inlined.
-    assetsInlineLimit: (file) => (/\.woff2?$/.test(file) ? false : undefined),
+    // The CSP allows fonts from the app only, and SPAN model weights must stay as a standalone binary asset.
+    assetsInlineLimit: (file) => (/\.(?:woff2?|bin)$/.test(file) ? false : undefined),
     rollupOptions: {
       output: {
         manualChunks(id) {

@@ -63,8 +63,8 @@ export function PipSettings(): React.ReactNode {
             onClick={() => void run(() => apiClient.feature('recoverEnhancedPip', undefined))}>恢复画面</button>
         </div>
       )}
-      {phase === 'failed' && state && <p className="note-warn"><ErrorText error={pipFailure(state)} message={state.message ?? '画中画已失败'} /></p>}
-      {(problem || error) && <p className="note-warn" role="alert"><ErrorText error={problem ? problemDetail ?? problem : errorDetail ?? error} message={problem || error} /></p>}
+      {phase === 'failed' && state && <p className="note-warn pip-error"><ErrorText error={pipFailure(state)} message={state.message ?? '画中画已失败'} /></p>}
+      {(problem || error) && <p className="note-warn pip-error" role="alert"><ErrorText error={problem ? problemDetail ?? problem : errorDetail ?? error} message={problem || error} /></p>}
     </div>
   )
 }

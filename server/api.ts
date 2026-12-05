@@ -1,9 +1,10 @@
 /** Main-process services without Electron imports or a network listener. */
 
 import { InvalidNetworkPreferencePatch, isDomesticRouting, type NetworkPreferencePatch, type NetworkPreferencesService } from '../electron/networkPreferences'
-import { DEFAULT_MEDIA_NETWORK, timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
-import { validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
+import { DEFAULT_MEDIA_NETWORK, isOptionalMediaBooleanKey, isOptionalMediaOptionKey, timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
+import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
 import { MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
+import { isRtmpScheme } from '../src/core/rtmpUrl'
 import { types as utilTypes } from 'node:util'
 import { diagnosticDetails } from './errorDetails'
 import { httpErrorDetails } from './httpError'
@@ -19,6 +20,7 @@ import { mediaRequestPolicy, type ProxyConfig } from './config'
 import { mediaChild, mediaEntry, type MediaAccess } from './mediaAccess'
 import { DanmakuRelay } from './danmaku/relay'
 import { detectPlatform, resolveStream, type PlatformKind, type ResolveResult } from './platforms'
+import { parseExcludeVideoCodecs, type YouTubeLowBitrateCodec } from './platforms/types'
 import { isYouTubeFormatFailure, isYouTubeRefusal, YOUTUBE_FORMAT_FAILURES, YOUTUBE_REFUSALS } from './platforms/youtube'
 import { checkUrlSyntax, ProxyError, safeFetch } from './safeFetch'
 import type { SourceRole } from '../src/core/types'
@@ -45,9 +47,9 @@ import { bilibiliEmoteUnique, bilibiliMessageReply, bilibiliMessageRoom, bilibil
 import { HardwareAccelerationError, type HardwareAccelerationService } from '../electron/startupGuard'
 
 export interface AcquisitionService {
-  resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions): Promise<ResolveResult>
+  resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions, confirmedRoom?: string, excludeVideoCodecs?: YouTubeLowBitrateCodec[]): Promise<ResolveResult>
   switchQuality(role: SourceRole, quality: string): Promise<ResolveResult>
-  stop(role: SourceRole): Promise<void>
+  stop(role: SourceRole, expected?: { expectedProducerId?: number; expectedBufferGeneration?: number; expectedUrl?: string }): Promise<void>
   subscribe(listener: (state: BufferState) => void): () => void
   login(platform: LoginPlatform): Promise<LoginResult>
   loginStatus(): Promise<LoginStatus>
@@ -132,7 +134,10 @@ function isNetworkPreferencePatch(value: unknown): value is NetworkPreferencePat
   const { domesticRouting, media, sourceRules } = value
   if (domesticRouting !== undefined && !isDomesticRouting(domesticRouting)) return false
   if (media !== undefined && (!record(media) || Object.entries(media).some(([key, field]) =>
-    key === 'sourceRules' || !Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) || field === undefined))) return false
+    key === 'sourceRules'
+    || (!Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaOptionKey(key))
+    || field === undefined
+    || (isOptionalMediaBooleanKey(key) && typeof field !== 'boolean')))) return false
   return sourceRules === undefined || (fields(sourceRules, ['upsert', 'remove'])
     && validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, sourceRules: sourceRules.upsert }) && Array.isArray(sourceRules.upsert)
     && Array.isArray(sourceRules.remove) && sourceRules.remove.every(origin => typeof origin === 'string'))
@@ -515,14 +520,30 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               if (!deps.networkPreferences) return fail('not-available', '网络设置不可用')
               try { return { ok: true, value: await deps.networkPreferences.patch(args.patch) } }
               catch (error) {
-                if (error instanceof InvalidNetworkPreferencePatch) return fail('invalid-arguments', '合并后的网络设置无效，请检查代理地址和来源规则')
+                if (error instanceof InvalidNetworkPreferencePatch) {
+                  const message = error.message && error.message !== 'Invalid network preferences'
+                    ? error.message
+                    : '合并后的网络设置无效，请检查代理地址和来源规则'
+                  return fail('invalid-arguments', message)
+                }
                 throw error
               }
             }
             if (!fields(args, ['domesticRouting'], ['media']) || !isDomesticRouting(args.domesticRouting)
-              || args.media !== undefined && !validMediaNetwork(args.media)) return fail('invalid-arguments', '网络设置无效')
-            return deps.networkPreferences ? { ok: true, value: await deps.networkPreferences.set(args.domesticRouting,
-              ...(args.media === undefined ? [] : [args.media])) } : fail('not-available', '网络设置不可用')
+              || args.media !== undefined && !validMediaNetwork(args.media, { allowMaskedProxy: true })) return fail('invalid-arguments', '网络设置无效')
+            if (!deps.networkPreferences) return fail('not-available', '网络设置不可用')
+            try {
+              return { ok: true, value: await deps.networkPreferences.set(args.domesticRouting,
+                ...(args.media === undefined ? [] : [args.media])) }
+            } catch (error) {
+              if (error instanceof InvalidNetworkPreferencePatch) {
+                const message = error.message && error.message !== 'Invalid network preferences'
+                  ? error.message
+                  : '网络设置无效'
+                return fail('invalid-arguments', message)
+              }
+              throw error
+            }
           }
           case 'getDecoderPreferences': {
             if (args !== undefined) return fail('invalid-arguments', '此接口不接受参数')
@@ -566,9 +587,13 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             }
           }
           case 'resolve': {
-            if (!fields(args, ['input'], ['platform', 'role', 'quality', 'preferAdaptive', 'direct'])) return fail('invalid-arguments', '媒体解析参数无效')
+            if (!fields(args, ['input'], ['platform', 'role', 'quality', 'preferAdaptive', 'direct', 'excludeVideoCodecs'])) return fail('invalid-arguments', '媒体解析参数无效')
             if (typeof args.input !== 'string' || args.input.trim().length === 0) {
               return fail('missing-input', '缺少要解析的地址或频道名')
+            }
+            const excludeVideoCodecs = parseExcludeVideoCodecs(args.excludeVideoCodecs)
+            if (excludeVideoCodecs === null) {
+              return fail('invalid-arguments', '视频编码排除参数无效')
             }
             if (args.input.length > MAX_MEDIA_INPUT_LENGTH || (args.platform !== undefined && !isPlatform(args.platform))
               || (args.role !== undefined && !isRole(args.role))
@@ -576,11 +601,17 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               || (args.quality !== undefined && (typeof args.quality !== 'string' || args.quality.length > 128))) {
               return fail('invalid-arguments', '媒体地址过长或平台参数无效')
             }
+            const input = args.input.trim()
+            if (isRtmpScheme(input) && /[\x00-\x1f\x7f]/.test(args.input)) {
+              return fail('invalid-arguments', '媒体地址包含无效控制字符')
+            }
+            if (isRtmpScheme(input) && hasExplicitDirectHeaders(args.direct)) {
+              return fail('invalid-arguments', 'RTMP 直播流不支持自定义 HTTP 请求头')
+            }
             const directOptions = validateDirectOptions(args.direct)
             if (directOptions === null) {
               return fail('invalid-arguments', '直链参数或请求头格式无效')
             }
-            const input = args.input.trim()
             if (directOptions && detectPlatform(input, args.platform as PlatformKind | undefined) !== 'direct') {
               return fail('invalid-arguments', '仅纯直播流直链支持自定义请求头与名称')
             }
@@ -588,11 +619,13 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               const role = args.role as SourceRole ?? 'official'
               const platform = args.platform as PlatformKind | undefined
               const quality = args.quality as string | undefined
-              const resolved = directOptions
-                ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions)
-                : args.preferAdaptive !== undefined
-                  ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean)
-                  : await deps.acquisition.resolve(input, platform, role, quality)
+              const resolved = excludeVideoCodecs
+                ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions, undefined, excludeVideoCodecs)
+                : directOptions
+                  ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions)
+                  : args.preferAdaptive !== undefined
+                    ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean)
+                    : await deps.acquisition.resolve(input, platform, role, quality)
               return { ok: true, value: sanitizedFailure(resolved) }
             }
             if (fixturePath(input) && (args.platform === undefined || args.platform === 'direct')) {
@@ -617,6 +650,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             const result = await resolveStream(input, resolverDeps, args.platform as PlatformKind | undefined)
             if (!result.ok) return { ok: true, value: sanitizedFailure(result) }
             const rawUrl = registered.get(result.stream.url) ?? result.stream.url
+            if (isRtmpScheme(rawUrl)) return fail('not-available', 'RTMP 直播流需要本地媒体缓冲服务支持')
             const target = checkUrlSyntax(rawUrl, mediaRequestPolicy(deps.proxy))
             if (!target.ok) return fail(target.reason, streamFailureForCode(target.reason)?.message ?? '媒体地址被应用的安全策略拒绝')
             if (target.url.username || target.url.password) return fail('invalid-url', '媒体地址不能包含登录凭据')
@@ -631,8 +665,29 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             return { ok: true, value: sanitizedFailure(await deps.acquisition.switchQuality(args.role, args.quality)) }
           }
           case 'stopBuffer': {
-            if (!fields(args, ['role']) || !isRole(args.role)) return fail('invalid-arguments', '片源角色无效')
-            await deps.acquisition?.stop(args.role)
+            if (!fields(args, ['role'], ['expectedProducerId', 'expectedBufferGeneration', 'expectedUrl']) || !isRole(args.role)) {
+              return fail('invalid-arguments', '片源角色无效')
+            }
+            const expectedProducerId = args.expectedProducerId
+            if (expectedProducerId !== undefined
+              && (typeof expectedProducerId !== 'number' || !Number.isInteger(expectedProducerId) || expectedProducerId < 0)) {
+              return fail('invalid-arguments', '生产者标识无效')
+            }
+            const expectedBufferGeneration = args.expectedBufferGeneration
+            if (expectedBufferGeneration !== undefined
+              && (typeof expectedBufferGeneration !== 'number' || !Number.isInteger(expectedBufferGeneration) || expectedBufferGeneration < 0)) {
+              return fail('invalid-arguments', '缓冲代次无效')
+            }
+            const expectedUrl = args.expectedUrl
+            if (expectedUrl !== undefined && (typeof expectedUrl !== 'string' || expectedUrl.length === 0 || expectedUrl.length > 512)) {
+              return fail('invalid-arguments', '缓冲地址无效')
+            }
+            await deps.acquisition?.stop(
+              args.role,
+              (expectedProducerId !== undefined || expectedBufferGeneration !== undefined || expectedUrl !== undefined)
+                ? { expectedProducerId, expectedBufferGeneration, expectedUrl }
+                : undefined,
+            )
             return { ok: true, value: { ok: true } }
           }
           case 'loginStatus': {

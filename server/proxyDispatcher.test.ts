@@ -490,4 +490,38 @@ describe('proxy dispatcher transport', () => {
       expect(rejected).toBe('errored-or-closed')
     }
   })
+
+  it.each([
+    ['username-only', 'http', 'some%20user:', 'some user:'],
+    ['password-only', 'http', ':tok%3Aen', ':tok:en'],
+    ['password-only-https', 'https', ':tok%3Aen', ':tok:en'],
+  ] as const)('sends explicit Basic Proxy-Authorization for %s credentials over %s proxy', async (_label, scheme, encoded, decoded) => {
+    const target = await listen(createHttpServer((_request, response) => response.end('authed-ok')))
+    const authHeaders: Array<string | undefined> = []
+    const upstreams = new Set<Socket>()
+    const server = scheme === 'https'
+      ? createHttpsServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT })
+      : createHttpServer()
+    server.on('connect', (request, socket, head) => {
+      authHeaders.push(request.headers['proxy-authorization'])
+      const upstream = connect(target.port, '127.0.0.1')
+      upstreams.add(upstream); upstream.on('close', () => upstreams.delete(upstream))
+      upstream.on('error', () => socket.destroy()); socket.on('close', () => upstream.destroy())
+      upstream.once('connect', () => {
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (head.length) upstream.write(head)
+        socket.pipe(upstream); upstream.pipe(socket)
+      })
+    })
+    const proxy = await listen(server)
+    cleanup.push(async () => { for (const socket of upstreams) socket.destroy() })
+    const route = createProxyDispatcher(
+      { kind: 'http', proxyUrl: `${scheme}://${encoded}@127.0.0.1:${proxy.port}` },
+      1000,
+      { connections: 1, tls: scheme === 'https' ? { verifyProxyTls: false } : {} },
+    )
+    owned.push(route)
+    expect(await (await undiciFetch('http://unresolvable.fixture.invalid/live', { dispatcher: route })).text()).toBe('authed-ok')
+    expect(authHeaders).toEqual([`Basic ${Buffer.from(decoded).toString('base64')}`])
+  })
 })

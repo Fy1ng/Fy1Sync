@@ -1221,4 +1221,87 @@ describe('split layout', () => {
     localStorage.setItem('studio.extraStreams.view.v1', JSON.stringify({ mode: 'grid', ratio: 2 }))
     expect(readLayoutPreference()).toEqual(initial)
   })
+
+  it('strips HTTP headers from RTMP extra-stream inputs while preserving custom labels', () => {
+    expect(openInputFor('rtmps://edge.example.com/live/SECRET_KEY', 'douyu', {
+      label: '同屏 RTMP',
+      headers: { Referer: 'https://should-not-send.example/' },
+    })).toEqual({
+      input: 'rtmps://edge.example.com/live/SECRET_KEY',
+      platform: 'direct',
+      direct: { label: '同屏 RTMP' },
+    })
+    expect(openInputFor('rtmp://edge.example.com/live/SECRET_KEY', 'douyu', {
+      headers: { Referer: 'https://should-not-send.example/' },
+    })).toEqual({
+      input: 'rtmp://edge.example.com/live/SECRET_KEY',
+    })
+  })
+
+  it('proactively passes unsupported YouTube codecs on openInputFor and falls back in-place via restartStreamSession on AV1/VP9 decode failure', async () => {
+    // 1. Proactive MediaSource.isTypeSupported gating attaches excludeVideoCodecs for YouTube.
+    vi.stubGlobal('MediaSource', {
+      isTypeSupported: (mime: string) => !mime.includes('av01'),
+    })
+    expect(openInputFor('https://www.youtube.com/watch?v=abcdefghijk', 'douyu')).toEqual({
+      input: 'https://www.youtube.com/watch?v=abcdefghijk',
+      excludeVideoCodecs: ['av1'],
+    })
+
+    // 2. Reactive StreamWindow AV1 decode failure invokes restartStreamSession({ id, excludeVideoCodecs: ['av1'] })
+    // and reloads when bufferGeneration bumps on the same URL.
+    vi.stubGlobal('MediaSource', { isTypeSupported: () => true })
+    const ytUrl = 'app://app/buffer/session/extra/gen1/index.m3u8'
+    sessions = [view(ID, {
+      input: 'https://www.youtube.com/watch?v=abcdefghijk',
+      bufferGeneration: 1,
+      stream: {
+        platform: 'youtube', url: ytUrl, kind: 'hls', label: 'YouTube 直播', channel: 'abcdefghijk', requiresProxy: false,
+        quality: '399', videoCodec: 'av1', bufferGeneration: 1,
+        qualities: [
+          { id: '399', label: '1080p60', height: 1080, fps: 60, adaptive: true, videoCodec: 'av1' },
+          { id: '301', label: '1080p60', height: 1080, fps: 60 },
+        ],
+      },
+    })]
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getStreamSessions') return { ok: true, value: snapshot() }
+      if (method === 'getEnhancedPip') return { ok: true, value: { phase: 'closed', streamId: null } }
+      if (method === 'restartStreamSession') {
+        const nextView = view(ID, {
+          input: 'https://www.youtube.com/watch?v=abcdefghijk',
+          bufferGeneration: 2,
+          stream: {
+            platform: 'youtube', url: ytUrl, kind: 'hls', label: 'YouTube 直播', channel: 'abcdefghijk', requiresProxy: false,
+            quality: '301', bufferGeneration: 2,
+            qualities: [{ id: '301', label: '1080p60', height: 1080, fps: 60 }],
+          },
+        })
+        sessions = [nextView]
+        return { ok: true, value: nextView }
+      }
+      return { ok: false, code: 'unexpected', message: method }
+    })
+
+    renderStreams(false)
+    await flush()
+    await waitFor(() => expect(fakes.created.length).toBeGreaterThanOrEqual(1))
+    const media = fakes.created[0]!
+    expect(media.load).toHaveBeenCalledTimes(1)
+
+    // Simulate fatal AV1 decode error on video element.
+    act(() => {
+      Object.defineProperty(media.video, 'error', { configurable: true, value: { code: 3, message: 'MEDIA_ERR_DECODE' } })
+      media.video.dispatchEvent(new Event('error'))
+      Object.defineProperty(media.video, 'error', { configurable: true, value: null })
+    })
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('restartStreamSession', {
+      id: ID,
+      excludeVideoCodecs: ['av1'],
+    }))
+    // Same URL with bumped bufferGeneration=2 reloads cleanly.
+    await waitFor(() => expect(media.load).toHaveBeenCalledTimes(2))
+    expect(screen.getByText(/YouTube AV1 解码异常/)).toBeInTheDocument()
+  })
 })

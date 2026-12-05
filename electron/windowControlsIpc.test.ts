@@ -113,4 +113,59 @@ describe('window IPC sender ownership', () => {
     expect(f.main.native.close).not.toHaveBeenCalled()
     expect(f.invoke).not.toHaveBeenCalled()
   })
+
+  it('strictly restricts secondary popout window control methods and state events to player even under permissive restricted grants', async () => {
+    let publishFeature: ((event: { topic: string; data: unknown }) => void) | null = null
+    const start = windowFixture(3)
+    const restricted = windowFixture(4)
+    const player = windowFixture(1)
+    const handlers = new Map<string, (...args: any[]) => any>()
+    const ipc = {
+      handle: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler),
+      removeHandler: (name: string) => handlers.delete(name),
+    } as unknown as IpcMain
+    const invoke = vi.fn(async () => ({ ok: true, value: { maximized: false, fullscreen: false, focused: true } }))
+    const service = {
+      invoke,
+      relay: { subscribe: vi.fn() },
+      subscribeFeatures: (listener: (event: { topic: string; data: unknown }) => void) => {
+        publishFeature = listener
+        return () => { publishFeature = null }
+      },
+    } as unknown as DesktopService
+    const installed = installIpcHandlers(ipc, player.contents, service, {
+      allowMethod: () => true,
+      allowEvent: () => true,
+    })
+    disposals.push(() => installed.dispose())
+    installed.registerWindow(start.contents, { role: 'start' })
+    installed.registerWindow(restricted.contents, { role: 'restricted' })
+
+    const call = (contents: WebContents, method: string, args?: unknown) =>
+      handlers.get('stream-syncer:invoke')!({ sender: contents, senderFrame: contents.mainFrame } as IpcMainInvokeEvent, method, args)
+
+    // Both start and restricted (even with allowMethod: () => true) are blocked before reaching service.invoke.
+    for (const deniedWindow of [start.contents, restricted.contents]) {
+      expect(await call(deniedWindow, 'getSecondaryPopoutWindowState')).toMatchObject({ ok: false, code: 'forbidden' })
+      expect(await call(deniedWindow, 'controlSecondaryPopoutWindow', { action: 'close' })).toMatchObject({ ok: false, code: 'forbidden' })
+    }
+    expect(invoke).not.toHaveBeenCalled()
+
+    // Existing restricted (/pip) grants for ordinary methods remain unaffected.
+    expect(await call(restricted.contents, 'getEnhancedPip')).toMatchObject({ ok: true })
+    expect(invoke).toHaveBeenCalledTimes(1)
+
+    // Player is permitted and receives trusted senderId context.
+    expect(await call(player.contents, 'getSecondaryPopoutWindowState')).toMatchObject({ ok: true })
+    expect(await call(player.contents, 'controlSecondaryPopoutWindow', { action: 'minimize' })).toMatchObject({ ok: true })
+    expect(invoke).toHaveBeenNthCalledWith(2, 'getSecondaryPopoutWindowState', undefined, { senderId: 1 })
+    expect(invoke).toHaveBeenNthCalledWith(3, 'controlSecondaryPopoutWindow', { action: 'minimize' }, { senderId: 1 })
+
+    // `secondary-popout-window-state` feature events deliver ONLY to player, never start or restricted.
+    const statePayload = { topic: 'secondary-popout-window-state', data: { maximized: true, fullscreen: false, focused: true } }
+    publishFeature!(statePayload)
+    expect(player.contents.send).toHaveBeenCalledExactlyOnceWith('stream-syncer:features', statePayload)
+    expect(start.contents.send).not.toHaveBeenCalled()
+    expect(restricted.contents.send).not.toHaveBeenCalled()
+  })
 })
