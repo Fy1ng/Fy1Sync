@@ -545,8 +545,17 @@ button {
   z-index: -1;
 }
 
+/* Keep the secondary <video> live-painted (not opacity:0 / behind stage) while mirrored into the popout. */
+.studio .pip-parked.is-live {
+  width: 2px;
+  height: 2px;
+  opacity: 0.001;
+  contain: strict;
+  z-index: 1;
+}
+
 /* Chrome fades as a whole, so nothing is ever half there. */
-.studio :is(.topbar, .dock, .pip-hide) {
+.studio :is(.topbar, .dock, .pip-actions) {
   transition: opacity 220ms var(--ease), transform 220ms var(--ease);
 }
 
@@ -628,6 +637,15 @@ button {
 
 .studio .chip-wrap > .icon-btn {
   flex: none;
+}
+
+.studio .chip-wrap > .icon-btn.is-active {
+  color: var(--ink);
+  background: var(--chalk);
+}
+
+.studio .chip-wrap > .icon-btn.is-active:hover {
+  background: #fff;
 }
 
 .studio .chip {
@@ -1033,11 +1051,18 @@ button {
   height: 13px;
 }
 
-.studio .pip-hide {
+.studio .pip-actions {
   position: absolute;
   top: 6px;
   right: 6px;
   z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  opacity: 0;
+}
+
+.studio .pip-action {
   display: grid;
   place-items: center;
   width: 28px;
@@ -1047,33 +1072,32 @@ button {
   border: 1px solid var(--line-2);
   border-radius: 50%;
   box-shadow: 0 2px 8px rgb(0 0 0 / 45%);
-  opacity: 0;
+  transition: background 140ms var(--ease), border-color 140ms var(--ease);
 }
 
-.studio .pip-hide .icon {
+.studio .pip-action .icon {
   width: 14px;
   height: 14px;
 }
 
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .pip:not(:hover):not(:focus-within) .pip-hide {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .pip:not(:hover):not(:focus-within) .pip-actions {
   pointer-events: none;
 }
 
-.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) .pip:not(:hover):not(:focus-within) .pip-hide {
+.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) .pip:not(:hover):not(:focus-within) .pip-action {
   backdrop-filter: none;
 }
 
-.studio .theater[data-chrome='on'] .pip-hide {
+.studio .theater[data-chrome='on'] .pip-actions {
   opacity: 0.78;
 }
 
-.studio .pip:hover .pip-hide,
-.studio .pip-hide:hover,
-.studio .pip-hide:focus-visible {
+.studio .pip:hover .pip-actions,
+.studio .pip:focus-within .pip-actions {
   opacity: 1;
 }
 
-.studio .pip-hide:hover {
+.studio .pip-action:hover {
   background: rgb(42 42 46 / 95%);
   border-color: rgb(255 255 255 / 32%);
 }

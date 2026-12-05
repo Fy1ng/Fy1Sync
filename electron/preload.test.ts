@@ -89,9 +89,13 @@ describe('window controls preload boundary', () => {
     expect(bridge.platform).toBe(process.platform)
     await expect(bridge.invoke('getWindowState', undefined)).resolves.toMatchObject({ ok: true })
     await expect(bridge.invoke('windowControl', { action: 'minimize' })).resolves.toMatchObject({ ok: true })
+    await expect(bridge.invoke('getSecondaryPopoutWindowState', undefined)).resolves.toMatchObject({ ok: true })
+    await expect(bridge.invoke('controlSecondaryPopoutWindow', { action: 'exit-fullscreen' })).resolves.toMatchObject({ ok: true })
     expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
       ['stream-syncer:invoke', 'getWindowState', undefined],
       ['stream-syncer:invoke', 'windowControl', { action: 'minimize' }],
+      ['stream-syncer:invoke', 'getSecondaryPopoutWindowState', undefined],
+      ['stream-syncer:invoke', 'controlSecondaryPopoutWindow', { action: 'exit-fullscreen' }],
     ])
   })
 

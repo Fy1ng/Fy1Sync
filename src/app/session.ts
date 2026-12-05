@@ -512,6 +512,8 @@ export class Session {
   } | null = null
   private syncingLiveForAlign = false
   private pipPresentationReduced = false
+  private pipLowPowerRequested = false
+  private secondaryPopoutActive = false
   private enhancedPipPhase: EnhancedPipPhase = hasDesktopBridge() ? 'unknown' : 'closed'
   private pipAudioOwnerPhase: EnhancedPipPhase = hasDesktopBridge() ? 'unknown' : 'closed'
   private pipAudioOwnerValue: 'main' | 'pip' | 'pending' = hasDesktopBridge() ? 'pending' : 'main'
@@ -3380,8 +3382,20 @@ export class Session {
     })
   }
   returnPlaybackToLive(role: SourceRole): Promise<boolean> { return this.syncPlaybackToLive(role) }
-  /** Native PiP owns presentation; stop expensive recognition while the opt-in mode is active. */
+  /** Native PiP owns presentation; stop expensive recognition while the opt-in mode is active and no secondary popout needs live sync. */
   setPresentationReduced(reduced: boolean): void {
+    if (this.disposed || this.pipLowPowerRequested === reduced) return
+    this.pipLowPowerRequested = reduced
+    this.applyEffectivePresentationReduced()
+  }
+  /** Keep secondary video observation and frame sync active whenever the secondary preview popout is open. */
+  setSecondaryPopoutActive(active: boolean): void {
+    if (this.disposed || this.secondaryPopoutActive === active) return
+    this.secondaryPopoutActive = active
+    this.applyEffectivePresentationReduced()
+  }
+  private applyEffectivePresentationReduced(): void {
+    const reduced = this.pipLowPowerRequested && !this.secondaryPopoutActive
     if (this.disposed || this.pipPresentationReduced === reduced) return
     this.pipPresentationReduced = reduced
     this.resetPlaybackObservation()
