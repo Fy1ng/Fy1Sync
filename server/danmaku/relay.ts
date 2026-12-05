@@ -15,13 +15,14 @@ import { BilibiliRoomMetrics, summarizeBilibiliRoom } from '../platforms/bilibil
 import type { BilibiliChatMessage } from './bilibiliEvents'
 import type { HuyaOnTvSnapshot } from '../platforms/huyaOnTv'
 import { danmakuRoom, type ChatMessage, type DanmakuClient, type DanmakuClientDeps,
-  type DanmakuClientEvents, type DanmakuPlatform, type DanmakuState, type RoomSignal } from './types'
+  type DanmakuClientEvents, type DanmakuPlatform, type DanmakuState, type HuyaLiveMessageMeta, type RoomSignal } from './types'
 
 /** Grace period before dropping an idle room, so a page reload reuses the connection. */
 const IDLE_CLOSE_MS = 10_000
 /** Bound the replay buffer; danmaku is worthless once it is minutes old. */
 const REPLAY_LIMIT = 50
 const SUPER_CHAT_LIMIT = 200
+const MAX_LIVE_DELIVERIES = 512
 export const MAX_ROOMS = 64
 export type RawDanmakuEvent = { platform: DanmakuPlatform } & ({ type: 'message'; message: ChatMessage }
   | { type: 'signal'; signal: RoomSignal }
@@ -36,8 +37,13 @@ export type DanmakuRelayDeps = DanmakuClientDeps & {
 
 type Subscriber = {
   id: number
-  write: (event: string, data: unknown) => void
+  write: (event: string, data: unknown, meta?: HuyaLiveMessageMeta) => boolean | void
   close: () => void
+}
+
+type LiveDeliveryRecord = {
+  accountEpoch: number
+  subscribers: Set<number>
 }
 
 type Room = {
@@ -45,6 +51,7 @@ type Room = {
   client: DanmakuClient
   subscribers: Map<number, Subscriber>
   recent: ChatMessage[]
+  liveDeliveries: Map<number, LiveDeliveryRecord>
   state: DanmakuState
   detail?: string
   idleTimer: unknown
@@ -142,8 +149,9 @@ export class DanmakuRelay {
 
     const currentRoom = room
     return () => {
-      if (currentRoom.subscribers.delete(id) && currentRoom.subscribers.size === 0) {
-        this.scheduleIdleClose(currentRoom)
+      if (currentRoom.subscribers.delete(id)) {
+        for (const delivery of currentRoom.liveDeliveries.values()) delivery.subscribers.delete(id)
+        if (currentRoom.subscribers.size === 0) this.scheduleIdleClose(currentRoom)
       }
     }
   }
@@ -154,6 +162,7 @@ export class DanmakuRelay {
     for (const room of rooms) {
       if (room.idleTimer !== null) this.clearTimer(room.idleTimer)
       room.idleTimer = null
+      room.liveDeliveries.clear()
       room.client.close()
       for (const subscriber of room.subscribers.values()) {
         try { subscriber.close() } catch { /* A destroyed renderer must not interrupt teardown. */ }
@@ -167,6 +176,7 @@ export class DanmakuRelay {
     for (const room of this.rooms.values()) {
       if (!room.key.startsWith(`${platform}:`)) continue
       room.recent = []
+      room.liveDeliveries.clear()
       room.bilibiliObserved = []
       room.bilibiliSuperChats = []
       room.bilibiliTruncated = false
@@ -180,6 +190,7 @@ export class DanmakuRelay {
     const room = this.rooms.get(danmakuRoom(roomId).key)
     if (!room || room.subscribers.size === 0) return false
     room.recent = []
+    room.liveDeliveries.clear()
     room.client.close()
     room.client.connect()
     return true
@@ -191,6 +202,7 @@ export class DanmakuRelay {
       key: identity.key,
       subscribers: new Map(),
       recent: [],
+      liveDeliveries: new Map(),
       state: 'connecting',
       idleTimer: null,
       bilibiliObserved: [],
@@ -201,13 +213,46 @@ export class DanmakuRelay {
     }
     const normalize = (message: ChatMessage): ChatMessage => ({ ...message, platform: identity.platform, room: identity.external })
     const events: DanmakuClientEvents = {
-      onMessage: (message) => {
+      onMessage: (message, meta) => {
         if (identity.platform === 'bilibili' && (message.room !== identity.external
           || (message.superChat && room.removedSuperChats.has(message.superChat.id)))) return
-        message = normalize(message)
-        room.recent.push(message)
+        const clean = normalize(message)
+        room.recent.push(clean)
         if (room.recent.length > REPLAY_LIMIT) room.recent.shift()
-        this.broadcast(room, 'danmaku', message)
+        if (identity.platform === 'huya' && meta && meta.accountEpoch !== null) {
+          const delivered = this.broadcast(room, 'danmaku', clean, meta)
+          if (delivered.size > 0) {
+            if (room.liveDeliveries.size >= MAX_LIVE_DELIVERIES) {
+              const oldest = room.liveDeliveries.keys().next().value
+              if (oldest !== undefined) room.liveDeliveries.delete(oldest)
+            }
+            room.liveDeliveries.set(meta.deliveryToken, { accountEpoch: meta.accountEpoch, subscribers: delivered })
+          }
+          return
+        }
+        this.broadcast(room, 'danmaku', clean)
+      },
+      onMessageMeta: meta => {
+        if (identity.platform !== 'huya' || meta.room !== identity.room) return
+        const delivery = room.liveDeliveries.get(meta.deliveryToken)
+        if (!delivery || delivery.accountEpoch !== meta.accountEpoch) return
+        const outboundMeta = { ...meta, room: identity.external }
+        let dropped = false
+        for (const subscriberId of [...delivery.subscribers]) {
+          const subscriber = room.subscribers.get(subscriberId)
+          if (!subscriber) {
+            delivery.subscribers.delete(subscriberId)
+            continue
+          }
+          try {
+            subscriber.write('huya-echo-meta', outboundMeta)
+          } catch {
+            room.subscribers.delete(subscriberId)
+            delivery.subscribers.delete(subscriberId)
+            dropped = true
+          }
+        }
+        if (dropped && room.subscribers.size === 0) this.scheduleIdleClose(room)
       },
       onObservedMessage: message => {
         if (identity.platform === 'bilibili' && message.platform === 'bilibili' && message.room === identity.external) {
@@ -271,17 +316,21 @@ export class DanmakuRelay {
     return room
   }
 
-  private broadcast(room: Room, event: string, data: unknown): void {
+  private broadcast(room: Room, event: string, data: unknown, meta?: HuyaLiveMessageMeta): Set<number> {
+    const delivered = new Set<number>()
     let dropped = false
     for (const subscriber of room.subscribers.values()) {
       try {
-        subscriber.write(event, data)
+        const sent = meta !== undefined ? subscriber.write(event, data, meta) : subscriber.write(event, data)
+        if (sent === true) delivered.add(subscriber.id)
       } catch {
         room.subscribers.delete(subscriber.id)
+        for (const record of room.liveDeliveries.values()) record.subscribers.delete(subscriber.id)
         dropped = true
       }
     }
     if (dropped && room.subscribers.size === 0) this.scheduleIdleClose(room)
+    return delivered
   }
 
   private observeRaw(event: RawDanmakuEvent): void {

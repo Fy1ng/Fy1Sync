@@ -24,6 +24,8 @@ export interface WindowState { maximized: boolean; fullscreen: boolean; focused:
 export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, BrowserImportMethods {
   getDouyinSendState: { args: undefined | { refresh: true }; result: import('../src/core/douyinMessage').DouyinSendState }
   sendDouyinMessage: { args: import('../src/core/douyinMessage').DouyinMessageInput; result: import('../src/core/douyinMessage').DouyinMessageOutcome }
+  getHuyaSendState: { args: undefined | { refresh: true }; result: import('../src/core/huyaMessage').HuyaSendState }
+  sendHuyaMessage: { args: import('../src/core/huyaMessage').HuyaMessageInput; result: import('../src/core/huyaMessage').HuyaMessageOutcome }
   getPlatformSendState: { args: { room: string; refresh?: true }; result: import('../src/core/bilibiliMessage').PlatformSendState }
   sendPlatformMessage: { args: import('../src/core/bilibiliMessage').PlatformMessageInput; result: import('../src/core/bilibiliMessage').PlatformMessageOutcome }
   windowControl: { args: { action: 'minimize' | 'toggle-maximize' | 'close' }; result: WindowState }

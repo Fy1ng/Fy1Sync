@@ -129,10 +129,14 @@ describe('Huya sources', () => {
     await waitFor(() => expect(connect).toHaveBeenCalledWith(`huya:${sourceRoom ?? 'kpl'}`, 'commentary', 'kpl'))
   })
 
-  it('keeps Huya chat read-only in the drawer and its row menu while retaining copy and local blocking', async () => {
+  it('mounts only the dedicated Huya composer while keeping Douyu actions and row menus isolated', async () => {
     // The list draws only the rows that fit; jsdom lays nothing out, so give it a viewport.
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600)
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(320)
+    vi.spyOn(apiClient, 'getHuyaSendState').mockResolvedValue({
+      ok: true,
+      value: { loggedIn: false, canSend: false, loginState: 'signed-out', accountEpoch: 1, nextAllowedAt: null, message: '登录虎牙后可发送弹幕' },
+    })
     const session = makeSession()
     session.connectDanmaku('huya:660000')
     relay?.({ event: 'state', data: { state: 'connected', room: 'huya:660000' } })
@@ -144,8 +148,9 @@ describe('Huya sources', () => {
     </DanmakuActionsProvider></ComposerProvider>)
     await act(async () => { await Promise.resolve() })
     expect(screen.getByText('虎牙聊天')).toBeInTheDocument()
-    expect(screen.queryByRole('textbox')).toBeNull()
-    expect(screen.queryByRole('button', { name: '发送' })).toBeNull()
+    expect(screen.getByRole('form', { name: '虎牙弹幕发送' })).toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: '虎牙弹幕内容' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
     expect(screen.queryByRole('button', { name: /\+1/ })).toBeNull()
     expect(screen.getByRole('button', { name: '房间数据' })).toBeVisible()
     expect(screen.queryByRole('button', { name: '弹幕记录与收藏' })).toBeNull()

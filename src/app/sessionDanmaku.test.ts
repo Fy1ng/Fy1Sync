@@ -768,4 +768,172 @@ describe('Session danmaku and sync', () => {
     session.pushDanmaku({ text: '好球', user: 'u3', color: '#fff' })
     expect(session.drainDanmaku()).toHaveLength(1)
   })
+
+  it('reconciles Huya 0ms optimistic send across both echo orders, late huya-echo-meta, retractions, filters/merges, and peerWaitHold', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      let clock = 50_000
+      const engine = new MediaEngine()
+      const session = new Session({ engine, storage: memoryStorage(), createSampler: () => null, now: () => clock })
+      sessions.push(session)
+      session.connectDanmaku('huya:660000')
+      const sub = StubDanmakuSubscription.instances.at(-1)!
+      sub.emit('state', { room: 'huya:660000', state: 'connected' })
+
+      const overlayEvents: Array<{ kind: string; id: string; message?: { id: string; user: string; optimisticHuya?: boolean } }> = []
+      session.subscribeHuyaOverlayEvents(event => overlayEvents.push(event))
+
+      // 1) 0ms optimistic send appears immediately in chatHistory and drainDanmaku WITHOUT incrementing chatTotal.
+      const id1 = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '好球1', user: '本地昵称', accountEpoch: 1 })
+      expect(id1).not.toBeNull()
+      expect(session.chatHistory()).toMatchObject([{ id: id1, text: '好球1', user: '本地昵称', optimisticHuya: true }])
+      expect(session.chatCount()).toBe(0)
+      const immediate1 = session.drainDanmaku()
+      expect(immediate1.map(m => m.id)).toEqual([id1])
+      session.markHuyaOverlaySpawned(id1!)
+
+      // Confirm with echoKey + server nickname -> upgrades temp row/bullet; then real broadcast arrives -> replaces in-place, chatTotal = 1, upgrades bullet, drops dup!
+      session.confirmHuyaOptimisticSend({ localId: id1!, accountEpoch: 1, echoKey: 'ek-1', nickname: '回执真昵称' })
+      expect(session.chatHistory()[0]?.user).toBe('回执真昵称')
+      sub.emit('danmaku', {
+        room: 'huya:660000',
+        platform: 'huya',
+        text: '好球1',
+        username: '回执真昵称',
+        receivedAt: clock,
+        huyaDeliveryToken: 10,
+        huyaAccountEpoch: 1,
+        huyaEchoKey: 'ek-1',
+      })
+      expect(session.drainDanmaku()).toEqual([]) // Already on-screen: upgraded in-place, no duplicate bullet!
+      expect(session.chatHistory()).toHaveLength(1)
+      expect(session.chatHistory()[0]?.optimisticHuya).toBeUndefined()
+      expect(session.chatCount()).toBe(1)
+      expect(overlayEvents.at(-1)).toMatchObject({ kind: 'upgrade', id: id1, message: { user: '回执真昵称' } })
+
+      // Duplicate with same echoKey MUST be dropped completely.
+      sub.emit('danmaku', {
+        room: 'huya:660000',
+        platform: 'huya',
+        text: '好球1',
+        username: '回执真昵称',
+        receivedAt: clock,
+        huyaDeliveryToken: 11,
+        huyaAccountEpoch: 1,
+        huyaEchoKey: 'ek-1',
+      })
+      expect(session.drainDanmaku()).toEqual([])
+      expect(session.chatHistory()).toHaveLength(1)
+      expect(session.chatCount()).toBe(1)
+
+      // 2) Real arrives FIRST with ONLY huyaDeliveryToken -> spawns -> late huya-echo-meta attaches echoKey -> confirm retracts temp!
+      const id2 = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '延迟元信息', user: '回执真昵称', accountEpoch: 1 })!
+      expect(session.drainDanmaku().map(m => m.id)).toEqual([id2])
+      session.markHuyaOverlaySpawned(id2)
+      sub.emit('danmaku', {
+        room: 'huya:660000',
+        platform: 'huya',
+        text: '延迟元信息',
+        username: '回执真昵称',
+        receivedAt: clock,
+        huyaDeliveryToken: 20,
+        huyaAccountEpoch: 1,
+      })
+      const spawnedReal2 = session.drainDanmaku()
+      expect(spawnedReal2).toHaveLength(1)
+      session.markHuyaOverlaySpawned(spawnedReal2[0]!.id)
+      sub.emit('huya-echo-meta', {
+        room: 'huya:660000',
+        huyaDeliveryToken: 20,
+        huyaAccountEpoch: 1,
+        huyaEchoKey: 'ek-2',
+      })
+      session.confirmHuyaOptimisticSend({ localId: id2, accountEpoch: 1, echoKey: 'ek-2' })
+      expect(session.chatHistory().filter(m => m.text === '延迟元信息')).toHaveLength(1)
+      expect(session.chatHistory().find(m => m.id === id2)).toBeUndefined()
+      expect(session.chatCount()).toBe(2)
+      expect(overlayEvents.at(-1)).toEqual({ kind: 'retract', id: id2 })
+
+      // 3) Accepted WITHOUT echoKey, failure retraction, and TTL expiry NEVER decrement chatTotal.
+      const idNoKey = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '无键回执', user: '回执真昵称', accountEpoch: 1 })!
+      session.confirmHuyaOptimisticSend({ localId: idNoKey, accountEpoch: 1 })
+      expect(session.chatHistory().find(m => m.id === idNoKey)).toBeUndefined()
+      expect(session.chatCount()).toBe(2)
+
+      const idTtl = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '超时撤回', user: '回执真昵称', accountEpoch: 1 })!
+      expect(session.chatHistory().find(m => m.id === idTtl)).toBeDefined()
+      clock += 15_100
+      vi.advanceTimersByTime(15_100)
+      expect(session.chatHistory().find(m => m.id === idTtl)).toBeUndefined()
+      expect(session.chatCount()).toBe(2)
+
+      // 4) Merged duplicate real message NEVER borrows another user's row or double-increments chatTotal.
+      session.configureDanmakuProcessing({ duplicateMode: 'combo', duplicateWindowSeconds: 10 })
+      sub.emit('danmaku', { room: 'huya:660000', platform: 'huya', text: '666', username: '路人甲', receivedAt: clock })
+      expect(session.drainDanmaku()).toHaveLength(1)
+      const countBeforeMerge = session.chatCount()
+      const idMerged = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '666', user: '回执真昵称', accountEpoch: 1 })!
+      session.confirmHuyaOptimisticSend({ localId: idMerged, accountEpoch: 1, echoKey: 'ek-merged' })
+      sub.emit('danmaku', {
+        room: 'huya:660000',
+        platform: 'huya',
+        text: '666',
+        username: '回执真昵称',
+        receivedAt: clock,
+        huyaDeliveryToken: 30,
+        huyaAccountEpoch: 1,
+        huyaEchoKey: 'ek-merged',
+      })
+      expect(session.drainDanmaku()).toHaveLength(1) // Only the queued optimistic item; merged real message does not spawn standalone row.
+      expect(session.chatCount()).toBe(countBeforeMerge)
+      expect(session.chatHistory().find(m => m.user === '路人甲')?.duplicateCount).toBe(2)
+
+      // 5) Account epoch advance retracts pending optimistic sends from older epoch cleanly.
+      expect(session.chatHistory().find(m => m.id === idMerged)).toBeDefined()
+      session.advanceHuyaAccountEpoch(2)
+      expect(session.chatHistory().find(m => m.id === idMerged)).toBeUndefined()
+      expect(session.chatCount()).toBe(countBeforeMerge)
+
+      // 6) peerWaitHold holds temporary optimistic floating overlay too.
+      await readySource(session, 'commentary', { url: 'https://example.test/commentary.mp4' })
+      setPaused(engine.element('commentary'), true)
+      ;(session as unknown as { peerWaitHold: unknown }).peerWaitHold = { role: 'commentary', deadline: clock + 5_000 }
+      const idHeld = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '同步等待中', user: '回执真昵称', accountEpoch: 2 })!
+      expect(idHeld).not.toBeNull()
+      expect(session.drainDanmaku()).toEqual([])
+      ;(session as unknown as { peerWaitHold: unknown }).peerWaitHold = null
+      expect(session.drainDanmaku().map(m => m.id)).toEqual([idHeld])
+
+      // 7) Medium #4: Upstream disconnect (error / reconnecting / closed) retracts pending optimistic rows/bullets and clears echo correlation while preserving real history.
+      const realHistoryBefore = session.chatHistory().filter(m => !m.optimisticHuya).length
+      const idDisconnect = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '断线需撤回', user: '回执真昵称', accountEpoch: 2 })!
+      expect(session.chatHistory().find(m => m.id === idDisconnect)).toBeDefined()
+      sub.emit('state', { room: 'huya:660000', state: 'reconnecting' })
+      expect(session.chatHistory().find(m => m.id === idDisconnect)).toBeUndefined()
+      expect(session.chatHistory().filter(m => !m.optimisticHuya)).toHaveLength(realHistoryBefore)
+      expect(overlayEvents.at(-1)).toEqual({ kind: 'retract', id: idDisconnect })
+
+      sub.emit('state', { room: 'huya:660000', state: 'connected' })
+      const idError = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '报错需撤回', user: '回执真昵称', accountEpoch: 2 })!
+      expect(session.chatHistory().find(m => m.id === idError)).toBeDefined()
+      sub.emit('error', { code: 'upstream-error' })
+      expect(session.chatHistory().find(m => m.id === idError)).toBeUndefined()
+      expect(session.chatHistory().filter(m => !m.optimisticHuya)).toHaveLength(realHistoryBefore)
+
+      // 8) Low #1: Full CHAT_HISTORY_LIMIT real history MUST NOT lose a real row when an optimistic send is appended and retracted.
+      sub.emit('state', { room: 'huya:660000', state: 'connected' })
+      for (let i = 0; i < CHAT_HISTORY_LIMIT; i++) {
+        sub.emit('danmaku', { room: 'huya:660000', platform: 'huya', text: `real-fill-${i}`, username: `u${i}`, receivedAt: clock + i })
+      }
+      session.drainDanmaku()
+      const fullBefore = session.chatHistory().map(m => m.id)
+      expect(fullBefore).toHaveLength(CHAT_HISTORY_LIMIT)
+      const idFullTemp = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '满历史临时项', user: '回执真昵称', accountEpoch: 2 })!
+      expect(session.chatHistory()).toHaveLength(CHAT_HISTORY_LIMIT + 1)
+      session.retractHuyaOptimisticSend(idFullTemp)
+      expect(session.chatHistory().map(m => m.id)).toEqual(fullBefore)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

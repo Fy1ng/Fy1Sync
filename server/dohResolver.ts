@@ -64,7 +64,7 @@ async function readDohResponse(response: Response, signal: AbortSignal): Promise
 async function queryEndpoint(url: URL, route: NetworkRoute, options: DohOptions, verifyProxyTls: boolean): Promise<unknown> {
   const timeoutMs = options.timeoutMs ?? 3_000
   const signal = timeoutSignal(timeoutMs, options.signal)
-  const dispatcher = createProxyDispatcher(route, timeoutMs, 1, { verifyTls: true, verifyProxyTls })
+  const dispatcher = createProxyDispatcher(route, timeoutMs, { connections: 1, tls: { verifyTls: true, verifyProxyTls } })
   const request: RequestInit & { dispatcher: Dispatcher } = {
     method: 'GET', headers: { Accept: 'application/dns-json' }, redirect: 'error', signal, dispatcher,
   }

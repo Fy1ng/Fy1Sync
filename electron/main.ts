@@ -8,7 +8,8 @@ import './networkRuntime'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { join, resolve } from 'node:path'
-import { existsSync, mkdirSync, watchFile, unwatchFile } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, watchFile, unwatchFile } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { createDouyuRoomResolver } from '../server/platforms/douyuRoom'
@@ -38,6 +39,7 @@ import { installEmbeddedLoginIpc } from './embeddedLoginIpc'
 import { installLoginCardIpc } from './loginCardIpc'
 import { EmbeddedLoginFixtures } from './embeddedLoginFixtures'
 import { BrowserLoginImport } from './browserLoginImport'
+import { BrowserImportError } from './browserImportError'
 import { browserCookieReader } from './browserCookieReader'
 import { browserIdentityVerifier } from './browserImportIdentity'
 import { installBrowserImportIpc } from './browserImportIpc'
@@ -63,6 +65,8 @@ import { DouyuActions } from '../server/douyu/actions'
 import { DouyuMessageSender, NativeMessageSocket } from '../server/douyu/messageSender'
 import { DouyinMessageSender } from '../server/douyin/messageSender'
 import { BilibiliMessageSender } from '../server/bilibili/messageSender'
+import { createHuyaMainWiring, installMainTestHook, resolveIsolatedUserDataDir } from './huyaMainWiring'
+import type { HuyaSendFixtureScenario } from './huyaMessageFixtures'
 import { douyinBrowserUserAgent } from '../server/douyin/httpContext'
 import { DouyinSigningStore } from './douyinSigningStore'
 import { DouyinHttpLogin } from '../server/douyin/httpLogin'
@@ -129,11 +133,25 @@ const hiddenTestWindows = process.env.STREAM_SYNC_E2E === '1' && process.env.STR
 if (hiddenTestWindows) {
   for (const name of ['disable-background-timer-throttling', 'disable-renderer-backgrounding', 'disable-backgrounding-occluded-windows']) app.commandLine.appendSwitch(name)
 }
-if (process.env.STREAM_SYNC_USER_DATA_DIR) {
-  const path = resolve(process.env.STREAM_SYNC_USER_DATA_DIR)
-  mkdirSync(path, { recursive: true })
-  app.setPath('userData', path)
-  app.setPath('sessionData', path)
+let disposableOfflineUserDataDir: string | null = null
+try {
+  const isolated = resolveIsolatedUserDataDir(
+    process.env,
+    app.getPath('userData'),
+    {
+      disposableRoot: tmpdir(),
+      createDisposableDir: root => mkdtempSync(join(root, 'fy1sync-offline-')),
+    },
+  )
+  if (isolated.path) {
+    mkdirSync(isolated.path, { recursive: true })
+    app.setPath('userData', isolated.path)
+    app.setPath('sessionData', isolated.path)
+    if (isolated.disposable) disposableOfflineUserDataDir = isolated.path
+  }
+} catch {
+  app.exit(1)
+  process.exit(1)
 }
 // One app per data directory: two would write the same cookie, account and buffer files with
 // nothing to order the writes. Electron keys the lock to userData, so a separate test profile
@@ -400,7 +418,7 @@ async function start(): Promise<void> {
   let releaseEmbeddedLoginIpc: (() => void) | undefined
   let releaseLoginCardIpc: (() => void) | undefined
   const e2e = process.env.STREAM_SYNC_E2E === '1'
-  const offlineE2e = e2e && process.env.STREAM_SYNC_OFFLINE_E2E === '1'
+  const offlineE2e = process.env.STREAM_SYNC_OFFLINE_E2E === '1'
   // Releases are published on GitHub. E2E and offline E2E runs keep the unconfigured state
   // so no scenario reaches the network, even when backend.json points elsewhere.
   const defaultUpdateSource: AppUpdateSource | null = e2e || offlineE2e ? null : { kind: 'github', owner: 'Fy1ng', repository: 'Fy1Sync' }
@@ -499,8 +517,18 @@ async function start(): Promise<void> {
   // One reader serves browser imports and in-app logins: the official identity endpoint, then a
   // 64-pixel copy of the avatar. It sends no account action.
   const identityVerifier = browserIdentityVerifier(async (platform, url, init) => {
+    const target = new URL(url)
     const headers = Object.fromEntries(new Headers(init.headers).entries())
-    const result = await safeFetch(url, { ...proxy, hosts: [new URL(url).hostname], maxRedirects: 0 }, {
+    if (platform === 'huya' && target.hostname === 'user.huya.com') {
+      if (target.protocol !== 'https:' || target.pathname !== '/user/getUserInfo'
+        || target.port || target.username || target.password
+        || !/^[1-9]\d{0,19}$/.test(target.searchParams.get('uid') ?? '')) {
+        throw new Error('Unexpected Huya public profile URL')
+      }
+      delete headers.cookie
+      delete headers.authorization
+    }
+    const result = await safeFetch(url, { ...proxy, hosts: [target.hostname], maxRedirects: 0 }, {
       method: init.method, headers, ...(typeof init.body === 'string' ? { body: init.body } : {}),
       signal: init.signal ?? undefined, manualRedirect: true, network: network.context(platform),
       ...(platform === 'youtube' ? { maxHeaderSize: 256 * 1024 } : {}),
@@ -511,7 +539,9 @@ async function start(): Promise<void> {
     return image.isEmpty() ? undefined : image.resize({ width: 64, height: 64, quality: 'good' }).toDataURL()
   })
   const createLogin = (directory: string) => new LoginManager(directory, {
-    driver: browserLogin,
+    driver: app.isPackaged && offlineE2e
+      ? { login: () => Promise.reject(new Error('默认离线测试禁止外部浏览器登录')) }
+      : browserLogin,
     protection: safeStorage,
     // The offline suite has no platform to ask.
     ...(offlineE2e ? {} : { identify: identityVerifier }),
@@ -528,10 +558,12 @@ async function start(): Promise<void> {
           { name: 'dy_did', value: 'f'.repeat(32) }, { name: 'acf_username', value: 'fixture-user' },
         ].map(({ name, value }) => ({ domain: '.douyu.com', path: '/', secure: true, session: true, name, value }))
       }
+      if (app.isPackaged && offlineE2e) throw new Error('默认离线测试禁止真实登录窗口')
       return embeddedLogin.login(request)
     } },
   })
   const logins = createLogin(userDataDir)
+  let publishHuyaAccount: ((event: { accountEpoch: number }) => void) | undefined
   const browserImportFixtures = !app.isPackaged && offlineE2e ? new BrowserImportFixtures() : null
   const douyinSendFixture = !app.isPackaged && offlineE2e ? new DouyinMessageFixtures() : null
   const bilibiliSendFixture = !app.isPackaged && offlineE2e ? new BilibiliMessageFixtures() : null
@@ -550,6 +582,22 @@ async function start(): Promise<void> {
     network: () => network.context('bilibili'),
     ...(bilibiliSendFixture ? { fetchImpl: bilibiliSendFixture.request, resolve: async () => ['93.184.216.34'] } : {}),
   })
+  const huyaWiring = createHuyaMainWiring({
+    packaged: app.isPackaged,
+    offlineE2e,
+    proxy,
+    cookieHeader: url => logins.cookieHeader('huya', url),
+    readCredentials: () => logins.readHuyaSendCredentials(),
+    currentCredentialRevision: () => logins.credentialRevision('huya'),
+    onAccountChange: event => publishHuyaAccount?.(event),
+    onVerifiedNickname: (uid, nickname, credRev) => logins.updateVerifiedHuyaNickname(uid, nickname, credRev),
+    isLoginBusy: () => logins.loginInProgress('huya'),
+    network: () => network.context('huya'),
+    resolveLiveRoom: room => resolveHuyaDanmakuRoom(room, createResolverDeps(proxy, media.register).fetchText),
+    readLiveOnTvPanel: (room, signal) => readHuyaOnTvPanel(room, signal, network.context('huya')),
+  })
+  const huyaSendFixture = huyaWiring.fixture
+  const huyaMessages = huyaWiring.huyaMessages
   const nativeFetch = globalThis.fetch
   if (offlineE2e) {
     globalThis.fetch = async (input, init) => {
@@ -684,6 +732,10 @@ async function start(): Promise<void> {
         refreshBilibili()
         try { return await logins.login(platform) } finally { refreshBilibili() }
       }
+      if (platform === 'huya') {
+        huyaMessages.invalidate()
+        try { return await logins.login(platform) } finally { huyaMessages.invalidate(); relay.refreshPlatform('huya') }
+      }
       return logins.login(platform)
     },
     async logout(platform: LoginPlatform) {
@@ -692,6 +744,11 @@ async function start(): Promise<void> {
       if (platform === 'bilibili') {
         refreshBilibili()
         try { return await logins.logout(platform) } finally { refreshBilibili() }
+      }
+      if (platform === 'huya') {
+        huyaMessages.invalidate()
+        try { await logins.logout(platform) } finally { huyaMessages.invalidate(); relay.refreshPlatform('huya') }
+        return
       }
       return logins.logout(platform)
     },
@@ -707,11 +764,16 @@ async function start(): Promise<void> {
   }
   const browserImports = new BrowserLoginImport({
     supported: process.platform === 'win32' || !!browserImportFixtures,
+    offlineDisabled: offlineE2e && !browserImportFixtures,
     userAgent: douyinBrowserUserAgent(app.userAgentFallback),
     ...(browserImportFixtures ? { discover: browserImportFixtures.discover, closeBrowser: browserImportFixtures.closeBrowser } : {}),
-    read: browserImportFixtures?.read ?? browserCookieReader({ executable: app.isPackaged
-      ? join(process.resourcesPath, 'native', 'browser-credentials.exe') : join(__dirname, '..', 'native', 'browser-credentials.exe') }),
-    verify: browserImportFixtures?.verify ?? identityVerifier,
+    read: browserImportFixtures?.read ?? (offlineE2e
+      ? () => Promise.reject(new BrowserImportError('browser-import-verification-failed'))
+      : browserCookieReader({ executable: app.isPackaged
+        ? join(process.resourcesPath, 'native', 'browser-credentials.exe') : join(__dirname, '..', 'native', 'browser-credentials.exe') })),
+    verify: browserImportFixtures?.verify ?? (offlineE2e
+      ? () => Promise.reject(new BrowserImportError('browser-import-verification-failed'))
+      : identityVerifier),
     write: async (platform, cookies, identity, target, signal, options) => {
       if (platform === 'douyu') {
         if (!douyuAccounts) throw new DouyuAccountError('storage-failed')
@@ -721,11 +783,13 @@ async function start(): Promise<void> {
       }
       if (platform === 'douyin') douyinMessages.invalidate()
       if (platform === 'bilibili') bilibiliMessages.invalidate()
+      if (platform === 'huya') huyaMessages.invalidate()
       try {
-        const result = await logins.importCookies(platform, cookies, identity, signal, options?.douyinSigning)
+        const result = await logins.importCookies(platform, cookies, identity, signal, options?.douyinSigning, options?.cookieScope)
         return result.signingReady === undefined ? {} : { signingReady: result.signingReady }
       } finally {
         if (platform === 'douyin') douyinMessages.invalidate()
+        if (platform === 'huya') huyaMessages.invalidate()
         if (platform === 'huya' || platform === 'douyin') relay.refreshPlatform(platform)
         if (platform === 'bilibili') refreshBilibili()
       }
@@ -850,15 +914,9 @@ async function start(): Promise<void> {
     },
   })
   // Offline E2E drives events through the real IPC subscriptions, without a live room.
-  const resolveHuyaRoom = (room: string) => {
-    if (offlineE2e) return Promise.reject(new Error('默认离线测试禁止真实虎牙房间查询'))
-    return resolveHuyaDanmakuRoom(room, createResolverDeps(proxy, media.register).fetchText)
-  }
+  const resolveHuyaRoom = huyaWiring.resolveHuyaRoom
   const bilibiliCookieHeader = (url: string) => logins.loginInProgress('bilibili') ? Promise.resolve('') : playbackLogins.cookieHeader('bilibili', url)
-  const relay = new DanmakuRelay({ huya: { resolveRoom: resolveHuyaRoom, onTv: {
-    onSnapshot() {},
-    readPanel: (room, signal) => readHuyaOnTvPanel(room, signal, network.context('huya')),
-  } },
+  const relay = new DanmakuRelay({ huya: huyaWiring.relayHuyaDeps,
     bilibili: {
       cookieHeader: bilibiliCookieHeader,
       createSocket: url => bilibiliSendFixture?.enabled ? bilibiliSendFixture.socket() : createNetworkSocket(url, 'bilibili', { network: network.context('bilibili') }),
@@ -1046,6 +1104,7 @@ async function start(): Promise<void> {
     }) as typeof fetch } : {}),
   })
   const features = backend?.api ?? new FeatureApi()
+  publishHuyaAccount = event => features.publish({ topic: 'huya-account', data: event })
   const peerSync = new PeerSyncService({
     appVersion: appPackage.version,
     offlineE2e,
@@ -1135,7 +1194,7 @@ async function start(): Promise<void> {
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
     registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks, douyuRenewal,
-    features, douyinMessages, bilibiliMessages,
+    features, douyinMessages, huyaMessages, bilibiliMessages,
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsAppPermission(permission, {
@@ -1308,12 +1367,13 @@ async function start(): Promise<void> {
         bumpWindowGeneration(winContents.id)
       }
     })
-    winContents.on('did-navigate', () => {
-      navigatingWindows.delete(winContents.id)
+    winContents.on('did-navigate', (_event, url) => {
+      if (typeof url === 'string' && isAppDocument(url) && !winContents.isDestroyed() && isAppDocument(winContents.mainFrame.url)) {
+        navigatingWindows.delete(winContents.id)
+      } else {
+        navigatingWindows.add(winContents.id)
+      }
       bumpWindowGeneration(winContents.id)
-    })
-    winContents.on('did-stop-loading', () => {
-      navigatingWindows.delete(winContents.id)
     })
     if (hiddenTestWindows) { winContents.setFrameRate(60); winContents.startPainting() }
     const releaseState = subscribeWindowState(created)
@@ -1372,7 +1432,7 @@ async function start(): Promise<void> {
     })
     winContents.on('render-process-gone', (_event, details) => {
       popout?.close(true)
-      navigatingWindows.delete(winContents.id)
+      navigatingWindows.add(winContents.id)
       bumpWindowGeneration(winContents.id)
       console.error(`Renderer exited (${role}): ${details.reason}, exitCode ${details.exitCode}`)
       const sandboxCrash = isWindowsSandboxInitCrash({ platform: process.platform, reason: details.reason, exitCode: details.exitCode })
@@ -1548,7 +1608,7 @@ async function start(): Promise<void> {
   }
   openMenuWindow = windowMode === 'split' ? () => workspace.openStartMenu() : undefined
   beginWorkspaceQuit = () => workspace.beginQuit()
-  if (e2e) Object.assign(globalThis, { __streamSyncerTest: {
+  installMainTestHook(globalThis as Record<string, unknown>, { e2e, packaged: app.isPackaged }, () => ({
     ...(onlineUpdateFixture ? { checkStartupUpdate } : {}),
     ...(!app.isPackaged ? { setBrowserImportFixture(scenario: Parameters<BrowserImportFixtures['enable']>[0] = 'accounts') {
       if (!browserImportFixtures) throw new Error('Browser import fixtures are offline-only')
@@ -1570,6 +1630,20 @@ async function start(): Promise<void> {
       if (!bilibiliSendFixture) throw new Error('Bilibili send fixture is offline-only')
       return bilibiliSendFixture.snapshot()
     },
+    ...(!app.isPackaged ? {
+      setHuyaSendFixture(scenario: HuyaSendFixtureScenario = 'accepted') {
+        if (!huyaSendFixture) throw new Error('Huya send fixture is offline-only')
+        huyaMessages.invalidate(); huyaSendFixture.enable(scenario)
+      },
+      getHuyaSendFixture() {
+        if (!huyaSendFixture) throw new Error('Huya send fixture is offline-only')
+        return huyaSendFixture.snapshot()
+      },
+      releaseHuyaPendingVerify() {
+        if (!huyaSendFixture) throw new Error('Huya send fixture is offline-only')
+        return huyaSendFixture.releasePendingVerify()
+      },
+    } : {}),
     emitBilibiliFixtureDanmaku(input: { uid: string; username: string; text: string; dmid: string; wholeImage?: boolean }) {
       if (!bilibiliSendFixture) throw new Error('Bilibili send fixture is offline-only')
       return bilibiliSendFixture.emitDanmu(input)
@@ -1695,7 +1769,7 @@ async function start(): Promise<void> {
     bufferFixture: () => buffer.start('official', async () => ({
       url: pathToFileURL(join(clientDir, 'test-sources/commentary-hls/index.m3u8')).href, realtime: true,
     })),
-  } })
+  }))
   const index = join(clientDir, 'index.html')
   if (process.env.STREAM_SYNC_DEV === '1') {
     watchFile(index, { interval: 500 }, () => {
@@ -1734,6 +1808,7 @@ async function start(): Promise<void> {
     douyuTasks?.dispose()
     douyuMessageSender?.dispose()
     douyinMessages.dispose()
+    huyaMessages.dispose()
     bilibiliMessages.dispose()
     douyuGatewayCoordinator.dispose()
     unwatchFile(index)
@@ -1786,6 +1861,10 @@ if (shouldBoot) {
   }).catch(reportStartupFailure)
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
   app.on('will-quit', () => {
+    if (disposableOfflineUserDataDir) {
+      try { rmSync(disposableOfflineUserDataDir, { recursive: true, force: true }) } catch { /* Best-effort temp cleanup. */ }
+      disposableOfflineUserDataDir = null
+    }
     if (!pendingWillQuitRelaunch) return
     pendingWillQuitRelaunch = false
     app.relaunch()

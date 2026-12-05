@@ -1,0 +1,35 @@
+{
+  "syntheticIdentity": {
+    "room": "660000",
+    "uid": "54321",
+    "topSid": "100001",
+    "subSid": "100002",
+    "presenterUid": "100003",
+    "content": "好球",
+    "messageId": "msg-synthetic-1"
+  },
+  "wireVectorsHex": {
+    "verifyCookieRspExplicitZero": "000b1d0000010c",
+    "verifyCookieRspOmittedDefaultZero": "000b1d000c",
+    "verifyCookieRspNonZero": "000b1d0000020003",
+    "sendMessageRspExplicitAccepted": "00041d0000730000007310032c3c400156066c6976657569660b73656e644d6573736167657d00004b08000206001d0000010c0604745273701d0000370a0c1a0a020000d4310b12000186a122000186a23606e5a5bde79083b2000186a3f6140f6d73672d73796e7468657469632d310b26000b8c980ca80c",
+    "sendMessageRspEmptyTRspWithRpcZero": "00041d00003e0000003e10032c3c400156066c6976657569660b73656e644d6573736167657d00001608000206001d0000010c0604745273701d0000020a0b8c980ca80c",
+    "sendMessageRspEmptyTRspWithNonZeroRpc": "00041d00003f0000003f10032c3c400156066c6976657569660b73656e644d6573736167657d00001708000206001d00000200ff0604745273701d0000020a0b8c980ca80c",
+    "sendMessageRspExplicitZeroWithNonZeroFramework": "00041d00005a0000005a10032c3c400156066c6976657569660b73656e644d6573736167657d00001908000206001d0000010c0604745273701d0000050a0c26000b8c980ca8000106125354415455535f524553554c545f434f444516022d37",
+    "sendMessageRspOmittedStatusWithNoticeAndRpcZero": "00041d0000700000007010032c3c400156066c6976657569660b73656e644d6573736167657d00004808000206001d0000010c0604745273701d0000340a1a0a020000d4310b12000186a122000186a23606e5a5bde79083b2000186a3f6140f6d73672d73796e7468657469632d310b0b8c980ca80c",
+    "sendMessageRspOmittedStatusWithNoticeNoCode": "00041d0000690000006910032c3c400156066c6976657569660b73656e644d6573736167657d0000410800010604745273701d0000340a1a0a020000d4310b12000186a122000186a23606e5a5bde79083b2000186a3f6140f6d73672d73796e7468657469632d310b0b8c980ca80c",
+    "sendMessageRspEmptyTRspNoCode": "00041d0000370000003710032c3c400156066c6976657569660b73656e644d6573736167657d00000f0800010604745273701d0000020a0b8c980ca80c",
+    "sendMessageRspMissingTRspWithRpcZero": "00041d0000320000003210032c3c400156066c6976657569660b73656e644d6573736167657d00000a08000106001d0000010c8c980ca80c",
+    "sendMessageRspBindPhone905": "00041d0000560000005610032c3c400156066c6976657569660b73656e644d6573736167657d00002e08000206001d0000010c060574526573701d0000190a0103892612e8afb7e7bb91e5ae9ae6898be69cbae58fb70b8c980ca80c",
+    "sendMessageRspRateLimited": "00041d0000520000005210032c3c400156066c6976657569660b73656e644d6573736167657d00002a08000206001d0000010c0604745273701d0000160a0103e9260fe58f91e8a880e5a4aae9a291e7b9810b8c980ca80c"
+  },
+  "htmlRooms": {
+    "normal": "<!doctype html><html><head><title>离线虎牙房间</title></head><body><script>var TT_ROOM_DATA = {\"id\":100001,\"sid\":100002,\"profileRoom\":660000,\"state\":\"ON\",\"isSecret\":\"0\",\"introduction\":\"普通直播间\"}; var TT_PROFILE_INFO = {\"lp\":100003,\"profileRoom\":660000};</script></body></html>",
+    "htmlEntityTitle": "<!doctype html><html><head><title>TT_ROOM_DATA = {\"id\":999999,\"sid\":999999,\"profileRoom\":660000}</title></head><body><!-- var TT_ROOM_DATA = {\"id\":888888,\"sid\":888888,\"profileRoom\":660000}; --><script>var TT_ROOM_DATA = {\"id\":100001,\"sid\":100002,\"profileRoom\":660000,\"state\":\"ON\",\"isSecret\":0,\"introduction\":\"示例 &quot;引文&quot; 直播\"}; var TT_PROFILE_INFO = {\"lp\":100003,\"profileRoom\":660000};</script></body></html>",
+    "htmlEscapedJson": "<!doctype html><html><body><script>var TT_ROOM_DATA = {&quot;id&quot;:100001,&quot;sid&quot;:100002,&quot;profileRoom&quot;:660000,&quot;state&quot;:&quot;ON&quot;,&quot;isSecret&quot;:&quot;0&quot;}; var TT_PROFILE_INFO = {&quot;lp&quot;:100003,&quot;profileRoom&quot;:660000};</script></body></html>",
+    "locked": "<!doctype html><html><body><script>var TT_ROOM_DATA = {\"profileRoom\":660000,\"state\":\"ON\",\"isSecret\":\"1\"}; var TT_PROFILE_INFO = {\"lp\":100003,\"profileRoom\":660000};</script></body></html>",
+    "missingTopSid": "<!doctype html><html><body><script>var TT_ROOM_DATA = {\"sid\":100002,\"profileRoom\":660000,\"state\":\"ON\",\"isSecret\":0}; var TT_PROFILE_INFO = {\"lp\":100003,\"profileRoom\":660000};</script></body></html>",
+    "missingSubSid": "<!doctype html><html><body><script>var TT_ROOM_DATA = {\"id\":100001,\"profileRoom\":660000,\"state\":\"ON\",\"isSecret\":0}; var TT_PROFILE_INFO = {\"lp\":100003,\"profileRoom\":660000};</script></body></html>",
+    "missingBothChannels": "<!doctype html><html><body><script>var TT_ROOM_DATA = {\"profileRoom\":660000,\"state\":\"ON\",\"isSecret\":0}; var TT_PROFILE_INFO = {\"lp\":100003,\"profileRoom\":660000};</script></body></html>"
+  }
+}

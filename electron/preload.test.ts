@@ -37,17 +37,22 @@ describe('window controls preload boundary', () => {
     expect(electron.ipcRenderer.invoke).toHaveBeenCalledTimes(1)
   })
 
-  it('exposes only the typed local Douyin and Bilibili send methods', async () => {
+  it('exposes only the typed local Douyin, Huya and Bilibili send methods', async () => {
     const bridge = await loadBridge()
     await bridge.invoke('getDouyinSendState', undefined)
     const input = { room:'douyin:100', expectedUid:'12345', text:'测试' }
     await bridge.invoke('sendDouyinMessage', input)
+    await bridge.invoke('getHuyaSendState', undefined)
+    const huyaInput = { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' }
+    await bridge.invoke('sendHuyaMessage', huyaInput)
     await bridge.invoke('getPlatformSendState', { room: 'bilibili:600001' })
     const biliInput = { room: 'bilibili:600001', expectedUid: '42001', text: '测试' }
     await bridge.invoke('sendPlatformMessage', biliInput)
     expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
       ['stream-syncer:invoke','getDouyinSendState',undefined],
       ['stream-syncer:invoke','sendDouyinMessage',input],
+      ['stream-syncer:invoke','getHuyaSendState',undefined],
+      ['stream-syncer:invoke','sendHuyaMessage',huyaInput],
       ['stream-syncer:invoke','getPlatformSendState',{ room: 'bilibili:600001' }],
       ['stream-syncer:invoke','sendPlatformMessage',biliInput],
     ])

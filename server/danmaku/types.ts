@@ -38,8 +38,21 @@ export type RoomSignal = (DouyuRoomSignal & { platform?: 'douyu' })
   | BilibiliRoomSignal
   | { platform: 'huya'; kind: 'viewers'; room: string; receivedAt: number; count: number; messageId?: string }
 export type DanmakuState = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'closed'
+export interface HuyaLiveMessageMeta {
+  deliveryToken: number
+  accountEpoch: number | null
+  echoKey?: string
+}
+export interface HuyaEchoMetaEvent {
+  room: string
+  deliveryToken: number
+  accountEpoch: number
+  echoKey: string
+}
 export type DanmakuClientEvents = {
-  onMessage: (message: ChatMessage) => void
+  onMessage: (message: ChatMessage, meta?: HuyaLiveMessageMeta) => void
+  /** Targeted player-only enrichment when a duplicate source supplies an opaque echoKey for an existing live delivery. */
+  onMessageMeta?: (meta: HuyaEchoMetaEvent) => void
   onState: (state: DanmakuState, detail?: string) => void
   /** Before presentation throttling and subscriber replay. */
   onObservedMessage?: (message: ChatMessage) => void

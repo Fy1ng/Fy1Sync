@@ -77,7 +77,7 @@ describe('proxy DoH', () => {
     expect(await resolveViaProxyDoh(hostname, httpsProxy, { fetchImpl, tls: strict })).toEqual(['1.1.1.1'])
     const authenticated = { ...httpsProxy, proxyUrl: 'https://:fixture-pass@proxy.invalid:8443/' }
     expect(await resolveViaProxyDoh(hostname, authenticated, { fetchImpl, tls: relaxed })).toEqual(['9.9.9.9'])
-    expect(vi.mocked(createProxyDispatcher).mock.calls.map(call => call[3])).toEqual([
+    expect(vi.mocked(createProxyDispatcher).mock.calls.map(call => call[2]?.tls)).toEqual([
       { verifyTls: true, verifyProxyTls: false }, { verifyTls: true, verifyProxyTls: true }, { verifyTls: true, verifyProxyTls: true },
     ])
     expect(fetchImpl).toHaveBeenCalledTimes(3)

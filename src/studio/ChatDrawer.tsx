@@ -27,6 +27,7 @@ import { deliveryText } from './useStudioComposer'
 import { remember } from '../app/remembered'
 import { useChatFollow } from './useChatFollow'
 import { DouyinComposer } from './DouyinComposer'
+import { HuyaComposer } from './HuyaComposer'
 import { PlatformComposer } from './PlatformComposer'
 import { usePlatformComposer } from './platformComposerContext'
 import { bilibiliReplyTargetFor, canRepeatBilibiliMessage, isBilibiliSendRoom } from './platformChatSupport'
@@ -107,6 +108,21 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
     node.focus()
     node.setSelectionRange(node.value.length, node.value.length)
   }, [composer.focusRequest])
+
+  // Close or refresh an open row menu when its backing optimistic/server row is retracted or updated.
+  useEffect(() => {
+    const open = rowMenuRef.current
+    if (!open) return
+    const latest = messages.find(item => item.id === open.message.id)
+    if (!latest) {
+      rowMenuRef.current = null
+      setRowMenu(null)
+    } else if (latest !== open.message) {
+      const next = { ...open, message: latest }
+      rowMenuRef.current = next
+      setRowMenu(next)
+    }
+  }, [messages])
 
   const rows = virtualizer.getVirtualItems()
   const composing = useRef(false)
@@ -200,6 +216,7 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
                     </DouyuLotteryCommandGroup>
                   </div>
                   : <div key={row.key} data-index={row.index} ref={virtualizer.measureElement}
+                    data-optimistic={message.optimisticHuya ? 'true' : undefined}
                     className={`msg ${message.gift || message.huyaGift ? 'is-gift' : ''}`.trim()} style={position}>{rowContents(message)}</div>
               })}
             </div>
@@ -218,6 +235,8 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
 
       {danmaku.room?.startsWith('douyin:') && <DouyinComposer key={danmaku.room} room={danmaku.room} connected={danmaku.connected}
         onLogin={() => onOpenSettings('accounts', 'douyin')} />}
+      {danmaku.room?.startsWith('huya:') && <HuyaComposer key={danmaku.room} room={danmaku.room} connected={danmaku.connected}
+        onLogin={() => onOpenSettings('accounts', 'huya')} />}
       {isBilibiliSendRoom(danmaku.room) && <PlatformComposer onLogin={() => onOpenSettings('accounts', 'bilibili')} />}
       {writes && !readOnly && <form className="say" onSubmit={(event) => { event.preventDefault(); if (!composing.current) void composer.sendDraft() }}>
         <textarea ref={box} rows={1} value={composer.draft} disabled={!composer.canEdit} aria-label="弹幕内容"

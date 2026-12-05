@@ -68,6 +68,8 @@ export class ApiClient {
   getDecoderPreferences() { return this.request('getDecoderPreferences', undefined) }
   getDouyinSendState(refresh = false) { return this.request('getDouyinSendState', refresh ? { refresh: true } : undefined) }
   sendDouyinMessage(input: DesktopMethods['sendDouyinMessage']['args']) { return this.request('sendDouyinMessage', input) }
+  getHuyaSendState(refresh = false) { return this.request('getHuyaSendState', refresh ? { refresh: true } : undefined) }
+  sendHuyaMessage(input: DesktopMethods['sendHuyaMessage']['args']) { return this.request('sendHuyaMessage', input) }
   getPlatformSendState(room: string, refresh = false) {
     return this.request('getPlatformSendState', refresh ? { room, refresh: true } : { room })
   }

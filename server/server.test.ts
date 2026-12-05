@@ -145,6 +145,46 @@ describe('desktop main-process service', () => {
     } finally { other.dispose() }
   })
 
+  it('dispatches only validated Huya send actions with a live IPC subscription guard and abort signal', async () => {
+    const state = vi.fn(async () => ({ loggedIn: true, canSend: true, accountEpoch: 1, nextAllowedAt: null, uid: '54321', message: '可发送普通文字弹幕' }))
+    const send = vi.fn(async () => ({ status: 'accepted' as const, message: '', nextAllowedAt: null, accountEpoch: 1 }))
+    const other = setup({ huyaMessages: { state, send } })
+    try {
+      expect(await other.invoke('getHuyaSendState', undefined)).toMatchObject({ ok: true, value: { uid: '54321', accountEpoch: 1 } })
+      expect(state).toHaveBeenLastCalledWith(undefined, false)
+      expect(await other.invoke('getHuyaSendState', { refresh: true })).toMatchObject({ ok: true, value: { uid: '54321', accountEpoch: 1 } })
+      expect(state).toHaveBeenLastCalledWith(undefined, true)
+      for (const args of [null, [], {}, true, { refresh: false }, { refresh: true, cookie: 'synthetic-secret' }, { url: 'https://evil.invalid' }]) {
+        expect(await other.invoke('getHuyaSendState', args)).toMatchObject({ code: 'invalid-arguments' })
+      }
+      const input = { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' }
+      expect(await other.invoke('sendHuyaMessage', input)).toMatchObject({ code: 'room-changed' })
+      for (const args of [
+        { ...input, room: '660000' },
+        { ...input, room: 'douyin:660000' },
+        { ...input, text: 'x'.repeat(31) },
+        { ...input, text: '   ' },
+        { ...input, expectedUid: '0' },
+        { ...input, expectedUid: '9223372036854775808' },
+        { room: 'huya:660000', expectedUid: '54321', text: '缺 epoch' },
+        { ...input, expectedEpoch: 0 },
+        { ...input, expectedEpoch: -1 },
+        { ...input, expectedEpoch: 1.5 },
+        { ...input, expectedEpoch: '1' },
+        { ...input, cookie: 'secret' },
+      ]) {
+        expect(await other.invoke('sendHuyaMessage', args, { isCurrent: () => true })).toMatchObject({ code: 'invalid-arguments' })
+      }
+      expect(send).not.toHaveBeenCalled()
+      const isCurrent = () => true
+      const controller = new AbortController()
+      expect(await other.invoke('sendHuyaMessage', { ...input, text: '  测试  ' }, { isCurrent, signal: controller.signal }))
+        .toMatchObject({ ok: true, value: { status: 'accepted' } })
+      expect(send).toHaveBeenCalledExactlyOnceWith(input, controller.signal, isCurrent)
+      expect(fetchImpl).not.toHaveBeenCalled()
+    } finally { other.dispose() }
+  })
+
   it('accepts Huya at the resolve IPC boundary without starting a Douyu relay', async () => {
     fetchImpl.mockResolvedValueOnce(new Response('找不到这个主播'))
     expect(await service.invoke('resolve', { input: '12345', platform: 'huya', role: 'commentary' }))

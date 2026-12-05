@@ -11,8 +11,10 @@ import {
   createProxyDispatcher,
   isProxyConnectFailure,
   markProxyConnectFailure,
+  normalizeWebSocketLimits,
   parseIPv6,
 } from './proxyDispatcher'
+import { createPinnedDispatcher } from './safeFetch'
 import { TEST_TLS_CERT, TEST_TLS_KEY } from './networkTls.testFixture'
 
 const cleanup: Array<() => Promise<void>> = []
@@ -219,7 +221,7 @@ describe('proxy dispatcher transport', () => {
       response.once('close', () => clearInterval(timer))
     }))
     const proxy = await socks({ targetPort: target.port, stallFirst: true })
-    const route = createProxyDispatcher({ kind: 'socks5', proxyUrl: proxy.url }, action === 'timeout' ? 250 : 5000, 2)
+    const route = createProxyDispatcher({ kind: 'socks5', proxyUrl: proxy.url }, action === 'timeout' ? 250 : 5000, { connections: 2 })
     owned.push(route)
     const controller = new AbortController()
     const blocked = undiciFetch('http://fixture.invalid/cancel', { dispatcher: route, signal: controller.signal }).then(() => null, error => error)
@@ -303,7 +305,7 @@ describe('proxy dispatcher transport', () => {
     })
     const proxy = await listen(server)
     cleanup.push(async () => { for (const socket of upstreams) socket.destroy() })
-    const route = createProxyDispatcher({ kind: 'http', proxyUrl: `http://127.0.0.1:${proxy.port}` }, 2_000, 2)
+    const route = createProxyDispatcher({ kind: 'http', proxyUrl: `http://127.0.0.1:${proxy.port}` }, 2_000, { connections: 2 })
     owned.push(route)
     const results = await Promise.all([
       undiciFetch('http://first.fixture.invalid/a', { dispatcher: route }).then(r => r.text()),
@@ -337,8 +339,8 @@ describe('proxy dispatcher transport', () => {
     const httpProxy = await listen(httpServer)
     cleanup.push(async () => { for (const socket of upstreams) socket.destroy() })
     const socksProxy = await socks({ targetPort: target.port })
-    const httpRoute = createProxyDispatcher({ kind: 'http', proxyUrl: `http://127.0.0.1:${httpProxy.port}` }, 0, 2)
-    const socksRoute = createProxyDispatcher({ kind: 'socks5', proxyUrl: socksProxy.url }, 0, 2)
+    const httpRoute = createProxyDispatcher({ kind: 'http', proxyUrl: `http://127.0.0.1:${httpProxy.port}` }, 0, { connections: 2 })
+    const socksRoute = createProxyDispatcher({ kind: 'socks5', proxyUrl: socksProxy.url }, 0, { connections: 2 })
     owned.push(httpRoute, socksRoute)
     await Promise.all([
       undiciFetch('http://fixture.invalid/1', { dispatcher: httpRoute }).then(r => r.text()),
@@ -362,7 +364,7 @@ describe('proxy dispatcher transport', () => {
     const socksProxy = await socks({ targetPort: delayedTarget.port })
     const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
     try {
-      const route = createProxyDispatcher({ kind: 'socks5', proxyUrl: socksProxy.url }, 0, 1)
+      const route = createProxyDispatcher({ kind: 'socks5', proxyUrl: socksProxy.url }, 0, { connections: 1 })
       owned.push(route)
       const text = await (await undiciFetch('http://fixture.invalid/slow', { dispatcher: route })).text()
       expect(text).toBe('slow-headers-ok')
@@ -393,12 +395,99 @@ describe('proxy dispatcher transport', () => {
       target.on('tlsClientError', () => {})
       const targetListener = await listen(target)
       const socksProxy = await socks({ targetPort: targetListener.port })
-      const socksRoute = createProxyDispatcher({ kind: 'socks5', proxyUrl: socksProxy.url }, 1000, 1, { verifyTls: false })
+      const socksRoute = createProxyDispatcher({ kind: 'socks5', proxyUrl: socksProxy.url }, 1000, { connections: 1, tls: { verifyTls: false } })
       owned.push(socksRoute)
       expect(await (await undiciFetch(`https://127.0.0.1:${targetListener.port}/`, { dispatcher: socksRoute })).text()).toBe('tls-ip-ok')
       expect(warnings).not.toContain('DEP0123')
     } finally {
       process.off('warning', onWarning)
+    }
+  })
+
+  it('exposes and enforces WebSocket limits across pinned, HTTP proxy, and SOCKS5 dispatchers alongside allowH2', async () => {
+    expect(normalizeWebSocketLimits(undefined)).toBeUndefined()
+    expect(normalizeWebSocketLimits({})).toBeUndefined()
+    for (const bad of [{ maxPayloadSize: 0 }, { maxPayloadSize: -10 }, { maxPayloadSize: 1.2 }, { maxFragments: 0 }, { maxFragments: Number.POSITIVE_INFINITY }]) {
+      expect(() => normalizeWebSocketLimits(bad)).toThrow()
+    }
+
+    const pinned = createPinnedDispatcher('cdnws.api.huya.com', ['93.184.216.34'], {
+      timeoutMs: 8_000,
+      allowH2: true,
+      webSocket: { maxPayloadSize: 262_144, maxFragments: 64 },
+    })
+    const pinnedPartial = createPinnedDispatcher('cdnws.api.huya.com', ['93.184.216.34'], {
+      webSocket: { maxPayloadSize: 131_072 },
+    })
+    const httpProxy = createProxyDispatcher({ kind: 'http', proxyUrl: 'http://127.0.0.1:7890' }, 8_000, {
+      allowH2: true,
+      webSocket: { maxPayloadSize: 262_144, maxFragments: 64 },
+    })
+    const httpProxyPartial = createProxyDispatcher({ kind: 'http', proxyUrl: 'http://127.0.0.1:7890' }, 8_000, {
+      webSocket: { maxPayloadSize: 131_072 },
+    })
+    const socksProxy = createProxyDispatcher({ kind: 'socks5', proxyUrl: 'socks5://127.0.0.1:1080' }, 8_000, {
+      allowH2: true,
+      webSocket: { maxPayloadSize: 262_144, maxFragments: 64 },
+    })
+    owned.push(pinned, pinnedPartial, httpProxy, httpProxyPartial, socksProxy)
+
+    const readWsOpts = (d: Dispatcher) => (d as unknown as { webSocketOptions?: { maxPayloadSize: number; maxFragments: number } }).webSocketOptions
+    expect(readWsOpts(pinned)).toEqual({ maxPayloadSize: 262_144, maxFragments: 64 })
+    expect(readWsOpts(pinnedPartial)).toEqual({ maxPayloadSize: 131_072, maxFragments: 131_072 })
+    expect(readWsOpts(httpProxy)).toEqual({ maxPayloadSize: 262_144, maxFragments: 64 })
+    expect(readWsOpts(httpProxyPartial)).toEqual({ maxPayloadSize: 131_072, maxFragments: 131_072 })
+    expect(readWsOpts(socksProxy)).toEqual({ maxPayloadSize: 262_144, maxFragments: 64 })
+
+    // Verify real undici WebSocket runtime enforces maxPayloadSize over both direct pinned and SOCKS5 proxy dispatchers.
+    const makeBinaryFrame = (size: number) => {
+      const payload = Buffer.alloc(size, 0x41)
+      if (size < 126) return Buffer.concat([Buffer.from([0x82, size]), payload])
+      const header = Buffer.alloc(4)
+      header[0] = 0x82
+      header[1] = 126
+      header.writeUInt16BE(size, 2)
+      return Buffer.concat([header, payload])
+    }
+    const wsServer = createHttpServer()
+    wsServer.on('upgrade', (request, upgradeSocket) => {
+      upgradeSocket.on('error', () => {})
+      const key = request.headers['sec-websocket-key']!
+      const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+      upgradeSocket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+      const frameSize = request.url === '/oversized' ? 256 : 64
+      upgradeSocket.write(makeBinaryFrame(frameSize))
+    })
+    const listener = await listen(wsServer)
+    const liveSocks = await socks({ targetPort: listener.port })
+    const directLimited = createPinnedDispatcher('ws.fixture.invalid', ['127.0.0.1'], {
+      timeoutMs: 5_000,
+      webSocket: { maxPayloadSize: 128, maxFragments: 8 },
+    })
+    const socksLimited = createProxyDispatcher({ kind: 'socks5', proxyUrl: liveSocks.url }, 5_000, {
+      webSocket: { maxPayloadSize: 128, maxFragments: 8 },
+    })
+    owned.push(directLimited, socksLimited)
+
+    for (const activeDispatcher of [directLimited, socksLimited]) {
+      const okMsg = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`ws://ws.fixture.invalid:${listener.port}/small`, { dispatcher: activeDispatcher })
+        ws.binaryType = 'arraybuffer'
+        ws.addEventListener('message', event => { ws.close(); resolve((event.data as ArrayBuffer).byteLength) }, { once: true })
+        ws.addEventListener('error', () => reject(new Error('unexpected small frame error')), { once: true })
+      })
+      expect(okMsg).toBe(64)
+
+      const rejected = await new Promise<'errored-or-closed' | 'delivered'>(resolve => {
+        const ws = new WebSocket(`ws://ws.fixture.invalid:${listener.port}/oversized`, { dispatcher: activeDispatcher })
+        ws.binaryType = 'arraybuffer'
+        let settled = false
+        const done = (v: 'errored-or-closed' | 'delivered') => { if (!settled) { settled = true; resolve(v) } }
+        ws.addEventListener('message', () => { ws.close(); done('delivered') }, { once: true })
+        ws.addEventListener('error', () => done('errored-or-closed'), { once: true })
+        ws.addEventListener('close', () => done('errored-or-closed'), { once: true })
+      })
+      expect(rejected).toBe('errored-or-closed')
     }
   })
 
@@ -429,8 +518,7 @@ describe('proxy dispatcher transport', () => {
     const route = createProxyDispatcher(
       { kind: 'http', proxyUrl: `${scheme}://${encoded}@127.0.0.1:${proxy.port}` },
       1000,
-      1,
-      scheme === 'https' ? { verifyProxyTls: false } : {},
+      { connections: 1, tls: scheme === 'https' ? { verifyProxyTls: false } : {} },
     )
     owned.push(route)
     expect(await (await undiciFetch('http://unresolvable.fixture.invalid/live', { dispatcher: route })).text()).toBe('authed-ok')

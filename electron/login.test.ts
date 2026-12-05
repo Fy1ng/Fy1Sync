@@ -784,7 +784,7 @@ describe('nickname and avatar of in-app logins', () => {
   beforeEach(() => { clock = 2_000_000_000 })
 
   it.each(['douyu', 'bilibili', 'huya', 'douyin'] as const)('records the %s account identity with the login it belongs to', async platform => {
-    const identify = vi.fn(async () => ({ username: '测试昵称', uid: '42', avatar }))
+    const identify = vi.fn(async (p: string) => ({ username: '测试昵称', uid: '42', avatar, ...(p === 'huya' ? { nicknameVerified: true } : {}) }))
     const { manager } = identified(identify, platform)
     const result = await manager.login(platform)
     expect(identify).toHaveBeenCalledExactlyOnceWith(platform, ticket(platform), expect.any(AbortSignal))
@@ -838,7 +838,7 @@ describe('nickname and avatar of in-app logins', () => {
   it('gives a login saved before identities were recorded its identity on the next status read, once', async () => {
     new CookieStore(root, { now: () => clock }).write('huya', ticket('huya'))
     new CookieStore(root, { now: () => clock }).write('bilibili', ticket('bilibili'))
-    const identify = vi.fn(async (platform: string) => ({ username: `${platform} 昵称`, avatar }))
+    const identify = vi.fn(async (platform: string) => ({ username: `${platform} 昵称`, avatar, ...(platform === 'huya' ? { nicknameVerified: true } : {}) }))
     const { manager } = identified(identify)
     const [first, second] = await Promise.all([manager.loginStatus(), manager.loginStatus()])
     expect(first.huya).toMatchObject({ loggedIn: true, nickname: 'huya 昵称', avatar })
@@ -861,7 +861,7 @@ describe('nickname and avatar of in-app logins', () => {
     await manager.loginStatus()
     expect(identify).toHaveBeenCalledTimes(2)
     clock += 2
-    identify.mockImplementation(async () => ({ username: '恢复后的昵称' }))
+    identify.mockImplementation(async () => ({ username: '恢复后的昵称', nicknameVerified: true, avatar }))
     const status = await manager.loginStatus()
     expect(identify.mock.calls.map(([platform]) => platform)).toEqual(expect.arrayContaining(['huya']))
     expect(identify).toHaveBeenCalledTimes(3)
@@ -896,7 +896,7 @@ describe('nickname and avatar of in-app logins', () => {
     expect((await manager.loginStatus()).bilibili.nickname).toBe('导入的昵称')
     expect(identify).not.toHaveBeenCalled()
 
-    await manager.importCookies('huya', ticket('huya', 'original-ticket'), { username: '原账号' })
+    await manager.importCookies('huya', ticket('huya', 'original-ticket'), { username: '原账号', nicknameVerified: true })
     await expect(manager.importCookies('huya', ticket('huya', 'replacement-ticket'), {
       username: '新账号',
       uid: 'bad:uid/with-colon',
@@ -904,6 +904,51 @@ describe('nickname and avatar of in-app logins', () => {
     })).rejects.toMatchObject({ code: 'cookie-storage-failed' })
     expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, nickname: '原账号' })
     expect(await manager.cookieHeader('huya')).toContain('original-ticket')
+    await manager.dispose()
+  })
+
+  it('masks legacy unverified Huya records as neutral label and retries backfill until verified nickname and avatar persist', async () => {
+    // Legacy Huya cookie file saved an unverified hy_ login ID without nicknameVerified=true.
+    new CookieStore(root, { now: () => clock }).write('huya', ticket('huya'), { username: 'hy_legacy999', uid: '42' }, 'official', 'verified')
+    let mode: 'unverified' | 'conflict' | 'verified-no-avatar' | 'complete' = 'unverified'
+    const identify = vi.fn(async () => {
+      if (mode === 'unverified') return { uid: '42', username: '虎牙账号', avatar }
+      if (mode === 'conflict') return { uid: '99999', username: '错误账号', nicknameVerified: true, avatar }
+      if (mode === 'verified-no-avatar') return { uid: '42', username: '真实虎牙昵称', nicknameVerified: true }
+      return { uid: '42', username: '真实虎牙昵称', nicknameVerified: true, avatar }
+    })
+    const { manager } = identified(identify, 'huya')
+
+    // First backfill saves avatar but nickname is still unverified -> projects neutral '虎牙账号' and does NOT settle to Infinity.
+    expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, nickname: '虎牙账号', avatar })
+    expect(identify).toHaveBeenCalledTimes(1)
+
+    // UID conflict does NOT overwrite and does NOT mark settled.
+    clock += 301
+    mode = 'conflict'
+    expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, nickname: '虎牙账号', avatar })
+    expect(identify).toHaveBeenCalledTimes(2)
+
+    // Verified nickname persists without bumping credentialRevision and settles once both avatar and nicknameVerified exist.
+    const credRevBefore = manager.credentialRevision('huya')
+    clock += 301
+    mode = 'verified-no-avatar'
+    expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, nickname: '真实虎牙昵称', avatar })
+    expect(manager.credentialRevision('huya')).toBe(credRevBefore)
+    expect(identify).toHaveBeenCalledTimes(3)
+
+    // Now both avatar (preserved from step 1) and nicknameVerified are complete -> no further retries even after cooldown!
+    clock += 301
+    mode = 'complete'
+    expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, nickname: '真实虎牙昵称', avatar })
+    expect(identify).toHaveBeenCalledTimes(3)
+
+    // updateVerifiedHuyaNickname updates nickname conditionally without bumping credentialRevision.
+    expect(await manager.updateVerifiedHuyaNickname('42', '回执更新昵称', credRevBefore)).toBe(true)
+    expect(manager.credentialRevision('huya')).toBe(credRevBefore)
+    expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, nickname: '回执更新昵称', avatar })
+    expect(await manager.updateVerifiedHuyaNickname('42', '错误修订', credRevBefore + 1)).toBe(false)
+    expect(await manager.updateVerifiedHuyaNickname('99', '错误UID', credRevBefore)).toBe(false)
     await manager.dispose()
   })
 

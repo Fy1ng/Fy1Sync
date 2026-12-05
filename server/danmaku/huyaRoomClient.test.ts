@@ -137,4 +137,93 @@ describe('Huya independent transports merged by lMsgId', () => {
     expect(f.client.diagnostics.duplicates).toBe(20)
     f.client.close()
   })
+
+  it('reconciles bidirectional (N)->(N,E) and (E)->(N,E)->(N) echoKey metadata, isolates conflicts, and guards epoch advances (Regression 2)', () => {
+    let now = 1_000
+    let epoch = 1
+    const ports = {} as Record<HuyaSource, DanmakuClientEvents>
+    const decodedMeta = new WeakMap<ChatMessage, { echoKey: string; accountEpoch: number }>()
+    const onMessage = vi.fn()
+    const onMessageMeta = vi.fn()
+    const onObservedMessage = vi.fn()
+    const client = new HuyaRoomClient('660002', {
+      onMessage,
+      onMessageMeta,
+      onObservedMessage,
+      onState: vi.fn(),
+    }, {
+      now: () => now,
+      decodedMeta,
+      currentAccountEpoch: () => epoch,
+      createSource: (source, callbacks) => {
+        ports[source] = callbacks
+        return { get state(): DanmakuState { return 'connected' }, connect: vi.fn(), close: vi.fn(), diagnostics: { requests: 1 } }
+      },
+    })
+    client.connect()
+
+    const makeChat = (id: string, text = 'fixture chat'): ChatMessage => ({
+      id,
+      platform: 'huya',
+      room: '660002',
+      text,
+      username: 'viewer',
+      color: 0,
+      level: 0,
+      system: false,
+      receivedAt: now,
+    })
+    const deliver = (source: HuyaSource, msg: ChatMessage, meta?: { echoKey: string; accountEpoch: number }) => {
+      if (meta) decodedMeta.set(msg, meta)
+      ports[source].onObservedMessage?.(msg)
+      ports[source].onMessage(msg)
+    }
+
+    // 1) (N) -> (N, E): cdnws arrives first without echoKey, slice arrives second with same numeric id + echoKey.
+    deliver('cdnws', makeChat('huya:660002:1400:101', 'first'))
+    deliver('slice', makeChat('huya:660002:1400:101', 'first'), { echoKey: 'ek-101', accountEpoch: 1 })
+    expect(onMessage).toHaveBeenCalledTimes(1)
+    expect(onObservedMessage).toHaveBeenCalledTimes(1)
+    expect(onObservedMessage.mock.calls[0]![0]).not.toHaveProperty('huyaEchoKey')
+    const firstMeta = onMessage.mock.calls[0]![1] as { deliveryToken: number; accountEpoch: number; echoKey?: string }
+    expect(firstMeta).toMatchObject({ accountEpoch: 1 })
+    expect(firstMeta.echoKey).toBeUndefined()
+    expect(onMessageMeta).toHaveBeenCalledTimes(1)
+    expect(onMessageMeta).toHaveBeenCalledWith({
+      room: '660002',
+      deliveryToken: firstMeta.deliveryToken,
+      echoKey: 'ek-101',
+      accountEpoch: 1,
+    })
+
+    // 2) Reverse (E) -> (N, E) -> (N): first has no numeric id (only echoKey), second attaches numeric id N, third arrives with only N -> ZERO 3rd delivery!
+    deliver('cdnws', makeChat('huya:660002:1400:synth-1', 'reverse'), { echoKey: 'ek-202', accountEpoch: 1 })
+    deliver('slice', makeChat('huya:660002:1400:202', 'reverse'), { echoKey: 'ek-202', accountEpoch: 1 })
+    deliver('cdnws', makeChat('huya:660002:1400:202', 'reverse'))
+    expect(onMessage).toHaveBeenCalledTimes(2)
+    expect(onObservedMessage).toHaveBeenCalledTimes(2)
+    expect(onMessage.mock.calls[1]![1]).toMatchObject({ echoKey: 'ek-202', accountEpoch: 1 })
+    expect(onMessageMeta).toHaveBeenCalledTimes(1)
+
+    // 3) Conflict: same numeric id N carrying a DIFFERENT echoKey E2 -> strips echoKey & deliveryToken, forwards as plain ordinary message without corrupting original!
+    deliver('slice', makeChat('huya:660002:1400:101', 'conflict-diff-echo'), { echoKey: 'ek-conflict', accountEpoch: 1 })
+    expect(onMessage).toHaveBeenCalledTimes(3)
+    expect(onMessage.mock.calls[2]![1]).toBeUndefined()
+    expect(onMessageMeta).toHaveBeenCalledTimes(1)
+
+    // 4) Conflict: numeric id points to record A (101) while echoKey points to record B (ek-202) -> forwards as plain ordinary message without merging!
+    deliver('cdnws', makeChat('huya:660002:1400:101', 'cross-conflict'), { echoKey: 'ek-202', accountEpoch: 1 })
+    expect(onMessage).toHaveBeenCalledTimes(4)
+    expect(onMessage.mock.calls[3]![1]).toBeUndefined()
+    expect(onMessageMeta).toHaveBeenCalledTimes(1)
+
+    // 5) Epoch advance blocks late duplicate enrichment for an older-epoch deliveryToken.
+    deliver('cdnws', makeChat('huya:660002:1400:303', 'before-switch'))
+    epoch = 2
+    deliver('slice', makeChat('huya:660002:1400:303', 'before-switch'), { echoKey: 'ek-303', accountEpoch: 2 })
+    expect(onMessage).toHaveBeenCalledTimes(5)
+    expect(onMessageMeta).toHaveBeenCalledTimes(1)
+
+    client.close()
+  })
 })

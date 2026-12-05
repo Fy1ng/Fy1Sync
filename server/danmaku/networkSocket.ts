@@ -1,7 +1,7 @@
 import { WebSocket, type Dispatcher } from 'undici'
 import { networkContext, routeCandidates, routeUsesRemoteDns, type NetworkContext } from '../networkPolicy'
 import { checkUrl, createPinnedDispatcher, type Resolver } from '../safeFetch'
-import { createProxyDispatcher, isProxyConnectFailure } from '../proxyDispatcher'
+import { createProxyDispatcher, isProxyConnectFailure, normalizeWebSocketLimits, type WebSocketLimits } from '../proxyDispatcher'
 import type { DanmakuPlatform, WebSocketLike } from './types'
 import { isBilibiliDanmakuEndpoint } from './bilibiliClient'
 
@@ -16,10 +16,13 @@ export interface NetworkSocketOptions {
   timeoutMs?: number
   /** Main-produced Douyin handshake metadata. Login cookies never reach this socket. */
   headers?: Record<string, string>
+  /** Optional undici WebSocket frame/fragment bounds for bounded control protocols. */
+  webSocket?: WebSocketLimits
 }
 
 /** Defer transport creation until the platform policy and direct DNS guard have settled. */
 export function createNetworkSocket(raw: string, platform: DanmakuPlatform, options: NetworkSocketOptions = {}): WebSocketLike {
+  const webSocket = normalizeWebSocketLimits(options.webSocket)
   const url = new URL(raw)
   const expected = platform === 'bilibili' ? { hostname: url.hostname, port: url.port }
     : platform === 'douyin' ? { hostname: url.hostname, port: '' } : ENDPOINTS[platform]
@@ -120,8 +123,13 @@ export function createNetworkSocket(raw: string, platform: DanmakuPlatform, opti
         maxRedirects: 0, requestTimeoutMs: timeoutMs }, options.resolve, routeUsesRemoteDns(route))
       if (stopped) return
       if (!check.ok) throw new Error('弹幕连接地址校验失败')
-      dispatcher = route.kind === 'direct' ? createPinnedDispatcher(url.hostname, check.addresses)
-        : createProxyDispatcher(route, timeoutMs)
+      const pinnedOptions = {
+        ...(options.timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(webSocket ? { webSocket } : {}),
+      }
+      dispatcher = route.kind === 'direct'
+        ? (Object.keys(pinnedOptions).length > 0 ? createPinnedDispatcher(url.hostname, check.addresses, pinnedOptions) : createPinnedDispatcher(url.hostname, check.addresses))
+        : (webSocket ? createProxyDispatcher(route, timeoutMs, { webSocket }) : createProxyDispatcher(route, timeoutMs))
       if (stopped) { release(); return }
       clearDeadline()
       // Proxy dispatchers need time to surface a proven connector timeout;

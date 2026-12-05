@@ -293,4 +293,37 @@ describe('platform danmaku network transport', () => {
     expect(mocks.websocket).not.toHaveBeenCalled()
     expect(mocks.pinned).not.toHaveBeenCalled()
   })
+
+  it('forwards named WebSocket limits to direct and proxy dispatchers without clobbering allowH2 and rejects invalid bounds', async () => {
+    const resolve = vi.fn(async () => ['8.8.8.8'])
+    const directSocket = createNetworkSocket(huya, 'huya', {
+      network: direct,
+      resolve,
+      timeoutMs: 8_000,
+      webSocket: { maxPayloadSize: 262_144, maxFragments: 64 },
+    })
+    await flush()
+    expect(mocks.pinned).toHaveBeenCalledExactlyOnceWith('cdnws.api.huya.com', ['8.8.8.8'], {
+      timeoutMs: 8_000,
+      webSocket: { maxPayloadSize: 262_144, maxFragments: 64 },
+    })
+    directSocket.close()
+
+    const proxySocket = createNetworkSocket(huya, 'huya', {
+      network: proxied,
+      timeoutMs: 8_000,
+      webSocket: { maxPayloadSize: 262_144, maxFragments: 64 },
+    })
+    await flush()
+    expect(mocks.proxy).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'http', proxyUrl: 'http://127.0.0.1:7890/' },
+      8_000,
+      { webSocket: { maxPayloadSize: 262_144, maxFragments: 64 } },
+    )
+    proxySocket.close()
+
+    for (const bad of [{ maxPayloadSize: 0 }, { maxPayloadSize: -1 }, { maxFragments: 1.5 }, { maxFragments: Number.NaN }]) {
+      expect(() => createNetworkSocket(huya, 'huya', { network: direct, webSocket: bad })).toThrow()
+    }
+  })
 })

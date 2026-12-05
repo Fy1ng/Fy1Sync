@@ -7,6 +7,8 @@ import { ComposerProvider } from './composer'
 import { DanmakuActionsProvider } from './danmakuActions'
 import { DanmakuPanel } from './DanmakuPanel'
 import { DanmakuStage } from './DanmakuStage'
+import { ChatDrawer } from './ChatDrawer'
+import { PlatformComposerProvider } from './platformComposerContext'
 import { SourceLoaderProvider } from './sources'
 
 const sessions: Session[] = []
@@ -180,5 +182,109 @@ describe('danmaku hoverPause toggle', () => {
 
     act(() => { vi.advanceTimersByTime(500) })
     expect(run.play).toHaveBeenCalledTimes(1)
+  })
+
+  it('upgrades on-screen optimistic Huya bullet in-place when real echo arrives under full lanes (Regression 3) and closes hover/drawer menus on retraction', async () => {
+    let danmakuListener: ((event: { event: string; data: unknown }) => void) | null = null
+    vi.stubGlobal('streamSyncer', {
+      invoke: vi.fn(async (method: string) => ({
+        ok: true,
+        value: method === 'listDouyuAccounts'
+          ? { activeAccountId: null, accounts: [] }
+          : method === 'getDouyuTasks'
+            ? { activeAccountId: null, tasks: [] }
+            : method === 'getDanmakuFeatures'
+              ? { affixes: { enabled: false, prefix: '', suffix: '' }, preferences: {} }
+              : method === 'getHuyaSendState'
+                ? { loggedIn: true, canSend: true, loginState: 'ready', accountEpoch: 1, nextAllowedAt: null, uid: '54321', nickname: '测试虎牙', message: '' }
+                : {},
+      })),
+      subscribeDanmaku: (_room: string, listener: (event: { event: string; data: unknown }) => void) => {
+        danmakuListener = listener
+        return () => { danmakuListener = null }
+      },
+    } as unknown as StreamSyncerBridge)
+
+    const session = createSession()
+    // Constrain overlay to 1 lane so a second message on the same tick hits freeLanes() === 0 deterministically.
+    session.updateDanmakuSettings({ maxLines: 1 })
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider>
+          <ComposerProvider>
+            <PlatformComposerProvider>
+              <DanmakuActionsProvider onOpenRecords={() => {}}>
+                <DanmakuStage onReply={() => {}} />
+                <ChatDrawer onClose={() => {}} onOpenSettings={() => {}} onOpenRecords={() => {}} />
+              </DanmakuActionsProvider>
+            </PlatformComposerProvider>
+          </ComposerProvider>
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+    await act(async () => { await Promise.resolve() })
+    act(() => { danmakuListener?.({ event: 'state', data: { room: 'huya:660000', state: 'connected' } }) })
+
+    // 1) Optimistic bullet spawns and occupies the ONLY lane at t=100ms.
+    let tempId!: string
+    act(() => {
+      tempId = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '满轨道测试', user: '本地名', accountEpoch: 1 })!
+      nextFrame?.(100)
+    })
+    const stageNode = () => document.querySelector<HTMLElement>('.danmaku-stage .danmaku-item')
+    expect(stageNode()).not.toBeNull()
+    expect(stageNode()!.textContent).toBe('满轨道测试')
+
+    // 2) Real broadcast arrives at t=110ms while lane 0 is STILL occupied (freeLanes === 0 -> real overlaySpawned stays false!).
+    act(() => {
+      danmakuListener?.({
+        event: 'danmaku',
+        data: {
+          room: 'huya:660000',
+          platform: 'huya',
+          text: '满轨道测试',
+          username: '服务端真名',
+          receivedAt: 10_000,
+          huyaChat: { kind: 'text', bulletColor: 0xff6600 },
+          huyaDeliveryToken: 55,
+          huyaAccountEpoch: 1,
+          huyaEchoKey: 'ek-full-lane',
+        },
+      })
+      nextFrame?.(110)
+    })
+    expect(session.chatCount()).toBe(1)
+
+    // 3) confirmHuyaOptimisticSend fires: MUST keep real chat row (1 row, chatTotal=1) AND upgrade on-screen temp bullet in-place instead of deleting it!
+    act(() => {
+      session.confirmHuyaOptimisticSend({ localId: tempId, accountEpoch: 1, echoKey: 'ek-full-lane' })
+    })
+    expect(session.chatHistory()).toHaveLength(1)
+    expect(session.chatHistory()[0]?.optimisticHuya).toBeUndefined()
+    expect(session.chatHistory()[0]?.user).toBe('服务端真名')
+    expect(session.chatCount()).toBe(1)
+    expect(stageNode()).not.toBeNull()
+    expect(stageNode()!.style.color).toBe('rgb(255, 102, 0)')
+
+    // 4) Retracting a hovered optimistic bullet immediately releases hover and closes toolbar.
+    act(() => {
+      session.updateDanmakuSettings({ maxLines: 4 })
+      session.flush()
+    })
+    let temp2!: string
+    act(() => {
+      temp2 = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '撤回悬停弹幕', user: '本地名', accountEpoch: 1 })!
+      nextFrame?.(500)
+    })
+    const bullet = Array.from(document.querySelectorAll<HTMLElement>('.danmaku-stage .danmaku-item'))
+      .find(el => el.textContent === '撤回悬停弹幕')!
+    fireEvent.pointerOver(bullet, { clientX: 200, clientY: 80, buttons: 0 })
+    expect(screen.getByRole('toolbar', { name: '弹幕操作：撤回悬停弹幕' })).toBeInTheDocument()
+    act(() => {
+      session.retractHuyaOptimisticSend(temp2)
+    })
+    expect(screen.queryByRole('toolbar', { name: '弹幕操作：撤回悬停弹幕' })).toBeNull()
+    expect(Array.from(document.querySelectorAll<HTMLElement>('.danmaku-stage .danmaku-item'))
+      .find(el => el.textContent === '撤回悬停弹幕')).toBeUndefined()
   })
 })
