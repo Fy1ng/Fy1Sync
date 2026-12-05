@@ -43,6 +43,8 @@ export interface DanmakuMessage extends BilibiliMetadata {
   duplicateGroupId?: string
   duplicateCount?: number
   selfSent?: boolean
+  /** Public numeric Douyin room message ID (from `douyin:<roomId>:<msgId>`), used for local send attribution. */
+  douyinMessageId?: string
   /** Temporary local optimistic Huya message awaiting exact server echo settlement. */
   optimisticHuya?: boolean
 }

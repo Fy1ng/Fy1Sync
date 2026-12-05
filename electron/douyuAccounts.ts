@@ -183,9 +183,13 @@ export class DouyuAccountManager {
       const current = this.registry
       try {
         const accounts = await Promise.all(current.accounts.map(async (account, index) => {
-          const login = (await this.manager(account.id).loginStatus()).douyu
+          const manager = this.manager(account.id)
+          const login = (await manager.loginStatus()).douyu
+          const rawUid = login.loggedIn ? await manager.savedUserId?.('douyu') : undefined
+          const uid = typeof rawUid === 'string' && /^[1-9][0-9]{0,19}$/.test(rawUid) ? rawUid : undefined
           return {
             id: account.id, label: (login.loggedIn && login.nickname) || defaultAccountLabel(account.id, index),
+            ...(uid ? { uid } : {}),
             active: account.id === current.activeAccountId, busy: this.busy.has(account.id), login,
           }
         }))

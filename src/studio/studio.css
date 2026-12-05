@@ -4144,6 +4144,10 @@ button {
   border-radius: 3px;
 }
 
+.studio .danmaku-stage:not([data-hover-pause='off']) .danmaku-item.is-self:hover {
+  border-radius: 0;
+}
+
 .studio .dm-menu {
   position: absolute;
   z-index: 9;

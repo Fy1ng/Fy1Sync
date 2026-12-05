@@ -170,14 +170,22 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       if (biliItem && biliItem.data !== latest) {
         const hadEmotes = biliItem.data.emotes?.length ?? 0
         const nextEmotes = latest.emotes?.length ?? 0
+        const hadSelf = biliItem.node.classList.contains('is-self')
+        const nextSelf = Boolean(latest.selfSent)
         biliItem.data = latest
+        let needsRefit = false
         if (nextEmotes > hadEmotes) {
           const existingBadge = biliItem.node.querySelector('.danmaku-count')
           biliItem.node.replaceChildren()
           fillBilibiliMessage(biliItem.node, latest.text, latest)
           if (existingBadge) biliItem.node.appendChild(existingBadge)
-          layerRef.current?.refit(biliItem)
+          needsRefit = true
         }
+        if (hadSelf !== nextSelf) {
+          biliItem.node.classList.toggle('is-self', nextSelf)
+          needsRefit = true
+        }
+        if (needsRefit) layerRef.current?.refit(biliItem)
         onScreenBilibili.delete(latest.bilibiliDmid!)
       }
       const item = latest.duplicateGroupId ? onScreen.get(latest.duplicateGroupId) : undefined
@@ -199,8 +207,14 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     }
     const target = layer.items.find((item) => item.data.id === event.id)
     if (!target) return
+    const hadSelf = target.node.classList.contains('is-self')
+    const nextSelf = Boolean(event.message.selfSent)
     target.data = event.message
     target.node.style.color = event.message.color || ''
+    if (hadSelf !== nextSelf) {
+      target.node.classList.toggle('is-self', nextSelf)
+      if (nextSelf) layer.refit(target)
+    }
     if (menuRef.current?.item === target) {
       setMenu((current) => current && current.item === target ? { ...current } : current)
     }
@@ -220,7 +234,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       data: message, text: message.text, fontSize: settings.fontSize,
       build: () => {
         const node = document.createElement('span')
-        node.className = 'danmaku-item'
+        node.className = message.selfSent ? 'danmaku-item is-self' : 'danmaku-item'
         if (message.platform === 'bilibili') fillBilibiliMessage(node, message.text, message)
         else node.textContent = message.douyin?.emoji?.fallback || message.text
         if (message.duplicateGroupId) {

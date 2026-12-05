@@ -287,4 +287,205 @@ describe('danmaku hoverPause toggle', () => {
     expect(Array.from(document.querySelectorAll<HTMLElement>('.danmaku-stage .danmaku-item'))
       .find(el => el.textContent === '撤回悬停弹幕')).toBeUndefined()
   })
+
+  it('renders rectangular is-self border across all 4 platforms and extends animation/lane width via ScrollingLayer.refit on late upgrade', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const renderersCss = fs.readFileSync(path.join(process.cwd(), 'src/studio/renderers.css'), 'utf8')
+    const studioCss = fs.readFileSync(path.join(process.cwd(), 'src/studio/studio.css'), 'utf8')
+    expect(renderersCss).toMatch(/\.danmaku-item\.is-self\s*\{[^}]*border:\s*1\.5px solid currentColor;[^}]*border-radius:\s*0;/s)
+    expect(studioCss).toMatch(/\.studio\s+\.danmaku-stage:not\(\[data-hover-pause='off'\]\)\s+\.danmaku-item\.is-self:hover\s*\{[^}]*border-radius:\s*0;/s)
+
+    let danmakuListener: ((event: { event: string; data: unknown }) => void) | null = null
+    vi.stubGlobal('streamSyncer', {
+      invoke: vi.fn(async (method: string) => ({
+        ok: true,
+        value: method === 'listDouyuAccounts'
+          ? {
+              revision: 1,
+              activeAccountId: 'default',
+              accounts: [{
+                id: 'default', label: '我', uid: '42', active: true, busy: false,
+                login: { loggedIn: true, cookieCount: 1, authKeysPresent: ['acf_uid'], expiresAt: null, hasSessionCookies: false },
+              }],
+            }
+          : method === 'getPlatformSendState'
+            ? { platform: 'bilibili', loggedIn: true, canSend: true, loginState: 'authenticated', uid: '12345', nickname: 'B站自己号', message: '' }
+            : { activeAccountId: null, accounts: [], tasks: [], affixes: { enabled: false, prefix: '', suffix: '' }, preferences: {} },
+      })),
+      subscribeDanmaku: (_room: string, listener: (event: { event: string; data: unknown }) => void) => {
+        danmakuListener = listener
+        return () => { danmakuListener = null }
+      },
+    } as unknown as StreamSyncerBridge)
+
+    // Instrument HTMLElement.animate + KeyframeEffect + getBoundingClientRect so we verify real refit width & lane timing growth!
+    const effectMocks: Array<{ keyframes: Keyframe[]; duration: number; setKeyframes: ReturnType<typeof vi.fn>; updateTiming: ReturnType<typeof vi.fn> }> = []
+    class FakeKeyframeEffect {
+      keyframes: Keyframe[]
+      duration: number
+      setKeyframes = vi.fn((next: Keyframe[]) => { this.keyframes = next })
+      updateTiming = vi.fn((timing: { duration?: number }) => { if (typeof timing.duration === 'number') this.duration = timing.duration })
+      constructor(keyframes: Keyframe[], duration: number) {
+        this.keyframes = keyframes
+        this.duration = duration
+        effectMocks.push(this)
+      }
+    }
+    vi.stubGlobal('KeyframeEffect', FakeKeyframeEffect)
+    const origAnimateDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'animate')
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    Object.defineProperty(HTMLElement.prototype, 'animate', {
+      configurable: true,
+      writable: true,
+      value(keyframes: Keyframe[] | PropertyIndexedKeyframes | null, options?: number | KeyframeAnimationOptions) {
+        const duration = typeof options === 'number' ? options : (typeof options?.duration === 'number' ? options.duration : 1000)
+        const effect = new FakeKeyframeEffect(Array.isArray(keyframes) ? keyframes : [], duration)
+        return { effect, timeline: null, startTime: 0, playState: 'running', pause: vi.fn(), play: vi.fn(), cancel: vi.fn(), updatePlaybackRate: vi.fn(), onfinish: null } as unknown as Animation
+      },
+    })
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.classList.contains('danmaku-item')) {
+        const w = this.classList.contains('is-self') ? 100 : 80
+        return { width: w, height: 24, top: 0, left: 0, right: w, bottom: 24, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      return origRect.call(this)
+    }
+
+    try {
+      const session = createSession()
+      session.updateDanmakuSettings({ maxLines: 4, speed: 100 })
+      render(
+        <SessionProvider session={session}>
+          <SourceLoaderProvider>
+            <ComposerProvider>
+              <PlatformComposerProvider>
+                <DanmakuActionsProvider onOpenRecords={() => {}}>
+                  <DanmakuStage onReply={() => {}} />
+                </DanmakuActionsProvider>
+              </PlatformComposerProvider>
+            </ComposerProvider>
+          </SourceLoaderProvider>
+        </SessionProvider>,
+      )
+      await act(async () => { await Promise.resolve() })
+
+      // 1) Douyu self vs other (ComposerProvider syncs active account uid=42 automatically from listDouyuAccounts!)
+      await act(async () => {
+        session.connectDanmaku('288016')
+        danmakuListener?.({ event: 'state', data: { room: '288016', state: 'connected' } })
+        session.flush()
+        await Promise.resolve()
+      })
+      act(() => {
+        danmakuListener?.({ event: 'danmaku', data: { room: '288016', platform: 'douyu', text: '斗鱼自己', username: '我', sender: { uid: '42' }, receivedAt: 1000 } })
+        danmakuListener?.({ event: 'danmaku', data: { room: '288016', platform: 'douyu', text: '斗鱼别人', username: '他', sender: { uid: '99' }, receivedAt: 1000 } })
+        nextFrame?.(100)
+      })
+      const douyuItems = Array.from(document.querySelectorAll<HTMLElement>('.danmaku-stage .danmaku-item'))
+      expect(douyuItems.find(n => n.textContent === '斗鱼自己')?.classList.contains('is-self')).toBe(true)
+      expect(douyuItems.find(n => n.textContent === '斗鱼别人')?.classList.contains('is-self')).toBe(false)
+
+      // 1b) Batched same-room disconnect + reconnect while ComposerProvider stays mounted MUST re-sync Douyu self UID via roomGeneration!
+      await act(async () => {
+        session.disconnectDanmaku()
+        session.connectDanmaku('288016')
+        danmakuListener?.({ event: 'state', data: { room: '288016', state: 'connected' } })
+        session.flush()
+        await Promise.resolve()
+      })
+      act(() => {
+        danmakuListener?.({ event: 'danmaku', data: { room: '288016', platform: 'douyu', text: '重连后自己', username: '我', sender: { uid: '42' }, receivedAt: 1005 } })
+        nextFrame?.(150)
+      })
+      expect(Array.from(document.querySelectorAll<HTMLElement>('.danmaku-stage .danmaku-item'))
+        .find(n => n.textContent === '重连后自己')?.classList.contains('is-self')).toBe(true)
+
+      // 2) Bilibili self vs other (PlatformComposerProvider syncs uid=12345 automatically from getPlatformSendState!)
+      await act(async () => {
+        session.connectDanmaku('bilibili:21452505')
+        danmakuListener?.({ event: 'state', data: { room: 'bilibili:21452505', state: 'connected' } })
+        session.flush()
+        await Promise.resolve()
+      })
+      act(() => {
+        danmakuListener?.({ event: 'danmaku', data: { room: 'bilibili:21452505', platform: 'bilibili', text: 'B站自己', username: '我', bilibiliUid: '12345', bilibiliDmid: 'dm1', receivedAt: 1000 } })
+        danmakuListener?.({ event: 'danmaku', data: { room: 'bilibili:21452505', platform: 'bilibili', text: 'B站别人', username: '他', bilibiliUid: '67890', bilibiliDmid: 'dm2', receivedAt: 1000 } })
+        nextFrame?.(200)
+      })
+      const biliItems = Array.from(document.querySelectorAll<HTMLElement>('.danmaku-stage .danmaku-item'))
+      expect(biliItems.find(n => n.textContent === 'B站自己')?.classList.contains('is-self')).toBe(true)
+      expect(biliItems.find(n => n.textContent === 'B站别人')?.classList.contains('is-self')).toBe(false)
+
+      // 3) Huya optimistic + inline real echo
+      act(() => {
+        session.connectDanmaku('huya:660000')
+        danmakuListener?.({ event: 'state', data: { room: 'huya:660000', state: 'connected' } })
+        session.flush()
+      })
+      act(() => {
+        session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '虎牙乐观', user: '我', accountEpoch: 1 })
+        danmakuListener?.({ event: 'danmaku', data: { room: 'huya:660000', platform: 'huya', text: '虎牙别人', username: '他', receivedAt: 1000 } })
+        nextFrame?.(300)
+      })
+      const huyaItems = Array.from(document.querySelectorAll<HTMLElement>('.danmaku-stage .danmaku-item'))
+      expect(huyaItems.find(n => n.textContent === '虎牙乐观')?.classList.contains('is-self')).toBe(true)
+      expect(huyaItems.find(n => n.textContent === '虎牙别人')?.classList.contains('is-self')).toBe(false)
+
+      // 4) Douyin WS-first late upgrade on a 1-lane stage: verifies is-self class, KeyframeEffect refit width (-104px), duration growth, AND extended lane release!
+      effectMocks.length = 0
+      act(() => {
+        session.connectDanmaku('douyin:100')
+        danmakuListener?.({ event: 'state', data: { room: 'douyin:100', state: 'connected' } })
+        session.updateDanmakuSettings({ maxLines: 1, speed: 100 })
+        session.flush()
+      })
+      const handle = session.beginDouyinSend('douyin:100')!
+      act(() => {
+        danmakuListener?.({
+          event: 'danmaku',
+          data: { id: 'douyin:555:8888', room: 'douyin:100', platform: 'douyin', text: '抖音延迟边框', username: '我', receivedAt: 1000, douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true } },
+        })
+        nextFrame?.(1000)
+      })
+      const dyNode = document.querySelector<HTMLElement>('.danmaku-stage .danmaku-item')!
+      expect(dyNode.textContent).toBe('抖音延迟边框')
+      expect(dyNode.classList.contains('is-self')).toBe(false)
+      const effectBefore = effectMocks.at(-1)!
+      const initialDuration = effectBefore.duration
+
+      // Late HTTP receipt upgrades flying node -> width grows from 80+4=84 to 100+4=104 (+20px at 100px/s => +200ms duration & +0.2s lane release).
+      act(() => {
+        session.finishDouyinSend(handle, { messageId: '8888' })
+      })
+      expect(dyNode.classList.contains('is-self')).toBe(true)
+      expect(effectBefore.setKeyframes).toHaveBeenCalledTimes(1)
+      expect(effectBefore.keyframes[1]?.transform).toBe('translate3d(-104px, 0px, 0)')
+      expect(effectBefore.duration).toBeGreaterThan(initialDuration)
+
+      // Before refit: 84px / 100px/s -> lane would free at t=1840ms. After +20px refit -> extends clearTime to t=2040ms!
+      // At t=1950ms the lane MUST still be busy (only 1 item), proving refit extended lane release; at t=2050ms it frees!
+      act(() => {
+        danmakuListener?.({
+          event: 'danmaku',
+          data: { id: 'douyin:555:8889', room: 'douyin:100', platform: 'douyin', text: '紧随其后被延后', username: '路人', receivedAt: 1950, douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true } },
+        })
+        nextFrame?.(1950)
+      })
+      expect(document.querySelectorAll('.danmaku-stage .danmaku-item')).toHaveLength(1)
+      act(() => {
+        danmakuListener?.({
+          event: 'danmaku',
+          data: { id: 'douyin:555:8890', room: 'douyin:100', platform: 'douyin', text: '释放后进入', username: '路人', receivedAt: 2050, douyin: { roomId: '555', method: 'WebcastChatMessage', plainTextExact: true } },
+        })
+        nextFrame?.(2050)
+      })
+      expect(document.querySelectorAll('.danmaku-stage .danmaku-item')).toHaveLength(2)
+    } finally {
+      if (origAnimateDesc) Object.defineProperty(HTMLElement.prototype, 'animate', origAnimateDesc)
+      else delete (HTMLElement.prototype as { animate?: unknown }).animate
+      HTMLElement.prototype.getBoundingClientRect = origRect
+      vi.unstubAllGlobals()
+    }
+  })
 })

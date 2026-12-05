@@ -159,10 +159,10 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
   useEffect(() => {
     session.setBilibiliSelfAccount(
       room,
-      account?.loggedIn && account.canSend ? account.uid ?? null : null,
+      account?.loggedIn ? account.uid ?? null : null,
       pending,
     )
-  }, [session, room, account, pending])
+  }, [session, room, account, pending, danmaku.roomGeneration])
 
   useEffect(() => {
     return session.subscribeBilibiliEcho(({ room: echoRoom, dmid }) => {
@@ -306,7 +306,7 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
       const snap = latest.current
       session.setBilibiliSelfAccount(
         snap.room,
-        snap.account?.loggedIn && snap.account.canSend ? snap.account.uid ?? null : null,
+        snap.account?.loggedIn ? snap.account.uid ?? null : null,
         false,
       )
       if (mounted.current) setPending(false)
