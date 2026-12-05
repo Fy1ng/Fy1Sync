@@ -43,7 +43,7 @@ describe('window controls preload boundary', () => {
     const input = { room:'douyin:100', expectedUid:'12345', text:'测试' }
     await bridge.invoke('sendDouyinMessage', input)
     await bridge.invoke('getHuyaSendState', undefined)
-    const huyaInput = { room: 'huya:660000', expectedUid: '54321', text: '测试' }
+    const huyaInput = { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' }
     await bridge.invoke('sendHuyaMessage', huyaInput)
     await bridge.invoke('getPlatformSendState', { room: 'bilibili:600001' })
     const biliInput = { room: 'bilibili:600001', expectedUid: '42001', text: '测试' }

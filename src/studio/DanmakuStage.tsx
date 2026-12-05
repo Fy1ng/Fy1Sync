@@ -189,6 +189,22 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       onScreen.delete(latest.duplicateGroupId!)
     }
   }), [session])
+  useEffect(() => session.subscribeHuyaOverlayEvents((event) => {
+    const layer = layerRef.current
+    if (!layer) return
+    if (event.kind === 'retract') {
+      if (menuRef.current?.item.data.id === event.id) release()
+      layer.remove((item) => item.data.id === event.id)
+      return
+    }
+    const target = layer.items.find((item) => item.data.id === event.id)
+    if (!target) return
+    target.data = event.message
+    target.node.style.color = event.message.color || ''
+    if (menuRef.current?.item === target) {
+      setMenu((current) => current && current.item === target ? { ...current } : current)
+    }
+  }), [session, release])
   useEffect(() => { if (!danmaku.enabled) flush() }, [danmaku.enabled, flush])
   useEffect(() => { if (!danmaku.hoverPause) release() }, [danmaku.hoverPause, release])
   useEffect(() => { flush() }, [snapshot.danmaku.room, flush])
@@ -231,7 +247,12 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       needsMeasureRef.current = false
       syncHostSize(nowMs)
     }
-    if (scrolling.length > 0) layer.spawn(scrolling.map(entryFor), nowMs)
+    if (scrolling.length > 0) {
+      const spawned = layer.spawn(scrolling.map(entryFor), nowMs)
+      for (const item of spawned) {
+        if (item.data.platform === 'huya') session.markHuyaOverlaySpawned(item.data.id)
+      }
+    }
     layer.sweep()
   })
 

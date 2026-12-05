@@ -52,20 +52,46 @@ export interface BrowserCookie {
   value: string
 }
 interface StoredCookie extends BrowserCookie { subdomains: boolean; expires: number; path: string }
-export interface BrowserAccountIdentity { username: string; uid?: string; avatar?: string }
+export interface BrowserAccountIdentity {
+  username: string
+  uid?: string
+  avatar?: string
+  nicknameVerified?: boolean
+}
+export interface HuyaSendCredentialSnapshot {
+  checkLoginHeader: string
+  sendHeader: string
+  hasCheckAuth: boolean
+  hasSendAuth: boolean
+  scopeTrusted: boolean
+  cookieUid: string | null
+  /** Earliest finite expiry (ms) across selected auth cookies of both scopes, or null if pure session cookies. */
+  expiresAtMs: number | null
+  credentialRevision: number
+  fileRevision: number
+  savedIdentity?: BrowserAccountIdentity
+}
+export interface AttachIdentityResult {
+  updated: boolean
+  complete: boolean
+  settled: boolean
+  stale?: boolean
+}
 const ACCOUNT_PREFIX = '# Fy1Sync-Account\t'
 const LOGIN_SOURCE_PREFIX = '# Fy1Sync-Login-Source\t'
 const COOKIE_SCOPE_PREFIX = '# Fy1Sync-Cookie-Scope\t'
+const HUYA_NEUTRAL_ACCOUNT_NAME = '虎牙账号'
 
 function accountIdentity(value: unknown): BrowserAccountIdentity {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-    || Object.keys(value).some(key => !['username', 'uid', 'avatar'].includes(key))) throw storageFailure()
+    || Object.keys(value).some(key => !['username', 'uid', 'avatar', 'nicknameVerified'].includes(key))) throw storageFailure()
   const identity = value as BrowserAccountIdentity
   if (typeof identity.username !== 'string' || !identity.username.trim() || identity.username.length > 80
     || /[\x00-\x1f\x7f]/.test(identity.username)
     || identity.uid !== undefined && (typeof identity.uid !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(identity.uid))
     || identity.avatar !== undefined && (typeof identity.avatar !== 'string' || identity.avatar.length > 96 * 1024
-      || !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(identity.avatar))) throw storageFailure()
+      || !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(identity.avatar))
+    || identity.nicknameVerified !== undefined && typeof identity.nicknameVerified !== 'boolean') throw storageFailure()
   return { ...identity }
 }
 /** A display identity that storage accepts, or undefined. A rejected one must never fail a login. */
@@ -440,6 +466,7 @@ export class CookieStore {
   private readonly now: () => number
   private readonly protection?: CookieProtection
   private readonly revisions: Record<LoginPlatform, number> = { youtube: 0, twitch: 0, douyu: 0, bilibili: 0, huya: 0, douyin: 0 }
+  private readonly credentialRevisions: Record<LoginPlatform, number> = { youtube: 0, twitch: 0, douyu: 0, bilibili: 0, huya: 0, douyin: 0 }
   private youtubeCookieQueue: Promise<void> = Promise.resolve()
   readonly root: string
 
@@ -448,6 +475,11 @@ export class CookieStore {
     this.now = options.now ?? (() => Date.now() / 1000)
     this.protection = options.protection
     migrateLegacyCookieDirectory(this.root)
+  }
+
+  credentialRevision(platform: LoginPlatform): number {
+    if (!isLoginPlatform(platform)) throw storageFailure()
+    return this.credentialRevisions[platform]
   }
 
   private profileDirectory(platform: LoginPlatform, browser: LoginBrowserKind = 'chrome'): string {
@@ -536,6 +568,17 @@ export class CookieStore {
     loginSource?: LoginSource,
     cookieScope?: CookieScopeProvenance,
   ): LoginResult {
+    return this.writeInternal(platform, cookies, identity, loginSource, cookieScope, false)
+  }
+
+  private writeInternal(
+    platform: LoginPlatform,
+    cookies: BrowserCookie[],
+    identity: BrowserAccountIdentity | undefined,
+    loginSource: LoginSource | undefined,
+    cookieScope: CookieScopeProvenance | undefined,
+    metadataOnly: boolean,
+  ): LoginResult {
     let temporary: string | undefined
     let descriptor: number | undefined
     try {
@@ -543,6 +586,7 @@ export class CookieStore {
         || (loginSource !== undefined && loginSource !== 'official' && loginSource !== 'browser-import')
         || (cookieScope !== undefined && cookieScope !== 'verified' && cookieScope !== 'unverified')) throw storageFailure()
       this.revisions[platform]++
+      if (!metadataOnly) this.credentialRevisions[platform]++
       const lines = ['# Netscape HTTP Cookie File', '# Fy1Sync private login data. Do not share this file.', '']
       const headers: string[] = []
       if (identity) headers.push(ACCOUNT_PREFIX + JSON.stringify(accountIdentity(identity)))
@@ -636,21 +680,130 @@ export class CookieStore {
     throw storageFailure()
   }
 
+  private isIdentityComplete(platform: LoginPlatform, identity?: BrowserAccountIdentity): boolean {
+    if (!identity) return false
+    return platform === 'huya' ? Boolean(identity.avatar && identity.nicknameVerified === true) : Boolean(identity.avatar)
+  }
+
   /**
-   * Add a display identity to a saved login that has none, or an avatar to one that lacks it.
+   * Add a display identity to a saved login that has none, or complete missing avatar / verified Huya nickname.
    * The credentials are written back unchanged, and only if nothing replaced them meanwhile.
    */
   async attachIdentity(platform: LoginPlatform, resolve: (cookies: BrowserCookie[]) => Promise<BrowserAccountIdentity | undefined>,
     current: () => boolean = () => true): Promise<boolean> {
+    const result = await this.attachIdentityDetailed(platform, resolve, current)
+    return result.updated
+  }
+
+  async attachIdentityDetailed(platform: LoginPlatform, resolve: (cookies: BrowserCookie[]) => Promise<BrowserAccountIdentity | undefined>,
+    current: () => boolean = () => true): Promise<AttachIdentityResult> {
+    if (!isLoginPlatform(platform)) throw storageFailure()
+    const fileRevision = this.revisions[platform]
+    const credRevision = this.credentialRevisions[platform]
     const loaded = await this.read(platform)
+    if (fileRevision !== this.revisions[platform] || credRevision !== this.credentialRevisions[platform]) {
+      return { updated: false, complete: false, settled: false, stale: true }
+    }
     const known = loaded?.identity
-    if (!loaded || known?.avatar || !hasAuthenticationCookies(loaded.cookies, platform, this.now())) return false
-    const revision = this.revisions[platform]
-    const identity = await resolve(loaded.cookies.map(cookie => ({ ...cookie })))
-    if (!identity || !current() || revision !== this.revisions[platform]) return false
-    // A recorded identity is only ever completed with an avatar, never swapped for another account.
-    if (known && (!identity.avatar || known.uid !== undefined && identity.uid !== undefined && known.uid !== identity.uid)) return false
-    this.write(platform, loaded.cookies, identity, loaded.loginSource, loaded.cookieScope)
+    if (!loaded || !hasAuthenticationCookies(loaded.cookies, platform, this.now())) {
+      return { updated: false, complete: false, settled: true }
+    }
+    if (this.isIdentityComplete(platform, known)) {
+      return { updated: false, complete: true, settled: true }
+    }
+    const resolved = validAccountIdentity(await resolve(loaded.cookies.map(cookie => ({ ...cookie }))))
+    if (!current() || fileRevision !== this.revisions[platform] || credRevision !== this.credentialRevisions[platform]) {
+      return { updated: false, complete: false, settled: false, stale: true }
+    }
+    if (!resolved) {
+      return { updated: false, complete: false, settled: false }
+    }
+    const cookieUid = platform === 'bilibili' || platform === 'huya' || platform === 'douyu'
+      ? authenticationCookieUserId(loaded.cookies, platform, this.now())
+      : undefined
+    if (cookieUid !== undefined) {
+      if (resolved.uid !== undefined && resolved.uid !== cookieUid) return { updated: false, complete: false, settled: false }
+      if (known?.uid !== undefined && known.uid !== cookieUid) return { updated: false, complete: false, settled: false }
+    }
+    if (known?.uid !== undefined && resolved.uid !== undefined && known.uid !== resolved.uid) {
+      return { updated: false, complete: false, settled: false }
+    }
+    let merged: BrowserAccountIdentity
+    if (platform === 'huya') {
+      const uid = resolved.uid ?? known?.uid ?? cookieUid
+      const avatar = resolved.avatar ?? known?.avatar
+      const hasVerifiedNew = resolved.nicknameVerified === true && Boolean(resolved.username.trim())
+      const hasVerifiedOld = known?.nicknameVerified === true && Boolean(known.username.trim())
+      const username = hasVerifiedNew
+        ? resolved.username
+        : hasVerifiedOld
+          ? known!.username
+          : (known?.username ?? resolved.username)
+      const nicknameVerified = hasVerifiedNew || hasVerifiedOld
+      merged = {
+        username,
+        ...(uid ? { uid } : {}),
+        ...(avatar ? { avatar } : {}),
+        ...(nicknameVerified ? { nicknameVerified: true } : {}),
+      }
+      const improved = !known
+        || (!known.avatar && Boolean(merged.avatar))
+        || (known.uid === undefined && merged.uid !== undefined)
+        || (known.nicknameVerified !== true && merged.nicknameVerified === true)
+        || (merged.nicknameVerified === true && merged.username !== known.username)
+      if (!improved) {
+        const complete = this.isIdentityComplete(platform, known)
+        return { updated: false, complete, settled: complete }
+      }
+    } else {
+      // A recorded non-Huya identity is only ever completed with an avatar, never swapped for another account.
+      if (known && !resolved.avatar) return { updated: false, complete: false, settled: true }
+      const uid = resolved.uid ?? known?.uid
+      const avatar = resolved.avatar ?? known?.avatar
+      merged = {
+        username: resolved.username,
+        ...(uid ? { uid } : {}),
+        ...(avatar ? { avatar } : {}),
+        ...(resolved.nicknameVerified !== undefined ? { nicknameVerified: resolved.nicknameVerified } : {}),
+      }
+    }
+    if (!current() || fileRevision !== this.revisions[platform] || credRevision !== this.credentialRevisions[platform]) {
+      return { updated: false, complete: false, settled: false, stale: true }
+    }
+    this.writeInternal(platform, loaded.cookies, merged, loaded.loginSource, loaded.cookieScope, true)
+    const complete = this.isIdentityComplete(platform, merged)
+    return { updated: true, complete, settled: platform === 'huya' ? complete : true }
+  }
+
+  /**
+   * Conditionally persist a verified public Huya display nickname without bumping credentialRevision.
+   * Requires both matching credentialRevision and matching auth cookie UID; never overwrites credentials.
+   */
+  async updateVerifiedHuyaNickname(
+    uid: string,
+    nickname: string,
+    expectedCredentialRevision: number,
+    current: () => boolean = () => true,
+  ): Promise<boolean> {
+    const cleanName = typeof nickname === 'string' ? nickname.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80) : ''
+    if (!cleanName || !/^[1-9][0-9]{0,19}$/.test(uid) || !Number.isSafeInteger(expectedCredentialRevision)) return false
+    const fileRevision = this.revisions.huya
+    if (expectedCredentialRevision !== this.credentialRevisions.huya || !current()) return false
+    const loaded = await this.read('huya')
+    if (!loaded || !current() || fileRevision !== this.revisions.huya || expectedCredentialRevision !== this.credentialRevisions.huya) return false
+    if (!hasAuthenticationCookies(loaded.cookies, 'huya', this.now())) return false
+    const cookieUid = authenticationCookieUserId(loaded.cookies, 'huya', this.now())
+    if (!cookieUid || cookieUid !== uid) return false
+    const known = loaded.identity
+    if (known?.uid !== undefined && known.uid !== uid) return false
+    if (known?.nicknameVerified === true && known.username === cleanName && known.uid === uid) return false
+    const merged: BrowserAccountIdentity = {
+      username: cleanName,
+      uid,
+      ...(known?.avatar ? { avatar: known.avatar } : {}),
+      nicknameVerified: true,
+    }
+    this.writeInternal('huya', loaded.cookies, merged, loaded.loginSource, loaded.cookieScope, true)
     return true
   }
 
@@ -703,7 +856,12 @@ export class CookieStore {
             }
           })()
         : {}),
-      ...(identity ? { nickname: identity.username, ...(identity.avatar ? { avatar: identity.avatar } : {}) } : {}),
+      ...(identity
+        ? {
+            nickname: platform === 'huya' && identity.nicknameVerified !== true ? HUYA_NEUTRAL_ACCOUNT_NAME : identity.username,
+            ...(identity.avatar ? { avatar: identity.avatar } : {}),
+          }
+        : {}),
       // Douyu keeps the current display name in its own cookie; a recorded identity adds the avatar.
       ...(platform === 'douyu' && loggedIn ? douyuNickname(cookies) : {}) }
   }
@@ -765,6 +923,87 @@ export class CookieStore {
       }
       if (!current() || revision !== this.revisions.douyin) throw storageFailure()
     } catch { throw storageFailure() }
+  }
+
+  async readHuyaSendCredentials(): Promise<HuyaSendCredentialSnapshot> {
+    let loaded: Awaited<ReturnType<CookieStore['read']>>
+    let fileRevision = 0
+    let credentialRevision = 0
+    for (let attempt = 0; attempt < 3; attempt++) {
+      fileRevision = this.revisions.huya
+      credentialRevision = this.credentialRevisions.huya
+      try {
+        loaded = await this.read('huya')
+      } catch (error) {
+        // Retry ONLY when a metadata-only write (e.g. nickname update) bumped fileRevision while credentialRevision stayed unchanged.
+        if (attempt < 2 && credentialRevision === this.credentialRevisions.huya && fileRevision !== this.revisions.huya) {
+          continue
+        }
+        throw error
+      }
+      if (credentialRevision !== this.credentialRevisions.huya) throw storageFailure()
+      if (fileRevision === this.revisions.huya) break
+      if (attempt === 2) throw storageFailure()
+    }
+    if (!loaded) {
+      return {
+        checkLoginHeader: '',
+        sendHeader: '',
+        hasCheckAuth: false,
+        hasSendAuth: false,
+        scopeTrusted: false,
+        cookieUid: null,
+        expiresAtMs: null,
+        credentialRevision,
+        fileRevision,
+      }
+    }
+    const checkUrl = new URL(LOGIN_PLATFORMS.huya.apiUrl)
+    const sendUrl = new URL('https://cdnws.api.huya.com/')
+    const scopeTrusted = huyaSendScopeTrusted(loaded.loginSource, loaded.cookieScope)
+    const validAuthCookie = (cookie: StoredCookie): boolean =>
+      cookie.value.length > 0 && cookie.value.length <= 32_768
+      && !/[\x00-\x20\x7f;]/.test(cookie.value) && !/^(null|undefined)$/i.test(cookie.value)
+    const checkSelected = selectedCookies(loaded.cookies, checkUrl).filter(validAuthCookie)
+    const sendSelected = scopeTrusted ? selectedCookies(loaded.cookies, sendUrl).filter(validAuthCookie) : []
+    const checkMap = new Map(checkSelected.map(cookie => [cookie.name, cookie]))
+    const sendMap = new Map(sendSelected.map(cookie => [cookie.name, cookie]))
+    const checkUidCookie = checkMap.get('udb_uid')
+    const checkTokenCookie = checkMap.get('udb_biztoken')
+    const sendUidCookie = sendMap.get('udb_uid')
+    const sendTokenCookie = sendMap.get('udb_biztoken')
+    const checkUid = checkUidCookie && /^[1-9][0-9]{0,19}$/.test(checkUidCookie.value) ? checkUidCookie.value : null
+    const hasCheckAuth = Boolean(checkUid && checkTokenCookie)
+    const sendUid = sendUidCookie && /^[1-9][0-9]{0,19}$/.test(sendUidCookie.value) ? sendUidCookie.value : null
+    const hasSendAuth = Boolean(
+      scopeTrusted
+      && hasCheckAuth
+      && sendUid
+      && sendTokenCookie
+      && sendUid === checkUid
+      && sendTokenCookie.value === checkTokenCookie!.value,
+    )
+    const authCookies: StoredCookie[] = []
+    if (checkUidCookie) authCookies.push(checkUidCookie)
+    if (checkTokenCookie) authCookies.push(checkTokenCookie)
+    if (scopeTrusted) {
+      if (sendUidCookie) authCookies.push(sendUidCookie)
+      if (sendTokenCookie) authCookies.push(sendTokenCookie)
+    }
+    const finiteExpiries = authCookies.map(cookie => cookie.expires).filter(expiry => expiry > 0)
+    const expiresAtMs = finiteExpiries.length > 0 ? Math.min(...finiteExpiries) * 1000 : null
+    return {
+      checkLoginHeader: platformHeader(loaded.cookies, checkUrl),
+      sendHeader: scopeTrusted ? platformHeader(loaded.cookies, sendUrl) : '',
+      hasCheckAuth,
+      hasSendAuth,
+      scopeTrusted,
+      cookieUid: checkUid,
+      expiresAtMs,
+      credentialRevision,
+      fileRevision,
+      ...(loaded.identity ? { savedIdentity: { ...loaded.identity } } : {}),
+    }
   }
 
   async cookieHeader(platform: CookieHeaderPlatform, requestUrl?: string): Promise<string> {
@@ -1084,6 +1323,7 @@ export class CookieStore {
     try {
       if (!isLoginPlatform(platform)) throw storageFailure()
       this.revisions[platform]++
+      this.credentialRevisions[platform]++
       const file = this.target(platform)
       if (fs.existsSync(file)) {
         assertRegularPath(file, false)

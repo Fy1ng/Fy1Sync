@@ -281,10 +281,11 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             return { ok: true, value: await deps.huyaMessages.state(undefined, args !== undefined) }
           }
           case 'sendHuyaMessage': {
-            const text = fields(args, ['room', 'text', 'expectedUid']) ? huyaMessageText(args.text) : null
-            if (!fields(args, ['room', 'text', 'expectedUid']) || !huyaMessageRoom(args.room) || !text
+            const text = fields(args, ['room', 'text', 'expectedUid', 'expectedEpoch']) ? huyaMessageText(args.text) : null
+            if (!fields(args, ['room', 'text', 'expectedUid', 'expectedEpoch']) || !huyaMessageRoom(args.room) || !text
               || typeof args.expectedUid !== 'string' || !/^[1-9]\d{0,19}$/.test(args.expectedUid)
-              || BigInt(args.expectedUid) > 0x7fff_ffff_ffff_ffffn) {
+              || BigInt(args.expectedUid) > 0x7fff_ffff_ffff_ffffn
+              || typeof args.expectedEpoch !== 'number' || !Number.isSafeInteger(args.expectedEpoch) || args.expectedEpoch < 1) {
               return fail('invalid-arguments', '虎牙发送参数无效')
             }
             if (!context?.isCurrent?.()) return fail('room-changed', '请先在当前窗口连接目标虎牙房间')
@@ -292,7 +293,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             return {
               ok: true,
               value: await deps.huyaMessages.send(
-                { room: args.room, text, expectedUid: args.expectedUid },
+                { room: args.room, text, expectedUid: args.expectedUid, expectedEpoch: args.expectedEpoch },
                 context.signal,
                 context.isCurrent,
               ),

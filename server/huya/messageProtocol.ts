@@ -43,6 +43,7 @@ export interface HuyaSendMessagePacketInput {
 
 export interface HuyaSendNotice {
   uid?: bigint
+  nickname?: string
   topSid?: bigint
   subSid?: bigint
   presenterUid?: bigint
@@ -257,13 +258,25 @@ function readStruct(reader: HuyaTarsReader, onField: (tag: number, type: number)
   if (nested && !ended) throw invalid()
 }
 
-function readSenderUid(reader: HuyaTarsReader): bigint | undefined {
+function readSenderInfo(reader: HuyaTarsReader): { uid?: bigint; nickname?: string } {
   let uid: bigint | undefined
+  let nickname: string | undefined
   readStruct(reader, (tag, type) => {
     if (tag === 0) uid = reader.int(type)
-    else reader.skip(type)
+    else if (tag === 2) {
+      if (type === 6 || type === 7) {
+        // Strict wire framing: truncated strings still throw invalid(); only invalid text semantics are ignored.
+        const raw = reader.string(type)
+        if (raw.length <= 512) {
+          const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+          if (cleaned) nickname = cleaned
+        }
+      } else {
+        reader.skip(type)
+      }
+    } else reader.skip(type)
   })
-  return uid
+  return { ...(uid !== undefined ? { uid } : {}), ...(nickname ? { nickname } : {}) }
 }
 
 function readMessageNotice(reader: HuyaTarsReader): HuyaSendNotice {
@@ -271,12 +284,14 @@ function readMessageNotice(reader: HuyaTarsReader): HuyaSendNotice {
   readStruct(reader, (tag, type) => {
     if (tag === 0) {
       if (type !== 10) throw invalid()
-      notice.uid = readSenderUid(reader)
+      const sender = readSenderInfo(reader)
+      if (sender.uid !== undefined) notice.uid = sender.uid
+      if (sender.nickname) notice.nickname = sender.nickname
     } else if (tag === 1) notice.topSid = reader.int(type)
     else if (tag === 2) notice.subSid = reader.int(type)
     else if (tag === 3) notice.content = reader.string(type)
     else if (tag === 11) notice.presenterUid = reader.int(type)
-    else if (tag === 20) notice.messageId = reader.string(type)
+    else if (tag === 20) notice.messageId = reader.stringExact(type)
     else reader.skip(type)
   })
   return notice

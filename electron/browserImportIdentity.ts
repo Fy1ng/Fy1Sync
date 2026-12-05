@@ -6,12 +6,83 @@ import { BrowserImportError, importAbort } from './browserImportError'
 import { IMPORT_PLATFORM_NAMES } from './browserImportContracts'
 import { parseJsonPreservingUnsafeIntegers } from '../src/core/bilibiliMetadata'
 
-export interface ImportedIdentity { uid?: string; username: string; avatar?: string }
+export interface ImportedIdentity { uid?: string; username: string; avatar?: string; nicknameVerified?: boolean }
 export type BrowserIdentityVerifier = (platform: LoginPlatform, cookies: BrowserCookie[], signal: AbortSignal) => Promise<ImportedIdentity | null>
 export type ImportFetch = (platform: LoginPlatform, url: string, init: RequestInit) => Promise<Response>
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36'
 const TWITCH_WEB_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko'
 const TWITCH_GQL_URL = 'https://gql.twitch.tv/gql'
+export const HUYA_PUBLIC_PROFILE_TIMEOUT_MS = 3_000
+
+function positiveUid(value: unknown): string | undefined {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? String(value) : undefined
+  return typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value) ? value : undefined
+}
+
+export function normalizeHuyaLoginName(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 512) return undefined
+  const cleaned = value.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+  return cleaned ? cleaned.toLowerCase() : undefined
+}
+
+/** Reject a candidate display name only when it matches the private login identifier. */
+export function distinctHuyaNickname(candidate: unknown, rawUserName?: unknown): string | undefined {
+  if (typeof candidate !== 'string' || candidate.length > 512) return undefined
+  const cleaned = candidate.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+  if (!cleaned) return undefined
+  const loginName = normalizeHuyaLoginName(rawUserName)
+  if (loginName && cleaned.toLowerCase() === loginName) return undefined
+  return cleaned
+}
+
+export interface HuyaPublicProfile {
+  avatar?: string
+  nickname?: string
+}
+
+/**
+ * Public Huya user lookup by uid, strictly credential-free and bounded to a fixed host/path.
+ * Never fails authentication; errors degrade to an empty profile unless the parent signal aborted.
+ */
+export async function fetchHuyaPublicProfile(
+  uid: string,
+  fetchImpl: (url: string, init: RequestInit) => Promise<Response>,
+  parentSignal: AbortSignal,
+  timeoutMs = HUYA_PUBLIC_PROFILE_TIMEOUT_MS,
+): Promise<HuyaPublicProfile> {
+  if (!/^[1-9]\d{0,19}$/.test(uid)) return {}
+  const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(timeoutMs)])
+  try {
+    const response = await fetchImpl(`https://user.huya.com/user/getUserInfo?uid=${uid}`, {
+      method: 'GET',
+      redirect: 'error',
+      signal,
+      credentials: 'omit',
+      headers: { Accept: 'application/json' },
+    })
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      return {}
+    }
+    const payload = parseJsonPreservingUnsafeIntegers(await readPlatformText(response, signal))
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {}
+    const body = payload as Record<string, unknown>
+    if (body.code !== 0) return {}
+    const data = body.data && typeof body.data === 'object' && !Array.isArray(body.data)
+      ? body.data as Record<string, unknown>
+      : null
+    if (!data || positiveUid(data.uid) !== uid) return {}
+    const avatarUrl = importAvatarUrl('huya', data.avatar)
+    const nickname = distinctHuyaNickname(data.nick) ?? distinctHuyaNickname(data.userNick)
+    return {
+      ...(avatarUrl ? { avatar: avatarUrl } : {}),
+      ...(nickname ? { nickname } : {}),
+    }
+  } catch {
+    importAbort(parentSignal)
+    return {}
+  }
+}
 
 export function applySetCookieHeaders(cookies: BrowserCookie[], setCookies: readonly string[], requestUrl: URL,
   platform: LoginPlatform, now = Date.now() / 1000): void {
@@ -206,31 +277,20 @@ export function browserIdentityVerifier(fetchImpl: ImportFetch,
     } catch { importAbort(signal); return undefined }
   }
   /**
-   * Huya's login check leaves the avatar empty. Its own site header reads it from this public
-   * lookup by uid, which needs and receives no credentials.
+   * Huya's login check can leave the display name empty or equal to the private loginName.
+   * Query checkUserNick with an independent short timeout, and never fall back to raw userName.
    */
-  async function huyaAvatar(uid: string, signal: AbortSignal): Promise<string | undefined> {
-    try {
-      const response = await fetchImpl('huya', `https://user.huya.com/user/getUserInfo?uid=${uid}`,
-        { method: 'GET', redirect: 'error', signal, credentials: 'omit', headers: { Accept: 'application/json' } })
-      if (!response.ok) { await response.body?.cancel().catch(() => {}); return undefined }
-      const data = JSON.parse(await readPlatformText(response, signal))?.data
-      return data && String(data.uid) === uid ? importAvatarUrl('huya', data.avatar) : undefined
-    } catch { importAbort(signal); return undefined }
-  }
-  /**
-   * Huya's login check can leave the display name empty. Its site header then reads this second
-   * endpoint on every page load, and falls back to the login name; do the same, in that order.
-   */
-  async function huyaNickname(headers: Record<string, string>, loginName: unknown, signal: AbortSignal): Promise<string | undefined> {
+  async function huyaNickname(headers: Record<string, string>, rawUserName: unknown, parentSignal: AbortSignal): Promise<string | undefined> {
+    const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(HUYA_PUBLIC_PROFILE_TIMEOUT_MS)])
     try {
       const response = await fetchImpl('huya', 'https://l.huya.com/udb_web/udbport2.php?m=HuyaOutside&do=checkUserNick', { method: 'GET', headers, signal, redirect: 'error' })
       if (response.ok) {
-        const found = text(JSON.parse(await readPlatformText(response, signal))?.userNick)
+        const parsed = parseJsonPreservingUnsafeIntegers(await readPlatformText(response, signal)) as Record<string, unknown> | null
+        const found = distinctHuyaNickname(parsed?.userNick, rawUserName)
         if (found) return found
       } else await response.body?.cancel().catch(() => {})
-    } catch { importAbort(signal) }
-    return text(loginName)
+    } catch { importAbort(parentSignal) }
+    return undefined
   }
   return async (platform, cookies, parentSignal) => {
     importAbort(parentSignal)
@@ -283,9 +343,36 @@ export function browserIdentityVerifier(fetchImpl: ImportFetch,
         if (identity.status === 'anonymous') return null
         if (identity.status !== 'authenticated' || !identity.uid
           || platform !== 'douyin' && authenticationCookieUserId(cookies, platform) !== identity.uid) throw new Error()
-        const avatarAddress = avatar(platform, payload) ?? (platform === 'huya' ? await huyaAvatar(identity.uid, signal) : undefined)
+        if (platform === 'huya') {
+          const directAvatar = avatar('huya', payload)
+          const directNick = distinctHuyaNickname(identity.nickname, payload?.userName)
+          const publicProfile: HuyaPublicProfile | null = directAvatar
+            ? null
+            : await fetchHuyaPublicProfile(identity.uid!, (url, init) => fetchImpl('huya', url, init), signal)
+          const avatarAddress = directAvatar ?? publicProfile?.avatar
+          const image = await getAvatar('huya', avatarAddress, signal)
+          let nickname = directNick
+          if (!nickname) {
+            nickname = await huyaNickname(headers, payload?.userName, signal)
+          }
+          if (!nickname) {
+            const fallbackProfile = publicProfile ?? (directAvatar
+              ? await fetchHuyaPublicProfile(identity.uid!, (url, init) => fetchImpl('huya', url, init), signal)
+              : null)
+            if (fallbackProfile?.nickname) {
+              nickname = distinctHuyaNickname(fallbackProfile.nickname, payload?.userName)
+            }
+          }
+          return {
+            uid: identity.uid,
+            username: nickname || `${IMPORT_PLATFORM_NAMES[platform]}账号`,
+            ...(nickname ? { nicknameVerified: true } : {}),
+            ...(image ? { avatar: image } : {}),
+          }
+        }
+        const avatarAddress = avatar(platform, payload)
         const image = await getAvatar(platform, avatarAddress, signal)
-        const nickname = identity.nickname || (platform === 'huya' ? await huyaNickname(headers, payload?.userName, signal) : undefined)
+        const nickname = identity.nickname
         return { uid: identity.uid, username: nickname || `${IMPORT_PLATFORM_NAMES[platform]}账号`, ...(image ? { avatar: image } : {}) }
       }
       const config = youtubeJson(source, 'config')

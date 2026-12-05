@@ -1,5 +1,6 @@
 /** Disposable offline transports for Huya receive & send. Only the non-packaged offline E2E bootstrap can construct this fixture. */
 import { createHash } from 'node:crypto'
+import { deflateSync } from 'node:zlib'
 import { HuyaTarsReader, HuyaTarsWriter } from '../server/platforms/huyaWup'
 import type { WebSocketLike } from '../server/danmaku/types'
 import type { HuyaDanmakuRoom } from '../server/platforms/huyaDanmaku'
@@ -54,6 +55,7 @@ const SCENARIOS: readonly HuyaSendFixtureScenario[] = [
 
 const SYNTHETIC_COOKIE = 'udb_uid=54321; udb_biztoken=synthetic-offline-only; guid=synthetic-offline-guid'
 const SLICE_URL = 'https://slice.offline.huya.com/chat'
+const DATA_URI = 514_595
 const PADDING_URI = 1_024_547
 const HUYA_HEARTBEAT_FRAME = encodeHuyaHeartbeat()
 
@@ -62,6 +64,59 @@ function makeSlicePaddingPacket(): Uint8Array {
   packet.writeUInt16LE(18, 8)
   packet.writeUInt32LE(8, 10)
   packet.writeUInt32LE(PADDING_URI, 14)
+  return new Uint8Array(packet)
+}
+
+function encodeOfflineEchoPushBody(content: string, messageId: string, numericMsgId: bigint): Buffer {
+  const notice = new HuyaTarsWriter()
+  notice.head(0, 10)
+  notice.int64(0, HUYA_FIXTURE_UID)
+  notice.string(2, '离线虎牙测试账号')
+  notice.head(0, 11)
+  notice.int64(1, HUYA_FIXTURE_TOP_SID)
+  notice.int64(2, HUYA_FIXTURE_SUB_SID)
+  notice.string(3, content)
+  // Distinct broadcast-only format/bullet color (0xff6600) so E2E verifies real echo settlement (never satisfied by white optimistic items).
+  notice.head(5, 10)
+  notice.int(0, 0xff6600)
+  notice.head(0, 11)
+  notice.head(6, 10)
+  notice.int(0, 0xff6600)
+  notice.head(0, 11)
+  notice.int64(11, HUYA_FIXTURE_PRESENTER_UID)
+  notice.string(20, messageId)
+
+  const push = new HuyaTarsWriter()
+  push.int(0, 0)
+  push.int(1, 1400)
+  push.bytes(2, notice.finish())
+  push.int64(5, numericMsgId)
+  return push.finish()
+}
+
+function encodeOfflineCdnwsEchoFrame(pushBody: Buffer): Uint8Array {
+  const cmd = new HuyaTarsWriter()
+  cmd.int(0, 7)
+  cmd.bytes(1, pushBody)
+  return new Uint8Array(cmd.finish())
+}
+
+function encodeOfflineSliceEchoPacket(pushBody: Buffer, sequence: number): Uint8Array {
+  const compressed = deflateSync(pushBody)
+  const block = Buffer.alloc(19 + compressed.length)
+  block.set([200, 0, 3])
+  block.writeUInt16LE(4000, 3)
+  block.writeUInt16LE(1, 5)
+  block.writeUInt32LE(sequence, 7)
+  block.writeUInt16LE(48, 11)
+  block.writeUInt16LE(compressed.length, 13)
+  block.set(compressed, 15)
+
+  const packet = Buffer.alloc(18 + block.length)
+  packet.writeUInt16LE(packet.length, 8)
+  packet.writeUInt32LE(packet.length - 10, 10)
+  packet.writeUInt32LE(DATA_URI, 14)
+  packet.set(block, 18)
   return new Uint8Array(packet)
 }
 
@@ -127,19 +182,20 @@ function encodeVerifyCookieRsp(validate: number): Uint8Array {
   return new Uint8Array(cmd.finish())
 }
 
-function encodeSendMessageRsp(requestId: number, status: number, toast: string, content: string): Uint8Array {
+function encodeSendMessageRsp(requestId: number, status: number, toast: string, content: string, messageId = 'huya-offline-msg-1'): Uint8Array {
   const rspBody = new HuyaTarsWriter()
   rspBody.head(0, 10)
   rspBody.int(0, status)
   rspBody.head(1, 10)
   rspBody.head(0, 10)
   rspBody.int64(0, HUYA_FIXTURE_UID)
+  rspBody.string(2, '离线虎牙测试账号')
   rspBody.head(0, 11)
   rspBody.int64(1, HUYA_FIXTURE_TOP_SID)
   rspBody.int64(2, HUYA_FIXTURE_SUB_SID)
   rspBody.string(3, content)
   rspBody.int64(11, HUYA_FIXTURE_PRESENTER_UID)
-  rspBody.string(20, 'huya-offline-msg-1')
+  rspBody.string(20, messageId)
   rspBody.head(0, 11)
   rspBody.string(2, toast)
   rspBody.head(0, 11)
@@ -275,6 +331,9 @@ export class HuyaMessageFixtures {
   private scenario: HuyaSendFixtureScenario = 'accepted'
   private sent: HuyaFixtureSentRecord[] = []
   private pendingVerifyReleases: Array<() => void> = []
+  private readonly receiveBroadcasts = new Set<(frame: Uint8Array) => void>()
+  private readonly sliceBroadcasts = new Set<(chunk: Uint8Array) => void>()
+  private echoSeq = 0
   private readonly now: () => number
 
   private identityReads = 0
@@ -340,6 +399,10 @@ export class HuyaMessageFixtures {
     const emit = (type: string, event: any) => {
       for (const listener of listeners.get(type) ?? []) listener(event)
     }
+    const pushFrame = (frame: Uint8Array) => {
+      if (!closed) emit('message', { data: frame })
+    }
+    this.receiveBroadcasts.add(pushFrame)
     queueMicrotask(() => { if (!closed) emit('open', {}) })
     return {
       send: data => {
@@ -367,7 +430,7 @@ export class HuyaMessageFixtures {
           queueMicrotask(() => { if (!closed) emit('message', { data: encodeHeartbeatResponse() }) })
         }
       },
-      close() { closed = true; listeners.clear() },
+      close: () => { closed = true; listeners.clear(); this.receiveBroadcasts.delete(pushFrame) },
       addEventListener(type, listener) {
         let entries = listeners.get(type)
         if (!entries) { entries = new Set(); listeners.set(type, entries) }
@@ -401,11 +464,19 @@ export class HuyaMessageFixtures {
         options.onOpen?.()
         const padding = makeSlicePaddingPacket()
         await options.onChunk(padding)
-        await new Promise<void>((_resolve, reject) => {
-          const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
-          if (signal?.aborted) { onAbort(); return }
-          signal?.addEventListener('abort', onAbort, { once: true })
-        })
+        const pushSlice = (chunk: Uint8Array) => {
+          if (!signal?.aborted) void Promise.resolve(options.onChunk(chunk)).catch(() => {})
+        }
+        this.sliceBroadcasts.add(pushSlice)
+        try {
+          await new Promise<void>((_resolve, reject) => {
+            const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+            if (signal?.aborted) { onAbort(); return }
+            signal?.addEventListener('abort', onAbort, { once: true })
+          })
+        } finally {
+          this.sliceBroadcasts.delete(pushSlice)
+        }
         return { bytesRead: padding.byteLength, chunksRead: 1 }
       },
     }
@@ -523,8 +594,19 @@ export class HuyaMessageFixtures {
           const toast = this.scenario === 'rate-limited' ? '发言太频繁，请稍后再试'
             : this.scenario === 'platform-rejected' ? '发送受限'
               : ''
+          const seq = ++this.echoSeq
+          const messageId = `huya-offline-msg-${seq}`
+          const sentContent = req.content!
           queueMicrotask(() => {
-            if (!closed) emit('message', { data: encodeSendMessageRsp(pkt.requestId!, status, toast, req.content!) })
+            if (!closed) emit('message', { data: encodeSendMessageRsp(pkt.requestId!, status, toast, sentContent, messageId) })
+            if (status === 0 && !toast) {
+              // Emit the matching uri 1400 echo with identical tag 20 over BOTH offline cdnws and slice transports.
+              const pushBody = encodeOfflineEchoPushBody(sentContent, messageId, BigInt(90_000 + seq))
+              const wsFrame = encodeOfflineCdnwsEchoFrame(pushBody)
+              const slicePacket = encodeOfflineSliceEchoPacket(pushBody, 100 + seq)
+              for (const deliver of [...this.receiveBroadcasts]) deliver(wsFrame)
+              for (const deliver of [...this.sliceBroadcasts]) deliver(slicePacket)
+            }
           })
         }
       },

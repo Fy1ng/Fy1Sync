@@ -1179,8 +1179,9 @@ describe('display identity of a saved login', () => {
       expect((await manager.loginStatus()).huya).toMatchObject({ loggedIn: true, canSend: false, missingCredentialFields: ['cookie_scope'] })
       // Reload from disk with a fresh CookieStore to prove persistence.
       expect(await new CookieStore(loginRoot, { now: () => now }).cookieHeader('huya', 'https://cdnws.api.huya.com/')).toBe('')
-      expect(await sender.state(undefined, true)).toMatchObject({ loggedIn: true, canSend: false, detail: { code: 'huya-send-cookie-unavailable' } })
-      expect(await sender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })).toMatchObject({
+      const headerState = await sender.state(undefined, true)
+      expect(headerState).toMatchObject({ loggedIn: true, canSend: false, detail: { code: 'huya-send-cookie-unavailable' } })
+      expect(await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: headerState.accountEpoch, text: '测试' })).toMatchObject({
         status: 'waiting-user',
         nextAllowedAt: null,
         detail: { code: 'huya-send-cookie-unavailable' },
@@ -1239,6 +1240,93 @@ describe('display identity of a saved login', () => {
       manager.dispose()
     } finally {
       fs.rmSync(loginRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('reads atomic Huya send credentials with exact scope gate, selected-cookie expiry, separate credentialRevision, and neutral unverified summary', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fy1sync-huya-cred-snap-'))
+    const nowSec = 2_000_000_000
+    try {
+      const store = new CookieStore(dir, { now: () => nowSec })
+      const rev0 = store.credentialRevision('huya')
+      // Unverified scope with finite expiry: checkLogin works, send scope refused, legacy unverified nickname projected as neutral '虎牙账号'.
+      store.write('huya', [
+        { domain: '.huya.com', hostOnly: false, name: 'udb_uid', value: '54321', path: '/', secure: true, expirationDate: nowSec + 7200 },
+        { domain: '.huya.com', hostOnly: false, name: 'udb_biztoken', value: 'tok-unverified', path: '/', secure: true, expirationDate: nowSec + 3600 },
+      ], { username: 'hy_private_login', uid: '54321' }, 'browser-import', 'unverified')
+      const rev1 = store.credentialRevision('huya')
+      expect(rev1).toBe(rev0 + 1)
+
+      const unverifiedSnap = await store.readHuyaSendCredentials()
+      expect(unverifiedSnap).toMatchObject({
+        hasCheckAuth: true,
+        hasSendAuth: false,
+        scopeTrusted: false,
+        cookieUid: '54321',
+        expiresAtMs: (nowSec + 3600) * 1000,
+        credentialRevision: rev1,
+      })
+      expect(unverifiedSnap.sendHeader).toBe('')
+      expect((await store.status()).huya).toMatchObject({
+        loggedIn: true,
+        canSend: false,
+        nickname: '虎牙账号',
+        missingCredentialFields: ['cookie_scope'],
+      })
+
+      // Verified session cookies -> hasSendAuth true, expiresAtMs null.
+      store.write('huya', [
+        { domain: '.huya.com', hostOnly: false, name: 'udb_uid', value: '54321', path: '/', secure: true, session: true },
+        { domain: '.huya.com', hostOnly: false, name: 'udb_biztoken', value: 'tok-verified', path: '/', secure: true, session: true },
+        { domain: 'www.huya.com', hostOnly: true, name: 'udb_passdata', value: 'www-only', path: '/', secure: true, expirationDate: nowSec + 100 },
+      ], { username: 'hy_legacy_id' }, 'browser-import', 'verified')
+      const rev2 = store.credentialRevision('huya')
+      expect(rev2).toBe(rev1 + 1)
+      const verifiedSnap = await store.readHuyaSendCredentials()
+      expect(verifiedSnap).toMatchObject({
+        hasCheckAuth: true,
+        hasSendAuth: true,
+        scopeTrusted: true,
+        cookieUid: '54321',
+        expiresAtMs: null,
+        credentialRevision: rev2,
+      })
+      expect(verifiedSnap.sendHeader).toContain('udb_biztoken=tok-verified')
+      expect(verifiedSnap.sendHeader).not.toContain('www-only')
+      // Legacy unverified nickname still masked as '虎牙账号'.
+      expect((await store.status()).huya.nickname).toBe('虎牙账号')
+
+      // Metadata-only updateVerifiedHuyaNickname MUST NOT bump credentialRevision.
+      expect(await store.updateVerifiedHuyaNickname('54321', '真实虎牙名', rev2)).toBe(true)
+      expect(store.credentialRevision('huya')).toBe(rev2)
+      expect((await store.status()).huya.nickname).toBe('真实虎牙名')
+
+      // Concurrent metadata-only file rewrite during readHuyaSendCredentials retries cleanly instead of throwing storage failure.
+      const originalRead = (store as unknown as { read: (p: 'huya') => Promise<unknown> }).read.bind(store)
+      let injectedMetaWrite = false
+      vi.spyOn(store as unknown as { read: (p: 'huya') => Promise<unknown> }, 'read').mockImplementation(async (platform) => {
+        const result = await originalRead(platform)
+        if (!injectedMetaWrite && platform === 'huya') {
+          injectedMetaWrite = true
+          // Simulate concurrent metadata-only write bumping fileRevision while credentialRevision stays rev2.
+          await store.updateVerifiedHuyaNickname('54321', '并发更新昵称', rev2)
+        }
+        return result
+      })
+      const retriedSnap = await store.readHuyaSendCredentials()
+      expect(retriedSnap).toMatchObject({
+        hasCheckAuth: true,
+        hasSendAuth: true,
+        credentialRevision: rev2,
+        savedIdentity: { username: '并发更新昵称', nicknameVerified: true },
+      })
+
+      // Logout bumps credentialRevision and clears credentials.
+      store.logout('huya')
+      expect(store.credentialRevision('huya')).toBe(rev2 + 1)
+      expect((await store.readHuyaSendCredentials()).hasCheckAuth).toBe(false)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
     }
   })
 })

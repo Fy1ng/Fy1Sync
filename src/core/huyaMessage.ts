@@ -16,6 +16,10 @@ export interface HuyaSendState {
   loggedIn: boolean
   canSend: boolean
   loginState?: 'authenticated' | 'signed-out' | 'expired' | 'unavailable' | 'authenticating'
+  /** Monotonic main-process Huya account/session epoch. */
+  accountEpoch: number
+  /** Authoritative global send cooldown deadline (Unix ms), or null when clear. */
+  nextAllowedAt: number | null
   /** Public account identity, never authentication material. */
   uid?: string
   nickname?: string
@@ -27,12 +31,19 @@ export interface HuyaMessageInput {
   room: string
   text: string
   expectedUid: string
+  expectedEpoch: number
 }
 
 export interface HuyaMessageOutcome {
   status: 'accepted' | 'waiting-user' | 'failed'
   message: string
   nextAllowedAt: number | null
+  /** Account epoch captured at send start. */
+  accountEpoch: number
+  /** Ephemeral opaque main-signed correlation key for exact live echo reconciliation. */
+  echoKey?: string
+  /** Verified public display nickname returned by the room receipt, if any. */
+  nickname?: string
   detail?: import('./errorDetails').ErrorDetails
   /** Fixed categories and bounded numeric codes only, never raw responses or tokens. */
   diagnostic?: {

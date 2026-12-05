@@ -43,6 +43,8 @@ export interface DanmakuMessage extends BilibiliMetadata {
   duplicateGroupId?: string
   duplicateCount?: number
   selfSent?: boolean
+  /** Temporary local optimistic Huya message awaiting exact server echo settlement. */
+  optimisticHuya?: boolean
 }
 
 export interface DanmakuTimelineOptions {

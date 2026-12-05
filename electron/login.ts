@@ -524,7 +524,7 @@ export class LoginManager {
         const identity = await this.lookupIdentity(platform, cookies, controller.signal)
         cancelled(controller.signal)
         if (this.disposed || this.loggingOut.has(platform) || revision !== this.revisions[platform]) throw new LoginError('login-cancelled')
-        this.identityRetryAt.set(platform, identity ? Infinity : this.seconds() + IDENTITY_RETRY_SECONDS)
+        this.identityRetryAt.set(platform, this.isIdentityComplete(platform, identity) ? Infinity : this.seconds() + IDENTITY_RETRY_SECONDS)
         try {
           const result = await this.store.writeAsync(platform, cookies, controller.signal,
             () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform], identity, 'official', 'verified')
@@ -585,6 +585,11 @@ export class LoginManager {
 
   private seconds(): number { return this.options.now?.() ?? Date.now() / 1000 }
 
+  private isIdentityComplete(platform: LoginPlatform, identity?: BrowserAccountIdentity): boolean {
+    if (!identity) return false
+    return platform === 'huya' ? Boolean(identity.avatar && identity.nicknameVerified === true) : Boolean(identity.avatar)
+  }
+
   private async lookupIdentity(platform: LoginPlatform, cookies: BrowserCookie[], signal?: AbortSignal): Promise<BrowserAccountIdentity | undefined> {
     const identify = this.options.identify
     if (!identify || !IDENTIFIED_PLATFORMS.includes(platform)) return undefined
@@ -608,14 +613,25 @@ export class LoginManager {
     const current = () => !this.disposed && !this.loginInProgress(platform) && revision === this.revisions[platform]
     const work = (async () => {
       let failed = false
+      let settledNull = false
+      let settled = false
+      let stale = false
       try {
-        await this.store.attachIdentity(platform, async cookies => {
-          try { return validAccountIdentity(await this.options.identify!(platform, cookies, AbortSignal.timeout(IDENTITY_TIMEOUT_MS))) }
-          catch { failed = true; return undefined }
+        const result = await this.store.attachIdentityDetailed(platform, async cookies => {
+          try {
+            const raw = await this.options.identify!(platform, cookies, AbortSignal.timeout(IDENTITY_TIMEOUT_MS))
+            if (raw === null) { settledNull = true; return undefined }
+            return validAccountIdentity(raw)
+          } catch {
+            failed = true
+            return undefined
+          }
         }, current)
+        settled = result.settled
+        stale = result.stale === true
       } catch { failed = true }
-      // A definite answer holds until the account changes; a failed lookup may be repeated later.
-      if (current()) this.identityRetryAt.set(platform, failed ? started + IDENTITY_RETRY_SECONDS : Infinity)
+      // Stop retrying only when persisted identity is settled (complete for Huya, written/no-auth/settled-null for others) with no error or race.
+      if (current()) this.identityRetryAt.set(platform, !failed && !stale && (settled || settledNull) ? Infinity : started + IDENTITY_RETRY_SECONDS)
     })().finally(() => { this.identityLookups.delete(platform) })
     this.identityLookups.set(platform, work)
     return work
@@ -630,7 +646,7 @@ export class LoginManager {
     if (!hasAuthenticationCookies(cookies, platform, this.options.now?.())) return Promise.reject(new LoginError('login-incomplete'))
     const safeIdentity = validAccountIdentity(identity)
     if (!safeIdentity) return Promise.reject(new LoginError('cookie-storage-failed', platform))
-    this.identityRetryAt.set(platform, Infinity)
+    this.identityRetryAt.set(platform, this.isIdentityComplete(platform, safeIdentity) ? Infinity : this.seconds() + IDENTITY_RETRY_SECONDS)
     const revision = ++this.revisions[platform]
     const controller = new AbortController()
     const abort = () => controller.abort()
@@ -685,6 +701,69 @@ export class LoginManager {
   }
 
   savedUserId(platform: CookieHeaderPlatform): Promise<string | undefined> { return this.store.savedUserId(platform) }
+
+  credentialRevision(platform: LoginPlatform): number { return this.store.credentialRevision(platform) }
+
+  async readHuyaSendCredentials(): Promise<import('./cookies').HuyaSendCredentialSnapshot> {
+    if (this.disposed || this.loggingOut.has('huya')) {
+      return {
+        checkLoginHeader: '',
+        sendHeader: '',
+        hasCheckAuth: false,
+        hasSendAuth: false,
+        scopeTrusted: false,
+        cookieUid: null,
+        expiresAtMs: null,
+        credentialRevision: this.store.credentialRevision('huya'),
+        fileRevision: -1,
+      }
+    }
+    const revision = this.revisions.huya
+    const current = () => !this.disposed && !this.loggingOut.has('huya') && revision === this.revisions.huya
+    try {
+      const snapshot = await this.store.readHuyaSendCredentials()
+      if (!current()) {
+        return {
+          checkLoginHeader: '',
+          sendHeader: '',
+          hasCheckAuth: false,
+          hasSendAuth: false,
+          scopeTrusted: false,
+          cookieUid: null,
+          expiresAtMs: null,
+          credentialRevision: this.store.credentialRevision('huya'),
+          fileRevision: -1,
+        }
+      }
+      return snapshot
+    } catch (error) {
+      if (!current()) {
+        return {
+          checkLoginHeader: '',
+          sendHeader: '',
+          hasCheckAuth: false,
+          hasSendAuth: false,
+          scopeTrusted: false,
+          cookieUid: null,
+          expiresAtMs: null,
+          credentialRevision: this.store.credentialRevision('huya'),
+          fileRevision: -1,
+        }
+      }
+      throw new LoginError('cookie-storage-failed', 'huya', error)
+    }
+  }
+
+  async updateVerifiedHuyaNickname(uid: string, nickname: string, expectedCredentialRevision: number): Promise<boolean> {
+    if (this.disposed || this.loginInProgress('huya')) return false
+    const revision = this.revisions.huya
+    const current = () => !this.disposed && !this.loginInProgress('huya') && revision === this.revisions.huya
+    try {
+      return await this.store.updateVerifiedHuyaNickname(uid, nickname, expectedCredentialRevision, current)
+    } catch {
+      return false
+    }
+  }
 
   loginInProgress(platform: LoginPlatform): boolean { return this.operations.has(platform) || this.loggingOut.has(platform) }
 

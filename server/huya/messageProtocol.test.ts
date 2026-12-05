@@ -432,4 +432,83 @@ describe('Huya authenticated send TARS/WUP codec', () => {
     badCmd.int(0, HUYA_WS_CMD.WUP_RSP); badCmd.bytes(1, Buffer.concat([badLen, badBodyBuf]))
     expect(decodeHuyaSendFrame(new Uint8Array(badCmd.finish()))).toEqual({ kind: 'invalid' })
   })
+
+  it('parses optional SenderInfo.tag 2 sNickName safely, skips non-string tag 2, and rejects truncated tag 2', () => {
+    const buildNoticeWithTag2 = (tag2Mode: 'string' | 'int' | 'truncated') => {
+      const rsp = new HuyaTarsWriter()
+      rsp.head(0, 10)
+      rsp.int(0, 0)
+      rsp.head(1, 10)
+      rsp.head(0, 10)
+      rsp.int64(0, 54321n)
+      if (tag2Mode === 'string') rsp.string(2, '真实回执昵称')
+      else if (tag2Mode === 'int') rsp.int(2, 99)
+      else {
+        // String1 (type 6) declaring length 20 with only 2 payload bytes -> truncated frame.
+        rsp.head(2, 6)
+      }
+      if (tag2Mode !== 'truncated') {
+        rsp.head(0, 11)
+        rsp.int64(1, 100001n)
+        rsp.int64(2, 100002n)
+        rsp.string(3, '好球')
+        rsp.string(20, 'msg-nick-1')
+        rsp.head(0, 11)
+        rsp.head(0, 11)
+      }
+      const rspBytes = tag2Mode === 'truncated'
+        ? Buffer.concat([rsp.finish(), Buffer.from([20, 0x41, 0x42])])
+        : rsp.finish()
+      const map = new HuyaTarsWriter()
+      map.head(0, 8)
+      map.int(0, 1)
+      map.string(0, 'tRsp')
+      map.bytes(1, rspBytes)
+      const packet = new HuyaTarsWriter()
+      packet.int(1, 3); packet.int(2, 0); packet.int(3, 0); packet.int(4, 15)
+      packet.string(5, 'liveui'); packet.string(6, 'sendMessage'); packet.bytes(7, map.finish())
+      packet.int(8, 0); packet.head(9, 8); packet.int(0, 0); packet.head(10, 8); packet.int(0, 0)
+      const body = packet.finish()
+      const len = Buffer.alloc(4)
+      len.writeUInt32BE(body.length + 4)
+      const cmd = new HuyaTarsWriter()
+      cmd.int(0, HUYA_WS_CMD.WUP_RSP)
+      cmd.bytes(1, Buffer.concat([len, body]))
+      return new Uint8Array(cmd.finish())
+    }
+
+    expect(decodeHuyaSendFrame(buildNoticeWithTag2('string'))).toMatchObject({
+      kind: 'send-message',
+      requestId: 15,
+      status: 0,
+      notice: {
+        uid: 54321n,
+        nickname: '真实回执昵称',
+        topSid: 100001n,
+        subSid: 100002n,
+        content: '好球',
+        messageId: 'msg-nick-1',
+      },
+    })
+    const skipped = decodeHuyaSendFrame(buildNoticeWithTag2('int'))
+    expect(skipped).toMatchObject({
+      kind: 'send-message',
+      notice: { uid: 54321n, messageId: 'msg-nick-1' },
+    })
+    expect((skipped as { notice?: { nickname?: string } }).notice?.nickname).toBeUndefined()
+    expect(decodeHuyaSendFrame(buildNoticeWithTag2('truncated'))).toEqual({ kind: 'invalid' })
+
+    // Leading UTF-8 BOM (EF BB BF) in tag 20 sMessageId MUST be preserved so validation rejects it instead of collapsing with plain ID.
+    const bomRsp = makeWupResponse({
+      requestId: 16,
+      rpcCode: 0,
+      status: 0,
+      notice: { uid: 54321n, topSid: 100001n, subSid: 100002n, content: 'BOM测试', messageId: '\ufeffmsg-bom-1' },
+    })
+    const decodedBom = decodeHuyaSendFrame(bomRsp)
+    expect(decodedBom).toMatchObject({
+      kind: 'send-message',
+      notice: { messageId: '\ufeffmsg-bom-1' },
+    })
+  })
 })

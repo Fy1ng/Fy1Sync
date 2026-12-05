@@ -109,6 +109,21 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
     node.setSelectionRange(node.value.length, node.value.length)
   }, [composer.focusRequest])
 
+  // Close or refresh an open row menu when its backing optimistic/server row is retracted or updated.
+  useEffect(() => {
+    const open = rowMenuRef.current
+    if (!open) return
+    const latest = messages.find(item => item.id === open.message.id)
+    if (!latest) {
+      rowMenuRef.current = null
+      setRowMenu(null)
+    } else if (latest !== open.message) {
+      const next = { ...open, message: latest }
+      rowMenuRef.current = next
+      setRowMenu(next)
+    }
+  }, [messages])
+
   const rows = virtualizer.getVirtualItems()
   const composing = useRef(false)
   const rowContents = (message: DanmakuMessage) => <>
@@ -201,6 +216,7 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
                     </DouyuLotteryCommandGroup>
                   </div>
                   : <div key={row.key} data-index={row.index} ref={virtualizer.measureElement}
+                    data-optimistic={message.optimisticHuya ? 'true' : undefined}
                     className={`msg ${message.gift || message.huyaGift ? 'is-gift' : ''}`.trim()} style={position}>{rowContents(message)}</div>
               })}
             </div>

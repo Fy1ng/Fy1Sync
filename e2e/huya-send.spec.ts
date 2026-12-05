@@ -63,7 +63,7 @@ for (const scenario of [
     await openPlayer(page)
 
     // Unsubscribed call is refused at IPC before reaching sender/WS.
-    expect(await invoke(page, 'sendHuyaMessage', { room: 'huya:660000', expectedUid: '54321', text: '不得发送' }))
+    expect(await invoke(page, 'sendHuyaMessage', { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '不得发送' }))
       .toMatchObject({ ok: false, code: 'room-not-subscribed' })
 
     // Connect Huya danmaku room via real IPC + HuyaRoomClient (cdnws + slice + onTv all offline).
@@ -92,7 +92,12 @@ for (const scenario of [
     await input.press('Enter')
 
     const status = composer.getByRole('status')
-    await expect(status).toBeVisible()
+    if (scenario === 'accepted') {
+      await expect(input).toHaveValue('')
+      await expect(status).toHaveCount(0)
+    } else {
+      await expect(status).toBeVisible()
+    }
     const report = await readHuyaFixture(electronApp)
 
     if (scenario === 'room-locked') {
@@ -133,8 +138,18 @@ for (const scenario of [
     }])
 
     if (scenario === 'accepted') {
-      await expect(status).toContainText('虎牙已接收')
+      await expect(status).toHaveCount(0)
       await expect(input).toHaveValue('')
+      await expect(composer.getByText(/[1-5]s/)).toBeVisible()
+      // 1) First wait until BOTH real-echo-only markers are rendered (non-optimistic chat row + 0xff6600 broadcast bullet color).
+      const log = page.getByRole('log', { name: '弹幕列表' })
+      const stageBullets = page.locator('.danmaku-stage .danmaku-item', { hasText: '本地虎牙测试 😀' })
+      await expect(log.locator('.msg:not([data-optimistic])', { hasText: '本地虎牙测试 😀' })).toHaveCount(1)
+      await expect(page.locator('.danmaku-stage .danmaku-item[style*="255, 102, 0"]', { hasText: '本地虎牙测试 😀' })).toHaveCount(1)
+      // 2) Only AFTER real echo settlement is confirmed, assert total matching chat rows and floating bullets are EACH exactly 1.
+      await expect(log.getByText('本地虎牙测试 😀', { exact: true })).toHaveCount(1)
+      await expect(stageBullets).toHaveCount(1)
+      await expect(stageBullets.first()).toHaveCSS('color', 'rgb(255, 102, 0)')
     } else {
       if (scenario === 'bind-phone') await expect(status).toContainText('绑定手机号')
       if (scenario === 'rate-limited') await expect(status).toContainText('过于频繁')
@@ -162,8 +177,10 @@ baseTest('虎牙分窗（/start -> /player）动态 Player 授权、关闭中途
     await setHuyaFixture(application, 'accepted')
 
     // Start Menu window may read state, but is strictly forbidden from sendHuyaMessage.
-    expect(await invoke(startPage, 'getHuyaSendState', { refresh: true })).toMatchObject({ ok: true, value: { canSend: true, uid: '54321' } })
-    expect(await invoke(startPage, 'sendHuyaMessage', { room: 'huya:660000', expectedUid: '54321', text: '开始菜单越权' }))
+    const startState = await invoke(startPage, 'getHuyaSendState', { refresh: true }) as { ok: boolean; value?: { canSend?: boolean; uid?: string; accountEpoch?: number } }
+    expect(startState).toMatchObject({ ok: true, value: { canSend: true, uid: '54321' } })
+    const epoch1 = startState.value!.accountEpoch!
+    expect(await invoke(startPage, 'sendHuyaMessage', { room: 'huya:660000', expectedUid: '54321', expectedEpoch: epoch1, text: '开始菜单越权' }))
       .toMatchObject({ ok: false, code: 'forbidden' })
 
     const openSplitPlayer = async (): Promise<Page> => {
@@ -185,12 +202,14 @@ baseTest('虎牙分窗（/start -> /player）动态 Player 授权、关闭中途
     await expect(input1).toBeEnabled()
     await input1.fill('分窗第一条')
     await input1.press('Enter')
-    await expect(composer1.getByRole('status')).toContainText('虎牙已接收')
+    await expect(input1).toHaveValue('')
+    await expect(composer1.getByRole('status')).toHaveCount(0)
     expect((await readHuyaFixture(application)).sent).toHaveLength(1)
 
     // 2) Hold-after-verify: close Player window mid-flight -> aborts before sendMessage dispatches!
     await setHuyaFixture(application, 'hold-after-verify')
-    const pendingSend = invoke(player1, 'sendHuyaMessage', { room: 'huya:660000', expectedUid: '54321', text: '关闭前中止' }).catch(() => null)
+    const holdState = await invoke(player1, 'getHuyaSendState', { refresh: true }) as { ok: boolean; value?: { accountEpoch?: number } }
+    const pendingSend = invoke(player1, 'sendHuyaMessage', { room: 'huya:660000', expectedUid: '54321', expectedEpoch: holdState.value!.accountEpoch!, text: '关闭前中止' }).catch(() => null)
     await expect.poll(async () => (await readHuyaFixture(application)).verifyRequests).toBe(1)
     await player1.close()
     await application.evaluate(() => {
@@ -208,7 +227,8 @@ baseTest('虎牙分窗（/start -> /player）动态 Player 授权、关闭中途
     await expect(input2).toBeEnabled()
     await input2.fill('重开窗口恢复发送')
     await input2.press('Enter')
-    await expect(composer2.getByRole('status')).toContainText('虎牙已接收')
+    await expect(input2).toHaveValue('')
+    await expect(composer2.getByRole('status')).toHaveCount(0)
     expect((await readHuyaFixture(application)).sent).toHaveLength(1)
   } finally {
     await running.close()

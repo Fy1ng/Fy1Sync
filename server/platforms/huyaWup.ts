@@ -4,6 +4,7 @@
 
 const MAX_PACKET = 65_536
 const MAX_STRING = 16_384
+const UTF8_EXACT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const invalid = () => new Error('Invalid Huya WUP packet')
 
 export class HuyaTarsWriter {
@@ -120,6 +121,12 @@ export class HuyaTarsReader {
     const size = type === 6 ? this.take(1)[0]! : type === 7 ? Buffer.from(this.take(4)).readUInt32BE() : -1
     if (size < 0 || size > MAX_STRING) throw invalid()
     return new TextDecoder('utf-8', { fatal: true }).decode(this.take(size))
+  }
+  /** Decode UTF-8 preserving any leading BOM so protocol identifiers cannot collide before validation. */
+  stringExact(type: number) {
+    const size = type === 6 ? this.take(1)[0]! : type === 7 ? Buffer.from(this.take(4)).readUInt32BE() : -1
+    if (size < 0 || size > MAX_STRING) throw invalid()
+    return UTF8_EXACT.decode(this.take(size))
   }
   bytes(type: number) {
     if (type !== 13) throw invalid()

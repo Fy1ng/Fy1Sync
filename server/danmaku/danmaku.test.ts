@@ -697,7 +697,7 @@ describe('DanmakuRelay', () => {
     const events: Array<[string, any]> = []
     return {
       events,
-      write: (event: string, data: unknown) => events.push([event, data]),
+      write: (event: string, data: unknown) => { events.push([event, data]) },
       close: vi.fn(),
     }
   }

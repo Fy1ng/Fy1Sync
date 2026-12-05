@@ -192,7 +192,10 @@ export class HuyaSliceClient implements DanmakuClient {
     if (!feeding) return
     const { generation, presenterUid } = feeding
     if (generation !== this.generation || this.stopped || !this.controller || this.controller.signal.aborted) return
-    const result = decodeHuyaPush(data, this.room, this.now(), { presenterUid })
+    const result = decodeHuyaPush(data, this.room, this.now(), {
+      presenterUid,
+      selfIdentity: this.deps.selfIdentity,
+    })
     if (result.malformed) { this.stats.malformedPushes = add(this.stats.malformedPushes); return }
     this.stats.unknownUris = add(this.stats.unknownUris, result.unknownUris)
     for (const [uri, count] of Object.entries(result.unknownUriCounts)) {
@@ -201,6 +204,8 @@ export class HuyaSliceClient implements DanmakuClient {
     }
     for (const message of result.messages) {
       this.stats[message.system ? 'gifts' : 'chats'] = add(this.stats[message.system ? 'gifts' : 'chats'])
+      const meta = result.selfMeta.get(message)
+      if (meta) this.deps.decodedMeta?.set(message, meta)
       this.events.onObservedMessage?.(message)
       if (this.stopped || generation !== this.generation) return
       this.events.onMessage(message)

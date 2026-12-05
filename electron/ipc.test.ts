@@ -932,7 +932,7 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
     let relayState = 'connected'
     const f = fixture()
     ;(f.service.relay as unknown as { stateOf: () => string }).stateOf = () => relayState
-    const input = { room: 'huya:660002', expectedUid: '54321', text: '测试弹幕' }
+    const input = { room: 'huya:660002', expectedUid: '54321', expectedEpoch: 1, text: '测试弹幕' }
     try {
       expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: false, code: 'room-not-subscribed' })
       expect(await f.call('invoke', 'sendHuyaMessage', { ...input, room: 'douyin:660002' })).toMatchObject({ ok: false, code: 'invalid-arguments' })
@@ -988,7 +988,7 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
     const pipWin = windowFixture(12, 'app://app/pip')
     const call = (win: WebContents, channel: string, ...args: unknown[]) =>
       handlers.get(`stream-syncer:${channel}`)!(eventFor(win), ...args)
-    const input = { room: 'huya:660000', expectedUid: '54321', text: '分窗测试' }
+    const input = { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '分窗测试' }
 
     try {
       installed.registerWindow(startWin, { role: 'start' })
@@ -1030,7 +1030,7 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
 
   it('keeps old document locked across failed navigation + did-stop-loading until a valid app did-navigate commits (H2)', async () => {
     const f = fixture()
-    const input = { room: 'huya:660000', expectedUid: '54321', text: '导航锁测试' }
+    const input = { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '导航锁测试' }
     try {
       await f.call('subscribe', 'huya:660000', '1')
       expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: true })
@@ -1071,6 +1071,117 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
       expect(await f.call('invoke', 'sendHuyaMessage', input)).toMatchObject({ ok: true })
     } finally {
       f.installed.dispose()
+    }
+  })
+
+  it('targets huyaDeliveryToken/huyaEchoKey/huya-echo-meta strictly to live player subscribers, keeping PiP, recent replay, and observeRaw clean', async () => {
+    const { DanmakuRelay } = await import('../server/danmaku/relay')
+    let ports: Partial<Record<'cdnws' | 'slice', import('../server/danmaku/types').DanmakuClientEvents>> = {}
+    const decodedMeta = new WeakMap<import('../server/danmaku/types').ChatMessage, { echoKey: string; accountEpoch: number }>()
+    const observedRaw: Array<import('../server/danmaku/types').ChatMessage> = []
+    const relay = new DanmakuRelay({
+      huya: {
+        decodedMeta,
+        currentAccountEpoch: () => 1,
+        createSource: (source, callbacks) => {
+          ports[source] = callbacks
+          return { get state() { return 'connected' as const }, connect: vi.fn(), close: vi.fn(), diagnostics: { requests: 1 } }
+        },
+      },
+    })
+    relay.observe(event => { if (event.type === 'message') observedRaw.push(event.message) })
+
+    const handlers = new Map<string, (...args: any[]) => any>()
+    const ipc = {
+      handle: (name: string, fn: (...args: any[]) => any) => handlers.set(name, fn),
+      removeHandler: (name: string) => handlers.delete(name),
+    } as unknown as IpcMain
+    const service = {
+      resolveDouyuRoom: vi.fn(async (room: string) => ({ ok: true, identity: { room, inputRoom: room } })),
+      resolveHuyaRoom: vi.fn(async (room: string) => ({ room, presenterUid: 100003n, topSid: 100001n, subSid: 100002n })),
+      invoke: vi.fn(async () => ({ ok: true, value: {} })),
+      relay,
+      dispose: vi.fn(),
+    } as unknown as DesktopService
+    const installed = installIpcHandlers(ipc, null, service, { allowMethod: () => true, allowRoom: () => true })
+    const player1 = windowFixture(21, 'app://app/player')
+    const pipWin = windowFixture(22, 'app://app/pip')
+    const player2 = windowFixture(23, 'app://app/player')
+    const call = (win: WebContents, channel: string, ...args: unknown[]) =>
+      handlers.get(`stream-syncer:${channel}`)!(eventFor(win), ...args)
+    try {
+      installed.registerWindow(player1, { role: 'player' })
+      installed.registerWindow(pipWin, { role: 'restricted' })
+      installed.registerWindow(player2, { role: 'player' })
+
+      expect(await call(player1, 'subscribe', 'huya:660000', '1')).toMatchObject({ ok: true })
+      expect(await call(pipWin, 'subscribe', 'huya:660000', '1')).toMatchObject({ ok: true })
+
+      // 1) cdnws delivers message first (no echoKey yet) to live player1 + restricted pipWin.
+      const msg1: import('../server/danmaku/types').ChatMessage = {
+        id: 'huya:660000:1400:701',
+        platform: 'huya',
+        room: '660000',
+        text: '测试实况',
+        username: '本人昵称',
+        color: 0,
+        level: 0,
+        system: false,
+        receivedAt: 1_000,
+      }
+      ports.cdnws!.onObservedMessage?.(msg1)
+      ports.cdnws!.onMessage(msg1)
+
+      // 2) player2 subscribes AFTER msg1 was emitted -> receives room.recent replay ONLY.
+      expect(await call(player2, 'subscribe', 'huya:660000', '1')).toMatchObject({ ok: true })
+
+      // 3) slice delivers duplicate with same id + echoKey -> triggers targeted huya-echo-meta!
+      const msg1Dup = { ...msg1 }
+      decodedMeta.set(msg1Dup, { echoKey: 'ek-701', accountEpoch: 1 })
+      ports.slice!.onObservedMessage?.(msg1Dup)
+      ports.slice!.onMessage(msg1Dup)
+
+      const callsOf = (win: WebContents) => vi.mocked(win.send).mock.calls.map(([, payload]) => payload as { event: string; data: Record<string, unknown> })
+      const p1Events = callsOf(player1)
+      const pipEvents = callsOf(pipWin)
+      const p2Events = callsOf(player2)
+
+      // player1 got live danmaku WITH huyaDeliveryToken/huyaAccountEpoch + targeted huya-echo-meta!
+      const p1Danmaku = p1Events.find(e => e.event === 'danmaku')!
+      expect(typeof p1Danmaku.data.huyaDeliveryToken).toBe('number')
+      expect(p1Danmaku.data.huyaAccountEpoch).toBe(1)
+      expect(p1Danmaku.data.huyaEchoKey).toBeUndefined()
+      const p1Meta = p1Events.filter(e => e.event === 'huya-echo-meta')
+      expect(p1Meta).toHaveLength(1)
+      expect(p1Meta[0]!.data).toEqual({
+        room: 'huya:660000',
+        huyaDeliveryToken: p1Danmaku.data.huyaDeliveryToken,
+        huyaEchoKey: 'ek-701',
+        huyaAccountEpoch: 1,
+      })
+
+      // pipWin (restricted) received 100% clean ChatMessage and ZERO huya-echo-meta!
+      const pipDanmaku = pipEvents.find(e => e.event === 'danmaku')!
+      expect(pipDanmaku.data).not.toHaveProperty('huyaDeliveryToken')
+      expect(pipDanmaku.data).not.toHaveProperty('huyaEchoKey')
+      expect(pipDanmaku.data).not.toHaveProperty('huyaAccountEpoch')
+      expect(pipEvents.filter(e => e.event === 'huya-echo-meta')).toHaveLength(0)
+
+      // player2 (late subscriber via room.recent replay) received clean ChatMessage and ZERO huya-echo-meta!
+      const p2Danmaku = p2Events.find(e => e.event === 'danmaku')!
+      expect(p2Danmaku.data).not.toHaveProperty('huyaDeliveryToken')
+      expect(p2Danmaku.data).not.toHaveProperty('huyaEchoKey')
+      expect(p2Danmaku.data).not.toHaveProperty('huyaAccountEpoch')
+      expect(p2Events.filter(e => e.event === 'huya-echo-meta')).toHaveLength(0)
+
+      // observeRaw (recording pipeline) stays 100% clean!
+      expect(observedRaw).toHaveLength(1)
+      expect(observedRaw[0]).not.toHaveProperty('huyaDeliveryToken')
+      expect(observedRaw[0]).not.toHaveProperty('huyaEchoKey')
+      expect(observedRaw[0]).not.toHaveProperty('huyaAccountEpoch')
+    } finally {
+      installed.dispose()
+      relay.closeAll()
     }
   })
 })

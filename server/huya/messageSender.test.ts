@@ -6,7 +6,7 @@ import { HuyaTarsReader, HuyaTarsWriter } from '../platforms/huyaWup'
 import type { WebSocketLike } from '../danmaku/types'
 import fixtures from './fixtures/huya-send-fixtures.json'
 import { HUYA_WS_CMD, MAX_HUYA_COOKIE_BYTES, MAX_HUYA_SEND_FRAME } from './messageProtocol'
-import { buildHuyaWsCookieHeader, HuyaMessageSender, parseHuyaSendRoom, type HuyaMessageSenderDependencies } from './messageSender'
+import { buildHuyaWsCookieHeader, HuyaMessageSender, parseHuyaSendRoom, sanitizeHuyaMessageId, type HuyaMessageSenderDependencies } from './messageSender'
 
 const CHECK_LOGIN_URL = 'https://l.huya.com/udb_web/udbport2.php?m=HuyaLogin&do=checkLogin'
 const CHECK_NICK_URL = 'https://l.huya.com/udb_web/udbport2.php?m=HuyaOutside&do=checkUserNick'
@@ -32,7 +32,7 @@ function sendRspFrame(options: {
   rpcCode?: number
   status?: number
   toast?: string
-  notice?: { uid?: bigint; topSid?: bigint; subSid?: bigint; presenterUid?: bigint; content?: string; messageId?: string }
+  notice?: { uid?: bigint; nickname?: string; topSid?: bigint; subSid?: bigint; presenterUid?: bigint; content?: string; messageId?: string }
 }): Uint8Array {
   const entries: Array<[string, Uint8Array]> = []
   if (options.rpcCode !== undefined) {
@@ -46,9 +46,10 @@ function sendRspFrame(options: {
     rsp.int(0, options.status)
     if (options.notice) {
       rsp.head(1, 10)
-      if (options.notice.uid !== undefined) {
+      if (options.notice.uid !== undefined || options.notice.nickname !== undefined) {
         rsp.head(0, 10)
-        rsp.int64(0, options.notice.uid)
+        if (options.notice.uid !== undefined) rsp.int64(0, options.notice.uid)
+        if (options.notice.nickname !== undefined) rsp.string(2, options.notice.nickname)
         rsp.head(0, 11)
       }
       if (options.notice.topSid !== undefined) rsp.int64(1, options.notice.topSid)
@@ -458,6 +459,8 @@ describe('HuyaMessageSender state checks', () => {
       loggedIn: true,
       canSend: true,
       loginState: 'authenticated',
+      accountEpoch: 1,
+      nextAllowedAt: null,
       uid: '54321',
       nickname: '备用昵称',
       message: '可发送普通文字弹幕',
@@ -467,7 +470,8 @@ describe('HuyaMessageSender state checks', () => {
     await sender.state()
     expect(fetchImpl).toHaveBeenCalledTimes(2)
     await sender.state(undefined, true)
-    expect(fetchImpl).toHaveBeenCalledTimes(4)
+    // Cached verified nickname avoids re-probing checkUserNick on explicit refresh for the same account.
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
 
     fetchImpl.mockResolvedValueOnce(Response.json({ isLogined: true, uid: '99999', userNick: '他人' }))
     const mismatched = await sender.state(undefined, true)
@@ -524,25 +528,29 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       }
     })
     const { sender, advance } = createSender({ createSocket: mockWs.factory })
-    const result = await sender.send({ room: 'huya:660000', expectedUid: '54321', text: ' 精彩团战 ' })
-    expect(result).toEqual({
+    const result = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: ' 精彩团战 ' })
+    expect(result).toMatchObject({
       status: 'accepted',
-      message: '虎牙已接收，等待直播间确认。不会自动重发。',
+      message: '',
+      accountEpoch: 1,
       nextAllowedAt: 15_000,
       diagnostic: { reason: 'receipt-received', rpcCode: 0, platformCode: 0 },
     })
+    expect(typeof result.echoKey).toBe('string')
+    expect(result.echoKey!.length).toBeGreaterThan(0)
     expect(result).not.toHaveProperty('messageId')
     expect(mockWs.sent.map(item => item.cmd)).toEqual([HUYA_WS_CMD.VERIFY_COOKIE_REQ, HUYA_WS_CMD.WUP_REQ])
     expect(mockWs.sent[1]).toMatchObject({ content: '精彩团战', topSid: 100001n, subSid: 100002n, presenterUid: 100003n })
     expect(mockWs.closeCount).toBe(1)
     expect(JSON.stringify(result)).not.toContain('fixture-secret-token')
+    expect(JSON.stringify(result)).not.toContain('huya-msg-42')
 
-    const cooled = await sender.send({ room: 'huya:660000', expectedUid: '54321', text: '第二条' })
-    expect(cooled).toMatchObject({ status: 'waiting-user', nextAllowedAt: 15_000 })
+    const cooled = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '第二条' })
+    expect(cooled).toMatchObject({ status: 'waiting-user', nextAllowedAt: 15_000, accountEpoch: 1 })
     expect(mockWs.factory).toHaveBeenCalledTimes(1)
 
     advance(5_000)
-    const second = await sender.send({ room: 'huya:660000', expectedUid: '54321', text: '第二条' })
+    const second = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '第二条' })
     expect(second.status).toBe('accepted')
     expect(mockWs.factory).toHaveBeenCalledTimes(2)
     sender.dispose()
@@ -608,7 +616,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
         }
       })
       const { sender } = createSender({ createSocket: mockWs.factory })
-      const outcome = await sender.send({ room: 'huya:660000', expectedUid: '54321', text: '好球' })
+      const outcome = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '好球' })
       expect(outcome, item.name).toMatchObject({
         status: item.expectedStatus,
         diagnostic: { reason: item.expectedReason },
@@ -634,7 +642,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
         return new Response(html)
       })
       const { sender, mockWs } = createSender({ cookieHeader, fetchImpl })
-      const res = await sender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })
+      const res = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })
       expect(res).toMatchObject({
         status: expectedStatus,
         nextAllowedAt: null,
@@ -655,7 +663,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       return new Response(new Uint8Array([0xff, 0xfe, 0xfd]))
     })
     const { sender: utf8Sender, mockWs: utf8Ws } = createSender({ fetchImpl: invalidUtf8Fetch })
-    expect(await utf8Sender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })).toMatchObject({
+    expect(await utf8Sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })).toMatchObject({
       status: 'failed',
       nextAllowedAt: null,
       detail: { code: 'huya-room-invalid' },
@@ -669,7 +677,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       return new Response('x', { headers: { 'content-length': String(3 * 1_048_576) } })
     })
     const { sender: overSender, mockWs: overWs } = createSender({ fetchImpl: oversizedFetch })
-    expect(await overSender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })).toMatchObject({
+    expect(await overSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })).toMatchObject({
       status: 'failed',
       nextAllowedAt: null,
       detail: { code: 'huya-room-invalid' },
@@ -689,7 +697,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       return new Response(stream)
     })
     const { sender: abortSender } = createSender({ fetchImpl: stalledFetch })
-    const abortOutcome = await abortSender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' }, controller.signal)
+    const abortOutcome = await abortSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' }, controller.signal)
     expect(abortOutcome).toMatchObject({ status: 'failed', nextAllowedAt: null })
     expect(abortOutcome.detail?.code).not.toBe('huya-room-invalid')
     abortSender.dispose()
@@ -702,7 +710,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       }
     })
     const { sender } = createSender({ createSocket: mockWs.factory })
-    const result = await sender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })
+    const result = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })
     expect(result).toMatchObject({
       status: 'waiting-user',
       nextAllowedAt: null,
@@ -729,7 +737,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
         }
       })
       const { sender } = createSender({ createSocket: mockWs.factory })
-      const result = await sender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })
+      const result = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })
       expect(result).toMatchObject({
         status: 'waiting-user',
         nextAllowedAt: scenario.minNext,
@@ -750,7 +758,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       }
     })
     const { sender } = createSender({ createSocket: mismatchWs.factory })
-    expect(await sender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })).toMatchObject({
+    expect(await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })).toMatchObject({
       status: 'waiting-user',
       diagnostic: { reason: 'invalid-receipt' },
     })
@@ -766,7 +774,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       }
     })
     const { sender: afterSender } = createSender({ createSocket: dropAfterSend.factory })
-    const afterResult = await afterSender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })
+    const afterResult = await afterSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })
     expect(afterResult).toMatchObject({
       status: 'waiting-user',
       message: expect.stringContaining('不要重复发送'),
@@ -781,7 +789,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       }
     })
     const { sender: beforeSender } = createSender({ createSocket: dropBeforeSend.factory })
-    const beforeResult = await beforeSender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })
+    const beforeResult = await beforeSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })
     expect(beforeResult).toMatchObject({ status: 'failed', nextAllowedAt: null })
     expect(JSON.stringify(beforeResult)).not.toContain('fixture-secret-token')
     beforeSender.dispose()
@@ -790,7 +798,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
   it('blocks oversized cookies, single-flight overlaps and mid-flight account/room changes', async () => {
     const bigCookie = `udb_uid=54321; udb_biztoken=${'x'.repeat(MAX_HUYA_COOKIE_BYTES)}`
     const { sender: bigSender, mockWs: bigWs } = createSender({ cookieHeader: async () => bigCookie })
-    expect(await bigSender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })).toMatchObject({
+    expect(await bigSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })).toMatchObject({
       status: 'failed',
       nextAllowedAt: null,
     })
@@ -807,9 +815,9 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
     })
     const { sender: flightSender } = createSender({ createSocket: slowWs.factory })
     let stillCurrent = true
-    const first = flightSender.send({ room: 'huya:660000', expectedUid: '54321', text: '第一条' }, undefined, () => stillCurrent)
+    const first = flightSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '第一条' }, undefined, () => stillCurrent)
     await vi.waitFor(() => expect(releaseVerify).toBeDefined())
-    expect(await flightSender.send({ room: 'huya:660000', expectedUid: '54321', text: '并发' })).toMatchObject({
+    expect(await flightSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '并发' })).toMatchObject({
       status: 'waiting-user',
       message: '上一条虎牙发送仍在等待结果',
     })
@@ -844,7 +852,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
         }
       })
       const { sender: chSender } = createSender({ createSocket: wrongChannelWs.factory })
-      expect(await chSender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' })).toMatchObject({
+      expect(await chSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })).toMatchObject({
         status: 'waiting-user',
         diagnostic: { reason: 'invalid-receipt' },
       })
@@ -858,7 +866,7 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
     const controller = new AbortController()
     const stalledWs = createMockSocket(() => () => {})
     const { sender: abortSender } = createSender({ createSocket: stalledWs.factory })
-    const pending = abortSender.send({ room: 'huya:660000', expectedUid: '54321', text: '测试' }, controller.signal)
+    const pending = abortSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' }, controller.signal)
     await vi.waitFor(() => expect(stalledWs.sent).toHaveLength(1))
     controller.abort()
     expect(await pending).toMatchObject({ status: 'failed', nextAllowedAt: null })
@@ -882,6 +890,357 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       expect((proxied as unknown as { webSocketOptions: unknown }).webSocketOptions).toEqual({ maxPayloadSize: MAX_HUYA_SEND_FRAME, maxFragments: 64 })
     } finally {
       await Promise.all([pinned.destroy(), proxied.destroy()])
+    }
+  })
+
+  it('derives identical canonical opaque echoKey for huya:660000 send and 660000 receive, and omits echoKey when notice.uid is absent (Regression 1)', async () => {
+    let noticePayload: { uid?: bigint; nickname?: string; topSid?: bigint; subSid?: bigint; presenterUid?: bigint; content?: string; messageId?: string } = {
+      uid: 54321n,
+      nickname: '回执真昵称',
+      topSid: 100001n,
+      subSid: 100002n,
+      presenterUid: 100003n,
+      content: '测试去重',
+      messageId: 'msg-parity-1',
+    }
+    const ws = createMockSocket(({ emit }) => (parsed) => {
+      if (parsed.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+        queueMicrotask(() => emit('message', { data: verifyRspFrame(0) }))
+      } else if (parsed.cmd === HUYA_WS_CMD.WUP_REQ && parsed.requestId) {
+        queueMicrotask(() => emit('message', {
+          data: sendRspFrame({ requestId: parsed.requestId!, rpcCode: 0, status: 0, notice: noticePayload }),
+        }))
+      }
+    })
+    let clock = 50_000
+    const onVerifiedNickname = vi.fn(async () => { throw new Error('storage failure must never flip accepted') })
+    const { sender } = createSender({
+      now: () => clock,
+      createSocket: ws.factory,
+      readCredentials: async () => ({
+        checkLoginHeader: AUTH_COOKIE,
+        sendHeader: AUTH_COOKIE,
+        hasCheckAuth: true,
+        hasSendAuth: true,
+        scopeTrusted: true,
+        cookieUid: '54321',
+        expiresAtMs: null,
+        credentialRevision: 7,
+        fileRevision: 7,
+      }),
+      currentCredentialRevision: () => 7,
+      onVerifiedNickname,
+    })
+
+    const state = await sender.state(undefined, true)
+    expect(state).toMatchObject({ loggedIn: true, canSend: true, accountEpoch: 1 })
+    const outcome = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: state.accountEpoch, text: '测试去重' })
+    expect(outcome).toMatchObject({
+      status: 'accepted',
+      message: '',
+      accountEpoch: 1,
+      nickname: '回执真昵称',
+    })
+    const verified = sender.verifiedIdentity()
+    expect(verified).not.toBeNull()
+    const receiveKey = verified!.deriveEchoKey('660000', 'msg-parity-1')
+    expect(outcome.echoKey).toBe(receiveKey)
+    expect(outcome.echoKey).not.toContain('msg-parity-1')
+    expect(outcome.echoKey).not.toContain('54321')
+    expect(onVerifiedNickname).toHaveBeenCalledWith('54321', '回执真昵称', 7)
+    // Cached state reflects verified notice nickname.
+    expect((await sender.state(undefined, false)).nickname).toBe('回执真昵称')
+
+    // Missing notice.uid MUST still accept (empty message) but NEVER emit echoKey.
+    clock += 10_000
+    noticePayload = { topSid: 100001n, subSid: 100002n, content: '无UID回执', messageId: 'msg-no-uid' }
+    const noUidOutcome = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '无UID回执' })
+    expect(noUidOutcome).toMatchObject({ status: 'accepted', message: '' })
+    expect(noUidOutcome.echoKey).toBeUndefined()
+    sender.dispose()
+  })
+
+  it('separates state/send error codes, retains lastAuthenticated only for narrow background transient faults, and preserves structured expired on refresh', async () => {
+    let clock = 10_000
+    let mode: 'ok' | 'timeout' | 'http503' | 'tls' | 'unknown' | 'anonymous' = 'ok'
+    const onAccountChange = vi.fn()
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url === CHECK_LOGIN_URL) {
+        if (mode === 'ok') return Response.json({ isLogined: true, uid: '54321', userName: 'hy_private99', userNick: 'HY_PRIVATE99' })
+        if (mode === 'timeout') throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' })
+        if (mode === 'http503') return new Response('busy', { status: 503 })
+        if (mode === 'tls') throw Object.assign(new Error('cert expired'), { code: 'CERT_HAS_EXPIRED' })
+        if (mode === 'unknown') throw new Error('unexpected non-transient state failure')
+        return Response.json({ isLogined: false, uid: 0 })
+      }
+      if (url === CHECK_NICK_URL) return Response.json({ userNick: 'HY_PRIVATE99' })
+      if (url.startsWith('https://user.huya.com/')) return Response.json({ code: 500 })
+      throw new Error(`Unexpected ${url}`)
+    })
+    const { sender } = createSender({
+      now: () => clock,
+      fetchImpl,
+      onAccountChange,
+    })
+
+    // Initial login succeeds; login-name-echoed userNick is omitted (never leaks hy_private99).
+    const ready = await sender.state(undefined, true)
+    expect(ready).toMatchObject({ loggedIn: true, canSend: true, loginState: 'authenticated', accountEpoch: 1 })
+    expect(ready.nickname).toBeUndefined()
+    expect(JSON.stringify(ready)).not.toContain('hy_private99')
+
+    // After 125s (> STATE_CACHE_MS = 120s), background refresh=false hitting ETIMEDOUT or HTTP 503 keeps lastAuthenticated cleanly!
+    clock += 125_000
+    mode = 'timeout'
+    const bgTimeout = await sender.state(undefined, false)
+    expect(bgTimeout).toMatchObject({ loggedIn: true, canSend: true, loginState: 'authenticated', accountEpoch: 1 })
+
+    clock += 125_000
+    mode = 'http503'
+    const bg503 = await sender.state(undefined, false)
+    expect(bg503).toMatchObject({ loggedIn: true, canSend: true, loginState: 'authenticated', accountEpoch: 1 })
+
+    // Explicit refresh=true MUST NOT mask transient failure and MUST report huya-state-error / huya-identity-http-error (NEVER huya-send-error).
+    const explicit503 = await sender.state(undefined, true)
+    expect(explicit503).toMatchObject({ loggedIn: false, canSend: false, loginState: 'unavailable', detail: { code: 'huya-identity-http-error', status: 503 } })
+
+    mode = 'timeout'
+    const explicitTimeout = await sender.state(undefined, true)
+    expect(explicitTimeout).toMatchObject({ loggedIn: false, canSend: false, loginState: 'unavailable', detail: { code: 'connection-timeout' } })
+    expect(explicitTimeout.detail?.code).not.toBe('huya-send-error')
+
+    // Non-transient TLS cert error and unknown state errors are NEVER hidden even on background refresh=false, and NEVER report huya-send-error.
+    clock += 125_000
+    mode = 'tls'
+    const bgTls = await sender.state(undefined, false)
+    expect(bgTls).toMatchObject({ loggedIn: false, canSend: false, loginState: 'unavailable', detail: { code: 'tls-certificate' } })
+    expect(bgTls.detail?.code).not.toBe('huya-send-error')
+
+    clock += 125_000
+    mode = 'unknown'
+    const bgUnknown = await sender.state(undefined, false)
+    expect(bgUnknown).toMatchObject({ loggedIn: false, canSend: false, loginState: 'unavailable', detail: { code: 'huya-state-error' } })
+    expect(bgUnknown.detail?.code).not.toBe('huya-send-error')
+
+    // Explicit anonymous response commits structured 'expired' (never self-aborted into 'unavailable'), bumps epoch, and emits onAccountChange!
+    mode = 'ok'
+    await sender.state(undefined, true)
+    mode = 'anonymous'
+    const expired = await sender.state(undefined, true)
+    expect(expired).toMatchObject({ loggedIn: false, canSend: false, loginState: 'expired', accountEpoch: 2 })
+    expect(onAccountChange).toHaveBeenCalledTimes(1)
+    expect(sender.verifiedIdentity()).toBeNull()
+    sender.dispose()
+  })
+
+  it('decouples slow nickname probe from core checkLogin, enforces 3 pre-send re-checks, scopeTrusted gate, expectedEpoch guard, and send-side revocation', async () => {
+    let clock = 10_000
+    let credRevision = 3
+    let scopeTrusted = false
+    let expiresAtMs: number | null = clock + 60_000
+    const onAccountChange = vi.fn()
+
+    // 1) Slow/hanging checkUserNick times out independently without degrading authenticated state!
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const slowNickFetch = vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input)
+        if (url === CHECK_LOGIN_URL) return Response.json({ isLogined: true, uid: '54321', userNick: '' })
+        if (url === CHECK_NICK_URL) {
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+          })
+        }
+        if (url.startsWith('https://user.huya.com/')) return Response.json({ code: 500 })
+        if (url === ROOM_URL) return new Response(ROOM_HTML)
+        throw new Error(`Unexpected ${url}`)
+      })
+      const { sender: slowSender } = createSender({
+        now: () => clock,
+        fetchImpl: slowNickFetch,
+      })
+      const statePromise = slowSender.state(undefined, true)
+      await vi.advanceTimersByTimeAsync(3_100)
+      const resolved = await statePromise
+      expect(resolved).toMatchObject({ loggedIn: true, canSend: true, loginState: 'authenticated' })
+      expect(resolved.nickname).toBeUndefined()
+      slowSender.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // 2) scopeTrusted=false & expectedEpoch mismatch refuse before WS; credentialRevision bump or expiry before VerifyCookieReq/SendMessageReq aborts pre-dispatch!
+    let verifyReply: (() => void) | undefined
+    const gatedWs = createMockSocket(({ emit }) => (parsed) => {
+      if (parsed.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+        verifyReply = () => emit('message', { data: verifyRspFrame(0) })
+      }
+    })
+    const { sender } = createSender({
+      now: () => clock,
+      createSocket: gatedWs.factory,
+      onAccountChange,
+      readCredentials: async () => ({
+        checkLoginHeader: AUTH_COOKIE,
+        sendHeader: scopeTrusted ? AUTH_COOKIE : '',
+        hasCheckAuth: true,
+        hasSendAuth: scopeTrusted,
+        scopeTrusted,
+        cookieUid: '54321',
+        expiresAtMs,
+        credentialRevision: credRevision,
+        fileRevision: credRevision,
+      }),
+      currentCredentialRevision: () => credRevision,
+    })
+
+    // Unverified scope refuses send before opening socket.
+    expect(await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' })).toMatchObject({
+      status: 'waiting-user',
+      detail: { code: 'huya-send-cookie-unavailable' },
+    })
+    expect(gatedWs.factory).not.toHaveBeenCalled()
+
+    // Mismatched expectedEpoch refuses before opening socket.
+    scopeTrusted = true
+    expect(await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 99, text: '测试' })).toMatchObject({
+      status: 'failed',
+      nextAllowedAt: null,
+      detail: { code: 'huya-account-changed' },
+    })
+    expect(gatedWs.factory).not.toHaveBeenCalled()
+
+    // Credential revision changes while VerifyCookieReq is in-flight -> aborted pre-dispatch without sending WUP_REQ!
+    const inFlight = sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '修订变更测试' })
+    await vi.waitFor(() => expect(verifyReply).toBeDefined())
+    credRevision = 4
+    verifyReply!()
+    expect(await inFlight).toMatchObject({ status: 'failed', nextAllowedAt: null })
+    expect(gatedWs.sent.map(s => s.cmd)).toEqual([HUYA_WS_CMD.VERIFY_COOKIE_REQ])
+
+    // Expiry passes while VerifyCookieReq is in-flight -> aborted pre-dispatch without sending WUP_REQ!
+    verifyReply = undefined
+    gatedWs.sent.length = 0
+    const inFlightExp = sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '过期测试' })
+    await vi.waitFor(() => expect(verifyReply).toBeDefined())
+    clock = expiresAtMs! + 1
+    verifyReply!()
+    expect(await inFlightExp).toMatchObject({ status: 'failed', nextAllowedAt: null })
+    expect(gatedWs.sent.map(s => s.cmd)).toEqual([HUYA_WS_CMD.VERIFY_COOKIE_REQ])
+
+    // Send-side verify-cookie-failed revokes auth, bumps epoch, and fires onAccountChange even with no readingState!
+    expiresAtMs = null
+    const badVerifyWs = createMockSocket(({ emit }) => (parsed) => {
+      if (parsed.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+        queueMicrotask(() => emit('message', { data: verifyRspFrame(3) }))
+      }
+    })
+    const { sender: revokeSender } = createSender({
+      now: () => clock,
+      createSocket: badVerifyWs.factory,
+      onAccountChange,
+    })
+    expect(revokeSender.currentAccountEpoch()).toBe(1)
+    const revoked = await revokeSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '失效测试' })
+    expect(revoked).toMatchObject({ status: 'waiting-user', accountEpoch: 2, diagnostic: { reason: 'verify-cookie-failed' } })
+    expect(revokeSender.currentAccountEpoch()).toBe(2)
+    expect(onAccountChange).toHaveBeenCalledTimes(1)
+    sender.dispose()
+    revokeSender.dispose()
+  })
+
+  it('rejects non-canonical tag 20 whitespace, never stamps stale auth with a newer epoch after concurrent VerifyCookie revocation, and shares a single 3s nickname budget outside auth timeout', async () => {
+    // 1) Distinct tag 20 values with leading/trailing whitespace or UTF-8 BOM MUST NOT collapse into the same key.
+    expect(sanitizeHuyaMessageId('msg-1')).toBe('msg-1')
+    expect(sanitizeHuyaMessageId('msg-1 ')).toBeUndefined()
+    expect(sanitizeHuyaMessageId(' msg-1')).toBeUndefined()
+    expect(sanitizeHuyaMessageId('\ufeffmsg-1')).toBeUndefined()
+
+    // 2) High #1: state() committed auth and is awaiting nickname probe while a parallel send's VerifyCookie fails & revokes auth -> MUST NOT return canSend: true, accountEpoch: 2!
+    let releaseNick!: () => void
+    let markNickStarted!: () => void
+    const nickStarted = new Promise<void>(resolve => { markNickStarted = resolve })
+    const raceFetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input)
+      if (url === CHECK_LOGIN_URL) return Response.json({ isLogined: true, uid: '54321', userNick: '' })
+      if (url === CHECK_NICK_URL) {
+        markNickStarted()
+        return await new Promise<Response>((done, reject) => {
+          releaseNick = () => done(Response.json({ userNick: '慢昵称' }))
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+        })
+      }
+      if (url === ROOM_URL) return new Response(ROOM_HTML)
+      throw new Error(`Unexpected ${url}`)
+    })
+    const failVerifyWs = createMockSocket(({ emit }) => (parsed) => {
+      if (parsed.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+        queueMicrotask(() => emit('message', { data: verifyRspFrame(3) }))
+      }
+    })
+    const { sender: raceSender } = createSender({
+      fetchImpl: raceFetchImpl,
+      createSocket: failVerifyWs.factory,
+    })
+    const pendingState = raceSender.state(undefined, true)
+    await nickStarted
+    // Core auth is committed at epoch 1; parallel send hits VerifyCookie failure and revokes auth -> epoch 2!
+    const sendOutcome = await raceSender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '竞态撤销' })
+    expect(sendOutcome).toMatchObject({ status: 'waiting-user', accountEpoch: 2, diagnostic: { reason: 'verify-cookie-failed' } })
+    releaseNick?.()
+    const staleState = await pendingState
+    expect(staleState).toMatchObject({
+      loggedIn: false,
+      canSend: false,
+      accountEpoch: 2,
+      detail: { code: 'huya-account-changed' },
+    })
+    expect(raceSender.verifiedIdentity()).toBeNull()
+    raceSender.dispose()
+
+    // 3) Medium #2: slow 14s checkLogin + hanging 3s checkUserNick on explicit refresh=true MUST still return authenticated (NOT unavailable) and MUST NOT spend another 3s on getUserInfo!
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      let clock = 10_000
+      let publicLookupCalls = 0
+      const slowFetch = vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input)
+        if (url === CHECK_LOGIN_URL) {
+          await new Promise<void>(resolve => setTimeout(resolve, 14_000))
+          return Response.json({ isLogined: true, uid: '54321', userNick: '' })
+        }
+        if (url === CHECK_NICK_URL) {
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+          })
+        }
+        if (url.startsWith('https://user.huya.com/')) {
+          publicLookupCalls++
+          return Response.json({ code: 0, data: { uid: 54321, nick: '不应消耗第二个3秒' } })
+        }
+        throw new Error(`Unexpected ${url}`)
+      })
+      const { sender: slowSender } = createSender({
+        now: () => clock,
+        fetchImpl: slowFetch,
+      })
+      const refreshPromise = slowSender.state(undefined, true)
+      clock += 14_000
+      await vi.advanceTimersByTimeAsync(14_000)
+      clock += 3_100
+      await vi.advanceTimersByTimeAsync(3_100)
+      const result = await refreshPromise
+      expect(result).toMatchObject({
+        loggedIn: true,
+        canSend: true,
+        loginState: 'authenticated',
+        accountEpoch: 1,
+      })
+      expect(publicLookupCalls).toBe(0)
+      slowSender.dispose()
+    } finally {
+      vi.useRealTimers()
     }
   })
 })

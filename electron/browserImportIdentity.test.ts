@@ -50,7 +50,7 @@ describe('import identity verification and avatars', () => {
     })
     const verify = browserIdentityVerifier(fetch, () => 'data:image/png;base64,AQ==')
     const huya = cookies('.huya.com', { udb_uid: '42', udb_biztoken: 'synthetic' })
-    await expect(verify('huya', huya, new AbortController().signal)).resolves.toEqual({ uid: '42', username: '虎牙昵称', avatar: 'data:image/png;base64,AQ==' })
+    await expect(verify('huya', huya, new AbortController().signal)).resolves.toEqual({ uid: '42', username: '虎牙昵称', nicknameVerified: true, avatar: 'data:image/png;base64,AQ==' })
     expect(calls.map(call => call.url)).toEqual(['https://l.huya.com/udb_web/udbport2.php?m=HuyaLogin&do=checkLogin',
       'https://user.huya.com/user/getUserInfo?uid=42', 'https://huyaimg.msstatic.com/avatar/1/2/example_180_135.jpg?1'])
     expect(calls.map(call => call.cookie)).toEqual([true, false, false])
@@ -59,29 +59,44 @@ describe('import identity verification and avatars', () => {
       JSON.stringify({ code: 0, data: { uid: 42, avatar: 'https://example.invalid/a.jpg' } }), JSON.stringify({ code: 500 }), '<html>']) {
       answers.lookup = lookup
       calls.length = 0
-      await expect(verify('huya', huya, new AbortController().signal)).resolves.toEqual({ uid: '42', username: '虎牙昵称' })
+      await expect(verify('huya', huya, new AbortController().signal)).resolves.toEqual({ uid: '42', username: '虎牙昵称', nicknameVerified: true })
       expect(calls).toHaveLength(2)
     }
   })
-  it('resolves an empty Huya display name the way the site header does: second endpoint, then login name', async () => {
+  it('resolves an empty or login-name-echoed Huya display name via checkUserNick and public lookup, never leaking private userName', async () => {
     const calls: { url: string; cookie: boolean }[] = []
     let second: Response | Error = new Response(JSON.stringify({ userNick: '补取的昵称', userLogo: '' }))
+    let publicResp: Response = new Response(JSON.stringify({ code: 500 }))
+    let loginUserNick = ''
     const fetch = vi.fn(async (_platform, url: string, init: RequestInit) => {
       calls.push({ url, cookie: new Headers(init.headers).has('Cookie') })
-      if (url.includes('do=checkLogin')) return new Response(JSON.stringify({ isLogined: true, userName: 'loginnm1', uid: 42, userNick: '', userLogo: 'https://huyaimg.msstatic.com/avatar/direct.jpg' }))
+      if (url.includes('do=checkLogin')) return new Response(JSON.stringify({ isLogined: true, userName: 'hy_loginnm1', uid: 42, userNick: loginUserNick, userLogo: 'https://huyaimg.msstatic.com/avatar/direct.jpg' }))
       if (url.includes('do=checkUserNick')) { if (second instanceof Error) throw second; return second }
+      if (url.startsWith('https://user.huya.com/')) return publicResp
       return new Response(new Uint8Array([1, 2]), { headers: { 'Content-Type': 'image/jpeg' } })
     })
     const verify = browserIdentityVerifier(fetch, () => 'data:image/png;base64,AQ==')
     const huya = cookies('.huya.com', { udb_uid: '42', udb_biztoken: 'synthetic' })
-    await expect(verify('huya', huya, new AbortController().signal)).resolves.toMatchObject({ uid: '42', username: '补取的昵称' })
+    await expect(verify('huya', huya, new AbortController().signal)).resolves.toMatchObject({ uid: '42', username: '补取的昵称', nicknameVerified: true })
     expect(calls.map(call => call.url)).toEqual(['https://l.huya.com/udb_web/udbport2.php?m=HuyaLogin&do=checkLogin',
       'https://huyaimg.msstatic.com/avatar/direct.jpg', 'https://l.huya.com/udb_web/udbport2.php?m=HuyaOutside&do=checkUserNick'])
     expect(calls.map(call => call.cookie)).toEqual([true, false, true])
 
-    for (const answer of [new Response(JSON.stringify({ userNick: '' })), new Response('<html>'), new Response('', { status: 500 }), new Error('offline')]) {
+    // When checkUserNick fails or echoes userName, fall back to public getUserInfo nick without sending cookies.
+    second = new Response(JSON.stringify({ userNick: ' HY_LOGINNM1 ' }))
+    publicResp = new Response(JSON.stringify({ code: 0, data: { uid: 42, nick: '公开资料昵称' } }))
+    loginUserNick = 'hy_loginnm1'
+    calls.length = 0
+    await expect(verify('huya', huya, new AbortController().signal)).resolves.toMatchObject({ uid: '42', username: '公开资料昵称', nicknameVerified: true })
+    expect(calls.find(c => c.url.startsWith('https://user.huya.com/'))?.cookie).toBe(false)
+
+    // When every verified source fails or only echoes private userName, return neutral '虎牙账号' without nicknameVerified (never leak hy_loginnm1).
+    publicResp = new Response(JSON.stringify({ code: 0, data: { uid: 42, nick: 'hy_loginnm1' } }))
+    for (const answer of [new Response(JSON.stringify({ userNick: '' })), new Response(JSON.stringify({ userNick: 'HY_LOGINNM1' })), new Response('<html>'), new Response('', { status: 500 }), new Error('offline')]) {
       second = answer
-      await expect(verify('huya', huya, new AbortController().signal)).resolves.toMatchObject({ uid: '42', username: 'loginnm1' })
+      const result = await verify('huya', huya, new AbortController().signal)
+      expect(result).toEqual({ uid: '42', username: '虎牙账号', avatar: 'data:image/png;base64,AQ==' })
+      expect(result?.nicknameVerified).toBeUndefined()
     }
   })
   it('asks neither Huya follow-up when the login check is already complete', async () => {

@@ -2,9 +2,10 @@
 import { readPlatformText } from '../platformResponse'
 import { safeFetch } from '../safeFetch'
 import { resolveHuyaDanmakuRoom, type HuyaDanmakuRoom } from '../platforms/huyaDanmaku'
-import { decodeHuyaFrame, encodeHuyaHeartbeat, encodeHuyaRegistration, MAX_HUYA_FRAME } from './huyaProtocol'
+import type { HuyaVerifiedIdentity } from '../huya/messageSender'
+import { decodeHuyaFrame, encodeHuyaHeartbeat, encodeHuyaRegistration, MAX_HUYA_FRAME, type HuyaDecodeSelfMeta } from './huyaProtocol'
 import { createNetworkSocket } from './networkSocket'
-import type { DanmakuClientDeps, DanmakuClientEvents, DanmakuState, WebSocketLike } from './types'
+import type { ChatMessage, DanmakuClientDeps, DanmakuClientEvents, DanmakuState, WebSocketLike } from './types'
 
 const ENDPOINT = 'wss://cdnws.api.huya.com'
 const HEARTBEAT_MS = 60_000
@@ -16,6 +17,9 @@ const MAX_UNKNOWN_URI_KEYS = 64
 export type HuyaDanmakuClientDeps = DanmakuClientDeps & {
   resolveRoom?: (room: string) => Promise<HuyaDanmakuRoom>
   onRoomResolved?: (room: HuyaDanmakuRoom) => void
+  selfIdentity?: () => HuyaVerifiedIdentity | null
+  /** Internal side-channel WeakMap passed by HuyaRoomClient; never mutates ChatMessage. */
+  decodedMeta?: WeakMap<ChatMessage, HuyaDecodeSelfMeta>
 }
 export type HuyaDanmakuDiagnostics = {
   frames: number; malformedFrames: number; unknownUris: number; chats: number; gifts: number; viewerSignals: number; batches: number
@@ -118,7 +122,10 @@ export class HuyaDanmakuClient {
     if (!frame || frame.byteLength > MAX_HUYA_FRAME) { this.add('malformedFrames'); return }
     // Huya sends genuine zero-length binary messages. They are neither errors nor liveness proof.
     if (frame.byteLength === 0) { this.add('emptyFrames'); return }
-    const result = decodeHuyaFrame(frame, this.room, this.now(), { presenterUid: this.presenterUid! })
+    const result = decodeHuyaFrame(frame, this.room, this.now(), {
+      presenterUid: this.presenterUid!,
+      selfIdentity: this.deps.selfIdentity,
+    })
     if (result.malformed) { this.add('malformedFrames'); return }
     this.add('unknownUris', result.unknownUris)
     for (const [uri, count] of Object.entries(result.unknownUriCounts)) {
@@ -133,6 +140,8 @@ export class HuyaDanmakuClient {
     for (const message of result.messages) {
       if (this.socket !== socket) return
       this.add(message.system ? 'gifts' : 'chats')
+      const meta = result.selfMeta.get(message)
+      if (meta) this.deps.decodedMeta?.set(message, meta)
       this.events.onObservedMessage?.(message)
       if (message.system) {
         const now = this.now()

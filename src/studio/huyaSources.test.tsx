@@ -135,7 +135,7 @@ describe('Huya sources', () => {
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(320)
     vi.spyOn(apiClient, 'getHuyaSendState').mockResolvedValue({
       ok: true,
-      value: { loggedIn: false, canSend: false, loginState: 'signed-out', message: '登录虎牙后可发送弹幕' },
+      value: { loggedIn: false, canSend: false, loginState: 'signed-out', accountEpoch: 1, nextAllowedAt: null, message: '登录虎牙后可发送弹幕' },
     })
     const session = makeSession()
     session.connectDanmaku('huya:660000')

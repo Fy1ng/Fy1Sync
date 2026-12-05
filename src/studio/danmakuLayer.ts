@@ -73,14 +73,14 @@ export class ScrollingLayer<T> {
     }
   }
 
-  /** Place as many of this frame's messages as there are lanes for; the rest are dropped. */
-  spawn(entries: readonly LayerEntry<T>[], nowMs: number): void {
+  /** Place as many of this frame's messages as there are lanes for; returns the items that actually entered a lane. */
+  spawn(entries: readonly LayerEntry<T>[], nowMs: number): LayerItem<T>[] {
     const { width, speed } = this.layout
-    if (width <= 0 || speed <= 0 || entries.length === 0) return
+    if (width <= 0 || speed <= 0 || entries.length === 0) return []
     const now = nowMs / 1000
     // Build only what could get a lane: at 200 messages a second most would be thrown away.
     const taken = entries.slice(0, this.allocator.freeLanes(now))
-    if (taken.length === 0) return
+    if (taken.length === 0) return []
     const start = `translate3d(${width}px, 0, 0)`
     const nodes = taken.map((entry) => {
       const node = entry.build()
@@ -97,6 +97,7 @@ export class ScrollingLayer<T> {
       const box = node.getBoundingClientRect().width
       return Math.ceil(box > 0 ? box : estimateTextWidth(taken[index]!.text, taken[index]!.fontSize)) + SHADOW_PX
     })
+    const spawned: LayerItem<T>[] = []
     taken.forEach((entry, index) => {
       const node = nodes[index]!
       const itemWidth = widths[index]!
@@ -119,7 +120,9 @@ export class ScrollingLayer<T> {
         item.run = run
       }
       this.items.push(item)
+      spawned.push(item)
     })
+    return spawned
   }
 
   /**

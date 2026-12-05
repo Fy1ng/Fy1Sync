@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto'
 import { HuyaTarsReader, HuyaTarsWriter } from '../platforms/huyaWup'
 import type { HuyaDanmakuRoom } from '../platforms/huyaDanmaku'
+import type { HuyaVerifiedIdentity } from '../huya/messageSender'
 import { huyaSenderMetadata, readHuyaChatColor, type HuyaChatMessage } from './huyaMessage'
 import type { RoomSignal } from './types'
 
@@ -24,7 +25,9 @@ class FieldsReader extends HuyaTarsReader {
       const [tag, type] = this.head()
       if (type === 11) { if (nested) return fields; throw invalid() }
       if (fields.has(tag)) throw invalid()
-      fields.set(tag, this.value(type, depth))
+      fields.set(tag, depth === 0 && tag === 20 && (type === 6 || type === 7)
+        ? this.stringExact(type)
+        : this.value(type, depth))
     }
     if (nested) throw invalid()
     return fields
@@ -88,12 +91,19 @@ export function encodeHuyaHeartbeat(): Uint8Array<ArrayBuffer> {
   return new Uint8Array(Buffer.from('00031d0000690000006910032c3c4c56086f6e6c696e657569660f4f6e557365724865617274426561747d00003c0800010604745265711d00002f0a0a0c1600260036076164725f77617046000b1203aef00f2203aef00f3c426d5202605c60017c82000bb01f9cac0b8c980ca80c20', 'hex'))
 }
 
+export interface HuyaDecodeSelfMeta {
+  accountEpoch: number
+  echoKey: string
+}
+
 export type HuyaDecodeResult = {
   command: number | null
   registered: boolean
   registrationFailed: boolean
   heartbeat: boolean
   messages: HuyaChatMessage[]
+  /** Ephemeral non-persistent correlation metadata for self-sent uri 1400 messages only (never serialized onto ChatMessage). */
+  selfMeta: WeakMap<HuyaChatMessage, HuyaDecodeSelfMeta>
   signals: Array<Extract<RoomSignal, { platform: 'huya' }>>
   unknownUris: number
   unknownUriCounts: Record<string, number>
@@ -103,11 +113,20 @@ export type HuyaDecodeResult = {
   malformedReason: 'invalid-frame' | null
 }
 function empty(): HuyaDecodeResult {
-  return { command: null, registered: false, registrationFailed: false, heartbeat: false, messages: [], signals: [], unknownUris: 0,
+  return { command: null, registered: false, registrationFailed: false, heartbeat: false, messages: [], selfMeta: new WeakMap(), signals: [], unknownUris: 0,
     unknownUriCounts: {}, batch: false, emptyFrame: false, malformed: false, malformedReason: null }
 }
 
-function push(uri: bigint, body: Uint8Array, pushId: bigint, room: string, now: number, result: HuyaDecodeResult, presenterUid?: bigint) {
+function push(
+  uri: bigint,
+  body: Uint8Array,
+  pushId: bigint,
+  room: string,
+  now: number,
+  result: HuyaDecodeResult,
+  presenterUid?: bigint,
+  selfIdentity?: () => HuyaVerifiedIdentity | null,
+) {
   if (![1400n, 6298n, 6501n, 6502n, 6507n, 8006n].includes(uri)) {
     result.unknownUris++
     const key = String(uri)
@@ -131,12 +150,33 @@ function push(uri: bigint, body: Uint8Array, pushId: bigint, room: string, now: 
     const content = text(fields, 3, 4096)
     const username = text(user, 2, 256, '匿名') || '匿名'
     const format = fields.get(5), bullet = fields.get(6)
-    if (content) result.messages.push({ ...base, id, text: content, username, system: false, huyaChat: {
-      kind: 'text',
-      textColor: readHuyaChatColor(format instanceof Map ? format.get(0) : undefined),
-      bulletColor: readHuyaChatColor(bullet instanceof Map ? bullet.get(0) : undefined),
-      sender: huyaSenderMetadata(user.get(5)),
-    } })
+    if (content) {
+      const chatMessage: HuyaChatMessage = {
+        ...base,
+        id,
+        text: content,
+        username,
+        system: false,
+        huyaChat: {
+          kind: 'text',
+          textColor: readHuyaChatColor(format instanceof Map ? format.get(0) : undefined),
+          bulletColor: readHuyaChatColor(bullet instanceof Map ? bullet.get(0) : undefined),
+          sender: huyaSenderMetadata(user.get(5)),
+        },
+      }
+      result.messages.push(chatMessage)
+      if (selfIdentity) {
+        const senderUid = user.get(0)
+        const verified = selfIdentity()
+        if (verified && typeof senderUid === 'bigint' && senderUid > 0n && String(senderUid) === verified.uid) {
+          const rawMessageId = fields.get(20)
+          const echoKey = typeof rawMessageId === 'string' ? verified.deriveEchoKey(room, rawMessageId) : undefined
+          if (echoKey) {
+            result.selfMeta.set(chatMessage, { accountEpoch: verified.accountEpoch, echoKey })
+          }
+        }
+      }
+    }
     return
   }
   if (uri === 6298n) {
@@ -162,7 +202,12 @@ function push(uri: bigint, body: Uint8Array, pushId: bigint, room: string, now: 
 }
 
 /** Malformed frames are a local drop, never exceptions or upstream-derived diagnostics. */
-export function decodeHuyaFrame(data: Uint8Array, room: string, now: number, options: { presenterUid?: bigint } = {}): HuyaDecodeResult {
+export function decodeHuyaFrame(
+  data: Uint8Array,
+  room: string,
+  now: number,
+  options: { presenterUid?: bigint; selfIdentity?: () => HuyaVerifiedIdentity | null } = {},
+): HuyaDecodeResult {
   const result = empty()
   try {
     if (data.length === 0) return { ...result, emptyFrame: true }
@@ -194,7 +239,7 @@ export function decodeHuyaFrame(data: Uint8Array, room: string, now: number, opt
       result.heartbeat = int(rsp, 1) === 3n && text(rsp, 6, 128) === 'OnUserHeartBeat'
     } else if (cmd === 7n) {
       const message = new FieldsReader(bytes(outer, 1)).fields()
-      push(int(message, 1), bytes(message, 2), int(message, 5, 0n), room, now, result, options.presenterUid)
+      push(int(message, 1), bytes(message, 2), int(message, 5, 0n), room, now, result, options.presenterUid, options.selfIdentity)
     } else if (cmd === 22n) {
       result.batch = true
       const batch = new FieldsReader(bytes(outer, 1)).fields()
@@ -203,7 +248,7 @@ export function decodeHuyaFrame(data: Uint8Array, room: string, now: number, opt
       for (const item of list) {
         try {
           if (!(item instanceof Map)) continue
-          push(int(item, 0), bytes(item, 1), int(item, 2, 0n), room, now, result, options.presenterUid)
+          push(int(item, 0), bytes(item, 1), int(item, 2, 0n), room, now, result, options.presenterUid, options.selfIdentity)
         } catch {
           // Isolate a single malformed batch entry so valid sibling messages/signals survive.
         }
@@ -214,12 +259,17 @@ export function decodeHuyaFrame(data: Uint8Array, room: string, now: number, opt
 }
 
 /** Both transports carry WSPushMessage without a WebSocketCommand wrapper. */
-export function decodeHuyaPush(data: Uint8Array, room: string, now: number, options: { presenterUid?: bigint } = {}): HuyaDecodeResult {
+export function decodeHuyaPush(
+  data: Uint8Array,
+  room: string,
+  now: number,
+  options: { presenterUid?: bigint; selfIdentity?: () => HuyaVerifiedIdentity | null } = {},
+): HuyaDecodeResult {
   const result = empty()
   try {
     if (data.length === 0 || data.length > MAX_HUYA_FRAME || !/^[1-9]\d{0,15}$/.test(room) || !Number.isFinite(now)) throw invalid()
     const message = new FieldsReader(data).fields()
-    push(int(message, 1), bytes(message, 2), int(message, 5, 0n), room, now, result, options.presenterUid)
+    push(int(message, 1), bytes(message, 2), int(message, 5, 0n), room, now, result, options.presenterUid, options.selfIdentity)
     return result
   } catch { return { ...empty(), malformed: true, malformedReason: 'invalid-frame' } }
 }

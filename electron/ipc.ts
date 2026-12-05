@@ -384,10 +384,34 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       if (!allowRoom(owner, canonical)) { discard(); return denied() }
       sendDanmaku(entry, canonical, 'state', { room: canonical, state: 'connecting' })
       const release = service.relay.subscribe(canonical, {
-        write: (event, data) => {
-          if (!current()) return
+        write: (event, data, meta) => {
+          if (!current()) return false
           if (event === 'state' && sendRoom?.entry === entry && service.relay.stateOf(canonical) !== 'connected') syncSendRoom(entry)
-          sendDanmaku(entry, canonical, event, data)
+          if (event === 'danmaku' && meta && canonical.startsWith('huya:')) {
+            if (isPlayer(entry.owner)) {
+              const projected = {
+                ...(data as Record<string, unknown>),
+                huyaDeliveryToken: meta.deliveryToken,
+                ...(meta.accountEpoch !== null ? { huyaAccountEpoch: meta.accountEpoch } : {}),
+                ...(meta.echoKey ? { huyaEchoKey: meta.echoKey } : {}),
+              }
+              return sendDanmaku(entry, canonical, event, projected)
+            }
+            sendDanmaku(entry, canonical, event, data)
+            return false
+          }
+          if (event === 'huya-echo-meta') {
+            if (!isPlayer(entry.owner) || entry.room !== canonical) return false
+            const payload = data as { room?: unknown; deliveryToken?: unknown; accountEpoch?: unknown; echoKey?: unknown }
+            if (payload.room !== canonical) return false
+            return sendDanmaku(entry, canonical, event, {
+              room: canonical,
+              huyaDeliveryToken: payload.deliveryToken,
+              huyaAccountEpoch: payload.accountEpoch,
+              huyaEchoKey: payload.echoKey,
+            })
+          }
+          return sendDanmaku(entry, canonical, event, data)
         },
         close: () => {
           if (!current()) return

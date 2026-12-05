@@ -37,6 +37,8 @@ export interface BrowserImportWriteOptions {
 }
 export interface BrowserLoginImportOptions {
   supported?: boolean
+  /** Packaged offline fail-closed guard: rejects scan & manual preview before touching real readers or network. */
+  offlineDisabled?: boolean
   discover?: () => Promise<DiscoveredBrowserProfile[]>
   closeBrowser?: BrowserCloseFunction
   read: BrowserCookieReadFunction
@@ -86,11 +88,13 @@ export class BrowserLoginImport {
   private async profiles(): Promise<DiscoveredBrowserProfile[]> { return (this.options.discover ?? discoverBrowserProfiles)() }
   async sources(): Promise<BrowserImportSources> {
     this.ensureNotDisposed()
+    if (this.options.offlineDisabled) return { supported: false, profiles: [] }
     const supported = this.options.supported ?? process.platform === 'win32'
     return { supported, profiles: supported ? (await this.profiles()).map(publicBrowserProfile) : [] }
   }
   async scan(value: unknown): Promise<BrowserImportPreview> {
     this.available()
+    if (this.options.offlineDisabled) throw new BrowserImportError('browser-import-verification-failed')
     if (!exact(value, ['requestId', 'profileId', 'platforms']) || !validId(value.requestId) || !validId(value.profileId)
       || !Array.isArray(value.platforms) || !value.platforms.length || value.platforms.length > IMPORT_PLATFORMS.length
       || value.platforms.some(platform => !IMPORT_PLATFORMS.includes(platform))
@@ -162,6 +166,7 @@ export class BrowserLoginImport {
   }
   async previewManual(value: unknown): Promise<ManualCookieImportPreview> {
     this.ensureNotDisposed()
+    if (this.options.offlineDisabled) throw new BrowserImportError('browser-import-verification-failed')
     if (!exact(value, ['requestId', 'platform', 'rawText']) || !validId(value.requestId)
       || typeof value.platform !== 'string' || !IMPORT_PLATFORMS.includes(value.platform as LoginPlatform)
       || typeof value.rawText !== 'string') throw invalid()

@@ -152,6 +152,38 @@ describe('Huya TARS receive-only protocol', () => {
       expect(() => decodeHuyaFrame(data, room.room, 0)).not.toThrow()
     }
   })
+
+  it('preserves leading UTF-8 BOM in uri 1400 tag 20 so receive-side deriveEchoKey rejects it instead of colliding with plain tag 20', () => {
+    const buildChatFrame = (tag20: string) => {
+      const notice = new HuyaTarsWriter()
+      notice.head(0, 10)
+      notice.int64(0, 54321n)
+      notice.string(2, '自发昵称')
+      notice.head(0, 11)
+      notice.string(3, 'BOM接收测试')
+      notice.string(20, tag20)
+      const push = new HuyaTarsWriter()
+      push.int(0, 0)
+      push.int(1, 1400)
+      push.bytes(2, notice.finish())
+      push.int64(5, 777n)
+      return envelope(7, push.finish())
+    }
+    const seenRawIds: unknown[] = []
+    const selfIdentity = () => ({
+      uid: '54321',
+      accountEpoch: 1,
+      deriveEchoKey: (_r: string, raw: unknown) => {
+        seenRawIds.push(raw)
+        return typeof raw === 'string' && !/[\ufeff]/.test(raw) ? `ek:${raw}` : undefined
+      },
+    })
+    const plain = decodeHuyaFrame(buildChatFrame('msg-bom-1'), room.room, 1000, { selfIdentity })
+    const withBom = decodeHuyaFrame(buildChatFrame('\ufeffmsg-bom-1'), room.room, 1000, { selfIdentity })
+    expect(seenRawIds).toEqual(['msg-bom-1', '\ufeffmsg-bom-1'])
+    expect(plain.selfMeta.get(plain.messages[0]!)).toEqual({ accountEpoch: 1, echoKey: 'ek:msg-bom-1' })
+    expect(withBom.selfMeta.get(withBom.messages[0]!)).toBeUndefined()
+  })
 })
 
 const page = (room = '660002', uid = '12345', extra = '') => `var TT_ROOM_DATA={"state":"OFF","profileRoom":"${room}","topSid":"456","subSid":"789"${extra}}; var TT_PROFILE_INFO={"uid":"${uid}"};`
