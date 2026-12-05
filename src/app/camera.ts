@@ -119,40 +119,77 @@ function cloneCameraConfig(config: CameraConfig | null | undefined): CameraConfi
   return config ? { ...config, crop: { ...config.crop }, window: { ...config.window } } : null
 }
 
+function parseStoredCameraRooms(raw: string | null | undefined): {
+  rooms: Record<string, CameraConfig | null>
+  needsScrub: boolean
+  malformedWithRtmp: boolean
+} {
+  const rooms: Record<string, CameraConfig | null> = {}
+  if (!raw) return { rooms, needsScrub: false, malformedWithRtmp: false }
+  const hasRawRtmp = RTMP_KEY_PATTERN.test(raw)
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { rooms: {}, needsScrub: false, malformedWithRtmp: hasRawRtmp }
+    }
+    let needsScrub = hasRawRtmp
+    for (const [key, value] of Object.entries(parsed)) {
+      if (isForbiddenPersistedCameraKey(key)) {
+        needsScrub = true
+        continue
+      }
+      const config = normalizeConfig(value)
+      if (key.length <= 220 && config) rooms[key] = config
+      else if (value === null && key.length <= 220) rooms[key] = null
+    }
+    return { rooms, needsScrub, malformedWithRtmp: false }
+  } catch {
+    return { rooms: {}, needsScrub: false, malformedWithRtmp: hasRawRtmp }
+  }
+}
+
 export class CameraStore {
   private rooms: Record<string, CameraConfig | null>
   private readonly ephemeral = new Map<string, CameraConfig | null>()
+  private readonly listeners = new Set<() => void>()
 
-  constructor(private readonly storage: CameraStorage | null) {
-    this.rooms = {}
+  /** Strictly read-only lookup directly from storage without constructing a store or writing back. */
+  static peekFromStorage(
+    storage: Pick<Storage, 'getItem'> | null,
+    room: string | null,
+    aliases: string[],
+  ): CameraConfig | null {
+    if (!room || isEphemeralCameraKey(room) || isForbiddenPersistedCameraKey(room)) return null
     let raw: string | null | undefined
     try {
       raw = storage?.getItem(CAMERA_STORAGE_KEY)
     } catch {
       raw = null
     }
-    if (!raw) return
-    const hasRawRtmp = RTMP_KEY_PATTERN.test(raw)
+    if (!raw) return null
+    const { rooms } = parseStoredCameraRooms(raw)
+    if (Object.hasOwn(rooms, room)) return cloneCameraConfig(rooms[room])
+    for (const key of aliases) {
+      if (isForbiddenPersistedCameraKey(key)) continue
+      const candidate = rooms[key]
+      if (candidate) return cloneCameraConfig(candidate)
+    }
+    return null
+  }
+
+  constructor(private readonly storage: CameraStorage | null) {
+    let raw: string | null | undefined
     try {
-      const parsed = JSON.parse(raw) as Record<string, unknown>
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        if (hasRawRtmp) this.persist({})
-        return
-      }
-      let needsScrub = hasRawRtmp
-      for (const [key, value] of Object.entries(parsed)) {
-        if (isForbiddenPersistedCameraKey(key)) {
-          needsScrub = true
-          continue
-        }
-        const config = normalizeConfig(value)
-        if (key.length <= 220 && config) this.rooms[key] = config
-        else if (value === null && key.length <= 220) this.rooms[key] = null
-      }
-      if (needsScrub) this.persist()
+      raw = storage?.getItem(CAMERA_STORAGE_KEY)
     } catch {
-      this.rooms = {}
-      if (hasRawRtmp) this.persist({})
+      raw = null
+    }
+    const { rooms, needsScrub, malformedWithRtmp } = parseStoredCameraRooms(raw)
+    this.rooms = rooms
+    if (malformedWithRtmp) {
+      this.persist({})
+    } else if (needsScrub) {
+      this.persist()
     }
   }
 
@@ -166,9 +203,18 @@ export class CameraStore {
     }
   }
 
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private emitChange(): void {
+    for (const listener of this.listeners) listener()
+  }
+
   clearEphemeral(room: string | null | undefined): void {
-    if (isEphemeralCameraKey(room)) {
-      this.ephemeral.delete(room)
+    if (isEphemeralCameraKey(room) && this.ephemeral.delete(room)) {
+      this.emitChange()
     }
   }
 
@@ -177,6 +223,21 @@ export class CameraStore {
     if (isEphemeralCameraKey(room)) return cloneCameraConfig(this.ephemeral.get(room))
     if (isForbiddenPersistedCameraKey(room)) return null
     return cloneCameraConfig(this.rooms[room])
+  }
+
+  /** Read-only lookup matching `getCompatible` semantics without mutating `this.rooms` or persisting. */
+  peekCompatible(room: string | null, aliases: string[]): CameraConfig | null {
+    if (!room) return null
+    if (isEphemeralCameraKey(room)) {
+      return this.ephemeral.has(room) ? cloneCameraConfig(this.ephemeral.get(room)) : null
+    }
+    if (isForbiddenPersistedCameraKey(room)) return null
+    const current = this.get(room)
+    if (current || Object.hasOwn(this.rooms, room)) return current
+    return aliases
+      .filter(key => !isForbiddenPersistedCameraKey(key))
+      .map(key => this.get(key))
+      .find(Boolean) ?? null
   }
 
   /** Copy only a confirmed source's own legacy keys, preserving both records. */
@@ -202,6 +263,7 @@ export class CameraStore {
     if (!normalized) return
     if (isEphemeralCameraKey(room)) {
       this.setEphemeralEntry(room, normalized)
+      this.emitChange()
       return
     }
     if (isForbiddenPersistedCameraKey(room)) return
@@ -213,11 +275,13 @@ export class CameraStore {
       for (const key of keys.slice(0, keys.length - MAX_ROOMS)) delete this.rooms[key]
     }
     this.persist()
+    this.emitChange()
   }
 
   remove(room: string): boolean {
     if (isEphemeralCameraKey(room)) {
       this.setEphemeralEntry(room, null)
+      this.emitChange()
       return true
     }
     if (isForbiddenPersistedCameraKey(room)) return false
@@ -225,6 +289,7 @@ export class CameraStore {
     const next = { ...this.rooms, [room]: null }
     if (!this.persist(next)) return false
     this.rooms = next
+    this.emitChange()
     return true
   }
 

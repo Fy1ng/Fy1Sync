@@ -223,6 +223,12 @@ interface RoleRuntime {
   nativeSeekRevision: number
   /** Incremented on any HLS continuity counter change (both forward and reverse CC). */
   continuityRevision: number
+  /** Incremented synchronously whenever a role drops out of playable-ready state. */
+  readinessDropRevision: number
+  /** Cached playable-ready state for synchronous drop edge detection. */
+  wasPlayableReady: boolean
+  /** Cached presentable state for synchronous recovery edge detection. */
+  wasPresentable: boolean
   /** Incremented when hls.js reports an internal hole/stall seek (`bufferSeekOverHole`/`bufferNudgeOnStall`). */
   hlsSeekErrorRevision: number
   /** Latched on timeout, superseded unfinished seek, or starting while `element.seeking`; cleared on source reload/unload. */
@@ -249,6 +255,10 @@ interface RoleRuntime {
   /** Bumped on every load/unload so a slow attach cannot revive a stale source. */
   generation: number
   liveHint: boolean | undefined
+  /** Confirmed HLS audio-track presence/selection (`false` = video-only or unselected; `null` = unknown/non-HLS). */
+  hlsAudioTrack: boolean | null
+  /** Latched once `video.audioTracks` exposes >= 1 track for the current source, distinguishing real removal from empty DOM stubs. */
+  sawAudioTrackEntries: boolean
   detach: (() => void) | null
   pendingSeek: {
     generation: number
@@ -268,6 +278,8 @@ export class MediaEngine {
   private readonly listeners = new Set<(state: EngineState) => void>()
   private readonly liveSealListeners = new Set<(role: SourceRole, tail: number) => void>()
   private readonly recoveredListeners = new Set<(role: SourceRole) => void>()
+  private readonly readinessDropListeners = new Set<(role: SourceRole) => void>()
+  private readonly presentableListeners = new Set<(role: SourceRole) => void>()
   private readonly seekOutcomeByPromise = new WeakMap<Promise<boolean>, MediaSeekOutcome>()
   private readonly seekTimeoutMs: number
   private readonly seekTolerance: number
@@ -288,6 +300,9 @@ export class MediaEngine {
         seekRevision: 0,
         nativeSeekRevision: 0,
         continuityRevision: 0,
+        readinessDropRevision: 0,
+        wasPlayableReady: false,
+        wasPresentable: false,
         hlsSeekErrorRevision: 0,
         hadUnsettledSeek: false,
         seekOutcomeSeq: 0,
@@ -300,6 +315,8 @@ export class MediaEngine {
         attachmentAbort: null,
         generation: 0,
         liveHint: undefined,
+        hlsAudioTrack: null,
+        sawAudioTrackEntries: false,
         detach: null,
         pendingSeek: null,
       }
@@ -347,7 +364,7 @@ export class MediaEngine {
       // snapping back to 0 with a 🔇 icon while the level was in fact taken. Everything below
       // would only be a guess without media, so the empty state takes the audio fields alone.
       if (previous.volume === element.volume && previous.muted === element.muted) return
-      this.state[role] = { ...previous, volume: element.volume, muted: element.muted }
+      this.commitRoleState(role, { ...previous, volume: element.volume, muted: element.muted })
       this.notify()
       return
     }
@@ -358,7 +375,7 @@ export class MediaEngine {
       const tail = Math.max(runtime.playlistEnd ?? Number.NEGATIVE_INFINITY, timebase.seekableEnd, bufferedEnd)
       this.observeLiveTail(role, tail)
     }
-    this.state[role] = {
+    this.commitRoleState(role, {
       ...previous,
       timebase,
       currentTime: element.currentTime,
@@ -377,8 +394,47 @@ export class MediaEngine {
         previous.status === 'loading' && element.readyState >= element.HAVE_METADATA
           ? 'ready'
           : previous.status,
-    }
+    })
     this.notify()
+  }
+
+  private isPlayableReady(state: RoleState, element: HTMLVideoElement): boolean {
+    return state.status === 'ready'
+      && state.error === null
+      && !element.paused
+      && !element.seeking
+      && !element.ended
+      && element.readyState >= element.HAVE_FUTURE_DATA
+  }
+
+  private isPresentableState(state: RoleState, element: HTMLVideoElement): boolean {
+    return state.status === 'ready'
+      && state.error === null
+      && (state.firstFrame || element.readyState >= element.HAVE_CURRENT_DATA)
+  }
+
+  private syncPlayableReadiness(role: SourceRole): void {
+    const runtime = this.runtime.get(role)
+    if (!runtime || this.disposed) return
+    const currentState = this.state[role]
+    const nowReady = this.isPlayableReady(currentState, runtime.element)
+    const dropped = runtime.wasPlayableReady && !nowReady
+    runtime.wasPlayableReady = nowReady
+    const nowPresentable = this.isPresentableState(currentState, runtime.element)
+    const becamePresentable = !runtime.wasPresentable && nowPresentable
+    runtime.wasPresentable = nowPresentable
+    if (dropped) {
+      runtime.readinessDropRevision += 1
+      for (const listener of this.readinessDropListeners) listener(role)
+    }
+    if (becamePresentable) {
+      for (const listener of this.presentableListeners) listener(role)
+    }
+  }
+
+  private commitRoleState(role: SourceRole, next: RoleState): void {
+    this.state[role] = next
+    this.syncPlayableReadiness(role)
   }
 
   /**
@@ -415,6 +471,58 @@ export class MediaEngine {
   onRecovered(listener: (role: SourceRole) => void): () => void {
     this.recoveredListeners.add(listener)
     return () => this.recoveredListeners.delete(listener)
+  }
+
+  /**
+   * Fail-closed check for whether `role` currently has a selected, decodable audio track.
+   * Returns `false` for video-only inputs, unselected tracks, undecoded/unplayable audio,
+   * or environments where no runtime audio confirmation exists.
+   */
+  hasActiveAudioTrack(role: SourceRole): boolean {
+    const runtime = this.runtime.get(role)
+    if (!runtime) return false
+    const state = this.state[role]
+    if (state.status !== 'ready' || state.error !== null) return false
+    if (runtime.hlsAudioTrack === false) return false
+    const video = runtime.element as HTMLVideoElement & {
+      audioTracks?: ArrayLike<{ enabled?: boolean }>
+      webkitAudioDecodedByteCount?: number
+      mozHasAudio?: boolean
+    }
+    const tracks = video.audioTracks
+    const hasTrackEntries = tracks != null && tracks.length > 0
+    if (hasTrackEntries) {
+      runtime.sawAudioTrackEntries = true
+      let enabledCount = 0
+      for (let i = 0; i < tracks.length; i++) {
+        if (tracks[i]?.enabled !== false) enabledCount++
+      }
+      if (enabledCount === 0) return false
+    } else if (tracks != null && runtime.sawAudioTrackEntries) {
+      return false
+    }
+    if (typeof video.webkitAudioDecodedByteCount === 'number') {
+      return video.webkitAudioDecodedByteCount > 0
+    }
+    if (typeof video.mozHasAudio === 'boolean') {
+      return video.mozHasAudio
+    }
+    if (hasTrackEntries) {
+      return true
+    }
+    return false
+  }
+
+  /** Synchronously notified whenever a previously playable role drops out of ready playback. */
+  onReadinessDrop(listener: (role: SourceRole) => void): () => void {
+    this.readinessDropListeners.add(listener)
+    return () => this.readinessDropListeners.delete(listener)
+  }
+
+  /** Synchronously notified whenever a role transitions into a presentable (decoded/current-data) state. */
+  onPresentable(listener: (role: SourceRole) => void): () => void {
+    this.presentableListeners.add(listener)
+    return () => this.presentableListeners.delete(listener)
   }
 
   private observeLiveTail(role: SourceRole, candidate: number | null): void {
@@ -467,11 +575,11 @@ export class MediaEngine {
   /** Update descriptor metadata (e.g. refreshed quality options) without reloading media. */
   patchDescriptor(
     role: SourceRole,
-    patch: Partial<Pick<MediaDescriptor, 'sourceQualities' | 'sourceQuality' | 'videoCodec' | 'audioCodec' | 'bufferGeneration' | 'sourceNotes'>>,
+    patch: Partial<Pick<MediaDescriptor, 'sourceQualities' | 'sourceQuality' | 'videoCodec' | 'audioCodec' | 'bufferGeneration' | 'producerId' | 'sourceNotes'>>,
   ): void {
     const existing = this.state[role].descriptor
     if (!existing || this.disposed) return
-    this.state[role] = { ...this.state[role], descriptor: { ...existing, ...patch } }
+    this.commitRoleState(role, { ...this.state[role], descriptor: { ...existing, ...patch } })
     this.notify()
   }
 
@@ -485,6 +593,8 @@ export class MediaEngine {
     runtime.attachmentAbort = controller
     runtime.hadUnsettledSeek = false
     runtime.liveHint = undefined
+    runtime.hlsAudioTrack = null
+    runtime.sawAudioTrackEntries = false
     runtime.continuity = null
     runtime.playingFragment = null
     runtime.discontinuities = 0
@@ -498,7 +608,7 @@ export class MediaEngine {
     runtime.lastPlaybackRate = 1
     runtime.rateRecoveredAt = 0
 
-    this.state[role] = {
+    this.commitRoleState(role, {
       ...this.state[role],
       descriptor,
       status: 'loading',
@@ -512,7 +622,7 @@ export class MediaEngine {
       livePosition: null,
       segmentDuration: null,
       firstFrame: false,
-    }
+    })
     this.notify()
 
     /** A source swapped during `await attachMedia` must not be written back. */
@@ -553,7 +663,7 @@ export class MediaEngine {
             (previousDuration === null) !== (nextDuration === null)
             || (previousDuration !== null && nextDuration !== null && Math.abs(previousDuration - nextDuration) >= 0.05)
           )) {
-            this.state[role] = { ...this.state[role], segmentDuration: nextDuration }
+            this.commitRoleState(role, { ...this.state[role], segmentDuration: nextDuration })
             this.notify()
           }
         },
@@ -577,7 +687,7 @@ export class MediaEngine {
         },
         onQualityOptions: (options) => {
           if (!current()) return
-          this.state[role] = { ...this.state[role], quality: options }
+          this.commitRoleState(role, { ...this.state[role], quality: options })
           // Official YouTube/Twitch streams play their top rendition from the start. The list
           // is highest-first after 自动, so options[1] is it. Commentary keeps ABR: a
           // streamer's restream is what a slow connection should give up first.
@@ -592,17 +702,17 @@ export class MediaEngine {
           if (!current()) return
           if (runtime.switchingLevel) runtime.observationRevision++
           runtime.switchingLevel = false
-          this.state[role] = { ...this.state[role], level, autoLevel }
+          this.commitRoleState(role, { ...this.state[role], level, autoLevel })
           this.notify()
         },
         onError: (error) => {
           if (!current()) return
-          this.state[role] = {
+          this.commitRoleState(role, {
             ...this.state[role],
             error,
             // A non-fatal error is recoverable, so the source stays usable.
             status: error.fatal ? 'error' : this.state[role].status,
-          }
+          })
           this.notify()
         },
         onLiveHint: (isLive) => {
@@ -610,15 +720,30 @@ export class MediaEngine {
           runtime.liveHint = isLive
           this.readElement(role)
         },
+        onAudioTrackState: (hasAudio) => {
+          if (!current()) return
+          if (runtime.hlsAudioTrack !== hasAudio) {
+            runtime.hlsAudioTrack = hasAudio
+            this.notify()
+          }
+        },
+        onMediaReset: () => {
+          if (!current()) return
+          if (this.state[role].firstFrame) {
+            this.commitRoleState(role, { ...this.state[role], firstFrame: false })
+            this.watchFirstFrame(role, current)
+            this.notify()
+          }
+        },
         onRecovered: () => {
           if (!current()) return
           const previous = this.state[role]
           if (previous.status !== 'error' && !previous.error) return
-          this.state[role] = {
+          this.commitRoleState(role, {
             ...previous,
             error: null,
             status: previous.status === 'error' ? 'loading' : previous.status,
-          }
+          })
           this.readElement(role)
           for (const listener of this.recoveredListeners) listener(role)
         },
@@ -628,11 +753,11 @@ export class MediaEngine {
         return
       }
       runtime.attachment = attachment
-      this.state[role] = { ...this.state[role], attachMode: attachment.mode }
+      this.commitRoleState(role, { ...this.state[role], attachMode: attachment.mode })
       this.readElement(role)
     } catch (error) {
       if (!current()) return
-      this.state[role] = {
+      this.commitRoleState(role, {
         ...this.state[role],
         status: 'error',
         error: {
@@ -641,7 +766,7 @@ export class MediaEngine {
           detail: errorDetails(error),
           hint: '请检查地址是否可访问，然后重新载入片源',
         },
-      }
+      })
       this.notify()
     }
   }
@@ -652,7 +777,7 @@ export class MediaEngine {
     if (!element) return
     const mark = (): void => {
       if (!current() || this.state[role].firstFrame) return
-      this.state[role] = { ...this.state[role], firstFrame: true }
+      this.commitRoleState(role, { ...this.state[role], firstFrame: true })
       this.notify()
     }
     if (typeof element.requestVideoFrameCallback === 'function') {
@@ -698,12 +823,14 @@ export class MediaEngine {
     runtime.continuity = null
     runtime.discontinuities = 0
     runtime.liveHint = undefined
+    runtime.hlsAudioTrack = null
+    runtime.sawAudioTrackEntries = false
     runtime.lastLiveTail = null
-    this.state[role] = {
+    this.commitRoleState(role, {
       ...initialRoleState(role),
       volume: this.state[role].volume,
       muted: this.state[role].muted,
-    }
+    })
     this.notify()
   }
 
@@ -731,6 +858,7 @@ export class MediaEngine {
       continuityRevision,
       seekRevision,
       nativeSeekRevision,
+      readinessDropRevision,
     } = this.runtime.get(role)!
     return {
       generation,
@@ -739,6 +867,7 @@ export class MediaEngine {
       continuityRevision,
       seekRevision,
       nativeSeekRevision,
+      readinessDropRevision,
     }
   }
 
@@ -751,8 +880,10 @@ export class MediaEngine {
     observationRevision: number
     seekRevision: number
     nativeSeekRevision: number
+    readinessDropRevision: number
     playbackRate: number
   } {
+    this.syncPlayableReadiness(role)
     const runtime = this.runtime.get(role)!
     const video = runtime.element
     const ranges = video.buffered
@@ -776,6 +907,7 @@ export class MediaEngine {
       observationRevision: runtime.observationRevision,
       seekRevision: runtime.seekRevision,
       nativeSeekRevision: runtime.nativeSeekRevision,
+      readinessDropRevision: runtime.readinessDropRevision,
       playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
       busy: runtime.pendingSeek !== null || runtime.switchingLevel,
     }
@@ -970,7 +1102,7 @@ export class MediaEngine {
       const role = targets[index]
       if (result.status !== 'rejected' || !role) return
       // Autoplay is the usual cause, and it is the user's to fix, not a load failure.
-      this.state[role] = {
+      this.commitRoleState(role, {
         ...this.state[role],
         error: {
           fatal: false,
@@ -978,7 +1110,7 @@ export class MediaEngine {
           detail: errorDetails(result.reason),
           hint: '请点击「播放」重试',
         },
-      }
+      })
       this.notify()
     })
   }
@@ -1013,7 +1145,7 @@ export class MediaEngine {
       runtime.observationRevision++
     }
     runtime.attachment?.setLevel(level)
-    this.state[role] = { ...this.state[role], level }
+    this.commitRoleState(role, { ...this.state[role], level })
     this.notify()
   }
 
@@ -1101,5 +1233,7 @@ export class MediaEngine {
     this.listeners.clear()
     this.liveSealListeners.clear()
     this.recoveredListeners.clear()
+    this.readinessDropListeners.clear()
+    this.presentableListeners.clear()
   }
 }

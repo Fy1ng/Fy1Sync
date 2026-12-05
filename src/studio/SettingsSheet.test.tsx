@@ -1267,4 +1267,27 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(await screen.findByText('（独立窗口登录）')).toBeInTheDocument()
     expect(screen.queryByText(/当前登录态来自浏览器导入/)).toBeNull()
   })
+
+  it('exposes auto-switch commentary and return-to-official toggles under 对齐 settings', async () => {
+    const { session } = mount()
+    generalPage('对齐')
+    const master = screen.getByRole('switch', { name: /画面不一致时自动切解说/ })
+    const back = screen.getByRole('switch', { name: /画面恢复后自动切回主画面/ })
+    expect(master).not.toBeChecked()
+    expect(back).toBeDisabled()
+    expect(back).toBeChecked()
+
+    await act(async () => { fireEvent.click(master) })
+    expect(session.settings.autoSwitchCommentary).toBe(true)
+    expect(master).toBeChecked()
+    expect(back).toBeEnabled()
+
+    await act(async () => { fireEvent.click(back) })
+    expect(session.settings.autoSwitchBackToOfficial).toBe(false)
+    expect(back).not.toBeChecked()
+
+    await act(async () => { fireEvent.click(master) })
+    expect(session.settings.autoSwitchCommentary).toBe(false)
+    expect(back).toBeDisabled()
+  })
 })

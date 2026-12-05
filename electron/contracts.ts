@@ -64,7 +64,7 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   setDecoderPreferences: { args: DecoderPreferenceUpdate; result: DecoderPreferenceState }
   resolve: { args: { input: string; platform?: string; role?: SourceRole; quality?: string; preferAdaptive?: boolean; direct?: DirectStreamOptions; excludeVideoCodecs?: YouTubeLowBitrateCodec[] }; result: ResolveResult }
   switchQuality: { args: { role: SourceRole; quality: string }; result: ResolveResult }
-  stopBuffer: { args: { role: SourceRole }; result: { ok: true } }
+  stopBuffer: { args: { role: SourceRole; expectedProducerId?: number; expectedBufferGeneration?: number; expectedUrl?: string }; result: { ok: true } }
   reconnectDanmaku: { args: { room: string }; result: { room: string } }
   login: { args: { platform: LoginPlatform }; result: LoginResult }
   loginStatus: { args: undefined; result: LoginStatus }

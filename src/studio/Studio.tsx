@@ -272,6 +272,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   })
   const quickSwitchInput: ReconcileQuickSwitchInput = {
     mainRole,
+    activeQuickSwitchToken: session.quickSwitchToken,
     officialStatus: officialMedia.status,
     commentaryStatus: snapshot.media.commentary.status,
     officialLoadingBusy: officialLoad.busy,
@@ -319,6 +320,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     })
     return {
       mainRole: liveSnap.mainRole,
+      activeQuickSwitchToken: session.quickSwitchToken,
       officialStatus: liveOfficial.status,
       commentaryStatus: liveMedia.commentary.status,
       officialLoadingBusy: liveLoad.busy,
@@ -351,18 +353,24 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     const liveInput = readLiveQuickSwitchInput()
     const reconciled = reconcileQuickSwitch(currentState, liveInput, nowMs)
     if (reconciled !== currentState) {
+      if (reconciled.phase === 'idle' && currentState.token !== null) {
+        session.releaseCameraQuickSwitch(currentState.token)
+      }
       updateQuickSwitchSync(reconciled)
       return
     }
     if (shouldAutoReturnNow(reconciled, liveInput, nowMs)) {
+      const token = reconciled.token
       updateQuickSwitchSync(INITIAL_QUICK_SWITCH_STATE)
-      session.setMainRole('official')
-      session.notice('info', '官方画面已恢复，已自动切回')
+      if (session.returnCameraQuickSwitch(token)) {
+        session.notice('info', '官方画面已恢复，已自动切回')
+      }
     }
   }, [
     quickSwitch,
     quickSwitchTick,
     mainRole,
+    snapshot.mainRoleOwner,
     officialMedia.status,
     officialMedia.paused,
     officialMedia.seeking,
@@ -381,6 +389,11 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     session,
     updateQuickSwitchSync,
   ])
+
+  useEffect(() => () => {
+    const token = quickSwitchRef.current.token
+    if (token !== null) session.releaseCameraQuickSwitch(token)
+  }, [session])
 
   useEffect(() => {
     const delay = nextQuickSwitchTickMs(quickSwitch, snapshot.playing, performance.now())
@@ -401,6 +414,8 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
       return
     }
     if (keyCode) suppressedRepeatCodesRef.current.add(keyCode)
+    const token = session.enterCameraQuickSwitch()
+    if (token === null) return
     const nextState = enterQuickSwitch({
       officialDegraded: liveInput.officialHealth.degraded,
       sourceRevisions: liveInput.sourceRevisions,
@@ -408,14 +423,16 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
       autoSyncEnabled: liveInput.autoSyncEnabled,
       requestedOffsetSeconds: liveInput.requestedOffsetSeconds,
       playing: liveInput.playing,
-    }, performance.now())
-    session.setMainRole('commentary')
+    }, performance.now(), token)
     updateQuickSwitchSync(nextState)
   }, [readLiveQuickSwitchInput, session, updateQuickSwitchSync])
 
-  const handleQuickSwitchReturn = useCallback(() => {
-    updateQuickSwitchSync(INITIAL_QUICK_SWITCH_STATE)
-    session.setMainRole('official')
+  const handleQuickSwitchReturn = useCallback((token: number | null) => {
+    if (token === null) return
+    if (quickSwitchRef.current.token === token) {
+      updateQuickSwitchSync(INITIAL_QUICK_SWITCH_STATE)
+    }
+    session.returnCameraQuickSwitch(token)
   }, [session, updateQuickSwitchSync])
 
   const handleQuickSwitchDismiss = useCallback(() => {
@@ -536,21 +553,6 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     if (splitWindow) void apiClient.feature('openStartMenu', undefined)
     else setIntake(true)
   }, [splitWindow])
-
-  // One side alone belongs on the big screen, not in the corner over an empty picture. The
-  // swap made for that is undone once the empty side arrives; a swap the viewer made is kept.
-  const autoSwapped = useRef(false)
-  const mainStatus = snapshot.media[mainRole].status
-  const otherStatus = snapshot.media[otherRole].status
-  useEffect(() => {
-    if (mainStatus === 'empty' && otherStatus !== 'empty') {
-      autoSwapped.current = !autoSwapped.current
-      session.swapRoles()
-    } else if (autoSwapped.current && otherStatus !== 'empty' && mainStatus !== 'empty') {
-      autoSwapped.current = false
-      session.swapRoles()
-    }
-  }, [mainRole, mainStatus, otherStatus, session])
 
   const revealChrome = chrome.handlers.onKeyDown
   useEffect(() => {
@@ -787,7 +789,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
                   <div className="quick-switch-banner prompt" role="status" aria-live="polite" aria-label="官方画面恢复提示">
                     <span className="quick-switch-dot" aria-hidden="true" />
                     <span className="prompt-text">{quickSwitchPrompt.text}</span>
-                    <button type="button" className="btn-solid small" onClick={handleQuickSwitchReturn}>
+                    <button type="button" className="btn-solid small" onClick={() => handleQuickSwitchReturn(quickSwitch.token)}>
                       {quickSwitchPrompt.primaryLabel}
                     </button>
                     <button type="button" className="btn-quiet small" onClick={handleQuickSwitchDismiss}>

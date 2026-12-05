@@ -45,37 +45,47 @@ export function Volumes(): React.ReactNode {
 
 function Volume({ role }: { role: SourceRole }): React.ReactNode {
   const session = useSession()
-  const { media, settings, transientMuted } = useSessionSnapshot()
+  const { media, settings, transientMuted, autoSwitchMutedOfficial } = useSessionSnapshot()
   const state = media[role]
   const persistedMuted = settings.muted[role] || settings.volume[role] <= 0
-  const level = persistedMuted ? 0 : settings.volume[role]
-  const percent = Math.round(level * 100)
+  const hasTransientOverride = transientMuted?.[role] !== undefined
   const castMuted = transientMuted?.[role] === true
+  const autoSwitchMuted = role === 'official' && !hasTransientOverride && autoSwitchMutedOfficial === true
+  const visuallyMuted = hasTransientOverride ? persistedMuted : (persistedMuted || autoSwitchMuted)
+  const level = visuallyMuted ? 0 : settings.volume[role]
+  const percent = Math.round(level * 100)
   const label = ROLE_LABEL[role]
-  const actionLabel = persistedMuted ? `取消${label}静音` : `${label}静音`
+  const actionLabel = visuallyMuted ? `取消${label}静音` : `${label}静音`
   const muteAction = role === 'official' ? 'toggleOfficialMute' : 'toggleCommentaryMute'
   const baseTitle = shortcutTitle(actionLabel, settings.shortcuts[muteAction], settings.shortcutsEnabled)
-  const buttonTitle = castMuted ? `${baseTitle}（投屏时已静音本机）` : baseTitle
+  const buttonTitle = castMuted
+    ? `${baseTitle}（投屏时已静音本机）`
+    : autoSwitchMuted
+      ? `${baseTitle}（自动切至解说期间暂静音）`
+      : baseTitle
   const sliderTitle = castMuted
     ? (persistedMuted
       ? `${label}已静音（关闭投屏静音或停止投屏后仍保持静音）`
       : `${label}音量 ${percent}%（已记录音量，关闭投屏静音或停止投屏后生效）`)
-    : undefined
+    : autoSwitchMuted
+      ? `${label}自动切至解说期间已暂静音（切回主画面后自动恢复）`
+      : undefined
   return (
     <div
       className="volume"
       data-role={role}
       data-empty={state.status === 'empty' || undefined}
       data-transient-muted={castMuted || undefined}
+      data-auto-switch-muted={autoSwitchMuted || undefined}
     >
-      <button type="button" className="volume-mute" onClick={() => session.toggleMute(role)} aria-pressed={persistedMuted}
+      <button type="button" className="volume-mute" onClick={() => session.toggleMute(role)} aria-pressed={visuallyMuted}
         aria-label={actionLabel} title={buttonTitle}>
-        <Icon name={persistedMuted ? 'mute' : 'volume'} />
+        <Icon name={visuallyMuted ? 'mute' : 'volume'} />
         <span className="volume-name">{label}</span>
         {castMuted && <span className="volume-cast-note" aria-label="投屏已静音本机">投屏静音</span>}
       </button>
       <input type="range" min={0} max={100} step={1} value={percent} aria-label={`${label}音量`}
-        aria-valuetext={castMuted ? `${percent}%（投屏时已静音本机）` : `${percent}%`}
+        aria-valuetext={castMuted ? `${percent}%（投屏时已静音本机）` : autoSwitchMuted ? `${percent}%（自动切至解说期间暂静音）` : `${percent}%`}
         title={sliderTitle}
         style={{ '--fill': `${percent}%` } as React.CSSProperties}
         onChange={(event) => session.setVolume(role, Number(event.target.value) / 100)} />

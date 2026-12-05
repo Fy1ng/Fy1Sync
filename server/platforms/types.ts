@@ -70,6 +70,8 @@ export type ResolvedStream = {
   audioCodec?: 'eac3'
   /** Monotonic local buffer generation assigned by Acquisition; unchanged on buffer-preserving no-ops. */
   bufferGeneration?: number
+  /** Immutable Acquisition producer identity; constant across internal reconnects and URL/codec rotations. */
+  producerId?: number
   /** Main-process-only input headers. Strip these before crossing IPC. */
   headers?: Record<string, string>
   /** Main-process-only companion HLS audio playlist URL. Strip before crossing IPC. */

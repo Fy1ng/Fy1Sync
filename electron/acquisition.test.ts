@@ -4793,4 +4793,43 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       await rm(root, { recursive: true, force: true })
     }
   })
+
+  it('R4-Medium #4 + R5-Medium #3: producer-scoped stopBuffer stops only the matching producerId (invariant across reconnects) and leaves newer/other producers untouched', async () => {
+    const h = harness()
+    const service = createDesktopService({ dataDir: '.', proxy: h.proxy, registerMedia: () => '', acquisition: h.acquisition })
+    try {
+      const resolved = await h.acquisition.resolve('https://8.8.8.8/live.flv', 'direct', 'commentary')
+      expect(resolved.ok).toBe(true)
+      const stream = resolved.ok ? resolved.stream : null
+      expect(stream).not.toBeNull()
+      const activeProducerId = stream!.producerId!
+      const activeGen = stream!.bufferGeneration!
+      const activeUrl = stream!.url
+      expect(activeProducerId).toBeGreaterThan(0)
+      h.buffer.stop.mockClear()
+
+      // Invalid producer/generation/url arguments rejected at desktop service boundary.
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedProducerId: -1 })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedBufferGeneration: -1 })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedUrl: '' })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+
+      // Mismatched producerId, generation, or URL MUST NOT stop the active healthy buffer!
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedProducerId: activeProducerId + 1 })).toMatchObject({ ok: true })
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedBufferGeneration: activeGen + 1, expectedUrl: activeUrl })).toMatchObject({ ok: true })
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedBufferGeneration: activeGen, expectedUrl: 'app://app/buffer/other/index.m3u8' })).toMatchObject({ ok: true })
+      expect(h.buffer.stop).not.toHaveBeenCalled()
+      expect(h.acquisition.describe('commentary')?.url).toBe(activeUrl)
+
+      // Exact matching producerId cleanly stops the candidate buffer even without URL/bufferGeneration!
+      expect(await service.invoke('stopBuffer', { role: 'commentary', expectedProducerId: activeProducerId })).toMatchObject({ ok: true })
+      expect(h.buffer.stop).toHaveBeenCalledWith('commentary')
+      expect(h.acquisition.describe('commentary')).toBeNull()
+
+      // Plain `{ role }` call without optional fields remains backwards-compatible!
+      expect(await service.invoke('stopBuffer', { role: 'commentary' })).toMatchObject({ ok: true })
+    } finally {
+      service.dispose()
+      h.acquisition.dispose()
+    }
+  })
 })

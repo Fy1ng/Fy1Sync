@@ -244,7 +244,7 @@ export class Acquisition implements AcquisitionService {
       const bufferGeneration = ++this.bufferGenerationSequence
       const stream: ResolvedStream = {
         platform: 'direct', channel: 'fixture', kind: input.endsWith('.m3u8') ? 'hls' : 'progressive',
-        url: input, label: direct?.label ?? '本地测试源', requiresProxy: false, bufferGeneration,
+        url: input, label: direct?.label ?? '本地测试源', requiresProxy: false, bufferGeneration, producerId: generation,
       }
       this.activeSlots.set(role, {
         generation,
@@ -1157,6 +1157,7 @@ export class Acquisition implements AcquisitionService {
             publishedUrl,
             active.bufferGeneration,
             nextNotes,
+            active.generation,
           )
           const changed = rotated
             || codecChanged
@@ -1510,7 +1511,7 @@ export class Acquisition implements AcquisitionService {
         selection.quality = selection.stream.quality ?? attemptQuality
         selection.stream = { ...selection.stream, notes }
         const bufferGeneration = ++this.bufferGenerationSequence
-        const publicSelection = toPublicStream(selection.stream, localUrl, bufferGeneration, notes)
+        const publicSelection = toPublicStream(selection.stream, localUrl, bufferGeneration, notes, generation)
         this.activeSlots.set(role, {
           generation,
           bufferGeneration,
@@ -2059,8 +2060,28 @@ export class Acquisition implements AcquisitionService {
     return stripInternalFailure(result)
   }
 
-  async stop(role: StreamId): Promise<void> {
+  async stop(
+    role: StreamId,
+    expected?: { expectedProducerId?: number; expectedBufferGeneration?: number; expectedUrl?: string },
+  ): Promise<void> {
     if (!isStreamId(role)) return
+    if (expected) {
+      // Producer-scoped stop: only tear down if the role still owns the exact rejected producer
+      // (invariant across internal reconnects) and no newer pending attempt has already started.
+      if (this.pendingAttempts.has(role) || this.uncommittedDirectOwners.has(role)) return
+      const active = this.activeSlots.get(role)
+      if (!active) return
+      if (expected.expectedProducerId !== undefined) {
+        if (active.generation !== expected.expectedProducerId) return
+      } else {
+        if (expected.expectedBufferGeneration !== undefined && active.bufferGeneration !== expected.expectedBufferGeneration) {
+          return
+        }
+        if (expected.expectedUrl !== undefined && active.publicStream.url !== expected.expectedUrl) {
+          return
+        }
+      }
+    }
     const stoppedGeneration = ++this.generationSequence
     this.latestGenerations.set(role, stoppedGeneration)
     // Detach all current owners synchronously BEFORE any await so a newer resolve() starting
@@ -2807,11 +2828,18 @@ function bufferStreamMetadata(stream: ResolvedStream): BufferStreamMetadata {
     ...(stream.audioCodec ? { audioCodec: stream.audioCodec } : {}),
     ...(stream.qualities ? { qualities: structuredClone(stream.qualities) } : {}),
     ...(stream.bufferGeneration !== undefined ? { bufferGeneration: stream.bufferGeneration } : {}),
+    ...(stream.producerId !== undefined ? { producerId: stream.producerId } : {}),
     ...(stream.notes !== undefined ? { notes: sanitizeStreamNotes(stream.notes) } : {}),
   }
 }
 
-function toPublicStream(stream: ResolvedStream, url: string, bufferGeneration: number, notes: string[]): ResolvedStream {
+function toPublicStream(
+  stream: ResolvedStream,
+  url: string,
+  bufferGeneration: number,
+  notes: string[],
+  producerId: number,
+): ResolvedStream {
   const {
     headers: _headers,
     audioUrl: _audioUrl,
@@ -2828,6 +2856,7 @@ function toPublicStream(stream: ResolvedStream, url: string, bufferGeneration: n
     kind: 'hls',
     requiresProxy: false,
     bufferGeneration,
+    producerId,
     notes,
   }
 }

@@ -543,6 +543,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         videoCodec: stream.videoCodec,
         audioCodec: stream.audioCodec,
         bufferGeneration: stream.bufferGeneration,
+        producerId: stream.producerId,
         sourceRoom: stream.sourceRoom ?? stream.danmakuRoom,
         sourceChannel: stream.channel,
         danmakuRoom: stream.danmakuRoom,

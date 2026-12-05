@@ -43,6 +43,10 @@ export interface AttachHandlers {
   onLevelSwitch?: (level: number, autoLevel: number) => void
   onError?: (error: MediaError) => void
   onLiveHint?: (isLive: boolean) => void
+  /** Fired when HLS buffer creation / codecs / audio-track selection confirms whether an audio track is active. */
+  onAudioTrackState?: (hasAudio: boolean) => void
+  /** Fired right before an in-place MediaSource detach/reattach resets decoded video frames. */
+  onMediaReset?: () => void
   /** Fired only after this attachment resumes usable media after a recovery. */
   onRecovered?: () => void
 }
@@ -396,6 +400,199 @@ export async function attachMedia(
     if (!owner.current()) return
     handlers.onQualityOptions?.(describeLevels(hls.levels as unknown as RawLevel[]))
   })
+  let hasAudioBuffer: boolean | null = null
+  let mainStreamHasAudio: boolean | null = null
+  let externalAudioCodecSeen = false
+  let sawAudioTracksList = false
+  let selectedTrackMode: 'none' | 'main' | 'external' | null = null
+  let lastSelectedTrackKey: string | null = null
+  let switchedFromExternalToMain = false
+  const isMainStreamTrack = (track: unknown): boolean => {
+    if (!track || typeof track !== 'object') return false
+    const url = (track as { url?: unknown }).url
+    return typeof url === 'string' && url.trim() === ''
+  }
+  const trackIdentityKey = (fallbackId: number, track: unknown): string => {
+    const obj = track && typeof track === 'object' ? track as { id?: unknown; groupId?: unknown; url?: unknown } : null
+    const id = obj?.id !== undefined ? String(obj.id) : String(fallbackId)
+    const groupId = typeof obj?.groupId === 'string' ? obj.groupId : ''
+    const url = typeof obj?.url === 'string' ? obj.url.trim() : ''
+    return `${groupId}:${id}:${url}`
+  }
+  const invalidateDecodedAudioState = () => {
+    const hadEvidence = hasAudioBuffer !== null || mainStreamHasAudio !== null || externalAudioCodecSeen
+    hasAudioBuffer = null
+    mainStreamHasAudio = null
+    externalAudioCodecSeen = false
+    if (hadEvidence) {
+      if (selectedTrackMode === 'main') switchedFromExternalToMain = true
+      handlers.onAudioTrackState?.(false)
+    }
+  }
+  const emitAudioTrackState = () => {
+    if (!owner.current()) return
+    if (selectedTrackMode === 'none') {
+      const tracks = (hls as { audioTracks?: unknown[] }).audioTracks
+      const hasTracksNow = Array.isArray(tracks) && tracks.length > 0
+      if (hasTracksNow || mainStreamHasAudio !== true) {
+        handlers.onAudioTrackState?.(false)
+        return
+      }
+    }
+    if (selectedTrackMode === 'main') {
+      // Main-stream track (`url: ''`): audio depends strictly on the main init segment, NEVER stale external buffers.
+      if (mainStreamHasAudio !== null) {
+        handlers.onAudioTrackState?.(mainStreamHasAudio)
+      } else if (switchedFromExternalToMain) {
+        handlers.onAudioTrackState?.(false)
+      } else if (hasAudioBuffer !== null) {
+        handlers.onAudioTrackState?.(hasAudioBuffer)
+      }
+      return
+    }
+    if (selectedTrackMode === 'external') {
+      // External audio track: require fresh external audio codec confirmation (or audio buffer on initial start).
+      handlers.onAudioTrackState?.(externalAudioCodecSeen)
+      return
+    }
+    if (mainStreamHasAudio !== null) {
+      handlers.onAudioTrackState?.(mainStreamHasAudio)
+      return
+    }
+    if (hasAudioBuffer !== null) {
+      handlers.onAudioTrackState?.(hasAudioBuffer)
+    }
+  }
+  if (Hls.Events.BUFFER_RESET) {
+    hls.on(Hls.Events.BUFFER_RESET, () => {
+      if (!owner.current()) return
+      invalidateDecodedAudioState()
+    })
+  }
+  if (Hls.Events.BUFFER_CREATED) {
+    hls.on(Hls.Events.BUFFER_CREATED, (_event, data) => {
+      if (!owner.current()) return
+      hasAudioBuffer = Boolean(data.tracks?.audio || data.tracks?.audiovideo)
+      emitAudioTrackState()
+    })
+  }
+  if (Hls.Events.BUFFER_CODECS) {
+    hls.on(Hls.Events.BUFFER_CODECS, (_event, data) => {
+      if (!owner.current()) return
+      // Top-level fields describe the NEW init segment; `data.tracks` can retain historical audio buffers from earlier segments.
+      const hasTopVideo = Boolean(data.video)
+      const hasTopAudio = Boolean(data.audio)
+      const hasTopAudioVideo = Boolean(data.audiovideo)
+      if (hasTopAudioVideo || (hasTopVideo && hasTopAudio)) {
+        mainStreamHasAudio = true
+        switchedFromExternalToMain = false
+        hasAudioBuffer = true
+      } else if (hasTopVideo) {
+        mainStreamHasAudio = false
+      } else if (hasTopAudio) {
+        externalAudioCodecSeen = true
+        if (selectedTrackMode !== 'main') hasAudioBuffer = true
+      } else if (data.tracks) {
+        hasAudioBuffer = Boolean(data.tracks.audio || data.tracks.audiovideo)
+      }
+      emitAudioTrackState()
+    })
+  }
+  const syncAudioTrackSelection = (data?: { audioTracks?: unknown[]; id?: number; groupId?: string; url?: string }) => {
+    if (!owner.current()) return
+    const tracks = Array.isArray(data?.audioTracks)
+      ? data.audioTracks
+      : (hls as { audioTracks?: unknown[] }).audioTracks
+    const hlsSelected = (hls as { audioTrack?: number }).audioTrack
+    const selected = typeof data?.id === 'number' ? data.id : hlsSelected
+    const prevMode = selectedTrackMode
+    const prevKey = lastSelectedTrackKey
+    if (data && data.url !== undefined) {
+      // Explicit AUDIO_TRACK_SWITCHING/SWITCHED payload carries the authoritative target track directly.
+      sawAudioTracksList = true
+      const nextKey = trackIdentityKey(selected ?? 0, data)
+      const trackChanged = prevKey !== null && prevKey !== nextKey
+      lastSelectedTrackKey = nextKey
+      if (isMainStreamTrack(data)) {
+        selectedTrackMode = 'main'
+        externalAudioCodecSeen = false
+        if (prevMode === 'external' || trackChanged) {
+          switchedFromExternalToMain = true
+          mainStreamHasAudio = null
+          hasAudioBuffer = null
+        } else if (prevMode === 'none') {
+          // Entering `'none'` already wiped prior codec evidence; preserve any fresh main
+          // `BUFFER_CODECS` emitted during startup between `AUDIO_TRACKS_UPDATED` and selection.
+          switchedFromExternalToMain = mainStreamHasAudio === null
+        }
+      } else {
+        selectedTrackMode = 'external'
+        switchedFromExternalToMain = false
+        if (prevMode === 'main' || trackChanged) {
+          mainStreamHasAudio = null
+          externalAudioCodecSeen = false
+          hasAudioBuffer = null
+        }
+      }
+    } else if (Array.isArray(tracks) && tracks.length > 0) {
+      sawAudioTracksList = true
+      const validIndex = typeof selected === 'number' && selected >= 0 && selected < tracks.length
+      if (!validIndex) {
+        selectedTrackMode = 'none'
+        lastSelectedTrackKey = null
+        mainStreamHasAudio = null
+        externalAudioCodecSeen = false
+        hasAudioBuffer = null
+        switchedFromExternalToMain = false
+      } else {
+        const activeTrack = tracks[selected]
+        const nextKey = trackIdentityKey(selected, activeTrack)
+        const trackChanged = prevKey !== null && prevKey !== nextKey
+        lastSelectedTrackKey = nextKey
+        if (isMainStreamTrack(activeTrack)) {
+          selectedTrackMode = 'main'
+          externalAudioCodecSeen = false
+          if (prevMode === 'external' || trackChanged) {
+            switchedFromExternalToMain = true
+            // Invalidate any stale main/external audio evidence until the new track's init segment confirms audio.
+            mainStreamHasAudio = null
+            hasAudioBuffer = null
+          } else if (prevMode === 'none') {
+            switchedFromExternalToMain = mainStreamHasAudio === null
+          }
+        } else {
+          selectedTrackMode = 'external'
+          switchedFromExternalToMain = false
+          if (prevMode === 'main' || trackChanged) {
+            mainStreamHasAudio = null
+            externalAudioCodecSeen = false
+            hasAudioBuffer = null
+          }
+        }
+      }
+    } else {
+      externalAudioCodecSeen = false
+      lastSelectedTrackKey = null
+      switchedFromExternalToMain = false
+      if (sawAudioTracksList) {
+        mainStreamHasAudio = null
+        hasAudioBuffer = null
+        selectedTrackMode = 'none'
+      } else {
+        selectedTrackMode = null
+      }
+    }
+    emitAudioTrackState()
+  }
+  if (Hls.Events.AUDIO_TRACKS_UPDATED) {
+    hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_event, data) => syncAudioTrackSelection(data as { audioTracks?: unknown[] }))
+  }
+  if (Hls.Events.AUDIO_TRACK_SWITCHING) {
+    hls.on(Hls.Events.AUDIO_TRACK_SWITCHING, (_event, data) => syncAudioTrackSelection(data as { id?: number; url?: string }))
+  }
+  if (Hls.Events.AUDIO_TRACK_SWITCHED) {
+    hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_event, data) => syncAudioTrackSelection(data as { id?: number; url?: string }))
+  }
   hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
     if (!owner.current()) return
     handlers.onLiveHint?.(Boolean(data.details.live))
@@ -518,8 +715,15 @@ export async function attachMedia(
     // Documented recovery ladder: network errors retry the load, media errors
     // recover the buffer, anything else is unrecoverable.
     try {
-      if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad()
-      else hls.recoverMediaError()
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        hls.startLoad()
+      } else {
+        // recoverMediaError() detaches & re-attaches MediaSource; invalidate stale pre-reset
+        // audio confirmation and first-frame presentation before re-attaching.
+        invalidateDecodedAudioState()
+        handlers.onMediaReset?.()
+        hls.recoverMediaError()
+      }
     } catch {
       recovering = false
       recoveryTimedOut = false

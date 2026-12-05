@@ -1,9 +1,23 @@
 import { FrameGrabber, FULL_FRAME_ROI, startFrameLoop } from '../recognition/frameGrabber'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
+import type { RoiRect } from '../core/profileSchema'
 import type { FrameHashConfig, HashRequest, HashResponse } from './frameHashProtocol'
-import type { HashFrame, HashMatch } from './frameHashCore.mjs'
+import type { HashFrame, HashMatch, SceneRelation, SceneVerifiedMapping } from './frameHashCore.mjs'
 import type { OffsetEstimate } from '../core/offsetEstimator'
 import { isContinuousPlaybackPosition } from './peerSyncModel'
+import { projectCropToRegion } from './autoSwitchCommentary'
+
+export interface SceneCheckOptions {
+  minCapturedAt?: number
+  requireVerifiedMapping?: boolean
+  /** When true, caller must invoke `result.commitVerifiedMapping?.()` after its own acceptance guards pass. */
+  deferMappingCommit?: boolean
+}
+
+export type SceneCheckResult = SceneRelation & {
+  evidenceAt?: number
+  commitVerifiedMapping?: () => void
+}
 
 export type FrameMatchFailureReason =
   | 'offset-out-of-range'
@@ -37,6 +51,7 @@ interface CaptureRevision {
   continuity: string
   seekRevision: number
   nativeSeekRevision?: number
+  readinessDropRevision?: number
 }
 interface CaptureObservation extends Anchor {
   historyEpoch: string
@@ -44,6 +59,45 @@ interface CaptureObservation extends Anchor {
   continuity: string
   seekRevision: number
   nativeSeekRevision: number
+  readinessDropRevision: number
+}
+interface InFlightFrame {
+  id: number
+  seq: number
+  epoch: string
+  capturedAt: number
+  historyVersion: number
+  shortWindowVersion: number
+  seekRevision: number
+  nativeSeekRevision: number
+  readinessDropRevision: number
+}
+interface AckedFrameRecord {
+  workerGeneration: number
+  seq: number
+  capturedAt: number
+  historyVersion: number
+  shortWindowVersion: number
+  seekRevision: number
+  nativeSeekRevision: number
+  readinessDropRevision: number
+}
+interface AcceptedSceneRecord {
+  workerGeneration: number
+  officialShortWindowVersion: number
+  commentaryShortWindowVersion: number
+  officialSeq: number
+  commentarySeq: number
+}
+interface VerifiedMappingRecord {
+  mapping: SceneVerifiedMapping
+  workerGeneration: number
+  officialHistoryVersion: number
+  commentaryHistoryVersion: number
+  officialHistoryEpoch: string
+  commentaryHistoryEpoch: string
+  sceneConfigKey: string
+  workerHistoryGen?: Record<SourceRole, number>
 }
 interface PendingExternalJump {
   historyEpoch: string
@@ -65,6 +119,8 @@ interface SamplerOptions {
   /** Roles that should be sampled; defaults to both roles for dual-stream local matching. */
   activeRoles?(): readonly SourceRole[]
   paused?(role: SourceRole, measuring: boolean): boolean
+  /** Shared monotonic millisecond clock (defaults to `performance.now()`). */
+  monotonicNow?(): number
   onStatus(status: string): void
 }
 const REASONS: Record<string, string> = {
@@ -92,6 +148,8 @@ const MAX_WORKER_RESTARTS = 5
 const WORKER_STABILITY_MS = 30_000
 const SOFT_ERROR_COOLDOWN_MS = 500
 const BOUNDARY_CORRELATION_WINDOW_MS = 5_000
+const MAX_LIVE_SCENE_EVIDENCE_AGE_MS = 1_500
+const SCENE_CHECK_TIMEOUT_MS = 1_500
 
 /**
  * Shared single-grabber frame hub feeding both local dual-stream matching and
@@ -104,6 +162,7 @@ export class FrameHashSampler {
   private workerStartedAt = 0
   private restartCount = 0
   private restartTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly monotonicNow: () => number
   private readonly grabbers: Record<SourceRole, FrameGrabber> = {
     official: new FrameGrabber(() => performance.now()), commentary: new FrameGrabber(() => performance.now()),
   }
@@ -114,7 +173,11 @@ export class FrameHashSampler {
   private readonly pendingExternalJump: Record<SourceRole, PendingExternalJump | null> = { official: null, commentary: null }
   private readonly recentContinuityChange: Record<SourceRole, RecentContinuityChange | null> = { official: null, commentary: null }
   private readonly frameSeq: Record<SourceRole, number> = { official: 0, commentary: 0 }
-  private readonly inFlight: Record<SourceRole, { id: number; seq: number; epoch: string } | null> = { official: null, commentary: null }
+  private readonly inFlight: Record<SourceRole, InFlightFrame | null> = { official: null, commentary: null }
+  private readonly lastAckedFrame: Record<SourceRole, AckedFrameRecord | null> = { official: null, commentary: null }
+  private lastAcceptedScene: AcceptedSceneRecord | null = null
+  private verifiedMapping: VerifiedMappingRecord | null = null
+  private sceneRequestInFlightId: number | null = null
   private readonly lastCapture = { official: -Infinity, commentary: -Infinity }
   private readonly anchors: Partial<Record<SourceRole, Anchor>> = {}
   private readonly pending = new Map<number, (response: HashResponse | null) => void>()
@@ -126,6 +189,7 @@ export class FrameHashSampler {
   private softErrorUntil = -Infinity
 
   constructor(private readonly options: SamplerOptions) {
+    this.monotonicNow = options.monotonicNow ?? (() => performance.now())
     this.spawnWorker()
     for (const role of SOURCE_ROLES) {
       const video = options.video(role)
@@ -142,24 +206,42 @@ export class FrameHashSampler {
         if (media < this.lastCapture[role] - 0.05) this.lastCapture[role] = -Infinity
         if (media - this.lastCapture[role] < interval || this.inFlight[role] !== null || this.grabbers[role].busy) return
         this.lastCapture[role] = media
+        // Keep base frame masks static; dynamic commentary camera crops are applied only during scene checks.
         const { regions, masks } = options.config()
         const roi = regions[role] ?? FULL_FRAME_ROI
+        const capturedAt = this.monotonicNow()
         const historyVersion = this.historyVersion[role]
         const shortWindowVersion = this.shortWindowVersion[role]
+        const seekRevision = observation.seekRevision
+        const nativeSeekRevision = observation.nativeSeekRevision
+        const readinessDropRevision = observation.readinessDropRevision
         void this.grabbers[role].grabScaledAsync(video, roi, 128, media).then(result => {
           if (!result.ok || !this.canCapture(role) || this.fatalError || !this.worker
             || !(options.activeRoles?.() ?? SOURCE_ROLES).includes(role)) return
           const latest = this.captureEpochs(role)
           if (
             latest.shortEpoch !== observation.shortEpoch
+            || latest.seekRevision !== seekRevision
+            || latest.nativeSeekRevision !== nativeSeekRevision
+            || latest.readinessDropRevision !== readinessDropRevision
             || this.historyVersion[role] !== historyVersion
             || this.shortWindowVersion[role] !== shortWindowVersion
           ) return
           const id = ++this.id
           const seq = ++this.frameSeq[role]
-          this.inFlight[role] = { id, seq, epoch: observation.shortEpoch }
+          this.inFlight[role] = {
+            id,
+            seq,
+            epoch: observation.shortEpoch,
+            capturedAt,
+            historyVersion,
+            shortWindowVersion,
+            seekRevision,
+            nativeSeekRevision,
+            readinessDropRevision,
+          }
           const sent = this.post({
-            type: 'frame', id, role, pts: media, wall: presented, epoch: observation.shortEpoch, seq,
+            type: 'frame', id, role, pts: media, wall: presented, capturedAt, epoch: observation.shortEpoch, seq,
             width: result.frame.width, height: result.frame.height, pixels: result.frame.pixels, masks,
           }, [result.frame.pixels.buffer as ArrayBuffer])
           if (!sent && this.inFlight[role]?.seq === seq) this.inFlight[role] = null
@@ -190,11 +272,15 @@ export class FrameHashSampler {
       this.recentContinuityChange[role] = null
       ++this.frameSeq[role]
       this.inFlight[role] = null
+      this.lastAckedFrame[role] = null
       this.lastCapture[role] = -Infinity
       delete this.anchors[role]
       this.historyVersion[role]++
       this.shortWindowVersion[role]++
     }
+    this.lastAcceptedScene = null
+    this.verifiedMapping = null
+    this.sceneRequestInFlightId = null
     let worker: Worker
     try {
       worker = new Worker(new URL('./frameHash.worker.ts', import.meta.url), { type: 'module', name: 'frame-matching' })
@@ -214,7 +300,34 @@ export class FrameHashSampler {
           const matchesId = result.id === undefined || result.id === inflight.id
           const matchesSeq = result.seq === undefined || result.seq === inflight.seq
           const matchesEpoch = result.epoch === undefined || result.epoch === inflight.epoch
-          if (matchesId && matchesSeq && matchesEpoch) this.inFlight[result.role] = null
+          if (matchesId && matchesSeq && matchesEpoch) {
+            this.inFlight[result.role] = null
+            const isStrictAccepted = result.accepted === true
+              && result.id === inflight.id
+              && result.seq === inflight.seq
+              && result.epoch === inflight.epoch
+            if (isStrictAccepted) {
+              const latest = this.captureEpochs(result.role)
+              if (
+                this.historyVersion[result.role] === inflight.historyVersion
+                && this.shortWindowVersion[result.role] === inflight.shortWindowVersion
+                && latest.seekRevision === inflight.seekRevision
+                && latest.nativeSeekRevision === inflight.nativeSeekRevision
+                && latest.readinessDropRevision === inflight.readinessDropRevision
+              ) {
+                this.lastAckedFrame[result.role] = {
+                  workerGeneration: generation,
+                  seq: inflight.seq,
+                  capturedAt: inflight.capturedAt,
+                  historyVersion: inflight.historyVersion,
+                  shortWindowVersion: inflight.shortWindowVersion,
+                  seekRevision: inflight.seekRevision,
+                  nativeSeekRevision: inflight.nativeSeekRevision,
+                  readinessDropRevision: inflight.readinessDropRevision,
+                }
+              }
+            }
+          }
         }
         if (performance.now() - this.workerStartedAt >= WORKER_STABILITY_MS) this.restartCount = 0
         if (this.softError && performance.now() >= this.softErrorUntil) this.softError = ''
@@ -224,6 +337,9 @@ export class FrameHashSampler {
         this.options.onStatus(result.message)
         this.resolveAllPendingNull()
       } else {
+        if (result.type === 'scene' && result.id === this.sceneRequestInFlightId) {
+          this.sceneRequestInFlightId = null
+        }
         const resolve = this.pending.get(result.id)
         if (resolve) {
           if (performance.now() - this.workerStartedAt >= WORKER_STABILITY_MS) this.restartCount = 0
@@ -255,12 +371,16 @@ export class FrameHashSampler {
       this.recentContinuityChange[role] = null
       ++this.frameSeq[role]
       this.inFlight[role] = null
+      this.lastAckedFrame[role] = null
       this.lastCapture[role] = -Infinity
       delete this.anchors[role]
       this.historyVersion[role]++
       this.shortWindowVersion[role]++
       this.grabbers[role].cancel()
     }
+    this.lastAcceptedScene = null
+    this.verifiedMapping = null
+    this.sceneRequestInFlightId = null
     this.resolveAllPendingNull()
     if (this.restartTimer !== null) return
     if (this.workerStartedAt > 0 && performance.now() - this.workerStartedAt >= WORKER_STABILITY_MS) {
@@ -304,6 +424,9 @@ export class FrameHashSampler {
     this.lastCapture[role] = -Infinity
     ++this.frameSeq[role]
     this.inFlight[role] = null
+    this.lastAckedFrame[role] = null
+    this.lastAcceptedScene = null
+    this.verifiedMapping = null
     this.historyVersion[role]++
     this.shortWindowVersion[role]++
     this.grabbers[role].cancel()
@@ -314,6 +437,8 @@ export class FrameHashSampler {
     this.lastCapture[role] = -Infinity
     ++this.frameSeq[role]
     if (clearInFlight) this.inFlight[role] = null
+    this.lastAckedFrame[role] = null
+    this.lastAcceptedScene = null
     delete this.anchors[role]
     this.shortWindowVersion[role]++
     this.grabbers[role].cancel()
@@ -329,6 +454,7 @@ export class FrameHashSampler {
       continuity,
       seekRevision,
       nativeSeekRevision = 0,
+      readinessDropRevision = 0,
     } = this.options.revision(role)
     const historyEpoch = `${sourceGeneration}:${attachmentGeneration}:${video.videoWidth}x${video.videoHeight}`
     return {
@@ -337,6 +463,7 @@ export class FrameHashSampler {
       continuity,
       seekRevision,
       nativeSeekRevision,
+      readinessDropRevision,
     }
   }
 
@@ -473,6 +600,261 @@ export class FrameHashSampler {
     )
   }
 
+  private commentarySceneMasks(config: FrameHashConfig): RoiRect[] {
+    const projected = projectCropToRegion(config.commentaryCameraCrop, config.regions.commentary)
+    return projected ? [projected] : []
+  }
+
+  private sceneConfigKey(config: FrameHashConfig, commentaryMasks: RoiRect[]): string {
+    const rectKey = (rect: RoiRect): string => `${rect.x},${rect.y},${rect.w},${rect.h}`
+    return [
+      rectKey(config.regions.official),
+      rectKey(config.regions.commentary),
+      config.masks.map(rectKey).join(';'),
+      config.commentaryCameraCrop ? rectKey(config.commentaryCameraCrop) : '',
+      commentaryMasks.map(rectKey).join(';'),
+    ].join('|')
+  }
+
+  private readSceneGuard(role: SourceRole) {
+    const epochs = this.captureEpochs(role)
+    return {
+      historyEpoch: epochs.historyEpoch,
+      shortEpoch: epochs.shortEpoch,
+      seekRevision: epochs.seekRevision,
+      nativeSeekRevision: epochs.nativeSeekRevision,
+      readinessDropRevision: epochs.readinessDropRevision,
+      historyVersion: this.historyVersion[role],
+      shortWindowVersion: this.shortWindowVersion[role],
+    }
+  }
+
+  private sceneGuardMatches(
+    before: Record<SourceRole, ReturnType<FrameHashSampler['readSceneGuard']>>,
+    after: Record<SourceRole, ReturnType<FrameHashSampler['readSceneGuard']>>,
+  ): boolean {
+    return SOURCE_ROLES.every(role =>
+      before[role].historyEpoch === after[role].historyEpoch
+      && before[role].shortEpoch === after[role].shortEpoch
+      && before[role].seekRevision === after[role].seekRevision
+      && before[role].nativeSeekRevision === after[role].nativeSeekRevision
+      && before[role].readinessDropRevision === after[role].readinessDropRevision
+      && before[role].historyVersion === after[role].historyVersion
+      && before[role].shortWindowVersion === after[role].shortWindowVersion
+    )
+  }
+
+  /**
+   * Compare live frames against each other and recent history to classify whether both streams
+   * are showing the same scene, drifted copies of the same scene, or diverged content.
+   */
+  async checkScene(appliedOffsetSeconds?: number, options?: SceneCheckOptions): Promise<SceneCheckResult> {
+    if (this.disposed || this.fatalError || !this.worker || this.active || this.sceneRequestInFlightId !== null) {
+      return { status: 'insufficient' }
+    }
+    const allowedBefore = this.options.activeRoles?.() ?? SOURCE_ROLES
+    if (!SOURCE_ROLES.every(role => allowedBefore.includes(role)) || !this.playable()) {
+      return { status: 'insufficient' }
+    }
+
+    const perfBefore = performance.now()
+    for (const role of SOURCE_ROLES) {
+      const video = this.options.video(role)
+      if (!Number.isFinite(video.currentTime)) return { status: 'insufficient' }
+      this.observe(role, video.currentTime, perfBefore)
+    }
+
+    const nowBefore = this.monotonicNow()
+    const beforeWorkerGen = this.workerGeneration
+    const beforeConfig = this.options.config()
+    const commentaryMasks = this.commentarySceneMasks(beforeConfig)
+    const beforeConfigKey = this.sceneConfigKey(beforeConfig, commentaryMasks)
+    const beforeGuard = {
+      official: this.readSceneGuard('official'),
+      commentary: this.readSceneGuard('commentary'),
+    }
+
+    const minCapturedAt = options?.minCapturedAt !== undefined && Number.isFinite(options.minCapturedAt)
+      ? options.minCapturedAt
+      : undefined
+
+    // Require fresh, strictly ACKed frames on both roles before dispatching work to the worker.
+    for (const role of SOURCE_ROLES) {
+      const acked = this.lastAckedFrame[role]
+      const guard = beforeGuard[role]
+      if (
+        !acked
+        || acked.workerGeneration !== beforeWorkerGen
+        || acked.historyVersion !== guard.historyVersion
+        || acked.shortWindowVersion !== guard.shortWindowVersion
+        || acked.seekRevision !== guard.seekRevision
+        || acked.nativeSeekRevision !== guard.nativeSeekRevision
+        || acked.readinessDropRevision !== guard.readinessDropRevision
+        || nowBefore - acked.capturedAt > MAX_LIVE_SCENE_EVIDENCE_AGE_MS
+        || (minCapturedAt !== undefined && acked.capturedAt <= minCapturedAt)
+      ) {
+        return { status: 'insufficient' }
+      }
+    }
+
+    if (
+      this.lastAcceptedScene !== null
+      && this.lastAcceptedScene.workerGeneration === beforeWorkerGen
+      && this.lastAcceptedScene.officialShortWindowVersion === beforeGuard.official.shortWindowVersion
+      && this.lastAcceptedScene.commentaryShortWindowVersion === beforeGuard.commentary.shortWindowVersion
+      && (
+        this.lastAckedFrame.official!.seq <= this.lastAcceptedScene.officialSeq
+        || this.lastAckedFrame.commentary!.seq <= this.lastAcceptedScene.commentarySeq
+      )
+    ) {
+      return { status: 'insufficient' }
+    }
+
+    const vm = this.verifiedMapping
+    const usableVerifiedMapping = vm
+      && vm.workerGeneration === beforeWorkerGen
+      && vm.officialHistoryVersion === beforeGuard.official.historyVersion
+      && vm.commentaryHistoryVersion === beforeGuard.commentary.historyVersion
+      && vm.officialHistoryEpoch === beforeGuard.official.historyEpoch
+      && vm.commentaryHistoryEpoch === beforeGuard.commentary.historyEpoch
+      && vm.sceneConfigKey === beforeConfigKey
+      ? vm
+      : null
+
+    const id = ++this.id
+    this.sceneRequestInFlightId = id
+    const response = await new Promise<Extract<HashResponse, { type: 'scene' }> | null>(resolve => {
+      const timer = setTimeout(() => finish(null), SCENE_CHECK_TIMEOUT_MS)
+      const finish = (value: Extract<HashResponse, { type: 'scene' }> | null): void => {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        resolve(value)
+      }
+      this.pending.set(id, res => finish(res && res.type === 'scene' ? res : null))
+      const posted = this.post({
+        type: 'scene',
+        id,
+        commentaryMasks,
+        ...(appliedOffsetSeconds !== undefined && Number.isFinite(appliedOffsetSeconds) ? { appliedOffsetSeconds } : {}),
+        nowWall: nowBefore,
+        ...(minCapturedAt !== undefined ? { minCapturedAt } : {}),
+        ...(options?.requireVerifiedMapping ? { requireVerifiedMapping: true } : {}),
+        ...(usableVerifiedMapping ? {
+          verifiedMapping: usableVerifiedMapping.mapping,
+          ...(usableVerifiedMapping.workerHistoryGen ? { verifiedMappingHistoryGen: usableVerifiedMapping.workerHistoryGen } : {}),
+        } : {}),
+      })
+      if (!posted) {
+        if (this.sceneRequestInFlightId === id) this.sceneRequestInFlightId = null
+        finish(null)
+      }
+    })
+
+    if (!response || this.disposed || this.fatalError || this.active || this.workerGeneration !== beforeWorkerGen) {
+      return { status: 'insufficient' }
+    }
+    const allowedAfter = this.options.activeRoles?.() ?? SOURCE_ROLES
+    if (!SOURCE_ROLES.every(role => allowedAfter.includes(role)) || !this.playable()) {
+      return { status: 'insufficient' }
+    }
+
+    const perfAfter = performance.now()
+    for (const role of SOURCE_ROLES) {
+      const video = this.options.video(role)
+      if (!Number.isFinite(video.currentTime)) return { status: 'insufficient' }
+      this.observe(role, video.currentTime, perfAfter)
+    }
+
+    const afterConfig = this.options.config()
+    const afterMasks = this.commentarySceneMasks(afterConfig)
+    const afterConfigKey = this.sceneConfigKey(afterConfig, afterMasks)
+    const afterGuard = {
+      official: this.readSceneGuard('official'),
+      commentary: this.readSceneGuard('commentary'),
+    }
+    if (afterConfigKey !== beforeConfigKey || !this.sceneGuardMatches(beforeGuard, afterGuard)) {
+      return { status: 'insufficient' }
+    }
+
+    const relation = response.relation
+    if (relation.status === 'insufficient') return relation
+
+    const ev = relation.liveEvidence
+    const nowAfter = this.monotonicNow()
+    if (
+      !ev
+      || !Number.isFinite(ev.officialSeq) || ev.officialSeq <= 0
+      || !Number.isFinite(ev.commentarySeq) || ev.commentarySeq <= 0
+      || !Number.isFinite(ev.officialCapturedAt) || !Number.isFinite(ev.commentaryCapturedAt)
+      || nowAfter - ev.officialCapturedAt > MAX_LIVE_SCENE_EVIDENCE_AGE_MS
+      || nowAfter - ev.commentaryCapturedAt > MAX_LIVE_SCENE_EVIDENCE_AGE_MS
+      || ev.officialCapturedAt > nowAfter + 50
+      || ev.commentaryCapturedAt > nowAfter + 50
+      || (minCapturedAt !== undefined && (ev.officialCapturedAt <= minCapturedAt || ev.commentaryCapturedAt <= minCapturedAt))
+    ) {
+      return { status: 'insufficient' }
+    }
+
+    if (
+      this.lastAcceptedScene !== null
+      && this.lastAcceptedScene.workerGeneration === beforeWorkerGen
+      && this.lastAcceptedScene.officialShortWindowVersion === beforeGuard.official.shortWindowVersion
+      && this.lastAcceptedScene.commentaryShortWindowVersion === beforeGuard.commentary.shortWindowVersion
+      && (
+        ev.officialSeq <= this.lastAcceptedScene.officialSeq
+        || ev.commentarySeq <= this.lastAcceptedScene.commentarySeq
+      )
+    ) {
+      return { status: 'insufficient' }
+    }
+
+    this.lastAcceptedScene = {
+      workerGeneration: beforeWorkerGen,
+      officialShortWindowVersion: beforeGuard.official.shortWindowVersion,
+      commentaryShortWindowVersion: beforeGuard.commentary.shortWindowVersion,
+      officialSeq: ev.officialSeq,
+      commentarySeq: ev.commentarySeq,
+    }
+    let commitVerifiedMapping: (() => void) | undefined
+    if (relation.verifiedMapping) {
+      const candidate: VerifiedMappingRecord = {
+        mapping: { ...relation.verifiedMapping },
+        workerGeneration: beforeWorkerGen,
+        officialHistoryVersion: beforeGuard.official.historyVersion,
+        commentaryHistoryVersion: beforeGuard.commentary.historyVersion,
+        officialHistoryEpoch: beforeGuard.official.historyEpoch,
+        commentaryHistoryEpoch: beforeGuard.commentary.historyEpoch,
+        sceneConfigKey: beforeConfigKey,
+        ...(response.historyGen ? { workerHistoryGen: { ...response.historyGen } } : {}),
+      }
+      const commit = (): void => {
+        if (this.disposed || this.workerGeneration !== candidate.workerGeneration) return
+        const currentConfig = this.options.config()
+        const currentKey = this.sceneConfigKey(currentConfig, this.commentarySceneMasks(currentConfig))
+        if (currentKey !== candidate.sceneConfigKey) return
+        const curO = this.readSceneGuard('official')
+        const curC = this.readSceneGuard('commentary')
+        if (
+          curO.historyVersion !== candidate.officialHistoryVersion
+          || curC.historyVersion !== candidate.commentaryHistoryVersion
+          || curO.historyEpoch !== candidate.officialHistoryEpoch
+          || curC.historyEpoch !== candidate.commentaryHistoryEpoch
+        ) return
+        this.verifiedMapping = candidate
+      }
+      if (options?.deferMappingCommit) {
+        commitVerifiedMapping = commit
+      } else {
+        commit()
+      }
+    }
+    return {
+      ...relation,
+      evidenceAt: Math.min(ev.officialCapturedAt, ev.commentaryCapturedAt),
+      ...(commitVerifiedMapping ? { commitVerifiedMapping } : {}),
+    }
+  }
+
   /** Export a bounded ~5fps history window for the given reference role (on-demand for peer sync). */
   async exportPeerWindow(role: SourceRole, maxSeconds = 60, timeoutMs?: number): Promise<HashFrame[]> {
     const version = this.peerHistoryVersion(role)
@@ -542,6 +924,14 @@ export class FrameHashSampler {
           return { samples, reason: 'interrupted', message: '画面匹配期间发生换源或跳转，请重试' }
         }
         if (!this.worker) continue
+        const beforeMatchWorkerGen = this.workerGeneration
+        const beforeMatchConfig = this.options.config()
+        const beforeMatchMasks = this.commentarySceneMasks(beforeMatchConfig)
+        const beforeMatchConfigKey = this.sceneConfigKey(beforeMatchConfig, beforeMatchMasks)
+        const beforeMatchGuard = {
+          official: this.readSceneGuard('official'),
+          commentary: this.readSceneGuard('commentary'),
+        }
         const response = await this.query(request.fresh)
         if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
         if (this.fatalError) return { samples, reason: 'worker-error', message: this.fatalError }
@@ -582,6 +972,38 @@ export class FrameHashSampler {
               : '两路偏差超出 60 秒可调整范围，请确认是同一局或先同步时间',
           }
         }
+        const afterMatchConfig = this.options.config()
+        const afterMatchMasks = this.commentarySceneMasks(afterMatchConfig)
+        const afterMatchConfigKey = this.sceneConfigKey(afterMatchConfig, afterMatchMasks)
+        const afterMatchGuard = {
+          official: this.readSceneGuard('official'),
+          commentary: this.readSceneGuard('commentary'),
+        }
+        // `matchFrames` evaluates under static masks only (without dynamic commentary camera crop),
+        // so only cache a scene mapping from `measure()` when no dynamic commentary mask is active.
+        if (
+          beforeMatchMasks.length === 0
+          && afterMatchMasks.length === 0
+          && this.workerGeneration === beforeMatchWorkerGen
+          && afterMatchConfigKey === beforeMatchConfigKey
+          && this.sceneGuardMatches(beforeMatchGuard, afterMatchGuard)
+          && (match.pairs?.length ?? 0) >= 8
+          && (match.temporalCorrelation ?? 0) >= 0.85
+        ) {
+          this.verifiedMapping = {
+            mapping: {
+              delta: match.offset,
+              uncertainty: Math.max(0.15, match.uncertainty ?? 0.15),
+            },
+            workerGeneration: beforeMatchWorkerGen,
+            officialHistoryVersion: beforeMatchGuard.official.historyVersion,
+            commentaryHistoryVersion: beforeMatchGuard.commentary.historyVersion,
+            officialHistoryEpoch: beforeMatchGuard.official.historyEpoch,
+            commentaryHistoryEpoch: beforeMatchGuard.commentary.historyEpoch,
+            sceneConfigKey: beforeMatchConfigKey,
+            ...(response.historyGen ? { workerHistoryGen: { ...response.historyGen } } : {}),
+          }
+        }
         this.options.onStatus('已找到共同画面')
         return { samples, estimate: {
           status: 'ok', residualSeconds: round(residual), totalOffsetSeconds: round(total),
@@ -597,12 +1019,18 @@ export class FrameHashSampler {
 
   dispose(): void {
     this.disposed = true
+    this.sceneRequestInFlightId = null
+    this.lastAcceptedScene = null
+    this.verifiedMapping = null
     if (this.restartTimer !== null) {
       clearTimeout(this.restartTimer)
       this.restartTimer = null
     }
     for (const stop of this.stops) stop()
-    for (const role of SOURCE_ROLES) this.grabbers[role].dispose()
+    for (const role of SOURCE_ROLES) {
+      this.lastAckedFrame[role] = null
+      this.grabbers[role].dispose()
+    }
     this.resolveAllPendingNull()
     try { this.worker?.terminate() } catch { /* ignore */ }
     this.worker = null

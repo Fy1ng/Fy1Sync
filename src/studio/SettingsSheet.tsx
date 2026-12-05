@@ -525,6 +525,13 @@ function AlignPrefs(): React.ReactNode {
   const { settings } = useSessionSnapshot()
   return (
     <Group title="对齐">
+      <Switch label="画面不一致时自动切解说" detail="对齐后若两路画面持续不一致，自动切换到解说画面"
+        checked={settings.autoSwitchCommentary}
+        onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
+      <Switch label="画面恢复后自动切回主画面" detail="两路重新回到同一比赛画面时，自动切回主画面"
+        disabled={!settings.autoSwitchCommentary}
+        checked={settings.autoSwitchBackToOfficial}
+        onChange={(checked) => session.updateSettings({ autoSwitchBackToOfficial: checked })} />
       <div className="field-stack">
         <span className="field-label">单击步长</span>
         <Segmented label="单击步长" value={settings.largeStepSeconds}
