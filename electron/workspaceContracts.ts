@@ -30,6 +30,7 @@ export interface WorkspaceSlotSnapshot {
   loggingIn: boolean
   updatingTool: boolean
   firstFrame: boolean
+  sourceRevision?: number
   descriptor: MediaDescriptor | null
   problem: WorkspaceRoleProblem | null
   notes: string[]
@@ -53,6 +54,14 @@ export type WorkspacePlayerAction =
   | { kind: 'load-input'; role: SourceRole; input: string; platform?: RoomPlatform; direct?: DirectStreamOptions }
   | { kind: 'restore-previous' }
   | { kind: 'retry'; role: SourceRole }
+  | {
+    kind: 'reload-after-import'
+    role: SourceRole
+    platform: LoginPlatform
+    expectedSourceRevision: number
+    expectedUrl?: string | null
+    expectedQuality?: string | null
+  }
   | { kind: 'clear-problem'; role: SourceRole }
   | { kind: 'cancel-load'; role: SourceRole }
   | { kind: 'update-tool-and-retry'; role: SourceRole }
@@ -178,6 +187,26 @@ export function readWorkspacePlayerAction(raw: unknown): WorkspacePlayerAction |
     const role = own(raw, 'role')
     return isRole(role) ? { kind, role } : null
   }
+  if (kind === 'reload-after-import') {
+    if (!allowedKeys(raw, ['kind', 'role', 'platform', 'expectedSourceRevision', 'expectedUrl', 'expectedQuality'])) return null
+    const role = own(raw, 'role')
+    const platform = own(raw, 'platform')
+    const expectedSourceRevision = own(raw, 'expectedSourceRevision')
+    const expectedUrl = own(raw, 'expectedUrl')
+    const expectedQuality = own(raw, 'expectedQuality')
+    if (!isRole(role) || !isValidLoginPlatform(platform)) return null
+    if (typeof expectedSourceRevision !== 'number' || !Number.isSafeInteger(expectedSourceRevision) || expectedSourceRevision < 0) return null
+    if (expectedUrl !== undefined && expectedUrl !== null && boundedString(expectedUrl, MAX_MEDIA_INPUT_LENGTH, false) === null) return null
+    if (expectedQuality !== undefined && expectedQuality !== null && boundedString(expectedQuality, 64, true) === null) return null
+    return {
+      kind,
+      role,
+      platform,
+      expectedSourceRevision,
+      ...(expectedUrl !== undefined ? { expectedUrl: expectedUrl === null ? null : (isRtmpScheme(expectedUrl as string) ? displayMediaInput(expectedUrl as string) : expectedUrl as string) } : {}),
+      ...(expectedQuality !== undefined ? { expectedQuality: expectedQuality as string | null } : {}),
+    }
+  }
   if (kind === 'fill-chat') {
     if (!allowedKeys(raw, ['kind', 'text'])) return null
     const text = boundedString(own(raw, 'text'), 2_000, false)
@@ -218,6 +247,7 @@ function readDescriptor(raw: unknown): MediaDescriptor | null | undefined {
   const platform = own(raw, 'platform')
   const sourceRoom = own(raw, 'sourceRoom')
   const sourceChannel = own(raw, 'sourceChannel')
+  const sourceQuality = own(raw, 'sourceQuality')
   const danmakuRoom = own(raw, 'danmakuRoom')
   const customLabel = own(raw, 'customLabel')
   if (typeof kind !== 'string' || !MEDIA_KINDS.has(kind) || url === null || input === null || label === null) return undefined
@@ -225,6 +255,7 @@ function readDescriptor(raw: unknown): MediaDescriptor | null | undefined {
   if (platform !== undefined && (typeof platform !== 'string' || !PLATFORMS.has(platform))) return undefined
   if (sourceRoom !== undefined && boundedString(sourceRoom, 160, true) === null) return undefined
   if (sourceChannel !== undefined && boundedString(sourceChannel, 160, true) === null) return undefined
+  if (sourceQuality !== undefined && boundedString(sourceQuality, 64, true) === null) return undefined
   if (danmakuRoom !== undefined && boundedString(danmakuRoom, 160, true) === null) return undefined
   if (customLabel !== undefined && typeof customLabel !== 'boolean') return undefined
   return {
@@ -237,6 +268,7 @@ function readDescriptor(raw: unknown): MediaDescriptor | null | undefined {
     ...(platform ? { platform: platform as PlatformId } : {}),
     ...(typeof sourceRoom === 'string' ? { sourceRoom } : {}),
     ...(typeof sourceChannel === 'string' ? { sourceChannel } : {}),
+    ...(typeof sourceQuality === 'string' ? { sourceQuality } : {}),
     ...(typeof danmakuRoom === 'string' ? { danmakuRoom } : {}),
     ...(customLabel ? { customLabel: true } : {}),
   }
@@ -280,7 +312,7 @@ function readProblem(raw: unknown): WorkspaceRoleProblem | null | undefined {
 function readSlotSnapshot(raw: unknown): WorkspaceSlotSnapshot | null {
   if (!plainObject(raw)) return null
   if (!allowedKeys(raw, [
-    'status', 'busy', 'loggingIn', 'updatingTool', 'firstFrame',
+    'status', 'busy', 'loggingIn', 'updatingTool', 'firstFrame', 'sourceRevision',
     'descriptor', 'problem', 'notes', 'login', 'signedIn', 'mediaError',
   ])) return null
   const status = own(raw, 'status')
@@ -288,6 +320,7 @@ function readSlotSnapshot(raw: unknown): WorkspaceSlotSnapshot | null {
   const loggingIn = own(raw, 'loggingIn')
   const updatingTool = own(raw, 'updatingTool')
   const firstFrame = own(raw, 'firstFrame')
+  const sourceRevision = own(raw, 'sourceRevision')
   const descriptor = readDescriptor(own(raw, 'descriptor'))
   const problem = readProblem(own(raw, 'problem'))
   const notes = own(raw, 'notes')
@@ -296,6 +329,7 @@ function readSlotSnapshot(raw: unknown): WorkspaceSlotSnapshot | null {
   const rawMediaError = own(raw, 'mediaError')
   if (typeof status !== 'string' || !SLOT_STATUSES.has(status)) return null
   if (typeof busy !== 'boolean' || typeof loggingIn !== 'boolean' || typeof updatingTool !== 'boolean' || typeof firstFrame !== 'boolean') return null
+  if (sourceRevision !== undefined && (typeof sourceRevision !== 'number' || !Number.isSafeInteger(sourceRevision) || sourceRevision < 0)) return null
   if (descriptor === undefined || problem === undefined) return null
   if (!Array.isArray(notes) || notes.length > 16 || notes.some(note => boundedString(note, 400, true) === null)) return null
   if (login !== null && !isValidLoginPlatform(login)) return null
@@ -314,6 +348,7 @@ function readSlotSnapshot(raw: unknown): WorkspaceSlotSnapshot | null {
     loggingIn,
     updatingTool,
     firstFrame,
+    ...(typeof sourceRevision === 'number' ? { sourceRevision } : {}),
     descriptor,
     problem,
     notes: [...(notes as string[])],

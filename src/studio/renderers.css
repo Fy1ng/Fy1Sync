@@ -31,12 +31,12 @@
   z-index: 8;
   box-sizing: border-box;
   overflow: hidden;
-  border: 2px solid color-mix(in srgb, var(--warn) 55%, rgb(255 255 255 / 70%));
+  border: 0;
   background: #000;
   box-shadow: 0 6px 22px rgb(0 0 0 / 55%);
   cursor: grab;
   touch-action: none;
-  transition: border-color 140ms ease, box-shadow 180ms ease;
+  transition: box-shadow 180ms ease;
 }
 
 .camera-overlay[data-swappable='true'] .camera-body {
@@ -50,21 +50,6 @@
 .camera-body:active,
 .camera-overlay[data-dragging='true'] .camera-body {
   cursor: grabbing;
-}
-
-.camera-overlay[data-switch-alert='true'] .camera-body {
-  border-color: var(--warn);
-  box-shadow:
-    0 6px 22px rgb(0 0 0 / 58%),
-    0 0 0 2px color-mix(in srgb, var(--warn) 35%, transparent);
-}
-
-.camera-overlay:is(:hover, [data-pointer-inside='true'], :focus-visible, [data-dragging='true']) .camera-body {
-  border-color: rgb(255 255 255 / 90%);
-}
-
-.camera-overlay[data-switch-alert='true']:is(:hover, [data-pointer-inside='true'], :focus-visible) .camera-body {
-  border-color: color-mix(in srgb, var(--warn) 82%, #fff);
 }
 
 .camera-overlay:focus-visible .camera-body {
@@ -83,6 +68,26 @@
   position: absolute;
   inset: 0;
   pointer-events: none;
+}
+
+.floating-exit-ghost {
+  position: absolute;
+  box-sizing: border-box;
+  overflow: hidden;
+  background: #000;
+  pointer-events: none;
+}
+
+.pip-exit-ghost {
+  z-index: 20;
+  border: 0;
+  border-radius: var(--r);
+  box-shadow: 0 12px 36px rgb(0 0 0 / 60%);
+}
+
+.camera-exit-ghost {
+  border: 0;
+  box-shadow: 0 6px 22px rgb(0 0 0 / 55%);
 }
 
 .camera-switch-badge {
@@ -191,12 +196,9 @@
 :is(.camera-handle, .pip-handle)[data-handle='sw']::after { bottom: 4px; left: 4px; border-bottom-width: 2px; border-left-width: 2px; border-bottom-left-radius: 3px; }
 :is(.camera-handle, .pip-handle)[data-handle='se']::after { bottom: 4px; right: 4px; border-bottom-width: 2px; border-right-width: 2px; border-bottom-right-radius: 3px; }
 
-.theater[data-chrome='on'] :is(.camera-handle, .pip-handle):is([data-handle='nw'], [data-handle='ne'], [data-handle='sw'], [data-handle='se'])::after {
-  opacity: 0.52;
-}
-
+/* Show the 4 corner resize cues strictly on small-window hover, keyboard focus-visible, or active drag. */
 .camera-overlay:is(:hover, [data-pointer-inside='true'], :focus-visible, [data-dragging='true']) .camera-handle::after,
-.pip:is(:hover, :focus-within, [data-dragging='true']) .pip-handle::after {
+.pip:is(:hover, :has(:focus-visible), [data-dragging='true']) .pip-handle::after {
   opacity: 1;
 }
 

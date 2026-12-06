@@ -235,11 +235,15 @@ describe('the studio', () => {
     expect(within(dialog).getByRole('tabpanel', { name: '画面匹配' })).toBeInTheDocument()
   })
 
-  it('reveals the first presented picture while the other source is still absent', async () => {
+  it('keeps Intake open until both pictures are ready, allowing manual entry via the start button with one source', async () => {
     const session = makeSession()
-    let present!: () => void
+    let presentCommentary!: () => void
+    let presentOfficial!: () => void
     Object.defineProperty(session.engine.element('commentary'), 'requestVideoFrameCallback', {
-      configurable: true, value: (callback: () => void) => { present = callback; return 1 },
+      configurable: true, value: (callback: () => void) => { presentCommentary = callback; return 1 },
+    })
+    Object.defineProperty(session.engine.element('official'), 'requestVideoFrameCallback', {
+      configurable: true, value: (callback: () => void) => { presentOfficial = callback; return 2 },
     })
     renderStudio(session)
     await flush()
@@ -250,11 +254,21 @@ describe('the studio', () => {
       session.flush()
     })
     expect(screen.getByRole('dialog', { name: '添加直播间' })).toBeInTheDocument()
-    act(() => { present(); session.flush() })
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '添加直播间' })).not.toBeInTheDocument())
+    act(() => { presentCommentary(); session.flush() })
     expect(session.snapshot.media.commentary.firstFrame).toBe(true)
     expect(session.snapshot.media.official.status).toBe('empty')
-    expect(screen.getByRole('button', { name: '准备中' })).toBeDisabled()
+    // Single stream alone does not auto-close Intake; user may click 开始观看 or add the other stream.
+    expect(screen.getByRole('dialog', { name: '添加直播间' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '开始观看' })).toBeInTheDocument()
+
+    await act(async () => {
+      await session.loadSource('official', { kind: 'progressive', url: 'https://example.test/official.mp4',
+        input: 'official.mp4', label: '画面', loop: false, viaProxy: false })
+      primeMediaElement(session.engine.element('official'))
+      session.flush()
+    })
+    act(() => { presentOfficial(); session.flush() })
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '添加直播间' })).not.toBeInTheDocument())
   })
 
   it('keeps alignment and its shortcut disabled until both synchronization buffers are ready', async () => {
@@ -369,7 +383,7 @@ describe('the studio', () => {
     expect(roles).toEqual(['commentary', 'official'])
   })
 
-  it('offers a hidden preview beside its source chip until restored or removed', async () => {
+  it('fuses the main/secondary swap button between source chips and restores a hidden preview from the chip popover', async () => {
     const session = makeSession()
     for (const role of ['official', 'commentary'] as const) {
       await session.loadSource(role, { kind: 'test', url: `/test-sources/${role}.mp4`, input: role, label: role, loop: true, viaProxy: false, platform: 'test' })
@@ -379,30 +393,51 @@ describe('the studio', () => {
     await flush()
 
     const hidePreview = { name: '隐藏小画面' }
-    const showPreview = { name: '显示小画面' }
-    const source = screen.getByRole('button', { name: /^解说：/ })
-    expect(screen.queryByRole('button', showPreview)).not.toBeInTheDocument()
+    const officialChip = screen.getByRole('button', { name: /^画面：/ })
+    const commentaryChip = screen.getByRole('button', { name: /^解说：/ })
+    const swapButton = screen.getByRole('button', { name: '切换主副画面' })
+    expect(swapButton).toBeEnabled()
+    expect(swapButton).toHaveAttribute('title', '切换主副画面')
+    expect(officialChip.closest('.chip-wrap')?.nextElementSibling).toBe(swapButton)
+    expect(swapButton.nextElementSibling).toBe(commentaryChip.closest('.chip-wrap'))
+    expect(screen.queryByRole('button', { name: '显示小画面' })).not.toBeInTheDocument()
 
+    // Clicking the middle fused swap button toggles main and secondary roles cleanly
+    // while both sides keep their fixed-width 主/副 badge so the middle button never shifts.
+    expect(officialChip).toHaveAttribute('data-main', 'true')
+    expect(commentaryChip).toHaveAttribute('data-main', 'false')
+    expect(within(officialChip).getByText('主')).toHaveClass('chip-main', 'is-main')
+    expect(within(commentaryChip).getByText('副')).toHaveClass('chip-main', 'is-secondary')
+
+    fireEvent.click(swapButton)
+    await waitFor(() => expect(session.snapshot.mainRole).toBe('commentary'))
+    expect(officialChip).toHaveAttribute('data-main', 'false')
+    expect(commentaryChip).toHaveAttribute('data-main', 'true')
+    expect(within(officialChip).getByText('副')).toHaveClass('chip-main', 'is-secondary')
+    expect(within(commentaryChip).getByText('主')).toHaveClass('chip-main', 'is-main')
+
+    fireEvent.click(swapButton)
+    await waitFor(() => expect(session.snapshot.mainRole).toBe('official'))
+    expect(within(officialChip).getByText('主')).toHaveClass('chip-main', 'is-main')
+    expect(within(commentaryChip).getByText('副')).toHaveClass('chip-main', 'is-secondary')
+
+    // Hiding the secondary preview no longer inserts a topbar "显示小画面" button; it is restored via the popover switch.
     fireEvent.click(screen.getByRole('button', hidePreview))
     expect(screen.queryByRole('button', hidePreview)).not.toBeInTheDocument()
-    const restore = screen.getByRole('button', showPreview)
-    expect(restore).toBeVisible()
-    expect(restore).toHaveAttribute('title', '显示小画面')
-    expect(source.nextElementSibling).toBe(restore)
+    expect(screen.queryByRole('button', { name: '显示小画面' })).not.toBeInTheDocument()
 
-    fireEvent.click(restore)
-    expect(screen.getByRole('button', { name: '将解说切换为主画面' })).toBeVisible()
-    expect(screen.queryByRole('button', showPreview)).not.toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('button', hidePreview))
-    fireEvent.click(source)
-    expect(source).toHaveAttribute('aria-expanded', 'true')
-    expect(screen.getByRole('button', showPreview)).toBeVisible()
-
+    fireEvent.click(commentaryChip)
+    expect(commentaryChip).toHaveAttribute('aria-expanded', 'true')
     const panel = screen.getByRole('dialog', { name: '解说片源' })
+    const previewSwitch = within(panel).getByRole('switch', { name: '显示小画面' })
+    expect(previewSwitch).not.toBeChecked()
+    fireEvent.click(previewSwitch)
+    expect(screen.getByRole('button', { name: '将解说切换为主画面' })).toBeVisible()
+
+    // Removing one side disables the middle swap button without breaking the capsule.
     fireEvent.click(within(panel).getByRole('button', { name: '移除' }))
-    await waitFor(() => expect(source).toHaveAttribute('data-status', 'empty'))
-    expect(screen.queryByRole('button', showPreview)).not.toBeInTheDocument()
+    await waitFor(() => expect(commentaryChip).toHaveAttribute('data-status', 'empty'))
+    expect(screen.getByRole('button', { name: '切换主副画面' })).toBeDisabled()
   })
 
   it('can be skipped into an empty player, with a way back to adding sources', async () => {
@@ -441,6 +476,17 @@ describe('the studio', () => {
     const session = makeSession()
     renderStudio(session)
     await flush()
+    vi.spyOn(apiClient, 'loginStatus').mockResolvedValue({
+      ok: true,
+      value: {
+        youtube: { loggedIn: true, cookieCount: 3, authKeysPresent: ['LOGIN_INFO'], expiresAt: null, hasSessionCookies: false },
+        twitch: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+        douyu: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+        bilibili: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+        huya: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+        douyin: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+      },
+    })
     const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: true, value: { ok: false, failure: { code: 'not-live', message: '未开播' } } })
     // 画面 is picked first; a YouTube link would once have gone there anyway, so use 解说.
     fireEvent.click(screen.getByRole('radio', { name: /解说/ }))
@@ -1227,7 +1273,10 @@ describe('the studio', () => {
       const topbar = container.querySelector('header.topbar') as HTMLElement
       expect(studio).toHaveAttribute('data-chat', 'closed')
       expect(topbar.querySelector('.topbar-tools')).not.toBeNull()
-      expect(within(topbar).getByRole('button', { name: '展开弹幕' })).toBeVisible()
+      expect(within(topbar).getByRole('button', { name: '设置' })).toBeVisible()
+      const expandBtn = within(studio).getByRole('button', { name: '展开弹幕' })
+      expect(expandBtn).toHaveClass('drawer-expand')
+      expect(expandBtn).toBeVisible()
 
       const openSchedule = () => within(topbar).getByRole('button', { name: 'CS2 赛程' })
       expect(openSchedule()).toBeVisible()

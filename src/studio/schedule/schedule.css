@@ -8,6 +8,7 @@
   flex-direction: column;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
 }
 
 .studio .sched-banner {
@@ -22,7 +23,7 @@
 }
 
 .studio .sched .side-tabs {
-  grid-template-columns: 268px minmax(0, 1fr);
+  grid-template-columns: 284px minmax(0, 1fr);
 }
 
 .studio .sched .side-nav {
@@ -90,6 +91,7 @@
 }
 
 .studio .sched-event {
+  min-height: 30px;
   font-size: 22px;
   line-height: 1.2;
 }
@@ -125,6 +127,11 @@
   background: rgb(255 255 255 / 4%);
   border: 1px solid transparent;
   border-radius: var(--r);
+}
+
+.studio .match:not(:has(.match-meta)) {
+  grid-template-areas: 'when teams watch';
+  row-gap: 0;
 }
 
 .studio .match[data-state='live'] {
@@ -255,8 +262,10 @@
   grid-area: meta;
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 10px;
   min-width: 0;
+  min-height: 18px;
   font-size: 12px;
   color: var(--ash);
 }
@@ -352,7 +361,7 @@
 
 @media (max-width: 1100px) {
   .studio .sched .side-tabs {
-    grid-template-columns: 224px minmax(0, 1fr);
+    grid-template-columns: 240px minmax(0, 1fr);
   }
 
   .studio .match {
@@ -360,6 +369,12 @@
     grid-template-areas:
       'when teams'
       'when meta'
+      'watch watch';
+  }
+
+  .studio .match:not(:has(.match-meta)) {
+    grid-template-areas:
+      'when teams'
       'watch watch';
   }
 }

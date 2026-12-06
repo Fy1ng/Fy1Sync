@@ -303,4 +303,54 @@ describe('PlaybackStatsHud', () => {
     expect(setTimeoutSpy).not.toHaveBeenCalled()
     expect(vi.getTimerCount()).toBe(timersBeforeSettle)
   })
+
+  it('displays relative time for stalls within 1 minute and hides stalls older than 1 minute', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-06T12:00:00.000Z'))
+    const now = Date.now()
+    const session = makeSession()
+    await session.loadSource('official', {
+      kind: 'hls',
+      url: 'app://app/buffer/s2/official/index.m3u8',
+      input: 'https://www.huya.com/660000',
+      label: '虎牙 660000',
+      loop: false,
+      viaProxy: false,
+      platform: 'huya',
+    })
+    await session.setPlaying(true)
+    session.flush()
+
+    const baseSnapshot = session.snapshot
+    vi.spyOn(session, 'snapshot', 'get').mockReturnValue({
+      ...baseSnapshot,
+      playbackDiagnostics: {
+        official: {
+          durationMs: 2000,
+          category: 'playback',
+          hint: '已收到数据但画面未更新',
+          ongoing: false,
+          startedAt: now - 14_000,
+          endedAt: now - 12_000,
+        },
+        commentary: null,
+      },
+    })
+
+    render(
+      <Harness
+        session={session}
+        defaultOpen
+        readDecoderRuntime={async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null })}
+      />,
+    )
+    await act(async () => { await Promise.resolve() })
+
+    const officialCard = screen.getByRole('region', { name: '画面播放统计' })
+    expect(officialCard).toHaveTextContent('最近卡顿：播放 · 2.0s · 12 秒前 · 已收到数据但画面未更新')
+
+    // After 49 more seconds (total 61s since stall ended), the stall expires from the 1-minute window.
+    await act(async () => { await vi.advanceTimersByTimeAsync(49_000) })
+    expect(officialCard).not.toHaveTextContent('最近卡顿')
+  })
 })

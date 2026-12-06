@@ -143,6 +143,11 @@ export function useSavedRooms(): SavedRoom[] | null {
   return useSavedRoomsState().rooms
 }
 
+/** Synchronous read of the latest in-memory list for pre-commit drag validation. */
+export function getSavedRoomsSnapshot(): readonly SavedRoom[] | null {
+  return rooms
+}
+
 export function savedFor(list: readonly SavedRoom[] | null, role: SourceRole, descriptor: MediaDescriptor | null | undefined): SavedRoom | null {
   if (!list || !descriptor) return null
   const key = savedRoomKey(descriptor.platform ?? '', descriptor.input)
@@ -204,28 +209,92 @@ export function setSavedRoomsPanelOpen(open: boolean): void {
   }
 }
 
-/** How long a 开播提醒 card stays, not counting the time the pointer rests on it. */
+/** How long a 开播提醒 card stays, not counting the time the pointer or keyboard focus rests on it. */
 export const SAVED_ROOM_LIVE_NOTICE_MS = 8000
 const LIVE_NOTICE_LIMIT = 4
+const LIVE_NOTICE_DISMISS_CHANNEL = 'fy1sync:saved-room-live-dismiss'
+const LIVE_NOTICE_DISMISS_TTL_MS = 60_000
+
+export type SavedRoomLiveNoticeHoldReason = 'pointer' | 'focus'
 
 export interface SavedRoomLiveNotice {
   key: string
   id: string
+  /** Source event timestamp used to match cross-window dismissals to the exact live start. */
+  at: number
   platform: string
   name: string
   title: string
   avatarUrl: string | null
   /** Milliseconds of its time used up to `since`. */
   spent: number
-  /** When the countdown last started running; null while the pointer holds it. */
+  /** When the countdown last started running; null while held by pointer or keyboard focus. */
   since: number | null
+  pointerHeld: boolean
+  focusHeld: boolean
 }
 
 let liveNotices: SavedRoomLiveNotice[] = []
 let liveSequence = 0
 let releaseLive: (() => void) | null = null
+let dismissChannel: BroadcastChannel | null = null
+const dismissedLiveEvents = new Map<string, number>()
 const liveListeners = new Set<() => void>()
 const publishLive = (next: SavedRoomLiveNotice[]): void => { liveNotices = next; for (const listener of liveListeners) listener() }
+
+const liveEventDismissKey = (id: string, at: number): string => `${id}:${at}`
+
+function pruneDismissedLiveEvents(now = Date.now()): void {
+  for (const [key, expiresAt] of dismissedLiveEvents) {
+    if (expiresAt <= now) dismissedLiveEvents.delete(key)
+  }
+}
+
+function recordDismissedLiveEvent(id: string, at: number, now = Date.now()): void {
+  pruneDismissedLiveEvents(now)
+  dismissedLiveEvents.set(liveEventDismissKey(id, at), now + LIVE_NOTICE_DISMISS_TTL_MS)
+}
+
+function broadcastDismissedLiveEvent(id: string, at: number): void {
+  try {
+    if (dismissChannel) {
+      dismissChannel.postMessage({ id, at })
+      return
+    }
+    if (typeof BroadcastChannel === 'undefined') return
+    const temp = new BroadcastChannel(LIVE_NOTICE_DISMISS_CHANNEL)
+    temp.postMessage({ id, at })
+    temp.close()
+  } catch { /* BroadcastChannel may be unavailable in restricted or test environments. */ }
+}
+
+function applyRemoteLiveDismiss(id: string, at: number): void {
+  recordDismissedLiveEvent(id, at)
+  if (liveNotices.some(notice => notice.id === id && notice.at === at)) {
+    publishLive(liveNotices.filter(notice => !(notice.id === id && notice.at === at)))
+  }
+}
+
+function ensureDismissChannel(): void {
+  if (dismissChannel || typeof BroadcastChannel === 'undefined') return
+  try {
+    const channel = new BroadcastChannel(LIVE_NOTICE_DISMISS_CHANNEL)
+    channel.onmessage = (event: MessageEvent) => {
+      const payload = event.data as { id?: unknown; at?: unknown } | null
+      if (typeof payload?.id !== 'string' || typeof payload.at !== 'number' || !Number.isFinite(payload.at)) return
+      applyRemoteLiveDismiss(payload.id, payload.at)
+    }
+    dismissChannel = channel
+  } catch {
+    dismissChannel = null
+  }
+}
+
+function closeDismissChannel(): void {
+  if (!dismissChannel) return
+  try { dismissChannel.close() } catch { /* Ignore channel close errors during teardown. */ }
+  dismissChannel = null
+}
 
 export const savedRoomLiveNoticeSpent = (notice: SavedRoomLiveNotice, now = Date.now()): number =>
   Math.max(0, Math.min(SAVED_ROOM_LIVE_NOTICE_MS, notice.spent + (notice.since === null ? 0 : now - notice.since)))
@@ -236,13 +305,28 @@ export function useSavedRoomLiveNotices(): SavedRoomLiveNotice[] {
   useEffect(() => {
     const listener = (): void => setValue(liveNotices)
     liveListeners.add(listener)
+    ensureDismissChannel()
     releaseLive ??= apiClient.subscribeFeatures(event => {
       if (event.topic !== 'saved-room-live') return
       const data = event.data as Partial<SavedRoomLiveEvent> | null
       if (typeof data?.id !== 'string' || typeof data.name !== 'string' || typeof data.platform !== 'string') return
-      const notice: SavedRoomLiveNotice = { key: `${data.id}:${++liveSequence}`, id: data.id, platform: data.platform, name: data.name,
-        title: typeof data.title === 'string' ? data.title : '', avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : null,
-        spent: 0, since: Date.now() }
+      const now = Date.now()
+      const at = typeof data.at === 'number' && Number.isFinite(data.at) ? data.at : now
+      pruneDismissedLiveEvents(now)
+      if (dismissedLiveEvents.has(liveEventDismissKey(data.id, at))) return
+      const notice: SavedRoomLiveNotice = {
+        key: `${data.id}:${++liveSequence}`,
+        id: data.id,
+        at,
+        platform: data.platform,
+        name: data.name,
+        title: typeof data.title === 'string' ? data.title : '',
+        avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : null,
+        spent: 0,
+        since: now,
+        pointerHeld: false,
+        focusHeld: false,
+      }
       // One card per room: a second start replaces the first rather than stacking under it.
       publishLive([...liveNotices.filter(item => item.id !== notice.id), notice].slice(-LIVE_NOTICE_LIMIT))
     })
@@ -252,21 +336,59 @@ export function useSavedRoomLiveNotices(): SavedRoomLiveNotice[] {
       if (liveListeners.size > 0) return
       releaseLive?.()
       releaseLive = null
+      closeDismissChannel()
     }
   }, [])
   return value
 }
 
-/** Stop a card's countdown while the pointer is on it, and carry on from the same place afterwards. */
-export function holdSavedRoomLiveNotice(key: string, held: boolean, now = Date.now()): void {
+/** Stop a card's countdown while the pointer or keyboard focus is on it, and carry on from the same place afterwards. */
+export function holdSavedRoomLiveNotice(
+  key: string,
+  held: boolean,
+  reason: SavedRoomLiveNoticeHoldReason = 'pointer',
+  now = Date.now(),
+): void {
   const current = liveNotices.find(notice => notice.key === key)
-  if (!current || (current.since === null) === held) return
-  publishLive(liveNotices.map(notice => notice !== current ? notice
-    : held ? { ...notice, spent: savedRoomLiveNoticeSpent(notice, now), since: null } : { ...notice, since: now }))
+  if (!current) return
+  const nextPointerHeld = reason === 'pointer' ? held : current.pointerHeld
+  const nextFocusHeld = reason === 'focus' ? held : current.focusHeld
+  if (nextPointerHeld === current.pointerHeld && nextFocusHeld === current.focusHeld) return
+  const wasHeld = current.since === null
+  const nextHeld = nextPointerHeld || nextFocusHeld
+  const nextSpent = !wasHeld && nextHeld ? savedRoomLiveNoticeSpent(current, now) : current.spent
+  const nextSince = nextHeld ? null : (wasHeld ? now : current.since)
+  publishLive(liveNotices.map(notice => notice !== current ? notice : {
+    ...notice,
+    pointerHeld: nextPointerHeld,
+    focusHeld: nextFocusHeld,
+    spent: nextSpent,
+    since: nextSince,
+  }))
 }
 
-export function dismissSavedRoomLiveNotice(key: string): void {
-  if (liveNotices.some(notice => notice.key === key)) publishLive(liveNotices.filter(notice => notice.key !== key))
+export function dismissSavedRoomLiveNotice(key: string, options?: { syncAcrossWindows?: boolean }): void {
+  const target = liveNotices.find(notice => notice.key === key)
+  if (!target) return
+  if (options?.syncAcrossWindows) {
+    recordDismissedLiveEvent(target.id, target.at)
+    broadcastDismissedLiveEvent(target.id, target.at)
+  }
+  publishLive(liveNotices.filter(notice => notice.key !== key))
+}
+
+/**
+ * Re-checks live hold state and elapsed lifetime directly against module state before auto-expiring,
+ * preventing a late timer callback from dismissing a card that was just hovered or focused.
+ * Returns remaining milliseconds if not yet expired, or `0` once dismissed / already gone.
+ */
+export function expireSavedRoomLiveNotice(key: string, now = Date.now()): number {
+  const current = liveNotices.find(notice => notice.key === key)
+  if (!current || current.since === null || current.pointerHeld || current.focusHeld) return 0
+  const spent = savedRoomLiveNoticeSpent(current, now)
+  if (spent < SAVED_ROOM_LIVE_NOTICE_MS) return SAVED_ROOM_LIVE_NOTICE_MS - spent
+  publishLive(liveNotices.filter(notice => notice.key !== key))
+  return 0
 }
 
 export async function removeSavedRoom(id: string): Promise<string | null> {
@@ -328,6 +450,8 @@ export function resetSavedRooms(): void {
   releaseEvents?.()
   releaseEvents = null
   liveNotices = []
+  dismissedLiveEvents.clear()
+  closeDismissChannel()
   releaseLive?.()
   releaseLive = null
 }

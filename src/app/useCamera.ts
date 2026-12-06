@@ -16,8 +16,10 @@ export interface CameraControls {
   config: CameraConfig | null
   /** Commentary is loaded and showing a picture, so a crop can be drawn. */
   available: boolean
+  /** Increments only on explicit position resets so CameraOverlay can glide back smoothly without affecting drag. */
+  windowResetToken?: number
   save: (crop: RoiRect) => void
-  setWindow: (window: CameraWindow) => void
+  setWindow: (window: CameraWindow, options?: { animateReset?: boolean }) => void
   setEnabled: (enabled: boolean) => void
   remove: () => boolean
 }
@@ -36,6 +38,7 @@ export function useCamera(): CameraControls {
     playbackGeneration,
   })
   const [revision, setRevision] = useState(0)
+  const [windowResetToken, setWindowResetToken] = useState(0)
   const config = useMemo(() => getCameraStore().getCompatible(room, cameraLegacyKeys(descriptor)), [room, descriptor, revision])
   const available = snapshot.media.commentary.status === 'ready'
 
@@ -57,8 +60,14 @@ export function useCamera(): CameraControls {
     room,
     config,
     available,
+    windowResetToken,
     save: (crop) => write({ crop, window: latest()?.window ?? DEFAULT_CAMERA_WINDOW, enabled: true, updatedAt: 0 }),
-    setWindow: (window) => { const current = latest(); if (current) write({ ...current, window }) },
+    setWindow: (window, options) => {
+      const current = latest()
+      if (!current) return
+      if (options?.animateReset) setWindowResetToken((n) => n + 1)
+      write({ ...current, window })
+    },
     setEnabled: (enabled) => { const current = latest(); if (current) write({ ...current, enabled }) },
     remove: () => {
       if (!room || !getCameraStore().remove(room)) return false

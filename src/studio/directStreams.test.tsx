@@ -7,6 +7,9 @@ import { LAST_SOURCES_STORAGE_KEY, loadLastSources } from '../app/lastSources'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { primeMediaElement } from '../test/setup'
+import { ChatDrawer } from './ChatDrawer'
+import { ComposerProvider } from './composer'
+import { DanmakuActionsProvider } from './danmakuActions'
 import { Favorites } from './favorites/Favorites'
 import { Intake } from './Intake'
 import { resetSavedRooms } from './savedRooms'
@@ -157,7 +160,12 @@ describe('pure live stream loading, options, favorites, and manual danmaku', () 
     render(
       <SessionProvider session={session}>
         <SourceLoaderProvider>
-          <SourceChip role="commentary" />
+          <ComposerProvider>
+            <DanmakuActionsProvider onOpenRecords={() => {}}>
+              <SourceChip role="commentary" />
+              <ChatDrawer onClose={() => {}} onOpenSettings={() => {}} onOpenRecords={() => {}} />
+            </DanmakuActionsProvider>
+          </ComposerProvider>
         </SourceLoaderProvider>
       </SessionProvider>,
     )
@@ -185,7 +193,8 @@ describe('pure live stream loading, options, favorites, and manual danmaku', () 
       headers: { Referer: 'https://stream.example.com/' },
     })
 
-    // Associate Bilibili danmaku room manually while playing direct stream
+    // Associate Bilibili danmaku room manually from the ChatDrawer header while playing direct stream
+    fireEvent.click(screen.getByRole('button', { name: '切换弹幕房间' }))
     fireEvent.click(screen.getByRole('button', { name: '连接' }))
     const danmakuInput = screen.getByLabelText('弹幕房间号')
     fireEvent.change(danmakuInput, { target: { value: '21470454' } })

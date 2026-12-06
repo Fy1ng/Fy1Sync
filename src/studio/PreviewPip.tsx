@@ -8,7 +8,8 @@
  * stage-relative position and width persist across reloads.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createChatAnimationDeferrer } from '../app/hooks'
 import { useSession } from '../app/SessionContext'
 import { TWITCH_COMMERCIAL_BREAK_BADGE, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
 import type { SourceRole } from '../core/types'
@@ -23,6 +24,14 @@ import {
   type StageInsets,
 } from '../ui/floatingWindow'
 import { Icon } from './kit'
+import {
+  canAnimateElement,
+  cancelSlotGhost,
+  EASE_EXIT,
+  EASE_OUT,
+  scheduleSlotGhost,
+  snapshotVisualToCanvas,
+} from './motion'
 import { ROLE_LABEL } from './sources'
 
 export const PREVIEW_WINDOW_STORAGE_KEY = 'studio.previewWindow.v1'
@@ -86,6 +95,7 @@ export function PreviewPip({
   fitStage = false,
   safeInsets,
   resetToken = 0,
+  shouldSuppressExitGhost,
   commercialBreak = false,
   statusBadge = null,
   onSwap,
@@ -99,6 +109,8 @@ export function PreviewPip({
   fitStage?: boolean
   safeInsets?: StageInsets
   resetToken?: number
+  /** Evaluated synchronously on unmount so popping out to a desktop window skips the hide ghost. */
+  shouldSuppressExitGhost?: () => boolean
   commercialBreak?: boolean
   statusBadge?: PreviewStatusBadge | null
   onSwap: () => void
@@ -113,6 +125,12 @@ export function PreviewPip({
   const [saved, setSaved] = useState<AspectWindow | null>(() => loadPreviewWindow())
   const [draft, setDraft] = useState<AspectWindow | null>(null)
   const prevResetToken = useRef(resetToken)
+  const pendingResetRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null)
+  const windowAnimationsRef = useRef<Set<Animation>>(new Set())
+  const roleRef = useRef(role)
+  roleRef.current = role
+  const suppressExitGhostRef = useRef(shouldSuppressExitGhost)
+  suppressExitGhostRef.current = shouldSuppressExitGhost
   const suppressClick = useRef(false)
   const suppressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -127,39 +145,161 @@ export function PreviewPip({
     frame: number | null
   } | null>(null)
 
+  const cancelWindowAnimations = useCallback(() => {
+    for (const anim of windowAnimationsRef.current) {
+      try { anim.cancel() } catch { /* Ignore finished animations. */ }
+    }
+    windowAnimationsRef.current.clear()
+    if (rootRef.current) rootRef.current.style.transformOrigin = ''
+  }, [])
+
+  const trackWindowAnimation = useCallback((anim: Animation, clearOrigin = false): void => {
+    windowAnimationsRef.current.add(anim)
+    const forget = (): void => {
+      windowAnimationsRef.current.delete(anim)
+      if (clearOrigin && windowAnimationsRef.current.size === 0 && rootRef.current) {
+        rootRef.current.style.transformOrigin = ''
+      }
+    }
+    anim.onfinish = forget
+    anim.oncancel = forget
+  }, [])
+
   const clearStageDragging = useCallback(() => {
     stageRef.current?.removeAttribute('data-window-dragging')
     rootRef.current?.removeAttribute('data-dragging')
   }, [stageRef])
 
   useEffect(() => () => {
+    cancelWindowAnimations()
     if (gesture.current?.frame != null) cancelAnimationFrame(gesture.current.frame)
     if (suppressTimer.current !== null) clearTimeout(suppressTimer.current)
     gesture.current = null
     clearStageDragging()
-  }, [clearStageDragging])
+  }, [cancelWindowAnimations, clearStageDragging])
 
-  useEffect(() => {
+  // Enter animation + StrictMode-safe hide exit ghost (snaps one static frame without detaching `<video>`).
+  useLayoutEffect(() => {
+    const stageNode = stageRef.current
+    const node = rootRef.current
+    cancelSlotGhost(stageNode, 'pip')
+    if (node && canAnimateElement(node)) {
+      cancelWindowAnimations()
+      trackWindowAnimation(node.animate(
+        [
+          { opacity: 0, transform: 'scale(0.92) translateY(8px)' },
+          { opacity: 1, transform: 'scale(1) translateY(0)' },
+        ],
+        { duration: 170, easing: EASE_OUT },
+      ))
+    }
+    return () => {
+      cancelWindowAnimations()
+      if (suppressExitGhostRef.current?.() || !stageNode || !stageNode.isConnected || !node) return
+      const s = stageNode.getBoundingClientRect()
+      const p = node.getBoundingClientRect()
+      if (s.width <= 0 || s.height <= 0 || p.width <= 0 || p.height <= 0) return
+      const left = p.left - s.left
+      const top = p.top - s.top
+      const width = p.width
+      const height = p.height
+      const labelText = ROLE_LABEL[roleRef.current]
+      const frame = snapshotVisualToCanvas(session.engine.element(roleRef.current), width, height)
+      scheduleSlotGhost(stageNode, 'pip', () => {
+        const ghost = document.createElement('div')
+        ghost.className = 'floating-exit-ghost pip-exit-ghost'
+        ghost.setAttribute('aria-hidden', 'true')
+        ;(ghost as HTMLElement & { inert?: boolean }).inert = true
+        ghost.style.left = `${left}px`
+        ghost.style.top = `${top}px`
+        ghost.style.width = `${width}px`
+        ghost.style.height = `${height}px`
+        if (frame) {
+          frame.className = 'media-element'
+          ghost.appendChild(frame)
+        }
+        const badge = document.createElement('span')
+        badge.className = 'pip-label'
+        badge.textContent = labelText
+        ghost.appendChild(badge)
+        stageNode.appendChild(ghost)
+        if (!canAnimateElement(ghost)) {
+          ghost.remove()
+          return null
+        }
+        const anim = ghost.animate(
+          [
+            { opacity: 1, transform: 'scale(1) translateY(0)' },
+            { opacity: 0, transform: 'scale(0.92) translateY(6px)' },
+          ],
+          { duration: 150, easing: EASE_EXIT, fill: 'forwards' },
+        )
+        return { root: ghost, animations: [anim], timeoutMs: 150 }
+      })
+    }
+  }, [cancelWindowAnimations, session, stageRef, trackWindowAnimation])
+
+  useLayoutEffect(() => {
     if (prevResetToken.current === resetToken) return
     prevResetToken.current = resetToken
+    cancelWindowAnimations()
     if (gesture.current?.frame != null) cancelAnimationFrame(gesture.current.frame)
     gesture.current = null
-    if (rootRef.current) rootRef.current.style.transform = ''
+    const node = rootRef.current
+    if (node) {
+      node.style.transform = ''
+      if (saved !== null) {
+        const rect = node.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) {
+          pendingResetRectRef.current = { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+        }
+      }
+    }
     clearStageDragging()
     setDraft(null)
     setSaved(null)
     onPlacedChange?.(false)
-  }, [clearStageDragging, onPlacedChange, resetToken])
+  }, [cancelWindowAnimations, clearStageDragging, onPlacedChange, resetToken, saved])
+
+  // After `saved` clears back to default corner layout, glide smoothly from the pre-reset rect.
+  useLayoutEffect(() => {
+    if (saved !== null || !pendingResetRectRef.current) return
+    const before = pendingResetRectRef.current
+    pendingResetRectRef.current = null
+    const node = rootRef.current
+    if (!node || !canAnimateElement(node)) return
+    const after = node.getBoundingClientRect()
+    if (after.width <= 0 || after.height <= 0) return
+    const dx = before.left - after.left
+    const dy = before.top - after.top
+    const sx = before.width / after.width
+    const sy = before.height / after.height
+    if (Math.hypot(dx, dy) <= 1 && Math.abs(sx - 1) <= 0.01 && Math.abs(sy - 1) <= 0.01) return
+    cancelWindowAnimations()
+    node.style.transformOrigin = 'top left'
+    trackWindowAnimation(node.animate(
+      [
+        { transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})` },
+        { transform: 'translate(0, 0) scale(1, 1)' },
+      ],
+      { duration: 240, easing: EASE_OUT },
+    ), true)
+  }, [saved, cancelWindowAnimations, trackWindowAnimation])
 
   useEffect(() => {
     const node = stageRef.current
     if (!node) return
-    const measure = (): void => setStage({ width: node.clientWidth, height: node.clientHeight })
+    const measure = (): void => {
+      const width = node.clientWidth
+      const height = node.clientHeight
+      setStage(current => (current.width === width && current.height === height ? current : { width, height }))
+    }
+    const deferrer = createChatAnimationDeferrer(() => stageRef.current, measure)
     measure()
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(measure)
+    if (typeof ResizeObserver === 'undefined') return () => deferrer.cancel()
+    const observer = new ResizeObserver(deferrer.runOrDefer)
     observer.observe(node)
-    return () => observer.disconnect()
+    return () => { deferrer.cancel(); observer.disconnect() }
   }, [stageRef])
 
   const aspect = (() => {
@@ -276,6 +416,8 @@ export function PreviewPip({
 
   const beginMove = (event: React.PointerEvent<HTMLButtonElement>): void => {
     if (event.button !== 0 || stage.width <= 0 || stage.height <= 0) return
+    // Synchronously cancel enter/reset WAAPI transforms BEFORE measuring baseline geometry.
+    cancelWindowAnimations()
     gesture.current = {
       mode: 'move',
       pointerId: event.pointerId,
@@ -293,6 +435,7 @@ export function PreviewPip({
     event.preventDefault()
     event.stopPropagation()
     try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* Synthetic pointer in tests. */ }
+    cancelWindowAnimations()
     const origin = measureCurrentWindow()
     markDragging()
     setDraft(origin)
@@ -310,12 +453,13 @@ export function PreviewPip({
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
     if (stage.width <= 0 || stage.height <= 0) return
-    const current = measureCurrentWindow()
     if (event.key === '+' || event.key === '=' || event.key === '-' || event.key === '_') {
       const grow = event.key === '+' || event.key === '='
       const step = event.shiftKey ? 0.04 : 0.015
       event.preventDefault()
       event.stopPropagation()
+      cancelWindowAnimations()
+      const current = measureCurrentWindow()
       commit(clampAspectWindow({ ...current, width: current.width + (grow ? step : -step) }, stage, aspect, PREVIEW_WIDTH_BOUNDS, safeInsets))
       return
     }
@@ -326,6 +470,8 @@ export function PreviewPip({
       if (!widthDelta) return
       event.preventDefault()
       event.stopPropagation()
+      cancelWindowAnimations()
+      const current = measureCurrentWindow()
       commit(clampAspectWindow({ ...current, width: current.width + widthDelta }, stage, aspect, PREVIEW_WIDTH_BOUNDS, safeInsets))
       return
     }
@@ -335,6 +481,8 @@ export function PreviewPip({
     if (!d) return
     event.preventDefault()
     event.stopPropagation()
+    cancelWindowAnimations()
+    const current = measureCurrentWindow()
     commit(clampAspectWindow({ ...current, x: current.x + d[0], y: current.y + d[1] }, stage, aspect, PREVIEW_WIDTH_BOUNDS, safeInsets))
   }
 
@@ -354,6 +502,7 @@ export function PreviewPip({
     <div
       ref={rootRef}
       className="pip"
+      data-tour="preview-pip"
       data-role={role}
       data-placed={placed ? 'true' : undefined}
       data-status-tone={statusBadge?.tone}

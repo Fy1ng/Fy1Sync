@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apiClient } from '../app/apiClient'
 import type { BufferState } from '../../electron/bufferManager'
@@ -7,7 +7,7 @@ import { SessionProvider } from '../app/SessionContext'
 import { primeMediaElement } from '../test/setup'
 import { Intake } from './Intake'
 import { SourceChip } from './SourceChip'
-import { reorderSavedRooms, resetSavedRooms, type SavedRoom } from './savedRooms'
+import { resetSavedRooms, type SavedRoom } from './savedRooms'
 import { SourceLoaderProvider, useSourceLoader } from './sources'
 
 let session: Session
@@ -214,11 +214,11 @@ describe('source attachment and intake drafts', () => {
     }
   })
 
-  it('clears a submitted bare room immediately and restores it and its platform on failure', async () => {
+  it('clears a submitted commentary bare room immediately and restores it and its platform on failure', async () => {
     const { resolve, fail } = deferResolveFailure()
     const close = vi.fn()
     mount(<Intake onClose={close} onSchedule={() => {}} />)
-    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    fireEvent.click(screen.getByRole('radio', { name: /解说/ }))
     const field = screen.getByRole('textbox', { name: '直播间链接' })
     fireEvent.change(field, { target: { value: '12345' } })
     fireEvent.click(screen.getByRole('radio', { name: '哔哩哔哩' }))
@@ -231,69 +231,108 @@ describe('source attachment and intake drafts', () => {
     expect(screen.getByRole('radio', { name: '哔哩哔哩' })).toBeChecked()
     fireEvent.click(screen.getByRole('button', { name: '添加' }))
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
-    expect(resolve.mock.calls[1]?.slice(0, 3)).toEqual(['12345', 'bilibili', 'official'])
+    expect(resolve.mock.calls[1]?.slice(0, 3)).toEqual(['12345', 'bilibili', 'commentary'])
     expect(close).not.toHaveBeenCalled()
   })
 
-  it.each(['edit', 'switch', 'switch-back'] as const)('does not restore an old submission after a draft %s', async (mode) => {
+  it('auto-selects 解说 after adding 画面 on Intake regardless of whether 画面 succeeds or fails (manual and external)', async () => {
     const { fail } = deferResolveFailure()
-    mount(<Intake onClose={vi.fn()} onSchedule={() => {}} />)
+    let loader!: ReturnType<typeof useSourceLoader>
+    function Harness() {
+      loader = useSourceLoader()
+      return <Intake onClose={vi.fn()} onSchedule={() => {}} />
+    }
+    mount(<Harness />)
+
+    // 1. Manual 画面 submission -> keeps 取消载入 while resolving, then auto-selects 解说 even when 画面 fails without leaking text.
     fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
     const field = screen.getByRole('textbox', { name: '直播间链接' })
     fireEvent.change(field, { target: { value: '12345' } })
     fireEvent.click(screen.getByRole('radio', { name: '哔哩哔哩' }))
     fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    expect(screen.getByRole('button', { name: '取消载入' })).toBeInTheDocument()
+    await act(async () => { fail() })
+    await screen.findByRole('alert')
+    expect(screen.getByRole('radio', { name: /^解说/ })).toBeChecked()
+    expect(field).toHaveValue('')
+
+    // 2. External 画面 addition (e.g. from CS2 赛程) that fails -> also auto-selects 解说.
+    fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
+    expect(screen.getByRole('radio', { name: /^画面/ })).toBeChecked()
+    await act(async () => {
+      await loader.loadInput('official', 'https://www.twitch.tv/pgl')
+    })
+    expect(screen.getByRole('radio', { name: /^解说/ })).toBeChecked()
+    expect(field).toHaveValue('')
+  })
+
+  it.each(['edit', 'switch', 'switch-back'] as const)('does not restore an old submission after a draft %s', async (mode) => {
+    const { fail } = deferResolveFailure()
+    mount(<Intake onClose={vi.fn()} onSchedule={() => {}} />)
+    fireEvent.click(screen.getByRole('radio', { name: /^解说/ }))
+    const field = screen.getByRole('textbox', { name: '直播间链接' })
+    fireEvent.change(field, { target: { value: '12345' } })
+    fireEvent.click(screen.getByRole('radio', { name: '哔哩哔哩' }))
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
     if (mode !== 'edit') {
-      fireEvent.click(screen.getByRole('radio', { name: /^解说/ }))
+      fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
       expect(field).toHaveValue('')
-      if (mode === 'switch-back') fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
+      if (mode === 'switch-back') fireEvent.click(screen.getByRole('radio', { name: /^解说/ }))
     } else fireEvent.change(field, { target: { value: '67890' } })
     await act(async () => { fail() })
     expect(field).toHaveValue(mode === 'edit' ? '67890' : '')
     expect(screen.queryByRole('radio', { name: '哔哩哔哩', checked: true })).toBeNull()
   })
 
-  it('fills the source panel from a failed favorite so it can be retried there', async () => {
-    const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: false, code: 'test', message: '载入失败' })
-    mount(<SourceChip role="official" />)
-    fireEvent.click(screen.getByRole('button', { name: '画面：未载入' }))
-    fireEvent.click(await screen.findByRole('button', { name: /测试收藏/ }))
-    await screen.findByRole('alert')
-    expect(screen.getByRole('textbox', { name: '画面链接' })).toHaveValue('12345')
-    expect(screen.getByRole('radio', { name: '虎牙' })).toBeChecked()
-    fireEvent.click(screen.getByRole('button', { name: '载入' }))
-    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
-    expect(resolve.mock.calls[1]?.slice(0, 3)).toEqual(['https://www.huya.com/12345', 'huya', 'official'])
-  })
-
-  it('loads a bare YouTube video ID from the quick favorites list as its watch URL and highlights only the active stage', async () => {
-    const channelId = 'UC1234567890123456789012'
-    const channelUrl = `https://www.youtube.com/channel/${channelId}/live`
-    const stageA: SavedRoom = {
-      id: 'yt-a', role: 'official', platform: 'youtube', input: 'https://youtu.be/StageA12345', label: 'A 舞台', savedAt: 2,
-      metadata: { roomId: channelId, url: channelUrl, nickname: 'PGL', title: 'PGL Stream A', avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 2 },
-    }
-    const stageB: SavedRoom = {
-      id: 'yt-b', role: 'official', platform: 'youtube', input: 'StageB67890', label: 'B 舞台', savedAt: 1,
-      metadata: { roomId: channelId, url: channelUrl, nickname: 'PGL', title: 'PGL Stream B', avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: null, startTimeSource: null, collectedAt: 1 },
-    }
-    vi.spyOn(apiClient, 'feature').mockImplementation(async (method) => ({ ok: true, value: method === 'listSavedRooms' ? [stageA, stageB] : {} }) as never)
-    const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: false, code: 'test', message: '载入失败' })
+  it('keeps the SourceChip popover streamlined without schedule, quick favorites, danmaku room, or standard-platform direct options', async () => {
     await act(async () => {
-      await session.loadSource('official', { kind: 'progressive', url: direct, input: 'https://www.youtube.com/watch?v=StageA12345', label: 'YouTube 直播', loop: false, viaProxy: true, platform: 'youtube' })
+      await session.loadSource('official', {
+        kind: 'hls',
+        url: 'app://app/media/twitch',
+        input: 'https://www.twitch.tv/pgl',
+        label: 'Twitch · pgl',
+        loop: false,
+        viaProxy: false,
+        platform: 'twitch',
+      })
       primeMediaElement(session.engine.element('official'))
+      session.connectDanmaku('douyu:6657')
     })
-    mount(<SourceChip role="official" />)
-    fireEvent.click(screen.getByRole('button', { name: /^画面：/ }))
-    const btnA = await screen.findByRole('button', { name: /PGL Stream A/ })
-    const btnB = screen.getByRole('button', { name: /PGL Stream B/ })
-    expect(btnA).toHaveAttribute('aria-current', 'true')
-    expect(btnA).toBeDisabled()
-    expect(btnB).not.toHaveAttribute('aria-current')
-    expect(btnB).not.toBeDisabled()
-    fireEvent.click(btnB)
-    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1))
-    expect(resolve.mock.calls[0]?.slice(0, 3)).toEqual(['https://www.youtube.com/watch?v=StageB67890', 'youtube', 'official'])
+    const onTogglePreview = vi.fn()
+    const onResetPreview = vi.fn()
+    mount(
+      <SourceChip
+        role="official"
+        previewToggle={{ visible: true, onChange: onTogglePreview, canReset: true, onReset: onResetPreview }}
+        popoutControl={{ active: false, onOpen: vi.fn(), onDock: vi.fn() }}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '画面：Twitch · pgl' }))
+    act(() => {
+      bufferEvent({ role: 'official', state: 'ready', seconds: 71.1 })
+      session.flush()
+    })
+    expect(screen.queryByRole('button', { name: '打开赛程' })).toBeNull()
+    expect(screen.queryByRole('list', { name: '画面收藏列表' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '更换房间' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '纯流选项' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '登录 Twitch' })).toBeNull()
+    expect(screen.queryByText('小画面位置')).toBeNull()
+    expect(screen.queryByText(/本地缓冲可用/)).toBeNull()
+
+    const resetButton = screen.getByRole('button', { name: '重置位置' })
+    const previewSwitch = screen.getByRole('switch', { name: '显示小画面' })
+    expect(resetButton.closest('.preview-toggle-row')).toBe(previewSwitch.closest('.preview-toggle-row'))
+    fireEvent.click(resetButton)
+    expect(onResetPreview).toHaveBeenCalledOnce()
+    fireEvent.click(previewSwitch)
+    expect(onTogglePreview).toHaveBeenCalledWith(false)
+
+    // Entering a direct stream URL reveals pure-stream options on demand.
+    fireEvent.change(screen.getByRole('textbox', { name: '画面链接' }), {
+      target: { value: 'https://cdn.example.com/live/main.m3u8' },
+    })
+    expect(screen.getByRole('button', { name: '纯流选项' })).toBeInTheDocument()
   })
 
   it.each(['draft', 'loading'] as const)('does not close for a first frame with the other side %s', async mode => {
@@ -329,35 +368,5 @@ describe('source attachment and intake drafts', () => {
     expect(container.querySelector('input[type="file"]')).toBeNull()
     expect(screen.queryByText('本地文件')).toBeNull()
     expect(screen.queryByText(/支持将视频文件拖入窗口|已拖入/)).toBeNull()
-  })
-
-  it('displays SavedList in persisted custom order and updates immediately after reordering', async () => {
-    const first: SavedRoom = { id: 'o1', role: 'official', platform: 'douyu', input: '100', label: '画面收藏一', savedAt: 100 }
-    const comment: SavedRoom = { id: 'c1', role: 'commentary', platform: 'bilibili', input: '200', label: '解说收藏一', savedAt: 200 }
-    const second: SavedRoom = { id: 'o2', role: 'official', platform: 'huya', input: '300', label: '画面收藏二', savedAt: 300 }
-    let current = [first, comment, second]
-    vi.spyOn(apiClient, 'feature').mockImplementation(async (method, args) => {
-      if (method === 'listSavedRooms') return { ok: true, value: structuredClone(current) } as never
-      if (method === 'reorderSavedRooms') {
-        const { ids } = args as { ids: string[] }
-        const byId = new Map(current.map(room => [room.id, room]))
-        current = ids.map(id => byId.get(id)!).filter(Boolean)
-        return { ok: true, value: structuredClone(current) } as never
-      }
-      return { ok: true, value: {} } as never
-    })
-
-    mount(<SourceChip role="official" />)
-    fireEvent.click(screen.getByRole('button', { name: '画面：未载入' }))
-    const list = await screen.findByRole('list', { name: '画面收藏列表' })
-    const names = () => within(list).getAllByRole('button').map(button => button.textContent)
-    expect(names().map(text => text?.includes('画面收藏一'))).toEqual([true, false])
-    expect(names().map(text => text?.includes('画面收藏二'))).toEqual([false, true])
-
-    await act(async () => {
-      expect(await reorderSavedRooms(['o2', 'c1', 'o1'])).toBeNull()
-    })
-    expect(names().map(text => text?.includes('画面收藏二'))).toEqual([true, false])
-    expect(names().map(text => text?.includes('画面收藏一'))).toEqual([false, true])
   })
 })

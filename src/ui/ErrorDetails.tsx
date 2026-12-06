@@ -1,27 +1,46 @@
-import { useCallback, useId, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { displayError, errorDetails, errorMessage, shouldShowErrorDetails, type DisplayError, type ErrorDetails as ErrorFields } from '../core/errorDetails'
 import './errorDetails.css'
 
-function useErrorDetailsDisclosure(error: unknown, summary?: string, onOpenChange?: (open: boolean) => void) {
-  const [open, setOpen] = useState(false)
+function useErrorDetailsDisclosure(error: unknown, summary?: string, onOpenChange?: (open: boolean) => void, controlledOpen?: boolean) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
+  const open = controlledOpen !== undefined ? controlledOpen : uncontrolledOpen
   const [copied, setCopied] = useState(false)
   const [copyError, setCopyError] = useState<DisplayError | null>(null)
+  const mountedRef = useRef(true)
+  const copyGenerationRef = useRef(0)
   const id = useId()
   const fields = errorDetails(error)
   const visible = shouldShowErrorDetails(error, fields, summary)
   const content = visible ? JSON.stringify(fields, null, 2) : ''
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      copyGenerationRef.current += 1
+    }
+  }, [])
+  useEffect(() => {
+    copyGenerationRef.current += 1
+    setCopied(false)
+    setCopyError(null)
+  }, [open, content])
   const toggle = () => {
     const next = !open
-    setOpen(next)
+    copyGenerationRef.current += 1
+    if (controlledOpen === undefined) setUncontrolledOpen(next)
     onOpenChange?.(next)
     setCopied(false)
     setCopyError(null)
   }
   const copy = () => {
+    const generation = ++copyGenerationRef.current
     void Promise.resolve().then(() => navigator.clipboard.writeText(content)).then(() => {
+      if (!mountedRef.current || copyGenerationRef.current !== generation) return
       setCopied(true)
       setCopyError(null)
     }, caught => {
+      if (!mountedRef.current || copyGenerationRef.current !== generation) return
       setCopied(false)
       setCopyError(displayError(caught, '复制失败，可选择下方内容手动复制'))
     })
@@ -47,8 +66,14 @@ function ErrorDetailsPanel({ id, copied, copyError, content, onCopy }: {
 }
 
 /** Each error owns its fields, so concurrent operations with the same summary cannot be confused. */
-export function ErrorDetailsButton({ error, summary, label = '查看原始错误', onOpenChange }: { error: unknown; summary?: string; label?: string; onOpenChange?: (open: boolean) => void }): React.ReactNode {
-  const state = useErrorDetailsDisclosure(error, summary, onOpenChange)
+export function ErrorDetailsButton({ error, summary, label = '查看原始错误', onOpenChange, open }: {
+  error: unknown
+  summary?: string
+  label?: string
+  onOpenChange?: (open: boolean) => void
+  open?: boolean
+}): React.ReactNode {
+  const state = useErrorDetailsDisclosure(error, summary, onOpenChange, open)
   if (!state.visible) return null
   return <span className="error-details" onClick={event => event.stopPropagation()}>
     <button type="button" className="error-details-toggle" aria-expanded={state.open} aria-controls={state.id} onClick={state.toggle}>

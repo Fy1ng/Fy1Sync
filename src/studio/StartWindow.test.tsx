@@ -11,6 +11,7 @@ import { SETTINGS_KEY, loadSettings } from '../app/settings'
 import { primeMediaElement } from '../test/setup'
 import { StartWindow } from './StartWindow'
 import { Studio } from './Studio'
+import { resetSavedRooms } from './savedRooms'
 
 const sessions: Session[] = []
 const featureListeners = new Set<(event: FeatureEvent) => void>()
@@ -59,6 +60,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  resetSavedRooms()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -329,5 +331,36 @@ describe('decoupled Start Menu and Player windows', () => {
     fireEvent.click(retryBtn)
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(featureSpy).not.toHaveBeenCalledWith('dispatchPlayerAction', expect.objectContaining({ kind: 'load-input' }))
+  })
+
+  it('hosts saved-room live notices and session notices in the unified top-right bar and syncs system notice preference', async () => {
+    const featureSpy = vi.spyOn(apiClient, 'feature')
+    const session = makeSession()
+    render(<SessionProvider session={session}><StartWindow /></SessionProvider>)
+
+    expect(featureSpy).toHaveBeenCalledWith('setSavedRoomSystemNotice', { enabled: session.snapshot.settings.savedRoomSystemNotice })
+
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({
+          topic: 'saved-room-live',
+          data: {
+            id: 'fav-1',
+            platform: 'douyu',
+            name: '收藏主播',
+            title: '决赛直播中',
+            avatarUrl: null,
+            url: 'https://www.douyu.com/6657',
+            at: Date.now(),
+          },
+        })
+      }
+      session.notice('warn', '暂未对上，若两路差几十秒请多播一会儿再试')
+      session.flush()
+    })
+
+    const region = screen.getByRole('region', { name: '通知栏' })
+    expect(region).toContainElement(screen.getByRole('status', { name: '收藏主播（斗鱼）已开播' }))
+    expect(region).toHaveTextContent('暂未对上，若两路差几十秒请多播一会儿再试')
   })
 })

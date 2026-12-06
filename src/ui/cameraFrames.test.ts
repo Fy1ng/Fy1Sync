@@ -55,6 +55,46 @@ describe('local color camera sampling', () => {
     vi.unstubAllGlobals()
   })
 
+  it('tracks full 60fps animation frames when presentation callbacks are occluded while yielding to live rVFC', () => {
+    let animation: FrameRequestCallback | undefined
+    vi.stubGlobal('requestAnimationFrame', vi.fn((next: FrameRequestCallback) => { animation = next; return 11 }))
+    vi.stubGlobal('cancelAnimationFrame', vi.fn())
+    const receive = vi.fn()
+    const stop = watchCameraFrames(video, receive, { previewFallback: true })
+    expect(receive).toHaveBeenCalledTimes(1)
+
+    // Occluded video: rVFC never fires, so every 16ms rAF with advancing currentTime paints smoothly.
+    time = 0.016
+    animation?.(16)
+    time = 0.033
+    animation?.(33)
+    time = 0.05
+    animation?.(50)
+    expect(receive).toHaveBeenCalledTimes(4)
+    expect(receive).toHaveBeenLastCalledWith(0.05)
+
+    // Same currentTime (paused or display faster than video): zero redundant paints.
+    animation?.(66)
+    expect(receive).toHaveBeenCalledTimes(4)
+
+    // Once rVFC resumes actively, rAF yields for < 60ms so rVFC stays the single frame source.
+    time = 0.066
+    callback?.(100, { mediaTime: 0.066 } as VideoFrameCallbackMetadata)
+    expect(receive).toHaveBeenCalledTimes(5)
+    time = 0.074
+    animation?.(116)
+    expect(receive).toHaveBeenCalledTimes(5)
+
+    // If rVFC stalls again (>= 60ms), rAF seamlessly takes back over.
+    time = 0.133
+    animation?.(165)
+    expect(receive).toHaveBeenCalledTimes(6)
+    expect(receive).toHaveBeenLastCalledWith(0.133)
+
+    stop()
+    vi.unstubAllGlobals()
+  })
+
   it('keeps analysis on decoded callbacks instead of adopting the preview-only recovery path', () => {
     const animation = vi.fn()
     vi.stubGlobal('requestAnimationFrame', animation)

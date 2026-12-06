@@ -329,9 +329,18 @@ describe('secondary preview popout window', () => {
       720,
     )
 
-    // Clicking 收回主窗口 inside the popout closes it, releases canvas/rAF/listeners, and restores PreviewPip.
+    // Swapping via the topbar fused swap button keeps the topbar dock-back button active and clicking it docks cleanly.
+    fireEvent.click(screen.getByRole('button', { name: '切换主副画面' }))
+    await waitFor(() => expect(session.snapshot.mainRole).toBe('official'))
+    await waitFor(() => expect(popoutScope.getByText('解说')).toBeInTheDocument())
+    const dockBackAfterSwap = screen.getByRole('button', { name: '收回独立小画面' })
+    expect(dockBackAfterSwap).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '切换主副画面' }))
+    await waitFor(() => expect(session.snapshot.mainRole).toBe('commentary'))
+
+    // Clicking 收回独立小画面 right beside the fused capsule closes the popout, releases resources, and restores PreviewPip.
     const mirroredCanvas = fakePopout.getCanvas()!
-    fireEvent.click(popoutScope.getByRole('button', { name: '收回主窗口' }))
+    fireEvent.click(screen.getByRole('button', { name: '收回独立小画面' }))
     expect(fakePopout.close).toHaveBeenCalledOnce()
     await waitFor(() => expect(container.querySelector('.pip')).not.toBeNull())
     expect(screen.queryByRole('button', { name: '收回独立小画面' })).toBeNull()
@@ -938,7 +947,8 @@ describe('secondary preview popout window', () => {
     const winScope = within(winPopout.document.body)
     expect(await winScope.findByRole('button', { name: '最小化' })).toBeInTheDocument()
     expect(winScope.getByRole('button', { name: '最大化' })).toBeInTheDocument()
-    expect(winScope.getByRole('button', { name: '关闭' })).toBeInTheDocument()
+    expect(winScope.getByRole('button', { name: '关闭并收回主窗口' })).toBeInTheDocument()
+    expect(winScope.queryByRole('button', { name: '收回主窗口' })).toBeNull()
     expect(winPopout.document.querySelector('.popout-titlebar')).toHaveAttribute('data-platform', 'other')
     expect(winPopout.document.querySelector('.popout-fs-bar')).toBeNull()
     expect(winScope.getByText('Fy1Sync')).toBeInTheDocument()
@@ -975,6 +985,7 @@ describe('secondary preview popout window', () => {
       }
     })
     expect(winScope.queryByRole('button', { name: '最小化' })).toBeNull()
+    expect(winScope.getByRole('button', { name: '收回主窗口' })).toBeInTheDocument()
     expect(container.querySelector('.pip')).toBeNull()
     expect(winPopout.close).not.toHaveBeenCalled()
 
@@ -992,7 +1003,7 @@ describe('secondary preview popout window', () => {
     await waitFor(() => expect(macPopout.document.querySelector('.popout-titlebar')).toHaveAttribute('data-platform', 'mac'))
     expect(macScope.queryByRole('button', { name: '最小化' })).toBeNull()
     expect(macScope.queryByRole('button', { name: '最大化' })).toBeNull()
-    expect(macScope.queryByRole('button', { name: '关闭' })).toBeNull()
+    expect(macScope.queryByRole('button', { name: '关闭并收回主窗口' })).toBeNull()
     expect(macScope.getByRole('button', { name: '收回主窗口' })).toBeInTheDocument()
     macRender.unmount()
   })
@@ -1155,7 +1166,7 @@ describe('secondary preview popout window', () => {
     // 1. Open Popout A and click caption close (leaving its IPC promise pending).
     fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
     const scopeA = within(popoutA.document.body)
-    const closeBtnA = await scopeA.findByRole('button', { name: '关闭' })
+    const closeBtnA = await scopeA.findByRole('button', { name: '关闭并收回主窗口' })
     fireEvent.click(closeBtnA)
     expect(closeCalls).toBe(1)
 
@@ -1166,7 +1177,7 @@ describe('secondary preview popout window', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
     const scopeB = within(popoutB.document.body)
-    const closeBtnB = await scopeB.findByRole('button', { name: '关闭' })
+    const closeBtnB = await scopeB.findByRole('button', { name: '关闭并收回主窗口' })
     expect(container.querySelector('.pip')).toBeNull()
 
     // 3. Now Popout A's stale caption-close IPC settles with failure: Popout B MUST stay alive and untouched.
@@ -1242,7 +1253,7 @@ describe('secondary preview popout window', () => {
       fireEvent.click(screen.getByRole('button', { name: 'open-popout' }))
       await act(async () => { await Promise.resolve(); await Promise.resolve() })
       const scope = within(fakePopout.document.body)
-      fireEvent.click(scope.getByRole('button', { name: '关闭' }))
+      fireEvent.click(scope.getByRole('button', { name: '关闭并收回主窗口' }))
 
       // Interleave native OS close + synchronous external-store re-render before state commit + 500ms closed poll + late failed IPC fallback.
       act(() => {

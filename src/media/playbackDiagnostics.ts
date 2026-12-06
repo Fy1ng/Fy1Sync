@@ -78,6 +78,10 @@ export interface PlaybackStallSummary {
   category: PlaybackDiagnosticCategory
   hint: string
   ongoing: boolean
+  /** Wall-clock timestamp (ms, same clock as `record` input `at`) when the stall started. */
+  startedAt?: number
+  /** Wall-clock timestamp (ms) when the stall ended, or `null` while ongoing. */
+  endedAt?: number | null
 }
 
 interface Stall extends PlaybackStallSummary {
@@ -543,7 +547,20 @@ export class PlaybackDiagnostics {
 
   summary(role: SourceRole): PlaybackStallSummary | null {
     const stall = this.roles[role].lastStall
-    return stall ? { durationMs: stall.durationMs, category: stall.category, hint: stall.hint, ongoing: stall.ongoing } : null
+    if (!stall) return null
+    const origin = this.origin
+    return {
+      durationMs: stall.durationMs,
+      category: stall.category,
+      hint: stall.hint,
+      ongoing: stall.ongoing,
+      ...(origin !== null
+        ? {
+            startedAt: origin + stall.start.at,
+            endedAt: stall.end ? origin + stall.end.at : null,
+          }
+        : {}),
+    }
   }
 
   smoothness(role: SourceRole): PlaybackSmoothnessDiagnosis | null {

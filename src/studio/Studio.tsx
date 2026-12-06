@@ -7,7 +7,7 @@
  * big picture and the small one relocates live elements instead of remounting them.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { useChromeInsets, useDockFold, useFullscreen, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
@@ -32,6 +32,7 @@ import { DanmakuStage } from './DanmakuStage'
 import { usePlaybackHeartbeat } from './insights/RoomInsights'
 import { Intake } from './Intake'
 import { Icon, popoverTrigger } from './kit'
+import { canAnimateElement, EASE_SPRING } from './motion'
 import { PipButton } from './PipButton'
 import { CastButton } from './CastButton'
 import { clearPreviewWindow, loadPreviewWindow, PreviewPip } from './PreviewPip'
@@ -39,7 +40,6 @@ import { useSecondaryPopout } from './SecondaryPopout'
 import type { RecordsTab } from './records/DanmakuRecords'
 import { ScheduleSheet } from './schedule/ScheduleSheet'
 import { prefetchSchedule } from './schedule/store'
-import { ErrorText } from '../ui/ErrorDetails'
 import { setNoticeSink, syncLiveNotices } from './douyu/followingNotices'
 import { SettingsSheet, type SettingsSection, type SettingsTarget } from './SettingsSheet'
 import { SourceChip } from './SourceChip'
@@ -60,25 +60,52 @@ import {
   type ReconcileQuickSwitchInput,
 } from './cameraQuickSwitch'
 import { ADD_STREAM_POPOVER, ExtraStreams } from './streams/ExtraStreams'
-import { AutoAlign, HuyaFallbackPrompt, nudgeStepFor, PlaybackRecoveryPrompt, startAutoAlign, SyncCapsule, useNudge } from './sync'
+import { AutoAlign, buildHuyaFallbackNotice, buildPlaybackRecoveryNotice, nudgeStepFor, startAutoAlign, SyncCapsule, useNudge } from './sync'
 import { PeerSyncControl } from './peerSync'
 import { useComposer } from './composer'
-import { Toasts } from './Toasts'
+import { NotificationCenter, type PersistentNotice } from './NotificationCenter'
 import { QualityMenu } from './QualityMenu'
 import { PlaybackStatsHud, PlaybackStatsToggle } from './PlaybackStatsHud'
 import { DanmakuSwitch, PlayButton, Timeline, Volumes } from './transport'
 import './studio.css'
 import { remember, remembered } from '../app/remembered'
 import { EmbeddedLoginOverlay, useEmbeddedLoginState } from './login/EmbeddedLogin'
+import { BrowserLoginImportProvider } from './login/BrowserLoginImport'
 import { Favorites } from './favorites/Favorites'
-import { LiveNotices } from './favorites/LiveNotices'
 import { StartupUpdatePrompt } from './about/AppUpdate'
 import { displayMediaInput } from '../core/mediaInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { useDouyuLottery } from './douyu/douyuLottery'
 import { usePlatformRoomActivities } from './PlatformRoomActivities'
+import { OnboardingTour } from './OnboardingTour'
+import { useOnboarding } from './useOnboarding'
 
 const ZERO_INSETS: StageInsets = { top: 0, bottom: 0 }
+const DRAWER_EXPAND_Y_KEY = 'stream-syncer:drawer-expand-y'
+const DRAWER_EXPAND_DEFAULT_Y = 0.36
+const DRAWER_EXPAND_MIN_RATIO = 0.12
+const DRAWER_EXPAND_MAX_RATIO = 0.88
+
+function clampDrawerExpandRatio(value: number): number {
+  return Math.min(DRAWER_EXPAND_MAX_RATIO, Math.max(DRAWER_EXPAND_MIN_RATIO, value))
+}
+
+function loadDrawerExpandY(): number {
+  try {
+    const raw = window.localStorage.getItem(DRAWER_EXPAND_Y_KEY)
+    if (raw !== null) {
+      const parsed = Number(raw)
+      if (Number.isFinite(parsed)) return clampDrawerExpandRatio(parsed)
+    }
+  } catch { /* ignore storage errors */ }
+  return DRAWER_EXPAND_DEFAULT_Y
+}
+
+function saveDrawerExpandY(value: number): void {
+  try {
+    window.localStorage.setItem(DRAWER_EXPAND_Y_KEY, clampDrawerExpandRatio(value).toFixed(4))
+  } catch { /* ignore storage errors */ }
+}
 
 const SHIFT_MODIFIER_ACTIONS: ReadonlySet<ShortcutAction> = new Set([
   'seekBack',
@@ -158,7 +185,10 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   const [cameraUpscale, setCameraUpscale] = useState(INITIAL_UPSCALE_STATE)
   const nudge = useNudge()
   const [intake, setIntake] = useState(false)
+  const [intakeTemporarilyHidden, setIntakeTemporarilyHidden] = useState(false)
+  const [intakeHasRole, setIntakeHasRole] = useState(false)
   const [favorites, setFavorites] = useState(false)
+  const [browserImportOpen, setBrowserImportOpen] = useState(false)
   // The gear reopens 设置 where it was left; links that name a section go there.
   const openSettings = useCallback((section?: SettingsSection, account?: SettingsTarget['account']) =>
     setSettingsAt({ section: section ?? remembered<SettingsSection>('settings:section') ?? 'general', ...(account ? { account } : {}) }), [])
@@ -190,6 +220,20 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   const topbar = useRef<HTMLElement | null>(null)
   const primary = useRef<HTMLDivElement | null>(null)
   const dock = useRef<HTMLElement | null>(null)
+  const drawerExpand = useRef<HTMLButtonElement | null>(null)
+  const [drawerExpandY, setDrawerExpandY] = useState<number>(loadDrawerExpandY)
+  const [draggingDrawerExpand, setDraggingDrawerExpand] = useState(false)
+  const drawerExpandDragRef = useRef<{
+    pointerId: number
+    startY: number
+    startCenterPx: number
+    containerHeight: number
+    minCenterPx: number
+    maxCenterPx: number
+    moved: boolean
+    latestRatio: number
+  } | null>(null)
+  const suppressExpandClickRef = useRef(false)
   // The picture-in-picture, the danmaku panel and the local gift effects all keep clear of
   // the dock, whose height changes as it folds into two rows on a narrow window.
   usePublishedHeight(dock, theater, '--bar-clearance')
@@ -204,7 +248,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     if (!node) return
     // Closing a top-layer popover under the pointer hides the child without firing pointerleave on its bar.
     const syncHover = (event: Event): void => {
-      if ((event as ToggleEvent).newState === 'closed' && !topbar.current?.matches(':hover') && !dock.current?.matches(':hover')) {
+      if ((event as ToggleEvent).newState === 'closed' && !topbar.current?.matches(':hover') && !dock.current?.matches(':hover') && !drawerExpand.current?.matches(':hover')) {
         setOnChrome(false)
       }
     }
@@ -213,8 +257,56 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   }, [])
 
   const switchingQuality = snapshot.qualityBusy.official || snapshot.qualityBusy.commentary
-  const overlayOpen = embeddedLogin !== null || intake || favorites || scheduleOpen || settingsAt !== null || framing || tuning || addingStream
-  const busyChrome = favorites || intake || tuning || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null
+  const hasPlayableStream = snapshot.media.official.status === 'ready' || snapshot.media.commentary.status === 'ready'
+  const empty = snapshot.media.official.status === 'empty' && snapshot.media.commentary.status === 'empty'
+  const intakeBlocking = intake && !intakeTemporarilyHidden
+  const upperModalOpen = embeddedLogin !== null || browserImportOpen || favorites || scheduleOpen || settingsAt !== null || framing || addingStream
+
+  const openIntakeForTour = useCallback(() => {
+    setIntake(true)
+    setIntakeTemporarilyHidden(false)
+  }, [])
+  const restoreIntakeAfterTour = useCallback((keepOpen: boolean) => {
+    setIntakeTemporarilyHidden(false)
+    if (!keepOpen) setIntake(false)
+  }, [])
+  const closeScheduleForTour = useCallback(() => {
+    setScheduleFrom(null)
+  }, [])
+  const closeCameraFramingForTour = useCallback(() => {
+    setFraming(false)
+  }, [])
+  const openStartWindowAsync = useCallback(async (): Promise<boolean> => {
+    if (!splitWindow) return false
+    try {
+      const result = await apiClient.feature('openStartMenu', undefined)
+      return result.ok
+    } catch {
+      return false
+    }
+  }, [splitWindow])
+
+  const onboarding = useOnboarding({
+    surface: splitWindow ? 'split-player' : 'single',
+    intakeVisible: intake,
+    hasPlayableStream,
+    playerEmpty: empty,
+    officialPopulated: snapshot.media.official.status !== 'empty' || loader.state.official.busy,
+    cameraAvailable: camera.available,
+    cameraConfigured: camera.config !== null,
+    openIntakeForTour,
+    setIntakeTemporarilyHidden,
+    restoreIntakeAfterTour,
+    closeScheduleForTour,
+    closeCameraFramingForTour,
+    openStartWindow: openStartWindowAsync,
+  })
+  const tourPaused = embeddedLogin !== null || browserImportOpen || favorites || settingsAt !== null || addingStream
+    || (scheduleOpen && onboarding.step?.dialogLabel !== '赛程')
+    || (framing && onboarding.step?.dialogLabel !== '摄像头小窗')
+
+  const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || scheduleOpen || settingsAt !== null || framing || tuning || addingStream || onboarding.active
+  const busyChrome = empty || draggingDrawerExpand || favorites || browserImportOpen || intakeBlocking || tuning || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
   const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome)
   const isSilentAlignKey = (event: React.KeyboardEvent<HTMLElement>): boolean => {
     if (!snapshot.settings.shortcutsEnabled || overlayOpen || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return false
@@ -223,14 +315,86 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     if (target instanceof Element && target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], [role="alertdialog"]')) return false
     return shortcutActionFor(snapshot.settings.shortcuts, event.code) === 'autoAlign'
   }
-  // The drawer is the room's chat; with no room there is nothing to hold it open for.
+  // The drawer holds the room's chat; once any stream is loaded the right-edge expand tab also lets viewers attach a danmaku room manually.
   const hasRoom = snapshot.danmaku.connected || snapshot.danmaku.room !== null || platformRooms.hasBilibili || restrictedChatSources.length > 0
-  const hasSidebar = hasRoom
-  const chatOpen = snapshot.settings.sidebarVisible && hasSidebar
-  const setChat = useCallback((open: boolean) => session.updateSettings({ sidebarVisible: open }), [session])
+  const [manualChatDrawer, setManualChatDrawer] = useState(false)
+  useEffect(() => {
+    if (empty && !hasRoom) setManualChatDrawer(false)
+  }, [empty, hasRoom])
+  const hasSidebar = hasRoom || !empty
+  // Never reveal the chat drawer while 添加直播间 is covering the stage; show it only in the player view.
+  const chatOpen = snapshot.settings.sidebarVisible && (hasRoom || manualChatDrawer) && !intakeBlocking
+  // Keep ChatDrawer mounted during the slide-right close transition so the panel retracts smoothly without reflowing or blanking.
+  const [drawerClosing, setDrawerClosing] = useState(false)
+  const [drawerAnimating, setDrawerAnimating] = useState(false)
+  const lastChatOpenRef = useRef(chatOpen)
+  const chatOpenChanged = lastChatOpenRef.current !== chatOpen && hasSidebar && !intakeBlocking
+  const justClosedChat = lastChatOpenRef.current && !chatOpen && hasSidebar && !intakeBlocking
+  const drawerRetracting = !chatOpen && (drawerClosing || justClosedChat)
+  const drawerMounted = chatOpen || drawerRetracting
+  const drawerInMotion = (drawerAnimating || chatOpenChanged) && !intakeBlocking
+  const setChat = useCallback((open: boolean) => {
+    if (hasSidebar && !intakeBlocking && open !== chatOpen) {
+      setDrawerAnimating(true)
+      setDrawerClosing(!open)
+    }
+    session.updateSettings({ sidebarVisible: open })
+  }, [chatOpen, hasSidebar, intakeBlocking, session])
+  useEffect(() => {
+    lastChatOpenRef.current = chatOpen
+    if (!hasSidebar || intakeBlocking) {
+      setDrawerClosing(false)
+      setDrawerAnimating(false)
+      return
+    }
+    if (chatOpen) {
+      setDrawerClosing(false)
+      if (chatOpenChanged) setDrawerAnimating(true)
+      return
+    }
+    if (justClosedChat) {
+      setDrawerClosing(true)
+      setDrawerAnimating(true)
+    }
+  }, [chatOpen, chatOpenChanged, hasSidebar, intakeBlocking, justClosedChat])
+  useEffect(() => {
+    if (!drawerClosing && !drawerAnimating) return
+    const timer = window.setTimeout(() => {
+      setDrawerClosing(false)
+      setDrawerAnimating(false)
+    }, 280)
+    return () => window.clearTimeout(timer)
+  }, [drawerAnimating, drawerClosing])
 
   const mainRole = snapshot.mainRole
   const otherRole: SourceRole = mainRole === 'official' ? 'commentary' : 'official'
+  const bothLoaded = snapshot.media.official.status !== 'empty' && snapshot.media.commentary.status !== 'empty'
+  const swapIconRef = useRef<HTMLSpanElement | null>(null)
+  const swapAnimRef = useRef<Animation | null>(null)
+  const prevSwapStateRef = useRef({ mainRole, bothLoaded })
+
+  useLayoutEffect(() => {
+    const prev = prevSwapStateRef.current
+    prevSwapStateRef.current = { mainRole, bothLoaded }
+    if (prev.mainRole === mainRole || !bothLoaded || !prev.bothLoaded) return
+    const node = swapIconRef.current
+    if (!node || !canAnimateElement(node)) return
+    swapAnimRef.current?.cancel()
+    const angle = mainRole === 'commentary' ? 180 : -180
+    swapAnimRef.current = node.animate(
+      [
+        { transform: 'rotate(0deg) scale(0.92)' },
+        { transform: `rotate(${angle}deg) scale(1)` },
+      ],
+      { duration: 280, easing: EASE_SPRING },
+    )
+    const active = swapAnimRef.current
+    const clear = (): void => { if (swapAnimRef.current === active) swapAnimRef.current = null }
+    active.onfinish = clear
+    active.oncancel = clear
+  }, [mainRole, bothLoaded])
+
+  useEffect(() => () => { swapAnimRef.current?.cancel() }, [])
   const mainMedia = snapshot.media[mainRole]
   const otherMedia = snapshot.media[otherRole]
   const officialMedia = snapshot.media.official
@@ -482,6 +646,9 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     onDockBack: handleShowPreview,
     onNudge: nudge,
   })
+  const secondaryPopoutOpenRef = useRef(secondaryPopout.open)
+  secondaryPopoutOpenRef.current = secondaryPopout.open
+  const shouldSuppressPipExitGhost = useCallback(() => secondaryPopoutOpenRef.current, [])
   const openSecondaryPopout = useCallback(() => {
     const opened = secondaryPopout.openPopout()
     if (!opened) {
@@ -519,8 +686,102 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   })
   const [commercialDismissed, setCommercialDismissed] = useState(false)
   useEffect(() => {
+    setCommercialDismissed(false)
+  }, [mainRole, mainMedia.descriptor?.url])
+  useEffect(() => {
     if (!mainCommercialBreak) setCommercialDismissed(false)
-  }, [mainCommercialBreak, mainRole, mainMedia.descriptor?.url])
+  }, [mainCommercialBreak])
+
+  const huyaFallbackPrompt = snapshot.huyaFallbackPrompt
+  const huyaFallbackBusy = huyaFallbackPrompt
+    ? (loader.state[huyaFallbackPrompt.role].busy || snapshot.qualityBusy[huyaFallbackPrompt.role])
+    : false
+  const playbackRecovery = snapshot.playbackRecovery
+  const playbackRecoveryBusy = session.autoSync.isRunning || session.offsetBusy || snapshot.liveSyncingForAlign
+  const playbackRecoveryReady = snapshot.autoSync.ready
+
+  const persistentNotices = useMemo<PersistentNotice[]>(() => {
+    const items: PersistentNotice[] = []
+    if (quickSwitchPrompt) {
+      items.push({
+        id: 'quick-switch-recovery',
+        kind: 'info',
+        accent: 'ok',
+        role: 'status',
+        ariaLabel: '官方画面恢复提示',
+        text: quickSwitchPrompt.text,
+        dismissLabel: '关闭官方画面恢复提示',
+        onDismiss: handleQuickSwitchDismiss,
+        actions: [
+          {
+            label: quickSwitchPrompt.primaryLabel,
+            tone: 'solid',
+            onClick: () => handleQuickSwitchReturn(quickSwitch.token),
+          },
+          {
+            label: quickSwitchPrompt.dismissLabel,
+            tone: 'quiet',
+            onClick: handleQuickSwitchDismiss,
+          },
+        ],
+      })
+    }
+    const huyaNotice = buildHuyaFallbackNotice(huyaFallbackPrompt, {
+      busy: huyaFallbackBusy,
+      onAccept: () => {
+        if (!huyaFallbackPrompt) return
+        session.acceptHuyaFallbackPrompt()
+        void loaderRef.current.loadInput(huyaFallbackPrompt.role, huyaFallbackPrompt.url, 'huya')
+      },
+      onDismiss: () => session.dismissHuyaFallbackPrompt(),
+    })
+    if (huyaNotice) items.push(huyaNotice)
+    const recoveryNotice = buildPlaybackRecoveryNotice(playbackRecovery, {
+      busy: playbackRecoveryBusy,
+      ready: playbackRecoveryReady,
+      onAutoAlign: () => startAutoAlign(session),
+      onSyncLiveAndAlign: () => { void session.syncLiveAndAlign() },
+      onDismiss: () => session.dismissPlaybackRecovery(),
+    })
+    if (recoveryNotice) items.push(recoveryNotice)
+    if (mainCommercialBreak && !commercialDismissed) {
+      items.push({
+        id: 'commercial-break',
+        kind: 'warn',
+        text: TWITCH_COMMERCIAL_BREAK_NOTICE,
+        dismissLabel: '关闭广告提示',
+        onDismiss: () => setCommercialDismissed(true),
+      })
+    }
+    if (fullscreen.error) {
+      items.push({
+        id: 'fullscreen-error',
+        kind: 'error',
+        role: 'alert',
+        text: fullscreen.error,
+        detail: fullscreen.errorDetail ?? fullscreen.error,
+        dismissLabel: '关闭全屏错误提示',
+        onDismiss: fullscreen.clearError,
+      })
+    }
+    return items
+  }, [
+    quickSwitchPrompt,
+    quickSwitch.token,
+    handleQuickSwitchReturn,
+    handleQuickSwitchDismiss,
+    huyaFallbackPrompt,
+    huyaFallbackBusy,
+    playbackRecovery,
+    playbackRecoveryBusy,
+    playbackRecoveryReady,
+    session,
+    mainCommercialBreak,
+    commercialDismissed,
+    fullscreen.error,
+    fullscreen.errorDetail,
+    fullscreen.clearError,
+  ])
 
   // Keep both `<video>` elements continuously connected across role swaps and PiP show/hide:
   // relocating directly via `MediaEngine.mount` (`moveBefore`/`appendChild`) never invokes `element.remove()`.
@@ -557,7 +818,6 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   useEffect(() => () => {
     for (const role of SOURCE_ROLES) session.engine.mount(role, null)
   }, [session])
-  const empty = snapshot.media.official.status === 'empty' && snapshot.media.commentary.status === 'empty'
 
   useEffect(() => { void session.boot() }, [session])
   // Read the schedule now so 赛程 opens on data instead of waiting for Liquipedia.
@@ -582,7 +842,12 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     if (!remembered('studio:entered') && media.official.status === 'empty' && media.commentary.status === 'empty') setIntake(true)
   }, [session, splitWindow])
 
-  const closeIntake = useCallback(() => { remember('studio:entered', true); setIntake(false) }, [])
+  const closeIntake = useCallback(() => {
+    remember('studio:entered', true)
+    setIntakeTemporarilyHidden(false)
+    setIntakeHasRole(false)
+    setIntake(false)
+  }, [])
   const openStartMenu = useCallback(() => {
     if (splitWindow) void apiClient.feature('openStartMenu', undefined)
     else setIntake(true)
@@ -705,49 +970,92 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
       className="studio"
       ref={root}
       data-chat={chatOpen ? 'open' : 'closed'}
+      data-chat-animating={drawerInMotion ? 'true' : undefined}
+      data-intake={intakeBlocking ? 'open' : undefined}
+      onTransitionEnd={(event) => {
+        if (event.target === root.current && event.propertyName === 'grid-template-columns') {
+          if (!chatOpen) setDrawerClosing(false)
+          setDrawerAnimating(false)
+        }
+      }}
     >
-      <DanmakuActionsProvider onOpenRecords={openRecords}>
+      <BrowserLoginImportProvider onOpenChange={setBrowserImportOpen}>
+        <DanmakuActionsProvider onOpenRecords={openRecords}>
         <main className="theater" ref={theater} data-chrome={chrome.visible ? 'on' : 'off'} {...chrome.handlers}
           onPointerMove={(event) => {
-            if (onChrome && !(event.target instanceof Element && event.target.closest('.topbar, .dock'))) setOnChrome(false)
+            if (onChrome && !(event.target instanceof Element && event.target.closest('.topbar, .dock, .drawer-expand'))) setOnChrome(false)
             chrome.handlers.onPointerMove()
           }}
           onKeyDown={(event) => { if (!isSilentAlignKey(event)) chrome.handlers.onKeyDown() }}>
-          <header className="topbar" ref={topbar} aria-hidden={intake || undefined} inert={intake} {...chromeHover}>
+          <header className="topbar" ref={topbar} aria-hidden={intakeBlocking || undefined} inert={intakeBlocking} {...chromeHover}>
             <div className="topbar-sources">
               {splitWindow && (
                 <button type="button" className="icon-btn glass small" aria-label="开始菜单" title="开始菜单" onClick={openStartMenu}><Icon name="home" /></button>
               )}
               <button type="button" className="icon-btn glass small" aria-label="收藏直播间" title="收藏直播间" onClick={() => setFavorites(true)}><Icon name="star" /></button>
               <button type="button" className="icon-btn glass small" aria-label="CS2 赛程" title="CS2 赛程" onClick={() => setScheduleFrom('source')}><Icon name="trophy" /></button>
-              {SOURCE_ROLES.map((role) => (
-                <SourceChip key={role} role={role}
-                  onSchedule={role === 'official' ? () => setScheduleFrom('source') : undefined}
-                  onShowPreview={!showPreview && !secondaryPopout.open && role === otherRole && snapshot.media[role].status !== 'empty'
-                    ? handleShowPreview : null}
-                  previewToggle={role === otherRole && snapshot.media[role].status !== 'empty'
-                    ? {
-                        visible: showPreview,
-                        onChange: (visible) => {
-                          if (visible && secondaryPopout.open) secondaryPopout.closePopout()
-                          if (quickSwitchControlsOfficialPreview) {
-                            updateQuickSwitchSync((current) => ({ ...current, previewDismissedDuringSwitch: !visible }))
-                          } else {
-                            setPreviewHidden(!visible)
-                          }
-                        },
-                        canReset: previewPlaced || !showPreview,
-                        onReset: resetPreviewWindow,
-                      }
-                    : null}
-                  popoutControl={role === otherRole && (snapshot.media[role].status !== 'empty' || secondaryPopout.open)
-                    ? {
-                        active: secondaryPopout.open,
-                        onOpen: openSecondaryPopout,
-                        onDock: secondaryPopout.closePopout,
-                      }
-                    : null} />
-              ))}
+              {(() => {
+                const canSwapRoles = snapshot.media.official.status !== 'empty' && snapshot.media.commentary.status !== 'empty'
+                const renderChip = (role: SourceRole) => (
+                  <SourceChip
+                    key={role}
+                    role={role}
+                    previewToggle={role === otherRole && snapshot.media[role].status !== 'empty'
+                      ? {
+                          visible: showPreview,
+                          onChange: (visible) => {
+                            if (visible && secondaryPopout.open) secondaryPopout.closePopout()
+                            if (quickSwitchControlsOfficialPreview) {
+                              updateQuickSwitchSync((current) => ({ ...current, previewDismissedDuringSwitch: !visible }))
+                            } else {
+                              setPreviewHidden(!visible)
+                            }
+                          },
+                          canReset: previewPlaced || !showPreview,
+                          onReset: resetPreviewWindow,
+                        }
+                      : null}
+                    popoutControl={role === otherRole && (snapshot.media[role].status !== 'empty' || secondaryPopout.open)
+                      ? {
+                          active: secondaryPopout.open,
+                          onOpen: openSecondaryPopout,
+                          onDock: secondaryPopout.closePopout,
+                        }
+                      : null}
+                  />
+                )
+                return (
+                  <>
+                    <span className="topbar-chips" data-tour="source-chips">
+                      {renderChip('official')}
+                      <button
+                        type="button"
+                        className="chip-swap"
+                        aria-label="切换主副画面"
+                        title={canSwapRoles ? '切换主副画面' : '载入两路画面后可切换主副画面'}
+                        disabled={!canSwapRoles}
+                        onClick={handleSwapRoles}
+                      >
+                        <span ref={swapIconRef} className="chip-swap-icon" aria-hidden="true">
+                          <Icon name="swap" />
+                        </span>
+                      </button>
+                      {renderChip('commentary')}
+                    </span>
+                    {secondaryPopout.open && (
+                      <button
+                        type="button"
+                        className="icon-btn glass small is-active"
+                        aria-label="收回独立小画面"
+                        title="收回独立小画面"
+                        onClick={secondaryPopout.closePopout}
+                      >
+                        <Icon name="dockBack" />
+                      </button>
+                    )}
+                  </>
+                )
+              })()}
               <button type="button" className="icon-btn glass small"
                 {...popoverTrigger(ADD_STREAM_POPOVER, addingStream, () => setAddingStream((open) => !open))}
                 aria-label="同屏观看其他直播间" title="同屏观看其他直播间">
@@ -757,18 +1065,112 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
             </div>
             {/* With the chat open, 设置 lives in its header; without it, here. */}
             {!chatOpen && (
-              <div className="topbar-tools">
-                {hasSidebar && (
-                  <button type="button" className="icon-btn glass" onClick={() => setChat(true)} aria-label="展开弹幕" title={shortcutTitle('弹幕列表', snapshot.settings.shortcuts.toggleSidebar, snapshot.settings.shortcutsEnabled)}>
-                    <Icon name="chat" />
-                  </button>
-                )}
-                <button type="button" className="icon-btn glass" onClick={() => openSettings()} aria-label="设置" title="设置">
+              <div className="topbar-tools" data-retracting={drawerRetracting || undefined}>
+                <button type="button" className="icon-btn glass" data-tour="topbar-settings" onClick={() => openSettings()} aria-label="设置" title="设置">
                   <Icon name="gear" />
                 </button>
               </div>
             )}
           </header>
+
+          {!chatOpen && hasSidebar && !intakeBlocking && (
+            <button
+              ref={drawerExpand}
+              type="button"
+              className="drawer-expand"
+              data-dragging={draggingDrawerExpand || undefined}
+              style={{
+                '--drawer-expand-y': `${(drawerExpandY * 100).toFixed(2)}%`,
+                '--drawer-expand-min': `${Math.max(chromeInsets.top + 8, 64) + 28}px`,
+                '--drawer-expand-max-bottom': `${Math.max(chromeInsets.bottom + 8, 96) + 28}px`,
+              } as React.CSSProperties}
+              onPointerDown={(event) => {
+                if (event.button !== 0) return
+                const container = theater.current
+                if (!container) return
+                const containerRect = container.getBoundingClientRect()
+                if (containerRect.height <= 0) return
+                const btnRect = event.currentTarget.getBoundingClientRect()
+                const half = (btnRect.height || 56) / 2
+                const minCenterPx = Math.max(chromeInsets.top + 8, 64) + half
+                const maxCenterPx = Math.max(minCenterPx, containerRect.height - Math.max(chromeInsets.bottom + 8, 96) - half)
+                const startCenterPx = Math.min(maxCenterPx, Math.max(minCenterPx, btnRect.top + half - containerRect.top))
+                drawerExpandDragRef.current = {
+                  pointerId: event.pointerId,
+                  startY: event.clientY,
+                  startCenterPx,
+                  containerHeight: containerRect.height,
+                  minCenterPx,
+                  maxCenterPx,
+                  moved: false,
+                  latestRatio: drawerExpandY,
+                }
+              }}
+              onPointerMove={(event) => {
+                const drag = drawerExpandDragRef.current
+                if (!drag || drag.pointerId !== event.pointerId) return
+                const dy = event.clientY - drag.startY
+                if (!drag.moved) {
+                  if (Math.abs(dy) < 5) return
+                  drag.moved = true
+                  setDraggingDrawerExpand(true)
+                  try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* ignore */ }
+                }
+                const nextCenterPx = Math.min(drag.maxCenterPx, Math.max(drag.minCenterPx, drag.startCenterPx + dy))
+                const nextRatio = clampDrawerExpandRatio(nextCenterPx / drag.containerHeight)
+                drag.latestRatio = nextRatio
+                setDrawerExpandY(nextRatio)
+              }}
+              onPointerUp={(event) => {
+                const drag = drawerExpandDragRef.current
+                if (!drag || drag.pointerId !== event.pointerId) return
+                drawerExpandDragRef.current = null
+                if (drag.moved) {
+                  suppressExpandClickRef.current = true
+                  requestAnimationFrame(() => { suppressExpandClickRef.current = false })
+                  saveDrawerExpandY(drag.latestRatio)
+                }
+                setDraggingDrawerExpand(false)
+              }}
+              onPointerCancel={(event) => {
+                const drag = drawerExpandDragRef.current
+                if (!drag || drag.pointerId !== event.pointerId) return
+                drawerExpandDragRef.current = null
+                setDraggingDrawerExpand(false)
+              }}
+              onLostPointerCapture={() => {
+                const drag = drawerExpandDragRef.current
+                if (!drag) return
+                drawerExpandDragRef.current = null
+                if (drag.moved) {
+                  suppressExpandClickRef.current = true
+                  requestAnimationFrame(() => { suppressExpandClickRef.current = false })
+                  saveDrawerExpandY(drag.latestRatio)
+                }
+                setDraggingDrawerExpand(false)
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+                event.preventDefault()
+                const next = clampDrawerExpandRatio(drawerExpandY + (event.key === 'ArrowUp' ? -0.04 : 0.04))
+                setDrawerExpandY(next)
+                saveDrawerExpandY(next)
+              }}
+              onClick={() => {
+                if (suppressExpandClickRef.current) {
+                  suppressExpandClickRef.current = false
+                  return
+                }
+                setManualChatDrawer(true)
+                setChat(true)
+              }}
+              aria-label="展开弹幕"
+              title={`${shortcutTitle('展开弹幕', snapshot.settings.shortcuts.toggleSidebar, snapshot.settings.shortcutsEnabled)} · 可上下拖动位置`}
+              {...chromeHover}
+            >
+              <Icon name="expandLeft" />
+            </button>
+          )}
 
           <ExtraStreams adding={addingStream} onAddingChange={setAddingStream} primaryRef={primary} safeInsets={chromeInsets}>
             {(split) => {
@@ -776,15 +1178,6 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
               return <>
                 <div className="theater-main" ref={mainHostRef} data-role={mainRole} />
                 <DanmakuStage onReply={() => setChat(true)} />
-                {mainCommercialBreak && !commercialDismissed && (
-                  <div className="commercial-banner" role="status" aria-live="polite">
-                    <span className="commercial-dot" aria-hidden="true" />
-                    <span>{TWITCH_COMMERCIAL_BREAK_NOTICE}</span>
-                    <button type="button" aria-label="关闭广告提示" onClick={() => setCommercialDismissed(true)}>
-                      <Icon name="close" />
-                    </button>
-                  </div>
-                )}
                 {showCameraOverlay && camera.config && (
                   <CameraOverlay
                     key={camera.room}
@@ -793,6 +1186,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
                     stageRef={primary}
                     fitStage={split}
                     safeInsets={stageInsets}
+                    resetToken={camera.windowResetToken}
                     onUpscaleState={setCameraUpscale}
                     onQuickSwitch={canCameraQuickSwitch ? handleCameraQuickSwitch : undefined}
                     quickSwitchHint={cameraQuickSwitchHint}
@@ -808,6 +1202,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
                     fitStage={split}
                     safeInsets={stageInsets}
                     resetToken={previewResetToken}
+                    shouldSuppressExitGhost={shouldSuppressPipExitGhost}
                     commercialBreak={otherCommercialBreak}
                     statusBadge={previewStatusBadge}
                     onSwap={handleSwapRoles}
@@ -817,20 +1212,11 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
                   />
                 )}
                 {/* Always-connected parking container so toggling PreviewPip, popping out, or swapping roles never detaches a `<video>`. */}
-                <span className={secondaryPopout.open ? 'pip-parked is-live' : 'pip-parked'} ref={parkedHostRef} aria-hidden="true" />
-
-                {quickSwitchPrompt && (
-                  <div className="quick-switch-banner prompt" role="status" aria-live="polite" aria-label="官方画面恢复提示">
-                    <span className="quick-switch-dot" aria-hidden="true" />
-                    <span className="prompt-text">{quickSwitchPrompt.text}</span>
-                    <button type="button" className="btn-solid small" onClick={() => handleQuickSwitchReturn(quickSwitch.token)}>
-                      {quickSwitchPrompt.primaryLabel}
-                    </button>
-                    <button type="button" className="btn-quiet small" onClick={handleQuickSwitchDismiss}>
-                      {quickSwitchPrompt.dismissLabel}
-                    </button>
-                  </div>
-                )}
+                <span
+                  className={secondaryPopout.open || (!showPreview && otherRole === 'commentary' && (framing || (showCameraOverlay && Boolean(camera.config?.enabled)))) ? 'pip-parked is-live' : 'pip-parked'}
+                  ref={parkedHostRef}
+                  aria-hidden="true"
+                />
 
                 {empty && !intake && (
                   <div className="theater-empty">
@@ -842,30 +1228,35 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
           </ExtraStreams>
 
           <PlaybackStatsHud open={statsHudOpen} onOpenChange={setStatsHudOpen} />
-          <Toasts />
-          {fullscreen.error && <p className="toast is-error floating-error" role="alert"><ErrorText error={fullscreen.errorDetail ?? fullscreen.error} message={fullscreen.error} /></p>}
 
           <footer className="dock" ref={dock} {...chromeHover}>
-            <HuyaFallbackPrompt />
-            <PlaybackRecoveryPrompt />
             <Timeline />
             <div className="dock-row" ref={dockRow} data-fold={dockFold}>
               <div className="dock-left">
                 <PlayButton />
                 <Volumes />
               </div>
-              <div className="dock-center">
+              <div className="dock-center" data-tour="dock-align">
                 <SyncCapsule />
                 <AutoAlign onOpenFrameSettings={() => openSettings('frame-matching')} />
                 <PeerSyncControl />
               </div>
-              <div className="dock-right">
+              <div className="dock-right" data-tour="dock-right">
                 <QualityMenu />
-                <CameraButton camera={camera} onFrame={() => setFraming(true)} upscale={cameraUpscale} stageRef={primary} safeInsets={chromeInsets} />
+                <CameraButton
+                  camera={camera}
+                  onFrame={() => {
+                    onboarding.notifyCameraFramingOpened()
+                    setFraming(true)
+                  }}
+                  upscale={cameraUpscale}
+                  stageRef={primary}
+                  safeInsets={chromeInsets}
+                />
                 <CaptureControls source={() => session.engine.element(session.snapshot.mainRole)} />
                 <PipButton />
                 <CastButton />
-                <DanmakuSwitch onTune={() => setTuning((open) => !open)} />
+                <DanmakuSwitch tuningOpen={tuning} onTune={() => setTuning((open) => !open)} />
                 <button type="button" className="icon-btn" onClick={fullscreen.toggle} aria-pressed={fullscreen.active}
                   aria-label={fullscreen.active ? '退出全屏' : '全屏'} title={shortcutTitle(fullscreen.active ? '退出全屏' : '全屏', snapshot.settings.shortcuts.toggleFullscreen, snapshot.settings.shortcutsEnabled)}>
                   <Icon name={fullscreen.active ? 'shrink' : 'expand'} />
@@ -875,42 +1266,107 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
           </footer>
 
           {tuning && <DanmakuPanel stageRef={primary} onClose={() => setTuning(false)} />}
-          {intake && <Intake onClose={closeIntake} onSchedule={() => setScheduleFrom('intake')} onFavorites={() => setFavorites(true)} />}
+          {intake && (
+            <Intake
+              onClose={closeIntake}
+              onSchedule={() => {
+                onboarding.notifyScheduleOpened()
+                setScheduleFrom('intake')
+              }}
+              onFavorites={() => setFavorites(true)}
+              onOpenSettings={() => openSettings()}
+              temporarilyHidden={intakeTemporarilyHidden}
+              suppressEscape={onboarding.suppressIntakeEscape || upperModalOpen}
+              tourLockInput={onboarding.lockIntakeInput}
+              onTourLockedInputClick={onboarding.notifyLockedInputClicked}
+              onStartOnboarding={onboarding.startManualTour}
+              onRoleSelected={() => {
+                setIntakeHasRole(true)
+                onboarding.notifyIntakeRoleSelected()
+              }}
+              onSourceSubmitted={onboarding.notifyIntakeSourceSubmitted}
+            />
+          )}
         </main>
 
-        {chatOpen && (
-          <ChatDrawer onClose={() => setChat(false)} onOpenSettings={openSettings} onOpenRecords={openRecords}
-            douyuLottery={douyuRoom ? lottery : undefined} platformActivities={platformRooms.cards} restrictedChatSources={restrictedChatSources} />
-        )}
+        <div className="drawer-slot" aria-hidden={!chatOpen || undefined} inert={!chatOpen}>
+          {drawerMounted && (
+            <ChatDrawer
+              onClose={() => { setManualChatDrawer(false); setChat(false) }}
+              onOpenSettings={openSettings}
+              onOpenRecords={openRecords}
+              onDisconnectRoom={() => setManualChatDrawer(true)}
+              douyuLottery={douyuRoom ? lottery : undefined}
+              platformActivities={platformRooms.cards}
+              restrictedChatSources={restrictedChatSources}
+            />
+          )}
+        </div>
 
-        <LiveNotices />
+        <NotificationCenter persistentNotices={persistentNotices} />
         <StartupUpdatePrompt />
         {favorites && <Favorites onClose={() => setFavorites(false)} />}
         {scheduleOpen && (
-          <ScheduleSheet onWatch={(url) => void loader.loadInput('official', url)} onClose={() => setScheduleFrom(null)} />
+          <ScheduleSheet
+            onWatch={(url) => {
+              onboarding.notifyScheduleWatched()
+              void loader.loadInput('official', url)
+            }}
+            onClose={() => {
+              setScheduleFrom(null)
+              onboarding.notifyScheduleClosed()
+            }}
+          />
         )}
         {settingsAt && (
-          <SettingsSheet target={settingsAt} room={snapshot.danmaku.room} onClose={() => setSettingsAt(null)}
+          <SettingsSheet
+            target={settingsAt}
+            room={snapshot.danmaku.room}
+            onClose={() => setSettingsAt(null)}
             onWatch={(room) => void loader.loadInput('commentary', room, 'douyu')}
-            onFill={(text) => { composer.fill(text); setChat(true) }} />
+            onFill={(text) => { composer.fill(text); setChat(true) }}
+            onStartOnboarding={onboarding.startManualTour}
+          />
         )}
+        <OnboardingTour
+          step={onboarding.step}
+          stepIndex={onboarding.stepIndex}
+          totalSteps={onboarding.totalSteps}
+          stepToken={onboarding.stepToken}
+          canGoBack={onboarding.canGoBack}
+          paused={tourPaused}
+          useNoRoleFallback={!intakeHasRole}
+          onPrev={onboarding.prev}
+          onNext={onboarding.next}
+          onSkip={onboarding.skip}
+          onInteractiveAction={onboarding.handleInteractiveAction}
+        />
         {framing && (
           <CameraFraming
             key={camera.room}
             initial={camera.config?.crop ?? null}
-            onSave={(crop) => { camera.save(crop); setFraming(false) }}
+            onSave={(crop) => {
+              camera.save(crop)
+              setFraming(false)
+              onboarding.notifyCameraFramed()
+            }}
             onRemove={camera.config ? () => {
               if (!camera.remove()) return false
               setFraming(false)
+              onboarding.notifyCameraFramingClosed()
               return true
             } : null}
-            onClose={() => setFraming(false)}
+            onClose={() => {
+              setFraming(false)
+              onboarding.notifyCameraFramingClosed()
+            }}
           />
         )}
         <EmbeddedLoginOverlay state={embeddedLogin} />
         {splitWindow && <PlayerWorkspaceBridge onOpenChat={() => setChat(true)} />}
         {secondaryPopout.portal}
-      </DanmakuActionsProvider>
+        </DanmakuActionsProvider>
+      </BrowserLoginImportProvider>
     </div>
   )
 }
@@ -922,6 +1378,7 @@ function isWorkspacePlayerCommand(raw: unknown): raw is WorkspacePlayerCommand {
 function buildWorkspaceSlot(
   media: ReturnType<typeof useSessionSnapshot>['media'][SourceRole],
   load: ReturnType<typeof useSourceLoader>['state'][SourceRole],
+  sourceRevision: number,
 ): WorkspaceSlotSnapshot {
   const descriptor = media.descriptor ? {
     kind: media.descriptor.kind,
@@ -933,6 +1390,7 @@ function buildWorkspaceSlot(
     ...(media.descriptor.platform ? { platform: media.descriptor.platform } : {}),
     ...(media.descriptor.sourceRoom ? { sourceRoom: media.descriptor.sourceRoom } : {}),
     ...(media.descriptor.sourceChannel ? { sourceChannel: media.descriptor.sourceChannel } : {}),
+    ...(media.descriptor.sourceQuality ? { sourceQuality: media.descriptor.sourceQuality } : {}),
     ...(media.descriptor.danmakuRoom ? { danmakuRoom: media.descriptor.danmakuRoom } : {}),
     ...(media.descriptor.customLabel ? { customLabel: true } : {}),
   } : null
@@ -945,6 +1403,7 @@ function buildWorkspaceSlot(
     loggingIn: load.loggingIn,
     updatingTool: load.updatingTool,
     firstFrame: media.firstFrame,
+    sourceRevision,
     descriptor,
     problem: load.problem ? { ...load.problem } : null,
     notes: [...load.notes],
@@ -958,6 +1417,7 @@ const executedWorkspaceCommands = new Set<string>()
 
 /** Syncs player slot state to the Start Menu window and executes commands dispatched from it. */
 function PlayerWorkspaceBridge({ onOpenChat }: { onOpenChat: () => void }): null {
+  const session = useSession()
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
   const composer = useComposer()
@@ -974,8 +1434,8 @@ function PlayerWorkspaceBridge({ onOpenChat }: { onOpenChat: () => void }): null
       restoring: loader.restoring,
       restoreProblem: loader.restoreProblem,
       slots: {
-        official: buildWorkspaceSlot(snapshot.media.official, loader.state.official),
-        commentary: buildWorkspaceSlot(snapshot.media.commentary, loader.state.commentary),
+        official: buildWorkspaceSlot(snapshot.media.official, loader.state.official, session.sourceRevision('official')),
+        commentary: buildWorkspaceSlot(snapshot.media.commentary, loader.state.commentary, session.sourceRevision('commentary')),
       },
     }
     const signature = JSON.stringify(report)
@@ -983,6 +1443,7 @@ function PlayerWorkspaceBridge({ onOpenChat }: { onOpenChat: () => void }): null
     lastReportSignature.current = signature
     void apiClient.feature('reportPlayerWorkspace', report)
   }, [
+    session,
     loader.restoring,
     loader.restoreProblem,
     loader.state.official,
@@ -1026,6 +1487,13 @@ function PlayerWorkspaceBridge({ onOpenChat }: { onOpenChat: () => void }): null
             break
           case 'retry':
             ok = await currentLoader.retry(command.action.role)
+            break
+          case 'reload-after-import':
+            ok = await (currentLoader.reloadAfterImport?.(command.action.role, command.action.platform, {
+              ...(command.action.expectedSourceRevision !== undefined ? { expectedSourceRevision: command.action.expectedSourceRevision } : {}),
+              ...(command.action.expectedUrl !== undefined ? { expectedUrl: command.action.expectedUrl } : {}),
+              ...(command.action.expectedQuality !== undefined ? { expectedQuality: command.action.expectedQuality } : {}),
+            }) ?? Promise.resolve(false))
             break
           case 'clear-problem':
             currentLoader.clearProblem(command.action.role)

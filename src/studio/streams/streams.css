@@ -151,16 +151,15 @@
   flex-direction: column;
   overflow: hidden;
   background: var(--smoke-deep);
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: 0;
   box-shadow: 0 14px 40px rgb(0 0 0 / 55%);
   outline: none;
-  transition: box-shadow 140ms var(--ease), border-color 140ms var(--ease);
+  transition: box-shadow 140ms var(--ease);
 }
 
 .studio .xs-window.is-selected {
-  border-color: var(--chalk);
-  box-shadow: 0 0 0 1px var(--chalk), 0 14px 40px rgb(0 0 0 / 55%);
+  box-shadow: 0 16px 44px rgb(0 0 0 / 68%);
 }
 
 .studio .xs-window:focus-visible {
@@ -379,7 +378,7 @@
   flex: none;
 }
 
-/* The corner grip: two short strokes, drawn rather than an icon so it stays crisp when small. */
+/* The corner grip: keep its 16x16 hit target active while revealing the strokes only on hover/drag. */
 .studio .xs-resize {
   position: absolute;
   right: 0;
@@ -388,12 +387,25 @@
   height: 16px;
   cursor: nwse-resize;
   touch-action: none;
+}
+
+.studio .xs-resize::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease;
   background:
     linear-gradient(135deg, transparent 55%, var(--ash-2) 55%, var(--ash-2) 62%, transparent 62%,
       transparent 75%, var(--ash-2) 75%, var(--ash-2) 82%, transparent 82%);
 }
 
-.studio .xs-resize:hover {
+.studio .xs-window:is(:hover, .is-moving) .xs-resize::after {
+  opacity: 1;
+}
+
+.studio .xs-resize:hover::after {
   background:
     linear-gradient(135deg, transparent 55%, var(--chalk) 55%, var(--chalk) 62%, transparent 62%,
       transparent 75%, var(--chalk) 75%, var(--chalk) 82%, transparent 82%);

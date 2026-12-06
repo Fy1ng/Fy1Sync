@@ -13,15 +13,18 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProp
 import { apiClient } from '../../app/apiClient'
 import { useOptionalSession } from '../../app/SessionContext'
 import { loadSettings, youtubeResolveQuality, type AppSettings } from '../../app/settings'
-import { EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft, type DirectStreamOptions } from '../../core/directStream'
+import { EMPTY_DIRECT_DRAFT, hasDirectDraft, hasDirectOptions, parseDirectDraft, type DirectStreamDraft, type DirectStreamOptions } from '../../core/directStream'
 import { parseSourceInput } from '../../core/mediaSources'
 import { isRtmpScheme } from '../../core/rtmpUrl'
 import { detectUnsupportedYoutubeCodecs } from '../../media/quality'
 import type { PipState } from '../../../electron/pipManager'
 import type { OpenStreamInput, StreamSessionView, StreamSessionsSnapshot } from '../../../electron/streamSessions'
 import type { StageInsets } from '../../ui/floatingWindow'
-import { DirectStreamFields } from '../DirectStreamFields'
-import { Popover, Segmented } from '../kit'
+import { DirectStreamFields, isDirectStreamInput } from '../DirectStreamFields'
+import { Icon, Popover, Segmented } from '../kit'
+import { prefersReducedMotion } from '../motion'
+import { BrowserImportButton, type BrowserImportOpenOptions } from '../login/BrowserLoginImport'
+import { refreshLoginStatus } from '../login/status'
 import { PLATFORM_LABEL, parseRoomInput, type RoomPlatform } from '../sources'
 import { arrangeStreams, clampRect, defaultRect, pruneLayout, readLayout, readLayoutPreference, selectLayoutMode,
   writeLayout, writeLayoutPreference, type Bounds, type Layout, type Rect, type StreamLayoutMode } from './layout'
@@ -38,6 +41,15 @@ const isPipState = (value: unknown): value is PipState =>
 
 /** The 同屏观看 panel's id, which the top bar's + button names as its popover target. */
 export const ADD_STREAM_POPOVER = 'add-stream'
+
+interface AddStreamDraft {
+  text: string
+  roomPlatform: RoomPlatform
+  directDraft: DirectStreamDraft
+  directOpen: boolean
+  youtubeLoginNeeded: boolean
+  problem: unknown
+}
 
 export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, children }: {
   /** The "同屏观看" form is open. */
@@ -167,6 +179,120 @@ export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, c
   }, [registry])
 
   const full = snapshot !== null && snapshot.maxExtraStreams > 0 && sessions.length >= snapshot.maxExtraStreams
+  const session = useOptionalSession()
+  const [savedDraft, setSavedDraft] = useState<AddStreamDraft | null>(null)
+  const submitLockRef = useRef(false)
+  const fullRef = useRef(full)
+  fullRef.current = full
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+  const pendingImportRef = useRef<{
+    token: string
+    draft: AddStreamDraft
+    retryConsumed: boolean
+    retryInFlight: boolean
+    succeeded: boolean
+    dialogClosed: boolean
+  } | null>(null)
+
+  const prepareYoutubeImport = useCallback((draft: AddStreamDraft): BrowserImportOpenOptions => {
+    const entry = {
+      token: crypto.randomUUID(),
+      draft,
+      retryConsumed: false,
+      retryInFlight: false,
+      succeeded: false,
+      dialogClosed: false,
+    }
+    pendingImportRef.current = entry
+    setSavedDraft(draft)
+    onAddingChange(false)
+
+    const keepDraft = (next: Partial<AddStreamDraft>): void => {
+      const updated: AddStreamDraft = { ...entry.draft, ...next }
+      entry.draft = updated
+      if (mountedRef.current) setSavedDraft(updated)
+    }
+
+    const onImported = async (): Promise<void> => {
+      if (!mountedRef.current || entry.retryConsumed) return
+      entry.retryConsumed = true
+      entry.retryInFlight = true
+      try {
+        if (fullRef.current) {
+          keepDraft({ youtubeLoginNeeded: false, problem: '同屏已满，关闭一路后可继续添加' })
+          return
+        }
+        if (submitLockRef.current) return
+        submitLockRef.current = true
+        try {
+          const status = await apiClient.loginStatus().catch(() => null)
+          if (!mountedRef.current) return
+          if (!status?.ok || !status.value?.youtube?.loggedIn) {
+            keepDraft({ youtubeLoginNeeded: true, problem: 'YouTube 登录态尚未确认，请重试或使用独立窗口登录' })
+            return
+          }
+          if (fullRef.current) {
+            keepDraft({ youtubeLoginNeeded: false, problem: '同屏已满，关闭一路后可继续添加' })
+            return
+          }
+          const parsedDirect = parseDirectDraft(entry.draft.directDraft, entry.draft.text)
+          if (!parsedDirect.ok) {
+            keepDraft({ youtubeLoginNeeded: false, directOpen: true, problem: parsedDirect.message })
+            return
+          }
+          const result = await apiClient.feature(
+            'openStreamSession',
+            openInputFor(entry.draft.text, entry.draft.roomPlatform, parsedDirect.options, session?.settings ?? loadSettings()),
+          )
+          if (!mountedRef.current) return
+          if (result.ok) {
+            entry.succeeded = true
+            if (pendingImportRef.current === entry) setSavedDraft(null)
+            applyView(result.value, true)
+            select(result.value.id)
+            onAddingChange(false)
+          } else {
+            keepDraft({ youtubeLoginNeeded: false, problem: result })
+          }
+        } catch (caught) {
+          if (mountedRef.current) {
+            keepDraft({ youtubeLoginNeeded: false, problem: displayError(caught, '同屏直播间打开失败') })
+          }
+        } finally {
+          submitLockRef.current = false
+        }
+      } finally {
+        entry.retryInFlight = false
+        if (mountedRef.current && entry.dialogClosed) {
+          if (pendingImportRef.current === entry) pendingImportRef.current = null
+          if (!entry.succeeded) {
+            setSavedDraft(entry.draft)
+            onAddingChange(true)
+          }
+        }
+      }
+    }
+
+    const onClose = (): void => {
+      entry.dialogClosed = true
+      if (entry.retryInFlight) return
+      if (pendingImportRef.current === entry) pendingImportRef.current = null
+      if (!mountedRef.current) return
+      if (entry.succeeded) {
+        setSavedDraft(null)
+      } else {
+        setSavedDraft(entry.draft)
+        onAddingChange(true)
+      }
+    }
+
+    return { onImported, onClose }
+  }, [applyView, onAddingChange, select, session])
+
   const changeMode = (mode: StreamLayoutMode): void => {
     const next = selectLayoutMode(preference, mode)
     setPreference(next)
@@ -248,15 +374,31 @@ export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, c
           )
         })}
       </div>
-      <Popover id={ADD_STREAM_POPOVER} open={adding} onOpen={() => onAddingChange(true)} onClose={() => onAddingChange(false)} className="xs-add" label="同屏观看">
+      <Popover
+        id={ADD_STREAM_POPOVER}
+        open={adding}
+        onOpen={() => onAddingChange(true)}
+        onClose={() => {
+          if (!pendingImportRef.current) setSavedDraft(null)
+          onAddingChange(false)
+        }}
+        className="xs-add"
+        label="同屏观看"
+      >
         <AddStreamForm
           mode={preference.mode}
           onModeChange={changeMode}
           full={full}
-          onOpened={(view) => {
+          initialDraft={savedDraft}
+          submitLockRef={submitLockRef}
+          onPrepareYoutubeImport={prepareYoutubeImport}
+          onOpened={(view, closeForm) => {
             applyView(view, true)
             select(view.id)
-            onAddingChange(false)
+            if (closeForm) {
+              setSavedDraft(null)
+              onAddingChange(false)
+            }
           }}
         />
       </Popover>
@@ -300,70 +442,246 @@ export function openInputFor(
   return { input: trimmed }
 }
 
-function AddStreamForm({ full, mode, onModeChange, onOpened }: {
+function AddStreamForm({
+  full,
+  mode,
+  onModeChange,
+  initialDraft,
+  submitLockRef,
+  onPrepareYoutubeImport,
+  onOpened,
+}: {
   full: boolean
   mode: StreamLayoutMode
   onModeChange: (mode: StreamLayoutMode) => void
-  onOpened: (view: StreamSessionView) => void
+  initialDraft: AddStreamDraft | null
+  submitLockRef: React.MutableRefObject<boolean>
+  onPrepareYoutubeImport: (draft: AddStreamDraft) => BrowserImportOpenOptions
+  onOpened: (view: StreamSessionView, closeForm: boolean) => void
 }): React.ReactNode {
   const session = useOptionalSession()
-  const [text, setText] = useState('')
-  const [roomPlatform, setRoomPlatform] = useState<RoomPlatform>('douyu')
-  const [directDraft, setDirectDraft] = useState<DirectStreamDraft>({ ...EMPTY_DIRECT_DRAFT })
-  const [directOpen, setDirectOpen] = useState(false)
+  const [text, setText] = useState(() => initialDraft?.text ?? '')
+  const [roomPlatform, setRoomPlatform] = useState<RoomPlatform>(() => initialDraft?.roomPlatform ?? 'douyu')
+  const [directDraft, setDirectDraft] = useState<DirectStreamDraft>(() => initialDraft?.directDraft ?? { ...EMPTY_DIRECT_DRAFT })
+  const [directOpen, setDirectOpen] = useState(() => initialDraft?.directOpen ?? false)
   const [busy, setBusy] = useState(false)
+  const [youtubeLoginNeeded, setYoutubeLoginNeeded] = useState(() => initialDraft?.youtubeLoginNeeded ?? false)
+  const [loggingInYoutube, setLoggingInYoutube] = useState(false)
   const [problem, setProblem, problemDetail] = useErrorState()
+  const inputVersionRef = useRef(0)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    if (initialDraft?.problem) setProblem(initialDraft.problem)
+    return () => { mountedRef.current = false }
+  }, [])
   const bareRoom = parseRoomInput(text)?.platform === null
+  const directConfigured = isRtmpScheme(text) ? Boolean(directDraft.label.trim()) : hasDirectDraft(directDraft)
+  const directVisible = !bareRoom && (text.trim() === '' || isDirectStreamInput(text) || directOpen || directConfigured)
+  const subrowMode: 'platform' | 'direct' | 'none' = bareRoom ? 'platform' : (directVisible ? 'direct' : 'none')
+  const [subrowExit, setSubrowExit] = useState<{ prevMode: 'platform' | 'direct' | 'none'; leaving: 'direct' | 'platform' | null; platform: RoomPlatform }>({
+    prevMode: subrowMode,
+    leaving: null,
+    platform: roomPlatform,
+  })
+  if (subrowMode !== subrowExit.prevMode) {
+    setSubrowExit({
+      prevMode: subrowMode,
+      leaving: prefersReducedMotion() || subrowExit.prevMode === 'none' ? null : subrowExit.prevMode,
+      platform: roomPlatform,
+    })
+  }
+  useEffect(() => {
+    if (!subrowExit.leaving) return
+    const timer = window.setTimeout(() => {
+      setSubrowExit(current => (current.leaving ? { ...current, leaving: null } : current))
+    }, 180)
+    return () => window.clearTimeout(timer)
+  }, [subrowExit.leaving])
+  const hasSubrow = subrowMode !== 'none' || subrowExit.leaving !== null
+
+  const submitStreamLocked = async (skipYoutubeLoginCheck = false): Promise<void> => {
+    const submittedText = text
+    const submittedPlatform = roomPlatform
+    const submittedDirect = directDraft
+    const submittedVersion = inputVersionRef.current
+    if (full || !submittedText.trim()) return
+    if (isRtmpScheme(submittedText) && /[\x00-\x1f\x7f]/.test(submittedText)) {
+      setYoutubeLoginNeeded(false)
+      setProblem('RTMP 直播流地址格式无效，请检查是否包含非法控制字符')
+      return
+    }
+    const parsedDirect = parseDirectDraft(submittedDirect, submittedText)
+    if (!parsedDirect.ok) {
+      setYoutubeLoginNeeded(false)
+      setProblem(parsedDirect.message)
+      setDirectOpen(true)
+      return
+    }
+    setBusy(true)
+    setYoutubeLoginNeeded(false)
+    setProblem(null)
+    try {
+      if (!skipYoutubeLoginCheck && !parseRoomInput(submittedText)) {
+        const trimmed = submittedText.trim()
+        const parsed = parseSourceInput(isRtmpScheme(trimmed) ? submittedText : trimmed)
+        if (parsed.ok && parsed.platform === 'youtube') {
+          const status = await apiClient.loginStatus().catch(() => null)
+          if (!mountedRef.current || inputVersionRef.current !== submittedVersion) return
+          if (status?.ok && status.value?.youtube && !status.value.youtube.loggedIn) {
+            setYoutubeLoginNeeded(true)
+            setProblem('观看 YouTube 直播需要先登录 YouTube 账号，登录后将自动重新载入')
+            return
+          }
+        }
+      }
+      const result = await apiClient.feature('openStreamSession', openInputFor(submittedText, submittedPlatform, parsedDirect.options, session?.settings ?? loadSettings()))
+      if (!mountedRef.current) return
+      if (result.ok) onOpened(result.value, inputVersionRef.current === submittedVersion)
+      else if (inputVersionRef.current === submittedVersion) setProblem(result)
+    } catch (caught) {
+      if (mountedRef.current && inputVersionRef.current === submittedVersion) setProblem(displayError(caught, '同屏直播间打开失败'))
+    } finally {
+      if (mountedRef.current) setBusy(false)
+    }
+  }
+
+  const submitStream = async (skipYoutubeLoginCheck = false): Promise<void> => {
+    if (submitLockRef.current || busy || loggingInYoutube || full || !text.trim()) return
+    submitLockRef.current = true
+    try {
+      await submitStreamLocked(skipYoutubeLoginCheck)
+    } finally {
+      submitLockRef.current = false
+    }
+  }
+
+  const loginYoutubeAndRetry = async (): Promise<void> => {
+    if (submitLockRef.current || busy || loggingInYoutube) return
+    submitLockRef.current = true
+    setLoggingInYoutube(true)
+    setProblem(null)
+    let signedInNow = false
+    try {
+      const result = await apiClient.login('youtube')
+      if (!mountedRef.current) return
+      if (!result.ok) {
+        if (result.code !== 'login-cancelled') setProblem(result)
+        return
+      }
+      signedInNow = true
+      setYoutubeLoginNeeded(false)
+      void refreshLoginStatus()
+      if (mountedRef.current) {
+        setLoggingInYoutube(false)
+        await submitStreamLocked(true)
+      }
+    } catch (caught) {
+      if (mountedRef.current && !signedInNow) setProblem(displayError(caught, '登录暂时失败，请重试'))
+    } finally {
+      if (mountedRef.current) setLoggingInYoutube(false)
+      submitLockRef.current = false
+    }
+  }
 
   return (
     <form className="xs-add-form" onSubmit={(event) => {
       event.preventDefault()
-      if (busy || full || !text.trim()) return
-      if (isRtmpScheme(text) && /[\x00-\x1f\x7f]/.test(text)) {
-        setProblem('RTMP 直播流地址格式无效，请检查是否包含非法控制字符')
-        return
-      }
-      const parsedDirect = parseDirectDraft(directDraft, text)
-      if (!parsedDirect.ok) {
-        setProblem(parsedDirect.message)
-        setDirectOpen(true)
-        return
-      }
-      setBusy(true)
-      setProblem(null)
-      void apiClient.feature('openStreamSession', openInputFor(text, roomPlatform, parsedDirect.options, session?.settings ?? loadSettings())).then((result) => {
-        setBusy(false)
-        if (result.ok) onOpened(result.value)
-        else setProblem(result)
-      }).catch(caught => { setBusy(false); setProblem(displayError(caught, '同屏直播间打开失败')) })
+      if (!loggingInYoutube) void submitStream()
     }}>
       <p className="xs-add-title">同屏观看</p>
       <Segmented label="同屏布局" value={mode} onChange={onModeChange}
         options={[{ value: 'side-by-side', label: '左右分屏' }, { value: 'stacked', label: '上下分屏' },
           { value: 'custom', label: '自定义' }, { value: 'floating', label: '悬浮窗' }]} />
       <div className="link-row">
-        <input value={text} autoFocus spellCheck={false} onChange={(event) => { setText(event.target.value); setProblem(null) }}
+        <input value={text} autoFocus spellCheck={false} onChange={(event) => {
+          const next = event.target.value
+          inputVersionRef.current++
+          setText(next)
+          if (parseRoomInput(next)?.platform === null && directOpen) setDirectOpen(false)
+          setYoutubeLoginNeeded(false)
+          setProblem(null)
+        }}
           aria-label="直播间房间号或链接" placeholder="直播间链接、房间号或 HTTP / RTMP 直链" />
-        <button type="submit" className="btn-solid" disabled={busy || full || text.trim() === ''}>
+        <button type="submit" className="btn-solid" disabled={busy || loggingInYoutube || full || text.trim() === ''}>
           {busy ? '打开中' : '打开'}
         </button>
       </div>
-      {!bareRoom && (
-        <DirectStreamFields
-          input={text}
-          draft={directDraft}
-          open={directOpen}
-          disabled={busy || full}
-          onToggle={() => setDirectOpen(open => !open)}
-          onChange={next => { setDirectDraft(next); setProblem(null) }}
-        />
-      )}
-      {bareRoom && (
-        <Segmented label="房间号所属平台" value={roomPlatform} onChange={setRoomPlatform}
-          options={[{ value: 'douyu', label: PLATFORM_LABEL.douyu }, { value: 'bilibili', label: PLATFORM_LABEL.bilibili }, { value: 'huya', label: PLATFORM_LABEL.huya }, { value: 'douyin', label: PLATFORM_LABEL.douyin }]} />
+      {hasSubrow && (
+        <div className="source-subrow">
+          {!bareRoom && (
+            <DirectStreamFields
+              input={text}
+              draft={directDraft}
+              open={directOpen}
+              disabled={busy || loggingInYoutube || full}
+              onToggle={() => setDirectOpen(open => !open)}
+              onChange={next => { inputVersionRef.current++; setDirectDraft(next); setYoutubeLoginNeeded(false); setProblem(null) }}
+            />
+          )}
+          {bareRoom && (
+            <div className="source-subrow-enter">
+              <Segmented label="房间号所属平台" value={roomPlatform} onChange={next => { inputVersionRef.current++; setRoomPlatform(next) }}
+                options={[{ value: 'douyu', label: PLATFORM_LABEL.douyu }, { value: 'bilibili', label: PLATFORM_LABEL.bilibili }, { value: 'huya', label: PLATFORM_LABEL.huya }, { value: 'douyin', label: PLATFORM_LABEL.douyin }]} />
+            </div>
+          )}
+          {subrowExit.leaving === 'platform' && !bareRoom && (
+            <div
+              className="source-subrow-leaving"
+              aria-hidden="true"
+              inert
+              onAnimationEnd={() => setSubrowExit(current => (current.leaving ? { ...current, leaving: null } : current))}
+            >
+              <div className="seg">
+                {(['douyu', 'bilibili', 'huya', 'douyin'] as const).map(platform => (
+                  <span key={platform} className={`source-seg-ghost${subrowExit.platform === platform ? ' is-on' : ''}`}>
+                    {PLATFORM_LABEL[platform]}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {subrowExit.leaving === 'direct' && bareRoom && (
+            <div
+              className="source-subrow-leaving is-end"
+              aria-hidden="true"
+              inert
+              onAnimationEnd={() => setSubrowExit(current => (current.leaving ? { ...current, leaving: null } : current))}
+            >
+              <span className="btn-quiet small direct-toggle">
+                <Icon name="tune" />
+                <span>纯流选项</span>
+              </span>
+            </div>
+          )}
+        </div>
       )}
       {full && <p className="muted">同屏已满，关闭一路后可继续添加</p>}
-      {problem && <p className="form-error" role="alert"><ErrorText error={problemDetail ?? problem} message={problem} /></p>}
+      {problem && (
+        <div className="form-error" role="alert">
+          <p><ErrorText error={problemDetail ?? problem} message={problem} /></p>
+          {youtubeLoginNeeded && (
+            <div className="error-action-row">
+              <button type="button" className="btn-solid small" disabled={busy || loggingInYoutube} onClick={() => void loginYoutubeAndRetry()}>
+                {loggingInYoutube ? '等待登录…' : '登录 YouTube 并重试'}
+              </button>
+              <BrowserImportButton
+                platform="youtube"
+                disabled={busy || loggingInYoutube}
+                prepareImport={() => onPrepareYoutubeImport({
+                  text,
+                  roomPlatform,
+                  directDraft,
+                  directOpen,
+                  youtubeLoginNeeded: true,
+                  problem: problemDetail ?? problem,
+                })}
+                hideWhenUnavailable
+              />
+            </div>
+          )}
+        </div>
+      )}
     </form>
   )
 }

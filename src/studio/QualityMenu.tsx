@@ -17,6 +17,7 @@ import { subscribeLoginStateChanged } from '../core/loginEvents'
 import { SOURCE_ROLES, type MediaDescriptor, type SourceRole } from '../core/types'
 import { activeQualityLabel, sourceQualityUnavailable } from '../media/quality'
 import { Popover, usePopover } from './kit'
+import { BrowserImportButton } from './login/BrowserLoginImport'
 import { isLoginPlatformKey, useLoginStatus } from './login/status'
 import { LOGIN_LABEL, ROLE_LABEL, spaced, useOptionalSourceLoader } from './sources'
 
@@ -59,7 +60,9 @@ interface Side {
   onRetryAuth?: () => void
 }
 
-const STEPDOWN_PLATFORMS: ReadonlySet<LoginPlatform> = new Set(['douyu', 'bilibili', 'huya'])
+/** Huya streams are fetched anonymously; never suggest Huya login for quality step-downs. */
+const STREAM_AUTH_PLATFORMS: ReadonlySet<LoginPlatform> = new Set(['douyu', 'youtube', 'twitch', 'bilibili', 'douyin'])
+const STEPDOWN_PLATFORMS: ReadonlySet<LoginPlatform> = new Set(['douyu', 'bilibili'])
 const UNSAFE_NOTE_RE = /[/\\]|token=|sig=|cookie|authorization|\.(?:m3u8|flv|mp4|ts|json|log)\b/i
 const PRESUMPTIVE_LOGIN_EXPIRED_RE = /登录(?:状态)?(?:一定|已)失效/
 
@@ -163,7 +166,9 @@ export function deriveQualityDowngradeNotice(input: {
     requestedQuality = null,
   } = input
   if (!descriptor) return null
-  const platform = isLoginPlatformKey(descriptor.platform) ? descriptor.platform : null
+  const platform = isLoginPlatformKey(descriptor.platform) && STREAM_AUTH_PLATFORMS.has(descriptor.platform)
+    ? descriptor.platform
+    : null
   const actionablePlatform = authKnown ? platform : null
   const sourced = descriptor.sourceQualities ?? []
   const selected = descriptor.sourceQuality ?? ''
@@ -225,7 +230,6 @@ export function deriveQualityDowngradeNotice(input: {
     )
     const platformSteppedDown = platform !== null && STEPDOWN_PLATFORMS.has(platform) && (
       (platform === 'douyu' && selected !== '0')
-      || (platform === 'huya' && selected !== '0')
       || (platform === 'bilibili' && Number(selected) > 0 && Number(selected) < 10000)
     )
     if (topHigher && platformSteppedDown) {
@@ -480,7 +484,10 @@ function useSides(): Side[] {
     const descriptor = snapshot.media[role].descriptor
     return Boolean(
       descriptor?.sourceQualities?.length
-      && (isLoginPlatformKey(descriptor.platform) || descriptor.sourceQualities.some((option) => option.requiresLogin)),
+      && (
+        (isLoginPlatformKey(descriptor.platform) && STREAM_AUTH_PLATFORMS.has(descriptor.platform))
+        || descriptor.sourceQualities.some((option) => option.requiresLogin)
+      ),
     )
   })
   const loginStatus = useLoginStatus(needsLoginStatus)
@@ -684,6 +691,7 @@ export function QualityMenu(): React.ReactNode {
 
 function SideQuality({ side, main }: { side: Side; main: boolean }): React.ReactNode {
   const menu = usePopover()
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
   const prevOpenRef = useRef(false)
   useEffect(() => {
     const wasOpen = prevOpenRef.current
@@ -702,10 +710,23 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
   ].filter(Boolean).join(' · ')
 
   const downgradePlatform = side.downgrade?.platform ?? null
+  const prepareQualityImport = (platform: LoginPlatform) => {
+    const reload = loader?.captureImportReload?.(side.role, platform)
+    menu.close()
+    return {
+      onImported: reload,
+      onClose: () => {
+        queueMicrotask(() => {
+          if (triggerRef.current?.isConnected) triggerRef.current.focus()
+        })
+      },
+    }
+  }
 
   return (
     <div className="quality-control" data-role={side.role}>
       <button
+        ref={triggerRef}
         type="button"
         className="quality-btn"
         data-main={main || undefined}
@@ -755,7 +776,7 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
             <p className="quality-hint note-warn" role="status">{side.downgrade.message}</p>
             {canActOnAccount && loader && downgradePlatform && (
               side.downgrade.offerAccountCheck ? (
-                <div className="row-end" style={{ padding: '2px 6px 4px' }}>
+                <div className="row-end quality-login-actions" style={{ padding: '2px 6px 4px' }}>
                   {loader.openSettings && (
                     <button
                       type="button"
@@ -765,6 +786,11 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
                       检查账号
                     </button>
                   )}
+                  <BrowserImportButton
+                    platform={downgradePlatform}
+                    prepareImport={() => prepareQualityImport(downgradePlatform)}
+                    hideWhenUnavailable
+                  />
                   <button
                     type="button"
                     className="btn-solid small"
@@ -774,7 +800,12 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
                   </button>
                 </div>
               ) : (
-                <div className="row-end" style={{ padding: '2px 6px 4px' }}>
+                <div className="row-end quality-login-actions" style={{ padding: '2px 6px 4px' }}>
+                  <BrowserImportButton
+                    platform={downgradePlatform}
+                    prepareImport={() => prepareQualityImport(downgradePlatform)}
+                    hideWhenUnavailable
+                  />
                   <button
                     type="button"
                     className="btn-solid small"
@@ -791,9 +822,16 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
             <div className="menu-rule" />
             <div className="quality-login-row">
               <span className="menu-meta">{loginPlatform === 'twitch' ? '登录后可获取最高清画质' : '登录后可尝试原画'}</span>
-              <button type="button" className="btn-solid small" onClick={() => { menu.close(); void loader.login(side.role, loginPlatform) }}>
-                {loginPlatform === 'twitch' ? '登录 Twitch' : `登录${spaced(LOGIN_LABEL[loginPlatform])}`}
-              </button>
+              <span className="row-end quality-login-actions">
+                <BrowserImportButton
+                  platform={loginPlatform}
+                  prepareImport={() => prepareQualityImport(loginPlatform)}
+                  hideWhenUnavailable
+                />
+                <button type="button" className="btn-solid small" onClick={() => { menu.close(); void loader.login(side.role, loginPlatform) }}>
+                  {loginPlatform === 'twitch' ? '登录 Twitch' : `登录${spaced(LOGIN_LABEL[loginPlatform])}`}
+                </button>
+              </span>
             </div>
           </>
         )}

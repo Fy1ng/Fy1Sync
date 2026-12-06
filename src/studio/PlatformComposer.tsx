@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { ErrorText } from '../ui/ErrorDetails'
 import { BilibiliEmotePicker, type EmotePopoverControl } from './BilibiliEmotePicker'
+import { BrowserImportButton } from './login/BrowserLoginImport'
 import { usePlatformComposer } from './platformComposerContext'
 
 /** Independent Bilibili composer wired to Studio's PlatformComposerProvider. */
@@ -113,14 +114,16 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
               : `当前哔哩哔哩账号：${account.nickname || '已登录'}`}
           </span>
         )}
-        {missingCsrf && (
+        {missingCsrf && <>
           <button type="button" className="link-btn" onClick={onLogin}>重新登录哔哩哔哩</button>
-        )}
-        {needsLoginButton && (
+          <BrowserImportButton platform="bilibili" className="link-btn" hideWhenUnavailable />
+        </>}
+        {needsLoginButton && <>
           <button type="button" className="link-btn" onClick={onLogin}>
             {account?.loginState === 'expired' ? '重新登录哔哩哔哩' : '登录哔哩哔哩'}
           </button>
-        )}
+          <BrowserImportButton platform="bilibili" className="link-btn" hideWhenUnavailable />
+        </>}
         <button type="button" className="link-btn" onClick={() => { void composer.refresh(true) }}>刷新账号</button>
         {maxLength !== undefined
           ? <span className="num">{draftLength}/{maxLength}</span>

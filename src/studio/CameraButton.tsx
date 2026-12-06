@@ -32,7 +32,7 @@ export function CameraButton({
   // Nothing framed yet: one press opens the framing sheet, with no menu in between.
   if (!config) {
     return (
-      <button type="button" className="icon-btn" onClick={onFrame} aria-label="框选主播摄像头" title="框选主播摄像头">
+      <button type="button" className="icon-btn" data-tour="dock-camera" onClick={onFrame} aria-label="框选主播摄像头" title="框选主播摄像头">
         <Icon name="user" />
       </button>
     )
@@ -60,12 +60,12 @@ export function CameraButton({
       stage,
       screenAspect,
       insets,
-    ))
+    ), { animateReset: true })
     if (!config.enabled) camera.setEnabled(true)
   }
 
   return (
-    <div className="camera-control">
+    <div className="camera-control" data-tour="dock-camera">
       <button type="button" className={`icon-btn ${config.enabled ? 'is-on' : ''}`.trim()} {...menu.trigger}
         aria-label="主播摄像头" title="主播摄像头">
         <Icon name="user" />

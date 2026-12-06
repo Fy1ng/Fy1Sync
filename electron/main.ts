@@ -88,6 +88,7 @@ import { isDouyuActivityKind } from '../server/douyu/types'
 import { DanmakuFeatures, type DanmakuFeaturesStorage } from './danmakuFeatures'
 import { ActivityPreferencesStore, type ActivityPreferences } from './activityPreferences'
 import { createBackendRuntime } from './backendRuntime'
+import { buildOnboardingBootstrap } from './onboardingBootstrap'
 import type { SavedRoomMetadata } from './featureContracts'
 import { DesktopNotifier } from './desktopNotifications'
 import { PLATFORM_LABEL } from '../src/core/mediaSources'
@@ -158,6 +159,10 @@ try {
 // still runs alongside the installed app. A second launch brings the first window forward.
 const primaryInstance = app.requestSingleInstanceLock()
 if (!primaryInstance) app.quit()
+// Probe existing userData before boot creates logs, migrates cookies, or initializes stores.
+const onboardingBootstrap = primaryInstance
+  ? buildOnboardingBootstrap(app.getPath('userData'))
+  : { firstLaunchEligible: false }
 const noopCrashLogger: CrashLogger = { logDir: '', logFilePath: '', info() {}, warn() {}, error() {} }
 const crashLogger: CrashLogger = primaryInstance ? createCrashLogger(app.getPath('userData')) : noopCrashLogger
 const legacyFrontendCleanupAbort = new AbortController()
@@ -1000,6 +1005,7 @@ async function start(): Promise<void> {
     sender: douyuMessageSender, renewal: douyuRenewal, resolveRoom: roomResolver.resolve, activityPreferences, ...backendConfig,
     maxExtraStreams: preferences.extraStreamLimit,
     gatewayCoordinator: douyuGatewayCoordinator, networkRuntimePath, watchEnabled: !offlineE2e,
+    onboardingBootstrap,
     onDiagnostic: (event, error, fields) => crashLogger.warn(event, error, fields),
     douyuLotteryReader,
     openDouyuLotteryExternal: offlineE2e ? async url => {

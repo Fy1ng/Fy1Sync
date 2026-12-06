@@ -6,6 +6,7 @@ import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/log
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { Intake } from './Intake'
+import { BrowserLoginImportProvider } from './login/BrowserLoginImport'
 import { SourceLoaderProvider } from './sources'
 
 const sessions: Session[] = []
@@ -88,14 +89,32 @@ describe('the login offer on the intake screen', () => {
     expect(screen.queryByText(/可尝试原画/)).toBeNull()
   })
 
-  it('offers a YouTube login to retry when YouTube refuses without one', async () => {
-    vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: true, value: { ok: false, failure: { code: 'restricted', message: 'YouTube 要求登录, 或此直播受到访问限制.' } } })
+  it('prompts YouTube login immediately before resolving when signed out, avoiding misleading bot/network errors', async () => {
+    const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: true, value: { ok: false, failure: {
+      code: 'restricted', reason: 'bot-check', message: 'YouTube 要求验证不是机器人，当前网络暂时不能观看', hint: '换一个代理节点，或稍后重试',
+    } } })
+    const login = vi.spyOn(apiClient, 'login').mockImplementation(async () => {
+      youtubeSignedIn = true
+      return { ok: true, value: { cookieCount: 4, authKeysPresent: ['LOGIN_INFO'] } }
+    })
     mount()
     fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
     const field = screen.getByLabelText('直播间链接')
     fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
     fireEvent.submit(field.closest('form')!)
-    expect(await screen.findByRole('button', { name: '登录 YouTube 并重试' })).toBeInTheDocument()
+    expect(await screen.findByText(/观看 YouTube 直播需要先登录 YouTube 账号/)).toBeInTheDocument()
+    const loginBtn = screen.getByRole('button', { name: '登录 YouTube 并重试' })
+    expect(loginBtn).toBeInTheDocument()
+    expect(screen.queryByText(/机器人|代理节点|网络环境/)).toBeNull()
+    expect(screen.queryByRole('button', { name: '网络设置' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '更新 yt-dlp 并重试' })).toBeNull()
+    expect(resolve).not.toHaveBeenCalled()
+
+    // Signing in immediately proceeds to resolve the exact requested YouTube URL.
+    fireEvent.click(loginBtn)
+    await waitFor(() => expect(login).toHaveBeenCalledWith('youtube'))
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1))
+    expect(resolve.mock.calls[0]![0]).toBe('https://www.youtube.com/watch?v=abcdefghijk')
   })
 
   it('offers a fresh login, not a first one, when a signed-in YouTube account is refused', async () => {
@@ -112,13 +131,17 @@ describe('the login offer on the intake screen', () => {
   })
 
   it('surfaces invalidated YouTube login wording, refreshes login status, and offers re-login without anonymous retry', async () => {
-    youtubeSignedIn = false
-    const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: true, value: { ok: false, failure: {
-      code: 'restricted',
-      reason: 'cookies-invalidated',
-      message: 'YouTube 登录状态已失效，请重新登录',
-      hint: '如从日常浏览器导入，浏览器后台轮换会使登录态失效，建议使用独立窗口登录',
-    } } })
+    youtubeSignedIn = true
+    const resolve = vi.spyOn(apiClient, 'resolve').mockImplementation(async () => {
+      // Simulate backend clearing expired YouTube cookies during resolve before returning cookies-invalidated.
+      youtubeSignedIn = false
+      return { ok: true, value: { ok: false, failure: {
+        code: 'restricted',
+        reason: 'cookies-invalidated',
+        message: 'YouTube 登录状态已失效，请重新登录',
+        hint: '如从日常浏览器导入，浏览器后台轮换会使登录态失效，建议使用独立窗口登录',
+      } } }
+    })
     const statusSpy = vi.spyOn(apiClient, 'loginStatus')
     const events: Array<{ platforms?: readonly string[]; action?: string }> = []
     const release = subscribeLoginStateChanged(change => events.push(change))
@@ -159,6 +182,7 @@ describe('the login offer on the intake screen', () => {
   })
 
   it('offers no login for a region refusal, which signing in cannot lift', async () => {
+    youtubeSignedIn = true
     vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: true, value: { ok: false, failure: {
       code: 'restricted', reason: 'geo-restricted', message: '此直播在当前网络所在的地区不可观看.',
     } } })
@@ -172,23 +196,41 @@ describe('the login offer on the intake screen', () => {
     expect(screen.queryByText(/并重试|可尝试原画/)).toBeNull()
   })
 
-  it.each([
-    ['bilibili', '哔哩哔哩', 'https://live.bilibili.com/21452505', 'login-required', undefined],
-    ['huya', '虎牙', 'https://www.huya.com/kpl', 'restricted', 'sign-in'],
-  ] as const)('offers and invokes %s sign-in only for an explicit authentication refusal', async (platform, name, input, code, reason) => {
+  it('offers and invokes bilibili sign-in for an explicit authentication refusal, while never prompting login for Huya streams', async () => {
     const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: true, value: { ok: false, failure: {
-      code, reason, message: '平台要求登录后观看.',
+      code: 'login-required', message: '平台要求登录后观看.',
     } } })
     const login = vi.spyOn(apiClient, 'login').mockResolvedValue({ ok: false, code: 'login-cancelled', message: '登录已取消' })
     mount()
     fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
     const field = screen.getByLabelText('直播间链接')
-    fireEvent.change(field, { target: { value: input } })
+    fireEvent.change(field, { target: { value: 'https://live.bilibili.com/21452505' } })
     fireEvent.submit(field.closest('form')!)
-    fireEvent.click(await screen.findByRole('button', { name: `登录${name}并重试` }))
-    await waitFor(() => expect(login).toHaveBeenCalledWith(platform))
+    fireEvent.click(await screen.findByRole('button', { name: '登录哔哩哔哩并重试' }))
+    await waitFor(() => expect(login).toHaveBeenCalledWith('bilibili'))
     expect(resolve).toHaveBeenCalledTimes(1)
     expect(screen.queryByText('登录已取消')).toBeNull()
+
+    cleanup()
+    resolve.mockResolvedValue({ ok: true, value: { ok: true, stream: {
+      ...stepDown.value.stream,
+      platform: 'huya',
+      label: '虎牙 660000',
+      channel: '660000',
+      sourceRoom: '660000',
+      quality: '8000',
+      qualities: [{ id: '0', label: '原画' }, { id: '8000', label: '蓝光 8M' }],
+      notes: ['虎牙拒绝播放 原画，已自动切换为 蓝光 8M'],
+    } } })
+    mount()
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const huyaField = screen.getByLabelText('直播间链接')
+    fireEvent.change(huyaField, { target: { value: 'https://www.huya.com/660000' } })
+    fireEvent.submit(huyaField.closest('form')!)
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
+    await new Promise((done) => setTimeout(done, 20))
+    expect(screen.queryByRole('button', { name: /登录虎牙/ })).toBeNull()
+    expect(screen.queryByText(/登录后可尝试原画/)).toBeNull()
   })
 
   it.each(['bilibili', 'huya'] as const)('does not call a quality fallback on %s an invalid login', async (platform) => {
@@ -273,8 +315,8 @@ describe('the login offer on the intake screen', () => {
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
   })
 
-  it('shows login and network buttons on the same row without raw-error toggle on YouTube bot-check', async () => {
-    youtubeSignedIn = false
+  it('shows login and network buttons on the same row without raw-error toggle on signed-in YouTube bot-check', async () => {
+    youtubeSignedIn = true
     vi.spyOn(apiClient, 'resolve').mockResolvedValue({
       ok: true,
       value: {
@@ -292,7 +334,7 @@ describe('the login offer on the intake screen', () => {
     const field = screen.getByLabelText('直播间链接')
     fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
     fireEvent.submit(field.closest('form')!)
-    const loginBtn = await screen.findByRole('button', { name: '登录 YouTube 并重试' })
+    const loginBtn = await screen.findByRole('button', { name: '重新登录 YouTube 并重试' })
     const netBtn = screen.getByRole('button', { name: '网络设置' })
     expect(loginBtn.parentElement).toBe(netBtn.parentElement)
     expect(loginBtn.parentElement).toHaveClass('error-action-row')
@@ -325,5 +367,76 @@ describe('the login offer on the intake screen', () => {
     fireEvent.change(field, { target: { value: 'https://www.huya.com/123456' } })
     fireEvent.submit(field.closest('form')!)
     await waitFor(() => expect(session.flush().notices.some(entry => entry.kind === 'warn' && entry.text === note)).toBe(true))
+  })
+
+  it('places a working browser-import trigger next to YouTube pre-login and Twitch quality login offers and reloads after Twitch import', async () => {
+    const profile = { id: 'e'.repeat(32), browser: 'edge' as const, browserName: 'Microsoft Edge', name: '个人', isDefault: true }
+    vi.spyOn(apiClient, 'listBrowserImportProfiles').mockResolvedValue({ ok: true, value: { supported: true, profiles: [profile] } })
+    vi.spyOn(apiClient, 'listDouyuAccounts').mockResolvedValue({ ok: true, value: { accounts: [], activeAccountId: null, revision: 0 } })
+    vi.spyOn(apiClient, 'previewBrowserLogins').mockImplementation(async args => ({
+      ok: true,
+      value: {
+        id: args.requestId,
+        profile,
+        expiresAt: Date.now() + 300000,
+        accounts: [{ id: 't'.repeat(32), platform: 'twitch', state: 'ready', username: 'test-twitch', cookieCount: 2 }],
+      },
+    }))
+    vi.spyOn(apiClient, 'importBrowserLogins').mockImplementation(async () => {
+      signedIn = true
+      return { ok: true, value: { outcomes: [{ platform: 'twitch', imported: true, message: '已导入账号' }] } }
+    })
+    const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          platform: 'twitch',
+          kind: 'hls',
+          url: 'app://app/media/twitch',
+          label: 'Twitch · pgl',
+          channel: 'pgl',
+          requiresProxy: false,
+          quality: '1080p60',
+          qualities: [{ id: '1080p60', label: '1080p60' }],
+        },
+      },
+    })
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    vi.spyOn(session, 'loadSource').mockResolvedValue(undefined)
+    render(
+      <SessionProvider session={session}>
+        <BrowserLoginImportProvider>
+          <SourceLoaderProvider>
+            <Intake onClose={() => {}} onSchedule={() => {}} />
+          </SourceLoaderProvider>
+        </BrowserLoginImportProvider>
+      </SessionProvider>,
+    )
+
+    // 1. Anonymous YouTube shows 登录 YouTube 并重试 + 从浏览器导入 on the same error-action-row.
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.submit(field.closest('form')!)
+    const ytLogin = await screen.findByRole('button', { name: '登录 YouTube 并重试' })
+    const ytImport = screen.getByRole('button', { name: '从浏览器导入' })
+    expect(ytImport.parentElement).toBe(ytLogin.parentElement)
+    expect(ytImport.parentElement).toHaveClass('error-action-row')
+
+    // 2. Anonymous Twitch shows 从浏览器导入 next to 登录 Twitch and reloads after import succeeds.
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    fireEvent.change(field, { target: { value: 'https://www.twitch.tv/pgl' } })
+    fireEvent.submit(field.closest('form')!)
+    await screen.findByRole('button', { name: '登录 Twitch' })
+    fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
+    const dialog = await screen.findByRole('dialog', { name: '从浏览器导入 Twitch 账号' })
+    await waitFor(() => expect(screen.getByRole('button', { name: '识别账号' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: '识别账号' }))
+    fireEvent.click(await screen.findByRole('button', { name: '导入账号' }))
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
+    expect(dialog).toBeInTheDocument()
   })
 })

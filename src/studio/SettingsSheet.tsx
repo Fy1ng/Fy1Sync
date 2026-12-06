@@ -7,7 +7,7 @@ import { displayError } from '../core/errorDetails'
  * Frame matching regions are configured in place while both streams stay loaded.
  */
 
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { createFeedbackReport } from '../app/diagnosticReport'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
@@ -26,7 +26,8 @@ import { DouyuDesk } from './douyu/DouyuDesk'
 import { RoomInsights } from './insights/RoomInsights'
 import { PlatformRoomInsights } from './insights/PlatformRoomInsights'
 import { DanmakuRecords, type RecordsTab } from './records/DanmakuRecords'
-import { Segmented, Sheet, SideTabs, Switch } from './kit'
+import { Segmented, Sheet, SideTabs, Switch, useSlidingIndicator } from './kit'
+import { canAnimateElement, EASE_OUT } from './motion'
 import { PipSettings } from './pip/PipSettings'
 import { remember, useRemembered } from '../app/remembered'
 import { FrameHashSettings } from './FrameHashSettings'
@@ -52,17 +53,23 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'frame-matching', label: '画面匹配' },
 ]
 
-export function SettingsSheet({ target, room, onClose, onWatch, onFill }: {
+export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartOnboarding }: {
   target: SettingsTarget
   /** The connected danmaku room; 房间数据 and 弹幕记录 are about it. */
   room: string | null
   onClose: () => void
   onWatch: (room: string) => void
   onFill: (text: string) => void
+  onStartOnboarding?: () => void
 }): React.ReactNode {
   const [section, setSection] = useState<SettingsSection>(target.section)
   const networkDraft = useRef<NetworkDraftStatus | null>(null)
   const [leave, setLeave] = useState<(() => void) | null>(null)
+  const tabsRef = useRef<HTMLElement | null>(null)
+  const bodyRef = useRef<HTMLDivElement | null>(null)
+  const bodyAnimRef = useRef<Animation | null>(null)
+  const prevSectionRef = useRef(section)
+  const { box: tabBox, animate: tabAnimate } = useSlidingIndicator(tabsRef, section)
   const requestLeave = (action: () => void): void => {
     if (networkDraft.current?.dirty || networkDraft.current?.pending) setLeave(() => action)
     else { setLeave(null); action() }
@@ -71,19 +78,63 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill }: {
   const huya = isReadOnlyDanmakuRoom(room)
   useEffect(() => { if (target.section !== section) requestLeave(() => setSection(target.section)) }, [target])
   useEffect(() => { remember('settings:section', section) }, [section])
+  useLayoutEffect(() => {
+    if (prevSectionRef.current === section) return
+    prevSectionRef.current = section
+    const node = bodyRef.current
+    if (!node || !canAnimateElement(node)) return
+    bodyAnimRef.current?.cancel()
+    bodyAnimRef.current = node.animate(
+      [
+        { opacity: 0.45, transform: 'translateY(4px)' },
+        { opacity: 1, transform: 'translateY(0)' },
+      ],
+      { duration: 150, easing: EASE_OUT },
+    )
+    const active = bodyAnimRef.current
+    const clear = (): void => { if (bodyAnimRef.current === active) bodyAnimRef.current = null }
+    active.onfinish = clear
+    active.oncancel = clear
+  }, [section])
+  useEffect(() => () => { bodyAnimRef.current?.cancel() }, [])
   return (
     <Sheet title="设置" onClose={close} wide>
-      <SettingsCloseGuard onClose={close}>
-        <nav className="settings-tabs" role="tablist" aria-label="设置分区">
-          {SECTIONS.map((item) => (
-            <button key={item.id} type="button" role="tab" aria-selected={section === item.id}
-              className={section === item.id ? 'is-on' : undefined} onClick={() => { if (item.id !== section) requestLeave(() => setSection(item.id)) }}>
-              {item.label}
-            </button>
-          ))}
+      <div className="settings">
+        <nav ref={tabsRef} className="settings-tabs" role="tablist" aria-label="设置分区" data-sliding={tabBox ? 'true' : undefined}>
+          {SECTIONS.map((item) => {
+            const active = section === item.id
+            return (
+              <button key={item.id} type="button" role="tab" aria-selected={active}
+                className={active ? 'is-on' : undefined}
+                data-slide-active={active ? 'true' : undefined}
+                onClick={() => { if (item.id !== section) requestLeave(() => setSection(item.id)) }}>
+                {item.label}
+              </button>
+            )
+          })}
+          {tabBox && (
+            <span
+              className="settings-tab-indicator"
+              aria-hidden="true"
+              data-animate={tabAnimate ? 'true' : undefined}
+              style={{
+                width: `${Math.max(0, tabBox.width - 28)}px`,
+                transform: `translate3d(${tabBox.left + 14}px, 0, 0)`,
+              }}
+            />
+          )}
         </nav>
-        <div className="settings-body" role="tabpanel" aria-label={SECTIONS.find((item) => item.id === section)?.label}>
-          {section === 'general' && <General target={target} networkDraft={networkDraft} requestLeave={requestLeave} leave={leave} onContinue={() => setLeave(null)} />}
+        <div ref={bodyRef} className="settings-body" role="tabpanel" aria-label={SECTIONS.find((item) => item.id === section)?.label}>
+          {section === 'general' && (
+            <General
+              target={target}
+              networkDraft={networkDraft}
+              requestLeave={requestLeave}
+              leave={leave}
+              onContinue={() => setLeave(null)}
+              onStartOnboarding={onStartOnboarding ? () => requestLeave(() => { onClose(); onStartOnboarding() }) : undefined}
+            />
+          )}
           {section === 'accounts' && <AccountSettings target={target} onWatch={(next) => { onWatch(next); onClose() }} />}
           {huya && section === 'records' && <p className="settings-empty">弹幕记录仅支持斗鱼</p>}
           {section === 'records' && !huya && (
@@ -98,27 +149,9 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill }: {
             <FrameHashSettings />
           </div>}
         </div>
-      </SettingsCloseGuard>
+      </div>
     </Sheet>
   )
-}
-
-function SettingsCloseGuard({ onClose, children }: { onClose: () => void; children: React.ReactNode }): React.ReactNode {
-  const root = useRef<HTMLDivElement | null>(null)
-  const latest = useRef(onClose)
-  latest.current = onClose
-  useEffect(() => {
-    const dialog = root.current?.closest('dialog')
-    if (!dialog) return
-    const cancel = (event: Event): void => {
-      if (event.target !== dialog) return
-      event.preventDefault()
-      latest.current()
-    }
-    dialog.addEventListener('cancel', cancel)
-    return () => dialog.removeEventListener('cancel', cancel)
-  }, [])
-  return <div className="settings" ref={root}>{children}</div>
 }
 
 const ACCOUNT_PLATFORMS: { id: LoginPlatform; label: string }[] = [
@@ -165,9 +198,10 @@ interface NetworkNavigation {
   requestLeave: (action: () => void) => void
   leave: (() => void) | null
   onContinue: () => void
+  onStartOnboarding?: () => void
 }
 
-function General({ target, networkDraft, requestLeave, leave, onContinue }: NetworkNavigation): React.ReactNode {
+function General({ target, networkDraft, requestLeave, leave, onContinue, onStartOnboarding }: NetworkNavigation): React.ReactNode {
   const [saved, setPage] = useRemembered<GeneralPage>('settings:general', target.general ?? 'align')
   const page = GENERAL.some(item => item.id === saved) ? saved : 'align'
   useEffect(() => { if (target.general) setPage(target.general) }, [target, setPage])
@@ -181,7 +215,7 @@ function General({ target, networkDraft, requestLeave, leave, onContinue }: Netw
         {page === 'pip' && <Group title="画中画"><PipSettings /></Group>}
         {page === 'capture' && <Group title="截图与 GIF"><CaptureSettings /></Group>}
         {page === 'tools' && <Tools onOpenNetwork={() => setPage('network')} />}
-        {page === 'about' && <Group title="关于"><AppUpdateSettings /></Group>}
+        {page === 'about' && <Group title="关于"><AppUpdateSettings onStartOnboarding={onStartOnboarding} /></Group>}
       </div>
     </SideTabs>
   )

@@ -9,7 +9,7 @@
  * the saved value coming back as the source of truth.
  */
 
-import { useEffect, useLayoutEffect, useState, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { ErrorText, useErrorState } from '../ui/ErrorDetails'
 import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
@@ -18,6 +18,7 @@ import { danmakuLaneHeight, type DanmakuPreferences } from '../core/danmakuProce
 import type { MessageAffixes } from '../core/messageComposition'
 import { useComposer } from './composer'
 import { Icon, Range, Segmented, Switch } from './kit'
+import { applyScrollOffsets, canAnimateElement, cancelSlotGhost, cloneVisualSubtree, EASE_EXIT, scheduleSlotGhost } from './motion'
 import { isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 
 const FALLBACK_STAGE_HEIGHT_PX = 720
@@ -36,8 +37,33 @@ export function DanmakuPanel({ onClose, stageRef }: {
   const danmaku = settings.danmaku
   const writes = settings.douyuWrites
   const composer = useComposer()
+  const panelRef = useRef<HTMLElement | null>(null)
   const [stageHeight, setStageHeight] = useState<number>(fallbackStageHeight)
   const [problem, setProblem, problemDetail] = useErrorState(null)
+
+  // Keep the exit ghost inside `.theater` (ordinary z-index 45, never top-layer) so it never covers open modals.
+  useLayoutEffect(() => {
+    const node = panelRef.current
+    const host = node?.closest<HTMLElement>('.theater') ?? null
+    cancelSlotGhost(host, 'danmaku-panel')
+    return () => {
+      if (!node || !host || !host.isConnected || !canAnimateElement(node)) return
+      const { clone, scrollPairs } = cloneVisualSubtree(node)
+      clone.classList.add('is-exiting-ghost')
+      scheduleSlotGhost(host, 'danmaku-panel', () => {
+        host.appendChild(clone)
+        applyScrollOffsets(scrollPairs)
+        const anim = clone.animate(
+          [
+            { opacity: 1, transform: 'translateY(0) scale(1)' },
+            { opacity: 0, transform: 'translateY(6px) scale(0.98)' },
+          ],
+          { duration: 130, easing: EASE_EXIT, fill: 'forwards' },
+        )
+        return { root: clone, animations: [anim], timeoutMs: 130 }
+      })
+    }
+  }, [])
 
   useLayoutEffect(() => {
     const target = stageRef?.current
@@ -68,7 +94,7 @@ export function DanmakuPanel({ onClose, stageRef }: {
   const lineSliderValue = danmaku.maxLines <= 0 ? unlimitedSlot : Math.min(danmaku.maxLines, maxStageLines)
 
   return (
-    <aside className="float-panel" aria-label="弹幕设置" data-popover-open="true"
+    <aside ref={panelRef} className="float-panel" aria-label="弹幕设置" data-popover-open="true"
       onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
       <header className="float-head">
         <h2>弹幕</h2>

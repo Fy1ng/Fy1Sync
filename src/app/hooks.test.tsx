@@ -151,6 +151,7 @@ function FullscreenHarness() {
   const target = useRef<HTMLDivElement | null>(null)
   const fullscreen = useFullscreen(target)
   return <div ref={target}><button type="button" onClick={fullscreen.toggle}>切换</button>
+    <button type="button" onClick={fullscreen.clearError}>清除</button>
     {fullscreen.error && <p role="alert">{fullscreen.error}</p>}</div>
 }
 
@@ -170,5 +171,19 @@ describe('fullscreen errors', () => {
     render(<FullscreenHarness />)
     fireEvent.click(screen.getByRole('button', { name: '切换' }))
     expect(screen.getByRole('alert')).toHaveTextContent('无法切换全屏')
+  })
+
+  it('clears fullscreen errors explicitly and ignores stale rejected requests', async () => {
+    let rejectFirst!: (reason?: unknown) => void
+    const firstPromise = new Promise<void>((_, reject) => { rejectFirst = reject })
+    vi.spyOn(Element.prototype, 'requestFullscreen').mockReturnValueOnce(firstPromise)
+    render(<FullscreenHarness />)
+    fireEvent.click(screen.getByRole('button', { name: '切换' }))
+    fireEvent.click(screen.getByRole('button', { name: '清除' }))
+    await act(async () => {
+      rejectFirst(new Error('late failure'))
+      await Promise.resolve()
+    })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })

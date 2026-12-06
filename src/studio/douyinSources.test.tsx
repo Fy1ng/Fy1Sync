@@ -7,6 +7,9 @@ import { SessionProvider } from '../app/SessionContext'
 import type { MediaDescriptor } from '../core/types'
 import { primeMediaElement } from '../test/setup'
 import { Intake } from './Intake'
+import { ChatDrawer } from './ChatDrawer'
+import { ComposerProvider } from './composer'
+import { DanmakuActionsProvider } from './danmakuActions'
 import { SourceChip } from './SourceChip'
 import { douyinDanmakuRoom, LoginOffer, parseRoomInput, roomFromInput, sourceTitle, SourceLoaderProvider, useSourceLoader } from './sources'
 
@@ -144,15 +147,20 @@ describe('Douyin source selection and chat isolation', () => {
     const connect = vi.spyOn(session, 'connectDanmaku')
     function Restore(): React.ReactNode {
       const loader = useSourceLoader()
-      return <><button onClick={() => void loader.loadDescriptor('commentary', descriptor)}>restore</button><SourceChip role="commentary" /></>
+      return <>
+        <button onClick={() => void loader.loadDescriptor('commentary', descriptor)}>restore</button>
+        <SourceChip role="commentary" />
+        <ChatDrawer onClose={() => {}} onOpenSettings={() => {}} onOpenRecords={() => {}} />
+      </>
     }
-    mount(session, <Restore />)
+    mount(session, <ComposerProvider><DanmakuActionsProvider onOpenRecords={() => {}}><Restore /></DanmakuActionsProvider></ComposerProvider>)
     fireEvent.click(screen.getByRole('button', { name: 'restore' }))
     await waitFor(() => expect(session.snapshot.danmaku.room).toBe('douyin:12345'))
     fireEvent.click(screen.getByRole('button', { name: /解说.*抖音 12345/ }))
     expect(screen.getByRole('radio', { name: '抖音' })).toBeChecked()
     expect(screen.queryByLabelText('弹幕房间号')).toBeNull()
     expect(screen.queryByText(/需要登录时/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '弹幕房间：12345' }))
     expect(screen.getByText(/抖音弹幕：正在连接房间 12345/)).toBeInTheDocument()
     const retry = vi.spyOn(apiClient, 'reconnectDanmaku').mockResolvedValue({ ok: true, value: { room: 'douyin:12345' } })
     fireEvent.click(screen.getByRole('button', { name: '重新连接此房间弹幕' }))
@@ -256,7 +264,8 @@ describe('Douyin source selection and chat isolation', () => {
   it('does not restore the old Douyin source when embedded login ends after a source change', async () => {
     const session = makeSession()
     const loggedOut = { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false }
-    vi.spyOn(apiClient, 'loginStatus').mockResolvedValue({ ok: true, value: { youtube: loggedOut, twitch: loggedOut, douyu: loggedOut, bilibili: loggedOut, huya: loggedOut, douyin: loggedOut } })
+    const loggedIn = { ...loggedOut, loggedIn: true }
+    vi.spyOn(apiClient, 'loginStatus').mockResolvedValue({ ok: true, value: { youtube: loggedIn, twitch: loggedOut, douyu: loggedOut, bilibili: loggedOut, huya: loggedOut, douyin: loggedOut } })
     const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValueOnce({ ok: true, value: { ok: false,
       failure: { code: 'restricted', reason: 'sign-in', message: '需要抖音登录' },
     } }).mockResolvedValue({ ok: true, value: { ok: true, stream: {
