@@ -1296,4 +1296,24 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(session.settings.autoSwitchCommentary).toBe(false)
     expect(back).toBeDisabled()
   })
+
+  it('offers 0.5 s through 2 s seekThresholdSeconds options under 对齐 settings with 0.5 s default', async () => {
+    const { session } = mount()
+    generalPage('对齐')
+    const group = screen.getByRole('radiogroup', { name: '保持对齐的跳转门槛' })
+    expect(within(group).getAllByRole('radio')).toHaveLength(4)
+    for (const label of ['0.5 秒', '1 秒', '1.5 秒', '2 秒']) {
+      expect(within(group).getByRole('radio', { name: label })).toBeInTheDocument()
+    }
+    expect(within(group).getByRole('radio', { name: '0.5 秒' })).toBeChecked()
+    expect(session.settings.seekThresholdSeconds).toBe(0.5)
+
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '1.5 秒' })) })
+    expect(session.settings.seekThresholdSeconds).toBe(1.5)
+    expect(loadSettings().seekThresholdSeconds).toBe(1.5)
+
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '0.5 秒' })) })
+    expect(session.settings.seekThresholdSeconds).toBe(0.5)
+    expect(loadSettings().seekThresholdSeconds).toBe(0.5)
+  })
 })

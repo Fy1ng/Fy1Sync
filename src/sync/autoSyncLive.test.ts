@@ -955,6 +955,199 @@ describe('manual auto-sync sub-GOP keyframe-snap convergence', () => {
     expect(fracPair.seeks.length).toBeGreaterThanOrEqual(1)
     expect(fracPair.seeks[0]!.to % 0.001).not.toBeCloseTo(0, 6)
   })
+
+  it('recovers a 0.5~2s keyframe snap residual in silent mode under 0.5s seekThresholdSeconds using wide silent speed', async () => {
+    const pair = keyframeLivePair({ initialGapSeconds: 0.9, gopSeconds: 2, snapMode: 'stay' })
+    pair.deps.isRoleSilent = role => role === 'official'
+    const result = await new AutoSyncController(pair.deps, { seekThresholdSeconds: 0.5 }).run({ official: 0, commentary: 0 }, 'silent')
+
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    // Tried initial seek once (0.9 > 0.5), snapped back to start keyframe, then fell back to 0.75x rate nudge instead of looping seek.
+    expect(pair.seeks).toHaveLength(1)
+    expect(pair.rateChanges.some(change => change.role === 'official' && change.rate === 0.75)).toBe(true)
+    expect(pair.rates).toEqual({ official: 1, commentary: 1 })
+    expect(Math.abs(pair.error())).toBeLessThanOrEqual(0.15)
+  })
+
+  it('throttles wide silent >1.05x acceleration down as live headroom tightens and switches to slowing peer below 0.25s', async () => {
+    let ceiling = 505
+    const pair = keyframeLivePair({
+      initialGapSeconds: 3.1, // floor snap overshoots official backward by ~1s -> official needs forward catch-up
+      gopSeconds: 2,
+      snapMode: 'floor',
+      liveCeiling: role => (role === 'official' ? ceiling : 1000),
+    })
+    pair.deps.isRoleSilent = role => role === 'official'
+    const origSleep = pair.deps.sleep!
+    let stage = 0
+    const ratesDuringTightBand: number[] = []
+    pair.deps.sleep = async ms => {
+      await origSleep(ms)
+      if (stage === 0 && pair.rates.official > 1.05) {
+        // Pull headroom into [0.25, 0.5) -> must immediately step speed down to <= 1.05x!
+        ceiling = pair.positions.official + 0.4
+        stage = 1
+      } else if (stage === 1) {
+        if (pair.rates.official > 1) ratesDuringTightBand.push(pair.rates.official)
+        if (ratesDuringTightBand.length >= 2) {
+          // Collapse headroom below 0.25 s -> must switch to slowing audible commentary (0.95x).
+          ceiling = pair.positions.official + 0.1
+          stage = 2
+        }
+      }
+    }
+    const result = await new AutoSyncController(pair.deps, { seekThresholdSeconds: 0.5 }).run({ official: 0, commentary: 0 }, 'manual')
+
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    expect(pair.rateChanges.some(change => change.role === 'official' && change.rate === 1.25)).toBe(true)
+    expect(ratesDuringTightBand.some(r => r > 1 && r <= 1.05)).toBe(true)
+    expect(pair.rateChanges.some(change => change.role === 'commentary' && change.rate === 0.95)).toBe(true)
+    expect(pair.rates).toEqual({ official: 1, commentary: 1 })
+    expect(Math.abs(pair.error())).toBeLessThanOrEqual(0.15)
+  })
+
+  it('does not bypass the 0.5s seek threshold on pass >= 1 in silent mode when no seek has executed', async () => {
+    let windowIndex = 0
+    const positions = { official: 495, commentary: 495 }
+    const rates = { official: 1, commentary: 1 }
+    const seeks: Array<{ role: SourceRole; to: number }> = []
+    const changes: Array<{ role: SourceRole; rate: number }> = []
+    let nowMs = 1_000
+    const formatClock = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`
+    const deps: AutoSyncDeps = {
+      now: () => nowMs,
+      monotonicNow: () => nowMs,
+      sleep: async ms => {
+        nowMs += ms
+        positions.official += (ms / 1000) * rates.official
+        positions.commentary += (ms / 1000) * rates.commentary
+      },
+      snapshot: role => ({
+        role,
+        ready: true,
+        currentTime: positions[role],
+        timebase: { kind: 'live', seekableStart: 400, seekableEnd: 700 },
+      }),
+      seek: async (role, to) => {
+        seeks.push({ role, to })
+        positions[role] = to
+        return true
+      },
+      setPlaybackRate: (role, rate) => {
+        rates[role] = rate
+        changes.push({ role, rate })
+      },
+      isRoleSilent: role => role === 'official',
+      sample: async (ms, emit, signal) => {
+        windowIndex += 1
+        // Window 1 (Stage A): 0.35 s <= 0.5 s -> nudges cleanly without seeking.
+        // Window 2 (pass 0): 0.30 s <= 0.5 s -> nudges again without seeking.
+        // Window 3 (pass 1): external shift leaves 0.70 s (> 0.5 s) -> MUST seek because no live seek has executed yet!
+        // Window 4 (pass 2): aligned after pass 1 seek.
+        const zeroOffsets = { official: 600, commentary: windowIndex === 1 ? 600.35 : windowIndex === 2 ? 600.30 : windowIndex === 3 ? 600.70 : 600 }
+        const startOffset = windowIndex <= 3 ? { official: positions.official, commentary: positions.commentary } : { official: positions.official, commentary: positions.commentary }
+        for (let elapsed = 0; elapsed < ms && !signal.aborted && !signal.completed; elapsed += 100) {
+          for (const role of ['official', 'commentary'] as const) {
+            const relPos = positions[role] - startOffset[role]
+            const virtualTime = role === 'official' ? 500 + relPos : 500 + relPos
+            const seconds = Math.floor(zeroOffsets[role] - virtualTime + 1e-7)
+            emit(role, {
+              status: 'success',
+              reading: {
+                text: formatClock(seconds),
+                seconds,
+                confidence: 0.99,
+                scores: [0.99],
+                mediaTime: positions[role],
+                wallTime: nowMs,
+                frameIndex: nowMs / 100,
+              },
+            })
+          }
+          positions.official += 0.1 * rates.official
+          positions.commentary += 0.1 * rates.commentary
+          nowMs += 100
+        }
+      },
+    }
+
+    const result = await new AutoSyncController(deps, {
+      seekThresholdSeconds: 0.5,
+      maxCorrectionPasses: 2,
+    }).run({ official: 0, commentary: 0 }, 'silent')
+
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    // Windows: Stage A (0.35s nudge) -> pass 0 (0.30s nudge) -> pass 1 (0.70s seek!) -> pass 2 (aligned).
+    expect(windowIndex).toBe(4)
+    expect(seeks).toHaveLength(1)
+    expect(seeks[0]!.role).toBe('official')
+    expect(changes.length).toBeGreaterThan(0)
+  })
+
+  it('treats non-finite live seekableEnd headroom as blocked and switches to slowing peer instead of accelerating at 1.25x', async () => {
+    const positions = { official: 494, commentary: 495 }
+    const rates = { official: 1, commentary: 1 }
+    const changes: Array<{ role: SourceRole; rate: number }> = []
+    let nowMs = 1_000
+    const formatClock = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`
+    const deps: AutoSyncDeps = {
+      now: () => nowMs,
+      monotonicNow: () => nowMs,
+      sleep: async ms => {
+        nowMs += ms
+        positions.official += (ms / 1000) * rates.official
+        positions.commentary += (ms / 1000) * rates.commentary
+      },
+      snapshot: role => ({
+        role,
+        ready: true,
+        currentTime: positions[role],
+        timebase: {
+          kind: 'live',
+          seekableStart: 400,
+          seekableEnd: role === 'official' ? Number.NaN : 700,
+        },
+      }),
+      seek: async () => true,
+      setPlaybackRate: (role, rate) => {
+        rates[role] = rate
+        changes.push({ role, rate })
+      },
+      isRoleSilent: role => role === 'official',
+      sample: async (ms, emit, signal) => {
+        for (let elapsed = 0; elapsed < ms && !signal.aborted && !signal.completed; elapsed += 100) {
+          for (const role of ['official', 'commentary'] as const) {
+            const zeroAt = role === 'official' ? 600 : 599.2
+            const seconds = Math.floor(zeroAt - positions[role] + 1e-7)
+            emit(role, {
+              status: 'success',
+              reading: {
+                text: formatClock(seconds),
+                seconds,
+                confidence: 0.99,
+                scores: [0.99],
+                mediaTime: positions[role],
+                wallTime: nowMs,
+                frameIndex: nowMs / 100,
+              },
+            })
+          }
+          positions.official += 0.1 * rates.official
+          positions.commentary += 0.1 * rates.commentary
+          nowMs += 100
+        }
+      },
+    }
+
+    const result = await new AutoSyncController(deps, {
+      seekThresholdSeconds: 1.0,
+    }).run({ official: 2, commentary: 0 }, 'silent')
+
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    // Official's NaN headroom must NEVER trigger >1x acceleration; switches to slowing commentary cleanly.
+    expect(changes.some(c => c.role === 'official' && c.rate > 1)).toBe(false)
+    expect(changes.some(c => c.role === 'commentary' && c.rate < 1)).toBe(true)
+  })
 })
 
 describe('unplanned live-lag absorption in AutoSyncController', () => {

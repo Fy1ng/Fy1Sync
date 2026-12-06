@@ -1071,31 +1071,31 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     const { official, commentary, stepPlayback } = await playingLivePair()
     const seekSpy = vi.spyOn(session.engine, 'seek')
 
-    // +0.5s manual nudge on playing live stream -> direct smooth nudge at 0.95x, zero seeks.
+    // +0.5s manual nudge on playing live stream -> direct smooth nudge at 0.75x (official is muted), zero seeks.
     await session.nudgeOffset(0.5)
     expect(seekSpy).not.toHaveBeenCalled()
-    expect(official.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.75)
     expect(commentary.playbackRate).toBe(1)
     expect(session.flush()).toMatchObject({ manualNudging: true, requestedOffsetSeconds: 0.5 })
 
-    await stepPlayback(12_000)
+    await stepPlayback(2_500)
     expect(session.flush().manualNudging).toBe(false)
     expect(official.playbackRate).toBe(1)
     expect(commentary.playbackRate).toBe(1)
     expect(Math.abs(session.flush().offsetSeconds - 0.5)).toBeLessThanOrEqual(0.05)
     expect(session.flush().notices.filter(n => n.kind !== 'info')).toEqual([])
 
-    // Now unwind -0.25s while official carries 5s rewind headroom -> accelerates official at 1.05x without seeking.
+    // Now unwind -0.25s while official carries 5s rewind headroom -> accelerates muted official at 1.25x without seeking.
     await session.applyOffset(5)
     expect(seekSpy).toHaveBeenCalledTimes(1)
     seekSpy.mockClear()
 
     await session.nudgeOffset(-0.25)
     expect(seekSpy).not.toHaveBeenCalled()
-    expect(official.playbackRate).toBe(1.05)
+    expect(official.playbackRate).toBe(1.25)
     expect(session.flush().manualNudging).toBe(true)
 
-    await stepPlayback(8_000)
+    await stepPlayback(2_000)
     expect(session.flush().manualNudging).toBe(false)
     expect(official.playbackRate).toBe(1)
     expect(Math.abs(session.flush().offsetSeconds - 4.75)).toBeLessThanOrEqual(0.05)
@@ -1127,12 +1127,12 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(official.playbackRate).toBe(1)
     expect(session.flush().notices.some(n => n.text.includes('未能跳转'))).toBe(false)
 
-    // Restore normal readyState as decoder resumes and advance playback to converge the remaining 1s.
+    // Restore normal readyState as decoder resumes and advance playback to converge the remaining 1s cleanly within ~4s.
     Object.defineProperty(official, 'readyState', { configurable: true, value: 4 })
     primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: 192 })
     await stepPlayback(200)
-    expect(official.playbackRate).toBe(0.95)
-    await stepPlayback(22_000)
+    expect(official.playbackRate).toBe(0.75)
+    await stepPlayback(4_500)
     expect(session.flush().manualNudging).toBe(false)
     expect(official.playbackRate).toBe(1)
     expect(commentary.playbackRate).toBe(1)
@@ -1149,24 +1149,28 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(commentary.playbackRate).toBe(0.98)
 
     await session.nudgeOffset(0.5)
-    expect(official.playbackRate).toBeCloseTo(0.98 * 0.95, 3)
-    await stepPlayback(2_000)
+    expect(official.playbackRate).toBe(0.75)
+    await stepPlayback(800)
     expect(session.flush().offsetSeconds).toBeGreaterThan(0.05)
 
-    await session.nudgeOffset(0.5)
+    // Remaining ~0.32 s + 0.15 s = ~0.47 s <= 0.5 s -> coalesces smoothly without seeking.
+    await session.nudgeOffset(0.15)
     expect(seekSpy).not.toHaveBeenCalled()
-    expect(session.flush()).toMatchObject({ manualNudging: true, requestedOffsetSeconds: 1 })
+    expect(session.flush()).toMatchObject({ manualNudging: true, requestedOffsetSeconds: 0.65 })
 
-    await stepPlayback(22_000)
+    await stepPlayback(3_000)
     expect(session.flush().manualNudging).toBe(false)
-    expect(Math.abs(session.flush().offsetSeconds - 1)).toBeLessThanOrEqual(0.05)
+    expect(Math.abs(session.flush().offsetSeconds - 0.65)).toBeLessThanOrEqual(0.05)
     expect(official.playbackRate).toBe(0.98)
     expect(commentary.playbackRate).toBe(0.98)
 
+    // Step > 0.5 s triggers coarse seek, while <= 0.5 s nudges directly and immediate live jump cancels manualNudge.
+    await session.applyOffset(1.4)
+    expect(seekSpy).toHaveBeenCalledTimes(1)
     session.clearPeerFollowRate()
-    await session.applyOffset(1.5)
+    await session.applyOffset(1.9)
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.75)
     primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 230, currentTime: 225 })
     primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 190, currentTime: 185 })
     expect(await session.syncPlaybackToLive('official')).toBe(true)
@@ -1184,7 +1188,7 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     const { official, stepPlayback, advanceClock } = await playingLivePair()
 
     await session.nudgeOffset(0.5)
-    await stepPlayback(4_000)
+    await stepPlayback(1_000)
     await session.setPlaying(false)
     expect(session.flush().manualNudging).toBe(false)
     expect(official.playbackRate).toBe(1)
@@ -1193,9 +1197,9 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(session.flush().requestedOffsetSeconds).toBe(0.5)
 
     await session.setPlaying(true)
-    await session.applyOffset(1.0)
+    await session.applyOffset(0.75)
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.75)
     for (let i = 0; i < 85; i += 1) {
       advanceClock(100)
       await vi.advanceTimersByTimeAsync(100)
@@ -1259,11 +1263,11 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     const targetBefore = session.flush().offsetSeconds
     await session.applyOffset(targetBefore + 0.1)
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.75)
     releaseMeasure()
     await runningAuto
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.75)
   })
 
   it('prevents a queued playback navigation behind offsetDrain from overwriting a newer manual offset', async () => {
@@ -1286,7 +1290,7 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(navOk).toBe(false)
     expect(session.flush().requestedOffsetSeconds).toBe(5.5)
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.75)
   })
 
   it('does not treat a one-sided stall during manualNudge as convergence and catches post-seek warmup stalls', async () => {
@@ -1330,8 +1334,8 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(session.flush().offsetSeconds).toBeCloseTo(5.8, 1)
     await stepPlayback(300)
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(1.05)
-    await stepPlayback(20_000)
+    expect(official.playbackRate).toBe(1.25)
+    await stepPlayback(4_000)
     expect(session.flush().manualNudging).toBe(false)
     expect(official.playbackRate).toBe(1)
     expect(Math.abs(session.flush().offsetSeconds - 5)).toBeLessThanOrEqual(0.05)
@@ -1344,21 +1348,21 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
       commentary: { start: 50, end: 165, current: 162 },
     })
 
-    await session.applyOffset(0.5)
-    await stepPlayback(12_000)
+    await session.applyOffset(0.25)
+    await stepPlayback(2_000)
     expect(session.flush().manualNudging).toBe(false)
-    expect(session.flush().appliedRewind.official).toBeCloseTo(0.5, 1)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(0.25, 1)
     expect(session.flush().appliedRewind.commentary).toBe(0)
 
-    await session.applyOffset(-0.5)
-    expect(official.playbackRate).toBe(1.05)
+    await session.applyOffset(-0.25)
+    expect(official.playbackRate).toBe(1.25)
     expect(commentary.playbackRate).toBe(1)
-    await stepPlayback(25_000)
+    await stepPlayback(10_000)
     expect(session.flush().manualNudging).toBe(false)
     expect(official.playbackRate).toBe(1)
     expect(commentary.playbackRate).toBe(1)
     expect(session.flush().appliedRewind.official).toBeLessThanOrEqual(0.05)
-    expect(Math.abs(session.flush().offsetSeconds - (-0.5))).toBeLessThanOrEqual(0.05)
+    expect(Math.abs(session.flush().offsetSeconds - (-0.25))).toBeLessThanOrEqual(0.05)
   })
 
   it('aborts manualNudge without crediting progress on a same-continuity external seeking event', async () => {
@@ -1482,9 +1486,9 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(session.flush().requestedOffsetSeconds).toBe(0.5)
     expect(session.flush().offsetSeconds).toBeCloseTo(1.0, 1)
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(1.05)
+    expect(official.playbackRate).toBe(1.25)
 
-    await stepPlayback(15_000)
+    await stepPlayback(3_000)
     expect(session.flush().manualNudging).toBe(false)
     expect(official.playbackRate).toBe(1)
     expect(commentary.playbackRate).toBe(1)
@@ -1513,14 +1517,14 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(session.flush().offsetSeconds).toBeCloseTo(5.8, 1)
     await stepPlayback(200)
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(1.05)
-    await stepPlayback(20_000)
+    expect(official.playbackRate).toBe(1.25)
+    await stepPlayback(4_000)
     expect(session.flush().manualNudging).toBe(false)
     expect(Math.abs(session.flush().offsetSeconds - 5)).toBeLessThanOrEqual(0.05)
 
-    await session.applyOffset(5.8)
+    await session.applyOffset(5.5)
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.75)
     for (let i = 0; i < 13; i += 1) {
       advanceClock(100)
       o.end += 0.1
@@ -1540,9 +1544,9 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
       primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: commentary.currentTime + 0.1 })
       await vi.advanceTimersByTimeAsync(100)
     }
-    await stepPlayback(38_000)
+    await stepPlayback(6_000)
     expect(session.flush().manualNudging).toBe(false)
-    expect(Math.abs(session.flush().offsetSeconds - 5.8)).toBeLessThanOrEqual(0.05)
+    expect(Math.abs(session.flush().offsetSeconds - 5.5)).toBeLessThanOrEqual(0.05)
   })
 
   it('does not let duplicate autoSync.cancel overwrite a newer manual offset target before cancelled sleep unwinds', async () => {
@@ -1603,7 +1607,7 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
 
     expect(session.flush().requestedOffsetSeconds).toBe(4.1)
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.75)
 
     releaseNudgeSleep()
     await syncRun
@@ -1633,10 +1637,10 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(session.flush().manualNudging).toBe(true)
 
     await stepPlayback(200)
-    expect(official.playbackRate).toBe(0.92)
+    expect(official.playbackRate).toBe(0.75)
     expect(commentary.playbackRate).toBe(0.96)
 
-    await stepPlayback(54_000)
+    await stepPlayback(12_000)
     expect(session.flush().manualNudging).toBe(false)
     expect(Math.abs(session.flush().offsetSeconds - 5)).toBeLessThanOrEqual(0.05)
     expect(official.playbackRate).toBe(0.96)
@@ -1660,7 +1664,7 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(plan).toBeDefined()
     expect(session.flush().requestedOffsetSeconds).toBe(0.5)
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.75)
   })
 
   it('accounts for relative playback advance during linked navigation play restoration before running a queued applyOffset', async () => {
@@ -1912,7 +1916,7 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(resetPlan.limitReason).toBe('buffer-limit')
   })
 
-  it('scales manualDirectNudgeThreshold down to 0.55 s for 1 s HLS segments (0.50 s nudges, 0.60 s seeks)', async () => {
+  it('tightens manualDirectNudgeThreshold to 0.50 s across HLS segment sizes (0.50 s nudges, 0.60 s seeks)', async () => {
     vi.useFakeTimers()
     const instances: Array<{ emitLevelLoaded(duration: number): void }> = []
     class FakeHls {
@@ -1952,13 +1956,13 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(session.flush().media.official.segmentDuration).toBe(1.0)
 
     const seekSpy = vi.spyOn(session.engine, 'seek')
-    // 0.50 s <= 0.55 s -> direct smooth rate nudge (zero seeks).
+    // 0.50 s <= 0.50 s -> direct smooth rate nudge (zero seeks).
     await session.applyOffset(0.5)
     expect(seekSpy).not.toHaveBeenCalled()
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.75)
 
-    // Cancel nudge back to 0, then request 0.60 s (> 0.55 s) -> must seek instead of direct nudging!
+    // Cancel nudge back to 0, then request 0.60 s (> 0.50 s) -> must seek instead of direct nudging!
     session.cancelManualNudge(false)
     await session.applyOffset(0.6)
     expect(seekSpy).toHaveBeenCalledTimes(1)
@@ -2196,13 +2200,13 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     await session.applyOffset(0.5)
     expect(session.flush().appliedRewind).toEqual({ official: 0.5, commentary: 0 })
     await session.setPlaying(true)
-    // Give official ample live headroom so resetOffset() enters live 1.05x manualNudge.
+    // Give official ample live headroom so resetOffset() enters live 1.25x manualNudge.
     primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 196.5 })
 
     const resetPromise = session.resetOffset()
     await resetPromise
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(1.05)
+    expect(official.playbackRate).toBe(1.25)
     expect(commentary.playbackRate).toBe(1)
 
     // Advance 200ms normally, then collapse official's live ceiling AND stall official (deltaO = 0)
@@ -2580,29 +2584,29 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
       },
     })
 
-    // Mixed live official (1.0 s rewind, ample initial headroom) + VOD commentary.
+    // Mixed live official (0.5 s rewind, ample initial headroom) + VOD commentary.
     primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 204, currentTime: 197 })
     primeMediaElement(commentary, { duration: 600, currentTime: 120 })
-    await session.applyOffset(1.0)
-    expect(session.flush().appliedRewind).toEqual({ official: 1.0, commentary: 0 })
+    await session.applyOffset(0.5)
+    expect(session.flush().appliedRewind).toEqual({ official: 0.5, commentary: 0 })
     await session.setPlaying(true)
-    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 204, currentTime: 196 })
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 204, currentTime: 196.5 })
 
     await session.resetOffset()
     expect(session.flush().manualNudging).toBe(true)
-    expect(official.playbackRate).toBe(1.05)
+    expect(official.playbackRate).toBe(1.25)
 
-    // Simulate a single delayed 1.2 s tick: live official stalls at live ceiling (0 headroom)
-    // while VOD advances +1.2 s -> |error| jumps from 1.0 s to 2.2 s (>= 2.0 s seek boundary)!
-    clock += 1_200
-    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 199.05, currentTime: 196 })
-    primeMediaElement(commentary, { duration: 600, currentTime: 121.2 })
+    // Simulate a single delayed 1.7 s tick: live official stalls at live ceiling (0 headroom)
+    // while VOD advances +1.7 s -> |error| jumps from 0.5 s to 2.2 s (>= 2.0 s seek boundary)!
+    clock += 1_700
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 199.55, currentTime: 196.5 })
+    primeMediaElement(commentary, { duration: 600, currentTime: 121.7 })
     await vi.advanceTimersByTimeAsync(100)
     for (let i = 0; i < 10; i += 1) await Promise.resolve()
 
     expect(vodRates.every(r => r === 1)).toBe(true)
     expect(session.flush().manualNudging).toBe(false)
-    expect(commentary.currentTime).toBeCloseTo(121.2, 2)
+    expect(commentary.currentTime).toBeCloseTo(121.7, 2)
     expect(session.flush().appliedRewind.commentary).toBe(0)
     expect(session.flush().lastPlan?.limited).toBe(true)
     expect(session.flush().lastPlan?.limitReason).toBe('buffer-limit')
@@ -2798,5 +2802,155 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(alignResult.phase).toBe('failed')
     expect(alignResult.failure?.kind).toBe('seek-failed')
     expect(measureFrames).not.toHaveBeenCalled()
+  })
+
+  it('keeps audible commentary strictly within [0.95, 1.05], widens muted official to [0.75, 1.25], and narrows synchronously on unmute or audio switch', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, stepPlayback } = await playingLivePair()
+
+    // 1. Audible commentary (unmuted, volume=1) stays strictly at 0.95x when nudging -0.5 s.
+    await session.applyOffset(-0.5)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(commentary.playbackRate).toBe(0.95)
+    expect(official.playbackRate).toBe(1)
+    session.cancelManualNudge(false)
+
+    // Reset back to 0 offset cleanly, then start muted official nudge at 0.75x.
+    await session.resetOffset()
+    await session.applyOffset(0.5)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.75)
+
+    // Track the exact playbackRate active at the instant official.muted is cleared (setVolume / switchAudioRole).
+    let unmuteObservedRate = NaN
+    const origSetMuted = session.engine.setMuted.bind(session.engine)
+    const setMutedSpy = vi.spyOn(session.engine, 'setMuted').mockImplementation((role, muted) => {
+      if (role === 'official' && !muted && Number.isNaN(unmuteObservedRate)) {
+        unmuteObservedRate = official.playbackRate
+      }
+      origSetMuted(role, muted)
+    })
+
+    // Unmuting official mid-nudge must narrow playbackRate to 0.95x BEFORE audio output becomes unmuted!
+    session.setVolume('official', 0.6)
+    expect(unmuteObservedRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.95)
+
+    // Muting again widens back on subsequent ticks and finishes cleanly.
+    session.setMuted('official', true)
+    await stepPlayback(200)
+    expect(official.playbackRate).toBe(0.75)
+
+    // switchAudioRole() soloing official also narrows official BEFORE unmuting!
+    expect(session.flush().manualNudging).toBe(true)
+    let switchObservedRate = NaN
+    setMutedSpy.mockImplementation((role, muted) => {
+      if (role === 'official' && !muted && Number.isNaN(switchObservedRate)) {
+        switchObservedRate = official.playbackRate
+      }
+      origSetMuted(role, muted)
+    })
+    expect(session.switchAudioRole()).toBe('official')
+    expect(switchObservedRate).toBe(0.95)
+    expect(official.playbackRate).toBe(0.95)
+    setMutedSpy.mockRestore()
+    await stepPlayback(12_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(Math.abs(session.flush().offsetSeconds - 0.5)).toBeLessThanOrEqual(0.05)
+  })
+
+  it('caps local nudge rates to [0.95, 1.05] during active LAN cast even when locally muted', async () => {
+    vi.useFakeTimers()
+    const { official, stepPlayback } = await playingLivePair()
+
+    session.setCastActive(true)
+    session.setTransientMute('official', true)
+    await session.applyOffset(0.5)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(0.95)
+
+    // Enabling cast mid-nudge also synchronously narrows an active wide nudge to [0.95, 1.05].
+    session.setCastActive(false)
+    await stepPlayback(200)
+    expect(official.playbackRate).toBe(0.75)
+    session.setCastActive(true)
+    expect(official.playbackRate).toBe(0.95)
+  })
+
+  it('protects live edge during wide 1.25x manual nudge by stepping down in [0.25, 0.5) and switching to slowing peer below 0.25 s', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, o, c, stepPlayback, advanceClock } = await playingLivePair({
+      official: { start: 100, end: 205, current: 197 },
+      commentary: { start: 50, end: 165, current: 162 },
+    })
+
+    // Seed 2.0 s rewind on muted official via coarse seek, leaving ample headroom (> 1.0 s).
+    await session.applyOffset(2.0)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(2.0, 2)
+
+    // Unwind -0.5 s -> muted official enters direct nudge at 1.25x.
+    await session.applyOffset(1.5)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBe(1.25)
+
+    // Tighten official's live ceiling into [0.25, 0.5) headroom -> automatically steps speed down to <= 1.05x.
+    o.end = official.currentTime + 3.4 // safeEnd = currentTime + 0.4
+    advanceClock(100)
+    c.end += 0.1
+    primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: official.currentTime + 0.125 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: commentary.currentTime + 0.1 })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(official.playbackRate).toBeGreaterThan(1)
+    expect(official.playbackRate).toBeLessThanOrEqual(1.05)
+
+    // Tighten official's live ceiling below 0.25 s -> stops accelerating official and switches to slowing commentary (0.95x).
+    o.end = official.currentTime + 3.1 // safeEnd = currentTime + 0.1
+    advanceClock(100)
+    c.end += 0.1
+    primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: official.currentTime + 0.1 * official.playbackRate })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: c.start, seekableEnd: c.end, currentTime: commentary.currentTime + 0.1 })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(official.playbackRate).toBe(1)
+    expect(commentary.playbackRate).toBe(0.95)
+
+    await stepPlayback(12_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(Math.abs(session.flush().offsetSeconds - 1.5)).toBeLessThanOrEqual(0.05)
+  })
+
+  it('keeps composed peerFollowRate * localNudge within tight live headroom ceiling (0.4s -> <= 1.05x)', async () => {
+    vi.useFakeTimers()
+    const { official, commentary, o, c, stepPlayback } = await playingLivePair({
+      official: { start: 100, end: 205, current: 197 },
+      commentary: { start: 50, end: 165, current: 162 },
+    })
+
+    // Seed 2.0 s rewind on muted official, then tighten headroom to 0.4 s ([0.25, 0.5) band -> 1.05x ceiling).
+    await session.applyOffset(2.0)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(2.0, 2)
+    o.end = official.currentTime + 3.4 // safeEnd = currentTime + 0.4
+    primeMediaElement(official, { duration: Infinity, seekableStart: o.start, seekableEnd: o.end, currentTime: official.currentTime })
+
+    // Unwind -0.5 s while headroom = 0.4 s -> muted official enters nudge capped at <= 1.05x.
+    await session.applyOffset(1.5)
+    expect(session.flush().manualNudging).toBe(true)
+    expect(official.playbackRate).toBeGreaterThan(1)
+    expect(official.playbackRate).toBeLessThanOrEqual(1.05)
+
+    // Raising peerFollowRate to 1.04x between polls must NEVER push composed rate to 1.092x!
+    session.setPeerFollowRate(1.04)
+    expect(official.playbackRate).toBeLessThanOrEqual(1.05)
+    expect(commentary.playbackRate).toBe(1.04)
+
+    // Subsequent poll ticks continue respecting the ceiling under 1.04x peer-follow and settle cleanly.
+    o.end += 5 // relax live end as stream progresses while staying within test loop
+    c.end += 5
+    await stepPlayback(1_000)
+    expect(official.playbackRate).toBeLessThanOrEqual(1.25)
+
+    session.clearPeerFollowRate()
+    await stepPlayback(10_000)
+    expect(session.flush().manualNudging).toBe(false)
+    expect(Math.abs(session.flush().offsetSeconds - 1.5)).toBeLessThanOrEqual(0.05)
   })
 })
