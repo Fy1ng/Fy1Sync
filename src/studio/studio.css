@@ -3875,6 +3875,11 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   color: var(--ash-2);
 }
 
+.studio .say-meta .say-rate {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
 .studio .say-note {
   color: var(--ash);
 }
@@ -4060,20 +4065,30 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 
 .studio .say-hint {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 10px;
   padding: 10px 12px 10px 16px;
   border-top: 1px solid var(--line);
 }
 
 .studio .say-hint > p {
+  flex: 1 1 0;
   min-width: 0;
   line-height: 1.4;
 }
 
 .studio .say-hint > button {
   flex: none;
+}
+
+.studio .say-hint-rate {
+  flex: 1 0 100%;
+  font-size: 11px;
+  color: var(--ash-2);
+  text-align: right;
+  white-space: nowrap;
 }
 
 /* ---------- sheets: settings, Douyu ---------- */

@@ -319,4 +319,30 @@ describe('ChatDrawer Douyu write discovery hint', () => {
     })
     expect(document.querySelector('.say-meta')).not.toHaveTextContent(/[1-5]s/)
   })
+
+  it('renders danmaku rate at the bottom status row instead of the drawer header in both write-on and write-off states', async () => {
+    const invoke = vi.mocked(window.streamSyncer!.invoke)
+    const original = invoke.getMockImplementation()!
+    invoke.mockImplementation((async (method: string, args: unknown) => {
+      if (method === 'getDanmakuRate') return { ok: true, value: { room: '6657', messagesPerMinute: 42.4, since: 1 } }
+      return original(method as never, args as never)
+    }) as StreamSyncerBridge['invoke'])
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    session.connectDanmaku('6657')
+    session.flush()
+
+    render(<ChatWithSettings session={session} />)
+    await waitFor(() => {
+      expect(document.querySelector('.say-hint')).toHaveTextContent('42 条/分')
+    })
+    expect(document.querySelector('.drawer-head')).not.toHaveTextContent('条/分')
+
+    act(() => { session.updateSettings({ douyuWrites: true }) })
+    await waitFor(() => {
+      expect(document.querySelector('.say-meta')).toHaveTextContent('42 条/分')
+    })
+    expect(document.querySelector('.drawer-head')).not.toHaveTextContent('条/分')
+  })
 })

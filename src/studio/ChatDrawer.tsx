@@ -224,7 +224,6 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
           <span className="drawer-room-name">{roomName ? `房间 ${roomName}` : '弹幕'}</span>
           <Icon name="chevron" />
         </button>
-        {rate !== null && <span className="num muted" title="每分钟收到的弹幕数">{Math.round(rate)} 条/分</span>}
         <span className="drawer-tools">
           {!readOnly && <button type="button" className="icon-btn" onClick={() => onOpenRecords('history')} aria-label="弹幕记录与收藏" title="弹幕记录与收藏">
             <Icon name="history" />
@@ -370,6 +369,7 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
               </>}
           {composer.affixes.enabled && composer.draft.length > 0 && <span title="在弹幕设置中修改">含前后缀</span>}
           {composer.composedLength > composer.lengthLimit * 0.8 && <span className="num">{composer.composedLength}/{composer.lengthLimit}</span>}
+          {rate !== null && <span className="num muted say-rate" title="每分钟收到的弹幕数">{Math.round(rate)} 条/分</span>}
         </p>
         {composer.draft.length > 0 && composer.draftProblem && <p className="say-note is-warn"><ErrorText error={composer.draftErrorDetail ?? composer.draftProblem} message={composer.draftProblem} /></p>}
         {composer.needsRelogin && composer.blockedReason && <p className="say-note is-warn" role="status"><ErrorText error={composer.blockedDetail ?? composer.blockedReason} message={composer.blockedReason} /></p>}
@@ -390,6 +390,7 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
           >
             前往开启
           </button>
+          {rate !== null && <span className="num muted say-hint-rate" title="每分钟收到的弹幕数">{Math.round(rate)} 条/分</span>}
         </div>
       )}
     </aside>

@@ -76,6 +76,7 @@ import { StartupUpdatePrompt } from './about/AppUpdate'
 import { displayMediaInput } from '../core/mediaInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { useDouyuLottery } from './douyu/douyuLottery'
+import { GiftPanel } from './douyu/GiftPanel'
 import { usePlatformRoomActivities } from './PlatformRoomActivities'
 import { OnboardingTour } from './OnboardingTour'
 import { useOnboarding } from './useOnboarding'
@@ -135,25 +136,61 @@ function isInteractiveControlActivation(event: Pick<KeyboardEvent, 'code' | 'key
 }
 
 export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = {}): React.ReactNode {
+  const session = useSession()
   const [settingsAt, setSettingsAt] = useState<SettingsTarget | null>(null)
+  const [giftOpen, setGiftOpen] = useState(false)
+  const giftBusyRef = useRef(false)
   const splitWindow = windowMode === 'split'
   const handleSourceAttaching = useCallback(() => {
     if (splitWindow) void apiClient.feature('presentPlayerWindow', undefined)
   }, [splitWindow])
+  const openSettingsTarget = useCallback((target: SettingsTarget) => {
+    if (giftBusyRef.current) {
+      session.notice('info', '正在赠送礼物，请等待结果返回后再打开设置')
+      return
+    }
+    setGiftOpen(false)
+    setSettingsAt(target)
+  }, [session])
+  const guardedSetSettingsAt = useCallback<React.Dispatch<React.SetStateAction<SettingsTarget | null>>>((next) => {
+    if (typeof next !== 'function') {
+      if (next !== null) {
+        openSettingsTarget(next)
+        return
+      }
+      setSettingsAt(null)
+      return
+    }
+    setSettingsAt((current) => {
+      const resolved = next(current)
+      if (resolved !== null && giftBusyRef.current) return current
+      return resolved
+    })
+  }, [openSettingsTarget])
   return (
-    <SourceLoaderProvider onOpenSettings={setSettingsAt} onSourceAttaching={splitWindow ? handleSourceAttaching : undefined}>
+    <SourceLoaderProvider onOpenSettings={openSettingsTarget} onSourceAttaching={splitWindow ? handleSourceAttaching : undefined}>
       <ComposerProvider>
         <PlatformComposerProvider>
-          <StudioView settingsAt={settingsAt} setSettingsAt={setSettingsAt} windowMode={windowMode} />
+          <StudioView
+            settingsAt={settingsAt}
+            setSettingsAt={guardedSetSettingsAt}
+            giftOpen={giftOpen}
+            setGiftOpen={setGiftOpen}
+            giftBusyRef={giftBusyRef}
+            windowMode={windowMode}
+          />
         </PlatformComposerProvider>
       </ComposerProvider>
     </SourceLoaderProvider>
   )
 }
 
-function StudioView({ settingsAt, setSettingsAt, windowMode }: {
+function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusyRef, windowMode }: {
   settingsAt: SettingsTarget | null
   setSettingsAt: React.Dispatch<React.SetStateAction<SettingsTarget | null>>
+  giftOpen: boolean
+  setGiftOpen: React.Dispatch<React.SetStateAction<boolean>>
+  giftBusyRef: React.MutableRefObject<boolean>
   windowMode: WindowMode
 }): React.ReactNode {
   const splitWindow = windowMode === 'split'
@@ -189,10 +226,29 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   const [intakeHasRole, setIntakeHasRole] = useState(false)
   const [favorites, setFavorites] = useState(false)
   const [browserImportOpen, setBrowserImportOpen] = useState(false)
-  // The gear reopens 设置 where it was left; links that name a section go there.
-  const openSettings = useCallback((section?: SettingsSection, account?: SettingsTarget['account']) =>
-    setSettingsAt({ section: section ?? remembered<SettingsSection>('settings:section') ?? 'general', ...(account ? { account } : {}) }), [])
   const [tuning, setTuning] = useState(false)
+  const [giftBusy, setGiftBusy] = useState(false)
+  const [giftHasReceipt, setGiftHasReceipt] = useState(false)
+  const handleGiftBusyChange = useCallback((busy: boolean) => {
+    giftBusyRef.current = busy
+    setGiftBusy(busy)
+  }, [giftBusyRef])
+  // The gear reopens 设置 where it was left; links that name a section go there.
+  const openSettings = useCallback((section?: SettingsSection, account?: SettingsTarget['account']) => {
+    setSettingsAt({ section: section ?? remembered<SettingsSection>('settings:section') ?? 'general', ...(account ? { account } : {}) })
+  }, [setSettingsAt])
+  useLayoutEffect(() => {
+    if (settingsAt !== null && !giftBusyRef.current && giftOpen) {
+      setGiftOpen(false)
+    }
+  }, [settingsAt, giftOpen, setGiftOpen, giftBusyRef])
+  useEffect(() => {
+    // Keep GiftPanel mounted while a gift is in flight or displaying a receipt so disconnecting
+    // the danmaku room never drops the final submission/confirmation summary.
+    if (!douyuRoom && !giftBusy && !giftHasReceipt) {
+      setGiftOpen(false)
+    }
+  }, [douyuRoom, giftBusy, giftHasReceipt, setGiftOpen])
   const [framing, setFraming] = useState(false)
   const [previewHidden, setPreviewHidden] = useState(false)
   const [previewPlaced, setPreviewPlaced] = useState(() => loadPreviewWindow() !== null)
@@ -210,7 +266,9 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   // 赛程 opens over 添加直播间 or the player and closes back to whichever is behind it.
   const [scheduleFrom, setScheduleFrom] = useState<'intake' | 'source' | null>(null)
   const scheduleOpen = scheduleFrom !== null
-  const openRecords = useCallback((tab: RecordsTab, uid?: string) => setSettingsAt({ section: 'records', records: { tab, uid } }), [])
+  const openRecords = useCallback((tab: RecordsTab, uid?: string) => {
+    setSettingsAt({ section: 'records', records: { tab, uid } })
+  }, [setSettingsAt])
   const loader = useSourceLoader()
   const loaderRef = useRef(loader)
   loaderRef.current = loader
@@ -301,12 +359,12 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
     closeCameraFramingForTour,
     openStartWindow: openStartWindowAsync,
   })
-  const tourPaused = embeddedLogin !== null || browserImportOpen || favorites || settingsAt !== null || addingStream
+  const tourPaused = embeddedLogin !== null || browserImportOpen || favorites || settingsAt !== null || addingStream || giftOpen
     || (scheduleOpen && onboarding.step?.dialogLabel !== '赛程')
     || (framing && onboarding.step?.dialogLabel !== '摄像头小窗')
 
-  const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || scheduleOpen || settingsAt !== null || framing || tuning || addingStream || onboarding.active
-  const busyChrome = empty || draggingDrawerExpand || favorites || browserImportOpen || intakeBlocking || tuning || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
+  const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || scheduleOpen || settingsAt !== null || framing || tuning || giftOpen || addingStream || onboarding.active
+  const busyChrome = empty || draggingDrawerExpand || favorites || browserImportOpen || intakeBlocking || tuning || giftOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
   const autoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
   const alignWorking = autoSyncRunning || session.offsetBusy || snapshot.manualNudging || snapshot.liveSyncingForAlign
   const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome, alignWorking)
@@ -1258,7 +1316,38 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
                 <CaptureControls source={() => session.engine.element(session.snapshot.mainRole)} />
                 <PipButton />
                 <CastButton />
-                <DanmakuSwitch tuningOpen={tuning} onTune={() => setTuning((open) => !open)} />
+                {douyuRoom && (
+                  <button
+                    type="button"
+                    className={`icon-btn dock-gift-btn${giftOpen ? ' is-open' : ''}`}
+                    aria-expanded={giftOpen}
+                    aria-label="礼物"
+                    title={giftOpen ? (giftBusy ? '正在赠送礼物' : '关闭礼物面板') : '赠送斗鱼礼物'}
+                    onClick={() => {
+                      if (giftOpen) {
+                        if (!giftBusyRef.current) setGiftOpen(false)
+                        return
+                      }
+                      setTuning(false)
+                      setGiftOpen(true)
+                    }}
+                  >
+                    <Icon name="gift" />
+                  </button>
+                )}
+                <DanmakuSwitch
+                  tuningOpen={tuning}
+                  onTune={() => {
+                    if (!tuning && giftOpen) {
+                      if (giftBusyRef.current) {
+                        session.notice('info', '正在赠送礼物，请等待结果返回后再切换面板')
+                        return
+                      }
+                      setGiftOpen(false)
+                    }
+                    setTuning((open) => !open)
+                  }}
+                />
                 <button type="button" className="icon-btn" onClick={fullscreen.toggle} aria-pressed={fullscreen.active}
                   aria-label={fullscreen.active ? '退出全屏' : '全屏'} title={shortcutTitle(fullscreen.active ? '退出全屏' : '全屏', snapshot.settings.shortcuts.toggleFullscreen, snapshot.settings.shortcutsEnabled)}>
                   <Icon name={fullscreen.active ? 'shrink' : 'expand'} />
@@ -1268,6 +1357,15 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
           </footer>
 
           {tuning && <DanmakuPanel stageRef={primary} onClose={() => setTuning(false)} />}
+          {giftOpen && (douyuRoom || giftBusy || giftHasReceipt) && (
+            <GiftPanel
+              room={douyuRoom ?? ''}
+              onClose={() => { if (!giftBusyRef.current) setGiftOpen(false) }}
+              onOpenSettings={openSettings}
+              onBusyChange={handleGiftBusyChange}
+              onReceiptChange={setGiftHasReceipt}
+            />
+          )}
           {intake && (
             <Intake
               onClose={closeIntake}

@@ -38,13 +38,14 @@ function sumByCurrency(values: (DouyuGiftMoney | null)[]): { known: DouyuGiftMon
   return { known: [...known.values()], unknown }
 }
 
-export function GiftPlanView({ gift, accountId, accountLabel, authorizedRoom, ready, inventory }: {
+export function GiftPlanView({ gift, accountId, accountLabel, authorizedRoom, ready, inventory, compact = false }: {
   gift: GiftPlanHandle
   accountId: string | null
   accountLabel: string
   authorizedRoom: string | null
   ready: boolean
   inventory: DouyuInventorySnapshot | null
+  compact?: boolean
 }): React.ReactNode {
   const { plan, used, result, busy, stopping, error, errorDetail, expired, now } = gift
   if (!plan && !result && !error) return null
@@ -101,7 +102,23 @@ export function GiftPlanView({ gift, accountId, accountLabel, authorizedRoom, re
             </dd>
           </dl>
 
-          {!purchase && (
+          {!purchase && (compact ? (
+            <ul className="gift-plan-items" aria-label="计划赠送道具">
+              {plan.rows.map((entry) => (
+                <li key={entry.propId ?? entry.name}>
+                  <div className="gift-plan-item-head">
+                    <span className="gift-pick-name" title={entry.name}>{entry.name}</span>
+                    <span className="num">
+                      ×{entry.quantity}{entry.repeat > 1 ? ` × ${entry.repeat} 次` : ''}
+                    </span>
+                  </div>
+                  <span className="muted num">
+                    库存 {entry.stock ?? UNKNOWN} · 到期 {rowExpiry(entry.propId, entry.expiresAt)} · {money(entry.total)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
             <table className="pack-table">
               <thead><tr><th>道具</th><th>每次数量</th><th>请求次数</th><th>库存</th><th>到期</th><th>标称价值</th></tr></thead>
               <tbody>
@@ -117,7 +134,7 @@ export function GiftPlanView({ gift, accountId, accountLabel, authorizedRoom, re
                 ))}
               </tbody>
             </table>
-          )}
+          ))}
 
           <div className="gift-excluded">
             <span className="muted">排除项</span>
@@ -135,6 +152,11 @@ export function GiftPlanView({ gift, accountId, accountLabel, authorizedRoom, re
             {/* The confirm button stays mounted and disabled while running, so the second
                 click of a double click cannot land on 停止剩余 in its place. */}
             <button key="give" type="button" className="btn-solid small" disabled={!canGive} onClick={() => { if (canGive) void gift.give(authorizedRoom) }}>确认赠送</button>
+            {compact && !used && busy !== 'give' && (
+              <button key="cancel-preview" type="button" className="btn-quiet small" disabled={busy !== null} onClick={() => gift.discardPending()}>
+                取消
+              </button>
+            )}
             {busy === 'give' && (
               <button key="stop" type="button" className="btn-quiet small" disabled={stopping} onClick={() => void gift.stop()}>
                 {stopping ? '正在停止…' : '停止剩余'}

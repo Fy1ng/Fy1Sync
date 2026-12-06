@@ -824,6 +824,7 @@ const PATHS = {
   arrowUp: <path d="m7.5 14 4.5-4.5 4.5 4.5" />,
   arrowDown: <path d="m7.5 10 4.5 4.5 4.5-4.5" />,
   home: <><path d="M4.5 10.5 12 4.5l7.5 6" /><path d="M6.5 9.5v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-9" /><path d="M10 19.5v-5.5h4v5.5" /></>,
+  gift: <><rect x="3.5" y="8.5" width="17" height="3.5" rx="0.8" /><path d="M5 12v7a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-7M12 8.5v12M12 8.5H8.8a2.2 2.2 0 1 1 0-4.4C11 4.1 12 8.5 12 8.5Zm0 0h3.2a2.2 2.2 0 1 0 0-4.4C13 4.1 12 8.5 12 8.5Z" /></>,
 } as const
 
 export type IconName = keyof typeof PATHS

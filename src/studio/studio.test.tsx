@@ -1022,6 +1022,188 @@ describe('the studio', () => {
     expect(session.settings.muted.commentary).toBe(false)
   })
 
+  it('shows the dock gift button only for Douyu rooms, stays mutually exclusive with 弹幕设置, and suppresses shortcuts while open', async () => {
+    const session = makeSession()
+    for (const role of ['official', 'commentary'] as const) {
+      await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
+        input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
+      primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
+    }
+    session.flush()
+    renderStudio(session)
+    await flush()
+
+    // Non-Douyu / empty room hides the dock gift button.
+    expect(screen.queryByRole('button', { name: '礼物' })).toBeNull()
+    act(() => { session.connectDanmaku('huya:660000'); session.flush() })
+    await flush()
+    expect(screen.queryByRole('button', { name: '礼物' })).toBeNull()
+
+    // Connecting a Douyu room reveals the dock gift button.
+    act(() => { session.connectDanmaku('6657'); session.flush() })
+    await flush()
+    const giftTrigger = screen.getByRole('button', { name: '礼物' })
+
+    // Opening 弹幕设置 then 礼物 closes 弹幕设置 cleanly.
+    fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
+    await flush()
+    expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
+
+    fireEvent.click(giftTrigger)
+    await flush()
+    expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
+    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+    // Single-key shortcuts are suppressed while 斗鱼礼物 is open.
+    expect(session.settings.muted).toEqual({ official: true, commentary: false })
+    await act(async () => {
+      fireEvent.keyDown(document.body, { code: 'Digit1' })
+      fireEvent.keyDown(document.body, { code: 'Digit2' })
+    })
+    await flush()
+    expect(session.settings.muted).toEqual({ official: true, commentary: false })
+
+    // Pressing Escape immediately after opening (even from the dock trigger or body) closes 斗鱼礼物.
+    fireEvent.keyDown(giftTrigger, { key: 'Escape' })
+    await flush()
+    expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+
+    // Reopen, then switching away from Douyu while idle closes the floating panel, hides the button, and restores shortcuts.
+    fireEvent.click(giftTrigger)
+    await flush()
+    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+    act(() => { session.connectDanmaku('bilibili:21452505'); session.flush() })
+    await flush()
+    expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '礼物' })).toBeNull()
+    await act(async () => { fireEvent.keyDown(document.body, { code: 'Digit2' }) })
+    await flush()
+    expect(session.settings.muted.commentary).toBe(true)
+  })
+
+  it('keeps GiftPanel mounted to display final receipt if danmaku room disconnects mid-execution and blocks Settings while busy', async () => {
+    let resolveExecute!: (value: unknown) => void
+    const invoke = vi.mocked(window.streamSyncer!.invoke)
+    const original = invoke.getMockImplementation()!
+    const now = Date.now()
+    invoke.mockImplementation((async (method: string, args: unknown) => {
+      if (method === 'getDanmakuFeatures') {
+        return { ok: true, value: { preferences: {}, affixes: { enabled: false, prefix: '', suffix: '' }, favoriteCount: 0 } }
+      }
+      if (method === 'listDouyuAccounts') {
+        return {
+          ok: true,
+          value: {
+            activeAccountId: 'acc-1',
+            revision: 1,
+            accounts: [{
+              id: 'acc-1',
+              label: '浮影Fying',
+              active: true,
+              busy: false,
+              uid: '1001',
+              login: { loggedIn: true, nickname: '浮影Fying', expiresAt: now + 3_600_000, hasSessionCookies: true, cookieCount: 4, authKeysPresent: ['acf_uid'] },
+            }],
+          },
+        }
+      }
+      if (method === 'getDouyuTasks') {
+        return {
+          ok: true,
+          value: { activeAccountId: 'acc-1', currentRoom: '6657', retainedRooms: [], runtime: { foreground: true, locked: false, suspended: false }, tasks: [] },
+        }
+      }
+      if (method === 'getDouyuInventory') {
+        return {
+          ok: true,
+          value: {
+            accountId: 'acc-1',
+            room: '6657',
+            checkedAt: now,
+            items: [{
+              propId: 'p-glow', name: '荧光棒', quantity: 5, propType: 1, isValuable: false,
+              expiration: { kind: 'permanent', expiresAt: null, dayBucket: null }, rawPrice: 100,
+              unitValue: { currency: 'YUWAN', amountMinor: 100, scale: 1 }, totalValue: { currency: 'YUWAN', amountMinor: 500, scale: 1 },
+              intimacyPerUnit: 1, intimacyTotal: 5, batchSupported: true, canGift: true, unavailableReason: null,
+            }],
+            totals: { quantity: 5, knownValue: [{ currency: 'YUWAN', amountMinor: 500, scale: 1 }], unvaluedItems: 0, knownIntimacy: 5, unknownIntimacyItems: 0 },
+            message: '',
+          },
+        }
+      }
+      if (method === 'previewDouyuInventoryGift') {
+        return {
+          ok: true,
+          value: {
+            id: 'inv-disconnect', accountId: 'acc-1', room: '6657', kind: 'inventory',
+            createdAt: now, expiresAt: now + 60_000, intervalMs: 1_000, totalQuantity: 1, totalOperations: 1, repeat: 1,
+            budget: null, balanceBefore: null,
+            rows: [{ propId: 'p-glow', giftId: null, name: '荧光棒', quantity: 1, repeat: 1, stock: 5, expiresAt: null, unitPrice: null, total: null }],
+            excludedItems: [], message: '',
+          },
+        }
+      }
+      if (method === 'executeDouyuGiftPlan') {
+        return await new Promise<unknown>((resolve) => { resolveExecute = resolve })
+      }
+      return original(method as never, args as never)
+    }) as StreamSyncerBridge['invoke'])
+
+    const session = makeSession()
+    session.updateSettings({ douyuWrites: true })
+    for (const role of ['official', 'commentary'] as const) {
+      await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
+        input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
+      primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
+    }
+    session.connectDanmaku('6657')
+    session.flush()
+    renderStudio(session)
+    await flush()
+
+    fireEvent.click(screen.getByRole('button', { name: '礼物' }))
+    await screen.findByText('荧光棒')
+    fireEvent.click(screen.getByRole('button', { name: '荧光棒 填入 1' }))
+    fireEvent.click(screen.getByRole('button', { name: '生成确认单' }))
+    await screen.findByRole('region', { name: '赠送确认单' })
+    fireEvent.click(screen.getByRole('button', { name: '确认赠送' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '关闭礼物面板' })).toBeDisabled())
+
+    // Attempting to open Settings while gifting is in flight is blocked without unmounting GiftPanel.
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    await flush()
+    expect(screen.queryByRole('dialog', { name: '设置' })).toBeNull()
+    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+    // Disconnecting the Douyu danmaku room mid-flight MUST NOT unmount GiftPanel or discard the pending receipt.
+    act(() => { session.disconnectDanmaku(); session.flush() })
+    await flush()
+    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+    await act(async () => {
+      resolveExecute({
+        ok: true,
+        value: {
+          planId: 'inv-disconnect',
+          status: 'waiting-user',
+          reason: 'account-changed',
+          submittedQuantity: 1,
+          confirmedQuantity: 0,
+          rows: [{ propId: 'p-glow', giftId: null, name: '荧光棒', quantity: 1, repetition: 1, status: 'unknown', message: '请核对' }],
+          message: '',
+        },
+      })
+      await Promise.resolve()
+    })
+
+    // Receipt stays visible even though danmakuRoom is now null, until the viewer explicitly dismisses it.
+    expect(await screen.findByRole('region', { name: '赠送结果' })).toBeInTheDocument()
+    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '关闭礼物面板' }))
+    await flush()
+    expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+  })
+
   it('defers audio shortcuts while initial getEnhancedPip ownership is still pending on boot', async () => {
     const pipResolvers: Array<(value: unknown) => void> = []
     mockEnhancedPipHandler = () => new Promise(resolve => { pipResolvers.push(resolve) })
