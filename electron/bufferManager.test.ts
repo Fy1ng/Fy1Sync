@@ -74,7 +74,15 @@ async function writeManifest(f: Awaited<ReturnType<typeof fixture>>, commandInde
   const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:60', `#EXT-X-MEDIA-SEQUENCE:${sequence}`]
   for (let index = 0; index < durations.length; index++) {
     const filename = `segment_${run}_${String(sequence + index).padStart(9, '0')}.ts`
-    await writeFile(path.join(directory, filename), `segment ${index}`)
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await writeFile(path.join(directory, filename), `segment ${index}`)
+        break
+      } catch (error) {
+        if (attempt >= 5 || !['EPERM', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    }
     lines.push(`#EXTINF:${durations[index]},`, filename)
   }
   await writeFile(manifest, lines.join('\n') + '\n')

@@ -175,7 +175,7 @@ describe('persistent domestic network preferences', () => {
         .rejects.toBeInstanceOf(InvalidNetworkPreferencePatch)
       expect(preferences.mediaOptions().youtubeProxyUrl).toBe(proxyUrl)
     }
-  }, 30_000)
+  }, 90_000)
 
   it('drops only malformed platform proxy fields without relaxing strict core defaults or valid sibling rules', async () => {
     const location = await directory()

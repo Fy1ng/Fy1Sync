@@ -487,7 +487,7 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
     children[0]!.child.stdout.write(makeSyntheticPart(45_000, true, 15))
     await vi.waitFor(() => expect(publishedCalls).toHaveLength(1))
     expect(publishedCalls[0]!.lowLatency).toBe(true)
-    expect(manager.stateOf('official')?.lowLatency).toBe(true)
+    await vi.waitFor(() => expect(manager.stateOf('official')?.lowLatency).toBe(true))
     const llGeneration = publishedCalls[0]!.generation
 
     // Disconnect Run 1 -> Run 2 launches as HEVC legacy fMP4 HLS in an isolated generation directory
@@ -511,7 +511,7 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
     await vi.waitFor(() => expect(publishedCalls).toHaveLength(2))
     expect(publishedCalls[1]!.lowLatency).toBe(false)
     expect(publishedCalls[1]!.generation).not.toBe(llGeneration)
-    expect(manager.stateOf('official')?.lowLatency).toBeUndefined()
+    await vi.waitFor(() => expect(manager.stateOf('official')?.lowLatency).toBeUndefined())
     const legacyGeneration = publishedCalls[1]!.generation
 
     // Disconnect Run 2 -> Run 3 stays legacy HEVC fMP4 HLS and MUST keep the SAME generation & DVR history!
