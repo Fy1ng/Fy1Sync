@@ -90,6 +90,7 @@ export interface BufferNotice {
   toCodec?: 'av1' | 'vp9' | 'h264'
 }
 export type BufferPhase = 'starting' | 'buffering' | 'ready' | 'stalled' | 'reconnecting' | 'failed' | 'stopped'
+export type BufferLowLatencyStatus = 'active' | 'fallback' | 'unsupported-input' | 'unsupported-codec'
 export interface BufferState {
   role: Role
   state: BufferPhase
@@ -114,6 +115,8 @@ export interface BufferState {
   url?: string
   /** True when the active local buffer publishes sub-second LL-HLS partial segments. */
   lowLatency?: boolean
+  /** Detailed low-latency mode status (present when active, auto-fallen back, or skipped while opted in). */
+  lowLatencyStatus?: BufferLowLatencyStatus
   /** Synced published stream metadata attached by Acquisition when forwarding buffer states. */
   stream?: BufferStreamMetadata
 }
@@ -209,7 +212,7 @@ export interface ManifestReadResult {
 interface Segment extends HlsSegment { sequence: number; commercialBreak?: boolean; parts?: readonly LlhlsPartRecord[] }
 interface Run {
   id: number; directory: string; targetGeneration?: string; published: boolean; resolved: boolean; stable?: boolean
-  lowLatency: boolean; segmenter?: LlhlsSegmenter; segmenterError?: string; lastPartProgress: number
+  lowLatency: boolean; lowLatencyStatus?: BufferLowLatencyStatus; segmenter?: LlhlsSegmenter; segmenterError?: string; lastPartProgress: number
   pendingInit?: { uri: string; bytes: Uint8Array<ArrayBuffer> }
   pendingParts: Map<string, { record: LlhlsPartRecord; bytes: Uint8Array<ArrayBuffer> }>
   llPublishChain: Promise<void>
@@ -240,6 +243,7 @@ interface RoleSession {
   rtmpExpectVideo: boolean; rtmpExpectAudio: boolean; rtmpVideoCodecHint?: 'hevc'; rtmpHintRelaunches: number
   outputContainer?: 'fmp4' | 'ts'
   lowLatency?: boolean
+  lowLatencyStatus?: BufferLowLatencyStatus
   disableLowLatency: boolean
   openSequence: number
   openParts: LlhlsPartRecord[]
@@ -598,6 +602,15 @@ export class BufferManager {
     const commercialBreak = commercialBreakFor(session)
     const openSeconds = session.lowLatency && session.segments.length > 0 ? duration(session.openParts) : 0
     const totalSeconds = Math.round((duration(session.segments) + openSeconds) * 1_000_000) / 1_000_000
+    const effectiveLowLatencyStatus: BufferLowLatencyStatus | undefined = session.lowLatency
+      ? 'active'
+      : session.disableLowLatency
+        ? 'fallback'
+        : session.lowLatencyStatus && session.lowLatencyStatus !== 'active'
+          ? session.lowLatencyStatus
+          : (session.segments.length === 0 && session.run?.lowLatencyStatus && session.run.lowLatencyStatus !== 'active'
+              ? session.run.lowLatencyStatus
+              : undefined)
     const payload: BufferState = {
       role: session.role, state, seconds: totalSeconds,
       hasVideo: session.run?.hasVideo ?? false,
@@ -612,6 +625,7 @@ export class BufferManager {
       generation: session.generation,
       ...(session.url ? { url: session.url } : {}),
       ...(session.lowLatency ? { lowLatency: true } : {}),
+      ...(effectiveLowLatencyStatus ? { lowLatencyStatus: effectiveLowLatencyStatus } : {}),
       ...(Number.isFinite(this.retryLimit(session)) ? { retriesRemaining: Math.max(0, this.retryLimit(session) - session.attempts)
         + (session.fallbackHeight && !session.hlsOnly ? Math.max(0, this.adaptiveFailures - session.adaptiveAttempts) : 0) } : {}),
       ...(session.notice ? { notice: session.notice } : {}),
@@ -908,10 +922,12 @@ export class BufferManager {
         run.expectVideo = Boolean(input.rtmp.expectVideo || session.rtmpExpectVideo)
         run.abort = new AbortController()
       }
-      const useLowLatency = shouldUseLowLatency(input, session)
+      const llDecision = classifyLowLatencyMode(input, session)
+      const useLowLatency = llDecision.active
       const useFmp4 = useLowLatency || requiresFmp4Output(input, Boolean(session.fallbackHeight))
       const nextContainer: 'fmp4' | 'ts' = useFmp4 ? 'fmp4' : 'ts'
       run.lowLatency = useLowLatency
+      run.lowLatencyStatus = llDecision.status
       if (
         (session.outputContainer !== undefined && session.outputContainer !== nextContainer)
         || (session.lowLatency !== undefined && session.lowLatency !== useLowLatency)
@@ -992,8 +1008,10 @@ export class BufferManager {
           const resolvedVideoCodec: BufferInput['videoCodec'] = info.videoCodec === 'hevc' ? 'hevc' : undefined
           const spawnInput: BufferInput = { ...input, videoCodec: resolvedVideoCodec }
           run.videoCodec = resolvedVideoCodec
-          const spawnLowLatency = shouldUseLowLatency(spawnInput, session)
+          const spawnLl = classifyLowLatencyMode(spawnInput, session)
+          const spawnLowLatency = spawnLl.active
           run.lowLatency = spawnLowLatency
+          run.lowLatencyStatus = spawnLl.status
           const needsIsolation = (session.outputContainer !== undefined && session.outputContainer !== 'fmp4')
             || (session.lowLatency !== undefined && session.lowLatency !== spawnLowLatency)
           if (needsIsolation && run.directory === session.directory) {
@@ -1343,6 +1361,7 @@ export class BufferManager {
       session.generation = nextGeneration
       session.outputContainer = 'fmp4'
       session.lowLatency = true
+      session.lowLatencyStatus = 'active'
       session.segments = rotatedSegments
       session.nextSequence = rotatedNextSeq
       session.openSequence = rotatedNextSeq
@@ -1432,6 +1451,7 @@ export class BufferManager {
       session.segments = pendingSegments
       session.outputContainer = 'fmp4'
       session.lowLatency = true
+      session.lowLatencyStatus = 'active'
       session.nextSequence = nextSeq
       session.removedDiscontinuities = pendingRemovedDiscontinuities
       session.openSequence = nextSeq
@@ -1699,6 +1719,7 @@ export class BufferManager {
         session.generation = nextGeneration
         session.outputContainer = stagedContainer
         session.lowLatency = false
+        session.lowLatencyStatus = session.disableLowLatency ? 'fallback' : run.lowLatencyStatus
         session.openSequence = stagedNextSequence
         session.openParts = []
         session.openPartBlobs.clear()
@@ -1757,6 +1778,7 @@ export class BufferManager {
         session.segments = pendingSegments
         session.outputContainer = pendingOutputContainer
         session.lowLatency = false
+        session.lowLatencyStatus = session.disableLowLatency ? 'fallback' : run.lowLatencyStatus
         session.openSequence = pendingNextSequence
         session.openParts = []
         session.openPartBlobs.clear()
@@ -2778,18 +2800,21 @@ export async function readIncrementalManifest(
   }
 }
 
-function shouldUseLowLatency(input: BufferInput, session: RoleSession): boolean {
-  if (session.disableLowLatency) return false
-  if (input.lowLatency === false) return false
-  if (input.lowLatency === true) return true
-  if (input.network?.media?.lowLatencyLocalBuffer !== true) return false
+function classifyLowLatencyMode(
+  input: BufferInput,
+  session: RoleSession,
+): { active: boolean; status?: BufferLowLatencyStatus } {
+  if (session.disableLowLatency) return { active: false, status: 'fallback' }
+  if (input.lowLatency === false) return { active: false }
+  if (input.lowLatency === true) return { active: true, status: 'active' }
+  if (input.network?.media?.lowLatencyLocalBuffer !== true) return { active: false }
   // Phase 1 staged rollout: automatically activate for continuous single-input
   // H.264/HEVC + AAC (or unspecified) streams (FLV/RTMP/direct); bursty adaptive/HLS-gateway,
   // AV1/VP9, and E-AC-3 stay on legacy HLS until explicitly opted in.
-  if (input.adaptive || input.gatewayHls || input.audioUrl) return false
-  if (input.videoCodec && input.videoCodec !== 'hevc') return false
-  if (input.audioCodec && input.audioCodec !== 'aac') return false
-  return true
+  if (input.adaptive || input.gatewayHls || input.audioUrl) return { active: false, status: 'unsupported-input' }
+  if (input.videoCodec && input.videoCodec !== 'hevc') return { active: false, status: 'unsupported-codec' }
+  if (input.audioCodec && input.audioCodec !== 'aac') return { active: false, status: 'unsupported-codec' }
+  return { active: true, status: 'active' }
 }
 
 function requiresFmp4Output(input: BufferInput, forceFmp4 = false): boolean {

@@ -14,6 +14,7 @@ import { PLATFORM_LABEL } from '../core/mediaSources'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import {
   BUFFER_PHASE_LABEL,
+  formatDvrLowLatencyTag,
   formatStallElapsed,
   formatTelemetrySummaryText,
   PlaybackTelemetryCollector,
@@ -231,6 +232,9 @@ function RoleTelemetryCard({ item, isMain }: { item: RoleTelemetrySnapshot; isMa
   const dvrText = item.dvrBufferSeconds !== null
     ? `${item.dvrBufferSeconds.toFixed(1)}s · ${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}`
     : '未启用'
+  const llTag = item.dvrBufferSeconds !== null
+    ? formatDvrLowLatencyTag(item.dvrLowLatencyStatus, item.dvrPartTargetSeconds)
+    : null
   const tone = smoothnessTone(item.smoothness.kind)
   const dropTone = item.recentDropRate !== null && item.recentDropRate >= 0.05 && (item.recentDroppedFrames ?? 0) >= 2
     ? 'warn'
@@ -295,7 +299,14 @@ function RoleTelemetryCard({ item, isMain }: { item: RoleTelemetrySnapshot; isMa
             </div>
             <div className="stats-hud-row">
               <dt>本地 DVR 缓冲</dt>
-              <dd className="num" data-metric="dvr-buffer">{dvrText}</dd>
+              <dd className="num stats-hud-badges" data-metric="dvr-buffer">
+                <span>{dvrText}</span>
+                {llTag && (
+                  <span className="stats-hud-badge" data-metric="dvr-low-latency" data-tone={llTag.tone} title={llTag.title}>
+                    {llTag.label}
+                  </span>
+                )}
+              </dd>
             </div>
             <div className="stats-hud-row">
               <dt>流畅度诊断</dt>

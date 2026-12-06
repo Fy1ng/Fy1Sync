@@ -51,11 +51,11 @@ describe('either side takes any source', () => {
     fireEvent.change(field, { target: { value: '6657' } })
     fireEvent.click(screen.getByRole('radio', { name: '斗鱼' }))
     fireEvent.submit(field.closest('form')!)
-    await waitFor(() => expect(resolve).toHaveBeenCalledWith('6657', 'douyu', 'official', undefined, true))
+    await waitFor(() => expect(resolve).toHaveBeenCalledWith('6657', 'douyu', 'official', undefined, true, undefined, undefined, true))
 
     fireEvent.click(screen.getByRole('radio', { name: /解说/ }))
     fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=swMquqtyh-A' } })
     fireEvent.submit(field.closest('form')!)
-    await waitFor(() => expect(resolve).toHaveBeenCalledWith(expect.stringContaining('swMquqtyh-A'), 'youtube', 'commentary', '1440p', true))
+    await waitFor(() => expect(resolve).toHaveBeenCalledWith(expect.stringContaining('swMquqtyh-A'), 'youtube', 'commentary', undefined, true, undefined, undefined, true))
   })
 })

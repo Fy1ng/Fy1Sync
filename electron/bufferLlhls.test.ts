@@ -392,6 +392,7 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
     await vi.waitFor(() => expect(spawnArgs).toHaveLength(2))
     expect(spawnArgs[1]).toContain('-hls_time')
     expect(spawnArgs[1]).not.toContain('cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer')
+    expect(manager.stateOf('official')?.lowLatencyStatus).toBe('fallback')
 
     await manager.dispose()
   })
@@ -440,6 +441,7 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
     await vi.waitFor(() => expect(spawnArgs).toHaveLength(2))
     expect(spawnArgs[1]).toContain('-hls_time')
     expect(spawnArgs[1]).not.toContain('cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer')
+    expect(manager.stateOf('commentary')?.lowLatencyStatus).toBe('unsupported-codec')
     await manager.dispose()
   })
 

@@ -128,6 +128,8 @@ describe('pure live stream loading, options, favorites, and manual danmaku', () 
           Origin: 'https://live.example.com',
         },
       },
+      undefined,
+      true,
     ))
 
     await waitFor(() => expect(screen.getByRole('button', { name: '画面：主舞台 FLV' })).toBeInTheDocument())
@@ -256,6 +258,8 @@ describe('pure live stream loading, options, favorites, and manual danmaku', () 
       undefined,
       true,
       { label: '副舞台 HLS', headers: { Authorization: 'Bearer secret-fav-token' } },
+      undefined,
+      true,
     ))
     expect(onClose).toHaveBeenCalled()
   })
@@ -335,6 +339,8 @@ describe('pure live stream loading, options, favorites, and manual danmaku', () 
       undefined,
       true,
       { label: '主舞台 RTMP' },
+      undefined,
+      true,
     ))
     await waitFor(() => expect(screen.getByRole('button', { name: '画面：主舞台 RTMP' })).toBeInTheDocument())
 

@@ -225,6 +225,16 @@
   background: rgb(240 176 63 / 15%);
 }
 
+.studio .stats-hud-badge[data-tone='ok'] {
+  color: var(--lock);
+  background: rgb(111 211 168 / 14%);
+}
+
+.studio .stats-hud-badge[data-tone='warn'] {
+  color: var(--drift);
+  background: rgb(240 176 63 / 15%);
+}
+
 .studio .stats-hud-tone[data-tone='ok'] {
   color: var(--lock);
 }

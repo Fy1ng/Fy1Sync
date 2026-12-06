@@ -676,4 +676,58 @@ describe('PlaybackTelemetryCollector', () => {
     expect(ongoing.roles.official.lastStall?.ongoing).toBe(true)
     expect(formatTelemetrySummaryText(ongoing)).toContain('最近卡顿：拉流 · 4.2s（尚未恢复） · 播放器未收到新数据')
   })
+
+  it('reports local DVR low-latency active, fallback, and skipped reasons cleanly in telemetry and clipboard summary', () => {
+    const official = makeMockVideo({ withRvfc: false })
+    const commentary = makeMockVideo({ withRvfc: false })
+    let buffers: Record<'official' | 'commentary', BufferState | null> = {
+      official: { role: 'official', state: 'ready', seconds: 42.0, completeSegments: 10, lowLatency: true, lowLatencyStatus: 'active' },
+      commentary: { role: 'commentary', state: 'ready', seconds: 18.0, completeSegments: 9, lowLatencyStatus: 'fallback' },
+    }
+    const engine: Pick<MediaEngine, 'element' | 'getState'> = {
+      element: (role) => (role === 'official' ? official.element : commentary.element),
+      getState: (): EngineState => ({
+        official: makeRoleState('official', { partTargetDuration: 0.5 }),
+        commentary: makeRoleState('commentary'),
+      }),
+    }
+    const collector = new PlaybackTelemetryCollector({
+      getEngine: () => engine,
+      getBuffers: () => buffers,
+      getDiagnostics: () => ({ official: null, commentary: null }),
+      readDecoderRuntime: async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null }),
+    })
+
+    const snap1 = collector.sampleNow()
+    expect(snap1.roles.official.dvrLowLatencyStatus).toBe('active')
+    expect(snap1.roles.official.dvrPartTargetSeconds).toBe(0.5)
+    expect(snap1.roles.commentary.dvrLowLatencyStatus).toBe('fallback')
+    const text1 = formatTelemetrySummaryText(snap1)
+    expect(text1).toContain('本地 DVR 缓冲：42.0s（就绪） · 低延迟 0.5s')
+    expect(text1).toContain('本地 DVR 缓冲：18.0s（就绪） · 已回退常规')
+
+    buffers = {
+      official: { role: 'official', state: 'ready', seconds: 30.0, completeSegments: 15, lowLatencyStatus: 'unsupported-input' },
+      commentary: { role: 'commentary', state: 'ready', seconds: 25.0, completeSegments: 12, lowLatencyStatus: 'unsupported-codec' },
+    }
+    const engine2: Pick<MediaEngine, 'element' | 'getState'> = {
+      element: (role) => (role === 'official' ? official.element : commentary.element),
+      getState: (): EngineState => ({
+        official: makeRoleState('official'),
+        commentary: makeRoleState('commentary'),
+      }),
+    }
+    const collector2 = new PlaybackTelemetryCollector({
+      getEngine: () => engine2,
+      getBuffers: () => buffers,
+      getDiagnostics: () => ({ official: null, commentary: null }),
+      readDecoderRuntime: async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null }),
+    })
+    const snap2 = collector2.sampleNow()
+    expect(snap2.roles.official.dvrLowLatencyStatus).toBe('unsupported-input')
+    expect(snap2.roles.commentary.dvrLowLatencyStatus).toBe('unsupported-codec')
+    const text2 = formatTelemetrySummaryText(snap2)
+    expect(text2).toContain('本地 DVR 缓冲：30.0s（就绪） · 常规 · 分片流')
+    expect(text2).toContain('本地 DVR 缓冲：25.0s（就绪） · 常规 · 编码未启用')
+  })
 })
