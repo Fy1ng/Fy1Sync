@@ -168,19 +168,21 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
   const rows = virtualizer.getVirtualItems()
   const composing = useRef(false)
   const rowContents = (message: DanmakuMessage) => <>
-    <span className="msg-user">{message.user}</span>
-    <span className="msg-text" style={message.huyaChat ? { color: huyaChatColorHex(message.huyaChat.textColor) } : undefined}>
-      {message.platform === 'bilibili' ? <>
-        <BilibiliSenderBadges sender={message.bilibiliSender} />{' '}
-        {message.bilibiliGift ? <BilibiliGiftLabel gift={message.bilibiliGift} /> : <BilibiliMessage {...message} />}
-      </> : message.platform === 'douyin' ? <>
-        <DouyinDanmakuIdentity douyin={message.douyin} />{' '}
-        <DouyinDanmakuText text={message.text} douyin={message.douyin} />
-      </> : <>
-        {message.huyaChat?.kind === 'on-tv-barrage' && <small>上电视 </small>}
-        {message.huyaChat?.sender?.fansBadge?.name && <small>{message.huyaChat.sender.fansBadge.name} </small>}
-        {message.text}
-      </>}
+    <span className="msg-body">
+      <span className="msg-user">{message.user}</span>
+      <span className="msg-text" style={message.huyaChat ? { color: huyaChatColorHex(message.huyaChat.textColor) } : undefined}>
+        {message.platform === 'bilibili' ? <>
+          <BilibiliSenderBadges sender={message.bilibiliSender} />{' '}
+          {message.bilibiliGift ? <BilibiliGiftLabel gift={message.bilibiliGift} /> : <BilibiliMessage {...message} />}
+        </> : message.platform === 'douyin' ? <>
+          <DouyinDanmakuIdentity douyin={message.douyin} />{' '}
+          <DouyinDanmakuText text={message.text} douyin={message.douyin} />
+        </> : <>
+          {message.huyaChat?.kind === 'on-tv-barrage' && <small>上电视 </small>}
+          {message.huyaChat?.sender?.fansBadge?.name && <small>{message.huyaChat.sender.fansBadge.name} </small>}
+          {message.text}
+        </>}
+      </span>
     </span>
     {message.duplicateCount !== undefined && message.duplicateCount > 1 && (
       <span className="msg-count num" title="相同弹幕的合并次数">×{message.duplicateCount}</span>

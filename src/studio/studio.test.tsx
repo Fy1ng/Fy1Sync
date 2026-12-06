@@ -206,17 +206,22 @@ describe('the studio', () => {
       expect(session.snapshot.autoSync.phase).toBe('sampling')
       expect(theater).toHaveAttribute('data-chrome', 'off')
 
-      // Moving pointer into theater reveals chrome; leaving hides it immediately even while sampling.
+      // Moving pointer into theater reveals chrome; while aligning is active, neither idle nor leaving auto-hides it.
       fireEvent.pointerMove(theater)
       expect(theater).toHaveAttribute('data-chrome', 'on')
+      await act(async () => { await vi.advanceTimersByTimeAsync(3500) })
+      expect(theater).toHaveAttribute('data-chrome', 'on')
       fireEvent.pointerLeave(theater)
-      expect(theater).toHaveAttribute('data-chrome', 'off')
+      expect(theater).toHaveAttribute('data-chrome', 'on')
 
+      // Once alignment ends, the normal idle auto-hide resumes cleanly.
       await act(async () => {
         session.cancelAutoSync()
         releaseSample?.()
         await vi.advanceTimersByTimeAsync(50)
       })
+      expect(theater).toHaveAttribute('data-chrome', 'on')
+      await act(async () => { await vi.advanceTimersByTimeAsync(3300) })
       expect(theater).toHaveAttribute('data-chrome', 'off')
 
       // Scheduled periodic alignment also runs without waking the dock or topbar.

@@ -175,16 +175,19 @@ describe('camera overlay 8-way resize, menu controls, and danmaku coexistence', 
     fireEvent.change(sizeSlider, { target: { value: '35' } })
     expect(store.get('douyu:6979222')!.window.width).toBeCloseTo(0.35, 2)
 
-    const menuSwitch = within(cameraMenu).getByRole('switch', { name: '弹幕浮于小窗上方' })
-    expect(menuSwitch).toBeChecked()
+    const menuSwitch = within(cameraMenu).getByRole('switch', { name: '摄像头置于弹幕上方' })
+    expect(menuSwitch).not.toBeChecked()
     fireEvent.click(menuSwitch)
     await waitFor(() => expect(session.settings.danmaku.danmakuOverCamera).toBe(false))
     expect(overlay).not.toHaveAttribute('data-below-danmaku')
+    expect(menuSwitch).toBeChecked()
 
-    const panelSwitch = within(screen.getByRole('complementary', { name: '弹幕设置' })).getByRole('switch', { name: '弹幕浮于摄像头上方' })
-    expect(panelSwitch).not.toBeChecked()
-    fireEvent.click(panelSwitch)
-    await waitFor(() => expect(overlay).toHaveAttribute('data-below-danmaku', 'true'))
+    fireEvent.click(menuSwitch)
+    await waitFor(() => expect(session.settings.danmaku.danmakuOverCamera).toBe(true))
+    expect(overlay).toHaveAttribute('data-below-danmaku', 'true')
+
+    const danmakuPanel = screen.getByRole('complementary', { name: '弹幕设置' })
+    expect(within(danmakuPanel).queryByRole('switch', { name: /弹幕浮于|摄像头置于/ })).toBeNull()
   })
 
   it('lets pointer hover pause danmaku over the camera while press-and-drag hands off to move the camera', async () => {
@@ -310,8 +313,9 @@ describe('camera overlay 8-way resize, menu controls, and danmaku coexistence', 
     mockRect(overlay, { left: 100, top: 60, width: 200, height: 112 })
     expect(overlay).toHaveAttribute('data-below-danmaku', 'true')
 
-    const hoverToggle = within(screen.getByRole('complementary', { name: '弹幕设置' }))
-      .getByRole('switch', { name: /鼠标悬停暂停弹幕/ })
+    const danmakuPanel = screen.getByRole('complementary', { name: '弹幕设置' })
+    fireEvent.click(within(danmakuPanel).getByRole('tab', { name: '更多' }))
+    const hoverToggle = within(danmakuPanel).getByRole('switch', { name: /鼠标悬停暂停弹幕/ })
     fireEvent.click(hoverToggle)
     await waitFor(() => expect(session.settings.danmaku.hoverPause).toBe(false))
     expect(danmakuHost).toHaveAttribute('data-hover-pause', 'off')

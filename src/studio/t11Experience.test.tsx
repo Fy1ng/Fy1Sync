@@ -85,6 +85,7 @@ describe('custom danmaku max lines', () => {
       </SessionProvider>,
     )
 
+    fireEvent.click(screen.getByRole('button', { name: /高级排版/ }))
     const slider = screen.getByRole('slider', { name: '最大行数' }) as HTMLInputElement
     const sliderLabel = slider.closest('label')!
     expect(slider.min).toBe('1')

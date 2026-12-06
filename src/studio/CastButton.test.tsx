@@ -607,4 +607,76 @@ describe('CastButton', () => {
     expect(screen.getByText('局域网流已开启')).toBeInTheDocument()
     expect(session.engine.element('commentary').muted).toBe(true)
   })
+
+  it('prefetches Windows firewall status on mount so first open renders the section immediately without late height jump', async () => {
+    const user = userEvent.setup()
+    const baseState = idleCastState()
+    let firewallCalls = 0
+    featureSpy.mockImplementation(async (method) => {
+      if (method === 'getCastState') return { ok: true, value: baseState } as never
+      if (method === 'getCastFirewallStatus') {
+        firewallCalls += 1
+        return { ok: true, value: { supported: true, ruleExists: true, programMatches: true } } as never
+      }
+      if (method === 'scanCastDevices') return { ok: true, value: baseState } as never
+      return { ok: true, value: { accepted: true } } as never
+    })
+
+    await session.loadSource('official', {
+      input: 'official', url: 'app://app/test-sources/official.mp4', kind: 'file', label: 'Official', viaProxy: false, loop: false,
+    })
+    session.flush()
+
+    render(<SessionProvider session={session}><CastButton /></SessionProvider>)
+    await waitFor(() => expect(firewallCalls).toBe(1))
+
+    // Opening the popover for the first time already has firewall status populated synchronously on frame 0.
+    await user.click(screen.getByRole('button', { name: '局域网投屏' }))
+    expect(screen.getByText('Windows 防火墙')).toBeInTheDocument()
+    expect(screen.getByText('已放行（仅局域网 TCP）')).toBeInTheDocument()
+  })
+
+  it('keeps firewall write authoritative and clears busy even if popover closes and reopens mid-write', async () => {
+    const user = userEvent.setup()
+    const baseState = idleCastState()
+    const allowDeferreds: Array<(value: { ok: true; value: { supported: boolean; ruleExists: boolean; programMatches: boolean } }) => void> = []
+    featureSpy.mockImplementation(async (method) => {
+      if (method === 'getCastState') return { ok: true, value: baseState } as never
+      if (method === 'getCastFirewallStatus') {
+        return { ok: true, value: { supported: true, ruleExists: false, programMatches: false } } as never
+      }
+      if (method === 'allowCastFirewall') {
+        return await new Promise<{ ok: true; value: { supported: boolean; ruleExists: boolean; programMatches: boolean } }>(resolve => { allowDeferreds.push(resolve) }) as never
+      }
+      if (method === 'scanCastDevices') return { ok: true, value: baseState } as never
+      return { ok: true, value: { accepted: true } } as never
+    })
+
+    await session.loadSource('official', {
+      input: 'official', url: 'app://app/test-sources/official.mp4', kind: 'file', label: 'Official', viaProxy: false, loop: false,
+    })
+    session.flush()
+
+    render(<SessionProvider session={session}><CastButton /></SessionProvider>)
+    const trigger = screen.getByRole('button', { name: '局域网投屏' })
+    await user.click(trigger)
+    expect(await screen.findByText('未配置专用放行规则')).toBeInTheDocument()
+
+    // Start allowCastFirewall, then close and reopen the popover while the write is still in flight.
+    await user.click(screen.getByRole('button', { name: '配置放行（管理员）' }))
+    await waitFor(() => expect(allowDeferreds).toHaveLength(1))
+    expect(screen.getByRole('button', { name: '处理中…' })).toBeDisabled()
+
+    await user.click(trigger)
+    await user.click(trigger)
+    expect(screen.getByRole('button', { name: '处理中…' })).toBeDisabled()
+
+    // Write resolves: busy must clear and new allowed state must take effect (not dropped by reopen).
+    await act(async () => {
+      allowDeferreds.shift()!({ ok: true, value: { supported: true, ruleExists: true, programMatches: true } })
+    })
+    expect(screen.getByText('已放行（仅局域网 TCP）')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '配置放行（管理员）' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '清理规则（管理员）' })).toBeEnabled()
+  })
 })

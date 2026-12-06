@@ -175,8 +175,16 @@ describe('Huya sources', () => {
     session.connectDanmaku('huya:660000')
     mount(session, <ComposerProvider><DanmakuPanel onClose={() => {}} /></ComposerProvider>)
     await act(async () => { await Promise.resolve() })
-    expect(screen.getByRole('switch', { name: /弹幕列表显示礼物/ })).toBeInTheDocument()
-    expect(screen.getByRole('switch', { name: /显示弹幕/ })).toBeInTheDocument()
+    expect(screen.getByRole('slider', { name: '字号' })).toBeInTheDocument()
+    expect(screen.queryByRole('switch', { name: /显示弹幕|弹幕浮于/ })).toBeNull()
+
+    fireEvent.click(screen.getByRole('tab', { name: '屏蔽' }))
+    expect(screen.queryByRole('switch', { name: /机器人/ })).toBeNull()
+
+    fireEvent.click(screen.getByRole('tab', { name: '更多' }))
+    const gifts = screen.getByRole('switch', { name: /弹幕列表显示礼物/ })
+    expect(gifts).toBeInTheDocument()
+    expect(gifts).not.toBeChecked()
     expect(screen.queryByRole('switch', { name: /机器人|用户详情|前缀与后缀/ })).toBeNull()
     expect(screen.queryByText('发送')).toBeNull()
   })

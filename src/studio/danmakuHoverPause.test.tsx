@@ -115,6 +115,7 @@ describe('danmaku hoverPause toggle', () => {
     const { session, view } = await mountStageAndPanel()
     const stage = view.container.querySelector<HTMLElement>('.danmaku-stage')!
     const item = screen.getByText('悬停开关测试弹幕')
+    fireEvent.click(screen.getByRole('tab', { name: '更多' }))
     const toggle = screen.getByRole('switch', { name: /鼠标悬停暂停弹幕/ })
     const run = animations[0]!
 

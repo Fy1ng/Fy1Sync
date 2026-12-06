@@ -57,6 +57,10 @@ describe('camera upscale menu', () => {
     expect(screen.getByRole('radio', { name: '画质' })).toBeChecked()
     fireEvent.click(screen.getByRole('radio', { name: '省电' }))
     expect(context.updateSettings).toHaveBeenCalledWith({ cameraUpscale: 'performance' })
+    const layerSwitch = screen.getByRole('switch', { name: '摄像头置于弹幕上方' })
+    expect(layerSwitch).not.toBeChecked()
+    fireEvent.click(layerSwitch)
+    expect(context.updateDanmakuSettings).toHaveBeenCalledWith({ danmakuOverCamera: false })
   })
 
   it('explains native-size output and keeps size information when GPU is unavailable', () => {

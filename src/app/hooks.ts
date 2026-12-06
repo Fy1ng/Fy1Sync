@@ -40,6 +40,8 @@ export function useOverlayVisibility(
   idleMs = 5000,
   /** Hold the bar open regardless of pointer idleness — the player passes `paused` here. */
   keepVisible = false,
+  /** Prevent auto-hiding while already visible, without force-waking a hidden bar (e.g. aligning). */
+  holdWhileVisible = false,
 ): {
   visible: boolean
   pin: (pinned: boolean) => void
@@ -59,6 +61,11 @@ export function useOverlayVisibility(
   const [pinned, setPinned] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pressed = useRef(false)
+  const releasePressRef = useRef<(() => void) | null>(null)
+  const keepVisibleRef = useRef(keepVisible)
+  keepVisibleRef.current = keepVisible
+  const holdWhileVisibleRef = useRef(holdWhileVisible)
+  holdWhileVisibleRef.current = holdWhileVisible
 
   const clear = useCallback(() => {
     if (timer.current !== null) {
@@ -67,40 +74,68 @@ export function useOverlayVisibility(
     }
   }, [])
 
-  const show = useCallback(() => {
+  const arm = useCallback(() => {
     clear()
-    setVisible(true)
-    if (pinned) return
-    const arm = (): void => {
-      timer.current = setTimeout(() => { if (pressed.current) arm(); else setVisible(false) }, idleMs)
+    if (pinned || keepVisibleRef.current || holdWhileVisibleRef.current) return
+    const schedule = (): void => {
+      timer.current = setTimeout(() => {
+        if (keepVisibleRef.current || holdWhileVisibleRef.current) {
+          timer.current = null
+          return
+        }
+        if (pressed.current) schedule()
+        else {
+          timer.current = null
+          setVisible(false)
+        }
+      }, idleMs)
     }
-    arm()
+    schedule()
   }, [clear, idleMs, pinned])
+
+  const show = useCallback(() => {
+    setVisible(true)
+    arm()
+  }, [arm])
 
   const press = useCallback(() => {
     pressed.current = true
     show()
+    if (releasePressRef.current) return
     const release = (): void => {
       pressed.current = false
+      releasePressRef.current = null
       window.removeEventListener('pointerup', release, true)
       window.removeEventListener('pointercancel', release, true)
       show()
     }
+    releasePressRef.current = release
     window.addEventListener('pointerup', release, true)
     window.addEventListener('pointercancel', release, true)
   }, [show])
 
-  // Arms the hide on mount, and again whenever `keepVisible` is released, so a bar held
-  // open by a pause fades once playback resumes. Reuses `timer.current` rather than a
-  // local handle so `show`/`onPointerLeave` can still cancel it.
+  useEffect(() => () => {
+    clear()
+    pressed.current = false
+    const release = releasePressRef.current
+    if (release) {
+      releasePressRef.current = null
+      window.removeEventListener('pointerup', release, true)
+      window.removeEventListener('pointercancel', release, true)
+    }
+  }, [clear])
+
+  // Arms the hide on mount, and again whenever `keepVisible` / `holdWhileVisible` are released,
+  // so a bar held open by pause or alignment fades once normal playback resumes.
   useEffect(() => {
-    if (keepVisible) {
+    if (keepVisible && holdWhileVisible) setVisible(true)
+    if (keepVisible || holdWhileVisible) {
       clear()
       return
     }
-    timer.current = setTimeout(() => setVisible(false), idleMs)
+    arm()
     return clear
-  }, [clear, idleMs, keepVisible])
+  }, [arm, clear, keepVisible, holdWhileVisible])
 
   return {
     visible: visible || pinned || keepVisible,
@@ -114,8 +149,9 @@ export function useOverlayVisibility(
       onWheel: show,
       onKeyDown: show,
       onPointerLeave: () => {
+        if (pinned || holdWhileVisibleRef.current) return
         clear()
-        if (!pinned) setVisible(false)
+        setVisible(false)
       },
     },
   }

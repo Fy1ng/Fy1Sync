@@ -79,8 +79,8 @@ export function CameraButton({
         <div className="camera-options">
           <Range label="小窗大小" value={Math.round(config.window.width * 100)} min={8} max={60} step={1} unit="%"
             onChange={resizeFromMenu} />
-          <Switch label="弹幕浮于小窗上方" checked={settings.danmaku.danmakuOverCamera}
-            onChange={danmakuOverCamera => session.updateDanmakuSettings({ danmakuOverCamera })} />
+          <Switch label="摄像头置于弹幕上方" checked={!settings.danmaku.danmakuOverCamera}
+            onChange={cameraOverDanmaku => session.updateDanmakuSettings({ danmakuOverCamera: !cameraOverDanmaku })} />
         </div>
         {upscale && <div className="camera-upscale">
           <span>小窗画质增强</span>

@@ -14,6 +14,8 @@ const ROLE_LABELS: Record<SourceRole, string> = {
   commentary: '解说',
 }
 
+const IS_WINDOWS_CLIENT = typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent)
+
 function isNullableString(value: unknown): boolean {
   return value === null || typeof value === 'string'
 }
@@ -73,6 +75,7 @@ export function CastButton(): React.ReactNode {
   const [muteLocalOnCast, setMuteLocalOnCast] = useState(true)
   const [followCastProgress, setFollowCastProgress] = useState(false)
   const [firewall, setFirewall] = useState<CastFirewallStatus | null>(null)
+  const [firewallFailed, setFirewallFailed] = useState(false)
   const [firewallBusy, setFirewallBusy] = useState(false)
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -84,6 +87,11 @@ export function CastButton(): React.ReactNode {
   const castStateRevRef = useRef(0)
   const querySeqRef = useRef(0)
   const scanSeqRef = useRef(0)
+  const firewallQuerySeqRef = useRef(0)
+  const firewallOpSeqRef = useRef(0)
+  const firewallWriteRevRef = useRef(0)
+  const firewallBusyRef = useRef(false)
+  const mountedRef = useRef(true)
   const selectedInterfaceRef = useRef('')
   const autoStopInFlightRef = useRef(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -162,8 +170,28 @@ export function CastButton(): React.ReactNode {
     }
   }, [officialLoaded, commentaryLoaded])
 
-  // Subscribe to main-process cast state updates and refresh interfaces on OS network changes.
+  const refreshFirewallStatus = useCallback(() => {
+    if (firewallBusyRef.current) return
+    const baseRev = firewallWriteRevRef.current
+    const seq = ++firewallQuerySeqRef.current
+    setFirewallFailed(false)
+    void apiClient.feature('getCastFirewallStatus', undefined).then(res => {
+      if (!mountedRef.current || seq !== firewallQuerySeqRef.current || baseRev !== firewallWriteRevRef.current || firewallBusyRef.current) return
+      if (res.ok) {
+        setFirewall(res.value)
+        setFirewallFailed(false)
+      } else {
+        setFirewallFailed(true)
+      }
+    }).catch(() => {
+      if (!mountedRef.current || seq !== firewallQuerySeqRef.current || baseRev !== firewallWriteRevRef.current || firewallBusyRef.current) return
+      setFirewallFailed(true)
+    })
+  }, [])
+
+  // Subscribe to main-process cast state updates, prewarm firewall status, and refresh interfaces on OS network changes.
   useEffect(() => {
+    mountedRef.current = true
     let live = true
     const off = apiClient.subscribeFeatures(event => {
       if (live && event.topic === 'cast') applyCastState(event.data, { authoritative: true })
@@ -176,26 +204,28 @@ export function CastButton(): React.ReactNode {
       }).catch(() => {})
     }
     refreshState()
+    refreshFirewallStatus()
     const onNetworkChange = () => refreshState()
     window.addEventListener('online', onNetworkChange)
     window.addEventListener('offline', onNetworkChange)
     return () => {
       live = false
+      mountedRef.current = false
+      firewallQuerySeqRef.current += 1
+      firewallOpSeqRef.current += 1
       off()
       window.removeEventListener('online', onNetworkChange)
       window.removeEventListener('offline', onNetworkChange)
     }
-  }, [applyCastState, applyQueryCastState])
+  }, [applyCastState, applyQueryCastState, refreshFirewallStatus])
 
   // Decision 3 (Option B): refresh LAN interfaces, automatically scan LAN DLNA devices when
-  // opening the popover, and query read-only Windows firewall status (no UAC).
+  // opening the popover, and refresh read-only Windows firewall status (no UAC).
   useEffect(() => {
     if (!menu.open) return
     let cancelled = false
     setProblem(null)
-    void apiClient.feature('getCastFirewallStatus', undefined).then(res => {
-      if (!cancelled && res.ok) setFirewall(res.value)
-    }).catch(() => {})
+    refreshFirewallStatus()
     const baseRev = castStateRevRef.current
     const querySeq = ++querySeqRef.current
     const scanTokenBefore = scanSeqRef.current
@@ -211,7 +241,7 @@ export function CastButton(): React.ReactNode {
       }).catch(() => {})
     }).catch(() => {})
     return () => { cancelled = true }
-  }, [menu.open, applyQueryCastState, applyScanCastState])
+  }, [menu.open, applyQueryCastState, applyScanCastState, refreshFirewallStatus])
 
   const castActive = isCastActive(cast)
 
@@ -395,16 +425,26 @@ export function CastButton(): React.ReactNode {
   }
 
   const updateFirewall = async (action: 'allow' | 'remove') => {
+    const opSeq = ++firewallOpSeqRef.current
+    firewallWriteRevRef.current += 1
+    firewallQuerySeqRef.current += 1
+    firewallBusyRef.current = true
     setFirewallBusy(true)
     setProblem(null)
     try {
       const res = await apiClient.feature(action === 'allow' ? 'allowCastFirewall' : 'removeCastFirewall', undefined)
+      if (!mountedRef.current || opSeq !== firewallOpSeqRef.current) return
       if (!res.ok) { setProblem(res); return }
+      firewallWriteRevRef.current += 1
       setFirewall(res.value)
+      setFirewallFailed(false)
     } catch (caught) {
-      setProblem(displayError(caught, '防火墙规则操作失败'))
+      if (mountedRef.current && opSeq === firewallOpSeqRef.current) setProblem(displayError(caught, '防火墙规则操作失败'))
     } finally {
-      setFirewallBusy(false)
+      if (opSeq === firewallOpSeqRef.current) {
+        firewallBusyRef.current = false
+        if (mountedRef.current) setFirewallBusy(false)
+      }
     }
   }
 
@@ -659,24 +699,26 @@ export function CastButton(): React.ReactNode {
           </div>
         )}
 
-        {firewall?.supported && (
+        {(firewall?.supported || (firewall === null && IS_WINDOWS_CLIENT)) && (
           <div className="cast-section">
             <div className="cast-section-head">
               <span>Windows 防火墙</span>
-              <span className={`cast-clients ${firewall.ruleExists && firewall.programMatches ? 'is-connected' : ''}`.trim()}>
-                {firewall.ruleExists
-                  ? firewall.programMatches ? '已放行（仅局域网 TCP）' : '规则需更新'
-                  : '未配置专用放行规则'}
+              <span className={`cast-clients ${firewall?.ruleExists && firewall.programMatches ? 'is-connected' : ''}`.trim()}>
+                {firewall === null
+                  ? firewallFailed ? '状态检查失败' : '检查中…'
+                  : firewall.ruleExists
+                    ? firewall.programMatches ? '已放行（仅局域网 TCP）' : '规则需更新'
+                    : '未配置专用放行规则'}
               </span>
             </div>
             <div className="cast-copy-row">
-              <button type="button" className="cast-copy-btn" disabled={firewallBusy} onClick={() => void updateFirewall('allow')}>
+              <button type="button" className="cast-copy-btn" disabled={firewallBusy || (firewall === null && !firewallFailed)} onClick={() => void updateFirewall('allow')}>
                 {firewallBusy ? '处理中…' : '配置放行（管理员）'}
               </button>
               <button
                 type="button"
                 className="cast-copy-btn"
-                disabled={firewallBusy || !firewall.ruleExists}
+                disabled={firewallBusy || !firewall?.ruleExists}
                 onClick={() => void updateFirewall('remove')}
               >
                 清理规则（管理员）

@@ -307,7 +307,9 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
 
   const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || scheduleOpen || settingsAt !== null || framing || tuning || addingStream || onboarding.active
   const busyChrome = empty || draggingDrawerExpand || favorites || browserImportOpen || intakeBlocking || tuning || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
-  const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome)
+  const autoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
+  const alignWorking = autoSyncRunning || session.offsetBusy || snapshot.manualNudging || snapshot.liveSyncingForAlign
+  const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome, alignWorking)
   const isSilentAlignKey = (event: React.KeyboardEvent<HTMLElement>): boolean => {
     if (!snapshot.settings.shortcutsEnabled || overlayOpen || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return false
     if (event.nativeEvent.isComposing || event.keyCode === 229 || hasOpenOverlay() || isInteractiveControlActivation(event.nativeEvent)) return false
