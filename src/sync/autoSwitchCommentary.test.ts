@@ -403,6 +403,7 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
       historyA: official,
       historyB: commentary,
       nowWall: official.at(-1)!.wall,
+      monotonicNow: () => 0,
     })
     expect(matched.status).toBe('matched')
     expect(matched.verifiedMapping).toBeDefined()
@@ -423,6 +424,7 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
       verifiedMapping: matched.verifiedMapping,
       requireVerifiedMapping: true,
       nowWall: divA.at(-1)!.wall,
+      monotonicNow: () => 0,
     })
     expect(diverged.status).toBe('diverged')
   })
@@ -499,6 +501,7 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
       historyA: official,
       historyB: commentary,
       nowWall: official.at(-1)!.wall,
+      monotonicNow: () => 0,
     })
     expect(rel.status).toBe('drifted')
   })
@@ -520,6 +523,7 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
       historyB: commentary,
       nowWall: official.at(-1)!.wall,
       verifiedMapping: { delta: 0, uncertainty: 0.2 },
+      monotonicNow: () => 0,
     })
     expect(rel.status).toBe('uncertain')
   })
@@ -541,6 +545,7 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
       historyB: commentary,
       appliedOffsetSeconds: 45,
       nowWall: official.at(-1)!.wall,
+      monotonicNow: () => 0,
     })
     expect(noMapping.status).toBe('insufficient')
 
@@ -555,6 +560,7 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
       historyB: sparseHistoryB,
       verifiedMapping: { delta: 10, uncertainty: 0.5 },
       nowWall: official.at(-1)!.wall,
+      monotonicNow: () => 0,
     })
     expect(hole.status).toBe('insufficient')
 
@@ -569,6 +575,7 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
       historyB: fullHistoryB,
       verifiedMapping: { delta: 10, uncertainty: 0.5 },
       nowWall: official.at(-1)!.wall,
+      monotonicNow: () => 0,
     })
     expect(covered.status).toBe('diverged')
   })
@@ -599,6 +606,7 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
       historyA,
       historyB: [...historyB, ...liveB],
       nowWall: 23_800,
+      monotonicNow: () => 0,
     })
     expect(rel.status).toBe('drifted')
 
@@ -608,6 +616,7 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
       historyB: [...historyB, ...liveB],
       nowWall: 23_800,
       minCapturedAt: 23_800,
+      monotonicNow: () => 0,
     })
     expect(filtered.status).toBe('insufficient')
   })

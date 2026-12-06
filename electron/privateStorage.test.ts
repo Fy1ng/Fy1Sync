@@ -500,6 +500,56 @@ describe('private ACL parsing and kernel-atomic storage verification', () => {
     expect(() => validateWindowsExistingUnmodifiedTarget(peerWritable, userSid, userSid)).toThrow('私有存储权限校验失败')
   })
 
+  it('resolves Windows built-in Administrator (LA / RID -500) SDDL aliases while rejecting spoofed RIDs or foreign LA', () => {
+    const builtInAdminSid = 'S-1-5-21-1000-2000-3000-500'
+    const laAliases = { LA: builtInAdminSid, LG: 'S-1-5-21-1000-2000-3000-501' }
+    const laAncestor: WindowsAclReport = {
+      reparse: false,
+      ownerSid: builtInAdminSid,
+      protected: true,
+      rules: [
+        { sid: builtInAdminSid, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+        { sid: WINDOWS_SYSTEM_SID, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+        { sid: WINDOWS_ADMINISTRATORS_SID, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+      ],
+      sddl: 'O:LAD:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)',
+    }
+    expect(() => validateWindowsAncestorReport(laAncestor, 'operationDir', builtInAdminSid, WINDOWS_ADMINISTRATORS_SID, laAliases)).not.toThrow()
+    // Also resolves LA when inferred directly from a -500 userSid without an explicit alias map.
+    expect(() => validateWindowsAncestorReport(laAncestor, 'operationDir', builtInAdminSid, WINDOWS_ADMINISTRATORS_SID)).not.toThrow()
+
+    const laPrivateDir: WindowsAclReport = {
+      reparse: false,
+      ownerSid: WINDOWS_ADMINISTRATORS_SID,
+      protected: true,
+      rules: [
+        { sid: builtInAdminSid, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+        { sid: WINDOWS_SYSTEM_SID, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+      ],
+      sddl: 'O:BAD:P(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)',
+    }
+    expect(() => validateWindowsPrivateReport(laPrivateDir, 'directory', builtInAdminSid, WINDOWS_ADMINISTRATORS_SID, laAliases)).not.toThrow()
+
+    // A non-500 standard user must still reject an ancestor/target owned or writable by foreign LA (-500),
+    // including when the owner itself is trusted and only an ACE grants write access to foreign LA.
+    expect(() => validateWindowsAncestorReport(laAncestor, 'operationDir', userSid, userSid, laAliases)).toThrow('私有存储权限校验失败')
+    expect(() => validateWindowsAncestorReport({
+      reparse: false,
+      ownerSid: userSid,
+      protected: true,
+      rules: [
+        { sid: userSid, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+        { sid: builtInAdminSid, type: 'Allow', rights: fullRights, inheritance: 3, propagation: 0, inherited: false },
+      ],
+      sddl: `O:${userSid}D:P(A;OICI;FA;;;${userSid})(A;OICI;FA;;;LA)`,
+    }, 'operationDir', userSid, userSid, laAliases)).toThrow('私有存储权限校验失败')
+    expect(() => validateWindowsPrivateReport(laPrivateDir, 'directory', userSid, userSid, laAliases)).toThrow('私有存储权限校验失败')
+
+    // Reject explicit empty alias map (no fallback inference when an explicit map omits LA) and spoofed non-500 RID.
+    expect(() => validateWindowsPrivateReport(laPrivateDir, 'directory', builtInAdminSid, WINDOWS_ADMINISTRATORS_SID, {})).toThrow('私有存储权限校验失败')
+    expect(() => validateWindowsPrivateReport(laPrivateDir, 'directory', builtInAdminSid, WINDOWS_ADMINISTRATORS_SID, { LA: userSid })).toThrow('私有存储权限校验失败')
+  })
+
   it('creates private directories and kernel-atomic files whose permissions survive atomic rename', async () => {
     const privateDir = path.join(root, 'private-dir')
     await ensurePrivateDirectory(privateDir)

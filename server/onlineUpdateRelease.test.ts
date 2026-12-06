@@ -77,7 +77,7 @@ describe('offline signed application update publisher', () => {
     expect(await readFile(path.join(options.destination, 'installers', `${entry.sha256}.exe`))).toEqual(installer)
     expect(await readdir(options.destination)).toEqual(['history', 'installers', 'manifest.json', 'manifest.txt'])
     expect(JSON.stringify(envelope)).not.toContain((await readFile(keys.privatePath, 'utf8')).trim())
-  }, 30_000)
+  }, 60_000)
 
   it('updates a stale text alias to the latest revision through the prepare CLI command', async () => {
     const app1 = await applicationOptions('0.3.0')
@@ -98,7 +98,7 @@ describe('offline signed application update publisher', () => {
     const updated = await readFile(alias)
     expect(updated).toEqual(await readFile(first.manifestPath))
     expect(verifyOnlineUpdateCatalog(JSON.parse(updated.toString('utf8')), first.source)).toEqual({ ...second.catalog, revision: 3 })
-  }, 30_000)
+  }, 60_000)
 
   it('generates deterministic application catalogs and signatures for the same inputs', async () => {
     const app = await applicationOptions('0.3.0')

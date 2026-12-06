@@ -902,7 +902,9 @@ describe('QualityMenu and dock quality feedback', () => {
     try {
       act(() => notifyLoginStateChanged(['douyu'], 'logout'))
       await waitFor(() => expect(calls).toBeGreaterThanOrEqual(2))
-      expect(within(screen.getByRole('dialog', { name: '画面清晰度' })).getAllByRole('menuitemradio')[0]).toBeDisabled()
+      await waitFor(() => {
+        expect(within(screen.getByRole('dialog', { name: '画面清晰度' })).getAllByRole('menuitemradio')[0]).toBeDisabled()
+      })
 
       // Subsequent shared status read succeeds without another login event; menu must re-verify and unlock.
       await act(async () => {

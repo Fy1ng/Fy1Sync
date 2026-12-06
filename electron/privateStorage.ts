@@ -389,6 +389,40 @@ const SDDL_TRUSTEE_ALIASES: Readonly<Record<string, string>> = {
   AC: 'S-1-15-2-1',
   RC: 'S-1-5-12',
   RD: 'S-1-5-32-555',
+  AO: 'S-1-5-32-548',
+  BO: 'S-1-5-32-551',
+  PO: 'S-1-5-32-550',
+  SO: 'S-1-5-32-549',
+  NO: 'S-1-5-32-556',
+  RU: 'S-1-5-32-554',
+  LU: 'S-1-5-32-559',
+  MU: 'S-1-5-32-558',
+  ER: 'S-1-5-32-573',
+  IS: 'S-1-5-32-568',
+  WR: 'S-1-5-33',
+  PS: 'S-1-5-10',
+  CY: 'S-1-5-32-569',
+  AA: 'S-1-5-32-579',
+  RM: 'S-1-5-32-580',
+  RA: 'S-1-5-32-575',
+  UD: 'S-1-5-84-0-0-0-0-0',
+}
+
+/** Machine/domain-relative SDDL aliases mapped to their mandatory Windows RID suffix. */
+const DYNAMIC_SDDL_ALIAS_RIDS: Readonly<Record<string, string>> = {
+  LA: '500',
+  LG: '501',
+  DA: '512',
+  DU: '513',
+  DG: '514',
+  DC: '515',
+  DD: '516',
+  CA: '517',
+  SA: '518',
+  EA: '519',
+  PA: '520',
+  RO: '498',
+  RS: '553',
 }
 
 const SDDL_RIGHT_BITS: Readonly<Record<string, number>> = {
@@ -474,16 +508,59 @@ export interface WindowsAclReport {
 export interface WindowsSecurityEnvelope {
   userSid: string
   tokenOwnerSid: string
+  sddlAliases?: Record<string, string>
   ancestors: WindowsAclReport[]
   target?: WindowsAclReport
   targetExists?: boolean
   preTarget?: WindowsAclReport
 }
 
-export function resolveSddlTrustee(token: string): string | null {
+function normalizeDynamicSddlAliases(
+  rawAliases?: unknown,
+  fallbackSids: readonly string[] = [],
+): Record<string, string> {
+  const normalized: Record<string, string> = {}
+  if (rawAliases !== undefined) {
+    if (!rawAliases || typeof rawAliases !== 'object' || Array.isArray(rawAliases)) {
+      throw privatePermissionFailure()
+    }
+    for (const [key, value] of Object.entries(rawAliases as Record<string, unknown>)) {
+      if (!Object.hasOwn(DYNAMIC_SDDL_ALIAS_RIDS, key) || typeof value !== 'string') {
+        throw privatePermissionFailure()
+      }
+      const expectedRid = DYNAMIC_SDDL_ALIAS_RIDS[key]!
+      const upper = value.trim().toUpperCase()
+      const match = /^S-1-5-21-\d+-\d+-\d+-(\d+)$/.exec(upper)
+      if (!match || match[1] !== expectedRid) {
+        throw privatePermissionFailure()
+      }
+      normalized[key] = upper
+    }
+  }
+  if (rawAliases === undefined && !normalized.LA) {
+    for (const candidate of fallbackSids) {
+      const upper = candidate.trim().toUpperCase()
+      if (/^S-1-5-21-\d+-\d+-\d+-500$/.test(upper)) {
+        normalized.LA = upper
+        break
+      }
+    }
+  }
+  return normalized
+}
+
+export function resolveSddlTrustee(
+  token: string,
+  extraAliases?: Readonly<Record<string, string>>,
+): string | null {
   const trimmed = token.trim()
   if (/^S-1-\d+(?:-\d+)+$/i.test(trimmed)) return trimmed.toUpperCase()
-  return Object.hasOwn(SDDL_TRUSTEE_ALIASES, trimmed) ? SDDL_TRUSTEE_ALIASES[trimmed]! : null
+  if (Object.hasOwn(SDDL_TRUSTEE_ALIASES, trimmed)) return SDDL_TRUSTEE_ALIASES[trimmed]!
+  if (extraAliases && Object.hasOwn(extraAliases, trimmed)) {
+    const mapped = extraAliases[trimmed]
+    if (typeof mapped === 'string' && isValidSid(mapped)) return mapped.toUpperCase()
+  }
+  return null
 }
 
 function parseSddlRights(raw: string): number | null {
@@ -511,11 +588,14 @@ function parseSddlFlags(raw: string): Set<string> | null {
 }
 
 /** Fail-closed parser for Windows Owner + DACL SDDL strings. */
-export function parseWindowsSddl(sddl: string): ParsedWindowsSddl {
+export function parseWindowsSddl(
+  sddl: string,
+  extraAliases?: Readonly<Record<string, string>>,
+): ParsedWindowsSddl {
   if (typeof sddl !== 'string' || !sddl) throw privatePermissionFailure()
   const match = /^O:([^:()]+?)(?:G:[^:()]+?)?D:([A-Z]*)((?:\([^()]*\))*)(?:S:[A-Z]*(?:\([^()]*\))*)?$/.exec(sddl)
   if (!match) throw privatePermissionFailure()
-  const ownerSid = resolveSddlTrustee(match[1]!)
+  const ownerSid = resolveSddlTrustee(match[1]!, extraAliases)
   if (!ownerSid) throw privatePermissionFailure()
   const daclFlags = match[2]!
   const acesRaw = match[3]!
@@ -534,7 +614,7 @@ export function parseWindowsSddl(sddl: string): ParsedWindowsSddl {
     if (objectGuid || inheritObjectGuid) throw privatePermissionFailure()
     const flags = parseSddlFlags(rawFlags!)
     const rights = parseSddlRights(rawRights!)
-    const trusteeSid = resolveSddlTrustee(rawTrustee!)
+    const trusteeSid = resolveSddlTrustee(rawTrustee!, extraAliases)
     if (!flags || rights === null || !trusteeSid) throw privatePermissionFailure()
     aces.push({ type, flags, rights, trusteeSid })
   }
@@ -555,6 +635,7 @@ export function validateWindowsAncestorReport(
   role: 'operationDir' | 'ancestor' | 'root',
   userSid: string,
   tokenOwnerSid: string,
+  sddlAliases?: Readonly<Record<string, string>>,
 ): void {
   if (report.reparse) throw privatePermissionFailure()
   const trustedAncestors = new Set([
@@ -564,7 +645,8 @@ export function validateWindowsAncestorReport(
     WINDOWS_ADMINISTRATORS_SID,
     WINDOWS_TRUSTED_INSTALLER_SID,
   ])
-  const parsed = parseWindowsSddl(report.sddl)
+  const aliases = normalizeDynamicSddlAliases(sddlAliases, [userSid, tokenOwnerSid])
+  const parsed = parseWindowsSddl(report.sddl, aliases)
   const ownerSid = isValidSid(report.ownerSid) ? report.ownerSid.toUpperCase() : ''
   if (!ownerSid || ownerSid !== parsed.ownerSid || !trustedAncestors.has(ownerSid)) {
     throw privatePermissionFailure()
@@ -598,11 +680,13 @@ export function validateWindowsExistingUnmodifiedTarget(
   report: WindowsAclReport,
   userSid: string,
   tokenOwnerSid: string,
+  sddlAliases?: Readonly<Record<string, string>>,
 ): void {
   if (report.reparse) throw privatePermissionFailure()
   const trustedOwners = new Set([userSid.toUpperCase(), tokenOwnerSid.toUpperCase(), WINDOWS_SYSTEM_SID])
   const trustedMutators = new Set([...trustedOwners, WINDOWS_ADMINISTRATORS_SID])
-  const parsed = parseWindowsSddl(report.sddl)
+  const aliases = normalizeDynamicSddlAliases(sddlAliases, [userSid, tokenOwnerSid])
+  const parsed = parseWindowsSddl(report.sddl, aliases)
   const ownerSid = isValidSid(report.ownerSid) ? report.ownerSid.toUpperCase() : ''
   if (!ownerSid || ownerSid !== parsed.ownerSid || !trustedOwners.has(ownerSid)) {
     throw privatePermissionFailure()
@@ -631,12 +715,14 @@ export function validateWindowsPrivateReport(
   kind: 'directory' | 'file',
   userSid: string,
   tokenOwnerSid: string,
+  sddlAliases?: Readonly<Record<string, string>>,
 ): void {
   if (report.reparse || !report.protected) throw privatePermissionFailure()
   const normalizedUser = userSid.toUpperCase()
   const trustedOwners = new Set([normalizedUser, tokenOwnerSid.toUpperCase(), WINDOWS_SYSTEM_SID])
   const allowedTrustees = new Set([normalizedUser, WINDOWS_SYSTEM_SID])
-  const parsed = parseWindowsSddl(report.sddl)
+  const aliases = normalizeDynamicSddlAliases(sddlAliases, [userSid, tokenOwnerSid])
+  const parsed = parseWindowsSddl(report.sddl, aliases)
   const ownerSid = isValidSid(report.ownerSid) ? report.ownerSid.toUpperCase() : ''
   if (!ownerSid || ownerSid !== parsed.ownerSid || !trustedOwners.has(ownerSid) || !parsed.protected) {
     throw privatePermissionFailure()
@@ -854,9 +940,12 @@ $effectiveParent = if ($action -eq 'harden-existing-file') { Resolve-ExistingAnc
 $ancestors = Collect-Ancestors $effectiveParent
 Assert-AncestorsSafe $ancestors
 
+$da=[ordered]@{}
+foreach($c in 'LA','LG','DA','DU','DG','DC','DD','CA','SA','EA','PA','RO','RS'){try{$v=([System.Security.Principal.SecurityIdentifier]$c).Value;if($v){$da[$c]=$v}}catch{}}
 $result = [ordered]@{
   userSid = $userSid
   tokenOwnerSid = $tokenOwnerSid
+  sddlAliases = $da
   ancestors = @($ancestors)
 }
 
@@ -947,7 +1036,12 @@ switch ($action) {
 $result | ConvertTo-Json -Depth 8 -Compress
 `
 
-const WINDOWS_PRIVATE_STORAGE_ENCODED = Buffer.from(WINDOWS_PRIVATE_STORAGE_SCRIPT, 'utf16le').toString('base64')
+const WINDOWS_PRIVATE_STORAGE_COMPACT = WINDOWS_PRIVATE_STORAGE_SCRIPT
+  .split(/\r?\n/)
+  .map(line => line.trim())
+  .filter(Boolean)
+  .join('\n')
+const WINDOWS_PRIVATE_STORAGE_ENCODED = Buffer.from(WINDOWS_PRIVATE_STORAGE_COMPACT, 'utf16le').toString('base64')
 const WINDOWS_POWERSHELL_TIMEOUT_MS = 15_000
 const WINDOWS_POWERSHELL_MAX_STDOUT = 256 * 1024
 
@@ -963,6 +1057,7 @@ function parseEnvelope(raw: string): WindowsSecurityEnvelope {
   if (!isValidSid(envelope.userSid) || !isValidSid(envelope.tokenOwnerSid) || !Array.isArray(envelope.ancestors) || envelope.ancestors.length === 0) {
     throw privatePermissionFailure()
   }
+  envelope.sddlAliases = normalizeDynamicSddlAliases(envelope.sddlAliases, [envelope.userSid, envelope.tokenOwnerSid])
   return envelope as WindowsSecurityEnvelope
 }
 
@@ -970,7 +1065,7 @@ function validateEnvelopeAncestors(envelope: WindowsSecurityEnvelope): void {
   for (let index = 0; index < envelope.ancestors.length; index += 1) {
     const entry = envelope.ancestors[index]!
     const role = index === 0 ? 'operationDir' : entry.isRoot ? 'root' : 'ancestor'
-    validateWindowsAncestorReport(entry, role, envelope.userSid, envelope.tokenOwnerSid)
+    validateWindowsAncestorReport(entry, role, envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
   }
 }
 
@@ -1122,9 +1217,9 @@ export async function ensurePrivateDirectory(targetDir: string): Promise<void> {
   const resolved = path.resolve(targetDir)
   if (process.platform === 'win32') {
     const envelope = await runWindowsAclScript('ensure-dir', resolved)
-    if (envelope.preTarget) validateWindowsExistingUnmodifiedTarget(envelope.preTarget, envelope.userSid, envelope.tokenOwnerSid)
+    if (envelope.preTarget) validateWindowsExistingUnmodifiedTarget(envelope.preTarget, envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
     if (!envelope.target) throw privatePermissionFailure()
-    validateWindowsPrivateReport(envelope.target, 'directory', envelope.userSid, envelope.tokenOwnerSid)
+    validateWindowsPrivateReport(envelope.target, 'directory', envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
     return
   }
   const parent = path.dirname(resolved)
@@ -1161,7 +1256,7 @@ export async function verifyPrivateTargetForReplace(filePath: string): Promise<v
     const envelope = await runWindowsAclScript('verify-replace-target', resolved)
     if (envelope.targetExists) {
       if (!envelope.target) throw privatePermissionFailure()
-      validateWindowsExistingUnmodifiedTarget(envelope.target, envelope.userSid, envelope.tokenOwnerSid)
+      validateWindowsExistingUnmodifiedTarget(envelope.target, envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
     }
     return
   }
@@ -1187,7 +1282,7 @@ export async function writePrivateFileAtomic(filePath: string, content: string |
       const envelope = await runWindowsAclScript('write-file', resolved, payload)
       created = true
       if (!envelope.target) throw privatePermissionFailure()
-      validateWindowsPrivateReport(envelope.target, 'file', envelope.userSid, envelope.tokenOwnerSid)
+      validateWindowsPrivateReport(envelope.target, 'file', envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
       const stat = await fsp.lstat(resolved)
       if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) throw privatePermissionFailure()
       return
@@ -1233,9 +1328,9 @@ export async function verifyAndHardenExistingPrivateFile(filePath: string): Prom
   if (process.platform === 'win32') {
     const envelope = await runWindowsAclScript('harden-existing-file', resolved)
     if (!envelope.targetExists) return false
-    if (envelope.preTarget) validateWindowsExistingUnmodifiedTarget(envelope.preTarget, envelope.userSid, envelope.tokenOwnerSid)
+    if (envelope.preTarget) validateWindowsExistingUnmodifiedTarget(envelope.preTarget, envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
     if (!envelope.target) throw privatePermissionFailure()
-    validateWindowsPrivateReport(envelope.target, 'file', envelope.userSid, envelope.tokenOwnerSid)
+    validateWindowsPrivateReport(envelope.target, 'file', envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
     const verifiedStat = await fsp.lstat(resolved)
     if (verifiedStat.isSymbolicLink() || !verifiedStat.isFile() || verifiedStat.nlink !== 1) throw privatePermissionFailure()
     return true
@@ -1273,9 +1368,9 @@ export function verifyAndHardenExistingPrivateFileSync(filePath: string): boolea
   if (process.platform === 'win32') {
     const envelope = runWindowsAclScriptSync('harden-existing-file', resolved)
     if (!envelope.targetExists) return false
-    if (envelope.preTarget) validateWindowsExistingUnmodifiedTarget(envelope.preTarget, envelope.userSid, envelope.tokenOwnerSid)
+    if (envelope.preTarget) validateWindowsExistingUnmodifiedTarget(envelope.preTarget, envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
     if (!envelope.target) throw privatePermissionFailure()
-    validateWindowsPrivateReport(envelope.target, 'file', envelope.userSid, envelope.tokenOwnerSid)
+    validateWindowsPrivateReport(envelope.target, 'file', envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
     const verifiedStat = fs.lstatSync(resolved)
     if (verifiedStat.isSymbolicLink() || !verifiedStat.isFile() || verifiedStat.nlink !== 1) throw privatePermissionFailure()
     return true
@@ -1307,7 +1402,7 @@ export async function verifyPrivateFilePermissions(filePath: string): Promise<vo
   if (process.platform === 'win32') {
     const envelope = await runWindowsAclScript('verify-private-file', resolved)
     if (!envelope.target) throw privatePermissionFailure()
-    validateWindowsPrivateReport(envelope.target, 'file', envelope.userSid, envelope.tokenOwnerSid)
+    validateWindowsPrivateReport(envelope.target, 'file', envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
     return
   }
   verifyPosixAncestorChain(path.dirname(resolved))
