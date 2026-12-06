@@ -16,8 +16,12 @@ import { DEFAULT_LIVE_SYNC_MARGIN_SECONDS } from '../core/syncPlan'
 const LIVE_DURATION_THRESHOLD = 4 * 3600
 /** Seeks land within a keyframe/audio-frame boundary; anything closer counts as "there". */
 export const SEEK_TOLERANCE_SECONDS = 0.12
-/** How close to the seekable end still counts as watching live. */
+/** How close to the seekable end still counts as watching live for backend sync/recovery checks. */
 export const LIVE_EDGE_TOLERANCE_SECONDS = 1.5
+/** UI lag badge enters "落后 x 秒 · 追新" at or above this threshold (after segment-cycle smoothing). */
+export const LIVE_UI_LAG_ENTER_SECONDS = 4
+/** UI lag badge exits back to normal "追新" once smoothed lag falls at or below this threshold. */
+export const LIVE_UI_LAG_EXIT_SECONDS = 1.5
 
 export interface TimebaseSource {
   duration: number
@@ -109,10 +113,6 @@ export const LIVE_LOCAL_BUFFER_MARGIN_SECONDS = 4.5
 /** Bounds when adapting the live sync margin to the observed HLS segment duration (up to 8 s GOP). */
 export const LIVE_MIN_ADAPTIVE_MARGIN_SECONDS = 2.5
 export const LIVE_MAX_ADAPTIVE_MARGIN_SECONDS = 13
-/** Gaps up to this threshold catch up smoothly via playbackRate instead of flushing the decoder. */
-export const LIVE_SMOOTH_CATCHUP_MAX_SECONDS = 4
-/** Playback rate used during smooth live catch-up. */
-export const LIVE_SMOOTH_CATCHUP_RATE = 1.25
 
 export interface LiveSyncTargetOptions {
   bufferedEnd?: number | null
@@ -155,8 +155,9 @@ export function liveSyncMarginSeconds(
 }
 
 /**
- * Minimum buffered headroom preserved ahead of the playhead during 1.25x smooth catch-up.
- * Once headroom reaches this floor, catch-up stops cleanly at 1x instead of draining to a stall.
+ * Minimum buffered headroom preserved ahead of the playhead during background drift catch-up
+ * and segment-seal phase extrapolation. Once headroom reaches this floor, catch-up stops
+ * cleanly at 1x instead of draining to a stall.
  */
 export function liveCatchupFloorSeconds(
   options: Pick<LiveSyncTargetOptions, 'localBuffer' | 'segmentDuration' | 'marginSeconds'> = {},
@@ -180,7 +181,7 @@ export function latestPlayableTime(timebase: Timebase, livePosition: number | nu
 }
 
 /**
- * Target media time for DouyuEx-style "同步时间": lands behind the real buffered tail
+ * Target media time for live catch-up ("追新"): lands behind the real buffered tail
  * (or the local buffer's sealed live edge) with enough safety margin to survive the next
  * keyframe-sealed segment without stalling, and never moves backwards behind `currentTime`.
  */
@@ -240,6 +241,48 @@ export function liveLagBehindTarget(
   const target = liveSyncTarget(timebase, { ...options, currentTime })
   if (target === null) return 0
   return Math.max(0, target - currentTime)
+}
+
+/**
+ * Right-end upper bound for the timeline progress bar & slider in live mode:
+ * aligns 100% width with the main stream's own safe live point without shrinking
+ * backwards when playback sits ahead of the safe margin or on freshly started buffers.
+ */
+export function liveTimelineEnd(
+  timebase: Timebase,
+  currentTime: number,
+  options: LiveSyncTargetOptions = {},
+): number {
+  const floor = seekFloor(timebase)
+  const fallback = Math.max(seekCeiling(timebase), floor + 0.1)
+  if (timebase.kind !== 'live') return fallback
+  const safeTarget = liveSyncTarget(timebase, { ...options, currentTime })
+  const safeCurrent = Number.isFinite(currentTime) ? currentTime : floor
+  if (safeTarget === null) return Math.max(safeCurrent, floor + 0.1)
+  return Math.max(safeTarget, safeCurrent, floor + 0.1)
+}
+
+export interface LiveLagIndicatorState {
+  active: boolean
+  scopeKey: string
+}
+
+/**
+ * Hysteresis latch for the UI "落后 x 秒 · 追新" badge:
+ * enters at >= 4 s and returns to normal at <= 1.5 s, resetting cleanly on scope changes.
+ */
+export function nextLiveLagIndicatorState(
+  previous: LiveLagIndicatorState,
+  lagSeconds: number,
+  scopeKey: string,
+  thresholds: { enterSeconds?: number; exitSeconds?: number } = {},
+): LiveLagIndicatorState {
+  const enter = thresholds.enterSeconds ?? LIVE_UI_LAG_ENTER_SECONDS
+  const exit = thresholds.exitSeconds ?? LIVE_UI_LAG_EXIT_SECONDS
+  const safeLag = Number.isFinite(lagSeconds) ? Math.max(0, lagSeconds) : 0
+  const wasActive = previous.scopeKey === scopeKey && previous.active
+  const active = wasActive ? safeLag > exit : safeLag >= enter
+  return { active, scopeKey }
 }
 
 /**

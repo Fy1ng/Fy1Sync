@@ -285,6 +285,14 @@ export function CastButton(): React.ReactNode {
     syncLocalMute(castActive, muteLocalOnCast)
   }, [castActive, muteLocalOnCast, syncLocalMute])
 
+  useEffect(() => {
+    session.setCastActive(castActive)
+  }, [castActive, session])
+
+  useEffect(() => () => {
+    session.setCastActive(false)
+  }, [session])
+
   // Stop LAN cast automatically when all media sources have been unloaded so ports do not linger.
   useEffect(() => {
     if (anyLoaded || !castActive) {

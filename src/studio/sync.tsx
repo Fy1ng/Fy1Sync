@@ -296,7 +296,7 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
           title={autoSync.phase === 'applying' && autoSync.nudging ? '正在微调播放速度对齐，点击停止' : '停止对齐'}>
           <span className="align-phase">
             {snapshot.liveSyncingForAlign
-              ? '同步时间…'
+              ? '追新中…'
               : autoSync.phase === 'applying' && autoSync.nudging
                 ? '微调中…'
                 : PHASE[autoSync.phase]}
@@ -422,11 +422,11 @@ export function buildPlaybackRecoveryNotice(
             : '已同步到最新直播进度，但本次自动对齐未完成，请稍后重新对齐'
       : recovery.reason === 'offset-out-of-range'
         ? (recovery.gapSeconds !== null
-            ? `两路相差约 ${Math.round(recovery.gapSeconds)} 秒，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
-            : `两路偏差超出 60 秒，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`)
+            ? `两路相差约 ${Math.round(recovery.gapSeconds)} 秒，直播进度落后约 ${behindRounded} 秒，建议先追新再对齐`
+            : `两路偏差超出 60 秒，直播进度落后约 ${behindRounded} 秒，建议先追新再对齐`)
         : recovery.reason === 'buffer-limit'
-          ? `缓冲不足且直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
-          : `暂未找到共同画面，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
+          ? `缓冲不足且直播进度落后约 ${behindRounded} 秒，建议先追新再对齐`
+          : `暂未找到共同画面，直播进度落后约 ${behindRounded} 秒，建议先追新再对齐`
     return {
       id: 'playback-recovery',
       kind: 'warn',
@@ -438,7 +438,7 @@ export function buildPlaybackRecoveryNotice(
       dismissDisabled: busy,
       onDismiss,
       actions: [
-        { label: caughtUp ? '重新对齐' : '同步时间并重新对齐', tone: 'solid', disabled: busy || !ready, onClick: onSyncLiveAndAlign },
+        { label: caughtUp ? '重新对齐' : '追新并重新对齐', tone: 'solid', disabled: busy || !ready, onClick: onSyncLiveAndAlign },
         { label: '暂不处理', tone: 'quiet', disabled: busy, onClick: onDismiss },
       ],
     }

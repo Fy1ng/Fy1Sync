@@ -265,7 +265,7 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
           reason: 'offset-out-of-range',
           measuredResidualSeconds: 75,
           measuredOffsetSeconds: 75,
-          message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+          message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先追新',
         }
       }
       const residual = request.fresh ? 0 : 12 - request.appliedOffsetSeconds
@@ -302,7 +302,7 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
       reason: 'offset-out-of-range',
       measuredResidualSeconds: 75,
       measuredOffsetSeconds: 75,
-      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先追新',
     }))
     // Official is ahead by +75 s AND official itself is behind live (commentary already at live edge).
     // Syncing to live would make the gap worse (+95 s), so no live-sync recovery prompt should be offered.
@@ -497,7 +497,7 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
       reason: 'offset-out-of-range',
       measuredResidualSeconds: -75,
       measuredOffsetSeconds: -75,
-      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先追新',
     }))
     await liveHarness({
       official: { start: 100, end: 200, current: 170 },
@@ -559,7 +559,7 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
         reason: 'offset-out-of-range',
         measuredResidualSeconds: 75,
         measuredOffsetSeconds: 75,
-        message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+        message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先追新',
       }),
     })
     await session.syncNow()
@@ -573,7 +573,7 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
         reason: 'offset-out-of-range',
         measuredResidualSeconds: 65,
         measuredOffsetSeconds: 85,
-        message: '两路相差约 85 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+        message: '两路相差约 85 秒（最多支持 60 秒），请确认是同一局或先追新',
       }),
     })
     await session.loadSource('official', source)
@@ -594,7 +594,7 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
         reason: 'offset-out-of-range',
         measuredResidualSeconds: 65,
         measuredOffsetSeconds: 35,
-        message: '两路相差约 65 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+        message: '两路相差约 65 秒（最多支持 60 秒），请确认是同一局或先追新',
       }),
     })
     await session.loadSource('official', source)
@@ -689,7 +689,7 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
       reason: 'offset-out-of-range',
       measuredResidualSeconds: 75,
       measuredOffsetSeconds: 75,
-      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先追新',
     }))
     await liveHarness({
       official: { start: 100, end: 200, current: 197 },
@@ -769,7 +769,7 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
       reason: 'offset-out-of-range',
       measuredResidualSeconds: 75,
       measuredOffsetSeconds: 75,
-      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间',
+      message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先追新',
     }))
     await liveHarness({
       official: { start: 100, end: 200, current: 197 },
@@ -1115,7 +1115,7 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(Math.abs(session.flush().offsetSeconds - 5)).toBeLessThanOrEqual(0.05)
   })
 
-  it('coalesces repeated manual fine steps, switches to coarse seek above threshold, and preserves peerGroupRate/liveCatchup priorities', async () => {
+  it('coalesces repeated manual fine steps, switches to coarse seek above threshold, and preserves peerGroupRate while immediate live jump cancels manualNudge', async () => {
     vi.useFakeTimers()
     const { official, commentary, stepPlayback } = await playingLivePair()
     const seekSpy = vi.spyOn(session.engine, 'seek')
@@ -1147,9 +1147,12 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 190, currentTime: 185 })
     expect(await session.syncPlaybackToLive('official')).toBe(true)
     expect(session.flush().manualNudging).toBe(false)
-    expect(session.flush().liveCatchingUp).toBe(true)
-    expect(official.playbackRate).toBe(1.25)
-    expect(commentary.playbackRate).toBe(1.25)
+    expect(session.flush().liveDriftCatchingUp).toBe(false)
+    expect(official.playbackRate).toBe(1)
+    expect(commentary.playbackRate).toBe(1)
+    // Shared headroom is min(227 - 225, 187 - 185) = 2 s: both jumped immediately together.
+    expect(official.currentTime).toBeCloseTo(227, 2)
+    expect(commentary.currentTime).toBeCloseTo(187, 2)
   })
 
   it('stops manual nudging cleanly on pause or prolonged stall and restores 1x playback rate', async () => {
@@ -1314,7 +1317,7 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     vi.useFakeTimers()
     const { official, commentary, stepPlayback } = await playingLivePair({
       official: { start: 100, end: 205, current: 197 },
-      commentary: { start: 50, end: 165, current: 157 },
+      commentary: { start: 50, end: 165, current: 162 },
     })
 
     await session.applyOffset(0.5)

@@ -26,40 +26,77 @@ describe('PlaybackRateArbiter', () => {
     expect(applied).toEqual({ official: 1, commentary: 1 })
   })
 
-  it('gives liveCatchup exclusive priority and restores underlying peerGroupRate when finished', () => {
+  it('orders priority peer-follow > local-nudge > live-drift and suppresses liveDrift across both roles when higher layers claim', () => {
+    expect(RATE_ARBITER_PRIORITY_ORDER).toEqual(['peer-follow', 'local-nudge', 'live-drift'])
     const applied: Record<SourceRole, number> = { official: 1, commentary: 1 }
     const arbiter = new PlaybackRateArbiter((role, rate) => { applied[role] = rate })
 
-    arbiter.setPeerGroupRate(1.03)
-    expect(applied).toEqual({ official: 1.03, commentary: 1.03 })
+    // Background liveDrift accelerates both streams to 1.04x in lockstep.
+    arbiter.setLiveDrift(['official', 'commentary'], 1.04)
+    expect(applied).toEqual({ official: 1.04, commentary: 1.04 })
+    expect(arbiter.isLiveDriftActive()).toBe(true)
+    expect(arbiter.snapshot().activePriority).toEqual({ official: 'live-drift', commentary: 'live-drift' })
 
-    arbiter.setLiveCatchup(['official', 'commentary'], 1.25)
-    expect(applied).toEqual({ official: 1.25, commentary: 1.25 })
-    expect(arbiter.isLiveCatchupActive()).toBe(true)
-    expect(arbiter.activePriority('official')).toBe('live-catchup')
-
-    arbiter.clearLiveCatchup()
-    expect(applied).toEqual({ official: 1.03, commentary: 1.03 })
-    expect(arbiter.isLiveCatchupActive()).toBe(false)
+    // Peer auto-follow preempts liveDrift immediately and never multiplies with it.
+    arbiter.setPeerGroupRate(0.98)
+    expect(applied).toEqual({ official: 0.98, commentary: 0.98 })
+    expect(arbiter.isLiveDriftActive()).toBe(false)
     expect(arbiter.activePriority('official')).toBe('peer-follow')
+    expect(arbiter.activePriority('commentary')).toBe('peer-follow')
+
+    // Clearing liveDrift while peer-follow is active must NOT touch peerGroupRate.
+    arbiter.clearLiveDrift()
+    expect(applied).toEqual({ official: 0.98, commentary: 0.98 })
+
+    arbiter.clearPeerGroupRate()
+    expect(applied).toEqual({ official: 1, commentary: 1 })
   })
 
-  it('supports per-role collaborative live-catchup priority slots without clobbering the peer role', () => {
-    expect(RATE_ARBITER_PRIORITY_ORDER).toEqual(['live-catchup', 'peer-follow', 'local-nudge'])
+  it('suppresses liveDrift on BOTH roles whenever either role has an active localNudge', () => {
     const applied: Record<SourceRole, number> = { official: 1, commentary: 1 }
     const arbiter = new PlaybackRateArbiter((role, rate) => { applied[role] = rate })
 
-    arbiter.setPeerGroupRate(0.98)
-    arbiter.setRoleLiveCatchup('official', 1.25)
-    expect(applied).toEqual({ official: 1.25, commentary: 0.98 })
-    expect(arbiter.isLiveCatchupActive('official')).toBe(true)
-    expect(arbiter.isLiveCatchupActive('commentary')).toBe(false)
-    expect(arbiter.snapshot().activePriority).toEqual({ official: 'live-catchup', commentary: 'peer-follow' })
+    arbiter.setLiveDrift(['official', 'commentary'], 1.04)
+    expect(applied).toEqual({ official: 1.04, commentary: 1.04 })
 
-    // Releasing only official's live-catchup restores official to peerGroupRate without touching commentary.
-    arbiter.clearLiveCatchup('official')
-    expect(applied).toEqual({ official: 0.98, commentary: 0.98 })
-    expect(arbiter.isLiveCatchupActive()).toBe(false)
+    // A local nudge on official MUST drop commentary from 1.04x to 1.00x too so it never races ahead.
+    arbiter.setLocalNudge('official', 0.95)
+    expect(applied).toEqual({ official: 0.95, commentary: 1 })
+    expect(arbiter.isLiveDriftActive()).toBe(false)
+    expect(arbiter.isLiveDriftActive('commentary')).toBe(false)
+    expect(arbiter.snapshot().activePriority).toEqual({ official: 'local-nudge', commentary: null })
+
+    // Updating or clearing liveDrift while localNudge is active never writes over localNudge.
+    arbiter.setRoleLiveDrift('official', 1.04)
+    expect(applied).toEqual({ official: 0.95, commentary: 1 })
+    arbiter.clearLiveDrift('official')
+    expect(applied).toEqual({ official: 0.95, commentary: 1 })
+
+    // Releasing localNudge restores remaining liveDrift slot on commentary.
+    arbiter.clearLocalNudge('official')
+    expect(applied).toEqual({ official: 1, commentary: 1.04 })
+    expect(arbiter.isLiveDriftActive('commentary')).toBe(true)
+
+    arbiter.resetRole('commentary')
+    expect(applied).toEqual({ official: 1, commentary: 1 })
+  })
+
+  it('avoids redundant applyRate writes when liveDrift slot is unchanged', () => {
+    const writes: Array<[SourceRole, number]> = []
+    const arbiter = new PlaybackRateArbiter((role, rate) => { writes.push([role, rate]) })
+
+    arbiter.setRoleLiveDrift('official', 1.04)
+    arbiter.setRoleLiveDrift('official', 1.04)
+    arbiter.setLiveDrift(['official'], 1.04)
+    expect(writes).toEqual([['official', 1.04]])
+
+    arbiter.setRoleLiveDrift('commentary', 1)
+    arbiter.clearLiveDrift('commentary')
+    expect(writes).toEqual([['official', 1.04]])
+
+    arbiter.clearLiveDrift('official')
+    arbiter.clearLiveDrift('official')
+    expect(writes).toEqual([['official', 1.04], ['official', 1]])
   })
 
   it('clamps extreme combined multipliers safely within [0.92, 1.08]', () => {
@@ -75,34 +112,7 @@ describe('PlaybackRateArbiter', () => {
     expect(applied.official).toBeGreaterThanOrEqual(0.92)
   })
 
-  it('prevents local-nudge release from clobbering active live-catchup and restores drifted rate on release', () => {
-    const applied: Record<SourceRole, number> = { official: 1, commentary: 1.05 }
-    const arbiter = new PlaybackRateArbiter((role, rate) => { applied[role] = rate })
-
-    // Releasing local-nudge restores 1x even if an element rate drifted without an active claim.
-    arbiter.clearLocalNudge()
-    expect(applied).toEqual({ official: 1, commentary: 1 })
-
-    arbiter.setLocalNudge('official', 0.95)
-    expect(applied.official).toBe(0.95)
-    arbiter.setLiveCatchup(['official'], 1.25)
-    expect(applied.official).toBe(1.25)
-
-    // Stale auto-sync cleanup releasing local-nudge must not drop live-catchup back to 1x.
-    arbiter.setLocalNudge('official', 1)
-    expect(applied.official).toBe(1.25)
-    arbiter.setLocalNudge('official', 1.05)
-    expect(applied.official).toBe(1.25)
-
-    // Releasing live-catchup hands back to the remaining local-nudge claim.
-    arbiter.clearLiveCatchup()
-    expect(applied.official).toBe(1.05)
-
-    arbiter.resetRole('official')
-    expect(applied.official).toBe(1)
-  })
-
-  it('reports projected inter-stream nudge speed accurately under peerGroupRate clamping, quantization, and liveCatchup', () => {
+  it('reports projected inter-stream nudge speed accurately under peerGroupRate clamping, quantization, and liveDrift', () => {
     const applied: Record<SourceRole, number> = { official: 1, commentary: 1 }
     const arbiter = new PlaybackRateArbiter((role, rate) => { applied[role] = rate })
     expect(arbiter.projectedNudgeSpeed('official', 0.95)).toBeCloseTo(0.05, 4)
@@ -121,8 +131,10 @@ describe('PlaybackRateArbiter', () => {
       6,
     )
 
-    // Exclusive live catch-up blocks local nudge differential.
-    arbiter.setLiveCatchup(['official'], 1.25)
-    expect(arbiter.projectedNudgeSpeed('official', 0.95)).toBe(0)
+    // Lowest-priority liveDrift yields to localNudge, so projected differential is unaffected.
+    arbiter.clearPeerGroupRate()
+    arbiter.clearLocalNudge()
+    arbiter.setLiveDrift(['official', 'commentary'], 1.04)
+    expect(arbiter.projectedNudgeSpeed('official', 0.95)).toBeCloseTo(0.05, 4)
   })
 })

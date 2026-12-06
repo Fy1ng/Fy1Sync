@@ -968,8 +968,8 @@ export class FrameHashSampler {
             ...(Number.isFinite(residual) ? { measuredResidualSeconds: round(residual) } : {}),
             ...(Number.isFinite(total) ? { measuredOffsetSeconds: round(total) } : {}),
             message: Number.isFinite(total)
-              ? `两路相差约 ${Math.round(Math.abs(total))} 秒（最多支持 60 秒），请确认是同一局或先同步时间`
-              : '两路偏差超出 60 秒可调整范围，请确认是同一局或先同步时间',
+              ? `两路相差约 ${Math.round(Math.abs(total))} 秒（最多支持 60 秒），请确认是同一局或先追新`
+              : '两路偏差超出 60 秒可调整范围，请确认是同一局或先追新',
           }
         }
         const afterMatchConfig = this.options.config()

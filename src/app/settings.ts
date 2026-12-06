@@ -64,6 +64,8 @@ export interface AppSettings {
   autoSwitchCommentary: boolean
   /** Automatically return to official once diverged streams consistently match again. */
   autoSwitchBackToOfficial: boolean
+  /** Imperceptibly catch up small live-stream drift via micro playbackRate nudging. */
+  liveAutoDriftCatchup: boolean
   recognitionMode: RecognitionMode
   /** A favourite going live also raises a system notification, besides the card in the window. */
   savedRoomSystemNotice: boolean
@@ -114,6 +116,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoSyncIntervalSeconds: 30,
   autoSwitchCommentary: false,
   autoSwitchBackToOfficial: true,
+  liveAutoDriftCatchup: true,
   recognitionMode: 'frame-hash',
   savedRoomSystemNotice: true,
   frameHashRegions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
@@ -232,6 +235,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     autoSyncIntervalSeconds: clamp(stored.autoSyncIntervalSeconds, 10, 600, 30),
     autoSwitchCommentary: boolean(stored.autoSwitchCommentary, defaults.autoSwitchCommentary),
     autoSwitchBackToOfficial: boolean(stored.autoSwitchBackToOfficial, defaults.autoSwitchBackToOfficial),
+    liveAutoDriftCatchup: boolean(stored.liveAutoDriftCatchup, defaults.liveAutoDriftCatchup),
     savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),
     recognitionMode: 'frame-hash',
     frameHashRegions: {

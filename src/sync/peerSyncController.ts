@@ -1122,7 +1122,7 @@ export class PeerSyncController {
       return null
     }
     // wait-too-long
-    this.statusText = `相差超过可等待上限（还差 ${plan.remainingSeconds.toFixed(1)} 秒），请先确认是否滞后过多或先同步时间`
+    this.statusText = `相差超过可等待上限（还差 ${plan.remainingSeconds.toFixed(1)} 秒），请先确认是否滞后过多或先追新`
     this.notify()
     return null
   }
@@ -1194,8 +1194,7 @@ export class PeerSyncController {
       if (this.activeFollowRate !== prevRate) this.notify()
       return
     }
-    if (this.connectionState !== 'connected' || !this.mapping || this.session.snapshot.peerWait
-      || this.session.rateArbiter.isLiveCatchupActive()) {
+    if (this.connectionState !== 'connected' || !this.mapping || this.session.snapshot.peerWait) {
       this.clearFollowRate()
       if (this.activeFollowRate !== prevRate) this.notify()
       return

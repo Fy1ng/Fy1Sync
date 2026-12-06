@@ -32,6 +32,13 @@ import type { ActiveProfile } from '../core/activeProfile'
 import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
 import { PlaybackRateArbiter } from '../sync/playbackRateArbiter'
 import {
+  LIVE_DRIFT_COMPLETE_COOLDOWN_MS,
+  LIVE_DRIFT_PAUSE_HOLDBACK_MS,
+  LIVE_DRIFT_PERF_BACKOFF_MS,
+  LiveDriftCatchupController,
+  type LiveDriftRoleInput,
+} from '../sync/liveDriftCatchup'
+import {
   estimateRateNudgeSeconds,
   RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
   rateNudgeAction,
@@ -201,11 +208,8 @@ import { DanmakuProcessor, DEFAULT_DANMAKU_PREFERENCES, readDanmakuPreferences, 
 import {
   clampLiveUserSeek,
   LIVE_EDGE_TOLERANCE_SECONDS,
-  LIVE_SMOOTH_CATCHUP_MAX_SECONDS,
-  LIVE_SMOOTH_CATCHUP_RATE,
   LIVE_SYNC_MARGIN_SECONDS,
   liveCatchupFloorSeconds,
-  liveSyncMarginSeconds,
   liveSyncTarget,
   type LiveSyncTargetOptions,
 } from '../media/timebase'
@@ -267,8 +271,10 @@ export interface SessionSnapshot {
   playing: boolean
   /** True while smoothly converging a sub-GOP manual alignment offset via local playback-rate nudge. */
   manualNudging: boolean
-  /** True while smoothly accelerating at 1.25x to catch up to the buffered live tail. */
-  liveCatchingUp: boolean
+  /** True while imperceptible background micro-rate anti-drift (1.04x) is active on any role. */
+  liveDriftCatchingUp: boolean
+  /** Segment-seal phase snapshot per live role so UI lag smoothing matches Session's safe live target. */
+  liveTailSeal?: Record<SourceRole, { tail: number; elapsedSeconds: number } | null>
   /** True while jumping live streams to their live edges before retrying auto-alignment. */
   liveSyncingForAlign: boolean
   danmaku: {
@@ -579,14 +585,9 @@ export class Session {
   private playbackDrain: Promise<unknown> = Promise.resolve()
   private playbackPending = 0
   private playbackDrainClean = true
-  private liveCatchup: {
-    roles: SourceRole[]
-    completedRoles: SourceRole[]
-    generations: Record<SourceRole, number>
-    preserveAlignment: boolean
-    startedAt: number
-    timer: ReturnType<typeof setInterval>
-  } | null = null
+  private readonly liveDrift = new LiveDriftCatchupController()
+  private castActive = false
+  private readonly pausedAtMs: Record<SourceRole, number | null> = { official: null, commentary: null }
   private syncingLiveForAlign = false
   private pipPresentationReduced = false
   private pipLowPowerRequested = false
@@ -692,8 +693,8 @@ export class Session {
         },
         sample: async () => {},
         snapshot: (role) => this.engine.snapshot(role),
-        canStart: () => !this.liveCatchup && !this.manualNudge && SOURCE_ROLES.every(role => this.isSyncReady(role)),
-        canRunSilent: () => !this.liveCatchup && !this.manualNudge && !SOURCE_ROLES.some(role => this.isRoleInCommercialBreak(role)),
+        canStart: () => !this.manualNudge && SOURCE_ROLES.every(role => this.isSyncReady(role)),
+        canRunSilent: () => !this.manualNudge && !SOURCE_ROLES.some(role => this.isRoleInCommercialBreak(role)),
         liveCeiling: role => this.roleLiveTarget(role),
         hasProfile: () => true,
         seek: (role, target) => this.seekAutomaticallyDetailed(role, target, false).then(o => o.ok),
@@ -993,6 +994,14 @@ export class Session {
       const descriptor = this.sourceDescriptor(role)
       if (descriptor !== media[role].descriptor) media[role] = { ...media[role], descriptor }
     }
+    const liveTailSealFor = (role: SourceRole): { tail: number; elapsedSeconds: number } | null => {
+      const state = media[role]
+      if (state.status !== 'ready' || state.timebase?.kind !== 'live') return null
+      const elapsedSeconds = this.sealElapsedSeconds(role, state.bufferedEnd, state.timebase.seekableEnd)
+      const sealed = this.liveSealAt[role]
+      if (elapsedSeconds === null || !sealed) return null
+      return { tail: sealed.tail, elapsedSeconds }
+    }
     return {
       media,
       settings: this.settingsValue,
@@ -1021,7 +1030,11 @@ export class Session {
       autoSwitchedToCommentary: this.autoSwitch.autoSwitched,
       playing: this.playingValue,
       manualNudging: this.manualNudge !== null && (this.manualNudge.mode === 'nudging' || this.manualNudge.residualPending),
-      liveCatchingUp: this.liveCatchup !== null,
+      liveDriftCatchingUp: this.rateArbiter.isLiveDriftActive(),
+      liveTailSeal: {
+        official: liveTailSealFor('official'),
+        commentary: liveTailSealFor('commentary'),
+      },
       liveSyncingForAlign: this.syncingLiveForAlign,
       danmaku: { ...this.danmakuState, pending: stats.pending, dropped: stats.expired, roomGeneration: this.danmakuGeneration },
       profiles: { official: null, commentary: null },
@@ -1057,7 +1070,9 @@ export class Session {
   setPeerSyncActive(active: boolean): void {
     if (this.peerSyncActive === active) return
     this.peerSyncActive = active
-    if (!active) {
+    if (active) {
+      this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
+    } else {
       this.cancelPeerSyncWait(false)
       this.rateArbiter.clearPeerGroupRate()
       this.syncPeerRateSuppression()
@@ -1068,6 +1083,9 @@ export class Session {
 
   setPeerFollowRate(rate: number): void {
     if (this.disposed) return
+    if (Math.abs(rate - 1) >= 1e-4) {
+      this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
+    }
     this.rateArbiter.setPeerGroupRate(rate)
     this.syncPeerRateSuppression()
   }
@@ -1075,6 +1093,15 @@ export class Session {
   clearPeerFollowRate(): void {
     this.rateArbiter.clearPeerGroupRate()
     this.syncPeerRateSuppression()
+  }
+
+  /** Track whether LAN DLNA / browser casting is currently active so background anti-drift yields cleanly. */
+  setCastActive(active: boolean): void {
+    if (this.disposed || this.castActive === active) return
+    this.castActive = active
+    if (active) {
+      this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, true)
+    }
   }
 
   subscribeManualIntervention(listener: (reason: string) => void): () => void {
@@ -1380,7 +1407,7 @@ export class Session {
     if (this.reconcileAutoSwitchMute()) this.notify()
     this.bufferReloadRequired.delete(role)
     this.lastBufferRevivalAt[role] = this.now()
-    this.cancelLiveCatchup(false)
+    this.resetLiveDriftRole(role)
     this.invalidateOffsetRequests()
     ++this.manualOffsetRevision
     ++this.autoRequestRevision
@@ -1712,7 +1739,9 @@ export class Session {
       || next.seekThresholdSeconds !== previous.seekThresholdSeconds
     const autoSwitchDisabled = previous.autoSwitchCommentary && !next.autoSwitchCommentary
     const autoSwitchEnabled = !previous.autoSwitchCommentary && next.autoSwitchCommentary
+    const liveDriftDisabled = previous.liveAutoDriftCatchup && !next.liveAutoDriftCatchup
     this.settingsValue = next
+    if (liveDriftDisabled) this.suspendLiveDrift(0, false)
     if (filterChanged) this.filter = compileDanmakuFilter(next.danmaku.filter)
     if (autoSwitchDisabled) {
       this.onAutoSwitchDisabled()
@@ -1986,7 +2015,7 @@ export class Session {
   }
 
   beginSourceChange(role: SourceRole): number {
-    this.cancelLiveCatchup()
+    this.resetLiveDriftRole(role)
     this.cancelManualNudge(false)
     this.invalidateAutomaticWork(role, { preserveAutoSwitchOwnership: true })
     this.resetQualityState(role)
@@ -2009,7 +2038,7 @@ export class Session {
     descriptor: MediaDescriptor,
     options?: { skipHevcRecovery?: boolean; skipYoutubeCodecRecovery?: boolean; preserveQualityOp?: boolean },
   ): Promise<void> {
-    this.cancelLiveCatchup()
+    this.resetLiveDriftRole(role)
     this.invalidateOffsetRequests()
     this.invalidateAutomaticWork(role, {
       preserveAutoSwitchOwnership: true,
@@ -2489,7 +2518,7 @@ export class Session {
 
   unloadSource(role: SourceRole): void {
     const reevaluateDanmaku = role === this.autoDanmakuRole() || this.automaticDanmakuOrigin() === role
-    this.cancelLiveCatchup()
+    this.resetLiveDriftRole(role)
     this.invalidateOffsetRequests()
     const wasQuickSwitch = this.mainRoleOwnerValue === 'quick-switch'
     const wasAutoSwitch = this.mainRoleOwnerValue === 'auto-switch'
@@ -3018,13 +3047,33 @@ export class Session {
 
   async setPlaying(playing: boolean): Promise<void> {
     this.cancelPeerSyncWait(false)
+    const now = this.monotonicNow()
+    let previousPausedAt: Record<SourceRole, number | null> | null = null
     if (!playing) {
-      this.resetAutoSwitchObservation(this.monotonicNow(), 0)
-      this.cancelLiveCatchup()
+      for (const role of SOURCE_ROLES) {
+        if (this.roleLiveTarget(role) !== null) {
+          this.pausedAtMs[role] ??= now
+        }
+      }
+      this.resetAutoSwitchObservation(now, 0)
+      this.suspendLiveDrift(0, false)
       this.cancelManualNudge()
       this.emitManualIntervention('pause')
     } else {
-      const now = this.monotonicNow()
+      previousPausedAt = { official: this.pausedAtMs.official, commentary: this.pausedAtMs.commentary }
+      const holdbackRoles: SourceRole[] = []
+      for (const role of SOURCE_ROLES) {
+        const pausedAt = this.pausedAtMs[role]
+        this.pausedAtMs[role] = null
+        if (pausedAt !== null && now - pausedAt >= LIVE_DRIFT_PAUSE_HOLDBACK_MS && this.roleLiveTarget(role) !== null) {
+          holdbackRoles.push(role)
+        }
+      }
+      if (holdbackRoles.length > 0) {
+        this.markLiveDriftManualHoldback(holdbackRoles)
+      } else {
+        this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
+      }
       this.autoSwitchEpoch += 1
       this.lastAcceptedSceneGuard = null
       this.sceneEvidenceNotBeforeWall = Math.max(this.sceneEvidenceNotBeforeWall, now)
@@ -3039,7 +3088,14 @@ export class Session {
     const stuck = SOURCE_ROLES.filter(
       (role) => state[role].status === 'ready' && state[role].paused,
     )
-    if (playing && stuck.length > 0) this.playingValue = false
+    if (playing && stuck.length > 0) {
+      this.playingValue = false
+      for (const role of stuck) {
+        if (this.roleLiveTarget(role) !== null) {
+          this.pausedAtMs[role] = previousPausedAt?.[role] ?? now
+        }
+      }
+    }
     this.notify()
   }
 
@@ -3094,179 +3150,224 @@ export class Session {
     return liveSyncTarget(snap.timebase, this.liveTargetOptions(role, snap.currentTime, true))
   }
 
-  private canSmoothCatchupRole(role: SourceRole, gapSeconds: number): boolean {
-    if (gapSeconds <= 0.15 || gapSeconds > LIVE_SMOOTH_CATCHUP_MAX_SECONDS) return false
-    const state = this.engine.getState()[role]
-    const video = this.engine.element(role)
-    const options = this.liveTargetOptions(role, video.currentTime, false)
-    const bufferedEnd = options.bufferedEnd ?? null
-    const floor = liveCatchupFloorSeconds(options)
-    return state.status === 'ready' && !video.paused && !video.seeking && !video.ended
-      && video.readyState >= 3 && bufferedEnd !== null && bufferedEnd - video.currentTime > floor + 0.25
+  private suspendLiveDrift(cooldownMs = 0, notify = false): boolean {
+    const changed = this.liveDrift.suspend(this.monotonicNow(), cooldownMs)
+    const wasRateActive = this.rateArbiter.isLiveDriftActive()
+    this.rateArbiter.clearLiveDrift()
+    if (changed || wasRateActive) {
+      this.autoSwitch.clearTimers()
+      if (notify) this.notify()
+      return true
+    }
+    return false
   }
 
-  private canSmoothCatchup(roles: SourceRole[], gapSeconds: number): boolean {
-    return roles.length > 0 && roles.every(role => this.canSmoothCatchupRole(role, gapSeconds))
-  }
-
-  private startLiveCatchup(
-    roles: SourceRole[],
-    preserveAlignment: boolean,
-    options: { preserveToken?: boolean } = {},
-  ): void {
-    this.cancelLiveCatchup(false)
-    this.cancelManualNudge(false)
-    this.playbackRecovery = null
-    this.resetPlaybackObservation()
-    this.resetAutoSwitchObservation(this.monotonicNow())
-    this.invalidateOffsetRequests()
-    if (preserveAlignment) {
-      this.autoSync.cancel(false)
-      if (!options.preserveToken) ++this.autoRequestRevision
+  private resetLiveDriftRole(role: SourceRole, notify = false): void {
+    this.pausedAtMs[role] = null
+    const wasLockstep = this.liveDrift.currentMode === 'lockstep'
+    const changed = this.liveDrift.resetRole(role)
+    const wasRateActive = wasLockstep ? this.rateArbiter.isLiveDriftActive() : this.rateArbiter.isLiveDriftActive(role)
+    if (wasLockstep || this.liveDrift.currentMode === 'idle') {
+      this.rateArbiter.clearLiveDrift()
     } else {
-      this.autoSync.cancel(true)
-      if (!options.preserveToken) ++this.autoRequestRevision
+      this.rateArbiter.clearLiveDrift(role)
     }
-    this.rateArbiter.setLiveCatchup(roles, LIVE_SMOOTH_CATCHUP_RATE)
-    const startedAt = this.now()
-    const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
-    const timer = setInterval(() => this.tickLiveCatchup(), 80)
-    this.liveCatchup = { roles: [...roles], completedRoles: [], generations, preserveAlignment, startedAt, timer }
-    this.notify()
+    if (changed || wasRateActive) {
+      this.autoSwitch.clearTimers()
+      if (notify) this.notify()
+    }
   }
 
-  private tickLiveCatchup(): void {
-    const active = this.liveCatchup
-    if (!active || this.disposed) { this.cancelLiveCatchup(); return }
-    const now = this.now()
-    if (now - active.startedAt > 25_000) {
-      this.finishLiveCatchup(false)
-      return
+  private markLiveDriftManualHoldback(roles: readonly SourceRole[]): void {
+    if (roles.length === 0) return
+    const changed = this.liveDrift.markManualHoldback(roles)
+    if (this.liveDrift.currentMode === 'idle') {
+      this.rateArbiter.clearLiveDrift()
+    } else {
+      for (const role of roles) this.rateArbiter.clearLiveDrift(role)
     }
-    if (active.preserveAlignment) {
-      const invalid = active.roles.some(role => {
-        const video = this.engine.element(role)
-        return this.sourceGeneration[role] !== active.generations[role]
-          || video.paused || video.seeking || video.ended
-      })
-      if (invalid) {
-        this.finishLiveCatchup(false)
-        return
-      }
-      let starved = false
-      const gaps = active.roles.map(role => {
-        const video = this.engine.element(role)
-        // Omit `currentTime` so the static anchor stays pinned to `bufferedEnd - margin`
-        // and seal-phase extrapolation never compounds on top of playhead progress.
-        const options = this.liveTargetOptions(role, null, true)
-        const bufferedEnd = options.bufferedEnd ?? null
-        const floor = liveCatchupFloorSeconds(options)
-        if (bufferedEnd === null || bufferedEnd - video.currentTime <= floor) {
-          starved = true
-          return 0
+    if (changed) this.autoSwitch.clearTimers()
+  }
+
+  private maybeRecalibrateAfterAlignedLiveJump(linked: GroupShiftResult): void {
+    if (
+      !linked.ok
+      || Math.abs(linked.interStreamDrift) <= 0.15
+      || this.disposed
+      || this.suspended
+      || this.pipPresentationReduced
+      || !this.isPairAligned()
+      || !this.autoSync.autoApplyAuthorized
+      || this.autoSync.isRunning
+    ) return
+    void this.executeSync(false)
+  }
+
+  private evaluateLiveDrift(
+    at: number,
+    timerLateMs: number,
+    samples: Record<SourceRole, ReturnType<MediaEngine['playbackSample']>>,
+    media: EngineState,
+    observationEnabled: boolean,
+  ): void {
+    const peerGroupActive = Math.abs(this.rateArbiter.snapshot().peerGroupRate - 1) >= 1e-4
+    const globalPerfSuspended = timerLateMs >= 1000
+    const globallySuspended = !observationEnabled
+      || this.disposed
+      || this.suspended
+      || !this.playingValue
+      || this.pipPresentationReduced
+      || this.peerSyncActive
+      || this.peerWaitHold !== null
+      || peerGroupActive
+      || this.castActive
+      || this.autoSync.isRunning
+      || this.autoSync.isActive
+      || this.autoSync.isRateNudging
+      || this.manualNudge !== null
+      || this.offsetDrain !== null
+      || this.pendingOffset !== null
+      || this.automaticSeek !== null
+      || this.activeOffsetSeek !== null
+      || this.activePlaybackSeek !== null
+      || this.playbackPending > 0
+      || this.syncingLiveForAlign
+      || this.changingSources.size > 0
+      || this.revivingBuffer.size > 0
+      || SOURCE_ROLES.some(role => this.qualityBusy[role])
+      || this.playbackRecovery !== null
+      || this.reconnectPending
+      || this.progress.episode !== null
+      || SOURCE_ROLES.some(role => this.progress.stalled[role])
+      || globalPerfSuspended
+
+    const roleInput = (role: SourceRole): LiveDriftRoleInput => {
+      const state = media[role]
+      const snap = this.engine.snapshot(role)
+      const video = this.engine.element(role)
+      const isLive = Boolean(state.status === 'ready' && state.isLive && snap?.ready && snap.timebase.kind === 'live')
+      const smoothness = this.diagnostics.smoothness(role)
+      const stallSummary = this.diagnostics.summary(role)
+      const recentLocalStall = Boolean(
+        stallSummary
+        && (stallSummary.category === 'playback' || stallSummary.category === 'thread')
+        && (
+          stallSummary.ongoing
+          || (stallSummary.endedAt != null && at - stallSummary.endedAt >= 0 && at - stallSummary.endedAt < LIVE_DRIFT_PERF_BACKOFF_MS)
+        ),
+      )
+      const perfConstrained = smoothness?.kind === 'frame-drops'
+        || smoothness?.kind === 'thread-busy'
+        || smoothness?.kind === 'media-stalled'
+        || recentLocalStall
+      const eligible = isLive
+        && !this.isRoleInCommercialBreak(role)
+        && !video.paused
+        && !video.seeking
+        && !video.ended
+        && video.readyState >= 3
+        && !samples[role].busy
+        && this.diagnosticProgress[role].episode === null
+        && !this.diagnosticProgress[role].stalled[role]
+      if (!isLive || !snap?.ready || snap.timebase.kind !== 'live') {
+        return {
+          eligible: false,
+          isLive: false,
+          perfConstrained,
+          lagSeconds: null,
+          bufferAheadSeconds: null,
+          starveFloorSeconds: 1.5,
         }
-        const snap = this.engine.snapshot(role)
-        const effectiveTarget = snap?.ready && snap.timebase.kind === 'live'
-          ? liveSyncTarget(snap.timebase, options)
-          : null
-        if (effectiveTarget === null) return 0
-        return Math.max(0, effectiveTarget - video.currentTime)
-      })
-      const remaining = Math.min(...gaps)
-      if (remaining <= 0.05 || starved) this.finishLiveCatchup(false)
-      return
+      }
+      const options = this.liveTargetOptions(role, null, true)
+      const target = liveSyncTarget(snap.timebase, options)
+      const lagSeconds = target !== null && Number.isFinite(video.currentTime)
+        ? Math.max(0, target - video.currentTime)
+        : null
+      const bufferedEnd = options.bufferedEnd ?? null
+      const bufferAheadSeconds = bufferedEnd !== null && Number.isFinite(video.currentTime)
+        ? Math.max(0, bufferedEnd - video.currentTime)
+        : null
+      return {
+        eligible,
+        isLive: true,
+        perfConstrained,
+        lagSeconds,
+        bufferAheadSeconds,
+        starveFloorSeconds: liveCatchupFloorSeconds(options),
+      }
     }
 
-    // Independent per-role catch-up: release each role's live-catchup slot as soon as it reaches
-    // its own safe live target, and clear applied rewind atomically when catch-up finishes so
-    // symmetric rewind cannot flip isPairAligned mid-flight.
-    const remainingRoles: SourceRole[] = []
-    let changed = false
-    for (const role of active.roles) {
-      const video = this.engine.element(role)
-      const sameGeneration = this.sourceGeneration[role] === active.generations[role]
-      const options = this.liveTargetOptions(role, null, true)
-      const bufferedEnd = options.bufferedEnd ?? null
-      const floor = liveCatchupFloorSeconds(options)
-      const snap = this.engine.snapshot(role)
-      const target = snap?.ready && snap.timebase.kind === 'live'
-        ? liveSyncTarget(snap.timebase, options)
-        : null
-      const invalid = !sameGeneration || target === null || video.paused || video.seeking || video.ended
-      const gap = target === null ? Infinity : Math.max(0, target - video.currentTime)
-      const edgeTarget = snap?.ready && snap.timebase.kind === 'live'
-        ? Math.max(snap.timebase.seekableStart, snap.timebase.seekableEnd - liveSyncMarginSeconds(options))
-        : null
-      const edgeGap = edgeTarget === null ? Infinity : Math.max(0, edgeTarget - video.currentTime)
-      const starved = bufferedEnd === null || bufferedEnd - video.currentTime <= floor
-      if (invalid || gap <= 0.05 || starved) {
-        if (sameGeneration) {
-          this.rateArbiter.clearLiveCatchup(role)
-          // Only record completion when the stream actually reached near the live edge, not on missing target or mid-gap starvation.
-          if (!invalid && edgeGap <= LIVE_EDGE_TOLERANCE_SECONDS && (!starved || gap <= 0.05) && !active.completedRoles.includes(role)) {
-            active.completedRoles.push(role)
+    const roles = {
+      official: roleInput('official'),
+      commentary: roleInput('commentary'),
+    }
+    const pairAligned = this.isPairAligned()
+    const bothLive = roles.official.isLive && roles.commentary.isLive
+    const decision = this.liveDrift.step({
+      nowMs: this.monotonicNow(),
+      enabled: this.settingsValue.liveAutoDriftCatchup,
+      globallySuspended,
+      globalPerfSuspended,
+      pairAligned,
+      bothLive,
+      roles,
+    })
+
+    for (const role of SOURCE_ROLES) {
+      this.rateArbiter.setRoleLiveDrift(role, decision.rates[role])
+    }
+
+    let rewindCleared = false
+    if (!pairAligned && decision.completedRoles.length > 0) {
+      const bothReady = media.official.status === 'ready' && media.commentary.status === 'ready'
+      if (!bothReady) {
+        for (const role of decision.completedRoles) {
+          if (this.applied[role] !== 0) {
+            this.applied = { ...this.applied, [role]: 0 }
+            rewindCleared = true
           }
         }
-        changed = true
+      } else if (
+        bothLive
+        && !this.liveDrift.isActive
+        && roles.official.lagSeconds !== null && roles.official.lagSeconds <= LIVE_EDGE_TOLERANCE_SECONDS
+        && roles.commentary.lagSeconds !== null && roles.commentary.lagSeconds <= LIVE_EDGE_TOLERANCE_SECONDS
+      ) {
+        if (this.applied.official !== 0 || this.applied.commentary !== 0) {
+          this.applied = { official: 0, commentary: 0 }
+          rewindCleared = true
+        }
       } else {
-        remainingRoles.push(role)
+        const candidate: AppliedRewind = { ...this.applied }
+        for (const role of decision.completedRoles) candidate[role] = 0
+        if (Math.abs(offsetFromRewind(candidate)) < 0.05) {
+          if (candidate.official !== this.applied.official || candidate.commentary !== this.applied.commentary) {
+            this.applied = candidate
+            rewindCleared = true
+          }
+        }
+      }
+      if (rewindCleared) {
+        this.requestedOffset = offsetFromRewind(this.applied)
       }
     }
-    if (remainingRoles.length === 0) {
-      active.roles = []
-      this.finishLiveCatchup(true)
-    } else if (changed) {
-      active.roles = remainingRoles
+
+    if (decision.changed || rewindCleared) {
+      if (decision.changed) this.autoSwitch.clearTimers()
       this.notify()
     }
-  }
-
-  private clearCompletedCatchupRewind(active: NonNullable<typeof this.liveCatchup>): void {
-    if (active.preserveAlignment || active.completedRoles.length === 0) return
-    let changed = false
-    for (const role of active.completedRoles) {
-      if (this.sourceGeneration[role] === active.generations[role] && this.applied[role] !== 0) {
-        this.applied = { ...this.applied, [role]: 0 }
-        changed = true
-      }
-    }
-    if (changed || this.requestedOffset !== offsetFromRewind(this.applied)) {
-      this.requestedOffset = offsetFromRewind(this.applied)
-    }
-  }
-
-  private finishLiveCatchup(clearUnalignedRewind = true): void {
-    const active = this.liveCatchup
-    if (!active) return
-    clearInterval(active.timer)
-    this.liveCatchup = null
-    this.rateArbiter.clearLiveCatchup()
-    if (clearUnalignedRewind || active.completedRoles.length > 0) {
-      this.clearCompletedCatchupRewind(active)
-    }
-    const commentary = this.engine.snapshot('commentary')
-    if (commentary) this.timeline.handleSeek(commentary.currentTime)
-    this.resetPlaybackObservation()
-    this.resetAutoSwitchObservation(this.monotonicNow())
-    this.notify()
-  }
-
-  cancelLiveCatchup(notify = true): void {
-    const active = this.liveCatchup
-    if (!active) return
-    clearInterval(active.timer)
-    this.liveCatchup = null
-    this.rateArbiter.clearLiveCatchup()
-    this.clearCompletedCatchupRewind(active)
-    this.resetPlaybackObservation()
-    this.resetAutoSwitchObservation(this.monotonicNow())
-    if (notify) this.notify()
   }
 
   /** Manual playback navigation also invalidates automatic sync and updates its bookkeeping. */
   seekPlayback(role: SourceRole, deltaSeconds: number, options: { internal?: boolean } = {}): Promise<boolean> {
     if (!Number.isFinite(deltaSeconds) || Math.abs(deltaSeconds) > 86_400) return Promise.resolve(false)
-    if (!options.internal) this.emitManualIntervention('seek')
+    if (!options.internal) {
+      this.emitManualIntervention('seek')
+      if (deltaSeconds < -0.05 && this.roleLiveTarget(role) !== null) {
+        this.markLiveDriftManualHoldback([role])
+      }
+    }
     return this.navigatePlayback(role, deltaSeconds, options)
   }
   /** Linked keyboard seek (← / →) or internal cast-follow seek: moves both streams together so an aligned pair stays aligned. */
@@ -3277,7 +3378,13 @@ export class Session {
     if (!Number.isFinite(deltaSeconds) || Math.abs(deltaSeconds) > 86_400 || Math.abs(deltaSeconds) < 0.001) {
       return Promise.resolve(false)
     }
-    if (!options.internal) this.emitManualIntervention('seek')
+    if (!options.internal) {
+      this.emitManualIntervention('seek')
+      if (deltaSeconds < -0.05) {
+        const liveRoles = SOURCE_ROLES.filter(role => this.roleLiveTarget(role) !== null)
+        if (liveRoles.length > 0) this.markLiveDriftManualHoldback(liveRoles)
+      }
+    }
     const media = this.engine.getState()
     const officialLoaded = media.official.status !== 'empty' && Boolean(this.engine.snapshot('official')?.ready)
     const commentaryLoaded = media.commentary.status !== 'empty' && Boolean(this.engine.snapshot('commentary')?.ready)
@@ -3291,13 +3398,17 @@ export class Session {
   seekPlaybackTo(role: SourceRole, target: number): Promise<boolean> {
     if (!Number.isFinite(target)) return Promise.resolve(false)
     this.emitManualIntervention('seek')
+    const before = this.engine.snapshot(role)
+    if (before?.ready && before.timebase.kind === 'live' && target < before.currentTime - 0.5) {
+      this.markLiveDriftManualHoldback([role])
+    }
     return this.navigatePlayback(role, { to: target })
   }
   /**
-   * DouyuEx-style "同步时间":
-   * - Single / unaligned (or independent): catches every ready live stream up to its own buffered
-   *   tail (1.25x within 4s, seek above 4s).
-   * - Paired & aligned: advances both streams together by their shared headroom, preserving alignment.
+   * Immediate live catch-up ("追新"):
+   * - Single / unaligned (or independent): jumps every lagging live stream immediately to its safe live target.
+   * - Paired & aligned: jumps both live streams forward together by their shared headroom, preserving
+   *   alignment and triggering silent micro-recalibration if keyframe landing introduces > 0.15 s drift.
    */
   syncPlaybackToLive(
     _role: SourceRole = this.mainRoleValue,
@@ -3312,11 +3423,7 @@ export class Session {
   ): Promise<{ synced: boolean; unclean: boolean }> {
     this.emitManualIntervention('live-sync')
     if (this.disposed || this.playbackPending >= 32) return Promise.resolve({ synced: false, unclean: false })
-    const activeCatchup = this.liveCatchup
-    const immediate = options.immediate || activeCatchup !== null
-    // Clicking while an independent catch-up is already running must finish independently, never flip to aligned mode.
-    const wasIndependentCatchup = activeCatchup !== null && !activeCatchup.preserveAlignment
-    const requestedIndependent = Boolean(options.independent) || wasIndependentCatchup
+    const requestedIndependent = Boolean(options.independent)
 
     // When playback navigation, an offset drain, or an automatic seek is already in flight,
     // serialize this takeover inside a single `playbackDrain` slot so predecessors settle and
@@ -3324,7 +3431,7 @@ export class Session {
     if (this.playbackPending > 0 || this.offsetDrain !== null || this.automaticSeek !== null) {
       const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
       const intent = this.playbackIntentRevision
-      this.cancelLiveCatchup(false)
+      this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
       this.cancelManualNudge(false)
       if (!options.preserveRecovery) this.playbackRecovery = null
       this.resetPlaybackObservation()
@@ -3338,6 +3445,7 @@ export class Session {
       const offsetRevision = this.manualOffsetRevision
       this.notify()
       ++this.playbackPending
+      let alignedJumpResult: GroupShiftResult | null = null
       const stale = (): boolean =>
         this.disposed
         || this.suspended
@@ -3361,7 +3469,7 @@ export class Session {
         }
         if (stale()) return { synced: false, unclean: false }
         const predecessorsClean = this.playbackDrainClean
-        this.cancelLiveCatchup(false)
+        this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
         this.cancelManualNudge(false)
 
         const independent = requestedIndependent || !predecessorsClean
@@ -3372,6 +3480,7 @@ export class Session {
             this.notify()
             return { synced: false, unclean: false }
           }
+          this.liveDrift.clearManualHoldback(['official', 'commentary'])
           const gapO = Math.max(0, targetO - this.engine.element('official').currentTime)
           const gapC = Math.max(0, targetC - this.engine.element('commentary').currentTime)
           const sharedGap = Math.min(gapO, gapC)
@@ -3379,15 +3488,12 @@ export class Session {
             this.notify()
             return { synced: false, unclean: false }
           }
-          if (!immediate && this.canSmoothCatchup(['official', 'commentary'], sharedGap)) {
-            this.startLiveCatchup(['official', 'commentary'], true, { preserveToken: true })
-            return { synced: true, unclean: false }
-          }
           const linked = await this.runLinkedPlaybackInner(sharedGap, {
             silentAtEdge: true,
             generations,
             offsetRevision,
           })
+          alignedJumpResult = linked
           return { synced: linked.ok, unclean: false }
         }
 
@@ -3397,6 +3503,7 @@ export class Session {
           this.notify()
           return { synced: false, unclean: !predecessorsClean }
         }
+        this.liveDrift.clearManualHoldback(candidateRoles)
         const entries = candidateRoles.map(candidate => {
           const target = this.roleLiveTarget(candidate)!
           return { role: candidate, gap: Math.max(0, target - this.engine.element(candidate).currentTime) }
@@ -3419,10 +3526,6 @@ export class Session {
           return { synced: false, unclean: false }
         }
         const laggingRoles = lagging.map(entry => entry.role)
-        if (!immediate && lagging.every(entry => this.canSmoothCatchupRole(entry.role, entry.gap))) {
-          this.startLiveCatchup(laggingRoles, false, { preserveToken: true })
-          return { synced: true, unclean: !predecessorsClean }
-        }
         const live = await this.runLiveRolesInner(independent ? candidateRoles : laggingRoles, {
           clearUnmovedApplied: independent && predecessorsClean,
           requireAllUnchanged: Boolean(options.independent),
@@ -3436,12 +3539,18 @@ export class Session {
         if (unclean) this.playbackDrainClean = false
         else if (predecessorCoveredByCleanSeek) this.playbackDrainClean = true
         return { synced: live.synced, unclean }
-      }).finally(() => { if (--this.playbackPending === 0) this.playbackDrainClean = true })
+      }).finally(() => {
+        if (--this.playbackPending === 0) this.playbackDrainClean = true
+      })
       this.playbackDrain = operation.catch(() => {})
-      return operation
+      return operation.then(result => {
+        if (alignedJumpResult) this.maybeRecalibrateAfterAlignedLiveJump(alignedJumpResult)
+        return result
+      })
     }
 
     const hadManualNudge = this.manualNudge !== null
+    const hadLiveDrift = this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     this.cancelManualNudge(false)
     const independent = requestedIndependent
     if (!independent && this.isPairAligned()) {
@@ -3449,30 +3558,28 @@ export class Session {
       const targetC = this.roleLiveTarget('commentary')
       if (targetO === null || targetC === null) {
         // Mixed VOD + live pair is aligned: jumping only the live side would break the active offset.
-        this.cancelLiveCatchup()
-        if (hadManualNudge) this.notify()
+        if (hadLiveDrift || hadManualNudge) this.notify()
         return Promise.resolve({ synced: false, unclean: false })
       }
+      this.liveDrift.clearManualHoldback(['official', 'commentary'])
       const gapO = Math.max(0, targetO - this.engine.element('official').currentTime)
       const gapC = Math.max(0, targetC - this.engine.element('commentary').currentTime)
       const sharedGap = Math.min(gapO, gapC)
       if (sharedGap <= 0.15) {
-        this.cancelLiveCatchup()
-        if (hadManualNudge) this.notify()
+        if (hadLiveDrift || hadManualNudge) this.notify()
         return Promise.resolve({ synced: false, unclean: false })
       }
-      if (!immediate && this.canSmoothCatchup(['official', 'commentary'], sharedGap)) {
-        this.startLiveCatchup(['official', 'commentary'], true)
-        return Promise.resolve({ synced: true, unclean: false })
-      }
-      this.cancelLiveCatchup(false)
-      return this.navigateLinkedPlayback(sharedGap, { silentAtEdge: true }).then(synced => ({ synced, unclean: false }))
+      return this.navigateLinkedPlaybackDetailed(sharedGap, { silentAtEdge: true }).then(linked => {
+        this.maybeRecalibrateAfterAlignedLiveJump(linked)
+        return { synced: linked.ok, unclean: false }
+      })
     }
     const candidateRoles = SOURCE_ROLES.filter(candidate => this.roleLiveTarget(candidate) !== null)
     if (candidateRoles.length === 0) {
-      if (hadManualNudge) this.notify()
+      if (hadLiveDrift || hadManualNudge) this.notify()
       return Promise.resolve({ synced: false, unclean: false })
     }
+    this.liveDrift.clearManualHoldback(candidateRoles)
 
     const entries = candidateRoles.map(candidate => {
       const target = this.roleLiveTarget(candidate)!
@@ -3480,14 +3587,13 @@ export class Session {
     })
     const lagging = entries.filter(entry => entry.gap > 0.15)
     if (lagging.length === 0) {
-      this.cancelLiveCatchup(false)
       if (candidateRoles.some(candidate => this.timelineStampFor(candidate).seeking)) {
         if (independent) {
           this.invalidateOffsetRequests()
           this.autoSync.cancel(true)
           ++this.autoRequestRevision
         }
-        if (independent || activeCatchup !== null || hadManualNudge) this.notify()
+        if (independent || hadLiveDrift || hadManualNudge) this.notify()
         return Promise.resolve({ synced: false, unclean: true })
       }
       if (independent) {
@@ -3501,18 +3607,13 @@ export class Session {
         }
         this.requestedOffset = offsetFromRewind(this.applied)
         this.notify()
-      } else if (activeCatchup !== null || hadManualNudge) {
+      } else if (hadLiveDrift || hadManualNudge) {
         this.notify()
       }
       return Promise.resolve({ synced: false, unclean: false })
     }
 
     const laggingRoles = lagging.map(entry => entry.role)
-    if (!immediate && lagging.every(entry => this.canSmoothCatchupRole(entry.role, entry.gap))) {
-      this.startLiveCatchup(laggingRoles, false)
-      return Promise.resolve({ synced: true, unclean: false })
-    }
-    this.cancelLiveCatchup(false)
     return this.navigateLiveRolesDetailed(independent ? candidateRoles : laggingRoles, {
       clearUnmovedApplied: independent,
       requireAllUnchanged: Boolean(options.independent),
@@ -3538,7 +3639,7 @@ export class Session {
     this.pipPresentationReduced = reduced
     this.resetPlaybackObservation()
     if (reduced) {
-      this.cancelLiveCatchup(false)
+      this.suspendLiveDrift(0, false)
       this.cancelManualNudge(false)
       this.stopScheduler()
       this.autoSync.cancel(false)
@@ -3732,7 +3833,7 @@ export class Session {
     const clamped = Math.max(0.25, Math.min(45, seconds))
     this.cancelPeerSyncWait(false)
     if (this.disposed) return false
-    this.cancelLiveCatchup(false)
+    this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     this.cancelManualNudge(false)
     this.autoSync.cancel(false)
     this.resetAutoSwitchObservation(this.monotonicNow())
@@ -3855,7 +3956,7 @@ export class Session {
     })
     if (this.disposed || this.playbackPending >= 32) return Promise.resolve(empty('not-ready'))
     const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
-    this.cancelLiveCatchup(false)
+    this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     this.cancelManualNudge(false)
     this.playbackRecovery = null
     this.resetPlaybackObservation()
@@ -4060,7 +4161,7 @@ export class Session {
   ): Promise<boolean> {
     if (!SOURCE_ROLES.includes(role) || this.disposed || this.playbackPending >= 32) return Promise.resolve(false)
     const generation = this.sourceGeneration[role]
-    this.cancelLiveCatchup(false)
+    this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     this.cancelManualNudge(false)
     this.playbackRecovery = null
     this.resetPlaybackObservation()
@@ -4160,7 +4261,7 @@ export class Session {
     }
     const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
     const intent = this.playbackIntentRevision
-    this.cancelLiveCatchup(false)
+    this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     this.cancelManualNudge(false)
     if (!options.preserveRecovery) this.playbackRecovery = null
     this.resetPlaybackObservation()
@@ -4514,7 +4615,7 @@ export class Session {
     nextOffset = clampOffset(nextOffset)
     const isReset = Boolean(options.reset)
     ++this.manualOffsetRevision
-    this.cancelLiveCatchup(false)
+    this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     this.cancelManualNudge(false)
     this.interruptedPlaybackSeek ??= this.activePlaybackSeek
     if (!options.fromAuto) {
@@ -5098,7 +5199,7 @@ export class Session {
   }
 
   private canUseManualNudge(minReadyState = 2): boolean {
-    if (this.disposed || this.suspended || this.pipPresentationReduced || this.liveCatchup || this.autoSync.isActive) {
+    if (this.disposed || this.suspended || this.pipPresentationReduced || this.autoSync.isActive) {
       return false
     }
     const media = this.engine.getState()
@@ -5436,7 +5537,6 @@ export class Session {
         && !this.offsetDrain
         && this.playbackPending === 0
         && !this.autoSync.isActive
-        && !this.liveCatchup
       ) {
         this.pendingOffset = {
           target: active.targetOffset,
@@ -5572,6 +5672,7 @@ export class Session {
     }
     this.resetPlaybackObservation()
     this.resetAutoSwitchObservation(this.monotonicNow())
+    this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     this.notify()
   }
 
@@ -5629,7 +5730,7 @@ export class Session {
 
   private canObservePlayback(): boolean {
     return !this.disposed && !this.pipPresentationReduced && !this.autoSync.isRunning
-      && !this.automaticSeek && !this.offsetDrain && this.playbackPending === 0 && !this.liveCatchup
+      && !this.automaticSeek && !this.offsetDrain && this.playbackPending === 0
       && !this.manualNudge && !this.syncingLiveForAlign
       && this.changingSources.size === 0 && !SOURCE_ROLES.some(role => this.qualityBusy[role]
         || this.engine.playbackSample(role).busy)
@@ -5743,6 +5844,7 @@ export class Session {
     if (this.reconcileAutoSwitchMute() || roleChangedOnTick) {
       this.notify()
     }
+    this.evaluateLiveDrift(at, timerLateMs, samples, media, enabled)
     if (this.settingsValue.autoSwitchCommentary) {
       if (!this.canCheckAutoSwitchScene()) {
         this.autoSwitch.clearTimers()
@@ -5767,7 +5869,7 @@ export class Session {
 
   /** Measure only. Allowed even when auto-apply has been revoked. */
   async measureOnce(): Promise<AutoSyncRunResult> {
-    this.cancelLiveCatchup(false)
+    this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     this.cancelManualNudge(false)
     this.bumpAutoSwitchObservationEpoch()
     const result = await this.autoSync.dryRun(this.applied)
@@ -6078,7 +6180,7 @@ export class Session {
   ): Promise<AutoSyncRunResult> {
     if (!authorize && (!this.autoSync.autoApplyAuthorized || this.autoSync.isRunning
       || SOURCE_ROLES.some(role => this.isRoleInCommercialBreak(role)))) return this.cancelledSyncResult()
-    this.cancelLiveCatchup(false)
+    this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     this.cancelManualNudge(false)
     this.bumpAutoSwitchObservationEpoch()
     const revision = ++this.autoRequestRevision
@@ -6848,7 +6950,6 @@ export class Session {
     return this.settingsValue.autoSyncEnabled
       && this.autoSync.autoApplyAuthorized
       && !this.autoSync.isRunning
-      && !this.liveCatchup
       && !this.manualNudge
       && !this.syncingLiveForAlign
       && !this.offsetDrain
@@ -8263,7 +8364,9 @@ export class Session {
    */
   suspend(): void {
     this.suspended = true
-    this.cancelLiveCatchup(false)
+    this.pausedAtMs.official = null
+    this.pausedAtMs.commentary = null
+    this.suspendLiveDrift(0, false)
     this.cancelManualNudge(false)
     this.stopPlaybackObservation()
     this.resetAutoSwitchObservation(this.monotonicNow(), 0)
@@ -8286,7 +8389,10 @@ export class Session {
   dispose(): void {
     if (this.disposed) return
     this.cancelPeerSyncWait(false)
-    this.cancelLiveCatchup(false)
+    this.pausedAtMs.official = null
+    this.pausedAtMs.commentary = null
+    this.castActive = false
+    this.liveDrift.resetAll()
     this.cancelManualNudge(false)
     this.localNudgeOwner = null
     this.rateArbiter.resetAll()

@@ -807,15 +807,18 @@ describe('PeerSyncController two-peer workflow', () => {
     primeMediaElement(engineB.element('official'), { duration: 600, currentTime: 203.0, seekableStart: 0, seekableEnd: 600 })
     await ctrlB.publishAnchorNow()
 
-    sessionB.rateArbiter.setRoleLiveCatchup('official', 1.25)
+    // Peer auto-follow has higher priority than background liveDrift, preempts it, and suspends it cleanly.
+    sessionB.rateArbiter.setRoleLiveDrift('official', 1.04)
+    expect(engineB.element('official').playbackRate).toBe(1.04)
     ctrlB.setAutoFollowEnabled(true)
-    expect(ctrlB.snapshot.activeFollowRate).toBe(1)
-    expect(engineB.element('official').playbackRate).toBe(1.25)
-
-    sessionB.rateArbiter.clearLiveCatchup('official')
-    ctrlB.evaluateAutoFollow()
     expect(ctrlB.snapshot.activeFollowRate).toBeCloseTo(0.97, 3)
     expect(engineB.element('official').playbackRate).toBeCloseTo(0.97, 3)
+    expect(sessionB.rateArbiter.isLiveDriftActive()).toBe(false)
+
+    // Stopping auto-follow releases peerGroupRate cleanly back to 1.0x without re-enabling stale liveDrift.
+    ctrlB.setAutoFollowEnabled(false)
+    expect(ctrlB.snapshot.activeFollowRate).toBe(1)
+    expect(engineB.element('official').playbackRate).toBe(1)
   })
 
   it('auto-reconnects with reconnectToken after unexpected drop and advances lagged peer safely without cannot-advance', async () => {

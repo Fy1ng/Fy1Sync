@@ -389,7 +389,7 @@ describe('timeline keyboard commits', () => {
     }
   })
 
-  it('does not falsely report lag when official is held back for alignment while commentary is at live edge', () => {
+  it('maps live timeline 100% to the safe live target and preserves whitespace when main is rewound for alignment', () => {
     snapshot = {
       ...snapshot,
       offsetSeconds: 12,
@@ -413,14 +413,43 @@ describe('timeline keyboard commits', () => {
         },
       },
     }
-    render(<Timeline />)
-    expect(screen.getByRole('button', { name: '直播' })).toBeInTheDocument()
+    const { container, rerender } = render(<Timeline />)
+    expect(screen.getByRole('button', { name: '追新' })).toBeInTheDocument()
     expect(screen.queryByText(/落后/)).toBeNull()
-  })
+    // Safe live target for official is 197 (200 - 3): slider max aligns to 197, so rewound playhead (185) keeps real whitespace.
+    const slider = screen.getByRole('slider', { name: '播放进度' })
+    expect(Number(slider.getAttribute('max'))).toBeCloseTo(197, 2)
+    const played = container.querySelector('.timeline-played') as HTMLElement
+    expect(parseFloat(played.style.width)).toBeCloseTo(((185 - 20) / (197 - 20)) * 100, 1)
 
-  it('does not falsely report lag when a 4 s GOP local buffer sits at its safe live margin', () => {
+    // When official itself sits at its safe live target (197), played bar fills to 100%.
     snapshot = {
       ...snapshot,
+      media: {
+        ...snapshot.media,
+        official: { ...snapshot.media.official, currentTime: 197 },
+      },
+    }
+    rerender(<Timeline />)
+    expect(parseFloat((container.querySelector('.timeline-played') as HTMLElement).style.width)).toBeCloseTo(100, 2)
+
+    // When official sits ahead of its safe live target (199 > 197), right end expands to 199 and never shrinks backwards.
+    snapshot = {
+      ...snapshot,
+      media: {
+        ...snapshot.media,
+        official: { ...snapshot.media.official, currentTime: 199 },
+      },
+    }
+    rerender(<Timeline />)
+    expect(Number(screen.getByRole('slider', { name: '播放进度' }).getAttribute('max'))).toBeCloseTo(199, 2)
+    expect(parseFloat((container.querySelector('.timeline-played') as HTMLElement).style.width)).toBeCloseTo(100, 2)
+  })
+
+  it('uses 4 s enter / 1.5 s exit hysteresis with liveTailSeal phase smoothing to avoid GOP lag flicker', () => {
+    snapshot = {
+      ...snapshot,
+      liveTailSeal: { official: { tail: 200, elapsedSeconds: 3 }, commentary: null },
       media: {
         ...snapshot.media,
         official: {
@@ -436,18 +465,53 @@ describe('timeline keyboard commits', () => {
             viaProxy: false,
           },
           segmentDuration: 4,
-          currentTime: 193.5,
+          // Static target = 193.5, with 3 s seal phase -> 196.5; playhead at 193.0 lags 3.5 s (< 4 s enter).
+          currentTime: 193.0,
           bufferedEnd: 200,
           timebase: { kind: 'live', seekableStart: 20, seekableEnd: 200 },
         },
       },
     }
-    render(<Timeline />)
-    expect(screen.getByRole('button', { name: '直播' })).toBeInTheDocument()
+    const { rerender } = render(<Timeline />)
+    expect(screen.getByRole('button', { name: '追新' })).toBeInTheDocument()
+    expect(screen.queryByText(/落后/)).toBeNull()
+
+    // Crosses 4 s threshold (196.5 - 192.2 = 4.3 s) -> enters lagging badge.
+    snapshot = {
+      ...snapshot,
+      media: {
+        ...snapshot.media,
+        official: { ...snapshot.media.official, currentTime: 192.2 },
+      },
+    }
+    rerender(<Timeline />)
+    expect(screen.getByRole('button', { name: /追新/ })).toHaveTextContent('落后 4 秒 · 追新')
+
+    // Hysteresis keeps lagging badge active while lag is 2.5 s (between 1.5 s and 4 s).
+    snapshot = {
+      ...snapshot,
+      media: {
+        ...snapshot.media,
+        official: { ...snapshot.media.official, currentTime: 194.0 },
+      },
+    }
+    rerender(<Timeline />)
+    expect(screen.getByRole('button', { name: /追新/ })).toHaveTextContent('落后 3 秒 · 追新')
+
+    // Dropping within 1.5 s (196.5 - 195.2 = 1.3 s) returns to normal 追新.
+    snapshot = {
+      ...snapshot,
+      media: {
+        ...snapshot.media,
+        official: { ...snapshot.media.official, currentTime: 195.2 },
+      },
+    }
+    rerender(<Timeline />)
+    expect(screen.getByRole('button', { name: '追新' })).toBeInTheDocument()
     expect(screen.queryByText(/落后/)).toBeNull()
   })
 
-  it('offers 同步时间 when genuinely behind buffered tail and shows 同步中 1.25× while catching up', () => {
+  it('offers 追新 when behind >= 4 s and triggers immediate live jump on click', () => {
     const syncLive = vi.spyOn(session, 'syncPlaybackToLive').mockResolvedValue(true)
     snapshot = {
       ...snapshot,
@@ -463,15 +527,11 @@ describe('timeline keyboard commits', () => {
         },
       },
     }
-    const { rerender } = render(<Timeline />)
-    const syncBtn = screen.getByRole('button', { name: /同步时间/ })
-    expect(syncBtn).toHaveTextContent('落后 7 秒 · 同步时间')
+    render(<Timeline />)
+    const syncBtn = screen.getByRole('button', { name: /追新/ })
+    expect(syncBtn).toHaveTextContent('落后 7 秒 · 追新')
     fireEvent.click(syncBtn)
-    expect(syncLive).toHaveBeenCalledWith('official')
-
-    snapshot = { ...snapshot, liveCatchingUp: true }
-    rerender(<Timeline />)
-    expect(screen.getByRole('button', { name: '同步中 1.25×' })).toBeInTheDocument()
+    expect(syncLive).toHaveBeenCalledWith('official', { immediate: true })
   })
 
   it('reflects commentary lag on the timeline when unaligned even if mainRole (official) is at live edge', () => {
@@ -501,12 +561,13 @@ describe('timeline keyboard commits', () => {
       },
     }
     const { rerender } = render(<Timeline />)
-    const syncBtn = screen.getByRole('button', { name: /同步时间/ })
-    expect(syncBtn).toHaveTextContent('落后 35 秒 · 同步时间')
+    const syncBtn = screen.getByRole('button', { name: /追新/ })
+    expect(syncBtn).toHaveTextContent('落后 35 秒 · 追新')
+    expect(syncBtn).toHaveAttribute('title', '解说落后约 35 秒，点击立即追到最新进度')
     fireEvent.click(syncBtn)
-    expect(syncLive).toHaveBeenCalledWith('official')
+    expect(syncLive).toHaveBeenCalledWith('official', { immediate: true })
 
-    // Once commentary catches up, timeline returns to 直播.
+    // Once commentary catches up, timeline returns to normal 追新.
     snapshot = {
       ...snapshot,
       media: {
@@ -518,7 +579,7 @@ describe('timeline keyboard commits', () => {
       },
     }
     rerender(<Timeline />)
-    expect(screen.getByRole('button', { name: '直播' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '追新' })).toBeInTheDocument()
     expect(screen.queryByText(/落后/)).toBeNull()
   })
 
@@ -550,10 +611,10 @@ describe('timeline keyboard commits', () => {
     }
     render(<Timeline />)
     expect(screen.getByText('10:00')).toBeInTheDocument()
-    const syncBtn = screen.getByRole('button', { name: /同步时间/ })
-    expect(syncBtn).toHaveTextContent('落后 35 秒 · 同步时间')
+    const syncBtn = screen.getByRole('button', { name: /追新/ })
+    expect(syncBtn).toHaveTextContent('落后 35 秒 · 追新')
     fireEvent.click(syncBtn)
-    expect(syncLive).toHaveBeenCalledWith('official')
+    expect(syncLive).toHaveBeenCalledWith('official', { immediate: true })
   })
 
   it('still shows live sync control for a lagging live peer when mainRole has no timebase yet', () => {
@@ -582,10 +643,10 @@ describe('timeline keyboard commits', () => {
     }
     const { container } = render(<Timeline />)
     expect(container.querySelector('.timeline')).not.toHaveClass('is-empty')
-    const syncBtn = screen.getByRole('button', { name: /同步时间/ })
-    expect(syncBtn).toHaveTextContent('落后 35 秒 · 同步时间')
+    const syncBtn = screen.getByRole('button', { name: /追新/ })
+    expect(syncBtn).toHaveTextContent('落后 35 秒 · 追新')
     fireEvent.click(syncBtn)
-    expect(syncLive).toHaveBeenCalledWith('official')
+    expect(syncLive).toHaveBeenCalledWith('official', { immediate: true })
   })
 
   it('does not show a misleading sync button when live mainRole is aligned with a VOD peer', () => {
@@ -614,7 +675,7 @@ describe('timeline keyboard commits', () => {
       },
     }
     render(<Timeline />)
-    expect(screen.queryByRole('button', { name: /同步时间|直播/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /追新|直播/ })).toBeNull()
     expect(screen.getByText('直播')).toBeInTheDocument()
   })
 })

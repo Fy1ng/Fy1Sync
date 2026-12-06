@@ -564,6 +564,9 @@ function AlignPrefs(): React.ReactNode {
         disabled={!settings.autoSwitchCommentary}
         checked={settings.autoSwitchBackToOfficial}
         onChange={(checked) => session.updateSettings({ autoSwitchBackToOfficial: checked })} />
+      <Switch label="直播自动防漂移" detail="直播略微落后时后台静默微调速度追平，不影响双路对齐与手动回看"
+        checked={settings.liveAutoDriftCatchup}
+        onChange={(checked) => session.updateSettings({ liveAutoDriftCatchup: checked })} />
       <div className="field-stack">
         <span className="field-label">单击步长</span>
         <Segmented label="单击步长" value={settings.largeStepSeconds}

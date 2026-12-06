@@ -16,6 +16,8 @@ import {
   liveLagBehindTarget,
   liveSyncMarginSeconds,
   liveSyncTarget,
+  liveTimelineEnd,
+  nextLiveLagIndicatorState,
   planRewind,
   readTimebase,
   seekCeiling,
@@ -200,6 +202,40 @@ describe('live edge helpers', () => {
     // Explicit user seeks stop at the safe live target instead of draining into a stall.
     expect(clampLiveUserSeek(399.5, sealed, { ...opts, currentTime: 380 }))
       .toEqual({ target: 393.5, clamped: true, shortfall: 6 })
+  })
+
+  it('aligns liveTimelineEnd to the safe live target without shrinking behind currentTime or floor', () => {
+    const sealed = { kind: 'live', seekableStart: 100, seekableEnd: 400 } as const
+    const opts = { bufferedEnd: 400, localBuffer: true, segmentDuration: 4 }
+    // Safe live target is 393.5: playhead at 393.5 maps to 100%, rewound playhead at 380 keeps 13.5 s whitespace.
+    expect(liveTimelineEnd(sealed, 393.5, opts)).toBe(393.5)
+    expect(liveTimelineEnd(sealed, 380, opts)).toBe(393.5)
+    // Playhead slightly ahead of safe live target never shrinks the right edge backwards.
+    expect(liveTimelineEnd(sealed, 396, opts)).toBe(396)
+    // Freshly opened buffer with zero-width window still stays >= floor + 0.1.
+    const fresh = { kind: 'live', seekableStart: 100, seekableEnd: 100 } as const
+    expect(liveTimelineEnd(fresh, 100, { bufferedEnd: 100 })).toBeCloseTo(100.1, 6)
+    // VOD ignores live target calculation and keeps duration.
+    expect(liveTimelineEnd(vod, 100)).toBe(600)
+  })
+
+  it('applies 4 s enter / 1.5 s exit hysteresis in nextLiveLagIndicatorState and resets on scope change', () => {
+    let state = { active: false, scopeKey: 's1' }
+    state = nextLiveLagIndicatorState(state, 3.9, 's1')
+    expect(state.active).toBe(false)
+    state = nextLiveLagIndicatorState(state, 4.0, 's1')
+    expect(state.active).toBe(true)
+    // Stays latched above 1.5 s.
+    state = nextLiveLagIndicatorState(state, 2.0, 's1')
+    expect(state.active).toBe(true)
+    // Clears at <= 1.5 s.
+    state = nextLiveLagIndicatorState(state, 1.5, 's1')
+    expect(state.active).toBe(false)
+    // Re-latch and verify scopeKey change clears immediately even at 2.5 s.
+    state = nextLiveLagIndicatorState(state, 5.0, 's1')
+    expect(state.active).toBe(true)
+    state = nextLiveLagIndicatorState(state, 2.5, 's2')
+    expect(state).toEqual({ active: false, scopeKey: 's2' })
   })
 })
 

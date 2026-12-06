@@ -1686,14 +1686,6 @@ button {
   background: rgb(255 255 255 / 16%);
 }
 
-.studio .live-tag.is-catching-up {
-  color: var(--lock);
-}
-
-.studio .live-tag.is-catching-up::before {
-  background: var(--lock);
-}
-
 /* Balance: a crossfader between picture sound and the voice. */
 .studio .volumes {
   display: flex;

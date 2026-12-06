@@ -221,7 +221,7 @@ describe('FrameHashSampler guidance messages', () => {
     frameCallbackCommentary?.(45)
     await vi.advanceTimersByTimeAsync(100)
     const result = await pending
-    expect(result.message).toBe('两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先同步时间')
+    expect(result.message).toBe('两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先追新')
     expect(result.reason).toBe('offset-out-of-range')
     expect(result.measuredResidualSeconds).toBeCloseTo(75, 2)
     expect(result.measuredOffsetSeconds).toBeCloseTo(75, 2)

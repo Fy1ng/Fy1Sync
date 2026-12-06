@@ -7,7 +7,14 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { shortcutTitle } from '../app/shortcuts'
 import { seekableRange } from '../core/syncPlan'
-import { LIVE_EDGE_TOLERANCE_SECONDS, liveLagBehindTarget } from '../media/timebase'
+import {
+  LIVE_EDGE_TOLERANCE_SECONDS,
+  liveLagBehindTarget,
+  liveTimelineEnd,
+  nextLiveLagIndicatorState,
+  type LiveLagIndicatorState,
+  type LiveSyncTargetOptions,
+} from '../media/timebase'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import { Icon } from './kit'
 import { canAnimateElement, EASE_OUT, EASE_SPRING } from './motion'
@@ -95,9 +102,9 @@ function Volume({ role }: { role: SourceRole }): React.ReactNode {
 }
 
 /**
- * The main picture's time line. Dragging reaches right up to the buffered tail without
- * snapping back. "同步时间" catches up smoothly at 1.25x within 4 s or jumps above 4 s,
- * and preserves the relative offset when both streams are already aligned.
+ * The main picture's time line. In live mode 100% aligns with the main picture's safe live
+ * point so normal playback stays full-width while intentional rewind keeps real whitespace.
+ * "追新" always jumps immediately to the latest safe progress, preserving alignment when paired.
  */
 const TIMELINE_SEEK_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End']
 
@@ -126,6 +133,7 @@ export function Timeline(): React.ReactNode {
   const sourceUrl = state.descriptor?.url ?? null
   const [gesture, setGesture] = useState<number | null>(null)
   const [pendingSeek, setPendingSeek] = useState<number | null>(null)
+  const [lagResetSeq, setLagResetSeq] = useState(0)
   const inputRef = useRef<HTMLInputElement | null>(null)
   const sliderValueRef = useRef<number | null>(null)
   const pointerGesture = useRef<PointerGesture | null>(null)
@@ -185,6 +193,7 @@ export function Timeline(): React.ReactNode {
     ) return
     const seq = ++commitSeq.current
     setPendingSeek(target)
+    setLagResetSeq(current => current + 1)
     try {
       void Promise.resolve(session.seekPlaybackTo(active.role, target))
         .catch(() => false)
@@ -244,15 +253,33 @@ export function Timeline(): React.ReactNode {
     }
   }, [finishPointer, cancelPointer])
 
-  const roleBehind = (candidate: SourceRole): number | null => {
+  const liveOptionsFor = (candidate: SourceRole, requireReady: boolean): LiveSyncTargetOptions | null => {
     const media = snapshot.media[candidate]
-    if (media.status !== 'ready' || !media.isLive || !media.timebase || media.timebase.kind !== 'live') return null
-    return liveLagBehindTarget(media.currentTime, media.timebase, {
+    if ((requireReady && media.status !== 'ready') || !media.isLive || !media.timebase || media.timebase.kind !== 'live') {
+      return null
+    }
+    const tail = Math.max(
+      Number.isFinite(media.timebase.seekableEnd) ? media.timebase.seekableEnd : Number.NEGATIVE_INFINITY,
+      Number.isFinite(media.bufferedEnd) ? media.bufferedEnd : Number.NEGATIVE_INFINITY,
+    )
+    const seal = snapshot.liveTailSeal?.[candidate] ?? null
+    const sealElapsedSeconds = seal && Number.isFinite(tail) && Math.abs(tail - seal.tail) <= 0.05
+      ? Math.max(0, seal.elapsedSeconds)
+      : null
+    return {
       bufferedEnd: media.bufferedEnd,
       livePosition: media.livePosition,
       localBuffer: Boolean(media.descriptor?.url.includes('/buffer/')),
       segmentDuration: media.segmentDuration,
-    })
+      ...(sealElapsedSeconds !== null ? { sealElapsedSeconds } : {}),
+    }
+  }
+
+  const roleBehind = (candidate: SourceRole): number | null => {
+    const options = liveOptionsFor(candidate, true)
+    if (!options) return null
+    const media = snapshot.media[candidate]
+    return liveLagBehindTarget(media.currentTime, media.timebase!, options)
   }
 
   const autoLocked = snapshot.autoSync.phase === 'done' && snapshot.autoSync.authorized
@@ -263,6 +290,7 @@ export function Timeline(): React.ReactNode {
 
   const officialBehind = roleBehind('official')
   const commentaryBehind = roleBehind('commentary')
+  const mainBehind = role === 'official' ? officialBehind : commentaryBehind
   const otherRole: SourceRole = role === 'official' ? 'commentary' : 'official'
   const otherBehind = otherRole === 'official' ? officialBehind : commentaryBehind
   const pairedLive = officialBehind !== null && commentaryBehind !== null
@@ -271,33 +299,65 @@ export function Timeline(): React.ReactNode {
     ? (pairedAligned ? Math.min(officialBehind, commentaryBehind) : Math.max(officialBehind, commentaryBehind))
     : mixedAligned
       ? 0
-      : (roleBehind(role) ?? (!pairedAligned && otherBehind !== null ? otherBehind : 0))
-  const showPeerLiveControl = !state.isLive && !pairedAligned && otherBehind !== null
-    && (snapshot.liveCatchingUp || otherBehind >= LIVE_EDGE_TOLERANCE_SECONDS)
+      : (mainBehind ?? (!pairedAligned && otherBehind !== null ? otherBehind : 0))
 
-  const liveControl = snapshot.liveCatchingUp ? (
-    <button type="button" className="live-tag is-catching-up"
-      onClick={() => void session.syncPlaybackToLive(role, { immediate: true })}
-      title="正在加速追赶缓存末端，点击立即跳转">
-      同步中 1.25×
-    </button>
-  ) : mixedAligned ? (
+  const officialRevision = session.sourceRevision('official')
+  const commentaryRevision = session.sourceRevision('commentary')
+  const officialUrl = snapshot.media.official.descriptor?.url ?? ''
+  const commentaryUrl = snapshot.media.commentary.descriptor?.url ?? ''
+  const lagScopeKey = [
+    state.isLive ? 'main-live' : 'main-other',
+    officialRevision,
+    officialUrl,
+    commentaryRevision,
+    commentaryUrl,
+    pairedAligned ? 'aligned' : 'free',
+    pairedLive ? 'paired-live' : mixedAligned ? 'mixed' : 'single',
+    lagResetSeq,
+  ].join('|')
+  const lagIndicatorRef = useRef<LiveLagIndicatorState>({ active: false, scopeKey: lagScopeKey })
+  const lagIndicator = nextLiveLagIndicatorState(lagIndicatorRef.current, behind, lagScopeKey)
+  useLayoutEffect(() => {
+    lagIndicatorRef.current = lagIndicator
+  })
+
+  const behindActive = !mixedAligned && lagIndicator.active
+  const showPeerLiveControl = !state.isLive && !pairedAligned && otherBehind !== null && behindActive
+  const secondaryOnlyBehind = pairedLive && !pairedAligned
+    && mainBehind !== null && otherBehind !== null
+    && mainBehind < LIVE_EDGE_TOLERANCE_SECONDS && otherBehind >= LIVE_EDGE_TOLERANCE_SECONDS
+  const otherLabel = ROLE_LABEL[otherRole]
+
+  const triggerLiveCatchup = (): void => {
+    setLagResetSeq(current => current + 1)
+    void session.syncPlaybackToLive(role, { immediate: true })
+  }
+
+  const liveControl = mixedAligned ? (
     <span className="live-tag" title="已与点播片源保持当前对齐进度">
       直播
     </span>
-  ) : behind < LIVE_EDGE_TOLERANCE_SECONDS ? (
+  ) : !behindActive ? (
     <button type="button" className="live-tag"
-      onClick={() => void session.syncPlaybackToLive(role)}
-      title={pairedAligned ? '两路已在最新同步进度（点击同步时间）'
-        : pairedLive ? '两路已在最新直播进度（点击同步时间）' : '已在最新直播进度（点击同步时间）'}>
-      直播
+      onClick={triggerLiveCatchup}
+      title={pairedAligned
+        ? '保持当前对齐差值，两路立即追到最新进度'
+        : pairedLive
+          ? '将两路直播流立即跳到最新安全进度'
+          : '立即跳到最新安全直播进度'}>
+      追新
     </button>
   ) : (
     <button type="button" className="live-tag is-behind"
-      onClick={() => void session.syncPlaybackToLive(role)}
-      title={pairedAligned ? '保持当前对齐差值，两路一起追到最新进度'
-        : pairedLive ? '将两路各自追到已缓存的最新直播进度（4 秒内平滑加速）' : '追到已缓存的最新直播进度（4 秒内平滑加速）'}>
-      落后 {Math.max(1, Math.round(behind))} 秒 · 同步时间
+      onClick={triggerLiveCatchup}
+      title={pairedAligned
+        ? '保持当前对齐差值，两路立即追到最新进度'
+        : secondaryOnlyBehind
+          ? `${otherLabel}落后约 ${Math.max(1, Math.round(otherBehind))} 秒，点击立即追到最新进度`
+          : pairedLive
+            ? '将两路直播流立即跳到最新安全进度'
+            : '立即跳到最新安全直播进度'}>
+      落后 {Math.max(1, Math.round(behind))} 秒 · 追新
     </button>
   )
 
@@ -313,8 +373,11 @@ export function Timeline(): React.ReactNode {
 
   const range = seekableRange(timebase)
   const start = range.start
-  const end = Math.max(range.end, start + 0.1)
   const position = gesture ?? pendingSeek ?? state.currentTime
+  const mainLiveOptions = liveOptionsFor(role, false)
+  const end = mainLiveOptions
+    ? liveTimelineEnd(timebase, Math.max(state.currentTime, position), mainLiveOptions)
+    : Math.max(range.end, start + 0.1)
 
   const pct = (value: number): string => `${Math.min(100, Math.max(0, ((value - start) / (end - start)) * 100))}%`
 

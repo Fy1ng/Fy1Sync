@@ -226,6 +226,18 @@ describe('mergeSettings', () => {
     })
   })
 
+  it('enables liveAutoDriftCatchup by default, persists explicit toggles, and repairs malformed values', () => {
+    expect(DEFAULT_SETTINGS.liveAutoDriftCatchup).toBe(true)
+    expect(mergeSettings({}).liveAutoDriftCatchup).toBe(true)
+    expect(mergeSettings({ liveAutoDriftCatchup: false }).liveAutoDriftCatchup).toBe(false)
+    for (const bad of [null, 'false', 0, {}, []]) {
+      expect(mergeSettings({ liveAutoDriftCatchup: bad } as unknown).liveAutoDriftCatchup).toBe(true)
+    }
+    const storage = fakeStorage()
+    saveSettings({ ...DEFAULT_SETTINGS, liveAutoDriftCatchup: false }, storage)
+    expect(loadSettings(storage).liveAutoDriftCatchup).toBe(false)
+  })
+
   it('migrates legacy YouTube quality settings into global autoHighestQuality cleanly', () => {
     expect(DEFAULT_SETTINGS.autoHighestQuality).toBe(true)
     expect(DEFAULT_SETTINGS.preferAdaptive).toBe(true)
