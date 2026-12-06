@@ -223,6 +223,199 @@ describe('planOffsetChange', () => {
     expect(plan.seeks[0]?.exactTo).toBeCloseTo(99.9904, 6)
     expect(Math.abs(100.0004 - plan.seeks[0]!.exactTo!)).toBeCloseTo(0.01, 6)
   })
+
+  it('absorbs differential unplanned live lag forward instead of ratcheting peer rewind', () => {
+    // Official already rewound 6 s; commentary stalled 8 s behind its live ceiling (147).
+    // Visual sync measures residual +8 s -> totalOffset +14 s.
+    const plan = planOffsetChange({
+      nextOffset: 14,
+      applied: { official: 6, commentary: 0 },
+      snapshots: {
+        official: live('official', 191, 100, 200),
+        commentary: live('commentary', 139, 80, 150),
+      },
+      liveCeilings: { official: 197, commentary: 147 },
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: 1,
+    })
+    expect(plan.limited).toBe(false)
+    expect(plan.requestedOffset).toBe(6)
+    expect(plan.effectiveOffset).toBe(6)
+    expect(plan.rewindAfter).toEqual({ official: 6, commentary: 0 })
+    expect(plan.seeks).toHaveLength(1)
+    expect(plan.seeks[0]).toMatchObject({
+      role: 'commentary',
+      from: 139,
+      to: 147,
+      absorbedLiveLag: 8,
+      clamped: false,
+    })
+
+    // Without absorbLiveLag (default), manual offset behavior stays identical.
+    const manual = planOffsetChange({
+      nextOffset: 14,
+      applied: { official: 6, commentary: 0 },
+      snapshots: {
+        official: live('official', 191, 100, 200),
+        commentary: live('commentary', 139, 80, 150),
+      },
+      liveCeilings: { official: 197, commentary: 147 },
+    })
+    expect(manual.requestedOffset).toBe(14)
+    expect(manual.rewindAfter).toEqual({ official: 14, commentary: 0 })
+    expect(manual.seeks).toHaveLength(1)
+    expect(manual.seeks[0]?.role).toBe('official')
+  })
+
+  it('splits partial live-lag absorption across forward catch-up and remaining peer rewind', () => {
+    const plan = planOffsetChange({
+      nextOffset: 14,
+      applied: { official: 6, commentary: 0 },
+      snapshots: {
+        official: live('official', 191, 100, 200),
+        commentary: live('commentary', 142, 80, 150), // only 5 s unplanned lag behind ceiling 147
+      },
+      liveCeilings: { official: 197, commentary: 147 },
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: 1,
+    })
+    expect(plan.limited).toBe(false)
+    expect(plan.requestedOffset).toBe(9)
+    expect(plan.effectiveOffset).toBe(9)
+    expect(plan.rewindAfter).toEqual({ official: 9, commentary: 0 })
+    expect(plan.seeks.find(s => s.role === 'commentary')).toMatchObject({
+      from: 142,
+      to: 147,
+      absorbedLiveLag: 5,
+    })
+    expect(plan.seeks.find(s => s.role === 'official')).toMatchObject({
+      from: 191,
+      to: 188,
+    })
+  })
+
+  it('preserves common rewind, shared live lag, explicit liveLagFloors, and sign flips', () => {
+    // Common rewind {6, 6} with shared 5 s unplanned lag and commentary extra 4 s stall:
+    // only the 4 s differential lag is absorbed, leaving common rewind {6, 6} intact.
+    const common = planOffsetChange({
+      nextOffset: 4,
+      applied: { official: 6, commentary: 6 },
+      snapshots: {
+        official: live('official', 186, 100, 200), // 11 s behind 197 = 6 applied + 5 unplanned
+        commentary: live('commentary', 132, 80, 150), // 15 s behind 147 = 6 applied + 9 unplanned
+      },
+      liveCeilings: { official: 197, commentary: 147 },
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: 1,
+    })
+    expect(common.requestedOffset).toBe(0)
+    expect(common.rewindAfter).toEqual({ official: 6, commentary: 6 })
+    expect(common.seeks).toHaveLength(1)
+    expect(common.seeks[0]).toMatchObject({ role: 'commentary', from: 132, to: 136, absorbedLiveLag: 4 })
+
+    // Common rewind {6, 6} with NO differential lag (both equally 3 s behind live): requesting +4
+    // must rewind official to 10 rather than unwinding commentary's 6 s common rewind down to 2.
+    const commonEqual = planOffsetChange({
+      nextOffset: 4,
+      applied: { official: 6, commentary: 6 },
+      snapshots: {
+        official: live('official', 188, 100, 200), // 9 s behind 197 = 6 applied + 3 unplanned
+        commentary: live('commentary', 138, 80, 150), // 9 s behind 147 = 6 applied + 3 unplanned
+      },
+      liveCeilings: { official: 197, commentary: 147 },
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: 1,
+    })
+    expect(commonEqual.requestedOffset).toBe(4)
+    expect(commonEqual.rewindAfter).toEqual({ official: 10, commentary: 6 })
+    expect(commonEqual.seeks).toHaveLength(1)
+    expect(commonEqual.seeks[0]).toMatchObject({ role: 'official', from: 188, to: 184 })
+
+    // Partial absorption with common rewind {6, 6}: commentary has 2 s differential lag and
+    // requested offset is +4 -> commentary absorbs 2 s (staying at 6), official rewinds 2 s (to 8).
+    const commonPartial = planOffsetChange({
+      nextOffset: 4,
+      applied: { official: 6, commentary: 6 },
+      snapshots: {
+        official: live('official', 188, 100, 200), // 9 s behind 197 = 6 applied + 3 unplanned
+        commentary: live('commentary', 136, 80, 150), // 11 s behind 147 = 6 applied + 5 unplanned (diff=2)
+      },
+      liveCeilings: { official: 197, commentary: 147 },
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: 1,
+    })
+    expect(commonPartial.requestedOffset).toBe(2)
+    expect(commonPartial.rewindAfter).toEqual({ official: 8, commentary: 6 })
+    expect(commonPartial.seeks.find(s => s.role === 'commentary')).toMatchObject({ from: 136, to: 138, absorbedLiveLag: 2 })
+    expect(commonPartial.seeks.find(s => s.role === 'official')).toMatchObject({ from: 188, to: 186 })
+
+    // Explicit liveLagFloors protects deliberate user pause/linked-rewind even against a VOD peer.
+    const floored = planOffsetChange({
+      nextOffset: 8,
+      applied: NO_REWIND,
+      snapshots: {
+        official: vod('official', 100),
+        commentary: live('commentary', 137, 80, 150), // 10 s behind ceiling 147
+      },
+      liveCeilings: { commentary: 147 },
+      liveLagFloors: { commentary: 10 },
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: 1,
+    })
+    expect(floored.requestedOffset).toBe(8)
+    expect(floored.rewindAfter).toEqual({ official: 8, commentary: 0 })
+    expect(floored.seeks).toHaveLength(1)
+    expect(floored.seeks[0]?.role).toBe('official')
+
+    // Sign flip from negative to positive: commentary carries 3 s rewind and 5 s unplanned lag;
+    // requesting +5 s (delta +8 s) absorbs 5 s live lag and unwinds 3 s commentary rewind in one forward seek.
+    const flipped = planOffsetChange({
+      nextOffset: 5,
+      applied: { official: 0, commentary: 3 },
+      snapshots: {
+        official: live('official', 197, 100, 200),
+        commentary: live('commentary', 139, 80, 150), // 8 s behind 147 = 3 applied + 5 unplanned
+      },
+      liveCeilings: { official: 197, commentary: 147 },
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: 1,
+    })
+    expect(flipped.requestedOffset).toBe(0)
+    expect(flipped.rewindAfter).toEqual({ official: 0, commentary: 0 })
+    expect(flipped.seeks).toHaveLength(1)
+    expect(flipped.seeks[0]).toMatchObject({ role: 'commentary', from: 139, to: 147, absorbedLiveLag: 5 })
+
+    // Below absorbLiveLagMinSeconds or equal to epsilon does not absorb.
+    const belowMin = planOffsetChange({
+      nextOffset: 5,
+      applied: NO_REWIND,
+      snapshots: {
+        official: live('official', 197, 100, 200),
+        commentary: live('commentary', 146.2, 80, 150), // 0.8 s < 1 s min
+      },
+      liveCeilings: { official: 197, commentary: 147 },
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: 1,
+    })
+    expect(belowMin.requestedOffset).toBe(5)
+    expect(belowMin.seeks.every(s => s.absorbedLiveLag === undefined)).toBe(true)
+
+    const atEpsilon = planOffsetChange({
+      nextOffset: 1,
+      applied: NO_REWIND,
+      snapshots: {
+        official: live('official', 197, 100, 200),
+        commentary: live('commentary', 146.75, 80, 150), // exactly epsilon = 0.25 behind 147
+      },
+      liveCeilings: { official: 197, commentary: 147 },
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: 0,
+      epsilon: 0.25,
+    })
+    expect(atEpsilon.requestedOffset).toBe(1)
+    expect(atEpsilon.seeks).toHaveLength(1)
+    expect(atEpsilon.seeks[0]?.role).toBe('official')
+  })
 })
 
 describe('helpers', () => {

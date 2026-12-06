@@ -315,7 +315,29 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
     expect(session.flush().playbackRecovery).toBeNull()
   })
 
-  it('offers align-live-lag on buffer-limit with peer live lag and clears partial rewind before retrying', async () => {
+  it('absorbs unilateral commentary live lag directly during syncNow instead of hitting buffer-limit', async () => {
+    let call = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      call += 1
+      if (call === 1) return okEstimate(45, request.appliedOffsetSeconds)
+      return okEstimate(0, request.appliedOffsetSeconds)
+    })
+    // Official only has 10 s rewind buffer; commentary lagged 40 s behind its safe live target (147).
+    await liveHarness({
+      official: { start: 187, end: 200, current: 197 },
+      commentary: { start: 80, end: 150, current: 107 },
+      measureFrames,
+    })
+
+    const result = await session.syncNow()
+    expect(result.phase).toBe('done')
+    expect(result.failure).toBeNull()
+    expect(session.engine.element('commentary').currentTime).toBeGreaterThanOrEqual(146.5)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(5, 1)
+    expect(session.flush().playbackRecovery).toBeNull()
+  })
+
+  it('offers align-live-lag on buffer-limit when shared live lag prevents automatic absorption, then syncs both to live and retries', async () => {
     let call = 0
     const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
       call += 1
@@ -323,9 +345,10 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
       const residual = request.fresh ? 0 : 5 - request.appliedOffsetSeconds
       return okEstimate(residual, request.appliedOffsetSeconds)
     })
-    // Official only has 10 s rewind buffer; commentary lagged 40 s behind its safe live target (147).
+    // Both streams share 40 s live lag (e.g. after pause/linked rewind) so autoSync preserves shared lag;
+    // official only has 10 s remaining rewind buffer before start=147.
     await liveHarness({
-      official: { start: 187, end: 200, current: 197 },
+      official: { start: 147, end: 200, current: 157 },
       commentary: { start: 80, end: 150, current: 107 },
       measureFrames,
     })
@@ -748,8 +771,9 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
       if (call === 1) return okEstimate(10, request.appliedOffsetSeconds)
       return okEstimate(20, request.appliedOffsetSeconds)
     })
+    // Both streams share 27 s live lag so differential absorption stays 0 and verification hits buffer-limit at 30 s.
     await liveHarness({
-      official: { start: 182, end: 200, current: 197 },
+      official: { start: 155, end: 200, current: 170 },
       commentary: { start: 80, end: 150, current: 120 },
       measureFrames,
     })

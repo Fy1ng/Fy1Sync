@@ -34,6 +34,8 @@ export type SeekPlanEntry = {
   clamped: boolean
   /** Seconds of the requested move that the seekable range could not absorb. */
   shortfall: number
+  /** Unplanned live lag (seconds) absorbed by advancing a live stream forward without changing `applied`. */
+  absorbedLiveLag?: number
 }
 
 export type PlanLimit = 'buffer-limit' | 'not-ready'
@@ -63,6 +65,18 @@ export type PlanInput = {
   liveCeilings?: Partial<Record<SourceRole, number | null>>
   /** Fallback safety margin behind live seekableEnd when `liveCeilings` omits a role. */
   liveMarginSeconds?: number
+  /**
+   * Opt-in (used by automatic alignment): absorb differential unplanned live lag on the
+   * lagging live peer instead of ratcheting the leading role further behind live.
+   */
+  absorbLiveLag?: boolean
+  /** Minimum differential unplanned live lag (seconds) required before absorbing. Defaults to 0. */
+  absorbLiveLagMinSeconds?: number
+  /**
+   * Optional intentional extra lag behind live (e.g. user pause or linked rewind not tracked
+   * in `applied`) that unplanned live-lag absorption must preserve for each role.
+   */
+  liveLagFloors?: Partial<Record<SourceRole, number | null>>
 }
 
 export function clampOffset(offset: number, max = MAX_OFFSET_SECONDS): number {
@@ -98,10 +112,88 @@ export function availableRewind(snapshot: MediaSnapshot): number {
   return Math.max(snapshot.currentTime - start, 0)
 }
 
+function safeLiveEnd(
+  range: { start: number; end: number },
+  explicitCeiling: number | null | undefined,
+  liveMarginSeconds: number | undefined,
+): number {
+  const margin = liveMarginSeconds ?? DEFAULT_LIVE_SYNC_MARGIN_SECONDS
+  return explicitCeiling != null && Number.isFinite(explicitCeiling)
+    ? Math.min(range.end, Math.max(range.start, explicitCeiling))
+    : Math.max(range.start, range.end - Math.max(0, margin))
+}
+
+/**
+ * Compute per-role differential unplanned live lag (seconds behind safe live edge beyond
+ * carried rewind, intentional lag floors, and any shared unplanned lag on a live peer).
+ */
+export function differentialUnplannedLiveLag(input: Pick<
+  PlanInput,
+  'applied' | 'snapshots' | 'liveCeilings' | 'liveMarginSeconds' | 'liveLagFloors'
+>): Record<SourceRole, number> {
+  const unplanned: Partial<Record<SourceRole, number>> = {}
+  for (const role of SOURCE_ROLES) {
+    const snapshot = input.snapshots[role]
+    if (!snapshot || !snapshot.ready || snapshot.timebase.kind !== 'live') continue
+    const range = seekableRange(snapshot.timebase)
+    const safeEnd = safeLiveEnd(range, input.liveCeilings?.[role], input.liveMarginSeconds)
+    const headroom = Math.max(0, safeEnd - snapshot.currentTime)
+    const rawFloor = input.liveLagFloors?.[role]
+    const floor = rawFloor != null && Number.isFinite(rawFloor) && rawFloor > 0 ? rawFloor : 0
+    unplanned[role] = Math.max(0, headroom - Math.max(0, input.applied[role]) - floor)
+  }
+  if (unplanned.official !== undefined && unplanned.commentary !== undefined) {
+    const shared = Math.min(unplanned.official, unplanned.commentary)
+    return {
+      official: Math.max(0, unplanned.official - shared),
+      commentary: Math.max(0, unplanned.commentary - shared),
+    }
+  }
+  return {
+    official: unplanned.official ?? 0,
+    commentary: unplanned.commentary ?? 0,
+  }
+}
+
 export function planOffsetChange(input: PlanInput): OffsetPlan {
   const epsilon = input.epsilon ?? 0.001
-  const requestedOffset = clampOffset(input.nextOffset)
-  const desired = rewindForOffset(requestedOffset)
+  const rawRequested = clampOffset(input.nextOffset)
+  let requestedOffset = rawRequested
+  let absorbRole: SourceRole | null = null
+  let absorbAmount = 0
+  let desired = rewindForOffset(rawRequested)
+
+  if (input.absorbLiveLag) {
+    const appliedOffset = input.applied.official - input.applied.commentary
+    const delta = rawRequested - appliedOffset
+    const rawMin = input.absorbLiveLagMinSeconds
+    const minAbsorb = rawMin != null && Number.isFinite(rawMin) && rawMin > 0 ? rawMin : 0
+    if (Math.abs(delta) >= epsilon) {
+      const candidateRole: SourceRole = delta > 0 ? 'commentary' : 'official'
+      const diffLag = differentialUnplannedLiveLag(input)
+      const available = diffLag[candidateRole]
+      if (available >= minAbsorb && available > epsilon) {
+        const rawAbsorb = Math.min(Math.abs(delta), available)
+        const direction = delta > 0 ? 1 : -1
+        const nextRequested = clampOffset(rawRequested - direction * rawAbsorb)
+        const actualShift = Math.abs(rawRequested - nextRequested)
+        if (actualShift > epsilon && round(actualShift) > 0) {
+          requestedOffset = nextRequested
+          absorbRole = candidateRole
+          absorbAmount = actualShift
+        }
+      }
+    }
+    // Preserve deliberate common rewind (`min(applied.official, applied.commentary)`)
+    // above the offset-derived rewind pair so partial absorption or residual rewind never
+    // unwinds common lag carried equally by both streams.
+    const commonRewind = Math.min(Math.max(input.applied.official, 0), Math.max(input.applied.commentary, 0))
+    const baseDesired = rewindForOffset(requestedOffset)
+    desired = {
+      official: commonRewind + baseDesired.official,
+      commentary: commonRewind + baseDesired.commentary,
+    }
+  }
 
   const seeks: SeekPlanEntry[] = []
   const rewindAfter: AppliedRewind = { ...input.applied }
@@ -111,7 +203,8 @@ export function planOffsetChange(input: PlanInput): OffsetPlan {
   for (const role of SOURCE_ROLES) {
     const currentRewind = input.applied[role]
     const targetRewind = desired[role]
-    const move = targetRewind - currentRewind
+    const roleAbsorb = role === absorbRole ? absorbAmount : 0
+    const move = (targetRewind - currentRewind) - roleAbsorb
     if (Math.abs(move) < epsilon) {
       rewindAfter[role] = currentRewind
       continue
@@ -129,17 +222,17 @@ export function planOffsetChange(input: PlanInput): OffsetPlan {
     const requested = snapshot.currentTime - move
     let upperBound = range.end
     if (snapshot.timebase.kind === 'live' && move < 0) {
-      const explicitCeiling = input.liveCeilings?.[role]
-      const margin = input.liveMarginSeconds ?? DEFAULT_LIVE_SYNC_MARGIN_SECONDS
-      const safeEnd = explicitCeiling != null && Number.isFinite(explicitCeiling)
-        ? Math.min(range.end, Math.max(range.start, explicitCeiling))
-        : Math.max(range.start, range.end - Math.max(0, margin))
+      const safeEnd = safeLiveEnd(range, input.liveCeilings?.[role], input.liveMarginSeconds)
       // Preserve safety headroom behind live seekableEnd while never snapping backwards.
       upperBound = Math.min(range.end, Math.max(snapshot.currentTime, safeEnd))
     }
     const to = Math.min(upperBound, Math.max(range.start, requested))
     const clamped = Math.abs(to - requested) > epsilon
     if (clamped) clampedAnywhere = true
+
+    const rawActualAbsorbed = roleAbsorb > 0 ? Math.min(roleAbsorb, Math.max(0, to - snapshot.currentTime)) : 0
+    const absorbed = rawActualAbsorbed > epsilon ? round(rawActualAbsorbed) : 0
+    const effectiveAbsorbed = absorbed > 0 ? rawActualAbsorbed : 0
 
     seeks.push({
       role,
@@ -149,10 +242,11 @@ export function planOffsetChange(input: PlanInput): OffsetPlan {
       requested: round(requested),
       clamped,
       shortfall: round(Math.abs(requested - to)),
+      ...(absorbed > 0 ? { absorbedLiveLag: absorbed } : {}),
     })
 
-    // Whatever the range absorbed becomes the rewind this source now carries.
-    rewindAfter[role] = round(Math.max(currentRewind + (snapshot.currentTime - to), 0))
+    // Whatever the range absorbed (beyond unplanned live-lag catch-up) updates carried rewind.
+    rewindAfter[role] = round(Math.max(currentRewind + (snapshot.currentTime - to) + effectiveAbsorbed, 0))
   }
 
   const effectiveOffset = offsetFromRewind(rewindAfter)
