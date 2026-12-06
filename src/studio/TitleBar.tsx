@@ -17,6 +17,7 @@ import { apiClient } from '../app/apiClient'
 import { useRemembered } from '../app/remembered'
 import { isMacOS } from '../app/platform'
 import type { DesktopMethods, WindowState } from '../../electron/contracts'
+import { AppLogoMark } from './AppLogoMark'
 
 type Action = DesktopMethods['windowControl']['args']['action']
 
@@ -73,7 +74,7 @@ export function TitleBar({ detail }: { detail?: string }): React.ReactNode {
 
   return (
     <header className="titlebar" data-focused={state.focused} data-platform={mac ? 'mac' : 'other'}>
-      <span className="titlebar-mark" aria-hidden="true" />
+      <AppLogoMark className="titlebar-mark" />
       <span className="titlebar-name">Fy1Sync</span>
       {state.titleTag && <span className="titlebar-tag">{state.titleTag}</span>}
       {detail && <span className="titlebar-detail">{detail}</span>}

@@ -31,6 +31,7 @@ import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { SEEK_SHORTCUT_STEPS, shortcutActionFor, type ShortcutAction } from '../app/shortcuts'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
 import type { SourceRole } from '../core/types'
+import { AppLogoMark } from './AppLogoMark'
 import { Icon } from './kit'
 import type { PreviewStatusBadge } from './PreviewPip'
 import { ROLE_LABEL } from './sources'
@@ -174,10 +175,9 @@ const POPOUT_STYLES = `
     overflow: hidden;
   }
   .popout-titlebar-mark {
-    width: 10px;
-    height: 10px;
-    border-radius: 2px;
-    background: linear-gradient(135deg, #f3f0ea 50%, #6fd3a8 50%);
+    display: block;
+    width: 18px;
+    height: 18px;
     flex: none;
   }
   .popout-titlebar-name {
@@ -1172,7 +1172,7 @@ function PopoutContent({
         aria-label="独立副画面标题栏"
       >
         <div className="popout-titlebar-info">
-          <span className="popout-titlebar-mark" aria-hidden="true" />
+          <AppLogoMark className="popout-titlebar-mark" />
           <span className="popout-titlebar-name">Fy1Sync</span>
           {effectiveTitleTag && (
             <span className="popout-titlebar-tag" title={effectiveTitleTag}>{effectiveTitleTag}</span>

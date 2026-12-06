@@ -21,6 +21,7 @@ describe('desktop title bar', () => {
     const { container } = render(<TitleBar detail="倒计时样式编辑器" />)
     await screen.findByText('Fy1Sync')
     expect(container.querySelector('.titlebar')).toHaveAttribute('data-platform', 'mac')
+    expect(container.querySelector('svg.titlebar-mark')).toHaveAttribute('aria-hidden', 'true')
     expect(container.querySelector('.titlebar-controls')).toBeNull()
     expect(screen.queryByRole('button', { name: '关闭' })).not.toBeInTheDocument()
     await waitFor(() => expect(document.documentElement.dataset.titlebar).toBe('custom'))

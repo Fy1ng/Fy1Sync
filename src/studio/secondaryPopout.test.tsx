@@ -950,6 +950,7 @@ describe('secondary preview popout window', () => {
     expect(winScope.getByRole('button', { name: '关闭并收回主窗口' })).toBeInTheDocument()
     expect(winScope.queryByRole('button', { name: '收回主窗口' })).toBeNull()
     expect(winPopout.document.querySelector('.popout-titlebar')).toHaveAttribute('data-platform', 'other')
+    expect(winPopout.document.querySelector('svg.popout-titlebar-mark')).toHaveAttribute('aria-hidden', 'true')
     expect(winPopout.document.querySelector('.popout-fs-bar')).toBeNull()
     expect(winScope.getByText('Fy1Sync')).toBeInTheDocument()
     expect(winScope.getByText('测试 · 统一标题栏')).toBeInTheDocument()

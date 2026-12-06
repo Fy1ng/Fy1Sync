@@ -28,10 +28,11 @@
 }
 
 .titlebar-mark {
-  width: 10px;
-  height: 10px;
-  border-radius: 2px;
-  background: linear-gradient(135deg, #f3f0ea 50%, #6fd3a8 50%);
+  display: block;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-right: -2px;
 }
 
 .titlebar-name {
