@@ -1015,4 +1015,273 @@ describe('CastManager lifecycle', () => {
       await manager.dispose()
     }
   })
+
+  it('freezes unsealed LL-HLS anchor pair, waits for those exact sequences to seal, and ignores unsealed ticks during drift checks', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-llhls-anchor-'))
+    dirs.push(root)
+    const listeners = new Set<(role: 'official' | 'commentary', snap: BufferRoleSnapshot | null) => void>()
+    const snapshots: Record<'official' | 'commentary', BufferRoleSnapshot> = {
+      official: {
+        role: 'official',
+        generation: 'gen-off',
+        directory: root,
+        nextSequence: 2,
+        removedDiscontinuities: 0,
+        segments: [{ sequence: 1, uri: 'segment_0_000000001.m4s', init: 'init_0.mp4', duration: 4 }],
+      },
+      commentary: {
+        role: 'commentary',
+        generation: 'gen-com',
+        directory: root,
+        nextSequence: 2,
+        removedDiscontinuities: 0,
+        segments: [{ sequence: 1, uri: 'segment_0_000000001.m4s', init: 'init_0.mp4', duration: 4 }],
+      },
+    }
+    const compat = {
+      videoCodec: 'h264',
+      audioCodec: 'aac',
+      videoContainer: 'fmp4' as const,
+      audioContainer: 'fmp4' as const,
+      supportsTsOutput: true,
+      supportsFmp4Output: true,
+      recommendedOutput: 'mpegts' as const,
+    }
+    let receivedPlan: { videoStartSequence: number; audioStartSequence: number; audioItsoffsetSeconds: number } | null = null
+    let muxerStarts = 0
+
+    const manager = new CastManager({
+      ...localOptions(root),
+      driftDebounceMs: 50,
+      bufferSource: {
+        snapshot: role => (role === 'official' || role === 'commentary' ? snapshots[role] : null),
+        subscribeSnapshots: listener => {
+          listeners.add(listener as (role: 'official' | 'commentary', snap: BufferRoleSnapshot | null) => void)
+          return () => { listeners.delete(listener as (role: 'official' | 'commentary', snap: BufferRoleSnapshot | null) => void) }
+        },
+      },
+      createMuxer: opts => {
+        muxerStarts++
+        receivedPlan = {
+          videoStartSequence: opts.plan.videoStartSequence,
+          audioStartSequence: opts.plan.audioStartSequence,
+          audioItsoffsetSeconds: opts.plan.audioItsoffsetSeconds,
+        }
+        const out = {
+          muxId: `mux-${muxerStarts}`,
+          directory: root,
+          outputContainer: 'mpegts' as const,
+          compatibility: compat,
+          playlistPath: path.join(root, 'index.m3u8'),
+          segments: [{ sequence: 0, uri: 's0.ts', duration: 2, filePath: path.join(root, 's0.ts') }],
+          nextSequence: 1,
+          removedDiscontinuities: 0,
+          totalEmittedDurationSeconds: 2,
+          lastSegmentEndPdtMs: null,
+        }
+        return {
+          muxId: out.muxId,
+          directory: out.directory,
+          start: async () => { opts.onOutput?.(out); return compat },
+          outputSnapshot: () => out,
+          stop: async () => {},
+        } as unknown as CastMuxer
+      },
+    })
+
+    try {
+      // Start cast when official is on unsealed SN=2 (offset 1.2s) and commentary is on sealed SN=1 (offset 0.7s)
+      const startPromise = manager.start({
+        bindAddress: '127.0.0.1',
+        videoRole: 'official',
+        audioRole: 'commentary',
+        format: 'hls',
+        anchors: {
+          official: { generation: 'gen-off', sequence: 2, inSegmentOffset: 1.2, cc: 0 },
+          commentary: { generation: 'gen-com', sequence: 1, inSegmentOffset: 0.7, cc: 0 },
+        },
+      })
+
+      // Seal SN=2 on official after 60ms -> frozen pair (official SN=2 @ 1.2s, commentary SN=1 @ 0.7s) resolves cleanly!
+      await new Promise(r => setTimeout(r, 60))
+      expect(muxerStarts).toBe(0)
+      snapshots.official = {
+        ...snapshots.official,
+        nextSequence: 3,
+        segments: [
+          ...snapshots.official.segments,
+          { sequence: 2, uri: 'segment_0_000000002.m4s', init: 'init_0.mp4', duration: 4 },
+        ],
+      }
+      for (const listener of listeners) listener('official', snapshots.official)
+
+      const started = await startPromise
+      expect(started.phase).toBe('active')
+      expect(receivedPlan).toEqual({
+        videoStartSequence: 2,
+        audioStartSequence: 1,
+        audioItsoffsetSeconds: 0.5,
+      })
+
+      // Staggered dual LL-HLS GOP drift check: report a real 2.0s offset drift while official is on
+      // unsealed SN=3 (commentary on sealed SN=1). CastManager freezes that pair, does NOT rebuild
+      // before SN=3 seals, and triggers drift rebuild as soon as SN=3 seals even if commentary then
+      // moves onto its own unsealed SN=2!
+      manager.reportAnchor({
+        official: { generation: 'gen-off', sequence: 3, inSegmentOffset: 2.5, cc: 0 },
+        commentary: { generation: 'gen-com', sequence: 1, inSegmentOffset: 0.0, cc: 0 },
+      })
+      await new Promise(r => setTimeout(r, 90))
+      expect(muxerStarts).toBe(1)
+
+      // Seal official SN=3 while commentary moves to unsealed SN=2 (staggered phase: never both sealed at live head)
+      snapshots.official = {
+        ...snapshots.official,
+        nextSequence: 4,
+        segments: [
+          ...snapshots.official.segments,
+          { sequence: 3, uri: 'segment_0_000000003.m4s', init: 'init_0.mp4', duration: 4 },
+        ],
+      }
+      manager.reportAnchor({
+        official: { generation: 'gen-off', sequence: 3, inSegmentOffset: 2.6, cc: 0 },
+        commentary: { generation: 'gen-com', sequence: 2, inSegmentOffset: 0.1, cc: 0 },
+      })
+      for (const listener of listeners) listener('official', snapshots.official)
+
+      // Frozen pair (official SN=3 @ 2.5s, commentary SN=1 @ 0.0s) triggers drift rebuild!
+      // Once rebuilding starts (waiting for latest commentary SN=2 to seal), sealing SN=2 lets rebuild #2 finish.
+      await vi.waitFor(() => expect(manager.state().phase).toBe('rebuilding'), { timeout: 1_000 })
+      snapshots.commentary = {
+        ...snapshots.commentary,
+        nextSequence: 3,
+        segments: [
+          ...snapshots.commentary.segments,
+          { sequence: 2, uri: 'segment_0_000000002.m4s', init: 'init_0.mp4', duration: 4 },
+        ],
+      }
+      for (const listener of listeners) listener('commentary', snapshots.commentary)
+      await vi.waitFor(() => expect(muxerStarts).toBe(2), { timeout: 1_500 })
+
+      // Stopping while an unsealed drift check is active immediately cancels timers & snapshot listeners
+      manager.reportAnchor({
+        official: { generation: 'gen-off', sequence: 4, inSegmentOffset: 0.4, cc: 0 },
+        commentary: { generation: 'gen-com', sequence: 2, inSegmentOffset: 0.4, cc: 0 },
+      })
+      await manager.stop()
+      expect(listeners.size).toBe(0)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('does not prematurely time out frozen drift checks on 16s staggered long-GOP LL-HLS streams', async () => {
+    vi.useFakeTimers()
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-longgop-'))
+    dirs.push(root)
+    const listeners = new Set<(role: 'official' | 'commentary', snap: BufferRoleSnapshot | null) => void>()
+    const snapshots: Record<'official' | 'commentary', BufferRoleSnapshot> = {
+      official: {
+        role: 'official',
+        generation: 'gen-off',
+        directory: root,
+        nextSequence: 2,
+        removedDiscontinuities: 0,
+        segments: [{ sequence: 1, uri: 'segment_0_000000001.m4s', init: 'init_0.mp4', duration: 16 }],
+      },
+      commentary: {
+        role: 'commentary',
+        generation: 'gen-com',
+        directory: root,
+        nextSequence: 2,
+        removedDiscontinuities: 0,
+        segments: [{ sequence: 1, uri: 'segment_0_000000001.m4s', init: 'init_0.mp4', duration: 16 }],
+      },
+    }
+    const compat = {
+      videoCodec: 'h264',
+      audioCodec: 'aac',
+      videoContainer: 'fmp4' as const,
+      audioContainer: 'fmp4' as const,
+      supportsTsOutput: true,
+      supportsFmp4Output: true,
+      recommendedOutput: 'mpegts' as const,
+    }
+    let muxerStarts = 0
+    const manager = new CastManager({
+      ...localOptions(root),
+      driftDebounceMs: 50,
+      bufferSource: {
+        snapshot: role => (role === 'official' || role === 'commentary' ? snapshots[role] : null),
+        subscribeSnapshots: listener => {
+          listeners.add(listener as (role: 'official' | 'commentary', snap: BufferRoleSnapshot | null) => void)
+          return () => { listeners.delete(listener as (role: 'official' | 'commentary', snap: BufferRoleSnapshot | null) => void) }
+        },
+      },
+      createMuxer: opts => {
+        muxerStarts++
+        const out = {
+          muxId: `mux-${muxerStarts}`,
+          directory: root,
+          outputContainer: 'mpegts' as const,
+          compatibility: compat,
+          playlistPath: path.join(root, 'index.m3u8'),
+          segments: [{ sequence: 0, uri: 's0.ts', duration: 2, filePath: path.join(root, 's0.ts') }],
+          nextSequence: 1,
+          removedDiscontinuities: 0,
+          totalEmittedDurationSeconds: 2,
+          lastSegmentEndPdtMs: null,
+        }
+        return {
+          muxId: out.muxId,
+          directory: out.directory,
+          start: async () => { opts.onOutput?.(out); return compat },
+          outputSnapshot: () => out,
+          stop: async () => {},
+        } as unknown as CastMuxer
+      },
+    })
+
+    try {
+      const started = await manager.start({
+        bindAddress: '127.0.0.1',
+        videoRole: 'official',
+        audioRole: 'commentary',
+        format: 'hls',
+        anchors: {
+          official: { generation: 'gen-off', sequence: 1, inSegmentOffset: 14, cc: 0 },
+          commentary: { generation: 'gen-com', sequence: 1, inSegmentOffset: 14, cc: 0 },
+        },
+      })
+      expect(started.phase).toBe('active')
+      expect(muxerStarts).toBe(1)
+
+      // Official enters unsealed 16s GOP (SN=2) while commentary is on sealed SN=1 with a 2.5s drift.
+      // Continuous 0.5s reports over 14s must NOT cause the frozen pair to time out at 8s!
+      for (let tick = 0; tick < 28; tick++) {
+        manager.reportAnchor({
+          official: { generation: 'gen-off', sequence: 2, inSegmentOffset: 0.5 + tick * 0.5, cc: 0 },
+          commentary: { generation: 'gen-com', sequence: 1, inSegmentOffset: 13.5, cc: 0 },
+        })
+        await vi.advanceTimersByTimeAsync(500)
+      }
+      expect(muxerStarts).toBe(1)
+
+      // At t=14s, official SN=2 seals -> frozen pair evaluates immediately and triggers rebuild!
+      snapshots.official = {
+        ...snapshots.official,
+        nextSequence: 3,
+        segments: [
+          ...snapshots.official.segments,
+          { sequence: 2, uri: 'segment_0_000000002.m4s', init: 'init_0.mp4', duration: 16 },
+        ],
+      }
+      for (const listener of listeners) listener('official', snapshots.official)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(muxerStarts).toBe(2)
+    } finally {
+      await manager.dispose()
+      vi.useRealTimers()
+    }
+  })
 })

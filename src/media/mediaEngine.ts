@@ -54,6 +54,8 @@ export interface RoleState {
   livePosition: number | null
   /** Observed recent HLS segment duration in seconds; null for VOD or before playlist metadata arrives. */
   segmentDuration: number | null
+  /** Observed LL-HLS partial segment target duration in seconds when low-latency mode is active. */
+  partTargetDuration?: number | null
   /**
    * A frame of this source has been presented. Metadata alone (`ready`) can arrive for a
    * stream whose video never decodes, so "is the picture actually there" is asked here.
@@ -182,6 +184,7 @@ function initialRoleState(role: SourceRole): RoleState {
     attachMode: null,
     livePosition: null,
     segmentDuration: null,
+    partTargetDuration: null,
     firstFrame: false,
   }
 }
@@ -242,6 +245,7 @@ interface RoleRuntime {
   playlistEnd: number | null
   lastLiveTail: number | null
   segmentDuration: number | null
+  partTargetDuration: number | null
   fragment: PlaybackDiagnosticInput['fragment']
   fragmentAt: number
   diagnosticError: PlaybackDiagnosticInput['error']
@@ -307,7 +311,7 @@ export class MediaEngine {
         hadUnsettledSeek: false,
         seekOutcomeSeq: 0,
         lastSeekOutcome: null,
-        continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null, lastLiveTail: null, segmentDuration: null,
+        continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null, lastLiveTail: null, segmentDuration: null, partTargetDuration: null,
         fragment: null, fragmentAt: 0, diagnosticError: null, diagnosticErrorAt: 0, switchingLevel: false,
         lastPlaybackRate: 1, rateRecoveredAt: 0,
         element,
@@ -389,6 +393,7 @@ export class MediaEngine {
       isLive: timebase?.kind === 'live',
       livePosition: timebase?.kind === 'live' ? runtime.attachment?.livePosition() ?? null : null,
       segmentDuration: timebase?.kind === 'live' ? runtime.segmentDuration : null,
+      partTargetDuration: timebase?.kind === 'live' ? runtime.partTargetDuration : null,
       // Metadata arriving is what turns a loading source into a usable one.
       status:
         previous.status === 'loading' && element.readyState >= element.HAVE_METADATA
@@ -575,7 +580,7 @@ export class MediaEngine {
   /** Update descriptor metadata (e.g. refreshed quality options) without reloading media. */
   patchDescriptor(
     role: SourceRole,
-    patch: Partial<Pick<MediaDescriptor, 'sourceQualities' | 'sourceQuality' | 'videoCodec' | 'audioCodec' | 'bufferGeneration' | 'producerId' | 'sourceNotes'>>,
+    patch: Partial<Pick<MediaDescriptor, 'sourceQualities' | 'sourceQuality' | 'videoCodec' | 'audioCodec' | 'bufferGeneration' | 'producerId' | 'lowLatency' | 'sourceNotes'>>,
   ): void {
     const existing = this.state[role].descriptor
     if (!existing || this.disposed) return
@@ -602,6 +607,7 @@ export class MediaEngine {
     runtime.playlistEnd = null
     runtime.lastLiveTail = null
     runtime.segmentDuration = null
+    runtime.partTargetDuration = null
     runtime.fragment = null
     runtime.diagnosticError = null
     runtime.switchingLevel = false
@@ -621,6 +627,7 @@ export class MediaEngine {
       attachMode: null,
       livePosition: null,
       segmentDuration: null,
+      partTargetDuration: null,
       firstFrame: false,
     })
     this.notify()
@@ -648,7 +655,7 @@ export class MediaEngine {
           if (!current()) return
           runtime.playingFragment = fragment
         },
-        onPlaylist: (start, end, segmentDuration = null) => {
+        onPlaylist: (start, end, segmentDuration = null, partTargetDuration = null) => {
           if (!current()) return
           runtime.playlistStart = start
           runtime.playlistEnd = end
@@ -657,13 +664,22 @@ export class MediaEngine {
           }
           const nextDuration = typeof segmentDuration === 'number' && Number.isFinite(segmentDuration) && segmentDuration > 0
             ? segmentDuration : null
+          const nextPartTarget = typeof partTargetDuration === 'number' && Number.isFinite(partTargetDuration) && partTargetDuration > 0
+            ? partTargetDuration : null
           const previousDuration = runtime.segmentDuration
+          const previousPartTarget = runtime.partTargetDuration
           runtime.segmentDuration = nextDuration
-          if (this.state[role].isLive && (
-            (previousDuration === null) !== (nextDuration === null)
+          runtime.partTargetDuration = nextPartTarget
+          const segChanged = (previousDuration === null) !== (nextDuration === null)
             || (previousDuration !== null && nextDuration !== null && Math.abs(previousDuration - nextDuration) >= 0.05)
-          )) {
-            this.commitRoleState(role, { ...this.state[role], segmentDuration: nextDuration })
+          const partChanged = (previousPartTarget === null) !== (nextPartTarget === null)
+            || (previousPartTarget !== null && nextPartTarget !== null && Math.abs(previousPartTarget - nextPartTarget) >= 0.02)
+          if (this.state[role].isLive && (segChanged || partChanged)) {
+            this.commitRoleState(role, {
+              ...this.state[role],
+              segmentDuration: nextDuration,
+              partTargetDuration: nextPartTarget,
+            })
             this.notify()
           }
         },
@@ -734,6 +750,18 @@ export class MediaEngine {
             this.watchFirstFrame(role, current)
             this.notify()
           }
+        },
+        onRewindWindowExpired: () => {
+          if (!current()) return
+          this.commitRoleState(role, {
+            ...this.state[role],
+            error: {
+              fatal: false,
+              message: '回看位置已超出本地缓冲窗口，已暂停以保留当前对齐状态',
+              hint: '可点击「追回最新」继续观看，或重新执行对齐',
+            },
+          })
+          this.readElement(role)
         },
         onRecovered: () => {
           if (!current()) return
@@ -1022,6 +1050,7 @@ export class MediaEngine {
         },
       }
       try {
+        runtime.attachment?.resumeLoad?.(clamped)
         element.currentTime = clamped
       } catch {
         runtime.pendingSeek = null

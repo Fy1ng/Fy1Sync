@@ -42,6 +42,8 @@ export type MediaDescriptor = {
   bufferGeneration?: number
   /** Immutable Acquisition producer identity; constant across internal reconnects and URL/codec rotations. */
   producerId?: number
+  /** True when this local buffer publishes sub-second LL-HLS partial segments. */
+  lowLatency?: boolean
   /** Latest sanitized resolver/downgrade notes bound to this attached rendition. */
   sourceNotes?: string[]
   /** Confirmed room of this video, independent of the danmaku subscription. */

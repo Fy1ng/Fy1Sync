@@ -1634,6 +1634,7 @@ export class Session {
     const codecChanged = Boolean(meta && (
       meta.videoCodec !== currentDesc.videoCodec
       || meta.audioCodec !== currentDesc.audioCodec
+      || Boolean(meta.lowLatency) !== Boolean(currentDesc.lowLatency)
     ))
     if (codecChanged || (isNewFallback && currentDesc.kind === 'hls')) {
       if (!this.recordPendingCodecFallbackRemount(role, incomingGen, meta)) {
@@ -1683,6 +1684,7 @@ export class Session {
         ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
         ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
         ...(meta.producerId !== undefined ? { producerId: meta.producerId } : {}),
+        ...(meta.lowLatency !== undefined ? { lowLatency: meta.lowLatency } : {}),
         ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
       })
       return 'patched'
@@ -2465,6 +2467,7 @@ export class Session {
             audioCodec: nextStream.audioCodec,
             bufferGeneration: nextStream.bufferGeneration,
             producerId: nextStream.producerId,
+            ...(nextStream.lowLatency ? { lowLatency: true } : { lowLatency: undefined }),
             sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
             danmakuRoom: nextStream.danmakuRoom ?? activeDesc.danmakuRoom,
             sourceChannel: nextStream.channel ?? activeDesc.sourceChannel,
@@ -2617,6 +2620,7 @@ export class Session {
             audioCodec: nextStream.audioCodec,
             bufferGeneration: nextStream.bufferGeneration,
             producerId: nextStream.producerId,
+            ...(nextStream.lowLatency ? { lowLatency: true } : { lowLatency: undefined }),
             sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
             danmakuRoom: nextStream.danmakuRoom ?? activeDesc.danmakuRoom,
             sourceChannel: nextStream.channel ?? activeDesc.sourceChannel,
@@ -2773,6 +2777,7 @@ export class Session {
           audioCodec: stream.audioCodec,
           bufferGeneration: stream.bufferGeneration,
           producerId: stream.producerId,
+          lowLatency: stream.lowLatency,
         })
         releaseBusy()
         this.notice('warn', fallbackNoticeFor(stream) ?? '所选画质不可用，已保持当前清晰度')
@@ -2801,6 +2806,7 @@ export class Session {
           audioCodec: source.audioCodec,
           bufferGeneration: source.bufferGeneration,
           producerId: source.producerId,
+          lowLatency: source.lowLatency,
           sourceRoom: source.sourceRoom ?? descriptor.sourceRoom,
           danmakuRoom: source.danmakuRoom ?? descriptor.danmakuRoom,
           sourceChannel: source.channel ?? descriptor.sourceChannel,
@@ -3325,6 +3331,7 @@ export class Session {
       currentTime,
       localBuffer: Boolean(state.descriptor?.url.includes('/buffer/')),
       segmentDuration: state.segmentDuration,
+      partTargetSeconds: state.partTargetDuration,
       ...(includeSealPhase ? { sealElapsedSeconds: this.sealElapsedSeconds(role, bufferedEnd, seekableEnd) } : {}),
     }
   }
@@ -9436,6 +9443,7 @@ function mergeBufferStreamMeta(base: MediaDescriptor, meta?: BufferStreamMetadat
     ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
     ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
     ...(meta.producerId !== undefined ? { producerId: meta.producerId } : {}),
+    lowLatency: meta.lowLatency,
     ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
   }
 }

@@ -615,6 +615,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         audioCodec: stream.audioCodec,
         bufferGeneration: stream.bufferGeneration,
         producerId: stream.producerId,
+        ...(stream.lowLatency ? { lowLatency: true } : {}),
         sourceRoom: stream.sourceRoom ?? stream.danmakuRoom,
         sourceChannel: stream.channel,
         danmakuRoom: stream.danmakuRoom,

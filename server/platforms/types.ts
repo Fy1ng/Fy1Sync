@@ -76,6 +76,8 @@ export type ResolvedStream = {
   bufferGeneration?: number
   /** Immutable Acquisition producer identity; constant across internal reconnects and URL/codec rotations. */
   producerId?: number
+  /** True when served by experimental sub-second CMAF / LL-HLS local DVR buffering. */
+  lowLatency?: boolean
   /** Main-process-only input headers. Strip these before crossing IPC. */
   headers?: Record<string, string>
   /** Main-process-only companion HLS audio playlist URL. Strip before crossing IPC. */
