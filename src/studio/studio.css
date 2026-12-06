@@ -910,7 +910,7 @@ button {
 .studio .quick-say-panel {
   position: relative;
   width: min(418px, calc(100cqw - 16px));
-  padding: 10px 10px 9px 12px;
+  padding: 10px 10px 9px;
   background: rgb(18 18 22 / 90%);
   backdrop-filter: blur(20px);
   border: 1px solid var(--line-2);
@@ -1036,11 +1036,6 @@ button {
   padding-left: 4px;
   font-size: 11px;
   color: var(--ash-2);
-}
-
-.studio .quick-say-pin-badge {
-  color: var(--ash);
-  margin-left: auto;
 }
 
 .studio .quick-say-gate {

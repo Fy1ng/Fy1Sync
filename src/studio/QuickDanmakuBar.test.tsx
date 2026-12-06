@@ -429,8 +429,12 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     act(() => { vi.advanceTimersByTime(QUICK_DANMAKU_IDLE_MS + 1000) })
     expect(screen.getByRole('textbox', { name: '快捷虎牙弹幕内容' })).toHaveValue('第二句接着打')
 
-    // 3) Pin open -> sending does NOT auto-collapse after 3s!
-    fireEvent.click(screen.getByRole('button', { name: '固定展开' }))
+    // 3) Pin button sits to the left of the input; pinning stays open without adding an "已固定" text badge.
+    const pinButton = screen.getByRole('button', { name: '固定展开' })
+    expect(pinButton.compareDocumentPosition(input2) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+    fireEvent.click(pinButton)
+    expect(screen.getByRole('button', { name: '取消固定展开' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByText('已固定')).toBeNull()
     await act(async () => {
       fireEvent.keyDown(input2, { key: 'Enter', code: 'Enter' })
       await Promise.resolve()

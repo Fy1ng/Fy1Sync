@@ -42,7 +42,7 @@ import { deliveryText } from './useStudioComposer'
 
 export const QUICK_DANMAKU_IDLE_MS = 3000
 
-const EXPANDED_ESTIMATE_WIDTH = 396
+const EXPANDED_ESTIMATE_WIDTH = 418
 const EXPANDED_ESTIMATE_HEIGHT = 48
 
 export function quickDanmakuPlatformForRoom(room: string | null | undefined): QuickDanmakuPlatform | null {
@@ -238,9 +238,9 @@ export function QuickDanmakuBar({
     const right = rootBox.left + rootBox.width
     const left = Math.max(12, right - EXPANDED_ESTIMATE_WIDTH)
     return {
-      left: left + 12,
+      left: left + 46,
       top: rootBox.top + Math.max(0, (rootBox.height - EXPANDED_ESTIMATE_HEIGHT) / 2),
-      width: Math.max(120, right - left - 120),
+      width: Math.max(120, right - left - 150),
       height: 34,
     }
   }, [])
@@ -612,6 +612,18 @@ export function QuickDanmakuBar({
               )}
 
               <div className="quick-say-row">
+                <button
+                  type="button"
+                  className={`icon-btn quick-say-tool${pinned ? ' is-active' : ''}`}
+                  aria-pressed={pinned}
+                  aria-label={pinned ? '取消固定展开' : '固定展开'}
+                  title={pinned ? '已固定展开（发完不自动收起），点击取消' : '固定展开（发完不自动收起）'}
+                  onMouseDown={event => event.preventDefault()}
+                  onClick={() => setPinned(current => !current)}
+                >
+                  <Icon name="pin" />
+                </button>
+
                 <textarea
                   ref={boxRef}
                   rows={1}
@@ -652,18 +664,6 @@ export function QuickDanmakuBar({
                   onMouseDown={event => event.preventDefault()}
                 >
                   {remaining > 0 ? `${remaining}s` : '发送'}
-                </button>
-
-                <button
-                  type="button"
-                  className={`icon-btn quick-say-tool${pinned ? ' is-active' : ''}`}
-                  aria-pressed={pinned}
-                  aria-label={pinned ? '取消固定展开' : '固定展开'}
-                  title={pinned ? '已固定展开（发完不自动收起），点击取消' : '固定展开（发完不自动收起）'}
-                  onMouseDown={event => event.preventDefault()}
-                  onClick={() => setPinned(current => !current)}
-                >
-                  <Icon name="pin" />
                 </button>
 
                 <button
@@ -750,8 +750,6 @@ export function QuickDanmakuBar({
                   </>}
                   <span className="num">{douyin.draft.length}/{DOUYIN_MESSAGE_LIMIT}</span>
                 </>}
-
-                {pinned && <span className="quick-say-pin-badge">已固定</span>}
               </div>
 
               {unrestoredFailure && (
