@@ -1,7 +1,7 @@
 /** Production main-process Huya wiring (shared by electron/main.ts and offline isolation tests). */
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import path from 'node:path'
 import type { ProxyConfig } from '../server/config'
 import type { NetworkContext } from '../server/networkPolicy'
 import type { HuyaDanmakuRoom } from '../server/platforms/huyaDanmaku'
@@ -47,37 +47,45 @@ function isMissingPathError(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR'
 }
 
-function resolveCanonicalPath(target: string, realpathImpl: (p: string) => string): string {
-  const abs = resolve(target)
+function pathModuleForPlatform(platform: NodeJS.Platform): typeof path.posix {
+  return platform === 'win32' ? path.win32 : path.posix
+}
+
+function resolveCanonicalPath(
+  target: string,
+  realpathImpl: (p: string) => string,
+  pathApi: typeof path.posix,
+): string {
+  const abs = pathApi.resolve(target)
   const tail: string[] = []
   let cursor = abs
   for (;;) {
     try {
       const real = realpathImpl(cursor)
-      return tail.length ? join(real, ...tail.reverse()) : real
+      return tail.length ? pathApi.join(real, ...tail.reverse()) : real
     } catch (error) {
       // Only walk up to parent when the leaf/ancestor is confirmed missing; fail closed on EACCES/EPERM/ELOOP/etc.
       if (!isMissingPathError(error)) {
         throw new Error(`Offline/E2E cannot confirm realpath isolation for ${abs}`)
       }
-      const parent = dirname(cursor)
+      const parent = pathApi.dirname(cursor)
       if (parent === cursor) {
         throw new Error(`Offline/E2E cannot resolve root realpath for ${abs}`)
       }
-      tail.push(basename(cursor))
+      tail.push(pathApi.basename(cursor))
       cursor = parent
     }
   }
 }
 
-function sameOrNestedPath(a: string, b: string, platform: NodeJS.Platform): boolean {
-  const normA = platform === 'win32' ? resolve(a).toLowerCase() : resolve(a)
-  const normB = platform === 'win32' ? resolve(b).toLowerCase() : resolve(b)
+function sameOrNestedPath(a: string, b: string, platform: NodeJS.Platform, pathApi: typeof path.posix): boolean {
+  const normA = platform === 'win32' ? pathApi.resolve(a).toLowerCase() : pathApi.resolve(a)
+  const normB = platform === 'win32' ? pathApi.resolve(b).toLowerCase() : pathApi.resolve(b)
   if (normA === normB) return true
   const isInside = (parent: string, child: string): boolean => {
-    const rel = relative(parent, child)
+    const rel = pathApi.relative(parent, child)
     if (!rel) return true
-    if (isAbsolute(rel)) return false
+    if (pathApi.isAbsolute(rel)) return false
     const firstSegment = rel.split(/[\\/]/)[0]
     return firstSegment !== '..'
   }
@@ -88,28 +96,29 @@ function protectedProfileRoots(
   env: NodeJS.ProcessEnv,
   defaultUserDataDir: string,
   userHome: string,
+  pathApi: typeof path.posix,
 ): string[] {
   const roots: string[] = []
-  const resolvedDefault = resolve(defaultUserDataDir)
+  const resolvedDefault = pathApi.resolve(defaultUserDataDir)
   roots.push(resolvedDefault)
-  const parentOfDefault = dirname(resolvedDefault)
+  const parentOfDefault = pathApi.dirname(resolvedDefault)
   if (parentOfDefault && parentOfDefault !== resolvedDefault) {
-    roots.push(join(parentOfDefault, 'Fy1Sync'))
-    roots.push(join(parentOfDefault, 'Stream Syncer'))
+    roots.push(pathApi.join(parentOfDefault, 'Fy1Sync'))
+    roots.push(pathApi.join(parentOfDefault, 'Stream Syncer'))
   }
   for (const raw of [env.APPDATA, env.LOCALAPPDATA, env.XDG_CONFIG_HOME]) {
     if (typeof raw === 'string' && raw.trim()) {
-      const base = resolve(raw.trim())
-      roots.push(join(base, 'Fy1Sync'))
-      roots.push(join(base, 'Stream Syncer'))
+      const base = pathApi.resolve(raw.trim())
+      roots.push(pathApi.join(base, 'Fy1Sync'))
+      roots.push(pathApi.join(base, 'Stream Syncer'))
     }
   }
   if (userHome.trim()) {
-    const home = resolve(userHome.trim())
-    roots.push(join(home, '.config', 'Fy1Sync'))
-    roots.push(join(home, '.config', 'Stream Syncer'))
-    roots.push(join(home, 'Library', 'Application Support', 'Fy1Sync'))
-    roots.push(join(home, 'Library', 'Application Support', 'Stream Syncer'))
+    const home = pathApi.resolve(userHome.trim())
+    roots.push(pathApi.join(home, '.config', 'Fy1Sync'))
+    roots.push(pathApi.join(home, '.config', 'Stream Syncer'))
+    roots.push(pathApi.join(home, 'Library', 'Application Support', 'Fy1Sync'))
+    roots.push(pathApi.join(home, 'Library', 'Application Support', 'Stream Syncer'))
   }
   return [...new Set(roots)]
 }
@@ -133,32 +142,33 @@ export function resolveIsolatedUserDataDir(
   options: IsolatedUserDataOptions,
 ): IsolatedUserDataResolution {
   const platform = options.platform ?? process.platform
+  const pathApi = pathModuleForPlatform(platform)
   const realpathImpl = options.realpath ?? ((p: string) => realpathSync.native(p))
   const userHome = options.homedir ?? homedir()
   const offlineOrE2e = env.STREAM_SYNC_E2E === '1' || env.STREAM_SYNC_OFFLINE_E2E === '1'
   const requested = typeof env.STREAM_SYNC_USER_DATA_DIR === 'string' ? env.STREAM_SYNC_USER_DATA_DIR.trim() : ''
   if (!offlineOrE2e) {
-    return requested ? { path: resolve(requested), disposable: false } : { path: null, disposable: false }
+    return requested ? { path: pathApi.resolve(requested), disposable: false } : { path: null, disposable: false }
   }
   if (!defaultUserDataDir || !defaultUserDataDir.trim()) {
     throw new Error('Offline/E2E mode cannot confirm isolation without default userData path')
   }
-  const protectedPairs = protectedProfileRoots(env, defaultUserDataDir, userHome).map(logical => ({
+  const protectedPairs = protectedProfileRoots(env, defaultUserDataDir, userHome, pathApi).map(logical => ({
     logical,
-    canonical: resolveCanonicalPath(logical, realpathImpl),
+    canonical: resolveCanonicalPath(logical, realpathImpl, pathApi),
   }))
   const overlapsProtected = (candidate: string): boolean => {
-    const logical = resolve(candidate)
-    const canonical = resolveCanonicalPath(logical, realpathImpl)
+    const logical = pathApi.resolve(candidate)
+    const canonical = resolveCanonicalPath(logical, realpathImpl, pathApi)
     return protectedPairs.some(root =>
-      sameOrNestedPath(logical, root.logical, platform)
-      || sameOrNestedPath(canonical, root.canonical, platform)
-      || sameOrNestedPath(logical, root.canonical, platform)
-      || sameOrNestedPath(canonical, root.logical, platform),
+      sameOrNestedPath(logical, root.logical, platform, pathApi)
+      || sameOrNestedPath(canonical, root.canonical, platform, pathApi)
+      || sameOrNestedPath(logical, root.canonical, platform, pathApi)
+      || sameOrNestedPath(canonical, root.logical, platform, pathApi),
     )
   }
   if (requested) {
-    const resolved = resolve(requested)
+    const resolved = pathApi.resolve(requested)
     if (overlapsProtected(resolved)) {
       throw new Error('Offline/E2E STREAM_SYNC_USER_DATA_DIR collides with a protected profile directory')
     }
@@ -169,11 +179,11 @@ export function resolveIsolatedUserDataDir(
   if (!root || overlapsProtected(root)) {
     throw new Error('Offline/E2E disposable temp root collides with a protected profile directory')
   }
-  const created = options.createDisposableDir(resolve(root))
+  const created = options.createDisposableDir(pathApi.resolve(root))
   if (!created || !created.trim()) {
     throw new Error('Offline/E2E failed to allocate a disposable userData directory')
   }
-  const resolved = resolve(created)
+  const resolved = pathApi.resolve(created)
   if (overlapsProtected(resolved)) {
     throw new Error('Offline/E2E disposable userData directory collides with a protected profile directory')
   }

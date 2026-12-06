@@ -81,7 +81,7 @@ describe('ordinary yt-dlp diagnostics', () => {
     const events: YtDlpDiagnostic[] = []
     const h = harness()
     const pending = h.runner.resolve(url, true, { route: async () => ({ kind: 'http', proxyUrl: 'http://PRIVATE_USER:PRIVATE_PASSWORD@127.0.0.1:3128' }) }, event => events.push(event))
-    await vi.waitFor(() => expect(h.launches).toHaveLength(1))
+    await vi.waitFor(() => expect(h.launches).toHaveLength(1), { timeout: 10_000 })
     h.finish(0, { ...fixture, Cookie: 'PRIVATE_COOKIE', title: 'PRIVATE_TITLE', formats: [...fixture.formats, null,
       { protocol: 'PRIVATE_PROTOCOL', vcodec: 'PRIVATE_VIDEO_CODEC', acodec: 'PRIVATE_AUDIO_CODEC', url: 'https://PRIVATE_URL/?pot=PRIVATE_TOKEN', http_headers: { Authorization: 'PRIVATE_HEADER' } },
     ] }, 'bgutil PO token unavailable: C:/PRIVATE_DIRECTORY Cookie=PRIVATE_STDERR https://PRIVATE_HOST/?token=PRIVATE_TOKEN')

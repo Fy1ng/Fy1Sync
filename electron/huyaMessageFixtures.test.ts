@@ -519,7 +519,7 @@ describe('Huya offline production wiring isolation (M2 / M3 / M5)', () => {
       defaultDir,
       { disposableRoot: 'C:\\tmp', createDisposableDir: createSpy, realpath: identityRealpath, platform: 'win32' },
     )
-    expect(autoDisposable).toEqual({ path: path.resolve('C:\\tmp\\fy1sync-offline-abc'), disposable: true })
+    expect(autoDisposable).toEqual({ path: path.win32.resolve('C:\\tmp\\fy1sync-offline-abc'), disposable: true })
     expect(createSpy).toHaveBeenCalledOnce()
 
     // Reject colliding, nested, `..fixtures` segment, or Windows junction/alias pointing into defaultDir.
@@ -573,7 +573,7 @@ describe('Huya offline production wiring isolation (M2 / M3 / M5)', () => {
         homedir: 'C:\\Users\\Test',
         platform: 'win32',
       },
-    )).toEqual({ path: path.resolve('C:\\Users\\Test\\AppData\\Local\\Temp\\fy1sync-offline-ok'), disposable: true })
+    )).toEqual({ path: path.win32.resolve('C:\\Users\\Test\\AppData\\Local\\Temp\\fy1sync-offline-ok'), disposable: true })
 
     // Disposable temp root overlapping defaultDir MUST fail BEFORE allocating any directory!
     const forbiddenCreate = vi.fn(() => `${defaultDir}\\should-never-run`)

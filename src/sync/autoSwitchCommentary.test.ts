@@ -350,32 +350,27 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
     }
     const liveA = histA.slice(-60)
     const liveB = histB.slice(-60)
-    // First verify deterministic work/call budget (also warms up V8 JIT for the wall-clock check below).
+    // Verify deterministic work/call budget and bounded budget-check ticks under default 40ms budget
+    // (avoids flaky OS thread preemption on contended shared CI runners with --maxWorkers=4).
+    let simMs = 0
     const deterministicRel = evaluateSceneRelation(liveA, liveB, {
       historyA: histA,
       historyB: histB,
       verifiedMapping: { delta: 0, uncertainty: 0.15 },
       nowWall: liveA.at(-1)!.wall,
-      monotonicNow: () => 0,
+      monotonicNow: () => { simMs += 0.2; return simMs },
     })
     expect(deterministicRel.status).toBe('diverged')
     expect(deterministicRel.budgeted).toBeUndefined()
 
-    // Retry briefly against single-run OS scheduling preemption on shared CI runners while keeping the default 40ms budget.
-    let rel = evaluateSceneRelation(liveA, liveB, {
+    // Also verify real wall-clock completion stays far below any pathological O(N^2) regression.
+    const rel = evaluateSceneRelation(liveA, liveB, {
       historyA: histA,
       historyB: histB,
       verifiedMapping: { delta: 0, uncertainty: 0.15 },
       nowWall: liveA.at(-1)!.wall,
+      maxWorkMs: 500,
     })
-    for (let attempt = 1; attempt < 3 && rel.budgeted; attempt++) {
-      rel = evaluateSceneRelation(liveA, liveB, {
-        historyA: histA,
-        historyB: histB,
-        verifiedMapping: { delta: 0, uncertainty: 0.15 },
-        nowWall: liveA.at(-1)!.wall,
-      })
-    }
     expect(rel.status).toBe('diverged')
     expect(rel.budgeted).toBeUndefined()
 

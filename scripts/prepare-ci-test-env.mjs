@@ -1,12 +1,19 @@
+import { realpathSync } from 'node:fs'
 import { appendFile, mkdir, realpath, stat } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = await realpath(fileURLToPath(new URL('../', import.meta.url)))
-const temporary = path.join(root, 'e2e', '.data', 'ci-temp')
+// Hosted Windows workspaces live on D:\a where D:\ grants broad write ACLs that fail strict
+// ancestor-chain private-storage checks, while default TEMP uses an 8.3 RUNNER~1 alias.
+// Resolving os.tmpdir() via native realpath yields the canonical long path under C:\Users\<user>\AppData\Local\Temp.
+const baseTemp = process.platform === 'win32'
+  ? realpathSync.native(os.tmpdir())
+  : path.join(root, 'e2e', '.data')
+const temporary = path.join(baseTemp, 'fy1sync-ci-temp')
 await mkdir(temporary, { recursive: true })
-// RUNNER~1 is an alias on hosted Windows. Strict private-path tests need a canonical root.
-const canonical = await realpath(temporary)
+const canonical = process.platform === 'win32' ? realpathSync.native(temporary) : await realpath(temporary)
 const ffmpeg = path.join(root, '.packaging', 'tools', 'ffmpeg', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg')
 const ffprobe = path.join(root, '.packaging', 'tools', 'ffmpeg', process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe')
 if (!(await stat(ffmpeg)).isFile()) throw new Error('CI 媒体工具尚未准备')
