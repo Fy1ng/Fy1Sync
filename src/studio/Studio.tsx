@@ -1283,6 +1283,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
             <QuickDanmakuBar
               open={quickDanmakuOpen}
               focusToken={quickDanmakuFocusToken}
+              stageRef={theater}
               onOpenChange={setQuickDanmakuOpen}
               onOpenSettings={openSettings}
               onPointerHoverChange={setOnChrome}

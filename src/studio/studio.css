@@ -639,7 +639,7 @@ button {
   container-name: theater;
 }
 
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open], .quick-say[data-open='true'])) {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open], .quick-say[data-open='true'], .quick-say[data-dragging='true'])) {
   cursor: none;
 }
 
@@ -684,15 +684,15 @@ button {
   transition: opacity 220ms var(--ease), transform 220ms var(--ease), width 160ms var(--ease), max-width 180ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease);
 }
 
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false'] .quick-say-tab) {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab) {
   opacity: 0;
   pointer-events: none;
 }
 
 /* Override explicit pointer-events: auto on bar children while chrome is hidden or a floating window is being dragged. */
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false'] .quick-say-tab) *,
-.studio .theater:has([data-window-dragging]) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false'] .quick-say-tab),
-.studio .theater:has([data-window-dragging]) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false'] .quick-say-tab) * {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab) *,
+.studio .theater:is([data-window-dragging], :has([data-window-dragging])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab),
+.studio .theater:is([data-window-dragging], :has([data-window-dragging])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab) * {
   pointer-events: none;
 }
 
@@ -709,9 +709,14 @@ button {
   transform: translate(100%, -50%);
 }
 
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .quick-say[data-open='false'] .quick-say-tab {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .quick-say[data-open='false'][data-anchor='right']:not([data-dragging='true']) .quick-say-tab {
   animation: none;
   transform: translateX(100%);
+}
+
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .quick-say[data-open='false'][data-anchor='free']:not([data-dragging='true']) .quick-say-tab {
+  animation: none;
+  transform: scale(0.9);
 }
 
 /* Drop idle backdrop-filter passes and blinking dots while chrome is hidden above fullscreen video. */
@@ -824,9 +829,10 @@ button {
   }
 }
 
-/* ---------- right-edge quick danmaku bar ---------- */
+/* ---------- right-edge / floating quick danmaku bar ---------- */
 
 .studio .quick-say {
+  --qs-scale: 1;
   position: absolute;
   right: 0;
   bottom: calc(var(--bar-clearance, 92px) + 18px);
@@ -836,29 +842,48 @@ button {
   pointer-events: none;
 }
 
+.studio .quick-say[data-dragging='true'] {
+  user-select: none;
+}
+
+.studio .quick-say[data-dragging='true'] :is(.quick-say-tab, .quick-say-panel) {
+  animation: none;
+  transition: none;
+}
+
 .studio .quick-say-tab {
   position: relative;
   display: inline-flex;
   align-items: center;
   gap: 0;
-  height: 40px;
-  padding: 0 9px 0 11px;
+  height: calc(40px * var(--qs-scale));
+  padding: 0 calc(9px * var(--qs-scale)) 0 calc(11px * var(--qs-scale));
   color: var(--chalk);
   background: rgb(20 20 24 / 86%);
   backdrop-filter: blur(16px);
   border: 1px solid var(--line-2);
   border-right: 0;
-  border-radius: 12px 0 0 12px;
+  border-radius: calc(12px * var(--qs-scale)) 0 0 calc(12px * var(--qs-scale));
   box-shadow: -4px 8px 24px rgb(0 0 0 / 38%);
   pointer-events: auto;
   overflow: hidden;
+  user-select: none;
+  touch-action: none;
   will-change: transform, opacity;
   animation: quick-say-tab-in 200ms var(--ease) 70ms backwards;
 }
 
+.studio .quick-say[data-anchor='free'] .quick-say-tab {
+  padding: 0 calc(13px * var(--qs-scale)) 0 calc(11px * var(--qs-scale));
+  border-right: 1px solid var(--line-2);
+  border-radius: 999px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 42%);
+  animation: quick-say-float-in 180ms var(--ease) 40ms backwards;
+}
+
 .studio .quick-say-tab .icon {
-  width: 16px;
-  height: 16px;
+  width: calc(16px * var(--qs-scale));
+  height: calc(16px * var(--qs-scale));
   flex: none;
 }
 
@@ -866,22 +891,33 @@ button {
   display: inline-block;
   max-width: 0;
   opacity: 0;
-  font-size: 12px;
+  font-size: calc(12px * var(--qs-scale));
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   transition: max-width 180ms var(--ease), opacity 140ms var(--ease), margin-left 180ms var(--ease);
 }
 
+.studio .quick-say[data-anchor='free'] .quick-say-tab-label,
+.studio .quick-say[data-dragging='true'] .quick-say-tab-label {
+  max-width: calc(64px * var(--qs-scale));
+  margin-left: calc(6px * var(--qs-scale));
+  opacity: 1;
+}
+
 .studio .quick-say-tab:is(:hover, :focus-visible) {
-  padding-right: 12px;
+  padding-right: calc(12px * var(--qs-scale));
   background: rgb(32 32 38 / 92%);
   border-color: rgb(255 255 255 / 22%);
 }
 
+.studio .quick-say[data-anchor='free'] .quick-say-tab:is(:hover, :focus-visible) {
+  padding-right: calc(13px * var(--qs-scale));
+}
+
 .studio .quick-say-tab:is(:hover, :focus-visible) .quick-say-tab-label {
-  max-width: 48px;
-  margin-left: 6px;
+  max-width: calc(64px * var(--qs-scale));
+  margin-left: calc(6px * var(--qs-scale));
   opacity: 1;
 }
 
@@ -889,12 +925,18 @@ button {
   background: rgb(42 42 48 / 95%);
 }
 
+.studio .quick-say[data-dragging='true'] .quick-say-tab {
+  cursor: grabbing;
+  background: rgb(42 42 48 / 95%);
+  border-color: rgb(255 255 255 / 26%);
+}
+
 .studio .quick-say-draft-dot {
   position: absolute;
-  top: 7px;
-  left: 7px;
-  width: 6px;
-  height: 6px;
+  top: calc(7px * var(--qs-scale));
+  left: calc(7px * var(--qs-scale));
+  width: calc(6px * var(--qs-scale));
+  height: calc(6px * var(--qs-scale));
   border-radius: 50%;
   background: var(--drift);
   box-shadow: 0 0 0 2px rgb(20 20 24 / 90%);
@@ -907,20 +949,43 @@ button {
   }
 }
 
+@keyframes quick-say-float-in {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+}
+
 .studio .quick-say-panel {
   position: relative;
   width: min(418px, calc(100cqw - 16px));
-  padding: 10px 10px 9px;
+  max-width: calc(100cqw - 8px);
+  padding: calc(10px * var(--qs-scale)) calc(10px * var(--qs-scale)) calc(9px * var(--qs-scale));
+  font-size: calc(13px * var(--qs-scale));
   background: rgb(18 18 22 / 90%);
   backdrop-filter: blur(20px);
   border: 1px solid var(--line-2);
   border-right: 0;
-  border-radius: 14px 0 0 14px;
+  border-radius: calc(14px * var(--qs-scale)) 0 0 calc(14px * var(--qs-scale));
   box-shadow: -8px 14px 36px rgb(0 0 0 / 52%);
   pointer-events: auto;
-  overflow: hidden;
+  overflow: visible;
   transform-origin: right center;
   animation: quick-say-panel-in 210ms var(--ease-spring) backwards;
+}
+
+.studio .quick-say[data-anchor='free'] .quick-say-panel {
+  max-width: calc(100cqw - 16px);
+  border-right: 1px solid var(--line-2);
+  border-radius: calc(14px * var(--qs-scale));
+  box-shadow: 0 14px 36px rgb(0 0 0 / 55%);
+  transform-origin: center center;
+  animation: quick-say-float-in 190ms var(--ease-spring) backwards;
+}
+
+.studio .quick-say[data-dragging='true'] .quick-say-panel {
+  border-color: rgb(255 255 255 / 26%);
+  box-shadow: 0 18px 44px rgb(0 0 0 / 62%);
 }
 
 @keyframes quick-say-panel-in {
@@ -928,6 +993,14 @@ button {
     opacity: 0;
     transform: translate3d(28px, 0, 0) scale(0.97);
   }
+}
+
+.studio .quick-say-countdown-track {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .studio .quick-say-countdown {
@@ -950,27 +1023,63 @@ button {
 .studio .quick-say-form {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: calc(6px * var(--qs-scale));
+}
+
+.studio .quick-say-form .quick-say-reply {
+  padding: calc(2px * var(--qs-scale)) calc(6px * var(--qs-scale));
+  font-size: calc(11px * var(--qs-scale));
+  border-radius: calc(8px * var(--qs-scale));
+  user-select: none;
 }
 
 .studio .quick-say-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: calc(6px * var(--qs-scale));
   min-width: 0;
+}
+
+.studio .quick-say-grip {
+  flex: none;
+  width: calc(18px * var(--qs-scale));
+  height: calc(30px * var(--qs-scale));
+  margin-left: calc(-2px * var(--qs-scale));
+  border-radius: calc(8px * var(--qs-scale));
+  color: var(--ash-2);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.studio .quick-say-grip .icon {
+  width: calc(15px * var(--qs-scale));
+  height: calc(15px * var(--qs-scale));
+}
+
+.studio .quick-say-grip:hover {
+  color: var(--chalk);
+  background: rgb(255 255 255 / 8%);
+}
+
+.studio .quick-say[data-dragging='true'] .quick-say-grip {
+  cursor: grabbing;
+  color: var(--chalk);
+  background: rgb(255 255 255 / 12%);
 }
 
 .studio .quick-say-row textarea {
   flex: 1 1 auto;
   min-width: 0;
-  height: 34px;
-  padding: 6px 12px;
+  height: calc(34px * var(--qs-scale));
+  padding: calc(6px * var(--qs-scale)) calc(12px * var(--qs-scale));
+  font-size: calc(13px * var(--qs-scale));
   resize: none;
   overflow: hidden;
-  line-height: 20px;
+  line-height: calc(20px * var(--qs-scale));
   background: rgb(255 255 255 / 7%);
   border: 1px solid var(--line-2);
-  border-radius: 17px;
+  border-radius: calc(17px * var(--qs-scale));
   outline: none;
   transition: border-color 140ms var(--ease), background 140ms var(--ease);
 }
@@ -986,31 +1095,36 @@ button {
 
 .studio .quick-say-row .say-emote-btn {
   flex: none;
-  width: 32px;
-  height: 32px;
-  border-radius: 16px;
+  width: calc(32px * var(--qs-scale));
+  height: calc(32px * var(--qs-scale));
+  border-radius: 50%;
 }
 
-.studio .quick-say-send {
+.studio .quick-say-row .say-emote-btn .icon {
+  width: calc(16px * var(--qs-scale));
+  height: calc(16px * var(--qs-scale));
+}
+
+.studio .quick-say-row .quick-say-send {
   flex: none;
-  height: 34px;
-  min-width: 52px;
-  padding: 0 12px;
-  font-size: 12px;
-  border-radius: 17px;
+  height: calc(34px * var(--qs-scale));
+  min-width: calc(52px * var(--qs-scale));
+  padding: 0 calc(12px * var(--qs-scale));
+  font-size: calc(12px * var(--qs-scale));
+  border-radius: calc(17px * var(--qs-scale));
 }
 
 .studio .quick-say-tool {
   flex: none;
-  width: 30px;
-  height: 30px;
-  border-radius: 15px;
+  width: calc(30px * var(--qs-scale));
+  height: calc(30px * var(--qs-scale));
+  border-radius: 50%;
   color: var(--ash);
 }
 
 .studio .quick-say-tool .icon {
-  width: 16px;
-  height: 16px;
+  width: calc(16px * var(--qs-scale));
+  height: calc(16px * var(--qs-scale));
 }
 
 .studio .quick-say-tool:hover:not(:disabled) {
@@ -1032,24 +1146,105 @@ button {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 10px;
-  padding-left: 4px;
-  font-size: 11px;
+  gap: calc(4px * var(--qs-scale)) calc(10px * var(--qs-scale));
+  padding-left: calc(4px * var(--qs-scale));
+  font-size: calc(11px * var(--qs-scale));
   color: var(--ash-2);
+  user-select: none;
+  cursor: grab;
+}
+
+.studio .quick-say[data-dragging='true'] .quick-say-meta {
+  cursor: grabbing;
+}
+
+.studio .quick-say-form .say-note {
+  font-size: calc(11px * var(--qs-scale));
 }
 
 .studio .quick-say-gate {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: calc(8px * var(--qs-scale));
+  font-size: calc(12px * var(--qs-scale));
+  user-select: none;
 }
 
 .studio .quick-say-gate-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: calc(6px * var(--qs-scale));
   flex: none;
+}
+
+/* Edge and corner resize handles on the expanded quick-danmaku bar. */
+.studio .quick-say-handles {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.studio .quick-say-handle {
+  position: absolute;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.studio .quick-say-handle:is([data-handle='n'], [data-handle='s']) {
+  left: 10px;
+  right: 10px;
+  height: 8px;
+  cursor: ns-resize;
+}
+
+.studio .quick-say-handle[data-handle='n'] { top: -5px; }
+.studio .quick-say-handle[data-handle='s'] { bottom: -5px; }
+
+.studio .quick-say-handle:is([data-handle='e'], [data-handle='w']) {
+  top: 10px;
+  bottom: 10px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.studio .quick-say-handle[data-handle='e'] { right: -5px; }
+.studio .quick-say-handle[data-handle='w'] { left: -5px; }
+
+.studio .quick-say-handle:is([data-handle='nw'], [data-handle='ne'], [data-handle='sw'], [data-handle='se']) {
+  width: 14px;
+  height: 14px;
+}
+
+.studio .quick-say-handle[data-handle='nw'] { top: -5px; left: -5px; cursor: nwse-resize; }
+.studio .quick-say-handle[data-handle='ne'] { top: -5px; right: -5px; cursor: nesw-resize; }
+.studio .quick-say-handle[data-handle='sw'] { bottom: -5px; left: -5px; cursor: nesw-resize; }
+.studio .quick-say-handle[data-handle='se'] { bottom: -5px; right: -5px; cursor: nwse-resize; }
+
+.studio .quick-say-handle:is([data-handle='nw'], [data-handle='ne'], [data-handle='sw'], [data-handle='se'])::after {
+  content: '';
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  box-sizing: border-box;
+  border-color: rgb(255 255 255 / 78%);
+  border-style: solid;
+  border-width: 0;
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 85%));
+  opacity: 0;
+  transition: opacity 150ms var(--ease);
+  pointer-events: none;
+}
+
+.studio .quick-say-handle[data-handle='nw']::after { top: 4px; left: 4px; border-top-width: 1.5px; border-left-width: 1.5px; }
+.studio .quick-say-handle[data-handle='ne']::after { top: 4px; right: 4px; border-top-width: 1.5px; border-right-width: 1.5px; }
+.studio .quick-say-handle[data-handle='sw']::after { bottom: 4px; left: 4px; border-bottom-width: 1.5px; border-left-width: 1.5px; }
+.studio .quick-say-handle[data-handle='se']::after { bottom: 4px; right: 4px; border-bottom-width: 1.5px; border-right-width: 1.5px; }
+
+.studio .quick-say-panel:is(:hover, :focus-within) .quick-say-handle::after,
+.studio .quick-say[data-dragging='true'] .quick-say-handle::after {
+  opacity: 1;
 }
 
 .studio .danmaku-launch-layer {

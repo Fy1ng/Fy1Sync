@@ -15,11 +15,18 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createChatAnimationDeferrer } from '../app/hooks'
 import { remember } from '../app/remembered'
 import { useSessionSnapshot } from '../app/SessionContext'
 import { shortcutTitle } from '../app/shortcuts'
 import type { BilibiliReplyTarget } from '../core/bilibiliMessage'
 import { ErrorDetailsButton, ErrorText } from '../ui/ErrorDetails'
+import {
+  DRAG_THRESHOLD_PX,
+  RELEASE_DANMAKU_HOVER_EVENT,
+  RESIZE_HANDLES,
+  type ResizeHandle,
+} from '../ui/floatingWindow'
 import { BilibiliEmotePicker, type EmotePopoverControl } from './BilibiliEmotePicker'
 import { useComposer } from './composer'
 import {
@@ -37,13 +44,31 @@ import { BrowserImportButton } from './login/BrowserLoginImport'
 import { canAnimateElement, EASE_SPRING } from './motion'
 import { isBilibiliSendRoom } from './platformChatSupport'
 import { usePlatformComposer } from './platformComposerContext'
+import {
+  clearQuickDanmakuLayout,
+  computeQuickDanmakuPlacedPosition,
+  layoutFromStageRect,
+  loadQuickDanmakuLayout,
+  QUICK_DANMAKU_DEFAULT_WIDTH,
+  resolveQuickDanmakuRenderMetrics,
+  RIGHT_DOCKED_RESIZE_HANDLES,
+  saveQuickDanmakuLayout,
+  stepQuickDanmakuMove,
+  stepQuickDanmakuResize,
+  type QuickDanmakuAnchor,
+  type QuickDanmakuLayout,
+  type QuickDanmakuResizePreview,
+  type StageRect,
+} from './quickDanmakuLayout'
 import type { SettingsSection, SettingsTarget } from './SettingsSheet'
 import { deliveryText } from './useStudioComposer'
 
 export const QUICK_DANMAKU_IDLE_MS = 3000
 
-const EXPANDED_ESTIMATE_WIDTH = 418
-const EXPANDED_ESTIMATE_HEIGHT = 48
+const EXPANDED_ESTIMATE_HEIGHT = 74
+const COLLAPSED_ESTIMATE_WIDTH = 92
+const COLLAPSED_ESTIMATE_HEIGHT = 40
+const PANEL_DRAG_IGNORE_SELECTOR = 'textarea, input, button, a, select, label, [role="button"], .quick-say-handle, .say-note'
 
 export function quickDanmakuPlatformForRoom(room: string | null | undefined): QuickDanmakuPlatform | null {
   if (!room) return null
@@ -66,12 +91,14 @@ const NOOP_SUBSCRIBE = () => () => {}
 export function QuickDanmakuBar({
   open,
   focusToken,
+  stageRef,
   onOpenChange,
   onOpenSettings,
   onPointerHoverChange,
 }: {
   open: boolean
   focusToken: number
+  stageRef?: React.RefObject<HTMLElement | null>
   onOpenChange: (open: boolean) => void
   onOpenSettings: (section?: SettingsSection, account?: SettingsTarget['account']) => void
   onPointerHoverChange?: (hovering: boolean) => void
@@ -86,6 +113,7 @@ export function QuickDanmakuBar({
   const launch = useDanmakuLaunch()
 
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const tabRef = useRef<HTMLButtonElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const boxRef = useRef<HTMLTextAreaElement | null>(null)
   const emoteControlRef = useRef<EmotePopoverControl | null>(null)
@@ -96,6 +124,35 @@ export function QuickDanmakuBar({
   const [sentSinceOpen, setSentSinceOpen] = useState(false)
   const [emoteOpen, setEmoteOpen] = useState(false)
   const [countdownSeq, setCountdownSeq] = useState(0)
+  const [stage, setStage] = useState({ width: 0, height: 0 })
+  const [elemSize, setElemSize] = useState({ width: 0, height: 0 })
+  const [savedLayout, setSavedLayout] = useState<QuickDanmakuLayout | null>(() => loadQuickDanmakuLayout())
+  const [moveDraft, setMoveDraft] = useState<{ anchor: QuickDanmakuAnchor; left: number; top: number } | null>(null)
+  const [resizeDraft, setResizeDraft] = useState<QuickDanmakuResizePreview | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const suppressTabClickRef = useRef(false)
+  const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const gestureRef = useRef<{
+    mode: 'move' | ResizeHandle
+    pointerId: number
+    startX: number
+    startY: number
+    stage: { width: number; height: number }
+    originRect: StageRect
+    originAnchor: QuickDanmakuAnchor
+    currentAnchor: QuickDanmakuAnchor
+    originWidth: number
+    originScale: number
+    savedWidth: number
+    savedScale: number
+    started: boolean
+    resized: boolean
+    fromTab: boolean
+    captureTarget: HTMLElement | null
+    latestMove: { anchor: QuickDanmakuAnchor; left: number; top: number } | null
+    latestResize: QuickDanmakuResizePreview | null
+    frame: number | null
+  } | null>(null)
   const subscribeRecovery = useCallback(
     (listener: () => void) => (launch ? launch.subscribeRecovery(listener) : NOOP_SUBSCRIBE()),
     [launch],
@@ -169,8 +226,163 @@ export function QuickDanmakuBar({
     }
   }, [onOpenChange])
 
-  // Reset transient per-open flags on close or room switch (never wipe a pending recovery banner on open!).
+  const resolveStageNode = useCallback((): HTMLElement | null => {
+    if (stageRef?.current) return stageRef.current
+    const parent = rootRef.current?.offsetParent
+    return parent instanceof HTMLElement ? parent : null
+  }, [stageRef])
+
+  const clearDragAttributes = useCallback(() => {
+    resolveStageNode()?.removeAttribute('data-window-dragging')
+    const root = rootRef.current
+    if (root) {
+      root.removeAttribute('data-dragging')
+      root.style.transform = ''
+    }
+  }, [resolveStageNode])
+
+  const finishGesture = useCallback((commitChanges: boolean, expectedPointerId?: number): void => {
+    const state = gestureRef.current
+    if (!state) return
+    if (expectedPointerId !== undefined && state.pointerId !== expectedPointerId) return
+    gestureRef.current = null
+    if (state.frame !== null) cancelAnimationFrame(state.frame)
+    clearDragAttributes()
+    setDragging(false)
+    setMoveDraft(null)
+    setResizeDraft(null)
+
+    if (!commitChanges || !state.started) {
+      if (state.fromTab) {
+        suppressTabClickRef.current = false
+        if (suppressTimerRef.current !== null) {
+          clearTimeout(suppressTimerRef.current)
+          suppressTimerRef.current = null
+        }
+      }
+      return
+    }
+
+    if (state.mode === 'move' && state.latestMove) {
+      const rootNode = rootRef.current
+      const measuredW = rootNode && rootNode.offsetWidth > 0 ? rootNode.offsetWidth : state.originRect.width
+      const measuredH = rootNode && rootNode.offsetHeight > 0 ? rootNode.offsetHeight : state.originRect.height
+      const finalLayout = layoutFromStageRect(
+        { left: state.latestMove.left, top: state.latestMove.top, width: measuredW, height: measuredH },
+        state.stage,
+        state.latestMove.anchor,
+        state.savedWidth,
+        state.savedScale,
+      )
+      setSavedLayout(finalLayout)
+      saveQuickDanmakuLayout(finalLayout)
+      if (state.fromTab) {
+        suppressTabClickRef.current = true
+        if (suppressTimerRef.current !== null) clearTimeout(suppressTimerRef.current)
+        suppressTimerRef.current = setTimeout(() => {
+          suppressTabClickRef.current = false
+          suppressTimerRef.current = null
+        }, 0)
+      }
+      return
+    }
+
+    if (state.mode !== 'move' && state.resized && state.latestResize) {
+      const latest = state.latestResize
+      const rootNode = rootRef.current
+      const panelNode = panelRef.current
+      if (rootNode) rootNode.style.setProperty('--qs-scale', String(latest.scale))
+      if (panelNode) panelNode.style.width = `${latest.width}px`
+      const estHeight = Math.max(
+        1,
+        Math.round(state.originRect.height * (latest.scale / state.originScale)),
+      )
+      const measuredH = rootNode && rootNode.offsetHeight > 0 ? rootNode.offsetHeight : estHeight
+      const finalLeft = latest.left !== undefined
+        ? latest.left
+        : latest.right !== undefined
+          ? state.stage.width - latest.right - latest.width
+          : state.originRect.left
+      const finalTop = latest.top !== undefined
+        ? latest.top
+        : latest.bottom !== undefined
+          ? state.stage.height - latest.bottom - measuredH
+          : state.originRect.top
+      const commitScale = state.mode === 'w' || state.mode === 'e' ? state.savedScale : latest.scale
+      const finalLayout = layoutFromStageRect(
+        { left: finalLeft, top: finalTop, width: latest.width, height: measuredH },
+        state.stage,
+        latest.anchor,
+        latest.width,
+        commitScale,
+      )
+      setSavedLayout(finalLayout)
+      saveQuickDanmakuLayout(finalLayout)
+    }
+  }, [clearDragAttributes])
+
+  // Observe stage dimensions (useLayoutEffect avoids a 1-frame jump on mount when a saved layout exists).
+  useLayoutEffect(() => {
+    const node = resolveStageNode()
+    if (!node) return
+    const measure = (): void => {
+      const width = node.clientWidth
+      const height = node.clientHeight
+      setStage(current => (current.width === width && current.height === height ? current : { width, height }))
+    }
+    const deferrer = createChatAnimationDeferrer(() => resolveStageNode(), measure)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return () => deferrer.cancel()
+    const observer = new ResizeObserver(deferrer.runOrDefer)
+    observer.observe(node)
+    return () => { deferrer.cancel(); observer.disconnect() }
+  }, [resolveStageNode, platform])
+
+  const activeAnchor: QuickDanmakuAnchor = resizeDraft?.anchor ?? moveDraft?.anchor ?? savedLayout?.anchor ?? 'right'
+  const renderMetrics = resizeDraft
+    ? { width: resizeDraft.width, scale: resizeDraft.scale }
+    : savedLayout
+      ? resolveQuickDanmakuRenderMetrics(savedLayout, stage)
+      : { width: QUICK_DANMAKU_DEFAULT_WIDTH, scale: 1 }
+
+  const activeAnchorRef = useRef(activeAnchor)
+  activeAnchorRef.current = activeAnchor
+  const renderMetricsRef = useRef(renderMetrics)
+  renderMetricsRef.current = renderMetrics
+  const savedLayoutRef = useRef(savedLayout)
+  savedLayoutRef.current = savedLayout
+
+  // Measure our own untransformed layout box so collapsed <-> expanded and error banners stay clamped in-bounds.
+  const measureOwnSize = useCallback((): void => {
+    if (gestureRef.current?.started) return
+    const node = rootRef.current
+    if (!node) return
+    const width = node.offsetWidth
+    const height = node.offsetHeight
+    if (width <= 0 && height <= 0) return
+    setElemSize(current => {
+      if (!openRef.current && activeAnchorRef.current === 'right' && current.height === height && current.width > 0) {
+        return current
+      }
+      return current.width === width && current.height === height ? current : { width, height }
+    })
+  }, [])
+
+  useLayoutEffect(() => {
+    measureOwnSize()
+  }, [measureOwnSize, open, platform, writes, activeReplyTarget, unrestoredFailure, savedLayout, stage.width, stage.height])
+
   useEffect(() => {
+    const node = rootRef.current
+    if (!node || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measureOwnSize)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [measureOwnSize, platform])
+
+  // Reset transient per-open flags and abort any in-flight drag on close or room switch.
+  useEffect(() => {
+    finishGesture(false)
     setSentSinceOpen(false)
     setEmoteOpen(false)
     if (open) {
@@ -179,7 +391,7 @@ export function QuickDanmakuBar({
       composingRef.current = false
       setComposing(false)
     }
-  }, [open, danmaku.room, onPointerHoverChange])
+  }, [open, danmaku.room, onPointerHoverChange, finishGesture])
 
   // Focus textarea when opened or when focusToken bumps (shortcut / reply / boomerang return).
   useEffect(() => {
@@ -193,8 +405,240 @@ export function QuickDanmakuBar({
     return () => cancelAnimationFrame(frame)
   }, [open, focusToken, platform])
 
-  // Cancel any catch bounce animation on unmount.
-  useEffect(() => () => { catchAnimRef.current?.cancel() }, [])
+  // Cancel any catch bounce animation or active drag gesture on unmount.
+  useEffect(() => () => {
+    catchAnimRef.current?.cancel()
+    if (gestureRef.current?.frame != null) cancelAnimationFrame(gestureRef.current.frame)
+    if (suppressTimerRef.current !== null) clearTimeout(suppressTimerRef.current)
+    gestureRef.current = null
+    clearDragAttributes()
+  }, [clearDragAttributes])
+
+  const markDragging = useCallback((): void => {
+    resolveStageNode()?.setAttribute('data-window-dragging', 'true')
+    rootRef.current?.setAttribute('data-dragging', 'true')
+    setDragging(true)
+    setSentSinceOpen(false)
+    window.dispatchEvent(new Event(RELEASE_DANMAKU_HOVER_EVENT))
+  }, [resolveStageNode])
+
+  const stepGesture = useCallback((clientX: number, clientY: number): void => {
+    const state = gestureRef.current
+    if (!state) return
+    const dxPx = clientX - state.startX
+    const dyPx = clientY - state.startY
+
+    if (state.mode === 'move') {
+      if (!state.started) {
+        if (Math.hypot(dxPx, dyPx) < DRAG_THRESHOLD_PX) return
+        state.started = true
+        if (state.fromTab) suppressTabClickRef.current = true
+        try { state.captureTarget?.setPointerCapture?.(state.pointerId) } catch { /* Window listeners remain active. */ }
+        catchAnimRef.current?.cancel()
+        markDragging()
+        setMoveDraft({
+          anchor: state.originAnchor,
+          left: state.originRect.left,
+          top: state.originRect.top,
+        })
+      }
+      const next = stepQuickDanmakuMove(state.originRect, state.currentAnchor, dxPx, dyPx, state.stage)
+      const anchorChanged = next.anchor !== state.currentAnchor
+      state.currentAnchor = next.anchor
+      state.latestMove = next
+      const rootNode = rootRef.current
+      if (rootNode) {
+        rootNode.style.transform = `translate3d(${next.left - state.originRect.left}px, ${next.top - state.originRect.top}px, 0)`
+      }
+      if (anchorChanged) {
+        setMoveDraft({
+          anchor: next.anchor,
+          left: state.originRect.left,
+          top: state.originRect.top,
+        })
+      }
+      return
+    }
+
+    if (dxPx === 0 && dyPx === 0 && !state.resized) return
+    state.resized = true
+    const preview = stepQuickDanmakuResize(
+      state.originRect,
+      { anchor: state.originAnchor, width: state.originWidth, scale: state.originScale },
+      state.mode,
+      dxPx,
+      dyPx,
+      state.stage,
+    )
+    state.latestResize = preview
+    state.frame ??= requestAnimationFrame(() => {
+      state.frame = null
+      if (gestureRef.current === state && state.latestResize) {
+        setResizeDraft(state.latestResize)
+      }
+    })
+  }, [markDragging])
+
+  const gestureHandlersRef = useRef({ stepGesture, finishGesture })
+  gestureHandlersRef.current = { stepGesture, finishGesture }
+
+  // Window-level listeners ensure fast pointer flicks outside the bar never drop a drag or resize.
+  useEffect(() => {
+    const onMove = (event: PointerEvent): void => {
+      if (gestureRef.current && gestureRef.current.pointerId === event.pointerId) {
+        gestureHandlersRef.current.stepGesture(event.clientX, event.clientY)
+      }
+    }
+    const onUp = (event: PointerEvent): void => {
+      if (gestureRef.current && gestureRef.current.pointerId === event.pointerId) {
+        gestureHandlersRef.current.stepGesture(event.clientX, event.clientY)
+        gestureHandlersRef.current.finishGesture(true, event.pointerId)
+      }
+    }
+    const onCancel = (event: PointerEvent): void => {
+      if (gestureRef.current && gestureRef.current.pointerId === event.pointerId) {
+        gestureHandlersRef.current.finishGesture(false, event.pointerId)
+      }
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onCancel)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onCancel)
+    }
+  }, [])
+
+  const readStageAndOriginRect = useCallback((): { stageSize: { width: number; height: number }; originRect: StageRect } | null => {
+    const stageNode = resolveStageNode()
+    const rootNode = rootRef.current
+    if (!stageNode || !rootNode) return null
+    const stageRect = stageNode.getBoundingClientRect()
+    const stageW = stageRect.width > 0 ? stageRect.width : stageNode.clientWidth
+    const stageH = stageRect.height > 0 ? stageRect.height : stageNode.clientHeight
+    if (stageW <= 0 || stageH <= 0) return null
+
+    const rootRect = rootNode.getBoundingClientRect()
+    if (rootRect.width > 0 && rootRect.height > 0) {
+      return {
+        stageSize: { width: stageW, height: stageH },
+        originRect: {
+          left: rootRect.left - stageRect.left,
+          top: rootRect.top - stageRect.top,
+          width: rootRect.width,
+          height: rootRect.height,
+        },
+      }
+    }
+
+    const metrics = renderMetricsRef.current
+    const fallbackW = openRef.current ? metrics.width : Math.round(COLLAPSED_ESTIMATE_WIDTH * metrics.scale)
+    const fallbackH = openRef.current ? Math.round(EXPANDED_ESTIMATE_HEIGHT * metrics.scale) : Math.round(COLLAPSED_ESTIMATE_HEIGHT * metrics.scale)
+    const saved = savedLayoutRef.current
+    if (saved) {
+      const pos = computeQuickDanmakuPlacedPosition(saved, { width: stageW, height: stageH }, { width: fallbackW, height: fallbackH })
+      return {
+        stageSize: { width: stageW, height: stageH },
+        originRect: {
+          left: pos.left ?? Math.max(0, stageW - fallbackW),
+          top: pos.top,
+          width: fallbackW,
+          height: fallbackH,
+        },
+      }
+    }
+    return {
+      stageSize: { width: stageW, height: stageH },
+      originRect: {
+        left: Math.max(0, stageW - fallbackW),
+        top: Math.max(8, stageH - 110 - fallbackH),
+        width: fallbackW,
+        height: fallbackH,
+      },
+    }
+  }, [resolveStageNode])
+
+  const beginMove = useCallback((event: React.PointerEvent<HTMLElement>, captureTarget: HTMLElement | null, fromTab: boolean): void => {
+    if (event.button !== 0 || gestureRef.current) return
+    const measured = readStageAndOriginRect()
+    if (!measured) return
+    catchAnimRef.current?.cancel()
+    const metrics = renderMetricsRef.current
+    const saved = savedLayoutRef.current
+    const currentAnchor = activeAnchorRef.current
+    gestureRef.current = {
+      mode: 'move',
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      stage: measured.stageSize,
+      originRect: measured.originRect,
+      originAnchor: currentAnchor,
+      currentAnchor,
+      originWidth: metrics.width,
+      originScale: metrics.scale,
+      savedWidth: saved?.width ?? QUICK_DANMAKU_DEFAULT_WIDTH,
+      savedScale: saved?.scale ?? 1,
+      started: false,
+      resized: false,
+      fromTab,
+      captureTarget,
+      latestMove: null,
+      latestResize: null,
+      frame: null,
+    }
+  }, [readStageAndOriginRect])
+
+  const beginResize = useCallback((handle: ResizeHandle) => (event: React.PointerEvent<HTMLElement>): void => {
+    if (event.button !== 0 || gestureRef.current) return
+    const measured = readStageAndOriginRect()
+    if (!measured) return
+    event.preventDefault()
+    event.stopPropagation()
+    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* Window listeners remain active. */ }
+    catchAnimRef.current?.cancel()
+    const metrics = renderMetricsRef.current
+    const saved = savedLayoutRef.current
+    const currentAnchor = activeAnchorRef.current
+    const initial = stepQuickDanmakuResize(
+      measured.originRect,
+      { anchor: currentAnchor, width: metrics.width, scale: metrics.scale },
+      handle,
+      0,
+      0,
+      measured.stageSize,
+    )
+    markDragging()
+    setResizeDraft(initial)
+    gestureRef.current = {
+      mode: handle,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      stage: measured.stageSize,
+      originRect: measured.originRect,
+      originAnchor: currentAnchor,
+      currentAnchor,
+      originWidth: metrics.width,
+      originScale: metrics.scale,
+      savedWidth: saved?.width ?? QUICK_DANMAKU_DEFAULT_WIDTH,
+      savedScale: saved?.scale ?? 1,
+      started: true,
+      resized: false,
+      fromTab: false,
+      captureTarget: event.currentTarget,
+      latestMove: null,
+      latestResize: initial,
+      frame: null,
+    }
+  }, [markDragging, readStageAndOriginRect])
+
+  const resetLayout = useCallback((): void => {
+    finishGesture(false)
+    clearQuickDanmakuLayout()
+    setSavedLayout(null)
+  }, [finishGesture])
 
   const triggerCatchBounce = useCallback(() => {
     const target = panelRef.current ?? rootRef.current
@@ -234,16 +678,40 @@ export function QuickDanmakuBar({
     if (liveInput) return liveInput
     const rootBox = readScreenBox(rootRef.current)
     if (!rootBox) return null
-    // When collapsed, estimate where the expanded textarea will land (flush right, same bottom).
-    const right = rootBox.left + rootBox.width
-    const left = Math.max(12, right - EXPANDED_ESTIMATE_WIDTH)
-    return {
-      left: left + 46,
-      top: rootBox.top + Math.max(0, (rootBox.height - EXPANDED_ESTIMATE_HEIGHT) / 2),
-      width: Math.max(120, right - left - 150),
-      height: 34,
+    const metrics = renderMetricsRef.current
+    const scale = metrics.scale
+    const estWidth = metrics.width
+    const estHeight = Math.round(EXPANDED_ESTIMATE_HEIGHT * scale)
+    const saved = savedLayoutRef.current
+    const stageBox = readScreenBox(resolveStageNode())
+    if (saved && stageBox) {
+      const placed = computeQuickDanmakuPlacedPosition(
+        saved,
+        { width: stageBox.width, height: stageBox.height },
+        { width: estWidth, height: estHeight },
+      )
+      const panelLeft = placed.left !== undefined
+        ? stageBox.left + placed.left
+        : stageBox.left + stageBox.width - estWidth
+      const panelTop = stageBox.top + placed.top
+      return {
+        left: panelLeft + Math.round(62 * scale),
+        top: panelTop + Math.round(10 * scale),
+        width: Math.max(96, estWidth - Math.round(170 * scale)),
+        height: Math.round(34 * scale),
+      }
     }
-  }, [])
+    // Default CSS bottom-right anchored: expanded panel shares the collapsed tab's right and bottom edges.
+    const right = rootBox.left + rootBox.width
+    const left = Math.max(12, right - estWidth)
+    const panelTop = Math.max(8, rootBox.top + rootBox.height - estHeight)
+    return {
+      left: left + Math.round(62 * scale),
+      top: panelTop + Math.round(10 * scale),
+      width: Math.max(96, right - left - Math.round(170 * scale)),
+      height: Math.round(34 * scale),
+    }
+  }, [resolveStageNode])
 
   const latestCallbacksRef = useRef({
     onOpenChange,
@@ -311,10 +779,11 @@ export function QuickDanmakuBar({
     })
   }, [launch, platform])
 
-  // Auto-collapse grace timer: ticks ONLY after a send, while empty, unpinned, idle, and error-free.
+  // Auto-collapse grace timer: ticks ONLY after a send, while empty, unpinned, idle, not dragging, and error-free.
   // Explicitly ignores a stationary pointer left hovering on the Send button.
   const autoCollapseArmed = open
     && !pinned
+    && !dragging
     && sentSinceOpen
     && activeDraft.length === 0
     && !composing
@@ -526,23 +995,70 @@ export function QuickDanmakuBar({
     && bilibili.account.loginState !== 'unavailable' && bilibili.account.loginState !== 'authenticating',
   )
 
+  const effectiveElemSize = {
+    width: elemSize.width > 0 ? elemSize.width : (open ? renderMetrics.width : Math.round(COLLAPSED_ESTIMATE_WIDTH * renderMetrics.scale)),
+    height: elemSize.height > 0 ? elemSize.height : (open ? Math.round(EXPANDED_ESTIMATE_HEIGHT * renderMetrics.scale) : Math.round(COLLAPSED_ESTIMATE_HEIGHT * renderMetrics.scale)),
+  }
+
+  const rootStyle: React.CSSProperties = {
+    '--qs-scale': String(renderMetrics.scale),
+  } as React.CSSProperties
+
+  if (resizeDraft) {
+    rootStyle.left = resizeDraft.left !== undefined ? `${resizeDraft.left}px` : 'auto'
+    rootStyle.right = resizeDraft.right !== undefined ? `${resizeDraft.right}px` : 'auto'
+    rootStyle.top = resizeDraft.top !== undefined ? `${resizeDraft.top}px` : 'auto'
+    rootStyle.bottom = resizeDraft.bottom !== undefined ? `${resizeDraft.bottom}px` : 'auto'
+  } else if (moveDraft) {
+    rootStyle.left = `${moveDraft.left}px`
+    rootStyle.top = `${moveDraft.top}px`
+    rootStyle.right = 'auto'
+    rootStyle.bottom = 'auto'
+  } else if (savedLayout && stage.width > 0 && stage.height > 0) {
+    const pos = computeQuickDanmakuPlacedPosition(savedLayout, stage, effectiveElemSize)
+    rootStyle.left = pos.left !== undefined ? `${pos.left}px` : 'auto'
+    rootStyle.right = pos.right !== undefined ? `${pos.right}px` : 'auto'
+    rootStyle.top = `${pos.top}px`
+    rootStyle.bottom = 'auto'
+  }
+
+  const panelStyle: React.CSSProperties | undefined = resizeDraft || savedLayout
+    ? { width: `${renderMetrics.width}px` }
+    : undefined
+
+  const activeResizeHandles = activeAnchor === 'right' ? RIGHT_DOCKED_RESIZE_HANDLES : RESIZE_HANDLES
+
   return (
     <div
       ref={rootRef}
       className="quick-say"
       data-open={open ? 'true' : 'false'}
+      data-anchor={activeAnchor}
+      data-placed={savedLayout ? 'true' : undefined}
+      data-dragging={dragging ? 'true' : undefined}
       data-pinned={pinned ? 'true' : undefined}
+      style={rootStyle}
     >
       {!open ? (
         <button
+          ref={tabRef}
           type="button"
           className="quick-say-tab"
           aria-label="快捷发弹幕"
           aria-expanded={false}
-          title={tabTitle}
+          title={`${tabTitle} · 可拖动位置`}
           onPointerEnter={() => onPointerHoverChange?.(true)}
           onPointerLeave={() => onPointerHoverChange?.(false)}
-          onClick={() => onOpenChange(true)}
+          onPointerDown={event => beginMove(event, tabRef.current, true)}
+          onLostPointerCapture={event => finishGesture(true, event.pointerId)}
+          onClick={event => {
+            if (suppressTabClickRef.current) {
+              suppressTabClickRef.current = false
+              event.preventDefault()
+              return
+            }
+            onOpenChange(true)
+          }}
         >
           <Icon name="send" />
           <span className="quick-say-tab-label">发弹幕</span>
@@ -554,6 +1070,15 @@ export function QuickDanmakuBar({
           className="quick-say-panel"
           role="region"
           aria-label="快捷发弹幕"
+          style={panelStyle}
+          onPointerDown={event => {
+            if (event.button !== 0) return
+            const target = event.target
+            if (target instanceof Element && target.closest(PANEL_DRAG_IGNORE_SELECTOR)) return
+            event.preventDefault()
+            beginMove(event, panelRef.current, false)
+          }}
+          onLostPointerCapture={event => finishGesture(true, event.pointerId)}
           onKeyDown={event => {
             if (event.repeat && (event.key === 'Enter' || (event.key === ' ' && (event.target as HTMLElement | null)?.tagName === 'BUTTON'))) {
               event.preventDefault()
@@ -561,16 +1086,32 @@ export function QuickDanmakuBar({
           }}
         >
           {autoCollapseArmed && (
-            <span
-              key={countdownSeq}
-              className="quick-say-countdown"
-              aria-hidden="true"
-              style={{ '--quick-say-idle-ms': `${QUICK_DANMAKU_IDLE_MS}ms` } as React.CSSProperties}
-            />
+            <div className="quick-say-countdown-track" aria-hidden="true">
+              <span
+                key={countdownSeq}
+                className="quick-say-countdown"
+                style={{ '--quick-say-idle-ms': `${QUICK_DANMAKU_IDLE_MS}ms` } as React.CSSProperties}
+              />
+            </div>
           )}
 
           {platform === 'douyu' && !writes ? (
             <div className="quick-say-gate">
+              <button
+                type="button"
+                className="icon-btn quick-say-grip"
+                aria-label="拖动移动快捷发弹幕位置"
+                title="拖动移动位置 · 双击恢复默认位置与大小"
+                onMouseDown={event => event.preventDefault()}
+                onPointerDown={event => {
+                  event.stopPropagation()
+                  beginMove(event, event.currentTarget, false)
+                }}
+                onLostPointerCapture={event => finishGesture(true, event.pointerId)}
+                onDoubleClick={resetLayout}
+              >
+                <Icon name="grip" />
+              </button>
               <span className="muted">斗鱼发弹幕默认关闭，需开启实验性写操作</span>
               <div className="quick-say-gate-actions">
                 <button
@@ -612,6 +1153,22 @@ export function QuickDanmakuBar({
               )}
 
               <div className="quick-say-row">
+                <button
+                  type="button"
+                  className="icon-btn quick-say-grip"
+                  aria-label="拖动移动快捷发弹幕位置"
+                  title="拖动移动位置 · 双击恢复默认位置与大小"
+                  onMouseDown={event => event.preventDefault()}
+                  onPointerDown={event => {
+                    event.stopPropagation()
+                    beginMove(event, event.currentTarget, false)
+                  }}
+                  onLostPointerCapture={() => finishGesture(true)}
+                  onDoubleClick={resetLayout}
+                >
+                  <Icon name="grip" />
+                </button>
+
                 <button
                   type="button"
                   className={`icon-btn quick-say-tool${pinned ? ' is-active' : ''}`}
@@ -847,6 +1404,18 @@ export function QuickDanmakuBar({
               </>}
             </form>
           )}
+
+          <div className="quick-say-handles" aria-hidden="true">
+            {activeResizeHandles.map(handle => (
+              <span
+                key={handle}
+                className={`quick-say-handle quick-say-handle-${handle}`}
+                data-handle={handle}
+                onPointerDown={beginResize(handle)}
+                onLostPointerCapture={event => finishGesture(true, event.pointerId)}
+              />
+            ))}
+          </div>
         </div>
       )}
     </div>

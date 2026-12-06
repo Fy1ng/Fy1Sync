@@ -12,6 +12,19 @@ import type { HuyaSendState } from '../core/huyaMessage'
 import type { DouyuMessageOutcome } from '../../server/douyu/types'
 import { DanmakuLaunchController } from './danmakuLaunch'
 import { ScrollingLayer } from './danmakuLayer'
+import {
+  clearQuickDanmakuLayout,
+  computeQuickDanmakuPlacedPosition,
+  layoutFromStageRect,
+  loadQuickDanmakuLayout,
+  QUICK_DANMAKU_DEFAULT_WIDTH,
+  QUICK_DANMAKU_MAX_SCALE,
+  QUICK_DANMAKU_MIN_SCALE,
+  resolveQuickDanmakuRenderMetrics,
+  saveQuickDanmakuLayout,
+  stepQuickDanmakuMove,
+  stepQuickDanmakuResize,
+} from './quickDanmakuLayout'
 import { QUICK_DANMAKU_IDLE_MS } from './QuickDanmakuBar'
 import { Studio } from './Studio'
 
@@ -91,6 +104,7 @@ const DOUYIN_READY: DouyinSendState = {
 let invokeHandlers: Record<string, (payload?: unknown) => Promise<unknown> | unknown> = {}
 
 beforeEach(() => {
+  clearQuickDanmakuLayout()
   rafCallbacks = new Map()
   rafSeq = 0
   animations = []
@@ -173,6 +187,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  clearQuickDanmakuLayout()
   cleanup()
   while (sessions.length > 0) sessions.pop()?.dispose()
   if (originalAnimate) Object.defineProperty(HTMLElement.prototype, 'animate', originalAnimate)
@@ -756,5 +771,181 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     expect(screen.getByText(/上一条发送未完成：斗鱼频控拒收/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '覆盖重填' }))
     expect(drawerInput).toHaveValue('快发失败的旧句子')
+  })
+
+  it('applies right-edge magnetic snap hysteresis and preserves travel-fraction alignment across sizes', () => {
+    const stage = { width: 1280, height: 720 }
+    const origin = { left: 862, top: 536, width: 418, height: 74 }
+
+    // Small leftward wobble while sliding vertically along the right edge stays docked right.
+    const wobble = stepQuickDanmakuMove(origin, 'right', -18, -120, stage)
+    expect(wobble.anchor).toBe('right')
+    expect(wobble.left).toBe(862)
+    expect(wobble.top).toBe(416)
+
+    // Pulling leftward past the exit hysteresis detaches into free-floating mode.
+    const detached = stepQuickDanmakuMove(origin, 'right', -80, -100, stage)
+    expect(detached.anchor).toBe('free')
+    expect(detached.left).toBe(782)
+    expect(detached.top).toBe(436)
+
+    // Moving back within the enter snap distance magnetically re-docks flush right.
+    const resnapped = stepQuickDanmakuMove({ left: 782, top: 436, width: 418, height: 74 }, 'free', 68, 0, stage)
+    expect(resnapped.anchor).toBe('right')
+    expect(resnapped.left).toBe(862)
+
+    // Center-placed layout keeps both expanded panel and collapsed pill centered on resize.
+    const centered = layoutFromStageRect({ left: 431, top: 323, width: 418, height: 74 }, stage, 'free', 418, 1)
+    expect(centered.x).toBeCloseTo(0.5, 2)
+    expect(centered.y).toBeCloseTo(0.5, 2)
+    const collapsedPos = computeQuickDanmakuPlacedPosition(centered, { width: 1920, height: 1080 }, { width: 92, height: 40 })
+    expect(collapsedPos.left).toBe(Math.round((1920 - 92) / 2))
+    expect(collapsedPos.top).toBe(Math.round((1080 - 40) / 2))
+
+    // Narrow viewport safely clamps rendered width/scale without mutating persisted layout.
+    const clamped = resolveQuickDanmakuRenderMetrics({ anchor: 'free', width: 700, scale: 1.4 }, { width: 420, height: 300 })
+    expect(clamped.width).toBeLessThanOrEqual(404)
+    expect(clamped.scale).toBeGreaterThanOrEqual(QUICK_DANMAKU_MIN_SCALE)
+    expect(clamped.scale).toBeLessThanOrEqual(QUICK_DANMAKU_MAX_SCALE)
+  })
+
+  it('resizes width-only on horizontal edges and scales proportionally on vertical edges and corners', () => {
+    const stage = { width: 1280, height: 720 }
+    const origin = { left: 400, top: 400, width: 418, height: 74 }
+
+    // Left edge ('w') widens leftward without changing scale and pins the right edge.
+    const widerW = stepQuickDanmakuResize(origin, { anchor: 'free', width: 418, scale: 1 }, 'w', -100, 30, stage)
+    expect(widerW.scale).toBe(1)
+    expect(widerW.width).toBe(518)
+    expect(widerW.right).toBe(stage.width - (origin.left + origin.width))
+    expect(widerW.top).toBe(origin.top)
+
+    // Right edge ('e') narrows without changing scale and pins the left edge.
+    const narrowerE = stepQuickDanmakuResize(origin, { anchor: 'free', width: 418, scale: 1 }, 'e', -80, -40, stage)
+    expect(narrowerE.scale).toBe(1)
+    expect(narrowerE.width).toBe(338)
+    expect(narrowerE.left).toBe(origin.left)
+
+    // Top edge ('n') scales proportionally (both scale & width grow) while pinning bottom edge.
+    const tallerN = stepQuickDanmakuResize(origin, { anchor: 'right', width: 418, scale: 1 }, 'n', 0, -18.5, stage)
+    expect(tallerN.scale).toBeCloseTo(1.25, 2)
+    expect(tallerN.width).toBe(Math.round(418 * tallerN.scale))
+    expect(tallerN.right).toBe(0)
+    expect(tallerN.bottom).toBe(stage.height - (origin.top + origin.height))
+
+    // Top-left corner ('nw') scales proportionally while pinning bottom-right corner.
+    const cornerNW = stepQuickDanmakuResize(origin, { anchor: 'free', width: 418, scale: 1 }, 'nw', -83.6, -10, stage)
+    expect(cornerNW.scale).toBeCloseTo(1.2, 2)
+    expect(cornerNW.width).toBe(Math.round(418 * cornerNW.scale))
+    expect(cornerNW.right).toBe(stage.width - (origin.left + origin.width))
+    expect(cornerNW.bottom).toBe(stage.height - (origin.top + origin.height))
+  })
+
+  it('supports dragging collapsed tab, moving/resizing expanded bar, persisting layout, and double-click reset', async () => {
+    const { container } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+    const tab = screen.getByRole('button', { name: '快捷发弹幕' })
+    const quickSay = container.querySelector('.quick-say') as HTMLElement
+    expect(quickSay.dataset.anchor).toBe('right')
+
+    // 1) Drag collapsed tab leftward -> detaches into free-floating mode WITHOUT opening on trailing click.
+    fireEvent.pointerDown(tab, { pointerId: 1, button: 0, clientX: 920, clientY: 420 })
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 600, clientY: 260 })
+    expect(quickSay.dataset.dragging).toBe('true')
+    expect(quickSay.dataset.anchor).toBe('free')
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 600, clientY: 260 })
+    fireEvent.click(tab)
+    expect(screen.queryByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })).toBeNull()
+    expect(loadQuickDanmakuLayout()).toMatchObject({ anchor: 'free', width: QUICK_DANMAKU_DEFAULT_WIDTH, scale: 1 })
+
+    // 2) Normal click opens expanded bar at the detached free-floating position with all 8 resize handles.
+    fireEvent.click(tab)
+    const input = await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+    expect(input).toBeInTheDocument()
+    expect(container.querySelectorAll('.quick-say-handle')).toHaveLength(8)
+
+    // 3) Resize width via 'w' handle -> widens while keeping scale at 1.
+    const wHandle = container.querySelector('.quick-say-handle[data-handle="w"]') as HTMLElement
+    fireEvent.pointerDown(wHandle, { pointerId: 2, button: 0, clientX: 300, clientY: 260 })
+    fireEvent.pointerMove(window, { pointerId: 2, clientX: 220, clientY: 260 })
+    fireEvent.pointerUp(window, { pointerId: 2, clientX: 220, clientY: 260 })
+    const afterW = loadQuickDanmakuLayout()!
+    expect(afterW.width).toBe(QUICK_DANMAKU_DEFAULT_WIDTH + 80)
+    expect(afterW.scale).toBe(1)
+
+    // 4) Resize proportionally via 'nw' corner handle -> scales both scale and width and updates --qs-scale.
+    const nwHandle = container.querySelector('.quick-say-handle[data-handle="nw"]') as HTMLElement
+    fireEvent.pointerDown(nwHandle, { pointerId: 3, button: 0, clientX: 220, clientY: 260 })
+    fireEvent.pointerMove(window, { pointerId: 3, clientX: 220, clientY: 245 })
+    fireEvent.pointerUp(window, { pointerId: 3, clientX: 220, clientY: 245 })
+    const afterNW = loadQuickDanmakuLayout()!
+    expect(afterNW.scale).toBeGreaterThan(1.1)
+    expect(afterNW.width).toBeGreaterThan(afterW.width)
+    expect(Number(quickSay.style.getPropertyValue('--qs-scale'))).toBeCloseTo(afterNW.scale, 2)
+
+    // 5) Drag grip back to the right edge -> snaps right-docked and reduces handles to 5 (hiding e/ne/se).
+    const grip = screen.getByRole('button', { name: '拖动移动快捷发弹幕位置' })
+    fireEvent.pointerDown(grip, { pointerId: 4, button: 0, clientX: 400, clientY: 260 })
+    fireEvent.pointerMove(window, { pointerId: 4, clientX: 950, clientY: 260 })
+    fireEvent.pointerUp(window, { pointerId: 4, clientX: 950, clientY: 260 })
+    expect(quickSay.dataset.anchor).toBe('right')
+    expect(container.querySelectorAll('.quick-say-handle')).toHaveLength(5)
+    expect(container.querySelector('.quick-say-handle[data-handle="e"]')).toBeNull()
+
+    // 6) pointercancel mid-drag cleans up dragging attributes without committing a broken move.
+    const beforeCancel = loadQuickDanmakuLayout()
+    fireEvent.pointerDown(grip, { pointerId: 5, button: 0, clientX: 700, clientY: 260 })
+    fireEvent.pointerMove(window, { pointerId: 5, clientX: 400, clientY: 160 })
+    expect(container.querySelector('.theater')?.getAttribute('data-window-dragging')).toBe('true')
+    fireEvent.pointerCancel(window, { pointerId: 5 })
+    expect(container.querySelector('.theater')?.getAttribute('data-window-dragging')).toBeNull()
+    expect(quickSay.dataset.dragging).toBeUndefined()
+    expect(loadQuickDanmakuLayout()).toEqual(beforeCancel)
+
+    // 7) Double-clicking the grip resets saved position & scale back to default.
+    fireEvent.doubleClick(grip)
+    expect(loadQuickDanmakuLayout()).toBeNull()
+    expect(quickSay.dataset.placed).toBeUndefined()
+    expect(quickSay.style.getPropertyValue('--qs-scale')).toBe('1')
+  })
+
+  it('guards pointercancel click suppression, narrow-stage saved metrics, multi-pointer isolation, and click-only resize handles', async () => {
+    // 1) After a cancelled collapsed-tab drag, the very next click must open immediately (no swallowed click).
+    const { container, unmount } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+    const tab = screen.getByRole('button', { name: '快捷发弹幕' })
+    fireEvent.pointerDown(tab, { pointerId: 10, button: 0, clientX: 920, clientY: 420 })
+    fireEvent.pointerMove(window, { pointerId: 10, clientX: 700, clientY: 300 })
+    fireEvent.pointerCancel(window, { pointerId: 10 })
+    fireEvent.click(tab)
+    expect(await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })).toBeInTheDocument()
+
+    // 2) Second pointer cannot hijack an active drag, and its lostpointercapture cannot end pointer 1.
+    const grip = screen.getByRole('button', { name: '拖动移动快捷发弹幕位置' })
+    const wHandle = container.querySelector('.quick-say-handle[data-handle="w"]') as HTMLElement
+    fireEvent.pointerDown(grip, { pointerId: 11, button: 0, clientX: 700, clientY: 300 })
+    fireEvent.pointerMove(window, { pointerId: 11, clientX: 500, clientY: 220 })
+    fireEvent.pointerDown(wHandle, { pointerId: 12, button: 0, clientX: 500, clientY: 220 })
+    fireEvent.lostPointerCapture(wHandle, { pointerId: 12 })
+    expect((container.querySelector('.quick-say') as HTMLElement).dataset.dragging).toBe('true')
+    fireEvent.pointerUp(window, { pointerId: 11, clientX: 480, clientY: 210 })
+    expect((container.querySelector('.quick-say') as HTMLElement).dataset.dragging).toBeUndefined()
+    expect(loadQuickDanmakuLayout()?.anchor).toBe('free')
+    unmount()
+
+    // 3) Moving (or zero-delta clicking a resize handle) on a narrow stage must preserve saved wide width & scale.
+    saveQuickDanmakuLayout({ anchor: 'right', x: 1, y: 0.7, width: 700, scale: 1.3 })
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(360)
+    const narrow = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const narrowGrip = await screen.findByRole('button', { name: '拖动移动快捷发弹幕位置' })
+    fireEvent.pointerDown(narrowGrip, { pointerId: 13, button: 0, clientX: 180, clientY: 300 })
+    fireEvent.pointerMove(window, { pointerId: 13, clientX: 180, clientY: 220 })
+    fireEvent.pointerUp(window, { pointerId: 13, clientX: 180, clientY: 220 })
+    expect(loadQuickDanmakuLayout()).toMatchObject({ width: 700, scale: 1.3 })
+
+    // Zero-delta click on a resize handle must NOT commit clamped narrow-stage dimensions.
+    const narrowW = narrow.container.querySelector('.quick-say-handle[data-handle="w"]') as HTMLElement
+    fireEvent.pointerDown(narrowW, { pointerId: 14, button: 0, clientX: 8, clientY: 220 })
+    fireEvent.pointerUp(window, { pointerId: 14, clientX: 8, clientY: 220 })
+    expect(loadQuickDanmakuLayout()).toMatchObject({ width: 700, scale: 1.3 })
   })
 })
