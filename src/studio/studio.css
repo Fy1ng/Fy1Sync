@@ -3853,8 +3853,11 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 
 .studio .say-send {
   height: 36px;
+  min-width: 56px;
   padding: 0 14px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--ink);
   background: var(--chalk);
   border-radius: 18px;

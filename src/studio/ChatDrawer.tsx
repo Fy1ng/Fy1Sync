@@ -348,7 +348,14 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
             event.preventDefault()
             void composer.sendDraft()
           }} />
-        <button type="submit" className="say-send" disabled={!!composer.blockedReason || !!composer.draftProblem}>发送</button>
+        <button
+          type="submit"
+          className="say-send"
+          disabled={!!composer.blockedReason || !!composer.draftProblem}
+          title={composer.remaining > 0 ? `发言冷却中，请在 ${composer.remaining} 秒后发送` : undefined}
+        >
+          {composer.remaining > 0 ? `${composer.remaining}s` : '发送'}
+        </button>
         <p className="say-meta">
           {composer.needsRelogin
             ? <>
@@ -361,7 +368,6 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
                 <button type="button" className="link-btn" onClick={() => { remember('douyu:tab', 'accounts'); onOpenSettings('accounts', 'douyu') }}>登录斗鱼</button>
                 <BrowserImportButton platform="douyu" accountId={composer.account?.id} className="link-btn" hideWhenUnavailable />
               </>}
-          {composer.remaining > 0 && <span className="num">{composer.remaining}s</span>}
           {composer.affixes.enabled && composer.draft.length > 0 && <span title="在弹幕设置中修改">含前后缀</span>}
           {composer.composedLength > composer.lengthLimit * 0.8 && <span className="num">{composer.composedLength}/{composer.lengthLimit}</span>}
         </p>

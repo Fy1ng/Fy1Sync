@@ -107,10 +107,13 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
         type="submit"
         className="say-send"
         disabled={!canSendDraft}
+        title={remaining > 0 ? `发言冷却中，请在 ${remaining} 秒后发送` : undefined}
         onKeyDown={event => {
           if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
         }}
-      >发送</button>
+      >
+        {remaining > 0 ? `${remaining}s` : '发送'}
+      </button>
       <p className="say-meta">
         {account?.loggedIn && (
           <span>
@@ -133,7 +136,6 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
         {maxLength !== undefined
           ? <span className="num">{draftLength}/{maxLength}</span>
           : draftLength > 0 && <span className="num">{draftLength} 字</span>}
-        {remaining > 0 && <span className="num">{remaining}s</span>}
       </p>
       {draftProblem && <p className="say-note is-warn">{draftProblem}</p>}
       {!canEdit && (

@@ -228,7 +228,11 @@ describe('explicit Douyin message composer', () => {
       expect(input).toHaveValue('保留草稿')
       expect(screen.queryByRole('status')).toBeNull()
       expect(screen.queryByRole('button', { name: '查看原始错误' })).toBeNull()
-      await waitFor(() => expect(send).toBeDisabled())
+      await waitFor(() => {
+        expect(send).toBeDisabled()
+        expect(send).toHaveTextContent(/^[1-5]s$/)
+      })
+      expect(document.querySelector('.say-meta')).not.toHaveTextContent(/[1-5]s/)
       expect(fireEvent.keyDown(input, { key: 'Enter', repeat: true })).toBe(false)
       expect(apiClient.sendDouyinMessage).toHaveBeenCalledOnce()
     } finally {

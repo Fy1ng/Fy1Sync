@@ -203,13 +203,14 @@ describe('explicit Huya message composer', () => {
     fireEvent.click(send)
     await waitFor(() => expect(input).toHaveValue(''))
     expect(screen.queryByRole('status')).toBeNull()
-    expect(screen.getByText(/[1-5]s/)).toBeInTheDocument()
+    expect(send).toHaveTextContent(/^[1-5]s$/)
+    expect(document.querySelector('.say-meta')).not.toHaveTextContent(/[1-5]s/)
 
     // A refresh returning nextAllowedAt: null must NOT clear the active longer cooldown.
     vi.mocked(apiClient.getHuyaSendState).mockResolvedValueOnce({ ok: true, value: { ...authenticated, nextAllowedAt: null } })
     fireEvent.click(screen.getByRole('button', { name: '刷新账号' }))
     await waitFor(() => expect(apiClient.getHuyaSendState).toHaveBeenCalledTimes(2))
-    expect(screen.getByText(/[1-5]s/)).toBeInTheDocument()
+    expect(send).toHaveTextContent(/^[1-5]s$/)
     fireEvent.change(input, { target: { value: '冷却内' } })
     expect(send).toBeDisabled()
   })
@@ -485,11 +486,13 @@ describe('explicit Huya message composer', () => {
         await Promise.resolve()
       })
 
-      // Session MUST surface the top-right warning, countdown, and block sending!
+      // Session MUST surface the top-right warning, button countdown, and block sending!
       expect(session.snapshot.notices.some(n => n.kind === 'warn' && n.text.includes('不要重复发送'))).toBe(true)
-      expect(screen.getByText(/[1-5]s/)).toBeInTheDocument()
+      const cooldownButton = screen.getByRole('button', { name: /^[1-5]s$/ })
+      expect(cooldownButton).toBeDisabled()
+      expect(document.querySelector('.say-meta')).not.toHaveTextContent(/[1-5]s/)
       fireEvent.change(secondInput, { target: { value: '冷却期禁发' } })
-      expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+      expect(cooldownButton).toBeDisabled()
       fireEvent.keyDown(secondInput, { key: 'Enter' })
       expect(apiClient.sendHuyaMessage).toHaveBeenCalledTimes(1)
 

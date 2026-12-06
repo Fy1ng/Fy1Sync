@@ -295,14 +295,15 @@ describe('PlatformComposer (Bilibili)', () => {
     await waitFor(() => expect(input).toBeEnabled())
     fireEvent.change(input, { target: { value: '第一条冷却测试' } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    await waitFor(() => expect(screen.getByText(/\ds$/)).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByRole('button', { name: /^\ds$/ })).toBeDisabled())
+    expect(document.querySelector('.say-meta')).not.toHaveTextContent(/\ds/)
 
     // Trigger login-state notification while cooldown is active (clears notice).
     act(() => {
       notifyLoginStateChanged(['bilibili'], 'login')
     })
 
-    await waitFor(() => expect(screen.queryByText(/\ds$/)).toBeNull())
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^\ds$/ })).toBeNull())
     fireEvent.change(input, { target: { value: '冷却已清空可立即重发' } })
     expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
   })

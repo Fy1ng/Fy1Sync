@@ -309,11 +309,14 @@
 
 .pip-page .pip-send-btn {
   height: 30px;
+  min-width: 50px;
   padding: 0 12px;
   border-radius: 7px;
   background: var(--chalk);
   color: var(--ink);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .pip-page .pip-outcome {

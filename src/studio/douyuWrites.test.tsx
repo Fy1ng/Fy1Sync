@@ -300,4 +300,23 @@ describe('ChatDrawer Douyu write discovery hint', () => {
     expect(screen.queryByRole('note', { name: '斗鱼发弹幕提示' })).toBeNull()
     expect(screen.queryByRole('button', { name: '前往开启' })).toBeNull()
   })
+
+  it('shows Douyu cooldown countdown directly on the send button instead of the meta row', async () => {
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    session.updateSettings({ douyuWrites: true })
+    session.connectDanmaku('6657')
+    session.syncDouyuCooldown('default', '6657', Date.now() + 4_500)
+    session.flush()
+
+    render(<ChatWithSettings session={session} />)
+    await act(async () => { await Promise.resolve() })
+
+    await waitFor(() => {
+      const btn = screen.getByRole('button', { name: /^[1-5]s$/ })
+      expect(btn).toBeDisabled()
+      expect(btn).toHaveClass('say-send')
+    })
+    expect(document.querySelector('.say-meta')).not.toHaveTextContent(/[1-5]s/)
+  })
 })

@@ -214,7 +214,14 @@ export function DouyinComposer({ room, connected, onLogin }: { room: string; con
         if (event.shiftKey || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return
         event.preventDefault(); void send()
       }} />
-    <button type="submit" className="say-send" disabled={blocked}>发送</button>
+    <button
+      type="submit"
+      className="say-send"
+      disabled={blocked}
+      title={remaining > 0 ? `发言冷却中，请在 ${remaining} 秒后发送` : undefined}
+    >
+      {remaining > 0 ? `${remaining}s` : '发送'}
+    </button>
     <p className="say-meta">
       {account?.loggedIn && <span>{account.canSend ? `以 ${account.nickname || '当前抖音账号'} 发送` : `当前抖音账号：${account.nickname || '已验证'}`}</span>}
       {signingUnavailable && <button type="button" className="link-btn" onClick={onLogin}>抖音账号设置</button>}
@@ -225,7 +232,6 @@ export function DouyinComposer({ room, connected, onLogin }: { room: string; con
       </>}
       <button type="button" className="link-btn" onClick={() => { void refresh(true) }}>刷新账号</button>
       <span className="num">{draft.length}/{DOUYIN_MESSAGE_LIMIT}</span>
-      {remaining > 0 && <span className="num">{remaining}s</span>}
     </p>
     {invalid && <p className="say-note is-warn">请输入不超过 {DOUYIN_MESSAGE_LIMIT} 字的单行弹幕</p>}
     {!editable && <p className="say-note">{!connected ? '弹幕未连接' : account && account.loginState !== 'authenticating'

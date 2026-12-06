@@ -654,7 +654,12 @@ function SendBar({ context, apply, children }: {
               event.preventDefault()
               void send()
             }} />
-          <button type="submit" className="pip-send-btn" disabled={!!block || busy || remaining > 0 || !!validation || !text.trim()}>
+          <button
+            type="submit"
+            className="pip-send-btn"
+            disabled={!!block || busy || remaining > 0 || !!validation || !text.trim()}
+            title={remaining > 0 ? `发言冷却中，请在 ${remaining} 秒后发送` : undefined}
+          >
             {remaining > 0 ? `${remaining}s` : '发送'}
           </button>
         </div>
