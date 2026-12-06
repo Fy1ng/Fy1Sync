@@ -853,7 +853,7 @@ button {
 }
 
 .studio .quick-say[data-dragging='true'] .quick-say-tab {
-  transition: border-radius 120ms var(--ease), background 120ms var(--ease), border-color 120ms var(--ease);
+  transition: border-radius 180ms var(--ease), box-shadow 180ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease);
 }
 
 .studio .quick-say-tab {
@@ -862,12 +862,12 @@ button {
   align-items: center;
   gap: 0;
   height: calc(40px * var(--qs-scale));
-  padding: 0 calc(9px * var(--qs-scale)) 0 calc(11px * var(--qs-scale));
+  padding: 0 calc(11px * var(--qs-scale));
   color: var(--chalk);
   background: rgb(20 20 24 / 86%);
   backdrop-filter: blur(16px);
   border: 1px solid var(--line-2);
-  border-right: 0;
+  border-right-color: transparent;
   border-radius: calc(12px * var(--qs-scale)) 0 0 calc(12px * var(--qs-scale));
   box-shadow: -4px 8px 24px rgb(0 0 0 / 38%);
   pointer-events: auto;
@@ -875,21 +875,20 @@ button {
   user-select: none;
   touch-action: none;
   will-change: transform, opacity;
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease), border-radius 180ms var(--ease), box-shadow 180ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease);
 }
 
 .studio .quick-say[data-anchor='left'] .quick-say-tab {
-  padding: 0 calc(11px * var(--qs-scale)) 0 calc(9px * var(--qs-scale));
-  border-left: 0;
-  border-right: 1px solid var(--line-2);
+  border-left-color: transparent;
+  border-right-color: var(--line-2);
   border-radius: 0 calc(12px * var(--qs-scale)) calc(12px * var(--qs-scale)) 0;
   box-shadow: 4px 8px 24px rgb(0 0 0 / 38%);
 }
 
 .studio .quick-say[data-anchor='free'] .quick-say-tab {
-  padding: 0 calc(13px * var(--qs-scale)) 0 calc(11px * var(--qs-scale));
-  border-left: 1px solid var(--line-2);
-  border-right: 1px solid var(--line-2);
-  border-radius: 999px;
+  border-left-color: var(--line-2);
+  border-right-color: var(--line-2);
+  border-radius: calc(20px * var(--qs-scale));
   box-shadow: 0 8px 24px rgb(0 0 0 / 42%);
 }
 
@@ -918,18 +917,16 @@ button {
 }
 
 .studio .quick-say-tab:is(:hover, :focus-visible) {
-  padding-right: calc(12px * var(--qs-scale));
   background: rgb(32 32 38 / 92%);
   border-color: rgb(255 255 255 / 22%);
 }
 
-.studio .quick-say[data-anchor='left'] .quick-say-tab:is(:hover, :focus-visible) {
-  padding-left: calc(12px * var(--qs-scale));
-  padding-right: calc(12px * var(--qs-scale));
+.studio .quick-say[data-anchor='right'] .quick-say-tab:is(:hover, :focus-visible) {
+  border-right-color: transparent;
 }
 
-.studio .quick-say[data-anchor='free'] .quick-say-tab:is(:hover, :focus-visible) {
-  padding-right: calc(13px * var(--qs-scale));
+.studio .quick-say[data-anchor='left'] .quick-say-tab:is(:hover, :focus-visible) {
+  border-left-color: transparent;
 }
 
 .studio .quick-say-tab:is(:hover, :focus-visible) .quick-say-tab-label {
@@ -946,6 +943,14 @@ button {
   cursor: grabbing;
   background: rgb(42 42 48 / 95%);
   border-color: rgb(255 255 255 / 26%);
+}
+
+.studio .quick-say[data-dragging='true'][data-anchor='right'] .quick-say-tab {
+  border-right-color: transparent;
+}
+
+.studio .quick-say[data-dragging='true'][data-anchor='left'] .quick-say-tab {
+  border-left-color: transparent;
 }
 
 .studio .quick-say-draft-dot {
@@ -973,18 +978,18 @@ button {
   background: rgb(18 18 22 / 90%);
   backdrop-filter: blur(20px);
   border: 1px solid var(--line-2);
-  border-right: 0;
+  border-right-color: transparent;
   border-radius: calc(14px * var(--qs-scale)) 0 0 calc(14px * var(--qs-scale));
   box-shadow: -8px 14px 36px rgb(0 0 0 / 52%);
   pointer-events: auto;
   overflow: visible;
   transform-origin: right center;
-  transition: border-radius 120ms var(--ease), box-shadow 140ms var(--ease), border-color 140ms var(--ease);
+  transition: border-radius 180ms var(--ease), box-shadow 180ms var(--ease), border-color 140ms var(--ease);
 }
 
 .studio .quick-say[data-anchor='left'] .quick-say-panel {
-  border-left: 0;
-  border-right: 1px solid var(--line-2);
+  border-left-color: transparent;
+  border-right-color: var(--line-2);
   border-radius: 0 calc(14px * var(--qs-scale)) calc(14px * var(--qs-scale)) 0;
   box-shadow: 8px 14px 36px rgb(0 0 0 / 52%);
   transform-origin: left center;
@@ -992,8 +997,8 @@ button {
 
 .studio .quick-say[data-anchor='free'] .quick-say-panel {
   max-width: calc(100cqw - 16px);
-  border-left: 1px solid var(--line-2);
-  border-right: 1px solid var(--line-2);
+  border-left-color: var(--line-2);
+  border-right-color: var(--line-2);
   border-radius: calc(14px * var(--qs-scale));
   box-shadow: 0 14px 36px rgb(0 0 0 / 55%);
   transform-origin: center center;
@@ -1002,6 +1007,18 @@ button {
 .studio .quick-say[data-dragging='true'] .quick-say-panel {
   border-color: rgb(255 255 255 / 26%);
   box-shadow: 0 18px 44px rgb(0 0 0 / 62%);
+}
+
+.studio .quick-say[data-dragging='true'][data-anchor='right'] .quick-say-panel {
+  border-right-color: transparent;
+}
+
+.studio .quick-say[data-dragging='true'][data-anchor='left'] .quick-say-panel {
+  border-left-color: transparent;
+}
+
+.studio .quick-say-collapse .icon {
+  transition: transform 180ms var(--ease);
 }
 
 .studio .quick-say[data-anchor='left'] .quick-say-collapse .icon {

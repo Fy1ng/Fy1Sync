@@ -986,13 +986,33 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     expect(quickSay.dataset.anchor).toBe('left')
     fireEvent.pointerUp(window, { pointerId: 20, clientX: 40, clientY: 300 })
 
-    // Zero re-triggered entry animations during detach, snap, or drop!
-    expect(animations.filter(a => a.node === panel)).toHaveLength(animCountBeforeDrag)
+    // Snap/detach plays pure-transform magnetic glides (zero opacity flashes / entry replays!).
+    const dragPanelAnims = animations.filter(a => a.node === panel).slice(animCountBeforeDrag)
+    expect(dragPanelAnims.length).toBeGreaterThanOrEqual(2)
+    for (const anim of dragPanelAnims) {
+      expect(anim.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
+      expect(String(anim.keyframes[0]?.transform)).toMatch(/^translate3d\(/)
+      expect(anim.keyframes[1]?.transform).toBe('translate3d(0, 0, 0)')
+    }
     expect(loadQuickDanmakuLayout()).toMatchObject({ anchor: 'left', x: 0 })
     expect(quickSay.style.left).toBe('0px')
     // Left-docked exposes 5 handles (n, ne, e, se, s) and omits w/nw/sw.
     expect(container.querySelectorAll('.quick-say-handle')).toHaveLength(5)
     expect(container.querySelector('.quick-say-handle[data-handle="w"]')).toBeNull()
     expect(container.querySelector('.quick-say-handle[data-handle="e"]')).not.toBeNull()
+
+    // Symmetrically snapping back to right plays the exact mirrored negative-X -> 0 glide!
+    const countBeforeRight = animations.filter(a => a.node === panel).length
+    fireEvent.pointerDown(grip, { pointerId: 21, button: 0, clientX: 40, clientY: 300 })
+    fireEvent.pointerMove(window, { pointerId: 21, clientX: 300, clientY: 300 })
+    expect(quickSay.dataset.anchor).toBe('free')
+    fireEvent.pointerMove(window, { pointerId: 21, clientX: 575, clientY: 300 })
+    expect(quickSay.dataset.anchor).toBe('right')
+    fireEvent.pointerUp(window, { pointerId: 21, clientX: 575, clientY: 300 })
+    const rightSnapAnim = animations.filter(a => a.node === panel).slice(countBeforeRight).at(-1)
+    expect(rightSnapAnim).toBeDefined()
+    expect(rightSnapAnim!.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
+    expect(String(rightSnapAnim!.keyframes[0]?.transform)).toMatch(/^translate3d\(-\d+/)
+    expect(rightSnapAnim!.keyframes[1]?.transform).toBe('translate3d(0, 0, 0)')
   })
 })

@@ -87,6 +87,23 @@ function readScreenBox(node: HTMLElement | null): ScreenBox | null {
   return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
 }
 
+function readCurrentTranslateX(node: HTMLElement): number {
+  const transform = window.getComputedStyle(node).transform
+  if (!transform || transform === 'none') return 0
+  if (typeof DOMMatrix !== 'undefined') {
+    try {
+      const tx = new DOMMatrix(transform).m41
+      return Number.isFinite(tx) ? tx : 0
+    } catch { /* Fall back to 2D matrix parsing below. */ }
+  }
+  const match = transform.match(/^matrix\(([^)]+)\)$/)
+  if (match) {
+    const tx = Number(match[1]!.split(',')[4])
+    return Number.isFinite(tx) ? tx : 0
+  }
+  return 0
+}
+
 const NOOP_SUBSCRIBE = () => () => {}
 
 export function QuickDanmakuBar({
@@ -119,6 +136,7 @@ export function QuickDanmakuBar({
   const boxRef = useRef<HTMLTextAreaElement | null>(null)
   const emoteControlRef = useRef<EmotePopoverControl | null>(null)
   const enterAnimRef = useRef<Animation | null>(null)
+  const snapAnimRef = useRef<Animation | null>(null)
   const catchAnimRef = useRef<Animation | null>(null)
   const hasEnteredRef = useRef(false)
   const composingRef = useRef(false)
@@ -258,6 +276,10 @@ export function QuickDanmakuBar({
     setResizeDraft(null)
 
     if (!commitChanges || !state.started) {
+      if (!commitChanges) {
+        snapAnimRef.current?.cancel()
+        snapAnimRef.current = null
+      }
       if (state.fromTab) {
         suppressTabClickRef.current = false
         if (suppressTimerRef.current !== null) {
@@ -416,6 +438,8 @@ export function QuickDanmakuBar({
   useLayoutEffect(() => {
     enterAnimRef.current?.cancel()
     enterAnimRef.current = null
+    snapAnimRef.current?.cancel()
+    snapAnimRef.current = null
     if (!hasPlatform) {
       hasEnteredRef.current = false
       return
@@ -450,9 +474,10 @@ export function QuickDanmakuBar({
     anim.oncancel = clear
   }, [open, hasPlatform, resolveStageNode])
 
-  // Cancel any entry/catch animations or active drag gesture on unmount.
+  // Cancel any entry/snap/catch animations or active drag gesture on unmount.
   useEffect(() => () => {
     enterAnimRef.current?.cancel()
+    snapAnimRef.current?.cancel()
     catchAnimRef.current?.cancel()
     if (gestureRef.current?.frame != null) cancelAnimationFrame(gestureRef.current.frame)
     if (suppressTimerRef.current !== null) clearTimeout(suppressTimerRef.current)
@@ -488,15 +513,46 @@ export function QuickDanmakuBar({
           top: state.originRect.top,
         })
       }
-      const next = stepQuickDanmakuMove(state.originRect, state.currentAnchor, dxPx, dyPx, state.stage)
+      const rootNode = rootRef.current
+      const liveW = rootNode && rootNode.offsetWidth > 0 ? rootNode.offsetWidth : state.originRect.width
+      const liveH = rootNode && rootNode.offsetHeight > 0 ? rootNode.offsetHeight : state.originRect.height
+      const effectiveOrigin: StageRect = {
+        left: state.originAnchor === 'right'
+          ? state.originRect.left + state.originRect.width - liveW
+          : state.originRect.left,
+        top: state.originRect.top,
+        width: liveW,
+        height: liveH,
+      }
+      const prevLeft = state.latestMove ? state.latestMove.left : effectiveOrigin.left
+      const next = stepQuickDanmakuMove(effectiveOrigin, state.currentAnchor, dxPx, dyPx, state.stage)
       const anchorChanged = next.anchor !== state.currentAnchor
       state.currentAnchor = next.anchor
       state.latestMove = next
-      const rootNode = rootRef.current
       if (rootNode) {
         rootNode.style.transform = `translate3d(${next.left - state.originRect.left}px, ${next.top - state.originRect.top}px, 0)`
       }
       if (anchorChanged) {
+        const inner = panelRef.current ?? tabRef.current
+        if (inner && canAnimateElement(inner)) {
+          const currentOffsetX = readCurrentTranslateX(inner)
+          const glideFromX = (prevLeft + currentOffsetX) - next.left
+          snapAnimRef.current?.cancel()
+          snapAnimRef.current = null
+          if (Math.abs(glideFromX) >= 1) {
+            const anim = inner.animate(
+              [
+                { transform: `translate3d(${glideFromX}px, 0, 0)` },
+                { transform: 'translate3d(0, 0, 0)' },
+              ],
+              { duration: 180, easing: EASE_SPRING },
+            )
+            snapAnimRef.current = anim
+            const clear = (): void => { if (snapAnimRef.current === anim) snapAnimRef.current = null }
+            anim.onfinish = clear
+            anim.oncancel = clear
+          }
+        }
         setMoveDraft({
           anchor: next.anchor,
           left: state.originRect.left,
@@ -640,6 +696,7 @@ export function QuickDanmakuBar({
   const beginResize = useCallback((handle: ResizeHandle) => (event: React.PointerEvent<HTMLElement>): void => {
     if (event.button !== 0 || gestureRef.current) return
     enterAnimRef.current?.cancel()
+    snapAnimRef.current?.cancel()
     catchAnimRef.current?.cancel()
     const measured = readStageAndOriginRect()
     if (!measured) return
@@ -683,6 +740,8 @@ export function QuickDanmakuBar({
   }, [markDragging, readStageAndOriginRect])
 
   const resetLayout = useCallback((): void => {
+    snapAnimRef.current?.cancel()
+    snapAnimRef.current = null
     finishGesture(false)
     clearQuickDanmakuLayout()
     setSavedLayout(null)
