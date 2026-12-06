@@ -9,10 +9,10 @@
 
 import type { ResizeHandle, StageSize } from '../ui/floatingWindow'
 
-export type QuickDanmakuAnchor = 'right' | 'free'
+export type QuickDanmakuAnchor = 'left' | 'right' | 'free'
 
 export interface QuickDanmakuLayout {
-  /** `'right'` docks flush to the stage's right edge; `'free'` floats with rounded corners anywhere inside the stage. */
+  /** `'left'` / `'right'` dock flush to that stage edge; `'free'` floats with rounded corners anywhere inside the stage. */
   anchor: QuickDanmakuAnchor
   /** Normalized horizontal travel fraction `[0, 1]` used when `anchor === 'free'`. */
   x: number
@@ -50,11 +50,12 @@ export const QUICK_DANMAKU_BASE_MAX_WIDTH = 760
 export const QUICK_DANMAKU_MIN_SCALE = 0.8
 export const QUICK_DANMAKU_MAX_SCALE = 1.45
 export const QUICK_DANMAKU_STAGE_MARGIN = 8
-/** Distance from the stage's right edge within which a free-floating bar snaps flush to the right edge. */
+/** Distance from the stage's left or right edge within which a free-floating bar snaps flush to that edge. */
 export const QUICK_DANMAKU_SNAP_ENTER_PX = 16
-/** Leftward pull past the right edge needed to detach a right-docked bar into free-floating mode. */
+/** Pull away from a docked edge needed to detach into free-floating mode. */
 export const QUICK_DANMAKU_SNAP_EXIT_PX = 24
 
+export const LEFT_DOCKED_RESIZE_HANDLES: readonly ResizeHandle[] = ['n', 'ne', 'e', 'se', 's']
 export const RIGHT_DOCKED_RESIZE_HANDLES: readonly ResizeHandle[] = ['nw', 'n', 'w', 'sw', 's']
 
 const clampNum = (value: number, min: number, max: number): number =>
@@ -81,7 +82,7 @@ export function maxWidthForScale(scale: number): number {
 export function normalizeQuickDanmakuLayout(raw: unknown): QuickDanmakuLayout | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const candidate = raw as Partial<QuickDanmakuLayout>
-  if (candidate.anchor !== 'right' && candidate.anchor !== 'free') return null
+  if (candidate.anchor !== 'left' && candidate.anchor !== 'right' && candidate.anchor !== 'free') return null
   if (
     typeof candidate.x !== 'number' || !Number.isFinite(candidate.x)
     || typeof candidate.y !== 'number' || !Number.isFinite(candidate.y)
@@ -92,9 +93,14 @@ export function normalizeQuickDanmakuLayout(raw: unknown): QuickDanmakuLayout | 
   }
   const scale = Math.round(clampNum(candidate.scale, QUICK_DANMAKU_MIN_SCALE, QUICK_DANMAKU_MAX_SCALE) * 1000) / 1000
   const width = Math.round(clampNum(candidate.width, minWidthForScale(scale), maxWidthForScale(scale)))
+  const x = candidate.anchor === 'right'
+    ? 1
+    : candidate.anchor === 'left'
+      ? 0
+      : Math.round(clamp01(candidate.x) * 10000) / 10000
   return {
     anchor: candidate.anchor,
-    x: candidate.anchor === 'right' ? 1 : Math.round(clamp01(candidate.x) * 10000) / 10000,
+    x,
     y: Math.round(clamp01(candidate.y) * 10000) / 10000,
     width,
     scale,
@@ -146,7 +152,7 @@ export function resolveQuickDanmakuRenderMetrics(
       scale: baseScale,
     }
   }
-  const marginX = layout.anchor === 'right' ? QUICK_DANMAKU_STAGE_MARGIN : QUICK_DANMAKU_STAGE_MARGIN * 2
+  const marginX = layout.anchor === 'free' ? QUICK_DANMAKU_STAGE_MARGIN * 2 : QUICK_DANMAKU_STAGE_MARGIN
   const maxOuterW = Math.max(180, stage.width - marginX)
   const scale = clampNum(Math.min(baseScale, maxOuterW / QUICK_DANMAKU_BASE_MIN_WIDTH), QUICK_DANMAKU_MIN_SCALE, QUICK_DANMAKU_MAX_SCALE)
   const minW = Math.min(maxOuterW, minWidthForScale(scale))
@@ -166,6 +172,9 @@ export function computeQuickDanmakuPlacedPosition(
   if (layout.anchor === 'right') {
     return { right: 0, top }
   }
+  if (layout.anchor === 'left') {
+    return { left: 0, top }
+  }
   const availX = Math.max(0, stage.width - QUICK_DANMAKU_STAGE_MARGIN * 2 - elementSize.width)
   const left = Math.round(QUICK_DANMAKU_STAGE_MARGIN + clamp01(layout.x) * availX)
   return { left, top }
@@ -181,11 +190,15 @@ export function layoutFromStageRect(
 ): QuickDanmakuLayout {
   const availX = Math.max(0, stage.width - QUICK_DANMAKU_STAGE_MARGIN * 2 - rect.width)
   const availY = Math.max(0, stage.height - QUICK_DANMAKU_STAGE_MARGIN * 2 - rect.height)
-  const x = anchor === 'right' ? 1 : (availX > 0 ? clamp01((rect.left - QUICK_DANMAKU_STAGE_MARGIN) / availX) : 0.5)
+  const x = anchor === 'right'
+    ? 1
+    : anchor === 'left'
+      ? 0
+      : (availX > 0 ? clamp01((rect.left - QUICK_DANMAKU_STAGE_MARGIN) / availX) : 0.5)
   const y = availY > 0 ? clamp01((rect.top - QUICK_DANMAKU_STAGE_MARGIN) / availY) : 1
   return normalizeQuickDanmakuLayout({ anchor, x, y, width, scale }) ?? {
     anchor,
-    x: anchor === 'right' ? 1 : 0.5,
+    x: anchor === 'right' ? 1 : anchor === 'left' ? 0 : 0.5,
     y: 1,
     width: QUICK_DANMAKU_DEFAULT_WIDTH,
     scale: 1,
@@ -193,8 +206,8 @@ export function layoutFromStageRect(
 }
 
 /**
- * Step a free-drag movement gesture with magnetic right-edge docking hysteresis so vertical
- * sliding along the right edge stays flush while pulling leftward detaches cleanly.
+ * Step a free-drag movement gesture with magnetic left/right edge docking hysteresis so vertical
+ * sliding along either edge stays flush while pulling inward detaches cleanly.
  */
 export function stepQuickDanmakuMove(
   originRect: StageRect,
@@ -205,11 +218,27 @@ export function stepQuickDanmakuMove(
 ): { anchor: QuickDanmakuAnchor; left: number; top: number } {
   const rawLeft = originRect.left + dxPx
   const rawTop = originRect.top + dyPx
+  const distFromLeft = rawLeft
   const distFromRight = stage.width - (rawLeft + originRect.width)
 
-  const anchor: QuickDanmakuAnchor = currentAnchor === 'right'
-    ? (distFromRight > QUICK_DANMAKU_SNAP_EXIT_PX ? 'free' : 'right')
-    : (distFromRight <= QUICK_DANMAKU_SNAP_ENTER_PX ? 'right' : 'free')
+  let anchor: QuickDanmakuAnchor
+  if (currentAnchor === 'right') {
+    if (distFromRight <= QUICK_DANMAKU_SNAP_EXIT_PX) anchor = 'right'
+    else if (distFromLeft <= QUICK_DANMAKU_SNAP_ENTER_PX) anchor = 'left'
+    else anchor = 'free'
+  } else if (currentAnchor === 'left') {
+    if (distFromLeft <= QUICK_DANMAKU_SNAP_EXIT_PX) anchor = 'left'
+    else if (distFromRight <= QUICK_DANMAKU_SNAP_ENTER_PX) anchor = 'right'
+    else anchor = 'free'
+  } else if (distFromLeft <= QUICK_DANMAKU_SNAP_ENTER_PX && distFromRight <= QUICK_DANMAKU_SNAP_ENTER_PX) {
+    anchor = distFromLeft <= distFromRight ? 'left' : 'right'
+  } else if (distFromRight <= QUICK_DANMAKU_SNAP_ENTER_PX) {
+    anchor = 'right'
+  } else if (distFromLeft <= QUICK_DANMAKU_SNAP_ENTER_PX) {
+    anchor = 'left'
+  } else {
+    anchor = 'free'
+  }
 
   const maxTop = Math.max(QUICK_DANMAKU_STAGE_MARGIN, stage.height - QUICK_DANMAKU_STAGE_MARGIN - originRect.height)
   const top = Math.round(clampNum(rawTop, QUICK_DANMAKU_STAGE_MARGIN, maxTop))
@@ -217,6 +246,9 @@ export function stepQuickDanmakuMove(
   if (anchor === 'right') {
     const left = Math.round(Math.max(0, stage.width - originRect.width))
     return { anchor, left, top }
+  }
+  if (anchor === 'left') {
+    return { anchor, left: 0, top }
   }
   const maxLeft = Math.max(QUICK_DANMAKU_STAGE_MARGIN, stage.width - QUICK_DANMAKU_STAGE_MARGIN - originRect.width)
   const left = Math.round(clampNum(rawLeft, QUICK_DANMAKU_STAGE_MARGIN, maxLeft))
@@ -248,8 +280,8 @@ export function stepQuickDanmakuResize(
   if (handle === 'w' || handle === 'e') {
     const roomW = handle === 'w'
       ? Math.max(1, originRight - QUICK_DANMAKU_STAGE_MARGIN)
-      : Math.max(1, stage.width - QUICK_DANMAKU_STAGE_MARGIN - originRect.left)
-    const stageCapW = Math.max(1, stage.width - (anchor === 'right' ? QUICK_DANMAKU_STAGE_MARGIN : QUICK_DANMAKU_STAGE_MARGIN * 2))
+      : Math.max(1, stage.width - QUICK_DANMAKU_STAGE_MARGIN - (anchor === 'left' ? 0 : originRect.left))
+    const stageCapW = Math.max(1, stage.width - (anchor === 'free' ? QUICK_DANMAKU_STAGE_MARGIN * 2 : QUICK_DANMAKU_STAGE_MARGIN))
     const maxW = Math.min(roomW, stageCapW, maxWidthForScale(originScale))
     const minW = Math.min(maxW, minWidthForScale(originScale))
     const nextWidth = Math.round(clampNum(originWidth + (handle === 'e' ? dxPx : -dxPx), minW, maxW))
@@ -267,7 +299,7 @@ export function stepQuickDanmakuResize(
       anchor,
       width: nextWidth,
       scale: originScale,
-      left: Math.round(originRect.left),
+      left: anchor === 'left' ? 0 : Math.round(originRect.left),
       top: Math.round(originRect.top),
     }
   }
@@ -279,7 +311,9 @@ export function stepQuickDanmakuResize(
       : Math.max(1, originBottom - QUICK_DANMAKU_STAGE_MARGIN)
     const roomW = anchor === 'right'
       ? Math.max(1, originRight - QUICK_DANMAKU_STAGE_MARGIN)
-      : Math.max(1, stage.width - QUICK_DANMAKU_STAGE_MARGIN * 2)
+      : anchor === 'left'
+        ? Math.max(1, stage.width - QUICK_DANMAKU_STAGE_MARGIN)
+        : Math.max(1, stage.width - QUICK_DANMAKU_STAGE_MARGIN * 2)
 
     const maxScaleByH = roomH / unitHeight
     const maxScaleByW = (Math.min(roomW, maxWidthForScale(QUICK_DANMAKU_MAX_SCALE)) / originWidth) * originScale
@@ -295,13 +329,15 @@ export function stepQuickDanmakuResize(
       : { top: Math.round(originRect.top) }
     const horizontal = anchor === 'right'
       ? { right: 0 }
-      : {
-          left: Math.round(clampNum(
-            originRect.left + originWidth / 2 - nextWidth / 2,
-            QUICK_DANMAKU_STAGE_MARGIN,
-            Math.max(QUICK_DANMAKU_STAGE_MARGIN, stage.width - QUICK_DANMAKU_STAGE_MARGIN - nextWidth),
-          )),
-        }
+      : anchor === 'left'
+        ? { left: 0 }
+        : {
+            left: Math.round(clampNum(
+              originRect.left + originWidth / 2 - nextWidth / 2,
+              QUICK_DANMAKU_STAGE_MARGIN,
+              Math.max(QUICK_DANMAKU_STAGE_MARGIN, stage.width - QUICK_DANMAKU_STAGE_MARGIN - nextWidth),
+            )),
+          }
 
     return { anchor, width: nextWidth, scale: nextScale, ...horizontal, ...vertical }
   }
@@ -316,7 +352,7 @@ export function stepQuickDanmakuResize(
   const scaleDelta = Math.abs(scaleDeltaX) >= Math.abs(scaleDeltaY) ? scaleDeltaX : scaleDeltaY
 
   const roomW = isEast
-    ? Math.max(1, stage.width - QUICK_DANMAKU_STAGE_MARGIN - originRect.left)
+    ? Math.max(1, stage.width - QUICK_DANMAKU_STAGE_MARGIN - (anchor === 'left' ? 0 : originRect.left))
     : Math.max(1, originRight - QUICK_DANMAKU_STAGE_MARGIN)
   const roomH = isSouth
     ? Math.max(1, stage.height - QUICK_DANMAKU_STAGE_MARGIN - originRect.top)
@@ -332,7 +368,7 @@ export function stepQuickDanmakuResize(
   const nextWidth = Math.round(clampNum(originWidth * (nextScale / originScale), minW, maxW))
 
   const horizontal = isEast
-    ? { left: Math.round(originRect.left) }
+    ? { left: anchor === 'left' ? 0 : Math.round(originRect.left) }
     : { right: anchor === 'right' ? 0 : Math.round(Math.max(0, stage.width - originRight)) }
   const vertical = isSouth
     ? { top: Math.round(originRect.top) }

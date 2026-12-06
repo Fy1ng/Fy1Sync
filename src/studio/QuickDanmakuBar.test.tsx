@@ -948,4 +948,51 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     fireEvent.pointerUp(window, { pointerId: 14, clientX: 8, clientY: 220 })
     expect(loadQuickDanmakuLayout()).toMatchObject({ width: 700, scale: 1.3 })
   })
+
+  it('supports left-edge magnetic snapping, 5 left-docked handles, and never replays entry animation on anchor transitions', async () => {
+    const stage = { width: 1280, height: 720 }
+    // Unit-level left snap & hysteresis.
+    const snappedLeft = stepQuickDanmakuMove({ left: 80, top: 300, width: 418, height: 74 }, 'free', -72, 0, stage)
+    expect(snappedLeft).toMatchObject({ anchor: 'left', left: 0, top: 300 })
+    const leftWobble = stepQuickDanmakuMove({ left: 0, top: 300, width: 418, height: 74 }, 'left', 18, -60, stage)
+    expect(leftWobble).toMatchObject({ anchor: 'left', left: 0, top: 240 })
+    const leftDetached = stepQuickDanmakuMove({ left: 0, top: 300, width: 418, height: 74 }, 'left', 60, 0, stage)
+    expect(leftDetached).toMatchObject({ anchor: 'free', left: 60, top: 300 })
+
+    // Left-docked resize keeps left edge flush at 0.
+    const leftWiderE = stepQuickDanmakuResize({ left: 0, top: 300, width: 418, height: 74 }, { anchor: 'left', width: 418, scale: 1 }, 'e', 90, 0, stage)
+    expect(leftWiderE).toMatchObject({ anchor: 'left', left: 0, width: 508, scale: 1 })
+    const leftCornerSE = stepQuickDanmakuResize({ left: 0, top: 300, width: 418, height: 74 }, { anchor: 'left', width: 418, scale: 1 }, 'se', 83.6, 0, stage)
+    expect(leftCornerSE.anchor).toBe('left')
+    expect(leftCornerSE.left).toBe(0)
+    expect(leftCornerSE.scale).toBeCloseTo(1.2, 2)
+
+    // Full UI integration: detaching right -> free -> left -> drop must NOT replay panel entry animations!
+    const { container } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+    const panel = container.querySelector('.quick-say-panel') as HTMLElement
+    const quickSay = container.querySelector('.quick-say') as HTMLElement
+    const animCountBeforeDrag = animations.filter(a => a.node === panel).length
+    expect(animCountBeforeDrag).toBe(1)
+
+    const grip = screen.getByRole('button', { name: '拖动移动快捷发弹幕位置' })
+    fireEvent.pointerDown(grip, { pointerId: 20, button: 0, clientX: 600, clientY: 360 })
+    // Detach right -> free
+    fireEvent.pointerMove(window, { pointerId: 20, clientX: 400, clientY: 300 })
+    expect(quickSay.dataset.anchor).toBe('free')
+    // Snap free -> left
+    fireEvent.pointerMove(window, { pointerId: 20, clientX: 40, clientY: 300 })
+    expect(quickSay.dataset.anchor).toBe('left')
+    fireEvent.pointerUp(window, { pointerId: 20, clientX: 40, clientY: 300 })
+
+    // Zero re-triggered entry animations during detach, snap, or drop!
+    expect(animations.filter(a => a.node === panel)).toHaveLength(animCountBeforeDrag)
+    expect(loadQuickDanmakuLayout()).toMatchObject({ anchor: 'left', x: 0 })
+    expect(quickSay.style.left).toBe('0px')
+    // Left-docked exposes 5 handles (n, ne, e, se, s) and omits w/nw/sw.
+    expect(container.querySelectorAll('.quick-say-handle')).toHaveLength(5)
+    expect(container.querySelector('.quick-say-handle[data-handle="w"]')).toBeNull()
+    expect(container.querySelector('.quick-say-handle[data-handle="e"]')).not.toBeNull()
+  })
 })

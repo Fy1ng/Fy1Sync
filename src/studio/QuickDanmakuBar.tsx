@@ -41,13 +41,14 @@ import { useDouyuWrites } from './douyuWrites'
 import { HUYA_MESSAGE_LIMIT, useHuyaComposer } from './huyaComposerContext'
 import { Icon } from './kit'
 import { BrowserImportButton } from './login/BrowserLoginImport'
-import { canAnimateElement, EASE_SPRING } from './motion'
+import { canAnimateElement, EASE_OUT, EASE_SPRING } from './motion'
 import { isBilibiliSendRoom } from './platformChatSupport'
 import { usePlatformComposer } from './platformComposerContext'
 import {
   clearQuickDanmakuLayout,
   computeQuickDanmakuPlacedPosition,
   layoutFromStageRect,
+  LEFT_DOCKED_RESIZE_HANDLES,
   loadQuickDanmakuLayout,
   QUICK_DANMAKU_DEFAULT_WIDTH,
   resolveQuickDanmakuRenderMetrics,
@@ -117,7 +118,9 @@ export function QuickDanmakuBar({
   const panelRef = useRef<HTMLDivElement | null>(null)
   const boxRef = useRef<HTMLTextAreaElement | null>(null)
   const emoteControlRef = useRef<EmotePopoverControl | null>(null)
+  const enterAnimRef = useRef<Animation | null>(null)
   const catchAnimRef = useRef<Animation | null>(null)
+  const hasEnteredRef = useRef(false)
   const composingRef = useRef(false)
   const [composing, setComposing] = useState(false)
   const [pinned, setPinned] = useState(false)
@@ -228,8 +231,10 @@ export function QuickDanmakuBar({
 
   const resolveStageNode = useCallback((): HTMLElement | null => {
     if (stageRef?.current) return stageRef.current
-    const parent = rootRef.current?.offsetParent
-    return parent instanceof HTMLElement ? parent : null
+    const root = rootRef.current
+    if (!root) return null
+    if (root.offsetParent instanceof HTMLElement) return root.offsetParent
+    return (root.closest('.theater') as HTMLElement | null) ?? root.parentElement
   }, [stageRef])
 
   const clearDragAttributes = useCallback(() => {
@@ -361,7 +366,8 @@ export function QuickDanmakuBar({
     const height = node.offsetHeight
     if (width <= 0 && height <= 0) return
     setElemSize(current => {
-      if (!openRef.current && activeAnchorRef.current === 'right' && current.height === height && current.width > 0) {
+      const docked = activeAnchorRef.current === 'right' || activeAnchorRef.current === 'left'
+      if (!openRef.current && docked && current.height === height && current.width > 0) {
         return current
       }
       return current.width === width && current.height === height ? current : { width, height }
@@ -405,8 +411,48 @@ export function QuickDanmakuBar({
     return () => cancelAnimationFrame(frame)
   }, [open, focusToken, platform])
 
-  // Cancel any catch bounce animation or active drag gesture on unmount.
+  // One-shot WAAPI entry animation strictly on open/collapse transitions (never re-triggered by anchor snaps or drag end).
+  const hasPlatform = platform !== null
+  useLayoutEffect(() => {
+    enterAnimRef.current?.cancel()
+    enterAnimRef.current = null
+    if (!hasPlatform) {
+      hasEnteredRef.current = false
+      return
+    }
+    const isInitial = !hasEnteredRef.current
+    hasEnteredRef.current = true
+    if (gestureRef.current?.started) return
+    if (!open && resolveStageNode()?.getAttribute('data-chrome') === 'off') return
+    const target = open ? panelRef.current : tabRef.current
+    if (!target || !canAnimateElement(target)) return
+    const anchor = activeAnchorRef.current
+    const keyframes: Keyframe[] = open
+      ? anchor === 'right'
+        ? [{ opacity: 0, transform: 'translate3d(28px, 0, 0) scale(0.97)' }, { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }]
+        : anchor === 'left'
+          ? [{ opacity: 0, transform: 'translate3d(-28px, 0, 0) scale(0.97)' }, { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }]
+          : [{ opacity: 0, transform: 'scale(0.94)' }, { opacity: 1, transform: 'scale(1)' }]
+      : anchor === 'right'
+        ? [{ opacity: 0, transform: 'translateX(100%)' }, { opacity: 1, transform: 'translateX(0)' }]
+        : anchor === 'left'
+          ? [{ opacity: 0, transform: 'translateX(-100%)' }, { opacity: 1, transform: 'translateX(0)' }]
+          : [{ opacity: 0, transform: 'scale(0.92)' }, { opacity: 1, transform: 'scale(1)' }]
+    const anim = target.animate(
+      keyframes,
+      open
+        ? { duration: 200, easing: EASE_SPRING }
+        : { duration: 190, easing: EASE_OUT, delay: isInitial ? 70 : 0, fill: isInitial ? 'backwards' : 'none' },
+    )
+    enterAnimRef.current = anim
+    const clear = (): void => { if (enterAnimRef.current === anim) enterAnimRef.current = null }
+    anim.onfinish = clear
+    anim.oncancel = clear
+  }, [open, hasPlatform, resolveStageNode])
+
+  // Cancel any entry/catch animations or active drag gesture on unmount.
   useEffect(() => () => {
+    enterAnimRef.current?.cancel()
     catchAnimRef.current?.cancel()
     if (gestureRef.current?.frame != null) cancelAnimationFrame(gestureRef.current.frame)
     if (suppressTimerRef.current !== null) clearTimeout(suppressTimerRef.current)
@@ -561,9 +607,10 @@ export function QuickDanmakuBar({
 
   const beginMove = useCallback((event: React.PointerEvent<HTMLElement>, captureTarget: HTMLElement | null, fromTab: boolean): void => {
     if (event.button !== 0 || gestureRef.current) return
+    enterAnimRef.current?.cancel()
+    catchAnimRef.current?.cancel()
     const measured = readStageAndOriginRect()
     if (!measured) return
-    catchAnimRef.current?.cancel()
     const metrics = renderMetricsRef.current
     const saved = savedLayoutRef.current
     const currentAnchor = activeAnchorRef.current
@@ -592,12 +639,13 @@ export function QuickDanmakuBar({
 
   const beginResize = useCallback((handle: ResizeHandle) => (event: React.PointerEvent<HTMLElement>): void => {
     if (event.button !== 0 || gestureRef.current) return
+    enterAnimRef.current?.cancel()
+    catchAnimRef.current?.cancel()
     const measured = readStageAndOriginRect()
     if (!measured) return
     event.preventDefault()
     event.stopPropagation()
     try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* Window listeners remain active. */ }
-    catchAnimRef.current?.cancel()
     const metrics = renderMetricsRef.current
     const saved = savedLayoutRef.current
     const currentAnchor = activeAnchorRef.current
@@ -1026,7 +1074,11 @@ export function QuickDanmakuBar({
     ? { width: `${renderMetrics.width}px` }
     : undefined
 
-  const activeResizeHandles = activeAnchor === 'right' ? RIGHT_DOCKED_RESIZE_HANDLES : RESIZE_HANDLES
+  const activeResizeHandles = activeAnchor === 'right'
+    ? RIGHT_DOCKED_RESIZE_HANDLES
+    : activeAnchor === 'left'
+      ? LEFT_DOCKED_RESIZE_HANDLES
+      : RESIZE_HANDLES
 
   return (
     <div
@@ -1128,7 +1180,7 @@ export function QuickDanmakuBar({
                 </button>
                 <button
                   type="button"
-                  className="icon-btn quick-say-tool"
+                  className="icon-btn quick-say-tool quick-say-collapse"
                   aria-label="收起快捷发弹幕"
                   title="收起（Esc）"
                   onClick={() => collapseBar(true)}
@@ -1225,7 +1277,7 @@ export function QuickDanmakuBar({
 
                 <button
                   type="button"
-                  className="icon-btn quick-say-tool"
+                  className="icon-btn quick-say-tool quick-say-collapse"
                   aria-label="收起快捷发弹幕"
                   title="收起（Esc）"
                   onClick={() => collapseBar(true)}
