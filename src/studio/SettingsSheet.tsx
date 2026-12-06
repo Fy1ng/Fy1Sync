@@ -582,8 +582,8 @@ function AlignPrefs(): React.ReactNode {
       <div className="field-stack">
         <span className="field-label">保持对齐的跳转门槛</span>
         <Segmented label="保持对齐的跳转门槛" value={settings.seekThresholdSeconds} onChange={(seconds) => session.setSeekThreshold(seconds)}
-          options={[1, 1.5, 2].map((value) => ({ value, label: `${value} 秒` }))} />
-        <p className="muted">定时对齐时，偏差小于此值会变速，不直接跳转</p>
+          options={[0.5, 1, 1.5, 2].map((value) => ({ value, label: `${value} 秒` }))} />
+        <p className="muted">定时对齐时，偏差不超过此值会变速，不直接跳转</p>
       </div>
     </Group>
   )
@@ -625,6 +625,7 @@ function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetwork
   twitchProxyUrl: string
   twitchDirectSegments: boolean
   youtubePreferLowBitrate: boolean
+  lowLatencyLocalBuffer: boolean
 } {
   return {
     ...DEFAULT_MEDIA_NETWORK,
@@ -633,6 +634,7 @@ function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetwork
     twitchProxyUrl: media?.twitchProxyUrl ?? '',
     twitchDirectSegments: media?.twitchDirectSegments ?? false,
     youtubePreferLowBitrate: media?.youtubePreferLowBitrate ?? false,
+    lowLatencyLocalBuffer: media?.lowLatencyLocalBuffer ?? false,
   }
 }
 
@@ -988,6 +990,13 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
           checked={draft.youtubePreferLowBitrate}
           disabled={pending || !state}
           onChange={value => change('youtubePreferLowBitrate', value)}
+        />
+        <Switch
+          label="低延迟本地缓冲（实验性）"
+          detail="对连续直播流（FLV／RTMP）使用约 0.5 秒流式子分块与低延迟播放列表，将本地安全余量压低至约 1.5–2 秒，同时保留 3 分钟回看；默认关闭，下次载入片源生效，异常时自动回退常规模式"
+          checked={draft.lowLatencyLocalBuffer}
+          disabled={pending || !state}
+          onChange={value => change('lowLatencyLocalBuffer', value)}
         />
         <Switch label="代理连接失败后允许直连" checked={draft.fallbackDirect} disabled={pending || !state}
           onChange={value => change('fallbackDirect', value)} />

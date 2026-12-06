@@ -379,8 +379,7 @@ export function Intake({
         </div>
 
         {directProblem && <p className="intake-error" role="alert">{directProblem}</p>}
-        {role !== null && <SourceIssue role={role} className="intake-error" />}
-        {SOURCE_ROLES.filter(side => side !== role).map(side => (
+        {(role !== null ? [role, ...SOURCE_ROLES.filter(side => side !== role)] : SOURCE_ROLES).map(side => (
           <SourceIssue key={side} role={side} className="intake-error" />
         ))}
 

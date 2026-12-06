@@ -137,4 +137,75 @@ describe('PlaybackRateArbiter', () => {
     arbiter.setLiveDrift(['official', 'commentary'], 1.04)
     expect(arbiter.projectedNudgeSpeed('official', 0.95)).toBeCloseTo(0.05, 4)
   })
+
+  it('unlocks [0.75, 1.25] only for wide silent roles, keeps audible roles within [0.95, 1.05], and narrows synchronously on unmute', () => {
+    const writes: Array<[SourceRole, number]> = []
+    const applied: Record<SourceRole, number> = { official: 1, commentary: 1 }
+    const arbiter = new PlaybackRateArbiter((role, rate) => {
+      applied[role] = rate
+      writes.push([role, rate])
+    })
+
+    // Default fail-closed bounds clamp wide attempts on both roles to [0.95, 1.05].
+    arbiter.setLocalNudge('official', 1.25)
+    arbiter.setLocalNudge('commentary', 0.75)
+    expect(applied).toEqual({ official: 1.05, commentary: 0.95 })
+    expect(arbiter.projectedNudgeSpeed('official', 1.25)).toBeCloseTo(0.05, 4)
+
+    // Unlocking silent wide mode on official lets it run [0.75, 1.25] while commentary stays audible.
+    arbiter.setRoleWideLocalNudge('official', true)
+    arbiter.setLocalNudge('official', 1.25)
+    expect(applied.official).toBe(1.25)
+    expect(applied.commentary).toBe(0.95)
+    expect(arbiter.projectedNudgeSpeed('official', 1.25)).toBeCloseTo(0.25, 4)
+    expect(arbiter.projectedNudgeSpeed('commentary', 0.75)).toBeCloseTo(0.05, 4)
+
+    // Mid-nudge unmute synchronously narrows official back to 1.05 without waiting for another poll.
+    writes.length = 0
+    arbiter.setRoleWideLocalNudge('official', false)
+    expect(applied.official).toBe(1.05)
+    expect(writes).toEqual([['official', 1.05]])
+    expect(arbiter.snapshot().localNudge.official).toBe(1.05)
+
+    // Slow wide nudge (0.75x) also narrows synchronously to 0.95x on unmute and preserves peer-follow composition.
+    arbiter.setRoleWideLocalNudge('official', true)
+    arbiter.setLocalNudge('official', 0.75)
+    expect(applied.official).toBe(0.75)
+    arbiter.setPeerGroupRate(0.96)
+    expect(applied.official).toBe(0.75)
+    expect(arbiter.projectedNudgeSpeed('official', 0.75)).toBeCloseTo(0.21, 4)
+    expect(arbiter.projectedNudgeSpeed('official', 1.25)).toBeCloseTo(0.24, 4)
+
+    arbiter.setRoleWideLocalNudge('official', false)
+    expect(applied.official).toBe(0.92)
+    expect(applied.commentary).toBe(0.92)
+  })
+
+  it('enforces composed live headroom ceilings across peerGroupRate updates and clears on release', () => {
+    const applied: Record<SourceRole, number> = { official: 1, commentary: 1 }
+    const arbiter = new PlaybackRateArbiter((role, rate) => {
+      applied[role] = rate
+    })
+
+    arbiter.setRoleWideLocalNudge('official', true)
+    arbiter.setRoleLocalNudgeCeiling('official', 1.05)
+    arbiter.setLocalNudge('official', 1.05)
+    expect(applied.official).toBe(1.05)
+
+    // Updating peerGroupRate between polls must still honor the active headroom ceiling (1.05, not 1.092).
+    arbiter.setPeerGroupRate(1.04)
+    expect(applied.official).toBe(1.05)
+    expect(applied.commentary).toBe(1.04)
+    expect(arbiter.projectedNudgeSpeed('official', 1.05)).toBeCloseTo(0.01, 4)
+
+    // When headroom collapses (ceiling 1.0 <= peer 1.04), positive projection stops reporting catch-up speed.
+    arbiter.setRoleLocalNudgeCeiling('official', 1.0)
+    expect(applied.official).toBe(1)
+    expect(arbiter.projectedNudgeSpeed('official', 1.05)).toBe(0)
+
+    // Releasing the local nudge clears the headroom ceiling so peer-follow resumes cleanly on both roles.
+    arbiter.clearLocalNudge('official')
+    expect(applied.official).toBe(1.04)
+    expect(applied.commentary).toBe(1.04)
+  })
 })

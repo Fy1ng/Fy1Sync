@@ -106,7 +106,7 @@ describe('frame-matching-only alignment menu and Huya official fallback prompt',
     const banner = await screen.findByRole('status', { name: '切换虎牙官方流提示' })
     expect(banner).toHaveTextContent('当前代理观看较卡，是否切换至虎牙官方流（完美世界电竞频道一）？')
     fireEvent.click(screen.getByRole('button', { name: '切换虎牙官方流' }))
-    await waitFor(() => expect(resolve).toHaveBeenCalledWith('https://www.huya.com/825801', 'huya', 'official', undefined, true))
+    await waitFor(() => expect(resolve).toHaveBeenCalledWith('https://www.huya.com/825801', 'huya', 'official', undefined, true, undefined, undefined, true))
     expect(screen.queryByRole('status', { name: '切换虎牙官方流提示' })).toBeNull()
   })
 })

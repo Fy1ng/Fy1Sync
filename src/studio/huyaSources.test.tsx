@@ -78,7 +78,7 @@ describe('Huya sources', () => {
       platform: 'huya', input: room, sourceRoom: '660000',
     })))
     expect(resolve).toHaveBeenCalledWith(
-      'https://www.huya.com/' + room, 'huya', 'commentary', undefined, true,
+      'https://www.huya.com/' + room, 'huya', 'commentary', undefined, true, undefined, undefined, true,
     )
     await waitFor(() => expect(connect).toHaveBeenCalledWith('huya:660000', 'commentary', room))
     expect(disconnect).toHaveBeenCalled()

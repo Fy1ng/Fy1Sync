@@ -223,6 +223,16 @@
   box-shadow: 0 0 0 1px rgb(0 0 0 / 55%), 0 1px 4px rgb(0 0 0 / 45%);
 }
 
+.danmaku-item.is-quick-fade,
+.danmaku-item.is-boomerang {
+  pointer-events: none;
+}
+
+.danmaku-item.is-boomerang {
+  border-color: var(--warn, #f0b03f);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 60%), 0 4px 16px rgb(240 176 63 / 36%);
+}
+
 .roi-window {
   position: absolute;
   box-sizing: border-box;

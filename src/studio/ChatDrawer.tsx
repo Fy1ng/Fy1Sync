@@ -29,9 +29,12 @@ import { PLATFORM_LABEL, ROLE_LABEL, parseDanmakuRoomInput, parseRoomInput, useS
 import { remember } from '../app/remembered'
 import { useChatFollow } from './useChatFollow'
 import { DouyinComposer } from './DouyinComposer'
+import { useDouyinComposer } from './douyinComposerContext'
 import { HuyaComposer } from './HuyaComposer'
+import { useHuyaComposer } from './huyaComposerContext'
 import { PlatformComposer } from './PlatformComposer'
 import { usePlatformComposer } from './platformComposerContext'
+import { useDanmakuLaunch } from './danmakuLaunch'
 import { bilibiliReplyTargetFor, canRepeatBilibiliMessage, isBilibiliSendRoom } from './platformChatSupport'
 import { danmakuRoom, isReadOnlyDanmakuPlatform, isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { DouyuLotteryCard, DouyuLotteryCommandGroup, type DouyuLotteryView } from './douyu/douyuLottery'
@@ -63,6 +66,18 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
   const writes = useDouyuWrites()
   const composer = useComposer()
   const platformComposer = usePlatformComposer()
+  const huyaComposer = useHuyaComposer()
+  const douyinComposer = useDouyinComposer()
+  const launch = useDanmakuLaunch()
+  const subscribeRecovery = useCallback(
+    (listener: () => void) => (launch ? launch.subscribeRecovery(listener) : () => {}),
+    [launch],
+  )
+  const storedRecovery = useSyncExternalStore(
+    subscribeRecovery,
+    () => (launch ? launch.getRecovery() : null),
+  )
+  const drawerRecovery = storedRecovery && storedRecovery.room === danmaku.room ? storedRecovery : null
   const { roomName } = useSourceLoader()
   const rate = useDanmakuRate(readOnly ? null : danmaku.room)
   // One menu for the whole list, anchored to the button it was opened from; each open gets a unique cycle seq.
@@ -320,6 +335,43 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
           </span>
         )}
       </div>
+
+      {drawerRecovery && (
+        <div className="drawer-recovery" role="status">
+          <span className="drawer-recovery-text">
+            {drawerRecovery.kind === 'uncertain'
+              ? `未确认发送结果（原文：${drawerRecovery.text}）`
+              : `上一条发送未完成：${drawerRecovery.reason}`}
+          </span>
+          <span className="drawer-recovery-actions">
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => {
+                if (drawerRecovery.platform === 'douyu') {
+                  composer.setDraft(drawerRecovery.text)
+                  composer.requestFocus()
+                } else if (drawerRecovery.platform === 'bilibili') {
+                  platformComposer?.setDraft(drawerRecovery.text)
+                  if (drawerRecovery.replyTarget) platformComposer?.startReply(drawerRecovery.replyTarget)
+                  else platformComposer?.clearReply()
+                  platformComposer?.requestFocus()
+                } else if (drawerRecovery.platform === 'huya') {
+                  huyaComposer?.setDraft(drawerRecovery.text)
+                  huyaComposer?.requestFocus()
+                } else if (drawerRecovery.platform === 'douyin') {
+                  douyinComposer?.setDraft(drawerRecovery.text)
+                  douyinComposer?.requestFocus()
+                }
+                launch?.clearRecovery()
+              }}
+            >
+              覆盖重填
+            </button>
+            <button type="button" className="link-btn" onClick={() => launch?.clearRecovery()}>忽略</button>
+          </span>
+        </div>
+      )}
 
       {danmaku.room?.startsWith('douyin:') && <DouyinComposer key={danmaku.room} room={danmaku.room} connected={danmaku.connected}
         onLogin={() => onOpenSettings('accounts', 'douyin')} />}

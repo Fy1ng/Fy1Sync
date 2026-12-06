@@ -8,6 +8,7 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { buildReplyDraft, MessageCompositionError } from '../core/messageComposition'
+import { useDanmakuLaunch } from './danmakuLaunch'
 import { useStudioComposer, type StudioComposer } from './useStudioComposer'
 
 type Composer = StudioComposer & {
@@ -15,7 +16,9 @@ type Composer = StudioComposer & {
   reply: (user: string, text?: string) => void
   /** Put text in the box to be checked and sent by hand, e.g. a saved favorite. */
   fill: (text: string) => void
-  /** Bumped by `reply` and `fill`; the drawer moves focus to the box when it changes. */
+  /** Ask the currently mounted Douyu textbox to take keyboard focus. */
+  requestFocus: () => void
+  /** Bumped by `reply`, `fill` and `requestFocus`; the drawer moves focus to the box when it changes. */
   focusRequest: number
 }
 
@@ -24,7 +27,8 @@ const ComposerContext = createContext<Composer | null>(null)
 export function ComposerProvider({ children }: { children: React.ReactNode }): React.ReactNode {
   const session = useSession()
   const { danmaku } = useSessionSnapshot()
-  const composer = useStudioComposer({ connected: danmaku.connected, room: danmaku.room })
+  const launch = useDanmakuLaunch()
+  const composer = useStudioComposer({ connected: danmaku.connected, room: danmaku.room, launch })
   const [focusRequest, setFocusRequest] = useState(0)
   const { setDraft } = composer
   const douyuRoom = danmaku.room && /^[1-9]\d{0,11}$/.test(danmaku.room) ? danmaku.room : null
@@ -48,7 +52,10 @@ export function ComposerProvider({ children }: { children: React.ReactNode }): R
     setDraft(text)
     setFocusRequest((count) => count + 1)
   }, [setDraft])
-  return <ComposerContext.Provider value={{ ...composer, reply, fill, focusRequest }}>{children}</ComposerContext.Provider>
+  const requestFocus = useCallback(() => {
+    setFocusRequest((count) => count + 1)
+  }, [])
+  return <ComposerContext.Provider value={{ ...composer, reply, fill, requestFocus, focusRequest }}>{children}</ComposerContext.Provider>
 }
 
 export function useComposer(): Composer {

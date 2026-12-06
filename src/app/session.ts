@@ -30,7 +30,7 @@ import {
 import { MediaEngine, type EngineState, type MediaSeekOptions, type MediaSeekOutcome } from '../media/mediaEngine'
 import type { ActiveProfile } from '../core/activeProfile'
 import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
-import { PlaybackRateArbiter } from '../sync/playbackRateArbiter'
+import { MAX_WIDE_ARBITRATED_RATE, PlaybackRateArbiter } from '../sync/playbackRateArbiter'
 import {
   LIVE_DRIFT_COMPLETE_COOLDOWN_MS,
   LIVE_DRIFT_PAUSE_HOLDBACK_MS,
@@ -39,9 +39,16 @@ import {
   type LiveDriftRoleInput,
 } from '../sync/liveDriftCatchup'
 import {
+  directionalPeakNudge,
   estimateRateNudgeSeconds,
+  isLiveHeadroomBlocked,
+  LIVE_WIDE_NUDGE_FULL_HEADROOM_SECONDS,
+  LIVE_WIDE_NUDGE_NARROW_HEADROOM_SECONDS,
+  maxPositiveNudgeRateForHeadroom,
   RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
   rateNudgeAction,
+  resolveRoleRateLimits,
+  type RoleRateLimits,
 } from '../sync/rateNudge'
 import { hasTimelineJump, type TimelineStamp } from '../sync/timelineRevision'
 import {
@@ -108,6 +115,8 @@ type PendingDouyuSend = {
   pollTimer: ReturnType<typeof setTimeout> | null
   settled: boolean
   onRejected?: () => void
+  onBeforeRetract?: (reason: { status: 'failed' | 'waiting-user' | 'cancelled'; message: string }) => void
+  onUncertainResolved?: () => void
 }
 
 type PendingBilibiliSend = {
@@ -181,6 +190,11 @@ export interface SubmitDouyuSendInput {
   color?: number
   mode: 'message' | 'repeat'
   onMessageLimit?: (limit: number) => void
+  onOptimisticCreated?: (localId: string) => void
+  onAccepted?: () => void
+  onUncertain?: (message: string) => void
+  onUncertainResolved?: () => void
+  onBeforeRetract?: (reason: { status: 'failed' | 'waiting-user' | 'cancelled'; message: string }) => void
   onRejected?: () => void
 }
 
@@ -193,6 +207,9 @@ export interface SubmitBilibiliSendInput {
   dmType?: 1
   emote?: import('../core/bilibiliMetadata').BilibiliEmote
   reply?: { mid: string; dmid: string }
+  onOptimisticCreated?: (localId: string) => void
+  onAccepted?: () => void
+  onBeforeRetract?: (reason: { status: 'failed' | 'waiting-user' | 'cancelled'; message: string }) => void
   onRejected?: () => void
   onRefreshAccount?: () => void
 }
@@ -202,6 +219,9 @@ export interface SubmitDouyinSendInput {
   expectedUid: string
   nickname?: string
   text: string
+  onOptimisticCreated?: (localId: string) => void
+  onAccepted?: () => void
+  onBeforeRetract?: (reason: { status: 'failed' | 'waiting-user' | 'cancelled'; message: string }) => void
   onRejected?: () => void
   onRefreshAccount?: () => void
 }
@@ -213,6 +233,9 @@ export interface SubmitHuyaSendInput {
   nickname?: string
   text: string
   onNickname?: (nickname: string) => void
+  onOptimisticCreated?: (localId: string) => void
+  onAccepted?: () => void
+  onBeforeRetract?: (reason: { status: 'failed' | 'waiting-user' | 'cancelled'; message: string }) => void
   onRejected?: () => void
   onRefreshAccount?: () => void
 }
@@ -534,8 +557,10 @@ const BUFFER_REVIVAL_COOLDOWN_MS = 2_500
 const PICTURE_TIMEOUT_MS = 15_000
 /** Convergence deadband for manual smooth sub-GOP nudging (tighter than SyncCapsule's 0.05 s threshold). */
 const MANUAL_NUDGE_DEADBAND_SECONDS = 0.04
+const MANUAL_DIRECT_NUDGE_THRESHOLD_SECONDS = 0.5
 const MANUAL_NUDGE_POLL_MS = 100
 const MANUAL_NUDGE_TIMEOUT_MS = 45_000
+const MANUAL_SILENT_NUDGE_TIMEOUT_MS = 20_000
 const MANUAL_NUDGE_MAX_TIMEOUT_MS = 65_000
 const MANUAL_NUDGE_STALL_MS = 8_000
 const MANUAL_SETTLE_WATCH_MS = 2_000
@@ -924,6 +949,7 @@ export class Session {
         setPlaybackRate: (role, rate) => {
           if (this.localNudgeOwner === 'manual') return
           if (Math.abs(rate - 1) >= 1e-4) this.localNudgeOwner = 'auto'
+          this.syncRateArbiterLocalNudgeBounds(role)
           this.rateArbiter.setLocalNudge(role, rate)
           if (this.localNudgeOwner === 'auto') {
             const snap = this.rateArbiter.snapshot().localNudge
@@ -932,7 +958,11 @@ export class Session {
             }
           }
         },
-        effectiveNudgeSpeed: (role, rate) => this.rateArbiter.projectedNudgeSpeed(role, rate),
+        isRoleSilent: role => this.isRoleSilentForNudge(role),
+        effectiveNudgeSpeed: (role, rate) => {
+          this.syncRateArbiterLocalNudgeBounds(role)
+          return this.rateArbiter.projectedNudgeSpeed(role, rate)
+        },
         playbackState: role => this.engine.playbackSample(role),
         onAppliedRewind: rewind => {
           if (this.localNudgeOwner === 'manual' || this.manualNudge !== null) return
@@ -999,6 +1029,7 @@ export class Session {
       for (const role of SOURCE_ROLES) this.maybeReviveLocalBuffer(role)
       this.reconcileEmptySlotMainRole()
       this.reconcileAutoSwitchMute()
+      this.syncRateArbiterLocalNudgeBounds()
       this.refreshFrameCapture()
       this.notify()
     })
@@ -1353,6 +1384,9 @@ export class Session {
     if (Math.abs(rate - 1) >= 1e-4) {
       this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     }
+    if (this.localNudgeOwner !== null) {
+      this.syncRateArbiterLocalNudgeBounds()
+    }
     this.rateArbiter.setPeerGroupRate(rate)
     this.syncPeerRateSuppression()
   }
@@ -1366,6 +1400,7 @@ export class Session {
   setCastActive(active: boolean): void {
     if (this.disposed || this.castActive === active) return
     this.castActive = active
+    this.syncRateArbiterLocalNudgeBounds()
     if (active) {
       this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, true)
     }
@@ -1800,6 +1835,7 @@ export class Session {
     const codecChanged = Boolean(meta && (
       meta.videoCodec !== currentDesc.videoCodec
       || meta.audioCodec !== currentDesc.audioCodec
+      || Boolean(meta.lowLatency) !== Boolean(currentDesc.lowLatency)
     ))
     if (codecChanged || (isNewFallback && currentDesc.kind === 'hls')) {
       if (!this.recordPendingCodecFallbackRemount(role, incomingGen, meta)) {
@@ -1849,6 +1885,7 @@ export class Session {
         ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
         ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
         ...(meta.producerId !== undefined ? { producerId: meta.producerId } : {}),
+        ...(meta.lowLatency !== undefined ? { lowLatency: meta.lowLatency } : {}),
         ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
       })
       return 'patched'
@@ -2242,6 +2279,39 @@ export class Session {
     this.notify()
   }
 
+  private isRoleSilentForNudge(role: SourceRole): boolean {
+    if (this.castActive) return false
+    const effectiveMuted = this.transientMuted[role] !== undefined
+      ? this.transientMuted[role]!
+      : (role === 'official' && this.autoSwitchMutedOfficial ? true : this.settingsValue.muted[role])
+    const volume = this.settingsValue.volume[role]
+    const stateSilent = effectiveMuted || volume <= 0
+    const element = this.engine.element(role)
+    const elementSilent = element.muted || element.volume <= 0
+    return stateSilent && elementSilent
+  }
+
+  private syncRateArbiterLocalNudgeBounds(role?: SourceRole): void {
+    const roles = role ? [role] : SOURCE_ROLES
+    for (const item of roles) {
+      const silent = this.isRoleSilentForNudge(item)
+      this.rateArbiter.setRoleWideLocalNudge(item, silent)
+      const isLive = this.isLiveRoleForNudge(item)
+      let ceiling: number | null = null
+      if (isLive) {
+        const headroom = this.forwardHeadroomForNudge(item)
+        const capThreshold = silent
+          ? LIVE_WIDE_NUDGE_FULL_HEADROOM_SECONDS
+          : LIVE_WIDE_NUDGE_NARROW_HEADROOM_SECONDS
+        if (!Number.isFinite(headroom) || headroom < capThreshold) {
+          const capped = maxPositiveNudgeRateForHeadroom(headroom, silent, true)
+          if (capped < MAX_WIDE_ARBITRATED_RATE) ceiling = capped
+        }
+      }
+      this.rateArbiter.setRoleLocalNudgeCeiling(item, ceiling)
+    }
+  }
+
   private applyRoleAudio(role: SourceRole): void {
     const volume = this.settingsValue.volume[role]
     const effectiveMuted = this.transientMuted[role] !== undefined
@@ -2249,11 +2319,20 @@ export class Session {
       : (role === 'official' && this.autoSwitchMutedOfficial ? true : this.settingsValue.muted[role])
     const element = this.engine.element(role)
     const state = this.engine.getState()[role]
+    const targetSilent = !this.castActive && (effectiveMuted || volume <= 0)
+    if (!targetSilent) {
+      // Narrow playback rate BEFORE unmuting so an audible element never runs outside [0.95, 1.05].
+      this.syncRateArbiterLocalNudgeBounds(role)
+    }
     if (element.volume !== volume || state.volume !== volume) {
       this.engine.setVolume(role, volume, { preserveMuted: true })
     }
     if (element.muted !== effectiveMuted || state.muted !== effectiveMuted) {
       this.engine.setMuted(role, effectiveMuted)
+    }
+    if (targetSilent) {
+      // Mute/zero volume first so wide nudge bounds only unlock after audio output is silenced.
+      this.syncRateArbiterLocalNudgeBounds(role)
     }
   }
 
@@ -2589,6 +2668,7 @@ export class Session {
             audioCodec: nextStream.audioCodec,
             bufferGeneration: nextStream.bufferGeneration,
             producerId: nextStream.producerId,
+            ...(nextStream.lowLatency ? { lowLatency: true } : { lowLatency: undefined }),
             sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
             danmakuRoom: nextStream.danmakuRoom ?? activeDesc.danmakuRoom,
             sourceChannel: nextStream.channel ?? activeDesc.sourceChannel,
@@ -2741,6 +2821,7 @@ export class Session {
             audioCodec: nextStream.audioCodec,
             bufferGeneration: nextStream.bufferGeneration,
             producerId: nextStream.producerId,
+            ...(nextStream.lowLatency ? { lowLatency: true } : { lowLatency: undefined }),
             sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
             danmakuRoom: nextStream.danmakuRoom ?? activeDesc.danmakuRoom,
             sourceChannel: nextStream.channel ?? activeDesc.sourceChannel,
@@ -2897,6 +2978,7 @@ export class Session {
           audioCodec: stream.audioCodec,
           bufferGeneration: stream.bufferGeneration,
           producerId: stream.producerId,
+          lowLatency: stream.lowLatency,
         })
         releaseBusy()
         this.notice('warn', fallbackNoticeFor(stream) ?? '所选画质不可用，已保持当前清晰度')
@@ -2925,6 +3007,7 @@ export class Session {
           audioCodec: source.audioCodec,
           bufferGeneration: source.bufferGeneration,
           producerId: source.producerId,
+          lowLatency: source.lowLatency,
           sourceRoom: source.sourceRoom ?? descriptor.sourceRoom,
           danmakuRoom: source.danmakuRoom ?? descriptor.danmakuRoom,
           sourceChannel: source.channel ?? descriptor.sourceChannel,
@@ -3449,6 +3532,7 @@ export class Session {
       currentTime,
       localBuffer: Boolean(state.descriptor?.url.includes('/buffer/')),
       segmentDuration: state.segmentDuration,
+      partTargetSeconds: state.partTargetDuration,
       ...(includeSealPhase ? { sealElapsedSeconds: this.sealElapsedSeconds(role, bufferedEnd, seekableEnd) } : {}),
     }
   }
@@ -5606,7 +5690,8 @@ export class Session {
     const safeEnd = ceiling != null && Number.isFinite(ceiling)
       ? Math.min(snap.timebase.seekableEnd, ceiling)
       : snap.timebase.seekableEnd - 3
-    return Math.max(0, safeEnd - snap.currentTime)
+    const headroom = safeEnd - snap.currentTime
+    return Number.isFinite(headroom) ? Math.max(0, headroom) : 0
   }
 
   private chooseManualNudgeRole(remaining: number): SourceRole | null {
@@ -5642,15 +5727,12 @@ export class Session {
   /** Sub-GOP manual deltas on live streams converge directly by playback rate without flushing the decoder. */
   private manualDirectNudgeThreshold(role: SourceRole | null): number {
     if (!role || !this.isLiveRoleForNudge(role)) return 0
-    const segmentDuration = this.engine.getState()[role].segmentDuration
-    if (segmentDuration != null && Number.isFinite(segmentDuration) && segmentDuration > 0) {
-      return Math.min(1.5, Math.max(0.55, segmentDuration * 0.55))
-    }
-    return 1.1
+    return MANUAL_DIRECT_NUDGE_THRESHOLD_SECONDS
   }
 
   private setManualLocalNudge(role: SourceRole, rate: number): void {
     this.localNudgeOwner = 'manual'
+    this.syncRateArbiterLocalNudgeBounds(role)
     this.rateArbiter.setLocalNudge(role, rate)
   }
 
@@ -5660,18 +5742,39 @@ export class Session {
     this.rateArbiter.clearLocalNudge()
   }
 
-  private manualNudgeBudgetMs(error: number, role: SourceRole, rate: number): number | null {
-    const peakRate = rate < 1 ? 0.95 : 1.05
+  private manualNudgeConfig(role: SourceRole): RoleRateLimits {
+    const silent = this.isRoleSilentForNudge(role)
+    const isLive = this.isLiveRoleForNudge(role)
+    return resolveRoleRateLimits({
+      silent,
+      isLive,
+      headroomSeconds: isLive ? this.forwardHeadroomForNudge(role) : Infinity,
+      audibleGain: 0.5,
+    })
+  }
+
+  private manualNudgeBudgetMs(
+    error: number,
+    role: SourceRole,
+    rate: number,
+    cfg = this.manualNudgeConfig(role),
+  ): number | null {
+    const { peakRate, maxRateOffset: directionalMaxOffset } = directionalPeakNudge(rate, cfg)
+    if (directionalMaxOffset < 0.01) return null
+    this.syncRateArbiterLocalNudgeBounds(role)
     const peakSpeed = this.rateArbiter.projectedNudgeSpeed(role, peakRate)
     if (peakSpeed < 0.01) return null
     const estimatedSec = estimateRateNudgeSeconds(error, peakSpeed, {
       deadbandSeconds: MANUAL_NUDGE_DEADBAND_SECONDS,
-      gain: 0.5,
+      gain: cfg.gain,
+      silent: cfg.silent,
+      maxRateOffset: directionalMaxOffset,
     })
     if (!Number.isFinite(estimatedSec)) return null
     const neededMs = Math.ceil((estimatedSec + 5) * 1000)
     if (neededMs > MANUAL_NUDGE_MAX_TIMEOUT_MS) return null
-    return Math.max(MANUAL_NUDGE_TIMEOUT_MS, neededMs)
+    const floorMs = cfg.silent ? MANUAL_SILENT_NUDGE_TIMEOUT_MS : MANUAL_NUDGE_TIMEOUT_MS
+    return Math.max(floorMs, neededMs)
   }
 
   private planManualNudge(remaining: number): { role: SourceRole; rate: number; timeoutMs: number } | null {
@@ -5681,27 +5784,35 @@ export class Session {
     }
     let role = this.chooseManualNudgeRole(roundedRemaining)
     if (!role) return null
+    let cfg = this.manualNudgeConfig(role)
     let action = rateNudgeAction(roundedRemaining, role, {
       seekThresholdSeconds: RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
       deadbandSeconds: MANUAL_NUDGE_DEADBAND_SECONDS,
-      gain: 0.5,
+      gain: cfg.gain,
+      silent: cfg.silent,
+      minRate: cfg.minRate,
+      maxRate: cfg.maxRate,
     })
     if (
       action.kind === 'rate'
       && action.rate > 1
-      && (this.forwardHeadroomForNudge(action.role) < 0.25 || this.applied[action.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
+      && (isLiveHeadroomBlocked(this.forwardHeadroomForNudge(action.role)) || this.applied[action.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
     ) {
       const nextRole: SourceRole = action.role === 'official' ? 'commentary' : 'official'
       if (!this.isLiveRoleForNudge(nextRole)) return null
       role = nextRole
+      cfg = this.manualNudgeConfig(role)
       action = rateNudgeAction(roundedRemaining, role, {
         seekThresholdSeconds: RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
         deadbandSeconds: MANUAL_NUDGE_DEADBAND_SECONDS,
-        gain: 0.5,
+        gain: cfg.gain,
+        silent: cfg.silent,
+        minRate: cfg.minRate,
+        maxRate: cfg.maxRate,
       })
     }
     if (action.kind !== 'rate' || !this.isLiveRoleForNudge(action.role)) return null
-    const timeoutMs = this.manualNudgeBudgetMs(roundedRemaining, action.role, action.rate)
+    const timeoutMs = this.manualNudgeBudgetMs(roundedRemaining, action.role, action.rate, cfg)
     if (timeoutMs === null) return null
     return { role: action.role, rate: action.rate, timeoutMs }
   }
@@ -5838,7 +5949,7 @@ export class Session {
     const deltaO = officialTime - active.lastPositions.official
     const deltaC = commentaryTime - active.lastPositions.commentary
     const elapsedSec = Math.max(0, (now - active.lastTickAt) / 1000)
-    const maxPlausible = Math.max(0.5, elapsedSec * 1.3 + 0.35)
+    const maxPlausible = Math.max(0.5, elapsedSec * 1.4 + 0.35)
     if (deltaO < -0.05 || deltaC < -0.05 || deltaO > maxPlausible || deltaC > maxPlausible) {
       this.finishManualNudge(false)
       return
@@ -5849,7 +5960,7 @@ export class Session {
     if (deltaO > 0.005) active.lastProgressAt.official = now
     if (deltaC > 0.005) active.lastProgressAt.commentary = now
     const minProgress = Math.max(0.01, Math.min(0.05, elapsedSec * 0.15))
-    const maxProgress = Math.max(0.35, elapsedSec * 1.25 + 0.15)
+    const maxProgress = Math.max(0.35, elapsedSec * 1.35 + 0.15)
     const bothAdvancing = deltaO >= minProgress && deltaO <= maxProgress
       && deltaC >= minProgress && deltaC <= maxProgress
       && samples.official.readyState >= 3 && samples.commentary.readyState >= 3
@@ -5947,7 +6058,7 @@ export class Session {
     if (
       needsForwardOnActiveRole
       && this.isLiveRoleForNudge(active.role)
-      && (this.forwardHeadroomForNudge(active.role) < 0.25 || this.applied[active.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
+      && (isLiveHeadroomBlocked(this.forwardHeadroomForNudge(active.role)) || this.applied[active.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
     ) {
       const nextRole: SourceRole = active.role === 'official' ? 'commentary' : 'official'
       if (!this.isLiveRoleForNudge(nextRole)) {
@@ -5956,10 +6067,14 @@ export class Session {
       }
     }
 
+    let activeCfg = this.manualNudgeConfig(active.role)
     const preStallAction = rateNudgeAction(error, active.role, {
       seekThresholdSeconds: RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
       deadbandSeconds: MANUAL_NUDGE_DEADBAND_SECONDS,
-      gain: 0.5,
+      gain: activeCfg.gain,
+      silent: activeCfg.silent,
+      minRate: activeCfg.minRate,
+      maxRate: activeCfg.maxRate,
     })
 
     // While either stream is stalled or buffering, pause rate correction at 1x and defer
@@ -5997,7 +6112,7 @@ export class Session {
     }
     if (
       action.rate > 1
-      && (this.forwardHeadroomForNudge(action.role) < 0.25 || this.applied[action.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
+      && (isLiveHeadroomBlocked(this.forwardHeadroomForNudge(action.role)) || this.applied[action.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
     ) {
       const nextRole: SourceRole = action.role === 'official' ? 'commentary' : 'official'
       // Never switch playback-rate nudging onto a VOD role when a live role runs out of
@@ -6012,10 +6127,14 @@ export class Session {
       active.baseCommentary = commentaryTime
       active.segmentInitialError = error
       active.role = nextRole
+      activeCfg = this.manualNudgeConfig(active.role)
       action = rateNudgeAction(error, active.role, {
         seekThresholdSeconds: RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
         deadbandSeconds: MANUAL_NUDGE_DEADBAND_SECONDS,
-        gain: 0.5,
+        gain: activeCfg.gain,
+        silent: activeCfg.silent,
+        minRate: activeCfg.minRate,
+        maxRate: activeCfg.maxRate,
       })
       if (action.kind !== 'rate') {
         if (action.kind === 'aligned' && active.advancingTicks >= 2) {
@@ -6027,10 +6146,14 @@ export class Session {
       }
     }
     active.peakObservedError = Math.max(active.peakObservedError, Math.abs(error))
-    const dynamicBudget = this.manualNudgeBudgetMs(active.peakObservedError, action.role, action.rate)
+    let dynamicBudget = this.manualNudgeBudgetMs(active.peakObservedError, action.role, action.rate, activeCfg)
     if (dynamicBudget === null) {
-      this.finishManualNudge(false)
-      return
+      const remainingBudget = this.manualNudgeBudgetMs(error, action.role, action.rate, activeCfg)
+      if (remainingBudget === null) {
+        this.finishManualNudge(false)
+        return
+      }
+      dynamicBudget = Math.min(MANUAL_NUDGE_MAX_TIMEOUT_MS, Math.max(active.timeoutMs, (now - active.startedAt) + remainingBudget))
     }
     active.timeoutMs = Math.max(active.timeoutMs, dynamicBudget)
     if (now - active.startedAt > active.timeoutMs) {
@@ -6078,7 +6201,7 @@ export class Session {
         const deltaO = officialSnap.currentTime - active.lastPositions.official
         const deltaC = commentarySnap.currentTime - active.lastPositions.commentary
         const elapsedSec = Math.max(0, (this.monotonicNow() - active.lastTickAt) / 1000)
-        const maxPlausible = Math.max(0.15, elapsedSec * 1.3 + 0.15)
+        const maxPlausible = Math.max(0.15, elapsedSec * 1.4 + 0.15)
         const plausible = deltaO >= -0.05 && deltaC >= -0.05 && deltaO <= maxPlausible && deltaC <= maxPlausible
         if (plausible) {
           this.applyManualNudgeProgress(active, officialSnap.currentTime, commentarySnap.currentTime)
@@ -7296,7 +7419,9 @@ export class Session {
   }
 
   setSeekThreshold(seconds: number): void {
-    const threshold = Math.max(0.2, Math.min(2, seconds))
+    const threshold = Number.isFinite(seconds)
+      ? Math.max(0.2, Math.min(2, seconds))
+      : DEFAULT_SETTINGS.seekThresholdSeconds
     this.updateSettings({ seekThresholdSeconds: threshold })
     this.autoSync.configure({ seekThresholdSeconds: threshold })
   }
@@ -8950,6 +9075,14 @@ export class Session {
     this.retractOptimisticLocalId(localId, options)
   }
 
+  /** Remove and return a queued immediate optimistic overlay message when DanmakuStage launches it synchronously. */
+  consumeImmediateOverlay(messageId: string): DanmakuMessage | null {
+    const index = this.pendingImmediateOverlay.findIndex(item => item.id === messageId)
+    if (index < 0) return null
+    const [item] = this.pendingImmediateOverlay.splice(index, 1)
+    return item ?? null
+  }
+
   /** Reported by DanmakuStage ONLY for items that ScrollingLayer.spawn actually placed into a lane. */
   markOverlaySpawned(messageId: string): void {
     const huyaPending = this.pendingHuyaSends.get(messageId)
@@ -9106,15 +9239,16 @@ export class Session {
     }
   }
 
-  async submitHuyaSend(input: SubmitHuyaSendInput): Promise<void> {
+  async submitHuyaSend(input: SubmitHuyaSendInput): Promise<boolean> {
     const token = this.beginInFlightSend('huya')
-    if (token === null) return
+    if (token === null) return false
     const roomGeneration = this.danmakuGeneration
     const accountSessionId = this.huyaAccountSessionId
     const optimisticId = this.beginHuyaOptimisticSend(
       { room: input.room, text: input.text, user: input.nickname, accountEpoch: input.expectedEpoch },
       { disablePendingTtl: true },
     )
+    if (optimisticId) input.onOptimisticCreated?.(optimisticId)
     const stillSameContext = () =>
       !this.disposed
       && this.danmakuState.room === input.room
@@ -9142,8 +9276,9 @@ export class Session {
       }
       this.syncHuyaCooldown(value.nextAllowedAt)
       if (!stillSameContext()) {
+        input.onBeforeRetract?.({ status: 'cancelled', message: '' })
         if (optimisticId) this.retractHuyaOptimisticSend(optimisticId)
-        return
+        return false
       }
       if (value.status === 'accepted') {
         if (optimisticId) {
@@ -9156,18 +9291,27 @@ export class Session {
         }
         if (value.nickname) input.onNickname?.(value.nickname)
         this.setHuyaRoomNotice(input.room, null)
+        input.onAccepted?.()
+        return true
       } else {
+        const failStatus = value.status === 'failed' ? 'failed' : 'waiting-user'
+        const message = value.message || UNCERTAIN_SEND_MESSAGE
+        input.onBeforeRetract?.({ status: failStatus, message })
         if (optimisticId) this.retractHuyaOptimisticSend(optimisticId)
-        this.notice('warn', value.message || UNCERTAIN_SEND_MESSAGE, value.detail ?? value.diagnostic ?? value)
+        this.notice('warn', message, value.detail ?? value.diagnostic ?? value)
         input.onRejected?.()
         input.onRefreshAccount?.()
+        return false
       }
     } catch (caught) {
+      const same = stillSameContext()
+      input.onBeforeRetract?.({ status: same ? 'waiting-user' : 'cancelled', message: same ? UNCERTAIN_SEND_MESSAGE : '' })
       if (optimisticId) this.retractHuyaOptimisticSend(optimisticId)
-      if (stillSameContext()) {
+      if (same) {
         this.notice('warn', UNCERTAIN_SEND_MESSAGE, errorDetails(caught))
         input.onRejected?.()
       }
+      return false
     } finally {
       this.endInFlightSend('huya', token)
     }
@@ -9496,19 +9640,26 @@ export class Session {
     this.retractOptimisticLocalId(localId, options)
   }
 
-  private failPendingDouyuSend(pending: PendingDouyuSend, message: string, detail?: ErrorDetails): void {
+  private failPendingDouyuSend(
+    pending: PendingDouyuSend,
+    message: string,
+    detail?: ErrorDetails,
+    kind: 'failed' | 'waiting-user' = 'failed',
+  ): void {
     if (pending.settled) return
     const sameContext = !this.disposed
       && this.danmakuState.room === pending.room
       && this.danmakuGeneration === pending.roomGeneration
       && this.douyuAccountSessionId === pending.accountSessionId
+    const displayMessage = message || UNCERTAIN_SEND_MESSAGE
+    pending.onBeforeRetract?.({ status: sameContext ? kind : 'cancelled', message: sameContext ? displayMessage : '' })
     this.retractDouyuOptimisticSend(pending.localId)
     const hasOtherDispatching = [...this.pendingDouyuSends.values()].some(
       other => other.state === 'dispatching' && other.room === pending.room && other.accountId === pending.accountId,
     )
     if (!hasOtherDispatching) this.releaseAllHeldDouyuEchoes(pending.accountId)
     if (sameContext) {
-      this.notice('warn', message || UNCERTAIN_SEND_MESSAGE, detail)
+      this.notice('warn', displayMessage, detail)
       pending.onRejected?.()
     }
   }
@@ -9557,6 +9708,7 @@ export class Session {
     if (pending.settled || this.pendingDouyuSends.get(pending.localId) !== pending) return
     pending.state = 'accepted'
     if (pending.pollTimer !== null) { clearTimeout(pending.pollTimer); pending.pollTimer = null }
+    pending.onUncertainResolved?.()
     if (evidence.messageId) {
       pending.messageId = evidence.messageId
       if (this.reconcileDouyuMessageId(pending, evidence.messageId)) return
@@ -9599,18 +9751,19 @@ export class Session {
           return true
         }
         if (evidence.gateway === 'rejected') {
-          this.failPendingDouyuSend(pending, pending.failureMessage, pending.failureDetail ?? errorDetails(evidence))
+          this.failPendingDouyuSend(pending, pending.failureMessage, pending.failureDetail ?? errorDetails(evidence), 'failed')
           return true
         }
         if (evidence.gateway === 'accepted') {
           pending.state = 'accepted'
           if (pending.pollTimer !== null) { clearTimeout(pending.pollTimer); pending.pollTimer = null }
+          pending.onUncertainResolved?.()
           pending.expiresAt = this.now() + HUYA_OPTIMISTIC_TTL_MS
           this.schedulePendingDouyuFinalization(pending)
           return true
         }
         if (evidence.roomEcho === 'not-observed') {
-          this.failPendingDouyuSend(pending, pending.failureMessage, pending.failureDetail ?? errorDetails(evidence))
+          this.failPendingDouyuSend(pending, pending.failureMessage, pending.failureDetail ?? errorDetails(evidence), 'waiting-user')
           return true
         }
         if (typeof evidence.deadlineAt === 'number' && Number.isFinite(evidence.deadlineAt) && evidence.deadlineAt > this.now()) {
@@ -9618,7 +9771,7 @@ export class Session {
         }
       }
       if (isFinal) {
-        this.failPendingDouyuSend(pending, pending.failureMessage, pending.failureDetail ?? (evidence ? errorDetails(evidence) : undefined))
+        this.failPendingDouyuSend(pending, pending.failureMessage, pending.failureDetail ?? (evidence ? errorDetails(evidence) : undefined), 'waiting-user')
         return true
       }
       return false
@@ -9668,6 +9821,8 @@ export class Session {
     user?: string
     color?: number
     onRejected?: () => void
+    onBeforeRetract?: (reason: { status: 'failed' | 'waiting-user' | 'cancelled'; message: string }) => void
+    onUncertainResolved?: () => void
   }): string | null {
     if (!/^[1-9]\d{0,11}$/.test(input.room) || this.danmakuState.room !== input.room) return null
     const text = input.text.trim()
@@ -9710,6 +9865,8 @@ export class Session {
       pollTimer: null,
       settled: false,
       onRejected: input.onRejected,
+      onBeforeRetract: input.onBeforeRetract,
+      onUncertainResolved: input.onUncertainResolved,
     }
     this.pendingDouyuSends.set(localId, pending)
     this.chatLog = this.chatLog.concat(message)
@@ -9718,9 +9875,9 @@ export class Session {
     return localId
   }
 
-  async submitDouyuSend(input: SubmitDouyuSendInput): Promise<void> {
+  async submitDouyuSend(input: SubmitDouyuSendInput): Promise<boolean> {
     const token = this.beginInFlightSend('douyu')
-    if (token === null) return
+    if (token === null) return false
     const roomGeneration = this.danmakuGeneration
     const accountSessionId = this.douyuAccountSessionId
     const localId = this.beginDouyuOptimisticSend({
@@ -9730,7 +9887,10 @@ export class Session {
       user: input.user,
       color: input.color,
       onRejected: input.onRejected,
+      onBeforeRetract: input.onBeforeRetract,
+      onUncertainResolved: input.onUncertainResolved,
     })
+    if (localId) input.onOptimisticCreated?.(localId)
     const pending = localId ? this.pendingDouyuSends.get(localId) ?? null : null
     const stillSameContext = () =>
       !this.disposed
@@ -9751,55 +9911,74 @@ export class Session {
       if (!value || !['succeeded', 'waiting-user', 'failed'].includes(value.status) || typeof value.message !== 'string') {
         throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
       }
-      if (value.messageLimit) input.onMessageLimit?.(value.messageLimit.effectiveMaximumUnits)
       this.syncDouyuCooldown(input.accountId, input.room, value.nextAllowedAt)
       if (!stillSameContext()) {
+        input.onBeforeRetract?.({ status: 'cancelled', message: '' })
         if (pending && !pending.settled) {
           if (value.status === 'succeeded') this.finalizeDouyuOptimisticSend(pending.localId)
           else this.retractDouyuOptimisticSend(pending.localId)
         }
-        return
+        return false
       }
-      if (!pending || pending.settled) return
+      if (value.messageLimit) input.onMessageLimit?.(value.messageLimit.effectiveMaximumUnits)
+      if (!pending || pending.settled) {
+        if (value.status === 'succeeded') {
+          input.onAccepted?.()
+          return true
+        }
+        return false
+      }
       pending.deliveryId = value.deliveryId ?? null
       if (value.status === 'succeeded') {
         pending.state = 'accepted'
+        input.onAccepted?.()
         if (pending.deliveryId) {
           this.pruneObservedDouyuDeliveries()
           const observed = this.observedDouyuDeliveries.get(pending.deliveryId)?.evidence
           if (observed) {
             this.confirmDouyuObserved(pending, observed)
-            return
+            return true
           }
           pending.expiresAt = this.now() + HUYA_OPTIMISTIC_TTL_MS
           this.schedulePendingDouyuFinalization(pending)
         } else {
           this.finalizeDouyuOptimisticSend(pending.localId)
         }
-        return
+        return true
       }
       if (value.status === 'waiting-user' && pending.deliveryId && isAwaitingDouyuRoomEcho(value.detail)) {
         pending.state = 'awaiting-echo'
         pending.failureMessage = value.message || UNCERTAIN_SEND_MESSAGE
         pending.failureDetail = errorDetails(value.detail ?? value)
+        input.onUncertain?.(pending.failureMessage)
         this.pruneObservedDouyuDeliveries()
         const observed = this.observedDouyuDeliveries.get(pending.deliveryId)?.evidence
         if (observed) {
           this.confirmDouyuObserved(pending, observed)
-          return
+          return true
         }
         pending.expiresAt = this.now() + HUYA_OPTIMISTIC_TTL_MS
         this.watchDouyuPendingDelivery(pending)
-        return
+        return false
       }
-      this.failPendingDouyuSend(pending, value.message || UNCERTAIN_SEND_MESSAGE, errorDetails(value.detail ?? value))
+      this.failPendingDouyuSend(
+        pending,
+        value.message || UNCERTAIN_SEND_MESSAGE,
+        errorDetails(value.detail ?? value),
+        value.status === 'failed' ? 'failed' : 'waiting-user',
+      )
+      return false
     } catch (caught) {
       if (pending && !pending.settled) {
-        this.failPendingDouyuSend(pending, UNCERTAIN_SEND_MESSAGE, errorDetails(caught))
+        this.failPendingDouyuSend(pending, UNCERTAIN_SEND_MESSAGE, errorDetails(caught), 'waiting-user')
       } else if (stillSameContext()) {
+        input.onBeforeRetract?.({ status: 'waiting-user', message: UNCERTAIN_SEND_MESSAGE })
         this.notice('warn', UNCERTAIN_SEND_MESSAGE, errorDetails(caught))
         input.onRejected?.()
+      } else {
+        input.onBeforeRetract?.({ status: 'cancelled', message: '' })
       }
+      return false
     } finally {
       this.endInFlightSend('douyu', token)
     }
@@ -9963,9 +10142,9 @@ export class Session {
     this.schedulePendingBilibiliFinalization(pending)
   }
 
-  async submitBilibiliSend(input: SubmitBilibiliSendInput): Promise<void> {
+  async submitBilibiliSend(input: SubmitBilibiliSendInput): Promise<boolean> {
     const token = this.beginInFlightSend('bilibili')
-    if (token === null) return
+    if (token === null) return false
     const isEmote = input.dmType === 1
     const roomGeneration = this.danmakuGeneration
     const accountSessionId = this.bilibiliAccountSessionId
@@ -9978,6 +10157,7 @@ export class Session {
       ...(isEmote && input.emote ? { emotes: [input.emote], emoteKind: 'image' as const } : {}),
       isEmote,
     })
+    if (localId) input.onOptimisticCreated?.(localId)
     const stillSameContext = () =>
       !this.disposed
       && this.danmakuState.room === input.room
@@ -10000,28 +10180,40 @@ export class Session {
       const nextAllowed = isEmote && value.status === 'accepted' && value.nextAllowedAt === null
         ? this.now() + BILIBILI_SEND_COOLDOWN_MS
         : value.nextAllowedAt
-      this.syncBilibiliCooldown(nextAllowed)
+      if (this.bilibiliAccountSessionId === accountSessionId) {
+        this.syncBilibiliCooldown(nextAllowed)
+      }
       if (!stillSameContext()) {
+        input.onBeforeRetract?.({ status: 'cancelled', message: '' })
         if (localId) {
           if (value.status === 'accepted') this.finalizeBilibiliOptimisticSend(localId)
           else this.retractBilibiliOptimisticSend(localId)
         }
-        return
+        return false
       }
       if (value.status === 'accepted') {
         if (localId) this.confirmBilibiliOptimisticSend({ localId, messageId: value.messageId })
+        input.onAccepted?.()
+        return true
       } else {
+        const failStatus = value.status === 'failed' ? 'failed' : 'waiting-user'
+        const message = value.message || UNCERTAIN_SEND_MESSAGE
+        input.onBeforeRetract?.({ status: failStatus, message })
         if (localId) this.retractBilibiliOptimisticSend(localId)
-        this.notice('warn', value.message || UNCERTAIN_SEND_MESSAGE, value.detail ?? value.diagnostic ?? value)
+        this.notice('warn', message, value.detail ?? value.diagnostic ?? value)
         input.onRejected?.()
         input.onRefreshAccount?.()
+        return false
       }
     } catch (caught) {
+      const same = stillSameContext()
+      input.onBeforeRetract?.({ status: same ? 'waiting-user' : 'cancelled', message: same ? UNCERTAIN_SEND_MESSAGE : '' })
       if (localId) this.retractBilibiliOptimisticSend(localId)
-      if (stillSameContext()) {
+      if (same) {
         this.notice('warn', UNCERTAIN_SEND_MESSAGE, errorDetails(caught))
         input.onRejected?.()
       }
+      return false
     } finally {
       this.endInFlightSend('bilibili', token)
       if (this.selfBilibiliIdentity && this.selfBilibiliIdentity.room === input.room) {
@@ -10160,12 +10352,13 @@ export class Session {
     this.schedulePendingDouyinFinalization(pending)
   }
 
-  async submitDouyinSend(input: SubmitDouyinSendInput): Promise<void> {
+  async submitDouyinSend(input: SubmitDouyinSendInput): Promise<boolean> {
     const token = this.beginInFlightSend('douyin')
-    if (token === null) return
+    if (token === null) return false
     const roomGeneration = this.danmakuGeneration
     const accountEpoch = this.douyinAccountEpoch
     const localId = this.beginDouyinOptimisticSend({ room: input.room, text: input.text, nickname: input.nickname })
+    if (localId) input.onOptimisticCreated?.(localId)
     const sendHandle = this.beginDouyinSend(input.room)
     const releaseHandle = () => { if (sendHandle) this.activeDouyinSendHandles.delete(sendHandle) }
     const stillSameContext = () =>
@@ -10186,29 +10379,41 @@ export class Session {
       if (!value || !['accepted', 'waiting-user', 'failed'].includes(value.status) || typeof value.message !== 'string') {
         throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
       }
-      this.syncDouyinCooldown(value.nextAllowedAt)
+      if (this.douyinAccountEpoch === accountEpoch) {
+        this.syncDouyinCooldown(value.nextAllowedAt)
+      }
       if (!stillSameContext()) {
+        input.onBeforeRetract?.({ status: 'cancelled', message: '' })
         if (localId) {
           if (value.status === 'accepted') this.finalizeDouyinOptimisticSend(localId)
           else this.retractDouyinOptimisticSend(localId)
         }
-        return
+        return false
       }
       if (value.status === 'accepted') {
         if (localId) this.confirmDouyinOptimisticSend({ localId, messageId: value.messageId })
+        input.onAccepted?.()
+        return true
       } else {
+        const failStatus = value.status === 'failed' ? 'failed' : 'waiting-user'
+        const message = value.message || UNCERTAIN_SEND_MESSAGE
+        input.onBeforeRetract?.({ status: failStatus, message })
         if (localId) this.retractDouyinOptimisticSend(localId)
-        this.notice('warn', value.message || UNCERTAIN_SEND_MESSAGE, value.detail ?? value.diagnostic ?? value)
+        this.notice('warn', message, value.detail ?? value.diagnostic ?? value)
         input.onRejected?.()
         input.onRefreshAccount?.()
+        return false
       }
     } catch (caught) {
       releaseHandle()
+      const same = stillSameContext()
+      input.onBeforeRetract?.({ status: same ? 'waiting-user' : 'cancelled', message: same ? UNCERTAIN_SEND_MESSAGE : '' })
       if (localId) this.retractDouyinOptimisticSend(localId)
-      if (stillSameContext()) {
+      if (same) {
         this.notice('warn', UNCERTAIN_SEND_MESSAGE, errorDetails(caught))
         input.onRejected?.()
       }
+      return false
     } finally {
       releaseHandle()
       this.endInFlightSend('douyin', token)
@@ -11061,6 +11266,7 @@ function mergeBufferStreamMeta(base: MediaDescriptor, meta?: BufferStreamMetadat
     ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
     ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
     ...(meta.producerId !== undefined ? { producerId: meta.producerId } : {}),
+    lowLatency: meta.lowLatency,
     ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
   }
 }

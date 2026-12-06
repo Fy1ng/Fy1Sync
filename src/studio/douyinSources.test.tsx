@@ -76,7 +76,7 @@ describe('Douyin source selection and chat isolation', () => {
     await waitFor(() => expect(load).toHaveBeenCalledWith(role, expect.objectContaining({
       platform: 'douyin', input: 'https://live.douyin.com/214495728391', danmakuRoom: 'douyin:214495728391',
     })))
-    expect(resolve).toHaveBeenCalledWith('https://v.douyin.com/NKM8SvW_MGA/', 'douyin', role, undefined, true)
+    expect(resolve).toHaveBeenCalledWith('https://v.douyin.com/NKM8SvW_MGA/', 'douyin', role, undefined, true, undefined, undefined, true)
   })
 
   it('offers Douyin for a bare room, resolves it with the selected platform, and preserves quality choices', async () => {
@@ -96,7 +96,7 @@ describe('Douyin source selection and chat isolation', () => {
       input: '12345678901234567890', platform: 'douyin', sourceRoom: '7123456789012345678', danmakuRoom: 'douyin:12345',
       sourceQuality: 'origin', sourceQualities: resolvedDouyin().value.stream.qualities,
     })))
-    expect(resolve).toHaveBeenCalledWith('https://live.douyin.com/12345678901234567890', 'douyin', 'commentary', undefined, true)
+    expect(resolve).toHaveBeenCalledWith('https://live.douyin.com/12345678901234567890', 'douyin', 'commentary', undefined, true, undefined, undefined, true)
     await waitFor(() => expect(connect).toHaveBeenCalledExactlyOnceWith('douyin:12345', 'commentary', '12345'))
     expect(disconnect).toHaveBeenCalled()
     expect(session.snapshot.danmaku.room).toBe('douyin:12345')

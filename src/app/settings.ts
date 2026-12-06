@@ -124,7 +124,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   basicClockRoi: null,
   basicClockMemory: [],
   detectWindowSeconds: 3,
-  seekThresholdSeconds: 2,
+  seekThresholdSeconds: 0.5,
   sidebarVisible: true,
   autoHighestQuality: true,
   preferAdaptive: true,
@@ -248,7 +248,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     basicClockMemory: normalizeBasicClockMemory(stored.basicClockMemory),
     // Only 2 s and 3 s windows are offered; anything else came from a bad blob.
     detectWindowSeconds: stored.detectWindowSeconds === 2 ? 2 : 3,
-    seekThresholdSeconds: clamp(stored.seekThresholdSeconds, 0.2, 2, 2),
+    seekThresholdSeconds: clamp(stored.seekThresholdSeconds, 0.2, 2, 0.5),
     sidebarVisible: boolean(stored.sidebarVisible, defaults.sidebarVisible),
     autoHighestQuality,
     preferAdaptive,

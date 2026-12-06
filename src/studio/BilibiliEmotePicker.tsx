@@ -40,6 +40,7 @@ export function BilibiliEmotePicker({
   canEdit,
   canSendEmote,
   controlRef,
+  onOpenChange,
   onInsertText,
   onSendEmote,
 }: {
@@ -47,6 +48,7 @@ export function BilibiliEmotePicker({
   canEdit: boolean
   canSendEmote: boolean
   controlRef?: React.RefObject<EmotePopoverControl | null>
+  onOpenChange?: (open: boolean) => void
   onInsertText: (text: string) => void
   onSendEmote: (unique: string, emote: BilibiliEmote) => void
 }): React.ReactNode {
@@ -124,6 +126,10 @@ export function BilibiliEmotePicker({
     })
     return () => { active = false }
   }, [room, pop.open, generation, catalog])
+
+  useEffect(() => {
+    onOpenChange?.(pop.open)
+  }, [pop.open, onOpenChange])
 
   useEffect(() => {
     if (!pop.open) {

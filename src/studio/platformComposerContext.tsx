@@ -14,7 +14,13 @@ import {
 import type { BilibiliEmote } from '../core/bilibiliMetadata'
 import { displayError, type ErrorDetails } from '../core/errorDetails'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
+import { useDanmakuLaunch, type ScreenBox } from './danmakuLaunch'
 import { isBilibiliSendRoom } from './platformChatSupport'
+
+export interface PlatformSendOptions {
+  originRect?: ScreenBox | null
+  clearOnDispatch?: boolean
+}
 
 type AccountState = PlatformSendState & { detail?: ErrorDetails }
 type MessageNotice = PlatformMessageOutcome & { detail?: ErrorDetails }
@@ -26,6 +32,7 @@ export interface PlatformComposerState {
   accountFailure: unknown
   draft: string
   setDraft: (value: string) => void
+  restoreDraftIfEmpty: (value: string, reply?: BilibiliReplyTarget | null) => boolean
   replyTarget: BilibiliReplyTarget | null
   startReply: (target: BilibiliReplyTarget) => void
   clearReply: () => void
@@ -33,6 +40,7 @@ export interface PlatformComposerState {
   notice: MessageNotice | null
   remaining: number
   focusRequest: number
+  requestFocus: () => void
   canEdit: boolean
   maxLength: number | undefined
   draftLength: number
@@ -41,9 +49,9 @@ export interface PlatformComposerState {
   canSendText: (text: string) => boolean
   repeatProblem: (text: string) => string | null
   refresh: (force?: boolean) => Promise<void>
-  sendDraft: () => Promise<void>
-  repeat: (text: string) => Promise<void>
-  sendEmote: (unique: string, emote?: BilibiliEmote) => Promise<void>
+  sendDraft: (options?: PlatformSendOptions) => Promise<boolean>
+  repeat: (text: string) => Promise<boolean>
+  sendEmote: (unique: string, emote?: BilibiliEmote, options?: Pick<PlatformSendOptions, 'originRect'>) => Promise<boolean>
 }
 
 const PlatformComposerContext = createContext<PlatformComposerState | null>(null)
@@ -55,6 +63,7 @@ function readCooldownSeconds(deadlineMs: number): number {
 export function PlatformComposerProvider({ children }: { children: React.ReactNode }): React.ReactNode {
   const session = useSession()
   const { danmaku } = useSessionSnapshot()
+  const launch = useDanmakuLaunch()
   const room = isBilibiliSendRoom(danmaku.room) ? danmaku.room : null
   const connected = room !== null && danmaku.connected
 
@@ -107,6 +116,24 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     setDraftState(value)
   }, [])
 
+  const restoreDraftIfEmpty = useCallback((value: string, reply?: BilibiliReplyTarget | null): boolean => {
+    // Do not merge an old draft onto a newer active reply target (would misdirect the reply to a different user).
+    if (!value || latest.current.draft.length > 0 || latest.current.replyTarget !== null) return false
+    version.current++
+    latest.current.draft = value
+    setDraftState(value)
+    if (reply) {
+      replyVersion.current++
+      latest.current.replyTarget = reply
+      setReplyTarget(reply)
+    }
+    return true
+  }, [])
+
+  const requestFocus = useCallback(() => {
+    setFocusRequest(count => count + 1)
+  }, [])
+
   const startReply = useCallback((target: BilibiliReplyTarget) => {
     latest.current.replyTarget = target
     replyVersion.current++
@@ -148,11 +175,12 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
       setDraftState('')
       setReplyTarget(null)
       session.invalidateBilibiliAccountSession()
+      launch?.clearContext('bilibili')
     }
     if (uid !== null || signedOut) identity.current = uid
     setAccount(next)
     setAccountFailure(result.ok ? next.detail ?? null : result)
-  }, [session])
+  }, [launch, session])
 
   useEffect(() => {
     mounted.current = true
@@ -246,8 +274,16 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
 
   const sendMessage = useCallback(async (
     textInput: string,
-    options: { fromDraft: boolean; reply?: BilibiliReplyTarget | null; dmType?: 1; emote?: BilibiliEmote },
-  ) => {
+    options: {
+      fromDraft: boolean
+      reply?: BilibiliReplyTarget | null
+      dmType?: 1
+      emote?: BilibiliEmote
+      originRect?: ScreenBox | null
+      clearOnDispatch?: boolean
+      launchAnimation?: boolean
+    },
+  ): Promise<boolean> => {
     const current = latest.current
     const isEmote = options.dmType === 1
     const effectiveLimit = current.account ? (current.account.maxLength ?? BILIBILI_MESSAGE_DEFAULT_LIMIT) : undefined
@@ -255,7 +291,7 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     const activeDeadline = Math.max(deadline.current, session.bilibiliNextAllowedAt ?? 0)
     if (!mounted.current || session.isPlatformSendPending('bilibili') || !current.room || !current.connected
       || !current.account?.canSend || !current.account.uid || !text || Date.now() < activeDeadline) {
-      return
+      return false
     }
 
     const opContext = context.current
@@ -289,33 +325,99 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
       }
     }
 
-    const reply = !isEmote && options.reply ? { mid: options.reply.mid, dmid: options.reply.dmid } : undefined
+    const reply = savedReply ? { mid: savedReply.mid, dmid: savedReply.dmid } : undefined
     const displayText = isEmote ? (options.emote?.text ?? text) : text
-    await session.submitBilibiliSend({
-      room: current.room,
+    const activeRoom = current.room
+    const nickname = current.account.nickname || '当前哔哩哔哩账号'
+    let launchId: string | null = null
+
+    return session.submitBilibiliSend({
+      room: activeRoom,
       expectedUid: current.account.uid,
       nickname: current.account.nickname,
       text,
       displayText,
       ...(isEmote ? { dmType: 1 as const, emote: options.emote } : {}),
       ...(reply ? { reply } : {}),
-      onRejected: restoreOnFailure,
+      onOptimisticCreated: options.launchAnimation && launch
+        ? (localId) => {
+            launchId = launch.beginLaunch({
+              room: activeRoom,
+              platform: 'bilibili',
+              text: displayText,
+              restoreText: isEmote ? null : textInput,
+              user: nickname,
+              originRect: options.originRect ?? null,
+              boundMessageId: localId,
+              ...(isEmote && options.emote ? { emotes: [options.emote], emoteKind: 'image' as const } : {}),
+              replyTarget: savedReply,
+            })
+          }
+        : undefined,
+      onAccepted: () => {
+        if (launchId) launch?.confirmLaunch(launchId)
+      },
+      onBeforeRetract: ({ status, message }) => {
+        if (!launchId) return
+        if (status === 'cancelled') {
+          launch?.cancelLaunch(launchId)
+          return
+        }
+        if (status === 'failed') {
+          launch?.failLaunch({
+            launchId,
+            room: activeRoom,
+            platform: 'bilibili',
+            restoreText: isEmote ? null : textInput,
+            replyTarget: savedReply,
+            reason: message || '发送失败',
+            fallbackRestore: isEmote ? undefined : () => mounted.current && context.current === opContext && restoreDraftIfEmpty(textInput, savedReply),
+          })
+          return
+        }
+        launch?.settleUncertain({
+          launchId,
+          room: activeRoom,
+          platform: 'bilibili',
+          restoreText: isEmote ? null : textInput,
+          replyTarget: savedReply,
+          reason: message,
+        })
+      },
+      onRejected: () => {
+        if (!launchId) restoreOnFailure()
+      },
       onRefreshAccount: () => { if (mounted.current) void refresh(true) },
     })
-  }, [refresh, session])
+  }, [launch, refresh, restoreDraftIfEmpty, session])
 
-  const sendDraft = useCallback(async () => {
+  const sendDraft = useCallback(async (options?: PlatformSendOptions): Promise<boolean> => {
     const current = latest.current
-    await sendMessage(current.draft, { fromDraft: true, reply: current.replyTarget })
+    return sendMessage(current.draft, {
+      fromDraft: true,
+      reply: current.replyTarget,
+      ...(options?.originRect !== undefined ? { originRect: options.originRect } : {}),
+      ...(options?.clearOnDispatch ? { clearOnDispatch: true, launchAnimation: true } : {}),
+    })
   }, [sendMessage])
 
-  const repeat = useCallback(async (text: string) => {
-    await sendMessage(text, { fromDraft: false, reply: null })
-  }, [sendMessage])
+  const repeat = useCallback(async (text: string): Promise<boolean> => (
+    sendMessage(text, { fromDraft: false, reply: null })
+  ), [sendMessage])
 
-  const sendEmote = useCallback(async (unique: string, emote?: BilibiliEmote) => {
-    await sendMessage(unique, { fromDraft: false, reply: null, dmType: 1, emote })
-  }, [sendMessage])
+  const sendEmote = useCallback(async (
+    unique: string,
+    emote?: BilibiliEmote,
+    options?: Pick<PlatformSendOptions, 'originRect'>,
+  ): Promise<boolean> => (
+    sendMessage(unique, {
+      fromDraft: false,
+      reply: null,
+      dmType: 1,
+      emote,
+      ...(options?.originRect !== undefined ? { originRect: options.originRect, launchAnimation: true } : {}),
+    })
+  ), [sendMessage])
 
   const canEdit = connected && account?.loggedIn === true && account?.canSend === true
   const draftLength = bilibiliMessageCodePointLength(draft.trim())
@@ -352,6 +454,7 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     accountFailure,
     draft,
     setDraft,
+    restoreDraftIfEmpty,
     replyTarget,
     startReply,
     clearReply,
@@ -359,6 +462,7 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     notice: null,
     remaining,
     focusRequest,
+    requestFocus,
     canEdit,
     maxLength,
     draftLength,
@@ -371,8 +475,8 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     repeat,
     sendEmote,
   }), [
-    room, connected, account, accountFailure, draft, setDraft, replyTarget, startReply, clearReply,
-    pending, remaining, focusRequest, canEdit, maxLength, draftLength, draftProblem, canSendDraft,
+    room, connected, account, accountFailure, draft, setDraft, restoreDraftIfEmpty, replyTarget, startReply, clearReply,
+    pending, remaining, focusRequest, requestFocus, canEdit, maxLength, draftLength, draftProblem, canSendDraft,
     canSendText, repeatProblem, refresh, sendDraft, repeat, sendEmote,
   ])
 

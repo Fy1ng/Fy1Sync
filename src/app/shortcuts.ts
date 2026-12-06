@@ -11,6 +11,7 @@ export const SHORTCUT_LABELS = {
   switchAudioSource: '切换画面／解说声音',
   toggleDanmaku: '开关弹幕',
   toggleSidebar: '展开／收起弹幕栏',
+  quickDanmaku: '快捷发弹幕',
   toggleFullscreen: '全屏',
 } as const
 
@@ -23,6 +24,7 @@ export const SHORTCUT_HINTS: Readonly<Partial<Record<ShortcutAction, string>>> =
   nudgeBack: '仅延后官方画面，微调两路相对快慢',
   nudgeForward: '仅延后解说画面，微调两路相对快慢',
   reloadMain: '重新载入当前主画面直播流',
+  quickDanmaku: '弹幕栏收起时呼出右侧快捷浮条；弹幕栏展开时直接聚焦输入框',
 }
 
 export const SHORTCUT_ACTIONS = Object.keys(SHORTCUT_LABELS) as ShortcutAction[]
@@ -42,6 +44,7 @@ export const DEFAULT_SHORTCUTS: ShortcutBindings = {
   switchAudioSource: ['KeyS'],
   toggleDanmaku: ['KeyD'],
   toggleSidebar: ['KeyC'],
+  quickDanmaku: ['KeyT'],
   toggleFullscreen: ['KeyF'],
 }
 

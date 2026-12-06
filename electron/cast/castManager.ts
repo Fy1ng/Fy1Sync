@@ -105,6 +105,9 @@ const DEFAULT_DRIFT_THRESHOLD_S = 0.35
 const DEFAULT_DRIFT_DEBOUNCE_MS = 1_200
 const DEFAULT_NO_CLIENT_WARNING_MS = 10_000
 const DEFAULT_FIRST_SEGMENT_TIMEOUT_MS = 12_000
+const DEFAULT_ANCHOR_SEAL_WAIT_MS = 8_000
+/** Exceeds LlhlsSegmenter's 18 s max open-GOP ceiling so staggered long-GOP drift checks never prematurely time out. */
+const DEFAULT_DRIFT_SEAL_WAIT_MS = 22_000
 const RETIRED_DIR_GRACE_MS = 12_000
 const MAX_CONSECUTIVE_STARTUP_ABORTS = 3
 
@@ -175,6 +178,8 @@ export class CastManager {
   private driftTimer: ReturnType<typeof setTimeout> | undefined
   private noClientTimer: ReturnType<typeof setTimeout> | undefined
   private queuedRebuildTimer: ReturnType<typeof setTimeout> | undefined
+  private readonly activeSealWaitCancels = new Set<() => void>()
+  private pendingDriftCheck: { vAnchor: CastRoleAnchor; aAnchor: CastRoleAnchor; cancel: () => void } | null = null
   private rebuildInFlight = false
   private pendingRebuildNotice: string | null = null
   private consecutiveStartupAborts = 0
@@ -512,7 +517,42 @@ export class CastManager {
     const vAnchor = this.latestAnchors[videoRole]
     const aAnchor = this.latestAnchors[audioRole]
     if (!vAnchor || !aAnchor) return
+    const vUnsealed = this.isAnchorAwaitingSeal(vSnap, vAnchor)
+    const aUnsealed = this.isAnchorAwaitingSeal(aSnap, aAnchor)
+    if (vUnsealed || aUnsealed) {
+      // In LL-HLS mode, two streams with staggered GOP phases may never have both anchors on sealed
+      // segments simultaneously. Freeze one simultaneously sampled pair and evaluate it as soon as
+      // both frozen sequences seal onto disk (without resetting on every new unsealed report).
+      if (this.pendingDriftCheck) {
+        const sameGen = this.pendingDriftCheck.vAnchor.generation === vAnchor.generation
+          && this.pendingDriftCheck.aAnchor.generation === aAnchor.generation
+        if (sameGen) return
+        this.pendingDriftCheck.cancel()
+      }
+      this.scheduleFrozenDriftCheck(videoRole, audioRole, { ...vAnchor }, { ...aAnchor }, this.sessionSeq)
+      return
+    }
+    this.pendingDriftCheck?.cancel()
+    this.evaluateAndScheduleDrift(vSnap, aSnap, vAnchor, aAnchor)
+  }
 
+  private isAnchorAwaitingSeal(snap: BufferRoleSnapshot | null, anchor: CastRoleAnchor | undefined): boolean {
+    return Boolean(
+      snap
+      && anchor
+      && anchor.generation === snap.generation
+      && anchor.sequence === snap.nextSequence
+      && !snap.segments.some(seg => seg.sequence === anchor.sequence),
+    )
+  }
+
+  private evaluateAndScheduleDrift(
+    vSnap: BufferRoleSnapshot | null,
+    aSnap: BufferRoleSnapshot | null,
+    vAnchor: CastRoleAnchor,
+    aAnchor: CastRoleAnchor,
+  ): void {
+    if (this.stateValue.phase !== 'active' || !this.activePlan || this.disposed) return
     const decision = evaluateAnchorDrift(
       this.activePlan,
       vSnap,
@@ -538,6 +578,44 @@ export class CastManager {
         : '片源已切换或断流重连，正在重新对齐投屏画面…'
       void this.rebuildMuxer(label)
     }, this.driftDebounceMs)
+  }
+
+  private scheduleFrozenDriftCheck(
+    videoRole: 'official' | 'commentary',
+    audioRole: 'official' | 'commentary',
+    frozenVAnchor: CastRoleAnchor,
+    frozenAAnchor: CastRoleAnchor,
+    seq: number,
+  ): void {
+    let settled = false
+    let unsubscribe: (() => void) | undefined
+    const cancel = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      unsubscribe?.()
+      this.activeSealWaitCancels.delete(cancel)
+      if (this.pendingDriftCheck?.cancel === cancel) this.pendingDriftCheck = null
+    }
+    const timer = setTimeout(cancel, DEFAULT_DRIFT_SEAL_WAIT_MS)
+    this.activeSealWaitCancels.add(cancel)
+    this.pendingDriftCheck = { vAnchor: frozenVAnchor, aAnchor: frozenAAnchor, cancel }
+    const check = () => {
+      if (settled) return
+      if (seq !== this.sessionSeq || this.disposed || this.stateValue.phase !== 'active' || !this.activePlan) {
+        cancel()
+        return
+      }
+      const vSnap = this.options.bufferSource.snapshot(videoRole)
+      const aSnap = this.options.bufferSource.snapshot(audioRole)
+      if (this.isAnchorAwaitingSeal(vSnap, frozenVAnchor) || this.isAnchorAwaitingSeal(aSnap, frozenAAnchor)) {
+        return
+      }
+      cancel()
+      this.evaluateAndScheduleDrift(vSnap, aSnap, frozenVAnchor, frozenAAnchor)
+    }
+    unsubscribe = this.options.bufferSource.subscribeSnapshots(() => { check() })
+    check()
   }
 
   async stop(): Promise<CastState> {
@@ -575,6 +653,49 @@ export class CastManager {
     }
   }
 
+  private async waitForFrozenAnchorsToSeal(
+    videoRole: 'official' | 'commentary',
+    audioRole: 'official' | 'commentary',
+    vAnchor: CastRoleAnchor | undefined,
+    aAnchor: CastRoleAnchor | undefined,
+    seq: number,
+  ): Promise<{ vSnap: BufferRoleSnapshot | null; aSnap: BufferRoleSnapshot | null }> {
+    const readPair = () => {
+      const vSnap = this.options.bufferSource.snapshot(videoRole)
+      const aSnap = videoRole === audioRole ? vSnap : this.options.bufferSource.snapshot(audioRole)
+      return { vSnap, aSnap }
+    }
+    const initial = readPair()
+    if (!this.isAnchorAwaitingSeal(initial.vSnap, vAnchor) && !this.isAnchorAwaitingSeal(initial.aSnap, aAnchor)) {
+      return initial
+    }
+    // Freeze the sampled anchor pair and wait up to DEFAULT_ANCHOR_SEAL_WAIT_MS for those exact
+    // sequences to seal onto disk rather than chasing newer unsealed live anchors indefinitely.
+    return await new Promise(resolve => {
+      let settled = false
+      let unsubscribe: (() => void) | undefined
+      const finish = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        unsubscribe?.()
+        this.activeSealWaitCancels.delete(finish)
+        resolve(readPair())
+      }
+      const check = () => {
+        if (seq !== this.sessionSeq || this.disposed) { finish(); return }
+        const pair = readPair()
+        const vStillPending = this.isAnchorAwaitingSeal(pair.vSnap, vAnchor)
+        const aStillPending = videoRole !== audioRole && this.isAnchorAwaitingSeal(pair.aSnap, aAnchor)
+        if (!vStillPending && !aStillPending) finish()
+      }
+      const timer = setTimeout(finish, DEFAULT_ANCHOR_SEAL_WAIT_MS)
+      this.activeSealWaitCancels.add(finish)
+      unsubscribe = this.options.bufferSource.subscribeSnapshots(() => { check() })
+      check()
+    })
+  }
+
   private async launchMuxer(
     videoRole: 'official' | 'commentary',
     audioRole: 'official' | 'commentary',
@@ -592,8 +713,10 @@ export class CastManager {
     startupRebuildReason: CastRebuildReason | null
   }> {
     if (seq !== this.sessionSeq || this.disposed) throw new Error('cast muxer startup cancelled')
-    const vSnap = this.options.bufferSource.snapshot(videoRole)
-    const aSnap = videoRole === audioRole ? vSnap : this.options.bufferSource.snapshot(audioRole)
+    const frozenVAnchor = anchors[videoRole] ? { ...anchors[videoRole]! } : undefined
+    const frozenAAnchor = anchors[audioRole] ? { ...anchors[audioRole]! } : undefined
+    const { vSnap, aSnap } = await this.waitForFrozenAnchorsToSeal(videoRole, audioRole, frozenVAnchor, frozenAAnchor, seq)
+    if (seq !== this.sessionSeq || this.disposed) throw new Error('cast muxer startup cancelled')
     if (!vSnap || vSnap.segments.length === 0) {
       throw new Error(`画面来源（${videoRole === 'official' ? '官方' : '解说'}）尚未生成本地缓冲，请先载入并开始播放`)
     }
@@ -603,8 +726,8 @@ export class CastManager {
 
     const videoContinuousStart = latestContinuousStart(vSnap)
     const audioContinuousStart = videoRole === audioRole ? videoContinuousStart : latestContinuousStart(aSnap)
-    const vAnchor = anchors[videoRole]
-    const aAnchor = anchors[audioRole]
+    const vAnchor = frozenVAnchor
+    const aAnchor = frozenAAnchor
     let usedFallbackAnchor = false
     let plan: CastAlignmentPlan
     if (videoRole === audioRole) {
@@ -761,6 +884,13 @@ export class CastManager {
     await this.rebuildMuxer(label)
   }
 
+  private cancelActiveSealWaits(): void {
+    this.pendingDriftCheck?.cancel()
+    this.pendingDriftCheck = null
+    for (const cancel of [...this.activeSealWaitCancels]) cancel()
+    this.activeSealWaitCancels.clear()
+  }
+
   private async rebuildMuxer(notice: string): Promise<void> {
     if (this.disposed || !this.server) return
     if (this.rebuildInFlight) {
@@ -768,6 +898,7 @@ export class CastManager {
       return
     }
     const seq = this.sessionSeq
+    this.cancelActiveSealWaits()
     this.rebuildInFlight = true
     this.emit({ phase: 'rebuilding', notice })
 
@@ -972,6 +1103,7 @@ export class CastManager {
     if (this.driftTimer !== undefined) { clearTimeout(this.driftTimer); this.driftTimer = undefined }
     if (this.noClientTimer !== undefined) { clearTimeout(this.noClientTimer); this.noClientTimer = undefined }
     if (this.queuedRebuildTimer !== undefined) { clearTimeout(this.queuedRebuildTimer); this.queuedRebuildTimer = undefined }
+    this.cancelActiveSealWaits()
     this.unsubscribeBufferSnapshots?.()
     this.unsubscribeBufferSnapshots = undefined
     const device = this.stateValue.activeDevice

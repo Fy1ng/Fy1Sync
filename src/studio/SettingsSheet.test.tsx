@@ -99,7 +99,7 @@ describe('playback diagnostics settings', () => {
 })
 
 describe('player shortcut settings', () => {
-  it('lists all thirteen player actions after the alignment tab and shows linked-seek guidance and steps', async () => {
+  it('lists all fourteen player actions after the alignment tab and shows linked-seek guidance and steps', async () => {
     mount()
     const tabs = within(screen.getByRole('tablist', { name: '通用' })).getAllByRole('tab')
     expect(tabs.slice(0, 4).map(tab => tab.textContent)).toEqual(['对齐', '画质', '快捷键', '网络'])
@@ -113,7 +113,7 @@ describe('player shortcut settings', () => {
       ['回退画面', ',', '['], ['回退解说', '.', ']'], ['自动对齐', 'A'],
       ['刷新当前片源', 'R'],
       ['开关画面声音', '1'], ['开关解说声音', '2'], ['切换画面／解说声音', 'S'],
-      ['开关弹幕', 'D'], ['展开／收起弹幕栏', 'C'], ['全屏', 'F'],
+      ['开关弹幕', 'D'], ['展开／收起弹幕栏', 'C'], ['快捷发弹幕', 'T'], ['全屏', 'F'],
     ] as const
     expect(screen.getAllByRole('rowheader').map(header => header.textContent)).toEqual(expected.map(([action]) => action))
     for (const [action, ...keys] of expected) {
@@ -653,6 +653,37 @@ describe('network settings draft', () => {
       patch: { media: { twitchDirectSegments: false, youtubePreferLowBitrate: false } },
     })
     expect(saveButton).toBeDisabled()
+  })
+
+  it('toggles and persists the default-off experimental lowLatencyLocalBuffer switch', async () => {
+    const initial: NetworkPreferenceState = {
+      domesticRouting: 'direct',
+      systemProxy: { type: 'HTTP' },
+      media: { ...DEFAULT_MEDIA_NETWORK },
+    }
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+      .mockResolvedValueOnce({
+        ok: true,
+        value: { ...initial, media: { ...initial.media!, lowLatencyLocalBuffer: true } },
+      })
+      .mockResolvedValueOnce({ ok: true, value: initial })
+    mount()
+    generalPage('网络')
+    const llSwitch = await screen.findByRole('switch', { name: /^低延迟本地缓冲（实验性）/ })
+    const saveButton = screen.getByRole('button', { name: '保存取流网络设置' })
+    expect(llSwitch).not.toBeChecked()
+    expect(saveButton).toBeDisabled()
+
+    fireEvent.click(llSwitch)
+    fireEvent.click(saveButton)
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { lowLatencyLocalBuffer: true } } })
+
+    fireEvent.click(llSwitch)
+    fireEvent.click(saveButton)
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenNthCalledWith(2, { patch: { media: { lowLatencyLocalBuffer: false } } })
   })
 })
 
@@ -1295,5 +1326,25 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     await act(async () => { fireEvent.click(master) })
     expect(session.settings.autoSwitchCommentary).toBe(false)
     expect(back).toBeDisabled()
+  })
+
+  it('offers 0.5 s through 2 s seekThresholdSeconds options under 对齐 settings with 0.5 s default', async () => {
+    const { session } = mount()
+    generalPage('对齐')
+    const group = screen.getByRole('radiogroup', { name: '保持对齐的跳转门槛' })
+    expect(within(group).getAllByRole('radio')).toHaveLength(4)
+    for (const label of ['0.5 秒', '1 秒', '1.5 秒', '2 秒']) {
+      expect(within(group).getByRole('radio', { name: label })).toBeInTheDocument()
+    }
+    expect(within(group).getByRole('radio', { name: '0.5 秒' })).toBeChecked()
+    expect(session.settings.seekThresholdSeconds).toBe(0.5)
+
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '1.5 秒' })) })
+    expect(session.settings.seekThresholdSeconds).toBe(1.5)
+    expect(loadSettings().seekThresholdSeconds).toBe(1.5)
+
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '0.5 秒' })) })
+    expect(session.settings.seekThresholdSeconds).toBe(0.5)
+    expect(loadSettings().seekThresholdSeconds).toBe(0.5)
   })
 })

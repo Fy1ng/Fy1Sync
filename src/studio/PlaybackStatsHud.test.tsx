@@ -421,4 +421,55 @@ describe('PlaybackStatsHud', () => {
     const reopenedCard = within(screen.getByRole('region', { name: '播放统计信息' })).getByRole('region', { name: '画面播放统计' })
     expect(reopenedCard).toHaveTextContent('2 / 220')
   })
+
+  it('renders low-latency active, fallback, and skipped badges beside local DVR buffer in the HUD', async () => {
+    const session = makeSession()
+    await act(async () => {
+      await session.loadSource('official', {
+        kind: 'hls',
+        url: 'app://app/buffer/s/official/g1/index.m3u8',
+        input: 'https://www.douyu.com/6979222',
+        label: '斗鱼 6979222',
+        loop: false,
+        viaProxy: false,
+        platform: 'douyu',
+        lowLatency: true,
+      })
+      await session.loadSource('commentary', {
+        kind: 'hls',
+        url: 'app://app/buffer/s/commentary/g1/index.m3u8',
+        input: 'https://live.bilibili.com/6',
+        label: 'B站 6',
+        loop: false,
+        viaProxy: false,
+        platform: 'bilibili',
+      })
+    })
+    session.flush()
+    const baseSnapshot = session.snapshot
+    vi.spyOn(session, 'snapshot', 'get').mockReturnValue({
+      ...baseSnapshot,
+      buffers: {
+        official: { role: 'official', state: 'ready', seconds: 32.4, completeSegments: 8, lowLatency: true, lowLatencyStatus: 'active' },
+        commentary: { role: 'commentary', state: 'ready', seconds: 20.0, completeSegments: 10, lowLatencyStatus: 'unsupported-input' },
+      },
+    })
+
+    render(
+      <Harness
+        session={session}
+        defaultOpen
+        readDecoderRuntime={async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null })}
+      />,
+    )
+    await act(async () => { await Promise.resolve() })
+
+    const hud = screen.getByRole('region', { name: '播放统计信息' })
+    const officialBadge = within(hud).getByRole('region', { name: '画面播放统计' }).querySelector('[data-metric="dvr-low-latency"]')
+    expect(officialBadge).toHaveTextContent('低延迟')
+    expect(officialBadge).toHaveAttribute('data-tone', 'ok')
+
+    const commentaryBadge = within(hud).getByRole('region', { name: '解说播放统计' }).querySelector('[data-metric="dvr-low-latency"]')
+    expect(commentaryBadge).toHaveTextContent('常规 · 分片流')
+  })
 })

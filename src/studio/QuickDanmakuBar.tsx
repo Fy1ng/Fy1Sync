@@ -1,0 +1,1534 @@
+/**
+ * Right-edge floating quick-danmaku bar shown while the chat sidebar is closed.
+ *
+ * - Collapsed: a slim glass pull-tab tucked on the right edge above the bottom dock,
+ *   auto-hiding in lockstep with the theater chrome when the pointer rests.
+ * - Expanded: slides smoothly leftward into a compact composer supporting Douyu, Bilibili
+ *   (including emotes and native replies), Huya and Douyin via shared Studio contexts.
+ * - Post-send cadence: after sending, holds open for a short empty-input grace period
+ *   (AUTO_COLLAPSE_IDLE_MS) without stalling on a stationary pointer left over the Send
+ *   button; typing, IME composition, opening the emote picker, replying or pinning cancels
+ *   auto-collapse; Escape or clicking the video collapses immediately and returns focus.
+ * - Failure boomerang catch: if an optimistic send is explicitly rejected, reopens (if
+ *   collapsed), catches the returning danmaku with a micro-bounce, and restores the draft
+ *   (or offers one-click refill if the viewer already started typing a new message).
+ */
+
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createChatAnimationDeferrer } from '../app/hooks'
+import { remember } from '../app/remembered'
+import { useSessionSnapshot } from '../app/SessionContext'
+import { shortcutTitle } from '../app/shortcuts'
+import type { BilibiliReplyTarget } from '../core/bilibiliMessage'
+import { ErrorDetailsButton, ErrorText } from '../ui/ErrorDetails'
+import {
+  DRAG_THRESHOLD_PX,
+  RELEASE_DANMAKU_HOVER_EVENT,
+  RESIZE_HANDLES,
+  type ResizeHandle,
+} from '../ui/floatingWindow'
+import { BilibiliEmotePicker, type EmotePopoverControl } from './BilibiliEmotePicker'
+import { useComposer } from './composer'
+import {
+  useDanmakuLaunch,
+  type LaunchFailureNotice,
+  type QuickDanmakuPlatform,
+  type ScreenBox,
+  type UnrecoveredSendNotice,
+} from './danmakuLaunch'
+import { DOUYIN_MESSAGE_LIMIT, useDouyinComposer } from './douyinComposerContext'
+import { useDouyuWrites } from './douyuWrites'
+import { HUYA_MESSAGE_LIMIT, useHuyaComposer } from './huyaComposerContext'
+import { Icon } from './kit'
+import { BrowserImportButton } from './login/BrowserLoginImport'
+import { canAnimateElement, EASE_OUT, EASE_SPRING } from './motion'
+import { isBilibiliSendRoom } from './platformChatSupport'
+import { usePlatformComposer } from './platformComposerContext'
+import {
+  clearQuickDanmakuLayout,
+  computeQuickDanmakuPlacedPosition,
+  layoutFromStageRect,
+  LEFT_DOCKED_RESIZE_HANDLES,
+  loadQuickDanmakuLayout,
+  QUICK_DANMAKU_DEFAULT_WIDTH,
+  resolveQuickDanmakuRenderMetrics,
+  RIGHT_DOCKED_RESIZE_HANDLES,
+  saveQuickDanmakuLayout,
+  stepQuickDanmakuMove,
+  stepQuickDanmakuResize,
+  type QuickDanmakuAnchor,
+  type QuickDanmakuLayout,
+  type QuickDanmakuResizePreview,
+  type StageRect,
+} from './quickDanmakuLayout'
+import type { SettingsSection, SettingsTarget } from './SettingsSheet'
+import { deliveryText } from './useStudioComposer'
+
+export const QUICK_DANMAKU_IDLE_MS = 3000
+
+const EXPANDED_ESTIMATE_HEIGHT = 74
+const COLLAPSED_ESTIMATE_WIDTH = 92
+const COLLAPSED_ESTIMATE_HEIGHT = 40
+const PANEL_DRAG_IGNORE_SELECTOR = 'textarea, input, button, a, select, label, [role="button"], .quick-say-handle, .say-note'
+
+export function quickDanmakuPlatformForRoom(room: string | null | undefined): QuickDanmakuPlatform | null {
+  if (!room) return null
+  if (/^[1-9][0-9]{0,11}$/.test(room)) return 'douyu'
+  if (room.startsWith('huya:')) return 'huya'
+  if (room.startsWith('douyin:')) return 'douyin'
+  if (isBilibiliSendRoom(room)) return 'bilibili'
+  return null
+}
+
+function readScreenBox(node: HTMLElement | null): ScreenBox | null {
+  if (!node || !node.isConnected) return null
+  const rect = node.getBoundingClientRect()
+  if (rect.width <= 0 && rect.height <= 0) return null
+  return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+}
+
+function readCurrentTranslateX(node: HTMLElement): number {
+  const transform = window.getComputedStyle(node).transform
+  if (!transform || transform === 'none') return 0
+  if (typeof DOMMatrix !== 'undefined') {
+    try {
+      const tx = new DOMMatrix(transform).m41
+      return Number.isFinite(tx) ? tx : 0
+    } catch { /* Fall back to 2D matrix parsing below. */ }
+  }
+  const match = transform.match(/^matrix\(([^)]+)\)$/)
+  if (match) {
+    const tx = Number(match[1]!.split(',')[4])
+    return Number.isFinite(tx) ? tx : 0
+  }
+  return 0
+}
+
+const NOOP_SUBSCRIBE = () => () => {}
+
+export function QuickDanmakuBar({
+  open,
+  focusToken,
+  stageRef,
+  onOpenChange,
+  onOpenSettings,
+  onPointerHoverChange,
+}: {
+  open: boolean
+  focusToken: number
+  stageRef?: React.RefObject<HTMLElement | null>
+  onOpenChange: (open: boolean) => void
+  onOpenSettings: (section?: SettingsSection, account?: SettingsTarget['account']) => void
+  onPointerHoverChange?: (hovering: boolean) => void
+}): React.ReactNode {
+  const { danmaku, settings } = useSessionSnapshot()
+  const platform = quickDanmakuPlatformForRoom(danmaku.room)
+  const writes = useDouyuWrites()
+  const douyu = useComposer()
+  const bilibili = usePlatformComposer()
+  const huya = useHuyaComposer()
+  const douyin = useDouyinComposer()
+  const launch = useDanmakuLaunch()
+
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const tabRef = useRef<HTMLButtonElement | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
+  const boxRef = useRef<HTMLTextAreaElement | null>(null)
+  const emoteControlRef = useRef<EmotePopoverControl | null>(null)
+  const enterAnimRef = useRef<Animation | null>(null)
+  const snapAnimRef = useRef<Animation | null>(null)
+  const catchAnimRef = useRef<Animation | null>(null)
+  const hasEnteredRef = useRef(false)
+  const composingRef = useRef(false)
+  const [composing, setComposing] = useState(false)
+  const [pinned, setPinned] = useState(false)
+  const [sentSinceOpen, setSentSinceOpen] = useState(false)
+  const [emoteOpen, setEmoteOpen] = useState(false)
+  const [countdownSeq, setCountdownSeq] = useState(0)
+  const [stage, setStage] = useState({ width: 0, height: 0 })
+  const [elemSize, setElemSize] = useState({ width: 0, height: 0 })
+  const [savedLayout, setSavedLayout] = useState<QuickDanmakuLayout | null>(() => loadQuickDanmakuLayout())
+  const [moveDraft, setMoveDraft] = useState<{ anchor: QuickDanmakuAnchor; left: number; top: number } | null>(null)
+  const [resizeDraft, setResizeDraft] = useState<QuickDanmakuResizePreview | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const suppressTabClickRef = useRef(false)
+  const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const gestureRef = useRef<{
+    mode: 'move' | ResizeHandle
+    pointerId: number
+    startX: number
+    startY: number
+    stage: { width: number; height: number }
+    originRect: StageRect
+    originAnchor: QuickDanmakuAnchor
+    currentAnchor: QuickDanmakuAnchor
+    originWidth: number
+    originScale: number
+    savedWidth: number
+    savedScale: number
+    started: boolean
+    resized: boolean
+    fromTab: boolean
+    captureTarget: HTMLElement | null
+    latestMove: { anchor: QuickDanmakuAnchor; left: number; top: number } | null
+    latestResize: QuickDanmakuResizePreview | null
+    frame: number | null
+  } | null>(null)
+  const subscribeRecovery = useCallback(
+    (listener: () => void) => (launch ? launch.subscribeRecovery(listener) : NOOP_SUBSCRIBE()),
+    [launch],
+  )
+  const storedRecovery = useSyncExternalStore(
+    subscribeRecovery,
+    () => (launch ? launch.getRecovery() : null),
+  )
+  const unrestoredFailure: UnrecoveredSendNotice | null = storedRecovery && storedRecovery.room === danmaku.room
+    ? storedRecovery
+    : null
+
+  const openRef = useRef(open)
+  openRef.current = open
+  const platformRef = useRef(platform)
+  platformRef.current = platform
+  const roomRef = useRef(danmaku.room)
+  roomRef.current = danmaku.room
+
+  const activeDraft = platform === 'douyu'
+    ? (writes ? douyu.draft : '')
+    : platform === 'bilibili'
+      ? (bilibili?.draft ?? '')
+      : platform === 'huya'
+        ? (huya?.draft ?? '')
+        : platform === 'douyin'
+          ? (douyin?.draft ?? '')
+          : ''
+
+  const activePending = platform === 'douyu'
+    ? (writes && douyu.pending)
+    : platform === 'bilibili'
+      ? Boolean(bilibili?.pending)
+      : platform === 'huya'
+        ? Boolean(huya?.pending)
+        : platform === 'douyin'
+          ? Boolean(douyin?.pending)
+          : false
+
+  const activeReplyTarget = platform === 'bilibili' ? (bilibili?.replyTarget ?? null) : null
+
+  const activeNoticeStatus = platform === 'douyu'
+    ? (writes ? douyu.notice?.status ?? null : null)
+    : platform === 'bilibili'
+      ? (bilibili?.notice?.status ?? null)
+      : platform === 'huya'
+        ? (huya?.notice?.status ?? null)
+        : platform === 'douyin'
+          ? (douyin?.notice?.status ?? null)
+          : null
+
+  const hasBlockingFeedback = activeNoticeStatus === 'failed'
+    || activeNoticeStatus === 'waiting-user'
+    || unrestoredFailure !== null
+    || (platform === 'douyu' && !writes)
+    || (platform === 'douyu' && writes && !douyu.canEdit)
+    || (platform === 'bilibili' && !bilibili?.canEdit)
+    || (platform === 'huya' && !huya?.editable)
+    || (platform === 'douyin' && !douyin?.editable)
+
+  const collapseBar = useCallback((returnFocusToStage = false) => {
+    emoteControlRef.current?.close()
+    setEmoteOpen(false)
+    setSentSinceOpen(false)
+    onOpenChange(false)
+    if (returnFocusToStage) {
+      const active = document.activeElement
+      if (active instanceof HTMLElement && rootRef.current?.contains(active)) {
+        active.blur()
+      }
+    }
+  }, [onOpenChange])
+
+  const resolveStageNode = useCallback((): HTMLElement | null => {
+    if (stageRef?.current) return stageRef.current
+    const root = rootRef.current
+    if (!root) return null
+    if (root.offsetParent instanceof HTMLElement) return root.offsetParent
+    return (root.closest('.theater') as HTMLElement | null) ?? root.parentElement
+  }, [stageRef])
+
+  const clearDragAttributes = useCallback(() => {
+    resolveStageNode()?.removeAttribute('data-window-dragging')
+    const root = rootRef.current
+    if (root) {
+      root.removeAttribute('data-dragging')
+      root.style.transform = ''
+    }
+  }, [resolveStageNode])
+
+  const finishGesture = useCallback((commitChanges: boolean, expectedPointerId?: number): void => {
+    const state = gestureRef.current
+    if (!state) return
+    if (expectedPointerId !== undefined && state.pointerId !== expectedPointerId) return
+    gestureRef.current = null
+    if (state.frame !== null) cancelAnimationFrame(state.frame)
+    clearDragAttributes()
+    setDragging(false)
+    setMoveDraft(null)
+    setResizeDraft(null)
+
+    if (!commitChanges || !state.started) {
+      if (!commitChanges) {
+        snapAnimRef.current?.cancel()
+        snapAnimRef.current = null
+      }
+      if (state.fromTab) {
+        suppressTabClickRef.current = false
+        if (suppressTimerRef.current !== null) {
+          clearTimeout(suppressTimerRef.current)
+          suppressTimerRef.current = null
+        }
+      }
+      return
+    }
+
+    if (state.mode === 'move' && state.latestMove) {
+      const rootNode = rootRef.current
+      const measuredW = rootNode && rootNode.offsetWidth > 0 ? rootNode.offsetWidth : state.originRect.width
+      const measuredH = rootNode && rootNode.offsetHeight > 0 ? rootNode.offsetHeight : state.originRect.height
+      const finalLayout = layoutFromStageRect(
+        { left: state.latestMove.left, top: state.latestMove.top, width: measuredW, height: measuredH },
+        state.stage,
+        state.latestMove.anchor,
+        state.savedWidth,
+        state.savedScale,
+      )
+      setSavedLayout(finalLayout)
+      saveQuickDanmakuLayout(finalLayout)
+      if (state.fromTab) {
+        suppressTabClickRef.current = true
+        if (suppressTimerRef.current !== null) clearTimeout(suppressTimerRef.current)
+        suppressTimerRef.current = setTimeout(() => {
+          suppressTabClickRef.current = false
+          suppressTimerRef.current = null
+        }, 0)
+      }
+      return
+    }
+
+    if (state.mode !== 'move' && state.resized && state.latestResize) {
+      const latest = state.latestResize
+      const rootNode = rootRef.current
+      const panelNode = panelRef.current
+      if (rootNode) rootNode.style.setProperty('--qs-scale', String(latest.scale))
+      if (panelNode) panelNode.style.width = `${latest.width}px`
+      const estHeight = Math.max(
+        1,
+        Math.round(state.originRect.height * (latest.scale / state.originScale)),
+      )
+      const measuredH = rootNode && rootNode.offsetHeight > 0 ? rootNode.offsetHeight : estHeight
+      const finalLeft = latest.left !== undefined
+        ? latest.left
+        : latest.right !== undefined
+          ? state.stage.width - latest.right - latest.width
+          : state.originRect.left
+      const finalTop = latest.top !== undefined
+        ? latest.top
+        : latest.bottom !== undefined
+          ? state.stage.height - latest.bottom - measuredH
+          : state.originRect.top
+      const commitScale = state.mode === 'w' || state.mode === 'e' ? state.savedScale : latest.scale
+      const finalLayout = layoutFromStageRect(
+        { left: finalLeft, top: finalTop, width: latest.width, height: measuredH },
+        state.stage,
+        latest.anchor,
+        latest.width,
+        commitScale,
+      )
+      setSavedLayout(finalLayout)
+      saveQuickDanmakuLayout(finalLayout)
+    }
+  }, [clearDragAttributes])
+
+  // Observe stage dimensions (useLayoutEffect avoids a 1-frame jump on mount when a saved layout exists).
+  useLayoutEffect(() => {
+    const node = resolveStageNode()
+    if (!node) return
+    const measure = (): void => {
+      const width = node.clientWidth
+      const height = node.clientHeight
+      setStage(current => (current.width === width && current.height === height ? current : { width, height }))
+    }
+    const deferrer = createChatAnimationDeferrer(() => resolveStageNode(), measure)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return () => deferrer.cancel()
+    const observer = new ResizeObserver(deferrer.runOrDefer)
+    observer.observe(node)
+    return () => { deferrer.cancel(); observer.disconnect() }
+  }, [resolveStageNode, platform])
+
+  const activeAnchor: QuickDanmakuAnchor = resizeDraft?.anchor ?? moveDraft?.anchor ?? savedLayout?.anchor ?? 'right'
+  const renderMetrics = resizeDraft
+    ? { width: resizeDraft.width, scale: resizeDraft.scale }
+    : savedLayout
+      ? resolveQuickDanmakuRenderMetrics(savedLayout, stage)
+      : { width: QUICK_DANMAKU_DEFAULT_WIDTH, scale: 1 }
+
+  const activeAnchorRef = useRef(activeAnchor)
+  activeAnchorRef.current = activeAnchor
+  const renderMetricsRef = useRef(renderMetrics)
+  renderMetricsRef.current = renderMetrics
+  const savedLayoutRef = useRef(savedLayout)
+  savedLayoutRef.current = savedLayout
+
+  // Measure our own untransformed layout box so collapsed <-> expanded and error banners stay clamped in-bounds.
+  const measureOwnSize = useCallback((): void => {
+    if (gestureRef.current?.started) return
+    const node = rootRef.current
+    if (!node) return
+    const width = node.offsetWidth
+    const height = node.offsetHeight
+    if (width <= 0 && height <= 0) return
+    setElemSize(current => {
+      const docked = activeAnchorRef.current === 'right' || activeAnchorRef.current === 'left'
+      if (!openRef.current && docked && current.height === height && current.width > 0) {
+        return current
+      }
+      return current.width === width && current.height === height ? current : { width, height }
+    })
+  }, [])
+
+  useLayoutEffect(() => {
+    measureOwnSize()
+  }, [measureOwnSize, open, platform, writes, activeReplyTarget, unrestoredFailure, savedLayout, stage.width, stage.height])
+
+  useEffect(() => {
+    const node = rootRef.current
+    if (!node || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measureOwnSize)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [measureOwnSize, platform])
+
+  // Reset transient per-open flags and abort any in-flight drag on close or room switch.
+  useEffect(() => {
+    finishGesture(false)
+    setSentSinceOpen(false)
+    setEmoteOpen(false)
+    if (open) {
+      onPointerHoverChange?.(false)
+    } else {
+      composingRef.current = false
+      setComposing(false)
+    }
+  }, [open, danmaku.room, onPointerHoverChange, finishGesture])
+
+  // Focus textarea when opened or when focusToken bumps (shortcut / reply / boomerang return).
+  useEffect(() => {
+    if (!open) return
+    const frame = requestAnimationFrame(() => {
+      const node = boxRef.current
+      if (!node || node.disabled) return
+      node.focus({ preventScroll: true })
+      node.setSelectionRange(node.value.length, node.value.length)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [open, focusToken, platform])
+
+  // One-shot WAAPI entry animation strictly on open/collapse transitions (never re-triggered by anchor snaps or drag end).
+  const hasPlatform = platform !== null
+  useLayoutEffect(() => {
+    enterAnimRef.current?.cancel()
+    enterAnimRef.current = null
+    snapAnimRef.current?.cancel()
+    snapAnimRef.current = null
+    if (!hasPlatform) {
+      hasEnteredRef.current = false
+      return
+    }
+    const isInitial = !hasEnteredRef.current
+    hasEnteredRef.current = true
+    if (gestureRef.current?.started) return
+    if (!open && resolveStageNode()?.getAttribute('data-chrome') === 'off') return
+    const target = open ? panelRef.current : tabRef.current
+    if (!target || !canAnimateElement(target)) return
+    const anchor = activeAnchorRef.current
+    const keyframes: Keyframe[] = open
+      ? anchor === 'right'
+        ? [{ opacity: 0, transform: 'translate3d(28px, 0, 0) scale(0.97)' }, { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }]
+        : anchor === 'left'
+          ? [{ opacity: 0, transform: 'translate3d(-28px, 0, 0) scale(0.97)' }, { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }]
+          : [{ opacity: 0, transform: 'scale(0.94)' }, { opacity: 1, transform: 'scale(1)' }]
+      : anchor === 'right'
+        ? [{ opacity: 0, transform: 'translateX(100%)' }, { opacity: 1, transform: 'translateX(0)' }]
+        : anchor === 'left'
+          ? [{ opacity: 0, transform: 'translateX(-100%)' }, { opacity: 1, transform: 'translateX(0)' }]
+          : [{ opacity: 0, transform: 'scale(0.92)' }, { opacity: 1, transform: 'scale(1)' }]
+    const anim = target.animate(
+      keyframes,
+      open
+        ? { duration: 200, easing: EASE_SPRING }
+        : { duration: 190, easing: EASE_OUT, delay: isInitial ? 70 : 0, fill: isInitial ? 'backwards' : 'none' },
+    )
+    enterAnimRef.current = anim
+    const clear = (): void => { if (enterAnimRef.current === anim) enterAnimRef.current = null }
+    anim.onfinish = clear
+    anim.oncancel = clear
+  }, [open, hasPlatform, resolveStageNode])
+
+  // Cancel any entry/snap/catch animations or active drag gesture on unmount.
+  useEffect(() => () => {
+    enterAnimRef.current?.cancel()
+    snapAnimRef.current?.cancel()
+    catchAnimRef.current?.cancel()
+    if (gestureRef.current?.frame != null) cancelAnimationFrame(gestureRef.current.frame)
+    if (suppressTimerRef.current !== null) clearTimeout(suppressTimerRef.current)
+    gestureRef.current = null
+    clearDragAttributes()
+  }, [clearDragAttributes])
+
+  const markDragging = useCallback((): void => {
+    resolveStageNode()?.setAttribute('data-window-dragging', 'true')
+    rootRef.current?.setAttribute('data-dragging', 'true')
+    setDragging(true)
+    setSentSinceOpen(false)
+    window.dispatchEvent(new Event(RELEASE_DANMAKU_HOVER_EVENT))
+  }, [resolveStageNode])
+
+  const stepGesture = useCallback((clientX: number, clientY: number): void => {
+    const state = gestureRef.current
+    if (!state) return
+    const dxPx = clientX - state.startX
+    const dyPx = clientY - state.startY
+
+    if (state.mode === 'move') {
+      if (!state.started) {
+        if (Math.hypot(dxPx, dyPx) < DRAG_THRESHOLD_PX) return
+        state.started = true
+        if (state.fromTab) suppressTabClickRef.current = true
+        try { state.captureTarget?.setPointerCapture?.(state.pointerId) } catch { /* Window listeners remain active. */ }
+        catchAnimRef.current?.cancel()
+        markDragging()
+        setMoveDraft({
+          anchor: state.originAnchor,
+          left: state.originRect.left,
+          top: state.originRect.top,
+        })
+      }
+      const rootNode = rootRef.current
+      const liveW = rootNode && rootNode.offsetWidth > 0 ? rootNode.offsetWidth : state.originRect.width
+      const liveH = rootNode && rootNode.offsetHeight > 0 ? rootNode.offsetHeight : state.originRect.height
+      const effectiveOrigin: StageRect = {
+        left: state.originAnchor === 'right'
+          ? state.originRect.left + state.originRect.width - liveW
+          : state.originRect.left,
+        top: state.originRect.top,
+        width: liveW,
+        height: liveH,
+      }
+      const prevLeft = state.latestMove ? state.latestMove.left : effectiveOrigin.left
+      const next = stepQuickDanmakuMove(effectiveOrigin, state.currentAnchor, dxPx, dyPx, state.stage)
+      const anchorChanged = next.anchor !== state.currentAnchor
+      state.currentAnchor = next.anchor
+      state.latestMove = next
+      if (rootNode) {
+        rootNode.style.transform = `translate3d(${next.left - state.originRect.left}px, ${next.top - state.originRect.top}px, 0)`
+      }
+      if (anchorChanged) {
+        const inner = panelRef.current ?? tabRef.current
+        if (inner && canAnimateElement(inner)) {
+          const currentOffsetX = readCurrentTranslateX(inner)
+          const glideFromX = (prevLeft + currentOffsetX) - next.left
+          snapAnimRef.current?.cancel()
+          snapAnimRef.current = null
+          if (Math.abs(glideFromX) >= 1) {
+            const anim = inner.animate(
+              [
+                { transform: `translate3d(${glideFromX}px, 0, 0)` },
+                { transform: 'translate3d(0, 0, 0)' },
+              ],
+              { duration: 180, easing: EASE_SPRING },
+            )
+            snapAnimRef.current = anim
+            const clear = (): void => { if (snapAnimRef.current === anim) snapAnimRef.current = null }
+            anim.onfinish = clear
+            anim.oncancel = clear
+          }
+        }
+        setMoveDraft({
+          anchor: next.anchor,
+          left: state.originRect.left,
+          top: state.originRect.top,
+        })
+      }
+      return
+    }
+
+    if (dxPx === 0 && dyPx === 0 && !state.resized) return
+    state.resized = true
+    const preview = stepQuickDanmakuResize(
+      state.originRect,
+      { anchor: state.originAnchor, width: state.originWidth, scale: state.originScale },
+      state.mode,
+      dxPx,
+      dyPx,
+      state.stage,
+    )
+    state.latestResize = preview
+    state.frame ??= requestAnimationFrame(() => {
+      state.frame = null
+      if (gestureRef.current === state && state.latestResize) {
+        setResizeDraft(state.latestResize)
+      }
+    })
+  }, [markDragging])
+
+  const gestureHandlersRef = useRef({ stepGesture, finishGesture })
+  gestureHandlersRef.current = { stepGesture, finishGesture }
+
+  // Window-level listeners ensure fast pointer flicks outside the bar never drop a drag or resize.
+  useEffect(() => {
+    const onMove = (event: PointerEvent): void => {
+      if (gestureRef.current && gestureRef.current.pointerId === event.pointerId) {
+        gestureHandlersRef.current.stepGesture(event.clientX, event.clientY)
+      }
+    }
+    const onUp = (event: PointerEvent): void => {
+      if (gestureRef.current && gestureRef.current.pointerId === event.pointerId) {
+        gestureHandlersRef.current.stepGesture(event.clientX, event.clientY)
+        gestureHandlersRef.current.finishGesture(true, event.pointerId)
+      }
+    }
+    const onCancel = (event: PointerEvent): void => {
+      if (gestureRef.current && gestureRef.current.pointerId === event.pointerId) {
+        gestureHandlersRef.current.finishGesture(false, event.pointerId)
+      }
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onCancel)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onCancel)
+    }
+  }, [])
+
+  const readStageAndOriginRect = useCallback((): { stageSize: { width: number; height: number }; originRect: StageRect } | null => {
+    const stageNode = resolveStageNode()
+    const rootNode = rootRef.current
+    if (!stageNode || !rootNode) return null
+    const stageRect = stageNode.getBoundingClientRect()
+    const stageW = stageRect.width > 0 ? stageRect.width : stageNode.clientWidth
+    const stageH = stageRect.height > 0 ? stageRect.height : stageNode.clientHeight
+    if (stageW <= 0 || stageH <= 0) return null
+
+    const rootRect = rootNode.getBoundingClientRect()
+    if (rootRect.width > 0 && rootRect.height > 0) {
+      return {
+        stageSize: { width: stageW, height: stageH },
+        originRect: {
+          left: rootRect.left - stageRect.left,
+          top: rootRect.top - stageRect.top,
+          width: rootRect.width,
+          height: rootRect.height,
+        },
+      }
+    }
+
+    const metrics = renderMetricsRef.current
+    const fallbackW = openRef.current ? metrics.width : Math.round(COLLAPSED_ESTIMATE_WIDTH * metrics.scale)
+    const fallbackH = openRef.current ? Math.round(EXPANDED_ESTIMATE_HEIGHT * metrics.scale) : Math.round(COLLAPSED_ESTIMATE_HEIGHT * metrics.scale)
+    const saved = savedLayoutRef.current
+    if (saved) {
+      const pos = computeQuickDanmakuPlacedPosition(saved, { width: stageW, height: stageH }, { width: fallbackW, height: fallbackH })
+      return {
+        stageSize: { width: stageW, height: stageH },
+        originRect: {
+          left: pos.left ?? Math.max(0, stageW - fallbackW),
+          top: pos.top,
+          width: fallbackW,
+          height: fallbackH,
+        },
+      }
+    }
+    return {
+      stageSize: { width: stageW, height: stageH },
+      originRect: {
+        left: Math.max(0, stageW - fallbackW),
+        top: Math.max(8, stageH - 110 - fallbackH),
+        width: fallbackW,
+        height: fallbackH,
+      },
+    }
+  }, [resolveStageNode])
+
+  const beginMove = useCallback((event: React.PointerEvent<HTMLElement>, captureTarget: HTMLElement | null, fromTab: boolean): void => {
+    if (event.button !== 0 || gestureRef.current) return
+    enterAnimRef.current?.cancel()
+    catchAnimRef.current?.cancel()
+    const measured = readStageAndOriginRect()
+    if (!measured) return
+    const metrics = renderMetricsRef.current
+    const saved = savedLayoutRef.current
+    const currentAnchor = activeAnchorRef.current
+    gestureRef.current = {
+      mode: 'move',
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      stage: measured.stageSize,
+      originRect: measured.originRect,
+      originAnchor: currentAnchor,
+      currentAnchor,
+      originWidth: metrics.width,
+      originScale: metrics.scale,
+      savedWidth: saved?.width ?? QUICK_DANMAKU_DEFAULT_WIDTH,
+      savedScale: saved?.scale ?? 1,
+      started: false,
+      resized: false,
+      fromTab,
+      captureTarget,
+      latestMove: null,
+      latestResize: null,
+      frame: null,
+    }
+  }, [readStageAndOriginRect])
+
+  const beginResize = useCallback((handle: ResizeHandle) => (event: React.PointerEvent<HTMLElement>): void => {
+    if (event.button !== 0 || gestureRef.current) return
+    enterAnimRef.current?.cancel()
+    snapAnimRef.current?.cancel()
+    catchAnimRef.current?.cancel()
+    const measured = readStageAndOriginRect()
+    if (!measured) return
+    event.preventDefault()
+    event.stopPropagation()
+    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* Window listeners remain active. */ }
+    const metrics = renderMetricsRef.current
+    const saved = savedLayoutRef.current
+    const currentAnchor = activeAnchorRef.current
+    const initial = stepQuickDanmakuResize(
+      measured.originRect,
+      { anchor: currentAnchor, width: metrics.width, scale: metrics.scale },
+      handle,
+      0,
+      0,
+      measured.stageSize,
+    )
+    markDragging()
+    setResizeDraft(initial)
+    gestureRef.current = {
+      mode: handle,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      stage: measured.stageSize,
+      originRect: measured.originRect,
+      originAnchor: currentAnchor,
+      currentAnchor,
+      originWidth: metrics.width,
+      originScale: metrics.scale,
+      savedWidth: saved?.width ?? QUICK_DANMAKU_DEFAULT_WIDTH,
+      savedScale: saved?.scale ?? 1,
+      started: true,
+      resized: false,
+      fromTab: false,
+      captureTarget: event.currentTarget,
+      latestMove: null,
+      latestResize: initial,
+      frame: null,
+    }
+  }, [markDragging, readStageAndOriginRect])
+
+  const resetLayout = useCallback((): void => {
+    snapAnimRef.current?.cancel()
+    snapAnimRef.current = null
+    finishGesture(false)
+    clearQuickDanmakuLayout()
+    setSavedLayout(null)
+  }, [finishGesture])
+
+  const triggerCatchBounce = useCallback(() => {
+    const target = panelRef.current ?? rootRef.current
+    if (!target || !canAnimateElement(target)) return
+    catchAnimRef.current?.cancel()
+    catchAnimRef.current = target.animate(
+      [
+        { transform: 'translate3d(0, 0, 0) scale(1)' },
+        { transform: 'translate3d(5px, 1px, 0) scale(0.985)', offset: 0.3 },
+        { transform: 'translate3d(-3px, 0, 0) scale(1.012)', offset: 0.65 },
+        { transform: 'translate3d(0, 0, 0) scale(1)' },
+      ],
+      { duration: 240, easing: EASE_SPRING },
+    )
+    const active = catchAnimRef.current
+    const clear = (): void => { if (catchAnimRef.current === active) catchAnimRef.current = null }
+    active.onfinish = clear
+    active.oncancel = clear
+  }, [])
+
+  const restoreForPlatform = useCallback((
+    targetPlatform: QuickDanmakuPlatform,
+    text: string | null,
+    replyTarget?: BilibiliReplyTarget | null,
+  ): boolean => {
+    if (!text) return true
+    switch (targetPlatform) {
+      case 'douyu': return douyu.restoreDraftIfEmpty(text)
+      case 'bilibili': return bilibili?.restoreDraftIfEmpty(text, replyTarget) ?? false
+      case 'huya': return huya?.restoreDraftIfEmpty(text) ?? false
+      case 'douyin': return douyin?.restoreDraftIfEmpty(text) ?? false
+    }
+  }, [douyu, bilibili, huya, douyin])
+
+  const estimateTargetBox = useCallback((): ScreenBox | null => {
+    const liveInput = readScreenBox(boxRef.current)
+    if (liveInput) return liveInput
+    const rootBox = readScreenBox(rootRef.current)
+    if (!rootBox) return null
+    const metrics = renderMetricsRef.current
+    const scale = metrics.scale
+    const estWidth = metrics.width
+    const estHeight = Math.round(EXPANDED_ESTIMATE_HEIGHT * scale)
+    const saved = savedLayoutRef.current
+    const stageBox = readScreenBox(resolveStageNode())
+    if (saved && stageBox) {
+      const placed = computeQuickDanmakuPlacedPosition(
+        saved,
+        { width: stageBox.width, height: stageBox.height },
+        { width: estWidth, height: estHeight },
+      )
+      const panelLeft = placed.left !== undefined
+        ? stageBox.left + placed.left
+        : stageBox.left + stageBox.width - estWidth
+      const panelTop = stageBox.top + placed.top
+      return {
+        left: panelLeft + Math.round(62 * scale),
+        top: panelTop + Math.round(10 * scale),
+        width: Math.max(96, estWidth - Math.round(170 * scale)),
+        height: Math.round(34 * scale),
+      }
+    }
+    // Default CSS bottom-right anchored: expanded panel shares the collapsed tab's right and bottom edges.
+    const right = rootBox.left + rootBox.width
+    const left = Math.max(12, right - estWidth)
+    const panelTop = Math.max(8, rootBox.top + rootBox.height - estHeight)
+    return {
+      left: left + Math.round(62 * scale),
+      top: panelTop + Math.round(10 * scale),
+      width: Math.max(96, right - left - Math.round(170 * scale)),
+      height: Math.round(34 * scale),
+    }
+  }, [resolveStageNode])
+
+  const latestCallbacksRef = useRef({
+    onOpenChange,
+    restoreForPlatform,
+    triggerCatchBounce,
+    estimateTargetBox,
+  })
+  latestCallbacksRef.current = {
+    onOpenChange,
+    restoreForPlatform,
+    triggerCatchBounce,
+    estimateTargetBox,
+  }
+
+  // Register boomerang landing & uncertain-outcome hooks with DanmakuLaunchController.
+  useLayoutEffect(() => {
+    if (!launch || !platform) return
+    return launch.registerQuickBar({
+      getTargetRect: () => latestCallbacksRef.current.estimateTargetBox(),
+      prepareForReturn: (failure: LaunchFailureNotice) => {
+        if (failure.room !== roomRef.current) return null
+        if (!openRef.current) {
+          latestCallbacksRef.current.onOpenChange(true)
+        }
+        setSentSinceOpen(false)
+        return latestCallbacksRef.current.estimateTargetBox()
+      },
+      onBoomerangLanded: (failure: LaunchFailureNotice) => {
+        if (failure.room !== roomRef.current) return
+        setSentSinceOpen(false)
+        if (!openRef.current) latestCallbacksRef.current.onOpenChange(true)
+        latestCallbacksRef.current.triggerCatchBounce()
+        if (failure.restoreText) {
+          const restored = latestCallbacksRef.current.restoreForPlatform(
+            failure.platform,
+            failure.restoreText,
+            failure.replyTarget,
+          )
+          if (!restored) {
+            launch.setRecovery({
+              launchId: failure.launchId,
+              room: failure.room,
+              platform: failure.platform,
+              kind: 'failed',
+              text: failure.restoreText,
+              replyTarget: failure.replyTarget,
+              reason: failure.reason,
+            })
+          } else {
+            launch.clearRecovery()
+            requestAnimationFrame(() => {
+              const node = boxRef.current
+              if (!node || node.disabled) return
+              node.focus({ preventScroll: true })
+              node.setSelectionRange(node.value.length, node.value.length)
+            })
+          }
+        }
+      },
+      onUncertainOutcome: (notice: LaunchFailureNotice) => {
+        if (notice.room !== roomRef.current) return
+        setSentSinceOpen(false)
+        if (!openRef.current) latestCallbacksRef.current.onOpenChange(true)
+      },
+    })
+  }, [launch, platform])
+
+  // Auto-collapse grace timer: ticks ONLY after a send, while empty, unpinned, idle, not dragging, and error-free.
+  // Explicitly ignores a stationary pointer left hovering on the Send button.
+  const autoCollapseArmed = open
+    && !pinned
+    && !dragging
+    && sentSinceOpen
+    && activeDraft.length === 0
+    && !composing
+    && !activePending
+    && !emoteOpen
+    && !activeReplyTarget
+    && !hasBlockingFeedback
+
+  useEffect(() => {
+    if (!autoCollapseArmed) return
+    const timer = window.setTimeout(() => {
+      collapseBar(true)
+    }, QUICK_DANMAKU_IDLE_MS)
+    return () => window.clearTimeout(timer)
+  }, [autoCollapseArmed, countdownSeq, collapseBar])
+
+  // Outside click collapses immediately (except clicks inside top-layer popovers or hover danmaku menu).
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target
+      if (!(target instanceof Element)) return
+      if (rootRef.current?.contains(target)) return
+      if (target.closest('.pop, [popover], .dm-menu')) return
+      collapseBar(true)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => document.removeEventListener('pointerdown', onPointerDown, true)
+  }, [open, collapseBar])
+
+  // Global Escape while expanded (never intercept Escape when a modal dialog/sheet is open above).
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      if (document.querySelector('dialog[open], [aria-modal="true"], [role="alertdialog"]')) return
+      if (emoteControlRef.current?.isOpen()) {
+        event.preventDefault()
+        event.stopPropagation()
+        emoteControlRef.current.close()
+        return
+      }
+      if (platformRef.current === 'bilibili' && bilibili?.replyTarget) {
+        event.preventDefault()
+        event.stopPropagation()
+        bilibili.clearReply()
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+      collapseBar(true)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [open, bilibili, collapseBar])
+
+  if (!platform) return null
+
+  const readOriginRect = (): ScreenBox | null => readScreenBox(boxRef.current) ?? readScreenBox(panelRef.current)
+
+  const dispatchSend = (): void => {
+    if (composingRef.current) return
+    const originRect = readOriginRect()
+    launch?.clearRecovery()
+    if (platform === 'douyu') {
+      if (!writes || douyu.blockedReason || douyu.draftProblem) return
+      setSentSinceOpen(true)
+      setCountdownSeq(seq => seq + 1)
+      void douyu.sendDraft({ originRect, clearOnDispatch: true })
+      return
+    }
+    if (platform === 'bilibili') {
+      if (!bilibili?.canSendDraft) return
+      setSentSinceOpen(true)
+      setCountdownSeq(seq => seq + 1)
+      void bilibili.sendDraft({ originRect, clearOnDispatch: true })
+      return
+    }
+    if (platform === 'huya') {
+      if (!huya || huya.blocked) return
+      setSentSinceOpen(true)
+      setCountdownSeq(seq => seq + 1)
+      void huya.sendDraft({ originRect, clearOnDispatch: true })
+      return
+    }
+    if (platform === 'douyin') {
+      if (!douyin || douyin.blocked) return
+      setSentSinceOpen(true)
+      setCountdownSeq(seq => seq + 1)
+      void douyin.sendDraft({ originRect, clearOnDispatch: true })
+    }
+  }
+
+  const handleTextareaKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (event.key === 'Escape') return // handled by capture listener above
+    if (event.key !== 'Enter') return
+    if (event.repeat) {
+      event.preventDefault()
+      return
+    }
+    if (event.shiftKey || composingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return
+    event.preventDefault()
+    dispatchSend()
+  }
+
+  const handleInputChange = (value: string): void => {
+    if (platform === 'douyu') douyu.setDraft(value)
+    else if (platform === 'bilibili') bilibili?.setDraft(value)
+    else if (platform === 'huya') huya?.setDraft(value)
+    else if (platform === 'douyin') douyin?.setDraft(value)
+  }
+
+  const handleInputFocus = (): void => {
+    if (platform === 'douyu') void douyu.refreshAccounts()
+    else if (platform === 'bilibili') void bilibili?.refresh()
+    else if (platform === 'huya') void huya?.refresh(false)
+    else if (platform === 'douyin') void douyin?.refresh()
+  }
+
+  const insertBilibiliEmoteText = (emoteText: string): void => {
+    if (!bilibili) return
+    const node = boxRef.current
+    const currentDraft = bilibili.draft
+    const start = node?.selectionStart ?? currentDraft.length
+    const end = node?.selectionEnd ?? currentDraft.length
+    const next = `${currentDraft.slice(0, start)}${emoteText}${currentDraft.slice(end)}`
+    bilibili.setDraft(next)
+    const caret = start + emoteText.length
+    requestAnimationFrame(() => {
+      const target = boxRef.current
+      if (!target) return
+      target.focus({ preventScroll: true })
+      target.setSelectionRange(caret, caret)
+    })
+  }
+
+  const handleRefillFailed = (): void => {
+    if (!unrestoredFailure) return
+    const { text, replyTarget } = unrestoredFailure
+    if (platform === 'douyu') douyu.setDraft(text)
+    else if (platform === 'bilibili') {
+      bilibili?.setDraft(text)
+      if (replyTarget) bilibili?.startReply(replyTarget)
+      else bilibili?.clearReply()
+    } else if (platform === 'huya') huya?.setDraft(text)
+    else if (platform === 'douyin') douyin?.setDraft(text)
+    launch?.clearRecovery()
+    requestAnimationFrame(() => {
+      const node = boxRef.current
+      if (!node || node.disabled) return
+      node.focus({ preventScroll: true })
+      node.setSelectionRange(node.value.length, node.value.length)
+    })
+  }
+
+  const hasUnsentDraft = activeDraft.trim().length > 0 || activeReplyTarget !== null
+  const tabTitle = shortcutTitle('快捷发弹幕', settings.shortcuts.quickDanmaku, settings.shortcutsEnabled)
+
+  // Compute platform-specific input props, status & diagnostics cleanly.
+  const douyuDelivery = platform === 'douyu' ? deliveryText(douyu.delivery) : null
+  const editable = platform === 'douyu'
+    ? (writes && douyu.canEdit)
+    : platform === 'bilibili'
+      ? Boolean(bilibili?.canEdit)
+      : platform === 'huya'
+        ? Boolean(huya?.editable)
+        : Boolean(douyin?.editable)
+
+  const sendDisabled = platform === 'douyu'
+    ? (!writes || Boolean(douyu.blockedReason) || Boolean(douyu.draftProblem))
+    : platform === 'bilibili'
+      ? !bilibili?.canSendDraft
+      : platform === 'huya'
+        ? Boolean(!huya || huya.blocked)
+        : Boolean(!douyin || douyin.blocked)
+
+  const remaining = platform === 'douyu'
+    ? douyu.remaining
+    : platform === 'bilibili'
+      ? (bilibili?.remaining ?? 0)
+      : platform === 'huya'
+        ? (huya?.remaining ?? 0)
+        : (douyin?.remaining ?? 0)
+
+  const placeholder = platform === 'bilibili' && bilibili?.replyTarget
+    ? `回复 @${bilibili.replyTarget.username}`
+    : editable
+      ? '发条弹幕，回车直飞…'
+      : '弹幕内容'
+
+  const inputAriaLabel = platform === 'douyu'
+    ? '快捷斗鱼弹幕内容'
+    : platform === 'bilibili'
+      ? '快捷哔哩哔哩弹幕内容'
+      : platform === 'huya'
+        ? '快捷虎牙弹幕内容'
+        : '快捷抖音弹幕内容'
+
+  const canSendBilibiliEmote = Boolean(bilibili && bilibili.canEdit && !bilibili.pending && bilibili.remaining === 0)
+  const biliMissingCsrf = Boolean(
+    bilibili?.account?.loggedIn === true
+    && bilibili.account.canSend === false
+    && (bilibili.account.missingCredentialFields?.includes('bili_jct')
+      || bilibili.account.detail?.code === 'bilibili-csrf-missing'
+      || bilibili.account.detail?.code === 'bilibili-credential-mismatch'),
+  )
+  const biliNeedsLogin = Boolean(
+    bilibili?.account && !biliMissingCsrf && !bilibili.account.loggedIn
+    && bilibili.account.loginState !== 'unavailable' && bilibili.account.loginState !== 'authenticating',
+  )
+
+  const effectiveElemSize = {
+    width: elemSize.width > 0 ? elemSize.width : (open ? renderMetrics.width : Math.round(COLLAPSED_ESTIMATE_WIDTH * renderMetrics.scale)),
+    height: elemSize.height > 0 ? elemSize.height : (open ? Math.round(EXPANDED_ESTIMATE_HEIGHT * renderMetrics.scale) : Math.round(COLLAPSED_ESTIMATE_HEIGHT * renderMetrics.scale)),
+  }
+
+  const rootStyle: React.CSSProperties = {
+    '--qs-scale': String(renderMetrics.scale),
+  } as React.CSSProperties
+
+  if (resizeDraft) {
+    rootStyle.left = resizeDraft.left !== undefined ? `${resizeDraft.left}px` : 'auto'
+    rootStyle.right = resizeDraft.right !== undefined ? `${resizeDraft.right}px` : 'auto'
+    rootStyle.top = resizeDraft.top !== undefined ? `${resizeDraft.top}px` : 'auto'
+    rootStyle.bottom = resizeDraft.bottom !== undefined ? `${resizeDraft.bottom}px` : 'auto'
+  } else if (moveDraft) {
+    rootStyle.left = `${moveDraft.left}px`
+    rootStyle.top = `${moveDraft.top}px`
+    rootStyle.right = 'auto'
+    rootStyle.bottom = 'auto'
+  } else if (savedLayout && stage.width > 0 && stage.height > 0) {
+    const pos = computeQuickDanmakuPlacedPosition(savedLayout, stage, effectiveElemSize)
+    rootStyle.left = pos.left !== undefined ? `${pos.left}px` : 'auto'
+    rootStyle.right = pos.right !== undefined ? `${pos.right}px` : 'auto'
+    rootStyle.top = `${pos.top}px`
+    rootStyle.bottom = 'auto'
+  }
+
+  const panelStyle: React.CSSProperties | undefined = resizeDraft || savedLayout
+    ? { width: `${renderMetrics.width}px` }
+    : undefined
+
+  const activeResizeHandles = activeAnchor === 'right'
+    ? RIGHT_DOCKED_RESIZE_HANDLES
+    : activeAnchor === 'left'
+      ? LEFT_DOCKED_RESIZE_HANDLES
+      : RESIZE_HANDLES
+
+  return (
+    <div
+      ref={rootRef}
+      className="quick-say"
+      data-open={open ? 'true' : 'false'}
+      data-anchor={activeAnchor}
+      data-placed={savedLayout ? 'true' : undefined}
+      data-dragging={dragging ? 'true' : undefined}
+      data-pinned={pinned ? 'true' : undefined}
+      style={rootStyle}
+    >
+      {!open ? (
+        <button
+          ref={tabRef}
+          type="button"
+          className="quick-say-tab"
+          aria-label="快捷发弹幕"
+          aria-expanded={false}
+          title={`${tabTitle} · 可拖动位置`}
+          onPointerEnter={() => onPointerHoverChange?.(true)}
+          onPointerLeave={() => onPointerHoverChange?.(false)}
+          onPointerDown={event => beginMove(event, tabRef.current, true)}
+          onLostPointerCapture={event => finishGesture(true, event.pointerId)}
+          onClick={event => {
+            if (suppressTabClickRef.current) {
+              suppressTabClickRef.current = false
+              event.preventDefault()
+              return
+            }
+            onOpenChange(true)
+          }}
+        >
+          <Icon name="send" />
+          <span className="quick-say-tab-label">发弹幕</span>
+          {hasUnsentDraft && <span className="quick-say-draft-dot" aria-hidden="true" />}
+        </button>
+      ) : (
+        <div
+          ref={panelRef}
+          className="quick-say-panel"
+          role="region"
+          aria-label="快捷发弹幕"
+          style={panelStyle}
+          onPointerDown={event => {
+            if (event.button !== 0) return
+            const target = event.target
+            if (target instanceof Element && target.closest(PANEL_DRAG_IGNORE_SELECTOR)) return
+            event.preventDefault()
+            beginMove(event, panelRef.current, false)
+          }}
+          onLostPointerCapture={event => finishGesture(true, event.pointerId)}
+          onKeyDown={event => {
+            if (event.repeat && (event.key === 'Enter' || (event.key === ' ' && (event.target as HTMLElement | null)?.tagName === 'BUTTON'))) {
+              event.preventDefault()
+            }
+          }}
+        >
+          {autoCollapseArmed && (
+            <div className="quick-say-countdown-track" aria-hidden="true">
+              <span
+                key={countdownSeq}
+                className="quick-say-countdown"
+                style={{ '--quick-say-idle-ms': `${QUICK_DANMAKU_IDLE_MS}ms` } as React.CSSProperties}
+              />
+            </div>
+          )}
+
+          {platform === 'douyu' && !writes ? (
+            <div className="quick-say-gate">
+              <button
+                type="button"
+                className="icon-btn quick-say-grip"
+                aria-label="拖动移动快捷发弹幕位置"
+                title="拖动移动位置 · 双击恢复默认位置与大小"
+                onMouseDown={event => event.preventDefault()}
+                onPointerDown={event => {
+                  event.stopPropagation()
+                  beginMove(event, event.currentTarget, false)
+                }}
+                onLostPointerCapture={event => finishGesture(true, event.pointerId)}
+                onDoubleClick={resetLayout}
+              >
+                <Icon name="grip" />
+              </button>
+              <span className="muted">斗鱼发弹幕默认关闭，需开启实验性写操作</span>
+              <div className="quick-say-gate-actions">
+                <button
+                  type="button"
+                  className="btn-solid small"
+                  title="前往「设置 > 账号 > 斗鱼 > 实验性」"
+                  onClick={() => {
+                    remember('douyu:tab', 'experimental')
+                    collapseBar(false)
+                    onOpenSettings('accounts', 'douyu')
+                  }}
+                >
+                  前往开启
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn quick-say-tool quick-say-collapse"
+                  aria-label="收起快捷发弹幕"
+                  title="收起（Esc）"
+                  onClick={() => collapseBar(true)}
+                >
+                  <Icon name="collapseRight" />
+                </button>
+              </div>
+            </div>
+          ) : (
+            <form
+              className={`quick-say-form${platform === 'bilibili' ? ' has-emote' : ''}`}
+              onSubmit={event => {
+                event.preventDefault()
+                dispatchSend()
+              }}
+            >
+              {platform === 'bilibili' && bilibili?.replyTarget && (
+                <div className="say-reply quick-say-reply" role="status">
+                  <span className="say-reply-label">回复 @{bilibili.replyTarget.username}</span>
+                  <button type="button" className="link-btn" aria-label="取消回复" onClick={bilibili.clearReply}>取消</button>
+                </div>
+              )}
+
+              <div className="quick-say-row">
+                <button
+                  type="button"
+                  className="icon-btn quick-say-grip"
+                  aria-label="拖动移动快捷发弹幕位置"
+                  title="拖动移动位置 · 双击恢复默认位置与大小"
+                  onMouseDown={event => event.preventDefault()}
+                  onPointerDown={event => {
+                    event.stopPropagation()
+                    beginMove(event, event.currentTarget, false)
+                  }}
+                  onLostPointerCapture={() => finishGesture(true)}
+                  onDoubleClick={resetLayout}
+                >
+                  <Icon name="grip" />
+                </button>
+
+                <button
+                  type="button"
+                  className={`icon-btn quick-say-tool${pinned ? ' is-active' : ''}`}
+                  aria-pressed={pinned}
+                  aria-label={pinned ? '取消固定展开' : '固定展开'}
+                  title={pinned ? '已固定展开（发完不自动收起），点击取消' : '固定展开（发完不自动收起）'}
+                  onMouseDown={event => event.preventDefault()}
+                  onClick={() => setPinned(current => !current)}
+                >
+                  <Icon name="pin" />
+                </button>
+
+                <textarea
+                  ref={boxRef}
+                  rows={1}
+                  aria-label={inputAriaLabel}
+                  value={activeDraft}
+                  disabled={!editable}
+                  spellCheck={false}
+                  placeholder={placeholder}
+                  onFocus={handleInputFocus}
+                  onChange={event => handleInputChange(event.target.value)}
+                  onCompositionStart={() => { composingRef.current = true; setComposing(true) }}
+                  onCompositionEnd={() => { composingRef.current = false; setComposing(false) }}
+                  onKeyDown={handleTextareaKeyDown}
+                />
+
+                {platform === 'bilibili' && bilibili?.room && (
+                  <BilibiliEmotePicker
+                    room={bilibili.room}
+                    canEdit={bilibili.canEdit}
+                    canSendEmote={canSendBilibiliEmote}
+                    controlRef={emoteControlRef}
+                    onOpenChange={setEmoteOpen}
+                    onInsertText={insertBilibiliEmoteText}
+                    onSendEmote={(unique, emote) => {
+                      const originRect = readOriginRect()
+                      setSentSinceOpen(true)
+                      setCountdownSeq(seq => seq + 1)
+                      void bilibili.sendEmote(unique, emote, { originRect })
+                    }}
+                  />
+                )}
+
+                <button
+                  type="submit"
+                  className="say-send quick-say-send"
+                  disabled={sendDisabled}
+                  title={remaining > 0 ? `冷却中（${remaining}s）` : '发送弹幕（Enter）'}
+                  onMouseDown={event => event.preventDefault()}
+                >
+                  {remaining > 0 ? `${remaining}s` : '发送'}
+                </button>
+
+                <button
+                  type="button"
+                  className="icon-btn quick-say-tool quick-say-collapse"
+                  aria-label="收起快捷发弹幕"
+                  title="收起（Esc）"
+                  onClick={() => collapseBar(true)}
+                >
+                  <Icon name="collapseRight" />
+                </button>
+              </div>
+
+              <div className="quick-say-meta">
+                {platform === 'douyu' && <>
+                  {douyu.needsRelogin ? <>
+                    <button type="button" className="link-btn" onClick={() => { remember('douyu:tab', 'accounts'); onOpenSettings('accounts', 'douyu') }}>
+                      重新登录 {douyu.account?.label}
+                    </button>
+                    <BrowserImportButton platform="douyu" accountId={douyu.account?.id} className="link-btn" hideWhenUnavailable />
+                  </> : douyu.account?.loggedIn ? (
+                    <span>以 {douyu.account.label} 发送</span>
+                  ) : <>
+                    <button type="button" className="link-btn" onClick={() => { remember('douyu:tab', 'accounts'); onOpenSettings('accounts', 'douyu') }}>
+                      登录斗鱼
+                    </button>
+                    <BrowserImportButton platform="douyu" accountId={douyu.account?.id} className="link-btn" hideWhenUnavailable />
+                  </>}
+                  {douyu.affixes.enabled && douyu.draft.length > 0 && <span title="在弹幕设置中修改">含前后缀</span>}
+                  {douyu.composedLength > douyu.lengthLimit * 0.8 && <span className="num">{douyu.composedLength}/{douyu.lengthLimit}</span>}
+                </>}
+
+                {platform === 'bilibili' && bilibili && <>
+                  {bilibili.account?.loggedIn && (
+                    <span>
+                      {bilibili.account.canSend
+                        ? `以 ${bilibili.account.nickname || '当前哔哩哔哩账号'} 发送`
+                        : `当前哔哩哔哩账号：${bilibili.account.nickname || '已登录'}`}
+                    </span>
+                  )}
+                  {biliMissingCsrf && <>
+                    <button type="button" className="link-btn" onClick={() => onOpenSettings('accounts', 'bilibili')}>重新登录哔哩哔哩</button>
+                    <BrowserImportButton platform="bilibili" className="link-btn" hideWhenUnavailable />
+                  </>}
+                  {biliNeedsLogin && <>
+                    <button type="button" className="link-btn" onClick={() => onOpenSettings('accounts', 'bilibili')}>
+                      {bilibili.account?.loginState === 'expired' ? '重新登录哔哩哔哩' : '登录哔哩哔哩'}
+                    </button>
+                    <BrowserImportButton platform="bilibili" className="link-btn" hideWhenUnavailable />
+                  </>}
+                  {bilibili.maxLength !== undefined
+                    ? <span className="num">{bilibili.draftLength}/{bilibili.maxLength}</span>
+                    : bilibili.draftLength > 0 && <span className="num">{bilibili.draftLength} 字</span>}
+                </>}
+
+                {platform === 'huya' && huya && <>
+                  {huya.account?.loggedIn && (
+                    <span>{huya.account.canSend ? `以 ${huya.account.nickname || '当前虎牙账号'} 发送` : `当前虎牙账号：${huya.account.nickname || '已验证'}`}</span>
+                  )}
+                  {huya.needsReloginCookie && <>
+                    <button type="button" className="link-btn" onClick={() => onOpenSettings('accounts', 'huya')}>重新登录虎牙</button>
+                    <BrowserImportButton platform="huya" className="link-btn" hideWhenUnavailable />
+                  </>}
+                  {huya.account && !huya.needsReloginCookie && !huya.account.loggedIn && huya.account.loginState !== 'unavailable' && huya.account.loginState !== 'authenticating' && <>
+                    <button type="button" className="link-btn" onClick={() => onOpenSettings('accounts', 'huya')}>
+                      {huya.account.loginState === 'expired' ? '重新登录虎牙' : '登录虎牙'}
+                    </button>
+                    <BrowserImportButton platform="huya" className="link-btn" hideWhenUnavailable />
+                  </>}
+                  <span className="num">{huya.normalizedLength}/{HUYA_MESSAGE_LIMIT}</span>
+                </>}
+
+                {platform === 'douyin' && douyin && <>
+                  {douyin.account?.loggedIn && (
+                    <span>{douyin.account.canSend ? `以 ${douyin.account.nickname || '当前抖音账号'} 发送` : `当前抖音账号：${douyin.account.nickname || '已验证'}`}</span>
+                  )}
+                  {douyin.signingUnavailable && <button type="button" className="link-btn" onClick={() => onOpenSettings('accounts', 'douyin')}>抖音账号设置</button>}
+                  {douyin.needsSigningLogin && <button type="button" className="link-btn" onClick={() => onOpenSettings('accounts', 'douyin')}>重新登录抖音</button>}
+                  {douyin.account && !douyin.signingUnavailable && !douyin.needsSigningLogin && !douyin.account.loggedIn && douyin.account.loginState !== 'unavailable' && douyin.account.loginState !== 'authenticating' && <>
+                    <button type="button" className="link-btn" onClick={() => onOpenSettings('accounts', 'douyin')}>
+                      {douyin.account.loginState === 'expired' ? '重新登录抖音' : '登录抖音'}
+                    </button>
+                    <BrowserImportButton platform="douyin" className="link-btn" hideWhenUnavailable />
+                  </>}
+                  <span className="num">{douyin.draft.length}/{DOUYIN_MESSAGE_LIMIT}</span>
+                </>}
+              </div>
+
+              {unrestoredFailure && (
+                <p className="say-note is-warn" role="status">
+                  <span>
+                    {unrestoredFailure.kind === 'uncertain'
+                      ? `未确认发送结果（原文：${unrestoredFailure.text}）`
+                      : `上一条发送未完成：${unrestoredFailure.reason}`}
+                  </span>
+                  <button type="button" className="link-btn" onClick={handleRefillFailed}>
+                    {activeDraft.length > 0 || activeReplyTarget !== null ? '覆盖重填' : '重填原文'}
+                  </button>
+                  <button type="button" className="link-btn" onClick={() => launch?.clearRecovery()}>忽略</button>
+                </p>
+              )}
+
+              {platform === 'douyu' && <>
+                {douyu.draft.length > 0 && douyu.draftProblem && (
+                  <p className="say-note is-warn"><ErrorText error={douyu.draftErrorDetail ?? douyu.draftProblem} message={douyu.draftProblem} /></p>
+                )}
+                {douyu.needsRelogin && douyu.blockedReason && (
+                  <p className="say-note is-warn" role="status"><ErrorText error={douyu.blockedDetail ?? douyu.blockedReason} message={douyu.blockedReason} /></p>
+                )}
+                {douyu.draft.length > 0 && !douyu.needsRelogin && !douyu.draftProblem && !douyu.notice && douyu.blockedReason && douyu.remaining === 0 && (
+                  <p className="say-note is-warn" role="status">{douyu.blockedDetail ? <ErrorText error={douyu.blockedDetail} message={douyu.blockedReason} /> : douyu.blockedReason}</p>
+                )}
+                {douyu.notice && douyu.notice.status !== 'succeeded' && (
+                  <p className="say-note" data-state={douyu.notice.status} role="status">
+                    <ErrorText error={douyu.notice.detail ?? douyu.notice.message} message={douyu.notice.message} />
+                  </p>
+                )}
+                {douyu.configurationError && (
+                  <p className="say-note is-warn" role="alert"><ErrorText error={douyu.configurationDetail ?? douyu.configurationError} message={douyu.configurationError} /></p>
+                )}
+                {douyu.deliveryError && (
+                  <p className="say-note is-warn" role="alert"><ErrorText error={douyu.deliveryErrorDetail ?? douyu.deliveryError} message={douyu.deliveryError} /></p>
+                )}
+                {douyuDelivery && douyu.delivery && (douyu.delivery.gateway === 'rejected' || douyu.delivery.gateway === 'unknown' || douyu.delivery.roomEcho === 'not-observed') && (
+                  <p className="say-note is-warn">{douyuDelivery}<ErrorDetailsButton error={douyu.delivery} /></p>
+                )}
+              </>}
+
+              {platform === 'bilibili' && bilibili && <>
+                {bilibili.draftProblem && <p className="say-note is-warn">{bilibili.draftProblem}</p>}
+                {!bilibili.canEdit && (
+                  <p className="say-note">
+                    {!bilibili.connected
+                      ? '弹幕未连接'
+                      : bilibili.account && bilibili.account.loginState !== 'authenticating'
+                        ? <ErrorText error={bilibili.accountFailure ?? bilibili.account.message} message={bilibili.account.message} />
+                        : '正在检查账号'}
+                  </p>
+                )}
+                {bilibili.notice && bilibili.notice.status !== 'accepted' && (
+                  <p className="say-note" data-state={bilibili.notice.status} role="status">
+                    <ErrorText error={bilibili.notice.detail ?? bilibili.notice.diagnostic ?? bilibili.notice.message} message={bilibili.notice.message} />
+                  </p>
+                )}
+              </>}
+
+              {platform === 'huya' && huya && <>
+                {huya.invalid && <p className="say-note is-warn">请输入不超过 {HUYA_MESSAGE_LIMIT} 字的单行弹幕</p>}
+                {!huya.editable && (
+                  <p className="say-note">
+                    {!huya.connected
+                      ? '弹幕未连接'
+                      : huya.account && huya.account.loginState !== 'authenticating'
+                        ? <ErrorText error={huya.accountFailure ?? huya.account.message} message={huya.account.message} />
+                        : '正在检查账号'}
+                  </p>
+                )}
+                {huya.notice && huya.notice.status !== 'accepted' && huya.notice.message && (
+                  <p className="say-note" data-state={huya.notice.status} role="status">
+                    <ErrorText error={huya.notice.detail ?? huya.notice.diagnostic ?? huya.notice.message} message={huya.notice.message} />
+                  </p>
+                )}
+              </>}
+
+              {platform === 'douyin' && douyin && <>
+                {douyin.invalid && <p className="say-note is-warn">请输入不超过 {DOUYIN_MESSAGE_LIMIT} 字的单行弹幕</p>}
+                {!douyin.editable && (
+                  <p className="say-note">
+                    {!douyin.connected
+                      ? '弹幕未连接'
+                      : douyin.account && douyin.account.loginState !== 'authenticating'
+                        ? <ErrorText error={douyin.accountFailure ?? douyin.account.message} message={douyin.account.message} />
+                        : '正在检查账号'}
+                  </p>
+                )}
+                {douyin.notice && douyin.notice.status !== 'accepted' && (
+                  <p className="say-note" data-state={douyin.notice.status} role="status">
+                    <ErrorText error={douyin.notice.detail ?? douyin.notice.diagnostic ?? douyin.notice.message} message={douyin.notice.message} />
+                  </p>
+                )}
+              </>}
+            </form>
+          )}
+
+          <div className="quick-say-handles" aria-hidden="true">
+            {activeResizeHandles.map(handle => (
+              <span
+                key={handle}
+                className={`quick-say-handle quick-say-handle-${handle}`}
+                data-handle={handle}
+                onPointerDown={beginResize(handle)}
+                onLostPointerCapture={event => finishGesture(true, event.pointerId)}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

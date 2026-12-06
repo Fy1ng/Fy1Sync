@@ -8,7 +8,7 @@
  * stream URLs, upstream hostnames, tokens, cookies, file paths, or raw errors.
  */
 
-import type { BufferState } from '../../electron/bufferManager'
+import type { BufferLowLatencyStatus, BufferState } from '../../electron/bufferManager'
 import type { DecoderPreferenceState } from '../../electron/decoderPreferences'
 import type { HardwareAccelerationState } from '../../electron/startupGuard'
 import type { QualityOption as SourceQualityOption } from '../../server/platforms/types'
@@ -67,6 +67,10 @@ export interface RoleTelemetrySnapshot {
   dvrBufferSeconds: number | null
   dvrBufferPhase: BufferPhase | null
   dvrCompleteSegments: number | null
+  /** Active/fallback/skipped status for experimental LL-HLS sub-second local DVR. */
+  dvrLowLatencyStatus: BufferLowLatencyStatus | null
+  /** Observed LL-HLS partial segment target duration in seconds when active. */
+  dvrPartTargetSeconds: number | null
   paused: boolean
   seeking: boolean
   buffering: boolean
@@ -427,6 +431,49 @@ export async function readDesktopDecoderRuntime(): Promise<DecoderRuntimeSummary
   }
 }
 
+export interface DvrLowLatencyTag {
+  label: string
+  tone?: 'ok' | 'warn'
+  title: string
+}
+
+/** Format a concise, sanitized badge for the local DVR low-latency state. */
+export function formatDvrLowLatencyTag(
+  status: BufferLowLatencyStatus | null | undefined,
+  partTargetSeconds: number | null | undefined,
+): DvrLowLatencyTag | null {
+  if (status === 'active') {
+    const partText = typeof partTargetSeconds === 'number' && Number.isFinite(partTargetSeconds) && partTargetSeconds > 0
+      ? ` ${partTargetSeconds.toFixed(1)}s`
+      : ''
+    return {
+      label: `低延迟${partText}`,
+      tone: 'ok',
+      title: '当前使用亚秒级流式子分块低延迟本地缓冲（保留约 3 分钟本地回看）',
+    }
+  }
+  if (status === 'fallback') {
+    return {
+      label: '已回退常规',
+      tone: 'warn',
+      title: '低延迟流式封装启动异常，已自动回退至常规分片模式',
+    }
+  }
+  if (status === 'unsupported-input') {
+    return {
+      label: '常规 · 分片流',
+      title: '该片源为 HLS 分片或音视频分离流，当前实验阶段保持常规模式',
+    }
+  }
+  if (status === 'unsupported-codec') {
+    return {
+      label: '常规 · 编码未启用',
+      title: 'AV1 / VP9 / 杜比 E-AC-3 当前实验阶段保持常规模式',
+    }
+  }
+  return null
+}
+
 /**
  * Format a strictly sanitized, plain-text summary for clipboard copy / troubleshooting.
  * Contains only allowlisted labels, counts, timings, buffer seconds and diagnostic enums.
@@ -466,8 +513,9 @@ export function formatTelemetrySummaryText(telemetry: PlaybackTelemetrySnapshot)
       : '—'
     lines.push(`丢帧 / 总帧：${dropTotal}`)
     lines.push(`播放速率：${item.playbackRate.toFixed(2)}x`)
+    const llTag = formatDvrLowLatencyTag(item.dvrLowLatencyStatus, item.dvrPartTargetSeconds)
     const dvrText = item.dvrBufferSeconds !== null
-      ? `${item.dvrBufferSeconds.toFixed(1)}s（${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}）`
+      ? `${item.dvrBufferSeconds.toFixed(1)}s（${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}）${llTag ? ` · ${llTag.label}` : ''}`
       : '未启用'
     lines.push(`MSE 前向缓冲：${item.mseBufferAheadSeconds.toFixed(1)}s | 本地 DVR 缓冲：${dvrText}`)
     lines.push(`流畅度：${item.smoothness.hint}`)
@@ -782,6 +830,21 @@ export class PlaybackTelemetryCollector {
       : null
     const dvrSeconds = dvrPhase ? (finiteNonNegative(localBuffer?.seconds) ?? 0) : null
     const dvrCompleteSegments = dvrPhase ? finiteNonNegative(localBuffer?.completeSegments) : null
+    const dvrPartTargetSeconds = typeof roleState.partTargetDuration === 'number'
+      && Number.isFinite(roleState.partTargetDuration)
+      && roleState.partTargetDuration > 0
+      ? roleState.partTargetDuration
+      : null
+    const dvrLowLatencyStatus: BufferLowLatencyStatus | null = localBuffer?.lowLatency
+      || localBuffer?.lowLatencyStatus === 'active'
+      || roleState.descriptor?.lowLatency === true
+      || dvrPartTargetSeconds !== null
+      ? 'active'
+      : (localBuffer?.lowLatencyStatus === 'fallback'
+          || localBuffer?.lowLatencyStatus === 'unsupported-input'
+          || localBuffer?.lowLatencyStatus === 'unsupported-codec')
+          ? localBuffer.lowLatencyStatus
+          : null
 
     const quality = typeof video.getVideoPlaybackQuality === 'function' ? video.getVideoPlaybackQuality() : null
     const totalFrames = finiteNonNegative(quality?.totalVideoFrames)
@@ -954,6 +1017,8 @@ export class PlaybackTelemetryCollector {
       dvrBufferSeconds: dvrSeconds,
       dvrBufferPhase: dvrPhase,
       dvrCompleteSegments,
+      dvrLowLatencyStatus,
+      dvrPartTargetSeconds,
       paused,
       seeking,
       buffering,

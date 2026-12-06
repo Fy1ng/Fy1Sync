@@ -25,7 +25,11 @@ import { CameraFraming } from './CameraFraming'
 import { CaptureControls } from './capture/Capture'
 import { ChatDrawer } from './ChatDrawer'
 import { ComposerProvider } from './composer'
-import { PlatformComposerProvider } from './platformComposerContext'
+import { DanmakuLaunchProvider } from './danmakuLaunch'
+import { DouyinComposerProvider, useDouyinComposer } from './douyinComposerContext'
+import { HuyaComposerProvider, useHuyaComposer } from './huyaComposerContext'
+import { PlatformComposerProvider, usePlatformComposer } from './platformComposerContext'
+import { QuickDanmakuBar, quickDanmakuPlatformForRoom } from './QuickDanmakuBar'
 import { DanmakuActionsProvider } from './danmakuActions'
 import { DanmakuPanel } from './DanmakuPanel'
 import { DanmakuStage } from './DanmakuStage'
@@ -169,18 +173,24 @@ export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = 
   }, [openSettingsTarget])
   return (
     <SourceLoaderProvider onOpenSettings={openSettingsTarget} onSourceAttaching={splitWindow ? handleSourceAttaching : undefined}>
-      <ComposerProvider>
-        <PlatformComposerProvider>
-          <StudioView
-            settingsAt={settingsAt}
-            setSettingsAt={guardedSetSettingsAt}
-            giftOpen={giftOpen}
-            setGiftOpen={setGiftOpen}
-            giftBusyRef={giftBusyRef}
-            windowMode={windowMode}
-          />
-        </PlatformComposerProvider>
-      </ComposerProvider>
+      <DanmakuLaunchProvider>
+        <ComposerProvider>
+          <PlatformComposerProvider>
+            <HuyaComposerProvider>
+              <DouyinComposerProvider>
+                <StudioView
+                  settingsAt={settingsAt}
+                  setSettingsAt={guardedSetSettingsAt}
+                  giftOpen={giftOpen}
+                  setGiftOpen={setGiftOpen}
+                  giftBusyRef={giftBusyRef}
+                  windowMode={windowMode}
+                />
+              </DouyinComposerProvider>
+            </HuyaComposerProvider>
+          </PlatformComposerProvider>
+        </ComposerProvider>
+      </DanmakuLaunchProvider>
     </SourceLoaderProvider>
   )
 }
@@ -273,6 +283,15 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const loaderRef = useRef(loader)
   loaderRef.current = loader
   const composer = useComposer()
+  const platformComposer = usePlatformComposer()
+  const huyaComposer = useHuyaComposer()
+  const douyinComposer = useDouyinComposer()
+  const [quickDanmakuOpen, setQuickDanmakuOpen] = useState(false)
+  const [quickDanmakuFocusToken, setQuickDanmakuFocusToken] = useState(0)
+  const openQuickDanmaku = useCallback(() => {
+    setQuickDanmakuOpen(true)
+    setQuickDanmakuFocusToken((count) => count + 1)
+  }, [])
   usePlaybackHeartbeat()
   const theater = useRef<HTMLDivElement | null>(null)
   const topbar = useRef<HTMLElement | null>(null)
@@ -306,7 +325,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     if (!node) return
     // Closing a top-layer popover under the pointer hides the child without firing pointerleave on its bar.
     const syncHover = (event: Event): void => {
-      if ((event as ToggleEvent).newState === 'closed' && !topbar.current?.matches(':hover') && !dock.current?.matches(':hover') && !drawerExpand.current?.matches(':hover')) {
+      if ((event as ToggleEvent).newState === 'closed' && !topbar.current?.matches(':hover') && !dock.current?.matches(':hover') && !drawerExpand.current?.matches(':hover') && !node.querySelector('.quick-say-tab:hover')) {
         setOnChrome(false)
       }
     }
@@ -377,6 +396,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   }
   // The drawer holds the room's chat; once any stream is loaded the right-edge expand tab also lets viewers attach a danmaku room manually.
   const hasRoom = snapshot.danmaku.connected || snapshot.danmaku.room !== null || platformRooms.hasBilibili || restrictedChatSources.length > 0
+  const quickDanmakuPlatform = quickDanmakuPlatformForRoom(snapshot.danmaku.room)
   const [manualChatDrawer, setManualChatDrawer] = useState(false)
   useEffect(() => {
     if (empty && !hasRoom) setManualChatDrawer(false)
@@ -384,6 +404,10 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const hasSidebar = hasRoom || !empty
   // Never reveal the chat drawer while 添加直播间 is covering the stage; show it only in the player view.
   const chatOpen = snapshot.settings.sidebarVisible && (hasRoom || manualChatDrawer) && !intakeBlocking
+  const showQuickDanmaku = !chatOpen && !intakeBlocking && quickDanmakuPlatform !== null
+  useEffect(() => {
+    if (!showQuickDanmaku || upperModalOpen) setQuickDanmakuOpen(false)
+  }, [showQuickDanmaku, upperModalOpen])
   // Keep ChatDrawer mounted during the slide-right close transition so the panel retracts smoothly without reflowing or blanking.
   const [drawerClosing, setDrawerClosing] = useState(false)
   const [drawerAnimating, setDrawerAnimating] = useState(false)
@@ -992,6 +1016,21 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
           break
         case 'toggleDanmaku': session.updateDanmakuSettings({ enabled: !session.settings.danmaku.enabled }); break
         case 'toggleSidebar': setChat(!session.settings.sidebarVisible); break
+        case 'quickDanmaku':
+          if (!event.repeat) {
+            suppressedRepeatCodesRef.current.add(event.code)
+            if (chatOpen) {
+              if (quickDanmakuPlatform === 'douyu') composer.requestFocus()
+              else if (quickDanmakuPlatform === 'bilibili') platformComposer?.requestFocus()
+              else if (quickDanmakuPlatform === 'huya') huyaComposer?.requestFocus()
+              else if (quickDanmakuPlatform === 'douyin') douyinComposer?.requestFocus()
+            } else if (quickDanmakuPlatform) {
+              openQuickDanmaku()
+            } else {
+              session.notice('info', '连接弹幕房间后可发送弹幕')
+            }
+          }
+          break
         case 'toggleFullscreen': fullscreen.toggle(); break
       }
     }
@@ -1009,7 +1048,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
     }
-  }, [fullscreen, nudge, overlayOpen, revealChrome, session, setChat])
+  }, [chatOpen, composer, douyinComposer, fullscreen, huyaComposer, nudge, openQuickDanmaku, overlayOpen, platformComposer, quickDanmakuPlatform, revealChrome, session, setChat])
 
   useEffect(() => {
     const ignoreFiles = (event: DragEvent): void => {
@@ -1043,10 +1082,13 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
         <DanmakuActionsProvider onOpenRecords={openRecords}>
         <main className="theater" ref={theater} data-chrome={chrome.visible ? 'on' : 'off'} {...chrome.handlers}
           onPointerMove={(event) => {
-            if (onChrome && !(event.target instanceof Element && event.target.closest('.topbar, .dock, .drawer-expand'))) setOnChrome(false)
+            if (onChrome && !(event.target instanceof Element && event.target.closest('.topbar, .dock, .drawer-expand, .quick-say-tab'))) setOnChrome(false)
             chrome.handlers.onPointerMove()
           }}
-          onKeyDown={(event) => { if (!isSilentAlignKey(event)) chrome.handlers.onKeyDown() }}>
+          onKeyDown={(event) => {
+            if (event.target instanceof Element && event.target.closest('.quick-say-panel')) return
+            if (!isSilentAlignKey(event)) chrome.handlers.onKeyDown()
+          }}>
           <header className="topbar" ref={topbar} aria-hidden={intakeBlocking || undefined} inert={intakeBlocking} {...chromeHover}>
             <div className="topbar-sources">
               {splitWindow && (
@@ -1142,7 +1184,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               style={{
                 '--drawer-expand-y': `${(drawerExpandY * 100).toFixed(2)}%`,
                 '--drawer-expand-min': `${Math.max(chromeInsets.top + 8, 64) + 28}px`,
-                '--drawer-expand-max-bottom': `${Math.max(chromeInsets.bottom + 8, 96) + 28}px`,
+                '--drawer-expand-max-bottom': `${Math.max(chromeInsets.bottom + 8, 96) + (showQuickDanmaku ? 92 : 28)}px`,
               } as React.CSSProperties}
               onPointerDown={(event) => {
                 if (event.button !== 0) return
@@ -1153,7 +1195,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 const btnRect = event.currentTarget.getBoundingClientRect()
                 const half = (btnRect.height || 56) / 2
                 const minCenterPx = Math.max(chromeInsets.top + 8, 64) + half
-                const maxCenterPx = Math.max(minCenterPx, containerRect.height - Math.max(chromeInsets.bottom + 8, 96) - half)
+                const maxCenterPx = Math.max(minCenterPx, containerRect.height - Math.max(chromeInsets.bottom + 8, 96) - (showQuickDanmaku ? 64 : 0) - half)
                 const startCenterPx = Math.min(maxCenterPx, Math.max(minCenterPx, btnRect.top + half - containerRect.top))
                 drawerExpandDragRef.current = {
                   pointerId: event.pointerId,
@@ -1237,7 +1279,13 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               const stageInsets = split ? ZERO_INSETS : chromeInsets
               return <>
                 <div className="theater-main" ref={mainHostRef} data-role={mainRole} />
-                <DanmakuStage onReply={() => setChat(true)} />
+                <DanmakuStage
+                  onReply={() => {
+                    if (chatOpen) return
+                    if (quickDanmakuPlatform) openQuickDanmaku()
+                    else setChat(true)
+                  }}
+                />
                 {showCameraOverlay && camera.config && (
                   <CameraOverlay
                     key={camera.room}
@@ -1288,6 +1336,17 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
           </ExtraStreams>
 
           <PlaybackStatsHud open={statsHudOpen} onOpenChange={setStatsHudOpen} />
+
+          {showQuickDanmaku && (
+            <QuickDanmakuBar
+              open={quickDanmakuOpen}
+              focusToken={quickDanmakuFocusToken}
+              stageRef={theater}
+              onOpenChange={setQuickDanmakuOpen}
+              onOpenSettings={openSettings}
+              onPointerHoverChange={setOnChrome}
+            />
+          )}
 
           <footer className="dock" ref={dock} {...chromeHover}>
             <Timeline />

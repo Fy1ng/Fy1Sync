@@ -37,10 +37,13 @@ import { MIN_SYNC_CONFIDENCE, SOURCE_ROLES } from '../core/types'
 import type { MediaSeekOutcome } from '../media/mediaEngine'
 import { SEEK_TOLERANCE_SECONDS } from '../media/timebase'
 import {
+  directionalPeakNudge,
   estimateRateNudgeSeconds,
+  exceedsRateNudgeSeekThreshold,
+  isLiveHeadroomBlocked,
   RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
   rateNudgeAction,
-  rateNudgeSeekThreshold,
+  resolveRoleRateLimits,
 } from './rateNudge'
 import type { FrameMatchFailureReason, FrameMeasurement, FrameMeasureRequest } from './frameHashSampler'
 import { hasTimelineJump, type TimelineStamp } from './timelineRevision'
@@ -143,6 +146,8 @@ export interface AutoSyncDeps {
   seekManualDetailed?: (role: SourceRole, target: number, meta?: { absorbedLiveLag?: number }) => Promise<MediaSeekOutcome>
   /** Apply a bounded playback-rate correction to the real media element. */
   setPlaybackRate?: (role: SourceRole, rate: number) => void
+  /** Whether a role is currently silent (muted or zero volume), allowing wider [0.75, 1.25] nudges. */
+  isRoleSilent?: (role: SourceRole) => boolean
   /** Optional arbitrated inter-stream rate differential (seconds/second) for a proposed nudge rate. */
   effectiveNudgeSpeed?: (role: SourceRole, rate: number) => number
   /** Read live playback health, independently of metadata/seek completion. */
@@ -529,7 +534,6 @@ export class AutoSyncController {
         this.deps.onAppliedRewind?.({ ...rewind })
       }
       const residual = estimate.residualSeconds
-      const threshold = rateNudgeSeekThreshold(this.options.seekThresholdSeconds)
       const deadband = this.options.rateDeadbandSeconds ?? DEFAULTS.rateDeadbandSeconds
       const aligned = Math.abs(residual) <= (mode === 'manual'
         ? this.options.maxDivergenceSeconds ?? DEFAULTS.maxDivergenceSeconds : deadband)
@@ -551,7 +555,11 @@ export class AutoSyncController {
           finishedAt: this.now(),
         })
       }
-      let needsSeek = !aligned && (mode === 'manual' || Math.abs(residual) >= threshold || !this.deps.setPlaybackRate)
+      let needsSeek = !aligned && (
+        mode === 'manual'
+        || exceedsRateNudgeSeekThreshold(residual, this.options.seekThresholdSeconds)
+        || !this.deps.setPlaybackRate
+      )
       const impreciseLiveRoles = new Set<SourceRole>()
       if (!aligned && !needsSeek) {
         const nudge = await this.applyRateNudge(residual, snapshots, applied, token, publishRewind)
@@ -1039,6 +1047,7 @@ export class AutoSyncController {
     let carried = initialApplied
     let divergence: number | null = null
     const impreciseLiveRoles = new Set<SourceRole>(initialImpreciseLiveRoles)
+    const verifiedLiveSeekRoles = new Set<SourceRole>()
     let alreadySettled = false
     const update = (rewind: AppliedRewind): void => { carried = rewind; publish(rewind) }
     const cancelled = (): AutoSyncFailure => ({ kind: 'cancelled', message: '已取消自动对齐' })
@@ -1054,16 +1063,17 @@ export class AutoSyncController {
     }
     const nudgeTuning = (
       currentSnapshots?: Partial<Record<SourceRole, MediaSnapshot>>,
-    ): { seekThresholdSeconds?: number; deadbandSeconds?: number; gain?: number; allowedRoles?: ReadonlySet<SourceRole> } | undefined => {
-      if (mode !== 'manual') return undefined
+      isPostSeekFallback = false,
+    ): { seekThresholdSeconds?: number; deadbandSeconds?: number; audibleGain?: number; allowedRoles?: ReadonlySet<SourceRole> } | undefined => {
+      if (mode !== 'manual' && !isPostSeekFallback) return undefined
       const configuredDeadband = this.options.rateDeadbandSeconds ?? DEFAULTS.rateDeadbandSeconds
       const allowedRoles = currentSnapshots
         ? new Set<SourceRole>(SOURCE_ROLES.filter(role => currentSnapshots[role]?.timebase.kind === 'live'))
         : undefined
       return {
         seekThresholdSeconds: RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
-        deadbandSeconds: Math.min(configuredDeadband, 0.06),
-        gain: 0.5,
+        deadbandSeconds: mode === 'manual' ? Math.min(configuredDeadband, 0.06) : configuredDeadband,
+        audibleGain: 0.5,
         ...(allowedRoles ? { allowedRoles } : {}),
       }
     }
@@ -1144,19 +1154,19 @@ export class AutoSyncController {
 
       this.setPhase('applying')
       let snapshots = this.collectSnapshots()
-      const silentThreshold = rateNudgeSeekThreshold(this.options.seekThresholdSeconds)
-      const plannedCorrection = mode === 'manual'
-        ? this.planOffset(measured.totalOffsetSeconds, carried, snapshots)
-        : null
-      const plannedTargetRoles = plannedCorrection?.seeks.map(entry => entry.role) ?? []
+      const plannedCorrection = this.planOffset(measured.totalOffsetSeconds, carried, snapshots)
+      const plannedTargetRoles = plannedCorrection.seeks.map(entry => entry.role)
       const targetsLiveRole = plannedTargetRoles.length > 0
         && plannedTargetRoles.every(role => snapshots[role]?.timebase.kind === 'live')
-      const targetHadLiveImprecision = plannedTargetRoles.some(role => impreciseLiveRoles.has(role))
-      const useRateNudge = Boolean(this.deps.setPlaybackRate) && (
-        mode === 'silent'
-          ? divergence < silentThreshold
-          : targetsLiveRole && (targetHadLiveImprecision || pass >= 1) && divergence < RATE_NUDGE_SEEK_BOUNDARY_SECONDS
+      const targetHadLiveImprecision = plannedTargetRoles.some(
+        role => impreciseLiveRoles.has(role) || verifiedLiveSeekRoles.has(role),
       )
+      const isSilentBelowThreshold = mode === 'silent'
+        && !exceedsRateNudgeSeekThreshold(divergence, this.options.seekThresholdSeconds)
+      const isPostSeekLiveFallback = targetsLiveRole
+        && targetHadLiveImprecision
+        && divergence < RATE_NUDGE_SEEK_BOUNDARY_SECONDS
+      const useRateNudge = Boolean(this.deps.setPlaybackRate) && (isSilentBelowThreshold || isPostSeekLiveFallback)
       let targetOffset = measured.totalOffsetSeconds
       if (useRateNudge) {
         const correction = await this.applyRateNudge(
@@ -1165,7 +1175,7 @@ export class AutoSyncController {
           carried,
           token,
           update,
-          nudgeTuning(snapshots),
+          nudgeTuning(snapshots, isPostSeekLiveFallback),
         )
         if (this.stale(token)) return { divergence, failure: cancelled() }
         if (correction.kind === 'failed') {
@@ -1199,7 +1209,6 @@ export class AutoSyncController {
         }
       }
       const plannedRoles = this.orderedSeekRoles(plan)
-      const fallbackThreshold = mode === 'manual' ? RATE_NUDGE_SEEK_BOUNDARY_SECONDS : silentThreshold
       const executedLiveRoles = new Set<SourceRole>()
       let verificationSeekInterrupted = false
       for (const role of plannedRoles) {
@@ -1269,6 +1278,7 @@ export class AutoSyncController {
         const isLiveSeek = before[seek.role]?.timebase.kind === 'live'
         if (isLiveSeek) {
           executedLiveRoles.add(seek.role)
+          verifiedLiveSeekRoles.add(seek.role)
           if (seekMissed) impreciseLiveRoles.add(seek.role)
         }
         const movedLive = isLiveSeek && this.deps.playbackState
@@ -1321,24 +1331,21 @@ export class AutoSyncController {
         const remaining = targetOffset - offsetFromRewind(carried)
         if (Math.abs(remaining) > tolerance) {
           for (const role of executedLiveRoles) impreciseLiveRoles.add(role)
-          const remainingPlan = mode === 'manual'
-            ? this.planOffset(targetOffset, carried, settledSnapshots)
-            : null
-          const remainingTargetsLive = mode === 'silent'
-            || ((remainingPlan?.seeks.length ?? 0) > 0
-              && remainingPlan!.seeks.every(entry => settledSnapshots[entry.role]?.timebase.kind === 'live'))
+          const remainingPlan = this.planOffset(targetOffset, carried, settledSnapshots)
+          const remainingTargetsLive = remainingPlan.seeks.length > 0
+            && remainingPlan.seeks.every(entry => settledSnapshots[entry.role]?.timebase.kind === 'live')
           const roleHealthy = !this.deps.playbackState || SOURCE_ROLES.every(r => {
             const st = this.deps.playbackState!(r)
             return !st.paused && !st.ended && !st.seeking
           })
-          if (remainingTargetsLive && roleHealthy && Math.abs(remaining) < fallbackThreshold) {
+          if (remainingTargetsLive && roleHealthy && Math.abs(remaining) < RATE_NUDGE_SEEK_BOUNDARY_SECONDS) {
             const correction = await this.applyRateNudge(
               remaining,
               settledSnapshots,
               carried,
               token,
               update,
-              nudgeTuning(settledSnapshots),
+              nudgeTuning(settledSnapshots, true),
             )
             if (this.stale(token)) return { divergence, failure: cancelled() }
             if (correction.kind === 'failed') {
@@ -1379,7 +1386,8 @@ export class AutoSyncController {
     const safeEnd = ceiling != null && Number.isFinite(ceiling)
       ? Math.min(snap.timebase.seekableEnd, ceiling)
       : snap.timebase.seekableEnd - 3
-    return Math.max(0, safeEnd - snap.currentTime)
+    const headroom = safeEnd - snap.currentTime
+    return Number.isFinite(headroom) ? Math.max(0, headroom) : 0
   }
 
   private async applyRateNudge(
@@ -1388,7 +1396,7 @@ export class AutoSyncController {
     applied: AppliedRewind,
     token: number,
     publish: (rewind: AppliedRewind) => void,
-    tuning?: { seekThresholdSeconds?: number; deadbandSeconds?: number; gain?: number; allowedRoles?: ReadonlySet<SourceRole> },
+    tuning?: { seekThresholdSeconds?: number; deadbandSeconds?: number; gain?: number; audibleGain?: number; allowedRoles?: ReadonlySet<SourceRole> },
   ): Promise<{ kind: 'aligned' | 'seek' | 'interrupted' | 'failed'; error: number; reason?: 'paused' | 'timeout' | 'not-ready' }> {
     const leadingRole: SourceRole = residual > 0 ? 'official' : 'commentary'
     const laggingRole: SourceRole = leadingRole === 'official' ? 'commentary' : 'official'
@@ -1459,6 +1467,13 @@ export class AutoSyncController {
     let firstPoll = true
     let peakObservedError = Math.abs(residual)
     let error = residual
+    const rateConfigFor = (candidate: SourceRole) => resolveRoleRateLimits({
+      silent: this.deps.isRoleSilent?.(candidate) ?? false,
+      isLive: this.deps.snapshot(candidate)?.timebase.kind === 'live',
+      headroomSeconds: this.forwardHeadroom(candidate),
+      audibleGain: tuning?.audibleGain,
+      gainOverride: tuning?.gain,
+    })
     const maxIterations = Math.ceil(maxAllowedTimeoutMs / pollMs) * 4
     let iterations = 0
     const capture = (): boolean => {
@@ -1511,12 +1526,16 @@ export class AutoSyncController {
         if (!firstPoll && (elapsedMs >= timeoutMs || iterations > maxIterations)) {
           return { kind: 'failed', error, reason: 'timeout' }
         }
+        let cfg = rateConfigFor(role)
         let action = rateNudgeAction(error, role, {
           seekThresholdSeconds: seekThreshold,
           deadbandSeconds: deadband,
-          gain: tuning?.gain,
+          gain: cfg.gain,
+          silent: cfg.silent,
+          minRate: cfg.minRate,
+          maxRate: cfg.maxRate,
         })
-        if (action.kind === 'rate' && action.rate > 1 && this.forwardHeadroom(action.role) < 0.25) {
+        if (action.kind === 'rate' && action.rate > 1 && isLiveHeadroomBlocked(this.forwardHeadroom(action.role))) {
           const nextRole: SourceRole = action.role === 'official' ? 'commentary' : 'official'
           if (!isRoleAllowed(nextRole)) {
             return { kind: 'seek', error }
@@ -1529,26 +1548,34 @@ export class AutoSyncController {
           segmentResidual = error
           segmentUnplannedBudget = 0
           role = nextRole
+          cfg = rateConfigFor(role)
           action = rateNudgeAction(error, role, {
             seekThresholdSeconds: seekThreshold,
             deadbandSeconds: deadband,
-            gain: tuning?.gain,
+            gain: cfg.gain,
+            silent: cfg.silent,
+            minRate: cfg.minRate,
+            maxRate: cfg.maxRate,
           })
         }
         if (action.kind !== 'rate') return { kind: action.kind, error }
         peakObservedError = Math.max(peakObservedError, Math.abs(error))
         if (this.deps.effectiveNudgeSpeed) {
-          const peakRate = action.rate < 1 ? 0.95 : 1.05
+          const { peakRate, maxRateOffset } = directionalPeakNudge(action.rate, cfg)
           const peakSpeed = this.deps.effectiveNudgeSpeed(action.role, peakRate)
           if (peakSpeed < 0.01) return { kind: 'seek', error }
           const estimatedSec = estimateRateNudgeSeconds(error, peakSpeed, {
             deadbandSeconds: deadband,
-            gain: tuning?.gain,
+            gain: cfg.gain,
+            silent: cfg.silent,
+            maxRateOffset,
           })
           if (!hasConfiguredTimeout && peakSpeed < 0.05) {
             const boundedEst = estimateRateNudgeSeconds(peakObservedError, peakSpeed, {
               deadbandSeconds: deadband,
-              gain: tuning?.gain,
+              gain: cfg.gain,
+              silent: cfg.silent,
+              maxRateOffset,
             })
             const scaledMs = Math.min(maxAllowedTimeoutMs, Math.max(baseTimeoutMs, Math.ceil((boundedEst + 8) * 1000)))
             timeoutMs = Math.max(timeoutMs, scaledMs)
