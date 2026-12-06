@@ -1285,7 +1285,7 @@ button {
   z-index: 20;
   width: clamp(180px, 22%, 320px);
   aspect-ratio: 16 / 9;
-  border-radius: var(--r);
+  border-radius: 0;
   box-shadow: 0 12px 36px rgb(0 0 0 / 60%);
   user-select: none;
   touch-action: none;

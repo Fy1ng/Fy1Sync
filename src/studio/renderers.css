@@ -32,6 +32,7 @@
   box-sizing: border-box;
   overflow: hidden;
   border: 0;
+  border-radius: 0;
   background: #000;
   box-shadow: 0 6px 22px rgb(0 0 0 / 55%);
   cursor: grab;
@@ -81,12 +82,13 @@
 .pip-exit-ghost {
   z-index: 20;
   border: 0;
-  border-radius: var(--r);
+  border-radius: 0;
   box-shadow: 0 12px 36px rgb(0 0 0 / 60%);
 }
 
 .camera-exit-ghost {
   border: 0;
+  border-radius: 0;
   box-shadow: 0 6px 22px rgb(0 0 0 / 55%);
 }
 
@@ -191,10 +193,10 @@
   pointer-events: none;
 }
 
-:is(.camera-handle, .pip-handle)[data-handle='nw']::after { top: 4px; left: 4px; border-top-width: 2px; border-left-width: 2px; border-top-left-radius: 3px; }
-:is(.camera-handle, .pip-handle)[data-handle='ne']::after { top: 4px; right: 4px; border-top-width: 2px; border-right-width: 2px; border-top-right-radius: 3px; }
-:is(.camera-handle, .pip-handle)[data-handle='sw']::after { bottom: 4px; left: 4px; border-bottom-width: 2px; border-left-width: 2px; border-bottom-left-radius: 3px; }
-:is(.camera-handle, .pip-handle)[data-handle='se']::after { bottom: 4px; right: 4px; border-bottom-width: 2px; border-right-width: 2px; border-bottom-right-radius: 3px; }
+:is(.camera-handle, .pip-handle)[data-handle='nw']::after { top: 4px; left: 4px; border-top-width: 2px; border-left-width: 2px; }
+:is(.camera-handle, .pip-handle)[data-handle='ne']::after { top: 4px; right: 4px; border-top-width: 2px; border-right-width: 2px; }
+:is(.camera-handle, .pip-handle)[data-handle='sw']::after { bottom: 4px; left: 4px; border-bottom-width: 2px; border-left-width: 2px; }
+:is(.camera-handle, .pip-handle)[data-handle='se']::after { bottom: 4px; right: 4px; border-bottom-width: 2px; border-right-width: 2px; }
 
 /* Show the 4 corner resize cues strictly on small-window hover, keyboard focus-visible, or active drag. */
 .camera-overlay:is(:hover, [data-pointer-inside='true'], :focus-visible, [data-dragging='true']) .camera-handle::after,

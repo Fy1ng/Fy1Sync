@@ -45,7 +45,7 @@ export interface CameraConfig {
   updatedAt: number
 }
 
-export const DEFAULT_CAMERA_WINDOW: CameraWindow = { x: 0.02, y: 0.06, width: 0.22, radius: 10, border: 2 }
+export const DEFAULT_CAMERA_WINDOW: CameraWindow = { x: 0.02, y: 0.06, width: 0.22, radius: 0, border: 2 }
 
 export type CameraStorage = Pick<Storage, 'getItem' | 'setItem'>
 

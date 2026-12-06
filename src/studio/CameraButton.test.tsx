@@ -47,13 +47,14 @@ beforeEach(() => context.updateSettings.mockReset())
 afterEach(cleanup)
 
 describe('camera upscale menu', () => {
-  it('shows physical geometry, reset position, and the actual fallback without changing the selected tier', () => {
+  it('keeps upscale controls concise without technical geometry or compare details', () => {
     open(base)
     expect(screen.getByRole('button', { name: '重置小窗位置' })).toBeVisible()
-    expect(screen.getByText('源裁剪: 226 x 128 px')).toBeVisible()
-    expect(screen.getByText('输出物理: 270 x 152 px')).toBeVisible()
-    expect(screen.getByText('实际倍率: 1.19x')).toBeVisible()
-    expect(screen.getByText('画质档当前走省电路径: FSR 1')).toBeVisible()
+    expect(screen.queryByText(/源裁剪:/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/输出物理:/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/实际倍率:/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/FSR 1|SPAN/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/同帧原图|按住 O/)).not.toBeInTheDocument()
     expect(screen.getByRole('radio', { name: '画质' })).toBeChecked()
     fireEvent.click(screen.getByRole('radio', { name: '省电' }))
     expect(context.updateSettings).toHaveBeenCalledWith({ cameraUpscale: 'performance' })
@@ -63,17 +64,12 @@ describe('camera upscale menu', () => {
     expect(context.updateDanmakuSettings).toHaveBeenCalledWith({ danmakuOverCamera: false })
   })
 
-  it('explains native-size output and keeps size information when GPU is unavailable', () => {
+  it('shows fallback reasons and retry action when GPU or model is unavailable', () => {
     open({ ...base, scale: 1, effectiveTier: 'off', passes: ['crop', 'temporal', 'bilinear'] })
-    expect(screen.getByText('实际倍率: 1.00x, 无需放大')).toBeVisible()
-    expect(screen.getByText('仅时域清理, 不做超分')).toBeVisible()
-    cleanup()
-    open({ ...base, scale: 1, effectiveTier: 'off', passes: ['crop', 'bilinear'] })
-    expect(screen.getByText('原生绘制, 不做超分')).toBeVisible()
-    expect(screen.queryByText('仅时域清理, 不做超分')).not.toBeInTheDocument()
+    expect(screen.queryByText(/无需放大|仅时域清理|原生绘制/)).not.toBeInTheDocument()
     cleanup()
     open({ ...base, supported: false, mode: '2d', tier: 'off', effectiveTier: 'off', reason: 'unsupported' })
-    expect(screen.getByText('源裁剪: 226 x 128 px')).toBeVisible()
+    expect(screen.queryByText(/源裁剪:/)).not.toBeInTheDocument()
     expect(screen.queryByRole('radiogroup', { name: '小窗画质增强' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '重试画质增强' })).not.toBeInTheDocument()
     expect(screen.getByText('设备不支持 WebGPU, 保持原画')).toBeVisible()

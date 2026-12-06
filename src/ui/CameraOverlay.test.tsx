@@ -119,115 +119,85 @@ beforeEach(() => {
 })
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
-describe('camera original comparison and S5 quick-switch coexistence', () => {
-  it('holds the GPU comparison on the body without changing either canvas visibility or position when quick-switch is absent', () => {
-    const { overlay, body, onWindow, onUpscaleState } = mount()
+describe('camera overlay square corners, drag, and S5 quick-switch without original comparison', () => {
+  it('renders zero rounded corners even with legacy persisted radius and never triggers compareOriginal on press or KeyO', () => {
+    const legacyConfig = { ...config, window: { ...config.window, radius: 14 } }
+    const stageRef = { current: document.createElement('div') }
+    Object.defineProperties(stageRef.current, { clientWidth: { value: 1440 }, clientHeight: { value: 810 } })
+    const onWindow = vi.fn()
+    const onUpscaleState = vi.fn()
+    render(<CameraOverlay config={legacyConfig} stageRef={stageRef} onWindow={onWindow} onUpscaleState={onUpscaleState} />)
+    const overlay = screen.getByRole('group', { name: /主播摄像头小窗/ })
+    const body = overlay.querySelector('.camera-body') as HTMLElement
+
+    expect(body.style.borderRadius).toBe('0px')
+    expect((overlay.querySelector('.camera-canvas') as HTMLElement).style.borderRadius).toBe('0px')
+    expect((overlay.querySelector('.camera-canvas-gpu') as HTMLElement).style.borderRadius).toBe('0px')
+
     fireEvent.pointerDown(body, { button: 0, pointerId: 1, clientX: 100, clientY: 100 })
-    expect(context.compare).toHaveBeenLastCalledWith(true)
     expect(overlay).toHaveFocus()
+    expect(context.compare).not.toHaveBeenCalled()
     expect(overlay.querySelector('.camera-canvas-gpu')).toBeVisible()
     expect(overlay.querySelector('.camera-canvas:not(.camera-canvas-gpu)')).not.toBeVisible()
     fireEvent.pointerUp(body, { pointerId: 1, clientX: 100, clientY: 100 })
-    expect(context.compare).toHaveBeenLastCalledWith(false)
     expect(onWindow).not.toHaveBeenCalled()
     expect(onUpscaleState).toHaveBeenLastCalledWith(context.state)
+
+    for (const shiftKey of [false, true]) {
+      const keyEvent = new KeyboardEvent('keydown', { key: shiftKey ? 'O' : 'o', code: 'KeyO', shiftKey, bubbles: true, cancelable: true })
+      fireEvent(overlay, keyEvent)
+      expect(keyEvent.defaultPrevented).toBe(false)
+      expect(context.compare).not.toHaveBeenCalled()
+    }
   })
 
-  it('preserves dragging, releases active pointer comparison once drag threshold is crossed, and ignores resize handle and Shift+O', () => {
+  it('distinguishes click quick-switch from >=4px drag and ignores resize handle clicks', () => {
     vi.useFakeTimers()
     const onQuickSwitch = vi.fn()
     const { overlay, body, onWindow } = mount({ onQuickSwitch })
-    // Hold >= 220ms to enter pointer comparison, then drag >= 4px -> comparison releases immediately while click stays suppressed.
+
+    // 1. Stationary click (even after >= 220ms) -> triggers quick-switch without any original comparison.
     fireEvent.pointerDown(body, { button: 0, pointerId: 1, clientX: 100, clientY: 100 })
-    act(() => { vi.advanceTimersByTime(220) })
-    expect(context.compare).toHaveBeenLastCalledWith(true)
-    fireEvent.pointerMove(body, { pointerId: 1, clientX: 172, clientY: 100 })
-    expect(context.compare).toHaveBeenLastCalledWith(false)
-    fireEvent.pointerUp(body, { pointerId: 1, clientX: 172, clientY: 100 })
-    const dragClick = new MouseEvent('click', { bubbles: true, cancelable: true })
-    Object.defineProperty(dragClick, 'pointerId', { value: 1 })
-    fireEvent(body, dragClick)
-    expect(onWindow).toHaveBeenCalledWith(expect.objectContaining({ x: config.window.x + 0.05 }))
-    expect(onQuickSwitch).not.toHaveBeenCalled()
-
-    context.compare.mockClear()
-    fireEvent.pointerDown(overlay.querySelector('.camera-resize')!, { button: 0, pointerId: 2, clientX: 100, clientY: 100 })
-    expect(context.compare).not.toHaveBeenCalledWith(true)
-    fireEvent.pointerUp(overlay.querySelector('.camera-resize')!, { pointerId: 2, clientX: 100, clientY: 100 })
-
-    // Shift+O must not activate comparison or consume the shortcut.
-    context.compare.mockClear()
-    const shiftO = new KeyboardEvent('keydown', { key: 'O', code: 'KeyO', shiftKey: true, bubbles: true, cancelable: true })
-    fireEvent(overlay, shiftO)
-    expect(shiftO.defaultPrevented).toBe(false)
-    expect(context.compare).not.toHaveBeenCalledWith(true)
-  })
-
-  it('keeps the comparison held until both pointer and O are released', () => {
-    const { overlay, body } = mount()
-    fireEvent.pointerDown(body, { button: 0, pointerId: 1 })
-    fireEvent.keyDown(overlay, { key: 'o', code: 'KeyO' })
-    fireEvent.keyUp(overlay, { key: 'o', code: 'KeyO' })
-    expect(context.compare).toHaveBeenLastCalledWith(true)
-    fireEvent.pointerUp(body, { pointerId: 1 })
-    expect(context.compare).toHaveBeenLastCalledWith(false)
-    fireEvent.keyDown(overlay, { key: 'o', code: 'KeyO' })
-    expect(context.compare).toHaveBeenLastCalledWith(true)
-    fireEvent.keyUp(overlay, { key: 'o', code: 'KeyO' })
-    expect(context.compare).toHaveBeenLastCalledWith(false)
-  })
-
-  it.each(['cancel', 'capture', 'blur', 'window'] as const)('restores presentation after %s', (reason) => {
-    const { overlay, body } = mount()
-    fireEvent.pointerDown(body, { button: 0, pointerId: 1 })
-    if (reason === 'cancel') fireEvent.pointerCancel(body, { pointerId: 1 })
-    if (reason === 'capture') fireEvent.lostPointerCapture(body, { pointerId: 1 })
-    if (reason === 'blur') fireEvent.blur(overlay)
-    if (reason === 'window') fireEvent.blur(window)
-    expect(context.compare).toHaveBeenLastCalledWith(false)
-  })
-
-  it('distinguishes <220ms quick-switch click, >=220ms long-press compare, >=4px drag, and timestamp fallback when onQuickSwitch is active', () => {
-    vi.useFakeTimers()
-    const onQuickSwitch = vi.fn()
-    const { body, onWindow } = mount({ onQuickSwitch })
-
-    // 1. Quick click (< 220ms, < 4px) -> triggers quick-switch with zero compare flash!
-    fireEvent.pointerDown(body, { button: 0, pointerId: 1, clientX: 100, clientY: 100 })
-    expect(context.compare).not.toHaveBeenCalledWith(true)
-    act(() => { vi.advanceTimersByTime(80) })
+    act(() => { vi.advanceTimersByTime(300) })
+    expect(context.compare).not.toHaveBeenCalled()
     fireEvent.pointerUp(body, { pointerId: 1, clientX: 101, clientY: 101 })
     const click1 = new MouseEvent('click', { bubbles: true, cancelable: true })
     Object.defineProperty(click1, 'pointerId', { value: 1 })
     fireEvent(body, click1)
     expect(onQuickSwitch).toHaveBeenCalledTimes(1)
-    expect(context.compare).not.toHaveBeenCalledWith(true)
 
     act(() => { vi.advanceTimersByTime(10) })
 
-    // 2. Stationary long press (>= 220ms) -> enters compare-original and suppresses trailing click!
+    // 2. Drag >= 4px moves window and suppresses trailing click.
     fireEvent.pointerDown(body, { button: 0, pointerId: 2, clientX: 100, clientY: 100 })
-    act(() => { vi.advanceTimersByTime(220) })
-    expect(context.compare).toHaveBeenLastCalledWith(true)
-    fireEvent.pointerUp(body, { pointerId: 2, clientX: 100, clientY: 100 })
-    expect(context.compare).toHaveBeenLastCalledWith(false)
-    const click2 = new MouseEvent('click', { bubbles: true, cancelable: true })
-    Object.defineProperty(click2, 'pointerId', { value: 2 })
-    fireEvent(body, click2)
+    fireEvent.pointerMove(body, { pointerId: 2, clientX: 172, clientY: 100 })
+    fireEvent.pointerUp(body, { pointerId: 2, clientX: 172, clientY: 100 })
+    const dragClick = new MouseEvent('click', { bubbles: true, cancelable: true })
+    Object.defineProperty(dragClick, 'pointerId', { value: 2 })
+    fireEvent(body, dragClick)
+    expect(onWindow).toHaveBeenCalledWith(expect.objectContaining({ x: config.window.x + 0.05 }))
     expect(onQuickSwitch).toHaveBeenCalledTimes(1)
 
-    act(() => { vi.advanceTimersByTime(10) })
-
-    // 3. Drag >= 4px before 220ms cancels hold timer without comparing or switching.
-    context.compare.mockClear()
-    fireEvent.pointerDown(body, { button: 0, pointerId: 3, clientX: 100, clientY: 100 })
-    fireEvent.pointerMove(body, { pointerId: 3, clientX: 150, clientY: 100 })
-    act(() => { vi.advanceTimersByTime(300) })
-    expect(context.compare).not.toHaveBeenCalledWith(true)
-    fireEvent.pointerUp(body, { pointerId: 3, clientX: 150, clientY: 100 })
-    fireEvent.click(body)
-    expect(onWindow).toHaveBeenCalledTimes(1)
+    // 3. Resize handle does not trigger quick-switch or compare.
+    fireEvent.pointerDown(overlay.querySelector('.camera-resize')!, { button: 0, pointerId: 3, clientX: 100, clientY: 100 })
+    fireEvent.pointerUp(overlay.querySelector('.camera-resize')!, { pointerId: 3, clientX: 100, clientY: 100 })
+    expect(context.compare).not.toHaveBeenCalled()
     expect(onQuickSwitch).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['cancel', 'capture', 'blur', 'window'] as const)('cancels an active drag cleanly after %s without triggering quick-switch', (reason) => {
+    const onQuickSwitch = vi.fn()
+    const { overlay, body, onWindow } = mount({ onQuickSwitch })
+    fireEvent.pointerDown(body, { button: 0, pointerId: 1, clientX: 100, clientY: 100 })
+    if (reason === 'cancel') fireEvent.pointerCancel(body, { pointerId: 1 })
+    if (reason === 'capture') fireEvent.lostPointerCapture(body, { pointerId: 1 })
+    if (reason === 'blur') fireEvent.blur(overlay)
+    if (reason === 'window') fireEvent.blur(window)
+    const cancelledClick = new MouseEvent('click', { bubbles: true, cancelable: true })
+    Object.defineProperty(cancelledClick, 'pointerId', { value: 1 })
+    fireEvent(body, cancelledClick)
+    expect(onQuickSwitch).not.toHaveBeenCalled()
+    expect(onWindow).not.toHaveBeenCalled()
   })
 
   it('handles multi-pointer interleaving with and without click.pointerId, including second finger releasing outside overlay', () => {
@@ -254,32 +224,6 @@ describe('camera original comparison and S5 quick-switch coexistence', () => {
     Object.defineProperty(click10, 'pointerId', { value: 10 })
     fireEvent(body, click10)
     expect(onQuickSwitch).toHaveBeenCalledTimes(1)
-  })
-
-  it('retains click suppression when mode leaves webgpu mid-hold and ignores KeyO outside webgpu mode', () => {
-    vi.useFakeTimers()
-    const onQuickSwitch = vi.fn()
-    const { rerender, overlay, body, stageRef } = mount({ onQuickSwitch })
-
-    fireEvent.pointerDown(body, { button: 0, pointerId: 20, clientX: 100, clientY: 100 })
-    act(() => { vi.advanceTimersByTime(220) })
-    expect(context.compare).toHaveBeenLastCalledWith(true)
-
-    // Mode drops to 2d mid-hold: comparison clears, yet releasing pointer 20 must STILL suppress quick-switch!
-    context.state = { ...context.state, mode: '2d', tier: 'off', effectiveTier: 'off' }
-    rerender(<CameraOverlay config={config} stageRef={stageRef} onWindow={vi.fn()} onQuickSwitch={onQuickSwitch} />)
-    fireEvent.pointerUp(body, { pointerId: 20, clientX: 100, clientY: 100 })
-    const click20 = new MouseEvent('click', { bubbles: true, cancelable: true })
-    Object.defineProperty(click20, 'pointerId', { value: 20 })
-    fireEvent(body, click20)
-    expect(onQuickSwitch).not.toHaveBeenCalled()
-
-    // KeyO in 2d mode must not consume the event or invoke compare(true).
-    context.compare.mockClear()
-    const keyEvent = new KeyboardEvent('keydown', { key: 'o', code: 'KeyO', bubbles: true, cancelable: true })
-    fireEvent(overlay, keyEvent)
-    expect(keyEvent.defaultPrevented).toBe(false)
-    expect(context.compare).not.toHaveBeenCalledWith(true)
   })
 
   it('keeps GPU canvas visible during delayed RAF 2D fallback paint until video becomes ready and paints 2D', () => {

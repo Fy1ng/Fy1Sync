@@ -39,7 +39,6 @@ import {
 import { useCameraUpscale, type CameraUpscaleState } from './useCameraUpscale'
 
 const CAMERA_WIDTH_BOUNDS = { min: 0.08, max: 0.6 } as const
-const HOLD_COMPARE_MS = 220
 
 function hasOpenModalOrPopover(): boolean {
   if (typeof document === 'undefined') return false
@@ -102,12 +101,10 @@ export function CameraOverlay({
     top: number
     width: number
     height: number
-    radius: number
     border: number
     belowDanmaku: boolean
     crop: CameraConfig['crop']
   } | null>(null)
-  const held = useRef<{ pointerId: number | null; key: boolean }>({ pointerId: null, key: false })
   const authorizedClick = useRef<{ pointerId: number; timer: ReturnType<typeof setTimeout> } | null>(null)
   const suppressedAcceptedTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const ignoredPointers = useRef<Set<number>>(new Set())
@@ -118,15 +115,9 @@ export function CameraOverlay({
     pointerId: number
     x: number
     y: number
-    downAt: number
     origin: CameraWindow
     /** True once a resize starts or a move crosses `DRAG_THRESHOLD_PX`. */
     started: boolean
-    /** True when the gesture started while eligible for pointer hold-to-compare. */
-    compareEligible: boolean
-    /** True once pointer hold-to-compare actually activated for this gesture. */
-    compareActivated: boolean
-    holdTimer: ReturnType<typeof setTimeout> | null
     /** Where the window would land now; committed on release. */
     next: CameraWindow | null
     frame: number | null
@@ -199,11 +190,11 @@ export function CameraOverlay({
       ghost.style.top = `${snap.top}px`
       ghost.style.width = `${snap.width}px`
       ghost.style.height = `${snap.height}px`
-      ghost.style.borderRadius = `${snap.radius}px`
+      ghost.style.borderRadius = '0px'
       ghost.style.zIndex = snap.belowDanmaku ? '4' : '8'
       if (frame) {
         frame.className = 'camera-canvas'
-        frame.style.borderRadius = `${snap.radius}px`
+        frame.style.borderRadius = '0px'
         ghost.appendChild(frame)
       }
       stageNode.appendChild(ghost)
@@ -230,7 +221,6 @@ export function CameraOverlay({
   useEffect(() => () => {
     cancelWindowAnimations()
     if (drag.current?.frame != null) cancelAnimationFrame(drag.current.frame)
-    if (drag.current?.holdTimer != null) clearTimeout(drag.current.holdTimer)
     clearAuthorizedClick()
     if (suppressedAcceptedTimer.current !== null) clearTimeout(suppressedAcceptedTimer.current)
     if (multiPointerOverlapTimer.current !== null) clearTimeout(multiPointerOverlapTimer.current)
@@ -279,8 +269,8 @@ export function CameraOverlay({
   const widthPx = win.width * stage.width
   const heightPx = widthPx / screenAspect
   const upscale = useCameraUpscale(config, widthPx, heightPx)
-  const { mode, tier, reason, effectiveTier, compareOriginal, scale } = upscale.state
-  const { setCompareOriginal, displayCanvas, needsFallbackPaint, notifyFallbackPainted } = upscale
+  const { mode, tier, reason, effectiveTier, scale } = upscale.state
+  const { displayCanvas, needsFallbackPaint, notifyFallbackPainted } = upscale
   const setDisplayCanvas = useCallback((node: HTMLCanvasElement | null) => {
     canvas.current = node
     if (displayCanvas) displayCanvas.current = node
@@ -289,18 +279,6 @@ export function CameraOverlay({
   useEffect(() => {
     onUpscaleState?.(upscale.state)
   }, [onUpscaleState, upscale.state])
-
-  useEffect(() => {
-    if (!config.enabled || mode !== 'webgpu') {
-      held.current = { pointerId: null, key: false }
-      setCompareOriginal(false)
-      if (drag.current?.holdTimer != null) {
-        clearTimeout(drag.current.holdTimer)
-        drag.current.holdTimer = null
-      }
-      // Keep `drag.current.compareActivated` intact if it already fired so releasing still suppresses click.
-    }
-  }, [config.enabled, mode, upscale.canvasKey, setCompareOriginal])
 
   const draw2dFallback = useCallback((): boolean => {
     const target = canvas.current
@@ -353,14 +331,6 @@ export function CameraOverlay({
     const dyPx = clientY - state.y
     if (!state.started) {
       if (Math.hypot(dxPx, dyPx) < DRAG_THRESHOLD_PX) return
-      if (state.holdTimer !== null) {
-        clearTimeout(state.holdTimer)
-        state.holdTimer = null
-      }
-      if (held.current.pointerId === state.pointerId) {
-        held.current.pointerId = null
-        setCompareOriginal(held.current.key)
-      }
       state.started = true
       armSuppressedAccepted()
       try { bodyRef.current?.setPointerCapture?.(state.pointerId) } catch { /* Window listeners stay active. */ }
@@ -378,7 +348,7 @@ export function CameraOverlay({
       state.frame = null
       if (drag.current === state && state.next) setDraft(state.next)
     })
-  }, [armSuppressedAccepted, markDragging, safeInsets, screenAspect, setCompareOriginal, stage])
+  }, [armSuppressedAccepted, markDragging, safeInsets, screenAspect, stage])
 
   const end = useCallback((pointerId: number, cancelled = false, releasePoint?: { x: number; y: number }): void => {
     if (ignoredPointers.current.has(pointerId)) {
@@ -388,19 +358,9 @@ export function CameraOverlay({
     }
     const state = drag.current
     if (!state || state.pointerId !== pointerId) return
-    if (state.holdTimer !== null) {
-      clearTimeout(state.holdTimer)
-      state.holdTimer = null
-    }
     if (!cancelled && !state.started && releasePoint && Math.hypot(releasePoint.x - state.x, releasePoint.y - state.y) >= DRAG_THRESHOLD_PX) {
       stepGesture(releasePoint.x, releasePoint.y)
     }
-    const longHold = !cancelled
-      && !state.started
-      && !state.compareActivated
-      && Boolean(onQuickSwitch)
-      && state.compareEligible
-      && performance.now() - state.downAt >= HOLD_COMPARE_MS
 
     drag.current = null
     if (state.frame !== null) cancelAnimationFrame(state.frame)
@@ -408,11 +368,7 @@ export function CameraOverlay({
     applyTranslate(0, 0)
     clearStageDragging()
     setDraft(null)
-    if (held.current.pointerId === pointerId) {
-      held.current.pointerId = null
-      setCompareOriginal(held.current.key)
-    }
-    if (state.started || cancelled || state.compareActivated || longHold) {
+    if (state.started || cancelled) {
       armSuppressedAccepted()
     } else if (state.mode === 'move') {
       clearAuthorizedClick()
@@ -422,22 +378,18 @@ export function CameraOverlay({
       }
     }
     if (state.started && state.next) onWindow(state.next)
-  }, [armMultiPointerOverlap, armSuppressedAccepted, clearAuthorizedClick, clearStageDragging, onQuickSwitch, onWindow, setCompareOriginal, stepGesture])
+  }, [armMultiPointerOverlap, armSuppressedAccepted, clearAuthorizedClick, clearStageDragging, onWindow, stepGesture])
 
-  const releaseComparison = useCallback(() => {
-    held.current.key = false
+  const cancelActiveDrag = useCallback(() => {
     if (drag.current) {
       end(drag.current.pointerId, true)
-      return
     }
-    held.current.pointerId = null
-    setCompareOriginal(false)
-  }, [end, setCompareOriginal])
+  }, [end])
 
   useEffect(() => {
-    window.addEventListener('blur', releaseComparison)
-    return () => window.removeEventListener('blur', releaseComparison)
-  }, [releaseComparison])
+    window.addEventListener('blur', cancelActiveDrag)
+    return () => window.removeEventListener('blur', cancelActiveDrag)
+  }, [cancelActiveDrag])
 
   const visible = config.enabled && stage.width > 0
   const leftPx = win.x * stage.width
@@ -495,7 +447,6 @@ export function CameraOverlay({
         top: topPx,
         width: widthPx,
         height: heightPx,
-        radius: win.radius,
         border: win.border,
         belowDanmaku,
         crop: config.crop,
@@ -513,7 +464,6 @@ export function CameraOverlay({
     topPx,
     widthPx,
     heightPx,
-    win.radius,
     win.border,
     belowDanmaku,
     config.crop,
@@ -554,46 +504,23 @@ export function CameraOverlay({
         pointerId: event.pointerId,
         x: event.clientX,
         y: event.clientY,
-        downAt: performance.now(),
         origin: win,
         started: true,
-        compareEligible: false,
-        compareActivated: false,
-        holdTimer: null,
         next: null,
         frame: null,
       }
       return
     }
     box.current?.focus({ preventScroll: true })
-    const compareEligible = !onQuickSwitch || mode === 'webgpu'
-    const state = {
-      mode: 'move' as const,
+    drag.current = {
+      mode: 'move',
       pointerId: event.pointerId,
       x: event.clientX,
       y: event.clientY,
-      downAt: performance.now(),
       origin: win,
       started: false,
-      compareEligible,
-      compareActivated: false,
-      holdTimer: null as ReturnType<typeof setTimeout> | null,
-      next: null as CameraWindow | null,
-      frame: null as number | null,
-    }
-    drag.current = state
-    if (!onQuickSwitch) {
-      state.compareActivated = true
-      held.current.pointerId = event.pointerId
-      setCompareOriginal(true)
-    } else if (mode === 'webgpu') {
-      state.holdTimer = setTimeout(() => {
-        if (drag.current !== state || state.started) return
-        state.holdTimer = null
-        state.compareActivated = true
-        held.current.pointerId = state.pointerId
-        setCompareOriginal(true)
-      }, HOLD_COMPARE_MS)
+      next: null,
+      frame: null,
     }
   }
 
@@ -651,12 +578,8 @@ export function CameraOverlay({
           pointerId: event.pointerId,
           x: pending.x,
           y: pending.y,
-          downAt: performance.now(),
           origin: pending.origin,
           started: true,
-          compareEligible: false,
-          compareActivated: false,
-          holdTimer: null,
           next: null,
           frame: null,
         }
@@ -712,14 +635,6 @@ export function CameraOverlay({
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
-    if (event.code === 'KeyO' && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
-      if (mode !== 'webgpu' || hasOpenModalOrPopover()) return
-      event.preventDefault()
-      event.stopPropagation()
-      held.current.key = true
-      setCompareOriginal(true)
-      return
-    }
     if (
       onQuickSwitch
       && !event.repeat
@@ -762,25 +677,12 @@ export function CameraOverlay({
     onWindow(clampWindow({ ...win, x: win.x + d[0], y: win.y + d[1] }, stage, screenAspect, safeInsets))
   }
 
-  const onKeyUp = (event: React.KeyboardEvent<HTMLDivElement>): void => {
-    if (event.code !== 'KeyO' || !held.current.key) return
-    event.preventDefault()
-    event.stopPropagation()
-    held.current.key = false
-    setCompareOriginal(held.current.pointerId !== null)
-  }
-
   if (!config.enabled || stage.width <= 0) return null
-  const innerRadius = win.radius
-  const bodyTitle = compareOriginal
-    ? '正在显示同帧原图，松开恢复'
-    : quickSwitchHint
-      ? (quickSwitchAlert ? quickSwitchHint : `${quickSwitchHint}，拖动可移动`)
-      : onQuickSwitch
-        ? (mode === 'webgpu' ? '点击切到解说主画面，长按或按 O 看原图，拖动可移动' : '点击切到解说主画面，拖动可移动')
-        : mode === 'webgpu'
-          ? '按住小窗或聚焦后按住 O 看同帧原图'
-          : undefined
+  const bodyTitle = quickSwitchHint
+    ? (quickSwitchAlert ? quickSwitchHint : `${quickSwitchHint}，拖动可移动`)
+    : onQuickSwitch
+      ? '点击切到解说主画面，拖动可移动'
+      : undefined
   return (
     <div
       ref={box}
@@ -793,11 +695,10 @@ export function CameraOverlay({
       data-upscale-reason={reason}
       data-upscale-effective-tier={effectiveTier}
       data-upscale-scale={scale}
-      data-upscale-compare={compareOriginal ? 'original' : 'processed'}
       role="group"
       aria-label={onQuickSwitch
-        ? '主播摄像头小窗，点击切到解说主画面，长按或按 O 看原图，拖动移动，四边或四角缩放，方向键微调'
-        : '主播摄像头小窗，按住看原图，拖动移动，四边或四角缩放，方向键微调'}
+        ? '主播摄像头小窗，点击切到解说主画面，拖动移动，四边或四角缩放，方向键微调'
+        : '主播摄像头小窗，拖动移动，四边或四角缩放，方向键微调'}
       tabIndex={0}
       style={{
         left: `${win.x * stage.width}px`,
@@ -806,15 +707,14 @@ export function CameraOverlay({
         height: `${heightPx}px`,
       }}
       onKeyDown={onKeyDown}
-      onKeyUp={onKeyUp}
-      onBlur={releaseComparison}
+      onBlur={cancelActiveDrag}
     >
       <div
         ref={bodyRef}
         className="camera-body"
         title={bodyTitle}
         style={{
-          borderRadius: `${win.radius}px`,
+          borderRadius: '0px',
         }}
         onPointerDown={begin('move')}
         onPointerMove={move}
@@ -850,9 +750,9 @@ export function CameraOverlay({
           onQuickSwitch()
         }}
       >
-        <canvas ref={setDisplayCanvas} className="camera-canvas" style={{ visibility: mode === 'webgpu' ? 'hidden' : undefined, borderRadius: `${innerRadius}px` }} />
+        <canvas ref={setDisplayCanvas} className="camera-canvas" style={{ visibility: mode === 'webgpu' ? 'hidden' : undefined, borderRadius: '0px' }} />
         {upscale.active && <canvas key={upscale.canvasKey} ref={upscale.canvas} className="camera-canvas camera-canvas-gpu"
-          style={{ visibility: mode === 'webgpu' ? undefined : 'hidden', borderRadius: `${innerRadius}px` }} />}
+          style={{ visibility: mode === 'webgpu' ? undefined : 'hidden', borderRadius: '0px' }} />}
         {quickSwitchHint && (
           <span className="camera-switch-badge" data-alert={quickSwitchAlert ? 'true' : undefined}>
             {quickSwitchHint}
