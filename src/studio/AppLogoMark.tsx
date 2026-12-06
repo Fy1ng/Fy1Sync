@@ -1,7 +1,7 @@
 /**
- * Inline vector version of the master Fy1Sync application logo (matching
- * `scripts/make-icon-source.mjs` / `packaging/icon.png`) for crisp rendering
- * inside custom desktop title bars at any display scale factor.
+ * Inline vector version of the master Fy1Sync application logo (matching the
+ * geometry in `scripts/make-icon-source.mjs`) for crisp rendering inside custom
+ * desktop title bars at any display scale factor.
  */
 
 import { useId } from 'react'

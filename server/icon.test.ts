@@ -115,9 +115,12 @@ describe('release artwork', () => {
 
   it('does not couple OS artwork to the in-app title-bar mark', async () => {
     const titlebar = await readFile('src/studio/TitleBar.tsx', 'utf8')
-    const css = await readFile('src/studio/titlebar.css', 'utf8')
+    const logoMark = await readFile('src/studio/AppLogoMark.tsx', 'utf8')
     expect(titlebar).toContain('titlebar-mark')
+    expect(titlebar).toContain('AppLogoMark')
     expect(titlebar).not.toMatch(/icon(?:-source)?\.(?:png|ico)/)
-    expect(css).toContain('linear-gradient')
+    expect(logoMark).toContain('<svg')
+    expect(logoMark).toContain('linearGradient')
+    expect(logoMark).not.toMatch(/icon(?:-source)?\.(?:png|ico)/)
   })
 })

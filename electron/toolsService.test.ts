@@ -13,7 +13,7 @@ import { toolVersion } from './toolVersions'
 
 const defaultToolVersion = async (file: string, ytdlp?: boolean) => {
   const base = path.basename(file).toLowerCase()
-  if (ytdlp || base.includes('yt-dlp')) return '2026.11.23'
+  if (ytdlp || base.includes('yt-dlp')) return toolsLock.ytdlpVersion
   if (base.includes('ffprobe')) return 'n9.1-ffprobe'
   return 'n9.1-fy1sync.1'
 }
@@ -68,7 +68,7 @@ describe('DesktopTools service', () => {
     expect(status.tools).toEqual([
       { name: 'ffmpeg', source: 'bundled', version: 'n9.1-fy1sync.1', available: true },
       { name: 'ffprobe', source: 'bundled', version: 'n9.1-ffprobe', available: true },
-      { name: 'yt-dlp', source: 'bundled', version: '2026.11.23', available: true },
+      { name: 'yt-dlp', source: 'bundled', version: toolsLock.ytdlpVersion, available: true },
     ])
     expect(status.provider).toEqual({ available: true, source: 'bundled', version: toolsLock.providerVersion })
     expect(status.bundledAvailable).toBe(true)

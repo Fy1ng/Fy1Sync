@@ -2,7 +2,7 @@
   "schema": 1,
   "target": "win32-x64",
   "ffmpegVersion": "n9.1-fy1sync.1",
-  "ytdlpVersion": "2026.11.23",
+  "ytdlpVersion": "2026.12.06",
   "providerVersion": "2.0.2",
   "assets": [
     {
@@ -25,15 +25,15 @@
     },
     {
       "name": "yt-dlp.exe",
-      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.exe",
-      "sha256": "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c",
-      "size": 23627865
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp.exe",
+      "sha256": "ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5",
+      "size": 23634477
     },
     {
       "name": "yt-dlp-source.tar.gz",
-      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp.tar.gz",
-      "sha256": "8f757547e94c723415fd82bb5da857d8e1b24be2e34218890dfaac134907723e",
-      "size": 6020329
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp.tar.gz",
+      "sha256": "cab73de8438ec1e56bd7bc50d7924e56cce46a75927cd58c5ea9ca8ad0676e4f",
+      "size": 6032978
     },
     {
       "name": "provider-source.tar.gz",

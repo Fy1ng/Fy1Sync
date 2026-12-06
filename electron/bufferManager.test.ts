@@ -40,11 +40,13 @@ class FakeClock implements BufferClock {
   }
 }
 async function drain() { for (let n = 0; n < 30; n++) await new Promise<void>(resolve => setImmediate(resolve)) }
-async function until(predicate: () => boolean) {
-  for (let n = 0; n < 200; n++) {
+async function until(predicate: () => boolean, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() <= deadline) {
     if (predicate()) return
-    await new Promise(resolve => setTimeout(resolve, 2))
+    await new Promise(resolve => setTimeout(resolve, 5))
   }
+  if (predicate()) return
   throw new Error('condition did not settle')
 }
 const fixtures: { root: string; manager: BufferManager }[] = []
