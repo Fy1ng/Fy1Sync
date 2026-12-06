@@ -19,7 +19,13 @@ import {
   type OffsetEstimate,
   type OffsetRejection,
 } from '../core/offsetEstimator'
-import { offsetFromRewind, planOffsetChange, type OffsetPlan } from '../core/syncPlan'
+import {
+  clampOffset,
+  differentialUnplannedLiveLag,
+  offsetFromRewind,
+  planOffsetChange,
+  type OffsetPlan,
+} from '../core/syncPlan'
 import type {
   AppliedRewind,
   ClockJumpEvent,
@@ -110,6 +116,16 @@ export interface AutoSyncDeps {
   /** Safe forward ceiling for live streams when planning unwind seeks or 1.05x rate catch-up. */
   liveCeiling?: (role: SourceRole) => number | null
   /**
+   * When true, alignment prefers advancing a lagging live stream that sits behind its safe
+   * live edge (beyond carried rewind, lag floors, and shared peer lag) instead of ratcheting
+   * the leading peer further behind live.
+   */
+  absorbUnplannedLiveLag?: boolean
+  /** Optional per-role guard disallowing forward live-lag absorption (e.g. commercial break or peer-sync reference). */
+  canAbsorbLiveLag?: (role: SourceRole) => boolean
+  /** Optional intentional extra live lag floor (seconds) per role (e.g. user pause or linked rewind). */
+  liveLagFloor?: (role: SourceRole) => number
+  /**
    * Whether any role has a recognition profile.
    *
    * Without one the sampler yields nothing, which is indistinguishable from a black
@@ -118,13 +134,13 @@ export interface AutoSyncDeps {
    */
   hasProfile?: () => boolean
   /** Perform one seek. Resolves true when the element confirmed the new position. */
-  seek: (role: SourceRole, target: number) => Promise<boolean>
+  seek: (role: SourceRole, target: number, meta?: { absorbedLiveLag?: number }) => Promise<boolean>
   /** Manual seeks may hold the pair so decoder wait cannot consume the correction. */
-  seekManual?: (role: SourceRole, target: number) => Promise<boolean>
+  seekManual?: (role: SourceRole, target: number, meta?: { absorbedLiveLag?: number }) => Promise<boolean>
   /** Optional detailed seek returning settlement & cleanliness metadata for accounting. */
-  seekDetailed?: (role: SourceRole, target: number) => Promise<MediaSeekOutcome>
+  seekDetailed?: (role: SourceRole, target: number, meta?: { absorbedLiveLag?: number }) => Promise<MediaSeekOutcome>
   /** Optional detailed manual seek holding the pair during decoder settle. */
-  seekManualDetailed?: (role: SourceRole, target: number) => Promise<MediaSeekOutcome>
+  seekManualDetailed?: (role: SourceRole, target: number, meta?: { absorbedLiveLag?: number }) => Promise<MediaSeekOutcome>
   /** Apply a bounded playback-rate correction to the real media element. */
   setPlaybackRate?: (role: SourceRole, rate: number) => void
   /** Optional arbitrated inter-stream rate differential (seconds/second) for a proposed nudge rate. */
@@ -180,6 +196,11 @@ const DEFAULTS = {
   rateDeadbandSeconds: 0.1,
   rateTimeoutSeconds: 45,
 } as const
+
+/** Minimum differential unplanned live lag (seconds) before seek planning advances the lagging peer. */
+const AUTO_ABSORB_LIVE_LAG_MIN_SECONDS = 1.0
+/** Minimum differential unplanned live lag (seconds) before 1.05x rate nudging absorbs it. */
+const RATE_NUDGE_UNPLANNED_MIN_SECONDS = 0.5
 
 export class AutoSyncController {
   private phaseValue: AutoSyncPhase = 'idle'
@@ -465,12 +486,8 @@ export class AutoSyncController {
       estimateValue = estimate
 
       let snapshots = this.collectSnapshots()
-      let plan = planOffsetChange({
-        nextOffset: estimate.totalOffsetSeconds,
-        applied,
-        snapshots,
-        liveCeilings: this.liveCeilings(),
-      })
+      let stageATargetOffset = estimate.totalOffsetSeconds
+      let plan = this.planOffset(stageATargetOffset, applied, snapshots)
       planValue = plan
 
       if (dryRun) {
@@ -494,7 +511,7 @@ export class AutoSyncController {
       appliedValue = { ...applied }
       const actualPlan = (
         base: OffsetPlan | undefined,
-        overrides?: Partial<Pick<OffsetPlan, 'seeks' | 'limited' | 'limitReason'>>,
+        overrides?: Partial<Pick<OffsetPlan, 'requestedOffset' | 'seeks' | 'limited' | 'limitReason'>>,
       ): OffsetPlan | undefined => {
         if (!base || !appliedValue) return base
         const next: OffsetPlan = {
@@ -557,10 +574,11 @@ export class AutoSyncController {
         // stale numbers and fall straight into verification for a fresh visual measurement.
         needsSeek = nudge.kind === 'seek'
         if (needsSeek) {
-          // Drift can grow while nudging. Re-plan from the observed media positions
-          // and actual rewind, so handing over to seek never re-applies old work.
+          // Drift can grow while nudging (or unplanned live lag may have been partially absorbed).
+          // Re-plan from current media positions, actual rewind, and remaining visual error.
           snapshots = this.collectSnapshots()
-          plan = planOffsetChange({ nextOffset: estimate.totalOffsetSeconds, applied: appliedValue, snapshots, liveCeilings: this.liveCeilings() })
+          stageATargetOffset = round(offsetFromRewind(appliedValue) + nudge.error)
+          plan = this.planOffset(stageATargetOffset, appliedValue, snapshots)
           planValue = plan
         } else {
           plan = ratePlan
@@ -571,21 +589,16 @@ export class AutoSyncController {
       if (needsSeek && plan.seeks.length > 0) {
         // Recompute executed seeks and limit status from each real pre-seek snapshot so a live window
         // that grew during an earlier seek does not leave a stale buffer-limit on the plan.
-        const plannedRoles = plan.seeks.map((entry) => entry.role)
+        const plannedRoles = this.orderedSeekRoles(plan)
         const executedSeeks: OffsetPlan['seeks'] = []
         let limited = plan.missingRoles.length > 0
         let limitReason: OffsetPlan['limitReason'] = plan.missingRoles.length > 0 ? 'not-ready' : undefined
         for (const role of plannedRoles) {
           const beforeSeek = this.collectSnapshots()
           const beforeSeekStates = this.capturePlaybackStates()
-          // The previous role may have spent seconds buffering its seek. Derive
-          // each next target from current media time, not that stale playhead.
-          const currentPlan = planOffsetChange({
-            nextOffset: estimate.totalOffsetSeconds,
-            applied: appliedValue,
-            snapshots: beforeSeek,
-            liveCeilings: this.liveCeilings(),
-          })
+          // The previous role may have spent seconds buffering its seek or absorbed live lag.
+          // Derive each next target from current media time and updated targetOffset.
+          const currentPlan = this.planOffset(stageATargetOffset, appliedValue, beforeSeek)
           const currentSeek = currentPlan.seeks.find((entry) => entry.role === role)
           if (!currentSeek) {
             if (currentPlan.missingRoles.includes(role)) {
@@ -600,11 +613,12 @@ export class AutoSyncController {
             if (limitReason !== 'not-ready') limitReason = 'buffer-limit'
           }
           const seekTarget = currentSeek.exactTo ?? currentSeek.to
-          const outcome = await this.seekWithOutcome(role, seekTarget, mode)
+          const seekMeta = currentSeek.absorbedLiveLag ? { absorbedLiveLag: currentSeek.absorbedLiveLag } : undefined
+          const outcome = await this.seekWithOutcome(role, seekTarget, mode, seekMeta)
           if (this.stale(token)) {
             return this.fail(startedAt, dryRun, { kind: 'cancelled', message: '已取消自动对齐' }, {
               samples, jumps, estimate,
-              plan: actualPlan(plan, { seeks: executedSeeks, limited, limitReason }),
+              plan: actualPlan(plan, { requestedOffset: round(stageATargetOffset), seeks: executedSeeks, limited, limitReason }),
               applied: true, appliedRewind: appliedValue,
             })
           }
@@ -621,7 +635,7 @@ export class AutoSyncController {
               },
               {
                 samples, jumps, estimate,
-                plan: actualPlan(plan, { seeks: executedSeeks, limited, limitReason }),
+                plan: actualPlan(plan, { requestedOffset: round(stageATargetOffset), seeks: executedSeeks, limited, limitReason }),
                 applied: true, appliedRewind: appliedValue,
               },
             )
@@ -646,12 +660,16 @@ export class AutoSyncController {
           if (from !== undefined && to !== undefined) {
             const peerAdvance = peerBefore !== undefined && peerAfter !== undefined ? peerAfter - peerBefore : 0
             landingMiss = Math.abs((to - peerAdvance) - seekTarget)
-            const rewind = appliedValue[role] + from - to + peerAdvance
-            publishRewind({
-              ...appliedValue,
-              [role]: round(Math.max(0, rewind)),
-              [peer]: round(appliedValue[peer] + Math.max(0, -rewind)),
-            })
+            const settled = this.settleSeekAccounting(
+              role,
+              appliedValue,
+              stageATargetOffset,
+              currentSeek.absorbedLiveLag ?? 0,
+              beforeSeek,
+              afterSeek,
+            )
+            publishRewind(settled.applied)
+            stageATargetOffset = settled.targetOffset
           }
           const isLiveRole = beforeSeek[role]?.timebase.kind === 'live'
           if (isLiveRole && (!outcome.ok || landingMiss > SEEK_TOLERANCE_SECONDS)) {
@@ -679,13 +697,13 @@ export class AutoSyncController {
               },
               {
                 samples, jumps, estimate,
-                plan: actualPlan(plan, { seeks: executedSeeks, limited, limitReason }),
+                plan: actualPlan(plan, { requestedOffset: round(stageATargetOffset), seeks: executedSeeks, limited, limitReason }),
                 applied: true, appliedRewind: appliedValue,
               },
             )
           }
         }
-        plan = actualPlan(plan, { seeks: executedSeeks, limited, limitReason }) ?? plan
+        plan = actualPlan(plan, { requestedOffset: round(stageATargetOffset), seeks: executedSeeks, limited, limitReason }) ?? plan
         planValue = plan
       }
       // A confirmed clamped seek only proves that the reachable part was applied.
@@ -693,7 +711,7 @@ export class AutoSyncController {
       if (needsSeek && !stageASeekInterrupted && plan.limited) {
         const clamped = plan.seeks.find((entry) => entry.clamped)
         const who = clamped ? (clamped.role === 'official' ? '画面' : '解说') : ''
-        const missing = Math.abs(estimate.totalOffsetSeconds - offsetFromRewind(appliedValue))
+        const missing = Math.abs(stageATargetOffset - offsetFromRewind(appliedValue))
         const bufferMessage = missing >= 0.1
           ? `${who}缓冲不足，还差 ${missing.toFixed(1)} 秒未调完，继续播放等一会儿再试（请勿刷新）`
           : `${who}缓冲不足，未完全调整，继续播放等一会儿再试（请勿刷新）`
@@ -702,12 +720,16 @@ export class AutoSyncController {
               kind: 'buffer-limit',
               message: bufferMessage,
               ...(clamped ? { clampedRole: clamped.role } : {}),
-              targetOffsetSeconds: estimate.totalOffsetSeconds,
+              targetOffsetSeconds: stageATargetOffset,
             }
           : {
               kind: 'not-ready',
               message: '片源未就绪，未完全调整',
-            }, { samples, jumps, estimate, plan: actualPlan(plan), applied: true, appliedRewind: appliedValue })
+            }, {
+              samples, jumps, estimate,
+              plan: actualPlan(plan, { requestedOffset: round(stageATargetOffset) }),
+              applied: true, appliedRewind: appliedValue,
+            })
       }
 
       this.setPhase('verifying')
@@ -1124,7 +1146,7 @@ export class AutoSyncController {
       let snapshots = this.collectSnapshots()
       const silentThreshold = rateNudgeSeekThreshold(this.options.seekThresholdSeconds)
       const plannedCorrection = mode === 'manual'
-        ? planOffsetChange({ nextOffset: measured.totalOffsetSeconds, applied: carried, snapshots, liveCeilings: this.liveCeilings() })
+        ? this.planOffset(measured.totalOffsetSeconds, carried, snapshots)
         : null
       const plannedTargetRoles = plannedCorrection?.seeks.map(entry => entry.role) ?? []
       const targetsLiveRole = plannedTargetRoles.length > 0
@@ -1159,34 +1181,59 @@ export class AutoSyncController {
         }
         // Rate nudge handed off to seek (residual crossed boundary or arbitrated rate cannot meet budget).
         snapshots = this.collectSnapshots()
-        targetOffset = offsetFromRewind(carried) + correction.error
+        targetOffset = round(offsetFromRewind(carried) + correction.error)
       }
 
-      const plan = planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots, liveCeilings: this.liveCeilings() })
+      const plan = this.planOffset(targetOffset, carried, snapshots)
+      if (plan.seeks.length === 0 && plan.limited) {
+        return {
+          divergence,
+          plan,
+          failure: plan.limitReason === 'not-ready'
+            ? { kind: 'not-ready', message: '片源未就绪，无法完成复核校正' }
+            : {
+                kind: 'buffer-limit',
+                message: '缓存长度不足，无法完成复核校正',
+                targetOffsetSeconds: plan.requestedOffset,
+              },
+        }
+      }
+      const plannedRoles = this.orderedSeekRoles(plan)
       const fallbackThreshold = mode === 'manual' ? RATE_NUDGE_SEEK_BOUNDARY_SECONDS : silentThreshold
       const executedLiveRoles = new Set<SourceRole>()
       let verificationSeekInterrupted = false
-      for (const planned of plan.seeks) {
+      for (const role of plannedRoles) {
         const before = this.collectSnapshots()
         const beforeSeekStates = this.capturePlaybackStates()
-        const currentPlan = planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots: before, liveCeilings: this.liveCeilings() })
-        if (currentPlan.limited) {
-          const clamped = currentPlan.seeks.find(item => item.clamped)
+        const currentPlan = this.planOffset(targetOffset, carried, before)
+        const seek = currentPlan.seeks.find(item => item.role === role)
+        if (!seek) {
+          if (currentPlan.missingRoles.includes(role)) {
+            return {
+              divergence,
+              plan: currentPlan,
+              failure: { kind: 'not-ready', message: '片源未就绪，无法完成复核校正' },
+            }
+          }
+          continue
+        }
+        // Only abort for buffer-limit when THIS role's own seek is clamped, so a non-clamped
+        // forward live-lag absorption seek runs first before replanning the peer's rewind.
+        if (seek.clamped) {
           return {
             divergence,
             plan: currentPlan,
             failure: {
               kind: 'buffer-limit',
               message: '缓存长度不足，无法完成复核校正',
-              ...(clamped ? { clampedRole: clamped.role } : {}),
-              targetOffsetSeconds: targetOffset,
+              clampedRole: seek.role,
+              targetOffsetSeconds: currentPlan.requestedOffset,
             },
           }
         }
-        const seek = currentPlan.seeks.find(item => item.role === planned.role)
-        if (!seek) continue
         const seekTarget = seek.exactTo ?? seek.to
-        const outcome = await this.seekWithOutcome(seek.role, seekTarget, mode)
+        const seekMeta = seek.absorbedLiveLag ? { absorbedLiveLag: seek.absorbedLiveLag } : undefined
+        const outcome = await this.seekWithOutcome(seek.role, seekTarget, mode, seekMeta)
         if (this.stale(token)) return { divergence, failure: cancelled() }
         const afterSnapshots = this.collectSnapshots()
         const afterSeekStates = this.capturePlaybackStates()
@@ -1203,7 +1250,16 @@ export class AutoSyncController {
           verificationSeekInterrupted = true
           break
         }
-        update(this.progressRewind(carried, before))
+        const settled = this.settleSeekAccounting(
+          seek.role,
+          carried,
+          targetOffset,
+          seek.absorbedLiveLag ?? 0,
+          before,
+          afterSnapshots,
+        )
+        update(settled.applied)
+        targetOffset = settled.targetOffset
         const after = afterSnapshots[seek.role]
         const peerBefore = before[peer]?.currentTime
         const peerAfter = afterSnapshots[peer]?.currentTime
@@ -1229,6 +1285,16 @@ export class AutoSyncController {
           return { divergence, failure: { kind: 'seek-failed', message: '复核校正跳转未生效' } }
         }
         if (snappedSubGop) break
+      }
+      if (!verificationSeekInterrupted && plan.missingRoles.length > 0) {
+        const postPlan = this.planOffset(targetOffset, carried, this.collectSnapshots())
+        if (postPlan.missingRoles.length > 0) {
+          return {
+            divergence,
+            plan: postPlan,
+            failure: { kind: 'not-ready', message: '片源未就绪，无法完成复核校正' },
+          }
+        }
       }
       if (verificationSeekInterrupted) {
         // Unconfirmed/interrupted seek invalidated targetOffset; re-sample fresh visual evidence next pass.
@@ -1256,7 +1322,7 @@ export class AutoSyncController {
         if (Math.abs(remaining) > tolerance) {
           for (const role of executedLiveRoles) impreciseLiveRoles.add(role)
           const remainingPlan = mode === 'manual'
-            ? planOffsetChange({ nextOffset: targetOffset, applied: carried, snapshots: settledSnapshots, liveCeilings: this.liveCeilings() })
+            ? this.planOffset(targetOffset, carried, settledSnapshots)
             : null
           const remainingTargetsLive = mode === 'silent'
             || ((remainingPlan?.seeks.length ?? 0) > 0
@@ -1332,17 +1398,31 @@ export class AutoSyncController {
     const allowLag = isRoleAllowed(laggingRole)
     const allowLead = isRoleAllowed(leadingRole)
     const bothPositive = applied.official > deadband && applied.commentary > deadband
+    const diffLag = this.availableLiveLagFor(laggingRole, applied, before)
+    const unplannedBudget = diffLag >= RATE_NUDGE_UNPLANNED_MIN_SECONDS
+      ? Math.min(Math.abs(residual), diffLag)
+      : 0
+    const drainable = applied[laggingRole] + unplannedBudget
+    const lagHeadroom = this.forwardHeadroom(laggingRole)
     // Prefer accelerating the lagging role (1.05x) when it already carries rewind headroom
-    // and sits safely behind its live ceiling, draining common lag instead of slowing forever.
-    const canDrainLag = applied[laggingRole] > deadband
+    // or differential unplanned live lag and sits safely behind its live ceiling, draining
+    // lag instead of ratcheting the leading peer further behind live.
+    const canDrainApplied = applied[laggingRole] > deadband
       && (bothPositive || applied[laggingRole] >= Math.abs(residual) - deadband)
-      && this.forwardHeadroom(laggingRole) >= Math.abs(residual) + 0.5
+      && lagHeadroom >= Math.abs(residual) + 0.5
+    // Unplanned live lag on an anchor stream typically has forwardHeadroom === |residual|;
+    // admit it whenever safe headroom exceeds the 0.25 s live-edge switch threshold so
+    // micro-stalls drain smoothly at 1.05x instead of ratcheting the leading peer.
+    const canAbsorbUnplanned = unplannedBudget > deadband
+      && drainable >= Math.abs(residual) - deadband
+      && lagHeadroom >= 0.5
+    const canDrainLag = canDrainApplied || canAbsorbUnplanned
     let role: SourceRole
     if (canDrainLag && allowLag) {
       role = laggingRole
     } else if (allowLead) {
       role = leadingRole
-    } else if (allowLag && applied[laggingRole] > deadband && this.forwardHeadroom(laggingRole) >= Math.abs(residual) + 0.25) {
+    } else if (allowLag && drainable > deadband && lagHeadroom >= Math.abs(residual) + 0.25) {
       role = laggingRole
     } else {
       return { kind: 'seek', error: residual }
@@ -1357,6 +1437,7 @@ export class AutoSyncController {
     let baseOfficial = initialOfficial
     let baseCommentary = initialCommentary
     let segmentResidual = residual
+    let segmentUnplannedBudget = role === laggingRole ? unplannedBudget : 0
     let latestApplied: AppliedRewind = { ...applied }
     let latestOfficial = initialOfficial
     let latestCommentary = initialCommentary
@@ -1394,7 +1475,10 @@ export class AutoSyncController {
       error = segmentResidual - corrected
       const roleCorrection = role === 'official' ? corrected : -corrected
       const peer: SourceRole = role === 'official' ? 'commentary' : 'official'
-      const rewind = baseApplied[role] + roleCorrection
+      const absorbed = segmentUnplannedBudget > 0
+        ? Math.min(segmentUnplannedBudget, Math.max(0, -roleCorrection))
+        : 0
+      const rewind = baseApplied[role] + roleCorrection + absorbed
       latestApplied = {
         ...baseApplied,
         [role]: round(Math.max(0, rewind)),
@@ -1443,6 +1527,7 @@ export class AutoSyncController {
           baseOfficial = latestOfficial
           baseCommentary = latestCommentary
           segmentResidual = error
+          segmentUnplannedBudget = 0
           role = nextRole
           action = rateNudgeAction(error, role, {
             seekThresholdSeconds: seekThreshold,
@@ -1499,18 +1584,128 @@ export class AutoSyncController {
     }
   }
 
-  private seek(role: SourceRole, target: number, mode: AutoSyncMode): Promise<boolean> {
-    return mode === 'manual' && this.deps.seekManual ? this.deps.seekManual(role, target) : this.deps.seek(role, target)
+  private liveLagFloors(): Partial<Record<SourceRole, number>> | undefined {
+    if (!this.deps.liveLagFloor) return undefined
+    return {
+      official: this.deps.liveLagFloor('official'),
+      commentary: this.deps.liveLagFloor('commentary'),
+    }
   }
 
-  private async seekWithOutcome(role: SourceRole, target: number, mode: AutoSyncMode): Promise<MediaSeekOutcome> {
+  private availableLiveLagFor(
+    role: SourceRole,
+    currentApplied: AppliedRewind,
+    snapshots: Partial<Record<SourceRole, MediaSnapshot>>,
+  ): number {
+    if (!this.deps.absorbUnplannedLiveLag || this.deps.canAbsorbLiveLag?.(role) === false) return 0
+    return differentialUnplannedLiveLag({
+      applied: currentApplied,
+      snapshots,
+      liveCeilings: this.liveCeilings(),
+      liveLagFloors: this.liveLagFloors(),
+    })[role]
+  }
+
+  private planOffset(
+    nextOffset: number,
+    currentApplied: AppliedRewind,
+    snapshots: Partial<Record<SourceRole, MediaSnapshot>>,
+  ): OffsetPlan {
+    const clampedNext = clampOffset(nextOffset)
+    const delta = clampedNext - (currentApplied.official - currentApplied.commentary)
+    const laggingRole: SourceRole | null = Math.abs(delta) < 0.001 ? null : delta > 0 ? 'commentary' : 'official'
+    const absorbLiveLag = Boolean(
+      this.deps.absorbUnplannedLiveLag
+      && laggingRole
+      && this.deps.canAbsorbLiveLag?.(laggingRole) !== false,
+    )
+    return planOffsetChange({
+      nextOffset,
+      applied: currentApplied,
+      snapshots,
+      liveCeilings: this.liveCeilings(),
+      ...(absorbLiveLag
+        ? {
+            absorbLiveLag: true,
+            absorbLiveLagMinSeconds: AUTO_ABSORB_LIVE_LAG_MIN_SECONDS,
+            liveLagFloors: this.liveLagFloors(),
+          }
+        : {}),
+    })
+  }
+
+  private orderedSeekRoles(plan: OffsetPlan): SourceRole[] {
+    const absorbing = plan.seeks.filter(entry => (entry.absorbedLiveLag ?? 0) > 0).map(entry => entry.role)
+    const others = plan.seeks.filter(entry => (entry.absorbedLiveLag ?? 0) <= 0).map(entry => entry.role)
+    return [...absorbing, ...others]
+  }
+
+  private settleSeekAccounting(
+    role: SourceRole,
+    currentApplied: AppliedRewind,
+    targetOffset: number,
+    plannedAbsorb: number,
+    before: Partial<Record<SourceRole, MediaSnapshot>>,
+    after: Partial<Record<SourceRole, MediaSnapshot>>,
+  ): { applied: AppliedRewind; targetOffset: number } {
+    const peer: SourceRole = role === 'official' ? 'commentary' : 'official'
+    const from = before[role]?.currentTime
+    const to = after[role]?.currentTime
+    if (from === undefined || to === undefined) {
+      return { applied: currentApplied, targetOffset }
+    }
+    const peerBefore = before[peer]?.currentTime
+    const peerAfter = after[peer]?.currentTime
+    const peerAdvance = peerBefore !== undefined && peerAfter !== undefined ? peerAfter - peerBefore : 0
+    const netForward = (to - from) - peerAdvance
+    if (plannedAbsorb > 0 && netForward > 0) {
+      // On a live-lag absorption seek, forward movement (including slight keyframe overshoot
+      // past the safe live ceiling) reduces the visual gap without inventing carried rewind on
+      // the unmoved peer. Any net forward beyond the available lag unwinds only this role's own
+      // carried rewind down to 0, and any remainder reduces targetOffset directly.
+      const lagCap = Math.max(plannedAbsorb, this.availableLiveLagFor(role, currentApplied, before))
+      const baseAbsorbed = Math.min(lagCap, netForward)
+      const beyondLag = Math.max(0, netForward - baseAbsorbed)
+      const unwoundRole = Math.min(currentApplied[role], beyondLag)
+      const overshootAbsorbed = Math.max(0, beyondLag - unwoundRole)
+      const totalAbsorbed = baseAbsorbed + overshootAbsorbed
+      const nextApplied: AppliedRewind = {
+        ...currentApplied,
+        [role]: round(Math.max(0, currentApplied[role] - unwoundRole)),
+      }
+      const nextTargetOffset = totalAbsorbed > 0
+        ? round(targetOffset - (role === 'commentary' ? totalAbsorbed : -totalAbsorbed))
+        : targetOffset
+      return { applied: nextApplied, targetOffset: nextTargetOffset }
+    }
+    const rewind = currentApplied[role] - netForward
+    const nextApplied: AppliedRewind = {
+      ...currentApplied,
+      [role]: round(Math.max(0, rewind)),
+      [peer]: round(currentApplied[peer] + Math.max(0, -rewind)),
+    }
+    return { applied: nextApplied, targetOffset }
+  }
+
+  private seek(role: SourceRole, target: number, mode: AutoSyncMode, meta?: { absorbedLiveLag?: number }): Promise<boolean> {
+    return mode === 'manual' && this.deps.seekManual
+      ? this.deps.seekManual(role, target, meta)
+      : this.deps.seek(role, target, meta)
+  }
+
+  private async seekWithOutcome(
+    role: SourceRole,
+    target: number,
+    mode: AutoSyncMode,
+    meta?: { absorbedLiveLag?: number },
+  ): Promise<MediaSeekOutcome> {
     if (mode === 'manual' && this.deps.seekManualDetailed) {
-      return this.deps.seekManualDetailed(role, target)
+      return this.deps.seekManualDetailed(role, target, meta)
     }
     if (this.deps.seekDetailed) {
-      return this.deps.seekDetailed(role, target)
+      return this.deps.seekDetailed(role, target, meta)
     }
-    const ok = await this.seek(role, target, mode)
+    const ok = await this.seek(role, target, mode, meta)
     const state = this.deps.playbackState?.(role)
     const stillSeeking = state?.seeking === true
     return {

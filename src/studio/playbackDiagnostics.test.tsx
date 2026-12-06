@@ -117,4 +117,28 @@ describe('playback recovery controls', () => {
     rerender(<PlaybackRecoveryPrompt />)
     expect(screen.getByRole('status')).toHaveTextContent('已同步到最新直播进度，但本次自动对齐未完成，请稍后重新对齐')
   })
+
+  it('shows live-lag copy and sync-live-and-align secondary action on reconnect/stall prompts when behindSeconds >= 1.5', () => {
+    const syncNow = vi.spyOn(session, 'syncNow').mockResolvedValue({} as AutoSyncRunResult)
+    const syncLive = vi.spyOn(session, 'syncLiveAndAlign').mockResolvedValue({} as AutoSyncRunResult)
+
+    snapshot = { ...snapshot, playbackRecovery: { kind: 'reconnect', driftSeconds: null, behindSeconds: 8.2 } }
+    const { rerender } = render(<PlaybackRecoveryPrompt />)
+    expect(screen.getByRole('status')).toHaveTextContent('重新连接后直播进度落后约 8 秒，两路可能错开了')
+    fireEvent.click(screen.getByRole('button', { name: '重新对齐' }))
+    expect(syncNow).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: '同步时间并重新对齐' }))
+    expect(syncLive).toHaveBeenCalledTimes(1)
+
+    snapshot = { ...snapshot, playbackRecovery: { kind: 'stall', driftSeconds: 4.5, behindSeconds: 6.4 } }
+    rerender(<PlaybackRecoveryPrompt />)
+    expect(screen.getByRole('status')).toHaveTextContent('画面刚卡顿，直播进度落后约 6 秒，两路可能错开了约 4.5 秒')
+    expect(screen.getByRole('button', { name: '同步时间并重新对齐' })).toBeEnabled()
+
+    // Below 1.5 s threshold keeps single-button copy without live-lag noise.
+    snapshot = { ...snapshot, playbackRecovery: { kind: 'reconnect', driftSeconds: null, behindSeconds: 1.0 } }
+    rerender(<PlaybackRecoveryPrompt />)
+    expect(screen.getByRole('status')).toHaveTextContent('重新连接后，两路可能错开了')
+    expect(screen.queryByRole('button', { name: '同步时间并重新对齐' })).toBeNull()
+  })
 })
