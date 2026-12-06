@@ -176,7 +176,7 @@
 }
 
 .studio .match-bo {
-  font-family: var(--mono);
+  font-family: var(--figures);
   font-size: 11px;
   letter-spacing: 0.04em;
 }
@@ -396,7 +396,7 @@
   height: 19px;
   padding: 0 6px;
   margin-inline: 2px;
-  font-family: var(--mono);
+  font-family: var(--figures);
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.04em;
@@ -558,7 +558,7 @@
 }
 
 .studio .sched-event .sched-tier[data-tier='major'] {
-  font-family: var(--mono);
+  font-family: var(--figures);
   padding: 0;
   font-weight: 800;
   letter-spacing: 0.1em;

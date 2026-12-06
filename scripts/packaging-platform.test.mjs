@@ -605,6 +605,7 @@ test('computeMaxInstallDir includes tools, team-logos, native and unpacked paths
 
 test('open-source font OFL texts, ported notices, Rust crate licenses and provider basic-ftp patch stay compliant', async () => {
   const sourceLicensePaths = [
+    '../src/studio/fonts/inter/OFL.txt',
     '../src/studio/fonts/noto-sans-sc/OFL.txt',
     '../src/studio/fonts/barlow-semi-condensed/OFL.txt',
     '../src/studio/fonts/smiley-sans/OFL.txt',
@@ -622,6 +623,7 @@ test('open-source font OFL texts, ported notices, Rust crate licenses and provid
 
   const notices = await readFile(fileURLPath('../packaging/THIRD-PARTY-NOTICES.md'), 'utf8')
   for (const expectedSnippet of [
+    'licenses/fonts/inter/OFL.txt',
     'licenses/fonts/noto-sans-sc/OFL.txt',
     'licenses/fonts/barlow-semi-condensed/OFL.txt',
     'licenses/fonts/smiley-sans/OFL.txt',

@@ -322,7 +322,7 @@ await cp(path.join(provider, 'LICENSE'), path.join(licenses, 'provider-GPLv3.txt
 await cp(path.join(ytSource, 'LICENSE'), path.join(licenses, 'yt-dlp-LICENSE.txt'))
 await cp(path.join(root, 'LICENSE'), path.join(licenses, 'Fy1Sync-LICENSE.txt'))
 await cp(path.join(root, 'packaging', 'THIRD-PARTY-NOTICES.md'), path.join(licenses, 'THIRD-PARTY-NOTICES.md'))
-for (const fontName of ['noto-sans-sc', 'barlow-semi-condensed', 'smiley-sans']) {
+for (const fontName of ['inter', 'noto-sans-sc', 'barlow-semi-condensed', 'smiley-sans']) {
   await mkdir(path.join(licenses, 'fonts', fontName), { recursive: true })
   await cp(path.join(root, 'src', 'studio', 'fonts', fontName, 'OFL.txt'), path.join(licenses, 'fonts', fontName, 'OFL.txt'))
 }

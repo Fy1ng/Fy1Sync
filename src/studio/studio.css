@@ -58,9 +58,10 @@ button {
   --lock: #6fd3a8;
   --drift: #f0b03f;
   --tally: #ff4d4d;
-  --cjk: 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
-  --mono: 'Studio Figures', 'Cascadia Mono', Consolas, ui-monospace, monospace;
-  --display: 'Studio Display', 'Studio Sans', 'Microsoft YaHei UI', sans-serif;
+  --cjk: 'Studio Latin', 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
+  --figures: 'Studio Figures', 'Studio Latin', 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
+  --mono: 'Cascadia Mono', Consolas, ui-monospace, 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', monospace;
+  --display: 'Studio Display', 'Studio Latin', 'Studio Sans', 'Microsoft YaHei UI', sans-serif;
   --r: 10px;
   --r-sm: 7px;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
@@ -167,9 +168,9 @@ button {
 }
 
 .studio .num {
-  font-family: var(--mono);
+  font-family: var(--cjk);
   font-variant-numeric: tabular-nums;
-  font-weight: 400;
+  font-weight: 500;
 }
 
 /* One weight, and the lean is drawn: never let the browser fake a bold or a slant. */
@@ -1985,7 +1986,7 @@ button {
 
 .studio .capsule-nudge-step {
   margin-top: 2px;
-  font-family: var(--mono);
+  font-family: var(--figures);
   font-size: 11px;
   color: var(--ash);
   font-variant-numeric: tabular-nums;
@@ -2042,7 +2043,7 @@ button {
 
 .studio .capsule-value {
   display: inline-block;
-  font-family: var(--mono);
+  font-family: var(--figures);
   font-variant-numeric: tabular-nums;
   font-size: 26px;
   font-weight: 500;
@@ -2096,7 +2097,7 @@ button {
 
 .studio .offset-seconds input {
   height: 44px;
-  font-family: var(--mono);
+  font-family: var(--figures);
   font-variant-numeric: tabular-nums;
   font-size: 28px;
   font-weight: 500;
@@ -2459,7 +2460,7 @@ button {
   overscroll-behavior: contain;
   scrollbar-width: thin;
   color: var(--chalk, #fff);
-  font-family: var(--cjk, 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', sans-serif);
+  font-family: var(--cjk, 'Studio Latin', 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', sans-serif);
   font-size: 13px;
   line-height: 1.5;
   background: none;
@@ -3756,7 +3757,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   flex: none;
   height: 22px;
   padding: 0 7px;
-  font-family: var(--mono);
+  font-family: var(--figures);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--chalk);
@@ -4607,7 +4608,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   place-items: center;
   width: 26px;
   height: 26px;
-  font-family: var(--mono);
+  font-family: var(--figures);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   color: var(--ash);
@@ -4830,9 +4831,10 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   justify-content: space-between;
   gap: 10px;
   padding-left: 26px;
-  font-family: var(--mono);
+  font-family: var(--cjk);
   font-variant-numeric: tabular-nums;
   font-size: 13px;
+  font-weight: 500;
 }
 
 .studio .quality-item.is-on::before {
@@ -5199,7 +5201,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 
 .studio .danmaku-count {
   margin-left: 0.4em;
-  font-family: var(--mono);
+  font-family: var(--figures);
   font-variant-numeric: tabular-nums;
   font-size: 0.72em;
   font-weight: 600;

@@ -195,6 +195,8 @@
   text-align: right;
   color: var(--chalk);
   font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
 
@@ -209,7 +211,8 @@
 .studio .stats-hud-badge {
   padding: 0 5px;
   border-radius: 4px;
-  font-family: var(--mono);
+  font-family: var(--cjk);
+  font-variant-numeric: tabular-nums;
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.02em;

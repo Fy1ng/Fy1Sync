@@ -14,6 +14,7 @@ export const REQUIRED_TOOL_LICENSE_FILES = Object.freeze([
   'licenses/Apache-2.0.txt',
   'licenses/provider-GPLv3.txt',
   'licenses/yt-dlp-LICENSE.txt',
+  'licenses/fonts/inter/OFL.txt',
   'licenses/fonts/noto-sans-sc/OFL.txt',
   'licenses/fonts/barlow-semi-condensed/OFL.txt',
   'licenses/fonts/smiley-sans/OFL.txt',

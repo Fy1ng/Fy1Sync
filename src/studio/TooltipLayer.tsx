@@ -28,7 +28,7 @@ export const TOOLTIP_POPOUT_CSS = `
     margin: 0;
     padding: 6px 10px;
     max-width: min(360px, calc(100vw - 24px));
-    font-family: var(--cjk, 'Noto Sans SC', system-ui, -apple-system, 'Segoe UI', sans-serif);
+    font-family: var(--cjk, 'Studio Latin', 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', sans-serif);
     font-size: 12px;
     font-weight: 400;
     line-height: 1.45;

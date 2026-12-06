@@ -6,7 +6,7 @@
   z-index: 500;
   pointer-events: none;
   color: var(--chalk, #f3f0ea);
-  font-family: var(--cjk, 'Studio Sans', 'Microsoft YaHei UI', sans-serif);
+  font-family: var(--cjk, 'Studio Latin', 'Studio Sans', 'Microsoft YaHei UI', sans-serif);
 }
 
 .studio .onboarding-shade {
@@ -182,7 +182,7 @@
 }
 
 .studio .onboarding-progress {
-  font-family: var(--mono, 'Studio Figures', Consolas, monospace);
+  font-family: var(--figures, 'Studio Figures', 'Studio Latin', 'Studio Sans', sans-serif);
   font-variant-numeric: tabular-nums;
   color: var(--chalk, #f3f0ea);
 }

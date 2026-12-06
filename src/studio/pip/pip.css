@@ -19,8 +19,9 @@
   --lock: #6fd3a8;
   --drift: #f0b03f;
   --tally: #ff4d4d;
-  --cjk: 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
-  --mono: 'Studio Figures', 'Cascadia Mono', Consolas, ui-monospace, monospace;
+  --cjk: 'Studio Latin', 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
+  --figures: 'Studio Figures', 'Studio Latin', 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
+  --mono: 'Cascadia Mono', Consolas, ui-monospace, 'Studio Sans', 'Microsoft YaHei UI', 'PingFang SC', monospace;
   --r: 10px;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 
