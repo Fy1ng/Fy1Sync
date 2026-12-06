@@ -251,9 +251,11 @@ describe('source attachment and intake drafts', () => {
     fireEvent.click(screen.getByRole('radio', { name: '哔哩哔哩' }))
     fireEvent.click(screen.getByRole('button', { name: '添加' }))
     expect(screen.getByRole('button', { name: '取消载入' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^CS2 赛程/ })).toBeInTheDocument()
     await act(async () => { fail() })
     await screen.findByRole('alert')
     expect(screen.getByRole('radio', { name: /^解说/ })).toBeChecked()
+    expect(screen.getByRole('button', { name: /^CS2 赛程/ })).toBeInTheDocument()
     expect(field).toHaveValue('')
 
     // 2. External 画面 addition (e.g. from CS2 赛程) that fails -> also auto-selects 解说.

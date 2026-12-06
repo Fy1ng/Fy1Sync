@@ -385,13 +385,11 @@ export function Intake({
         ))}
 
         <div className="intake-actions">
-          {(standalone || (media.official.status === 'empty' && !loader.state.official.busy)) && (
-            <button type="button" className="intake-find" data-tour="intake-schedule" onClick={onSchedule}>
-              <Icon name="trophy" />
-              <span>CS2 赛程</span>
-              <small>支持一键选择直播间</small>
-            </button>
-          )}
+          <button type="button" className="intake-find" data-tour="intake-schedule" onClick={onSchedule}>
+            <Icon name="trophy" />
+            <span>CS2 赛程</span>
+            <small>支持一键选择直播间</small>
+          </button>
           {onFavorites && <button type="button" className="intake-find intake-find-single" onClick={onFavorites}><Icon name="star" /><span>收藏夹</span></button>}
         </div>
 
