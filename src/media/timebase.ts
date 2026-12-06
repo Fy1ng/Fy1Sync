@@ -109,6 +109,10 @@ export const LIVE_LOCAL_BUFFER_MARGIN_SECONDS = 4.5
 /** Bounds when adapting the live sync margin to the observed HLS segment duration (up to 8 s GOP). */
 export const LIVE_MIN_ADAPTIVE_MARGIN_SECONDS = 2.5
 export const LIVE_MAX_ADAPTIVE_MARGIN_SECONDS = 13
+/** Bounds when adapting the live sync margin to LL-HLS sub-second part targets (~0.5 s parts -> 1.5–2.0 s). */
+export const LIVE_LLHLS_MIN_MARGIN_SECONDS = 1.5
+export const LIVE_LLHLS_MAX_MARGIN_SECONDS = 2.5
+const LIVE_LLHLS_MIN_FLOOR_SECONDS = 0.8
 /** Gaps up to this threshold catch up smoothly via playbackRate instead of flushing the decoder. */
 export const LIVE_SMOOTH_CATCHUP_MAX_SECONDS = 4
 /** Playback rate used during smooth live catch-up. */
@@ -121,6 +125,8 @@ export interface LiveSyncTargetOptions {
   localBuffer?: boolean
   /** Observed recent HLS segment duration in seconds (from hls.js LEVEL_LOADED). */
   segmentDuration?: number | null
+  /** Observed LL-HLS partial segment target duration in seconds when low-latency mode is active. */
+  partTargetSeconds?: number | null
   marginSeconds?: number
   /** Seconds elapsed since the newest live segment sealed (for phase extrapolation). */
   sealElapsedSeconds?: number | null
@@ -142,10 +148,14 @@ export function liveSegmentCycleSeconds(
  * without running dry and stalling.
  */
 export function liveSyncMarginSeconds(
-  options: Pick<LiveSyncTargetOptions, 'localBuffer' | 'segmentDuration' | 'marginSeconds'> = {},
+  options: Pick<LiveSyncTargetOptions, 'localBuffer' | 'segmentDuration' | 'partTargetSeconds' | 'marginSeconds'> = {},
 ): number {
   if (options.marginSeconds != null && Number.isFinite(options.marginSeconds) && options.marginSeconds >= 0) {
     return options.marginSeconds
+  }
+  if (options.partTargetSeconds != null && Number.isFinite(options.partTargetSeconds) && options.partTargetSeconds > 0) {
+    const adapted = Math.round((options.partTargetSeconds * 3 + 0.25) * 100) / 100
+    return Math.max(LIVE_LLHLS_MIN_MARGIN_SECONDS, Math.min(LIVE_LLHLS_MAX_MARGIN_SECONDS, adapted))
   }
   if (options.segmentDuration != null && Number.isFinite(options.segmentDuration) && options.segmentDuration > 0) {
     const adapted = options.segmentDuration * 1.5 + 0.5
@@ -159,10 +169,13 @@ export function liveSyncMarginSeconds(
  * Once headroom reaches this floor, catch-up stops cleanly at 1x instead of draining to a stall.
  */
 export function liveCatchupFloorSeconds(
-  options: Pick<LiveSyncTargetOptions, 'localBuffer' | 'segmentDuration' | 'marginSeconds'> = {},
+  options: Pick<LiveSyncTargetOptions, 'localBuffer' | 'segmentDuration' | 'partTargetSeconds' | 'marginSeconds'> = {},
 ): number {
   const margin = liveSyncMarginSeconds(options)
   if (margin <= 0.5) return Math.max(0.2, margin * 0.5)
+  if (options.partTargetSeconds != null && Number.isFinite(options.partTargetSeconds) && options.partTargetSeconds > 0) {
+    return Math.max(LIVE_LLHLS_MIN_FLOOR_SECONDS, Math.min(margin - 0.25, margin - options.partTargetSeconds * 1.5))
+  }
   const cycle = options.segmentDuration != null && Number.isFinite(options.segmentDuration) && options.segmentDuration > 0
     ? Math.max(1, Math.min(8, options.segmentDuration))
     : (options.localBuffer ? 2.5 : 1.5)
@@ -213,8 +226,11 @@ export function liveSyncTarget(timebase: Timebase, options: LiveSyncTargetOption
   // at 1x based on elapsed time since the last seal, capped at one sealing cycle and the
   // starve floor so neither hard jumps nor 1.25x catch-up either stall or immediately fall
   // behind when the next segment seals.
-  const segmented = options.localBuffer
+  const hasSubSecondParts = options.partTargetSeconds != null && Number.isFinite(options.partTargetSeconds) && options.partTargetSeconds > 0
+  const segmented = !hasSubSecondParts && (
+    options.localBuffer
     || (options.segmentDuration != null && Number.isFinite(options.segmentDuration) && options.segmentDuration > 0)
+  )
   const sealElapsed = options.sealElapsedSeconds
   if (segmented && sealElapsed != null && Number.isFinite(sealElapsed) && sealElapsed > 0) {
     const cycle = liveSegmentCycleSeconds(options)

@@ -654,6 +654,37 @@ describe('network settings draft', () => {
     })
     expect(saveButton).toBeDisabled()
   })
+
+  it('toggles and persists the default-off experimental lowLatencyLocalBuffer switch', async () => {
+    const initial: NetworkPreferenceState = {
+      domesticRouting: 'direct',
+      systemProxy: { type: 'HTTP' },
+      media: { ...DEFAULT_MEDIA_NETWORK },
+    }
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+      .mockResolvedValueOnce({
+        ok: true,
+        value: { ...initial, media: { ...initial.media!, lowLatencyLocalBuffer: true } },
+      })
+      .mockResolvedValueOnce({ ok: true, value: initial })
+    mount()
+    generalPage('网络')
+    const llSwitch = await screen.findByRole('switch', { name: /^低延迟本地缓冲（实验性）/ })
+    const saveButton = screen.getByRole('button', { name: '保存取流网络设置' })
+    expect(llSwitch).not.toBeChecked()
+    expect(saveButton).toBeDisabled()
+
+    fireEvent.click(llSwitch)
+    fireEvent.click(saveButton)
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { lowLatencyLocalBuffer: true } } })
+
+    fireEvent.click(llSwitch)
+    fireEvent.click(saveButton)
+    await screen.findByText('网络设置已保存')
+    expect(save).toHaveBeenNthCalledWith(2, { patch: { media: { lowLatencyLocalBuffer: false } } })
+  })
 })
 
 describe('network settings leaving confirmation', () => {

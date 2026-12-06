@@ -1772,9 +1772,16 @@ async function start(): Promise<void> {
     bufferDiagnostics: () => bufferDiagnostics,
     adaptiveStats: () => adaptiveStats,
     // A fixed fixture capability exists only in the main-process E2E harness.
-    bufferFixture: () => buffer.start('official', async () => ({
-      url: pathToFileURL(join(clientDir, 'test-sources/commentary-hls/index.m3u8')).href, realtime: true,
+    bufferFixture: (options?: { lowLatency?: boolean; useUserDataFlv?: boolean }) => buffer.start('official', async () => ({
+      url: pathToFileURL(options?.useUserDataFlv
+        ? join(app.getPath('userData'), 'llhls-e2e-fixture.flv')
+        : join(clientDir, 'test-sources/commentary-hls/index.m3u8')).href,
+      realtime: true,
+      ...(options?.lowLatency
+        ? { lowLatency: true, ...(options.useUserDataFlv ? { inputContainer: 'flv' as const } : {}) }
+        : {}),
     })),
+    bufferWaiterCount: () => buffer.activeWaiterCount(),
   }))
   const index = join(clientDir, 'index.html')
   if (process.env.STREAM_SYNC_DEV === '1') {

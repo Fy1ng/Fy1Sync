@@ -1,11 +1,12 @@
 import { spawn, type SpawnOptions } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { watch, type FSWatcher } from 'node:fs'
+import { mkdirSync, watch, type FSWatcher } from 'node:fs'
 import { lstat, mkdir, open, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Writable } from 'node:stream'
-import { BufferRoute, type BufferRole } from './bufferRoute'
+import { BufferRoute, type BufferRole, type LlhlsRouteState } from './bufferRoute'
+import { LlhlsSegmenter, type LlhlsPartRecord, type LlhlsPublishedPart, type LlhlsSealedSegment } from './llhlsSegmenter'
 import { locateTool, ToolError } from './toolLocator'
 import { pullAdaptive, type AdaptiveSource } from './adaptivePuller'
 import { adaptiveTransport, type AdaptiveTransport } from './adaptiveTransport'
@@ -34,6 +35,8 @@ export interface BufferStreamMetadata {
   bufferGeneration?: number
   producerId?: number
   notes?: string[]
+  /** True when this stream is served via experimental sub-second CMAF / LL-HLS local DVR. */
+  lowLatency?: boolean
 }
 export interface BufferResolveOptions {
   excludeFailed?: boolean
@@ -63,6 +66,8 @@ export interface BufferInput {
   readCommercialBreak?: () => boolean
   gatewayHls?: boolean
   fmp4?: boolean
+  /** Explicit override for experimental sub-second CMAF / LL-HLS local DVR mode. */
+  lowLatency?: boolean
   aacAdtsToAsc?: boolean
   videoCodec?: VideoCodec
   audioCodec?: 'aac' | 'eac3'
@@ -74,7 +79,7 @@ export interface BufferInput {
   /** Optional synchronous pre-publish gate; returning false prevents publishing segments, playlist, route, or notice. */
   canPublishRun?: () => boolean
   /** Invoked when a run seals & publishes its first segment; returning false aborts publication cleanly. */
-  onRunPublished?: (info: { url: string; generation: string; containerRotated: boolean }) => boolean | void
+  onRunPublished?: (info: { url: string; generation: string; containerRotated: boolean; lowLatency?: boolean }) => boolean | void
   /** Invoked whenever this session emits a BufferState transition. */
   onStateChange?: (state: BufferState) => void
 }
@@ -107,6 +112,8 @@ export interface BufferState {
   generation?: string
   /** Active local capability playlist URL when published. */
   url?: string
+  /** True when the active local buffer publishes sub-second LL-HLS partial segments. */
+  lowLatency?: boolean
   /** Synced published stream metadata attached by Acquisition when forwarding buffer states. */
   stream?: BufferStreamMetadata
 }
@@ -199,9 +206,13 @@ export interface ManifestReadResult {
   segments: HlsSegment[]
   cursor: ManifestCursor
 }
-interface Segment extends HlsSegment { sequence: number; commercialBreak?: boolean }
+interface Segment extends HlsSegment { sequence: number; commercialBreak?: boolean; parts?: readonly LlhlsPartRecord[] }
 interface Run {
   id: number; directory: string; targetGeneration?: string; published: boolean; resolved: boolean; stable?: boolean
+  lowLatency: boolean; segmenter?: LlhlsSegmenter; segmenterError?: string; lastPartProgress: number
+  pendingInit?: { uri: string; bytes: Uint8Array<ArrayBuffer> }
+  pendingParts: Map<string, { record: LlhlsPartRecord; bytes: Uint8Array<ArrayBuffer> }>
+  llPublishChain: Promise<void>
   child?: BufferChild; exited: boolean; exitCode: number | null; exitSignal: NodeJS.Signals | null; finishing: boolean; lastSequence: number
   isRtmp: boolean; expectVideo: boolean; rtmpMediaHintRelaunch: boolean; rtmpMissingVideo: boolean
   poll?: unknown; watcher?: FSWatcher; watchDebounce?: ReturnType<typeof setTimeout>; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
@@ -228,6 +239,13 @@ interface RoleSession {
   preSegmentAuthFailures: number; lastPreSegmentAuthFailure?: StreamFailure; hlsOnly: boolean; disableAacBsf: boolean; notice?: BufferNotice
   rtmpExpectVideo: boolean; rtmpExpectAudio: boolean; rtmpVideoCodecHint?: 'hevc'; rtmpHintRelaunches: number
   outputContainer?: 'fmp4' | 'ts'
+  lowLatency?: boolean
+  disableLowLatency: boolean
+  openSequence: number
+  openParts: LlhlsPartRecord[]
+  openPartBlobs: Map<string, Uint8Array<ArrayBuffer>>
+  initBlobs: Map<string, Uint8Array<ArrayBuffer>>
+  retiredParts: { uri: string; deleteAfter: number }[]
   media?: Readonly<MediaNetworkOptions>
 }
 const MAX_YOUTUBE_CODEC_FALLBACK_STEPS = 4
@@ -252,6 +270,9 @@ const PUBLISH_RETRY_MS = [10, 25, 50, 100, 150, 200] as const
 const MAX_DISCARD_RETRIES = 20
 const TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
 const PENDING_CLEANUP_RETRY_MS = 500
+const LLHLS_PART_HISTORY_SEGMENTS = 3
+const LLHLS_MIN_PART_TARGET_SECONDS = 0.5
+const LLHLS_MIN_HOLD_BACK_SECONDS = 1.5
 
 export class BufferManager {
   private readonly sessionId = randomUUID()
@@ -315,6 +336,7 @@ export class BufferManager {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: false,
       nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, youtubeCodecFallback: false, youtubeCodecFallbackSteps: 0, hlsCandidateAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
       rtmpExpectVideo: false, rtmpExpectAudio: false, rtmpHintRelaunches: 0,
+      disableLowLatency: false, openSequence: 1, openParts: [], openPartBlobs: new Map(), initBlobs: new Map(), retiredParts: [],
     }
     this.roles.set(role, session)
     this.emit(session, 'starting')
@@ -359,6 +381,7 @@ export class BufferManager {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: true, onState,
       nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, youtubeCodecFallback: false, youtubeCodecFallbackSteps: 0, hlsCandidateAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
       rtmpExpectVideo: false, rtmpExpectAudio: false, rtmpHintRelaunches: 0,
+      disableLowLatency: false, openSequence: 1, openParts: [], openPartBlobs: new Map(), initBlobs: new Map(), retiredParts: [],
     }
     this.stagedSessions.add(session)
     this.triggerPendingCleanupSweep()
@@ -402,6 +425,7 @@ export class BufferManager {
         this.roles.set(role, session)
         const url = this.route.activate(role, session.generation, session.directory)
         session.url = url
+        this.hydrateActiveRoute(session)
         this.notifySnapshot(role, this.snapshot(role))
         const phase: BufferPhase = session.run && this.isReady(session, session.run) ? 'ready' : 'buffering'
         this.emit(session, phase)
@@ -504,7 +528,7 @@ export class BufferManager {
       role: session.role,
       generation: session.generation,
       directory: session.directory,
-      segments: session.segments.map(({ commercialBreak: _commercialBreak, ...segment }) => ({ ...segment })),
+      segments: session.segments.map(({ commercialBreak: _commercialBreak, parts: _parts, ...segment }) => ({ ...segment })),
       nextSequence: session.nextSequence,
       removedDiscontinuities: session.removedDiscontinuities,
     }
@@ -517,6 +541,43 @@ export class BufferManager {
     return () => { this.snapshotListeners.delete(listener) }
   }
   handle(request: Request): Promise<Response> { return this.route.handle(request) }
+  activeWaiterCount(role?: Role): number { return this.route.activeWaiterCount(role) }
+
+  private hydrateActiveRoute(session: RoleSession): void {
+    if (session.staged || !this.current(session)) return
+    for (const [uri, bytes] of session.initBlobs) {
+      this.route.setSegment(session.role, session.generation, uri, bytes)
+    }
+    if (session.lowLatency) {
+      const partCutoff = Math.max(0, session.segments.length - LLHLS_PART_HISTORY_SEGMENTS)
+      for (let index = partCutoff; index < session.segments.length; index++) {
+        const seg = session.segments[index]!
+        for (const part of seg.parts ?? []) {
+          this.route.setPart(session.role, session.generation, part.uri, {
+            segmentUri: seg.uri,
+            byteOffset: part.byteOffset,
+            byteLength: part.byteLength,
+          })
+        }
+      }
+      for (const part of session.openParts) {
+        this.route.setPart(
+          session.role,
+          session.generation,
+          part.uri,
+          { byteOffset: part.byteOffset, byteLength: part.byteLength },
+          session.openPartBlobs.get(part.uri),
+        )
+      }
+      if (session.segments.length > 0) {
+        const content = renderLlHlsPlaylist(session, session.segments, session.nextSequence, session.removedDiscontinuities, session.openSequence, session.openParts)
+        this.route.setPlaylist(session.role, session.generation, content, buildLlhlsRouteState(session))
+      }
+    } else if (session.segments.length > 0) {
+      const content = renderStandardPlaylist(session.segments, session.nextSequence, session.removedDiscontinuities)
+      this.route.setPlaylist(session.role, session.generation, content)
+    }
+  }
 
   private transition<T>(role: Role, operation: () => Promise<T>): Promise<T> {
     const result = (this.transitions.get(role) ?? Promise.resolve()).then(operation)
@@ -535,8 +596,10 @@ export class BufferManager {
   private emit(session: RoleSession, state: BufferPhase, extra: Partial<BufferState> = {}): void {
     if (!this.current(session)) return
     const commercialBreak = commercialBreakFor(session)
+    const openSeconds = session.lowLatency && session.segments.length > 0 ? duration(session.openParts) : 0
+    const totalSeconds = Math.round((duration(session.segments) + openSeconds) * 1_000_000) / 1_000_000
     const payload: BufferState = {
-      role: session.role, state, seconds: duration(session.segments),
+      role: session.role, state, seconds: totalSeconds,
       hasVideo: session.run?.hasVideo ?? false,
       ...(session.run?.audioOnly && !session.run.expectVideo ? { audioOnly: true } : {}),
       completeSegments: session.segments.length,
@@ -548,6 +611,7 @@ export class BufferManager {
         : {}),
       generation: session.generation,
       ...(session.url ? { url: session.url } : {}),
+      ...(session.lowLatency ? { lowLatency: true } : {}),
       ...(Number.isFinite(this.retryLimit(session)) ? { retriesRemaining: Math.max(0, this.retryLimit(session) - session.attempts)
         + (session.fallbackHeight && !session.hlsOnly ? Math.max(0, this.adaptiveFailures - session.adaptiveAttempts) : 0) } : {}),
       ...(session.notice ? { notice: session.notice } : {}),
@@ -662,6 +726,85 @@ export class BufferManager {
       }
     })
     child.stderr?.resume()
+    if (run.lowLatency) {
+      const startSeq = run.directory !== session.directory || session.segments.length === 0
+        ? 1
+        : Math.max(1, session.nextSequence)
+      const segmenter = new LlhlsSegmenter({
+        runId: run.id,
+        directory: run.directory,
+        startSequence: startSeq,
+        now: () => this.clock.now(),
+        callbacks: {
+          onInit: info => {
+            if (!this.current(session, run) || run.publishRejected) return
+            run.pendingInit = { uri: info.uri, bytes: info.bytes }
+            run.hasVideo = info.meta.hasVideo
+            run.seenFrameMetric = info.meta.hasVideo
+            run.audioOnly = !info.meta.hasVideo && info.meta.hasAudio
+            if (run.expectVideo && run.audioOnly && !run.hasVideo) {
+              run.rtmpMissingVideo = true
+              void this.finish(session, run, 'rtmp-missing-video')
+              return
+            }
+            if (run.published && !session.staged && run.directory === session.directory) {
+              session.initBlobs.set(info.uri, info.bytes)
+              this.route.setSegment(session.role, session.generation, info.uri, info.bytes)
+            }
+          },
+          onProgress: info => {
+            if (!this.current(session, run) || run.finishing) return
+            const ts = this.clock.now()
+            if (info.hasVideo) {
+              run.hasVideo = true
+              run.seenFrameMetric = true
+              run.audioOnly = false
+            } else if (info.audioOnly) {
+              run.audioOnly = true
+            }
+            if (info.frames > run.frame) {
+              run.frame = info.frames
+              run.packetProgressed = true
+              run.packetProgressCount += 1
+              run.lastPacketProgress = ts
+            }
+            if (info.outTimeUs > run.outputTime) {
+              run.outputTime = info.outTimeUs
+              run.packetProgressed = true
+              run.packetProgressCount += 1
+              run.lastPacketProgress = ts
+            }
+            if (info.bytes > run.lastTotalSize) {
+              run.lastTotalSize = info.bytes
+              run.lastBytesProgress = ts
+            }
+            if (run.expectVideo && run.audioOnly && !run.hasVideo) {
+              run.rtmpMissingVideo = true
+              void this.finish(session, run, 'rtmp-missing-video')
+            }
+          },
+          onPart: async part => {
+            await this.handleLlhlsPart(session, run, part)
+          },
+          onSegmentSealed: async sealed => {
+            await this.handleLlhlsSealedSegment(session, run, sealed)
+          },
+          onError: reason => {
+            if (!this.current(session, run) || run.finishing) return
+            run.segmenterError = reason
+            void this.finish(session, run, `llhls-${reason}`)
+          },
+        },
+      })
+      run.segmenter = segmenter
+      child.stdout?.on('data', data => {
+        if (!this.current(session, run) || run.finishing) return
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data)
+        if (buf.byteLength > 0) run.lastBytesProgress = this.clock.now()
+        segmenter.push(buf)
+      })
+      return child
+    }
     let progress = ''
     child.stdout?.on('data', data => {
       if (!this.current(session, run) || run.finishing) return
@@ -715,6 +858,7 @@ export class BufferManager {
     if (!this.current(session)) return
     const now = this.clock.now()
     const run: Run = { id: session.nextRun++, directory: session.directory, published: false, resolved: false, exited: false, exitCode: null, exitSignal: null, finishing: false, lastSequence: -1, lastProgress: now,
+      lowLatency: false, lastPartProgress: now, pendingParts: new Map(), llPublishChain: Promise.resolve(),
       isRtmp: false, expectVideo: false, rtmpMediaHintRelaunch: false, rtmpMissingVideo: false,
       startedAt: now, lastPacketProgress: now, packetProgressed: false, packetProgressCount: 0, lastObservedBytes: 0, lastTotalSize: 0, frame: 0, outputTime: -1, hasVideo: false, seenFrameMetric: false, audioOnly: false, aacBsfIncompatible: false, stderrFailureVersion: 0, stderrFailureSealedCount: 0, proxy: false }
     session.run = run
@@ -764,11 +908,16 @@ export class BufferManager {
         run.expectVideo = Boolean(input.rtmp.expectVideo || session.rtmpExpectVideo)
         run.abort = new AbortController()
       }
-      const useFmp4 = requiresFmp4Output(input, Boolean(session.fallbackHeight))
+      const useLowLatency = shouldUseLowLatency(input, session)
+      const useFmp4 = useLowLatency || requiresFmp4Output(input, Boolean(session.fallbackHeight))
       const nextContainer: 'fmp4' | 'ts' = useFmp4 ? 'fmp4' : 'ts'
-      if (session.outputContainer !== undefined && session.outputContainer !== nextContainer) {
-        // Isolate cross-container reconnect output in its own generation directory so the active
-        // old URL keeps serving its old-container index.m3u8 until atomic route rotation.
+      run.lowLatency = useLowLatency
+      if (
+        (session.outputContainer !== undefined && session.outputContainer !== nextContainer)
+        || (session.lowLatency !== undefined && session.lowLatency !== useLowLatency)
+      ) {
+        // Isolate cross-container or LL-HLS/legacy mode switches in their own generation directory
+        // so the active old URL keeps serving untouched until atomic route rotation.
         const nextGeneration = randomUUID()
         const nextDirectory = path.join(this.sessionRoot, session.role, nextGeneration)
         await this.makeDirectoryTracked(nextDirectory)
@@ -780,7 +929,7 @@ export class BufferManager {
         run.targetGeneration = nextGeneration
       }
       let args: string[]
-      try { args = buildFfmpegArgs(input, run.directory, run.id, run.transport?.audioInput, useFmp4, !session.disableAacBsf && input.aacAdtsToAsc !== false) } catch (error) {
+      try { args = buildFfmpegArgs(input, run.directory, run.id, run.transport?.audioInput, useFmp4, !session.disableAacBsf && input.aacAdtsToAsc !== false, useLowLatency) } catch (error) {
         run.failure = classifyNetworkFailure(error, 'resolve')
         if (session.fallbackHeight || input.adaptive || input.rtmp || input.youtubeCodecFallback) await this.finish(session, run, 'invalid-buffer-input')
         else this.fail(session, 'invalid-buffer-input')
@@ -843,7 +992,24 @@ export class BufferManager {
           const resolvedVideoCodec: BufferInput['videoCodec'] = info.videoCodec === 'hevc' ? 'hevc' : undefined
           const spawnInput: BufferInput = { ...input, videoCodec: resolvedVideoCodec }
           run.videoCodec = resolvedVideoCodec
-          const spawnArgs = buildFfmpegArgs(spawnInput, run.directory, run.id, undefined, true, false)
+          const spawnLowLatency = shouldUseLowLatency(spawnInput, session)
+          run.lowLatency = spawnLowLatency
+          const needsIsolation = (session.outputContainer !== undefined && session.outputContainer !== 'fmp4')
+            || (session.lowLatency !== undefined && session.lowLatency !== spawnLowLatency)
+          if (needsIsolation && run.directory === session.directory) {
+            const nextGeneration = randomUUID()
+            const nextDirectory = path.join(this.sessionRoot, session.role, nextGeneration)
+            mkdirSync(nextDirectory, { recursive: true, mode: 0o700 })
+            run.directory = nextDirectory
+            run.targetGeneration = nextGeneration
+          } else if (!needsIsolation && run.directory !== session.directory) {
+            // Reclaim session.directory if the pre-connect estimate speculatively isolated a directory
+            // before RTMP metadata arrived, so continuous DVR history is preserved when modes match.
+            this.retireDirectoryInBackground(run.directory)
+            run.directory = session.directory
+            run.targetGeneration = undefined
+          }
+          const spawnArgs = buildFfmpegArgs(spawnInput, run.directory, run.id, undefined, true, false, spawnLowLatency)
           const child = this.spawnAndAttachFfmpeg(session, run, tool, spawnArgs, spawnInput)
           const stdin = child.stdin
           if (!stdin) {
@@ -852,7 +1018,7 @@ export class BufferManager {
           // Pending OS writes can report EPIPE after cancellation or early ffmpeg exit.
           stdin.on('error', () => {})
           mediaPipe = stdin
-          this.attachWatcher(session, run)
+          if (!spawnLowLatency) this.attachWatcher(session, run)
           return stdin
         }
         // Start polling BEFORE pullRtmp spawns FFmpeg so pre-media connection/handshake stalls stay bounded.
@@ -926,7 +1092,7 @@ export class BufferManager {
           })
       }
       this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
-      this.attachWatcher(session, run)
+      if (!run.lowLatency) this.attachWatcher(session, run)
       this.schedulePoll(session, run)
     } catch (error) {
       if (!this.current(session, run)) return
@@ -938,7 +1104,8 @@ export class BufferManager {
 
   private isReady(session: RoleSession, run: Run): boolean {
     const playable = run.hasVideo || (run.audioOnly && !run.expectVideo)
-    return playable && run.lastSequence >= 0 && session.segments.length > 0 && duration(session.segments) >= this.ready
+    const openSeconds = session.lowLatency && session.segments.length > 0 ? duration(session.openParts) : 0
+    return playable && run.lastSequence >= 0 && session.segments.length > 0 && (duration(session.segments) + openSeconds) >= this.ready
   }
 
   private schedulePoll(session: RoleSession, run: Run): void {
@@ -948,7 +1115,11 @@ export class BufferManager {
   private async poll(session: RoleSession, run: Run): Promise<void> {
     if (!this.current(session, run) || run.finishing) return
     try {
-      await this.refresh(session, run)
+      if (run.lowLatency) {
+        await this.evictDiscarded(session)
+      } else {
+        await this.refresh(session, run)
+      }
       if (!this.current(session, run) || run.finishing) return
       const now = this.clock.now()
       if (run.readBytes) {
@@ -963,9 +1134,9 @@ export class BufferManager {
       const readyBefore = (run.hasVideo || (run.audioOnly && !run.expectVideo)) && run.lastSequence >= 0
       const isReconnectOrRetry = session.segments.length > 0 || run.id > 0 || session.attempts > 0
       // Copy mode closes a segment only at the next keyframe. Active progress across
-      // bytes, pipe writes and FFmpeg packets protects slow startups and long GOPs,
-      // while a bounded idle check + sealing deadline prevent zero-config half-open
-      // runs from spinning forever without sealing a first segment.
+      // bytes, pipe writes, FFmpeg packets, and (in LL-HLS) completed sub-second parts
+      // protects slow startups and long GOPs, while an independent sealed-GOP deadline
+      // ensures active parts can never permanently mask a stalled archiver.
       const lastDuration = session.segments.at(-1)?.duration ?? 0
       const configuredStall = session.media?.stallTimeoutMs
       const configuredStartup = session.media?.startupTimeoutMs
@@ -994,12 +1165,14 @@ export class BufferManager {
         ? Math.max(
           run.startedAt,
           run.lastProgress,
+          run.lastPartProgress,
           run.lastPacketProgress,
           run.lastBytesProgress ?? run.startedAt,
           run.lastPipeWriteProgress ?? run.startedAt,
         )
         : Math.max(
           run.lastProgress,
+          run.lastPartProgress,
           run.lastPacketProgress,
           run.lastPipeWriteProgress ?? run.startedAt,
         )
@@ -1015,6 +1188,301 @@ export class BufferManager {
         this.schedulePoll(session, run)
       }
     } catch { this.fail(session, 'buffer-write-failed') }
+  }
+
+  private async handleLlhlsPart(session: RoleSession, run: Run, part: LlhlsPublishedPart): Promise<void> {
+    if (!this.current(session, run) || run.publishRejected) return
+    const now = this.clock.now()
+    run.lastPartProgress = now
+    run.lastPacketProgress = now
+    const record: LlhlsPartRecord = {
+      sequence: part.sequence,
+      partIndex: part.partIndex,
+      uri: part.uri,
+      duration: part.duration,
+      independent: part.independent,
+      byteOffset: part.byteOffset,
+      byteLength: part.byteLength,
+    }
+    // Cold-start & authorization gate: never expose any part or preload hint until this run
+    // has sealed and authorized its first full segment (`run.published === true`).
+    if (!run.published) {
+      run.pendingParts.set(part.uri, { record, bytes: part.bytes })
+      return
+    }
+    if (run.expectVideo && !run.hasVideo) return
+    session.openSequence = part.sequence
+    session.openParts.push(record)
+    session.openPartBlobs.set(part.uri, part.bytes)
+    if (!session.staged) {
+      this.route.setPart(
+        session.role,
+        session.generation,
+        part.uri,
+        { byteOffset: part.byteOffset, byteLength: part.byteLength },
+        part.bytes,
+      )
+      const content = renderLlHlsPlaylist(
+        session,
+        session.segments,
+        session.nextSequence,
+        session.removedDiscontinuities,
+        session.openSequence,
+        session.openParts,
+      )
+      this.route.setPlaylist(session.role, session.generation, content, buildLlhlsRouteState(session))
+    }
+    this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
+  }
+
+  private async handleLlhlsSealedSegment(session: RoleSession, run: Run, sealed: LlhlsSealedSegment): Promise<void> {
+    if (!this.current(session, run) || run.publishRejected) return
+    if (run.expectVideo && !run.hasVideo) {
+      await this.evictDiscarded(session)
+      return
+    }
+    const readStartVersion = run.stderrFailureVersion
+    const inCommercialBreak = run.readCommercialBreak?.() === true
+    const isolatedRotation = run.directory !== session.directory
+    const firstPublishOfRun = !run.published
+    const rejectPublish = () => {
+      run.publishRejected = true
+      run.pendingNotice = undefined
+      run.pendingParts.clear()
+      if (run.directory !== session.directory) {
+        this.retireDirectoryInBackground(run.directory)
+      }
+      if (!run.finishing) void this.finish(session, run, 'publish-rejected')
+    }
+    if (firstPublishOfRun && run.canPublishRun) {
+      let allowed = true
+      try { if (run.canPublishRun() === false) allowed = false } catch { allowed = false }
+      if (!allowed) {
+        rejectPublish()
+        await this.evictDiscarded(session)
+        return
+      }
+    }
+    const authorizePublish = (publishedUrl: string, generation: string, containerRotatedFlag: boolean): boolean => {
+      if (!firstPublishOfRun) return true
+      try {
+        if (run.canPublishRun?.() === false) return false
+        if (run.onRunPublished?.({ url: publishedUrl, generation, containerRotated: containerRotatedFlag, lowLatency: true }) === false) return false
+      } catch { /* Isolate observers. */ }
+      return true
+    }
+
+    const sealedSegment: Segment = {
+      uri: sealed.uri,
+      init: sealed.init,
+      duration: sealed.duration,
+      programDateTime: sealed.programDateTime,
+      sequence: sealed.sequence,
+      discontinuity: !isolatedRotation && run.lastSequence < 0 && session.segments.length > 0,
+      parts: sealed.parts,
+      ...(inCommercialBreak ? { commercialBreak: true } : {}),
+    }
+
+    const commitAcceptedProgress = () => {
+      session.lastPreSegmentAuthFailure = undefined
+      const now = this.clock.now()
+      run.lastProgress = now
+      run.lastPartProgress = now
+      run.firstProgress ??= now
+      if (now - run.firstProgress >= 30_000) {
+        run.stable = true
+        session.attempts = 0
+        session.adaptiveAttempts = 0
+        session.rtmpHintRelaunches = 0
+      }
+      session.youtubeCodecFallbackSteps = 0
+      session.hlsCandidateAttempts = 0
+      run.lastSequence = sealed.sequence
+      run.published = true
+      if (run.pendingNotice) {
+        session.notice = run.pendingNotice
+        run.pendingNotice = undefined
+      }
+      if (
+        run.stderrFailure
+        && !isNonRetryableStreamFailure(run.stderrFailure)
+        && run.stderrFailureVersion === readStartVersion
+      ) {
+        if (run.stderrFailureBaselineSeq === undefined) {
+          run.stderrFailureBaselineSeq = run.lastSequence
+        } else {
+          run.stderrFailureSealedCount += 1
+          if (run.stderrFailureSealedCount >= 2) {
+            run.stderrFailure = undefined
+            run.stderrFailureBaselineSeq = undefined
+            run.stderrFailureSealedCount = 0
+          }
+        }
+      }
+    }
+
+    if (isolatedRotation) {
+      const nextGeneration = run.targetGeneration ?? randomUUID()
+      const targetUrl = `app://app/buffer/${this.sessionId}/${session.role}/${nextGeneration}/index.m3u8`
+      const rotatedSegments = [sealedSegment]
+      const rotatedNextSeq = sealed.sequence + 1
+      const rotatedContent = renderLlHlsPlaylist(session, rotatedSegments, rotatedNextSeq, 0, rotatedNextSeq, [])
+      const stagedDisk = await this.stagePlaylistContent(session, run.directory, rotatedContent)
+      if (!stagedDisk || !this.current(session, run) || run.publishRejected) {
+        if (stagedDisk) await rm(stagedDisk.temporary, { force: true }).catch(() => {})
+        return
+      }
+      if (!authorizePublish(targetUrl, nextGeneration, true)) {
+        await rm(stagedDisk.temporary, { force: true }).catch(() => {})
+        rejectPublish()
+        await this.evictDiscarded(session)
+        return
+      }
+      const previousDirectory = session.directory
+      session.directory = run.directory
+      session.generation = nextGeneration
+      session.outputContainer = 'fmp4'
+      session.lowLatency = true
+      session.segments = rotatedSegments
+      session.nextSequence = rotatedNextSeq
+      session.openSequence = rotatedNextSeq
+      session.openParts = []
+      session.openPartBlobs.clear()
+      session.initBlobs.clear()
+      session.removedDiscontinuities = 0
+      session.discarded = []
+      session.retiredParts = []
+      if (run.pendingInit) session.initBlobs.set(run.pendingInit.uri, run.pendingInit.bytes)
+      commitAcceptedProgress()
+      const liveRotatedContent = renderLlHlsPlaylist(session, session.segments, session.nextSequence, 0, session.openSequence, session.openParts, true)
+      if (!session.staged) {
+        session.url = this.route.activate(session.role, session.generation, session.directory)
+        if (run.pendingInit) this.route.setSegment(session.role, session.generation, run.pendingInit.uri, run.pendingInit.bytes)
+        for (const p of sealed.parts) {
+          const cached = run.pendingParts.get(p.uri)
+          this.route.setPart(
+            session.role,
+            session.generation,
+            p.uri,
+            { segmentUri: sealed.uri, byteOffset: p.byteOffset, byteLength: p.byteLength },
+            cached?.bytes,
+          )
+        }
+        this.route.setPlaylist(session.role, session.generation, liveRotatedContent, buildLlhlsRouteState(session))
+      }
+      run.pendingParts.clear()
+      await this.commitStagedPlaylistFile(session, session.directory, stagedDisk.temporary, rotatedContent, true)
+      if (!this.current(session, run)) return
+      if (!session.staged) {
+        this.notifySnapshot(session.role, this.snapshot(session.role))
+        try { run.onUrlRotated?.(session.url!, session.generation) } catch { /* Isolate observers. */ }
+      }
+      this.retireDirectoryInBackground(previousDirectory)
+    } else {
+      const trimNow = this.clock.now()
+      const pendingSegments = [...session.segments, sealedSegment]
+      let pendingRemovedDiscontinuities = session.removedDiscontinuities
+      const pendingDiscarded: RoleSession['discarded'] = []
+      const pendingRetiredParts: { uri: string; deleteAfter: number }[] = []
+
+      let seconds = duration(pendingSegments)
+      while (pendingSegments.length > 1 && seconds - pendingSegments[0]!.duration >= this.retention) {
+        const removed = pendingSegments.shift()!
+        seconds -= removed.duration
+        if (removed.discontinuity) pendingRemovedDiscontinuities++
+        pendingDiscarded.push({ uri: removed.uri, deleteAfter: trimNow + this.deleteGraceMs })
+        for (const part of removed.parts ?? []) {
+          pendingRetiredParts.push({ uri: part.uri, deleteAfter: trimNow + this.deleteGraceMs })
+        }
+        if (removed.init && !pendingSegments.some(item => item.init === removed.init)
+          && !session.discarded.some(item => item.uri === removed.init)
+          && !pendingDiscarded.some(item => item.uri === removed.init)) {
+          pendingDiscarded.push({ uri: removed.init, deleteAfter: trimNow + this.deleteGraceMs })
+          session.initBlobs.delete(removed.init)
+        }
+      }
+
+      // Prune part-tag history beyond the newest LLHLS_PART_HISTORY_SEGMENTS sealed segments.
+      const keepPartFrom = Math.max(0, pendingSegments.length - LLHLS_PART_HISTORY_SEGMENTS)
+      for (let i = 0; i < keepPartFrom; i++) {
+        const seg = pendingSegments[i]!
+        if (seg.parts && seg.parts.length > 0) {
+          for (const part of seg.parts) {
+            pendingRetiredParts.push({ uri: part.uri, deleteAfter: trimNow + this.deleteGraceMs })
+          }
+          pendingSegments[i] = { ...seg, parts: undefined }
+        }
+      }
+
+      const nextSeq = Math.max(session.nextSequence, sealed.sequence + 1)
+      const targetUrl = session.url ?? `app://app/buffer/${this.sessionId}/${session.role}/${session.generation}/index.m3u8`
+      const diskPlaylist = renderLlHlsPlaylist(session, pendingSegments, nextSeq, pendingRemovedDiscontinuities, nextSeq, [])
+      const stagedDisk = await this.stagePlaylistContent(session, session.directory, diskPlaylist)
+      if (!stagedDisk || !this.current(session, run) || run.publishRejected) {
+        if (stagedDisk) await rm(stagedDisk.temporary, { force: true }).catch(() => {})
+        return
+      }
+      if (!authorizePublish(targetUrl, session.generation, false)) {
+        await rm(stagedDisk.temporary, { force: true }).catch(() => {})
+        rejectPublish()
+        await this.evictDiscarded(session)
+        return
+      }
+
+      session.segments = pendingSegments
+      session.outputContainer = 'fmp4'
+      session.lowLatency = true
+      session.nextSequence = nextSeq
+      session.removedDiscontinuities = pendingRemovedDiscontinuities
+      session.openSequence = nextSeq
+      session.openParts = session.openParts.filter(p => p.sequence >= nextSeq)
+      for (const p of sealed.parts) session.openPartBlobs.delete(p.uri)
+      if (pendingDiscarded.length) session.discarded.push(...pendingDiscarded)
+      if (pendingRetiredParts.length) session.retiredParts.push(...pendingRetiredParts)
+      if (run.pendingInit) session.initBlobs.set(run.pendingInit.uri, run.pendingInit.bytes)
+      commitAcceptedProgress()
+
+      if (!session.staged) {
+        if (run.pendingInit) {
+          this.route.setSegment(session.role, session.generation, run.pendingInit.uri, run.pendingInit.bytes)
+        }
+        if (firstPublishOfRun) {
+          for (const p of sealed.parts) {
+            const cached = run.pendingParts.get(p.uri)
+            this.route.setPart(
+              session.role,
+              session.generation,
+              p.uri,
+              { segmentUri: sealed.uri, byteOffset: p.byteOffset, byteLength: p.byteLength },
+              cached?.bytes,
+            )
+          }
+        } else {
+          this.route.bindSealedParts(session.role, session.generation, sealed.uri, sealed.parts.map(p => p.uri))
+        }
+        const livePlaylist = renderLlHlsPlaylist(
+          session,
+          session.segments,
+          session.nextSequence,
+          session.removedDiscontinuities,
+          session.openSequence,
+          session.openParts,
+        )
+        this.route.setPlaylist(session.role, session.generation, livePlaylist, buildLlhlsRouteState(session))
+      }
+      run.pendingParts.clear()
+
+      await this.commitStagedPlaylistFile(session, session.directory, stagedDisk.temporary, diskPlaylist, true)
+      if (!this.current(session, run)) return
+      if (!session.staged) {
+        this.notifySnapshot(session.role, this.snapshot(session.role))
+      }
+    }
+
+    if (!run.finishing || (run.exited && !run.failure && !run.stderrFailure && this.isReady(session, run))) {
+      this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
+    }
+    await this.evictDiscarded(session)
   }
   private refresh(session: RoleSession, run: Run, force = false): Promise<void> {
     if (run.refresh) {
@@ -1156,7 +1624,7 @@ export class BufferManager {
         if (!firstPublishOfRun) return true
         try {
           if (run.canPublishRun?.() === false) return false
-          if (run.onRunPublished?.({ url: publishedUrl, generation, containerRotated: containerRotatedFlag }) === false) return false
+          if (run.onRunPublished?.({ url: publishedUrl, generation, containerRotated: containerRotatedFlag, lowLatency: false }) === false) return false
         } catch { /* Isolate observers. */ }
         return true
       }
@@ -1230,6 +1698,12 @@ export class BufferManager {
         session.directory = run.directory
         session.generation = nextGeneration
         session.outputContainer = stagedContainer
+        session.lowLatency = false
+        session.openSequence = stagedNextSequence
+        session.openParts = []
+        session.openPartBlobs.clear()
+        session.initBlobs.clear()
+        session.retiredParts = []
         session.segments = stagedRotationSegments
         session.nextSequence = stagedNextSequence
         session.removedDiscontinuities = 0
@@ -1279,8 +1753,14 @@ export class BufferManager {
           await this.evictDiscarded(session)
           return
         }
+        const staleOpenUris = session.openParts.map(p => p.uri)
         session.segments = pendingSegments
         session.outputContainer = pendingOutputContainer
+        session.lowLatency = false
+        session.openSequence = pendingNextSequence
+        session.openParts = []
+        session.openPartBlobs.clear()
+        session.retiredParts = []
         session.nextSequence = pendingNextSequence
         session.removedDiscontinuities = pendingRemovedDiscontinuities
         session.generation = targetGeneration
@@ -1288,6 +1768,8 @@ export class BufferManager {
         commitAcceptedProgress()
         if (containerRotated && !session.staged) {
           session.url = this.route.activate(session.role, session.generation, session.directory)
+        } else if (!session.staged && staleOpenUris.length > 0) {
+          this.route.evictParts(session.role, session.generation, staleOpenUris)
         }
         populateSegmentCache()
         if (!session.staged) {
@@ -1328,6 +1810,16 @@ export class BufferManager {
     }
     session.discarded = retained
     for (const item of due) this.route.evictSegment(session.role, session.generation, item.uri)
+    if (session.retiredParts.length > 0) {
+      const dueParts: string[] = []
+      const retainedParts: { uri: string; deleteAfter: number }[] = []
+      for (const item of session.retiredParts) {
+        if (item.deleteAfter <= evictNow) dueParts.push(item.uri)
+        else retainedParts.push(item)
+      }
+      session.retiredParts = retainedParts
+      if (dueParts.length > 0) this.route.evictParts(session.role, session.generation, dueParts)
+    }
     if (due.length) {
       await Promise.all(due.map(async item => {
         try {
@@ -1345,6 +1837,16 @@ export class BufferManager {
       }))
     }
   }
+  private async stagePlaylistContent(
+    session: RoleSession,
+    directory: string,
+    content: string,
+  ): Promise<{ content: string; temporary: string } | undefined> {
+    if (!this.current(session)) return undefined
+    const temporary = path.join(directory, 'index.m3u8.tmp')
+    await writeFile(temporary, content, { mode: 0o600 })
+    return { content, temporary }
+  }
   private async stagePlaylistFile(
     session: RoleSession,
     directory: string,
@@ -1353,30 +1855,20 @@ export class BufferManager {
     removedDiscontinuities: number,
   ): Promise<{ content: string; temporary: string } | undefined> {
     if (!this.current(session)) return undefined
-    const target = Math.max(2, ...segments.map(segment => Math.ceil(segment.duration)))
-    const lines = ['#EXTM3U', `#EXT-X-VERSION:${segments.some(item => item.init) ? 7 : 3}`, `#EXT-X-TARGETDURATION:${target}`, `#EXT-X-MEDIA-SEQUENCE:${segments[0]?.sequence ?? nextSequence}`, `#EXT-X-DISCONTINUITY-SEQUENCE:${removedDiscontinuities}`]
-    let init: string | undefined
-    for (const segment of segments) {
-      if (segment.discontinuity) lines.push('#EXT-X-DISCONTINUITY')
-      if (segment.init && segment.init !== init) { lines.push(`#EXT-X-MAP:URI="${segment.init}"`); init = segment.init }
-      if (segment.programDateTime) lines.push(`#EXT-X-PROGRAM-DATE-TIME:${segment.programDateTime}`)
-      lines.push(`#EXTINF:${segment.duration.toFixed(6)},`, segment.uri)
-    }
-    const content = `${lines.join('\n')}\n`
-    const temporary = path.join(directory, 'index.m3u8.tmp')
-    await writeFile(temporary, content, { mode: 0o600 })
-    return { content, temporary }
+    const content = renderStandardPlaylist(segments, nextSequence, removedDiscontinuities)
+    return this.stagePlaylistContent(session, directory, content)
   }
   private async commitStagedPlaylistFile(
     session: RoleSession,
     directory: string,
     temporary: string,
     content: string,
+    preserveRamPlaylist = false,
   ): Promise<string | undefined> {
     for (let attempt = 0; this.current(session); attempt++) {
       try {
         await rename(temporary, path.join(directory, 'index.m3u8'))
-        if (directory === session.directory && !session.staged) {
+        if (!preserveRamPlaylist && directory === session.directory && !session.staged) {
           this.route.setPlaylist(session.role, session.generation, content)
         }
         return content
@@ -1421,8 +1913,28 @@ export class BufferManager {
   private async finishRun(session: RoleSession, run: Run, reason: string): Promise<void> {
     const gatewayFailureBeforeKill = run.readFailure?.()
     try {
-      if (!run.publishRejected) await this.refresh(session, run, true)
-      if (run.child && !run.exited) await this.kill(run.child)
+      if (run.lowLatency) {
+        if (run.child && !run.exited) await this.kill(run.child)
+        if (run.segmenter) {
+          if (run.publishRejected || session.cancelled) await run.segmenter.abort()
+          else await run.segmenter.finish(run.published)
+        }
+        if (this.current(session, run) && session.lowLatency && session.segments.length > 0 && !session.staged) {
+          // Clear any unsealed trailing parts and omit preload hint while disconnected/reconnecting.
+          const staleOpenUris = session.openParts.map(p => p.uri)
+          session.openParts = []
+          session.openPartBlobs.clear()
+          session.openSequence = session.nextSequence
+          if (staleOpenUris.length > 0) {
+            this.route.evictParts(session.role, session.generation, staleOpenUris)
+          }
+          const pausedContent = renderLlHlsPlaylist(session, session.segments, session.nextSequence, session.removedDiscontinuities, session.openSequence, [], false)
+          this.route.setPlaylist(session.role, session.generation, pausedContent, buildLlhlsRouteState(session))
+        }
+      } else {
+        if (!run.publishRejected) await this.refresh(session, run, true)
+        if (run.child && !run.exited) await this.kill(run.child)
+      }
       if (!this.current(session, run)) return
       await rm(path.join(run.directory, `raw_${run.id}.m3u8`), { force: true, maxRetries: 4, retryDelay: 25 }).catch(() => {})
       if (run.directory !== session.directory) {
@@ -1507,6 +2019,21 @@ export class BufferManager {
     // during muxer init. Retry immediately without that bitstream filter and without burning a reconnect slot.
     if (!run.publishRejected && run.aacBsfIncompatible && !session.disableAacBsf && !run.hasVideo && !run.audioOnly && run.lastSequence < 0) {
       session.disableAacBsf = true
+      this.emit(session, 'buffering')
+      session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session) }, 0)
+      return
+    }
+    // Experimental LL-HLS pre-publish fallback: if continuous fMP4 framing/muxing fails before any
+    // segment has published, fall back cleanly to the legacy HLS muxer without burning user retries.
+    // Never downgrade an already-published session mid-playback (preserves active rewind offset).
+    if (
+      !run.publishRejected
+      && run.lowLatency
+      && !session.disableLowLatency
+      && !session.segments.length
+      && (run.segmenterError || failure.code === 'media-format-invalid' || failure.code === 'media-codec-unsupported')
+    ) {
+      session.disableLowLatency = true
       this.emit(session, 'buffering')
       session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session) }, 0)
       return
@@ -1720,6 +2247,7 @@ export class BufferManager {
       if (bestEffort) await this.kill(session.run.child).catch(() => {})
       else await this.kill(session.run.child)
     }
+    await session.run?.segmenter?.abort().catch(() => {})
     await session.run?.finishTask?.catch(() => {})
     await session.run?.refresh?.catch(() => {})
     const directories = [...new Set([session.directory, ...(session.run?.directory ? [session.run.directory] : [])])]
@@ -2250,6 +2778,20 @@ export async function readIncrementalManifest(
   }
 }
 
+function shouldUseLowLatency(input: BufferInput, session: RoleSession): boolean {
+  if (session.disableLowLatency) return false
+  if (input.lowLatency === false) return false
+  if (input.lowLatency === true) return true
+  if (input.network?.media?.lowLatencyLocalBuffer !== true) return false
+  // Phase 1 staged rollout: automatically activate only for continuous single-input
+  // H.264/AAC (or unspecified) streams (FLV/RTMP/direct); bursty adaptive/HLS-gateway
+  // and high-profile codecs stay on legacy HLS until explicitly opted in.
+  if (input.adaptive || input.gatewayHls || input.audioUrl) return false
+  if (input.videoCodec) return false
+  if (input.audioCodec && input.audioCodec !== 'aac') return false
+  return true
+}
+
 function requiresFmp4Output(input: BufferInput, forceFmp4 = false): boolean {
   return Boolean(
     forceFmp4
@@ -2262,9 +2804,10 @@ function requiresFmp4Output(input: BufferInput, forceFmp4 = false): boolean {
   )
 }
 
-export function buildFfmpegArgs(input: BufferInput, directory: string, runId: number, audioInput = 'pipe:3', forceFmp4 = false, useAacAdtsBsf = true): string[] {
+export function buildFfmpegArgs(input: BufferInput, directory: string, runId: number, audioInput = 'pipe:3', forceFmp4 = false, useAacAdtsBsf = true, useLowLatency = false): string[] {
   if (input.adaptive && input.rtmp) throw new Error('invalid buffer input')
   const aacBsf = useAacAdtsBsf && input.aacAdtsToAsc !== false
+  const progressArgs = useLowLatency ? [] : ['-progress', 'pipe:1', '-stats_period', '0.5']
   if (input.adaptive) {
     if (!['webm', 'mp4'].includes(input.adaptive.videoContainer)) throw new Error('invalid adaptive input')
     if (audioInput !== 'pipe:3' && !/^\\\\\.\\pipe\\stream-syncer-[a-f0-9-]+$/.test(audioInput)) throw new Error('invalid audio pipe')
@@ -2273,31 +2816,33 @@ export function buildFfmpegArgs(input: BufferInput, directory: string, runId: nu
     const highBitrate = input.adaptive.height >= 2160
     const videoAnalyzeUs = highBitrate ? '2000000' : '1000000'
     const videoProbeBytes = highBitrate ? '8388608' : '4194304'
-    return ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-progress', 'pipe:1', '-stats_period', '0.5',
+    return ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', ...progressArgs,
       '-protocol_whitelist', 'pipe', '-analyzeduration', videoAnalyzeUs, '-probesize', videoProbeBytes,
       '-f', input.adaptive.videoContainer === 'webm' ? 'matroska' : 'mov', '-i', 'pipe:0',
       '-protocol_whitelist', audioInput === 'pipe:3' ? 'pipe' : 'file',
       '-analyzeduration', '1000000', '-probesize', '1048576', '-f', 'mov', '-i', audioInput,
-      '-map', '0:v:0', '-map', '1:a:0', ...hlsOutput(directory, runId, true, true, false, aacBsf)]
+      '-map', '0:v:0', '-map', '1:a:0',
+      ...(useLowLatency ? llhlsOutput(true, false, aacBsf) : hlsOutput(directory, runId, true, true, false, aacBsf))]
   }
   if (input.rtmp) {
     if (!parseRtmpUrl(input.rtmp.url).ok || (input.url && !parseRtmpUrl(input.url).ok)) throw new Error('invalid rtmp input')
     const hevc = input.videoCodec === 'hevc'
     // Always output fMP4 for RTMP (supports H.264/HEVC/AV1/VP9 and init rotation)
     // and omit `aac_adtstoasc` because FLV carries AudioSpecificConfig.
-    return ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-progress', 'pipe:1', '-stats_period', '0.5',
+    return ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', ...progressArgs,
       '-protocol_whitelist', 'pipe', '-analyzeduration', '2000000', '-probesize', '2097152',
       '-f', 'flv', '-i', 'pipe:0',
-      '-map', '0:v:0?', '-map', '0:a:0?', ...hlsOutput(directory, runId, true, false, hevc, false)]
+      '-map', '0:v:0?', '-map', '0:a:0?',
+      ...(useLowLatency ? llhlsOutput(false, hevc, false) : hlsOutput(directory, runId, true, false, hevc, false))]
   }
   const dual = Boolean(input.audioUrl)
-  const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-progress', 'pipe:1', '-stats_period', '0.5']
+  const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', ...progressArgs]
   args.push(...buildInputArgs(input.url, input))
   if (input.audioUrl) args.push(...buildInputArgs(input.audioUrl, input))
   const hevc = input.videoCodec === 'hevc'
   const eac3 = input.audioCodec === 'eac3'
   // hls.js rejects EC-3 (PMT stream type 0x87) inside MPEG-TS, and AV1/VP9/HEVC require fMP4 output.
-  const useFmp4 = requiresFmp4Output(input, forceFmp4)
+  const useFmp4 = useLowLatency || requiresFmp4Output(input, forceFmp4)
   // Only MPEG-TS / unknown ADTS inputs need aac_adtstoasc when muxing into fMP4;
   // fMP4/FLV inputs already carry AudioSpecificConfig, and E-AC-3 is rejected by aac_adtstoasc.
   const adtsToAsc = useFmp4
@@ -2305,7 +2850,10 @@ export function buildFfmpegArgs(input: BufferInput, directory: string, runId: nu
     && !eac3
     && input.inputContainer !== 'fmp4'
     && input.inputContainer !== 'flv'
-  args.push(...(dual ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0?', '-map', '0:a:0?']), ...hlsOutput(directory, runId, useFmp4, dual, hevc, adtsToAsc))
+  args.push(
+    ...(dual ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0?', '-map', '0:a:0?']),
+    ...(useLowLatency ? llhlsOutput(dual, hevc, adtsToAsc) : hlsOutput(directory, runId, useFmp4, dual, hevc, adtsToAsc)),
+  )
   return args
 }
 
@@ -2370,7 +2918,110 @@ function hlsOutput(directory: string, runId: number, fmp4: boolean, dual: boolea
     '-hls_segment_filename', segmentFilename, path.posix.join(dir, `raw_${runId}.m3u8`)]
 }
 
-function duration(segments: HlsSegment[]): number { return Math.round(segments.reduce((total, segment) => total + segment.duration, 0) * 1_000_000) / 1_000_000 }
+function llhlsOutput(dual: boolean, hevc = false, adtsToAsc = false): string[] {
+  return ['-c', 'copy', '-sn', '-dn',
+    ...(dual ? ['-thread_queue_size', '512'] : []),
+    ...(hevc ? ['-tag:v', 'hvc1'] : []),
+    ...(adtsToAsc ? ['-bsf:a', 'aac_adtstoasc'] : []),
+    '-f', 'mp4',
+    '-movflags', 'cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer',
+    '-frag_duration', '500000',
+    '-flush_packets', '1',
+    'pipe:1']
+}
+
+function renderStandardPlaylist(
+  segments: readonly Segment[],
+  nextSequence: number,
+  removedDiscontinuities: number,
+): string {
+  const target = Math.max(2, ...segments.map(segment => Math.ceil(segment.duration)))
+  const lines = [
+    '#EXTM3U',
+    `#EXT-X-VERSION:${segments.some(item => item.init) ? 7 : 3}`,
+    `#EXT-X-TARGETDURATION:${target}`,
+    `#EXT-X-MEDIA-SEQUENCE:${segments[0]?.sequence ?? nextSequence}`,
+    `#EXT-X-DISCONTINUITY-SEQUENCE:${removedDiscontinuities}`,
+  ]
+  let init: string | undefined
+  for (const segment of segments) {
+    if (segment.discontinuity) lines.push('#EXT-X-DISCONTINUITY')
+    if (segment.init && segment.init !== init) { lines.push(`#EXT-X-MAP:URI="${segment.init}"`); init = segment.init }
+    if (segment.programDateTime) lines.push(`#EXT-X-PROGRAM-DATE-TIME:${segment.programDateTime}`)
+    lines.push(`#EXTINF:${segment.duration.toFixed(6)},`, segment.uri)
+  }
+  return `${lines.join('\n')}\n`
+}
+
+function renderLlHlsPlaylist(
+  session: RoleSession,
+  segments: readonly Segment[],
+  nextSequence: number,
+  removedDiscontinuities: number,
+  openSequence: number,
+  openParts: readonly LlhlsPartRecord[],
+  includePreloadHint = Boolean(session.run?.published && !session.run?.finishing),
+): string {
+  const target = Math.max(2, ...segments.map(segment => Math.ceil(segment.duration)))
+  const partCutoff = Math.max(0, segments.length - LLHLS_PART_HISTORY_SEGMENTS)
+  let maxPartDur = LLHLS_MIN_PART_TARGET_SECONDS
+  for (let i = partCutoff; i < segments.length; i++) {
+    for (const part of segments[i]!.parts ?? []) {
+      if (part.duration > maxPartDur) maxPartDur = part.duration
+    }
+  }
+  for (const part of openParts) {
+    if (part.duration > maxPartDur) maxPartDur = part.duration
+  }
+  const partTarget = Math.min(4, Math.max(LLHLS_MIN_PART_TARGET_SECONDS, Math.ceil(maxPartDur * 100) / 100))
+  const partHoldBack = Math.max(LLHLS_MIN_HOLD_BACK_SECONDS, Number((partTarget * 3).toFixed(3)))
+  const mediaSeq = segments[0]?.sequence ?? Math.max(1, nextSequence)
+  const lines = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-INDEPENDENT-SEGMENTS',
+    `#EXT-X-TARGETDURATION:${target}`,
+    `#EXT-X-PART-INF:PART-TARGET=${partTarget.toFixed(6)}`,
+    `#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=${partHoldBack.toFixed(3)}`,
+    `#EXT-X-MEDIA-SEQUENCE:${mediaSeq}`,
+    `#EXT-X-DISCONTINUITY-SEQUENCE:${removedDiscontinuities}`,
+  ]
+  let init: string | undefined
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i]!
+    if (segment.discontinuity) lines.push('#EXT-X-DISCONTINUITY')
+    if (segment.init && segment.init !== init) { lines.push(`#EXT-X-MAP:URI="${segment.init}"`); init = segment.init }
+    if (segment.programDateTime) lines.push(`#EXT-X-PROGRAM-DATE-TIME:${segment.programDateTime}`)
+    if (i >= partCutoff && segment.parts && segment.parts.length > 0) {
+      for (const part of segment.parts) {
+        lines.push(`#EXT-X-PART:DURATION=${part.duration.toFixed(6)},URI="${part.uri}"${part.independent ? ',INDEPENDENT=YES' : ''}`)
+      }
+    }
+    lines.push(`#EXTINF:${segment.duration.toFixed(6)},`, segment.uri)
+  }
+  for (const part of openParts) {
+    lines.push(`#EXT-X-PART:DURATION=${part.duration.toFixed(6)},URI="${part.uri}"${part.independent ? ',INDEPENDENT=YES' : ''}`)
+  }
+  const activeRunId = session.run?.id
+  if (includePreloadHint && segments.length > 0 && activeRunId !== undefined) {
+    const hintSeq = Math.max(nextSequence, openSequence)
+    const hintPartIdx = openParts.length
+    lines.push(`#EXT-X-PRELOAD-HINT:TYPE=PART,URI="part_${activeRunId}_${hintSeq}_${hintPartIdx}.m4s"`)
+  }
+  return `${lines.join('\n')}\n`
+}
+
+function buildLlhlsRouteState(session: RoleSession): LlhlsRouteState {
+  const lastSealedSn = session.segments.at(-1)?.sequence ?? 0
+  return {
+    canBlockReload: Boolean(session.lowLatency && session.segments.length > 0),
+    lastSealedSn,
+    openSn: Math.max(session.nextSequence, session.openSequence),
+    openPartCount: session.openParts.length,
+  }
+}
+
+function duration(segments: readonly { duration: number }[]): number { return Math.round(segments.reduce((total, segment) => total + segment.duration, 0) * 1_000_000) / 1_000_000 }
 function commercialBreakFor(session: RoleSession): BufferCommercialBreak | undefined {
   const live = session.run && !session.run.finishing ? session.run.readCommercialBreak?.() === true : false
   const ranges: [number, number][] = []

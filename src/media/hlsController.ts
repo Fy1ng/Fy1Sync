@@ -11,7 +11,7 @@
 import type { MediaDescriptor } from '../core/types'
 import { describeLevels, type QualityOption, type RawLevel } from './quality'
 import { errorDetails, type ErrorDetails } from '../core/errorDetails'
-import type { HlsConfig, Loader, LoaderCallbacks, LoaderConfiguration, PlaylistLoaderContext } from 'hls.js'
+import type { HlsConfig, LevelDetails, Loader, LoaderCallbacks, LoaderConfiguration, Part, PlaylistLoaderContext } from 'hls.js'
 
 export type AttachMode = 'native' | 'hlsjs'
 
@@ -35,7 +35,7 @@ export interface PlayingFragment {
 export interface AttachHandlers {
   onPlayingContinuity?: (cc: number) => void
   onPlayingFragment?: (fragment: PlayingFragment) => void
-  onPlaylist?: (start: number | null, end: number | null, segmentDuration?: number | null) => void
+  onPlaylist?: (start: number | null, end: number | null, segmentDuration?: number | null, partTargetDuration?: number | null) => void
   onFragment?: (phase: 'loading' | 'loaded' | 'buffered', elapsedMs: number, start: number, end: number, loadMs: number | null) => void
   onDiagnosticError?: (type: string, details: string) => void
   onLevelSwitching?: () => void
@@ -49,6 +49,8 @@ export interface AttachHandlers {
   onMediaReset?: () => void
   /** Fired only after this attachment resumes usable media after a recovery. */
   onRecovered?: () => void
+  /** Fired when a deliberately rewound playhead slides past the DVR window start and is paused to prevent live jump. */
+  onRewindWindowExpired?: (info: { currentTime: number; windowStart: number }) => void
 }
 
 export interface MediaAttachment {
@@ -60,6 +62,8 @@ export interface MediaAttachment {
    * which is also where it starts a live stream. null for VOD and native playback.
    */
   livePosition(): number | null
+  /** Resume HLS loading if it was paused by a rewind-window-expiry guard. */
+  resumeLoad?(startPosition?: number): void
   destroy(): void
 }
 
@@ -299,18 +303,55 @@ export async function attachMedia(
     }
   } : undefined
   const maxRecoveries = localBuffer ? 12 : MAX_HLS_RECOVERIES
+  let lowLatencyLocal = localBuffer && descriptor.lowLatency === true
+  if (
+    localBuffer
+    && descriptor.lowLatency === undefined
+    && typeof fetch === 'function'
+    && video.ownerDocument?.defaultView?.location?.protocol === 'app:'
+  ) {
+    // In real Electron `app://` windows (e.g. popout/PiP/direct `/buffer/` loads) where `descriptor.lowLatency`
+    // was not pre-populated, do a fast non-blocking in-RAM HEAD check for the LL-HLS capability header.
+    const probeController = new AbortController()
+    const onParentAbort = () => probeController.abort()
+    if (signal?.aborted) probeController.abort()
+    signal?.addEventListener('abort', onParentAbort, { once: true })
+    let probeTimer: ReturnType<typeof setTimeout> | null = null
+    try {
+      const probe = fetch(descriptor.url, { method: 'HEAD', cache: 'no-store', signal: probeController.signal })
+        .then(res => res.headers.get('x-fy1-llhls') === '1')
+        .catch(() => false)
+      const timeout = new Promise<boolean>(resolve => {
+        probeTimer = setTimeout(() => {
+          probeController.abort()
+          resolve(false)
+        }, 300)
+      })
+      const detected = await Promise.race([probe, timeout, owner.cancelled.then(() => false)])
+      if (!owner.current()) return emptyAttachment()
+      lowLatencyLocal = detected === true
+    } catch {
+      lowLatencyLocal = false
+    } finally {
+      if (probeTimer !== null) clearTimeout(probeTimer)
+      probeController.abort()
+      signal?.removeEventListener('abort', onParentAbort)
+    }
+  }
   const hls = new Hls({
     ...(localPlaylistLoader ? { pLoader: localPlaylistLoader } : {}),
-    // Low latency is not the goal: a stable, seekable buffer is, while keeping MSE bytes
-    // under Chromium's SourceBuffer quota so 4K/1440p streams avoid QuotaExceededError stalls.
-    lowLatencyMode: false,
+    // In experimental LL-HLS mode, omit both liveSyncDurationCount and liveMaxLatencyDurationCount
+    // (hls.js 1.6 validates them as a pair and otherwise overrides playlist PART-HOLD-BACK).
+    // Default liveMaxLatencyDurationCount stays Infinity and maxLiveSyncPlaybackRate stays 1,
+    // so deliberately rewound playback never auto-catches up or alters playbackRate.
+    lowLatencyMode: lowLatencyLocal,
     backBufferLength: initialLimits.backBufferLength,
-    // A deliberately rewound local live buffer must never catch up automatically.
-    // Align startup live holdback (~1.65 segments) with our adaptive live sync margin
-    // (1.5 * seg + 0.5) and YouTube's 8 s pre-buffer so streams start inside live tolerance
-    // instead of immediately reporting a false multi-second lag.
-    liveSyncDurationCount: localBuffer ? 1.65 : 2,
-    liveMaxLatencyDurationCount: Infinity,
+    ...(lowLatencyLocal
+      ? {}
+      : {
+          liveSyncDurationCount: localBuffer ? 1.65 : 2,
+          liveMaxLatencyDurationCount: Infinity,
+        }),
     maxLiveSyncPlaybackRate: 1,
     maxBufferLength: initialLimits.maxBufferLength,
     maxMaxBufferLength: initialLimits.maxMaxBufferLength,
@@ -593,16 +634,159 @@ export async function attachMedia(
   if (Hls.Events.AUDIO_TRACK_SWITCHED) {
     hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_event, data) => syncAudioTrackSelection(data as { id?: number; url?: string }))
   }
-  hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
-    if (!owner.current()) return
-    handlers.onLiveHint?.(Boolean(data.details.live))
-    const fragments = data.details.fragments ?? []
+  let currentPlayingFragment: PlayingFragment | null = null
+  let rewindWindowExpired = false
+  let enteredLiveWindow = false
+  let rewindExpiredWindowStart: number | null = null
+  let lastKnownWindowStart: number | null = null
+  let lastKnownWindowEnd: number | null = null
+  const resumeExpiredLoad = (startPosition?: number): void => {
+    if (!owner.current() || !rewindWindowExpired) return
+    rewindWindowExpired = false
+    rewindExpiredWindowStart = null
+    const target = typeof startPosition === 'number' && Number.isFinite(startPosition)
+      ? startPosition
+      : (Number.isFinite(video.currentTime) ? video.currentTime : -1)
+    // If the user explicitly catches up near/beyond the stale window end, reload at the live edge (-1);
+    // otherwise resume loading from the explicit target position inside the window.
+    const loadFrom = lastKnownWindowEnd !== null && target >= lastKnownWindowEnd - 3 ? -1 : target
+    hls.startLoad(loadFrom)
+    handlers.onRecovered?.()
+  }
+  const onSeekingWhileExpired = (): void => {
+    if (!owner.current() || !rewindWindowExpired) return
+    if (lastKnownWindowStart !== null && Number.isFinite(video.currentTime) && video.currentTime < lastKnownWindowStart - 0.25) {
+      return
+    }
+    resumeExpiredLoad(video.currentTime)
+  }
+  video.addEventListener('seeking', onSeekingWhileExpired)
+  owner.cleanups.push(() => video.removeEventListener('seeking', onSeekingWhileExpired))
+
+  const tryTriggerRewindWindowExpiry = (details: Partial<LevelDetails>): boolean => {
+    const fragments = details.fragments ?? []
     const first = fragments[0]
     const last = fragments.at(-1)
+    const windowStart = typeof details.fragmentStart === 'number' && Number.isFinite(details.fragmentStart)
+      ? details.fragmentStart
+      : first?.start
+    const computedEnd = typeof details.edge === 'number' && Number.isFinite(details.edge)
+      ? details.edge
+      : (last ? last.start + last.duration : null)
+    if (windowStart !== undefined) lastKnownWindowStart = windowStart
+    if (computedEnd !== null) lastKnownWindowEnd = computedEnd
+    if (
+      details.live
+      && windowStart !== undefined
+      && computedEnd !== null
+      && Number.isFinite(video.currentTime)
+      && video.currentTime >= windowStart - 0.5
+      && video.currentTime <= computedEnd + 1
+    ) {
+      enteredLiveWindow = true
+    }
+    // Guard deliberately rewound or paused playback BEFORE hls.js StreamController.synchronizeToLiveEdge()
+    // can overwrite video.currentTime to liveSyncPosition when the playhead slides past the DVR window start.
+    // Note: hls.js's synchronizeToLiveEdge does not check video.paused, so this guard must cover both
+    // active playback and paused states whenever readyState < HAVE_ENOUGH_DATA.
+    if (
+      details.live
+      && windowStart !== undefined
+      && computedEnd !== null
+      && Number.isFinite(video.currentTime)
+      && !video.seeking
+      && video.readyState > 0
+      && video.readyState < video.HAVE_ENOUGH_DATA
+      && (enteredLiveWindow || video.currentTime > 0.5)
+      && computedEnd - video.currentTime > 6
+      && windowStart > video.currentTime + 0.25
+    ) {
+      const alreadyExpired = rewindWindowExpired
+      rewindWindowExpired = true
+      if (!video.paused) video.pause()
+      if (!alreadyExpired) hls.stopLoad()
+      if (rewindExpiredWindowStart === null || Math.abs(windowStart - rewindExpiredWindowStart) > 0.5) {
+        rewindExpiredWindowStart = windowStart
+        handlers.onRewindWindowExpired?.({ currentTime: video.currentTime, windowStart })
+      }
+      return true
+    }
+    if (windowStart !== undefined && Number.isFinite(video.currentTime) && video.currentTime >= windowStart) {
+      rewindExpiredWindowStart = null
+    }
+    return false
+  }
+
+  // Intercept hls.js's internal StreamController.synchronizeToLiveEdge() because hls.js registers its own
+  // LEVEL_LOADED handler during `new Hls(...)` before our listeners run, and synchronizeToLiveEdge() can
+  // snap media.currentTime to liveSyncPosition even while video.paused === true.
+  const streamController = (hls as unknown as {
+    streamController?: { synchronizeToLiveEdge?: (details: LevelDetails) => void }
+  }).streamController
+  if (streamController && typeof streamController.synchronizeToLiveEdge === 'function') {
+    const origSynchronizeToLiveEdge = streamController.synchronizeToLiveEdge.bind(streamController)
+    streamController.synchronizeToLiveEdge = (levelDetails: LevelDetails) => {
+      if (!owner.current()) return
+      if (rewindWindowExpired || tryTriggerRewindWindowExpiry(levelDetails)) return
+      origSynchronizeToLiveEdge(levelDetails)
+    }
+  }
+
+  hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+    if (!owner.current()) return
+    const details = data.details as Partial<LevelDetails>
+    handlers.onLiveHint?.(Boolean(details.live))
+    const fragments = details.fragments ?? []
+    const first = fragments[0]
+    const last = fragments.at(-1)
+    const computedEnd = typeof details.edge === 'number' && Number.isFinite(details.edge)
+      ? details.edge
+      : (last ? last.start + last.duration : null)
+    const partTarget = lowLatencyLocal
+      && typeof details.partTarget === 'number'
+      && Number.isFinite(details.partTarget)
+      && details.partTarget > 0
+      ? Math.round(details.partTarget * 1000) / 1000
+      : null
+
+    // Fallback check for environments/mocks without an exposed streamController wrapper.
+    tryTriggerRewindWindowExpiry(details)
+
+    // Keep the active parent fragment's duration up to date as additional LL-HLS parts arrive
+    // for the same SN, so CastPlaybackAnchor never sees a stale truncated 0.5 s duration.
+    if (currentPlayingFragment) {
+      let updatedDuration = currentPlayingFragment.duration
+      const matchedFrag = fragments.find(f => f.sn === currentPlayingFragment!.sn && f.cc === currentPlayingFragment!.cc)
+      if (matchedFrag && Number.isFinite(matchedFrag.duration) && matchedFrag.duration > updatedDuration) {
+        updatedDuration = matchedFrag.duration
+      }
+      const partList = details.partList as Part[] | null | undefined
+      if (Array.isArray(partList) && partList.length > 0) {
+        let partSum = 0
+        for (const part of partList) {
+          const parent = part.fragment
+          if (parent && parent.sn === currentPlayingFragment.sn && parent.cc === currentPlayingFragment.cc) {
+            if (typeof part.duration === 'number' && Number.isFinite(part.duration) && part.duration > 0) {
+              partSum += part.duration
+            }
+            if (typeof parent.duration === 'number' && Number.isFinite(parent.duration) && parent.duration > updatedDuration) {
+              updatedDuration = parent.duration
+            }
+          }
+        }
+        if (partSum > updatedDuration) updatedDuration = partSum
+      }
+      if (updatedDuration > currentPlayingFragment.duration + 1e-4) {
+        currentPlayingFragment = { ...currentPlayingFragment, duration: updatedDuration }
+        handlers.onPlayingFragment?.(currentPlayingFragment)
+      }
+    }
+
     handlers.onPlaylist?.(
       first?.start ?? null,
-      last ? last.start + last.duration : null,
-      observedSegmentDuration(fragments, data.details.targetduration),
+      computedEnd,
+      observedSegmentDuration(fragments, details.targetduration),
+      partTarget,
     )
   })
   hls.on(Hls.Events.FRAG_CHANGED, (_event, data) => {
@@ -616,12 +800,13 @@ export async function attachMedia(
       && data.frag.duration > 0
       && Number.isFinite(data.frag.cc)
     ) {
-      handlers.onPlayingFragment?.({
+      currentPlayingFragment = {
         sn: data.frag.sn,
         start: data.frag.start,
         duration: data.frag.duration,
         cc: data.frag.cc,
-      })
+      }
+      handlers.onPlayingFragment?.(currentPlayingFragment)
     }
   })
   hls.on(Hls.Events.LEVEL_SWITCHING, () => {
@@ -648,7 +833,12 @@ export async function attachMedia(
     fragmentPhase('loaded', data.frag)
     if (!owner.current() || data.frag.type !== 'main' || data.frag.sn === 'initSegment') return
     const bytes = data.payload?.byteLength ?? 0
-    const duration = data.frag.duration
+    // In LL-HLS mode, a partial segment payload carries only the part's duration, not the parent
+    // fragment's full GOP duration. Using part.duration prevents underestimating 4K bitrates.
+    const partDur = (data as { part?: { duration?: number } }).part?.duration
+    const duration = typeof partDur === 'number' && Number.isFinite(partDur) && partDur > 0
+      ? partDur
+      : data.frag.duration
     if (bytes > 0 && Number.isFinite(duration) && duration >= 0.25) {
       const sampleBps = (bytes * 8) / duration
       if (Number.isFinite(sampleBps) && sampleBps > 0 && sampleBps <= 200_000_000) {
@@ -751,6 +941,9 @@ export async function attachMedia(
       if (!owner.current()) return null
       const position = hls.liveSyncPosition
       return position !== null && Number.isFinite(position) ? position : null
+    },
+    resumeLoad(startPosition?: number) {
+      resumeExpiredLoad(startPosition)
     },
     destroy: owner.destroy,
   }

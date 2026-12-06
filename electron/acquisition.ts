@@ -1179,7 +1179,7 @@ export class Acquisition implements AcquisitionService {
           }
           return true
         }
-        const applyPublishedRun = (publishedUrl: string, routeGen: string, containerRotated: boolean): boolean => {
+        const applyPublishedRun = (publishedUrl: string, routeGen: string, containerRotated: boolean, lowLatency?: boolean): boolean => {
           if (!canPublishRun()) {
             return false
           }
@@ -1214,7 +1214,10 @@ export class Acquisition implements AcquisitionService {
           active.lastDeterministicRefusal = undefined
           const prev = active.publicStream
           const rotated = containerRotated || prev.url !== publishedUrl
-          const codecChanged = prev.videoCodec !== selection.stream.videoCodec || prev.audioCodec !== selection.stream.audioCodec
+          const nextLowLatency = lowLatency !== undefined ? lowLatency : Boolean(this.deps.buffer.stateOf?.(role)?.lowLatency)
+          const codecChanged = prev.videoCodec !== selection.stream.videoCodec
+            || prev.audioCodec !== selection.stream.audioCodec
+            || Boolean(prev.lowLatency) !== nextLowLatency
           if (rotated || codecChanged) {
             active.bufferGeneration = ++this.bufferGenerationSequence
             if (rotated) active.bufferRouteGeneration = routeGen
@@ -1229,6 +1232,7 @@ export class Acquisition implements AcquisitionService {
             active.bufferGeneration,
             nextNotes,
             active.generation,
+            nextLowLatency,
           )
           const changed = rotated
             || codecChanged
@@ -1340,8 +1344,8 @@ export class Acquisition implements AcquisitionService {
             network: runNetwork,
             proxyUrl: '',
             canPublishRun,
-            onRunPublished: ({ url: publishedUrl, generation: routeGen, containerRotated }) =>
-              applyPublishedRun(publishedUrl, routeGen, containerRotated),
+            onRunPublished: ({ url: publishedUrl, generation: routeGen, containerRotated, lowLatency }) =>
+              applyPublishedRun(publishedUrl, routeGen, containerRotated, lowLatency),
             onUrlRotated: (rotatedUrl, routeGen) => {
               const active = this.activeSlots.get(role)
               if (active && active.selection === selection && active.publicStream.url === rotatedUrl) return
@@ -1377,8 +1381,8 @@ export class Acquisition implements AcquisitionService {
             ? { preSegmentAuthLimit: Math.min(Math.max(1, runResolvedStream.cdnLineCount ?? 1), MAX_HUYA_PRE_SEGMENT_CDNS) }
             : {}),
           canPublishRun,
-          onRunPublished: ({ url: publishedUrl, generation: routeGen, containerRotated }) =>
-            applyPublishedRun(publishedUrl, routeGen, containerRotated),
+          onRunPublished: ({ url: publishedUrl, generation: routeGen, containerRotated, lowLatency }) =>
+            applyPublishedRun(publishedUrl, routeGen, containerRotated, lowLatency),
           onUrlRotated: (rotatedUrl, routeGen) => {
             const active = this.activeSlots.get(role)
             if (active && active.selection === selection && active.publicStream.url === rotatedUrl) return
@@ -1582,7 +1586,8 @@ export class Acquisition implements AcquisitionService {
         selection.quality = selection.stream.quality ?? attemptQuality
         selection.stream = { ...selection.stream, notes }
         const bufferGeneration = ++this.bufferGenerationSequence
-        const publicSelection = toPublicStream(selection.stream, localUrl, bufferGeneration, notes, generation)
+        const liveLowLatency = Boolean(this.deps.buffer.stateOf?.(role)?.lowLatency)
+        const publicSelection = toPublicStream(selection.stream, localUrl, bufferGeneration, notes, generation, liveLowLatency)
         this.activeSlots.set(role, {
           generation,
           bufferGeneration,
@@ -2932,6 +2937,7 @@ function bufferStreamMetadata(stream: ResolvedStream): BufferStreamMetadata {
     ...(stream.qualities ? { qualities: structuredClone(stream.qualities) } : {}),
     ...(stream.bufferGeneration !== undefined ? { bufferGeneration: stream.bufferGeneration } : {}),
     ...(stream.producerId !== undefined ? { producerId: stream.producerId } : {}),
+    ...(stream.lowLatency ? { lowLatency: true } : {}),
     ...(stream.notes !== undefined ? { notes: sanitizeStreamNotes(stream.notes) } : {}),
   }
 }
@@ -2942,6 +2948,7 @@ function toPublicStream(
   bufferGeneration: number,
   notes: string[],
   producerId: number,
+  lowLatency?: boolean,
 ): ResolvedStream {
   const {
     headers: _headers,
@@ -2960,6 +2967,7 @@ function toPublicStream(
     requiresProxy: false,
     bufferGeneration,
     producerId,
+    ...(lowLatency ? { lowLatency: true } : {}),
     notes,
   }
 }
