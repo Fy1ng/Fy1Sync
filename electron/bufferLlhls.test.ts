@@ -1,11 +1,15 @@
+import { execFileSync, spawn as spawnChild } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BufferManager, buildFfmpegArgs, type BufferChild, type BufferState } from './bufferManager'
 import { BufferRoute } from './bufferRoute'
+import { LlhlsSegmenter } from './llhlsSegmenter'
+import { locateTool } from './toolLocator'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 
 const tempDirs: string[] = []
@@ -392,7 +396,7 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
     await manager.dispose()
   })
 
-  it('keeps bursty adaptive, gateway HLS, and non-H.264/E-AC-3 inputs on legacy HLS during Phase 1 rollout', async () => {
+  it('enables LL-HLS with hvc1 for continuous HEVC+AAC FLV while keeping AV1/VP9/E-AC-3/gateway HLS on legacy HLS', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-llgate-'))
     tempDirs.push(root)
     const spawnArgs: string[][] = []
@@ -406,6 +410,7 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
       killTree: async child => { child.kill() },
     })
 
+    // Continuous HEVC+AAC FLV activates LL-HLS with -tag:v hvc1 and no aac_adtstoasc
     await manager.start('official', async () => ({
       url: 'https://live.example.com/hevc.flv',
       inputContainer: 'flv',
@@ -416,7 +421,25 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
       } as never,
     }))
     await vi.waitFor(() => expect(spawnArgs).toHaveLength(1))
-    expect(spawnArgs[0]).toContain('-hls_time')
+    expect(spawnArgs[0]).toContain('cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer')
+    expect(spawnArgs[0]).toContain('-tag:v')
+    expect(spawnArgs[0]).toContain('hvc1')
+    expect(spawnArgs[0]).not.toContain('aac_adtstoasc')
+
+    // AV1 and E-AC-3 stay on legacy HLS during Phase 1 rollout
+    await manager.start('commentary', async () => ({
+      url: 'https://live.example.com/hevc-dolby.flv',
+      inputContainer: 'flv',
+      videoCodec: 'hevc',
+      audioCodec: 'eac3',
+      network: {
+        media: { ...DEFAULT_MEDIA_NETWORK, lowLatencyLocalBuffer: true },
+        policy: {} as never,
+      } as never,
+    }))
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(2))
+    expect(spawnArgs[1]).toContain('-hls_time')
+    expect(spawnArgs[1]).not.toContain('cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer')
     await manager.dispose()
   })
 
@@ -445,8 +468,8 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
       return {
         url: 'https://live.example.com/stream.flv',
         inputContainer: 'flv',
-        // Run 1 is H.264 LL-HLS; Run 2 & Run 3 switch to HEVC legacy fMP4 HLS
-        ...(resolveCount >= 2 ? { videoCodec: 'hevc' as const } : {}),
+        // Run 1 is H.264 LL-HLS; Run 2 & Run 3 switch to AV1 legacy fMP4 HLS
+        ...(resolveCount >= 2 ? { videoCodec: 'av1' as const } : {}),
         network: {
           media: { ...DEFAULT_MEDIA_NETWORK, lowLatencyLocalBuffer: true },
           policy: {} as never,
@@ -516,4 +539,124 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
 
     await manager.dispose()
   })
+
+  it('remuxes real Enhanced FLV and CodecID-12 FLV HEVC+AAC streams into hvc1 init, sub-second parts, and GOP-sealed segments', async () => {
+    const ffmpeg = await locateTool('ffmpeg').catch(() => null)
+    let fixtureFfmpeg: string | null = null
+    for (const candidate of [ffmpeg, 'ffmpeg']) {
+      if (!candidate) continue
+      try {
+        const encoders = execFileSync(candidate, ['-hide_banner', '-encoders'], { windowsHide: true, encoding: 'utf8', timeout: 5_000 })
+        if (encoders.includes('libx265')) { fixtureFfmpeg = candidate; break }
+      } catch { /* try next candidate */ }
+    }
+    if (!ffmpeg || !fixtureFfmpeg) return
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'fy1-llhevc-real-'))
+    tempDirs.push(dir)
+
+    // Generate 5s 2s-GOP HEVC+AAC Enhanced FLV sample
+    const eflv = path.join(dir, 'hevc_2s_gop.flv')
+    execFileSync(fixtureFfmpeg, [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=5',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=5',
+      '-c:v', 'libx265', '-x265-params', 'log-level=error:keyint=60:min-keyint=60:scenecut=0',
+      '-c:a', 'aac', '-b:a', '96k', '-f', 'flv', eflv,
+    ], { cwd: dir, windowsHide: true, timeout: 25_000, stdio: 'pipe' })
+
+    // Also build a legacy Chinese-platform CodecID-12 HEVC FLV variant from the same stream
+    const toCodecId12Flv = (buf: Buffer) => {
+      const out = [buf.subarray(0, 9), buf.subarray(9, 13)]
+      let pos = 13
+      while (pos + 11 <= buf.length) {
+        const tagType = buf[pos]!
+        const dataSize = (buf[pos + 1]! << 16) | (buf[pos + 2]! << 8) | buf[pos + 3]!
+        const ts = buf.subarray(pos + 4, pos + 8)
+        const streamId = buf.subarray(pos + 8, pos + 11)
+        const body = buf.subarray(pos + 11, pos + 11 + dataSize)
+        pos += 11 + dataSize + 4
+        let next = body
+        if (tagType === 9 && body.length >= 5 && (body[0]! & 0x80)) {
+          const ft = (body[0]! >> 4) & 0x07
+          const pt = body[0]! & 0x0f
+          if (pt === 0) next = Buffer.concat([Buffer.from([(ft << 4) | 12, 0, 0, 0, 0]), body.subarray(5)])
+          else if (pt === 1) next = Buffer.concat([Buffer.from([(ft << 4) | 12, 1]), body.subarray(5)])
+          else if (pt === 3) next = Buffer.concat([Buffer.from([(ft << 4) | 12, 1, 0, 0, 0]), body.subarray(5)])
+          else if (pt === 2) next = Buffer.from([(ft << 4) | 12, 2, 0, 0, 0])
+        }
+        const hdr = Buffer.alloc(11)
+        hdr[0] = tagType
+        hdr[1] = (next.length >> 16) & 0xff
+        hdr[2] = (next.length >> 8) & 0xff
+        hdr[3] = next.length & 0xff
+        ts.copy(hdr, 4)
+        streamId.copy(hdr, 8)
+        const prev = Buffer.alloc(4)
+        prev.writeUInt32BE(11 + next.length, 0)
+        out.push(hdr, next, prev)
+      }
+      return Buffer.concat(out)
+    }
+    const c12flv = path.join(dir, 'hevc_c12.flv')
+    await writeFile(c12flv, toCodecId12Flv(await readFile(eflv)))
+
+    for (const [idx, flvPath] of [eflv, c12flv].entries()) {
+      const outDir = path.join(dir, `out-${idx}`)
+      await mkdir(outDir, { recursive: true })
+      let initBytes: Uint8Array | null = null
+      const parts: Array<{ sequence: number; partIndex: number; duration: number; independent: boolean }> = []
+      const sealed: Array<{ sequence: number; duration: number; uri: string; partCount: number }> = []
+      let segError: string | null = null
+
+      const segmenter = new LlhlsSegmenter({
+        directory: outDir,
+        runId: idx,
+        startSequence: 1,
+        callbacks: {
+          onInit: info => { initBytes = info.bytes },
+          onPart: part => {
+            parts.push({
+              sequence: part.sequence,
+              partIndex: part.partIndex,
+              duration: part.duration,
+              independent: part.independent,
+            })
+          },
+          onSegmentSealed: seg => {
+            sealed.push({ sequence: seg.sequence, duration: seg.duration, uri: seg.uri, partCount: seg.parts.length })
+          },
+          onError: reason => { segError = reason },
+        },
+      })
+
+      const args = buildFfmpegArgs(
+        { url: pathToFileURL(flvPath).href, realtime: true, videoCodec: 'hevc', inputContainer: 'flv' },
+        outDir,
+        idx,
+        undefined,
+        true,
+        true,
+        true,
+      ).filter(arg => arg !== '-re')
+
+      const child = spawnChild(ffmpeg, args, { cwd: outDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      let stderrText = ''
+      child.stderr.on('data', chunk => { stderrText += String(chunk) })
+      child.stdout.on('data', chunk => { segmenter.push(chunk as Buffer) })
+      const exitCode = await new Promise<number | null>(resolve => child.once('close', code => resolve(code)))
+      await segmenter.finish(true)
+
+      expect(exitCode, stderrText).toBe(0)
+      expect(segError).toBeNull()
+      expect(initBytes).not.toBeNull()
+      expect(Buffer.from(initBytes!).includes(Buffer.from('hvc1'))).toBe(true)
+      // 5s of 2s-GOP HEVC must yield multiple sub-second (~0.5s) parts and >= 2 GOP-sealed segments
+      expect(parts.length).toBeGreaterThanOrEqual(6)
+      expect(parts.some(p => p.independent)).toBe(true)
+      expect(parts.some(p => !p.independent)).toBe(true)
+      expect(sealed.length).toBeGreaterThanOrEqual(2)
+      expect(sealed[0]!.partCount).toBeGreaterThanOrEqual(3)
+    }
+  }, 30_000)
 })

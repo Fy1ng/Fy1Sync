@@ -2783,11 +2783,11 @@ function shouldUseLowLatency(input: BufferInput, session: RoleSession): boolean 
   if (input.lowLatency === false) return false
   if (input.lowLatency === true) return true
   if (input.network?.media?.lowLatencyLocalBuffer !== true) return false
-  // Phase 1 staged rollout: automatically activate only for continuous single-input
-  // H.264/AAC (or unspecified) streams (FLV/RTMP/direct); bursty adaptive/HLS-gateway
-  // and high-profile codecs stay on legacy HLS until explicitly opted in.
+  // Phase 1 staged rollout: automatically activate for continuous single-input
+  // H.264/HEVC + AAC (or unspecified) streams (FLV/RTMP/direct); bursty adaptive/HLS-gateway,
+  // AV1/VP9, and E-AC-3 stay on legacy HLS until explicitly opted in.
   if (input.adaptive || input.gatewayHls || input.audioUrl) return false
-  if (input.videoCodec) return false
+  if (input.videoCodec && input.videoCodec !== 'hevc') return false
   if (input.audioCodec && input.audioCodec !== 'aac') return false
   return true
 }
