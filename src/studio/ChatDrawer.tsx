@@ -300,7 +300,7 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
                   close={() => closeRowMenu(activeMenu.seq)}
                   onReply={() => {
                     if (rowMenuRef.current?.seq !== activeMenu.seq) return
-                    composer.reply(activeMenu.message.user)
+                    composer.reply(activeMenu.message.user, activeMenu.message.text)
                     closeRowMenu(activeMenu.seq)
                   }}
                 />

@@ -85,6 +85,9 @@ function Probe(): React.ReactNode {
       <button type="button" onClick={() => composer.setDraft('测试\u0000')}>draft-invalid</button>
       <button type="button" onClick={() => void composer.sendDraft()}>send</button>
       <button type="button" onClick={() => void composer.repeat('原文')}>repeat</button>
+      <button type="button" onClick={() => composer.reply('观众甲', '这波太帅了')}>reply-first</button>
+      <button type="button" onClick={() => composer.reply('观众乙', '确实')}>reply-second</button>
+      <button type="button" onClick={() => composer.reply('观众甲', '坏\n内容')}>reply-invalid</button>
       <button type="button" onClick={() => actions.mute({ id: 'm', text: '刷屏', user: '某观众', color: '', scheduleTime: 0, receivedAt: 0, room: '288016', sender: { uid: '42' } })}>mute</button>
     </>
   )
@@ -442,6 +445,22 @@ describe('the studio send box', () => {
     expect(credentialProblem(['acf_auth_wl', 'acf_dmjwt_token'])).toContain('登录凭证')
     expect(credentialProblem([])).toContain('登录信息')
     expect(credentialProblem(['acf_did', 'dy_did'])).not.toMatch(/acf_|dy_/)
+  })
+
+  it('fills quoted reply draft as @nickname：danmaku with Chinese colon and replaces cleanly when replying to another message', async () => {
+    const session = await connectedSession()
+    renderProbe(session)
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('ready'))
+
+    fireEvent.click(screen.getByRole('button', { name: 'reply-first' }))
+    expect(screen.getByTestId('draft')).toHaveTextContent('@观众甲：这波太帅了')
+
+    fireEvent.click(screen.getByRole('button', { name: 'reply-second' }))
+    expect(screen.getByTestId('draft')).toHaveTextContent('@观众乙：确实')
+
+    fireEvent.click(screen.getByRole('button', { name: 'reply-invalid' }))
+    expect(screen.getByTestId('draft')).toHaveTextContent('@观众乙：确实')
+    await waitFor(() => expect(session.snapshot.notices.some(n => n.kind === 'warn' && n.text.includes('不支持的字符'))).toBe(true))
   })
 
   it('says a missing room echo is not proof of being blocked', () => {

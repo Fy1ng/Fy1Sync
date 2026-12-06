@@ -62,7 +62,7 @@ export function composeMessage(text: string, options: { affixes?: MessageAffixes
 
 export function buildReplyDraft(username: string, quotedText: string): string {
   if (!textValid(username, 64)) throw new MessageCompositionError('invalid-text')
-  return composeMessage('@' + username + ': ' + quotedText, { mode: 'repeat' })
+  return composeMessage('@' + username + '：' + quotedText, { mode: 'repeat' })
 }
 
 export const LOCAL_MESSAGE_TEMPLATES = {

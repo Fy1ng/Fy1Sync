@@ -553,7 +553,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
             onClick={() => { void composer.repeat(message.text); release() }}>+1</button>}
           {writes && !readOnly && repeatProblem && composer.repeatErrorDetail(message.text) && <ErrorDetailsButton error={composer.repeatErrorDetail(message.text)} />}
           {writes && !readOnly && <button type="button" disabled={!composer.canEdit} title={composer.canEdit ? `回复 ${message.user}` : '连接弹幕并登录斗鱼后可回复'}
-            onClick={() => { composer.reply(message.user); onReply(); release() }}>回复</button>}
+            onClick={() => { composer.reply(message.user, message.text); onReply(); release() }}>回复</button>}
           {canBilibiliRepeat && platformComposer && <button type="button" disabled={!!bilibiliRepeatProblem} title={bilibiliRepeatProblem ?? '发送相同内容'}
             onClick={() => { void platformComposer.repeat(message.text); release() }}>+1</button>}
           {platformComposer && bilibiliReply && <button type="button" disabled={!platformComposer.canEdit} title={platformComposer.canEdit ? `回复 ${message.user}` : '连接弹幕并登录哔哩哔哩后可回复'}

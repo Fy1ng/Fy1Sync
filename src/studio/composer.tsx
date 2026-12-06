@@ -7,12 +7,12 @@
 
 import { createContext, useCallback, useContext, useEffect, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
-import { buildReplyDraft } from '../core/messageComposition'
+import { buildReplyDraft, MessageCompositionError } from '../core/messageComposition'
 import { useStudioComposer, type StudioComposer } from './useStudioComposer'
 
 type Composer = StudioComposer & {
-  /** Address a reply to `user`, keeping whatever was already typed after the mention. */
-  reply: (user: string) => void
+  /** Quote a message as `@user：text` in the send box for the viewer to edit and send. */
+  reply: (user: string, text?: string) => void
   /** Put text in the box to be checked and sent by hand, e.g. a saved favorite. */
   fill: (text: string) => void
   /** Bumped by `reply` and `fill`; the drawer moves focus to the box when it changes. */
@@ -26,7 +26,7 @@ export function ComposerProvider({ children }: { children: React.ReactNode }): R
   const { danmaku } = useSessionSnapshot()
   const composer = useStudioComposer({ connected: danmaku.connected, room: danmaku.room })
   const [focusRequest, setFocusRequest] = useState(0)
-  const { draft, setDraft } = composer
+  const { setDraft } = composer
   const douyuRoom = danmaku.room && /^[1-9]\d{0,11}$/.test(danmaku.room) ? danmaku.room : null
   const douyuUid = composer.account?.loggedIn ? composer.account.uid : null
   const douyuAccountId = composer.account?.loggedIn ? composer.account.id : null
@@ -35,12 +35,15 @@ export function ComposerProvider({ children }: { children: React.ReactNode }): R
     session.setDouyuSelfAccount(douyuRoom, douyuUid, douyuAccountId)
     return () => { session.setDouyuSelfAccount(null, null, null) }
   }, [session, douyuRoom, douyuUid, douyuAccountId, roomGeneration])
-  const reply = useCallback((user: string) => {
-    let mention: string
-    try { mention = buildReplyDraft(user, '') } catch (caught) { session.notice('warn', '回复对象无效，请检查用户名', caught); return }
-    setDraft(mention + draft.replace(/^@[^:：\s]+[:：]\s*/, ''))
+  const reply = useCallback((user: string, quotedText = '') => {
+    let nextDraft: string
+    try { nextDraft = buildReplyDraft(user, quotedText) } catch (caught) {
+      session.notice('warn', caught instanceof MessageCompositionError ? caught.message : '回复对象无效，请检查用户名', caught)
+      return
+    }
+    setDraft(nextDraft)
     setFocusRequest((count) => count + 1)
-  }, [draft, setDraft, session])
+  }, [setDraft, session])
   const fill = useCallback((text: string) => {
     setDraft(text)
     setFocusRequest((count) => count + 1)

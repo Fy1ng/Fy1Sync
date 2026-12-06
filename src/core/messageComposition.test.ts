@@ -7,7 +7,7 @@ describe('outgoing text composition', () => {
     expect(composeMessage('原文', { affixes })).toBe('[前]原文[后]')
     expect(composeMessage(' 原文 ', { affixes, mode: 'repeat' })).toBe(' 原文 ')
     expect(composeMessage('原文', { affixes: { ...affixes, enabled: false } })).toBe('原文')
-    expect(buildReplyDraft('观众', '精彩')).toBe('@观众: 精彩')
+    expect(buildReplyDraft('观众', '精彩')).toBe('@观众：精彩')
   })
 
   it('validates the composed text instead of truncating a tail or a reply', () => {
