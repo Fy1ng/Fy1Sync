@@ -22,6 +22,7 @@ export function DirectStreamFields({
   draft,
   open,
   disabled = false,
+  compact = false,
   onToggle,
   onChange,
 }: {
@@ -29,24 +30,28 @@ export function DirectStreamFields({
   draft: DirectStreamDraft
   open: boolean
   disabled?: boolean
+  /** Omit the verbose format hint when empty (used inside the compact topbar source popover). */
+  compact?: boolean
   onToggle: () => void
   onChange: (next: DirectStreamDraft) => void
 }): React.ReactNode {
   const detected = isDirectStreamInput(input)
   const rtmp = isRtmpScheme(input)
   const configured = rtmp ? Boolean(draft.label.trim()) : hasDirectDraft(draft)
+  // Hide direct-stream options when a standard platform link is in the box and no direct options are active.
+  if (input.trim() !== '' && !detected && !open && !configured) return null
   const update = <K extends keyof DirectStreamDraft>(key: K, value: DirectStreamDraft[K]): void => {
     onChange({ ...draft, [key]: value })
   }
 
   return (
     <div className="direct-options" data-open={open || undefined}>
-      <div className="direct-options-bar">
+      <div className={`direct-options-bar${compact && !detected ? ' is-compact' : ''}`}>
         {detected ? (
           <span className="direct-badge" role="status">{rtmp ? '已识别 RTMP 直播流' : '已识别纯直播流直链'}</span>
-        ) : (
+        ) : !compact ? (
           <span className="muted direct-hint">支持直接粘贴 m3u8、flv、ts、rtmp/rtmps 等直播流</span>
-        )}
+        ) : null}
         <button
           type="button"
           className={`btn-quiet small direct-toggle ${open || configured ? 'is-active' : ''}`.trim()}

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apiClient } from '../app/apiClient'
 import { DouyinComposer } from './DouyinComposer'
+import { BrowserLoginImportProvider } from './login/BrowserLoginImport'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { notifyLoginStateChanged } from '../core/loginEvents'
@@ -252,5 +253,31 @@ describe('explicit Douyin message composer', () => {
       session.dispose()
       vi.unstubAllGlobals()
     }
+  })
+
+  it('pairs browser import only with signed-out/expired login (not missing signing material) and refreshes on login state broadcast', async () => {
+    const getSendState = vi.mocked(apiClient.getDouyinSendState)
+    getSendState.mockResolvedValueOnce({
+      ok: true,
+      value: { loggedIn: false, canSend: false, loginState: 'signed-out', message: '未登录抖音' },
+    })
+    const { rerender } = render(
+      <BrowserLoginImportProvider>
+        <DouyinComposer room="douyin:100" connected onLogin={() => {}} />
+      </BrowserLoginImportProvider>,
+    )
+    expect(await screen.findByRole('button', { name: '登录抖音' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '从浏览器导入' })).toBeInTheDocument()
+
+    // Importing Douyin broadcasts login-state-changed -> refreshes composer state automatically.
+    getSendState.mockResolvedValueOnce({
+      ok: true,
+      value: { ...authenticated, canSend: false, loginState: 'authenticated', message: '请重新登录以保存发送认证.', detail: { code: 'douyin-signing-material-missing' } },
+    })
+    act(() => { notifyLoginStateChanged(['douyin'], 'import') })
+    expect(await screen.findByRole('button', { name: '重新登录抖音' })).toBeInTheDocument()
+    // Missing signing material must NOT offer browser import.
+    expect(screen.queryByRole('button', { name: '从浏览器导入' })).toBeNull()
+    rerender(<BrowserLoginImportProvider><DouyinComposer room="douyin:100" connected onLogin={() => {}} /></BrowserLoginImportProvider>)
   })
 })

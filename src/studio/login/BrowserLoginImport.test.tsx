@@ -4,7 +4,8 @@ import { apiClient, type ApiResult } from '../../app/apiClient'
 import { forgetAll } from '../../app/remembered'
 import type { LoginStatus } from '../../../electron/cookies'
 import type { BrowserImportOutcome, BrowserImportPreview } from '../../../electron/browserImportContracts'
-import { BrowserImportButton, BrowserLoginImportProvider } from './BrowserLoginImport'
+import { BrowserImportButton, BrowserLoginImportProvider, refreshAccounts } from './BrowserLoginImport'
+import { subscribeLoginStateChanged } from '../../core/loginEvents'
 
 vi.mock('../../app/apiClient', () => ({ apiClient: {
   listBrowserImportProfiles: vi.fn(), listDouyuAccounts: vi.fn(), previewBrowserLogins: vi.fn(),
@@ -362,5 +363,68 @@ describe('YouTube browser import protection', () => {
     fireEvent.click(within(secondDialog).getByRole('button', { name: '确认勾选' }))
     expect(secondBox).toBeChecked()
     expect(within(secondDialog).getByRole('button', { name: '导入账号' })).toBeEnabled()
+  })
+
+  it('deduplicates nested providers, hides unavailable inline triggers, and preserves session callbacks across manual switch', async () => {
+    // Without provider, hideWhenUnavailable omits the button completely.
+    const hidden = render(<BrowserImportButton platform="twitch" hideWhenUnavailable />)
+    expect(screen.queryByRole('button', { name: '从浏览器导入' })).toBeNull()
+    hidden.unmount()
+
+    const onClose = vi.fn()
+    const onImported = vi.fn(async () => { throw new Error('downstream reload failed') })
+    render(
+      <BrowserLoginImportProvider>
+        <BrowserLoginImportProvider>
+          <BrowserImportButton platform="douyu" accountId="acc-1" onImported={onImported} onClose={onClose} hideWhenUnavailable />
+        </BrowserLoginImportProvider>
+      </BrowserLoginImportProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
+    const dialogs = await screen.findAllByRole('dialog', { name: '从浏览器导入 斗鱼 账号' })
+    expect(dialogs).toHaveLength(1)
+    const manualSwitch = within(dialogs[0]!).getByRole('button', { name: '手动导入 Cookie' })
+    await waitFor(() => expect(manualSwitch).toBeEnabled())
+
+    // Switching from browser import to manual import must NOT fire onClose early.
+    fireEvent.click(manualSwitch)
+    const manualDialog = await screen.findByRole('dialog', { name: '导入 斗鱼 Cookie' })
+    expect(onClose).not.toHaveBeenCalled()
+
+    // Closing the switched manual dialog fires onClose exactly once with imported=false.
+    fireEvent.click(within(manualDialog).getByRole('button', { name: '取消' }))
+    expect(onClose).toHaveBeenCalledExactlyOnceWith(false)
+
+    // Decoupled refreshAccounts still broadcasts import event when listDouyuAccounts rejects,
+    // and an async rejection from onImported keeps the saved result phase intact.
+    const notified: string[][] = []
+    const off = subscribeLoginStateChanged(({ platforms, action }) => {
+      if (action === 'import' && platforms) notified.push([...platforms])
+    })
+    vi.mocked(apiClient.listDouyuAccounts).mockRejectedValueOnce(new Error('douyu list unavailable'))
+    await refreshAccounts([{ platform: 'twitch', imported: true, message: '已导入账号' }])
+    expect(notified).toEqual([['twitch']])
+    off()
+
+    vi.mocked(apiClient.previewBrowserLogins).mockResolvedValueOnce({
+      ok: true,
+      value: { id: 'p-1', profile, expiresAt: Date.now() + 300000, accounts: [accounts[0]!] },
+    })
+    vi.mocked(apiClient.importBrowserLogins).mockResolvedValueOnce({
+      ok: true,
+      value: { outcomes: [{ platform: 'douyu', imported: true, message: '已导入账号' }] },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
+    const dialog2 = await screen.findByRole('dialog', { name: '从浏览器导入 斗鱼 账号' })
+    await waitFor(() => expect(within(dialog2).getByRole('button', { name: '识别账号' })).toBeEnabled())
+    fireEvent.click(within(dialog2).getByRole('button', { name: '识别账号' }))
+    const importBtn = await within(dialog2).findByRole('button', { name: '导入账号' })
+    fireEvent.click(importBtn)
+    expect(await within(dialog2).findByText(/已导入账号/)).toBeInTheDocument()
+    await waitFor(() => expect(onImported).toHaveBeenCalledWith('douyu'))
+    expect(within(dialog2).queryByRole('button', { name: '导入账号' })).toBeNull()
+    fireEvent.click(within(dialog2).getByRole('button', { name: '关闭' }))
+    expect(onClose).toHaveBeenLastCalledWith(true)
   })
 })

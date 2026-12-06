@@ -5,6 +5,7 @@ import { apiClient } from '../app/apiClient'
 import { useOptionalSession } from '../app/SessionContext'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
 import { HUYA_MESSAGE_LIMIT, huyaMessageText, type HuyaMessageOutcome, type HuyaSendState } from '../core/huyaMessage'
+import { BrowserImportButton } from './login/BrowserLoginImport'
 
 type AccountState = HuyaSendState & { detail?: ErrorDetails }
 type MessageNotice = HuyaMessageOutcome & { detail?: ErrorDetails }
@@ -344,10 +345,14 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
       <button type="submit" className="say-send" disabled={blocked}>发送</button>
       <p className="say-meta">
         {account?.loggedIn && <span>{account.canSend ? `以 ${account.nickname || '当前虎牙账号'} 发送` : `当前虎牙账号：${account.nickname || '已验证'}`}</span>}
-        {needsReloginCookie && <button type="button" className="link-btn" onClick={onLogin}>重新登录虎牙</button>}
-        {account && !needsReloginCookie && !account.loggedIn && account.loginState !== 'unavailable' && account.loginState !== 'authenticating' && (
+        {needsReloginCookie && <>
+          <button type="button" className="link-btn" onClick={onLogin}>重新登录虎牙</button>
+          <BrowserImportButton platform="huya" className="link-btn" hideWhenUnavailable />
+        </>}
+        {account && !needsReloginCookie && !account.loggedIn && account.loginState !== 'unavailable' && account.loginState !== 'authenticating' && <>
           <button type="button" className="link-btn" onClick={onLogin}>{account.loginState === 'expired' ? '重新登录虎牙' : '登录虎牙'}</button>
-        )}
+          <BrowserImportButton platform="huya" className="link-btn" hideWhenUnavailable />
+        </>}
         <button type="button" className="link-btn" onClick={() => { void refresh(true) }}>刷新账号</button>
         <span className="num">{normalizedLength}/{HUYA_MESSAGE_LIMIT}</span>
         {remaining > 0 && <span className="num">{remaining}s</span>}

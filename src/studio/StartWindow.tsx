@@ -3,18 +3,17 @@
  * live in their own desktop window, decoupled from the playback window.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { LAST_SOURCES_STORAGE_KEY, loadLastSources } from '../app/lastSources'
 import { remembered } from '../app/remembered'
-import { useSession } from '../app/SessionContext'
+import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { hasDirectOptions, hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
 import { displayError } from '../core/errorDetails'
-import { subscribeLoginStateChanged } from '../core/loginEvents'
 import { parseSourceInput } from '../core/mediaSources'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { parseRoomInput, type RoomPlatform } from '../core/sourceDanmaku'
-import { SOURCE_ROLES, type MediaDescriptor, type SourceRole } from '../core/types'
+import { type MediaDescriptor, type SourceRole } from '../core/types'
 import {
   createEmptyWorkspaceSlots,
   type WorkspaceSnapshot,
@@ -24,13 +23,17 @@ import { Favorites } from './favorites/Favorites'
 import { Intake } from './Intake'
 import { Icon } from './kit'
 import { EmbeddedLoginOverlay, useEmbeddedLoginState } from './login/EmbeddedLogin'
+import { BrowserLoginImportProvider } from './login/BrowserLoginImport'
 import { refreshLoginStatus } from './login/status'
+import type { LoginPlatform } from '../../electron/login'
 import { ScheduleSheet } from './schedule/ScheduleSheet'
 import { prefetchSchedule } from './schedule/store'
 import { SettingsSheet, type SettingsSection, type SettingsTarget } from './SettingsSheet'
-import { LoaderContext, useSourceLoader, type Loader, type RoleLoad, type RoleProblem, type SlotMediaView } from './sources'
-import { Toasts } from './Toasts'
+import { LoaderContext, useSourceLoader, type ImportReloadTarget, type Loader, type RoleLoad, type RoleProblem, type SlotMediaView } from './sources'
+import { NotificationCenter } from './NotificationCenter'
 import { StartupUpdatePrompt } from './about/AppUpdate'
+import { OnboardingTour } from './OnboardingTour'
+import { useOnboarding } from './useOnboarding'
 import './studio.css'
 import './startWindow.css'
 
@@ -253,17 +256,52 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     }
   }, [patchLocal, retry])
 
-  useEffect(() => {
-    return subscribeLoginStateChanged(({ platforms, action }) => {
-      if (action === 'logout') return
-      for (const role of SOURCE_ROLES) {
-        const slot = workspaceRef.current.slots[role]
-        if (!slot.login || !slot.problem || localRef.current[role].busy || localRef.current[role].loggingIn) continue
-        if (platforms && !platforms.includes(slot.login)) continue
-        void retry(role)
-      }
-    })
-  }, [retry])
+  const reloadAfterImport = useCallback(async (
+    role: SourceRole,
+    platform: LoginPlatform,
+    target?: ImportReloadTarget,
+  ): Promise<boolean> => {
+    if (localRef.current[role].busy || localRef.current[role].loggingIn) return false
+    const slot = workspaceRef.current.slots[role]
+    if (slot.problem || slot.mediaError) return false
+    const expectedSourceRevision = target?.expectedSourceRevision ?? slot.sourceRevision
+    if (typeof expectedSourceRevision !== 'number') return false
+    if (slot.sourceRevision !== undefined && slot.sourceRevision !== expectedSourceRevision) return false
+    if (target?.expectedUrl !== undefined && (slot.descriptor?.url ?? null) !== target.expectedUrl) return false
+    if (target?.expectedQuality !== undefined && (slot.descriptor?.sourceQuality ?? null) !== target.expectedQuality) return false
+    if (!workspaceRef.current.playerOpen) return false
+    const generation = ++generations.current[role]
+    patchLocal(role, { busy: true, problem: null })
+    try {
+      const result = await apiClient.feature('dispatchPlayerAction', {
+        kind: 'reload-after-import',
+        role,
+        platform,
+        expectedSourceRevision,
+        ...(target?.expectedUrl !== undefined ? { expectedUrl: target.expectedUrl } : {}),
+        ...(target?.expectedQuality !== undefined ? { expectedQuality: target.expectedQuality } : {}),
+      })
+      if (generation !== generations.current[role]) return false
+      return result.ok && result.value.ok
+    } finally {
+      if (generation === generations.current[role]) patchLocal(role, { busy: false })
+    }
+  }, [patchLocal])
+
+  const captureImportReload = useCallback((role: SourceRole, platform: LoginPlatform): (() => Promise<boolean>) => {
+    const slot = workspaceRef.current.slots[role]
+    const expectedSourceRevision = slot.sourceRevision
+    const expectedUrl = slot.descriptor?.url ?? null
+    const expectedQuality = slot.descriptor?.sourceQuality ?? null
+    return () => {
+      if (typeof expectedSourceRevision !== 'number') return Promise.resolve(false)
+      return reloadAfterImport(role, platform, {
+        expectedSourceRevision,
+        expectedUrl,
+        expectedQuality,
+      })
+    }
+  }, [reloadAfterImport])
 
   const restorePrevious = useCallback(async (): Promise<boolean> => {
     if (localRestoring || workspaceRef.current.restoring) return false
@@ -338,6 +376,8 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     cancelLoad,
     retry,
     login,
+    reloadAfterImport,
+    captureImportReload,
     updateToolAndRetry,
     openSettings: onOpenSettings,
     roomName: null,
@@ -358,6 +398,8 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     cancelLoad,
     retry,
     login,
+    reloadAfterImport,
+    captureImportReload,
     updateToolAndRetry,
     onOpenSettings,
   ])
@@ -367,11 +409,13 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
 
 export function StartWindow(): React.ReactNode {
   const session = useSession()
+  const snapshot = useSessionSnapshot()
   const embeddedLogin = useEmbeddedLoginState()
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot>(INITIAL_WORKSPACE)
   const [settingsAt, setSettingsAt] = useState<SettingsTarget | null>(null)
   const [favorites, setFavorites] = useState(false)
   const [scheduleOpen, setScheduleOpen] = useState(false)
+  const [browserImportOpen, setBrowserImportOpen] = useState(false)
 
   const openSettings = useCallback((section?: SettingsSection, account?: SettingsTarget['account']) => {
     setSettingsAt({ section: section ?? remembered<SettingsSection>('settings:section') ?? 'general', ...(account ? { account } : {}) })
@@ -398,6 +442,11 @@ export function StartWindow(): React.ReactNode {
     setNoticeSink(text => session.notice('info', text))
     void syncLiveNotices()
   }, [session])
+  // Keep main's system-notification preference synced even when only the Start window is open on cold start.
+  const systemNotice = snapshot.settings.savedRoomSystemNotice
+  useLayoutEffect(() => {
+    void apiClient.feature('setSavedRoomSystemNotice', { enabled: systemNotice }).catch(() => undefined)
+  }, [systemNotice])
 
   useEffect(() => {
     const ignoreFiles = (event: DragEvent): void => {
@@ -416,23 +465,35 @@ export function StartWindow(): React.ReactNode {
   const openPlayer = useCallback(() => {
     void apiClient.feature('openPlayerWindow', undefined)
   }, [])
+  const openPlayerAsync = useCallback(async (): Promise<boolean> => {
+    try {
+      const result = await apiClient.feature('openPlayerWindow', undefined)
+      return result.ok
+    } catch {
+      return false
+    }
+  }, [])
 
   return (
     <div className="studio start-window">
-      <RemoteSourceLoaderProvider workspace={workspace} onOpenSettings={setSettingsAt}>
-        <StartWindowContent
-          workspace={workspace}
-          settingsAt={settingsAt}
-          setSettingsAt={setSettingsAt}
-          favorites={favorites}
-          setFavorites={setFavorites}
-          scheduleOpen={scheduleOpen}
-          setScheduleOpen={setScheduleOpen}
-          openSettings={openSettings}
-          openPlayer={openPlayer}
-          embeddedLogin={embeddedLogin}
-        />
-      </RemoteSourceLoaderProvider>
+      <BrowserLoginImportProvider onOpenChange={setBrowserImportOpen}>
+        <RemoteSourceLoaderProvider workspace={workspace} onOpenSettings={setSettingsAt}>
+          <StartWindowContent
+            workspace={workspace}
+            settingsAt={settingsAt}
+            setSettingsAt={setSettingsAt}
+            favorites={favorites}
+            setFavorites={setFavorites}
+            scheduleOpen={scheduleOpen}
+            setScheduleOpen={setScheduleOpen}
+            browserImportOpen={browserImportOpen}
+            openSettings={openSettings}
+            openPlayer={openPlayer}
+            openPlayerAsync={openPlayerAsync}
+            embeddedLogin={embeddedLogin}
+          />
+        </RemoteSourceLoaderProvider>
+      </BrowserLoginImportProvider>
     </div>
   )
 }
@@ -445,8 +506,10 @@ function StartWindowContent({
   setFavorites,
   scheduleOpen,
   setScheduleOpen,
+  browserImportOpen,
   openSettings,
   openPlayer,
+  openPlayerAsync,
   embeddedLogin,
 }: {
   workspace: WorkspaceSnapshot
@@ -456,11 +519,29 @@ function StartWindowContent({
   setFavorites: React.Dispatch<React.SetStateAction<boolean>>
   scheduleOpen: boolean
   setScheduleOpen: React.Dispatch<React.SetStateAction<boolean>>
+  browserImportOpen: boolean
   openSettings: (section?: SettingsSection, account?: SettingsTarget['account']) => void
   openPlayer: () => void
+  openPlayerAsync: () => Promise<boolean>
   embeddedLogin: ReturnType<typeof useEmbeddedLoginState>
 }): React.ReactNode {
   const loader = useSourceLoader()
+  const [intakeHasRole, setIntakeHasRole] = useState(false)
+  const playerEmpty = workspace.slots.official.status === 'empty' && workspace.slots.commentary.status === 'empty'
+  const hasPlayableStream = workspace.slots.official.status === 'ready' || workspace.slots.commentary.status === 'ready'
+  const closeScheduleForTour = useCallback(() => {
+    setScheduleOpen(false)
+  }, [setScheduleOpen])
+  const onboarding = useOnboarding({
+    surface: 'split-start',
+    intakeVisible: true,
+    hasPlayableStream,
+    playerEmpty,
+    officialPopulated: workspace.slots.official.status !== 'empty' || loader.state.official.busy,
+    closeScheduleForTour,
+    openPlayerWindow: openPlayerAsync,
+  })
+  const tourPaused = embeddedLogin !== null || browserImportOpen || favorites || settingsAt !== null || (scheduleOpen && onboarding.step?.dialogLabel !== '赛程')
 
   return (
     <div className="start-shell">
@@ -475,7 +556,7 @@ function StartWindowContent({
             打开播放窗口
           </button>
         )}
-        <button type="button" className="icon-btn glass" onClick={() => openSettings()} aria-label="设置" title="设置">
+        <button type="button" className="icon-btn glass" data-tour="topbar-settings" onClick={() => openSettings()} aria-label="设置" title="设置">
           <Icon name="gear" />
         </button>
       </header>
@@ -485,17 +566,34 @@ function StartWindowContent({
         playerPresented={workspace.playerPresented}
         onOpenPlayer={openPlayer}
         onClose={openPlayer}
-        onSchedule={() => setScheduleOpen(true)}
+        onSchedule={() => {
+          onboarding.notifyScheduleOpened()
+          setScheduleOpen(true)
+        }}
         onFavorites={() => setFavorites(true)}
+        tourLockInput={onboarding.lockIntakeInput}
+        onTourLockedInputClick={onboarding.notifyLockedInputClicked}
+        onStartOnboarding={onboarding.startManualTour}
+        onRoleSelected={() => {
+          setIntakeHasRole(true)
+          onboarding.notifyIntakeRoleSelected()
+        }}
+        onSourceSubmitted={onboarding.notifyIntakeSourceSubmitted}
       />
 
-      <Toasts />
+      <NotificationCenter />
       <StartupUpdatePrompt />
       {favorites && <Favorites onClose={() => setFavorites(false)} />}
       {scheduleOpen && (
         <ScheduleSheet
-          onWatch={(url) => void loader.loadInput('official', url)}
-          onClose={() => setScheduleOpen(false)}
+          onWatch={(url) => {
+            onboarding.notifyScheduleWatched()
+            void loader.loadInput('official', url)
+          }}
+          onClose={() => {
+            setScheduleOpen(false)
+            onboarding.notifyScheduleClosed()
+          }}
         />
       )}
       {settingsAt && (
@@ -505,8 +603,22 @@ function StartWindowContent({
           onClose={() => setSettingsAt(null)}
           onWatch={(room) => void loader.loadInput('commentary', room, 'douyu')}
           onFill={(text) => void apiClient.feature('dispatchPlayerAction', { kind: 'fill-chat', text })}
+          onStartOnboarding={onboarding.startManualTour}
         />
       )}
+      <OnboardingTour
+        step={onboarding.step}
+        stepIndex={onboarding.stepIndex}
+        totalSteps={onboarding.totalSteps}
+        stepToken={onboarding.stepToken}
+        canGoBack={onboarding.canGoBack}
+        paused={tourPaused}
+        useNoRoleFallback={!intakeHasRole}
+        onPrev={onboarding.prev}
+        onNext={onboarding.next}
+        onSkip={onboarding.skip}
+        onInteractiveAction={onboarding.handleInteractiveAction}
+      />
       <EmbeddedLoginOverlay state={embeddedLogin} />
     </div>
   )

@@ -28,6 +28,7 @@ import { detectUnsupportedYoutubeCodecs } from '../media/quality'
 import { ErrorActionRow } from '../ui/ErrorDetails'
 import { bufferStatusText } from '../ui/bufferStatus'
 import { refreshLoginStatus } from './login/status'
+import { BrowserImportButton } from './login/BrowserLoginImport'
 import type { SettingsTarget } from './SettingsSheet'
 
 export interface RoleProblem {
@@ -82,11 +83,22 @@ const IDLE: RoleLoad = {
 const ALL_LOGIN_PLATFORMS: readonly LoginPlatform[] = ['douyu', 'youtube', 'twitch', 'bilibili', 'huya', 'douyin']
 const LOGIN_PLATFORMS: ReadonlySet<PlatformId> = new Set(ALL_LOGIN_PLATFORMS)
 const canLogin = (platform: PlatformId): platform is LoginPlatform => LOGIN_PLATFORMS.has(platform)
+/** Huya streams and qualities are fetched anonymously without cookies; Huya login is only used for chat/interactions. */
+const STREAM_LOGIN_PLATFORMS: ReadonlySet<PlatformId> = new Set(['douyu', 'youtube', 'twitch', 'bilibili', 'douyin'])
+const canStreamLogin = (platform: PlatformId): platform is LoginPlatform => STREAM_LOGIN_PLATFORMS.has(platform)
 
 export const LOGIN_LABEL: Record<LoginPlatform, string> = { douyu: '斗鱼', youtube: 'YouTube', twitch: 'Twitch', bilibili: '哔哩哔哩', huya: '虎牙', douyin: '抖音' }
 
 /** A Latin name sits in Chinese with a space either side, as elsewhere: 登录 YouTube 后重试. */
 export const spaced = (name: string): string => /^[A-Za-z]/.test(name) ? ` ${name} ` : name
+
+const YOUTUBE_LOGIN_REQUIRED_PROBLEM: RoleProblem = {
+  message: '观看 YouTube 直播需要先登录 YouTube 账号',
+  hint: '登录后将自动重新载入',
+  code: 'login-required',
+  reason: 'sign-in',
+  platform: 'youtube',
+}
 
 /** YouTube refusals a sign-in can lift. A region or a private video is not about who is watching. */
 const SIGN_IN_REFUSALS = new Set(['cookies-invalidated', 'bot-check', 'sign-in', 'members-only', 'age-restricted'])
@@ -147,6 +159,12 @@ export interface SlotMediaView {
   error?: { message: string; detail?: ErrorDetails } | null
 }
 
+export interface ImportReloadTarget {
+  expectedSourceRevision?: number
+  expectedUrl?: string | null
+  expectedQuality?: string | null
+}
+
 export interface Loader {
   state: Record<SourceRole, RoleLoad>
   /** Optional remote slot view supplied by the decoupled Start Menu window. */
@@ -167,6 +185,10 @@ export interface Loader {
   retry: (role: SourceRole) => Promise<boolean>
   /** Sign in for `state[role].login` (or an explicit platform), then reload the role's source. */
   login: (role: SourceRole, overridePlatform?: LoginPlatform) => Promise<void>
+  /** Reload `role` after an inline import if it still matches the captured source identity. */
+  reloadAfterImport?: (role: SourceRole, platform: LoginPlatform, target?: ImportReloadTarget) => Promise<boolean>
+  /** Capture current source identity at click time and return a guarded post-import reloader. */
+  captureImportReload?: (role: SourceRole, platform: LoginPlatform) => () => Promise<boolean>
   /** Update managed `yt-dlp`, then retry the same input when the update succeeds. */
   updateToolAndRetry: (role: SourceRole) => Promise<void>
   openSettings?: (target: SettingsTarget) => void
@@ -201,6 +223,18 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
   const retryVerifyAfterFailure = useRef<Set<LoginPlatform>>(new Set())
   const postBusyRetriedEpoch = useRef<Partial<Record<LoginPlatform, number>>>({})
   const deferredVerifyPlatforms = useRef<Set<LoginPlatform>>(new Set())
+  const deferredErrorRetries = useRef<Partial<Record<SourceRole, {
+    platform: LoginPlatform
+    generation: number
+    askedEntry?: { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions }
+  }>>>({})
+  const pendingImportReloads = useRef<Partial<Record<SourceRole, {
+    platform: LoginPlatform
+    generation: number
+    askedEntry?: { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions }
+    initialUrl: string | null
+    initialQuality: string | null
+  }>>>({})
   const scheduleVerifyRef = useRef<((targets: readonly LoginPlatform[], invalidateFirst: boolean) => void) | null>(null)
   const mountedRef = useRef(true)
   useEffect(() => {
@@ -380,7 +414,18 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     const applyConfirmed = (signedIn: boolean): void => {
       updateDowngradeAuth(signedIn ? 'signed-in' : 'signed-out')
       if (signedIn && (!refused || onlyWhenSignedOut)) return
-      patch(role, { login: platform, signedIn })
+      const currentProblem = live.current[role].problem
+      const replaceMisleadingYouTubeError = platform === 'youtube'
+        && !signedIn
+        && refused
+        && currentProblem !== null
+        && currentProblem.reason !== 'cookies-invalidated'
+        && currentProblem.code !== 'login-required'
+      patch(role, {
+        ...(replaceMisleadingYouTubeError ? { problem: { ...YOUTUBE_LOGIN_REQUIRED_PROBLEM } } : {}),
+        login: platform,
+        signedIn,
+      })
     }
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const startAuthEpoch = authEpochs.current[platform] ?? 0
@@ -460,6 +505,20 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     let generation = session.beginSourceChange(role)
     const platformOf = parsed.platform
     try {
+      // Most YouTube live streams reject anonymous sessions with misleading bot-check / network errors.
+      // Check YouTube login status first so signed-out viewers are prompted to sign in immediately.
+      if (parsed.platform === 'youtube') {
+        const loginCheck = await apiClient.loginStatus().catch(() => null)
+        if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
+        if (loginCheck?.ok && loginCheck.value?.youtube && !loginCheck.value.youtube.loggedIn) {
+          patch(role, {
+            problem: { ...YOUTUBE_LOGIN_REQUIRED_PROBLEM },
+            login: 'youtube',
+            signedIn: false,
+          })
+          return false
+        }
+      }
       const youtubeQuality = parsed.platform === 'youtube' ? youtubeResolveQuality(session.settings) : null
       const excludeVideoCodecs = parsed.platform === 'youtube' ? detectUnsupportedYoutubeCodecs() : []
       const result = excludeVideoCodecs.length > 0
@@ -488,7 +547,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
             detail,
           },
         })
-        if (canLogin(platformOf) && (result.code === 'login-required' || (platformOf === 'douyin' && result.code === 'restricted'))) {
+        if (canStreamLogin(platformOf) && (result.code === 'login-required' || (platformOf === 'douyin' && result.code === 'restricted'))) {
           void offerLogin(role, platformOf, generation, true)
         }
         return false
@@ -516,11 +575,11 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         const blockedByHardRule = failure.reason === 'geo-restricted' || failure.reason === 'private' || failure.reason === 'room-banned'
         const signInCanHelp = !blockedByHardRule && (
           SIGN_IN_REFUSALS.has(failure.reason ?? '')
-          || (!failure.reason && (platformOf === 'douyu' || platformOf === 'youtube' || platformOf === 'twitch' || platformOf === 'bilibili' || platformOf === 'huya'))
+          || (!failure.reason && (platformOf === 'douyu' || platformOf === 'youtube' || platformOf === 'twitch' || platformOf === 'bilibili'))
         )
         const onlySignedOut = (platformOf === 'youtube' && failure.reason === 'members-only')
-          || (!failure.reason && failure.code === 'restricted' && (platformOf === 'bilibili' || platformOf === 'huya'))
-        if (canLogin(platformOf) && (failure.code === 'login-required' || (failure.code === 'restricted' && (signInCanHelp || platformOf === 'douyin')))) {
+          || (!failure.reason && failure.code === 'restricted' && platformOf === 'bilibili')
+        if (canStreamLogin(platformOf) && (failure.code === 'login-required' || (failure.code === 'restricted' && (signInCanHelp || platformOf === 'douyin')))) {
           void offerLogin(role, platformOf, generation, true, onlySignedOut)
         }
         return false
@@ -529,7 +588,6 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       const hasNotes = Boolean(stream.notes?.length)
       const steppedDown = (stream.platform === 'douyu' && stream.quality !== undefined && stream.quality !== '0')
         || (stream.platform === 'bilibili' && stream.quality !== undefined && Number(stream.quality) > 0 && Number(stream.quality) < 10000)
-        || (stream.platform === 'huya' && stream.quality !== undefined && stream.quality !== '0')
       const sharedDouyin = parsed.platform === 'douyin' && parseDouyinInput(parsed.url)?.kind !== 'room'
       const webRoom = sharedDouyin ? douyinDanmakuRoom({ input: parsed.url, danmakuRoom: stream.danmakuRoom })?.slice('douyin:'.length) : null
       const descriptor: MediaDescriptor = {
@@ -554,7 +612,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       const loading = session.loadSource(role, descriptor)
       generation = session.sourceRevision(role)
       notesRevision.current[role] = generation
-      const qualityDowngrade: RoleQualityDowngrade | null = canLogin(stream.platform) && (hasNotes || steppedDown)
+      const qualityDowngrade: RoleQualityDowngrade | null = canStreamLogin(stream.platform) && (hasNotes || steppedDown)
         ? {
             platform: stream.platform,
             sourceUrl: descriptor.url,
@@ -597,6 +655,8 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
   const cancelLoad = useCallback((role: SourceRole) => {
     if (!live.current[role].busy) return
     delete loads.current[role]
+    delete deferredErrorRetries.current[role]
+    delete pendingImportReloads.current[role]
     session.unloadSource(role)
     patch(role, { busy: false, staleBuffer: null, problem: null, notes: [], login: null, qualityDowngrade: null })
   }, [patch, session])
@@ -669,6 +729,70 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       loginGuards.current[role] = false
     }
   }, [loadInput, patch, session])
+
+  const resolveRetryInput = useCallback((
+    role: SourceRole,
+    askedEntry?: { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions },
+  ): { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions } | undefined => {
+    if (askedEntry) return askedEntry
+    const currentSnapshot = typeof session.flush === 'function' ? session.flush() : session.snapshot
+    const existing = currentSnapshot.media[role].descriptor
+    if (!existing?.input) return undefined
+    const roomPlatform = existing.platform === 'douyu' || existing.platform === 'bilibili' || existing.platform === 'huya' || existing.platform === 'douyin'
+      ? existing.platform as RoomPlatform
+      : undefined
+    return { input: existing.input, platform: roomPlatform }
+  }, [session])
+
+  const reloadAfterImport = useCallback(async (
+    role: SourceRole,
+    platform: LoginPlatform,
+    target?: ImportReloadTarget,
+  ): Promise<boolean> => {
+    const currentSnapshot = typeof session.flush === 'function' ? session.flush() : session.snapshot
+    const currentLoad = live.current[role]
+    const currentDescriptor = currentSnapshot.media[role].descriptor
+    const generation = session.sourceRevision(role)
+    if (target?.expectedSourceRevision !== undefined && generation !== target.expectedSourceRevision) return false
+    if (target?.expectedUrl !== undefined && (currentDescriptor?.url ?? null) !== target.expectedUrl) return false
+    if (target?.expectedQuality !== undefined && (currentDescriptor?.sourceQuality ?? null) !== target.expectedQuality) return false
+    const matchesPlatform = currentDescriptor?.platform === platform
+      || currentLoad.login === platform
+      || currentLoad.qualityDowngrade?.platform === platform
+    if (!matchesPlatform) return false
+    // Error branches (resolver problem or media decode error) are handled by subscribeLoginStateChanged.
+    if (currentLoad.problem || currentSnapshot.media[role].status === 'error') return false
+    if (currentLoad.busy || currentLoad.loggingIn || currentLoad.updatingTool || currentSnapshot.qualityBusy[role]) {
+      pendingImportReloads.current[role] = {
+        platform,
+        generation,
+        askedEntry: asked.current[role],
+        initialUrl: currentDescriptor?.url ?? null,
+        initialQuality: currentDescriptor?.sourceQuality ?? null,
+      }
+      return false
+    }
+    const retryTarget = resolveRetryInput(role, asked.current[role])
+    if (!retryTarget) return false
+    delete pendingImportReloads.current[role]
+    return await loadInput(role, retryTarget.input, retryTarget.platform, ...(retryTarget.direct ? [retryTarget.direct] : []))
+  }, [loadInput, resolveRetryInput, session])
+
+  const captureImportReload = useCallback((role: SourceRole, platform: LoginPlatform): (() => Promise<boolean>) => {
+    const currentSnapshot = typeof session.flush === 'function' ? session.flush() : session.snapshot
+    const generation = session.sourceRevision(role)
+    const askedEntry = asked.current[role]
+    const initialUrl = currentSnapshot.media[role].descriptor?.url ?? null
+    const initialQuality = currentSnapshot.media[role].descriptor?.sourceQuality ?? null
+    return async () => {
+      if (asked.current[role] !== askedEntry) return false
+      return await reloadAfterImport(role, platform, {
+        expectedSourceRevision: generation,
+        expectedUrl: initialUrl,
+        expectedQuality: initialQuality,
+      })
+    }
+  }, [reloadAfterImport, session])
 
   const updateToolAndRetry = useCallback(async (role: SourceRole) => {
     const currentLoad = live.current[role]
@@ -772,9 +896,16 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
             ? { ...currentLoad.qualityDowngrade, authState: 'signed-in' as const }
             : currentLoad.qualityDowngrade
           if (currentLoad.login === platform) {
-            if (currentLoad.problem && again) {
-              if (currentLoad.busy) deferredVerifyPlatforms.current.add(platform)
-              else void loadInput(role, again.input, again.platform, ...(again.direct ? [again.direct] : []))
+            const latestSnap = typeof session.flush === 'function' ? session.flush() : session.snapshot
+            const hasSlotError = Boolean(currentLoad.problem || latestSnap.media[role].status === 'error')
+            const retryTarget = resolveRetryInput(role, again)
+            if (hasSlotError && retryTarget) {
+              if (currentLoad.busy || currentLoad.updatingTool || latestSnap.qualityBusy[role]) {
+                deferredErrorRetries.current[role] = { platform, generation, askedEntry: again }
+              } else {
+                delete deferredErrorRetries.current[role]
+                void loadInput(role, retryTarget.input, retryTarget.platform, ...(retryTarget.direct ? [retryTarget.direct] : []))
+              }
             } else {
               patch(role, { login: null, signedIn: true, qualityDowngrade: nextDowngrade })
             }
@@ -881,7 +1012,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       releaseEmbedded()
       releaseDouyu()
     }
-  }, [loadInput, patch, session])
+  }, [loadInput, patch, resolveRetryInput, session])
 
   const [sharedLoginStatus] = useRemembered<LoginStatus | null>('login-status', null)
   const lastSharedLoginStatusRef = useRef<LoginStatus | null>(sharedLoginStatus)
@@ -919,11 +1050,49 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
   }, [sharedLoginStatus, syncDowngradeAuthForPlatform])
 
   useEffect(() => {
-    if (deferredVerifyPlatforms.current.size === 0) return
     const ready: LoginPlatform[] = []
     for (const role of SOURCE_ROLES) {
       const currentLoad = live.current[role]
-      if (currentLoad.busy || currentLoad.loggingIn) continue
+      const roleBusy = currentLoad.busy || currentLoad.loggingIn || currentLoad.updatingTool || snapshot.qualityBusy[role]
+      const pendingReload = pendingImportReloads.current[role]
+      if (pendingReload) {
+        if (session.sourceRevision(role) !== pendingReload.generation || asked.current[role] !== pendingReload.askedEntry) {
+          delete pendingImportReloads.current[role]
+        } else if (!roleBusy) {
+          delete pendingImportReloads.current[role]
+          void reloadAfterImport(role, pendingReload.platform, {
+            expectedSourceRevision: pendingReload.generation,
+            expectedUrl: pendingReload.initialUrl,
+            expectedQuality: pendingReload.initialQuality,
+          })
+        }
+      }
+      const pendingError = deferredErrorRetries.current[role]
+      if (pendingError) {
+        if (session.sourceRevision(role) !== pendingError.generation || asked.current[role] !== pendingError.askedEntry) {
+          delete deferredErrorRetries.current[role]
+        } else if (!roleBusy) {
+          delete deferredErrorRetries.current[role]
+          const { platform, generation, askedEntry } = pendingError
+          void apiClient.loginStatus().then((status) => {
+            if (!scheduleVerifyRef.current || !status.ok || !status.value?.[platform]?.loggedIn) return
+            if (session.sourceRevision(role) !== generation || asked.current[role] !== askedEntry) return
+            const latestLoad = live.current[role]
+            const latestSnap = typeof session.flush === 'function' ? session.flush() : session.snapshot
+            const busyNow = latestLoad.busy || latestLoad.loggingIn || latestLoad.updatingTool || latestSnap.qualityBusy[role]
+            if (busyNow) {
+              deferredErrorRetries.current[role] = pendingError
+              return
+            }
+            const hasSlotError = Boolean(latestLoad.problem || latestSnap.media[role].status === 'error')
+            const retryTarget = resolveRetryInput(role, askedEntry)
+            if (latestLoad.login === platform && hasSlotError && retryTarget) {
+              void loadInput(role, retryTarget.input, retryTarget.platform, ...(retryTarget.direct ? [retryTarget.direct] : []))
+            }
+          }).catch(() => { /* Keep current error state on transient loginStatus failure. */ })
+        }
+      }
+      if (deferredVerifyPlatforms.current.size === 0 || roleBusy) continue
       const platform = currentLoad.login ?? currentLoad.qualityDowngrade?.platform ?? null
       if (platform && deferredVerifyPlatforms.current.has(platform)) {
         deferredVerifyPlatforms.current.delete(platform)
@@ -931,9 +1100,28 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       }
     }
     if (ready.length > 0) scheduleVerifyRef.current?.(ready, false)
-  }, [state.official.busy, state.official.loggingIn, state.commentary.busy, state.commentary.loggingIn])
+  }, [
+    state.official.busy,
+    state.official.loggingIn,
+    state.official.updatingTool,
+    snapshot.qualityBusy.official,
+    state.commentary.busy,
+    state.commentary.loggingIn,
+    state.commentary.updatingTool,
+    snapshot.qualityBusy.commentary,
+    loadInput,
+    reloadAfterImport,
+    resolveRetryInput,
+    session,
+  ])
 
-  const clearProblem = useCallback((role: SourceRole) => patch(role, { problem: null }), [patch])
+  const clearProblem = useCallback((role: SourceRole) => {
+    const hasLoadedStream = session.snapshot.media[role].status !== 'empty'
+    patch(role, {
+      problem: null,
+      ...(!hasLoadedStream ? { login: null, signedIn: false } : {}),
+    })
+  }, [patch, session])
 
   const roomName = snapshot.danmaku.roomName ?? snapshot.danmaku.room
   const restorePrevious = useCallback(async (): Promise<boolean> => {
@@ -977,12 +1165,14 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     cancelLoad,
     retry,
     login,
+    reloadAfterImport,
+    captureImportReload,
     updateToolAndRetry,
     openSettings: onOpenSettings,
     roomName,
     connectRoom,
     disconnectRoom,
-  }), [state, previousSources, restoring, restorePrevious, restoreProblem, loadInput, loadDescriptor, clearProblem, cancelLoad, retry, login, updateToolAndRetry, onOpenSettings, roomName, connectRoom, disconnectRoom])
+  }), [state, previousSources, restoring, restorePrevious, restoreProblem, loadInput, loadDescriptor, clearProblem, cancelLoad, retry, login, reloadAfterImport, captureImportReload, updateToolAndRetry, onOpenSettings, roomName, connectRoom, disconnectRoom])
   return <LoaderContext.Provider value={value}>{children}</LoaderContext.Provider>
 }
 
@@ -1074,32 +1264,49 @@ export function LoginOffer({ role }: { role: SourceRole }): React.ReactNode {
     const name = spaced(LOGIN_LABEL[platform])
     return (
       <span className="slot-login">
-        {loader.openSettings && (
-          <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'accounts', account: platform })}>
-            检查账号
+        <span className="slot-login-actions">
+          {loader.openSettings && (
+            <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'accounts', account: platform })}>
+              检查账号
+            </button>
+          )}
+          <BrowserImportButton
+            platform={platform}
+            prepareImport={() => ({ onImported: loader.captureImportReload?.(role, platform) })}
+            hideWhenUnavailable
+          />
+          <button type="button" className="btn-solid small" onClick={() => void loader.login(role, platform)}>
+            重新登录{name}
           </button>
-        )}
-        <button type="button" className="btn-solid small" onClick={() => void loader.login(role, platform)}>
-          重新登录{name}
-        </button>
+        </span>
       </span>
     )
   }
-  const name = spaced(LOGIN_LABEL[load.login])
+  const platform = load.login
+  const media = loader.slotMedia?.[role] ?? snapshot.media[role]
+  const hasSlotError = Boolean(load.problem || media.status === 'error')
+  const name = spaced(LOGIN_LABEL[platform])
   const qualityHint = !load.problem
-    ? load.login === 'twitch'
+    ? platform === 'twitch'
       ? '登录后可获取最高清画质'
-      : load.login !== 'douyin'
+      : platform !== 'douyin'
         ? '登录后可尝试原画'
         : null
     : null
-  const buttonLabel = !load.problem && load.login === 'twitch'
+  const buttonLabel = !load.problem && platform === 'twitch'
     ? `登录${name}`
     : load.signedIn ? `重新登录${name}并重试` : `登录${name}并重试`
   return (
     <span className="slot-login">
       {qualityHint && <span className="slot-login-text">{qualityHint}</span>}
-      <button type="button" className="btn-solid small" onClick={() => void loader.login(role)}>{buttonLabel}</button>
+      <span className="slot-login-actions">
+        <BrowserImportButton
+          platform={platform}
+          prepareImport={!hasSlotError ? () => ({ onImported: loader.captureImportReload?.(role, platform) }) : undefined}
+          hideWhenUnavailable
+        />
+        <button type="button" className="btn-solid small" onClick={() => void loader.login(role)}>{buttonLabel}</button>
+      </span>
     </span>
   )
 }
@@ -1145,9 +1352,12 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
       <p className="source-issue-text">{text}</p>
       <ErrorActionRow error={rawError} summary={text}>
         {actions.canLoginRetry && load.login && (
-          <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.login(role)}>
-            {load.signedIn ? `重新登录${loginName}并重试` : `登录${loginName}并重试`}
-          </button>
+          <>
+            <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.login(role)}>
+              {load.signedIn ? `重新登录${loginName}并重试` : `登录${loginName}并重试`}
+            </button>
+            <BrowserImportButton platform={load.login} disabled={busy} hideWhenUnavailable />
+          </>
         )}
         {actions.canUpdateYtDlp && (
           <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.updateToolAndRetry(role)}>

@@ -12,17 +12,20 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { ErrorDetailsButton, ErrorText } from '../ui/ErrorDetails'
 import type { DisplayError } from '../core/errorDetails'
 import { useVirtualizer } from '@tanstack/react-virtual'
+import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { shortcutTitle } from '../app/shortcuts'
 import type { DanmakuMessage } from '../core/danmakuTimeline'
+import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { useComposer } from './composer'
 import { useDouyuWrites } from './douyuWrites'
 import { useDanmakuActions } from './danmakuActions'
 import { useDanmakuRate } from './insights/RoomInsights'
 import type { RecordsTab } from './records/DanmakuRecords'
 import type { SettingsSection, SettingsTarget } from './SettingsSheet'
-import { Icon, Popover } from './kit'
-import { useSourceLoader } from './sources'
+import { Icon, Popover, Segmented, usePopover } from './kit'
+import { supportsMotion } from './motion'
+import { PLATFORM_LABEL, ROLE_LABEL, parseDanmakuRoomInput, parseRoomInput, useSourceLoader, type RoomPlatform } from './sources'
 import { deliveryText } from './useStudioComposer'
 import { remember } from '../app/remembered'
 import { useChatFollow } from './useChatFollow'
@@ -31,21 +34,23 @@ import { HuyaComposer } from './HuyaComposer'
 import { PlatformComposer } from './PlatformComposer'
 import { usePlatformComposer } from './platformComposerContext'
 import { bilibiliReplyTargetFor, canRepeatBilibiliMessage, isBilibiliSendRoom } from './platformChatSupport'
-import { isReadOnlyDanmakuPlatform, isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
+import { danmakuRoom, isReadOnlyDanmakuPlatform, isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { DouyuLotteryCard, DouyuLotteryCommandGroup, type DouyuLotteryView } from './douyu/douyuLottery'
 import { BilibiliGiftLabel, BilibiliMessage, BilibiliSenderBadges, BilibiliSuperChatFeed } from './BilibiliMessage'
 import { DouyinDanmakuIdentity, DouyinDanmakuText } from './DouyinDanmakuContent'
 import { huyaChatColorHex } from '../core/huyaChat'
-import type { SourceRole } from '../core/types'
+import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import { RestrictedChatStatus } from './insights/PlatformRoomInsights'
+import { BrowserImportButton } from './login/BrowserLoginImport'
 
 /** A one-line row; longer messages wrap and are measured. */
 const ROW = 30
 
-export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLottery, platformActivities, restrictedChatSources = [] }: {
+export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnectRoom, douyuLottery, platformActivities, restrictedChatSources = [] }: {
   onClose: () => void
   onOpenSettings: (section?: SettingsSection, account?: SettingsTarget['account']) => void
   onOpenRecords: (tab: RecordsTab, uid?: string) => void
+  onDisconnectRoom?: () => void
   douyuLottery?: DouyuLotteryView
   platformActivities?: React.ReactNode
   restrictedChatSources?: SourceRole[]
@@ -53,6 +58,7 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
   const session = useSession()
   const snapshot = useSessionSnapshot()
   const { danmaku } = snapshot
+  const roomMenu = usePopover()
   const connectionFailure = danmaku as typeof danmaku & { errorDetail?: unknown; detail?: unknown }
   const readOnly = isReadOnlyDanmakuRoom(danmaku.room) || (!danmaku.room && restrictedChatSources.length > 0)
   const writes = useDouyuWrites()
@@ -61,10 +67,18 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
   const delivery = deliveryText(composer.delivery)
   const { roomName } = useSourceLoader()
   const rate = useDanmakuRate(readOnly ? null : danmaku.room)
-  // One menu for the whole list, anchored to the button it was opened from.
-  const [rowMenu, setRowMenu] = useState<{ message: DanmakuMessage; anchor: HTMLElement } | null>(null)
+  // One menu for the whole list, anchored to the button it was opened from; each open gets a unique cycle seq.
+  const [rowMenu, setRowMenu] = useState<{ seq: number; message: DanmakuMessage; anchor: HTMLElement } | null>(null)
+  const rowMenuSeqRef = useRef(0)
   const rowMenuRef = useRef(rowMenu)
   rowMenuRef.current = rowMenu
+  const lastRowMenuRef = useRef<{ seq: number; message: DanmakuMessage; anchor: HTMLElement } | null>(null)
+  if (rowMenu) lastRowMenuRef.current = rowMenu
+  const closeRowMenu = useCallback((expectedSeq?: number): void => {
+    if (expectedSeq !== undefined && rowMenuRef.current?.seq !== expectedSeq) return
+    rowMenuRef.current = null
+    setRowMenu(null)
+  }, [])
   const [rowNote, setRowNote] = useState<string | DisplayError | null>(null)
   const box = useRef<HTMLTextAreaElement | null>(null)
   const subscribe = useCallback((listener: () => void) => session.subscribeChat(listener), [session])
@@ -99,6 +113,33 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
     initialOffset: () => Math.max(0, entries.length * ROW - (scroller.current?.clientHeight ?? 0)),
   })
   const { unread, jump, onScroll } = useChatFollow(scroller, virtualizer, total, entries.length, danmaku.room)
+  const jumpLabel = unread > 0 ? `${unread > 99 ? '99+' : unread} 条新弹幕` : null
+  const [jumpExit, setJumpExit] = useState<{ prevUnread: number; leavingLabel: string | null }>({
+    prevUnread: unread,
+    leavingLabel: null,
+  })
+  const lastJumpLabelRef = useRef<string | null>(jumpLabel)
+  if (jumpLabel !== null) lastJumpLabelRef.current = jumpLabel
+
+  let leavingJumpLabel = jumpExit.leavingLabel
+  if (unread !== jumpExit.prevUnread) {
+    if (unread > 0) {
+      leavingJumpLabel = null
+    } else if (jumpExit.prevUnread > 0 && supportsMotion() && lastJumpLabelRef.current) {
+      leavingJumpLabel = lastJumpLabelRef.current
+    } else {
+      leavingJumpLabel = null
+    }
+    setJumpExit({ prevUnread: unread, leavingLabel: leavingJumpLabel })
+  }
+
+  useEffect(() => {
+    if (!leavingJumpLabel) return
+    const timer = setTimeout(() => {
+      setJumpExit(current => (current.leavingLabel ? { ...current, leavingLabel: null } : current))
+    }, 180)
+    return () => clearTimeout(timer)
+  }, [leavingJumpLabel])
 
   // "回复" from the picture writes into the box; follow it there.
   useEffect(() => {
@@ -153,7 +194,13 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
           aria-label={`+1：${message.text}`} title={platformComposer.repeatProblem(message.text) ?? '发送相同内容'}
           onClick={() => void platformComposer.repeat(message.text)}>+1</button>}
         <button type="button" className="msg-more" aria-label={`更多操作：${message.text}`} title="更多操作"
-          onClick={(event) => { setRowNote(null); const next = { message, anchor: event.currentTarget }; rowMenuRef.current = next; setRowMenu(next) }}>
+          onClick={(event) => {
+            setRowNote(null)
+            const next = { seq: ++rowMenuSeqRef.current, message, anchor: event.currentTarget }
+            rowMenuRef.current = next
+            lastRowMenuRef.current = next
+            setRowMenu(next)
+          }}>
           <Icon name="more" />
         </button>
       </span>
@@ -163,10 +210,20 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
   return (
     <aside className="drawer" aria-label="弹幕">
       <header className="drawer-head">
-        <span className="drawer-title">
+        <button type="button" className="icon-btn" onClick={onClose} aria-label="收起弹幕" title={shortcutTitle('收起弹幕', snapshot.settings.shortcuts.toggleSidebar, snapshot.settings.shortcutsEnabled)}>
+          <Icon name="collapseRight" />
+        </button>
+        <button
+          type="button"
+          className="drawer-title drawer-room-trigger"
+          {...roomMenu.trigger}
+          aria-label={roomName ? `弹幕房间：${roomName}` : '切换弹幕房间'}
+          title="点击切换、重连或断开弹幕房间"
+        >
           <span className="drawer-dot" data-on={danmaku.connected} aria-hidden="true" />
-          {roomName ? `房间 ${roomName}` : '弹幕'}
-        </span>
+          <span className="drawer-room-name">{roomName ? `房间 ${roomName}` : '弹幕'}</span>
+          <Icon name="chevron" />
+        </button>
         {rate !== null && <span className="num muted" title="每分钟收到的弹幕数">{Math.round(rate)} 条/分</span>}
         <span className="drawer-tools">
           {!readOnly && <button type="button" className="icon-btn" onClick={() => onOpenRecords('history')} aria-label="弹幕记录与收藏" title="弹幕记录与收藏">
@@ -177,14 +234,14 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
               <Icon name="stats" />
             </button>
           )}
-          <button type="button" className="icon-btn" onClick={() => onOpenSettings()} aria-label="设置" title="设置">
+          <button type="button" className="icon-btn" data-tour="topbar-settings" onClick={() => onOpenSettings()} aria-label="设置" title="设置">
             <Icon name="gear" />
           </button>
         </span>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label="收起弹幕" title={shortcutTitle('收起', snapshot.settings.shortcuts.toggleSidebar, snapshot.settings.shortcutsEnabled)}>
-          <Icon name="close" />
-        </button>
       </header>
+      <Popover {...roomMenu.popover} className="danmaku-room-pop" label="弹幕房间">
+        <DanmakuRoomMenu onDone={roomMenu.close} onDisconnectRoom={onDisconnectRoom} />
+      </Popover>
 
       {douyuLottery && <DouyuLotteryCard view={douyuLottery} />}
       {platformActivities}
@@ -197,7 +254,7 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
         <div className="drawer-scroll" ref={scroller} role="log" aria-live="off" aria-label="弹幕列表" tabIndex={0}
           onScroll={() => {
             onScroll()
-            rowMenuRef.current = null; setRowMenu(null)
+            closeRowMenu()
           }}>
           {messages.length === 0 ? (
             <p className="drawer-empty">
@@ -222,14 +279,46 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
             </div>
           )}
         </div>
-        {rowMenu && (
-          <Popover key={rowMenu.message.id} open anchor={rowMenu.anchor} onClose={() => { rowMenuRef.current = null; setRowMenu(null) }} className="row-menu" label={`弹幕操作：${rowMenu.message.text}`}>
-            <RowActions message={rowMenu.message} note={rowNote} setNote={note => { if (rowMenuRef.current === rowMenu) setRowNote(note) }} close={() => { rowMenuRef.current = null; setRowMenu(null) }}
-              onReply={() => { composer.reply(rowMenu.message.user); rowMenuRef.current = null; setRowMenu(null) }} />
-          </Popover>
-        )}
+        {(() => {
+          const activeMenu = rowMenu ?? lastRowMenuRef.current
+          const anchorConnected = Boolean(activeMenu?.anchor.isConnected)
+          return (
+            <Popover
+              open={rowMenu !== null}
+              anchor={anchorConnected ? activeMenu!.anchor : null}
+              instantClose={!anchorConnected}
+              onClose={() => closeRowMenu(activeMenu?.seq)}
+              className="row-menu"
+              label={activeMenu ? `弹幕操作：${activeMenu.message.text}` : '弹幕操作'}
+            >
+              {activeMenu && (
+                <RowActions
+                  key={activeMenu.seq}
+                  message={activeMenu.message}
+                  note={rowNote}
+                  setNote={note => { if (rowMenuRef.current?.seq === activeMenu.seq) setRowNote(note) }}
+                  close={() => closeRowMenu(activeMenu.seq)}
+                  onReply={() => {
+                    if (rowMenuRef.current?.seq !== activeMenu.seq) return
+                    composer.reply(activeMenu.message.user)
+                    closeRowMenu(activeMenu.seq)
+                  }}
+                />
+              )}
+            </Popover>
+          )
+        })()}
         {unread > 0 && (
-          <button type="button" className="drawer-jump" onClick={jump}>{unread > 99 ? '99+' : unread} 条新弹幕</button>
+          <button type="button" className="drawer-jump" onClick={jump}>{jumpLabel}</button>
+        )}
+        {unread === 0 && leavingJumpLabel && (
+          <span
+            className="drawer-jump is-leaving"
+            aria-hidden="true"
+            onAnimationEnd={() => setJumpExit(current => (current.leavingLabel ? { ...current, leavingLabel: null } : current))}
+          >
+            {leavingJumpLabel}
+          </span>
         )}
       </div>
 
@@ -254,10 +343,16 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, douyuLotter
         <button type="submit" className="say-send" disabled={!!composer.blockedReason || !!composer.draftProblem}>发送</button>
         <p className="say-meta">
           {composer.needsRelogin
-            ? <button type="button" className="link-btn" onClick={() => { remember('douyu:tab', 'accounts'); onOpenSettings('accounts', 'douyu') }}>重新登录 {composer.account?.label}</button>
+            ? <>
+              <button type="button" className="link-btn" onClick={() => { remember('douyu:tab', 'accounts'); onOpenSettings('accounts', 'douyu') }}>重新登录 {composer.account?.label}</button>
+              <BrowserImportButton platform="douyu" accountId={composer.account?.id} className="link-btn" hideWhenUnavailable />
+            </>
             : composer.account?.loggedIn
               ? <span>以 {composer.account.label} 发送</span>
-              : <button type="button" className="link-btn" onClick={() => { remember('douyu:tab', 'accounts'); onOpenSettings('accounts', 'douyu') }}>登录斗鱼</button>}
+              : <>
+                <button type="button" className="link-btn" onClick={() => { remember('douyu:tab', 'accounts'); onOpenSettings('accounts', 'douyu') }}>登录斗鱼</button>
+                <BrowserImportButton platform="douyu" accountId={composer.account?.id} className="link-btn" hideWhenUnavailable />
+              </>}
           {composer.remaining > 0 && <span className="num">{composer.remaining}s</span>}
           {composer.affixes.enabled && composer.draft.length > 0 && <span title="在弹幕设置中修改">含前后缀</span>}
           {composer.composedLength > composer.lengthLimit * 0.8 && <span className="num">{composer.composedLength}/{composer.lengthLimit}</span>}
@@ -325,5 +420,146 @@ function RowActions({ message, note, setNote, close, onReply }: {
       <button type="button" className="menu-item is-danger" onClick={() => { actions.block(message.user); close() }}>屏蔽此用户</button>
       {note && <p className="lane" role="status">{typeof note === 'string' ? note : <ErrorText error={note.detail ?? note} message={note.message} />}</p>}
     </>
+  )
+}
+
+/** Danmaku room switcher, reconnect & disconnect controls anchored to the ChatDrawer header. */
+function DanmakuRoomMenu({ onDone, onDisconnectRoom }: {
+  onDone: () => void
+  onDisconnectRoom?: () => void
+}): React.ReactNode {
+  const session = useSession()
+  const snapshot = useSessionSnapshot()
+  const { danmaku } = snapshot
+  const { roomName, connectRoom, disconnectRoom } = useSourceLoader()
+  const [editing, setEditing] = useState(false)
+  const [room, setRoom] = useState('')
+  const [platform, setPlatform] = useState<RoomPlatform>('douyu')
+  const [resolving, setResolving] = useState(false)
+  const [retrying, setRetrying] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const lookupSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      lookupSeqRef.current += 1
+    }
+  }, [])
+  const bare = parseRoomInput(room)?.platform === null
+  const parsed = parseDanmakuRoomInput(room, platform)
+
+  const loadedChats = SOURCE_ROLES.flatMap((role) => {
+    const chat = sourceDanmakuRoom(snapshot.media[role].descriptor)
+    return chat ? [{ role, chat }] : []
+  })
+
+  const cancelPendingLookup = (): void => {
+    lookupSeqRef.current += 1
+    setResolving(false)
+  }
+
+  const disconnect = (): void => {
+    cancelPendingLookup()
+    onDisconnectRoom?.()
+    disconnectRoom()
+    setEditing(false)
+  }
+
+  return (
+    <div className="source-panel">
+      {!editing ? (
+        <div className="row-split">
+          <span className="muted" role="status">
+            {danmaku.room ? `${PLATFORM_LABEL[danmakuRoom(danmaku.room).platform]}弹幕` : '弹幕'}：{
+              danmaku.connected ? `已连接房间 ${roomName}` : danmaku.error
+                ? <ErrorText error={danmaku.errorDetail} message={danmaku.error} />
+                : danmaku.room ? `正在连接房间 ${roomName}` : '未连接'}
+          </span>
+          <span className="row-end">
+            <button type="button" className="btn-quiet small" onClick={() => setEditing(true)}>
+              {danmaku.room ? '更换房间' : '连接'}
+            </button>
+            {danmaku.room && <button type="button" className="btn-quiet small" onClick={disconnect}>断开</button>}
+          </span>
+        </div>
+      ) : (
+        <div className="field-stack">
+          <form className="link-row" onSubmit={(event) => {
+            event.preventDefault()
+            if (!parsed || resolving) return
+            setError(null)
+            if (parsed.douyuLookup) {
+              const seq = ++lookupSeqRef.current
+              setResolving(true)
+              void apiClient.resolveDouyuRoom(parsed.douyuLookup).then(result => {
+                if (!mountedRef.current || lookupSeqRef.current !== seq) return
+                if (!result.ok) {
+                  setError(result.message)
+                } else if (!result.value.ok) {
+                  setError(result.value.failure.message)
+                } else {
+                  connectRoom(result.value.identity.room, parsed.name)
+                  setEditing(false)
+                  onDone()
+                }
+              }).catch(() => {
+                if (mountedRef.current && lookupSeqRef.current === seq) setError('弹幕房间查询失败，请重试')
+              }).finally(() => {
+                if (mountedRef.current && lookupSeqRef.current === seq) setResolving(false)
+              })
+              return
+            }
+            cancelPendingLookup()
+            connectRoom(parsed.key, parsed.platform === 'douyu' ? undefined : parsed.name)
+            setEditing(false)
+            onDone()
+          }}>
+            <input value={room} autoFocus onChange={(event) => { setRoom(event.target.value); setError(null) }}
+              aria-label="弹幕房间号" placeholder="房间号或斗鱼/B站/虎牙/抖音链接" />
+            <button type="submit" className="btn-solid" disabled={!parsed || resolving}>{resolving ? '查询中' : '连接'}</button>
+            {danmaku.room && (
+              <button type="button" className="btn-quiet" onClick={disconnect}>断开</button>
+            )}
+          </form>
+          {bare && (
+            <Segmented label="弹幕房间所属平台" value={platform} onChange={next => { setPlatform(next); setError(null) }}
+              options={[
+                { value: 'douyu', label: PLATFORM_LABEL.douyu },
+                { value: 'bilibili', label: PLATFORM_LABEL.bilibili },
+                { value: 'huya', label: PLATFORM_LABEL.huya },
+                { value: 'douyin', label: PLATFORM_LABEL.douyin },
+              ]} />
+          )}
+          {error && <p className="form-error" role="alert">{error}</p>}
+        </div>
+      )}
+
+      {loadedChats.map(({ role, chat }) => {
+        if (session.isDanmakuRoom(chat.key)) return null
+        return (
+          <div key={`${role}:${chat.key}`} className="row-split">
+            <span className="muted" role="status">
+              {ROLE_LABEL[role]}（{PLATFORM_LABEL[chat.platform]} {chat.name ?? danmakuRoom(chat.key).room}） · 未选择此房间
+            </span>
+            <button type="button" className="btn-quiet small" onClick={() => { cancelPendingLookup(); connectRoom(chat.key, chat.name); onDone() }}>
+              选择此房间弹幕
+            </button>
+          </div>
+        )
+      })}
+
+      {danmaku.room && (
+        <button type="button" className="btn-quiet small" disabled={retrying} onClick={() => {
+          const target = danmaku.room
+          if (!target) return
+          setRetrying(true)
+          void session.retryDanmaku(target).finally(() => setRetrying(false))
+        }}>
+          重新连接此房间弹幕
+        </button>
+      )}
+    </div>
   )
 }

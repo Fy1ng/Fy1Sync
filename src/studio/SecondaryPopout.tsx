@@ -321,6 +321,9 @@ const POPOUT_STYLES = `
     shape-rendering: crispEdges;
   }
   .popout-caption-btn.is-close svg {
+    width: 13px;
+    height: 13px;
+    stroke-width: 1.7;
     shape-rendering: geometricPrecision;
   }
   .popout-caption-btn:hover {
@@ -1151,6 +1154,7 @@ function PopoutContent({
   }, [childWindow, empty, role, session])
 
   const detailText = label || '同步副画面（音频由主窗口控制）'
+  const hasCustomCaptionClose = !mac && windowControlsAvailable
 
   return (
     <div
@@ -1210,21 +1214,23 @@ function PopoutContent({
               <Icon name={isFullscreen ? 'shrink' : 'expand'} />
               <span className="popout-tool-label">{isFullscreen ? '退出全屏' : '全屏'}</span>
             </button>
-            <button
-              type="button"
-              className="popout-tool-btn"
-              onClick={(event) => {
-                if (event.detail > 0) event.currentTarget.blur()
-                onDock(attachmentId)
-              }}
-              aria-label="收回主窗口"
-              title="关闭独立窗口并收回小画面"
-            >
-              <Icon name="dockBack" />
-              <span className="popout-tool-label">收回主窗口</span>
-            </button>
+            {!hasCustomCaptionClose && (
+              <button
+                type="button"
+                className="popout-tool-btn"
+                onClick={(event) => {
+                  if (event.detail > 0) event.currentTarget.blur()
+                  onDock(attachmentId)
+                }}
+                aria-label="收回主窗口"
+                title="关闭独立窗口并收回小画面"
+              >
+                <Icon name="dockBack" />
+                <span className="popout-tool-label">收回主窗口</span>
+              </button>
+            )}
           </div>
-          {!mac && windowControlsAvailable && (
+          {hasCustomCaptionClose && (
             <>
               <span className="popout-titlebar-sep" aria-hidden="true" />
               <div className="popout-titlebar-controls">
@@ -1257,14 +1263,14 @@ function PopoutContent({
                 <button
                   type="button"
                   className="popout-caption-btn is-close"
-                  aria-label="关闭"
-                  title="关闭"
+                  aria-label="关闭并收回主窗口"
+                  title="关闭并收回主窗口"
                   onClick={(event) => {
                     if (event.detail > 0) event.currentTarget.blur()
                     void handleCaptionClose()
                   }}
                 >
-                  <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0.5 0.5l9 9M9.5 0.5l-9 9" /></svg>
+                  <Icon name="dockBack" />
                 </button>
               </div>
             </>

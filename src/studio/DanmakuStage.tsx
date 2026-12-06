@@ -28,14 +28,29 @@ import { ScrollingLayer, type LayerEntry, type LayerItem } from './danmakuLayer'
 import { isReadOnlyDanmakuPlatform, isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { fillBilibiliMessage } from './BilibiliMessage'
 import { RELEASE_DANMAKU_HOVER_EVENT } from '../ui/floatingWindow'
+import {
+  isMovingAwayFromMenu,
+  isPointInRect,
+  isPointInSafeCorridor,
+  shouldMenuFollowPointerX,
+  type AimPoint,
+  type AimRect,
+  type MenuPlacement,
+} from './danmakuMenuAim'
 
 type ActiveItem = LayerItem<DanmakuMessage>
 
 /** `x` is the pointer, where the menu wants to start; a layout effect keeps it inside. */
-interface Menu { item: ActiveItem; x: number; top: number }
+interface Menu { item: ActiveItem; x: number; top: number; placement: MenuPlacement }
 
-/** Grace period for crossing the gap between a message and its menu. */
+/** Grace period for crossing the gap between a message and its menu (or leaving the menu). */
 const LEAVE_DELAY_MS = 220
+/** Short release delay once the pointer exits the safe aiming triangle away from the menu. */
+const CORRIDOR_EXIT_DELAY_MS = 120
+/** If the pointer pauses inside the safe triangle without reaching the menu, release or hand off. */
+const AIM_STALL_MS = 300
+/** Upper bound on continuous safe-triangle protection so jitter inside the corridor never traps the menu. */
+const AIM_MAX_MS = 900
 const MENU_HEIGHT = 36
 /** The menu starts a little left of the pointer, so the pointer lands on its first entries. */
 const MENU_POINTER_INSET = 24
@@ -69,6 +84,17 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   menuRef.current = menu
   const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const menuNode = useRef<HTMLDivElement | null>(null)
+  const lastHeldPointerRef = useRef<AimPoint | null>(null)
+  const aimStateRef = useRef<{ anchor: AimPoint; lastPoint: AimPoint; startedAt: number } | null>(null)
+  const pendingHoverRef = useRef<{ item: ActiveItem; clientX: number; clientY: number } | null>(null)
+  const inMenuRef = useRef(false)
+
+  const readMenuRect = (): AimRect | null => {
+    const node = menuNode.current
+    if (!node) return null
+    const rect = node.getBoundingClientRect()
+    return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }
+  }
 
   const layoutFor = useCallback(() => {
     const settings = settingsRef.current
@@ -85,15 +111,23 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     }
   }, [])
 
-  const cancelLeave = (): void => {
+  const cancelLeave = useCallback((): void => {
     if (leaveTimer.current !== null) clearTimeout(leaveTimer.current)
     leaveTimer.current = null
-  }
+  }, [])
+
+  const clearAim = useCallback((): void => {
+    aimStateRef.current = null
+    pendingHoverRef.current = null
+  }, [])
 
   /** Let the held message move again, from where it stopped. */
   const release = useCallback(() => {
     noteRevision.current++
     cancelLeave()
+    clearAim()
+    lastHeldPointerRef.current = null
+    inMenuRef.current = false
     const held = menuRef.current?.item
     if (held?.held) {
       layerRef.current?.resume(held)
@@ -104,21 +138,66 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       layerRef.current?.resume(item)
       item.node.classList.remove('is-held')
     }
+    menuRef.current = null
     setMenu(null)
     setNote(null)
-  }, [])
+  }, [cancelLeave, clearAim])
 
-  const scheduleLeave = (): void => {
+  const holdItem = useCallback((item: ActiveItem, clientX: number, clientY: number): void => {
+    release()
+    layerRef.current?.hold(item)
+    // On top, so later messages in the same lane pass beneath it instead of taking the pointer.
+    item.node.classList.add('is-held')
+    const { height } = sizeRef.current
+    const lane = danmakuLaneHeight(settingsRef.current.fontSize, gapRef.current)
+    const below = item.top + lane + 2
+    const placedAbove = below + MENU_HEIGHT > height - MENU_MARGIN
+    const nextMenu: Menu = {
+      item,
+      x: clientX - (hostRef.current?.getBoundingClientRect().left ?? 0),
+      top: placedAbove ? Math.max(MENU_MARGIN, item.top - MENU_HEIGHT - 4) : below,
+      placement: placedAbove ? 'above' : 'below',
+    }
+    lastHeldPointerRef.current = { x: clientX, y: clientY }
+    menuRef.current = nextMenu
+    setNote(null)
+    setMenu(nextMenu)
+  }, [release])
+
+  const scheduleLeave = useCallback((delayMs = LEAVE_DELAY_MS, handoffPending = false): void => {
     cancelLeave()
-    leaveTimer.current = setTimeout(release, LEAVE_DELAY_MS)
-  }
+    leaveTimer.current = setTimeout(() => {
+      leaveTimer.current = null
+      if (handoffPending) {
+        const pending = pendingHoverRef.current
+        const aim = aimStateRef.current
+        clearAim()
+        if (pending && !pending.item.done && pending.item.node.isConnected) {
+          const checkPoint = aim?.lastPoint ?? { x: pending.clientX, y: pending.clientY }
+          const hit = typeof document.elementFromPoint === 'function'
+            ? document.elementFromPoint(checkPoint.x, checkPoint.y)?.closest('.danmaku-item')
+            : pending.item.node
+          const under = hit ? layerRef.current?.itemFor(hit) : undefined
+          if (under && under !== menuRef.current?.item) {
+            holdItem(under, checkPoint.x, checkPoint.y)
+            return
+          }
+        }
+      }
+      release()
+    }, delayMs)
+  }, [cancelLeave, clearAim, holdItem, release])
 
   const flush = useCallback(() => {
     noteRevision.current++
     layerRef.current?.clear()
     cancelLeave()
+    clearAim()
+    lastHeldPointerRef.current = null
+    inMenuRef.current = false
+    menuRef.current = null
     setMenu(null)
-  }, [])
+  }, [cancelLeave, clearAim])
 
   const syncHostSize = useCallback((nowMs: number): void => {
     const host = hostRef.current
@@ -283,36 +362,134 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     if (event.buttons !== 0 || hostRef.current?.closest('[data-window-dragging]')) return
     const item = itemAt(event.target)
     if (!item) return
+    const current = menuRef.current
+    if (current?.item === item) {
+      cancelLeave()
+      clearAim()
+      lastHeldPointerRef.current = { x: event.clientX, y: event.clientY }
+      return
+    }
+    if (current && !inMenuRef.current) {
+      const point: AimPoint = { x: event.clientX, y: event.clientY }
+      const existingAim = aimStateRef.current
+      const anchor = existingAim?.anchor ?? lastHeldPointerRef.current
+      const rect = readMenuRect()
+      if (anchor && isPointInSafeCorridor(anchor, point, rect, current.placement)) {
+        const startedAt = existingAim?.startedAt ?? performance.now()
+        const remaining = AIM_MAX_MS - (performance.now() - startedAt)
+        if (remaining > 0) {
+          aimStateRef.current = { anchor, lastPoint: point, startedAt }
+          pendingHoverRef.current = { item, clientX: event.clientX, clientY: event.clientY }
+          scheduleLeave(Math.min(AIM_STALL_MS, remaining), true)
+          return
+        }
+      }
+    }
     cancelLeave()
-    if (menuRef.current?.item === item) return
-    release()
-    layerRef.current?.hold(item)
-    // On top, so later messages in the same lane pass beneath it instead of taking the pointer.
-    item.node.classList.add('is-held')
-    const { height } = sizeRef.current
-    const lane = danmakuLaneHeight(settingsRef.current.fontSize, gapRef.current)
-    const below = item.top + lane + 2
-    setNote(null)
-    setMenu({
-      item,
-      x: pointerX(event),
-      top: below + MENU_HEIGHT > height - MENU_MARGIN ? Math.max(MENU_MARGIN, item.top - MENU_HEIGHT - 4) : below,
-    })
+    holdItem(item, event.clientX, event.clientY)
   }
 
-  // Along a long message the menu stays under the pointer.
+  // Scheme A: stay anchored while the pointer stays within the menu's horizontal bounds
+  // so diagonal and L-shaped paths never chase a moving target; only follow if the user
+  // deliberately slides past the menu's edges on a very long danmaku.
   const onPointerMove = (event: React.PointerEvent): void => {
     if (!settingsRef.current.hoverPause) return
     const current = menuRef.current
-    if (!current || itemAt(event.target) !== current.item) return
-    const x = pointerX(event)
-    if (Math.abs(x - current.x) >= 1) setMenu({ ...current, x })
+    if (!current) return
+    const hovered = itemAt(event.target)
+    if (hovered === current.item) {
+      lastHeldPointerRef.current = { x: event.clientX, y: event.clientY }
+      clearAim()
+      if (!shouldMenuFollowPointerX(event.clientX, readMenuRect())) return
+      const x = pointerX(event)
+      if (Math.abs(x - current.x) >= 1) {
+        const nextMenu = { ...current, x }
+        menuRef.current = nextMenu
+        setMenu(nextMenu)
+      }
+      return
+    }
+    if (hovered && pendingHoverRef.current?.item === hovered) {
+      pendingHoverRef.current = { item: hovered, clientX: event.clientX, clientY: event.clientY }
+    }
   }
 
   const onPointerOut = (event: React.PointerEvent): void => {
     if (!settingsRef.current.hoverPause) return
-    if (itemAt(event.target)) scheduleLeave()
+    const item = itemAt(event.target)
+    if (!item) return
+    // Moving between child spans inside the same danmaku (e.g. its ×N badge) does not leave it.
+    if (itemAt(event.relatedTarget) === item) return
+    if (pendingHoverRef.current?.item === item) {
+      pendingHoverRef.current = null
+      return
+    }
+    const current = menuRef.current
+    if (current?.item !== item) return
+    if (menuNode.current && event.relatedTarget instanceof Node && menuNode.current.contains(event.relatedTarget)) {
+      cancelLeave()
+      clearAim()
+      return
+    }
+    const point: AimPoint = { x: event.clientX, y: event.clientY }
+    const anchor = lastHeldPointerRef.current ?? point
+    const rect = readMenuRect()
+    if (isPointInSafeCorridor(anchor, point, rect, current.placement)) {
+      aimStateRef.current = { anchor, lastPoint: point, startedAt: performance.now() }
+      scheduleLeave(AIM_STALL_MS, true)
+      return
+    }
+    clearAim()
+    lastHeldPointerRef.current = null
+    scheduleLeave(LEAVE_DELAY_MS)
   }
+
+  // Track pointer movement through the safe triangle while crossing gaps or adjacent danmaku.
+  useEffect(() => {
+    if (!danmaku.hoverPause || !menu) return
+    const onWindowPointerMove = (event: PointerEvent): void => {
+      const current = menuRef.current
+      const aim = aimStateRef.current
+      if (!current || !aim || inMenuRef.current) return
+      const point: AimPoint = { x: event.clientX, y: event.clientY }
+      const rect = menuNode.current?.getBoundingClientRect() ?? null
+      if (rect && isPointInRect(point, rect, 4)) {
+        cancelLeave()
+        return
+      }
+      const movingAway = isMovingAwayFromMenu(aim.lastPoint, point, current.placement)
+      const inCorridor = !movingAway && isPointInSafeCorridor(aim.anchor, point, rect, current.placement)
+      if (!inCorridor) {
+        const pending = pendingHoverRef.current
+        clearAim()
+        lastHeldPointerRef.current = null
+        if (pending && !pending.item.done && pending.item.node.isConnected) {
+          const hit = typeof document.elementFromPoint === 'function'
+            ? document.elementFromPoint(point.x, point.y)?.closest('.danmaku-item')
+            : pending.item.node
+          const under = hit ? layerRef.current?.itemFor(hit) : undefined
+          if (under && under !== current.item) {
+            holdItem(under, point.x, point.y)
+            return
+          }
+        }
+        scheduleLeave(CORRIDOR_EXIT_DELAY_MS)
+        return
+      }
+      const moved = Math.hypot(point.x - aim.lastPoint.x, point.y - aim.lastPoint.y) >= 1
+      aim.lastPoint = point
+      if (moved) {
+        const remaining = AIM_MAX_MS - (performance.now() - aim.startedAt)
+        if (remaining > 0) {
+          scheduleLeave(Math.min(AIM_STALL_MS, remaining), true)
+        } else if (leaveTimer.current === null) {
+          scheduleLeave(0, true)
+        }
+      }
+    }
+    window.addEventListener('pointermove', onWindowPointerMove, { passive: true })
+    return () => window.removeEventListener('pointermove', onWindowPointerMove)
+  }, [cancelLeave, clearAim, danmaku.hoverPause, holdItem, menu, scheduleLeave])
 
   // The menu's width depends on which actions this room allows; measure it to keep it inside.
   useLayoutEffect(() => {
@@ -346,7 +523,8 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       {danmaku.hoverPause && menu && message && (
         <div ref={menuNode} className="dm-menu" role="toolbar" aria-label={`弹幕操作：${message.text}`}
           style={{ top: menu.top }}
-          onPointerEnter={cancelLeave} onPointerLeave={scheduleLeave}>
+          onPointerEnter={() => { inMenuRef.current = true; clearAim(); cancelLeave() }}
+          onPointerLeave={() => { inMenuRef.current = false; scheduleLeave(LEAVE_DELAY_MS) }}>
           <span className="dm-menu-user" title={message.user}>{message.user}</span>
           {writes && !readOnly && <button type="button" disabled={!!repeatProblem} title={repeatProblem ?? '发送相同内容'}
             onClick={() => { void composer.repeat(message.text); release() }}>+1</button>}

@@ -7,6 +7,7 @@ import { ComposerProvider } from './composer'
 import { DanmakuActionsProvider } from './danmakuActions'
 import { DanmakuPanel } from './DanmakuPanel'
 import { DanmakuStage } from './DanmakuStage'
+import { isMovingAwayFromMenu, isPointInSafeCorridor, shouldMenuFollowPointerX } from './danmakuMenuAim'
 import { ChatDrawer } from './ChatDrawer'
 import { PlatformComposerProvider } from './platformComposerContext'
 import { SourceLoaderProvider } from './sources'
@@ -486,6 +487,109 @@ describe('danmaku hoverPause toggle', () => {
       else delete (HTMLElement.prototype as { animate?: unknown }).animate
       HTMLElement.prototype.getBoundingClientRect = origRect
       vi.unstubAllGlobals()
+    }
+  })
+
+  it('locks menu horizontally within toolbar width (Scheme A), protects diagonal paths across sibling danmaku via Safe Triangle, and switches promptly outside or on stall', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    // 1. Pure geometry checks for both below and above placements.
+    const belowRect = { left: 176, right: 480, top: 120, bottom: 156 }
+    expect(shouldMenuFollowPointerX(200, belowRect)).toBe(false)
+    expect(shouldMenuFollowPointerX(420, belowRect)).toBe(false)
+    expect(shouldMenuFollowPointerX(510, belowRect)).toBe(true)
+    expect(shouldMenuFollowPointerX(120, belowRect)).toBe(true)
+    expect(isPointInSafeCorridor({ x: 200, y: 100 }, { x: 350, y: 112 }, belowRect, 'below')).toBe(true)
+    expect(isPointInSafeCorridor({ x: 200, y: 100 }, { x: 560, y: 112 }, belowRect, 'below')).toBe(false)
+    expect(isPointInSafeCorridor({ x: 200, y: 100 }, { x: 220, y: 80 }, belowRect, 'below')).toBe(false)
+    expect(isMovingAwayFromMenu({ x: 300, y: 112 }, { x: 300, y: 104 }, 'below')).toBe(true)
+    const aboveRect = { left: 176, right: 480, top: 340, bottom: 376 }
+    expect(isPointInSafeCorridor({ x: 200, y: 396 }, { x: 350, y: 384 }, aboveRect, 'above')).toBe(true)
+    expect(isPointInSafeCorridor({ x: 200, y: 396 }, { x: 350, y: 420 }, aboveRect, 'above')).toBe(false)
+    expect(isMovingAwayFromMenu({ x: 300, y: 384 }, { x: 300, y: 392 }, 'above')).toBe(true)
+
+    // 2. End-to-end DanmakuStage test with two stacked danmaku items.
+    const session = createSession()
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider>
+          <ComposerProvider>
+            <DanmakuActionsProvider onOpenRecords={() => {}}>
+              <DanmakuStage onReply={() => {}} />
+            </DanmakuActionsProvider>
+          </ComposerProvider>
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+    await act(async () => { await Promise.resolve() })
+    act(() => {
+      session.pushDanmaku({ text: '第一行超长弹幕用来测试L形和斜向移动', user: '观众A', color: '#fff', platform: 'huya' })
+      session.pushDanmaku({ text: '第二行路过弹幕', user: '观众B', color: '#fff', platform: 'huya' })
+      nextFrame?.(100)
+      session.flush()
+    })
+
+    const item1 = screen.getByText('第一行超长弹幕用来测试L形和斜向移动')
+    const item2 = screen.getByText('第二行路过弹幕')
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function mockRect(this: HTMLElement): DOMRect {
+      if (this.classList.contains('dm-menu')) {
+        const left = Number.parseFloat(this.style.left) || 176
+        const top = Number.parseFloat(this.style.top) || 60
+        return { x: left, y: top, left, top, right: left + 304, bottom: top + 36, width: 304, height: 36, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('danmaku-stage')) {
+        return { x: 0, y: 0, left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450, toJSON: () => ({}) } as DOMRect
+      }
+      return origRect.call(this)
+    }
+
+    try {
+      // Hover item1 at (200, 12) -> toolbar opens at left = 176..480, top = ~30..66.
+      fireEvent.pointerOver(item1, { clientX: 200, clientY: 12, buttons: 0 })
+      const menu1 = screen.getByRole('toolbar', { name: '弹幕操作：第一行超长弹幕用来测试L形和斜向移动' })
+      const initialLeft = menu1.style.left
+      const menuTop = Number.parseFloat(menu1.style.top)
+
+      // L-shaped move horizontally within toolbar width [176, 480] does NOT drag the toolbar away.
+      fireEvent.pointerMove(item1, { clientX: 410, clientY: 12, buttons: 0 })
+      expect(menu1.style.left).toBe(initialLeft)
+
+      // Sliding deliberately outside toolbar width (540 > 480) updates toolbar position.
+      fireEvent.pointerMove(item1, { clientX: 540, clientY: 12, buttons: 0 })
+      expect(menu1.style.left).not.toBe(initialLeft)
+
+      // Reset cleanly to left = 176..480 by re-hovering item1 at x = 200.
+      fireEvent.pointerOver(item2, { clientX: 60, clientY: 8, buttons: 0 })
+      fireEvent.pointerOver(item1, { clientX: 200, clientY: 12, buttons: 0 })
+      const resetMenu = screen.getByRole('toolbar', { name: '弹幕操作：第一行超长弹幕用来测试L形和斜向移动' })
+      expect(resetMenu).toBeInTheDocument()
+
+      // Diagonal move out of item1 across item2 inside Safe Triangle MUST keep item1's toolbar locked.
+      fireEvent.pointerOut(item1, { clientX: 260, clientY: menuTop - 8, buttons: 0 })
+      fireEvent.pointerOver(item2, { clientX: 330, clientY: menuTop - 4, buttons: 0 })
+      expect(screen.getByRole('toolbar', { name: '弹幕操作：第一行超长弹幕用来测试L形和斜向移动' })).toBeInTheDocument()
+      expect(screen.queryByRole('toolbar', { name: '弹幕操作：第二行路过弹幕' })).toBeNull()
+
+      // Continuing into the toolbar cancels leave cleanly (even past 350ms).
+      fireEvent.pointerEnter(resetMenu, { clientX: 380, clientY: menuTop + 10 })
+      act(() => { vi.advanceTimersByTime(400) })
+      expect(screen.getByRole('toolbar', { name: '弹幕操作：第一行超长弹幕用来测试L形和斜向移动' })).toBeInTheDocument()
+
+      // Leaving menu and re-entering item1, then pausing on item2 inside Safe Triangle for 300ms hands off to item2.
+      fireEvent.pointerLeave(resetMenu, { clientX: 200, clientY: 12 })
+      fireEvent.pointerOver(item1, { clientX: 200, clientY: 12, buttons: 0 })
+      fireEvent.pointerOut(item1, { clientX: 240, clientY: menuTop - 8, buttons: 0 })
+      fireEvent.pointerOver(item2, { clientX: 260, clientY: menuTop - 4, buttons: 0 })
+      expect(screen.getByRole('toolbar', { name: '弹幕操作：第一行超长弹幕用来测试L形和斜向移动' })).toBeInTheDocument()
+      act(() => { vi.advanceTimersByTime(320) })
+      expect(screen.getByRole('toolbar', { name: '弹幕操作：第二行路过弹幕' })).toBeInTheDocument()
+
+      // Moving far outside the Safe Triangle onto item1 switches IMMEDIATELY (0ms).
+      fireEvent.pointerOut(item2, { clientX: 700, clientY: 8, buttons: 0 })
+      fireEvent.pointerOver(item1, { clientX: 700, clientY: 8, buttons: 0 })
+      expect(screen.getByRole('toolbar', { name: '弹幕操作：第一行超长弹幕用来测试L形和斜向移动' })).toBeInTheDocument()
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origRect
     }
   })
 })

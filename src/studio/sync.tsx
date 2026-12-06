@@ -11,12 +11,14 @@
  * progress and stops when it lands, which is the one piece of motion in the chrome.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { shortcutTitle } from '../app/shortcuts'
-import type { Session } from '../app/session'
+import type { PlaybackRecovery, Session, SessionSnapshot } from '../app/session'
 import { MAX_OFFSET_SECONDS, type SourceRole } from '../core/types'
 import { HoldButton, Icon, Popover, Segmented, Switch, usePopover } from './kit'
+import { canAnimateElement, EASE_OUT, EASE_SPRING } from './motion'
+import { NotificationRack, type PersistentNotice } from './NotificationCenter'
 import { ErrorText } from '../ui/ErrorDetails'
 import { useSourceLoader } from './sources'
 
@@ -104,6 +106,71 @@ export function SyncCapsule(): React.ReactNode {
           ? '片源未就绪，未完全调整' : `还差 ${Math.abs(shortfall).toFixed(1)} 秒未调`
           : state === 'locked' ? '已对齐' : caption
 
+  const readoutRef = useRef<HTMLButtonElement | null>(null)
+  const valueRef = useRef<HTMLSpanElement | null>(null)
+  const valueAnimRef = useRef<Animation | null>(null)
+  const readoutAnimRef = useRef<Animation | null>(null)
+  const prevFeedbackRef = useRef({ requested, state })
+
+  // Split transform feedback (.capsule-value) from background flash (.capsule-readout) so simultaneous
+  // offset updates and alignment-lock confirmation never fight on the same property.
+  useLayoutEffect(() => {
+    const prev = prevFeedbackRef.current
+    prevFeedbackRef.current = { requested, state }
+    const offsetChanged = Math.abs(requested - prev.requested) >= 0.005
+    const justLocked = state === 'locked' && prev.state !== 'locked'
+    if (!offsetChanged && !justLocked) return
+
+    const valueNode = valueRef.current
+    if (valueNode && canAnimateElement(valueNode)) {
+      valueAnimRef.current?.cancel()
+      if (justLocked) {
+        valueAnimRef.current = valueNode.animate(
+          [
+            { transform: 'scale(1)' },
+            { transform: 'scale(1.08)', offset: 0.42 },
+            { transform: 'scale(1)' },
+          ],
+          { duration: 340, easing: EASE_SPRING },
+        )
+      } else {
+        const dir = requested > prev.requested ? -1 : 1
+        valueAnimRef.current = valueNode.animate(
+          [
+            { transform: `translateX(${dir * 4}px) scale(1.06)` },
+            { transform: 'translateX(0) scale(1)' },
+          ],
+          { duration: 180, easing: EASE_SPRING },
+        )
+      }
+      const active = valueAnimRef.current
+      const clear = (): void => { if (valueAnimRef.current === active) valueAnimRef.current = null }
+      active.onfinish = clear
+      active.oncancel = clear
+    }
+
+    const readoutNode = readoutRef.current
+    if (readoutNode && canAnimateElement(readoutNode)) {
+      readoutAnimRef.current?.cancel()
+      readoutAnimRef.current = readoutNode.animate(
+        [
+          { backgroundColor: justLocked ? 'rgba(111, 211, 168, 0.24)' : 'rgba(255, 255, 255, 0.14)' },
+          { backgroundColor: 'rgba(255, 255, 255, 0)' },
+        ],
+        { duration: justLocked ? 380 : 240, easing: EASE_OUT },
+      )
+      const active = readoutAnimRef.current
+      const clear = (): void => { if (readoutAnimRef.current === active) readoutAnimRef.current = null }
+      active.onfinish = clear
+      active.oncancel = clear
+    }
+  }, [requested, state])
+
+  useEffect(() => () => {
+    valueAnimRef.current?.cancel()
+    readoutAnimRef.current?.cancel()
+  }, [])
+
   return (
     <div className="capsule" data-state={state} role="group" aria-label="对齐">
       <span className="capsule-strip" aria-hidden="true" />
@@ -125,9 +192,9 @@ export function SyncCapsule(): React.ReactNode {
       </HoldButton>
 
       <div className="capsule-readout-wrap">
-        <button type="button" className="capsule-readout" {...editor.trigger} disabled={!paired}
+        <button ref={readoutRef} type="button" className="capsule-readout" {...editor.trigger} disabled={!paired}
           aria-label={`${caption} ${magnitude.toFixed(1)} 秒，点击输入`}>
-          <span className="capsule-value">{magnitude.toFixed(1)}</span>
+          <span ref={valueRef} className="capsule-value">{magnitude.toFixed(1)}</span>
           <span className="capsule-caption">{statusCaption}</span>
         </button>
         <Popover {...editor.popover} className="offset-editor" label="输入画面偏移">
@@ -294,34 +361,52 @@ const PHASE: Record<string, string> = {
   verifying: '复核中…',
 }
 
-export function HuyaFallbackPrompt(): React.ReactNode {
-  const session = useSession()
-  const snapshot = useSessionSnapshot()
-  const loader = useSourceLoader()
-  const prompt = snapshot.huyaFallbackPrompt
+export function buildHuyaFallbackNotice(
+  prompt: SessionSnapshot['huyaFallbackPrompt'],
+  {
+    busy,
+    onAccept,
+    onDismiss,
+  }: {
+    busy: boolean
+    onAccept: () => void
+    onDismiss: () => void
+  },
+): PersistentNotice | null {
   if (!prompt) return null
-  const busy = loader.state[prompt.role].busy || snapshot.qualityBusy[prompt.role]
-  return (
-    <div className="prompt" role="status" aria-label="切换虎牙官方流提示">
-      <span className="prompt-text">当前代理观看较卡，是否切换至虎牙官方流（{prompt.nickname}）？</span>
-      <button type="button" className="btn-solid small" disabled={busy}
-        onClick={() => {
-          session.acceptHuyaFallbackPrompt()
-          void loader.loadInput(prompt.role, prompt.url, 'huya')
-        }}>切换虎牙官方流</button>
-      <button type="button" className="btn-quiet small" disabled={busy}
-        onClick={() => session.dismissHuyaFallbackPrompt()}>暂不切换</button>
-    </div>
-  )
+  return {
+    id: 'huya-fallback',
+    kind: 'warn',
+    role: 'status',
+    ariaLabel: '切换虎牙官方流提示',
+    text: `当前代理观看较卡，是否切换至虎牙官方流（${prompt.nickname}）？`,
+    dismissLabel: '关闭切换提示',
+    dismissDisabled: busy,
+    onDismiss,
+    actions: [
+      { label: '切换虎牙官方流', tone: 'solid', disabled: busy, onClick: onAccept },
+      { label: '暂不切换', tone: 'quiet', disabled: busy, onClick: onDismiss },
+    ],
+  }
 }
 
-export function PlaybackRecoveryPrompt(): React.ReactNode {
-  const session = useSession()
-  const snapshot = useSessionSnapshot()
-  const recovery = snapshot.playbackRecovery
+export function buildPlaybackRecoveryNotice(
+  recovery: PlaybackRecovery | null,
+  {
+    busy,
+    ready,
+    onAutoAlign,
+    onSyncLiveAndAlign,
+    onDismiss,
+  }: {
+    busy: boolean
+    ready: boolean
+    onAutoAlign: () => void
+    onSyncLiveAndAlign: () => void
+    onDismiss: () => void
+  },
+): PersistentNotice | null {
   if (!recovery) return null
-  const busy = session.autoSync.isRunning || session.offsetBusy || snapshot.liveSyncingForAlign
-  const ready = snapshot.autoSync.ready
   if (recovery.kind === 'align-live-lag') {
     const caughtUp = recovery.behindSeconds <= 0
     const behindRounded = Math.max(1, Math.round(recovery.behindSeconds))
@@ -342,23 +427,66 @@ export function PlaybackRecoveryPrompt(): React.ReactNode {
         : recovery.reason === 'buffer-limit'
           ? `缓冲不足且直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
           : `暂未找到共同画面，直播进度落后约 ${behindRounded} 秒，建议先同步时间再对齐`
-    return (
-      <div className="prompt" role="status">
-        <span className="prompt-text">{text}</span>
-        <button type="button" className="btn-solid small" disabled={busy || !ready}
-          onClick={() => void session.syncLiveAndAlign()}>{caughtUp ? '重新对齐' : '同步时间并重新对齐'}</button>
-        <button type="button" className="btn-quiet small" disabled={busy}
-          onClick={() => session.dismissPlaybackRecovery()}>暂不处理</button>
-      </div>
-    )
+    return {
+      id: 'playback-recovery',
+      kind: 'warn',
+      role: 'status',
+      ariaLabel: '同步恢复提示',
+      announceKey: `align-live-lag:${caughtUp ? 'caught-up' : 'lag'}:${recovery.reason}`,
+      text,
+      dismissLabel: '关闭同步恢复提示',
+      dismissDisabled: busy,
+      onDismiss,
+      actions: [
+        { label: caughtUp ? '重新对齐' : '同步时间并重新对齐', tone: 'solid', disabled: busy || !ready, onClick: onSyncLiveAndAlign },
+        { label: '暂不处理', tone: 'quiet', disabled: busy, onClick: onDismiss },
+      ],
+    }
   }
-  return (
-    <div className="prompt" role="status">
-      <span className="prompt-text">{recovery.kind === 'reconnect'
-        ? '重新连接后，两路可能错开了'
-        : `画面刚卡顿，两路可能错开了约 ${recovery.driftSeconds?.toFixed(1)} 秒`}</span>
-      <button type="button" className="btn-quiet small" disabled={busy || !ready}
-        onClick={() => startAutoAlign(session)}>重新对齐</button>
-    </div>
-  )
+  return {
+    id: 'playback-recovery',
+    kind: 'warn',
+    role: 'status',
+    ariaLabel: '同步恢复提示',
+    announceKey: recovery.kind,
+    text: recovery.kind === 'reconnect'
+      ? '重新连接后，两路可能错开了'
+      : `画面刚卡顿，两路可能错开了约 ${recovery.driftSeconds?.toFixed(1)} 秒`,
+    dismissLabel: '关闭同步恢复提示',
+    dismissDisabled: busy,
+    onDismiss,
+    actions: [
+      { label: '重新对齐', tone: 'solid', disabled: busy || !ready, onClick: onAutoAlign },
+    ],
+  }
+}
+
+export function HuyaFallbackPrompt(): React.ReactNode {
+  const session = useSession()
+  const snapshot = useSessionSnapshot()
+  const loader = useSourceLoader()
+  const prompt = snapshot.huyaFallbackPrompt
+  const notice = buildHuyaFallbackNotice(prompt, {
+    busy: prompt ? (loader.state[prompt.role].busy || snapshot.qualityBusy[prompt.role]) : false,
+    onAccept: () => {
+      if (!prompt) return
+      session.acceptHuyaFallbackPrompt()
+      void loader.loadInput(prompt.role, prompt.url, 'huya')
+    },
+    onDismiss: () => session.dismissHuyaFallbackPrompt(),
+  })
+  return notice ? <NotificationRack persistentNotices={[notice]} /> : null
+}
+
+export function PlaybackRecoveryPrompt(): React.ReactNode {
+  const session = useSession()
+  const snapshot = useSessionSnapshot()
+  const notice = buildPlaybackRecoveryNotice(snapshot.playbackRecovery, {
+    busy: session.autoSync.isRunning || session.offsetBusy || snapshot.liveSyncingForAlign,
+    ready: snapshot.autoSync.ready,
+    onAutoAlign: () => startAutoAlign(session),
+    onSyncLiveAndAlign: () => { void session.syncLiveAndAlign() },
+    onDismiss: () => session.dismissPlaybackRecovery(),
+  })
+  return notice ? <NotificationRack persistentNotices={[notice]} /> : null
 }

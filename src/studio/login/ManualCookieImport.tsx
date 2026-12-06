@@ -21,8 +21,9 @@ export interface ManualCookieImportRequest {
   accountId?: string
 }
 
-export function ManualCookieImportDialog({ request, onClose }: {
+export function ManualCookieImportDialog({ request, onImported, onClose }: {
   request: ManualCookieImportRequest
+  onImported?: (platform: LoginPlatform) => void
   onClose: () => void
 }): React.ReactNode {
   const { platform } = request
@@ -231,24 +232,17 @@ export function ManualCookieImportDialog({ request, onClose }: {
       : douyuTarget === 'new'
         ? { kind: 'new' }
         : { kind: 'existing', accountId: douyuTarget }
+    let savedOutcomes: BrowserImportOutcome[] | undefined
     try {
       const result = await apiClient.importBrowserLogins({
         previewId: preview.id,
         accountIds: [preview.account.id],
         ...(platform === 'douyu' ? { douyuTarget: target } : {}),
       })
-      const refreshedDouyu = await refreshAccounts(result.ok ? result.value.outcomes : undefined)
-      if (live.current) {
-        if (refreshedDouyu) setDouyuAccounts(refreshedDouyu)
-        if (result.ok) {
-          previewRef.current = null
-          setPreview(null)
-          const allImported = result.value.outcomes.length > 0
-            && result.value.outcomes.every(outcome => outcome.imported)
-          if (allImported) clearLocalSecrets()
-          setOutcomes(result.value.outcomes)
-          setPhase('result')
-        } else if (result.code === 'browser-import-preview-expired') {
+      if (result.ok) {
+        savedOutcomes = result.value.outcomes
+      } else if (live.current) {
+        if (result.code === 'browser-import-preview-expired') {
           resetPreview()
           setError(result.message)
         } else {
@@ -263,6 +257,21 @@ export function ManualCookieImportDialog({ request, onClose }: {
       }
     } finally {
       pending.current = false
+    }
+    if (!savedOutcomes) return
+    const refreshedDouyu = await refreshAccounts(savedOutcomes)
+    const matched = savedOutcomes.find(outcome => outcome.imported && outcome.platform === platform)
+    if (matched) {
+      void Promise.resolve().then(() => onImported?.(matched.platform)).catch(() => { /* Keep saved import result intact. */ })
+    }
+    if (live.current) {
+      if (refreshedDouyu) setDouyuAccounts(refreshedDouyu)
+      previewRef.current = null
+      setPreview(null)
+      const allImported = savedOutcomes.length > 0 && savedOutcomes.every(outcome => outcome.imported)
+      if (allImported) clearLocalSecrets()
+      setOutcomes(savedOutcomes)
+      setPhase('result')
     }
   }
 

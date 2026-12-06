@@ -4,6 +4,8 @@ import { errorDetails, displayError, type ErrorDetails } from '../core/errorDeta
 import { apiClient } from '../app/apiClient'
 import { useOptionalSession } from '../app/SessionContext'
 import { DOUYIN_LOGIN_CHANGED_EVENT, DOUYIN_MESSAGE_LIMIT, douyinMessageText, type DouyinMessageOutcome, type DouyinSendState } from '../core/douyinMessage'
+import { subscribeLoginStateChanged } from '../core/loginEvents'
+import { BrowserImportButton } from './login/BrowserLoginImport'
 
 type AccountState = DouyinSendState & { detail?: ErrorDetails }
 type MessageNotice = DouyinMessageOutcome & { detail?: ErrorDetails }
@@ -52,8 +54,18 @@ export function DouyinComposer({ room, connected, onLogin }: { room: string; con
     const focus = () => { void refresh() }
     const changed = () => { context.current++; setNotice(null); void refresh(true) }
     window.addEventListener('focus', focus)
-    window.addEventListener(DOUYIN_LOGIN_CHANGED_EVENT,changed)
-    return () => { mounted.current = false; reading.current++; context.current++; window.removeEventListener('focus', focus); window.removeEventListener(DOUYIN_LOGIN_CHANGED_EVENT,changed) }
+    window.addEventListener(DOUYIN_LOGIN_CHANGED_EVENT, changed)
+    const releaseLogin = subscribeLoginStateChanged(({ platforms }) => {
+      if (!platforms || platforms.includes('douyin')) changed()
+    })
+    return () => {
+      mounted.current = false
+      reading.current++
+      context.current++
+      window.removeEventListener('focus', focus)
+      window.removeEventListener(DOUYIN_LOGIN_CHANGED_EVENT, changed)
+      releaseLogin()
+    }
   }, [refresh])
 
   useEffect(() => {
@@ -120,8 +132,10 @@ export function DouyinComposer({ room, connected, onLogin }: { room: string; con
       {account?.loggedIn && <span>{account.canSend ? `以 ${account.nickname || '当前抖音账号'} 发送` : `当前抖音账号：${account.nickname || '已验证'}`}</span>}
       {signingUnavailable && <button type="button" className="link-btn" onClick={onLogin}>抖音账号设置</button>}
       {needsSigningLogin && <button type="button" className="link-btn" onClick={onLogin}>重新登录抖音</button>}
-      {account && !signingUnavailable && !needsSigningLogin && !account.loggedIn && account.loginState !== 'unavailable' && account.loginState !== 'authenticating'
-        && <button type="button" className="link-btn" onClick={onLogin}>{account?.loggedIn || account?.loginState === 'expired' ? '重新登录抖音' : '登录抖音'}</button>}
+      {account && !signingUnavailable && !needsSigningLogin && !account.loggedIn && account.loginState !== 'unavailable' && account.loginState !== 'authenticating' && <>
+        <button type="button" className="link-btn" onClick={onLogin}>{account?.loggedIn || account?.loginState === 'expired' ? '重新登录抖音' : '登录抖音'}</button>
+        <BrowserImportButton platform="douyin" className="link-btn" hideWhenUnavailable />
+      </>}
       <button type="button" className="link-btn" onClick={() => { void refresh(true) }}>刷新账号</button>
       <span className="num">{draft.length}/{DOUYIN_MESSAGE_LIMIT}</span>
       {remaining > 0 && <span className="num">{remaining}s</span>}

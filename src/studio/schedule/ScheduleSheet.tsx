@@ -17,8 +17,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../../app/apiClient'
 import type { Cs2Match, Cs2Schedule, Cs2Stream, StreamTitle } from '../../../electron/featureContracts'
 import { Icon, Sheet, SideTabs } from '../kit'
-import { createRefreshThrottle, eventPath, formatFullStart, formatStart, formatUtcOffset, groupEvents, isBeijingTimeZone, isScheduleOvernight, isScheduleStale, matchStage, MISSING_TEXT, PLATFORM_NAME, resolvedMatchStreams, streamKey, streamTitle, tierLabel, titleKey, titleRequests, type EventGroup } from './model'
-import { lastSchedule, onSchedule, readSchedule, refreshScheduleAfterVerification, scheduleChanged } from './store'
+import { createRefreshThrottle, eventPath, formatFullStart, formatStart, formatUtcOffset, groupEvents, isBeijingTimeZone, isScheduleOvernight, isScheduleStale, matchStage, MISSING_TEXT, PLATFORM_NAME, resolvedMatchStreams, streamKey, streamTitle, tierLabel, titleRequests, type EventGroup } from './model'
+import { hasFreshPrefetchedTitles, lastSchedule, loadStreamTitles, onSchedule, onStreamTitles, readSchedule, refreshScheduleAfterVerification, scheduleChanged, snapshotStreamTitles, TITLE_FRESH_MS, TITLE_REFRESH_MS, type TimedStreamTitle } from './store'
 import './schedule.css'
 import { useRemembered } from '../../app/remembered'
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
@@ -26,12 +26,6 @@ import { displayError } from '../../core/errorDetails'
 
 /** How often the open sheet asks again. Main serves its cache in between, so this is cheap. */
 const POLL_MS = 60_000
-/** Refresh live stream titles on the server's two-minute cache boundary while the sheet stays open. */
-const TITLE_REFRESH_MS = 120_000
-/** Discard remembered titles older than five minutes so stage swaps never reuse stale labels. */
-const TITLE_FRESH_MS = 5 * 60_000
-
-interface TimedStreamTitle { value: StreamTitle; at: number }
 
 export function ScheduleSheet({ onClose, onWatch }: {
   onClose: () => void
@@ -47,15 +41,14 @@ export function ScheduleSheet({ onClose, onWatch }: {
   const [refreshing, setRefreshing] = useState(false)
   const [verifying, setVerifying] = useState(false)
   const [refreshMessage, setRefreshMessage] = useState<string | null>(null)
-  // The chosen event and recent titles survive closing the sheet; stale titles expire automatically.
+  // The chosen event and prefetched titles survive closing the sheet; stale titles expire automatically.
   const [eventKey, setEventKey] = useRemembered<string | null>('schedule:event', null)
-  const [timedTitles, setTimedTitles] = useRemembered<Map<string, TimedStreamTitle>>('schedule:titles:v2', new Map())
+  const [timedTitles, setTimedTitles] = useState<Map<string, TimedStreamTitle>>(() => snapshotStreamTitles())
   const [titleTick, setTitleTick] = useState(0)
   const [now, setNow] = useState(Date.now)
   const alive = useRef(true)
   const refreshingRef = useRef(false)
   const refreshThrottle = useRef(createRefreshThrottle())
-  const titleRun = useRef(0)
 
   const read = async (refresh: boolean): Promise<void> => {
     let completeThrottle: ((completedAt?: number) => void) | null = null
@@ -145,7 +138,12 @@ export function ScheduleSheet({ onClose, onWatch }: {
   useEffect(() => { void apiClient.feature('setCs2ScheduleFocus', { eventPath: focus }) }, [focus])
   useEffect(() => () => { void apiClient.feature('setCs2ScheduleFocus', { eventPath: null }) }, [])
 
-  // Titles for the chosen event's live and next streams, refreshed periodically while the sheet stays open.
+  // Titles for the chosen event's live and next streams, reused from background prefetch and refreshed while open.
+  useEffect(() => onStreamTitles((next) => {
+    if (!alive.current) return
+    setNow(Date.now())
+    setTimedTitles(next)
+  }), [])
   const requestKey = JSON.stringify(titleRequests(current))
   useEffect(() => {
     if (requestKey === '[]') return
@@ -155,20 +153,8 @@ export function ScheduleSheet({ onClose, onWatch }: {
   useEffect(() => {
     const streams = JSON.parse(requestKey) as ReturnType<typeof titleRequests>
     if (streams.length === 0) return
-    const run = ++titleRun.current
-    void apiClient.feature('getStreamTitles', { streams }).then((result) => {
-      if (!alive.current || run !== titleRun.current || !result.ok) return
-      const fetchedAt = Date.now()
-      setNow(fetchedAt)
-      setTimedTitles((previous) => {
-        const next = new Map(previous)
-        for (const [key, entry] of next) {
-          if (fetchedAt < entry.at || fetchedAt - entry.at > TITLE_FRESH_MS) next.delete(key)
-        }
-        for (const title of result.value) next.set(titleKey(title), { value: title, at: fetchedAt })
-        return next
-      })
-    })
+    const force = titleTick > 0 || !hasFreshPrefetchedTitles(requestKey, Date.now())
+    void loadStreamTitles(streams, { force })
   }, [requestKey, titleTick])
 
   const titles = useMemo(() => {
@@ -311,8 +297,11 @@ function EventPane({ group, titles, now, onWatch }: {
   ]
   const major = group.tier === 1 && group.major
   const tier = tierLabel(group.tier, major)
+  const firstWatchableId = [...group.live, ...group.upcoming, ...group.finished]
+    .find((match) => resolvedMatchStreams(match, group, titles).some((stream) => Boolean(stream.url)))
+    ?.id ?? null
   return (
-    <div className="sched-pane">
+    <div className="sched-pane" data-tour="schedule-pane">
       <h3 className="sched-event display">
         {group.logo && <EventIcon src={group.logo} />}
         <span className="sched-event-name">{group.name}</span>
@@ -325,7 +314,8 @@ function EventPane({ group, titles, now, onWatch }: {
           <h4>{section.label}</h4>
           <ul className="sched-list">
             {group[section.id].map((match) => (
-              <MatchRow key={match.id} match={match} group={group} titles={titles} now={now} onWatch={onWatch} />
+              <MatchRow key={match.id} match={match} group={group} titles={titles} now={now} onWatch={onWatch}
+                tourWatchTarget={match.id === firstWatchableId} />
             ))}
           </ul>
         </section>
@@ -334,12 +324,13 @@ function EventPane({ group, titles, now, onWatch }: {
   )
 }
 
-function MatchRow({ match, group, titles, now, onWatch }: {
+function MatchRow({ match, group, titles, now, onWatch, tourWatchTarget = false }: {
   match: Cs2Match
   group: EventGroup
   titles: ReadonlyMap<string, StreamTitle>
   now: number
   onWatch: (stream: Cs2Stream) => void
+  tourWatchTarget?: boolean
 }): React.ReactNode {
   const [left, right] = match.teams
   const streams = resolvedMatchStreams(match, group, titles)
@@ -381,14 +372,16 @@ function MatchRow({ match, group, titles, now, onWatch }: {
         </span>
         <span className={`match-team is-right${winner === 1 ? ' is-win' : ''}`}><TeamName team={right} logoFirst /></span>
       </div>
-      <div className="match-meta">
-        {stage && <span className="match-stage" data-from={stage.from}>{stage.label}</span>}
-        {match.tournament.stage && <span>{match.tournament.stage}</span>}
-        {title && <span className="match-title" title={title}>{title}</span>}
-        {waiting && <span className="match-missing" data-missing={waiting}>{waiting === 'failed'
-          ? <ErrorText error={streams.find(stream => stream.missing === 'failed')?.errorDetail ?? { code: 'stream-channel-failed', message: MISSING_TEXT.failed }} message={MISSING_TEXT.failed} /> : MISSING_TEXT[waiting]}</span>}
-      </div>
-      <div className="match-watch">
+      {(stage || match.tournament.stage || title || waiting) && (
+        <div className="match-meta">
+          {stage && <span className="match-stage" data-from={stage.from}>{stage.label}</span>}
+          {match.tournament.stage && <span>{match.tournament.stage}</span>}
+          {title && <span className="match-title" title={title}>{title}</span>}
+          {waiting && <span className="match-missing" data-missing={waiting}>{waiting === 'failed'
+            ? <ErrorText error={streams.find(stream => stream.missing === 'failed')?.errorDetail ?? { code: 'stream-channel-failed', message: MISSING_TEXT.failed }} message={MISSING_TEXT.failed} /> : MISSING_TEXT[waiting]}</span>}
+        </div>
+      )}
+      <div className="match-watch" data-tour={tourWatchTarget ? 'schedule-watch' : undefined}>
         {streams.length === 0
           ? <span className="muted">未登记直播</span>
           : streams.map((stream, index) => {

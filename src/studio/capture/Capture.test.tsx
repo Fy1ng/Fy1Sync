@@ -7,6 +7,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { FeatureEvent } from '../../../electron/featureContracts'
+import { Session } from '../../app/session'
+import { SessionProvider } from '../../app/SessionContext'
 import { CaptureControls, CaptureSettings } from './Capture'
 
 vi.mock('../../media/frameCapture', () => ({
@@ -155,6 +157,35 @@ describe('CaptureControls', () => {
     await screen.findByText('录制中 1/3', {}, { timeout: 2000 })
     view.unmount()
     await waitFor(() => expect(calls).toContainEqual({ method: 'cancelGifRecording', args: { id: 'g1' } }))
+  })
+
+  it('routes screenshot and closed-popover GIF completions once to Session notices without rendering dock .capture-note', async () => {
+    const session = new Session({ createSampler: () => null })
+    const noticeSpy = vi.spyOn(session, 'notice')
+    appendDelay = 20
+    try {
+      const { container } = render(
+        <SessionProvider session={session}>
+          <CaptureControls source={() => video} />
+        </SessionProvider>,
+      )
+      const shoot = await screen.findByRole('button', { name: '截图' })
+      vi.mocked(window.streamSyncer!.invoke).mockResolvedValueOnce({ ok: true, value: { status: 'saved', path: 'C:/shot.png' } } as never)
+      fireEvent.click(shoot)
+      await waitFor(() => expect(noticeSpy).toHaveBeenCalledWith('info', '截图已保存', undefined))
+      expect(container.querySelector('.capture-note')).toBeNull()
+
+      noticeSpy.mockClear()
+      await startGif()
+      // Close the GIF popover while recording is still in flight; completion must route once to Session notices.
+      fireEvent.click(screen.getByRole('button', { name: 'GIF 录制' }))
+      await waitFor(() => expect(methods()).toContain('finishGifRecording'), { timeout: 2000 })
+      expect(noticeSpy).toHaveBeenCalledWith('info', 'GIF 已保存', undefined)
+      expect(noticeSpy).toHaveBeenCalledTimes(1)
+      expect(container.querySelector('.capture-note')).toBeNull()
+    } finally {
+      session.dispose()
+    }
   })
 })
 

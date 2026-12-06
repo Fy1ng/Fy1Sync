@@ -24,18 +24,19 @@ export function watchCameraFrames(video: HTMLVideoElement, receive: (mediaTime: 
     video.addEventListener('loadstart', invalidate)
   }
   if (typeof video.requestVideoFrameCallback === 'function') {
-    const next: VideoFrameRequestCallback = (_now, metadata) => {
+    let lastRvfcAt = Number.NEGATIVE_INFINITY
+    const next: VideoFrameRequestCallback = (now, metadata) => {
+      lastRvfcAt = now
       paint(metadata.mediaTime)
       if (!stopped) frame = video.requestVideoFrameCallback(next)
     }
     frame = video.requestVideoFrameCallback(next)
     if (options.previewFallback) {
-      // A modal or occluded video may stop presentation callbacks while its pixels remain readable.
+      // A modal or occluded video may stop or throttle presentation callbacks while its pixels remain readable.
       // Only previews use this recovery path; analysis still requires decoded frame timestamps.
-      let checkedAt = -Infinity
       const recover = (now: number): void => {
         if (stopped) return
-        if (now - checkedAt >= 100) { checkedAt = now; paint(video.currentTime) }
+        if (now - lastRvfcAt >= 60) paint(video.currentTime)
         animation = requestAnimationFrame(recover)
       }
       animation = requestAnimationFrame(recover)

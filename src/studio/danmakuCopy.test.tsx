@@ -192,6 +192,7 @@ function RoomBoundActionProbe() {
   return (
     <>
       <button type="button" onClick={() => actions.mute({ id: 'no-room', text: '无房号', user: '观众甲', color: '#fff', scheduleTime: 0, receivedAt: 0, sender: { uid: '1' } })}>mute-no-room</button>
+      <button type="button" onClick={() => actions.mute({ id: 'other-room-m', text: '旧房号', user: '观众乙', color: '#fff', scheduleTime: 0, receivedAt: 0, room: '9999', sender: { uid: '2' } })}>mute-other-room</button>
       <button type="button" onClick={() => actions.showDetails?.({ id: 'no-room-d', text: '无房号', user: '观众甲', color: '#fff', scheduleTime: 0, receivedAt: 0, sender: { uid: '1' } })}>details-no-room</button>
       <button type="button" onClick={() => actions.showDetails?.({ id: 'other-room-d', text: '旧房号', user: '观众乙', color: '#fff', scheduleTime: 0, receivedAt: 0, room: '9999', sender: { uid: '2' } })}>details-other-room</button>
     </>
@@ -230,10 +231,12 @@ describe('moderation and details room/account isolation', () => {
     expect(screen.queryByRole('dialog', { name: '禁言' })).toBeNull()
     expect(screen.queryByRole('dialog', { name: '用户详情' })).toBeNull()
 
-    // Open row menu in room 9999, then switch to room 8888 before clicking 禁言 on the stale menu.
+    // Open row menu in room 9999, then switch to room 8888: stale row menu closes immediately and mismatched actions are refused.
     fireEvent.click(screen.getByRole('button', { name: '更多操作：旧房弹幕' }))
+    expect(screen.getByRole('button', { name: '禁言' })).toBeInTheDocument()
     act(() => { session.connectDanmaku('8888'); session.flush() })
-    fireEvent.click(screen.getByRole('button', { name: '禁言' }))
+    expect(screen.queryByRole('button', { name: '禁言' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'mute-other-room' }))
     fireEvent.click(screen.getByRole('button', { name: 'details-other-room' }))
     expect(screen.queryByRole('dialog', { name: '禁言' })).toBeNull()
     expect(screen.queryByRole('dialog', { name: '用户详情' })).toBeNull()

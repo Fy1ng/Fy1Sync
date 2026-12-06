@@ -36,6 +36,7 @@ import { RelayScheduleService } from '../server/esports/relaySchedule'
 import type { Resolver } from '../server/safeFetch'
 import { DouyuReadCache } from '../server/douyu/readCache'
 import { SavedRoomsStore } from './savedRooms'
+import type { OnboardingBootstrap } from './onboardingBootstrap'
 import { SavedRoomsMonitor, type RoomMetadataCollector } from './savedRoomsMonitor'
 import type { SavedRoomLiveEvent } from './featureContracts'
 import { SavedRoomImages } from './savedRoomImages'
@@ -85,6 +86,7 @@ export interface BackendRuntimeOptions {
   roomMetadataCollector?: RoomMetadataCollector
   roomMetadataEnabled?: boolean
   esportsResolve?: Resolver
+  onboardingBootstrap?: OnboardingBootstrap
   onDiagnostic?: (event: string, error?: unknown, fields?: Record<string, unknown>) => void
 }
 
@@ -353,6 +355,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   }
   const operations: FeatureHandlers = {
     listSavedRooms: args => { noArgs(args); return savedRooms.list() },
+    getOnboardingBootstrap: args => { noArgs(args); return options.onboardingBootstrap ?? { firstLaunchEligible: false } },
     saveRoom: args => { const result = savedRooms.save(args); savedRoomsMonitor.changed(); return result },
     setSavedRoomNotify: args => { const result = savedRooms.setNotify(args); savedRoomsMonitor.changed(); return result },
     setSavedRoomSystemNotice: args => {

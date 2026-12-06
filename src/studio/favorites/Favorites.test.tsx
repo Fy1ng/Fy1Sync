@@ -241,58 +241,92 @@ describe('favorite rooms panel', () => {
     await waitFor(() => expect(loadInput).toHaveBeenCalledWith('official', 'https://www.youtube.com/watch?v=StageB67890', undefined))
   })
 
-  it('reorders cards via drag-and-drop and ignores no-op or external drops', async () => {
+  it('live-reorders cards during pointer drag without up/down buttons, persists once on release, and reverses unequal-height swaps cleanly', async () => {
     const second: SavedRoom = { ...initial, id: 'two', input: '200', platform: 'bilibili', label: '二号', savedAt: NOW - 2000,
       metadata: { ...initial.metadata!, roomId: '200', nickname: '二号主播', title: '标题二' } }
     const third: SavedRoom = { ...initial, id: 'three', input: '300', platform: 'huya', label: '三号', savedAt: NOW - 3000,
       metadata: { ...initial.metadata!, roomId: '300', nickname: '三号主播', title: '标题三' } }
     rooms = [structuredClone(initial), second, third]
 
-    render(<Favorites onClose={() => {}} />)
-    await screen.findByText('测试主播')
-    const list = screen.getByRole('list', { name: '收藏直播间列表' })
-    const orderedIds = () => within(list).getAllByRole('listitem').map(item => item.getAttribute('data-room-id'))
-    expect(orderedIds()).toEqual(['one', 'two', 'three'])
-
-    // External drop without an internal dragStart is ignored.
-    fireEvent.drop(within(list).getAllByRole('listitem')[2]!)
-    expect(invoke.mock.calls.filter(([method]) => method === 'reorderSavedRooms')).toHaveLength(0)
-
-    // Drag first card onto third card -> moves to the end.
-    const items = within(list).getAllByRole('listitem')
-    fireEvent.dragStart(items[0]!)
-    fireEvent.dragOver(items[2]!)
-    fireEvent.drop(items[2]!)
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('reorderSavedRooms', { ids: ['two', 'three', 'one'] }))
-    expect(orderedIds()).toEqual(['two', 'three', 'one'])
-
-    // Drag last card back to the top using top-half bounding rect ('before').
-    const dragEvent = (type: string, clientY: number) => new MouseEvent(type, { bubbles: true, cancelable: true, clientY })
-    const afterDown = within(list).getAllByRole('listitem')
-    vi.spyOn(afterDown[0]!, 'getBoundingClientRect').mockReturnValue({
-      top: 100, bottom: 200, left: 0, right: 300, width: 300, height: 100, x: 0, y: 100, toJSON: () => ({}),
+    const heights: Record<string, number> = { one: 200, two: 40, three: 100 }
+    const gap = 12
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.tagName === 'LI' && this.dataset.roomId) {
+        const list = this.parentElement
+        let top = 0
+        if (list) {
+          for (const child of list.children) {
+            if (child === this) break
+            const id = (child as HTMLElement).dataset.roomId ?? ''
+            top += (heights[id] ?? 100) + gap
+          }
+        }
+        const height = heights[this.dataset.roomId] ?? 100
+        return { top, bottom: top + height, left: 0, right: 320, width: 320, height, x: 0, y: top, toJSON: () => ({}) } as DOMRect
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
     })
-    fireEvent.dragStart(afterDown[2]!)
-    fireEvent(afterDown[0]!, dragEvent('dragover', 110))
-    expect(afterDown[0]).toHaveClass('is-drop-before')
-    fireEvent(afterDown[0]!, dragEvent('drop', 110))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('reorderSavedRooms', { ids: ['one', 'two', 'three'] }))
-    expect(orderedIds()).toEqual(['one', 'two', 'three'])
 
-    // Dropping card 0 before card 1 is a no-op and must not call IPC.
-    const afterUp = within(list).getAllByRole('listitem')
-    vi.spyOn(afterUp[1]!, 'getBoundingClientRect').mockReturnValue({
-      top: 200, bottom: 300, left: 0, right: 300, width: 300, height: 100, x: 0, y: 200, toJSON: () => ({}),
-    })
-    const callsBefore = invoke.mock.calls.filter(([method]) => method === 'reorderSavedRooms').length
-    fireEvent.dragStart(afterUp[0]!)
-    fireEvent(afterUp[1]!, dragEvent('dragover', 210))
-    expect(afterUp[1]).not.toHaveClass('is-drop-before')
-    fireEvent(afterUp[1]!, dragEvent('drop', 210))
-    expect(invoke.mock.calls.filter(([method]) => method === 'reorderSavedRooms')).toHaveLength(callsBefore)
+    try {
+      render(<Favorites onClose={() => {}} />)
+      await screen.findByText('测试主播')
+      const list = screen.getByRole('list', { name: '收藏直播间列表' })
+      const orderedIds = () => within(list).getAllByRole('listitem').map(item => item.getAttribute('data-room-id'))
+      expect(orderedIds()).toEqual(['one', 'two', 'three'])
+
+      // Up/down move buttons are removed.
+      expect(screen.queryByRole('button', { name: /^上移 / })).toBeNull()
+      expect(screen.queryByRole('button', { name: /^下移 / })).toBeNull()
+
+      // Drag tall card 'one' (200px) from near its bottom (y=180) past short card 'two' (40px, mid=232):
+      // live DOM order updates DURING pointermove before pointerup and before any IPC call!
+      const items = within(list).getAllByRole('listitem')
+      fireEvent.pointerDown(items[0]!, { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 100, clientY: 180 })
+      // Unrelated secondary pointerId is ignored.
+      fireEvent.pointerMove(window, { pointerId: 2, pointerType: 'mouse', clientX: 100, clientY: 420 })
+      expect(orderedIds()).toEqual(['one', 'two', 'three'])
+
+      // Move +40px down -> dragTop=40, dragBottom=240 > two.mid(232) -> live swap to ['two', 'one', 'three'].
+      fireEvent.pointerMove(window, { pointerId: 1, pointerType: 'mouse', clientX: 100, clientY: 220 })
+      expect(orderedIds()).toEqual(['two', 'one', 'three'])
+      expect(invoke.mock.calls.filter(([method]) => method === 'reorderSavedRooms')).toHaveLength(0)
+
+      // Drag back to the exact starting pixel (y=180 -> dragTop=0 < two.mid(20)) -> reverses cleanly back to ['one', 'two', 'three'] with ZERO IPC on release!
+      fireEvent.pointerMove(window, { pointerId: 1, pointerType: 'mouse', clientX: 100, clientY: 180 })
+      expect(orderedIds()).toEqual(['one', 'two', 'three'])
+      fireEvent.pointerUp(window, { pointerId: 1, pointerType: 'mouse', clientX: 100, clientY: 180 })
+      expect(invoke.mock.calls.filter(([method]) => method === 'reorderSavedRooms')).toHaveLength(0)
+
+      // Same-frame pointermove + pointerup at the same coordinates BEFORE React commits DOM must NOT reverse the swap!
+      const freshItems = within(list).getAllByRole('listitem')
+      const makePointer = (type: string, pointerId: number, clientY: number) => {
+        const ev = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: 100, clientY })
+        Object.defineProperty(ev, 'pointerId', { value: pointerId })
+        Object.defineProperty(ev, 'pointerType', { value: 'mouse' })
+        return ev
+      }
+      act(() => {
+        freshItems[0]!.dispatchEvent(makePointer('pointerdown', 3, 180))
+        window.dispatchEvent(makePointer('pointermove', 3, 220))
+        window.dispatchEvent(makePointer('pointerup', 3, 220))
+      })
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith('reorderSavedRooms', { ids: ['two', 'one', 'three'] }))
+      expect(orderedIds()).toEqual(['two', 'one', 'three'])
+
+      // Drag 'one' (now middle) past 'three' and release -> persists ONCE with ['two', 'three', 'one'].
+      const midItems = within(list).getAllByRole('listitem')
+      fireEvent.pointerDown(midItems[1]!, { pointerId: 4, pointerType: 'mouse', button: 0, clientX: 100, clientY: 232 })
+      fireEvent.pointerMove(window, { pointerId: 4, pointerType: 'mouse', clientX: 100, clientY: 320 })
+      expect(orderedIds()).toEqual(['two', 'three', 'one'])
+      fireEvent.pointerUp(window, { pointerId: 4, pointerType: 'mouse', clientX: 100, clientY: 320 })
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith('reorderSavedRooms', { ids: ['two', 'three', 'one'] }))
+      expect(orderedIds()).toEqual(['two', 'three', 'one'])
+    } finally {
+      rectSpy.mockRestore()
+    }
   })
 
-  it('provides accessible move up/down buttons and disables reordering while filtering or searching', async () => {
+  it('supports keyboard reordering on the drag handle and locks reordering while filtering or searching', async () => {
     const second: SavedRoom = { ...initial, id: 'two', input: '200', platform: 'bilibili', label: '二号', savedAt: NOW - 2000,
       metadata: { ...initial.metadata!, roomId: '200', nickname: '二号主播', title: '标题二' } }
     rooms = [structuredClone(initial), second]
@@ -302,35 +336,28 @@ describe('favorite rooms panel', () => {
     const list = screen.getByRole('list', { name: '收藏直播间列表' })
     const orderedIds = () => within(list).getAllByRole('listitem').map(item => item.getAttribute('data-room-id'))
 
-    expect(screen.getByRole('button', { name: '上移 测试主播' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '下移 测试主播' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: '上移 二号主播' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: '下移 二号主播' })).toBeDisabled()
-
-    fireEvent.click(screen.getByRole('button', { name: '上移 二号主播' }))
+    const secondHandle = screen.getByRole('button', { name: '调整 二号主播 顺序，按上下方向键移动' })
+    secondHandle.focus()
+    fireEvent.keyDown(secondHandle, { key: 'ArrowUp' })
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('reorderSavedRooms', { ids: ['two', 'one'] }))
     expect(orderedIds()).toEqual(['two', 'one'])
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: '调整 二号主播 顺序，按上下方向键移动' })))
 
-    // Filtering locks drag and move buttons and explains why.
+    // Filtering locks drag and keyboard reorder and explains why.
     fireEvent.change(screen.getByLabelText('筛选收藏平台'), { target: { value: 'bilibili' } })
-    expect(screen.getByRole('status')).toHaveTextContent('当前处于筛选或搜索状态，清空后可拖动或上下移动调整收藏顺序')
-    expect(within(list).getAllByRole('listitem')[0]).toHaveAttribute('draggable', 'false')
-    expect(screen.getByRole('button', { name: '上移 二号主播' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '下移 二号主播' })).toBeDisabled()
+    expect(screen.getByRole('status')).toHaveTextContent('当前处于筛选或搜索状态，清空后可拖动卡片实时调整收藏顺序')
+    expect(screen.getByRole('button', { name: '调整 二号主播 顺序，按上下方向键移动' })).toHaveAttribute('aria-disabled', 'true')
 
-    // Clearing filter restores drag and move buttons.
+    // Clearing filter restores reorder.
     fireEvent.change(screen.getByLabelText('筛选收藏平台'), { target: { value: 'all' } })
-    expect(within(list).getAllByRole('listitem')[0]).toHaveAttribute('draggable', 'true')
-    expect(screen.getByRole('button', { name: '下移 二号主播' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '调整 二号主播 顺序，按上下方向键移动' })).not.toHaveAttribute('aria-disabled')
 
     // Searching also locks reordering.
     fireEvent.change(screen.getByLabelText('搜索收藏直播间'), { target: { value: '主播' } })
-    expect(screen.getByRole('status')).toHaveTextContent('当前处于筛选或搜索状态，清空后可拖动或上下移动调整收藏顺序')
-    const filteredItems = within(list).getAllByRole('listitem')
-    expect(filteredItems[0]).toHaveAttribute('draggable', 'false')
+    expect(screen.getByRole('status')).toHaveTextContent('当前处于筛选或搜索状态，清空后可拖动卡片实时调整收藏顺序')
     const callsBefore = invoke.mock.calls.filter(([method]) => method === 'reorderSavedRooms').length
-    fireEvent.dragStart(filteredItems[0]!)
-    fireEvent.drop(filteredItems[1]!)
+    const lockedHandle = screen.getByRole('button', { name: '调整 二号主播 顺序，按上下方向键移动' })
+    fireEvent.keyDown(lockedHandle, { key: 'ArrowDown' })
     expect(invoke.mock.calls.filter(([method]) => method === 'reorderSavedRooms')).toHaveLength(callsBefore)
   })
 
@@ -347,7 +374,8 @@ describe('favorite rooms panel', () => {
     let rejectReorder!: (value: { ok: false; code: string; message: string }) => void
     invoke.mockImplementationOnce(() => new Promise(resolve => { rejectReorder = resolve }))
 
-    fireEvent.click(screen.getByRole('button', { name: '下移 测试主播' }))
+    const firstHandle = screen.getByRole('button', { name: '调整 测试主播 顺序，按上下方向键移动' })
+    fireEvent.keyDown(firstHandle, { key: 'ArrowDown' })
     expect(orderedIds()).toEqual(['two', 'one'])
 
     // A background metadata update arriving while reorder is in flight keeps the optimistic order
@@ -423,40 +451,73 @@ describe('favorite rooms panel', () => {
     expect(orderedIds()).toEqual(['one', 'two'])
   })
 
-  it('uses live drop coordinates over stale dragover and clears drag state if the dragged room disappears', async () => {
+  it('cancels live drag on Escape without closing the dialog, ignores touch body scroll, and preserves drag across metadata refresh', async () => {
     const second: SavedRoom = { ...initial, id: 'two', input: '200', platform: 'bilibili', label: '二号', savedAt: NOW - 2000,
       metadata: { ...initial.metadata!, roomId: '200', nickname: '二号主播', title: '标题二' } }
     const third: SavedRoom = { ...initial, id: 'three', input: '300', platform: 'huya', label: '三号', savedAt: NOW - 3000,
       metadata: { ...initial.metadata!, roomId: '300', nickname: '三号主播', title: '标题三' } }
     rooms = [structuredClone(initial), second, third]
 
-    render(<Favorites onClose={() => {}} />)
-    await screen.findByText('测试主播')
-    const list = screen.getByRole('list', { name: '收藏直播间列表' })
-    const items = within(list).getAllByRole('listitem')
-    vi.spyOn(items[1]!, 'getBoundingClientRect').mockReturnValue({
-      top: 100, bottom: 200, left: 0, right: 300, width: 300, height: 100, x: 0, y: 100, toJSON: () => ({}),
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.tagName === 'LI' && this.dataset.roomId) {
+        const list = this.parentElement
+        const idx = list ? [...list.children].indexOf(this) : 0
+        const top = idx * 112
+        return { top, bottom: top + 100, left: 0, right: 320, width: 320, height: 100, x: 0, y: top, toJSON: () => ({}) } as DOMRect
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
     })
-    const dragEvent = (type: string, clientY: number) => new MouseEvent(type, { bubbles: true, cancelable: true, clientY })
 
-    // Drag item 0 over bottom half of item 1, then release on top half of item 1 -> no-op.
-    fireEvent.dragStart(items[0]!)
-    fireEvent(items[1]!, dragEvent('dragover', 190))
-    expect(items[1]).toHaveClass('is-drop-after')
-    fireEvent(items[1]!, dragEvent('drop', 110))
-    expect(invoke.mock.calls.filter(([method]) => method === 'reorderSavedRooms')).toHaveLength(0)
+    try {
+      const onClose = vi.fn()
+      render(<Favorites onClose={onClose} />)
+      await screen.findByText('测试主播')
+      const list = screen.getByRole('list', { name: '收藏直播间列表' })
+      const dialog = screen.getByRole('dialog', { name: '收藏直播间' })
+      const orderedIds = () => within(list).getAllByRole('listitem').map(item => item.getAttribute('data-room-id'))
 
-    // Remove the currently dragged item in the background while 2 items remain -> clears stale drag state.
-    fireEvent.dragStart(items[0]!)
-    fireEvent(items[1]!, dragEvent('dragover', 190))
-    expect(items[1]).toHaveClass('is-drop-after')
-    rooms = rooms.filter(room => room.id !== 'one')
-    publish()
-    const remaining = within(list).getAllByRole('listitem')
-    expect(remaining[0]).not.toHaveClass('is-drop-after')
-    fireEvent(remaining[1]!, dragEvent('dragover', 190))
-    expect(remaining[1]).not.toHaveClass('is-drop-after')
-    expect(remaining[1]).not.toHaveClass('is-drop-before')
+      // Touch drag starting on card body (outside grip handle) does NOT start sorting so touch scrolling stays intact.
+      const items = within(list).getAllByRole('listitem')
+      fireEvent.pointerDown(items[0]!, { pointerId: 10, pointerType: 'touch', clientX: 150, clientY: 50 })
+      fireEvent.pointerMove(window, { pointerId: 10, pointerType: 'touch', clientX: 150, clientY: 200 })
+      expect(orderedIds()).toEqual(['one', 'two', 'three'])
+      fireEvent.pointerUp(window, { pointerId: 10, pointerType: 'touch', clientX: 150, clientY: 200 })
+
+      // Start a mouse drag, live-swap, receive background metadata refresh (must preserve drag & fresh title), then cancel with Escape.
+      fireEvent.pointerDown(items[0]!, { pointerId: 11, pointerType: 'mouse', button: 0, clientX: 100, clientY: 50 })
+      fireEvent.pointerMove(window, { pointerId: 11, pointerType: 'mouse', clientX: 100, clientY: 160 })
+      expect(orderedIds()).toEqual(['two', 'one', 'three'])
+
+      rooms[0]!.metadata!.title = '拖拽期间刷新的标题'
+      publish()
+      expect(orderedIds()).toEqual(['two', 'one', 'three'])
+      expect(screen.getByText('拖拽期间刷新的标题')).toBeInTheDocument()
+
+      // First Escape (and held repeat) cancels ONLY the drag and keeps the dialog open.
+      fireEvent.keyDown(dialog, { key: 'Escape' })
+      fireEvent.keyDown(dialog, { key: 'Escape', repeat: true })
+      expect(orderedIds()).toEqual(['one', 'two', 'three'])
+      expect(onClose).not.toHaveBeenCalled()
+      expect(invoke.mock.calls.filter(([method]) => method === 'reorderSavedRooms')).toHaveLength(0)
+
+      // Releasing Escape and pressing a second independent Escape closes the dialog normally.
+      fireEvent.keyUp(window, { key: 'Escape' })
+      fireEvent.keyDown(dialog, { key: 'Escape' })
+      expect(onClose).toHaveBeenCalledTimes(1)
+
+      // Background room removal cancels an active drag cleanly.
+      const currentItems = within(list).getAllByRole('listitem')
+      fireEvent.pointerDown(currentItems[0]!, { pointerId: 12, pointerType: 'mouse', button: 0, clientX: 100, clientY: 50 })
+      fireEvent.pointerMove(window, { pointerId: 12, pointerType: 'mouse', clientX: 100, clientY: 160 })
+      expect(orderedIds()).toEqual(['two', 'one', 'three'])
+      rooms = rooms.filter(room => room.id !== 'one')
+      publish()
+      expect(orderedIds()).toEqual(['two', 'three'])
+      fireEvent.pointerUp(window, { pointerId: 12, pointerType: 'mouse', clientX: 100, clientY: 160 })
+      expect(invoke.mock.calls.filter(([method]) => method === 'reorderSavedRooms')).toHaveLength(0)
+    } finally {
+      rectSpy.mockRestore()
+    }
   })
 
   it('redacts RTMP stream keys in Favorites summary, saves RTMP without HTTP headers, and loads raw URL on click', async () => {

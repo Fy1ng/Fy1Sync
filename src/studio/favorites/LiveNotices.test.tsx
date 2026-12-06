@@ -114,4 +114,64 @@ describe('LiveNotices', () => {
     view.unmount()
     expect(listeners.size).toBe(0)
   })
+
+  it('holds countdown independently for pointer hover and keyboard focus', () => {
+    render(<LiveNotices />)
+    live()
+    act(() => { vi.advanceTimersByTime(3000) })
+    const card = screen.getByRole('status')
+    const close = screen.getByRole('button', { name: '关闭 测试主播 的开播提醒' })
+    fireEvent.pointerEnter(card)
+    fireEvent.focus(close)
+    expect(card).toHaveAttribute('data-held', 'true')
+    fireEvent.pointerLeave(card)
+    expect(card).toHaveAttribute('data-held', 'true')
+    act(() => { vi.advanceTimersByTime(20_000) })
+    expect(screen.getByRole('status')).toBeInTheDocument()
+    fireEvent.blur(close, { relatedTarget: document.body })
+    expect(screen.getByRole('status')).toHaveAttribute('data-held', 'false')
+    act(() => { vi.advanceTimersByTime(4999) })
+    expect(screen.getByRole('status')).toBeInTheDocument()
+    act(() => { vi.advanceTimersByTime(1) })
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('syncs manual dismissals across windows and ignores a late IPC live event for an already-dismissed start', () => {
+    const channels: Array<{ name: string; onmessage: ((ev: MessageEvent) => void) | null; postMessage: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> }> = []
+    class FakeBroadcastChannel {
+      name: string
+      onmessage: ((ev: MessageEvent) => void) | null = null
+      postMessage = vi.fn((data: unknown) => {
+        for (const peer of channels) {
+          if (peer !== this && peer.name === this.name) peer.onmessage?.({ data } as MessageEvent)
+        }
+      })
+      close = vi.fn(() => {
+        const index = channels.indexOf(this)
+        if (index !== -1) channels.splice(index, 1)
+      })
+      constructor(name: string) {
+        this.name = name
+        channels.push(this)
+      }
+    }
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel)
+
+    render(<LiveNotices />)
+    const sibling = new FakeBroadcastChannel('fy1sync:saved-room-live-dismiss')
+    // Dismiss broadcast arrives BEFORE the live IPC event for the same { id, at }.
+    act(() => { sibling.postMessage({ id: 'one', at: NOW }) })
+    live({ id: 'one', at: NOW })
+    expect(screen.queryByRole('status')).toBeNull()
+
+    // A genuinely newer live start (different `at`) still shows, and dismissing it broadcasts to sibling.
+    live({ id: 'one', at: NOW + 1000 })
+    expect(screen.getByRole('status')).toBeInTheDocument()
+    const siblingSpy = vi.fn()
+    sibling.onmessage = siblingSpy
+    fireEvent.click(screen.getByRole('button', { name: '关闭 测试主播 的开播提醒' }))
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(siblingSpy).toHaveBeenCalledWith({ data: { id: 'one', at: NOW + 1000 } })
+    sibling.close()
+  })
 })

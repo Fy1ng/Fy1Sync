@@ -617,4 +617,63 @@ describe('PlaybackTelemetryCollector', () => {
 
     collector.stop()
   })
+
+  it('only surfaces recent stalls within 1 minute and reports elapsed time since recovery', () => {
+    let wallClock = 1_700_000_000_000
+    const official = makeMockVideo({ withRvfc: false })
+    const commentary = makeMockVideo({ withRvfc: false })
+    const engine: Pick<MediaEngine, 'element' | 'getState'> = {
+      element: (role) => (role === 'official' ? official.element : commentary.element),
+      getState: (): EngineState => ({
+        official: makeRoleState('official'),
+        commentary: makeRoleState('commentary', { status: 'empty', descriptor: null }),
+      }),
+    }
+    let stall: PlaybackStallSummary | null = {
+      durationMs: 2000,
+      category: 'playback',
+      hint: '已收到数据但画面未更新',
+      ongoing: false,
+      startedAt: wallClock - 2500,
+      endedAt: wallClock - 500,
+    }
+    const collector = new PlaybackTelemetryCollector({
+      getEngine: () => engine,
+      getBuffers: () => ({ official: null, commentary: null }),
+      getDiagnostics: () => ({ official: stall, commentary: null }),
+      readDecoderRuntime: async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null }),
+      wallNow: () => wallClock,
+    })
+
+    // 0.5s ago -> "刚刚"
+    const fresh = collector.sampleNow()
+    expect(fresh.roles.official.lastStall).not.toBeNull()
+    expect(fresh.roles.official.lastStallAgeMs).toBe(500)
+    expect(formatTelemetrySummaryText(fresh)).toContain('最近卡顿：播放 · 2.0s · 刚刚 · 已收到数据但画面未更新')
+
+    // 18s ago -> "18 秒前"
+    wallClock += 17_500
+    const eighteenSec = collector.sampleNow()
+    expect(eighteenSec.roles.official.lastStallAgeMs).toBe(18_000)
+    expect(formatTelemetrySummaryText(eighteenSec)).toContain('最近卡顿：播放 · 2.0s · 18 秒前 · 已收到数据但画面未更新')
+
+    // Exactly 60s ago -> still within 1 minute
+    wallClock += 42_000
+    const sixtySec = collector.sampleNow()
+    expect(sixtySec.roles.official.lastStall).not.toBeNull()
+    expect(formatTelemetrySummaryText(sixtySec)).toContain('最近卡顿：播放 · 2.0s · 60 秒前')
+
+    // 61s ago -> expired outside 1-minute window
+    wallClock += 1000
+    const expired = collector.sampleNow()
+    expect(expired.roles.official.lastStall).toBeNull()
+    expect(expired.roles.official.lastStallAgeMs).toBeNull()
+    expect(formatTelemetrySummaryText(expired)).not.toContain('最近卡顿')
+
+    // Ongoing stall is always kept regardless of start time
+    stall = { durationMs: 4200, category: 'fetch', hint: '播放器未收到新数据', ongoing: true, startedAt: wallClock - 4200, endedAt: null }
+    const ongoing = collector.sampleNow()
+    expect(ongoing.roles.official.lastStall?.ongoing).toBe(true)
+    expect(formatTelemetrySummaryText(ongoing)).toContain('最近卡顿：拉流 · 4.2s（尚未恢复） · 播放器未收到新数据')
+  })
 })

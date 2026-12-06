@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiClient } from '../../app/apiClient'
+import { useOptionalSession } from '../../app/SessionContext'
 import type { GifOptions, GifRecording, MediaCapture } from '../../../electron/mediaCapture'
 import { captureVideoFrame } from '../../media/frameCapture'
 import { Icon, Popover, Switch, usePopover } from '../kit'
@@ -80,9 +81,14 @@ export function CaptureControls({ source }: {
   /** The video element currently shown as the main picture, read at the moment of use. */
   source: () => HTMLVideoElement | null
 }): React.ReactNode {
+  const session = useOptionalSession()
+  const sessionRef = useRef(session)
+  sessionRef.current = session
   const [state] = useCaptureState()
   const enabled = state?.settings.enabled === true
   const menu = usePopover()
+  const menuOpenRef = useRef(menu.open)
+  menuOpenRef.current = menu.open
   const [shooting, setShooting] = useState(false)
   const [live, setLive] = useState<Live | null>(null)
   const [note, setNote] = useState<Note | null>(null)
@@ -94,15 +100,36 @@ export function CaptureControls({ source }: {
   const sourceRef = useRef(source)
   sourceRef.current = source
 
-  // Short-lived status next to the buttons.
+  // Short-lived inline status (and standalone fallback without SessionProvider).
   useEffect(() => {
     if (!note) return
     const timer = setTimeout(() => setNote(null), note.tone === 'error' ? 6000 : 3500)
     return () => clearTimeout(timer)
   }, [note])
 
-  const say = (value: unknown, tone: Note['tone']): void => {
-    if (mounted.current) setNote({ text: errorMessage(value), tone, ...(tone === 'error' ? { error: value } : {}) })
+  // Clear inline popover feedback on close when Studio's top-right NotificationCenter is active so no dock bubble appears.
+  useEffect(() => {
+    if (!menu.open && session) setNote(null)
+  }, [menu.open, session])
+
+  const isGifPopoverVisible = (): boolean => {
+    if (!menuOpenRef.current) return false
+    if (typeof HTMLElement === 'undefined' || !('showPopover' in HTMLElement.prototype)) return true
+    const node = document.getElementById(menu.popover.id)
+    if (!node) return false
+    try { return node.matches(':popover-open') } catch { return true }
+  }
+
+  const say = (value: unknown, tone: Note['tone'], options?: { preferGlobal?: boolean }): void => {
+    if (!mounted.current) return
+    const text = errorMessage(value)
+    // Route standalone screenshot results and closed-popover GIF outcomes directly to the top-right NotificationCenter.
+    if (sessionRef.current && (options?.preferGlobal || !isGifPopoverVisible())) {
+      setNote(null)
+      sessionRef.current.notice(tone === 'error' ? 'error' : 'info', text, tone === 'error' ? value : undefined)
+      return
+    }
+    setNote({ text, tone, ...(tone === 'error' ? { error: value } : {}) })
   }
 
   const abandon = (current: Job): void => {
@@ -151,16 +178,16 @@ export function CaptureControls({ source }: {
   const screenshot = async (): Promise<void> => {
     if (shooting) return
     const video = sourceRef.current()
-    if (!video) { say('当前没有可截取的画面', 'error'); return }
+    if (!video) { say('当前没有可截取的画面', 'error', { preferGlobal: true }); return }
     let png: string
-    try { png = captureVideoFrame(video) } catch (error) { say(displayError(error, errorText(error)), 'error'); return }
+    try { png = captureVideoFrame(video) } catch (error) { say(displayError(error, errorText(error)), 'error', { preferGlobal: true }); return }
     setShooting(true)
     try {
       const result = await apiClient.feature('savePlaybackScreenshot', { png })
-      if (!result.ok) say(result, 'error')
-      else if (result.value.status === 'saved') say('截图已保存', 'ok')
-      else say('已取消保存', 'plain')
-    } catch (caught) { say(displayError(caught, '截图保存失败，请重试'), 'error') }
+      if (!result.ok) say(result, 'error', { preferGlobal: true })
+      else if (result.value.status === 'saved') say('截图已保存', 'ok', { preferGlobal: true })
+      else say('已取消保存', 'plain', { preferGlobal: true })
+    } catch (caught) { say(displayError(caught, '截图保存失败，请重试'), 'error', { preferGlobal: true }) }
     finally { if (mounted.current) setShooting(false) }
   }
 
@@ -278,7 +305,7 @@ export function CaptureControls({ source }: {
         <Icon name="record" />
       </button>
       {live && <button type="button" className="capture-live num" {...menu.trigger}>{progress}</button>}
-      {note && !menu.open && <p className={`capture-note is-${note.tone}`} role="status">{note.tone === 'error' ? <ErrorText error={note.error ?? note.text} message={note.text} /> : note.text}</p>}
+      {!session && note && !menu.open && <p className={`capture-note is-${note.tone}`} role="status">{note.tone === 'error' ? <ErrorText error={note.error ?? note.text} message={note.text} /> : note.text}</p>}
       <Popover {...menu.popover} className="capture-pop" label="GIF 录制">
         {live ? (
           <>

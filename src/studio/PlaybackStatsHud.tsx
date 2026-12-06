@@ -12,6 +12,7 @@ import { PLATFORM_LABEL } from '../core/mediaSources'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import {
   BUFFER_PHASE_LABEL,
+  formatStallElapsed,
   formatTelemetrySummaryText,
   PlaybackTelemetryCollector,
   STALL_CATEGORY_LABEL,
@@ -226,12 +227,15 @@ function RoleTelemetryCard({ item, isMain }: { item: RoleTelemetrySnapshot; isMa
             </div>
           </dl>
 
-          {item.lastStall && (
-            <p className="stats-hud-stall">
-              最近卡顿：{STALL_CATEGORY_LABEL[item.lastStall.category]} · {(item.lastStall.durationMs / 1000).toFixed(1)}s
-              {item.lastStall.ongoing ? '（尚未恢复）' : ''} · {item.lastStall.hint}
-            </p>
-          )}
+          {item.lastStall && (() => {
+            const elapsed = formatStallElapsed(item.lastStallAgeMs, item.lastStall.ongoing)
+            return (
+              <p className="stats-hud-stall">
+                最近卡顿：{STALL_CATEGORY_LABEL[item.lastStall.category]} · {(item.lastStall.durationMs / 1000).toFixed(1)}s
+                {item.lastStall.ongoing ? '（尚未恢复）' : (elapsed ? ` · ${elapsed}` : '')} · {item.lastStall.hint}
+              </p>
+            )
+          })()}
         </>
       )}
     </section>

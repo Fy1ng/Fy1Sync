@@ -28,6 +28,14 @@ import {
   type ResizeHandle,
   type StageInsets,
 } from './floatingWindow'
+import {
+  canAnimateElement,
+  cancelSlotGhost,
+  EASE_EXIT,
+  EASE_OUT,
+  scheduleSlotGhost,
+  snapshotVisualToCanvas,
+} from '../studio/motion'
 import { useCameraUpscale, type CameraUpscaleState } from './useCameraUpscale'
 
 const CAMERA_WIDTH_BOUNDS = { min: 0.08, max: 0.6 } as const
@@ -52,6 +60,8 @@ interface Props {
   stageRef: React.RefObject<HTMLDivElement | null>
   fitStage?: boolean
   safeInsets?: StageInsets
+  /** Increments on explicit 重置小窗位置 so the overlay glides back smoothly without affecting drag. */
+  resetToken?: number
   onUpscaleState?: (state: CameraUpscaleState) => void
   /** Clicking without dragging (>= 4px threshold) or pressing Enter/Space swaps commentary to main. */
   onQuickSwitch?: (keyCode?: string) => void
@@ -67,6 +77,7 @@ export function CameraOverlay({
   stageRef,
   fitStage = false,
   safeInsets,
+  resetToken = 0,
   onUpscaleState,
   onQuickSwitch,
   quickSwitchHint = null,
@@ -83,6 +94,19 @@ export function CameraOverlay({
   const box = useRef<HTMLDivElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const handlesRef = useRef<HTMLDivElement | null>(null)
+  const windowAnimationsRef = useRef<Set<Animation>>(new Set())
+  const wasVisibleRef = useRef(false)
+  const prevResetTokenRef = useRef(resetToken)
+  const lastRenderedBoxRef = useRef<{
+    left: number
+    top: number
+    width: number
+    height: number
+    radius: number
+    border: number
+    belowDanmaku: boolean
+    crop: CameraConfig['crop']
+  } | null>(null)
   const held = useRef<{ pointerId: number | null; key: boolean }>({ pointerId: null, key: false })
   const authorizedClick = useRef<{ pointerId: number; timer: ReturnType<typeof setTimeout> } | null>(null)
   const suppressedAcceptedTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -130,12 +154,81 @@ export function CameraOverlay({
     }, 0)
   }, [])
 
+  const cancelWindowAnimations = useCallback(() => {
+    for (const anim of windowAnimationsRef.current) {
+      try { anim.cancel() } catch { /* Ignore finished animations. */ }
+    }
+    windowAnimationsRef.current.clear()
+    if (bodyRef.current) bodyRef.current.style.transformOrigin = ''
+    if (handlesRef.current) handlesRef.current.style.transformOrigin = ''
+  }, [])
+
+  const trackWindowAnimation = useCallback((anim: Animation, clearOriginOnDone?: HTMLElement): void => {
+    windowAnimationsRef.current.add(anim)
+    const forget = (): void => {
+      windowAnimationsRef.current.delete(anim)
+      if (clearOriginOnDone && windowAnimationsRef.current.size === 0) {
+        clearOriginOnDone.style.transformOrigin = ''
+      }
+    }
+    anim.onfinish = forget
+    anim.oncancel = forget
+  }, [])
+
+  const spawnCameraExitGhost = useCallback((stageNode: HTMLDivElement | null) => {
+    const snap = lastRenderedBoxRef.current
+    if (!stageNode || !stageNode.isConnected || !snap || snap.width <= 0 || snap.height <= 0) return
+    const currentVideo = session.engine.element('commentary')
+    let frame: HTMLCanvasElement | null = null
+    if (currentVideo && currentVideo.readyState >= 2 && currentVideo.videoWidth > 0 && currentVideo.videoHeight > 0) {
+      frame = snapshotVisualToCanvas(currentVideo, snap.width, snap.height, {
+        sx: snap.crop.x * currentVideo.videoWidth,
+        sy: snap.crop.y * currentVideo.videoHeight,
+        sw: Math.max(1, snap.crop.w * currentVideo.videoWidth),
+        sh: Math.max(1, snap.crop.h * currentVideo.videoHeight),
+      })
+    } else if (canvas.current && canvas.current.width > 0 && canvas.current.height > 0) {
+      frame = snapshotVisualToCanvas(canvas.current, snap.width, snap.height)
+    }
+    scheduleSlotGhost(stageNode, 'camera', () => {
+      const ghost = document.createElement('div')
+      ghost.className = 'floating-exit-ghost camera-exit-ghost'
+      ghost.setAttribute('aria-hidden', 'true')
+      ;(ghost as HTMLElement & { inert?: boolean }).inert = true
+      ghost.style.left = `${snap.left}px`
+      ghost.style.top = `${snap.top}px`
+      ghost.style.width = `${snap.width}px`
+      ghost.style.height = `${snap.height}px`
+      ghost.style.borderRadius = `${snap.radius}px`
+      ghost.style.zIndex = snap.belowDanmaku ? '4' : '8'
+      if (frame) {
+        frame.className = 'camera-canvas'
+        frame.style.borderRadius = `${snap.radius}px`
+        ghost.appendChild(frame)
+      }
+      stageNode.appendChild(ghost)
+      if (!canAnimateElement(ghost)) {
+        ghost.remove()
+        return null
+      }
+      const anim = ghost.animate(
+        [
+          { opacity: 1, transform: 'scale(1)' },
+          { opacity: 0, transform: 'scale(0.92)' },
+        ],
+        { duration: 150, easing: EASE_EXIT, fill: 'forwards' },
+      )
+      return { root: ghost, animations: [anim], timeoutMs: 150 }
+    })
+  }, [session])
+
   const clearStageDragging = useCallback(() => {
     stageRef.current?.removeAttribute('data-window-dragging')
     box.current?.removeAttribute('data-dragging')
   }, [stageRef])
 
   useEffect(() => () => {
+    cancelWindowAnimations()
     if (drag.current?.frame != null) cancelAnimationFrame(drag.current.frame)
     if (drag.current?.holdTimer != null) clearTimeout(drag.current.holdTimer)
     clearAuthorizedClick()
@@ -144,7 +237,7 @@ export function CameraOverlay({
     ignoredPointers.current.clear()
     drag.current = null
     clearStageDragging()
-  }, [clearAuthorizedClick, clearStageDragging])
+  }, [cancelWindowAnimations, clearAuthorizedClick, clearStageDragging])
 
   useEffect(() => {
     const node = stageRef.current
@@ -346,6 +439,99 @@ export function CameraOverlay({
     return () => window.removeEventListener('blur', releaseComparison)
   }, [releaseComparison])
 
+  const visible = config.enabled && stage.width > 0
+  const leftPx = win.x * stage.width
+  const topPx = win.y * stage.height
+
+  // Coordinate enter fade-scale, hide exit ghost (covering both `config.enabled: false` and unmount),
+  // and smooth WAAPI FLIP glide on explicit `重置小窗位置`, animating body & handles while keeping
+  // the outer `.camera-overlay` stacking-context-free (`z-index: auto`).
+  useLayoutEffect(() => {
+    const stageNode = stageRef.current
+    const wasVisible = wasVisibleRef.current
+    const resetChanged = prevResetTokenRef.current !== resetToken
+    prevResetTokenRef.current = resetToken
+
+    if (visible) {
+      cancelSlotGhost(stageNode, 'camera')
+      const body = bodyRef.current
+      const handles = handlesRef.current
+      if (!wasVisible) {
+        cancelWindowAnimations()
+        for (const el of [body, handles]) {
+          if (!el || !canAnimateElement(el)) continue
+          trackWindowAnimation(el.animate(
+            [
+              { opacity: 0, transform: 'scale(0.92)' },
+              { opacity: 1, transform: 'scale(1)' },
+            ],
+            { duration: 170, easing: EASE_OUT },
+          ))
+        }
+      } else if (resetChanged && !drag.current && lastRenderedBoxRef.current) {
+        const prev = lastRenderedBoxRef.current
+        const dx = prev.left - leftPx
+        const dy = prev.top - topPx
+        const sx = widthPx > 0 ? prev.width / widthPx : 1
+        const sy = heightPx > 0 ? prev.height / heightPx : 1
+        if (Math.hypot(dx, dy) > 1 || Math.abs(sx - 1) > 0.01 || Math.abs(sy - 1) > 0.01) {
+          cancelWindowAnimations()
+          for (const el of [body, handles]) {
+            if (!el || !canAnimateElement(el)) continue
+            el.style.transformOrigin = 'top left'
+            trackWindowAnimation(el.animate(
+              [
+                { transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})` },
+                { transform: 'translate(0, 0) scale(1, 1)' },
+              ],
+              { duration: 240, easing: EASE_OUT },
+            ), el)
+          }
+        }
+      }
+      wasVisibleRef.current = true
+      lastRenderedBoxRef.current = {
+        left: leftPx,
+        top: topPx,
+        width: widthPx,
+        height: heightPx,
+        radius: win.radius,
+        border: win.border,
+        belowDanmaku,
+        crop: config.crop,
+      }
+    } else if (wasVisible) {
+      wasVisibleRef.current = false
+      cancelWindowAnimations()
+      spawnCameraExitGhost(stageNode)
+      lastRenderedBoxRef.current = null
+    }
+  }, [
+    visible,
+    resetToken,
+    leftPx,
+    topPx,
+    widthPx,
+    heightPx,
+    win.radius,
+    win.border,
+    belowDanmaku,
+    config.crop,
+    stageRef,
+    cancelWindowAnimations,
+    trackWindowAnimation,
+    spawnCameraExitGhost,
+  ])
+
+  useLayoutEffect(() => {
+    const stageNode = stageRef.current
+    return () => {
+      if (wasVisibleRef.current) {
+        spawnCameraExitGhost(stageNode)
+      }
+    }
+  }, [stageRef, spawnCameraExitGhost])
+
   const begin = (gestureMode: 'move' | ResizeHandle) => (event: React.PointerEvent<HTMLElement>): void => {
     if (event.button !== 0) return
     if (drag.current) {
@@ -355,6 +541,7 @@ export function CameraOverlay({
       }
       return
     }
+    cancelWindowAnimations()
     pendingDanmaku.current = null
     event.stopPropagation()
     if (gestureMode !== 'move') {
@@ -501,6 +688,7 @@ export function CameraOverlay({
       const target = event.target
       if (!(target instanceof Element) || !target.closest('.danmaku-item') || target.closest('.dm-menu')) return
       if (!insideCamera(event.clientX, event.clientY)) return
+      cancelWindowAnimations()
       pendingDanmaku.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, origin: latestWin.current }
     }
 
@@ -520,7 +708,7 @@ export function CameraOverlay({
       window.removeEventListener('pointerup', onWindowEnd)
       window.removeEventListener('pointercancel', onWindowEnd)
     }
-  }, [armMultiPointerOverlap, armSuppressedAccepted, belowDanmaku, config.enabled, end, markDragging, stage.width, stageRef, stepGesture])
+  }, [armMultiPointerOverlap, armSuppressedAccepted, belowDanmaku, cancelWindowAnimations, config.enabled, end, markDragging, stage.width, stageRef, stepGesture])
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -549,6 +737,7 @@ export function CameraOverlay({
       const step = event.shiftKey ? 0.04 : 0.015
       event.preventDefault()
       event.stopPropagation()
+      cancelWindowAnimations()
       onWindow(clampWindow({ ...win, width: win.width + (grow ? step : -step) }, stage, screenAspect, safeInsets))
       return
     }
@@ -559,6 +748,7 @@ export function CameraOverlay({
       if (!widthDelta) return
       event.preventDefault()
       event.stopPropagation()
+      cancelWindowAnimations()
       onWindow(clampWindow({ ...win, width: win.width + widthDelta }, stage, screenAspect, safeInsets))
       return
     }
@@ -568,6 +758,7 @@ export function CameraOverlay({
     if (!d) return
     event.preventDefault()
     event.stopPropagation()
+    cancelWindowAnimations()
     onWindow(clampWindow({ ...win, x: win.x + d[0], y: win.y + d[1] }, stage, screenAspect, safeInsets))
   }
 
@@ -580,7 +771,7 @@ export function CameraOverlay({
   }
 
   if (!config.enabled || stage.width <= 0) return null
-  const innerRadius = Math.max(0, win.radius - win.border)
+  const innerRadius = win.radius
   const bodyTitle = compareOriginal
     ? '正在显示同帧原图，松开恢复'
     : quickSwitchHint
@@ -624,7 +815,6 @@ export function CameraOverlay({
         title={bodyTitle}
         style={{
           borderRadius: `${win.radius}px`,
-          borderWidth: `${win.border}px`,
         }}
         onPointerDown={begin('move')}
         onPointerMove={move}

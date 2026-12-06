@@ -4,10 +4,130 @@
  * real thing; only the drawing is ours.
  */
 
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import {
+  applyScrollOffsets,
+  canAnimateElement,
+  cancelSlotGhost,
+  cloneVisualChildrenInto,
+  EASE_EXIT,
+  EASE_OUT,
+  measureRelativeBox,
+  prefersReducedMotion,
+  scheduleSlotGhost,
+  type RelativeBox,
+} from './motion'
 
 /** Chromium has native popovers; jsdom (the unit tests) does not, and gets plain toggling. */
 const NATIVE_POPOVER = typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype
+const POPOVER_EXIT_MS = 120
+const SHEET_EXIT_MS = 130
+const HANDOFF_WINDOW_MS = 120
+
+const lastSlidingRectByKey = new Map<string, { box: RelativeBox; at: number }>()
+
+/**
+ * Measures the active tab/option inside a `position: relative` container so a sliding pill or
+ * underline glides smoothly between items without flying in from (0, 0) on initial mount or
+ * jittering during container resizes.
+ */
+export function useSlidingIndicator(
+  containerRef: React.RefObject<HTMLElement | null>,
+  activeKey: string | number | null,
+  measureDeps: readonly unknown[] = [],
+  handoffKey?: string,
+): { box: RelativeBox | null; animate: boolean } {
+  const [state, setState] = useState<{ box: RelativeBox | null; animate: boolean }>({ box: null, animate: false })
+  const lastBoxRef = useRef<RelativeBox | null>(null)
+  const lastKeyRef = useRef<string | number | null>(activeKey)
+  const rafRef = useRef<number | null>(null)
+  const hasMeasuredRef = useRef(false)
+
+  const readActiveBox = useCallback((): RelativeBox | null => {
+    const container = containerRef.current
+    if (!container || activeKey === null) return null
+    const target = container.querySelector<HTMLElement>('[data-slide-active="true"]')
+    if (!target) return null
+    return measureRelativeBox(target, container)
+  }, [containerRef, activeKey])
+
+  useLayoutEffect(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    const nextBox = readActiveBox()
+    const keyChanged = lastKeyRef.current !== activeKey
+    lastKeyRef.current = activeKey
+
+    if (!nextBox) {
+      lastBoxRef.current = null
+      setState(prev => (prev.box === null && !prev.animate ? prev : { box: null, animate: false }))
+      return
+    }
+
+    if (!hasMeasuredRef.current) {
+      hasMeasuredRef.current = true
+      if (handoffKey && !prefersReducedMotion()) {
+        const handoff = lastSlidingRectByKey.get(handoffKey)
+        lastSlidingRectByKey.delete(handoffKey)
+        if (handoff && performance.now() - handoff.at <= HANDOFF_WINDOW_MS) {
+          const moved = Math.abs(handoff.box.top - nextBox.top) > 0.5
+            || Math.abs(handoff.box.left - nextBox.left) > 0.5
+            || Math.abs(handoff.box.width - nextBox.width) > 0.5
+            || Math.abs(handoff.box.height - nextBox.height) > 0.5
+          if (moved) {
+            lastBoxRef.current = handoff.box
+            setState({ box: handoff.box, animate: false })
+            rafRef.current = requestAnimationFrame(() => {
+              rafRef.current = null
+              lastBoxRef.current = nextBox
+              setState({ box: nextBox, animate: true })
+            })
+            return
+          }
+        }
+      }
+      lastBoxRef.current = nextBox
+      setState({ box: nextBox, animate: false })
+      return
+    }
+
+    lastBoxRef.current = nextBox
+    setState({ box: nextBox, animate: keyChanged && !prefersReducedMotion() })
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeKey, readActiveBox, handoffKey, ...measureDeps])
+
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container || typeof ResizeObserver === 'undefined') return
+    const sync = (): void => {
+      const nextBox = readActiveBox()
+      if (!nextBox) return
+      const prev = lastBoxRef.current
+      if (prev && Math.abs(prev.left - nextBox.left) < 0.5 && Math.abs(prev.top - nextBox.top) < 0.5
+        && Math.abs(prev.width - nextBox.width) < 0.5 && Math.abs(prev.height - nextBox.height) < 0.5) {
+        return
+      }
+      lastBoxRef.current = nextBox
+      setState({ box: nextBox, animate: false })
+    }
+    const observer = new ResizeObserver(sync)
+    observer.observe(container)
+    const active = container.querySelector<HTMLElement>('[data-slide-active="true"]')
+    if (active) observer.observe(active)
+    return () => observer.disconnect()
+  }, [containerRef, readActiveBox, activeKey])
+
+  useEffect(() => () => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+    if (handoffKey && lastBoxRef.current) {
+      lastSlidingRectByKey.set(handoffKey, { box: lastBoxRef.current, at: performance.now() })
+    }
+  }, [handoffKey])
+
+  return state
+}
 
 /**
  * An anchored panel on the browser's own popover: it sits in the top layer, closes on an
@@ -18,18 +138,41 @@ const NATIVE_POPOVER = typeof HTMLElement !== 'undefined' && 'showPopover' in HT
  * Its content mounts only while open. `anchor` places a panel opened from code (no trigger
  * pointing at it) against that element.
  */
-export function Popover({ id, open, onOpen, onClose, anchor = null, className = '', children, label }: {
+export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose = false, className = '', children, label }: {
   id?: string
   open: boolean
   /** The browser opened it, from a trigger whose `popoverTarget` names this `id`. */
   onOpen?: () => void
   onClose: () => void
   anchor?: HTMLElement | null
+  /** Skip the exit-transition hold (e.g. when a virtualized anchor has already detached from DOM). */
+  instantClose?: boolean
   className?: string
   label: string
   children: React.ReactNode
 }): React.ReactNode {
   const ref = useRef<HTMLDivElement | null>(null)
+  // Retain children for the short native discrete exit transition so the popover fades out with
+  // its content intact rather than flashing an empty box; remount fresh on every open via `openSeq`.
+  const [lifecycle, setLifecycle] = useState<{ prevOpen: boolean; closing: boolean; openSeq: number }>({
+    prevOpen: open,
+    closing: false,
+    openSeq: open ? 1 : 0,
+  })
+  let { closing, openSeq } = lifecycle
+  if (open !== lifecycle.prevOpen) {
+    if (open) {
+      openSeq = lifecycle.openSeq + 1
+      closing = false
+    } else {
+      closing = !instantClose && NATIVE_POPOVER && !prefersReducedMotion()
+    }
+    setLifecycle({ prevOpen: open, closing, openSeq })
+  } else if (!open && closing && instantClose) {
+    closing = false
+    setLifecycle({ prevOpen: open, closing: false, openSeq })
+  }
+
   useLayoutEffect(() => {
     const node = ref.current
     if (!node || !NATIVE_POPOVER) return
@@ -37,18 +180,34 @@ export function Popover({ id, open, onOpen, onClose, anchor = null, className = 
     if (open && !shown) node.showPopover(anchor ? { source: anchor } : undefined)
     else if (!open && shown) node.hidePopover()
   }, [open, anchor])
+
+  useEffect(() => {
+    if (open || !closing) return
+    const timer = setTimeout(() => {
+      setLifecycle(current => (current.closing && !current.prevOpen ? { ...current, closing: false } : current))
+    }, POPOVER_EXIT_MS + 40)
+    return () => clearTimeout(timer)
+  }, [open, closing])
+
+  const mounted = open || closing
   return (
     // Without native popovers (jsdom) the attribute alone would hide the panel for good.
     <div ref={ref} id={id} popover={NATIVE_POPOVER ? 'auto' : undefined} className={`pop ${className}`.trim()} role="dialog" aria-label={label}
       data-open={open || undefined}
       data-popover-open={open ? 'true' : undefined}
+      inert={!open && closing ? true : undefined}
+      onTransitionEnd={(event) => {
+        if (!open && closing && event.target === ref.current && event.propertyName === 'opacity') {
+          setLifecycle(current => (current.closing && !current.prevOpen ? { ...current, closing: false } : current))
+        }
+      }}
       onToggle={(event) => {
         const shown = event.newState === 'open'
         if (shown && !open) onOpen?.()
         else if (!shown && open) onClose()
       }}
       onKeyDown={NATIVE_POPOVER ? undefined : (event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
-      {open && children}
+      {mounted && <Fragment key={openSeq}>{children}</Fragment>}
     </div>
   )
 }
@@ -90,12 +249,15 @@ export function Switch({ checked, onChange, label, ariaLabel, disabled = false, 
   disabled?: boolean
   detail?: string
 }): React.ReactNode {
+  const bare = !label && !detail
   return (
-    <label className={`switch ${disabled ? 'is-disabled' : ''}`.trim()}>
-      <span className="switch-text">
-        {label}
-        {detail && <small>{detail}</small>}
-      </span>
+    <label className={`switch ${disabled ? 'is-disabled' : ''} ${bare ? 'is-bare' : ''}`.trim()}>
+      {!bare && (
+        <span className="switch-text">
+          {label}
+          {detail && <small>{detail}</small>}
+        </span>
+      )}
       <input type="checkbox" role="switch" aria-label={ariaLabel} checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
       <span className="switch-track" aria-hidden="true" />
     </label>
@@ -110,15 +272,43 @@ export function Segmented<T extends string | number>({ value, options, onChange,
   disabled?: boolean
 }): React.ReactNode {
   const name = useId()
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const optionsSignature = options.map(option => `${String(option.value)}:${option.label}`).join('|')
+  const { box, animate } = useSlidingIndicator(containerRef, String(value), [optionsSignature])
   return (
-    <div className="seg" role="radiogroup" aria-label={label}>
-      {options.map((option) => (
-        <label key={String(option.value)} className={option.value === value ? 'is-on' : undefined}>
-          <input type="radio" name={name} checked={option.value === value} disabled={disabled}
-            onChange={() => onChange(option.value)} />
-          {option.label}
-        </label>
-      ))}
+    <div
+      ref={containerRef}
+      className="seg"
+      role="radiogroup"
+      aria-label={label}
+      data-sliding={box ? 'true' : undefined}
+    >
+      {box && (
+        <span
+          className="seg-thumb"
+          aria-hidden="true"
+          data-animate={animate ? 'true' : undefined}
+          style={{
+            width: `${box.width}px`,
+            height: `${box.height}px`,
+            transform: `translate3d(${box.left}px, ${box.top}px, 0)`,
+          }}
+        />
+      )}
+      {options.map((option) => {
+        const active = option.value === value
+        return (
+          <label
+            key={String(option.value)}
+            className={active ? 'is-on' : undefined}
+            data-slide-active={active ? 'true' : undefined}
+          >
+            <input type="radio" name={name} checked={active} disabled={disabled}
+              onChange={() => onChange(option.value)} />
+            {option.label}
+          </label>
+        )
+      })}
     </div>
   )
 }
@@ -226,10 +416,36 @@ export function SideTabs<T extends string, P extends string = never>({ label, ta
   parentNavigation?: SideTabNavigation<P>
 }): React.ReactNode {
   const base = useId()
+  const panelRef = useRef<HTMLDivElement | null>(null)
+  const panelAnimRef = useRef<Animation | null>(null)
   const current = tabs.find((tab) => tab.id === value) ?? tabs[0]
   const selectedParent = parentNavigation?.tabs.find(tab => tab.id === parentNavigation.value) ?? parentNavigation?.tabs[0]
+  const panelKey = `${selectedParent?.id ?? ''}:${current?.id ?? ''}`
+  const prevPanelKeyRef = useRef(panelKey)
+
+  useLayoutEffect(() => {
+    if (prevPanelKeyRef.current === panelKey) return
+    prevPanelKeyRef.current = panelKey
+    const node = panelRef.current
+    if (!node || !canAnimateElement(node)) return
+    panelAnimRef.current?.cancel()
+    panelAnimRef.current = node.animate(
+      [
+        { opacity: 0.45, transform: 'translateY(4px)' },
+        { opacity: 1, transform: 'translateY(0)' },
+      ],
+      { duration: 150, easing: EASE_OUT },
+    )
+    const active = panelAnimRef.current
+    const clear = (): void => { if (panelAnimRef.current === active) panelAnimRef.current = null }
+    active.onfinish = clear
+    active.oncancel = clear
+  }, [panelKey])
+
+  useEffect(() => () => { panelAnimRef.current?.cancel() }, [])
+
   const navigation = <SideTabList id={base} label={label} tabs={tabs} value={value} onChange={onChange} panelId={`${base}-panel`} />
-  const panel = <div className={parentNavigation ? 'side-subpanel' : 'side-panel'} id={`${base}-panel`} role="tabpanel" aria-labelledby={current ? `${base}-${current.id}` : undefined}>
+  const panel = <div ref={panelRef} className={parentNavigation ? 'side-subpanel' : 'side-panel'} id={`${base}-panel`} role="tabpanel" aria-labelledby={current ? `${base}-${current.id}` : undefined}>
     {children}
   </div>
   return (
@@ -254,7 +470,10 @@ function SideTabList<T extends string>({ id, label, tabs, value, onChange, panel
   panelId: string
   children?: React.ReactNode
 }): React.ReactNode {
+  const listRef = useRef<HTMLDivElement | null>(null)
   const current = tabs.find(tab => tab.id === value) ?? tabs[0]
+  const tabsSignature = tabs.map(tab => tab.id).join('|')
+  const { box, animate } = useSlidingIndicator(listRef, current?.id ?? null, [tabsSignature, Boolean(children)], `sidetab:${label}`)
   const move = (event: React.KeyboardEvent<HTMLElement>): void => {
     if (!current || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
     event.preventDefault()
@@ -274,17 +493,36 @@ function SideTabList<T extends string>({ id, label, tabs, value, onChange, panel
     })
   }
   return (
-    <div role="tablist" aria-orientation="vertical" aria-label={label} onKeyDown={move}>
-      {tabs.map(tab => <div key={tab.id} role="presentation" className="side-tab-group">
-        <button id={`${id}-${tab.id}`} type="button" role="tab" aria-selected={tab.id === current?.id}
-          tabIndex={tab.id === current?.id ? 0 : -1} aria-controls={panelId}
-          className={tab.id === current?.id ? 'is-on' : undefined} onClick={() => onChange(tab.id)}>
-          {tab.icon}
-          <span className="side-tab-label">{tab.label}</span>
-          {tab.badge}
-        </button>
-        {tab.id === current?.id && children}
-      </div>)}
+    <div ref={listRef} role="tablist" aria-orientation="vertical" aria-label={label} data-sliding={box ? 'true' : undefined} onKeyDown={move}>
+      {box && (
+        <span
+          className="side-tab-indicator"
+          aria-hidden="true"
+          data-animate={animate ? 'true' : undefined}
+          style={{
+            width: `${box.width}px`,
+            height: `${box.height}px`,
+            transform: `translate3d(${box.left}px, ${box.top}px, 0)`,
+          }}
+        />
+      )}
+      {tabs.map(tab => {
+        const active = tab.id === current?.id
+        return (
+          <div key={tab.id} role="presentation" className="side-tab-group">
+            <button id={`${id}-${tab.id}`} type="button" role="tab" aria-selected={active}
+              tabIndex={active ? 0 : -1} aria-controls={panelId}
+              className={active ? 'is-on' : undefined}
+              data-slide-active={active ? 'true' : undefined}
+              onClick={() => onChange(tab.id)}>
+              {tab.icon}
+              <span className="side-tab-label">{tab.label}</span>
+              {tab.badge}
+            </button>
+            {active && children}
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -295,6 +533,34 @@ function SideTabList<T extends string>({ id, label, tabs, value, onChange, panel
  * A modal `<dialog>`: the browser traps focus inside it, makes the page behind inert, closes
  * it on Escape or a click on the backdrop, and puts focus back where it was when it closes.
  */
+function isOutsideElementBox(node: Element, clientX: number, clientY: number): boolean {
+  const rect = node.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return false
+  return clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom
+}
+
+/**
+ * Detects an open light-dismissable (`auto`/`hint`) popover while explicitly ignoring `manual`
+ * popovers (such as `NotificationCenter`) so active notifications never block Sheet backdrop clicks.
+ */
+function hasOpenLightDismissPopover(dialog: HTMLElement): boolean {
+  if (NATIVE_POPOVER) {
+    try {
+      return document.querySelector('[popover=""]:popover-open, [popover="auto" i]:popover-open, [popover="hint" i]:popover-open') !== null
+    } catch {
+      return false
+    }
+  }
+  return dialog.querySelector('[data-popover-open="true"]:not([popover="manual" i])') !== null
+}
+
+function isFocusableTrigger(el: HTMLElement | null): el is HTMLElement {
+  if (!el || !el.isConnected) return false
+  if (el.closest('[inert], [hidden]')) return false
+  if ('disabled' in el && (el as HTMLButtonElement).disabled) return false
+  return true
+}
+
 export function Sheet({ title, onClose, children, wide = false }: {
   title: string
   onClose: () => void
@@ -304,17 +570,129 @@ export function Sheet({ title, onClose, children, wide = false }: {
   const ref = useRef<HTMLDialogElement | null>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+  const wideRef = useRef(wide)
+  wideRef.current = wide
+  const lastRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+  const unmountingRef = useRef(false)
+  const ignoredNativeCloseCountRef = useRef(0)
+  const backdropGestureRef = useRef<{ pointerId: number; armed: boolean } | null>(null)
   // The content mounts once the dialog is open, so an autoFocus inside it lands.
   const [shown, setShown] = useState(false)
   useLayoutEffect(() => {
     const node = ref.current
     if (!node) return
+    unmountingRef.current = false
+    const activeAtOpen = document.activeElement
+    previousFocusRef.current = activeAtOpen instanceof HTMLElement && !node.contains(activeAtOpen)
+      ? activeAtOpen
+      : null
+    const studioHost = node.closest<HTMLElement>('.studio') ?? document.body
+    // Opening a new sheet (or StrictMode remount) synchronously cancels any exiting sheet ghost.
+    cancelSlotGhost(studioHost, 'sheet')
     if (typeof node.showModal === 'function') {
       if (!node.open) node.showModal()
       // Start on the sheet itself rather than on its close button.
       node.focus({ preventScroll: true })
     } else node.setAttribute('open', '')
+    const captureRect = (): void => {
+      const rect = node.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0) {
+        lastRectRef.current = { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+      }
+    }
+    captureRect()
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(captureRect)
+      observer.observe(node)
+    }
     setShown(true)
+    return () => {
+      unmountingRef.current = true
+      backdropGestureRef.current = null
+      observer?.disconnect()
+      const restoreFocus = (): void => {
+        const prev = previousFocusRef.current
+        const currentActive = document.activeElement
+        const needsRestore = !currentActive || currentActive === document.body || node.contains(currentActive)
+        if (needsRestore && isFocusableTrigger(prev)) {
+          try { prev.focus({ preventScroll: true }) } catch { /* Ignore unfocusable target. */ }
+        }
+      }
+      const closeModalWithoutCallback = (): void => {
+        if (node.open && typeof node.close === 'function') {
+          // Track programmatic cleanup closes so a queued native `close` event arriving after
+          // React 19 StrictMode synchronously reopens the same `<dialog>` never invokes `onClose`.
+          ignoredNativeCloseCountRef.current += 1
+          try { node.close() } catch { ignoredNativeCloseCountRef.current = Math.max(0, ignoredNativeCloseCountRef.current - 1) }
+        }
+        restoreFocus()
+      }
+      if (!canAnimateElement(node) || typeof node.showModal !== 'function' || !studioHost.isConnected) {
+        closeModalWithoutCallback()
+        return
+      }
+      // Capture live geometry, lockstep-paired DOM clone, and scroll offsets BEFORE closing `<dialog>`.
+      const liveRect = node.open ? node.getBoundingClientRect() : null
+      const rect = liveRect && liveRect.width > 0 && liveRect.height > 0 ? liveRect : lastRectRef.current
+      if (!rect || rect.width <= 0 || rect.height <= 0) {
+        closeModalWithoutCallback()
+        return
+      }
+      const cardClone = document.createElement('div')
+      cardClone.className = `sheet-exit-card${wideRef.current ? ' is-wide' : ''}`
+      cardClone.style.left = `${rect.left}px`
+      cardClone.style.top = `${rect.top}px`
+      cardClone.style.width = `${rect.width}px`
+      cardClone.style.height = `${rect.height}px`
+      const scrollPairs = cloneVisualChildrenInto(node, cardClone, {
+        // NotificationCenter portals into the top modal <dialog>; never clone live notices into a sheet ghost.
+        skipChild: (child) => child instanceof Element
+          && (child.hasAttribute('data-notice-center') || child.classList.contains('notice-sr-only')),
+      })
+      closeModalWithoutCallback()
+      scheduleSlotGhost(studioHost, 'sheet', () => {
+        // Never overlap a newly opened sheet or modal.
+        if (document.querySelector('dialog.sheet[open]')) return null
+        const layer = document.createElement('div')
+        layer.className = 'sheet-exit-ghost'
+        layer.setAttribute('aria-hidden', 'true')
+        layer.setAttribute('data-notice-center', 'ghost')
+        ;(layer as HTMLElement & { inert?: boolean }).inert = true
+        if (NATIVE_POPOVER) layer.setAttribute('popover', 'manual')
+        const backdrop = document.createElement('div')
+        backdrop.className = 'sheet-exit-backdrop'
+        layer.append(backdrop, cardClone)
+        studioHost.appendChild(layer)
+        if (NATIVE_POPOVER) {
+          try { layer.showPopover() } catch { /* Fall back to fixed stacking. */ }
+        }
+        // Restore exact scroll offsets after layout exists so scrolled sheets never snap back to top.
+        applyScrollOffsets(scrollPairs)
+        const backdropAnim = backdrop.animate(
+          [{ opacity: 1 }, { opacity: 0 }],
+          { duration: SHEET_EXIT_MS, easing: EASE_EXIT, fill: 'forwards' },
+        )
+        const cardAnim = cardClone.animate(
+          [
+            { opacity: 1, transform: 'translateY(0) scale(1)' },
+            { opacity: 0, transform: 'translateY(6px) scale(0.985)' },
+          ],
+          { duration: SHEET_EXIT_MS, easing: EASE_EXIT, fill: 'forwards' },
+        )
+        return {
+          root: layer,
+          animations: [backdropAnim, cardAnim],
+          timeoutMs: SHEET_EXIT_MS,
+          onCleanup: () => {
+            if (NATIVE_POPOVER) {
+              try { if (layer.matches(':popover-open')) layer.hidePopover() } catch { /* Ignore */ }
+            }
+          },
+        }
+      })
+    }
   }, [])
   return (
     <dialog
@@ -323,11 +701,69 @@ export function Sheet({ title, onClose, children, wide = false }: {
       className={`sheet ${wide ? 'is-wide' : ''}`.trim()}
       role="dialog"
       aria-label={title}
-      closedby="any"
+      closedby="closerequest"
+      onCancel={(event) => {
+        if (event.target !== event.currentTarget || event.defaultPrevented) return
+        // Keep `<dialog>` open during React's synchronous unmount so Escape plays the exact same
+        // zero-flash exit animation as clicking the close button.
+        event.preventDefault()
+        closeRef.current()
+      }}
+      onPointerDown={(event) => {
+        const node = ref.current
+        if (
+          event.button === 0
+          && node
+          && event.target === event.currentTarget
+          && isOutsideElementBox(node, event.clientX, event.clientY)
+          && !hasOpenLightDismissPopover(node)
+        ) {
+          backdropGestureRef.current = { pointerId: event.pointerId, armed: false }
+        } else {
+          backdropGestureRef.current = null
+        }
+      }}
+      onPointerUp={(event) => {
+        const node = ref.current
+        const gesture = backdropGestureRef.current
+        if (
+          gesture
+          && gesture.pointerId === event.pointerId
+          && node
+          && event.target === event.currentTarget
+          && isOutsideElementBox(node, event.clientX, event.clientY)
+        ) {
+          gesture.armed = true
+        } else {
+          backdropGestureRef.current = null
+        }
+      }}
+      onPointerCancel={() => {
+        backdropGestureRef.current = null
+      }}
+      onClick={(event) => {
+        const node = ref.current
+        const gesture = backdropGestureRef.current
+        backdropGestureRef.current = null
+        if (
+          gesture?.armed
+          && node
+          && event.target === event.currentTarget
+          && isOutsideElementBox(node, event.clientX, event.clientY)
+        ) {
+          closeRef.current()
+        }
+      }}
       onClose={(event) => {
         // React dispatches close through the component tree even for nested native dialogs.
         event.stopPropagation()
-        if (event.target === event.currentTarget) closeRef.current()
+        if (event.target !== event.currentTarget) return
+        if (ignoredNativeCloseCountRef.current > 0) {
+          ignoredNativeCloseCountRef.current -= 1
+          return
+        }
+        if (unmountingRef.current || ref.current?.open) return
+        closeRef.current()
       }}
       onKeyDown={(event) => {
         if (event.key !== 'Escape') return
@@ -355,6 +791,8 @@ const PATHS = {
   chat: <path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 19 17h-8.5L6 20.5V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5Z" />,
   more: <><circle cx="5.5" cy="12" r="1.6" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" /><circle cx="18.5" cy="12" r="1.6" fill="currentColor" stroke="none" /></>,
   close: <path d="m6.5 6.5 11 11m0-11-11 11" />,
+  collapseRight: <><path d="M5 12h10M11 7.5 15.5 12 11 16.5" /><path d="M19 5.5v13" /></>,
+  expandLeft: <><path d="M15.5 12h-10M9.5 7.5 5 12l4.5 4.5" /><path d="M19 5.5v13" /></>,
   tune: <path d="M4 7.5h9M17 7.5h3M4 16.5h3M11 16.5h9M15 5.5v4M9 14.5v4" />,
   swap: <path d="M7 8.5h11l-3-3M17 15.5H6l3 3" />,
   chevron: <path d="m7.5 10 4.5 4.5 4.5-4.5" />,

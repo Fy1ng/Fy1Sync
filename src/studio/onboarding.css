@@ -1,0 +1,253 @@
+/* Interactive spotlight onboarding tour, aligned with Studio smoked-glass tokens. */
+
+.studio .onboarding-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  pointer-events: none;
+  color: var(--chalk, #f3f0ea);
+  font-family: var(--cjk, 'Studio Sans', 'Microsoft YaHei UI', sans-serif);
+}
+
+.studio .onboarding-shade {
+  position: fixed;
+  background: rgb(6 6 9 / 66%);
+  backdrop-filter: blur(1.5px);
+  pointer-events: auto;
+  transition: top 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1)),
+    left 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1)),
+    width 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1)),
+    height 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+
+.studio .onboarding-shield {
+  position: fixed;
+  background: transparent;
+  pointer-events: auto;
+  cursor: default;
+}
+
+.studio .onboarding-ring {
+  position: fixed;
+  pointer-events: none;
+  border-radius: var(--r, 10px);
+  border: 1.5px solid rgb(111 211 168 / 86%);
+  box-shadow:
+    0 0 0 1px rgb(0 0 0 / 55%),
+    0 0 0 4px rgb(111 211 168 / 16%),
+    0 8px 28px rgb(0 0 0 / 45%);
+  transition: top 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1)),
+    left 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1)),
+    width 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1)),
+    height 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+
+.studio .onboarding-ring.is-interactive {
+  border-color: rgb(111 211 168 / 95%);
+  animation: onboarding-pulse 2.2s ease-in-out infinite;
+}
+
+@keyframes onboarding-pulse {
+  0%, 100% {
+    box-shadow:
+      0 0 0 1px rgb(0 0 0 / 55%),
+      0 0 0 3px rgb(111 211 168 / 20%),
+      0 8px 28px rgb(0 0 0 / 45%);
+  }
+  50% {
+    box-shadow:
+      0 0 0 1px rgb(0 0 0 / 55%),
+      0 0 0 6px rgb(111 211 168 / 30%),
+      0 8px 32px rgb(0 0 0 / 50%);
+  }
+}
+
+.studio .onboarding-card {
+  position: fixed;
+  z-index: 510;
+  width: min(372px, calc(100vw - 32px));
+  padding: 18px 20px 16px;
+  border-radius: 12px;
+  background: rgb(22 22 26 / 96%);
+  border: 1px solid rgb(255 255 255 / 12%);
+  box-shadow: 0 20px 52px rgb(0 0 0 / 64%), 0 0 0 1px rgb(0 0 0 / 50%);
+  backdrop-filter: blur(20px);
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  outline: none;
+  transition: top 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1)),
+    left 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1));
+}
+
+.studio .onboarding-card.is-centered {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.studio .onboarding-card.is-floating-corner {
+  right: 24px;
+  bottom: 24px;
+  width: min(380px, calc(100vw - 32px));
+}
+
+/* Avoid transform containing-block jump on fixed tour rings/cards portaled into a native dialog. */
+.studio .sheet:has(.onboarding-layer) {
+  animation: fade-in 160ms var(--ease);
+}
+
+.studio .sheet:has(.onboarding-layer.is-dialog-banner) .framing-stage {
+  max-height: 46vh;
+}
+
+.studio .onboarding-layer.is-dialog-banner {
+  position: static;
+  inset: auto;
+  order: -1;
+  flex-shrink: 0;
+  padding: 12px 16px 0;
+  pointer-events: auto;
+}
+
+.studio .onboarding-card.is-dialog-banner {
+  position: static;
+  width: 100%;
+  padding: 12px 16px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  background: rgb(26 28 32 / 94%);
+  border: 1px solid rgb(111 211 168 / 28%);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 32%);
+  backdrop-filter: none;
+}
+
+.studio .onboarding-card.is-dialog-banner .onboarding-banner-main {
+  flex: 1 1 360px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.studio .onboarding-card.is-dialog-banner .onboarding-head {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.studio .onboarding-card.is-dialog-banner .onboarding-title {
+  font-size: 14px;
+}
+
+.studio .onboarding-card.is-dialog-banner .onboarding-body {
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.studio .onboarding-card.is-dialog-banner .onboarding-foot {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+  flex-shrink: 0;
+  gap: 12px;
+}
+
+.studio .onboarding-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.studio .onboarding-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--ash, #9a9893);
+}
+
+.studio .onboarding-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--lock, #6fd3a8);
+  flex-shrink: 0;
+}
+
+.studio .onboarding-progress {
+  font-family: var(--mono, 'Studio Figures', Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+  color: var(--chalk, #f3f0ea);
+}
+
+.studio .onboarding-title {
+  margin: 0;
+  padding: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--chalk, #f3f0ea);
+}
+
+.studio .onboarding-body {
+  margin: 0;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: rgb(243 240 234 / 78%);
+}
+
+.studio .onboarding-action-hint {
+  margin: 2px 0 0;
+  padding: 8px 12px;
+  border-radius: 0 7px 7px 0;
+  background: rgb(255 255 255 / 4.5%);
+  border: 0;
+  border-left: 2px solid var(--lock, #6fd3a8);
+  font-size: 12px;
+  line-height: 1.5;
+  color: rgb(243 240 234 / 88%);
+}
+
+.studio .onboarding-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid rgb(255 255 255 / 7%);
+}
+
+.studio .onboarding-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.studio .onboarding-skip {
+  font-size: 12px;
+  color: rgb(243 240 234 / 78%);
+  padding: 4px 2px;
+  transition: color 140ms var(--ease);
+}
+
+.studio .onboarding-skip:hover {
+  color: var(--chalk, #f3f0ea);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studio .onboarding-shade,
+  .studio .onboarding-ring,
+  .studio .onboarding-card {
+    transition: none;
+    animation: none;
+  }
+}

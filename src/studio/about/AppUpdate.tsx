@@ -51,7 +51,7 @@ function hasActionableApplication(state: OnlineUpdateState): boolean {
   return state.application.version !== null && ['downloading', 'available', 'ready', 'error'].includes(state.application.phase)
 }
 
-export function AppUpdateSettings(): React.ReactNode {
+export function AppUpdateSettings({ onStartOnboarding }: { onStartOnboarding?: () => void } = {}): React.ReactNode {
   const [state, setState] = useState<OnlineUpdateState | null>(null)
   const [busy, setBusy] = useState<Operation | null>(null)
   const [cancelling, setCancelling] = useState(false)
@@ -235,6 +235,14 @@ export function AppUpdateSettings(): React.ReactNode {
         <button type="button" className="btn-quiet small" disabled={busy !== null || cancelling}
           onClick={() => void perform('read', () => apiClient.feature('getOnlineUpdateState', undefined))}>重新读取状态</button>
       </div>}
+      {onStartOnboarding && (
+        <div className="row-split">
+          <span className="muted">交互式功能教学</span>
+          <button type="button" className="btn-quiet small" onClick={onStartOnboarding}>
+            重新查看新手引导
+          </button>
+        </div>
+      )}
     </>
   )
 }

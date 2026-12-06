@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Sheet, Icon, Switch } from '../kit'
 import { useSession, useSessionSnapshot } from '../../app/SessionContext'
 import { EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft } from '../../core/directStream'
@@ -6,33 +6,82 @@ import { displayMediaInput } from '../../core/mediaInput'
 import { parseSourceInput } from '../../core/mediaSources'
 import { isRtmpScheme } from '../../core/rtmpUrl'
 import { PLATFORM_LABEL, ROLE_LABEL, useSourceLoader, type RoomPlatform } from '../sources'
-import { addSavedRoom, refreshSavedRooms, removeSavedRoom, reorderSavedRoomIds, reorderSavedRooms, setSavedRoomNotify, setSavedRoomsPanelOpen, useSavedRoomsState, type SavedRoom } from '../savedRooms'
+import {
+  addSavedRoom,
+  getSavedRoomsSnapshot,
+  refreshSavedRooms,
+  removeSavedRoom,
+  reorderSavedRoomIds,
+  reorderSavedRooms,
+  setSavedRoomNotify,
+  setSavedRoomsPanelOpen,
+  useSavedRoomsState,
+  type SavedRoom,
+} from '../savedRooms'
 import type { PlatformId, SourceRole } from '../../core/types'
 import { savedRoomTarget } from '../../core/savedRoomIdentity'
 import { DirectStreamFields } from '../DirectStreamFields'
 import { ReadError } from '../ReadError'
+import { canAnimateElement, EASE_EXIT, EASE_OUT, prefersReducedMotion, sanitizeExitGhostClone, supportsMotion } from '../motion'
 import './favorites.css'
 
 const PLATFORMS = ['douyu', 'bilibili', 'huya', 'douyin', 'twitch', 'youtube', 'direct'] as const
 type FavoritePlatform = typeof PLATFORMS[number]
-type DropPosition = 'before' | 'after'
 const STATUS = { live: '直播中', offline: '未开播', replay: '回放中', unknown: '状态未知' }
+const DRAG_ACTIVATION_PX = 6
+const AUTO_SCROLL_EDGE_PX = 48
+const AUTO_SCROLL_MAX_STEP_PX = 10
 const time = (value: number): string => new Date(value).toLocaleString('zh-CN', { hour12: false })
 
-function resolveDropPosition(
-  element: HTMLElement,
-  clientY: number,
-  rooms: readonly SavedRoom[],
-  sourceId: string,
-  targetId: string,
-  fallback?: DropPosition,
-): DropPosition {
-  const rect = element.getBoundingClientRect()
-  if (rect.height > 0 && Number.isFinite(clientY)) return clientY < rect.top + rect.height / 2 ? 'before' : 'after'
-  if (fallback) return fallback
-  const from = rooms.findIndex(room => room.id === sourceId)
-  const to = rooms.findIndex(room => room.id === targetId)
-  return from > to ? 'before' : 'after'
+interface ActiveDrag {
+  roomId: string
+  pointerId: number
+  pointerType: string
+  startX: number
+  startY: number
+  lastClientY: number
+  grabOffsetInCard: number
+  dragHeight: number
+  translateY: number
+  active: boolean
+  initialOrderIds: string[]
+  listEl: HTMLUListElement
+  bodyEl: HTMLDivElement | null
+  dialogEl: HTMLDialogElement | null
+}
+
+function sameIdOrder(list: readonly SavedRoom[] | null, ids: readonly string[]): boolean {
+  return list !== null && list.length === ids.length && list.every((item, index) => item.id === ids[index])
+}
+
+function cardElementById(listEl: HTMLUListElement | null, id: string): HTMLLIElement | null {
+  if (!listEl) return null
+  for (const child of listEl.children) {
+    if (child instanceof HTMLLIElement && child.dataset.roomId === id) return child
+  }
+  return null
+}
+
+/**
+ * Computes a card's un-transformed slot top/height in viewport coordinates.
+ * Prefers layout `offsetTop`/`offsetHeight` relative to the `position: relative` list (immune to CSS transforms/FLIP),
+ * falling back to `getBoundingClientRect()` when layout metrics are zero (e.g. jsdom tests).
+ */
+function readCardLayoutBox(
+  cardEl: HTMLLIElement,
+  listEl: HTMLUListElement,
+): { top: number; height: number } {
+  if (cardEl.offsetHeight > 0) {
+    return {
+      top: listEl.getBoundingClientRect().top + cardEl.offsetTop,
+      height: cardEl.offsetHeight,
+    }
+  }
+  const rect = cardEl.getBoundingClientRect()
+  return {
+    top: rect.top,
+    height: rect.height,
+  }
 }
 
 function RoomTimes({ room }: { room: SavedRoom }): React.ReactNode {
@@ -79,6 +128,7 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
     setSavedRoomsPanelOpen(true)
     return () => setSavedRoomsPanelOpen(false)
   }, [])
+
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [platform, setPlatform] = useState<FavoritePlatform>('douyu')
@@ -89,22 +139,35 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
   const [error, setError] = useState<string | null>(null)
   const [working, setWorking] = useState<Set<string>>(new Set())
   const [draggingId, setDraggingId] = useState<string | null>(null)
-  const [dropTarget, setDropTarget] = useState<{ id: string; position: DropPosition } | null>(null)
-  const draggingIdRef = useRef<string | null>(null)
-  const dragBlockedRef = useRef(false)
-  const clearDrag = (): void => {
-    draggingIdRef.current = null
-    dragBlockedRef.current = false
-    setDraggingId(null)
-    setDropTarget(null)
-  }
-  const run = async (key: string, operation: () => Promise<string | null>): Promise<void> => {
+  const [liveOrderIds, setLiveOrderIds] = useState<string[] | null>(null)
+
+  const bodyRef = useRef<HTMLDivElement | null>(null)
+  const listRef = useRef<HTMLUListElement | null>(null)
+  const dragRef = useRef<ActiveDrag | null>(null)
+  const liveOrderIdsRef = useRef<string[] | null>(null)
+  const flipPrevTopRef = useRef<Map<string, number>>(new Map())
+  const cardAnimationsRef = useRef<Map<string, Animation>>(new Map())
+  const ghostNodesRef = useRef<Set<HTMLElement>>(new Set())
+  const ghostAnimationsRef = useRef<Set<Animation>>(new Set())
+  const ghostTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
+  const knownAllRoomIdsRef = useRef<Set<string> | null>(null)
+  const wasDraggingRef = useRef(false)
+  const prevFilterKeyRef = useRef<string>('')
+  const prevVisibleBoxesRef = useRef<Map<string, { node: HTMLLIElement; viewportTop: number; bodyBox: { left: number; top: number; width: number; height: number } }>>(new Map())
+  const autoScrollRafRef = useRef<number | null>(null)
+  const resizeObserverRef = useRef<ResizeObserver | null>(null)
+  const cleanupListenersRef = useRef<(() => void) | null>(null)
+  const clickGuardCleanupRef = useRef<(() => void) | null>(null)
+  const escapeGuardCleanupRef = useRef<(() => void) | null>(null)
+
+  const run = useCallback(async (key: string, operation: () => Promise<string | null>): Promise<void> => {
     setWorking(previous => new Set(previous).add(key))
     setError(null)
     try { const problem = await operation(); if (problem) setError(problem) }
     catch { setError('操作失败，请稍后重试') }
     finally { setWorking(previous => { const next = new Set(previous); next.delete(key); return next }) }
-  }
+  }, [])
+
   const watch = async (room: SavedRoom, target: SourceRole): Promise<void> => {
     const source = savedRoomTarget(room)
     const directOptions = room.platform === 'direct'
@@ -123,22 +186,679 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
       session.notice('warn', message)
     }
   }
+
   const search = query.trim().toLocaleLowerCase()
   const isFiltered = filter !== 'all' || search.length > 0
-  const filtered = (rooms ?? []).filter(room => (filter === 'all' || room.platform === filter)
-    && [room.label, isRtmpScheme(room.input) ? displayMediaInput(room.input) : room.input, room.metadata?.nickname, room.metadata?.title, room.metadata?.roomId].some(value => value?.toLocaleLowerCase().includes(search)))
   const hasMultiple = (rooms?.length ?? 0) > 1
   const canReorder = hasMultiple && !isFiltered
   const reorderBusy = working.has('reorder') || working.has('add') || [...working].some(key => key.startsWith('remove:'))
   const reorderDisabled = !canReorder || reorderBusy
 
-  useEffect(() => {
-    if (!canReorder || (draggingIdRef.current && !rooms?.some(room => room.id === draggingIdRef.current))) {
-      clearDrag()
-    }
-  }, [canReorder, rooms])
+  const roomsRef = useRef(rooms)
+  roomsRef.current = rooms
+  const reorderDisabledRef = useRef(reorderDisabled)
+  reorderDisabledRef.current = reorderDisabled
 
-  const moveRoom = (id: string, delta: -1 | 1): void => {
+  const orderedRooms = useMemo(() => {
+    if (!rooms) return null
+    if (!liveOrderIds || isFiltered || !sameIdOrder(rooms, dragRef.current?.initialOrderIds ?? [])) {
+      return rooms
+    }
+    const byId = new Map(rooms.map(room => [room.id, room]))
+    const ordered: SavedRoom[] = []
+    for (const id of liveOrderIds) {
+      const room = byId.get(id)
+      if (!room) return rooms
+      ordered.push(room)
+    }
+    return ordered
+  }, [rooms, liveOrderIds, isFiltered])
+
+  const filtered = (orderedRooms ?? []).filter(room => (filter === 'all' || room.platform === filter)
+    && [room.label, isRtmpScheme(room.input) ? displayMediaInput(room.input) : room.input, room.metadata?.nickname, room.metadata?.title, room.metadata?.roomId].some(value => value?.toLocaleLowerCase().includes(search)))
+
+  const cancelCardAnimations = useCallback((): void => {
+    for (const animation of cardAnimationsRef.current.values()) {
+      try { animation.cancel() } catch { /* Ignore already finished animations. */ }
+    }
+    cardAnimationsRef.current.clear()
+  }, [])
+
+  const trackCardAnimation = useCallback((roomId: string, animation: Animation): void => {
+    const previous = cardAnimationsRef.current.get(roomId)
+    if (previous && previous !== animation) {
+      try { previous.cancel() } catch { /* Ignore */ }
+    }
+    cardAnimationsRef.current.set(roomId, animation)
+    const forget = (): void => {
+      if (cardAnimationsRef.current.get(roomId) === animation) cardAnimationsRef.current.delete(roomId)
+    }
+    animation.onfinish = forget
+    animation.oncancel = forget
+  }, [])
+
+  const cancelFavoriteGhosts = useCallback((): void => {
+    for (const timer of ghostTimersRef.current) clearTimeout(timer)
+    ghostTimersRef.current.clear()
+    for (const anim of ghostAnimationsRef.current) {
+      try { anim.cancel() } catch { /* Ignore */ }
+    }
+    ghostAnimationsRef.current.clear()
+    for (const ghost of ghostNodesRef.current) ghost.remove()
+    ghostNodesRef.current.clear()
+  }, [])
+
+  const readVisibleCardSnapshot = useCallback((
+    cardEl: HTMLLIElement,
+    listEl: HTMLUListElement,
+    bodyEl: HTMLDivElement,
+  ): { node: HTMLLIElement; viewportTop: number; bodyBox: { left: number; top: number; width: number; height: number } } | null => {
+    const bodyRect = bodyEl.getBoundingClientRect()
+    // Prefer un-transformed layout coordinates relative to `.favorites-list` so in-flight WAAPI transforms never poison snapshots.
+    if (cardEl.offsetHeight > 0 && cardEl.offsetWidth > 0 && cardEl.offsetParent === listEl) {
+      const listRect = listEl.getBoundingClientRect()
+      const viewportLeft = listRect.left + listEl.clientLeft + cardEl.offsetLeft
+      const viewportTop = listRect.top + listEl.clientTop + cardEl.offsetTop
+      return {
+        node: cardEl,
+        viewportTop,
+        bodyBox: {
+          left: viewportLeft - bodyRect.left + bodyEl.scrollLeft - bodyEl.clientLeft,
+          top: viewportTop - bodyRect.top + bodyEl.scrollTop - bodyEl.clientTop,
+          width: cardEl.offsetWidth,
+          height: cardEl.offsetHeight,
+        },
+      }
+    }
+    const rect = cardEl.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return null
+    return {
+      node: cardEl,
+      viewportTop: rect.top,
+      bodyBox: {
+        left: rect.left - bodyRect.left + bodyEl.scrollLeft - bodyEl.clientLeft,
+        top: rect.top - bodyRect.top + bodyEl.scrollTop - bodyEl.clientTop,
+        width: rect.width,
+        height: rect.height,
+      },
+    }
+  }, [])
+
+  const captureVisibleCardBoxes = useCallback((): void => {
+    const bodyEl = bodyRef.current
+    const listEl = listRef.current
+    if (!bodyEl || !listEl) {
+      prevVisibleBoxesRef.current.clear()
+      return
+    }
+    const next = new Map<string, { node: HTMLLIElement; viewportTop: number; bodyBox: { left: number; top: number; width: number; height: number } }>()
+    for (const child of listEl.children) {
+      if (!(child instanceof HTMLLIElement)) continue
+      const id = child.dataset.roomId
+      if (!id) continue
+      const snap = readVisibleCardSnapshot(child, listEl, bodyEl)
+      if (snap) next.set(id, snap)
+    }
+    prevVisibleBoxesRef.current = next
+  }, [readVisibleCardSnapshot])
+
+  const spawnFavoriteRemoveGhost = useCallback((
+    sourceNode: HTMLLIElement,
+    bodyBox: { left: number; top: number; width: number; height: number },
+  ): void => {
+    const bodyEl = bodyRef.current
+    if (!bodyEl || !bodyEl.isConnected || !supportsMotion() || bodyBox.width <= 0 || bodyBox.height <= 0) return
+    const ghost = document.createElement('div')
+    ghost.className = `${sourceNode.className} favorite-card-exit-ghost`
+    for (const child of sourceNode.childNodes) {
+      ghost.appendChild(child.cloneNode(true))
+    }
+    sanitizeExitGhostClone(ghost, sourceNode)
+    ghost.style.left = `${bodyBox.left}px`
+    ghost.style.top = `${bodyBox.top}px`
+    ghost.style.width = `${bodyBox.width}px`
+    ghost.style.height = `${bodyBox.height}px`
+    bodyEl.appendChild(ghost)
+    if (!canAnimateElement(ghost)) {
+      ghost.remove()
+      return
+    }
+    ghostNodesRef.current.add(ghost)
+    const anim = ghost.animate(
+      [
+        { opacity: 1, transform: 'scale(1) translateY(0)' },
+        { opacity: 0, transform: 'scale(0.95) translateY(-6px)' },
+      ],
+      { duration: 160, easing: EASE_EXIT, fill: 'forwards' },
+    )
+    ghostAnimationsRef.current.add(anim)
+    let cleaned = false
+    const finish = (): void => {
+      if (cleaned) return
+      cleaned = true
+      ghostAnimationsRef.current.delete(anim)
+      ghostNodesRef.current.delete(ghost)
+      ghostTimersRef.current.delete(timer)
+      clearTimeout(timer)
+      ghost.remove()
+    }
+    const timer = setTimeout(finish, 240)
+    ghostTimersRef.current.add(timer)
+    anim.onfinish = finish
+    anim.oncancel = finish
+  }, [])
+
+  const stopAutoScroll = useCallback((): void => {
+    if (autoScrollRafRef.current !== null) {
+      cancelAnimationFrame(autoScrollRafRef.current)
+      autoScrollRafRef.current = null
+    }
+  }, [])
+
+  const applyDraggedTransform = useCallback((drag: ActiveDrag): void => {
+    const dragEl = cardElementById(drag.listEl, drag.roomId)
+    if (!dragEl) return
+    const { top: slotTop, height } = readCardLayoutBox(dragEl, drag.listEl)
+    if (height > 0) drag.dragHeight = height
+    const desiredTop = drag.lastClientY - drag.grabOffsetInCard
+    drag.translateY = desiredTop - slotTop
+    dragEl.style.transform = `translateY(${drag.translateY}px)`
+  }, [])
+
+  const evaluateDragPosition = useCallback((clientY: number): string[] => {
+    const drag = dragRef.current
+    if (!drag || !drag.active) return liveOrderIdsRef.current ?? []
+    drag.lastClientY = clientY
+    const currentIds = liveOrderIdsRef.current ?? drag.initialOrderIds
+    const dragEl = cardElementById(drag.listEl, drag.roomId)
+    if (!dragEl) return currentIds
+
+    const { top: actualDomDragTop, height: measuredHeight } = readCardLayoutBox(dragEl, drag.listEl)
+    if (measuredHeight > 0) drag.dragHeight = measuredHeight
+
+    const dragTop = clientY - drag.grabOffsetInCard
+    const dragBottom = dragTop + drag.dragHeight
+    drag.translateY = dragTop - actualDomDragTop
+    dragEl.style.transform = `translateY(${drag.translateY}px)`
+
+    const fromIndex = currentIds.indexOf(drag.roomId)
+    if (fromIndex === -1) return currentIds
+
+    // Project slot boxes directly from `currentIds` + live card heights + DOM list origin/gap,
+    // so rapid moves or a same-frame pointerup before React commits DOM never mix new `currentIds`
+    // with pre-commit stale DOM tops.
+    const domCards: HTMLLIElement[] = []
+    for (const child of drag.listEl.children) {
+      if (child instanceof HTMLLIElement) domCards.push(child)
+    }
+    if (domCards.length === 0) return currentIds
+    const firstDomBox = readCardLayoutBox(domCards[0]!, drag.listEl)
+    const secondDomBox = domCards.length >= 2 ? readCardLayoutBox(domCards[1]!, drag.listEl) : null
+    const gap = secondDomBox && firstDomBox.height > 0
+      ? Math.max(0, secondDomBox.top - (firstDomBox.top + firstDomBox.height))
+      : 12
+
+    const projectedSlots = new Map<string, { top: number; height: number }>()
+    let cursorTop = firstDomBox.top
+    for (const id of currentIds) {
+      const el = cardElementById(drag.listEl, id)
+      const height = el ? readCardLayoutBox(el, drag.listEl).height : 0
+      projectedSlots.set(id, { top: cursorTop, height })
+      cursorTop += height + gap
+    }
+
+    // Symmetric leading-edge vs projected neighbor-slot midpoint rule:
+    // Moving down swaps `'after'` once dragged card's bottom passes neighbor's midpoint;
+    // moving up swaps `'before'` once dragged card's top passes neighbor's midpoint.
+    // Guaranteed oscillation-free AND reversible back to start for arbitrary unequal card heights.
+    let upTarget: string | null = null
+    let downTarget: string | null = null
+    for (let index = 0; index < currentIds.length; index += 1) {
+      if (index === fromIndex) continue
+      const candidateId = currentIds[index]!
+      const slot = projectedSlots.get(candidateId)
+      if (!slot) continue
+      const slotMid = slot.top + slot.height / 2
+      if (index < fromIndex) {
+        if (upTarget === null && (slot.height > 0 ? dragTop < slotMid : clientY < slot.top)) {
+          upTarget = candidateId
+        }
+      } else if (slot.height > 0 ? dragBottom > slotMid : clientY > slot.top) {
+        downTarget = candidateId
+      }
+    }
+
+    const target = upTarget
+      ? { id: upTarget, position: 'before' as const }
+      : downTarget
+        ? { id: downTarget, position: 'after' as const }
+        : null
+    if (!target) return currentIds
+
+    const nextIds = reorderSavedRoomIds(currentIds, drag.roomId, target.id, target.position)
+    if (!nextIds) return currentIds
+
+    // Capture current visual positions BEFORE cancelling in-flight FLIP animations so rapid swaps glide smoothly.
+    const prevTops = new Map<string, number>()
+    for (const id of currentIds) {
+      if (id === drag.roomId) continue
+      const el = cardElementById(drag.listEl, id)
+      if (el) prevTops.set(id, el.getBoundingClientRect().top)
+    }
+    flipPrevTopRef.current = prevTops
+    liveOrderIdsRef.current = nextIds
+    setLiveOrderIds(nextIds)
+    return nextIds
+  }, [])
+
+  const teardownDrag = useCallback((): void => {
+    const drag = dragRef.current
+    if (drag) {
+      const dragEl = cardElementById(drag.listEl, drag.roomId)
+      if (dragEl) dragEl.style.transform = ''
+    }
+    dragRef.current = null
+    liveOrderIdsRef.current = null
+    flipPrevTopRef.current.clear()
+    stopAutoScroll()
+    cancelCardAnimations()
+    resizeObserverRef.current?.disconnect()
+    resizeObserverRef.current = null
+    cleanupListenersRef.current?.()
+    cleanupListenersRef.current = null
+    setDraggingId(null)
+    setLiveOrderIds(null)
+  }, [cancelCardAnimations, stopAutoScroll])
+
+  const armEscapeRepeatGuard = useCallback((dialogEl: HTMLDialogElement | null): void => {
+    escapeGuardCleanupRef.current?.()
+    const release = (): void => {
+      window.removeEventListener('keydown', swallowRepeat, true)
+      window.removeEventListener('keyup', onKeyUp, true)
+      window.removeEventListener('blur', release)
+      dialogEl?.removeEventListener('cancel', swallowDialogCancel)
+      if (escapeGuardCleanupRef.current === release) escapeGuardCleanupRef.current = null
+    }
+    const swallowRepeat = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      if (!event.repeat) {
+        release()
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    const swallowDialogCancel = (event: Event): void => {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    const onKeyUp = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') release()
+    }
+    window.addEventListener('keydown', swallowRepeat, true)
+    window.addEventListener('keyup', onKeyUp, true)
+    window.addEventListener('blur', release)
+    dialogEl?.addEventListener('cancel', swallowDialogCancel)
+    escapeGuardCleanupRef.current = release
+  }, [])
+
+  const armTrailingClickGuard = useCallback((listEl: HTMLUListElement, clientX: number, clientY: number): void => {
+    clickGuardCleanupRef.current?.()
+    const armedAt = Date.now()
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const cleanup = (): void => {
+      window.removeEventListener('click', blockClick, true)
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      if (clickGuardCleanupRef.current === cleanup) clickGuardCleanupRef.current = null
+    }
+    const blockClick = (event: MouseEvent): void => {
+      const target = event.target
+      const nearRelease = Math.hypot(event.clientX - clientX, event.clientY - clientY) <= 12
+      if (Date.now() - armedAt <= 80 && nearRelease && target instanceof Node && (target === listEl || listEl.contains(target))) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+      cleanup()
+    }
+    window.addEventListener('click', blockClick, true)
+    timer = setTimeout(cleanup, 0)
+    clickGuardCleanupRef.current = cleanup
+  }, [])
+
+  const startAutoScrollIfNeeded = useCallback((): void => {
+    if (autoScrollRafRef.current !== null) return
+    const tick = (): void => {
+      autoScrollRafRef.current = null
+      const drag = dragRef.current
+      if (!drag || !drag.active || !drag.bodyEl) return
+      const body = drag.bodyEl
+      const rect = body.getBoundingClientRect()
+      if (rect.height <= 0) return
+      let delta = 0
+      if (drag.lastClientY < rect.top + AUTO_SCROLL_EDGE_PX && body.scrollTop > 0) {
+        const ratio = Math.min(1, (rect.top + AUTO_SCROLL_EDGE_PX - drag.lastClientY) / AUTO_SCROLL_EDGE_PX)
+        delta = -Math.ceil(ratio * AUTO_SCROLL_MAX_STEP_PX)
+      } else if (drag.lastClientY > rect.bottom - AUTO_SCROLL_EDGE_PX && body.scrollTop + body.clientHeight < body.scrollHeight) {
+        const ratio = Math.min(1, (drag.lastClientY - (rect.bottom - AUTO_SCROLL_EDGE_PX)) / AUTO_SCROLL_EDGE_PX)
+        delta = Math.ceil(ratio * AUTO_SCROLL_MAX_STEP_PX)
+      }
+      if (delta === 0) return
+      const before = body.scrollTop
+      body.scrollTop += delta
+      if (body.scrollTop !== before) {
+        evaluateDragPosition(drag.lastClientY)
+        autoScrollRafRef.current = requestAnimationFrame(tick)
+      }
+    }
+    autoScrollRafRef.current = requestAnimationFrame(tick)
+  }, [evaluateDragPosition])
+
+  const attachCardResizeObserver = useCallback((drag: ActiveDrag): void => {
+    resizeObserverRef.current?.disconnect()
+    resizeObserverRef.current = null
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      const active = dragRef.current
+      if (!active || !active.active) return
+      evaluateDragPosition(active.lastClientY)
+    })
+    for (const child of drag.listEl.children) {
+      if (child instanceof HTMLLIElement) observer.observe(child)
+    }
+    resizeObserverRef.current = observer
+  }, [evaluateDragPosition])
+
+  // Cancel an active drag if reordering becomes locked or the authoritative list changes externally.
+  useEffect(() => {
+    const drag = dragRef.current
+    if (!drag) return
+    if (reorderDisabled || !sameIdOrder(rooms, drag.initialOrderIds)) {
+      teardownDrag()
+    }
+  }, [rooms, reorderDisabled, teardownDrag])
+
+  const filterKey = `${filter}\0${search}`
+  const filteredSignature = filtered.map(room => room.id).join('\0')
+  const allRoomsSignature = rooms ? rooms.map(room => room.id).join('\0') : null
+
+  // Single unified layout effect for BOTH active pointer-drag FLIP AND non-drag add/remove/keyboard-reorder
+  // animations, so two effects never double-animate the same card.
+  useLayoutEffect(() => {
+    const drag = dragRef.current
+    if (drag?.active) {
+      wasDraggingRef.current = true
+      applyDraggedTransform(drag)
+      attachCardResizeObserver(drag)
+      if (flipPrevTopRef.current.size > 0 && listRef.current) {
+        const prevTops = new Map(flipPrevTopRef.current)
+        flipPrevTopRef.current.clear()
+        cancelCardAnimations()
+        if (!prefersReducedMotion()) {
+          for (const [id, prevTop] of prevTops) {
+            if (id === drag.roomId) continue
+            const el = cardElementById(listRef.current, id)
+            if (!el || typeof el.animate !== 'function') continue
+            const nextTop = el.getBoundingClientRect().top
+            const deltaY = prevTop - nextTop
+            if (Math.abs(deltaY) <= 0.5) continue
+            trackCardAnimation(id, el.animate(
+              [{ transform: `translateY(${deltaY}px)` }, { transform: 'translateY(0)' }],
+              { duration: 180, easing: EASE_OUT },
+            ))
+          }
+        }
+      }
+      if (allRoomsSignature !== null) {
+        knownAllRoomIdsRef.current = new Set(allRoomsSignature ? allRoomsSignature.split('\0') : [])
+      }
+      prevFilterKeyRef.current = filterKey
+      captureVisibleCardBoxes()
+      return
+    }
+
+    if (allRoomsSignature === null) return
+    const nextAllIds = new Set(allRoomsSignature ? allRoomsSignature.split('\0') : [])
+    const prevAllIds = knownAllRoomIdsRef.current
+    const filterChanged = prevFilterKeyRef.current !== filterKey
+    const justEndedDrag = wasDraggingRef.current
+    wasDraggingRef.current = false
+
+    if (filterChanged || justEndedDrag) {
+      cancelCardAnimations()
+      cancelFavoriteGhosts()
+      captureVisibleCardBoxes()
+    } else if (prevAllIds !== null && supportsMotion()) {
+      const visibleIds = new Set(filteredSignature ? filteredSignature.split('\0') : [])
+      const addedIds = new Set<string>()
+      const removedIds = new Set<string>()
+      for (const id of nextAllIds) {
+        if (!prevAllIds.has(id)) addedIds.add(id)
+      }
+      for (const id of prevAllIds) {
+        if (!nextAllIds.has(id)) removedIds.add(id)
+      }
+
+      // Spawn exit ghosts ONLY for rooms genuinely removed from the full saved-rooms collection.
+      for (const removedId of removedIds) {
+        const snap = prevVisibleBoxesRef.current.get(removedId)
+        if (snap) spawnFavoriteRemoveGhost(snap.node, snap.bodyBox)
+      }
+
+      const listEl = listRef.current
+      const bodyEl = bodyRef.current
+      if (listEl && bodyEl) {
+        const nextSnapshots = new Map<string, { node: HTMLLIElement; viewportTop: number; bodyBox: { left: number; top: number; width: number; height: number } }>()
+        const pendingEnters: Array<{ id: string; el: HTMLLIElement }> = []
+        const pendingFlips: Array<{ id: string; el: HTMLLIElement; deltaY: number }> = []
+
+        // First read in-flight offsets, cancel old animations, and capture resting un-transformed boxes BEFORE starting new WAAPI animations.
+        for (const id of visibleIds) {
+          const el = cardElementById(listEl, id)
+          if (!el) continue
+          const existingAnim = cardAnimationsRef.current.get(id)
+          const beforeCancelTop = existingAnim ? el.getBoundingClientRect().top : null
+          if (existingAnim) {
+            try { existingAnim.cancel() } catch { /* Ignore */ }
+            cardAnimationsRef.current.delete(id)
+          }
+          const restingSnap = readVisibleCardSnapshot(el, listEl, bodyEl)
+          if (restingSnap) nextSnapshots.set(id, restingSnap)
+          if (!canAnimateElement(el)) continue
+          if (addedIds.has(id)) {
+            pendingEnters.push({ id, el })
+            continue
+          }
+          const prev = prevVisibleBoxesRef.current.get(id)
+          if (!prev || !restingSnap) continue
+          const inFlightOffset = beforeCancelTop !== null ? (beforeCancelTop - restingSnap.viewportTop) : 0
+          const deltaY = (prev.viewportTop - restingSnap.viewportTop) + inFlightOffset
+          if (Math.abs(deltaY) > 0.5) {
+            pendingFlips.push({ id, el, deltaY })
+          }
+        }
+        cancelCardAnimations()
+        prevVisibleBoxesRef.current = nextSnapshots
+
+        for (const { id, el } of pendingEnters) {
+          trackCardAnimation(id, el.animate(
+            [
+              { opacity: 0, transform: 'translateY(-10px) scale(0.98)' },
+              { opacity: 1, transform: 'translateY(0) scale(1)' },
+            ],
+            { duration: 220, easing: EASE_OUT },
+          ))
+        }
+        for (const { id, el, deltaY } of pendingFlips) {
+          trackCardAnimation(id, el.animate(
+            [{ transform: `translateY(${deltaY}px)` }, { transform: 'translateY(0)' }],
+            { duration: 200, easing: EASE_OUT },
+          ))
+        }
+      } else {
+        cancelCardAnimations()
+        prevVisibleBoxesRef.current.clear()
+      }
+    } else {
+      captureVisibleCardBoxes()
+    }
+
+    knownAllRoomIdsRef.current = nextAllIds
+    prevFilterKeyRef.current = filterKey
+  }, [
+    liveOrderIds,
+    allRoomsSignature,
+    filteredSignature,
+    filterKey,
+    applyDraggedTransform,
+    attachCardResizeObserver,
+    cancelCardAnimations,
+    cancelFavoriteGhosts,
+    captureVisibleCardBoxes,
+    readVisibleCardSnapshot,
+    spawnFavoriteRemoveGhost,
+    trackCardAnimation,
+  ])
+
+  useEffect(() => () => {
+    teardownDrag()
+    cancelFavoriteGhosts()
+    clickGuardCleanupRef.current?.()
+    escapeGuardCleanupRef.current?.()
+  }, [teardownDrag, cancelFavoriteGhosts])
+
+  const beginPointerDrag = (event: React.PointerEvent<HTMLLIElement>, roomId: string): void => {
+    if (reorderDisabled || !rooms || dragRef.current) return
+    if (event.pointerType === 'mouse' && event.button !== 0) return
+    const target = event.target as HTMLElement | null
+    const fromHandle = target?.closest('[data-drag-handle="true"]') !== null
+    if (event.pointerType !== 'mouse' && !fromHandle) return
+    if (!fromHandle && target?.closest('button, input, select, textarea, a, label.switch') !== null) return
+
+    const listEl = listRef.current
+    const cardEl = event.currentTarget
+    if (!listEl) return
+    // Synchronously cancel any in-flight add/FLIP card animations and remove ghosts BEFORE measuring start geometry.
+    cancelCardAnimations()
+    cancelFavoriteGhosts()
+    const initialBox = readCardLayoutBox(cardEl, listEl)
+    const dialogEl = listEl.closest('dialog')
+
+    const drag: ActiveDrag = {
+      roomId,
+      pointerId: event.pointerId,
+      pointerType: event.pointerType,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastClientY: event.clientY,
+      grabOffsetInCard: event.clientY - initialBox.top,
+      dragHeight: initialBox.height,
+      translateY: 0,
+      active: false,
+      initialOrderIds: rooms.map(item => item.id),
+      listEl,
+      bodyEl: bodyRef.current,
+      dialogEl,
+    }
+    dragRef.current = drag
+
+    const onPointerMove = (moveEvent: PointerEvent): void => {
+      const current = dragRef.current
+      if (!current || moveEvent.pointerId !== current.pointerId) return
+      if (!current.active) {
+        if (Math.hypot(moveEvent.clientX - current.startX, moveEvent.clientY - current.startY) < DRAG_ACTIVATION_PX) {
+          return
+        }
+        current.active = true
+        liveOrderIdsRef.current = [...current.initialOrderIds]
+        setDraggingId(current.roomId)
+        setLiveOrderIds(liveOrderIdsRef.current)
+        attachCardResizeObserver(current)
+      }
+      moveEvent.preventDefault()
+      evaluateDragPosition(moveEvent.clientY)
+      startAutoScrollIfNeeded()
+    }
+
+    const onPointerUp = (upEvent: PointerEvent): void => {
+      const current = dragRef.current
+      if (!current || upEvent.pointerId !== current.pointerId) return
+      if (!current.active) {
+        teardownDrag()
+        return
+      }
+      const finalIds = evaluateDragPosition(upEvent.clientY)
+      const latestRooms = getSavedRoomsSnapshot() ?? roomsRef.current
+      const changed = !finalIds.every((id, index) => id === current.initialOrderIds[index])
+      const canCommit = !reorderDisabledRef.current && sameIdOrder(latestRooms, current.initialOrderIds) && changed
+      const releaseTarget = upEvent.target
+      if (releaseTarget instanceof Node && (releaseTarget === current.listEl || current.listEl.contains(releaseTarget))) {
+        armTrailingClickGuard(current.listEl, upEvent.clientX, upEvent.clientY)
+      }
+      teardownDrag()
+      if (canCommit) {
+        void run('reorder', () => reorderSavedRooms(finalIds))
+      }
+    }
+
+    const onPointerCancel = (cancelEvent: PointerEvent): void => {
+      const current = dragRef.current
+      if (!current || cancelEvent.pointerId !== current.pointerId) return
+      teardownDrag()
+    }
+
+    const onKeyDown = (keyEvent: KeyboardEvent): void => {
+      if (keyEvent.key !== 'Escape') return
+      const current = dragRef.current
+      if (!current?.active) return
+      keyEvent.preventDefault()
+      keyEvent.stopPropagation()
+      const enclosingDialog = current.dialogEl
+      teardownDrag()
+      armEscapeRepeatGuard(enclosingDialog)
+    }
+
+    const onDialogCancel = (cancelEvent: Event): void => {
+      const current = dragRef.current
+      if (!current?.active) return
+      cancelEvent.preventDefault()
+      cancelEvent.stopPropagation()
+      // Only keyboard Escape arms the key-repeat guard; non-keyboard cancel (e.g. backdrop) just cancels the drag.
+      teardownDrag()
+    }
+
+    const onBodyScroll = (): void => {
+      const current = dragRef.current
+      if (!current?.active) return
+      evaluateDragPosition(current.lastClientY)
+    }
+
+    const onWindowBlur = (): void => {
+      if (dragRef.current) teardownDrag()
+    }
+
+    window.addEventListener('pointermove', onPointerMove, { passive: false })
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('blur', onWindowBlur)
+    dialogEl?.addEventListener('cancel', onDialogCancel)
+    drag.bodyEl?.addEventListener('scroll', onBodyScroll, { passive: true })
+
+    cleanupListenersRef.current = () => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('blur', onWindowBlur)
+      dialogEl?.removeEventListener('cancel', onDialogCancel)
+      drag.bodyEl?.removeEventListener('scroll', onBodyScroll)
+    }
+  }
+
+  const moveRoomByKey = (id: string, delta: -1 | 1): void => {
     if (reorderDisabled || !rooms) return
     const index = rooms.findIndex(item => item.id === id)
     const targetIndex = index + delta
@@ -146,11 +866,26 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
     const nextIds = rooms.map(item => item.id)
     const [moved] = nextIds.splice(index, 1)
     nextIds.splice(targetIndex, 0, moved!)
+    const handleBefore = cardElementById(listRef.current, id)?.querySelector<HTMLElement>('.favorite-handle') ?? null
+    const dialogEl = listRef.current?.closest('dialog') ?? null
     void run('reorder', () => reorderSavedRooms(nextIds))
+    requestAnimationFrame(() => {
+      const active = document.activeElement
+      // Restore focus only if DOM reordering dropped focus (body/null/dialog) or kept it on the handle; never steal moved focus.
+      if (active !== null && active !== document.body && active !== dialogEl && active !== handleBefore) return
+      const card = cardElementById(listRef.current, id)
+      card?.querySelector<HTMLElement>('.favorite-handle')?.focus({ preventScroll: true })
+    })
   }
 
   return <Sheet title="收藏直播间" onClose={onClose} wide>
-    <div className="favorites-body">
+    <div
+      className="favorites-body"
+      ref={bodyRef}
+      onScroll={() => {
+        if (!dragRef.current?.active) captureVisibleCardBoxes()
+      }}
+    >
       <form className="favorites-add" aria-label="收藏新直播间" onSubmit={event => {
         event.preventDefault()
         void run('add', async () => {
@@ -221,103 +956,49 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
       {hasMultiple && (
         <p className={`favorites-sort-hint ${isFiltered ? 'is-locked' : ''}`.trim()} role={isFiltered ? 'status' : undefined}>
           {isFiltered
-            ? '当前处于筛选或搜索状态，清空后可拖动或上下移动调整收藏顺序'
-            : '拖动直播间卡片或使用上移、下移按钮调整顺序，自动同步到快捷收藏列表'}
+            ? '当前处于筛选或搜索状态，清空后可拖动卡片实时调整收藏顺序'
+            : '按住卡片上下拖动即可实时调整收藏顺序'}
         </p>
       )}
       {error && <p className="form-error" role="alert">{error}</p>}
       {loadError && <ReadError error={loadError} onRetry={retry} />}
       {rooms === null ? (loading && <p role="status">正在读取收藏</p>) : !filtered.length ? (!loadError && !loading && <p className="favorites-empty">{rooms.length ? '没有匹配的收藏直播间' : '还没有收藏，未开播的房间也能添加'}</p>) :
-        <ul className="favorites-list" aria-label="收藏直播间列表">{filtered.map((room, index) => {
+        <ul className={`favorites-list${draggingId ? ' is-sorting' : ''}`} ref={listRef} aria-label="收藏直播间列表">{filtered.map(room => {
           const roomName = room.metadata?.nickname || room.label
           const isDragging = draggingId === room.id
-          const isDropBefore = dropTarget?.id === room.id && dropTarget.position === 'before'
-          const isDropAfter = dropTarget?.id === room.id && dropTarget.position === 'after'
           const itemBusy = working.has(room.id) || working.has(`remove:${room.id}`) || working.has('all') || working.has('reorder')
           const cardClass = [
             'favorite-card',
-            !reorderDisabled ? 'is-draggable' : '',
+            canReorder && !reorderBusy ? 'is-draggable' : '',
             isDragging ? 'is-dragging' : '',
-            isDropBefore ? 'is-drop-before' : '',
-            isDropAfter ? 'is-drop-after' : '',
           ].filter(Boolean).join(' ')
           return <li
             key={room.id}
             className={cardClass}
-            draggable={!reorderDisabled}
             data-room-id={room.id}
-            onPointerDown={event => {
-              dragBlockedRef.current = (event.target as HTMLElement | null)?.closest('button, input, select, textarea, a') !== null
-            }}
-            onPointerUp={() => { dragBlockedRef.current = false }}
-            onPointerCancel={() => { dragBlockedRef.current = false }}
-            onDragStart={event => {
-              if (reorderDisabled || dragBlockedRef.current) {
-                event.preventDefault()
-                return
-              }
-              draggingIdRef.current = room.id
-              setDraggingId(room.id)
-              setDropTarget(null)
-              if (event.dataTransfer) {
-                event.dataTransfer.effectAllowed = 'move'
-                event.dataTransfer.setData('text/plain', room.id)
-              }
-            }}
-            onDragOver={event => {
-              const sourceId = draggingIdRef.current
-              if (reorderDisabled || !sourceId || !rooms) return
-              if (!rooms.some(item => item.id === sourceId)) {
-                clearDrag()
-                return
-              }
-              event.preventDefault()
-              if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
-              if (sourceId === room.id) {
-                setDropTarget(previous => previous ? null : previous)
-                return
-              }
-              const position = resolveDropPosition(event.currentTarget, event.clientY, rooms, sourceId, room.id)
-              const nextIds = reorderSavedRoomIds(rooms.map(item => item.id), sourceId, room.id, position)
-              if (!nextIds) {
-                setDropTarget(previous => previous ? null : previous)
-                return
-              }
-              setDropTarget(previous => previous?.id === room.id && previous.position === position ? previous : { id: room.id, position })
-            }}
-            onDragLeave={event => {
-              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                setDropTarget(previous => previous?.id === room.id ? null : previous)
-              }
-            }}
-            onDrop={event => {
-              const sourceId = draggingIdRef.current
-              const activeDrop = dropTarget
-              clearDrag()
-              if (reorderDisabled || !sourceId || !rooms || !rooms.some(item => item.id === sourceId)) return
-              event.preventDefault()
-              const position = resolveDropPosition(
-                event.currentTarget,
-                event.clientY,
-                rooms,
-                sourceId,
-                room.id,
-                activeDrop?.id === room.id ? activeDrop.position : undefined,
-              )
-              const nextIds = reorderSavedRoomIds(rooms.map(item => item.id), sourceId, room.id, position)
-              if (nextIds) void run('reorder', () => reorderSavedRooms(nextIds))
-            }}
-            onDragEnd={clearDrag}
+            onPointerDown={event => beginPointerDrag(event, room.id)}
           >
             <div className="favorite-lead">
               {hasMultiple && (
-                <span
-                  className={`favorite-handle${reorderDisabled ? ' is-disabled' : ''}`}
-                  aria-hidden="true"
-                  title={isFiltered ? '清空筛选和搜索后可拖动排序' : '拖动调整顺序'}
+                <button
+                  type="button"
+                  className={`favorite-handle${!canReorder ? ' is-disabled' : ''}`}
+                  data-drag-handle="true"
+                  aria-label={`调整 ${roomName} 顺序，按上下方向键移动`}
+                  aria-disabled={reorderDisabled || undefined}
+                  title={isFiltered ? '清空筛选和搜索后可拖动排序' : '按住拖动或按上下方向键调整顺序'}
+                  onKeyDown={event => {
+                    if (event.key === 'ArrowUp') {
+                      event.preventDefault()
+                      moveRoomByKey(room.id, -1)
+                    } else if (event.key === 'ArrowDown') {
+                      event.preventDefault()
+                      moveRoomByKey(room.id, 1)
+                    }
+                  }}
                 >
                   <Icon name="grip" />
-                </span>
+                </button>
               )}
               <RoomSummary room={room} showTimes={false} />
             </div>
@@ -327,30 +1008,6 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
               {room.platform !== 'direct' && <Switch label="开播提醒" ariaLabel={`开播提醒 ${roomName}`} checked={room.notify === true}
                 disabled={itemBusy} onChange={notify => void run(room.id, () => setSavedRoomNotify(room.id, notify))} />}
               <div className="favorite-buttons">
-                {hasMultiple && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn-quiet small favorite-move"
-                      aria-label={`上移 ${roomName}`}
-                      title={isFiltered ? '清空筛选和搜索后可调整顺序' : '上移'}
-                      disabled={reorderDisabled || index === 0}
-                      onClick={() => moveRoom(room.id, -1)}
-                    >
-                      <Icon name="arrowUp" />上移
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-quiet small favorite-move"
-                      aria-label={`下移 ${roomName}`}
-                      title={isFiltered ? '清空筛选和搜索后可调整顺序' : '下移'}
-                      disabled={reorderDisabled || index === filtered.length - 1}
-                      onClick={() => moveRoom(room.id, 1)}
-                    >
-                      <Icon name="arrowDown" />下移
-                    </button>
-                  </>
-                )}
                 {room.platform !== 'direct' && (
                   <button type="button" className="btn-quiet small" disabled={itemBusy} onClick={() => void run(room.id, () => refreshSavedRooms(room.id))}>{working.has(room.id) ? '处理中' : '刷新'}</button>
                 )}

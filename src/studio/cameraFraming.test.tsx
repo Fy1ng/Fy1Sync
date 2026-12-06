@@ -44,6 +44,39 @@ describe('摄像头小窗', () => {
     expect(drawn).toHaveBeenCalled()
   })
 
+  it('paints consecutive 60fps frames without dropping them to a 60ms throttle', async () => {
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    const video = session.engine.element('commentary')
+    let rvfc: VideoFrameRequestCallback | undefined
+    Object.defineProperties(video, {
+      videoWidth: { configurable: true, value: 1280 },
+      videoHeight: { configurable: true, value: 720 },
+      requestVideoFrameCallback: {
+        configurable: true,
+        value: vi.fn((next: VideoFrameRequestCallback) => { rvfc = next; return 1 }),
+      },
+      cancelVideoFrameCallback: { configurable: true, value: vi.fn() },
+    })
+    primeMediaElement(video, { duration: 60, currentTime: 3 })
+    const drawn = vi.fn()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: drawn } as unknown as CanvasRenderingContext2D)
+
+    render(<SessionProvider session={session}>
+      <CameraFraming initial={null} onSave={() => {}} onRemove={null} onClose={() => {}} />
+    </SessionProvider>)
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存' })).toBeEnabled())
+    drawn.mockClear()
+
+    act(() => {
+      rvfc?.(100, { mediaTime: 3.016 } as VideoFrameCallbackMetadata)
+      rvfc?.(116, { mediaTime: 3.033 } as VideoFrameCallbackMetadata)
+      rvfc?.(133, { mediaTime: 3.05 } as VideoFrameCallbackMetadata)
+    })
+    expect(drawn).toHaveBeenCalledTimes(3)
+  })
+
   const rough = { x: 0.1, y: 0.2, w: 0.4, h: 0.4 }
   const fitted = { x: 0.12, y: 0.22, w: 0.35, h: 0.35 }
   async function open(onRemove: (() => boolean) | null = null, initial = rough) {

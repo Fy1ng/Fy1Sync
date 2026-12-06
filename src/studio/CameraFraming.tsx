@@ -42,23 +42,20 @@ export function CameraFraming({ initial, onSave, onRemove, onClose }: {
     const video = session.engine.element('commentary')
     const canvas = still
     if (!video || !canvas) return
-    let lastPaint = Number.NEGATIVE_INFINITY
+    const context = canvas.getContext('2d', { alpha: false }) ?? canvas.getContext('2d')
     let lastWidth = 0
     let lastHeight = 0
     setMessage('正在等待解说画面就绪…')
     const stop = watchCameraFrames(video, () => {
       const { videoWidth: width, videoHeight: height } = video
       const changed = width !== lastWidth || height !== lastHeight
-      if (!changed && !video.paused && !video.seeking && performance.now() - lastPaint < 60) return
       const scale = Math.min(1, 960 / Math.max(width, height))
       const w = Math.max(1, Math.round(width * scale))
       const h = Math.max(1, Math.round(height * scale))
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
       try {
-        const context = canvas.getContext('2d')
         if (!context) throw new Error('Preview context unavailable')
         context.drawImage(video, 0, 0, w, h)
-        lastPaint = performance.now()
         if (changed) { lastWidth = width; lastHeight = height; setSize({ width, height }); setPrevious(null); setMessage(null) }
       } catch { setMessage('暂时无法读取解说画面，请在画面恢复后重试') }
     }, { previewFallback: true })
@@ -143,6 +140,7 @@ export function CameraFraming({ initial, onSave, onRemove, onClose }: {
         <p className="muted">框住摄像头，留一点边。贴边只缩小选框，保存前可撤回。</p>
         <div
           className="framing-stage"
+          data-tour="camera-framing-stage"
           ref={stage}
           style={size.width > 0 && size.height > 0 ? ({ '--framing-aspect': `${size.width} / ${size.height}` } as React.CSSProperties) : undefined}
         >
@@ -154,7 +152,7 @@ export function CameraFraming({ initial, onSave, onRemove, onClose }: {
         <div className="row-split">
           {onRemove ? <InlineConfirm label="删除此房间的小窗设置" confirmLabel="确认删除" small={false}
             onConfirm={async () => setRemoveFailed(!onRemove())} /> : <span />}
-          <span className="row-end">
+          <span className="row-end" data-tour="camera-framing-actions">
             {previous && <button type="button" className="btn-quiet" disabled={working} onClick={() => { setRoi(previous); setPrevious(null); setMessage('已撤回本次贴边'); }}>撤回贴边</button>}
             <button type="button" className="btn-quiet" disabled={size.width === 0 || working} onClick={() => void snap()}>
               {working ? '正在贴边…' : '贴边'}

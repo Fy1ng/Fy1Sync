@@ -73,6 +73,8 @@ export interface RoleTelemetrySnapshot {
   readyState: number
   smoothness: PlaybackSmoothnessDiagnosis
   lastStall: PlaybackStallSummary | null
+  /** Elapsed milliseconds since `lastStall` ended (`0` while ongoing, `null` when unavailable). */
+  lastStallAgeMs: number | null
 }
 
 export interface PlaybackTelemetrySnapshot {
@@ -100,9 +102,13 @@ export interface PlaybackTelemetrySource {
   readDecoderRuntime?: () => Promise<DecoderRuntimeSummary>
   /** Monotonic wall clock in milliseconds (defaults to `performance.now`). */
   now?: () => number
+  /** Epoch wall clock in milliseconds used for comparing stall timestamps (defaults to `Date.now`). */
+  wallNow?: () => number
   /** Throttled UI publish cadence in milliseconds (defaults to 500 ms). */
   intervalMs?: number
 }
+
+export const RECENT_STALL_WINDOW_MS = 60_000
 
 const DEFAULT_INTERVAL_MS = 500
 const FRAME_WINDOW_MS = 2500
@@ -138,6 +144,13 @@ export const STALL_CATEGORY_LABEL: Record<PlaybackDiagnosticCategory, string> = 
   playback: '播放',
   thread: '线程',
   unknown: '未知',
+}
+
+/** Format elapsed time since a recent stall ended, or `null` when unavailable / ongoing. */
+export function formatStallElapsed(ageMs: number | null, ongoing: boolean): string | null {
+  if (ongoing || ageMs === null || !Number.isFinite(ageMs)) return null
+  const seconds = Math.max(0, Math.floor(ageMs / 1000))
+  return seconds < 1 ? '刚刚' : `${seconds} 秒前`
 }
 
 const ROLE_NAME: Record<SourceRole, string> = { official: '画面', commentary: '解说' }
@@ -459,7 +472,9 @@ export function formatTelemetrySummaryText(telemetry: PlaybackTelemetrySnapshot)
     if (item.lastStall) {
       const cat = STALL_CATEGORY_LABEL[item.lastStall.category]
       const dur = (item.lastStall.durationMs / 1000).toFixed(1)
-      lines.push(`最近卡顿：${cat} · ${dur}s${item.lastStall.ongoing ? '（尚未恢复）' : ''} · ${item.lastStall.hint}`)
+      const elapsed = formatStallElapsed(item.lastStallAgeMs, item.lastStall.ongoing)
+      const timing = item.lastStall.ongoing ? '（尚未恢复）' : (elapsed ? ` · ${elapsed}` : '')
+      lines.push(`最近卡顿：${cat} · ${dur}s${timing} · ${item.lastStall.hint}`)
     }
   }
   return lines.join('\n')
@@ -471,6 +486,7 @@ export class PlaybackTelemetryCollector {
     commentary: createRoleMeter(),
   }
   private readonly now: () => number
+  private readonly wallNow: () => number
   private readonly intervalMs: number
   private readonly readDecoderRuntime: () => Promise<DecoderRuntimeSummary>
   private decoder: DecoderRuntimeSummary = { mode: 'unknown', label: '正在读取解码状态', detail: null }
@@ -484,6 +500,7 @@ export class PlaybackTelemetryCollector {
 
   constructor(private readonly source: PlaybackTelemetrySource) {
     this.now = source.now ?? (() => performance.now())
+    this.wallNow = source.wallNow ?? (() => Date.now())
     this.intervalMs = Math.max(100, source.intervalMs ?? DEFAULT_INTERVAL_MS)
     this.readDecoderRuntime = source.readDecoderRuntime ?? readDesktopDecoderRuntime
   }
@@ -839,7 +856,23 @@ export class PlaybackTelemetryCollector {
     }
 
     const latestDiag = this.source.diagnostics?.latest(role) ?? null
-    const lastStall = summaryFromSnapshot ?? this.source.diagnostics?.summary(role) ?? null
+    const rawLastStall = summaryFromSnapshot ?? this.source.diagnostics?.summary(role) ?? null
+    let lastStall: PlaybackStallSummary | null = null
+    let lastStallAgeMs: number | null = null
+    if (rawLastStall) {
+      if (rawLastStall.ongoing) {
+        lastStall = rawLastStall
+        lastStallAgeMs = 0
+      } else if (typeof rawLastStall.endedAt === 'number' && Number.isFinite(rawLastStall.endedAt)) {
+        const ageMs = Math.max(0, this.wallNow() - rawLastStall.endedAt)
+        if (ageMs <= RECENT_STALL_WINDOW_MS) {
+          lastStall = rawLastStall
+          lastStallAgeMs = ageMs
+        }
+      } else {
+        lastStall = rawLastStall
+      }
+    }
     const effectiveTimerLateMs = Math.max(collectorTimerLateMs, latestDiag?.timerLateMs ?? 0)
     const hasVisualFrame = roleState.firstFrame || (totalFrames !== null && totalFrames > 0) || meter.rvfcSamples.length > 0
 
@@ -912,6 +945,7 @@ export class PlaybackTelemetryCollector {
       readyState,
       smoothness,
       lastStall,
+      lastStallAgeMs,
     }
   }
 }

@@ -10,6 +10,7 @@ import { seekableRange } from '../core/syncPlan'
 import { LIVE_EDGE_TOLERANCE_SECONDS, liveLagBehindTarget } from '../media/timebase'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import { Icon } from './kit'
+import { canAnimateElement, EASE_OUT, EASE_SPRING } from './motion'
 import { ROLE_LABEL } from './sources'
 
 /**
@@ -37,7 +38,7 @@ export function volumesFor(balance: number): { official: number; commentary: num
  */
 export function Volumes(): React.ReactNode {
   return (
-    <div className="volumes">
+    <div className="volumes" data-tour="dock-volumes">
       {SOURCE_ROLES.map((role) => <Volume key={role} role={role} />)}
     </div>
   )
@@ -427,17 +428,60 @@ export function PlayButton(): React.ReactNode {
   )
 }
 
-export function DanmakuSwitch({ onTune }: { onTune: () => void }): React.ReactNode {
+export function DanmakuSwitch({ onTune, tuningOpen = false }: { onTune: () => void; tuningOpen?: boolean }): React.ReactNode {
   const session = useSession()
   const { settings } = useSessionSnapshot()
   const on = settings.danmaku.enabled
+  const glyphRef = useRef<HTMLSpanElement | null>(null)
+  const animRef = useRef<Animation | null>(null)
+  const prevOnRef = useRef(on)
+
+  useLayoutEffect(() => {
+    const wasOn = prevOnRef.current
+    prevOnRef.current = on
+    if (wasOn === on) return
+    animRef.current?.cancel()
+    animRef.current = null
+    const glyph = glyphRef.current
+    if (glyph && canAnimateElement(glyph)) {
+      // Both ON and OFF pulses start/end at exact `scale(1)` so resting text geometry never shifts by 1px.
+      const anim = glyph.animate(
+        on
+          ? [
+              { transform: 'scale(0.88)' },
+              { transform: 'scale(1.08)', offset: 0.52 },
+              { transform: 'scale(1)' },
+            ]
+          : [
+              { transform: 'scale(1)' },
+              { transform: 'scale(0.91)', offset: 0.45 },
+              { transform: 'scale(1)' },
+            ],
+        { duration: on ? 240 : 190, easing: on ? EASE_SPRING : EASE_OUT },
+      )
+      animRef.current = anim
+      const clear = (): void => { if (animRef.current === anim) animRef.current = null }
+      anim.onfinish = clear
+      anim.oncancel = clear
+    }
+  }, [on])
+
+  useEffect(() => () => {
+    animRef.current?.cancel()
+    animRef.current = null
+  }, [])
+
   return (
     <div className="dm-switch">
       <button type="button" className={`dm-toggle ${on ? 'is-on' : ''}`.trim()} aria-pressed={on}
         onClick={() => session.updateDanmakuSettings({ enabled: !on })} title={shortcutTitle('弹幕', settings.shortcuts.toggleDanmaku, settings.shortcutsEnabled)}>
-        弹
+        <span ref={glyphRef} className="dm-toggle-glyph">弹</span>
+        <svg className="dm-toggle-slash" viewBox="0 0 24 24" fill="none" strokeLinecap="round" aria-hidden="true">
+          <line className="dm-slash-mask" x1="5" y1="5" x2="19" y2="19" strokeWidth="4.2" />
+          <line className="dm-slash-stroke" x1="5" y1="5" x2="19" y2="19" strokeWidth="2" />
+        </svg>
       </button>
-      <button type="button" className="icon-btn" onClick={onTune} aria-label="弹幕设置" title="弹幕设置">
+      <button type="button" className={`icon-btn dm-tune-btn${tuningOpen ? ' is-open' : ''}`} aria-expanded={tuningOpen} onClick={onTune} aria-label="弹幕设置" title="弹幕设置">
         <Icon name="tune" />
       </button>
     </div>

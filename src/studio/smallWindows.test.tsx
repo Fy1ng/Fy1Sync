@@ -822,7 +822,9 @@ describe('CameraOverlay click-vs-drag quick-switch and official recovery lifecyc
       expect(container.querySelector('.pip')).toBeNull()
 
       // Default-visible PreviewPip can also be closed during quick-switch and restores its visible preference on return.
-      fireEvent.click(screen.getByRole('button', { name: '显示小画面' }))
+      fireEvent.click(screen.getByRole('button', { name: /^解说：/ }))
+      fireEvent.click(within(screen.getByRole('dialog', { name: '解说片源' })).getByRole('switch', { name: '显示小画面' }))
+      fireEvent.click(screen.getByRole('button', { name: /^解说：/ }))
       expect(container.querySelector('.pip')).not.toBeNull()
       fireEvent.click(container.querySelector<HTMLElement>('.camera-overlay .camera-body')!)
       await act(async () => { await vi.advanceTimersByTimeAsync(10) })

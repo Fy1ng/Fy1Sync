@@ -134,6 +134,57 @@ export function useOverlayVisibility(
  * carries 26px of it. Rounded up, because a fractional layout height would let a subpixel of
  * the bar show through above whatever is clearing it.
  */
+/**
+ * Coalesce layout-reading ResizeObserver callbacks across the 240ms chat drawer slide
+ * so the transition runs without per-frame forced reflows or React re-renders, then
+ * runs one final measurement right when `grid-template-columns` settles.
+ */
+export function createChatAnimationDeferrer(
+  getNode: () => HTMLElement | null,
+  run: () => void,
+): { runOrDefer: () => void; cancel: () => void } {
+  let pendingStudio: HTMLElement | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+
+  const cleanup = (): void => {
+    if (pendingStudio) {
+      pendingStudio.removeEventListener('transitionend', onTransitionEnd)
+      pendingStudio = null
+    }
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+
+  const flush = (): void => {
+    cleanup()
+    run()
+  }
+
+  const onTransitionEnd = (event: TransitionEvent): void => {
+    if (event.target === pendingStudio && event.propertyName === 'grid-template-columns') {
+      flush()
+    }
+  }
+
+  const runOrDefer = (): void => {
+    const studio = getNode()?.closest<HTMLElement>('[data-chat-animating="true"]') ?? null
+    if (!studio) {
+      cleanup()
+      run()
+      return
+    }
+    if (pendingStudio === studio && timer !== null) return
+    cleanup()
+    pendingStudio = studio
+    studio.addEventListener('transitionend', onTransitionEnd)
+    timer = setTimeout(flush, 320)
+  }
+
+  return { runOrDefer, cancel: cleanup }
+}
+
 export function usePublishedHeight(
   source: React.RefObject<HTMLElement | null>,
   host: React.RefObject<HTMLElement | null>,
@@ -150,11 +201,13 @@ export function usePublishedHeight(
       // stylesheet's fallback in charge until there is a real measurement.
       if (height > 0) target.style.setProperty(property, `${Math.ceil(height)}px`)
     }
+    const deferrer = createChatAnimationDeferrer(() => source.current, measure)
     measure()
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(measure)
+    if (typeof ResizeObserver === 'undefined') return () => { deferrer.cancel(); target.style.removeProperty(property) }
+    const observer = new ResizeObserver(deferrer.runOrDefer)
     observer.observe(node)
     return () => {
+      deferrer.cancel()
       observer.disconnect()
       target.style.removeProperty(property)
     }
@@ -195,16 +248,18 @@ export function useChromeInsets(
       )
     }
 
+    const deferrer = createChatAnimationDeferrer(() => topRef.current ?? bottomRef.current, measure)
     measure()
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(deferrer.runOrDefer)
     if (observer) {
       if (topNode) observer.observe(topNode)
       if (bottomNode) observer.observe(bottomNode)
     }
-    window.addEventListener('resize', measure)
+    window.addEventListener('resize', deferrer.runOrDefer)
     return () => {
+      deferrer.cancel()
       observer?.disconnect()
-      window.removeEventListener('resize', measure)
+      window.removeEventListener('resize', deferrer.runOrDefer)
     }
   }, [topRef, bottomRef, gap])
 
@@ -246,18 +301,19 @@ export function useDockFold(row: React.RefObject<HTMLElement | null>, gap = 16):
       setFold(2 * Math.max(left, right) + center + 2 * gap <= available ? 'none'
         : left + right + gap <= available ? 'two' : 'three')
     }
-    const resize = new ResizeObserver(measure)
+    const deferrer = createChatAnimationDeferrer(() => row.current, measure)
+    const resize = new ResizeObserver(deferrer.runOrDefer)
     const watch = (): void => {
       resize.disconnect()
       resize.observe(node)
       for (const group of groups) for (const item of Array.from(group.children)) resize.observe(item)
     }
     // Controls come and go (画质 only with a ladder); watch the new ones as well.
-    const mutations = new MutationObserver(() => { watch(); measure() })
+    const mutations = new MutationObserver(() => { watch(); deferrer.runOrDefer() })
     for (const group of groups) mutations.observe(group, { childList: true })
     watch()
     measure()
-    return () => { resize.disconnect(); mutations.disconnect() }
+    return () => { deferrer.cancel(); resize.disconnect(); mutations.disconnect() }
   }, [row, gap])
   return fold
 }
@@ -268,10 +324,12 @@ export function useFullscreen(target: React.RefObject<HTMLElement | null>): {
   toggle: () => void
   error: string | null
   errorDetail: ErrorDetails | null
+  clearError: () => void
 } {
   const [active, setActive] = useState(false)
   const [error, setError, errorDetail] = useErrorState()
   const mounted = useRef(false)
+  const requestSeq = useRef(0)
 
   useEffect(() => {
     mounted.current = true
@@ -281,22 +339,36 @@ export function useFullscreen(target: React.RefObject<HTMLElement | null>): {
     const update = (): void => setActive(Boolean(document.fullscreenElement))
     document.addEventListener('fullscreenchange', update)
     update()
-    return () => { mounted.current = false; document.removeEventListener('fullscreenchange', update) }
+    return () => {
+      mounted.current = false
+      requestSeq.current += 1
+      document.removeEventListener('fullscreenchange', update)
+    }
   }, [])
+
+  const clearError = useCallback(() => {
+    requestSeq.current += 1
+    setError(null)
+  }, [setError])
 
   const toggle = useCallback(() => {
     const node = target.current
     if (!node) return
+    const req = ++requestSeq.current
     setError(null)
-    const fail = (error: unknown = { code: 'fullscreen-unsupported' }) => { if (mounted.current) setError(displayError(error, '无法切换全屏。请重试或使用窗口模式。')) }
+    const fail = (caught: unknown = { code: 'fullscreen-unsupported' }) => {
+      if (mounted.current && requestSeq.current === req) {
+        setError(displayError(caught, '无法切换全屏。请重试或使用窗口模式。'))
+      }
+    }
     try {
       if (document.fullscreenElement) void document.exitFullscreen().catch(fail)
       else if (node.requestFullscreen) void node.requestFullscreen().catch(fail)
       else fail()
-    } catch (error) { fail(error) }
-  }, [target])
+    } catch (caught) { fail(caught) }
+  }, [target, setError])
 
-  return { active, toggle, error: error || null, errorDetail }
+  return { active, toggle, error: error || null, errorDetail, clearError }
 }
 
 /** A requestAnimationFrame loop that keeps a stable callback identity. */

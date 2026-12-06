@@ -4,13 +4,14 @@
  * Mounted under StrictMode, which runs every effect's cleanup once before running it again.
  */
 
-import { StrictMode } from 'react'
+import { StrictMode, useState } from 'react'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { FeatureEvent } from '../../../electron/featureContracts'
 import type { StreamSessionView, StreamSessionsSnapshot } from '../../../electron/streamSessions'
+import { BrowserLoginImportProvider } from '../login/BrowserLoginImport'
 import { ExtraStreams, openInputFor } from './ExtraStreams'
 import { MAX_ENTRIES, arrangeStreams, boundLayout, clampRect, defaultRect, movedRect, pruneLayout, readLayout, readLayoutPreference, resizedRect,
   selectLayoutMode, writeLayout, writeLayoutPreference } from './layout'
@@ -1303,5 +1304,70 @@ describe('split layout', () => {
     // Same URL with bumped bufferGeneration=2 reloads cleanly.
     await waitFor(() => expect(media.load).toHaveBeenCalledTimes(2))
     expect(screen.getByText(/YouTube AV1 解码异常/)).toBeInTheDocument()
+  })
+
+  it('offers browser import next to YouTube pre-login gate, restores draft on cancel, and auto-opens stream on import', async () => {
+    let youtubeLoggedIn = false
+    const profile = { id: 'e'.repeat(32), browser: 'edge' as const, browserName: 'Microsoft Edge', name: '个人', isDefault: true }
+    const ytAccount = { id: 'y'.repeat(32), platform: 'youtube' as const, state: 'ready' as const, username: 'YT 测试', cookieCount: 3 }
+    const orig = invoke.getMockImplementation() as (method: string, args: unknown) => Promise<unknown>
+    invoke.mockImplementation(async (method: string, args: unknown) => {
+      if (method === 'loginStatus') return { ok: true, value: { youtube: { loggedIn: youtubeLoggedIn } } }
+      if (method === 'listBrowserImportProfiles') return { ok: true, value: { supported: true, profiles: [profile] } }
+      if (method === 'listDouyuAccounts') return { ok: true, value: { accounts: [], activeAccountId: null, revision: 0 } }
+      if (method === 'previewBrowserLogins') {
+        return { ok: true, value: { id: (args as { requestId: string }).requestId, profile, expiresAt: Date.now() + 300000, accounts: [ytAccount] } }
+      }
+      if (method === 'importBrowserLogins') {
+        youtubeLoggedIn = true
+        return { ok: true, value: { outcomes: [{ platform: 'youtube', imported: true, message: '已导入账号' }] } }
+      }
+      if (method === 'cancelBrowserImport') return { ok: true, value: { cancelled: true } }
+      return orig(method, args)
+    })
+
+    function Host() {
+      const [adding, setAdding] = useState(true)
+      return (
+        <div className="studio">
+          <BrowserLoginImportProvider>
+            <ExtraStreams adding={adding} onAddingChange={setAdding} />
+          </BrowserLoginImportProvider>
+        </div>
+      )
+    }
+
+    render(<Host />)
+    await flush()
+    const input = screen.getByRole('textbox', { name: '直播间房间号或链接' })
+    const ytUrl = 'https://www.youtube.com/watch?v=abcdefghijk'
+    fireEvent.change(input, { target: { value: ytUrl } })
+    fireEvent.submit(input.closest('form')!)
+
+    const loginBtn = await screen.findByRole('button', { name: '登录 YouTube 并重试' })
+    const importBtn = screen.getByRole('button', { name: '从浏览器导入' })
+    expect(importBtn.parentElement).toBe(loginBtn.parentElement)
+
+    // 1. Cancelling import restores the popover and keeps the typed YouTube URL intact.
+    fireEvent.click(importBtn)
+    const dialog1 = await screen.findByRole('dialog', { name: '从浏览器导入 YouTube 账号' })
+    fireEvent.click(within(dialog1).getByRole('button', { name: '取消' }))
+    expect(await screen.findByRole('textbox', { name: '直播间房间号或链接' })).toHaveValue(ytUrl)
+    expect(invoke.mock.calls.filter(([method]) => method === 'openStreamSession')).toHaveLength(0)
+
+    // 2. Completing YouTube import automatically opens the extra stream once.
+    fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
+    const dialog2 = await screen.findByRole('dialog', { name: '从浏览器导入 YouTube 账号' })
+    await waitFor(() => expect(within(dialog2).getByRole('button', { name: '识别账号' })).toBeEnabled())
+    fireEvent.click(within(dialog2).getByRole('button', { name: '识别账号' }))
+    const ytBox = await within(dialog2).findByRole('checkbox', { name: '导入YouTube' })
+    fireEvent.click(ytBox)
+    fireEvent.click(within(dialog2).getByRole('button', { name: '确认勾选' }))
+    fireEvent.click(within(dialog2).getByRole('button', { name: '导入账号' }))
+
+    await waitFor(() => expect(invoke.mock.calls.filter(([method]) => method === 'openStreamSession')).toHaveLength(1))
+    expect(invoke).toHaveBeenCalledWith('openStreamSession', expect.objectContaining({ input: ytUrl }))
+    fireEvent.click(within(dialog2).getByRole('button', { name: '关闭' }))
+    expect(screen.queryByRole('textbox', { name: '直播间房间号或链接' })).toBeNull()
   })
 })
