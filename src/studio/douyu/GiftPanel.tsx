@@ -584,47 +584,48 @@ export function GiftPanel({
                     {giftable.map((item) => {
                       const text = picks[item.propId] ?? ''
                       const bad = text !== '' && wholeIn(text, 1, item.quantity) === null
+                      const metaText = `${expiry(item.expiration)}${item.unitValue ? ` · ${money(item.unitValue)}` : ''}`
                       return (
-                        <li key={item.propId} data-on={text !== ''}>
-                          <div className="gift-float-item-info">
-                            <span className="gift-pick-name" title={item.name}>{item.name}</span>
-                            <span className="muted num">
-                              库存 {item.quantity} · {expiry(item.expiration)}
-                              {item.unitValue ? ` · ${money(item.unitValue)}` : ''}
-                            </span>
+                        <li key={item.propId} className="gift-float-item" data-on={text !== ''}>
+                          <div className="gift-float-item-top">
+                            <span className="gift-float-item-name" title={item.name}>{item.name}</span>
+                            <span className="gift-float-item-stock num">库存 {item.quantity}</span>
                           </div>
-                          {writes && (
-                            <div className="gift-float-item-ctrl">
-                              <button
-                                type="button"
-                                className="gift-chip"
-                                disabled={locked}
-                                aria-label={`${item.name} 填入 1`}
-                                onClick={() => setPickValue(item.propId, '1')}
-                              >
-                                1
-                              </button>
-                              <button
-                                type="button"
-                                className="gift-chip"
-                                disabled={locked}
-                                aria-label={`${item.name} 全部`}
-                                onClick={() => setPickValue(item.propId, String(item.quantity))}
-                              >
-                                全部
-                              </button>
-                              <input
-                                className="text-input num gift-qty-compact"
-                                inputMode="numeric"
-                                value={text}
-                                placeholder="0"
-                                disabled={locked}
-                                aria-label={`${item.name} 赠送数量`}
-                                aria-invalid={bad}
-                                onChange={(event) => setPickValue(item.propId, event.target.value)}
-                              />
-                            </div>
-                          )}
+                          <div className="gift-float-item-bottom">
+                            <span className="gift-float-item-meta muted num" title={metaText}>{metaText}</span>
+                            {writes && (
+                              <div className="gift-float-item-ctrl">
+                                <button
+                                  type="button"
+                                  className="gift-chip"
+                                  disabled={locked}
+                                  aria-label={`${item.name} 填入 1`}
+                                  onClick={() => setPickValue(item.propId, '1')}
+                                >
+                                  1
+                                </button>
+                                <button
+                                  type="button"
+                                  className="gift-chip"
+                                  disabled={locked}
+                                  aria-label={`${item.name} 全部`}
+                                  onClick={() => setPickValue(item.propId, String(item.quantity))}
+                                >
+                                  全部
+                                </button>
+                                <input
+                                  className="text-input num gift-qty-compact"
+                                  inputMode="numeric"
+                                  value={text}
+                                  placeholder="0"
+                                  disabled={locked}
+                                  aria-label={`${item.name} 赠送数量`}
+                                  aria-invalid={bad}
+                                  onChange={(event) => setPickValue(item.propId, event.target.value)}
+                                />
+                              </div>
+                            )}
+                          </div>
                         </li>
                       )
                     })}
