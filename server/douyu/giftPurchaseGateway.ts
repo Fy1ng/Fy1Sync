@@ -24,11 +24,55 @@ export function parseDouyuGiftBalance(uid: string, payload: unknown, checkedAt: 
   return { uid, checkedAt, balances: { YUCHI: inventoryInteger(fields.gold), YUWAN: inventoryInteger(fields.silver) } }
 }
 
+/** Validates a per-send purchase quantity against `countLimit` and any explicit batch-limited tiers. */
+export function purchaseQuantityAllowed(
+  gift: Pick<DouyuGiftCatalogItem, 'countLimit' | 'allowedQuantities'>,
+  quantity: number,
+): boolean {
+  if (!Number.isSafeInteger(quantity) || quantity < 1) return false
+  if (gift.countLimit !== null && gift.countLimit > 0 && quantity > gift.countLimit) return false
+  if (Array.isArray(gift.allowedQuantities)) {
+    return gift.allowedQuantities.length > 0 && gift.allowedQuantities.includes(quantity)
+  }
+  return true
+}
+
+function parseBatchAllowedQuantities(gift: Record<string, unknown>, countLimit: number | null): { valid: boolean; allowedQuantities: number[] | null } {
+  const batchLimited = inventoryInteger(gift.isBatchLimited, 1)
+  if (batchLimited === 0) return { valid: true, allowedQuantities: null }
+  if (batchLimited !== 1) return { valid: false, allowedQuantities: null }
+  const batchInfoFlag = inventoryInteger(gift.batchInfoFlag, 1)
+  if (batchInfoFlag === 0) return { valid: true, allowedQuantities: [1] }
+  if (batchInfoFlag !== 1 || gift.batchInfo === undefined) return { valid: false, allowedQuantities: null }
+  try {
+    const batches = inventoryFields(gift.batchInfo)
+    const values = new Set<number>([1])
+    for (const [key, rawEntry] of Object.entries(batches)) {
+      const entry = inventoryFields(rawEntry)
+      const batchNum = inventoryInteger(entry.batchNum)
+      if (batchNum === null || batchNum < 1 || String(batchNum) !== key) return { valid: false, allowedQuantities: null }
+      if (countLimit === null || countLimit === 0 || batchNum <= countLimit) values.add(batchNum)
+    }
+    return { valid: true, allowedQuantities: [...values].sort((a, b) => a - b) }
+  } catch {
+    return { valid: false, allowedQuantities: null }
+  }
+}
+
+/** Douyu's catalog `onceLimit` bounds a single YUCHI purchase in minor units (0 / null = undeclared). */
+export function purchaseWithinOnceLimit(cost: { currency: 'YUCHI' | 'YUWAN'; amountMinor: number }, onceLimit: number | null): boolean {
+  if (cost.currency !== 'YUCHI' || onceLimit === null || onceLimit === 0) return true
+  return Number.isSafeInteger(onceLimit) && onceLimit > 0 && cost.amountMinor <= onceLimit
+}
+
 export function parseDouyuGiftCatalog(payload: unknown, room: string, checkedAt: number): DouyuGiftCatalog {
   if (!validDouyuRoom(room) || inventoryInteger(checkedAt) === null) return invalid()
   const envelope = inventoryFields(payload)
   if (!zero(envelope.error) || ['code', 'result'].some(key => Object.hasOwn(envelope, key) && !zero(envelope[key]))) return invalid()
   const data = inventoryFields(typeof envelope.data === 'string' ? parseDouyuGatewayJson(envelope.data) : envelope.data)
+  const hasOnceLimit = Object.hasOwn(data, 'onceLimit') && data.onceLimit !== undefined && data.onceLimit !== null
+  const onceLimit = hasOnceLimit ? inventoryInteger(data.onceLimit) : null
+  if (hasOnceLimit && onceLimit === null) return invalid()
   const seen = new Set<string>()
   const items: DouyuGiftCatalogItem[] = inventoryArray(data.giftList, 2048).map(raw => {
     const gift = inventoryFields(raw)
@@ -42,6 +86,7 @@ export function parseDouyuGiftCatalog(payload: unknown, room: string, checkedAt:
     const unitPrice = amount !== null && amount > 0 && currency ? giftMoney(currency, amount) : null
     const skinId = inventoryInteger(gift.defaultSkinId)
     const countLimit = inventoryInteger(gift.countLimit)
+    const batch = parseBatchAllowedQuantities(gift, countLimit)
     const start = inventoryInteger(gift.startTime)
     const end = inventoryInteger(gift.endTime)
     const reason = inventoryInteger(gift.donateStatus) !== 1 ? '当前不可赠送'
@@ -49,12 +94,12 @@ export function parseDouyuGiftCatalog(payload: unknown, room: string, checkedAt:
         : inventoryInteger(basic.guardLevel) !== 0 || inventoryInteger(gift.fansLevel) !== 0 ? '礼物要求额外账号资格'
           : !unitPrice ? '币种或价格未知，不允许购买'
             : skinId === null ? '礼物信息不完整，请刷新或到斗鱼赠送'
-              : countLimit === null || inventoryInteger(gift.isBatchLimited) !== 0 ? '礼物数量限制尚未核验'
+              : countLimit === null || !batch.valid ? '礼物数量限制尚未核验'
                 : start === null || end === null || (start > 0 && start * 1000 > checkedAt) || (end > 0 && end * 1000 <= checkedAt) ? '礼物有效时段尚未满足' : null
     return { giftId: String(id), name: inventoryName(gift.name), unitPrice, skinId: skinId ?? 0,
-      countLimit, available: reason === null, unavailableReason: reason }
+      countLimit, allowedQuantities: reason === null ? batch.allowedQuantities : null, available: reason === null, unavailableReason: reason }
   })
-  return { room, checkedAt, onceLimit: inventoryInteger(data.onceLimit), items }
+  return { room, checkedAt, onceLimit, items }
 }
 
 function samePrice(left: DouyuGiftPurchase['unitPrice'], right: DouyuGiftPurchase['unitPrice'] | null): boolean {
@@ -150,7 +195,8 @@ export class DouyuGiftPurchaseGateway extends DouyuBackpackGateway {
           ? verified.catalog : await this.readCatalog(target.room, active)
         const gift = catalog.items.find(item => item.giftId === target.giftId)
         if (!gift?.available || !samePrice(target.unitPrice, gift.unitPrice) || gift.skinId !== target.skinId
-          || (gift.countLimit !== null && gift.countLimit > 0 && target.quantity > gift.countLimit)) return notSubmitted('礼物价格或可赠状态已变化。未提交购买。')
+          || !purchaseQuantityAllowed(gift, target.quantity)
+          || !purchaseWithinOnceLimit(cost, catalog.onceLimit)) return notSubmitted('礼物价格或可赠状态已变化。未提交购买。')
         const balance = verified?.balance && verified.balance.uid === target.expectedUid
           && verified.balance.checkedAt <= now + 1_000 && now - verified.balance.checkedAt <= VERIFIED_MAX_AGE_MS
           ? verified.balance : await this.readBalance(target.accountId, target.room, active)

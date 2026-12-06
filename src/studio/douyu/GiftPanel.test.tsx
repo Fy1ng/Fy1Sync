@@ -61,7 +61,7 @@ const INVENTORY: DouyuInventorySnapshot = {
 const CATALOG: DouyuGiftCatalog = {
   room: '6657',
   checkedAt: NOW,
-  onceLimit: 100,
+  onceLimit: 500_000,
   items: [
     {
       giftId: 'g-fish',
@@ -502,5 +502,71 @@ describe('GiftPanel floating player gift drawer', () => {
       expect(calls.some((call) => call.method === 'getDouyuInventory' && (call.args as { room?: string }).room === '9999')).toBe(true)
     })
     expect(calls.some((call) => call.method === 'getDouyuInventory' && (call.args as { room?: string; refresh?: boolean }).room === '9999' && (call.args as { refresh?: boolean }).refresh === true)).toBe(false)
+  })
+
+  it('supports single-unit and fixed-tier batch-limited gifts, collapses unavailable gifts, and resets quantity when refreshed tiers narrow', async () => {
+    let driverTiers: number[] = [1, 9, 66]
+    const invoke = vi.mocked(window.streamSyncer!.invoke)
+    const original = invoke.getMockImplementation()!
+    invoke.mockImplementation((async (method: string, args: unknown) => {
+      if (method === 'getDouyuGiftCatalog') {
+        calls.push({ method, args })
+        return {
+          ok: true,
+          value: {
+            room: '6657',
+            checkedAt: NOW,
+            onceLimit: 500_000,
+            items: [
+              { giftId: 'g-off', name: '钻粉超火', skinId: 0, unitPrice: { currency: 'YUCHI', amountMinor: 200_000, scale: 100 }, countLimit: 0, available: false, unavailableReason: '当前不可赠送', allowedQuantities: null },
+              { giftId: 'g-plane', name: '飞机', skinId: 2, unitPrice: { currency: 'YUCHI', amountMinor: 10_000, scale: 100 }, countLimit: 0, available: true, unavailableReason: null, allowedQuantities: [1] },
+              { giftId: 'g-driver', name: '老司机', skinId: 9, unitPrice: { currency: 'YUCHI', amountMinor: 600, scale: 100 }, countLimit: 0, available: true, unavailableReason: null, allowedQuantities: driverTiers },
+            ],
+          },
+        }
+      }
+      return original(method as never, args as never)
+    }) as StreamSyncerBridge['invoke'])
+
+    const session = makeSession(true)
+    render(
+      <SessionProvider session={session}>
+        <GiftPanel room="6657" onClose={() => {}} onOpenSettings={() => {}} />
+      </SessionProvider>,
+    )
+
+    await screen.findByText('荧光棒')
+    fireEvent.click(screen.getByRole('tab', { name: '购买礼物' }))
+    const planeRadio = await screen.findByRole('radio', { name: '飞机' })
+    expect(screen.getByText('不可赠礼物（1）')).toBeInTheDocument()
+
+    // Single-unit gift locks 每次数量 to 1 and hides ×10 preset.
+    fireEvent.click(planeRadio)
+    expect(screen.getByLabelText('每次数量')).toHaveValue('1')
+    expect(screen.getByLabelText('每次数量')).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '×10' })).toBeNull()
+    expect(screen.getByText('单次限 1 个，可调次数')).toBeInTheDocument()
+
+    // Fixed-tier gift shows official tier chips, rejects invalid custom numbers, and accepts official tiers.
+    fireEvent.click(screen.getByRole('radio', { name: '老司机' }))
+    const qtyInput = screen.getByLabelText('每次数量')
+    expect(qtyInput).toBeEnabled()
+    const tierGroup = screen.getByRole('group', { name: '可选单次数量档位' })
+    expect(within(tierGroup).getByRole('button', { name: '9' })).toBeInTheDocument()
+    expect(within(tierGroup).getByRole('button', { name: '66' })).toBeInTheDocument()
+
+    fireEvent.change(qtyInput, { target: { value: '5' } })
+    expect(screen.getByText('该礼物每次仅支持送 1、9、66 个')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '生成确认单' })).toBeDisabled()
+
+    fireEvent.click(within(tierGroup).getByRole('button', { name: '66' }))
+    expect(qtyInput).toHaveValue('66')
+    expect(screen.getByRole('button', { name: '生成确认单' })).toBeEnabled()
+
+    // Narrowing tiers on catalog refresh automatically resets an invalidated selection back to the first tier.
+    driverTiers = [1, 9]
+    fireEvent.click(screen.getByRole('button', { name: '刷新礼物目录' }))
+    await waitFor(() => expect(qtyInput).toHaveValue('1'))
+    expect(screen.getByRole('button', { name: '生成确认单' })).toBeEnabled()
   })
 })

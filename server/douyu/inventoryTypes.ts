@@ -48,6 +48,8 @@ export interface DouyuGiftCatalogItem {
   unavailableReason: string | null
   /** Source limit retained as metadata; zero means the catalog declares no count limit. */
   countLimit: number | null
+  /** Explicit per-send quantities allowed when `isBatchLimited === 1` (`null` means unrestricted up to `countLimit`). */
+  allowedQuantities?: number[] | null
 }
 
 export interface DouyuGiftCatalog {

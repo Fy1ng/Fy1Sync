@@ -381,4 +381,23 @@ describe('full HTTP fixture flow through the actual gateways and shared task man
     expect(h.purchase).not.toHaveBeenCalled()
     expect(h.readBalance).not.toHaveBeenCalled()
   })
+
+  it('enforces allowedQuantities on preview and stops execution if allowedQuantities tightens before execute', async () => {
+    const h = harness()
+    h.state.gift = { ...h.state.gift, allowedQuantities: [1, 9] }
+    await expect(h.service.previewPurchase('default', { ...purchaseInput, quantity: 2, repeat: 1 })).rejects.toMatchObject({ code: 'price-changed' })
+
+    const plan = await h.service.previewPurchase('default', { ...purchaseInput, quantity: 9, repeat: 1 })
+    expect(plan.totalQuantity).toBe(9)
+
+    // If Douyu tightens tiers to [1] before execution, execute refuses with price-changed and never posts.
+    h.state.gift = { ...h.state.gift, allowedQuantities: [1] }
+    expect(await h.service.execute(plan.id)).toMatchObject({ status: 'failed', reason: 'price-changed', submittedQuantity: 0 })
+    expect(h.purchase).not.toHaveBeenCalled()
+
+    // Single YUCHI purchase exceeding onceLimit is also rejected at preview.
+    h.state.gift = { ...h.state.gift, allowedQuantities: null }
+    h.state.onceLimit = 1_000
+    await expect(h.service.previewPurchase('default', { ...purchaseInput, quantity: 2, repeat: 1 })).rejects.toMatchObject({ code: 'price-changed' })
+  })
 })

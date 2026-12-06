@@ -47,13 +47,43 @@ describe('catalog and trusted member balance normalization', () => {
 
   it.each([{ donateStatus: 0 }, { basicInfo: { giftType: 20, guardLevel: 0 } }, { basicInfo: { giftType: 0, guardLevel: 1 } },
     { fansLevel: 2 }, { priceInfo: { priceType: 'UNKNOWN', price: 600 } }, { priceInfo: { priceType: 'YUCHI', price: 0 } },
-    { isBatchLimited: 1 }, { startTime: NOW / 1000 + 60 }, { endTime: NOW / 1000 }])('exposes a reason for unsupported gift metadata %#', change => {
+    { isBatchLimited: 1 }, { isBatchLimited: 2 }, { isBatchLimited: 1, batchInfoFlag: 1 },
+    { isBatchLimited: 1, batchInfoFlag: 1, batchInfo: { bad: { batchNum: 0 } } },
+    { isBatchLimited: 1, batchInfoFlag: 1, batchInfo: { '9': { batchNum: 99 } } },
+    { startTime: NOW / 1000 + 60 }, { endTime: NOW / 1000 }])('exposes a reason for unsupported gift metadata %#', change => {
     const result = parseDouyuGiftCatalog(catalog([gift(change)]), '100', NOW).items[0]!
     expect(result.available).toBe(false)
     expect(result.unavailableReason).toBeTruthy()
   })
 
+  it('parses single-unit and fixed-tier batch-limited gifts safely according to batchInfoFlag', () => {
+    const parsed = parseDouyuGiftCatalog(catalog([
+      gift({ id: 20003, name: '飞机', priceInfo: { priceType: 'YUCHI', price: 10_000 }, isBatchLimited: 1, batchInfoFlag: 0, batchInfo: {} }),
+      gift({
+        id: 24489,
+        name: '老司机',
+        priceInfo: { priceType: 'YUCHI', price: 600 },
+        isBatchLimited: 1,
+        batchInfoFlag: 1,
+        batchInfo: { '66': { batchNum: 66 }, '9': { batchNum: 9 } },
+      }),
+      gift({
+        id: 24490,
+        name: '限额档位',
+        priceInfo: { priceType: 'YUCHI', price: 600 },
+        countLimit: 20,
+        isBatchLimited: 1,
+        batchInfoFlag: 1,
+        batchInfo: { '9': { batchNum: 9 }, '66': { batchNum: 66 } },
+      }),
+    ]), '100', NOW)
+    expect(parsed.items[0]).toMatchObject({ giftId: '20003', available: true, allowedQuantities: [1] })
+    expect(parsed.items[1]).toMatchObject({ giftId: '24489', available: true, allowedQuantities: [1, 9, 66] })
+    expect(parsed.items[2]).toMatchObject({ giftId: '24490', available: true, allowedQuantities: [1, 9] })
+  })
+
   it.each([{}, { error: 0, data: {} }, { error: 1, data: { giftList: [] } }, { error: 0, result: 7, data: { giftList: [] } },
+    { error: 0, data: { onceLimit: 'bad', giftList: [] } },
     catalog([gift(), gift()]), catalog([gift({ id: '020002' })])])('refuses ambiguous catalog payloads %#', payload => {
     expect(() => parseDouyuGiftCatalog(payload, '100', NOW)).toThrow()
   })
@@ -163,5 +193,62 @@ describe('explicit purchase without fallback or retry', () => {
     release(Response.json({ error: 0, data: { sb: 98800 } }))
     expect((await operation).status).toBe('unknown')
     expect(posts).toBe(1)
+  })
+
+  it('rejects non-allowed quantities for single-unit and fixed-tier batch-limited gifts without posting', async () => {
+    const limitedCatalog = catalog([
+      gift({ id: 20003, name: '飞机', priceInfo: { priceType: 'YUCHI', price: 10_000 }, defaultSkinId: 2, isBatchLimited: 1, batchInfoFlag: 0, batchInfo: {} }),
+      gift({ id: 24489, name: '老司机', priceInfo: { priceType: 'YUCHI', price: 600 }, defaultSkinId: 9, isBatchLimited: 1, batchInfoFlag: 1, batchInfo: { '9': { batchNum: 9 } } }),
+    ])
+    const request = vi.fn<typeof fetch>(async url => {
+      if (String(url) === CATALOG) return Response.json(limitedCatalog)
+      if (String(url) === PURCHASE) return Response.json({ error: 0, data: { sb: 90_000 } })
+      throw new Error('Unexpected URL')
+    })
+    const h = setup({ request })
+    expect(await h.gateway.purchase({
+      ...input, giftId: '20003', skinId: 2, quantity: 2, unitPrice: { currency: 'YUCHI', amountMinor: 10_000, scale: 100 },
+    }, signal())).toMatchObject({ status: 'not-submitted' })
+    expect(await h.gateway.purchase({
+      ...input, giftId: '24489', skinId: 9, quantity: 5, unitPrice: { currency: 'YUCHI', amountMinor: 600, scale: 100 },
+    }, signal())).toMatchObject({ status: 'not-submitted' })
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
+
+    expect(await h.gateway.purchase({
+      ...input, giftId: '20003', skinId: 2, quantity: 1, unitPrice: { currency: 'YUCHI', amountMinor: 10_000, scale: 100 },
+    }, signal())).toMatchObject({ status: 'receipt-received' })
+    expect(await h.gateway.purchase({
+      ...input, giftId: '24489', skinId: 9, quantity: 9, unitPrice: { currency: 'YUCHI', amountMinor: 600, scale: 100 },
+    }, signal())).toMatchObject({ status: 'receipt-received' })
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2)
+  })
+
+  it('enforces onceLimit on single YUCHI purchases without capping YUWAN gifts', async () => {
+    const cappedCatalog = {
+      error: 0,
+      data: {
+        onceLimit: 1_000,
+        giftList: [
+          gift({ id: 20002, name: '办卡', priceInfo: { priceType: 'YUCHI', price: 600 } }),
+          gift({ id: 20000, name: '100鱼丸', priceInfo: { priceType: 'YUWAN', price: 100 } }),
+        ],
+      },
+    }
+    const request = vi.fn<typeof fetch>(async url => {
+      if (String(url) === CATALOG) return Response.json(cappedCatalog)
+      if (String(url) === PURCHASE) return Response.json({ error: 0, data: { sb: 90_000 } })
+      throw new Error('Unexpected URL')
+    })
+    const h = setup({ request })
+    // 2 * 600 = 1200 > onceLimit(1000) -> blocked before POST.
+    expect(await h.gateway.purchase({
+      ...input, giftId: '20002', quantity: 2, unitPrice: { currency: 'YUCHI', amountMinor: 600, scale: 100 },
+    }, signal())).toMatchObject({ status: 'not-submitted' })
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
+    // YUWAN 20 * 100 = 2000 is not bounded by YUCHI onceLimit.
+    expect(await h.gateway.purchase({
+      ...input, giftId: '20000', quantity: 20, unitPrice: { currency: 'YUWAN', amountMinor: 100, scale: 1 }, expectedBalance: 1_000_000,
+    }, signal())).toMatchObject({ status: 'receipt-received' })
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
   })
 })

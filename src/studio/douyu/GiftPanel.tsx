@@ -17,7 +17,7 @@ import { useDouyuWrites } from '../douyuWrites'
 import { Icon, Segmented, useSlidingIndicator } from '../kit'
 import { applyScrollOffsets, canAnimateElement, cancelSlotGhost, cloneVisualSubtree, EASE_EXIT, EASE_OUT, scheduleSlotGhost } from '../motion'
 import type { SettingsSection, SettingsTarget } from '../SettingsSheet'
-import { expiry, money, roomOk, wholeIn } from './giftFormat'
+import { allowedPurchaseQuantities, expiry, money, parsePurchaseQuantity, roomOk, sortCatalogItems, wholeIn } from './giftFormat'
 import { planShapeOk, useGiftPlan } from './giftPlan'
 import { GiftPlanView } from './GiftPlanView'
 import { accountName, useDouyu } from './useDouyu'
@@ -105,6 +105,8 @@ export function GiftPanel({
   const autoCatalogKey = useRef<string | null>(null)
   const giftIdRef = useRef(giftId)
   giftIdRef.current = giftId
+  const quantityRef = useRef(quantity)
+  quantityRef.current = quantity
   const prevResultRef = useRef<DouyuGiftResult | null>(null)
 
   const activeTab: GiftTab = writes ? tab : 'inventory'
@@ -291,9 +293,20 @@ export function GiftPanel({
       if (!value || value.room !== askedRoom || !Array.isArray(value.items)) throw new Error('bad catalog', { cause: response })
       setCatalog(value)
       const currentGiftId = giftIdRef.current
-      if (currentGiftId && !value.items.some((item) => item.giftId === currentGiftId && item.available)) {
-        discardPending()
-        setGiftId('')
+      if (currentGiftId) {
+        const refreshed = value.items.find((item) => item.giftId === currentGiftId && item.available)
+        if (!refreshed) {
+          discardPending()
+          setGiftId('')
+        } else {
+          const tiers = allowedPurchaseQuantities(refreshed)
+          if (tiers) {
+            const currentQty = wholeIn(quantityRef.current, 1, Number.MAX_SAFE_INTEGER)
+            if ((tiers.length === 1 && tiers[0] === 1) || (quantityRef.current !== '' && (currentQty === null || !tiers.includes(currentQty)))) {
+              setQuantity(String(tiers[0]))
+            }
+          }
+        }
       }
     } catch (caught) {
       if (mounted.current && mine === catalogGen.current) setCatalogError(displayError(caught, '礼物目录读取失败，请重试'))
@@ -390,9 +403,12 @@ export function GiftPanel({
   const inventoryFormOk = canGiftTarget && !!targetRoom && (source === 'all' || (chosenInventory.length > 0 && !badInventoryPick && !inventoryTooLong))
 
   const matchingCatalog = catalog && targetRoom && catalog.room === targetRoom ? catalog : null
+  const sortedCatalog = matchingCatalog ? sortCatalogItems(matchingCatalog.items) : null
   const chosenGift = matchingCatalog?.items.find((item) => item.giftId === giftId) ?? null
   const purchaseLimit = chosenGift && chosenGift.countLimit !== null && chosenGift.countLimit > 0 ? chosenGift.countLimit : null
-  const perSend = wholeIn(quantity, 1, purchaseLimit ?? Number.MAX_SAFE_INTEGER)
+  const allowedTiers = allowedPurchaseQuantities(chosenGift)
+  const singleUnitOnly = allowedTiers !== null && allowedTiers.length === 1 && allowedTiers[0] === 1
+  const perSend = parsePurchaseQuantity(quantity, chosenGift)
   const times = wholeIn(repeat, 1, MAX_REPEAT)
   const purchaseTooLong = times !== null && QUICK_INTERVAL_MS * (times - 1) > MAX_SPAN_MS
   const purchaseTooMany = perSend !== null && times !== null && !Number.isSafeInteger(perSend * times)
@@ -670,80 +686,142 @@ export function GiftPanel({
                 {catalogError && (
                   <p className="form-error" role="alert"><ErrorText error={catalogErrorDetail ?? catalogError} message={catalogError} /></p>
                 )}
-                {!matchingCatalog ? (
+                {!matchingCatalog || !sortedCatalog ? (
                   !catalogError && <p className="muted">{readingCatalog ? '正在读取礼物目录…' : '尚未读取礼物目录'}</p>
                 ) : matchingCatalog.items.length === 0 ? (
                   <p className="muted">当前房间目录中没有礼物</p>
                 ) : (
-                  <ul className="gift-catalog gift-float-list" role="radiogroup" aria-label="礼物目录">
-                    {matchingCatalog.items.map((item) => (
-                      <li key={item.giftId} data-on={item.giftId === giftId} data-off={!item.available}>
-                        <label>
-                          <input
-                            type="radio"
-                            name="float-gift-catalog"
-                            checked={item.giftId === giftId}
-                            disabled={locked || !item.available}
-                            aria-label={item.name}
-                            onChange={() => edit(() => {
-                              setGiftId(item.giftId)
-                              if (quantity === '') setQuantity('1')
-                              if (repeat === '') setRepeat('1')
-                            })}
-                          />
-                          <span className="gift-pick-name" title={item.name}>{item.name}</span>
-                          <span className="num">{money(item.unitPrice)}</span>
-                          {!item.available && <span className="muted">{item.unavailableReason || '不可赠'}</span>}
-                        </label>
-                      </li>
-                    ))}
-                  </ul>
+                  <>
+                    {sortedCatalog.available.length === 0 ? (
+                      <p className="muted">当前房间暂无可购买的普通礼物</p>
+                    ) : (
+                      <ul className="gift-catalog gift-float-list" role="radiogroup" aria-label="礼物目录">
+                        {sortedCatalog.available.map((item) => {
+                          const itemTiers = allowedPurchaseQuantities(item)
+                          return (
+                            <li key={item.giftId} data-on={item.giftId === giftId}>
+                              <label>
+                                <input
+                                  type="radio"
+                                  name="float-gift-catalog"
+                                  checked={item.giftId === giftId}
+                                  disabled={locked}
+                                  aria-label={item.name}
+                                  onChange={() => edit(() => {
+                                    setGiftId(item.giftId)
+                                    if (itemTiers) {
+                                      const currentQty = wholeIn(quantity, 1, Number.MAX_SAFE_INTEGER)
+                                      if (currentQty === null || !itemTiers.includes(currentQty)) {
+                                        setQuantity(String(itemTiers[0]))
+                                      }
+                                    } else if (quantity === '') {
+                                      setQuantity('1')
+                                    }
+                                    if (repeat === '') setRepeat('1')
+                                  })}
+                                />
+                                <span className="gift-pick-name" title={item.name}>{item.name}</span>
+                                <span className="num">{money(item.unitPrice)}</span>
+                              </label>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
+                    {sortedCatalog.unavailable.length > 0 && (
+                      <details className="gift-float-unavailable">
+                        <summary>不可赠礼物（{sortedCatalog.unavailable.length}）</summary>
+                        <ul className="gift-catalog gift-float-list" aria-label="不可赠礼物">
+                          {sortedCatalog.unavailable.map((item) => (
+                            <li key={item.giftId} data-off="true">
+                              <label>
+                                <input type="radio" name="float-gift-catalog-off" disabled aria-label={item.name} />
+                                <span className="gift-pick-name" title={item.name}>{item.name}</span>
+                                <span className="num">{money(item.unitPrice)}</span>
+                                <span className="muted">{item.unavailableReason || '不可赠'}</span>
+                              </label>
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                  </>
                 )}
 
                 {chosenGift && (
-                  <div className="gift-float-purchase-inputs">
-                    <label className="gift-field">
-                      <span>每次数量</span>
-                      <input
-                        className="text-input num gift-qty-compact"
-                        inputMode="numeric"
-                        value={quantity}
-                        disabled={locked}
-                        aria-label="每次数量"
-                        aria-invalid={quantity !== '' && perSend === null}
-                        onChange={(event) => { const next = event.target.value; edit(() => setQuantity(next)) }}
-                      />
-                    </label>
-                    <label className="gift-field">
-                      <span>次数</span>
-                      <input
-                        className="text-input num gift-qty-compact"
-                        inputMode="numeric"
-                        value={repeat}
-                        disabled={locked}
-                        aria-label="赠送次数"
-                        aria-invalid={repeat !== '' && times === null}
-                        onChange={(event) => { const next = event.target.value; edit(() => setRepeat(next)) }}
-                      />
-                    </label>
-                    <div className="gift-float-presets">
-                      {[1, 10].filter((n) => purchaseLimit === null || n <= purchaseLimit).map((n) => (
-                        <button
-                          key={n}
-                          type="button"
-                          className="gift-chip"
+                  <div className="gift-float-purchase-section">
+                    <div className="gift-float-purchase-inputs">
+                      <label className="gift-field">
+                        <span>每次数量</span>
+                        <input
+                          className="text-input num gift-qty-compact"
+                          inputMode="numeric"
+                          value={quantity}
+                          disabled={locked || singleUnitOnly}
+                          aria-label="每次数量"
+                          aria-invalid={quantity !== '' && perSend === null}
+                          onChange={(event) => { const next = event.target.value; edit(() => setQuantity(next)) }}
+                        />
+                      </label>
+                      <label className="gift-field">
+                        <span>次数</span>
+                        <input
+                          className="text-input num gift-qty-compact"
+                          inputMode="numeric"
+                          value={repeat}
                           disabled={locked}
-                          onClick={() => edit(() => setQuantity(String(n)))}
-                        >
-                          ×{n}
-                        </button>
-                      ))}
+                          aria-label="赠送次数"
+                          aria-invalid={repeat !== '' && times === null}
+                          onChange={(event) => { const next = event.target.value; edit(() => setRepeat(next)) }}
+                        />
+                      </label>
+                      {singleUnitOnly ? (
+                        <span className="muted gift-float-limit-note">单次限 1 个，可调次数</span>
+                      ) : !allowedTiers ? (
+                        <div className="gift-float-presets">
+                          {[1, 10].filter((n) => purchaseLimit === null || n <= purchaseLimit).map((n) => (
+                            <button
+                              key={n}
+                              type="button"
+                              className="gift-chip"
+                              data-on={quantity === String(n) || undefined}
+                              disabled={locked}
+                              onClick={() => edit(() => setQuantity(String(n)))}
+                            >
+                              ×{n}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
+                    {allowedTiers && !singleUnitOnly && (
+                      <div className="gift-tier-row" role="group" aria-label="可选单次数量档位">
+                        <span className="muted">可选档位</span>
+                        {allowedTiers.map((tier) => (
+                          <button
+                            key={tier}
+                            type="button"
+                            className="gift-chip"
+                            data-on={quantity === String(tier) || undefined}
+                            disabled={locked}
+                            onClick={() => edit(() => setQuantity(String(tier)))}
+                          >
+                            {tier}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
 
                 {chosenGift && quantity !== '' && perSend === null && (
-                  <p className="form-error"><ErrorText error={`每次数量须为${purchaseLimit ? ` 1 到 ${purchaseLimit} ` : '正'}整数`} /></p>
+                  <p className="form-error">
+                    <ErrorText
+                      error={allowedTiers
+                        ? `该礼物每次仅支持送 ${allowedTiers.join('、')} 个`
+                        : `每次数量须为${purchaseLimit ? ` 1 到 ${purchaseLimit} ` : '正'}整数`}
+                    />
+                  </p>
                 )}
                 {chosenGift && repeat !== '' && times === null && (
                   <p className="form-error"><ErrorText error={`次数须为 1 到 ${MAX_REPEAT} 的整数`} /></p>

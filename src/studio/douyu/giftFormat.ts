@@ -4,7 +4,7 @@
  * into zero, "permanent" or a currency the platform does not use.
  */
 
-import type { DouyuGiftMoney, DouyuInventoryItem } from '../../../server/douyu/inventoryTypes'
+import type { DouyuGiftCatalogItem, DouyuGiftMoney, DouyuInventoryItem } from '../../../server/douyu/inventoryTypes'
 
 export const UNKNOWN = '未知'
 const UNIT = { YUCHI: '鱼翅', YUWAN: '鱼丸' } as const
@@ -53,4 +53,38 @@ export const roomOk = (text: string): boolean => /^[1-9][0-9]{0,11}$/.test(text)
 
 export function secondsLeft(expiresAt: number, now: number): number {
   return Math.max(0, Math.ceil((expiresAt - now) / 1000))
+}
+
+/** Explicit allowed per-send quantities for batch-limited catalog gifts (`null` = unrestricted). */
+export function allowedPurchaseQuantities(item: Pick<DouyuGiftCatalogItem, 'allowedQuantities'> | null | undefined): number[] | null {
+  if (!item || !Array.isArray(item.allowedQuantities)) return null
+  const values = item.allowedQuantities.filter((n): n is number => Number.isSafeInteger(n) && n >= 1)
+  return values.length > 0 ? values : null
+}
+
+/** Validate a typed per-send quantity against `countLimit` and any explicit `allowedQuantities`. */
+export function parsePurchaseQuantity(
+  text: string,
+  item: Pick<DouyuGiftCatalogItem, 'countLimit' | 'allowedQuantities'> | null | undefined,
+): number | null {
+  const limit = item && item.countLimit !== null && item.countLimit > 0 ? item.countLimit : null
+  const value = wholeIn(text, 1, limit ?? Number.MAX_SAFE_INTEGER)
+  if (value === null) return null
+  const allowed = allowedPurchaseQuantities(item)
+  if (allowed && !allowed.includes(value)) return null
+  return value
+}
+
+/** Place available gifts first while preserving Douyu's original relative order within each group. */
+export function sortCatalogItems(items: readonly DouyuGiftCatalogItem[]): {
+  available: DouyuGiftCatalogItem[]
+  unavailable: DouyuGiftCatalogItem[]
+} {
+  const available: DouyuGiftCatalogItem[] = []
+  const unavailable: DouyuGiftCatalogItem[] = []
+  for (const item of items) {
+    if (item.available) available.push(item)
+    else unavailable.push(item)
+  }
+  return { available, unavailable }
 }

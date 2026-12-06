@@ -396,6 +396,12 @@
   border-color: var(--line-2);
 }
 
+.studio .gift-chip[data-on='true'] {
+  color: var(--ink);
+  background: var(--chalk);
+  border-color: var(--chalk);
+}
+
 .studio .gift-float-panel .text-input.gift-qty-compact,
 .studio .gift-float-panel .gift-field .text-input.gift-qty-compact {
   flex: none;
@@ -405,11 +411,56 @@
   text-align: center;
 }
 
+.studio .gift-float-purchase-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .studio .gift-float-purchase-inputs {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 10px;
+}
+
+.studio .gift-float-limit-note {
+  font-size: 11px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.studio .gift-tier-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.studio .gift-float-unavailable {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: rgb(255 255 255 / 2%);
+}
+
+.studio .gift-float-unavailable > summary {
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--ash);
+  cursor: pointer;
+  user-select: none;
+}
+
+.studio .gift-float-unavailable > summary:hover {
+  color: var(--chalk);
+}
+
+.studio .gift-float-unavailable .gift-float-list {
+  max-height: 150px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
 }
 
 .studio .gift-float-presets {

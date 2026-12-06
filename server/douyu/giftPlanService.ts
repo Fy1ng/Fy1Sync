@@ -6,6 +6,7 @@ import { validDouyuRoom } from '../platforms/douyuRoom'
 import { abortable, cancelled } from './actionHttp'
 import type { DouyuBackpackGateway } from './backpackGateway'
 import type { DouyuGiftPurchaseGateway, DouyuGiftPurchaseVerified } from './giftPurchaseGateway'
+import { purchaseQuantityAllowed, purchaseWithinOnceLimit } from './giftPurchaseGateway'
 import { giftMoney, inventoryArray, inventoryFields, inventoryInteger, multiplyGiftMoney, parseDouyuInventory } from './inventoryService'
 import type { DouyuGiftBalanceRead, DouyuGiftCatalog, DouyuGiftCatalogItem, DouyuGiftMoney, DouyuGiftPlan, DouyuGiftPlanRow, DouyuGiftReceipt, DouyuGiftResult, DouyuGiftResultRow, DouyuInventoryGiftInput, DouyuInventoryItem, DouyuPurchaseGiftInput } from './inventoryTypes'
 
@@ -186,10 +187,11 @@ export class DouyuGiftPlanService {
     return this.read(accountId, input.room, async signal => {
       const catalog = await this.deps.purchase.readCatalog(input.room, signal)
       const gift = catalog.items.find(item => item.giftId === input.giftId)
-      if (!gift?.available || !gift.unitPrice || (gift.countLimit !== null && gift.countLimit > 0 && input.quantity > gift.countLimit)) throw new DouyuGiftPlanError('price-changed')
+      if (!gift?.available || !gift.unitPrice || !purchaseQuantityAllowed(gift, input.quantity)) throw new DouyuGiftPlanError('price-changed')
       const budget = multiplyGiftMoney(gift.unitPrice, input.quantity * input.repeat)
       const total = multiplyGiftMoney(gift.unitPrice, input.quantity)
       if (!budget || !total) return invalid()
+      if (!purchaseWithinOnceLimit(total, catalog.onceLimit)) throw new DouyuGiftPlanError('price-changed')
       const balance = await this.deps.purchase.readBalance(accountId, input.room, signal)
       const available = balance.balances[budget.currency]
       if (available === null || inventoryInteger(available) === null || available < budget.amountMinor) throw new DouyuGiftPlanError('balance-changed')
@@ -305,7 +307,8 @@ export class DouyuGiftPlanService {
           const catalog = await abortable(this.deps.purchase.readCatalog(plan.public.room, signal), signal)
           this.ensureCurrent(plan, signal)
           const gift = catalog.items.find(item => item.giftId === row.giftId)
-          if (!gift?.available || !equals(gift, plan.gift) || catalog.onceLimit !== plan.onceLimit) throw new DouyuGiftPlanError('price-changed')
+          if (!gift?.available || !equals(gift, plan.gift) || catalog.onceLimit !== plan.onceLimit
+            || !purchaseQuantityAllowed(gift, row.quantity)) throw new DouyuGiftPlanError('price-changed')
           // Reuse the just-verified post-purchase balance on zero-delay consecutive steps
           // and pass preverified snapshots to purchase() to avoid 3x WS auth storms per step.
           const current = lastBalance && plan.public.intervalMs === 0
@@ -314,7 +317,8 @@ export class DouyuGiftPlanService {
           this.ensureCurrent(plan, signal)
           if (current.uid !== plan.uid) throw new DouyuGiftPlanError('account-changed')
           cost = multiplyGiftMoney(row.unitPrice!, row.quantity)
-          if (!cost || balance === null || current.balances[cost.currency] !== balance || balance < cost.amountMinor
+          if (!cost || !purchaseWithinOnceLimit(cost, catalog.onceLimit)) throw new DouyuGiftPlanError('price-changed')
+          if (balance === null || current.balances[cost.currency] !== balance || balance < cost.amountMinor
             || spent + cost.amountMinor > plan.public.budget!.amountMinor) throw new DouyuGiftPlanError('balance-changed')
           verified = { catalog, balance: current }
         }
