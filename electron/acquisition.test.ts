@@ -2771,6 +2771,50 @@ describe('confirmed Douyu selection pin', () => {
     expect(room).toHaveBeenCalledTimes(2)
     h.acquisition.dispose()
   })
+
+  it('recovers auto-upgraded Douyu 2K back to rate=0 if 2K fails on reconnect and stops re-requesting the vanished tier', async () => {
+    const room = vi.fn(async () => ({ ok: true as const, identity: { room: '6979222', inputRoom: '6657' } }))
+    const seed = { rand_str: 'seed', key: 'key', enc_time: 1, is_special: 0, enc_data: 'enc' }
+    const ratesWith2k = [{ rate: 8, name: '2K超高清' }, { rate: 0, name: '原画1080P60' }, { rate: 4, name: '蓝光8M' }]
+    let reject2k = false
+    const requestedRates: string[] = []
+    const h = harness({
+      resolveDouyuRoom: room,
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.includes('getEncryption')) return new Response(JSON.stringify({ error: 0, data: seed }))
+        const rate = new URLSearchParams(String(init?.body)).get('rate') ?? '0'
+        requestedRates.push(rate)
+        if (reject2k && rate === '8') return new Response('forbidden', { status: 403 })
+        return new Response(JSON.stringify({
+          error: 0,
+          data: {
+            rtmp_url: 'https://media.edgesrv.com/live',
+            rtmp_live: `stream_r${rate}.flv`,
+            rate: Number(rate),
+            multirates: ratesWith2k,
+          },
+        }))
+      },
+    })
+    h.logins.cookieHeader.mockImplementation(async (platform) => platform === 'douyu' ? 'acf_uid=1' : '')
+    const initial = await h.acquisition.resolve('6657', 'douyu', 'commentary', undefined, false, undefined, undefined, undefined, true)
+    expect(initial).toMatchObject({ ok: true, stream: { quality: '8' } })
+    expect(requestedRates).toEqual(['0', '8'])
+
+    // Mid-stream 2K becomes forbidden on reconnect: must fall back cleanly to rate=0 and persist rate=0 for subsequent reconnects.
+    reject2k = true
+    requestedRates.length = 0
+    const reconnected = await h.reconnect()
+    reconnected.onRunPublished?.({ url: 'app://app/buffer/session/commentary/gen-2/index.m3u8', generation: 'gen-2', containerRotated: false })
+    expect(requestedRates).toEqual(['8', '0'])
+    expect(h.acquisition.describe('commentary')).toMatchObject({ quality: '0' })
+
+    requestedRates.length = 0
+    await h.reconnect()
+    expect(requestedRates).toEqual(['0'])
+    h.acquisition.dispose()
+  })
 })
 
 describe('audit regressions: signal isolation, release hygiene, YouTube fallback and audio-only readiness', () => {

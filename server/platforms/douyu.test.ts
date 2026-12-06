@@ -398,4 +398,72 @@ describe('Douyu multi-CDN rotation and cookie downgrade transparency', () => {
     }))
     expect(loopback).toMatchObject({ ok: false, failure: { code: 'needs-manual-url' } })
   })
+
+  it('auto-upgrades from default rate=0 to higher 2K超高清 when preferHighestQuality=true, preserves tier across CDN rotation, and falls back silently if rejected', async () => {
+    const ratesWith2k = [
+      { name: '2K超高清', rate: 8 },
+      { name: '原画1080P60', rate: 0 },
+      { name: '蓝光8M', rate: 4 },
+      { name: '超清', rate: 3 },
+    ]
+    const requestedRates: string[] = []
+    const fetch2k = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('getEncryption')) return { error: 0, data: encryption }
+      const params = new URLSearchParams(String(init?.body))
+      const rate = params.get('rate') ?? '0'
+      const cdn = params.get('cdn') ?? ''
+      requestedRates.push(`${cdn}:${rate}`)
+      // Simulate alternate CDN silently downgrading 2K to rate 0; resolver must keep confirmed 2K.
+      const actualRate = cdn === 'tct-h5' ? 0 : Number(rate)
+      return {
+        error: 0,
+        data: {
+          ...play.data,
+          rate: actualRate,
+          rtmp_cdn: cdn || 'ws-h5',
+          rtmp_url: `http://${cdn || 'ws-h5'}.douyucdn.invalid/live`,
+          rtmp_live: `9999_r${actualRate}.flv?sig=1`,
+          cdnsWithName: [{ cdn: 'ws-h5' }, { cdn: 'tct-h5' }],
+          multirates: ratesWith2k,
+        },
+      }
+    })
+
+    const upgraded = await resolveDouyu('9999', deps({ douyuCookie: 'acf_uid=1', preferHighestQuality: true, lineAttempt: 1, fetchJson: fetch2k }))
+    expect(upgraded).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '8',
+        url: 'http://ws-h5.douyucdn.invalid/live/9999_r8.flv?sig=1',
+        notes: [],
+      },
+    })
+    expect(requestedRates).toEqual([':0', ':8', 'tct-h5:8'])
+
+    // With preferHighestQuality=false, stays at default rate=0 without extra 2K probe.
+    requestedRates.length = 0
+    const standard = await resolveDouyu('9999', deps({ douyuCookie: 'acf_uid=1', preferHighestQuality: false, fetchJson: fetch2k }))
+    expect(standard).toMatchObject({ ok: true, stream: { quality: '0', notes: [] } })
+    expect(requestedRates).toEqual([':0'])
+
+    // If the room rejects the opportunistic 2K probe, silently keep the initial rate=0 stream without error or false note.
+    const reject2k = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('getEncryption')) return { error: 0, data: encryption }
+      const rate = new URLSearchParams(String(init?.body)).get('rate') ?? '0'
+      if (rate === '8') return { error: 403, msg: '仅限付费用户观看' }
+      return { error: 0, data: { ...play.data, rate: 0, multirates: ratesWith2k } }
+    })
+    const fallback = await resolveDouyu('9999', deps({ douyuCookie: 'acf_uid=1', preferHighestQuality: true, fetchJson: reject2k }))
+    expect(fallback).toMatchObject({ ok: true, stream: { quality: '0', notes: [] } })
+
+    // HTTP 403/429 StreamFailureError on the opportunistic 2K probe must ALSO keep the working rate=0 stream.
+    const throw2k = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('getEncryption')) return { error: 0, data: encryption }
+      const rate = new URLSearchParams(String(init?.body)).get('rate') ?? '0'
+      if (rate === '8') throw new StreamFailureError({ stage: 'http', code: 'http-403', message: 'HTTP 403', status: 403, source: 'page' })
+      return { error: 0, data: { ...play.data, rate: 0, multirates: ratesWith2k } }
+    })
+    const fallbackOnHttp = await resolveDouyu('9999', deps({ douyuCookie: 'acf_uid=1', preferHighestQuality: true, fetchJson: throw2k }))
+    expect(fallbackOnHttp).toMatchObject({ ok: true, stream: { quality: '0', notes: [] } })
+  })
 })

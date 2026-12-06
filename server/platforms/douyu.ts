@@ -4,6 +4,7 @@ import { StreamFailureError } from '../networkFailure'
 import { createHash } from 'node:crypto'
 import { localMediaHost, mediaChild, mediaEntry } from '../mediaAccess'
 import { formatPlatformDisplayName } from '../../src/core/streamerName'
+import { isDouyuLowerFixedRate, isDouyuQualitySteppedDown } from '../../src/media/quality'
 import { failure, MANUAL_URL_HINT, type QualityOption, type ResolveResult, type ResolverDeps } from './types'
 
 const REFERER = 'https://www.douyu.com/'
@@ -112,7 +113,8 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
   const inputRoom = parseDouyuRoom(input)
   if (!inputRoom) return failure('unsupported-url', '无法从输入中识别斗鱼房间号', '支持 douyu.com/房间号 或数字房间号。个性域名请先在浏览器中复制数字房间号。')
   let roomHint = MANUAL_URL_HINT
-  const requestedRate = !deps.quality || deps.quality === 'auto' ? '0' : deps.quality
+  const isAuto = !deps.quality || deps.quality === 'auto'
+  const requestedRate = isAuto ? '0' : deps.quality!
   if (!/^\d{1,4}$/.test(requestedRate)) return failure('unsupported-url', '所选画质无效', roomHint)
   const cookie = deps.douyuCookie ?? ''
   if (/[\r\n\x00]/.test(cookie)) return failure('restricted', '斗鱼登录信息无效，请重新登录', roomHint)
@@ -138,13 +140,13 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
     | { ok: true; data: Record<string, unknown>; url: URL; cdn?: string }
     | { ok: false; result: ResolveResult }
 
-  const requestPlay = async (requestedCdn: string): Promise<PlayAttempt> => {
+  const requestPlay = async (requestedCdn: string, rate: string): Promise<PlayAttempt> => {
     // Generate tt immediately before each play request. The auth must use that same tt.
     const timestamp = Math.round((deps.now ?? Date.now)() / 1000)
     const body = new URLSearchParams({
       enc_data: encryption.enc_data, tt: String(timestamp), did,
       auth: buildDouyuAuth(room, timestamp, encryption),
-      cdn: requestedCdn, rate: requestedRate, hevc: '0', fa: '0', ive: '0',
+      cdn: requestedCdn, rate, hevc: '0', fa: '0', ive: '0',
     })
     let payload: Record<string, unknown>
     try {
@@ -178,51 +180,104 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
     return { ok: true, data, url, ...(cdn ? { cdn } : {}) }
   }
 
-  const first = await requestPlay('')
+  const readReturnedRate = (data: Record<string, unknown>, fallbackRate: string): string =>
+    typeof data.rate === 'number' && Number.isInteger(data.rate) ? String(data.rate) : fallbackRate
+
+  const readDiamondRates = (value: unknown): Set<string> => new Set(Array.isArray(value) ? value.slice(0, 100).flatMap((raw) => {
+    const item = record(raw)
+    return item.diamondFan === 1 && typeof item.rate === 'number' && Number.isInteger(item.rate) ? [String(item.rate)] : []
+  }) : [])
+
+  const first = await requestPlay('', requestedRate)
   if (!first.ok) return first.result
 
-  const cdns = parseDouyuCdns(first.data.cdnsWithName, first.cdn)
+  const hasCookie = cookie.trim().length > 0
+  let active = first
+  let effectiveRequestedRate = requestedRate
+  let activeReturnedRate = readReturnedRate(first.data, requestedRate)
+
+  // Opportunistic highest-quality upgrade when a Douyu room lists a non-zero tier (e.g. 2K超高清)
+  // above default rate=0 (原画1080P60). Failures or downgrades silently keep the working default play.
+  if (isAuto && deps.preferHighestQuality === true) {
+    const firstQualities = parseDouyuQualities(first.data.multirates)
+    const firstDiamondRates = readDiamondRates(first.data.multirates)
+    const firstAnonCap = firstQualities.findIndex(option => option.id === '4')
+    const firstReturnedIdx = firstQualities.findIndex(option => option.id === activeReturnedRate)
+    const upperBound = firstReturnedIdx >= 0 ? firstReturnedIdx : firstQualities.length
+    const upgradeCandidate = firstQualities.slice(0, upperBound).find((option, index) => {
+      if (option.id === activeReturnedRate) return false
+      if (activeReturnedRate === '0' && isDouyuLowerFixedRate(option.id)) return false
+      if (!hasCookie && ((firstAnonCap > 0 && index < firstAnonCap) || firstDiamondRates.has(option.id))) return false
+      return true
+    })
+    if (upgradeCandidate) {
+      let upgraded: PlayAttempt | undefined
+      try {
+        upgraded = await requestPlay('', upgradeCandidate.id)
+      } catch (error) {
+        const detail = error instanceof StreamFailureError ? record(error.failure.detail) : undefined
+        if ((error instanceof Error && error.name === 'AbortError') || detail?.name === 'AbortError') throw error
+      }
+      if (upgraded?.ok) {
+        const upgradedRate = readReturnedRate(upgraded.data, upgradeCandidate.id)
+        const upgradedQualities = parseDouyuQualities(upgraded.data.multirates)
+        const rankList = upgradedQualities.length ? upgradedQualities : firstQualities
+        const upgradedIdx = rankList.findIndex(option => option.id === upgradedRate)
+        const baselineIdx = rankList.findIndex(option => option.id === activeReturnedRate)
+        const strictlyHigher = upgradedRate !== activeReturnedRate
+          && upgradedIdx >= 0
+          && (baselineIdx < 0 || upgradedIdx < baselineIdx)
+        if (strictlyHigher) {
+          active = upgraded
+          effectiveRequestedRate = upgradedRate
+          activeReturnedRate = upgradedRate
+        }
+      }
+    }
+  }
+
+  const cdns = parseDouyuCdns(active.data.cdnsWithName, active.cdn)
   let lineCount = Math.max(1, cdns.length)
   const targetAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
     ? deps.lineAttempt : 0
-  let active = first
   if (targetAttempt > 0 && cdns.length > 1) {
     const targetCdn = cdns[targetAttempt % cdns.length]!
-    if (targetCdn !== first.cdn) {
-      // Transport/abort/policy errors propagate; only API/payload rejections for the alternate CDN fall back.
-      const rotated = await requestPlay(targetCdn)
+    if (targetCdn !== active.cdn) {
+      // Transport/abort/policy errors propagate; API rejections or silent quality downgrades keep the confirmed tier.
+      const rotated = await requestPlay(targetCdn, effectiveRequestedRate)
       if (rotated.ok) {
-        active = rotated
-        lineCount = Math.max(lineCount, parseDouyuCdns(rotated.data.cdnsWithName, rotated.cdn).length)
+        const rotatedRate = readReturnedRate(rotated.data, effectiveRequestedRate)
+        const rotatedQualities = parseDouyuQualities(rotated.data.multirates)
+        const rankList = rotatedQualities.length ? rotatedQualities : parseDouyuQualities(active.data.multirates)
+        const rotatedIdx = rankList.findIndex(option => option.id === rotatedRate)
+        const currentIdx = rankList.findIndex(option => option.id === activeReturnedRate)
+        const preservesTier = rotatedRate === activeReturnedRate
+          || (rotatedIdx >= 0 && (currentIdx < 0 || rotatedIdx <= currentIdx))
+        if (preservesTier) {
+          active = rotated
+          activeReturnedRate = rotatedRate
+          lineCount = Math.max(lineCount, parseDouyuCdns(rotated.data.cdnsWithName, rotated.cdn).length)
+        }
       }
     }
   }
 
   const { data, url, cdn } = active
   const parsedQualities = parseDouyuQualities(data.multirates)
-  const returnedRate = typeof data.rate === 'number' && Number.isInteger(data.rate) ? String(data.rate) : requestedRate
-  const diamondRates = new Set(Array.isArray(data.multirates) ? data.multirates.slice(0, 100).flatMap((raw) => {
-    const item = record(raw)
-    return item.diamondFan === 1 && typeof item.rate === 'number' && Number.isInteger(item.rate) ? [String(item.rate)] : []
-  }) : [])
+  const returnedRate = activeReturnedRate
+  const diamondRates = readDiamondRates(data.multirates)
   const anonymousCapIndex = parsedQualities.findIndex(option => option.id === '4')
-  const hasCookie = cookie.trim().length > 0
   const qualities = hasCookie ? parsedQualities : parsedQualities.map((option, index) => (
     option.id !== returnedRate && ((anonymousCapIndex > 0 && index < anonymousCapIndex) || diamondRates.has(option.id))
       ? { ...option, requiresLogin: true }
       : option
   ))
   const notes: string[] = []
-  if (returnedRate !== requestedRate) {
+  if (returnedRate !== effectiveRequestedRate) {
     const returnedLabel = qualities.find(option => option.id === returnedRate)?.label ?? '未知画质'
-    const returnedIndex = qualities.findIndex(option => option.id === returnedRate)
-    const requestedIndex = qualities.findIndex(option => option.id === requestedRate)
-    // Rate 0 (original) is always the top tier regardless of multirates list ordering.
-    const hasHigherTier = (
-      requestedRate === '0' && (qualities.some(option => option.id === '0') || returnedIndex > 0)
-    ) || (requestedIndex >= 0 && returnedIndex > requestedIndex)
-    if (hasCookie && hasHigherTier) {
-      const requestedLabel = qualities.find(option => option.id === requestedRate)?.label ?? (requestedRate === '0' ? '原画' : '所选画质')
+    const steppedDown = isDouyuQualitySteppedDown(qualities, returnedRate, effectiveRequestedRate)
+    if (hasCookie && steppedDown) {
+      const requestedLabel = qualities.find(option => option.id === effectiveRequestedRate)?.label ?? (effectiveRequestedRate === '0' ? '原画' : '所选画质')
       notes.push(`请求${requestedLabel}，当前返回${returnedLabel}（请检查斗鱼登录状态是否已失效或该房间画质限制）`)
     } else {
       notes.push(`所选画质不可用，已切换为${returnedLabel}`)

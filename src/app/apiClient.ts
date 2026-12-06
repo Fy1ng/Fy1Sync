@@ -102,10 +102,12 @@ export class ApiClient {
     preferAdaptive?: boolean,
     direct?: DirectStreamOptions,
     excludeVideoCodecs?: YouTubeLowBitrateCodec[],
+    preferHighestQuality?: boolean,
   ): Promise<ApiResult<{ ok: true; stream: ResolvedStream } | { ok: false; failure: ResolveFailure }>> {
     return this.request('resolve', {
       input, platform, ...(role ? { role } : {}), ...(quality ? { quality } : {}),
       ...(preferAdaptive !== undefined ? { preferAdaptive } : {}),
+      ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
       ...(direct ? { direct } : {}),
       ...(excludeVideoCodecs?.length ? { excludeVideoCodecs } : {}),
     })

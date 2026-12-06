@@ -258,4 +258,37 @@ describe('Douyin stream resolution', () => {
       })
     }
   })
+
+  it('caps auto selection at <= 1080p when preferHighestQuality is false and falls back when heights are missing', async () => {
+    const room = syntheticDouyinRoom()
+    const parsed = JSON.parse(room.stream_url.live_core_sdk_data.pull_data.stream_data)
+    room.stream_url.live_core_sdk_data.pull_data.options.qualities = [
+      { sdk_key: 'uhd', name: '4K', level: 5, resolution: '3840x2160' },
+      { sdk_key: 'origin', name: '原画', level: 4, resolution: '1920x1080' },
+      { sdk_key: 'sd', name: '标清', level: 2, resolution: '1280x720' },
+    ]
+    parsed.data.uhd = {
+      main: {
+        flv: 'https://media.douyincdn.com/fixture-4k.flv',
+        hls: 'https://media.douyincdn.com/fixture-4k.m3u8',
+        sdk_params: JSON.stringify({ VCodec: 'h264', vbitrate: 18000, gop_duration: 2 }),
+      },
+    }
+    room.stream_url.live_core_sdk_data.pull_data.stream_data = JSON.stringify(parsed)
+
+    const highest = await resolveDouyin('100', deps({ preferHighestQuality: true, fetchText: async () => syntheticDouyinPage(room) }))
+    expect(highest).toMatchObject({ ok: true, stream: { quality: 'uhd' } })
+
+    const capped = await resolveDouyin('100', deps({ preferHighestQuality: false, fetchText: async () => syntheticDouyinPage(room) }))
+    expect(capped).toMatchObject({ ok: true, stream: { quality: 'origin' } })
+
+    // When heights are unknown on all tiers, preferHighestQuality=false still resolves cleanly to the top tier.
+    const unknownHeightRoom = syntheticDouyinRoom()
+    unknownHeightRoom.stream_url.live_core_sdk_data.pull_data.options.qualities = [
+      { sdk_key: 'origin', name: '原画', level: 4 },
+      { sdk_key: 'sd', name: '标清', level: 2 },
+    ] as unknown as typeof unknownHeightRoom.stream_url.live_core_sdk_data.pull_data.options.qualities
+    const fallback = await resolveDouyin('100', deps({ preferHighestQuality: false, fetchText: async () => syntheticDouyinPage(unknownHeightRoom) }))
+    expect(fallback).toMatchObject({ ok: true, stream: { quality: 'origin' } })
+  })
 })

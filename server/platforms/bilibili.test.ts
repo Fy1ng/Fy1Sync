@@ -910,4 +910,88 @@ describe('Bilibili actual upstream quality', () => {
       vi.useRealTimers()
     }
   })
+
+  it('auto-upgrades above 10000 to highest playable non-Dolby tier when preferHighestQuality=true, and skips extra probe on anonymous capped rooms', async () => {
+    const makePayload = (deliveredQn: number, acceptQn: number[], dolby = false) => ({
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [
+              { qn: 30000, desc: '杜比' },
+              { qn: 20000, desc: '4K' },
+              { qn: 10000, desc: '原画' },
+              { qn: 400, desc: '蓝光' },
+            ],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [{
+                  codec_name: 'avc',
+                  current_qn: deliveredQn,
+                  accept_qn: acceptQn,
+                  ...(dolby ? { dolby_type: 1 } : {}),
+                  base_url: `/live_${deliveredQn}.m3u8`,
+                  url_info: [{ host: 'https://cdn.bilivideo.com' }],
+                }],
+              }],
+            }],
+          },
+        },
+      },
+    })
+
+    const fetchSigned = vi.fn(async (url: string) => {
+      const qn = Number(new URL(url).searchParams.get('qn'))
+      return makePayload(qn >= 20000 ? 20000 : 10000, [400, 10000, 20000, 30000])
+    })
+    const upgraded = await resolveBilibili('12345', {
+      ...dependencies(undefined, {}),
+      preferHighestQuality: true,
+      cookieHeader: async () => 'SESSDATA=valid-token',
+      fetchJson: fetchSigned,
+    })
+    expect(upgraded).toMatchObject({ ok: true, stream: { quality: '20000', url: 'https://cdn.bilivideo.com/live_20000.m3u8' } })
+    expect(fetchSigned).toHaveBeenCalledTimes(2)
+
+    // Anonymous room capped at 400 advertising 10000/20000 must NOT issue a wasted second probe.
+    const fetchAnon = vi.fn(async () => makePayload(400, [400, 10000, 20000]))
+    const anon = await resolveBilibili('12345', {
+      ...dependencies(undefined, {}),
+      preferHighestQuality: true,
+      fetchJson: fetchAnon,
+    })
+    expect(anon).toMatchObject({ ok: true, stream: { quality: '400' } })
+    expect(fetchAnon).toHaveBeenCalledTimes(1)
+
+    // When highest candidate (25000) throws HTTP 403 StreamFailureError, try the next higher tier (20000),
+    // and if all upgrade probes throw HTTP 403/429, preserve the already-succeeded 10000 stream.
+    const fetchSecondBest = vi.fn(async (url: string) => {
+      const qn = Number(new URL(url).searchParams.get('qn'))
+      if (qn === 25000) throw new StreamFailureError({ stage: 'http', code: 'http-403', message: 'HTTP 403', status: 403, source: 'page' })
+      return makePayload(qn >= 20000 ? 20000 : 10000, [400, 10000, 20000, 25000])
+    })
+    const secondBest = await resolveBilibili('12345', {
+      ...dependencies(undefined, {}),
+      preferHighestQuality: true,
+      cookieHeader: async () => 'SESSDATA=valid-token',
+      fetchJson: fetchSecondBest,
+    })
+    expect(secondBest).toMatchObject({ ok: true, stream: { quality: '20000', url: 'https://cdn.bilivideo.com/live_20000.m3u8' } })
+
+    const fetchAllUpgradeDenied = vi.fn(async (url: string) => {
+      const qn = Number(new URL(url).searchParams.get('qn'))
+      if (qn > 10000) throw new StreamFailureError({ stage: 'http', code: 'http-429', message: 'HTTP 429', status: 429, source: 'page' })
+      return makePayload(10000, [400, 10000, 20000, 25000])
+    })
+    const keptBase = await resolveBilibili('12345', {
+      ...dependencies(undefined, {}),
+      preferHighestQuality: true,
+      cookieHeader: async () => 'SESSDATA=valid-token',
+      fetchJson: fetchAllUpgradeDenied,
+    })
+    expect(keptBase).toMatchObject({ ok: true, stream: { quality: '10000', url: 'https://cdn.bilivideo.com/live_10000.m3u8' } })
+  })
 })

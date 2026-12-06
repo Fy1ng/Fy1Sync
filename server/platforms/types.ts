@@ -143,6 +143,8 @@ export type ResolverDeps = {
   fetchBilibiliAnchorName?: (uid: string) => Promise<string | null>
   quality?: string
   preferAdaptive?: boolean
+  /** Global default quality preference: true picks highest available tier across platforms; false caps auto-selection to <=1080p/standard original. */
+  preferHighestQuality?: boolean
   /** Explicitly opt into low-bitrate YouTube codec ranking (AV1/VP9). Default false preserves S2 fast-start. */
   preferLowBitrateCodec?: boolean
   /** False in software decode mode so VP9 is ranked ahead of heavier software AV1. */

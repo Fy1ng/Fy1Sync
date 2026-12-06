@@ -368,16 +368,29 @@ export async function resolveYouTube(input: string, deps: ResolverDeps): Promise
 
   const hlsFormats = youtubeFormats(info).filter(available)
   const fullHls = preferLowBitrate || deps.hlsOnly === true
+  const includeHigherFpsSameHeight = deps.preferHighestQuality === true && deps.preferAdaptive === true && !rankLowBitrate && !deps.hlsOnly
+  const bestMuxedHeight = hlsFormats[0]?.height ?? 0
+  const bestMuxedFpsAtBestHeight = hlsFormats.filter(f => f.height === bestMuxedHeight).reduce((max, f) => Math.max(max, f.fps), 0)
   const allSeparatedHls = youtubeSeparatedHlsFormats(info, 0, rankLowBitrate, true, preferHardwareCodecs).filter(available)
   const separatedHlsFormats = fullHls
     ? allSeparatedHls
-    : allSeparatedHls.filter(format => format.height > (hlsFormats[0]?.height ?? 0))
+    : allSeparatedHls.filter(format =>
+      format.height > bestMuxedHeight
+      || (includeHigherFpsSameHeight && format.height === bestMuxedHeight && format.fps > bestMuxedFpsAtBestHeight),
+    )
   const allHlsFormats = [...hlsFormats, ...separatedHlsFormats]
     .sort((a, b) => b.height - a.height || b.fps - a.fps || b.tbr - a.tbr)
   const bestHlsHeight = allHlsFormats[0]?.height ?? 0
+  const bestHlsFpsAtBestHeight = allHlsFormats.filter(f => f.height === bestHlsHeight).reduce((max, f) => Math.max(max, f.fps), 0)
   let adaptiveFormats = deps.hlsOnly
     ? []
-    : youtubeAdaptiveFormats(info, bestHlsHeight, rankLowBitrate, true, preferHardwareCodecs).filter(available)
+    : (includeHigherFpsSameHeight
+      ? youtubeAdaptiveFormats(info, 0, rankLowBitrate, true, preferHardwareCodecs)
+          .filter(format => available(format) && (
+            format.height > bestHlsHeight
+            || (format.height === bestHlsHeight && format.fps > bestHlsFpsAtBestHeight)
+          ))
+      : youtubeAdaptiveFormats(info, bestHlsHeight, rankLowBitrate, true, preferHardwareCodecs).filter(available))
   if (!allHlsFormats.length && !adaptiveFormats.length) return formatFailure(info)
 
   const sortCandidates = (list: YouTubeFormat[]): YouTubeFormat[] => [...list].sort((a, b) => {

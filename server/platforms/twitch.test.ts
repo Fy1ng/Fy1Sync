@@ -246,4 +246,25 @@ describe('Twitch upstream quality selection', () => {
       expect(unpairedResult.stream.qualities).toBeUndefined()
     }
   })
+
+  it('caps auto-selection at <=1080p when preferHighestQuality=false and keeps highest tier when true', async () => {
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1440p60",NAME="1440p60 (source)",AUTOSELECT=YES,DEFAULT=YES',
+      '#EXT-X-STREAM-INF:BANDWIDTH=10000000,RESOLUTION=2560x1440,FRAME-RATE=60,VIDEO="1440p60"',
+      'https://video.ttvnw.net/1440p60.m3u8',
+      '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1080p60",NAME="1080p60",AUTOSELECT=YES,DEFAULT=NO',
+      '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60,VIDEO="1080p60"',
+      'https://video.ttvnw.net/1080p60.m3u8',
+    ].join('\n')
+    const baseDeps = () => {
+      const d = dependencies()
+      d.fetchPlaylist = vi.fn(async () => ({ text: master, finalUrl: 'https://video.ttvnw.net/master.m3u8' }))
+      return d
+    }
+    const capped = await resolveTwitch('fixture_channel', { ...baseDeps(), preferHighestQuality: false })
+    expect(capped).toMatchObject({ ok: true, stream: { quality: '1080p60' } })
+    const highest = await resolveTwitch('fixture_channel', { ...baseDeps(), preferHighestQuality: true })
+    expect(highest).toMatchObject({ ok: true, stream: { quality: '1440p60' } })
+  })
 })

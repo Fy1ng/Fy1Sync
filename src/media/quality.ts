@@ -69,6 +69,36 @@ export function qualityDisplayLabel(
   return fallback ?? (qualityId === '0' ? '原画' : qualityId ?? '所选画质')
 }
 
+const DOUYU_LOWER_FIXED_RATE = /^[1-4]$/
+
+export function isDouyuLowerFixedRate(rateId: string): boolean {
+  return DOUYU_LOWER_FIXED_RATE.test(rateId)
+}
+
+/**
+ * Shared Douyu downgrade check: rate `0` (原画) is NOT necessarily index 0 when a room advertises
+ * a higher non-zero tier such as `2K超高清` (e.g. rate `8`), whereas fixed rates `1..4` are always
+ * lower tiers even if upstream returns `multirates` out of order.
+ */
+export function isDouyuQualitySteppedDown(
+  qualities: readonly Pick<SourceQualityOption, 'id'>[] | undefined,
+  actualId: string | undefined,
+  requestedId = '0',
+): boolean {
+  if (!actualId || actualId === requestedId) return false
+  const list = qualities ?? []
+  if (list.length === 0) return requestedId === '0' && actualId !== '0'
+  const actualIndex = list.findIndex(option => option.id === actualId)
+  const requestedIndex = list.findIndex(option => option.id === requestedId)
+  if (requestedId === '0') {
+    if (isDouyuLowerFixedRate(actualId) && (requestedIndex >= 0 || actualIndex > 0)) return true
+    if (actualIndex === 0) return false
+    if (requestedIndex >= 0) return actualIndex > requestedIndex
+    return actualIndex > 0
+  }
+  return requestedIndex >= 0 && actualIndex > requestedIndex
+}
+
 export function pickHevcFallbackQuality(
   qualities: readonly SourceQualityOption[] | undefined,
   excludedIds: ReadonlySet<string>,
@@ -79,10 +109,13 @@ export function pickHevcFallbackQuality(
     return preferredId
   }
   const eligible = list.filter(option => !excludedIds.has(option.id) && !option.requiresLogin)
-  const pick = eligible.find(option => option.videoCodec !== 'hevc' && !option.vip && (option.height ?? 0) < 2160 && option.audioCodec !== 'eac3')
-    ?? eligible.find(option => option.videoCodec !== 'hevc' && option.audioCodec !== 'eac3')
-    ?? eligible.find(option => option.videoCodec !== 'hevc')
-    ?? eligible.find(option => option.videoCodec === 'hevc' && !option.hdr && !option.vip && (option.height ?? 0) < 2160)
+  const is4k = (option: SourceQualityOption) => (option.height ?? 0) >= 2160 || /(?:^|[^a-z0-9])(?:4k|2160p)(?:[^a-z0-9]|$)/i.test(option.label)
+  const pick = eligible.find(option => option.videoCodec !== 'hevc' && !option.vip && !is4k(option) && option.audioCodec !== 'eac3')
+    ?? eligible.find(option => option.videoCodec !== 'hevc' && !option.vip && option.audioCodec !== 'eac3')
+    ?? eligible.find(option => option.videoCodec !== 'hevc' && !option.vip)
+    ?? eligible.find(option => option.videoCodec === 'hevc' && !option.hdr && !option.vip && !is4k(option))
+    ?? eligible.find(option => !option.vip && !is4k(option))
+    ?? eligible.find(option => !option.vip)
     ?? eligible[0]
   return pick?.id ?? null
 }

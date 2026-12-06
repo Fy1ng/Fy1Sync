@@ -25,7 +25,7 @@ import { streamFailureHint } from '../../server/networkFailure'
 import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
 import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
 import { isHlsNonDecodeMediaError, type MediaError } from '../media/hlsController'
-import { detectUnsupportedYoutubeCodecs } from '../media/quality'
+import { detectUnsupportedYoutubeCodecs, isDouyuQualitySteppedDown } from '../media/quality'
 import { ErrorActionRow } from '../ui/ErrorDetails'
 import { bufferStatusText } from '../ui/bufferStatus'
 import { refreshLoginStatus } from './login/status'
@@ -529,6 +529,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         }
       }
       const youtubeQuality = parsed.platform === 'youtube' ? youtubeResolveQuality(session.settings) : null
+      const preferHighestQuality = session.settings.autoHighestQuality
       const excludeVideoCodecs = parsed.platform === 'youtube' ? detectUnsupportedYoutubeCodecs() : []
       const result = excludeVideoCodecs.length > 0
         ? await apiClient.resolve(
@@ -536,11 +537,14 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
             youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
             hasDirectOptions(direct) ? direct : undefined,
             excludeVideoCodecs,
+            preferHighestQuality,
           )
         : await apiClient.resolve(
             parsed.url, parsed.platform, role, youtubeQuality?.quality,
             youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
-            ...(hasDirectOptions(direct) ? [direct] : []),
+            hasDirectOptions(direct) ? direct : undefined,
+            undefined,
+            preferHighestQuality,
           )
       if (generation !== session.sourceRevision(role)) return false
       if (!result.ok) {
@@ -595,7 +599,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       }
       const stream = result.value.stream
       const hasNotes = Boolean(stream.notes?.length)
-      const steppedDown = (stream.platform === 'douyu' && stream.quality !== undefined && stream.quality !== '0')
+      const steppedDown = (stream.platform === 'douyu' && isDouyuQualitySteppedDown(stream.qualities, stream.quality))
         || (stream.platform === 'bilibili' && stream.quality !== undefined && Number(stream.quality) > 0 && Number(stream.quality) < 10000)
       const sharedDouyin = parsed.platform === 'douyin' && parseDouyinInput(parsed.url)?.kind !== 'room'
       const webRoom = sharedDouyin ? douyinDanmakuRoom({ input: parsed.url, danmakuRoom: stream.danmakuRoom })?.slice('douyin:'.length) : null

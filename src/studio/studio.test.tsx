@@ -673,7 +673,7 @@ describe('the studio', () => {
       await flush()
     })
     await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
-    expect(resolveSpy).toHaveBeenLastCalledWith('https://live.bilibili.com/1001', 'bilibili', 'official', undefined, true)
+    expect(resolveSpy).toHaveBeenLastCalledWith('https://live.bilibili.com/1001', 'bilibili', 'official', undefined, true, undefined, undefined, true)
 
     // Swapping mainRole to commentary and rebinding reloadMain immediately reloads commentary via the new key.
     await act(async () => {
@@ -690,7 +690,7 @@ describe('the studio', () => {
       await flush()
     })
     await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2))
-    expect(resolveSpy).toHaveBeenLastCalledWith('6979222', 'douyu', 'commentary', undefined, true)
+    expect(resolveSpy).toHaveBeenLastCalledWith('6979222', 'douyu', 'commentary', undefined, true, undefined, undefined, true)
   })
 
   it('consumes a recorded key before player dispatch and immediately uses the new binding and tooltip', async () => {

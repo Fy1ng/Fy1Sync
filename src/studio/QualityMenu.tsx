@@ -15,7 +15,7 @@ import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
 import { SOURCE_ROLES, type MediaDescriptor, type SourceRole } from '../core/types'
-import { activeQualityLabel, sourceQualityUnavailable } from '../media/quality'
+import { activeQualityLabel, isDouyuQualitySteppedDown, sourceQualityUnavailable } from '../media/quality'
 import { Popover, usePopover } from './kit'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 import { isLoginPlatformKey, useLoginStatus } from './login/status'
@@ -229,7 +229,7 @@ export function deriveQualityDowngradeNotice(input: {
       option => !option.vip && !sourceQualityUnavailable(option, true, selected),
     )
     const platformSteppedDown = platform !== null && STEPDOWN_PLATFORMS.has(platform) && (
-      (platform === 'douyu' && selected !== '0')
+      (platform === 'douyu' && isDouyuQualitySteppedDown(sourced, selected))
       || (platform === 'bilibili' && Number(selected) > 0 && Number(selected) < 10000)
     )
     if (topHigher && platformSteppedDown) {

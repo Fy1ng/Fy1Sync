@@ -1097,7 +1097,7 @@ describe('the add form', () => {
     fireEvent.click(screen.getByRole('radio', { name: '哔哩哔哩' }))
     fireEvent.submit(field.closest('form')!)
     await flush()
-    expect(invoke).toHaveBeenCalledWith('openStreamSession', { input: '6979222', platform: 'bilibili' })
+    expect(invoke).toHaveBeenCalledWith('openStreamSession', { input: '6979222', platform: 'bilibili', preferHighestQuality: true })
     expect(onAddingChange).toHaveBeenCalledWith(false)
     expect(windowFor(ID_2)).not.toBeNull()
   })
@@ -1110,7 +1110,7 @@ describe('the add form', () => {
     fireEvent.click(screen.getByRole('radio', { name: '虎牙' }))
     fireEvent.submit(field.closest('form')!)
     await flush()
-    expect(invoke).toHaveBeenCalledWith('openStreamSession', { input: 'kpl', platform: 'huya' })
+    expect(invoke).toHaveBeenCalledWith('openStreamSession', { input: 'kpl', platform: 'huya', preferHighestQuality: true })
   })
 
   it('shows the backend refusal and stays open', async () => {
@@ -1123,7 +1123,7 @@ describe('the add form', () => {
     fireEvent.change(field, { target: { value: 'https://www.twitch.tv/abc' } })
     fireEvent.submit(field.closest('form')!)
     await flush()
-    expect(invoke).toHaveBeenCalledWith('openStreamSession', { input: 'https://www.twitch.tv/abc' })
+    expect(invoke).toHaveBeenCalledWith('openStreamSession', { input: 'https://www.twitch.tv/abc', preferHighestQuality: true })
     expect(screen.getByRole('alert')).toHaveTextContent('已达到当前直播会话资源上限')
     expect(onAddingChange).not.toHaveBeenCalledWith(false)
   })

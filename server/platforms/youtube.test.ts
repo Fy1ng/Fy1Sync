@@ -505,4 +505,36 @@ describe('YouTube explicit low-bitrate codec preference (AV1/VP9)', () => {
     }))
     expect(withoutVp9).toMatchObject({ ok: true, stream: { quality: '399', videoCodec: 'av1', adaptive: { videoContainer: 'mp4', height: 1080 } } })
   })
+
+  it('prefers higher-FPS adaptive over lower-FPS HLS at the same max height when preferHighestQuality and preferAdaptive are true', async () => {
+    const hls2160p30WithAdaptive2160p60 = {
+      id: 'abcdefghijk',
+      is_live: true,
+      live_status: 'is_live',
+      formats: [
+        { format_id: '313-hls', protocol: 'm3u8_native', ext: 'mp4', height: 2160, fps: 30, tbr: 15000, vcodec: 'avc1.640033', acodec: 'mp4a.40.2', url: 'https://manifest.googlevideo.com/2160p30.m3u8' },
+        { format_id: '140', protocol: 'https', ext: 'm4a', height: 0, fps: 0, tbr: 128, vcodec: 'none', acodec: 'mp4a.40.2', url: 'https://rr1.googlevideo.com/videoplayback?itag=140' },
+        { format_id: '315', protocol: 'https', ext: 'webm', height: 2160, fps: 60, tbr: 22000, vcodec: 'vp9', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=315' },
+      ],
+    }
+
+    const bestPick = await resolveYouTube('youtu.be/abcdefghijk', deps({
+      preferAdaptive: true,
+      preferHighestQuality: true,
+      runYtDlp: async () => hls2160p30WithAdaptive2160p60,
+    }))
+    expect(bestPick).toMatchObject({
+      ok: true,
+      stream: { quality: '315', adaptive: { height: 2160 } },
+    })
+
+    const defaultPick = await resolveYouTube('youtu.be/abcdefghijk', deps({
+      preferAdaptive: true,
+      runYtDlp: async () => hls2160p30WithAdaptive2160p60,
+    }))
+    expect(defaultPick).toMatchObject({
+      ok: true,
+      stream: { quality: '313-hls', kind: 'hls' },
+    })
+  })
 })

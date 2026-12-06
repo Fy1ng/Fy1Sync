@@ -781,4 +781,27 @@ describe('Huya resolver token fallback and media boundary', () => {
       },
     })
   })
+
+  it('auto-selects non-VIP 4K when preferHighestQuality=true (skipping VIP 4K) and keeps conservative selection when false', async () => {
+    const roomWith4k = async () => page({}, [sampleLine()], [
+      { iBitRate: 22000, sDisplayName: '4KVIP', iCodecType: 1 },
+      { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+      { iBitRate: 10000, sDisplayName: '2K', iCodecType: 1 },
+      { iBitRate: 0, sDisplayName: '原画', iCodecType: 0 },
+    ])
+    const highest = await resolveHuya('825801', deps({ preferHighestQuality: true, fetchText: roomWith4k }))
+    expect(highest).toMatchObject({ ok: true, stream: { quality: '20000', videoCodec: 'hevc' } })
+
+    const conservative = await resolveHuya('825801', deps({ preferHighestQuality: false, fetchText: roomWith4k }))
+    expect(conservative).toMatchObject({ ok: true, stream: { quality: '10000' } })
+
+    // When a room reuses the same iBitRate for 4K HEVC and normal AVC, preferHighestQuality=true must not clobber the AVC tier.
+    const sameRateRoom = async () => page({}, [sampleLine()], [
+      { iBitRate: 0, sDisplayName: '4K', iCodecType: 1, iHEVCBitRate: 20000 },
+      { iBitRate: 0, sDisplayName: '原画', iCodecType: 0 },
+    ])
+    const sameRateResolved = await resolveHuya('825801', deps({ preferHighestQuality: true, fetchText: sameRateRoom }))
+    expect(sameRateResolved).toMatchObject({ ok: true, stream: { quality: '0' } })
+    if (sameRateResolved.ok) expect(sameRateResolved.stream.videoCodec).toBeUndefined()
+  })
 })

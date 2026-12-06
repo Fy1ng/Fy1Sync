@@ -48,7 +48,7 @@ import { HardwareAccelerationError, type HardwareAccelerationService } from '../
 import { sanitizeStreamerName } from '../src/core/streamerName'
 
 export interface AcquisitionService {
-  resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions, confirmedRoom?: string, excludeVideoCodecs?: YouTubeLowBitrateCodec[]): Promise<ResolveResult>
+  resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions, confirmedRoom?: string, excludeVideoCodecs?: YouTubeLowBitrateCodec[], preferHighestQuality?: boolean): Promise<ResolveResult>
   switchQuality(role: SourceRole, quality: string): Promise<ResolveResult>
   stop(role: SourceRole, expected?: { expectedProducerId?: number; expectedBufferGeneration?: number; expectedUrl?: string }): Promise<void>
   subscribe(listener: (state: BufferState) => void): () => void
@@ -589,7 +589,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             }
           }
           case 'resolve': {
-            if (!fields(args, ['input'], ['platform', 'role', 'quality', 'preferAdaptive', 'direct', 'excludeVideoCodecs'])) return fail('invalid-arguments', '媒体解析参数无效')
+            if (!fields(args, ['input'], ['platform', 'role', 'quality', 'preferAdaptive', 'preferHighestQuality', 'direct', 'excludeVideoCodecs'])) return fail('invalid-arguments', '媒体解析参数无效')
             if (typeof args.input !== 'string' || args.input.trim().length === 0) {
               return fail('missing-input', '缺少要解析的地址或频道名')
             }
@@ -600,6 +600,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (args.input.length > MAX_MEDIA_INPUT_LENGTH || (args.platform !== undefined && !isPlatform(args.platform))
               || (args.role !== undefined && !isRole(args.role))
               || (args.preferAdaptive !== undefined && typeof args.preferAdaptive !== 'boolean')
+              || (args.preferHighestQuality !== undefined && typeof args.preferHighestQuality !== 'boolean')
               || (args.quality !== undefined && (typeof args.quality !== 'string' || args.quality.length > 128))) {
               return fail('invalid-arguments', '媒体地址过长或平台参数无效')
             }
@@ -617,17 +618,20 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (directOptions && detectPlatform(input, args.platform as PlatformKind | undefined) !== 'direct') {
               return fail('invalid-arguments', '仅纯直播流直链支持自定义请求头与名称')
             }
+            const preferHighestQuality = args.preferHighestQuality as boolean | undefined
             if (deps.acquisition) {
               const role = args.role as SourceRole ?? 'official'
               const platform = args.platform as PlatformKind | undefined
               const quality = args.quality as string | undefined
-              const resolved = excludeVideoCodecs
-                ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions, undefined, excludeVideoCodecs)
-                : directOptions
-                  ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions)
-                  : args.preferAdaptive !== undefined
-                    ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean)
-                    : await deps.acquisition.resolve(input, platform, role, quality)
+              const resolved = preferHighestQuality !== undefined
+                ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions, undefined, excludeVideoCodecs, preferHighestQuality)
+                : excludeVideoCodecs
+                  ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions, undefined, excludeVideoCodecs)
+                  : directOptions
+                    ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions)
+                    : args.preferAdaptive !== undefined
+                      ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean)
+                      : await deps.acquisition.resolve(input, platform, role, quality)
               return { ok: true, value: sanitizedFailure(resolved) }
             }
             if (fixturePath(input) && (args.platform === undefined || args.platform === 'direct')) {
@@ -645,6 +649,9 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             }
             const resolverDeps = {
               ...createResolverDeps(deps.proxy, register, deps.fetchImpl),
+              ...(args.quality ? { quality: args.quality as string } : {}),
+              ...(args.preferAdaptive !== undefined ? { preferAdaptive: args.preferAdaptive as boolean } : {}),
+              ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
               resolveDouyuRoom: resolveRoom,
               fetchBilibiliAnchorName: (uid: string) => fetchBilibiliAnchor(uid),
               ...(directOptions?.headers ? { directHeaders: directOptions.headers } : {}),

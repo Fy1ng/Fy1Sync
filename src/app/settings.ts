@@ -74,9 +74,11 @@ export interface AppSettings {
   detectWindowSeconds: number
   seekThresholdSeconds: number
   sidebarVisible: boolean
-  /** Prefer optional YouTube adaptive qualities when the token provider is available. */
+  /** Global default quality preference: true picks highest available across platforms; false caps auto-load to <=1080p/standard original. */
+  autoHighestQuality: boolean
+  /** Legacy synchronized flag retained for serialized settings compatibility. */
   preferAdaptive: boolean
-  /** Preferred default YouTube live quality ceiling ('1080p', '1440p', or 'highest'). */
+  /** Legacy synchronized YouTube preference retained for serialized settings compatibility. */
   youtubeDefaultQuality: YouTubeDefaultQuality
   cameraUpscale: CameraUpscaleTier
   /**
@@ -121,9 +123,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   detectWindowSeconds: 3,
   seekThresholdSeconds: 2,
   sidebarVisible: true,
-  // On: YouTube's adaptive formats are where 1440p and up live; the HLS ladder stops lower.
+  autoHighestQuality: true,
   preferAdaptive: true,
-  youtubeDefaultQuality: '1440p',
+  youtubeDefaultQuality: 'highest',
   cameraUpscale: 'performance',
   douyuWrites: false,
 }
@@ -186,12 +188,14 @@ export function mergeSettings(raw: unknown): AppSettings {
     ? normalizeBasicClockRoi(stored.basicClockRoi)
     : normalizeBasicClockRoi(legacyRois?.official) ?? normalizeBasicClockRoi(legacyRois?.commentary)
 
-  const preferAdaptive = boolean(stored.preferAdaptive, defaults.preferAdaptive)
-  const youtubeDefaultQuality: YouTubeDefaultQuality = stored.youtubeDefaultQuality === '1080p'
-    || stored.youtubeDefaultQuality === '1440p'
-    || stored.youtubeDefaultQuality === 'highest'
-    ? stored.youtubeDefaultQuality
-    : preferAdaptive ? defaults.youtubeDefaultQuality : '1080p'
+  const autoHighestQuality = typeof stored.autoHighestQuality === 'boolean'
+    ? stored.autoHighestQuality
+    : stored.youtubeDefaultQuality === '1080p'
+      || (stored.youtubeDefaultQuality === undefined && stored.preferAdaptive === false)
+      ? false
+      : defaults.autoHighestQuality
+  const preferAdaptive = autoHighestQuality
+  const youtubeDefaultQuality: YouTubeDefaultQuality = autoHighestQuality ? 'highest' : '1080p'
 
   return {
     volume: {
@@ -242,6 +246,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     detectWindowSeconds: stored.detectWindowSeconds === 2 ? 2 : 3,
     seekThresholdSeconds: clamp(stored.seekThresholdSeconds, 0.2, 2, 2),
     sidebarVisible: boolean(stored.sidebarVisible, defaults.sidebarVisible),
+    autoHighestQuality,
     preferAdaptive,
     youtubeDefaultQuality,
     cameraUpscale: stored.cameraUpscale === 'off' || stored.cameraUpscale === 'performance' || stored.cameraUpscale === 'quality'
@@ -279,13 +284,21 @@ export function saveSettings(settings: AppSettings, storage?: SettingsStorage): 
   }
 }
 
-/** Map the user's YouTube default quality preference to resolver parameters. */
+/** Map the user's global quality preference (or legacy YouTube fields) to YouTube resolver parameters. */
 export function youtubeResolveQuality(
-  settings: Pick<AppSettings, 'youtubeDefaultQuality' | 'preferAdaptive'>,
+  settings: Partial<Pick<AppSettings, 'autoHighestQuality' | 'youtubeDefaultQuality' | 'preferAdaptive'>>,
 ): { quality?: string; preferAdaptive?: boolean } {
+  if (typeof settings.autoHighestQuality === 'boolean') {
+    return settings.autoHighestQuality
+      ? { preferAdaptive: true }
+      : { quality: '1080p', preferAdaptive: false }
+  }
   if (settings.youtubeDefaultQuality === '1080p') return { quality: '1080p', preferAdaptive: false }
   if (settings.youtubeDefaultQuality === 'highest') return { preferAdaptive: true }
-  return { quality: '1440p', preferAdaptive: true }
+  if (settings.youtubeDefaultQuality === '1440p') return { quality: '1440p', preferAdaptive: true }
+  return settings.preferAdaptive === false
+    ? { quality: '1080p', preferAdaptive: false }
+    : { preferAdaptive: true }
 }
 
 function safeLocalStorage(): SettingsStorage | null {

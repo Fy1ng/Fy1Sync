@@ -411,10 +411,19 @@ export function openInputFor(
   text: string,
   roomPlatform: RoomPlatform,
   direct?: DirectStreamOptions,
-  youtubeSettings?: Pick<AppSettings, 'youtubeDefaultQuality' | 'preferAdaptive'>,
+  qualitySettings?: Partial<Pick<AppSettings, 'autoHighestQuality' | 'youtubeDefaultQuality' | 'preferAdaptive'>>,
 ): OpenStreamInput {
+  const preferHighestQuality = typeof qualitySettings?.autoHighestQuality === 'boolean'
+    ? qualitySettings.autoHighestQuality
+    : undefined
   const typed = parseRoomInput(text)
-  if (typed) return { input: typed.room, platform: typed.platform ?? roomPlatform }
+  if (typed) {
+    return {
+      input: typed.room,
+      platform: typed.platform ?? roomPlatform,
+      ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+    }
+  }
   const trimmed = text.trim()
   const isRtmp = isRtmpScheme(trimmed)
   const effectiveDirect = isRtmp
@@ -431,15 +440,19 @@ export function openInputFor(
   }
   if (parsed.ok && parsed.platform === 'youtube') {
     const excludeVideoCodecs = detectUnsupportedYoutubeCodecs()
-    const resolved = youtubeSettings ? youtubeResolveQuality(youtubeSettings) : null
+    const resolved = qualitySettings ? youtubeResolveQuality(qualitySettings) : null
     return {
       input: trimmed,
       ...(resolved?.quality ? { quality: resolved.quality } : {}),
       ...(resolved?.preferAdaptive ? { preferAdaptive: true } : {}),
+      ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
       ...(excludeVideoCodecs.length > 0 ? { excludeVideoCodecs } : {}),
     }
   }
-  return { input: trimmed }
+  return {
+    input: trimmed,
+    ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+  }
 }
 
 function AddStreamForm({

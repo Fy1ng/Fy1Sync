@@ -172,9 +172,16 @@ export async function resolveTwitch(
   const options = rawOptions && selectedMatch?.preserveId
     ? rawOptions.map(option => option === selectedMatch.option ? { ...option, id: selectedMatch.preserveId! } : option)
     : rawOptions
+  const autoSelected = options
+    ? (deps.preferHighestQuality === false
+      ? options.find(option => option.height !== undefined && option.height <= 1080)
+        ?? options.find(option => option.height === undefined)
+        ?? options[0]
+      : options[0])
+    : undefined
   const selected = selectedMatch
     ? (selectedMatch.preserveId ? { ...selectedMatch.option, id: selectedMatch.preserveId } : selectedMatch.option)
-    : options?.[0]
+    : autoSelected
   const notes: string[] = []
   if (deps.quality && deps.quality !== 'auto' && !selectedMatch) {
     notes.push(`所选画质不可用，已切换为${selected?.height ? ` ${selected.label}` : '原画'}`)

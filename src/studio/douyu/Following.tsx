@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
 import { displayError } from '../../core/errorDetails'
 import { apiClient } from '../../app/apiClient'
+import { loadSettings } from '../../app/settings'
 import type { DouyuFollowedRoom, DouyuFollowedRooms } from '../../../server/douyu/insightsTypes'
 import { Icon, Segmented, Switch } from '../kit'
 import { formatDuration, formatTime } from '../insights/format'
@@ -132,7 +133,7 @@ export function Following({ data, onWatch }: {
     const mine = generation.current
     setOpening((items) => [...items, room.room])
     setNotes(({ [room.room]: _, ...rest }) => rest)
-    void apiClient.feature('openStreamSession', { input: room.room, platform: 'douyu' }).then((result) => {
+    void apiClient.feature('openStreamSession', { input: room.room, platform: 'douyu', preferHighestQuality: loadSettings().autoHighestQuality }).then((result) => {
       if (!mounted.current || mine !== generation.current) return
       setOpening((items) => items.filter((item) => item !== room.room))
       const note: RowNote = !result.ok ? { text: result.message, error: true, detail: result }

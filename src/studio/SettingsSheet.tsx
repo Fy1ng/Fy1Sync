@@ -40,7 +40,7 @@ import { InlineConfirm } from './InlineConfirm'
 import { ShortcutSettings } from './ShortcutSettings'
 
 export type SettingsSection = 'accounts' | 'records' | 'insights' | 'frame-matching' | 'general'
-export type GeneralPage = 'align' | 'shortcuts' | 'network' | 'decoding' | 'pip' | 'capture' | 'tools' | 'about'
+export type GeneralPage = 'align' | 'quality' | 'shortcuts' | 'network' | 'decoding' | 'pip' | 'capture' | 'tools' | 'about'
 
 /** Where 设置 opens, and for 弹幕记录 which page and user. */
 export interface SettingsTarget { section: SettingsSection; general?: GeneralPage; account?: LoginPlatform; records?: { tab: RecordsTab; uid?: string } }
@@ -182,6 +182,7 @@ function AccountPages({ target, onWatch }: { target: SettingsTarget; onWatch: (r
 
 const GENERAL: { id: GeneralPage; label: string }[] = [
   { id: 'align', label: '对齐' },
+  { id: 'quality', label: '画质' },
   { id: 'shortcuts', label: '快捷键' },
   { id: 'network', label: '网络' },
   { id: 'decoding', label: '解码' },
@@ -209,6 +210,7 @@ function General({ target, networkDraft, requestLeave, leave, onContinue, onStar
     <SideTabs label="通用" value={page} onChange={next => { if (next !== page) requestLeave(() => setPage(next)) }} tabs={GENERAL}>
       <div className="settings-page">
         {page === 'align' && <AlignPrefs />}
+        {page === 'quality' && <QualityPrefs />}
         {page === 'shortcuts' && <ShortcutSettings />}
         {page === 'network' && <Network networkDraft={networkDraft} leave={leave} onContinue={onContinue} />}
         {page === 'decoding' && <Decoding />}
@@ -237,8 +239,6 @@ function useMounted(): React.RefObject<boolean> {
 }
 
 function YouTubeAccount(): React.ReactNode {
-  const session = useSession()
-  const { settings } = useSessionSnapshot()
   const mounted = useMounted()
   // Shown from the last read at once; the read on open only brings it up to date.
   const [status, setStatus] = useRemembered<LoginStatus | null>('login-status', null)
@@ -334,23 +334,6 @@ function YouTubeAccount(): React.ReactNode {
       {message && <p className="muted" role="status">{message}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
-      <div className="field-stack">
-        <span className="field-label">默认清晰度</span>
-        <Segmented
-          label="YouTube 默认清晰度"
-          value={settings.youtubeDefaultQuality}
-          onChange={(youtubeDefaultQuality) => session.updateSettings({
-            youtubeDefaultQuality,
-            preferAdaptive: youtubeDefaultQuality !== '1080p',
-          })}
-          options={[
-            { value: '1080p', label: '1080p' },
-            { value: '1440p', label: '1440p' },
-            { value: 'highest', label: '最高' },
-          ]}
-        />
-        <p className="muted">默认优先 1440p，兼顾画质与流畅度；无对应档位时自动向下匹配，网络较慢可选 1080p</p>
-      </div>
     </Group>
   )
 }
@@ -550,6 +533,21 @@ function DouyinAccount(): React.ReactNode {
       {message && <p className="muted" role="status">{message}</p>}
       {error && <><p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>
         <button type="button" className="btn-quiet small" disabled={busy || checking} onClick={() => void refresh(true)}>重新检查登录状态</button></>}
+    </Group>
+  )
+}
+
+function QualityPrefs(): React.ReactNode {
+  const session = useSession()
+  const { settings } = useSessionSnapshot()
+  return (
+    <Group title="画质">
+      <Switch
+        label="自动使用最高画质"
+        detail="载入各平台直播间时自动选择当前可用的最高清晰度（如 4K、2K 超高清、1440p 等）；关闭后优先使用 1080p 或常规原画以兼顾流畅与省流"
+        checked={settings.autoHighestQuality}
+        onChange={(autoHighestQuality) => session.updateSettings({ autoHighestQuality })}
+      />
     </Group>
   )
 }

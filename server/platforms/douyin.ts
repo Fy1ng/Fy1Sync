@@ -96,7 +96,12 @@ function fromRoom(data: DouyinRoomData, deps: ResolverDeps, quality?: string): R
   if (data.status !== 2 && data.status !== '2') return failure('upstream-error', '无法确认抖音直播间的开播状态', RETRY_HINT)
   const choices = choicesFor(data)
   if (!choices.length) return failure('needs-manual-url', '抖音直播间未返回可播放的视频流', '当前仅支持可直接观看的视频直播。可尝试其他房间或可用的媒体直链。')
-  const selected = !quality || quality === 'auto' ? choices[0] : choices.find(item => item.id === quality)
+  const autoSelected = deps.preferHighestQuality === false
+    ? choices.find(item => item.height !== undefined && item.height <= 1080)
+      ?? choices.find(item => item.height === undefined)
+      ?? choices[0]
+    : choices[0]
+  const selected = !quality || quality === 'auto' ? autoSelected : choices.find(item => item.id === quality)
   if (!selected) {
     return {
       ok: false,

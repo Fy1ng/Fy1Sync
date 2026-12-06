@@ -226,19 +226,21 @@ describe('mergeSettings', () => {
     })
   })
 
-  it('keeps optional adaptive acquisition disabled for old and malformed settings', () => {
+  it('migrates legacy YouTube quality settings into global autoHighestQuality cleanly', () => {
+    expect(DEFAULT_SETTINGS.autoHighestQuality).toBe(true)
     expect(DEFAULT_SETTINGS.preferAdaptive).toBe(true)
-    expect(DEFAULT_SETTINGS.youtubeDefaultQuality).toBe('1440p')
-    expect(mergeSettings({}).preferAdaptive).toBe(true)
-    expect(mergeSettings({}).youtubeDefaultQuality).toBe('1440p')
-    expect(mergeSettings({ preferAdaptive: 'true' }).preferAdaptive).toBe(true)
-    expect(mergeSettings({ preferAdaptive: true }).preferAdaptive).toBe(true)
-    expect(mergeSettings({ preferAdaptive: false }).preferAdaptive).toBe(false)
-    expect(mergeSettings({ preferAdaptive: false }).youtubeDefaultQuality).toBe('1080p')
-    expect(mergeSettings({ youtubeDefaultQuality: 'highest' }).youtubeDefaultQuality).toBe('highest')
-    expect(mergeSettings({ youtubeDefaultQuality: '1440p' }).youtubeDefaultQuality).toBe('1440p')
-    expect(mergeSettings({ youtubeDefaultQuality: '1080p' }).youtubeDefaultQuality).toBe('1080p')
-    expect(mergeSettings({ youtubeDefaultQuality: '4k' }).youtubeDefaultQuality).toBe('1440p')
+    expect(DEFAULT_SETTINGS.youtubeDefaultQuality).toBe('highest')
+    expect(mergeSettings({})).toMatchObject({ autoHighestQuality: true, preferAdaptive: true, youtubeDefaultQuality: 'highest' })
+    expect(mergeSettings({ preferAdaptive: 'true' })).toMatchObject({ autoHighestQuality: true, preferAdaptive: true, youtubeDefaultQuality: 'highest' })
+    expect(mergeSettings({ preferAdaptive: true })).toMatchObject({ autoHighestQuality: true, preferAdaptive: true, youtubeDefaultQuality: 'highest' })
+    expect(mergeSettings({ preferAdaptive: false })).toMatchObject({ autoHighestQuality: false, preferAdaptive: false, youtubeDefaultQuality: '1080p' })
+    expect(mergeSettings({ youtubeDefaultQuality: 'highest' })).toMatchObject({ autoHighestQuality: true, preferAdaptive: true, youtubeDefaultQuality: 'highest' })
+    expect(mergeSettings({ youtubeDefaultQuality: '1440p' })).toMatchObject({ autoHighestQuality: true, preferAdaptive: true, youtubeDefaultQuality: 'highest' })
+    expect(mergeSettings({ youtubeDefaultQuality: '1080p' })).toMatchObject({ autoHighestQuality: false, preferAdaptive: false, youtubeDefaultQuality: '1080p' })
+    expect(mergeSettings({ youtubeDefaultQuality: '4k' })).toMatchObject({ autoHighestQuality: true, preferAdaptive: true, youtubeDefaultQuality: 'highest' })
+    expect(mergeSettings({ autoHighestQuality: false, youtubeDefaultQuality: 'highest', preferAdaptive: true })).toMatchObject({
+      autoHighestQuality: false, preferAdaptive: false, youtubeDefaultQuality: '1080p',
+    })
   })
 
   it('drops removed visual preferences while preserving existing danmaku settings', () => {

@@ -102,7 +102,7 @@ describe('player shortcut settings', () => {
   it('lists all thirteen player actions after the alignment tab and shows linked-seek guidance and steps', async () => {
     mount()
     const tabs = within(screen.getByRole('tablist', { name: '通用' })).getAllByRole('tab')
-    expect(tabs.slice(0, 3).map(tab => tab.textContent)).toEqual(['对齐', '快捷键', '网络'])
+    expect(tabs.slice(0, 4).map(tab => tab.textContent)).toEqual(['对齐', '画质', '快捷键', '网络'])
     await act(async () => { fireEvent.click(screen.getByRole('radio', { name: '10 秒' })) })
     await act(async () => { fireEvent.click(screen.getByRole('radio', { name: '0.25 秒' })) })
     generalPage('快捷键')
@@ -803,20 +803,26 @@ describe('settings account navigation', () => {
     expect(read).toHaveBeenCalledTimes(2)
   })
 
-  it('defaults YouTube quality to 1440p and persists changes across 1080p, 1440p and highest', async () => {
+  it('moves highest quality into a global switch under 通用 > 画质 and removes the YouTube-only quality selector', async () => {
     const { session } = mount()
     section('账号')
     platform('YouTube')
-    const group = screen.getByRole('radiogroup', { name: 'YouTube 默认清晰度' })
-    expect(within(group).getByRole('radio', { name: '1440p' })).toBeChecked()
-    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '1080p' })) })
-    expect(session.settings.youtubeDefaultQuality).toBe('1080p')
+    expect(screen.queryByRole('radiogroup', { name: 'YouTube 默认清晰度' })).toBeNull()
+
+    section('通用')
+    generalPage('画质')
+    const toggle = screen.getByRole('switch', { name: /^自动使用最高画质/ })
+    expect(toggle).toBeChecked()
+    await act(async () => { fireEvent.click(toggle) })
+    expect(session.settings.autoHighestQuality).toBe(false)
     expect(session.settings.preferAdaptive).toBe(false)
-    expect(loadSettings()).toMatchObject({ youtubeDefaultQuality: '1080p', preferAdaptive: false })
-    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '最高' })) })
-    expect(session.settings.youtubeDefaultQuality).toBe('highest')
+    expect(session.settings.youtubeDefaultQuality).toBe('1080p')
+    expect(loadSettings()).toMatchObject({ autoHighestQuality: false, preferAdaptive: false, youtubeDefaultQuality: '1080p' })
+    await act(async () => { fireEvent.click(toggle) })
+    expect(session.settings.autoHighestQuality).toBe(true)
     expect(session.settings.preferAdaptive).toBe(true)
-    expect(loadSettings()).toMatchObject({ youtubeDefaultQuality: 'highest', preferAdaptive: true })
+    expect(session.settings.youtubeDefaultQuality).toBe('highest')
+    expect(loadSettings()).toMatchObject({ autoHighestQuality: true, preferAdaptive: true, youtubeDefaultQuality: 'highest' })
   })
 
   it.each([

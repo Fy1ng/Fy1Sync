@@ -141,9 +141,30 @@ function applySettingsPatch(base: AppSettings, patch: AppSettingsPatch): AppSett
     }
     shortcuts = nextShortcuts
   }
+  const syncedQuality: Partial<Pick<AppSettings, 'autoHighestQuality' | 'preferAdaptive' | 'youtubeDefaultQuality'>> =
+    patch.autoHighestQuality !== undefined
+      ? {
+          autoHighestQuality: patch.autoHighestQuality,
+          preferAdaptive: patch.autoHighestQuality,
+          youtubeDefaultQuality: patch.autoHighestQuality ? 'highest' : '1080p',
+        }
+      : patch.youtubeDefaultQuality !== undefined
+        ? {
+            autoHighestQuality: patch.youtubeDefaultQuality !== '1080p',
+            preferAdaptive: patch.youtubeDefaultQuality !== '1080p',
+            youtubeDefaultQuality: patch.youtubeDefaultQuality,
+          }
+        : patch.preferAdaptive !== undefined
+          ? {
+              autoHighestQuality: patch.preferAdaptive,
+              preferAdaptive: patch.preferAdaptive,
+              youtubeDefaultQuality: patch.preferAdaptive ? 'highest' : '1080p',
+            }
+          : {}
   return {
     ...base,
     ...patch,
+    ...syncedQuality,
     volume: patch.volume ? { ...base.volume, ...patch.volume } : base.volume,
     muted: patch.muted ? { ...base.muted, ...patch.muted } : base.muted,
     shortcuts,

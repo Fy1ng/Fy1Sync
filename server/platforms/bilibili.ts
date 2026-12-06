@@ -107,39 +107,47 @@ export async function resolveBilibili(
   }
 
   const explicitQuality = deps.quality && /^[1-9]\d{0,5}$/.test(deps.quality) ? deps.quality : undefined
-  const requestedQn = explicitQuality ?? '10000'
-  const params = new URLSearchParams({
-    room_id: room,
-    protocol: '0,1',
-    format: '0,1,2',
-    codec: '0,1',
-    qn: requestedQn,
-    platform: 'web',
-    ptype: '8',
-    ...((requestedQn === '30000' || requestedQn === '401') && !deps.disableDolby ? { dolby: '5' } : {}),
-  })
-
-  let payload: PlayInfoResponse
-  let cookie: string | undefined
-  try {
-    const requestUrl = `${PLAY_INFO_API}?${params.toString()}`
-    cookie = await deps.cookieHeader?.('bilibili', requestUrl)
-    const headers: Record<string, string> = {
-      Referer: REFERER,
-      Origin: ORIGIN,
-      'User-Agent': USER_AGENT,
-      ...(cookie ? { Cookie: cookie } : {}),
+  const initialQn = explicitQuality ?? '10000'
+  const fetchPlayInfo = async (qn: string): Promise<{ ok: true; payload: PlayInfoResponse; cookie: string | undefined } | { ok: false; result: ResolveResult }> => {
+    const params = new URLSearchParams({
+      room_id: room,
+      protocol: '0,1',
+      format: '0,1,2',
+      codec: '0,1',
+      qn,
+      platform: 'web',
+      ptype: '8',
+      ...((qn === '30000' || qn === '401') && !deps.disableDolby ? { dolby: '5' } : {}),
+    })
+    try {
+      const requestUrl = `${PLAY_INFO_API}?${params.toString()}`
+      const nextCookie = await deps.cookieHeader?.('bilibili', requestUrl)
+      const headers: Record<string, string> = {
+        Referer: REFERER,
+        Origin: ORIGIN,
+        'User-Agent': USER_AGENT,
+        ...(nextCookie ? { Cookie: nextCookie } : {}),
+      }
+      const nextPayload = (await deps.fetchJson(requestUrl, { headers })) as PlayInfoResponse
+      return { ok: true, payload: nextPayload, cookie: nextCookie }
+    } catch (error) {
+      if (error instanceof StreamFailureError) throw error
+      return {
+        ok: false,
+        result: failure(
+          'upstream-error',
+          '加载哔哩哔哩直播间信息失败',
+          MANUAL_URL_HINT,
+          error,
+        ),
+      }
     }
-    payload = (await deps.fetchJson(requestUrl, { headers })) as PlayInfoResponse
-  } catch (error) {
-    if (error instanceof StreamFailureError) throw error
-    return failure(
-      'upstream-error',
-      '加载哔哩哔哩直播间信息失败',
-      MANUAL_URL_HINT,
-      error,
-    )
   }
+
+  const initialFetch = await fetchPlayInfo(initialQn)
+  if (!initialFetch.ok) return initialFetch.result
+  let payload = initialFetch.payload
+  let cookie = initialFetch.cookie
 
   // A response with no `code` at all is not a success: it means we are not talking to
   // the API we think we are, so it takes the same path as an explicit error code.
@@ -162,20 +170,78 @@ export async function resolveBilibili(
     return failure('not-live', `直播间 ${room} 当前未开播`, MANUAL_URL_HINT)
   }
 
-  const requested = Number(requestedQn)
+  let requested = Number(initialQn)
   const lineAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
     ? deps.lineAttempt : 0
-  const allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby)
-  const renditions = deps.excludeFormats?.size
-    ? allRenditions.filter(candidate => !deps.excludeFormats!.has(candidate.format))
-    : allRenditions
-  const selected = renditions[0]
+  const filterExcluded = (list: RenditionCandidate[]) => deps.excludeFormats?.size
+    ? list.filter(candidate => !deps.excludeFormats!.has(candidate.format))
+    : list
+  let allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby)
+  let renditions = filterExcluded(allRenditions)
+  let selected = renditions[0]
   if (!selected) {
     return failure(
       'needs-manual-url',
       `直播间 ${room} 未返回可用的播放地址`,
       MANUAL_URL_HINT,
     )
+  }
+
+  // Opportunistic upgrade on auto-load when global highest quality is enabled and the room
+  // advertises a playable tier strictly above default 原画 (10000), e.g. 2K (15000), 4K (20000), 原画真彩 (25000).
+  const initialAuthenticated = hasBilibiliAuthCookie(cookie)
+  if (explicitQuality === undefined && deps.preferHighestQuality === true) {
+    const initialCurrent = validQn(selected.codec.current_qn) ? selected.codec.current_qn : undefined
+    const initialDelivered = renditions.flatMap(({ codec }) => validQn(codec.current_qn) ? [codec.current_qn] : [])
+    const initialMaxDelivered = initialDelivered.length ? Math.max(...initialDelivered) : initialCurrent
+    const anonymousCapped = !initialAuthenticated && initialMaxDelivered !== undefined && initialMaxDelivered < requested
+    if (!anonymousCapped) {
+      const aacAccepted = new Set<number>()
+      const eac3Accepted = new Set<number>()
+      for (const candidate of renditions) {
+        for (const qn of candidate.codec.accept_qn?.filter(validQn) ?? []) {
+          if (candidate.audioCodec === 'eac3') eac3Accepted.add(qn)
+          else aacAccepted.add(qn)
+        }
+      }
+      const higherCandidates = [...new Set(
+        renditions.flatMap(({ codec }) => codec.accept_qn?.filter(validQn) ?? []),
+      )].filter(qn =>
+        qn > Math.max(requested, initialCurrent ?? 0)
+        && qn !== 30000
+        && qn !== 401
+        && (!eac3Accepted.has(qn) || aacAccepted.has(qn)),
+      ).sort((a, b) => b - a)
+      for (const upgradeTarget of higherCandidates.slice(0, 2)) {
+        let upgradeFetch: Awaited<ReturnType<typeof fetchPlayInfo>> | undefined
+        try {
+          upgradeFetch = await fetchPlayInfo(String(upgradeTarget))
+        } catch (error) {
+          const detail = error instanceof StreamFailureError && error.failure.detail && typeof error.failure.detail === 'object'
+            ? error.failure.detail as { name?: unknown }
+            : undefined
+          if ((error instanceof Error && error.name === 'AbortError') || detail?.name === 'AbortError') throw error
+          continue
+        }
+        if (upgradeFetch.ok && (upgradeFetch.payload.code ?? -1) === 0 && upgradeFetch.payload.data?.live_status === 1) {
+          const upgradeAll = selectRenditions(upgradeFetch.payload, upgradeTarget, lineAttempt, true)
+          const upgradeFiltered = filterExcluded(upgradeAll).filter(candidate =>
+            !(candidate.format === 'flv' && candidate.audioCodec === 'eac3') && candidate.audioCodec !== 'eac3',
+          )
+          const upgradePicked = upgradeFiltered[0]
+          const upgradeCurrent = upgradePicked && validQn(upgradePicked.codec.current_qn) ? upgradePicked.codec.current_qn : undefined
+          if (upgradePicked && upgradeCurrent !== undefined && upgradeCurrent > (initialCurrent ?? 0)) {
+            payload = upgradeFetch.payload
+            cookie = upgradeFetch.cookie
+            requested = upgradeCurrent
+            allRenditions = upgradeAll
+            renditions = upgradeFiltered
+            selected = upgradePicked
+            break
+          }
+        }
+      }
+    }
   }
 
   const descriptions = new Map<number, string>()
@@ -283,10 +349,10 @@ export async function resolveBilibili(
     }
   }) : undefined
 
-  const confirmedRoom = bilibiliRoomNumber(payload.data.room_id)
-  const shortRoom = bilibiliRoomNumber(payload.data.short_id)
+  const confirmedRoom = bilibiliRoomNumber(payload.data?.room_id)
+  const shortRoom = bilibiliRoomNumber(payload.data?.short_id)
   const displayRoom = shortRoom ?? (confirmedRoom && room !== confirmedRoom ? room : undefined)
-  const anchorUid = bilibiliId(payload.data.uid)
+  const anchorUid = bilibiliId(payload.data?.uid)
   const streamerName = sanitizeStreamerName(
     anchorUid && deps.fetchBilibiliAnchorName
       ? await raceAnchorLookup(deps.fetchBilibiliAnchorName, anchorUid)
@@ -410,8 +476,8 @@ function selectRenditions(payload: PlayInfoResponse, requested: number, lineAtte
     const distB = qnB !== undefined ? Math.abs(qnB - requested) : Number.POSITIVE_INFINITY
     const audioDiff = Number(!b.audioCodec) - Number(!a.audioCodec)
     const distDiff = distA - distB
-    return Number(qnB === requested) - Number(qnA === requested)
-      || Number(muxable(b)) - Number(muxable(a))
+    return Number(muxable(b)) - Number(muxable(a))
+      || Number(qnB === requested) - Number(qnA === requested)
       || Number(withinB) - Number(withinA)
       || (withinA ? (audioDiff || distDiff) : (distDiff || audioDiff))
       || Number(b.codec.codec_name === 'avc') - Number(a.codec.codec_name === 'avc')

@@ -28,6 +28,7 @@ type Selection = {
   platform?: PlatformKind
   quality?: string
   preferAdaptive?: boolean
+  preferHighestQuality?: boolean
   excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
   direct?: DirectStreamOptions
   stream: ResolvedStream
@@ -75,6 +76,7 @@ type ResolveOptions = {
   disableDolby?: boolean
   excludeFormats?: Set<'fmp4' | 'ts' | 'flv'>
   excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
+  preferHighestQuality?: boolean
 }
 
 type YouTubeAuthProof = {
@@ -186,6 +188,7 @@ export class Acquisition implements AcquisitionService {
     direct?: DirectStreamOptions,
     confirmedRoom?: string,
     excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[],
+    preferHighestQuality?: boolean,
   ): Promise<ResolveResult> {
     const diagnostic = detectPlatform(input, platform) === 'youtube' ? this.deps.diagnostics?.begin(role) : undefined
     try {
@@ -198,7 +201,10 @@ export class Acquisition implements AcquisitionService {
         direct,
         confirmedRoom,
         diagnostic,
-        excludeVideoCodecs?.length ? { excludeVideoCodecs } : {},
+        {
+          ...(excludeVideoCodecs?.length ? { excludeVideoCodecs } : {}),
+          ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+        },
       ))
       diagnostic?.finish(result.ok ? 'resolved' : 'failed', result.ok
         ? { stage: 'buffer', status: 'resolved' }
@@ -253,7 +259,15 @@ export class Acquisition implements AcquisitionService {
       this.activeSlots.set(role, {
         generation,
         bufferGeneration,
-        selection: { input, platform, quality, preferAdaptive, ...(direct ? { direct } : {}), stream },
+        selection: {
+          input,
+          platform,
+          quality,
+          preferAdaptive,
+          ...(options.preferHighestQuality !== undefined ? { preferHighestQuality: options.preferHighestQuality } : {}),
+          ...(direct ? { direct } : {}),
+          stream,
+        },
         publicStream: stream,
         healthy: true,
       })
@@ -362,6 +376,7 @@ export class Acquisition implements AcquisitionService {
               disableDolby: options.disableDolby,
               excludeFormats: options.excludeFormats,
               preferHardwareCodecs,
+              preferHighestQuality: options.preferHighestQuality,
               excludeVideoCodecs: options.excludeVideoCodecs,
               youtubeMetadata: { info: cachedEntry.info },
             })
@@ -445,6 +460,7 @@ export class Acquisition implements AcquisitionService {
               disableDolby: options.disableDolby,
               excludeFormats: options.excludeFormats,
               preferHardwareCodecs,
+              preferHighestQuality: options.preferHighestQuality,
               excludeVideoCodecs: options.excludeVideoCodecs,
               ...(detected === 'youtube' ? { youtubeAdaptive: usedAdaptiveExtraction } : {}),
               youtubeMetadata: { onInfo: info => { capturedInfo = info } },
@@ -462,6 +478,7 @@ export class Acquisition implements AcquisitionService {
                 disableDolby: options.disableDolby,
                 excludeFormats: options.excludeFormats,
                 preferHardwareCodecs,
+                preferHighestQuality: options.preferHighestQuality,
                 excludeVideoCodecs: options.excludeVideoCodecs,
                 youtubeAdaptive: true,
                 youtubeMetadata: { onInfo: info => { capturedInfo = info } },
@@ -670,13 +687,18 @@ export class Acquisition implements AcquisitionService {
 
     for (;;) {
       const attemptFirst = currentFirst
-      // Pin Huya/Douyin resolved quality ID across reconnect CDN/protocol rotations so auto never drifts tiers mid-attempt.
+      // Pin Huya/Douyin/Douyu resolved quality ID across reconnect CDN/protocol rotations so auto never drifts tiers mid-attempt.
       const pinnedDouyinAuto = attemptFirst.stream.platform === 'douyin'
         && (!currentQuality || currentQuality === 'auto')
         && Boolean(attemptFirst.stream.quality)
-      const attemptQuality = (attemptFirst.stream.platform === 'huya' || pinnedDouyinAuto)
+      const pinnedDouyuAuto = attemptFirst.stream.platform === 'douyu'
+        && options.preferHighestQuality === true
         && (!currentQuality || currentQuality === 'auto')
-        && attemptFirst.stream.quality
+        && Boolean(attemptFirst.stream.quality)
+      const pinnedAutoTier = (attemptFirst.stream.platform === 'huya' || pinnedDouyinAuto || pinnedDouyuAuto)
+        && (!currentQuality || currentQuality === 'auto')
+        && Boolean(attemptFirst.stream.quality)
+      const attemptQuality = pinnedAutoTier && attemptFirst.stream.quality
         ? attemptFirst.stream.quality
         : currentQuality
       let attemptActive = true
@@ -709,6 +731,7 @@ export class Acquisition implements AcquisitionService {
         platform,
         quality: attemptQuality,
         preferAdaptive,
+        ...(options.preferHighestQuality !== undefined ? { preferHighestQuality: options.preferHighestQuality } : {}),
         ...(options.excludeVideoCodecs?.length ? { excludeVideoCodecs: [...options.excludeVideoCodecs] } : {}),
         ...(direct ? { direct } : {}),
         stream: retainAdaptiveQualities(sameSource, attemptFirst.stream),
@@ -796,28 +819,70 @@ export class Acquisition implements AcquisitionService {
           if (reuse) {
             resolved = attemptFirst
           } else {
-            resolved = await this.runWithExtractionGuard(network, usedAdaptiveReconnect, guardedNetwork =>
-              this.resolveInput(reconnectInput, platform, targetQuality, forcedHlsOnly ? false : preferAdaptive, forcedHlsOnly, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
-                disableDolby: biliDisableDolby,
-                excludeFormats: biliExcludeFormats,
-                preferHardwareCodecs,
-                excludeVideoCodecs: options.excludeVideoCodecs,
-                ...(detected === 'youtube' && forcedHlsOnly && failedFormatIds.size > 0
-                  ? { excludeFormatIds: failedFormatIds }
-                  : {}),
-                ...(attemptFirst.stream.platform === 'huya' && !hasPublishedSegment && triedHuyaEndpoints.size > 0
-                  ? { excludeEndpoints: triedHuyaEndpoints }
-                  : {}),
-                ...(detected === 'youtube' ? { youtubeAdaptive: usedAdaptiveReconnect } : {}),
-                ...(detected === 'youtube' ? { youtubeMetadata: { onInfo: info => { capturedInfo = info } } } : {}),
-              }),
-            )
+            const canFallbackDouyuAuto = detected === 'douyu' && pinnedDouyuAuto
+              && Boolean(targetQuality) && targetQuality !== 'auto' && targetQuality !== '0'
+            let douyuPinnedError: unknown
+            try {
+              resolved = await this.runWithExtractionGuard(network, usedAdaptiveReconnect, guardedNetwork =>
+                this.resolveInput(reconnectInput, platform, targetQuality, forcedHlsOnly ? false : preferAdaptive, forcedHlsOnly, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
+                  disableDolby: biliDisableDolby,
+                  excludeFormats: biliExcludeFormats,
+                  preferHardwareCodecs,
+                  preferHighestQuality: options.preferHighestQuality,
+                  excludeVideoCodecs: options.excludeVideoCodecs,
+                  ...(detected === 'youtube' && forcedHlsOnly && failedFormatIds.size > 0
+                    ? { excludeFormatIds: failedFormatIds }
+                    : {}),
+                  ...(attemptFirst.stream.platform === 'huya' && !hasPublishedSegment && triedHuyaEndpoints.size > 0
+                    ? { excludeEndpoints: triedHuyaEndpoints }
+                    : {}),
+                  ...(detected === 'youtube' ? { youtubeAdaptive: usedAdaptiveReconnect } : {}),
+                  ...(detected === 'youtube' ? { youtubeMetadata: { onInfo: info => { capturedInfo = info } } } : {}),
+                }),
+              )
+            } catch (error) {
+              const detail = error instanceof StreamFailureError && error.failure.detail && typeof error.failure.detail === 'object'
+                ? error.failure.detail as { name?: unknown }
+                : undefined
+              if (!canFallbackDouyuAuto || !stillOwned() || network.signal?.aborted
+                || (error instanceof Error && error.name === 'AbortError') || detail?.name === 'AbortError') {
+                throw error
+              }
+              douyuPinnedError = error
+              resolved = { ok: false, failure: { code: 'upstream-error', message: '原画质暂不可用' } }
+            }
+            // When auto-pinned Douyu (e.g. 2K) vanishes or is rejected on reconnect,
+            // fall back cleanly to base rate=0 instead of failing out of the session.
+            if (canFallbackDouyuAuto && !resolved.ok && (douyuPinnedError !== undefined || resolved.failure.code !== 'not-live') && stillOwned()) {
+              const fallbackResolved = await this.runWithExtractionGuard(network, false, guardedNetwork =>
+                this.resolveInput(reconnectInput, platform, 'auto', false, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
+                  preferHighestQuality: false,
+                }),
+              )
+              if (fallbackResolved.ok) {
+                const downgradeNote = fallbackResolved.stream.quality && fallbackResolved.stream.quality !== targetQuality
+                  ? `原画质暂不可用，已切换为${qualityLabel(fallbackResolved.stream)}`
+                  : undefined
+                resolved = {
+                  ok: true,
+                  stream: downgradeNote
+                    ? { ...fallbackResolved.stream, notes: [...(fallbackResolved.stream.notes ?? []), downgradeNote] }
+                    : fallbackResolved.stream,
+                }
+              } else if (douyuPinnedError !== undefined && fallbackResolved.failure.code !== 'not-live') {
+                throw douyuPinnedError
+              } else {
+                resolved = fallbackResolved
+              }
+            }
             // When auto-pinned Douyin reconnects and the previously active tier vanished,
             // fall back explicitly to 'auto' and attach a clear downgrade note rather than looping or silently drifting.
             if (detected === 'douyin' && pinnedDouyinAuto && targetQuality && targetQuality !== 'auto'
               && !resolved.ok && resolved.failure.code === 'unsupported-url' && resolved.failure.reason === 'quality-unavailable' && stillOwned()) {
               const fallbackResolved = await this.runWithExtractionGuard(network, false, guardedNetwork =>
-                this.resolveInput(reconnectInput, platform, 'auto', false, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex),
+                this.resolveInput(reconnectInput, platform, 'auto', false, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
+                  preferHighestQuality: options.preferHighestQuality,
+                }),
               )
               if (fallbackResolved.ok) {
                 const downgradeNote = `原画质暂不可用，已切换为${qualityLabel(fallbackResolved.stream)}`
@@ -1127,6 +1192,8 @@ export class Acquisition implements AcquisitionService {
           if (!forcedHlsOnly && runResolvedStream.platform === 'youtube' && reconnectCapFallback && selection.stream.quality) {
             reconnectTargetQuality = selection.stream.quality
           } else if (runResolvedStream.platform === 'douyin' && pinnedDouyinAuto && selection.stream.quality) {
+            reconnectTargetQuality = selection.stream.quality
+          } else if (runResolvedStream.platform === 'douyu' && pinnedDouyuAuto && selection.stream.quality) {
             reconnectTargetQuality = selection.stream.quality
           }
           publishedDowngradedToHls = downgradedToHls
@@ -1774,6 +1841,7 @@ export class Acquisition implements AcquisitionService {
     }
 
     const requested = attemptQuality ?? failedStream.quality
+    const sameTierQuality = (attemptQuality && attemptQuality !== 'auto') ? attemptQuality : failedStream.quality
     const rawFailedNumeric = Number(failedStream.quality ?? attemptQuality)
     const failedNumeric = Number.isFinite(rawFailedNumeric) && rawFailedNumeric > 0
       ? (maxQualityNumeric !== undefined ? Math.min(rawFailedNumeric, maxQualityNumeric) : rawFailedNumeric)
@@ -1787,20 +1855,20 @@ export class Acquisition implements AcquisitionService {
     const wasDolby = !disableDolby && (failedStream.audioCodec === 'eac3' || requested === '30000' || requested === '401')
     // 1. Retry the same quality without dolby=5 (prefers compatible AAC rendition on the same tier).
     if (wasDolby && budget.remaining > 0) {
-      const step = await resolveBounded(attemptQuality, { disableDolby: true, excludeFormats })
+      const step = await resolveBounded(sameTierQuality, { disableDolby: true, excludeFormats })
       if (step.outcome === 'abort') return step.result ? { kind: 'abort', result: step.result } : { kind: 'none' }
       if (step.outcome === 'ok' && step.resolved.stream.url !== failedStream.url && !isUpwardJump(step.resolved.stream)) {
-        return { kind: 'candidate', resolved: step.resolved, quality: attemptQuality, disableDolby: true }
+        return { kind: 'candidate', resolved: step.resolved, quality: sameTierQuality, disableDolby: true }
       }
     }
     // 2. Retry the same quality excluding the failing container format (e.g. skip FLV and pick fMP4/TS).
     if (failedStream.inputContainer && !excludeFormats.has(failedStream.inputContainer) && budget.remaining > 0) {
       const nextExcluded = new Set(excludeFormats)
       nextExcluded.add(failedStream.inputContainer)
-      const step = await resolveBounded(attemptQuality, { disableDolby: true, excludeFormats: nextExcluded })
+      const step = await resolveBounded(sameTierQuality, { disableDolby: true, excludeFormats: nextExcluded })
       if (step.outcome === 'abort') return step.result ? { kind: 'abort', result: step.result } : { kind: 'none' }
       if (step.outcome === 'ok' && !isUpwardJump(step.resolved.stream)) {
-        return { kind: 'candidate', resolved: step.resolved, quality: attemptQuality, disableDolby: true, excludeFormat: failedStream.inputContainer }
+        return { kind: 'candidate', resolved: step.resolved, quality: sameTierQuality, disableDolby: true, excludeFormat: failedStream.inputContainer }
       }
     }
     // 3. On initial load, step down strictly to non-upward, more-compatible (AVC/AAC) lower tiers.
@@ -1943,6 +2011,7 @@ export class Acquisition implements AcquisitionService {
           {
             preserveActive: true,
             reuseYoutubeCache: platform === 'youtube',
+            ...(selected.preferHighestQuality !== undefined ? { preferHighestQuality: selected.preferHighestQuality } : {}),
             ...(selected.excludeVideoCodecs?.length ? { excludeVideoCodecs: selected.excludeVideoCodecs } : {}),
           },
         ))
@@ -1968,6 +2037,7 @@ export class Acquisition implements AcquisitionService {
         allowBilibiliCodecFallback: true,
         excludedHuyaQualities: triedHuya,
         huyaFallbackBudget: huyaBudget,
+        ...(selected.preferHighestQuality !== undefined ? { preferHighestQuality: selected.preferHighestQuality } : {}),
       },
     )
     const generation = this.latestGenerations.get(role)
@@ -2000,7 +2070,11 @@ export class Acquisition implements AcquisitionService {
       if (platform === 'huya') huyaBudget.remaining--
       const restorePending = this.resolveAttempt(
         selected.input, selected.platform, role, previousQuality, selected.preferAdaptive, selected.direct, selected.stream.sourceRoom, undefined,
-        { allowHuyaAuthFallback: false, allowBilibiliCodecFallback: true },
+        {
+          allowHuyaAuthFallback: false,
+          allowBilibiliCodecFallback: true,
+          ...(selected.preferHighestQuality !== undefined ? { preferHighestQuality: selected.preferHighestQuality } : {}),
+        },
       )
       const restoreGeneration = this.latestGenerations.get(role)
       const restored = await restorePending
@@ -2045,6 +2119,7 @@ export class Acquisition implements AcquisitionService {
           excludedHuyaQualities: triedHuya,
           huyaFallbackBudget: huyaBudget,
           deniedHuyaLabel: option.label,
+          ...(selected.preferHighestQuality !== undefined ? { preferHighestQuality: selected.preferHighestQuality } : {}),
         },
       )
       const fallbackGeneration = this.latestGenerations.get(role)
@@ -2289,6 +2364,7 @@ export class Acquisition implements AcquisitionService {
       selected.direct,
       selected.stream.sourceRoom,
       excludeVideoCodecs,
+      selected.preferHighestQuality,
     )
   }
 
@@ -2578,6 +2654,7 @@ export class Acquisition implements AcquisitionService {
       excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'>
       excludeEndpoints?: ReadonlySet<string>
       preferHardwareCodecs?: boolean
+      preferHighestQuality?: boolean
       excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
       excludeFormatIds?: ReadonlySet<string>
       youtubeAdaptive?: boolean
@@ -2593,6 +2670,7 @@ export class Acquisition implements AcquisitionService {
     const preferLowBitrateCodec = Boolean(network.media?.youtubePreferLowBitrate)
     const result = await resolveStream(input, {
       ...resolver, quality, preferAdaptive, hlsOnly,
+      ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),
       ...(preferLowBitrateCodec ? { preferLowBitrateCodec: true } : {}),
       ...(extra.preferHardwareCodecs === false ? { preferHardwareCodecs: false } : {}),
       ...(extra.excludeVideoCodecs?.length ? { excludeVideoCodecs: extra.excludeVideoCodecs } : {}),

@@ -111,7 +111,7 @@ describe('followed rooms', () => {
     expect(named('openStreamSession')).toEqual([])
 
     fireEvent.click(within(row(/乙的直播间/)).getByRole('button', { name: '同屏观看' }))
-    await waitFor(() => expect(named('openStreamSession')).toEqual([{ method: 'openStreamSession', args: { input: '200', platform: 'douyu' } }]))
+    await waitFor(() => expect(named('openStreamSession')).toEqual([{ method: 'openStreamSession', args: { input: '200', platform: 'douyu', preferHighestQuality: true } }]))
     expect(await within(row(/乙的直播间/)).findByText('已在同屏打开')).toBeInTheDocument()
   })
 

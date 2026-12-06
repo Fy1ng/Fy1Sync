@@ -141,13 +141,23 @@ function isHuyaVipItem(item: Record<string, unknown>, label: string): boolean {
   return HUYA_VIP_TAG_KEYS.some(key => HUYA_VIP_LABEL.test(text(item[key], 80)))
 }
 
-/** True when a Huya quality is 4K/2160p or marked VIP/paid and should be skipped by auto-selection and fallback. */
-export function isHuyaRestrictedQuality(option: Pick<QualityOption, 'label' | 'height' | 'vip'>): boolean {
-  return Boolean(option.vip || (option.height !== undefined && option.height >= 2160) || HUYA_4K_LABEL.test(option.label) || HUYA_VIP_LABEL.test(option.label))
+/** True when a Huya quality is explicitly marked VIP/paid. */
+export function isHuyaVipQuality(option: Pick<QualityOption, 'label' | 'vip'>): boolean {
+  return Boolean(option.vip || HUYA_VIP_LABEL.test(option.label))
 }
 
-function huyaClarityTier(option: Pick<QualityOption, 'id' | 'height'>): number {
-  if (option.height !== undefined && option.height >= 1440) return 5
+/** True when a Huya quality is 4K/2160p or marked VIP/paid and should be skipped by conservative auto-selection and fallback. */
+export function isHuyaRestrictedQuality(option: Pick<QualityOption, 'label' | 'height' | 'vip'>): boolean {
+  return Boolean(isHuyaVipQuality(option) || (option.height !== undefined && option.height >= 2160) || HUYA_4K_LABEL.test(option.label))
+}
+
+function huyaClarityTier(option: Pick<QualityOption, 'id' | 'label' | 'height'>, prioritizeHigherRes = false): number {
+  if (prioritizeHigherRes) {
+    if ((option.height !== undefined && option.height >= 2160) || HUYA_4K_LABEL.test(option.label)) return 7
+    if ((option.height !== undefined && option.height >= 1440) || /2k/i.test(option.label)) return 6
+  } else if (option.height !== undefined && option.height >= 1440) {
+    return 5
+  }
   const rate = Number(option.id)
   if (!Number.isFinite(rate) || rate < 0) return 0
   // Original bitrate (0) and high-bitrate tiers (>= 8M / 2K) outrank 4M/2M/500K so
@@ -166,8 +176,9 @@ function huyaCodecRank(option: Pick<QualityOption, 'videoCodec' | 'hdr'>): numbe
 
 /**
  * Rank Huya qualities for automatic selection and 401/403 fallback:
- * skip 4K/2160p/VIP tiers first; within non-restricted tiers rank by clarity/bitrate
- * band first (original `0` and high bitrates ahead of 4M/2M), preferring
+ * skip VIP (and 4K/2160p unless `allow4k` is true) first; within primary tiers rank by
+ * clarity/bitrate band first (when `allow4k`: 4K > 2K > original `0` / >=8M; conservatively:
+ * original `0` and >=8M share tier 5 so AVC/SDR outranks HDR HEVC), preferring
  * AVC > SDR HEVC > HDR HEVC only within the same clarity tier, and preserving
  * Huya's advertised bitrate order on ties.
  */
@@ -175,20 +186,22 @@ export function orderHuyaFallbackQualities<T extends QualityOption>(
   qualities: readonly T[],
   excludedIds: ReadonlySet<string> = new Set(),
   includeRestricted = false,
+  allow4k = false,
 ): T[] {
   const rankBucket = (items: readonly T[]): T[] => items
     .map((option, index) => ({ option, index }))
     .sort((a, b) =>
-      huyaClarityTier(b.option) - huyaClarityTier(a.option)
+      huyaClarityTier(b.option, allow4k) - huyaClarityTier(a.option, allow4k)
       || huyaCodecRank(b.option) - huyaCodecRank(a.option)
       || a.index - b.index,
     )
     .map(({ option }) => option)
 
   const candidates = qualities.filter(option => !excludedIds.has(option.id))
-  const ordered = rankBucket(candidates.filter(option => !isHuyaRestrictedQuality(option)))
+  const isDeferred = (option: T) => allow4k ? isHuyaVipQuality(option) : isHuyaRestrictedQuality(option)
+  const ordered = rankBucket(candidates.filter(option => !isDeferred(option)))
   if (!includeRestricted) return ordered
-  return [...ordered, ...rankBucket(candidates.filter(option => isHuyaRestrictedQuality(option)))]
+  return [...ordered, ...rankBucket(candidates.filter(isDeferred))]
 }
 
 export function parseHuyaQualities(value: unknown): HuyaQuality[] {
@@ -204,13 +217,6 @@ export function parseHuyaQualities(value: unknown): HuyaQuality[] {
     const hdr = hevc && /hdr/i.test(label)
     const vip = isHuyaVipItem(item, label)
     const height = HUYA_4K_LABEL.test(label) ? 2160 : undefined
-    const restricted = isHuyaRestrictedQuality({ label, height, vip: vip ? true : undefined })
-    const previous = qualities.get(rate)
-    if (previous) {
-      const prevRank = (isHuyaRestrictedQuality(previous) ? 0 : 10) + huyaCodecRank(previous)
-      const nextRank = (restricted ? 0 : 10) + (!hevc ? 3 : hdr ? 1 : 2)
-      if (nextRank <= prevRank) continue
-    }
     const option: HuyaQuality = { id: String(rate), label }
     if (height !== undefined) option.height = height
     if (vip) option.vip = true
@@ -218,6 +224,11 @@ export function parseHuyaQualities(value: unknown): HuyaQuality[] {
       option.videoCodec = 'hevc'
       option.hevcRatio = rate > 0 && integer(item.iHEVCBitRate, 1_000_000) && item.iHEVCBitRate > 0 ? item.iHEVCBitRate : rate
       if (hdr) option.hdr = true
+    }
+    const previous = qualities.get(rate)
+    if (previous) {
+      const rankEntry = (entry: HuyaQuality) => (isHuyaRestrictedQuality(entry) ? 0 : 10) + huyaCodecRank(entry)
+      if (rankEntry(option) <= rankEntry(previous)) continue
     }
     qualities.set(rate, option)
   }
@@ -447,7 +458,7 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
   if (!page.ok) return page
   const displayRoom = inputRoom !== page.room ? inputRoom : undefined
   const selected = requestedQuality === undefined
-    ? orderHuyaFallbackQualities(page.qualities, undefined, true)[0]
+    ? orderHuyaFallbackQualities(page.qualities, undefined, true, deps.preferHighestQuality === true)[0]
     : page.qualities.find(option => option.id === requestedQuality)
   if (page.qualities.length && !selected) {
     return {
