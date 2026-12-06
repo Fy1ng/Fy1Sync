@@ -1312,6 +1312,99 @@ describe('AutoSyncController rate correction', () => {
     expect(fixture.seeks).toEqual([])
     expect(fixture.changes.every(change => change.rate === 1)).toBe(true)
   })
+
+  it('nudges at or below 0.5 s and seeks strictly above 0.5 s when seekThresholdSeconds is 0.5', async () => {
+    const atThreshold = rateDeps(0.5)
+    const atResult = await new AutoSyncController(atThreshold.deps, { seekThresholdSeconds: 0.5 }).run(applied, 'silent')
+    expect(atResult.phase).toBe('done')
+    expect(atThreshold.seeks).toEqual([])
+    expect(atThreshold.changes.some(change => change.rate < 1)).toBe(true)
+
+    const aboveThreshold = rateDeps(0.51)
+    const aboveResult = await new AutoSyncController(aboveThreshold.deps, { seekThresholdSeconds: 0.5 }).run(applied, 'silent')
+    expect(aboveResult.phase).toBe('done')
+    expect(aboveThreshold.seeks).toEqual([{ role: 'official', to: 499.49 }])
+    expect(aboveThreshold.changes.every(change => change.rate === 1)).toBe(true)
+  })
+
+  it('converges silent roles in ~2 s (0.5 s) and ~4 s (1.0 s) using [0.75, 1.25] while narrowing immediately on unmute', async () => {
+    // 1. Silent official (0.5 s) -> 0.75x and converges within ~2 s.
+    let monoStart = 0
+    let monoEnd = 0
+    const silentHalf = rateDeps(0.5)
+    let nowHalf = 1_000
+    silentHalf.deps.monotonicNow = () => nowHalf
+    silentHalf.deps.sleep = async ms => {
+      nowHalf += ms
+      silentHalf.positions.official += (ms / 1000) * silentHalf.rates.official
+      silentHalf.positions.commentary += (ms / 1000) * silentHalf.rates.commentary
+    }
+    silentHalf.deps.isRoleSilent = role => role === 'official'
+    silentHalf.deps.onRateNudgeChange = nudging => {
+      if (nudging) monoStart = nowHalf
+      else monoEnd = nowHalf
+    }
+    const resHalf = await new AutoSyncController(silentHalf.deps, { seekThresholdSeconds: 0.5 }).run(applied, 'silent')
+    expect(resHalf.phase).toBe('done')
+    expect(silentHalf.seeks).toEqual([])
+    expect(silentHalf.changes.some(c => c.role === 'official' && c.rate === 0.75)).toBe(true)
+    expect(silentHalf.changes.every(c => c.rate >= 0.75 && c.rate <= 1.25)).toBe(true)
+    expect(monoStart).toBeGreaterThan(0)
+    expect(monoEnd - monoStart).toBeGreaterThan(0)
+    expect(monoEnd - monoStart).toBeLessThanOrEqual(2_400)
+
+    // Non-finite seekThresholdSeconds passed to controller fails closed to seek instead of nudging.
+    const invalidThreshold = rateDeps(0.3)
+    const resInvalidThreshold = await new AutoSyncController(
+      invalidThreshold.deps,
+      { seekThresholdSeconds: Number.NaN },
+    ).run(applied, 'silent')
+    expect(resInvalidThreshold.phase).toBe('done')
+    expect(invalidThreshold.seeks).toHaveLength(1)
+    expect(invalidThreshold.changes.every(c => c.rate === 1)).toBe(true)
+
+    // 2. Silent official (1.0 s with 1.0 s threshold) -> converges within <= 4.2 s of nudging.
+    const silentOne = rateDeps(1.0)
+    let nowOne = 1_000
+    let nudgeStarted = 0
+    let nudgeEnded = 0
+    silentOne.deps.monotonicNow = () => nowOne
+    silentOne.deps.sleep = async ms => {
+      nowOne += ms
+      silentOne.positions.official += (ms / 1000) * silentOne.rates.official
+      silentOne.positions.commentary += (ms / 1000) * silentOne.rates.commentary
+    }
+    silentOne.deps.isRoleSilent = role => role === 'official'
+    silentOne.deps.onRateNudgeChange = nudging => {
+      if (nudging) nudgeStarted = nowOne
+      else nudgeEnded = nowOne
+    }
+    const resOne = await new AutoSyncController(silentOne.deps, { seekThresholdSeconds: 1.0 }).run(applied, 'silent')
+    expect(resOne.phase).toBe('done')
+    expect(silentOne.changes.some(c => c.role === 'official' && c.rate === 0.75)).toBe(true)
+    expect(nudgeEnded - nudgeStarted).toBeLessThanOrEqual(4_200)
+
+    // 3. Mid-nudge unmute switches rate bounds immediately back into [0.95, 1.05].
+    const unmuted = rateDeps(1.0)
+    let silentOfficial = true
+    let polls = 0
+    const ratesAfterUnmute: number[] = []
+    unmuted.deps.isRoleSilent = role => role === 'official' && silentOfficial
+    const origSleep = unmuted.deps.sleep!
+    unmuted.deps.sleep = async ms => {
+      if (unmuted.rates.official !== 1) {
+        polls += 1
+        if (polls === 2) silentOfficial = false
+        else if (polls > 2) ratesAfterUnmute.push(unmuted.rates.official)
+      }
+      await origSleep(ms)
+    }
+    const resUnmuted = await new AutoSyncController(unmuted.deps, { seekThresholdSeconds: 1.0 }).run(applied, 'silent')
+    expect(resUnmuted.phase).toBe('done')
+    expect(unmuted.changes.some(c => c.role === 'official' && c.rate === 0.75)).toBe(true)
+    expect(ratesAfterUnmute.length).toBeGreaterThan(0)
+    expect(ratesAfterUnmute.every(r => r >= 0.95 && r <= 1.05)).toBe(true)
+  })
 })
 
 describe('AutoSyncController buffer limits', () => {

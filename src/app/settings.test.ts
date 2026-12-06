@@ -99,11 +99,15 @@ describe('mergeSettings', () => {
     expect(mergeSettings({ recognitionMode: 'basic' }).recognitionMode).toBe('frame-hash')
     expect(mergeSettings({ recognitionMode: 'style-pack' }).recognitionMode).toBe('frame-hash')
   })
-  it('caps silent speed correction below two seconds while retaining stricter saved thresholds', () => {
-    expect(DEFAULT_SETTINGS.seekThresholdSeconds).toBe(2)
-    expect(mergeSettings({}).seekThresholdSeconds).toBe(2)
+  it('defaults silent seekThresholdSeconds to 0.5 s while capping legacy wider thresholds at 2 s', () => {
+    expect(DEFAULT_SETTINGS.seekThresholdSeconds).toBe(0.5)
+    expect(mergeSettings({}).seekThresholdSeconds).toBe(0.5)
+    expect(mergeSettings({ seekThresholdSeconds: 'bad' }).seekThresholdSeconds).toBe(0.5)
+    expect(mergeSettings({ seekThresholdSeconds: 0.1 }).seekThresholdSeconds).toBe(0.2)
     expect(mergeSettings({ seekThresholdSeconds: 5 }).seekThresholdSeconds).toBe(2)
-    expect(mergeSettings({ seekThresholdSeconds: 1.5 }).seekThresholdSeconds).toBe(1.5)
+    for (const threshold of [0.5, 1, 1.5, 2]) {
+      expect(mergeSettings({ seekThresholdSeconds: threshold }).seekThresholdSeconds).toBe(threshold)
+    }
   })
 
   it('round-trips valid source memories and ignores malformed saved caches', () => {

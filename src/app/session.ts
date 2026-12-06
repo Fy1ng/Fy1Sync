@@ -30,7 +30,7 @@ import {
 import { MediaEngine, type EngineState, type MediaSeekOptions, type MediaSeekOutcome } from '../media/mediaEngine'
 import type { ActiveProfile } from '../core/activeProfile'
 import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
-import { PlaybackRateArbiter } from '../sync/playbackRateArbiter'
+import { MAX_WIDE_ARBITRATED_RATE, PlaybackRateArbiter } from '../sync/playbackRateArbiter'
 import {
   LIVE_DRIFT_COMPLETE_COOLDOWN_MS,
   LIVE_DRIFT_PAUSE_HOLDBACK_MS,
@@ -39,9 +39,16 @@ import {
   type LiveDriftRoleInput,
 } from '../sync/liveDriftCatchup'
 import {
+  directionalPeakNudge,
   estimateRateNudgeSeconds,
+  isLiveHeadroomBlocked,
+  LIVE_WIDE_NUDGE_FULL_HEADROOM_SECONDS,
+  LIVE_WIDE_NUDGE_NARROW_HEADROOM_SECONDS,
+  maxPositiveNudgeRateForHeadroom,
   RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
   rateNudgeAction,
+  resolveRoleRateLimits,
+  type RoleRateLimits,
 } from '../sync/rateNudge'
 import { hasTimelineJump, type TimelineStamp } from '../sync/timelineRevision'
 import {
@@ -384,8 +391,10 @@ const BUFFER_REVIVAL_COOLDOWN_MS = 2_500
 const PICTURE_TIMEOUT_MS = 15_000
 /** Convergence deadband for manual smooth sub-GOP nudging (tighter than SyncCapsule's 0.05 s threshold). */
 const MANUAL_NUDGE_DEADBAND_SECONDS = 0.04
+const MANUAL_DIRECT_NUDGE_THRESHOLD_SECONDS = 0.5
 const MANUAL_NUDGE_POLL_MS = 100
 const MANUAL_NUDGE_TIMEOUT_MS = 45_000
+const MANUAL_SILENT_NUDGE_TIMEOUT_MS = 20_000
 const MANUAL_NUDGE_MAX_TIMEOUT_MS = 65_000
 const MANUAL_NUDGE_STALL_MS = 8_000
 const MANUAL_SETTLE_WATCH_MS = 2_000
@@ -751,6 +760,7 @@ export class Session {
         setPlaybackRate: (role, rate) => {
           if (this.localNudgeOwner === 'manual') return
           if (Math.abs(rate - 1) >= 1e-4) this.localNudgeOwner = 'auto'
+          this.syncRateArbiterLocalNudgeBounds(role)
           this.rateArbiter.setLocalNudge(role, rate)
           if (this.localNudgeOwner === 'auto') {
             const snap = this.rateArbiter.snapshot().localNudge
@@ -759,7 +769,11 @@ export class Session {
             }
           }
         },
-        effectiveNudgeSpeed: (role, rate) => this.rateArbiter.projectedNudgeSpeed(role, rate),
+        isRoleSilent: role => this.isRoleSilentForNudge(role),
+        effectiveNudgeSpeed: (role, rate) => {
+          this.syncRateArbiterLocalNudgeBounds(role)
+          return this.rateArbiter.projectedNudgeSpeed(role, rate)
+        },
         playbackState: role => this.engine.playbackSample(role),
         onAppliedRewind: rewind => {
           if (this.localNudgeOwner === 'manual' || this.manualNudge !== null) return
@@ -826,6 +840,7 @@ export class Session {
       for (const role of SOURCE_ROLES) this.maybeReviveLocalBuffer(role)
       this.reconcileEmptySlotMainRole()
       this.reconcileAutoSwitchMute()
+      this.syncRateArbiterLocalNudgeBounds()
       this.refreshFrameCapture()
       this.notify()
     })
@@ -1168,6 +1183,9 @@ export class Session {
     if (Math.abs(rate - 1) >= 1e-4) {
       this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     }
+    if (this.localNudgeOwner !== null) {
+      this.syncRateArbiterLocalNudgeBounds()
+    }
     this.rateArbiter.setPeerGroupRate(rate)
     this.syncPeerRateSuppression()
   }
@@ -1181,6 +1199,7 @@ export class Session {
   setCastActive(active: boolean): void {
     if (this.disposed || this.castActive === active) return
     this.castActive = active
+    this.syncRateArbiterLocalNudgeBounds()
     if (active) {
       this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, true)
     }
@@ -2057,6 +2076,39 @@ export class Session {
     this.notify()
   }
 
+  private isRoleSilentForNudge(role: SourceRole): boolean {
+    if (this.castActive) return false
+    const effectiveMuted = this.transientMuted[role] !== undefined
+      ? this.transientMuted[role]!
+      : (role === 'official' && this.autoSwitchMutedOfficial ? true : this.settingsValue.muted[role])
+    const volume = this.settingsValue.volume[role]
+    const stateSilent = effectiveMuted || volume <= 0
+    const element = this.engine.element(role)
+    const elementSilent = element.muted || element.volume <= 0
+    return stateSilent && elementSilent
+  }
+
+  private syncRateArbiterLocalNudgeBounds(role?: SourceRole): void {
+    const roles = role ? [role] : SOURCE_ROLES
+    for (const item of roles) {
+      const silent = this.isRoleSilentForNudge(item)
+      this.rateArbiter.setRoleWideLocalNudge(item, silent)
+      const isLive = this.isLiveRoleForNudge(item)
+      let ceiling: number | null = null
+      if (isLive) {
+        const headroom = this.forwardHeadroomForNudge(item)
+        const capThreshold = silent
+          ? LIVE_WIDE_NUDGE_FULL_HEADROOM_SECONDS
+          : LIVE_WIDE_NUDGE_NARROW_HEADROOM_SECONDS
+        if (!Number.isFinite(headroom) || headroom < capThreshold) {
+          const capped = maxPositiveNudgeRateForHeadroom(headroom, silent, true)
+          if (capped < MAX_WIDE_ARBITRATED_RATE) ceiling = capped
+        }
+      }
+      this.rateArbiter.setRoleLocalNudgeCeiling(item, ceiling)
+    }
+  }
+
   private applyRoleAudio(role: SourceRole): void {
     const volume = this.settingsValue.volume[role]
     const effectiveMuted = this.transientMuted[role] !== undefined
@@ -2064,11 +2116,20 @@ export class Session {
       : (role === 'official' && this.autoSwitchMutedOfficial ? true : this.settingsValue.muted[role])
     const element = this.engine.element(role)
     const state = this.engine.getState()[role]
+    const targetSilent = !this.castActive && (effectiveMuted || volume <= 0)
+    if (!targetSilent) {
+      // Narrow playback rate BEFORE unmuting so an audible element never runs outside [0.95, 1.05].
+      this.syncRateArbiterLocalNudgeBounds(role)
+    }
     if (element.volume !== volume || state.volume !== volume) {
       this.engine.setVolume(role, volume, { preserveMuted: true })
     }
     if (element.muted !== effectiveMuted || state.muted !== effectiveMuted) {
       this.engine.setMuted(role, effectiveMuted)
+    }
+    if (targetSilent) {
+      // Mute/zero volume first so wide nudge bounds only unlock after audio output is silenced.
+      this.syncRateArbiterLocalNudgeBounds(role)
     }
   }
 
@@ -5421,7 +5482,8 @@ export class Session {
     const safeEnd = ceiling != null && Number.isFinite(ceiling)
       ? Math.min(snap.timebase.seekableEnd, ceiling)
       : snap.timebase.seekableEnd - 3
-    return Math.max(0, safeEnd - snap.currentTime)
+    const headroom = safeEnd - snap.currentTime
+    return Number.isFinite(headroom) ? Math.max(0, headroom) : 0
   }
 
   private chooseManualNudgeRole(remaining: number): SourceRole | null {
@@ -5457,15 +5519,12 @@ export class Session {
   /** Sub-GOP manual deltas on live streams converge directly by playback rate without flushing the decoder. */
   private manualDirectNudgeThreshold(role: SourceRole | null): number {
     if (!role || !this.isLiveRoleForNudge(role)) return 0
-    const segmentDuration = this.engine.getState()[role].segmentDuration
-    if (segmentDuration != null && Number.isFinite(segmentDuration) && segmentDuration > 0) {
-      return Math.min(1.5, Math.max(0.55, segmentDuration * 0.55))
-    }
-    return 1.1
+    return MANUAL_DIRECT_NUDGE_THRESHOLD_SECONDS
   }
 
   private setManualLocalNudge(role: SourceRole, rate: number): void {
     this.localNudgeOwner = 'manual'
+    this.syncRateArbiterLocalNudgeBounds(role)
     this.rateArbiter.setLocalNudge(role, rate)
   }
 
@@ -5475,18 +5534,39 @@ export class Session {
     this.rateArbiter.clearLocalNudge()
   }
 
-  private manualNudgeBudgetMs(error: number, role: SourceRole, rate: number): number | null {
-    const peakRate = rate < 1 ? 0.95 : 1.05
+  private manualNudgeConfig(role: SourceRole): RoleRateLimits {
+    const silent = this.isRoleSilentForNudge(role)
+    const isLive = this.isLiveRoleForNudge(role)
+    return resolveRoleRateLimits({
+      silent,
+      isLive,
+      headroomSeconds: isLive ? this.forwardHeadroomForNudge(role) : Infinity,
+      audibleGain: 0.5,
+    })
+  }
+
+  private manualNudgeBudgetMs(
+    error: number,
+    role: SourceRole,
+    rate: number,
+    cfg = this.manualNudgeConfig(role),
+  ): number | null {
+    const { peakRate, maxRateOffset: directionalMaxOffset } = directionalPeakNudge(rate, cfg)
+    if (directionalMaxOffset < 0.01) return null
+    this.syncRateArbiterLocalNudgeBounds(role)
     const peakSpeed = this.rateArbiter.projectedNudgeSpeed(role, peakRate)
     if (peakSpeed < 0.01) return null
     const estimatedSec = estimateRateNudgeSeconds(error, peakSpeed, {
       deadbandSeconds: MANUAL_NUDGE_DEADBAND_SECONDS,
-      gain: 0.5,
+      gain: cfg.gain,
+      silent: cfg.silent,
+      maxRateOffset: directionalMaxOffset,
     })
     if (!Number.isFinite(estimatedSec)) return null
     const neededMs = Math.ceil((estimatedSec + 5) * 1000)
     if (neededMs > MANUAL_NUDGE_MAX_TIMEOUT_MS) return null
-    return Math.max(MANUAL_NUDGE_TIMEOUT_MS, neededMs)
+    const floorMs = cfg.silent ? MANUAL_SILENT_NUDGE_TIMEOUT_MS : MANUAL_NUDGE_TIMEOUT_MS
+    return Math.max(floorMs, neededMs)
   }
 
   private planManualNudge(remaining: number): { role: SourceRole; rate: number; timeoutMs: number } | null {
@@ -5496,27 +5576,35 @@ export class Session {
     }
     let role = this.chooseManualNudgeRole(roundedRemaining)
     if (!role) return null
+    let cfg = this.manualNudgeConfig(role)
     let action = rateNudgeAction(roundedRemaining, role, {
       seekThresholdSeconds: RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
       deadbandSeconds: MANUAL_NUDGE_DEADBAND_SECONDS,
-      gain: 0.5,
+      gain: cfg.gain,
+      silent: cfg.silent,
+      minRate: cfg.minRate,
+      maxRate: cfg.maxRate,
     })
     if (
       action.kind === 'rate'
       && action.rate > 1
-      && (this.forwardHeadroomForNudge(action.role) < 0.25 || this.applied[action.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
+      && (isLiveHeadroomBlocked(this.forwardHeadroomForNudge(action.role)) || this.applied[action.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
     ) {
       const nextRole: SourceRole = action.role === 'official' ? 'commentary' : 'official'
       if (!this.isLiveRoleForNudge(nextRole)) return null
       role = nextRole
+      cfg = this.manualNudgeConfig(role)
       action = rateNudgeAction(roundedRemaining, role, {
         seekThresholdSeconds: RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
         deadbandSeconds: MANUAL_NUDGE_DEADBAND_SECONDS,
-        gain: 0.5,
+        gain: cfg.gain,
+        silent: cfg.silent,
+        minRate: cfg.minRate,
+        maxRate: cfg.maxRate,
       })
     }
     if (action.kind !== 'rate' || !this.isLiveRoleForNudge(action.role)) return null
-    const timeoutMs = this.manualNudgeBudgetMs(roundedRemaining, action.role, action.rate)
+    const timeoutMs = this.manualNudgeBudgetMs(roundedRemaining, action.role, action.rate, cfg)
     if (timeoutMs === null) return null
     return { role: action.role, rate: action.rate, timeoutMs }
   }
@@ -5653,7 +5741,7 @@ export class Session {
     const deltaO = officialTime - active.lastPositions.official
     const deltaC = commentaryTime - active.lastPositions.commentary
     const elapsedSec = Math.max(0, (now - active.lastTickAt) / 1000)
-    const maxPlausible = Math.max(0.5, elapsedSec * 1.3 + 0.35)
+    const maxPlausible = Math.max(0.5, elapsedSec * 1.4 + 0.35)
     if (deltaO < -0.05 || deltaC < -0.05 || deltaO > maxPlausible || deltaC > maxPlausible) {
       this.finishManualNudge(false)
       return
@@ -5664,7 +5752,7 @@ export class Session {
     if (deltaO > 0.005) active.lastProgressAt.official = now
     if (deltaC > 0.005) active.lastProgressAt.commentary = now
     const minProgress = Math.max(0.01, Math.min(0.05, elapsedSec * 0.15))
-    const maxProgress = Math.max(0.35, elapsedSec * 1.25 + 0.15)
+    const maxProgress = Math.max(0.35, elapsedSec * 1.35 + 0.15)
     const bothAdvancing = deltaO >= minProgress && deltaO <= maxProgress
       && deltaC >= minProgress && deltaC <= maxProgress
       && samples.official.readyState >= 3 && samples.commentary.readyState >= 3
@@ -5762,7 +5850,7 @@ export class Session {
     if (
       needsForwardOnActiveRole
       && this.isLiveRoleForNudge(active.role)
-      && (this.forwardHeadroomForNudge(active.role) < 0.25 || this.applied[active.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
+      && (isLiveHeadroomBlocked(this.forwardHeadroomForNudge(active.role)) || this.applied[active.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
     ) {
       const nextRole: SourceRole = active.role === 'official' ? 'commentary' : 'official'
       if (!this.isLiveRoleForNudge(nextRole)) {
@@ -5771,10 +5859,14 @@ export class Session {
       }
     }
 
+    let activeCfg = this.manualNudgeConfig(active.role)
     const preStallAction = rateNudgeAction(error, active.role, {
       seekThresholdSeconds: RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
       deadbandSeconds: MANUAL_NUDGE_DEADBAND_SECONDS,
-      gain: 0.5,
+      gain: activeCfg.gain,
+      silent: activeCfg.silent,
+      minRate: activeCfg.minRate,
+      maxRate: activeCfg.maxRate,
     })
 
     // While either stream is stalled or buffering, pause rate correction at 1x and defer
@@ -5812,7 +5904,7 @@ export class Session {
     }
     if (
       action.rate > 1
-      && (this.forwardHeadroomForNudge(action.role) < 0.25 || this.applied[action.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
+      && (isLiveHeadroomBlocked(this.forwardHeadroomForNudge(action.role)) || this.applied[action.role] <= MANUAL_NUDGE_DEADBAND_SECONDS)
     ) {
       const nextRole: SourceRole = action.role === 'official' ? 'commentary' : 'official'
       // Never switch playback-rate nudging onto a VOD role when a live role runs out of
@@ -5827,10 +5919,14 @@ export class Session {
       active.baseCommentary = commentaryTime
       active.segmentInitialError = error
       active.role = nextRole
+      activeCfg = this.manualNudgeConfig(active.role)
       action = rateNudgeAction(error, active.role, {
         seekThresholdSeconds: RATE_NUDGE_SEEK_BOUNDARY_SECONDS,
         deadbandSeconds: MANUAL_NUDGE_DEADBAND_SECONDS,
-        gain: 0.5,
+        gain: activeCfg.gain,
+        silent: activeCfg.silent,
+        minRate: activeCfg.minRate,
+        maxRate: activeCfg.maxRate,
       })
       if (action.kind !== 'rate') {
         if (action.kind === 'aligned' && active.advancingTicks >= 2) {
@@ -5842,10 +5938,14 @@ export class Session {
       }
     }
     active.peakObservedError = Math.max(active.peakObservedError, Math.abs(error))
-    const dynamicBudget = this.manualNudgeBudgetMs(active.peakObservedError, action.role, action.rate)
+    let dynamicBudget = this.manualNudgeBudgetMs(active.peakObservedError, action.role, action.rate, activeCfg)
     if (dynamicBudget === null) {
-      this.finishManualNudge(false)
-      return
+      const remainingBudget = this.manualNudgeBudgetMs(error, action.role, action.rate, activeCfg)
+      if (remainingBudget === null) {
+        this.finishManualNudge(false)
+        return
+      }
+      dynamicBudget = Math.min(MANUAL_NUDGE_MAX_TIMEOUT_MS, Math.max(active.timeoutMs, (now - active.startedAt) + remainingBudget))
     }
     active.timeoutMs = Math.max(active.timeoutMs, dynamicBudget)
     if (now - active.startedAt > active.timeoutMs) {
@@ -5893,7 +5993,7 @@ export class Session {
         const deltaO = officialSnap.currentTime - active.lastPositions.official
         const deltaC = commentarySnap.currentTime - active.lastPositions.commentary
         const elapsedSec = Math.max(0, (this.monotonicNow() - active.lastTickAt) / 1000)
-        const maxPlausible = Math.max(0.15, elapsedSec * 1.3 + 0.15)
+        const maxPlausible = Math.max(0.15, elapsedSec * 1.4 + 0.15)
         const plausible = deltaO >= -0.05 && deltaC >= -0.05 && deltaO <= maxPlausible && deltaC <= maxPlausible
         if (plausible) {
           this.applyManualNudgeProgress(active, officialSnap.currentTime, commentarySnap.currentTime)
@@ -7111,7 +7211,9 @@ export class Session {
   }
 
   setSeekThreshold(seconds: number): void {
-    const threshold = Math.max(0.2, Math.min(2, seconds))
+    const threshold = Number.isFinite(seconds)
+      ? Math.max(0.2, Math.min(2, seconds))
+      : DEFAULT_SETTINGS.seekThresholdSeconds
     this.updateSettings({ seekThresholdSeconds: threshold })
     this.autoSync.configure({ seekThresholdSeconds: threshold })
   }

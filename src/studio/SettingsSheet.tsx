@@ -582,8 +582,8 @@ function AlignPrefs(): React.ReactNode {
       <div className="field-stack">
         <span className="field-label">保持对齐的跳转门槛</span>
         <Segmented label="保持对齐的跳转门槛" value={settings.seekThresholdSeconds} onChange={(seconds) => session.setSeekThreshold(seconds)}
-          options={[1, 1.5, 2].map((value) => ({ value, label: `${value} 秒` }))} />
-        <p className="muted">定时对齐时，偏差小于此值会变速，不直接跳转</p>
+          options={[0.5, 1, 1.5, 2].map((value) => ({ value, label: `${value} 秒` }))} />
+        <p className="muted">定时对齐时，偏差不超过此值会变速，不直接跳转</p>
       </div>
     </Group>
   )
