@@ -756,4 +756,29 @@ describe('Huya resolver token fallback and media boundary', () => {
       expect(result.stream.mediaAccess?.scope.permits(new URL('http://127.0.0.1/live.flv'), ['127.0.0.1'], false)).toBe(false)
     }
   })
+
+  it('extracts broadcaster streamerName from Huya profile/live metadata and preserves vanity slug displayRoom', async () => {
+    const htmlWithNick = page({ profileRoom: 825801 }, [sampleLine()])
+      + '<script>var TT_PROFILE_INFO = {"nick":"完美世界电竞频道一"};</script>'
+    const byId = await resolveHuya('825801', deps({ fetchText: async () => htmlWithNick }))
+    expect(byId).toMatchObject({
+      ok: true,
+      stream: {
+        label: '虎牙 完美世界电竞频道一',
+        streamerName: '完美世界电竞频道一',
+        sourceRoom: '825801',
+      },
+    })
+
+    const bySlug = await resolveHuya('https://www.huya.com/kpl', deps({ fetchText: async () => htmlWithNick }))
+    expect(bySlug).toMatchObject({
+      ok: true,
+      stream: {
+        label: '虎牙 完美世界电竞频道一',
+        streamerName: '完美世界电竞频道一',
+        displayRoom: 'kpl',
+        sourceRoom: '825801',
+      },
+    })
+  })
 })

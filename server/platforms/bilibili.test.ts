@@ -852,4 +852,62 @@ describe('Bilibili actual upstream quality', () => {
       },
     })
   })
+
+  it('populates vanity short_id displayRoom and optional anchor streamerName without failing on lookup errors', async () => {
+    const payload = {
+      code: 0,
+      data: {
+        room_id: 7734200,
+        short_id: 6,
+        uid: 50329118,
+        live_status: 1,
+        playurl_info: fixture(10000, [10000]).data.playurl_info,
+      },
+    }
+    const depsWithName = dependencies('10000', payload)
+    depsWithName.fetchBilibiliAnchorName = vi.fn(async (uid: string) => uid === '50329118' ? '哔哩哔哩英雄联盟赛事' : null)
+    const named = await resolveBilibili('7734200', depsWithName)
+    expect(named).toMatchObject({
+      ok: true,
+      stream: {
+        label: '哔哩哔哩英雄联盟赛事',
+        streamerName: '哔哩哔哩英雄联盟赛事',
+        displayRoom: '6',
+        sourceRoom: '7734200',
+        danmakuRoom: 'bilibili:7734200',
+      },
+    })
+
+    const depsFailing = dependencies('10000', payload)
+    depsFailing.fetchBilibiliAnchorName = vi.fn(async () => { throw new Error('network down') })
+    const fallback = await resolveBilibili('7734200', depsFailing)
+    expect(fallback).toMatchObject({
+      ok: true,
+      stream: {
+        label: '哔哩哔哩 6',
+        displayRoom: '6',
+        sourceRoom: '7734200',
+      },
+    })
+
+    // Slow anchor lookup must never stall stream startup beyond the short non-blocking budget.
+    vi.useFakeTimers()
+    try {
+      const depsSlow = dependencies('10000', payload)
+      depsSlow.fetchBilibiliAnchorName = vi.fn(() => new Promise<string | null>(() => {}))
+      const pending = resolveBilibili('7734200', depsSlow)
+      await vi.advanceTimersByTimeAsync(450)
+      const timedOut = await pending
+      expect(timedOut).toMatchObject({
+        ok: true,
+        stream: {
+          label: '哔哩哔哩 6',
+          displayRoom: '6',
+          sourceRoom: '7734200',
+        },
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

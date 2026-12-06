@@ -3,6 +3,7 @@ import { StreamFailureError } from '../networkFailure'
 
 import { createHash } from 'node:crypto'
 import { localMediaHost, mediaChild, mediaEntry } from '../mediaAccess'
+import { formatPlatformDisplayName } from '../../src/core/streamerName'
 import { failure, MANUAL_URL_HINT, type QualityOption, type ResolveResult, type ResolverDeps } from './types'
 
 const REFERER = 'https://www.douyu.com/'
@@ -227,12 +228,18 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
       notes.push(`所选画质不可用，已切换为${returnedLabel}`)
     }
   }
+  const displayRoom = identity.identity.displayRoom ?? (identity.identity.inputRoom !== room ? identity.identity.inputRoom : undefined)
+  const streamerName = identity.identity.streamerName
+  const label = formatPlatformDisplayName('斗鱼', streamerName, displayRoom ?? room) ?? `斗鱼 ${room}`
   return { ok: true, stream: {
     platform: 'douyu',
     mediaAccess: mediaChild(mediaEntry(REFERER)),
     url: deps.proxify(url.toString()), kind: /\.m3u8?$/i.test(url.pathname) ? 'hls' : 'progressive',
     cdnLineCount: lineCount,
-    label: `斗鱼 ${room}`, channel: room, sourceRoom: room, requiresProxy: true, danmakuRoom: room,
+    label,
+    ...(streamerName ? { streamerName } : {}),
+    ...(displayRoom ? { displayRoom } : {}),
+    channel: room, sourceRoom: room, requiresProxy: true, danmakuRoom: room,
     headers: { Referer: REFERER, 'User-Agent': USER_AGENT }, qualities, quality: returnedRate, notes,
     ...(cdn ? { douyuWatchCdn: cdn } : {}),
   } }

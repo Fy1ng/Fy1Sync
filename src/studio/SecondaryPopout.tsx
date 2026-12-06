@@ -35,6 +35,7 @@ import { Icon } from './kit'
 import type { PreviewStatusBadge } from './PreviewPip'
 import { ROLE_LABEL } from './sources'
 import { nudgeStepFor, startAutoAlign } from './sync'
+import { TooltipLayer, TOOLTIP_POPOUT_CSS } from './TooltipLayer'
 
 export const SECONDARY_POPOUT_PATH = '/secondary-preview'
 export const SECONDARY_POPOUT_FRAME = 'fy1sync-secondary-preview'
@@ -522,6 +523,7 @@ const POPOUT_STYLES = `
     border: 1px solid var(--line-2);
     color: inherit;
   }
+  ${TOOLTIP_POPOUT_CSS}
   @media (max-width: 560px) {
     .popout-tool-label {
       display: none;
@@ -1414,6 +1416,7 @@ function PopoutContent({
           </div>
         )}
       </div>
+      <TooltipLayer targetWindow={childWindow} />
     </div>
   )
 }

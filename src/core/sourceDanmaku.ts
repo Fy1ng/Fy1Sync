@@ -1,4 +1,5 @@
 import { parseDouyinInput } from './douyinInput'
+import { sanitizeDisplayRoom } from './streamerName'
 import type { MediaDescriptor } from './types'
 
 export type RoomPlatform = 'douyu' | 'bilibili' | 'huya' | 'douyin'
@@ -48,19 +49,21 @@ export function douyinDanmakuRoom(descriptor: Pick<MediaDescriptor, 'input' | 'd
 export function sourceDanmakuRoom(source: MediaDescriptor | null): { key: string; name: string; platform: RoomPlatform } | null {
   if (!source) return null
   const { platform, sourceRoom, danmakuRoom, input } = source
-  const name = roomFromInput(input)
+  const inputRoom = roomFromInput(input)
+  const displayName = sanitizeDisplayRoom(source.displayRoom) ?? inputRoom
   if (platform === 'douyin') {
     const key = douyinDanmakuRoom(source)
     return key ? { key, name: key.slice('douyin:'.length), platform } : null
   }
   if (platform === 'huya' || platform === 'bilibili') {
-    const key = danmakuRoom ?? sourceRoom ?? (platform === 'huya' ? name : null)
+    // Subscription key must come strictly from canonical room/input identity, never display-only `displayRoom`.
+    const key = danmakuRoom ?? sourceRoom ?? (platform === 'huya' ? inputRoom : null)
     const room = key?.replace(new RegExp(`^${platform}:`), '')
     const pattern = platform === 'huya' ? /^[A-Za-z0-9_-]{1,64}$/ : /^[1-9]\d{0,11}$/
-    return room && pattern.test(room) ? { key: `${platform}:${room}`, name: name ?? room, platform } : null
+    return room && pattern.test(room) ? { key: `${platform}:${room}`, name: displayName ?? room, platform } : null
   }
   if (platform === 'douyu' && danmakuRoom && /^[1-9]\d{0,11}$/.test(danmakuRoom)) {
-    return { key: danmakuRoom, name: name ?? danmakuRoom, platform }
+    return { key: danmakuRoom, name: displayName ?? danmakuRoom, platform }
   }
   return null
 }

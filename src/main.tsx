@@ -7,6 +7,7 @@ import { SECONDARY_POPOUT_PATH, SECONDARY_POPOUT_READY_EVENT, SECONDARY_POPOUT_R
 import { Studio } from './studio/Studio'
 import { StartWindow } from './studio/StartWindow'
 import { TitleBar } from './studio/TitleBar'
+import { TooltipLayer } from './studio/TooltipLayer'
 import './studio/titlebar.css'
 
 const PipPage = lazy(() => import('./studio/pip/PipPage'))
@@ -47,9 +48,12 @@ function App(): React.ReactNode {
   const pathname = window.location.pathname.replace(/\/+$/, '')
   if (pathname === '/pip') {
     return (
-      <Suspense fallback={null}>
-        <PipPage />
-      </Suspense>
+      <>
+        <Suspense fallback={null}>
+          <PipPage />
+        </Suspense>
+        <TooltipLayer />
+      </>
     )
   }
   if (pathname === SECONDARY_POPOUT_PATH) {
@@ -61,6 +65,7 @@ function App(): React.ReactNode {
       <SessionProvider session={sharedSession()}>
         <TitleBar detail="开始菜单" />
         <StartWindow />
+        <TooltipLayer />
       </SessionProvider>
     )
   }
@@ -69,6 +74,7 @@ function App(): React.ReactNode {
       <SessionProvider session={sharedSession()}>
         <TitleBar detail="播放画面" />
         <Studio windowMode="split" />
+        <TooltipLayer />
       </SessionProvider>
     )
   }
@@ -76,6 +82,7 @@ function App(): React.ReactNode {
     <SessionProvider session={sharedSession()}>
       <TitleBar />
       <Studio />
+      <TooltipLayer />
     </SessionProvider>
   )
 }

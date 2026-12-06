@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createDouyuRoomResolver, type ResolveDouyuRoom } from '../server/platforms/douyuRoom'
 import type { AcquisitionService } from '../server/api'
-import { createResolverDeps, sanitizedFailure } from '../server/api'
+import { createBilibiliAnchorNameFetcher, createResolverDeps, sanitizedFailure } from '../server/api'
 import { mediaRequestPolicy, type ProxyConfig } from '../server/config'
 import { mediaChild, mediaEntry, type MediaAccess } from '../server/mediaAccess'
 import { probeMediaKind } from '../server/mediaProbe'
@@ -143,6 +143,8 @@ export class Acquisition implements AcquisitionService {
   private readonly youtubeAuthListeners = new Set<() => void>()
   private readonly lastBufferStates = new Map<StreamId, BufferState>()
   private readonly lastEmittedStates = new Map<StreamId, string>()
+  private readonly douyuIdentityCache = new Map<string, { displayRoom?: string; streamerName?: string }>()
+  private readonly fetchBilibiliAnchor: (uid: string, network?: NetworkContext) => Promise<string | null>
   private bufferUnsubscribe?: () => void
   private generationSequence = 0
   private bufferGenerationSequence = 0
@@ -171,7 +173,9 @@ export class Acquisition implements AcquisitionService {
     readyTimeoutMs?: number
     preferHardwareCodecs?: () => boolean
     ensureTools?: (platform: PlatformKind | null) => Promise<void>
-  }) {}
+  }) {
+    this.fetchBilibiliAnchor = createBilibiliAnchorNameFetcher(deps.proxy, deps.fetchImpl)
+  }
 
   async resolve(
     input: string,
@@ -2600,7 +2604,18 @@ export class Acquisition implements AcquisitionService {
       ...(direct?.headers ? { directHeaders: direct.headers } : {}),
       ...(direct?.label ? { directLabel: direct.label } : {}),
       resolveDouyuRoom: this.deps.resolveDouyuRoom ?? createDouyuRoomResolver(this.deps.proxy, this.deps.fetchImpl, this.deps.dns, network).resolve,
-      ...(confirmedRoom ? { douyuRoomIdentity: { room: confirmedRoom, inputRoom: confirmedRoom } } : {}),
+      ...(confirmedRoom ? (() => {
+        const cached = this.douyuIdentityCache.get(confirmedRoom)
+        return {
+          douyuRoomIdentity: {
+            room: confirmedRoom,
+            inputRoom: cached?.displayRoom ?? confirmedRoom,
+            ...(cached?.displayRoom ? { displayRoom: cached.displayRoom } : {}),
+            ...(cached?.streamerName ? { streamerName: cached.streamerName } : {}),
+          },
+        }
+      })() : {}),
+      ...(detected === 'bilibili' ? { fetchBilibiliAnchorName: (uid: string) => this.fetchBilibiliAnchor(uid, network) } : {}),
       runYtDlp: async url => {
         if (extra.youtubeMetadata?.info !== undefined) return extra.youtubeMetadata.info
         const info = await (diagnostic
@@ -2625,6 +2640,16 @@ export class Acquisition implements AcquisitionService {
         return { ok: false, failure: { ...sanitized.failure, availableQualities } }
       }
       return sanitized
+    }
+    if (result.stream.platform === 'douyu' && result.stream.sourceRoom && (result.stream.displayRoom || result.stream.streamerName)) {
+      if (this.douyuIdentityCache.size >= 64) {
+        const oldest = this.douyuIdentityCache.keys().next().value
+        if (oldest !== undefined) this.douyuIdentityCache.delete(oldest)
+      }
+      this.douyuIdentityCache.set(result.stream.sourceRoom, {
+        ...(result.stream.displayRoom ? { displayRoom: result.stream.displayRoom } : {}),
+        ...(result.stream.streamerName ? { streamerName: result.stream.streamerName } : {}),
+      })
     }
     const isRtmp = result.stream.platform === 'direct' && isRtmpScheme(result.stream.url)
     if (network.media && result.stream.platform === 'direct' && !isRtmp) {

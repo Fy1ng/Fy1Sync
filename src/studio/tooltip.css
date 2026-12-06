@@ -1,0 +1,64 @@
+/*
+ * Global custom-drawn tooltip rendered in the browser Top Layer (`popover="manual"`),
+ * replacing native OS `title` tooltips everywhere across main, start, player, and popout windows.
+ */
+
+.studio-tooltip {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 6px 10px;
+  max-width: min(360px, calc(100vw - 24px));
+  font-family: var(--cjk, 'Noto Sans SC', system-ui, -apple-system, 'Segoe UI', sans-serif);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: 0.01em;
+  color: var(--chalk, #f3f0ea);
+  background: rgb(22 22 26 / 94%);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgb(255 255 255 / 13%);
+  border-radius: 8px;
+  box-shadow:
+    0 12px 30px rgb(0 0 0 / 54%),
+    0 2px 6px rgb(0 0 0 / 32%);
+  white-space: pre-line;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  pointer-events: none;
+  user-select: none;
+  z-index: 2147483647;
+  opacity: 0;
+  transform: translate3d(0, 3px, 0) scale(0.985);
+  transition:
+    opacity 90ms cubic-bezier(0.4, 0, 1, 1),
+    transform 90ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+.studio-tooltip[data-placement='top'] {
+  transform: translate3d(0, -3px, 0) scale(0.985);
+}
+
+.studio-tooltip[data-visible='true'] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity 120ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.studio-tooltip[popover]:not(:popover-open) {
+  display: none;
+}
+
+.studio-tooltip:not([popover]):not([data-open='true']) {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studio-tooltip,
+  .studio-tooltip[data-visible='true'] {
+    transition-duration: 1ms;
+    transform: none;
+  }
+}

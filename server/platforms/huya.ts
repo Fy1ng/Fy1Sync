@@ -6,6 +6,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { localMediaHost, mediaChild, mediaEntry } from '../mediaAccess'
 import { decodeHuyaTokenResponse, encodeHuyaTokenRequest } from './huyaWup'
 import { failure, MANUAL_URL_HINT, type QualityOption, type ResolveResult, type ResolverDeps } from './types'
+import { formatPlatformDisplayName, sanitizeStreamerName } from '../../src/core/streamerName'
 
 const REFERER = 'https://www.huya.com/'
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36'
@@ -224,7 +225,7 @@ export function parseHuyaQualities(value: unknown): HuyaQuality[] {
 }
 
 type Line = { cdn: string; priority: number; name: string; base: string; antiCode: string; presenter: bigint }
-type PageResult = { ok: true; room: string; lines: Line[]; qualities: HuyaQuality[] } | Extract<ResolveResult, { ok: false }>
+type PageResult = { ok: true; room: string; lines: Line[]; qualities: HuyaQuality[]; streamerName?: string } | Extract<ResolveResult, { ok: false }>
 
 /** Normalize a Huya media URL or base+stream into a CDN-tag-independent endpoint key. */
 export function normalizeHuyaEndpoint(rawUrl: string): string {
@@ -297,6 +298,10 @@ export function parseHuyaPage(rawPage: string, inputRoom: string): PageResult {
   const stream = record(parseHuyaJson(rawPage, /\bstream\s*:\s*/, 1_048_576))
   const data = Array.isArray(stream.data) && stream.data.length <= 100 ? record(stream.data[0]) : {}
   const live = record(data.gameLiveInfo)
+  const profile = record(parseHuyaJson(rawPage, /\bTT_PROFILE_INFO\s*=\s*/, 65_536))
+  const streamerName = sanitizeStreamerName(
+    decodeHuyaHtmlEntities(text(live.nick, 120) || text(profile.nick, 120) || text(room.nick, 120)),
+  )
   if (replayTitle(live.introduction) || replayTitle(live.roomName)) return failure('not-live', '虎牙房间当前正在播放回放或重播', '请切换到正在直播的房间')
   const qualities = parseHuyaQualities(stream.vMultiStreamInfo)
   const lines = Array.isArray(data.gameStreamInfoList) && data.gameStreamInfoList.length <= 100 ? data.gameStreamInfoList.flatMap((raw): Line[] => {
@@ -309,7 +314,7 @@ export function parseHuyaPage(rawPage: string, inputRoom: string): PageResult {
       || !priorityRate(line.iWebPriorityRate) || line.sFlvUrlSuffix !== 'flv' || !base || base.search || presenter === null) return []
     return [{ cdn, name, priority: line.iWebPriorityRate, base: base.href.replace(/\/+$/, ''), antiCode: text(line.sFlvAntiCode, MAX_TOKEN), presenter }]
   }).sort((a, b) => (a.priority < 0 ? 1 : 0) - (b.priority < 0 ? 1 : 0) || b.priority - a.priority) : []
-  return { ok: true, room: canonical, lines, qualities }
+  return { ok: true, room: canonical, lines, qualities, ...(streamerName ? { streamerName } : {}) }
 }
 
 /** Rotate only the low 32-bit word left by 8; preserve the upper word exactly. */
@@ -363,13 +368,20 @@ function resolved(
   deps: ResolverDeps,
   cdnLineCount = 1,
   videoCodec?: 'hevc',
+  streamerName?: string,
+  displayRoom?: string,
 ): ResolveResult {
+  const effectiveDisplay = displayRoom && displayRoom !== room ? displayRoom : undefined
+  const streamLabel = formatPlatformDisplayName('虎牙', streamerName, effectiveDisplay ?? room) ?? `虎牙 ${room}`
   // Never include raw titles, tokens, headers or extractor output in public metadata.
   return { ok: true, stream: {
     platform: 'huya', url: deps.proxify(url.href), kind: 'progressive', inputContainer: 'flv',
     mediaAccess: mediaChild(mediaEntry(REFERER)),
     cdnLineCount: Math.max(1, cdnLineCount),
-    label: `虎牙 ${room}`, channel: room, sourceRoom: room,
+    label: streamLabel,
+    ...(streamerName ? { streamerName } : {}),
+    ...(effectiveDisplay ? { displayRoom: effectiveDisplay } : {}),
+    channel: room, sourceRoom: room,
     requiresProxy: true, headers: { ...HEADERS }, qualities: qualities.map(({ hevcRatio: _ratio, ...option }) => option), quality,
     ...(videoCodec ? { videoCodec } : {}),
     notes: [],
@@ -377,7 +389,7 @@ function resolved(
 }
 
 /** yt-dlp is the last extractor fallback, never a media probe or a login path. */
-async function fallback(room: string, qualities: HuyaQuality[], deps: ResolverDeps, quality: HuyaQuality): Promise<ResolveResult> {
+async function fallback(room: string, qualities: HuyaQuality[], deps: ResolverDeps, quality: HuyaQuality, streamerName?: string, displayRoom?: string): Promise<ResolveResult> {
   if (!deps.runYtDlp) return failure('needs-manual-url', '暂时无法获取虎牙直播，请重试', MANUAL_URL_HINT)
   let data: Record<string, unknown>
   try { data = record(await deps.runYtDlp(`${REFERER}${room}`)) }
@@ -406,7 +418,7 @@ async function fallback(room: string, qualities: HuyaQuality[], deps: ResolverDe
     url.searchParams.set('codec', codec)
     // Original quality omits ratio; some CDN lines reject an explicit ratio=0.
     if (rate === '0') url.searchParams.delete('ratio')
-    return resolved(room, url, qualities.length ? qualities : [quality], quality.id, deps, 1, quality.videoCodec)
+    return resolved(room, url, qualities.length ? qualities : [quality], quality.id, deps, 1, quality.videoCodec, streamerName, displayRoom)
   }
   return failure('needs-manual-url', '虎牙未返回所选画质的播放地址', '请重新载入并选择可用画质，或使用视频直链')
 }
@@ -424,9 +436,16 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
       return await deps.fetchText(requestUrl, { headers: { ...HEADERS, ...(cookie ? { Cookie: cookie } : {}) } })
     }
     page = parseHuyaPage(await readRoomPage(inputRoom), inputRoom)
-    if (page.ok && !/^\d+$/.test(inputRoom)) page = parseHuyaPage(await readRoomPage(page.room), page.room)
+    const firstStreamerName = page.ok ? page.streamerName : undefined
+    if (page.ok && !/^\d+$/.test(inputRoom)) {
+      const canonicalPage = parseHuyaPage(await readRoomPage(page.room), page.room)
+      page = canonicalPage.ok && !canonicalPage.streamerName && firstStreamerName
+        ? { ...canonicalPage, streamerName: firstStreamerName }
+        : canonicalPage
+    }
   } catch (error) { if (error instanceof StreamFailureError) throw error; return failure('upstream-error', '请求虎牙房间页面失败', MANUAL_URL_HINT, error) }
   if (!page.ok) return page
+  const displayRoom = inputRoom !== page.room ? inputRoom : undefined
   const selected = requestedQuality === undefined
     ? orderHuyaFallbackQualities(page.qualities, undefined, true)[0]
     : page.qualities.find(option => option.id === requestedQuality)
@@ -498,7 +517,7 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
       if (!signed) continue
       const total = deps.excludeEndpoints.size + 1 + countRemainingPotential(untried, index)
       const url = new URL(`${line.base.replace(/\/+$/, '')}/${line.name}.flv?${signed.auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
-      return resolved(page.room, url, page.qualities, quality.id, deps, total, quality.videoCodec)
+      return resolved(page.room, url, page.qualities, quality.id, deps, total, quality.videoCodec, page.streamerName, displayRoom)
     }
     return {
       ok: false,
@@ -530,15 +549,15 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
     signable.push({ line, auth: signed.auth })
     const remainingSignable = countRemainingPotential(distinctLines, index)
     const url = new URL(`${line.base.replace(/\/+$/, '')}/${line.name}.flv?${signed.auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
-    return resolved(page.room, url, page.qualities, quality.id, deps, signable.length + remainingSignable, quality.videoCodec)
+    return resolved(page.room, url, page.qualities, quality.id, deps, signable.length + remainingSignable, quality.videoCodec, page.streamerName, displayRoom)
   }
   if (signable.length > 0) {
     const chosen = signable[targetAttempt % signable.length]!
     const auth = chosen.auth ?? (await signLine(chosen.line))?.auth
     if (auth) {
       const url = new URL(`${chosen.line.base.replace(/\/+$/, '')}/${chosen.line.name}.flv?${auth}&codec=${codec}${rate === '0' ? '' : `&ratio=${rate}`}`)
-      return resolved(page.room, url, page.qualities, quality.id, deps, signable.length, quality.videoCodec)
+      return resolved(page.room, url, page.qualities, quality.id, deps, signable.length, quality.videoCodec, page.streamerName, displayRoom)
     }
   }
-  return fallback(page.room, page.qualities, deps, quality)
+  return fallback(page.room, page.qualities, deps, quality, page.streamerName, displayRoom)
 }

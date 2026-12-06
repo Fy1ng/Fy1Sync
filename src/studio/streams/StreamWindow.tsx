@@ -34,6 +34,7 @@ import { isLoginPlatformKey, useLoginStatus } from '../login/status'
 import { NATIVE_REASON } from '../PipButton'
 import { pipFailure } from '../pip/pipState'
 import { PLATFORM_LABEL, roomFromInput } from '../sources'
+import { sanitizeDisplayRoom, sanitizeStreamerName } from '../../core/streamerName'
 import { movedRect, resizedRect, type Bounds, type Rect } from './layout'
 import { descriptorFor, type MediaEntry, type MediaRegistry } from './mediaRegistry'
 
@@ -45,7 +46,11 @@ export function streamTitle(view: StreamSessionView): { platform: string | null;
   const platform = view.stream ? PLATFORM_LABEL[view.stream.platform] : null
   const room = view.stream?.platform === 'direct'
     ? (view.stream.label || view.stream.channel || view.input)
-    : (roomFromInput(view.input) ?? view.stream?.channel ?? view.input)
+    : (sanitizeStreamerName(view.stream?.streamerName)
+      ?? sanitizeDisplayRoom(view.stream?.displayRoom)
+      ?? roomFromInput(view.input)
+      ?? view.stream?.channel
+      ?? view.input)
   return { platform, room }
 }
 

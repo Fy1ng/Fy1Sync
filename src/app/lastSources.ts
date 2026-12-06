@@ -1,10 +1,19 @@
-import { parseSourceInput } from '../core/mediaSources'
+import { PLATFORM_LABEL, parseSourceInput } from '../core/mediaSources'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { savedRoomInput } from '../core/savedRoomIdentity'
+import { roomFromInput } from '../core/sourceDanmaku'
+import { formatPlatformDisplayName, isGenericPlatformRoomLabel, sanitizeDisplayRoom, sanitizeStreamerName } from '../core/streamerName'
 import type { MediaDescriptor, PlatformId, SourceRole } from '../core/types'
 
 export const LAST_SOURCES_STORAGE_KEY = 'stream-sync.last-sources.v1'
-export interface LastSource { input: string; platform: PlatformId; label: string; customLabel?: boolean }
+export interface LastSource {
+  input: string
+  platform: PlatformId
+  label: string
+  customLabel?: boolean
+  streamerName?: string
+  displayRoom?: string
+}
 export type LastSources = Partial<Record<SourceRole, LastSource>>
 type StoragePort = Pick<Storage, 'getItem' | 'setItem'>
 const PLATFORMS = new Set(['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct', 'test'])
@@ -44,7 +53,16 @@ function validate(raw: unknown): LastSource | null {
     .replace(/[\x00-\x1f\x7f]/g, '')
     .replace(/rtmps?:\/\/[^\r\n]*/gi, '')
     .trim()
-  return { input, platform: value.platform, label, ...(customLabel ? { customLabel } : {}) }
+  const streamerName = value.platform === 'direct' || value.platform === 'test' ? undefined : sanitizeStreamerName(value.streamerName)
+  const displayRoom = value.platform === 'direct' || value.platform === 'test' ? undefined : sanitizeDisplayRoom(value.displayRoom)
+  return {
+    input,
+    platform: value.platform,
+    label,
+    ...(customLabel ? { customLabel } : {}),
+    ...(streamerName ? { streamerName } : {}),
+    ...(displayRoom ? { displayRoom } : {}),
+  }
 }
 
 /** Store only reusable user inputs, never resolved media URLs, RTMP keys, headers or session cookies. */
@@ -55,12 +73,50 @@ export function lastSource(descriptor: MediaDescriptor): LastSource | null {
   const platform = descriptor.platform ?? (parsed.ok ? parsed.platform : 'direct')
   const input = platform === 'youtube' && /^UC[A-Za-z0-9_-]{22}$/.test(descriptor.sourceRoom ?? '')
     ? `https://www.youtube.com/channel/${descriptor.sourceRoom}/live` : descriptor.input
+  const streamerName = platform === 'direct' || platform === 'test' ? undefined : sanitizeStreamerName(descriptor.streamerName)
+  const displayRoom = platform === 'direct' || platform === 'test' ? undefined : sanitizeDisplayRoom(descriptor.displayRoom)
+  const platformName = PLATFORM_LABEL[platform]
+  let preferredLabel = descriptor.label
+  if (!(platform === 'direct' && descriptor.customLabel)) {
+    if (streamerName) {
+      preferredLabel = formatPlatformDisplayName(platformName, streamerName) ?? descriptor.label
+    } else if (isGenericPlatformRoomLabel(descriptor.label)) {
+      const vanityRoom = displayRoom ?? roomFromInput(input) ?? undefined
+      preferredLabel = formatPlatformDisplayName(platformName, undefined, vanityRoom) ?? descriptor.label
+    }
+  }
   return validate({
     input,
     platform,
-    label: descriptor.label.slice(0, 200),
+    label: preferredLabel.slice(0, 200),
     ...(platform === 'direct' && descriptor.customLabel ? { customLabel: true } : {}),
+    ...(streamerName ? { streamerName } : {}),
+    ...(displayRoom ? { displayRoom } : {}),
   })
+}
+
+/**
+ * Resolve the user-facing display label for a persisted last-source entry.
+ * Prefers broadcaster name (persisted or matched from saved rooms), then vanity/short room ID,
+ * upgrading legacy `斗鱼 6979222` entries automatically without mutating the stored input.
+ */
+export function lastSourceDisplayTitle(entry: LastSource, savedNickname?: string | null): string {
+  if (entry.platform === 'direct' && entry.customLabel) {
+    return entry.label || entry.input
+  }
+  const platformName = PLATFORM_LABEL[entry.platform]
+  const streamer = sanitizeStreamerName(entry.streamerName) ?? sanitizeStreamerName(savedNickname)
+  if (streamer) {
+    return formatPlatformDisplayName(platformName, streamer) ?? streamer
+  }
+  if (entry.label && !isGenericPlatformRoomLabel(entry.label)) {
+    return entry.label
+  }
+  const vanityRoom = sanitizeDisplayRoom(entry.displayRoom) ?? roomFromInput(entry.input) ?? undefined
+  if (vanityRoom) {
+    return formatPlatformDisplayName(platformName, undefined, vanityRoom) ?? (entry.label || entry.input)
+  }
+  return entry.label || entry.input
 }
 
 function scrubStorage(port: StoragePort | null, clean: LastSources): void {

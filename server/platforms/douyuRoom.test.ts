@@ -8,8 +8,15 @@ const proxy = resolveConfig({}).proxy
 describe('anonymous Douyu source identity', () => {
   it.each(['6657', 'https://www.douyu.com/6657', 'douyu.com/6657?x=1', 'https://www.douyu.com/topic/x?rid=6657'])('normalizes numeric alias or URL %s', async input => {
     const fetchPage = vi.fn(async () => roomPage(6979222, { vipId: 6657 }))
-    expect(await new DouyuRoomResolver(fetchPage).resolve(input)).toEqual({ ok: true, identity: { room: '6979222', inputRoom: '6657' } })
+    expect(await new DouyuRoomResolver(fetchPage).resolve(input)).toEqual({ ok: true, identity: { room: '6979222', inputRoom: '6657', displayRoom: '6657' } })
     expect(fetchPage).toHaveBeenCalledExactlyOnceWith('6657')
+  })
+  it('extracts sanitized streamerName and vipId displayRoom even when queried by canonical room ID', async () => {
+    const fetchPage = vi.fn(async () => roomPage(6979222, { vipId: 6657, nickname: '  玩机器丶Machine\t ' }))
+    expect(await new DouyuRoomResolver(fetchPage).resolve('6979222')).toEqual({
+      ok: true,
+      identity: { room: '6979222', inputRoom: '6979222', displayRoom: '6657', streamerName: '玩机器丶Machine' },
+    })
   })
   it.each(['6979222', '1', '999999999999'])('accepts canonical positive ID %s', id => expect(validDouyuRoom(id)).toBe(id))
   it.each(['0', '001', '-1', '1.2', '1e3', '1;fetch(x)', '9'.repeat(13), '', 'https://evil.invalid/1', 'ftp://douyu.com/1', 'https://u:p@douyu.com/1', 'douyu.com:8080/1'])('rejects unsafe input %s', id => expect(parseDouyuRoom(id)).toBeNull())
@@ -87,6 +94,6 @@ describe('anonymous Douyu source identity', () => {
   it('ignores nested widget rid:0 fields instead of failing JSON parsing of the room page', async () => {
     const html = roomPage(6979222, { widget: { rid: 0 } })
     const resolver = new DouyuRoomResolver(async () => html)
-    expect(await resolver.resolve('6657')).toEqual({ ok: true, identity: { room: '6979222', inputRoom: '6657' } })
+    expect(await resolver.resolve('6657')).toEqual({ ok: true, identity: { room: '6979222', inputRoom: '6657', displayRoom: '6657' } })
   })
 })

@@ -500,7 +500,7 @@ function DanmakuRoomMenu({ onDone, onDisconnectRoom }: {
                 } else if (!result.value.ok) {
                   setError(result.value.failure.message)
                 } else {
-                  connectRoom(result.value.identity.room, parsed.name)
+                  connectRoom(result.value.identity.room, result.value.identity.displayRoom ?? parsed.name)
                   setEditing(false)
                   onDone()
                 }

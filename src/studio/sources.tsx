@@ -16,6 +16,7 @@ import { parseSourceInput, PLATFORM_LABEL, toDescriptor } from '../core/mediaSou
 import { parseDouyinInput } from '../core/douyinInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { douyinDanmakuRoom, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
+import { formatPlatformDisplayName, sanitizeDisplayRoom, sanitizeStreamerName } from '../core/streamerName'
 import { SOURCE_ROLES, type MediaDescriptor, type PlatformId, type SourceRole } from '../core/types'
 import { LAST_SOURCES_STORAGE_KEY, lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
 import type { BufferState } from '../../electron/bufferManager'
@@ -135,15 +136,23 @@ export function sourceTitle(descriptor: MediaDescriptor): string {
   if (descriptor.platform === 'direct' && descriptor.customLabel) {
     return descriptor.label
   }
+  const streamer = sanitizeStreamerName(descriptor.streamerName)
+  if (streamer) {
+    return formatPlatformDisplayName(platform, streamer) ?? streamer
+  }
+  const displayRoom = sanitizeDisplayRoom(descriptor.displayRoom)
   if (descriptor.platform === 'douyin') {
     const input = parseDouyinInput(descriptor.input)
     const typed = parseRoomInput(descriptor.input)
-    const room = input?.kind === 'room' ? input.room : typed?.platform === 'douyin' ? typed.room : null
+    const room = displayRoom ?? (input?.kind === 'room' ? input.room : typed?.platform === 'douyin' ? typed.room : null)
     if (room) return `${platform} ${room}`
   }
   if (descriptor.platform === 'douyu' || descriptor.platform === 'bilibili' || descriptor.platform === 'huya') {
-    const room = roomFromInput(descriptor.input) ?? descriptor.sourceRoom
+    const room = displayRoom ?? roomFromInput(descriptor.input) ?? descriptor.sourceRoom
     if (room) return `${platform} ${room}`
+  }
+  if (displayRoom && platform) {
+    return `${platform} ${displayRoom}`
   }
   // Resolver labels often carry the platform already ("斗鱼 6979222", "YouTube 直播").
   if (!platform || descriptor.platform === 'test' || descriptor.platform === 'file' || descriptor.label.startsWith(platform)) {
@@ -605,6 +614,8 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         sourceRoom: stream.sourceRoom ?? stream.danmakuRoom,
         sourceChannel: stream.channel,
         danmakuRoom: stream.danmakuRoom,
+        ...(stream.streamerName ? { streamerName: stream.streamerName } : {}),
+        ...(stream.displayRoom ? { displayRoom: stream.displayRoom } : {}),
         ...(stream.platform === 'direct' && direct?.headers ? { directHeaders: direct.headers } : {}),
         ...(stream.platform === 'direct' && direct?.label ? { customLabel: true } : {}),
       }

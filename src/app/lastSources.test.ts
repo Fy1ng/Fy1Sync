@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { lastSource, loadLastSources, saveLastSources, LAST_SOURCES_STORAGE_KEY } from './lastSources'
+import { lastSource, lastSourceDisplayTitle, loadLastSources, saveLastSources, LAST_SOURCES_STORAGE_KEY } from './lastSources'
 import type { MediaDescriptor } from '../core/types'
 
 const descriptor: MediaDescriptor = { platform: 'bilibili', input: '123', label: '主播', kind: 'hls',
@@ -133,5 +133,61 @@ describe('last loaded sources', () => {
     storage.setItem(LAST_SOURCES_STORAGE_KEY, '{broken')
     expect(loadLastSources(storage)).toEqual({})
     expect(() => saveLastSources({}, { getItem: () => null, setItem: () => { throw new Error('quota exceeded') } })).not.toThrow()
+  })
+
+  it('prefers streamerName then vanity displayRoom and upgrades legacy numeric room labels automatically', () => {
+    const storage = memory()
+    const named = lastSource({
+      ...descriptor,
+      platform: 'douyu',
+      input: 'https://www.douyu.com/6657',
+      label: '斗鱼 6979222',
+      streamerName: '玩机器丶Machine',
+      displayRoom: '6657',
+    })!
+    expect(named).toEqual({
+      input: 'https://www.douyu.com/6657',
+      platform: 'douyu',
+      label: '斗鱼 玩机器丶Machine',
+      streamerName: '玩机器丶Machine',
+      displayRoom: '6657',
+    })
+    saveLastSources({ commentary: named }, storage)
+    expect(loadLastSources(storage).commentary).toEqual(named)
+    expect(lastSourceDisplayTitle(named)).toBe('斗鱼 玩机器丶Machine')
+
+    // Legacy localStorage entry with canonical room label upgrades to saved streamer nickname or vanity room ID.
+    const legacy = { input: 'https://www.douyu.com/6657', platform: 'douyu' as const, label: '斗鱼 6979222' }
+    expect(lastSourceDisplayTitle(legacy)).toBe('斗鱼 6657')
+    expect(lastSourceDisplayTitle(legacy, '玩机器丶Machine')).toBe('斗鱼 玩机器丶Machine')
+
+    // Without streamerName, lastSource itself writes vanity room ID instead of canonical room ID.
+    const vanityOnly = lastSource({
+      ...descriptor,
+      platform: 'douyu',
+      input: 'https://www.douyu.com/6979222',
+      label: '斗鱼 6979222',
+      displayRoom: '6657',
+    })!
+    expect(vanityOnly.label).toBe('斗鱼 6657')
+    expect(lastSourceDisplayTitle(vanityOnly)).toBe('斗鱼 6657')
+
+    // Protocol-relative URLs and header-style credentials are rejected from streamerName persistence.
+    const unsafe = lastSource({
+      ...descriptor,
+      platform: 'douyu',
+      input: 'https://www.douyu.com/6657',
+      label: '斗鱼 6657',
+      streamerName: '//evil.example/live',
+    })!
+    expect(unsafe.streamerName).toBeUndefined()
+    const unsafeHeader = lastSource({
+      ...descriptor,
+      platform: 'douyu',
+      input: 'https://www.douyu.com/6657',
+      label: '斗鱼 6657',
+      streamerName: 'Authorization: Bearer supersecrettoken1234',
+    })!
+    expect(unsafeHeader.streamerName).toBeUndefined()
   })
 })

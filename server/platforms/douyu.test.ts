@@ -172,14 +172,22 @@ describe('Douyu multirates and direct FLV', () => {
 
 
 describe('canonical Douyu acquisition identity', () => {
-  it('uses the confirmed real room for auth, play, display, chat and video source identity', async () => {
+  it('uses the confirmed real room for auth, play, chat and video source identity while showing vanity displayRoom or streamerName', async () => {
     const fetchJson = vi.fn(async (url: string) => url.includes('getEncryption') ? { error: 0, data: encryption } : play)
     const result = await resolveDouyu('https://douyu.com/6657', deps({ fetchJson,
-      resolveDouyuRoom: async () => ({ ok: true, identity: { room: '6979222', inputRoom: '6657' } }),
+      resolveDouyuRoom: async () => ({ ok: true, identity: { room: '6979222', inputRoom: '6657', displayRoom: '6657' } }),
     }))
     expect(fetchJson.mock.calls[1]?.[0]).toBe('https://www.douyu.com/lapi/live/getH5PlayV1/6979222')
-    expect(result).toMatchObject({ ok: true, stream: { label: '斗鱼 6979222', channel: '6979222', danmakuRoom: '6979222', sourceRoom: '6979222' } })
+    expect(result).toMatchObject({ ok: true, stream: { label: '斗鱼 6657', displayRoom: '6657', channel: '6979222', danmakuRoom: '6979222', sourceRoom: '6979222' } })
     expect(result.ok && result.stream.notes).toEqual([])
+
+    const named = await resolveDouyu('https://douyu.com/6979222', deps({ fetchJson,
+      resolveDouyuRoom: async () => ({ ok: true, identity: { room: '6979222', inputRoom: '6979222', displayRoom: '6657', streamerName: '玩机器丶Machine' } }),
+    }))
+    expect(named).toMatchObject({
+      ok: true,
+      stream: { label: '斗鱼 玩机器丶Machine', streamerName: '玩机器丶Machine', displayRoom: '6657', channel: '6979222', danmakuRoom: '6979222', sourceRoom: '6979222' },
+    })
   })
   it('does not sign or request playback after a failed identity lookup', async () => {
     const fetchJson = vi.fn()

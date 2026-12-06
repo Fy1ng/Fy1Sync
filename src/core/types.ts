@@ -21,6 +21,10 @@ export type MediaDescriptor = {
   /** Raw user input, kept for display and diagnostics. */
   input: string
   label: string
+  /** Sanitized broadcaster/channel display name for UI labels. */
+  streamerName?: string
+  /** Preferred vanity/short room ID for UI labels (never used as authoritative stream/danmaku identity). */
+  displayRoom?: string
   /** Built-in test sources loop so long sessions stay usable. */
   loop: boolean
   /** True when `url` points at this app's own media proxy. */

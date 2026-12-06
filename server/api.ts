@@ -45,6 +45,7 @@ import { huyaMessageRoom, huyaMessageText } from '../src/core/huyaMessage'
 import type { BilibiliMessageSender } from './bilibili/messageSender'
 import { bilibiliEmoteUnique, bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../src/core/bilibiliMessage'
 import { HardwareAccelerationError, type HardwareAccelerationService } from '../electron/startupGuard'
+import { sanitizeStreamerName } from '../src/core/streamerName'
 
 export interface AcquisitionService {
   resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions, confirmedRoom?: string, excludeVideoCodecs?: YouTubeLowBitrateCodec[]): Promise<ResolveResult>
@@ -237,6 +238,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
   })
   let disposed = false
   const resolveRoom = deps.resolveDouyuRoom ?? createDouyuRoomResolver(deps.proxy, deps.fetchImpl).resolve
+  const fetchBilibiliAnchor = createBilibiliAnchorNameFetcher(deps.proxy, deps.fetchImpl)
 
   return {
     relay,
@@ -644,6 +646,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             const resolverDeps = {
               ...createResolverDeps(deps.proxy, register, deps.fetchImpl),
               resolveDouyuRoom: resolveRoom,
+              fetchBilibiliAnchorName: (uid: string) => fetchBilibiliAnchor(uid),
               ...(directOptions?.headers ? { directHeaders: directOptions.headers } : {}),
               ...(directOptions?.label ? { directLabel: directOptions.label } : {}),
             }
@@ -782,5 +785,54 @@ export function createResolverDeps(proxy: ProxyConfig, registerMedia: (url: stri
     },
     mediaAccess: () => playlistAccess ? mediaChild(playlistAccess) : undefined,
     proxify: registerMedia,
+  }
+}
+
+const BILIBILI_ANCHOR_API = 'https://api.live.bilibili.com/live_user/v1/Master/info'
+const BILIBILI_ANCHOR_TTL_MS = 10 * 60_000
+const BILIBILI_ANCHOR_CACHE_MAX = 64
+const BILIBILI_ANCHOR_TIMEOUT_MS = 1_500
+
+/** Best-effort public Bilibili anchor nickname lookup by numeric UID; never sends cookies and never fails stream startup. */
+export function createBilibiliAnchorNameFetcher(
+  proxy: ProxyConfig,
+  fetchImpl?: typeof fetch,
+): (uid: string, network?: NetworkContext) => Promise<string | null> {
+  const cache = new Map<string, { name: string | null; expiresAt: number }>()
+  return async (uid: string, network?: NetworkContext): Promise<string | null> => {
+    if (!/^[1-9]\d{0,19}$/.test(uid) || network?.signal?.aborted) return null
+    const now = Date.now()
+    const hit = cache.get(uid)
+    if (hit && hit.expiresAt > now) return hit.name
+    try {
+      const signal = timeoutSignal(Math.min(proxy.requestTimeoutMs, BILIBILI_ANCHOR_TIMEOUT_MS), network?.signal)
+      const { response } = await safeFetch(`${BILIBILI_ANCHOR_API}?uid=${uid}`, { ...proxy, enabled: true }, {
+        method: 'GET',
+        headers: {
+          accept: 'application/json, text/plain, */*',
+          Referer: 'https://live.bilibili.com/',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36',
+        },
+        signal,
+        fetchImpl,
+        network,
+      })
+      if (!response.ok) {
+        await response.body?.cancel()
+        return null
+      }
+      const text = await readPlatformText(response, signal)
+      const parsed = JSON.parse(text) as { code?: unknown; data?: { info?: { uname?: unknown } } }
+      if (parsed?.code !== 0) return null
+      const name = sanitizeStreamerName(parsed?.data?.info?.uname) ?? null
+      if (cache.size >= BILIBILI_ANCHOR_CACHE_MAX) {
+        const oldest = cache.keys().next().value
+        if (oldest !== undefined) cache.delete(oldest)
+      }
+      cache.set(uid, { name, expiresAt: now + BILIBILI_ANCHOR_TTL_MS })
+      return name
+    } catch {
+      return null
+    }
   }
 }

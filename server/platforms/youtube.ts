@@ -3,6 +3,7 @@ import { diagnosticDetails } from '../errorDetails'
 /** YouTube live metadata is acquired by the main process's isolated yt-dlp runner. */
 
 import { failure, MANUAL_URL_HINT, type QualityOption, type ResolvedStream, type ResolveResult, type ResolverDeps, type YouTubeLowBitrateCodec } from './types'
+import { formatPlatformDisplayName, sanitizeStreamerName } from '../../src/core/streamerName'
 
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com'])
 const SHORT_HOSTS = new Set(['youtu.be', 'www.youtu.be'])
@@ -448,9 +449,12 @@ export async function resolveYouTube(input: string, deps: ResolverDeps): Promise
       }
     }
     const selectedCodec = publicYoutubeCodec(selected.vcodec)
+    const streamerName = sanitizeStreamerName(data.channel) ?? sanitizeStreamerName(data.uploader)
+    const streamLabel = formatPlatformDisplayName('YouTube', streamerName) ?? 'YouTube 直播'
     // Titles and authenticated http_headers are deliberately excluded from IPC metadata.
     return { ok: true, stream: {
-      platform: 'youtube', url: deps.proxify(selected.adaptive ? hlsFormats[0]?.url ?? separatedHlsFormats[0]?.url ?? selected.url : selected.url), kind: 'hls', label: 'YouTube 直播',
+      platform: 'youtube', url: deps.proxify(selected.adaptive ? hlsFormats[0]?.url ?? separatedHlsFormats[0]?.url ?? selected.url : selected.url), kind: 'hls', label: streamLabel,
+      ...(streamerName ? { streamerName } : {}),
       channel: typeof data.id === 'string' && VIDEO_ID.test(data.id) ? data.id : url,
       ...(typeof data.channel_id === 'string' && /^UC[A-Za-z0-9_-]{22}$/.test(data.channel_id) ? { sourceRoom: data.channel_id } : {}),
       requiresProxy: true, qualities, quality: selected.format_id,
@@ -494,9 +498,12 @@ export async function resolveYouTube(input: string, deps: ResolverDeps): Promise
   byLabel.set(formatLabel(selected), selected)
   const qualities: QualityOption[] = [...byLabel].map(([label, item]) => qualityOptionFor(item, label))
   const selectedCodec = publicYoutubeCodec(selected.vcodec)
+  const streamerName = sanitizeStreamerName(data.channel) ?? sanitizeStreamerName(data.uploader)
+  const streamLabel = formatPlatformDisplayName('YouTube', streamerName) ?? 'YouTube 直播'
   // Titles and authenticated http_headers are deliberately excluded from IPC metadata.
   return { ok: true, stream: {
-    platform: 'youtube', url: deps.proxify(selected.adaptive ? hlsFormats[0]?.url ?? separatedHlsFormats[0]?.url ?? selected.url : selected.url), kind: 'hls', label: 'YouTube 直播',
+    platform: 'youtube', url: deps.proxify(selected.adaptive ? hlsFormats[0]?.url ?? separatedHlsFormats[0]?.url ?? selected.url : selected.url), kind: 'hls', label: streamLabel,
+    ...(streamerName ? { streamerName } : {}),
     channel: typeof data.id === 'string' && VIDEO_ID.test(data.id) ? data.id : url,
     ...(typeof data.channel_id === 'string' && /^UC[A-Za-z0-9_-]{22}$/.test(data.channel_id) ? { sourceRoom: data.channel_id } : {}),
     requiresProxy: true, qualities, quality: selected.format_id,

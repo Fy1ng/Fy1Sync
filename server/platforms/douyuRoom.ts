@@ -6,9 +6,17 @@ import { httpErrorDetails } from '../httpError'
 /** Anonymous, bounded identity lookup. Only static JSON is read; scripts never run. */
 import { hostAllowed, type ProxyConfig } from '../config'
 import { safeFetch, type Resolver } from '../safeFetch'
+import { sanitizeStreamerName } from '../../src/core/streamerName'
 import type { ResolveFailure } from './types'
 
-export type DouyuRoomIdentity = { room: string; inputRoom: string }
+export type DouyuRoomIdentity = {
+  room: string
+  inputRoom: string
+  /** Vanity/short room ID (e.g. `vipId` `6657`) for UI display; never canonical for stream/danmaku. */
+  displayRoom?: string
+  /** Sanitized streamer nickname from the room page. */
+  streamerName?: string
+}
 export type DouyuRoomResult = { ok: true; identity: DouyuRoomIdentity } | { ok: false; failure: ResolveFailure }
 export type ResolveDouyuRoom = (input: string) => Promise<DouyuRoomResult>
 const MAX_PAGE_BYTES = 1_048_576
@@ -61,12 +69,23 @@ export function parseDouyuRoomPage(page: string, inputRoom: string): DouyuRoomRe
     if (Object.keys(room).length === 0) return fail('room-not-found', '斗鱼房间不存在')
     const id = validDouyuRoom(room.rid)
     if (!id) return fail('upstream-error', '斗鱼返回的直播间信息无效')
-    return { ok: true, identity: { room: id, inputRoom } }
+    const vipRoom = validDouyuRoom(room.vipId)
+    const displayRoom = vipRoom ?? (inputRoom !== id ? validDouyuRoom(inputRoom) ?? undefined : undefined)
+    const streamerName = sanitizeStreamerName(room.nickname ?? room.ownerName ?? room.owner_name)
+    return {
+      ok: true,
+      identity: {
+        room: id,
+        inputRoom,
+        ...(displayRoom ? { displayRoom } : {}),
+        ...(streamerName ? { streamerName } : {}),
+      },
+    }
   } catch { return fail('upstream-error', '无法读取斗鱼直播间信息') }
 }
 
 export class DouyuRoomResolver {
-  private readonly cache = new Map<string, { room: string; expires: number }>()
+  private readonly cache = new Map<string, { room: string; displayRoom?: string; streamerName?: string; expires: number }>()
   private readonly pending = new Map<string, Promise<DouyuRoomResult>>()
   constructor(private readonly fetchPage: (room: string) => Promise<string>, private readonly options: { now?: () => number; ttlMs?: number; capacity?: number } = {}) {}
   readonly resolve: ResolveDouyuRoom = async input => {
@@ -74,7 +93,17 @@ export class DouyuRoomResolver {
     if (!id) return fail('unsupported-url', '无法识别斗鱼房间号')
     const now = (this.options.now ?? Date.now)()
     const cached = this.cache.get(id)
-    if (cached && cached.expires > now) return { ok: true, identity: { room: cached.room, inputRoom: id } }
+    if (cached && cached.expires > now) {
+      return {
+        ok: true,
+        identity: {
+          room: cached.room,
+          inputRoom: id,
+          ...(cached.displayRoom ? { displayRoom: cached.displayRoom } : {}),
+          ...(cached.streamerName ? { streamerName: cached.streamerName } : {}),
+        },
+      }
+    }
     this.cache.delete(id)
     const existing = this.pending.get(id)
     if (existing) return existing
@@ -85,7 +114,12 @@ export class DouyuRoomResolver {
         const result = parseDouyuRoomPage(await this.fetchPage(id), id)
         if (result.ok) {
           while (this.cache.size >= capacity) this.cache.delete(this.cache.keys().next().value!)
-          this.cache.set(id, { room: result.identity.room, expires: (this.options.now ?? Date.now)() + (this.options.ttlMs ?? 60_000) })
+          this.cache.set(id, {
+            room: result.identity.room,
+            ...(result.identity.displayRoom ? { displayRoom: result.identity.displayRoom } : {}),
+            ...(result.identity.streamerName ? { streamerName: result.identity.streamerName } : {}),
+            expires: (this.options.now ?? Date.now)() + (this.options.ttlMs ?? 60_000),
+          })
         }
         return result
       } catch (error) { if (error instanceof StreamFailureError) throw error; return fail('upstream-error', '查询斗鱼直播间失败，请检查网络后重试', error) }

@@ -9,11 +9,13 @@
 import { failure, MANUAL_URL_HINT, type QualityOption, type ResolveResult, type ResolverDeps } from './types'
 import { localMediaHost, mediaChild, mediaEntry } from '../mediaAccess'
 import { StreamFailureError } from '../networkFailure'
-import { bilibiliRoomNumber } from '../../src/core/bilibiliMetadata'
+import { bilibiliId, bilibiliRoomNumber } from '../../src/core/bilibiliMetadata'
 import { parseBilibiliCookieHeader } from '../../src/core/bilibiliMessage'
+import { formatPlatformDisplayName, sanitizeStreamerName } from '../../src/core/streamerName'
 
 const PLAY_INFO_API =
   'https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo'
+const BILIBILI_ANCHOR_WAIT_MS = 400
 const REFERER = 'https://live.bilibili.com/'
 const ORIGIN = 'https://live.bilibili.com'
 const USER_AGENT =
@@ -58,6 +60,8 @@ type PlayInfoResponse = {
   message?: string
   data?: {
     room_id?: number
+    short_id?: number
+    uid?: number | string
     live_status?: number
     playurl_info?: {
       playurl?: {
@@ -280,6 +284,15 @@ export async function resolveBilibili(
   }) : undefined
 
   const confirmedRoom = bilibiliRoomNumber(payload.data.room_id)
+  const shortRoom = bilibiliRoomNumber(payload.data.short_id)
+  const displayRoom = shortRoom ?? (confirmedRoom && room !== confirmedRoom ? room : undefined)
+  const anchorUid = bilibiliId(payload.data.uid)
+  const streamerName = sanitizeStreamerName(
+    anchorUid && deps.fetchBilibiliAnchorName
+      ? await raceAnchorLookup(deps.fetchBilibiliAnchorName, anchorUid)
+      : null,
+  )
+  const streamLabel = formatPlatformDisplayName('哔哩哔哩', streamerName, displayRoom ?? room) ?? `哔哩哔哩 ${room}`
   return {
     ok: true,
     stream: {
@@ -289,7 +302,9 @@ export async function resolveBilibili(
       kind: selected.kind,
       inputContainer: selected.format,
       cdnLineCount: selected.urlCount,
-      label: `哔哩哔哩直播 · ${room}`,
+      label: streamLabel,
+      ...(streamerName ? { streamerName } : {}),
+      ...(displayRoom ? { displayRoom } : {}),
       channel: room,
       ...(confirmedRoom ? { sourceRoom: confirmedRoom, danmakuRoom: `bilibili:${confirmedRoom}` } : {}),
       requiresProxy: true,
@@ -478,6 +493,26 @@ function hasBilibiliAuthCookie(cookie: string | undefined): boolean {
 
 function validQn(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 999_999
+}
+
+function raceAnchorLookup(
+  lookup: (uid: string) => Promise<string | null>,
+  uid: string,
+  budgetMs = BILIBILI_ANCHOR_WAIT_MS,
+): Promise<string | null> {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (value: string | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => finish(null), budgetMs)
+    Promise.resolve()
+      .then(() => lookup(uid))
+      .then(value => finish(value), () => finish(null))
+  })
 }
 
 const QUALITY_LABELS: Record<number, string> = {

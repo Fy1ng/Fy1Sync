@@ -1393,6 +1393,8 @@ function buildWorkspaceSlot(
     ...(media.descriptor.sourceQuality ? { sourceQuality: media.descriptor.sourceQuality } : {}),
     ...(media.descriptor.danmakuRoom ? { danmakuRoom: media.descriptor.danmakuRoom } : {}),
     ...(media.descriptor.customLabel ? { customLabel: true } : {}),
+    ...(media.descriptor.streamerName ? { streamerName: media.descriptor.streamerName } : {}),
+    ...(media.descriptor.displayRoom ? { displayRoom: media.descriptor.displayRoom } : {}),
   } : null
   const mediaError = media.status === 'error' && media.error
     ? { message: errorMessage(media.error) || '播放异常', detail: errorDetails(media.error) }

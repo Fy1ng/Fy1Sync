@@ -51,6 +51,10 @@ export type ResolvedStream = {
   url: string
   kind: 'hls' | 'progressive'
   label: string
+  /** Sanitized broadcaster/channel display name when known. */
+  streamerName?: string
+  /** Preferred vanity/short room ID for UI display (e.g. Douyu vipId `6657`, Bilibili short_id `6`). */
+  displayRoom?: string
   /** Channel/room identifier that was resolved. */
   channel: string
   /** True when the URL must be loaded through this server's media proxy. */
@@ -135,6 +139,8 @@ export type ResolverDeps = {
   cookieHeader?: (platform: 'bilibili' | 'huya', requestUrl: string) => Promise<string>
   /** Main-only capability; read fresh OAuth header only for Twitch's GraphQL token endpoint. */
   twitchAuthorization?: (requestUrl: string) => Promise<string>
+  /** Optional non-blocking Bilibili anchor display-name lookup by numeric UID (public metadata). */
+  fetchBilibiliAnchorName?: (uid: string) => Promise<string | null>
   quality?: string
   preferAdaptive?: boolean
   /** Explicitly opt into low-bitrate YouTube codec ranking (AV1/VP9). Default false preserves S2 fast-start. */

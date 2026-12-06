@@ -9,14 +9,18 @@
  */
 
 import { useEffect, useRef, useState } from 'react'
+import { lastSourceDisplayTitle, type LastSource } from '../app/lastSources'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft } from '../core/directStream'
 import { parseSourceInput } from '../core/mediaSources'
 import { isRtmpScheme } from '../core/rtmpUrl'
+import { savedRoomCanonicalKey, savedRoomKey } from '../core/savedRoomIdentity'
+import { isGenericPlatformRoomLabel, sanitizeStreamerName } from '../core/streamerName'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import { DirectStreamFields } from './DirectStreamFields'
-import { Icon, useSlidingIndicator } from './kit'
+import { Icon } from './kit'
 import { supportsMotion } from './motion'
+import { useSavedRooms } from './savedRooms'
 import { LoginOffer, PLATFORM_LABEL, ROLE_LABEL, SOURCE_HINT, SOURCE_KINDS, SourceIssue, parseRoomInput, sourceTitle, useSourceLoader, type RoomPlatform } from './sources'
 
 const ROOM_PLATFORMS: RoomPlatform[] = ['douyu', 'bilibili', 'huya', 'douyin']
@@ -75,8 +79,6 @@ export function Intake({
   const draftRevision = useRef(0)
   const [pendingSubmissions, setPendingSubmissions] = useState(0)
   const field = useRef<HTMLInputElement | null>(null)
-  const slotsRef = useRef<HTMLDivElement | null>(null)
-  const { box: slotBox, animate: slotAnimate } = useSlidingIndicator(slotsRef, role, [temporarilyHidden])
   const picturesAtOpen = useRef<Record<SourceRole, number | null>>({
     official: media.official.firstFrame ? session.sourceRevision('official') : null,
     commentary: media.commentary.firstFrame ? session.sourceRevision('commentary') : null,
@@ -101,29 +103,41 @@ export function Intake({
     prevVisible: boolean
     prevRole: SourceRole | null
     leaving: { bare: string; platform: RoomPlatform | null } | null
-  }>({ prevVisible: askVisible, prevRole: role, leaving: null })
+    handoffDirect: boolean
+  }>({ prevVisible: askVisible, prevRole: role, leaving: null, handoffDirect: false })
   const lastAskRef = useRef<{ bare: string; platform: RoomPlatform | null } | null>(null)
   if (askVisible && bare !== null) {
     lastAskRef.current = { bare, platform: roomPlatform }
   }
   let leavingAsk = askExit.leaving
+  let handoffDirect = askExit.handoffDirect
   if (askVisible !== askExit.prevVisible || role !== askExit.prevRole) {
     if (askVisible || role !== askExit.prevRole || temporarilyHidden) {
       leavingAsk = null
+      handoffDirect = false
     } else if (askExit.prevVisible && supportsMotion() && lastAskRef.current) {
       leavingAsk = lastAskRef.current
+      handoffDirect = true
     } else {
       leavingAsk = null
+      handoffDirect = false
     }
-    setAskExit({ prevVisible: askVisible, prevRole: role, leaving: leavingAsk })
+    setAskExit({ prevVisible: askVisible, prevRole: role, leaving: leavingAsk, handoffDirect })
   }
   useEffect(() => {
     if (!leavingAsk) return
     const timer = setTimeout(() => {
       setAskExit(current => (current.leaving ? { ...current, leaving: null } : current))
-    }, 180)
+    }, 130)
     return () => clearTimeout(timer)
   }, [leavingAsk])
+  useEffect(() => {
+    if (!handoffDirect) return
+    const timer = setTimeout(() => {
+      setAskExit(current => (current.handoffDirect ? { ...current, handoffDirect: false } : current))
+    }, 270)
+    return () => clearTimeout(timer)
+  }, [handoffDirect])
   const keepFieldFocusOnClick = (event: React.MouseEvent<HTMLButtonElement>): void => {
     // Prevent primary pointer clicks on platform/slot buttons from blurring the active input and blinking its underline.
     if (event.button === 0 && document.activeElement === field.current) {
@@ -234,9 +248,23 @@ export function Intake({
   }
 
   const load = role ? loader.state[role] : null
+  const savedRooms = useSavedRooms()
   const previous = loader.previousSources ?? {}
   const restorable = SOURCE_ROLES.filter(side => previous[side] && !loader.state[side].busy && ['empty', 'error'].includes(media[side].status))
-  const restoreHint = SOURCE_ROLES.filter(side => previous[side]).map(side => `${ROLE_LABEL[side]}：${previous[side]!.label || previous[side]!.input}`).join('；')
+  const savedNicknameFor = (entry: LastSource): string | null => {
+    if (!savedRooms) return null
+    const key = savedRoomKey(entry.platform, entry.input)
+    const match = savedRooms.find(room => room.platform === entry.platform
+      && (savedRoomKey(room.platform, room.input) === key || savedRoomCanonicalKey(room) === key))
+    if (!match) return null
+    const nickname = sanitizeStreamerName(match.metadata?.nickname)
+    if (nickname) return nickname
+    return match.label && !isGenericPlatformRoomLabel(match.label) ? match.label : null
+  }
+  const restoreHint = SOURCE_ROLES
+    .filter(side => previous[side])
+    .map(side => `${ROLE_LABEL[side]}：${lastSourceDisplayTitle(previous[side]!, savedNicknameFor(previous[side]!))}`)
+    .join('\n')
   const content = (
       <div className="intake-body">
         <div className="intake-heading">
@@ -249,19 +277,7 @@ export function Intake({
         </div>
         {loader.restoreProblem && <p className="intake-error" role="alert">{loader.restoreProblem}</p>}
         <div className="intake-compose" data-tour="intake-compose">
-          <div ref={slotsRef} className="intake-slots" role="radiogroup" aria-label="添加到" data-tour="intake-slots" data-sliding={slotBox ? 'true' : undefined}>
-            {slotBox && (
-              <span
-                className="intake-slot-frame"
-                aria-hidden="true"
-                data-animate={slotAnimate ? 'true' : undefined}
-                style={{
-                  width: `${slotBox.width}px`,
-                  height: `${slotBox.height}px`,
-                  transform: `translate3d(${slotBox.left}px, ${slotBox.top}px, 0)`,
-                }}
-              />
-            )}
+          <div className="intake-slots" role="radiogroup" aria-label="添加到" data-tour="intake-slots">
             {SOURCE_ROLES.map((side) => (
               <Slot
                 key={side}
@@ -316,7 +332,7 @@ export function Intake({
                 </button>}
             </form>
 
-            <div className="intake-subrow">
+            <div className="intake-subrow" data-handoff={handoffDirect || undefined}>
               {role !== null && bare === null && (
                 <DirectStreamFields
                   input={text}

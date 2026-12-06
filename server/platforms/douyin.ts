@@ -1,5 +1,6 @@
 /** Public live acquisition with optional scoped credentials. No page scripts are executed. */
 import { parseDouyinInput, type DouyinInput } from '../../src/core/douyinInput'
+import { formatPlatformDisplayName, sanitizeStreamerName } from '../../src/core/streamerName'
 import { localMediaHost, mediaChild, mediaEntry } from '../mediaAccess'
 import { StreamFailureError } from '../networkFailure'
 import { asRecord, parseDouyinPage, parseDouyinWebResponse, type DouyinRoomData, type JsonRecord } from './douyinPage'
@@ -115,13 +116,18 @@ function fromRoom(data: DouyinRoomData, deps: ResolverDeps, quality?: string): R
   const lineAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
     ? deps.lineAttempt : 0
   const active = endpoints[lineAttempt % endpoints.length]!
+  const displayRoom = data.webRoom ?? channel
+  const streamerName = sanitizeStreamerName(data.nickname)
+  const label = formatPlatformDisplayName('抖音', streamerName, displayRoom) ?? `抖音 ${displayRoom}`
   return { ok: true, stream: {
     platform: 'douyin', channel, sourceRoom: data.roomId ?? channel,
     mediaAccess: mediaChild(mediaEntry(REFERER)),
     url: deps.proxify(active.url), kind: active.kind,
     cdnLineCount: endpoints.length,
     requiresProxy: true, headers: { ...HEADERS },
-    label: `抖音 / ${cleanText(data.title, 160) || channel}`,
+    label,
+    ...(streamerName ? { streamerName } : {}),
+    ...(displayRoom ? { displayRoom } : {}),
     qualities: choices.map(({ id, label, height, fps }) => ({ id, label, ...(height ? { height } : {}), ...(fps ? { fps } : {}) })),
     ...(data.webRoom ? { danmakuRoom: `douyin:${data.webRoom}` } : {}),
     quality: selected.id,

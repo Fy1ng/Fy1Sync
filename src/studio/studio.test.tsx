@@ -14,6 +14,7 @@ import { SessionProvider } from '../app/SessionContext'
 import type { StreamSyncerBridge } from '../../electron/contracts'
 import type { EmbeddedLoginState } from '../../electron/embeddedLoginContracts'
 import { primeMediaElement } from '../test/setup'
+import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { parseRoomInput, roomFromInput, sourceTitle, SourceLoaderProvider } from './sources'
 import { Studio } from './Studio'
 import { balanceOf, volumesFor } from './transport'
@@ -98,6 +99,13 @@ describe('typed rooms', () => {
     expect(sourceTitle({ kind: 'hls', url: 'x', input: 'huya.com/kpl', label: '虎牙 660000', loop: false, viaProxy: false, platform: 'huya', sourceRoom: '660000' })).toBe('虎牙 kpl')
     const douyu = { kind: 'hls' as const, url: 'x', input: 'douyu.com/9999', label: '斗鱼 6979222', loop: false, viaProxy: true, platform: 'douyu' as const, sourceRoom: '6979222' }
     expect(sourceTitle(douyu)).toBe('斗鱼 9999')
+    expect(sourceTitle({ ...douyu, input: 'douyu.com/6979222', displayRoom: '6657' })).toBe('斗鱼 6657')
+    expect(sourceTitle({ ...douyu, input: 'douyu.com/6979222', displayRoom: '6657', streamerName: '玩机器丶Machine' })).toBe('斗鱼 玩机器丶Machine')
+    // Display-only displayRoom must never hijack Huya danmaku subscription key when canonical sourceRoom is absent.
+    expect(sourceDanmakuRoom({
+      kind: 'hls', url: 'x', input: 'https://www.huya.com/123', label: '虎牙 456',
+      loop: false, viaProxy: false, platform: 'huya', displayRoom: '456',
+    })).toEqual({ key: 'huya:123', name: '456', platform: 'huya' })
   })
 
   it('does not say the platform twice', () => {

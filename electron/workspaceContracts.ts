@@ -2,6 +2,7 @@ import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptio
 import { displayMediaInput, MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
 import { isRtmpScheme } from '../src/core/rtmpUrl'
 import type { RoomPlatform } from '../src/core/sourceDanmaku'
+import { sanitizeDisplayRoom, sanitizeStreamerName } from '../src/core/streamerName'
 import type { MediaDescriptor, PlatformId, SourceRole } from '../src/core/types'
 import type { LoginPlatform } from './cookies'
 
@@ -250,6 +251,8 @@ function readDescriptor(raw: unknown): MediaDescriptor | null | undefined {
   const sourceQuality = own(raw, 'sourceQuality')
   const danmakuRoom = own(raw, 'danmakuRoom')
   const customLabel = own(raw, 'customLabel')
+  const rawStreamerName = own(raw, 'streamerName')
+  const rawDisplayRoom = own(raw, 'displayRoom')
   if (typeof kind !== 'string' || !MEDIA_KINDS.has(kind) || url === null || input === null || label === null) return undefined
   if (typeof loop !== 'boolean' || typeof viaProxy !== 'boolean') return undefined
   if (platform !== undefined && (typeof platform !== 'string' || !PLATFORMS.has(platform))) return undefined
@@ -258,6 +261,10 @@ function readDescriptor(raw: unknown): MediaDescriptor | null | undefined {
   if (sourceQuality !== undefined && boundedString(sourceQuality, 64, true) === null) return undefined
   if (danmakuRoom !== undefined && boundedString(danmakuRoom, 160, true) === null) return undefined
   if (customLabel !== undefined && typeof customLabel !== 'boolean') return undefined
+  if (rawStreamerName !== undefined && boundedString(rawStreamerName, 160, true) === null) return undefined
+  if (rawDisplayRoom !== undefined && boundedString(rawDisplayRoom, 160, true) === null) return undefined
+  const streamerName = sanitizeStreamerName(rawStreamerName)
+  const displayRoom = sanitizeDisplayRoom(rawDisplayRoom)
   return {
     kind: kind as MediaDescriptor['kind'],
     url: isRtmpScheme(url) ? displayMediaInput(url) : url,
@@ -271,6 +278,8 @@ function readDescriptor(raw: unknown): MediaDescriptor | null | undefined {
     ...(typeof sourceQuality === 'string' ? { sourceQuality } : {}),
     ...(typeof danmakuRoom === 'string' ? { danmakuRoom } : {}),
     ...(customLabel ? { customLabel: true } : {}),
+    ...(streamerName ? { streamerName } : {}),
+    ...(displayRoom ? { displayRoom } : {}),
   }
 }
 

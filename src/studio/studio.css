@@ -1056,14 +1056,20 @@ button {
 
 .studio .source-subrow .direct-options-bar {
   min-height: 32px;
-  animation: source-subrow-in 150ms var(--ease);
+  animation: source-subrow-in 140ms var(--ease);
 }
 
 .studio .source-subrow-enter {
   display: flex;
   align-items: center;
   min-height: 32px;
-  animation: source-subrow-in 150ms var(--ease);
+  animation: source-subrow-in 140ms var(--ease);
+}
+
+/* Sequential out-then-in handoff so leaving and entering subrow text never overlap. */
+.studio .source-subrow[data-handoff='true'] .direct-options-bar,
+.studio .source-subrow[data-handoff='true'] .source-subrow-enter {
+  animation: source-subrow-in 140ms var(--ease) 85ms backwards;
 }
 
 .studio .source-subrow-leaving {
@@ -1074,7 +1080,7 @@ button {
   width: 100%;
   height: 32px;
   pointer-events: none;
-  animation: source-subrow-out 120ms var(--ease-exit) forwards;
+  animation: source-subrow-out 85ms var(--ease-exit) forwards;
 }
 
 .studio .source-subrow-leaving.is-end {
@@ -2870,6 +2876,11 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   animation: pop-in 150ms var(--ease);
 }
 
+/* Wait for leaving bare-room row to finish fading out so the two lines of text never collide. */
+.studio .intake-subrow[data-handoff='true'] .direct-options-bar {
+  animation: pop-in 140ms var(--ease) 85ms backwards;
+}
+
 .studio .intake-heading {
   display: flex;
   align-items: baseline;
@@ -2998,7 +3009,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   left: 0;
   right: 0;
   pointer-events: none;
-  animation: intake-ask-out 140ms var(--ease-exit) forwards;
+  animation: intake-ask-out 85ms var(--ease-exit) forwards;
 }
 
 .studio .intake-ask > button,
@@ -3023,25 +3034,6 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   gap: 12px;
 }
 
-.studio .intake-slot-frame {
-  position: absolute;
-  top: 0;
-  left: 0;
-  z-index: 2;
-  border-radius: var(--r);
-  box-shadow: inset 0 0 0 1.5px var(--chalk), 0 0 0 1px rgb(255 255 255 / 6%);
-  pointer-events: none;
-  animation: fade-in 150ms var(--ease);
-}
-
-.studio .intake-slot-frame[data-animate='true'] {
-  transition: transform 240ms var(--ease), width 240ms var(--ease), height 240ms var(--ease);
-}
-
-.studio .intake-slots[data-sliding='true'] .slot[data-selected='true'] {
-  box-shadow: none;
-}
-
 .studio .slot {
   display: flex;
   flex-direction: row;
@@ -3053,17 +3045,23 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   padding: 12px 14px;
   border-radius: var(--r);
   background: rgb(255 255 255 / 4%);
-  box-shadow: inset 0 0 0 1.5px transparent;
-  transition: background 200ms var(--ease), box-shadow 160ms var(--ease);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 7%);
+  transition: background 180ms var(--ease), box-shadow 180ms var(--ease), transform 130ms var(--ease);
 }
 
 .studio .slot:hover {
   background: rgb(255 255 255 / 7%);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 14%);
 }
 
-/* The side the field is filling. */
+.studio .slot:active {
+  transform: scale(0.992);
+}
+
+/* The side the field is filling: highlight smoothly in place without a frame sliding across the gap. */
 .studio .slot[data-selected='true'] {
-  box-shadow: inset 0 0 0 1.5px var(--chalk);
+  background: rgb(255 255 255 / 10%);
+  box-shadow: inset 0 0 0 1.5px var(--chalk), 0 4px 18px rgb(0 0 0 / 28%);
 }
 
 .studio .slot-pick {

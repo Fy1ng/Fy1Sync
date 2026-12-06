@@ -10,6 +10,7 @@
 
 import { failure, MANUAL_URL_HINT, type ResolveResult, type ResolverDeps } from './types'
 import { hlsVariants, type HlsRendition, type HlsVideoCodec } from './hlsVariant'
+import { formatPlatformDisplayName, sanitizeStreamerName } from '../../src/core/streamerName'
 import { mediaChild, mediaEntry } from '../mediaAccess'
 import { StreamFailureError } from '../networkFailure'
 
@@ -23,6 +24,9 @@ query PlaybackAccessToken($login: String!, $isLive: Boolean!, $playerType: Strin
   streamPlaybackAccessToken(channelName: $login, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {
     value
     signature
+  }
+  user(login: $login) {
+    displayName
   }
 }`
 
@@ -73,6 +77,7 @@ const CHANNEL_TABS = new Set(['about', 'schedule', 'videos', 'clips', 'collectio
 type TokenResponse = {
   data?: {
     streamPlaybackAccessToken?: { value?: string; signature?: string } | null
+    user?: { displayName?: string } | null
   }
   errors?: Array<{ message?: string }>
 }
@@ -175,6 +180,8 @@ export async function resolveTwitch(
     notes.push(`所选画质不可用，已切换为${selected?.height ? ` ${selected.label}` : '原画'}`)
   }
 
+  const streamerName = sanitizeStreamerName(token.data?.user?.displayName)
+  const label = formatPlatformDisplayName('Twitch', streamerName, channel) ?? `Twitch · ${channel}`
   return {
     ok: true,
     stream: {
@@ -183,7 +190,9 @@ export async function resolveTwitch(
       url: deps.proxify(selected?.url ?? finalPlaylistUrl),
       ...(selected?.audioUrl ? { audioUrl: selected.audioUrl } : {}),
       kind: 'hls',
-      label: `Twitch · ${channel}`,
+      label,
+      ...(streamerName ? { streamerName } : {}),
+      displayRoom: channel,
       channel,
       requiresProxy: true,
       qualities: options?.map(variant => ({

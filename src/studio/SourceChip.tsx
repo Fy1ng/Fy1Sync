@@ -130,25 +130,35 @@ function SourcePanel({ role, onDone, previewToggle, popoutControl }: {
   const directConfigured = isRtmpScheme(input) ? Boolean(directDraft.label.trim()) : hasDirectDraft(directDraft)
   const directVisible = !bareRoom && (input.trim() === '' || isDirectStreamInput(input) || directOpen || directConfigured)
   const subrowMode: 'platform' | 'direct' | 'none' = bareRoom ? 'platform' : (directVisible ? 'direct' : 'none')
-  const [subrowExit, setSubrowExit] = useState<{ prevMode: 'platform' | 'direct' | 'none'; leaving: 'direct' | 'platform' | null; platform: RoomPlatform }>({
+  const [subrowExit, setSubrowExit] = useState<{ prevMode: 'platform' | 'direct' | 'none'; leaving: 'direct' | 'platform' | null; platform: RoomPlatform; handoff: boolean }>({
     prevMode: subrowMode,
     leaving: null,
     platform: roomPlatform,
+    handoff: false,
   })
   if (subrowMode !== subrowExit.prevMode) {
+    const leaving = prefersReducedMotion() || subrowExit.prevMode === 'none' ? null : subrowExit.prevMode
     setSubrowExit({
       prevMode: subrowMode,
-      leaving: prefersReducedMotion() || subrowExit.prevMode === 'none' ? null : subrowExit.prevMode,
+      leaving,
       platform: roomPlatform,
+      handoff: leaving !== null && subrowMode !== 'none',
     })
   }
   useEffect(() => {
     if (!subrowExit.leaving) return
     const timer = window.setTimeout(() => {
       setSubrowExit(current => (current.leaving ? { ...current, leaving: null } : current))
-    }, 180)
+    }, 130)
     return () => window.clearTimeout(timer)
   }, [subrowExit.leaving])
+  useEffect(() => {
+    if (!subrowExit.handoff) return
+    const timer = window.setTimeout(() => {
+      setSubrowExit(current => (current.handoff ? { ...current, handoff: false } : current))
+    }, 270)
+    return () => window.clearTimeout(timer)
+  }, [subrowExit.handoff])
   const buffer = snapshot.buffers[role]
   const currentBuffer = buffer && (!load.busy || buffer !== load.staleBuffer) ? buffer : null
   const hasSubrow = subrowMode !== 'none' || subrowExit.leaving !== null
@@ -186,7 +196,7 @@ function SourcePanel({ role, onDone, previewToggle, popoutControl }: {
           : <button key="submit" type="submit" className="btn-solid" disabled={input.trim() === ''}>载入</button>}
       </form>
       {hasSubrow && (
-        <div className="source-subrow">
+        <div className="source-subrow" data-handoff={subrowExit.handoff || undefined}>
           {!bareRoom && (
             <DirectStreamFields
               input={input}
