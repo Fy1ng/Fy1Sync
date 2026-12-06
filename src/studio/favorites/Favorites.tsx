@@ -84,6 +84,28 @@ function readCardLayoutBox(
   }
 }
 
+function readListLayoutBounds(listEl: HTMLUListElement): { top: number; bottom: number; gap: number } | null {
+  const domCards: HTMLLIElement[] = []
+  for (const child of listEl.children) {
+    if (child instanceof HTMLLIElement) domCards.push(child)
+  }
+  if (domCards.length === 0) return null
+  const firstBox = readCardLayoutBox(domCards[0]!, listEl)
+  const lastBox = readCardLayoutBox(domCards[domCards.length - 1]!, listEl)
+  const secondBox = domCards.length >= 2 ? readCardLayoutBox(domCards[1]!, listEl) : null
+  const gap = secondBox && firstBox.height > 0
+    ? Math.max(0, secondBox.top - (firstBox.top + firstBox.height))
+    : 12
+  const bottom = lastBox.height > 0 ? lastBox.top + lastBox.height : firstBox.top
+  return { top: firstBox.top, bottom, gap }
+}
+
+function clampDragTop(rawTop: number, dragHeight: number, listTop: number, listBottom: number): number {
+  if (listBottom <= listTop || dragHeight <= 0) return rawTop
+  const maxTop = Math.max(listTop, listBottom - dragHeight)
+  return Math.min(maxTop, Math.max(listTop, rawTop))
+}
+
 function RoomTimes({ room }: { room: SavedRoom }): React.ReactNode {
   if (room.platform === 'direct') {
     const headerCount = Object.keys(room.headers ?? {}).length
@@ -360,7 +382,9 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
     if (!dragEl) return
     const { top: slotTop, height } = readCardLayoutBox(dragEl, drag.listEl)
     if (height > 0) drag.dragHeight = height
-    const desiredTop = drag.lastClientY - drag.grabOffsetInCard
+    const bounds = readListLayoutBounds(drag.listEl)
+    const rawTop = drag.lastClientY - drag.grabOffsetInCard
+    const desiredTop = bounds ? clampDragTop(rawTop, drag.dragHeight, bounds.top, bounds.bottom) : rawTop
     drag.translateY = desiredTop - slotTop
     dragEl.style.transform = `translateY(${drag.translateY}px)`
   }, [])
@@ -376,36 +400,34 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
     const { top: actualDomDragTop, height: measuredHeight } = readCardLayoutBox(dragEl, drag.listEl)
     if (measuredHeight > 0) drag.dragHeight = measuredHeight
 
-    const dragTop = clientY - drag.grabOffsetInCard
-    const dragBottom = dragTop + drag.dragHeight
-    drag.translateY = dragTop - actualDomDragTop
-    dragEl.style.transform = `translateY(${drag.translateY}px)`
-
     const fromIndex = currentIds.indexOf(drag.roomId)
-    if (fromIndex === -1) return currentIds
 
     // Project slot boxes directly from `currentIds` + live card heights + DOM list origin/gap,
     // so rapid moves or a same-frame pointerup before React commits DOM never mix new `currentIds`
     // with pre-commit stale DOM tops.
-    const domCards: HTMLLIElement[] = []
-    for (const child of drag.listEl.children) {
-      if (child instanceof HTMLLIElement) domCards.push(child)
+    const bounds = readListLayoutBounds(drag.listEl)
+    if (!bounds) {
+      const fallbackTop = clientY - drag.grabOffsetInCard
+      drag.translateY = fallbackTop - actualDomDragTop
+      dragEl.style.transform = `translateY(${drag.translateY}px)`
+      return currentIds
     }
-    if (domCards.length === 0) return currentIds
-    const firstDomBox = readCardLayoutBox(domCards[0]!, drag.listEl)
-    const secondDomBox = domCards.length >= 2 ? readCardLayoutBox(domCards[1]!, drag.listEl) : null
-    const gap = secondDomBox && firstDomBox.height > 0
-      ? Math.max(0, secondDomBox.top - (firstDomBox.top + firstDomBox.height))
-      : 12
 
     const projectedSlots = new Map<string, { top: number; height: number }>()
-    let cursorTop = firstDomBox.top
+    let cursorTop = bounds.top
     for (const id of currentIds) {
       const el = cardElementById(drag.listEl, id)
       const height = el ? readCardLayoutBox(el, drag.listEl).height : 0
       projectedSlots.set(id, { top: cursorTop, height })
-      cursorTop += height + gap
+      cursorTop += height + bounds.gap
     }
+    const listBottom = Math.max(bounds.top, cursorTop - bounds.gap)
+    const dragTop = clampDragTop(clientY - drag.grabOffsetInCard, drag.dragHeight, bounds.top, listBottom)
+    const dragBottom = dragTop + drag.dragHeight
+    drag.translateY = dragTop - actualDomDragTop
+    dragEl.style.transform = `translateY(${drag.translateY}px)`
+
+    if (fromIndex === -1) return currentIds
 
     // Symmetric leading-edge vs projected neighbor-slot midpoint rule:
     // Moving down swaps `'after'` once dragged card's bottom passes neighbor's midpoint;
@@ -537,17 +559,23 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
       const body = drag.bodyEl
       const rect = body.getBoundingClientRect()
       if (rect.height <= 0) return
+      const listBounds = readListLayoutBounds(drag.listEl)
+      const padBottom = Number.parseFloat(getComputedStyle(body).paddingBottom) || 0
+      const contentBottom = listBounds && listBounds.bottom > listBounds.top
+        ? (listBounds.bottom - rect.top) + body.scrollTop + padBottom
+        : body.scrollHeight
+      const maxScrollTop = Math.max(0, Math.floor(contentBottom - body.clientHeight))
       let delta = 0
       if (drag.lastClientY < rect.top + AUTO_SCROLL_EDGE_PX && body.scrollTop > 0) {
         const ratio = Math.min(1, (rect.top + AUTO_SCROLL_EDGE_PX - drag.lastClientY) / AUTO_SCROLL_EDGE_PX)
         delta = -Math.ceil(ratio * AUTO_SCROLL_MAX_STEP_PX)
-      } else if (drag.lastClientY > rect.bottom - AUTO_SCROLL_EDGE_PX && body.scrollTop + body.clientHeight < body.scrollHeight) {
+      } else if (drag.lastClientY > rect.bottom - AUTO_SCROLL_EDGE_PX && body.scrollTop < maxScrollTop) {
         const ratio = Math.min(1, (drag.lastClientY - (rect.bottom - AUTO_SCROLL_EDGE_PX)) / AUTO_SCROLL_EDGE_PX)
         delta = Math.ceil(ratio * AUTO_SCROLL_MAX_STEP_PX)
       }
       if (delta === 0) return
       const before = body.scrollTop
-      body.scrollTop += delta
+      body.scrollTop = Math.min(maxScrollTop, Math.max(0, body.scrollTop + delta))
       if (body.scrollTop !== before) {
         evaluateDragPosition(drag.lastClientY)
         autoScrollRafRef.current = requestAnimationFrame(tick)

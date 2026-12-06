@@ -353,4 +353,72 @@ describe('PlaybackStatsHud', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(49_000) })
     expect(officialCard).not.toHaveTextContent('最近卡顿')
   })
+
+  it('starts background sampling automatically when a stream starts playing while closed, showing live FPS immediately on open', async () => {
+    vi.useFakeTimers()
+    const session = makeSession()
+    const officialVideo = session.engine.element('official')
+    let frames = 100
+    Object.defineProperties(officialVideo, {
+      videoWidth: { configurable: true, value: 1920 },
+      videoHeight: { configurable: true, value: 1080 },
+      requestVideoFrameCallback: { configurable: true, value: undefined },
+      getVideoPlaybackQuality: {
+        configurable: true,
+        value: () => ({ creationTime: 0, totalVideoFrames: frames, droppedVideoFrames: 2, corruptedVideoFrames: 0 }),
+      },
+    })
+
+    render(
+      <Harness
+        session={session}
+        defaultOpen={false}
+        readDecoderRuntime={async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null })}
+      />,
+    )
+    expect(screen.queryByRole('region', { name: '播放统计信息' })).toBeNull()
+
+    await act(async () => {
+      await session.loadSource('official', {
+        kind: 'progressive',
+        url: 'https://example.test/official.mp4',
+        input: 'https://www.huya.com/825801',
+        label: '虎牙 完美世界电竞频道一',
+        loop: false,
+        viaProxy: false,
+        platform: 'huya',
+      })
+      primeMediaElement(officialVideo, { currentTime: 10, duration: 100 })
+      officialVideo.dispatchEvent(new Event('loadeddata'))
+      await session.setPlaying(true)
+      session.flush()
+    })
+    expect(session.snapshot.media.official.firstFrame).toBe(true)
+
+    // Background sampling runs while HUD is still closed: advance 2 ticks with frame progression.
+    frames = 130
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    frames = 160
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(screen.queryByRole('region', { name: '播放统计信息' })).toBeNull()
+
+    // Opening HUD immediately displays already-sampled FPS & drop counters without waiting for another tick.
+    fireEvent.click(screen.getByRole('button', { name: '播放统计信息' }))
+    const hud = screen.getByRole('region', { name: '播放统计信息' })
+    const officialCard = within(hud).getByRole('region', { name: '画面播放统计' })
+    expect(officialCard).toHaveTextContent('60.0 fps')
+    expect(officialCard).toHaveTextContent('2 / 160')
+
+    // Close HUD, let background sampling continue updating counters, then reopen: first paint must show fresh counters, not stale ones.
+    fireEvent.click(screen.getByRole('button', { name: '关闭播放统计信息' }))
+    expect(screen.queryByRole('region', { name: '播放统计信息' })).toBeNull()
+    frames = 190
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    frames = 220
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+
+    fireEvent.click(screen.getByRole('button', { name: '播放统计信息' }))
+    const reopenedCard = within(screen.getByRole('region', { name: '播放统计信息' })).getByRole('region', { name: '画面播放统计' })
+    expect(reopenedCard).toHaveTextContent('2 / 220')
+  })
 })

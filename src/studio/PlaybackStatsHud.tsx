@@ -1,9 +1,11 @@
 /**
  * Real-time "Stats for Nerds" playback telemetry overlay.
  *
- * Mounts zero frame callbacks, timers, IPC reads, or session-snapshot subscriptions
- * while closed. When opened (via topbar button or Alt+I), polls a throttled 500 ms
- * summary comparing both Official and Commentary streams side by side.
+ * Automatically begins lightweight background telemetry sampling as soon as any stream is
+ * loaded (without React re-renders while closed) so opening the HUD via the topbar button
+ * or Alt+I immediately displays live FPS, P95, frame-drop rate, and smoothness diagnostics.
+ * Remains completely idle with zero frame callbacks, timers, or IPC calls when both slots
+ * are empty and the panel is closed.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -88,15 +90,86 @@ export function PlaybackStatsHud({
   const isControlled = open !== undefined
   const isOpen = isControlled ? open : internalOpen
 
+  const readHasActivePlayback = useCallback((): boolean => {
+    const media = session.snapshot?.media
+    if (!media) return false
+    return (media.official.status === 'ready' && media.official.firstFrame)
+      || (media.commentary.status === 'ready' && media.commentary.firstFrame)
+  }, [session])
+  const [hasActivePlayback, setHasActivePlayback] = useState(readHasActivePlayback)
+  const [telemetry, setTelemetry] = useState<PlaybackTelemetrySnapshot | null>(null)
+  const [mainRole, setMainRole] = useState<SourceRole>(() => session.snapshot?.mainRole ?? 'official')
+
   const openRef = useRef(isOpen)
   openRef.current = isOpen
   const onOpenChangeRef = useRef(onOpenChange)
   onOpenChangeRef.current = onOpenChange
+  const collectorRef = useRef<PlaybackTelemetryCollector | null>(null)
+  const latestTelemetryRef = useRef<PlaybackTelemetrySnapshot | null>(null)
 
   const setOpen = useCallback((next: boolean) => {
     if (!isControlled) setInternalOpen(next)
     onOpenChangeRef.current?.(next)
   }, [isControlled])
+
+  useEffect(() => {
+    const syncActive = (): void => {
+      const active = readHasActivePlayback()
+      setHasActivePlayback(prev => (prev === active ? prev : active))
+      collectorRef.current?.syncAttachments()
+    }
+    syncActive()
+    return session.subscribe(syncActive)
+  }, [session, readHasActivePlayback])
+
+  const shouldCollect = isOpen || hasActivePlayback
+
+  useEffect(() => {
+    if (!shouldCollect) {
+      collectorRef.current?.stop()
+      collectorRef.current = null
+      latestTelemetryRef.current = null
+      return
+    }
+    let active = true
+    const collector = new PlaybackTelemetryCollector({
+      getEngine: () => session.engine,
+      getBuffers: () => session.snapshot?.buffers ?? { official: null, commentary: null },
+      getDiagnostics: () => session.snapshot?.playbackDiagnostics ?? { official: null, commentary: null },
+      shouldAttachRole: (_role, state) => openRef.current || (state.status === 'ready' && state.firstFrame),
+      readDecoderRuntime,
+      intervalMs: refreshIntervalMs,
+    })
+    collectorRef.current = collector
+    collector.start((next) => {
+      if (!active) return
+      latestTelemetryRef.current = next
+      if (openRef.current) {
+        setTelemetry(next)
+        setMainRole(session.snapshot?.mainRole ?? 'official')
+      }
+    })
+    return () => {
+      active = false
+      collector.stop()
+      if (collectorRef.current === collector) collectorRef.current = null
+      latestTelemetryRef.current = null
+    }
+  }, [shouldCollect, session, readDecoderRuntime, refreshIntervalMs])
+
+  useEffect(() => {
+    collectorRef.current?.syncAttachments()
+    if (!isOpen) {
+      setTelemetry(null)
+      return
+    }
+    const latest = latestTelemetryRef.current ?? collectorRef.current?.sampleNow() ?? null
+    if (latest) {
+      latestTelemetryRef.current = latest
+      setTelemetry(latest)
+    }
+    setMainRole(session.snapshot?.mainRole ?? 'official')
+  }, [isOpen, session])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -111,11 +184,14 @@ export function PlaybackStatsHud({
 
   if (!isOpen) return null
 
+  const activeTelemetry = latestTelemetryRef.current ?? telemetry
+  if (!activeTelemetry) return null
+
   return (
     <PlaybackStatsHudPanel
+      telemetry={activeTelemetry}
+      mainRole={session.snapshot?.mainRole ?? mainRole}
       onClose={() => setOpen(false)}
-      readDecoderRuntime={readDecoderRuntime}
-      refreshIntervalMs={refreshIntervalMs}
     />
   )
 }
@@ -243,47 +319,30 @@ function RoleTelemetryCard({ item, isMain }: { item: RoleTelemetrySnapshot; isMa
 }
 
 function PlaybackStatsHudPanel({
+  telemetry,
+  mainRole,
   onClose,
-  readDecoderRuntime,
-  refreshIntervalMs,
 }: {
+  telemetry: PlaybackTelemetrySnapshot
+  mainRole: SourceRole
   onClose: () => void
-  readDecoderRuntime?: () => Promise<DecoderRuntimeSummary>
-  refreshIntervalMs?: number
 }): React.ReactNode {
-  const session = useSession()
-  const [telemetry, setTelemetry] = useState<PlaybackTelemetrySnapshot | null>(null)
-  const [mainRole, setMainRole] = useState<SourceRole>(() => session.snapshot?.mainRole ?? 'official')
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle')
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
 
   useEffect(() => {
     mountedRef.current = true
-    const collector = new PlaybackTelemetryCollector({
-      getEngine: () => session.engine,
-      getBuffers: () => session.snapshot?.buffers ?? { official: null, commentary: null },
-      getDiagnostics: () => session.snapshot?.playbackDiagnostics ?? { official: null, commentary: null },
-      readDecoderRuntime,
-      intervalMs: refreshIntervalMs,
-    })
-    collector.start((next) => {
-      if (!mountedRef.current) return
-      setTelemetry(next)
-      setMainRole(session.snapshot?.mainRole ?? 'official')
-    })
     return () => {
       mountedRef.current = false
-      collector.stop()
       if (copyTimer.current !== null) {
         clearTimeout(copyTimer.current)
         copyTimer.current = null
       }
     }
-  }, [session, readDecoderRuntime, refreshIntervalMs])
+  }, [])
 
   const copySummary = useCallback(() => {
-    if (!telemetry) return
     const text = formatTelemetrySummaryText(telemetry)
     const setTransient = (next: 'copied' | 'failed'): void => {
       if (!mountedRef.current) return
@@ -305,8 +364,6 @@ function PlaybackStatsHudPanel({
       () => setTransient('failed'),
     )
   }, [telemetry])
-
-  if (!telemetry) return null
 
   const order: SourceRole[] = [mainRole, ...SOURCE_ROLES.filter(role => role !== mainRole)]
 

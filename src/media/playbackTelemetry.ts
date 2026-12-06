@@ -104,6 +104,8 @@ export interface PlaybackTelemetrySource {
   now?: () => number
   /** Epoch wall clock in milliseconds used for comparing stall timestamps (defaults to `Date.now`). */
   wallNow?: () => number
+  /** Optional predicate restricting background rVFC attachment per role (defaults to attaching all roles). */
+  shouldAttachRole?: (role: SourceRole, state: RoleState) => boolean
   /** Throttled UI publish cadence in milliseconds (defaults to 500 ms). */
   intervalMs?: number
 }
@@ -517,9 +519,8 @@ export class PlaybackTelemetryCollector {
     this.lastTickAt = this.now()
     for (const role of SOURCE_ROLES) {
       resetRoleMeter(this.meters[role])
-      this.attachMediaEvents(role)
-      this.attachFrameCallback(role, token)
     }
+    this.syncAttachments()
     void this.readDecoderRuntime().then((summary) => {
       if (!this.running || token !== this.runToken) return
       this.decoder = summary
@@ -545,14 +546,28 @@ export class PlaybackTelemetryCollector {
       const tickAt = this.now()
       const timerLateMs = this.lastTickAt !== null ? Math.max(0, tickAt - this.lastTickAt - this.intervalMs) : 0
       this.lastTickAt = tickAt
-      for (const role of SOURCE_ROLES) {
-        this.attachMediaEvents(role)
-        if (this.meters[role].rvfcHandle === null) this.attachFrameCallback(role, token)
-      }
+      this.syncAttachments()
       const next = this.sampleNow(timerLateMs)
       this.lastSnapshot = next
       this.listener?.(next)
     }, this.intervalMs)
+  }
+
+  /** Reconcile per-role media event and rVFC subscriptions against `shouldAttachRole`. */
+  syncAttachments(): void {
+    if (!this.running) return
+    const token = this.runToken
+    const engineState = this.source.getEngine().getState()
+    for (const role of SOURCE_ROLES) {
+      const attach = this.source.shouldAttachRole ? this.source.shouldAttachRole(role, engineState[role]) : true
+      if (attach) {
+        this.attachMediaEvents(role)
+        if (this.meters[role].rvfcHandle === null) this.attachFrameCallback(role, token)
+      } else {
+        this.detachMediaEvents(role)
+        this.detachFrameCallback(role)
+      }
+    }
   }
 
   stop(): void {

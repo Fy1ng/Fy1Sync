@@ -1,4 +1,4 @@
-.studio .favorites-body { position: relative; padding: 0 24px 24px; display: flex; flex-direction: column; gap: 16px; min-height: 0; overflow-y: auto; }
+.studio .favorites-body { position: relative; padding: 0 24px 24px; display: flex; flex-direction: column; gap: 16px; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
 .studio .favorites-body p { margin: 0; }
 .studio .favorites-add { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; padding: 16px; border: 1px solid #ffffff16; border-radius: 12px; background: #ffffff04; }
 .studio .favorites-direct { flex: 1 1 100%; width: 100%; }

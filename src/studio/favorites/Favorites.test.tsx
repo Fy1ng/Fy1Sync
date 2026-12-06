@@ -318,7 +318,21 @@ describe('favorite rooms panel', () => {
       fireEvent.pointerDown(midItems[1]!, { pointerId: 4, pointerType: 'mouse', button: 0, clientX: 100, clientY: 232 })
       fireEvent.pointerMove(window, { pointerId: 4, pointerType: 'mouse', clientX: 100, clientY: 320 })
       expect(orderedIds()).toEqual(['two', 'three', 'one'])
-      fireEvent.pointerUp(window, { pointerId: 4, pointerType: 'mouse', clientX: 100, clientY: 320 })
+
+      // Dragging far past the bottom or top of the list must clamp translateY strictly inside list bounds.
+      fireEvent.pointerMove(window, { pointerId: 4, pointerType: 'mouse', clientX: 100, clientY: 1200 })
+      const draggedAtBottom = within(list).getAllByRole('listitem').find(item => item.getAttribute('data-room-id') === 'one')!
+      expect(draggedAtBottom.style.transform).toBe('translateY(0px)')
+
+      fireEvent.pointerMove(window, { pointerId: 4, pointerType: 'mouse', clientX: 100, clientY: -500 })
+      expect(orderedIds()).toEqual(['one', 'two', 'three'])
+      const draggedAtTop = within(list).getAllByRole('listitem').find(item => item.getAttribute('data-room-id') === 'one')!
+      expect(draggedAtTop.style.transform).toBe('translateY(0px)')
+
+      // Move back past bottom and release to commit ['two', 'three', 'one'].
+      fireEvent.pointerMove(window, { pointerId: 4, pointerType: 'mouse', clientX: 100, clientY: 420 })
+      expect(orderedIds()).toEqual(['two', 'three', 'one'])
+      fireEvent.pointerUp(window, { pointerId: 4, pointerType: 'mouse', clientX: 100, clientY: 420 })
       await waitFor(() => expect(invoke).toHaveBeenCalledWith('reorderSavedRooms', { ids: ['two', 'three', 'one'] }))
       expect(orderedIds()).toEqual(['two', 'three', 'one'])
     } finally {
