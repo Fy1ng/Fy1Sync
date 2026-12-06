@@ -1164,4 +1164,248 @@ describe('Session danmaku and sync', () => {
     })
     expect(session.drainDanmaku()[0]?.selfSent).toBeUndefined()
   })
+
+  it('reconciles unified optimistic sends across Douyu, Bilibili, Douyin and Huya with exact 1 bullet and 1 chatTotal even across 30s alignment delay and WS-first arrival', async () => {
+    vi.useFakeTimers()
+    let clock = 500_000
+    const featureListeners = new Set<(event: { topic: string; data: unknown }) => void>()
+    const featureSubSpy = vi.spyOn(apiClient, 'subscribeFeatures').mockImplementation(listener => {
+      featureListeners.add(listener)
+      return () => { featureListeners.delete(listener) }
+    })
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage(), createSampler: () => null, now: () => clock })
+    sessions.push(session)
+
+    try {
+      await readySource(session, 'commentary', { url: 'https://example.test/commentary.mp4' })
+      const commentary = engine.element('commentary')
+      // Live commentary rewound 30s behind live edge so real WS echoes park on timeline for 30s!
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 40, currentTime: 10 })
+      setPaused(commentary, false)
+
+      // --- 1) Douyu: WS-first (douyu-delivery + danmaku BEFORE IPC returns) AND 30s delayed echo after 15s TTL finalization ---
+      session.connectDanmaku('6979222')
+      const douyuSub = StubDanmakuSubscription.instances.at(-1)!
+      douyuSub.emit('state', { room: '6979222', state: 'connected' })
+
+      // 1a) WS-first: douyu-delivery push + danmaku arrive while sendComposedDouyuMessage is still in flight -> IPC returns waiting-user + awaitingRoomEcho!
+      let resolveDouyu1!: (value: unknown) => void
+      const featureSpy = vi.spyOn(apiClient, 'feature').mockImplementation((method) => {
+        if (method === 'sendComposedDouyuMessage') return new Promise(done => { resolveDouyu1 = done }) as never
+        return Promise.resolve({ ok: true, value: null }) as never
+      })
+      const send1 = session.submitDouyuSend({ accountId: 'acc-1', room: '6979222', rawText: '先到回声', displayText: '先到回声', user: '浮影Fying', mode: 'message' })
+      const drained1 = session.drainDanmaku()
+      expect(drained1).toHaveLength(1)
+      session.markOverlaySpawned(drained1[0]!.id)
+      // Main observes room echo BEFORE sendComposedDouyuMessage resolves!
+      for (const listener of featureListeners) {
+        listener({
+          topic: 'douyu-delivery',
+          data: { id: 'del-ws-first', accountId: 'acc-1', room: '6979222', sentAt: clock, deadlineAt: clock + 15_000, gateway: 'pending', roomEcho: 'observed', observedAt: clock + 100, messageId: 'dy-cid-1' },
+        })
+      }
+      douyuSub.emit('danmaku', { id: 'dy-cid-1', room: '6979222', platform: 'douyu', text: '先到回声', username: '浮影Fying', color: 0, receivedAt: clock + 100, sender: { uid: '888', level: 12 } })
+      expect(session.drainDanmaku()).toEqual([])
+      resolveDouyu1({ ok: true, value: { status: 'waiting-user', message: '发送结果未确认', nextAllowedAt: null, deliveryId: 'del-ws-first', detail: { awaitingRoomEcho: true, reason: 'socket-closed' } } })
+      await send1
+      expect(session.drainDanmaku()).toEqual([])
+      expect(session.chatHistory()).toHaveLength(1)
+      expect(session.chatHistory()[0]).toMatchObject({ text: '先到回声', selfSent: true, douyuMessageId: 'dy-cid-1', sender: { uid: '888', level: 12 } })
+      expect(session.chatHistory()[0]?.optimistic).toBeUndefined()
+      expect(session.chatCount()).toBe(1)
+      expect(session.snapshot.notices.filter(n => n.kind === 'warn')).toHaveLength(0)
+
+      // 1b) Douyu 30s alignment delay: gateway succeeded -> 15s TTL finalizes -> late echo at 30s upgrades without double-spawning or double-counting!
+      featureSpy.mockResolvedValueOnce({ ok: true, value: { status: 'succeeded', message: '已发送', nextAllowedAt: null, deliveryId: 'del-late-30s', gatewayAccepted: true } } as never)
+      await session.submitDouyuSend({ accountId: 'acc-1', room: '6979222', rawText: '延迟三十秒', displayText: '延迟三十秒', user: '浮影Fying', mode: 'message' })
+      const drainedLate = session.drainDanmaku()
+      expect(drainedLate).toHaveLength(1)
+      session.markOverlaySpawned(drainedLate[0]!.id)
+      // Advance 15.1s -> accepted send finalizes (NEVER retracts!), chatCount becomes 2.
+      clock += 15_100
+      vi.advanceTimersByTime(15_100)
+      expect(session.chatHistory()).toHaveLength(2)
+      expect(session.chatHistory()[1]?.optimistic).toBeUndefined()
+      expect(session.chatCount()).toBe(2)
+      // At 30s, douyu-delivery + danmaku arrive -> upgrades in-place, ZERO new bullet, ZERO extra chatCount!
+      clock += 15_000
+      for (const listener of featureListeners) {
+        listener({
+          topic: 'douyu-delivery',
+          data: { id: 'del-late-30s', accountId: 'acc-1', room: '6979222', sentAt: clock - 30_000, deadlineAt: clock + 5_000, gateway: 'accepted', roomEcho: 'observed', observedAt: clock, messageId: 'dy-cid-30s' },
+        })
+      }
+      douyuSub.emit('danmaku', { id: 'dy-cid-30s', room: '6979222', platform: 'douyu', text: '延迟三十秒', username: '真昵称', color: 0, receivedAt: clock, sender: { uid: '888', level: 20 } })
+      commentary.currentTime = 45
+      expect(session.drainDanmaku()).toEqual([])
+      expect(session.chatHistory()).toHaveLength(2)
+      expect(session.chatHistory()[1]).toMatchObject({ user: '真昵称', sender: { uid: '888', level: 20 } })
+      expect(session.chatCount()).toBe(2)
+      featureSpy.mockRestore()
+
+      // --- 2) Bilibili: 0ms optimistic + 30s delay TTL finalization -> exact 1 bullet and 1 chatTotal ---
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 80, currentTime: 50 })
+      session.connectDanmaku('bilibili:600001')
+      const biliSub = StubDanmakuSubscription.instances.at(-1)!
+      biliSub.emit('state', { room: 'bilibili:600001', state: 'connected' })
+      const countBeforeBili = session.chatCount()
+      const biliSpy = vi.spyOn(apiClient, 'sendPlatformMessage').mockResolvedValueOnce({
+        ok: true,
+        value: { status: 'accepted', message: '已受理', nextAllowedAt: null, messageId: 'bili-dm-30s' },
+      })
+      await session.submitBilibiliSend({ room: 'bilibili:600001', expectedUid: '42001', nickname: 'B站号', text: 'B站延迟去重', displayText: 'B站延迟去重' })
+      const biliDrained = session.drainDanmaku()
+      expect(biliDrained).toHaveLength(1)
+      session.markOverlaySpawned(biliDrained[0]!.id)
+      clock += 15_100
+      vi.advanceTimersByTime(15_100)
+      expect(session.chatHistory()[0]?.optimistic).toBeUndefined()
+      expect(session.chatCount()).toBe(countBeforeBili + 1)
+      biliSub.emit('danmaku', {
+        room: 'bilibili:600001', platform: 'bilibili', text: 'B站延迟去重', username: 'B站真名', color: 0xffffff,
+        bilibiliUid: '42001', bilibiliDmid: 'bili-dm-30s', bilibiliSender: { guardLevel: 2 }, receivedAt: clock,
+      })
+      commentary.currentTime = 85
+      expect(session.drainDanmaku()).toEqual([])
+      expect(session.chatHistory()).toHaveLength(1)
+      expect(session.chatHistory()[0]).toMatchObject({ user: 'B站真名', bilibiliSender: { guardLevel: 2 } })
+      expect(session.chatCount()).toBe(countBeforeBili + 1)
+      biliSpy.mockRestore()
+
+      // --- 3) Douyin: never swallows another viewer's identical text; reconciles own messageId cleanly ---
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 90, currentTime: 90 })
+      session.connectDanmaku('douyin:100')
+      const dySub = StubDanmakuSubscription.instances.at(-1)!
+      dySub.emit('state', { room: 'douyin:100', state: 'connected' })
+      const countBeforeDy = session.chatCount()
+      let resolveDy!: (value: unknown) => void
+      const dySpy = vi.spyOn(apiClient, 'sendDouyinMessage').mockReturnValueOnce(new Promise(done => { resolveDy = done }) as never)
+      const dyPromise = session.submitDouyinSend({ room: 'douyin:100', expectedUid: '555', nickname: '抖音号', text: '666' })
+      const dyOpt = session.drainDanmaku()
+      expect(dyOpt).toHaveLength(1)
+      session.markOverlaySpawned(dyOpt[0]!.id)
+      // Another viewer sends '666' while our send is dispatching -> MUST NOT be swallowed!
+      dySub.emit('danmaku', {
+        id: 'douyin:100:999001', room: 'douyin:100', platform: 'douyin', text: '666', username: '路人甲', receivedAt: clock,
+        douyin: { roomId: '100', method: 'WebcastChatMessage', plainTextExact: true },
+      })
+      const otherViewerOut = session.drainDanmaku()
+      expect(otherViewerOut).toHaveLength(1)
+      expect(otherViewerOut[0]).toMatchObject({ user: '路人甲', text: '666' })
+      expect(otherViewerOut[0]?.selfSent).toBeUndefined()
+      // Now IPC resolves with our own messageId '999002', and later WS echoes '999002' -> exact 1 self bullet & 1 self chatTotal!
+      resolveDy({ ok: true, value: { status: 'accepted', message: '已受理', nextAllowedAt: null, messageId: '999002' } })
+      await dyPromise
+      dySub.emit('danmaku', {
+        id: 'douyin:100:999002', room: 'douyin:100', platform: 'douyin', text: '666', username: '抖音真名', receivedAt: clock,
+        douyin: { roomId: '100', method: 'WebcastChatMessage', plainTextExact: true },
+      })
+      expect(session.drainDanmaku()).toEqual([])
+      expect(session.chatHistory()).toHaveLength(2)
+      expect(session.chatCount()).toBe(countBeforeDy + 2) // 1 other viewer + 1 self
+      dySpy.mockRestore()
+
+      // --- 4) Huya: accepted send TTL finalizes (never retracts) and late 30s echo does NOT duplicate ---
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 0, seekableEnd: 130, currentTime: 100 })
+      session.connectDanmaku('huya:660000')
+      const huyaSub = StubDanmakuSubscription.instances.at(-1)!
+      huyaSub.emit('state', { room: 'huya:660000', state: 'connected' })
+      const countBeforeHuya = session.chatCount()
+      const huyaId = session.beginHuyaOptimisticSend({ room: 'huya:660000', text: '虎牙延迟30秒', user: '虎牙本地', accountEpoch: 1 })!
+      const huyaOpt = session.drainDanmaku()
+      expect(huyaOpt).toHaveLength(1)
+      session.markOverlaySpawned(huyaOpt[0]!.id)
+      session.confirmHuyaOptimisticSend({ localId: huyaId, accountEpoch: 1, echoKey: 'ek-late-30s' })
+      // Advance 15.1s -> accepted Huya send finalizes instead of retracting!
+      clock += 15_100
+      vi.advanceTimersByTime(15_100)
+      expect(session.chatHistory()).toHaveLength(1)
+      expect(session.chatHistory()[0]?.optimisticHuya).toBeUndefined()
+      expect(session.chatCount()).toBe(countBeforeHuya + 1)
+      // Late echo arrives at 30s -> upgrades in-place without second bullet or second chatCount!
+      huyaSub.emit('danmaku', {
+        room: 'huya:660000', platform: 'huya', text: '虎牙延迟30秒', username: '虎牙真昵称', receivedAt: clock,
+        huyaDeliveryToken: 910, huyaAccountEpoch: 1, huyaEchoKey: 'ek-late-30s',
+      })
+      commentary.currentTime = 135
+      expect(session.drainDanmaku()).toEqual([])
+      expect(session.chatHistory()).toHaveLength(1)
+      expect(session.chatHistory()[0]).toMatchObject({ user: '虎牙真昵称', selfSent: true })
+      expect(session.chatCount()).toBe(countBeforeHuya + 1)
+
+      // --- 5) Regression: Douyu awaiting-echo stale in-flight getDouyuDelivery after douyu-delivery push MUST NOT re-arm failure timer or retract,
+      // and transient uid=null under the same accountId MUST NOT invalidate the Douyu session ---
+      session.connectDanmaku('6979222')
+      const douyuSub2 = StubDanmakuSubscription.instances.at(-1)!
+      douyuSub2.emit('state', { room: '6979222', state: 'connected' })
+      session.setDouyuSelfAccount('6979222', '888', 'acc-1')
+      let resolveDeliveryRead!: (value: unknown) => void
+      const featSpy2 = vi.spyOn(apiClient, 'feature').mockImplementation(method => {
+        if (method === 'sendComposedDouyuMessage') {
+          return Promise.resolve({
+            ok: true,
+            value: { status: 'waiting-user', message: '发送结果未确认', nextAllowedAt: null, deliveryId: 'del-race-1', detail: { awaitingRoomEcho: true, reason: 'gateway-closed-after-dispatch' } },
+          }) as never
+        }
+        if (method === 'getDouyuDelivery') return new Promise(done => { resolveDeliveryRead = done }) as never
+        return Promise.resolve({ ok: true, value: null }) as never
+      })
+      const onRaceReject = vi.fn()
+      await session.submitDouyuSend({ accountId: 'acc-1', room: '6979222', rawText: '竞态不误撤', displayText: '竞态不误撤', user: '浮影Fying', mode: 'message', onRejected: onRaceReject })
+      // Transient uid=null with same accountId MUST NOT invalidate Douyu session or retract awaiting-echo message!
+      session.setDouyuSelfAccount('6979222', null, 'acc-1')
+      expect(session.chatHistory()).toMatchObject([{ text: '竞态不误撤', optimistic: true }])
+      // Before getDouyuDelivery resolves, douyu-delivery push confirms observation (danmaku itself not yet arrived).
+      for (const listener of featureListeners) {
+        listener({
+          topic: 'douyu-delivery',
+          data: { id: 'del-race-1', accountId: 'acc-1', room: '6979222', sentAt: clock, deadlineAt: clock + 5_000, gateway: 'unknown', roomEcho: 'observed', observedAt: clock + 100, messageId: 'dy-race-msg-1' },
+        })
+      }
+      // Now stale in-flight getDouyuDelivery returns pending with an earlier deadline -> MUST be ignored!
+      resolveDeliveryRead({
+        ok: true,
+        value: { id: 'del-race-1', accountId: 'acc-1', room: '6979222', sentAt: clock, deadlineAt: clock + 1_000, gateway: 'unknown', roomEcho: 'pending', observedAt: null, messageId: null },
+      })
+      await Promise.resolve()
+      clock += 20_000
+      vi.advanceTimersByTime(20_000)
+      await Promise.resolve()
+      expect(onRaceReject).not.toHaveBeenCalled()
+      expect(session.snapshot.notices.filter(n => n.text.includes('发送结果未确认'))).toHaveLength(0)
+      expect(session.chatHistory()).toMatchObject([{ text: '竞态不误撤', selfSent: true }])
+      expect(session.chatHistory()[0]?.optimistic).toBeUndefined()
+      featSpy2.mockRestore()
+
+      // --- 6) Regression: Bilibili transient uid=null read MUST NOT invalidate session, cooldown or in-flight optimistic send ---
+      session.connectDanmaku('bilibili:600001')
+      const biliSub2 = StubDanmakuSubscription.instances.at(-1)!
+      biliSub2.emit('state', { room: 'bilibili:600001', state: 'connected' })
+      session.setBilibiliSelfAccount('bilibili:600001', '42001', false)
+      session.syncBilibiliCooldown(clock + 10_000)
+      let resolveBiliRace!: (value: unknown) => void
+      const biliSpy2 = vi.spyOn(apiClient, 'sendPlatformMessage').mockReturnValueOnce(new Promise(done => { resolveBiliRace = done }) as never)
+      const onBiliRaceReject = vi.fn()
+      const biliRacePromise = session.submitBilibiliSend({
+        room: 'bilibili:600001', expectedUid: '42001', nickname: 'B站号', text: '瞬态刷新保护', displayText: '瞬态刷新保护', onRejected: onBiliRaceReject,
+      })
+      // Transient unavailable account read sets uid=null while in-flight.
+      session.setBilibiliSelfAccount('bilibili:600001', null, true)
+      expect(session.isPlatformSendPending('bilibili')).toBe(true)
+      expect(session.bilibiliNextAllowedAt).toBe(clock + 10_000)
+      expect(session.chatHistory()).toMatchObject([{ text: '瞬态刷新保护', optimistic: true }])
+      // Send fails -> MUST still retract, alert in top-right, and restore draft!
+      resolveBiliRace({ ok: true, value: { status: 'failed', message: '瞬态期间失败', nextAllowedAt: null } })
+      await biliRacePromise
+      expect(onBiliRaceReject).toHaveBeenCalledOnce()
+      expect(session.snapshot.notices.some(n => n.kind === 'warn' && n.text === '瞬态期间失败')).toBe(true)
+      expect(session.chatHistory()).toHaveLength(0)
+      biliSpy2.mockRestore()
+    } finally {
+      featureSubSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
 })

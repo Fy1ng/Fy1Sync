@@ -45,6 +45,10 @@ export interface DanmakuMessage extends BilibiliMetadata {
   selfSent?: boolean
   /** Public numeric Douyin room message ID (from `douyin:<roomId>:<msgId>`), used for local send attribution. */
   douyinMessageId?: string
+  /** Public Douyu room message ID (from relayed `ChatMessage.id`), used for local send reconciliation. */
+  douyuMessageId?: string
+  /** Temporary local optimistic message awaiting server confirmation/echo settlement. */
+  optimistic?: boolean
   /** Temporary local optimistic Huya message awaiting exact server echo settlement. */
   optimisticHuya?: boolean
 }
@@ -247,6 +251,23 @@ export class DanmakuTimeline {
       updated = true
     }
     return updated
+  }
+
+  /** Remove and return parked messages matching `predicate` without counting them as released or expired. */
+  takePending(predicate: (message: DanmakuMessage) => boolean): DanmakuMessage[] {
+    if (this.pending.length === 0) return []
+    const taken: DanmakuMessage[] = []
+    let write = 0
+    for (let read = 0; read < this.pending.length; read++) {
+      const current = this.pending[read]!
+      if (predicate(current)) {
+        taken.push(current)
+      } else {
+        this.pending[write++] = current
+      }
+    }
+    if (taken.length > 0) this.pending.length = write
+    return taken
   }
 
   reset(): void {

@@ -169,7 +169,17 @@ export class NativeMessageSocket implements DouyuMessageSocket {
 }
 
 type RoomState = { lastSentAt: number | null; cooldownMs: number | null; nextAllowedAt: number | null }
-type Operation = { dispatched: boolean; closed: boolean; cleanup: (() => void) | null; connectionDeadline: number; deliveryId?: string }
+type Operation = {
+  dispatched: boolean
+  closed: boolean
+  cleanup: (() => void) | null
+  connectionDeadline: number
+  deliveryId?: string
+  lastUnassociatedRes?: number
+  lastCloseCode?: number
+  lastProtocolStage?: string
+  lastFrameType?: string
+}
 export interface DouyuMessageLimit {
   localMaximumUnits: number
   serverMaximumUnits: number
@@ -181,13 +191,68 @@ export type DouyuExtendedMessageOutcome = DouyuMessageOutcome & {
   deliveryId?: string
   gatewayAccepted?: boolean
 }
-type MessageStepOutcome = DouyuTaskOutcome & { deferredUntil?: number; messageLimit?: DouyuMessageLimit }
-const failed = (message: string): DouyuTaskOutcome => ({ status: 'failed', message })
-const waiting = (message: string): DouyuTaskOutcome => ({ status: 'waiting-user', message })
-const needLogin = () => waiting('斗鱼登录信息缺失，已变化或无法核对。请重新登录该账号后再发送。')
-const cooling = () => waiting('斗鱼发言仍在冷却中。请等待提示时间后再发送。')
+type DouyuSendDiagnosticReason =
+  | 'invalid-input'
+  | 'aborted-before-dispatch'
+  | 'busy'
+  | 'proxy-disabled'
+  | 'cooldown-active'
+  | 'room-state-limit'
+  | 'login-required'
+  | 'account-not-eligible'
+  | 'length-exceeded'
+  | 'color-unconfirmed'
+  | 'color-receipt-mismatch'
+  | 'gateway-error'
+  | 'chatres-rejected'
+  | 'chatres-unknown-code'
+  | 'chatres-unassociated-timeout'
+  | 'gateway-closed-after-dispatch'
+  | 'protocol-error-after-dispatch'
+  | 'dispatch-timeout'
+  | 'aborted-after-dispatch'
+  | 'prepare-timeout'
+  | 'prepare-failed'
+type DouyuSendDiagnostic = {
+  code: string
+  reason: DouyuSendDiagnosticReason
+  awaitingRoomEcho?: boolean
+  res?: number
+  gatewayCode?: number
+  closeCode?: number
+  hasCst?: boolean
+  match?: 'match' | 'unassociated'
+  protocolStage?: string
+  frameType?: string
+}
+type MessageStepOutcome = DouyuTaskOutcome & {
+  deferredUntil?: number
+  messageLimit?: DouyuMessageLimit
+  allowRoomEchoConfirmation?: boolean
+}
+const diagnostic = (
+  reason: DouyuSendDiagnosticReason,
+  extra: Partial<Omit<DouyuSendDiagnostic, 'code' | 'reason'>> = {},
+): DouyuSendDiagnostic => {
+  const result: DouyuSendDiagnostic = { code: `douyu-${reason}`, reason }
+  if (extra.awaitingRoomEcho === true) result.awaitingRoomEcho = true
+  if (typeof extra.res === 'number' && Number.isSafeInteger(extra.res)) result.res = extra.res
+  if (typeof extra.gatewayCode === 'number' && Number.isSafeInteger(extra.gatewayCode)) result.gatewayCode = extra.gatewayCode
+  if (typeof extra.closeCode === 'number' && Number.isSafeInteger(extra.closeCode)) result.closeCode = extra.closeCode
+  if (typeof extra.hasCst === 'boolean') result.hasCst = extra.hasCst
+  if (extra.match === 'match' || extra.match === 'unassociated') result.match = extra.match
+  if (extra.protocolStage && /^[A-Za-z0-9_-]{1,32}$/.test(extra.protocolStage)) result.protocolStage = extra.protocolStage
+  if (extra.frameType && /^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(extra.frameType)) result.frameType = extra.frameType
+  return result
+}
+const failed = (message: string, detail?: DouyuSendDiagnostic): MessageStepOutcome => ({ status: 'failed', message, ...(detail ? { detail } : {}) })
+const waiting = (message: string, detail?: DouyuSendDiagnostic, allowRoomEchoConfirmation = false): MessageStepOutcome => ({
+  status: 'waiting-user', message, ...(detail ? { detail } : {}), ...(allowRoomEchoConfirmation ? { allowRoomEchoConfirmation: true } : {}),
+})
+const needLogin = () => waiting('斗鱼登录信息缺失，已变化或无法核对。请重新登录该账号后再发送。', diagnostic('login-required'))
+const cooling = () => waiting('斗鱼发言仍在冷却中。请等待提示时间后再发送。', diagnostic('cooldown-active'))
 const deferred = (until: number): MessageStepOutcome => ({ ...cooling(), deferredUntil: until })
-const uncertain = () => waiting('发送结果未确认，请到斗鱼核对，本次不自动重发')
+const uncertain = (detail?: DouyuSendDiagnostic) => waiting('发送结果未确认，请到斗鱼核对，本次不自动重发', detail, true)
 
 const ERROR_MESSAGES: Record<number, string> = {
   2: '斗鱼提示该账号已被禁言',
@@ -224,6 +289,14 @@ export class DouyuMessageSender {
     for (const operation of this.active.values()) operation.abort()
   }
 
+  nextAllowedAt(accountId: string, room: string): number | null {
+    const state = this.rooms.get(JSON.stringify([accountId, room]))
+    const current = this.now()
+    return state?.nextAllowedAt !== null && state?.nextAllowedAt !== undefined && state.nextAllowedAt > current
+      ? state.nextAllowedAt
+      : null
+  }
+
   /** Read-only authenticated gateway inspection; its exchange can never dispatch chatmessage. */
   async inspect(accountId: string, room: string, signal: AbortSignal, want: 'balance' | 'fan'): Promise<DouyuAccountRoomState> {
     if (this.disposed || signal.aborted || !validDouyuRoom(room) || typeof accountId !== 'string'
@@ -257,19 +330,19 @@ export class DouyuMessageSender {
     const room = input?.room
     const color = input?.color
     if (!text || typeof accountId !== 'string' || !accountId || accountId.length > 128 || /[\s\x00-\x1f\x7f]/.test(accountId) || typeof room !== 'string' || !validDouyuRoom(room) || !Number.isInteger(color) || color < 0 || color > 6) {
-      return { ...failed('弹幕内容，账号，房间或颜色无效。未发送弹幕。'), nextAllowedAt: null }
+      return { ...failed('弹幕内容，账号，房间或颜色无效。未发送弹幕。', diagnostic('invalid-input')), nextAllowedAt: null }
     }
     const target: DouyuMessageInput = { accountId, room, text, color }
     const stateKey = JSON.stringify([accountId, room])
     let state = this.rooms.get(stateKey)
     const current = this.clock()
-    if (this.disposed || signal.aborted) return { ...failed('发送已取消。未发送弹幕。'), nextAllowedAt: state?.nextAllowedAt ?? null }
-    if (this.active.has(accountId)) return { ...waiting('该账号已有一条发送正在等待结果'), nextAllowedAt: state?.nextAllowedAt ?? null }
-    if (!this.deps.proxy.enabled || ![SITE_HOST, SOCKET_HOST].every(host => hostAllowed(host, this.deps.proxy.hosts))) return { ...failed('当前无法连接斗鱼，未发送弹幕'), nextAllowedAt: state?.nextAllowedAt ?? null }
+    if (this.disposed || signal.aborted) return { ...failed('发送已取消。未发送弹幕。', diagnostic('aborted-before-dispatch')), nextAllowedAt: state?.nextAllowedAt ?? null }
+    if (this.active.has(accountId)) return { ...waiting('该账号已有一条发送正在等待结果', diagnostic('busy')), nextAllowedAt: state?.nextAllowedAt ?? null }
+    if (!this.deps.proxy.enabled || ![SITE_HOST, SOCKET_HOST].every(host => hostAllowed(host, this.deps.proxy.hosts))) return { ...failed('当前无法连接斗鱼，未发送弹幕', diagnostic('proxy-disabled')), nextAllowedAt: state?.nextAllowedAt ?? null }
     if (state?.nextAllowedAt !== null && state?.nextAllowedAt !== undefined && state.nextAllowedAt > current) return { ...deferred(state.nextAllowedAt), nextAllowedAt: state.nextAllowedAt }
     if (!state) {
       for (const [key, old] of this.rooms) if ((old.nextAllowedAt ?? 0) <= current && (old.lastSentAt === null || old.lastSentAt < current - MAX_COOLDOWN_MS)) this.rooms.delete(key)
-      if (this.rooms.size >= MAX_ROOM_STATES) return { ...failed('暂时无法保存更多房间的发言冷却状态。未发送弹幕。'), nextAllowedAt: null }
+      if (this.rooms.size >= MAX_ROOM_STATES) return { ...failed('暂时无法保存更多房间的发言冷却状态。未发送弹幕。', diagnostic('room-state-limit')), nextAllowedAt: null }
       state = { lastSentAt: null, cooldownMs: null, nextAllowedAt: null }
       this.rooms.set(stateKey, state)
     }
@@ -285,24 +358,54 @@ export class DouyuMessageSender {
     let outcome: MessageStepOutcome
     try {
       outcome = await this.perform(target, state, context, combined, deadline)
-    } catch {
-      outcome = context.dispatched ? uncertain() : failed(combined.aborted
-        ? timeout.signal.aborted ? '斗鱼发送准备超时。未发送弹幕。' : '发送已取消。未发送弹幕。'
-        : '无法安全完成斗鱼登录或发送准备。未发送弹幕。')
+    } catch (caught) {
+      if (context.dispatched) {
+        const protocol = caught instanceof MessageProtocolError ? caught : null
+        const reason: DouyuSendDiagnosticReason = timeout.signal.aborted
+          ? (context.lastUnassociatedRes !== undefined ? 'chatres-unassociated-timeout' : 'dispatch-timeout')
+          : combined.aborted
+            ? 'aborted-after-dispatch'
+            : context.lastCloseCode !== undefined
+              ? 'gateway-closed-after-dispatch'
+              : 'protocol-error-after-dispatch'
+        outcome = uncertain(diagnostic(reason, {
+          ...(context.lastUnassociatedRes !== undefined ? { res: context.lastUnassociatedRes, hasCst: false, match: 'unassociated' } : {}),
+          ...(context.lastCloseCode !== undefined ? { closeCode: context.lastCloseCode } : {}),
+          ...(protocol?.stage ? { protocolStage: protocol.stage } : context.lastProtocolStage ? { protocolStage: context.lastProtocolStage } : {}),
+          ...(protocol?.frameType ? { frameType: protocol.frameType } : context.lastFrameType ? { frameType: context.lastFrameType } : {}),
+        }))
+      } else {
+        outcome = failed(
+          combined.aborted
+            ? timeout.signal.aborted ? '斗鱼发送准备超时。未发送弹幕。' : '发送已取消。未发送弹幕。'
+            : '无法安全完成斗鱼登录或发送准备。未发送弹幕。',
+          diagnostic(
+            combined.aborted
+              ? (timeout.signal.aborted ? 'prepare-timeout' : 'aborted-before-dispatch')
+              : 'prepare-failed',
+            caught instanceof MessageProtocolError
+              ? { ...(caught.stage ? { protocolStage: caught.stage } : {}), ...(caught.frameType ? { frameType: caught.frameType } : {}) }
+              : {},
+          ),
+        )
+      }
     } finally {
       clearTimeout(timer)
       if (this.active.get(accountId) === owner) this.active.delete(accountId)
     }
-    const { deferredUntil, ...result } = outcome
+    const { deferredUntil, allowRoomEchoConfirmation, ...result } = outcome
     if (context.deliveryId && this.deps.deliveryTracker) {
       if (result.status === 'succeeded') this.deps.deliveryTracker.accept(context.deliveryId)
       else if (result.status === 'failed') this.deps.deliveryTracker.reject(context.deliveryId)
       else this.deps.deliveryTracker.uncertain(context.deliveryId)
     }
-    const observed = context.deliveryId && this.deps.deliveryTracker
+    const observed = allowRoomEchoConfirmation === true && context.deliveryId && this.deps.deliveryTracker
       ? roomEchoConfirmsSend(this.deps.deliveryTracker.get(context.deliveryId)) : false
     const delivered = observed && result.status === 'waiting-user'
-      ? { ...result, status: 'succeeded' as const, message: ROOM_OBSERVED_SEND_MESSAGE } : result
+      ? { status: 'succeeded' as const, message: ROOM_OBSERVED_SEND_MESSAGE }
+      : result.status === 'waiting-user' && allowRoomEchoConfirmation === true && context.deliveryId
+        ? { ...result, detail: { ...(result.detail ?? {}), awaitingRoomEcho: true } }
+        : result
     // Never let a submitted, cancelled or stale result become an automatic retry.
     const canDefer = !context.dispatched && !combined.aborted && result.status === 'waiting-user' && deferredUntil !== undefined && Number.isSafeInteger(deferredUntil) && deferredUntil > this.clock()
     return { ...delivered, nextAllowedAt: state.nextAllowedAt, ...(canDefer ? { deferredUntil } : {}),
@@ -389,7 +492,7 @@ export class DouyuMessageSender {
 
   private exchange(target: DouyuMessageInput, credentials: MessageCredentials, keys: MessageSigningKeys, state: RoomState, context: Operation, socket: DouyuMessageSocket, signal: AbortSignal, deadline: number, inspection?: AccountInspection): Promise<MessageStepOutcome> {
     return new Promise((resolve, reject) => {
-      const decoder = new MessageFrameDecoder()
+      const decoder = new MessageFrameDecoder({ tolerateNonCritical: !inspection })
       let done = false
       let loginSent = false
       let authenticated = false
@@ -416,7 +519,18 @@ export class DouyuMessageSender {
         resolve(outcome)
       }
       const stop = () => { if (!done) { done = true; reject(cancelled()) } }
-      const fail = () => { if (!done) { done = true; reject(new MessageProtocolError()) } }
+      const fail = (caught?: unknown) => {
+        if (!done) {
+          done = true
+          if (caught instanceof MessageProtocolError) {
+            if (caught.stage) context.lastProtocolStage = caught.stage
+            if (caught.frameType) context.lastFrameType = caught.frameType
+            reject(caught)
+          } else {
+            reject(new MessageProtocolError(context.lastProtocolStage, context.lastFrameType))
+          }
+        }
+      }
       const check = () => { this.assertActive(signal, context); if (done) throw cancelled() }
       const write = (fields: Record<string, string | number>) => {
         check()
@@ -433,7 +547,7 @@ export class DouyuMessageSender {
         return current !== null && Object.keys(credentials).every(name => current[name as keyof MessageCredentials] === credentials[name as keyof MessageCredentials])
       }
       const tooLong = (maximum: number): MessageStepOutcome => ({
-        ...failed('弹幕超过斗鱼当前允许的长度。未发送弹幕。'),
+        ...failed('弹幕超过斗鱼当前允许的长度。未发送弹幕。', diagnostic('length-exceeded')),
         messageLimit: { localMaximumUnits: 500, serverMaximumUnits: maximum,
           effectiveMaximumUnits: Math.min(500, maximum), receivedUnits: target.text.length },
       })
@@ -455,7 +569,7 @@ export class DouyuMessageSender {
         if (target.text.length > rules.maximum) { finish(tooLong(rules.maximum)); return }
         if (target.color !== 0) {
           if (!colorPalette) return
-          if (!colorPalette.has(target.color)) { finish(waiting('尚未取得斗鱼对该账号在当前房间使用所选颜色的确认。未发送弹幕。')); return }
+          if (!colorPalette.has(target.color)) { finish(waiting('尚未取得斗鱼对该账号在当前房间使用所选颜色的确认。未发送弹幕。', diagnostic('color-unconfirmed'))); return }
         }
         const now = this.clock()
         const due = state.nextAllowedAt ?? now
@@ -499,13 +613,13 @@ export class DouyuMessageSender {
         if (message.type === 'error') {
           const code = unsigned(message.code, 1_000_000)
           const detail = code === 59 ? '斗鱼提示该账号在其它位置登录，连接已结束' : code === 267 ? '斗鱼要求停止当前连接' : '斗鱼拒绝或结束了当前登录连接'
-          finish(waiting(`${detail}。${context.dispatched ? '本次发送结果尚无法确认，请在官方房间核对。' : '未发送弹幕，请在官方房间核对该账号。'}`))
+          finish(waiting(`${detail}。${context.dispatched ? '本次发送结果尚无法确认，请在官方房间核对。' : '未发送弹幕，请在官方房间核对该账号。'}`, diagnostic('gateway-error', { ...(code !== null ? { gatewayCode: code } : {}) })))
           return
         }
         if (message.type === 'loginres') {
-          if (!loginSent || authenticated) throw new MessageProtocolError()
+          if (!loginSent || authenticated) throw new MessageProtocolError('loginres-order', 'loginres')
           if (message.userid !== credentials.uid || message.username !== credentials.username) { finish(needLogin()); return }
-          if ((message.npv !== undefined && message.npv !== '0') || message.is_illegal === '1') { finish(waiting('该账号尚未满足斗鱼官方发言条件。未发送弹幕，请在官方房间核对。')); return }
+          if ((message.npv !== undefined && message.npv !== '0') || message.is_illegal === '1') { finish(waiting('该账号尚未满足斗鱼官方发言条件。未发送弹幕，请在官方房间核对。', diagnostic('account-not-eligible'))); return }
           authenticated = true
           write({ type: 'livreq', alg_ver: '1.0', key_ver: keys.login.version })
           const tick = Math.floor(this.clock() / 1_000)
@@ -513,14 +627,14 @@ export class DouyuMessageSender {
           // The entire operation is capped below the official 45s heartbeat interval.
           write({ type: 'keeplive', vbw: 0, cdn: '', tick, kd: '', ...signMessageGateway('heartbeat', keys, target.room, credentials.did, tick) })
         } else if (message.type === 'livres') {
-          if (!authenticated || challengeSigned) throw new MessageProtocolError()
+          if (!authenticated || challengeSigned) throw new MessageProtocolError('livres-order', 'livres')
           const ts = Math.floor(this.clock() / 1_000)
           const signature = signMessageGateway('login', keys, target.room, credentials.did, ts, messageChallenge(message))
           write({ type: 'lsigreq', sig: signature.sig, ts })
           challengeSigned = true
         } else if (message.type === 'keeplive') {
           if (!authenticated || message.tick !== heartbeatTick) return
-          if (message.kd) throw new MessageProtocolError()
+          if (message.kd) throw new MessageProtocolError('keeplive-kd', 'keeplive')
           if (message.nonce !== undefined) messageChallenge(message)
           heartbeatReady = true
         } else if (message.type === 'initcl') {
@@ -528,7 +642,7 @@ export class DouyuMessageSender {
           const maximum = unsigned(message.maxl, 10_000)
           const cooldown = unsigned(message.cd, MAX_COOLDOWN_MS)
           const firstDelay = message.fcd === undefined ? 0 : unsigned(message.fcd, MAX_COOLDOWN_MS)
-          if (maximum === null || maximum < 1 || cooldown === null || firstDelay === null) throw new MessageProtocolError()
+          if (maximum === null || maximum < 1 || cooldown === null || firstDelay === null) throw new MessageProtocolError('initcl-fields', 'initcl')
           rules = { maximum, cooldown }
           state.cooldownMs = cooldown
           if (state.lastSentAt !== null) state.nextAllowedAt = Math.max(state.nextAllowedAt ?? 0, state.lastSentAt + cooldown)
@@ -540,24 +654,29 @@ export class DouyuMessageSender {
           const match = receiptMatch(message, { uid: credentials.uid, room: target.room, text: target.text, cst })
           if (match === 'mismatch') return
           const code = unsigned(message.res, 1_000_000)
-          if (code === null) throw new MessageProtocolError()
-          if ((code === 288 || code === 356) && match !== 'match') return
+          if (code === null) throw new MessageProtocolError('chatres-res', 'chatres')
+          if ((code === 288 || code === 356) && match !== 'match') {
+            context.lastUnassociatedRes = code
+            return
+          }
           if (message.cd !== undefined) {
             const cooldown = unsigned(message.cd, MAX_COOLDOWN_MS / 1_000)
-            if (cooldown === null) throw new MessageProtocolError()
+            if (cooldown === null) throw new MessageProtocolError('chatres-cd', 'chatres')
             state.cooldownMs = cooldown * 1_000
             state.nextAllowedAt = Math.max(state.nextAllowedAt ?? 0, this.clock() + state.cooldownMs)
           }
-          if (message.len !== undefined && (unsigned(message.len, 10_000) ?? 0) < 1) throw new MessageProtocolError()
+          if (message.len !== undefined && (unsigned(message.len, 10_000) ?? 0) < 1) throw new MessageProtocolError('chatres-len', 'chatres')
+          const hasCst = Object.hasOwn(message, 'cst')
           if ((code === 288 || code === 356) && ((target.color !== 0 && message.col === undefined) || (message.col !== undefined && unsigned(message.col, 6) !== target.color))) {
-            finish(waiting('斗鱼回执未确认所选弹幕颜色。弹幕可能已发送，请在官方房间核对，本次不会自动重发。'))
+            finish(waiting('斗鱼回执未确认所选弹幕颜色。弹幕可能已发送，请在官方房间核对，本次不会自动重发。', diagnostic('color-receipt-mismatch', { res: code, match, hasCst })))
           } else if (code === 288 || code === 356) finish({ status: 'succeeded', message: '已收到斗鱼发送回执' })
           else if (Object.hasOwn(ERROR_MESSAGES, code)) {
             const detail = ERROR_MESSAGES[code]!
+            const info = diagnostic('chatres-rejected', { res: code, match, hasCst })
             finish(match === 'unassociated'
-              ? waiting(`${detail.replace(/。$/, '')}。本次发送结果尚无法确认，请在官方房间核对。`)
-              : code === 391 || code === 6 ? waiting(detail) : failed(detail))
-          } else finish(uncertain())
+              ? waiting(`${detail.replace(/。$/, '')}。本次发送结果尚无法确认，请在官方房间核对。`, info)
+              : code === 391 || code === 6 ? waiting(detail, info) : failed(detail, info))
+          } else finish(uncertain(diagnostic('chatres-unknown-code', { res: code, match, hasCst })))
           return
         }
       }
@@ -576,18 +695,26 @@ export class DouyuMessageSender {
           const messages = decoder.feed(event.data)
           if (messages.length) messageVersion++
           processing = processing.then(async () => { for (const message of messages) await handle(message); await dispatch() }).catch(fail)
-        } catch { fail() }
+        } catch (caught) { fail(caught) }
       }
-      const onClose = () => { if (!done) fail() }
+      const onClose: MessageSocketListener = event => {
+        if (typeof event?.code === 'number' && Number.isSafeInteger(event.code)) context.lastCloseCode = event.code
+        else context.lastCloseCode ??= 1006
+        if (!done) fail()
+      }
+      const onError: MessageSocketListener = () => {
+        context.lastProtocolStage ??= 'socket-error'
+        if (!done) fail()
+      }
       socket.addEventListener('message', onMessage)
-      socket.addEventListener('error', onClose)
+      socket.addEventListener('error', onError)
       socket.addEventListener('close', onClose)
       signal.addEventListener('abort', stop, { once: true })
       context.cleanup = () => {
         done = true
         if (wakeup) clearTimeout(wakeup)
         socket.removeEventListener('message', onMessage)
-        socket.removeEventListener('error', onClose)
+        socket.removeEventListener('error', onError)
         socket.removeEventListener('close', onClose)
         signal.removeEventListener('abort', stop)
         decoder.clear()

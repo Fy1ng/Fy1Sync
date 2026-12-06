@@ -12,9 +12,34 @@ export const MAX_COOLDOWN_MS = 86_400_000
 export type GatewayMessage = Record<string, string>
 
 export class MessageProtocolError extends Error {
-  constructor() { super('Unsupported Douyu message protocol.'); this.name = 'MessageProtocolError' }
+  readonly stage?: string
+  readonly frameType?: string
+  constructor(stage?: string, frameType?: string) {
+    super('Unsupported Douyu message protocol.')
+    this.name = 'MessageProtocolError'
+    if (stage) this.stage = stage
+    if (frameType && /^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(frameType)) this.frameType = frameType
+  }
 }
-const invalid = (): never => { throw new MessageProtocolError() }
+const invalid = (stage?: string, frameType?: string): never => { throw new MessageProtocolError(stage, frameType) }
+const CRITICAL_GATEWAY_TYPES = new Set([
+  'loginres', 'livres', 'keeplive', 'initcl', 'fdm', 'chatres', 'error', 'blst', 'gbi', 'bgbi', 'memberinfores',
+])
+function extractUnambiguousNonCriticalType(payload: string): string | null {
+  if (!payload.endsWith('/') || payload.includes('\0')) return null
+  const segments = payload.slice(0, -1).split('/')
+  if (segments.length > 1_024) return null
+  let found: string | null = null
+  for (const segment of segments) {
+    if (!segment.startsWith('type@=')) continue
+    if (found !== null) return null
+    const rawType = segment.slice(6)
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(rawType)) return null
+    found = rawType
+  }
+  if (!found || CRITICAL_GATEWAY_TYPES.has(found)) return null
+  return found
+}
 const object = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
 
 export function unsigned(value: unknown, maximum: number): number | null {
@@ -232,23 +257,38 @@ export class MessageFrameDecoder {
   private totalBytes = 0
   private frames = 0
   private readonly decoder = new TextDecoder('utf-8', { fatal: true })
+  private readonly tolerateNonCritical: boolean
+
+  constructor(options: { tolerateNonCritical?: boolean } = {}) {
+    this.tolerateNonCritical = options.tolerateNonCritical === true
+  }
 
   feed(value: unknown): GatewayMessage[] {
     const data = value instanceof ArrayBuffer ? new Uint8Array(value) : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null
-    if (!data || data.byteLength > MAX_BUFFER_BYTES) return invalid()
+    if (!data || data.byteLength > MAX_BUFFER_BYTES) return invalid('frame-input')
     this.totalBytes += data.byteLength
-    if (this.totalBytes > MAX_TOTAL_BYTES || this.buffer.byteLength + data.byteLength > MAX_BUFFER_BYTES) return invalid()
+    if (this.totalBytes > MAX_TOTAL_BYTES || this.buffer.byteLength + data.byteLength > MAX_BUFFER_BYTES) return invalid('frame-bounds')
     this.buffer = Buffer.concat([this.buffer, data])
     const messages: GatewayMessage[] = []
     let offset = 0
     while (offset + 4 <= this.buffer.byteLength) {
       const length = this.buffer.readUInt32LE(offset)
-      if (length < 9 || length + 4 > MAX_FRAME_BYTES) return invalid()
+      if (length < 9 || length + 4 > MAX_FRAME_BYTES) return invalid('frame-length')
       const end = offset + 4 + length
       if (end > this.buffer.byteLength) break
-      if (this.buffer.readUInt32LE(offset + 4) !== length || this.buffer.readUInt16LE(offset + 8) !== 690 || this.buffer[offset + 10] !== 0 || this.buffer[offset + 11] !== 0 || this.buffer[end - 1] !== 0) return invalid()
-      if (++this.frames > 1_024) return invalid()
-      try { messages.push(parseMessagePayload(this.decoder.decode(this.buffer.subarray(offset + 12, end - 1)))) } catch { return invalid() }
+      if (this.buffer.readUInt32LE(offset + 4) !== length || this.buffer.readUInt16LE(offset + 8) !== 690 || this.buffer[offset + 10] !== 0 || this.buffer[offset + 11] !== 0 || this.buffer[end - 1] !== 0) return invalid('frame-header')
+      if (++this.frames > 1_024) return invalid('frame-count')
+      let text: string
+      try { text = this.decoder.decode(this.buffer.subarray(offset + 12, end - 1)) } catch { return invalid('frame-utf8') }
+      try {
+        messages.push(parseMessagePayload(text))
+      } catch {
+        const skippable = this.tolerateNonCritical ? extractUnambiguousNonCriticalType(text) : null
+        if (!skippable) {
+          const match = /^type@=([A-Za-z_][A-Za-z0-9_]{0,31})\//.exec(text)
+          return invalid('stt-parse', match?.[1])
+        }
+      }
       offset = end
     }
     this.buffer = Buffer.from(this.buffer.subarray(offset))

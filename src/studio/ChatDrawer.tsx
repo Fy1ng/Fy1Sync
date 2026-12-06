@@ -9,7 +9,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ErrorDetailsButton, ErrorText } from '../ui/ErrorDetails'
+import { ErrorText } from '../ui/ErrorDetails'
 import type { DisplayError } from '../core/errorDetails'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { apiClient } from '../app/apiClient'
@@ -26,7 +26,6 @@ import type { SettingsSection, SettingsTarget } from './SettingsSheet'
 import { Icon, Popover, Segmented, usePopover } from './kit'
 import { supportsMotion } from './motion'
 import { PLATFORM_LABEL, ROLE_LABEL, parseDanmakuRoomInput, parseRoomInput, useSourceLoader, type RoomPlatform } from './sources'
-import { deliveryText } from './useStudioComposer'
 import { remember } from '../app/remembered'
 import { useChatFollow } from './useChatFollow'
 import { DouyinComposer } from './DouyinComposer'
@@ -64,7 +63,6 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
   const writes = useDouyuWrites()
   const composer = useComposer()
   const platformComposer = usePlatformComposer()
-  const delivery = deliveryText(composer.delivery)
   const { roomName } = useSourceLoader()
   const rate = useDanmakuRate(readOnly ? null : danmaku.room)
   // One menu for the whole list, anchored to the button it was opened from; each open gets a unique cycle seq.
@@ -275,7 +273,7 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
                     </DouyuLotteryCommandGroup>
                   </div>
                   : <div key={row.key} data-index={row.index} ref={virtualizer.measureElement}
-                    data-optimistic={message.optimisticHuya ? 'true' : undefined}
+                    data-optimistic={message.optimistic || message.optimisticHuya ? 'true' : undefined}
                     className={`msg ${message.gift || message.huyaGift ? 'is-gift' : ''}`.trim()} style={position}>{rowContents(message)}</div>
               })}
             </div>
@@ -329,7 +327,13 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
       {danmaku.room?.startsWith('huya:') && <HuyaComposer key={danmaku.room} room={danmaku.room} connected={danmaku.connected}
         onLogin={() => onOpenSettings('accounts', 'huya')} />}
       {isBilibiliSendRoom(danmaku.room) && <PlatformComposer onLogin={() => onOpenSettings('accounts', 'bilibili')} />}
-      {writes && !readOnly && <form className="say" onSubmit={(event) => { event.preventDefault(); if (!composing.current) void composer.sendDraft() }}>
+      {writes && !readOnly && <form className="say"
+        onKeyDown={(event) => {
+          if (event.repeat && (event.key === 'Enter' || (event.key === ' ' && (event.target as HTMLElement | null)?.tagName === 'BUTTON'))) {
+            event.preventDefault()
+          }
+        }}
+        onSubmit={(event) => { event.preventDefault(); if (!composing.current) void composer.sendDraft() }}>
         <textarea ref={box} rows={1} value={composer.draft} disabled={!composer.canEdit} aria-label="弹幕内容"
           placeholder={composer.canEdit ? '发送弹幕' : '弹幕内容'}
           spellCheck={false}
@@ -338,7 +342,9 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
           onCompositionStart={() => { composing.current = true }}
           onCompositionEnd={() => { composing.current = false }}
           onKeyDown={(event) => {
-            if (event.key !== 'Enter' || event.shiftKey || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return
+            if (event.key !== 'Enter') return
+            if (event.repeat) { event.preventDefault(); return }
+            if (event.shiftKey || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return
             event.preventDefault()
             void composer.sendDraft()
           }} />
@@ -362,13 +368,10 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
         {composer.draft.length > 0 && composer.draftProblem && <p className="say-note is-warn"><ErrorText error={composer.draftErrorDetail ?? composer.draftProblem} message={composer.draftProblem} /></p>}
         {composer.needsRelogin && composer.blockedReason && <p className="say-note is-warn" role="status"><ErrorText error={composer.blockedDetail ?? composer.blockedReason} message={composer.blockedReason} /></p>}
         {/* A send that cannot go out says why, instead of Enter silently doing nothing. */}
-        {composer.draft.length > 0 && !composer.needsRelogin && !composer.draftProblem && !composer.notice && composer.blockedReason && composer.remaining === 0 && (
+        {composer.draft.length > 0 && !composer.needsRelogin && !composer.draftProblem && composer.blockedReason && composer.remaining === 0 && (
           <p className="say-note is-warn" role="status">{composer.blockedDetail ? <ErrorText error={composer.blockedDetail} message={composer.blockedReason} /> : composer.blockedReason}</p>
         )}
-        {composer.notice && <p className="say-note" data-state={composer.notice.status} role="status">{composer.notice.status === 'succeeded' ? composer.notice.message : <ErrorText error={composer.notice.detail ?? composer.notice.message} message={composer.notice.message} />}</p>}
         {composer.configurationError && <p className="say-note is-warn" role="alert"><ErrorText error={composer.configurationDetail ?? composer.configurationError} message={composer.configurationError} /></p>}
-        {composer.deliveryError && <p className="say-note is-warn" role="alert"><ErrorText error={composer.deliveryErrorDetail ?? composer.deliveryError} message={composer.deliveryError} /></p>}
-        {delivery && !(composer.notice?.status === 'succeeded' && delivery === composer.notice.message) && <p className="say-note">{delivery}{composer.delivery && (composer.delivery.gateway === 'rejected' || composer.delivery.gateway === 'unknown' || composer.delivery.roomEcho === 'not-observed') && <ErrorDetailsButton error={composer.delivery} />}</p>}
       </form>}
       {!writes && !readOnly && Boolean(danmaku.room) && (
         <div className="say-hint" role="note" aria-label="斗鱼发弹幕提示">

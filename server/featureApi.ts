@@ -151,6 +151,8 @@ export interface DanmakuHandlerDependencies {
   tasks?: Pick<DouyuTaskManager, 'snapshot' | 'sendMessage'>
   withAccount: WithFeatureAccount
   openExternal: (url: string) => void | Promise<void>
+  deliveryScope?: (context?: FeatureCallContext) => { accountId: string | null; room: string | null } | null
+  onDouyuSendOutcome?: (info: { accountId: string; room: string; nextAllowedAt: number | null }) => void
 }
 export function createDanmakuHandlers(deps: DanmakuHandlerDependencies): FeatureHandlers {
   const features = () => requiredService(deps.features)
@@ -188,12 +190,22 @@ export function createDanmakuHandlers(deps: DanmakuHandlerDependencies): Feature
       await deps.openExternal(features().externalHistoryUrl(uid(value.uid)))
       return { opened: true }
     },
-    getDouyuDelivery: args => {
+    getDouyuDelivery: (args, context) => {
       const value = fields(args, ['accountId', 'id'])
       const id = boundedText(value.id, 160), accountId = account(value.accountId)
+      const scope = deps.deliveryScope?.(context) ?? null
+      if (scope && (!scope.accountId || !scope.room || scope.accountId !== accountId)) {
+        throw new FeatureApiError('forbidden')
+      }
       return deps.withAccount(accountId, () => {
+        const currentScope = deps.deliveryScope?.(context) ?? null
+        if (currentScope && (!currentScope.accountId || !currentScope.room || currentScope.accountId !== accountId)) {
+          throw new FeatureApiError('forbidden')
+        }
         const result = features().deliveries.get(id)
-        return result?.accountId === accountId ? result : null
+        if (!result || result.accountId !== accountId) return null
+        if (currentScope && result.room !== currentScope.room) return null
+        return result
       })
     },
     sendComposedDouyuMessage: args => {
@@ -203,9 +215,13 @@ export function createDanmakuHandlers(deps: DanmakuHandlerDependencies): Feature
       if (typeof value.color !== 'number' || !Number.isInteger(value.color) || value.color < 0 || value.color > 6) return invalid()
       const text = composeMessage(boundedText(value.text, 500), { affixes: features().snapshot().affixes, mode })
       const color = value.color
-      return deps.withAccount(accountId, () => {
+      return deps.withAccount(accountId, async () => {
         requireRoom(target)
-        return requiredService(deps.tasks).sendMessage({ accountId, room: target, text, color })
+        const outcome = await requiredService(deps.tasks).sendMessage({ accountId, room: target, text, color })
+        if (outcome.nextAllowedAt !== null) {
+          deps.onDouyuSendOutcome?.({ accountId, room: target, nextAllowedAt: outcome.nextAllowedAt })
+        }
+        return outcome
       })
     },
     previewDouyuMute: args => {

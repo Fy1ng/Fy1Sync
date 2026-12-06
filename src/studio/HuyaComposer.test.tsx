@@ -214,92 +214,143 @@ describe('explicit Huya message composer', () => {
     expect(send).toBeDisabled()
   })
 
-  it('ignores repeated Enter keypresses after waiting-user and preserves notice and cooldown across same-room reconnects', async () => {
-    vi.mocked(apiClient.sendHuyaMessage).mockResolvedValueOnce({
-      ok: true,
-      value: { status: 'waiting-user', message: '未能确认发送结果。请先到官方直播间核对，不要重复发送。', nextAllowedAt: null, accountEpoch: 1 },
+  it('ignores repeated Enter keypresses after waiting-user, routes warning to top-right notice, and preserves restored draft across same-room reconnects', async () => {
+    const session = new Session({
+      createSampler: () => null,
+      storage: { getItem: () => null, setItem() {} },
     })
-    const { rerender, input, send, onLogin } = await mount()
-    fireEvent.change(input, { target: { value: '保留草稿' } })
-    fireEvent.click(send)
-    await screen.findByText('未能确认发送结果。请先到官方直播间核对，不要重复发送。')
-    expect(apiClient.sendHuyaMessage).toHaveBeenCalledOnce()
+    session.connectDanmaku('huya:660000')
+    try {
+      vi.mocked(apiClient.sendHuyaMessage).mockResolvedValueOnce({
+        ok: true,
+        value: { status: 'waiting-user', message: '未能确认发送结果。请先到官方直播间核对，不要重复发送。', nextAllowedAt: null, accountEpoch: 1 },
+      })
+      const onLogin = vi.fn()
+      const { rerender } = render(
+        <SessionProvider session={session}>
+          <HuyaComposer room="huya:660000" connected onLogin={onLogin} />
+        </SessionProvider>,
+      )
+      const input = screen.getByRole('textbox', { name: '虎牙弹幕内容' })
+      const send = screen.getByRole('button', { name: '发送' })
+      await waitFor(() => expect(input).toBeEnabled())
+      fireEvent.change(input, { target: { value: '保留草稿' } })
+      fireEvent.click(send)
+      await waitFor(() => expect(session.snapshot.notices.some(n => n.kind === 'warn' && n.text.includes('不要重复发送'))).toBe(true))
+      expect(screen.queryByRole('status')).toBeNull()
+      expect(input).toHaveValue('保留草稿')
+      expect(apiClient.sendHuyaMessage).toHaveBeenCalledOnce()
 
-    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', repeat: true })
-    const buttonEnter = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', repeat: true, bubbles: true, cancelable: true })
-    send.dispatchEvent(buttonEnter)
-    expect(buttonEnter.defaultPrevented).toBe(true)
-    expect(apiClient.sendHuyaMessage).toHaveBeenCalledOnce()
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', repeat: true })
+      const buttonEnter = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', repeat: true, bubbles: true, cancelable: true })
+      send.dispatchEvent(buttonEnter)
+      expect(buttonEnter.defaultPrevented).toBe(true)
+      expect(apiClient.sendHuyaMessage).toHaveBeenCalledOnce()
 
-    rerender(<HuyaComposer room="huya:660000" connected={false} onLogin={onLogin} />)
-    rerender(<HuyaComposer room="huya:660000" connected={true} onLogin={onLogin} />)
-    act(() => { notifyLoginStateChanged(['huya'], 'login') })
-    await waitFor(() => expect(apiClient.getHuyaSendState).toHaveBeenCalledTimes(3))
-    expect(screen.getByText('未能确认发送结果。请先到官方直播间核对，不要重复发送。')).toBeInTheDocument()
-    expect(input).toHaveValue('保留草稿')
+      rerender(<SessionProvider session={session}><HuyaComposer room="huya:660000" connected={false} onLogin={onLogin} /></SessionProvider>)
+      rerender(<SessionProvider session={session}><HuyaComposer room="huya:660000" connected={true} onLogin={onLogin} /></SessionProvider>)
+      act(() => { notifyLoginStateChanged(['huya'], 'login') })
+      await waitFor(() => expect(apiClient.getHuyaSendState).toHaveBeenCalledTimes(3))
+      expect(input).toHaveValue('保留草稿')
 
-    vi.mocked(apiClient.getHuyaSendState).mockResolvedValueOnce({
-      ok: true,
-      value: { loggedIn: false, canSend: false, loginState: 'signed-out', accountEpoch: 1, nextAllowedAt: null, message: '登录虎牙后可发送弹幕' },
-    })
-    fireEvent.click(screen.getByRole('button', { name: '刷新账号' }))
-    await screen.findByText('登录虎牙后可发送弹幕')
-    expect(screen.getByText('未能确认发送结果。请先到官方直播间核对，不要重复发送。')).toBeInTheDocument()
-    expect(input).toHaveValue('保留草稿')
+      vi.mocked(apiClient.getHuyaSendState).mockResolvedValueOnce({
+        ok: true,
+        value: { loggedIn: false, canSend: false, loginState: 'signed-out', accountEpoch: 1, nextAllowedAt: null, message: '登录虎牙后可发送弹幕' },
+      })
+      fireEvent.click(screen.getByRole('button', { name: '刷新账号' }))
+      await screen.findByText('登录虎牙后可发送弹幕')
+      expect(input).toHaveValue('保留草稿')
 
-    vi.mocked(apiClient.getHuyaSendState).mockResolvedValueOnce({
-      ok: true,
-      value: { loggedIn: false, canSend: false, loginState: 'signed-out', accountEpoch: 2, nextAllowedAt: null, message: '登录虎牙后可发送弹幕' },
-    })
-    act(() => { notifyLoginStateChanged(['huya'], 'logout') })
-    await waitFor(() => expect(input).toHaveValue(''))
-    expect(screen.queryByText('未能确认发送结果。请先到官方直播间核对，不要重复发送。')).toBeNull()
+      vi.mocked(apiClient.getHuyaSendState).mockResolvedValueOnce({
+        ok: true,
+        value: { loggedIn: false, canSend: false, loginState: 'signed-out', accountEpoch: 2, nextAllowedAt: null, message: '登录虎牙后可发送弹幕' },
+      })
+      act(() => { notifyLoginStateChanged(['huya'], 'logout') })
+      await waitFor(() => expect(input).toHaveValue(''))
+    } finally {
+      session.dispose()
+    }
   })
 
   it('prevents concurrent sends, preserves newer drafts and never auto-retries waiting-user outcomes', async () => {
-    let resolve!: (result: ApiResult<HuyaMessageOutcome>) => void
-    vi.mocked(apiClient.sendHuyaMessage).mockReturnValue(new Promise(done => { resolve = done }))
-    const { input, send } = await mount()
-    fireEvent.change(input, { target: { value: '第一条' } })
-    fireEvent.click(send)
-    fireEvent.keyDown(input, { key: 'Enter' })
-    expect(apiClient.sendHuyaMessage).toHaveBeenCalledOnce()
-
-    fireEvent.change(input, { target: { value: '新草稿' } })
-    await act(async () => resolve({ ok: true, value: { status: 'accepted', message: '', nextAllowedAt: null, accountEpoch: 1 } }))
-    expect(input).toHaveValue('新草稿')
-
-    vi.mocked(apiClient.sendHuyaMessage).mockResolvedValueOnce({
-      ok: true,
-      value: { status: 'waiting-user', message: '未能确认发送结果。请先到官方直播间核对，不要重复发送。', nextAllowedAt: Date.now() + 5000, accountEpoch: 1 },
+    const session = new Session({
+      createSampler: () => null,
+      storage: { getItem: () => null, setItem() {} },
     })
-    fireEvent.click(send)
-    await screen.findByText('未能确认发送结果。请先到官方直播间核对，不要重复发送。')
-    expect(input).toHaveValue('新草稿')
-    await waitFor(() => expect(send).toBeDisabled())
-    expect(apiClient.sendHuyaMessage).toHaveBeenCalledTimes(2)
+    session.connectDanmaku('huya:660000')
+    try {
+      let resolve!: (result: ApiResult<HuyaMessageOutcome>) => void
+      vi.mocked(apiClient.sendHuyaMessage).mockReturnValueOnce(new Promise(done => { resolve = done }))
+      render(
+        <SessionProvider session={session}>
+          <HuyaComposer room="huya:660000" connected onLogin={() => {}} />
+        </SessionProvider>,
+      )
+      const input = screen.getByRole('textbox', { name: '虎牙弹幕内容' })
+      const send = screen.getByRole('button', { name: '发送' })
+      await waitFor(() => expect(input).toBeEnabled())
+      fireEvent.change(input, { target: { value: '第一条' } })
+      fireEvent.click(send)
+      expect(input).toHaveValue('')
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(apiClient.sendHuyaMessage).toHaveBeenCalledOnce()
+
+      fireEvent.change(input, { target: { value: '新草稿' } })
+      await act(async () => resolve({ ok: true, value: { status: 'accepted', message: '', nextAllowedAt: null, accountEpoch: 1 } }))
+      expect(input).toHaveValue('新草稿')
+
+      vi.mocked(apiClient.sendHuyaMessage).mockResolvedValueOnce({
+        ok: true,
+        value: { status: 'waiting-user', message: '未能确认发送结果。请先到官方直播间核对，不要重复发送。', nextAllowedAt: Date.now() + 5000, accountEpoch: 1 },
+      })
+      fireEvent.click(send)
+      await waitFor(() => expect(session.snapshot.notices.some(n => n.kind === 'warn' && n.text.includes('不要重复发送'))).toBe(true))
+      expect(input).toHaveValue('新草稿')
+      await waitFor(() => expect(send).toBeDisabled())
+      expect(apiClient.sendHuyaMessage).toHaveBeenCalledTimes(2)
+    } finally {
+      session.dispose()
+    }
   })
 
-  it('redacts sensitive details on failed IPC responses while keeping accepted notices plain', async () => {
-    vi.mocked(apiClient.sendHuyaMessage).mockResolvedValueOnce({
-      ok: false,
-      code: 'internal-error',
-      message: '发送失败',
-      detail: { cookie: 'private-cookie', status: 503 },
+  it('redacts sensitive details on failed IPC responses in top-right Session notice while keeping accepted sends silent', async () => {
+    const session = new Session({
+      createSampler: () => null,
+      storage: { getItem: () => null, setItem() {} },
     })
-    const { input, send } = await mount()
-    fireEvent.change(input, { target: { value: '草稿内容' } })
-    fireEvent.click(send)
-    fireEvent.click(await screen.findByRole('button', { name: '查看原始错误' }))
-    const details = screen.getByRole('region', { name: '原始错误信息' })
-    expect(JSON.parse(details.querySelector('code')!.textContent!)).toMatchObject({
-      code: 'internal-error',
-      detail: { cookie: '[redacted]', status: 503 },
-    })
-    expect(details.textContent).not.toContain('草稿内容')
+    session.connectDanmaku('huya:660000')
+    try {
+      vi.mocked(apiClient.sendHuyaMessage).mockResolvedValueOnce({
+        ok: false,
+        code: 'internal-error',
+        message: '发送失败',
+        detail: { cookie: 'private-cookie', status: 503 },
+      })
+      render(
+        <SessionProvider session={session}>
+          <HuyaComposer room="huya:660000" connected onLogin={() => {}} />
+        </SessionProvider>,
+      )
+      const input = screen.getByRole('textbox', { name: '虎牙弹幕内容' })
+      const send = screen.getByRole('button', { name: '发送' })
+      await waitFor(() => expect(input).toBeEnabled())
+      fireEvent.change(input, { target: { value: '草稿内容' } })
+      fireEvent.click(send)
+      await waitFor(() => expect(session.snapshot.notices.some(n => n.kind === 'warn' && n.text === '发送失败')).toBe(true))
+      const notice = session.snapshot.notices.find(n => n.text === '发送失败')!
+      expect(notice.detail).toMatchObject({
+        code: 'internal-error',
+        detail: { cookie: '[redacted]', status: 503 },
+      })
+      expect(JSON.stringify(notice.detail)).not.toContain('草稿内容')
+      expect(input).toHaveValue('草稿内容')
+      expect(screen.queryByRole('status')).toBeNull()
+    } finally {
+      session.dispose()
+    }
   })
 
-  it('shows optimistic Huya message at 0ms in Session chat+overlay, keeps accepted feedback silent, updates verified nickname, and retracts on failure', async () => {
+  it('shows optimistic Huya message at 0ms in Session chat+overlay, keeps accepted feedback silent, updates verified nickname, and retracts with top-right warning on failure', async () => {
     const session = new Session({
       createSampler: () => null,
       storage: { getItem: () => null, setItem() {} },
@@ -320,11 +371,12 @@ describe('explicit Huya message composer', () => {
       fireEvent.change(input, { target: { value: '零毫秒乐观发送' } })
       fireEvent.click(screen.getByRole('button', { name: '发送' }))
 
-      // Before IPC resolves: already visible in chatHistory and drainDanmaku at 0ms!
-      expect(session.chatHistory()).toMatchObject([{ text: '零毫秒乐观发送', user: '虎牙测试号', optimisticHuya: true }])
-      expect(session.drainDanmaku()).toMatchObject([{ text: '零毫秒乐观发送', optimisticHuya: true }])
+      // Before IPC resolves: draft cleared immediately, already visible in chatHistory and drainDanmaku at 0ms!
+      expect(input).toHaveValue('')
+      expect(session.chatHistory()).toMatchObject([{ text: '零毫秒乐观发送', user: '虎牙测试号', optimistic: true, optimisticHuya: true }])
+      expect(session.drainDanmaku()).toMatchObject([{ text: '零毫秒乐观发送', optimistic: true, optimisticHuya: true }])
 
-      // Resolve accepted with empty message and verified nickname: no verbose confirmation text shown, sender label updates.
+      // Resolve accepted with empty message and verified nickname: silent, sender label updates.
       await act(async () => {
         resolveSend({
           ok: true,
@@ -334,17 +386,19 @@ describe('explicit Huya message composer', () => {
       })
       expect(screen.queryByText(/等待直播间确认/)).toBeNull()
       expect(screen.queryByText(/不会自动重发/)).toBeNull()
+      expect(session.snapshot.notices).toHaveLength(0)
       expect(screen.getByText('以 回执新昵称 发送')).toBeInTheDocument()
 
-      // Failed send retracts optimistic item immediately.
+      // Failed send retracts optimistic item immediately, restores draft, and emits top-right warn notice.
       vi.mocked(apiClient.sendHuyaMessage).mockResolvedValueOnce({
         ok: true,
         value: { status: 'failed', message: '发送失败', nextAllowedAt: null, accountEpoch: 1 },
       })
       fireEvent.change(input, { target: { value: '失败需撤回' } })
       fireEvent.click(screen.getByRole('button', { name: '发送' }))
-      await screen.findByText('发送失败')
+      await waitFor(() => expect(session.snapshot.notices.some(n => n.kind === 'warn' && n.text === '发送失败')).toBe(true))
       expect(session.chatHistory().find(m => m.text === '失败需撤回')).toBeUndefined()
+      expect(input).toHaveValue('失败需撤回')
 
       // Epoch advance mid-flight merges global cooldown & retracts temp row while rejecting stale old-epoch notice write!
       let resolveInFlight!: (value: ApiResult<HuyaMessageOutcome>) => void
@@ -376,8 +430,7 @@ describe('explicit Huya message composer', () => {
         })
         await Promise.resolve()
       })
-      expect(screen.queryByText('旧代次迟到提示，不得覆盖新代次状态')).toBeNull()
-      expect(session.getHuyaRoomNotice('huya:660000')).toBeNull()
+      expect(session.snapshot.notices.some(n => n.text.includes('旧代次迟到提示'))).toBe(false)
       expect(session.huyaNextAllowedAt).toBe(futureCooldown)
       expect(session.chatHistory().find(m => m.text === '在途撤销防重测试')).toBeUndefined()
     } finally {
@@ -385,7 +438,7 @@ describe('explicit Huya message composer', () => {
     }
   })
 
-  it('propagates in-flight cooldown countdown, submit guard, and unconfirmed anti-duplicate notice when closing and reopening the same-room drawer', async () => {
+  it('propagates in-flight cooldown countdown, submit guard, and top-right warning when closing and reopening the same-room drawer', async () => {
     const session = new Session({
       createSampler: () => null,
       storage: { getItem: () => null, setItem() {} },
@@ -405,7 +458,7 @@ describe('explicit Huya message composer', () => {
       fireEvent.click(screen.getByRole('button', { name: '发送' }))
       expect(apiClient.sendHuyaMessage).toHaveBeenCalledTimes(1)
 
-      // User closes and reopens the same-room drawer BEFORE the first send returns; new composer finishes state read first!
+      // User closes and reopens the same-room drawer BEFORE the first send returns; pending lock still blocks duplicate sends!
       firstMount.unmount()
       render(
         <SessionProvider session={session}>
@@ -414,6 +467,8 @@ describe('explicit Huya message composer', () => {
       )
       const secondInput = screen.getByRole('textbox', { name: '虎牙弹幕内容' })
       await waitFor(() => expect(secondInput).toBeEnabled())
+      fireEvent.change(secondInput, { target: { value: '在途禁发' } })
+      expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
 
       // Now the first (unmounted) send resolves with waiting-user + active cooldown.
       const futureCooldown = Date.now() + 4_500
@@ -430,29 +485,17 @@ describe('explicit Huya message composer', () => {
         await Promise.resolve()
       })
 
-      // Reopened drawer MUST immediately show the anti-duplicate notice, countdown, and block sending!
-      expect(screen.getByText(/不要重复发送/)).toBeInTheDocument()
+      // Session MUST surface the top-right warning, countdown, and block sending!
+      expect(session.snapshot.notices.some(n => n.kind === 'warn' && n.text.includes('不要重复发送'))).toBe(true)
       expect(screen.getByText(/[1-5]s/)).toBeInTheDocument()
       fireEvent.change(secondInput, { target: { value: '冷却期禁发' } })
       expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
       fireEvent.keyDown(secondInput, { key: 'Enter' })
       expect(apiClient.sendHuyaMessage).toHaveBeenCalledTimes(1)
 
-      // Closing the drawer, logging out while closed, and reopening MUST NOT show the old account's notice!
-      cleanup()
-      act(() => { notifyLoginStateChanged(['huya'], 'logout') })
-      render(
-        <SessionProvider session={session}>
-          <HuyaComposer room="huya:660000" connected onLogin={() => {}} />
-        </SessionProvider>,
-      )
-      await waitFor(() => expect(screen.getByRole('textbox', { name: '虎牙弹幕内容' })).toBeEnabled())
-      expect(screen.queryByText(/不要重复发送/)).toBeNull()
-
       // Switching away from huya:660000 and returning to huya:660000 MUST reject a late stale send notice from the old visit!
       let resolveStaleVisit!: (value: ApiResult<HuyaMessageOutcome>) => void
       vi.mocked(apiClient.sendHuyaMessage).mockImplementationOnce(() => new Promise(done => { resolveStaleVisit = done }))
-      // Reset cooldown in Session so we can submit a new message cleanly in this test.
       ;(session as unknown as { huyaNextAllowedAtValue: number | null }).huyaNextAllowedAtValue = null
       cleanup()
       const visit1 = render(
@@ -465,7 +508,7 @@ describe('explicit Huya message composer', () => {
       fireEvent.change(v1Input, { target: { value: '旧访问发送' } })
       fireEvent.click(screen.getByRole('button', { name: '发送' }))
 
-      // Leave huya:660000 -> join huya:770000 -> come back to huya:660000 while keeping visit1 MOUNTED (batched same-room prop)!
+      // Leave huya:660000 -> join huya:770000 -> come back to huya:660000 while keeping visit1 MOUNTED.
       act(() => {
         session.connectDanmaku('huya:770000')
         session.connectDanmaku('huya:660000')
@@ -482,12 +525,10 @@ describe('explicit Huya message composer', () => {
         })
         await Promise.resolve()
       })
-      // Even with visit1 still mounted (so local context.current did not change), roomGeneration guard MUST reject BOTH Session and local notice!
-      expect(screen.queryByText('旧访问迟到提示，不应出现在新访问中')).toBeNull()
-      expect(session.getHuyaRoomNotice('huya:660000')).toBeNull()
+      expect(session.snapshot.notices.some(n => n.text.includes('旧访问迟到提示'))).toBe(false)
       visit1.unmount()
 
-      // Closing drawer -> epoch advances while closed -> late old send resolves -> MUST NOT re-populate Session notice when reopened!
+      // Closing drawer -> epoch advances while closed -> late old send resolves -> MUST NOT alert!
       let resolveClosedEpoch!: (value: ApiResult<HuyaMessageOutcome>) => void
       vi.mocked(apiClient.sendHuyaMessage).mockImplementationOnce(() => new Promise(done => { resolveClosedEpoch = done }))
       const visit2 = render(
@@ -514,15 +555,7 @@ describe('explicit Huya message composer', () => {
         })
         await Promise.resolve()
       })
-      expect(session.getHuyaRoomNotice('huya:660000')).toBeNull()
-      vi.mocked(apiClient.getHuyaSendState).mockResolvedValueOnce({ ok: true, value: { ...authenticated, accountEpoch: 2 } })
-      render(
-        <SessionProvider session={session}>
-          <HuyaComposer room="huya:660000" connected onLogin={() => {}} />
-        </SessionProvider>,
-      )
-      await waitFor(() => expect(screen.getByRole('textbox', { name: '虎牙弹幕内容' })).toBeEnabled())
-      expect(screen.queryByText('关抽屉旧epoch迟到提示')).toBeNull()
+      expect(session.snapshot.notices.some(n => n.text.includes('关抽屉旧epoch迟到提示'))).toBe(false)
     } finally {
       session.dispose()
     }

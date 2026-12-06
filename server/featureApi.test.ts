@@ -448,4 +448,40 @@ describe('account generation guard', () => {
     query.resolve(f.spending)
     f.dispose()
   })
+
+  it('scopes getDouyuDelivery by PiP accountId and room via deliveryScope and notifies onDouyuSendOutcome', async () => {
+    const features = new DanmakuFeatures({ load: () => undefined, save: () => {}, now: () => 1_000 })
+    const deliveryIdRoom100 = features.deliveries.begin({ accountId: 'default', room: '100', uid: '42', text: 'hi', color: 0 })
+    const deliveryIdRoom200 = features.deliveries.begin({ accountId: 'default', room: '200', uid: '42', text: 'hi2', color: 0 })
+    const outcomes: Array<{ accountId: string; room: string; nextAllowedAt: number | null }> = []
+    const api = new FeatureApi(createDanmakuHandlers({
+      features,
+      tasks: {
+        snapshot: () => ({ activeAccountId: 'default', currentRoom: '100', tasks: [], retainedRooms: [], runtime: { foreground: true, locked: false, suspended: false } }),
+        sendMessage: async () => ({ status: 'succeeded', message: '已发送', nextAllowedAt: 5_000, deliveryId: deliveryIdRoom100 }),
+      },
+      withAccount: async (_id, run) => run(new AbortController().signal),
+      openExternal: () => {},
+      deliveryScope: context => context?.senderId === 99 ? { accountId: 'default', room: '100' } : null,
+      onDouyuSendOutcome: info => { outcomes.push(info) },
+    }))
+    try {
+      // PiP (senderId 99) can read its own room's delivery, cannot read another room's delivery, and is forbidden for another accountId.
+      expect(await api.invoke('getDouyuDelivery', { accountId: 'default', id: deliveryIdRoom100 }, { senderId: 99 }))
+        .toMatchObject({ ok: true, value: { id: deliveryIdRoom100, room: '100' } })
+      expect(await api.invoke('getDouyuDelivery', { accountId: 'default', id: deliveryIdRoom200 }, { senderId: 99 }))
+        .toEqual({ ok: true, value: null })
+      expect(await api.invoke('getDouyuDelivery', { accountId: OTHER_ACCOUNT, id: deliveryIdRoom100 }, { senderId: 99 }))
+        .toMatchObject({ ok: false, code: 'forbidden' })
+      // Main window (senderId 1) has no PiP room restriction and reads room 200 delivery normally.
+      expect(await api.invoke('getDouyuDelivery', { accountId: 'default', id: deliveryIdRoom200 }, { senderId: 1 }))
+        .toMatchObject({ ok: true, value: { id: deliveryIdRoom200, room: '200' } })
+      // sendComposedDouyuMessage notifies onDouyuSendOutcome with nextAllowedAt.
+      expect(await api.invoke('sendComposedDouyuMessage', { accountId: 'default', room: '100', text: 'hi', color: 0 }, { senderId: 1 }))
+        .toMatchObject({ ok: true, value: { status: 'succeeded', nextAllowedAt: 5_000 } })
+      expect(outcomes).toEqual([{ accountId: 'default', room: '100', nextAllowedAt: 5_000 }])
+    } finally {
+      api.dispose()
+    }
+  })
 })

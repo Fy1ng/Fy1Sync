@@ -1332,6 +1332,12 @@ async function start(): Promise<void> {
       const value = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : {}
       if (event.topic === 'buffer') return value.role === backend.pip.state().streamId
       if (event.topic === 'douyu-watch') return backend.pip.state().source?.platform === 'douyu' && value.room === backend.pip.state().source?.sourceRoom
+      if (event.topic === 'douyu-delivery' || event.topic === 'douyu-cooldown') {
+        const sendContext = backend.pip.state().sendContext
+        return !!sendContext.accountId && !!sendContext.room
+          && value.accountId === sendContext.accountId
+          && value.room === sendContext.room
+      }
       return event.topic === 'insights' && !!backend.pip.state().sendContext.room && value.room === backend.pip.state().sendContext.room
     },
   })

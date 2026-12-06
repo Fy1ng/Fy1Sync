@@ -4,7 +4,6 @@ import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import {
   BILIBILI_MESSAGE_DEFAULT_LIMIT,
-  BILIBILI_SEND_COOLDOWN_MS,
   bilibiliEmoteUnique,
   bilibiliMessageCodePointLength,
   bilibiliMessageText,
@@ -13,14 +12,12 @@ import {
   type PlatformSendState,
 } from '../core/bilibiliMessage'
 import type { BilibiliEmote } from '../core/bilibiliMetadata'
-import { displayError, errorDetails, type ErrorDetails } from '../core/errorDetails'
+import { displayError, type ErrorDetails } from '../core/errorDetails'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
 import { isBilibiliSendRoom } from './platformChatSupport'
 
 type AccountState = PlatformSendState & { detail?: ErrorDetails }
 type MessageNotice = PlatformMessageOutcome & { detail?: ErrorDetails }
-
-const CONFIRMED_SEND_MESSAGE = '哔哩哔哩已接收，直播间已确认显示。'
 
 export interface PlatformComposerState {
   room: string | null
@@ -65,19 +62,20 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
   const [accountFailure, setAccountFailure] = useState<unknown>(null)
   const [draft, setDraftState] = useState('')
   const [replyTarget, setReplyTarget] = useState<BilibiliReplyTarget | null>(null)
-  const [pending, setPending] = useState(false)
-  const [notice, setNotice] = useState<MessageNotice | null>(null)
-  const [cooldownUntil, setCooldownUntil] = useState(0)
-  const [remaining, setRemaining] = useState(0)
+  const [pending, setPending] = useState(() => session.isPlatformSendPending('bilibili'))
+  const [cooldownUntil, setCooldownUntil] = useState(() => session.bilibiliNextAllowedAt ?? 0)
+  const [remaining, setRemaining] = useState(() => {
+    const initial = session.bilibiliNextAllowedAt ?? 0
+    return initial > Date.now() ? readCooldownSeconds(initial) : 0
+  })
   const [focusRequest, setFocusRequest] = useState(0)
 
   const mounted = useRef(false)
   const reading = useRef(0)
   const context = useRef(0)
   const version = useRef(0)
-  const inFlight = useRef(false)
-  const deadline = useRef(0)
-  const awaitingEcho = useRef<{ room: string; dmid: string } | null>(null)
+  const replyVersion = useRef(0)
+  const deadline = useRef(session.bilibiliNextAllowedAt ?? 0)
   const refreshing = useRef(false)
   const lastAutomaticRead = useRef<number | null>(null)
   const identity = useRef<string | null>(null)
@@ -85,32 +83,40 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
   const latest = useRef({ room, connected, account, draft, replyTarget })
   latest.current = { room, connected, account, draft, replyTarget }
 
-  const clearCooldown = useCallback(() => {
-    deadline.current = 0
-    setCooldownUntil(0)
-    setRemaining(0)
-  }, [])
-
-  const applyCooldown = useCallback((nextAllowedAt: number | null | undefined) => {
-    const until = typeof nextAllowedAt === 'number' && Number.isFinite(nextAllowedAt) && nextAllowedAt > Date.now()
-      ? nextAllowedAt
-      : 0
-    deadline.current = until
-    setCooldownUntil(until)
-    setRemaining(until ? readCooldownSeconds(until) : 0)
-  }, [])
+  const mergeCooldown = useCallback((nextAllowedAt: number | null | undefined) => {
+    const synced = session.syncBilibiliCooldown(nextAllowedAt)
+    const candidate = Math.max(
+      deadline.current,
+      typeof nextAllowedAt === 'number' && Number.isFinite(nextAllowedAt) ? nextAllowedAt : 0,
+      synced ?? 0,
+    )
+    if (candidate > Date.now()) {
+      deadline.current = candidate
+      setCooldownUntil(candidate)
+      setRemaining(readCooldownSeconds(candidate))
+    } else if (deadline.current <= Date.now()) {
+      deadline.current = 0
+      setCooldownUntil(0)
+      setRemaining(0)
+    }
+  }, [session])
 
   const setDraft = useCallback((value: string) => {
+    latest.current.draft = value
     version.current++
     setDraftState(value)
   }, [])
 
   const startReply = useCallback((target: BilibiliReplyTarget) => {
+    latest.current.replyTarget = target
+    replyVersion.current++
     setReplyTarget(target)
     setFocusRequest(count => count + 1)
   }, [])
 
   const clearReply = useCallback(() => {
+    latest.current.replyTarget = null
+    replyVersion.current++
     setReplyTarget(null)
   }, [])
 
@@ -136,25 +142,43 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     if (identity.current !== null && ((uid !== null && identity.current !== uid) || signedOut)) {
       context.current++
       version.current++
-      awaitingEcho.current = null
-      clearCooldown()
+      replyVersion.current++
+      latest.current.draft = ''
+      latest.current.replyTarget = null
       setDraftState('')
       setReplyTarget(null)
-      setNotice(null)
+      session.invalidateBilibiliAccountSession()
     }
     if (uid !== null || signedOut) identity.current = uid
     setAccount(next)
     setAccountFailure(result.ok ? next.detail ?? null : result)
-  }, [clearCooldown])
+  }, [session])
 
   useEffect(() => {
     mounted.current = true
+    setPending(session.isPlatformSendPending('bilibili'))
+    mergeCooldown(session.bilibiliNextAllowedAt)
+    const releasePending = session.subscribePlatformSendPending((platform) => {
+      if (platform === 'bilibili' && mounted.current) setPending(session.isPlatformSendPending('bilibili'))
+    })
+    const releaseCooldown = session.subscribeBilibiliCooldown((nextAllowedAt) => {
+      if (!mounted.current) return
+      if (nextAllowedAt === null) {
+        deadline.current = 0
+        setCooldownUntil(0)
+        setRemaining(0)
+      } else {
+        mergeCooldown(nextAllowedAt)
+      }
+    })
     return () => {
       mounted.current = false
       reading.current++
       context.current++
+      releasePending()
+      releaseCooldown()
     }
-  }, [])
+  }, [mergeCooldown, session])
 
   useEffect(() => {
     session.setBilibiliSelfAccount(
@@ -164,28 +188,20 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     )
   }, [session, room, account, pending, danmaku.roomGeneration])
 
-  useEffect(() => {
-    return session.subscribeBilibiliEcho(({ room: echoRoom, dmid }) => {
-      const waiting = awaitingEcho.current
-      if (!waiting || waiting.room !== echoRoom || waiting.dmid !== dmid) return
-      awaitingEcho.current = null
-      setNotice(previous => previous?.status === 'accepted'
-        ? { ...previous, message: CONFIRMED_SEND_MESSAGE }
-        : previous)
-    })
-  }, [session])
+  const previousConnected = useRef(connected)
 
   useEffect(() => {
     context.current++
     version.current++
-    awaitingEcho.current = null
-    clearCooldown()
-    setNotice(null)
+    replyVersion.current++
+    latest.current.replyTarget = null
     setReplyTarget(null)
+    mergeCooldown(session.bilibiliNextAllowedAt)
     if (!room) {
       reading.current++
       setAccount(null)
       setAccountFailure(null)
+      latest.current.draft = ''
       setDraftState('')
       return
     }
@@ -194,9 +210,6 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     const releaseLogin = subscribeLoginStateChanged(({ platforms }) => {
       if (!platforms || platforms.includes('bilibili')) {
         context.current++
-        awaitingEcho.current = null
-        clearCooldown()
-        setNotice(null)
         void refresh(true)
       }
     })
@@ -205,10 +218,16 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
       window.removeEventListener('focus', onFocus)
       releaseLogin()
     }
-  }, [room, connected, refresh, clearCooldown])
+  }, [room, refresh, mergeCooldown, session])
 
   useEffect(() => {
-    if (!cooldownUntil) {
+    const wasConnected = previousConnected.current
+    previousConnected.current = connected
+    if (!wasConnected && connected && room) void refresh(false)
+  }, [connected, room, refresh])
+
+  useEffect(() => {
+    if (!cooldownUntil || cooldownUntil <= Date.now()) {
       setRemaining(0)
       return
     }
@@ -233,85 +252,57 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     const isEmote = options.dmType === 1
     const effectiveLimit = current.account ? (current.account.maxLength ?? BILIBILI_MESSAGE_DEFAULT_LIMIT) : undefined
     const text = isEmote ? bilibiliEmoteUnique(textInput) : bilibiliMessageText(textInput, effectiveLimit)
-    if (!mounted.current || inFlight.current || !current.room || !current.connected
-      || !current.account?.canSend || !current.account.uid || !text || Date.now() < deadline.current) {
+    const activeDeadline = Math.max(deadline.current, session.bilibiliNextAllowedAt ?? 0)
+    if (!mounted.current || session.isPlatformSendPending('bilibili') || !current.room || !current.connected
+      || !current.account?.canSend || !current.account.uid || !text || Date.now() < activeDeadline) {
       return
     }
-    inFlight.current = true
-    awaitingEcho.current = null
-    session.setBilibiliSelfAccount(current.room, current.account.uid, true)
-    setPending(true)
-    setNotice(null)
-    const operation = context.current
-    const draftVersion = version.current
-    const reply = !isEmote && options.reply ? { mid: options.reply.mid, dmid: options.reply.dmid } : undefined
-    try {
-      const result = await apiClient.sendPlatformMessage({
-        room: current.room,
-        expectedUid: current.account.uid,
-        text,
-        ...(isEmote ? { dmType: 1 as const } : {}),
-        ...(reply ? { reply } : {}),
-      })
-      if (!mounted.current || context.current !== operation || latest.current.room !== current.room) return
-      const value = result.ok
-        ? result.value
-        : { status: 'waiting-user' as const, message: result.message, nextAllowedAt: null, detail: errorDetails(result) }
-      if (!value || !['accepted', 'waiting-user', 'failed'].includes(value.status) || typeof value.message !== 'string') {
-        throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
+
+    const opContext = context.current
+    const rawDraft = current.draft
+    const savedReply = !isEmote && options.fromDraft ? (options.reply ?? null) : null
+    let postClearDraftVersion: number | null = null
+    let postClearReplyVersion: number | null = null
+    if (options.fromDraft) {
+      version.current++
+      postClearDraftVersion = version.current
+      latest.current.draft = ''
+      setDraftState('')
+      if (options.reply) {
+        replyVersion.current++
+        postClearReplyVersion = replyVersion.current
+        latest.current.replyTarget = null
+        setReplyTarget(null)
       }
-      const nextAllowed = isEmote && value.status === 'accepted' && value.nextAllowedAt === null
-        ? Date.now() + BILIBILI_SEND_COOLDOWN_MS
-        : value.nextAllowedAt
-      applyCooldown(nextAllowed)
-      if (value.status === 'accepted') {
-        const echoResult = session.recordLocalBilibiliSend({
-          room: current.room,
-          uid: current.account.uid,
-          nickname: current.account.nickname,
-          messageId: value.messageId,
-          ...(isEmote
-            ? (options.emote ? { text: options.emote.text, emotes: [options.emote], emoteKind: 'image' as const } : {})
-            : { text }),
-        })
-        if (echoResult.confirmed) {
-          setNotice({ ...value, message: CONFIRMED_SEND_MESSAGE })
-        } else {
-          if (value.messageId) awaitingEcho.current = { room: current.room, dmid: value.messageId }
-          setNotice(value)
-        }
-        if (options.fromDraft) {
-          if (version.current === draftVersion) {
-            version.current++
-            setDraftState('')
-          }
-          setReplyTarget(null)
-        }
-      } else {
-        setNotice(value)
-        void refresh(true)
-      }
-    } catch (caught) {
-      if (mounted.current && context.current === operation) {
-        clearCooldown()
-        setNotice({
-          status: 'waiting-user',
-          message: '未能确认发送结果。请先到官方直播间核对，不要重复发送。',
-          nextAllowedAt: null,
-          detail: errorDetails(caught),
-        })
-      }
-    } finally {
-      inFlight.current = false
-      const snap = latest.current
-      session.setBilibiliSelfAccount(
-        snap.room,
-        snap.account?.loggedIn ? snap.account.uid ?? null : null,
-        false,
-      )
-      if (mounted.current) setPending(false)
     }
-  }, [applyCooldown, clearCooldown, refresh, session])
+    const restoreOnFailure = () => {
+      if (!options.fromDraft || !mounted.current || context.current !== opContext) return
+      if (postClearDraftVersion !== null && version.current === postClearDraftVersion && latest.current.draft === '') {
+        version.current++
+        latest.current.draft = rawDraft
+        setDraftState(rawDraft)
+      }
+      if (savedReply && postClearReplyVersion !== null && replyVersion.current === postClearReplyVersion && latest.current.replyTarget === null) {
+        replyVersion.current++
+        latest.current.replyTarget = savedReply
+        setReplyTarget(savedReply)
+      }
+    }
+
+    const reply = !isEmote && options.reply ? { mid: options.reply.mid, dmid: options.reply.dmid } : undefined
+    const displayText = isEmote ? (options.emote?.text ?? text) : text
+    await session.submitBilibiliSend({
+      room: current.room,
+      expectedUid: current.account.uid,
+      nickname: current.account.nickname,
+      text,
+      displayText,
+      ...(isEmote ? { dmType: 1 as const, emote: options.emote } : {}),
+      ...(reply ? { reply } : {}),
+      onRejected: restoreOnFailure,
+      onRefreshAccount: () => { if (mounted.current) void refresh(true) },
+    })
+  }, [refresh, session])
 
   const sendDraft = useCallback(async () => {
     const current = latest.current
@@ -365,7 +356,7 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     startReply,
     clearReply,
     pending,
-    notice,
+    notice: null,
     remaining,
     focusRequest,
     canEdit,
@@ -381,7 +372,7 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     sendEmote,
   }), [
     room, connected, account, accountFailure, draft, setDraft, replyTarget, startReply, clearReply,
-    pending, notice, remaining, focusRequest, canEdit, maxLength, draftLength, draftProblem, canSendDraft,
+    pending, remaining, focusRequest, canEdit, maxLength, draftLength, draftProblem, canSendDraft,
     canSendText, repeatProblem, refresh, sendDraft, repeat, sendEmote,
   ])
 

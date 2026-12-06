@@ -158,7 +158,8 @@ describe('PlatformComposer (Bilibili)', () => {
     await waitFor(() => expect(input).toBeEnabled())
     fireEvent.change(input, { target: { value: '保留草稿' } })
     fireEvent.keyDown(input, { key: 'Enter', repeat: false })
-    await screen.findByText('请核对发送结果。')
+    await waitFor(() => expect(session.snapshot.notices.some(n => n.kind === 'warn' && n.text === '请核对发送结果。')).toBe(true))
+    expect(screen.queryByRole('status')).toBeNull()
     expect(input).toHaveValue('保留草稿')
     expect(button).toBeEnabled()
     expect(apiClient.sendPlatformMessage).toHaveBeenCalledOnce()
@@ -171,6 +172,46 @@ describe('PlatformComposer (Bilibili)', () => {
     fireEvent.click(button)
     await waitFor(() => expect(input).toHaveValue(''))
     expect(apiClient.sendPlatformMessage).toHaveBeenCalledTimes(2)
+  })
+
+  it('restores draft and replyTarget on microtask failure and across transient WS reconnect jitter', async () => {
+    // 1) Synchronous throw / immediate rejection before React commits cleared state still restores draft + replyTarget!
+    vi.mocked(apiClient.sendPlatformMessage).mockRejectedValueOnce(new Error('immediate-ipc-reject'))
+    const session = await createBilibiliSession()
+    render(
+      <SessionProvider session={session}>
+        <PlatformComposerProvider>
+          <ActionHarness />
+        </PlatformComposerProvider>
+      </SessionProvider>,
+    )
+    const input = screen.getByRole('textbox', { name: '哔哩哔哩弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: '触发回复' }))
+    expect(screen.getByText('回复 @观众A')).toBeInTheDocument()
+    fireEvent.change(input, { target: { value: '微任务快败草稿' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(session.snapshot.notices.some(n => n.kind === 'warn')).toBe(true))
+    expect(input).toHaveValue('微任务快败草稿')
+    expect(screen.getByText('回复 @观众A')).toBeInTheDocument()
+
+    // 2) Transient WS reconnect jitter during an in-flight failure still restores draft + replyTarget!
+    let resolveDelayed!: (value: { ok: true; value: { status: 'failed'; message: string; nextAllowedAt: null } }) => void
+    vi.mocked(apiClient.sendPlatformMessage).mockReturnValueOnce(new Promise(done => { resolveDelayed = done }))
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(input).toHaveValue('')
+    // Simulate connected jitter via Session state push (no room change).
+    act(() => {
+      ;(session as unknown as { ingestDanmakuState: (d: unknown) => void }).ingestDanmakuState({ room: 'bilibili:600001', state: 'reconnecting' })
+      ;(session as unknown as { ingestDanmakuState: (d: unknown) => void }).ingestDanmakuState({ room: 'bilibili:600001', state: 'connected' })
+    })
+    await act(async () => {
+      resolveDelayed({ ok: true, value: { status: 'failed', message: '波动期发送失败', nextAllowedAt: null } })
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(session.snapshot.notices.some(n => n.text === '波动期发送失败')).toBe(true))
+    expect(input).toHaveValue('微任务快败草稿')
+    expect(screen.getByText('回复 @观众A')).toBeInTheDocument()
   })
 
   it('guides relogin when logged in without bili_jct', async () => {
@@ -305,11 +346,18 @@ describe('PlatformComposer (Bilibili)', () => {
     fireEvent.change(input, { target: { value: '自发即时回显测试' } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
 
-    await screen.findByText('哔哩哔哩已接收，等待直播间确认。不会自动重发。')
-    act(() => { session.drainDanmaku() })
-    expect(session.chatHistory().map(item => [item.bilibiliDmid, item.text])).toEqual([['dm_self_77', '自发即时回显测试']])
+    // 0ms optimistic display + immediate draft clear, silent without inline status banner.
+    expect(input).toHaveValue('')
+    expect(screen.queryByText(/哔哩哔哩已接收/)).toBeNull()
+    expect(session.chatHistory()).toMatchObject([{ text: '自发即时回显测试', optimistic: true, selfSent: true }])
+    act(() => {
+      const drained = session.drainDanmaku()
+      expect(drained).toHaveLength(1)
+      session.markOverlaySpawned(drained[0]!.id)
+    })
+    await waitFor(() => expect(session.chatHistory()[0]?.bilibiliDmid).toBe('dm_self_77'))
 
-    // Server WS echo arrives with matching bilibiliDmid: confirms notice and deduplicates without adding a second row.
+    // Server WS echo arrives with matching bilibiliDmid: upgrades in-place without duplicating bullet or row.
     act(() => {
       emitDanmaku({
         event: 'danmaku',
@@ -325,12 +373,14 @@ describe('PlatformComposer (Bilibili)', () => {
           receivedAt: Date.now(),
         },
       })
-      session.drainDanmaku()
+      expect(session.drainDanmaku()).toEqual([])
     })
 
-    await screen.findByText('哔哩哔哩已接收，直播间已确认显示。')
     expect(session.chatHistory()).toHaveLength(1)
+    expect(session.chatHistory()[0]?.optimistic).toBeUndefined()
     expect(session.chatHistory()[0]?.bilibiliSender?.guardLevel).toBe(3)
+    expect(session.chatCount()).toBe(1)
+    expect(session.snapshot.notices).toHaveLength(0)
     randomSpy.mockRestore()
   })
 

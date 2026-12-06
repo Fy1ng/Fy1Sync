@@ -4,11 +4,10 @@ import { errorDetails, displayError, type ErrorDetails } from '../core/errorDeta
 import { apiClient } from '../app/apiClient'
 import { useOptionalSession } from '../app/SessionContext'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
-import { HUYA_MESSAGE_LIMIT, huyaMessageText, type HuyaMessageOutcome, type HuyaSendState } from '../core/huyaMessage'
+import { HUYA_MESSAGE_LIMIT, huyaMessageText, type HuyaSendState } from '../core/huyaMessage'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 
 type AccountState = HuyaSendState & { detail?: ErrorDetails }
-type MessageNotice = HuyaMessageOutcome & { detail?: ErrorDetails }
 
 function readCooldownSeconds(until: number): number {
   return until > Date.now() ? Math.max(0, Math.ceil((until - Date.now()) / 1000)) : 0
@@ -21,8 +20,8 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
   const [account, setAccount] = useState<AccountState | null>(null)
   const [accountFailure, setAccountFailure] = useState<unknown>(null)
   const [draft, setDraft] = useState('')
-  const [pending, setPending] = useState(false)
-  const [notice, setNotice] = useState<MessageNotice | null>(() => session?.getHuyaRoomNotice(room) ?? null)
+  const [localPending, setLocalPending] = useState(false)
+  const [sessionPending, setSessionPending] = useState(() => session?.isPlatformSendPending('huya') ?? false)
   const [cooldownUntil, setCooldownUntil] = useState(initialCooldown)
   const [remaining, setRemaining] = useState(() => readCooldownSeconds(initialCooldown))
   const mounted = useRef(false)
@@ -81,9 +80,9 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
       if (switchedAccount) {
         context.current++
         version.current++
+        latest.current.draft = ''
         setDraft('')
         session?.setHuyaRoomNotice(latest.current.room, null)
-        setNotice(null)
       }
       if (uid !== null) identity.current = uid
       setAccount(value)
@@ -105,6 +104,7 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
 
   useEffect(() => {
     mounted.current = true
+    if (session) setSessionPending(session.isPlatformSendPending('huya'))
     let activeEmbeddedLogin = false
     const handleEpochAdvance = (nextEpoch: number) => {
       if (!mounted.current || !Number.isSafeInteger(nextEpoch) || nextEpoch <= accountEpochRef.current) return
@@ -114,13 +114,13 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
       setAccount(previous => previous ? { ...previous, canSend: false, accountEpoch: nextEpoch } : previous)
       void refresh(true)
     }
-    // Subscribe BEFORE initial fetch so epoch, cooldown, and room-notice updates across remounts are never missed.
+    // Subscribe BEFORE initial fetch so epoch, cooldown, and pending updates across remounts are never missed.
     const releaseSessionEpoch = session?.subscribeHuyaAccount(handleEpochAdvance)
     const releaseSessionCooldown = session?.subscribeHuyaCooldown((nextAllowedAt) => {
       if (mounted.current) mergeCooldown(nextAllowedAt)
     })
-    const releaseSessionNotice = session?.subscribeHuyaRoomNotice(() => {
-      if (mounted.current) setNotice(session.getHuyaRoomNotice(latest.current.room))
+    const releaseSessionPending = session?.subscribePlatformSendPending((platform) => {
+      if (platform === 'huya' && mounted.current) setSessionPending(session.isPlatformSendPending('huya'))
     })
     const releaseFeatureEpoch = apiClient.subscribeFeatures?.((event) => {
       if (event.topic !== 'huya-account' || !event.data || typeof event.data !== 'object') return
@@ -133,9 +133,9 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
           identity.current = null
           context.current++
           version.current++
+          latest.current.draft = ''
           setDraft('')
           session?.setHuyaRoomNotice(latest.current.room, null)
-          setNotice(null)
         }
         void refresh(true)
       }
@@ -159,7 +159,7 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
       document.removeEventListener('visibilitychange', visibility)
       releaseSessionEpoch?.()
       releaseSessionCooldown?.()
-      releaseSessionNotice?.()
+      releaseSessionPending?.()
       releaseFeatureEpoch?.()
       releaseLogin()
       releaseEmbedded()
@@ -169,7 +169,6 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
   useEffect(() => {
     context.current++
     version.current++
-    setNotice(session?.getHuyaRoomNotice(room) ?? null)
     // Preserve authoritative global cooldown across room changes and drawer remounts.
     mergeCooldown(session?.huyaNextAllowedAt)
   }, [room, mergeCooldown, session])
@@ -203,24 +202,47 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
     const text = huyaMessageText(current.draft)
     const expectedEpoch = current.account?.accountEpoch
     const activeDeadline = Math.max(deadline.current, session?.huyaNextAllowedAt ?? 0)
-    if (!mounted.current || inFlight.current || !current.connected || !current.account?.canSend || !current.account.uid
+    if (!mounted.current || inFlight.current || session?.isPlatformSendPending('huya')
+      || !current.connected || !current.account?.canSend || !current.account.uid
       || typeof expectedEpoch !== 'number' || !Number.isSafeInteger(expectedEpoch) || expectedEpoch < 1
       || !text || Date.now() < activeDeadline) return
-    inFlight.current = true
-    setPending(true)
-    session?.setHuyaRoomNotice(current.room, null)
-    setNotice(null)
+
     const operation = context.current
-    const draftVersion = version.current
-    const roomGeneration = session?.danmakuRoomGeneration
-    const accountSessionId = session?.huyaAccountSession
-    const noticeGuard = { roomGeneration, accountSessionId }
-    const optimisticId = session?.beginHuyaOptimisticSend({
-      room: current.room,
-      text,
-      user: current.account.nickname,
-      accountEpoch: expectedEpoch,
-    }) ?? null
+    const rawDraft = current.draft
+    version.current++
+    const postClearVersion = version.current
+    latest.current.draft = ''
+    setDraft('')
+    const restoreDraftIfUnchanged = () => {
+      if (!mounted.current || context.current !== operation) return
+      if (version.current === postClearVersion && latest.current.draft === '') {
+        version.current++
+        latest.current.draft = rawDraft
+        setDraft(rawDraft)
+      }
+    }
+
+    if (session) {
+      await session.submitHuyaSend({
+        room: current.room,
+        expectedUid: current.account.uid,
+        expectedEpoch,
+        nickname: current.account.nickname,
+        text,
+        onNickname: (nickname) => {
+          if (!mounted.current) return
+          setAccount(previous => previous && previous.uid === current.account?.uid && previous.accountEpoch === expectedEpoch
+            ? { ...previous, nickname }
+            : previous)
+        },
+        onRejected: restoreDraftIfUnchanged,
+        onRefreshAccount: () => { if (mounted.current) void refresh(true) },
+      })
+      return
+    }
+
+    inFlight.current = true
+    setLocalPending(true)
     try {
       const result = await apiClient.sendHuyaMessage({
         room: current.room,
@@ -240,71 +262,27 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
       if (!value || !['accepted', 'waiting-user', 'failed'].includes(value.status) || typeof value.message !== 'string') {
         throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
       }
-      // Cooldown is global across rooms, epochs, and drawer remounts; sync Session BEFORE checking mounted/context.
-      session?.syncHuyaCooldown(value.nextAllowedAt)
       if (mounted.current) mergeCooldown(value.nextAllowedAt)
-      const sameRoom = mounted.current && latest.current.room === current.room
-      const sameRoomGeneration = !session || session.danmakuRoomGeneration === roomGeneration
-      const sameAccountSession = !session || session.huyaAccountSession === accountSessionId
-      const sameContext = sameRoom && context.current === operation && sameRoomGeneration && sameAccountSession
-      if (!sameContext) {
-        if (optimisticId) session?.retractHuyaOptimisticSend(optimisticId)
-        // Persist post-dispatch anti-duplicate warning ONLY when the originating room subscription & account session are still current.
-        if (value.status === 'waiting-user') {
-          const acceptedBySession = session ? session.setHuyaRoomNotice(current.room, value, noticeGuard) : sameRoom
-          if (sameRoom && acceptedBySession) setNotice(value)
-        }
-        return
-      }
+      if (!mounted.current || context.current !== operation || latest.current.room !== current.room) return
       if (value.status === 'accepted') {
-        if (optimisticId) {
-          session?.confirmHuyaOptimisticSend({
-            localId: optimisticId,
-            accountEpoch: value.accountEpoch ?? expectedEpoch,
-            echoKey: value.echoKey,
-            nickname: value.nickname,
-          })
-        }
         if (value.nickname) {
           setAccount(previous => previous && previous.uid === current.account?.uid && previous.accountEpoch === expectedEpoch
             ? { ...previous, nickname: value.nickname }
             : previous)
         }
-        session?.setHuyaRoomNotice(current.room, null)
-        setNotice(null)
-        if (version.current === draftVersion) {
-          version.current++
-          setDraft('')
-        }
       } else {
-        if (optimisticId) session?.retractHuyaOptimisticSend(optimisticId)
-        const acceptedBySession = value.status === 'waiting-user'
-          ? (session ? session.setHuyaRoomNotice(current.room, value, noticeGuard) : true)
-          : true
-        if (acceptedBySession) setNotice(value)
+        restoreDraftIfUnchanged()
         void refresh(true)
       }
-    } catch (caught) {
-      if (optimisticId) session?.retractHuyaOptimisticSend(optimisticId)
-      const sharedDeadline = Math.max(deadline.current, session?.huyaNextAllowedAt ?? 0)
-      const uncertainNotice: MessageNotice = {
-        status: 'waiting-user',
-        message: '未能确认发送结果。请先到官方直播间核对，不要重复发送。',
-        nextAllowedAt: sharedDeadline > Date.now() ? sharedDeadline : null,
-        accountEpoch: expectedEpoch,
-        detail: errorDetails(caught),
-      }
-      const sameRoom = mounted.current && latest.current.room === current.room
-      const acceptedBySession = session ? session.setHuyaRoomNotice(current.room, uncertainNotice, noticeGuard) : sameRoom
-      if (sameRoom && acceptedBySession) {
-        setNotice(uncertainNotice)
-      }
+    } catch {
+      restoreDraftIfUnchanged()
     } finally {
       inFlight.current = false
-      if (mounted.current) setPending(false)
+      if (mounted.current) setLocalPending(false)
     }
   }
 
+  const pending = localPending || sessionPending
   const editable = connected && account?.loggedIn === true && account?.canSend === true
   const normalizedLength = draft.trim().length
   const invalid = draft.length > 0 && !huyaMessageText(draft)
@@ -316,7 +294,7 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
       className="say"
       aria-label="虎牙弹幕发送"
       onKeyDown={event => {
-        // Never allow a held Enter/Space key repeat to re-submit a preserved draft after waiting-user.
+        // Never allow a held Enter/Space key repeat to re-submit a restored draft after failure.
         if (event.repeat && (event.key === 'Enter' || (event.key === ' ' && (event.target as HTMLElement | null)?.tagName === 'BUTTON'))) {
           event.preventDefault()
         }
@@ -331,7 +309,7 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
         spellCheck={false}
         placeholder="弹幕内容"
         onFocus={() => { void refresh(false) }}
-        onChange={event => { version.current++; setDraft(event.target.value) }}
+        onChange={event => { version.current++; latest.current.draft = event.target.value; setDraft(event.target.value) }}
         onCompositionStart={() => { composing.current = true }}
         onCompositionEnd={() => { composing.current = false }}
         onKeyDown={event => {
@@ -362,13 +340,6 @@ export function HuyaComposer({ room, connected, onLogin }: { room: string; conne
         <p className="say-note">
           {!connected ? '弹幕未连接' : account && account.loginState !== 'authenticating'
             ? <ErrorText error={accountFailure ?? account.message} message={account.message} /> : '正在检查账号'}
-        </p>
-      )}
-      {notice && notice.message && (
-        <p className="say-note" data-state={notice.status} role="status">
-          {notice.status === 'accepted'
-            ? notice.message
-            : <ErrorText error={notice.detail ?? notice.diagnostic ?? notice.message} message={notice.message} />}
         </p>
       )}
     </form>

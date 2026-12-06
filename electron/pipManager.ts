@@ -13,7 +13,7 @@ export interface PipState {
   recoveryAttempts: number
   message: string | null
   errorDetail?: import('../src/core/errorDetails').ErrorDetails
-  sendContext: { accountId: string | null; room: string | null; canAttempt: boolean }
+  sendContext: { accountId: string | null; room: string | null; canAttempt: boolean; nextAllowedAt?: number | null }
 }
 export interface PipReport { ready: boolean; playing: boolean; mediaTime: number; frameCount: number }
 export interface PipWindowPort {
@@ -30,7 +30,7 @@ export interface PipManagerOptions {
   now?: () => number
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (handle: unknown) => void
-  sendContext?: (room: string | null) => { accountId: string | null; canAttempt: boolean }
+  sendContext?: (room: string | null) => { accountId: string | null; canAttempt: boolean; nextAllowedAt?: number | null }
 }
 export class PipError extends Error {
   constructor(readonly code: 'invalid-arguments' | 'source-unavailable' | 'forbidden' | 'disposed') {
@@ -146,6 +146,12 @@ export class PipManager {
     if (method === 'reportDouyuWatchPlayback') return this.value.source?.platform === 'douyu' && value.role === this.value.streamId
     if (method === 'getStreamPlayback') return value.id === this.value.streamId
     if (method === 'reconnectDanmaku') return typeof value.room === 'string' && this.permitsRoom(senderId, value.room)
+    if (method === 'getDouyuDelivery') {
+      const context = this.state().sendContext
+      return !!context.room && !!context.accountId
+        && value.accountId === context.accountId
+        && typeof value.id === 'string'
+    }
     if (['activateDouyuRoom', 'sendComposedDouyuMessage', 'getDouyuRoomInsights', 'reportDouyuPlayback', 'getDanmakuRate', 'getDanmakuUserDetails'].includes(method)) {
       const room = this.state().sendContext.room
       return !!room && value.room === room

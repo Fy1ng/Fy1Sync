@@ -276,7 +276,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       onScreen.delete(latest.duplicateGroupId!)
     }
   }), [session])
-  useEffect(() => session.subscribeHuyaOverlayEvents((event) => {
+  useEffect(() => session.subscribeDanmakuOverlayEvents((event) => {
     const layer = layerRef.current
     if (!layer) return
     if (event.kind === 'retract') {
@@ -286,14 +286,37 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     }
     const target = layer.items.find((item) => item.data.id === event.id)
     if (!target) return
+    const previous = target.data
     const hadSelf = target.node.classList.contains('is-self')
     const nextSelf = Boolean(event.message.selfSent)
     target.data = event.message
     target.node.style.color = event.message.color || ''
+    let needsRefit = false
+    if (event.message.platform === 'bilibili') {
+      const hadEmotes = previous.emotes?.length ?? 0
+      const nextEmotes = event.message.emotes?.length ?? 0
+      if (nextEmotes !== hadEmotes || previous.text !== event.message.text) {
+        const existingBadge = target.node.querySelector('.danmaku-count')
+        target.node.replaceChildren()
+        fillBilibiliMessage(target.node, event.message.text, event.message)
+        if (existingBadge) target.node.appendChild(existingBadge)
+        needsRefit = true
+      }
+    } else {
+      const prevText = previous.douyin?.emoji?.fallback || previous.text
+      const nextText = event.message.douyin?.emoji?.fallback || event.message.text
+      if (prevText !== nextText) {
+        const existingBadge = target.node.querySelector('.danmaku-count')
+        target.node.textContent = nextText
+        if (existingBadge) target.node.appendChild(existingBadge)
+        needsRefit = true
+      }
+    }
     if (hadSelf !== nextSelf) {
       target.node.classList.toggle('is-self', nextSelf)
-      if (nextSelf) layer.refit(target)
+      needsRefit = true
     }
+    if (needsRefit) layer.refit(target)
     if (menuRef.current?.item === target) {
       setMenu((current) => current && current.item === target ? { ...current } : current)
     }
@@ -343,7 +366,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     if (scrolling.length > 0) {
       const spawned = layer.spawn(scrolling.map(entryFor), nowMs)
       for (const item of spawned) {
-        if (item.data.platform === 'huya') session.markHuyaOverlaySpawned(item.data.id)
+        session.markOverlaySpawned(item.data.id)
       }
     }
     layer.sweep()

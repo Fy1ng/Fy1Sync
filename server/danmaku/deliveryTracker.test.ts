@@ -64,4 +64,17 @@ describe('independent delivery evidence', () => {
     expect(tracker.list()).toHaveLength(2)
     expect(tracker.get(a)).toBeNull()
   })
+
+  it('notifies subscribeObserved listeners synchronously on unique room echo matches and clears listeners on clear()', () => {
+    const tracker = new DeliveryTracker({ now: () => 1_000, id: () => 'send-sub-1' })
+    const seen: Array<{ id: string; messageId: string | null; roomEcho: string }> = []
+    const off = tracker.subscribeObserved(evidence => { seen.push({ id: evidence.id, messageId: evidence.messageId, roomEcho: evidence.roomEcho }) })
+    const id = tracker.begin(input)
+    expect(tracker.observe(echo({ text: 'unrelated' }))).toBeNull()
+    expect(seen).toEqual([])
+    expect(tracker.observe(echo())).toBe(id)
+    expect(seen).toEqual([{ id: 'send-sub-1', messageId: 'c1', roomEcho: 'observed' }])
+    off()
+    tracker.clear()
+  })
 })

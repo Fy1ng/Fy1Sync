@@ -29,11 +29,12 @@ export function ComposerProvider({ children }: { children: React.ReactNode }): R
   const { draft, setDraft } = composer
   const douyuRoom = danmaku.room && /^[1-9]\d{0,11}$/.test(danmaku.room) ? danmaku.room : null
   const douyuUid = composer.account?.loggedIn ? composer.account.uid : null
+  const douyuAccountId = composer.account?.loggedIn ? composer.account.id : null
   const roomGeneration = danmaku.roomGeneration
   useEffect(() => {
-    session.setDouyuSelfAccount(douyuRoom, douyuUid)
-    return () => { session.setDouyuSelfAccount(null, null) }
-  }, [session, douyuRoom, douyuUid, roomGeneration])
+    session.setDouyuSelfAccount(douyuRoom, douyuUid, douyuAccountId)
+    return () => { session.setDouyuSelfAccount(null, null, null) }
+  }, [session, douyuRoom, douyuUid, douyuAccountId, roomGeneration])
   const reply = useCallback((user: string) => {
     let mention: string
     try { mention = buildReplyDraft(user, '') } catch (caught) { session.notice('warn', '回复对象无效，请检查用户名', caught); return }

@@ -19,6 +19,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { useErrorState } from '../ui/ErrorDetails'
 import { displayError, errorDetails, type ErrorDetails } from '../core/errorDetails'
 import { apiClient } from '../app/apiClient'
+import { useOptionalSession } from '../app/SessionContext'
 import { composeMessage, DEFAULT_MESSAGE_AFFIXES, MessageCompositionError, type MessageAffixes } from '../core/messageComposition'
 import type { DanmakuFeaturesSnapshot } from '../../electron/danmakuFeatures'
 import type { DeliveryEvidence } from '../../server/danmaku/deliveryTracker'
@@ -53,13 +54,15 @@ export function credentialProblem(missing: readonly string[]): string {
 }
 
 export function useStudioComposer({ connected, room }: { connected: boolean; room: string | null }) {
+  const session = useOptionalSession()
   const [account, setAccount] = useState<ActiveAccount | null>(null)
   const [loading, setLoading] = useState(true)
   const [accountError, setAccountError, accountErrorDetail] = useErrorState('')
   const [configurationError, setConfigurationError, configurationDetail] = useErrorState('')
   const [deliveryError, setDeliveryError, deliveryErrorDetail] = useErrorState('')
   const [draft, setDraftState] = useState('')
-  const [pending, setPending] = useState(false)
+  const [localPending, setLocalPending] = useState(false)
+  const [sessionPending, setSessionPending] = useState(() => session?.isPlatformSendPending('douyu') ?? false)
   const [notice, setNotice] = useState<DouyuMessageOutcome | null>(null)
   const [delivery, setDelivery] = useState<DeliveryEvidence | null>(null)
   const [nextAllowedAt, setNextAllowedAt] = useState<number | null>(null)
@@ -77,6 +80,15 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
   const inFlight = useRef<SendOperation | null>(null)
   const cooldown = useRef<number | null>(null)
   const deliveryWatch = useRef(0)
+
+  const syncCooldownFromSession = useCallback((accountId: string | null | undefined, targetRoom: string | null | undefined) => {
+    const shared = accountId && targetRoom ? (session?.getDouyuNextAllowedAt(accountId, targetRoom) ?? null) : null
+    const candidate = Math.max(cooldown.current ?? 0, shared ?? 0)
+    const active = candidate > Date.now() ? candidate : null
+    cooldown.current = active
+    setNextAllowedAt(active)
+    if (active !== null) setNow(Date.now())
+  }, [session])
 
   const resetContext = useCallback(() => {
     contextVersion.current++
@@ -149,6 +161,7 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
         || (displayedAccount.current !== null && displayedAccount.current.id !== next)
       if (changed) {
         // Invalidate a reply immediately, before the account metadata refresh resolves.
+        session?.invalidateDouyuAccountSession()
         resetContext()
         displayedAccount.current = null
         setAccount(null)
@@ -162,7 +175,10 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
       taskAccount.current = next
       const changed = (previous !== undefined && previous !== next)
         || (displayedAccount.current !== null && displayedAccount.current.id !== next)
-      if (changed) resetContext()
+      if (changed) {
+        session?.invalidateDouyuAccountSession()
+        resetContext()
+      }
       accountRevision.current++
       requestedAccounts = true
       applyAccountsSnapshot(snapshot)
@@ -193,7 +209,7 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
       unsubscribeLogin()
       window.removeEventListener('focus', refresh)
     }
-  }, [applyAccountsSnapshot, refreshAccounts, resetContext])
+  }, [applyAccountsSnapshot, refreshAccounts, resetContext, session])
 
   // Prefix and suffix: subscribe first, then read, and let a newer event win.
   useEffect(() => {
@@ -218,7 +234,7 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
       : accountError || (!account?.loggedIn ? '请在斗鱼账号中登录并设为当前账号'
         : account.busy ? '账号正在处理登录操作，请稍后发送'
           : account.canSend === false ? credentialProblem(account.missing) : null)
-  const key = JSON.stringify([connected, room, account?.id, account?.loggedIn, account?.busy, account?.canSend])
+  const key = JSON.stringify([room, account?.id, account?.loggedIn, account?.busy, account?.canSend])
   const currentContext = useRef({ key, account, room, problem })
   useLayoutEffect(() => {
     // The first account read finishing is not an account switch: a draft typed while it was
@@ -227,7 +243,25 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
     const firstRead = previous.account === null && previous.room === room && account !== null
     if (previous.key !== key && !firstRead) resetContext()
     currentContext.current = { key, account, room, problem }
-  }, [key, account, room, problem, resetContext])
+    syncCooldownFromSession(account?.id, room)
+  }, [key, account, room, problem, resetContext, syncCooldownFromSession])
+
+  useEffect(() => {
+    if (!session) return
+    setSessionPending(session.isPlatformSendPending('douyu'))
+    const releasePending = session.subscribePlatformSendPending((platform) => {
+      if (platform === 'douyu' && mounted.current) setSessionPending(session.isPlatformSendPending('douyu'))
+    })
+    const releaseCooldown = session.subscribeDouyuCooldown(() => {
+      if (!mounted.current) return
+      const current = currentContext.current
+      syncCooldownFromSession(current.account?.id, current.room)
+    })
+    return () => {
+      releasePending()
+      releaseCooldown()
+    }
+  }, [session, syncCooldownFromSession])
 
   const cooling = nextAllowedAt !== null && nextAllowedAt > now
   useEffect(() => {
@@ -278,12 +312,56 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
 
   const send = useCallback(async (text: string, mode: SendMode, fromDraft: boolean) => {
     const current = currentContext.current
-    if (!mounted.current || inFlight.current || current.problem || !current.account || !current.room
-      || (cooldown.current !== null && cooldown.current > Date.now()) || composed(text, mode).problem) return
-    const operation: SendOperation = { context: contextVersion.current, draftVersion: fromDraft ? draftVersion.current : null }
-    // Synchronous, so two clicks before React paints still dispatch only one IPC.
+    const composition = composed(text, mode)
+    const activeCooldown = Math.max(
+      cooldown.current ?? 0,
+      current.account && current.room ? (session?.getDouyuNextAllowedAt(current.account.id, current.room) ?? 0) : 0,
+    )
+    if (!mounted.current || inFlight.current || session?.isPlatformSendPending('douyu')
+      || current.problem || !current.account || !current.room
+      || activeCooldown > Date.now() || composition.problem || !composition.text) return
+
+    const opContext = contextVersion.current
+    const rawDraft = text
+    let postClearVersion: number | null = null
+    if (fromDraft) {
+      draftRef.current = ''
+      draftVersion.current++
+      postClearVersion = draftVersion.current
+      setDraftState('')
+    }
+    const restoreDraftIfUnchanged = () => {
+      if (!fromDraft || postClearVersion === null) return
+      if (!mounted.current || contextVersion.current !== opContext) return
+      if (draftVersion.current === postClearVersion && draftRef.current === '') {
+        draftRef.current = rawDraft
+        draftVersion.current++
+        setDraftState(rawDraft)
+      }
+    }
+
+    if (session) {
+      setNotice(null)
+      setDelivery(null)
+      setDeliveryError(null)
+      await session.submitDouyuSend({
+        accountId: current.account.id,
+        room: current.room,
+        rawText: text,
+        displayText: composition.text,
+        user: current.account.label,
+        color: 0,
+        mode,
+        onMessageLimit: (limit) => { if (mounted.current) setServerLimit(limit) },
+        onRejected: restoreDraftIfUnchanged,
+      })
+      return
+    }
+
+    const operation: SendOperation = { context: opContext, draftVersion: postClearVersion }
+    // Synchronous fallback when rendered without SessionProvider.
     inFlight.current = operation
-    setPending(true)
+    setLocalPending(true)
     setNotice(null)
     setDelivery(null)
     setDeliveryError(null)
@@ -302,17 +380,21 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
       setNextAllowedAt(deadline)
       setNow(Date.now())
       if (value.deliveryId) watchDelivery(accountId, current.room, value.deliveryId, operation, value)
-      if (value.status === 'succeeded' && operation.draftVersion !== null && operation.draftVersion === draftVersion.current) setDraft('')
+      if (value.status !== 'succeeded') restoreDraftIfUnchanged()
     } catch (caught) {
-      if (mounted.current && operation.context === contextVersion.current) setNotice({ status: 'waiting-user', message: UNCERTAIN, nextAllowedAt: null, detail: errorDetails(caught) })
+      if (mounted.current && operation.context === contextVersion.current) {
+        setNotice({ status: 'waiting-user', message: UNCERTAIN, nextAllowedAt: null, detail: errorDetails(caught) })
+        restoreDraftIfUnchanged()
+      }
     } finally {
       if (inFlight.current === operation) {
         inFlight.current = null
-        if (mounted.current) setPending(false)
+        if (mounted.current) setLocalPending(false)
       }
     }
-  }, [composed, setDraft, watchDelivery])
+  }, [composed, session, watchDelivery])
 
+  const pending = localPending || sessionPending
   const remaining = nextAllowedAt === null ? 0 : Math.max(0, Math.ceil((nextAllowedAt - now) / 1000))
   const blockedReason = problem || (pending ? '正在处理上一条发送…' : remaining > 0 ? `请在 ${remaining} 秒后发送` : null)
   const draftComposition = composed(draft, 'message')

@@ -20,7 +20,7 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
   }, [composer?.focusRequest])
 
   if (!composer || !composer.room) return null
-  const { account, accountFailure, connected, canEdit, maxLength, draft, draftLength, draftProblem, canSendDraft, notice, remaining, replyTarget, pending } = composer
+  const { account, accountFailure, connected, canEdit, maxLength, draft, draftLength, draftProblem, canSendDraft, remaining, replyTarget, pending } = composer
   const missingCsrf = account?.loggedIn === true && account.canSend === false
     && (account.missingCredentialFields?.includes('bili_jct')
       || account.detail?.code === 'bilibili-csrf-missing'
@@ -48,6 +48,11 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
     <form
       className="say has-emote"
       aria-label="哔哩哔哩弹幕发送"
+      onKeyDown={event => {
+        if (event.repeat && (event.key === 'Enter' || (event.key === ' ' && (event.target as HTMLElement | null)?.tagName === 'BUTTON'))) {
+          event.preventDefault()
+        }
+      }}
       onSubmit={event => {
         event.preventDefault()
         if (!composing.current) void composer.sendDraft()
@@ -138,13 +143,6 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
             : account && account.loginState !== 'authenticating'
               ? <ErrorText error={accountFailure ?? account.message} message={account.message} />
               : '正在检查账号'}
-        </p>
-      )}
-      {notice && (
-        <p className="say-note" data-state={notice.status} role="status">
-          {notice.status === 'accepted'
-            ? notice.message
-            : <ErrorText error={notice.detail ?? notice.diagnostic ?? notice.message} message={notice.message} />}
         </p>
       )}
     </form>

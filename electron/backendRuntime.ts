@@ -187,8 +187,12 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const pip = new PipManager({ createWindow: options.createPipWindow, source: id => streams.describe(id), sendContext: room => {
     const state = options.tasks?.snapshot()
     const id = options.accounts?.activeAccountId === verifiedAccountId ? verifiedAccountId : null
-    return { accountId: id, canAttempt: !!id && !!room && state?.currentRoom === room && state.runtime.foreground
-      && !state.runtime.locked && !state.runtime.suspended && !options.accounts?.isBusy(id) }
+    return {
+      accountId: id,
+      canAttempt: !!id && !!room && state?.currentRoom === room && state.runtime.foreground
+        && !state.runtime.locked && !state.runtime.suspended && !options.accounts?.isBusy(id),
+      nextAllowedAt: id && room ? (options.sender?.nextAllowedAt(id, room) ?? null) : null,
+    }
   } })
   let captureStore: PrivateJsonStore<CaptureSettings> | undefined
   let capture: MediaCapture
@@ -348,7 +352,23 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   }
   const inventory = options.tasks ? new DouyuInventoryService({ gateway: backpack, tasks: options.tasks, accountReady, resolveRoom: options.resolveRoom }) : undefined
   const gifts = options.tasks ? new DouyuGiftPlanService({ gateway: backpack, purchase, tasks: options.tasks, accountReady, resolveRoom: options.resolveRoom }) : undefined
-  api.register(createDanmakuHandlers({ features: options.danmaku, moderation, tasks: options.tasks, withAccount, openExternal: options.openExternal }))
+  api.register(createDanmakuHandlers({
+    features: options.danmaku,
+    moderation,
+    tasks: options.tasks,
+    withAccount,
+    openExternal: options.openExternal,
+    deliveryScope: context => {
+      const pipId = pip.windowId()
+      if (pipId === null || context?.senderId !== pipId) return null
+      const current = pip.state().sendContext
+      return { accountId: current.accountId, room: current.room }
+    },
+    onDouyuSendOutcome: info => {
+      api.publish({ topic: 'douyu-cooldown', data: info })
+      if (pip.windowId() !== null) api.publish({ topic: 'pip', data: pip.state() })
+    },
+  }))
   api.register(createInsightsHandlers({ insights, gateway: insightsGateway, update, withAccount, lifetime: lifetime.signal, readCache }))
   const captureChanged = async <T>(run: () => T | Promise<T>): Promise<T> => {
     try { return await run() } finally { api.publish({ topic: 'capture', data: capture.state() }) }
@@ -557,6 +577,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   if (cast) releases.push(cast.subscribe(data => api.publish({ topic: 'cast', data })))
   releases.push(streams.subscribe(data => api.publish({ topic: 'streams', data })), pip.subscribe(data => api.publish({ topic: 'pip', data })),
     options.danmaku.subscribe(data => api.publish({ topic: 'danmaku-preferences', data })),
+    options.danmaku.deliveries.subscribeObserved(evidence => api.publish({ topic: 'douyu-delivery', data: evidence })),
     insights.subscribe(data => api.publish({ topic: 'insights', data })),
     watch.subscribe(data => api.publish({ topic: 'douyu-watch', data })))
   let pipOwner: number | null = null

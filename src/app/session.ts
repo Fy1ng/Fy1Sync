@@ -63,12 +63,20 @@ import { apiClient } from './apiClient'
 import type { AppSettings, DanmakuSettings } from './settings'
 import { DEFAULT_SETTINGS, SETTINGS_KEY, loadSettings, readStoredSettings, saveSettings, youtubeResolveQuality } from './settings'
 import type { ShortcutAction, ShortcutBindings } from './shortcuts'
-import type { HuyaSendState } from '../core/huyaMessage'
+import type { HuyaMessageOutcome, HuyaSendState } from '../core/huyaMessage'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
+import type { DeliveryEvidence } from '../../server/danmaku/deliveryTracker'
+import type { DouyuMessageOutcome } from '../../server/douyu/types'
+import { roomEchoConfirmsSend } from '../core/douyuDelivery'
+import { BILIBILI_SEND_COOLDOWN_MS, type PlatformMessageOutcome } from '../core/bilibiliMessage'
+import type { DouyinMessageOutcome } from '../core/douyinMessage'
 
 export type HuyaOverlayEvent =
   | { kind: 'retract'; id: string }
   | { kind: 'upgrade'; id: string; message: DanmakuMessage }
+
+export type DanmakuOverlayEvent = HuyaOverlayEvent
+export type SendPlatform = 'douyu' | 'bilibili' | 'douyin' | 'huya'
 
 type PendingHuyaSend = {
   localId: string
@@ -80,6 +88,133 @@ type PendingHuyaSend = {
   expiresAt: number
   overlaySpawned: boolean
   timer: ReturnType<typeof setTimeout> | null
+}
+
+type PendingDouyuSend = {
+  localId: string
+  room: string
+  roomGeneration: number
+  accountId: string
+  accountSessionId: number
+  state: 'dispatching' | 'awaiting-echo' | 'accepted'
+  deliveryId: string | null
+  messageId: string | null
+  failureMessage: string
+  failureDetail?: ErrorDetails
+  createdAt: number
+  expiresAt: number
+  overlaySpawned: boolean
+  timer: ReturnType<typeof setTimeout> | null
+  pollTimer: ReturnType<typeof setTimeout> | null
+  settled: boolean
+  onRejected?: () => void
+}
+
+type PendingBilibiliSend = {
+  localId: string
+  room: string
+  roomGeneration: number
+  uid: string
+  accountSessionId: number
+  text: string
+  isEmote: boolean
+  state: 'dispatching' | 'accepted'
+  dmid: string | null
+  createdAt: number
+  expiresAt: number
+  overlaySpawned: boolean
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+type PendingDouyinSend = {
+  localId: string
+  room: string
+  roomGeneration: number
+  accountEpoch: number
+  state: 'dispatching' | 'accepted'
+  messageId: string | null
+  createdAt: number
+  expiresAt: number
+  overlaySpawned: boolean
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+type FinalizedEchoRecord = {
+  localId: string
+  room: string
+  roomGeneration: number
+  at: number
+}
+
+type FinalizedDouyuDeliveryRecord = {
+  localId: string
+  room: string
+  accountId: string
+  roomGeneration: number
+  at: number
+}
+
+type HeldDouyuEcho = {
+  deliveryId: string
+  accountId: string
+  room: string
+  roomGeneration: number
+  message: DanmakuMessage
+  timer: ReturnType<typeof setTimeout>
+}
+
+type HeldBilibiliEcho = {
+  localPendingId: string
+  dmid: string
+  room: string
+  roomGeneration: number
+  message: DanmakuMessage
+  timer: ReturnType<typeof setTimeout>
+}
+
+export interface SubmitDouyuSendInput {
+  accountId: string
+  room: string
+  rawText: string
+  displayText: string
+  user?: string
+  color?: number
+  mode: 'message' | 'repeat'
+  onMessageLimit?: (limit: number) => void
+  onRejected?: () => void
+}
+
+export interface SubmitBilibiliSendInput {
+  room: string
+  expectedUid: string
+  nickname?: string
+  text: string
+  displayText: string
+  dmType?: 1
+  emote?: import('../core/bilibiliMetadata').BilibiliEmote
+  reply?: { mid: string; dmid: string }
+  onRejected?: () => void
+  onRefreshAccount?: () => void
+}
+
+export interface SubmitDouyinSendInput {
+  room: string
+  expectedUid: string
+  nickname?: string
+  text: string
+  onRejected?: () => void
+  onRefreshAccount?: () => void
+}
+
+export interface SubmitHuyaSendInput {
+  room: string
+  expectedUid: string
+  expectedEpoch: number
+  nickname?: string
+  text: string
+  onNickname?: (nickname: string) => void
+  onRejected?: () => void
+  onRefreshAccount?: () => void
 }
 
 type HuyaEchoRecord = {
@@ -102,6 +237,21 @@ const HUYA_ECHO_MAX = 64
 const HUYA_DELIVERY_MAP_MAX = 256
 const SELF_CANDIDATE_MAX = 64
 const SELF_CANDIDATE_TTL_MS = 20_000
+const FINALIZED_ECHO_TTL_MS = 90_000
+const FINALIZED_ECHO_MAX = 256
+const HELD_ECHO_TTL_MS = 5_000
+const DOUYU_DELIVERY_POLL_MS = 2_500
+const DOUYU_OBSERVED_TTL_MS = 60_000
+const DOUYU_OBSERVED_MAX = 128
+const UNCERTAIN_SEND_MESSAGE = '未能确认发送结果。请先到官方直播间核对，不要重复发送。'
+
+function isOptimisticMessage(message: DanmakuMessage): boolean {
+  return Boolean(message.optimistic || message.optimisticHuya)
+}
+
+function isAwaitingDouyuRoomEcho(detail: unknown): boolean {
+  return Boolean(detail && typeof detail === 'object' && (detail as { awaitingRoomEcho?: unknown }).awaitingRoomEcho === true)
+}
 
 export interface DouyinSendHandle {
   room: string
@@ -631,24 +781,47 @@ export class Session {
   private readonly chatListeners = new Set<() => void>()
   private selfBilibiliIdentity: { room: string; uid: string; inFlight: boolean } | null = null
   private selfDouyuIdentity: { room: string; uid: string } | null = null
+  private douyuAccountSessionId = 0
+  private douyuActiveAccountId: string | null = null
+  private douyuActiveUid: string | null = null
+  private readonly douyuCooldowns = new Map<string, number>()
+  private readonly douyuCooldownListeners = new Set<() => void>()
+  private bilibiliAccountSessionId = 0
+  private bilibiliActiveUid: string | null = null
+  private bilibiliNextAllowedAtValue: number | null = null
+  private readonly bilibiliCooldownListeners = new Set<(nextAllowedAt: number | null) => void>()
   private douyinAccountEpoch = 1
+  private douyinNextAllowedAtValue: number | null = null
+  private readonly douyinCooldownListeners = new Set<(nextAllowedAt: number | null) => void>()
+  private sendOpSeq = 0
+  private readonly inFlightSendTokens = new Map<SendPlatform, number>()
+  private readonly sendPendingListeners = new Set<(platform: SendPlatform) => void>()
   private readonly activeDouyinSendHandles = new Set<DouyinSendHandle>()
   private readonly echoedDouyinMessageIds = new Set<string>()
   private readonly droppedDouyinCandidates = new Map<string, DroppedSelfCandidate>()
   private readonly echoedBilibiliDmids = new Set<string>()
   private readonly observedBilibiliDmids = new Set<string>()
   private readonly bilibiliEchoListeners = new Set<(event: { room: string; dmid: string }) => void>()
+  private readonly finalizedEchoKeys = new Map<string, FinalizedEchoRecord>()
+  private readonly finalizedDouyuDeliveries = new Map<string, FinalizedDouyuDeliveryRecord>()
+  private readonly pendingDouyuSends = new Map<string, PendingDouyuSend>()
+  private readonly observedDouyuDeliveries = new Map<string, { evidence: DeliveryEvidence; storedAt: number }>()
+  private readonly douyuMessageIdToDelivery = new Map<string, { deliveryId: string; accountId: string; room: string; observedAt: number }>()
+  private readonly heldDouyuEchoes = new Map<string, HeldDouyuEcho>()
+  private readonly pendingBilibiliSends = new Map<string, PendingBilibiliSend>()
+  private readonly heldBilibiliEchoes = new Map<string, HeldBilibiliEcho>()
+  private readonly pendingDouyinSends = new Map<string, PendingDouyinSend>()
   private huyaAccountEpochValue: number | null = null
   private huyaNextAllowedAtValue: number | null = null
   private huyaAccountSessionId = 0
   private huyaIdentityUid: string | null = null
-  private huyaRoomNotice: { room: string; roomGeneration: number; accountSessionId: number; notice: import('../core/huyaMessage').HuyaMessageOutcome & { detail?: ErrorDetails } } | null = null
+  private huyaRoomNotice: { room: string; roomGeneration: number; accountSessionId: number; notice: HuyaMessageOutcome & { detail?: ErrorDetails } } | null = null
   private releaseLoginEvents: (() => void) | null = null
   private releaseDouyinLoginEvent: (() => void) | null = null
   private readonly huyaAccountListeners = new Set<(epoch: number) => void>()
   private readonly huyaCooldownListeners = new Set<(nextAllowedAt: number | null) => void>()
   private readonly huyaNoticeListeners = new Set<() => void>()
-  private readonly huyaOverlayListeners = new Set<(event: HuyaOverlayEvent) => void>()
+  private readonly huyaOverlayListeners = new Set<(event: DanmakuOverlayEvent) => void>()
   private readonly pendingImmediateOverlay: DanmakuMessage[] = []
   private readonly pendingHuyaSends = new Map<string, PendingHuyaSend>()
   private readonly huyaDeliveryToLocal = new Map<number, { localId: string; accountEpoch: number }>()
@@ -980,6 +1153,10 @@ export class Session {
         if (typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 1) {
           this.advanceHuyaAccountEpoch(epoch)
         }
+      } else if (event.topic === 'douyu-delivery' && event.data && typeof event.data === 'object') {
+        this.ingestDouyuDelivery(event.data)
+      } else if (event.topic === 'douyu-cooldown' && event.data && typeof event.data === 'object') {
+        this.ingestDouyuCooldown(event.data)
       }
     })
     this.releaseLoginEvents = subscribeLoginStateChanged(({ platforms, action }) => {
@@ -990,10 +1167,18 @@ export class Session {
           this.huyaIdentityUid = null
           this.droppedHuyaCandidates.clear()
           this.clearHuyaRoomNotice()
+          this.clearInFlightSend('huya')
+          for (const pending of [...this.pendingHuyaSends.values()]) {
+            if (pending.status === 'accepted') this.finalizeHuyaOptimisticSend(pending.localId)
+            else this.retractHuyaOptimisticSend(pending.localId)
+          }
         }
       }
       if (!platforms || platforms.includes('douyu')) {
-        if (action === 'logout' || action === 'account') this.selfDouyuIdentity = null
+        if (action === 'logout' || action === 'account') this.invalidateDouyuAccountSession()
+      }
+      if (!platforms || platforms.includes('bilibili')) {
+        if (action === 'logout' || action === 'account' || action === 'login') this.invalidateBilibiliAccountSession()
       }
       if (!platforms || platforms.includes('douyin')) {
         this.clearDouyinSelfHistory()
@@ -7967,7 +8152,16 @@ export class Session {
           }
         }
         else if (event === 'error') {
-          this.retractHuyaOptimisticOnDisconnect()
+          const currentRoom = this.danmakuState.room
+          if (currentRoom?.startsWith('huya:')) {
+            this.retractHuyaOptimisticOnDisconnect()
+          } else if (currentRoom?.startsWith('bilibili:')) {
+            this.finalizeAcceptedOnDisconnect('bilibili')
+          } else if (currentRoom?.startsWith('douyin:')) {
+            this.finalizeAcceptedOnDisconnect('douyin')
+          } else if (currentRoom && /^[1-9]\d{0,11}$/.test(currentRoom)) {
+            this.finalizeAcceptedOnDisconnect('douyu')
+          }
           this.danmakuState = { ...this.danmakuState, connected: false, huyaOnTv: null, bilibiliSuperChats: undefined, error: '弹幕连接中断，正在重试', errorDetail: errorDetails(data) }
           this.notify()
         }
@@ -8052,7 +8246,7 @@ export class Session {
     this.droppedDouyinCandidates.clear()
     this.echoedBilibiliDmids.clear()
     this.observedBilibiliDmids.clear()
-    this.clearHuyaOptimisticRoomState()
+    this.clearAllOptimisticRoomState()
     for (const listener of this.chatListeners) listener()
     this.danmakuState = { connected: false, room: null, error: null, pending: 0, dropped: 0 }
     this.notify()
@@ -8139,20 +8333,142 @@ export class Session {
     return () => this.huyaOverlayListeners.delete(listener)
   }
 
-  private emitHuyaOverlayEvent(event: HuyaOverlayEvent): void {
+  subscribeDanmakuOverlayEvents(listener: (event: DanmakuOverlayEvent) => void): () => void {
+    return this.subscribeHuyaOverlayEvents(listener)
+  }
+
+  private emitHuyaOverlayEvent(event: DanmakuOverlayEvent): void {
     for (const listener of this.huyaOverlayListeners) {
       try { listener(event) } catch { /* Keep session resilient to subscriber errors. */ }
     }
   }
 
+  isPlatformSendPending(platform: SendPlatform): boolean {
+    return this.inFlightSendTokens.has(platform)
+  }
+
+  subscribePlatformSendPending(listener: (platform: SendPlatform) => void): () => void {
+    this.sendPendingListeners.add(listener)
+    return () => this.sendPendingListeners.delete(listener)
+  }
+
+  private notifySendPending(platform: SendPlatform): void {
+    for (const listener of this.sendPendingListeners) {
+      try { listener(platform) } catch { /* Ignore subscriber errors. */ }
+    }
+  }
+
+  private beginInFlightSend(platform: SendPlatform): number | null {
+    if (this.inFlightSendTokens.has(platform)) return null
+    const token = ++this.sendOpSeq
+    this.inFlightSendTokens.set(platform, token)
+    this.notifySendPending(platform)
+    return token
+  }
+
+  private endInFlightSend(platform: SendPlatform, token: number): void {
+    if (this.inFlightSendTokens.get(platform) !== token) return
+    this.inFlightSendTokens.delete(platform)
+    this.notifySendPending(platform)
+  }
+
+  private clearInFlightSend(platform: SendPlatform): void {
+    if (!this.inFlightSendTokens.delete(platform)) return
+    this.notifySendPending(platform)
+  }
+
+  getDouyuNextAllowedAt(accountId: string, room: string): number | null {
+    if (!accountId || !room) return null
+    const key = `${accountId}:${room}`
+    const until = this.douyuCooldowns.get(key)
+    if (until === undefined) return null
+    if (until <= this.now()) {
+      this.douyuCooldowns.delete(key)
+      return null
+    }
+    return until
+  }
+
+  syncDouyuCooldown(accountId: string, room: string, nextAllowedAt: number | null | undefined): number | null {
+    if (!accountId || !room) return null
+    const key = `${accountId}:${room}`
+    if (typeof nextAllowedAt === 'number' && Number.isFinite(nextAllowedAt) && nextAllowedAt > this.now()) {
+      const next = Math.max(this.douyuCooldowns.get(key) ?? 0, nextAllowedAt)
+      if (next !== this.douyuCooldowns.get(key)) {
+        if (this.douyuCooldowns.size >= 64) {
+          const oldest = this.douyuCooldowns.keys().next().value
+          if (oldest !== undefined) this.douyuCooldowns.delete(oldest)
+        }
+        this.douyuCooldowns.set(key, next)
+        for (const listener of this.douyuCooldownListeners) {
+          try { listener() } catch { /* Ignore subscriber errors. */ }
+        }
+      }
+    }
+    return this.getDouyuNextAllowedAt(accountId, room)
+  }
+
+  subscribeDouyuCooldown(listener: () => void): () => void {
+    this.douyuCooldownListeners.add(listener)
+    return () => this.douyuCooldownListeners.delete(listener)
+  }
+
+  get bilibiliNextAllowedAt(): number | null {
+    return this.bilibiliNextAllowedAtValue !== null && this.bilibiliNextAllowedAtValue > this.now()
+      ? this.bilibiliNextAllowedAtValue
+      : null
+  }
+
+  syncBilibiliCooldown(nextAllowedAt: number | null | undefined): number | null {
+    if (typeof nextAllowedAt === 'number' && Number.isFinite(nextAllowedAt) && nextAllowedAt > this.now()) {
+      const next = Math.max(this.bilibiliNextAllowedAtValue ?? 0, nextAllowedAt)
+      if (next !== this.bilibiliNextAllowedAtValue) {
+        this.bilibiliNextAllowedAtValue = next
+        for (const listener of this.bilibiliCooldownListeners) {
+          try { listener(next) } catch { /* Ignore subscriber errors. */ }
+        }
+      }
+    }
+    return this.bilibiliNextAllowedAt
+  }
+
+  subscribeBilibiliCooldown(listener: (nextAllowedAt: number | null) => void): () => void {
+    this.bilibiliCooldownListeners.add(listener)
+    return () => this.bilibiliCooldownListeners.delete(listener)
+  }
+
+  get douyinNextAllowedAt(): number | null {
+    return this.douyinNextAllowedAtValue !== null && this.douyinNextAllowedAtValue > this.now()
+      ? this.douyinNextAllowedAtValue
+      : null
+  }
+
+  syncDouyinCooldown(nextAllowedAt: number | null | undefined): number | null {
+    if (typeof nextAllowedAt === 'number' && Number.isFinite(nextAllowedAt) && nextAllowedAt > this.now()) {
+      const next = Math.max(this.douyinNextAllowedAtValue ?? 0, nextAllowedAt)
+      if (next !== this.douyinNextAllowedAtValue) {
+        this.douyinNextAllowedAtValue = next
+        for (const listener of this.douyinCooldownListeners) {
+          try { listener(next) } catch { /* Ignore subscriber errors. */ }
+        }
+      }
+    }
+    return this.douyinNextAllowedAt
+  }
+
+  subscribeDouyinCooldown(listener: (nextAllowedAt: number | null) => void): () => void {
+    this.douyinCooldownListeners.add(listener)
+    return () => this.douyinCooldownListeners.delete(listener)
+  }
+
   private trimChatLog(list: DanmakuMessage[]): DanmakuMessage[] {
     // Keep temporary optimistic items outside the real-history quota so a failed send never evicts a real row.
     let realCount = 0
-    for (const item of list) if (!item.optimisticHuya) realCount++
+    for (const item of list) if (!isOptimisticMessage(item)) realCount++
     if (realCount <= CHAT_HISTORY_LIMIT) return list
     let drop = realCount - CHAT_HISTORY_LIMIT
     return list.filter(item => {
-      if (!item.optimisticHuya && drop > 0) {
+      if (!isOptimisticMessage(item) && drop > 0) {
         drop--
         return false
       }
@@ -8160,9 +8476,209 @@ export class Session {
     })
   }
 
+  private pruneFinalizedEchoKeys(): void {
+    const now = this.now()
+    for (const [key, entry] of this.finalizedEchoKeys) {
+      if (now >= entry.at && now - entry.at < FINALIZED_ECHO_TTL_MS) break
+      this.finalizedEchoKeys.delete(key)
+    }
+    for (const [key, entry] of this.finalizedDouyuDeliveries) {
+      if (now >= entry.at && now - entry.at < FINALIZED_ECHO_TTL_MS) break
+      this.finalizedDouyuDeliveries.delete(key)
+    }
+  }
+
+  private rememberFinalizedEchoKey(key: string, localId: string, room: string, roomGeneration = this.danmakuGeneration): void {
+    this.pruneFinalizedEchoKeys()
+    if (this.finalizedEchoKeys.has(key)) this.finalizedEchoKeys.delete(key)
+    while (this.finalizedEchoKeys.size >= FINALIZED_ECHO_MAX) {
+      const oldest = this.finalizedEchoKeys.keys().next().value
+      if (oldest === undefined) break
+      this.finalizedEchoKeys.delete(oldest)
+    }
+    this.finalizedEchoKeys.set(key, { localId, room, roomGeneration, at: this.now() })
+  }
+
+  private rememberFinalizedDouyuDelivery(deliveryId: string, record: FinalizedDouyuDeliveryRecord): void {
+    this.pruneFinalizedEchoKeys()
+    if (this.finalizedDouyuDeliveries.has(deliveryId)) this.finalizedDouyuDeliveries.delete(deliveryId)
+    while (this.finalizedDouyuDeliveries.size >= DOUYU_OBSERVED_MAX) {
+      const oldest = this.finalizedDouyuDeliveries.keys().next().value
+      if (oldest === undefined) break
+      this.finalizedDouyuDeliveries.delete(oldest)
+    }
+    this.finalizedDouyuDeliveries.set(deliveryId, record)
+  }
+
+  private upgradeFinalizedEchoRow(key: string, activeRoom: string, realMessage: DanmakuMessage): boolean {
+    this.pruneFinalizedEchoKeys()
+    const record = this.finalizedEchoKeys.get(key)
+    if (!record || record.room !== activeRoom || record.roomGeneration !== this.danmakuGeneration) return false
+    const merge = (existing: DanmakuMessage): DanmakuMessage => {
+      const merged: DanmakuMessage = {
+        ...existing,
+        ...realMessage,
+        id: existing.id,
+        text: realMessage.text || existing.text,
+        user: realMessage.user || existing.user,
+        color: realMessage.color || existing.color,
+        selfSent: true,
+      }
+      delete merged.optimistic
+      delete merged.optimisticHuya
+      return merged
+    }
+    let upgraded: DanmakuMessage | null = null
+    const index = this.chatLog.findIndex(item => item.id === record.localId)
+    if (index >= 0) {
+      const copy = this.chatLog.slice()
+      upgraded = merge(copy[index]!)
+      copy[index] = upgraded
+      this.chatLog = copy
+      for (const listener of this.chatListeners) listener()
+    }
+    for (let i = 0; i < this.pendingImmediateOverlay.length; i++) {
+      if (this.pendingImmediateOverlay[i]!.id === record.localId) {
+        const next = upgraded ?? merge(this.pendingImmediateOverlay[i]!)
+        this.pendingImmediateOverlay[i] = next
+        upgraded = next
+      }
+    }
+    if (upgraded) {
+      this.emitHuyaOverlayEvent({ kind: 'upgrade', id: record.localId, message: upgraded })
+    }
+    return true
+  }
+
+  private retractOptimisticLocalId(localId: string, options: { keepOverlay?: boolean } = {}): void {
+    const overlayIndex = this.pendingImmediateOverlay.findIndex(item => item.id === localId)
+    if (overlayIndex >= 0) this.pendingImmediateOverlay.splice(overlayIndex, 1)
+
+    const beforeLength = this.chatLog.length
+    if (beforeLength > 0) {
+      const filtered = this.chatLog.filter(item => item.id !== localId)
+      if (filtered.length !== beforeLength) {
+        this.chatLog = filtered
+        for (const listener of this.chatListeners) listener()
+      }
+    }
+    if (!options.keepOverlay) {
+      this.emitHuyaOverlayEvent({ kind: 'retract', id: localId })
+    }
+  }
+
+  private commitOptimisticWithReal(
+    localId: string,
+    overlaySpawned: boolean,
+    realMessage: DanmakuMessage,
+    finalizedKey?: string,
+    room?: string,
+  ): DanmakuMessage {
+    const pendingIdx = this.pendingImmediateOverlay.findIndex(item => item.id === localId)
+    if (pendingIdx >= 0) this.pendingImmediateOverlay.splice(pendingIdx, 1)
+
+    const tempIndex = this.chatLog.findIndex(item => item.id === localId)
+    const existing = tempIndex >= 0 ? this.chatLog[tempIndex]! : null
+    const finalMessage: DanmakuMessage = {
+      ...(existing ?? {}),
+      ...realMessage,
+      id: localId,
+      text: realMessage.text || existing?.text || '',
+      user: realMessage.user || existing?.user || '',
+      color: realMessage.color || existing?.color || colorForIndex(0),
+      selfSent: true,
+    }
+    delete finalMessage.optimistic
+    delete finalMessage.optimisticHuya
+
+    if (tempIndex >= 0) {
+      const copy = this.chatLog.slice()
+      copy[tempIndex] = finalMessage
+      this.chatLog = this.trimChatLog(copy)
+    } else {
+      this.chatLog = this.trimChatLog(this.chatLog.concat(finalMessage))
+    }
+    this.chatTotal += 1
+    if (finalizedKey && room) {
+      this.rememberFinalizedEchoKey(finalizedKey, localId, room)
+    }
+    if (overlaySpawned || this.spawnedRealHuyaIds.has(localId)) {
+      this.emitHuyaOverlayEvent({ kind: 'upgrade', id: localId, message: finalMessage })
+    } else {
+      this.pendingImmediateOverlay.push(finalMessage)
+    }
+    for (const listener of this.chatListeners) listener()
+    return finalMessage
+  }
+
+  private finalizeOptimisticAsPermanent(localId: string, finalizedKey?: string, room?: string): boolean {
+    const tempIndex = this.chatLog.findIndex(item => item.id === localId && isOptimisticMessage(item))
+    if (tempIndex < 0) return false
+    const current = this.chatLog[tempIndex]!
+    const permanent: DanmakuMessage = { ...current, selfSent: true }
+    delete permanent.optimistic
+    delete permanent.optimisticHuya
+    const copy = this.chatLog.slice()
+    copy[tempIndex] = permanent
+    this.chatLog = this.trimChatLog(copy)
+    this.chatTotal += 1
+    for (let i = 0; i < this.pendingImmediateOverlay.length; i++) {
+      if (this.pendingImmediateOverlay[i]!.id === localId) {
+        this.pendingImmediateOverlay[i] = permanent
+      }
+    }
+    if (finalizedKey && room) {
+      this.rememberFinalizedEchoKey(finalizedKey, localId, room)
+    }
+    for (const listener of this.chatListeners) listener()
+    return true
+  }
+
+  private settleOptimisticAgainstCommittedReal(
+    localId: string,
+    overlaySpawned: boolean,
+    realRowIndex: number,
+    finalizedKey?: string,
+    room?: string,
+  ): void {
+    const existingRow = this.chatLog[realRowIndex]
+    if (!existingRow) return
+    const wasSelf = Boolean(existingRow.selfSent)
+    const upgradedRow = wasSelf ? existingRow : { ...existingRow, selfSent: true }
+    if (!wasSelf) {
+      const copy = this.chatLog.slice()
+      copy[realRowIndex] = upgradedRow
+      this.chatLog = copy
+      for (const listener of this.chatListeners) listener()
+    }
+    if (finalizedKey && room) {
+      this.rememberFinalizedEchoKey(finalizedKey, upgradedRow.id, room)
+    }
+    if (this.spawnedRealHuyaIds.has(upgradedRow.id)) {
+      if (!wasSelf) this.emitHuyaOverlayEvent({ kind: 'upgrade', id: upgradedRow.id, message: upgradedRow })
+      this.retractOptimisticLocalId(localId)
+      return
+    }
+    const queuedRealIdx = this.pendingImmediateOverlay.findIndex(item => item.id === upgradedRow.id)
+    if (queuedRealIdx >= 0) {
+      if (overlaySpawned || this.spawnedRealHuyaIds.has(localId)) {
+        this.pendingImmediateOverlay.splice(queuedRealIdx, 1)
+        this.retractOptimisticLocalId(localId, { keepOverlay: true })
+        this.emitHuyaOverlayEvent({ kind: 'upgrade', id: localId, message: upgradedRow })
+      } else {
+        this.retractOptimisticLocalId(localId)
+      }
+      return
+    }
+    this.retractOptimisticLocalId(localId, { keepOverlay: true })
+    this.emitHuyaOverlayEvent({ kind: 'upgrade', id: localId, message: upgradedRow })
+  }
+
   private retractHuyaOptimisticOnDisconnect(): void {
-    const ids = [...this.pendingHuyaSends.keys()]
-    for (const id of ids) this.retractHuyaOptimisticSend(id)
+    for (const pending of [...this.pendingHuyaSends.values()]) {
+      if (pending.status === 'accepted') this.finalizeHuyaOptimisticSend(pending.localId)
+      else this.retractHuyaOptimisticSend(pending.localId)
+    }
     this.huyaDeliveryToLocal.clear()
     this.localIdToHuyaDeliveryToken.clear()
     this.droppedHuyaCandidates.clear()
@@ -8171,12 +8687,55 @@ export class Session {
     this.spawnedRealHuyaIds.clear()
   }
 
-  private clearHuyaOptimisticRoomState(): void {
-    const ids = [...this.pendingHuyaSends.keys()]
+  private finalizeAcceptedOnDisconnect(platform: 'douyu' | 'bilibili' | 'douyin'): void {
+    if (platform === 'douyu') {
+      for (const pending of [...this.pendingDouyuSends.values()]) {
+        if (pending.state === 'accepted') this.finalizeDouyuOptimisticSend(pending.localId)
+      }
+    } else if (platform === 'bilibili') {
+      for (const pending of [...this.pendingBilibiliSends.values()]) {
+        if (pending.state === 'accepted') this.finalizeBilibiliOptimisticSend(pending.localId)
+      }
+    } else if (platform === 'douyin') {
+      for (const pending of [...this.pendingDouyinSends.values()]) {
+        if (pending.state === 'accepted') this.finalizeDouyinOptimisticSend(pending.localId)
+      }
+    }
+  }
+
+  private clearAllOptimisticRoomState(): void {
+    const ids = [
+      ...this.pendingHuyaSends.keys(),
+      ...this.pendingDouyuSends.keys(),
+      ...this.pendingBilibiliSends.keys(),
+      ...this.pendingDouyinSends.keys(),
+    ]
     for (const pending of this.pendingHuyaSends.values()) {
       if (pending.timer !== null) clearTimeout(pending.timer)
     }
     this.pendingHuyaSends.clear()
+    for (const pending of this.pendingDouyuSends.values()) {
+      pending.settled = true
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      if (pending.pollTimer !== null) clearTimeout(pending.pollTimer)
+    }
+    this.pendingDouyuSends.clear()
+    for (const held of this.heldDouyuEchoes.values()) clearTimeout(held.timer)
+    this.heldDouyuEchoes.clear()
+    this.observedDouyuDeliveries.clear()
+    this.douyuMessageIdToDelivery.clear()
+    for (const pending of this.pendingBilibiliSends.values()) {
+      if (pending.timer !== null) clearTimeout(pending.timer)
+    }
+    this.pendingBilibiliSends.clear()
+    for (const held of this.heldBilibiliEchoes.values()) clearTimeout(held.timer)
+    this.heldBilibiliEchoes.clear()
+    for (const pending of this.pendingDouyinSends.values()) {
+      if (pending.timer !== null) clearTimeout(pending.timer)
+    }
+    this.pendingDouyinSends.clear()
+    this.finalizedEchoKeys.clear()
+    this.finalizedDouyuDeliveries.clear()
     this.pendingImmediateOverlay.length = 0
     this.huyaDeliveryToLocal.clear()
     this.localIdToHuyaDeliveryToken.clear()
@@ -8184,6 +8743,9 @@ export class Session {
     this.huyaEchoStates.clear()
     this.localIdToHuyaEchoKey.clear()
     this.spawnedRealHuyaIds.clear()
+    for (const platform of [...this.inFlightSendTokens.keys()]) {
+      this.clearInFlightSend(platform)
+    }
     if (this.huyaRoomNotice) {
       this.huyaRoomNotice = null
       for (const listener of this.huyaNoticeListeners) {
@@ -8191,6 +8753,36 @@ export class Session {
       }
     }
     for (const id of ids) this.emitHuyaOverlayEvent({ kind: 'retract', id })
+  }
+
+  invalidateDouyuAccountSession(): void {
+    this.douyuAccountSessionId++
+    this.selfDouyuIdentity = null
+    this.douyuActiveAccountId = null
+    this.douyuActiveUid = null
+    this.clearInFlightSend('douyu')
+    for (const pending of [...this.pendingDouyuSends.values()]) {
+      if (pending.state === 'accepted') this.finalizeDouyuOptimisticSend(pending.localId)
+      else this.retractDouyuOptimisticSend(pending.localId)
+    }
+    this.releaseAllHeldDouyuEchoes()
+  }
+
+  invalidateBilibiliAccountSession(): void {
+    this.bilibiliAccountSessionId++
+    this.selfBilibiliIdentity = null
+    this.bilibiliActiveUid = null
+    if (this.bilibiliNextAllowedAtValue !== null) {
+      this.bilibiliNextAllowedAtValue = null
+      for (const listener of this.bilibiliCooldownListeners) {
+        try { listener(null) } catch { /* Ignore subscriber errors. */ }
+      }
+    }
+    this.clearInFlightSend('bilibili')
+    for (const pending of [...this.pendingBilibiliSends.values()]) {
+      if (pending.state === 'accepted') this.finalizeBilibiliOptimisticSend(pending.localId)
+      else this.retractBilibiliOptimisticSend(pending.localId)
+    }
   }
 
   advanceHuyaAccountEpoch(epoch: number): boolean {
@@ -8204,6 +8796,7 @@ export class Session {
       this.localIdToHuyaDeliveryToken.clear()
       this.droppedHuyaCandidates.clear()
       this.clearHuyaRoomNotice()
+      this.clearInFlightSend('huya')
     } else {
       for (const [token, entry] of this.huyaDeliveryToLocal) {
         if (entry.accountEpoch !== epoch) {
@@ -8216,7 +8809,10 @@ export class Session {
       }
     }
     for (const pending of [...this.pendingHuyaSends.values()]) {
-      if (pending.accountEpoch !== epoch) this.retractHuyaOptimisticSend(pending.localId)
+      if (pending.accountEpoch !== epoch) {
+        if (pending.status === 'accepted') this.finalizeHuyaOptimisticSend(pending.localId)
+        else this.retractHuyaOptimisticSend(pending.localId)
+      }
     }
     for (const [key, echo] of [...this.huyaEchoStates.entries()]) {
       if (echo.accountEpoch !== epoch) {
@@ -8270,18 +8866,30 @@ export class Session {
     }
   }
 
+  private finalizeHuyaOptimisticSend(localId: string): void {
+    const pending = this.pendingHuyaSends.get(localId)
+    if (!pending) return
+    if (pending.timer !== null) clearTimeout(pending.timer)
+    this.pendingHuyaSends.delete(localId)
+    const finalizedKey = pending.echoKey ? `huya:${pending.room}:${pending.accountEpoch}:${pending.echoKey}` : undefined
+    this.finalizeOptimisticAsPermanent(localId, finalizedKey, pending.room)
+  }
+
   private schedulePendingHuyaExpiry(pending: PendingHuyaSend): void {
     if (pending.timer !== null) clearTimeout(pending.timer)
     const delay = Math.max(0, pending.expiresAt - this.now())
     pending.timer = setTimeout(() => {
       pending.timer = null
-      if (this.pendingHuyaSends.get(pending.localId) === pending) {
-        this.retractHuyaOptimisticSend(pending.localId)
-      }
+      if (this.pendingHuyaSends.get(pending.localId) !== pending) return
+      if (pending.status === 'accepted') this.finalizeHuyaOptimisticSend(pending.localId)
+      else this.retractHuyaOptimisticSend(pending.localId)
     }, delay)
   }
 
-  beginHuyaOptimisticSend(input: { room: string; text: string; user?: string; accountEpoch: number }): string | null {
+  beginHuyaOptimisticSend(
+    input: { room: string; text: string; user?: string; accountEpoch: number },
+    options: { disablePendingTtl?: boolean } = {},
+  ): string | null {
     if (!input.room.startsWith('huya:') || this.danmakuState.room !== input.room) return null
     if (!Number.isSafeInteger(input.accountEpoch) || input.accountEpoch < 1) return null
     if (this.huyaAccountEpochValue !== null && input.accountEpoch !== this.huyaAccountEpochValue) return null
@@ -8292,7 +8900,8 @@ export class Session {
     while (this.pendingHuyaSends.size >= HUYA_OPTIMISTIC_MAX) {
       const oldest = this.pendingHuyaSends.values().next().value
       if (!oldest) break
-      this.retractHuyaOptimisticSend(oldest.localId)
+      if (oldest.status === 'accepted') this.finalizeHuyaOptimisticSend(oldest.localId)
+      else this.retractHuyaOptimisticSend(oldest.localId)
     }
 
     const now = this.now()
@@ -8305,6 +8914,7 @@ export class Session {
       color: colorForIndex(0),
       platform: 'huya',
       selfSent: true,
+      optimistic: true,
       optimisticHuya: true,
       scheduleTime: snapshot?.currentTime ?? this.timeline.playhead,
       room: input.room,
@@ -8322,7 +8932,7 @@ export class Session {
       timer: null,
     }
     this.pendingHuyaSends.set(localId, pending)
-    this.schedulePendingHuyaExpiry(pending)
+    if (!options.disablePendingTtl) this.schedulePendingHuyaExpiry(pending)
 
     // Temporary optimistic items are kept outside CHAT_HISTORY_LIMIT and NOT counted in chatTotal.
     this.chatLog = this.chatLog.concat(message)
@@ -8337,32 +8947,29 @@ export class Session {
       if (pending.timer !== null) clearTimeout(pending.timer)
       this.pendingHuyaSends.delete(localId)
     }
-    const overlayIndex = this.pendingImmediateOverlay.findIndex(item => item.id === localId)
-    if (overlayIndex >= 0) this.pendingImmediateOverlay.splice(overlayIndex, 1)
-
-    const beforeLength = this.chatLog.length
-    if (beforeLength > 0) {
-      const filtered = this.chatLog.filter(item => item.id !== localId)
-      if (filtered.length !== beforeLength) {
-        this.chatLog = filtered
-        for (const listener of this.chatListeners) listener()
-      }
-    }
-    if (!options.keepOverlay) {
-      this.emitHuyaOverlayEvent({ kind: 'retract', id: localId })
-    }
+    this.retractOptimisticLocalId(localId, options)
   }
 
   /** Reported by DanmakuStage ONLY for items that ScrollingLayer.spawn actually placed into a lane. */
-  markHuyaOverlaySpawned(messageId: string): void {
-    const pending = this.pendingHuyaSends.get(messageId)
-    if (pending) pending.overlaySpawned = true
+  markOverlaySpawned(messageId: string): void {
+    const huyaPending = this.pendingHuyaSends.get(messageId)
+    if (huyaPending) huyaPending.overlaySpawned = true
+    const douyuPending = this.pendingDouyuSends.get(messageId)
+    if (douyuPending) douyuPending.overlaySpawned = true
+    const bilibiliPending = this.pendingBilibiliSends.get(messageId)
+    if (bilibiliPending) bilibiliPending.overlaySpawned = true
+    const douyinPending = this.pendingDouyinSends.get(messageId)
+    if (douyinPending) douyinPending.overlaySpawned = true
     this.rememberBoundedSet(this.spawnedRealHuyaIds, messageId, HUYA_DELIVERY_MAP_MAX)
     const compositeKey = this.localIdToHuyaEchoKey.get(messageId)
     if (compositeKey) {
       const echo = this.huyaEchoStates.get(compositeKey)
       if (echo && echo.localDanmakuId === messageId) echo.overlaySpawned = true
     }
+  }
+
+  markHuyaOverlaySpawned(messageId: string): void {
+    this.markOverlaySpawned(messageId)
   }
 
   private commitMatchedHuyaPending(
@@ -8378,19 +8985,25 @@ export class Session {
       const queuedIdx = overlayOut.findIndex(item => item.id === pending.localId)
       if (queuedIdx >= 0) overlayOut.splice(queuedIdx, 1)
     }
+    const cleanFinal: DanmakuMessage = { ...finalMessage, selfSent: true }
+    delete cleanFinal.optimistic
+    delete cleanFinal.optimisticHuya
     const tempIndex = this.chatLog.findIndex(item => item.id === pending.localId)
     if (tempIndex >= 0) {
       const copy = this.chatLog.slice()
-      copy[tempIndex] = finalMessage
+      copy[tempIndex] = cleanFinal
       this.chatLog = this.trimChatLog(copy)
     } else {
-      this.chatLog = this.trimChatLog(this.chatLog.concat(finalMessage))
+      this.chatLog = this.trimChatLog(this.chatLog.concat(cleanFinal))
     }
     this.chatTotal += 1
+    if (pending.echoKey) {
+      this.rememberFinalizedEchoKey(`huya:${pending.room}:${pending.accountEpoch}:${pending.echoKey}`, cleanFinal.id, pending.room)
+    }
     if (pending.overlaySpawned) {
-      this.emitHuyaOverlayEvent({ kind: 'upgrade', id: pending.localId, message: finalMessage })
+      this.emitHuyaOverlayEvent({ kind: 'upgrade', id: pending.localId, message: cleanFinal })
     } else {
-      (overlayOut ?? this.pendingImmediateOverlay).push(finalMessage)
+      (overlayOut ?? this.pendingImmediateOverlay).push(cleanFinal)
     }
   }
 
@@ -8479,6 +9092,84 @@ export class Session {
     const echo = this.huyaEchoStates.get(compositeKey)
     if (echo && echo.chatMessageId !== null && echo.chatMessage !== null) {
       this.settlePendingAgainstCommittedReal(pending, echo)
+    } else if (echo && !echo.settled) {
+      // Real echo already arrived on WS and is still parked on the delayed timeline: consume it immediately.
+      const taken = this.timeline.takePending(item => item.id === echo.localDanmakuId)
+      if (taken.length > 0) {
+        const settledMessage: DanmakuMessage = { ...taken[0]!, selfSent: true }
+        echo.settled = true
+        echo.chatMessageId = settledMessage.id
+        echo.chatMessage = settledMessage
+        this.commitMatchedHuyaPending(pending, settledMessage)
+        for (const listener of this.chatListeners) listener()
+      }
+    }
+  }
+
+  async submitHuyaSend(input: SubmitHuyaSendInput): Promise<void> {
+    const token = this.beginInFlightSend('huya')
+    if (token === null) return
+    const roomGeneration = this.danmakuGeneration
+    const accountSessionId = this.huyaAccountSessionId
+    const optimisticId = this.beginHuyaOptimisticSend(
+      { room: input.room, text: input.text, user: input.nickname, accountEpoch: input.expectedEpoch },
+      { disablePendingTtl: true },
+    )
+    const stillSameContext = () =>
+      !this.disposed
+      && this.danmakuState.room === input.room
+      && this.danmakuGeneration === roomGeneration
+      && this.huyaAccountSessionId === accountSessionId
+      && (this.huyaAccountEpochValue === null || this.huyaAccountEpochValue === input.expectedEpoch)
+    try {
+      const result = await apiClient.sendHuyaMessage({
+        room: input.room,
+        expectedUid: input.expectedUid,
+        expectedEpoch: input.expectedEpoch,
+        text: input.text,
+      })
+      const value: HuyaMessageOutcome & { detail?: ErrorDetails } = result.ok
+        ? result.value
+        : {
+            status: 'waiting-user',
+            message: result.message,
+            nextAllowedAt: null,
+            accountEpoch: input.expectedEpoch,
+            detail: errorDetails(result),
+          }
+      if (!value || !['accepted', 'waiting-user', 'failed'].includes(value.status) || typeof value.message !== 'string') {
+        throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
+      }
+      this.syncHuyaCooldown(value.nextAllowedAt)
+      if (!stillSameContext()) {
+        if (optimisticId) this.retractHuyaOptimisticSend(optimisticId)
+        return
+      }
+      if (value.status === 'accepted') {
+        if (optimisticId) {
+          this.confirmHuyaOptimisticSend({
+            localId: optimisticId,
+            accountEpoch: value.accountEpoch ?? input.expectedEpoch,
+            echoKey: value.echoKey,
+            nickname: value.nickname,
+          })
+        }
+        if (value.nickname) input.onNickname?.(value.nickname)
+        this.setHuyaRoomNotice(input.room, null)
+      } else {
+        if (optimisticId) this.retractHuyaOptimisticSend(optimisticId)
+        this.notice('warn', value.message || UNCERTAIN_SEND_MESSAGE, value.detail ?? value.diagnostic ?? value)
+        input.onRejected?.()
+        input.onRefreshAccount?.()
+      }
+    } catch (caught) {
+      if (optimisticId) this.retractHuyaOptimisticSend(optimisticId)
+      if (stillSameContext()) {
+        this.notice('warn', UNCERTAIN_SEND_MESSAGE, errorDetails(caught))
+        input.onRejected?.()
+      }
+    } finally {
+      this.endInFlightSend('huya', token)
     }
   }
 
@@ -8539,6 +9230,7 @@ export class Session {
     if (typeof echoKey !== 'string' || !echoKey || echoKey.length > 64) return
     if (this.huyaAccountEpochValue !== null && epoch !== this.huyaAccountEpochValue) return
 
+    const finalizedHuyaKey = `huya:${activeRoom}:${epoch}:${echoKey}`
     const dropped = this.droppedHuyaCandidates.get(token)
     if (dropped) {
       this.droppedHuyaCandidates.delete(token)
@@ -8546,6 +9238,7 @@ export class Session {
       const fresh = now >= dropped.at && now - dropped.at < SELF_CANDIDATE_TTL_MS
       if (fresh && dropped.room === activeRoom && dropped.roomGeneration === this.danmakuGeneration && dropped.accountEpoch === epoch) {
         const recovered: DanmakuMessage = { ...dropped.message, selfSent: true }
+        if (this.upgradeFinalizedEchoRow(finalizedHuyaKey, activeRoom, recovered)) return
         const echo = this.registerHuyaEchoObservation(activeRoom, epoch, echoKey, recovered.id)
         if (echo.settled || echo.localDanmakuId !== recovered.id) return
         if (dropped.stage === 'pre-timeline') {
@@ -8589,6 +9282,15 @@ export class Session {
     const mapped = this.huyaDeliveryToLocal.get(token)
     if (!mapped || mapped.accountEpoch !== epoch) return
 
+    this.pruneFinalizedEchoKeys()
+    if (this.finalizedEchoKeys.has(finalizedHuyaKey)) {
+      const taken = this.timeline.takePending(item => item.id === mapped.localId)
+      if (taken.length > 0) {
+        this.upgradeFinalizedEchoRow(finalizedHuyaKey, activeRoom, { ...taken[0]!, selfSent: true })
+        return
+      }
+    }
+
     const echo = this.registerHuyaEchoObservation(activeRoom, epoch, echoKey, mapped.localId)
     if (echo.localDanmakuId !== mapped.localId) return
     if (this.spawnedRealHuyaIds.has(mapped.localId)) echo.overlaySpawned = true
@@ -8599,7 +9301,7 @@ export class Session {
       item => (item.selfSent ? item : { ...item, selfSent: true }),
     )
 
-    const existingIndex = this.chatLog.findIndex(item => item.id === mapped.localId && !item.optimisticHuya)
+    const existingIndex = this.chatLog.findIndex(item => item.id === mapped.localId && !isOptimisticMessage(item))
     if (existingIndex >= 0) {
       const existingRow = this.chatLog[existingIndex]!
       const upgradedRow = existingRow.selfSent ? existingRow : { ...existingRow, selfSent: true }
@@ -8629,10 +9331,888 @@ export class Session {
     }
   }
 
-  setDouyuSelfAccount(room: string | null, uid: string | null): void {
+  setDouyuSelfAccount(room: string | null, uid: string | null, accountId?: string | null): void {
     const validRoom = typeof room === 'string' && /^[1-9]\d{0,11}$/.test(room) ? room : null
     const validUid = typeof uid === 'string' && /^[1-9]\d{0,19}$/.test(uid) ? uid : null
+    const validAccountId = typeof accountId === 'string' && accountId.length > 0 ? accountId : null
+    const accountSwitched = validRoom !== null && (
+      (validAccountId !== null && this.douyuActiveAccountId !== null && validAccountId !== this.douyuActiveAccountId)
+      || (validUid !== null && this.douyuActiveUid !== null && validUid !== this.douyuActiveUid)
+    )
+    if (accountSwitched) {
+      this.invalidateDouyuAccountSession()
+    }
+    if (!validRoom) {
+      this.douyuActiveAccountId = null
+      this.douyuActiveUid = null
+    } else {
+      if (validAccountId !== null) this.douyuActiveAccountId = validAccountId
+      if (validUid !== null) this.douyuActiveUid = validUid
+    }
     this.selfDouyuIdentity = validRoom && validUid ? { room: validRoom, uid: validUid } : null
+  }
+
+  private pruneObservedDouyuDeliveries(): void {
+    const now = this.now()
+    for (const [id, entry] of this.observedDouyuDeliveries) {
+      if (now - entry.storedAt < DOUYU_OBSERVED_TTL_MS) break
+      this.observedDouyuDeliveries.delete(id)
+    }
+    for (const [key, entry] of this.douyuMessageIdToDelivery) {
+      if (now - entry.observedAt < DOUYU_OBSERVED_TTL_MS) break
+      this.douyuMessageIdToDelivery.delete(key)
+    }
+  }
+
+  private ingestDouyuCooldown(data: unknown): void {
+    if (!data || typeof data !== 'object') return
+    const payload = data as { accountId?: unknown; room?: unknown; nextAllowedAt?: unknown }
+    if (typeof payload.accountId !== 'string' || typeof payload.room !== 'string') return
+    if (typeof payload.nextAllowedAt !== 'number' && payload.nextAllowedAt !== null) return
+    this.syncDouyuCooldown(payload.accountId, payload.room, payload.nextAllowedAt)
+  }
+
+  private ingestDouyuDelivery(data: unknown): void {
+    if (!data || typeof data !== 'object') return
+    const evidence = data as Partial<DeliveryEvidence>
+    if (typeof evidence.id !== 'string' || !evidence.id
+      || typeof evidence.accountId !== 'string' || !evidence.accountId
+      || typeof evidence.room !== 'string' || !evidence.room
+      || evidence.roomEcho !== 'observed') return
+    const cleanEvidence: DeliveryEvidence = {
+      id: evidence.id,
+      accountId: evidence.accountId,
+      room: evidence.room,
+      sentAt: typeof evidence.sentAt === 'number' ? evidence.sentAt : this.now(),
+      deadlineAt: typeof evidence.deadlineAt === 'number' ? evidence.deadlineAt : this.now() + HUYA_OPTIMISTIC_TTL_MS,
+      gateway: evidence.gateway ?? 'unknown',
+      roomEcho: 'observed',
+      observedAt: typeof evidence.observedAt === 'number' ? evidence.observedAt : this.now(),
+      messageId: typeof evidence.messageId === 'string' && evidence.messageId ? evidence.messageId : null,
+    }
+    this.pruneObservedDouyuDeliveries()
+    while (this.observedDouyuDeliveries.size >= DOUYU_OBSERVED_MAX) {
+      const oldest = this.observedDouyuDeliveries.keys().next().value
+      if (oldest === undefined) break
+      this.observedDouyuDeliveries.delete(oldest)
+    }
+    this.observedDouyuDeliveries.set(cleanEvidence.id, { evidence: cleanEvidence, storedAt: this.now() })
+    if (cleanEvidence.messageId) {
+      const msgKey = `${cleanEvidence.room}:${cleanEvidence.messageId}`
+      while (this.douyuMessageIdToDelivery.size >= DOUYU_OBSERVED_MAX) {
+        const oldest = this.douyuMessageIdToDelivery.keys().next().value
+        if (oldest === undefined) break
+        this.douyuMessageIdToDelivery.delete(oldest)
+      }
+      this.douyuMessageIdToDelivery.set(msgKey, {
+        deliveryId: cleanEvidence.id,
+        accountId: cleanEvidence.accountId,
+        room: cleanEvidence.room,
+        observedAt: this.now(),
+      })
+    }
+
+    for (const pending of [...this.pendingDouyuSends.values()]) {
+      if (!pending.settled && pending.deliveryId === cleanEvidence.id
+        && pending.room === cleanEvidence.room && pending.accountId === cleanEvidence.accountId) {
+        this.confirmDouyuObserved(pending, cleanEvidence)
+        return
+      }
+    }
+
+    this.pruneFinalizedEchoKeys()
+    const finalized = this.finalizedDouyuDeliveries.get(cleanEvidence.id)
+    if (finalized && finalized.room === cleanEvidence.room && finalized.accountId === cleanEvidence.accountId
+      && finalized.roomGeneration === this.danmakuGeneration && cleanEvidence.messageId) {
+      const finalKey = `douyu:${cleanEvidence.room}:${cleanEvidence.messageId}`
+      this.rememberFinalizedEchoKey(finalKey, finalized.localId, cleanEvidence.room, finalized.roomGeneration)
+      const taken = this.timeline.takePending(item =>
+        (item.platform === undefined || item.platform === 'douyu')
+        && item.room === cleanEvidence.room
+        && item.douyuMessageId === cleanEvidence.messageId)
+      if (taken.length > 0) {
+        this.upgradeFinalizedEchoRow(finalKey, cleanEvidence.room, taken[0]!)
+      }
+    }
+  }
+
+  private releaseHeldDouyuEcho(key: string): void {
+    const held = this.heldDouyuEchoes.get(key)
+    if (!held) return
+    clearTimeout(held.timer)
+    this.heldDouyuEchoes.delete(key)
+    if (this.disposed || this.danmakuState.room !== held.room || this.danmakuGeneration !== held.roomGeneration) return
+    this.timeline.push(held.message)
+  }
+
+  private releaseAllHeldDouyuEchoes(accountId?: string): void {
+    for (const [key, held] of [...this.heldDouyuEchoes.entries()]) {
+      if (accountId !== undefined && held.accountId !== accountId) continue
+      this.releaseHeldDouyuEcho(key)
+    }
+  }
+
+  private clearPendingDouyuTimers(pending: PendingDouyuSend): void {
+    if (pending.timer !== null) { clearTimeout(pending.timer); pending.timer = null }
+    if (pending.pollTimer !== null) { clearTimeout(pending.pollTimer); pending.pollTimer = null }
+  }
+
+  private schedulePendingDouyuFinalization(pending: PendingDouyuSend): void {
+    this.clearPendingDouyuTimers(pending)
+    const delay = Math.max(0, pending.expiresAt - this.now())
+    pending.timer = setTimeout(() => {
+      pending.timer = null
+      if (this.pendingDouyuSends.get(pending.localId) !== pending || pending.settled) return
+      this.finalizeDouyuOptimisticSend(pending.localId)
+    }, delay)
+  }
+
+  private finalizeDouyuOptimisticSend(localId: string): void {
+    const pending = this.pendingDouyuSends.get(localId)
+    if (!pending) return
+    pending.settled = true
+    this.clearPendingDouyuTimers(pending)
+    this.pendingDouyuSends.delete(localId)
+    const finalizedKey = pending.messageId ? `douyu:${pending.room}:${pending.messageId}` : undefined
+    this.finalizeOptimisticAsPermanent(localId, finalizedKey, pending.room)
+    if (pending.deliveryId && !pending.messageId) {
+      this.rememberFinalizedDouyuDelivery(pending.deliveryId, {
+        localId,
+        room: pending.room,
+        accountId: pending.accountId,
+        roomGeneration: pending.roomGeneration,
+        at: this.now(),
+      })
+    }
+  }
+
+  retractDouyuOptimisticSend(localId: string, options: { keepOverlay?: boolean } = {}): void {
+    const pending = this.pendingDouyuSends.get(localId)
+    if (pending) {
+      pending.settled = true
+      this.clearPendingDouyuTimers(pending)
+      this.pendingDouyuSends.delete(localId)
+    }
+    this.retractOptimisticLocalId(localId, options)
+  }
+
+  private failPendingDouyuSend(pending: PendingDouyuSend, message: string, detail?: ErrorDetails): void {
+    if (pending.settled) return
+    const sameContext = !this.disposed
+      && this.danmakuState.room === pending.room
+      && this.danmakuGeneration === pending.roomGeneration
+      && this.douyuAccountSessionId === pending.accountSessionId
+    this.retractDouyuOptimisticSend(pending.localId)
+    const hasOtherDispatching = [...this.pendingDouyuSends.values()].some(
+      other => other.state === 'dispatching' && other.room === pending.room && other.accountId === pending.accountId,
+    )
+    if (!hasOtherDispatching) this.releaseAllHeldDouyuEchoes(pending.accountId)
+    if (sameContext) {
+      this.notice('warn', message || UNCERTAIN_SEND_MESSAGE, detail)
+      pending.onRejected?.()
+    }
+  }
+
+  private reconcileDouyuMessageId(pending: PendingDouyuSend, messageId: string): boolean {
+    if (pending.settled || this.pendingDouyuSends.get(pending.localId) !== pending) return false
+    const key = `${pending.room}:${messageId}`
+    const finalizedKey = `douyu:${pending.room}:${messageId}`
+    const held = this.heldDouyuEchoes.get(key)
+    if (held) {
+      clearTimeout(held.timer)
+      this.heldDouyuEchoes.delete(key)
+      pending.settled = true
+      this.clearPendingDouyuTimers(pending)
+      this.pendingDouyuSends.delete(pending.localId)
+      this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, held.message, finalizedKey, pending.room)
+      return true
+    }
+    const taken = this.timeline.takePending(item =>
+      (item.platform === undefined || item.platform === 'douyu')
+      && item.room === pending.room
+      && item.douyuMessageId === messageId)
+    if (taken.length > 0) {
+      pending.settled = true
+      this.clearPendingDouyuTimers(pending)
+      this.pendingDouyuSends.delete(pending.localId)
+      this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, taken[0]!, finalizedKey, pending.room)
+      return true
+    }
+    const existingIndex = this.chatLog.findIndex(item =>
+      !isOptimisticMessage(item)
+      && (item.platform === undefined || item.platform === 'douyu')
+      && item.room === pending.room
+      && item.douyuMessageId === messageId)
+    if (existingIndex >= 0) {
+      pending.settled = true
+      this.clearPendingDouyuTimers(pending)
+      this.pendingDouyuSends.delete(pending.localId)
+      this.settleOptimisticAgainstCommittedReal(pending.localId, pending.overlaySpawned, existingIndex, finalizedKey, pending.room)
+      return true
+    }
+    return false
+  }
+
+  private confirmDouyuObserved(pending: PendingDouyuSend, evidence: DeliveryEvidence): void {
+    if (pending.settled || this.pendingDouyuSends.get(pending.localId) !== pending) return
+    pending.state = 'accepted'
+    if (pending.pollTimer !== null) { clearTimeout(pending.pollTimer); pending.pollTimer = null }
+    if (evidence.messageId) {
+      pending.messageId = evidence.messageId
+      if (this.reconcileDouyuMessageId(pending, evidence.messageId)) return
+      pending.expiresAt = this.now() + HUYA_OPTIMISTIC_TTL_MS
+      this.schedulePendingDouyuFinalization(pending)
+      return
+    }
+    this.finalizeDouyuOptimisticSend(pending.localId)
+  }
+
+  private watchDouyuPendingDelivery(pending: PendingDouyuSend): void {
+    if (!pending.deliveryId || pending.settled) return
+    const deliveryId = pending.deliveryId
+    const isStillActive = () =>
+      !this.disposed
+      && !pending.settled
+      && pending.state === 'awaiting-echo'
+      && this.pendingDouyuSends.get(pending.localId) === pending
+      && this.danmakuState.room === pending.room
+      && this.danmakuGeneration === pending.roomGeneration
+      && this.douyuAccountSessionId === pending.accountSessionId
+
+    const readOnce = async (): Promise<DeliveryEvidence | null> => {
+      try {
+        const result = await apiClient.feature('getDouyuDelivery', { accountId: pending.accountId, id: deliveryId })
+        if (!result.ok || !result.value) return null
+        const ev = result.value
+        if (ev.id !== deliveryId || ev.accountId !== pending.accountId || ev.room !== pending.room) return null
+        return ev
+      } catch {
+        return null
+      }
+    }
+
+    const handleEvidence = (evidence: DeliveryEvidence | null, isFinal: boolean): boolean => {
+      if (!isStillActive()) return true
+      if (evidence) {
+        if (roomEchoConfirmsSend(evidence)) {
+          this.confirmDouyuObserved(pending, evidence)
+          return true
+        }
+        if (evidence.gateway === 'rejected') {
+          this.failPendingDouyuSend(pending, pending.failureMessage, pending.failureDetail ?? errorDetails(evidence))
+          return true
+        }
+        if (evidence.gateway === 'accepted') {
+          pending.state = 'accepted'
+          if (pending.pollTimer !== null) { clearTimeout(pending.pollTimer); pending.pollTimer = null }
+          pending.expiresAt = this.now() + HUYA_OPTIMISTIC_TTL_MS
+          this.schedulePendingDouyuFinalization(pending)
+          return true
+        }
+        if (evidence.roomEcho === 'not-observed') {
+          this.failPendingDouyuSend(pending, pending.failureMessage, pending.failureDetail ?? errorDetails(evidence))
+          return true
+        }
+        if (typeof evidence.deadlineAt === 'number' && Number.isFinite(evidence.deadlineAt) && evidence.deadlineAt > this.now()) {
+          pending.expiresAt = evidence.deadlineAt
+        }
+      }
+      if (isFinal) {
+        this.failPendingDouyuSend(pending, pending.failureMessage, pending.failureDetail ?? (evidence ? errorDetails(evidence) : undefined))
+        return true
+      }
+      return false
+    }
+
+    const armDeadline = (): void => {
+      if (!isStillActive()) return
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      const delay = Math.max(0, pending.expiresAt - this.now())
+      pending.timer = setTimeout(() => {
+        pending.timer = null
+        if (pending.pollTimer !== null) { clearTimeout(pending.pollTimer); pending.pollTimer = null }
+        void readOnce().then(ev => { handleEvidence(ev, true) })
+      }, delay)
+    }
+
+    const schedulePoll = (): void => {
+      if (!isStillActive()) return
+      if (pending.pollTimer !== null) clearTimeout(pending.pollTimer)
+      const remaining = pending.expiresAt - this.now()
+      if (remaining <= 200) return
+      pending.pollTimer = setTimeout(() => {
+        pending.pollTimer = null
+        if (!isStillActive()) return
+        void readOnce().then(ev => {
+          if (!handleEvidence(ev, false)) {
+            armDeadline()
+            schedulePoll()
+          }
+        })
+      }, Math.min(DOUYU_DELIVERY_POLL_MS, remaining))
+    }
+
+    armDeadline()
+    void readOnce().then(ev => {
+      if (!handleEvidence(ev, false)) {
+        armDeadline()
+        schedulePoll()
+      }
+    })
+  }
+
+  beginDouyuOptimisticSend(input: {
+    accountId: string
+    room: string
+    text: string
+    user?: string
+    color?: number
+    onRejected?: () => void
+  }): string | null {
+    if (!/^[1-9]\d{0,11}$/.test(input.room) || this.danmakuState.room !== input.room) return null
+    const text = input.text.trim()
+    if (!text) return null
+    while (this.pendingDouyuSends.size >= HUYA_OPTIMISTIC_MAX) {
+      const oldest = this.pendingDouyuSends.values().next().value
+      if (!oldest) break
+      if (oldest.state === 'accepted') this.finalizeDouyuOptimisticSend(oldest.localId)
+      else this.retractDouyuOptimisticSend(oldest.localId)
+    }
+    const now = this.now()
+    const localId = `d${++this.noticeSeq}`
+    const snapshot = this.engine.snapshot('commentary')
+    const message: DanmakuMessage = {
+      id: localId,
+      text,
+      user: input.user?.trim() || '当前斗鱼账号',
+      color: colorForIndex(input.color ?? 0),
+      platform: 'douyu',
+      selfSent: true,
+      optimistic: true,
+      scheduleTime: snapshot?.currentTime ?? this.timeline.playhead,
+      room: input.room,
+      receivedAt: now,
+    }
+    const pending: PendingDouyuSend = {
+      localId,
+      room: input.room,
+      roomGeneration: this.danmakuGeneration,
+      accountId: input.accountId,
+      accountSessionId: this.douyuAccountSessionId,
+      state: 'dispatching',
+      deliveryId: null,
+      messageId: null,
+      failureMessage: UNCERTAIN_SEND_MESSAGE,
+      createdAt: now,
+      expiresAt: now + HUYA_OPTIMISTIC_TTL_MS,
+      overlaySpawned: false,
+      timer: null,
+      pollTimer: null,
+      settled: false,
+      onRejected: input.onRejected,
+    }
+    this.pendingDouyuSends.set(localId, pending)
+    this.chatLog = this.chatLog.concat(message)
+    this.pendingImmediateOverlay.push(message)
+    for (const listener of this.chatListeners) listener()
+    return localId
+  }
+
+  async submitDouyuSend(input: SubmitDouyuSendInput): Promise<void> {
+    const token = this.beginInFlightSend('douyu')
+    if (token === null) return
+    const roomGeneration = this.danmakuGeneration
+    const accountSessionId = this.douyuAccountSessionId
+    const localId = this.beginDouyuOptimisticSend({
+      accountId: input.accountId,
+      room: input.room,
+      text: input.displayText,
+      user: input.user,
+      color: input.color,
+      onRejected: input.onRejected,
+    })
+    const pending = localId ? this.pendingDouyuSends.get(localId) ?? null : null
+    const stillSameContext = () =>
+      !this.disposed
+      && this.danmakuState.room === input.room
+      && this.danmakuGeneration === roomGeneration
+      && this.douyuAccountSessionId === accountSessionId
+    try {
+      const response = await apiClient.feature('sendComposedDouyuMessage', {
+        accountId: input.accountId,
+        room: input.room,
+        text: input.rawText,
+        color: input.color ?? 0,
+        mode: input.mode,
+      })
+      const value: DouyuMessageOutcome = response.ok
+        ? response.value
+        : { status: 'failed', message: response.message, nextAllowedAt: null, detail: errorDetails(response) }
+      if (!value || !['succeeded', 'waiting-user', 'failed'].includes(value.status) || typeof value.message !== 'string') {
+        throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
+      }
+      if (value.messageLimit) input.onMessageLimit?.(value.messageLimit.effectiveMaximumUnits)
+      this.syncDouyuCooldown(input.accountId, input.room, value.nextAllowedAt)
+      if (!stillSameContext()) {
+        if (pending && !pending.settled) {
+          if (value.status === 'succeeded') this.finalizeDouyuOptimisticSend(pending.localId)
+          else this.retractDouyuOptimisticSend(pending.localId)
+        }
+        return
+      }
+      if (!pending || pending.settled) return
+      pending.deliveryId = value.deliveryId ?? null
+      if (value.status === 'succeeded') {
+        pending.state = 'accepted'
+        if (pending.deliveryId) {
+          this.pruneObservedDouyuDeliveries()
+          const observed = this.observedDouyuDeliveries.get(pending.deliveryId)?.evidence
+          if (observed) {
+            this.confirmDouyuObserved(pending, observed)
+            return
+          }
+          pending.expiresAt = this.now() + HUYA_OPTIMISTIC_TTL_MS
+          this.schedulePendingDouyuFinalization(pending)
+        } else {
+          this.finalizeDouyuOptimisticSend(pending.localId)
+        }
+        return
+      }
+      if (value.status === 'waiting-user' && pending.deliveryId && isAwaitingDouyuRoomEcho(value.detail)) {
+        pending.state = 'awaiting-echo'
+        pending.failureMessage = value.message || UNCERTAIN_SEND_MESSAGE
+        pending.failureDetail = errorDetails(value.detail ?? value)
+        this.pruneObservedDouyuDeliveries()
+        const observed = this.observedDouyuDeliveries.get(pending.deliveryId)?.evidence
+        if (observed) {
+          this.confirmDouyuObserved(pending, observed)
+          return
+        }
+        pending.expiresAt = this.now() + HUYA_OPTIMISTIC_TTL_MS
+        this.watchDouyuPendingDelivery(pending)
+        return
+      }
+      this.failPendingDouyuSend(pending, value.message || UNCERTAIN_SEND_MESSAGE, errorDetails(value.detail ?? value))
+    } catch (caught) {
+      if (pending && !pending.settled) {
+        this.failPendingDouyuSend(pending, UNCERTAIN_SEND_MESSAGE, errorDetails(caught))
+      } else if (stillSameContext()) {
+        this.notice('warn', UNCERTAIN_SEND_MESSAGE, errorDetails(caught))
+        input.onRejected?.()
+      }
+    } finally {
+      this.endInFlightSend('douyu', token)
+    }
+  }
+
+  private releaseHeldBilibiliEcho(key: string): void {
+    const held = this.heldBilibiliEchoes.get(key)
+    if (!held) return
+    clearTimeout(held.timer)
+    this.heldBilibiliEchoes.delete(key)
+    if (this.disposed || this.danmakuState.room !== held.room || this.danmakuGeneration !== held.roomGeneration) return
+    this.timeline.push(held.message)
+  }
+
+  private releaseHeldBilibiliEchoesFor(localPendingId: string, exceptKey?: string): void {
+    for (const [key, held] of [...this.heldBilibiliEchoes.entries()]) {
+      if (held.localPendingId !== localPendingId || key === exceptKey) continue
+      this.releaseHeldBilibiliEcho(key)
+    }
+  }
+
+  private schedulePendingBilibiliFinalization(pending: PendingBilibiliSend): void {
+    if (pending.timer !== null) clearTimeout(pending.timer)
+    const delay = Math.max(0, pending.expiresAt - this.now())
+    pending.timer = setTimeout(() => {
+      pending.timer = null
+      if (this.pendingBilibiliSends.get(pending.localId) !== pending) return
+      this.finalizeBilibiliOptimisticSend(pending.localId)
+    }, delay)
+  }
+
+  private finalizeBilibiliOptimisticSend(localId: string): void {
+    const pending = this.pendingBilibiliSends.get(localId)
+    if (!pending) return
+    if (pending.timer !== null) clearTimeout(pending.timer)
+    this.pendingBilibiliSends.delete(localId)
+    const finalizedKey = pending.dmid ? `bilibili:${pending.room}:${pending.dmid}` : undefined
+    this.finalizeOptimisticAsPermanent(localId, finalizedKey, pending.room)
+  }
+
+  retractBilibiliOptimisticSend(localId: string, options: { keepOverlay?: boolean } = {}): void {
+    const pending = this.pendingBilibiliSends.get(localId)
+    if (pending) {
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      this.pendingBilibiliSends.delete(localId)
+    }
+    this.releaseHeldBilibiliEchoesFor(localId)
+    this.retractOptimisticLocalId(localId, options)
+  }
+
+  beginBilibiliOptimisticSend(input: {
+    room: string
+    uid: string
+    nickname?: string
+    text: string
+    emotes?: import('../core/bilibiliMetadata').BilibiliEmote[]
+    emoteKind?: 'inline' | 'image'
+    isEmote?: boolean
+  }): string | null {
+    if (!input.room.startsWith('bilibili:') || this.danmakuState.room !== input.room) return null
+    const text = input.text.trim()
+    if (!text) return null
+    while (this.pendingBilibiliSends.size >= HUYA_OPTIMISTIC_MAX) {
+      const oldest = this.pendingBilibiliSends.values().next().value
+      if (!oldest) break
+      if (oldest.state === 'accepted') this.finalizeBilibiliOptimisticSend(oldest.localId)
+      else this.retractBilibiliOptimisticSend(oldest.localId)
+    }
+    const now = this.now()
+    const localId = `d${++this.noticeSeq}`
+    const snapshot = this.engine.snapshot('commentary')
+    const bilibili = copyBilibiliMetadata({
+      bilibiliUid: input.uid,
+      ...(input.emotes?.length ? { emotes: input.emotes, bilibiliEmoteKind: input.emoteKind ?? 'inline' } : {}),
+    })
+    const message: DanmakuMessage = {
+      id: localId,
+      text,
+      user: input.nickname?.trim() || '当前哔哩哔哩账号',
+      color: '#ffffff',
+      platform: 'bilibili',
+      selfSent: true,
+      optimistic: true,
+      ...bilibili,
+      scheduleTime: snapshot?.currentTime ?? this.timeline.playhead,
+      room: input.room,
+      receivedAt: now,
+    }
+    const pending: PendingBilibiliSend = {
+      localId,
+      room: input.room,
+      roomGeneration: this.danmakuGeneration,
+      uid: input.uid,
+      accountSessionId: this.bilibiliAccountSessionId,
+      text,
+      isEmote: Boolean(input.isEmote),
+      state: 'dispatching',
+      dmid: null,
+      createdAt: now,
+      expiresAt: now + HUYA_OPTIMISTIC_TTL_MS,
+      overlaySpawned: false,
+      timer: null,
+    }
+    this.pendingBilibiliSends.set(localId, pending)
+    this.chatLog = this.chatLog.concat(message)
+    this.pendingImmediateOverlay.push(message)
+    for (const listener of this.chatListeners) listener()
+    return localId
+  }
+
+  confirmBilibiliOptimisticSend(input: { localId: string; messageId?: string }): void {
+    const pending = this.pendingBilibiliSends.get(input.localId)
+    if (!pending) return
+    const dmid = typeof input.messageId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(input.messageId)
+      ? input.messageId
+      : null
+    if (!dmid) {
+      this.releaseHeldBilibiliEchoesFor(pending.localId)
+      this.finalizeBilibiliOptimisticSend(pending.localId)
+      return
+    }
+    const key = `${pending.room}:${dmid}`
+    const finalizedKey = `bilibili:${pending.room}:${dmid}`
+    this.rememberBoundedSet(this.echoedBilibiliDmids, key, 128)
+    this.releaseHeldBilibiliEchoesFor(pending.localId, key)
+
+    const held = this.heldBilibiliEchoes.get(key)
+    if (held) {
+      clearTimeout(held.timer)
+      this.heldBilibiliEchoes.delete(key)
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      this.pendingBilibiliSends.delete(pending.localId)
+      this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, held.message, finalizedKey, pending.room)
+      return
+    }
+    const taken = this.timeline.takePending(item => item.platform === 'bilibili' && item.room === pending.room && item.bilibiliDmid === dmid)
+    if (taken.length > 0) {
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      this.pendingBilibiliSends.delete(pending.localId)
+      this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, taken[0]!, finalizedKey, pending.room)
+      return
+    }
+    const existingIndex = this.chatLog.findIndex(item =>
+      !isOptimisticMessage(item) && item.platform === 'bilibili' && item.room === pending.room && item.bilibiliDmid === dmid)
+    if (existingIndex >= 0) {
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      this.pendingBilibiliSends.delete(pending.localId)
+      this.settleOptimisticAgainstCommittedReal(pending.localId, pending.overlaySpawned, existingIndex, finalizedKey, pending.room)
+      return
+    }
+
+    pending.state = 'accepted'
+    pending.dmid = dmid
+    pending.expiresAt = this.now() + HUYA_OPTIMISTIC_TTL_MS
+    this.chatLog = this.chatLog.map(item => (item.id === pending.localId ? { ...item, bilibiliDmid: dmid } : item))
+    for (let i = 0; i < this.pendingImmediateOverlay.length; i++) {
+      if (this.pendingImmediateOverlay[i]!.id === pending.localId) {
+        this.pendingImmediateOverlay[i] = { ...this.pendingImmediateOverlay[i]!, bilibiliDmid: dmid }
+      }
+    }
+    this.schedulePendingBilibiliFinalization(pending)
+  }
+
+  async submitBilibiliSend(input: SubmitBilibiliSendInput): Promise<void> {
+    const token = this.beginInFlightSend('bilibili')
+    if (token === null) return
+    const isEmote = input.dmType === 1
+    const roomGeneration = this.danmakuGeneration
+    const accountSessionId = this.bilibiliAccountSessionId
+    this.setBilibiliSelfAccount(input.room, input.expectedUid, true)
+    const localId = this.beginBilibiliOptimisticSend({
+      room: input.room,
+      uid: input.expectedUid,
+      nickname: input.nickname,
+      text: input.displayText,
+      ...(isEmote && input.emote ? { emotes: [input.emote], emoteKind: 'image' as const } : {}),
+      isEmote,
+    })
+    const stillSameContext = () =>
+      !this.disposed
+      && this.danmakuState.room === input.room
+      && this.danmakuGeneration === roomGeneration
+      && this.bilibiliAccountSessionId === accountSessionId
+    try {
+      const result = await apiClient.sendPlatformMessage({
+        room: input.room,
+        expectedUid: input.expectedUid,
+        text: input.text,
+        ...(isEmote ? { dmType: 1 as const } : {}),
+        ...(input.reply ? { reply: input.reply } : {}),
+      })
+      const value: PlatformMessageOutcome & { detail?: ErrorDetails } = result.ok
+        ? result.value
+        : { status: 'waiting-user', message: result.message, nextAllowedAt: null, detail: errorDetails(result) }
+      if (!value || !['accepted', 'waiting-user', 'failed'].includes(value.status) || typeof value.message !== 'string') {
+        throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
+      }
+      const nextAllowed = isEmote && value.status === 'accepted' && value.nextAllowedAt === null
+        ? this.now() + BILIBILI_SEND_COOLDOWN_MS
+        : value.nextAllowedAt
+      this.syncBilibiliCooldown(nextAllowed)
+      if (!stillSameContext()) {
+        if (localId) {
+          if (value.status === 'accepted') this.finalizeBilibiliOptimisticSend(localId)
+          else this.retractBilibiliOptimisticSend(localId)
+        }
+        return
+      }
+      if (value.status === 'accepted') {
+        if (localId) this.confirmBilibiliOptimisticSend({ localId, messageId: value.messageId })
+      } else {
+        if (localId) this.retractBilibiliOptimisticSend(localId)
+        this.notice('warn', value.message || UNCERTAIN_SEND_MESSAGE, value.detail ?? value.diagnostic ?? value)
+        input.onRejected?.()
+        input.onRefreshAccount?.()
+      }
+    } catch (caught) {
+      if (localId) this.retractBilibiliOptimisticSend(localId)
+      if (stillSameContext()) {
+        this.notice('warn', UNCERTAIN_SEND_MESSAGE, errorDetails(caught))
+        input.onRejected?.()
+      }
+    } finally {
+      this.endInFlightSend('bilibili', token)
+      if (this.selfBilibiliIdentity && this.selfBilibiliIdentity.room === input.room) {
+        this.selfBilibiliIdentity = { ...this.selfBilibiliIdentity, inFlight: false }
+      }
+    }
+  }
+
+  private schedulePendingDouyinFinalization(pending: PendingDouyinSend): void {
+    if (pending.timer !== null) clearTimeout(pending.timer)
+    const delay = Math.max(0, pending.expiresAt - this.now())
+    pending.timer = setTimeout(() => {
+      pending.timer = null
+      if (this.pendingDouyinSends.get(pending.localId) !== pending) return
+      this.finalizeDouyinOptimisticSend(pending.localId)
+    }, delay)
+  }
+
+  private finalizeDouyinOptimisticSend(localId: string): void {
+    const pending = this.pendingDouyinSends.get(localId)
+    if (!pending) return
+    if (pending.timer !== null) clearTimeout(pending.timer)
+    this.pendingDouyinSends.delete(localId)
+    const finalizedKey = pending.messageId ? `douyin:${pending.room}:${pending.messageId}` : undefined
+    this.finalizeOptimisticAsPermanent(localId, finalizedKey, pending.room)
+  }
+
+  retractDouyinOptimisticSend(localId: string, options: { keepOverlay?: boolean } = {}): void {
+    const pending = this.pendingDouyinSends.get(localId)
+    if (pending) {
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      this.pendingDouyinSends.delete(localId)
+    }
+    this.retractOptimisticLocalId(localId, options)
+  }
+
+  beginDouyinOptimisticSend(input: { room: string; text: string; nickname?: string }): string | null {
+    if (!input.room.startsWith('douyin:') || this.danmakuState.room !== input.room) return null
+    const text = input.text.trim()
+    if (!text) return null
+    while (this.pendingDouyinSends.size >= HUYA_OPTIMISTIC_MAX) {
+      const oldest = this.pendingDouyinSends.values().next().value
+      if (!oldest) break
+      if (oldest.state === 'accepted') this.finalizeDouyinOptimisticSend(oldest.localId)
+      else this.retractDouyinOptimisticSend(oldest.localId)
+    }
+    const now = this.now()
+    const localId = `d${++this.noticeSeq}`
+    const snapshot = this.engine.snapshot('commentary')
+    const message: DanmakuMessage = {
+      id: localId,
+      text,
+      user: input.nickname?.trim() || '当前抖音账号',
+      color: colorForIndex(0),
+      platform: 'douyin',
+      selfSent: true,
+      optimistic: true,
+      scheduleTime: snapshot?.currentTime ?? this.timeline.playhead,
+      room: input.room,
+      receivedAt: now,
+    }
+    const pending: PendingDouyinSend = {
+      localId,
+      room: input.room,
+      roomGeneration: this.danmakuGeneration,
+      accountEpoch: this.douyinAccountEpoch,
+      state: 'dispatching',
+      messageId: null,
+      createdAt: now,
+      expiresAt: now + HUYA_OPTIMISTIC_TTL_MS,
+      overlaySpawned: false,
+      timer: null,
+    }
+    this.pendingDouyinSends.set(localId, pending)
+    this.chatLog = this.chatLog.concat(message)
+    this.pendingImmediateOverlay.push(message)
+    for (const listener of this.chatListeners) listener()
+    return localId
+  }
+
+  confirmDouyinOptimisticSend(input: { localId: string; messageId?: string }): void {
+    const pending = this.pendingDouyinSends.get(input.localId)
+    if (!pending) return
+    const messageId = typeof input.messageId === 'string' && /^[1-9]\d{0,19}$/.test(input.messageId)
+      ? input.messageId
+      : null
+    if (!messageId) {
+      this.finalizeDouyinOptimisticSend(pending.localId)
+      return
+    }
+    const key = `${pending.room}:${messageId}`
+    const finalizedKey = `douyin:${pending.room}:${messageId}`
+    this.rememberBoundedSet(this.echoedDouyinMessageIds, key, 128)
+
+    const taken = this.timeline.takePending(item => item.platform === 'douyin' && item.room === pending.room && item.douyinMessageId === messageId)
+    if (taken.length > 0) {
+      this.droppedDouyinCandidates.delete(key)
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      this.pendingDouyinSends.delete(pending.localId)
+      this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, taken[0]!, finalizedKey, pending.room)
+      return
+    }
+    const existingIndex = this.chatLog.findIndex(item =>
+      !isOptimisticMessage(item) && item.platform === 'douyin' && item.room === pending.room && item.douyinMessageId === messageId)
+    if (existingIndex >= 0) {
+      this.droppedDouyinCandidates.delete(key)
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      this.pendingDouyinSends.delete(pending.localId)
+      this.settleOptimisticAgainstCommittedReal(pending.localId, pending.overlaySpawned, existingIndex, finalizedKey, pending.room)
+      return
+    }
+    const dropped = this.droppedDouyinCandidates.get(key)
+    if (dropped) {
+      this.droppedDouyinCandidates.delete(key)
+      const now = this.now()
+      if (now >= dropped.at && now - dropped.at < SELF_CANDIDATE_TTL_MS
+        && dropped.room === pending.room
+        && dropped.roomGeneration === pending.roomGeneration
+        && dropped.accountEpoch === pending.accountEpoch) {
+        if (pending.timer !== null) clearTimeout(pending.timer)
+        this.pendingDouyinSends.delete(pending.localId)
+        this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, dropped.message, finalizedKey, pending.room)
+        return
+      }
+    }
+
+    pending.state = 'accepted'
+    pending.messageId = messageId
+    pending.expiresAt = this.now() + HUYA_OPTIMISTIC_TTL_MS
+    this.chatLog = this.chatLog.map(item => (item.id === pending.localId ? { ...item, douyinMessageId: messageId } : item))
+    for (let i = 0; i < this.pendingImmediateOverlay.length; i++) {
+      if (this.pendingImmediateOverlay[i]!.id === pending.localId) {
+        this.pendingImmediateOverlay[i] = { ...this.pendingImmediateOverlay[i]!, douyinMessageId: messageId }
+      }
+    }
+    this.schedulePendingDouyinFinalization(pending)
+  }
+
+  async submitDouyinSend(input: SubmitDouyinSendInput): Promise<void> {
+    const token = this.beginInFlightSend('douyin')
+    if (token === null) return
+    const roomGeneration = this.danmakuGeneration
+    const accountEpoch = this.douyinAccountEpoch
+    const localId = this.beginDouyinOptimisticSend({ room: input.room, text: input.text, nickname: input.nickname })
+    const sendHandle = this.beginDouyinSend(input.room)
+    const releaseHandle = () => { if (sendHandle) this.activeDouyinSendHandles.delete(sendHandle) }
+    const stillSameContext = () =>
+      !this.disposed
+      && this.danmakuState.room === input.room
+      && this.danmakuGeneration === roomGeneration
+      && this.douyinAccountEpoch === accountEpoch
+    try {
+      const result = await apiClient.sendDouyinMessage({
+        room: input.room,
+        expectedUid: input.expectedUid,
+        text: input.text,
+      })
+      releaseHandle()
+      const value: DouyinMessageOutcome & { detail?: ErrorDetails } = result.ok
+        ? result.value
+        : { status: 'waiting-user', message: result.message, nextAllowedAt: null, detail: errorDetails(result) }
+      if (!value || !['accepted', 'waiting-user', 'failed'].includes(value.status) || typeof value.message !== 'string') {
+        throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
+      }
+      this.syncDouyinCooldown(value.nextAllowedAt)
+      if (!stillSameContext()) {
+        if (localId) {
+          if (value.status === 'accepted') this.finalizeDouyinOptimisticSend(localId)
+          else this.retractDouyinOptimisticSend(localId)
+        }
+        return
+      }
+      if (value.status === 'accepted') {
+        if (localId) this.confirmDouyinOptimisticSend({ localId, messageId: value.messageId })
+      } else {
+        if (localId) this.retractDouyinOptimisticSend(localId)
+        this.notice('warn', value.message || UNCERTAIN_SEND_MESSAGE, value.detail ?? value.diagnostic ?? value)
+        input.onRejected?.()
+        input.onRefreshAccount?.()
+      }
+    } catch (caught) {
+      releaseHandle()
+      if (localId) this.retractDouyinOptimisticSend(localId)
+      if (stillSameContext()) {
+        this.notice('warn', UNCERTAIN_SEND_MESSAGE, errorDetails(caught))
+        input.onRejected?.()
+      }
+    } finally {
+      releaseHandle()
+      this.endInFlightSend('douyin', token)
+    }
   }
 
   clearDouyinSelfHistory(): void {
@@ -8640,6 +10220,11 @@ export class Session {
     this.activeDouyinSendHandles.clear()
     this.echoedDouyinMessageIds.clear()
     this.droppedDouyinCandidates.clear()
+    this.clearInFlightSend('douyin')
+    for (const pending of [...this.pendingDouyinSends.values()]) {
+      if (pending.state === 'accepted') this.finalizeDouyinOptimisticSend(pending.localId)
+      else this.retractDouyinOptimisticSend(pending.localId)
+    }
   }
 
   beginDouyinSend(room: string): DouyinSendHandle | null {
@@ -8707,6 +10292,13 @@ export class Session {
   }
 
   setBilibiliSelfAccount(room: string | null, uid: string | null, inFlight = false): void {
+    const nextUid = room && uid ? uid : null
+    if (room && nextUid !== null && this.bilibiliActiveUid !== null && nextUid !== this.bilibiliActiveUid) {
+      this.invalidateBilibiliAccountSession()
+    }
+    if (nextUid !== null || !room) {
+      this.bilibiliActiveUid = nextUid
+    }
     this.selfBilibiliIdentity = room && uid ? { room, uid, inFlight } : null
   }
 
@@ -8793,7 +10385,7 @@ export class Session {
 
   pushDanmaku(
     message: Pick<DanmakuMessage, 'text' | 'user' | 'color' | 'sender' | 'gift' | 'dms' | 'platform' | 'huyaGift' | 'system'
-      | 'douyuLotteryActivityId' | 'platformActivityKey' | 'huyaChat' | 'douyin' | 'selfSent' | 'douyinMessageId'> & BilibiliMetadata & Partial<Pick<DanmakuMessage, 'receivedAt'>>,
+      | 'douyuLotteryActivityId' | 'platformActivityKey' | 'huyaChat' | 'douyin' | 'selfSent' | 'douyinMessageId' | 'douyuMessageId'> & BilibiliMetadata & Partial<Pick<DanmakuMessage, 'receivedAt'>>,
     options?: { onDropped?: (candidate: DanmakuMessage) => void },
   ): string | null {
     const huya = message.platform === 'huya'
@@ -8811,6 +10403,10 @@ export class Session {
     const douyinMessageId = message.platform === 'douyin' && typeof message.douyinMessageId === 'string'
       && /^[1-9]\d{0,19}$/.test(message.douyinMessageId)
       ? message.douyinMessageId
+      : undefined
+    const douyuMessageId = (message.platform === undefined || message.platform === 'douyu')
+      && typeof message.douyuMessageId === 'string' && message.douyuMessageId.length > 0 && message.douyuMessageId.length <= 160
+      ? message.douyuMessageId
       : undefined
     const echoKey = message.platform === 'bilibili' && bilibili.bilibiliDmid && activeRoom
       ? `${activeRoom}:${bilibili.bilibiliDmid}`
@@ -8834,7 +10430,7 @@ export class Session {
         )
         let updatedHistory = false
         this.chatLog = this.chatLog.map(item => {
-          if (item.room !== activeRoom || item.bilibiliDmid !== bilibili.bilibiliDmid) return item
+          if (item.room !== activeRoom || item.bilibiliDmid !== bilibili.bilibiliDmid || isOptimisticMessage(item)) return item
           updatedHistory = true
           return mergeServerEcho(item)
         })
@@ -8891,6 +10487,7 @@ export class Session {
       ...(isGift || announcement ? { system: true } : {}),
       ...(isSelfSent ? { selfSent: true } : {}),
       ...(douyinMessageId ? { douyinMessageId } : {}),
+      ...(douyuMessageId ? { douyuMessageId } : {}),
       ...(sender ? { sender } : {}),
       ...(gift ? { gift } : {}),
       ...(huyaGift ? { huyaGift } : {}),
@@ -8904,6 +10501,99 @@ export class Session {
       room: this.danmakuState.room ?? undefined,
       receivedAt: message.receivedAt ?? this.now(),
     })
+
+    // Reconcile incoming real server echoes against active optimistic sends and finalized-echo guards.
+    if (!isGift && !message.system && !bilibili.superChat && activeRoom) {
+      if (douyuMessageId) {
+        const finalizedKey = `douyu:${activeRoom}:${douyuMessageId}`
+        const candidate = buildEntry(`d${this.noticeSeq + 1}`)
+        if (this.upgradeFinalizedEchoRow(finalizedKey, activeRoom, candidate)) return null
+        this.pruneObservedDouyuDeliveries()
+        const deliveryInfo = this.douyuMessageIdToDelivery.get(`${activeRoom}:${douyuMessageId}`)
+        for (const pending of this.pendingDouyuSends.values()) {
+          if (pending.room === activeRoom && !pending.settled
+            && (pending.messageId === douyuMessageId || (deliveryInfo && pending.deliveryId === deliveryInfo.deliveryId))) {
+            pending.settled = true
+            this.clearPendingDouyuTimers(pending)
+            this.pendingDouyuSends.delete(pending.localId)
+            this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, candidate, finalizedKey, activeRoom)
+            return null
+          }
+        }
+        if (deliveryInfo) {
+          const hasDispatching = [...this.pendingDouyuSends.values()].some(
+            pending => pending.state === 'dispatching' && pending.room === activeRoom && pending.accountId === deliveryInfo.accountId && pending.deliveryId === null,
+          )
+          if (hasDispatching) {
+            const heldKey = `${activeRoom}:${douyuMessageId}`
+            const existingHeld = this.heldDouyuEchoes.get(heldKey)
+            if (existingHeld) clearTimeout(existingHeld.timer)
+            const entry = buildEntry(`d${++this.noticeSeq}`)
+            const timer = setTimeout(() => { this.releaseHeldDouyuEcho(heldKey) }, HELD_ECHO_TTL_MS)
+            this.heldDouyuEchoes.set(heldKey, {
+              deliveryId: deliveryInfo.deliveryId,
+              accountId: deliveryInfo.accountId,
+              room: activeRoom,
+              roomGeneration: this.danmakuGeneration,
+              message: entry,
+              timer,
+            })
+            return null
+          }
+        }
+      } else if (message.platform === 'bilibili' && bilibili.bilibiliDmid) {
+        const dmid = bilibili.bilibiliDmid
+        const finalizedKey = `bilibili:${activeRoom}:${dmid}`
+        const candidate = buildEntry(`d${this.noticeSeq + 1}`)
+        if (this.upgradeFinalizedEchoRow(finalizedKey, activeRoom, candidate)) return null
+        for (const pending of this.pendingBilibiliSends.values()) {
+          if (pending.state === 'accepted' && pending.room === activeRoom && pending.dmid === dmid) {
+            if (pending.timer !== null) clearTimeout(pending.timer)
+            this.pendingBilibiliSends.delete(pending.localId)
+            this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, candidate, finalizedKey, activeRoom)
+            return null
+          }
+        }
+        if (bilibili.bilibiliUid) {
+          const dispatchingMatches = [...this.pendingBilibiliSends.values()].filter(
+            pending => pending.state === 'dispatching'
+              && pending.room === activeRoom
+              && pending.uid === bilibili.bilibiliUid
+              && pending.text === message.text,
+          )
+          if (dispatchingMatches.length === 1) {
+            const matched = dispatchingMatches[0]!
+            const heldKey = `${activeRoom}:${dmid}`
+            const existingHeld = this.heldBilibiliEchoes.get(heldKey)
+            if (existingHeld) clearTimeout(existingHeld.timer)
+            const entry = buildEntry(`d${++this.noticeSeq}`)
+            const timer = setTimeout(() => { this.releaseHeldBilibiliEcho(heldKey) }, HELD_ECHO_TTL_MS)
+            this.heldBilibiliEchoes.set(heldKey, {
+              localPendingId: matched.localId,
+              dmid,
+              room: activeRoom,
+              roomGeneration: this.danmakuGeneration,
+              message: entry,
+              timer,
+            })
+            return null
+          }
+        }
+      } else if (message.platform === 'douyin' && douyinMessageId) {
+        const finalizedKey = `douyin:${activeRoom}:${douyinMessageId}`
+        const candidate = buildEntry(`d${this.noticeSeq + 1}`)
+        if (this.upgradeFinalizedEchoRow(finalizedKey, activeRoom, candidate)) return null
+        for (const pending of this.pendingDouyinSends.values()) {
+          if (pending.state === 'accepted' && pending.room === activeRoom && pending.messageId === douyinMessageId) {
+            if (pending.timer !== null) clearTimeout(pending.timer)
+            this.pendingDouyinSends.delete(pending.localId)
+            this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, candidate, finalizedKey, activeRoom)
+            return null
+          }
+        }
+      }
+    }
+
     if (isGift) {
       if (!this.settingsValue.danmaku.showGifts) return null
       // Gift notices keep media-time alignment and user blocking, but are not chat text.
@@ -8955,6 +10645,24 @@ export class Session {
         this.pruneHuyaEchoStates()
         const existing = this.huyaEchoStates.get(`${activeRoom}:${huyaAccountEpoch}:${huyaEchoKey}`)
         if (existing?.settled) return
+        const finalizedKey = `huya:${activeRoom}:${huyaAccountEpoch}:${huyaEchoKey}`
+        this.pruneFinalizedEchoKeys()
+        if (this.finalizedEchoKeys.has(finalizedKey)) {
+          const huyaMeta = readHuyaChatMetadata(payload.huyaChat)
+          this.upgradeFinalizedEchoRow(finalizedKey, activeRoom, {
+            id: '',
+            text: payload.text,
+            user: typeof payload.username === 'string' ? payload.username.trim() || '匿名' : '匿名',
+            color: huyaChatColorHex(huyaMeta?.bulletColor) ?? colorForIndex(0),
+            platform: 'huya',
+            selfSent: true,
+            ...(huyaMeta ? { huyaChat: huyaMeta } : {}),
+            scheduleTime: this.timeline.playhead,
+            room: activeRoom,
+            receivedAt: receivedAt ?? this.now(),
+          })
+          return
+        }
       }
 
       const bilibili = platform === 'bilibili' ? copyBilibiliMetadata(payload) : {}
@@ -9029,6 +10737,8 @@ export class Session {
     const gift = normalizeDouyuGift(payload.gift)
     if ((payload.system === true || payload.gift !== undefined) && !gift) return
     const sender = normalizeDouyuSender(payload.sender)
+    const douyuMessageId = !gift && typeof payload.id === 'string' && payload.id.length > 0 && payload.id.length <= 160
+      ? payload.id : undefined
     const douyuLotteryActivityId = this.danmakuState.connected && !gift && typeof payload.room === 'string' && receivedAt !== undefined
       ? this.matchDouyuLotteryCommand?.({ room: payload.room, text: payload.text, receivedAt }) : null
     this.pushDanmaku({
@@ -9036,6 +10746,7 @@ export class Session {
       user: typeof payload.username === 'string' ? payload.username.trim() || '匿名' : '匿名',
       color: colorForIndex(typeof payload.color === 'number' ? payload.color : 0),
       platform, receivedAt,
+      ...(douyuMessageId ? { douyuMessageId } : {}),
       ...(douyuLotteryActivityId ? { douyuLotteryActivityId } : {}),
       ...(sender ? { sender } : {}),
       ...(gift ? { gift } : {}),
@@ -9052,9 +10763,17 @@ export class Session {
     const connected = state === 'connected'
     if (this.danmakuState.room?.startsWith('douyin:') && payload.room !== undefined && payload.room !== this.danmakuState.room) return
     if (connected && !this.danmakuState.connected) this.danmakuConnectionRevision++
-    if (!connected && this.danmakuState.room?.startsWith('huya:')
-      && (this.danmakuState.connected || state === 'reconnecting' || state === 'closed' || state === 'error')) {
-      this.retractHuyaOptimisticOnDisconnect()
+    if (!connected && (this.danmakuState.connected || state === 'reconnecting' || state === 'closed' || state === 'error')) {
+      const currentRoom = this.danmakuState.room
+      if (currentRoom?.startsWith('huya:')) {
+        this.retractHuyaOptimisticOnDisconnect()
+      } else if (currentRoom?.startsWith('bilibili:')) {
+        this.finalizeAcceptedOnDisconnect('bilibili')
+      } else if (currentRoom?.startsWith('douyin:')) {
+        this.finalizeAcceptedOnDisconnect('douyin')
+      } else if (currentRoom && /^[1-9]\d{0,11}$/.test(currentRoom)) {
+        this.finalizeAcceptedOnDisconnect('douyu')
+      }
     }
     this.danmakuState = {
       ...this.danmakuState,
@@ -9159,6 +10878,10 @@ export class Session {
           echo.settled = true
           echo.chatMessageId = settledMessage.id
           echo.chatMessage = settledMessage
+          if (this.upgradeFinalizedEchoRow(`huya:${echo.room}:${echo.accountEpoch}:${echo.echoKey}`, echo.room, settledMessage)) {
+            chatMutated = true
+            continue
+          }
           let matchedPending: PendingHuyaSend | null = null
           for (const pending of this.pendingHuyaSends.values()) {
             if (pending.status === 'accepted'
@@ -9307,6 +11030,10 @@ export class Session {
     this.huyaCooldownListeners.clear()
     this.huyaNoticeListeners.clear()
     this.huyaOverlayListeners.clear()
+    this.douyuCooldownListeners.clear()
+    this.bilibiliCooldownListeners.clear()
+    this.douyinCooldownListeners.clear()
+    this.sendPendingListeners.clear()
     this.autoSync.dispose()
     this.frameSampler?.dispose()
     this.engine.dispose()

@@ -22,6 +22,7 @@ type PendingDelivery = { view: DeliveryEvidence; uid: string; text: string; colo
 export class DeliveryTracker {
   private readonly records = new Map<string, PendingDelivery>()
   private readonly observedIds = new Set<string>()
+  private readonly observedListeners = new Set<(evidence: DeliveryEvidence) => void>()
   private readonly now: () => number
   private readonly id: () => string
   private readonly capacity: number
@@ -56,6 +57,11 @@ export class DeliveryTracker {
     return id
   }
 
+  subscribeObserved(listener: (evidence: DeliveryEvidence) => void): () => void {
+    this.observedListeners.add(listener)
+    return () => { this.observedListeners.delete(listener) }
+  }
+
   accept(id: string): void { this.markGateway(id, 'accepted') }
   reject(id: string): void { this.markGateway(id, 'rejected') }
   uncertain(id: string): void { this.markGateway(id, 'unknown') }
@@ -79,6 +85,10 @@ export class DeliveryTracker {
     candidate.view.messageId = message.id
     this.observedIds.add(key)
     if (this.observedIds.size > this.capacity * 2) this.observedIds.delete(this.observedIds.values().next().value!)
+    const snapshot = { ...candidate.view }
+    for (const listener of this.observedListeners) {
+      try { listener(snapshot) } catch { /* An observer cannot interrupt delivery tracking. */ }
+    }
     return candidate.view.id
   }
 
@@ -101,7 +111,7 @@ export class DeliveryTracker {
     }
   }
 
-  clear(): void { this.records.clear(); this.observedIds.clear() }
+  clear(): void { this.records.clear(); this.observedIds.clear(); this.observedListeners.clear() }
 
   private markGateway(id: string, evidence: Exclude<GatewayEvidence, 'pending'>): void {
     const record = this.records.get(id)

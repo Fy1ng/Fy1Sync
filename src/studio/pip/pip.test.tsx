@@ -305,6 +305,88 @@ describe('the PiP window', () => {
     expect(invoked('sendComposedDouyuMessage')).toHaveLength(0)
   })
 
+  it('waits quietly for douyu-delivery push on awaitingRoomEcho waiting-user, honors douyu-cooldown, and restores draft on not-observed', async () => {
+    install(pipState({ phase: 'ready', sendContext: { accountId: 'acc-1', room: '9999', canAttempt: true } }), {
+      sendComposedDouyuMessage: () => ({
+        status: 'waiting-user',
+        message: '发送结果未确认，请到斗鱼核对，本次不自动重发',
+        nextAllowedAt: null,
+        deliveryId: 'pip-del-1',
+        detail: { awaitingRoomEcho: true, reason: 'socket-closed' },
+      }),
+      getDouyuDelivery: () => ({
+        id: 'pip-del-1',
+        accountId: 'acc-1',
+        room: '9999',
+        sentAt: Date.now(),
+        deadlineAt: Date.now() + 15_000,
+        gateway: 'unknown',
+        roomEcho: 'pending',
+        observedAt: null,
+        messageId: null,
+      }),
+    })
+    render(<PipPage />)
+    await flush()
+
+    const input = screen.getByLabelText('发送弹幕')
+    fireEvent.change(input, { target: { value: '小窗等待回声' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(invoked('sendComposedDouyuMessage')).toHaveLength(1))
+    // Cleared immediately and does NOT flash waiting-user while room echo is pending!
+    expect(input).toHaveValue('')
+    expect(screen.queryByText(/未确认/)).toBeNull()
+
+    // Mismatched room/account douyu-delivery push is ignored; matching push confirms cleanly.
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'douyu-delivery', data: { id: 'pip-del-1', accountId: 'other', room: '9999', roomEcho: 'observed', gateway: 'unknown', sentAt: 0, deadlineAt: 1, observedAt: 1, messageId: 'm1' } })
+      }
+    })
+    expect(screen.queryByText('发送成功')).toBeNull()
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'douyu-delivery', data: { id: 'pip-del-1', accountId: 'acc-1', room: '9999', roomEcho: 'observed', gateway: 'unknown', sentAt: 0, deadlineAt: 1, observedAt: 1, messageId: 'm1' } })
+      }
+    })
+    expect(await screen.findByText('发送成功')).toBeInTheDocument()
+
+    // Shared douyu-cooldown disables submit with countdown.
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'douyu-cooldown', data: { accountId: 'acc-1', room: '9999', nextAllowedAt: Date.now() + 4_500 } })
+      }
+    })
+    expect(screen.getByRole('button', { name: /[1-5]s/ })).toBeDisabled()
+
+    // Switching PiP to another room/account resets old cooldown immediately so new context is not locked!
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'pip', data: pipState({ phase: 'ready', sendContext: { accountId: 'acc-2', room: '9999', canAttempt: true } }) })
+      }
+    })
+    expect(screen.getByRole('button', { name: '发送' })).toBeInTheDocument()
+
+    // If getEnhancedPip reports switched account in cooldown mid-flight, old account draft MUST NOT be restored into the new account's box!
+    states.unshift(pipState({ phase: 'ready', sendContext: { accountId: 'acc-3', room: '9999', canAttempt: true, nextAllowedAt: Date.now() + 5_000 } }))
+    fireEvent.change(input, { target: { value: '切号冷却不回填' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByText(/秒后发送/, { selector: '.pip-outcome' })).toBeInTheDocument()
+    expect(input).toHaveValue('')
+
+    // Switch to acc-4 without cooldown, then getEnhancedPip reports sign-out mid-flight -> draft MUST NOT restore into signed-out box!
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'pip', data: pipState({ phase: 'ready', sendContext: { accountId: 'acc-4', room: '9999', canAttempt: true } }) })
+      }
+    })
+    states.unshift(pipState({ phase: 'ready', sendContext: { accountId: null, room: '9999', canAttempt: false } }))
+    fireEvent.change(input, { target: { value: '旧号私密草稿' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByText('未登录斗鱼账号', { selector: '.pip-outcome' })).toBeInTheDocument()
+    expect(input).toHaveValue('')
+  })
+
   it('releases every subscription and the video on unmount', async () => {
     install(pipState({ phase: 'ready' }))
     const { container, unmount } = render(<StrictMode><PipPage /></StrictMode>)

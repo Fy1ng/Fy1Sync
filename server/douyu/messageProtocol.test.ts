@@ -171,3 +171,38 @@ describe('official fdm color permissions', () => {
     expect(() => messageColorPalette(encoded)).toThrow('Unsupported')
   })
 })
+
+describe('non-critical frame tolerance during send exchange', () => {
+  const rawServerFrame = (payload: string): Buffer => {
+    const body = Buffer.from(`${payload}\0`, 'utf8')
+    const header = Buffer.alloc(12)
+    header.writeUInt32LE(body.length + 8, 0)
+    header.writeUInt32LE(body.length + 8, 4)
+    header.writeUInt16LE(690, 8)
+    return Buffer.concat([header, body])
+  }
+
+  it('skips malformed non-critical room broadcast frames when tolerateNonCritical is enabled and decodes subsequent chatres', () => {
+    const malformedBroadcast = rawServerFrame('type@=ranklist/bad@X/extra/')
+    const chatres = serverFrame({ type: 'chatres', res: 288, cst: '1700000000000' })
+    const combined = Buffer.concat([malformedBroadcast, chatres])
+
+    // Default strict mode still throws.
+    expect(() => new MessageFrameDecoder().feed(combined)).toThrow()
+
+    // Tolerant mode skips the unrelated broadcast and preserves chatres cleanly.
+    const decoder = new MessageFrameDecoder({ tolerateNonCritical: true })
+    expect(decoder.feed(combined)).toEqual([{ type: 'chatres', res: '288', cst: '1700000000000' }])
+  })
+
+  it.each([
+    'type@=chatres/res@=288/res@=2/',
+    'type@=loginres/bad@X/',
+    'type@=error/code@=1/code@=2/',
+    'type@=ranklist/type@=chatres/res@=288/',
+    'res@=288/',
+  ])('still rejects malformed critical or ambiguous frames even when tolerateNonCritical is enabled: %s', payload => {
+    const frame = rawServerFrame(payload)
+    expect(() => new MessageFrameDecoder({ tolerateNonCritical: true }).feed(frame)).toThrow()
+  })
+})

@@ -831,3 +831,51 @@ describe('known-unsent deferral is distinct from submitted outcomes', () => {
     if (reason === '290') expect(result.nextAllowedAt).toBe(BASE + 20_000)
   })
 })
+
+describe('structured diagnostics, awaitingRoomEcho gating, and nextAllowedAt query', () => {
+  it('attaches sanitized diagnostics and awaitingRoomEcho:true for unknown post-dispatch closes without leaking text or credentials', async () => {
+    fakeClock()
+    const tracker = new DeliveryTracker({ now: () => Date.now(), id: () => 'ev-close-1' })
+    const { sender } = setup({
+      ack: (_message, socket) => { socket.emit('close', { code: 1006 }) },
+    }, { deliveryTracker: tracker })
+    const result = await sender.send(input, signal())
+    expect(result.status).toBe('waiting-user')
+    expect(result.deliveryId).toBe('ev-close-1')
+    expect(result.detail).toMatchObject({ reason: 'gateway-closed-after-dispatch', closeCode: 1006, awaitingRoomEcho: true })
+    expect(JSON.stringify(result.detail)).not.toContain(input.text)
+    expect(JSON.stringify(result.detail)).not.toContain('acf_')
+    expect(sender.nextAllowedAt(input.accountId, input.room)).toBe(BASE + 1_000)
+    vi.setSystemTime(BASE + 1_500)
+    expect(sender.nextAllowedAt(input.accountId, input.room)).toBeNull()
+  })
+
+  it.each([
+    { label: 'chatres 391', frame: (cst: string) => ({ type: 'chatres', res: 391, cst }) },
+    { label: 'chatres 6', frame: (cst: string) => ({ type: 'chatres', res: 6, cst }) },
+    { label: 'error 59', frame: () => ({ type: 'error', code: 59 }) },
+    { label: 'error 267', frame: () => ({ type: 'error', code: 267 }) },
+  ])('never sets awaitingRoomEcho or promotes explicit gateway status $label even when DeliveryTracker observed a matching room message', async ({ label, frame }) => {
+    fakeClock()
+    const tracker = new DeliveryTracker({ now: () => Date.now(), id: () => `ev-${label.replace(/\s+/g, '-')}` })
+    const { sender } = setup({
+      ack: (message, socket) => {
+        tracker.observe({
+          id: `msg-${label.replace(/\s+/g, '-')}`,
+          room: input.room,
+          text: input.text,
+          username: 'tester',
+          color: input.color,
+          level: 1,
+          receivedAt: Date.now(),
+          system: false,
+          sender: { uid: '42' },
+        })
+        socket.receive(frame(message.cst!))
+      },
+    }, { deliveryTracker: tracker })
+    const result = await sender.send(input, signal())
+    expect(result.status).toBe('waiting-user')
+    expect((result.detail as Record<string, unknown> | undefined)?.awaitingRoomEcho).not.toBe(true)
+  })
+})
