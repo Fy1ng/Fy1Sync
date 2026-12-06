@@ -513,7 +513,7 @@ describe('Huya offline production wiring isolation (M2 / M3 / M5)', () => {
       platform: 'win32',
     })).toEqual({ path: null, disposable: false })
 
-    const createSpy = vi.fn((root: string) => path.join(root, 'fy1sync-offline-abc'))
+    const createSpy = vi.fn((root: string) => path.win32.join(root, 'fy1sync-offline-abc'))
     const autoDisposable = resolveIsolatedUserDataDir(
       { STREAM_SYNC_E2E: '1', STREAM_SYNC_OFFLINE_E2E: '1' },
       defaultDir,
@@ -568,7 +568,7 @@ describe('Huya offline production wiring isolation (M2 / M3 / M5)', () => {
       defaultDir,
       {
         disposableRoot: 'C:\\Users\\Test\\AppData\\Local\\Temp',
-        createDisposableDir: r => path.join(r, 'fy1sync-offline-ok'),
+        createDisposableDir: r => path.win32.join(r, 'fy1sync-offline-ok'),
         realpath: identityRealpath,
         homedir: 'C:\\Users\\Test',
         platform: 'win32',

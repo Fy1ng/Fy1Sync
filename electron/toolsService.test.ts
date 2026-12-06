@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -240,8 +240,10 @@ describe('DesktopTools service', () => {
   it('rejects a non-empty but unrunnable bundled yt-dlp binary and keeps the working managed version active', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'syncer-tools-corrupt-bundled-')); roots.push(root)
     const bundledDir = await createBundledDir(root)
-    const corruptBundledBinary = path.join(bundledDir, toolFilename('yt-dlp'))
-    await writeFile(corruptBundledBinary, 'corrupted-non-empty-executable', { mode: 0o700 })
+    const corruptBundledBinaryPath = path.join(bundledDir, toolFilename('yt-dlp'))
+    await writeFile(corruptBundledBinaryPath, 'corrupted-non-empty-executable', { mode: 0o700 })
+    // Resolve symlinks (e.g. macOS /var -> /private/var) to match locateTool's realpath output.
+    const corruptBundledBinary = await realpath(corruptBundledBinaryPath)
 
     let bundledBroken = true
     vi.mocked(toolVersion).mockImplementation(async (file: string, ytdlp?: boolean) => {
@@ -297,7 +299,7 @@ describe('DesktopTools service', () => {
   it('never lets a stale failing restore(bundled) check overwrite a concurrent update that completes meanwhile', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'syncer-tools-stale-restore-')); roots.push(root)
     const bundledDir = await createBundledDir(root)
-    const bundledBinary = path.join(bundledDir, toolFilename('yt-dlp'))
+    const bundledBinary = await realpath(path.join(bundledDir, toolFilename('yt-dlp')))
     let startedCheck!: () => void
     const checkStarted = new Promise<void>(resolve => { startedCheck = resolve })
     let finishCheck!: () => void
@@ -350,7 +352,7 @@ describe('DesktopTools service', () => {
   it('skips a stale restore(bundled) whose check succeeds after direct updater state change, keeps newer restore errors across older status reads, and expires cached version failures', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'syncer-tools-races-')); roots.push(root)
     const bundledDir = await createBundledDir(root)
-    const bundledBinary = path.join(bundledDir, toolFilename('yt-dlp'))
+    const bundledBinary = await realpath(path.join(bundledDir, toolFilename('yt-dlp')))
 
     // Case 1: Updater state mutates directly (e.g. activePath fallback without bumping actionEpoch) while restore check is awaiting success.
     let startedSuccessCheck!: () => void

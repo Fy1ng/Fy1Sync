@@ -1967,7 +1967,7 @@ describe('BufferManager RTMP direct streams', () => {
     })
     const f = await fixture({ pullRtmp, maxReconnects: 0 })
     await f.manager.start('official', async () => rtmpInput())
-    await until(() => f.children.length === 1 && f.clock.timers.size > 0)
+    await until(() => f.children.length === 1 && [...f.clock.timers.values()].some(t => t.at === f.clock.time))
     await f.clock.advance(10)
     await until(() => f.children.length === 2)
 
@@ -2076,6 +2076,7 @@ describe('BufferManager RTMP direct streams', () => {
     const seenCodecHints: Array<'hevc' | undefined> = []
     let releaseFinal!: () => void
     let releaseRun0!: () => void
+    let releaseRun1!: () => void
     const pullRtmp: NonNullable<BufferManagerOptions['pullRtmp']> = vi.fn(async (source, options) => {
       call += 1
       seenCodecHints.push(source.videoCodecHint)
@@ -2088,6 +2089,7 @@ describe('BufferManager RTMP direct streams', () => {
       if (call === 2) {
         // Reconnect starts with stale hevc hint, then sees delayed AVC -> clears hint & requests relaunch.
         options.createOutput?.({ hasVideo: false, hasAudio: true, ...(source.videoCodecHint ? { videoCodec: source.videoCodecHint } : {}) })
+        await new Promise<void>(resolve => { releaseRun1 = resolve })
         source.onMediaHint?.({ expectVideo: true, videoCodec: null, relaunch: true })
         return { kind: 'media-hint-relaunch' as const }
       }
@@ -2113,7 +2115,8 @@ describe('BufferManager RTMP direct streams', () => {
     expect(f.commands[1]!.args).toContain('hvc1')
 
     // Run 1 finishes with media-hint-relaunch after signaling videoCodec: null -> Run 2 spawns WITHOUT hvc1!
-    await until(() => f.clock.timers.size > 0)
+    releaseRun1()
+    await until(() => [...f.clock.timers.values()].some(t => t.at === f.clock.time))
     await f.clock.advance(10)
     await until(() => f.children.length === 3)
     expect(seenCodecHints[2]).toBeUndefined()
