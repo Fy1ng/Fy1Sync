@@ -38,7 +38,7 @@ describe('mergeSettings', () => {
       nudgeBack: ['Comma', 'BracketLeft'], nudgeForward: ['Period', 'BracketRight'],
       autoAlign: ['KeyA'], reloadMain: ['KeyR'],
       toggleOfficialMute: ['Digit1'], toggleCommentaryMute: ['Digit2'], switchAudioSource: ['KeyS'],
-      toggleDanmaku: ['KeyD'], toggleSidebar: ['KeyC'], toggleFullscreen: ['KeyF'],
+      toggleDanmaku: ['KeyD'], toggleSidebar: ['KeyC'], quickDanmaku: ['KeyT'], toggleFullscreen: ['KeyF'],
     })
   })
 
@@ -54,9 +54,12 @@ describe('mergeSettings', () => {
       toggleOfficialMute: [],
       toggleCommentaryMute: ['Digit2'],
       switchAudioSource: [],
+      quickDanmaku: ['KeyT'],
     })
     const legacyUsingR = { ...legacy, toggleDanmaku: ['KeyR'] }
     expect(mergeSettings({ shortcuts: legacyUsingR }).shortcuts.reloadMain).toEqual([])
+    const legacyUsingT = { ...legacy, toggleDanmaku: ['KeyT'] }
+    expect(mergeSettings({ shortcuts: legacyUsingT }).shortcuts.quickDanmaku).toEqual([])
     const unmodifiedLegacy = { ...legacy, toggleDanmaku: ['KeyD'], toggleFullscreen: ['KeyF'] }
     expect(mergeSettings({ shortcuts: unmodifiedLegacy }).shortcuts).toEqual(DEFAULT_SETTINGS.shortcuts)
   })

@@ -24,7 +24,14 @@ import { useComposer } from './composer'
 import { usePlatformComposer } from './platformComposerContext'
 import { bilibiliReplyTargetFor, canRepeatBilibiliMessage } from './platformChatSupport'
 import { useDanmakuActions } from './danmakuActions'
+import {
+  useDanmakuLaunch,
+  type LaunchFailureNotice,
+  type QuickLaunchRequest,
+  type ScreenBox,
+} from './danmakuLaunch'
 import { ScrollingLayer, type LayerEntry, type LayerItem } from './danmakuLayer'
+import { canAnimateElement } from './motion'
 import { isReadOnlyDanmakuPlatform, isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { fillBilibiliMessage } from './BilibiliMessage'
 import { RELEASE_DANMAKU_HOVER_EVENT } from '../ui/floatingWindow'
@@ -55,6 +62,29 @@ const MENU_HEIGHT = 36
 /** The menu starts a little left of the pointer, so the pointer lands on its first entries. */
 const MENU_POINTER_INSET = 24
 const MENU_MARGIN = 8
+const OFF_MODE_POP_FADE_MS = 460
+const BOOMERANG_FLIGHT_MS = 330
+const LAUNCH_RECORD_TTL_MS = 25_000
+
+interface ActiveQuickLaunch {
+  launchId: string
+  request: QuickLaunchRequest
+  itemId: string
+  createdAt: number
+  fallbackPoint: { x: number; y: number }
+  fadeGhost: {
+    node: HTMLElement
+    anim: Animation | null
+    timer: ReturnType<typeof setTimeout> | null
+  } | null
+}
+
+interface ActiveBoomerangGhost {
+  node: HTMLElement
+  anim: Animation | null
+  timer: ReturnType<typeof setTimeout> | null
+  finish: () => void
+}
 
 /** The "×N" a merged duplicate carries, or nothing for a single message. */
 function countLabel(message: DanmakuMessage): string {
@@ -68,13 +98,17 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   const composer = useComposer()
   const platformComposer = usePlatformComposer()
   const actions = useDanmakuActions()
+  const launch = useDanmakuLaunch()
   const [note, setNote] = useState<string | DisplayError | null>(null)
   const noteRevision = useRef(0)
   const gapRef = useRef(snapshot.danmakuPreferences.verticalGapPx)
   gapRef.current = snapshot.danmakuPreferences.verticalGapPx
 
   const hostRef = useRef<HTMLDivElement | null>(null)
+  const launchHostRef = useRef<HTMLDivElement | null>(null)
   const layerRef = useRef<ScrollingLayer<DanmakuMessage> | null>(null)
+  const activeLaunchesRef = useRef<Map<string, ActiveQuickLaunch>>(new Map())
+  const activeBoomerangsRef = useRef<Set<ActiveBoomerangGhost>>(new Set())
   const sizeRef = useRef({ width: 0, height: 0 })
   const needsMeasureRef = useRef(false)
   const settingsRef = useRef(danmaku)
@@ -188,6 +222,37 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     }, delayMs)
   }, [cancelLeave, clearAim, holdItem, release])
 
+  const clearFadeGhost = useCallback((entry: ActiveQuickLaunch): void => {
+    const ghost = entry.fadeGhost
+    if (!ghost) return
+    entry.fadeGhost = null
+    if (ghost.timer !== null) clearTimeout(ghost.timer)
+    try { ghost.anim?.cancel() } catch { /* Ignore finished animations. */ }
+    ghost.node.remove()
+  }, [])
+
+  const clearAllLaunchGhosts = useCallback((): void => {
+    for (const entry of activeLaunchesRef.current.values()) {
+      clearFadeGhost(entry)
+    }
+    activeLaunchesRef.current.clear()
+    for (const ghost of [...activeBoomerangsRef.current]) {
+      activeBoomerangsRef.current.delete(ghost)
+      if (ghost.timer !== null) clearTimeout(ghost.timer)
+      try { ghost.anim?.cancel() } catch { /* Ignore finished animations. */ }
+      ghost.node.remove()
+    }
+  }, [clearFadeGhost])
+
+  const pruneActiveLaunches = useCallback((): void => {
+    const now = Date.now()
+    for (const [id, entry] of activeLaunchesRef.current) {
+      if (now - entry.createdAt > LAUNCH_RECORD_TTL_MS && !entry.fadeGhost) {
+        activeLaunchesRef.current.delete(id)
+      }
+    }
+  }, [])
+
   const flush = useCallback(() => {
     noteRevision.current++
     layerRef.current?.clear()
@@ -276,6 +341,298 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       onScreen.delete(latest.duplicateGroupId!)
     }
   }), [session])
+  const buildBulletNode = useCallback((message: DanmakuMessage): HTMLElement => {
+    const settings = settingsRef.current
+    const node = document.createElement('span')
+    node.className = message.selfSent ? 'danmaku-item is-self' : 'danmaku-item'
+    if (message.platform === 'bilibili') fillBilibiliMessage(node, message.text, message)
+    else node.textContent = message.douyin?.emoji?.fallback || message.text
+    if (message.duplicateGroupId) {
+      const badge = document.createElement('span')
+      badge.className = 'danmaku-count'
+      badge.textContent = countLabel(message)
+      node.appendChild(badge)
+    }
+    node.style.fontSize = `${settings.fontSize}px`
+    node.style.opacity = String(settings.opacity)
+    if (message.color) node.style.color = message.color
+    return node
+  }, [])
+
+  const entryFor = useCallback((message: DanmakuMessage, extra?: Pick<LayerEntry<DanmakuMessage>, 'launch' | 'forceLane'>): LayerEntry<DanmakuMessage> => {
+    const settings = settingsRef.current
+    return {
+      data: message,
+      text: message.text,
+      fontSize: settings.fontSize,
+      build: () => buildBulletNode(message),
+      ...extra,
+    }
+  }, [buildBulletNode])
+
+  const stagePointFromScreenBox = useCallback((box: ScreenBox | null, fallback?: { x: number; y: number }): { x: number; y: number } => {
+    const host = hostRef.current
+    const { width, height } = sizeRef.current
+    if (box && host) {
+      const hostRect = host.getBoundingClientRect()
+      if (hostRect.width > 0 || hostRect.height > 0) {
+        return {
+          x: Math.max(12, Math.min(Math.max(12, width - 48), box.left - hostRect.left)),
+          y: Math.max(8, Math.min(Math.max(8, height - 32), box.top - hostRect.top)),
+        }
+      }
+    }
+    return fallback ?? {
+      x: Math.max(16, (width || 800) - 220),
+      y: Math.max(16, (height || 450) - 110),
+    }
+  }, [])
+
+  const upgradeItemInPlace = useCallback((item: ActiveItem, nextMessage: DanmakuMessage): void => {
+    const hadEmotes = item.data.emotes?.length ?? 0
+    const nextEmotes = nextMessage.emotes?.length ?? 0
+    const hadSelf = item.node.classList.contains('is-self')
+    const nextSelf = Boolean(nextMessage.selfSent)
+    item.data = nextMessage
+    if (nextMessage.color) item.node.style.color = nextMessage.color
+    let needsRefit = false
+    if (nextMessage.platform === 'bilibili' && nextEmotes > hadEmotes) {
+      const existingBadge = item.node.querySelector('.danmaku-count')
+      item.node.replaceChildren()
+      fillBilibiliMessage(item.node, nextMessage.text, nextMessage)
+      if (existingBadge) item.node.appendChild(existingBadge)
+      needsRefit = true
+    }
+    if (hadSelf !== nextSelf) {
+      item.node.classList.toggle('is-self', nextSelf)
+      needsRefit = true
+    }
+    if (needsRefit) layerRef.current?.refit(item)
+    if (menuRef.current?.item === item) {
+      setMenu((current) => current && current.item === item ? { ...current } : current)
+    }
+  }, [])
+
+  const syntheticMessageForLaunch = useCallback((request: QuickLaunchRequest): DanmakuMessage => ({
+    id: request.boundMessageId ?? request.launchId,
+    text: request.text,
+    user: request.user,
+    color: request.color || '#ffffff',
+    platform: request.platform,
+    selfSent: true,
+    ...(request.emotes ? { emotes: request.emotes } : {}),
+    ...(request.emoteKind ? { bilibiliEmoteKind: request.emoteKind } : {}),
+    room: request.room,
+    scheduleTime: 0,
+    receivedAt: Date.now(),
+  }), [])
+
+  const playOffModeLaunchFade = useCallback((request: QuickLaunchRequest, message: DanmakuMessage): void => {
+    pruneActiveLaunches()
+    const origin = stagePointFromScreenBox(request.originRect)
+    const peakX = Math.max(16, origin.x - 18)
+    const peakY = Math.max(14, origin.y - 96)
+    const record: ActiveQuickLaunch = {
+      launchId: request.launchId,
+      request,
+      itemId: message.id,
+      createdAt: Date.now(),
+      fallbackPoint: { x: peakX, y: peakY },
+      fadeGhost: null,
+    }
+    activeLaunchesRef.current.set(request.launchId, record)
+
+    const launchHost = launchHostRef.current
+    if (!launchHost) return
+    const node = buildBulletNode(message)
+    node.classList.add('is-quick-fade')
+    node.style.transform = `translate3d(${origin.x}px, ${origin.y}px, 0) scale(0.86)`
+    launchHost.appendChild(node)
+
+    if (!canAnimateElement(node)) {
+      node.remove()
+      return
+    }
+    const anim = node.animate(
+      [
+        { transform: `translate3d(${origin.x}px, ${origin.y}px, 0) scale(0.86)`, opacity: 0.94, offset: 0 },
+        { transform: `translate3d(${peakX}px, ${peakY + 14}px, 0) scale(1.03)`, opacity: 1, offset: 0.45 },
+        { transform: `translate3d(${peakX - 8}px, ${peakY}px, 0) scale(0.98)`, opacity: 0, offset: 1 },
+      ],
+      { duration: OFF_MODE_POP_FADE_MS, easing: 'cubic-bezier(0.2, 0.85, 0.25, 1)', fill: 'forwards' },
+    )
+    const cleanup = (): void => {
+      if (record.fadeGhost?.node !== node) return
+      clearFadeGhost(record)
+    }
+    const timer = setTimeout(cleanup, OFF_MODE_POP_FADE_MS + 60)
+    record.fadeGhost = { node, anim, timer }
+    anim.onfinish = cleanup
+    anim.oncancel = cleanup
+  }, [buildBulletNode, clearFadeGhost, pruneActiveLaunches, stagePointFromScreenBox])
+
+  const launchIntoScrollingLayer = useCallback((request: QuickLaunchRequest, message: DanmakuMessage, nowMs: number): boolean => {
+    pruneActiveLaunches()
+    const layer = layerRef.current
+    if (!layer) return false
+    if (needsMeasureRef.current || sizeRef.current.width <= 0 || sizeRef.current.height <= 0) {
+      needsMeasureRef.current = false
+      syncHostSize(nowMs)
+    }
+    const origin = stagePointFromScreenBox(request.originRect)
+    const spawned = layer.spawn([
+      entryFor(message, {
+        launch: { launchId: request.launchId, originX: origin.x, originY: origin.y },
+        forceLane: true,
+      }),
+    ], nowMs)
+    const placed = spawned[0]
+    if (!placed) return false
+    if (placed.data.platform === 'huya') session.markHuyaOverlaySpawned(placed.data.id)
+    activeLaunchesRef.current.set(request.launchId, {
+      launchId: request.launchId,
+      request,
+      itemId: placed.data.id,
+      createdAt: Date.now(),
+      fallbackPoint: { x: placed.from, y: placed.top },
+      fadeGhost: null,
+    })
+    return true
+  }, [entryFor, pruneActiveLaunches, session, stagePointFromScreenBox, syncHostSize])
+
+  const handleBeginLaunch = useCallback((request: QuickLaunchRequest): void => {
+    const message = syntheticMessageForLaunch(request)
+    if (settingsRef.current.enabled) {
+      const ok = launchIntoScrollingLayer(request, message, performance.now())
+      if (!ok) playOffModeLaunchFade(request, message)
+    } else {
+      playOffModeLaunchFade(request, message)
+    }
+  }, [launchIntoScrollingLayer, playOffModeLaunchFade, syntheticMessageForLaunch])
+
+  const handleFailLaunch = useCallback((failure: LaunchFailureNotice, onLanded: () => void): void => {
+    const record = activeLaunchesRef.current.get(failure.launchId)
+    activeLaunchesRef.current.delete(failure.launchId)
+
+    const host = hostRef.current
+    const hostRect = host?.getBoundingClientRect() ?? null
+    const layer = layerRef.current
+    let startPoint: { x: number; y: number } | null = null
+    let ghostMessage: DanmakuMessage | null = null
+
+    if (layer) {
+      const flying = layer.items.find(item =>
+        item.launchId === failure.launchId || (record !== undefined && item.data.id === record.itemId),
+      )
+      if (flying) {
+        ghostMessage = flying.data
+        if (hostRect && (hostRect.width > 0 || hostRect.height > 0)) {
+          const rect = flying.node.getBoundingClientRect()
+          if (rect.width > 0 || rect.height > 0) {
+            startPoint = { x: rect.left - hostRect.left, y: rect.top - hostRect.top }
+          }
+        }
+        if (menuRef.current?.item === flying) release()
+        layer.remove(item => item === flying)
+      }
+    }
+
+    if (record?.fadeGhost) {
+      if (!startPoint && hostRect && (hostRect.width > 0 || hostRect.height > 0)) {
+        const rect = record.fadeGhost.node.getBoundingClientRect()
+        if (rect.width > 0 || rect.height > 0) {
+          startPoint = { x: rect.left - hostRect.left, y: rect.top - hostRect.top }
+        }
+      }
+      clearFadeGhost(record)
+    }
+
+    if (!startPoint) {
+      startPoint = record?.fallbackPoint ?? {
+        x: Math.max(24, (sizeRef.current.width || 800) - 180),
+        y: 24,
+      }
+    }
+    if (!ghostMessage && record) {
+      ghostMessage = syntheticMessageForLaunch(record.request)
+    }
+
+    const targetBox = launch?.prepareQuickBarForReturn(failure) ?? null
+    const targetPoint = stagePointFromScreenBox(targetBox)
+    const launchHost = launchHostRef.current
+    if (!launchHost || !ghostMessage) {
+      onLanded()
+      return
+    }
+
+    const node = buildBulletNode(ghostMessage)
+    node.classList.add('is-boomerang')
+    node.style.transform = `translate3d(${startPoint.x}px, ${startPoint.y}px, 0) scale(1)`
+    launchHost.appendChild(node)
+
+    if (!canAnimateElement(node)) {
+      node.remove()
+      onLanded()
+      return
+    }
+
+    const midX = Math.max(12, Math.max(startPoint.x, targetPoint.x) + 14)
+    const midY = Math.max(8, (startPoint.y + targetPoint.y) / 2 - 22)
+    let finished = false
+    const entry: ActiveBoomerangGhost = {
+      node,
+      anim: null,
+      timer: null,
+      finish: () => {
+        if (finished) return
+        finished = true
+        activeBoomerangsRef.current.delete(entry)
+        if (entry.timer !== null) clearTimeout(entry.timer)
+        node.remove()
+        onLanded()
+      },
+    }
+    const anim = node.animate(
+      [
+        { transform: `translate3d(${startPoint.x}px, ${startPoint.y}px, 0) scale(1.03)`, opacity: 1, offset: 0 },
+        { transform: `translate3d(${midX}px, ${midY}px, 0) scale(0.95)`, opacity: 0.96, offset: 0.48 },
+        { transform: `translate3d(${targetPoint.x}px, ${targetPoint.y}px, 0) scale(0.78)`, opacity: 0.25, offset: 1 },
+      ],
+      { duration: BOOMERANG_FLIGHT_MS, easing: 'cubic-bezier(0.32, 0.05, 0.2, 1)', fill: 'forwards' },
+    )
+    entry.anim = anim
+    entry.timer = setTimeout(entry.finish, BOOMERANG_FLIGHT_MS + 60)
+    activeBoomerangsRef.current.add(entry)
+    anim.onfinish = entry.finish
+    anim.oncancel = entry.finish
+  }, [buildBulletNode, clearFadeGhost, launch, release, stagePointFromScreenBox, syntheticMessageForLaunch])
+
+  const handleCancelLaunch = useCallback((launchId: string): void => {
+    const record = activeLaunchesRef.current.get(launchId)
+    if (record) {
+      clearFadeGhost(record)
+      activeLaunchesRef.current.delete(launchId)
+    }
+    const layer = layerRef.current
+    if (layer) {
+      const flying = layer.items.find(item => item.launchId === launchId || (record !== undefined && item.data.id === record.itemId))
+      if (flying) {
+        if (menuRef.current?.item === flying) release()
+        layer.remove(item => item === flying)
+      }
+    }
+  }, [clearFadeGhost, release])
+
+  useEffect(() => {
+    if (!launch) return
+    return launch.registerStage({
+      onBeginLaunch: handleBeginLaunch,
+      onFailLaunch: handleFailLaunch,
+      onCancelLaunch: handleCancelLaunch,
+      onClearRoom: clearAllLaunchGhosts,
+    })
+  }, [launch, handleBeginLaunch, handleFailLaunch, handleCancelLaunch, clearAllLaunchGhosts])
+
   useEffect(() => session.subscribeHuyaOverlayEvents((event) => {
     const layer = layerRef.current
     if (!layer) return
@@ -286,64 +643,87 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     }
     const target = layer.items.find((item) => item.data.id === event.id)
     if (!target) return
-    const hadSelf = target.node.classList.contains('is-self')
-    const nextSelf = Boolean(event.message.selfSent)
-    target.data = event.message
-    target.node.style.color = event.message.color || ''
-    if (hadSelf !== nextSelf) {
-      target.node.classList.toggle('is-self', nextSelf)
-      if (nextSelf) layer.refit(target)
+    if (event.message.platform === 'douyin' && event.message.selfSent && launch) {
+      const dedup = launch.matchAndConsumeEchoDedup(event.message)
+      if (dedup) {
+        const optimistic = layer.items.find(item => item.launchId === dedup.launchId)
+        if (optimistic && optimistic !== target) {
+          upgradeItemInPlace(optimistic, event.message)
+          if (menuRef.current?.item === target) release()
+          layer.remove(item => item === target)
+          return
+        }
+        if (!optimistic && target.launchId !== dedup.launchId) {
+          if (menuRef.current?.item === target) release()
+          layer.remove(item => item === target)
+          return
+        }
+      }
     }
-    if (menuRef.current?.item === target) {
-      setMenu((current) => current && current.item === target ? { ...current } : current)
-    }
-  }), [session, release])
+    upgradeItemInPlace(target, event.message)
+  }), [session, release, launch, upgradeItemInPlace])
   useEffect(() => { if (!danmaku.enabled) flush() }, [danmaku.enabled, flush])
   useEffect(() => { if (!danmaku.hoverPause) release() }, [danmaku.hoverPause, release])
-  useEffect(() => { flush() }, [snapshot.danmaku.room, flush])
-  useEffect(() => flush, [flush])
+  useEffect(() => { flush(); clearAllLaunchGhosts() }, [snapshot.danmaku.room, flush, clearAllLaunchGhosts])
+  useEffect(() => () => { flush(); clearAllLaunchGhosts() }, [flush, clearAllLaunchGhosts])
   useEffect(() => {
     window.addEventListener(RELEASE_DANMAKU_HOVER_EVENT, release)
     return () => window.removeEventListener(RELEASE_DANMAKU_HOVER_EVENT, release)
   }, [release])
 
-  const entryFor = (message: DanmakuMessage): LayerEntry<DanmakuMessage> => {
-    const settings = settingsRef.current
-    return {
-      data: message, text: message.text, fontSize: settings.fontSize,
-      build: () => {
-        const node = document.createElement('span')
-        node.className = message.selfSent ? 'danmaku-item is-self' : 'danmaku-item'
-        if (message.platform === 'bilibili') fillBilibiliMessage(node, message.text, message)
-        else node.textContent = message.douyin?.emoji?.fallback || message.text
-        if (message.duplicateGroupId) {
-          const badge = document.createElement('span')
-          badge.className = 'danmaku-count'
-          badge.textContent = countLabel(message)
-          node.appendChild(badge)
-        }
-        node.style.fontSize = `${settings.fontSize}px`
-        node.style.opacity = String(settings.opacity)
-        if (message.color) node.style.color = message.color
-        return node
-      },
-    }
-  }
-
   useAnimationFrame((nowMs) => {
     // Draining continues with the overlay off: the chat list reads the same releases.
     const released = session.drainDanmaku()
     const layer = layerRef.current
-    if (!settingsRef.current.enabled || !layer) return
     const scrolling = released.filter((message) => !message.system && !message.gift && !message.huyaGift && !message.bilibiliGift && !message.douyin?.gift)
+
+    if (!settingsRef.current.enabled) {
+      // Even with scrolling danmaku disabled, consume any pending Huya quick-launch to play its short upward pop-fade.
+      if (launch && scrolling.length > 0) {
+        for (const message of scrolling) {
+          if (message.platform === 'huya') {
+            const pendingLaunch = launch.consumePendingLaunchForMessage(message.id)
+            if (pendingLaunch) playOffModeLaunchFade(pendingLaunch, message)
+          } else {
+            launch.matchAndConsumeEchoDedup(message)
+          }
+        }
+      }
+      return
+    }
+
+    if (!layer) return
     if (needsMeasureRef.current || (scrolling.length > 0 && (sizeRef.current.width <= 0 || sizeRef.current.height <= 0))) {
       needsMeasureRef.current = false
       syncHostSize(nowMs)
     }
+
     if (scrolling.length > 0) {
-      const spawned = layer.spawn(scrolling.map(entryFor), nowMs)
-      for (const item of spawned) {
-        if (item.data.platform === 'huya') session.markHuyaOverlaySpawned(item.data.id)
+      const toSpawn: LayerEntry<DanmakuMessage>[] = []
+      for (const message of scrolling) {
+        if (launch && message.platform === 'huya') {
+          const pendingLaunch = launch.consumePendingLaunchForMessage(message.id)
+          if (pendingLaunch) {
+            const launched = launchIntoScrollingLayer(pendingLaunch, message, nowMs)
+            if (!launched) playOffModeLaunchFade(pendingLaunch, message)
+            continue
+          }
+        }
+        if (launch) {
+          const dedup = launch.matchAndConsumeEchoDedup(message)
+          if (dedup) {
+            const optimistic = layer.items.find(item => item.launchId === dedup.launchId)
+            if (optimistic) upgradeItemInPlace(optimistic, message)
+            continue
+          }
+        }
+        toSpawn.push(entryFor(message))
+      }
+      if (toSpawn.length > 0) {
+        const spawned = layer.spawn(toSpawn, nowMs)
+        for (const item of spawned) {
+          if (item.data.platform === 'huya') session.markHuyaOverlaySpawned(item.data.id)
+        }
       }
     }
     layer.sweep()
@@ -520,6 +900,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
         onPointerOver={danmaku.hoverPause ? onPointerOver : undefined}
         onPointerMove={danmaku.hoverPause ? onPointerMove : undefined}
         onPointerOut={danmaku.hoverPause ? onPointerOut : undefined} />
+      <div className="danmaku-layer danmaku-launch-layer" ref={launchHostRef} aria-hidden="true" />
       {danmaku.hoverPause && menu && message && (
         <div ref={menuNode} className="dm-menu" role="toolbar" aria-label={`弹幕操作：${message.text}`}
           style={{ top: menu.top }}

@@ -639,7 +639,7 @@ button {
   container-name: theater;
 }
 
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open], .quick-say[data-open='true'])) {
   cursor: none;
 }
 
@@ -680,19 +680,19 @@ button {
 }
 
 /* Chrome fades as a whole, so nothing is ever half there. */
-.studio :is(.topbar, .dock, .pip-actions, .pip-label, .drawer-expand) {
-  transition: opacity 220ms var(--ease), transform 220ms var(--ease), width 160ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease);
+.studio :is(.topbar, .dock, .pip-actions, .pip-label, .drawer-expand, .quick-say-tab) {
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease), width 160ms var(--ease), max-width 180ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease);
 }
 
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock, .drawer-expand) {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false'] .quick-say-tab) {
   opacity: 0;
   pointer-events: none;
 }
 
 /* Override explicit pointer-events: auto on bar children while chrome is hidden or a floating window is being dragged. */
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock, .drawer-expand) *,
-.studio .theater:has([data-window-dragging]) :is(.topbar, .dock, .drawer-expand),
-.studio .theater:has([data-window-dragging]) :is(.topbar, .dock, .drawer-expand) * {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false'] .quick-say-tab) *,
+.studio .theater:has([data-window-dragging]) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false'] .quick-say-tab),
+.studio .theater:has([data-window-dragging]) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false'] .quick-say-tab) * {
   pointer-events: none;
 }
 
@@ -707,6 +707,11 @@ button {
 .studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .drawer-expand {
   animation: none;
   transform: translate(100%, -50%);
+}
+
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .quick-say[data-open='false'] .quick-say-tab {
+  animation: none;
+  transform: translateX(100%);
 }
 
 /* Drop idle backdrop-filter passes and blinking dots while chrome is hidden above fullscreen video. */
@@ -816,6 +821,254 @@ button {
   from {
     opacity: 0;
     transform: translate(100%, -50%);
+  }
+}
+
+/* ---------- right-edge quick danmaku bar ---------- */
+
+.studio .quick-say {
+  position: absolute;
+  right: 0;
+  bottom: calc(var(--bar-clearance, 92px) + 18px);
+  z-index: 41;
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+
+.studio .quick-say-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  height: 40px;
+  padding: 0 9px 0 11px;
+  color: var(--chalk);
+  background: rgb(20 20 24 / 86%);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--line-2);
+  border-right: 0;
+  border-radius: 12px 0 0 12px;
+  box-shadow: -4px 8px 24px rgb(0 0 0 / 38%);
+  pointer-events: auto;
+  overflow: hidden;
+  will-change: transform, opacity;
+  animation: quick-say-tab-in 200ms var(--ease) 70ms backwards;
+}
+
+.studio .quick-say-tab .icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.studio .quick-say-tab-label {
+  display: inline-block;
+  max-width: 0;
+  opacity: 0;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: max-width 180ms var(--ease), opacity 140ms var(--ease), margin-left 180ms var(--ease);
+}
+
+.studio .quick-say-tab:is(:hover, :focus-visible) {
+  padding-right: 12px;
+  background: rgb(32 32 38 / 92%);
+  border-color: rgb(255 255 255 / 22%);
+}
+
+.studio .quick-say-tab:is(:hover, :focus-visible) .quick-say-tab-label {
+  max-width: 48px;
+  margin-left: 6px;
+  opacity: 1;
+}
+
+.studio .quick-say-tab:active {
+  background: rgb(42 42 48 / 95%);
+}
+
+.studio .quick-say-draft-dot {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--drift);
+  box-shadow: 0 0 0 2px rgb(20 20 24 / 90%);
+}
+
+@keyframes quick-say-tab-in {
+  from {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+}
+
+.studio .quick-say-panel {
+  position: relative;
+  width: min(418px, calc(100cqw - 16px));
+  padding: 10px 10px 9px 12px;
+  background: rgb(18 18 22 / 90%);
+  backdrop-filter: blur(20px);
+  border: 1px solid var(--line-2);
+  border-right: 0;
+  border-radius: 14px 0 0 14px;
+  box-shadow: -8px 14px 36px rgb(0 0 0 / 52%);
+  pointer-events: auto;
+  overflow: hidden;
+  transform-origin: right center;
+  animation: quick-say-panel-in 210ms var(--ease-spring) backwards;
+}
+
+@keyframes quick-say-panel-in {
+  from {
+    opacity: 0;
+    transform: translate3d(28px, 0, 0) scale(0.97);
+  }
+}
+
+.studio .quick-say-countdown {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, rgb(243 240 234 / 15%), rgb(243 240 234 / 65%));
+  transform-origin: right center;
+  pointer-events: none;
+  animation: quick-say-countdown var(--quick-say-idle-ms, 3000ms) linear forwards;
+}
+
+@keyframes quick-say-countdown {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
+.studio .quick-say-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.studio .quick-say-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.studio .quick-say-row textarea {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 6px 12px;
+  resize: none;
+  overflow: hidden;
+  line-height: 20px;
+  background: rgb(255 255 255 / 7%);
+  border: 1px solid var(--line-2);
+  border-radius: 17px;
+  outline: none;
+  transition: border-color 140ms var(--ease), background 140ms var(--ease);
+}
+
+.studio .quick-say-row textarea:focus {
+  border-color: var(--chalk);
+  background: rgb(255 255 255 / 10%);
+}
+
+.studio .quick-say-row textarea:disabled {
+  opacity: 0.5;
+}
+
+.studio .quick-say-row .say-emote-btn {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 16px;
+}
+
+.studio .quick-say-send {
+  flex: none;
+  height: 34px;
+  min-width: 52px;
+  padding: 0 12px;
+  font-size: 12px;
+  border-radius: 17px;
+}
+
+.studio .quick-say-tool {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 15px;
+  color: var(--ash);
+}
+
+.studio .quick-say-tool .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.studio .quick-say-tool:hover:not(:disabled) {
+  color: var(--chalk);
+  background: rgb(255 255 255 / 10%);
+}
+
+.studio .quick-say-tool.is-active {
+  color: var(--ink);
+  background: var(--chalk);
+}
+
+.studio .quick-say-tool.is-active:hover:not(:disabled) {
+  color: var(--ink);
+  background: #fff;
+}
+
+.studio .quick-say-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding-left: 4px;
+  font-size: 11px;
+  color: var(--ash-2);
+}
+
+.studio .quick-say-pin-badge {
+  color: var(--ash);
+  margin-left: auto;
+}
+
+.studio .quick-say-gate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.studio .quick-say-gate-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.studio .danmaku-launch-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studio .quick-say-tab,
+  .studio .quick-say-panel {
+    animation: none;
   }
 }
 
@@ -4070,6 +4323,31 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 }
 
 .studio .say-hint > button {
+  flex: none;
+}
+
+.studio .drawer-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  background: rgb(240 176 63 / 8%);
+  font-size: 11px;
+  color: var(--drift);
+}
+
+.studio .drawer-recovery-text {
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+.studio .drawer-recovery-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   flex: none;
 }
 

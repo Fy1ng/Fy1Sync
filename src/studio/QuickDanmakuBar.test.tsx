@@ -1,0 +1,756 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { StreamSyncerBridge } from '../../electron/contracts'
+import { apiClient, type ApiResult } from '../app/apiClient'
+import { remember } from '../app/remembered'
+import { Session } from '../app/session'
+import { SessionProvider } from '../app/SessionContext'
+import type { PlatformMessageOutcome, PlatformSendState } from '../core/bilibiliMessage'
+import { DanmakuLaneAllocator } from '../core/danmakuLanes'
+import type { DouyinMessageOutcome, DouyinSendState } from '../core/douyinMessage'
+import type { HuyaSendState } from '../core/huyaMessage'
+import type { DouyuMessageOutcome } from '../../server/douyu/types'
+import { DanmakuLaunchController } from './danmakuLaunch'
+import { ScrollingLayer } from './danmakuLayer'
+import { QUICK_DANMAKU_IDLE_MS } from './QuickDanmakuBar'
+import { Studio } from './Studio'
+
+interface MockAnim {
+  node: Element
+  keyframes: Keyframe[]
+  pause: ReturnType<typeof vi.fn>
+  play: ReturnType<typeof vi.fn>
+  cancel: ReturnType<typeof vi.fn>
+  updatePlaybackRate: ReturnType<typeof vi.fn>
+  startTime: number | null
+  onfinish: (() => void) | null
+  oncancel: (() => void) | null
+  playState: string
+  effect: null
+}
+
+const sessions: Session[] = []
+const originalAnimate = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'animate')
+let rafCallbacks: Map<number, FrameRequestCallback> = new Map()
+let rafSeq = 0
+let animations: MockAnim[] = []
+let danmakuListeners: Set<(event: { event: string; data: unknown }) => void> = new Set()
+
+function emitDanmaku(event: string, data: unknown): void {
+  for (const listener of danmakuListeners) listener({ event, data })
+}
+
+function flushRaf(now = performance.now()): void {
+  const pending = [...rafCallbacks.values()]
+  rafCallbacks.clear()
+  for (const cb of pending) cb(now)
+}
+
+const DOUYU_ACCOUNT_SNAPSHOT = {
+  activeAccountId: 'acc-1',
+  accounts: [{
+    id: 'acc-1',
+    label: '斗鱼大号',
+    uid: '888001',
+    busy: false,
+    login: { loggedIn: true, canSend: true, missingCredentialFields: [] },
+  }],
+}
+
+const BILIBILI_READY: PlatformSendState = {
+  platform: 'bilibili',
+  loggedIn: true,
+  canSend: true,
+  loginState: 'authenticated',
+  uid: '42001',
+  nickname: 'B站大号',
+  maxLength: 20,
+  message: '可发送普通文字弹幕',
+}
+
+const HUYA_READY: HuyaSendState = {
+  loggedIn: true,
+  canSend: true,
+  loginState: 'authenticated',
+  accountEpoch: 1,
+  nextAllowedAt: null,
+  uid: '54321',
+  nickname: '虎牙大号',
+  message: '可发送普通文字弹幕',
+}
+
+const DOUYIN_READY: DouyinSendState = {
+  loggedIn: true,
+  canSend: true,
+  loginState: 'authenticated',
+  uid: '77701',
+  nickname: '抖音大号',
+  message: '仅发送普通文字弹幕',
+}
+
+let invokeHandlers: Record<string, (payload?: unknown) => Promise<unknown> | unknown> = {}
+
+beforeEach(() => {
+  rafCallbacks = new Map()
+  rafSeq = 0
+  animations = []
+  danmakuListeners = new Set()
+  remember('studio:entered', true)
+  invokeHandlers = {
+    listDouyuAccounts: () => ({ ok: true, value: DOUYU_ACCOUNT_SNAPSHOT }),
+    getDouyuTasks: () => ({ ok: true, value: { activeAccountId: 'acc-1', tasks: [] } }),
+    getDanmakuFeatures: () => ({ ok: true, value: { affixes: { enabled: false, prefix: '', suffix: '' }, preferences: {} } }),
+    getSchedule: () => ({ ok: true, value: { matches: [], fetchedAt: 0 } }),
+    listSavedRooms: () => ({ ok: true, value: { rooms: [] } }),
+    getAppUpdateState: () => ({ ok: true, value: null }),
+    sendComposedDouyuMessage: () => ({
+      ok: true,
+      value: { status: 'succeeded', message: '已发送', nextAllowedAt: null } satisfies DouyuMessageOutcome,
+    }),
+  }
+
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    const id = ++rafSeq
+    rafCallbacks.set(id, callback)
+    return id
+  })
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+    rafCallbacks.delete(id)
+  })
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(960)
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(540)
+  Object.defineProperty(HTMLElement.prototype, 'animate', {
+    configurable: true,
+    value: vi.fn(function (this: Element, keyframes: Keyframe[]) {
+      const animation: MockAnim = {
+        node: this,
+        keyframes,
+        pause: vi.fn(),
+        play: vi.fn(),
+        cancel: vi.fn(() => { animation.playState = 'idle' }),
+        updatePlaybackRate: vi.fn(),
+        startTime: null,
+        onfinish: null,
+        oncancel: null,
+        playState: 'running',
+        effect: null,
+      }
+      animations.push(animation)
+      return animation as unknown as Animation
+    }),
+  })
+
+  vi.stubGlobal('streamSyncer', {
+    invoke: vi.fn(async (method: string, payload?: unknown) => {
+      const handler = invokeHandlers[method]
+      return handler ? await handler(payload) : { ok: true, value: {} }
+    }),
+    subscribeDanmaku: (_room: string, listener: (event: { event: string; data: unknown }) => void) => {
+      danmakuListeners.add(listener)
+      return () => { danmakuListeners.delete(listener) }
+    },
+    subscribeDouyuAccounts: () => () => {},
+    subscribeDouyuTasks: () => () => {},
+    subscribeFeatures: () => () => {},
+    subscribeEmbeddedLogin: () => () => {},
+  } as unknown as StreamSyncerBridge)
+
+  vi.spyOn(apiClient, 'getPlatformSendState').mockResolvedValue({ ok: true, value: BILIBILI_READY })
+  vi.spyOn(apiClient, 'sendPlatformMessage').mockResolvedValue({
+    ok: true,
+    value: { status: 'accepted', message: '已受理', nextAllowedAt: null, messageId: 'bili-dm-1' },
+  })
+  vi.spyOn(apiClient, 'getHuyaSendState').mockResolvedValue({ ok: true, value: HUYA_READY })
+  vi.spyOn(apiClient, 'sendHuyaMessage').mockResolvedValue({
+    ok: true,
+    value: { status: 'accepted', message: '', nextAllowedAt: null, accountEpoch: 1, echoKey: 'huya-echo-1' },
+  })
+  vi.spyOn(apiClient, 'getDouyinSendState').mockResolvedValue({ ok: true, value: DOUYIN_READY })
+  vi.spyOn(apiClient, 'sendDouyinMessage').mockResolvedValue({
+    ok: true,
+    value: { status: 'accepted', message: '已受理', nextAllowedAt: null, messageId: '90001' },
+  })
+})
+
+afterEach(() => {
+  cleanup()
+  while (sessions.length > 0) sessions.pop()?.dispose()
+  if (originalAnimate) Object.defineProperty(HTMLElement.prototype, 'animate', originalAnimate)
+  else Reflect.deleteProperty(HTMLElement.prototype, 'animate')
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+function mountStudio(options: {
+  room?: string | null
+  sidebarVisible?: boolean
+  douyuWrites?: boolean
+  danmakuEnabled?: boolean
+} = {}) {
+  const session = new Session({
+    createSampler: () => null,
+    storage: { getItem: () => null, setItem() {} },
+  })
+  sessions.push(session)
+  session.updateSettings({
+    sidebarVisible: options.sidebarVisible ?? false,
+    douyuWrites: options.douyuWrites ?? true,
+    danmaku: { ...session.settings.danmaku, enabled: options.danmakuEnabled ?? true },
+  })
+  if (options.room) {
+    session.connectDanmaku(options.room)
+    emitDanmaku('state', { room: options.room, state: 'connected' })
+  }
+  session.flush()
+  const view = render(
+    <SessionProvider session={session}>
+      <Studio />
+    </SessionProvider>,
+  )
+  return { session, ...view }
+}
+
+describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
+  it('forces a lane for quick-launched self danmaku even when all lanes are saturated', () => {
+    const allocator = new DanmakuLaneAllocator({ laneHeight: 30, areaHeight: 60, width: 800, speed: 100 })
+    expect(allocator.allocateScroll(0, 200)).toMatchObject({ lane: 0 })
+    expect(allocator.allocateScroll(0, 300)).toMatchObject({ lane: 1 })
+    // Normal message is dropped while both lanes are busy.
+    expect(allocator.allocateScroll(0.5, 100)).toBeNull()
+    // Quick-launched self message picks the earliest-clearing lane (lane 0 clears at t=2 vs lane 1 at t=3).
+    expect(allocator.allocateScroll(0.5, 100, { force: true })).toMatchObject({ lane: 0, top: 0 })
+  })
+
+  it('shows right-edge tab when sidebar is closed on sendable rooms and hides when sidebar opens or room is absent', () => {
+    const { session } = mountStudio({ room: null, sidebarVisible: false })
+    expect(screen.queryByRole('button', { name: '快捷发弹幕' })).toBeNull()
+
+    act(() => {
+      session.connectDanmaku('288016')
+      emitDanmaku('state', { room: '288016', state: 'connected' })
+      session.flush()
+    })
+    expect(screen.getByRole('button', { name: '快捷发弹幕' })).toBeInTheDocument()
+
+    act(() => {
+      session.updateSettings({ sidebarVisible: true })
+      session.flush()
+    })
+    expect(screen.queryByRole('button', { name: '快捷发弹幕' })).toBeNull()
+  })
+
+  it('opens on click or T shortcut, launches Douyu bullet at 0ms into scrolling stage, and deduplicates the server echo', async () => {
+    let resolveSend!: (result: { ok: true; value: DouyuMessageOutcome }) => void
+    invokeHandlers.sendComposedDouyuMessage = () => new Promise(done => { resolveSend = done })
+    invokeHandlers.getDanmakuFeatures = () => ({
+      ok: true,
+      value: { affixes: { enabled: true, prefix: '[加油] ', suffix: '' }, preferences: {} },
+    })
+
+    const { container } = mountStudio({ room: '288016', sidebarVisible: false, douyuWrites: true })
+    // Open via T shortcut
+    fireEvent.keyDown(window, { code: 'KeyT', key: 't' })
+    const input = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    fireEvent.change(input, { target: { value: '6666' } })
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+
+    // Optimistic clear & 0ms launch BEFORE IPC resolves!
+    expect(input).toHaveValue('')
+    const stageBullets = container.querySelectorAll('.danmaku-stage .danmaku-item.is-self')
+    expect(stageBullets).toHaveLength(1)
+    expect(stageBullets[0]!.textContent).toBe('[加油] 6666')
+
+    // Complete launch arc animation so it hands off into linear scroll.
+    const launchAnim = animations.find(a => a.node === stageBullets[0])
+    expect(launchAnim).toBeDefined()
+    act(() => { launchAnim!.onfinish?.() })
+
+    // Resolve Douyu IPC succeeded and simulate server self-echo arriving afterwards.
+    await act(async () => {
+      resolveSend({ ok: true, value: { status: 'succeeded', message: '已发送', nextAllowedAt: null } })
+    })
+    act(() => {
+      emitDanmaku('danmaku', {
+        room: '288016',
+        text: '[加油] 6666',
+        username: '斗鱼大号',
+        sender: { uid: '888001' },
+        receivedAt: Date.now(),
+      })
+      flushRaf(1000)
+    })
+
+    // Still exactly ONE scrolling bullet on screen (zero duplicate!).
+    expect(container.querySelectorAll('.danmaku-stage .danmaku-item')).toHaveLength(1)
+  })
+
+  it('boomerangs an explicitly failed bullet back into QuickDanmakuBar, reopens if collapsed, and restores draft', async () => {
+    let resolveSend!: (result: ApiResult<PlatformMessageOutcome>) => void
+    vi.mocked(apiClient.sendPlatformMessage).mockReturnValueOnce(new Promise(done => { resolveSend = done }))
+
+    const { container } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const input = await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    fireEvent.change(input, { target: { value: '会被拒收的弹幕' } })
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+    expect(input).toHaveValue('')
+    expect(container.querySelectorAll('.danmaku-stage .danmaku-item.is-self')).toHaveLength(1)
+
+    // User collapses bar manually before server failure arrives.
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' })
+    expect(screen.queryByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })).toBeNull()
+
+    // Server rejects explicitly -> bullet removed from stage, boomerang spawns, bar reopens.
+    await act(async () => {
+      resolveSend({ ok: true, value: { status: 'failed', message: '发言频率过快', nextAllowedAt: null } })
+    })
+    expect(container.querySelectorAll('.danmaku-stage .danmaku-item')).toHaveLength(0)
+    const boomerangGhost = container.querySelector('.danmaku-launch-layer .danmaku-item.is-boomerang')
+    expect(boomerangGhost).not.toBeNull()
+    expect(boomerangGhost!.textContent).toBe('会被拒收的弹幕')
+
+    // Finish boomerang landing -> draft restored & error displayed!
+    const boomerangAnim = animations.find(a => a.node === boomerangGhost)
+    expect(boomerangAnim).toBeDefined()
+    act(() => { boomerangAnim!.onfinish?.() })
+
+    const reopenedInput = await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+    expect(reopenedInput).toHaveValue('会被拒收的弹幕')
+    expect(screen.getByRole('status')).toHaveTextContent('发言频率过快')
+  })
+
+  it('does not overwrite a newer draft on failure boomerang and offers one-click refill instead', async () => {
+    let resolveSend!: (result: ApiResult<DouyinMessageOutcome>) => void
+    vi.mocked(apiClient.sendDouyinMessage).mockReturnValueOnce(new Promise(done => { resolveSend = done }))
+
+    const { container } = mountStudio({ room: 'douyin:100', sidebarVisible: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const input = await screen.findByRole('textbox', { name: '快捷抖音弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    fireEvent.change(input, { target: { value: '第一条失败' } })
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+    expect(input).toHaveValue('')
+
+    // User already begins typing a second message while first is in-flight.
+    fireEvent.change(input, { target: { value: '我正在打的新消息' } })
+
+    await act(async () => {
+      resolveSend({ ok: true, value: { status: 'failed', message: '内容未通过审核', nextAllowedAt: null } })
+    })
+    const boomerangGhost = container.querySelector('.danmaku-launch-layer .danmaku-item.is-boomerang')
+    const boomerangAnim = animations.find(a => a.node === boomerangGhost)
+    act(() => { boomerangAnim?.onfinish?.() })
+
+    expect(input).toHaveValue('我正在打的新消息')
+    // Continuing to type into the new draft must NOT wipe the failed-message recovery action!
+    fireEvent.change(input, { target: { value: '我正在打的新消息！' } })
+    const refillBtn = screen.getByRole('button', { name: '覆盖重填' })
+    fireEvent.click(refillBtn)
+    expect(input).toHaveValue('第一条失败')
+  })
+
+  it('never boomerangs or auto-refills textbox on waiting-user, and clears uncertain notice when Douyu room echo confirms', async () => {
+    vi.mocked(apiClient.sendDouyinMessage).mockResolvedValueOnce({
+      ok: true,
+      value: { status: 'waiting-user', message: '未能确认发送结果，请勿重复发送', nextAllowedAt: null },
+    })
+
+    const { container } = mountStudio({ room: 'douyin:100', sidebarVisible: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const input = await screen.findByRole('textbox', { name: '快捷抖音弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    fireEvent.change(input, { target: { value: '结果未知' } })
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+
+    await screen.findByText('未能确认发送结果，请勿重复发送')
+    expect(container.querySelector('.danmaku-launch-layer .danmaku-item.is-boomerang')).toBeNull()
+    // Active input stays empty so pressing Enter cannot accidentally duplicate-send; manual refill is offered.
+    expect(input).toHaveValue('')
+    expect(screen.getByText(/未确认发送结果（原文：结果未知）/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '重填原文' }))
+    expect(input).toHaveValue('结果未知')
+  })
+
+  it('plays short upward pop-and-fade in launch layer when scrolling danmaku is toggled off', async () => {
+    const { container } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false, danmakuEnabled: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const input = await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    fireEvent.change(input, { target: { value: '关弹幕也弹一下' } })
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+
+    // No scrolling bullet spawned in main stage; pop-fade ghost spawned in launch layer.
+    expect(container.querySelectorAll('.danmaku-stage .danmaku-item')).toHaveLength(0)
+    const fadeGhost = container.querySelector('.danmaku-launch-layer .danmaku-item.is-quick-fade')
+    expect(fadeGhost).not.toBeNull()
+    expect(fadeGhost!.textContent).toBe('关弹幕也弹一下')
+  })
+
+  it('auto-collapses after 3s empty grace period, cancels when typing, and stays open when pinned', async () => {
+    vi.useFakeTimers()
+    mountStudio({ room: 'huya:660000', sidebarVisible: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const input = screen.getByRole('textbox', { name: '快捷虎牙弹幕内容' })
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(input).toBeEnabled()
+
+    // 1) Send -> auto-collapses after 3000ms idle even without moving pointer off Send button.
+    fireEvent.change(input, { target: { value: '发完看比赛' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(input).toHaveValue('')
+    act(() => { vi.advanceTimersByTime(QUICK_DANMAKU_IDLE_MS - 100) })
+    expect(screen.getByRole('textbox', { name: '快捷虎牙弹幕内容' })).toBeInTheDocument()
+    act(() => { vi.advanceTimersByTime(150) })
+    expect(screen.queryByRole('textbox', { name: '快捷虎牙弹幕内容' })).toBeNull()
+
+    // 2) Reopen, send, and start typing during 3s window -> cancels auto-collapse!
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const input2 = screen.getByRole('textbox', { name: '快捷虎牙弹幕内容' })
+    fireEvent.change(input2, { target: { value: '第一句' } })
+    await act(async () => {
+      fireEvent.keyDown(input2, { key: 'Enter', code: 'Enter' })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    act(() => { vi.advanceTimersByTime(1500) })
+    fireEvent.change(input2, { target: { value: '第二句接着打' } })
+    act(() => { vi.advanceTimersByTime(QUICK_DANMAKU_IDLE_MS + 1000) })
+    expect(screen.getByRole('textbox', { name: '快捷虎牙弹幕内容' })).toHaveValue('第二句接着打')
+
+    // 3) Pin open -> sending does NOT auto-collapse after 3s!
+    fireEvent.click(screen.getByRole('button', { name: '固定展开' }))
+    await act(async () => {
+      fireEvent.keyDown(input2, { key: 'Enter', code: 'Enter' })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    act(() => { vi.advanceTimersByTime(QUICK_DANMAKU_IDLE_MS + 1000) })
+    expect(screen.getByRole('textbox', { name: '快捷虎牙弹幕内容' })).toBeInTheDocument()
+  })
+
+  it('preserves Huya draft seamlessly when toggling between QuickDanmakuBar and ChatDrawer', async () => {
+    const { session } = mountStudio({ room: 'huya:660000', sidebarVisible: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const quickInput = await screen.findByRole('textbox', { name: '快捷虎牙弹幕内容' })
+    await waitFor(() => expect(quickInput).toBeEnabled())
+    fireEvent.change(quickInput, { target: { value: '跨侧栏保留草稿' } })
+
+    act(() => {
+      session.updateSettings({ sidebarVisible: true })
+      session.flush()
+    })
+    const drawerInput = await screen.findByRole('textbox', { name: '虎牙弹幕内容' })
+    expect(drawerInput).toHaveValue('跨侧栏保留草稿')
+
+    act(() => {
+      session.updateSettings({ sidebarVisible: false })
+      session.flush()
+    })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    expect(await screen.findByRole('textbox', { name: '快捷虎牙弹幕内容' })).toHaveValue('跨侧栏保留草稿')
+  })
+
+  it('opens QuickDanmakuBar instead of ChatDrawer when replying to a scrolling danmaku while sidebar is closed', async () => {
+    const { container } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+    act(() => {
+      emitDanmaku('danmaku', {
+        room: 'bilibili:600001',
+        platform: 'bilibili',
+        text: '这波残局太帅了',
+        username: '观众甲',
+        bilibiliUid: '90001',
+        bilibiliDmid: 'dmid-99',
+        receivedAt: Date.now(),
+      })
+      flushRaf(1000)
+    })
+
+    const bullet = container.querySelector('.danmaku-stage .danmaku-item')
+    expect(bullet).not.toBeNull()
+    fireEvent.pointerOver(bullet!, { clientX: 200, clientY: 20 })
+    const replyBtn = await screen.findByRole('button', { name: '回复' })
+    await waitFor(() => expect(replyBtn).toBeEnabled())
+    fireEvent.click(replyBtn)
+
+    // Sidebar stays closed; QuickDanmakuBar opens with Bilibili native reply bar!
+    expect(screen.queryByRole('complementary', { name: '弹幕' })).toBeNull()
+    expect(await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })).toBeInTheDocument()
+    expect(screen.getByText('回复 @观众甲')).toBeInTheDocument()
+
+    // Explicit failure on a Bilibili native reply boomerangs back and restores BOTH text and reply target!
+    vi.mocked(apiClient.sendPlatformMessage).mockResolvedValueOnce({
+      ok: true,
+      value: { status: 'failed', message: '回复发送失败', nextAllowedAt: null },
+    })
+    const input = screen.getByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+    fireEvent.change(input, { target: { value: '确实太帅了' } })
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+    expect(input).toHaveValue('')
+    expect(screen.queryByText('回复 @观众甲')).toBeNull()
+
+    await waitFor(() => expect(container.querySelector('.danmaku-launch-layer .danmaku-item.is-boomerang')).not.toBeNull())
+    const ghost = container.querySelector('.danmaku-launch-layer .danmaku-item.is-boomerang')
+    const boomerangAnim = animations.find(a => a.node === ghost)
+    act(() => { boomerangAnim?.onfinish?.() })
+
+    expect(input).toHaveValue('确实太帅了')
+    expect(screen.getByText('回复 @观众甲')).toBeInTheDocument()
+    expect(screen.getByText('回复发送失败')).toBeInTheDocument()
+  })
+
+  it('launches Huya bound optimistic bullet on rAF, boomerangs on explicit failure, and collapses on outside stage click', async () => {
+    let resolveHuya!: (result: ApiResult<{ status: 'accepted' | 'failed' | 'waiting-user'; message: string; nextAllowedAt: number | null; accountEpoch: number }>) => void
+    vi.mocked(apiClient.sendHuyaMessage).mockReturnValueOnce(new Promise(done => { resolveHuya = done }))
+
+    const { container } = mountStudio({ room: 'huya:660000', sidebarVisible: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const input = await screen.findByRole('textbox', { name: '快捷虎牙弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    fireEvent.change(input, { target: { value: '虎牙直飞测试' } })
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+    expect(input).toHaveValue('')
+
+    // Drain rAF so Session's optimistic Huya bullet spawns via launch choreography.
+    act(() => { flushRaf(1000) })
+    const bullet = container.querySelector('.danmaku-stage .danmaku-item.is-self')
+    expect(bullet).not.toBeNull()
+    expect(bullet!.textContent).toBe('虎牙直飞测试')
+
+    // Reject -> captures flying Huya bullet, boomerangs back, retracts from stage, restores draft.
+    await act(async () => {
+      resolveHuya({ ok: true, value: { status: 'failed', message: '虎牙发送被拒', nextAllowedAt: null, accountEpoch: 1 } })
+    })
+    expect(container.querySelectorAll('.danmaku-stage .danmaku-item')).toHaveLength(0)
+    const ghost = container.querySelector('.danmaku-launch-layer .danmaku-item.is-boomerang')
+    expect(ghost).not.toBeNull()
+    const boomerangAnim = animations.find(a => a.node === ghost)
+    act(() => { boomerangAnim?.onfinish?.() })
+    expect(input).toHaveValue('虎牙直飞测试')
+    expect(screen.getByRole('status')).toHaveTextContent('虎牙发送被拒')
+
+    // Clicking outside on the video stage collapses the quick bar immediately.
+    const mainStage = container.querySelector('.theater-main')!
+    fireEvent.pointerDown(mainStage)
+    expect(screen.queryByRole('textbox', { name: '快捷虎牙弹幕内容' })).toBeNull()
+  })
+
+  it('focuses the active sidebar composer when pressing T while chat drawer is already open', async () => {
+    mountStudio({ room: 'huya:660000', sidebarVisible: true })
+    const drawerInput = await screen.findByRole('textbox', { name: '虎牙弹幕内容' })
+    await waitFor(() => expect(drawerInput).toBeEnabled())
+    expect(document.activeElement).not.toBe(drawerInput)
+
+    fireEvent.keyDown(window, { code: 'KeyT', key: 't' })
+    expect(document.activeElement).toBe(drawerInput)
+    // Holding KeyT suppresses repeat events so 't' is not inserted into the focused input.
+    const repeatEv = new KeyboardEvent('keydown', { code: 'KeyT', key: 't', repeat: true, bubbles: true, cancelable: true })
+    drawerInput.dispatchEvent(repeatEv)
+    expect(repeatEv.defaultPrevented).toBe(true)
+  })
+
+  it('never recreates an echo dedup entry when server echo arrives before IPC confirmation', () => {
+    const controller = new DanmakuLaunchController()
+    controller.setActiveRoom('288016')
+    const launchId = controller.beginLaunch({
+      room: '288016',
+      platform: 'douyu',
+      text: '早到回声',
+      restoreText: '早到回声',
+      user: '斗鱼大号',
+      originRect: null,
+    })
+    const selfMsg = {
+      id: 'm1',
+      text: '早到回声',
+      user: '斗鱼大号',
+      color: '#fff',
+      platform: 'douyu' as const,
+      room: '288016',
+      selfSent: true,
+      scheduleTime: 0,
+      receivedAt: Date.now(),
+    }
+    // 1) Self echo arrives BEFORE confirmLaunch and consumes the one-time dedup token.
+    expect(controller.matchAndConsumeEchoDedup(selfMsg)).toEqual({ launchId })
+    // 2) confirmLaunch arrives later: must NOT recreate the consumed dedup entry.
+    controller.confirmLaunch(launchId, { room: '288016', platform: 'douyu', text: '早到回声' })
+    // 3) A subsequent message with the exact same text must NOT be swallowed.
+    expect(controller.matchAndConsumeEchoDedup({ ...selfMsg, id: 'm2' })).toBeNull()
+  })
+
+  it('restores a failed quick-bar draft into ChatDrawer when the user expands the sidebar mid-flight', async () => {
+    let resolveSend!: (result: { ok: true; value: DouyuMessageOutcome }) => void
+    invokeHandlers.sendComposedDouyuMessage = () => new Promise(done => { resolveSend = done })
+
+    const { session } = mountStudio({ room: '288016', sidebarVisible: false, douyuWrites: true })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const quickInput = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
+    await waitFor(() => expect(quickInput).toBeEnabled())
+
+    fireEvent.change(quickInput, { target: { value: '开侧栏前发的失败弹幕' } })
+    fireEvent.keyDown(quickInput, { key: 'Enter', code: 'Enter' })
+    expect(quickInput).toHaveValue('')
+
+    // User opens the chat sidebar before IPC resolves -> QuickDanmakuBar unmounts.
+    act(() => {
+      session.updateSettings({ sidebarVisible: true })
+      session.flush()
+    })
+    const drawerInput = await screen.findByRole('textbox', { name: '弹幕内容' })
+    expect(drawerInput).toHaveValue('')
+
+    await act(async () => {
+      resolveSend({ ok: true, value: { status: 'failed', message: '斗鱼拒收', nextAllowedAt: null } })
+    })
+    expect(drawerInput).toHaveValue('开侧栏前发的失败弹幕')
+  })
+
+  it('does not attach a failed Bilibili reply draft onto a newer reply target', async () => {
+    let resolveSend!: (result: ApiResult<PlatformMessageOutcome>) => void
+    vi.mocked(apiClient.sendPlatformMessage).mockReturnValueOnce(new Promise(done => { resolveSend = done }))
+
+    const { container } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+    act(() => {
+      emitDanmaku('danmaku', {
+        room: 'bilibili:600001', platform: 'bilibili', text: '消息甲', username: '观众甲',
+        bilibiliUid: '90001', bilibiliDmid: 'dmid-1', receivedAt: Date.now(),
+      })
+      emitDanmaku('danmaku', {
+        room: 'bilibili:600001', platform: 'bilibili', text: '消息乙', username: '观众乙',
+        bilibiliUid: '90002', bilibiliDmid: 'dmid-2', receivedAt: Date.now() + 1,
+      })
+      flushRaf(1000)
+    })
+
+    const bullets = container.querySelectorAll('.danmaku-stage .danmaku-item')
+    fireEvent.pointerOver(bullets[0]!, { clientX: 200, clientY: 16 })
+    fireEvent.click(await screen.findByRole('button', { name: '回复' }))
+    const input = await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+    fireEvent.change(input, { target: { value: '给甲的话' } })
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+
+    // While reply to 甲 is in-flight, user starts replying to 乙 (leaving textbox empty).
+    fireEvent.pointerOver(bullets[1]!, { clientX: 200, clientY: 46 })
+    fireEvent.click(await screen.findByRole('button', { name: '回复' }))
+    expect(screen.getByText('回复 @观众乙')).toBeInTheDocument()
+
+    // Reply to 甲 fails -> must NOT dump "给甲的话" onto 乙!
+    await act(async () => {
+      resolveSend({ ok: true, value: { status: 'failed', message: '发送失败', nextAllowedAt: null } })
+    })
+    const ghost = container.querySelector('.danmaku-launch-layer .danmaku-item.is-boomerang')
+    act(() => { animations.find(a => a.node === ghost)?.onfinish?.() })
+
+    expect(input).toHaveValue('')
+    expect(screen.getByText('回复 @观众乙')).toBeInTheDocument()
+    // Clicking 覆盖重填 explicitly restores BOTH 甲's text and 甲's reply target.
+    fireEvent.click(screen.getByRole('button', { name: '覆盖重填' }))
+    expect(input).toHaveValue('给甲的话')
+    expect(screen.getByText('回复 @观众甲')).toBeInTheDocument()
+  })
+
+  it('keeps the launched bullet lane reserved if scroll speed increases during the 340ms launch arc', () => {
+    const host = document.createElement('div')
+    const layer = new ScrollingLayer<{ id: string }>(host, { laneHeight: 30, areaHeight: 30, width: 400, speed: 120 })
+    const makeNode = (text: string) => {
+      const el = document.createElement('span')
+      el.textContent = text
+      vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+        width: 240, height: 24, left: 0, top: 0, right: 240, bottom: 24, x: 0, y: 0, toJSON: () => ({}),
+      } as DOMRect)
+      return el
+    }
+    const launched = layer.spawn([{
+      data: { id: 'self-1' },
+      text: '快速发射的长弹幕',
+      fontSize: 20,
+      build: () => makeNode('快速发射的长弹幕'),
+      launch: { launchId: 'ql-1', originX: 300, originY: 300 },
+      forceLane: true,
+    }], 0)
+    expect(launched).toHaveLength(1)
+
+    // 10ms into the 340ms fixed launch arc, user doubles scroll speed from 120 -> 240 px/s.
+    layer.setLayout({ laneHeight: 30, areaHeight: 30, width: 400, speed: 240 }, 10)
+
+    // At 300ms (launch arc STILL hasn't landed!), a regular bullet must NOT enter the same lane early.
+    const earlyRegular = layer.spawn([{
+      data: { id: 'other-1' },
+      text: '普通弹幕',
+      fontSize: 20,
+      build: () => makeNode('普通弹幕'),
+    }], 300)
+    expect(earlyRegular).toHaveLength(0)
+  })
+
+  it('preserves waiting-user manual refill notice even when QuickDanmakuBar was collapsed mid-flight', async () => {
+    let resolveSend!: (result: ApiResult<DouyinMessageOutcome>) => void
+    vi.mocked(apiClient.sendDouyinMessage).mockReturnValueOnce(new Promise(done => { resolveSend = done }))
+
+    mountStudio({ room: 'douyin:100', sidebarVisible: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const input = await screen.findByRole('textbox', { name: '快捷抖音弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    fireEvent.change(input, { target: { value: '收起后才返回未知状态' } })
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+    // Collapse before IPC resolves
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' })
+    expect(screen.queryByRole('textbox', { name: '快捷抖音弹幕内容' })).toBeNull()
+
+    // waiting-user resolves -> QuickBar reopens AND keeps manual refill banner intact!
+    await act(async () => {
+      resolveSend({ ok: true, value: { status: 'waiting-user', message: '发送超时未确认', nextAllowedAt: null } })
+    })
+    const reopened = await screen.findByRole('textbox', { name: '快捷抖音弹幕内容' })
+    expect(reopened).toHaveValue('')
+    expect(screen.getByText(/未确认发送结果（原文：收起后才返回未知状态）/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '重填原文' }))
+    expect(reopened).toHaveValue('收起后才返回未知状态')
+  })
+
+  it('surfaces a refill banner in ChatDrawer when a quick send fails after user expanded sidebar and typed a new draft', async () => {
+    let resolveSend!: (result: { ok: true; value: DouyuMessageOutcome }) => void
+    invokeHandlers.sendComposedDouyuMessage = () => new Promise(done => { resolveSend = done })
+
+    const { session } = mountStudio({ room: '288016', sidebarVisible: false, douyuWrites: true })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const quickInput = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
+    await waitFor(() => expect(quickInput).toBeEnabled())
+
+    fireEvent.change(quickInput, { target: { value: '快发失败的旧句子' } })
+    fireEvent.keyDown(quickInput, { key: 'Enter', code: 'Enter' })
+
+    // User expands ChatDrawer and starts typing a brand-new message before first send fails.
+    act(() => {
+      session.updateSettings({ sidebarVisible: true })
+      session.flush()
+    })
+    const drawerInput = await screen.findByRole('textbox', { name: '弹幕内容' })
+    fireEvent.change(drawerInput, { target: { value: '侧栏里新打的句子' } })
+
+    await act(async () => {
+      resolveSend({ ok: true, value: { status: 'failed', message: '斗鱼频控拒收', nextAllowedAt: null } })
+    })
+    // New draft is preserved, and ChatDrawer shows explicit recovery banner with 覆盖重填!
+    expect(drawerInput).toHaveValue('侧栏里新打的句子')
+    expect(screen.getByText(/上一条发送未完成：斗鱼频控拒收/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '覆盖重填' }))
+    expect(drawerInput).toHaveValue('快发失败的旧句子')
+  })
+})

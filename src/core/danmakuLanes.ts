@@ -71,18 +71,24 @@ export class DanmakuLaneAllocator {
   /**
    * Reserve a lane for a scrolling message.
    * Returns `null` when every lane is still busy — the caller drops the message
-   * rather than stacking it on top of another one.
+   * rather than stacking it on top of another one — unless `force` is set (for
+   * self-sent quick-launched danmaku), in which case the lane clearing soonest is chosen.
    */
-  allocateScroll(now: number, messageWidth: number): LaneAssignment | null {
+  allocateScroll(
+    now: number,
+    messageWidth: number,
+    options?: { force?: boolean; reserveSeconds?: number },
+  ): LaneAssignment | null {
     const { width, speed, laneHeight } = this.layout
     if (this.freeAt.length === 0 || speed <= 0) return null
 
     const travel = width + messageWidth
     const durationSeconds = travel / speed
     // The tail clears the right edge once the message has moved its own width.
-    const clearTime = now + messageWidth / speed
+    const clearTime = now + (options?.reserveSeconds ?? messageWidth / speed)
 
     let chosen = -1
+    let earliestLane = 0
     let earliest = Number.POSITIVE_INFINITY
     for (let lane = 0; lane < this.freeAt.length; lane += 1) {
       const free = this.freeAt[lane] ?? 0
@@ -92,12 +98,15 @@ export class DanmakuLaneAllocator {
       }
       if (free < earliest) {
         earliest = free
-        chosen = -1
+        earliestLane = lane
       }
     }
-    if (chosen < 0) return null
+    if (chosen < 0) {
+      if (!options?.force) return null
+      chosen = earliestLane
+    }
 
-    this.freeAt[chosen] = clearTime
+    this.freeAt[chosen] = Math.max(this.freeAt[chosen] ?? 0, clearTime)
     return { lane: chosen, top: chosen * laneHeight, durationSeconds }
   }
 
@@ -125,6 +134,14 @@ export class DanmakuLaneAllocator {
   extend(lane: number, seconds: number): void {
     const at = this.freeAt[lane]
     if (at !== undefined && seconds > 0) this.freeAt[lane] = at + seconds
+  }
+
+  /** Enforce a minimum release timestamp on `lane` (e.g. while a fixed-duration launch arc is still in flight). */
+  reserveUntil(lane: number, untilSeconds: number): void {
+    const at = this.freeAt[lane]
+    if (at !== undefined && Number.isFinite(untilSeconds) && untilSeconds > at) {
+      this.freeAt[lane] = untilSeconds
+    }
   }
 
   private resizeLanes(): void {

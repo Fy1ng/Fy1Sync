@@ -25,6 +25,7 @@ import type { DeliveryEvidence } from '../../server/danmaku/deliveryTracker'
 import type { DouyuAccountsSnapshot, DouyuMessageOutcome, DouyuTasksSnapshot } from '../../server/douyu/types'
 import { ROOM_OBSERVED_SEND_MESSAGE, roomEchoConfirmsSend } from '../core/douyuDelivery'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
+import type { DanmakuLaunchController, ScreenBox } from './danmakuLaunch'
 
 /**
  * `canSend` is main's own check of the send credentials, which is stricter than the website
@@ -52,7 +53,20 @@ export function credentialProblem(missing: readonly string[]): string {
   return `登录信息不完整${parts.length ? `：${parts.join('、')}` : ''}`
 }
 
-export function useStudioComposer({ connected, room }: { connected: boolean; room: string | null }) {
+export interface DouyuSendOptions {
+  originRect?: ScreenBox | null
+  clearOnDispatch?: boolean
+}
+
+export function useStudioComposer({
+  connected,
+  room,
+  launch,
+}: {
+  connected: boolean
+  room: string | null
+  launch?: DanmakuLaunchController | null
+}) {
   const [account, setAccount] = useState<ActiveAccount | null>(null)
   const [loading, setLoading] = useState(true)
   const [accountError, setAccountError, accountErrorDetail] = useErrorState('')
@@ -242,6 +256,14 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
     setDraftState(text)
   }, [])
 
+  const restoreDraftIfEmpty = useCallback((text: string): boolean => {
+    if (!text || draftRef.current.length > 0) return false
+    draftRef.current = text
+    draftVersion.current++
+    setDraftState(text)
+    return true
+  }, [])
+
   const composed = useCallback((text: string, mode: SendMode): { text: string | null; problem: string | null; detail?: ErrorDetails } => {
     try {
       const value = composeMessage(text, { affixes, mode })
@@ -254,7 +276,7 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
   }, [affixes, serverLimit])
 
   /** Follow one delivery record until it settles or its deadline passes. Never resends. */
-  const watchDelivery = useCallback((accountId: string, room: string, id: string, operation: SendOperation, outcome: DouyuMessageOutcome) => {
+  const watchDelivery = useCallback((accountId: string, room: string, id: string, operation: SendOperation, outcome: DouyuMessageOutcome, launchId?: string | null) => {
     const watch = ++deliveryWatch.current
     const poll = async (): Promise<void> => {
       if (!mounted.current || watch !== deliveryWatch.current || operation.context !== contextVersion.current) return
@@ -269,18 +291,26 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
         setNotice(current => current?.deliveryId === id && current.status !== 'failed'
           ? { ...current, status: 'succeeded', message: ROOM_OBSERVED_SEND_MESSAGE, detail: undefined } : current)
         if (operation.draftVersion !== null && operation.draftVersion === draftVersion.current) setDraft('')
+        if (launchId) launch?.resolveUncertain(launchId, room)
       }
       const settled = evidence.roomEcho !== 'pending' || evidence.gateway === 'rejected'
       if (!settled && Date.now() < evidence.deadlineAt) window.setTimeout(() => void poll(), DELIVERY_POLL_MS)
     }
     void poll()
-  }, [setDraft])
+  }, [launch, setDraft])
 
-  const send = useCallback(async (text: string, mode: SendMode, fromDraft: boolean) => {
+  const send = useCallback(async (text: string, mode: SendMode, fromDraft: boolean, options?: DouyuSendOptions): Promise<boolean> => {
     const current = currentContext.current
+    const preview = composed(text, mode)
     if (!mounted.current || inFlight.current || current.problem || !current.account || !current.room
-      || (cooldown.current !== null && cooldown.current > Date.now()) || composed(text, mode).problem) return
-    const operation: SendOperation = { context: contextVersion.current, draftVersion: fromDraft ? draftVersion.current : null }
+      || (cooldown.current !== null && cooldown.current > Date.now()) || preview.problem || !preview.text) return false
+    const clearOnDispatch = Boolean(fromDraft && options?.clearOnDispatch)
+    const composedText = preview.text
+    if (clearOnDispatch) setDraft('')
+    const operation: SendOperation = {
+      context: contextVersion.current,
+      draftVersion: fromDraft && !clearOnDispatch ? draftVersion.current : null,
+    }
     // Synchronous, so two clicks before React paints still dispatch only one IPC.
     inFlight.current = operation
     setPending(true)
@@ -289,9 +319,22 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
     setDeliveryError(null)
     deliveryWatch.current++
     const accountId = current.account.id
+    const launchId = clearOnDispatch
+      ? launch?.beginLaunch({
+          room: current.room,
+          platform: 'douyu',
+          text: composedText,
+          restoreText: text,
+          user: current.account.label || '当前斗鱼账号',
+          originRect: options?.originRect ?? null,
+        }) ?? null
+      : null
     try {
       const response = await apiClient.feature('sendComposedDouyuMessage', { accountId, room: current.room, text, color: 0, mode })
-      if (!mounted.current || operation.context !== contextVersion.current) return
+      if (!mounted.current || operation.context !== contextVersion.current) {
+        if (launchId) launch?.cancelLaunch(launchId)
+        return false
+      }
       const value = response.ok ? response.value : { status: 'failed' as const, message: response.message, nextAllowedAt: null, detail: errorDetails(response) }
       if (!value || !['succeeded', 'waiting-user', 'failed'].includes(value.status) || typeof value.message !== 'string') throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
       setNotice(value)
@@ -301,17 +344,64 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
       cooldown.current = deadline
       setNextAllowedAt(deadline)
       setNow(Date.now())
-      if (value.deliveryId) watchDelivery(accountId, current.room, value.deliveryId, operation, value)
-      if (value.status === 'succeeded' && operation.draftVersion !== null && operation.draftVersion === draftVersion.current) setDraft('')
+      if (value.deliveryId) watchDelivery(accountId, current.room, value.deliveryId, operation, value, launchId)
+      if (value.status === 'succeeded') {
+        if (launchId) launch?.confirmLaunch(launchId, { room: current.room, platform: 'douyu', text: composedText })
+        if (operation.draftVersion !== null && operation.draftVersion === draftVersion.current) setDraft('')
+        return true
+      }
+      if (value.status === 'failed') {
+        if (launchId) {
+          launch?.failLaunch({
+            launchId,
+            room: current.room,
+            platform: 'douyu',
+            restoreText: text,
+            reason: value.message || '发送失败',
+            fallbackRestore: () => restoreDraftIfEmpty(text),
+          })
+        }
+        return false
+      }
+      if (launchId) {
+        launch?.settleUncertain(
+          {
+            launchId,
+            room: current.room,
+            platform: 'douyu',
+            restoreText: text,
+            reason: value.message,
+          },
+          { room: current.room, platform: 'douyu', text: composedText },
+        )
+      }
+      return false
     } catch (caught) {
-      if (mounted.current && operation.context === contextVersion.current) setNotice({ status: 'waiting-user', message: UNCERTAIN, nextAllowedAt: null, detail: errorDetails(caught) })
+      if (mounted.current && operation.context === contextVersion.current) {
+        setNotice({ status: 'waiting-user', message: UNCERTAIN, nextAllowedAt: null, detail: errorDetails(caught) })
+        if (launchId) {
+          launch?.settleUncertain(
+            {
+              launchId,
+              room: current.room,
+              platform: 'douyu',
+              restoreText: text,
+              reason: UNCERTAIN,
+            },
+            { room: current.room, platform: 'douyu', text: composedText },
+          )
+        }
+      } else if (launchId) {
+        launch?.cancelLaunch(launchId)
+      }
+      return false
     } finally {
       if (inFlight.current === operation) {
         inFlight.current = null
         if (mounted.current) setPending(false)
       }
     }
-  }, [composed, setDraft, watchDelivery])
+  }, [composed, launch, restoreDraftIfEmpty, setDraft, watchDelivery])
 
   const remaining = nextAllowedAt === null ? 0 : Math.max(0, Math.ceil((nextAllowedAt - now) / 1000))
   const blockedReason = problem || (pending ? '正在处理上一条发送…' : remaining > 0 ? `请在 ${remaining} 秒后发送` : null)
@@ -320,7 +410,7 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
     : account?.loggedIn && !account.busy && account.canSend === false && account.missing?.length
       ? { code: 'missing-credentials', message: problem, missingCredentialFields: account.missing } : null
   return {
-    account, room, draft, setDraft, pending, notice, delivery, remaining, blockedReason, refreshAccounts, affixes,
+    account, room, draft, setDraft, restoreDraftIfEmpty, pending, notice, delivery, remaining, blockedReason, refreshAccounts, affixes,
     blockedDetail, configurationError, configurationDetail, deliveryError, deliveryErrorDetail,
     // Initial identity/room resolution resets the context. Do not accept typing before
     // that boundary; ordinary same-account refreshes keep the editor live.
@@ -335,7 +425,7 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
     canSendText: (text: string) => !blockedReason && !composed(text, 'repeat').problem,
     repeatProblem: (text: string) => blockedReason || composed(text, 'repeat').problem,
     repeatErrorDetail: (text: string) => blockedDetail ?? composed(text, 'repeat').detail ?? null,
-    sendDraft: () => send(draftRef.current, 'message', true),
+    sendDraft: (options?: DouyuSendOptions) => send(draftRef.current, 'message', true, options),
     repeat: (text: string) => send(text, 'repeat', false),
   }
 }
