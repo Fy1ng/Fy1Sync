@@ -24,7 +24,7 @@ import {
 } from './packaging-platform.mjs'
 import { assertProviderDependencies } from './provider-dependencies.mjs'
 import { resolveIsolatedLoginSource } from './studio-login.mjs'
-import { defaultDevUserDataDir, resolveElectronLaunchEnv } from './start-electron.mjs'
+import { defaultDevUserDataDir, resolveDevUserDataDir, resolveElectronLaunchEnv } from './start-electron.mjs'
 import { resolveDevLaunchEnv } from './start-dev.mjs'
 
 const lock = JSON.parse(await readFile(new URL('../packaging/ffmpeg/build-lock.json', import.meta.url), 'utf8'))
@@ -567,7 +567,17 @@ test('studio-login and dev Electron launchers enforce isolated userData director
   const launchDefault = resolveElectronLaunchEnv({}, { ELECTRON_RUN_AS_NODE: '1' })
   assert.equal(launchDefault.ELECTRON_RUN_AS_NODE, undefined)
   assert.equal(launchDefault.STREAM_SYNC_USER_DATA_DIR, defaultDevUserDataDir)
-  assert.ok(defaultDevUserDataDir.endsWith(path.join('.runtime-cache', 'dev-user-data')))
+  assert.equal(path.dirname(defaultDevUserDataDir), path.resolve(os.tmpdir()))
+  assert.match(path.basename(defaultDevUserDataDir), /^fy1sync-dev-user-data-[0-9a-f]{10}$/)
+  assert.equal(defaultDevUserDataDir.includes('.runtime-cache'), false)
+  assert.notEqual(
+    resolveDevUserDataDir({ projectRoot: 'C:\\Work\\Fy1Sync', tempDir: 'C:\\Temp', platform: 'win32' }),
+    resolveDevUserDataDir({ projectRoot: 'C:\\Work\\Fy1Sync-wt', tempDir: 'C:\\Temp', platform: 'win32' }),
+  )
+  assert.equal(
+    resolveDevUserDataDir({ projectRoot: 'C:\\Work\\Fy1Sync', tempDir: 'C:\\Temp', platform: 'win32' }),
+    resolveDevUserDataDir({ projectRoot: 'c:\\work\\fy1sync', tempDir: 'C:\\Temp', platform: 'win32' }),
+  )
 
   const launchOverride = resolveElectronLaunchEnv({ STREAM_SYNC_USER_DATA_DIR: '/tmp/custom-e2e' }, {})
   assert.equal(launchOverride.STREAM_SYNC_USER_DATA_DIR, '/tmp/custom-e2e')

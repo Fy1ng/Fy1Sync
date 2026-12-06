@@ -243,6 +243,119 @@ describe('fixed-seed offsets and seek snapshots', () => {
     parity('seekableRange', sync.seekableRange, { kind: 'vod', duration: Infinity })
     parity('seekableRange', sync.seekableRange, { kind: 'vod', duration: NaN })
   })
+
+  it.each(cases(96))('absorbLiveLag plan parity vector %i', (index) => {
+    const random = randomFor(index + 9000)
+    const liveOrVod = (role: SourceRole): MediaSnapshot => {
+      if (random() < 0.25) {
+        return { role, currentTime: random() * 600, ready: random() >= 0.08, timebase: { kind: 'vod', duration: 600 + random() * 600 } }
+      }
+      const start = random() * 200
+      const end = start + 20 + random() * 240
+      const currentTime = start + random() * (end - start)
+      return { role, currentTime, ready: random() >= 0.08, timebase: { kind: 'live', seekableStart: start, seekableEnd: end } }
+    }
+    const official = liveOrVod('official')
+    const commentary = liveOrVod('commentary')
+    const ceilFor = (snap: MediaSnapshot) => (snap.timebase.kind === 'live' && random() < 0.7
+      ? snap.timebase.seekableEnd - random() * 6
+      : undefined)
+    const plan = parity('planOffsetChange', sync.planOffsetChange, {
+      nextOffset: random() * 140 - 70,
+      applied: { official: random() * 30, commentary: random() * 30 },
+      snapshots: { ...(index % 13 ? { official } : {}), ...(index % 17 ? { commentary } : {}) },
+      liveCeilings: { official: ceilFor(official), commentary: ceilFor(commentary) },
+      liveMarginSeconds: index % 4 === 0 ? 3.3 : undefined,
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: [0, 0.5, 1, 2][index % 4]!,
+      liveLagFloors: {
+        official: index % 3 === 0 ? random() * 15 : undefined,
+        commentary: index % 5 === 0 ? random() * 15 : undefined,
+      },
+      epsilon: index % 3 ? 0.001 : 0.1,
+    })
+    parity('planIsComplete', sync.planIsComplete, plan, random() * 0.2)
+  })
+
+  it('matches TS and WASM on deterministic absorbLiveLag boundary cases', () => {
+    const liveSnap = (role: SourceRole, currentTime: number, start: number, end: number): MediaSnapshot => ({
+      role, currentTime, ready: true, timebase: { kind: 'live', seekableStart: start, seekableEnd: end },
+    })
+    const vodSnap = (role: SourceRole, currentTime: number, duration = 600): MediaSnapshot => ({
+      role, currentTime, ready: true, timebase: { kind: 'vod', duration },
+    })
+    const vectors = [
+      // Common rewind {6, 6} preserved while absorbing differential lag
+      {
+        nextOffset: 4,
+        applied: { official: 6, commentary: 6 },
+        snapshots: { official: liveSnap('official', 186, 100, 200), commentary: liveSnap('commentary', 132, 80, 150) },
+        liveCeilings: { official: 197, commentary: 147 },
+        absorbLiveLag: true,
+        absorbLiveLagMinSeconds: 1,
+      },
+      // Common rewind {6, 6} with equal lag (0 differential) must not unwind common rewind
+      {
+        nextOffset: 4,
+        applied: { official: 6, commentary: 6 },
+        snapshots: { official: liveSnap('official', 188, 100, 200), commentary: liveSnap('commentary', 138, 80, 150) },
+        liveCeilings: { official: 197, commentary: 147 },
+        absorbLiveLag: true,
+        absorbLiveLagMinSeconds: 1,
+      },
+      // Common rewind {6, 6} with partial 2 s differential absorption + 2 s official rewind
+      {
+        nextOffset: 4,
+        applied: { official: 6, commentary: 6 },
+        snapshots: { official: liveSnap('official', 188, 100, 200), commentary: liveSnap('commentary', 136, 80, 150) },
+        liveCeilings: { official: 197, commentary: 147 },
+        absorbLiveLag: true,
+        absorbLiveLagMinSeconds: 1,
+      },
+      // Exact epsilon boundary (148 - 147.75 === 0.25 === epsilon -> no absorption)
+      {
+        nextOffset: 1,
+        applied: { official: 0, commentary: 0 },
+        snapshots: { official: liveSnap('official', 197, 100, 200), commentary: liveSnap('commentary', 147.75, 80, 150) },
+        liveCeilings: { official: 197, commentary: 148 },
+        absorbLiveLag: true,
+        absorbLiveLagMinSeconds: 0,
+        epsilon: 0.25,
+      },
+      // Live + VOD with liveLagFloors
+      {
+        nextOffset: 10,
+        applied: { official: 0, commentary: 0 },
+        snapshots: { official: vodSnap('official', 120), commentary: liveSnap('commentary', 135, 80, 150) },
+        liveCeilings: { commentary: 147 },
+        liveLagFloors: { commentary: 7 },
+        absorbLiveLag: true,
+        absorbLiveLagMinSeconds: 1,
+      },
+      // Sign flip unwinding + absorbing on same role
+      {
+        nextOffset: 6,
+        applied: { official: 0, commentary: 4 },
+        snapshots: { official: liveSnap('official', 197, 100, 200), commentary: liveSnap('commentary', 137, 80, 150) },
+        liveCeilings: { official: 197, commentary: 147 },
+        absorbLiveLag: true,
+        absorbLiveLagMinSeconds: 1,
+      },
+      // Sub-millisecond absorbedLiveLag rounding guard
+      {
+        nextOffset: 5,
+        applied: { official: 0, commentary: 0 },
+        snapshots: { official: liveSnap('official', 197, 100, 200), commentary: liveSnap('commentary', 146.9996, 80, 150) },
+        liveCeilings: { official: 197, commentary: 147 },
+        absorbLiveLag: true,
+        absorbLiveLagMinSeconds: 0,
+        epsilon: 0.0001,
+      },
+    ]
+    for (const input of vectors) {
+      parity('planOffsetChange', sync.planOffsetChange, input)
+    }
+  })
 })
 
 afterAll(() => assertParityIntegrity('Fixed-seed image/sync parity seed=' + SEED))

@@ -443,21 +443,33 @@ export function buildPlaybackRecoveryNotice(
       ],
     }
   }
+  const hasLag = recovery.behindSeconds !== undefined && Number.isFinite(recovery.behindSeconds) && recovery.behindSeconds >= 1.5
+  const behindRounded = hasLag ? Math.max(1, Math.round(recovery.behindSeconds!)) : null
+  const text = recovery.kind === 'reconnect'
+    ? (behindRounded !== null
+        ? `重新连接后直播进度落后约 ${behindRounded} 秒，两路可能错开了`
+        : '重新连接后，两路可能错开了')
+    : (behindRounded !== null
+        ? `画面刚卡顿，直播进度落后约 ${behindRounded} 秒，两路可能错开了约 ${recovery.driftSeconds?.toFixed(1)} 秒`
+        : `画面刚卡顿，两路可能错开了约 ${recovery.driftSeconds?.toFixed(1)} 秒`)
   return {
     id: 'playback-recovery',
     kind: 'warn',
     role: 'status',
     ariaLabel: '同步恢复提示',
-    announceKey: recovery.kind,
-    text: recovery.kind === 'reconnect'
-      ? '重新连接后，两路可能错开了'
-      : `画面刚卡顿，两路可能错开了约 ${recovery.driftSeconds?.toFixed(1)} 秒`,
+    announceKey: hasLag ? `${recovery.kind}:lag` : recovery.kind,
+    text,
     dismissLabel: '关闭同步恢复提示',
     dismissDisabled: busy,
     onDismiss,
-    actions: [
-      { label: '重新对齐', tone: 'solid', disabled: busy || !ready, onClick: onAutoAlign },
-    ],
+    actions: hasLag
+      ? [
+          { label: '重新对齐', tone: 'solid', disabled: busy || !ready, onClick: onAutoAlign },
+          { label: '追新并重新对齐', tone: 'quiet', disabled: busy || !ready, onClick: onSyncLiveAndAlign },
+        ]
+      : [
+          { label: '重新对齐', tone: 'solid', disabled: busy || !ready, onClick: onAutoAlign },
+        ],
   }
 }
 

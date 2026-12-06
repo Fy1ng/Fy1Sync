@@ -956,3 +956,203 @@ describe('manual auto-sync sub-GOP keyframe-snap convergence', () => {
     expect(fracPair.seeks[0]!.to % 0.001).not.toBeCloseTo(0, 6)
   })
 })
+
+describe('unplanned live-lag absorption in AutoSyncController', () => {
+  function absorbPair(options: {
+    officialPos: number
+    commentaryPos: number
+    officialLiveEnd: number
+    commentaryLiveEnd: number
+    officialStart?: number
+    commentaryStart?: number
+    naturalDelaySeconds: number
+    landingDelta?: Partial<Record<SourceRole, number>>
+    canAbsorbLiveLag?: (role: SourceRole) => boolean
+    liveLagFloor?: (role: SourceRole) => number
+  }) {
+    const positions = { official: options.officialPos, commentary: options.commentaryPos }
+    const liveEnds = { official: options.officialLiveEnd, commentary: options.commentaryLiveEnd }
+    const starts = { official: options.officialStart ?? 0, commentary: options.commentaryStart ?? 0 }
+    const rates = { official: 1, commentary: 1 }
+    const seeks: Array<{ role: SourceRole; from: number; to: number }> = []
+    let now = 10_000
+    const advance = async (ms: number) => {
+      const dt = ms / 1000
+      positions.official += dt * rates.official
+      positions.commentary += dt * rates.commentary
+      liveEnds.official += dt
+      liveEnds.commentary += dt
+      now += ms
+    }
+    // Live content time at `pos` on role:
+    // Official content at live edge `officialLiveEnd` equals commentary content at `commentaryLiveEnd - naturalDelay`.
+    // Wait: positive offset means official is AHEAD of commentary by `naturalDelay` seconds, so official must rewind.
+    // Specifically: clock(official) = (officialLiveEnd - positions.official) vs clock(commentary) = (commentaryLiveEnd - positions.commentary) + naturalDelay
+    // Actually easier: broadcast event time T appears on official at `pos = officialBase + T` and on commentary at `pos = commentaryBase + T + naturalDelay`.
+    // Let's anchor broadcast time so at initial live edge: officialLiveEnd -> T=0, commentaryLiveEnd -> T=-naturalDelay.
+    const officialZeroAt = liveEnds.official
+    const commentaryZeroAt = liveEnds.commentary + options.naturalDelaySeconds
+    const currentResidual = () => {
+      // Broadcast time currently displayed on each stream:
+      // T_o = positions.official - officialZeroAt
+      // T_c = positions.commentary - commentaryZeroAt
+      // residual = T_o - T_c (positive => official is ahead of commentary => need official rewind or commentary forward)
+      return (positions.official - officialZeroAt) - (positions.commentary - commentaryZeroAt)
+    }
+    const deps: AutoSyncDeps = {
+      now: () => now,
+      monotonicNow: () => now,
+      readingClock: () => now,
+      sleep: advance,
+      snapshot: role => ({
+        role,
+        currentTime: positions[role],
+        ready: true,
+        timebase: { kind: 'live', seekableStart: starts[role], seekableEnd: liveEnds[role] },
+      }),
+      liveCeiling: role => liveEnds[role] - 3,
+      absorbUnplannedLiveLag: true,
+      canAbsorbLiveLag: options.canAbsorbLiveLag,
+      liveLagFloor: options.liveLagFloor,
+      playbackState: () => ({ paused: false, seeking: false, ended: false, readyState: 4, busy: false, observationRevision: 0, discontinuities: 0 }),
+      setPlaybackRate: (role, rate) => { rates[role] = rate },
+      seek: async (role, to) => {
+        const from = positions[role]
+        seeks.push({ role, from, to })
+        positions[role] = to + (options.landingDelta?.[role] ?? 0)
+        return true
+      },
+      sample: async () => {},
+      measureFrames: async req => {
+        await advance(500)
+        const residual = currentResidual()
+        const total = req.appliedOffsetSeconds + residual
+        return {
+          samples: { official: 24, commentary: 24 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: Math.round(residual * 1000) / 1000,
+            totalOffsetSeconds: Math.round(total * 1000) / 1000,
+            direction: total > 0.1 ? 'official' : total < -0.1 ? 'commentary' : 'none',
+            rewindSeconds: Math.abs(total),
+            confidence: 0.95,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 24,
+            commentaryEvents: 24,
+          },
+        }
+      },
+    }
+    return { deps, positions, liveEnds, rates, seeks, currentResidual }
+  }
+
+  it('absorbs repeated commentary unplanned live lag without ratcheting official appliedRewind', async () => {
+    // Official naturally 6 s ahead of commentary. Initial aligned state:
+    // official at liveCeiling - 6 (applied=6), commentary at liveCeiling (applied=0).
+    const pair = absorbPair({
+      officialPos: 191,
+      commentaryPos: 147,
+      officialLiveEnd: 200,
+      commentaryLiveEnd: 150,
+      naturalDelaySeconds: 6,
+    })
+    let applied: AppliedRewind = { official: 6, commentary: 0 }
+    const ctrl = new AutoSyncController(pair.deps)
+
+    // Repeat 3 Douyu stalls of 8 s each (live edge advances 8 s while commentary stays frozen).
+    for (let round = 0; round < 3; round += 1) {
+      pair.liveEnds.official += 8
+      pair.liveEnds.commentary += 8
+      pair.positions.official += 8
+      // commentary stayed stuck during its 8 s stall!
+      const result = await ctrl.run(applied, 'silent')
+      expect(result.phase, JSON.stringify(result)).toBe('done')
+      expect(result.appliedRewind).toBeDefined()
+      applied = result.appliedRewind!
+      // Official rewind must stay at ~6 s rather than ratcheting 6 -> 14 -> 22 -> 30!
+      expect(applied.official).toBeCloseTo(6, 1)
+      expect(applied.commentary).toBe(0)
+      expect(Math.abs(pair.currentResidual())).toBeLessThanOrEqual(0.15)
+    }
+    expect(pair.seeks.every(s => s.role === 'commentary')).toBe(true)
+  })
+
+  it('executes forward absorption before peer rewind and never spills live keyframe overshoot onto unmoved peer', async () => {
+    // Official has only 3 s rewind headroom (would hit buffer-limit without absorption on a 10 s gap);
+    // commentary lagged 8 s behind its live ceiling (147).
+    // Residual is +10 s -> absorb 8 s on commentary first, keyframe snaps +0.4 s past liveCeiling (+8.4 s actual),
+    // leaving official to rewind ONLY 1.6 s (applied.official === 1.6, never inflated to 2.0!).
+    const pair = absorbPair({
+      officialPos: 197,
+      commentaryPos: 139,
+      officialLiveEnd: 200,
+      commentaryLiveEnd: 150,
+      officialStart: 194,
+      naturalDelaySeconds: 2,
+      landingDelta: { commentary: 0.4 },
+    })
+    const result = await new AutoSyncController(pair.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    expect(pair.seeks[0]?.role).toBe('commentary')
+    expect(result.appliedRewind?.official).toBeCloseTo(1.6, 2)
+    expect(result.appliedRewind?.commentary).toBe(0)
+    expect(Math.abs(pair.currentResidual())).toBeLessThanOrEqual(0.15)
+  })
+
+  it('allows silent rate nudge to accelerate an anchor stream with unplanned live lag instead of slowing official', async () => {
+    // Official aligned at applied=6; commentary suffers a small 1.2 s micro-stall (<= 2.0 s seek threshold).
+    // Silent mode should accelerate commentary (rate > 1) down to the 0.25 s live-edge safety handoff
+    // rather than slowing official for the full 1.2 s (which would ratchet applied.official to 7.2).
+    const pair = absorbPair({
+      officialPos: 191,
+      commentaryPos: 145.8,
+      officialLiveEnd: 200,
+      commentaryLiveEnd: 150,
+      naturalDelaySeconds: 6,
+    })
+    const rateLog: Array<{ role: SourceRole; rate: number }> = []
+    const origSetRate = pair.deps.setPlaybackRate!
+    pair.deps.setPlaybackRate = (role, rate) => {
+      rateLog.push({ role, rate })
+      origSetRate(role, rate)
+    }
+    const result = await new AutoSyncController(pair.deps).run({ official: 6, commentary: 0 }, 'silent')
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    expect(rateLog.some(entry => entry.role === 'commentary' && entry.rate > 1)).toBe(true)
+    // Absorbed ~0.95 s via commentary 1.05x acceleration; official rewind stays near 6 s instead of 7.2 s.
+    expect(result.appliedRewind?.official).toBeLessThanOrEqual(6.3)
+    expect(result.appliedRewind?.commentary).toBe(0)
+    expect(Math.abs(pair.currentResidual())).toBeLessThanOrEqual(0.15)
+  })
+
+  it('respects canAbsorbLiveLag and liveLagFloor guards', async () => {
+    // 1. canAbsorbLiveLag returns false for commentary (e.g. commercial break / peer reference) -> falls back to official rewind.
+    const blocked = absorbPair({
+      officialPos: 197,
+      commentaryPos: 139,
+      officialLiveEnd: 200,
+      commentaryLiveEnd: 150,
+      naturalDelaySeconds: 2,
+      canAbsorbLiveLag: role => role !== 'commentary',
+    })
+    const blockedRes = await new AutoSyncController(blocked.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(blockedRes.phase).toBe('done')
+    expect(blocked.seeks.every(s => s.role === 'official')).toBe(true)
+    expect(blockedRes.appliedRewind?.official).toBeCloseTo(10, 1)
+
+    // 2. liveLagFloor protects deliberate user lag on commentary -> does not absorb below the floor.
+    const floored = absorbPair({
+      officialPos: 197,
+      commentaryPos: 139,
+      officialLiveEnd: 200,
+      commentaryLiveEnd: 150,
+      naturalDelaySeconds: 2,
+      liveLagFloor: role => (role === 'commentary' ? 8 : 0),
+    })
+    const flooredRes = await new AutoSyncController(floored.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(flooredRes.phase).toBe('done')
+    expect(floored.seeks.every(s => s.role === 'official')).toBe(true)
+    expect(flooredRes.appliedRewind?.official).toBeCloseTo(10, 1)
+  })
+})
