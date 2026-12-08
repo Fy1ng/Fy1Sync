@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { useChromeInsets, useDockFold, useFullscreen, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
+import { isWindows } from '../app/platform'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle, type ShortcutAction } from '../app/shortcuts'
 import { useCamera } from '../app/useCamera'
@@ -752,6 +753,10 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const showPreview = snapshot.media[otherRole].status !== 'empty'
     && !secondaryPopout.open
     && (quickSwitchControlsOfficialPreview ? !quickSwitch.previewDismissedDuringSwitch : !previewHidden)
+  // On Windows, a second composited video can halve the stage refresh rate. The camera
+  // canvas can sample a hidden, connected video; framing and popouts still need the live host.
+  const paintParkedVideo = secondaryPopout.open || (!showPreview && otherRole === 'commentary'
+    && (framing || (!isWindows() && showCameraOverlay && camera.config?.enabled)))
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
     status: mainMedia.status,
@@ -1321,7 +1326,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 )}
                 {/* Always-connected parking container so toggling PreviewPip, popping out, or swapping roles never detaches a `<video>`. */}
                 <span
-                  className={secondaryPopout.open || (!showPreview && otherRole === 'commentary' && (framing || (showCameraOverlay && Boolean(camera.config?.enabled)))) ? 'pip-parked is-live' : 'pip-parked'}
+                  className={paintParkedVideo ? 'pip-parked is-live' : 'pip-parked'}
                   ref={parkedHostRef}
                   aria-hidden="true"
                 />

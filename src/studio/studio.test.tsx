@@ -1504,6 +1504,50 @@ describe('the studio', () => {
     }
   })
 
+  it.each([
+    ['win32', false],
+    ['darwin', true],
+  ] as const)('composites parked commentary on %s only when needed for the camera', async (platform, paintsCamera) => {
+    vi.stubGlobal('streamSyncer', { ...window.streamSyncer, platform })
+    const session = makeSession()
+    renderStudio(session)
+    const commentary = session.engine.element('commentary')
+    Object.defineProperties(commentary, {
+      videoWidth: { configurable: true, value: 960 },
+      videoHeight: { configurable: true, value: 540 },
+    })
+    await act(async () => {
+      await session.loadSource('official', { kind: 'test', url: '/test-sources/official.mp4', input: 'o', label: 'o', loop: true, viaProxy: false, platform: 'test' })
+      await session.loadSource('commentary', { kind: 'test', url: '/test-sources/commentary.mp4', input: `camera-${platform}`, label: 'c', loop: true, viaProxy: false, platform: 'test' })
+      primeMediaElement(session.engine.element('official'), { duration: 60, currentTime: 1 })
+      primeMediaElement(commentary, { duration: 60, currentTime: 1 })
+      session.flush()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '隐藏小画面' }))
+    const host = commentary.parentElement
+    expect(host).toHaveClass('pip-parked')
+    expect(host).not.toHaveClass('is-live')
+
+    const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D)
+    try {
+      fireEvent.click(screen.getByRole('button', { name: '框选主播摄像头' }))
+      const framing = await screen.findByRole('dialog', { name: '摄像头小窗' })
+      expect(host).toHaveClass('is-live')
+      const save = within(framing).getByRole('button', { name: '保存' })
+      await waitFor(() => expect(save).toBeEnabled())
+      fireEvent.click(save)
+    } finally {
+      context.mockRestore()
+    }
+
+    expect(screen.getByRole('button', { name: '主播摄像头' })).toHaveClass('is-on')
+    expect(commentary).toBeInTheDocument()
+    expect(commentary.parentElement).toBe(host)
+    expect(host?.classList.contains('is-live')).toBe(paintsCamera)
+  })
+
   it('toggles auto-switch commentary from the align menu, keeps both videos connected via .pip-parked, and arbitrates S5 quick-switch & Volume UI', async () => {
     const session = makeSession()
     session.updateSettings({
