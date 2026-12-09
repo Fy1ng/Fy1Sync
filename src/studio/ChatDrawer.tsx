@@ -48,8 +48,10 @@ import { BrowserImportButton } from './login/BrowserLoginImport'
 /** A one-line row; longer messages wrap and are measured. */
 const ROW = 30
 
-export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnectRoom, douyuLottery, platformActivities, restrictedChatSources = [] }: {
+export function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSettings, onOpenRecords, onDisconnectRoom, douyuLottery, platformActivities, restrictedChatSources = [] }: {
   onClose: () => void
+  onPopout?: () => void
+  poppedOut?: boolean
   onOpenSettings: (section?: SettingsSection, account?: SettingsTarget['account']) => void
   onOpenRecords: (tab: RecordsTab, uid?: string) => void
   onDisconnectRoom?: () => void
@@ -223,11 +225,13 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
   </>
 
   return (
-    <aside className="drawer" aria-label="弹幕">
+    <aside className={`drawer ${poppedOut ? 'is-popped-out' : ''}`.trim()} aria-label="弹幕">
       <header className="drawer-head">
-        <button type="button" className="icon-btn" onClick={onClose} aria-label="收起弹幕" title={shortcutTitle('收起弹幕', snapshot.settings.shortcuts.toggleSidebar, snapshot.settings.shortcutsEnabled)}>
-          <Icon name="collapseRight" />
-        </button>
+        {!poppedOut && (
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="收起弹幕" title={shortcutTitle('收起弹幕', snapshot.settings.shortcuts.toggleSidebar, snapshot.settings.shortcutsEnabled)}>
+            <Icon name="collapseRight" />
+          </button>
+        )}
         <button
           type="button"
           className="drawer-title drawer-room-trigger"
@@ -240,6 +244,11 @@ export function ChatDrawer({ onClose, onOpenSettings, onOpenRecords, onDisconnec
           <Icon name="chevron" />
         </button>
         <span className="drawer-tools">
+          {!poppedOut && onPopout && (
+            <button type="button" className="icon-btn" onClick={onPopout} aria-label="弹出弹幕悬浮窗" title="弹出为独立悬浮窗（支持置顶与跨屏）">
+              <Icon name="popout" />
+            </button>
+          )}
           {!readOnly && <button type="button" className="icon-btn" onClick={() => onOpenRecords('history')} aria-label="弹幕记录与收藏" title="弹幕记录与收藏">
             <Icon name="history" />
           </button>}

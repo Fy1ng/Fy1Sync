@@ -100,20 +100,21 @@ export function useChatFollow(scroller: RefObject<HTMLDivElement | null>, port: 
       if (atEnd(read(node))) jump()
       else onScroll()
     }
+    const hostWindow = node.ownerDocument.defaultView ?? window
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleRestore)
     resize?.observe(node)
     node.addEventListener('wheel', wheel, { passive: true })
     node.addEventListener('keydown', key)
     node.addEventListener('pointerdown', pointer)
-    window.addEventListener('pointerup', release)
-    window.addEventListener('pointercancel', release)
+    hostWindow.addEventListener('pointerup', release)
+    hostWindow.addEventListener('pointercancel', release)
     return () => {
       resize?.disconnect()
       node.removeEventListener('wheel', wheel)
       node.removeEventListener('keydown', key)
       node.removeEventListener('pointerdown', pointer)
-      window.removeEventListener('pointerup', release)
-      window.removeEventListener('pointercancel', release)
+      hostWindow.removeEventListener('pointerup', release)
+      hostWindow.removeEventListener('pointercancel', release)
       if (pendingFrame.current !== null) cancelAnimationFrame(pendingFrame.current)
       pendingFrame.current = null
     }

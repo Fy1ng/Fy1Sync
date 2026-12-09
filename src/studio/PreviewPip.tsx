@@ -99,6 +99,7 @@ export function PreviewPip({
   commercialBreak = false,
   statusBadge = null,
   onSwap,
+  onJoinSplit,
   onPopout,
   onHide,
   onPlacedChange,
@@ -114,6 +115,7 @@ export function PreviewPip({
   commercialBreak?: boolean
   statusBadge?: PreviewStatusBadge | null
   onSwap: () => void
+  onJoinSplit?: () => void
   onPopout?: () => void
   onHide: () => void
   onPlacedChange?: (placed: boolean) => void
@@ -543,6 +545,17 @@ export function PreviewPip({
         <span className="pip-label">{ROLE_LABEL[role]}</span>
       </button>
       <div className="pip-actions">
+        {onJoinSplit && (
+          <button
+            type="button"
+            className="pip-action pip-split"
+            onClick={onJoinSplit}
+            aria-label="并入分屏"
+            title="将同步副画面并入分屏"
+          >
+            <Icon name="layout" />
+          </button>
+        )}
         {onPopout && (
           <button
             type="button"

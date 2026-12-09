@@ -2,6 +2,7 @@ export const APP_URL = 'app://app/'
 export const START_URL = 'app://app/start'
 export const PLAYER_URL = 'app://app/player'
 export const SECONDARY_POPOUT_PATH = '/secondary-preview'
+export const CHAT_POPOUT_PATH = '/chat-popout'
 export const CONTENT_SECURITY_POLICY = [
   "default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "style-src 'self' 'unsafe-inline'",
   "connect-src 'self' blob:", "media-src 'self' blob: data:", "worker-src 'self' blob:",
@@ -32,6 +33,15 @@ export function isSecondaryPopoutDocument(raw: string): boolean {
     return pathname === SECONDARY_POPOUT_PATH || pathname === `${SECONDARY_POPOUT_PATH}/`
   } catch { return false }
 }
+export function isChatPopoutDocument(raw: string): boolean {
+  if (!isAppOrigin(raw)) return false
+  try {
+    const url = new URL(raw)
+    if (url.search !== '') return false
+    const pathname = url.pathname
+    return pathname === CHAT_POPOUT_PATH || pathname === `${CHAT_POPOUT_PATH}/`
+  } catch { return false }
+}
 
 /** Only fullscreen and sanitized clipboard writes are needed, scoped to trusted app main frames. */
 export function allowsAppPermission(permission: string, context: {
@@ -49,7 +59,12 @@ export function allowsAppPermission(permission: string, context: {
     && isAppDocument(context.requestingUrl)) {
     return true
   }
-  return permission === 'fullscreen'
+  if (permission === 'fullscreen'
     && isSecondaryPopoutDocument(context.documentUrl)
-    && isSecondaryPopoutDocument(context.requestingUrl)
+    && isSecondaryPopoutDocument(context.requestingUrl)) {
+    return true
+  }
+  return permission === 'clipboard-sanitized-write'
+    && isChatPopoutDocument(context.documentUrl)
+    && isChatPopoutDocument(context.requestingUrl)
 }

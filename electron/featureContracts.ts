@@ -19,7 +19,7 @@ import type { DouyinLotterySnapshot, DouyinLotteryTarget } from '../src/core/dou
 import { WORKSPACE_METHODS, type WorkspaceMethods } from './workspaceContracts'
 import type { ClientToServerMessage } from '../sync-relay/protocol'
 import type { PeerSyncTransportStatus } from './peerSyncService'
-import type { WindowState } from './contracts'
+import type { ChatPopoutWindowState, WindowState } from './contracts'
 import type { OnboardingBootstrap } from './onboardingBootstrap'
 import type { LiveSearchRequest, LiveSearchResponse } from '../server/search/types'
 export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
@@ -35,6 +35,7 @@ export type {
 export { SEARCH_PLATFORMS } from '../server/search/types'
 
 export type SecondaryPopoutWindowControlAction = 'minimize' | 'toggle-maximize' | 'exit-fullscreen' | 'close'
+export type ChatPopoutWindowControlAction = 'minimize' | 'toggle-maximize' | 'toggle-always-on-top' | 'focus' | 'close'
 
 /** This context is constructed by trusted IPC, never read from renderer arguments. */
 export interface FeatureCallContext { readonly senderId?: number }
@@ -150,6 +151,8 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   peerSyncStatus: { args: undefined; result: PeerSyncTransportStatus }
   getSecondaryPopoutWindowState: { args: undefined; result: WindowState | null }
   controlSecondaryPopoutWindow: { args: { action: SecondaryPopoutWindowControlAction }; result: WindowState }
+  getChatPopoutWindowState: { args: undefined; result: ChatPopoutWindowState | null }
+  controlChatPopoutWindow: { args: { action: ChatPopoutWindowControlAction }; result: ChatPopoutWindowState }
   getOnboardingBootstrap: { args: undefined; result: OnboardingBootstrap }
 }
 
@@ -176,5 +179,6 @@ export const FEATURE_METHODS = [
   ...WORKSPACE_METHODS,
   'peerSyncConnect', 'peerSyncSend', 'peerSyncDisconnect', 'peerSyncStatus',
   'getSecondaryPopoutWindowState', 'controlSecondaryPopoutWindow',
+  'getChatPopoutWindowState', 'controlChatPopoutWindow',
   'getOnboardingBootstrap',
 ] as const satisfies readonly FeatureMethod[]

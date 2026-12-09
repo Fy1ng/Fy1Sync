@@ -6,7 +6,7 @@ import { isAppDocument } from './security'
 
 const windowTitleTags = new WeakMap<BrowserWindow, string>()
 
-export type WindowTitleRole = 'main' | 'start' | 'player' | 'pip' | 'popout'
+export type WindowTitleRole = 'main' | 'start' | 'player' | 'pip' | 'popout' | 'chat-popout'
 
 export function resolveWindowTitleTag(
   env: NodeJS.ProcessEnv = process.env,
@@ -27,6 +27,7 @@ export function formatWindowTitle(role: WindowTitleRole, tag?: string): string {
   if (role === 'player') return `${base} - 播放画面`
   if (role === 'pip') return `${base} - 画中画`
   if (role === 'popout') return `${base} - 副画面`
+  if (role === 'chat-popout') return `${base} - 弹幕悬浮窗`
   return base
 }
 

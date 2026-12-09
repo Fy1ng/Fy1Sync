@@ -24,6 +24,7 @@ import { CameraButton } from './CameraButton'
 import { CameraFraming } from './CameraFraming'
 import { CaptureControls } from './capture/Capture'
 import { ChatDrawer } from './ChatDrawer'
+import { useChatPopout } from './ChatPopout'
 import { ComposerProvider } from './composer'
 import { DanmakuLaunchProvider } from './danmakuLaunch'
 import { DouyinComposerProvider, useDouyinComposer } from './douyinComposerContext'
@@ -63,7 +64,8 @@ import {
   type QuickSwitchState,
   type ReconcileQuickSwitchInput,
 } from './cameraQuickSwitch'
-import { ADD_STREAM_POPOVER, ExtraStreams, openInputFor } from './streams/ExtraStreams'
+import { ADD_STREAM_POPOVER, ExtraStreams, openInputFor, type SecondarySplitConfig, type SyncedSceneBridge } from './streams/ExtraStreams'
+import { isRoomPlatform } from './streams/combos'
 import { AutoAlign, buildHuyaFallbackNotice, buildPlaybackRecoveryNotice, nudgeStepFor, startAutoAlign, SyncCapsule, useNudge } from './sync'
 import { PeerSyncControl } from './peerSync'
 import { useComposer } from './composer'
@@ -406,9 +408,20 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     if (empty && !hasRoom) setManualChatDrawer(false)
   }, [empty, hasRoom])
   const hasSidebar = hasRoom || !empty
-  // Never reveal the chat drawer while 添加直播间 is covering the stage; show it only in the player view.
-  const chatOpen = snapshot.settings.sidebarVisible && (hasRoom || manualChatDrawer) && !intakeBlocking
-  const showQuickDanmaku = !chatOpen && !intakeBlocking && quickDanmakuPlatform !== null
+  const dockChatBackRef = useRef<() => void>(() => {})
+  const chatPopout = useChatPopout({
+    roomName: loader.roomName,
+    onDockBack: () => dockChatBackRef.current(),
+  })
+  const openChatPopout = useCallback(() => {
+    const opened = chatPopout.openPopout()
+    if (!opened) {
+      session.notice('warn', '无法弹出弹幕独立悬浮窗，请重试')
+    }
+  }, [chatPopout, session])
+  // Never reveal the chat drawer while 添加直播间 is covering the stage or while popped out to its own window.
+  const chatOpen = snapshot.settings.sidebarVisible && (hasRoom || manualChatDrawer) && !intakeBlocking && !chatPopout.open
+  const showQuickDanmaku = !chatOpen && !chatPopout.open && !intakeBlocking && quickDanmakuPlatform !== null
   useEffect(() => {
     if (!showQuickDanmaku || upperModalOpen) setQuickDanmakuOpen(false)
   }, [showQuickDanmaku, upperModalOpen])
@@ -417,9 +430,9 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const [drawerAnimating, setDrawerAnimating] = useState(false)
   const lastChatOpenRef = useRef(chatOpen)
   const chatOpenChanged = lastChatOpenRef.current !== chatOpen && hasSidebar && !intakeBlocking
-  const justClosedChat = lastChatOpenRef.current && !chatOpen && hasSidebar && !intakeBlocking
-  const drawerRetracting = !chatOpen && (drawerClosing || justClosedChat)
-  const drawerMounted = chatOpen || drawerRetracting
+  const justClosedChat = lastChatOpenRef.current && !chatOpen && hasSidebar && !intakeBlocking && !chatPopout.open
+  const drawerRetracting = !chatOpen && !chatPopout.open && (drawerClosing || justClosedChat)
+  const drawerMounted = (chatOpen || drawerRetracting) && !chatPopout.open
   const drawerInMotion = (drawerAnimating || chatOpenChanged) && !intakeBlocking
   const setChat = useCallback((open: boolean) => {
     if (hasSidebar && !intakeBlocking && open !== chatOpen) {
@@ -428,6 +441,10 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     }
     session.updateSettings({ sidebarVisible: open })
   }, [chatOpen, hasSidebar, intakeBlocking, session])
+  dockChatBackRef.current = () => {
+    setManualChatDrawer(true)
+    setChat(true)
+  }
   useEffect(() => {
     lastChatOpenRef.current = chatOpen
     if (!hasSidebar || intakeBlocking) {
@@ -724,6 +741,9 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
       setPreviewHidden(false)
     }
   }, [updateQuickSwitchSync])
+  const [secondaryInSplit, setSecondaryInSplit] = useState(false)
+  const secondaryInSplitRef = useRef(secondaryInSplit)
+  secondaryInSplitRef.current = secondaryInSplit
   const otherLabel = otherMedia.descriptor ? sourceTitle(otherMedia.descriptor) : ''
   const secondaryPopout = useSecondaryPopout({
     role: otherRole,
@@ -736,15 +756,32 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   })
   const secondaryPopoutOpenRef = useRef(secondaryPopout.open)
   secondaryPopoutOpenRef.current = secondaryPopout.open
-  const shouldSuppressPipExitGhost = useCallback(() => secondaryPopoutOpenRef.current, [])
+  const shouldSuppressPipExitGhost = useCallback(() => secondaryPopoutOpenRef.current || secondaryInSplitRef.current, [])
   const openSecondaryPopout = useCallback(() => {
     const opened = secondaryPopout.openPopout()
     if (!opened) {
       session.notice('warn', '无法弹出副画面独立窗口，请重试')
+      return
     }
+    setSecondaryInSplit(false)
   }, [secondaryPopout, session])
+  const setSecondarySplitEnabled = useCallback((enabled: boolean) => {
+    if (enabled) {
+      if (secondaryPopoutOpenRef.current) {
+        secondaryPopout.closePopout({ suppressDockBack: true })
+      }
+      setSecondaryInSplit(true)
+    } else {
+      setSecondaryInSplit(false)
+    }
+  }, [secondaryPopout])
+  const dockSecondaryToPreview = useCallback(() => {
+    setSecondaryInSplit(false)
+    handleShowPreview()
+  }, [handleShowPreview])
   const resetPreviewWindow = useCallback(() => {
     if (secondaryPopout.open) secondaryPopout.closePopout()
+    setSecondaryInSplit(false)
     clearPreviewWindow()
     setPreviewPlaced(false)
     setPreviewResetToken((token) => token + 1)
@@ -753,8 +790,13 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
       ? { ...current, previewDismissedDuringSwitch: false }
       : current)
   }, [secondaryPopout, updateQuickSwitchSync])
+  const secondaryAvailable = snapshot.media[otherRole].status !== 'empty' || loader.state[otherRole].busy
+  useEffect(() => {
+    if (!secondaryAvailable && secondaryInSplit) setSecondaryInSplit(false)
+  }, [secondaryAvailable, secondaryInSplit])
   const showPreview = snapshot.media[otherRole].status !== 'empty'
     && !secondaryPopout.open
+    && !secondaryInSplit
     && (quickSwitchControlsOfficialPreview ? !quickSwitch.previewDismissedDuringSwitch : !previewHidden)
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
@@ -875,6 +917,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   // relocating directly via `MediaEngine.mount` (`moveBefore`/`appendChild`) never invokes `element.remove()`.
   const mainHostRef = useRef<HTMLDivElement | null>(null)
   const pipMountRef = useRef<HTMLDivElement | null>(null)
+  const secondarySplitMountRef = useRef<HTMLDivElement | null>(null)
   const parkedHostRef = useRef<HTMLSpanElement | null>(null)
   const showPreviewRef = useRef<boolean>(showPreview)
   showPreviewRef.current = showPreview
@@ -884,7 +927,24 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     if (node) {
       // Restore the secondary `<video>` immediately on React 19 StrictMode child ref replays,
       // where `ref(null)` -> `ref(node)` runs without re-triggering parent `useLayoutEffect`.
-      if (showPreviewRef.current) {
+      if (showPreviewRef.current && !secondaryInSplitRef.current) {
+        session.engine.mount(otherRoleRef.current, node)
+      }
+      return
+    }
+    if (previous && parkedHostRef.current?.isConnected) {
+      for (const role of SOURCE_ROLES) {
+        if (session.engine.element(role).parentElement === previous) {
+          session.engine.mount(role, parkedHostRef.current)
+        }
+      }
+    }
+  }, [session])
+  const handleSecondarySplitMount = useCallback((node: HTMLDivElement | null) => {
+    const previous = secondarySplitMountRef.current
+    secondarySplitMountRef.current = node
+    if (node) {
+      if (secondaryInSplitRef.current) {
         session.engine.mount(otherRoleRef.current, node)
       }
       return
@@ -899,10 +959,94 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   }, [session])
   useLayoutEffect(() => {
     const mainHost = mainHostRef.current
-    const secondaryHost = showPreview ? (pipMountRef.current ?? parkedHostRef.current) : parkedHostRef.current
+    const secondaryHost = secondaryInSplit
+      ? (secondarySplitMountRef.current ?? parkedHostRef.current)
+      : showPreview
+        ? (pipMountRef.current ?? parkedHostRef.current)
+        : parkedHostRef.current
     if (mainHost) session.engine.mount(mainRole, mainHost)
     if (secondaryHost) session.engine.mount(otherRole, secondaryHost)
-  }, [mainRole, otherRole, showPreview, session])
+  }, [mainRole, otherRole, secondaryInSplit, showPreview, session])
+
+  const secondarySplitConfig = useMemo<SecondarySplitConfig>(() => ({
+    available: secondaryAvailable,
+    inSplit: secondaryInSplit,
+    role: otherRole,
+    title: otherLabel,
+    muted: snapshot.settings.muted[otherRole],
+    volume: snapshot.settings.volume[otherRole],
+    commercialBreak: otherCommercialBreak,
+    statusBadge: previewStatusBadge,
+    mountRef: handleSecondarySplitMount,
+    onInSplitChange: setSecondarySplitEnabled,
+    onSwapRoles: handleSwapRoles,
+    onDockToPreview: dockSecondaryToPreview,
+    onPopout: openSecondaryPopout,
+    onMuteChange: (muted) => session.setMuted(otherRole, muted),
+    onVolumeChange: (volume) => session.setVolume(otherRole, volume),
+  }), [
+    dockSecondaryToPreview,
+    handleSecondarySplitMount,
+    handleSwapRoles,
+    openSecondaryPopout,
+    otherCommercialBreak,
+    otherLabel,
+    otherRole,
+    previewStatusBadge,
+    secondaryAvailable,
+    secondaryInSplit,
+    session,
+    setSecondarySplitEnabled,
+    snapshot.settings.muted,
+    snapshot.settings.volume,
+  ])
+
+  const syncedSceneBridge = useMemo<SyncedSceneBridge>(() => ({
+    mainRole,
+    official: {
+      descriptor: snapshot.media.official.descriptor,
+      muted: snapshot.settings.muted.official,
+      volume: snapshot.settings.volume.official,
+    },
+    commentary: {
+      descriptor: snapshot.media.commentary.descriptor,
+      muted: snapshot.settings.muted.commentary,
+      volume: snapshot.settings.volume.commentary,
+    },
+    getCurrentDescriptor: (role) => session.snapshot.media[role].descriptor,
+    getCurrentMainRole: () => session.snapshot.mainRole,
+    supersedeRole: (role) => { loaderRef.current.supersedeLoad?.(role) },
+    unloadRole: (role) => {
+      loaderRef.current.supersedeLoad?.(role)
+      session.unloadSource(role)
+    },
+    loadRole: async (role, source) => {
+      const roomPlatform = isRoomPlatform(source.platform) ? source.platform : undefined
+      const direct = source.platform === 'direct' && source.customLabel && source.label
+        ? { label: source.label }
+        : undefined
+      return loaderRef.current.loadInput(role, source.input, roomPlatform, direct)
+    },
+    swapRoles: handleSwapRoles,
+    setRoleAudio: (role, audio) => {
+      if (typeof audio.volume === 'number' && Number.isFinite(audio.volume)) {
+        session.setVolume(role, audio.volume)
+      }
+      if (typeof audio.muted === 'boolean') {
+        session.setMuted(role, audio.muted)
+      }
+    },
+  }), [
+    handleSwapRoles,
+    mainRole,
+    session,
+    snapshot.media.commentary.descriptor,
+    snapshot.media.official.descriptor,
+    snapshot.settings.muted.commentary,
+    snapshot.settings.muted.official,
+    snapshot.settings.volume.commentary,
+    snapshot.settings.volume.official,
+  ])
   useEffect(() => () => {
     for (const role of SOURCE_ROLES) session.engine.mount(role, null)
   }, [session])
@@ -1019,7 +1163,10 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
           }
           break
         case 'toggleDanmaku': session.updateDanmakuSettings({ enabled: !session.settings.danmaku.enabled }); break
-        case 'toggleSidebar': setChat(!session.settings.sidebarVisible); break
+        case 'toggleSidebar':
+          if (chatPopout.open) chatPopout.focusPopout()
+          else setChat(!session.settings.sidebarVisible)
+          break
         case 'quickDanmaku':
           if (!event.repeat) {
             suppressedRepeatCodesRef.current.add(event.code)
@@ -1058,7 +1205,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
     }
-  }, [chatOpen, composer, douyinComposer, fullscreen, huyaComposer, nudge, openQuickDanmaku, overlayOpen, platformComposer, quickDanmakuPlatform, revealChrome, session, setChat])
+  }, [chatOpen, chatPopout.focusPopout, chatPopout.open, composer, douyinComposer, fullscreen, huyaComposer, nudge, openQuickDanmaku, overlayOpen, platformComposer, quickDanmakuPlatform, revealChrome, session, setChat])
 
   useEffect(() => {
     const ignoreFiles = (event: DragEvent): void => {
@@ -1089,7 +1236,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
       }}
     >
       <BrowserLoginImportProvider onOpenChange={setBrowserImportOpen}>
-        <DanmakuActionsProvider onOpenRecords={openRecords}>
+        <DanmakuActionsProvider onOpenRecords={openRecords} getClipboardWindow={() => chatPopout.childWindow}>
         <main className="theater" ref={theater} data-chrome={chrome.visible ? 'on' : 'off'} {...chrome.handlers}
           onPointerMove={(event) => {
             if (onChrome && !(event.target instanceof Element && event.target.closest('.topbar, .dock, .drawer-expand, .quick-say-tab'))) setOnChrome(false)
@@ -1127,6 +1274,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                           visible: showPreview,
                           onChange: (visible) => {
                             if (visible && secondaryPopout.open) secondaryPopout.closePopout()
+                            if (visible && secondaryInSplit) setSecondaryInSplit(false)
                             if (quickSwitchControlsOfficialPreview) {
                               updateQuickSwitchSync((current) => ({ ...current, previewDismissedDuringSwitch: !visible }))
                             } else {
@@ -1141,7 +1289,16 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                       ? {
                           active: secondaryPopout.open,
                           onOpen: openSecondaryPopout,
-                          onDock: secondaryPopout.closePopout,
+                          onDock: () => secondaryPopout.closePopout(),
+                        }
+                      : null}
+                    splitControl={role === otherRole && secondaryAvailable
+                      ? {
+                          active: secondaryInSplit,
+                          onToggle: (inSplit) => {
+                            if (inSplit) setSecondarySplitEnabled(true)
+                            else dockSecondaryToPreview()
+                          },
                         }
                       : null}
                   />
@@ -1170,7 +1327,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                         className="icon-btn glass small is-active"
                         aria-label="收回独立小画面"
                         title="收回独立小画面"
-                        onClick={secondaryPopout.closePopout}
+                        onClick={() => secondaryPopout.closePopout()}
                       >
                         <Icon name="dockBack" />
                       </button>
@@ -1188,6 +1345,17 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
             {/* With the chat open, 设置 lives in its header; without it, here. */}
             {!chatOpen && (
               <div className="topbar-tools" data-retracting={drawerRetracting || undefined}>
+                {chatPopout.open && (
+                  <button
+                    type="button"
+                    className="icon-btn glass is-active"
+                    onClick={() => chatPopout.closePopout()}
+                    aria-label="收回弹幕悬浮窗"
+                    title="收回弹幕悬浮窗到主窗口"
+                  >
+                    <Icon name="dockBack" />
+                  </button>
+                )}
                 <button type="button" className="icon-btn glass" data-tour="topbar-settings" onClick={() => openSettings()} aria-label="设置" title="设置">
                   <Icon name="gear" />
                 </button>
@@ -1195,7 +1363,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
             )}
           </header>
 
-          {!chatOpen && hasSidebar && !intakeBlocking && (
+          {!chatOpen && !chatPopout.open && hasSidebar && !intakeBlocking && (
             <button
               ref={drawerExpand}
               type="button"
@@ -1300,6 +1468,8 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
             onOpenSearch={() => setSearchTarget('extra')}
             primaryRef={primary}
             safeInsets={chromeInsets}
+            secondarySplit={secondarySplitConfig}
+            syncedScene={syncedSceneBridge}
           >
             {(split) => {
               const stageInsets = split ? ZERO_INSETS : chromeInsets
@@ -1307,6 +1477,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 <div className="theater-main" ref={mainHostRef} data-role={mainRole} />
                 <DanmakuStage
                   onReply={() => {
+                    if (chatPopout.open) { chatPopout.focusPopout(); return }
                     if (chatOpen) return
                     if (quickDanmakuPlatform) openQuickDanmaku()
                     else setChat(true)
@@ -1340,6 +1511,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                     commercialBreak={otherCommercialBreak}
                     statusBadge={previewStatusBadge}
                     onSwap={handleSwapRoles}
+                    onJoinSplit={() => setSecondarySplitEnabled(true)}
                     onPopout={openSecondaryPopout}
                     onHide={handlePreviewHide}
                     onPlacedChange={setPreviewPlaced}
@@ -1347,7 +1519,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 )}
                 {/* Always-connected parking container so toggling PreviewPip, popping out, or swapping roles never detaches a `<video>`. */}
                 <span
-                  className={secondaryPopout.open || (!showPreview && otherRole === 'commentary' && (framing || (showCameraOverlay && Boolean(camera.config?.enabled)))) ? 'pip-parked is-live' : 'pip-parked'}
+                  className={secondaryPopout.open || (!showPreview && !secondaryInSplit && otherRole === 'commentary' && (framing || (showCameraOverlay && Boolean(camera.config?.enabled)))) ? 'pip-parked is-live' : 'pip-parked'}
                   ref={parkedHostRef}
                   aria-hidden="true"
                 />
@@ -1479,6 +1651,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
           {drawerMounted && (
             <ChatDrawer
               onClose={() => { setManualChatDrawer(false); setChat(false) }}
+              onPopout={openChatPopout}
               onOpenSettings={openSettings}
               onOpenRecords={openRecords}
               onDisconnectRoom={() => setManualChatDrawer(true)}
@@ -1529,7 +1702,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
             room={snapshot.danmaku.room}
             onClose={() => setSettingsAt(null)}
             onWatch={(room) => void loader.loadInput('commentary', room, 'douyu')}
-            onFill={(text) => { composer.fill(text); setChat(true) }}
+            onFill={(text) => { composer.fill(text); if (chatPopout.open) chatPopout.focusPopout(); else setChat(true) }}
             onStartOnboarding={onboarding.startManualTour}
           />
         )}
@@ -1568,8 +1741,26 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
           />
         )}
         <EmbeddedLoginOverlay state={embeddedLogin} />
-        {splitWindow && <PlayerWorkspaceBridge onOpenChat={() => setChat(true)} />}
+        {splitWindow && <PlayerWorkspaceBridge onOpenChat={() => { if (chatPopout.open) chatPopout.focusPopout(); else setChat(true) }} />}
         {secondaryPopout.portal}
+        {chatPopout.attached && chatPopout.renderPortal(
+          <ChatDrawer
+            poppedOut
+            onClose={() => chatPopout.closePopout()}
+            onOpenSettings={(section, account) => {
+              openSettings(section, account)
+              try { window.focus() } catch { /* Ignore focus errors. */ }
+            }}
+            onOpenRecords={(tab, uid) => {
+              openRecords(tab, uid)
+              try { window.focus() } catch { /* Ignore focus errors. */ }
+            }}
+            onDisconnectRoom={() => setManualChatDrawer(true)}
+            douyuLottery={douyuRoom ? lottery : undefined}
+            platformActivities={platformRooms.cards}
+            restrictedChatSources={restrictedChatSources}
+          />,
+        )}
         </DanmakuActionsProvider>
       </BrowserLoginImportProvider>
     </div>

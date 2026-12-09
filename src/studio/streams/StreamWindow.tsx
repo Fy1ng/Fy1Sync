@@ -36,6 +36,7 @@ import { pipFailure } from '../pip/pipState'
 import { PLATFORM_LABEL, roomFromInput } from '../sources'
 import { sanitizeDisplayRoom, sanitizeStreamerName } from '../../core/streamerName'
 import { movedRect, resizedRect, type Bounds, type Rect } from './layout'
+import type { SplitDirectionAction } from './splitTree'
 import { descriptorFor, type MediaEntry, type MediaRegistry } from './mediaRegistry'
 
 
@@ -81,9 +82,24 @@ const isField = (target: EventTarget | null): boolean =>
 
 type Gesture = { mode: 'move' | 'resize'; pointerId: number; x: number; y: number; start: Rect }
 
-export function StreamWindow({ view, placement, selected, pip, registry, onSelect, onRect, onView, onClosed, onPip }: {
+export interface WallSlotPlacement {
+  slotId: string
+  rect: Rect
+  style?: React.CSSProperties
+  focused: boolean
+  hiddenByFocus: boolean
+  dragSource: boolean
+  dragTarget: boolean
+  canSplit: boolean
+  onBeginSwapDrag: (slotId: string, label: string, event: React.PointerEvent<HTMLElement>) => void
+  onToggleFocus: (slotId: string) => void
+  onSplit: (slotId: string, direction: SplitDirectionAction) => void
+}
+
+export function StreamWindow({ view, placement, wallSlot, selected, pip, registry, onSelect, onRect, onView, onClosed, onPip }: {
   view: StreamSessionView
   placement: { rect: Rect; bounds: Bounds; insets?: StageInsets; z: number } | null
+  wallSlot?: WallSlotPlacement | null
   selected: boolean
   pip: PipState | null
   registry: MediaRegistry
@@ -819,16 +835,41 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   const signedIn = isLoginPlatformKey(stream?.platform) && Boolean(loginStatus?.[stream.platform]?.loggedIn)
   const bufferFailed = view.buffer?.state === 'failed'
   const canRetry = view.phase === 'failed' || playbackFailed || bufferFailed
+  const windowStyle: React.CSSProperties | undefined = placement && shown
+    ? { left: shown.x, top: shown.y, width: shown.w, height: shown.h, zIndex: placement.z }
+    : wallSlot
+      ? (wallSlot.style ?? {
+          left: wallSlot.rect.x,
+          top: wallSlot.rect.y,
+          width: wallSlot.rect.w,
+          height: wallSlot.rect.h,
+          zIndex: wallSlot.focused ? 8 : wallSlot.hiddenByFocus ? 0 : 2,
+        })
+      : undefined
+  const headerDragHandlers = placement
+    ? { onPointerDown: begin('move'), ...gestureHandlers }
+    : wallSlot && !wallSlot.focused
+      ? {
+          onPointerDown: (event: React.PointerEvent<HTMLElement>) => {
+            if (event.button !== 0) return
+            if (event.target instanceof Element && event.target.closest('button, select, input')) return
+            wallSlot.onBeginSwapDrag(wallSlot.slotId, title.room, event)
+          },
+        }
+      : {}
 
   return (
     <section
-      className={`xs-window ${selected ? 'is-selected' : ''} ${placement && draft ? 'is-moving' : ''}`.trim()}
-      style={placement && shown ? { left: shown.x, top: shown.y, width: shown.w, height: shown.h, zIndex: placement.z } : undefined}
+      className={`xs-window ${selected ? 'is-selected' : ''} ${placement && draft ? 'is-moving' : ''} ${wallSlot ? 'is-wall-slot' : ''} ${wallSlot?.focused ? 'is-focused-slot' : ''} ${wallSlot?.dragSource ? 'is-swap-source' : ''} ${wallSlot?.dragTarget ? 'is-swap-target' : ''}`.trim()}
+      style={windowStyle}
       tabIndex={0}
       role="group"
       aria-label={`${title.platform ? `${title.platform} ` : ''}${title.room}`}
+      aria-hidden={wallSlot?.hiddenByFocus || undefined}
       data-stream-id={id}
+      data-slot-id={wallSlot?.slotId}
       data-window-dragging={placement && draft ? 'true' : undefined}
+      data-hidden-by-focus={wallSlot?.hiddenByFocus ? 'true' : undefined}
       onPointerDownCapture={() => onSelect(id)}
       onFocus={() => onSelect(id)}
       onKeyDown={(event) => {
@@ -839,11 +880,44 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
         }
       }}
     >
-      <header className="xs-head" {...(placement ? { onPointerDown: begin('move'), ...gestureHandlers } : {})}>
+      <header className="xs-head" {...headerDragHandlers}>
         <span className="xs-dot" data-tone={status.tone} aria-hidden="true" />
         {title.platform && <span className="xs-platform">{title.platform}</span>}
         <span className="xs-room">{title.room}</span>
         <span className="xs-status">{status.text}</span>
+        {wallSlot && !wallSlot.focused && wallSlot.canSplit && (
+          <>
+            <button
+              type="button"
+              className="icon-btn xs-slot-action"
+              onClick={() => wallSlot.onSplit(wallSlot.slotId, 'right')}
+              aria-label="向右拆分"
+              title="向右拆分新格"
+            >
+              <Icon name="splitRight" />
+            </button>
+            <button
+              type="button"
+              className="icon-btn xs-slot-action"
+              onClick={() => wallSlot.onSplit(wallSlot.slotId, 'down')}
+              aria-label="向下拆分"
+              title="向下拆分新格"
+            >
+              <Icon name="splitDown" />
+            </button>
+          </>
+        )}
+        {wallSlot && (
+          <button
+            type="button"
+            className={`icon-btn xs-slot-action ${wallSlot.focused ? 'is-on' : ''}`.trim()}
+            onClick={() => wallSlot.onToggleFocus(wallSlot.slotId)}
+            aria-label={wallSlot.focused ? '退出聚焦' : '聚焦放大'}
+            title={wallSlot.focused ? '退出聚焦（Esc）' : '聚焦放大此画面'}
+          >
+            <Icon name={wallSlot.focused ? 'shrink' : 'expand'} />
+          </button>
+        )}
         <button type="button" className="icon-btn xs-close" onClick={close} disabled={busy} aria-label="关闭" title="关闭">
           <Icon name="close" />
         </button>

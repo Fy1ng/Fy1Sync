@@ -147,7 +147,7 @@ describe('extra stream windows', () => {
     expect(windowFor(ID)).toHaveClass('is-selected')
   })
 
-  it('switches through all layouts without remounting video or losing the old window position', async () => {
+  it('switches through wall presets, borderless, and floating without remounting video or losing floating positions', async () => {
     const legacyKey = 'studio.extraStreams.layout.v1'
     const legacy = JSON.stringify({ [ID]: { x: 35, y: 80, w: 300, h: 200 } })
     localStorage.setItem(legacyKey, legacy)
@@ -156,14 +156,20 @@ describe('extra stream windows', () => {
     const node = windowFor(ID)
     const video = node.querySelector('video')
     const stage = container.querySelector('.streams-stage')
-    expect(stage).toHaveAttribute('data-split', 'side-by-side')
-    expect(screen.getByRole('radio', { name: '左右分屏' })).toBeChecked()
+    expect(stage).toHaveAttribute('data-split', 'wall')
+    expect(screen.getByRole('radio', { name: '平铺分屏' })).toBeChecked()
     expect(node.querySelector('.xs-resize')).toBeNull()
 
-    fireEvent.click(screen.getByRole('radio', { name: '上下分屏' }))
-    expect(stage).toHaveAttribute('data-split', 'stacked')
-    fireEvent.click(screen.getByRole('radio', { name: '自定义' }))
+    fireEvent.click(screen.getByRole('button', { name: /上下两分/ }))
+    expect(stage).toHaveAttribute('data-split', 'wall')
     expect(screen.getByRole('separator', { name: '分屏分隔线' })).toHaveAttribute('aria-orientation', 'horizontal')
+
+    fireEvent.click(screen.getByRole('button', { name: /四分/ }))
+    expect(document.querySelectorAll('.xs-empty-slot')).toHaveLength(2)
+
+    fireEvent.click(screen.getByRole('switch', { name: /无边界模式/ }))
+    expect(stage).toHaveAttribute('data-borderless', 'true')
+
     fireEvent.click(screen.getByRole('radio', { name: '悬浮窗' }))
     expect(stage).not.toHaveAttribute('data-split')
     expect(node.querySelector('.xs-resize')).not.toBeNull()
@@ -174,35 +180,93 @@ describe('extra stream windows', () => {
     expect(fakes.created[0]!.load).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps old positions intact when the first session snapshot is empty', async () => {
+  it('keeps old floating positions intact and renders interactive empty slots when picking a multi-slot preset on an empty stage', async () => {
     const legacyKey = 'studio.extraStreams.layout.v1'
     const legacy = JSON.stringify({ [ID]: { x: 35, y: 80, w: 300, h: 200 } })
     localStorage.setItem(legacyKey, legacy)
     sessions = []
     const { container } = renderStreams(true)
     await flush()
-    fireEvent.click(screen.getByRole('radio', { name: '上下分屏' }))
     expect(container.querySelector('.streams-stage')).not.toHaveAttribute('data-split')
+    fireEvent.click(screen.getByRole('button', { name: /上下两分/ }))
+    expect(container.querySelector('.streams-stage')).toHaveAttribute('data-split', 'wall')
+    expect(container.querySelectorAll('.xs-empty-slot')).toHaveLength(1)
     expect(localStorage.getItem(legacyKey)).toBe(legacy)
   })
 
-  it('adjusts and remembers the custom divider within the measured stage', async () => {
+  it('adjusts, resets, and remembers BSP divider ratios within the measured stage', async () => {
     vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(1008)
     vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(608)
     const { unmount } = renderStreams(true)
     await flush()
-    fireEvent.click(screen.getByRole('radio', { name: '自定义' }))
     const divider = screen.getByRole('separator', { name: '分屏分隔线' })
     expect(divider).toHaveAttribute('aria-orientation', 'vertical')
+    expect(divider).toHaveAttribute('aria-valuenow', '50')
     fireEvent.keyDown(divider, { key: 'ArrowLeft' })
-    expect(divider).toHaveAttribute('aria-valuenow', '48')
-    fireEvent.keyDown(divider, { key: 'End' })
-    expect(divider).toHaveAttribute('aria-valuenow', '78')
+    const adjusted = Number(divider.getAttribute('aria-valuenow'))
+    expect(adjusted).toBeLessThan(50)
     unmount()
+
     renderStreams(true)
     await flush()
-    expect(screen.getByRole('radio', { name: '自定义' })).toBeChecked()
-    expect(screen.getByRole('separator', { name: '分屏分隔线' })).toHaveAttribute('aria-valuenow', '78')
+    const restored = screen.getByRole('separator', { name: '分屏分隔线' })
+    expect(Number(restored.getAttribute('aria-valuenow'))).toBe(adjusted)
+    fireEvent.doubleClick(restored)
+    expect(restored).toHaveAttribute('aria-valuenow', '50')
+  })
+
+  it('hot-swaps slots via pointer drag without reloading video or transferring audio, and supports temporary single-tile focus', async () => {
+    vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(1000)
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(600)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      left: 0, top: 0, right: 1000, bottom: 600, width: 1000, height: 600, x: 0, y: 0, toJSON: () => ({}),
+    })
+    const { container } = renderStreams(false)
+    await flush()
+
+    const primaryNode = container.querySelector('.streams-primary') as HTMLElement
+    const extraNode = windowFor(ID)
+    const video = extraNode.querySelector('video')!
+    // Unmute extra stream to prove audio ownership follows the stream entity across swap.
+    fireEvent.click(within(extraNode).getByRole('button', { name: '取消静音' }))
+    expect(video.muted).toBe(false)
+
+    const initialPrimarySlot = primaryNode.getAttribute('data-slot-id')
+    const initialExtraSlot = extraNode.getAttribute('data-slot-id')
+    expect(initialPrimarySlot).toBe('slot-0')
+    expect(initialExtraSlot).toBe('slot-1')
+
+    // Drag the extra window header over the primary slot (x = 150, y = 200) to hot-swap.
+    const head = extraNode.querySelector('.xs-head') as HTMLElement
+    fireEvent.pointerDown(head, { button: 0, pointerId: 11, clientX: 750, clientY: 20 })
+    fireEvent(window, Object.assign(new MouseEvent('pointermove', { clientX: 150, clientY: 200 }), { pointerId: 11 }))
+    fireEvent(window, Object.assign(new MouseEvent('pointerup', { clientX: 150, clientY: 200 }), { pointerId: 11 }))
+
+    expect(primaryNode.getAttribute('data-slot-id')).toBe('slot-1')
+    expect(extraNode.getAttribute('data-slot-id')).toBe('slot-0')
+    expect(windowFor(ID)).toBe(extraNode)
+    expect(windowFor(ID).querySelector('video')).toBe(video)
+    expect(video.muted).toBe(false)
+    expect(fakes.created[0]!.load).toHaveBeenCalledTimes(1)
+
+    // Temporary single-tile focus keeps non-focused panes mounted behind and exits on Escape.
+    fireEvent.click(within(extraNode).getByRole('button', { name: '聚焦放大' }))
+    expect(extraNode).toHaveClass('is-focused-slot')
+    expect(primaryNode).toHaveClass('is-hidden-by-focus')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(extraNode).not.toHaveClass('is-focused-slot')
+    expect(primaryNode).not.toHaveClass('is-hidden-by-focus')
+  })
+
+  it('splits a slot dynamically and merges space back when removing the empty slot', async () => {
+    renderStreams(false)
+    await flush()
+    const extraNode = windowFor(ID)
+    fireEvent.click(within(extraNode).getByRole('button', { name: '向下拆分' }))
+    expect(document.querySelectorAll('.xs-empty-slot')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: '移除此空位并合并空间' }))
+    expect(document.querySelectorAll('.xs-empty-slot')).toHaveLength(0)
+    expect(windowFor(ID)).not.toBeNull()
   })
 
   it('ignores an initial read that answers after a newer push', async () => {
@@ -1071,7 +1135,7 @@ describe('extra stream windows', () => {
     fireEvent.pointerMove(resize, { pointerId: 3, clientX: 360, clientY: 250, buttons: 1 })
     expect(win.getAttribute('data-window-dragging')).toBe('true')
 
-    fireEvent.click(screen.getByRole('radio', { name: '左右分屏' }))
+    fireEvent.click(screen.getByRole('radio', { name: '平铺分屏' }))
     expect(windowFor(ID)!.getAttribute('data-window-dragging')).toBeNull()
 
     fireEvent.click(screen.getByRole('radio', { name: '悬浮窗' }))

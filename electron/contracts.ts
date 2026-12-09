@@ -20,6 +20,7 @@ import type { BrowserImportMethods } from './browserImportContracts'
 import type { HardwareAccelerationRecoveryResult, HardwareAccelerationState } from './startupGuard'
 
 export interface WindowState { maximized: boolean; fullscreen: boolean; focused: boolean; titleTag?: string }
+export interface ChatPopoutWindowState extends WindowState { alwaysOnTop: boolean }
 
 export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, BrowserImportMethods {
   getDouyinSendState: { args: undefined | { refresh: true }; result: import('../src/core/douyinMessage').DouyinSendState }

@@ -1,4 +1,5 @@
 import { useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useChatFollow } from './useChatFollow'
@@ -200,5 +201,54 @@ describe('chat follow intent', () => {
     view.rerender(<Fixture total={44} count={1} room="huya:660000" />)
     expect(screen.getByLabelText('未读')).toHaveTextContent('0')
     expect(geometry.top).toBe(600)
+  })
+
+  it('listens for pointerup on the scroller ownerDocument.defaultView when portaled to a child popout window', () => {
+    vi.stubGlobal('PointerEvent', MouseEvent)
+    const childDoc = document.implementation.createHTMLDocument('chat-popout')
+    const childMount = childDoc.createElement('div')
+    childDoc.body.appendChild(childMount)
+    const childWinListeners = new Map<string, Set<EventListener>>()
+    const childWin = {
+      addEventListener: vi.fn((type: string, fn: EventListener) => {
+        if (!childWinListeners.has(type)) childWinListeners.set(type, new Set())
+        childWinListeners.get(type)!.add(fn)
+      }),
+      removeEventListener: vi.fn((type: string, fn: EventListener) => {
+        childWinListeners.get(type)?.delete(fn)
+      }),
+    }
+    Object.defineProperty(childDoc, 'defaultView', { value: childWin, configurable: true })
+
+    function PortaledFixture({ total = 40, count = 40 }: { total?: number; count?: number }) {
+      const node = useRef<HTMLDivElement>(null)
+      const follow = useChatFollow(node, port, total, count, '288016')
+      return createPortal(
+        <>
+          <div ref={node} role="log" tabIndex={0} onScroll={follow.onScroll} />
+          <output aria-label="未读">{follow.unread}</output>
+        </>,
+        childMount,
+      )
+    }
+
+    const view = render(<PortaledFixture />)
+    const logNode = childMount.querySelector('[role="log"]') as HTMLElement
+    const unreadNode = childMount.querySelector('output') as HTMLElement
+
+    act(() => { logNode.dispatchEvent(new MouseEvent('pointerdown', { button: 1, bubbles: true })) })
+    act(() => { geometry.top = 300; logNode.dispatchEvent(new Event('scroll')) })
+    view.rerender(<PortaledFixture total={41} count={41} />)
+    act(() => { geometry.top = 600; logNode.dispatchEvent(new Event('scroll')) })
+    expect(unreadNode.textContent).toBe('1')
+
+    // Releasing inside the child popout window clears dragging and resumes auto-follow!
+    act(() => {
+      for (const fn of childWinListeners.get('pointerup') ?? []) fn(new Event('pointerup'))
+    })
+    expect(unreadNode.textContent).toBe('0')
+    view.unmount()
+    expect(childWin.removeEventListener).toHaveBeenCalledWith('pointerup', expect.any(Function))
+    expect(childWin.removeEventListener).toHaveBeenCalledWith('pointercancel', expect.any(Function))
   })
 })

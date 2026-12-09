@@ -4,6 +4,7 @@ import { ErrorBoundary } from './ui/ErrorBoundary'
 import { Session } from './app/session'
 import { SessionProvider } from './app/SessionContext'
 import { SECONDARY_POPOUT_PATH, SECONDARY_POPOUT_READY_EVENT, SECONDARY_POPOUT_ROOT_ID } from './studio/SecondaryPopout'
+import { CHAT_POPOUT_PATH, CHAT_POPOUT_READY_EVENT, CHAT_POPOUT_ROOT_ID } from './studio/ChatPopout'
 import { Studio } from './studio/Studio'
 import { StartWindow } from './studio/StartWindow'
 import { TitleBar } from './studio/TitleBar'
@@ -12,13 +13,13 @@ import './studio/titlebar.css'
 
 const PipPage = lazy(() => import('./studio/pip/PipPage'))
 
-function SecondaryPopoutBootstrap(): React.ReactNode {
+function PopoutBootstrap({ readyEvent, rootId }: { readyEvent: string; rootId: string }): React.ReactNode {
   useEffect(() => {
     let openerAlive = false
     try {
       if (window.opener && !window.opener.closed) {
         openerAlive = true
-        window.opener.dispatchEvent(new Event(SECONDARY_POPOUT_READY_EVENT))
+        window.opener.dispatchEvent(new Event(readyEvent))
       }
     } catch {
       openerAlive = false
@@ -28,12 +29,12 @@ function SecondaryPopoutBootstrap(): React.ReactNode {
       return
     }
     const timer = window.setTimeout(() => {
-      if (!document.getElementById(SECONDARY_POPOUT_ROOT_ID)) {
+      if (!document.getElementById(rootId)) {
         try { window.close() } catch { /* Ignore close errors on unclaimed popouts. */ }
       }
     }, 3_000)
     return () => window.clearTimeout(timer)
-  }, [])
+  }, [readyEvent, rootId])
   return null
 }
 
@@ -58,7 +59,10 @@ function App(): React.ReactNode {
   }
   if (pathname === SECONDARY_POPOUT_PATH) {
     // The parent Studio/Player window renders directly into this window via a same-origin portal.
-    return <SecondaryPopoutBootstrap />
+    return <PopoutBootstrap readyEvent={SECONDARY_POPOUT_READY_EVENT} rootId={SECONDARY_POPOUT_ROOT_ID} />
+  }
+  if (pathname === CHAT_POPOUT_PATH) {
+    return <PopoutBootstrap readyEvent={CHAT_POPOUT_READY_EVENT} rootId={CHAT_POPOUT_ROOT_ID} />
   }
   if (pathname === '/start') {
     return (

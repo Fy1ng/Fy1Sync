@@ -828,6 +828,9 @@ const PATHS = {
   send: <path d="M20 4 11 13M20 4l-6 16-3.2-6.8L4 10 20 4Z" />,
   pin: <path d="M14.5 4.5 19.5 9.5l-2 2-1.5-.5-3.5 3.5.5 2.5-1.5 1.5-3.5-3.5-3.5 3.5M9.5 11.5 6 8l1.5-1.5 2.5.5 3.5-3.5-.5-1.5 1.5-1.5" />,
   search: <><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></>,
+  splitRight: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M12 4.5v15" /></>,
+  splitDown: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M3.5 12h17" /></>,
+  layout: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M12 4.5v15M12 12h8.5" /></>,
 } as const
 
 export type IconName = keyof typeof PATHS

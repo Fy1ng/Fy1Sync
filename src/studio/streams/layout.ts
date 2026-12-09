@@ -129,9 +129,9 @@ function storage(): Storage | null {
   try { return window.localStorage } catch { return null }
 }
 
-export function readLayoutPreference(): StreamLayoutPreference {
+export function readLayoutPreference(store: Storage | null = storage()): StreamLayoutPreference {
   try {
-    const saved = JSON.parse(storage()?.getItem(PREFERENCE_KEY) ?? 'null') as Partial<StreamLayoutPreference> | null
+    const saved = JSON.parse(store?.getItem(PREFERENCE_KEY) ?? 'null') as Partial<StreamLayoutPreference> | null
     const { mode, direction, ratio } = saved ?? {}
     return selectLayoutMode({
       ...DEFAULT_PREFERENCE,
@@ -143,8 +143,8 @@ export function readLayoutPreference(): StreamLayoutPreference {
   }
 }
 
-export function writeLayoutPreference(preference: StreamLayoutPreference): void {
-  try { storage()?.setItem(PREFERENCE_KEY, JSON.stringify(preference)) } catch { /* Privacy mode or quota. */ }
+export function writeLayoutPreference(preference: StreamLayoutPreference, store: Storage | null = storage()): void {
+  try { store?.setItem(PREFERENCE_KEY, JSON.stringify(preference)) } catch { /* Privacy mode or quota. */ }
 }
 
 export function readLayout(): Layout {
