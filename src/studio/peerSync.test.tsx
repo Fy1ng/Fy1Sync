@@ -38,7 +38,7 @@ afterEach(() => {
 })
 
 describe('PeerSyncControl UI', () => {
-  it('renders dock trigger and lobby popover without custom relay input or auto-follow toggle in MVP', async () => {
+  it('renders dock trigger and lobby popover without custom relay input', async () => {
     const engine = new MediaEngine()
     const session = new Session({ engine, storage: memoryStorage() })
     const controller = new PeerSyncController(session, { transport: noopTransport })
@@ -149,6 +149,30 @@ describe('PeerSyncControl UI', () => {
         nickname: '严格模式玩家',
       })
     })
+
+    // Simulate joining a room and verify the room panel renders without any auto-follow switch.
+    for (const l of featureListeners) {
+      l({
+        topic: 'peer-sync',
+        data: {
+          kind: 'message',
+          message: {
+            type: 'room_joined',
+            roomCode: '234567',
+            memberId: 'm-1',
+            reconnectToken: 'tok-1',
+            hostId: 'm-1',
+            roomRevision: 1,
+            members: [{ memberId: 'm-1', nickname: '严格模式玩家', joinedAt: 1, connected: true, anchor: null }],
+          },
+        },
+      })
+    }
+    await waitFor(() => {
+      expect(screen.getByText('234567')).toBeInTheDocument()
+    })
+    expect(screen.queryByText(/自动跟随/)).toBeNull()
+    expect(screen.queryByRole('switch')).toBeNull()
 
     // Unmounting an active connected PeerSyncControl notifies main process to close the WebSocket.
     view.unmount()

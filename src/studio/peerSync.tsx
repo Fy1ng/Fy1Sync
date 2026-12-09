@@ -12,7 +12,7 @@ import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { normalizeRoomCode, ROOM_CODE_LENGTH } from '../../sync-relay/protocol'
 import { loadSavedNickname, PeerSyncController, type PeerSyncControllerSnapshot } from '../sync/peerSyncController'
 import type { MemberSyncEvaluation } from '../sync/peerSyncModel'
-import { Icon, Popover, Switch, usePopover } from './kit'
+import { Icon, Popover, usePopover } from './kit'
 
 function createInitialPeerSyncSnapshot(session: Session): PeerSyncControllerSnapshot {
   const media = session.snapshot.media
@@ -44,9 +44,6 @@ function createInitialPeerSyncSnapshot(session: Session): PeerSyncControllerSnap
     localHasSource: session.peerReferenceRole() !== null,
     dualStreamNotAlignedHint: dualLoaded && !session.isPairAligned(),
     recentRemoteMarkAt: null,
-    autoFollowEnabled: false,
-    autoFollowPausedByUser: false,
-    activeFollowRate: 1,
   }
 }
 
@@ -316,29 +313,6 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
                 </button>
               )}
             </div>
-
-            <div className="menu-rule" />
-
-            <Switch
-              label="自动跟随"
-              detail={
-                !state.autoFollowEnabled
-                  ? '偏差 0.5–3 秒时温和微调速率跟上基准'
-                  : state.autoFollowPausedByUser
-                    ? '已手动调整播放，跟随已暂停'
-                    : state.activeFollowRate !== 1
-                      ? `当前微调速率 ${state.activeFollowRate.toFixed(2)}x`
-                      : '已开启，正在跟随房间基准'
-              }
-              checked={state.autoFollowEnabled && !state.autoFollowPausedByUser}
-              onChange={checked => {
-                if (checked && state.autoFollowEnabled && state.autoFollowPausedByUser) {
-                  controller?.resumeAutoFollow()
-                } else {
-                  controller?.setAutoFollowEnabled(checked)
-                }
-              }}
-            />
 
             <div className="menu-rule" />
 
