@@ -4,6 +4,7 @@
  */
 
 .studio-tooltip {
+  box-sizing: border-box;
   position: fixed;
   inset: auto;
   margin: 0;

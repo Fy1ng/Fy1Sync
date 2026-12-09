@@ -23,6 +23,7 @@ const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta'])
 
 export const TOOLTIP_POPOUT_CSS = `
   .studio-tooltip {
+    box-sizing: border-box;
     position: fixed;
     inset: auto;
     margin: 0;
@@ -153,7 +154,9 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       if (!host.isConnected) return false
       const rect = host.getBoundingClientRect()
       if (rect.width === 0 && rect.height === 0) return false
-      tip.textContent = text
+      if (tip.textContent !== text) {
+        tip.textContent = text
+      }
       const native = canUseNativePopover(tip)
       if (native) {
         try {
@@ -173,11 +176,21 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
         tip.dataset.open = 'true'
       }
 
-      const tipRect = tip.getBoundingClientRect()
+      // Reset coordinates to the viewport origin before measuring so a stale `left` near the
+      // right edge cannot constrain shrink-to-fit width and force premature line wrapping.
+      tip.style.left = '0px'
+      tip.style.top = '0px'
+
+      // Prefer layout `offsetWidth`/`offsetHeight` over `getBoundingClientRect()`: while
+      // entering, `.studio-tooltip` has `transform: scale(0.985)`, which shrinks bounding-rect
+      // measurements and would otherwise shift placement once the transition reaches scale(1).
+      const layoutW = tip.offsetWidth
+      const layoutH = tip.offsetHeight
+      const fallbackRect = layoutW === 0 || layoutH === 0 ? tip.getBoundingClientRect() : null
       const vw = win.innerWidth || doc.documentElement.clientWidth || 1024
       const vh = win.innerHeight || doc.documentElement.clientHeight || 768
-      const tipW = tipRect.width || Math.min(360, text.length * 12 + 20)
-      const tipH = tipRect.height || 30
+      const tipW = layoutW || fallbackRect?.width || Math.min(360, text.length * 12 + 20)
+      const tipH = layoutH || fallbackRect?.height || 30
 
       let placement: 'bottom' | 'top' = 'bottom'
       let top = rect.bottom + ANCHOR_GAP
@@ -346,7 +359,7 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       syncSuppressed(host)
       const latestText = suppressed.get(host) ?? text
       if (host === activeHost) {
-        if (visibleHost === host) {
+        if (visibleHost === host && tip.textContent !== latestText) {
           positionTooltip(host, latestText)
         }
         return

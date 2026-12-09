@@ -188,4 +188,108 @@ describe('TooltipLayer', () => {
     fireEvent.pointerMove(document.body, { pointerType: 'mouse', buttons: 0, clientX: 5, clientY: 5 })
     expect(button.getAttribute('title')).toBe('')
   })
+
+  it('resets stale right-edge coordinates before measuring so the next tooltip does not jump on first pointermove', () => {
+    const { getByRole } = render(
+      <div>
+        <button type="button" title="设置">设置</button>
+        <button type="button" title="等待两路播放和缓冲就绪">准备中</button>
+        <TooltipLayer />
+      </div>,
+    )
+    const settingsBtn = getByRole('button', { name: '设置' })
+    const waitBtn = getByRole('button', { name: '准备中' })
+    const tip = getByRole('tooltip', { hidden: true }) as HTMLDivElement
+
+    setBox(settingsBtn, { left: 928, top: 14, width: 36, height: 36 })
+    setBox(waitBtn, { left: 380, top: 700, width: 78, height: 52 })
+
+    // Simulate browser shrink-to-fit: measuring while `left` is still near the right edge
+    // squeezes the text into a narrow, multi-line box; resetting `left: 0px` yields full width.
+    Object.defineProperty(tip, 'offsetWidth', {
+      configurable: true,
+      get: () => {
+        const leftPx = Number.parseFloat(tip.style.left) || 0
+        const natural = tip.textContent === '设置' ? 46 : 156
+        return Math.min(natural, Math.max(40, window.innerWidth - leftPx))
+      },
+    })
+    Object.defineProperty(tip, 'offsetHeight', {
+      configurable: true,
+      get: () => {
+        const leftPx = Number.parseFloat(tip.style.left) || 0
+        if (tip.textContent !== '设置' && window.innerWidth - leftPx < 156) return 65
+        return 31
+      },
+    })
+
+    // First hover the right-edge button so `tip.style.left` lands near the right viewport border.
+    fireEvent.pointerOver(settingsBtn, { pointerType: 'mouse', buttons: 0, clientX: 946, clientY: 32 })
+    act(() => { vi.advanceTimersByTime(340) })
+    expect(Number.parseFloat(tip.style.left)).toBeGreaterThan(800)
+
+    // Leave, then hover the bottom-center button with longer text.
+    fireEvent.pointerMove(document.body, { pointerType: 'mouse', buttons: 0, clientX: 2, clientY: 2 })
+    act(() => { vi.advanceTimersByTime(400) })
+
+    fireEvent.pointerOver(waitBtn, { pointerType: 'mouse', buttons: 0, clientX: 410, clientY: 720 })
+    act(() => { vi.advanceTimersByTime(340) })
+
+    const initialLeft = tip.style.left
+    const initialTop = tip.style.top
+    // Centered for full 156px width and placed above using unwrapped 31px height.
+    expect(initialLeft).toBe(`${Math.round(380 + 78 / 2 - 156 / 2)}px`)
+    expect(initialTop).toBe(`${Math.round(700 - 8 - 31)}px`)
+
+    // Moving the mouse inside the same button must not shift the tooltip.
+    fireEvent.pointerMove(waitBtn, { pointerType: 'mouse', buttons: 0, clientX: 411, clientY: 720 })
+    fireEvent.pointerMove(waitBtn, { pointerType: 'mouse', buttons: 0, clientX: 415, clientY: 722 })
+    expect(tip.style.left).toBe(initialLeft)
+    expect(tip.style.top).toBe(initialTop)
+  })
+
+  it('uses untransformed offset dimensions instead of enter-scaled getBoundingClientRect and stays fixed on same-host pointermove', () => {
+    const { getByRole } = render(
+      <div>
+        <button type="button" title="播放统计信息（Alt+I）">统计</button>
+        <TooltipLayer />
+      </div>,
+    )
+    const button = getByRole('button', { name: '统计' })
+    const tip = getByRole('tooltip', { hidden: true }) as HTMLDivElement
+    setBox(button, { left: 400, top: 700, width: 36, height: 36 })
+
+    Object.defineProperty(tip, 'offsetWidth', { configurable: true, get: () => 200 })
+    Object.defineProperty(tip, 'offsetHeight', { configurable: true, get: () => 32 })
+    // Simulate `.studio-tooltip` pre-visible `transform: scale(0.985)` shrinking bounding rect.
+    vi.spyOn(tip, 'getBoundingClientRect').mockImplementation(() => {
+      const scale = tip.dataset.visible === 'true' ? 1 : 0.985
+      return {
+        left: 0,
+        top: 0,
+        right: 200 * scale,
+        bottom: 32 * scale,
+        width: 200 * scale,
+        height: 32 * scale,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect
+    })
+
+    fireEvent.pointerOver(button, { pointerType: 'mouse', buttons: 0, clientX: 418, clientY: 718 })
+    act(() => { vi.advanceTimersByTime(340) })
+
+    const expectedLeft = `${Math.round(400 + 36 / 2 - 200 / 2)}px`
+    const expectedTop = `${Math.round(700 - 8 - 32)}px`
+    expect(tip.style.left).toBe(expectedLeft)
+    expect(tip.style.top).toBe(expectedTop)
+
+    // Even if the hovered button slightly scales (e.g. `:hover` transform), moving the mouse
+    // over the same button with unchanged text must not twitch the visible tooltip.
+    setBox(button, { left: 398, top: 698, width: 40, height: 40 })
+    fireEvent.pointerMove(button, { pointerType: 'mouse', buttons: 0, clientX: 419, clientY: 718 })
+    expect(tip.style.left).toBe(expectedLeft)
+    expect(tip.style.top).toBe(expectedTop)
+  })
 })
