@@ -171,6 +171,10 @@ describe('PeerSyncControl UI', () => {
     await waitFor(() => {
       expect(screen.getByText('234567')).toBeInTheDocument()
     })
+    expect(screen.getByRole('button', { name: '立即对齐' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '打标对齐' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '对齐最慢成员' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /画面复核|匹配画面中/ })).toBeNull()
     expect(screen.queryByText(/自动跟随/)).toBeNull()
     expect(screen.queryByRole('switch')).toBeNull()
 

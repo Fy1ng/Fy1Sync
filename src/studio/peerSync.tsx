@@ -33,8 +33,12 @@ function createInitialPeerSyncSnapshot(session: Session): PeerSyncControllerSnap
     summary: {
       referenceMemberId: null,
       referenceContentTime: null,
+      playingReferenceMemberId: null,
+      playingReferenceContentTime: null,
       slowestMemberId: null,
       slowestContentTime: null,
+      fastestContentTime: null,
+      activePlayingCount: 0,
       commonMaxContentTime: null,
       commonForwardMarginSec: 0,
       canAdvanceAll: false,
@@ -293,16 +297,6 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
               >
                 立即对齐
               </button>
-              {state.isHost && (
-                <button
-                  type="button"
-                  className="btn-quiet"
-                  disabled={state.summary.slowestMemberId === null}
-                  onClick={() => void controller?.alignAllToSlowest()}
-                >
-                  对齐最慢成员
-                </button>
-              )}
               {state.isHost && state.summary.canAdvanceAll && (
                 <button
                   type="button"
@@ -317,14 +311,6 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
             <div className="menu-rule" />
 
             <div className="peer-sync-tools">
-              <button
-                type="button"
-                className="btn-quiet small"
-                disabled={!state.localHasSource || state.matching}
-                onClick={() => void controller?.recheckFingerprint()}
-              >
-                {state.matching ? '匹配画面中…' : '画面复核'}
-              </button>
               <button
                 type="button"
                 className="btn-quiet small"
@@ -353,7 +339,11 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
             </div>
 
             {state.error && <p className="form-error">{state.error}</p>}
-            {state.statusText && !state.error && <p className="menu-meta" role="status">{state.statusText}</p>}
+            {!state.error && (state.statusText
+              ? <p className="menu-meta" role="status">{state.statusText}</p>
+              : !state.calibrated && state.matching && state.localHasSource
+                ? <p className="menu-meta" role="status">正在自动识别共同画面…</p>
+                : null)}
           </div>
         )}
       </Popover>

@@ -3,6 +3,7 @@ import { RoomManager } from './roomManager'
 import {
   LEGACY_ROOM_CODE_ALPHABET,
   normalizeRoomCode,
+  parseAnchorPayload,
   ROOM_CODE_ALPHABET,
   ROOM_CODE_LENGTH,
   type PeerAnchorPayload,
@@ -175,5 +176,95 @@ describe('RoomManager', () => {
     expect(normalizeRoomCode('１２３４５６')).toBeNull()
     expect(normalizeRoomCode(123456)).toBeNull()
     expect(normalizeRoomCode('   ---   ')).toBeNull()
+  })
+
+  it('requires mapping for calibrated anchors and enforces room_command auth, target bounds, dedup, and rate limits', () => {
+    expect(parseAnchorPayload({ ...sampleAnchor(), mapping: undefined })).toBeNull()
+    expect(parseAnchorPayload({ ...sampleAnchor(), calibrated: false, mapping: undefined })).not.toBeNull()
+
+    let clock = 100_000
+    const manager = new RoomManager({
+      now: () => clock,
+      commandRateWindowMs: 10_000,
+      maxCommandsPerMemberPerWindow: 2,
+      maxCommandsPerRoomPerWindow: 3,
+    })
+    const host = manager.createRoom('房主', 'k-host')
+    if (!host.ok) throw new Error('expected room')
+    const guest = manager.joinRoom(host.value.roomCode, '队员')
+    if (!guest.ok) throw new Error('expected join')
+
+    // advance-all remains host-only.
+    const denyAdv = manager.validateRoomCommand(host.value.roomCode, guest.value.memberId, {
+      type: 'room_command',
+      commandId: 'c-adv',
+      kind: 'advance-all',
+      deltaSeconds: 3,
+    })
+    expect(denyAdv).toMatchObject({ ok: false, code: 'not-host' })
+
+    // Uncalibrated guest cannot broadcast align-to-content.
+    const denyUncal = manager.validateRoomCommand(host.value.roomCode, guest.value.memberId, {
+      type: 'room_command',
+      commandId: 'c-uncal',
+      kind: 'align-to-content',
+      targetContentTime: 120,
+    })
+    expect(denyUncal).toMatchObject({ ok: false, code: 'target-unavailable' })
+
+    // Both publish fresh playing calibrated anchors: host at 130 (fwd 5 -> max 135), guest at 120 (fwd 1 -> max 121).
+    manager.updateAnchor(host.value.roomCode, host.value.memberId, sampleAnchor({ mediaTime: 130, srvWallMs: clock, forwardMarginSec: 5 }))
+    manager.updateAnchor(host.value.roomCode, guest.value.memberId, sampleAnchor({ mediaTime: 120, srvWallMs: clock, forwardMarginSec: 1 }))
+
+    // Wildly out-of-range target from guest is rejected.
+    const denyWild = manager.validateRoomCommand(host.value.roomCode, guest.value.memberId, {
+      type: 'room_command',
+      commandId: 'c-wild',
+      kind: 'align-to-content',
+      targetContentTime: 9_999,
+    })
+    expect(denyWild).toMatchObject({ ok: false, code: 'invalid-message' })
+
+    // Valid target within room content envelope is accepted, duplicate commandId is suppressed.
+    const ok1 = manager.validateRoomCommand(host.value.roomCode, guest.value.memberId, {
+      type: 'room_command',
+      commandId: 'c-1',
+      kind: 'align-to-content',
+      targetContentTime: 120.7,
+    })
+    expect(ok1).toEqual({ ok: true, value: { broadcast: true } })
+
+    const dup = manager.validateRoomCommand(host.value.roomCode, guest.value.memberId, {
+      type: 'room_command',
+      commandId: 'c-1',
+      kind: 'align-to-content',
+      targetContentTime: 120.7,
+    })
+    expect(dup).toEqual({ ok: true, value: { broadcast: false } })
+
+    // Third command from guest inside window hits per-member rate limit (max 2).
+    const limited = manager.validateRoomCommand(host.value.roomCode, guest.value.memberId, {
+      type: 'room_command',
+      commandId: 'c-2',
+      kind: 'align-to-content',
+      targetContentTime: 120.7,
+    })
+    expect(limited).toMatchObject({ ok: false, code: 'rate-limited' })
+
+    // Host still has 1 remaining room-wide slot (max 3), then 4th hits per-room rate limit.
+    const hostOk = manager.validateRoomCommand(host.value.roomCode, host.value.memberId, {
+      type: 'room_command',
+      commandId: 'c-h1',
+      kind: 'align-to-content',
+      targetContentTime: 121,
+    })
+    expect(hostOk).toEqual({ ok: true, value: { broadcast: true } })
+    const roomLimited = manager.validateRoomCommand(host.value.roomCode, host.value.memberId, {
+      type: 'room_command',
+      commandId: 'c-h2',
+      kind: 'align-to-content',
+      targetContentTime: 121,
+    })
+    expect(roomLimited).toMatchObject({ ok: false, code: 'rate-limited' })
   })
 })

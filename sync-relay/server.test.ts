@@ -123,7 +123,7 @@ describe('SyncRelayServer', () => {
       expect(fpRes.frameCount).toBe(10)
     }
 
-    // Only host can send room_command.
+    // Only host can send advance-all.
     b.ws.send(JSON.stringify({ type: 'room_command', commandId: 'cmd-deny', kind: 'advance-all', deltaSeconds: 5 }))
     const denied = await b.nextMessage()
     expect(denied.type).toBe('error')
@@ -134,6 +134,32 @@ describe('SyncRelayServer', () => {
     const cmdB = await b.nextMessage()
     expect(cmdA.type).toBe('room_command')
     expect(cmdB.type).toBe('room_command')
+
+    // Calibrated playing guest can broadcast bounded align-to-content; out-of-range targets are rejected.
+    const nowMs = Date.now()
+    const makeAnchor = (mediaTime: number) => ({
+      mediaTimelineEpoch: 'official:1:0',
+      mediaTime,
+      srvWallMs: nowMs,
+      rate: 1,
+      playing: true,
+      backMarginSec: 30,
+      forwardMarginSec: 2,
+      calibrated: true,
+      referenceRole: 'official' as const,
+      mapping: { originM: 0, originC: 0, slope: 1, mappingRevision: 1 },
+    })
+    a.ws.send(JSON.stringify({ type: 'anchor_update', anchor: makeAnchor(130) }))
+    b.ws.send(JSON.stringify({ type: 'anchor_update', anchor: makeAnchor(120) }))
+    expect((await b.nextMessage()).type).toBe('anchor_patch')
+    expect((await a.nextMessage()).type).toBe('anchor_patch')
+
+    b.ws.send(JSON.stringify({ type: 'room_command', commandId: 'cmd-wild', kind: 'align-to-content', targetContentTime: 9000 }))
+    expect(await b.nextMessage()).toMatchObject({ type: 'error', code: 'invalid-message' })
+
+    b.ws.send(JSON.stringify({ type: 'room_command', commandId: 'cmd-align-guest', kind: 'align-to-content', targetContentTime: 121.5 }))
+    expect(await a.nextMessage()).toMatchObject({ type: 'room_command', commandId: 'cmd-align-guest', targetContentTime: 121.5 })
+    expect(await b.nextMessage()).toMatchObject({ type: 'room_command', commandId: 'cmd-align-guest', targetContentTime: 121.5 })
 
     a.ws.close()
     b.ws.close()

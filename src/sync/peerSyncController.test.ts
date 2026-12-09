@@ -169,16 +169,21 @@ class InMemoryRelayHub {
             }
             break
           case 'room_command':
-            if (record.roomCode && record.memberId && this.manager.isHost(record.roomCode, record.memberId)) {
-              broadcastRoom(record.roomCode, {
-                type: 'room_command',
-                commandId: msg.commandId,
-                fromMemberId: record.memberId,
-                kind: msg.kind,
-                ...(msg.targetContentTime !== undefined ? { targetContentTime: msg.targetContentTime } : {}),
-                ...(msg.deltaSeconds !== undefined ? { deltaSeconds: msg.deltaSeconds } : {}),
-                issuedAtMs: this.serverNow,
-              })
+            if (record.roomCode && record.memberId) {
+              const check = this.manager.validateRoomCommand(record.roomCode, record.memberId, msg)
+              if (!check.ok) {
+                emit({ type: 'error', code: check.code, message: check.message })
+              } else if (check.value.broadcast) {
+                broadcastRoom(record.roomCode, {
+                  type: 'room_command',
+                  commandId: msg.commandId,
+                  fromMemberId: record.memberId,
+                  kind: msg.kind,
+                  ...(msg.targetContentTime !== undefined ? { targetContentTime: msg.targetContentTime } : {}),
+                  ...(msg.deltaSeconds !== undefined ? { deltaSeconds: msg.deltaSeconds } : {}),
+                  issuedAtMs: this.serverNow,
+                })
+              }
             }
             break
           case 'set_host':
@@ -369,14 +374,9 @@ describe('PeerSyncController fingerprint calibration', () => {
     expect(controller.snapshot.matching).toBe(false)
     if (transition === 'continuous') {
       expect(controller.snapshot.calibrated).toBe(true)
-      await controller.recheckFingerprint()
-      const manual = sent.findLast(msg => msg.type === 'request_fingerprint')!
-      emit({ ...response, requestId: manual.requestId, ok: false, reason: 'short-window' })
-      expect(controller.snapshot.calibrated).toBe(true)
-      expect(controller.snapshot.statusText).toContain('已保留当前同步基准')
     } else {
       expect(controller.snapshot.calibrated).toBe(false)
-      expect(controller.snapshot.statusText).toContain('请重新进行画面同步')
+      expect(controller.snapshot.statusText).toContain('正在自动重试标定')
     }
   })
 
@@ -387,7 +387,10 @@ describe('PeerSyncController fingerprint calibration', () => {
     emit(response)
     await vi.waitFor(() => expect(controller.snapshot.matching).toBe(false))
     expect(controller.snapshot.calibrated).toBe(true)
-    await controller.recheckFingerprint()
+    const readRevisions = engine.playbackRevisions.bind(engine)
+    vi.spyOn(engine, 'playbackRevisions').mockImplementation(role => ({ ...readRevisions(role), discontinuities: 1 }))
+    primeMediaElement(engine.element('official'), { duration: 600, currentTime: 120.2 })
+    session.flush()
     const recheck = sent.findLast(msg => msg.type === 'request_fingerprint')!
     const decoding = deferred<Awaited<ReturnType<typeof peerFingerprintCodec.decodePeerWindow>>>()
     decode.mockReturnValueOnce(decoding.promise)
@@ -575,49 +578,54 @@ describe('PeerSyncController two-peer workflow', () => {
       },
     }
 
-    const ctrl = new PeerSyncController(session, { transport, perfNow: () => 1_000 })
+    const ctrl = new PeerSyncController(session, { transport, perfNow: () => Date.now() })
     cleanup.push(() => ctrl.dispose())
 
-    await ctrl.createRoom('房主')
-    // Only ONE calibration ping burst should be started on connect (not doubled by welcome + ensureConnected).
-    const initialPings = sent.filter(m => m.type === 'clock_ping')
-    expect(initialPings).toHaveLength(1)
+    vi.useFakeTimers()
+    try {
+      await ctrl.createRoom('房主')
+      // Only ONE calibration ping burst should be started on connect (not doubled by welcome + ensureConnected).
+      const initialPings = sent.filter(m => m.type === 'clock_ping')
+      expect(initialPings).toHaveLength(1)
 
-    // Before clock_pong arrives, no skewed Date.now() anchor_update may be published.
-    expect(sent.some(m => m.type === 'anchor_update')).toBe(false)
+      // Before clock_pong arrives, no skewed Date.now() anchor_update may be published.
+      expect(sent.some(m => m.type === 'anchor_update')).toBe(false)
 
-    // Deliver the first clock_pong -> calibrated NTP server clock flushes pending anchor_update immediately!
-    const pingSeq = (initialPings[0] as Extract<ClientToServerMessage, { type: 'clock_ping' }>).seq
-    emit({ kind: 'message', message: { type: 'clock_pong', seq: pingSeq, serverNowMs: 9_000_050 } })
-    await Promise.resolve()
+      // Deliver the first clock_pong -> calibrated NTP server clock flushes pending anchor_update immediately!
+      const pingSeq = (initialPings[0] as Extract<ClientToServerMessage, { type: 'clock_ping' }>).seq
+      emit({ kind: 'message', message: { type: 'clock_pong', seq: pingSeq, serverNowMs: 9_000_050 } })
+      await Promise.resolve()
 
-    const anchors = sent.filter((m): m is Extract<ClientToServerMessage, { type: 'anchor_update' }> => m.type === 'anchor_update')
-    expect(anchors.length).toBeGreaterThanOrEqual(1)
-    expect(Math.abs(anchors[0]!.anchor.srvWallMs - 9_000_050)).toBeLessThan(20)
+      const anchors = sent.filter((m): m is Extract<ClientToServerMessage, { type: 'anchor_update' }> => m.type === 'anchor_update')
+      expect(anchors.length).toBeGreaterThanOrEqual(1)
+      expect(Math.abs(anchors[0]!.anchor.srvWallMs - 9_000_050)).toBeLessThan(20)
 
-    // Add a calibrated peer and trigger fingerprint recheck -> requests a 60s window.
-    emit({
-      kind: 'message',
-      message: {
-        type: 'room_state',
-        roomCode: '234567',
-        hostId: 'm-host',
-        roomRevision: 2,
-        members: [
-          { memberId: 'm-host', nickname: '房主', joinedAt: 1, connected: true, anchor: anchors[0]!.anchor },
-          {
-            memberId: 'm-peer',
-            nickname: '队友',
-            joinedAt: 2,
-            connected: true,
-            anchor: { ...anchors[0]!.anchor, mediaTime: 100 },
-          },
-        ],
-      },
-    })
-    await ctrl.recheckFingerprint()
-    const fpReq = sent.find((m): m is Extract<ClientToServerMessage, { type: 'request_fingerprint' }> => m.type === 'request_fingerprint')
-    expect(fpReq?.maxSeconds).toBe(60)
+      // Add a calibrated peer and let periodic drift recheck fire -> requests a 60s window automatically.
+      emit({
+        kind: 'message',
+        message: {
+          type: 'room_state',
+          roomCode: '234567',
+          hostId: 'm-host',
+          roomRevision: 2,
+          members: [
+            { memberId: 'm-host', nickname: '房主', joinedAt: 1, connected: true, anchor: anchors[0]!.anchor },
+            {
+              memberId: 'm-peer',
+              nickname: '队友',
+              joinedAt: 2,
+              connected: true,
+              anchor: { ...anchors[0]!.anchor, mediaTime: 100 },
+            },
+          ],
+        },
+      })
+      await vi.advanceTimersByTimeAsync(180_000)
+      const fpReq = sent.find((m): m is Extract<ClientToServerMessage, { type: 'request_fingerprint' }> => m.type === 'request_fingerprint')
+      expect(fpReq?.maxSeconds).toBe(60)
+    } finally {
+      vi.useRealTimers()
+    }
 
     // Disposing an active connected controller notifies the main process to close the WebSocket.
     ctrl.dispose()
@@ -822,6 +830,242 @@ describe('PeerSyncController two-peer workflow', () => {
         nickname: '房主',
         reconnectToken: 'tok-rec',
       })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('smart alignToReference auto-aligns whole room when non-host is behind live edge or host clicks, uses live margins, and skips paused host', async () => {
+    const hub = new InMemoryRelayHub()
+    const engineHost = new MediaEngine()
+    const engineA = new MediaEngine()
+    const engineB = new MediaEngine()
+    const sessionHost = new Session({ engine: engineHost, storage: memoryStorage(), now: () => hub.now() })
+    const sessionA = new Session({ engine: engineA, storage: memoryStorage(), now: () => hub.now() })
+    const sessionB = new Session({ engine: engineB, storage: memoryStorage(), now: () => hub.now() })
+    cleanup.push(() => sessionHost.dispose(), () => sessionA.dispose(), () => sessionB.dispose())
+
+    await sessionHost.loadSource('official', descriptor('Host'))
+    await sessionA.loadSource('official', descriptor('GuestA'))
+    await sessionB.loadSource('official', descriptor('GuestB'))
+    primeMediaElement(engineHost.element('official'), { duration: 140, currentTime: 130, seekableStart: 0, seekableEnd: 140 })
+    primeMediaElement(engineA.element('official'), { duration: 120, currentTime: 120, seekableStart: 0, seekableEnd: 120 })
+    primeMediaElement(engineB.element('official'), { duration: 135, currentTime: 126, seekableStart: 0, seekableEnd: 135 })
+    await sessionHost.setPlaying(true)
+    await sessionA.setPlaying(true)
+    await sessionB.setPlaying(true)
+
+    const ctrlHost = new PeerSyncController(sessionHost, { transport: hub.createTransport('SH'), perfNow: () => 1_000 })
+    const ctrlA = new PeerSyncController(sessionA, { transport: hub.createTransport('SA'), perfNow: () => 1_000 })
+    const ctrlB = new PeerSyncController(sessionB, { transport: hub.createTransport('SB'), perfNow: () => 1_000 })
+    cleanup.push(() => ctrlHost.dispose(), () => ctrlA.dispose(), () => ctrlB.dispose())
+
+    await ctrlHost.createRoom('房主')
+    const code = ctrlHost.snapshot.roomCode!
+    await ctrlA.joinRoom(code, '慢端A')
+    await ctrlB.joinRoom(code, '中端B')
+
+    // Calibrate A and B on identical timeline (100 <-> 100).
+    primeMediaElement(engineHost.element('official'), { duration: 140, currentTime: 100, seekableStart: 0, seekableEnd: 140 })
+    primeMediaElement(engineA.element('official'), { duration: 120, currentTime: 100, seekableStart: 0, seekableEnd: 120 })
+    primeMediaElement(engineB.element('official'), { duration: 135, currentTime: 100, seekableStart: 0, seekableEnd: 135 })
+    await ctrlHost.sendManualMark()
+    await ctrlA.sendManualMark()
+    await ctrlHost.sendManualMark()
+    await ctrlB.sendManualMark()
+
+    // Scenario 1: Host at 130 (fwd 10), A at 120 (live edge, fwd 0), B at 126 (fwd 9).
+    // Even if A's cached anchor previously had fwd=5, live reading has fwd=0 -> A must NOT compute unreachable target.
+    primeMediaElement(engineHost.element('official'), { duration: 140, currentTime: 130, seekableStart: 0, seekableEnd: 140 })
+    primeMediaElement(engineA.element('official'), { duration: 125, currentTime: 120, seekableStart: 0, seekableEnd: 125 })
+    primeMediaElement(engineB.element('official'), { duration: 135, currentTime: 126, seekableStart: 0, seekableEnd: 135 })
+    await ctrlHost.publishAnchorNow()
+    await ctrlA.publishAnchorNow()
+    await ctrlB.publishAnchorNow()
+    // Shrink A's live forward margin to 0.1s right before clicking align (without publishing first!).
+    primeMediaElement(engineA.element('official'), { duration: 120.1, currentTime: 120, seekableStart: 0, seekableEnd: 120.1 })
+
+    await ctrlA.alignToReference()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // All three land at 120! A stays at 120 without hitting cannot-advance, Host & B rewind to 120.
+    expect(engineA.element('official').currentTime).toBeCloseTo(120, 1)
+    expect(engineHost.element('official').currentTime).toBeCloseTo(120, 1)
+    expect(engineB.element('official').currentTime).toBeCloseTo(120, 1)
+    expect(ctrlA.snapshot.statusText).toContain('已通知房间成员同步')
+
+    // Scenario 2: Host pauses at 100 while A plays at 110 (fwd 0) and B plays at 115 (fwd 10).
+    // B clicks align -> aligns locally to playing reference A (110), NOT paused host (100); paused host is untouched.
+    primeMediaElement(engineHost.element('official'), { duration: 140, currentTime: 100, seekableStart: 0, seekableEnd: 140 })
+    await sessionHost.setPlaying(false)
+    primeMediaElement(engineA.element('official'), { duration: 110, currentTime: 110, seekableStart: 0, seekableEnd: 110 })
+    primeMediaElement(engineB.element('official'), { duration: 125, currentTime: 115, seekableStart: 0, seekableEnd: 125 })
+    await ctrlHost.publishAnchorNow()
+    await ctrlA.publishAnchorNow()
+    await ctrlB.publishAnchorNow()
+
+    await ctrlHost.alignToReference()
+    expect(ctrlHost.snapshot.statusText).toContain('恢复播放')
+
+    await ctrlB.alignToReference()
+    expect(engineB.element('official').currentTime).toBeCloseTo(110, 1)
+    expect(engineHost.element('official').currentTime).toBeCloseTo(100, 1)
+
+    // Scenario 3: Host resumes at 120 (fwd 10) while A is at 110 (fwd 5 -> max 115) and B is at 116 (fwd 10).
+    // Host clicks align -> optimal shared target is 114.7 (A advances +4.7s, Host & B rewind to 114.7).
+    primeMediaElement(engineHost.element('official'), { duration: 130, currentTime: 120, seekableStart: 0, seekableEnd: 130 })
+    await sessionHost.setPlaying(true)
+    primeMediaElement(engineA.element('official'), { duration: 115, currentTime: 110, seekableStart: 0, seekableEnd: 115 })
+    primeMediaElement(engineB.element('official'), { duration: 126, currentTime: 116, seekableStart: 0, seekableEnd: 126 })
+    await ctrlHost.publishAnchorNow()
+    await ctrlA.publishAnchorNow()
+    await ctrlB.publishAnchorNow()
+
+    await ctrlHost.alignToReference()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(engineHost.element('official').currentTime).toBeCloseTo(114.7, 1)
+    expect(engineA.element('official').currentTime).toBeCloseTo(114.7, 1)
+    expect(engineB.element('official').currentTime).toBeCloseTo(114.7, 1)
+  })
+
+  it('degrades gracefully when an older relay rejects non-host room_command with not-host', async () => {
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage() })
+    cleanup.push(() => session.dispose())
+    await session.loadSource('official', descriptor('Guest'))
+    primeMediaElement(engine.element('official'), { duration: 120, currentTime: 120, seekableStart: 0, seekableEnd: 120 })
+    await session.setPlaying(true)
+
+    const listeners = new Set<(event: FeatureEvent) => void>()
+    const emit = (message: ServerToClientMessage) => {
+      for (const l of listeners) l({ topic: 'peer-sync', data: { kind: 'message', message } })
+    }
+    const hostAnchor = {
+      mediaTimelineEpoch: 'official:1:0', mediaTime: 130, srvWallMs: 1_000_000, rate: 1, playing: true,
+      backMarginSec: 30, forwardMarginSec: 5, calibrated: true, referenceRole: 'official' as const,
+      mapping: { originM: 0, originC: 0, slope: 1, mappingRevision: 1 },
+    }
+    const transport: PeerSyncApiTransport = {
+      connect: async () => ({
+        ok: true,
+        value: { state: 'connected', endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: 1, error: null },
+      }),
+      send: async msg => {
+        if (msg.type === 'clock_ping') emit({ type: 'clock_pong', seq: msg.seq, serverNowMs: 1_000_000 })
+        if (msg.type === 'join_room') {
+          emit({
+            type: 'room_joined',
+            roomCode: '234567',
+            hostId: 'host',
+            memberId: 'guest',
+            reconnectToken: 'tok',
+            roomRevision: 1,
+            members: [
+              { memberId: 'host', nickname: '房主', joinedAt: 1, connected: true, anchor: hostAnchor },
+              { memberId: 'guest', nickname: '队员', joinedAt: 2, connected: true, anchor: null },
+            ],
+          })
+        }
+        if (msg.type === 'room_command') {
+          emit({ type: 'error', code: 'not-host', message: '只有房主可以发起全员同步指令' })
+        }
+        return { ok: true, value: { sent: true } }
+      },
+      disconnect: async () => ({ ok: true, value: { disconnected: true } }),
+      subscribe: l => { listeners.add(l); return () => listeners.delete(l) },
+    }
+
+    const ctrl = new PeerSyncController(session, { transport, perfNow: () => 1_000 })
+    cleanup.push(() => ctrl.dispose())
+    await ctrl.joinRoom('234567', '队员')
+    // Calibrate guest via manual mark at 120 <-> 120 so guest is 10s behind host (130) with fwd=0.
+    emit({ type: 'manual_mark', markId: 'm1', fromMemberId: 'host', mediaTimelineEpoch: 'official:1:0', mediaTime: 120, srvWallMs: 1_000_000 })
+    await ctrl.sendManualMark()
+    expect(ctrl.snapshot.calibrated).toBe(true)
+
+    await ctrl.alignToReference()
+    expect(ctrl.snapshot.inRoom).toBe(true)
+    expect(ctrl.snapshot.error).toBeNull()
+    expect(ctrl.snapshot.statusText).toContain('请让房主点击「立即对齐」')
+
+    // Subsequent unrelated not-host error must NOT be misclassified after pendingNonHostAlignCommand cleared.
+    emit({ type: 'error', code: 'not-host', message: '只有房主可以移交基准权限' })
+    expect(ctrl.snapshot.error).toBe('只有房主可以移交基准权限')
+  })
+
+  it('retries uncalibrated fingerprint matching every 12s without anchor events and rotates away from failed/paused targets', async () => {
+    vi.useFakeTimers()
+    try {
+      const engine = new MediaEngine()
+      const session = new Session({ engine, storage: memoryStorage() })
+      cleanup.push(() => session.dispose())
+      await session.loadSource('official', descriptor('本端'))
+      primeMediaElement(engine.element('official'), { duration: 600, currentTime: 120, seekableStart: 0, seekableEnd: 600 })
+      await session.setPlaying(true)
+
+      let perfNowMs = 1_000
+      const listeners = new Set<(event: FeatureEvent) => void>()
+      const requests: Array<Extract<ClientToServerMessage, { type: 'request_fingerprint' }>> = []
+      const emit = (message: ServerToClientMessage) => {
+        for (const l of listeners) l({ topic: 'peer-sync', data: { kind: 'message', message } })
+      }
+      const makeAnchor = (playing: boolean) => ({
+        mediaTimelineEpoch: 'official:1:0', mediaTime: 100, srvWallMs: 1_000_000, rate: 1, playing,
+        backMarginSec: 50, forwardMarginSec: 5, calibrated: true, referenceRole: 'official' as const,
+        mapping: { originM: 0, originC: 0, slope: 1, mappingRevision: 1 },
+      })
+      const transport: PeerSyncApiTransport = {
+        connect: async () => ({
+          ok: true,
+          value: { state: 'connected', endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: 1, error: null },
+        }),
+        send: async msg => {
+          if (msg.type === 'clock_ping') emit({ type: 'clock_pong', seq: msg.seq, serverNowMs: 1_000_000 })
+          if (msg.type === 'join_room') {
+            emit({
+              type: 'room_joined',
+              roomCode: '234567',
+              hostId: 'host',
+              memberId: 'guest',
+              reconnectToken: 'tok',
+              roomRevision: 1,
+              members: [
+                { memberId: 'host', nickname: '暂停房主', joinedAt: 1, connected: true, anchor: makeAnchor(false) },
+                { memberId: 'peer-play', nickname: '播放队友', joinedAt: 2, connected: true, anchor: makeAnchor(true) },
+                { memberId: 'guest', nickname: '本端', joinedAt: 3, connected: true, anchor: null },
+              ],
+            })
+          }
+          if (msg.type === 'request_fingerprint') requests.push(msg)
+          return { ok: true, value: { sent: true } }
+        },
+        disconnect: async () => ({ ok: true, value: { disconnected: true } }),
+        subscribe: l => { listeners.add(l); return () => listeners.delete(l) },
+      }
+
+      const ctrl = new PeerSyncController(session, { transport, perfNow: () => perfNowMs })
+      cleanup.push(() => ctrl.dispose())
+      await ctrl.joinRoom('234567', '本端')
+
+      // Initial pick prefers playing peer over paused host.
+      expect(requests).toHaveLength(1)
+      expect(requests[0]!.targetMemberId).toBe('peer-play')
+
+      // First attempt fails with short-window; NO new anchor_patch arrives.
+      emit({
+        type: 'fingerprint_response',
+        roomCode: '234567',
+        requestId: requests[0]!.requestId,
+        fromMemberId: 'peer-play',
+        ok: false,
+        reason: 'short-window',
+      })
+      expect(ctrl.snapshot.matching).toBe(false)
+
+      // Advance 12s via heartbeat loop alone -> automatically retries and rotates to the other calibrated peer!
+      perfNowMs += 12_500
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(requests).toHaveLength(2)
+      expect(requests[1]!.targetMemberId).toBe('host')
     } finally {
       vi.useRealTimers()
     }

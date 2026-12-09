@@ -11,10 +11,17 @@ import {
   MAX_ROOM_MEMBERS,
   ROOM_CODE_ALPHABET,
   ROOM_CODE_LENGTH,
+  type ClientToServerMessage,
   type PeerAnchorPayload,
   type PeerRoomMemberSnapshot,
   type SyncErrorCode,
 } from './protocol'
+
+const MAX_RECENT_COMMAND_IDS = 64
+const ANCHOR_FRESH_MAX_MS = 10_000
+const ANCHOR_FUTURE_TOLERANCE_MS = 2_000
+const NON_HOST_TARGET_TOLERANCE_SEC = 5
+const HOST_TARGET_TOLERANCE_SEC = 60
 
 export interface RoomManagerOptions {
   now?: () => number
@@ -29,6 +36,9 @@ export interface RoomManagerOptions {
   joinFailRateWindowMs?: number
   maxJoinFailuresPerWindow?: number
   maxRateLimitBuckets?: number
+  commandRateWindowMs?: number
+  maxCommandsPerMemberPerWindow?: number
+  maxCommandsPerRoomPerWindow?: number
 }
 
 export interface RoomMemberRecord {
@@ -49,6 +59,9 @@ interface RoomRecord {
   hostId: string
   revision: number
   members: Map<string, RoomMemberRecord>
+  recentCommandIds: Set<string>
+  roomCommandTimestamps: number[]
+  memberCommandTimestamps: Map<string, number[]>
 }
 
 export interface RoomStateView {
@@ -79,6 +92,9 @@ const DEFAULTS = {
   /** Tighter per-IP miss budget to mitigate brute-force guessing on numeric room codes. */
   maxJoinFailuresPerWindow: 8,
   maxRateLimitBuckets: 10_000,
+  commandRateWindowMs: 10_000,
+  maxCommandsPerMemberPerWindow: 3,
+  maxCommandsPerRoomPerWindow: 6,
 }
 
 export class RoomManager {
@@ -94,6 +110,9 @@ export class RoomManager {
   private readonly joinFailRateWindowMs: number
   private readonly maxJoinFailuresPerWindow: number
   private readonly maxRateLimitBuckets: number
+  private readonly commandRateWindowMs: number
+  private readonly maxCommandsPerMemberPerWindow: number
+  private readonly maxCommandsPerRoomPerWindow: number
 
   private readonly rooms = new Map<string, RoomRecord>()
   private readonly createBuckets = new Map<string, number[]>()
@@ -112,6 +131,9 @@ export class RoomManager {
     this.joinFailRateWindowMs = options.joinFailRateWindowMs ?? DEFAULTS.joinFailRateWindowMs
     this.maxJoinFailuresPerWindow = options.maxJoinFailuresPerWindow ?? DEFAULTS.maxJoinFailuresPerWindow
     this.maxRateLimitBuckets = options.maxRateLimitBuckets ?? DEFAULTS.maxRateLimitBuckets
+    this.commandRateWindowMs = options.commandRateWindowMs ?? DEFAULTS.commandRateWindowMs
+    this.maxCommandsPerMemberPerWindow = options.maxCommandsPerMemberPerWindow ?? DEFAULTS.maxCommandsPerMemberPerWindow
+    this.maxCommandsPerRoomPerWindow = options.maxCommandsPerRoomPerWindow ?? DEFAULTS.maxCommandsPerRoomPerWindow
   }
 
   get roomCount(): number { return this.rooms.size }
@@ -155,6 +177,9 @@ export class RoomManager {
       hostId: memberId,
       revision: 1,
       members: new Map([[memberId, member]]),
+      recentCommandIds: new Set(),
+      roomCommandTimestamps: [],
+      memberCommandTimestamps: new Map(),
     }
     this.rooms.set(roomCode, room)
     return { ok: true, value: { roomCode, memberId, reconnectToken, state: this.snapshot(room) } }
@@ -273,6 +298,100 @@ export class RoomManager {
     return Boolean(room && room.hostId === memberId)
   }
 
+  /**
+   * Authorize, rate-limit, deduplicate, and bound-check a room_command before broadcast.
+   * `advance-all` stays host-only; `align-to-content` is also allowed for calibrated playing members
+   * within the room's active content-time envelope.
+   */
+  validateRoomCommand(
+    roomCode: string,
+    memberId: string,
+    cmd: Extract<ClientToServerMessage, { type: 'room_command' }>,
+  ): ManagerResult<{ broadcast: boolean }> {
+    const room = this.rooms.get(roomCode)
+    const sender = room?.members.get(memberId)
+    if (!room || !sender || !sender.connected) {
+      return { ok: false, code: 'not-in-room', message: '当前未加入房间' }
+    }
+    const isHost = room.hostId === memberId
+    if (cmd.kind === 'advance-all' && !isHost) {
+      return { ok: false, code: 'not-host', message: '只有房主可以发起全员同步指令' }
+    }
+
+    const now = this.now()
+    room.roomCommandTimestamps = room.roomCommandTimestamps.filter(ts => now - ts < this.commandRateWindowMs)
+    const memberHistory = (room.memberCommandTimestamps.get(memberId) ?? [])
+      .filter(ts => now - ts < this.commandRateWindowMs)
+    if (memberHistory.length >= this.maxCommandsPerMemberPerWindow
+      || room.roomCommandTimestamps.length >= this.maxCommandsPerRoomPerWindow) {
+      room.memberCommandTimestamps.set(memberId, memberHistory)
+      return { ok: false, code: 'rate-limited', message: '同步指令发送过于频繁，请稍后再试' }
+    }
+
+    if (room.recentCommandIds.has(cmd.commandId)) {
+      memberHistory.push(now)
+      room.memberCommandTimestamps.set(memberId, memberHistory)
+      room.roomCommandTimestamps.push(now)
+      return { ok: true, value: { broadcast: false } }
+    }
+
+    if (cmd.kind === 'align-to-content') {
+      if (cmd.targetContentTime === undefined || !Number.isFinite(cmd.targetContentTime)) {
+        return { ok: false, code: 'invalid-message', message: '无效的同步目标时间' }
+      }
+      let minC = Infinity
+      let maxReachableC = -Infinity
+      let playingCount = 0
+      let senderEligible = false
+      for (const member of room.members.values()) {
+        if (!member.connected || !member.anchor?.calibrated || !member.anchor.mapping || !member.anchor.playing) continue
+        const ageMs = now - member.anchor.srvWallMs
+        if (!Number.isFinite(ageMs) || ageMs < -ANCHOR_FUTURE_TOLERANCE_MS || ageMs > ANCHOR_FRESH_MAX_MS) continue
+        const elapsedSec = Math.max(0, ageMs / 1000)
+        const mediaTime = member.anchor.mediaTime + elapsedSec * member.anchor.rate
+        const contentTime = member.anchor.mapping.originC
+          + member.anchor.mapping.slope * (mediaTime - member.anchor.mapping.originM)
+        if (!Number.isFinite(contentTime)) continue
+        const slope = Math.abs(member.anchor.mapping.slope) || 1
+        const reachable = contentTime + member.anchor.forwardMarginSec * slope
+        if (contentTime < minC) minC = contentTime
+        if (reachable > maxReachableC) maxReachableC = reachable
+        playingCount++
+        if (member.memberId === memberId) senderEligible = true
+      }
+
+      if (!isHost) {
+        if (!senderEligible) {
+          return { ok: false, code: 'target-unavailable', message: '请先完成同步标定并保持播放后再发起全员对齐' }
+        }
+        if (playingCount < 2) {
+          return { ok: false, code: 'target-unavailable', message: '暂无其他正在播放的已标定成员可对齐' }
+        }
+        if (cmd.targetContentTime < minC - NON_HOST_TARGET_TOLERANCE_SEC
+          || cmd.targetContentTime > maxReachableC + NON_HOST_TARGET_TOLERANCE_SEC) {
+          return { ok: false, code: 'invalid-message', message: '同步目标超出房间有效进度范围' }
+        }
+      } else if (playingCount >= 1) {
+        if (cmd.targetContentTime < minC - HOST_TARGET_TOLERANCE_SEC
+          || cmd.targetContentTime > maxReachableC + HOST_TARGET_TOLERANCE_SEC) {
+          return { ok: false, code: 'invalid-message', message: '同步目标超出房间有效进度范围' }
+        }
+      }
+    }
+
+    memberHistory.push(now)
+    room.memberCommandTimestamps.set(memberId, memberHistory)
+    room.roomCommandTimestamps.push(now)
+    room.recentCommandIds.add(cmd.commandId)
+    while (room.recentCommandIds.size > MAX_RECENT_COMMAND_IDS) {
+      const oldest = room.recentCommandIds.values().next().value
+      if (oldest === undefined) break
+      room.recentCommandIds.delete(oldest)
+    }
+    room.lastActivityAt = now
+    return { ok: true, value: { broadcast: true } }
+  }
+
   hasConnectedMember(roomCode: string, memberId: string): boolean {
     const member = this.rooms.get(roomCode)?.members.get(memberId)
     return Boolean(member?.connected)
@@ -287,6 +406,7 @@ export class RoomManager {
     const room = this.rooms.get(roomCode)
     if (!room || !room.members.has(memberId)) return { state: null, destroyed: false }
     room.members.delete(memberId)
+    room.memberCommandTimestamps.delete(memberId)
     const now = this.now()
     room.lastActivityAt = now
     if (room.members.size === 0) {
@@ -357,6 +477,7 @@ export class RoomManager {
     for (const [id, member] of room.members) {
       if (!member.connected && member.disconnectedAt !== null && now - member.disconnectedAt >= this.disconnectGraceMs) {
         room.members.delete(id)
+        room.memberCommandTimestamps.delete(id)
         changed = true
       }
     }

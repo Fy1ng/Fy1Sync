@@ -233,6 +233,7 @@ export function parseAnchorPayload(raw: unknown): PeerAnchorPayload | null {
   if (role === undefined) return null
   const mapping = parseMapping(raw.mapping)
   if (mapping === null) return null
+  if (raw.calibrated && !mapping) return null
   return {
     mediaTimelineEpoch: raw.mediaTimelineEpoch,
     mediaTime: raw.mediaTime,

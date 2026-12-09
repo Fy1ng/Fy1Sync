@@ -589,10 +589,12 @@ export class SyncRelayServer {
           this.send(session.socket, { type: 'error', code: 'not-in-room', message: '当前未加入房间' })
           return
         }
-        if (!this.manager.isHost(session.roomCode, session.memberId)) {
-          this.send(session.socket, { type: 'error', code: 'not-host', message: '只有房主可以发起全员同步指令' })
+        const check = this.manager.validateRoomCommand(session.roomCode, session.memberId, msg)
+        if (!check.ok) {
+          this.send(session.socket, { type: 'error', code: check.code, message: check.message })
           return
         }
+        if (!check.value.broadcast) return
         const payload: ServerToClientMessage = {
           type: 'room_command',
           commandId: msg.commandId,

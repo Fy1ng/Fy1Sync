@@ -5,9 +5,9 @@
  * - Main-process WS transport via allow-listed `apiClient.feature` & `subscribeFeatures`
  * - Renderer-closed NTP clock calibration (`RendererClockSync`)
  * - Room content clock mappings (`composePeerMappingFromPairs` / `composePeerMappingFromManualMark`)
- * - On-demand ~5fps 64x36 fingerprint exchange and periodic low-frequency drift recheck
- * - Manual alignment, slowest-member alignment, collective advance-to-live, anti-spoiler pause-wait,
- *   and manual tap-mark fallback.
+ * - On-demand ~5fps 64x36 fingerprint exchange with automatic retry/rotation and low-frequency drift recheck
+ * - Smart unified alignment (local-first, automatic shared-ceiling room alignment when reference or behind live edge),
+ *   collective advance-to-live, anti-spoiler pause-wait, and manual tap-mark fallback.
  */
 
 import type { Session, GroupShiftResult, PeerPlaybackReading } from '../app/session'
@@ -27,12 +27,14 @@ import { decodePeerWindow, encodePeerWindow, type EncodedPeerWindow } from './pe
 import {
   composePeerMappingFromManualMark,
   composePeerMappingFromPairs,
+  computeSmartRoomAlignTarget,
   contentDeltaToMediaDelta,
   createRootMapping,
   evaluateRoomSync,
   isContinuousPlaybackPosition,
   mediaTimeToContentTime,
   PEER_ALIGNED_THRESHOLD_SECONDS,
+  PEER_ANCHOR_STALE_MS,
   PEER_DRIFT_RECHECK_THRESHOLD_SECONDS,
   planLocalAlignmentAction,
   type LocalPeerMapping,
@@ -48,7 +50,9 @@ const MANUAL_MARK_WINDOW_MS = 15_000
 const FINGERPRINT_CACHE_TTL_MS = 3_000
 const DEFAULT_FINGERPRINT_WINDOW_SECONDS = 60
 const MAX_FINGERPRINT_WINDOW_SECONDS = 60
-const FINGERPRINT_REQUEST_STATUS = '正在请求共同画面指纹…'
+const FINGERPRINT_RETRY_INTERVAL_MS = 12_000
+const ROOM_COMMAND_MAX_AGE_MS = 15_000
+const MAX_SEEN_COMMAND_IDS = 64
 const TIMELINE_RECHECK_STATUS = '播源时间轴发生跳变，正在重新标定…'
 const FINGERPRINT_WINDOW_WAIT_MS = 2_000
 const FINGERPRINT_WINDOW_POLL_MS = 250
@@ -120,7 +124,6 @@ interface PendingFingerprintRequest {
   targetMemberId: string
   localEpoch: string
   targetEpoch: string
-  silent: boolean
   timer: ReturnType<typeof setTimeout> | null
 }
 
@@ -158,6 +161,9 @@ export class PeerSyncController {
   private lastSessionUiKey = ''
   private encodedWindowCache: { epoch: string; maxSeconds: number; createdAtPerfMs: number; encoded: EncodedPeerWindow } | null = null
   private lastFingerprintAttemptAt = -Infinity
+  private readonly failedFingerprintTargets = new Map<string, number>()
+  private readonly seenCommandIds = new Set<string>()
+  private pendingNonHostAlignCommand = false
 
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private recheckTimer: ReturnType<typeof setInterval> | null = null
@@ -284,43 +290,123 @@ export class PeerSyncController {
     await this.send({ type: 'set_host', memberId: targetMemberId })
   }
 
-  /** Align self to the room's reference member (host by default). */
+  /**
+   * Smart unified alignment ("立即对齐"):
+   * - Evaluates using live local playback state (never a stale cached summary).
+   * - Non-reference members align locally when possible without disturbing peers.
+   * - Reference members (e.g. host) or non-reference members behind live edge (`cannot-advance`)
+   *   automatically align all active playing calibrated members to the freshest shared reachable time.
+   */
   async alignToReference(): Promise<void> {
-    if (!this.roomCode || !this.memberId) return
-    const summary = this.snapshotValue.summary
-    const self = summary.members.find(m => m.isSelf)
-    if (!self || self.contentTime === null || summary.referenceContentTime === null) {
+    if (!this.roomCode || !this.memberId || !this.hostId) return
+    const { roomCode, memberId } = this
+    this.error = null
+    this.pendingNonHostAlignCommand = false
+    const reading = this.session.peerPlaybackReading()
+    if (!reading || !this.mapping || reading.mediaTimelineEpoch !== this.mapping.mediaTimelineEpoch) {
       this.statusText = '尚未完成同步标定，请稍候或使用「打标对齐」'
       this.notify()
       return
     }
-    const contentDelta = summary.referenceContentTime - self.contentTime
-    await this.executeContentShift(contentDelta)
-  }
-
-  /** Host action: broadcast slowest active member's content time so faster peers rewind to match. */
-  async alignAllToSlowest(): Promise<void> {
-    if (!this.roomCode || !this.isHost) return
-    const summary = this.snapshotValue.summary
-    if (summary.slowestContentTime === null) {
-      this.statusText = '暂无可作为最慢基准的成员'
+    if (!reading.playing) {
+      this.statusText = '请先恢复播放后再对齐'
       this.notify()
       return
     }
-    await this.send({
+    const expectedEpoch = reading.mediaTimelineEpoch
+
+    const nowSrv = this.nowServerMs()
+    const liveSelfAnchor: PeerAnchorPayload = {
+      mediaTimelineEpoch: reading.mediaTimelineEpoch,
+      mediaTime: reading.mediaTime,
+      srvWallMs: nowSrv,
+      rate: reading.rate,
+      playing: reading.playing,
+      backMarginSec: reading.backMarginSec,
+      forwardMarginSec: reading.forwardMarginSec,
+      calibrated: true,
+      referenceRole: reading.role,
+      mapping: {
+        originM: this.mapping.originM,
+        originC: this.mapping.originC,
+        slope: this.mapping.slope,
+        mappingRevision: this.mapping.mappingRevision,
+      },
+    }
+    const membersForEval = this.members.map(m =>
+      m.memberId === this.memberId ? { ...m, anchor: liveSelfAnchor } : m,
+    )
+    const liveSummary = evaluateRoomSync(membersForEval, this.hostId, this.memberId, nowSrv)
+    const selfContentTime = mediaTimeToContentTime(reading.mediaTime, this.mapping)
+
+    if (liveSummary.playingReferenceMemberId
+      && liveSummary.playingReferenceMemberId !== this.memberId
+      && liveSummary.playingReferenceContentTime !== null) {
+      const contentDelta = liveSummary.playingReferenceContentTime - selfContentTime
+      const mediaDelta = contentDeltaToMediaDelta(contentDelta, this.mapping)
+      const localPlan = planLocalAlignmentAction(mediaDelta, {
+        backMarginSec: reading.backMarginSec,
+        forwardMarginSec: reading.forwardMarginSec,
+      })
+      if (localPlan.kind !== 'cannot-advance') {
+        await this.executeContentShift(contentDelta)
+        return
+      }
+    }
+
+    const smart = computeSmartRoomAlignTarget(liveSummary)
+    if (smart.kind === 'no-peers') {
+      this.statusText = '暂无其他正在播放的已标定成员可对齐'
+      this.notify()
+      return
+    }
+    if (smart.kind === 'already-aligned') {
+      this.statusText = `全员已对齐（误差 ≤ ${PEER_ALIGNED_THRESHOLD_SECONDS} 秒）`
+      this.notify()
+      return
+    }
+
+    let targetContentTime = smart.targetContentTime
+    const selfCheckDeltaM = contentDeltaToMediaDelta(targetContentTime - selfContentTime, this.mapping)
+    const selfCheckPlan = planLocalAlignmentAction(selfCheckDeltaM, {
+      backMarginSec: reading.backMarginSec,
+      forwardMarginSec: reading.forwardMarginSec,
+    })
+    if (selfCheckPlan.kind === 'cannot-advance') {
+      targetContentTime = selfContentTime
+    }
+
+    if (!this.isHost) {
+      await this.publishAnchorNow()
+      const liveReading = this.session.peerPlaybackReading()
+      if (this.disposed || this.leavingRoom || this.connectionState !== 'connected'
+        || this.roomCode !== roomCode || this.memberId !== memberId
+        || !liveReading?.playing || liveReading.mediaTimelineEpoch !== expectedEpoch) {
+        return
+      }
+      this.pendingNonHostAlignCommand = true
+    }
+    this.statusText = '正在同步房间进度…'
+    this.notify()
+    const sent = await this.send({
       type: 'room_command',
       commandId: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       kind: 'align-to-content',
-      targetContentTime: summary.slowestContentTime,
+      targetContentTime,
     })
+    if (!sent) {
+      this.pendingNonHostAlignCommand = false
+    }
   }
 
   /** Host action: collectively advance all calibrated active members to a shared safe content time. */
   async advanceAllToLatest(): Promise<void> {
     if (!this.roomCode || !this.isHost) return
+    this.error = null
     const summary = this.snapshotValue.summary
+    const refTime = summary.playingReferenceContentTime ?? summary.referenceContentTime
     if (!summary.canAdvanceAll || summary.commonForwardMarginSec < 1.5
-      || summary.referenceContentTime === null || summary.commonMaxContentTime === null) {
+      || refTime === null || summary.commonMaxContentTime === null) {
       this.statusText = '当前已接近全员流畅最新位置（已保留防卡顿缓冲）'
       this.notify()
       return
@@ -329,7 +415,7 @@ export class PeerSyncController {
     // Broadcast an absolute room content target capped by every active member's reachable ceiling.
     const targetContentTime = Math.min(
       summary.commonMaxContentTime - 0.3,
-      summary.referenceContentTime + safeDelta,
+      refTime + safeDelta,
     )
     await this.send({
       type: 'room_command',
@@ -395,6 +481,7 @@ export class PeerSyncController {
   /** Relative manual fine-tuning (e.g. -0.5s / +0.5s) against room clock. */
   async nudgeRelative(deltaSeconds: number): Promise<void> {
     if (!this.roomCode) return
+    this.error = null
     const result = await this.session.shiftPlaybackGroup(deltaSeconds, { silentAtEdge: true })
     if (result.ok) {
       if (this.mapping && Math.abs(result.actualDelta) >= 0.05) {
@@ -417,12 +504,6 @@ export class PeerSyncController {
       }
     }
     this.notify()
-  }
-
-  /** Trigger an explicit cross-peer fingerprint match / recheck. */
-  async recheckFingerprint(): Promise<void> {
-    if (!this.roomCode || !this.memberId) return
-    await this.requestPeerFingerprint(false)
   }
 
   dispose(): void {
@@ -459,6 +540,9 @@ export class PeerSyncController {
     this.lastPublishedMedia = null
     this.timelineRecheckPending = false
     this.lastFingerprintAttemptAt = -Infinity
+    this.failedFingerprintTargets.clear()
+    this.seenCommandIds.clear()
+    this.pendingNonHostAlignCommand = false
     this.pendingWaitSeconds = null
     this.lastLocalMark = null
     this.lastRemoteMark = null
@@ -598,7 +682,7 @@ export class PeerSyncController {
         this.startLoops()
         void this.publishAnchorNow()
         if (!this.mapping) {
-          void this.requestPeerFingerprint(true)
+          void this.requestPeerFingerprint()
         }
         this.notify()
         return
@@ -607,10 +691,16 @@ export class PeerSyncController {
         if (msg.roomCode !== this.roomCode) return
         this.hostId = msg.hostId
         this.members = msg.members
+        if (this.failedFingerprintTargets.size > 0) {
+          const activeIds = new Set(msg.members.map(m => m.memberId))
+          for (const id of this.failedFingerprintTargets.keys()) {
+            if (!activeIds.has(id)) this.failedFingerprintTargets.delete(id)
+          }
+        }
         this.invalidateStaleFingerprintRequest()
         this.ensureRootMappingIfHost()
         if (this.timelineRecheckPending || (!this.mapping && this.hasCalibratedRemotePeer())) {
-          void this.requestPeerFingerprint(true)
+          void this.requestPeerFingerprint()
         }
         this.notify()
         return
@@ -624,7 +714,7 @@ export class PeerSyncController {
         this.members = updated
         this.invalidateStaleFingerprintRequest()
         if (this.timelineRecheckPending || (!this.mapping && this.hasCalibratedRemotePeer())) {
-          void this.requestPeerFingerprint(true)
+          void this.requestPeerFingerprint()
         }
         this.notify()
         return
@@ -667,6 +757,16 @@ export class PeerSyncController {
           this.notify()
           return
         }
+        if (msg.code === 'not-host' && this.pendingNonHostAlignCommand) {
+          this.pendingNonHostAlignCommand = false
+          this.error = null
+          this.statusText = '当前中转暂不支持成员发起全员对齐，请让房主点击「立即对齐」'
+          this.notify()
+          return
+        }
+        if (msg.code === 'rate-limited' || msg.code === 'target-unavailable' || msg.code === 'invalid-message') {
+          this.pendingNonHostAlignCommand = false
+        }
         if (msg.code === 'not-in-room' && !this.roomCode) return
         this.error = msg.message
         this.notify()
@@ -700,6 +800,7 @@ export class PeerSyncController {
           || isContinuousPlaybackPosition(previous.reading.mediaTime, reading.mediaTime, now - previous.perfMs, previous.reading.rate)
         )
         this.lastFingerprintAttemptAt = -Infinity
+        this.failedFingerprintTargets.clear()
         this.timelineRecheckPending = true
         if (continuous) {
           this.mapping = { ...this.mapping, mediaTimelineEpoch: reading.mediaTimelineEpoch }
@@ -727,7 +828,7 @@ export class PeerSyncController {
     if (reading) this.lastPlayback = { reading, perfMs: now }
     if (shouldPublish) void this.publishAnchorNow()
     if (reading?.playing && (this.timelineRecheckPending || (shouldPublish && !this.mapping))) {
-      void this.requestPeerFingerprint(true)
+      void this.requestPeerFingerprint()
     }
     const media = this.session.snapshot.media
     const dualLoaded = media.official.status === 'ready' && media.commentary.status === 'ready'
@@ -759,31 +860,46 @@ export class PeerSyncController {
     const candidates = this.members.filter(m =>
       m.memberId !== this.memberId && m.connected && Boolean(m.anchor?.calibrated && m.anchor.mapping),
     )
-    return candidates.find(m => m.memberId === this.hostId) ?? candidates[0] ?? null
+    if (candidates.length === 0) return null
+    const nowSrv = this.nowServerMs()
+    const rank = (member: PeerRoomMemberSnapshot): [number, number, number, number] => {
+      const anchor = member.anchor!
+      const ageMs = nowSrv - anchor.srvWallMs
+      const fresh = Number.isFinite(ageMs) && ageMs >= -2_000 && ageMs <= PEER_ANCHOR_STALE_MS
+      const failedAt = this.failedFingerprintTargets.get(member.memberId) ?? -Infinity
+      return [
+        failedAt === -Infinity ? 0 : 1,
+        fresh && anchor.playing ? 0 : 1,
+        fresh ? 0 : 1,
+        member.memberId === this.hostId ? 0 : 1,
+      ]
+    }
+    candidates.sort((a, b) => {
+      const ra = rank(a)
+      const rb = rank(b)
+      if (ra[0] !== rb[0]) return ra[0] - rb[0]
+      if (ra[0] === 1) {
+        const fa = this.failedFingerprintTargets.get(a.memberId) ?? -Infinity
+        const fb = this.failedFingerprintTargets.get(b.memberId) ?? -Infinity
+        if (fa !== fb) return fa - fb
+      }
+      if (ra[1] !== rb[1]) return ra[1] - rb[1]
+      if (ra[2] !== rb[2]) return ra[2] - rb[2]
+      return ra[3] - rb[3]
+    })
+    return candidates[0] ?? null
   }
 
-  private async requestPeerFingerprint(silent: boolean): Promise<void> {
+  private async requestPeerFingerprint(): Promise<void> {
     const { roomCode, memberId } = this
     if (!roomCode || !memberId || this.leavingRoom || this.pendingFingerprintRequest
       || this.connectionState !== 'connected') return
     const reading = this.session.peerPlaybackReading()
-    if (!reading || !reading.playing) {
-      if (!silent) {
-        this.statusText = '请先保持直播画面播放后再尝试画面同步'
-        this.notify()
-      }
-      return
-    }
+    if (!reading || !reading.playing) return
     const target = this.pickCalibrationTarget()
-    if (!target?.anchor) {
-      if (!silent) {
-        this.statusText = '等待房主或已标定队友就绪…'
-        this.notify()
-      }
-      return
-    }
+    if (!target?.anchor) return
     const now = this.perfNow()
-    if (silent && now - this.lastFingerprintAttemptAt < 12_000) return
+    if (now - this.lastFingerprintAttemptAt < FINGERPRINT_RETRY_INTERVAL_MS) return
     this.lastFingerprintAttemptAt = now
 
     const requestId = `fp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
@@ -794,17 +910,16 @@ export class PeerSyncController {
       targetMemberId: target.memberId,
       localEpoch: reading.mediaTimelineEpoch,
       targetEpoch: target.anchor.mediaTimelineEpoch,
-      silent,
       timer: setTimeout(() => {
         if (this.pendingFingerprintRequest !== pending) return
+        this.failedFingerprintTargets.set(pending.targetMemberId, this.perfNow())
         this.timelineRecheckPending = false
         this.clearFingerprintRequest()
-        this.reportFingerprintFailure(silent, '画面指纹请求超时，可使用「打标对齐」')
+        this.reportFingerprintFailure()
         this.notify()
       }, 10_000),
     }
     this.pendingFingerprintRequest = pending
-    if (!silent) this.statusText = FINGERPRINT_REQUEST_STATUS
     this.notify()
     if (!this.getFingerprintContext(pending)) return
 
@@ -816,9 +931,10 @@ export class PeerSyncController {
     })
     if (!this.getFingerprintContext(pending) || pending.timer === null) return
     if (!result.ok || !result.value.sent) {
+      this.failedFingerprintTargets.set(pending.targetMemberId, this.perfNow())
       this.timelineRecheckPending = false
       this.clearFingerprintRequest()
-      this.reportFingerprintFailure(silent, '画面指纹请求发送失败，请稍后重试')
+      this.reportFingerprintFailure()
       this.error = result.ok ? result.value.error ?? '消息发送失败' : result.message
       this.notify()
     }
@@ -909,13 +1025,11 @@ export class PeerSyncController {
     if (!pending) return
     if (pending.timer !== null) clearTimeout(pending.timer)
     this.pendingFingerprintRequest = null
-    if (this.statusText === FINGERPRINT_REQUEST_STATUS) this.statusText = null
   }
 
-  private reportFingerprintFailure(silent: boolean, message: string): void {
-    if (!silent) this.statusText = this.mapping ? '画面复核未通过，已保留当前同步基准' : message
-    else if (!this.mapping && this.statusText === TIMELINE_RECHECK_STATUS) {
-      this.statusText = '播源时间轴发生跳变，请重新进行画面同步或使用「打标对齐」'
+  private reportFingerprintFailure(): void {
+    if (!this.mapping && this.statusText === TIMELINE_RECHECK_STATUS) {
+      this.statusText = '播源时间轴发生跳变，正在自动重试标定，也可使用「打标对齐」'
     }
   }
 
@@ -937,9 +1051,8 @@ export class PeerSyncController {
 
     try {
       if (!msg.ok || !msg.encoding || !msg.payloadBase64) {
-        this.reportFingerprintFailure(pending.silent, msg.reason === 'short-window'
-          ? '对方画面缓冲尚短，请多播几秒后重试或使用「打标对齐」'
-          : '对方暂无法提供画面指纹，可使用「打标对齐」')
+        this.failedFingerprintTargets.set(pending.targetMemberId, this.perfNow())
+        this.reportFingerprintFailure()
         return
       }
 
@@ -950,7 +1063,8 @@ export class PeerSyncController {
       if (!context) return
       const { reading, peerMapping } = context
       if (!matched || matched.match.status !== 'ok' || !matched.match.pairs || matched.match.pairs.length < 8) {
-        this.reportFingerprintFailure(pending.silent, '暂未找到共同画面，请多播一会儿重试或点击「打标对齐」')
+        this.failedFingerprintTargets.set(pending.targetMemberId, this.perfNow())
+        this.reportFingerprintFailure()
         return
       }
 
@@ -962,6 +1076,7 @@ export class PeerSyncController {
         this.nowServerMs(),
         nextRev,
       )
+      this.failedFingerprintTargets.clear()
 
       if (this.mapping && this.mapping.mediaTimelineEpoch === pending.localEpoch) {
         // Low-frequency drift recheck: only update if drift exceeds 0.4s.
@@ -971,8 +1086,6 @@ export class PeerSyncController {
           this.mapping = candidate
           this.statusText = `检测到播源漂移约 ${Math.abs(newC - oldC).toFixed(1)} 秒，已更新差值`
           await this.publishAnchorNow()
-        } else if (!pending.silent) {
-          this.statusText = '画面复核一致'
         }
       } else {
         this.mapping = candidate
@@ -981,7 +1094,8 @@ export class PeerSyncController {
       }
     } catch {
       if (this.getFingerprintContext(pending)) {
-        this.reportFingerprintFailure(pending.silent, '画面指纹解析失败，请重试或使用「打标对齐」')
+        this.failedFingerprintTargets.set(pending.targetMemberId, this.perfNow())
+        this.reportFingerprintFailure()
       }
     } finally {
       if (this.pendingFingerprintRequest === pending) {
@@ -1022,20 +1136,38 @@ export class PeerSyncController {
   }
 
   private async handleRoomCommand(msg: Extract<ServerToClientMessage, { type: 'room_command' }>): Promise<void> {
+    if (this.seenCommandIds.has(msg.commandId)) return
+    this.seenCommandIds.add(msg.commandId)
+    while (this.seenCommandIds.size > MAX_SEEN_COMMAND_IDS) {
+      const oldest = this.seenCommandIds.values().next().value
+      if (oldest === undefined) break
+      this.seenCommandIds.delete(oldest)
+    }
+    const fromSelf = msg.fromMemberId === this.memberId
+    if (fromSelf) {
+      this.pendingNonHostAlignCommand = false
+    }
+    if (this.clock.state().calibrated && Math.abs(this.nowServerMs() - msg.issuedAtMs) > ROOM_COMMAND_MAX_AGE_MS) {
+      return
+    }
     if (!this.mapping) return
     const reading = this.session.peerPlaybackReading()
-    if (!reading || reading.mediaTimelineEpoch !== this.mapping.mediaTimelineEpoch) return
+    // Paused members do not participate in playing-room shared targets; skip them cleanly.
+    if (!reading || !reading.playing || reading.mediaTimelineEpoch !== this.mapping.mediaTimelineEpoch) return
 
     if (msg.kind === 'align-to-content' && msg.targetContentTime !== undefined) {
       const currentC = mediaTimeToContentTime(reading.mediaTime, this.mapping)
       const contentDelta = msg.targetContentTime - currentC
-      await this.executeContentShift(contentDelta)
+      await this.executeContentShift(contentDelta, { fromSelfCommand: fromSelf })
     } else if (msg.kind === 'advance-all' && msg.deltaSeconds !== undefined) {
-      await this.executeContentShift(msg.deltaSeconds)
+      await this.executeContentShift(msg.deltaSeconds, { fromSelfCommand: fromSelf })
     }
   }
 
-  private async executeContentShift(contentDelta: number): Promise<GroupShiftResult | null> {
+  private async executeContentShift(
+    contentDelta: number,
+    options: { fromSelfCommand?: boolean } = {},
+  ): Promise<GroupShiftResult | null> {
     const reading = this.session.peerPlaybackReading()
     if (!reading || !this.mapping) return null
     const mediaDelta = contentDeltaToMediaDelta(contentDelta, this.mapping)
@@ -1046,12 +1178,14 @@ export class PeerSyncController {
     this.pendingWaitSeconds = null
 
     if (plan.kind === 'already-aligned') {
-      this.statusText = `已对齐（误差 ≤ ${PEER_ALIGNED_THRESHOLD_SECONDS} 秒）`
+      this.statusText = options.fromSelfCommand
+        ? '本机已对齐，已通知房间成员同步'
+        : `已对齐（误差 ≤ ${PEER_ALIGNED_THRESHOLD_SECONDS} 秒）`
       this.notify()
       return null
     }
     if (plan.kind === 'cannot-advance') {
-      this.statusText = `你比基准慢约 ${plan.missingSeconds.toFixed(1)} 秒，请让房主点击「对齐最慢成员」`
+      this.statusText = '本机已贴近直播前沿，请稍后再次点击「立即对齐」'
       this.notify()
       return null
     }
@@ -1143,10 +1277,14 @@ export class PeerSyncController {
       } else {
         this.notify()
       }
+      if (reading?.playing && !this.pendingFingerprintRequest
+        && (!this.mapping || this.timelineRecheckPending) && this.hasCalibratedRemotePeer()) {
+        void this.requestPeerFingerprint()
+      }
     }, FAST_HEARTBEAT_INTERVAL_MS)
     this.recheckTimer = setInterval(() => {
       if (this.roomCode && this.hasCalibratedRemotePeer()) {
-        void this.requestPeerFingerprint(true)
+        void this.requestPeerFingerprint()
       }
     }, RECHECK_INTERVAL_MS)
     this.clockTimer = setInterval(() => {
@@ -1213,8 +1351,12 @@ export class PeerSyncController {
       : {
         referenceMemberId: null,
         referenceContentTime: null,
+        playingReferenceMemberId: null,
+        playingReferenceContentTime: null,
         slowestMemberId: null,
         slowestContentTime: null,
+        fastestContentTime: null,
+        activePlayingCount: 0,
         commonMaxContentTime: null,
         commonForwardMarginSec: 0,
         canAdvanceAll: false,

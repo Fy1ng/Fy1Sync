@@ -3,6 +3,7 @@ import type { PeerRoomMemberSnapshot } from '../../sync-relay/protocol'
 import {
   composePeerMappingFromManualMark,
   composePeerMappingFromPairs,
+  computeSmartRoomAlignTarget,
   contentDeltaToMediaDelta,
   createRootMapping,
   evaluateRoomSync,
@@ -274,5 +275,83 @@ describe('peerSyncModel', () => {
     expect(advanceableSummary.commonMaxContentTime).toBeCloseTo(137, 3)
     expect(advanceableSummary.commonForwardMarginSec).toBeCloseTo(7, 3)
     expect(advanceableSummary.canAdvanceAll).toBe(true)
+  })
+
+  it('prefers playing peers over a paused host for active reference and computes optimal shared align target', () => {
+    const root = createRootMapping('1:0', 1_000)
+    const members: PeerRoomMemberSnapshot[] = [
+      {
+        memberId: 'host',
+        nickname: 'PausedHost',
+        joinedAt: 1,
+        connected: true,
+        anchor: {
+          mediaTimelineEpoch: '1:0',
+          mediaTime: 100,
+          srvWallMs: 50_000,
+          rate: 1,
+          playing: false,
+          backMarginSec: 30,
+          forwardMarginSec: 20,
+          calibrated: true,
+          referenceRole: 'official',
+          mapping: root,
+        },
+      },
+      {
+        memberId: 'a',
+        nickname: 'A',
+        joinedAt: 2,
+        connected: true,
+        anchor: {
+          mediaTimelineEpoch: '2:0',
+          mediaTime: 110,
+          srvWallMs: 50_000,
+          rate: 1,
+          playing: true,
+          backMarginSec: 30,
+          forwardMarginSec: 5,
+          calibrated: true,
+          referenceRole: 'official',
+          mapping: root,
+        },
+      },
+      {
+        memberId: 'b',
+        nickname: 'B',
+        joinedAt: 3,
+        connected: true,
+        anchor: {
+          mediaTimelineEpoch: '3:0',
+          mediaTime: 118,
+          srvWallMs: 50_000,
+          rate: 1,
+          playing: true,
+          backMarginSec: 30,
+          forwardMarginSec: 4,
+          calibrated: true,
+          referenceRole: 'official',
+          mapping: root,
+        },
+      },
+    ]
+
+    const summary = evaluateRoomSync(members, 'host', 'a', 50_000)
+    expect(summary.playingReferenceMemberId).toBe('a')
+    expect(summary.referenceMemberId).toBe('a')
+    expect(summary.activePlayingCount).toBe(2)
+    expect(summary.slowestContentTime).toBe(110)
+    expect(summary.fastestContentTime).toBe(118)
+    // Shared ceiling is min(110+5, 118+4) = 115 -> with 0.3s cushion target is 114.7.
+    expect(computeSmartRoomAlignTarget(summary)).toEqual({ kind: 'align', targetContentTime: 114.7 })
+
+    // If A and B are already within 0.5s, smart target reports already-aligned.
+    const alignedSummary = evaluateRoomSync(
+      members.map(m => m.memberId === 'b' ? { ...m, anchor: { ...m.anchor!, mediaTime: 110.3 } } : m),
+      'host',
+      'a',
+      50_000,
+    )
+    expect(computeSmartRoomAlignTarget(alignedSummary)).toEqual({ kind: 'already-aligned' })
   })
 })
