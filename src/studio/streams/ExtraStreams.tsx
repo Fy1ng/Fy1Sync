@@ -51,10 +51,11 @@ interface AddStreamDraft {
   problem: unknown
 }
 
-export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, children }: {
+export function ExtraStreams({ adding, onAddingChange, onOpenSearch, primaryRef, safeInsets, children }: {
   /** The "同屏观看" form is open. */
   adding: boolean
   onAddingChange: (adding: boolean) => void
+  onOpenSearch?: () => void
   primaryRef?: React.Ref<HTMLDivElement>
   safeInsets?: StageInsets
   children?: (split: boolean) => React.ReactNode
@@ -392,6 +393,11 @@ export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, c
           initialDraft={savedDraft}
           submitLockRef={submitLockRef}
           onPrepareYoutubeImport={prepareYoutubeImport}
+          onOpenSearch={onOpenSearch ? () => {
+            setSavedDraft(null)
+            onAddingChange(false)
+            onOpenSearch()
+          } : undefined}
           onOpened={(view, closeForm) => {
             applyView(view, true)
             select(view.id)
@@ -462,6 +468,7 @@ function AddStreamForm({
   initialDraft,
   submitLockRef,
   onPrepareYoutubeImport,
+  onOpenSearch,
   onOpened,
 }: {
   full: boolean
@@ -470,6 +477,7 @@ function AddStreamForm({
   initialDraft: AddStreamDraft | null
   submitLockRef: React.MutableRefObject<boolean>
   onPrepareYoutubeImport: (draft: AddStreamDraft) => BrowserImportOpenOptions
+  onOpenSearch?: () => void
   onOpened: (view: StreamSessionView, closeForm: boolean) => void
 }): React.ReactNode {
   const session = useOptionalSession()
@@ -612,7 +620,20 @@ function AddStreamForm({
       event.preventDefault()
       if (!loggingInYoutube) void submitStream()
     }}>
-      <p className="xs-add-title">同屏观看</p>
+      <div className="xs-add-head">
+        <p className="xs-add-title">同屏观看</p>
+        {onOpenSearch && (
+          <button
+            type="button"
+            className="btn-quiet small"
+            disabled={full}
+            onClick={onOpenSearch}
+          >
+            <Icon name="search" />
+            <span>搜索直播间</span>
+          </button>
+        )}
+      </div>
       <Segmented label="同屏布局" value={mode} onChange={onModeChange}
         options={[{ value: 'side-by-side', label: '左右分屏' }, { value: 'stacked', label: '上下分屏' },
           { value: 'custom', label: '自定义' }, { value: 'floating', label: '悬浮窗' }]} />

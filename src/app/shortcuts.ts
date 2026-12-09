@@ -12,6 +12,7 @@ export const SHORTCUT_LABELS = {
   toggleDanmaku: '开关弹幕',
   toggleSidebar: '展开／收起弹幕栏',
   quickDanmaku: '快捷发弹幕',
+  openSearch: '搜索直播间',
   toggleFullscreen: '全屏',
 } as const
 
@@ -25,6 +26,7 @@ export const SHORTCUT_HINTS: Readonly<Partial<Record<ShortcutAction, string>>> =
   nudgeForward: '仅延后解说画面，微调两路相对快慢',
   reloadMain: '重新载入当前主画面直播流',
   quickDanmaku: '弹幕栏收起时呼出右侧快捷浮条；弹幕栏展开时直接聚焦输入框',
+  openSearch: '打开跨平台直播间搜索面板',
 }
 
 export const SHORTCUT_ACTIONS = Object.keys(SHORTCUT_LABELS) as ShortcutAction[]
@@ -45,6 +47,7 @@ export const DEFAULT_SHORTCUTS: ShortcutBindings = {
   toggleDanmaku: ['KeyD'],
   toggleSidebar: ['KeyC'],
   quickDanmaku: ['KeyT'],
+  openSearch: [],
   toggleFullscreen: ['KeyF'],
 }
 

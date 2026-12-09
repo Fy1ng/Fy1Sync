@@ -29,6 +29,7 @@ export function Intake({
   onClose,
   onSchedule,
   onFavorites,
+  onSearch,
   onOpenSettings,
   mode = 'overlay',
   playerPresented = false,
@@ -45,6 +46,7 @@ export function Intake({
   /** Open 赛程, to pick the official broadcast by match. */
   onSchedule: () => void
   onFavorites?: () => void
+  onSearch?: (role: SourceRole | null) => void
   onOpenSettings?: () => void
   /** `window` renders inside the standalone Start Menu window instead of an overlay dialog. */
   mode?: 'overlay' | 'window'
@@ -389,6 +391,13 @@ export function Intake({
             <span>CS2 赛程</span>
             <small>支持一键选择直播间</small>
           </button>
+          {onSearch && (
+            <button type="button" className="intake-find" onClick={() => onSearch(role)}>
+              <Icon name="search" />
+              <span>搜索直播间</span>
+              <small>多平台搜主播和直播</small>
+            </button>
+          )}
           {onFavorites && <button type="button" className="intake-find intake-find-single" onClick={onFavorites}><Icon name="star" /><span>收藏夹</span></button>}
         </div>
 

@@ -1017,6 +1017,8 @@ async function start(): Promise<void> {
       return { ...structuredClone(fixture), collectedAt: Date.now() }
     } : undefined,
     esportsResolve: offlineE2e ? async () => ['93.184.216.34'] : undefined,
+    bilibiliCookieHeader,
+    liveSearchRunner: offlineE2e ? async () => [] : undefined,
     ffmpegPath: () => locateTool('ffmpeg', toolSettings, process.env, toolContext),
     ffprobePath: () => locateTool('ffprobe', toolSettings, process.env, toolContext),
     buffer,
@@ -1225,6 +1227,7 @@ async function start(): Promise<void> {
       else if (url.pathname.startsWith('/buffer/')) response = await buffer.handle(request)
       else if (url.pathname.startsWith('/team-logo/')) response = teamLogoResponse(request, userDataDir, bundledLogoDir)
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
+      else if (url.pathname.startsWith('/search-image/')) response = offlineE2e ? new Response(null, { status: 404 }) : await (backend?.searchImages.response(request) ?? new Response(null, { status: 404 }))
       else if (url.pathname === '/bilibili-emote') response = offlineE2e ? new Response(null, { status: 404 }) : await bilibiliEmoteResponse(request)
       else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/', SECONDARY_POPOUT_PATH, `${SECONDARY_POPOUT_PATH}/`].includes(url.pathname)) {
         response = await serveStatic(new Request(APP_URL, { method: request.method }), { root: clientDir })

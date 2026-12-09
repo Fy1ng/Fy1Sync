@@ -33,6 +33,7 @@ import type { ResolveDouyuRoom } from '../server/platforms/douyuRoom'
 import appPackage from '../package.json'
 import { HuyaOfficialStreamMatcher } from '../server/esports/huyaOfficialMatch'
 import { RelayScheduleService } from '../server/esports/relaySchedule'
+import { LiveSearchService, type PlatformSearchRunner } from '../server/search/service'
 import type { Resolver } from '../server/safeFetch'
 import { DouyuReadCache } from '../server/douyu/readCache'
 import { SavedRoomsStore } from './savedRooms'
@@ -86,6 +87,8 @@ export interface BackendRuntimeOptions {
   roomMetadataCollector?: RoomMetadataCollector
   roomMetadataEnabled?: boolean
   esportsResolve?: Resolver
+  bilibiliCookieHeader?: (url: string) => Promise<string>
+  liveSearchRunner?: PlatformSearchRunner
   onboardingBootstrap?: OnboardingBootstrap
   onDiagnostic?: (event: string, error?: unknown, fields?: Record<string, unknown>) => void
 }
@@ -97,6 +100,10 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     version: appPackage.version, resolve: options.esportsResolve, onEvent: event => api.publish(event) })
   const huyaOfficial = new HuyaOfficialStreamMatcher({ userDataDir: options.userDataDir,
     version: appPackage.version, getSchedule: () => esports.getCs2Schedule() })
+  const liveSearch = new LiveSearchService({
+    bilibiliCookieHeader: options.bilibiliCookieHeader,
+    runner: options.liveSearchRunner,
+  })
   let savedRooms: SavedRoomsStore
   try {
     savedRooms = new SavedRoomsStore(options.userDataDir)
@@ -415,6 +422,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     getStreamTitles: args => esports.getStreamTitles(args),
     setCs2ScheduleFocus: args => esports.setScheduleFocus(args),
     findHuyaOfficialStream: args => huyaOfficial.find(args),
+    searchLiveRooms: args => liveSearch.search(args),
     openAppReleasePage: async args => {
       noArgs(args)
       const url = update.state().releaseUrl
@@ -650,7 +658,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     }))
   }
   return {
-    api, streams, pip, capture, automations, insights, watch, roomImages,
+    api, streams, pip, capture, automations, insights, watch, roomImages, searchImages: liveSearch.images,
     stopCasting: (): Promise<void> => cast ? cast.stop().then(() => undefined) : Promise.resolve(),
     observeFixtureLotteryConnection: (target: string, connected: boolean) => lottery.connection(target, connected),
     observeFixture: (message: Parameters<DanmakuFeatures['observe']>[0]) => {
@@ -662,6 +670,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       if (pendingSystemNoticeTimer) { clearTimeout(pendingSystemNoticeTimer); pendingSystemNoticeTimer = undefined }
       pendingSystemNotices.length = 0
       lottery.dispose()
+      liveSearch.dispose()
       savedRoomsMonitor.dispose()
       await watch.dispose()
       if (!options.gatewayCoordinator) gatewayCoordinator.dispose()

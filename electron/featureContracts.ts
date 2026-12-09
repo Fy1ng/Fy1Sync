@@ -21,7 +21,18 @@ import type { ClientToServerMessage } from '../sync-relay/protocol'
 import type { PeerSyncTransportStatus } from './peerSyncService'
 import type { WindowState } from './contracts'
 import type { OnboardingBootstrap } from './onboardingBootstrap'
+import type { LiveSearchRequest, LiveSearchResponse } from '../server/search/types'
 export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
+export type {
+  LiveSearchItem,
+  LiveSearchPlatform,
+  LiveSearchPlatformErrorCode,
+  LiveSearchPlatformState,
+  LiveSearchRequest,
+  LiveSearchResponse,
+  LiveSearchStatus,
+} from '../server/search/types'
+export { SEARCH_PLATFORMS } from '../server/search/types'
 
 export type SecondaryPopoutWindowControlAction = 'minimize' | 'toggle-maximize' | 'exit-fullscreen' | 'close'
 
@@ -74,6 +85,7 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   /** The event 赛程 shows, as a Liquipedia path; its missing crests are fetched next. */
   setCs2ScheduleFocus: { args: { eventPath: string | null }; result: { updated: true } }
   findHuyaOfficialStream: { args: HuyaOfficialLookupInput; result: HuyaOfficialMatch | null }
+  searchLiveRooms: { args: LiveSearchRequest; result: LiveSearchResponse }
   listSavedRooms: { args: undefined; result: SavedRoom[] }
   saveRoom: { args: SaveRoomInput; result: SavedRoom }
   setSavedRoomNotify: { args: { id: string; notify: boolean }; result: SavedRoom }
@@ -145,7 +157,7 @@ export type FeatureMethod = keyof FeatureMethods
 /** One whitelist shared by preload and the feature dispatcher. */
 export const FEATURE_METHODS = [
   ...BACKEND_METHODS,
-  'getCs2Schedule', 'openLiquipediaVerification', 'refreshCs2ScheduleAfterVerification', 'getStreamTitles', 'setCs2ScheduleFocus', 'findHuyaOfficialStream',
+  'getCs2Schedule', 'openLiquipediaVerification', 'refreshCs2ScheduleAfterVerification', 'getStreamTitles', 'setCs2ScheduleFocus', 'findHuyaOfficialStream', 'searchLiveRooms',
   'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
   'activateDouyuRoom', 'getDanmakuFeatures', 'setDanmakuPreferences', 'setMessageAffixes',
   'queryDanmakuHistory', 'queryDanmakuFavorites', 'addDanmakuFavorite', 'updateDanmakuFavorite', 'removeDanmakuFavorite',
