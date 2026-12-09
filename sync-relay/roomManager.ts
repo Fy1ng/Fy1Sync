@@ -76,7 +76,8 @@ const DEFAULTS = {
   createRateWindowMs: 60_000,
   maxCreatesPerWindow: 10,
   joinFailRateWindowMs: 60_000,
-  maxJoinFailuresPerWindow: 15,
+  /** Tighter per-IP miss budget to mitigate brute-force guessing on numeric room codes. */
+  maxJoinFailuresPerWindow: 8,
   maxRateLimitBuckets: 10_000,
 }
 

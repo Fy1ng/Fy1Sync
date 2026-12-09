@@ -229,7 +229,7 @@ export class PeerSyncController {
     this.nickname = nick
     saveNickname(nick)
     this.error = null
-    this.statusText = '正在连接对时服务…'
+    this.statusText = '正在连接同步服务…'
     this.notify()
 
     const connected = await this.ensureConnected()
@@ -243,7 +243,7 @@ export class PeerSyncController {
     if (this.disposed) return false
     const code = normalizeRoomCode(rawCode)
     if (!code) {
-      this.error = '请输入 6 位有效房间码'
+      this.error = '请输入 6 位数字房间码'
       this.notify()
       return false
     }
@@ -301,7 +301,7 @@ export class PeerSyncController {
     const summary = this.snapshotValue.summary
     const self = summary.members.find(m => m.isSelf)
     if (!self || self.contentTime === null || summary.referenceContentTime === null) {
-      this.statusText = '尚未完成对时标定，请稍候或使用「打标对齐」'
+      this.statusText = '尚未完成同步标定，请稍候或使用「打标对齐」'
       this.notify()
       return
     }
@@ -519,7 +519,7 @@ export class PeerSyncController {
     if (this.disposed) return false
     if (!result.ok) {
       this.connectionState = 'error'
-      this.error = result.message || '无法连接好友对时服务'
+      this.error = result.message || '无法连接好友同步服务'
       this.notify()
       return false
     }
@@ -810,7 +810,7 @@ export class PeerSyncController {
     const reading = this.session.peerPlaybackReading()
     if (!reading || !reading.playing) {
       if (!silent) {
-        this.statusText = '请先保持直播画面播放后再尝试画面对时'
+        this.statusText = '请先保持直播画面播放后再尝试画面同步'
         this.notify()
       }
       return
@@ -954,9 +954,9 @@ export class PeerSyncController {
   }
 
   private reportFingerprintFailure(silent: boolean, message: string): void {
-    if (!silent) this.statusText = this.mapping ? '画面复核未通过，已保留当前对时基准' : message
+    if (!silent) this.statusText = this.mapping ? '画面复核未通过，已保留当前同步基准' : message
     else if (!this.mapping && this.statusText === TIMELINE_RECHECK_STATUS) {
-      this.statusText = '播源时间轴发生跳变，请重新进行画面对时或使用「打标对齐」'
+      this.statusText = '播源时间轴发生跳变，请重新进行画面同步或使用「打标对齐」'
     }
   }
 
@@ -1017,7 +1017,7 @@ export class PeerSyncController {
         }
       } else {
         this.mapping = candidate
-        this.statusText = '已通过共同画面完成对时标定'
+        this.statusText = '已通过共同画面完成同步标定'
         await this.publishAnchorNow()
       }
     } catch {
@@ -1058,7 +1058,7 @@ export class PeerSyncController {
     )
     this.lastLocalMark = null
     this.lastRemoteMark = null
-    this.statusText = '已通过打标完成对时标定'
+    this.statusText = '已通过打标完成同步标定'
     void this.publishAnchorNow()
   }
 

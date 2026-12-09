@@ -373,10 +373,10 @@ describe('PeerSyncController fingerprint calibration', () => {
       const manual = sent.findLast(msg => msg.type === 'request_fingerprint')!
       emit({ ...response, requestId: manual.requestId, ok: false, reason: 'short-window' })
       expect(controller.snapshot.calibrated).toBe(true)
-      expect(controller.snapshot.statusText).toContain('已保留当前对时基准')
+      expect(controller.snapshot.statusText).toContain('已保留当前同步基准')
     } else {
       expect(controller.snapshot.calibrated).toBe(false)
-      expect(controller.snapshot.statusText).toContain('请重新进行画面对时')
+      expect(controller.snapshot.statusText).toContain('请重新进行画面同步')
     }
   })
 
@@ -477,8 +477,11 @@ describe('PeerSyncController two-peer workflow', () => {
 
     expect(await ctrlA.createRoom('房主A')).toBe(true)
     const code = ctrlA.snapshot.roomCode!
-    expect(code).toHaveLength(6)
+    expect(code).toMatch(/^[2-9]{6}$/)
     expect(ctrlA.snapshot.calibrated).toBe(true)
+
+    expect(await ctrlB.joinRoom('12A456', '好友B')).toBe(false)
+    expect(ctrlB.snapshot.error).toBe('请输入 6 位数字房间码')
 
     expect(await ctrlB.joinRoom(code, '好友B')).toBe(true)
     expect(ctrlB.snapshot.inRoom).toBe(true)

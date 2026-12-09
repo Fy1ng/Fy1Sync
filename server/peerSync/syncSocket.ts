@@ -76,10 +76,10 @@ export function createPeerSyncSocket(raw: string, options: PeerSyncSocketOptions
   const url = new URL(raw)
   const loopback = isLoopbackHostname(url.hostname)
   if (url.username || url.password || url.search || url.hash || url.pathname !== SYNC_WS_PATH) {
-    throw new Error('对时服务地址不在允许范围内')
+    throw new Error('同步服务地址不在允许范围内')
   }
   if (url.protocol !== 'wss:' && !(url.protocol === 'ws:' && loopback && Boolean(url.port))) {
-    throw new Error('对时服务仅支持加密连接或本地回环测试')
+    throw new Error('同步服务仅支持加密连接或本地回环测试')
   }
   if (options.offlineE2e && !loopback) {
     throw new Error('默认离线测试禁止非环回 WebSocket 连接')
@@ -105,12 +105,12 @@ export function createPeerSyncSocket(raw: string, options: PeerSyncSocketOptions
     clearDeadline()
     const settle = settleAttempt
     settleAttempt = undefined
-    settle?.(new Error('对时连接已释放'))
+    settle?.(new Error('同步连接已释放'))
     const owned = dispatcher
     dispatcher = undefined
     if (owned) void owned.destroy().catch(() => {})
   }
-  const fail = (message = '无法连接好友对时服务，请检查网络设置') => {
+  const fail = (message = '无法连接好友同步服务，请检查网络设置') => {
     if (stopped) return
     stopped = true
     try { transport?.close() } catch { /* ignore */ }
@@ -126,7 +126,7 @@ export function createPeerSyncSocket(raw: string, options: PeerSyncSocketOptions
       set.add(listener)
     },
     send(data: string) {
-      if (stopped || !opened || !transport) throw new Error('对时连接尚未就绪')
+      if (stopped || !opened || !transport) throw new Error('同步连接尚未就绪')
       transport.send(data)
     },
     close(code = 1000, reason = '') {
@@ -138,7 +138,7 @@ export function createPeerSyncSocket(raw: string, options: PeerSyncSocketOptions
     },
   }
 
-  timer = setTimeout(() => fail('连接好友对时服务超时'), timeoutMs)
+  timer = setTimeout(() => fail('连接好友同步服务超时'), timeoutMs)
 
   void (async () => {
     if (loopback) {
@@ -154,7 +154,7 @@ export function createPeerSyncSocket(raw: string, options: PeerSyncSocketOptions
         throw new Error('系统代理类型不受支持')
       }
       clearDeadline()
-      timer = setTimeout(() => fail('连接好友对时服务超时'), timeoutMs)
+      timer = setTimeout(() => fail('连接好友同步服务超时'), timeoutMs)
       const checkTarget = new URL(url.href)
       checkTarget.protocol = 'https:'
       const host = url.hostname.replace(/^\[|\]$/g, '')
@@ -165,7 +165,7 @@ export function createPeerSyncSocket(raw: string, options: PeerSyncSocketOptions
         routeUsesRemoteDns(route),
       )
       if (stopped) return
-      if (!check.ok) throw new Error('对时服务地址校验失败')
+      if (!check.ok) throw new Error('同步服务地址校验失败')
       dispatcher = route.kind === 'direct'
         ? createPinnedDispatcher(host, check.addresses)
         : createProxyDispatcher(route, timeoutMs)
@@ -179,7 +179,7 @@ export function createPeerSyncSocket(raw: string, options: PeerSyncSocketOptions
 
   function openWithDispatcher(activeDispatcher: Dispatcher | undefined): Promise<unknown> {
     clearDeadline()
-    timer = setTimeout(() => fail('连接好友对时服务超时'), timeoutMs + 200)
+    timer = setTimeout(() => fail('连接好友同步服务超时'), timeoutMs + 200)
     return new Promise<unknown>(resolve => {
       settleAttempt = resolve
       const socket = new WebSocket(url.href, activeDispatcher ? { dispatcher: activeDispatcher } : undefined)
@@ -198,11 +198,11 @@ export function createPeerSyncSocket(raw: string, options: PeerSyncSocketOptions
       socket.addEventListener('error', event => {
         if (stopped || transport !== socket) return
         if (opened) fail()
-        else resolve((event as { error?: unknown }).error ?? new Error('对时连接建立失败'))
+        else resolve((event as { error?: unknown }).error ?? new Error('同步连接建立失败'))
       })
       socket.addEventListener('close', event => {
         if (stopped || transport !== socket) return
-        if (!opened) { resolve(new Error('对时连接建立失败')); return }
+        if (!opened) { resolve(new Error('同步连接建立失败')); return }
         stopped = true
         release()
         emit('close', {

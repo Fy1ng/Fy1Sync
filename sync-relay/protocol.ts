@@ -12,8 +12,11 @@ export const SYNC_WS_PATH = '/v1/sync'
 export const SYNC_CLOSE_PROTOCOL_UNSUPPORTED = 4001
 
 export const ROOM_CODE_LENGTH = 6
-/** 31 unambiguous uppercase characters (excludes 0/O/1/I/L). */
-export const ROOM_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'
+/** 8 digits (`2-9`) for newly created numeric room codes; stays compatible with existing v1 clients. */
+export const ROOM_CODE_ALPHABET = '23456789'
+/** Legacy v1 alphanumeric alphabet accepted during transition alongside standard 6-digit numeric codes. */
+export const LEGACY_ROOM_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'
+const NUMERIC_ROOM_CODE_PATTERN = /^[0-9]+$/
 
 export const MAX_ROOM_MEMBERS = 16
 export const MAX_NICKNAME_LENGTH = 24
@@ -182,10 +185,11 @@ function safeId(value: unknown, maxLen = MAX_ID_LENGTH): value is string {
 
 export function normalizeRoomCode(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
-  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+  const cleaned = raw.trim().replace(/[\s-]+/g, '').toUpperCase()
   if (cleaned.length !== ROOM_CODE_LENGTH) return null
+  if (NUMERIC_ROOM_CODE_PATTERN.test(cleaned)) return cleaned
   for (const ch of cleaned) {
-    if (!ROOM_CODE_ALPHABET.includes(ch)) return null
+    if (!LEGACY_ROOM_CODE_ALPHABET.includes(ch)) return null
   }
   return cleaned
 }

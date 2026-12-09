@@ -81,6 +81,17 @@ describe('SyncRelayServer', () => {
     const created = await a.nextMessage()
     expect(created.type).toBe('room_joined')
     if (created.type !== 'room_joined') return
+    expect(created.roomCode).toMatch(/^[2-9]{6}$/)
+
+    // Valid 6-digit numeric code with leading zero passes protocol parsing and returns room-not-found (not invalid-message).
+    b.ws.send(JSON.stringify({ type: 'join_room', roomCode: '012345', nickname: 'Bob' }))
+    const notFound = await b.nextMessage()
+    expect(notFound).toMatchObject({ type: 'error', code: 'room-not-found' })
+
+    // Mixed invalid code is rejected at protocol layer.
+    b.ws.send(JSON.stringify({ type: 'join_room', roomCode: '12A456', nickname: 'Bob' }))
+    const invalidCode = await b.nextMessage()
+    expect(invalidCode).toMatchObject({ type: 'error', code: 'invalid-message' })
 
     b.ws.send(JSON.stringify({ type: 'join_room', roomCode: created.roomCode, nickname: 'Bob' }))
     const joined = await b.nextMessage()

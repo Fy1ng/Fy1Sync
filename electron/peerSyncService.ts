@@ -88,7 +88,7 @@ export class PeerSyncService {
     try {
       socket = this.createSocket(this.endpoint)
     } catch (err) {
-      const message = err instanceof Error ? err.message : '无法建立好友对时连接'
+      const message = err instanceof Error ? err.message : '无法建立好友同步连接'
       this.setStatus('error', message)
       return Promise.resolve(this.status())
     }
@@ -98,7 +98,7 @@ export class PeerSyncService {
       const timer = setTimeout(() => {
         if (this.socket !== socket) return
         this.closeSocketSilent()
-        this.setStatus('error', '连接好友对时服务超时')
+        this.setStatus('error', '连接好友同步服务超时')
         finish()
       }, 12_500)
 
@@ -142,7 +142,7 @@ export class PeerSyncService {
           return
         }
         if (parsed.type === 'error' && parsed.code === 'protocol-unsupported') {
-          this.setStatus('incompatible', parsed.message || '好友对时协议已升级，请更新 Fy1Sync 后再试')
+          this.setStatus('incompatible', parsed.message || '好友同步协议已升级，请更新 Fy1Sync 后再试')
           this.emit({ kind: 'message', message: parsed })
           finish()
           return
@@ -153,7 +153,7 @@ export class PeerSyncService {
       socket.addEventListener('error', event => {
         if (this.socket !== socket || this.disposed) return
         if (this.state !== 'incompatible') {
-          this.setStatus('error', event.message || '无法连接好友对时服务')
+          this.setStatus('error', event.message || '无法连接好友同步服务')
         }
       })
 
@@ -161,7 +161,7 @@ export class PeerSyncService {
         if (this.socket !== socket) return
         this.socket = null
         if (event.code === SYNC_CLOSE_PROTOCOL_UNSUPPORTED) {
-          this.setStatus('incompatible', '好友对时协议已升级，请更新 Fy1Sync 后再试')
+          this.setStatus('incompatible', '好友同步协议已升级，请更新 Fy1Sync 后再试')
         } else if (this.state !== 'incompatible' && this.state !== 'disconnected') {
           if (this.intentionalDisconnect) {
             this.setStatus('disconnected', null)
@@ -170,7 +170,7 @@ export class PeerSyncService {
           } else {
             // Unsolicited remote closes (including 1001/1012 restarts or unexpected clean closes)
             // must surface as 'error' so active rooms automatically reconnect.
-            const message = event.reason || '与好友对时服务断开连接'
+            const message = event.reason || '与好友同步服务断开连接'
             this.setStatus('error', message)
           }
         }
@@ -184,17 +184,17 @@ export class PeerSyncService {
 
   send(raw: unknown): { sent: boolean; error?: string } {
     if (this.disposed || this.state !== 'connected' || !this.socket) {
-      return { sent: false, error: '对时连接尚未就绪' }
+      return { sent: false, error: '同步连接尚未就绪' }
     }
     const validated = parseClientMessage(raw)
     if (!validated || validated.type === 'hello') {
-      return { sent: false, error: '无效的对时指令' }
+      return { sent: false, error: '无效的同步指令' }
     }
     try {
       this.socket.send(JSON.stringify(validated))
       return { sent: true }
     } catch {
-      return { sent: false, error: '对时消息发送失败' }
+      return { sent: false, error: '同步消息发送失败' }
     }
   }
 

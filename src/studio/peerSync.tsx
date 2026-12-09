@@ -1,5 +1,5 @@
 /**
- * Dock control and native Popover panel for Peer Synchronization ("好友对时").
+ * Dock control and native Popover panel for Peer Synchronization ("好友同步").
  *
  * Follows Studio visual rules: compact smoked-glass pill next to AutoAlign,
  * plain Chinese status copy, no algorithm jargon, no custom relay address UI in MVP,
@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Session } from '../app/session'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { normalizeRoomCode, ROOM_CODE_LENGTH } from '../../sync-relay/protocol'
 import { loadSavedNickname, PeerSyncController, type PeerSyncControllerSnapshot } from '../sync/peerSyncController'
 import type { MemberSyncEvaluation } from '../sync/peerSyncModel'
 import { Icon, Popover, Switch, usePopover } from './kit'
@@ -116,7 +117,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
         : 'active'
 
   const pillLabel = !state.inRoom
-    ? '好友对时'
+    ? '好友同步'
     : sessionSnap.peerWait
       ? `等待 ${Math.ceil(sessionSnap.peerWait.remainingSeconds)}s`
       : selfEval?.status === 'aligned'
@@ -145,10 +146,15 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
     }
   }
 
+  const normalizedCode = normalizeRoomCode(codeDraft)
+  const compactCode = codeDraft.replace(/[\s-]+/g, '')
+  const invalidCodeDraft = compactCode.length > 0 && !normalizedCode
+    && (compactCode.length >= ROOM_CODE_LENGTH || !/^[0-9A-Za-z]+$/.test(compactCode))
+
   const handleJoin = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
-    if (!controller) return
-    await controller.joinRoom(codeDraft, nickDraft)
+    if (!controller || !normalizedCode) return
+    await controller.joinRoom(normalizedCode, nickDraft)
   }
 
   return (
@@ -158,17 +164,17 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
         className="peer-sync-trigger"
         data-state={pillState}
         {...pop.trigger}
-        title="好友同步对时"
+        title="好友同步"
       >
         <Icon name="users" />
         <span className="peer-sync-label">{pillLabel}</span>
       </button>
 
-      <Popover {...pop.popover} className="peer-sync-pop" label="好友同步对时">
+      <Popover {...pop.popover} className="peer-sync-pop" label="好友同步">
         {!state.inRoom ? (
           <div className="peer-sync-lobby">
             <div className="peer-sync-head">
-              <strong>好友同步对时</strong>
+              <strong>好友同步</strong>
               <span className="muted">免登录 · 房间码加入</span>
             </div>
 
@@ -188,7 +194,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
               disabled={!controller || state.connectionState === 'connecting'}
               onClick={() => void handleCreate()}
             >
-              {state.connectionState === 'connecting' ? '正在连接…' : '创建对时房间'}
+              {state.connectionState === 'connecting' ? '正在连接…' : '创建同步房间'}
             </button>
 
             <div className="menu-rule" />
@@ -196,19 +202,22 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
             <form className="peer-sync-join" onSubmit={event => void handleJoin(event)}>
               <input
                 value={codeDraft}
-                maxLength={8}
-                placeholder="输入 6 位房间码"
+                inputMode="numeric"
+                maxLength={16}
+                placeholder="输入 6 位数字房间码"
                 aria-label="房间码"
                 onChange={event => setCodeDraft(event.target.value.toUpperCase())}
               />
               <button
                 type="submit"
                 className="btn-quiet"
-                disabled={!controller || state.connectionState === 'connecting' || codeDraft.trim().length < 6}
+                disabled={!controller || state.connectionState === 'connecting' || !normalizedCode}
               >
                 加入
               </button>
             </form>
+
+            {invalidCodeDraft && <p className="form-error">请输入 6 位数字房间码</p>}
 
             {state.error && <p className="form-error">{state.error}</p>}
             {state.statusText && !state.error && <p className="menu-meta">{state.statusText}</p>}
@@ -232,10 +241,10 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
             </div>
 
             {state.dualStreamNotAlignedHint && (
-              <p className="note-warn">建议先用中间「自动对齐」对齐本机画面与解说，再与好友对时</p>
+              <p className="note-warn">建议先用中间「自动对齐」对齐本机画面与解说，再与好友同步</p>
             )}
             {!state.localHasSource && (
-              <p className="menu-meta">请先载入一路或两路直播画面开始对时</p>
+              <p className="menu-meta">请先载入一路或两路直播画面开始同步</p>
             )}
 
             <ul className="peer-sync-members" aria-label="房间成员">

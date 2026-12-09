@@ -413,7 +413,7 @@ export class SyncRelayServer {
         this.send(session.socket, {
           type: 'error',
           code: 'protocol-unsupported',
-          message: '好友对时协议已升级，请更新 Fy1Sync 后再试',
+          message: '好友同步协议已升级，请更新 Fy1Sync 后再试',
           minVersion: SYNC_MIN_PROTOCOL_VERSION,
           maxVersion: SYNC_MAX_PROTOCOL_VERSION,
         })

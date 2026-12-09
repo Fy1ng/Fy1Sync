@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { RoomManager } from './roomManager'
-import { ROOM_CODE_ALPHABET, ROOM_CODE_LENGTH, type PeerAnchorPayload } from './protocol'
+import {
+  LEGACY_ROOM_CODE_ALPHABET,
+  normalizeRoomCode,
+  ROOM_CODE_ALPHABET,
+  ROOM_CODE_LENGTH,
+  type PeerAnchorPayload,
+} from './protocol'
 
 function sampleAnchor(overrides: Partial<PeerAnchorPayload> = {}): PeerAnchorPayload {
   return {
@@ -19,7 +25,7 @@ function sampleAnchor(overrides: Partial<PeerAnchorPayload> = {}): PeerAnchorPay
 }
 
 describe('RoomManager', () => {
-  it('creates rooms with unambiguous 6-char codes and enforces create rate limits', () => {
+  it('creates rooms with pure numeric 6-digit codes compatible with v1 clients and enforces create rate limits', () => {
     let clock = 1_000
     const manager = new RoomManager({ now: () => clock, maxCreatesPerWindow: 2, createRateWindowMs: 10_000 })
 
@@ -27,7 +33,11 @@ describe('RoomManager', () => {
     expect(r1.ok).toBe(true)
     if (!r1.ok) return
     expect(r1.value.roomCode).toHaveLength(ROOM_CODE_LENGTH)
-    for (const ch of r1.value.roomCode) expect(ROOM_CODE_ALPHABET).toContain(ch)
+    expect(r1.value.roomCode).toMatch(/^[2-9]{6}$/)
+    for (const ch of r1.value.roomCode) {
+      expect(ROOM_CODE_ALPHABET).toContain(ch)
+      expect(LEGACY_ROOM_CODE_ALPHABET).toContain(ch)
+    }
     expect(r1.value.state.hostId).toBe(r1.value.memberId)
 
     const r2 = manager.createRoom('玩家B', 'client-1')
@@ -145,5 +155,25 @@ describe('RoomManager', () => {
     if (!created.ok) throw new Error('expected room')
     expect(manager.matchesMemberToken(created.value.roomCode, created.value.memberId, created.value.reconnectToken)).toBe(true)
     expect(manager.matchesMemberToken(created.value.roomCode, created.value.memberId, 'wrong-token')).toBe(false)
+  })
+
+  it('normalizes 6-digit numeric codes (including leading zeros and separators), keeps legacy v1 codes, and rejects malformed inputs', () => {
+    expect(normalizeRoomCode('234567')).toBe('234567')
+    expect(normalizeRoomCode('012345')).toBe('012345')
+    expect(normalizeRoomCode(' 012-345 ')).toBe('012345')
+    expect(normalizeRoomCode('234 567')).toBe('234567')
+    expect(normalizeRoomCode('K7M3P9')).toBe('K7M3P9')
+    expect(normalizeRoomCode('k7m-3p9')).toBe('K7M3P9')
+
+    expect(normalizeRoomCode('12A456')).toBeNull()
+    expect(normalizeRoomCode('0O1IL2')).toBeNull()
+    expect(normalizeRoomCode('1234567')).toBeNull()
+    expect(normalizeRoomCode('12345')).toBeNull()
+    expect(normalizeRoomCode('房间码123456')).toBeNull()
+    expect(normalizeRoomCode('123456!')).toBeNull()
+    expect(normalizeRoomCode('12345!')).toBeNull()
+    expect(normalizeRoomCode('１２３４５６')).toBeNull()
+    expect(normalizeRoomCode(123456)).toBeNull()
+    expect(normalizeRoomCode('   ---   ')).toBeNull()
   })
 })
