@@ -38,6 +38,8 @@ describe('frame-matching-only alignment menu and Huya official fallback prompt',
     fireEvent.click(screen.getByRole('button', { name: '跳过' }))
     fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
     expect(screen.queryByText('基础模式')).toBeNull()
+    expect(screen.queryByRole('button', { name: '仅测量' })).toBeNull()
+    expect(screen.getByRole('button', { name: '调整匹配区域' })).toBeInTheDocument()
     expect(screen.getByText(/两路需有相同视角/)).toBeInTheDocument()
   })
 

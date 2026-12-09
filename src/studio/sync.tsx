@@ -335,16 +335,11 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
         <div className="menu-rule" />
         <div className="menu-meta" role="status"><p>两路需有相同视角，可在「画面匹配」设置中调整范围</p>
           <p>{session.frameSyncStatus}</p></div>
-        <div className="row-split">
-          <button type="button" className="btn-quiet" disabled={busy || !bothReady} onClick={() => void session.measureOnce()}>
-            仅测量
+        {settings.recognitionMode === 'frame-hash' && onOpenFrameSettings && (
+          <button type="button" className="btn-quiet" onClick={() => { menu.close(); onOpenFrameSettings() }}>
+            调整匹配区域
           </button>
-          {settings.recognitionMode === 'frame-hash' && onOpenFrameSettings && (
-            <button type="button" className="btn-quiet" onClick={() => { menu.close(); onOpenFrameSettings() }}>
-              调整匹配区域
-            </button>
-          )}
-        </div>
+        )}
 
         {result && (
           <p className="menu-meta">
