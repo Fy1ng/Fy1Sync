@@ -1,89 +1,89 @@
 import { expect, launchApplication, test } from './electron'
 import { openSettings } from './helpers'
+import type { Page } from '@playwright/test'
 
-test('取流网络默认开放, 可配置并在重启后保留', async () => {
+async function dismissOnboarding(page: Page): Promise<void> {
+  const skip = page.getByRole('button', { name: '跳过引导', exact: true })
+  if (await skip.isVisible({ timeout: 1_500 }).catch(() => false)) {
+    await skip.click()
+    await expect(skip).toBeHidden()
+  }
+}
+
+test('网络设置精简自动保存，并在重启后保留', async () => {
   const running = await launchApplication('network-freedom')
   try {
+    await dismissOnboarding(running.page)
     const settings = await openSettings(running.page, '网络')
     await expect(settings.getByRole('combobox', { name: '取流连接方式' })).toBeEnabled()
-    await expect(settings.getByRole('button', { name: '保存取流网络设置' })).toBeDisabled()
-    await expect(settings.getByRole('switch', { name: '校验取流服务器证书' })).not.toBeChecked()
-    await expect(settings.getByRole('switch', { name: '校验 HTTPS 代理证书' })).not.toBeChecked()
-    await expect(settings.getByRole('switch', { name: '允许媒体访问本机和局域网' })).toBeChecked()
-    await expect(settings.getByRole('spinbutton', { name: '请求超时秒数' })).toHaveValue('0')
+    await expect(settings.getByRole('button', { name: '保存取流网络设置' })).toHaveCount(0)
+    await expect(settings.getByRole('switch', { name: /^低延迟本地缓冲/ })).toHaveCount(0)
+    await expect(settings.getByRole('switch', { name: '校验取流服务器证书' })).toHaveCount(0)
+    await expect(settings.getByRole('spinbutton', { name: '请求超时秒数' })).toHaveCount(0)
+
+    // 展开高级选项核对默认开关
+    await settings.getByText('高级选项', { exact: true }).click()
+    await expect(settings.getByRole('switch', { name: /^代理连接失败后允许直连/ })).not.toBeChecked()
+    await expect(settings.getByRole('switch', { name: /^允许媒体访问本机和局域网/ })).toBeChecked()
+
+    // 切换开关立即自动保存
     await settings.getByRole('switch', { name: /^国内平台直接连接/ }).locator('..').click()
     await expect.poll(async () => running.page.evaluate(async () => {
       const state = await window.streamSyncer!.invoke('getNetworkPreferences', undefined)
       return state.ok ? state.value.domesticRouting : null
-    })).toBe('direct')
+    })).toBe('system')
+
+    await settings.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ }).locator('..').click()
+    await settings.getByRole('switch', { name: /^代理连接失败后允许直连/ }).locator('..').click()
+
+    // 切换自定义代理并填写地址后失焦自动保存
     await settings.getByRole('combobox', { name: '取流连接方式' }).selectOption('custom')
-    await settings.getByRole('textbox', { name: '取流代理地址' }).fill('http://127.0.0.1:17890')
-    await settings.getByText('校验取流服务器证书', { exact: true }).click()
-    await expect(settings.getByRole('switch', { name: '校验取流服务器证书' })).toBeChecked()
-    await settings.getByRole('spinbutton', { name: '请求超时秒数' }).fill('30')
-    await settings.getByRole('spinbutton', { name: '重定向次数' }).fill('12')
-    await settings.getByRole('spinbutton', { name: '同屏直播数量上限' }).fill('300')
-    await settings.getByRole('textbox', { name: '来源地址' }).fill('https://media.invalid:8443/live')
-    await settings.getByRole('textbox', { name: '来源请求头' }).fill('Authorization: Bearer synthetic-test-only')
-    await settings.getByText('校验该来源服务器证书', { exact: true }).click()
-    await settings.getByRole('button', { name: '保存取流网络设置' }).click()
-    await expect(settings.getByText('网络设置已保存', { exact: true })).toBeVisible()
+    const proxyInput = settings.getByRole('textbox', { name: '取流代理地址' })
+    await proxyInput.fill('http://127.0.0.1:17890')
+    await proxyInput.press('Enter')
+    await expect(settings.getByText('已自动保存', { exact: true })).toBeVisible()
     await expect.poll(async () => running.page.evaluate(async () => {
       const state = await window.streamSyncer!.invoke('getNetworkPreferences', undefined)
       return state.ok ? state.value.media : null
-    })).toMatchObject({ routing: 'custom', proxyUrl: 'http://127.0.0.1:17890', verifyTls: true, verifyProxyTls: false,
-      allowPrivate: true, requestTimeoutMs: 30000, maxRedirects: 12, maxExtraStreams: 300,
-      sourceRules: [{ origin: 'https://media.invalid:8443', headers: { Authorization: 'Bearer synthetic-test-only' }, verifyTls: false, verifyProxyTls: true }] })
+    })).toMatchObject({
+      routing: 'custom',
+      proxyUrl: 'http://127.0.0.1:17890',
+      twitchDirectSegments: true,
+      fallbackDirect: true,
+      allowPrivate: true,
+    })
+
+    // 重启应用后核对全部已自动保存的配置
     await running.restart()
     const restored = await openSettings(running.page, '网络')
-    await expect(restored.getByRole('combobox', { name: '取流连接方式' })).toBeEnabled()
-    await expect(restored.getByRole('button', { name: '保存取流网络设置' })).toBeDisabled()
-    await expect(restored.getByRole('switch', { name: /^国内平台直接连接/ })).not.toBeChecked()
     await expect(restored.getByRole('combobox', { name: '取流连接方式' })).toHaveValue('custom')
+    await expect(restored.getByRole('switch', { name: /^国内平台直接连接/ })).not.toBeChecked()
     await expect(restored.getByRole('textbox', { name: '取流代理地址' })).toHaveValue('http://127.0.0.1:17890')
-    await expect(restored.getByRole('switch', { name: '校验取流服务器证书' })).toBeChecked()
-    await expect(restored.getByRole('spinbutton', { name: '请求超时秒数' })).toHaveValue('30')
-    await expect(restored.getByRole('spinbutton', { name: '重定向次数' })).toHaveValue('12')
-    await expect(restored.getByRole('spinbutton', { name: '同屏直播数量上限' })).toHaveValue('300')
-    await expect(restored.getByRole('button', { name: '编辑来源 https://media.invalid:8443' })).toBeVisible()
-    await expect(restored.getByText('Bearer synthetic-test-only', { exact: true })).toHaveCount(0)
+    await expect(restored.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })).toBeChecked()
+    await restored.getByText('高级选项', { exact: true }).click()
+    await expect(restored.getByRole('switch', { name: /^代理连接失败后允许直连/ })).toBeChecked()
+    await expect(restored.getByRole('switch', { name: /^允许媒体访问本机和局域网/ })).toBeChecked()
     await running.page.screenshot({ path: '.runtime-cache/media-network-settings.png' })
-    await restored.getByRole('button', { name: '保存取流网络设置' }).scrollIntoViewIfNeeded()
-    await running.page.screenshot({ path: '.runtime-cache/media-source-rules.png' })
   } finally { await running.close() }
 })
 
-test('网络草稿在 Esc、背景关闭和切页时先确认，非法来源保留编辑内容', async () => {
-  const running = await launchApplication('network-draft-leaving')
+test('网络设置校验非法代理地址不落盘，且切页与关闭不再弹窗拦截', async () => {
+  const running = await launchApplication('network-auto-save-validation')
   try {
+    await dismissOnboarding(running.page)
     const settings = await openSettings(running.page, '网络')
-    const origin = settings.getByRole('textbox', { name: '来源地址' })
-    await origin.fill('invalid-source')
-    await origin.press('Escape')
-    const confirm = settings.getByRole('alertdialog', { name: '未保存的网络设置' })
-    await expect(confirm).toBeVisible()
-    await expect(settings).toBeVisible()
-    await confirm.getByRole('button', { name: '继续编辑' }).click()
-    await expect(origin).toHaveValue('invalid-source')
-    await running.page.mouse.click(1, 1)
-    await expect(confirm).toBeVisible()
-    await expect(settings).toBeVisible()
-    await confirm.getByRole('button', { name: '保存', exact: true }).click()
-    await expect(confirm).not.toBeVisible()
-    await expect(settings.getByRole('alert')).toContainText('请输入有效的 HTTP/HTTPS 来源')
-    await expect(origin).toHaveValue('invalid-source')
-    await origin.fill('https://media.invalid/live')
+    const ytProxy = settings.getByRole('textbox', { name: 'YouTube 专用代理地址' })
+    await ytProxy.fill('socks4://127.0.0.1:1080')
+    await ytProxy.press('Enter')
+    await expect(settings.getByRole('alert')).toContainText('请检查 YouTube 专用代理地址')
+    await expect(ytProxy).toHaveValue('socks4://127.0.0.1:1080')
+    const savedBefore = await running.page.evaluate(async () => window.streamSyncer!.invoke('getNetworkPreferences', undefined))
+    expect(savedBefore.ok && savedBefore.value.media?.youtubeProxyUrl).toBeUndefined()
+
+    // 切换分页与关闭设置窗口无任何未保存弹窗拦截
     await settings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '解码', exact: true }).click()
-    await expect(confirm).toBeVisible()
-    await confirm.getByRole('button', { name: '保存', exact: true }).click()
+    await expect(settings.getByRole('alertdialog')).toHaveCount(0)
     await expect(settings.getByRole('tabpanel', { name: '解码', exact: true })).toBeVisible()
-    await settings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '网络', exact: true }).click()
-    await expect(settings.getByRole('button', { name: '编辑来源 https://media.invalid' })).toBeVisible()
-    await settings.getByRole('switch', { name: /^国内平台直接连接/ }).locator('..').click()
-    await settings.getByRole('tablist', { name: '设置分区' }).getByRole('tab', { name: '画面匹配', exact: true }).click()
-    await expect(confirm).toBeVisible()
-    await confirm.getByRole('button', { name: '放弃', exact: true }).click()
-    await expect(settings.getByRole('tabpanel', { name: '画面匹配', exact: true })).toBeVisible()
     await settings.getByRole('button', { name: '关闭', exact: true }).click()
     await expect(settings).not.toBeVisible()
   } finally { await running.close() }

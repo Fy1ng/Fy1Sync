@@ -677,7 +677,7 @@ describe('PlaybackTelemetryCollector', () => {
     expect(formatTelemetrySummaryText(ongoing)).toContain('最近卡顿：拉流 · 4.2s（尚未恢复） · 播放器未收到新数据')
   })
 
-  it('reports local DVR low-latency active, fallback, and skipped reasons cleanly in telemetry and clipboard summary', () => {
+  it('reports local DVR low-latency active and fallback tags while omitting badges for regular streams', () => {
     const official = makeMockVideo({ withRvfc: false })
     const commentary = makeMockVideo({ withRvfc: false })
     let buffers: Record<'official' | 'commentary', BufferState | null> = {
@@ -727,7 +727,8 @@ describe('PlaybackTelemetryCollector', () => {
     expect(snap2.roles.official.dvrLowLatencyStatus).toBe('unsupported-input')
     expect(snap2.roles.commentary.dvrLowLatencyStatus).toBe('unsupported-codec')
     const text2 = formatTelemetrySummaryText(snap2)
-    expect(text2).toContain('本地 DVR 缓冲：30.0s（就绪） · 常规 · 分片流')
-    expect(text2).toContain('本地 DVR 缓冲：25.0s（就绪） · 常规 · 编码未启用')
+    expect(text2).toContain('本地 DVR 缓冲：30.0s（就绪）\n')
+    expect(text2).toContain('本地 DVR 缓冲：25.0s（就绪）\n')
+    expect(text2).not.toContain('常规 ·')
   })
 })

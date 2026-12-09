@@ -459,18 +459,6 @@ export function formatDvrLowLatencyTag(
       title: '低延迟流式封装启动异常，已自动回退至常规分片模式',
     }
   }
-  if (status === 'unsupported-input') {
-    return {
-      label: '常规 · 分片流',
-      title: '该片源为 HLS 分片或音视频分离流，当前实验阶段保持常规模式',
-    }
-  }
-  if (status === 'unsupported-codec') {
-    return {
-      label: '常规 · 编码未启用',
-      title: 'AV1 / VP9 / 杜比 E-AC-3 当前实验阶段保持常规模式',
-    }
-  }
   return null
 }
 
@@ -835,16 +823,16 @@ export class PlaybackTelemetryCollector {
       && roleState.partTargetDuration > 0
       ? roleState.partTargetDuration
       : null
-    const dvrLowLatencyStatus: BufferLowLatencyStatus | null = localBuffer?.lowLatency
-      || localBuffer?.lowLatencyStatus === 'active'
-      || roleState.descriptor?.lowLatency === true
-      || dvrPartTargetSeconds !== null
-      ? 'active'
-      : (localBuffer?.lowLatencyStatus === 'fallback'
-          || localBuffer?.lowLatencyStatus === 'unsupported-input'
-          || localBuffer?.lowLatencyStatus === 'unsupported-codec')
-          ? localBuffer.lowLatencyStatus
-          : null
+    const explicitBufferStatus = localBuffer?.lowLatencyStatus
+    const dvrLowLatencyStatus: BufferLowLatencyStatus | null =
+      explicitBufferStatus === 'active'
+      || explicitBufferStatus === 'fallback'
+      || explicitBufferStatus === 'unsupported-input'
+      || explicitBufferStatus === 'unsupported-codec'
+        ? explicitBufferStatus
+        : (localBuffer?.lowLatency || roleState.descriptor?.lowLatency === true || dvrPartTargetSeconds !== null)
+            ? 'active'
+            : null
 
     const quality = typeof video.getVideoPlaybackQuality === 'function' ? video.getVideoPlaybackQuality() : null
     const totalFrames = finiteNonNegative(quality?.totalVideoFrames)

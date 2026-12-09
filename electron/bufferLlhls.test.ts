@@ -445,6 +445,112 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
     await manager.dispose()
   })
 
+  it('activates LL-HLS automatically when lowLatencyByDefault is true without network flag, while excluding .m3u8/gateway/adaptive/unsupported codecs', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-lldefault-'))
+    tempDirs.push(root)
+    const spawnArgs: string[][] = []
+    const children: Array<ReturnType<typeof fakeFfmpegChild>> = []
+    const manager = new BufferManager({
+      userDataDir: root,
+      lowLatencyByDefault: true,
+      ffmpegPath: async () => 'ffmpeg',
+      spawn: (_tool, args) => {
+        const fake = fakeFfmpegChild()
+        spawnArgs.push(args)
+        children.push(fake)
+        return fake.child
+      },
+      killTree: async child => { child.kill() },
+    })
+
+    // Continuous FLV (H.264/HEVC) activates LL-HLS automatically with default network options (no lowLatencyLocalBuffer flag)
+    await manager.start('official', async () => ({
+      url: 'https://live.example.com/stream.flv',
+      inputContainer: 'flv',
+      network: { media: { ...DEFAULT_MEDIA_NETWORK }, policy: {} as never } as never,
+    }))
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(1))
+    expect(spawnArgs[0]).toContain('cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer')
+    // Active status publishes once the first full GOP seals
+    children[0]!.stdout.write(makeSyntheticInit())
+    children[0]!.stdout.write(makeSyntheticPart(0, true, 15))
+    children[0]!.stdout.write(makeSyntheticPart(45_000, true, 15))
+    await vi.waitFor(() => expect(manager.stateOf('official')?.lowLatencyStatus).toBe('active'))
+
+    // HLS playlist URL (.m3u8) stays on legacy HLS even without gatewayHls flag
+    await manager.start('commentary', async () => ({
+      url: 'https://live.example.com/live/index.m3u8?token=abc',
+      network: { media: { ...DEFAULT_MEDIA_NETWORK }, policy: {} as never } as never,
+    }))
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(2))
+    expect(spawnArgs[1]).toContain('-hls_time')
+    expect(spawnArgs[1]).not.toContain('cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer')
+    expect(manager.stateOf('commentary')?.lowLatencyStatus).toBe('unsupported-input')
+
+    // HEVC FLV activates LL-HLS with hvc1 automatically
+    await manager.start('official', async () => ({
+      url: 'https://live.example.com/hevc.flv',
+      inputContainer: 'flv',
+      videoCodec: 'hevc',
+    }))
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(3))
+    expect(spawnArgs[2]).toContain('cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer')
+    expect(spawnArgs[2]).toContain('hvc1')
+
+    // AV1 stays on legacy HLS
+    await manager.start('commentary', async () => ({
+      url: 'https://live.example.com/av1.flv',
+      inputContainer: 'flv',
+      videoCodec: 'av1',
+    }))
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(4))
+    expect(spawnArgs[3]).toContain('-hls_time')
+    expect(manager.stateOf('commentary')?.lowLatencyStatus).toBe('unsupported-codec')
+
+    // Extensionless URL flagged as hlsInput stays on legacy HLS
+    await manager.start('official', async () => ({
+      url: 'https://live.example.com/channel/stream',
+      hlsInput: true,
+    }))
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(5))
+    expect(spawnArgs[4]).toContain('-hls_time')
+    expect(manager.stateOf('official')?.lowLatencyStatus).toBe('unsupported-input')
+
+    await manager.dispose()
+  })
+
+  it('preserves AV1/VP9 codec hint during RTMP createOutput so LL-HLS is not erroneously enabled', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-llrtmp-'))
+    tempDirs.push(root)
+    const spawnArgs: string[][] = []
+    const manager = new BufferManager({
+      userDataDir: root,
+      lowLatencyByDefault: true,
+      ffmpegPath: async () => 'ffmpeg',
+      spawn: (_tool, args) => {
+        spawnArgs.push(args)
+        return fakeFfmpegChild().child
+      },
+      pullRtmp: async (_source, options) => {
+        const pipe = options.createOutput?.({ hasVideo: true, hasAudio: true, videoCodec: 'other' })
+        pipe?.end()
+        return { kind: 'ended' }
+      },
+      killTree: async child => { child.kill() },
+    })
+
+    await manager.start('official', async () => ({
+      url: 'rtmp://live.example.com/app/stream',
+      rtmp: { url: 'rtmp://live.example.com/app/stream' },
+      videoCodec: 'av1',
+    }))
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(1))
+    expect(spawnArgs[0]).toContain('-hls_time')
+    expect(spawnArgs[0]).not.toContain('cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer')
+    expect(manager.stateOf('official')?.lowLatencyStatus).toBe('unsupported-codec')
+    await manager.dispose()
+  })
+
   it('clears session.lowLatency and emits lowLatency:false when transitioning from LL-HLS to legacy HLS so subsequent reconnects preserve DVR', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-lltrans-'))
     tempDirs.push(root)

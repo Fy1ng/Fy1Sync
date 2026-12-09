@@ -324,11 +324,11 @@ async function mountNetwork(onClose: () => void = () => {}): Promise<ReturnType<
   vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: networkPreferences })
   const view = mount(null, undefined, onClose)
   generalPage('网络')
-  await screen.findByRole('textbox', { name: '来源地址' })
+  await screen.findByRole('combobox', { name: '取流连接方式' })
   return view
 }
 
-describe('network settings draft', () => {
+describe('network settings simplified auto-save', () => {
   it.each([false, true])('hides editable values until the first read with cached state %s completes', async cached => {
     if (cached) remember('network', { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'http://cached.invalid:7890' } })
     let complete!: (result: { ok: true; value: NetworkPreferenceState }) => void
@@ -338,201 +338,147 @@ describe('network settings draft', () => {
     expect(screen.getByText('正在读取')).toBeInTheDocument()
     expect(screen.queryByRole('combobox', { name: '取流连接方式' })).toBeNull()
     expect(screen.queryByRole('switch', { name: /^国内平台直接连接/ })).toBeNull()
-    expect(screen.queryByRole('button', { name: '保存取流网络设置' })).toBeNull()
     await act(async () => complete({ ok: true, value: { ...networkPreferences, domesticRouting: 'system', media: { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'socks5://fresh.invalid:1080' } } }))
     expect(screen.getByRole('switch', { name: /^国内平台直接连接/ })).not.toBeChecked()
     expect(screen.getByRole('textbox', { name: '取流代理地址' })).toHaveValue('socks5://fresh.invalid:1080')
-    expect(screen.getByRole('button', { name: '保存取流网络设置' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '保存取流网络设置' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '放弃改动' })).toBeNull()
   })
 
   it('keeps cached values hidden after a failed read and refreshes them on retry', async () => {
-    remember('network', { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, requestTimeoutMs: 99000 } })
+    remember('network', { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct' } })
     vi.spyOn(apiClient, 'getNetworkPreferences')
       .mockResolvedValueOnce({ ok: false, code: 'read-failed', message: '读取失败' })
       .mockResolvedValueOnce({ ok: true, value: networkPreferences })
     mount()
     generalPage('网络')
     await screen.findByRole('alert')
-    expect(screen.queryByRole('spinbutton', { name: '请求超时秒数' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: '取流连接方式' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
-    expect(await screen.findByRole('spinbutton', { name: '请求超时秒数' })).toHaveValue(0)
+    expect(await screen.findByRole('combobox', { name: '取流连接方式' })).toHaveValue('platform')
   })
 
-  it('saves domestic routing with the rest of the draft only when it differs and reports success in place', async () => {
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValue({ ok: true, value: { ...networkPreferences, domesticRouting: 'system', media: { ...DEFAULT_MEDIA_NETWORK, requestTimeoutMs: 30000 } } })
+  it('omits removed experimental/TLS/numeric/source-rule/save controls and collapses advanced switches under 高级选项', async () => {
     await mountNetwork()
-    const button = screen.getByRole('button', { name: '保存取流网络设置' })
-    const direct = screen.getByRole('switch', { name: /^国内平台直接连接/ })
-    expect(button).toBeDisabled()
-    expect(screen.getByRole('button', { name: '放弃改动' })).toBeDisabled()
-    fireEvent.click(direct)
-    expect(button).toBeEnabled()
+    expect(screen.queryByRole('button', { name: '保存取流网络设置' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '放弃改动' })).toBeNull()
+    expect(screen.queryByRole('switch', { name: /^低延迟本地缓冲/ })).toBeNull()
+    expect(screen.queryByRole('switch', { name: '校验取流服务器证书' })).toBeNull()
+    expect(screen.queryByRole('switch', { name: '校验 HTTPS 代理证书' })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: '请求超时秒数' })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: '重定向次数' })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: '来源地址' })).toBeNull()
+
+    const summary = screen.getByText('高级选项')
+    const details = summary.closest('details') as HTMLDetailsElement | null
+    expect(details).not.toBeNull()
+    expect(details?.open).toBe(false)
+    expect(screen.getByRole('switch', { name: /^代理连接失败后允许直连/, hidden: true })).not.toBeChecked()
+    expect(screen.getByRole('switch', { name: /^允许媒体访问本机和局域网/, hidden: true })).toBeChecked()
+  })
+
+  it('auto-saves switches immediately and coalesces rapid toggles serially without dropping clicks', async () => {
+    let resolveFirst!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    let resolveSecond!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+      .mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveSecond = resolve }))
+    await mountNetwork()
+
+    const domestic = screen.getByRole('switch', { name: /^国内平台直接连接/ })
+    const twitchDirect = screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })
+    const ytLowBitrate = screen.getByRole('switch', { name: /^YouTube 省流编码优先/ })
+
+    // First click starts request #1 immediately
+    fireEvent.click(domestic)
+    expect(domestic).not.toBeChecked()
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(save).toHaveBeenNthCalledWith(1, { patch: { domesticRouting: 'system' } })
+
+    // Rapid follow-up clicks while request #1 is in flight coalesce into request #2
+    fireEvent.click(twitchDirect)
+    fireEvent.click(ytLowBitrate)
+    fireEvent.click(twitchDirect)
+    expect(twitchDirect).not.toBeChecked()
+    expect(ytLowBitrate).toBeChecked()
+    expect(save).toHaveBeenCalledTimes(1)
+
+    const afterFirst: NetworkPreferenceState = { ...networkPreferences, domesticRouting: 'system' }
+    await act(async () => resolveFirst({ ok: true, value: afterFirst }))
+
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+    expect(save).toHaveBeenNthCalledWith(2, {
+      patch: { media: { twitchDirectSegments: false, youtubePreferLowBitrate: true } },
+    })
+
+    const afterSecond: NetworkPreferenceState = {
+      ...afterFirst,
+      media: { ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: false, youtubePreferLowBitrate: true },
+    }
+    await act(async () => resolveSecond({ ok: true, value: afterSecond }))
+    expect(await screen.findByText('已自动保存')).toBeInTheDocument()
+    expect(domestic).not.toBeChecked()
+    expect(twitchDirect).not.toBeChecked()
+    expect(ytLowBitrate).toBeChecked()
+  })
+
+  it('defers custom routing save until a valid 取流代理地址 is committed and saves atomically', async () => {
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+    await mountNetwork()
+    const routing = screen.getByRole('combobox', { name: '取流连接方式' })
+
+    // Switching to custom with empty saved proxyUrl does NOT call IPC prematurely
+    fireEvent.change(routing, { target: { value: 'custom' } })
     expect(save).not.toHaveBeenCalled()
-    fireEvent.click(direct)
-    expect(button).toBeDisabled()
-    fireEvent.click(direct)
-    fireEvent.change(screen.getByRole('spinbutton', { name: '请求超时秒数' }), { target: { value: '30' } })
-    fireEvent.click(button)
-    expect(await screen.findByText('网络设置已保存')).toBeInTheDocument()
-    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { domesticRouting: 'system', media: { requestTimeoutMs: 30000 } } })
-    expect(button).toBeDisabled()
-    fireEvent.click(direct)
-    expect(screen.queryByText('网络设置已保存')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '放弃改动' }))
-    expect(direct).not.toBeChecked()
-    expect(button).toBeDisabled()
-  })
+    const proxyInput = screen.getByRole('textbox', { name: '取流代理地址' })
+    expect(proxyInput).toHaveValue('')
 
-  it('refreshes untouched fields after the other window saves while preserving an unsaved source', async () => {
-    const read = vi.spyOn(apiClient, 'getNetworkPreferences')
-    let receive!: (event: FeatureEvent) => void
-    const unsubscribe = vi.fn()
-    vi.spyOn(apiClient, 'subscribeFeatures').mockImplementation(listener => { receive = listener; return unsubscribe })
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
-    const view = await mountNetwork()
-    const localRule = { origin: 'https://local.invalid', headers: {}, verifyTls: true, verifyProxyTls: true }
-    const remoteRule = { ...localRule, origin: 'https://remote.invalid' }
-    const origin = screen.getByRole('textbox', { name: '来源地址' })
-    fireEvent.change(origin, { target: { value: localRule.origin } })
-    const updated = { ...networkPreferences, domesticRouting: 'system' as const,
-      media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct' as const, sourceRules: [remoteRule] } }
-    read.mockResolvedValueOnce({ ok: true, value: updated })
-    await act(async () => receive({ topic: 'network-preferences-changed', data: null }))
-    expect(screen.getByRole('switch', { name: /^国内平台直接连接/ })).not.toBeChecked()
-    expect(screen.getByRole('combobox', { name: '取流连接方式' })).toHaveValue('direct')
-    expect(screen.getByRole('button', { name: '编辑来源 ' + remoteRule.origin })).toBeInTheDocument()
-    expect(origin).toHaveValue(localRule.origin)
-
-    save.mockResolvedValueOnce({ ok: true, value: { ...updated, media: { ...updated.media, sourceRules: [remoteRule, localRule] } } })
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { sourceRules: { upsert: [localRule], remove: [] } } })
-    expect(screen.getByRole('button', { name: '编辑来源 ' + localRule.origin })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '编辑来源 ' + remoteRule.origin })).toBeInTheDocument()
-    view.unmount()
-    expect(unsubscribe).toHaveBeenCalledOnce()
-  })
-
-  it('discards media, added rules and unadded editor content back to the saved state', async () => {
-    await mountNetwork()
-    fireEvent.click(screen.getByRole('switch', { name: /^国内平台直接连接/ }))
-    fireEvent.change(screen.getByRole('textbox', { name: '来源地址' }), { target: { value: 'https://first.invalid' } })
-    fireEvent.click(screen.getByRole('button', { name: '加入来源设置' }))
-    fireEvent.change(screen.getByRole('textbox', { name: '来源地址' }), { target: { value: 'https://second.invalid' } })
-    fireEvent.change(screen.getByRole('spinbutton', { name: '请求超时秒数' }), { target: { value: '40' } })
-    fireEvent.click(screen.getByRole('button', { name: '放弃改动' }))
-    expect(screen.getByRole('switch', { name: /^国内平台直接连接/ })).toBeChecked()
-    expect(screen.getByRole('textbox', { name: '来源地址' })).toHaveValue('')
-    expect(screen.getByRole('spinbutton', { name: '请求超时秒数' })).toHaveValue(0)
-    expect(screen.queryByRole('button', { name: '编辑来源 https://first.invalid' })).toBeNull()
-    expect(screen.getByRole('button', { name: '保存取流网络设置' })).toBeDisabled()
-  })
-
-  it('includes a valid unadded source in the same save and clears it only on success', async () => {
-    const rule = { origin: 'https://media.invalid:8443', headers: { Referer: 'https://media.invalid/' }, verifyTls: false, verifyProxyTls: true }
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValue({ ok: true, value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, sourceRules: [rule] } } })
-    await mountNetwork()
-    fireEvent.change(screen.getByRole('textbox', { name: '来源地址' }), { target: { value: rule.origin + '/live' } })
-    fireEvent.change(screen.getByRole('textbox', { name: '来源请求头' }), { target: { value: 'Referer: https://media.invalid/' } })
-    fireEvent.click(screen.getByRole('switch', { name: '校验该来源服务器证书' }))
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { sourceRules: { upsert: [rule], remove: [] } } })
-    expect(screen.getByRole('textbox', { name: '来源地址' })).toHaveValue('')
-    expect(screen.getByRole('textbox', { name: '来源请求头' })).toHaveValue('')
-    expect(screen.getByRole('button', { name: '编辑来源 ' + rule.origin })).toBeInTheDocument()
-  })
-
-  it.each([
-    { origin: '', headers: 'Referer: https://media.invalid/' },
-    { origin: 'file:///synthetic', headers: '' },
-    { origin: 'blob:https://media.invalid/synthetic', headers: '' },
-    { origin: 'https://media.invalid', headers: 'invalid header' },
-    { origin: 'https://media.invalid', headers: 'Referer: first\nreferer: second' },
-  ])('stops saving for an invalid unadded source $origin $headers', async ({ origin, headers }) => {
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
-    await mountNetwork()
-    fireEvent.change(screen.getByRole('spinbutton', { name: '请求超时秒数' }), { target: { value: '30' } })
-    fireEvent.change(screen.getByRole('textbox', { name: '来源地址' }), { target: { value: origin } })
-    fireEvent.change(screen.getByRole('textbox', { name: '来源请求头' }), { target: { value: headers } })
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    expect(screen.getByRole('alert')).toHaveTextContent('请输入有效的 HTTP/HTTPS 来源')
-    expect(screen.getByRole('textbox', { name: '来源地址' })).toHaveValue(origin)
-    expect(screen.getByRole('textbox', { name: '来源请求头' })).toHaveValue(headers)
-    expect(screen.getByRole('spinbutton', { name: '请求超时秒数' })).toHaveValue(30)
+    // Switching back to platform without entering a proxy produces zero IPC calls
+    fireEvent.change(routing, { target: { value: 'platform' } })
     expect(save).not.toHaveBeenCalled()
+
+    // Switch back to custom, blur with empty address -> inline validation error, no IPC
+    fireEvent.change(routing, { target: { value: 'custom' } })
+    const proxyInputAgain = screen.getByRole('textbox', { name: '取流代理地址' })
+    fireEvent.blur(proxyInputAgain)
+    expect(screen.getByRole('alert')).toHaveTextContent('自定义代理模式需要填写代理地址')
+    expect(save).not.toHaveBeenCalled()
+
+    // Enter valid proxy and press Enter -> atomic save of routing + proxyUrl; subsequent blur does not duplicate
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080' } },
+    })
+    fireEvent.change(proxyInputAgain, { target: { value: 'socks5://127.0.0.1:1080' } })
+    fireEvent.keyDown(proxyInputAgain, { key: 'Enter' })
+    fireEvent.blur(proxyInputAgain)
+    await screen.findByText('已自动保存')
+    expect(save).toHaveBeenCalledExactlyOnceWith({
+      patch: { media: { routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080' } },
+    })
   })
 
-  it('reports an oversized source collection at the editor without saving', async () => {
-    const sourceRules = Array.from({ length: 8 }, (_, index) => ({ origin: `https://source-${index}.invalid`,
-      headers: { 'X-Fixture': 'a'.repeat(64000) }, verifyTls: true, verifyProxyTls: true }))
-    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, sourceRules } } })
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+  it('switches to custom routing without resending an already-saved masked proxyUrl', async () => {
+    const maskedProxy = `${MASKED_PROXY_PREFIX}http://127.0.0.1:7890`
+    const initial: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: maskedProxy },
+    }
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValueOnce({
+      ok: true,
+      value: { ...initial, media: { ...initial.media!, routing: 'custom' } },
+    })
     mount()
     generalPage('网络')
-    const origin = await screen.findByRole('textbox', { name: '来源地址' })
-    fireEvent.change(origin, { target: { value: 'https://incoming.invalid' } })
-    fireEvent.change(screen.getByRole('textbox', { name: '来源请求头' }), { target: { value: `X-Fixture: ${'b'.repeat(20000)}` } })
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    expect(screen.getByRole('alert')).toHaveTextContent('来源设置总大小超出限制')
-    expect(origin).toHaveFocus()
-    expect(save).not.toHaveBeenCalled()
+    const routing = await screen.findByRole('combobox', { name: '取流连接方式' })
+    fireEvent.change(routing, { target: { value: 'custom' } })
+    await screen.findByText('已自动保存')
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { routing: 'custom' } } })
+    expect(screen.getByRole('textbox', { name: '取流代理地址' })).toHaveValue(maskedProxy)
   })
 
-  it.each(['result', 'rejected'] as const)('keeps the whole draft and editor after a %s save failure and permits retry', async failure => {
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
-    if (failure === 'result') save.mockResolvedValueOnce({ ok: false, code: 'write-failed', message: '网络设置保存失败' })
-    else save.mockRejectedValueOnce(new Error('synthetic write failure'))
-    await mountNetwork()
-    fireEvent.click(screen.getByRole('switch', { name: /^国内平台直接连接/ }))
-    fireEvent.change(screen.getByRole('textbox', { name: '来源地址' }), { target: { value: 'https://media.invalid/live' } })
-    fireEvent.change(screen.getByRole('textbox', { name: '来源请求头' }), { target: { value: 'Referer: https://media.invalid/' } })
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('网络设置保存失败')
-    expect(screen.getByRole('switch', { name: /^国内平台直接连接/ })).not.toBeChecked()
-    expect(screen.getByRole('textbox', { name: '来源地址' })).toHaveValue('https://media.invalid/live')
-    expect(screen.getByRole('textbox', { name: '来源请求头' })).toHaveValue('Referer: https://media.invalid/')
-    expect(screen.getByRole('button', { name: '保存取流网络设置' })).toBeEnabled()
-    const media = { ...DEFAULT_MEDIA_NETWORK, sourceRules: [{ origin: 'https://media.invalid', headers: { Referer: 'https://media.invalid/' }, verifyTls: true, verifyProxyTls: true }] }
-    save.mockResolvedValueOnce({ ok: true, value: { ...networkPreferences, domesticRouting: 'system', media } })
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenCalledTimes(2)
-    expect(screen.queryByRole('alert')).toBeNull()
-  })
-
-  it('treats editing an unchanged saved rule as unchanged even when header or rule order differs', async () => {
-    const first = { origin: 'https://first.invalid', headers: { Zebra: 'last', Alpha: 'first' }, verifyTls: true, verifyProxyTls: true }
-    const second = { origin: 'https://second.invalid', headers: {}, verifyTls: true, verifyProxyTls: true }
-    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, sourceRules: [first, second] } } })
-    mount()
-    generalPage('网络')
-    fireEvent.click(await screen.findByRole('button', { name: '编辑来源 ' + first.origin }))
-    expect(screen.getByRole('button', { name: '保存取流网络设置' })).toBeDisabled()
-    fireEvent.change(screen.getByRole('textbox', { name: '来源请求头' }), { target: { value: 'Alpha: first\nZebra: last' } })
-    fireEvent.click(screen.getByRole('button', { name: '加入来源设置' }))
-    expect(screen.getByRole('button', { name: '保存取流网络设置' })).toBeDisabled()
-    generalPage('对齐')
-    expect(screen.queryByRole('alertdialog')).toBeNull()
-  })
-
-  it('removes an edited source without silently adding it back on save', async () => {
-    const rule = { origin: 'https://media.invalid', headers: {}, verifyTls: true, verifyProxyTls: true }
-    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, sourceRules: [rule] } } })
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValue({ ok: true, value: networkPreferences })
-    mount()
-    generalPage('网络')
-    fireEvent.click(await screen.findByRole('button', { name: '编辑来源 ' + rule.origin }))
-    fireEvent.change(screen.getByRole('textbox', { name: '来源地址' }), { target: { value: rule.origin + '/live' } })
-    fireEvent.change(screen.getByRole('textbox', { name: '来源请求头' }), { target: { value: 'Referer: synthetic' } })
-    fireEvent.click(screen.getByRole('button', { name: '移除来源 ' + rule.origin }))
-    expect(screen.getByRole('textbox', { name: '来源地址' })).toHaveValue('')
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { sourceRules: { upsert: [], remove: [rule.origin] } } })
-  })
-
-  it('edits, masks, toggles visibility, validates and clears YouTube/Twitch dedicated proxies without Step-2 switches', async () => {
+  it('edits, masks, toggles visibility without blurring, validates and clears YouTube/Twitch dedicated proxies', async () => {
     const maskedYoutube = `${MASKED_PROXY_PREFIX}http://127.0.0.1:7891`
     const initial: NetworkPreferenceState = {
       ...networkPreferences,
@@ -550,241 +496,146 @@ describe('network settings draft', () => {
 
     const ytInput = await screen.findByLabelText('YouTube 专用代理地址') as HTMLInputElement
     const twInput = screen.getByLabelText('Twitch 专用代理地址') as HTMLInputElement
-    // Untouched masked sentinel shows in text mode with saved-credential hint; untouched plain proxy shows in text mode.
     expect(ytInput.type).toBe('text')
     expect(ytInput.value).toBe(maskedYoutube)
     expect(screen.getByText(/已保存带账号凭据的代理地址/)).toBeInTheDocument()
     expect(twInput.type).toBe('text')
     expect(twInput.value).toBe('socks5://127.0.0.1:7892')
-    // Step-2 low-traffic switches default to unchecked.
-    expect(screen.getByRole('switch', { name: /Twitch 视频分片尝试直连/ })).not.toBeChecked()
-    expect(screen.getByRole('switch', { name: /YouTube 省流编码优先/ })).not.toBeChecked()
 
-    // Unrelated change does NOT resend untouched masked youtubeProxyUrl.
+    // Blurring an untouched masked proxy does NOT send IPC
+    fireEvent.blur(ytInput)
+    expect(save).not.toHaveBeenCalled()
+
+    // Unrelated switch auto-save does NOT resend untouched masked youtubeProxyUrl
     save.mockResolvedValueOnce({ ok: true, value: { ...initial, media: { ...initial.media!, fallbackDirect: true } } })
-    fireEvent.click(screen.getByRole('switch', { name: '代理连接失败后允许直连' }))
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    await screen.findByText('网络设置已保存')
+    fireEvent.click(screen.getByRole('switch', { name: /^代理连接失败后允许直连/, hidden: true }))
+    await screen.findByText('已自动保存')
     expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { fallbackDirect: true } } })
 
-    // Editing the masked sentinel switches to password input, hides saved hint, and blocks saving.
+    // Editing masked sentinel switches to password input, mousedown on reveal button prevents blur, and blur blocks saving
     fireEvent.change(ytInput, { target: { value: `${MASKED_PROXY_PREFIX}http://alice:123` } })
     expect(ytInput.type).toBe('password')
     expect(screen.queryByText(/已保存带账号凭据的代理地址/)).toBeNull()
     const revealYt = screen.getByRole('button', { name: '显示YouTube 专用代理地址' })
+    const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+    fireEvent(revealYt, mouseDown)
+    expect(mouseDown.defaultPrevented).toBe(true)
     fireEvent.click(revealYt)
     expect(ytInput.type).toBe('text')
     expect(screen.getByRole('button', { name: '隐藏YouTube 专用代理地址' })).toHaveAttribute('aria-pressed', 'true')
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    fireEvent.blur(ytInput)
     expect(screen.getByRole('alert')).toHaveTextContent('请重新输入完整的代理地址和凭据，或清空该地址')
     expect(save).toHaveBeenCalledTimes(1)
 
-    // Typing a partial numeric password defaults to password input (after clearing resets reveal state).
+    // Typing a partial credential value resets reveal after clearing and hides input again
     fireEvent.change(ytInput, { target: { value: '' } })
     fireEvent.change(ytInput, { target: { value: 'http://alice:123' } })
     expect(ytInput.type).toBe('password')
 
-    // Invalid dedicated proxy stays blocked even after switching routing away from platform.
+    // Invalid protocol blocks save inline
     fireEvent.change(ytInput, { target: { value: 'socks4://127.0.0.1:1080' } })
-    fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'direct' } })
-    expect(screen.queryByLabelText('YouTube 专用代理地址')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    fireEvent.keyDown(ytInput, { key: 'Enter' })
     expect(screen.getByRole('alert')).toHaveTextContent('请检查 YouTube 专用代理地址，仅支持 HTTP、HTTPS 和 SOCKS5')
     expect(save).toHaveBeenCalledTimes(1)
 
-    // Switching back to platform preserves the draft; single-sided credentials save cleanly, and clearing sends ''.
-    fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'platform' } })
-    const restoredYt = screen.getByLabelText('YouTube 专用代理地址') as HTMLInputElement
-    expect(restoredYt.value).toBe('socks4://127.0.0.1:1080')
-    fireEvent.change(restoredYt, { target: { value: 'http://user:@127.0.0.1:7891' } })
-    fireEvent.change(screen.getByLabelText('Twitch 专用代理地址'), { target: { value: '' } })
+    // Valid single-sided credentials save on Enter, and clearing Twitch proxy sends '' on blur
+    save
+      .mockResolvedValueOnce({
+        ok: true,
+        value: { ...initial, media: { ...initial.media!, fallbackDirect: true, youtubeProxyUrl: maskedYoutube } },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: { ...initial, media: { ...initial.media!, fallbackDirect: true, youtubeProxyUrl: maskedYoutube, twitchProxyUrl: undefined } },
+      })
+    fireEvent.change(ytInput, { target: { value: 'http://user:@127.0.0.1:7891' } })
+    fireEvent.keyDown(ytInput, { key: 'Enter' })
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+    expect(save).toHaveBeenNthCalledWith(2, { patch: { media: { youtubeProxyUrl: 'http://user:@127.0.0.1:7891' } } })
+
+    fireEvent.change(twInput, { target: { value: '' } })
+    fireEvent.blur(twInput)
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(3))
+    expect(save).toHaveBeenNthCalledWith(3, { patch: { media: { twitchProxyUrl: '' } } })
+  })
+
+  it('refreshes untouched fields after another window saves while preserving an unblurred proxy draft', async () => {
+    const read = vi.spyOn(apiClient, 'getNetworkPreferences')
+    let receive!: (event: FeatureEvent) => void
+    const unsubscribe = vi.fn()
+    vi.spyOn(apiClient, 'subscribeFeatures').mockImplementation(listener => { receive = listener; return unsubscribe })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+    const view = await mountNetwork()
+
+    const ytInput = screen.getByRole('textbox', { name: 'YouTube 专用代理地址' })
+    fireEvent.change(ytInput, { target: { value: 'http://127.0.0.1:17891' } })
+
+    const updated: NetworkPreferenceState = {
+      ...networkPreferences,
+      domesticRouting: 'system',
+      media: { ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true, twitchProxyUrl: 'socks5://127.0.0.1:7892' },
+    }
+    read.mockResolvedValueOnce({ ok: true, value: updated })
+    await act(async () => receive({ topic: 'network-preferences-changed', data: null }))
+
+    expect(screen.getByRole('switch', { name: /^国内平台直接连接/ })).not.toBeChecked()
+    expect(screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })).toBeChecked()
+    expect(screen.getByRole('textbox', { name: 'Twitch 专用代理地址' })).toHaveValue('socks5://127.0.0.1:7892')
+    expect(ytInput).toHaveValue('http://127.0.0.1:17891')
+
     save.mockResolvedValueOnce({
       ok: true,
-      value: { ...initial, media: { ...initial.media!, fallbackDirect: true, youtubeProxyUrl: maskedYoutube, twitchProxyUrl: undefined } },
+      value: { ...updated, media: { ...updated.media!, youtubeProxyUrl: 'http://127.0.0.1:17891' } },
     })
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenLastCalledWith({
-      patch: { media: { youtubeProxyUrl: 'http://user:@127.0.0.1:7891', twitchProxyUrl: '' } },
-    })
+    fireEvent.blur(ytInput)
+    await screen.findByText('已自动保存')
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { youtubeProxyUrl: 'http://127.0.0.1:17891' } } })
+
+    view.unmount()
+    expect(unsubscribe).toHaveBeenCalledOnce()
   })
 
-  it('toggles, saves, and resets twitchDirectSegments and youtubePreferLowBitrate without resending masked proxies', async () => {
-    const maskedYoutube = `${MASKED_PROXY_PREFIX}http://127.0.0.1:7890`
-    const initial: NetworkPreferenceState = {
-      domesticRouting: 'direct',
-      systemProxy: { type: 'HTTP' },
-      media: { ...DEFAULT_MEDIA_NETWORK, youtubeProxyUrl: maskedYoutube },
-    }
-    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+  it.each(['result', 'rejected'] as const)('reverts failed switch, preserves typed proxy draft on %s save failure, and retries cleanly', async failure => {
     const save = vi.spyOn(apiClient, 'setNetworkPreferences')
-      .mockResolvedValueOnce({
-        ok: true,
-        value: { ...initial, media: { ...initial.media!, twitchDirectSegments: true, youtubePreferLowBitrate: true } },
-      })
-      .mockResolvedValueOnce({ ok: true, value: initial })
-    mount()
-    generalPage('网络')
-    const directSwitch = await screen.findByRole('switch', { name: /^Twitch 视频分片尝试直连/ })
-    const lowBitrateSwitch = screen.getByRole('switch', { name: /^YouTube 省流编码优先/ })
-    const saveButton = screen.getByRole('button', { name: '保存取流网络设置' })
-    expect(directSwitch).not.toBeChecked()
-    expect(lowBitrateSwitch).not.toBeChecked()
-    expect(saveButton).toBeDisabled()
-
-    fireEvent.click(directSwitch)
-    fireEvent.click(directSwitch)
-    expect(saveButton).toBeDisabled()
-
-    fireEvent.click(directSwitch)
-    fireEvent.click(lowBitrateSwitch)
-    fireEvent.click(saveButton)
-    await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenNthCalledWith(1, {
-      patch: { media: { twitchDirectSegments: true, youtubePreferLowBitrate: true } },
-    })
-    expect(saveButton).toBeDisabled()
-
-    fireEvent.click(directSwitch)
-    fireEvent.click(lowBitrateSwitch)
-    fireEvent.click(saveButton)
-    await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenNthCalledWith(2, {
-      patch: { media: { twitchDirectSegments: false, youtubePreferLowBitrate: false } },
-    })
-    expect(saveButton).toBeDisabled()
-  })
-
-  it('toggles and persists the default-off experimental lowLatencyLocalBuffer switch', async () => {
-    const initial: NetworkPreferenceState = {
-      domesticRouting: 'direct',
-      systemProxy: { type: 'HTTP' },
-      media: { ...DEFAULT_MEDIA_NETWORK },
-    }
-    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
-      .mockResolvedValueOnce({
-        ok: true,
-        value: { ...initial, media: { ...initial.media!, lowLatencyLocalBuffer: true } },
-      })
-      .mockResolvedValueOnce({ ok: true, value: initial })
-    mount()
-    generalPage('网络')
-    const llSwitch = await screen.findByRole('switch', { name: /^低延迟本地缓冲（实验性）/ })
-    const saveButton = screen.getByRole('button', { name: '保存取流网络设置' })
-    expect(llSwitch).not.toBeChecked()
-    expect(saveButton).toBeDisabled()
-
-    fireEvent.click(llSwitch)
-    fireEvent.click(saveButton)
-    await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { lowLatencyLocalBuffer: true } } })
-
-    fireEvent.click(llSwitch)
-    fireEvent.click(saveButton)
-    await screen.findByText('网络设置已保存')
-    expect(save).toHaveBeenNthCalledWith(2, { patch: { media: { lowLatencyLocalBuffer: false } } })
-  })
-})
-
-describe('network settings leaving confirmation', () => {
-  it('does not retain a stale confirmation when changes are reverted before navigating', async () => {
+    if (failure === 'result') save.mockResolvedValueOnce({ ok: false, code: 'write-failed', message: '网络设置保存失败' })
+    else save.mockRejectedValueOnce(new Error('synthetic write failure'))
     await mountNetwork()
-    const direct = screen.getByRole('switch', { name: /^国内平台直接连接/ })
-    fireEvent.click(direct)
-    generalPage('对齐')
-    expect(screen.getByRole('alertdialog')).toBeInTheDocument()
-    fireEvent.click(direct)
-    generalPage('对齐')
-    expect(screen.queryByRole('alertdialog')).toBeNull()
-    generalPage('网络')
-    await screen.findByRole('textbox', { name: '来源地址' })
-    expect(screen.queryByRole('alertdialog')).toBeNull()
-    expect(screen.getByRole('button', { name: '保存取流网络设置' })).toBeDisabled()
-  })
 
-  it.each(['section', 'page', 'close', 'escape', 'native-escape', 'backdrop'] as const)('keeps drafts in place and offers continue or discard for %s', async path => {
-    const close = vi.fn()
-    await mountNetwork(close)
-    fireEvent.change(screen.getByRole('textbox', { name: '来源地址' }), { target: { value: 'https://unadded.invalid' } })
-    const dialog = screen.getByRole('dialog', { name: '设置' })
-    const navigate = (): void => {
-      if (path === 'section') section('画面匹配')
-      else if (path === 'page') generalPage('解码')
-      else if (path === 'close') fireEvent.click(screen.getByRole('button', { name: '关闭' }))
-      else if (path === 'escape') fireEvent.keyDown(screen.getByRole('textbox', { name: '来源地址' }), { key: 'Escape' })
-      else {
-        const cancel = new Event('cancel', { cancelable: true })
-        fireEvent(dialog, cancel)
-        expect(cancel.defaultPrevented).toBe(true)
-      }
-    }
-    navigate()
-    expect(screen.getByRole('alertdialog', { name: '未保存的网络设置' })).toBeInTheDocument()
-    expect(close).not.toHaveBeenCalled()
-    expect(screen.getByRole('textbox', { name: '来源地址' })).toHaveValue('https://unadded.invalid')
-    fireEvent.click(screen.getByRole('button', { name: '继续编辑' }))
-    expect(screen.queryByRole('alertdialog')).toBeNull()
-    navigate()
-    fireEvent.click(screen.getByRole('button', { name: '放弃' }))
-    await waitFor(() => {
-      if (path === 'section') expect(screen.getByRole('tabpanel', { name: '画面匹配' })).toBeInTheDocument()
-      else if (path === 'page') expect(screen.getByRole('tabpanel', { name: '解码' })).toBeInTheDocument()
-      else expect(close).toHaveBeenCalledTimes(1)
+    const domestic = screen.getByRole('switch', { name: /^国内平台直接连接/ })
+    fireEvent.click(domestic)
+    expect(await screen.findByRole('alert')).toHaveTextContent('网络设置保存失败')
+    expect(domestic).toBeChecked()
+    expect(screen.queryByText('正在保存…')).toBeNull()
+
+    // Proxy failure retains user's typed address so pressing Enter retries
+    if (failure === 'result') save.mockResolvedValueOnce({ ok: false, code: 'write-failed', message: '网络设置保存失败' })
+    else save.mockRejectedValueOnce(new Error('synthetic write failure'))
+    const ytInput = screen.getByRole('textbox', { name: 'YouTube 专用代理地址' })
+    fireEvent.change(ytInput, { target: { value: 'http://127.0.0.1:17891' } })
+    fireEvent.keyDown(ytInput, { key: 'Enter' })
+    expect(await screen.findByRole('alert')).toHaveTextContent('网络设置保存失败')
+    expect(ytInput).toHaveValue('http://127.0.0.1:17891')
+
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, youtubeProxyUrl: 'http://127.0.0.1:17891' } },
     })
-    expect(screen.queryByRole('alertdialog')).toBeNull()
+    fireEvent.keyDown(ytInput, { key: 'Enter' })
+    await screen.findByText('已自动保存')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(save).toHaveBeenCalledTimes(3)
   })
 
-  it('saves the unadded editor and domestic routing before completing a page switch', async () => {
-    const rule = { origin: 'https://media.invalid', headers: {}, verifyTls: true, verifyProxyTls: true }
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValue({ ok: true, value: { ...networkPreferences, domesticRouting: 'system', media: { ...DEFAULT_MEDIA_NETWORK, sourceRules: [rule] } } })
-    await mountNetwork()
-    fireEvent.click(screen.getByRole('switch', { name: /^国内平台直接连接/ }))
-    fireEvent.change(screen.getByRole('textbox', { name: '来源地址' }), { target: { value: rule.origin } })
+  it('switches pages and closes without showing any unsaved confirmation dialog, while ignoring nested dialog cancel', async () => {
+    const close = vi.fn()
+    await mountNetwork(close)
+    fireEvent.change(screen.getByRole('textbox', { name: 'YouTube 专用代理地址' }), { target: { value: 'socks4://invalid' } })
     generalPage('对齐')
-    fireEvent.click(screen.getByRole('button', { name: '保存' }))
-    await screen.findByRole('radiogroup', { name: '单击步长' })
-    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { domesticRouting: 'system', sourceRules: { upsert: [rule], remove: [] } } })
-  })
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(screen.getByRole('radiogroup', { name: '单击步长' })).toBeInTheDocument()
 
-  it.each(['invalid-source', 'save-failure'] as const)('keeps editing after %s blocks save-and-close', async failure => {
-    const close = vi.fn()
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValue({ ok: false, code: 'write-failed', message: '网络设置保存失败' })
-    await mountNetwork(close)
-    const origin = failure === 'invalid-source' ? 'invalid' : 'https://media.invalid'
-    fireEvent.change(screen.getByRole('textbox', { name: '来源地址' }), { target: { value: origin } })
-    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
-    fireEvent.click(screen.getByRole('button', { name: '保存' }))
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
-    expect(screen.getByRole('alert')).toHaveTextContent(failure === 'invalid-source' ? '请输入有效的 HTTP/HTTPS 来源' : '网络设置保存失败')
-    expect(screen.getByRole('textbox', { name: '来源地址' })).toHaveValue(origin)
-    expect(close).not.toHaveBeenCalled()
-    if (failure === 'invalid-source') expect(save).not.toHaveBeenCalled()
-    else expect(save).toHaveBeenCalledTimes(1)
-  })
-
-  it('blocks native close while a save is pending and prevents duplicate saves', async () => {
-    const close = vi.fn()
-    let complete!: (result: { ok: true; value: NetworkPreferenceState }) => void
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockImplementation(() => new Promise(resolve => { complete = resolve }))
-    await mountNetwork(close)
-    fireEvent.click(screen.getByRole('switch', { name: /^国内平台直接连接/ }))
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    const cancel = new Event('cancel', { cancelable: true })
-    fireEvent(screen.getByRole('dialog', { name: '设置' }), cancel)
-    expect(cancel.defaultPrevented).toBe(true)
-    expect(close).not.toHaveBeenCalled()
-    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled()
-    expect(save).toHaveBeenCalledTimes(1)
-    await act(async () => complete({ ok: true, value: { ...networkPreferences, domesticRouting: 'system' } }))
-    fireEvent.click(screen.getByRole('button', { name: '保存' }))
-    await waitFor(() => expect(close).toHaveBeenCalledTimes(1))
-    expect(save).toHaveBeenCalledTimes(1)
-  })
-
-  it('closes a clean settings sheet through native cancel without prompting and ignores nested dialogs', async () => {
-    const close = vi.fn()
-    await mountNetwork(close)
+    generalPage('网络')
+    await screen.findByRole('combobox', { name: '取流连接方式' })
     const dialog = screen.getByRole('dialog', { name: '设置' })
     const nested = document.createElement('dialog')
     dialog.append(nested)
@@ -794,6 +645,218 @@ describe('network settings leaving confirmation', () => {
     fireEvent(dialog, new Event('cancel', { cancelable: true }))
     expect(close).toHaveBeenCalledTimes(1)
     expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('prevents an unmounted save queue from overwriting a newer routing choice after reopening', async () => {
+    const initial: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: 'http://127.0.0.1:7890' },
+    }
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    let resolveFirst!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    let resolveSecond!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+      .mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveSecond = resolve }))
+
+    const firstMount = mount()
+    generalPage('网络')
+    const routing1 = await screen.findByRole('combobox', { name: '取流连接方式' })
+    fireEvent.change(routing1, { target: { value: 'system' } })
+    fireEvent.change(routing1, { target: { value: 'direct' } })
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { routing: 'system' } } })
+
+    // Close and immediately reopen before request #1 resolves, then pick custom
+    firstMount.unmount()
+    mount()
+    generalPage('网络')
+    const routing2 = await screen.findByRole('combobox', { name: '取流连接方式' })
+    expect(routing2).toHaveValue('direct')
+    fireEvent.change(routing2, { target: { value: 'custom' } })
+
+    await act(async () => resolveFirst({ ok: true, value: { ...initial, media: { ...initial.media!, routing: 'system' } } }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+    expect(save).toHaveBeenNthCalledWith(2, { patch: { media: { routing: 'custom' } } })
+    await act(async () => resolveSecond({ ok: true, value: { ...initial, media: { ...initial.media!, routing: 'custom' } } }))
+    expect(await screen.findByText('已自动保存')).toBeInTheDocument()
+    expect(routing2).toHaveValue('custom')
+  })
+
+  it('keeps routing:custom on queued proxy B when proxy A fails, and prevents stale custom response from dropping pendingCustomRouting', async () => {
+    let resolveA!: (result: { ok: false; code: string; message: string }) => void
+    let resolveB!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+      .mockImplementationOnce(() => new Promise(resolve => { resolveA = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveB = resolve }))
+
+    await mountNetwork()
+    const routing = screen.getByRole('combobox', { name: '取流连接方式' })
+    fireEvent.change(routing, { target: { value: 'custom' } })
+    const proxyInput = screen.getByRole('textbox', { name: '取流代理地址' })
+    fireEvent.change(proxyInput, { target: { value: 'http://127.0.0.1:7890' } })
+    fireEvent.keyDown(proxyInput, { key: 'Enter' })
+    expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { routing: 'custom', proxyUrl: 'http://127.0.0.1:7890' } } })
+
+    // While A is in flight, update to B and commit -> queued patch must still include routing: 'custom'
+    fireEvent.change(proxyInput, { target: { value: 'http://127.0.0.1:7891' } })
+    fireEvent.keyDown(proxyInput, { key: 'Enter' })
+
+    await act(async () => resolveA({ ok: false, code: 'write-failed', message: '写入失败' }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+    expect(save).toHaveBeenNthCalledWith(2, { patch: { media: { routing: 'custom', proxyUrl: 'http://127.0.0.1:7891' } } })
+    const savedCustom: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'http://127.0.0.1:7891' },
+    }
+    await act(async () => resolveB({ ok: true, value: savedCustom }))
+    expect(routing).toHaveValue('custom')
+
+    // Unrelated switch in flight while user clears proxy, picks system, then switches back to custom:
+    // earlier custom response must NOT cancel pendingCustomRouting or execute cancelled system routing.
+    let resolveSwitch!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    save.mockImplementationOnce(() => new Promise(resolve => { resolveSwitch = resolve }))
+    fireEvent.click(screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ }))
+    fireEvent.change(proxyInput, { target: { value: '' } })
+    fireEvent.change(routing, { target: { value: 'system' } })
+    fireEvent.change(routing, { target: { value: 'custom' } })
+    await act(async () => resolveSwitch({ ok: true, value: { ...savedCustom, media: { ...savedCustom.media!, twitchDirectSegments: true } } }))
+    expect(save).toHaveBeenCalledTimes(3)
+    expect(routing).toHaveValue('custom')
+    expect(screen.getByRole('textbox', { name: '取流代理地址' })).toHaveValue('')
+  })
+
+  it('clears saved custom proxy credentials both via explicit clear button and by clearing then switching routing', async () => {
+    const maskedProxy = `${MASKED_PROXY_PREFIX}http://127.0.0.1:7890`
+    const initial: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: maskedProxy },
+    }
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+    mount()
+    generalPage('网络')
+
+    const proxyInput = await screen.findByRole('textbox', { name: '取流代理地址' })
+    fireEvent.change(proxyInput, { target: { value: '' } })
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...initial, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', proxyUrl: '' } },
+    })
+    fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'direct' } })
+    await screen.findByText('已自动保存')
+    expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { routing: 'direct', proxyUrl: '' } } })
+
+    // Re-seed custom masked proxy and test the inline clear action button
+    cleanup()
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...initial, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '' } },
+    })
+    mount()
+    generalPage('网络')
+    const proxyInput2 = await screen.findByRole('textbox', { name: '取流代理地址' })
+    fireEvent.change(proxyInput2, { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: '清除代理并切回按平台连接' }))
+    await screen.findByText('已自动保存')
+    expect(save).toHaveBeenNthCalledWith(2, { patch: { media: { routing: 'platform', proxyUrl: '' } } })
+    expect(screen.getByRole('combobox', { name: '取流连接方式' })).toHaveValue('platform')
+  })
+
+  it('does not prematurely commit proxy credentials when Shift+Tab focuses the reveal button, and suppresses 已自动保存 alongside field errors', async () => {
+    let resolveToggle!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+      .mockImplementationOnce(() => new Promise(resolve => { resolveToggle = resolve }))
+    await mountNetwork()
+
+    const ytInput = screen.getByLabelText('YouTube 专用代理地址') as HTMLInputElement
+    fireEvent.change(ytInput, { target: { value: 'http://alice:secret@127.0.0.1:7891' } })
+    const revealBtn = screen.getByRole('button', { name: '显示YouTube 专用代理地址' })
+
+    // Moving focus from input to reveal button (e.g. Shift+Tab) must NOT commit
+    fireEvent.blur(ytInput, { relatedTarget: revealBtn })
+    expect(save).not.toHaveBeenCalled()
+
+    // Moving focus from reveal button back to input must NOT commit
+    fireEvent.blur(revealBtn, { relatedTarget: ytInput })
+    expect(save).not.toHaveBeenCalled()
+
+    // Start an unrelated switch save, then commit an invalid proxy -> finishing switch save must NOT show 已自动保存 alongside the validation alert
+    fireEvent.click(screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ }))
+    fireEvent.change(ytInput, { target: { value: 'socks4://127.0.0.1:1080' } })
+    fireEvent.blur(ytInput, { relatedTarget: null })
+    expect(screen.getByRole('alert')).toHaveTextContent('请检查 YouTube 专用代理地址')
+    await act(async () => resolveToggle({
+      ok: true,
+      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true } },
+    }))
+    expect(screen.queryByText('已自动保存')).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('请检查 YouTube 专用代理地址')
+  })
+
+  it('includes routing:custom when re-entering custom proxy while clear-to-platform is still in flight, and never reverts an in-flight proxy on reopen blur', async () => {
+    const initial: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'http://127.0.0.1:7890' },
+    }
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
+    let resolveClear!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    let resolveNewCustom!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+      .mockImplementationOnce(() => new Promise(resolve => { resolveClear = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveNewCustom = resolve }))
+
+    let clearSettled = false
+    let customSettled = false
+    try {
+      const firstView = mount()
+      generalPage('网络')
+      const proxyInput = await screen.findByLabelText('取流代理地址')
+      const routing = screen.getByRole('combobox', { name: '取流连接方式' })
+
+      // Clear custom proxy (in flight: routing='platform', proxyUrl='')
+      fireEvent.change(proxyInput, { target: { value: '' } })
+      fireEvent.click(screen.getByRole('button', { name: '清除代理并切回按平台连接' }))
+      expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { routing: 'platform', proxyUrl: '' } } })
+
+      // Before clear completes, re-select custom and enter new proxy B
+      fireEvent.change(routing, { target: { value: 'custom' } })
+      const newProxyInput = screen.getByLabelText('取流代理地址')
+      fireEvent.change(newProxyInput, { target: { value: 'http://127.0.0.1:8888' } })
+      fireEvent.keyDown(newProxyInput, { key: 'Enter' })
+
+      // Close & immediately reopen while clear is in flight and B is queued; blurring untouched input must NOT revert to old A
+      firstView.unmount()
+      mount()
+      generalPage('网络')
+      const reopenedProxy = await screen.findByLabelText('取流代理地址')
+      expect(reopenedProxy).toHaveValue('http://127.0.0.1:8888')
+      fireEvent.blur(reopenedProxy)
+
+      clearSettled = true
+      await act(async () => resolveClear({
+        ok: true,
+        value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '' } },
+      }))
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+      expect(save).toHaveBeenNthCalledWith(2, {
+        patch: { media: { routing: 'custom', proxyUrl: 'http://127.0.0.1:8888' } },
+      })
+
+      customSettled = true
+      await act(async () => resolveNewCustom({
+        ok: true,
+        value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'http://127.0.0.1:8888' } },
+      }))
+      expect(await screen.findByText('已自动保存')).toBeInTheDocument()
+      expect(save).toHaveBeenCalledTimes(2)
+      expect(screen.getByRole('combobox', { name: '取流连接方式' })).toHaveValue('custom')
+      expect(screen.getByLabelText('取流代理地址')).toHaveValue('http://127.0.0.1:8888')
+    } finally {
+      if (!clearSettled && resolveClear) resolveClear({ ok: true, value: networkPreferences })
+      if (!customSettled && resolveNewCustom) resolveNewCustom({ ok: true, value: networkPreferences })
+    }
   })
 })
 
@@ -857,7 +920,7 @@ describe('settings account navigation', () => {
   })
 
   it.each([
-    { page: '网络', method: 'getNetworkPreferences' as const, loading: '正在读取', control: '保存取流网络设置',
+    { page: '网络', method: 'getNetworkPreferences' as const, loading: '正在读取', control: '取流连接方式',
       value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK } } },
     { page: '解码', method: 'getDecoderPreferences' as const, loading: '正在读取解码设置', control: '软件解码',
       value: { mode: 'auto', effectiveMode: 'auto', restartRequired: false, forcedByCommandLine: false } },
@@ -871,52 +934,34 @@ describe('settings account navigation', () => {
     expect(screen.getByText(loading)).toBeInTheDocument()
     expect(await screen.findByRole('alert')).toHaveTextContent('读取失败')
     expect(screen.queryByText(loading)).toBeNull()
-    if (page === '网络') expect(screen.queryByRole('button', { name: control })).toBeNull()
+    if (page === '网络') expect(screen.queryByRole('combobox', { name: control })).toBeNull()
     else expect(screen.getByRole('switch', { name: new RegExp('^' + control) })).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     await waitFor(() => expect(screen.getByRole('switch', { name: page === '网络' ? /^国内平台直接连接/ : new RegExp('^' + control) })).toBeEnabled())
-    if (page === '网络') expect(screen.getByRole('button', { name: control })).toBeDisabled()
+    if (page === '网络') expect(screen.getByRole('combobox', { name: control })).toBeEnabled()
     expect(screen.queryByRole('alert')).toBeNull()
     expect(read).toHaveBeenCalledTimes(2)
   })
 
-  it('edits origin-bound headers and certificate trust without showing header values in the rule list', async () => {
-    invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK } } }))
-    mount()
-    fireEvent.click(within(screen.getByRole('tablist', { name: '通用' })).getByRole('tab', { name: '网络' }))
-    await waitFor(() => expect(screen.getByRole('textbox', { name: '来源地址' })).toBeEnabled())
-    fireEvent.change(screen.getByRole('textbox', { name: '来源地址' }), { target: { value: 'https://media.invalid:8443/live' } })
-    fireEvent.change(screen.getByRole('textbox', { name: '来源请求头' }), { target: { value: 'Authorization: Bearer synthetic\nReferer: https://media.invalid/' } })
-    fireEvent.click(screen.getByRole('switch', { name: '校验该来源服务器证书' }))
-    fireEvent.click(screen.getByRole('button', { name: '加入来源设置' }))
-    expect(screen.getByRole('textbox', { name: '来源请求头' })).toHaveValue('')
-    expect(screen.queryByText('Bearer synthetic')).toBeNull()
-    fireEvent.change(screen.getByRole('spinbutton', { name: '同屏直播数量上限' }), { target: { value: '300' } })
-    const rule = { origin: 'https://media.invalid:8443', headers: { Authorization: 'Bearer synthetic', Referer: 'https://media.invalid/' }, verifyTls: false, verifyProxyTls: true }
-    invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK, sourceRules: [rule], maxExtraStreams: 300 } } }))
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('setNetworkPreferences', {
-      patch: { media: { maxExtraStreams: 300 }, sourceRules: { upsert: [rule], remove: [] } },
-    }))
-  })
-  it('shows open playback defaults and saves route, certificate and wait settings explicitly', async () => {
+  it('auto-saves advanced switches and custom proxy through the bridge without explicit save buttons', async () => {
     invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK } } }))
     mount()
     fireEvent.click(within(screen.getByRole('tablist', { name: '通用' })).getByRole('tab', { name: '网络' }))
     await waitFor(() => expect(screen.getByRole('combobox', { name: '取流连接方式' })).toBeEnabled())
-    expect(screen.getByRole('switch', { name: '校验取流服务器证书' })).not.toBeChecked()
-    expect(screen.getByRole('switch', { name: '校验 HTTPS 代理证书' })).not.toBeChecked()
-    expect(screen.getByRole('switch', { name: '允许媒体访问本机和局域网' })).toBeChecked()
-    expect(screen.getByRole('spinbutton', { name: '请求超时秒数' })).toHaveValue(0)
-    fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'custom' } })
-    fireEvent.change(screen.getByRole('textbox', { name: '取流代理地址' }), { target: { value: 'socks5://127.0.0.1:1080' } })
-    fireEvent.click(screen.getByRole('switch', { name: '校验取流服务器证书' }))
-    fireEvent.change(screen.getByRole('spinbutton', { name: '请求超时秒数' }), { target: { value: '30' } })
-    const media = { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080', verifyTls: true, requestTimeoutMs: 30000 }
-    invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media } }))
-    fireEvent.click(screen.getByRole('button', { name: '保存取流网络设置' }))
+    expect(screen.getByRole('switch', { name: /^允许媒体访问本机和局域网/, hidden: true })).toBeChecked()
+    invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK, allowPrivate: false } } }))
+    fireEvent.click(screen.getByRole('switch', { name: /^允许媒体访问本机和局域网/, hidden: true }))
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('setNetworkPreferences', {
-      patch: { media: { routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080', verifyTls: true, requestTimeoutMs: 30000 } },
+      patch: { media: { allowPrivate: false } },
+    }))
+    fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'custom' } })
+    const proxyInput = screen.getByRole('textbox', { name: '取流代理地址' })
+    fireEvent.change(proxyInput, { target: { value: 'socks5://127.0.0.1:1080' } })
+    const media = { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080', allowPrivate: false }
+    invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media } }))
+    fireEvent.blur(proxyInput)
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('setNetworkPreferences', {
+      patch: { media: { routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080' } },
     }))
   })
   it('omits the removed basic recognition panel switch from 对齐 settings', () => {

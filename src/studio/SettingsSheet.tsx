@@ -15,7 +15,7 @@ import type { DecoderPreferenceState, DecoderPreferenceUpdate } from '../../elec
 import type { HardwareAccelerationDisableReason, HardwareAccelerationState } from '../../electron/startupGuard'
 import { isWindows } from '../app/platform'
 import type { NetworkPreferencePatch, NetworkPreferenceState } from '../../electron/networkPreferences'
-import { applySourceRuleChanges, DEFAULT_MEDIA_NETWORK, isMaskedProxyUrl, MASKED_PROXY_PREFIX, proxyUrlHasCredentials, validMediaNetwork, validMediaProxyUrl, validMediaSourceRule, type MediaNetworkOptions, type MediaSourceRule } from '../../server/mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, isMaskedProxyUrl, MASKED_PROXY_PREFIX, PROXY_URL_KEYS, proxyUrlHasCredentials, validMediaProxyUrl, type MediaNetworkOptions, type ProxyUrlKey } from '../../server/mediaNetworkOptions'
 import type { LoginPlatform, LoginStatus } from '../../electron/login'
 import type { ToolsStatus } from '../../electron/toolsService'
 import { DOUYIN_LOGIN_CHANGED_EVENT, type DouyinSendState } from '../core/douyinMessage'
@@ -63,20 +63,13 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   onStartOnboarding?: () => void
 }): React.ReactNode {
   const [section, setSection] = useState<SettingsSection>(target.section)
-  const networkDraft = useRef<NetworkDraftStatus | null>(null)
-  const [leave, setLeave] = useState<(() => void) | null>(null)
   const tabsRef = useRef<HTMLElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const bodyAnimRef = useRef<Animation | null>(null)
   const prevSectionRef = useRef(section)
   const { box: tabBox, animate: tabAnimate } = useSlidingIndicator(tabsRef, section)
-  const requestLeave = (action: () => void): void => {
-    if (networkDraft.current?.dirty || networkDraft.current?.pending) setLeave(() => action)
-    else { setLeave(null); action() }
-  }
-  const close = (): void => requestLeave(onClose)
   const huya = isReadOnlyDanmakuRoom(room)
-  useEffect(() => { if (target.section !== section) requestLeave(() => setSection(target.section)) }, [target])
+  useEffect(() => { if (target.section !== section) setSection(target.section) }, [target])
   useEffect(() => { remember('settings:section', section) }, [section])
   useLayoutEffect(() => {
     if (prevSectionRef.current === section) return
@@ -98,7 +91,7 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   }, [section])
   useEffect(() => () => { bodyAnimRef.current?.cancel() }, [])
   return (
-    <Sheet title="设置" onClose={close} wide>
+    <Sheet title="设置" onClose={onClose} wide>
       <div className="settings">
         <nav ref={tabsRef} className="settings-tabs" role="tablist" aria-label="设置分区" data-sliding={tabBox ? 'true' : undefined}>
           {SECTIONS.map((item) => {
@@ -107,7 +100,7 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
               <button key={item.id} type="button" role="tab" aria-selected={active}
                 className={active ? 'is-on' : undefined}
                 data-slide-active={active ? 'true' : undefined}
-                onClick={() => { if (item.id !== section) requestLeave(() => setSection(item.id)) }}>
+                onClick={() => { if (item.id !== section) setSection(item.id) }}>
                 {item.label}
               </button>
             )
@@ -128,11 +121,7 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
           {section === 'general' && (
             <General
               target={target}
-              networkDraft={networkDraft}
-              requestLeave={requestLeave}
-              leave={leave}
-              onContinue={() => setLeave(null)}
-              onStartOnboarding={onStartOnboarding ? () => requestLeave(() => { onClose(); onStartOnboarding() }) : undefined}
+              onStartOnboarding={onStartOnboarding ? () => { onClose(); onStartOnboarding() } : undefined}
             />
           )}
           {section === 'accounts' && <AccountSettings target={target} onWatch={(next) => { onWatch(next); onClose() }} />}
@@ -192,27 +181,17 @@ const GENERAL: { id: GeneralPage; label: string }[] = [
   { id: 'about', label: '关于' },
 ]
 
-interface NetworkDraftStatus { dirty: boolean; pending: boolean }
-interface NetworkNavigation {
-  target: SettingsTarget
-  networkDraft: React.RefObject<NetworkDraftStatus | null>
-  requestLeave: (action: () => void) => void
-  leave: (() => void) | null
-  onContinue: () => void
-  onStartOnboarding?: () => void
-}
-
-function General({ target, networkDraft, requestLeave, leave, onContinue, onStartOnboarding }: NetworkNavigation): React.ReactNode {
+function General({ target, onStartOnboarding }: { target: SettingsTarget; onStartOnboarding?: () => void }): React.ReactNode {
   const [saved, setPage] = useRemembered<GeneralPage>('settings:general', target.general ?? 'align')
   const page = GENERAL.some(item => item.id === saved) ? saved : 'align'
   useEffect(() => { if (target.general) setPage(target.general) }, [target, setPage])
   return (
-    <SideTabs label="通用" value={page} onChange={next => { if (next !== page) requestLeave(() => setPage(next)) }} tabs={GENERAL}>
+    <SideTabs label="通用" value={page} onChange={setPage} tabs={GENERAL}>
       <div className="settings-page">
         {page === 'align' && <AlignPrefs />}
         {page === 'quality' && <QualityPrefs />}
         {page === 'shortcuts' && <ShortcutSettings />}
-        {page === 'network' && <Network networkDraft={networkDraft} leave={leave} onContinue={onContinue} />}
+        {page === 'network' && <Network />}
         {page === 'decoding' && <Decoding />}
         {page === 'pip' && <Group title="画中画"><PipSettings /></Group>}
         {page === 'capture' && <Group title="截图与 GIF"><CaptureSettings /></Group>}
@@ -596,36 +575,11 @@ const PROXY_NAME: Record<NetworkPreferenceState['systemProxy']['type'], string> 
   direct: '未设置，直接连接', HTTP: 'HTTP 代理', SOCKS: 'SOCKS 代理', PAC: '自动配置脚本（PAC）',
 }
 
-interface SourceRuleDraft { origin: string; headers: string; verifyTls: boolean; verifyProxyTls: boolean }
-const EMPTY_SOURCE_DRAFT: SourceRuleDraft = { origin: '', headers: '', verifyTls: true, verifyProxyTls: true }
-const SOURCE_PROBLEM = '请输入有效的 HTTP/HTTPS 来源，请求头每行使用「名称: 值」，名称不能重复'
-
-function sourceDraftRule(editor: SourceRuleDraft): MediaSourceRule {
-  const source = new URL(editor.origin.trim())
-  if (source.protocol !== 'http:' && source.protocol !== 'https:') throw new Error('source')
-  const pairs = editor.headers.split(/\r?\n/).filter(line => line.trim()).map(line => {
-    const colon = line.indexOf(':')
-    if (colon < 1) throw new Error('header')
-    return [line.slice(0, colon).trim(), line.slice(colon + 1).trim()] as const
-  })
-  if (new Set(pairs.map(([name]) => name.toLowerCase())).size !== pairs.length) throw new Error('duplicate header')
-  const rule = { origin: source.origin, headers: Object.fromEntries(pairs), verifyTls: editor.verifyTls, verifyProxyTls: editor.verifyProxyTls }
-  if (!validMediaSourceRule(rule)) throw new Error('source')
-  return rule
-}
-
-function withSourceRule(media: MediaNetworkOptions, rule: MediaSourceRule): MediaNetworkOptions {
-  return { ...media, sourceRules: [...(media.sourceRules ?? []).filter(item => item.origin !== rule.origin), rule] }
-}
-
-type NetworkDraftValues = { domesticRouting: NetworkPreferenceState['domesticRouting']; media: MediaNetworkOptions }
-
 function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetworkOptions & {
   youtubeProxyUrl: string
   twitchProxyUrl: string
   twitchDirectSegments: boolean
   youtubePreferLowBitrate: boolean
-  lowLatencyLocalBuffer: boolean
 } {
   return {
     ...DEFAULT_MEDIA_NETWORK,
@@ -634,45 +588,146 @@ function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetwork
     twitchProxyUrl: media?.twitchProxyUrl ?? '',
     twitchDirectSegments: media?.twitchDirectSegments ?? false,
     youtubePreferLowBitrate: media?.youtubePreferLowBitrate ?? false,
-    lowLatencyLocalBuffer: media?.lowLatencyLocalBuffer ?? false,
   }
 }
 
-function sameSourceRule(first: MediaSourceRule, second: MediaSourceRule): boolean {
-  const headers = Object.entries(first.headers)
-  return first.origin === second.origin && first.verifyTls === second.verifyTls && first.verifyProxyTls === second.verifyProxyTls
-    && headers.length === Object.keys(second.headers).length
-    && headers.every(([name, value]) => Object.hasOwn(second.headers, name) && second.headers[name] === value)
-}
-
-function networkPatch(saved: NetworkPreferenceState, { domesticRouting, media }: NetworkDraftValues): NetworkPreferencePatch {
-  const { sourceRules: previousRules = [], ...previousMedia } = withNetworkDefaults(saved.media)
-  const { sourceRules = [], ...nextMedia } = withNetworkDefaults(media)
-  const fields = Object.entries(nextMedia).filter(([key, value]) => value !== previousMedia[key as keyof typeof previousMedia])
-  const previousByOrigin = new Map(previousRules.map(rule => [rule.origin, rule]))
-  const origins = new Set(sourceRules.map(rule => rule.origin))
-  const upsert = sourceRules.filter(rule => {
-    const previous = previousByOrigin.get(rule.origin)
-    return !previous || !sameSourceRule(previous, rule)
-  })
-  const remove = previousRules.filter(rule => !origins.has(rule.origin)).map(rule => rule.origin)
+function mergeNetworkPatch(
+  base: NetworkPreferencePatch | null,
+  incoming: NetworkPreferencePatch,
+): NetworkPreferencePatch {
+  if (!base) {
+    return {
+      ...(incoming.domesticRouting !== undefined ? { domesticRouting: incoming.domesticRouting } : {}),
+      ...(incoming.media ? { media: { ...incoming.media } } : {}),
+    }
+  }
   return {
-    ...(domesticRouting !== saved.domesticRouting ? { domesticRouting } : {}),
-    ...(fields.length ? { media: Object.fromEntries(fields) } : {}),
-    ...(upsert.length || remove.length ? { sourceRules: { upsert, remove } } : {}),
+    ...(base.domesticRouting !== undefined ? { domesticRouting: base.domesticRouting } : {}),
+    ...(incoming.domesticRouting !== undefined ? { domesticRouting: incoming.domesticRouting } : {}),
+    ...(base.media || incoming.media ? { media: { ...base.media, ...incoming.media } } : {}),
   }
 }
 
-function ProxyAddressField({ label, value, savedValue, placeholder, hint, disabled, onChange }: {
+type NetworkSaveEvent =
+  | { kind: 'state' }
+  | { kind: 'saved'; value: NetworkPreferenceState; patch: NetworkPreferencePatch; drained: boolean; hadError: boolean }
+  | { kind: 'error'; error: unknown; message?: string; patch: NetworkPreferencePatch; drained: boolean }
+
+/** Module-level serialized save coordinator so close/reopen never reorders in-flight and queued writes. */
+class NetworkSaveCoordinator {
+  inFlight: NetworkPreferencePatch | null = null
+  queued: NetworkPreferencePatch | null = null
+  saving = false
+  private listeners = new Set<(event: NetworkSaveEvent) => void>()
+
+  subscribe(listener: (event: NetworkSaveEvent) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private emit(event: NetworkSaveEvent): void {
+    for (const listener of this.listeners) listener(event)
+  }
+
+  enqueue(patch: NetworkPreferencePatch): void {
+    this.queued = mergeNetworkPatch(this.queued, patch)
+    this.emit({ kind: 'state' })
+    void this.drain()
+  }
+
+  clearQueuedRouting(): void {
+    if (!this.queued?.media || !Object.hasOwn(this.queued.media, 'routing')) return
+    const restMedia = { ...this.queued.media }
+    delete restMedia.routing
+    if (restMedia.proxyUrl === '') delete restMedia.proxyUrl
+    const hasMedia = Object.keys(restMedia).length > 0
+    if (this.queued.domesticRouting !== undefined || hasMedia) {
+      this.queued = {
+        ...(this.queued.domesticRouting !== undefined ? { domesticRouting: this.queued.domesticRouting } : {}),
+        ...(hasMedia ? { media: restMedia } : {}),
+      }
+    } else {
+      this.queued = null
+    }
+    this.emit({ kind: 'state' })
+  }
+
+  private async drain(): Promise<void> {
+    if (this.saving) return
+    this.saving = true
+    let hadError = false
+    try {
+      while (this.queued) {
+        const nextPatch = this.queued
+        this.queued = null
+        this.inFlight = nextPatch
+        this.emit({ kind: 'state' })
+        try {
+          const result = await apiClient.setNetworkPreferences({ patch: nextPatch })
+          this.inFlight = null
+          const drained = !this.queued
+          if (result.ok) {
+            this.emit({ kind: 'saved', value: result.value, patch: nextPatch, drained, hadError })
+          } else {
+            hadError = true
+            this.emit({ kind: 'error', error: result, patch: nextPatch, drained })
+          }
+        } catch (caught) {
+          this.inFlight = null
+          hadError = true
+          const drained = !this.queued
+          this.emit({ kind: 'error', error: displayError(caught, '网络设置保存失败，请重试'), patch: nextPatch, drained })
+        }
+      }
+    } finally {
+      this.saving = false
+      this.inFlight = null
+      this.emit({ kind: 'state' })
+    }
+  }
+}
+
+const networkSaveQueue = new NetworkSaveCoordinator()
+
+function validateProxyValue(
+  key: ProxyUrlKey,
+  value: string,
+  requireNonEmpty: boolean,
+  hasSavedCustomProxy: boolean,
+): string | null {
+  if (value === '') {
+    if (!requireNonEmpty) return null
+    return hasSavedCustomProxy
+      ? '自定义代理模式需要填写代理地址；可切换其他连接方式或清除已保存的代理'
+      : '自定义代理模式需要填写代理地址，支持 HTTP、HTTPS 和 SOCKS5'
+  }
+  if (value.startsWith(MASKED_PROXY_PREFIX) || isMaskedProxyUrl(value)) {
+    return '请重新输入完整的代理地址和凭据，或清空该地址'
+  }
+  if (!validMediaProxyUrl(value)) {
+    if (key === 'youtubeProxyUrl') return '请检查 YouTube 专用代理地址，仅支持 HTTP、HTTPS 和 SOCKS5'
+    if (key === 'twitchProxyUrl') return '请检查 Twitch 专用代理地址，仅支持 HTTP、HTTPS 和 SOCKS5'
+    return '请检查取流代理地址，仅支持 HTTP、HTTPS 和 SOCKS5'
+  }
+  return null
+}
+
+function ProxyAddressField({ label, value, savedValue, placeholder, hint, maskedHint, disabled, error, clearAction, onChange, onCommit }: {
   label: string
   value: string
   savedValue: string
   placeholder: string
   hint: string
+  maskedHint?: string
   disabled: boolean
+  error?: string
+  clearAction?: { label: string; onClick: () => void }
   onChange: (next: string) => void
+  onCommit: () => void
 }): React.ReactNode {
   const inputId = useId()
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const revealButtonRef = useRef<HTMLButtonElement | null>(null)
   const [revealed, setRevealed] = useState(false)
   useEffect(() => { setRevealed(false) }, [savedValue])
   useEffect(() => { if (!value) setRevealed(false) }, [value])
@@ -685,242 +740,319 @@ function ProxyAddressField({ label, value, savedValue, placeholder, hint, disabl
         <label htmlFor={inputId}>{label}</label>
         {editableSensitive && (
           <button
+            ref={revealButtonRef}
             className="btn-quiet small"
             type="button"
             disabled={disabled}
             aria-pressed={revealed}
             aria-label={`${revealed ? '隐藏' : '显示'}${label}`}
+            onMouseDown={event => event.preventDefault()}
             onClick={() => setRevealed(current => !current)}
+            onBlur={event => {
+              if (inputRef.current && event.relatedTarget === inputRef.current) return
+              onCommit()
+            }}
           >
             {revealed ? '隐藏' : '显示'}
           </button>
         )}
       </div>
       <input
+        ref={inputRef}
         id={inputId}
         className="text-input"
         type={hidden ? 'password' : 'text'}
         aria-label={label}
+        aria-invalid={Boolean(error)}
         value={value}
         placeholder={placeholder}
         disabled={disabled}
         autoComplete="off"
         spellCheck={false}
         onChange={event => onChange(event.target.value)}
+        onBlur={event => {
+          if (revealButtonRef.current && event.relatedTarget === revealButtonRef.current) return
+          onCommit()
+        }}
+        onKeyDown={event => {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            onCommit()
+          }
+        }}
       />
       <small>{hint}</small>
-      {untouchedMasked && <small>已保存带账号凭据的代理地址；未修改将保留原凭据，清空可移除</small>}
+      {untouchedMasked && <small>{maskedHint ?? '已保存带账号凭据的代理地址；未修改将保留原凭据，清空可移除'}</small>}
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {clearAction && (
+        <div className="row-end">
+          <button
+            className="btn-quiet small"
+            type="button"
+            onMouseDown={event => event.preventDefault()}
+            onClick={clearAction.onClick}
+          >
+            {clearAction.label}
+          </button>
+        </div>
+      )}
     </div>
   )
 }
 
-function sourceEditorFor(rule?: MediaSourceRule): SourceRuleDraft {
-  return rule ? { origin: rule.origin, headers: Object.entries(rule.headers).map(([name, value]) => `${name}: ${value}`).join('\n'),
-    verifyTls: rule.verifyTls, verifyProxyTls: rule.verifyProxyTls } : { ...EMPTY_SOURCE_DRAFT }
-}
-
-function SourceNetworkRules({ rules, onRemove, disabled, editor, onEdit, onSelect, onAdd, problem, originInput }: {
-  rules: MediaSourceRule[]; onRemove: (origin: string) => void; disabled: boolean
-  editor: SourceRuleDraft; onEdit: (editor: SourceRuleDraft) => void; onSelect: (origin: string | null) => void; onAdd: () => void; problem: string
-  originInput: React.RefObject<HTMLInputElement | null>
-}): React.ReactNode {
-  const change = <K extends keyof SourceRuleDraft>(key: K, value: SourceRuleDraft[K]): void => onEdit({ ...editor, [key]: value })
-  return <div className="field-stack">
-    <span className="field-label">按来源配置</span>
-    <p className="muted">请求头仅发往此来源（协议、域名和端口），点击保存时一并保存编辑框内容</p>
-    {rules.map(rule => <div className="row-split" key={rule.origin}>
-      <span title={rule.origin} style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{rule.origin}（{Object.keys(rule.headers).length} 个请求头）</span>
-      <span className="row-end" style={{ flexShrink: 0 }}>
-        <button className="btn-quiet small" type="button" aria-label={`编辑来源 ${rule.origin}`} disabled={disabled} onClick={() => onSelect(rule.origin)}>编辑</button>
-        <button className="btn-quiet small" type="button" aria-label={`移除来源 ${rule.origin}`} disabled={disabled} onClick={() => {
-          onRemove(rule.origin)
-          if (URL.parse(editor.origin.trim())?.origin === rule.origin) onSelect(null)
-        }}>移除</button>
-      </span>
-    </div>)}
-    <label className="field-stack"><span>来源地址</span><input className="text-input" ref={originInput} value={editor.origin} disabled={disabled}
-      aria-invalid={!!problem} placeholder="https://example.com:8443" onChange={event => change('origin', event.target.value)} /></label>
-    <label className="field-stack"><span>来源请求头</span><textarea className="text-input" value={editor.headers} disabled={disabled} rows={4}
-      aria-invalid={!!problem} placeholder={'Referer: https://example.com/\nUser-Agent: MyPlayer'} onChange={event => change('headers', event.target.value)} spellCheck={false} /></label>
-    <Switch label="校验该来源服务器证书" checked={editor.verifyTls} disabled={disabled} onChange={value => change('verifyTls', value)} />
-    <Switch label="校验该来源 HTTPS 代理证书" checked={editor.verifyProxyTls} disabled={disabled} onChange={value => change('verifyProxyTls', value)} />
-    <p className="muted">此处的证书设置也适用于带登录信息的取流连接</p>
-    <button className="btn-quiet small" type="button" disabled={disabled || !editor.origin.trim()} onClick={onAdd}>加入来源设置</button>
-    {problem && <p className="form-error" role="alert">{problem}</p>}
-  </div>
-}
-
-function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'networkDraft' | 'leave' | 'onContinue'>): React.ReactNode {
+function Network(): React.ReactNode {
   const mounted = useMounted()
-  const [values, setValues] = useState<{ saved: NetworkPreferenceState; draft: NetworkDraftValues } | null>(null)
-  const [pending, setPending] = useState(true)
+  const [saved, setSavedState] = useState<NetworkPreferenceState | null>(null)
+  const [, setQueueTick] = useState(0)
+  const [proxyDrafts, setProxyDraftsState] = useState<Partial<Record<ProxyUrlKey, string>>>({})
+  const [fieldErrors, setFieldErrorsState] = useState<Partial<Record<ProxyUrlKey, string>>>({})
+  const [pendingCustomRouting, setPendingCustomRoutingState] = useState(false)
+  const [statusMessage, setStatusMessage] = useState('')
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
-  const [selectedOrigin, selectOrigin] = useState<string | null>(null)
-  const [editedSource, setEditedSource] = useState<{ editor: SourceRuleDraft; original?: MediaSourceRule } | null>(null)
-  const [sourceProblem, setSourceProblem] = useState('')
-  const [message, setMessage] = useState('')
-  const originInput = useRef<HTMLInputElement | null>(null)
-  const saving = useRef(false)
-  const readVersion = useRef(0)
-  const refreshAfterSave = useRef(false)
-  const state = values?.saved
-  const draft = values ? withNetworkDefaults(values.draft.media) : withNetworkDefaults()
-  const domesticRouting = values?.draft.domesticRouting ?? 'direct'
-  const selectedRule = draft.sourceRules?.find(rule => rule.origin === selectedOrigin)
-  const editor = editedSource?.editor ?? sourceEditorFor(selectedRule)
-  const hasSourceDraft = !!editor.origin.trim() || !!editor.headers.trim() || !editor.verifyTls || !editor.verifyProxyTls
-  let candidate: MediaNetworkOptions = draft
-  let invalidSource = false
-  if (editedSource && hasSourceDraft) {
-    try {
-      const rule = sourceDraftRule(editor)
-      if (!editedSource.original || !sameSourceRule(editedSource.original, rule)) candidate = withSourceRule(draft, rule)
-    } catch { invalidSource = true }
+
+  const savedRef = useRef<NetworkPreferenceState | null>(null)
+  const proxyDraftsRef = useRef<Partial<Record<ProxyUrlKey, string>>>({})
+  const fieldErrorsRef = useRef<Partial<Record<ProxyUrlKey, string>>>({})
+  const pendingCustomRoutingRef = useRef(false)
+  const readVersionRef = useRef(0)
+  const refreshAfterSaveRef = useRef(false)
+
+  const setSaved = (next: NetworkPreferenceState): void => {
+    savedRef.current = next
+    if (mounted.current) setSavedState(next)
   }
-  const patch = state && networkPatch(state, { domesticRouting, media: candidate })
-  const dirty = !!patch && (invalidSource || Object.keys(patch).length > 0)
-  networkDraft.current = { dirty, pending: saving.current }
-  useEffect(() => () => { networkDraft.current = null }, [networkDraft])
-  const setSaved = (saved: NetworkPreferenceState, preserveDraft: boolean): void => {
-    setValues(previous => {
-      const edits = preserveDraft && previous ? networkPatch(previous.saved, previous.draft) : {}
-      const media = withNetworkDefaults({ ...saved.media, ...edits.media })
-      if (edits.sourceRules) media.sourceRules = applySourceRuleChanges(media.sourceRules ?? [], edits.sourceRules)
-      return { saved, draft: { domesticRouting: edits.domesticRouting ?? saved.domesticRouting, media } }
-    })
+
+  const setPendingCustomRouting = (next: boolean): void => {
+    pendingCustomRoutingRef.current = next
+    if (mounted.current) setPendingCustomRoutingState(next)
   }
-  const selectSource = (origin: string | null): void => {
-    selectOrigin(origin)
-    setEditedSource(null)
-    setSourceProblem('')
-    setMessage('')
-    setError('')
+
+  const updateProxyDraft = (key: ProxyUrlKey, value: string | undefined): void => {
+    const next = { ...proxyDraftsRef.current }
+    if (value === undefined) delete next[key]
+    else next[key] = value
+    proxyDraftsRef.current = next
+    if (mounted.current) setProxyDraftsState(next)
   }
-  const refresh = async (showPending = true): Promise<void> => {
-    const version = ++readVersion.current
-    const current = () => mounted.current && version === readVersion.current
-    if (showPending) setPending(true)
+
+  const setFieldError = (key: ProxyUrlKey, next: string | undefined): void => {
+    const previous = fieldErrorsRef.current
+    if (previous[key] === next) return
+    const updated = { ...previous }
+    if (!next) delete updated[key]
+    else updated[key] = next
+    fieldErrorsRef.current = updated
+    if (mounted.current) setFieldErrorsState(updated)
+  }
+
+  const refresh = async (): Promise<void> => {
+    const version = ++readVersionRef.current
+    const current = () => mounted.current && version === readVersionRef.current
     setLoadError('')
     try {
       const result = await apiClient.getNetworkPreferences()
       if (!current()) return
-      if (result.ok) setSaved(result.value, true)
-      else setLoadError(result)
+      if (result.ok) {
+        if (networkSaveQueue.saving) {
+          if (!savedRef.current) setSaved(result.value)
+          return
+        }
+        setSaved(result.value)
+        if (result.value.media?.routing === 'custom' && proxyDraftsRef.current.proxyUrl !== '') {
+          setPendingCustomRouting(false)
+        }
+      } else {
+        setLoadError(result)
+      }
     } catch (caught) {
       if (current()) setLoadError(displayError(caught, '网络设置读取失败，请重试'))
-    } finally { if (current() && !saving.current) setPending(false) }
+    }
   }
+
   useEffect(() => {
+    const releaseQueue = networkSaveQueue.subscribe(event => {
+      if (!mounted.current) return
+      setQueueTick(tick => tick + 1)
+      if (event.kind === 'state') {
+        if (networkSaveQueue.saving) setStatusMessage('正在保存…')
+        return
+      }
+      if (event.kind === 'saved') {
+        readVersionRef.current++
+        setSaved(event.value)
+        if (event.patch.media?.routing === 'custom' && !networkSaveQueue.queued?.media?.routing) {
+          setPendingCustomRouting(false)
+        }
+        if (event.patch.media) {
+          for (const key of PROXY_URL_KEYS) {
+            if (Object.hasOwn(event.patch.media, key) && proxyDraftsRef.current[key] === event.patch.media[key]) {
+              updateProxyDraft(key, undefined)
+            }
+          }
+        }
+        setLoadError('')
+        if (!event.hadError) setError('')
+        if (event.drained) {
+          const hasFieldError = Object.keys(fieldErrorsRef.current).length > 0
+          setStatusMessage(event.hadError || hasFieldError ? '' : '已自动保存')
+          if (refreshAfterSaveRef.current) {
+            refreshAfterSaveRef.current = false
+            void refresh()
+          }
+        }
+        return
+      }
+      setError(event.error as Parameters<typeof setError>[0])
+      setStatusMessage('')
+      if (event.drained && refreshAfterSaveRef.current) {
+        refreshAfterSaveRef.current = false
+        void refresh()
+      }
+    })
     const unsubscribe = apiClient.subscribeFeatures(event => {
       if (event.topic !== 'network-preferences-changed') return
-      if (saving.current) refreshAfterSave.current = true
-      else void refresh(false)
+      if (networkSaveQueue.saving) refreshAfterSaveRef.current = true
+      else void refresh()
     })
     void refresh()
-    return () => { readVersion.current++; unsubscribe() }
+    return () => { readVersionRef.current++; releaseQueue(); unsubscribe() }
   }, [])
-  const proxy = state?.systemProxy
-  const updateDraft = (update: (previous: NetworkDraftValues) => NetworkDraftValues): void => {
-    setValues(previous => previous ? { ...previous, draft: update(previous.draft) } : previous)
-    setMessage('')
+
+  const enqueuePatch = (patch: NetworkPreferencePatch): void => {
+    if (!savedRef.current) return
     setError('')
+    networkSaveQueue.enqueue(patch)
   }
-  const change = <K extends keyof MediaNetworkOptions>(key: K, value: MediaNetworkOptions[K]): void => {
-    updateDraft(previous => ({ ...previous, media: { ...previous.media, [key]: value } }))
-  }
-  const addSource = (): void => {
-    try {
-      const rule = sourceDraftRule(editor)
-      if (!editedSource?.original || !sameSourceRule(editedSource.original, rule)) {
-        updateDraft(previous => ({ ...previous, media: withSourceRule(previous.media, rule) }))
-      }
-      selectSource(null)
-    } catch { setSourceProblem(SOURCE_PROBLEM); originInput.current?.focus() }
-  }
-  const discard = (): void => {
-    if (state) setSaved(state, false)
-    selectSource(null)
-  }
-  const saveMedia = async (): Promise<boolean> => {
-    if (pending || !patch || saving.current || !dirty) return false
-    if (invalidSource) { setSourceProblem(SOURCE_PROBLEM); originInput.current?.focus(); return false }
-    if (!validMediaNetwork({ ...DEFAULT_MEDIA_NETWORK, sourceRules: candidate.sourceRules })) {
-      setSourceProblem('来源设置总大小超出限制，请减少请求头内容'); originInput.current?.focus(); return false
-    }
-    const modifiedMedia = patch.media
-    if (modifiedMedia) {
-      for (const key of ['proxyUrl', 'youtubeProxyUrl', 'twitchProxyUrl'] as const) {
-        const next = modifiedMedia[key]
-        if (typeof next === 'string' && (next.startsWith(MASKED_PROXY_PREFIX) || isMaskedProxyUrl(next))) {
-          setError('请重新输入完整的代理地址和凭据，或清空该地址')
-          return false
-        }
-      }
-    }
-    if (!validMediaNetwork(candidate, { allowMaskedProxy: true })) {
-      const invalidPlatformProxy = (['youtubeProxyUrl', 'twitchProxyUrl'] as const).find(key => {
-        const value = candidate[key]
-        return typeof value === 'string' && value !== '' && !isMaskedProxyUrl(value) && !validMediaProxyUrl(value)
-      })
-      setError(invalidPlatformProxy === 'youtubeProxyUrl'
-        ? '请检查 YouTube 专用代理地址，仅支持 HTTP、HTTPS 和 SOCKS5'
-        : invalidPlatformProxy === 'twitchProxyUrl'
-          ? '请检查 Twitch 专用代理地址，仅支持 HTTP、HTTPS 和 SOCKS5'
-          : '请检查代理地址和网络参数')
-      return false
-    }
-    saving.current = true
-    networkDraft.current = { dirty, pending: true }
-    setPending(true)
+
+  const inFlightPatch = networkSaveQueue.inFlight
+  const queuedPatch = networkSaveQueue.queued
+  const savedMedia = withNetworkDefaults(saved?.media)
+  const effectiveDomesticRouting =
+    queuedPatch?.domesticRouting
+    ?? inFlightPatch?.domesticRouting
+    ?? saved?.domesticRouting
+    ?? 'direct'
+  const effectiveMedia = withNetworkDefaults({
+    ...savedMedia,
+    ...inFlightPatch?.media,
+    ...queuedPatch?.media,
+    ...(pendingCustomRouting ? { routing: 'custom' as const } : {}),
+  })
+
+  const proxyValue = (key: ProxyUrlKey): string => proxyDrafts[key] ?? effectiveMedia[key]
+
+  const handleProxyChange = (key: ProxyUrlKey, next: string): void => {
+    updateProxyDraft(key, next)
+    setFieldError(key, undefined)
     setError('')
-    setSourceProblem('')
-    setMessage('')
-    try {
-      const result = await apiClient.setNetworkPreferences({ patch })
-      if (!mounted.current) return false
-      if (result.ok) {
-        readVersion.current++
-        setSaved(result.value, false)
-        selectSource(null)
-        setLoadError('')
-        setMessage('网络设置已保存')
-        return true
-      }
-      setError(result)
-      return false
-    } catch (caught) {
-      if (mounted.current) setError(displayError(caught, '网络设置保存失败，请重试'))
-      return false
-    } finally {
-      saving.current = false
-      if (mounted.current) {
-        setPending(false)
-        if (refreshAfterSave.current) {
-          refreshAfterSave.current = false
-          void refresh(false)
-        }
-      }
+    setStatusMessage('')
+  }
+
+  const commitProxy = (key: ProxyUrlKey, options?: { forceRoutingCustom?: boolean }): void => {
+    if (!savedRef.current) return
+    const currentSavedMedia = withNetworkDefaults(savedRef.current.media)
+    const savedValue = currentSavedMedia[key]
+    const pendingValue = networkSaveQueue.queued?.media?.[key] ?? networkSaveQueue.inFlight?.media?.[key]
+    const committedOrPendingValue = pendingValue ?? savedValue
+    const rawValue = proxyDraftsRef.current[key] ?? committedOrPendingValue
+    const committedOrPendingRouting =
+      networkSaveQueue.queued?.media?.routing
+      ?? networkSaveQueue.inFlight?.media?.routing
+      ?? currentSavedMedia.routing
+    const needsCustomRouting = key === 'proxyUrl'
+      && Boolean(options?.forceRoutingCustom || pendingCustomRoutingRef.current)
+
+    if (rawValue === committedOrPendingValue && (!needsCustomRouting || committedOrPendingRouting === 'custom')) {
+      setFieldError(key, undefined)
+      if (rawValue === savedValue && pendingValue === undefined) updateProxyDraft(key, undefined)
+      return
+    }
+
+    if (needsCustomRouting && rawValue === savedValue && isMaskedProxyUrl(savedValue)) {
+      setFieldError(key, undefined)
+      updateProxyDraft(key, undefined)
+      enqueuePatch({ media: { routing: 'custom' } })
+      return
+    }
+
+    const requireNonEmpty = key === 'proxyUrl' && (needsCustomRouting || committedOrPendingRouting === 'custom')
+    const problem = validateProxyValue(key, rawValue, requireNonEmpty, key === 'proxyUrl' && currentSavedMedia.proxyUrl !== '')
+    if (problem) {
+      setFieldError(key, problem)
+      setStatusMessage('')
+      return
+    }
+
+    setFieldError(key, undefined)
+    const mediaPatch: Partial<Omit<MediaNetworkOptions, 'sourceRules'>> = {}
+    if (rawValue !== committedOrPendingValue) mediaPatch[key] = rawValue
+    // Always pair routing: 'custom' whenever persisted OR pending routing is not 'custom'
+    // (covers both an earlier custom failure and an in-flight clear-to-platform write).
+    if (needsCustomRouting && (currentSavedMedia.routing !== 'custom' || committedOrPendingRouting !== 'custom')) {
+      mediaPatch.routing = 'custom'
+    }
+    if (Object.keys(mediaPatch).length > 0) {
+      enqueuePatch({ media: mediaPatch })
     }
   }
-  const finishLeave = async (save: boolean): Promise<void> => {
-    if (saving.current) return
-    const action = leave
-    const success = save ? !dirty || await saveMedia() : true
-    if (!save) discard()
-    onContinue()
-    if (success) action?.()
+
+  const clearSavedCustomProxy = (): void => {
+    if (!savedRef.current) return
+    setPendingCustomRouting(false)
+    setFieldError('proxyUrl', undefined)
+    updateProxyDraft('proxyUrl', '')
+    enqueuePatch({ media: { routing: 'platform', proxyUrl: '' } })
   }
+
+  const handleRoutingChange = (nextRouting: MediaNetworkOptions['routing']): void => {
+    if (!savedRef.current) return
+    const currentSavedMedia = withNetworkDefaults(savedRef.current.media)
+    const committedOrPendingRouting =
+      networkSaveQueue.queued?.media?.routing
+      ?? networkSaveQueue.inFlight?.media?.routing
+      ?? currentSavedMedia.routing
+
+    if (nextRouting === 'custom') {
+      const pendingProxy = networkSaveQueue.queued?.media?.proxyUrl ?? networkSaveQueue.inFlight?.media?.proxyUrl
+      const currentProxy = proxyDraftsRef.current.proxyUrl ?? pendingProxy ?? currentSavedMedia.proxyUrl
+      if (!currentProxy) {
+        networkSaveQueue.clearQueuedRouting()
+        setPendingCustomRouting(true)
+        setFieldError('proxyUrl', undefined)
+        setError('')
+        setStatusMessage('')
+        return
+      }
+      if (proxyDraftsRef.current.proxyUrl !== undefined && proxyDraftsRef.current.proxyUrl !== currentSavedMedia.proxyUrl) {
+        networkSaveQueue.clearQueuedRouting()
+        setPendingCustomRouting(true)
+        commitProxy('proxyUrl', { forceRoutingCustom: true })
+        return
+      }
+      setPendingCustomRouting(false)
+      if (committedOrPendingRouting !== 'custom') enqueuePatch({ media: { routing: 'custom' } })
+      return
+    }
+
+    setPendingCustomRouting(false)
+    setFieldError('proxyUrl', undefined)
+    const shouldClearSavedProxy = proxyDraftsRef.current.proxyUrl === '' && currentSavedMedia.proxyUrl !== ''
+    const mediaPatch: Partial<Omit<MediaNetworkOptions, 'sourceRules'>> = {}
+    if (committedOrPendingRouting !== nextRouting) mediaPatch.routing = nextRouting
+    if (shouldClearSavedProxy) mediaPatch.proxyUrl = ''
+    if (Object.keys(mediaPatch).length > 0) {
+      enqueuePatch({ media: mediaPatch })
+    }
+  }
+
+  const proxy = saved?.systemProxy
+  const customWaitingForAddress = pendingCustomRouting && !savedMedia.proxyUrl
+  const showClearCustomProxyAction = effectiveMedia.routing === 'custom'
+    && savedMedia.proxyUrl !== ''
+    && proxyDrafts.proxyUrl === ''
   return (
     <Group title="网络">
-      {leave && <div className="writes-confirm" role="alertdialog" aria-label="未保存的网络设置">
-        <p>{pending ? '正在保存网络设置' : dirty ? '网络设置有未保存改动' : '网络设置已保存'}</p>
-        <div className="row-end">
-          <button className="btn-solid small" type="button" disabled={pending} onClick={() => void finishLeave(true)}>保存</button>
-          <button className="btn-quiet small" type="button" disabled={pending} onClick={() => void finishLeave(false)}>放弃</button>
-          <button className="btn-quiet small" type="button" disabled={pending} onClick={() => { onContinue(); originInput.current?.focus() }} autoFocus>继续编辑</button>
-        </div>
-      </div>}
       <div className="row-split">
         <span>系统代理</span>
         <span className="muted">{loadError ? '读取失败' : proxy ? PROXY_NAME[proxy.type] : '正在读取'}</span>
@@ -932,105 +1064,100 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
         <p className="note-warn">不支持当前系统代理，请改用 HTTP 或 SOCKS5 代理</p>
       )}
       {proxy?.fallbackReason === 'proxy-resolution-failed' && <p className="note-warn">无法读取系统代理，请检查系统代理设置</p>}
-      <p className="muted">选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理。</p>
-      {state && <>
-      <Switch label="国内平台直接连接" detail="适用于按平台连接，保存后下次载入直播间生效"
-        checked={domesticRouting === 'direct'} disabled={pending} onChange={on => updateDraft(previous => ({ ...previous, domesticRouting: on ? 'direct' : 'system' }))} />
-      <form className="field-stack" onSubmit={event => { event.preventDefault(); void saveMedia() }}>
-        <span className="field-label">取流网络</span>
-        <p className="muted">保存后需重新载入片源</p>
-        <label className="field-stack">
-          <span>取流连接方式</span>
-          <select value={draft.routing} disabled={pending || !state} onChange={event => change('routing', event.target.value as MediaNetworkOptions['routing'])}>
-            <option value="platform">按平台连接</option><option value="system">全部使用系统代理</option>
-            <option value="direct">全部直接连接</option><option value="custom">自定义代理</option>
-          </select>
-        </label>
-        {draft.routing === 'custom' && (
-          <ProxyAddressField
-            label="取流代理地址"
-            value={draft.proxyUrl}
-            savedValue={state.media?.proxyUrl ?? ''}
-            placeholder="http://127.0.0.1:7890"
-            hint="支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号"
-            disabled={pending || !state}
-            onChange={value => change('proxyUrl', value)}
+      <p className="muted">修改后自动保存，下次载入直播间或片源生效。选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理。</p>
+      {saved && (
+        <div className="field-stack">
+          <Switch
+            label="国内平台直接连接"
+            detail="国内平台的直播流、接口与弹幕不走系统代理"
+            checked={effectiveDomesticRouting === 'direct'}
+            onChange={on => enqueuePatch({ domesticRouting: on ? 'direct' : 'system' })}
           />
-        )}
-        {draft.routing === 'platform' && <>
-          <ProxyAddressField
-            label="YouTube 专用代理地址"
-            value={draft.youtubeProxyUrl}
-            savedValue={state.media?.youtubeProxyUrl ?? ''}
-            placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
-            hint="仅用于 YouTube 解析、拉流与取流工具更新；支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号"
-            disabled={pending || !state}
-            onChange={value => change('youtubeProxyUrl', value)}
+          <label className="field-stack">
+            <span>取流连接方式</span>
+            <select
+              value={effectiveMedia.routing}
+              onChange={event => handleRoutingChange(event.target.value as MediaNetworkOptions['routing'])}
+            >
+              <option value="platform">按平台连接</option>
+              <option value="system">全部使用系统代理</option>
+              <option value="direct">全部直接连接</option>
+              <option value="custom">自定义代理</option>
+            </select>
+          </label>
+          {effectiveMedia.routing === 'custom' && (
+            <ProxyAddressField
+              label="取流代理地址"
+              value={proxyValue('proxyUrl')}
+              savedValue={savedMedia.proxyUrl}
+              placeholder="http://127.0.0.1:7890"
+              hint={customWaitingForAddress
+                ? '填写代理地址后按回车或移开焦点自动保存；支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号'
+                : '支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号；按回车或移开焦点自动保存'}
+              maskedHint="已保存带账号凭据的代理地址；未修改将保留原凭据，清空并切换连接方式可移除"
+              disabled={false}
+              error={fieldErrors.proxyUrl}
+              clearAction={showClearCustomProxyAction ? { label: '清除代理并切回按平台连接', onClick: clearSavedCustomProxy } : undefined}
+              onChange={value => handleProxyChange('proxyUrl', value)}
+              onCommit={() => commitProxy('proxyUrl')}
+            />
+          )}
+          {effectiveMedia.routing === 'platform' && <>
+            <ProxyAddressField
+              label="YouTube 专用代理地址"
+              value={proxyValue('youtubeProxyUrl')}
+              savedValue={savedMedia.youtubeProxyUrl}
+              placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
+              hint="仅用于 YouTube 解析、拉流与取流工具更新；支持 HTTP、HTTPS 和 SOCKS5，按回车或移开焦点自动保存"
+              disabled={false}
+              error={fieldErrors.youtubeProxyUrl}
+              onChange={value => handleProxyChange('youtubeProxyUrl', value)}
+              onCommit={() => commitProxy('youtubeProxyUrl')}
+            />
+            <ProxyAddressField
+              label="Twitch 专用代理地址"
+              value={proxyValue('twitchProxyUrl')}
+              savedValue={savedMedia.twitchProxyUrl}
+              placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
+              hint="仅用于 Twitch 解析与拉流；支持 HTTP、HTTPS 和 SOCKS5，按回车或移开焦点自动保存"
+              disabled={false}
+              error={fieldErrors.twitchProxyUrl}
+              onChange={value => handleProxyChange('twitchProxyUrl', value)}
+              onCommit={() => commitProxy('twitchProxyUrl')}
+            />
+          </>}
+          <Switch
+            label="Twitch 视频分片尝试直连"
+            detail="控制面走代理，视频分片优先直连以节省代理流量；直连失败或超时自动回退代理"
+            checked={effectiveMedia.twitchDirectSegments}
+            onChange={value => enqueuePatch({ media: { twitchDirectSegments: value } })}
           />
-          <ProxyAddressField
-            label="Twitch 专用代理地址"
-            value={draft.twitchProxyUrl}
-            savedValue={state.media?.twitchProxyUrl ?? ''}
-            placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
-            hint="仅用于 Twitch 解析与拉流；支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号"
-            disabled={pending || !state}
-            onChange={value => change('twitchProxyUrl', value)}
+          <Switch
+            label="YouTube 省流编码优先（AV1／VP9）"
+            detail="同画质优先选用低码率 AV1 或 VP9 编码（约省 25%–35% 流量），默认关闭以保持 1080p 快启；不可用或无法解码时自动回退兼容流"
+            checked={effectiveMedia.youtubePreferLowBitrate}
+            onChange={value => enqueuePatch({ media: { youtubePreferLowBitrate: value } })}
           />
-        </>}
-        <Switch
-          label="Twitch 视频分片尝试直连"
-          detail="控制面走代理，视频分片优先直连以节省代理流量；直连失败或超时自动回退代理"
-          checked={draft.twitchDirectSegments}
-          disabled={pending || !state}
-          onChange={value => change('twitchDirectSegments', value)}
-        />
-        <Switch
-          label="YouTube 省流编码优先（AV1／VP9）"
-          detail="同画质优先选用低码率 AV1 或 VP9 编码（约省 25%–35% 流量），默认关闭以保持 1080p 快启；不可用或无法解码时自动回退兼容流"
-          checked={draft.youtubePreferLowBitrate}
-          disabled={pending || !state}
-          onChange={value => change('youtubePreferLowBitrate', value)}
-        />
-        <Switch
-          label="低延迟本地缓冲（实验性）"
-          detail="对连续直播流（FLV／RTMP）使用约 0.5 秒流式子分块与低延迟播放列表，将本地安全余量压低至约 1.5–2 秒，同时保留 3 分钟回看；默认关闭，下次载入片源生效，异常时自动回退常规模式"
-          checked={draft.lowLatencyLocalBuffer}
-          disabled={pending || !state}
-          onChange={value => change('lowLatencyLocalBuffer', value)}
-        />
-        <Switch label="代理连接失败后允许直连" checked={draft.fallbackDirect} disabled={pending || !state}
-          onChange={value => change('fallbackDirect', value)} />
-        <Switch label="校验取流服务器证书" checked={draft.verifyTls} disabled={pending || !state}
-          onChange={value => change('verifyTls', value)} />
-        <Switch label="校验 HTTPS 代理证书" checked={draft.verifyProxyTls} disabled={pending || !state}
-          onChange={value => change('verifyProxyTls', value)} />
-        <Switch label="允许媒体访问本机和局域网" checked={draft.allowPrivate} disabled={pending || !state}
-          onChange={value => change('allowPrivate', value)} />
-        <p className="muted">关闭校验会降低连接安全性。带登录信息的取流连接默认校验证书，可按来源修改。</p>
-        {([
-          ['maxRedirects', '重定向次数', 1], ['requestTimeoutMs', '请求超时秒数', 1000],
-          ['startupTimeoutMs', '首次播放等待秒数', 1000], ['stallTimeoutMs', '断流等待秒数', 1000],
-          ['reconnectAttempts', '失败重试次数', 1],
-          ['maxExtraStreams', '同屏直播数量上限', 1],
-        ] as const).map(([key, label, scale]) => <label className="field-stack" key={key}>
-          <span>{label}</span><input className="text-input" type="number" min="0" max={key === 'maxExtraStreams' ? Number.MAX_SAFE_INTEGER : Math.floor(2_147_483_647 / scale)} step="1"
-            value={(draft[key] ?? 0) / scale} disabled={pending || !state}
-            onChange={event => change(key, (Number.isFinite(event.target.valueAsNumber) ? event.target.valueAsNumber : 0) * scale)} />
-        </label>)}
-        <small>0 表示不限</small>
-        <SourceNetworkRules rules={draft.sourceRules ?? []} disabled={pending} editor={editor}
-          onRemove={origin => updateDraft(previous => ({ ...previous, media: { ...previous.media,
-            sourceRules: previous.media.sourceRules?.filter(rule => rule.origin !== origin),
-          } }))}
-          onEdit={next => { setEditedSource({ editor: next, original: editedSource ? editedSource.original : selectedRule }); setSourceProblem(''); setMessage(''); setError('') }}
-          onSelect={selectSource} onAdd={addSource} problem={sourceProblem} originInput={originInput} />
-        <div className="row-end">
-          <button type="button" className="btn-quiet small" disabled={pending || (!dirty && !hasSourceDraft)} onClick={discard}>放弃改动</button>
-          <button type="submit" className="btn small" disabled={pending || !dirty}>保存取流网络设置</button>
+          <details className="fh-details">
+            <summary className="fh-summary">高级选项</summary>
+            <div className="fh-details-body">
+              <Switch
+                label="代理连接失败后允许直连"
+                detail="代理不可用时自动尝试直连取流"
+                checked={effectiveMedia.fallbackDirect}
+                onChange={value => enqueuePatch({ media: { fallbackDirect: value } })}
+              />
+              <Switch
+                label="允许媒体访问本机和局域网"
+                detail="关闭后将阻止加载指向本机或内网地址的自定义直播流"
+                checked={effectiveMedia.allowPrivate}
+                onChange={value => enqueuePatch({ media: { allowPrivate: value } })}
+              />
+            </div>
+          </details>
         </div>
-      </form>
-      </>}
-      {message && <p className="muted" role="status">{message}</p>}
+      )}
+      {statusMessage && <p className="muted" role="status">{statusMessage}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
     </Group>

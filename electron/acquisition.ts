@@ -1363,6 +1363,7 @@ export class Acquisition implements AcquisitionService {
           url: media?.url ?? runResolvedStream.url,
           ...(runResolvedStream.audioUrl ? { audioUrl: audioMedia?.url ?? runResolvedStream.audioUrl } : {}),
           gatewayHls: Boolean(media && runResolvedStream.kind === 'hls'),
+          ...(runResolvedStream.kind === 'hls' ? { hlsInput: true } : {}),
           network: runNetwork,
           proxyUrl: media?.proxyUrl ?? route?.proxyUrl ?? '',
           readFailure: (media?.readFailure || audioMedia?.readFailure) ? () => media?.readFailure?.() ?? audioMedia?.readFailure?.() : undefined,

@@ -422,7 +422,7 @@ describe('PlaybackStatsHud', () => {
     expect(reopenedCard).toHaveTextContent('2 / 220')
   })
 
-  it('renders low-latency active, fallback, and skipped badges beside local DVR buffer in the HUD', async () => {
+  it('renders low-latency active and fallback badges beside local DVR buffer while hiding badges on regular streams', async () => {
     const session = makeSession()
     await act(async () => {
       await session.loadSource('official', {
@@ -447,7 +447,7 @@ describe('PlaybackStatsHud', () => {
     })
     session.flush()
     const baseSnapshot = session.snapshot
-    vi.spyOn(session, 'snapshot', 'get').mockReturnValue({
+    const snapshotSpy = vi.spyOn(session, 'snapshot', 'get').mockReturnValue({
       ...baseSnapshot,
       buffers: {
         official: { role: 'official', state: 'ready', seconds: 32.4, completeSegments: 8, lowLatency: true, lowLatencyStatus: 'active' },
@@ -455,7 +455,7 @@ describe('PlaybackStatsHud', () => {
       },
     })
 
-    render(
+    const { rerender } = render(
       <Harness
         session={session}
         defaultOpen
@@ -470,6 +470,32 @@ describe('PlaybackStatsHud', () => {
     expect(officialBadge).toHaveAttribute('data-tone', 'ok')
 
     const commentaryBadge = within(hud).getByRole('region', { name: '解说播放统计' }).querySelector('[data-metric="dvr-low-latency"]')
-    expect(commentaryBadge).toHaveTextContent('常规 · 分片流')
+    expect(commentaryBadge).toBeNull()
+
+    // Fallback status displays amber warning badge.
+    snapshotSpy.mockReturnValue({
+      ...baseSnapshot,
+      buffers: {
+        official: { role: 'official', state: 'ready', seconds: 32.4, completeSegments: 8, lowLatencyStatus: 'fallback' },
+        commentary: { role: 'commentary', state: 'ready', seconds: 20.0, completeSegments: 10, lowLatencyStatus: 'unsupported-codec' },
+      },
+    })
+    rerender(
+      <Harness
+        session={session}
+        defaultOpen
+        readDecoderRuntime={async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null })}
+      />,
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '关闭播放统计信息' }))
+      fireEvent.click(screen.getByRole('button', { name: '播放统计信息' }))
+      await Promise.resolve()
+    })
+    const hudAfter = screen.getByRole('region', { name: '播放统计信息' })
+    const fallbackBadge = within(hudAfter).getByRole('region', { name: '画面播放统计' }).querySelector('[data-metric="dvr-low-latency"]')
+    expect(fallbackBadge).toHaveTextContent('已回退常规')
+    expect(fallbackBadge).toHaveAttribute('data-tone', 'warn')
+    expect(within(hudAfter).getByRole('region', { name: '解说播放统计' }).querySelector('[data-metric="dvr-low-latency"]')).toBeNull()
   })
 })

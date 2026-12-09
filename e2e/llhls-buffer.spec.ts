@@ -58,7 +58,7 @@ test.describe('experimental LL-HLS sub-second local DVR', () => {
           }
         }).__streamSyncerTest
         if (!harness) throw new Error('Main-process E2E buffer hook is unavailable')
-        return await harness.bufferFixture({ lowLatency: true, useUserDataFlv: true })
+        return await harness.bufferFixture({ useUserDataFlv: true })
       })
       expect(url.startsWith(APP_ORIGIN + '/buffer/')).toBe(true)
 

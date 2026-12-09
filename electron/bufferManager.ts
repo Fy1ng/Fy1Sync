@@ -65,6 +65,8 @@ export interface BufferInput {
   readBytes?: () => number
   readCommercialBreak?: () => boolean
   gatewayHls?: boolean
+  /** True when stream resolution confirmed an HLS playlist input (even without MediaGateway). */
+  hlsInput?: boolean
   fmp4?: boolean
   /** Explicit override for experimental sub-second CMAF / LL-HLS local DVR mode. */
   lowLatency?: boolean
@@ -166,6 +168,8 @@ export interface BufferManagerOptions {
   removeDir?: (target: string) => Promise<void>
   /** Optional sealed-segment lstat override for testing transient EBUSY partial-scan recovery. */
   statSegment?: typeof lstat
+  /** Enable built-in sub-second LL-HLS local DVR automatically for eligible continuous streams. */
+  lowLatencyByDefault?: boolean
 }
 export interface HlsSegment { uri: string; duration: number; programDateTime?: string; discontinuity?: boolean; init?: string }
 export interface BufferSegmentSnapshot extends HlsSegment { sequence: number }
@@ -302,6 +306,7 @@ export class BufferManager {
   private readonly maxReconnects: number
   private readonly deleteGraceMs: number
   private readonly adaptiveFailures: number
+  private readonly lowLatencyByDefault: boolean
   private disposed = false
   private disposal?: Promise<void>
 
@@ -322,6 +327,7 @@ export class BufferManager {
     if (!Number.isFinite(this.deleteGraceMs) || this.deleteGraceMs < 0) throw new Error('invalid buffer deletion grace')
     this.adaptiveFailures = options.adaptiveFailures ?? 2
     if (!Number.isSafeInteger(this.adaptiveFailures) || this.adaptiveFailures < 2) throw new Error('invalid adaptive failure limit')
+    this.lowLatencyByDefault = options.lowLatencyByDefault === true
     for (const role of ROLES) this.states.set(role, { role, state: 'stopped', seconds: 0 })
   }
 
@@ -922,7 +928,7 @@ export class BufferManager {
         run.expectVideo = Boolean(input.rtmp.expectVideo || session.rtmpExpectVideo)
         run.abort = new AbortController()
       }
-      const llDecision = classifyLowLatencyMode(input, session)
+      const llDecision = classifyLowLatencyMode(input, session, this.lowLatencyByDefault)
       const useLowLatency = llDecision.active
       const useFmp4 = useLowLatency || requiresFmp4Output(input, Boolean(session.fallbackHeight))
       const nextContainer: 'fmp4' | 'ts' = useFmp4 ? 'fmp4' : 'ts'
@@ -1005,10 +1011,12 @@ export class BufferManager {
           if (info.hasAudio) {
             session.rtmpExpectAudio = true
           }
-          const resolvedVideoCodec: BufferInput['videoCodec'] = info.videoCodec === 'hevc' ? 'hevc' : undefined
+          const resolvedVideoCodec: BufferInput['videoCodec'] = info.videoCodec === 'hevc'
+            ? 'hevc'
+            : (input.videoCodec && input.videoCodec !== 'hevc' ? input.videoCodec : undefined)
           const spawnInput: BufferInput = { ...input, videoCodec: resolvedVideoCodec }
           run.videoCodec = resolvedVideoCodec
-          const spawnLl = classifyLowLatencyMode(spawnInput, session)
+          const spawnLl = classifyLowLatencyMode(spawnInput, session, this.lowLatencyByDefault)
           const spawnLowLatency = spawnLl.active
           run.lowLatency = spawnLowLatency
           run.lowLatencyStatus = spawnLl.status
@@ -2800,18 +2808,32 @@ export async function readIncrementalManifest(
   }
 }
 
+function isHlsPlaylistUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false
+  try {
+    const pathname = new URL(rawUrl).pathname.toLowerCase()
+    return pathname.endsWith('.m3u8') || pathname.endsWith('.m3u')
+  } catch {
+    return /\.m3u8?(?:[?#]|$)/i.test(rawUrl)
+  }
+}
+
 function classifyLowLatencyMode(
   input: BufferInput,
   session: RoleSession,
+  defaultEnabled = false,
 ): { active: boolean; status?: BufferLowLatencyStatus } {
   if (session.disableLowLatency) return { active: false, status: 'fallback' }
   if (input.lowLatency === false) return { active: false }
   if (input.lowLatency === true) return { active: true, status: 'active' }
-  if (input.network?.media?.lowLatencyLocalBuffer !== true) return { active: false }
-  // Phase 1 staged rollout: automatically activate for continuous single-input
-  // H.264/HEVC + AAC (or unspecified) streams (FLV/RTMP/direct); bursty adaptive/HLS-gateway,
-  // AV1/VP9, and E-AC-3 stay on legacy HLS until explicitly opted in.
-  if (input.adaptive || input.gatewayHls || input.audioUrl) return { active: false, status: 'unsupported-input' }
+  const enabled = defaultEnabled || input.network?.media?.lowLatencyLocalBuffer === true
+  if (!enabled) return { active: false }
+  // Built-in low-latency local DVR automatically activates for continuous single-input
+  // H.264/HEVC + AAC (or unspecified) streams (FLV/RTMP/direct); bursty adaptive/HLS,
+  // AV1/VP9, and E-AC-3 stay on regular HLS unless explicitly opted in via input.lowLatency.
+  if (input.adaptive || input.gatewayHls || input.hlsInput || input.audioUrl || isHlsPlaylistUrl(input.url)) {
+    return { active: false, status: 'unsupported-input' }
+  }
   if (input.videoCodec && input.videoCodec !== 'hevc') return { active: false, status: 'unsupported-codec' }
   if (input.audioCodec && input.audioCodec !== 'aac') return { active: false, status: 'unsupported-codec' }
   return { active: true, status: 'active' }

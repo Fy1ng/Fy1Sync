@@ -862,7 +862,7 @@ async function start(): Promise<void> {
       track.maxHeadLag = Math.max(track.maxHeadLag, entry.head - entry.sq)
     }
   }
-  const buffer = new BufferManager({ userDataDir, ffmpegPath: () => locateTool('ffmpeg', toolSettings, process.env, toolContext),
+  const buffer = new BufferManager({ userDataDir, lowLatencyByDefault: true, ffmpegPath: () => locateTool('ffmpeg', toolSettings, process.env, toolContext),
     pullAdaptive: e2e ? async (source, options) => {
       adaptiveStats.rounds++
       try { return await pullAdaptive(source, { ...options,
@@ -1783,9 +1783,8 @@ async function start(): Promise<void> {
         ? join(app.getPath('userData'), 'llhls-e2e-fixture.flv')
         : join(clientDir, 'test-sources/commentary-hls/index.m3u8')).href,
       realtime: true,
-      ...(options?.lowLatency
-        ? { lowLatency: true, ...(options.useUserDataFlv ? { inputContainer: 'flv' as const } : {}) }
-        : {}),
+      ...(options?.useUserDataFlv ? { inputContainer: 'flv' as const } : {}),
+      ...(options?.lowLatency !== undefined ? { lowLatency: options.lowLatency } : {}),
     })),
     bufferWaiterCount: () => buffer.activeWaiterCount(),
   }))

@@ -41,6 +41,11 @@ async function launchSplitApp(extraEnv: Record<string, string> = {}) {
   const startPage = await application.firstWindow({ timeout: 30_000 })
   await startPage.waitForURL(APP_ORIGIN + '/start', { timeout: 30_000 })
   await startPage.waitForFunction(() => typeof window.streamSyncer?.invoke === 'function')
+  const skipOnboarding = startPage.getByRole('button', { name: '跳过引导', exact: true })
+  if (await skipOnboarding.isVisible({ timeout: 1_500 }).catch(() => false)) {
+    await skipOnboarding.click()
+    await expect(skipOnboarding).toBeHidden()
+  }
   return {
     application,
     startPage,
@@ -165,7 +170,7 @@ test.describe('双窗口分离（开始菜单 + 播放画面）', () => {
     }
   })
 
-  test('两窗同时编辑网络设置，各自保存后保留双方改动', async () => {
+  test('两窗同时编辑网络设置，自动保存后跨窗同步且保留另一窗未失焦的输入', async () => {
     const running = await launchSplitApp()
     try {
       const { application, startPage } = running
@@ -177,19 +182,21 @@ test.describe('双窗口分离（开始菜单 + 播放画面）', () => {
       const start = startPage.getByRole('dialog', { name: '设置', exact: true })
       await start.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '网络', exact: true }).click()
       const player = await openSettings(playerPage, '网络')
-      const routing = { name: '取流连接方式' }
-      const origin = 'https://media.invalid'
-      await start.getByRole('combobox', routing).selectOption('system')
-      const playerSource = player.getByRole('textbox', { name: '来源地址' })
-      await playerSource.fill(origin)
 
-      await start.getByRole('button', { name: '保存取流网络设置' }).click()
-      await expect(player.getByRole('combobox', routing)).toHaveValue('system')
-      await expect(playerSource).toHaveValue(origin)
-      await player.getByRole('button', { name: '保存取流网络设置' }).click()
-      await expect(start.getByRole('button', { name: `编辑来源 ${origin}` })).toBeVisible()
+      const playerYt = player.getByRole('textbox', { name: 'YouTube 专用代理地址' })
+      await playerYt.fill('http://127.0.0.1:17891')
+
+      // 开始菜单切换开关自动保存，播放窗实时同步开关状态，同时保留尚未提交的 YouTube 代理输入
+      await start.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ }).locator('..').click()
+      await expect(player.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })).toBeChecked()
+      await expect(playerYt).toHaveValue('http://127.0.0.1:17891')
+
+      // 播放窗按回车提交 YouTube 代理，开始菜单同步显示
+      await playerYt.press('Enter')
+      await expect(start.getByRole('textbox', { name: 'YouTube 专用代理地址' })).toHaveValue('http://127.0.0.1:17891')
       expect(await invoke(startPage, 'getNetworkPreferences', undefined)).toMatchObject({
-        ok: true, value: { media: { routing: 'system', sourceRules: [{ origin }] } },
+        ok: true,
+        value: { media: { twitchDirectSegments: true, youtubeProxyUrl: 'http://127.0.0.1:17891' } },
       })
     } finally {
       await running.close()
