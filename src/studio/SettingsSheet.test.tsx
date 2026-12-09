@@ -99,7 +99,7 @@ describe('playback diagnostics settings', () => {
 })
 
 describe('player shortcut settings', () => {
-  it('lists all fourteen player actions after the alignment tab and shows linked-seek guidance and steps', async () => {
+  it('lists all fifteen player actions after the alignment tab and shows linked-seek guidance and steps', async () => {
     mount()
     const tabs = within(screen.getByRole('tablist', { name: '通用' })).getAllByRole('tab')
     expect(tabs.slice(0, 4).map(tab => tab.textContent)).toEqual(['对齐', '画质', '快捷键', '网络'])
@@ -113,7 +113,7 @@ describe('player shortcut settings', () => {
       ['回退画面', ',', '['], ['回退解说', '.', ']'], ['自动对齐', 'A'],
       ['刷新当前片源', 'R'],
       ['开关画面声音', '1'], ['开关解说声音', '2'], ['切换画面／解说声音', 'S'],
-      ['开关弹幕', 'D'], ['展开／收起弹幕栏', 'C'], ['快捷发弹幕', 'T'], ['全屏', 'F'],
+      ['开关弹幕', 'D'], ['展开／收起弹幕栏', 'C'], ['快捷发弹幕', 'T'], ['搜索直播间'], ['全屏', 'F'],
     ] as const
     expect(screen.getAllByRole('rowheader').map(header => header.textContent)).toEqual(expected.map(([action]) => action))
     for (const [action, ...keys] of expected) {

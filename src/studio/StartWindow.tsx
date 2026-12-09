@@ -20,6 +20,7 @@ import {
 } from '../../electron/workspaceContracts'
 import { setNoticeSink, syncLiveNotices } from './douyu/followingNotices'
 import { Favorites } from './favorites/Favorites'
+import { LiveSearchSheet, type LiveSearchTarget } from './search/LiveSearchSheet'
 import { Intake } from './Intake'
 import { Icon } from './kit'
 import { EmbeddedLoginOverlay, useEmbeddedLoginState } from './login/EmbeddedLogin'
@@ -414,6 +415,7 @@ export function StartWindow(): React.ReactNode {
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot>(INITIAL_WORKSPACE)
   const [settingsAt, setSettingsAt] = useState<SettingsTarget | null>(null)
   const [favorites, setFavorites] = useState(false)
+  const [searchTarget, setSearchTarget] = useState<LiveSearchTarget | undefined>(undefined)
   const [scheduleOpen, setScheduleOpen] = useState(false)
   const [browserImportOpen, setBrowserImportOpen] = useState(false)
 
@@ -484,6 +486,8 @@ export function StartWindow(): React.ReactNode {
             setSettingsAt={setSettingsAt}
             favorites={favorites}
             setFavorites={setFavorites}
+            searchTarget={searchTarget}
+            setSearchTarget={setSearchTarget}
             scheduleOpen={scheduleOpen}
             setScheduleOpen={setScheduleOpen}
             browserImportOpen={browserImportOpen}
@@ -504,6 +508,8 @@ function StartWindowContent({
   setSettingsAt,
   favorites,
   setFavorites,
+  searchTarget,
+  setSearchTarget,
   scheduleOpen,
   setScheduleOpen,
   browserImportOpen,
@@ -517,6 +523,8 @@ function StartWindowContent({
   setSettingsAt: React.Dispatch<React.SetStateAction<SettingsTarget | null>>
   favorites: boolean
   setFavorites: React.Dispatch<React.SetStateAction<boolean>>
+  searchTarget: LiveSearchTarget | undefined
+  setSearchTarget: React.Dispatch<React.SetStateAction<LiveSearchTarget | undefined>>
   scheduleOpen: boolean
   setScheduleOpen: React.Dispatch<React.SetStateAction<boolean>>
   browserImportOpen: boolean
@@ -541,7 +549,7 @@ function StartWindowContent({
     closeScheduleForTour,
     openPlayerWindow: openPlayerAsync,
   })
-  const tourPaused = embeddedLogin !== null || browserImportOpen || favorites || settingsAt !== null || (scheduleOpen && onboarding.step?.dialogLabel !== '赛程')
+  const tourPaused = embeddedLogin !== null || browserImportOpen || favorites || searchTarget !== undefined || settingsAt !== null || (scheduleOpen && onboarding.step?.dialogLabel !== '赛程')
 
   return (
     <div className="start-shell">
@@ -571,6 +579,7 @@ function StartWindowContent({
           setScheduleOpen(true)
         }}
         onFavorites={() => setFavorites(true)}
+        onSearch={(pickedRole) => setSearchTarget(pickedRole)}
         tourLockInput={onboarding.lockIntakeInput}
         onTourLockedInputClick={onboarding.notifyLockedInputClicked}
         onStartOnboarding={onboarding.startManualTour}
@@ -584,6 +593,9 @@ function StartWindowContent({
       <NotificationCenter />
       <StartupUpdatePrompt />
       {favorites && <Favorites onClose={() => setFavorites(false)} />}
+      {searchTarget !== undefined && (
+        <LiveSearchSheet targetRole={searchTarget} onClose={() => setSearchTarget(undefined)} />
+      )}
       {scheduleOpen && (
         <ScheduleSheet
           onWatch={(url) => {

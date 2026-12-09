@@ -63,7 +63,7 @@ import {
   type QuickSwitchState,
   type ReconcileQuickSwitchInput,
 } from './cameraQuickSwitch'
-import { ADD_STREAM_POPOVER, ExtraStreams } from './streams/ExtraStreams'
+import { ADD_STREAM_POPOVER, ExtraStreams, openInputFor } from './streams/ExtraStreams'
 import { AutoAlign, buildHuyaFallbackNotice, buildPlaybackRecoveryNotice, nudgeStepFor, startAutoAlign, SyncCapsule, useNudge } from './sync'
 import { PeerSyncControl } from './peerSync'
 import { useComposer } from './composer'
@@ -76,6 +76,8 @@ import { remember, remembered } from '../app/remembered'
 import { EmbeddedLoginOverlay, useEmbeddedLoginState } from './login/EmbeddedLogin'
 import { BrowserLoginImportProvider } from './login/BrowserLoginImport'
 import { Favorites } from './favorites/Favorites'
+import { LiveSearchSheet, type LiveSearchTarget } from './search/LiveSearchSheet'
+import type { LiveSearchItem } from '../../electron/featureContracts'
 import { StartupUpdatePrompt } from './about/AppUpdate'
 import { displayMediaInput } from '../core/mediaInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
@@ -235,6 +237,8 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const [intakeTemporarilyHidden, setIntakeTemporarilyHidden] = useState(false)
   const [intakeHasRole, setIntakeHasRole] = useState(false)
   const [favorites, setFavorites] = useState(false)
+  const [searchTarget, setSearchTarget] = useState<LiveSearchTarget | undefined>(undefined)
+  const searchOpen = searchTarget !== undefined
   const [browserImportOpen, setBrowserImportOpen] = useState(false)
   const [tuning, setTuning] = useState(false)
   const [giftBusy, setGiftBusy] = useState(false)
@@ -337,7 +341,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const hasPlayableStream = snapshot.media.official.status === 'ready' || snapshot.media.commentary.status === 'ready'
   const empty = snapshot.media.official.status === 'empty' && snapshot.media.commentary.status === 'empty'
   const intakeBlocking = intake && !intakeTemporarilyHidden
-  const upperModalOpen = embeddedLogin !== null || browserImportOpen || favorites || scheduleOpen || settingsAt !== null || framing || addingStream
+  const upperModalOpen = embeddedLogin !== null || browserImportOpen || favorites || searchOpen || scheduleOpen || settingsAt !== null || framing || addingStream
 
   const openIntakeForTour = useCallback(() => {
     setIntake(true)
@@ -378,12 +382,12 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     closeCameraFramingForTour,
     openStartWindow: openStartWindowAsync,
   })
-  const tourPaused = embeddedLogin !== null || browserImportOpen || favorites || settingsAt !== null || addingStream || giftOpen
+  const tourPaused = embeddedLogin !== null || browserImportOpen || favorites || searchOpen || settingsAt !== null || addingStream || giftOpen
     || (scheduleOpen && onboarding.step?.dialogLabel !== '赛程')
     || (framing && onboarding.step?.dialogLabel !== '摄像头小窗')
 
-  const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || scheduleOpen || settingsAt !== null || framing || tuning || giftOpen || addingStream || onboarding.active
-  const busyChrome = empty || draggingDrawerExpand || favorites || browserImportOpen || intakeBlocking || tuning || giftOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
+  const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || searchOpen || scheduleOpen || settingsAt !== null || framing || tuning || giftOpen || addingStream || onboarding.active
+  const busyChrome = empty || draggingDrawerExpand || favorites || searchOpen || browserImportOpen || intakeBlocking || tuning || giftOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
   const autoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
   const alignWorking = autoSyncRunning || session.offsetBusy || snapshot.manualNudging || snapshot.liveSyncingForAlign
   const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome, alignWorking)
@@ -1031,6 +1035,12 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
             }
           }
           break
+        case 'openSearch':
+          if (!event.repeat) {
+            suppressedRepeatCodesRef.current.add(event.code)
+            setSearchTarget(null)
+          }
+          break
         case 'toggleFullscreen': fullscreen.toggle(); break
       }
     }
@@ -1096,12 +1106,22 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               )}
               <button type="button" className="icon-btn glass small" aria-label="收藏直播间" title="收藏直播间" onClick={() => setFavorites(true)}><Icon name="star" /></button>
               <button type="button" className="icon-btn glass small" aria-label="CS2 赛程" title="CS2 赛程" onClick={() => setScheduleFrom('source')}><Icon name="trophy" /></button>
+              <button
+                type="button"
+                className="icon-btn glass small"
+                aria-label="搜索直播间"
+                title={shortcutTitle('搜索直播间', snapshot.settings.shortcuts.openSearch, snapshot.settings.shortcutsEnabled)}
+                onClick={() => setSearchTarget(null)}
+              >
+                <Icon name="search" />
+              </button>
               {(() => {
                 const canSwapRoles = snapshot.media.official.status !== 'empty' && snapshot.media.commentary.status !== 'empty'
                 const renderChip = (role: SourceRole) => (
                   <SourceChip
                     key={role}
                     role={role}
+                    onOpenSearch={(pickedRole) => setSearchTarget(pickedRole)}
                     previewToggle={role === otherRole && snapshot.media[role].status !== 'empty'
                       ? {
                           visible: showPreview,
@@ -1274,7 +1294,13 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
             </button>
           )}
 
-          <ExtraStreams adding={addingStream} onAddingChange={setAddingStream} primaryRef={primary} safeInsets={chromeInsets}>
+          <ExtraStreams
+            adding={addingStream}
+            onAddingChange={setAddingStream}
+            onOpenSearch={() => setSearchTarget('extra')}
+            primaryRef={primary}
+            safeInsets={chromeInsets}
+          >
             {(split) => {
               const stageInsets = split ? ZERO_INSETS : chromeInsets
               return <>
@@ -1433,6 +1459,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 setScheduleFrom('intake')
               }}
               onFavorites={() => setFavorites(true)}
+              onSearch={(pickedRole) => setSearchTarget(pickedRole)}
               onOpenSettings={() => openSettings()}
               temporarilyHidden={intakeTemporarilyHidden}
               suppressEscape={onboarding.suppressIntakeEscape || upperModalOpen}
@@ -1465,6 +1492,25 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
         <NotificationCenter persistentNotices={persistentNotices} />
         <StartupUpdatePrompt />
         {favorites && <Favorites onClose={() => setFavorites(false)} />}
+        {searchTarget !== undefined && (
+          <LiveSearchSheet
+            targetRole={searchTarget}
+            onClose={() => setSearchTarget(undefined)}
+            onOpenExtraStream={async (item: LiveSearchItem) => {
+              if (item.platform === 'youtube') {
+                const status = await apiClient.loginStatus().catch(() => null)
+                if (status?.ok && status.value?.youtube && !status.value.youtube.loggedIn) {
+                  session.notice('warn', '同屏观看 YouTube 直播需要先登录 YouTube 账号')
+                  return false
+                }
+              }
+              const result = await apiClient.feature('openStreamSession', openInputFor(item.url, 'douyu', undefined, session.settings))
+              if (result.ok) return true
+              session.notice('warn', result.message || '同屏直播间打开失败')
+              return false
+            }}
+          />
+        )}
         {scheduleOpen && (
           <ScheduleSheet
             onWatch={(url) => {

@@ -6334,12 +6334,17 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   width: 100%;
 }
 
+.studio .intake-actions:has(> :nth-child(3)) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .studio .intake-actions > :only-child {
   grid-column: 1 / -1;
 }
 
 @media (max-width: 600px) {
-  .studio .intake-actions {
+  .studio .intake-actions,
+  .studio .intake-actions:has(> :nth-child(3)) {
     grid-template-columns: 1fr;
   }
 }
