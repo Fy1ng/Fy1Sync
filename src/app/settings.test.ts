@@ -245,6 +245,18 @@ describe('mergeSettings', () => {
     expect(loadSettings(storage).liveAutoDriftCatchup).toBe(false)
   })
 
+  it('hides manual adjustment controls by default, persists explicit toggles, and repairs malformed values', () => {
+    expect(DEFAULT_SETTINGS.showManualAdjustControls).toBe(false)
+    expect(mergeSettings({}).showManualAdjustControls).toBe(false)
+    expect(mergeSettings({ showManualAdjustControls: true }).showManualAdjustControls).toBe(true)
+    for (const bad of [null, 'true', 1, {}, []]) {
+      expect(mergeSettings({ showManualAdjustControls: bad } as unknown).showManualAdjustControls).toBe(false)
+    }
+    const storage = fakeStorage()
+    saveSettings({ ...DEFAULT_SETTINGS, showManualAdjustControls: true }, storage)
+    expect(loadSettings(storage).showManualAdjustControls).toBe(true)
+  })
+
   it('migrates legacy YouTube quality settings into global autoHighestQuality cleanly', () => {
     expect(DEFAULT_SETTINGS.autoHighestQuality).toBe(true)
     expect(DEFAULT_SETTINGS.preferAdaptive).toBe(true)

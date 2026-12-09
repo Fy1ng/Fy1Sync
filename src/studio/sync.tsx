@@ -327,6 +327,10 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
         <Switch label="画面不一致时自动切解说"
           checked={settings.autoSwitchCommentary}
           onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
+        <Switch label="显示手动调整按钮"
+          detail="关闭后仅隐藏底栏按钮，仍可用快捷键"
+          checked={settings.showManualAdjustControls}
+          onChange={(checked) => session.updateSettings({ showManualAdjustControls: checked })} />
 
         <div className="menu-rule" />
         <div className="menu-meta" role="status"><p>两路需有相同视角，可在「画面匹配」设置中调整范围</p>

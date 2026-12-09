@@ -10,6 +10,7 @@ import { apiClient } from '../app/apiClient'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { Session } from '../app/session'
+import { DEFAULT_SETTINGS, SETTINGS_KEY } from '../app/settings'
 import { SessionProvider } from '../app/SessionContext'
 import type { StreamSyncerBridge } from '../../electron/contracts'
 import type { EmbeddedLoginState } from '../../electron/embeddedLoginContracts'
@@ -458,10 +459,71 @@ describe('the studio', () => {
     await flush()
     fireEvent.click(screen.getByRole('button', { name: '跳过' }))
     expect(screen.queryByRole('dialog', { name: '添加直播间' })).toBeNull()
-    // Nothing to align yet, so the nudges are off rather than silently doing nothing.
-    expect(screen.getByRole('button', { name: '回退画面' })).toBeDisabled()
+    // Manual alignment controls are hidden by default; auto-align stays disabled until both sides load.
+    expect(screen.queryByRole('button', { name: '回退画面' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '回退解说' })).toBeNull()
+    expect(screen.getByRole('button', { name: '准备中' })).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: '添加直播间' }))
     expect(screen.getByRole('dialog', { name: '添加直播间' })).toBeInTheDocument()
+  })
+
+  it('hides manual adjustment controls by default, syncs both switches, and keeps keyboard nudging active while hidden', async () => {
+    const session = makeSession()
+    for (const role of ['official', 'commentary'] as const) {
+      await session.loadSource(role, { kind: 'test', url: `/test-sources/${role}.mp4`, input: role, label: role, loop: true, viaProxy: false, platform: 'test' })
+    }
+    session.flush()
+    const apply = vi.spyOn(session, 'applyOffset').mockResolvedValue({} as Awaited<ReturnType<Session['applyOffset']>>)
+    renderStudio(session)
+    await flush()
+
+    // Hidden by default in the dock, while keyboard shortcuts still nudge alignment.
+    expect(screen.queryByRole('group', { name: '对齐' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '回退画面' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '回退解说' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /未调整/ })).toBeNull()
+    expect(screen.getByRole('button', { name: '对齐选项' })).toBeInTheDocument()
+
+    fireEvent.keyDown(window, { code: 'Comma' })
+    await waitFor(() => expect(apply).toHaveBeenCalledWith(session.settings.largeStepSeconds))
+
+    // Turning on from 对齐选项 shows the manual adjustment capsule immediately.
+    fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
+    const menuToggle = screen.getByRole('switch', { name: /^显示手动调整按钮/ })
+    expect(menuToggle).not.toBeChecked()
+    await act(async () => { fireEvent.click(menuToggle) })
+    expect(menuToggle).toBeChecked()
+    expect(session.settings.showManualAdjustControls).toBe(true)
+    expect(screen.getByRole('group', { name: '对齐' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '回退画面' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '回退解说' })).toBeEnabled()
+    // Close 对齐选项 before opening 设置.
+    fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
+
+    // Opening 设置 -> 通用 -> 对齐 reflects the enabled state and turning it off hides the capsule and syncs back.
+    await act(async () => { session.updateSettings({ sidebarVisible: false }) })
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    const settingsDialog = screen.getByRole('dialog', { name: '设置' })
+    fireEvent.click(within(settingsDialog).getByRole('tab', { name: '通用' }))
+    fireEvent.click(within(settingsDialog).getByRole('tab', { name: '对齐' }))
+    const settingsToggle = within(settingsDialog).getByRole('switch', { name: /^显示手动调整按钮/ })
+    expect(settingsToggle).toBeChecked()
+    await act(async () => { fireEvent.click(settingsToggle) })
+    expect(settingsToggle).not.toBeChecked()
+    expect(session.settings.showManualAdjustControls).toBe(false)
+    fireEvent.click(within(settingsDialog).getByRole('button', { name: '关闭' }))
+
+    expect(screen.queryByRole('group', { name: '对齐' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
+    expect(screen.getByRole('switch', { name: /^显示手动调整按钮/ })).not.toBeChecked()
+
+    // Cross-window settings updates (e.g. from StartWindow SettingsSheet) sync live via StorageEvent.
+    await act(async () => {
+      window.localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...DEFAULT_SETTINGS, showManualAdjustControls: true }))
+      window.dispatchEvent(new StorageEvent('storage', { key: SETTINGS_KEY }))
+    })
+    expect(screen.getByRole('group', { name: '对齐' })).toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: /^显示手动调整按钮/ })).toBeChecked()
   })
 
   it('asks which platform a bare room number belongs to as soon as it is typed', async () => {
@@ -520,6 +582,7 @@ describe('the studio', () => {
 
   it('回退解说 holds the voice back and 回退画面 holds the picture back', async () => {
     const session = makeSession()
+    session.updateSettings({ showManualAdjustControls: true })
     // Both sides present: an offset only means something between two sources.
     for (const role of ['official', 'commentary'] as const) {
       void session.loadSource(role, { kind: 'test', url: `/test-sources/${role}.mp4`, input: role, label: role, loop: true, viaProxy: false, platform: 'test' })
@@ -1410,6 +1473,7 @@ describe('the studio', () => {
 
   it('says which side waits, not a signed number', async () => {
     const session = makeSession()
+    session.updateSettings({ showManualAdjustControls: true })
     renderStudio(session)
     await flush()
     expect(screen.getByRole('button', { name: /未调整/ })).toBeInTheDocument()

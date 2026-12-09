@@ -66,6 +66,8 @@ export interface AppSettings {
   autoSwitchBackToOfficial: boolean
   /** Imperceptibly catch up small live-stream drift via micro playbackRate nudging. */
   liveAutoDriftCatchup: boolean
+  /** Show the manual alignment nudge/readout capsule in the player dock. Hidden by default; shortcuts stay active. */
+  showManualAdjustControls: boolean
   recognitionMode: RecognitionMode
   /** A favourite going live also raises a system notification, besides the card in the window. */
   savedRoomSystemNotice: boolean
@@ -117,6 +119,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoSwitchCommentary: false,
   autoSwitchBackToOfficial: true,
   liveAutoDriftCatchup: true,
+  showManualAdjustControls: false,
   recognitionMode: 'frame-hash',
   savedRoomSystemNotice: true,
   frameHashRegions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
@@ -236,6 +239,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     autoSwitchCommentary: boolean(stored.autoSwitchCommentary, defaults.autoSwitchCommentary),
     autoSwitchBackToOfficial: boolean(stored.autoSwitchBackToOfficial, defaults.autoSwitchBackToOfficial),
     liveAutoDriftCatchup: boolean(stored.liveAutoDriftCatchup, defaults.liveAutoDriftCatchup),
+    showManualAdjustControls: boolean(stored.showManualAdjustControls, defaults.showManualAdjustControls),
     savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),
     recognitionMode: 'frame-hash',
     frameHashRegions: {

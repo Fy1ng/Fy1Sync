@@ -101,7 +101,7 @@ const STAGE2_STEPS: readonly OnboardingStep[] = [
     stage: 'player',
     targets: ['[data-tour="dock-align"]'],
     title: '一键「自动对齐」与精细微调',
-    body: '两路在播时点击「自动对齐」会自动识别共同画面并同步；按住 Shift 点「回退画面 / 回退解说」可精细微调，右侧箭头还能开启「画面不一致时自动切解说」。',
+    body: '两路在播时点击「自动对齐」会自动识别共同画面并同步；右侧箭头可开启「画面不一致时自动切解说」与「显示手动调整按钮」，也可随时用快捷键精细微调。',
     actionHint: '可直接点击高亮区按钮体验，或点「下一步」',
     interactive: true,
     trigger: 'player-align',

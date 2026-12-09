@@ -1392,4 +1392,25 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(session.settings.seekThresholdSeconds).toBe(0.5)
     expect(loadSettings().seekThresholdSeconds).toBe(0.5)
   })
+
+  it('exposes the manual adjustment button toggle under 对齐 settings with off default and keeps step controls enabled', async () => {
+    const { session } = mount()
+    generalPage('对齐')
+    const toggle = screen.getByRole('switch', { name: /^显示手动调整按钮/ })
+    expect(toggle).not.toBeChecked()
+    expect(session.settings.showManualAdjustControls).toBe(false)
+    // Manual step sizes still apply to keyboard shortcuts when the dock buttons are hidden.
+    expect(within(screen.getByRole('radiogroup', { name: '单击步长' })).getByRole('radio', { name: '5 秒' })).toBeEnabled()
+    expect(within(screen.getByRole('radiogroup', { name: '按住 Shift 步长' })).getByRole('radio', { name: '0.5 秒' })).toBeEnabled()
+
+    await act(async () => { fireEvent.click(toggle) })
+    expect(toggle).toBeChecked()
+    expect(session.settings.showManualAdjustControls).toBe(true)
+    expect(loadSettings().showManualAdjustControls).toBe(true)
+
+    await act(async () => { fireEvent.click(toggle) })
+    expect(toggle).not.toBeChecked()
+    expect(session.settings.showManualAdjustControls).toBe(false)
+    expect(loadSettings().showManualAdjustControls).toBe(false)
+  })
 })

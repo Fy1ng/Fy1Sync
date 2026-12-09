@@ -290,6 +290,14 @@ async function captureViewport(viewport) {
     })
     await step(page, prefix + '-07-offset-editor', async () => {
       await reveal(page)
+      const menu = page.getByRole('dialog', { name: '对齐选项', exact: true })
+      if (!(await menu.isVisible())) {
+        await page.getByRole('button', { name: '对齐选项', exact: true }).click()
+        await menu.waitFor()
+      }
+      const toggle = menu.getByRole('switch', { name: /^显示手动调整按钮/ })
+      if (!(await toggle.isChecked())) await toggle.locator('..').click()
+      await page.keyboard.press('Escape')
       await page.locator('.capsule-readout').click()
       await page.getByRole('dialog', { name: '输入画面偏移', exact: true }).waitFor()
     })

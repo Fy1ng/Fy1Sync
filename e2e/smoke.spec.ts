@@ -3,7 +3,7 @@
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { APP_ORIGIN, expect, launchApplication, test, visibleE2eWindows } from './electron'
-import { closeSourceDialog, connectDanmaku, failOnPageError, invoke, loadBothFixtures, offsetReadout, openPlayer, openSourceDialog, revealOverlay, sourceDialog } from './helpers'
+import { closeSourceDialog, connectDanmaku, failOnPageError, invoke, loadBothFixtures, offsetReadout, openPlayer, openSourceDialog, revealOverlay, setManualAdjustControlsVisible, sourceDialog } from './helpers'
 
 test.describe('应用外壳', () => {
   test('Fy1Sync 标题栏按平台显示窗口按钮, 全屏隐藏标题栏', async ({ page, electronApp }, testInfo) => {
@@ -169,8 +169,11 @@ test.describe('应用外壳', () => {
     await expect(page.locator('.studio')).toBeVisible()
   })
 
-  test('未加载片源时同步状态显示为零', async ({ page }) => {
+  test('未加载片源时默认隐藏手动调整按钮，开启后同步状态显示为零', async ({ page }) => {
     await openPlayer(page)
+    await expect(page.getByRole('group', { name: '对齐', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '准备中', exact: true })).toBeDisabled()
+    await setManualAdjustControlsVisible(page, true)
     expect(await offsetReadout(page)).toEqual({ requested: 0, applied: 0 })
     await expect(page.getByRole('button', { name: '回退画面', exact: true })).toBeDisabled()
     await expect(page.getByRole('button', { name: '回退解说', exact: true })).toBeDisabled()

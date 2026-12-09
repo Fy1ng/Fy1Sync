@@ -3,7 +3,7 @@ import { promisify } from 'node:util'
 import { expect, test } from './electron'
 import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
-import { loadSource, mediaTimes, openAlignOptions, openPlayer, openSettingsSection, revealOverlay, seekBoth, setPlaying, waitForBothReady } from './helpers'
+import { loadSource, mediaTimes, openAlignOptions, openPlayer, openSettingsSection, revealOverlay, seekBoth, setManualAdjustControlsVisible, setPlaying, waitForBothReady } from './helpers'
 
 test('播放器支持画面匹配可视化框选并恢复设置, 旧编辑器接口不再暴露', async ({ page }) => {
   await openPlayer(page)
@@ -81,6 +81,7 @@ test('画面匹配校正同一运动画面的已知偏差, 并用新画面复核
   await seekBoth(page, 9, 6)
   await setPlaying(page, true)
   await expect.poll(async () => (await mediaTimes(page)).commentary).toBeGreaterThan(11)
+  await setManualAdjustControlsVisible(page, true)
   await revealOverlay(page)
   await page.getByRole('button', { name: '自动对齐', exact: true }).click()
   await expect(page.locator('.capsule-caption')).toHaveText('已对齐', { timeout: 35_000 })

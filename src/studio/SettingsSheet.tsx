@@ -546,6 +546,9 @@ function AlignPrefs(): React.ReactNode {
       <Switch label="直播自动防漂移" detail="直播略微落后时后台静默微调速度追平，不影响双路对齐与手动回看"
         checked={settings.liveAutoDriftCatchup}
         onChange={(checked) => session.updateSettings({ liveAutoDriftCatchup: checked })} />
+      <Switch label="显示手动调整按钮" detail="在底栏显示「回退画面」、偏移数值与「回退解说」；关闭后仍可使用快捷键微调"
+        checked={settings.showManualAdjustControls}
+        onChange={(checked) => session.updateSettings({ showManualAdjustControls: checked })} />
       <div className="field-stack">
         <span className="field-label">单击步长</span>
         <Segmented label="单击步长" value={settings.largeStepSeconds}

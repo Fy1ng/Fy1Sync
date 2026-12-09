@@ -276,6 +276,13 @@ export async function openAlignOptions(page: Page): Promise<Locator> {
   return panel
 }
 
+export async function setManualAdjustControlsVisible(page: Page, visible = true): Promise<void> {
+  const panel = await openAlignOptions(page)
+  await setCheckedByLabel(panel.getByRole('switch', { name: /^显示手动调整按钮/ }), visible)
+  await page.keyboard.press('Escape')
+  await expect(panel).toBeHidden()
+}
+
 /** The camera lives in the dock: one press frames it, then a menu offers re-framing. */
 export async function openCameraFraming(page: Page): Promise<Locator> {
   await closeSourceDialog(page)

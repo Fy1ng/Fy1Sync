@@ -25,6 +25,7 @@ import {
   openSettings,
   revealOverlay,
   seekBoth,
+  setManualAdjustControlsVisible,
   setPlaying,
   setCheckedByLabel,
   stubDanmakuStream,
@@ -151,6 +152,7 @@ test.describe('双路播放与手动同步', () => {
     await setPlaying(page, false)
 
     const before = await mediaTimes(page)
+    await setManualAdjustControlsVisible(page, true)
     const alignment = page.getByRole('group', { name: '对齐', exact: true })
 
     // Shift selects the fine step; 回退解说 rewinds commentary, increasing official minus commentary.
