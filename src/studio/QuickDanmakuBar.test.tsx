@@ -202,7 +202,6 @@ afterEach(() => {
 function mountStudio(options: {
   room?: string | null
   sidebarVisible?: boolean
-  douyuWrites?: boolean
   danmakuEnabled?: boolean
 } = {}) {
   const session = new Session({
@@ -212,7 +211,6 @@ function mountStudio(options: {
   sessions.push(session)
   session.updateSettings({
     sidebarVisible: options.sidebarVisible ?? false,
-    douyuWrites: options.douyuWrites ?? true,
     danmaku: { ...session.settings.danmaku, enabled: options.danmakuEnabled ?? true },
   })
   if (options.room) {
@@ -265,7 +263,7 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       value: { affixes: { enabled: true, prefix: '[加油] ', suffix: '' }, preferences: {} },
     })
 
-    const { container } = mountStudio({ room: '288016', sidebarVisible: false, douyuWrites: true })
+    const { container } = mountStudio({ room: '288016', sidebarVisible: false })
     // Open via T shortcut
     fireEvent.keyDown(window, { code: 'KeyT', key: 't' })
     const input = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
@@ -626,7 +624,7 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     let resolveSend!: (result: { ok: true; value: DouyuMessageOutcome }) => void
     invokeHandlers.sendComposedDouyuMessage = () => new Promise(done => { resolveSend = done })
 
-    const { session } = mountStudio({ room: '288016', sidebarVisible: false, douyuWrites: true })
+    const { session } = mountStudio({ room: '288016', sidebarVisible: false })
     fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
     const quickInput = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
     await waitFor(() => expect(quickInput).toBeEnabled())
@@ -773,7 +771,7 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     let resolveSend!: (result: { ok: true; value: DouyuMessageOutcome }) => void
     invokeHandlers.sendComposedDouyuMessage = () => new Promise(done => { resolveSend = done })
 
-    const { session } = mountStudio({ room: '288016', sidebarVisible: false, douyuWrites: true })
+    const { session } = mountStudio({ room: '288016', sidebarVisible: false })
     fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
     const quickInput = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
     await waitFor(() => expect(quickInput).toBeEnabled())

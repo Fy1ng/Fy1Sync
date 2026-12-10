@@ -31,7 +31,7 @@ const snapshotOk = (value: unknown, accountId: string, room: string): value is D
     && !!snapshot.totals && Array.isArray(snapshot.totals.knownValue)
 }
 
-export function Backpack({ data, room, canGive = true }: { data: DouyuData; room: string | null; canGive?: boolean }): React.ReactNode {
+export function Backpack({ data, room }: { data: DouyuData; room: string | null }): React.ReactNode {
   const active = data.active
   const accountId = active?.id ?? null
   const loggedIn = !!active?.login.loggedIn
@@ -217,7 +217,7 @@ export function Backpack({ data, room, canGive = true }: { data: DouyuData; room
         )}
       </section>
 
-      {canGive && <section aria-label="赠送" className="pack-give">
+      <section aria-label="赠送" className="pack-give">
         <div className="step-head">
           <h3>赠送</h3>
           <Segmented<Mode> label="赠送方式" value={mode} disabled={locked}
@@ -228,7 +228,7 @@ export function Backpack({ data, room, canGive = true }: { data: DouyuData; room
           ? <BackpackGift key={accountId} accountId={active.id} room={targetRoom ?? ''} inventory={matchingInventory} gift={gift} locked={locked} canGiftRoom={canGiftTarget} />
           : <GiftPurchase key={`${accountId}:${targetRoom ?? ''}`} accountId={active.id} room={targetRoom ?? ''} gift={gift} locked={locked} ready={ready} canGiftRoom={canGiftTarget} />}
         <GiftPlanView gift={gift} accountId={active.id} accountLabel={active.label} authorizedRoom={authorizedGiftRoom} ready={ready} inventory={matchingInventory} />
-      </section>}
+      </section>
     </div>
   )
 }

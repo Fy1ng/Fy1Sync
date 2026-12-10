@@ -931,7 +931,6 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
 
   const message = menu?.item.data
   const readOnly = isReadOnlyDanmakuPlatform(message?.platform) || isReadOnlyDanmakuRoom(snapshot.danmaku.room)
-  const writes = snapshot.settings.douyuWrites
   const repeatProblem = message ? composer.repeatProblem(message.text) : null
   const canBilibiliRepeat = Boolean(platformComposer && canRepeatBilibiliMessage(snapshot.danmaku.room, message))
   const bilibiliRepeatProblem = canBilibiliRepeat && message && platformComposer ? platformComposer.repeatProblem(message.text) : null
@@ -952,10 +951,10 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
           onPointerEnter={() => { inMenuRef.current = true; clearAim(); cancelLeave() }}
           onPointerLeave={() => { inMenuRef.current = false; scheduleLeave(LEAVE_DELAY_MS) }}>
           <span className="dm-menu-user" title={message.user}>{message.user}</span>
-          {writes && !readOnly && <button type="button" disabled={!!repeatProblem} title={repeatProblem ?? '发送相同内容'}
+          {!readOnly && <button type="button" disabled={!!repeatProblem} title={repeatProblem ?? '发送相同内容'}
             onClick={() => { void composer.repeat(message.text); release() }}>+1</button>}
-          {writes && !readOnly && repeatProblem && composer.repeatErrorDetail(message.text) && <ErrorDetailsButton error={composer.repeatErrorDetail(message.text)} />}
-          {writes && !readOnly && <button type="button" disabled={!composer.canEdit} title={composer.canEdit ? `回复 ${message.user}` : '连接弹幕并登录斗鱼后可回复'}
+          {!readOnly && repeatProblem && composer.repeatErrorDetail(message.text) && <ErrorDetailsButton error={composer.repeatErrorDetail(message.text)} />}
+          {!readOnly && <button type="button" disabled={!composer.canEdit} title={composer.canEdit ? `回复 ${message.user}` : '连接弹幕并登录斗鱼后可回复'}
             onClick={() => { composer.reply(message.user, message.text); onReply(); release() }}>回复</button>}
           {canBilibiliRepeat && platformComposer && <button type="button" disabled={!!bilibiliRepeatProblem} title={bilibiliRepeatProblem ?? '发送相同内容'}
             onClick={() => { void platformComposer.repeat(message.text); release() }}>+1</button>}
@@ -971,7 +970,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
             <button type="button" title="查看用户详情" onClick={() => { actions.showDetails?.(message); release() }}>详情</button>
           )}
           {!readOnly && uid && <button type="button" title="查询该用户的历史弹幕" onClick={() => { actions.history(uid); release() }}>历史</button>}
-          {writes && !readOnly && uid && <button type="button" title="在当前房间禁言该用户" onClick={() => { actions.mute(message); release() }}>禁言</button>}
+          {!readOnly && uid && <button type="button" title="在当前房间禁言该用户" onClick={() => { actions.mute(message); release() }}>禁言</button>}
           {note && <span className="dm-menu-note" role="status">{typeof note === 'string' ? note : <ErrorText error={note.detail ?? note} message={note.message} />}</span>}
         </div>
       )}

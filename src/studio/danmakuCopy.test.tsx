@@ -214,7 +214,6 @@ describe('moderation and details room/account isolation', () => {
     }) as unknown as StreamSyncerBridge['invoke'])
 
     const session = createSession('9999')
-    session.updateSettings({ douyuWrites: true })
     session.configureDanmakuProcessing({ showUserDetails: true })
     session.flush()
     render(<Wrapper session={session}><ChatDrawer onClose={() => {}} onOpenSettings={() => {}} onOpenRecords={() => {}} /><RoomBoundActionProbe /></Wrapper>)
@@ -257,7 +256,6 @@ describe('moderation and details room/account isolation', () => {
     }) as unknown as StreamSyncerBridge['invoke'])
 
     const session = createSession('9999')
-    session.updateSettings({ douyuWrites: true })
     session.configureDanmakuProcessing({ showUserDetails: true })
     session.flush()
     render(<Wrapper session={session}><ChatDrawer onClose={() => {}} onOpenSettings={() => {}} onOpenRecords={() => {}} /></Wrapper>)
@@ -308,7 +306,6 @@ describe('moderation and details room/account isolation', () => {
     }) as unknown as StreamSyncerBridge['invoke'])
 
     const session = createSession('9999')
-    session.updateSettings({ douyuWrites: true })
     render(<Wrapper session={session}><ChatDrawer onClose={() => {}} onOpenSettings={() => {}} onOpenRecords={() => {}} /></Wrapper>)
     await act(async () => { await Promise.resolve() })
     act(() => {
@@ -385,7 +382,6 @@ describe('moderation and details room/account isolation', () => {
     }) as unknown as StreamSyncerBridge['invoke'])
 
     const session = createSession('9999')
-    session.updateSettings({ douyuWrites: true })
     session.configureDanmakuProcessing({ showUserDetails: true })
     session.flush()
     render(<Wrapper session={session}><ChatDrawer onClose={() => {}} onOpenSettings={() => {}} onOpenRecords={() => {}} /></Wrapper>)

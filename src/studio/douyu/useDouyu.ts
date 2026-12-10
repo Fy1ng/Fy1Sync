@@ -12,7 +12,7 @@ import { apiClient, type ApiResult } from '../../app/apiClient'
 import type { DouyuAccountsSnapshot, DouyuAccountSummary, DouyuTasksSnapshot, DouyuTaskView } from '../../../server/douyu/types'
 import { remember, remembered, useRemembered } from '../../app/remembered'
 import { displayError, type DisplayError } from '../../core/errorDetails'
-import { failedLane, IDLE, useTaskActions, withTaskWrites, type Lane } from './taskActions'
+import { failedLane, IDLE, useTaskActions, type Lane } from './taskActions'
 
 const validAccounts = (value: unknown): value is DouyuAccountsSnapshot =>
   !!value && Array.isArray((value as DouyuAccountsSnapshot).accounts)
@@ -24,7 +24,7 @@ export function roomTaskStartBlock(account: DouyuAccountSummary | undefined, act
     : !account.login.loggedIn ? `请先登录 ${account.label}` : ''
 }
 
-export function useDouyu(writesEnabled: () => boolean = () => false) {
+export function useDouyu() {
   // Last read first, so reopening the desk shows accounts and tasks at once; the reads below
   // and the pushed snapshots bring them up to date.
   const [accounts, setAccounts] = useRemembered<DouyuAccountsSnapshot | null>('douyu:accounts', null)
@@ -156,7 +156,7 @@ export function useDouyu(writesEnabled: () => boolean = () => false) {
   const taskActions = useTaskActions({ snapshot: tasks, valid: validTasks, revision: taskRevision, mounted, invalidMessage: '无法读取任务',
     apply: (value) => { if (value) setTasks(value); setTasksReadFailure(null) } })
 
-  const startRoomTask = (task: DouyuTaskView): Promise<ApiResult<DouyuTasksSnapshot>> => withTaskWrites(writesEnabled, async () => {
+  const startRoomTask = async (task: DouyuTaskView): Promise<ApiResult<DouyuTasksSnapshot>> => {
     const current = latestAccounts.current
     const account = current?.accounts.find((item) => item.id === task.accountId)
     const blocked = roomTaskStartBlock(account, current?.activeAccountId ?? null)
@@ -165,7 +165,7 @@ export function useDouyu(writesEnabled: () => boolean = () => false) {
       return { ok: false, code: 'account-busy', message: '账号正在处理，请稍后启动任务' }
     }
     return apiClient.startDouyuTask(task.id)
-  })
+  }
 
   const openTaskRoom = (id: string): Promise<boolean> => taskActions.run((report) =>
     accountAction('请在打开的官方窗口中处理，完成后关闭该窗口', () => apiClient.openDouyuTaskRoom(id),
@@ -178,7 +178,7 @@ export function useDouyu(writesEnabled: () => boolean = () => false) {
   return { accounts, tasks, all, active, loading, tasksLoading,
     accountsReadError: accountsReadFailure?.message ?? '', accountsReadDetail: accountsReadFailure?.detail,
     tasksReadError: tasksReadFailure?.message ?? '', tasksReadDetail: tasksReadFailure?.detail,
-    reloadAccounts, reloadTasks, accountLane, accountsBusy, accountAction, taskActions, startRoomTask, openTaskRoom, writesEnabled }
+    reloadAccounts, reloadTasks, accountLane, accountsBusy, accountAction, taskActions, startRoomTask, openTaskRoom }
 }
 
 export type DouyuData = ReturnType<typeof useDouyu>

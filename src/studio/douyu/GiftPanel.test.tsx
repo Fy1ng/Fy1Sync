@@ -224,18 +224,17 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function makeSession(writes = true): Session {
+function makeSession(): Session {
   const session = new Session({ createSampler: () => null })
   sessions.push(session)
-  session.updateSettings({ douyuWrites: writes })
   session.connectDanmaku('6657')
   session.flush()
   return session
 }
 
 describe('GiftPanel floating player gift drawer', () => {
-  it('shows read-only backpack stock and experimental gate hint when douyuWrites is off', async () => {
-    const session = makeSession(false)
+  it('enables backpack gifting and purchase tabs by default without an experimental gate', async () => {
+    const session = makeSession()
     const onClose = vi.fn()
     const onOpenSettings = vi.fn()
     render(
@@ -245,14 +244,11 @@ describe('GiftPanel floating player gift drawer', () => {
     )
 
     expect(await screen.findByText('荧光棒')).toBeInTheDocument()
-    expect(screen.queryByRole('tab', { name: '购买礼物' })).toBeNull()
-    expect(screen.queryByRole('button', { name: '生成确认单' })).toBeNull()
-    expect(screen.getByRole('note', { name: '斗鱼送礼提示' })).toHaveTextContent('斗鱼送礼默认关闭，需开启实验性写操作')
-
-    fireEvent.click(screen.getByRole('button', { name: '前往开启' }))
-    expect(remembered('douyu:tab')).toBe('experimental')
-    expect(onClose).toHaveBeenCalledOnce()
-    expect(onOpenSettings).toHaveBeenCalledWith('accounts', 'douyu')
+    expect(screen.getByRole('tab', { name: '背包道具' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '购买礼物' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '生成确认单' })).toBeInTheDocument()
+    expect(screen.queryByRole('note', { name: '斗鱼送礼提示' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '前往开启' })).toBeNull()
   })
 
   it('guides logged-out viewers to Douyu login without querying inventory', async () => {
@@ -261,7 +257,7 @@ describe('GiftPanel floating player gift drawer', () => {
       revision: 1,
       accounts: [{ id: 'acc-1', label: '主号', active: true, busy: false, login: { loggedIn: false, expiresAt: null, hasSessionCookies: false, cookieCount: 0, authKeysPresent: [] } }],
     }
-    const session = makeSession(true)
+    const session = makeSession()
     const onClose = vi.fn()
     const onOpenSettings = vi.fn()
     render(
@@ -282,7 +278,7 @@ describe('GiftPanel floating player gift drawer', () => {
     let resolveExecute!: (value: { ok: true; value: DouyuGiftResult }) => void
     executeHandler = () => new Promise((resolve) => { resolveExecute = resolve })
 
-    const session = makeSession(true)
+    const session = makeSession()
     const onClose = vi.fn()
     const onOpenSettings = vi.fn()
     const onBusyChange = vi.fn()
@@ -359,7 +355,7 @@ describe('GiftPanel floating player gift drawer', () => {
   })
 
   it('auto-loads catalog on 购买礼物 tab, shows budget and balance confirmation, and retires unexecuted plan on room auth change', async () => {
-    const session = makeSession(true)
+    const session = makeSession()
     render(
       <SessionProvider session={session}>
         <GiftPanel room="6657" onClose={() => {}} onOpenSettings={() => {}} />
@@ -393,11 +389,11 @@ describe('GiftPanel floating player gift drawer', () => {
     expect(screen.queryByRole('region', { name: '赠送确认单' })).toBeNull()
   })
 
-  it('immediately stops an in-flight gift execution when douyuWrites turns off and closes on window Escape when idle', async () => {
+  it('allows stopping an in-flight gift execution, locks Escape while busy, and closes on window Escape when idle', async () => {
     let resolveExecute!: (value: { ok: true; value: DouyuGiftResult }) => void
     executeHandler = () => new Promise((resolve) => { resolveExecute = resolve })
 
-    const session = makeSession(true)
+    const session = makeSession()
     const onClose = vi.fn()
     render(
       <SessionProvider session={session}>
@@ -415,8 +411,8 @@ describe('GiftPanel floating player gift drawer', () => {
       expect(calls.some((call) => call.method === 'executeDouyuGiftPlan' && (call.args as { planId: string }).planId === 'inv-1')).toBe(true)
     })
 
-    // Turning off douyuWrites from another window while gifting is in flight must actively cancel remaining sends.
-    act(() => { session.updateSettings({ douyuWrites: false }) })
+    // Clicking 停止剩余 while gifting is in flight cancels remaining sends.
+    fireEvent.click(screen.getByRole('button', { name: '停止剩余' }))
     await waitFor(() => {
       expect(calls.some((call) => call.method === 'cancelDouyuGiftPlan' && (call.args as { planId: string }).planId === 'inv-1')).toBe(true)
     })
@@ -461,7 +457,7 @@ describe('GiftPanel floating player gift drawer', () => {
       return original(method as never, args as never)
     }) as StreamSyncerBridge['invoke'])
 
-    const session = makeSession(true)
+    const session = makeSession()
     const { rerender } = render(
       <SessionProvider session={session}>
         <GiftPanel room="6657" onClose={() => {}} onOpenSettings={() => {}} />
@@ -528,7 +524,7 @@ describe('GiftPanel floating player gift drawer', () => {
       return original(method as never, args as never)
     }) as StreamSyncerBridge['invoke'])
 
-    const session = makeSession(true)
+    const session = makeSession()
     render(
       <SessionProvider session={session}>
         <GiftPanel room="6657" onClose={() => {}} onOpenSettings={() => {}} />

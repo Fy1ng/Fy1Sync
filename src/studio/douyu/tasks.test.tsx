@@ -62,8 +62,8 @@ beforeEach(() => {
 
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
-function Harness({ writesEnabled = () => true }: { writesEnabled?: () => boolean }): React.ReactNode {
-  const data = useDouyu(writesEnabled)
+function Harness(): React.ReactNode {
+  const data = useDouyu()
   return <Tasks data={data} defaultRoom="9999" />
 }
 
@@ -225,16 +225,6 @@ describe('adding room tasks', () => {
     expect(row.queryByRole('alert')).toBeNull()
     expect(row.getByRole('status')).toHaveTextContent('已启动')
     expect(named('createDouyuTask')).toHaveLength(1)
-  })
-
-  it('does not dispatch start when writes become disabled while adding', async () => {
-    let enabled = true
-    render(<Harness writesEnabled={() => enabled} />)
-    await openForm('直播间签到')
-    fireEvent.click(screen.getByRole('button', { name: '添加并启动' }))
-    enabled = false
-    expect(await screen.findByRole('alert')).toHaveTextContent('已添加，但未能启动：请先开启斗鱼写操作')
-    expect(named('startDouyuTask')).toHaveLength(0)
   })
 
   it('adds a task for another account without dispatching start', async () => {

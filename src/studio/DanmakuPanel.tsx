@@ -43,7 +43,6 @@ export function DanmakuPanel({ onClose, stageRef }: {
   const { settings, danmakuPreferences: prefs, danmaku: connection } = useSessionSnapshot()
   const readOnly = isReadOnlyDanmakuRoom(connection.room)
   const danmaku = settings.danmaku
-  const writes = settings.douyuWrites
   const composer = useComposer()
   const panelRef = useRef<HTMLElement | null>(null)
   const tabsRef = useRef<HTMLElement | null>(null)
@@ -265,10 +264,8 @@ export function DanmakuPanel({ onClose, stageRef }: {
           {!readOnly && <>
             <Switch label="在弹幕菜单显示用户详情"
               checked={prefs.showUserDetails} onChange={(showUserDetails) => setPrefs({ showUserDetails })} />
-            {writes && <>
-              <h3 className="float-sub">发送</h3>
-              <Affixes value={composer.affixes} onProblem={setProblem} />
-            </>}
+            <h3 className="float-sub">发送</h3>
+            <Affixes value={composer.affixes} onProblem={setProblem} />
           </>}
         </>}
 

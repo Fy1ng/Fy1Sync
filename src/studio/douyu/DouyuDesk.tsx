@@ -4,7 +4,7 @@
  * it is touched mid-match.
  */
 
-import { useSession, useSessionSnapshot } from '../../app/SessionContext'
+import { useSessionSnapshot } from '../../app/SessionContext'
 import { Icon, SideTabs, type SideTabNavigation } from '../kit'
 import type { LoginPlatform } from '../../../electron/login'
 import { Accounts } from './Accounts'
@@ -18,13 +18,10 @@ import { accountName, useDouyu } from './useDouyu'
 import { useAutomations } from './automationState'
 import type { Lane } from './taskActions'
 import { useRemembered } from '../../app/remembered'
-import { DouyuWritesPane, useDouyuWrites } from '../douyuWrites'
 import { ErrorText } from '../../ui/ErrorDetails'
 import { isReadOnlyDanmakuRoom } from '../../../server/danmaku/types'
 
-type Tab = 'accounts' | 'following' | 'tasks' | 'automations' | 'backpack' | 'renewal' | 'experimental'
-/** Pages that only write to Douyu; hidden until 斗鱼写操作 is on. */
-const WRITE_TABS: ReadonlySet<Tab> = new Set(['tasks', 'automations', 'renewal'])
+type Tab = 'accounts' | 'following' | 'tasks' | 'automations' | 'backpack' | 'renewal'
 const TABS: { id: Tab; label: string }[] = [
   { id: 'accounts', label: '账号' },
   { id: 'following', label: '关注' },
@@ -32,7 +29,6 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'automations', label: '批量任务' },
   { id: 'backpack', label: '背包' },
   { id: 'renewal', label: '粉丝牌' },
-  { id: 'experimental', label: '实验性' },
 ]
 
 /** The Douyu section of 设置. `onWatch` loads a followed room as the commentary. */
@@ -41,20 +37,18 @@ export function DouyuDesk({ onWatch, platformNavigation, accountAside }: {
   platformNavigation?: SideTabNavigation<LoginPlatform>
   accountAside?: React.ReactNode
 }): React.ReactNode {
-  const session = useSession()
-  const data = useDouyu(() => session.snapshot.settings.douyuWrites)
+  const data = useDouyu()
   const { danmaku } = useSessionSnapshot()
   // Back on the page last open; a first visit starts on 账号, as before.
   const [remembered, setTab] = useRemembered<Tab>('douyu:tab', 'accounts')
-  const writes = useDouyuWrites()
-  const shown = !writes && WRITE_TABS.has(remembered) ? 'accounts' : remembered
+  const shown: Tab = TABS.some((item) => item.id === remembered) ? remembered : 'accounts'
   const automations = useAutomations(shown === 'automations')
   const active = data.active
   const room = isReadOnlyDanmakuRoom(danmaku.room) ? null : danmaku.room
 
   return (
     <SideTabs label="斗鱼" value={shown} onChange={setTab} parentNavigation={platformNavigation}
-      tabs={TABS.filter((item) => writes || !WRITE_TABS.has(item.id)).map((item) => ({
+      tabs={TABS.map((item) => ({
         ...item,
         badge: item.id === 'tasks' && data.tasks && data.tasks.tasks.length > 0
           ? <span className="num tab-count">{data.tasks.tasks.length}</span> : undefined,
@@ -69,12 +63,11 @@ export function DouyuDesk({ onWatch, platformNavigation, accountAside }: {
           {shown === 'following' && <Following data={data} onWatch={onWatch} />}
           {shown === 'tasks' && <Tasks data={data} defaultRoom={room} />}
           {shown === 'automations' && <Automations data={data} state={automations} />}
-          {shown === 'backpack' && <Backpack data={data} room={room} canGive={writes} />}
+          {shown === 'backpack' && <Backpack data={data} room={room} />}
           {shown === 'renewal' && (
             <Renewal accountId={active?.id ?? null} accountLabel={active?.label ?? ''}
               ready={!!active?.login.loggedIn && !data.accountsBusy} />
           )}
-          {shown === 'experimental' && <DouyuWritesPane />}
         </div>
     </SideTabs>
   )

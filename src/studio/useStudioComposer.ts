@@ -269,15 +269,23 @@ export function useStudioComposer({
   useEffect(() => {
     let live = true
     let evented = false
+    const validAffixes = (value: unknown): value is MessageAffixes => {
+      if (!value || typeof value !== 'object') return false
+      const candidate = value as Partial<MessageAffixes>
+      return typeof candidate.enabled === 'boolean' && typeof candidate.prefix === 'string' && typeof candidate.suffix === 'string'
+    }
     const off = apiClient.subscribeFeatures((event) => {
       if (event.topic !== 'danmaku-preferences' || !event.data || typeof event.data !== 'object') return
       const next = (event.data as Partial<DanmakuFeaturesSnapshot>).affixes
-      if (next) { evented = true; setAffixes(next); setConfigurationError(null) }
+      if (validAffixes(next)) { evented = true; setAffixes(next); setConfigurationError(null) }
     })
     void apiClient.feature('getDanmakuFeatures', undefined).then((result) => {
       if (!live || evented) return
-      if (result.ok) { setAffixes(result.value.affixes); setConfigurationError(null) }
-      else setConfigurationError(result)
+      if (result.ok) {
+        const next = (result.value as Partial<DanmakuFeaturesSnapshot> | null | undefined)?.affixes
+        if (validAffixes(next)) setAffixes(next)
+        setConfigurationError(null)
+      } else setConfigurationError(result)
     }).catch(caught => { if (live && !evented) setConfigurationError(caught) })
     return () => { live = false; off() }
   }, [])
