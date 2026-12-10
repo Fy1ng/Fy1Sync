@@ -275,6 +275,18 @@ describe('mergeSettings', () => {
     })
   })
 
+  it('drops removed douyuWrites from legacy stored settings without re-persisting it', () => {
+    expect(DEFAULT_SETTINGS).not.toHaveProperty('douyuWrites')
+    expect(mergeSettings({ douyuWrites: false })).not.toHaveProperty('douyuWrites')
+    expect(mergeSettings({ douyuWrites: true })).not.toHaveProperty('douyuWrites')
+    const storage = fakeStorage(JSON.stringify({ douyuWrites: false, sidebarVisible: false }))
+    const settings = loadSettings(storage)
+    expect(settings).not.toHaveProperty('douyuWrites')
+    expect(settings.sidebarVisible).toBe(false)
+    saveSettings(settings, storage)
+    expect(JSON.parse(storage.value!)).not.toHaveProperty('douyuWrites')
+  })
+
   it('drops removed visual preferences while preserving existing danmaku settings', () => {
     expect(mergeSettings({ danmaku: {
       localPhantomIdentity: true, localPhantomUid: '42', localGlowstickToRocket: true,

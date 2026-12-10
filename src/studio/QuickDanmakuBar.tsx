@@ -38,7 +38,6 @@ import {
   type UnrecoveredSendNotice,
 } from './danmakuLaunch'
 import { DOUYIN_MESSAGE_LIMIT, useDouyinComposer } from './douyinComposerContext'
-import { useDouyuWrites } from './douyuWrites'
 import { HUYA_MESSAGE_LIMIT, useHuyaComposer } from './huyaComposerContext'
 import { Icon } from './kit'
 import { BrowserImportButton } from './login/BrowserLoginImport'
@@ -309,7 +308,7 @@ function QuickPanelHost({
       const scale = renderMetricsRef.current.scale
       const panelRadius = window.getComputedStyle(panel).borderRadius || quickPanelBorderRadius(anchor, scale)
       const panelAppearance = readShellAppearance(panel)
-      const content = panel.querySelector<HTMLElement>('.quick-say-form, .quick-say-gate')
+      const content = panel.querySelector<HTMLElement>('.quick-say-form')
       const lockedWidth = content ? parseFloat(content.style.width) : NaN
       const contentWidth = Number.isFinite(lockedWidth) && lockedWidth > 0
         ? lockedWidth
@@ -359,7 +358,6 @@ export function QuickDanmakuBar({
 }): React.ReactNode {
   const { danmaku, settings } = useSessionSnapshot()
   const platform = quickDanmakuPlatformForRoom(danmaku.room)
-  const writes = useDouyuWrites()
   const douyu = useComposer()
   const bilibili = usePlatformComposer()
   const huya = useHuyaComposer()
@@ -441,7 +439,7 @@ export function QuickDanmakuBar({
   roomRef.current = danmaku.room
 
   const activeDraft = platform === 'douyu'
-    ? (writes ? douyu.draft : '')
+    ? douyu.draft
     : platform === 'bilibili'
       ? (bilibili?.draft ?? '')
       : platform === 'huya'
@@ -451,7 +449,7 @@ export function QuickDanmakuBar({
           : ''
 
   const activePending = platform === 'douyu'
-    ? (writes && douyu.pending)
+    ? douyu.pending
     : platform === 'bilibili'
       ? Boolean(bilibili?.pending)
       : platform === 'huya'
@@ -463,7 +461,7 @@ export function QuickDanmakuBar({
   const activeReplyTarget = platform === 'bilibili' ? (bilibili?.replyTarget ?? null) : null
 
   const activeNoticeStatus = platform === 'douyu'
-    ? (writes ? douyu.notice?.status ?? null : null)
+    ? (douyu.notice?.status ?? null)
     : platform === 'bilibili'
       ? (bilibili?.notice?.status ?? null)
       : platform === 'huya'
@@ -475,8 +473,7 @@ export function QuickDanmakuBar({
   const hasBlockingFeedback = activeNoticeStatus === 'failed'
     || activeNoticeStatus === 'waiting-user'
     || unrestoredFailure !== null
-    || (platform === 'douyu' && !writes)
-    || (platform === 'douyu' && writes && !douyu.canEdit)
+    || (platform === 'douyu' && !douyu.canEdit)
     || (platform === 'bilibili' && !bilibili?.canEdit)
     || (platform === 'huya' && !huya?.editable)
     || (platform === 'douyin' && !douyin?.editable)
@@ -647,7 +644,7 @@ export function QuickDanmakuBar({
 
   useLayoutEffect(() => {
     measureOwnSize()
-  }, [measureOwnSize, open, platform, writes, activeReplyTarget, unrestoredFailure, savedLayout, stage.width, stage.height])
+  }, [measureOwnSize, open, platform, activeReplyTarget, unrestoredFailure, savedLayout, stage.width, stage.height])
 
   useEffect(() => {
     const node = rootRef.current
@@ -857,7 +854,7 @@ export function QuickDanmakuBar({
 
         const dx = pinnedRight ? (fromMorph.rect.right - targetRight) : (fromMorph.rect.left - targetLeft)
         const dy = pinnedBottom ? (fromMorph.rect.bottom - targetBottom) : (fromMorph.rect.top - targetTop)
-        const content = panel.querySelector<HTMLElement>('.quick-say-form, .quick-say-gate')
+        const content = panel.querySelector<HTMLElement>('.quick-say-form')
         const measuredContentWidth = content?.getBoundingClientRect().width ?? 0
         const contentWidth = measuredContentWidth > 0 ? measuredContentWidth : measurePanelInnerWidth(panel, panelRect.width)
 
@@ -1018,7 +1015,7 @@ export function QuickDanmakuBar({
         clone.style.width = `${panelRect.width}px`
         clone.style.height = `${panelRect.height}px`
 
-        const contentClone = clone.querySelector<HTMLElement>('.quick-say-form, .quick-say-gate')
+        const contentClone = clone.querySelector<HTMLElement>('.quick-say-form')
         if (contentClone && contentWidth > 0) {
           contentClone.style.width = `${contentWidth}px`
           contentClone.style.flex = 'none'
@@ -1643,7 +1640,7 @@ export function QuickDanmakuBar({
     const originRect = readOriginRect()
     launch?.clearRecovery()
     if (platform === 'douyu') {
-      if (!writes || douyu.blockedReason || douyu.draftProblem) return
+      if (douyu.blockedReason || douyu.draftProblem) return
       setSentSinceOpen(true)
       setCountdownSeq(seq => seq + 1)
       void douyu.sendDraft({ originRect, clearOnDispatch: true })
@@ -1739,7 +1736,7 @@ export function QuickDanmakuBar({
   // Compute platform-specific input props, status & diagnostics cleanly.
   const douyuDelivery = platform === 'douyu' ? deliveryText(douyu.delivery) : null
   const editable = platform === 'douyu'
-    ? (writes && douyu.canEdit)
+    ? douyu.canEdit
     : platform === 'bilibili'
       ? Boolean(bilibili?.canEdit)
       : platform === 'huya'
@@ -1747,7 +1744,7 @@ export function QuickDanmakuBar({
         : Boolean(douyin?.editable)
 
   const sendDisabled = platform === 'douyu'
-    ? (!writes || Boolean(douyu.blockedReason) || Boolean(douyu.draftProblem))
+    ? (Boolean(douyu.blockedReason) || Boolean(douyu.draftProblem))
     : platform === 'bilibili'
       ? !bilibili?.canSendDraft
       : platform === 'huya'
@@ -1905,56 +1902,13 @@ export function QuickDanmakuBar({
             </div>
           )}
 
-          {platform === 'douyu' && !writes ? (
-            <div className="quick-say-gate">
-              <button
-                type="button"
-                className="icon-btn quick-say-grip"
-                aria-label="拖动移动快捷发弹幕位置"
-                title="拖动移动位置 · 双击恢复默认位置与大小"
-                onMouseDown={event => event.preventDefault()}
-                onPointerDown={event => {
-                  event.stopPropagation()
-                  beginMove(event, event.currentTarget, false)
-                }}
-                onLostPointerCapture={event => finishGesture(true, event.pointerId)}
-                onDoubleClick={resetLayout}
-              >
-                <Icon name="grip" />
-              </button>
-              <span className="muted">斗鱼发弹幕默认关闭，需开启实验性写操作</span>
-              <div className="quick-say-gate-actions">
-                <button
-                  type="button"
-                  className="btn-solid small"
-                  title="前往「设置 > 账号 > 斗鱼 > 实验性」"
-                  onClick={() => {
-                    remember('douyu:tab', 'experimental')
-                    collapseBar(false)
-                    onOpenSettings('accounts', 'douyu')
-                  }}
-                >
-                  前往开启
-                </button>
-                <button
-                  type="button"
-                  className="icon-btn quick-say-tool quick-say-collapse"
-                  aria-label="收起快捷发弹幕"
-                  title="收起（Esc）"
-                  onClick={() => collapseBar(true)}
-                >
-                  <Icon name="collapseRight" />
-                </button>
-              </div>
-            </div>
-          ) : (
-            <form
-              className={`quick-say-form${platform === 'bilibili' ? ' has-emote' : ''}`}
-              onSubmit={event => {
-                event.preventDefault()
-                dispatchSend()
-              }}
-            >
+          <form
+            className={`quick-say-form${platform === 'bilibili' ? ' has-emote' : ''}`}
+            onSubmit={event => {
+              event.preventDefault()
+              dispatchSend()
+            }}
+          >
               {platform === 'bilibili' && bilibili?.replyTarget && (
                 <div className="say-reply quick-say-reply" role="status">
                   <span className="say-reply-label">回复 @{bilibili.replyTarget.username}</span>
@@ -2277,8 +2231,7 @@ export function QuickDanmakuBar({
                   </p>
                 )}
               </>}
-            </form>
-          )}
+          </form>
 
           <div className="quick-say-handles" aria-hidden="true">
             {activeResizeHandles.map(handle => (

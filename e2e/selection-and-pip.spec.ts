@@ -1,7 +1,6 @@
 import { test } from '@playwright/test'
 import { APP_ORIGIN, expect, launchApplication } from './electron'
 import { connectDanmaku, openPlayer, setPlaying } from './helpers'
-import { SETTINGS_KEY } from '../src/app/settings'
 import { DEFAULT_DANMAKU_PREFERENCES } from '../src/core/danmakuProcessing'
 
 test('主界面应用全局禁选、白名单真实选区、深色原生主题并保持剪贴板只写不读', async () => {
@@ -154,8 +153,7 @@ test('PiP 最小 240x105 内容区下双诊断、无诊断溢出禁发提示与�
       const pipPage = await nextWindow
       await pipPage.setViewportSize({ width: 240, height: 105 })
 
-      await pipPage.addInitScript(({ settingsKey, mode, defaultPrefs }) => {
-        window.localStorage.setItem(settingsKey, JSON.stringify({ douyuWrites: true }))
+      await pipPage.addInitScript(({ mode, defaultPrefs }) => {
         const blocked = mode === 'blocked-with-diagnostic' || mode === 'opening-blocked-no-diagnostics'
         const sendContext = blocked
           ? { accountId: null, room: '9999', canAttempt: false }
@@ -234,7 +232,7 @@ test('PiP 最小 240x105 内容区下双诊断、无诊断溢出禁发提示与�
           subscribeFeatures: () => () => {},
           subscribeEmbeddedLogin: () => () => {},
         }
-      }, { settingsKey: SETTINGS_KEY, mode: scenario, defaultPrefs: DEFAULT_DANMAKU_PREFERENCES })
+      }, { mode: scenario, defaultPrefs: DEFAULT_DANMAKU_PREFERENCES })
 
       await pipPage.goto(APP_ORIGIN + '/pip')
       const expectedPhase = scenario === 'opening-blocked-no-diagnostics' ? 'opening' : 'ready'

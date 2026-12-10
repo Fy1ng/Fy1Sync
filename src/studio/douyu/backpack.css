@@ -470,21 +470,6 @@
   margin-left: auto;
 }
 
-.studio .gift-float-gate {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  background: rgb(255 255 255 / 3%);
-}
-
-.studio .gift-float-gate > p {
-  font-size: 12px;
-}
-
 .studio .gift-plan-items {
   display: flex;
   flex-direction: column;

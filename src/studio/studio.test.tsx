@@ -1229,7 +1229,6 @@ describe('the studio', () => {
     }) as StreamSyncerBridge['invoke'])
 
     const session = makeSession()
-    session.updateSettings({ douyuWrites: true })
     for (const role of ['official', 'commentary'] as const) {
       await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
         input: `${role}.mp4`, label: role, loop: false, viaProxy: false })

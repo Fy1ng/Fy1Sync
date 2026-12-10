@@ -5,9 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { type ElectronApplication, type Locator, type Page } from '@playwright/test'
 import type { DesktopMethod, DesktopMethods } from '../electron/contracts'
 import type { ApiResult } from '../src/app/apiClient'
-import type { ChatMessage } from '../server/danmaku/types'
+import { danmakuRoom, type ChatMessage } from '../server/danmaku/types'
 import type { DouyuTaskKind } from '../server/douyu/types'
-import { SETTINGS_KEY } from '../src/app/settings'
 import { APP_ORIGIN, expect } from './electron'
 
 /** Use the actual preload bridge, retaining the transport result wrapper. */
@@ -69,19 +68,6 @@ export async function openPlayer(page: Page): Promise<void> {
   await closeSourceDialog(page)
 }
 
-/**
- * The player with 斗鱼写操作 already on, for scenarios that exercise sending, mute, gifts or
- * tasks against the offline fixtures. The switch itself is covered through the UI elsewhere.
- */
-export async function openPlayerWithDouyuWrites(page: Page): Promise<void> {
-  await page.goto(APP_ORIGIN + '/')
-  await page.evaluate(key => {
-    const stored = JSON.parse(localStorage.getItem(key) ?? '{}') as Record<string, unknown>
-    localStorage.setItem(key, JSON.stringify({ ...stored, douyuWrites: true }))
-  }, SETTINGS_KEY)
-  await openPlayer(page)
-}
-
 export function sourceDialog(page: Page): Locator {
   return page.getByRole('dialog', { name: '添加直播间' })
 }
@@ -96,12 +82,27 @@ export async function openSourceDialog(page: Page): Promise<Locator> {
   return dialog
 }
 
+async function dismissOnboardingIfVisible(page: Page): Promise<void> {
+  const skip = page.getByRole('button', { name: '跳过引导', exact: true })
+  if (await skip.isVisible().catch(() => false)) {
+    await skip.click()
+    await expect(skip).toBeHidden()
+  }
+}
+
 export async function closeSourceDialog(page: Page): Promise<void> {
   const dialog = sourceDialog(page)
   // The cold-start dialog opens from an effect, so it may not be up on the first paint.
   if (await dialog.isVisible().catch(() => false)) {
+    await dismissOnboardingIfVisible(page)
     const dismiss = dialog.getByRole('button', { name: /^(跳过|开始观看)$/ })
     if (await dismiss.isVisible()) await dismiss.click({ timeout: 2_000 }).catch(async error => {
+      // Onboarding can mount asynchronously after the first paint and cover the skip button.
+      if (await page.getByRole('button', { name: '跳过引导', exact: true }).isVisible().catch(() => false)) {
+        await dismissOnboardingIfVisible(page)
+        if (await dismiss.isVisible()) await dismiss.click({ timeout: 2_000 })
+        return
+      }
       // The first presented frame can dismiss intake while the click is being dispatched.
       if (await dialog.isVisible()) throw error
     })
@@ -239,27 +240,43 @@ export async function openDanmakuSettings(page: Page): Promise<Locator> {
   return panel
 }
 
+async function openDanmakuRoomPanel(page: Page): Promise<Locator> {
+  const drawer = page.getByRole('complementary', { name: '弹幕', exact: true })
+  if (!(await drawer.isVisible().catch(() => false))) {
+    await revealOverlay(page)
+    const expand = page.getByRole('button', { name: '展开弹幕', exact: true })
+    if (await expand.isVisible().catch(() => false)) await expand.click()
+  }
+  await expect(drawer).toBeVisible()
+  const panel = page.getByRole('dialog', { name: '弹幕房间', exact: true })
+  if (!(await panel.isVisible())) {
+    await openPopoverTrigger(drawer.locator('.drawer-room-trigger'))
+  }
+  await expect(panel).toBeVisible()
+  return panel
+}
+
 export async function connectDanmaku(page: Page, room = '288016'): Promise<void> {
-  // Chat settings live on a loaded commentary source in the studio.
   if (await page.locator('.chip[data-role="commentary"]').getAttribute('data-status') === 'empty') {
     await loadSource(page, 'commentary', FIXTURES.commentary)
   }
-  const panel = await openSourcePanel(page, 'commentary')
+  const panel = await openDanmakuRoomPanel(page)
   await panel.getByRole('button', { name: /^(连接|更换房间)$/ }).click()
   await panel.getByRole('textbox', { name: '弹幕房间号' }).fill(room)
   await panel.getByRole('button', { name: '连接', exact: true }).click()
-  const roomLabel = new RegExp(`房间 ${room}$`)
+  const expectedRoom = danmakuRoom(room).room
+  const escapedRoom = expectedRoom.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const roomLabel = new RegExp(`房间 ${escapedRoom}$`)
   const drawerTitle = page.getByRole('complementary', { name: '弹幕', exact: true }).locator('.drawer-title')
-  await expect.poll(async () => await panel.getByRole('button', { name: '断开', exact: true }).isVisible()
-    || await panel.getByRole('status').filter({ hasText: roomLabel }).first().isVisible()
-    || await drawerTitle.filter({ hasText: roomLabel }).isVisible()).toBe(true)
-  await page.keyboard.press('Escape')
-  await expect(panel).toBeHidden()
+  await expect.poll(async () => await drawerTitle.filter({ hasText: roomLabel }).isVisible()).toBe(true)
+  if (await panel.isVisible()) {
+    await page.keyboard.press('Escape')
+    await expect(panel).toBeHidden()
+  }
 }
 
 export async function disconnectDanmaku(page: Page): Promise<void> {
-  const panel = await openSourcePanel(page, 'commentary')
-  await panel.getByRole('button', { name: '更换房间', exact: true }).click()
+  const panel = await openDanmakuRoomPanel(page)
   await panel.getByRole('button', { name: '断开', exact: true }).click()
   await expect(panel).toContainText('未连接')
   await page.keyboard.press('Escape')

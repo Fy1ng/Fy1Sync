@@ -1364,22 +1364,6 @@ button {
   font-size: calc(11px * var(--qs-scale));
 }
 
-.studio .quick-say-gate {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: calc(8px * var(--qs-scale));
-  font-size: calc(12px * var(--qs-scale));
-  user-select: none;
-}
-
-.studio .quick-say-gate-actions {
-  display: flex;
-  align-items: center;
-  gap: calc(6px * var(--qs-scale));
-  flex: none;
-}
-
 /* Edge and corner resize handles on the expanded quick-danmaku bar. */
 .studio .quick-say-handles {
   position: absolute;
@@ -4868,34 +4852,6 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   white-space: nowrap;
 }
 
-.studio .say-hint {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px 10px;
-  padding: 10px 12px 10px 16px;
-  border-top: 1px solid var(--line);
-}
-
-.studio .say-hint > p {
-  flex: 1 1 0;
-  min-width: 0;
-  line-height: 1.4;
-}
-
-.studio .say-hint > button {
-  flex: none;
-}
-
-.studio .say-hint-rate {
-  flex: 1 0 100%;
-  font-size: 11px;
-  color: var(--ash-2);
-  text-align: right;
-  white-space: nowrap;
-}
-
 .studio .drawer-recovery {
   display: flex;
   flex-wrap: wrap;
@@ -6726,7 +6682,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   fill: currentColor;
 }
 
-/* 斗鱼写操作 confirmation, under its switch. */
+/* Inline confirmation card (used by browser and manual cookie import prompts). */
 .studio .writes-confirm {
   display: flex;
   flex-direction: column;

@@ -19,7 +19,6 @@ import {
   buildAutomationRequest, yubaModeAllowed, type AutomationDraft, type KindGroup, type TargetChoice,
 } from './automationKinds'
 import { useAutomations } from './automationState'
-import { withTaskWrites } from './taskActions'
 import { LaneLine, startsOnSubmit, TaskFormButtons } from './DouyuDesk'
 import type { DouyuData } from './useDouyu'
 import { ReadError } from '../ReadError'
@@ -67,8 +66,8 @@ function optionText(task: AutomationView): string[] {
 type AutomationState = ReturnType<typeof useAutomations>
 type Actions = AutomationState['actions']
 
-function startAutomation(data: DouyuData, task: AutomationView): Promise<ApiResult<AutomationSnapshot>> {
-  return withTaskWrites(data.writesEnabled, () => apiClient.feature('startDouyuAutomation', { id: task.id }))
+function startAutomation(task: AutomationView): Promise<ApiResult<AutomationSnapshot>> {
+  return apiClient.feature('startDouyuAutomation', { id: task.id })
 }
 
 export function Automations({ data, state }: { data: DouyuData; state: AutomationState }): React.ReactNode {
@@ -149,7 +148,7 @@ function AutomationRow({ task, removed, data, actions }: { task: AutomationView;
           ? <button type="button" className="btn-quiet small" disabled={locked}
               onClick={() => void act('正在暂停', () => apiClient.feature('pauseDouyuAutomation', { id: task.id }), '已暂停', task.id)}>暂停</button>
           : <button type="button" className="btn-solid small" disabled={locked || !account} title={account ? undefined : '账号已删除'}
-              onClick={() => void act('正在启动', () => startAutomation(data, task), '已启动', task.id)}>启动</button>}
+              onClick={() => void act('正在启动', () => startAutomation(task), '已启动', task.id)}>启动</button>}
         {confirming
           ? <span className="automation-confirm" role="group" aria-label="确认删除">
               <span className="muted">删除不可恢复，已提交的操作不会撤回</span>
@@ -224,7 +223,7 @@ function NewAutomation({ data, actions, onDone }: { data: DouyuData; actions: Ac
       if ('error' in built) return { ok: false, code: 'invalid-arguments', message: built.error }
       return apiClient.feature('createDouyuAutomation', built.request)
     }
-    void actions.add(work, start ? (task) => startAutomation(data, task) : undefined).then((ok) => { if (ok) onDone() })
+    void actions.add(work, start ? (task) => startAutomation(task) : undefined).then((ok) => { if (ok) onDone() })
   }
 
   return (
