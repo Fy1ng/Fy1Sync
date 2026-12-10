@@ -648,6 +648,183 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
     await manager.dispose()
   })
 
+  it('preserves pre-publish LL-HLS fallback on disk-write stall, blocks late sealed publish after finishRun, and uses unique staged playlist temp filenames', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-ll-r2-'))
+    tempDirs.push(root)
+    const spawnArgs: string[][] = []
+    const children: Array<ReturnType<typeof fakeFfmpegChild>> = []
+    let fakeNow = 1_000
+    const timers = new Map<number, { at: number; cb: () => void }>()
+    let nextTimerId = 0
+    const clock = {
+      now: () => fakeNow,
+      setTimeout: (cb: () => void, ms: number) => {
+        const id = ++nextTimerId
+        timers.set(id, { at: fakeNow + ms, cb })
+        return id
+      },
+      clearTimeout: (handle: unknown) => { timers.delete(handle as number) },
+    }
+    const advanceClock = async (ms: number) => {
+      const target = fakeNow + ms
+      for (;;) {
+        const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at).find(([, t]) => t.at <= target)
+        if (!next) break
+        fakeNow = next[1].at
+        timers.delete(next[0])
+        next[1].cb()
+        for (let i = 0; i < 10; i++) await new Promise<void>(r => setImmediate(r))
+      }
+      fakeNow = target
+      for (let i = 0; i < 10; i++) await new Promise<void>(r => setImmediate(r))
+    }
+
+    const manager = new BufferManager({
+      userDataDir: root,
+      ffmpegPath: async () => 'ffmpeg',
+      clock,
+      pollIntervalMs: 100,
+      stallTimeoutMs: 500,
+      backoffMs: [10],
+      spawn: (_tool, args) => {
+        const fake = fakeFfmpegChild()
+        spawnArgs.push(args)
+        children.push(fake)
+        return fake.child
+      },
+      killTree: async child => { child.kill() },
+    })
+
+    await manager.start('official', async () => ({
+      url: 'https://live.example.com/stream.flv',
+      inputContainer: 'flv',
+      network: {
+        media: { ...DEFAULT_MEDIA_NETWORK, lowLatencyLocalBuffer: true },
+        policy: {} as never,
+      } as never,
+    }))
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(1))
+    expect(spawnArgs[0]).toContain('cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer')
+
+    const internal = manager as unknown as {
+      roles: Map<string, {
+        directory: string
+        segments: unknown[]
+        run?: {
+          backpressured?: boolean
+          backpressureSince?: number
+          lastDiskWriteProgress?: number
+          llhlsFinalized?: boolean
+          publishRejected?: boolean
+          hasVideo?: boolean
+        }
+      }>
+      stagePlaylistContent: (session: unknown, dir: string, content: string) => Promise<{ content: string; temporary: string } | undefined>
+      handleLlhlsSealedSegment: (session: unknown, run: unknown, sealed: unknown) => Promise<void>
+    }
+    const session = internal.roles.get('official')!
+    const run0 = session.run!
+
+    // 1. Unique staged playlist temp filenames: consecutive calls never collide on fixed index.m3u8.tmp.
+    const stagedA = await internal.stagePlaylistContent(session, session.directory, '#EXTM3U\n#A\n')
+    const stagedB = await internal.stagePlaylistContent(session, session.directory, '#EXTM3U\n#B\n')
+    expect(stagedA?.temporary).toBeDefined()
+    expect(stagedB?.temporary).toBeDefined()
+    expect(stagedA!.temporary).not.toBe(stagedB!.temporary)
+    expect(path.basename(stagedA!.temporary)).toMatch(/^index\.[0-9a-f-]+\.m3u8\.tmp$/)
+    expect(path.basename(stagedB!.temporary)).toMatch(/^index\.[0-9a-f-]+\.m3u8\.tmp$/)
+    await rm(stagedA!.temporary, { force: true })
+    await rm(stagedB!.temporary, { force: true })
+
+    // 2. Simulate pre-publish LL-HLS disk-write stall -> must set llhlsFinalized (NOT publishRejected)
+    // and fall back cleanly to legacy HLS instead of being treated as publish-rejected.
+    run0.backpressured = true
+    run0.backpressureSince = fakeNow
+    run0.lastDiskWriteProgress = fakeNow
+    // DEFAULT_MEDIA_NETWORK has stallTimeoutMs=0 -> pre-segment budget is stallTimeoutMs * 2 (1000ms).
+    await advanceClock(1_100)
+    // Flush the fallback relaunch timer scheduled on the fake clock after finishRun completes its fs cleanup.
+    await vi.waitFor(() => expect(run0.llhlsFinalized).toBe(true))
+    await vi.waitFor(() => expect(timers.size).toBeGreaterThan(0))
+    await advanceClock(20)
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(2))
+    expect(run0.publishRejected).toBeFalsy()
+    expect(spawnArgs[1]).toContain('-hls_time')
+    expect(manager.stateOf('official')?.lowLatencyStatus).toBe('fallback')
+
+    // 3. A late sealed segment callback targeting finalized run0 cannot publish segments.
+    const segmentsBefore = session.segments.length
+    run0.hasVideo = true
+    await internal.handleLlhlsSealedSegment(session, run0, {
+      sequence: 1,
+      uri: 'segment_0_000000001.m4s',
+      init: 'init_0.mp4',
+      duration: 2,
+      parts: [],
+    })
+    expect(session.segments).toHaveLength(segmentsBefore)
+
+    await manager.dispose()
+  })
+
+  it('does not fail an active successor run when a stale poll evictDiscarded rejects after supersession', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-ll-evict-'))
+    tempDirs.push(root)
+    const children: Array<ReturnType<typeof fakeFfmpegChild>> = []
+    const manager = new BufferManager({
+      userDataDir: root,
+      ffmpegPath: async () => 'ffmpeg',
+      pollIntervalMs: 25,
+      backoffMs: [10],
+      maxReconnects: 2,
+      spawn: () => {
+        const fake = fakeFfmpegChild()
+        children.push(fake)
+        return fake.child
+      },
+      killTree: async child => { child.kill() },
+    })
+
+    let evictStarted!: () => void
+    const evictStartedPromise = new Promise<void>(resolve => { evictStarted = resolve })
+    let rejectStaleEvict!: (err: Error) => void
+    const internal = manager as unknown as { evictDiscarded: (session: unknown) => Promise<void> }
+    const origEvict = internal.evictDiscarded.bind(manager)
+    let intercepted = false
+    internal.evictDiscarded = (session: unknown) => {
+      if (!intercepted) {
+        intercepted = true
+        evictStarted()
+        return new Promise<void>((_resolve, reject) => { rejectStaleEvict = reject })
+      }
+      return origEvict(session)
+    }
+
+    await manager.start('official', async () => ({
+      url: 'https://live.example.com/stream.flv',
+      inputContainer: 'flv',
+      network: {
+        media: { ...DEFAULT_MEDIA_NETWORK, lowLatencyLocalBuffer: true },
+        policy: {} as never,
+      } as never,
+    }))
+    await vi.waitFor(() => expect(children).toHaveLength(1))
+    await evictStartedPromise
+
+    // Supersede run 0 with run 1 while run 0's poll is still awaiting evictDiscarded.
+    children[0]!.close(1)
+    await vi.waitFor(() => expect(children).toHaveLength(2))
+    expect(manager.stateOf('official')?.state).not.toBe('failed')
+
+    // Reject run 0's stale evictDiscarded with EIO -> must NOT fail active run 1!
+    rejectStaleEvict(Object.assign(new Error('stale EIO'), { code: 'EIO' }))
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(manager.stateOf('official')?.state).not.toBe('failed')
+    expect(children[1]!.child.kill).not.toHaveBeenCalled()
+
+    await manager.dispose()
+  })
+
   it('remuxes real Enhanced FLV and CodecID-12 FLV HEVC+AAC streams into hvc1 init, sub-second parts, and GOP-sealed segments', async () => {
     const ffmpeg = await locateTool('ffmpeg').catch(() => null)
     let fixtureFfmpeg: string | null = null

@@ -374,7 +374,13 @@ describe('bounded HLS recovery', () => {
     hls2.handlers.get('levelLoaded')?.('levelLoaded', { details: { live: true, fragmentStart: 200, edge: 260, fragments: [] } })
     expect(hls2.stopLoad).toHaveBeenCalledTimes(1)
     expect(onRewindWindowExpired).not.toHaveBeenCalled()
-    // Once playhead lands in [200, 260], normal rewind expiry guard re-arms.
+    // Edge case in the 0.25..0.5s gap just before windowStart (currentTime=100, windowStart=100.4):
+    // must keep resumingFromHidden armed instead of clearing it and calling stopLoad() on the same tick.
+    curTime = 100
+    hls2.handlers.get('levelLoaded')?.('levelLoaded', { details: { live: true, fragmentStart: 100.4, edge: 120, fragments: [] } })
+    expect(hls2.stopLoad).toHaveBeenCalledTimes(1)
+    expect(onRewindWindowExpired).not.toHaveBeenCalled()
+    // Once playhead lands strictly inside [windowStart, edge] (currentTime >= windowStart), normal rewind expiry guard re-arms.
     curTime = 250
     hls2.handlers.get('levelLoaded')?.('levelLoaded', { details: { live: true, fragmentStart: 200, edge: 260, fragments: [] } })
     curTime = 250

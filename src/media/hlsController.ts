@@ -708,6 +708,16 @@ export async function attachMedia(
       && video.currentTime <= computedEnd + 1
     ) {
       enteredLiveWindow = true
+    }
+    if (
+      resumingFromHidden
+      && details.live
+      && windowStart !== undefined
+      && computedEnd !== null
+      && Number.isFinite(video.currentTime)
+      && video.currentTime >= windowStart
+      && video.currentTime <= computedEnd + 1
+    ) {
       resumingFromHidden = false
     }
     // While resuming from an automatic focus-hidden pause, the playhead may temporarily

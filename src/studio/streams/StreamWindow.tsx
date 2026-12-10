@@ -462,94 +462,96 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
     hevcRunKeyRef.current = key
     const stillActive = () => live && mountedRef.current && !controller.signal.aborted && opId === manualOpId.current && entry.loadedKey === key
     const verify = async (): Promise<void> => {
-      const platformLabel = stream.platform === 'huya' ? '虎牙' : '哔哩哔哩'
-      const option = stream.qualities?.find(item => item.id === stream.quality)
-        ?? { id: stream.quality ?? '', label: qualityDisplayLabel(stream.qualities, stream.quality), videoCodec: 'hevc' as const }
-      const recovery = hevcRecovery.current ?? { failedIds: new Set<string>(), attempts: 0 }
-      // Always verify the currently mounted HEVC candidate first, even if switch budget is already 0.
-      const picture = await waitForHevcPicture(entry.media.video, option, controller.signal)
-      if (!stillActive()) return
-      if (picture) {
-        hevcVerifiedKey.current = key
-        if (hevcAbort.current === controller) {
-          hevcAbort.current = null
-          hevcRunKeyRef.current = null
-        }
-        const hadRecovery = Boolean(recovery.firstFailedLabel)
-        hevcRecovery.current = null
-        if (!hadRecovery && !latestStreamNote) setProblem(null)
-        if (mountedRef.current) setVerifyDoneNonce(n => n + 1)
-        return
-      }
-      if (stream.quality) recovery.failedIds.add(stream.quality)
-      recovery.firstFailedLabel ??= option.label
-      let activeQualities = stream.qualities ?? []
-      let switched = false
-      autoSwitchingRef.current = true
-      autoRecoveryRunRef.current = controller
       try {
-        while (recovery.attempts < MAX_HEVC_RECOVERY_ATTEMPTS) {
-          if (!stillActive()) return
-          const preferred = recovery.attempts === 0 ? recovery.previousQuality : undefined
-          const nextTarget = pickHevcFallbackQuality(activeQualities, recovery.failedIds, preferred)
-          if (!nextTarget) break
-          recovery.attempts += 1
-          hevcRecovery.current = recovery
-          const result = await apiClient.feature('switchStreamSessionQuality', { id, quality: nextTarget })
-          if (!stillActive()) return
-          if (!result.ok) {
-            if (result.code === 'stream-not-found') { onClosed(id); return }
-            recovery.failedIds.add(nextTarget)
-            continue
-          }
-          const updated = result.value
-          const nextStream = updated.stream
-          if (nextStream?.qualities?.length) activeQualities = nextStream.qualities
-          if (nextStream && nextStream.quality !== nextTarget) recovery.failedIds.add(nextTarget)
-          const keptFailedStream = Boolean(
-            updated.error
-            || (nextStream && nextStream.quality && recovery.failedIds.has(nextStream.quality) && nextStream.url === stream.url),
-          )
-          if (keptFailedStream) {
-            recovery.failedIds.add(nextTarget)
-            continue
-          }
-          if (updated.phase === 'ready' && nextStream) {
-            hevcVerifiedKey.current = key
-            if (autoRecoveryRunRef.current === controller) {
-              autoSwitchingRef.current = false
-              autoRecoveryRunRef.current = null
+        const platformLabel = stream.platform === 'huya' ? '虎牙' : '哔哩哔哩'
+        const option = stream.qualities?.find(item => item.id === stream.quality)
+          ?? { id: stream.quality ?? '', label: qualityDisplayLabel(stream.qualities, stream.quality), videoCodec: 'hevc' as const }
+        const recovery = hevcRecovery.current ?? { failedIds: new Set<string>(), attempts: 0 }
+        // Always verify the currently mounted HEVC candidate first, even if switch budget is already 0.
+        const picture = await waitForHevcPicture(entry.media.video, option, controller.signal)
+        if (!stillActive()) return
+        if (picture) {
+          hevcVerifiedKey.current = key
+          const hadRecovery = Boolean(recovery.firstFailedLabel)
+          hevcRecovery.current = null
+          if (!hadRecovery && !latestStreamNote) setProblem(null)
+          return
+        }
+        if (stream.quality) recovery.failedIds.add(stream.quality)
+        recovery.firstFailedLabel ??= option.label
+        let activeQualities = stream.qualities ?? []
+        let switched = false
+        autoSwitchingRef.current = true
+        autoRecoveryRunRef.current = controller
+        try {
+          while (recovery.attempts < MAX_HEVC_RECOVERY_ATTEMPTS) {
+            if (!stillActive()) return
+            const preferred = recovery.attempts === 0 ? recovery.previousQuality : undefined
+            const nextTarget = pickHevcFallbackQuality(activeQualities, recovery.failedIds, preferred)
+            if (!nextTarget) break
+            recovery.attempts += 1
+            hevcRecovery.current = recovery
+            const result = await apiClient.feature('switchStreamSessionQuality', { id, quality: nextTarget })
+            if (!stillActive()) return
+            if (!result.ok) {
+              if (result.code === 'stream-not-found') { onClosed(id); return }
+              recovery.failedIds.add(nextTarget)
+              continue
             }
-            onView(updated)
-            const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
-            setProblem(
-              nextStream.quality && nextStream.quality === recovery.previousQuality
-                ? `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已恢复原清晰度`
-                : `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已自动切换为 ${actualLabel}`,
+            const updated = result.value
+            const nextStream = updated.stream
+            if (nextStream?.qualities?.length) activeQualities = nextStream.qualities
+            if (nextStream && nextStream.quality !== nextTarget) recovery.failedIds.add(nextTarget)
+            const keptFailedStream = Boolean(
+              updated.error
+              || (nextStream && nextStream.quality && recovery.failedIds.has(nextStream.quality) && nextStream.url === stream.url),
             )
-            switched = true
-            break
+            if (keptFailedStream) {
+              recovery.failedIds.add(nextTarget)
+              continue
+            }
+            if (updated.phase === 'ready' && nextStream) {
+              hevcVerifiedKey.current = key
+              if (autoRecoveryRunRef.current === controller) {
+                autoSwitchingRef.current = false
+                autoRecoveryRunRef.current = null
+              }
+              onView(updated)
+              const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
+              setProblem(
+                nextStream.quality && nextStream.quality === recovery.previousQuality
+                  ? `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已恢复原清晰度`
+                  : `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已自动切换为 ${actualLabel}`,
+              )
+              switched = true
+              break
+            }
+            recovery.failedIds.add(nextTarget)
           }
-          recovery.failedIds.add(nextTarget)
+        } finally {
+          // Only clear shared auto-recovery flags if THIS run is still the active owner,
+          // so a late-settling cancelled run cannot clobber a newer recovery loop's state.
+          if (autoRecoveryRunRef.current === controller) {
+            autoSwitchingRef.current = false
+            autoRecoveryRunRef.current = null
+            if (hevcRunKeyRef.current === key) hevcRunKeyRef.current = null
+          }
+        }
+        if (!switched && stillActive()) {
+          hevcVerifiedKey.current = key
+          hevcRecovery.current = null
+          setProblem(`${platformLabel}所选画质未正常出画，请切换清晰度或重试`)
         }
       } finally {
-        // Only clear shared auto-recovery flags if THIS run is still the active owner,
-        // so a late-settling cancelled run cannot clobber a newer recovery loop's state.
         if (autoRecoveryRunRef.current === controller) {
           autoSwitchingRef.current = false
           autoRecoveryRunRef.current = null
-          if (hevcRunKeyRef.current === key) hevcRunKeyRef.current = null
         }
-      }
-      if (!switched && stillActive()) {
-        hevcVerifiedKey.current = key
-        hevcRecovery.current = null
-        setProblem(`${platformLabel}所选画质未正常出画，请切换清晰度或重试`)
-      }
-      if (hevcAbort.current === controller) {
-        hevcAbort.current = null
-        hevcRunKeyRef.current = null
-        if (mountedRef.current) setVerifyDoneNonce(n => n + 1)
+        if (hevcAbort.current === controller) {
+          hevcAbort.current = null
+          hevcRunKeyRef.current = null
+          if (mountedRef.current) setVerifyDoneNonce(n => n + 1)
+        }
       }
     }
     void verify()
@@ -604,78 +606,80 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
     ytCodecRunKeyRef.current = key
     const stillActive = () => live && mountedRef.current && !controller.signal.aborted && opId === manualOpId.current && entry.loadedKey === key
     const verify = async (): Promise<void> => {
-      const recovery = ytCodecRecovery.current ?? { excluded: new Set<YouTubeLowBitrateCodec>(), attempts: 0 }
-      const picture = playbackFailed
-        ? false
-        : await new Promise<boolean>(resolve => {
-            let settled = false
-            const done = (ok: boolean) => {
-              if (settled) return
-              settled = true
-              offFatal()
-              resolve(ok)
-            }
-            const offFatal = entry.media.subscribeErrors(err => {
-              if (err?.fatal) done(false)
-            })
-            void waitForYoutubeCodecPicture(entry.media.video, controller.signal).then(done)
-          })
-      if (!stillActive()) return
-      if (picture) {
-        ytCodecVerifiedKey.current = key
-        if (ytCodecAbort.current === controller) {
-          ytCodecAbort.current = null
-          ytCodecRunKeyRef.current = null
-        }
-        ytCodecRecovery.current = null
-        if (mountedRef.current) setVerifyDoneNonce(n => n + 1)
-        return
-      }
-      recovery.excluded.add(codec)
-      recovery.firstFailedCodec ??= codec
-      if (recovery.attempts >= MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS) {
-        ytCodecVerifiedKey.current = key
-        ytCodecRecovery.current = null
-        setProblem('YouTube 省流编码未正常出画，请尝试关闭省流编码或重试')
-        return
-      }
-      recovery.attempts += 1
-      ytCodecRecovery.current = recovery
-      autoSwitchingRef.current = true
-      autoRecoveryRunRef.current = controller
       try {
-        const excludedList = [...recovery.excluded]
-        const result = await apiClient.feature('restartStreamSession', { id, excludeVideoCodecs: excludedList })
+        const recovery = ytCodecRecovery.current ?? { excluded: new Set<YouTubeLowBitrateCodec>(), attempts: 0 }
+        const picture = playbackFailed
+          ? false
+          : await new Promise<boolean>(resolve => {
+              let settled = false
+              const done = (ok: boolean) => {
+                if (settled) return
+                settled = true
+                offFatal()
+                resolve(ok)
+              }
+              const offFatal = entry.media.subscribeErrors(err => {
+                if (err?.fatal) done(false)
+              })
+              void waitForYoutubeCodecPicture(entry.media.video, controller.signal).then(done)
+            })
         if (!stillActive()) return
-        if (!result.ok) {
+        if (picture) {
           ytCodecVerifiedKey.current = key
-          if (result.code === 'stream-not-found') onClosed(id)
-          else setProblem(displayError(result, 'YouTube 省流编码回退失败，请重试'))
+          ytCodecRecovery.current = null
           return
         }
-        ytCodecVerifiedKey.current = key
-        if (autoRecoveryRunRef.current === controller) {
-          autoSwitchingRef.current = false
-          autoRecoveryRunRef.current = null
-        }
-        onView(result.value)
-        const nextCodec = result.value.stream?.videoCodec
-        const failedName = recovery.firstFailedCodec === 'av1' ? 'AV1' : 'VP9'
-        setProblem(
-          nextCodec === 'vp9'
-            ? `YouTube ${failedName} 解码异常，已自动回退到 VP9`
-            : `YouTube ${failedName} 解码异常，已自动回退到兼容 H.264`,
-        )
-      } catch (caught) {
-        if (stillActive()) {
+        recovery.excluded.add(codec)
+        recovery.firstFailedCodec ??= codec
+        if (recovery.attempts >= MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS) {
           ytCodecVerifiedKey.current = key
-          setProblem(displayError(caught, 'YouTube 省流编码回退失败，请重试'))
+          ytCodecRecovery.current = null
+          setProblem('YouTube 省流编码未正常出画，请尝试关闭省流编码或重试')
+          return
+        }
+        recovery.attempts += 1
+        ytCodecRecovery.current = recovery
+        autoSwitchingRef.current = true
+        autoRecoveryRunRef.current = controller
+        try {
+          const excludedList = [...recovery.excluded]
+          const result = await apiClient.feature('restartStreamSession', { id, excludeVideoCodecs: excludedList })
+          if (!stillActive()) return
+          if (!result.ok) {
+            ytCodecVerifiedKey.current = key
+            if (result.code === 'stream-not-found') onClosed(id)
+            else setProblem(displayError(result, 'YouTube 省流编码回退失败，请重试'))
+            return
+          }
+          ytCodecVerifiedKey.current = key
+          if (autoRecoveryRunRef.current === controller) {
+            autoSwitchingRef.current = false
+            autoRecoveryRunRef.current = null
+          }
+          onView(result.value)
+          const nextCodec = result.value.stream?.videoCodec
+          const failedName = recovery.firstFailedCodec === 'av1' ? 'AV1' : 'VP9'
+          setProblem(
+            nextCodec === 'vp9'
+              ? `YouTube ${failedName} 解码异常，已自动回退到 VP9`
+              : `YouTube ${failedName} 解码异常，已自动回退到兼容 H.264`,
+          )
+        } catch (caught) {
+          if (stillActive()) {
+            ytCodecVerifiedKey.current = key
+            setProblem(displayError(caught, 'YouTube 省流编码回退失败，请重试'))
+          }
+        } finally {
+          if (autoRecoveryRunRef.current === controller) {
+            autoSwitchingRef.current = false
+            autoRecoveryRunRef.current = null
+            if (ytCodecRunKeyRef.current === key) ytCodecRunKeyRef.current = null
+          }
         }
       } finally {
         if (autoRecoveryRunRef.current === controller) {
           autoSwitchingRef.current = false
           autoRecoveryRunRef.current = null
-          if (ytCodecRunKeyRef.current === key) ytCodecRunKeyRef.current = null
         }
         if (ytCodecAbort.current === controller) {
           ytCodecAbort.current = null

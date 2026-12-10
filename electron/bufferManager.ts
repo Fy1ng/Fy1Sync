@@ -237,6 +237,7 @@ interface Run {
   canPublishRun?: BufferInput['canPublishRun']
   onRunPublished?: BufferInput['onRunPublished']
   publishRejected?: boolean
+  llhlsFinalized?: boolean
 }
 interface RoleSession {
   role: Role; readonly sessionToken: string; generation: string; directory: string; url?: string; resolve: (hlsOnly?: boolean, options?: BufferResolveOptions) => Promise<BufferInput>; cancelled: boolean
@@ -758,7 +759,7 @@ export class BufferManager {
         now: () => this.clock.now(),
         callbacks: {
           onInit: info => {
-            if (!this.current(session, run) || run.publishRejected) return
+            if (!this.current(session, run) || run.publishRejected || run.llhlsFinalized) return
             run.pendingInit = { uri: info.uri, bytes: info.bytes }
             run.hasVideo = info.meta.hasVideo
             run.seenFrameMetric = info.meta.hasVideo
@@ -1227,7 +1228,7 @@ export class BufferManager {
       )
       const unsealed = sealBudget > 0 && now - (!readyBefore ? run.startedAt : run.lastProgress) >= sealBudget
       if (diskWriteStalled) {
-        run.publishRejected = true
+        run.llhlsFinalized = true
         run.segmenterError = 'disk-write-stalled'
         const stallFailure = classifyNetworkFailure(undefined, readyBefore ? 'stall' : 'playback-not-ready')
         if (!run.stderrFailure) run.failure ??= stallFailure
@@ -1247,11 +1248,13 @@ export class BufferManager {
           await this.evictDiscarded(session)
         }
       }
-    } catch { this.fail(session, 'buffer-write-failed') }
+    } catch {
+      if (this.current(session, run) && !run.finishing) this.fail(session, 'buffer-write-failed')
+    }
   }
 
   private async handleLlhlsPart(session: RoleSession, run: Run, part: LlhlsPublishedPart): Promise<void> {
-    if (!this.current(session, run) || run.publishRejected) return
+    if (!this.current(session, run) || run.publishRejected || run.llhlsFinalized) return
     const now = this.clock.now()
     run.lastPartProgress = now
     run.lastPacketProgress = now
@@ -1296,7 +1299,7 @@ export class BufferManager {
   }
 
   private async handleLlhlsSealedSegment(session: RoleSession, run: Run, sealed: LlhlsSealedSegment): Promise<void> {
-    if (!this.current(session, run) || run.publishRejected) return
+    if (!this.current(session, run) || run.publishRejected || run.llhlsFinalized) return
     if (run.expectVideo && !run.hasVideo) {
       await this.evictDiscarded(session)
       return
@@ -1388,7 +1391,7 @@ export class BufferManager {
       const rotatedNextSeq = sealed.sequence + 1
       const rotatedContent = renderLlHlsPlaylist(session, rotatedSegments, rotatedNextSeq, 0, rotatedNextSeq, [])
       const stagedDisk = await this.stagePlaylistContent(session, run.directory, rotatedContent)
-      if (!stagedDisk || !this.current(session, run) || run.publishRejected) {
+      if (!stagedDisk || !this.current(session, run) || run.publishRejected || run.llhlsFinalized) {
         if (stagedDisk) await rm(stagedDisk.temporary, { force: true }).catch(() => {})
         return
       }
@@ -1432,7 +1435,7 @@ export class BufferManager {
         this.route.setPlaylist(session.role, session.generation, liveRotatedContent, buildLlhlsRouteState(session))
       }
       run.pendingParts.clear()
-      await this.commitStagedPlaylistFile(session, session.directory, stagedDisk.temporary, rotatedContent, true)
+      await this.commitStagedPlaylistFile(session, session.directory, stagedDisk.temporary, rotatedContent, true, run)
       if (!this.current(session, run)) return
       if (!session.staged) {
         this.notifySnapshot(session.role, this.snapshot(session.role))
@@ -1479,7 +1482,7 @@ export class BufferManager {
       const targetUrl = session.url ?? `app://app/buffer/${this.sessionId}/${session.role}/${session.generation}/index.m3u8`
       const diskPlaylist = renderLlHlsPlaylist(session, pendingSegments, nextSeq, pendingRemovedDiscontinuities, nextSeq, [])
       const stagedDisk = await this.stagePlaylistContent(session, session.directory, diskPlaylist)
-      if (!stagedDisk || !this.current(session, run) || run.publishRejected) {
+      if (!stagedDisk || !this.current(session, run) || run.publishRejected || run.llhlsFinalized) {
         if (stagedDisk) await rm(stagedDisk.temporary, { force: true }).catch(() => {})
         return
       }
@@ -1534,7 +1537,7 @@ export class BufferManager {
       }
       run.pendingParts.clear()
 
-      await this.commitStagedPlaylistFile(session, session.directory, stagedDisk.temporary, diskPlaylist, true)
+      await this.commitStagedPlaylistFile(session, session.directory, stagedDisk.temporary, diskPlaylist, true, run)
       if (!this.current(session, run)) return
       if (!session.staged) {
         this.notifySnapshot(session.role, this.snapshot(session.role))
@@ -1839,7 +1842,7 @@ export class BufferManager {
         if (!session.staged) {
           this.route.setPlaylist(session.role, session.generation, stagedPlaylist.content)
         }
-        await this.commitStagedPlaylistFile(session, session.directory, stagedPlaylist.temporary, stagedPlaylist.content)
+        await this.commitStagedPlaylistFile(session, session.directory, stagedPlaylist.temporary, stagedPlaylist.content, false, run)
         if (!this.current(session, run)) return
         if (!session.staged) {
           this.notifySnapshot(session.role, this.snapshot(session.role))
@@ -1907,7 +1910,7 @@ export class BufferManager {
     content: string,
   ): Promise<{ content: string; temporary: string } | undefined> {
     if (!this.current(session)) return undefined
-    const temporary = path.join(directory, 'index.m3u8.tmp')
+    const temporary = path.join(directory, `index.${randomUUID().slice(0, 8)}.m3u8.tmp`)
     await writeFile(temporary, content, { mode: 0o600 })
     return { content, temporary }
   }
@@ -1928,8 +1931,10 @@ export class BufferManager {
     temporary: string,
     content: string,
     preserveRamPlaylist = false,
+    run?: Run,
   ): Promise<string | undefined> {
-    for (let attempt = 0; this.current(session); attempt++) {
+    const canCommit = () => (run ? this.current(session, run) && !run.publishRejected && !run.llhlsFinalized : this.current(session))
+    for (let attempt = 0; canCommit(); attempt++) {
       try {
         await rename(temporary, path.join(directory, 'index.m3u8'))
         if (!preserveRamPlaylist && directory === session.directory && !session.staged) {
@@ -1940,10 +1945,14 @@ export class BufferManager {
         // Windows playlist readers briefly block replacement. Keep the complete old
         // playlist available while retrying, and bound persistent filesystem failures.
         const delay = PUBLISH_RETRY_MS[attempt]
-        if (delay === undefined || !TRANSIENT_FS_CODES.has((error as NodeJS.ErrnoException).code ?? '')) throw error
+        if (delay === undefined || !TRANSIENT_FS_CODES.has((error as NodeJS.ErrnoException).code ?? '')) {
+          await rm(temporary, { force: true }).catch(() => {})
+          throw error
+        }
         await new Promise<void>(resolve => setTimeout(resolve, delay))
       }
     }
+    await rm(temporary, { force: true }).catch(() => {})
     return undefined
   }
   private async writePlaylist(
@@ -1985,12 +1994,12 @@ export class BufferManager {
         }
         if (run.child && !run.exited) await this.kill(run.child)
         if (run.segmenter) {
-          if (run.publishRejected || session.cancelled) await run.segmenter.abort(2_000)
+          if (run.publishRejected || run.llhlsFinalized || session.cancelled) await run.segmenter.abort(2_000)
           else await run.segmenter.finish(run.published, 5_000)
         }
-        // Revoke late publish authority immediately after the finish/abort window closes so
-        // any still-unwinding slow disk write can never republish deleted segments into the playlist.
-        run.publishRejected = true
+        // Revoke late LL-HLS publish callbacks immediately after the finish/abort window closes
+        // without setting `run.publishRejected`, preserving pre-publish fallback and error paths.
+        run.llhlsFinalized = true
         if (this.current(session, run) && session.lowLatency && session.segments.length > 0 && !session.staged) {
           // Clear any unsealed trailing parts and omit preload hint while disconnected/reconnecting.
           const staleOpenUris = session.openParts.map(p => p.uri)
@@ -2313,7 +2322,7 @@ export class BufferManager {
   }
   private async cleanup(session: RoleSession, bestEffort = false): Promise<void> {
     this.closeWatcher(session.run)
-    if (session.run) session.run.publishRejected = true
+    if (session.run) session.run.llhlsFinalized = true
     session.run?.abort?.abort()
     session.run?.transport?.close()
     if (session.run?.child && !session.run.exited) {

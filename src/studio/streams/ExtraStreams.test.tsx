@@ -1870,6 +1870,119 @@ describe('split layout', () => {
     }
   })
 
+  it('still auto-pauses a muted hidden-by-focus tile after YouTube AV1/VP9 verification exhausts retry budget', async () => {
+    vi.useFakeTimers()
+    try {
+      const registry = new MediaRegistry()
+      registry.hold()
+      const ytUrl = 'app://app/buffer/session/extra/gen1/index.m3u8'
+      const makeYtView = (gen: number, codec: 'av1' | 'vp9') => view(ID, {
+        input: 'https://www.youtube.com/watch?v=abcdefghijk',
+        bufferGeneration: gen,
+        stream: {
+          platform: 'youtube',
+          url: ytUrl,
+          kind: 'hls',
+          label: 'YouTube 直播',
+          channel: 'abcdefghijk',
+          requiresProxy: false,
+          quality: codec === 'av1' ? '399' : '303',
+          videoCodec: codec,
+          bufferGeneration: gen,
+          qualities: [
+            { id: '399', label: '1080p60', height: 1080, fps: 60, adaptive: true, videoCodec: 'av1' },
+            { id: '303', label: '1080p60', height: 1080, fps: 60, adaptive: true, videoCodec: 'vp9' },
+          ],
+        },
+      })
+      const makeSlot = (hiddenByFocus: boolean) => ({
+        slotId: 'slot-1',
+        rect: { x: 0, y: 0, w: 400, h: 300 },
+        style: { left: 0, top: 0, width: 400, height: 300, zIndex: hiddenByFocus ? 0 : 2 },
+        focused: false,
+        hiddenByFocus,
+        dragSource: false,
+        dragTarget: false,
+        canSplit: true,
+        onBeginSwapDrag: vi.fn(),
+        onToggleFocus: vi.fn(),
+        onSplit: vi.fn(),
+      })
+
+      let currentView = makeYtView(1, 'av1')
+      let restartCount = 0
+      invoke.mockImplementation(async (method: string) => {
+        if (method === 'restartStreamSession') {
+          restartCount += 1
+          currentView = makeYtView(restartCount + 1, 'vp9')
+          return { ok: true, value: currentView }
+        }
+        return { ok: false, code: 'unexpected', message: method }
+      })
+
+      let rerenderFn!: (next: StreamSessionView) => void
+      const onView = vi.fn((next: StreamSessionView) => {
+        currentView = next
+        rerenderFn(next)
+      })
+      const renderWindow = (v: StreamSessionView) => (
+        <StreamWindow
+          view={v}
+          placement={null}
+          wallSlot={makeSlot(true)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={vi.fn()}
+          onRect={vi.fn()}
+          onView={onView}
+          onClosed={vi.fn()}
+          onPip={vi.fn()}
+        />
+      )
+
+      const { rerender, unmount } = render(renderWindow(currentView))
+      rerenderFn = (next: StreamSessionView) => rerender(renderWindow(next))
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      const fake = fakes.created[0]!
+      let paused = false
+      Object.defineProperties(fake.video, {
+        paused: { configurable: true, get: () => paused },
+        duration: { configurable: true, value: 60 },
+        currentTime: { configurable: true, value: 59 },
+        seekable: { configurable: true, value: { length: 1, start: () => 0, end: () => 60 } },
+      })
+      fake.video.pause = vi.fn(() => { paused = true })
+      fake.video.play = vi.fn(async () => { paused = false })
+
+      const triggerPictureTimeout = async () => {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(10_000)
+          for (let i = 0; i < 6; i++) await Promise.resolve()
+        })
+      }
+
+      // Attempt 1 (AV1 -> restart to gen2 VP9) and Attempt 2 (VP9 -> restart to gen3 VP9).
+      await triggerPictureTimeout()
+      await triggerPictureTimeout()
+      expect(restartCount).toBe(2)
+
+      // Attempt 3 on gen3 hits retry-budget exhaustion early return -> must still clear ytCodecAbort & bump verifyDoneNonce.
+      fake.pauseForHidden.mockClear()
+      await triggerPictureTimeout()
+      expect(screen.getByText(/YouTube 省流编码未正常出画/)).toBeInTheDocument()
+      expect(fake.pauseForHidden).not.toHaveBeenCalled()
+
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS) })
+      expect(fake.pauseForHidden).toHaveBeenCalledTimes(1)
+
+      unmount()
+      registry.release()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('passes explicit preferHighestQuality: false across platforms when performanceMode is enabled', () => {
     const perfSettings = { autoHighestQuality: true, performanceMode: true, youtubeDefaultQuality: 'highest' as const, preferAdaptive: true }
     expect(openInputFor('https://www.twitch.tv/eslcs', 'douyu', undefined, perfSettings)).toMatchObject({
