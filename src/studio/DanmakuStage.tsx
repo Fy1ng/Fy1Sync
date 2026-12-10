@@ -325,13 +325,23 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       const wasHidden = documentHiddenRef.current
       documentHiddenRef.current = hidden
       if (wasHidden && !hidden) {
+        // Flush any timeline backlog accumulated while Chromium suspended RAF in the background
+        // so chat history stays current without bursting stale bullets onto the restored screen.
+        const backlog = session.drainDanmaku()
+        if (launch && backlog.length > 0) {
+          for (const message of backlog) {
+            if (message.system || message.gift || message.huyaGift || message.bilibiliGift || message.douyin?.gift) continue
+            const pendingLaunch = launch.consumePendingLaunchForMessage(message.id)
+            if (!pendingLaunch) launch.matchAndConsumeEchoDedup(message)
+          }
+        }
         layerRef.current?.sweep(performance.now())
       }
     }
     syncVisibility()
     document.addEventListener('visibilitychange', syncVisibility)
     return () => document.removeEventListener('visibilitychange', syncVisibility)
-  }, [])
+  }, [launch, session])
 
   // "合并计数" raises the count of a message already on screen; follow it there, and upgrade optimistic Bilibili echoes.
   useEffect(() => session.subscribeChat(() => {
@@ -555,14 +565,19 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   const handleBeginLaunch = useCallback((request: QuickLaunchRequest): void => {
     const queued = request.boundMessageId ? session.consumeImmediateOverlay(request.boundMessageId) : null
     const message = queued ?? syntheticMessageForLaunch(request)
-    if (documentHiddenRef.current) return
+    if (documentHiddenRef.current) {
+      // No optimistic bullet was mounted on screen while hidden; release echo dedup so a real
+      // server echo arriving after returning visible is never swallowed.
+      launch?.markLaunchReconciled(request.launchId)
+      return
+    }
     if (settingsRef.current.enabled) {
       const ok = launchIntoScrollingLayer(request, message, performance.now())
       if (!ok) playOffModeLaunchFade(request, message)
     } else {
       playOffModeLaunchFade(request, message)
     }
-  }, [launchIntoScrollingLayer, playOffModeLaunchFade, session, syntheticMessageForLaunch])
+  }, [launch, launchIntoScrollingLayer, playOffModeLaunchFade, session, syntheticMessageForLaunch])
 
   const handleFailLaunch = useCallback((failure: LaunchFailureNotice, onLanded: () => void): void => {
     const record = activeLaunchesRef.current.get(failure.launchId)

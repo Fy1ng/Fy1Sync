@@ -179,6 +179,19 @@ export async function resolveBilibili(
   let allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby)
   let renditions = filterExcluded(allRenditions)
   let selected = renditions[0]
+  // Bounded fallback when a live room does not serve compact qn=150: retry default qn=10000
+  // without ever swallowing login (-101) or not-live failures.
+  if (!selected && explicitQuality === undefined && deps.compactStream && initialQn !== '10000') {
+    const fallbackFetch = await fetchPlayInfo('10000')
+    if (fallbackFetch.ok && (fallbackFetch.payload.code ?? -1) === 0 && fallbackFetch.payload.data?.live_status === 1) {
+      payload = fallbackFetch.payload
+      cookie = fallbackFetch.cookie
+      requested = 10000
+      allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby)
+      renditions = filterExcluded(allRenditions)
+      selected = renditions[0]
+    }
+  }
   if (!selected) {
     return failure(
       'needs-manual-url',

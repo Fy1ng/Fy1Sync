@@ -223,53 +223,73 @@ export class ScrollingLayer<T> {
       const node = nodes[index]!
       const itemWidth = widths[index]!
       const launch = entry.launch
-      const launchSec = launch && !reducedMotion && typeof node.animate === 'function' ? LAUNCH_ARC_MS / 1000 : 0
+      const canArc = Boolean(launch && !reducedMotion && typeof node.animate === 'function')
+      let useLaunchArc = canArc
+      let launchSec = useLaunchArc ? LAUNCH_ARC_MS / 1000 : 0
       let lane: number
       let top: number
       let landX: number
 
       if (launch || entry.forceLane) {
-        // Choose a lane whose occupied tail at landing time sits strictly left of the landing point,
-        // avoiding hover-paused lanes first; if every lane is busy near the right edge, slide `landX`
-        // rightward past the cleanest lane's tail so self-sent bullets never overlap existing text.
+        // Choose a lane whose occupied tail stays strictly clear of BOTH the arc midpoint and landing
+        // point (avoiding hover-paused lanes and lanes with another arc already in flight). If no lane
+        // has clear space for an in-screen spring arc, fall back to a collision-free right-edge scroll-in.
         const idealLandX = launch
           ? Math.max(24, Math.round(width - Math.min(itemWidth, Math.max(120, width * 0.42)) - LAUNCH_RIGHT_INSET_PX))
           : width
+        const arcStartX = launch ? Math.max(12, Math.min(Math.max(12, width - 48), launch.originX)) : width
+        const idealMidX = Math.max(12, Math.min(arcStartX, idealLandX) - 18)
+        const midAtSec = now + launchSec * 0.56
         const landAtSec = now + launchSec
+        const arcingLanes = new Set<number>()
+        for (const existing of this.items) {
+          if (!existing.done && existing.launchAnim) arcingLanes.add(existing.lane)
+        }
         let chosen = -1
         let bestLane = 0
         let bestTail = Number.POSITIVE_INFINITY
         let bestAnyLane = 0
         let bestAnyTail = Number.POSITIVE_INFINITY
         for (let candidate = 0; candidate < laneCount; candidate += 1) {
-          const tailAtLand = this.laneTailAt(candidate, landAtSec, now)
-          if (tailAtLand < bestAnyTail) {
-            bestAnyTail = tailAtLand
+          const tailAtNow = this.laneTailAt(candidate, now, now)
+          if (tailAtNow < bestAnyTail) {
+            bestAnyTail = tailAtNow
             bestAnyLane = candidate
           }
           if (heldLanes.has(candidate)) continue
-          if (tailAtLand + LAUNCH_GAP_PX <= idealLandX) {
+          if (tailAtNow < bestTail) {
+            bestTail = tailAtNow
+            bestLane = candidate
+          }
+          if (useLaunchArc) {
+            if (arcingLanes.has(candidate)) continue
+            const tailAtMid = this.laneTailAt(candidate, midAtSec, now)
+            const tailAtLand = this.laneTailAt(candidate, landAtSec, now)
+            if (tailAtMid + LAUNCH_GAP_PX <= idealMidX && tailAtLand + LAUNCH_GAP_PX <= idealLandX) {
+              chosen = candidate
+              break
+            }
+          } else if (tailAtNow + LAUNCH_GAP_PX <= idealLandX) {
             chosen = candidate
             break
-          }
-          if (tailAtLand < bestTail) {
-            bestTail = tailAtLand
-            bestLane = candidate
           }
         }
         if (chosen >= 0) {
           lane = chosen
           landX = idealLandX
-        } else if (bestTail < Number.POSITIVE_INFINITY) {
-          lane = bestLane
-          landX = Math.max(idealLandX, Math.ceil(bestTail + LAUNCH_GAP_PX))
         } else {
-          lane = bestAnyLane
-          landX = Math.max(idealLandX, Math.ceil(bestAnyTail + LAUNCH_GAP_PX))
+          // No lane had clear space for a mid-screen arc: skip the arc and scroll smoothly behind the
+          // cleanest lane's live tail from the right edge so mid-flight crossings never occur.
+          useLaunchArc = false
+          launchSec = 0
+          const fallbackLane = bestTail < Number.POSITIVE_INFINITY ? bestLane : bestAnyLane
+          const fallbackTail = bestTail < Number.POSITIVE_INFINITY ? bestTail : bestAnyTail
+          lane = fallbackLane
+          landX = Math.max(width, Math.ceil(fallbackTail + LAUNCH_GAP_PX))
         }
         top = this.allocator.laneTop(lane)
         const tailPastRightSec = Math.max(0, (landX + itemWidth + LAUNCH_GAP_PX - width) / speed)
-        const reserveSeconds = launch
+        const reserveSeconds = useLaunchArc
           ? launchSec + Math.max(0.25, tailPastRightSec + 0.15)
           : tailPastRightSec
         this.allocator.reserveLane(lane, now + reserveSeconds)
@@ -286,7 +306,7 @@ export class ScrollingLayer<T> {
         data: entry.data,
         run: null,
         launchAnim: null,
-        ...(launch && launchSec > 0 ? { launchEndsAt: now + launchSec } : {}),
+        ...(useLaunchArc && launchSec > 0 ? { launchEndsAt: now + launchSec } : {}),
         ...(launch ? { launchId: launch.launchId } : {}),
         lane,
         top,
@@ -327,36 +347,34 @@ export class ScrollingLayer<T> {
         if (item.held) run.pause()
       }
 
-      if (launch && typeof node.animate === 'function') {
-        if (reducedMotion) {
-          startLinearScroll(nowMs)
-          node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: LAUNCH_REDUCED_FADE_MS, easing: 'ease-out' })
-        } else {
-          const startX = Math.max(12, Math.min(Math.max(12, width - 48), launch.originX))
-          const startY = Math.max(8, launch.originY)
-          const midX = Math.max(12, Math.min(startX, landX) - 18)
-          const midY = Math.max(0, top - 10)
-          const startTransform = `translate3d(${startX}px, ${startY}px, 0) scale(0.84)`
-          node.style.transform = startTransform
-          const launchAnim = node.animate(
-            [
-              { transform: startTransform, opacity: 0.9, offset: 0 },
-              { transform: `translate3d(${midX}px, ${midY}px, 0) scale(1.05)`, opacity: 1, offset: 0.56 },
-              { transform: `translate3d(${landX}px, ${top}px, 0) scale(1)`, opacity: 1, offset: 1 },
-            ],
-            { duration: LAUNCH_ARC_MS, easing: 'cubic-bezier(0.2, 0.9, 0.28, 1)', fill: 'forwards' },
-          )
-          item.launchAnim = launchAnim
-          launchAnim.onfinish = () => {
-            if (item.launchAnim === launchAnim) {
-              item.launchAnim = null
-              item.launchEndsAt = undefined
-            }
-            if (item.done || !node.isConnected) return
-            launchAnim.cancel()
-            startLinearScroll(performance.now())
+      if (useLaunchArc && launch && typeof node.animate === 'function') {
+        const startX = Math.max(12, Math.min(Math.max(12, width - 48), launch.originX))
+        const startY = Math.max(8, launch.originY)
+        const midX = Math.max(12, Math.min(startX, landX) - 18)
+        const midY = Math.max(0, top - 10)
+        const startTransform = `translate3d(${startX}px, ${startY}px, 0) scale(0.84)`
+        node.style.transform = startTransform
+        const launchAnim = node.animate(
+          [
+            { transform: startTransform, opacity: 0.9, offset: 0 },
+            { transform: `translate3d(${midX}px, ${midY}px, 0) scale(1.05)`, opacity: 1, offset: 0.56 },
+            { transform: `translate3d(${landX}px, ${top}px, 0) scale(1)`, opacity: 1, offset: 1 },
+          ],
+          { duration: LAUNCH_ARC_MS, easing: 'cubic-bezier(0.2, 0.9, 0.28, 1)', fill: 'forwards' },
+        )
+        item.launchAnim = launchAnim
+        launchAnim.onfinish = () => {
+          if (item.launchAnim === launchAnim) {
+            item.launchAnim = null
+            item.launchEndsAt = undefined
           }
+          if (item.done || !node.isConnected) return
+          launchAnim.cancel()
+          startLinearScroll(performance.now())
         }
+      } else if (launch && reducedMotion && typeof node.animate === 'function') {
+        startLinearScroll(nowMs)
+        node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: LAUNCH_REDUCED_FADE_MS, easing: 'ease-out' })
       } else {
         startLinearScroll(nowMs)
       }

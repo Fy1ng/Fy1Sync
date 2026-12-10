@@ -261,8 +261,8 @@ describe('ScrollingLayer resilience across fullscreen and layout transitions', (
     expect(selfTwo).toHaveLength(1)
     expect(selfTwo[0]?.lane).toBe(1)
 
-    // 2. Single-lane saturated stage: every lane is occupied inside the landing zone.
-    // Self bullet MUST slide its landing x (`from`) rightward past the existing bullet's tail by at least 24px.
+    // 2. Single-lane saturated stage: every lane is occupied inside the arc / landing zone.
+    // Self bullet MUST skip the mid-screen arc and scroll cleanly behind the existing bullet's tail (>= 24px gap).
     const oneLane = new ScrollingLayer<string>(host, {
       laneHeight: 34,
       areaHeight: 34,
@@ -273,8 +273,27 @@ describe('ScrollingLayer resilience across fullscreen and layout transitions', (
     const selfOne = oneLane.spawn([
       entry('饱和房间自发弹幕', { launch: { launchId: 'ql-2', originX: 1180, originY: 180 }, forceLane: true }),
     ], 10_200)[0]!
-    const existingTailAtLand = existing.from - (10.2 + 0.34 - 10) * 200 + existing.width
-    expect(selfOne.from).toBeGreaterThanOrEqual(Math.ceil(existingTailAtLand + 24))
+    const existingTailAtNow = existing.from - 0.2 * 200 + existing.width
+    expect(selfOne.launchAnim).toBeNull()
+    expect(selfOne.from).toBeGreaterThanOrEqual(Math.max(1280, Math.ceil(existingTailAtNow + 24)))
+
+    // 2b. Mid-arc crossing prevention & back-to-back launches on a single lane:
+    // Second rapid launch while the first is still arcing MUST fall back to right-edge scroll-in behind the first.
+    const rapidLayer = new ScrollingLayer<string>(host, {
+      laneHeight: 34,
+      areaHeight: 34,
+      width: 1280,
+      speed: 200,
+    })
+    const firstArc = rapidLayer.spawn([
+      entry('连续发射一', { launch: { launchId: 'ql-r1', originX: 1180, originY: 180 }, forceLane: true }),
+    ], 10_000)[0]!
+    expect(firstArc.launchAnim).not.toBeNull()
+    const secondRapid = rapidLayer.spawn([
+      entry('连续发射二', { launch: { launchId: 'ql-r2', originX: 1180, originY: 180 }, forceLane: true }),
+    ], 10_050)[0]!
+    expect(secondRapid.launchAnim).toBeNull()
+    expect(secondRapid.from).toBeGreaterThanOrEqual(1280)
 
     // 3. Hover-paused bullet in lane 0: quick-launch skips the held lane even after wall time passes.
     const hoverLayer = new ScrollingLayer<string>(host, {
@@ -382,6 +401,8 @@ describe('DanmakuStage fullscreen measurement recovery', () => {
     act(() => {
       session.pushDanmaku({ text: '后台时收到的弹幕', user: '观众A', color: '#fff', platform: 'huya' })
       nextFrame?.(2_000)
+      // Also push a second message while hidden WITHOUT any background RAF tick (simulating Chromium suspended RAF).
+      session.pushDanmaku({ text: '后台停帧积压弹幕', user: '观众A2', color: '#fff', platform: 'huya' })
       session.flush()
     })
     expect(screen.queryByText('后台时收到的弹幕')).toBeNull()
@@ -390,6 +411,13 @@ describe('DanmakuStage fullscreen measurement recovery', () => {
     hidden = false
     act(() => {
       document.dispatchEvent(new Event('visibilitychange'))
+      // Visibility restore flushes the suspended-RAF backlog into chat history without bursting onto the video stage.
+      session.flush()
+    })
+    expect(screen.queryByText('后台停帧积压弹幕')).toBeNull()
+    expect(session.chatHistory().some(m => m.text === '后台停帧积压弹幕')).toBe(true)
+
+    act(() => {
       session.pushDanmaku({ text: '恢复前台后的弹幕', user: '观众B', color: '#fff', platform: 'huya' })
       nextFrame?.(3_000)
       session.flush()

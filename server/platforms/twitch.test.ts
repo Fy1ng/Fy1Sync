@@ -272,6 +272,14 @@ describe('Twitch upstream quality selection', () => {
     expect(capped).toMatchObject({ ok: true, stream: { quality: '1080p60' } })
     const compact = await resolveTwitch('fixture_channel', { ...baseDeps(), preferHighestQuality: false, compactStream: true })
     expect(compact).toMatchObject({ ok: true, stream: { quality: '720p30' } })
+    // Manual quality selection fallback when a pinned tier disappears stays on standard <=1080p instead of dropping to 720p30.
+    const manualFallback = await resolveTwitch('fixture_channel', {
+      ...baseDeps(),
+      quality: '2160p60',
+      preferHighestQuality: false,
+      compactStream: true,
+    })
+    expect(manualFallback).toMatchObject({ ok: true, stream: { quality: '1080p60' } })
     const highest = await resolveTwitch('fixture_channel', { ...baseDeps(), preferHighestQuality: true })
     expect(highest).toMatchObject({ ok: true, stream: { quality: '1440p60' } })
   })

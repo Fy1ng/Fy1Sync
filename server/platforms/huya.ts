@@ -187,11 +187,18 @@ export function orderHuyaFallbackQualities<T extends QualityOption>(
   excludedIds: ReadonlySet<string> = new Set(),
   includeRestricted = false,
   allow4k = false,
+  compact = false,
 ): T[] {
+  const isCompactPreferred = (option: T): boolean => {
+    const rate = Number(option.id)
+    return option.videoCodec !== 'hevc' && Number.isFinite(rate) && rate > 0 && rate <= 4000
+  }
   const rankBucket = (items: readonly T[]): T[] => items
     .map((option, index) => ({ option, index }))
     .sort((a, b) =>
-      huyaClarityTier(b.option, allow4k) - huyaClarityTier(a.option, allow4k)
+      (compact ? Number(isCompactPreferred(b.option)) - Number(isCompactPreferred(a.option)) : 0)
+      || (compact ? huyaCodecRank(b.option) - huyaCodecRank(a.option) : 0)
+      || huyaClarityTier(b.option, allow4k) - huyaClarityTier(a.option, allow4k)
       || huyaCodecRank(b.option) - huyaCodecRank(a.option)
       || a.index - b.index,
     )
@@ -457,15 +464,14 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
   } catch (error) { if (error instanceof StreamFailureError) throw error; return failure('upstream-error', '请求虎牙房间页面失败', MANUAL_URL_HINT, error) }
   if (!page.ok) return page
   const displayRoom = inputRoom !== page.room ? inputRoom : undefined
-  const orderedAuto = requestedQuality === undefined
-    ? orderHuyaFallbackQualities(page.qualities, undefined, true, deps.preferHighestQuality === true && !deps.compactStream)
-    : undefined
   const selected = requestedQuality === undefined
-    ? (deps.compactStream
-      ? orderedAuto?.find(option => !isHuyaRestrictedQuality(option) && option.videoCodec !== 'hevc' && Number(option.id) > 0 && Number(option.id) <= 4000)
-        ?? orderedAuto?.find(option => !isHuyaRestrictedQuality(option) && option.videoCodec !== 'hevc')
-        ?? orderedAuto?.[0]
-      : orderedAuto?.[0])
+    ? orderHuyaFallbackQualities(
+        page.qualities,
+        undefined,
+        true,
+        deps.preferHighestQuality === true && !deps.compactStream,
+        deps.compactStream === true,
+      )[0]
     : page.qualities.find(option => option.id === requestedQuality)
   if (page.qualities.length && !selected) {
     return {

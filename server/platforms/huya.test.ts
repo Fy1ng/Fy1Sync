@@ -803,5 +803,14 @@ describe('Huya resolver token fallback and media boundary', () => {
     const sameRateResolved = await resolveHuya('825801', deps({ preferHighestQuality: true, fetchText: sameRateRoom }))
     expect(sameRateResolved).toMatchObject({ ok: true, stream: { quality: '0' } })
     if (sameRateResolved.ok) expect(sameRateResolved.stream.videoCodec).toBeUndefined()
+
+    // Compact mode ranks remaining lightweight AVC tiers (4000, 2000) ahead of 原画 (0) and HEVC.
+    const compactOrder = orderHuyaFallbackQualities([
+      { id: '0', label: '原画' },
+      { id: '4000', label: '蓝光4M' },
+      { id: '2000', label: '超清' },
+      { id: '8000', label: '蓝光8M', videoCodec: 'hevc' },
+    ], new Set(['4000']), false, false, true)
+    expect(compactOrder.map(item => item.id)).toEqual(['2000', '0', '8000'])
   })
 })

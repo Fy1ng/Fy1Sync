@@ -195,6 +195,7 @@ export class Acquisition implements AcquisitionService {
     preferHighestQuality?: boolean,
     compactStream?: boolean,
   ): Promise<ResolveResult> {
+    const effectiveCompact = compactStream && isExtraStreamId(role) ? true : undefined
     const diagnostic = detectPlatform(input, platform) === 'youtube' ? this.deps.diagnostics?.begin(role) : undefined
     try {
       const result = stripInternalFailure(await this.resolveAttempt(
@@ -209,7 +210,7 @@ export class Acquisition implements AcquisitionService {
         {
           ...(excludeVideoCodecs?.length ? { excludeVideoCodecs } : {}),
           ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
-          ...(compactStream !== undefined ? { compactStream } : {}),
+          ...(effectiveCompact ? { compactStream: true } : {}),
         },
       ))
       diagnostic?.finish(result.ok ? 'resolved' : 'failed', result.ok
@@ -702,7 +703,7 @@ export class Acquisition implements AcquisitionService {
         && (!currentQuality || currentQuality === 'auto')
         && Boolean(attemptFirst.stream.quality)
       const pinnedDouyuAuto = attemptFirst.stream.platform === 'douyu'
-        && options.preferHighestQuality === true
+        && (options.preferHighestQuality === true || options.compactStream === true)
         && (!currentQuality || currentQuality === 'auto')
         && Boolean(attemptFirst.stream.quality)
       const pinnedAutoTier = (attemptFirst.stream.platform === 'huya' || pinnedDouyinAuto || pinnedDouyuAuto)
@@ -1684,7 +1685,8 @@ export class Acquisition implements AcquisitionService {
           if (lastResolvedStream.quality !== undefined) triedHuyaQualities.add(lastResolvedStream.quality)
           if (attemptQuality && attemptQuality !== 'auto') triedHuyaQualities.add(attemptQuality)
           const latestQualities = lastResolvedStream.qualities ?? attemptFirst.stream.qualities ?? []
-          let nextCandidates = orderHuyaFallbackQualities(latestQualities, triedHuyaQualities, false)
+          const compactAutoFallback = Boolean(options.compactStream && (!quality || quality === 'auto'))
+          let nextCandidates = orderHuyaFallbackQualities(latestQualities, triedHuyaQualities, false, false, compactAutoFallback)
           if (nextCandidates.length > 0) {
             deniedHuyaLabel ??= qualityLabel(lastResolvedStream, attemptQuality)
             if (!useStaged) await this.stopUncommittedDirect(role, generation)
