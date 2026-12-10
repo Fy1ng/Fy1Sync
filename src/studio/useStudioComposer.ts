@@ -25,6 +25,15 @@ import type { DanmakuFeaturesSnapshot } from '../../electron/danmakuFeatures'
 import type { DeliveryEvidence } from '../../server/danmaku/deliveryTracker'
 import type { DouyuAccountsSnapshot, DouyuMessageOutcome, DouyuTasksSnapshot } from '../../server/douyu/types'
 import { ROOM_OBSERVED_SEND_MESSAGE, roomEchoConfirmsSend } from '../core/douyuDelivery'
+import {
+  DOUYU_DEFAULT_COLOR,
+  clearRememberedDanmakuColorsForAccount,
+  danmakuColorHex,
+  isValidPlatformDanmakuColor,
+  loadRememberedDanmakuColor,
+  saveRememberedDanmakuColor,
+  type DanmakuColorPalette,
+} from '../core/danmakuColor'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
 import type { DanmakuLaunchController, ScreenBox } from './danmakuLaunch'
 
@@ -82,6 +91,10 @@ export function useStudioComposer({
   const [nextAllowedAt, setNextAllowedAt] = useState<number | null>(null)
   const [serverLimit, setServerLimit] = useState<number | null>(null)
   const [affixes, setAffixes] = useState<MessageAffixes>({ ...DEFAULT_MESSAGE_AFFIXES })
+  const [selectedColor, setSelectedColorState] = useState<number>(DOUYU_DEFAULT_COLOR)
+  const [colorPalette, setColorPalette] = useState<DanmakuColorPalette | null>(null)
+  const [colorLoading, setColorLoading] = useState(false)
+  const [colorError, setColorError] = useState<string | null>(null)
   const [now, setNow] = useState(Date.now)
   const mounted = useRef(false)
   const accountRevision = useRef(0)
@@ -91,6 +104,9 @@ export function useStudioComposer({
   const contextVersion = useRef(0)
   const draftRef = useRef('')
   const draftVersion = useRef(0)
+  const selectedColorRef = useRef<number>(DOUYU_DEFAULT_COLOR)
+  const colorPaletteRef = useRef<DanmakuColorPalette | null>(null)
+  const colorRequestSeq = useRef(0)
   const inFlight = useRef<SendOperation | null>(null)
   const cooldown = useRef<number | null>(null)
   const deliveryWatch = useRef(0)
@@ -108,9 +124,16 @@ export function useStudioComposer({
     contextVersion.current++
     draftVersion.current++
     deliveryWatch.current++
+    colorRequestSeq.current++
     draftRef.current = ''
+    selectedColorRef.current = DOUYU_DEFAULT_COLOR
+    colorPaletteRef.current = null
     cooldown.current = null
     setDraftState('')
+    setSelectedColorState(DOUYU_DEFAULT_COLOR)
+    setColorPalette(null)
+    setColorLoading(false)
+    setColorError(null)
     setNotice(null)
     setDelivery(null)
     setDeliveryError(null)
@@ -203,8 +226,23 @@ export function useStudioComposer({
       taskRevision.current++
       applyTaskAccount(snapshot, true)
     })
-    const unsubscribeLogin = subscribeLoginStateChanged(({ platforms }) => {
-      if (active && (!platforms || platforms.includes('douyu'))) void refreshAccounts()
+    const unsubscribeLogin = subscribeLoginStateChanged(({ platforms, action, accountId }) => {
+      if (active && (!platforms || platforms.includes('douyu'))) {
+        if (action === 'logout') {
+          const targetId = accountId ?? displayedAccount.current?.id
+          if (targetId) clearRememberedDanmakuColorsForAccount('douyu', targetId)
+          if (!accountId || displayedAccount.current?.id === accountId) {
+            colorRequestSeq.current++
+            selectedColorRef.current = DOUYU_DEFAULT_COLOR
+            colorPaletteRef.current = null
+            setSelectedColorState(DOUYU_DEFAULT_COLOR)
+            setColorPalette(null)
+            setColorLoading(false)
+            setColorError(null)
+          }
+        }
+        void refreshAccounts()
+      }
     })
     if (!requestedAccounts) void refreshAccounts()
     void apiClient.getDouyuTasks().then((result) => {
@@ -219,6 +257,7 @@ export function useStudioComposer({
       taskRevision.current++
       contextVersion.current++
       deliveryWatch.current++
+      colorRequestSeq.current++
       unsubscribeAccounts()
       unsubscribe()
       unsubscribeLogin()
@@ -334,6 +373,73 @@ export function useStudioComposer({
     void poll()
   }, [launch, setDraft])
 
+  const loadColorPalette = useCallback(async (refresh = false): Promise<void> => {
+    const current = currentContext.current
+    const targetAccount = current.account
+    const targetRoom = current.room
+    if (!mounted.current || !targetAccount?.loggedIn || !targetRoom || !/^[1-9]\d{0,11}$/.test(targetRoom)) return
+    const targetAccountId = targetAccount.id
+    const opContext = contextVersion.current
+    const seq = ++colorRequestSeq.current
+    setColorLoading(true)
+    setColorError(null)
+    try {
+      const result = await apiClient.feature('getDouyuDanmakuColors', {
+        accountId: targetAccountId,
+        room: targetRoom,
+        ...(refresh ? { refresh: true } : {}),
+      })
+      if (!mounted.current || seq !== colorRequestSeq.current || opContext !== contextVersion.current
+        || currentContext.current.room !== targetRoom || currentContext.current.account?.id !== targetAccountId) return
+      if (!result.ok) {
+        if (result.code !== 'cancelled') setColorError(result.message)
+        return
+      }
+      colorPaletteRef.current = result.value
+      setColorPalette(result.value)
+      setColorError(null)
+      if (result.value.verified) {
+        const currentSelected = selectedColorRef.current
+        const unlocked = result.value.options.some(option => option.value === currentSelected && option.unlocked)
+        if (!unlocked) {
+          selectedColorRef.current = DOUYU_DEFAULT_COLOR
+          setSelectedColorState(DOUYU_DEFAULT_COLOR)
+          saveRememberedDanmakuColor('douyu', targetAccountId, targetRoom, DOUYU_DEFAULT_COLOR)
+        }
+      }
+    } catch {
+      if (mounted.current && seq === colorRequestSeq.current && opContext === contextVersion.current) {
+        setColorError('无法读取斗鱼弹幕颜色，请点击刷新重试')
+      }
+    } finally {
+      if (mounted.current && seq === colorRequestSeq.current) setColorLoading(false)
+    }
+  }, [])
+
+  const selectColor = useCallback(async (nextColor: number): Promise<boolean> => {
+    const current = currentContext.current
+    if (!isValidPlatformDanmakuColor('douyu', nextColor) || !current.account?.loggedIn || !current.room) return false
+    const palette = colorPaletteRef.current
+    if (palette?.verified && palette.room === current.room) {
+      if (!palette.options.some(option => option.value === nextColor && option.unlocked)) return false
+    }
+    selectedColorRef.current = nextColor
+    setSelectedColorState(nextColor)
+    setColorError(null)
+    saveRememberedDanmakuColor('douyu', current.account.id, current.room, nextColor)
+    return true
+  }, [])
+
+  useEffect(() => {
+    if (!hasRoom || !account?.loggedIn || account.busy || account.canSend === false || !room) return
+    const remembered = loadRememberedDanmakuColor('douyu', account.id, room)
+    if (remembered !== null && remembered !== DOUYU_DEFAULT_COLOR) {
+      selectedColorRef.current = remembered
+      setSelectedColorState(remembered)
+      void loadColorPalette(false)
+    }
+  }, [hasRoom, account?.id, account?.loggedIn, account?.busy, account?.canSend, room, loadColorPalette])
+
   const send = useCallback(async (text: string, mode: SendMode, fromDraft: boolean, options?: DouyuSendOptions): Promise<boolean> => {
     const current = currentContext.current
     const composition = composed(text, mode)
@@ -348,6 +454,10 @@ export function useStudioComposer({
     const opContext = contextVersion.current
     const rawDraft = text
     const composedText = composition.text
+    const capturedColor = isValidPlatformDanmakuColor('douyu', selectedColorRef.current)
+      ? selectedColorRef.current
+      : DOUYU_DEFAULT_COLOR
+    const capturedColorHex = danmakuColorHex('douyu', capturedColor)
     const clearOnDispatch = Boolean(fromDraft && options?.clearOnDispatch)
     let postClearVersion: number | null = null
     if (fromDraft) {
@@ -379,7 +489,7 @@ export function useStudioComposer({
         rawText: text,
         displayText: composedText,
         user: current.account.label,
-        color: 0,
+        color: capturedColor,
         mode,
         onMessageLimit: (limit) => { if (mounted.current) setServerLimit(limit) },
         onOptimisticCreated: clearOnDispatch && launch
@@ -390,6 +500,7 @@ export function useStudioComposer({
                 text: composedText,
                 restoreText: rawDraft,
                 user: accountLabel,
+                color: capturedColorHex,
                 originRect: options?.originRect ?? null,
                 boundMessageId: localId,
               })
@@ -459,11 +570,12 @@ export function useStudioComposer({
           text: composedText,
           restoreText: text,
           user: current.account.label || '当前斗鱼账号',
+          color: capturedColorHex,
           originRect: options?.originRect ?? null,
         }) ?? null
       : null
     try {
-      const response = await apiClient.feature('sendComposedDouyuMessage', { accountId, room: current.room, text, color: 0, mode })
+      const response = await apiClient.feature('sendComposedDouyuMessage', { accountId, room: current.room, text, color: capturedColor, mode })
       if (!mounted.current || operation.context !== contextVersion.current) {
         if (launchId) launch?.cancelLaunch(launchId)
         return false
@@ -551,6 +663,14 @@ export function useStudioComposer({
   return {
     account, room, draft, setDraft, restoreDraftIfEmpty, pending, notice, delivery, remaining, blockedReason, refreshAccounts, affixes,
     blockedDetail, configurationError, configurationDetail, deliveryError, deliveryErrorDetail,
+    selectedColor,
+    selectedColorHex: danmakuColorHex('douyu', selectedColor),
+    colorPalette,
+    colorLoading,
+    colorSaving: false,
+    colorError,
+    loadColorPalette,
+    selectColor,
     // Initial identity/room resolution resets the context. Do not accept typing before
     // that boundary; ordinary same-account refreshes keep the editor live.
     canEdit: connected && !!room && /^[1-9]\d{0,11}$/.test(room) && account?.loggedIn === true && !account.busy && account.canSend !== false,

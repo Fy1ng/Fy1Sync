@@ -18,6 +18,7 @@ import { shortcutTitle } from '../app/shortcuts'
 import type { DanmakuMessage } from '../core/danmakuTimeline'
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { useComposer } from './composer'
+import { DanmakuColorPicker, type ColorPopoverControl } from './DanmakuColorPicker'
 import { useDouyuWrites } from './douyuWrites'
 import { useDanmakuActions } from './danmakuActions'
 import { useDanmakuRate } from './insights/RoomInsights'
@@ -67,6 +68,7 @@ export function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSetting
   const readOnly = isReadOnlyDanmakuRoom(danmaku.room) || (!danmaku.room && restrictedChatSources.length > 0)
   const writes = useDouyuWrites()
   const composer = useComposer()
+  const douyuColorControl = useRef<ColorPopoverControl | null>(null)
   const platformComposer = usePlatformComposer()
   const huyaComposer = useHuyaComposer()
   const douyinComposer = useDouyinComposer()
@@ -387,7 +389,7 @@ export function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSetting
       {danmaku.room?.startsWith('huya:') && <HuyaComposer key={danmaku.room} room={danmaku.room} connected={danmaku.connected}
         onLogin={() => onOpenSettings('accounts', 'huya')} />}
       {isBilibiliSendRoom(danmaku.room) && <PlatformComposer onLogin={() => onOpenSettings('accounts', 'bilibili')} />}
-      {writes && !readOnly && <form className="say"
+      {writes && !readOnly && <form className={`say${composer.room && /^[1-9]\d{0,11}$/.test(composer.room) ? ' has-color' : ''}`}
         onKeyDown={(event) => {
           if (event.repeat && (event.key === 'Enter' || (event.key === ' ' && (event.target as HTMLElement | null)?.tagName === 'BUTTON'))) {
             event.preventDefault()
@@ -402,12 +404,35 @@ export function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSetting
           onCompositionStart={() => { composing.current = true }}
           onCompositionEnd={() => { composing.current = false }}
           onKeyDown={(event) => {
+            if (event.key === 'Escape' && douyuColorControl.current?.isOpen()) {
+              event.preventDefault()
+              event.stopPropagation()
+              douyuColorControl.current.close()
+              return
+            }
             if (event.key !== 'Enter') return
             if (event.repeat) { event.preventDefault(); return }
             if (event.shiftKey || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return
             event.preventDefault()
             void composer.sendDraft()
           }} />
+        {composer.room && /^[1-9]\d{0,11}$/.test(composer.room) && (
+          <DanmakuColorPicker
+            platform="douyu"
+            room={composer.room}
+            canLoad={danmaku.connected && composer.account?.loggedIn === true && !composer.account.busy && composer.account.canSend !== false}
+            canSelect={composer.canEdit}
+            selectedColor={composer.selectedColor}
+            selectedColorHex={composer.selectedColorHex}
+            palette={composer.colorPalette}
+            loading={composer.colorLoading}
+            saving={composer.colorSaving}
+            error={composer.colorError}
+            controlRef={douyuColorControl}
+            onLoadPalette={composer.loadColorPalette}
+            onSelectColor={composer.selectColor}
+          />
+        )}
         <button
           type="submit"
           className="say-send"

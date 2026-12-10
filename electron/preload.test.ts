@@ -46,8 +46,12 @@ describe('window controls preload boundary', () => {
     const huyaInput = { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '测试' }
     await bridge.invoke('sendHuyaMessage', huyaInput)
     await bridge.invoke('getPlatformSendState', { room: 'bilibili:600001' })
-    const biliInput = { room: 'bilibili:600001', expectedUid: '42001', text: '测试' }
+    const biliInput = { room: 'bilibili:600001', expectedUid: '42001', text: '测试', color: 65532 }
     await bridge.invoke('sendPlatformMessage', biliInput)
+    await bridge.invoke('getDouyuDanmakuColors', { accountId: 'account-one', room: '6979222' })
+    await bridge.invoke('getHuyaDanmakuColors', { room: 'huya:660000' })
+    await bridge.invoke('getBilibiliDanmakuColors', { room: 'bilibili:600001' })
+    await bridge.invoke('setBilibiliDanmakuColor', { room: 'bilibili:600001', expectedUid: '42001', color: 65532 })
     expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
       ['stream-syncer:invoke','getDouyinSendState',undefined],
       ['stream-syncer:invoke','sendDouyinMessage',input],
@@ -55,6 +59,10 @@ describe('window controls preload boundary', () => {
       ['stream-syncer:invoke','sendHuyaMessage',huyaInput],
       ['stream-syncer:invoke','getPlatformSendState',{ room: 'bilibili:600001' }],
       ['stream-syncer:invoke','sendPlatformMessage',biliInput],
+      ['stream-syncer:invoke','getDouyuDanmakuColors',{ accountId: 'account-one', room: '6979222' }],
+      ['stream-syncer:invoke','getHuyaDanmakuColors',{ room: 'huya:660000' }],
+      ['stream-syncer:invoke','getBilibiliDanmakuColors',{ room: 'bilibili:600001' }],
+      ['stream-syncer:invoke','setBilibiliDanmakuColor',{ room: 'bilibili:600001', expectedUid: '42001', color: 65532 }],
     ])
   })
 

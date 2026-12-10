@@ -225,7 +225,7 @@ const HEADER_HOSTS: Record<CookieHeaderPlatform, readonly string[]> = {
   douyin: ['live.douyin.com'],
   douyu: ['douyu.com', 'www.douyu.com', 'yuba.douyu.com', 'mapi-yuba.douyu.com', 'passport.douyu.com'],
   bilibili: ['bilibili.com', 'www.bilibili.com', 'api.bilibili.com', 'passport.bilibili.com', 'live.bilibili.com', 'api.live.bilibili.com'],
-  huya: ['huya.com', 'www.huya.com', 'l.huya.com', 'udblgn.huya.com', 'cdnws.api.huya.com'],
+  huya: ['huya.com', 'www.huya.com', 'l.huya.com', 'udblgn.huya.com', 'cdnws.api.huya.com', 'match.huya.com'],
 }
 const ATTRIBUTE_PREFIX = '# Fy1Sync-Cookie-Attributes\t'
 const SAME_SITES = ['unspecified', 'no_restriction', 'lax', 'strict'] as const
@@ -1430,7 +1430,7 @@ export class CookieStore {
     const revision = this.revisions[platform]
     const loaded = await this.read(platform)
     if (revision !== this.revisions[platform]) throw storageFailure()
-    if (platform === 'huya' && target.hostname === 'cdnws.api.huya.com'
+    if (platform === 'huya' && (target.hostname === 'cdnws.api.huya.com' || target.hostname === 'match.huya.com')
       && !huyaSendScopeTrusted(loaded?.loginSource, loaded?.cookieScope)) {
       return ''
     }

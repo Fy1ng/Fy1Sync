@@ -1408,4 +1408,51 @@ describe('Session danmaku and sync', () => {
       vi.useRealTimers()
     }
   })
+
+  it('renders 0ms optimistic danmaku in the selected color and forwards color for Bilibili and Huya sends', async () => {
+    const { session } = await makeSession()
+    session.connectDanmaku('bilibili:600001')
+    StubDanmakuSubscription.instances.at(-1)!.emit('state', { room: 'bilibili:600001', state: 'connected' })
+    const biliSpy = vi.spyOn(apiClient, 'sendPlatformMessage').mockResolvedValueOnce({
+      ok: true,
+      value: { status: 'accepted', message: 'ok', nextAllowedAt: null, messageId: 'bili-color-1' },
+    })
+    await session.submitBilibiliSend({
+      room: 'bilibili:600001',
+      expectedUid: '42001',
+      nickname: 'B站彩字',
+      text: '青色测试',
+      displayText: '青色测试',
+      color: 65532,
+    })
+    expect(biliSpy).toHaveBeenCalledWith(expect.objectContaining({
+      room: 'bilibili:600001',
+      text: '青色测试',
+      color: 65532,
+    }))
+    expect(session.chatHistory()).toMatchObject([{ text: '青色测试', color: '#00fffc' }])
+    biliSpy.mockRestore()
+
+    session.connectDanmaku('huya:660000')
+    StubDanmakuSubscription.instances.at(-1)!.emit('state', { room: 'huya:660000', state: 'connected' })
+    const huyaSpy = vi.spyOn(apiClient, 'sendHuyaMessage').mockResolvedValueOnce({
+      ok: true,
+      value: { status: 'accepted', message: '', nextAllowedAt: null, accountEpoch: 1, echoKey: 'ek-color-1' },
+    })
+    await session.submitHuyaSend({
+      room: 'huya:660000',
+      expectedUid: '54321',
+      expectedEpoch: 1,
+      nickname: '虎牙彩字',
+      text: '荧光绿测试',
+      color: 0x66ff99,
+    })
+    expect(huyaSpy).toHaveBeenCalledWith(expect.objectContaining({
+      room: 'huya:660000',
+      text: '荧光绿测试',
+      color: 0x66ff99,
+    }))
+    expect(session.chatHistory()).toMatchObject([{ text: '荧光绿测试', color: '#66ff99' }])
+    huyaSpy.mockRestore()
+  })
 })

@@ -11,6 +11,7 @@ import type { DouyuTaskManager } from '../electron/douyuTasks'
 import type { DouyuInsightsGateway } from './douyu/insightsGateway'
 import { DOUYU_MUTE_MINUTES, type DouyuModeration } from './douyu/moderation'
 import type { DouyuInsightsService } from './douyu/insightsService'
+import type { DouyuMessageSender } from './douyu/messageSender'
 import type { AppUpdateService } from '../electron/appUpdateService'
 import { DouyuReadCache } from './douyu/readCache'
 import { ERROR_TEXT, FeatureApiError, type FeatureErrorCode } from './featureApiError'
@@ -149,6 +150,7 @@ export interface DanmakuHandlerDependencies {
   features?: DanmakuFeatures
   moderation?: Pick<DouyuModeration, 'preflight' | 'mute'>
   tasks?: Pick<DouyuTaskManager, 'snapshot' | 'sendMessage'>
+  sender?: Pick<DouyuMessageSender, 'inspectColors'>
   withAccount: WithFeatureAccount
   openExternal: (url: string) => void | Promise<void>
   deliveryScope?: (context?: FeatureCallContext) => { accountId: string | null; room: string | null } | null
@@ -206,6 +208,16 @@ export function createDanmakuHandlers(deps: DanmakuHandlerDependencies): Feature
         if (!result || result.accountId !== accountId) return null
         if (currentScope && result.room !== currentScope.room) return null
         return result
+      })
+    },
+    getDouyuDanmakuColors: args => {
+      const value = fields(args, ['accountId', 'room'], ['refresh'])
+      const accountId = account(value.accountId), target = room(value.room)
+      if (value.refresh !== undefined && typeof value.refresh !== 'boolean') return invalid()
+      const refresh = value.refresh === true
+      return deps.withAccount(accountId, signal => {
+        requireRoom(target)
+        return requiredService(deps.sender).inspectColors(accountId, target, signal, refresh)
       })
     },
     sendComposedDouyuMessage: args => {

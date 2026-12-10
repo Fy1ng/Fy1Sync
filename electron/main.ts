@@ -712,6 +712,7 @@ async function start(): Promise<void> {
         if (event.type === 'invalidated' || event.type === 'removed') {
           douyuTasks!.pauseAccount(event.accountId, '账号登录状态已变化，请重新启动任务')
           douyuRenewal?.invalidate(event.accountId)
+          douyuMessageSender?.invalidateAccount(event.accountId)
         }
         douyuTasks!.setActiveAccount(douyuAccounts!.activeAccountId)
       })

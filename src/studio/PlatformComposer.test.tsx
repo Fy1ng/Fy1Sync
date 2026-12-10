@@ -43,6 +43,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  window.localStorage.clear()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -470,5 +471,61 @@ describe('PlatformComposer (Bilibili)', () => {
       text: 'room_600001_2',
       dmType: 1,
     })
+  })
+
+  it('loads Bilibili colors, calls setBilibiliDanmakuColor on pick, and forwards selected color on send', async () => {
+    vi.spyOn(apiClient, 'getBilibiliDanmakuColors').mockResolvedValueOnce({
+      ok: true,
+      value: {
+        platform: 'bilibili',
+        room: 'bilibili:600001',
+        verified: true,
+        defaultColor: 16777215,
+        activeColor: 16777215,
+        options: [
+          { value: 16777215, name: '默认白色', hex: '#ffffff', unlocked: true, group: '普通' },
+          { value: 65532, name: '青色', hex: '#00fffc', unlocked: true, group: '普通' },
+          { value: 16744192, name: '舰长橙', hex: '#ff7f00', unlocked: false, group: '大航海', hint: '需要大航海' },
+        ],
+        checkedAt: Date.now(),
+      },
+    })
+    const setColorSpy = vi.spyOn(apiClient, 'setBilibiliDanmakuColor').mockResolvedValueOnce({
+      ok: true,
+      value: { status: 'succeeded', message: 'ok', color: 65532 },
+    })
+    const session = await createBilibiliSession()
+    render(
+      <SessionProvider session={session}>
+        <PlatformComposerProvider>
+          <ActionHarness />
+        </PlatformComposerProvider>
+      </SessionProvider>,
+    )
+
+    const input = screen.getByRole('textbox', { name: '哔哩哔哩弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    fireEvent.click(screen.getByRole('button', { name: '弹幕颜色' }))
+    const cyanSwatch = await screen.findByRole('button', { name: '青色' })
+    const lockedSwatch = screen.getByRole('button', { name: '舰长橙（需要大航海）' })
+    expect(lockedSwatch).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(lockedSwatch)
+    expect(setColorSpy).not.toHaveBeenCalled()
+    fireEvent.click(cyanSwatch)
+
+    await waitFor(() => expect(setColorSpy).toHaveBeenCalledWith({
+      room: 'bilibili:600001',
+      expectedUid: '42001',
+      color: 65532,
+    }))
+    fireEvent.change(input, { target: { value: '青色弹幕' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(apiClient.sendPlatformMessage).toHaveBeenCalledWith({
+      room: 'bilibili:600001',
+      expectedUid: '42001',
+      text: '青色弹幕',
+      color: 65532,
+    }))
   })
 })

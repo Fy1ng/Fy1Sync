@@ -4,6 +4,7 @@ import type { DanmakuFeatures, DanmakuFeaturesSnapshot, AddFavoriteDanmaku, Favo
 import type { DanmakuRate, MessageHistoryPage, MessageHistoryQuery } from '../server/danmaku/messageHistory'
 import type { DeliveryEvidence } from '../server/danmaku/deliveryTracker'
 import type { DouyuMessageInput, DouyuMessageOutcome } from '../server/douyu/types'
+import type { DanmakuColorPalette } from '../src/core/danmakuColor'
 import type { DouyuMuteInput, DouyuModerationTarget, DouyuModerationOutcome, DouyuModerationPermission } from '../server/douyu/moderation'
 import type { DouyuRoomInsights, DouyuFollowedRooms, DouyuBadgeAges, DouyuMonthlySpending, DouyuWatchTime, DouyuFansWatchTime } from '../server/douyu/insightsTypes'
 import type { AppUpdateState } from './appUpdateService'
@@ -111,6 +112,7 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   getDanmakuUserDetails: { args: { room: string; uid: string }; result: ReturnType<DanmakuFeatures['userDetails']> }
   openDanmakuHistory: { args: { uid: string }; result: { opened: true } }
   getDouyuDelivery: { args: { accountId: string; id: string }; result: DeliveryEvidence | null }
+  getDouyuDanmakuColors: { args: { accountId: string; room: string; refresh?: boolean }; result: DanmakuColorPalette }
   sendComposedDouyuMessage: { args: DouyuMessageInput & { mode?: 'message' | 'repeat' }; result: DouyuMessageOutcome }
   previewDouyuMute: { args: DouyuModerationTarget; result: DouyuModerationPermission }
   muteDouyuUser: { args: DouyuMuteInput; result: DouyuModerationOutcome }
@@ -164,7 +166,7 @@ export const FEATURE_METHODS = [
   'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
   'activateDouyuRoom', 'getDanmakuFeatures', 'setDanmakuPreferences', 'setMessageAffixes',
   'queryDanmakuHistory', 'queryDanmakuFavorites', 'addDanmakuFavorite', 'updateDanmakuFavorite', 'removeDanmakuFavorite',
-  'getDanmakuRate', 'getDanmakuUserDetails', 'openDanmakuHistory', 'getDouyuDelivery', 'sendComposedDouyuMessage',
+  'getDanmakuRate', 'getDanmakuUserDetails', 'openDanmakuHistory', 'getDouyuDelivery', 'getDouyuDanmakuColors', 'sendComposedDouyuMessage',
   'previewDouyuMute', 'muteDouyuUser', 'getDouyuRoomInsights', 'refreshDouyuRoomInsights', 'getDouyuFollowedRooms',
   'getDouyuBadgeAges', 'getDouyuMonthlySpending', 'getDouyuWatchTime', 'reportDouyuPlayback', 'setDouyuLiveNotifications', 'getDouyuLiveNotifications',
   'reportDouyuWatchPlayback', 'getDouyuWatchState',

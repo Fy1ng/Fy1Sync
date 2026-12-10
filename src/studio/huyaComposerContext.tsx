@@ -3,7 +3,15 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { apiClient } from '../app/apiClient'
 import { useOptionalSession, useSessionSnapshot } from '../app/SessionContext'
 import { displayError, errorDetails, type ErrorDetails } from '../core/errorDetails'
-import { HUYA_MESSAGE_LIMIT, huyaMessageText, type HuyaMessageOutcome, type HuyaSendState } from '../core/huyaMessage'
+import { HUYA_DEFAULT_COLOR, HUYA_MESSAGE_LIMIT, huyaMessageText, type HuyaMessageOutcome, type HuyaSendState } from '../core/huyaMessage'
+import {
+  clearRememberedDanmakuColorsForAccount,
+  danmakuColorHex,
+  isValidPlatformDanmakuColor,
+  loadRememberedDanmakuColor,
+  saveRememberedDanmakuColor,
+  type DanmakuColorPalette,
+} from '../core/danmakuColor'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
 import { useDanmakuLaunch, type ScreenBox } from './danmakuLaunch'
 
@@ -33,6 +41,14 @@ export interface HuyaComposerState {
   invalid: boolean
   blocked: boolean
   needsReloginCookie: boolean
+  selectedColor: number
+  selectedColorHex: string
+  colorPalette: DanmakuColorPalette | null
+  colorLoading: boolean
+  colorSaving: boolean
+  colorError: string | null
+  loadColorPalette: (refresh?: boolean) => Promise<void>
+  selectColor: (color: number) => Promise<boolean>
   refresh: (force?: boolean) => Promise<void>
   sendDraft: (options?: HuyaSendOptions) => Promise<boolean>
 }
@@ -54,6 +70,10 @@ export function useHuyaComposerController({
   const [account, setAccount] = useState<HuyaAccountState | null>(null)
   const [accountFailure, setAccountFailure] = useState<unknown>(null)
   const [draft, setDraftState] = useState('')
+  const [selectedColor, setSelectedColorState] = useState<number>(HUYA_DEFAULT_COLOR)
+  const [colorPalette, setColorPalette] = useState<DanmakuColorPalette | null>(null)
+  const [colorLoading, setColorLoading] = useState(false)
+  const [colorError, setColorError] = useState<string | null>(null)
   const [localPending, setLocalPending] = useState(false)
   const [sessionPending, setSessionPending] = useState(() => session?.isPlatformSendPending('huya') ?? false)
   const [cooldownUntil, setCooldownUntil] = useState(initialCooldown)
@@ -63,6 +83,10 @@ export function useHuyaComposerController({
   const reading = useRef(0)
   const context = useRef(0)
   const version = useRef(0)
+  const selectedColorRef = useRef<number>(HUYA_DEFAULT_COLOR)
+  const colorPaletteRef = useRef<DanmakuColorPalette | null>(null)
+  const colorRequestSeq = useRef(0)
+  const colorRestoredKey = useRef<string | null>(null)
   const inFlight = useRef(false)
   const deadline = useRef(initialCooldown)
   const accountEpochRef = useRef(session?.huyaAccountEpoch ?? 0)
@@ -134,8 +158,16 @@ export function useHuyaComposerController({
       if (switchedAccount) {
         context.current++
         version.current++
+        colorRequestSeq.current++
+        colorRestoredKey.current = null
+        selectedColorRef.current = HUYA_DEFAULT_COLOR
+        colorPaletteRef.current = null
         latest.current.draft = ''
         setDraftState('')
+        setSelectedColorState(HUYA_DEFAULT_COLOR)
+        setColorPalette(null)
+        setColorLoading(false)
+        setColorError(null)
         session?.setHuyaRoomNotice(activeRoom, null)
         launch?.clearContext('huya')
       }
@@ -157,6 +189,75 @@ export function useHuyaComposerController({
     setAccountFailure(result)
   }, [launch, mergeCooldown, session])
 
+  const loadColorPalette = useCallback(async (refresh = false): Promise<void> => {
+    const current = latest.current
+    const targetRoom = current.room
+    const targetUid = current.account?.loggedIn ? current.account.uid ?? null : null
+    if (!mounted.current || !targetRoom || !targetUid) return
+    const targetEpoch = accountEpochRef.current
+    const opContext = context.current
+    const seq = ++colorRequestSeq.current
+    setColorLoading(true)
+    setColorError(null)
+    try {
+      const result = await apiClient.getHuyaDanmakuColors(targetRoom, refresh)
+      if (!mounted.current || seq !== colorRequestSeq.current || opContext !== context.current
+        || latest.current.room !== targetRoom || latest.current.account?.uid !== targetUid
+        || accountEpochRef.current !== targetEpoch) return
+      if (!result.ok) {
+        setColorError(result.message)
+        return
+      }
+      colorPaletteRef.current = result.value
+      setColorPalette(result.value)
+      setColorError(null)
+      if (result.value.verified) {
+        const currentSelected = selectedColorRef.current
+        const unlocked = result.value.options.some(option => option.value === currentSelected && option.unlocked)
+        if (!unlocked) {
+          selectedColorRef.current = HUYA_DEFAULT_COLOR
+          setSelectedColorState(HUYA_DEFAULT_COLOR)
+          saveRememberedDanmakuColor('huya', targetUid, targetRoom, HUYA_DEFAULT_COLOR)
+        }
+      }
+    } catch {
+      if (mounted.current && seq === colorRequestSeq.current && opContext === context.current) {
+        setColorError('无法读取虎牙弹幕颜色，请点击刷新重试')
+      }
+    } finally {
+      if (mounted.current && seq === colorRequestSeq.current) setColorLoading(false)
+    }
+  }, [])
+
+  const selectColor = useCallback(async (nextColor: number): Promise<boolean> => {
+    const current = latest.current
+    const targetRoom = current.room
+    const targetUid = current.account?.loggedIn ? current.account.uid ?? null : null
+    if (!targetRoom || !targetUid || !isValidPlatformDanmakuColor('huya', nextColor)) return false
+    const palette = colorPaletteRef.current
+    if (palette?.verified && palette.room === targetRoom) {
+      if (!palette.options.some(option => option.value === nextColor && option.unlocked)) return false
+    }
+    selectedColorRef.current = nextColor
+    setSelectedColorState(nextColor)
+    setColorError(null)
+    saveRememberedDanmakuColor('huya', targetUid, targetRoom, nextColor)
+    return true
+  }, [])
+
+  useEffect(() => {
+    if (!room || !connected || !account?.loggedIn || !account.canSend || !account.uid) return
+    const key = `${account.uid}:${account.accountEpoch}:${room}`
+    if (colorRestoredKey.current === key) return
+    colorRestoredKey.current = key
+    const remembered = loadRememberedDanmakuColor('huya', account.uid, room)
+    if (remembered !== null && remembered !== HUYA_DEFAULT_COLOR) {
+      selectedColorRef.current = remembered
+      setSelectedColorState(remembered)
+      void loadColorPalette(false)
+    }
+  }, [room, connected, account?.loggedIn, account?.canSend, account?.uid, account?.accountEpoch, loadColorPalette])
+
   useEffect(() => {
     mounted.current = true
     if (session) setSessionPending(session.isPlatformSendPending('huya'))
@@ -167,6 +268,7 @@ export function useHuyaComposerController({
       mounted.current = false
       reading.current++
       context.current++
+      colorRequestSeq.current++
       releaseSessionPending?.()
     }
   }, [session])
@@ -174,8 +276,16 @@ export function useHuyaComposerController({
   useEffect(() => {
     context.current++
     version.current++
+    colorRequestSeq.current++
+    colorRestoredKey.current = null
+    selectedColorRef.current = HUYA_DEFAULT_COLOR
+    colorPaletteRef.current = null
     latest.current.draft = ''
     setDraftState('')
+    setSelectedColorState(HUYA_DEFAULT_COLOR)
+    setColorPalette(null)
+    setColorLoading(false)
+    setColorError(null)
     if (!room) {
       reading.current++
       refreshing.current = false
@@ -190,6 +300,14 @@ export function useHuyaComposerController({
       if (!mounted.current || !Number.isSafeInteger(nextEpoch) || nextEpoch <= accountEpochRef.current) return
       accountEpochRef.current = nextEpoch
       context.current++
+      colorRequestSeq.current++
+      colorRestoredKey.current = null
+      selectedColorRef.current = HUYA_DEFAULT_COLOR
+      colorPaletteRef.current = null
+      setSelectedColorState(HUYA_DEFAULT_COLOR)
+      setColorPalette(null)
+      setColorLoading(false)
+      setColorError(null)
       launch?.clearContext('huya')
       // Immediately disable stale canSend before the refreshed snapshot returns.
       setAccount(previous => previous ? { ...previous, canSend: false, accountEpoch: nextEpoch } : previous)
@@ -208,11 +326,20 @@ export function useHuyaComposerController({
     const releaseLogin = subscribeLoginStateChanged(({ platforms, action }) => {
       if (!platforms || platforms.includes('huya')) {
         if (action === 'logout') {
+          if (identity.current) clearRememberedDanmakuColorsForAccount('huya', identity.current)
           identity.current = null
           context.current++
           version.current++
+          colorRequestSeq.current++
+          colorRestoredKey.current = null
+          selectedColorRef.current = HUYA_DEFAULT_COLOR
+          colorPaletteRef.current = null
           latest.current.draft = ''
           setDraftState('')
+          setSelectedColorState(HUYA_DEFAULT_COLOR)
+          setColorPalette(null)
+          setColorLoading(false)
+          setColorError(null)
           if (latest.current.room) session?.setHuyaRoomNotice(latest.current.room, null)
           launch?.clearContext('huya')
         }
@@ -279,6 +406,10 @@ export function useHuyaComposerController({
 
     const operation = context.current
     const clearOnDispatch = Boolean(options?.clearOnDispatch)
+    const capturedColor = isValidPlatformDanmakuColor('huya', selectedColorRef.current)
+      ? selectedColorRef.current
+      : HUYA_DEFAULT_COLOR
+    const capturedColorHex = danmakuColorHex('huya', capturedColor)
     version.current++
     const postClearVersion = version.current
     latest.current.draft = ''
@@ -303,6 +434,7 @@ export function useHuyaComposerController({
         expectedEpoch,
         nickname: current.account.nickname,
         text,
+        color: capturedColor,
         onNickname: (nextNickname) => {
           if (!mounted.current) return
           setAccount(previous => previous && previous.uid === accountUid && previous.accountEpoch === expectedEpoch
@@ -317,6 +449,7 @@ export function useHuyaComposerController({
                 text,
                 restoreText: rawDraft,
                 user: nickname,
+                color: capturedColorHex,
                 originRect: options?.originRect ?? null,
                 boundMessageId: localId,
               })
@@ -365,6 +498,7 @@ export function useHuyaComposerController({
         expectedUid: current.account.uid,
         expectedEpoch,
         text,
+        ...(capturedColor !== HUYA_DEFAULT_COLOR ? { color: capturedColor } : {}),
       })
       const value = result.ok
         ? result.value
@@ -425,12 +559,21 @@ export function useHuyaComposerController({
     invalid,
     blocked,
     needsReloginCookie,
+    selectedColor,
+    selectedColorHex: danmakuColorHex('huya', selectedColor),
+    colorPalette,
+    colorLoading,
+    colorSaving: false,
+    colorError,
+    loadColorPalette,
+    selectColor,
     refresh,
     sendDraft,
   }), [
     room, connected, account, accountFailure, draft, setDraft, restoreDraftIfEmpty, pending,
     remaining, focusRequest, requestFocus, editable, normalizedLength, invalid, blocked,
-    needsReloginCookie, refresh, sendDraft,
+    needsReloginCookie, selectedColor, colorPalette, colorLoading, colorError, loadColorPalette,
+    selectColor, refresh, sendDraft,
   ])
 }
 

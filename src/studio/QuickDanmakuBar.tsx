@@ -28,6 +28,7 @@ import {
   type ResizeHandle,
 } from '../ui/floatingWindow'
 import { BilibiliEmotePicker, type EmotePopoverControl } from './BilibiliEmotePicker'
+import { DanmakuColorPicker, type ColorPopoverControl } from './DanmakuColorPicker'
 import { useComposer } from './composer'
 import {
   useDanmakuLaunch,
@@ -135,6 +136,7 @@ export function QuickDanmakuBar({
   const panelRef = useRef<HTMLDivElement | null>(null)
   const boxRef = useRef<HTMLTextAreaElement | null>(null)
   const emoteControlRef = useRef<EmotePopoverControl | null>(null)
+  const colorControlRef = useRef<ColorPopoverControl | null>(null)
   const enterAnimRef = useRef<Animation | null>(null)
   const snapAnimRef = useRef<Animation | null>(null)
   const catchAnimRef = useRef<Animation | null>(null)
@@ -144,6 +146,7 @@ export function QuickDanmakuBar({
   const [pinned, setPinned] = useState(false)
   const [sentSinceOpen, setSentSinceOpen] = useState(false)
   const [emoteOpen, setEmoteOpen] = useState(false)
+  const [colorOpen, setColorOpen] = useState(false)
   const [countdownSeq, setCountdownSeq] = useState(0)
   const [stage, setStage] = useState({ width: 0, height: 0 })
   const [elemSize, setElemSize] = useState({ width: 0, height: 0 })
@@ -236,7 +239,9 @@ export function QuickDanmakuBar({
 
   const collapseBar = useCallback((returnFocusToStage = false) => {
     emoteControlRef.current?.close()
+    colorControlRef.current?.close()
     setEmoteOpen(false)
+    setColorOpen(false)
     setSentSinceOpen(false)
     onOpenChange(false)
     if (returnFocusToStage) {
@@ -413,6 +418,7 @@ export function QuickDanmakuBar({
     finishGesture(false)
     setSentSinceOpen(false)
     setEmoteOpen(false)
+    setColorOpen(false)
     if (open) {
       onPointerHoverChange?.(false)
     } else {
@@ -896,6 +902,7 @@ export function QuickDanmakuBar({
     && !composing
     && !activePending
     && !emoteOpen
+    && !colorOpen
     && !activeReplyTarget
     && !hasBlockingFeedback
 
@@ -927,6 +934,12 @@ export function QuickDanmakuBar({
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
       if (document.querySelector('dialog[open], [aria-modal="true"], [role="alertdialog"]')) return
+      if (colorControlRef.current?.isOpen()) {
+        event.preventDefault()
+        event.stopPropagation()
+        colorControlRef.current.close()
+        return
+      }
       if (emoteControlRef.current?.isOpen()) {
         event.preventDefault()
         event.stopPropagation()
@@ -1307,20 +1320,76 @@ export function QuickDanmakuBar({
                   onKeyDown={handleTextareaKeyDown}
                 />
 
+                {platform === 'douyu' && douyu.room && /^[1-9]\d{0,11}$/.test(douyu.room) && (
+                  <DanmakuColorPicker
+                    platform="douyu"
+                    room={douyu.room}
+                    canLoad={danmaku.connected && douyu.account?.loggedIn === true && !douyu.account.busy && douyu.account.canSend !== false}
+                    canSelect={douyu.canEdit}
+                    selectedColor={douyu.selectedColor}
+                    selectedColorHex={douyu.selectedColorHex}
+                    palette={douyu.colorPalette}
+                    loading={douyu.colorLoading}
+                    saving={douyu.colorSaving}
+                    error={douyu.colorError}
+                    controlRef={colorControlRef}
+                    onOpenChange={setColorOpen}
+                    onLoadPalette={douyu.loadColorPalette}
+                    onSelectColor={douyu.selectColor}
+                  />
+                )}
+
                 {platform === 'bilibili' && bilibili?.room && (
-                  <BilibiliEmotePicker
-                    room={bilibili.room}
-                    canEdit={bilibili.canEdit}
-                    canSendEmote={canSendBilibiliEmote}
-                    controlRef={emoteControlRef}
-                    onOpenChange={setEmoteOpen}
-                    onInsertText={insertBilibiliEmoteText}
-                    onSendEmote={(unique, emote) => {
-                      const originRect = readOriginRect()
-                      setSentSinceOpen(true)
-                      setCountdownSeq(seq => seq + 1)
-                      void bilibili.sendEmote(unique, emote, { originRect })
-                    }}
+                  <>
+                    <DanmakuColorPicker
+                      platform="bilibili"
+                      room={bilibili.room}
+                      canLoad={bilibili.connected && bilibili.account?.loggedIn === true}
+                      canSelect={bilibili.canEdit}
+                      selectedColor={bilibili.selectedColor}
+                      selectedColorHex={bilibili.selectedColorHex}
+                      palette={bilibili.colorPalette}
+                      loading={bilibili.colorLoading}
+                      saving={bilibili.colorSaving}
+                      error={bilibili.colorError}
+                      controlRef={colorControlRef}
+                      onOpenChange={setColorOpen}
+                      onLoadPalette={bilibili.loadColorPalette}
+                      onSelectColor={bilibili.selectColor}
+                    />
+                    <BilibiliEmotePicker
+                      room={bilibili.room}
+                      canEdit={bilibili.canEdit}
+                      canSendEmote={canSendBilibiliEmote}
+                      controlRef={emoteControlRef}
+                      onOpenChange={setEmoteOpen}
+                      onInsertText={insertBilibiliEmoteText}
+                      onSendEmote={(unique, emote) => {
+                        const originRect = readOriginRect()
+                        setSentSinceOpen(true)
+                        setCountdownSeq(seq => seq + 1)
+                        void bilibili.sendEmote(unique, emote, { originRect })
+                      }}
+                    />
+                  </>
+                )}
+
+                {platform === 'huya' && huya?.room && (
+                  <DanmakuColorPicker
+                    platform="huya"
+                    room={huya.room}
+                    canLoad={huya.connected && huya.account?.loggedIn === true}
+                    canSelect={huya.editable}
+                    selectedColor={huya.selectedColor}
+                    selectedColorHex={huya.selectedColorHex}
+                    palette={huya.colorPalette}
+                    loading={huya.colorLoading}
+                    saving={huya.colorSaving}
+                    error={huya.colorError}
+                    controlRef={colorControlRef}
+                    onOpenChange={setColorOpen}
+                    onLoadPalette={huya.loadColorPalette}
+                    onSelectColor={huya.selectColor}
                   />
                 )}
 

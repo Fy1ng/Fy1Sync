@@ -17,10 +17,14 @@ import { observeAccountRoom, type AccountInspection, type DouyuAccountRoomState 
 import type { DouyuGatewayCoordinator } from './gatewayCoordinator'
 import { connectGatewaySocket, type DouyuMessageSocket, type MessageSocketListener, type MessageSocketEvent } from './gatewaySocket'
 import {
+  DOUYU_COLOR_DEFINITIONS, DOUYU_DEFAULT_COLOR, buildDefaultDanmakuColorPalette,
+  type DanmakuColorOption, type DanmakuColorPalette,
+} from '../../src/core/danmakuColor'
+import {
   encodeMessageFrame, gatewayAddress, MAX_BUFFER_BYTES, MAX_COOLDOWN_MS, MAX_TOTAL_BYTES,
-  MessageFrameDecoder, MessageProtocolError, messageChallenge, messageColorPalette, messageCredentials,
+  MessageFrameDecoder, MessageProtocolError, messageChallenge, messageColorPaletteDetails, messageCredentials,
   messageLogin, messageSigningKeys, normalizeMessageText, receiptMatch,
-  signMessageGateway, unsigned, type GatewayMessage, type MessageCredentials,
+  signMessageGateway, unsigned, type DouyuFdmColorEntry, type GatewayMessage, type MessageCredentials,
   type MessageSigningKeys,
 } from './messageProtocol'
 
@@ -29,6 +33,9 @@ const SITE_HOST = 'www.douyu.com'
 const SOCKET_HOST = 'wsproxy.douyu.com'
 const MAX_OUTBOUND_BYTES = 65_536
 const MAX_ROOM_STATES = 1_024
+const MAX_COLOR_PALETTES = 128
+const COLOR_PALETTE_CACHE_MS = 120_000
+const DEFAULT_COLOR_INSPECT_FALLBACK_MS = 2_500
 
 export type { DouyuMessageSocket, MessageSocketEvent } from './gatewaySocket'
 export type DouyuMessageSenderDependencies = DouyuActionDependencies & {
@@ -37,6 +44,7 @@ export type DouyuMessageSenderDependencies = DouyuActionDependencies & {
   now?: () => number
   deliveryTracker?: DeliveryTracker
   gatewayCoordinator?: DouyuGatewayCoordinator
+  colorInspectFallbackMs?: number
 }
 
 // Local, static application code only. Native WebSocket has no public terminate()
@@ -266,16 +274,73 @@ const ERROR_MESSAGES: Record<number, string> = {
   391: '斗鱼要求官方账号验证。请手动完成验证后核对本次发言。',
 }
 
+function buildDouyuColorPalette(
+  room: string,
+  details: ReadonlyMap<number, DouyuFdmColorEntry> | null,
+  checkedAt: number,
+  verified: boolean,
+  notice?: string,
+): DanmakuColorPalette {
+  const options: DanmakuColorOption[] = DOUYU_COLOR_DEFINITIONS.map(def => {
+    if (def.value === DOUYU_DEFAULT_COLOR) {
+      return { value: def.value, name: def.name, hex: def.hex, unlocked: true, group: '基础' }
+    }
+    const entry = details?.get(def.value)
+    if (entry) {
+      return {
+        value: def.value,
+        name: def.name,
+        hex: def.hex,
+        unlocked: entry.unlocked,
+        group: '粉丝牌',
+        ...(!entry.unlocked
+          ? { hint: entry.unlockLevel ? `需本房间粉丝牌 ${entry.unlockLevel} 级` : '需提升本房间粉丝牌等级' }
+          : {}),
+      }
+    }
+    return {
+      value: def.value,
+      name: def.name,
+      hex: def.hex,
+      unlocked: false,
+      group: '粉丝牌',
+      hint: details === null ? '当前房间暂未开放彩色弹幕' : '当前房间暂未解锁',
+    }
+  })
+  return {
+    platform: 'douyu',
+    room,
+    verified,
+    defaultColor: DOUYU_DEFAULT_COLOR,
+    options,
+    ...(notice ? { notice } : {}),
+    checkedAt,
+  }
+}
+
+type ActiveOperation = {
+  controller: AbortController
+  kind: 'send' | 'inspect' | 'inspect-colors'
+  room: string
+  done: Promise<void>
+}
+
 export class DouyuMessageSender {
   private readonly now: () => number
+  private readonly colorInspectFallbackMs: number
   private readonly createSocket: (url: string, addresses: readonly string[], route?: NetworkRoute) => DouyuMessageSocket
-  private readonly active = new Map<string, AbortController>()
+  private readonly active = new Map<string, ActiveOperation>()
+  private readonly priorityWaiters = new Map<string, number>()
   private readonly rooms = new Map<string, RoomState>()
+  private readonly accountRevisions = new Map<string, number>()
+  private readonly colorPalettes = new Map<string, { accountId: string; revision: number; expiresAt: number; palette: DanmakuColorPalette }>()
+  private readonly inFlightColors = new Map<string, Promise<DanmakuColorPalette>>()
   private lastCst = 0
   private disposed = false
 
   constructor(private readonly deps: DouyuMessageSenderDependencies) {
     this.now = deps.now ?? Date.now
+    this.colorInspectFallbackMs = deps.colorInspectFallbackMs ?? DEFAULT_COLOR_INSPECT_FALLBACK_MS
     this.createSocket = deps.createSocket
       ? (url, addresses) => deps.createSocket!(url, addresses)
       : (url, addresses, route) => {
@@ -284,9 +349,72 @@ export class DouyuMessageSender {
       }
   }
 
+  private accountRevision(accountId: string): number {
+    return this.accountRevisions.get(accountId) ?? 0
+  }
+
+  private beginPriorityWait(accountId: string): () => void {
+    this.priorityWaiters.set(accountId, (this.priorityWaiters.get(accountId) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = (this.priorityWaiters.get(accountId) ?? 1) - 1
+      if (next <= 0) this.priorityWaiters.delete(accountId)
+      else this.priorityWaiters.set(accountId, next)
+    }
+  }
+
+  invalidateAccount(accountId: string): void {
+    this.accountRevisions.set(accountId, this.accountRevision(accountId) + 1)
+    for (const [key, entry] of this.colorPalettes) {
+      if (entry.accountId === accountId) this.colorPalettes.delete(key)
+    }
+    const activeOp = this.active.get(accountId)
+    if (activeOp?.kind === 'inspect-colors') activeOp.controller.abort()
+  }
+
   dispose(): void {
     this.disposed = true
-    for (const operation of this.active.values()) operation.abort()
+    this.colorPalettes.clear()
+    this.inFlightColors.clear()
+    for (const operation of this.active.values()) operation.controller.abort()
+  }
+
+  private cacheDouyuPalette(
+    accountId: string,
+    room: string,
+    revision: number,
+    details: ReadonlyMap<number, DouyuFdmColorEntry> | null,
+    notice?: string,
+  ): DanmakuColorPalette {
+    const checkedAt = this.clock()
+    const palette = buildDouyuColorPalette(room, details, checkedAt, true, notice)
+    if (!this.disposed && revision === this.accountRevision(accountId)) {
+      const key = JSON.stringify([accountId, room])
+      if (this.colorPalettes.size >= MAX_COLOR_PALETTES && !this.colorPalettes.has(key)) {
+        const oldest = this.colorPalettes.keys().next().value
+        if (oldest !== undefined) this.colorPalettes.delete(oldest)
+      }
+      this.colorPalettes.set(key, {
+        accountId,
+        revision,
+        expiresAt: checkedAt + COLOR_PALETTE_CACHE_MS,
+        palette,
+      })
+    }
+    return structuredClone(palette)
+  }
+
+  private cachedDouyuPalette(accountId: string, room: string): DanmakuColorPalette | null {
+    const key = JSON.stringify([accountId, room])
+    const entry = this.colorPalettes.get(key)
+    if (!entry) return null
+    if (entry.revision !== this.accountRevision(accountId) || this.clock() >= entry.expiresAt) {
+      this.colorPalettes.delete(key)
+      return null
+    }
+    return structuredClone(entry.palette)
   }
 
   nextAllowedAt(accountId: string, room: string): number | null {
@@ -297,13 +425,136 @@ export class DouyuMessageSender {
       : null
   }
 
+  /** Read-only authenticated gateway inspection for room danmaku colors (fdm); preemptable by send(). */
+  async inspectColors(accountId: string, room: string, signal: AbortSignal, refresh = false): Promise<DanmakuColorPalette> {
+    if (this.disposed || signal.aborted) throw cancelled()
+    if (!validDouyuRoom(room) || typeof accountId !== 'string'
+      || !accountId || accountId.length > 128 || /[\s\x00-\x1f\x7f]/.test(accountId)
+      || !this.deps.proxy.enabled || ![SITE_HOST, SOCKET_HOST].every(host => hostAllowed(host, this.deps.proxy.hosts))) {
+      throw new MessageProtocolError()
+    }
+    if (!refresh) {
+      const cached = this.cachedDouyuPalette(accountId, room)
+      if (cached) return cached
+    }
+    const cacheKey = JSON.stringify([accountId, room])
+    if (!refresh) {
+      const existingFlight = this.inFlightColors.get(cacheKey)
+      if (existingFlight) return structuredClone(await abortable(existingFlight, signal))
+    }
+    if ((this.priorityWaiters.get(accountId) ?? 0) > 0) {
+      const cached = this.cachedDouyuPalette(accountId, room)
+      if (cached) return cached
+      throw Object.assign(new Error('Account busy'), { code: 'busy' })
+    }
+    const existingActive = this.active.get(accountId)
+    if (existingActive) {
+      if (existingActive.kind === 'inspect-colors') {
+        existingActive.controller.abort()
+        await abortable(existingActive.done, signal)
+      } else {
+        const cached = this.cachedDouyuPalette(accountId, room)
+        if (cached) return cached
+        throw Object.assign(new Error('Account busy'), { code: 'busy' })
+      }
+    }
+    if (this.disposed || signal.aborted) throw cancelled()
+    if (this.active.has(accountId) || (this.priorityWaiters.get(accountId) ?? 0) > 0) {
+      const cached = this.cachedDouyuPalette(accountId, room)
+      if (cached) return cached
+      throw Object.assign(new Error('Account busy'), { code: 'busy' })
+    }
+
+    const opRevision = this.accountRevision(accountId)
+    const owner = new AbortController()
+    const timeout = new AbortController()
+    const timeoutMs = Number.isFinite(this.deps.proxy.requestTimeoutMs)
+      ? Math.max(1, Math.min(this.deps.proxy.requestTimeoutMs, MAX_TIMEOUT_MS))
+      : MAX_TIMEOUT_MS
+    const connectionDeadline = performance.now() + timeoutMs
+    const timer = setTimeout(() => timeout.abort(), timeoutMs)
+    const combined = AbortSignal.any([signal, owner.signal, timeout.signal])
+    const context: Operation = { dispatched: false, closed: false, cleanup: null, connectionDeadline }
+    const inspection: AccountInspection = {
+      want: 'colors',
+      complete: false,
+      receivedBalance: false,
+      receivedFan: false,
+      receivedColors: false,
+      colorDetails: null,
+      value: { accountId, room, uid: '', checkedAt: this.clock(), balance: { gold: null, silver: null }, fanEligible: null, source: 'authenticated-blst-gbi' },
+    }
+    let releaseDone!: () => void
+    const done = new Promise<void>(resolve => { releaseDone = resolve })
+    this.active.set(accountId, { controller: owner, kind: 'inspect-colors', room, done })
+
+    let run!: Promise<DanmakuColorPalette>
+    run = (async (): Promise<DanmakuColorPalette> => {
+      try {
+        const state: RoomState = { lastSentAt: null, cooldownMs: null, nextAllowedAt: null }
+        const outcome = await this.perform({ accountId, room, text: '', color: 0 }, state, context, combined, this.clock() + timeoutMs, opRevision, inspection)
+        if (combined.aborted) throw cancelled()
+        if (outcome.detail?.reason === 'login-required') {
+          throw Object.assign(new Error('Login required'), { code: 'login-required' })
+        }
+        if (!inspection.complete || outcome.status !== 'succeeded') {
+          return buildDefaultDanmakuColorPalette('douyu', room, {
+            notice: '暂时无法读取当前房间的斗鱼彩色弹幕权限，可点击刷新重试',
+            checkedAt: this.clock(),
+          })
+        }
+        if (!inspection.colorDetails) {
+          // `fdm` did not arrive before the fallback timer expired: keep unverified and uncached
+          // so the renderer preserves any remembered color rather than wiping it.
+          return buildDefaultDanmakuColorPalette('douyu', room, {
+            notice: '当前房间暂未返回彩色弹幕配置，可点击刷新重试',
+            checkedAt: this.clock(),
+          })
+        }
+        return this.cacheDouyuPalette(accountId, room, opRevision, inspection.colorDetails)
+      } catch (caught) {
+        if (combined.aborted) throw cancelled()
+        if (caught instanceof Error && (caught as { code?: unknown }).code === 'login-required') throw caught
+        return buildDefaultDanmakuColorPalette('douyu', room, {
+          notice: '暂时无法读取当前房间的斗鱼彩色弹幕权限，可点击刷新重试',
+          checkedAt: this.clock(),
+        })
+      } finally {
+        clearTimeout(timer)
+        if (this.active.get(accountId)?.controller === owner) this.active.delete(accountId)
+        if (this.inFlightColors.get(cacheKey) === run) this.inFlightColors.delete(cacheKey)
+        releaseDone()
+      }
+    })()
+
+    this.inFlightColors.set(cacheKey, run)
+    return structuredClone(await run)
+  }
+
   /** Read-only authenticated gateway inspection; its exchange can never dispatch chatmessage. */
   async inspect(accountId: string, room: string, signal: AbortSignal, want: 'balance' | 'fan'): Promise<DouyuAccountRoomState> {
     if (this.disposed || signal.aborted || !validDouyuRoom(room) || typeof accountId !== 'string'
       || !accountId || accountId.length > 128 || /[\s\x00-\x1f\x7f]/.test(accountId)
-      || (want !== 'balance' && want !== 'fan') || this.active.has(accountId)
+      || (want !== 'balance' && want !== 'fan')
       || !this.deps.proxy.enabled || ![SITE_HOST, SOCKET_HOST].every(host => hostAllowed(host, this.deps.proxy.hosts))) throw new MessageProtocolError()
-    const owner = new AbortController()
+    const releasePriority = this.beginPriorityWait(accountId)
+    let owner!: AbortController
+    let done!: Promise<void>
+    let releaseDone!: () => void
+    try {
+      while (this.active.get(accountId)?.kind === 'inspect-colors') {
+        const existingActive = this.active.get(accountId)!
+        existingActive.controller.abort()
+        await abortable(existingActive.done, signal)
+      }
+      if (this.disposed || signal.aborted || this.active.has(accountId)) throw new MessageProtocolError()
+      owner = new AbortController()
+      done = new Promise<void>(resolve => { releaseDone = resolve })
+      this.active.set(accountId, { controller: owner, kind: 'inspect', room, done })
+    } finally {
+      releasePriority()
+    }
+    const opRevision = this.accountRevision(accountId)
     const timeout = new AbortController()
     const connectionDeadline = performance.now() + MAX_TIMEOUT_MS
     const timer = setTimeout(() => timeout.abort(), MAX_TIMEOUT_MS)
@@ -311,16 +562,16 @@ export class DouyuMessageSender {
     const context: Operation = { dispatched: false, closed: false, cleanup: null, connectionDeadline }
     const inspection: AccountInspection = { want, complete: false, receivedBalance: false, receivedFan: false,
       value: { accountId, room, uid: '', checkedAt: this.clock(), balance: { gold: null, silver: null }, fanEligible: null, source: 'authenticated-blst-gbi' } }
-    this.active.set(accountId, owner)
     try {
       const state: RoomState = { lastSentAt: null, cooldownMs: null, nextAllowedAt: null }
-      const outcome = await this.perform({ accountId, room, text: '', color: 0 }, state, context, combined, this.clock() + MAX_TIMEOUT_MS, inspection)
+      const outcome = await this.perform({ accountId, room, text: '', color: 0 }, state, context, combined, this.clock() + MAX_TIMEOUT_MS, opRevision, inspection)
       if (!inspection.complete || outcome.status !== 'succeeded' || combined.aborted) throw new MessageProtocolError()
       inspection.value.checkedAt = this.clock()
       return structuredClone(inspection.value)
     } finally {
       clearTimeout(timer)
-      if (this.active.get(accountId) === owner) this.active.delete(accountId)
+      if (this.active.get(accountId)?.controller === owner) this.active.delete(accountId)
+      releaseDone()
     }
   }
 
@@ -335,18 +586,43 @@ export class DouyuMessageSender {
     const target: DouyuMessageInput = { accountId, room, text, color }
     const stateKey = JSON.stringify([accountId, room])
     let state = this.rooms.get(stateKey)
-    const current = this.clock()
     if (this.disposed || signal.aborted) return { ...failed('发送已取消。未发送弹幕。', diagnostic('aborted-before-dispatch')), nextAllowedAt: state?.nextAllowedAt ?? null }
-    if (this.active.has(accountId)) return { ...waiting('该账号已有一条发送正在等待结果', diagnostic('busy')), nextAllowedAt: state?.nextAllowedAt ?? null }
-    if (!this.deps.proxy.enabled || ![SITE_HOST, SOCKET_HOST].every(host => hostAllowed(host, this.deps.proxy.hosts))) return { ...failed('当前无法连接斗鱼，未发送弹幕', diagnostic('proxy-disabled')), nextAllowedAt: state?.nextAllowedAt ?? null }
-    if (state?.nextAllowedAt !== null && state?.nextAllowedAt !== undefined && state.nextAllowedAt > current) return { ...deferred(state.nextAllowedAt), nextAllowedAt: state.nextAllowedAt }
-    if (!state) {
-      for (const [key, old] of this.rooms) if ((old.nextAllowedAt ?? 0) <= current && (old.lastSentAt === null || old.lastSentAt < current - MAX_COOLDOWN_MS)) this.rooms.delete(key)
-      if (this.rooms.size >= MAX_ROOM_STATES) return { ...failed('暂时无法保存更多房间的发言冷却状态。未发送弹幕。', diagnostic('room-state-limit')), nextAllowedAt: null }
-      state = { lastSentAt: null, cooldownMs: null, nextAllowedAt: null }
-      this.rooms.set(stateKey, state)
+    // Explicit user sends always register priority BEFORE awaiting background color inspection teardown
+    // so queued color reads cannot reclaim the per-account lock ahead of a waiting send.
+    const releasePriority = this.beginPriorityWait(accountId)
+    let owner!: AbortController
+    let releaseDone!: () => void
+    let current = this.clock()
+    try {
+      while (this.active.get(accountId)?.kind === 'inspect-colors') {
+        const existingActive = this.active.get(accountId)!
+        existingActive.controller.abort()
+        try {
+          await abortable(existingActive.done, signal)
+        } catch {
+          if (this.disposed || signal.aborted) {
+            return { ...failed('发送已取消。未发送弹幕。', diagnostic('aborted-before-dispatch')), nextAllowedAt: state?.nextAllowedAt ?? null }
+          }
+        }
+      }
+      current = this.clock()
+      if (this.disposed || signal.aborted) return { ...failed('发送已取消。未发送弹幕。', diagnostic('aborted-before-dispatch')), nextAllowedAt: state?.nextAllowedAt ?? null }
+      if (this.active.has(accountId)) return { ...waiting('该账号已有一条发送正在等待结果', diagnostic('busy')), nextAllowedAt: state?.nextAllowedAt ?? null }
+      if (!this.deps.proxy.enabled || ![SITE_HOST, SOCKET_HOST].every(host => hostAllowed(host, this.deps.proxy.hosts))) return { ...failed('当前无法连接斗鱼，未发送弹幕', diagnostic('proxy-disabled')), nextAllowedAt: state?.nextAllowedAt ?? null }
+      if (state?.nextAllowedAt !== null && state?.nextAllowedAt !== undefined && state.nextAllowedAt > current) return { ...deferred(state.nextAllowedAt), nextAllowedAt: state.nextAllowedAt }
+      if (!state) {
+        for (const [key, old] of this.rooms) if ((old.nextAllowedAt ?? 0) <= current && (old.lastSentAt === null || old.lastSentAt < current - MAX_COOLDOWN_MS)) this.rooms.delete(key)
+        if (this.rooms.size >= MAX_ROOM_STATES) return { ...failed('暂时无法保存更多房间的发言冷却状态。未发送弹幕。', diagnostic('room-state-limit')), nextAllowedAt: null }
+        state = { lastSentAt: null, cooldownMs: null, nextAllowedAt: null }
+        this.rooms.set(stateKey, state)
+      }
+      owner = new AbortController()
+      const done = new Promise<void>(resolve => { releaseDone = resolve })
+      this.active.set(accountId, { controller: owner, kind: 'send', room, done })
+    } finally {
+      releasePriority()
     }
-    const owner = new AbortController()
+    const opRevision = this.accountRevision(accountId)
     const timeout = new AbortController()
     const timeoutMs = Number.isFinite(this.deps.proxy.requestTimeoutMs) ? Math.max(1, Math.min(this.deps.proxy.requestTimeoutMs, MAX_TIMEOUT_MS)) : MAX_TIMEOUT_MS
     const deadline = current + timeoutMs
@@ -354,10 +630,9 @@ export class DouyuMessageSender {
     const timer = setTimeout(() => timeout.abort(), timeoutMs)
     const combined = AbortSignal.any([signal, owner.signal, timeout.signal])
     const context: Operation = { dispatched: false, closed: false, cleanup: null, connectionDeadline }
-    this.active.set(accountId, owner)
     let outcome: MessageStepOutcome
     try {
-      outcome = await this.perform(target, state, context, combined, deadline)
+      outcome = await this.perform(target, state, context, combined, deadline, opRevision)
     } catch (caught) {
       if (context.dispatched) {
         const protocol = caught instanceof MessageProtocolError ? caught : null
@@ -391,7 +666,8 @@ export class DouyuMessageSender {
       }
     } finally {
       clearTimeout(timer)
-      if (this.active.get(accountId) === owner) this.active.delete(accountId)
+      if (this.active.get(accountId)?.controller === owner) this.active.delete(accountId)
+      releaseDone()
     }
     const { deferredUntil, allowRoomEchoConfirmation, ...result } = outcome
     if (context.deliveryId && this.deps.deliveryTracker) {
@@ -465,12 +741,12 @@ export class DouyuMessageSender {
     return messageCredentials(header)
   }
 
-  private async perform(target: DouyuMessageInput, state: RoomState, context: Operation, signal: AbortSignal, deadline: number, inspection?: AccountInspection): Promise<MessageStepOutcome> {
-    const run = () => this.performOwned(target, state, context, signal, deadline, inspection)
+  private async perform(target: DouyuMessageInput, state: RoomState, context: Operation, signal: AbortSignal, deadline: number, opRevision: number, inspection?: AccountInspection): Promise<MessageStepOutcome> {
+    const run = () => this.performOwned(target, state, context, signal, deadline, opRevision, inspection)
     return this.deps.gatewayCoordinator ? this.deps.gatewayCoordinator.runShort(target.accountId, signal, run) : run()
   }
 
-  private async performOwned(target: DouyuMessageInput, state: RoomState, context: Operation, signal: AbortSignal, deadline: number, inspection?: AccountInspection): Promise<MessageStepOutcome> {
+  private async performOwned(target: DouyuMessageInput, state: RoomState, context: Operation, signal: AbortSignal, deadline: number, opRevision: number, inspection?: AccountInspection): Promise<MessageStepOutcome> {
     let credentials: MessageCredentials | null
     try { credentials = await this.credentials(target.accountId, signal) } catch { this.assertActive(signal); return needLogin() }
     if (!credentials) return needLogin()
@@ -481,7 +757,7 @@ export class DouyuMessageSender {
       endpoint, network: this.network(), signal, deadline: context.connectionDeadline,
       resolve: host => this.resolve(host), createSocket: this.createSocket,
       exchange: async socket => {
-        try { return await this.exchange(target, credentials, keys, state, context, socket, signal, deadline, inspection) }
+        try { return await this.exchange(target, credentials, keys, state, context, socket, signal, deadline, opRevision, inspection) }
         finally {
           context.closed = true
           context.cleanup?.()
@@ -490,9 +766,12 @@ export class DouyuMessageSender {
     })
   }
 
-  private exchange(target: DouyuMessageInput, credentials: MessageCredentials, keys: MessageSigningKeys, state: RoomState, context: Operation, socket: DouyuMessageSocket, signal: AbortSignal, deadline: number, inspection?: AccountInspection): Promise<MessageStepOutcome> {
+  private exchange(target: DouyuMessageInput, credentials: MessageCredentials, keys: MessageSigningKeys, state: RoomState, context: Operation, socket: DouyuMessageSocket, signal: AbortSignal, deadline: number, opRevision: number, inspection?: AccountInspection): Promise<MessageStepOutcome> {
     return new Promise((resolve, reject) => {
-      const decoder = new MessageFrameDecoder({ tolerateNonCritical: !inspection })
+      const decoder = new MessageFrameDecoder({
+        tolerateNonCritical: !inspection || inspection.want === 'colors',
+        tolerateMalformedFdm: !inspection && target.color === 0,
+      })
       let done = false
       let loginSent = false
       let authenticated = false
@@ -501,12 +780,20 @@ export class DouyuMessageSender {
       let heartbeatTick: string | null = null
       let cst: string | null = null
       let rules: { maximum: number; cooldown: number } | null = null
+      let receivedInitcl = false
       let colorPalette: ReadonlySet<number> | null = null
       let authorizing = false
       let messageVersion = 0
       let outboundBytes = 0
       let wakeup: ReturnType<typeof setTimeout> | null = null
+      let fdmFallback: ReturnType<typeof setTimeout> | null = null
       let processing = Promise.resolve()
+      const clearFdmFallback = () => {
+        if (fdmFallback) {
+          clearTimeout(fdmFallback)
+          fdmFallback = null
+        }
+      }
 
       const finish = (outcome: MessageStepOutcome) => {
         if (done) return
@@ -553,8 +840,24 @@ export class DouyuMessageSender {
       })
       const dispatch = async (): Promise<void> => {
         if (inspection) {
-          if (done || context.closed || authorizing || !authenticated || !challengeSigned || !heartbeatReady
-            || !(inspection.want === 'balance' ? inspection.receivedBalance : inspection.receivedFan)) return
+          if (done || context.closed || authorizing || !authenticated || !challengeSigned || !heartbeatReady) return
+          if (inspection.want === 'colors') {
+            if (!inspection.receivedColors) {
+              if (receivedInitcl && !fdmFallback) {
+                fdmFallback = setTimeout(() => {
+                  fdmFallback = null
+                  if (!done && !context.closed && !inspection.receivedColors) {
+                    inspection.colorDetails = null
+                    inspection.receivedColors = true
+                    void dispatch().catch(fail)
+                  }
+                }, this.colorInspectFallbackMs)
+              }
+              return
+            }
+          } else if (!(inspection.want === 'balance' ? inspection.receivedBalance : inspection.receivedFan)) {
+            return
+          }
           authorizing = true
           try {
             if (!await confirmAccount()) { finish(needLogin()); return }
@@ -639,6 +942,8 @@ export class DouyuMessageSender {
           heartbeatReady = true
         } else if (message.type === 'initcl') {
           if (!authenticated || message.uid !== credentials.uid) return
+          receivedInitcl = true
+          if (inspection?.want === 'colors') return
           const maximum = unsigned(message.maxl, 10_000)
           const cooldown = unsigned(message.cd, MAX_COOLDOWN_MS)
           const firstDelay = message.fcd === undefined ? 0 : unsigned(message.fcd, MAX_COOLDOWN_MS)
@@ -647,9 +952,27 @@ export class DouyuMessageSender {
           state.cooldownMs = cooldown
           if (state.lastSentAt !== null) state.nextAllowedAt = Math.max(state.nextAllowedAt ?? 0, state.lastSentAt + cooldown)
           if (firstDelay > 0) state.nextAllowedAt = Math.max(state.nextAllowedAt ?? 0, this.clock() + firstDelay)
-        } else if (message.type === 'fdm' && target.color !== 0) {
+        } else if (message.type === 'fdm') {
           if (!authenticated || ['uid', 'userid', 'sender'].some(name => message[name] !== undefined && message[name] !== credentials.uid) || ['rid', 'roomid'].some(name => message[name] !== undefined && message[name] !== target.room)) return
-          if (Object.hasOwn(message, 'list')) colorPalette = messageColorPalette(message.list)
+          if (Object.hasOwn(message, 'list')) {
+            if (inspection?.want === 'colors') {
+              const details = messageColorPaletteDetails(message.list)
+              inspection.colorDetails = details
+              inspection.receivedColors = true
+              clearFdmFallback()
+            } else if (!inspection && target.color !== 0) {
+              const details = messageColorPaletteDetails(message.list)
+              const palette = new Set([0])
+              for (const entry of details.values()) if (entry.unlocked) palette.add(entry.color)
+              colorPalette = palette
+              this.cacheDouyuPalette(target.accountId, target.room, opRevision, details)
+            } else if (!inspection) {
+              try {
+                const details = messageColorPaletteDetails(message.list)
+                this.cacheDouyuPalette(target.accountId, target.room, opRevision, details)
+              } catch { /* Optional fdm parsing error on default white send never blocks delivery. */ }
+            }
+          }
         } else if (message.type === 'chatres' && context.dispatched && cst !== null) {
           const match = receiptMatch(message, { uid: credentials.uid, room: target.room, text: target.text, cst })
           if (match === 'mismatch') return
@@ -713,6 +1036,7 @@ export class DouyuMessageSender {
       context.cleanup = () => {
         done = true
         if (wakeup) clearTimeout(wakeup)
+        clearFdmFallback()
         socket.removeEventListener('message', onMessage)
         socket.removeEventListener('error', onError)
         socket.removeEventListener('close', onClose)

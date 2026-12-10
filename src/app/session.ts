@@ -75,6 +75,7 @@ import { subscribeLoginStateChanged } from '../core/loginEvents'
 import type { DeliveryEvidence } from '../../server/danmaku/deliveryTracker'
 import type { DouyuMessageOutcome } from '../../server/douyu/types'
 import { roomEchoConfirmsSend } from '../core/douyuDelivery'
+import { BILIBILI_DEFAULT_COLOR, HUYA_DEFAULT_COLOR, danmakuColorHex } from '../core/danmakuColor'
 import { BILIBILI_SEND_COOLDOWN_MS, type PlatformMessageOutcome } from '../core/bilibiliMessage'
 import type { DouyinMessageOutcome } from '../core/douyinMessage'
 
@@ -204,6 +205,7 @@ export interface SubmitBilibiliSendInput {
   nickname?: string
   text: string
   displayText: string
+  color?: number
   dmType?: 1
   emote?: import('../core/bilibiliMetadata').BilibiliEmote
   reply?: { mid: string; dmid: string }
@@ -232,6 +234,7 @@ export interface SubmitHuyaSendInput {
   expectedEpoch: number
   nickname?: string
   text: string
+  color?: number
   onNickname?: (nickname: string) => void
   onOptimisticCreated?: (localId: string) => void
   onAccepted?: () => void
@@ -9012,7 +9015,7 @@ export class Session {
   }
 
   beginHuyaOptimisticSend(
-    input: { room: string; text: string; user?: string; accountEpoch: number },
+    input: { room: string; text: string; user?: string; accountEpoch: number; color?: number },
     options: { disablePendingTtl?: boolean } = {},
   ): string | null {
     if (!input.room.startsWith('huya:') || this.danmakuState.room !== input.room) return null
@@ -9036,7 +9039,7 @@ export class Session {
       id: localId,
       text,
       user: input.user?.trim() || '当前虎牙账号',
-      color: colorForIndex(0),
+      color: input.color !== undefined ? danmakuColorHex('huya', input.color) : colorForIndex(0),
       platform: 'huya',
       selfSent: true,
       optimistic: true,
@@ -9245,7 +9248,7 @@ export class Session {
     const roomGeneration = this.danmakuGeneration
     const accountSessionId = this.huyaAccountSessionId
     const optimisticId = this.beginHuyaOptimisticSend(
-      { room: input.room, text: input.text, user: input.nickname, accountEpoch: input.expectedEpoch },
+      { room: input.room, text: input.text, user: input.nickname, accountEpoch: input.expectedEpoch, color: input.color },
       { disablePendingTtl: true },
     )
     if (optimisticId) input.onOptimisticCreated?.(optimisticId)
@@ -9261,6 +9264,7 @@ export class Session {
         expectedUid: input.expectedUid,
         expectedEpoch: input.expectedEpoch,
         text: input.text,
+        ...(input.color !== undefined && input.color !== HUYA_DEFAULT_COLOR ? { color: input.color } : {}),
       })
       const value: HuyaMessageOutcome & { detail?: ErrorDetails } = result.ok
         ? result.value
@@ -10034,6 +10038,7 @@ export class Session {
     uid: string
     nickname?: string
     text: string
+    color?: number
     emotes?: import('../core/bilibiliMetadata').BilibiliEmote[]
     emoteKind?: 'inline' | 'image'
     isEmote?: boolean
@@ -10058,7 +10063,7 @@ export class Session {
       id: localId,
       text,
       user: input.nickname?.trim() || '当前哔哩哔哩账号',
-      color: '#ffffff',
+      color: !input.isEmote && input.color !== undefined ? danmakuColorHex('bilibili', input.color) : '#ffffff',
       platform: 'bilibili',
       selfSent: true,
       optimistic: true,
@@ -10154,6 +10159,7 @@ export class Session {
       uid: input.expectedUid,
       nickname: input.nickname,
       text: input.displayText,
+      ...(!isEmote && input.color !== undefined ? { color: input.color } : {}),
       ...(isEmote && input.emote ? { emotes: [input.emote], emoteKind: 'image' as const } : {}),
       isEmote,
     })
@@ -10170,6 +10176,7 @@ export class Session {
         text: input.text,
         ...(isEmote ? { dmType: 1 as const } : {}),
         ...(input.reply ? { reply: input.reply } : {}),
+        ...(!isEmote && input.color !== undefined && input.color !== BILIBILI_DEFAULT_COLOR ? { color: input.color } : {}),
       })
       const value: PlatformMessageOutcome & { detail?: ErrorDetails } = result.ok
         ? result.value

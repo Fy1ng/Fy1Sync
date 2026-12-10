@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { ErrorText } from '../ui/ErrorDetails'
 import { BilibiliEmotePicker, type EmotePopoverControl } from './BilibiliEmotePicker'
+import { DanmakuColorPicker, type ColorPopoverControl } from './DanmakuColorPicker'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 import { usePlatformComposer } from './platformComposerContext'
 
@@ -10,6 +11,7 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
   const box = useRef<HTMLTextAreaElement | null>(null)
   const composing = useRef(false)
   const emoteControl = useRef<EmotePopoverControl | null>(null)
+  const colorControl = useRef<ColorPopoverControl | null>(null)
 
   useEffect(() => {
     if (!composer || composer.focusRequest === 0) return
@@ -46,7 +48,7 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
 
   return (
     <form
-      className="say has-emote"
+      className="say has-emote has-color"
       aria-label="哔哩哔哩弹幕发送"
       onKeyDown={event => {
         if (event.repeat && (event.key === 'Enter' || (event.key === ' ' && (event.target as HTMLElement | null)?.tagName === 'BUTTON'))) {
@@ -78,6 +80,12 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
         onCompositionEnd={() => { composing.current = false }}
         onKeyDown={event => {
           if (event.key === 'Escape') {
+            if (colorControl.current?.isOpen()) {
+              event.preventDefault()
+              event.stopPropagation()
+              colorControl.current.close()
+              return
+            }
             if (emoteControl.current?.isOpen()) {
               event.preventDefault()
               event.stopPropagation()
@@ -94,6 +102,21 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
           event.preventDefault()
           if (!event.repeat) void composer.sendDraft()
         }}
+      />
+      <DanmakuColorPicker
+        platform="bilibili"
+        room={composer.room}
+        canLoad={connected && account?.loggedIn === true}
+        canSelect={canEdit}
+        selectedColor={composer.selectedColor}
+        selectedColorHex={composer.selectedColorHex}
+        palette={composer.colorPalette}
+        loading={composer.colorLoading}
+        saving={composer.colorSaving}
+        error={composer.colorError}
+        controlRef={colorControl}
+        onLoadPalette={composer.loadColorPalette}
+        onSelectColor={composer.selectColor}
       />
       <BilibiliEmotePicker
         room={composer.room}

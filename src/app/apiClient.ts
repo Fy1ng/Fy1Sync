@@ -12,6 +12,7 @@ import type { FeatureMethod, FeatureMethods, FeatureEvent } from '../../electron
 import type { EmbeddedLoginState, EmbeddedLoginViewport } from '../../electron/embeddedLoginContracts'
 import { DOUYIN_LOGIN_CHANGED_EVENT } from '../core/douyinMessage'
 import { notifyLoginStateChanged } from '../core/loginEvents'
+import { clearRememberedDanmakuColorsForAccount } from '../core/danmakuColor'
 import { errorDetails } from '../core/errorDetails'
 import type { BrowserImportMethods } from '../../electron/browserImportContracts'
 
@@ -69,9 +70,18 @@ export class ApiClient {
   getDouyinSendState(refresh = false) { return this.request('getDouyinSendState', refresh ? { refresh: true } : undefined) }
   sendDouyinMessage(input: DesktopMethods['sendDouyinMessage']['args']) { return this.request('sendDouyinMessage', input) }
   getHuyaSendState(refresh = false) { return this.request('getHuyaSendState', refresh ? { refresh: true } : undefined) }
+  getHuyaDanmakuColors(room: string, refresh = false) {
+    return this.request('getHuyaDanmakuColors', refresh ? { room, refresh: true } : { room })
+  }
   sendHuyaMessage(input: DesktopMethods['sendHuyaMessage']['args']) { return this.request('sendHuyaMessage', input) }
   getPlatformSendState(room: string, refresh = false) {
     return this.request('getPlatformSendState', refresh ? { room, refresh: true } : { room })
+  }
+  getBilibiliDanmakuColors(room: string, refresh = false) {
+    return this.request('getBilibiliDanmakuColors', refresh ? { room, refresh: true } : { room })
+  }
+  setBilibiliDanmakuColor(input: DesktopMethods['setBilibiliDanmakuColor']['args']) {
+    return this.request('setBilibiliDanmakuColor', input)
   }
   sendPlatformMessage(input: DesktopMethods['sendPlatformMessage']['args']) { return this.request('sendPlatformMessage', input) }
   feature<K extends FeatureMethod>(method: K, args: FeatureMethods[K]['args']) { return this.request(method, args) }
@@ -180,12 +190,18 @@ export class ApiClient {
   }
   async logoutDouyuAccount(id: string) {
     const result = await this.request('logoutDouyuAccount', { id })
-    if (result.ok) notifyLoginStateChanged(['douyu'], 'logout')
+    if (result.ok) {
+      clearRememberedDanmakuColorsForAccount('douyu', id)
+      notifyLoginStateChanged(['douyu'], 'logout', id)
+    }
     return result
   }
   async removeDouyuAccount(id: string) {
     const result = await this.request('removeDouyuAccount', { id })
-    if (result.ok) notifyLoginStateChanged(['douyu'], 'logout')
+    if (result.ok) {
+      clearRememberedDanmakuColorsForAccount('douyu', id)
+      notifyLoginStateChanged(['douyu'], 'logout', id)
+    }
     return result
   }
   getDouyuTasks() { return this.request('getDouyuTasks', undefined) }

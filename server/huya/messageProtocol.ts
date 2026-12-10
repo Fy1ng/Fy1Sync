@@ -1,7 +1,7 @@
 /** Bounded Huya authenticated WebSocket TARS/WUP codec for plain-text danmaku sending. */
 import { createHash } from 'node:crypto'
 import { HuyaTarsReader, HuyaTarsWriter } from '../platforms/huyaWup'
-import { huyaMessageText } from '../../src/core/huyaMessage'
+import { HUYA_DEFAULT_COLOR, huyaMessageColor, huyaMessageText } from '../../src/core/huyaMessage'
 
 export const HUYA_WS_URL = 'wss://cdnws.api.huya.com/'
 export const HUYA_WS_UA = 'webh5&2611251004&websocket'
@@ -20,6 +20,7 @@ const MAX_INT32 = 2_147_483_647
 const MIN_INT32 = -2_147_483_648
 const MAX_FIELDS = 4096
 const MAX_WUP_ENTRIES = 64
+const MAX_BADGE_INFOS = 256
 const invalid = () => new Error('Invalid Huya send packet')
 
 export interface HuyaVerifyCookieInput {
@@ -39,6 +40,43 @@ export interface HuyaSendMessagePacketInput {
   presenterUid: bigint
   content: string
   requestId: number
+  /** `-1` for default white, or 24-bit RGB integer `0..0xffffff`. */
+  fontColor?: number
+}
+
+export interface HuyaBadgeItemPacketInput {
+  uid: bigint
+  cookie: string
+  guid?: string
+  ua?: string
+  presenterUid: bigint
+  requestId: number
+}
+
+export interface HuyaBadgeInfoListPacketInput {
+  uid: bigint
+  cookie: string
+  guid?: string
+  ua?: string
+  requestId: number
+}
+
+export interface HuyaFansSignPacketInput {
+  uid: bigint
+  cookie: string
+  guid?: string
+  ua?: string
+  presenterUid: bigint
+  requestId: number
+}
+
+export interface HuyaBadgeInfo {
+  badgeId: bigint
+  badgeLevel: number
+  vFlag: number
+  badgeCate: number
+  sfFlag: number
+  sfVariety: number
 }
 
 export interface HuyaSendNotice {
@@ -63,6 +101,33 @@ export type HuyaSendFrame =
     hasToast: boolean
     toast?: string
     notice?: HuyaSendNotice
+  }
+  | {
+    kind: 'badge-item'
+    requestId: number
+    frameworkCode?: number
+    rpcCode?: number
+    hasResponse: boolean
+    badgeId: bigint
+  }
+  | {
+    kind: 'badge-info-list'
+    requestId: number
+    frameworkCode?: number
+    rpcCode?: number
+    hasResponse: boolean
+    usingBadgeId: bigint
+    badges: HuyaBadgeInfo[]
+  }
+  | {
+    kind: 'fans-sign'
+    requestId: number
+    frameworkCode?: number
+    rpcCode?: number
+    hasResponse: boolean
+    code: number
+    pos: number
+    signInFlag: bigint
   }
   | { kind: 'empty' }
   | { kind: 'other'; cmd: number }
@@ -122,9 +187,9 @@ function writeContentFormat(writer: HuyaTarsWriter, tag: number): void {
   writer.head(0, 11)
 }
 
-function writeBulletFormat(writer: HuyaTarsWriter, tag: number): void {
+function writeBulletFormat(writer: HuyaTarsWriter, tag: number, fontColor: number): void {
   writer.head(tag, 10)
-  writer.int(0, -1)
+  writer.int(0, fontColor)
   writer.int(1, 4)
   writer.int(2, 0)
   writer.int(3, 1)
@@ -145,6 +210,39 @@ function writeBulletFormat(writer: HuyaTarsWriter, tag: number): void {
   writer.int(7, 0)
   writer.int(8, -1)
   writer.head(0, 11)
+}
+
+function wrapWupRequest(requestId: number, servant: string, func: string, tReqBytes: Buffer): Uint8Array<ArrayBuffer> {
+  const payload = new HuyaTarsWriter()
+  payload.head(0, 8)
+  payload.int(0, 1)
+  payload.string(0, 'tReq')
+  payload.bytes(1, tReqBytes)
+
+  const packet = new HuyaTarsWriter()
+  packet.int(1, 3)
+  packet.int(2, 0)
+  packet.int(3, 0)
+  packet.int(4, requestId)
+  packet.string(5, servant)
+  packet.string(6, func)
+  packet.bytes(7, payload.finish())
+  packet.int(8, 0)
+  for (const tag of [9, 10]) { packet.head(tag, 8); packet.int(0, 0) }
+  const body = packet.finish()
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(body.length + 4)
+  const wup = Buffer.concat([length, body])
+
+  const cmd = new HuyaTarsWriter()
+  cmd.int(0, HUYA_WS_CMD.WUP_REQ)
+  cmd.bytes(1, wup)
+  cmd.int64(2, 0n)
+  cmd.string(3, '')
+  cmd.int(4, 0)
+  cmd.int64(5, 0n)
+  cmd.string(6, createHash('md5').update(wup).digest('hex'))
+  return new Uint8Array(cmd.finish())
 }
 
 function writeSendMessageFormat(writer: HuyaTarsWriter, tag: number): void {
@@ -181,6 +279,9 @@ export function encodeHuyaVerifyCookieRequest(input: HuyaVerifyCookieInput): Uin
 export function encodeHuyaSendMessageRequest(input: HuyaSendMessagePacketInput): Uint8Array<ArrayBuffer> {
   const guid = input.guid ?? ''
   const ua = input.ua ?? HUYA_WS_UA
+  const parsedColor = huyaMessageColor(input.fontColor)
+  if (parsedColor === null) throw invalid()
+  const fontColor = parsedColor ?? HUYA_DEFAULT_COLOR
   if (!validPositiveInt64(input.uid) || !validPositiveInt64(input.topSid) || !validPositiveInt64(input.subSid)
     || !validPositiveInt64(input.presenterUid) || !Number.isInteger(input.requestId)
     || input.requestId < 1 || input.requestId > MAX_INT32
@@ -197,7 +298,7 @@ export function encodeHuyaSendMessageRequest(input: HuyaSendMessagePacketInput):
   req.string(3, input.content)
   req.int(4, 0)
   writeContentFormat(req, 5)
-  writeBulletFormat(req, 6)
+  writeBulletFormat(req, 6, fontColor)
   req.head(7, 9)
   req.int(0, 0)
   req.int64(8, input.presenterUid)
@@ -207,36 +308,67 @@ export function encodeHuyaSendMessageRequest(input: HuyaSendMessagePacketInput):
   req.int(11, 0)
   req.head(0, 11)
 
-  const payload = new HuyaTarsWriter()
-  payload.head(0, 8)
-  payload.int(0, 1)
-  payload.string(0, 'tReq')
-  payload.bytes(1, req.finish())
+  return wrapWupRequest(input.requestId, 'liveui', 'sendMessage', req.finish())
+}
 
-  const packet = new HuyaTarsWriter()
-  packet.int(1, 3)
-  packet.int(2, 0)
-  packet.int(3, 0)
-  packet.int(4, input.requestId)
-  packet.string(5, 'liveui')
-  packet.string(6, 'sendMessage')
-  packet.bytes(7, payload.finish())
-  packet.int(8, 0)
-  for (const tag of [9, 10]) { packet.head(tag, 8); packet.int(0, 0) }
-  const body = packet.finish()
-  const length = Buffer.alloc(4)
-  length.writeUInt32BE(body.length + 4)
-  const wup = Buffer.concat([length, body])
+/** Encodes HUYA.WebSocketCommand(EWSCmd_WupReq, TarsV3 liveui.getBadgeItem(BadgeItemReq)). */
+export function encodeHuyaGetBadgeItemRequest(input: HuyaBadgeItemPacketInput): Uint8Array<ArrayBuffer> {
+  const guid = input.guid ?? ''
+  const ua = input.ua ?? HUYA_WS_UA
+  if (!validPositiveInt64(input.uid) || !validPositiveInt64(input.presenterUid)
+    || !Number.isInteger(input.requestId) || input.requestId < 1 || input.requestId > MAX_INT32) throw invalid()
+  validateCookie(input.cookie)
+  validateGuid(guid)
+  validateUa(ua)
 
-  const cmd = new HuyaTarsWriter()
-  cmd.int(0, HUYA_WS_CMD.WUP_REQ)
-  cmd.bytes(1, wup)
-  cmd.int64(2, 0n)
-  cmd.string(3, '')
-  cmd.int(4, 0)
-  cmd.int64(5, 0n)
-  cmd.string(6, createHash('md5').update(wup).digest('hex'))
-  return new Uint8Array(cmd.finish())
+  const req = new HuyaTarsWriter()
+  req.head(0, 10)
+  writeUserId(req, 0, input.uid, guid, ua, input.cookie)
+  req.int64(1, input.presenterUid)
+  req.head(0, 11)
+
+  return wrapWupRequest(input.requestId, 'liveui', 'getBadgeItem', req.finish())
+}
+
+/** Encodes HUYA.WebSocketCommand(EWSCmd_WupReq, TarsV3 liveui.queryBadgeInfoList(BadgeInfoListReq)). */
+export function encodeHuyaQueryBadgeInfoListRequest(input: HuyaBadgeInfoListPacketInput): Uint8Array<ArrayBuffer> {
+  const guid = input.guid ?? ''
+  const ua = input.ua ?? HUYA_WS_UA
+  if (!validPositiveInt64(input.uid)
+    || !Number.isInteger(input.requestId) || input.requestId < 1 || input.requestId > MAX_INT32) throw invalid()
+  validateCookie(input.cookie)
+  validateGuid(guid)
+  validateUa(ua)
+
+  const req = new HuyaTarsWriter()
+  req.head(0, 10)
+  writeUserId(req, 0, input.uid, guid, ua, input.cookie)
+  req.int64(1, 0n)
+  req.int(2, 0)
+  req.int64(3, 0n)
+  req.int(4, 0)
+  req.head(0, 11)
+
+  return wrapWupRequest(input.requestId, 'liveui', 'queryBadgeInfoList', req.finish())
+}
+
+/** Encodes HUYA.WebSocketCommand(EWSCmd_WupReq, TarsV3 wupui.getFansSign(GetFansSignReq)). */
+export function encodeHuyaGetFansSignRequest(input: HuyaFansSignPacketInput): Uint8Array<ArrayBuffer> {
+  const guid = input.guid ?? ''
+  const ua = input.ua ?? HUYA_WS_UA
+  if (!validPositiveInt64(input.uid) || !validPositiveInt64(input.presenterUid)
+    || !Number.isInteger(input.requestId) || input.requestId < 1 || input.requestId > MAX_INT32) throw invalid()
+  validateCookie(input.cookie)
+  validateGuid(guid)
+  validateUa(ua)
+
+  const req = new HuyaTarsWriter()
+  req.head(0, 10)
+  writeUserId(req, 0, input.uid, guid, ua, input.cookie)
+  req.int64(1, input.presenterUid)
+  req.head(0, 11)
+
+  return wrapWupRequest(input.requestId, 'wupui', 'getFansSign', req.finish())
 }
 
 function readStruct(reader: HuyaTarsReader, onField: (tag: number, type: number) => void, nested = true): void {
@@ -338,6 +470,110 @@ function decodeSendMessageRsp(bytes: Uint8Array): {
   }
 }
 
+function decodeBadgeItemRsp(bytes: Uint8Array): { badgeId: bigint } {
+  const reader = new HuyaTarsReader(bytes, MAX_HUYA_SEND_FRAME)
+  const [structTag, structType] = reader.head()
+  if (structTag !== 0 || structType !== 10) throw invalid()
+  let badgeId = 0n
+  readStruct(reader, (tag, type) => {
+    if (tag === 5) badgeId = reader.int(type)
+    else reader.skip(type)
+  })
+  if (!reader.done) throw invalid()
+  return { badgeId }
+}
+
+function readSuperFansInfo(reader: HuyaTarsReader): { sfFlag: number; sfVariety: number } {
+  let sfFlag = 0
+  let sfVariety = 0
+  readStruct(reader, (tag, type) => {
+    if (tag === 1) sfFlag = readInt32(reader, type)
+    else if (tag === 3) sfVariety = readInt32(reader, type)
+    else reader.skip(type)
+  })
+  return { sfFlag, sfVariety }
+}
+
+function readBadgeInfo(reader: HuyaTarsReader): HuyaBadgeInfo {
+  let badgeId = 0n
+  let badgeLevel = 0
+  let vFlag = 0
+  let badgeCate = 0
+  let sfFlag = 0
+  let sfVariety = 0
+  readStruct(reader, (tag, type) => {
+    if (tag === 1) badgeId = reader.int(type)
+    else if (tag === 4) badgeLevel = readInt32(reader, type)
+    else if (tag === 12) vFlag = readInt32(reader, type)
+    else if (tag === 19) {
+      if (type !== 10) throw invalid()
+      const superFans = readSuperFansInfo(reader)
+      sfFlag = superFans.sfFlag
+      sfVariety = superFans.sfVariety
+    } else if (tag === 28) badgeCate = readInt32(reader, type)
+    else reader.skip(type)
+  })
+  return { badgeId, badgeLevel, vFlag, badgeCate, sfFlag, sfVariety }
+}
+
+function decodeBadgeInfoListRsp(bytes: Uint8Array): { usingBadgeId: bigint; badges: HuyaBadgeInfo[] } {
+  const reader = new HuyaTarsReader(bytes, MAX_HUYA_SEND_FRAME)
+  const [structTag, structType] = reader.head()
+  if (structTag !== 0 || structType !== 10) throw invalid()
+  let usingBadgeId = 0n
+  const badges: HuyaBadgeInfo[] = []
+  readStruct(reader, (tag, type) => {
+    if (tag === 0) {
+      if (type !== 9) throw invalid()
+      const count = reader.size(MAX_BADGE_INFOS)
+      for (let idx = 0; idx < count; idx++) {
+        const [itemTag, itemType] = reader.head()
+        if (itemTag !== 0 || itemType !== 10) throw invalid()
+        badges.push(readBadgeInfo(reader))
+      }
+    } else if (tag === 1) {
+      usingBadgeId = reader.int(type)
+    } else {
+      reader.skip(type)
+    }
+  })
+  if (!reader.done) throw invalid()
+  return { usingBadgeId, badges }
+}
+
+function readFansSignInfo(reader: HuyaTarsReader): { pos: number; signInFlag: bigint } {
+  let pos = 0
+  let signInFlag = 0n
+  readStruct(reader, (tag, type) => {
+    if (tag === 0) pos = readInt32(reader, type)
+    else if (tag === 2) signInFlag = reader.int(type)
+    else reader.skip(type)
+  })
+  return { pos, signInFlag }
+}
+
+function decodeFansSignRsp(bytes: Uint8Array): { code: number; pos: number; signInFlag: bigint } {
+  const reader = new HuyaTarsReader(bytes, MAX_HUYA_SEND_FRAME)
+  const [structTag, structType] = reader.head()
+  if (structTag !== 0 || structType !== 10) throw invalid()
+  let code = 0
+  let pos = 0
+  let signInFlag = 0n
+  readStruct(reader, (tag, type) => {
+    if (tag === 0) code = readInt32(reader, type)
+    else if (tag === 2) {
+      if (type !== 10) throw invalid()
+      const sign = readFansSignInfo(reader)
+      pos = sign.pos
+      signInFlag = sign.signInFlag
+    } else {
+      reader.skip(type)
+    }
+  })
+  if (!reader.done) throw invalid()
+  return { code, pos, signInFlag }
+}
+
 function decodeVerifyCookieRsp(bytes: Uint8Array): { validate: number; explicitValidate: boolean } {
   const reader = new HuyaTarsReader(bytes, MAX_HUYA_SEND_FRAME)
   // Huya's public schema marks iValidate optional with default 0.
@@ -391,7 +627,17 @@ function decodeWupResponse(bytes: Uint8Array): HuyaSendFrame {
     else packet.skip(type)
   }, false)
   if (version !== 3n) return { kind: 'other', cmd: HUYA_WS_CMD.WUP_RSP }
-  if (servant !== 'liveui' || func !== 'sendMessage') return { kind: 'other', cmd: HUYA_WS_CMD.WUP_RSP }
+  const targetKind: 'send-message' | 'badge-item' | 'badge-info-list' | 'fans-sign' | null =
+    servant === 'liveui' && func === 'sendMessage'
+      ? 'send-message'
+      : servant === 'liveui' && func === 'getBadgeItem'
+        ? 'badge-item'
+        : servant === 'liveui' && func === 'queryBadgeInfoList'
+          ? 'badge-info-list'
+          : servant === 'wupui' && func === 'getFansSign'
+            ? 'fans-sign'
+            : null
+  if (!targetKind) return { kind: 'other', cmd: HUYA_WS_CMD.WUP_RSP }
   if (requestId === undefined || !payload) throw invalid()
 
   let frameworkCode: number | undefined
@@ -409,7 +655,7 @@ function decodeWupResponse(bytes: Uint8Array): HuyaSendFrame {
   const count = map.size(MAX_WUP_ENTRIES)
   const seenKeys = new Set<string>()
   let rpcCode: number | undefined
-  let rsp: ReturnType<typeof decodeSendMessageRsp> | undefined
+  let rspBytes: Uint8Array | undefined
   for (let index = 0; index < count; index++) {
     const [keyTag, keyType] = map.head()
     if (keyTag !== 0) throw invalid()
@@ -427,21 +673,63 @@ function decodeWupResponse(bytes: Uint8Array): HuyaSendFrame {
       if (!codeReader.done) throw invalid()
       rpcCode = parsed
     } else if (key === 'tRsp' || key === 'tResp') {
-      if (rsp !== undefined) throw invalid()
-      rsp = decodeSendMessageRsp(value)
+      if (rspBytes !== undefined) throw invalid()
+      rspBytes = value
     }
   }
-  if (!map.done || (frameworkCode === undefined && rpcCode === undefined && rsp === undefined)) throw invalid()
+  if (!map.done) throw invalid()
+
+  if (targetKind === 'send-message') {
+    const rsp = rspBytes ? decodeSendMessageRsp(rspBytes) : undefined
+    if (frameworkCode === undefined && rpcCode === undefined && rsp === undefined) throw invalid()
+    return {
+      kind: 'send-message',
+      requestId,
+      ...(frameworkCode !== undefined ? { frameworkCode } : {}),
+      ...(rpcCode !== undefined ? { rpcCode } : {}),
+      ...(rsp?.status !== undefined ? { status: rsp.status } : {}),
+      explicitStatus: rsp?.explicitStatus ?? false,
+      hasToast: rsp?.hasToast ?? false,
+      ...(rsp?.toast !== undefined ? { toast: rsp.toast } : {}),
+      ...(rsp?.notice !== undefined ? { notice: rsp.notice } : {}),
+    }
+  }
+  if (targetKind === 'badge-item') {
+    if (frameworkCode === undefined && rpcCode === undefined && rspBytes === undefined) throw invalid()
+    const decoded = rspBytes ? decodeBadgeItemRsp(rspBytes) : { badgeId: 0n }
+    return {
+      kind: 'badge-item',
+      requestId,
+      ...(frameworkCode !== undefined ? { frameworkCode } : {}),
+      ...(rpcCode !== undefined ? { rpcCode } : {}),
+      hasResponse: rspBytes !== undefined,
+      badgeId: decoded.badgeId,
+    }
+  }
+  if (targetKind === 'badge-info-list') {
+    if (frameworkCode === undefined && rpcCode === undefined && rspBytes === undefined) throw invalid()
+    const decoded = rspBytes ? decodeBadgeInfoListRsp(rspBytes) : { usingBadgeId: 0n, badges: [] }
+    return {
+      kind: 'badge-info-list',
+      requestId,
+      ...(frameworkCode !== undefined ? { frameworkCode } : {}),
+      ...(rpcCode !== undefined ? { rpcCode } : {}),
+      hasResponse: rspBytes !== undefined,
+      usingBadgeId: decoded.usingBadgeId,
+      badges: decoded.badges,
+    }
+  }
+  if (frameworkCode === undefined && rpcCode === undefined && rspBytes === undefined) throw invalid()
+  const decoded = rspBytes ? decodeFansSignRsp(rspBytes) : { code: -1, pos: 0, signInFlag: 0n }
   return {
-    kind: 'send-message',
+    kind: 'fans-sign',
     requestId,
     ...(frameworkCode !== undefined ? { frameworkCode } : {}),
     ...(rpcCode !== undefined ? { rpcCode } : {}),
-    ...(rsp?.status !== undefined ? { status: rsp.status } : {}),
-    explicitStatus: rsp?.explicitStatus ?? false,
-    hasToast: rsp?.hasToast ?? false,
-    ...(rsp?.toast !== undefined ? { toast: rsp.toast } : {}),
-    ...(rsp?.notice !== undefined ? { notice: rsp.notice } : {}),
+    hasResponse: rspBytes !== undefined,
+    code: decoded.code,
+    pos: decoded.pos,
+    signInFlag: decoded.signInFlag,
   }
 }
 
