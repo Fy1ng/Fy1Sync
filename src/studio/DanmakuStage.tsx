@@ -62,8 +62,8 @@ const MENU_HEIGHT = 36
 /** The menu starts a little left of the pointer, so the pointer lands on its first entries. */
 const MENU_POINTER_INSET = 24
 const MENU_MARGIN = 8
-const OFF_MODE_POP_FADE_MS = 460
-const BOOMERANG_FLIGHT_MS = 330
+const OFF_MODE_POP_FADE_MS = 580
+const BOOMERANG_FLIGHT_MS = 420
 const LAUNCH_RECORD_TTL_MS = 25_000
 
 interface ActiveQuickLaunch {
@@ -468,11 +468,11 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     }
     const anim = node.animate(
       [
-        { transform: `translate3d(${origin.x}px, ${origin.y}px, 0) scale(0.86)`, opacity: 0.94, offset: 0 },
-        { transform: `translate3d(${peakX}px, ${peakY + 14}px, 0) scale(1.03)`, opacity: 1, offset: 0.45 },
+        { transform: `translate3d(${origin.x}px, ${origin.y}px, 0) scale(0.86)`, opacity: 0.92, offset: 0 },
+        { transform: `translate3d(${peakX}px, ${peakY + 14}px, 0) scale(1.03)`, opacity: 1, offset: 0.55 },
         { transform: `translate3d(${peakX - 8}px, ${peakY}px, 0) scale(0.98)`, opacity: 0, offset: 1 },
       ],
-      { duration: OFF_MODE_POP_FADE_MS, easing: 'cubic-bezier(0.2, 0.85, 0.25, 1)', fill: 'forwards' },
+      { duration: OFF_MODE_POP_FADE_MS, easing: 'cubic-bezier(0.22, 0.61, 0.36, 1)', fill: 'forwards' },
     )
     const cleanup = (): void => {
       if (record.fadeGhost?.node !== node) return
