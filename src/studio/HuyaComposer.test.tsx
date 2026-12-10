@@ -589,6 +589,7 @@ describe('explicit Huya message composer', () => {
     fireEvent.click(lockedSwatch)
     expect(lockedSwatch).toHaveAttribute('aria-pressed', 'false')
     fireEvent.click(unlockedSwatch)
+    expect(input.style.color).toBe('rgb(102, 255, 153)')
     fireEvent.change(input, { target: { value: '彩色虎牙' } })
     fireEvent.click(send)
     await waitFor(() => expect(apiClient.sendHuyaMessage).toHaveBeenCalledExactlyOnceWith({

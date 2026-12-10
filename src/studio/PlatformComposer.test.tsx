@@ -519,6 +519,7 @@ describe('PlatformComposer (Bilibili)', () => {
       expectedUid: '42001',
       color: 65532,
     }))
+    await waitFor(() => expect(input.style.color).toBe('rgb(0, 255, 252)'))
     fireEvent.change(input, { target: { value: '青色弹幕' } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(apiClient.sendPlatformMessage).toHaveBeenCalledWith({

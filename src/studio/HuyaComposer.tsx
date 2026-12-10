@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { ErrorText } from '../ui/ErrorDetails'
-import { DanmakuColorPicker, type ColorPopoverControl } from './DanmakuColorPicker'
+import { DanmakuColorPicker, danmakuInputTextStyle, type ColorPopoverControl } from './DanmakuColorPicker'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 import {
   HUYA_MESSAGE_LIMIT,
@@ -60,6 +60,7 @@ function HuyaComposerView({ composer, onLogin }: { composer: HuyaComposerState; 
         value={draft}
         disabled={!editable}
         spellCheck={false}
+        style={danmakuInputTextStyle('huya', selectedColor, selectedColorHex)}
         placeholder="弹幕内容"
         onFocus={() => { void refresh(false) }}
         onChange={event => { setDraft(event.target.value) }}

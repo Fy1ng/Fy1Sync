@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { ErrorText } from '../ui/ErrorDetails'
 import { BilibiliEmotePicker, type EmotePopoverControl } from './BilibiliEmotePicker'
-import { DanmakuColorPicker, type ColorPopoverControl } from './DanmakuColorPicker'
+import { DanmakuColorPicker, danmakuInputTextStyle, type ColorPopoverControl } from './DanmakuColorPicker'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 import { usePlatformComposer } from './platformComposerContext'
 
@@ -73,6 +73,7 @@ export function PlatformComposer({ onLogin }: { onLogin: () => void }): React.Re
         value={draft}
         disabled={!canEdit}
         spellCheck={false}
+        style={danmakuInputTextStyle('bilibili', composer.selectedColor, composer.selectedColorHex)}
         placeholder={replyTarget ? `回复 @${replyTarget.username}` : '弹幕内容'}
         onFocus={() => { void composer.refresh() }}
         onChange={event => composer.setDraft(event.target.value)}

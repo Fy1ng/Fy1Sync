@@ -28,7 +28,7 @@ import {
   type ResizeHandle,
 } from '../ui/floatingWindow'
 import { BilibiliEmotePicker, type EmotePopoverControl } from './BilibiliEmotePicker'
-import { DanmakuColorPicker, type ColorPopoverControl } from './DanmakuColorPicker'
+import { DanmakuColorPicker, danmakuInputTextStyle, type ColorPopoverControl } from './DanmakuColorPicker'
 import { useComposer } from './composer'
 import {
   useDanmakuLaunch,
@@ -1312,6 +1312,15 @@ export function QuickDanmakuBar({
                   value={activeDraft}
                   disabled={!editable}
                   spellCheck={false}
+                  style={
+                    platform === 'douyu'
+                      ? danmakuInputTextStyle('douyu', douyu.selectedColor, douyu.selectedColorHex)
+                      : platform === 'bilibili' && bilibili
+                        ? danmakuInputTextStyle('bilibili', bilibili.selectedColor, bilibili.selectedColorHex)
+                        : platform === 'huya' && huya
+                          ? danmakuInputTextStyle('huya', huya.selectedColor, huya.selectedColorHex)
+                          : undefined
+                  }
                   placeholder={placeholder}
                   onFocus={handleInputFocus}
                   onChange={event => handleInputChange(event.target.value)}

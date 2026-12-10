@@ -18,7 +18,7 @@ import { shortcutTitle } from '../app/shortcuts'
 import type { DanmakuMessage } from '../core/danmakuTimeline'
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { useComposer } from './composer'
-import { DanmakuColorPicker, type ColorPopoverControl } from './DanmakuColorPicker'
+import { DanmakuColorPicker, danmakuInputTextStyle, type ColorPopoverControl } from './DanmakuColorPicker'
 import { useDouyuWrites } from './douyuWrites'
 import { useDanmakuActions } from './danmakuActions'
 import { useDanmakuRate } from './insights/RoomInsights'
@@ -399,6 +399,7 @@ export function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSetting
         <textarea ref={box} rows={1} value={composer.draft} disabled={!composer.canEdit} aria-label="弹幕内容"
           placeholder={composer.canEdit ? '发送弹幕' : '弹幕内容'}
           spellCheck={false}
+          style={danmakuInputTextStyle('douyu', composer.selectedColor, composer.selectedColorHex)}
           onChange={(event) => composer.setDraft(event.target.value)}
           onFocus={() => { void composer.refreshAccounts() }}
           onCompositionStart={() => { composing.current = true }}
