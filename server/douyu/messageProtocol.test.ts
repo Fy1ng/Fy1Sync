@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { encodeFrame, escapeStt, serializeStt } from '../danmaku/douyuProtocol'
 import {
   gatewayAddress, MAX_BUFFER_BYTES, MAX_FRAME_BYTES, MAX_TOTAL_BYTES, MessageFrameDecoder,
-  messageChallenge, messageColorPalette, messageCredentials, messageCredentialStatus, messageSigningKeys, normalizeMessageText,
+  messageChallenge, messageColorPalette, messageColorPaletteDetails, messageCredentials, messageCredentialStatus, messageSigningKeys, normalizeMessageText,
   parseMessagePayload, receiptMatch, signMessageGateway, type GatewayMessage,
 } from './messageProtocol'
 
@@ -204,5 +204,25 @@ describe('non-critical frame tolerance during send exchange', () => {
   ])('still rejects malformed critical or ambiguous frames even when tolerateNonCritical is enabled: %s', payload => {
     const frame = rawServerFrame(payload)
     expect(() => new MessageFrameDecoder({ tolerateNonCritical: true }).feed(frame)).toThrow()
+  })
+
+  it('extracts per-color unlock levels via messageColorPaletteDetails and only skips malformed fdm when tolerateMalformedFdm is true', () => {
+    const list = (rows: Record<string, string | number>[]) => rows.map(row => `${escapeStt(serializeStt(row))}/`).join('')
+    const details = messageColorPaletteDetails(list([
+      { col: 1, ul: 1, ubl: 3 },
+      { col: 2, ul: 0, ubl: 6 },
+      { col: 3, ul: 0, ubl: 'unknown' },
+    ]))
+    expect(details.get(1)).toEqual({ color: 1, unlocked: true, unlockLevel: 3 })
+    expect(details.get(2)).toEqual({ color: 2, unlocked: false, unlockLevel: 6 })
+    expect(details.get(3)).toEqual({ color: 3, unlocked: false })
+
+    const malformedFdm = rawServerFrame('type@=fdm/list@=bad@X/')
+    const chatres = serverFrame({ type: 'chatres', res: 288, cst: '1700000000000' })
+    const combined = Buffer.concat([malformedFdm, chatres])
+    expect(() => new MessageFrameDecoder({ tolerateNonCritical: true }).feed(combined)).toThrow()
+    expect(new MessageFrameDecoder({ tolerateNonCritical: true, tolerateMalformedFdm: true }).feed(combined)).toEqual([
+      { type: 'chatres', res: '288', cst: '1700000000000' },
+    ])
   })
 })

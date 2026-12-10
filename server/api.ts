@@ -41,9 +41,10 @@ import type { FeatureCallContext, FeatureEvent } from '../electron/featureContra
 import type { DouyinMessageSender } from './douyin/messageSender'
 import { douyinMessageRoom, douyinMessageText } from '../src/core/douyinMessage'
 import type { HuyaMessageSender } from './huya/messageSender'
-import { huyaMessageRoom, huyaMessageText } from '../src/core/huyaMessage'
+import { huyaMessageColor, huyaMessageRoom, huyaMessageText } from '../src/core/huyaMessage'
 import type { BilibiliMessageSender } from './bilibili/messageSender'
-import { bilibiliEmoteUnique, bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../src/core/bilibiliMessage'
+import { bilibiliEmoteUnique, bilibiliMessageColor, bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../src/core/bilibiliMessage'
+import { isValidRgb24Color } from '../src/core/danmakuColor'
 import { HardwareAccelerationError, type HardwareAccelerationService } from '../electron/startupGuard'
 import { sanitizeStreamerName } from '../src/core/streamerName'
 
@@ -75,8 +76,8 @@ export type DesktopServiceDeps = {
   douyuTasks?: DouyuTaskManager
   douyuRenewal?: DouyuRenewalService
   douyinMessages?: Pick<DouyinMessageSender, 'state' | 'send'>
-  huyaMessages?: Pick<HuyaMessageSender, 'state' | 'send'>
-  bilibiliMessages?: Pick<BilibiliMessageSender, 'state' | 'send'>
+  huyaMessages?: Pick<HuyaMessageSender, 'state' | 'send'> & Partial<Pick<HuyaMessageSender, 'getDanmakuColors'>>
+  bilibiliMessages?: Pick<BilibiliMessageSender, 'state' | 'send'> & Partial<Pick<BilibiliMessageSender, 'getDanmakuColors' | 'setDanmakuColor'>>
   features?: FeatureApi
 }
 
@@ -287,9 +288,19 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (!deps.huyaMessages) return fail('not-available', '虎牙发送服务不可用')
             return { ok: true, value: await deps.huyaMessages.state(undefined, args !== undefined) }
           }
+          case 'getHuyaDanmakuColors': {
+            if (!fields(args, ['room'], ['refresh']) || !huyaMessageRoom(args.room)
+              || (args.refresh !== undefined && typeof args.refresh !== 'boolean')) {
+              return fail('invalid-arguments', '虎牙弹幕颜色查询参数无效')
+            }
+            if (!deps.huyaMessages?.getDanmakuColors) return fail('not-available', '虎牙弹幕颜色服务不可用')
+            return { ok: true, value: await deps.huyaMessages.getDanmakuColors(args.room, context?.signal, args.refresh === true) }
+          }
           case 'sendHuyaMessage': {
-            const text = fields(args, ['room', 'text', 'expectedUid', 'expectedEpoch']) ? huyaMessageText(args.text) : null
-            if (!fields(args, ['room', 'text', 'expectedUid', 'expectedEpoch']) || !huyaMessageRoom(args.room) || !text
+            const validFields = fields(args, ['room', 'text', 'expectedUid', 'expectedEpoch'], ['color'])
+            const text = validFields ? huyaMessageText(args.text) : null
+            const color = validFields ? huyaMessageColor(args.color) : null
+            if (!validFields || !huyaMessageRoom(args.room) || !text || color === null
               || typeof args.expectedUid !== 'string' || !/^[1-9]\d{0,19}$/.test(args.expectedUid)
               || BigInt(args.expectedUid) > 0x7fff_ffff_ffff_ffffn
               || typeof args.expectedEpoch !== 'number' || !Number.isSafeInteger(args.expectedEpoch) || args.expectedEpoch < 1) {
@@ -300,7 +311,13 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             return {
               ok: true,
               value: await deps.huyaMessages.send(
-                { room: args.room, text, expectedUid: args.expectedUid, expectedEpoch: args.expectedEpoch },
+                {
+                  room: args.room,
+                  text,
+                  expectedUid: args.expectedUid,
+                  expectedEpoch: args.expectedEpoch,
+                  ...(color !== undefined ? { color } : {}),
+                },
                 context.signal,
                 context.isCurrent,
               ),
@@ -317,8 +334,33 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             }
             return fail('invalid-arguments', '暂不支持该平台发送弹幕')
           }
+          case 'getBilibiliDanmakuColors': {
+            if (!fields(args, ['room'], ['refresh']) || !bilibiliMessageRoom(args.room)
+              || (args.refresh !== undefined && typeof args.refresh !== 'boolean')) {
+              return fail('invalid-arguments', '哔哩哔哩弹幕颜色查询参数无效')
+            }
+            if (!deps.bilibiliMessages?.getDanmakuColors) return fail('not-available', '哔哩哔哩弹幕颜色服务不可用')
+            return { ok: true, value: await deps.bilibiliMessages.getDanmakuColors(args.room, context?.signal, args.refresh === true) }
+          }
+          case 'setBilibiliDanmakuColor': {
+            if (!fields(args, ['room', 'expectedUid', 'color']) || !bilibiliMessageRoom(args.room)
+              || typeof args.expectedUid !== 'string' || !/^[1-9]\d{0,19}$/.test(args.expectedUid)
+              || !isValidRgb24Color(args.color)) {
+              return fail('invalid-arguments', '哔哩哔哩弹幕颜色设置参数无效')
+            }
+            if (!context?.isCurrent?.()) return fail('room-changed', '请先在当前窗口连接目标直播间')
+            if (!deps.bilibiliMessages?.setDanmakuColor) return fail('not-available', '哔哩哔哩弹幕颜色服务不可用')
+            return {
+              ok: true,
+              value: await deps.bilibiliMessages.setDanmakuColor(
+                { room: args.room, expectedUid: args.expectedUid, color: args.color },
+                context.signal,
+                context.isCurrent,
+              ),
+            }
+          }
           case 'sendPlatformMessage': {
-            if (!fields(args, ['room', 'text', 'expectedUid'], ['reply', 'dmType']) || typeof args.room !== 'string') {
+            if (!fields(args, ['room', 'text', 'expectedUid'], ['reply', 'dmType', 'color']) || typeof args.room !== 'string') {
               return fail('invalid-arguments', '弹幕发送参数无效')
             }
             if (bilibiliMessageRoom(args.room)) {
@@ -326,9 +368,10 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               if (args.dmType !== undefined && args.dmType !== 1) {
                 return fail('invalid-arguments', '哔哩哔哩弹幕类型无效')
               }
+              const color = bilibiliMessageColor(args.color)
               const text = isEmote ? bilibiliEmoteUnique(args.text) : bilibiliMessageText(args.text)
               const reply = bilibiliMessageReply(args.reply)
-              if (!text || reply === null || (isEmote && reply !== undefined)
+              if (!text || reply === null || color === null || (isEmote && (reply !== undefined || color !== undefined))
                 || typeof args.expectedUid !== 'string' || !/^[1-9]\d{0,19}$/.test(args.expectedUid)) {
                 return fail('invalid-arguments', '哔哩哔哩发送参数无效')
               }
@@ -343,6 +386,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
                     expectedUid: args.expectedUid,
                     ...(isEmote ? { dmType: 1 as const } : {}),
                     ...(reply ? { reply } : {}),
+                    ...(!isEmote && color !== undefined ? { color } : {}),
                   },
                   context.signal,
                   context.isCurrent,

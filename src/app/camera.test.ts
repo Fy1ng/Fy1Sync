@@ -80,8 +80,13 @@ describe('camera configuration', () => {
     expect(normalizeWindow({ radius: -3, border: 100 })).toMatchObject({ radius: 0, border: 8 })
   })
 
-  it('keeps the window fully on the stage', () => {
+  it('keeps the window fully on the stage and defaults to bottom-left above safe bottom inset', () => {
     const stage = { width: 1000, height: 562 }
+    const defaultPlaced = clampWindow(DEFAULT_CAMERA_WINDOW, stage, 16 / 9, { top: 56, bottom: 92 })
+    expect(defaultPlaced.x).toBeCloseTo(0.02, 3)
+    const defaultHeightPx = (defaultPlaced.width * stage.width) / (16 / 9)
+    expect(defaultPlaced.y * stage.height + defaultHeightPx).toBeCloseTo(stage.height - 92, 1)
+
     const moved = clampWindow({ ...DEFAULT_CAMERA_WINDOW, x: 0.95, y: 0.95, width: 0.3 }, stage, 16 / 9)
     expect(moved.x + moved.width).toBeLessThanOrEqual(1)
     expect(moved.y + (moved.width * stage.width / (16 / 9)) / stage.height).toBeLessThanOrEqual(1.0001)

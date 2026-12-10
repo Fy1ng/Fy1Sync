@@ -292,4 +292,36 @@ describe('TooltipLayer', () => {
     expect(tip.style.left).toBe(expectedLeft)
     expect(tip.style.top).toBe(expectedTop)
   })
+
+  it('ignores unrelated sibling container scrolls so live chat auto-scroll never leaks native tooltips', () => {
+    const { getByRole, getByTestId } = render(
+      <div>
+        <div data-testid="chat-scroller" style={{ overflowY: 'auto', height: 100 }} />
+        <div data-testid="ancestor-scroller" style={{ overflowY: 'auto', height: 100 }}>
+          <button type="button" title="弹幕颜色（当前：默认白色）">弹幕颜色</button>
+        </div>
+        <TooltipLayer />
+      </div>,
+    )
+    const chatScroller = getByTestId('chat-scroller')
+    const ancestorScroller = getByTestId('ancestor-scroller')
+    const button = getByRole('button', { name: '弹幕颜色' })
+    const tip = getByRole('tooltip', { hidden: true })
+    setBox(button, { left: 240, top: 300, width: 36, height: 36 })
+
+    fireEvent.pointerOver(button, { pointerType: 'mouse', buttons: 0, clientX: 258, clientY: 318 })
+    act(() => { vi.advanceTimersByTime(340) })
+    expect(tip.dataset.visible).toBe('true')
+    expect(button.getAttribute('title')).toBe('')
+
+    // Unrelated chat list auto-scrolling must NOT hide the custom tooltip or restore native title.
+    fireEvent.scroll(chatScroller)
+    expect(tip.dataset.visible).toBe('true')
+    expect(button.getAttribute('title')).toBe('')
+
+    // Scrolling an ancestor of the hovered button hides the custom tooltip without leaking native title under the cursor.
+    fireEvent.scroll(ancestorScroller)
+    expect(tip.dataset.visible).toBeUndefined()
+    expect(button.getAttribute('title')).toBe('')
+  })
 })

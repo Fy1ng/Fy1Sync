@@ -1107,7 +1107,15 @@ describe('the studio', () => {
     await flush()
     const giftTrigger = screen.getByRole('button', { name: '礼物' })
 
-    // Opening 弹幕设置 then 礼物 closes 弹幕设置 cleanly.
+    // Opening 弹幕设置 then clicking blank space outside closes 弹幕设置 cleanly.
+    fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
+    await flush()
+    expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
+    fireEvent.pointerDown(document.body)
+    await flush()
+    expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
+
+    // Opening 弹幕设置 then 礼物 closes 弹幕设置 cleanly; clicking blank space outside closes 礼物.
     fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
     await flush()
     expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
@@ -1115,6 +1123,14 @@ describe('the studio', () => {
     fireEvent.click(giftTrigger)
     await flush()
     expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
+    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+    fireEvent.pointerDown(document.body)
+    await flush()
+    expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+
+    fireEvent.click(giftTrigger)
+    await flush()
     expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
 
     // Single-key shortcuts are suppressed while 斗鱼礼物 is open.

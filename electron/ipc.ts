@@ -31,7 +31,7 @@ export interface IpcHandlerOptions {
 }
 export type IpcWindowRole = 'player' | 'start' | 'restricted'
 interface WindowEntry { contents: WebContents; role: IpcWindowRole; generation: number; navigating: boolean; unregister: () => void; detach: () => void }
-interface Subscription { owner: WindowEntry; id: string; room: string | null; generation: number; release: () => void }
+interface Subscription { owner: WindowEntry; id: string; room: string | null; generation: number; controller: AbortController; release: () => void }
 
 /** Playback-owning methods are restricted to the Player window so closing it tears down all media resources. */
 const PLAYER_ONLY_METHODS = new Set<string>([
@@ -43,6 +43,10 @@ const PLAYER_ONLY_METHODS = new Set<string>([
   'sendDouyinMessage',
   'sendHuyaMessage',
   'sendPlatformMessage',
+  'getDouyuDanmakuColors',
+  'getHuyaDanmakuColors',
+  'getBilibiliDanmakuColors',
+  'setBilibiliDanmakuColor',
   'getBilibiliEmoteCatalog',
   'openStreamSession',
   'closeStreamSession',
@@ -78,6 +82,10 @@ const PLAYER_ONLY_METHODS = new Set<string>([
 const STRICT_PLAYER_ONLY_METHODS = new Set<string>([
   'getSecondaryPopoutWindowState',
   'controlSecondaryPopoutWindow',
+  'getDouyuDanmakuColors',
+  'getHuyaDanmakuColors',
+  'getBilibiliDanmakuColors',
+  'setBilibiliDanmakuColor',
 ])
 
 /** Install one set of handlers and explicitly register each additional native window. */
@@ -164,6 +172,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     }
     syncSendRoom()
     for (const entry of removed) {
+      entry.controller.abort()
       safeRelease(entry.release)
       if (entry.room) safeRelease(() => service.relay.closeIdleRoom?.(entry.room!))
     }
@@ -237,9 +246,10 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     }
     const generation = owner.generation
     const current = () => sender(event) === owner && owner.generation === generation && allowMethod(owner, method, args)
-    if (method === 'sendDouyinMessage' || method === 'sendHuyaMessage' || method === 'sendPlatformMessage') {
+    if (method === 'sendDouyinMessage' || method === 'sendHuyaMessage' || method === 'sendPlatformMessage' || method === 'setBilibiliDanmakuColor') {
       const isDouyin = method === 'sendDouyinMessage'
       const isHuya = method === 'sendHuyaMessage'
+      const isColorSet = method === 'setBilibiliDanmakuColor'
       const field = args && typeof args === 'object' && !Array.isArray(args)
         ? Object.getOwnPropertyDescriptor(args, 'room') : undefined
       const room = field && 'value' in field ? field.value : undefined
@@ -252,7 +262,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
         return {
           ok: false,
           code: 'invalid-arguments',
-          message: isDouyin ? '抖音发送房间无效' : isHuya ? '虎牙发送房间无效' : '发送房间参数无效',
+          message: isDouyin ? '抖音发送房间无效' : isHuya ? '虎牙发送房间无效' : isColorSet ? '哔哩哔哩颜色房间参数无效' : '发送房间参数无效',
         }
       }
       const selected = sendRoom
@@ -284,9 +294,41 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
             ? '抖音发送结果无法确认，请在官方房间核对。本次不会自动重发。'
             : isHuya
               ? '虎牙发送结果无法确认，请在官方直播间核对。本次不会自动重发。'
-              : '弹幕发送结果无法确认，请在官方直播间核对。本次不会自动重发。',
+              : isColorSet
+                ? '哔哩哔哩弹幕颜色切换失败，请重试。'
+                : '弹幕发送结果无法确认，请在官方直播间核对。本次不会自动重发。',
           detail: diagnosticDetails(error),
         }
+      }
+    }
+    if (method === 'getBilibiliDanmakuColors' || method === 'getHuyaDanmakuColors') {
+      const isHuya = method === 'getHuyaDanmakuColors'
+      const field = args && typeof args === 'object' && !Array.isArray(args)
+        ? Object.getOwnPropertyDescriptor(args, 'room') : undefined
+      const room = field && 'value' in field ? field.value : undefined
+      const validRoom = isHuya ? huyaMessageRoom(room) : bilibiliMessageRoom(room)
+      if (!validRoom) {
+        return { ok: false, code: 'invalid-arguments', message: isHuya ? '虎牙颜色房间参数无效' : '哔哩哔哩颜色房间参数无效' }
+      }
+      if (!allowRoom(owner, room)) return denied()
+      const matched = [...subscriptions.entries()].find(([, entry]) => entry.owner === owner && entry.room === room)
+      if (!matched) {
+        return { ok: false, code: 'room-not-subscribed', message: '请先在当前窗口订阅目标直播间' }
+      }
+      const [subKey, subEntry] = matched
+      const isSubCurrent = () => current() && subscriptions.get(subKey) === subEntry && subEntry.room === room && !subEntry.controller.signal.aborted
+      try {
+        const result = await service.invoke(method, args, Object.freeze({
+          senderId: owner.contents.id,
+          signal: subEntry.controller.signal,
+          isCurrent: isSubCurrent,
+        }))
+        if (!current()) return denied()
+        return isSubCurrent() ? result : cancelled()
+      } catch (error) {
+        if (!current()) return denied()
+        if (!isSubCurrent()) return cancelled()
+        return { ok: false, code: 'internal-error', message: '读取弹幕颜色失败，请稍后重试', detail: diagnosticDetails(error) }
       }
     }
     if (method === 'reconnectDanmaku') {
@@ -355,12 +397,13 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     if (subscriptions.has(key) || ownedCount >= 16) return { ok: false, code: 'subscription-limit', message: '订阅数量超过限制' }
     // Reserve before awaiting identity, so cancellation and duplicate IDs cover pending work.
     const generation = owner.generation
-    const entry: Subscription = { owner, id: subscriptionId, room: null, generation, release: () => {} }
+    const entry: Subscription = { owner, id: subscriptionId, room: null, generation, controller: new AbortController(), release: () => {} }
     subscriptions.set(key, entry)
     syncSendRoom()
     const current = () => subscriptions.get(key) === entry && owner.generation === generation && !owner.navigating && sender(event) === owner
     const discard = () => {
       if (subscriptions.get(key) === entry) subscriptions.delete(key)
+      entry.controller.abort()
       syncSendRoom()
       safeRelease(entry.release)
       safeRelease(syncTaskRoom)
@@ -445,6 +488,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     if (!isPlayer(owner) && (owner.role === 'start' || !options.allowRoom)) return denied()
     const key = keyFor(owner, subscriptionId), entry = subscriptions.get(key)
     subscriptions.delete(key)
+    entry?.controller.abort()
     syncSendRoom()
     safeRelease(entry?.release)
     const room = entry?.room

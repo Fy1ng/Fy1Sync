@@ -1,4 +1,4 @@
-import { parseMessagePayload, unsigned, type GatewayMessage } from './messageProtocol'
+import { parseMessagePayload, unsigned, type DouyuFdmColorEntry, type GatewayMessage } from './messageProtocol'
 
 export interface DouyuAccountRoomState {
   accountId: string
@@ -10,11 +10,13 @@ export interface DouyuAccountRoomState {
   source: 'authenticated-blst-gbi'
 }
 export interface AccountInspection {
-  want: 'balance' | 'fan'
+  want: 'balance' | 'fan' | 'colors'
   complete: boolean
   value: DouyuAccountRoomState
   receivedBalance: boolean
   receivedFan: boolean
+  receivedColors?: boolean
+  colorDetails?: ReadonlyMap<number, DouyuFdmColorEntry> | null
 }
 
 /** Only called after this connection's authenticated login, with its confirmed identity. */

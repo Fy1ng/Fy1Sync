@@ -14,6 +14,8 @@ import { ComposerProvider, useComposer } from './composer'
 import { DOUYU_MUTE_MINUTES } from '../../server/douyu/moderation'
 import { DanmakuActionsProvider, MUTE_MINUTES, useDanmakuActions } from './danmakuActions'
 import { credentialProblem, deliveryText } from './useStudioComposer'
+import { apiClient } from '../app/apiClient'
+import { loadRememberedDanmakuColor, saveRememberedDanmakuColor } from '../core/danmakuColor'
 
 type Handler = (args: unknown) => unknown
 let handlers: Record<string, Handler>
@@ -499,5 +501,23 @@ describe('muting from a danmaku', () => {
     const mutes = calls.filter((call) => call.method === 'muteDouyuUser')
     expect(mutes).toHaveLength(1)
     expect(mutes[0]!.args).toMatchObject({ accountId: 'default', room: '288016', username: '某观众', minutes: 60 })
+  })
+
+  it('clears only the logged-out Douyu account color memory when logging out a non-active account', async () => {
+    window.localStorage.clear()
+    handlers.logoutDouyuAccount = () => ({ activeAccountId: 'default', accounts: ACCOUNTS.accounts })
+    saveRememberedDanmakuColor('douyu', 'default', '288016', 2)
+    saveRememberedDanmakuColor('douyu', 'secondary', '288016', 4)
+
+    renderProbe(await connectedSession())
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('ready'))
+
+    await act(async () => {
+      await apiClient.logoutDouyuAccount('secondary')
+    })
+
+    expect(loadRememberedDanmakuColor('douyu', 'secondary', '288016')).toBeNull()
+    expect(loadRememberedDanmakuColor('douyu', 'default', '288016')).toBe(2)
+    window.localStorage.clear()
   })
 })

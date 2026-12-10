@@ -7,6 +7,7 @@ const windowInstanceId = `${Date.now().toString(36)}-${Math.random().toString(36
 export interface LoginStateChange {
   platforms?: readonly LoginPlatform[]
   action?: 'login' | 'import' | 'logout' | 'account'
+  accountId?: string
 }
 
 interface BroadcastLoginPayload {
@@ -30,11 +31,16 @@ function loginChannel(): BroadcastChannel | null {
   return sharedChannel
 }
 
-export function notifyLoginStateChanged(platforms?: readonly LoginPlatform[], action?: LoginStateChange['action']): void {
+export function notifyLoginStateChanged(
+  platforms?: readonly LoginPlatform[],
+  action?: LoginStateChange['action'],
+  accountId?: string,
+): void {
   if (typeof window === 'undefined') return
   const detail: LoginStateChange = {
     ...(platforms ? { platforms: [...platforms] } : {}),
     ...(action ? { action } : {}),
+    ...(accountId ? { accountId } : {}),
   }
   window.dispatchEvent(new CustomEvent<LoginStateChange>(LOGIN_STATE_CHANGED_EVENT, { detail }))
   try {

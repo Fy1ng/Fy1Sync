@@ -6,7 +6,15 @@ import { HuyaTarsReader, HuyaTarsWriter } from '../platforms/huyaWup'
 import type { WebSocketLike } from '../danmaku/types'
 import fixtures from './fixtures/huya-send-fixtures.json'
 import { HUYA_WS_CMD, MAX_HUYA_COOKIE_BYTES, MAX_HUYA_SEND_FRAME } from './messageProtocol'
-import { buildHuyaWsCookieHeader, HuyaMessageSender, parseHuyaSendRoom, sanitizeHuyaMessageId, type HuyaMessageSenderDependencies } from './messageSender'
+import {
+  buildHuyaNormalRoomColorPalette,
+  buildHuyaWsCookieHeader,
+  HuyaMessageSender,
+  isHuyaFansSignedToday,
+  parseHuyaSendRoom,
+  sanitizeHuyaMessageId,
+  type HuyaMessageSenderDependencies,
+} from './messageSender'
 
 const CHECK_LOGIN_URL = 'https://l.huya.com/udb_web/udbport2.php?m=HuyaLogin&do=checkLogin'
 const CHECK_NICK_URL = 'https://l.huya.com/udb_web/udbport2.php?m=HuyaOutside&do=checkUserNick'
@@ -1241,6 +1249,119 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       slowSender.dispose()
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('verifies Huya normal-room badge/sign-in/superfans color privileges, match-room URL-scoped cookies, and pre-dispatch locked-color blocking', async () => {
+    // 1) Bounded bitmask checks for isHuyaFansSignedToday (1..64, out-of-range rejected, bit 63 signed int64 safe).
+    expect(isHuyaFansSignedToday(0, 1, 1n)).toBe(true)
+    expect(isHuyaFansSignedToday(0, 2, 1n)).toBe(false)
+    expect(isHuyaFansSignedToday(0, 64, -0x8000_0000_0000_0000n)).toBe(true)
+    expect(isHuyaFansSignedToday(0, 0, 1n)).toBe(false)
+    expect(isHuyaFansSignedToday(0, 65, -1n)).toBe(false)
+    expect(isHuyaFansSignedToday(-1, 1, 1n)).toBe(false)
+
+    // 2) Normal room evaluation merges usingBadge when badgeCate === 1 and evaluates all 10 official colors.
+    const normalPalette = buildHuyaNormalRoomColorPalette('huya:660000', {
+      roomBadgeId: 5001n,
+      usingBadgeId: 9001n,
+      badges: [
+        { badgeId: 5001n, badgeLevel: 2, vFlag: 0, badgeCate: 0, sfFlag: 0, sfVariety: 0 },
+        { badgeId: 9001n, badgeLevel: 10, vFlag: 0, badgeCate: 1, sfFlag: 1, sfVariety: 0 },
+      ],
+      fansSignCode: 0,
+      fansSignPos: 3,
+      fansSignFlag: 4n,
+    }, 10_000)
+    expect(normalPalette.options.filter(item => item.unlocked).map(item => item.value)).toEqual([
+      -1, 0x66ff99, 0xccff66, 0x22cece, 0xff706e, 0x85c4ff, 0xff6699,
+    ])
+    expect(normalPalette.options.find(item => item.value === 0xffcc00)?.unlocked).toBe(false)
+    expect(normalPalette.options.find(item => item.value === 0xaa68ff)?.unlocked).toBe(false)
+
+    // 3) Match room: queryTeamMedalConfig is sent WITHOUT cookies; queryUserTeamMedalList uses URL-scoped match.huya.com cookies.
+    const requestedCookieUrls: string[] = []
+    let matchCookieMode: 'valid' | 'missing' = 'valid'
+    let configHadCookie = false
+    const matchFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input)
+      if (url === CHECK_LOGIN_URL) return Response.json({ isLogined: true, uid: '54321', userNick: '虎牙观众' })
+      if (url === ROOM_URL) return new Response(ROOM_HTML)
+      if (url.startsWith('https://match.huya.com/match/teambadge/queryTeamMedalConfig')) {
+        configHadCookie = new Headers(init?.headers).has('cookie')
+        return Response.json({
+          status: 200,
+          data: { matchId: 888, colourLevelInfo: { '6750105': 1, '16738740': 6 } },
+        })
+      }
+      if (url.startsWith('https://match.huya.com/match/teambadge/queryUserTeamMedalList')) {
+        return Response.json({ status: 200, data: [{ level: 3 }] })
+      }
+      throw new Error(`Unexpected URL ${url}`)
+    })
+    const ws = createMockSocket(({ emit }) => (parsed) => {
+      if (parsed.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+        queueMicrotask(() => emit('message', { data: verifyRspFrame(0) }))
+      } else if (parsed.cmd === HUYA_WS_CMD.WUP_REQ && parsed.requestId) {
+        queueMicrotask(() => emit('message', { data: sendRspFrame({ requestId: parsed.requestId!, rpcCode: 0, status: 0 }) }))
+      }
+    })
+    const { sender } = createSender({
+      fetchImpl: matchFetch,
+      createSocket: ws.factory,
+      cookieHeader: async url => {
+        requestedCookieUrls.push(url)
+        if (url.startsWith('https://match.huya.com/')) {
+          return matchCookieMode === 'valid' ? AUTH_COOKIE : ''
+        }
+        return AUTH_COOKIE
+      },
+    })
+
+    const matchPalette = await sender.getDanmakuColors('huya:660000')
+    expect(configHadCookie).toBe(false)
+    expect(requestedCookieUrls.some(url => url.startsWith('https://match.huya.com/match/teambadge/queryUserTeamMedalList?matchId=888'))).toBe(true)
+    expect(matchPalette.verified).toBe(true)
+    expect(matchPalette.options.find(item => item.value === 6750105)?.unlocked).toBe(true)
+    expect(matchPalette.options.find(item => item.value === 16738740)?.unlocked).toBe(false)
+
+    // Pre-dispatch fail-closed when fresh verified cache proves color is locked.
+    const blockedSend = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '未解锁颜色', color: 16738740 })
+    expect(blockedSend).toMatchObject({ status: 'failed', diagnostic: { reason: 'color-not-unlocked' } })
+    expect(ws.sent).toHaveLength(0)
+
+    // Unlocked color dispatches cleanly.
+    const okSend = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '赛事弹幕', color: 6750105 })
+    expect(okSend.status).toBe('accepted')
+    expect(ws.sent.filter(item => item.cmd === HUYA_WS_CMD.WUP_REQ)).toHaveLength(1)
+
+    // Missing match.huya.com scoped cookie degrades cleanly to unverified palette without leaking checkLogin cookie.
+    matchCookieMode = 'missing'
+    const degraded = await sender.getDanmakuColors('huya:660000', undefined, true)
+    expect(degraded.verified).toBe(false)
+    expect(degraded.options.filter(item => item.unlocked).map(item => item.value)).toEqual([-1])
+    sender.dispose()
+
+    // Transient 503 OR incomplete match payload (positive matchId without colourLevelInfo) returns unverified palette without opening WS.
+    for (const badConfigResp of [
+      () => new Response('service unavailable', { status: 503 }),
+      () => Response.json({ status: 200, data: { matchId: 123 } }),
+    ]) {
+      const failingConfigFetch = vi.fn<typeof fetch>(async (input) => {
+        const url = String(input)
+        if (url === CHECK_LOGIN_URL) return Response.json({ isLogined: true, uid: '54321', userNick: '虎牙观众' })
+        if (url === ROOM_URL) return new Response(ROOM_HTML)
+        if (url.startsWith('https://match.huya.com/match/teambadge/queryTeamMedalConfig')) {
+          return badConfigResp()
+        }
+        throw new Error(`Unexpected URL ${url}`)
+      })
+      const failWs = createMockSocket(() => () => {})
+      const { sender: failSender } = createSender({ fetchImpl: failingConfigFetch, createSocket: failWs.factory })
+      const failedPalette = await failSender.getDanmakuColors('huya:660000')
+      expect(failedPalette.verified).toBe(false)
+      expect(failWs.factory).not.toHaveBeenCalled()
+      failSender.dispose()
     }
   })
 })

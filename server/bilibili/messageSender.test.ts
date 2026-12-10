@@ -458,4 +458,229 @@ describe('BilibiliMessageSender', () => {
     const validBigSend = await bigSender.send({ room: 'bilibili:600001', text: '64位账号正常发送', expectedUid: bigUid })
     expect(validBigSend.status).toBe('accepted')
   })
+
+  it('parses GetDMConfigByGroup with 6-digit hex zero-padding, syncs AjaxSetConfig under the shared write lock, and invalidates dirty colors on timeout', async () => {
+    let now = 1_700_000_000_000
+    let failSetConfigAfterDispatch = false
+    let rejectColorLocked = false
+    const configCalls: Array<{ roomId: string; color: string }> = []
+    const sendCalls: Array<{ msg: string; color: string }> = []
+    let holdFirstSend: (() => void) | null = null
+
+    const sender = createSender({
+      now: () => now,
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.includes('/nav')) return Response.json(NAV_OK)
+        if (url.includes('getInfoByUser')) {
+          return Response.json({ code: 0, data: { property: { danmu: { length: 30, color: 16777215 } } } })
+        }
+        if (url.includes('GetDMConfigByGroup')) {
+          return Response.json({
+            code: 0,
+            data: {
+              group: [
+                {
+                  name: '航',
+                  sort: 2,
+                  color: [
+                    { name: '大航海粉', color: '16738740', color_hex: 'ff69b4', status: 0 },
+                  ],
+                },
+                {
+                  name: '普',
+                  sort: 1,
+                  color: [
+                    { name: '白色', color: '16777215', color_hex: 'ffffff', status: 1 },
+                    { name: '青色', color: '65532', color_hex: 'fffc', status: 1 },
+                  ],
+                },
+              ],
+            },
+          })
+        }
+        if (url.includes('AjaxSetConfig')) {
+          const params = new URLSearchParams(String(init?.body ?? ''))
+          configCalls.push({ roomId: params.get('room_id') ?? '', color: params.get('color') ?? '' })
+          if (failSetConfigAfterDispatch) {
+            throw new Error('simulated network drop after dispatch')
+          }
+          if (rejectColorLocked) {
+            return Response.json({ code: -500, message: '未解锁' })
+          }
+          return Response.json({ code: 0, message: 'ok', data: {} })
+        }
+        if (url.includes('/msg/send')) {
+          const params = new URLSearchParams(String(init?.body ?? ''))
+          sendCalls.push({ msg: params.get('msg') ?? '', color: params.get('color') ?? '' })
+          if (params.get('msg') === '占位锁') {
+            await new Promise<void>(resolve => { holdFirstSend = resolve })
+          }
+          return Response.json({ code: 0, message: '', msg: '', data: {} })
+        }
+        throw new Error(`Unexpected URL ${url}`)
+      },
+    })
+
+    // 1. GetDMConfigByGroup sorts groups by sort, zero-pads 65532 -> #00fffc, and preserves lock status.
+    const palette = await sender.getDanmakuColors('bilibili:600001')
+    expect(palette.verified).toBe(true)
+    expect(palette.activeColor).toBe(16777215)
+    expect(palette.options.map(item => ({ value: item.value, hex: item.hex, unlocked: item.unlocked }))).toEqual([
+      { value: 16777215, hex: '#ffffff', unlocked: true },
+      { value: 65532, hex: '#00fffc', unlocked: true },
+      { value: 16738740, hex: '#ff69b4', unlocked: false },
+    ])
+
+    // 2. setDanmakuColor posts 0x00fffc without starting a send cooldown; subsequent send reuses cached color cleanly.
+    const setRes = await sender.setDanmakuColor({ room: 'bilibili:600001', expectedUid: '42001', color: 65532 })
+    expect(setRes).toMatchObject({ status: 'succeeded', color: 65532 })
+    expect(configCalls).toEqual([{ roomId: '600001', color: '0x00fffc' }])
+
+    const sendSameColor = await sender.send({ room: 'bilibili:600001', text: '青色弹幕', expectedUid: '42001', color: 65532 })
+    expect(sendSameColor.status).toBe('accepted')
+    expect(configCalls).toHaveLength(1) // Already synced!
+    expect(sendCalls[0]).toEqual({ msg: '青色弹幕', color: '65532' })
+
+    // 3. Shared write lock rejects concurrent setDanmakuColor while send() is in flight.
+    now += 6_000
+    const slowSend = sender.send({ room: 'bilibili:600001', text: '占位锁', expectedUid: '42001', color: 65532 })
+    await vi.waitFor(() => expect(holdFirstSend).not.toBeNull())
+    const concurrentSet = await sender.setDanmakuColor({ room: 'bilibili:600001', expectedUid: '42001', color: 16777215 })
+    expect(concurrentSet.status).toBe('waiting-user')
+    holdFirstSend!()
+    expect((await slowSend).status).toBe('accepted')
+
+    // 4. Uncertain AjaxSetConfig invalidates activeColor so even a default white send forces AjaxSetConfig resync!
+    now += 6_000
+    failSetConfigAfterDispatch = true
+    const uncertainSet = await sender.setDanmakuColor({ room: 'bilibili:600001', expectedUid: '42001', color: 16777215 })
+    expect(uncertainSet.status).toBe('waiting-user')
+    failSetConfigAfterDispatch = false
+    const whiteResyncSend = await sender.send({ room: 'bilibili:600001', text: '恢复白色', expectedUid: '42001', color: 16777215 })
+    expect(whiteResyncSend.status).toBe('accepted')
+    expect(configCalls.at(-1)).toEqual({ roomId: '600001', color: '0xffffff' })
+
+    // 5. Locked color rejection (-500) aborts BEFORE /msg/send.
+    now += 6_000
+    rejectColorLocked = true
+    const sendCountBefore = sendCalls.length
+    const lockedSend = await sender.send({ room: 'bilibili:600001', text: '未解锁粉', expectedUid: '42001', color: 16738740 })
+    expect(lockedSend).toMatchObject({ status: 'failed', diagnostic: { reason: 'color-not-unlocked', platformCode: -500 } })
+    expect(sendCalls).toHaveLength(sendCountBefore)
+  })
+
+  it('scopes Bilibili color cookies strictly by URL path, omits activeColor from state(), and never lets GET clear dirty writes', async () => {
+    let now = 5_000_000
+    const seenCookies: Array<{ url: string; cookie: string }> = []
+    let failSetAfterDispatch = false
+    let xliveMissingCsrf = false
+    const configCalls: string[] = []
+    const sender = createSender({
+      now: () => now,
+      cookie: async (url) => {
+        if (url.includes('/msg/send')) {
+          return 'SESSDATA=secret-sess; DedeUserID=42001; bili_jct=csrf-tok; msg_only=path-scoped-secret'
+        }
+        if (url.includes('/xlive/')) {
+          return xliveMissingCsrf
+            ? 'SESSDATA=secret-sess; DedeUserID=42001'
+            : 'SESSDATA=secret-sess; DedeUserID=42001; bili_jct=csrf-tok'
+        }
+        return 'SESSDATA=secret-sess; DedeUserID=42001; bili_jct=csrf-tok'
+      },
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        seenCookies.push({ url, cookie: new Headers(init?.headers).get('cookie') ?? '' })
+        if (url.includes('/nav')) return Response.json(NAV_OK)
+        if (url.includes('getInfoByUser')) {
+          return Response.json({ code: 0, data: { property: { danmu: { length: 30, color: 16777215 } } } })
+        }
+        if (url.includes('GetDMConfigByGroup')) {
+          return Response.json({
+            code: 0,
+            data: {
+              group: [{
+                name: '普',
+                sort: 1,
+                color: [
+                  { name: '白色', color: '16777215', color_hex: 'ffffff', status: 1 },
+                  { name: '青色', color: '65532', color_hex: '00fffc', status: 1 },
+                ],
+              }],
+            },
+          })
+        }
+        if (url.includes('AjaxSetConfig')) {
+          const params = new URLSearchParams(String(init?.body ?? ''))
+          configCalls.push(params.get('color') ?? '')
+          if (failSetAfterDispatch) throw new Error('post-dispatch-timeout')
+          return Response.json({ code: 0, message: 'ok', data: {} })
+        }
+        if (url.includes('/msg/send')) return Response.json({ code: 0, message: '', msg: '', data: {} })
+        throw new Error(`Unexpected URL ${url}`)
+      },
+    })
+
+    // 1) state() never exposes room activeColor (prevents start-window bypass).
+    const state = await sender.state('bilibili:600001')
+    expect(state.maxLength).toBe(30)
+    expect('activeColor' in state).toBe(false)
+
+    // 2) /xlive/ requests never receive /msg/send-scoped cookies.
+    const palette = await sender.getDanmakuColors('bilibili:600001')
+    expect(palette.verified).toBe(true)
+    expect(palette.activeColor).toBe(16777215)
+    expect(seenCookies.filter(item => item.url.includes('/xlive/')).every(item => !item.cookie.includes('msg_only'))).toBe(true)
+
+    // 3) Uncertain AjaxSetConfig stays dirty even if a concurrent/subsequent GET getInfoByUser returns old white
+    //    AND when /msg/send and /xlive/ have distinct path-scoped bili_jct cookies (nav has no bili_jct);
+    //    palette omits activeColor while dirty, and next default-white send STILL resyncs AjaxSetConfig(0xffffff).
+    failSetAfterDispatch = true
+    const uncertain = await sender.setDanmakuColor({ room: 'bilibili:600001', expectedUid: '42001', color: 65532 })
+    expect(uncertain.status).toBe('waiting-user')
+    failSetAfterDispatch = false
+    await sender.state('bilibili:600001', undefined, true)
+    const dirtyPalette = await sender.getDanmakuColors('bilibili:600001')
+    expect(dirtyPalette.activeColor).toBeUndefined()
+    const afterGetSend = await sender.send({ room: 'bilibili:600001', expectedUid: '42001', text: '默认白恢复' })
+    expect(afterGetSend.status).toBe('accepted')
+    expect(configCalls).toEqual(['0x00fffc', '0xffffff'])
+
+    // 4) Missing bili_jct on /xlive/ path blocks setDanmakuColor without borrowing /msg/send's cookie.
+    xliveMissingCsrf = true
+    const blocked = await sender.setDanmakuColor({ room: 'bilibili:600001', expectedUid: '42001', color: 65532 })
+    expect(blocked.status).toBe('waiting-user')
+    expect(configCalls).toHaveLength(2)
+
+    // 5) Distinct path-scoped bili_jct between /msg/send and /xlive/ (with nav omitting bili_jct) still shares dirty tracking.
+    const splitCsrfConfigs: Array<{ color: string; csrf: string }> = []
+    let failSplitOnce = true
+    const splitSender = createSender({
+      now: () => now,
+      cookie: async (url) => {
+        if (url.includes('/nav')) return 'SESSDATA=secret-sess; DedeUserID=42001'
+        if (url.includes('/msg/send')) return 'SESSDATA=secret-sess; DedeUserID=42001; bili_jct=send-csrf'
+        return 'SESSDATA=secret-sess; DedeUserID=42001; bili_jct=xlive-csrf'
+      },
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.includes('/nav')) return Response.json(NAV_OK)
+        if (url.includes('AjaxSetConfig')) {
+          const params = new URLSearchParams(String(init?.body ?? ''))
+          splitCsrfConfigs.push({ color: params.get('color') ?? '', csrf: params.get('csrf') ?? '' })
+          if (failSplitOnce) { failSplitOnce = false; throw new Error('timeout-after-dispatch') }
+          return Response.json({ code: 0, message: 'ok', data: {} })
+        }
+        if (url.includes('/msg/send')) return Response.json({ code: 0, message: '', msg: '', data: {} })
+        throw new Error(`Unexpected URL ${url}`)
+      },
+    })
+    expect((await splitSender.setDanmakuColor({ room: 'bilibili:600001', expectedUid: '42001', color: 65532 })).status).toBe('waiting-user')
+    expect((await splitSender.send({ room: 'bilibili:600001', expectedUid: '42001', text: '路径CSRF隔离恢复' })).status).toBe('accepted')
+    expect(splitCsrfConfigs).toEqual([
+      { color: '0x00fffc', csrf: 'xlive-csrf' },
+      { color: '0xffffff', csrf: 'xlive-csrf' },
+    ])
+  })
 })

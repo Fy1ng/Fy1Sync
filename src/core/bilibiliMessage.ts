@@ -1,5 +1,7 @@
 /** Plain-text Bilibili live danmaku contracts and validation. No gifts, SC, scheduling or automatic retries. */
+import { BILIBILI_DEFAULT_COLOR, isValidRgb24Color } from './danmakuColor'
 
+export { BILIBILI_DEFAULT_COLOR }
 export const BILIBILI_MESSAGE_DEFAULT_LIMIT = 20
 export const BILIBILI_MESSAGE_HARD_LIMIT = 500
 export const BILIBILI_SEND_COOLDOWN_MS = 5_000
@@ -40,6 +42,21 @@ export interface PlatformMessageInput {
   reply?: BilibiliMessageReply
   /** `1` for Bilibili whole-image emote (`msg` holds `emoticon_unique`). */
   dmType?: 1
+  /** Optional 24-bit RGB danmaku color (`0..0xffffff`), omitted or `16777215` for default white. */
+  color?: number
+}
+
+export interface BilibiliSetColorInput {
+  room: string
+  expectedUid: string
+  color: number
+}
+
+export interface BilibiliSetColorOutcome {
+  status: 'succeeded' | 'waiting-user' | 'failed'
+  color?: number
+  message: string
+  detail?: import('./errorDetails').ErrorDetails
 }
 
 export interface PlatformMessageOutcome {
@@ -57,6 +74,7 @@ export interface PlatformMessageOutcome {
       | 'login-required'
       | 'csrf-invalid'
       | 'length-exceeded'
+      | 'color-not-unlocked'
       | 'platform-rejected'
       | 'http-rejected'
       | 'invalid-receipt'
@@ -96,6 +114,11 @@ export function bilibiliEmoteUnique(value: unknown): string | null {
 
 export function bilibiliMessageRoom(value: unknown): value is string {
   return typeof value === 'string' && /^bilibili:[1-9]\d{0,11}$/.test(value)
+}
+
+export function bilibiliMessageColor(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined
+  return isValidRgb24Color(value) ? value : null
 }
 
 export function bilibiliMessageReply(value: unknown): BilibiliMessageReply | null | undefined {

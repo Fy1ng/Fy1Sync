@@ -466,6 +466,28 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       }
     }
 
+    const onScroll = (event: Event): void => {
+      const host = visibleHost ?? activeHost
+      if (!host) return
+      const target = event.target
+      // Ignore unrelated background scrollers (e.g. live chat auto-scroll while hovering controls)
+      // so they neither kill the active tooltip nor restore native `title` under a stationary cursor.
+      const affectsHost = target === doc
+        || target === doc.documentElement
+        || target === doc.body
+        || (isElementNode(target) && target.contains(host))
+      if (!affectsHost) return
+      activeHost = null
+      hide(true)
+    }
+
+    const onWheel = (): void => {
+      if (visibleHost !== null || showTimer !== null) {
+        clearShowTimer()
+        hide(true)
+      }
+    }
+
     const onToggle = (event: Event): void => {
       if (event.target === tip) return
       if (visibleHost !== null || showTimer !== null) {
@@ -484,8 +506,8 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
     doc.addEventListener('focusin', onFocusIn, true)
     doc.addEventListener('focusout', onFocusOut, true)
     doc.addEventListener('keydown', onKeyDown, true)
-    doc.addEventListener('wheel', onDismiss, { capture: true, passive: true })
-    doc.addEventListener('scroll', onDismiss, { capture: true, passive: true })
+    doc.addEventListener('wheel', onWheel, { capture: true, passive: true })
+    doc.addEventListener('scroll', onScroll, { capture: true, passive: true })
     doc.addEventListener('toggle', onToggle, true)
     doc.addEventListener('fullscreenchange', onDismiss)
     doc.addEventListener('mouseleave', onDismiss)
@@ -500,8 +522,8 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       doc.removeEventListener('focusin', onFocusIn, true)
       doc.removeEventListener('focusout', onFocusOut, true)
       doc.removeEventListener('keydown', onKeyDown, true)
-      doc.removeEventListener('wheel', onDismiss, true)
-      doc.removeEventListener('scroll', onDismiss, true)
+      doc.removeEventListener('wheel', onWheel, true)
+      doc.removeEventListener('scroll', onScroll, true)
       doc.removeEventListener('toggle', onToggle, true)
       doc.removeEventListener('fullscreenchange', onDismiss)
       doc.removeEventListener('mouseleave', onDismiss)

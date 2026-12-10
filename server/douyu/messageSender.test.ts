@@ -879,3 +879,114 @@ describe('structured diagnostics, awaitingRoomEcho gating, and nextAllowedAt que
     expect((result.detail as Record<string, unknown> | undefined)?.awaitingRoomEcho).not.toBe(true)
   })
 })
+
+describe('douyu danmaku color inspection, preemption, and malformed fdm isolation', () => {
+  it('reads verified room color palette via inspectColors, caches it, and clears cache on invalidateAccount', async () => {
+    const { sender, sockets } = setup({
+      palette: [{ col: 1, ul: 1, ubl: 3 }, { col: 2, ul: 0, ubl: 6 }],
+    })
+    const first = await sender.inspectColors(input.accountId, input.room, signal())
+    expect(first.verified).toBe(true)
+    expect(first.options.find(item => item.value === 0)).toMatchObject({ unlocked: true, hex: '#ffffff' })
+    expect(first.options.find(item => item.value === 1)).toMatchObject({ unlocked: true, hex: '#ff0000' })
+    expect(first.options.find(item => item.value === 2)).toMatchObject({ unlocked: false, hint: '需本房间粉丝牌 6 级' })
+    expect(sockets).toHaveLength(1)
+    expect(sockets[0]!.messages).toEqual([])
+
+    // Cached read avoids opening another gateway socket.
+    const cached = await sender.inspectColors(input.accountId, input.room, signal())
+    expect(cached).toEqual(first)
+    expect(sockets).toHaveLength(1)
+
+    // Invalidating the account forces a fresh read.
+    sender.invalidateAccount(input.accountId)
+    await sender.inspectColors(input.accountId, input.room, signal())
+    expect(sockets).toHaveLength(2)
+  })
+
+  it('lets explicit send() preempt an in-flight inspectColors() and cleanly release the gatewayCoordinator lease', async () => {
+    fakeClock()
+    const coordinator = new DouyuGatewayCoordinator()
+    const { sender, sockets } = setup({
+      // Hold back fdm on the first socket so inspectColors stays waiting while send() arrives.
+      palette: undefined,
+    }, { gatewayCoordinator: coordinator, colorInspectFallbackMs: 5_000 })
+
+    const inspecting = sender.inspectColors(input.accountId, input.room, signal())
+    await flush()
+    expect(sockets).toHaveLength(1)
+
+    // User sends default white while inspectColors is still waiting for fdm.
+    const sendPromise = sender.send(input, signal())
+    const [inspectOutcome, sendOutcome] = await Promise.allSettled([inspecting, sendPromise])
+    expect(inspectOutcome.status).toBe('rejected')
+    expect(sendOutcome).toMatchObject({ status: 'fulfilled', value: { status: 'succeeded' } })
+    expect(sockets).toHaveLength(2)
+    expect(sockets[0]!.messages).toEqual([])
+    expect(sockets[1]!.messages).toHaveLength(1)
+    coordinator.dispose()
+  })
+
+  it('tolerates a malformed fdm frame on default color=0 sends while still rejecting it on colored sends', async () => {
+    const rawFrame = (payload: string): Buffer => {
+      const body = Buffer.from(`${payload}\0`, 'utf8')
+      const header = Buffer.alloc(12)
+      header.writeUInt32LE(body.length + 8, 0)
+      header.writeUInt32LE(body.length + 8, 4)
+      header.writeUInt16LE(690, 8)
+      return Buffer.concat([header, body])
+    }
+    const malformedScenario: Scenario = {
+      onSend: (message, socket) => {
+        if (message.type === 'loginreq') {
+          queueMicrotask(() => socket.emit('message', { data: rawFrame('type@=fdm/list@=bad@X/') }))
+        }
+      },
+    }
+    const { sender } = setup(malformedScenario)
+    expect(await sender.send({ ...input, color: 0 }, signal())).toMatchObject({ status: 'succeeded' })
+
+    const { sender: coloredSender } = setup(malformedScenario)
+    expect(await coloredSender.send({ ...input, color: 2 }, signal())).toMatchObject({ status: 'failed' })
+  })
+
+  it('returns an unverified, uncached palette when initcl arrives without fdm before fallback timeout', async () => {
+    fakeClock()
+    const { sender, sockets } = setup({}, { colorInspectFallbackMs: 500 })
+    const pending = sender.inspectColors(input.accountId, input.room, signal())
+    await flush()
+    await vi.advanceTimersByTimeAsync(500)
+    const palette = await pending
+    expect(palette.verified).toBe(false)
+    expect(palette.options.filter(item => item.unlocked).map(item => item.value)).toEqual([0])
+    expect(sockets).toHaveLength(1)
+
+    // Unverified timeout result is NOT cached: a subsequent call performs a fresh inspection.
+    const secondPending = sender.inspectColors(input.accountId, input.room, signal())
+    await flush()
+    await vi.advanceTimersByTimeAsync(500)
+    expect((await secondPending).verified).toBe(false)
+    expect(sockets).toHaveLength(2)
+  })
+
+  it('gives waiting send() strict priority over a queued room-B inspectColors() when room-A teardown completes', async () => {
+    fakeClock()
+    const { sender, sockets } = setup({
+      palette: undefined,
+    }, { colorInspectFallbackMs: 5_000 })
+
+    // Room A color inspect is active and holding the account lock.
+    const inspectRoomA = sender.inspectColors(input.accountId, '999999', signal())
+    await flush()
+    expect(sockets).toHaveLength(1)
+
+    // User switches to room B (queues inspectColors(B) waiting on room A's `done`) AND sends in room B.
+    const inspectRoomB = sender.inspectColors(input.accountId, input.room, signal())
+    const sendRoomB = sender.send(input, signal())
+
+    const [aRes, bInspectRes, bSendRes] = await Promise.allSettled([inspectRoomA, inspectRoomB, sendRoomB])
+    expect(aRes.status).toBe('rejected')
+    expect(bInspectRes.status).toBe('rejected')
+    expect(bSendRes).toMatchObject({ status: 'fulfilled', value: { status: 'succeeded' } })
+  })
+})

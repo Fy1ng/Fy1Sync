@@ -19,7 +19,9 @@ import {
 import type { HuyaSendCredentialSnapshot } from '../../electron/cookies'
 import { loginIdentityUrl, parseLoginIdentity } from '../../electron/loginIdentity'
 import {
+  HUYA_DEFAULT_COLOR,
   HUYA_SEND_COOLDOWN_MS,
+  huyaMessageColor,
   huyaMessageRoom,
   huyaMessageText,
   type HuyaMessageInput,
@@ -27,17 +29,33 @@ import {
   type HuyaSendState,
 } from '../../src/core/huyaMessage'
 import {
+  HUYA_NORMAL_COLOR_DEFINITIONS,
+  buildDefaultDanmakuColorPalette,
+  isValidRgb24Color,
+  rgbIntToHex,
+  type DanmakuColorOption,
+  type DanmakuColorPalette,
+} from '../../src/core/danmakuColor'
+import {
   decodeHuyaSendFrame,
+  encodeHuyaGetBadgeItemRequest,
+  encodeHuyaGetFansSignRequest,
+  encodeHuyaQueryBadgeInfoListRequest,
   encodeHuyaSendMessageRequest,
   encodeHuyaVerifyCookieRequest,
   HUYA_WS_URL,
   MAX_HUYA_COOKIE_BYTES,
   MAX_HUYA_SEND_FRAME,
+  type HuyaBadgeInfo,
   type HuyaSendFrame,
 } from './messageProtocol'
 
 const ORIGIN = 'https://www.huya.com'
 const SEND_COOKIE_URL = 'https://cdnws.api.huya.com/'
+const MATCH_MEDAL_CONFIG_URL = 'https://match.huya.com/match/teambadge/queryTeamMedalConfig'
+const MATCH_USER_MEDAL_LIST_URL = 'https://match.huya.com/match/teambadge/queryUserTeamMedalList'
+const COLOR_PALETTE_CACHE_MS = 120_000
+const MAX_COLOR_PALETTES = 64
 const CHECK_LOGIN_URL = loginIdentityUrl('huya')
 const CHECK_NICK_URL = 'https://l.huya.com/udb_web/udbport2.php?m=HuyaOutside&do=checkUserNick'
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36'
@@ -1872,6 +1890,171 @@ interface LastAuthenticatedEntry {
   value: HuyaSendState
 }
 
+export interface HuyaNormalPrivilegeSnapshot {
+  roomBadgeId: bigint
+  usingBadgeId: bigint
+  badges: readonly HuyaBadgeInfo[]
+  fansSignCode: number
+  fansSignPos: number
+  fansSignFlag: bigint
+}
+
+/** Bounded 64-bit bitmask check for Huya daily fans sign-in (`iPos` is 1-based day index). */
+export function isHuyaFansSignedToday(code: number, pos: number, signInFlag: bigint): boolean {
+  if (code !== 0 || !Number.isInteger(pos) || pos < 1 || pos > 64) return false
+  const mask = 1n << BigInt(pos - 1)
+  return (BigInt.asUintN(64, signInFlag) & mask) !== 0n
+}
+
+export function buildHuyaNormalRoomColorPalette(
+  room: string,
+  privileges: HuyaNormalPrivilegeSnapshot,
+  checkedAt: number,
+): DanmakuColorPalette {
+  const normalBadge = privileges.roomBadgeId > 0n
+    ? privileges.badges.find(item => item.badgeId === privileges.roomBadgeId)
+    : undefined
+  const usingBadge = privileges.usingBadgeId > 0n
+    ? privileges.badges.find(item => item.badgeId === privileges.usingBadgeId)
+    : undefined
+  const mergeUsing = usingBadge?.badgeCate === 1
+  const badgeLevel = mergeUsing
+    ? Math.max(normalBadge?.badgeLevel ?? 0, usingBadge.badgeLevel)
+    : (normalBadge?.badgeLevel ?? 0)
+  const sfFlag = mergeUsing
+    ? Math.max(normalBadge?.sfFlag ?? 0, usingBadge.sfFlag)
+    : (normalBadge?.sfFlag ?? 0)
+  const sfVariety = mergeUsing
+    ? Math.max(normalBadge?.sfVariety ?? 0, usingBadge.sfVariety)
+    : (normalBadge?.sfVariety ?? 0)
+  const vFlag = mergeUsing
+    ? Math.max(normalBadge?.vFlag ?? 0, usingBadge.vFlag)
+    : (normalBadge?.vFlag ?? 0)
+  const isSuperFansPlus = sfVariety === 1
+  const signedToday = isHuyaFansSignedToday(privileges.fansSignCode, privileges.fansSignPos, privileges.fansSignFlag)
+
+  const options: DanmakuColorOption[] = HUYA_NORMAL_COLOR_DEFINITIONS.map(def => {
+    let unlocked = false
+    if (def.kind === 'default') unlocked = true
+    else if (def.kind === 'badge') unlocked = badgeLevel >= (def.minLevel ?? 1) || isSuperFansPlus
+    else if (def.kind === 'signin') unlocked = signedToday || isSuperFansPlus
+    else if (def.kind === 'superfans') unlocked = sfFlag > 0 || vFlag === 1 || isSuperFansPlus
+    else if (def.kind === 'superfans-plus') unlocked = isSuperFansPlus
+    return {
+      value: def.value,
+      name: def.name,
+      hex: def.hex,
+      unlocked,
+      group: def.group,
+      ...(!unlocked && def.lockedHint ? { hint: def.lockedHint } : {}),
+    }
+  })
+
+  return {
+    platform: 'huya',
+    room,
+    verified: true,
+    defaultColor: HUYA_DEFAULT_COLOR,
+    options,
+    checkedAt,
+  }
+}
+
+interface HuyaMatchMedalConfig {
+  matchId: number
+  colors: Array<{ color: number; requiredLevel: number }>
+}
+
+export function parseHuyaTeamMedalConfig(raw: unknown): HuyaMatchMedalConfig | null {
+  const root = record(raw)
+  if (root.status !== 200) return null
+  const data = record(root.data)
+  const matchId = typeof data.matchId === 'number' && Number.isSafeInteger(data.matchId) && data.matchId > 0
+    ? data.matchId
+    : typeof data.matchId === 'string' && /^[1-9]\d{0,15}$/.test(data.matchId)
+      ? Number(data.matchId)
+      : 0
+  if (!Number.isSafeInteger(matchId) || matchId <= 0) return null
+  const colourLevelInfo = record(data.colourLevelInfo)
+  const entries: Array<{ color: number; requiredLevel: number }> = []
+  const seen = new Set<number>()
+  for (const [rawKey, rawLevel] of Object.entries(colourLevelInfo)) {
+    if (entries.length >= 32) break
+    if (!/^\d{1,8}$/.test(rawKey)) continue
+    const color = Number(rawKey)
+    if (!isValidRgb24Color(color) || seen.has(color)) continue
+    const requiredLevel = typeof rawLevel === 'number' && Number.isSafeInteger(rawLevel) && rawLevel >= 0
+      ? rawLevel
+      : typeof rawLevel === 'string' && /^\d{1,4}$/.test(rawLevel)
+        ? Number(rawLevel)
+        : null
+    if (requiredLevel === null) continue
+    seen.add(color)
+    entries.push({ color, requiredLevel })
+  }
+  if (entries.length === 0) return null
+  entries.sort((a, b) => (a.requiredLevel !== b.requiredLevel ? a.requiredLevel - b.requiredLevel : a.color - b.color))
+  return { matchId, colors: entries }
+}
+
+type HuyaTeamMedalConfigResult =
+  | { kind: 'match'; config: HuyaMatchMedalConfig }
+  | { kind: 'not-match' }
+  | { kind: 'error' }
+
+function classifyHuyaTeamMedalConfig(raw: unknown): HuyaTeamMedalConfigResult {
+  if (!isPlainObject(raw)) return { kind: 'error' }
+  const root = record(raw)
+  if (root.status !== 200) return { kind: 'error' }
+  if (root.data === null || root.data === undefined) return { kind: 'not-match' }
+  if (!isPlainObject(root.data)) return { kind: 'error' }
+  const data = record(root.data)
+  const rawMatchId = data.matchId
+  const noMatch = rawMatchId === undefined || rawMatchId === null || rawMatchId === 0 || rawMatchId === '0' || rawMatchId === ''
+  if (noMatch) return { kind: 'not-match' }
+  const config = parseHuyaTeamMedalConfig(raw)
+  return config ? { kind: 'match', config } : { kind: 'error' }
+}
+
+export function parseHuyaUserTeamMedalLevel(raw: unknown): number | null {
+  const root = record(raw)
+  if (root.status !== 200) return null
+  const data = root.data
+  const list: unknown[] = Array.isArray(data)
+    ? data
+    : isPlainObject(data)
+      ? (Array.isArray(data.list)
+        ? data.list
+        : Array.isArray(data.medalList)
+          ? data.medalList
+          : Array.isArray(data.userTeamMedalList)
+            ? data.userTeamMedalList
+            : [data])
+      : []
+  let maxLevel = 0
+  for (const rawItem of list.slice(0, 128)) {
+    const item = record(rawItem)
+    const candidate = item.level ?? item.iLevel ?? item.badgeLevel ?? item.medalLevel
+    const parsed = typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate >= 0
+      ? candidate
+      : typeof candidate === 'string' && /^\d{1,4}$/.test(candidate)
+        ? Number(candidate)
+        : 0
+    if (parsed > maxLevel) maxLevel = parsed
+  }
+  return maxLevel
+}
+
+interface CachedColorPaletteEntry {
+  room: string
+  authentication: string
+  revision: number
+  authGeneration: number
+  credentialRevision: number
+  expiresAt: number
+  palette: DanmakuColorPalette
+}
+
 interface CachedStateEntry {
   authentication: string
   revision: number
@@ -1899,6 +2082,8 @@ export class HuyaMessageSender {
   private cachedState: CachedStateEntry | null = null
   private readingState: ReadingStateOwner | null = null
   private activeNicknameEnhancement: AbortController | null = null
+  private readonly colorPalettes = new Map<string, CachedColorPaletteEntry>()
+  private readonly activeColorReads = new Set<AbortController>()
 
   constructor(private readonly deps: HuyaMessageSenderDependencies) {
     this.now = deps.now ?? Date.now
@@ -1962,6 +2147,9 @@ export class HuyaMessageSender {
     this.lastVerifiedFingerprint = null
     this.activeNicknameEnhancement?.abort()
     this.activeNicknameEnhancement = null
+    this.colorPalettes.clear()
+    for (const controller of this.activeColorReads) controller.abort()
+    this.activeColorReads.clear()
     if (this.readingState && this.readingState !== options.skipOwner) {
       this.readingState.controller.abort()
       this.readingState = null
@@ -2606,6 +2794,433 @@ export class HuyaMessageSender {
     return this.requestCounter
   }
 
+  private getFreshVerifiedColorPalette(
+    bareRoom: string,
+    authentication: string,
+    revision: number,
+    authGeneration: number,
+    credentialRevision: number,
+  ): DanmakuColorPalette | null {
+    const cached = this.colorPalettes.get(bareRoom)
+    if (!cached) return null
+    if (
+      cached.room !== bareRoom
+      || cached.authentication !== authentication
+      || cached.revision !== revision
+      || cached.authGeneration !== authGeneration
+      || cached.credentialRevision !== credentialRevision
+      || !this.isCredentialRevisionCurrent(cached.credentialRevision)
+      || this.now() >= cached.expiresAt
+      || !cached.palette.verified
+    ) {
+      this.colorPalettes.delete(bareRoom)
+      return null
+    }
+    return structuredClone(cached.palette)
+  }
+
+  private setVerifiedColorPalette(entry: CachedColorPaletteEntry): void {
+    if (this.colorPalettes.size >= MAX_COLOR_PALETTES && !this.colorPalettes.has(entry.room)) {
+      const oldest = this.colorPalettes.keys().next().value
+      if (oldest !== undefined) this.colorPalettes.delete(oldest)
+    }
+    this.colorPalettes.set(entry.room, entry)
+  }
+
+  private async queryNormalPrivilegesOverWebSocket(
+    params: { uid: bigint; cookie: string; guid: string; presenterUid: bigint },
+    signal: AbortSignal,
+    check: () => void,
+  ): Promise<{ stage: 'verify-failed'; validate: number } | { stage: 'ok'; privileges: HuyaNormalPrivilegeSnapshot }> {
+    check()
+    const socket = this.deps.createSocket
+      ? this.deps.createSocket(HUYA_WS_URL)
+      : createNetworkSocket(HUYA_WS_URL, 'huya', {
+        network: this.singleRouteNetwork(),
+        resolve: this.deps.resolve,
+        timeoutMs: WS_TIMEOUT_MS,
+        webSocket: { maxPayloadSize: MAX_HUYA_SEND_FRAME, maxFragments: WS_MAX_FRAGMENTS },
+      })
+    socket.binaryType = 'arraybuffer'
+    let settled = false
+    let phase: 'connecting' | 'verifying' | 'querying' = 'connecting'
+    let cleanupAbort = () => {}
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const clearTimer = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined } }
+
+    const badgeItemReqId = this.nextRequestId()
+    const badgeListReqId = this.nextRequestId()
+    const fansSignReqId = this.nextRequestId()
+
+    let badgeItem: { badgeId: bigint } | null = null
+    let badgeList: { usingBadgeId: bigint; badges: HuyaBadgeInfo[] } | null = null
+    let fansSign: { code: number; pos: number; signInFlag: bigint } | null = null
+
+    try {
+      return await new Promise((resolve, reject) => {
+        const fail = (error: unknown) => {
+          if (settled) return
+          settled = true
+          clearTimer()
+          reject(error instanceof Error ? error : Object.assign(new Error('Huya privilege query failed'), { code: 'huya-ws-error' }))
+        }
+        const finish = (result: { stage: 'verify-failed'; validate: number } | { stage: 'ok'; privileges: HuyaNormalPrivilegeSnapshot }) => {
+          if (settled) return
+          settled = true
+          clearTimer()
+          resolve(result)
+        }
+        const resetTimer = () => {
+          clearTimer()
+          timer = setTimeout(() => fail(Object.assign(new Error('Huya color query timeout'), { code: 'huya-send-timeout' })), WS_TIMEOUT_MS)
+        }
+        const onAbort = () => fail(Object.assign(new Error('Color query aborted'), { code: 'huya-send-aborted' }))
+        if (signal.aborted) { onAbort(); return }
+        signal.addEventListener('abort', onAbort, { once: true })
+        cleanupAbort = () => signal.removeEventListener('abort', onAbort)
+        resetTimer()
+
+        socket.addEventListener('open', () => {
+          if (settled) return
+          try {
+            check()
+            phase = 'verifying'
+            resetTimer()
+            socket.send(encodeHuyaVerifyCookieRequest({ uid: params.uid, cookie: params.cookie, guid: params.guid }))
+          } catch (error) {
+            fail(error)
+          }
+        })
+
+        let queue = Promise.resolve()
+        socket.addEventListener('message', (event: { data?: unknown }) => {
+          if (settled) return
+          queue = queue.then(async () => {
+            if (settled) return
+            const bytes = await toBytes(event.data)
+            if (settled) return
+            const frame = decodeHuyaSendFrame(bytes)
+            if (frame.kind === 'other' || frame.kind === 'empty') return
+            if (frame.kind === 'invalid') {
+              fail(Object.assign(new Error('Invalid Huya response frame'), { code: 'huya-invalid-frame' }))
+              return
+            }
+            if (phase === 'verifying') {
+              if (frame.kind !== 'verify-cookie') return
+              if (frame.validate !== 0) {
+                finish({ stage: 'verify-failed', validate: frame.validate })
+                return
+              }
+              check()
+              phase = 'querying'
+              resetTimer()
+              socket.send(encodeHuyaGetBadgeItemRequest({
+                uid: params.uid,
+                cookie: params.cookie,
+                guid: params.guid,
+                presenterUid: params.presenterUid,
+                requestId: badgeItemReqId,
+              }))
+              socket.send(encodeHuyaQueryBadgeInfoListRequest({
+                uid: params.uid,
+                cookie: params.cookie,
+                guid: params.guid,
+                requestId: badgeListReqId,
+              }))
+              socket.send(encodeHuyaGetFansSignRequest({
+                uid: params.uid,
+                cookie: params.cookie,
+                guid: params.guid,
+                presenterUid: params.presenterUid,
+                requestId: fansSignReqId,
+              }))
+              return
+            }
+            if (phase === 'querying') {
+              if (frame.kind === 'badge-item' && frame.requestId === badgeItemReqId) {
+                if (!frame.hasResponse || (frame.frameworkCode !== undefined && frame.frameworkCode !== 0) || (frame.rpcCode !== undefined && frame.rpcCode !== 0)) {
+                  fail(Object.assign(new Error('Badge item RPC rejected'), { code: 'huya-ws-error' }))
+                  return
+                }
+                badgeItem = { badgeId: frame.badgeId }
+              } else if (frame.kind === 'badge-info-list' && frame.requestId === badgeListReqId) {
+                if (!frame.hasResponse || (frame.frameworkCode !== undefined && frame.frameworkCode !== 0) || (frame.rpcCode !== undefined && frame.rpcCode !== 0)) {
+                  fail(Object.assign(new Error('Badge list RPC rejected'), { code: 'huya-ws-error' }))
+                  return
+                }
+                badgeList = { usingBadgeId: frame.usingBadgeId, badges: frame.badges }
+              } else if (frame.kind === 'fans-sign' && frame.requestId === fansSignReqId) {
+                if (!frame.hasResponse || (frame.frameworkCode !== undefined && frame.frameworkCode !== 0) || (frame.rpcCode !== undefined && frame.rpcCode !== 0)) {
+                  fail(Object.assign(new Error('Fans sign RPC rejected'), { code: 'huya-ws-error' }))
+                  return
+                }
+                fansSign = { code: frame.code, pos: frame.pos, signInFlag: frame.signInFlag }
+              }
+              if (badgeItem && badgeList && fansSign) {
+                finish({
+                  stage: 'ok',
+                  privileges: {
+                    roomBadgeId: badgeItem.badgeId,
+                    usingBadgeId: badgeList.usingBadgeId,
+                    badges: badgeList.badges,
+                    fansSignCode: fansSign.code,
+                    fansSignPos: fansSign.pos,
+                    fansSignFlag: fansSign.signInFlag,
+                  },
+                })
+              }
+            }
+          }).catch(fail)
+        })
+
+        socket.addEventListener('error', () => fail(Object.assign(new Error('Huya WebSocket error'), { code: 'huya-ws-error' })))
+        socket.addEventListener('close', () => fail(Object.assign(new Error('Huya WebSocket closed'), { code: 'huya-ws-closed' })))
+      })
+    } finally {
+      clearTimer()
+      cleanupAbort()
+      try { socket.close() } catch { /* Socket teardown is idempotent. */ }
+    }
+  }
+
+  /**
+   * Read room-specific Huya danmaku color palette and unlock state (supporting both match rooms
+   * and normal streamer rooms). Every authenticated call & cache write is bound to authGeneration,
+   * credentialRevision, and expiry.
+   */
+  async getDanmakuColors(room: string, parent?: AbortSignal, refresh = false): Promise<DanmakuColorPalette> {
+    if (!huyaMessageRoom(room)) {
+      return buildDefaultDanmakuColorPalette('huya', String(room ?? ''), { notice: '虎牙房间号无效', checkedAt: this.now() })
+    }
+    const bareRoom = normalizeHuyaBareRoom(room)!
+    if (this.deps.isLoginBusy?.()) {
+      return buildDefaultDanmakuColorPalette('huya', room, { notice: '虎牙正在重新登录', checkedAt: this.now() })
+    }
+    const owner = new AbortController()
+    this.activeColorReads.add(owner)
+    const signal = this.signal(AbortSignal.any([owner.signal, ...(parent ? [parent] : [])]))
+    try {
+      const sendState = await this.state(signal, false)
+      if (!sendState.loggedIn || !sendState.canSend || !sendState.uid) {
+        return buildDefaultDanmakuColorPalette('huya', room, { notice: sendState.message, checkedAt: this.now() })
+      }
+      const snapshot = await this.loadCredentialSnapshot(signal, true)
+      const revision = this.revision
+      const authGeneration = this.authGeneration
+      const accountEpoch = this.accountEpoch
+      const assertCurrent = () => {
+        signal.throwIfAborted()
+        if (
+          revision !== this.revision
+          || authGeneration !== this.authGeneration
+          || accountEpoch !== this.accountEpoch
+          || this.deps.isLoginBusy?.()
+          || !this.isCredentialRevisionCurrent(snapshot.credentialRevision)
+          || (snapshot.expiresAtMs !== null && this.now() >= snapshot.expiresAtMs)
+        ) {
+          throw Object.assign(new Error('Account changed'), { code: 'huya-account-changed' })
+        }
+      }
+      assertCurrent()
+      if (!snapshot.hasCheckAuth || !snapshot.authenticationKey || !snapshot.sendReady || !snapshot.wsCookie) {
+        return buildDefaultDanmakuColorPalette('huya', room, {
+          notice: '虎牙发送凭据未通过域名作用域校验或不完整，当前仅支持默认白色',
+          checkedAt: this.now(),
+        })
+      }
+      if (snapshot.cookieUid && snapshot.cookieUid !== sendState.uid) {
+        return buildDefaultDanmakuColorPalette('huya', room, {
+          notice: '虎牙账号状态已变更，请刷新后重试',
+          checkedAt: this.now(),
+        })
+      }
+      if (!refresh) {
+        const cached = this.getFreshVerifiedColorPalette(
+          bareRoom,
+          snapshot.authenticationKey,
+          revision,
+          authGeneration,
+          snapshot.credentialRevision,
+        )
+        if (cached) return cached
+      }
+
+      const pageResponse = await this.request(`${ORIGIN}/${bareRoom}`, signal)
+      if (!pageResponse.ok) {
+        cancelBody(pageResponse)
+        return buildDefaultDanmakuColorPalette('huya', room, {
+          notice: '暂时无法读取虎牙房间信息，可点击刷新重试',
+          checkedAt: this.now(),
+        })
+      }
+      const pageHtml = await readPlatformText(pageResponse, signal)
+      assertCurrent()
+      const parsedRoom = parseHuyaSendRoom(pageHtml, bareRoom)
+      if (!parsedRoom.ok) {
+        return buildDefaultDanmakuColorPalette('huya', room, {
+          notice: parsedRoom.code === 'huya-room-locked' ? '虎牙房间已上锁' : '暂时无法确认虎牙房间信息，可点击刷新重试',
+          checkedAt: this.now(),
+        })
+      }
+      const roomInfo = parsedRoom.room
+
+      // 1) Check public match-room team medal configuration (NEVER send cookies to this public endpoint).
+      // Distinguish affirmative non-match responses from transient HTTP/network/server failures so a
+      // failing match-room config probe never gets cached as a verified normal-room palette.
+      let matchResult: HuyaTeamMedalConfigResult = { kind: 'error' }
+      try {
+        const configUrl = `${MATCH_MEDAL_CONFIG_URL}?pid=${roomInfo.presenterUid.toString()}`
+        const configResp = await this.request(configUrl, signal)
+        if (configResp.ok) {
+          matchResult = classifyHuyaTeamMedalConfig(await readPayload(configResp, signal))
+        } else {
+          cancelBody(configResp)
+          matchResult = { kind: 'error' }
+        }
+      } catch {
+        matchResult = { kind: 'error' }
+      }
+      assertCurrent()
+
+      if (matchResult.kind === 'error') {
+        return buildDefaultDanmakuColorPalette('huya', room, {
+          notice: '暂时无法确认虎牙赛事队徽配置，可点击刷新重试',
+          checkedAt: this.now(),
+        })
+      }
+
+      if (matchResult.kind === 'match') {
+        const matchConfig = matchResult.config
+        // Match room: acquire URL-scoped cookies strictly for the exact match.huya.com request URL.
+        const medalUrl = `${MATCH_USER_MEDAL_LIST_URL}?matchId=${matchConfig.matchId}&pid=${roomInfo.presenterUid.toString()}`
+        let matchHeader = ''
+        try {
+          matchHeader = await this.header(medalUrl, signal)
+        } catch {
+          matchHeader = ''
+        }
+        assertCurrent()
+        const matchAuthValid = Boolean(
+          matchHeader
+          && hasAuthentication(matchHeader)
+          && authenticationFingerprint(matchHeader) === snapshot.authenticationKey,
+        )
+        if (!matchAuthValid) {
+          return {
+            platform: 'huya',
+            room,
+            verified: false,
+            defaultColor: HUYA_DEFAULT_COLOR,
+            options: [
+              { value: HUYA_DEFAULT_COLOR, name: '默认白色', hex: '#ffffff', unlocked: true, group: '基础' },
+              ...matchConfig.colors.map(item => ({
+                value: item.color,
+                name: `赛事 ${item.requiredLevel} 级`,
+                hex: rgbIntToHex(item.color),
+                unlocked: false,
+                group: '赛事队徽',
+                hint: '无法验证赛事队徽权限，请重新登录虎牙后重试',
+              })),
+            ],
+            notice: '无法验证赛事队徽权限，当前仅支持默认白色',
+            checkedAt: this.now(),
+          }
+        }
+        const medalResp = await this.request(medalUrl, signal, matchHeader)
+        if (!medalResp.ok) {
+          cancelBody(medalResp)
+          return buildDefaultDanmakuColorPalette('huya', room, {
+            notice: '暂时无法读取赛事队徽等级，可点击刷新重试',
+            checkedAt: this.now(),
+          })
+        }
+        const userLevel = parseHuyaUserTeamMedalLevel(await readPayload(medalResp, signal))
+        assertCurrent()
+        if (userLevel === null) {
+          return buildDefaultDanmakuColorPalette('huya', room, {
+            notice: '未能验证赛事队徽等级，可点击刷新重试',
+            checkedAt: this.now(),
+          })
+        }
+        const checkedAt = this.now()
+        const palette: DanmakuColorPalette = {
+          platform: 'huya',
+          room,
+          verified: true,
+          defaultColor: HUYA_DEFAULT_COLOR,
+          options: [
+            { value: HUYA_DEFAULT_COLOR, name: '默认白色', hex: '#ffffff', unlocked: true, group: '基础' },
+            ...matchConfig.colors.map(item => {
+              const unlocked = userLevel >= item.requiredLevel
+              return {
+                value: item.color,
+                name: `赛事 Lv.${item.requiredLevel}`,
+                hex: rgbIntToHex(item.color),
+                unlocked,
+                group: '赛事队徽',
+                ...(!unlocked ? { hint: `需赛事队徽 ${item.requiredLevel} 级` } : {}),
+              }
+            }),
+          ],
+          checkedAt,
+        }
+        assertCurrent()
+        this.setVerifiedColorPalette({
+          room: bareRoom,
+          authentication: snapshot.authenticationKey,
+          revision,
+          authGeneration,
+          credentialRevision: snapshot.credentialRevision,
+          expiresAt: checkedAt + COLOR_PALETTE_CACHE_MS,
+          palette,
+        })
+        return structuredClone(palette)
+      }
+
+      // 2) Normal streamer room: query badge item, badge list, and fans sign-in over one short-lived WS.
+      const wsResult = await this.queryNormalPrivilegesOverWebSocket(
+        {
+          uid: BigInt(sendState.uid),
+          cookie: snapshot.wsCookie,
+          guid: cookieGuid(snapshot.wsCookie),
+          presenterUid: roomInfo.presenterUid,
+        },
+        signal,
+        assertCurrent,
+      )
+      assertCurrent()
+      if (wsResult.stage === 'verify-failed') {
+        if (revision === this.revision && authGeneration === this.authGeneration && this.isCredentialRevisionCurrent(snapshot.credentialRevision)) {
+          this.revokeAuth({ bumpEpoch: true })
+        }
+        return buildDefaultDanmakuColorPalette('huya', room, {
+          notice: '虎牙登录状态已失效，请重新登录',
+          checkedAt: this.now(),
+        })
+      }
+      const checkedAt = this.now()
+      const palette = buildHuyaNormalRoomColorPalette(room, wsResult.privileges, checkedAt)
+      assertCurrent()
+      this.setVerifiedColorPalette({
+        room: bareRoom,
+        authentication: snapshot.authenticationKey,
+        revision,
+        authGeneration,
+        credentialRevision: snapshot.credentialRevision,
+        expiresAt: checkedAt + COLOR_PALETTE_CACHE_MS,
+        palette,
+      })
+      return structuredClone(palette)
+    } catch {
+      return buildDefaultDanmakuColorPalette('huya', room, {
+        notice: '暂时无法读取虎牙弹幕颜色权限，可点击刷新重试',
+        checkedAt: this.now(),
+      })
+    } finally {
+      this.activeColorReads.delete(owner)
+    }
+  }
+
   private async dispatchOverWebSocket(
     params: {
       uid: bigint
@@ -2613,6 +3228,7 @@ export class HuyaMessageSender {
       guid: string
       room: HuyaSendRoomInfo
       text: string
+      fontColor: number
       requestId: number
     },
     signal: AbortSignal,
@@ -2709,6 +3325,7 @@ export class HuyaMessageSender {
                 subSid: params.room.subSid,
                 presenterUid: params.room.presenterUid,
                 content: params.text,
+                fontColor: params.fontColor,
                 requestId: params.requestId,
               })
               onDispatch()
@@ -2734,10 +3351,12 @@ export class HuyaMessageSender {
   async send(input: HuyaMessageInput, parent?: AbortSignal, current: () => boolean = () => true): Promise<HuyaMessageOutcome> {
     const sendEpoch = this.accountEpoch
     const text = huyaMessageText(input?.text)
-    if (!text || !huyaMessageRoom(input?.room) || !validUid(input?.expectedUid)
+    const parsedColor = huyaMessageColor(input?.color)
+    if (!text || parsedColor === null || !huyaMessageRoom(input?.room) || !validUid(input?.expectedUid)
       || typeof input?.expectedEpoch !== 'number' || !Number.isSafeInteger(input.expectedEpoch) || input.expectedEpoch < 1) {
-      return outcome('failed', '弹幕内容或虎牙房间无效。普通文字最多 30 字，未发送弹幕。', sendEpoch, this.currentNextAllowedAt())
+      return outcome('failed', '弹幕内容、颜色或虎牙房间无效。普通文字最多 30 字，未发送弹幕。', sendEpoch, this.currentNextAllowedAt())
     }
+    const fontColor = parsedColor ?? HUYA_DEFAULT_COLOR
     if (this.deps.isLoginBusy?.()) {
       return outcome('waiting-user', '虎牙正在重新登录，请等待登录完成。', sendEpoch, this.currentNextAllowedAt())
     }
@@ -2880,10 +3499,30 @@ export class HuyaMessageSender {
         normalizedUserName: identity.normalizedUserName,
       }
 
+      if (fontColor !== HUYA_DEFAULT_COLOR) {
+        const verifiedPalette = this.getFreshVerifiedColorPalette(
+          bareRoom,
+          snapshot.authenticationKey,
+          revision,
+          authGeneration,
+          snapshot.credentialRevision,
+        )
+        if (verifiedPalette && !verifiedPalette.options.some(option => option.value === fontColor && option.unlocked)) {
+          return outcome(
+            'failed',
+            '当前账号尚未解锁所选虎牙弹幕颜色，未发送弹幕。',
+            sendEpoch,
+            this.currentNextAllowedAt(),
+            { reason: 'color-not-unlocked' },
+            { reason: 'color-not-unlocked' },
+          )
+        }
+      }
+
       const uid = BigInt(sendUid)
       const requestId = this.nextRequestId()
       const result = await this.dispatchOverWebSocket(
-        { uid, cookie: wsCookie, guid: cookieGuid(wsCookie), room, text, requestId },
+        { uid, cookie: wsCookie, guid: cookieGuid(wsCookie), room, text, fontColor, requestId },
         signal,
         check,
         () => {
