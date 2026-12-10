@@ -45,9 +45,36 @@ export const SECONDARY_POPOUT_READY_EVENT = 'fy1sync:secondary-popout-ready'
 
 const RVFC_STALE_FALLBACK_MS = 120
 const MIN_TIME_ONLY_INTERVAL_MS = 15
-const BACKUP_TICK_INTERVAL_MS = 33
-const BACKUP_TICK_STALE_MS = 45
+const BACKUP_TICK_INTERVAL_MS = 250
+const BACKUP_TICK_STALE_MS = 220
 const FULLSCREEN_BAR_IDLE_MS = 2_000
+
+/**
+ * Cap the popout mirror canvas backing store to the actual displayed size × DPR (never exceeding
+ * the source video resolution) so small popout windows avoid full-4K/1080p per-frame GPU blits.
+ * Falls back to full source resolution when display dimensions are not yet measured (e.g. jsdom).
+ */
+export function computePopoutCanvasSize(
+  videoWidth: number,
+  videoHeight: number,
+  displayWidth: number,
+  displayHeight: number,
+  dpr: number,
+): { width: number; height: number } {
+  const safeVideoW = Math.max(1, Math.round(videoWidth))
+  const safeVideoH = Math.max(1, Math.round(videoHeight))
+  if (!(displayWidth > 0) || !(displayHeight > 0)) {
+    return { width: safeVideoW, height: safeVideoH }
+  }
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? Math.min(4, dpr) : 1
+  const targetMaxW = Math.max(64, Math.ceil(displayWidth * safeDpr))
+  const targetMaxH = Math.max(64, Math.ceil(displayHeight * safeDpr))
+  const scale = Math.min(1, targetMaxW / safeVideoW, targetMaxH / safeVideoH)
+  return {
+    width: Math.max(1, Math.round(safeVideoW * scale)),
+    height: Math.max(1, Math.round(safeVideoH * scale)),
+  }
+}
 
 const SHIFT_MODIFIER_ACTIONS: ReadonlySet<ShortcutAction> = new Set([
   'seekBack',
@@ -1027,8 +1054,13 @@ function PopoutContent({
         return
       }
       const now = performance.now()
-      const width = video.videoWidth
-      const height = video.videoHeight
+      const { width, height } = computePopoutCanvasSize(
+        video.videoWidth,
+        video.videoHeight,
+        canvas.clientWidth,
+        canvas.clientHeight,
+        childWindow.devicePixelRatio || 1,
+      )
       const mediaTime = video.currentTime
       const frameCount = explicitFrameCount ?? readVideoFrameCount()
       const dimensionsChanged = lastBlank || width !== lastWidth || height !== lastHeight
@@ -1097,9 +1129,8 @@ function PopoutContent({
       }
     }
 
-    const tick = (): void => {
-      if (cancelled) return
-      pollFallback()
+    const scheduleRaf = (): void => {
+      if (cancelled || rafId !== null) return
       try {
         rafId = childWindow.requestAnimationFrame(tick)
       } catch {
@@ -1107,24 +1138,36 @@ function PopoutContent({
       }
     }
 
+    const tick = (): void => {
+      rafId = null
+      if (cancelled) return
+      pollFallback()
+      if (!video.paused) scheduleRaf()
+    }
+
     const onVideoUpdate = (event: Event): void => {
       // Reloading a stream during quality switch or reconnect can cancel a pending rVFC handle.
       if ((event.type === 'loadeddata' || event.type === 'canplay' || event.type === 'playing') && rvfcId === null) {
         scheduleFrame()
       }
+      if ((event.type === 'loadeddata' || event.type === 'canplay' || event.type === 'playing') && !video.paused) {
+        scheduleRaf()
+      }
+      draw(true)
+    }
+    const onPopoutResize = (): void => {
       draw(true)
     }
     const events = ['loadedmetadata', 'loadeddata', 'canplay', 'resize', 'seeked', 'playing', 'pause', 'emptied'] as const
     for (const name of events) video.addEventListener(name, onVideoUpdate)
+    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(onPopoutResize) : null
+    resizeObserver?.observe(canvas)
+    try { childWindow.addEventListener('resize', onPopoutResize) } catch { /* Ignore closed window. */ }
 
     draw(true)
     scheduleFrame()
-    try {
-      rafId = childWindow.requestAnimationFrame(tick)
-    } catch {
-      rafId = null
-    }
-    // Backup timer continues polling decoded frames if shared-process rAF pauses transiently.
+    scheduleRaf()
+    // Low-frequency watchdog continues polling decoded frames if both rVFC and shared-process rAF pause transiently.
     backupTimer = setInterval(() => {
       if (cancelled) return
       try {
@@ -1134,12 +1177,15 @@ function PopoutContent({
       }
       if (performance.now() - lastTickWallMs >= BACKUP_TICK_STALE_MS) {
         pollFallback()
+        if (!video.paused) scheduleRaf()
       }
     }, BACKUP_TICK_INTERVAL_MS)
 
     return () => {
       cancelled = true
       for (const name of events) video.removeEventListener(name, onVideoUpdate)
+      resizeObserver?.disconnect()
+      try { childWindow.removeEventListener('resize', onPopoutResize) } catch { /* Ignore closed window. */ }
       if (backupTimer !== null) clearInterval(backupTimer)
       if (rafId !== null) {
         try { childWindow.cancelAnimationFrame(rafId) } catch { /* Window may be closed. */ }

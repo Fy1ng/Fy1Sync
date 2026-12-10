@@ -16,7 +16,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { ErrorDetailsButton, ErrorText } from '../ui/ErrorDetails'
 import type { DisplayError } from '../core/errorDetails'
 import { useAnimationFrame } from '../app/hooks'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import { AREA_FRACTION } from '../core/danmakuLanes'
 import { danmakuLaneHeight } from '../core/danmakuProcessing'
 import type { DanmakuMessage } from '../core/danmakuTimeline'
@@ -94,16 +94,27 @@ function countLabel(message: DanmakuMessage): string {
 
 export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactNode {
   const session = useSession()
-  const snapshot = useSessionSnapshot()
-  const { danmaku } = snapshot.settings
+  const { danmaku, verticalGapPx, danmakuRoom, douyuWrites } = useSessionSelector(
+    (snapshot) => ({
+      danmaku: snapshot.settings.danmaku,
+      verticalGapPx: snapshot.danmakuPreferences.verticalGapPx,
+      danmakuRoom: snapshot.danmaku.room,
+      douyuWrites: snapshot.settings.douyuWrites,
+    }),
+    (a, b) =>
+      a.danmaku === b.danmaku
+      && a.verticalGapPx === b.verticalGapPx
+      && a.danmakuRoom === b.danmakuRoom
+      && a.douyuWrites === b.douyuWrites,
+  )
   const composer = useComposer()
   const platformComposer = usePlatformComposer()
   const actions = useDanmakuActions()
   const launch = useDanmakuLaunch()
   const [note, setNote] = useState<string | DisplayError | null>(null)
   const noteRevision = useRef(0)
-  const gapRef = useRef(snapshot.danmakuPreferences.verticalGapPx)
-  gapRef.current = snapshot.danmakuPreferences.verticalGapPx
+  const gapRef = useRef(verticalGapPx)
+  gapRef.current = verticalGapPx
 
   const hostRef = useRef<HTMLDivElement | null>(null)
   const launchHostRef = useRef<HTMLDivElement | null>(null)
@@ -297,19 +308,23 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   }, [layoutFor, syncHostSize])
 
   useEffect(() => { layerRef.current?.setLayout(layoutFor(), performance.now()) },
-    [danmaku.fontSize, danmaku.area, danmaku.maxLines, danmaku.speed, snapshot.danmakuPreferences.verticalGapPx, layoutFor])
+    [danmaku.fontSize, danmaku.area, danmaku.maxLines, danmaku.speed, verticalGapPx, layoutFor])
 
   // "合并计数" raises the count of a message already on screen; follow it there, and upgrade optimistic Bilibili echoes.
   useEffect(() => session.subscribeChat(() => {
+    const layer = layerRef.current
+    if (!layer || layer.items.length === 0) return
     const onScreen = new Map<string, ActiveItem>()
     const onScreenBilibili = new Map<string, ActiveItem>()
-    for (const item of layerRef.current?.items ?? []) {
+    for (const item of layer.items) {
       if (item.data.duplicateGroupId) onScreen.set(item.data.duplicateGroupId, item)
       if (item.data.platform === 'bilibili' && item.data.bilibiliDmid) onScreenBilibili.set(item.data.bilibiliDmid, item)
     }
     if (onScreen.size === 0 && onScreenBilibili.size === 0) return
     const history = session.chatHistory()
+    const toRefit = new Set<ActiveItem>()
     for (let i = history.length - 1, seen = 0; i >= 0 && seen < 300; i--, seen++) {
+      if (onScreen.size === 0 && onScreenBilibili.size === 0) break
       const latest = history[i]!
       const biliItem = latest.bilibiliDmid ? onScreenBilibili.get(latest.bilibiliDmid) : undefined
       if (biliItem && biliItem.data !== latest) {
@@ -330,7 +345,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
           biliItem.node.classList.toggle('is-self', nextSelf)
           needsRefit = true
         }
-        if (needsRefit) layerRef.current?.refit(biliItem)
+        if (needsRefit) toRefit.add(biliItem)
         onScreenBilibili.delete(latest.bilibiliDmid!)
       }
       const item = latest.duplicateGroupId ? onScreen.get(latest.duplicateGroupId) : undefined
@@ -338,9 +353,10 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       item.data = latest
       const badge = item.node.querySelector('.danmaku-count')
       if (badge) badge.textContent = countLabel(latest)
-      layerRef.current?.refit(item)
+      toRefit.add(item)
       onScreen.delete(latest.duplicateGroupId!)
     }
+    if (toRefit.size > 0) layer.refitBatch([...toRefit])
   }), [session])
   const buildBulletNode = useCallback((message: DanmakuMessage): HTMLElement => {
     const settings = settingsRef.current
@@ -714,7 +730,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   }), [session, release, launch, clearFadeGhost, upgradeItemInPlace])
   useEffect(() => { if (!danmaku.enabled) flush() }, [danmaku.enabled, flush])
   useEffect(() => { if (!danmaku.hoverPause) release() }, [danmaku.hoverPause, release])
-  useEffect(() => { flush(); clearAllLaunchGhosts() }, [snapshot.danmaku.room, flush, clearAllLaunchGhosts])
+  useEffect(() => { flush(); clearAllLaunchGhosts() }, [danmakuRoom, flush, clearAllLaunchGhosts])
   useEffect(() => () => { flush(); clearAllLaunchGhosts() }, [flush, clearAllLaunchGhosts])
   useEffect(() => {
     window.addEventListener(RELEASE_DANMAKU_HOVER_EVENT, release)
@@ -771,7 +787,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
         }
       }
     }
-    layer.sweep()
+    layer.sweep(nowMs)
   })
 
   const itemAt = (target: EventTarget | null): ActiveItem | undefined => {
@@ -930,12 +946,12 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   }
 
   const message = menu?.item.data
-  const readOnly = isReadOnlyDanmakuPlatform(message?.platform) || isReadOnlyDanmakuRoom(snapshot.danmaku.room)
-  const writes = snapshot.settings.douyuWrites
+  const readOnly = isReadOnlyDanmakuPlatform(message?.platform) || isReadOnlyDanmakuRoom(danmakuRoom)
+  const writes = douyuWrites
   const repeatProblem = message ? composer.repeatProblem(message.text) : null
-  const canBilibiliRepeat = Boolean(platformComposer && canRepeatBilibiliMessage(snapshot.danmaku.room, message))
+  const canBilibiliRepeat = Boolean(platformComposer && canRepeatBilibiliMessage(danmakuRoom, message))
   const bilibiliRepeatProblem = canBilibiliRepeat && message && platformComposer ? platformComposer.repeatProblem(message.text) : null
-  const bilibiliReply = platformComposer ? bilibiliReplyTargetFor(snapshot.danmaku.room, message) : null
+  const bilibiliReply = platformComposer ? bilibiliReplyTargetFor(danmakuRoom, message) : null
   const uid = message?.sender?.uid
 
   return (

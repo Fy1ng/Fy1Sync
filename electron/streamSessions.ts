@@ -42,19 +42,51 @@ export class StreamSessionError extends Error {
 type Runtime = { view: StreamSessionView; revision: number; fallbackBufferGen: number; source: OpenStreamInput }
 type AcquisitionPort = Pick<Acquisition, 'resolve' | 'switchQuality' | 'restart' | 'stop' | 'subscribe' | 'describe'>
 
+/**
+ * Pure monotonic buffer progress fields whose updates can be coalesced across the wall
+ * without delaying structural, playback-state, error, URL, or metadata transitions.
+ */
+const PROGRESS_ONLY_BUFFER_KEYS: ReadonlySet<string> = new Set(['seconds', 'completeSegments'])
+export const STREAM_PROGRESS_COALESCE_MS = 400
+
+function isProgressOnlyBufferChange(previous: BufferState | null, next: BufferState): boolean {
+  if (!previous) return false
+  const keys = new Set([...Object.keys(previous), ...Object.keys(next)])
+  for (const key of keys) {
+    if (PROGRESS_ONLY_BUFFER_KEYS.has(key)) continue
+    const prevVal = (previous as unknown as Record<string, unknown>)[key]
+    const nextVal = (next as unknown as Record<string, unknown>)[key]
+    if (prevVal === nextVal) continue
+    if (prevVal && nextVal && typeof prevVal === 'object' && typeof nextVal === 'object') {
+      if (JSON.stringify(prevVal) === JSON.stringify(nextVal)) continue
+    }
+    return false
+  }
+  return true
+}
+
 /** Extra streams share acquisition and capability routes, not synchronization state. */
 export class StreamSessions {
   private readonly sessions = new Map<StreamId, Runtime>()
   private readonly listeners = new Set<(value: StreamSessionsSnapshot) => void>()
   private readonly release: () => void
+  private readonly progressCoalesceMs: number
+  private progressTimer: ReturnType<typeof setTimeout> | null = null
   private disposed = false
-  constructor(private readonly acquisition: AcquisitionPort, private readonly streamLimit: number | (() => number) = 16,
-    private readonly id: () => string = () => `stream-${randomUUID().replaceAll('-', '')}`) {
+  constructor(
+    private readonly acquisition: AcquisitionPort,
+    private readonly streamLimit: number | (() => number) = 16,
+    private readonly id: () => string = () => `stream-${randomUUID().replaceAll('-', '')}`,
+    options: { progressCoalesceMs?: number } = {},
+  ) {
     if (!Number.isSafeInteger(this.maxExtraStreams()) || this.maxExtraStreams() < 0) throw new StreamSessionError('invalid-arguments')
+    this.progressCoalesceMs = Math.max(0, Math.floor(options.progressCoalesceMs ?? STREAM_PROGRESS_COALESCE_MS))
     this.release = acquisition.subscribe(state => {
       const session = this.sessions.get(state.role)
       if (!session) return
+      const previousBuffer = session.view.buffer
       session.view.buffer = { ...state }
+      let urgentMetaChanged = false
       if (session.view.phase === 'ready' && !session.view.switching && session.view.stream) {
         const current = session.view.stream
         const urlChanged = Boolean(state.url && state.url !== current.url)
@@ -68,6 +100,7 @@ export class StreamSessions {
           || (meta.notes !== undefined && JSON.stringify(meta.notes) !== JSON.stringify(current.notes ?? []))
         ))
         if (urlChanged || metaChanged) {
+          urgentMetaChanged = true
           const described = acquisition.describe(state.role)
           if (described) {
             session.view.stream = structuredClone(described)
@@ -91,7 +124,11 @@ export class StreamSessions {
           }
         }
       }
-      this.publish()
+      if (!urgentMetaChanged && this.progressCoalesceMs > 0 && isProgressOnlyBufferChange(previousBuffer, state)) {
+        this.scheduleProgressPublish()
+      } else {
+        this.publish()
+      }
     })
   }
   snapshot(): StreamSessionsSnapshot {
@@ -178,6 +215,7 @@ export class StreamSessions {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    this.clearProgressTimer()
     this.release()
     const ids = [...this.sessions.keys()]
     for (const runtime of this.sessions.values()) ++runtime.revision
@@ -249,7 +287,22 @@ export class StreamSessions {
   }
   private maxExtraStreams(): number { return typeof this.streamLimit === 'function' ? this.streamLimit() : this.streamLimit }
   private alive(): void { if (this.disposed) throw new StreamSessionError('disposed') }
+  private clearProgressTimer(): void {
+    if (this.progressTimer !== null) {
+      clearTimeout(this.progressTimer)
+      this.progressTimer = null
+    }
+  }
+  private scheduleProgressPublish(): void {
+    if (this.disposed || this.listeners.size === 0 || this.progressTimer !== null) return
+    this.progressTimer = setTimeout(() => {
+      this.progressTimer = null
+      if (!this.disposed) this.publish()
+    }, this.progressCoalesceMs)
+  }
   private publish(): void {
+    this.clearProgressTimer()
+    if (this.disposed || this.listeners.size === 0) return
     for (const listener of this.listeners) { try { listener(this.snapshot()) } catch { /* Isolate renderer observers. */ } }
   }
 }

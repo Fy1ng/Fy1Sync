@@ -27,6 +27,8 @@ const SHADOW_PX = 4
 const LAUNCH_ARC_MS = 340
 const LAUNCH_REDUCED_FADE_MS = 120
 const LAUNCH_RIGHT_INSET_PX = 16
+/** Low-frequency fallback cadence to catch missed Web Animation `onfinish` callbacks. */
+const SWEEP_FALLBACK_INTERVAL_MS = 250
 
 export interface LayerLaunchSpec {
   launchId: string
@@ -71,8 +73,11 @@ export interface LayerEntry<T> {
 
 export class ScrollingLayer<T> {
   items: LayerItem<T>[] = []
+  private readonly itemsByNode = new WeakMap<Element, LayerItem<T>>()
   private readonly allocator: DanmakuLaneAllocator
   private layout: LaneLayout
+  private hasFinishedItems = false
+  private lastFallbackSweepMs = -Infinity
 
   constructor(private readonly host: HTMLElement, layout: LaneLayout) {
     this.layout = layout
@@ -192,7 +197,12 @@ export class ScrollingLayer<T> {
         if (this.layout.speed > 0 && this.layout.speed !== item.speed) {
           run.updatePlaybackRate(this.layout.speed / item.speed)
         }
-        run.onfinish = () => { item.done = true; node.remove() }
+        run.onfinish = () => {
+          item.done = true
+          this.hasFinishedItems = true
+          this.itemsByNode.delete(node)
+          node.remove()
+        }
         item.run = run
         if (item.held) run.pause()
       }
@@ -232,6 +242,7 @@ export class ScrollingLayer<T> {
       }
 
       this.items.push(item)
+      this.itemsByNode.set(node, item)
       spawned.push(item)
     })
     return spawned
@@ -242,17 +253,32 @@ export class ScrollingLayer<T> {
    * tail still leaves the picture. Position over time is unchanged, so nothing jumps.
    */
   refit(item: LayerItem<T>): void {
-    const measured = item.node.getBoundingClientRect().width
-    if (!(measured > 0)) return
-    const next = Math.ceil(measured) + SHADOW_PX
-    if (next <= item.width) return
-    const extra = next - item.width
-    item.width = next
-    this.allocator.extend(item.lane, extra / this.layout.speed)
-    const effect = item.run?.effect
-    if (typeof KeyframeEffect !== 'undefined' && effect instanceof KeyframeEffect) {
-      effect.setKeyframes([{ transform: `translate3d(${item.from}px, ${item.top}px, 0)` }, { transform: `translate3d(${-next}px, ${item.top}px, 0)` }])
-      effect.updateTiming({ duration: ((item.from + next) / item.speed) * 1000 })
+    this.refitBatch([item])
+  }
+
+  /**
+   * Measure a batch of mutated nodes in a single layout pass before writing back animation
+   * keyframes/timing, preventing interleaved read-write layout thrashing during burst merges.
+   */
+  refitBatch(items: readonly LayerItem<T>[]): void {
+    if (items.length === 0) return
+    const measurements: Array<{ item: LayerItem<T>; next: number }> = []
+    for (const item of items) {
+      if (item.done || !item.node.isConnected) continue
+      const measured = item.node.getBoundingClientRect().width
+      if (!(measured > 0)) continue
+      const next = Math.ceil(measured) + SHADOW_PX
+      if (next > item.width) measurements.push({ item, next })
+    }
+    for (const { item, next } of measurements) {
+      const extra = next - item.width
+      item.width = next
+      this.allocator.extend(item.lane, extra / this.layout.speed)
+      const effect = item.run?.effect
+      if (typeof KeyframeEffect !== 'undefined' && effect instanceof KeyframeEffect) {
+        effect.setKeyframes([{ transform: `translate3d(${item.from}px, ${item.top}px, 0)` }, { transform: `translate3d(${-next}px, ${item.top}px, 0)` }])
+        effect.updateTiming({ duration: ((item.from + next) / item.speed) * 1000 })
+      }
     }
   }
 
@@ -269,16 +295,32 @@ export class ScrollingLayer<T> {
     item.run?.play()
   }
 
-  /** Drop finished runs from the list and remove any completed node whose onfinish lagged. */
-  sweep(): void {
+  /**
+   * Drop finished runs from the list and remove any completed node whose `onfinish` lagged.
+   * When driven at 60/120/144Hz with `nowMs`, only polls `run.playState` at a low fallback
+   * cadence unless an `onfinish` callback already marked items dirty.
+   */
+  sweep(nowMs?: number): void {
+    if (this.items.length === 0) {
+      this.hasFinishedItems = false
+      return
+    }
+    const checkPlayState = nowMs === undefined
+      || this.lastFallbackSweepMs === -Infinity
+      || nowMs - this.lastFallbackSweepMs >= SWEEP_FALLBACK_INTERVAL_MS
+    if (!this.hasFinishedItems && !checkPlayState) return
+    if (nowMs !== undefined && checkPlayState) this.lastFallbackSweepMs = nowMs
+
     let dirty = false
     for (const item of this.items) {
-      if (!item.done && !item.held && !item.launchAnim && item.run?.playState === 'finished') {
+      if (checkPlayState && !item.done && !item.held && !item.launchAnim && item.run?.playState === 'finished') {
         item.done = true
+        this.itemsByNode.delete(item.node)
         item.node.remove()
       }
       if (item.done) dirty = true
     }
+    this.hasFinishedItems = false
     if (dirty) this.items = this.items.filter((item) => !item.done)
   }
 
@@ -291,6 +333,7 @@ export class ScrollingLayer<T> {
         item.launchAnim = null
         item.run?.cancel()
         item.run = null
+        this.itemsByNode.delete(item.node)
         item.node.remove()
       } else {
         kept.push(item)
@@ -306,13 +349,16 @@ export class ScrollingLayer<T> {
       item.launchAnim = null
       item.run?.cancel()
       item.run = null
+      this.itemsByNode.delete(item.node)
       item.node.remove()
     }
     this.items = []
+    this.hasFinishedItems = false
     this.allocator.reset()
   }
 
   itemFor(node: Element): LayerItem<T> | undefined {
-    return this.items.find((item) => item.node === node)
+    const item = this.itemsByNode.get(node)
+    return item && !item.done ? item : undefined
   }
 }

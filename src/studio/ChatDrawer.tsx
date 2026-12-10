@@ -291,9 +291,10 @@ export function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSetting
                 const position = { transform: `translateY(${row.start}px)` }
                 return entry.activityKey
                   ? <div key={row.key} data-index={row.index} ref={virtualizer.measureElement} className="msg-group" style={position}>
-                    <DouyuLotteryCommandGroup count={entry.messages.length}>
-                      {entry.messages.map(item => <div className="msg" key={item.id}>{rowContents(item)}</div>)}
-                    </DouyuLotteryCommandGroup>
+                    <DouyuLotteryCommandGroup
+                      count={entry.messages.length}
+                      renderChildren={() => entry.messages.map(item => <div className="msg" key={item.id}>{rowContents(item)}</div>)}
+                    />
                   </div>
                   : <div key={row.key} data-index={row.index} ref={virtualizer.measureElement}
                     data-optimistic={message.optimistic || message.optimisticHuya ? 'true' : undefined}

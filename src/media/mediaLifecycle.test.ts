@@ -86,6 +86,18 @@ describe('media attachment ownership', () => {
     expect(hls.currentLevel).toBe(1)
   })
 
+  it('keeps commentary streams on ABR instead of forcing the highest rendition on YouTube/Twitch', async () => {
+    const fixture = moduleFixture()
+    hlsLoader.load = async () => fixture.module
+    const player = engine()
+    await player.load('commentary', { ...descriptor('https://example.test/commentary-master.m3u8', 'hls'), platform: 'twitch' })
+    const hls = fixture.instances[0]!
+    hls.levels = [{ height: 720, width: 1280, bitrate: 1_500_000 }, { height: 1080, width: 1920, bitrate: 6_000_000 }]
+    hls.handlers.get('manifestParsed')?.('manifestParsed', {})
+    await Promise.resolve()
+    expect(hls.currentLevel).toBe(-1)
+  })
+
   it.each(['hlsjs', 'native', 'rejected'] as const)('does not let a delayed %s loader replace or clear the newer file', async mode => {
     let resolve!: (module: Awaited<ReturnType<typeof hlsLoader.load>>) => void
     let reject!: (error: Error) => void

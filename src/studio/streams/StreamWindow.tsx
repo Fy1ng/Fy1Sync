@@ -9,7 +9,7 @@ import { displayError } from '../../core/errorDetails'
  * it, resizing it, raising it above another — recreates or reloads it.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient } from '../../app/apiClient'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../../core/commercialBreak'
 import type { PlaybackSeekResult } from '../../media/playbackControls'
@@ -96,7 +96,7 @@ export interface WallSlotPlacement {
   onSplit: (slotId: string, direction: SplitDirectionAction) => void
 }
 
-export function StreamWindow({ view, placement, wallSlot, selected, pip, registry, onSelect, onRect, onView, onClosed, onPip }: {
+export interface StreamWindowProps {
   view: StreamSessionView
   placement: { rect: Rect; bounds: Bounds; insets?: StageInsets; z: number } | null
   wallSlot?: WallSlotPlacement | null
@@ -108,7 +108,60 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
   onView: (view: StreamSessionView) => void
   onClosed: (id: string) => void
   onPip: (state: PipState) => void
-}): React.ReactNode {
+}
+
+function sameRect(a: Rect | undefined, b: Rect | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h
+}
+
+function samePlacement(a: StreamWindowProps['placement'], b: StreamWindowProps['placement']): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.z === b.z
+    && sameRect(a.rect, b.rect)
+    && a.bounds.w === b.bounds.w
+    && a.bounds.h === b.bounds.h
+    && a.insets?.top === b.insets?.top
+    && a.insets?.bottom === b.insets?.bottom
+}
+
+function sameWallSlot(a: WallSlotPlacement | null | undefined, b: WallSlotPlacement | null | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.slotId === b.slotId
+    && sameRect(a.rect, b.rect)
+    && a.style?.left === b.style?.left
+    && a.style?.top === b.style?.top
+    && a.style?.width === b.style?.width
+    && a.style?.height === b.style?.height
+    && a.style?.zIndex === b.style?.zIndex
+    && a.focused === b.focused
+    && a.hiddenByFocus === b.hiddenByFocus
+    && a.dragSource === b.dragSource
+    && a.dragTarget === b.dragTarget
+    && a.canSplit === b.canSplit
+    && a.onBeginSwapDrag === b.onBeginSwapDrag
+    && a.onToggleFocus === b.onToggleFocus
+    && a.onSplit === b.onSplit
+}
+
+function areStreamWindowPropsEqual(prev: StreamWindowProps, next: StreamWindowProps): boolean {
+  return prev.view === next.view
+    && prev.selected === next.selected
+    && prev.pip === next.pip
+    && prev.registry === next.registry
+    && prev.onSelect === next.onSelect
+    && prev.onRect === next.onRect
+    && prev.onView === next.onView
+    && prev.onClosed === next.onClosed
+    && prev.onPip === next.onPip
+    && samePlacement(prev.placement, next.placement)
+    && sameWallSlot(prev.wallSlot, next.wallSlot)
+}
+
+function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry, onSelect, onRect, onView, onClosed, onPip }: StreamWindowProps): React.ReactNode {
   const { id } = view
   const mount = useRef<HTMLDivElement | null>(null)
   const gesture = useRef<Gesture | null>(null)
@@ -986,3 +1039,5 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
     </section>
   )
 }
+
+export const StreamWindow = memo(StreamWindowInner, areStreamWindowPropsEqual)

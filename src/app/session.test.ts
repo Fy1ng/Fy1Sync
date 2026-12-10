@@ -1068,3 +1068,81 @@ describe('a loaded source that never shows a picture', () => {
     }
   })
 })
+
+describe('danmaku batch merge and history trimming', () => {
+  it('applies same-frame and cross-frame duplicate merges consistently to both overlayOut and chatHistory in one commit', async () => {
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage(), createSampler: () => null })
+    sessions.push(session)
+    await session.loadSource('commentary', descriptor({ label: '解说' }))
+    primeMediaElement(engine.element('commentary'), { duration: 600, currentTime: 10 })
+    session.configureDanmakuProcessing({ duplicateMode: 'combo' })
+
+    const chatNotifications = vi.fn()
+    session.subscribeChat(chatNotifications)
+
+    // Enqueue 4 duplicate messages due in the same frame.
+    const timeline = (session as unknown as { timeline: { push: (msg: Record<string, unknown>) => void } }).timeline
+    for (let i = 1; i <= 4; i++) {
+      timeline.push({
+        id: `m-${i}`,
+        text: '666',
+        user: `u${i}`,
+        color: '#fff',
+        scheduleTime: 10,
+        receivedAt: 1_000 + i,
+      })
+    }
+
+    const firstOverlay = session.drainDanmaku()
+    expect(firstOverlay).toHaveLength(1)
+    expect(firstOverlay[0]?.duplicateCount).toBe(4)
+    expect(session.chatHistory()).toHaveLength(1)
+    expect(session.chatHistory()[0]?.duplicateCount).toBe(4)
+    expect(chatNotifications).toHaveBeenCalledTimes(1)
+
+    // Cross-frame burst of 3 more duplicates updates existing chatHistory in a single notification.
+    chatNotifications.mockClear()
+    for (let i = 5; i <= 7; i++) {
+      timeline.push({
+        id: `m-${i}`,
+        text: '666',
+        user: `u${i}`,
+        color: '#fff',
+        scheduleTime: 10,
+        receivedAt: 2_000 + i,
+      })
+    }
+    const secondOverlay = session.drainDanmaku()
+    expect(secondOverlay).toHaveLength(0)
+    expect(session.chatHistory()).toHaveLength(1)
+    expect(session.chatHistory()[0]?.duplicateCount).toBe(7)
+    expect(chatNotifications).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps temporary optimistic rows from evicting real rows at the 2000-message chat history cap', () => {
+    const session = new Session({ storage: memoryStorage(), createSampler: () => null })
+    sessions.push(session)
+    const internal = session as unknown as {
+      trimChatLog: (list: Array<Record<string, unknown>>) => Array<Record<string, unknown>>
+    }
+    const items: Array<Record<string, unknown>> = []
+    for (let i = 0; i < 2000; i++) {
+      items.push({ id: `real-${i}`, text: 'hi', user: 'u', color: '#fff', scheduleTime: i, receivedAt: i })
+    }
+    items.push({ id: 'opt-1', text: 'mine', user: 'me', color: '#fff', scheduleTime: 2001, receivedAt: 2001, optimistic: true })
+    const kept = internal.trimChatLog(items)
+    expect(kept).toHaveLength(2001)
+    expect(kept[0]?.id).toBe('real-0')
+    expect(kept.at(-1)?.id).toBe('opt-1')
+
+    // Adding one more real row evicts only the oldest real row, keeping 2000 real + 1 optimistic.
+    const next = internal.trimChatLog([
+      ...kept,
+      { id: 'real-2000', text: 'hi', user: 'u', color: '#fff', scheduleTime: 2002, receivedAt: 2002 },
+    ])
+    expect(next).toHaveLength(2001)
+    expect(next[0]?.id).toBe('real-1')
+    expect(next.some(item => item.id === 'opt-1')).toBe(true)
+  })
+})

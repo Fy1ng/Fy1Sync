@@ -377,4 +377,62 @@ describe('independent stream sessions', () => {
     await manager.dispose()
     await f.manager.dispose()
   })
+
+  it('coalesces pure progress ticks on a fixed window while publishing structural changes immediately and stopping on dispose', async () => {
+    vi.useFakeTimers()
+    try {
+      const f = fixture()
+      let bufferListener: ((state: import('./bufferManager').BufferState) => void) | undefined
+      const port = {
+        ...f.port,
+        subscribe: vi.fn((cb: (state: import('./bufferManager').BufferState) => void) => {
+          bufferListener = cb
+          return () => { bufferListener = undefined }
+        }),
+      }
+      const manager = new StreamSessions(port, 4, () => `stream-${'d'.repeat(32)}`, { progressCoalesceMs: 400 })
+      const opened = await manager.open({ input: 'one' })
+      const snapshots: import('./streamSessions').StreamSessionsSnapshot[] = []
+      manager.subscribe(snap => snapshots.push(snap))
+      snapshots.length = 0
+
+      // First buffer state always publishes immediately.
+      bufferListener?.({ role: opened.id, state: 'ready', seconds: 10, completeSegments: 5 })
+      expect(snapshots).toHaveLength(1)
+
+      // Continuous seconds/completeSegments ticks coalesce without extending the 400ms window indefinitely.
+      vi.advanceTimersByTime(150)
+      bufferListener?.({ role: opened.id, state: 'ready', seconds: 11, completeSegments: 6 })
+      vi.advanceTimersByTime(150)
+      bufferListener?.({ role: opened.id, state: 'ready', seconds: 12, completeSegments: 6 })
+      expect(snapshots).toHaveLength(1)
+      // Explicit snapshot() still reflects the freshest state immediately.
+      expect(manager.snapshot().sessions[0]?.buffer?.seconds).toBe(12)
+
+      // Fixed 400ms window started at t=150ms -> fires at t=550ms (250ms remaining), not extended by t=300ms tick.
+      vi.advanceTimersByTime(249)
+      expect(snapshots).toHaveLength(1)
+      vi.advanceTimersByTime(1)
+      expect(snapshots).toHaveLength(2)
+      expect(snapshots[1]?.sessions[0]?.buffer).toMatchObject({ seconds: 12, completeSegments: 6 })
+
+      // Structural state change (e.g. commercialBreak or reconnecting) flushes immediately and cancels pending timer.
+      bufferListener?.({ role: opened.id, state: 'ready', seconds: 13, completeSegments: 7 })
+      expect(snapshots).toHaveLength(2)
+      bufferListener?.({ role: opened.id, state: 'reconnecting', seconds: 13, completeSegments: 7, reason: 'stall' })
+      expect(snapshots).toHaveLength(3)
+      expect(snapshots[2]?.sessions[0]?.buffer).toMatchObject({ state: 'reconnecting', reason: 'stall' })
+      vi.advanceTimersByTime(500)
+      expect(snapshots).toHaveLength(3)
+
+      // Pending progress timer produces zero trailing publishes after dispose().
+      bufferListener?.({ role: opened.id, state: 'reconnecting', seconds: 14, completeSegments: 7, reason: 'stall' })
+      await manager.dispose()
+      vi.advanceTimersByTime(1000)
+      expect(snapshots).toHaveLength(3)
+      await f.manager.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

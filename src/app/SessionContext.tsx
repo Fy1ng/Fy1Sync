@@ -8,7 +8,7 @@
  * `setState` bridge would not be.
  */
 
-import { createContext, useContext, useSyncExternalStore, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useRef, useSyncExternalStore, type ReactNode } from 'react'
 import { Session, type SessionSnapshot } from './session'
 
 const SessionContext = createContext<Session | null>(null)
@@ -40,4 +40,39 @@ export function useSessionSnapshot(): SessionSnapshot {
     () => session.snapshot,
     () => session.snapshot,
   )
+}
+
+/**
+ * Subscribe to a derived slice of the session snapshot. Re-renders only when `equals`
+ * reports that the selected slice actually changed, isolating hot components (such as
+ * the danmaku stage) from high-frequency playback progress and buffer ticks.
+ */
+export function useSessionSelector<T>(
+  selector: (snapshot: SessionSnapshot) => T,
+  equals: (a: T, b: T) => boolean = Object.is,
+): T {
+  const session = useSession()
+  const selectorRef = useRef(selector)
+  selectorRef.current = selector
+  const equalsRef = useRef(equals)
+  equalsRef.current = equals
+  const cacheRef = useRef<{ session: Session; snapshot: SessionSnapshot; value: T } | null>(null)
+
+  const subscribe = useCallback((onChange: () => void) => session.subscribe(() => onChange()), [session])
+  const getSnapshot = useCallback((): T => {
+    const nextSnapshot = session.snapshot
+    const cached = cacheRef.current
+    if (cached && cached.session === session && Object.is(cached.snapshot, nextSnapshot)) {
+      return cached.value
+    }
+    const nextValue = selectorRef.current(nextSnapshot)
+    if (cached && cached.session === session && equalsRef.current(cached.value, nextValue)) {
+      cacheRef.current = { session, snapshot: nextSnapshot, value: cached.value }
+      return cached.value
+    }
+    cacheRef.current = { session, snapshot: nextSnapshot, value: nextValue }
+    return nextValue
+  }, [session])
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }

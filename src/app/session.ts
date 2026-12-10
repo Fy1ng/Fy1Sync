@@ -8587,11 +8587,16 @@ export class Session {
   }
 
   private trimChatLog(list: DanmakuMessage[]): DanmakuMessage[] {
+    if (list.length <= CHAT_HISTORY_LIMIT) return list
     // Keep temporary optimistic items outside the real-history quota so a failed send never evicts a real row.
-    let realCount = 0
-    for (const item of list) if (!isOptimisticMessage(item)) realCount++
+    let optimisticCount = 0
+    for (let index = 0; index < list.length; index++) {
+      if (isOptimisticMessage(list[index]!)) optimisticCount++
+    }
+    const realCount = list.length - optimisticCount
     if (realCount <= CHAT_HISTORY_LIMIT) return list
     let drop = realCount - CHAT_HISTORY_LIMIT
+    if (optimisticCount === 0) return list.slice(drop)
     return list.filter(item => {
       if (!isOptimisticMessage(item) && drop > 0) {
         drop--
@@ -11022,7 +11027,7 @@ export class Session {
     const released = useWallClock ? this.timeline.releaseAll() : this.timeline.advance(mediaTime)
     const overlayOut: DanmakuMessage[] = this.pendingImmediateOverlay.splice(0, this.pendingImmediateOverlay.length)
     const visibleForChat: DanmakuMessage[] = []
-    let merged = false
+    let mergeUpdates: Map<string, number> | null = null
     let chatMutated = false
     for (const message of released) {
       if (message.superChat && message.room?.startsWith('bilibili:')) {
@@ -11037,12 +11042,9 @@ export class Session {
       }
       const result = this.danmakuProcessor.process(message, mediaTime)
       if (result.kind === 'hide' || result.kind === 'merge') {
-        if (result.kind === 'merge') {
-          const update = (value: DanmakuMessage) => value.duplicateGroupId === result.groupId ? { ...value, duplicateCount: result.count } : value
-          for (let i = 0; i < visibleForChat.length; i++) visibleForChat[i] = update(visibleForChat[i]!)
-          for (let i = 0; i < overlayOut.length; i++) overlayOut[i] = update(overlayOut[i]!)
-          this.chatLog = this.chatLog.map(update)
-          merged = true
+        if (result.kind === 'merge' && result.groupId) {
+          mergeUpdates ??= new Map<string, number>()
+          mergeUpdates.set(result.groupId, result.count)
         }
         const activeRoom = this.danmakuState.room
         if (!message.selfSent && activeRoom) {
@@ -11110,8 +11112,46 @@ export class Session {
       visibleForChat.push(finalMessage)
       overlayOut.push(finalMessage)
     }
-    if (visibleForChat.length > 0) this.recordChat(visibleForChat)
-    else if (merged || chatMutated) for (const listener of this.chatListeners) listener()
+    let mergedLog: DanmakuMessage[] | null = null
+    if (mergeUpdates && mergeUpdates.size > 0) {
+      for (let i = 0; i < visibleForChat.length; i++) {
+        const item = visibleForChat[i]!
+        const nextCount = item.duplicateGroupId ? mergeUpdates.get(item.duplicateGroupId) : undefined
+        if (nextCount !== undefined && item.duplicateCount !== nextCount) {
+          visibleForChat[i] = { ...item, duplicateCount: nextCount }
+        }
+      }
+      for (let i = 0; i < overlayOut.length; i++) {
+        const item = overlayOut[i]!
+        const nextCount = item.duplicateGroupId ? mergeUpdates.get(item.duplicateGroupId) : undefined
+        if (nextCount !== undefined && item.duplicateCount !== nextCount) {
+          overlayOut[i] = { ...item, duplicateCount: nextCount }
+        }
+      }
+      for (let i = 0; i < this.chatLog.length; i++) {
+        const item = this.chatLog[i]!
+        const nextCount = item.duplicateGroupId ? mergeUpdates.get(item.duplicateGroupId) : undefined
+        if (nextCount !== undefined && item.duplicateCount !== nextCount) {
+          mergedLog ??= this.chatLog.slice()
+          mergedLog[i] = { ...item, duplicateCount: nextCount }
+        }
+      }
+    }
+    if (visibleForChat.length > 0) {
+      if (mergedLog) {
+        mergedLog.push(...visibleForChat)
+        this.chatLog = this.trimChatLog(mergedLog)
+        this.chatTotal += visibleForChat.length
+        for (const listener of this.chatListeners) listener()
+      } else {
+        this.recordChat(visibleForChat)
+      }
+    } else if (mergedLog) {
+      this.chatLog = mergedLog
+      for (const listener of this.chatListeners) listener()
+    } else if ((mergeUpdates && mergeUpdates.size > 0) || chatMutated) {
+      for (const listener of this.chatListeners) listener()
+    }
     return overlayOut
   }
 

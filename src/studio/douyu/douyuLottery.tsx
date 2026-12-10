@@ -133,9 +133,34 @@ function LotteryDetails({ view, activity }: { view: DouyuLotteryView; activity: 
   </>
 }
 
-export function DouyuLotteryCommandGroup({ count, children }: { count: number; children: ReactNode }): ReactNode {
-  return <details className="douyu-lottery-command-group">
-    <summary>{count} 条疑似抽奖口令</summary>
-    {children}
-  </details>
+export function DouyuLotteryCommandGroup({
+  count,
+  children,
+  renderChildren,
+}: {
+  count: number
+  children?: ReactNode
+  renderChildren?: () => ReactNode
+}): ReactNode {
+  const [open, setOpen] = useState(false)
+  return (
+    <details
+      className="douyu-lottery-command-group"
+      open={open}
+      onToggle={(event) => {
+        const next = event.currentTarget.open
+        setOpen((current) => (current === next ? current : next))
+      }}
+    >
+      <summary
+        onClick={(event) => {
+          event.preventDefault()
+          setOpen((current) => !current)
+        }}
+      >
+        {count} 条疑似抽奖口令
+      </summary>
+      {open ? (renderChildren ? renderChildren() : children) : null}
+    </details>
+  )
 }

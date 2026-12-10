@@ -103,3 +103,28 @@ it('keeps suspected commands expandable and the announcement outside the fold', 
   expect(details.open).toBe(true)
   expect(details).toContainElement(screen.getByText('用户手打同文'))
 })
+
+it('lazily invokes renderChildren only after expanding a collapsed command group', () => {
+  const renderChildren = vi.fn(() => (
+    <>
+      <div>延迟渲染口令一</div>
+      <div>延迟渲染口令二</div>
+    </>
+  ))
+  render(<DouyuLotteryCommandGroup count={200} renderChildren={renderChildren} />)
+  const summary = screen.getByText('200 条疑似抽奖口令')
+  const details = summary.closest('details')!
+
+  expect(details.open).toBe(false)
+  expect(renderChildren).not.toHaveBeenCalled()
+  expect(screen.queryByText('延迟渲染口令一')).toBeNull()
+
+  fireEvent.click(summary)
+  expect(details.open).toBe(true)
+  expect(renderChildren).toHaveBeenCalledTimes(1)
+  expect(details).toContainElement(screen.getByText('延迟渲染口令一'))
+
+  fireEvent.click(summary)
+  expect(details.open).toBe(false)
+  expect(screen.queryByText('延迟渲染口令一')).toBeNull()
+})

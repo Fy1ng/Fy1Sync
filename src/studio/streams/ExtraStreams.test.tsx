@@ -12,7 +12,11 @@ import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { FeatureEvent } from '../../../electron/featureContracts'
 import type { StreamSessionView, StreamSessionsSnapshot } from '../../../electron/streamSessions'
 import { BrowserLoginImportProvider } from '../login/BrowserLoginImport'
-import { ExtraStreams, openInputFor } from './ExtraStreams'
+import { ExtraStreams, openInputFor, reconcileIncomingSnapshot } from './ExtraStreams'
+import * as loginStatusModule from '../login/status'
+import { MediaRegistry } from './mediaRegistry'
+import { StreamWindow } from './StreamWindow'
+import { WORKSPACE_STORAGE_KEY } from './workspaceState'
 import { MAX_ENTRIES, arrangeStreams, boundLayout, clampRect, defaultRect, movedRect, pruneLayout, readLayout, readLayoutPreference, resizedRect,
   selectLayoutMode, writeLayout, writeLayoutPreference } from './layout'
 import type { MediaError } from '../../media/hlsController'
@@ -1512,5 +1516,199 @@ describe('split layout', () => {
     fireEvent.click(within(dialog2).getByRole('button', { name: '关闭' }))
     // Panel stays open after importing & loading the stream, with input cleared for the next room.
     expect(screen.getByRole('textbox', { name: '直播间房间号或链接' })).toHaveValue('')
+  })
+
+  it('reuses unchanged StreamSessionView references across deep-cloned IPC snapshots so sibling StreamWindow does not re-render', async () => {
+    const snap1: StreamSessionsSnapshot = {
+      maxExtraStreams: 16,
+      sessions: [
+        view(ID, { buffer: { role: ID as StreamSessionView['id'], state: 'ready', seconds: 10 } }),
+        view(ID_2, {
+          stream: {
+            platform: 'bilibili', url: `/media/${ID_2}.m3u8`, kind: 'hls', label: 'B站 222', channel: '222', requiresProxy: false,
+            qualities: [{ id: 'origin', label: '原画' }], quality: 'origin',
+          },
+          buffer: { role: ID_2 as StreamSessionView['id'], state: 'ready', seconds: 20 },
+        }),
+      ],
+    }
+    const incoming2: StreamSessionsSnapshot = structuredClone(snap1)
+    incoming2.sessions[0]!.buffer!.seconds = 14
+    const snap2 = reconcileIncomingSnapshot(snap1, incoming2)
+    expect(snap2.sessions[0]).not.toBe(snap1.sessions[0])
+    expect(snap2.sessions[1]).toBe(snap1.sessions[1])
+
+    const registry = new MediaRegistry()
+    registry.hold()
+    const onSelect = vi.fn()
+    const onRect = vi.fn()
+    const onView = vi.fn()
+    const onClosed = vi.fn()
+    const onPip = vi.fn()
+    const onBeginSwapDrag = vi.fn()
+    const onToggleFocus = vi.fn()
+    const onSplit = vi.fn()
+
+    function Wall({ current }: { current: StreamSessionsSnapshot }) {
+      return (
+        <>
+          <StreamWindow
+            view={current.sessions[0]!}
+            placement={null}
+            wallSlot={{
+              slotId: 'slot-1',
+              rect: { x: 0, y: 0, w: 400, h: 300 },
+              style: { left: 0, top: 0, width: 400, height: 300, zIndex: 2 },
+              focused: false,
+              hiddenByFocus: false,
+              dragSource: false,
+              dragTarget: false,
+              canSplit: true,
+              onBeginSwapDrag,
+              onToggleFocus,
+              onSplit,
+            }}
+            selected={false}
+            pip={null}
+            registry={registry}
+            onSelect={onSelect}
+            onRect={onRect}
+            onView={onView}
+            onClosed={onClosed}
+            onPip={onPip}
+          />
+          <StreamWindow
+            view={current.sessions[1]!}
+            placement={null}
+            wallSlot={{
+              slotId: 'slot-2',
+              rect: { x: 400, y: 0, w: 400, h: 300 },
+              style: { left: 400, top: 0, width: 400, height: 300, zIndex: 2 },
+              focused: false,
+              hiddenByFocus: false,
+              dragSource: false,
+              dragTarget: false,
+              canSplit: true,
+              onBeginSwapDrag,
+              onToggleFocus,
+              onSplit,
+            }}
+            selected={false}
+            pip={null}
+            registry={registry}
+            onSelect={onSelect}
+            onRect={onRect}
+            onView={onView}
+            onClosed={onClosed}
+            onPip={onPip}
+          />
+        </>
+      )
+    }
+
+    const useLoginSpy = vi.spyOn(loginStatusModule, 'useLoginStatus')
+    const { rerender, unmount } = render(<Wall current={snap1} />)
+    await flush()
+    useLoginSpy.mockClear()
+
+    // Stream A changed, Stream B kept identical reference -> StreamWindow renders ONLY once (for A), ZERO renders for B!
+    rerender(<Wall current={snap2} />)
+    await flush()
+    expect(useLoginSpy).toHaveBeenCalledTimes(1)
+    useLoginSpy.mockRestore()
+
+    unmount()
+    registry.release()
+  })
+
+  it('places a newly opened stream into the clicked non-first empty slot even when an early opening push arrives before RPC resolves', async () => {
+    sessions = []
+    window.localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({
+      version: 2,
+      viewMode: 'wall',
+      presetId: '2x2',
+      borderless: false,
+      secondaryInSplit: false,
+      autoPromotedFromSingle: false,
+      defaultTwoPanePreset: '1x2',
+      tree: {
+        kind: 'branch',
+        id: 'root',
+        axis: 'vertical',
+        weights: [0.5, 0.5],
+        children: [
+          {
+            kind: 'branch',
+            id: 'top',
+            axis: 'horizontal',
+            weights: [0.5, 0.5],
+            children: [
+              { kind: 'leaf', id: 'slot-0' },
+              { kind: 'leaf', id: 'slot-1' },
+            ],
+          },
+          {
+            kind: 'branch',
+            id: 'bottom',
+            axis: 'horizontal',
+            weights: [0.5, 0.5],
+            children: [
+              { kind: 'leaf', id: 'slot-2' },
+              { kind: 'leaf', id: 'slot-3' },
+            ],
+          },
+        ],
+      },
+      slots: {
+        'slot-0': { kind: 'primary' },
+        'slot-1': { kind: 'empty' },
+        'slot-2': { kind: 'empty' },
+        'slot-3': { kind: 'empty' },
+      },
+    }))
+
+    let resolveOpen!: (value: { ok: true; value: StreamSessionView }) => void
+    const orig = invoke.getMockImplementation() as (method: string, args: unknown) => Promise<unknown>
+    invoke.mockImplementation(async (method: string, args: unknown) => {
+      if (method === 'openStreamSession') {
+        const opening = view(ID_2, { input: '8888', phase: 'opening', stream: null })
+        sessions = [opening]
+        // Simulate main process pushing `opening` BEFORE openStreamSession RPC settles.
+        for (const listener of listeners) listener({ topic: 'streams', data: snapshot() })
+        return new Promise((resolve) => { resolveOpen = resolve })
+      }
+      return orig(method, args)
+    })
+
+    function Host() {
+      const [adding, setAdding] = useState(false)
+      return (
+        <div className="studio">
+          <ExtraStreams adding={adding} onAddingChange={setAdding} />
+        </div>
+      )
+    }
+
+    const { container } = render(<Host />)
+    await flush()
+
+    // Click the 2nd empty slot (slot-2, index 1 among the 3 empty placeholders), NOT the first empty slot (slot-1).
+    const emptySlotButtons = screen.getAllByRole('button', { name: /添加直播间/ })
+    expect(emptySlotButtons.length).toBeGreaterThanOrEqual(2)
+    fireEvent.click(emptySlotButtons[1]!)
+
+    const input = await screen.findByRole('textbox', { name: '直播间房间号或链接' })
+    fireEvent.change(input, { target: { value: '8888' } })
+    fireEvent.submit(input.closest('form')!)
+
+    await waitFor(() => expect(resolveOpen).toBeDefined())
+    const ready = view(ID_2, { input: '8888', phase: 'ready' })
+    sessions = [ready]
+    await act(async () => { resolveOpen({ ok: true, value: ready }) })
+    await flush()
+
+    const placed = container.querySelector<HTMLElement>('[data-slot-id="slot-2"]')
+    expect(placed).not.toBeNull()
+    expect(placed?.textContent).toContain('8888')
   })
 })
