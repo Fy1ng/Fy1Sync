@@ -719,7 +719,7 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     expect(launchAnim).toBeDefined()
     expect(launchAnim!.options).toMatchObject({
       duration: LAUNCH_ARC_MS,
-      easing: 'cubic-bezier(0.25, 0.46, 0.45, 0.94)',
+      easing: 'cubic-bezier(0.22, 0.61, 0.36, 1)',
       fill: 'forwards',
     })
     expect(launchAnim!.keyframes.length).toBeGreaterThanOrEqual(5)

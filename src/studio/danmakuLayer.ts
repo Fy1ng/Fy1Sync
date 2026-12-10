@@ -24,8 +24,8 @@ import { prefersReducedMotion } from './motion'
 
 /** Room for the text shadow past the box, so a message is gone before its node is. */
 const SHADOW_PX = 4
-export const LAUNCH_ARC_MS = 620
-const LAUNCH_ARC_EASE = 'cubic-bezier(0.25, 0.46, 0.45, 0.94)'
+export const LAUNCH_ARC_MS = 480
+const LAUNCH_ARC_EASE = 'cubic-bezier(0.22, 0.61, 0.36, 1)'
 const LAUNCH_ARC_SAMPLES = 8
 const LAUNCH_REDUCED_FADE_MS = 120
 const LAUNCH_RIGHT_INSET_PX = 16
@@ -48,8 +48,8 @@ function buildLaunchArcKeyframes(
   const dx = landX - startX
   const dy = targetY - startY
   const dist = Math.hypot(dx, dy)
-  const arcX = -Math.min(36, Math.max(12, dist * 0.06))
-  const arcY = -Math.min(48, Math.max(14, dist * 0.08))
+  const arcX = -Math.min(30, Math.max(8, dist * 0.05))
+  const arcY = -Math.min(42, Math.max(10, dist * 0.07))
   const maxX = Math.max(12, stageWidth - 24)
 
   const frames: Keyframe[] = []
@@ -67,10 +67,10 @@ function buildLaunchArcKeyframes(
         ? targetY
         : roundTenth(Math.max(0, startY + dy * s + arcY * bow))
     const scale = i === 0
-      ? 0.86
+      ? 0.88
       : i === LAUNCH_ARC_SAMPLES
         ? 1
-        : Math.round((0.86 + 0.14 * s + 0.1 * bow) * 1000) / 1000
+        : Math.round((0.88 + 0.12 * s + 0.08 * bow) * 1000) / 1000
     frames.push({
       transform: `translate3d(${x}px, ${y}px, 0) scale(${scale})`,
       opacity: i === 0 ? 0.88 : 1,
