@@ -34,7 +34,7 @@ const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/
 
 type LegacyFileValidity = 'valid' | 'empty' | 'corrupt'
 
-function sleepSync(ms: number): void {
+export function sleepSync(ms: number): void {
   try {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
   } catch {
