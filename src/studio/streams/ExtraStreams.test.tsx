@@ -1199,6 +1199,54 @@ describe('the add form', () => {
     expect(onAddingChange).toHaveBeenCalledWith(false)
   })
 
+  it('routes the first stream to the empty primary stage and sends subsequent streams to extra sessions', async () => {
+    sessions = []
+    let mainEmpty = true
+    const loadIntoMain = vi.fn(async () => {
+      mainEmpty = false
+      return { ok: true as const }
+    })
+    const onAddingChange = vi.fn()
+    const makeTree = () => (
+      <StrictMode>
+        <div className="studio">
+          <ExtraStreams
+            adding
+            onAddingChange={onAddingChange}
+            primaryFallback={{
+              empty: mainEmpty,
+              isMainEmpty: () => mainEmpty,
+              loadIntoMain,
+            }}
+          />
+        </div>
+      </StrictMode>
+    )
+    const { rerender } = render(makeTree())
+    await flush()
+    expect(screen.getByText('首个将载入主画面')).toBeInTheDocument()
+
+    // First room routes to primary stage instead of opening an extra stream session.
+    const field = screen.getByLabelText('直播间房间号或链接')
+    fireEvent.change(field, { target: { value: '6979222' } })
+    fireEvent.click(screen.getByRole('radio', { name: '哔哩哔哩' }))
+    fireEvent.submit(field.closest('form')!)
+    await flush()
+
+    expect(loadIntoMain).toHaveBeenCalledWith('6979222', 'bilibili', undefined)
+    expect(invoke).not.toHaveBeenCalledWith('openStreamSession', expect.anything())
+    expect(field).toHaveValue('')
+    expect(onAddingChange).not.toHaveBeenCalledWith(false)
+
+    // Rerender with main populated -> second room opens as an extra stream session.
+    rerender(makeTree())
+    expect(screen.queryByText('首个将载入主画面')).toBeNull()
+    fireEvent.change(field, { target: { value: '888888' } })
+    fireEvent.submit(field.closest('form')!)
+    await flush()
+    expect(invoke).toHaveBeenCalledWith('openStreamSession', { input: '888888', platform: 'bilibili', preferHighestQuality: true })
+  })
+
   it('opens a Huya vanity room using the selected platform', async () => {
     renderStreams(true)
     await flush()

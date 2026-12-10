@@ -193,11 +193,23 @@ function slotPositionStyle(
   }
 }
 
+export interface PrimaryStreamFallback {
+  readonly empty: boolean
+  readonly isMainEmpty: () => boolean
+  readonly loadIntoMain: (
+    input: string,
+    roomPlatform?: RoomPlatform,
+    direct?: DirectStreamOptions,
+  ) => Promise<{ ok: true } | { ok: false; message: string; detail?: unknown }>
+}
+
 export function ExtraStreams({
   adding,
   onAddingChange,
   addTriggerRef,
   onOpenSearch,
+  hasPendingSearchSlotRef,
+  primaryFallback,
   primaryRef,
   safeInsets,
   secondarySplit,
@@ -209,6 +221,8 @@ export function ExtraStreams({
   onAddingChange: (adding: boolean) => void
   addTriggerRef?: React.RefObject<HTMLElement | null>
   onOpenSearch?: () => void
+  hasPendingSearchSlotRef?: React.MutableRefObject<() => boolean>
+  primaryFallback?: PrimaryStreamFallback
   primaryRef?: React.Ref<HTMLDivElement>
   safeInsets?: StageInsets
   secondarySplit?: SecondarySplitConfig
@@ -257,6 +271,16 @@ export function ExtraStreams({
   secondarySplitRef.current = secondarySplit
   const syncedSceneRef = useRef(syncedScene)
   syncedSceneRef.current = syncedScene
+  const primaryFallbackRef = useRef(primaryFallback)
+  primaryFallbackRef.current = primaryFallback
+  const targetSlotForAddRef = useRef(targetSlotForAdd)
+  targetSlotForAddRef.current = targetSlotForAdd
+  if (hasPendingSearchSlotRef) {
+    hasPendingSearchSlotRef.current = () => {
+      const pending = pendingSearchSlot.current
+      return Boolean(pending && Date.now() - pending.at <= PENDING_SEARCH_SLOT_TTL_MS)
+    }
+  }
 
   useEffect(() => {
     registry.hold()
@@ -586,6 +610,19 @@ export function ExtraStreams({
           const parsedDirect = parseDirectDraft(entry.draft.directDraft, entry.draft.text)
           if (!parsedDirect.ok) {
             keepDraft({ youtubeLoginNeeded: false, directOpen: true, problem: parsedDirect.message })
+            return
+          }
+          const fallback = primaryFallbackRef.current
+          if (fallback?.isMainEmpty() && !targetSlotForAddRef.current) {
+            const loaded = await fallback.loadIntoMain(entry.draft.text, entry.draft.roomPlatform, parsedDirect.options)
+            if (!mountedRef.current) return
+            if (loaded.ok) {
+              entry.succeeded = true
+              if (pendingImportRef.current === entry) setSavedDraft(null)
+              setFormResetSeq((n) => n + 1)
+            } else {
+              keepDraft({ youtubeLoginNeeded: false, problem: loaded })
+            }
             return
           }
           const result = await apiClient.feature(
@@ -1563,6 +1600,7 @@ export function ExtraStreams({
         <AddStreamForm
           full={full}
           targetSlotHint={Boolean(targetSlotForAdd)}
+          primaryFallback={primaryFallback}
           onClearTargetSlot={() => setTargetSlotForAdd(null)}
           initialDraft={savedDraft}
           resetSeq={formResetSeq}
@@ -1575,6 +1613,9 @@ export function ExtraStreams({
             setTargetSlotForAdd(null)
             onOpenSearch()
           } : undefined}
+          onOpenedPrimary={(clearForm) => {
+            if (clearForm) setSavedDraft(null)
+          }}
           onOpened={(view, clearForm, text, roomPlatform, direct) => {
             recordOpenedStream(view, text, roomPlatform, direct)
             if (clearForm) {
@@ -1660,22 +1701,26 @@ export function openInputFor(
 function AddStreamForm({
   full,
   targetSlotHint,
+  primaryFallback,
   onClearTargetSlot,
   initialDraft,
   resetSeq,
   submitLockRef,
   onPrepareYoutubeImport,
   onOpenSearch,
+  onOpenedPrimary,
   onOpened,
 }: {
   full: boolean
   targetSlotHint: boolean
+  primaryFallback?: PrimaryStreamFallback
   onClearTargetSlot: () => void
   initialDraft: AddStreamDraft | null
   resetSeq: number
   submitLockRef: React.MutableRefObject<boolean>
   onPrepareYoutubeImport: (draft: AddStreamDraft) => BrowserImportOpenOptions
   onOpenSearch?: () => void
+  onOpenedPrimary?: (clearForm: boolean) => void
   onOpened: (
     view: StreamSessionView,
     clearForm: boolean,
@@ -1787,6 +1832,25 @@ function AddStreamForm({
           }
         }
       }
+      if (!targetSlotHint && primaryFallback?.isMainEmpty()) {
+        const loaded = await primaryFallback.loadIntoMain(submittedText, submittedPlatform, parsedDirect.options)
+        if (!mountedRef.current) return
+        if (loaded.ok) {
+          const unchanged = inputVersionRef.current === submittedVersion
+          onOpenedPrimary?.(unchanged)
+          if (unchanged) {
+            inputVersionRef.current++
+            setText('')
+            setDirectDraft({ ...EMPTY_DIRECT_DRAFT })
+            setDirectOpen(false)
+            setYoutubeLoginNeeded(false)
+            setProblem(null)
+          }
+        } else if (inputVersionRef.current === submittedVersion) {
+          setProblem(loaded)
+        }
+        return
+      }
       const result = await apiClient.feature('openStreamSession', openInputFor(submittedText, submittedPlatform, parsedDirect.options, session?.settings ?? loadSettings()))
       if (!mountedRef.current) return
       if (result.ok) {
@@ -1854,12 +1918,14 @@ function AddStreamForm({
     }}>
       <div className="xs-add-head">
         <p className="xs-add-title">同屏观看</p>
-        {targetSlotHint && (
+        {targetSlotHint ? (
           <span className="xs-target-badge">
             填入已选空位
             <button type="button" className="link-btn" onClick={onClearTargetSlot}>取消</button>
           </span>
-        )}
+        ) : primaryFallback?.empty ? (
+          <span className="xs-target-badge">首个将载入主画面</span>
+        ) : null}
         {onOpenSearch && (
           <button
             type="button"

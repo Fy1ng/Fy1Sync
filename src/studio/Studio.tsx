@@ -14,6 +14,7 @@ import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle, type ShortcutAction } from '../app/shortcuts'
 import { useCamera } from '../app/useCamera'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
+import type { DirectStreamOptions } from '../core/directStream'
 import { errorDetails, errorMessage } from '../core/errorDetails'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import type { WindowMode, WorkspacePlayerCommand, WorkspacePlayerReport, WorkspaceSlotSnapshot } from '../../electron/workspaceContracts'
@@ -48,7 +49,7 @@ import { prefetchSchedule } from './schedule/store'
 import { setNoticeSink, syncLiveNotices } from './douyu/followingNotices'
 import { SettingsSheet, type SettingsSection, type SettingsTarget } from './SettingsSheet'
 import { SourceChip } from './SourceChip'
-import { ROLE_LABEL, SourceLoaderProvider, sourceTitle, useSourceLoader } from './sources'
+import { ROLE_LABEL, SourceLoaderProvider, sourceTitle, useSourceLoader, type RoomPlatform } from './sources'
 import {
   classifyOfficialHealth,
   enterQuickSwitch,
@@ -279,6 +280,8 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   }, [])
   const [addingStream, setAddingStream] = useState(false)
   const addStreamBtnRef = useRef<HTMLButtonElement | null>(null)
+  const extraPendingSearchSlotRef = useRef<() => boolean>(() => false)
+  const mainLoadClaimRef = useRef(false)
   const [statsHudOpen, setStatsHudOpen] = useState(false)
   // 赛程 opens over 添加直播间 or the player and closes back to whichever is behind it.
   const [scheduleFrom, setScheduleFrom] = useState<'intake' | 'source' | null>(null)
@@ -289,6 +292,36 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const loader = useSourceLoader()
   const loaderRef = useRef(loader)
   loaderRef.current = loader
+  const isMainEmptyLive = useCallback((): boolean => {
+    if (mainLoadClaimRef.current) return false
+    const role = session.snapshot.mainRole
+    return session.snapshot.media[role].status === 'empty' && !loaderRef.current.state[role].busy
+  }, [session])
+  const loadIntoMainRole = useCallback(async (
+    input: string,
+    roomPlatform?: RoomPlatform,
+    direct?: DirectStreamOptions,
+  ): Promise<{ ok: true } | { ok: false; message: string; detail?: unknown }> => {
+    mainLoadClaimRef.current = true
+    try {
+      const role = session.snapshot.mainRole
+      const ok = await loaderRef.current.loadInput(role, input, roomPlatform, direct)
+      if (ok) return { ok: true }
+      const problem = loaderRef.current.state[role].problem
+      return {
+        ok: false,
+        message: problem?.message || '主画面载入失败，请检查开播状态、代理或登录信息后重试',
+        detail: problem?.detail ?? problem ?? undefined,
+      }
+    } finally {
+      mainLoadClaimRef.current = false
+    }
+  }, [session])
+  const primaryStreamFallback = useMemo(() => ({
+    empty: snapshot.media[snapshot.mainRole].status === 'empty' && !loader.state[snapshot.mainRole].busy,
+    isMainEmpty: isMainEmptyLive,
+    loadIntoMain: loadIntoMainRole,
+  }), [isMainEmptyLive, loadIntoMainRole, loader.state, snapshot.mainRole, snapshot.media])
   const composer = useComposer()
   const platformComposer = usePlatformComposer()
   const huyaComposer = useHuyaComposer()
@@ -1470,6 +1503,8 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
             onAddingChange={setAddingStream}
             addTriggerRef={addStreamBtnRef}
             onOpenSearch={() => setSearchTarget('extra')}
+            hasPendingSearchSlotRef={extraPendingSearchSlotRef}
+            primaryFallback={primaryStreamFallback}
             primaryRef={primary}
             safeInsets={chromeInsets}
             secondarySplit={secondarySplitConfig}
@@ -1674,6 +1709,12 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
             targetRole={searchTarget}
             onClose={() => setSearchTarget(undefined)}
             onOpenExtraStream={async (item: LiveSearchItem) => {
+              if (isMainEmptyLive() && !extraPendingSearchSlotRef.current()) {
+                const loaded = await loadIntoMainRole(item.url)
+                if (loaded.ok) return true
+                session.notice('warn', loaded.message)
+                return false
+              }
               if (item.platform === 'youtube') {
                 const status = await apiClient.loginStatus().catch(() => null)
                 if (status?.ok && status.value?.youtube && !status.value.youtube.loggedIn) {
