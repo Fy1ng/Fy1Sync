@@ -42,7 +42,14 @@ import { useDouyuWrites } from './douyuWrites'
 import { HUYA_MESSAGE_LIMIT, useHuyaComposer } from './huyaComposerContext'
 import { Icon } from './kit'
 import { BrowserImportButton } from './login/BrowserLoginImport'
-import { canAnimateElement, EASE_OUT, EASE_SPRING } from './motion'
+import {
+  applyScrollOffsets,
+  canAnimateElement,
+  cancelSlotGhost,
+  cloneVisualSubtree,
+  EASE_SPRING,
+  scheduleSlotGhost,
+} from './motion'
 import { isBilibiliSendRoom } from './platformChatSupport'
 import { usePlatformComposer } from './platformComposerContext'
 import {
@@ -71,6 +78,12 @@ const EXPANDED_ESTIMATE_HEIGHT = 74
 const COLLAPSED_ESTIMATE_WIDTH = 92
 const COLLAPSED_ESTIMATE_HEIGHT = 40
 const PANEL_DRAG_IGNORE_SELECTOR = 'textarea, input, button, a, select, label, [role="button"], .quick-say-handle, .say-note'
+const QUICK_SAY_COLLAPSE_GHOST_SLOT = 'quick-say-collapse'
+const QUICK_COLLAPSE_EXIT_MS = 320
+const QUICK_COLLAPSE_EXIT_EASE = 'cubic-bezier(0.4, 0, 0.2, 1)'
+const QUICK_TAB_ENTER_MS = 300
+const QUICK_TAB_ENTER_DELAY_MS = 140
+const QUICK_TAB_ENTER_EASE = 'cubic-bezier(0.25, 0.8, 0.25, 1)'
 
 export function quickDanmakuPlatformForRoom(room: string | null | undefined): QuickDanmakuPlatform | null {
   if (!room) return null
@@ -106,6 +119,107 @@ function readCurrentTranslateX(node: HTMLElement): number {
 }
 
 const NOOP_SUBSCRIBE = () => () => {}
+
+/**
+ * Wraps the expanded quick-danmaku panel so its layout-effect cleanup runs right before React
+ * detaches the DOM node on collapse (`open: true -> false`), letting us capture live geometry
+ * and smoothly animate an inert visual exit ghost toward the docked edge.
+ */
+function QuickPanelHost({
+  panelRef,
+  resolveStageNode,
+  activeAnchorRef,
+  renderMetricsRef,
+  gestureRef,
+  unmountingRef,
+  hasPlatformRef,
+  children,
+  ...divProps
+}: React.HTMLAttributes<HTMLDivElement> & {
+  panelRef: React.MutableRefObject<HTMLDivElement | null>
+  resolveStageNode: () => HTMLElement | null
+  activeAnchorRef: React.RefObject<QuickDanmakuAnchor>
+  renderMetricsRef: React.RefObject<{ width: number; scale: number }>
+  gestureRef: React.RefObject<{ started: boolean } | null>
+  unmountingRef: React.RefObject<boolean>
+  hasPlatformRef: React.RefObject<boolean>
+}): React.ReactNode {
+  const localRef = useRef<HTMLDivElement | null>(null)
+  const setNodeRef = useCallback((node: HTMLDivElement | null) => {
+    localRef.current = node
+    panelRef.current = node
+  }, [panelRef])
+
+  useLayoutEffect(() => {
+    const panel = localRef.current
+    const hostAtMount = resolveStageNode()
+    cancelSlotGhost(hostAtMount, QUICK_SAY_COLLAPSE_GHOST_SLOT)
+    return () => {
+      if (unmountingRef.current || !hasPlatformRef.current || gestureRef.current?.started) return
+      const host = resolveStageNode() ?? hostAtMount
+      if (!panel || !panel.isConnected || !host || !host.isConnected || !canAnimateElement(panel)) return
+      const panelRect = panel.getBoundingClientRect()
+      const hostRect = host.getBoundingClientRect()
+      if (panelRect.width <= 0 || panelRect.height <= 0 || hostRect.width <= 0 || hostRect.height <= 0) return
+
+      const anchor = activeAnchorRef.current
+      const scale = renderMetricsRef.current.scale
+      const { clone, scrollPairs } = cloneVisualSubtree(panel, {
+        skipChild: node =>
+          node instanceof Element
+          && (node.classList.contains('quick-say-countdown-track') || node.classList.contains('quick-say-handles')),
+      })
+      clone.style.width = `${panelRect.width}px`
+      clone.style.transition = 'none'
+
+      const ghostRoot = document.createElement('div')
+      ghostRoot.className = 'quick-say is-exiting-ghost'
+      ghostRoot.dataset.anchor = anchor
+      ghostRoot.setAttribute('aria-hidden', 'true')
+      ;(ghostRoot as HTMLElement & { inert?: boolean }).inert = true
+      ghostRoot.style.setProperty('--qs-scale', String(scale))
+      ghostRoot.style.left = `${panelRect.left - hostRect.left - host.clientLeft + host.scrollLeft}px`
+      ghostRoot.style.top = `${panelRect.top - hostRect.top - host.clientTop + host.scrollTop}px`
+      ghostRoot.style.right = 'auto'
+      ghostRoot.style.bottom = 'auto'
+      ghostRoot.style.width = `${panelRect.width}px`
+      ghostRoot.style.height = `${panelRect.height}px`
+      ghostRoot.appendChild(clone)
+
+      const keyframes: Keyframe[] = anchor === 'right'
+        ? [
+            { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+            { opacity: 0, transform: 'translate3d(44px, 0, 0) scale(0.96)' },
+          ]
+        : anchor === 'left'
+          ? [
+              { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+              { opacity: 0, transform: 'translate3d(-44px, 0, 0) scale(0.96)' },
+            ]
+          : [
+              { opacity: 1, transform: 'scale(1)' },
+              { opacity: 0, transform: 'scale(0.94)' },
+            ]
+
+      scheduleSlotGhost(host, QUICK_SAY_COLLAPSE_GHOST_SLOT, () => {
+        host.appendChild(ghostRoot)
+        applyScrollOffsets(scrollPairs)
+        const anim = clone.animate(keyframes, {
+          duration: QUICK_COLLAPSE_EXIT_MS,
+          easing: QUICK_COLLAPSE_EXIT_EASE,
+          fill: 'forwards',
+        })
+        return { root: ghostRoot, animations: [anim], timeoutMs: QUICK_COLLAPSE_EXIT_MS }
+      })
+    }
+  }, [activeAnchorRef, gestureRef, hasPlatformRef, resolveStageNode, renderMetricsRef, unmountingRef])
+
+  return (
+    <div ref={setNodeRef} {...divProps}>
+      {children}
+    </div>
+  )
+}
 
 export function QuickDanmakuBar({
   open,
@@ -441,6 +555,19 @@ export function QuickDanmakuBar({
 
   // One-shot WAAPI entry animation strictly on open/collapse transitions (never re-triggered by anchor snaps or drag end).
   const hasPlatform = platform !== null
+  const hasPlatformRef = useRef(hasPlatform)
+  hasPlatformRef.current = hasPlatform
+  const unmountingRef = useRef(false)
+
+  useLayoutEffect(() => {
+    unmountingRef.current = false
+    const stageAtMount = resolveStageNode()
+    return () => {
+      unmountingRef.current = true
+      cancelSlotGhost(resolveStageNode() ?? stageAtMount, QUICK_SAY_COLLAPSE_GHOST_SLOT)
+    }
+  }, [resolveStageNode])
+
   useLayoutEffect(() => {
     enterAnimRef.current?.cancel()
     enterAnimRef.current = null
@@ -448,7 +575,11 @@ export function QuickDanmakuBar({
     snapAnimRef.current = null
     if (!hasPlatform) {
       hasEnteredRef.current = false
+      cancelSlotGhost(resolveStageNode(), QUICK_SAY_COLLAPSE_GHOST_SLOT)
       return
+    }
+    if (open) {
+      cancelSlotGhost(resolveStageNode(), QUICK_SAY_COLLAPSE_GHOST_SLOT)
     }
     const isInitial = !hasEnteredRef.current
     hasEnteredRef.current = true
@@ -464,15 +595,20 @@ export function QuickDanmakuBar({
           ? [{ opacity: 0, transform: 'translate3d(-28px, 0, 0) scale(0.97)' }, { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }]
           : [{ opacity: 0, transform: 'scale(0.94)' }, { opacity: 1, transform: 'scale(1)' }]
       : anchor === 'right'
-        ? [{ opacity: 0, transform: 'translateX(100%)' }, { opacity: 1, transform: 'translateX(0)' }]
+        ? [{ opacity: 0, transform: 'translate3d(28px, 0, 0)' }, { opacity: 1, transform: 'translate3d(0, 0, 0)' }]
         : anchor === 'left'
-          ? [{ opacity: 0, transform: 'translateX(-100%)' }, { opacity: 1, transform: 'translateX(0)' }]
+          ? [{ opacity: 0, transform: 'translate3d(-28px, 0, 0)' }, { opacity: 1, transform: 'translate3d(0, 0, 0)' }]
           : [{ opacity: 0, transform: 'scale(0.92)' }, { opacity: 1, transform: 'scale(1)' }]
     const anim = target.animate(
       keyframes,
       open
         ? { duration: 200, easing: EASE_SPRING }
-        : { duration: 190, easing: EASE_OUT, delay: isInitial ? 70 : 0, fill: isInitial ? 'backwards' : 'none' },
+        : {
+            duration: QUICK_TAB_ENTER_MS,
+            easing: QUICK_TAB_ENTER_EASE,
+            delay: isInitial ? 70 : QUICK_TAB_ENTER_DELAY_MS,
+            fill: 'backwards',
+          },
     )
     enterAnimRef.current = anim
     const clear = (): void => { if (enterAnimRef.current === anim) enterAnimRef.current = null }
@@ -1189,8 +1325,14 @@ export function QuickDanmakuBar({
           {hasUnsentDraft && <span className="quick-say-draft-dot" aria-hidden="true" />}
         </button>
       ) : (
-        <div
-          ref={panelRef}
+        <QuickPanelHost
+          panelRef={panelRef}
+          resolveStageNode={resolveStageNode}
+          activeAnchorRef={activeAnchorRef}
+          renderMetricsRef={renderMetricsRef}
+          gestureRef={gestureRef}
+          unmountingRef={unmountingRef}
+          hasPlatformRef={hasPlatformRef}
           className="quick-say-panel"
           role="region"
           aria-label="快捷发弹幕"
@@ -1605,7 +1747,7 @@ export function QuickDanmakuBar({
               />
             ))}
           </div>
-        </div>
+        </QuickPanelHost>
       )}
     </div>
   )

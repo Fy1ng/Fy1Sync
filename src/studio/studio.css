@@ -848,6 +848,13 @@ button {
   justify-content: flex-start;
 }
 
+.studio .quick-say.is-exiting-ghost {
+  position: absolute !important;
+  animation: none !important;
+  pointer-events: none !important;
+  z-index: 40;
+}
+
 .studio .quick-say[data-dragging='true'] {
   user-select: none;
 }
@@ -875,7 +882,7 @@ button {
   user-select: none;
   touch-action: none;
   will-change: transform, opacity;
-  transition: opacity 220ms var(--ease), transform 220ms var(--ease), border-radius 180ms var(--ease), box-shadow 180ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease);
+  transition: opacity 300ms cubic-bezier(0.25, 0.8, 0.25, 1), transform 300ms cubic-bezier(0.25, 0.8, 0.25, 1), border-radius 180ms var(--ease), box-shadow 180ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease);
 }
 
 .studio .quick-say[data-anchor='left'] .quick-say-tab {
@@ -1077,19 +1084,19 @@ button {
 
 .studio .quick-say-grip {
   flex: none;
-  width: calc(18px * var(--qs-scale));
+  width: calc(20px * var(--qs-scale));
   height: calc(30px * var(--qs-scale));
   margin-left: calc(-2px * var(--qs-scale));
   border-radius: calc(8px * var(--qs-scale));
-  color: var(--ash-2);
+  color: var(--ash);
   cursor: grab;
   touch-action: none;
   user-select: none;
 }
 
 .studio .quick-say-grip .icon {
-  width: calc(15px * var(--qs-scale));
-  height: calc(15px * var(--qs-scale));
+  width: calc(16px * var(--qs-scale));
+  height: calc(16px * var(--qs-scale));
 }
 
 .studio .quick-say-grip:hover {

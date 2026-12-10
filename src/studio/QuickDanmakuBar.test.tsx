@@ -31,6 +31,7 @@ import { Studio } from './Studio'
 interface MockAnim {
   node: Element
   keyframes: Keyframe[]
+  options?: KeyframeAnimationOptions | number
   pause: ReturnType<typeof vi.fn>
   play: ReturnType<typeof vi.fn>
   cancel: ReturnType<typeof vi.fn>
@@ -135,10 +136,11 @@ beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(540)
   Object.defineProperty(HTMLElement.prototype, 'animate', {
     configurable: true,
-    value: vi.fn(function (this: Element, keyframes: Keyframe[]) {
+    value: vi.fn(function (this: Element, keyframes: Keyframe[], options?: KeyframeAnimationOptions | number) {
       const animation: MockAnim = {
         node: this,
         keyframes,
+        options,
         pause: vi.fn(),
         play: vi.fn(),
         cancel: vi.fn(() => { animation.playState = 'idle' }),
@@ -1152,5 +1154,65 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     })
     await oldSend
     expect(session.bilibiliNextAllowedAt).toBeNull()
+  })
+
+  it('plays a smooth panel exit ghost and delayed tab entry on collapse, cancels on reopen, and skips ghost on unmount', async () => {
+    const { container, unmount } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+    const theater = container.querySelector('.theater') as HTMLElement
+    vi.spyOn(theater, 'getBoundingClientRect').mockReturnValue({
+      left: 0, top: 0, width: 960, height: 540, right: 960, bottom: 540, x: 0, y: 0, toJSON: () => ({}),
+    } as DOMRect)
+
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+    const panel = container.querySelector('.quick-say-panel') as HTMLElement
+    vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue({
+      left: 540, top: 340, width: 418, height: 74, right: 958, bottom: 414, x: 540, y: 340, toJSON: () => ({}),
+    } as DOMRect)
+
+    animations = []
+    fireEvent.click(screen.getByRole('button', { name: '收起快捷发弹幕' }))
+    await act(async () => { await Promise.resolve() })
+
+    const ghost = container.querySelector('.quick-say.is-exiting-ghost') as HTMLElement | null
+    expect(ghost).not.toBeNull()
+    expect(ghost?.getAttribute('aria-hidden')).toBe('true')
+    const ghostPanel = ghost?.querySelector('.quick-say-panel') as HTMLElement | null
+    expect(ghostPanel).not.toBeNull()
+    expect(ghost?.querySelector('.quick-say-handles')).toBeNull()
+
+    const exitAnim = animations.find(a => a.node === ghostPanel)
+    expect(exitAnim).toBeDefined()
+    expect(exitAnim!.options).toMatchObject({
+      duration: 320,
+      easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
+      fill: 'forwards',
+    })
+    expect(exitAnim!.keyframes[0]?.opacity).toBe(1)
+    expect(exitAnim!.keyframes[1]?.opacity).toBe(0)
+
+    const tab = container.querySelector('.quick-say-tab') as HTMLElement
+    const tabEnterAnim = animations.find(a => a.node === tab)
+    expect(tabEnterAnim).toBeDefined()
+    expect(tabEnterAnim!.options).toMatchObject({
+      duration: 300,
+      delay: 140,
+      easing: 'cubic-bezier(0.25, 0.8, 0.25, 1)',
+      fill: 'backwards',
+    })
+
+    // Rapid reopen immediately cancels and removes the exit ghost.
+    fireEvent.click(tab)
+    await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+    expect(container.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
+
+    // Unmounting the whole component while open must NOT leave a collapse ghost behind.
+    const panel2 = container.querySelector('.quick-say-panel') as HTMLElement
+    vi.spyOn(panel2, 'getBoundingClientRect').mockReturnValue({
+      left: 540, top: 340, width: 418, height: 74, right: 958, bottom: 414, x: 540, y: 340, toJSON: () => ({}),
+    } as DOMRect)
+    unmount()
+    await act(async () => { await Promise.resolve() })
+    expect(theater.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
   })
 })
