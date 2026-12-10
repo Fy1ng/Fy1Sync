@@ -4,8 +4,8 @@
 
 ## 当前状态
 
-- 清单 revision：`5`
-- 最新 Windows x64 安装版：`0.8.0`
+- 清单 revision：`6`
+- 最新 Windows x64 安装版：`0.9.0`
 - 已收录下载镜像：`github` / `gitcode`
 
 客户端通过内置公钥校验 `manifest.txt`（与 `manifest.json` 字节一致）的 Ed25519 签名与版本号，再按各镜像的精确来源白名单与 SHA-256 流式下载验证完整应用安装包，不依赖代码托管平台登录态。
