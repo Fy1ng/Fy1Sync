@@ -25,7 +25,7 @@ export async function launchApplication(label: string, options: { softwareVideo?
   strictOffline?: boolean
   windowMode?: 'single' | 'split'
   extraEnv?: Record<string, string>
-  onlineUpdates?: { source: OnlineUpdateSource; responses: Record<string, string>; autoCheck?: boolean }
+  onlineUpdates?: { source: OnlineUpdateSource; responses: Record<string, string>; autoCheck?: boolean; checkIntervalMs?: number }
   seedUserData?: (userDataDir: string) => Promise<void> | void
 } = {}): Promise<RunningApplication> {
   const dataDir = path.join(testDataRoot, randomUUID().slice(0, 12))
@@ -67,6 +67,7 @@ export async function launchApplication(label: string, options: { softwareVideo?
       responses,
       fail,
       ...(options.onlineUpdates.autoCheck ? { autoCheck: true } : {}),
+      ...(options.onlineUpdates.checkIntervalMs !== undefined ? { checkIntervalMs: options.onlineUpdates.checkIntervalMs } : {}),
     })
     if (Buffer.byteLength(content) > 96 * 1_048_576) throw new Error('Online update fixture exceeds the offline transport limit')
     await mkdir(env.STREAM_SYNC_DATA_DIR!, { recursive: true })

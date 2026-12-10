@@ -5,7 +5,8 @@ import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { FeatureEvent } from '../../../electron/featureContracts'
 import type { OnlineUpdateItemState, OnlineUpdateState } from '../../../electron/onlineUpdateContracts'
 import type { ApiResult } from '../../app/apiClient'
-import { AppUpdateSettings } from './AppUpdate'
+import { AppUpdateSettings, StartupUpdatePrompt } from './AppUpdate'
+import { extractPrimaryReleaseNotes } from './releaseNotes'
 
 const empty: OnlineUpdateItemState = {
   phase: 'unavailable', version: null, notes: null, downloadedBytes: 0, totalBytes: null,
@@ -421,5 +422,142 @@ describe('signed online update settings', () => {
     act(() => { for (const listener of listeners) listener({ topic: 'cs2-schedule', data: { type: 'logos-updated' } }) })
     expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
     expect(invoke).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('startup and periodic update prompt', () => {
+  function emitStartupUpdate(state: OnlineUpdateState) {
+    act(() => {
+      for (const listener of listeners) listener({ topic: 'startup-update', data: state })
+    })
+  }
+
+  it('extracts primary changelog highlights while stripping boilerplate delivery sections', () => {
+    const blocks = extractPrimaryReleaseNotes([
+      '# Fy1Sync 0.8.0',
+      '',
+      '## 更新内容',
+      '',
+      '- 品牌视觉与界面交互焕新:',
+      '  - 重绘暗色电竞工作室风格应用图标.',
+      '  - 新增悬浮 **快捷发弹幕** 栏与 `Alt+I` 统计浮窗.',
+      '- 优化直播追帧稳定性.',
+      '',
+      '## 更新方式',
+      '',
+      'Windows x64 安装版可在启动提示中查看新版.',
+    ].join('\n'))
+
+    expect(blocks).toEqual([
+      {
+        kind: 'list',
+        items: [
+          {
+            text: '品牌视觉与界面交互焕新:',
+            children: [
+              '重绘暗色电竞工作室风格应用图标.',
+              '新增悬浮 **快捷发弹幕** 栏与 `Alt+I` 统计浮窗.',
+            ],
+          },
+          {
+            text: '优化直播追帧稳定性.',
+            children: [],
+          },
+        ],
+      },
+    ])
+  })
+
+  it('preserves meaningful extra sections such as upgrade notices', () => {
+    const blocks = extractPrimaryReleaseNotes([
+      '## 更新内容',
+      '',
+      '- 恢复默认单窗口播放.',
+      '',
+      '## 从 0.7.0 升级',
+      '',
+      '请先检查更新获取修复.',
+    ].join('\n'))
+
+    expect(blocks).toEqual([
+      { kind: 'list', items: [{ text: '恢复默认单窗口播放.', children: [] }] },
+      { kind: 'heading', text: '从 0.7.0 升级' },
+      { kind: 'paragraph', text: '请先检查更新获取修复.' },
+    ])
+  })
+
+  it('displays formatted primary release notes safely inside the modal and strips boilerplate', () => {
+    render(<StartupUpdatePrompt />)
+    emitStartupUpdate({
+      ...available,
+      application: {
+        ...available.application,
+        version: '0.9.0',
+        notes: [
+          '## 更新内容',
+          '',
+          '- 核心体验升级:',
+          '  - 新增 **30 分钟** 定时检查与 `Alt+I` 诊断浮窗',
+          '  - <script>window.__xss=1</script> 纯文本防御校验',
+          '',
+          '## 更新方式',
+          '',
+          'Windows x64 安装版请前往发布页或关于页下载.',
+        ].join('\n'),
+      },
+    })
+
+    const dialog = screen.getByRole('dialog', { name: '发现新版本' })
+    expect(within(dialog).getByText('0.2.0')).toBeInTheDocument()
+    expect(within(dialog).getByText('0.9.0')).toBeInTheDocument()
+    const notesRegion = within(dialog).getByRole('region', { name: '主要更新内容' })
+    expect(within(notesRegion).getByText('核心体验升级:')).toBeInTheDocument()
+    expect(within(notesRegion).getByText('30 分钟').tagName).toBe('STRONG')
+    expect(within(notesRegion).getByText('Alt+I').tagName).toBe('CODE')
+    expect(within(notesRegion).getByText(/<script>window\.__xss=1<\/script>/)).toBeInTheDocument()
+    expect(document.querySelector('script')).toBeNull()
+    expect(within(notesRegion).queryByText(/Windows x64 安装版请前往发布页/)).toBeNull()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '稍后' }))
+    expect(screen.queryByRole('dialog', { name: '发现新版本' })).toBeNull()
+  })
+
+  it('omits the release notes box cleanly when notes are missing, blank, or boilerplate-only', () => {
+    render(<StartupUpdatePrompt />)
+    emitStartupUpdate({
+      ...available,
+      application: { ...available.application, version: '0.9.0', notes: '   ' },
+    })
+
+    const dialog = screen.getByRole('dialog', { name: '发现新版本' })
+    expect(within(dialog).getByText('0.9.0')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('region', { name: '主要更新内容' })).toBeNull()
+
+    emitStartupUpdate({
+      ...available,
+      application: { ...available.application, version: '0.9.1', notes: '## 下载选择\n\n仅下载说明' },
+    })
+    expect(within(dialog).getByText('0.9.1')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('region', { name: '主要更新内容' })).toBeNull()
+  })
+
+  it('preserves nested list hierarchy across blank lines and parses malformed long headings linearly', () => {
+    const blocks = extractPrimaryReleaseNotes([
+      '## 更新内容',
+      '',
+      '- 分组一:',
+      '',
+      '  - 子项一',
+      '',
+      '  - 子项二',
+    ].join('\n'))
+    expect(blocks).toEqual([
+      { kind: 'list', items: [{ text: '分组一:', children: ['子项一', '子项二'] }] },
+    ])
+
+    const malformed = `## ${' '.repeat(4000)}a\u2028b\n\n- 正常条目`
+    const parsed = extractPrimaryReleaseNotes(malformed)
+    expect(parsed).toHaveLength(2)
+    expect(parsed[1]).toEqual({ kind: 'list', items: [{ text: '正常条目', children: [] }] })
   })
 })

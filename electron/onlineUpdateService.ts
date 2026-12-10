@@ -380,6 +380,8 @@ export class OnlineUpdateService {
   private readyInstaller: VerifiedUpdateProof | null = null
   private initial: Promise<void> = Promise.resolve()
   private flight: Promise<OnlineUpdateState> | null = null
+  private queuedDownload: Promise<OnlineUpdateState> | null = null
+  private queuedDownloadCancelled = false
   private controller: AbortController | null = null
   private activeOperation: 'application' | 'check' | null = null
   private progress: OnlineUpdateItemState | null = null
@@ -497,7 +499,7 @@ export class OnlineUpdateService {
 
   setSource(id: OnlineUpdateSourceId): OnlineUpdateState {
     if (!this.source?.mirrors.some(value => value.id === id)) throw new Error('该在线更新来源未配置')
-    if (this.disposed || this.flight || this.verifyingInstaller) throw new Error('正在处理在线更新，请完成后再切换来源')
+    if (this.disposed || this.flight || this.queuedDownload || this.verifyingInstaller) throw new Error('正在处理在线更新，请完成后再切换来源')
     if (id === this.selected) return this.state()
     new PrivateJsonStore<{ source: OnlineUpdateSourceId }>(this.options.userDataDir, 'online-updates/source.json').save({ source: id })
     this.selected = id
@@ -511,6 +513,7 @@ export class OnlineUpdateService {
   }
 
   check(): Promise<OnlineUpdateState> {
+    if (this.flight && this.activeOperation !== 'check') return Promise.resolve(this.state())
     return this.run('check', async signal => {
       const mirror = this.source!.mirrors.find(value => value.id === this.selected)!
       this.phase = 'checking'
@@ -557,6 +560,31 @@ export class OnlineUpdateService {
   }
 
   download(): Promise<OnlineUpdateState> {
+    if (this.disposed || !this.source || this.cacheInvalid || this.verifyingInstaller) return Promise.resolve(this.state())
+    if (this.queuedDownload) return this.queuedDownload
+    if (this.flight && this.activeOperation === 'check') {
+      const expectedVersion = this.archive?.latest.catalog.application?.version ?? null
+      const pendingCheck = this.flight
+      this.queuedDownloadCancelled = false
+      const queued = pendingCheck.then(checked => {
+        if (this.queuedDownload === queued) this.queuedDownload = null
+        const cancelled = this.queuedDownloadCancelled
+        this.queuedDownloadCancelled = false
+        if (cancelled || this.disposed || !this.source || this.cacheInvalid || this.verifyingInstaller) {
+          return this.state()
+        }
+        if (checked.phase !== 'idle') return checked
+        if (expectedVersion !== null && checked.application.version !== expectedVersion) return checked
+        if (checked.application.phase !== 'available') return checked
+        return this.startApplicationDownload()
+      })
+      this.queuedDownload = queued
+      return queued
+    }
+    return this.startApplicationDownload()
+  }
+
+  private startApplicationDownload(): Promise<OnlineUpdateState> {
     return this.run('application', async signal => {
       const available = this.applicationItem()
       if (available.phase !== 'available') return
@@ -580,7 +608,7 @@ export class OnlineUpdateService {
   }
 
   private run(operationKind: 'application' | 'check', operation: (signal: AbortSignal) => Promise<void>): Promise<OnlineUpdateState> {
-    if (this.flight) return this.flight
+    if (this.flight) return this.activeOperation === operationKind ? this.flight : Promise.resolve(this.state())
     if (this.disposed || !this.source || this.cacheInvalid || this.verifyingInstaller) return Promise.resolve(this.state())
     const controller = new AbortController()
     this.controller = controller
@@ -616,10 +644,11 @@ export class OnlineUpdateService {
   }
 
   cancel(): Promise<OnlineUpdateState> {
+    if (this.queuedDownload) this.queuedDownloadCancelled = true
     // Once the validated artifact is atomically committed, report that result rather than
     // claiming cancellation and discarding a successfully staged update.
     if (this.flight && !this.committing) this.controller?.abort()
-    return this.flight ?? Promise.resolve(this.state())
+    return this.queuedDownload ?? this.flight ?? Promise.resolve(this.state())
   }
 
   private transport(signal: AbortSignal, limit: number) {
@@ -732,7 +761,7 @@ export class OnlineUpdateService {
   }
 
   async installerPath(): Promise<string> {
-    if (this.disposed || this.flight || this.verifyingInstaller || this.cacheInvalid) throw new Error('当前不能执行完整应用更新')
+    if (this.disposed || this.flight || this.queuedDownload || this.verifyingInstaller || this.cacheInvalid) throw new Error('当前不能执行完整应用更新')
     this.verifyingInstaller = true
     try {
       await this.initial
