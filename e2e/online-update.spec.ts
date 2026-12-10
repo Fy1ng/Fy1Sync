@@ -32,13 +32,16 @@ function publisher() {
     return { payload: payload.toString('base64'), signature: sign(null, payload, keys.privateKey).toString('base64') }
   }
   const installerBytes = Buffer.from('SYNTHETIC_NON_EXECUTABLE_INSTALLER_FIXTURE')
-  const application = (version = '999.0.0'): ApplicationUpdateEntry => ({
+  const application = (
+    version = '999.0.0',
+    notes = 'Synthetic installer metadata only. This E2E must never execute an installer.',
+  ): ApplicationUpdateEntry => ({
     version,
     platform: 'win32',
     arch: 'x64',
     sha256: digest(installerBytes),
     bytes: installerBytes.length,
-    notes: 'Synthetic installer metadata only. This E2E must never execute an installer.',
+    notes,
     downloads: {
       github: { url: 'https://updates.example.org/installer.exe', redirectOrigins: [] },
       gitcode: { url: 'https://gitcode.example.org/installer.exe', redirectOrigins: [] },
@@ -200,6 +203,7 @@ test('启动健康计时自动调度检查并弹出新版本提示, 稍后不会
     await expect(prompt).toBeVisible({ timeout: 10_000 })
     await expect(prompt.getByText('999.0.0', { exact: true })).toBeVisible()
     await expect(prompt.getByText(appPackage.version, { exact: true })).toBeVisible()
+    await expect(prompt.getByRole('region', { name: '主要更新内容' })).toContainText('Synthetic installer metadata only.')
     expect(await prompt.evaluate(node => node.matches(':modal'))).toBe(true)
     expect(running.application.windows()).toHaveLength(1)
     await prompt.getByRole('button', { name: '稍后' }).click()
@@ -225,6 +229,74 @@ test('启动健康计时自动调度检查并弹出新版本提示, 稍后不会
     })) })
     await check()
     await expect(prompt).toHaveCount(0)
+  } finally {
+    await running.close()
+  }
+})
+
+test('运行中定时检查发现新版自动覆盖弹窗并展示主要更新内容, 同版本关闭后不重复打扰且更高版本会再次弹出', async ({}, testInfo) => {
+  const published = publisher()
+  const currentRelease = published.release(2, published.application(appPackage.version, '## 更新内容\n\n- 当前已是最新版'))
+  const running = await launchApplication('periodic application update prompt', {
+    onlineUpdates: {
+      source: published.source,
+      responses: currentRelease.responses(),
+      autoCheck: true,
+      checkIntervalMs: 400,
+    },
+  })
+  try {
+    await expect(running.page.locator('.studio')).toBeVisible()
+    await dismissOnboarding(running.page)
+    const prompt = running.page.getByRole('dialog', { name: '发现新版本' })
+
+    // Wait for startup healthy check to complete against the current version: no prompt should appear.
+    await expect.poll(async () => (await state(running.page)).checkedAt, { timeout: 10_000 }).not.toBeNull()
+    await expect(prompt).toHaveCount(0)
+
+    // Publish a newer version while the application remains running.
+    const nextNotes = [
+      '# Fy1Sync 999.0.0',
+      '',
+      '## 更新内容',
+      '',
+      '- 更新推送与界面体验升级:',
+      '  - 支持运行期间每 **30 分钟** 定时检查更新, 发现新版自动弹窗提示.',
+      '  - 更新提示框内直接展示主要更新内容并支持 `Escape` 快捷键关闭.',
+      '- 优化播放稳定性与同步收敛精度.',
+      '',
+      '## 更新方式',
+      '',
+      'Windows x64 安装版可在启动提示中查看新版.',
+    ].join('\n')
+    const firstUpdate = published.release(3, published.application('999.0.0', nextNotes))
+    await running.setOnlineUpdateResponses(firstUpdate.responses())
+
+    // Periodic timer discovers 999.0.0 without restart or manual check.
+    await expect(prompt).toBeVisible({ timeout: 10_000 })
+    expect(await prompt.evaluate(node => node.matches(':modal'))).toBe(true)
+    await expect(prompt.getByText('999.0.0', { exact: true })).toBeVisible()
+    const notesRegion = prompt.getByRole('region', { name: '主要更新内容' })
+    await expect(notesRegion).toBeVisible()
+    await expect(notesRegion).toContainText('更新推送与界面体验升级:')
+    await expect(notesRegion).toContainText('30 分钟')
+    await expect(notesRegion).toContainText('优化播放稳定性与同步收敛精度.')
+    await expect(notesRegion).not.toContainText('Windows x64 安装版可在启动提示中查看新版.')
+    await running.page.screenshot({ path: testInfo.outputPath('periodic-update-prompt.png') })
+
+    // Dismissing 999.0.0 suppresses repeated prompts on subsequent periodic checks for the same version.
+    const checkedBeforeDismiss = (await state(running.page)).checkedAt!
+    await prompt.getByRole('button', { name: '稍后' }).click()
+    await expect(prompt).toHaveCount(0)
+    await expect.poll(async () => (await state(running.page)).checkedAt ?? 0, { timeout: 10_000 }).toBeGreaterThan(checkedBeforeDismiss)
+    await expect(prompt).toHaveCount(0)
+
+    // Publishing an even newer version triggers the modal again on the next periodic tick.
+    const secondUpdate = published.release(4, published.application('999.1.0', '## 更新内容\n\n- 紧急修复高码率直播断流问题.'))
+    await running.setOnlineUpdateResponses(secondUpdate.responses())
+    await expect(prompt).toBeVisible({ timeout: 10_000 })
+    await expect(prompt.getByText('999.1.0', { exact: true })).toBeVisible()
+    await expect(prompt.getByRole('region', { name: '主要更新内容' })).toContainText('紧急修复高码率直播断流问题.')
   } finally {
     await running.close()
   }

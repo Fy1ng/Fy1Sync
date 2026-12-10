@@ -173,9 +173,74 @@ describe('signed online update service', () => {
     const download = f.service.download()
     expect(f.service.download()).toBe(download)
     await vi.waitFor(() => expect(release).toBeDefined())
+    // A concurrent check during an active download must not hijack or wait on the download promise.
+    expect((await f.service.check()).application.phase).toBe('downloading')
     expect(() => f.service.setSource('github')).toThrow()
     release!(new Response(new Uint8Array(f.installer)))
     expect((await download).application.phase).toBe('ready')
+    expect(f.request).toHaveBeenCalledTimes(2)
+  })
+
+  it('queues a manual download behind an in-flight background check without swallowing it and honors cancellation', async () => {
+    const f = await fixture()
+    await f.service.check()
+
+    let releaseCheck: ((value: Response) => void) | undefined
+    const manifestUrl = f.source.mirrors[1]!.manifestUrl
+    f.replies.set(manifestUrl, () => new Promise<Response>(resolve => { releaseCheck = resolve }))
+
+    const backgroundCheck = f.service.check()
+    await vi.waitFor(() => expect(releaseCheck).toBeDefined())
+
+    // User clicks download while the background check holds `flight`.
+    const queuedDownload = f.service.download()
+    expect(f.service.download()).toBe(queuedDownload)
+    expect(() => f.service.setSource('github')).toThrow()
+
+    releaseCheck!(Response.json(f.signCatalog(f.catalog)))
+    expect((await backgroundCheck).phase).toBe('idle')
+    const downloaded = await queuedDownload
+    expect(downloaded.application.phase).toBe('ready')
+    expect(downloaded.application.version).toBe('0.3.0')
+
+    // Cancelling while queued behind an in-flight check aborts without starting a download.
+    const fresh = await fixture()
+    await fresh.service.check()
+    let releaseSecondCheck: ((value: Response) => void) | undefined
+    fresh.replies.set(fresh.source.mirrors[1]!.manifestUrl, () => new Promise<Response>(resolve => {
+      releaseSecondCheck = resolve
+    }))
+    const secondCheck = fresh.service.check()
+    await vi.waitFor(() => expect(releaseSecondCheck).toBeDefined())
+    const cancelledDownload = fresh.service.download()
+    await fresh.service.cancel()
+    await secondCheck
+    expect((await cancelledDownload).application.phase).toBe('available')
+    expect(fresh.request).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not silently download a newer version discovered by an in-flight check when download was queued for an older version', async () => {
+    const f = await fixture()
+    await f.service.check()
+
+    let releaseCheck: ((value: Response) => void) | undefined
+    const newerCatalog = {
+      ...f.catalog,
+      revision: 3,
+      application: { ...f.catalog.application!, version: '0.4.0' },
+    }
+    const newerEnvelope = f.signCatalog(newerCatalog)
+    f.replies.set(f.source.mirrors[1]!.manifestUrl, () => new Promise<Response>(resolve => { releaseCheck = resolve }))
+
+    const backgroundCheck = f.service.check()
+    await vi.waitFor(() => expect(releaseCheck).toBeDefined())
+    const queuedDownload = f.service.download()
+    releaseCheck!(Response.json(newerEnvelope))
+    await backgroundCheck
+
+    const result = await queuedDownload
+    expect(result.application.version).toBe('0.4.0')
+    expect(result.application.phase).toBe('available')
     expect(f.request).toHaveBeenCalledTimes(2)
   })
 

@@ -99,6 +99,7 @@ import { parseAppUpdateSource, type AppUpdateSource } from './appUpdateService'
 import { FeatureApi, FeatureApiError } from '../server/featureApi'
 import { parseOnlineUpdateSource } from './onlineUpdateManifest'
 import { cleanupLegacyFrontendUpdates, OnlineUpdateService } from './onlineUpdateService'
+import { OnlineUpdateScheduler, PERIODIC_UPDATE_CHECK_INTERVAL_MS } from './onlineUpdateScheduler'
 import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
 import { PeerSyncService } from './peerSyncService'
 import { launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
@@ -390,6 +391,7 @@ async function start(): Promise<void> {
   let workspace!: WindowWorkspace
   const windowDocumentGenerations = new Map<number, number>()
   const navigatingWindows = new Set<number>()
+  const loadedPrimaryWindows = new Set<number>()
   const bumpWindowGeneration = (id: number) => {
     windowDocumentGenerations.set(id, (windowDocumentGenerations.get(id) ?? 0) + 1)
   }
@@ -1089,6 +1091,7 @@ async function start(): Promise<void> {
   let trustedOnlineUpdateSource: ReturnType<typeof parseOnlineUpdateSource> = null
   let onlineUpdateFixture: string | undefined
   let onlineUpdateAutoCheck = false
+  let onlineUpdateCheckIntervalMs: number | undefined
   try {
     trustedOnlineUpdateSource = parseOnlineUpdateSource(e2e ? null : onlineUpdateSource)
     if (!app.isPackaged && offlineE2e) {
@@ -1099,10 +1102,14 @@ async function start(): Promise<void> {
       })
       if (text) {
         if (text.length > 96 * 1_048_576) throw new Error('Large online update fixture')
-        const parsed = JSON.parse(text) as { source?: unknown; autoCheck?: unknown }
+        const parsed = JSON.parse(text) as { source?: unknown; autoCheck?: unknown; checkIntervalMs?: unknown }
         trustedOnlineUpdateSource = parseOnlineUpdateSource(parsed.source)
         onlineUpdateFixture = fixture
         onlineUpdateAutoCheck = parsed.autoCheck === true
+        if (typeof parsed.checkIntervalMs === 'number' && Number.isSafeInteger(parsed.checkIntervalMs)
+          && parsed.checkIntervalMs >= 50 && parsed.checkIntervalMs <= PERIODIC_UPDATE_CHECK_INTERVAL_MS) {
+          onlineUpdateCheckIntervalMs = parsed.checkIntervalMs
+        }
       }
     }
   } catch { console.error('签名在线更新来源无效, 将停用在线更新.'); trustedOnlineUpdateSource = null }
@@ -1134,14 +1141,29 @@ async function start(): Promise<void> {
   })
   const publishOnlineUpdate = () => features.publish({ topic: 'online-update', data: onlineUpdates.state() })
   const releaseOnlineUpdate = onlineUpdates.subscribe(publishOnlineUpdate)
-  const checkStartupUpdate = async () => {
-    const state = await onlineUpdates.check()
-    const update = state.application
-    if (state.phase !== 'idle' || !update.version || !['available', 'incompatible', 'ready'].includes(update.phase)) return
-    const owner = activePrimaryWindow()
-    if (!isValidAppWindow(owner)) return
-    owner.webContents.send('stream-syncer:features', { topic: 'startup-update', data: state })
-  }
+  const isReadyPromptWindow = (candidate: BrowserWindow | null): candidate is BrowserWindow =>
+    isValidAppWindow(candidate)
+    && !navigatingWindows.has(candidate.webContents.id)
+    && loadedPrimaryWindows.has(candidate.webContents.id)
+    && !candidate.webContents.isLoadingMainFrame()
+    && (candidate !== playerWindow || windowMode === 'single' || workspace.isPlayerPresented())
+  const onlineUpdateScheduler = new OnlineUpdateScheduler({
+    getState: () => onlineUpdates.state(),
+    check: () => onlineUpdates.check(),
+    canCheck: () => !quitting && exitCoordinator.canBegin(),
+    notify: state => {
+      const preferred = activePrimaryWindow()
+      const candidates = preferred ? [preferred, ...primaryWindows().filter(win => win !== preferred)] : primaryWindows()
+      const ready = candidates.filter(isReadyPromptWindow)
+      const owner = ready.find(win => !win.isMinimized() && win.isVisible()) ?? ready[0] ?? null
+      if (!owner) return false
+      owner.webContents.send('stream-syncer:features', { topic: 'startup-update', data: state })
+      return true
+    },
+    onError: error => crashLogger.warn('startup-update-prompt-failed', error),
+    intervalMs: onlineUpdateCheckIntervalMs ?? PERIODIC_UPDATE_CHECK_INTERVAL_MS,
+  })
+  const checkStartupUpdate = () => onlineUpdateScheduler.checkNow({ forcePrompt: true })
   const confirmUpdate = async (title: string, detail: string) => {
     const owner = resolveOwnerWindow(senderContext.getStore())
     if (!owner || owner.isDestroyed()) return false
@@ -1253,6 +1275,7 @@ async function start(): Promise<void> {
   })
   let bootCompleted = false
   let healthyBootTimer: ReturnType<typeof setTimeout> | undefined
+  let onlineUpdateBootTimer: ReturnType<typeof setTimeout> | undefined
   const windowRecoveries = new Map<number, Promise<void>>()
   const retriedBundledWindows = new Set<number>()
   let sharedRecoveryPrep: Promise<void> | null = null
@@ -1314,7 +1337,13 @@ async function start(): Promise<void> {
   const lock = () => { runtime.locked = true; refreshRuntime() }
   const unlock = () => { runtime.locked = false; refreshRuntime() }
   const suspend = () => { runtime.suspended = true; backend?.pip.suspend(); refreshRuntime() }
-  const resume = () => { runtime.suspended = false; runtime.locked = isLocked(); backend?.pip.resume(); refreshRuntime() }
+  const resume = () => {
+    runtime.suspended = false
+    runtime.locked = isLocked()
+    backend?.pip.resume()
+    refreshRuntime()
+    onlineUpdateScheduler.onResume()
+  }
   powerMonitor.on('lock-screen', lock)
   powerMonitor.on('unlock-screen', unlock)
   powerMonitor.on('suspend', suspend)
@@ -1393,6 +1422,7 @@ async function start(): Promise<void> {
     winContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
       if (mainFrame && !inPlace) {
         navigatingWindows.add(winContents.id)
+        loadedPrimaryWindows.delete(winContents.id)
         bumpWindowGeneration(winContents.id)
       }
     })
@@ -1401,8 +1431,14 @@ async function start(): Promise<void> {
         navigatingWindows.delete(winContents.id)
       } else {
         navigatingWindows.add(winContents.id)
+        loadedPrimaryWindows.delete(winContents.id)
       }
       bumpWindowGeneration(winContents.id)
+    })
+    winContents.on('did-finish-load', () => {
+      if (!winContents.isDestroyed() && isAppDocument(winContents.mainFrame.url) && !navigatingWindows.has(winContents.id)) {
+        loadedPrimaryWindows.add(winContents.id)
+      }
     })
     if (hiddenTestWindows) { winContents.setFrameRate(60); winContents.startPainting() }
     const releaseState = subscribeWindowState(created)
@@ -1494,6 +1530,7 @@ async function start(): Promise<void> {
       popout?.close(true)
       chatPopout?.close(true)
       navigatingWindows.add(winContents.id)
+      loadedPrimaryWindows.delete(winContents.id)
       bumpWindowGeneration(winContents.id)
       console.error(`Renderer exited (${role}): ${details.reason}, exitCode ${details.exitCode}`)
       const sandboxCrash = isWindowsSandboxInitCrash({ platform: process.platform, reason: details.reason, exitCode: details.exitCode })
@@ -1560,6 +1597,7 @@ async function start(): Promise<void> {
         if (activeChatPopout === chatPopout) activeChatPopout = null
       }
       navigatingWindows.delete(winContents.id)
+      loadedPrimaryWindows.delete(winContents.id)
       windowDocumentGenerations.delete(winContents.id)
       retriedBundledWindows.delete(winContents.id)
       windowRecoveries.delete(winContents.id)
@@ -1875,7 +1913,9 @@ async function start(): Promise<void> {
   let cleanup: Promise<void> | undefined
   dispose = () => cleanup ??= (async () => {
     if (healthyBootTimer) { clearTimeout(healthyBootTimer); healthyBootTimer = undefined }
+    if (onlineUpdateBootTimer) { clearTimeout(onlineUpdateBootTimer); onlineUpdateBootTimer = undefined }
     cancelHealthyBootTimer = undefined
+    onlineUpdateScheduler.dispose()
     activePrimaryWindow = () => null
     openMenuWindow = undefined
     beginWorkspaceQuit = undefined
@@ -1945,11 +1985,16 @@ async function start(): Promise<void> {
       if (bootCrashObserved) return
       startupGuard?.markHealthy()
       crashLogger.info('boot-healthy')
-      if (trustedOnlineUpdateSource && ((!e2e && !offlineE2e) || onlineUpdateAutoCheck)) {
-        void checkStartupUpdate().catch(error => crashLogger.warn('startup-update-prompt-failed', error))
-      }
     }, 3_000)
     healthyBootTimer.unref?.()
+  }
+  if (trustedOnlineUpdateSource && ((!e2e && !offlineE2e) || onlineUpdateAutoCheck)) {
+    onlineUpdateBootTimer = setTimeout(() => {
+      onlineUpdateBootTimer = undefined
+      if (quitting || fatalSessionCrash) return
+      onlineUpdateScheduler.start()
+    }, 3_000)
+    onlineUpdateBootTimer.unref?.()
   }
 }
 if (shouldBoot) {
