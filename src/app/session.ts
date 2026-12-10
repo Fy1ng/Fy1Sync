@@ -9955,7 +9955,9 @@ export class Session {
         pending.state = 'awaiting-echo'
         pending.failureMessage = value.message || UNCERTAIN_SEND_MESSAGE
         pending.failureDetail = errorDetails(value.detail ?? value)
-        input.onUncertain?.(pending.failureMessage)
+        // Stay silent while waiting for DeliveryTracker to observe the room echo; surfacing
+        // `onUncertain` here flashes "未确认发送结果" on normal Douyu sends whose gateway
+        // closes right after dispatch. Terminal non-observation/timeout alerts via `failPendingDouyuSend`.
         this.pruneObservedDouyuDeliveries()
         const observed = this.observedDouyuDeliveries.get(pending.deliveryId)?.evidence
         if (observed) {
@@ -10726,6 +10728,7 @@ export class Session {
             pending.settled = true
             this.clearPendingDouyuTimers(pending)
             this.pendingDouyuSends.delete(pending.localId)
+            pending.onUncertainResolved?.()
             this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, candidate, finalizedKey, activeRoom)
             return null
           }

@@ -1455,7 +1455,7 @@ export function QuickDanmakuBar({
                 {douyu.deliveryError && (
                   <p className="say-note is-warn" role="alert"><ErrorText error={douyu.deliveryErrorDetail ?? douyu.deliveryError} message={douyu.deliveryError} /></p>
                 )}
-                {douyuDelivery && douyu.delivery && (douyu.delivery.gateway === 'rejected' || douyu.delivery.gateway === 'unknown' || douyu.delivery.roomEcho === 'not-observed') && (
+                {douyuDelivery && douyu.delivery && (douyu.delivery.gateway === 'rejected' || (douyu.delivery.gateway === 'unknown' && douyu.delivery.roomEcho !== 'pending') || douyu.delivery.roomEcho === 'not-observed') && (
                   <p className="say-note is-warn">{douyuDelivery}<ErrorDetailsButton error={douyu.delivery} /></p>
                 )}
               </>}

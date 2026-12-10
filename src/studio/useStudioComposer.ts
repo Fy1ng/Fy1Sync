@@ -39,6 +39,10 @@ type SendOperation = { context: number; draftVersion: number | null }
 const UNCERTAIN = '未能确认发送结果。请先到官方直播间核对，不要重复发送。'
 const DELIVERY_POLL_MS = 1500
 
+function isAwaitingDouyuRoomEcho(detail: unknown): boolean {
+  return Boolean(detail && typeof detail === 'object' && (detail as { awaitingRoomEcho?: unknown }).awaitingRoomEcho === true)
+}
+
 /**
  * Why a logged-in account still cannot send, in the viewer's words. The field names are
  * main's fixed list (never values); they are kept so a report can say exactly what is gone.
@@ -311,25 +315,60 @@ export function useStudioComposer({
   }, [affixes, serverLimit])
 
   /** Follow one delivery record until it settles or its deadline passes. Never resends. */
-  const watchDelivery = useCallback((accountId: string, room: string, id: string, operation: SendOperation, outcome: DouyuMessageOutcome, launchId?: string | null) => {
+  const watchDelivery = useCallback((
+    accountId: string,
+    room: string,
+    id: string,
+    operation: SendOperation,
+    outcome: DouyuMessageOutcome,
+    launchId?: string | null,
+    awaitingEcho?: {
+      onConfirmed: () => void
+      onRejected: () => void
+      onUnconfirmed: () => void
+    },
+  ) => {
     const watch = ++deliveryWatch.current
     const poll = async (): Promise<void> => {
       if (!mounted.current || watch !== deliveryWatch.current || operation.context !== contextVersion.current) return
       const result = await apiClient.feature('getDouyuDelivery', { accountId, id }).catch(caught => ({ ok: false as const, ...displayError(caught, '无法读取弹幕发送回执') }))
       if (!mounted.current || watch !== deliveryWatch.current || operation.context !== contextVersion.current) return
-      if (!result.ok) { setDeliveryError(result); return }
-      if (!result.value) return
+      if (!result.ok) {
+        setDeliveryError(result)
+        awaitingEcho?.onUnconfirmed()
+        return
+      }
+      if (!result.value) {
+        awaitingEcho?.onUnconfirmed()
+        return
+      }
       const evidence = result.value
       if (evidence.id !== id || evidence.accountId !== accountId || evidence.room !== room) return
-      setDelivery(evidence)
-      if (outcome.status !== 'failed' && roomEchoConfirmsSend(evidence)) {
+      const confirmed = outcome.status !== 'failed' && (roomEchoConfirmsSend(evidence) || (awaitingEcho !== undefined && evidence.gateway === 'accepted'))
+      const rejected = evidence.gateway === 'rejected'
+      const expired = evidence.roomEcho === 'not-observed' || Date.now() >= evidence.deadlineAt
+      if (!awaitingEcho || confirmed || rejected || expired) {
+        setDelivery(evidence)
+      }
+      if (confirmed) {
         setNotice(current => current?.deliveryId === id && current.status !== 'failed'
           ? { ...current, status: 'succeeded', message: ROOM_OBSERVED_SEND_MESSAGE, detail: undefined } : current)
         if (operation.draftVersion !== null && operation.draftVersion === draftVersion.current) setDraft('')
         if (launchId) launch?.resolveUncertain(launchId, room)
+        awaitingEcho?.onConfirmed()
+        return
       }
-      const settled = evidence.roomEcho !== 'pending' || evidence.gateway === 'rejected'
-      if (!settled && Date.now() < evidence.deadlineAt) window.setTimeout(() => void poll(), DELIVERY_POLL_MS)
+      if (rejected) {
+        awaitingEcho?.onRejected()
+        return
+      }
+      if (expired) {
+        awaitingEcho?.onUnconfirmed()
+        return
+      }
+      if (evidence.roomEcho === 'pending' && Date.now() < evidence.deadlineAt) {
+        window.setTimeout(() => void poll(), DELIVERY_POLL_MS)
+      }
     }
     void poll()
   }, [launch, setDraft])
@@ -452,9 +491,10 @@ export function useStudioComposer({
     setDeliveryError(null)
     deliveryWatch.current++
     const accountId = current.account.id
+    const targetRoom = current.room
     const launchId = clearOnDispatch
       ? launch?.beginLaunch({
-          room: current.room,
+          room: targetRoom,
           platform: 'douyu',
           text: composedText,
           restoreText: text,
@@ -463,25 +503,65 @@ export function useStudioComposer({
         }) ?? null
       : null
     try {
-      const response = await apiClient.feature('sendComposedDouyuMessage', { accountId, room: current.room, text, color: 0, mode })
+      const response = await apiClient.feature('sendComposedDouyuMessage', { accountId, room: targetRoom, text, color: 0, mode })
       if (!mounted.current || operation.context !== contextVersion.current) {
         if (launchId) launch?.cancelLaunch(launchId)
         return false
       }
       const value = response.ok ? response.value : { status: 'failed' as const, message: response.message, nextAllowedAt: null, detail: errorDetails(response) }
       if (!value || !['succeeded', 'waiting-user', 'failed'].includes(value.status) || typeof value.message !== 'string') throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
-      setNotice(value)
+      const awaitingEcho = value.status === 'waiting-user' && Boolean(value.deliveryId) && isAwaitingDouyuRoomEcho(value.detail)
+      if (!awaitingEcho) setNotice(value)
       if (value.messageLimit) setServerLimit(value.messageLimit.effectiveMaximumUnits)
       const deadline = typeof value.nextAllowedAt === 'number' && Number.isFinite(value.nextAllowedAt) && value.nextAllowedAt > Date.now()
         ? value.nextAllowedAt : null
       cooldown.current = deadline
       setNextAllowedAt(deadline)
       setNow(Date.now())
-      if (value.deliveryId) watchDelivery(accountId, current.room, value.deliveryId, operation, value, launchId)
+      if (value.deliveryId) {
+        watchDelivery(accountId, targetRoom, value.deliveryId, operation, value, launchId, awaitingEcho ? {
+          onConfirmed: () => {
+            if (launchId) launch?.confirmLaunch(launchId, { room: targetRoom, platform: 'douyu', text: composedText })
+          },
+          onRejected: () => {
+            setNotice({ ...value, status: 'failed' })
+            if (launchId) {
+              launch?.failLaunch({
+                launchId,
+                room: targetRoom,
+                platform: 'douyu',
+                restoreText: rawDraft,
+                reason: value.message || '发送失败',
+                fallbackRestore: () => restoreDraftIfEmpty(rawDraft),
+              })
+            } else {
+              restoreDraftIfUnchanged()
+            }
+          },
+          onUnconfirmed: () => {
+            setNotice(value)
+            if (launchId) {
+              launch?.settleUncertain(
+                {
+                  launchId,
+                  room: targetRoom,
+                  platform: 'douyu',
+                  restoreText: rawDraft,
+                  reason: value.message,
+                },
+                { room: targetRoom, platform: 'douyu', text: composedText },
+              )
+            } else {
+              restoreDraftIfUnchanged()
+            }
+          },
+        } : undefined)
+      }
       if (value.status === 'succeeded') {
         if (launchId) launch?.confirmLaunch(launchId, { room: current.room, platform: 'douyu', text: composedText })
         return true
       }
+      if (awaitingEcho) return false
       if (value.status === 'failed') {
         if (launchId) {
           launch?.failLaunch({
