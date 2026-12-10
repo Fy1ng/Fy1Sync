@@ -852,7 +852,47 @@ button {
   position: absolute !important;
   animation: none !important;
   pointer-events: none !important;
-  z-index: 40;
+  z-index: 41;
+}
+
+.studio .quick-say-tab[data-morph-hidden='true'] {
+  opacity: 0 !important;
+  transition: none !important;
+}
+
+.studio .quick-say-panel[data-morphing] {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  overflow: hidden !important;
+  transition: none !important;
+}
+
+.studio .quick-say[data-anchor='left'] .quick-say-panel[data-morphing] {
+  justify-content: flex-end;
+}
+
+.studio .quick-say[data-anchor='free'] .quick-say-panel[data-morphing] {
+  justify-content: center;
+}
+
+.studio .quick-say-morph-tab-face {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 0 calc(11px * var(--qs-scale));
+  color: var(--chalk);
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.studio .quick-say-morph-tab-face .icon {
+  width: calc(16px * var(--qs-scale));
+  height: calc(16px * var(--qs-scale));
+  flex: none;
 }
 
 .studio .quick-say[data-dragging='true'] {

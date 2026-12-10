@@ -1156,63 +1156,91 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     expect(session.bilibiliNextAllowedAt).toBeNull()
   })
 
-  it('plays a smooth panel exit ghost and delayed tab entry on collapse, cancels on reopen, and skips ghost on unmount', async () => {
+  it('morphs directly between small tab and big panel on open/collapse without shell fade, cancels on reopen, and skips ghost on unmount', async () => {
     const { container, unmount } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
     const theater = container.querySelector('.theater') as HTMLElement
     vi.spyOn(theater, 'getBoundingClientRect').mockReturnValue({
       left: 0, top: 0, width: 960, height: 540, right: 960, bottom: 540, x: 0, y: 0, toJSON: () => ({}),
     } as DOMRect)
 
-    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
-    await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
-    const panel = container.querySelector('.quick-say-panel') as HTMLElement
-    vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue({
-      left: 540, top: 340, width: 418, height: 74, right: 958, bottom: 414, x: 540, y: 340, toJSON: () => ({}),
+    const initialTab = screen.getByRole('button', { name: '快捷发弹幕' })
+    vi.spyOn(initialTab, 'getBoundingClientRect').mockReturnValue({
+      left: 920, top: 374, width: 40, height: 40, right: 960, bottom: 414, x: 920, y: 374, toJSON: () => ({}),
     } as DOMRect)
 
-    animations = []
-    fireEvent.click(screen.getByRole('button', { name: '收起快捷发弹幕' }))
-    await act(async () => { await Promise.resolve() })
-
-    const ghost = container.querySelector('.quick-say.is-exiting-ghost') as HTMLElement | null
-    expect(ghost).not.toBeNull()
-    expect(ghost?.getAttribute('aria-hidden')).toBe('true')
-    const ghostPanel = ghost?.querySelector('.quick-say-panel') as HTMLElement | null
-    expect(ghostPanel).not.toBeNull()
-    expect(ghost?.querySelector('.quick-say-handles')).toBeNull()
-
-    const exitAnim = animations.find(a => a.node === ghostPanel)
-    expect(exitAnim).toBeDefined()
-    expect(exitAnim!.options).toMatchObject({
-      duration: 320,
-      easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
-      fill: 'forwards',
-    })
-    expect(exitAnim!.keyframes[0]?.opacity).toBe(1)
-    expect(exitAnim!.keyframes[1]?.opacity).toBe(0)
-
-    const tab = container.querySelector('.quick-say-tab') as HTMLElement
-    const tabEnterAnim = animations.find(a => a.node === tab)
-    expect(tabEnterAnim).toBeDefined()
-    expect(tabEnterAnim!.options).toMatchObject({
-      duration: 300,
-      delay: 140,
-      easing: 'cubic-bezier(0.25, 0.8, 0.25, 1)',
-      fill: 'backwards',
+    // Mock panel rect on prototype for `.quick-say-panel` so open morph reads live geometry on mount.
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('theater')) {
+        return { left: 0, top: 0, width: 960, height: 540, right: 960, bottom: 540, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('quick-say-panel')) {
+        return { left: 542, top: 340, width: 418, height: 74, right: 960, bottom: 414, x: 542, y: 340, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('quick-say-tab')) {
+        return { left: 920, top: 374, width: 40, height: 40, right: 960, bottom: 414, x: 920, y: 374, toJSON: () => ({}) } as DOMRect
+      }
+      return origGetRect.call(this)
     })
 
-    // Rapid reopen immediately cancels and removes the exit ghost.
-    fireEvent.click(tab)
-    await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
-    expect(container.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
+    try {
+      animations = []
+      fireEvent.click(initialTab)
+      await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
 
-    // Unmounting the whole component while open must NOT leave a collapse ghost behind.
-    const panel2 = container.querySelector('.quick-say-panel') as HTMLElement
-    vi.spyOn(panel2, 'getBoundingClientRect').mockReturnValue({
-      left: 540, top: 340, width: 418, height: 74, right: 958, bottom: 414, x: 540, y: 340, toJSON: () => ({}),
-    } as DOMRect)
-    unmount()
-    await act(async () => { await Promise.resolve() })
-    expect(theater.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
+      // Open morph: expands directly from 40x40 -> 418x74 with zero opacity fade on the panel shell.
+      const panel = container.querySelector('.quick-say-panel') as HTMLElement
+      const openAnim = animations.find(a => a.node === panel)
+      expect(openAnim).toBeDefined()
+      expect(openAnim!.options).toMatchObject({
+        duration: 300,
+        easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      })
+      expect(openAnim!.keyframes[0]).toMatchObject({ width: '40px', height: '40px' })
+      expect(openAnim!.keyframes[1]).toMatchObject({ width: '418px', height: '74px' })
+      expect(openAnim!.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
+      expect(panel.dataset.morphing).toBe('open')
+      openAnim!.onfinish?.()
+      expect(panel.dataset.morphing).toBeUndefined()
+
+      // Collapse morph: shrinks directly from 418x74 -> 40x40 with zero opacity fade on the shell.
+      animations = []
+      fireEvent.click(screen.getByRole('button', { name: '收起快捷发弹幕' }))
+      await act(async () => { await Promise.resolve() })
+
+      const ghost = container.querySelector('.quick-say.is-exiting-ghost') as HTMLElement | null
+      expect(ghost).not.toBeNull()
+      expect(ghost?.getAttribute('aria-hidden')).toBe('true')
+      const ghostShell = ghost?.querySelector('.quick-say-panel') as HTMLElement | null
+      expect(ghostShell).not.toBeNull()
+      expect(ghost?.querySelector('.quick-say-handles')).toBeNull()
+      expect(ghostShell?.querySelector('.quick-say-morph-tab-face')).not.toBeNull()
+
+      const tab = container.querySelector('.quick-say-tab') as HTMLElement
+      expect(tab.dataset.morphHidden).toBe('true')
+
+      const collapseAnim = animations.find(a => a.node === ghostShell)
+      expect(collapseAnim).toBeDefined()
+      expect(collapseAnim!.options).toMatchObject({
+        duration: 340,
+        easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
+        fill: 'forwards',
+      })
+      expect(collapseAnim!.keyframes[0]).toMatchObject({ width: '418px', height: '74px' })
+      expect(collapseAnim!.keyframes[1]).toMatchObject({ width: '40px', height: '40px' })
+      expect(collapseAnim!.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
+
+      // Rapid reopen cancels and removes the collapse morph shell and restores hidden state cleanly.
+      fireEvent.click(tab)
+      await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+      expect(container.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
+
+      // Unmounting the whole component while open must NOT leave a collapse morph ghost behind.
+      unmount()
+      await act(async () => { await Promise.resolve() })
+      expect(theater.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
+    } finally {
+      rectSpy.mockRestore()
+    }
   })
 })
