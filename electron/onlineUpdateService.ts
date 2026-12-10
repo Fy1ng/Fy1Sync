@@ -387,7 +387,7 @@ export class OnlineUpdateService {
   private verifyingInstaller = false
   private disposed = false
   private cacheInvalid = false
-  private selected: OnlineUpdateSourceId = 'github'
+  private selected: OnlineUpdateSourceId = 'gitcode'
   private phase: OnlineUpdateState['phase'] = 'idle'
   private message = '下载更新不会中断播放'
   private checkedAt: number | null = null
@@ -397,7 +397,7 @@ export class OnlineUpdateService {
     this.source = parseOnlineUpdateSource(options.source)
     if (!isUpdateVersion(options.currentAppVersion)) throw failure()
     const sources = this.source?.mirrors.map(value => value.id) ?? []
-    this.selected = sources.includes('github') ? 'github' : sources[0] ?? 'github'
+    this.selected = sources.includes('gitcode') ? 'gitcode' : sources[0] ?? 'gitcode'
     if (!this.source) {
       this.phase = 'unconfigured'
       this.message = '尚未配置签名在线更新来源'

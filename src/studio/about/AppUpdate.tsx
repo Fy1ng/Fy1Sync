@@ -6,7 +6,7 @@ import { displayError } from '../../core/errorDetails'
 import { Icon, Sheet } from '../kit'
 import './about.css'
 
-const SOURCE: Record<OnlineUpdateSourceId, string> = { github: 'GitHub', gitcode: 'GitCode' }
+const SOURCE: Record<OnlineUpdateSourceId, string> = { gitcode: 'GitCode', github: 'GitHub' }
 const RELEASE_PAGE: Record<OnlineUpdateSourceId, string> = {
   github: 'https://github.com/Fy1ng/Fy1Sync/releases', gitcode: 'https://gitcode.com/Fy1ng/Fy1Sync/releases',
 }
@@ -185,7 +185,7 @@ export function AppUpdateSettings({ onStartOnboarding }: { onStartOnboarding?: (
       </dl>
       <label className="field-row">
         <span>更新来源</span>
-        <select className="text-input" aria-label="更新来源" value={state?.source ?? 'github'} disabled={networkDisabled}
+        <select className="text-input" aria-label="更新来源" value={state?.source ?? 'gitcode'} disabled={networkDisabled}
           onChange={event => changeSource(event.target.value)}>
           {(Object.keys(SOURCE) as OnlineUpdateSourceId[]).map(source => <option key={source} value={source}
             disabled={!state?.availableSources.includes(source)}>{SOURCE[source]}</option>)}
@@ -222,7 +222,7 @@ export function AppUpdateSettings({ onStartOnboarding }: { onStartOnboarding?: (
         })()}
         {(state?.phase === 'unconfigured' || (!checking && state?.phase === 'error') || channelError || incompatible) && <p className="muted">
           {incompatible && <>{incompatible.message || '此更新不适用于当前应用'} </>}
-          <a href={RELEASE_PAGE[state?.source ?? 'github']} target="_blank" rel="noreferrer">从发布页下载完整应用</a>
+          <a href={RELEASE_PAGE[state?.source ?? 'gitcode']} target="_blank" rel="noreferrer">从发布页下载完整应用</a>
         </p>}
         {item?.notes && <details className="about-notes">
           <summary>更新说明</summary>

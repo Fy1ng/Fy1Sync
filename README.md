@@ -162,7 +162,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 - 快捷键都可以在 **设置 → 通用 → 快捷键** 里改, 也可关闭 **启用快捷键** 总开关以停用全部播放器快捷键.
 - 账号支持应用内登录和独立浏览器窗口登录. Windows 可从 Chrome / Edge / Firefox / Brave / Chromium / Vivaldi / Opera (含 Opera GX) 导入已登录的账号. 各平台也支持手动导入 Cookie 请求头, JSON 或 Netscape `cookies.txt`.
 - Windows 全屏播放闪烁时, 可在 **设置 → 通用 → 解码** 开启 **防全屏闪烁兼容模式**, 重启后生效.
-- 启动后自动检查新版本并提示. 下载和安装由你决定, 也可手动 **检查更新**, 更新源可选 GitHub 或 GitCode.
+- 启动后自动检查新版本并提示. 下载和安装由你决定, 也可手动 **检查更新**, 更新源默认 GitCode, 也可切换至 GitHub.
 
 <p align="center">
   <img src="assets/readme/align-options.webp" width="49%" alt="对齐选项面板: 比赛中保持对齐开关, 基础模式和画面匹配两种识别模式, 以及仅测量按钮.">

@@ -66,7 +66,7 @@ describe('signed executable update metadata', () => {
     const shippedRaw = JSON.parse(readFileSync(new URL('../packaging/online-update-source.json', import.meta.url), 'utf8'))
     const shipped = parseOnlineUpdateSource(shippedRaw)
     expect(shipped).not.toBeNull()
-    expect(shipped?.mirrors.map(item => item.id)).toEqual(['github', 'gitcode'])
+    expect(shipped?.mirrors.map(item => item.id)).toEqual(['gitcode', 'github'])
     for (const mirror of shipped?.mirrors ?? []) {
       expect(mirror.manifestUrl.endsWith('/manifest.txt')).toBe(true)
     }

@@ -84,7 +84,7 @@ async function fixture(overrides: Partial<OnlineUpdateServiceOptions> = {}, mani
 describe('signed online update service', () => {
   it('exposes bounded raw HTTP failure details while keeping signed update state intact', async () => {
     const f = await fixture()
-    f.replies.set(f.source.mirrors[0]!.manifestUrl, () => Response.json({ message: 'Request limit exceeded', token: 'SIGNED_UPDATE_SECRET' },
+    f.replies.set(f.source.mirrors[1]!.manifestUrl, () => Response.json({ message: 'Request limit exceeded', token: 'SIGNED_UPDATE_SECRET' },
       { status: 429, statusText: 'Too Many Requests', headers: { 'retry-after': '30' } }))
     const result = await f.service.check()
     expect(result).toMatchObject({ phase: 'error', errorDetail: { status: 429, statusText: 'Too Many Requests',
@@ -94,7 +94,7 @@ describe('signed online update service', () => {
 
   it('explains unpublished 404 manifests without claiming the app is up to date', async () => {
     const f = await fixture()
-    f.replies.set(f.source.mirrors[0]!.manifestUrl, () => new Response('404: Not Found', { status: 404, statusText: 'Not Found' }))
+    f.replies.set(f.source.mirrors[1]!.manifestUrl, () => new Response('404: Not Found', { status: 404, statusText: 'Not Found' }))
     const result = await f.service.check()
     expect(result).toMatchObject({
       phase: 'error',
@@ -106,7 +106,6 @@ describe('signed online update service', () => {
 
   it('uses the same signature and anti-rollback checks for a legacy JSON manifest alias', async () => {
     const f = await fixture({}, 'txt')
-    f.service.setSource('gitcode')
     const primary = f.source.mirrors[1]!.manifestUrl
     const legacy = new URL('manifest.json', primary).href
     f.replies.set(primary, () => new Response(null, { status: 404 }))
@@ -132,7 +131,7 @@ describe('signed online update service', () => {
 
   it('rejects an unsigned text manifest without requesting its JSON sibling', async () => {
     const f = await fixture({}, 'txt')
-    const primary = f.source.mirrors[0]!.manifestUrl
+    const primary = f.source.mirrors[1]!.manifestUrl
     f.replies.set(primary, () => Response.json({ payload: f.signCatalog(f.catalog).payload }))
     f.replies.set(new URL('manifest.json', primary).href, () => Response.json(f.signCatalog(f.catalog)))
     expect((await f.service.check()).phase).toBe('error')
@@ -143,14 +142,25 @@ describe('signed online update service', () => {
   it('does not contact the network until a manual check and never downloads as part of checking', async () => {
     const f = await fixture()
     expect(f.request).not.toHaveBeenCalled()
-    expect(f.service.state()).toMatchObject({ phase: 'idle', source: 'github', currentAppVersion: '0.2.0' })
+    expect(f.service.state()).toMatchObject({ phase: 'idle', source: 'gitcode', currentAppVersion: '0.2.0' })
     const events = vi.fn()
     f.service.subscribe(events)
     const checked = await f.service.check()
-    expect(checked).toMatchObject({ phase: 'idle', application: { phase: 'available', version: '0.3.0' } })
+    expect(checked).toMatchObject({ phase: 'idle', source: 'gitcode', application: { phase: 'available', version: '0.3.0' } })
     expect(f.request).toHaveBeenCalledTimes(1)
+    expect(String(f.request.mock.calls[0]?.[0])).toBe(f.source.mirrors[1]!.manifestUrl)
     expect(events.mock.lastCall?.[0]).toEqual(checked)
     expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog.application).toEqual(f.catalog.application)
+  })
+
+  it('falls back to the only configured mirror when GitCode is absent', async () => {
+    const f = await fixture()
+    const githubOnly = new OnlineUpdateService({
+      ...f.options,
+      source: { publicKey: f.source.publicKey, mirrors: [f.source.mirrors[0]!] },
+    })
+    services.push(githubOnly)
+    expect(githubOnly.state()).toMatchObject({ phase: 'idle', source: 'github', availableSources: ['github'] })
   })
 
   it('deduplicates check and download requests and prevents switching sources mid-download', async () => {
@@ -159,11 +169,11 @@ describe('signed online update service', () => {
     expect(first).toBe(second)
     await first
     let release: ((value: Response) => void) | undefined
-    f.replies.set(f.catalog.application!.downloads.github!.url, () => new Promise<Response>(resolve => { release = resolve }))
+    f.replies.set(f.catalog.application!.downloads.gitcode!.url, () => new Promise<Response>(resolve => { release = resolve }))
     const download = f.service.download()
     expect(f.service.download()).toBe(download)
     await vi.waitFor(() => expect(release).toBeDefined())
-    expect(() => f.service.setSource('gitcode')).toThrow()
+    expect(() => f.service.setSource('github')).toThrow()
     release!(new Response(new Uint8Array(f.installer)))
     expect((await download).application.phase).toBe('ready')
     expect(f.request).toHaveBeenCalledTimes(2)
@@ -173,25 +183,27 @@ describe('signed online update service', () => {
     const f = await fixture()
     await f.service.check()
     const calls = f.request.mock.calls.length
-    expect(f.service.setSource('gitcode').source).toBe('gitcode')
+    expect(f.service.setSource('github').source).toBe('github')
     expect(f.request).toHaveBeenCalledTimes(calls)
     expect(() => f.service.setSource('https://evil.example.org' as 'github')).toThrow()
     const restored = f.restart()
-    expect(restored.state().source).toBe('gitcode')
+    expect(restored.state().source).toBe('github')
     await restored.check()
-    expect(String(f.request.mock.lastCall?.[0])).toBe(f.source.mirrors[1]!.manifestUrl)
-    f.replies.delete(f.source.mirrors[1]!.manifestUrl)
+    expect(String(f.request.mock.lastCall?.[0])).toBe(f.source.mirrors[0]!.manifestUrl)
+    f.replies.delete(f.source.mirrors[0]!.manifestUrl)
     const before = f.request.mock.calls.length
     expect((await restored.check()).phase).toBe('error')
     expect(f.request).toHaveBeenCalledTimes(before + 1)
-    expect(restored.state().source).toBe('gitcode')
+    expect(restored.state().source).toBe('github')
+    expect(restored.setSource('gitcode').source).toBe('gitcode')
+    expect(f.restart().state().source).toBe('gitcode')
   })
 
   it('rejects catalog downgrade and same-revision equivocation across mirrors and restarts', async () => {
     const f = await fixture()
     f.serve({ ...f.catalog, revision: 4 })
     await f.service.check()
-    f.service.setSource('gitcode')
+    f.service.setSource('github')
     f.serve({ ...f.catalog, revision: 3 })
     expect((await f.service.check()).phase).toBe('error')
     const restored = f.restart()
@@ -308,7 +320,7 @@ describe('signed online update service', () => {
   it.each(['partial', 'hash', 'cancel'])('cleans only its private temporary installer after %s failure', async mode => {
     const f = await fixture()
     await f.service.check()
-    const download = f.catalog.application!.downloads.github!.url
+    const download = f.catalog.application!.downloads.gitcode!.url
     if (mode === 'hash') f.replies.set(download, () => new Response(new Uint8Array(Buffer.alloc(f.installer.length, 0x42))))
     else f.replies.set(download, () => new Response(new ReadableStream<Uint8Array>({ start(controller) {
       controller.enqueue(new Uint8Array(f.installer.subarray(0, 1024)))
@@ -337,7 +349,6 @@ describe('signed online update service', () => {
   it('does not download a missing-source installer from the other mirror', async () => {
     const f = await fixture()
     f.serve({ ...f.catalog, application: { ...f.catalog.application!, downloads: { github: f.catalog.application!.downloads.github } } })
-    f.service.setSource('gitcode')
     expect((await f.service.check()).application.phase).toBe('incompatible')
     await f.service.download()
     expect(f.request).toHaveBeenCalledTimes(1)
@@ -369,6 +380,7 @@ describe('signed online update service', () => {
 
   it('has no writes or requests for an unconfigured source and stops future operations after disposal', async () => {
     const f = await fixture({ source: null })
+    expect(f.service.state()).toMatchObject({ phase: 'unconfigured', source: 'gitcode', availableSources: [] })
     expect((await f.service.check()).phase).toBe('unconfigured')
     expect((await f.service.download()).phase).toBe('unconfigured')
     expect(f.request).not.toHaveBeenCalled()

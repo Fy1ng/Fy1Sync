@@ -12,7 +12,7 @@ const empty: OnlineUpdateItemState = {
   message: '尚未读取签名清单.',
 }
 const base: OnlineUpdateState = {
-  phase: 'idle', source: 'github', availableSources: ['github', 'gitcode'], currentAppVersion: '0.2.0',
+  phase: 'idle', source: 'gitcode', availableSources: ['gitcode', 'github'], currentAppVersion: '0.2.0',
   checkedAt: null, application: empty, message: '手动检查签名更新.',
 }
 const available: OnlineUpdateState = {
@@ -157,11 +157,17 @@ describe('signed online update settings', () => {
   })
 
   it('reads local state on mount without checking, downloading or installing', async () => {
+    const initial = deferred<ApiResult<OnlineUpdateState>>()
+    handlers.set('getOnlineUpdateState', () => initial.promise)
     render(<AppUpdateSettings />)
+    const select = screen.getByRole('combobox', { name: '更新来源' })
+    expect(select).toHaveValue('gitcode')
+    expect(Array.from(select.querySelectorAll('option')).map(option => option.value)).toEqual(['gitcode', 'github'])
+    await act(async () => initial.resolve(success(structuredClone(base))))
     expect(await screen.findByText('0.2.0')).toBeInTheDocument()
     expect(screen.queryByText('通信接口版本')).toBeNull()
     expect(screen.queryByRole('button', { name: '回退界面' })).toBeNull()
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
+    expect(select).toHaveValue('gitcode')
     expect(screen.getByRole('button', { name: '检查更新' })).toBeEnabled()
     expect(invoke).toHaveBeenCalledExactlyOnceWith('getOnlineUpdateState', undefined)
     expect(screen.queryByRole('button', { name: /^更新到 / })).toBeNull()
@@ -174,13 +180,13 @@ describe('signed online update settings', () => {
     render(<AppUpdateSettings />)
     const select = await screen.findByRole('combobox', { name: '更新来源' })
     await waitFor(() => expect(select).toBeEnabled())
-    fireEvent.change(select, { target: { value: 'gitcode' } })
-    fireEvent.change(select, { target: { value: 'gitcode' } })
+    fireEvent.change(select, { target: { value: 'github' } })
+    fireEvent.change(select, { target: { value: 'github' } })
     expect(select).toBeDisabled()
-    expect(select).toHaveValue('github')
-    expect(calls('setOnlineUpdateSource')).toEqual([['setOnlineUpdateSource', { source: 'gitcode' }]])
-    await act(async () => saved.resolve(success({ ...base, source: 'gitcode' })))
     expect(select).toHaveValue('gitcode')
+    expect(calls('setOnlineUpdateSource')).toEqual([['setOnlineUpdateSource', { source: 'github' }]])
+    await act(async () => saved.resolve(success({ ...base, source: 'github' })))
+    expect(select).toHaveValue('github')
     expect(select).toBeEnabled()
     expect(calls('checkOnlineUpdate')).toHaveLength(0)
     expect(calls('downloadOnlineUpdate')).toHaveLength(0)
@@ -297,13 +303,13 @@ describe('signed online update settings', () => {
       errorDetail: { status: 404, statusText: 'Not Found' },
     }
     render(<AppUpdateSettings />)
-    expect(await screen.findByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://github.com/Fy1ng/Fy1Sync/releases')
+    expect(await screen.findByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://gitcode.com/Fy1ng/Fy1Sync/releases')
     const checked = deferred<ApiResult<OnlineUpdateState>>()
     handlers.set('checkOnlineUpdate', () => checked.promise)
     fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
     expect(screen.queryByRole('link', { name: '从发布页下载完整应用' })).toBeNull()
-    await act(async () => checked.resolve(success({ ...current, source: 'gitcode' })))
-    expect(screen.getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://gitcode.com/Fy1ng/Fy1Sync/releases')
+    await act(async () => checked.resolve(success({ ...current, source: 'github' })))
+    expect(screen.getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://github.com/Fy1ng/Fy1Sync/releases')
   })
 
   it('does not invent usable sources for an unconfigured build', async () => {
@@ -313,7 +319,7 @@ describe('signed online update settings', () => {
     expect(screen.getByRole('button', { name: '检查更新' })).toBeDisabled()
     expect(screen.getByRole('combobox', { name: '更新来源' })).toBeDisabled()
     expect(screen.queryByRole('button', { name: /^更新到 / })).toBeNull()
-    expect(screen.getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://github.com/Fy1ng/Fy1Sync/releases')
+    expect(screen.getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://gitcode.com/Fy1ng/Fy1Sync/releases')
     expect(invoke).toHaveBeenCalledTimes(1)
   })
 
@@ -321,10 +327,10 @@ describe('signed online update settings', () => {
     const initial = deferred<ApiResult<OnlineUpdateState>>()
     handlers.set('getOnlineUpdateState', () => initial.promise)
     render(<AppUpdateSettings />)
-    publish({ ...available, source: 'gitcode' })
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
+    publish({ ...available, source: 'github' })
+    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
     await act(async () => initial.resolve(success(base)))
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
+    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
     expect(update().getByRole('button', { name: '更新到 0.3.0' })).toBeEnabled()
   })
 
@@ -372,10 +378,10 @@ describe('signed online update settings', () => {
     handlers.set('setOnlineUpdateSource', () => ({ ok: false, code: 'save-failed', message: '来源未能保存.' }))
     render(<AppUpdateSettings />)
     await screen.findByText('0.2.0')
-    fireEvent.change(screen.getByRole('combobox', { name: '更新来源' }), { target: { value: 'gitcode' } })
+    fireEvent.change(screen.getByRole('combobox', { name: '更新来源' }), { target: { value: 'github' } })
     expect(await screen.findByRole('alert')).toHaveTextContent('来源未能保存.')
     await waitFor(() => expect(screen.getByRole('combobox', { name: '更新来源' })).toBeEnabled())
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
+    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
     expect(calls('checkOnlineUpdate')).toHaveLength(0)
     expect(calls('downloadOnlineUpdate')).toHaveLength(0)
   })
@@ -383,12 +389,12 @@ describe('signed online update settings', () => {
   it('ignores a previous StrictMode mount response and unsubscribes on unmount', async () => {
     const oldRead = deferred<ApiResult<OnlineUpdateState>>()
     let reads = 0
-    handlers.set('getOnlineUpdateState', () => ++reads === 1 ? oldRead.promise : success({ ...available, source: 'gitcode' }))
+    handlers.set('getOnlineUpdateState', () => ++reads === 1 ? oldRead.promise : success({ ...available, source: 'github' }))
     const view = render(<StrictMode><AppUpdateSettings /></StrictMode>)
-    await waitFor(() => expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode'))
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github'))
     expect(listeners.size).toBe(1)
     await act(async () => oldRead.resolve(success(base)))
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
+    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
     view.unmount()
     expect(listeners.size).toBe(0)
   })
@@ -413,7 +419,7 @@ describe('signed online update settings', () => {
     render(<AppUpdateSettings />)
     await screen.findByText('0.2.0')
     act(() => { for (const listener of listeners) listener({ topic: 'cs2-schedule', data: { type: 'logos-updated' } }) })
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
+    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
     expect(invoke).toHaveBeenCalledTimes(1)
   })
 })

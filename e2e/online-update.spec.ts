@@ -60,6 +60,14 @@ function publisher() {
   return { source, application, release, envelope }
 }
 
+async function dismissOnboarding(page: Page): Promise<void> {
+  const skip = page.getByRole('button', { name: '跳过引导', exact: true })
+  if (await skip.isVisible({ timeout: 1_500 }).catch(() => false)) {
+    await skip.click()
+    await expect(skip).toBeHidden()
+  }
+}
+
 async function state(page: Page) {
   const result = await invoke(page, 'getOnlineUpdateState', undefined)
   if (!result.ok) throw new Error(`Cannot read online update state: ${result.code}`)
@@ -92,14 +100,13 @@ test('application update check, mirror switching, bad signature/stale mirror ret
     await expect.poll(async () => (await readdir(path.join(seededUserData, 'online-updates'))).includes('frontend'), { timeout: 10_000 }).toBe(false)
     expect(await readFile(path.join(seededUserData, 'online-updates', 'installers', 'keep-note.txt'), 'utf8')).toBe('untouched')
 
+    await dismissOnboarding(running.page)
     const settings = await openSettings(running.page, '关于')
     const source = settings.getByRole('combobox', { name: '更新来源' })
-    await expect(source).toHaveValue('github')
-    await expect(settings.getByRole('button', { name: '回退界面' })).toHaveCount(0)
-    expect(await state(running.page)).toMatchObject({ checkedAt: null, currentAppVersion: appPackage.version })
-
-    await source.selectOption('gitcode')
     await expect(source).toHaveValue('gitcode')
+    await expect(settings.getByRole('button', { name: '回退界面' })).toHaveCount(0)
+    expect(await state(running.page)).toMatchObject({ source: 'gitcode', checkedAt: null, currentAppVersion: appPackage.version })
+
     await settings.getByRole('button', { name: '检查更新', exact: true }).click()
     await expect(settings.getByText('在线更新不适用于当前应用')).toBeVisible()
     await expect(settings.getByRole('link', { name: '从发布页下载完整应用', exact: true })).toHaveAttribute('href', 'https://gitcode.com/Fy1ng/Fy1Sync/releases')
@@ -113,7 +120,8 @@ test('application update check, mirror switching, bad signature/stale mirror ret
       [published.source.mirrors[1]!.manifestUrl]: encode(stale),
     })
     expect(await invoke(running.page, 'checkOnlineUpdate', undefined)).toMatchObject({ ok: true, value: { phase: 'error', source: 'gitcode', application: { version: '999.0.0' } } })
-    expect(await invoke(running.page, 'setOnlineUpdateSource', { source: 'github' })).toMatchObject({ ok: true, value: { source: 'github' } })
+    await source.selectOption('github')
+    await expect(source).toHaveValue('github')
     expect(await invoke(running.page, 'checkOnlineUpdate', undefined)).toMatchObject({ ok: true, value: { phase: 'error', source: 'github', application: { version: '999.0.0' } } })
   } finally {
     await running.close()
@@ -154,7 +162,7 @@ test('update privileges stay in the main window and removed frontend IPC methods
       const api = window.streamSyncer!
       return Promise.all([
         api.invoke('getOnlineUpdateState', undefined),
-        api.invoke('setOnlineUpdateSource', { source: 'gitcode' }),
+        api.invoke('setOnlineUpdateSource', { source: 'github' }),
         api.invoke('checkOnlineUpdate', undefined),
         api.invoke('downloadOnlineUpdate', { kind: 'application' }),
         api.invoke('cancelOnlineUpdate', undefined),
@@ -163,7 +171,7 @@ test('update privileges stay in the main window and removed frontend IPC methods
     })
     expect(results).toHaveLength(6)
     for (const result of results) expect(result).toMatchObject({ ok: false, code: 'forbidden' })
-    expect(await state(running.page)).toMatchObject({ source: 'github', application: { phase: 'incompatible', version: '999.0.0' } })
+    expect(await state(running.page)).toMatchObject({ source: 'gitcode', application: { phase: 'incompatible', version: '999.0.0' } })
     expect(await invoke(running.page, 'closeEnhancedPip', undefined)).toMatchObject({ ok: true })
   } finally {
     await running.close()
@@ -205,10 +213,10 @@ test('启动健康计时自动调度检查并弹出新版本提示, 稍后不会
 
     await check()
     await prompt.getByRole('link', { name: '打开发布页' }).click()
-    await expect.poll(releaseUrls).toEqual(['https://github.com/Fy1ng/Fy1Sync/releases'])
+    await expect.poll(releaseUrls).toEqual(['https://gitcode.com/Fy1ng/Fy1Sync/releases'])
     await expect(prompt).toHaveCount(0)
 
-    const manifest = published.source.mirrors[0]!.manifestUrl
+    const manifest = published.source.mirrors[1]!.manifestUrl
     await running.setOnlineUpdateResponses({ [manifest]: encode({ ...release.signed, signature: Buffer.alloc(64).toString('base64') }) })
     await check()
     await expect(prompt).toHaveCount(0)
